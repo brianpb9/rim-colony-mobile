@@ -1,0 +1,749 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Axe,
+  Check,
+  CloudRain,
+  Crosshair,
+  Flame,
+  Hammer,
+  Layers,
+  Moon,
+  MousePointer2,
+  Pause,
+  Pickaxe,
+  Play,
+  FastForward,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Sprout,
+  Sun,
+  Swords,
+  Trash2,
+  Volume2,
+  VolumeX,
+  ZoomIn,
+  ZoomOut,
+  Package,
+  HeartPulse,
+  UtensilsCrossed,
+  Trees,
+  Gem,
+  Mountain,
+} from 'lucide-react';
+import { BUILD_MENU_ORDER, STRUCTURES, TILE_SIZE } from './game/constants';
+import {
+  equipColonistWeapon,
+  setAllDrafted,
+  stepSimulation,
+  toggleDraft,
+  triggerStorytellerEvent,
+} from './game/engine';
+import { createInitialGameState } from './game/mapGen';
+import { Camera } from './game/renderer';
+import { sound } from './game/sound';
+import { clearSaveGame, loadGameState, saveGameState } from './game/storage';
+import { ActiveTool, GameState, RoleType, StructureType, WeaponType } from './game/types';
+import { GameCanvas } from './components/GameCanvas';
+import { ColonistInspector } from './components/ColonistInspector';
+
+function formatClock(hour: number): string {
+  const h = Math.floor(hour) % 24;
+  const m = Math.floor((hour - Math.floor(hour)) * 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function App() {
+  const [hasSavedGame] = useState(() => loadGameState() !== null);
+  const [started, setStarted] = useState(false);
+
+  const stateRef = useRef<GameState>(createInitialGameState('New Horizon'));
+  const cameraRef = useRef<Camera>({
+    x: (stateRef.current.width * TILE_SIZE) / 2,
+    y: (stateRef.current.height * TILE_SIZE) / 2,
+    zoom: 1.05,
+  });
+
+  const [, setUiTick] = useState(0);
+  const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
+  const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
+  const [openDrawer, setOpenDrawer] = useState<'none' | 'orders' | 'build' | 'zones'>('none');
+  const [muted, setMuted] = useState(false);
+  const [saveToast, setSaveToast] = useState<string | null>(null);
+  const [isPortrait, setIsPortrait] = useState(false);
+  const [dismissPortrait, setDismissPortrait] = useState(false);
+
+  const forceUiRefresh = useCallback(() => setUiTick((t) => (t + 1) % 100000), []);
+
+  // Orientation check for mobile landscape hint
+  useEffect(() => {
+    const check = () => setIsPortrait(window.innerHeight > window.innerWidth * 1.08);
+    check();
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, []);
+
+  // Simulation loop (fixed tick + throttled React HUD refresh at ~8fps for 60fps Canvas smoothness)
+  useEffect(() => {
+    if (!started) return;
+    let lastTime = performance.now();
+    let uiAccum = 0;
+    let autoSaveAccum = 0;
+    let rafId = 0;
+
+    const loop = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTime) / 1000);
+      lastTime = now;
+
+      stepSimulation(stateRef.current, dt);
+
+      uiAccum += dt;
+      if (uiAccum >= 0.14) {
+        uiAccum = 0;
+        forceUiRefresh();
+      }
+
+      autoSaveAccum += dt;
+      if (autoSaveAccum >= 25) {
+        autoSaveAccum = 0;
+        saveGameState(stateRef.current);
+      }
+
+      rafId = requestAnimationFrame(loop);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [started, forceUiRefresh]);
+
+  const startNewColony = () => {
+    clearSaveGame();
+    stateRef.current = createInitialGameState('New Horizon');
+    cameraRef.current = {
+      x: (stateRef.current.width * TILE_SIZE) / 2,
+      y: (stateRef.current.height * TILE_SIZE) / 2,
+      zoom: 1.05,
+    };
+    setSelectedPawnIds([]);
+    setActiveTool({ category: 'select' });
+    setOpenDrawer('none');
+    setStarted(true);
+    sound.play('good');
+    forceUiRefresh();
+  };
+
+  const continueSavedColony = () => {
+    const saved = loadGameState();
+    if (saved) {
+      stateRef.current = saved;
+      cameraRef.current = {
+        x: (saved.width * TILE_SIZE) / 2,
+        y: (saved.height * TILE_SIZE) / 2,
+        zoom: 1.05,
+      };
+    }
+    setStarted(true);
+    sound.play('click');
+    forceUiRefresh();
+  };
+
+  const handleSave = () => {
+    const ok = saveGameState(stateRef.current);
+    setSaveToast(ok ? 'Colony Saved!' : 'Save Failed');
+    sound.play('click');
+    setTimeout(() => setSaveToast(null), 1800);
+  };
+
+  const focusCamera = (tx: number, ty: number) => {
+    cameraRef.current.x = tx * TILE_SIZE;
+    cameraRef.current.y = ty * TILE_SIZE;
+  };
+
+  const state = stateRef.current;
+  const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const hostilesCount = state.pawns.filter((p) => p.faction !== 'colony' && !p.dead).length;
+  const anyDrafted = colonists.some((c) => c.drafted);
+  const selectedPawn =
+    selectedPawnIds.length > 0
+      ? state.pawns.find((p) => p.id === selectedPawnIds[0] && !p.dead) ?? null
+      : null;
+
+  const isNight = state.hour >= 20 || state.hour < 6;
+
+  return (
+    <div className="relative w-full h-full bg-[#0f1419] overflow-hidden select-none">
+      {/* Main 60fps Canvas */}
+      <GameCanvas
+        stateRef={stateRef}
+        cameraRef={cameraRef}
+        selectedPawnIds={selectedPawnIds}
+        setSelectedPawnIds={setSelectedPawnIds}
+        activeTool={activeTool}
+        onStateMutated={forceUiRefresh}
+      />
+
+      {/* TOP HUD BAR */}
+      {started && (
+        <div className="pointer-events-none absolute top-0 left-0 right-0 p-1.5 sm:p-2 flex items-start justify-between gap-2 z-20">
+          {/* Left: Compact Resource Strip */}
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-slate-900/88 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px] font-semibold">
+            <span className="flex items-center gap-1 text-amber-400" title="Wood">
+              <Trees className="w-3.5 h-3.5" /> {state.resources.wood}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className="flex items-center gap-1 text-sky-300" title="Steel">
+              <Gem className="w-3.5 h-3.5" /> {state.resources.steel}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className="flex items-center gap-1 text-slate-300" title="Stone">
+              <Mountain className="w-3.5 h-3.5" /> {state.resources.stone}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className="flex items-center gap-1 text-emerald-400" title="Raw Food">
+              <Sprout className="w-3.5 h-3.5" /> {state.resources.raw_food}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className="flex items-center gap-1 text-orange-400" title="Cooked Meals">
+              <UtensilsCrossed className="w-3.5 h-3.5" /> {state.resources.meal}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className="flex items-center gap-1 text-rose-400" title="Medicine">
+              <HeartPulse className="w-3.5 h-3.5" /> {state.resources.medicine}
+            </span>
+          </div>
+
+          {/* Center: Iconic RimWorld Colonist Portrait Bar */}
+          <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto max-w-[42vw] px-1.5 py-1">
+            {colonists.map((c) => {
+              const isSel = selectedPawnIds.includes(c.id);
+              const moodBg =
+                c.mood >= 60 ? 'border-emerald-400' : c.mood >= 32 ? 'border-amber-400' : 'border-rose-500';
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => {
+                    setSelectedPawnIds([c.id]);
+                    focusCamera(c.x, c.y);
+                    setActiveTool({ category: 'select' });
+                    setOpenDrawer('none');
+                    sound.play('click');
+                  }}
+                  className={`relative flex flex-col items-center px-2 py-1 rounded-lg bg-slate-900/90 backdrop-blur border-2 transition shrink-0 ${
+                    isSel ? 'border-yellow-300 shadow-lg' : moodBg
+                  }`}
+                >
+                  <div className="flex items-center gap-1">
+                    <span
+                      className="w-3 h-3 rounded-full border border-black/40"
+                      style={{ backgroundColor: c.shirtColor }}
+                    />
+                    <span className="text-[10px] font-bold text-slate-100">{c.name}</span>
+                    {c.drafted && (
+                      <span className="bg-sky-500 text-slate-950 text-[8px] font-black px-1 rounded leading-tight">
+                        ⚔
+                      </span>
+                    )}
+                    {c.downed && (
+                      <span className="bg-rose-600 text-white text-[8px] font-black px-1 rounded leading-tight">
+                        !
+                      </span>
+                    )}
+                  </div>
+                  <div className="w-10 h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                    <div
+                      className="h-full"
+                      style={{
+                        width: `${(c.hp / c.maxHp) * 100}%`,
+                        backgroundColor: c.hp / c.maxHp > 0.45 ? '#22c55e' : '#ef4444',
+                      }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right: Day/Time, Speed Controls & Utility Buttons */}
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 bg-slate-900/88 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px]">
+              {state.weather.type === 'rain' ? (
+                <CloudRain className="w-3.5 h-3.5 text-sky-400" />
+              ) : isNight ? (
+                <Moon className="w-3.5 h-3.5 text-indigo-300" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              <span className="font-bold text-slate-100">D{state.day}</span>
+              <span className="text-slate-300 font-mono">{formatClock(state.hour)}</span>
+
+              <div className="flex items-center gap-0.5 ml-1 pl-1.5 border-l border-slate-700">
+                {([0, 1, 2, 3] as const).map((spd) => (
+                  <button
+                    key={spd}
+                    onClick={() => {
+                      stateRef.current.speed = spd;
+                      sound.play('click');
+                      forceUiRefresh();
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
+                      state.speed === spd
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {spd === 0 ? (
+                      <Pause className="w-3 h-3" />
+                    ) : spd === 1 ? (
+                      <Play className="w-3 h-3" />
+                    ) : spd === 2 ? (
+                      '2x'
+                    ) : (
+                      <FastForward className="w-3 h-3" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              onClick={handleSave}
+              className="p-1.5 rounded-xl bg-slate-900/88 border border-slate-700/80 text-slate-300 hover:text-white"
+              title="Save Colony"
+            >
+              <Save className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => {
+                sound.muted = !muted;
+                setMuted(!muted);
+              }}
+              className="p-1.5 rounded-xl bg-slate-900/88 border border-slate-700/80 text-slate-300 hover:text-white"
+              title="Toggle Sound"
+            >
+              {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* RIGHT-SIDE RIMWORLD ALERTS & ZOOM/RAID CONTROLS */}
+      {started && (
+        <div className="pointer-events-none absolute top-14 right-2 flex flex-col items-end gap-1.5 z-20 max-w-[210px]">
+          {hostilesCount > 0 && (
+            <div className="pointer-events-auto animate-alert-pulse bg-rose-600/95 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-lg">
+              <ShieldAlert className="w-3.5 h-3.5" />
+              {hostilesCount} Hostile{hostilesCount > 1 ? 's' : ''} Active!
+            </div>
+          )}
+
+          {state.alerts.slice(0, 3).map((al) => (
+            <button
+              key={al.id}
+              onClick={() => {
+                if (al.focusX !== undefined && al.focusY !== undefined) {
+                  focusCamera(al.focusX, al.focusY);
+                }
+                stateRef.current.alerts = stateRef.current.alerts.filter((a) => a.id !== al.id);
+                forceUiRefresh();
+              }}
+              className={`pointer-events-auto text-left px-2.5 py-1.5 rounded-lg border backdrop-blur-md shadow-lg transition hover:scale-[1.02] ${
+                al.severity === 'danger'
+                  ? 'bg-rose-950/90 border-rose-500/80 text-rose-100'
+                  : al.severity === 'good'
+                    ? 'bg-emerald-950/90 border-emerald-500/80 text-emerald-100'
+                    : al.severity === 'warn'
+                      ? 'bg-amber-950/90 border-amber-500/80 text-amber-100'
+                      : 'bg-slate-900/88 border-slate-700 text-slate-200'
+              }`}
+            >
+              <div className="text-[11px] font-bold leading-tight">{al.title}</div>
+              <div className="text-[9px] opacity-85 leading-snug mt-0.5">{al.detail}</div>
+            </button>
+          ))}
+
+          {/* Quick Zoom & Storyteller Raid Trigger */}
+          <div className="pointer-events-auto flex flex-col gap-1 mt-1">
+            <button
+              onClick={() => {
+                cameraRef.current.zoom = Math.min(2.2, cameraRef.current.zoom * 1.2);
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/85 border border-slate-700 text-slate-300 hover:text-white"
+              title="Zoom In"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => {
+                cameraRef.current.zoom = Math.max(0.45, cameraRef.current.zoom * 0.82);
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/85 border border-slate-700 text-slate-300 hover:text-white"
+              title="Zoom Out"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => {
+                triggerStorytellerEvent(stateRef.current, 'raid');
+                forceUiRefresh();
+              }}
+              className="p-1.5 rounded-lg bg-rose-950/85 border border-rose-700/80 text-rose-300 hover:text-white"
+              title="Trigger Raid Now"
+            >
+              <Swords className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM-LEFT INSPECTOR CARD */}
+      {started && selectedPawn && (
+        <div className="pointer-events-none absolute bottom-16 left-2 z-20">
+          <ColonistInspector
+            pawn={selectedPawn}
+            onClose={() => setSelectedPawnIds([])}
+            onToggleDraft={(id) => {
+              toggleDraft(stateRef.current, id);
+              forceUiRefresh();
+            }}
+            onToggleRole={(id, role: RoleType) => {
+              const p = stateRef.current.pawns.find((x) => x.id === id);
+              if (p) {
+                p.roles[role] = !p.roles[role];
+                sound.play('click');
+                forceUiRefresh();
+              }
+            }}
+            onEquipWeapon={(id, w: WeaponType) => {
+              equipColonistWeapon(stateRef.current, id, w);
+              forceUiRefresh();
+            }}
+          />
+        </div>
+      )}
+
+      {/* BOTTOM SUB-DRAWER (Orders / Build / Zones) */}
+      {started && openDrawer !== 'none' && (
+        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[94vw] bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
+          {openDrawer === 'orders' && (
+            <>
+              {(
+                [
+                  { id: 'chop', label: 'Chop', icon: Axe, color: 'text-amber-400' },
+                  { id: 'mine', label: 'Mine', icon: Pickaxe, color: 'text-sky-400' },
+                  { id: 'harvest', label: 'Harvest', icon: Sprout, color: 'text-emerald-400' },
+                  { id: 'deconstruct', label: 'Decon', icon: Trash2, color: 'text-rose-400' },
+                  { id: 'cancel', label: 'Cancel', icon: RotateCcw, color: 'text-slate-300' },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const isActive =
+                  activeTool.category === 'orders' && activeTool.action === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      setActiveTool({ category: 'orders', action: item.id });
+                      sound.play('click');
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border shrink-0 transition ${
+                      isActive
+                        ? 'bg-sky-500/20 border-sky-400 text-white'
+                        : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${item.color}`} />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {openDrawer === 'zones' && (
+            <>
+              {(
+                [
+                  { id: 'stockpile', label: 'Stockpile', icon: Package, color: 'text-sky-400' },
+                  { id: 'grow', label: 'Grow Rice', icon: Sprout, color: 'text-emerald-400' },
+                  { id: 'clear', label: 'Clear Zone', icon: Trash2, color: 'text-rose-400' },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const isActive =
+                  activeTool.category === 'zones' && activeTool.zone === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      setActiveTool({ category: 'zones', zone: item.id });
+                      sound.play('click');
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border shrink-0 transition ${
+                      isActive
+                        ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                        : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${item.color}`} />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {openDrawer === 'build' &&
+            BUILD_MENU_ORDER.map((st: StructureType) => {
+              const def = STRUCTURES[st];
+              const isActive =
+                activeTool.category === 'build' && activeTool.structure === st;
+              const costStr = Object.entries(def.cost)
+                .map(([k, v]) => `${v}${k[0].toUpperCase()}`)
+                .join(' ');
+              return (
+                <button
+                  key={st}
+                  onClick={() => {
+                    setActiveTool({ category: 'build', structure: st });
+                    sound.play('click');
+                  }}
+                  title={def.description}
+                  className={`flex flex-col items-start px-2.5 py-1 rounded-lg border shrink-0 transition ${
+                    isActive
+                      ? 'bg-amber-500/20 border-amber-400 text-white'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-1 text-[11px] font-bold">
+                    <span
+                      className="w-2.5 h-2.5 rounded-sm border border-black/40"
+                      style={{ backgroundColor: def.color }}
+                    />
+                    {def.shortName}
+                  </div>
+                  <div className="text-[9px] text-slate-400">{costStr}</div>
+                </button>
+              );
+            })}
+        </div>
+      )}
+
+      {/* BOTTOM MAIN THUMB DOCK */}
+      {started && (
+        <div className="pointer-events-none absolute bottom-2 left-0 right-0 flex items-center justify-center z-20 px-2">
+          <div className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-2xl p-1 shadow-2xl">
+            <button
+              onClick={() => {
+                setActiveTool({ category: 'select' });
+                setOpenDrawer('none');
+                sound.play('click');
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                activeTool.category === 'select'
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <MousePointer2 className="w-3.5 h-3.5" />
+              Select
+            </button>
+
+            <button
+              onClick={() => {
+                const next = openDrawer === 'orders' ? 'none' : 'orders';
+                setOpenDrawer(next);
+                if (next === 'orders') setActiveTool({ category: 'orders', action: 'chop' });
+                sound.play('click');
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                openDrawer === 'orders' || activeTool.category === 'orders'
+                  ? 'bg-sky-500 text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Axe className="w-3.5 h-3.5" />
+              Orders
+            </button>
+
+            <button
+              onClick={() => {
+                const next = openDrawer === 'build' ? 'none' : 'build';
+                setOpenDrawer(next);
+                if (next === 'build') setActiveTool({ category: 'build', structure: 'wood_wall' });
+                sound.play('click');
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                openDrawer === 'build' || activeTool.category === 'build'
+                  ? 'bg-orange-400 text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Hammer className="w-3.5 h-3.5" />
+              Build
+            </button>
+
+            <button
+              onClick={() => {
+                const next = openDrawer === 'zones' ? 'none' : 'zones';
+                setOpenDrawer(next);
+                if (next === 'zones') setActiveTool({ category: 'zones', zone: 'grow' });
+                sound.play('click');
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                openDrawer === 'zones' || activeTool.category === 'zones'
+                  ? 'bg-emerald-400 text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Zones
+            </button>
+
+            <div className="w-px h-6 bg-slate-700 mx-0.5" />
+
+            <button
+              onClick={() => {
+                const nextDraft = !anyDrafted;
+                setAllDrafted(stateRef.current, nextDraft);
+                if (nextDraft) {
+                  setSelectedPawnIds(colonists.map((c) => c.id));
+                  setActiveTool({ category: 'select' });
+                  setOpenDrawer('none');
+                }
+                forceUiRefresh();
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                anyDrafted
+                  ? 'bg-rose-500 text-white shadow-md shadow-rose-500/30'
+                  : 'bg-slate-800 text-rose-300 hover:bg-rose-950/80 border border-rose-800/60'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              {anyDrafted ? 'Undraft All' : 'Draft All'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Active Tool Helper Pill */}
+      {started && activeTool.category !== 'select' && (
+        <div className="pointer-events-none absolute top-14 left-2 bg-slate-900/85 border border-sky-500/50 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20">
+          Drag on map to apply:{' '}
+          <span className="text-white uppercase">
+            {activeTool.category === 'orders'
+              ? activeTool.action
+              : activeTool.category === 'zones'
+                ? activeTool.zone
+                : STRUCTURES[activeTool.structure].name}
+          </span>
+        </div>
+      )}
+
+      {/* Save Toast */}
+      {saveToast && (
+        <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 bg-emerald-600 text-white text-xs font-bold px-3 py-1.5 rounded-full flex items-center gap-1.5 shadow-xl z-40">
+          <Check className="w-3.5 h-3.5" /> {saveToast}
+        </div>
+      )}
+
+      {/* Portrait Mode Hint */}
+      {isPortrait && !dismissPortrait && (
+        <div className="fixed inset-0 bg-slate-950/92 backdrop-blur-md z-50 flex flex-col items-center justify-center p-6 text-center">
+          <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center mb-3">
+            <RotateCcw className="w-7 h-7 text-amber-400" />
+          </div>
+          <h2 className="text-lg font-bold text-white mb-1">Rotate to Landscape</h2>
+          <p className="text-xs text-slate-300 max-w-xs mb-4">
+            RimFront is designed for wide landscape play so you can see your whole colony & battle
+            lines comfortably.
+          </p>
+          <button
+            onClick={() => setDismissPortrait(true)}
+            className="px-4 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200"
+          >
+            Play Anyway
+          </button>
+        </div>
+      )}
+
+      {/* START / TITLE OVERLAY */}
+      {!started && (
+        <div className="fixed inset-0 bg-slate-950/78 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-slate-900/95 border border-slate-700/90 rounded-2xl p-5 shadow-2xl">
+            <div className="flex items-center gap-3 mb-3">
+              <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg shadow-orange-600/30">
+                <Flame className="w-6 h-6 text-slate-950" />
+              </div>
+              <div>
+                <h1 className="text-xl font-black tracking-tight text-white">RIMFRONT</h1>
+                <p className="text-xs text-amber-300/90 font-medium">
+                  Mobile Colony Survival · RimWorld Mechanics, Streamlined for Touch
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 mb-4 text-[11px]">
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
+                <div className="font-bold text-amber-300 mb-0.5">1. Build & Survive</div>
+                <p className="text-slate-300 leading-snug">
+                  Drag to chop trees, mine steel, farm rice, build beds & cook warm meals.
+                </p>
+              </div>
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
+                <div className="font-bold text-sky-300 mb-0.5">2. Draft & Cover</div>
+                <p className="text-slate-300 leading-snug">
+                  When raiders strike, tap Draft to position colonists behind sandbags & turrets.
+                </p>
+              </div>
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
+                <div className="font-bold text-emerald-300 mb-0.5">3. Keep Mood High</div>
+                <p className="text-slate-300 leading-snug">
+                  Watch food, rest & thoughts—low mood triggers RimWorld mental breaks!
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={startNewColony}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-black text-sm shadow-lg shadow-orange-500/25 hover:brightness-110 transition"
+              >
+                Crashland New Colony
+              </button>
+              {hasSavedGame && (
+                <button
+                  onClick={continueSavedColony}
+                  className="py-2.5 px-4 rounded-xl bg-slate-800 border border-slate-600 text-slate-100 font-bold text-sm hover:bg-slate-700 transition"
+                >
+                  Continue Saved
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GAME OVER OVERLAY */}
+      {started && state.gameOver && (
+        <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-slate-900 border border-rose-700/80 rounded-2xl p-5 text-center shadow-2xl">
+            <h2 className="text-xl font-black text-rose-400 mb-1">Colony Lost</h2>
+            <p className="text-xs text-slate-300 mb-4">
+              Your colony survived {state.day} day{state.day > 1 ? 's' : ''}, built{' '}
+              {state.stats.structuresBuilt} structures, and defeated {state.stats.raidersDefeated}{' '}
+              hostiles.
+            </p>
+            <button
+              onClick={startNewColony}
+              className="w-full py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black text-sm"
+            >
+              Start Fresh Colony
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

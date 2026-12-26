@@ -1,0 +1,202 @@
+import React from 'react';
+import { Crosshair, Heart, Shield, Sparkles, Utensils, Moon, X } from 'lucide-react';
+import { ROLE_LABELS, WEAPONS } from '../game/constants';
+import { Pawn, RoleType, WeaponType } from '../game/types';
+
+interface ColonistInspectorProps {
+  pawn: Pawn;
+  onClose: () => void;
+  onToggleDraft: (pawnId: string) => void;
+  onToggleRole: (pawnId: string, role: RoleType) => void;
+  onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
+}
+
+const NEED_BAR = (value: number, color: string) => (
+  <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+    <div
+      className="h-full rounded-full transition-all duration-200"
+      style={{ width: `${Math.max(0, Math.min(100, value))}%`, backgroundColor: color }}
+    />
+  </div>
+);
+
+export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
+  pawn,
+  onClose,
+  onToggleDraft,
+  onToggleRole,
+  onEquipWeapon,
+}) => {
+  const isColony = pawn.faction === 'colony';
+  const hpPct = (pawn.hp / pawn.maxHp) * 100;
+  const moodColor = pawn.mood >= 60 ? '#22c55e' : pawn.mood >= 32 ? '#f59e0b' : '#ef4444';
+
+  return (
+    <div className="w-64 sm:w-72 bg-slate-900/92 backdrop-blur-md border border-slate-700/80 rounded-xl p-2.5 shadow-2xl text-slate-100 pointer-events-auto">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <div className="flex items-center gap-2 min-w-0">
+          <div
+            className="w-7 h-7 rounded-full border-2 flex items-center justify-center shrink-0 text-xs font-bold"
+            style={{
+              backgroundColor: pawn.shirtColor,
+              borderColor: isColony ? moodColor : '#ef4444',
+            }}
+          >
+            {pawn.name.slice(0, 2)}
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold text-xs truncate">{pawn.name}</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+                {pawn.trait}
+              </span>
+            </div>
+            <div className="text-[10px] text-slate-400 truncate">{pawn.job.label}</div>
+          </div>
+        </div>
+        <button
+          onClick={onClose}
+          className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+          aria-label="Close inspector"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* Needs Bars */}
+      <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 mb-2 text-[10px]">
+        <div>
+          <div className="flex items-center justify-between text-slate-300 mb-0.5">
+            <span className="flex items-center gap-1">
+              <Heart className="w-2.5 h-2.5 text-rose-400" /> HP
+            </span>
+            <span>
+              {Math.ceil(pawn.hp)}/{pawn.maxHp}
+            </span>
+          </div>
+          {NEED_BAR(hpPct, hpPct > 45 ? '#22c55e' : '#ef4444')}
+        </div>
+
+        {isColony && (
+          <>
+            <div>
+              <div className="flex items-center justify-between text-slate-300 mb-0.5">
+                <span className="flex items-center gap-1">
+                  <Sparkles className="w-2.5 h-2.5 text-amber-400" /> Mood
+                </span>
+                <span>{Math.round(pawn.mood)}%</span>
+              </div>
+              {NEED_BAR(pawn.mood, moodColor)}
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-slate-300 mb-0.5">
+                <span className="flex items-center gap-1">
+                  <Utensils className="w-2.5 h-2.5 text-emerald-400" /> Food
+                </span>
+                <span>{Math.round(pawn.food)}%</span>
+              </div>
+              {NEED_BAR(pawn.food, pawn.food > 30 ? '#10b981' : '#ef4444')}
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-slate-300 mb-0.5">
+                <span className="flex items-center gap-1">
+                  <Moon className="w-2.5 h-2.5 text-sky-400" /> Rest
+                </span>
+                <span>{Math.round(pawn.rest)}%</span>
+              </div>
+              {NEED_BAR(pawn.rest, pawn.rest > 28 ? '#38bdf8' : '#f59e0b')}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Draft & Weapon Row */}
+      {isColony && !pawn.dead && (
+        <>
+          <div className="flex items-center gap-1.5 mb-2">
+            <button
+              onClick={() => onToggleDraft(pawn.id)}
+              disabled={pawn.downed}
+              className={`flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition ${
+                pawn.drafted
+                  ? 'bg-sky-500 text-slate-950 shadow-md shadow-sky-500/30'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              {pawn.drafted ? 'DRAFTED (Tap Map)' : 'Draft'}
+            </button>
+
+            <select
+              value={pawn.weapon}
+              onChange={(e) => onEquipWeapon(pawn.id, e.target.value as WeaponType)}
+              className="bg-slate-800 border border-slate-700 text-[10px] text-slate-200 rounded-lg px-1.5 py-1.5 outline-none"
+              title="Equip Weapon"
+            >
+              {(['rifle', 'pistol', 'smg', 'bow', 'knife', 'club'] as WeaponType[]).map((w) => (
+                <option key={w} value={w}>
+                  {WEAPONS[w].name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {pawn.drafted && pawn.inCover && (
+            <div className="flex items-center gap-1 text-[10px] text-sky-300 bg-sky-950/60 border border-sky-800/60 rounded px-2 py-0.5 mb-2">
+              <Shield className="w-3 h-3" /> In Cover (-55% enemy accuracy)
+            </div>
+          )}
+
+          {/* Streamlined Polytopia-style Role Toggles */}
+          <div className="mb-1.5">
+            <div className="text-[9px] uppercase tracking-wider text-slate-400 mb-1">
+              Work Roles (Tap to Toggle)
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(Object.keys(ROLE_LABELS) as RoleType[]).map((role) => {
+                const active = pawn.roles[role];
+                const meta = ROLE_LABELS[role];
+                return (
+                  <button
+                    key={role}
+                    onClick={() => onToggleRole(pawn.id, role)}
+                    className={`py-1 px-1.5 rounded text-[10px] font-semibold border transition ${
+                      active
+                        ? 'bg-slate-800 text-white border-slate-500'
+                        : 'bg-slate-950/50 text-slate-500 border-slate-800'
+                    }`}
+                  >
+                    <span
+                      className="inline-block w-1.5 h-1.5 rounded-full mr-1"
+                      style={{ backgroundColor: active ? meta.color : '#475569' }}
+                    />
+                    {meta.short}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Active Thoughts */}
+          {pawn.thoughts.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-800">
+              {pawn.thoughts.slice(0, 3).map((t) => (
+                <span
+                  key={t.id}
+                  className={`text-[9px] px-1.5 py-0.5 rounded ${
+                    t.moodDelta >= 0
+                      ? 'bg-emerald-950/70 text-emerald-300'
+                      : 'bg-rose-950/70 text-rose-300'
+                  }`}
+                >
+                  {t.label} {t.moodDelta >= 0 ? `+${t.moodDelta}` : t.moodDelta}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
