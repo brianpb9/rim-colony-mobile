@@ -204,6 +204,19 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
 
           {tab === 'colony' && (
             <div className="space-y-2.5">
+              <div className="flex items-center justify-between px-1">
+                <div className="text-xs font-black text-white tracking-wide">
+                  🏕 {state.colonyName}
+                </div>
+                <div className="text-[10px] font-bold text-amber-300">
+                  Storyteller:{' '}
+                  {state.difficulty === 'chill'
+                    ? 'Phoebe Chillax'
+                    : state.difficulty === 'merciless'
+                      ? 'Randy Random'
+                      : 'Cassandra Classic'}
+                </div>
+              </div>
               {/* Colony Summary Stats */}
               <div className="grid grid-cols-4 gap-1.5 text-center">
                 <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">

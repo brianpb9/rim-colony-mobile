@@ -1,4 +1,4 @@
-import { TILE_SIZE, WEAPONS } from './constants';
+import { STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { ActiveTool, GameState, Pawn, Tile } from './types';
 
 export interface Camera {
@@ -85,11 +85,13 @@ function drawTerrain(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
     ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
   } else if (tile.terrain === 'water') {
     const waveOffset = Math.sin(time * 2 + tile.x + tile.y) * 3;
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.34)';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(px + 6 + waveOffset, py + TILE_SIZE * 0.5);
-    ctx.lineTo(px + 20 + waveOffset, py + TILE_SIZE * 0.5);
+    ctx.moveTo(px + 6 + waveOffset, py + TILE_SIZE * 0.36);
+    ctx.lineTo(px + 19 + waveOffset, py + TILE_SIZE * 0.36);
+    ctx.moveTo(px + 16 - waveOffset, py + TILE_SIZE * 0.68);
+    ctx.lineTo(px + 30 - waveOffset, py + TILE_SIZE * 0.68);
     ctx.stroke();
   } else if (tile.terrain === 'rich_soil') {
     ctx.fillStyle = 'rgba(20, 35, 16, 0.28)';
@@ -613,7 +615,7 @@ function drawStructure(
 function drawBlueprint(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: number) {
   const bp = tile.blueprint;
   if (!bp) return;
-  ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
   ctx.fillRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4);
   ctx.strokeStyle = '#38bdf8';
   ctx.setLineDash([4, 3]);
@@ -621,9 +623,15 @@ function drawBlueprint(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
   ctx.strokeRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4);
   ctx.setLineDash([]);
 
+  const shortLabel = STRUCTURES[bp.structure]?.shortName ?? 'Plan';
+  ctx.fillStyle = '#e0f2fe';
+  ctx.font = 'bold 8.5px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(shortLabel.toUpperCase(), px + TILE_SIZE / 2, py + TILE_SIZE / 2 + 2);
+
   if (bp.progress > 0) {
     const pct = Math.min(1, bp.progress / bp.workRequired);
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
     ctx.fillRect(px + 4, py + TILE_SIZE - 7, TILE_SIZE - 8, 4);
     ctx.fillStyle = '#38bdf8';
     ctx.fillRect(px + 4, py + TILE_SIZE - 7, (TILE_SIZE - 8) * pct, 4);

@@ -64,11 +64,21 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             {pawn.name.slice(0, 2)}
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 flex-wrap">
               <span className="font-bold text-xs truncate">{pawn.name}</span>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
                 {pawn.trait}
               </span>
+              {pawn.bleeding > 0 && (
+                <span className="text-[9px] px-1 py-0.5 rounded bg-rose-950 border border-rose-500/70 text-rose-200 font-bold animate-pulse">
+                  🩸Bleed
+                </span>
+              )}
+              {pawn.downed && (
+                <span className="text-[9px] px-1 py-0.5 rounded bg-amber-950 border border-amber-500/70 text-amber-200 font-bold">
+                  ⚠Down
+                </span>
+              )}
             </div>
             <div className="text-[10px] text-slate-400 truncate">{pawn.job.label}</div>
           </div>

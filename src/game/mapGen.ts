@@ -282,6 +282,47 @@ export function createInitialGameState(
     { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
   ];
 
+  // Iconic RimWorld Ancient Stone Ruins with salvageable walls & loot caches!
+  const ruinCenters = [
+    { rx: cx - 10, ry: cy - 7, lootType: 'silver' as const, lootAmt: 55 },
+    { rx: cx + 9, ry: cy + 7, lootType: 'steel' as const, lootAmt: 35 },
+  ];
+  for (const r of ruinCenters) {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const tx = r.rx + dx;
+        const ty = r.ry + dy;
+        const tile = tiles[ty]?.[tx];
+        if (!tile || tile.terrain === 'water') continue;
+        tile.natural = 'none';
+        tile.terrain = 'stone_floor';
+        const isEdge = Math.abs(dx) === 2 || Math.abs(dy) === 2;
+        const isDoorGap = (dx === 0 && dy === 2) || (dx === 2 && dy === 0);
+        if (isEdge && !isDoorGap && hash2D(tx, ty, seed + 505) > 0.22) {
+          tile.structure = {
+            type: 'stone_wall',
+            hp: 210,
+            maxHp: 340,
+          };
+        }
+      }
+    }
+    groundItems.push({
+      id: uid('ruin_loot'),
+      type: r.lootType,
+      amount: r.lootAmt,
+      x: r.rx + 0.5,
+      y: r.ry + 0.5,
+    });
+    groundItems.push({
+      id: uid('ruin_med'),
+      type: 'medicine',
+      amount: 2,
+      x: r.rx - 0.5,
+      y: r.ry + 0.5,
+    });
+  }
+
   const usedNames = new Set<string>();
   const pawns: Pawn[] = [
     createColonist(cx - 1 + 0.5, cy + 2 + 0.5, 0, 'rifle', usedNames),

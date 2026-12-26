@@ -91,9 +91,21 @@ function formatClock(hour: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+const COLONY_NAME_PRESETS = [
+  'New Horizon',
+  'Iron Mesa',
+  'Frosthold',
+  'Dustwatch',
+  'Emberfall',
+  'Starhaven',
+  'Redrock',
+  'Dawnspire',
+];
+
 export function App() {
   const [hasSavedGame, setHasSavedGame] = useState(() => loadGameState() !== null);
   const [started, setStarted] = useState(false);
+  const [colonyNameInput, setColonyNameInput] = useState('New Horizon');
   const [selectedBiome, setSelectedBiome] = useState<BiomeType>('temperate');
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
 
@@ -193,7 +205,8 @@ export function App() {
 
   const startNewColony = () => {
     clearSaveGame();
-    stateRef.current = createInitialGameState('New Horizon', selectedBiome, selectedDifficulty);
+    const cleanName = colonyNameInput.trim() || 'New Horizon';
+    stateRef.current = createInitialGameState(cleanName, selectedBiome, selectedDifficulty);
     cameraRef.current = {
       x: (stateRef.current.width * TILE_SIZE) / 2,
       y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -658,6 +671,15 @@ export function App() {
                 onClick={() => {
                   if (al.focusX !== undefined && al.focusY !== undefined) {
                     focusCamera(al.focusX, al.focusY);
+                    const nearbyDowned = stateRef.current.pawns.find(
+                      (p) =>
+                        !p.dead &&
+                        p.downed &&
+                        Math.hypot(p.x - al.focusX!, p.y - al.focusY!) <= 2.2
+                    );
+                    if (nearbyDowned) {
+                      setSelectedPawnIds([nearbyDowned.id]);
+                    }
                   }
                   stateRef.current.alerts = stateRef.current.alerts.filter((a) => a.id !== al.id);
                   forceUiRefresh();
@@ -1264,42 +1286,68 @@ export function App() {
       {/* START / TITLE OVERLAY */}
       {!started && (
         <div className="fixed inset-0 bg-slate-950/78 backdrop-blur-sm z-40 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-slate-900/95 border border-slate-700/90 rounded-2xl p-5 shadow-2xl">
-            <div className="flex items-center gap-3 mb-3">
-              <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg shadow-orange-600/30">
-                <Flame className="w-6 h-6 text-slate-950" />
+          <div className="w-full max-w-lg bg-slate-900/95 border border-slate-700/90 rounded-2xl p-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg shadow-orange-600/30 shrink-0">
+                  <Flame className="w-5 h-5 text-slate-950" />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-lg font-black tracking-tight text-white leading-tight">RIMFRONT</h1>
+                  <p className="text-[10.5px] text-amber-300/90 font-medium truncate">
+                    RimWorld Survival · Mobile Landscape
+                  </p>
+                </div>
               </div>
-              <div>
-                <h1 className="text-xl font-black tracking-tight text-white">RIMFRONT</h1>
-                <p className="text-xs text-amber-300/90 font-medium">
-                  Mobile Colony Survival · RimWorld Depth, Polytopia Touch Flow
-                </p>
+              {/* Custom Colony Name + Dice Randomizer */}
+              <div className="flex items-center gap-1 bg-slate-950/80 border border-slate-700 rounded-xl px-2 py-1 shrink-0">
+                <input
+                  type="text"
+                  value={colonyNameInput}
+                  maxLength={18}
+                  onChange={(e) => setColonyNameInput(e.target.value)}
+                  aria-label="Colony Name"
+                  placeholder="Colony Name"
+                  className="w-24 sm:w-28 bg-transparent text-[11px] font-bold text-slate-100 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const others = COLONY_NAME_PRESETS.filter((n) => n !== colonyNameInput);
+                    setColonyNameInput(others[Math.floor(Math.random() * others.length)]);
+                    sound.play('click');
+                  }}
+                  title="Randomize Colony Name"
+                  className="text-xs hover:scale-110 transition px-0.5"
+                >
+                  🎲
+                </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 mb-4 text-[11px]">
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
-                <div className="font-bold text-amber-300 mb-0.5">1. Survive & Hunt</div>
+            <div className="grid grid-cols-3 gap-2 mb-3 text-[10.5px]">
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
+                <div className="font-bold text-amber-300 mb-0.5">1. Survive & Explore</div>
                 <p className="text-slate-300 leading-snug">
-                  Chop, mine steel, hunt wild deer, farm rice, cook meals & keep mood high.
+                  Loot Ancient Ruins, chop, mine, hunt deer, farm rice & manage temp/mood.
                 </p>
               </div>
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
                 <div className="font-bold text-sky-300 mb-0.5">2. Draft & Defend</div>
                 <p className="text-slate-300 leading-snug">
-                  Draft colonists behind sandbags, equip Flak Vests & deploy Auto-Turrets.
+                  Auto-Pause raids, line up behind sandbags, Spike Traps, Turrets & Mortars.
                 </p>
               </div>
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
+              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
                 <div className="font-bold text-purple-300 mb-0.5">3. Research & Escape</div>
                 <p className="text-slate-300 leading-snug">
-                  Trade with orbital ships, unlock techs & launch the Escape Ship Reactor!
+                  Solar+Battery grid, Bionics, Orbital Trade & launch the Escape Ship!
                 </p>
               </div>
             </div>
 
-            {/* Biome & Storyteller Difficulty Selector */}
-            <div className="grid grid-cols-2 gap-2 mb-3.5 text-[11px]">
+            {/* Biome & RimWorld Storyteller Selector */}
+            <div className="grid grid-cols-2 gap-2 mb-3 text-[11px]">
               <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
                 <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
                   Landing Biome
@@ -1332,14 +1380,14 @@ export function App() {
 
               <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
                 <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
-                  Storyteller
+                  AI Storyteller
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   {(
                     [
-                      { id: 'chill', label: 'Chill' },
-                      { id: 'classic', label: 'Classic' },
-                      { id: 'merciless', label: 'Brutal' },
+                      { id: 'chill', label: 'Phoebe' },
+                      { id: 'classic', label: 'Cassandra' },
+                      { id: 'merciless', label: 'Randy' },
                     ] as const
                   ).map((d) => (
                     <button
