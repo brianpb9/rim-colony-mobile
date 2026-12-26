@@ -386,6 +386,9 @@ export function createInitialGameState(
         focusY: cy,
       },
     ],
+    eventLog: [
+      'D1 07:30 — Crashlanded! Three colonists and Rex the dog survived the orbital drop.',
+    ],
     gameTime: 0,
     day: 1,
     hour: 7.5,

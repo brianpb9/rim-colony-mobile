@@ -151,7 +151,11 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               className="bg-slate-800 border border-slate-700 text-[10px] text-slate-200 rounded-lg px-1.5 py-1.5 outline-none"
               title="Equip Weapon"
             >
-              {(['rifle', 'pistol', 'smg', 'bow', 'knife', 'club'] as WeaponType[]).map((w) => (
+              {(
+                armoryUnlocked
+                  ? (['charge_rifle', 'rifle', 'smg', 'pistol', 'bow', 'knife', 'club'] as WeaponType[])
+                  : (['rifle', 'smg', 'pistol', 'bow', 'knife', 'club'] as WeaponType[])
+              ).map((w) => (
                 <option key={w} value={w}>
                   {WEAPONS[w].name}
                 </option>

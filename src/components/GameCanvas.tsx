@@ -14,6 +14,7 @@ interface GameCanvasProps {
   selectedPawnIds: string[];
   setSelectedPawnIds: React.Dispatch<React.SetStateAction<string[]>>;
   activeTool: ActiveTool;
+  showOverlay?: boolean;
   onStateMutated: () => void;
   onTileTap?: (tx: number, ty: number) => void;
 }
@@ -24,6 +25,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   selectedPawnIds,
   setSelectedPawnIds,
   activeTool,
+  showOverlay = false,
   onStateMutated,
   onTileTap,
 }) => {
@@ -31,9 +33,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const dragRectRef = useRef<DragRect | null>(null);
   const selectedIdsRef = useRef(selectedPawnIds);
   const activeToolRef = useRef(activeTool);
+  const showOverlayRef = useRef(showOverlay);
 
   selectedIdsRef.current = selectedPawnIds;
   activeToolRef.current = activeTool;
+  showOverlayRef.current = showOverlay;
 
   // Pointer tracking for smooth mobile touch (1-finger pan/paint, 2-finger pinch zoom)
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -114,7 +118,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         cam,
         selectedIdsRef.current,
         activeToolRef.current,
-        dragRectRef.current
+        dragRectRef.current,
+        showOverlayRef.current
       );
       rafId = requestAnimationFrame(drawLoop);
     };

@@ -115,6 +115,21 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     description: 'Prevents "Ate without table -3" & gives +4 Mood!',
     color: '#a16207',
   },
+  shelf: {
+    id: 'shelf',
+    name: 'Storage Shelf',
+    shortName: 'Shelf',
+    category: 'furniture',
+    cost: { wood: 12 },
+    maxHp: 80,
+    work: 1.8,
+    walkable: true,
+    moveCost: 1.2,
+    cover: 0.2,
+    lightRadius: 0,
+    description: 'RimWorld 1.4 tidy storage! Gives +3 Colony Beauty mood.',
+    color: '#92400e',
+  },
   horseshoe_pin: {
     id: 'horseshoe_pin',
     name: 'Horseshoe Pin',
@@ -440,6 +455,17 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     color: '#38bdf8',
     melee: false,
   },
+  charge_rifle: {
+    id: 'charge_rifle',
+    name: 'Charge Rifle',
+    range: 12.5,
+    damage: 29,
+    cooldown: 0.85,
+    accuracy: 0.86,
+    projectileSpeed: 34,
+    color: '#22d3ee',
+    melee: false,
+  },
 };
 
 export const ROLE_LABELS: Record<RoleType, { label: string; short: string; color: string }> = {
@@ -502,6 +528,7 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'bed',
   'med_bed',
   'table',
+  'shelf',
   'horseshoe_pin',
   'campfire',
   'stove',

@@ -5,6 +5,7 @@ import {
   CloudRain,
   Coins,
   Crosshair,
+  Eye,
   Flame,
   FlaskConical,
   Hammer,
@@ -45,6 +46,7 @@ import { BUILD_MENU_ORDER, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
   applyToolAtTile,
   commandDraftedAutoCover,
+  completeActiveQuest,
   craftFlakArmor,
   equipColonistWeapon,
   executeTrade,
@@ -107,6 +109,7 @@ export function App() {
   const [quickTile, setQuickTile] = useState<{ x: number; y: number } | null>(null);
   const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade' | 'colony'>('none');
   const [showHelp, setShowHelp] = useState(false);
+  const [showOverlay, setShowOverlay] = useState(false);
   const [muted, setMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [isPortrait, setIsPortrait] = useState(false);
@@ -263,6 +266,7 @@ export function App() {
           setQuickTile(null);
         }}
         activeTool={activeTool}
+        showOverlay={showOverlay}
         onStateMutated={forceUiRefresh}
         onTileTap={(tx, ty) => {
           const t = stateRef.current.tiles[ty]?.[tx];
@@ -316,52 +320,54 @@ export function App() {
               </span>
             </div>
 
-            {/* Compact Milestone Tracker, Power Grid & Wealth Pill */}
-            <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap">
-              <div className="bg-slate-900/82 backdrop-blur border border-slate-700/70 rounded-lg px-2 py-0.5 text-[10px] text-slate-200 flex items-center gap-1.5 shadow">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                <span className="font-semibold">{milestone.label}</span>
-                <span className="text-amber-300 font-mono font-bold">
-                  {milestone.done}/{milestone.total}
-                </span>
-              </div>
-
-              {(power.generated > 0 || power.demand > 0) && (
-                <div
-                  className={`backdrop-blur border rounded-lg px-1.5 py-0.5 text-[10px] font-bold flex items-center gap-0.5 shadow ${
-                    power.powered
-                      ? 'bg-sky-950/80 border-sky-500/60 text-sky-300'
-                      : 'bg-amber-950/80 border-amber-500/60 text-amber-300'
-                  }`}
-                  title="Colony Power Grid (+35% boost when powered!)"
-                >
-                  <Zap className="w-3 h-3" /> {power.generated}W/{power.demand}W
+            {/* Compact Milestone Tracker, Power Grid & Wealth Pill (hidden while active tool hint is shown) */}
+            {activeTool.category === 'select' && (
+              <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap">
+                <div className="bg-slate-900/82 backdrop-blur border border-slate-700/70 rounded-lg px-2 py-0.5 text-[10px] text-slate-200 flex items-center gap-1.5 shadow">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  <span className="font-semibold">{milestone.label}</span>
+                  <span className="text-amber-300 font-mono font-bold">
+                    {milestone.done}/{milestone.total}
+                  </span>
                 </div>
-              )}
 
-              <div
-                className="bg-slate-900/78 border border-slate-700/60 rounded-lg px-1.5 py-0.5 text-[10px] text-slate-300 font-mono"
-                title="Colony Wealth"
-              >
-                ${wealth}
-              </div>
+                {(power.generated > 0 || power.demand > 0) && (
+                  <div
+                    className={`backdrop-blur border rounded-lg px-1.5 py-0.5 text-[10px] font-bold flex items-center gap-0.5 shadow ${
+                      power.powered
+                        ? 'bg-sky-950/80 border-sky-500/60 text-sky-300'
+                        : 'bg-amber-950/80 border-amber-500/60 text-amber-300'
+                    }`}
+                    title="Colony Power Grid (+35% boost when powered!)"
+                  >
+                    <Zap className="w-3 h-3" /> {power.generated}W/{power.demand}W
+                  </div>
+                )}
 
-              {hasReactor && !state.shipLaunch.active && (
-                <button
-                  onClick={() => {
-                    startShipLaunch(stateRef.current);
-                    forceUiRefresh();
-                  }}
-                  className="animate-pulse flex items-center gap-1 bg-cyan-400 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-lg shadow-lg"
+                <div
+                  className="bg-slate-900/78 border border-slate-700/60 rounded-lg px-1.5 py-0.5 text-[10px] text-slate-300 font-mono"
+                  title="Colony Wealth"
                 >
-                  <Rocket className="w-3 h-3" /> Launch Ship!
-                </button>
-              )}
-            </div>
+                  ${wealth}
+                </div>
+
+                {hasReactor && !state.shipLaunch.active && (
+                  <button
+                    onClick={() => {
+                      startShipLaunch(stateRef.current);
+                      forceUiRefresh();
+                    }}
+                    className="animate-pulse flex items-center gap-1 bg-cyan-400 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-lg shadow-lg"
+                  >
+                    <Rocket className="w-3 h-3" /> Launch Ship!
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Center: Iconic RimWorld Colonist Portrait Bar */}
-          <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto max-w-[30vw] px-1 py-0.5">
+          <div className="pointer-events-auto flex-1 min-w-0 flex items-center justify-center gap-1 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {colonists.map((c) => {
               const isSel = selectedPawnIds.includes(c.id);
               const moodBg =
@@ -413,6 +419,16 @@ export function App() {
                       style={{
                         width: `${(c.hp / c.maxHp) * 100}%`,
                         backgroundColor: c.hp / c.maxHp > 0.45 ? '#22c55e' : '#ef4444',
+                      }}
+                    />
+                  </div>
+                  <div className="w-10 h-[3px] bg-slate-800 rounded-full mt-[2px] overflow-hidden">
+                    <div
+                      className="h-full"
+                      style={{
+                        width: `${Math.max(4, Math.min(100, c.mood))}%`,
+                        backgroundColor:
+                          c.mood >= 60 ? '#38bdf8' : c.mood >= 32 ? '#f59e0b' : '#ef4444',
                       }}
                     />
                   </div>
@@ -575,8 +591,46 @@ export function App() {
             </button>
           ))}
 
-          {/* Quick Zoom & Storyteller Raid Trigger */}
+          {state.activeQuest && (
+            <div className="pointer-events-auto bg-indigo-950/92 border border-indigo-400/80 text-indigo-100 px-2.5 py-1.5 rounded-lg shadow-lg w-full">
+              <div className="text-[10px] font-black text-indigo-200">
+                Quest: {state.activeQuest.title}
+              </div>
+              <div className="text-[9px] text-slate-300 mb-1">
+                Need {state.activeQuest.needAmount} {state.activeQuest.needType} → +
+                {state.activeQuest.rewardSilver} Ag, +{state.activeQuest.rewardMed} Med
+              </div>
+              <button
+                onClick={() => {
+                  completeActiveQuest(stateRef.current);
+                  forceUiRefresh();
+                }}
+                disabled={
+                  (state.resources[state.activeQuest.needType] ?? 0) < state.activeQuest.needAmount
+                }
+                className="w-full py-0.5 rounded bg-indigo-400 text-slate-950 font-black text-[10px] disabled:opacity-40"
+              >
+                Deliver Quest
+              </button>
+            </div>
+          )}
+
+          {/* Quick Zoom, Overlay Toggle & Storyteller Raid Trigger */}
           <div className="pointer-events-auto flex items-center gap-1 mt-0.5">
+            <button
+              onClick={() => {
+                setShowOverlay((v) => !v);
+                sound.play('click');
+              }}
+              className={`p-1.5 rounded-lg border transition ${
+                showOverlay
+                  ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                  : 'bg-slate-900/85 border-slate-700 text-slate-300 hover:text-white'
+              }`}
+              title="Toggle Cover & Fertility Overlay"
+            >
+              <Eye className="w-3.5 h-3.5" />
+            </button>
             <button
               onClick={() => {
                 cameraRef.current.zoom = Math.min(2.2, cameraRef.current.zoom * 1.2);
@@ -774,7 +828,7 @@ export function App() {
 
       {/* BOTTOM SUB-DRAWER (Orders / Build / Zones) */}
       {started && openDrawer !== 'none' && (
-        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-250px)] bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
+        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-285px)] bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
           {openDrawer === 'build' && (
             <div className="flex items-center gap-1 pr-1.5 mr-0.5 border-r border-slate-700 shrink-0">
               {(
@@ -1042,7 +1096,7 @@ export function App() {
 
       {/* Active Tool Helper Pill (with touchscreen description!) */}
       {started && activeTool.category !== 'select' && (
-        <div className="pointer-events-auto absolute top-[68px] left-2 bg-slate-900/94 border border-sky-500/60 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20 flex items-center gap-2 shadow-lg max-w-[68vw]">
+        <div className="pointer-events-auto absolute top-11 left-2 bg-slate-900/94 border border-sky-500/60 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20 flex items-center gap-2 shadow-lg max-w-[68vw]">
           <span className="truncate">
             <strong className="text-white uppercase">
               {activeTool.category === 'orders'

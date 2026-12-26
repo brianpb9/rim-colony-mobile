@@ -40,8 +40,31 @@ export function addAlert(
   if (state.alerts.length > 10) {
     state.alerts.length = 10;
   }
+  if (!state.eventLog) state.eventLog = [];
+  const hh = String(Math.floor(state.hour) % 24).padStart(2, '0');
+  state.eventLog.unshift(`D${state.day} ${hh}:00 — ${title}: ${detail}`);
+  if (state.eventLog.length > 18) state.eventLog.length = 18;
   if (severity === 'danger') sound.play('alert');
   else if (severity === 'good') sound.play('good');
+}
+
+export function completeActiveQuest(state: GameState): boolean {
+  const q = state.activeQuest;
+  if (!q) return false;
+  if ((state.resources[q.needType] ?? 0) < q.needAmount) return false;
+  state.resources[q.needType] -= q.needAmount;
+  state.resources.silver += q.rewardSilver;
+  state.resources.medicine += q.rewardMed;
+  state.activeQuest = null;
+  sound.play('victory');
+  haptic(25);
+  addAlert(
+    state,
+    `Quest Completed: ${q.title}`,
+    `Orbital drop received: +${q.rewardSilver} Silver & +${q.rewardMed} Medicine!`,
+    'good'
+  );
+  return true;
 }
 
 export function addFloatingText(
@@ -703,7 +726,7 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     return;
   }
 
-  sound.play('shoot');
+  sound.play(attacker.weapon === 'charge_rifle' ? 'charge' : 'shoot');
   const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
   const cover = computeCoverBonus(state, target, attacker.x, attacker.y);
   const skillBonus = (attacker.skills.shooting - 5) * 0.025;
@@ -862,24 +885,28 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
 
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm'
+  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
     if (state.day === 1) {
-      kind = 'trader';
-    } else if (roll < 0.35) {
+      kind = 'quest';
+    } else if (roll < 0.28) {
       kind = 'raid';
-    } else if (roll < 0.52) {
+    } else if (roll < 0.4 && state.day >= 3) {
+      kind = 'drop_pod_raid';
+    } else if (roll < 0.54) {
       kind = 'trader';
-    } else if (roll < 0.67) {
+    } else if (roll < 0.68 && !state.activeQuest) {
+      kind = 'quest';
+    } else if (roll < 0.78) {
       kind = 'cargo';
-    } else if (roll < 0.78 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
+    } else if (roll < 0.86 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
       kind = 'wanderer';
-    } else if (roll < 0.87) {
+    } else if (roll < 0.92) {
       kind = 'manhunter';
-    } else if (roll < 0.94) {
+    } else if (roll < 0.96) {
       kind = 'flashstorm';
     } else {
       kind = 'rain';
@@ -1012,6 +1039,82 @@ export function triggerStorytellerEvent(
       'warn',
       litX,
       litY
+    );
+  } else if (kind === 'drop_pod_raid') {
+    const center = getColonyCenter(state);
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 7 + Math.random() * 4;
+    const dropX = Math.max(3, Math.min(state.width - 4, center.x + Math.cos(angle) * dist));
+    const dropY = Math.max(3, Math.min(state.height - 4, center.y + Math.sin(angle) * dist));
+    for (let i = 0; i < 2; i++) {
+      const spot = findNearestWalkable(state, dropX + i, dropY, 'raider');
+      spawnParticles(state, spot.x, spot.y, '#94a3b8', 16, 3.5);
+      spawnParticles(state, spot.x, spot.y, '#f97316', 10, 2.5);
+      state.pawns.push({
+        id: uid('dropraid'),
+        name: RAIDER_NAMES[Math.floor(Math.random() * RAIDER_NAMES.length)],
+        faction: 'raider',
+        x: spot.x,
+        y: spot.y,
+        hp: 90 + state.day * 5,
+        maxHp: 90 + state.day * 5,
+        bleeding: 0,
+        downed: false,
+        dead: false,
+        skinColor: '#e2b49a',
+        shirtColor: '#7f1d1d',
+        hairColor: '#0f172a',
+        hatColor: '#991b1b',
+        food: 100,
+        rest: 100,
+        mood: 50,
+        targetMood: 50,
+        thoughts: [],
+        mentalBreakUntil: 0,
+        trait: 'Drop Trooper',
+        traitDesc: 'Orbital drop-pod raider',
+        skills: { shooting: 7, melee: 6, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1, intellectual: 1 },
+        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
+        weapon: i === 0 ? 'smg' : 'pistol',
+        hasArmor: true,
+        drafted: false,
+        attackCooldown: 0,
+        inCover: false,
+        path: [],
+        job: { type: 'attack', label: 'Drop-pod assault!' },
+        carrying: null,
+        facing: 0,
+        bobPhase: 0,
+      });
+    }
+    sound.play('droppod');
+    state.screenShake = 7;
+    haptic(50);
+    addAlert(
+      state,
+      'Drop Pod Raid!',
+      'Enemy drop pods crashed right near your colony! Draft & take cover!',
+      'danger',
+      dropX,
+      dropY
+    );
+  } else if (kind === 'quest') {
+    const quests: Array<{ title: string; needType: ResourceType; needAmount: number; rewardSilver: number; rewardMed: number }> = [
+      { title: 'Timber Aid', needType: 'wood', needAmount: 40, rewardSilver: 95, rewardMed: 3 },
+      { title: 'Rations Drop', needType: 'meal', needAmount: 4, rewardSilver: 110, rewardMed: 3 },
+      { title: 'Stone Masonry', needType: 'stone', needAmount: 25, rewardSilver: 100, rewardMed: 2 },
+    ];
+    const q = quests[Math.floor(Math.random() * quests.length)];
+    state.activeQuest = {
+      id: uid('quest'),
+      ...q,
+      expiresAt: state.gameTime + 180,
+    };
+    addAlert(
+      state,
+      `Quest: ${q.title}`,
+      `Send ${q.needAmount} ${q.needType} for +${q.rewardSilver} Silver & +${q.rewardMed} Med!`,
+      'good'
     );
   } else if (kind === 'trader') {
     const names = ['Orbital Bulk Goods', 'Rim Starfarer Guild', 'Frontier Caravan'];
@@ -2161,6 +2264,9 @@ export function stepSimulation(state: GameState, rawDt: number) {
   if (state.trader.available && state.gameTime >= state.trader.leavesAt) {
     state.trader.available = false;
   }
+  if (state.activeQuest && state.gameTime >= state.activeQuest.expiresAt) {
+    state.activeQuest = null;
+  }
 
   // Ship Launch Endgame Sequence
   if (state.shipLaunch.active) {
@@ -2343,6 +2449,18 @@ export function stepSimulation(state: GameState, rawDt: number) {
       pawn.thoughts = pawn.thoughts.filter((t) => t.expiresAt > state.gameTime);
       let moodTarget = 55;
       if (pawn.trait === 'Optimist') moodTarget += 10;
+      if (countBuiltStructure(state, 'shelf') > 0) moodTarget += 3;
+      if (state.biome === 'tundra' && (state.hour >= 20 || state.hour < 6)) {
+        const nearWarmth = findNearestTile(
+          state,
+          pawn.x,
+          pawn.y,
+          (t) =>
+            (t.structure?.type === 'campfire' || t.structure?.type === 'torch') &&
+            Math.hypot(t.x + 0.5 - pawn.x, t.y + 0.5 - pawn.y) <= 6.5
+        );
+        moodTarget += nearWarmth ? 4 : -3;
+      }
       if (pawn.rest < 20) moodTarget -= 8;
       if (hostiles.length > 0) moodTarget -= 4;
       for (const t of pawn.thoughts) moodTarget += t.moodDelta;

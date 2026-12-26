@@ -58,8 +58,20 @@ function drawTerrain(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
   ctx.fillStyle = fill;
   ctx.fillRect(px, py, TILE_SIZE + 0.5, TILE_SIZE + 0.5);
 
-  if (tile.terrain === 'wood_floor') {
-    ctx.strokeStyle = 'rgba(42, 24, 10, 0.32)';
+  if (tile.terrain === 'grass' && h > 0.72) {
+    // Subtle RimWorld grass tuft
+    ctx.strokeStyle = 'rgba(28, 56, 22, 0.35)';
+    ctx.lineWidth = 1.2;
+    const gx = px + 10 + (h * 19) % 18;
+    const gy = py + 14 + (h * 23) % 16;
+    ctx.beginPath();
+    ctx.moveTo(gx, gy);
+    ctx.lineTo(gx - 2, gy - 5);
+    ctx.moveTo(gx, gy);
+    ctx.lineTo(gx + 2, gy - 4);
+    ctx.stroke();
+  } else if (tile.terrain === 'wood_floor') {
+    ctx.strokeStyle = 'rgba(42, 24, 10, 0.36)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(px, py + TILE_SIZE * 0.33);
@@ -68,38 +80,39 @@ function drawTerrain(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
     ctx.lineTo(px + TILE_SIZE, py + TILE_SIZE * 0.66);
     ctx.stroke();
   } else if (tile.terrain === 'stone_floor') {
-    ctx.strokeStyle = 'rgba(30, 41, 59, 0.28)';
+    ctx.strokeStyle = 'rgba(30, 41, 59, 0.34)';
     ctx.lineWidth = 1;
     ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
   } else if (tile.terrain === 'water') {
     const waveOffset = Math.sin(time * 2 + tile.x + tile.y) * 3;
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.25)';
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(px + 6 + waveOffset, py + TILE_SIZE * 0.5);
     ctx.lineTo(px + 20 + waveOffset, py + TILE_SIZE * 0.5);
     ctx.stroke();
   } else if (tile.terrain === 'rich_soil') {
-    ctx.fillStyle = 'rgba(20, 35, 16, 0.22)';
-    ctx.fillRect(px + 4, py + 8, 5, 3);
-    ctx.fillRect(px + 22, py + 25, 6, 3);
+    ctx.fillStyle = 'rgba(20, 35, 16, 0.28)';
+    ctx.fillRect(px + 4, py + 8, 6, 3);
+    ctx.fillRect(px + 22, py + 25, 7, 3);
+    ctx.fillRect(px + 14, py + 17, 4, 2);
   }
 }
 
 function drawZone(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: number) {
   if (tile.zone === 'none') return;
   if (tile.zone === 'stockpile') {
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+    ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
   } else if (tile.zone === 'grow') {
-    ctx.fillStyle = 'rgba(74, 222, 128, 0.14)';
+    ctx.fillStyle = 'rgba(74, 222, 128, 0.13)';
     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
     ctx.strokeStyle = 'rgba(74, 222, 128, 0.42)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+    ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
   }
 }
 
@@ -108,36 +121,64 @@ function drawNatural(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
   const cy = py + TILE_SIZE / 2;
 
   if (tile.natural === 'rock' || tile.natural === 'steel_ore') {
-    ctx.fillStyle = tile.natural === 'steel_ore' ? '#525b68' : '#57534e';
-    ctx.fillRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
-    ctx.fillStyle = tile.natural === 'steel_ore' ? '#687485' : '#6c665f';
-    ctx.fillRect(px + 3, py + 3, TILE_SIZE - 8, TILE_SIZE - 10);
+    // RimWorld rough mountain cliff block with dark outline & top rock strata
+    ctx.fillStyle = '#292524';
+    ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+    ctx.fillStyle = tile.natural === 'steel_ore' ? '#475569' : '#57534e';
+    ctx.beginPath();
+    ctx.roundRect(px + 1.5, py + 1.5, TILE_SIZE - 3, TILE_SIZE - 3, 4);
+    ctx.fill();
+    ctx.fillStyle = tile.natural === 'steel_ore' ? '#64748b' : '#78716c';
+    ctx.beginPath();
+    ctx.roundRect(px + 4, py + 3, TILE_SIZE - 9, TILE_SIZE - 11, 3);
+    ctx.fill();
+    // Cracks / Strata
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(px + 8, py + 15);
+    ctx.lineTo(px + 18, py + 19);
+    ctx.lineTo(px + 26, py + 13);
+    ctx.stroke();
     if (tile.natural === 'steel_ore') {
       ctx.fillStyle = '#93c5fd';
-      ctx.fillRect(px + 8, py + 9, 8, 4);
-      ctx.fillRect(px + 22, py + 20, 9, 5);
-      ctx.fillStyle = '#dbeafe';
-      ctx.fillRect(px + 10, py + 10, 4, 2);
-      ctx.fillRect(px + 24, py + 21, 4, 2);
+      ctx.fillRect(px + 7, py + 8, 9, 4.5);
+      ctx.fillRect(px + 21, py + 20, 10, 5);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(px + 9, py + 9, 4, 2);
+      ctx.fillRect(px + 23, py + 21, 5, 2);
     }
     return;
   }
 
   if (tile.natural === 'tree') {
-    const sway = Math.sin(time * 1.4 + tile.x * 0.9 + tile.y * 0.7) * 1.5;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+    const sway = Math.sin(time * 1.4 + tile.x * 0.9 + tile.y * 0.7) * 1.4;
+    // Soft RimWorld ground shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
     ctx.beginPath();
-    ctx.ellipse(cx + 3, cy + 9, 13, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + 4, cy + 10, 14, 7.5, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#6b4423';
-    ctx.fillRect(cx - 3, cy + 1, 6, 11);
-    ctx.fillStyle = '#1f5e2c';
+    // Trunk with dark outline
+    ctx.fillStyle = '#5c3a1e';
+    ctx.fillRect(cx - 3.5, cy + 1, 7, 12);
+    ctx.strokeStyle = '#27170b';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - 3.5, cy + 1, 7, 12);
+    // Layered RimWorld foliage with crisp dark outline
+    ctx.fillStyle = '#1b4d27';
     ctx.beginPath();
-    ctx.arc(cx + sway, cy - 3, 14, 0, Math.PI * 2);
+    ctx.arc(cx + sway, cy - 3, 14.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#2e7d32';
+    ctx.strokeStyle = '#0f2e17';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.fillStyle = '#2d7236';
     ctx.beginPath();
-    ctx.arc(cx - 2 + sway, cy - 6, 10, 0, Math.PI * 2);
+    ctx.arc(cx - 2.5 + sway, cy - 6, 10.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3f8f47';
+    ctx.beginPath();
+    ctx.arc(cx - 4 + sway, cy - 8, 5.5, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
@@ -322,6 +363,24 @@ function drawStructure(
       ctx.lineWidth = 1.4;
       ctx.stroke();
       break;
+    case 'shelf':
+      ctx.fillStyle = '#5c3a1e';
+      ctx.beginPath();
+      ctx.roundRect(px + 4, py + 6, TILE_SIZE - 8, TILE_SIZE - 12, 3);
+      ctx.fill();
+      ctx.strokeStyle = '#27170b';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      // Shelf divider + tidy supply crates
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(px + 6, py + 18, TILE_SIZE - 12, 3);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(px + 8, py + 9, 9, 7);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(px + 21, py + 9, 10, 7);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(px + 10, py + 23, 12, 7);
+      break;
     case 'horseshoe_pin':
       ctx.fillStyle = '#78350f';
       ctx.fillRect(cx - 2, cy - 6, 4, 14);
@@ -443,21 +502,42 @@ function drawStructure(
       ctx.fill();
       break;
     }
-    case 'turret':
-      ctx.fillStyle = '#1e293b';
+    case 'turret': {
+      // Find nearest hostile to aim barrel
+      let aimAngle = -Math.PI / 2;
+      let bestD = 14;
+      for (const h of state.pawns) {
+        if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead || h.downed) continue;
+        const d = Math.hypot(h.x - (tile.x + 0.5), h.y - (tile.y + 0.5));
+        if (d < bestD) {
+          bestD = d;
+          aimAngle = Math.atan2(h.y - (tile.y + 0.5), h.x - (tile.x + 0.5));
+        }
+      }
+      ctx.fillStyle = '#0f172a';
       ctx.beginPath();
-      ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 12.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = state.research.unlocked.precision_turrets ? '#fbbf24' : '#38bdf8';
       ctx.lineWidth = 2;
       ctx.stroke();
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(aimAngle);
       ctx.fillStyle = '#94a3b8';
-      ctx.fillRect(cx - 3, cy - 14, 6, 14);
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(0, -3, 15, 6);
+      ctx.strokeRect(0, -3, 15, 6);
+      ctx.restore();
+
       ctx.fillStyle = state.research.unlocked.precision_turrets ? '#fbbf24' : '#38bdf8';
       ctx.beginPath();
-      ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
       ctx.fill();
       break;
+    }
   }
 
   if (s.quality === 'masterwork') {
@@ -635,52 +715,114 @@ function drawPawn(
     ctx.lineTo(4, -13 + bob);
     ctx.stroke();
   } else {
-    // RimWorld Pawn
+    // Authentic RimWorld Bean-Silhouette Pawn with crisp 1.8px dark ink outline
     ctx.fillStyle = pawn.shirtColor;
     ctx.beginPath();
-    ctx.roundRect(-8, -2 + bob, 16, 13, 6);
+    ctx.roundRect(-8.5, -2.5 + bob, 17, 14, 7);
     ctx.fill();
+    // Subtle tunic highlight
+    ctx.fillStyle = 'rgba(255,255,255,0.14)';
+    ctx.beginPath();
+    ctx.roundRect(-6.5, -1 + bob, 6, 10, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.roundRect(-8.5, -2.5 + bob, 17, 14, 7);
+    ctx.stroke();
 
     // Flak Armor Vest overlay
     if (pawn.hasArmor) {
       ctx.fillStyle = '#334155';
       ctx.beginPath();
-      ctx.roundRect(-7, 0 + bob, 14, 9, 3);
+      ctx.roundRect(-7, 0.5 + bob, 14, 9.5, 3);
       ctx.fill();
       ctx.strokeStyle = '#fbbf24';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    } else {
-      ctx.strokeStyle = 'rgba(0,0,0,0.45)';
       ctx.lineWidth = 1.2;
       ctx.stroke();
     }
 
+    // Oversized expressive RimWorld Head
     ctx.fillStyle = pawn.skinColor;
     ctx.beginPath();
-    ctx.arc(0, -7 + bob, 7.5, 0, Math.PI * 2);
+    ctx.arc(0, -8 + bob, 8.2, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.8;
     ctx.stroke();
 
+    // Hair / Helmet / Mechanoid Visor
     ctx.fillStyle = pawn.hatColor || pawn.hairColor;
     ctx.beginPath();
-    ctx.arc(0, -9 + bob, 7.2, Math.PI, Math.PI * 2);
+    ctx.arc(0, -10.2 + bob, 7.9, Math.PI * 0.92, Math.PI * 2.08);
     ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
 
-    ctx.fillStyle = '#0f172a';
-    ctx.fillRect(-3, -7 + bob, 1.8, 1.8);
-    ctx.fillRect(1.5, -7 + bob, 1.8, 1.8);
+    // Eyes (or glowing cyan Bionic / Mechanoid eye!)
+    ctx.fillStyle = pawn.trait === 'Mechanoid' ? '#22d3ee' : '#0f172a';
+    ctx.fillRect(-3.4, -7.8 + bob, 2, 2);
+    ctx.fillStyle = pawn.hasBionic || pawn.trait === 'Mechanoid' ? '#22d3ee' : '#0f172a';
+    ctx.fillRect(1.5, -7.8 + bob, 2, 2);
 
-    if (pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt') {
-      const wx = Math.cos(pawn.facing) * 10;
-      const wy = Math.sin(pawn.facing) * 10;
-      ctx.strokeStyle = pawn.weapon === 'rifle' ? '#e2e8f0' : pawn.weapon === 'pistol' ? '#cbd5e1' : '#f59e0b';
-      ctx.lineWidth = 3;
+    // Carried resource bundle in front of colonist
+    if (pawn.carrying) {
+      ctx.fillStyle =
+        pawn.carrying.type === 'wood'
+          ? '#92400e'
+          : pawn.carrying.type === 'steel'
+            ? '#64748b'
+            : pawn.carrying.type === 'medicine'
+              ? '#ef4444'
+              : '#f97316';
       ctx.beginPath();
-      ctx.moveTo(0, 2 + bob);
-      ctx.lineTo(wx, 2 + wy + bob);
+      ctx.roundRect(-6, 4 + bob, 12, 8, 2.5);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
+    }
+
+    // Detailed Equipped Weapon Sprite (always visible when drafted, raiding, or fighting)
+    if (pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt') {
+      ctx.save();
+      ctx.translate(0, 2 + bob);
+      ctx.rotate(pawn.facing);
+      if (pawn.weapon === 'rifle') {
+        // Wood stock + long steel barrel
+        ctx.fillStyle = '#78350f';
+        ctx.fillRect(0, -2, 7, 4);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(6, -1.5, 11, 3);
+      } else if (pawn.weapon === 'smg') {
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(1, -2.5, 10, 5);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(9, -1.2, 5, 2.4);
+      } else if (pawn.weapon === 'pistol') {
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillRect(2, -1.8, 9, 3.6);
+      } else if (pawn.weapon === 'bow') {
+        ctx.strokeStyle = '#b45309';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(5, 0, 7, -Math.PI * 0.45, Math.PI * 0.45);
+        ctx.stroke();
+      } else if (pawn.weapon === 'knife') {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.moveTo(4, -2);
+        ctx.lineTo(14, 0);
+        ctx.lineTo(4, 2);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // Club / Charge / Default
+        ctx.fillStyle = pawn.weapon === 'club' ? '#92400e' : '#22d3ee';
+        ctx.fillRect(2, -2, 12, 4);
+      }
+      ctx.restore();
     }
   }
 
@@ -884,7 +1026,8 @@ export function renderGame(
   camera: Camera,
   selectedPawnIds: string[],
   activeTool: ActiveTool,
-  dragRect: DragRect | null
+  dragRect: DragRect | null,
+  showOverlay = false
 ) {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#0f1419';
@@ -933,6 +1076,34 @@ export function renderGame(
       }
       if (tile.blueprint) drawBlueprint(ctx, tile, px, py);
       if (tile.designation !== 'none') drawDesignation(ctx, tile, px, py);
+      if (showOverlay) {
+        if (tile.terrain === 'rich_soil' && !tile.structure) {
+          ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
+          ctx.fillRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+          ctx.fillStyle = '#86efac';
+          ctx.font = 'bold 9px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('140%', px + 20, py + 23);
+        } else if (
+          tile.structure &&
+          (tile.structure.type === 'sandbag' ||
+            tile.structure.type === 'wood_wall' ||
+            tile.structure.type === 'stone_wall')
+        ) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+          ctx.fillRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+          ctx.fillStyle = '#e0f2fe';
+          ctx.font = 'bold 9px sans-serif';
+          ctx.textAlign = 'center';
+          const cov =
+            tile.structure.type === 'sandbag'
+              ? '60%'
+              : tile.structure.type === 'wood_wall'
+                ? '72%'
+                : '82%';
+          ctx.fillText(`🛡${cov}`, px + 20, py + 23);
+        }
+      }
       if (tile.fire && tile.fire > 0.05) {
         const flick = Math.sin(time * 16 + x * 3 + y * 5) * 3;
         const r = 8 + tile.fire * 8 + flick * 0.4;

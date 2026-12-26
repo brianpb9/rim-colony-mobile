@@ -266,6 +266,21 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   </div>
                 ))}
               </div>
+              {/* Recent Colony Event Log */}
+              {state.eventLog && state.eventLog.length > 0 && (
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-2">
+                  <div className="text-[9px] uppercase tracking-wider text-slate-400 font-bold mb-1">
+                    Colony Chronicle
+                  </div>
+                  <div className="space-y-0.5 max-h-24 overflow-y-auto text-[10px] text-slate-300">
+                    {state.eventLog.slice(0, 8).map((entry, idx) => (
+                      <div key={idx} className="truncate">
+                        • {entry}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

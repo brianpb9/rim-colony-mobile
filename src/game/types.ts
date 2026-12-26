@@ -28,6 +28,7 @@ export type StructureType =
   | 'bed'
   | 'med_bed'
   | 'table'
+  | 'shelf'
   | 'horseshoe_pin'
   | 'campfire'
   | 'stove'
@@ -68,7 +69,8 @@ export type WeaponType =
   | 'bow'
   | 'pistol'
   | 'rifle'
-  | 'smg';
+  | 'smg'
+  | 'charge_rifle';
 
 export type TechId =
   | 'stonecutting'
@@ -298,6 +300,16 @@ export interface GroundDecal {
   maxLife: number;
 }
 
+export interface ActiveQuest {
+  id: string;
+  title: string;
+  needType: ResourceType;
+  needAmount: number;
+  rewardSilver: number;
+  rewardMed: number;
+  expiresAt: number;
+}
+
 export interface GameState {
   version: number;
   colonyName: string;
@@ -315,6 +327,8 @@ export interface GameState {
   screenShake: number;
   resources: Record<ResourceType, number>;
   alerts: GameAlert[];
+  eventLog?: string[];
+  activeQuest?: ActiveQuest | null;
   gameTime: number;
   day: number;
   hour: number;

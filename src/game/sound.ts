@@ -31,6 +31,8 @@ class SoundManager {
       | 'trade'
       | 'trap'
       | 'nuzzle'
+      | 'charge'
+      | 'droppod'
       | 'victory'
   ) {
     const ctx = this.ensureCtx();
@@ -152,6 +154,24 @@ class SoundManager {
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
         osc.start(now);
         osc.stop(now + 0.11);
+        break;
+      case 'charge':
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(980, now);
+        osc.frequency.exponentialRampToValueAtTime(240, now + 0.11);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+        osc.start(now);
+        osc.stop(now + 0.13);
+        break;
+      case 'droppod':
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(140, now);
+        osc.frequency.exponentialRampToValueAtTime(32, now + 0.35);
+        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+        osc.start(now);
+        osc.stop(now + 0.4);
         break;
       case 'victory':
         osc.type = 'triangle';
