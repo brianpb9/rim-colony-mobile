@@ -1298,6 +1298,50 @@ export function renderGame(
   }
   ctx.globalAlpha = 1;
 
+  // Streaking Orbital Crashlanding Drop Pods!
+  if (state.crashPods && state.crashPods.length > 0) {
+    for (const pod of state.crashPods) {
+      if (pod.landed) continue;
+      const px = (pod.startX + (pod.x - pod.startX) * pod.progress) * TILE_SIZE;
+      const py = (pod.startY + (pod.y - pod.startY) * pod.progress) * TILE_SIZE;
+      const angle = Math.atan2(pod.y - pod.startY, pod.x - pod.startX);
+
+      // Impact landing ring on ground
+      ctx.strokeStyle = 'rgba(251, 146, 60, 0.65)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(pod.x * TILE_SIZE, pod.y * TILE_SIZE, (1 - pod.progress) * 26 + 6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Reentry flame trail + metallic pod capsule
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(angle);
+      const grad = ctx.createLinearGradient(-48, 0, 8, 0);
+      grad.addColorStop(0, 'rgba(249, 115, 22, 0)');
+      grad.addColorStop(0.7, 'rgba(251, 146, 60, 0.85)');
+      grad.addColorStop(1, 'rgba(254, 240, 138, 0.95)');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 9;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-48, 0);
+      ctx.lineTo(0, 0);
+      ctx.stroke();
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(-10, -7, 20, 14, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(2, -3, 5, 6);
+      ctx.restore();
+    }
+  }
+
   if (dragRect && activeTool.category !== 'select') {
     const tilesW = Math.abs(dragRect.x1 - dragRect.x0) + 1;
     const tilesH = Math.abs(dragRect.y1 - dragRect.y0) + 1;

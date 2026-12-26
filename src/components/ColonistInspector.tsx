@@ -50,50 +50,60 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const moodColor = pawn.mood >= 60 ? '#22c55e' : pawn.mood >= 32 ? '#f59e0b' : '#ef4444';
 
   return (
-    <div className="w-64 sm:w-72 max-h-[calc(100vh-126px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden bg-slate-900/94 backdrop-blur-md border border-slate-700/80 rounded-xl p-2 shadow-2xl text-slate-100 pointer-events-auto">
+    <div className="w-64 sm:w-72 max-h-[calc(100vh-126px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rim-panel rounded-xl p-2 text-[#f3efe6] pointer-events-auto">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 mb-1">
         <div className="flex items-center gap-2 min-w-0">
           <div
-            className="w-7 h-7 rounded-full border-2 flex items-center justify-center shrink-0 text-xs font-bold"
+            className="relative w-7 h-7 rounded-md bg-[#11151b] border-2 flex items-center justify-center shrink-0 overflow-hidden shadow-inner"
             style={{
-              backgroundColor: pawn.shirtColor,
-              borderColor: isColony ? moodColor : pawn.faction === 'wildlife' ? '#f59e0b' : '#ef4444',
+              borderColor: isColony ? moodColor : pawn.faction === 'wildlife' ? '#d99b43' : '#ef4444',
             }}
           >
-            {pawn.name.slice(0, 2)}
+            <span
+              className="absolute bottom-0 w-5 h-3 rounded-t-full border border-black/50"
+              style={{ backgroundColor: pawn.shirtColor }}
+            />
+            <span
+              className="absolute top-1 w-3.5 h-3.5 rounded-full border border-black/60"
+              style={{ backgroundColor: pawn.skinColor }}
+            />
+            <span
+              className="absolute top-0.5 w-3.5 h-1.5 rounded-t-full"
+              style={{ backgroundColor: pawn.hairColor }}
+            />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1 flex-wrap">
-              <span className="font-bold text-xs truncate">{pawn.name}</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+              <span className="font-bold text-xs truncate text-[#f6f1e7]">{pawn.name}</span>
+              <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-[#2a241b] text-[#e6ba6e] border border-[#e2a84b]/35 font-semibold">
                 {pawn.trait}
               </span>
               {pawn.drafted && pawn.inCover && (
                 <span
-                  className="text-[9px] px-1 py-0.5 rounded bg-sky-950 border border-sky-500/70 text-sky-200 font-bold"
+                  className="text-[9px] px-1 py-0.2 rounded bg-[#182936] border border-[#56a8d8]/60 text-[#bfe4fb] font-bold"
                   title="In Cover (-55% enemy accuracy)"
                 >
                   🛡Cover
                 </span>
               )}
               {pawn.bleeding > 0 && (
-                <span className="text-[9px] px-1 py-0.5 rounded bg-rose-950 border border-rose-500/70 text-rose-200 font-bold animate-pulse">
+                <span className="text-[9px] px-1 py-0.2 rounded bg-rose-950 border border-rose-500/70 text-rose-200 font-bold animate-pulse">
                   🩸Bleed
                 </span>
               )}
               {pawn.downed && (
-                <span className="text-[9px] px-1 py-0.5 rounded bg-amber-950 border border-amber-500/70 text-amber-200 font-bold">
+                <span className="text-[9px] px-1 py-0.2 rounded bg-amber-950 border border-amber-500/70 text-amber-200 font-bold">
                   ⚠Down
                 </span>
               )}
             </div>
-            <div className="text-[10px] text-slate-400 truncate">{pawn.job.label}</div>
+            <div className="text-[10px] text-[#9aa6b8] truncate">{pawn.job.label}</div>
           </div>
         </div>
         <button
           onClick={onClose}
-          className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+          className="p-1 rounded-lg hover:bg-white/10 text-[#9aa6b8] hover:text-white"
           aria-label="Close inspector"
         >
           <X className="w-3.5 h-3.5" />

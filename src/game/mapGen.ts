@@ -3,11 +3,12 @@ import {
   HAIR_COLORS,
   MAP_HEIGHT,
   MAP_WIDTH,
+  SCENARIOS,
   SHIRT_COLORS,
   SKIN_TONES,
   TRAIT_POOL,
 } from './constants';
-import { GameState, GroundItem, Pawn, Tile, WeaponType } from './types';
+import { CrashPodAnim, GameAlert, GameState, GroundItem, Pawn, ScenarioType, Tile, WeaponType } from './types';
 
 function hash2D(x: number, y: number, seed: number): number {
   let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
@@ -156,11 +157,56 @@ export function createDeer(x: number, y: number): Pawn {
   };
 }
 
+export function generateStartingCrew(scenario: ScenarioType = 'crashlanded'): Pawn[] {
+  const def = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
+  const cx = Math.floor(MAP_WIDTH / 2);
+  const cy = Math.floor(MAP_HEIGHT / 2);
+  const usedNames = new Set<string>();
+  const crew: Pawn[] = [];
+  const half = Math.floor((def.pawnsCount - 1) / 2);
+
+  for (let i = 0; i < def.pawnsCount; i++) {
+    const weapon = def.weapons[i % def.weapons.length];
+    const col = createColonist(cx + (i - half) + 0.5, cy + 2 + 0.5, i, weapon, usedNames);
+    if (def.startArmor) col.hasArmor = true;
+    if (scenario === 'rich_explorer') {
+      col.skills.shooting = Math.max(col.skills.shooting, 10);
+      col.skills.construction = Math.max(col.skills.construction, 9);
+      col.skills.intellectual = Math.max(col.skills.intellectual, 9);
+      col.skills.medical = Math.max(col.skills.medical, 8);
+      col.roles.cook = true;
+      col.roles.researcher = true;
+    } else if (scenario === 'naked_brutality') {
+      col.skills.growing = Math.max(col.skills.growing, 7);
+      col.skills.construction = Math.max(col.skills.construction, 7);
+      col.skills.medical = Math.max(col.skills.medical, 7);
+      col.roles.cook = true;
+      col.roles.researcher = true;
+    } else if (i === 0) {
+      col.skills.shooting = Math.max(col.skills.shooting, 9);
+      col.skills.construction = Math.max(col.skills.construction, 9);
+    } else if (i === 1) {
+      col.skills.growing = Math.max(col.skills.growing, 9);
+      col.skills.cooking = Math.max(col.skills.cooking, 9);
+      col.skills.intellectual = Math.max(col.skills.intellectual, 9);
+    } else if (i === 2) {
+      col.skills.melee = Math.max(col.skills.melee, 9);
+      col.skills.mining = Math.max(col.skills.mining, 9);
+      col.skills.medical = Math.max(col.skills.medical, 9);
+    }
+    crew.push(col);
+  }
+  return crew;
+}
+
 export function createInitialGameState(
   colonyName = 'New Horizon',
   biome: GameState['biome'] = 'temperate',
-  difficulty: GameState['difficulty'] = 'classic'
+  difficulty: GameState['difficulty'] = 'classic',
+  scenario: ScenarioType = 'crashlanded',
+  presetCrew?: Pawn[]
 ): GameState {
+  const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   const seed = Math.floor(Math.random() * 999999);
   const w = MAP_WIDTH;
   const h = MAP_HEIGHT;
@@ -268,19 +314,30 @@ export function createInitialGameState(
     }
   }
 
-  // Starter Campfire
-  tiles[cy][cx].structure = {
-    type: 'campfire',
-    hp: 70,
-    maxHp: 70,
-  };
+  // Starter Campfire (except Naked Brutality!)
+  if (scenario !== 'naked_brutality') {
+    tiles[cy][cx].structure = {
+      type: 'campfire',
+      hp: 70,
+      maxHp: 70,
+    };
+  }
 
-  const groundItems: GroundItem[] = [
-    { id: uid('item'), type: 'wood', amount: 45, x: cx - 4 + 0.5, y: cy - 1 + 0.5 },
-    { id: uid('item'), type: 'steel', amount: 30, x: cx - 3 + 0.5, y: cy - 1 + 0.5 },
-    { id: uid('item'), type: 'meal', amount: 8, x: cx - 4 + 0.5, y: cy + 0.5 },
-    { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
-  ];
+  const groundItems: GroundItem[] =
+    scenario === 'naked_brutality'
+      ? []
+      : [
+          { id: uid('item'), type: 'wood', amount: 45, x: cx - 4 + 0.5, y: cy - 1 + 0.5 },
+          {
+            id: uid('item'),
+            type: scenario === 'lost_tribe' ? 'raw_food' : 'steel',
+            amount: 30,
+            x: cx - 3 + 0.5,
+            y: cy - 1 + 0.5,
+          },
+          { id: uid('item'), type: 'meal', amount: 8, x: cx - 4 + 0.5, y: cy + 0.5 },
+          { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
+        ];
 
   // Iconic RimWorld Ancient Stone Ruins with salvageable walls & loot caches!
   const ruinCenters = [
@@ -323,58 +380,75 @@ export function createInitialGameState(
     });
   }
 
-  const usedNames = new Set<string>();
-  const pawns: Pawn[] = [
-    createColonist(cx - 1 + 0.5, cy + 2 + 0.5, 0, 'rifle', usedNames),
-    createColonist(cx + 0.5, cy + 2 + 0.5, 1, 'pistol', usedNames),
-    createColonist(cx + 1 + 0.5, cy + 2 + 0.5, 2, 'knife', usedNames),
-  ];
+  const starterColonists =
+    presetCrew && presetCrew.length > 0
+      ? presetCrew.map((p, idx) => {
+          const half = Math.floor((presetCrew.length - 1) / 2);
+          return {
+            ...p,
+            x: cx + (idx - half) + 0.5,
+            y: cy + 2 + 0.5,
+            thoughts: p.thoughts.map((t) => ({ ...t })),
+            skills: { ...p.skills },
+            roles: { ...p.roles },
+            path: [],
+          };
+        })
+      : generateStartingCrew(scenario);
 
-  pawns[0].skills.shooting = 10;
-  pawns[0].skills.construction = 9;
-  pawns[1].skills.growing = 10;
-  pawns[1].skills.cooking = 9;
-  pawns[1].skills.intellectual = 10;
-  pawns[2].skills.melee = 10;
-  pawns[2].skills.mining = 9;
-  pawns[2].skills.medical = 9;
+  const pawns: Pawn[] = [...starterColonists];
+
+  // Animated Orbital Drop Pods streaking down on landing (for pod-entry scenarios!)
+  const crashPods: CrashPodAnim[] =
+    scenario !== 'lost_tribe'
+      ? starterColonists.map((c, idx) => ({
+          x: c.x,
+          y: c.y,
+          startX: c.x - 9 - idx * 1.4,
+          startY: c.y - 11 - idx * 0.8,
+          progress: 0,
+          landed: false,
+        }))
+      : [];
 
   // Loyal crashlanded Colony Dog (iconic RimWorld starter pet!)
-  pawns.push({
-    id: uid('pet'),
-    name: 'Rex',
-    faction: 'pet',
-    x: cx - 0.5,
-    y: cy + 1.5,
-    hp: 75,
-    maxHp: 75,
-    bleeding: 0,
-    downed: false,
-    dead: false,
-    skinColor: '#d97706',
-    shirtColor: '#b45309',
-    hairColor: '#78350f',
-    food: 100,
-    rest: 100,
-    mood: 90,
-    targetMood: 90,
-    thoughts: [],
-    mentalBreakUntil: 0,
-    trait: 'Loyal Pet',
-    traitDesc: 'Nuzzles colonists (+5 Mood)',
-    skills: { shooting: 0, melee: 6, construction: 0, mining: 0, growing: 0, cooking: 0, medical: 0, intellectual: 0 },
-    roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
-    weapon: 'club',
-    hasArmor: false,
-    drafted: false,
-    attackCooldown: 0,
-    inCover: false,
-    path: [],
-    job: { type: 'idle', label: 'Following colonists' },
-    carrying: null,
-    facing: 0,
-    bobPhase: 0,
-  });
+  if (scenDef.hasPet) {
+    pawns.push({
+      id: uid('pet'),
+      name: 'Rex',
+      faction: 'pet',
+      x: cx - 0.5,
+      y: cy + 1.5,
+      hp: 75,
+      maxHp: 75,
+      bleeding: 0,
+      downed: false,
+      dead: false,
+      skinColor: '#d97706',
+      shirtColor: '#b45309',
+      hairColor: '#78350f',
+      food: 100,
+      rest: 100,
+      mood: 90,
+      targetMood: 90,
+      thoughts: [],
+      mentalBreakUntil: 0,
+      trait: 'Loyal Pet',
+      traitDesc: 'Nuzzles colonists (+5 Mood)',
+      skills: { shooting: 0, melee: 6, construction: 0, mining: 0, growing: 0, cooking: 0, medical: 0, intellectual: 0 },
+      roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
+      weapon: 'club',
+      hasArmor: false,
+      drafted: false,
+      attackCooldown: 0,
+      inCover: false,
+      path: [],
+      job: { type: 'idle', label: 'Following colonists' },
+      carrying: null,
+      facing: 0,
+      bobPhase: 0,
+    });
+  }
 
   // Spawn 5 roaming Wild Deer around the map for hunting
   const deerOffsets = [
@@ -392,9 +466,149 @@ export function createInitialGameState(
     }
   }
 
+  // Scenario-based starting resources + biome/difficulty balance
+  const res = { ...scenDef.startResources };
+  if (scenario !== 'naked_brutality') {
+    if (biome === 'tundra') res.wood += 20;
+    if (biome === 'desert') res.silver += 50;
+    if (difficulty === 'chill') {
+      res.meal += 4;
+      res.medicine += 2;
+    }
+  }
+
+  // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Every Crashlanding is unique!)
+  const openingRoll = Math.floor(Math.random() * 6);
+  const alerts: GameAlert[] = [];
+  const eventLog: string[] = [];
+  let weather: GameState['weather'] = { type: 'clear', endsAt: 99999 };
+  let trader: GameState['trader'] = {
+    available: false,
+    leavesAt: 0,
+    name: 'Orbital Bulk Goods',
+  };
+  let openingEventTitle = 'Orbital Touchdown';
+
+  if (openingRoll === 0) {
+    // 1. Escape Pod Survivor crashed nearby!
+    openingEventTitle = 'Escape Pod Survivor';
+    const podX = cx + 6 + 0.5;
+    const podY = cy - 4 + 0.5;
+    const used = new Set(pawns.map((p) => p.name));
+    const survivor = createColonist(podX, podY, pawns.length, 'pistol', used);
+    survivor.hp = 24;
+    survivor.downed = true;
+    survivor.bleeding = 0.25;
+    survivor.job = { type: 'idle', label: 'Injured Survivor! Needs Doctor/Medkit' };
+    pawns.push(survivor);
+    crashPods.push({ x: podX, y: podY, startX: podX - 8, startY: podY - 10, progress: 0, landed: false });
+    alerts.push({
+      id: uid('alert'),
+      title: `Opening: Escape Pod (${survivor.name})!`,
+      detail: `Another survivor crashed nearby! Doctor will rescue them or tap them for +Medkit!`,
+      severity: 'good',
+      createdAt: 0,
+      focusX: podX,
+      focusY: podY,
+    });
+    eventLog.push(`D1 07:30 — Escape Pod Crash! ${survivor.name} landed injured near ${colonyName}.`);
+  } else if (openingRoll === 1) {
+    // 2. Orbital Ship Chunk Shower!
+    openingEventTitle = 'Ship Chunk Shower';
+    const dropX = cx - 6 + 0.5;
+    const dropY = cy + 5 + 0.5;
+    groundItems.push(
+      { id: uid('chunk_st'), type: 'steel', amount: 45, x: dropX, y: dropY },
+      { id: uid('chunk_ag'), type: 'silver', amount: 50, x: dropX + 1, y: dropY }
+    );
+    crashPods.push({ x: dropX, y: dropY, startX: dropX - 7, startY: dropY - 9, progress: 0, landed: false });
+    alerts.push({
+      id: uid('alert'),
+      title: 'Opening: Ship Chunk Shower!',
+      detail: 'Glowing orbital hull debris rained down nearby (+45 Steel, +50 Silver to haul!).',
+      severity: 'good',
+      createdAt: 0,
+      focusX: dropX,
+      focusY: dropY,
+    });
+    eventLog.push(`D1 07:30 — Ship Chunk Shower dropped +45 Steel & +50 Silver nearby.`);
+  } else if (openingRoll === 2) {
+    // 3. Passing Orbital Caravan Overhead!
+    openingEventTitle = 'Passing Orbital Trader';
+    trader = { available: true, leavesAt: 110, name: 'Rim Starfarer Guild' };
+    alerts.push({
+      id: uid('alert'),
+      title: 'Opening: Orbital Trader Overhead!',
+      detail: 'Rim Starfarer Guild picked up your distress beacon! Tap Trade for instant Day-1 gear.',
+      severity: 'good',
+      createdAt: 0,
+      focusX: cx,
+      focusY: cy,
+    });
+    eventLog.push(`D1 07:30 — Rim Starfarer Guild hailed ${colonyName} upon touchdown.`);
+  } else if (openingRoll === 3) {
+    // 4. Wild Ambrosia & Berry Grove Sprouted!
+    openingEventTitle = 'Ambrosia Sprout';
+    const gx = cx + 6;
+    const gy = cy + 4;
+    groundItems.push({ id: uid('ambrosia'), type: 'raw_food', amount: 20, x: gx + 0.5, y: gy + 0.5 });
+    for (const c of starterColonists) {
+      c.thoughts.push({ id: 'bountiful_land', label: 'Bountiful landing', moodDelta: 6, expiresAt: 180 });
+    }
+    alerts.push({
+      id: uid('alert'),
+      title: 'Opening: Ambrosia Grove!',
+      detail: 'Lush wild fruit sprouted nearby (+20 Food & +6 Colony Mood!).',
+      severity: 'good',
+      createdAt: 0,
+      focusX: gx,
+      focusY: gy,
+    });
+    eventLog.push(`D1 07:30 — Wild Ambrosia Grove discovered near camp (+20 Food, +6 Mood).`);
+  } else if (openingRoll === 4) {
+    // 5. Refreshing Spring Rain on Arrival!
+    openingEventTitle = 'Spring Rainfront';
+    weather = { type: 'rain', endsAt: 75 };
+    alerts.push({
+      id: uid('alert'),
+      title: 'Opening: Spring Rainfront!',
+      detail: 'Gentle rain greets your landing — rice crops grow 40% faster while it falls!',
+      severity: 'info',
+      createdAt: 0,
+      focusX: cx,
+      focusY: cy,
+    });
+    eventLog.push(`D1 07:30 — Gentle Spring Rainfront welcomed ${colonyName} (+40% crop speed).`);
+  } else {
+    // 6. Ancient Distress Cache Signal!
+    openingEventTitle = 'Ancient Cache Signal';
+    const sx = cx - 7 + 0.5;
+    const sy = cy - 4 + 0.5;
+    groundItems.push(
+      { id: uid('cache_med'), type: 'medicine', amount: 4, x: sx, y: sy },
+      { id: uid('cache_meal'), type: 'meal', amount: 6, x: sx + 1, y: sy }
+    );
+    alerts.push({
+      id: uid('alert'),
+      title: 'Opening: Ancient Distress Cache!',
+      detail: 'Your scanner pinpointed emergency rations & medkits nearby (+6 Meals, +4 Meds)!',
+      severity: 'good',
+      createdAt: 0,
+      focusX: sx,
+      focusY: sy,
+    });
+    eventLog.push(`D1 07:30 — Ancient Distress Cache located near camp (+6 Meals, +4 Meds).`);
+  }
+
+  eventLog.push(
+    `D1 07:30 — ${scenDef.name}: ${starterColonists.length} colonist${starterColonists.length > 1 ? 's' : ''} landed in ${colonyName}.`
+  );
+
   return {
     version: 2,
     colonyName,
+    scenario,
+    openingEventTitle,
     biome,
     difficulty,
     width: w,
@@ -406,35 +620,16 @@ export function createInitialGameState(
     particles: [],
     decals: [],
     floatingTexts: [],
-    screenShake: 0,
-    resources: {
-      wood: biome === 'tundra' ? 150 : biome === 'desert' ? 140 : 130,
-      steel: biome === 'desert' ? 100 : biome === 'tundra' ? 95 : 80,
-      stone: 45,
-      raw_food: 16,
-      meal: difficulty === 'chill' ? 14 : 10,
-      medicine: difficulty === 'chill' ? 10 : 8,
-      silver: biome === 'desert' ? 180 : 120,
-    },
-    alerts: [
-      {
-        id: uid('alert'),
-        title: 'Crashlanded!',
-        detail: 'Build beds & defenses, research tech, and eventually launch the Escape Ship!',
-        severity: 'info',
-        createdAt: 0,
-        focusX: cx,
-        focusY: cy,
-      },
-    ],
-    eventLog: [
-      'D1 07:30 — Crashlanded! Three colonists and Rex the dog survived the orbital drop.',
-    ],
+    crashPods,
+    screenShake: crashPods.length > 0 ? 6 : 0,
+    resources: res,
+    alerts,
+    eventLog,
     gameTime: 0,
     day: 1,
     hour: 7.5,
     speed: 1,
-    weather: { type: 'clear', endsAt: 99999 },
+    weather,
     research: {
       activeTech: 'stonecutting',
       progress: {
@@ -452,11 +647,7 @@ export function createInitialGameState(
         starship: false,
       },
     },
-    trader: {
-      available: false,
-      leavesAt: 0,
-      name: 'Orbital Bulk Goods',
-    },
+    trader,
     shipLaunch: {
       active: false,
       progress: 0,

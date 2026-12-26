@@ -10,6 +10,7 @@ export type TerrainType =
 
 export type BiomeType = 'temperate' | 'desert' | 'tundra';
 export type DifficultyType = 'chill' | 'classic' | 'merciless';
+export type ScenarioType = 'crashlanded' | 'lost_tribe' | 'rich_explorer' | 'naked_brutality';
 
 export type NaturalObjectType =
   | 'none'
@@ -314,9 +315,20 @@ export interface ActiveQuest {
   expiresAt: number;
 }
 
+export interface CrashPodAnim {
+  x: number;
+  y: number;
+  startX: number;
+  startY: number;
+  progress: number; // 0..1
+  landed: boolean;
+}
+
 export interface GameState {
   version: number;
   colonyName: string;
+  scenario?: ScenarioType;
+  openingEventTitle?: string;
   biome: BiomeType;
   difficulty: DifficultyType;
   width: number;
@@ -328,6 +340,7 @@ export interface GameState {
   particles: Particle[];
   decals: GroundDecal[];
   floatingTexts: FloatingText[];
+  crashPods?: CrashPodAnim[];
   screenShake: number;
   resources: Record<ResourceType, number>;
   alerts: GameAlert[];

@@ -34,17 +34,17 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const rallyActive = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
 
   return (
-    <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-40 flex items-center justify-center p-3">
-      <div className="w-full max-w-xl max-h-[88vh] flex flex-col bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 bg-[#090c10]/80 backdrop-blur-sm z-40 flex items-center justify-center p-3">
+      <div className="w-full max-w-xl max-h-[88vh] flex flex-col rim-panel-warm rounded-xl overflow-hidden">
         {/* Header Tabs */}
-        <div className="flex items-center justify-between px-3 py-2 bg-slate-950/70 border-b border-slate-800">
+        <div className="flex items-center justify-between px-3 py-2 bg-[#11151b]/90 border-b border-white/10">
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => setTab('research')}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                 tab === 'research'
-                  ? 'bg-purple-500 text-slate-950'
-                  : 'bg-slate-800 text-slate-300 hover:text-white'
+                  ? 'rim-btn-brass'
+                  : 'rim-btn-steel text-[#b8c2d1]'
               }`}
             >
               <FlaskConical className="w-3.5 h-3.5" />
@@ -54,8 +54,8 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
               onClick={() => setTab('trade')}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                 tab === 'trade'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'bg-slate-800 text-slate-300 hover:text-white'
+                  ? 'rim-btn-brass'
+                  : 'rim-btn-steel text-[#b8c2d1]'
               }`}
             >
               <Coins className="w-3.5 h-3.5" />
@@ -66,8 +66,8 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
               onClick={() => setTab('colony')}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                 tab === 'colony'
-                  ? 'bg-sky-400 text-slate-950'
-                  : 'bg-slate-800 text-slate-300 hover:text-white'
+                  ? 'rim-btn-brass'
+                  : 'rim-btn-steel text-[#b8c2d1]'
               }`}
             >
               <Users className="w-3.5 h-3.5" />
@@ -76,7 +76,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="p-1 rounded-lg text-[#9aa6b8] hover:bg-white/10 hover:text-white"
             aria-label="Close panel"
           >
             <X className="w-4 h-4" />

@@ -2442,6 +2442,40 @@ export function stepSimulation(state: GameState, rawDt: number) {
   const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
 
   state.gameTime += dt;
+
+  // Animate streaking orbital drop pods on Crashlanding!
+  if (state.crashPods && state.crashPods.length > 0) {
+    let anyActive = false;
+    for (const pod of state.crashPods) {
+      if (pod.landed) continue;
+      pod.progress = Math.min(1, pod.progress + rawDt * 0.95);
+      const cx = pod.startX + (pod.x - pod.startX) * pod.progress;
+      const cy = pod.startY + (pod.y - pod.startY) * pod.progress;
+      if (Math.random() < 0.7) {
+        spawnParticles(state, cx, cy, '#f97316', 1, 1.4);
+      }
+      if (pod.progress >= 1) {
+        pod.landed = true;
+        sound.play('droppod');
+        state.screenShake = Math.min(8, state.screenShake + 4.5);
+        spawnParticles(state, pod.x, pod.y, '#94a3b8', 14, 3.2);
+        spawnParticles(state, pod.x, pod.y, '#f97316', 10, 2.6);
+        state.decals.push({
+          x: pod.x,
+          y: pod.y,
+          radius: 13,
+          color: 'rgba(15, 23, 42, 0.45)',
+          life: 40,
+          maxLife: 40,
+        });
+      } else {
+        anyActive = true;
+      }
+    }
+    if (!anyActive) {
+      state.crashPods = [];
+    }
+  }
   const totalDays = state.gameTime / SECONDS_PER_DAY;
   const newDay = Math.floor(totalDays) + 1;
   if (newDay > state.day) {

@@ -68,7 +68,7 @@ import {
   triggerStorytellerEvent,
   useFieldMedkit,
 } from './game/engine';
-import { createInitialGameState } from './game/mapGen';
+import { createInitialGameState, generateStartingCrew } from './game/mapGen';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import { clearSaveGame, loadGameState, saveGameState } from './game/storage';
@@ -77,7 +77,9 @@ import {
   BiomeType,
   DifficultyType,
   GameState,
+  Pawn,
   RoleType,
+  ScenarioType,
   StructureType,
   TechId,
   WeaponType,
@@ -85,6 +87,7 @@ import {
 import { GameCanvas } from './components/GameCanvas';
 import { ColonistInspector } from './components/ColonistInspector';
 import { ResearchTradeModal } from './components/ResearchTradeModal';
+import { TitleDashboard } from './components/TitleDashboard';
 
 function formatClock(hour: number): string {
   const h = Math.floor(hour) % 24;
@@ -109,8 +112,10 @@ export function App() {
   const [colonyNameInput, setColonyNameInput] = useState('New Horizon');
   const [selectedBiome, setSelectedBiome] = useState<BiomeType>('temperate');
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
+  const [selectedScenario, setSelectedScenario] = useState<ScenarioType>('crashlanded');
+  const [startingCrew, setStartingCrew] = useState<Pawn[]>(() => generateStartingCrew('crashlanded'));
 
-  const stateRef = useRef<GameState>(createInitialGameState('New Horizon', 'temperate', 'classic'));
+  const stateRef = useRef<GameState>(createInitialGameState('New Horizon', 'temperate', 'classic', 'crashlanded'));
   const cameraRef = useRef<Camera>({
     x: (stateRef.current.width * TILE_SIZE) / 2,
     y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -217,7 +222,13 @@ export function App() {
   const startNewColony = () => {
     clearSaveGame();
     const cleanName = colonyNameInput.trim() || 'New Horizon';
-    stateRef.current = createInitialGameState(cleanName, selectedBiome, selectedDifficulty);
+    stateRef.current = createInitialGameState(
+      cleanName,
+      selectedBiome,
+      selectedDifficulty,
+      selectedScenario,
+      startingCrew
+    );
     cameraRef.current = {
       x: (stateRef.current.width * TILE_SIZE) / 2,
       y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -228,7 +239,7 @@ export function App() {
     setOpenDrawer('none');
     setModalTab('none');
     setStarted(true);
-    sound.play('good');
+    sound.play(selectedScenario === 'lost_tribe' ? 'good' : 'droppod');
     forceUiRefresh();
   };
 
@@ -316,56 +327,56 @@ export function App() {
       {/* TOP HUD BAR */}
       {started && (
         <div className="pointer-events-none absolute top-0 left-0 right-0 px-1.5 py-1 flex items-start justify-between gap-1.5 z-20">
-          {/* Left: Compact Resource Strip + Milestone & Power Pill */}
+          {/* Left: Compact Resource Strip + Milestone, Power, Wealth & Temp Pill */}
           <div className="flex flex-col items-start gap-1 shrink-0">
-            <div className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[10px] font-semibold">
-              <span className="flex items-center gap-0.5 text-amber-400" title="Wood">
+            <div className="pointer-events-auto flex items-center gap-1.5 rim-panel rounded-lg px-2 py-1 text-[10px] rim-mono font-bold">
+              <span className="flex items-center gap-0.5 text-[#e6b365]" title="Wood">
                 <Trees className="w-3 h-3" />
                 {state.resources.wood}
               </span>
-              <span className="flex items-center gap-0.5 text-sky-300" title="Steel">
+              <span className="flex items-center gap-0.5 text-[#93c5fd]" title="Steel">
                 <Gem className="w-3 h-3" />
                 {state.resources.steel}
               </span>
-              <span className="flex items-center gap-0.5 text-slate-300" title="Stone">
+              <span className="flex items-center gap-0.5 text-[#cbd5e1]" title="Stone">
                 <Mountain className="w-3 h-3" />
                 {state.resources.stone}
               </span>
-              <span className="flex items-center gap-0.5 text-emerald-400" title="Raw Food">
+              <span className="flex items-center gap-0.5 text-[#6ee7b7]" title="Raw Food">
                 <Sprout className="w-3 h-3" />
                 {state.resources.raw_food}
               </span>
-              <span className="flex items-center gap-0.5 text-orange-400" title="Meals">
+              <span className="flex items-center gap-0.5 text-[#fdba74]" title="Meals">
                 <UtensilsCrossed className="w-3 h-3" />
                 {state.resources.meal}
               </span>
-              <span className="flex items-center gap-0.5 text-rose-400" title="Medicine">
+              <span className="flex items-center gap-0.5 text-[#fda4af]" title="Medicine">
                 <HeartPulse className="w-3 h-3" />
                 {state.resources.medicine}
               </span>
-              <span className="flex items-center gap-0.5 text-yellow-300" title="Silver">
+              <span className="flex items-center gap-0.5 text-[#fde68a]" title="Silver">
                 <Coins className="w-3 h-3" />
                 {state.resources.silver}
               </span>
             </div>
 
-            {/* Compact Milestone Tracker, Power Grid & Wealth Pill (hidden while active tool hint is shown) */}
+            {/* Compact Milestone Tracker, Power Grid, Wealth & Temperature Pill (hidden while active tool hint is shown) */}
             {activeTool.category === 'select' && (
               <div className="pointer-events-auto flex items-center gap-1 flex-wrap">
-                <div className="bg-slate-900/82 backdrop-blur border border-slate-700/70 rounded-lg px-2 py-0.5 text-[10px] text-slate-200 flex items-center gap-1.5 shadow">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                <div className="rim-panel rounded-md px-2 py-0.5 text-[10px] text-[#ebe6dc] flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#e2a84b]" />
                   <span className="font-semibold">{milestone.label}</span>
-                  <span className="text-amber-300 font-mono font-bold">
+                  <span className="text-[#e6ba6e] rim-mono font-bold">
                     {milestone.done}/{milestone.total}
                   </span>
                 </div>
 
                 {(power.generated > 0 || power.demand > 0) && (
                   <div
-                    className={`backdrop-blur border rounded-lg px-1.5 py-0.5 text-[10px] font-bold flex items-center gap-0.5 shadow ${
+                    className={`border rounded-md px-1.5 py-0.5 text-[10px] rim-mono font-bold flex items-center gap-0.5 shadow ${
                       power.powered
-                        ? 'bg-sky-950/80 border-sky-500/60 text-sky-300'
-                        : 'bg-amber-950/80 border-amber-500/60 text-amber-300'
+                        ? 'bg-[#152532]/90 border-[#56a8d8]/50 text-[#9dd6f7]'
+                        : 'bg-[#2c2115]/90 border-[#e2a84b]/60 text-[#f3ce8d]'
                     }`}
                     title="Colony Power Grid (+35% boost when powered!)"
                   >
@@ -374,19 +385,19 @@ export function App() {
                 )}
 
                 <div
-                  className="bg-slate-900/78 border border-slate-700/60 rounded-lg px-1.5 py-0.5 text-[10px] text-slate-300 font-mono"
+                  className="rim-panel rounded-md px-1.5 py-0.5 text-[10px] text-[#cfd7e3] rim-mono"
                   title="Colony Wealth"
                 >
                   ${wealth}
                 </div>
 
                 <div
-                  className={`border rounded-lg px-1.5 py-0.5 text-[10px] font-mono font-bold ${
+                  className={`border rounded-md px-1.5 py-0.5 text-[10px] rim-mono font-bold ${
                     ambientTemp <= 5
-                      ? 'bg-sky-950/85 border-sky-500/60 text-sky-300'
+                      ? 'bg-[#132536]/90 border-[#60b6e8]/55 text-[#9ed8f9]'
                       : ambientTemp >= 36
-                        ? 'bg-orange-950/85 border-orange-500/60 text-orange-300'
-                        : 'bg-slate-900/78 border-slate-700/60 text-emerald-300'
+                        ? 'bg-[#331d12]/90 border-[#ea7a3d]/55 text-[#fdbb8c]'
+                        : 'rim-panel text-[#9ae6b4]'
                   }`}
                   title="Ambient Outdoor Temperature (Build Campfires in cold, Floors indoors in heat)"
                 >
@@ -399,7 +410,7 @@ export function App() {
                       startShipLaunch(stateRef.current);
                       forceUiRefresh();
                     }}
-                    className="animate-pulse flex items-center gap-1 bg-cyan-400 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-lg shadow-lg"
+                    className="animate-pulse flex items-center gap-1 rim-btn-brass font-black text-[10px] px-2 py-0.5 rounded-md"
                   >
                     <Rocket className="w-3 h-3" /> Launch Ship!
                   </button>
@@ -408,13 +419,17 @@ export function App() {
             )}
           </div>
 
-          {/* Center: Iconic RimWorld Colonist Portrait Bar (safe centering, never clips left/right) */}
+          {/* Center: Iconic RimWorld Colonist Portrait Bar with Real Pawn Avatars */}
           <div className="pointer-events-none flex-1 min-w-0 flex justify-center overflow-hidden">
             <div className="pointer-events-auto max-w-full flex items-center gap-1 overflow-x-auto px-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {colonists.map((c) => {
                 const isSel = selectedPawnIds.includes(c.id);
-                const moodBg =
-                  c.mood >= 60 ? 'border-emerald-400' : c.mood >= 32 ? 'border-amber-400' : 'border-rose-500';
+                const moodBorder =
+                  c.mood >= 60
+                    ? 'border-[#54a873]/75'
+                    : c.mood >= 32
+                      ? 'border-[#d99b43]/80'
+                      : 'border-[#dc4c4c]/90';
                 return (
                   <button
                     key={c.id}
@@ -425,18 +440,31 @@ export function App() {
                       setOpenDrawer('none');
                       sound.play('click');
                     }}
-                    className={`relative flex flex-col items-center px-1.5 py-0.5 rounded-lg bg-slate-900/90 backdrop-blur border-2 transition shrink-0 ${
-                      isSel ? 'border-yellow-300 shadow-lg' : moodBg
+                    className={`relative flex flex-col items-center px-1.5 py-0.5 rounded-lg bg-[#161b22]/94 backdrop-blur border-2 transition shrink-0 shadow-md ${
+                      isSel ? 'border-[#e8ba63] ring-1 ring-[#e8ba63]/50' : moodBorder
                     }`}
                   >
-                    <div className="flex items-center gap-0.5">
-                      <span
-                        className="w-2 h-2 rounded-full border border-black/40 shrink-0"
-                        style={{ backgroundColor: c.shirtColor }}
-                      />
-                      <span className="text-[9.5px] font-bold text-slate-100 leading-tight">{c.name}</span>
+                    <div className="flex items-center gap-1">
+                      {/* Mini RimWorld Pawn Silhouette Avatar */}
+                      <span className="relative w-3.5 h-3.5 rounded-sm bg-[#0f1318] border border-white/15 shrink-0 overflow-hidden inline-flex items-center justify-center">
+                        <span
+                          className="absolute bottom-0 w-2.5 h-1.5 rounded-t-full"
+                          style={{ backgroundColor: c.shirtColor }}
+                        />
+                        <span
+                          className="absolute top-0.5 w-2 h-2 rounded-full"
+                          style={{ backgroundColor: c.skinColor }}
+                        />
+                        <span
+                          className="absolute top-0 w-2 h-1 rounded-t-full"
+                          style={{ backgroundColor: c.hairColor }}
+                        />
+                      </span>
+                      <span className="text-[9.5px] font-bold text-[#f3efe6] leading-tight">
+                        {c.name}
+                      </span>
                       {c.drafted && (
-                        <span className="bg-sky-500 text-slate-950 text-[8px] font-black px-0.5 rounded leading-tight">
+                        <span className="bg-[#e2a84b] text-[#12151a] text-[8px] font-black px-0.5 rounded leading-tight">
                           ⚔
                         </span>
                       )}
@@ -456,22 +484,22 @@ export function App() {
                         </span>
                       )}
                     </div>
-                    <div className="w-8 h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                    <div className="w-9 h-1 bg-[#0b0e12] rounded-full mt-0.5 overflow-hidden">
                       <div
                         className="h-full"
                         style={{
                           width: `${(c.hp / c.maxHp) * 100}%`,
-                          backgroundColor: c.hp / c.maxHp > 0.45 ? '#22c55e' : '#ef4444',
+                          backgroundColor: c.hp / c.maxHp > 0.45 ? '#4ade80' : '#ef4444',
                         }}
                       />
                     </div>
-                    <div className="w-8 h-[2.5px] bg-slate-800 rounded-full mt-[1.5px] overflow-hidden">
+                    <div className="w-9 h-[2.5px] bg-[#0b0e12] rounded-full mt-[1.5px] overflow-hidden">
                       <div
                         className="h-full"
                         style={{
                           width: `${Math.max(4, Math.min(100, c.mood))}%`,
                           backgroundColor:
-                            c.mood >= 60 ? '#38bdf8' : c.mood >= 32 ? '#f59e0b' : '#ef4444',
+                            c.mood >= 60 ? '#60b6e8' : c.mood >= 32 ? '#e2a84b' : '#ef4444',
                         }}
                       />
                     </div>
@@ -483,9 +511,9 @@ export function App() {
 
           {/* Right: Day/Time, Speed Controls & Utility Buttons */}
           <div className="pointer-events-auto flex items-center gap-0.5 shrink-0">
-            <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-1.5 py-1 shadow-lg text-[10.5px]">
+            <div className="flex items-center gap-1 rim-panel rounded-lg px-1.5 py-1 text-[10.5px]">
               {state.weather.type === 'solar_flare' ? (
-                <Zap className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                <Zap className="w-3.5 h-3.5 text-[#e2a84b] animate-pulse" />
               ) : state.weather.type === 'cold_snap' ? (
                 <Snowflake className="w-3.5 h-3.5 text-sky-300 animate-pulse" />
               ) : state.weather.type === 'heatwave' ? (
@@ -495,12 +523,12 @@ export function App() {
               ) : isNight ? (
                 <Moon className="w-3.5 h-3.5 text-indigo-300" />
               ) : (
-                <Sun className="w-3.5 h-3.5 text-amber-400" />
+                <Sun className="w-3.5 h-3.5 text-[#e2a84b]" />
               )}
-              <span className="font-bold text-slate-100">D{state.day}</span>
-              <span className="text-slate-300 font-mono">{formatClock(state.hour)}</span>
+              <span className="font-bold text-[#f3efe6]">D{state.day}</span>
+              <span className="text-[#c5cedb] rim-mono">{formatClock(state.hour)}</span>
 
-              <div className="flex items-center gap-0.5 ml-0.5 pl-1 border-l border-slate-700">
+              <div className="flex items-center gap-0.5 ml-0.5 pl-1 border-l border-white/15">
                 {([0, 1, 2, 3] as const).map((spd) => {
                   const isRaidAutoPaused = spd === 0 && state.speed === 0 && hostilesCount > 0;
                   return (
@@ -520,10 +548,10 @@ export function App() {
                       }
                       className={`px-1 py-0.5 rounded text-[10px] font-bold transition ${
                         isRaidAutoPaused
-                          ? 'bg-rose-500 text-white animate-pulse'
+                          ? 'bg-rose-600 text-white animate-pulse'
                           : state.speed === spd
-                            ? 'bg-amber-400 text-slate-950'
-                            : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                            ? 'rim-btn-brass'
+                            : 'text-[#9aa6b8] hover:bg-white/10 hover:text-white'
                       }`}
                     >
                       {spd === 0 ? (
@@ -543,7 +571,7 @@ export function App() {
 
             <button
               onClick={handleSave}
-              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-lg rim-btn-steel"
               title="Save Colony"
             >
               <Save className="w-3 h-3" />
@@ -553,7 +581,7 @@ export function App() {
                 sound.muted = !muted;
                 setMuted(!muted);
               }}
-              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-lg rim-btn-steel"
               title="Toggle Sound"
             >
               {muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
@@ -566,7 +594,7 @@ export function App() {
                   document.exitFullscreen?.().catch(() => {});
                 }
               }}
-              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-lg rim-btn-steel"
               title="Toggle Fullscreen"
             >
               <Maximize2 className="w-3 h-3" />
@@ -576,7 +604,7 @@ export function App() {
                 setShowHelp(true);
                 sound.play('click');
               }}
-              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-lg rim-btn-steel"
               title="Controls & Guide"
             >
               <HelpCircle className="w-3 h-3" />
@@ -588,8 +616,8 @@ export function App() {
                 setStarted(false);
                 sound.play('click');
               }}
-              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
-              title="Main Menu / Switch Biome"
+              className="p-1.5 rounded-lg rim-btn-steel"
+              title="Main Menu / Switch Scenario"
             >
               <Home className="w-3 h-3" />
             </button>
@@ -763,7 +791,7 @@ export function App() {
       )}
 
       {/* BOTTOM-LEFT INSPECTOR CARD */}
-      {started && selectedPawn && (
+      {started && selectedPawn && openDrawer === 'none' && (
         <div className="pointer-events-none absolute bottom-16 left-2 z-20">
           <ColonistInspector
             pawn={selectedPawn}
@@ -813,7 +841,7 @@ export function App() {
 
       {/* BOTTOM-LEFT 1-TAP QUICK-ACTION FOR TAPPED STRUCTURE OR RESOURCE TILE */}
       {started && !selectedPawn && inspectedTile && (
-        <div className="pointer-events-auto absolute bottom-16 left-2 z-20 bg-slate-900/94 backdrop-blur-md border border-slate-700 rounded-xl px-3 py-2 shadow-2xl flex items-center gap-2 max-w-[300px]">
+        <div className="pointer-events-auto absolute bottom-16 left-2 z-20 rim-panel rounded-xl px-3 py-2 flex items-center gap-2 max-w-[300px]">
           {inspectedTile.structure ? (
             <>
               <div className="min-w-0">
@@ -890,7 +918,7 @@ export function App() {
                   setQuickTile(null);
                   forceUiRefresh();
                 }}
-                className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black text-[11px]"
+                className="px-2.5 py-1 rounded-lg rim-btn-brass text-[11px]"
               >
                 {inspectedTile.natural === 'tree'
                   ? 'Chop'
@@ -927,9 +955,9 @@ export function App() {
 
       {/* BOTTOM SUB-DRAWER (Orders / Build / Zones) */}
       {started && openDrawer !== 'none' && (
-        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-285px)] bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
+        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-285px)] rim-panel rounded-xl p-1.5 z-20 flex items-center gap-1.5 overflow-x-auto">
           {openDrawer === 'build' && (
-            <div className="flex items-center gap-1 pr-1.5 mr-0.5 border-r border-slate-700 shrink-0">
+            <div className="flex items-center gap-1 pr-1.5 mr-0.5 border-r border-slate-700/80 shrink-0">
               {(
                 [
                   { id: 'all', label: 'All' },
@@ -946,8 +974,8 @@ export function App() {
                   }}
                   className={`px-2 py-1 rounded-lg text-[10px] font-black transition ${
                     buildCat === cat.id
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'bg-slate-800 text-slate-400 hover:text-white'
+                      ? 'rim-btn-brass'
+                      : 'rim-btn-steel text-slate-400 hover:text-white'
                   }`}
                 >
                   {cat.label}
@@ -1070,20 +1098,20 @@ export function App() {
         </div>
       )}
 
-      {/* BOTTOM MAIN THUMB DOCK */}
+      {/* BOTTOM MAIN THUMB DOCK (RimWorld Architect Bar) */}
       {started && (
         <div className="pointer-events-none absolute bottom-2 left-0 right-0 flex items-center justify-center z-20 px-2">
-          <div className="pointer-events-auto flex items-center gap-1 bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-2xl p-1 shadow-2xl">
+          <div className="pointer-events-auto flex items-center gap-1 rim-panel-warm rounded-xl p-1">
             <button
               onClick={() => {
                 setActiveTool({ category: 'select' });
                 setOpenDrawer('none');
                 sound.play('click');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
                 activeTool.category === 'select'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-800'
+                  ? 'rim-btn-brass'
+                  : 'text-[#cfd6e0] hover:bg-white/10 hover:text-white'
               }`}
             >
               <MousePointer2 className="w-3.5 h-3.5" />
@@ -1097,10 +1125,10 @@ export function App() {
                 if (next === 'orders') setActiveTool({ category: 'orders', action: 'chop' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
                 openDrawer === 'orders' || activeTool.category === 'orders'
-                  ? 'bg-sky-500 text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-800'
+                  ? 'rim-btn-brass'
+                  : 'text-[#cfd6e0] hover:bg-white/10 hover:text-white'
               }`}
             >
               <Axe className="w-3.5 h-3.5" />
@@ -1114,10 +1142,10 @@ export function App() {
                 if (next === 'build') setActiveTool({ category: 'build', structure: 'wood_wall' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
                 openDrawer === 'build' || activeTool.category === 'build'
-                  ? 'bg-orange-400 text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-800'
+                  ? 'rim-btn-brass'
+                  : 'text-[#cfd6e0] hover:bg-white/10 hover:text-white'
               }`}
             >
               <Hammer className="w-3.5 h-3.5" />
@@ -1131,26 +1159,26 @@ export function App() {
                 if (next === 'zones') setActiveTool({ category: 'zones', zone: 'grow' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
                 openDrawer === 'zones' || activeTool.category === 'zones'
-                  ? 'bg-emerald-400 text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-800'
+                  ? 'rim-btn-brass'
+                  : 'text-[#cfd6e0] hover:bg-white/10 hover:text-white'
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
               Zones
             </button>
 
-            <div className="w-px h-6 bg-slate-700 mx-0.5" />
+            <div className="w-px h-5 bg-white/15 mx-0.5" />
 
             <button
               onClick={() => {
                 setModalTab('research');
                 sound.play('click');
               }}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-purple-300 hover:bg-purple-950/60 border border-purple-800/50 transition"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold rim-btn-steel text-[#e8dfcf]"
             >
-              <FlaskConical className="w-3.5 h-3.5" />
+              <FlaskConical className="w-3.5 h-3.5 text-[#c0a2f5]" />
               Tech
             </button>
 
@@ -1159,13 +1187,13 @@ export function App() {
                 setModalTab('trade');
                 sound.play('click');
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
                 state.trader.available
-                  ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                  : 'text-amber-300 hover:bg-amber-950/50 border-amber-800/50'
+                  ? 'bg-[#193326] border-[#54b87d] text-[#d5fce4]'
+                  : 'rim-btn-steel text-[#f1d39a]'
               }`}
             >
-              <Coins className="w-3.5 h-3.5" />
+              <Coins className="w-3.5 h-3.5 text-[#e2a84b]" />
               Trade
             </button>
 
@@ -1180,10 +1208,10 @@ export function App() {
                 }
                 forceUiRefresh();
               }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
                 anyDrafted
-                  ? 'bg-rose-500 text-white shadow-md shadow-rose-500/30'
-                  : 'bg-slate-800 text-rose-300 hover:bg-rose-950/80 border border-rose-800/60'
+                  ? 'bg-[#b92c2c] border border-[#f87171]/60 text-white shadow-md'
+                  : 'bg-[#2a1719] text-[#fca5a5] hover:bg-[#3c1e22] border border-[#b92c2c]/60'
               }`}
             >
               <Crosshair className="w-3.5 h-3.5" />
@@ -1320,150 +1348,41 @@ export function App() {
         </div>
       )}
 
-      {/* START / TITLE OVERLAY */}
+      {/* AAA RIMWORLD FRONTIER TITLE DASHBOARD */}
       {!started && (
-        <div className="fixed inset-0 bg-slate-950/78 backdrop-blur-sm z-40 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-slate-900/95 border border-slate-700/90 rounded-2xl p-4 shadow-2xl">
-            <div className="flex items-center justify-between gap-2 mb-2.5">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg shadow-orange-600/30 shrink-0">
-                  <Flame className="w-5 h-5 text-slate-950" />
-                </div>
-                <div className="min-w-0">
-                  <h1 className="text-lg font-black tracking-tight text-white leading-tight">RIMFRONT</h1>
-                  <p className="text-[10.5px] text-amber-300/90 font-medium truncate">
-                    RimWorld Survival · Mobile Landscape
-                  </p>
-                </div>
-              </div>
-              {/* Custom Colony Name + Dice Randomizer */}
-              <div className="flex items-center gap-1 bg-slate-950/80 border border-slate-700 rounded-xl px-2 py-1 shrink-0">
-                <input
-                  type="text"
-                  value={colonyNameInput}
-                  maxLength={18}
-                  onChange={(e) => setColonyNameInput(e.target.value)}
-                  aria-label="Colony Name"
-                  placeholder="Colony Name"
-                  className="w-24 sm:w-28 bg-transparent text-[11px] font-bold text-slate-100 outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const others = COLONY_NAME_PRESETS.filter((n) => n !== colonyNameInput);
-                    setColonyNameInput(others[Math.floor(Math.random() * others.length)]);
-                    sound.play('click');
-                  }}
-                  title="Randomize Colony Name"
-                  className="text-xs hover:scale-110 transition px-0.5"
-                >
-                  🎲
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 mb-3 text-[10.5px]">
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
-                <div className="font-bold text-amber-300 mb-0.5">1. Survive & Explore</div>
-                <p className="text-slate-300 leading-snug">
-                  Loot Ancient Ruins, chop, mine, hunt deer, farm rice & manage temp/mood.
-                </p>
-              </div>
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
-                <div className="font-bold text-sky-300 mb-0.5">2. Draft & Defend</div>
-                <p className="text-slate-300 leading-snug">
-                  Auto-Pause raids, line up behind sandbags, Spike Traps, Turrets & Mortars.
-                </p>
-              </div>
-              <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
-                <div className="font-bold text-purple-300 mb-0.5">3. Research & Escape</div>
-                <p className="text-slate-300 leading-snug">
-                  Solar+Battery grid, Bionics, Orbital Trade & launch the Escape Ship!
-                </p>
-              </div>
-            </div>
-
-            {/* Biome & RimWorld Storyteller Selector */}
-            <div className="grid grid-cols-2 gap-2 mb-3 text-[11px]">
-              <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
-                  Landing Biome
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {(
-                    [
-                      { id: 'temperate', label: 'Forest' },
-                      { id: 'desert', label: 'Desert' },
-                      { id: 'tundra', label: 'Tundra' },
-                    ] as const
-                  ).map((b) => (
-                    <button
-                      key={b.id}
-                      onClick={() => {
-                        setSelectedBiome(b.id);
-                        sound.play('click');
-                      }}
-                      className={`py-1 rounded-lg font-bold text-[10px] border transition ${
-                        selectedBiome === b.id
-                          ? 'bg-emerald-400 text-slate-950 border-emerald-300'
-                          : 'bg-slate-900/70 text-slate-300 border-slate-700'
-                      }`}
-                    >
-                      {b.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
-                  AI Storyteller
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {(
-                    [
-                      { id: 'chill', label: 'Phoebe' },
-                      { id: 'classic', label: 'Cassandra' },
-                      { id: 'merciless', label: 'Randy' },
-                    ] as const
-                  ).map((d) => (
-                    <button
-                      key={d.id}
-                      onClick={() => {
-                        setSelectedDifficulty(d.id);
-                        sound.play('click');
-                      }}
-                      className={`py-1 rounded-lg font-bold text-[10px] border transition ${
-                        selectedDifficulty === d.id
-                          ? 'bg-amber-400 text-slate-950 border-amber-300'
-                          : 'bg-slate-900/70 text-slate-300 border-slate-700'
-                      }`}
-                    >
-                      {d.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <button
-                onClick={startNewColony}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-black text-sm shadow-lg shadow-orange-500/25 hover:brightness-110 transition"
-              >
-                Crashland New Colony
-              </button>
-              {hasSavedGame && (
-                <button
-                  onClick={continueSavedColony}
-                  className="py-2.5 px-4 rounded-xl bg-slate-800 border border-slate-600 text-slate-100 font-bold text-sm hover:bg-slate-700 transition"
-                >
-                  Continue Saved
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <TitleDashboard
+          colonyName={colonyNameInput}
+          onColonyNameChange={setColonyNameInput}
+          onRandomizeName={() => {
+            const others = COLONY_NAME_PRESETS.filter((n) => n !== colonyNameInput);
+            setColonyNameInput(others[Math.floor(Math.random() * others.length)]);
+            sound.play('click');
+          }}
+          selectedScenario={selectedScenario}
+          onSelectScenario={(sc) => {
+            setSelectedScenario(sc);
+            setStartingCrew(generateStartingCrew(sc));
+            sound.play('click');
+          }}
+          selectedBiome={selectedBiome}
+          onSelectBiome={(b) => {
+            setSelectedBiome(b);
+            sound.play('click');
+          }}
+          selectedDifficulty={selectedDifficulty}
+          onSelectDifficulty={(d) => {
+            setSelectedDifficulty(d);
+            sound.play('click');
+          }}
+          startingCrew={startingCrew}
+          onRerollCrew={() => {
+            setStartingCrew(generateStartingCrew(selectedScenario));
+            sound.play('click');
+          }}
+          hasSavedGame={hasSavedGame}
+          onStartNew={startNewColony}
+          onContinueSaved={continueSavedColony}
+        />
       )}
 
       {/* VICTORY OVERLAY */}

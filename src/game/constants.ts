@@ -1,4 +1,4 @@
-import { ResourceType, RoleType, StructureType, TechId, WeaponType } from './types';
+import { ResourceType, RoleType, ScenarioType, StructureType, TechId, WeaponType } from './types';
 
 export const MAP_WIDTH = 54;
 export const MAP_HEIGHT = 36;
@@ -588,4 +588,60 @@ export const TRADE_OFFERS: TradeOffer[] = [
   { id: 'buy_steel', label: 'Buy 35 Steel', give: { type: 'silver', amount: 65 }, receive: { type: 'steel', amount: 35 } },
   { id: 'buy_meds', label: 'Buy 4 Medicine', give: { type: 'silver', amount: 70 }, receive: { type: 'medicine', amount: 4 } },
   { id: 'buy_meals', label: 'Buy 6 Meals', give: { type: 'silver', amount: 55 }, receive: { type: 'meal', amount: 6 } },
+];
+
+export interface ScenarioDef {
+  id: ScenarioType;
+  name: string;
+  tag: string;
+  pawnsCount: number;
+  summary: string;
+  weapons: WeaponType[];
+  hasPet: boolean;
+  startResources: Record<ResourceType, number>;
+  startArmor?: boolean;
+}
+
+export const SCENARIOS: ScenarioDef[] = [
+  {
+    id: 'crashlanded',
+    name: 'Crashlanded',
+    tag: 'Classic',
+    pawnsCount: 3,
+    summary: '3 survivors + Rex · Rifle, Pistol, Knife · Balanced drop pods.',
+    weapons: ['rifle', 'pistol', 'knife'],
+    hasPet: true,
+    startResources: { wood: 130, steel: 80, stone: 45, raw_food: 10, meal: 13, medicine: 8, silver: 120 },
+  },
+  {
+    id: 'lost_tribe',
+    name: 'Lost Tribe',
+    tag: '5 Pawns',
+    pawnsCount: 5,
+    summary: '5 tribal settlers + Rex · Bows & Clubs · High Wood/Food, 0 Steel.',
+    weapons: ['bow', 'bow', 'bow', 'club', 'knife'],
+    hasPet: true,
+    startResources: { wood: 185, steel: 0, stone: 60, raw_food: 24, meal: 16, medicine: 6, silver: 40 },
+  },
+  {
+    id: 'rich_explorer',
+    name: 'Rich Explorer',
+    tag: 'Elite Solo',
+    pawnsCount: 1,
+    summary: '1 elite explorer · Charge Rifle + Flak Vest + 450 Silver & 150 Steel.',
+    weapons: ['charge_rifle'],
+    hasPet: false,
+    startArmor: true,
+    startResources: { wood: 90, steel: 150, stone: 40, raw_food: 6, meal: 14, medicine: 10, silver: 450 },
+  },
+  {
+    id: 'naked_brutality',
+    name: 'Naked Brutality',
+    tag: 'Hardcore',
+    pawnsCount: 1,
+    summary: '1 lone survivor · No weapons, no gear, 0 supplies · Pure RimWorld.',
+    weapons: ['fists'],
+    hasPet: false,
+    startResources: { wood: 0, steel: 0, stone: 0, raw_food: 0, meal: 0, medicine: 0, silver: 0 },
+  },
 ];
