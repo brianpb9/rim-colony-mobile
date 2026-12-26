@@ -1,5 +1,5 @@
 import React from 'react';
-import { Dices, Flame, Play, Rocket, Shield, Sparkles } from 'lucide-react';
+import { Dices, Flame, Music, Play, Rocket, Shield, Sparkles, Volume2, VolumeX } from 'lucide-react';
 import { SCENARIOS, WEAPONS } from '../game/constants';
 import { BiomeType, DifficultyType, Pawn, ScenarioType } from '../game/types';
 
@@ -18,6 +18,10 @@ interface TitleDashboardProps {
   hasSavedGame: boolean;
   onStartNew: () => void;
   onContinueSaved: () => void;
+  muted: boolean;
+  musicMuted: boolean;
+  onToggleMute: () => void;
+  onToggleMusic: () => void;
 }
 
 const PawnMiniAvatar: React.FC<{ pawn: Pawn }> = ({ pawn }) => (
@@ -67,6 +71,10 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
   hasSavedGame,
   onStartNew,
   onContinueSaved,
+  muted,
+  musicMuted,
+  onToggleMute,
+  onToggleMusic,
 }) => {
   const scenDef = SCENARIOS.find((s) => s.id === selectedScenario) ?? SCENARIOS[0];
   const stInfo = STORYTELLER_INFO[selectedDifficulty];
@@ -88,7 +96,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         }}
       />
 
-      {/* TOP BAR: Frontier Wordmark + Colony Name + Continue Saved */}
+      {/* TOP BAR: Frontier Wordmark + Colony Name + Audio + Continue Saved */}
       <div className="relative z-10 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-lg rim-btn-brass flex items-center justify-center shrink-0">
@@ -105,6 +113,32 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleMusic}
+            title={musicMuted ? 'Unmute Frontier BGM' : 'Mute Frontier BGM'}
+            className={`px-2 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 border transition ${
+              !muted && !musicMuted
+                ? 'bg-[#2a2217]/90 border-[#e2a84b]/70 text-[#f8e4be]'
+                : 'rim-btn-steel text-[#9aa6b8]'
+            }`}
+          >
+            <Music className="w-3 h-3" />
+            <span className="hidden sm:inline">{!muted && !musicMuted ? 'BGM' : 'Off'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleMute}
+            title={muted ? 'Unmute All Audio' : 'Mute All Audio'}
+            className={`p-1.5 rounded-lg border transition ${
+              !muted
+                ? 'bg-[#2a2217]/90 border-[#e2a84b]/70 text-[#f8e4be]'
+                : 'rim-btn-steel text-rose-300'
+            }`}
+          >
+            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+          </button>
+
           <div className="bg-[#121720]/82 backdrop-blur-md border border-white/15 shadow-lg rounded-lg px-2 py-1 flex items-center gap-1.5">
             <span className="text-[9px] uppercase tracking-wider text-[#a7b2c2] font-bold hidden sm:inline">
               Colony
@@ -116,7 +150,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
               onChange={(e) => onColonyNameChange(e.target.value)}
               aria-label="Colony Name"
               placeholder="Colony Name"
-              className="w-24 sm:w-32 bg-transparent text-xs font-bold text-[#f3efe6] outline-none"
+              className="w-20 sm:w-28 bg-transparent text-xs font-bold text-[#f3efe6] outline-none"
             />
             <button
               type="button"

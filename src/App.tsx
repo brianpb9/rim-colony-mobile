@@ -16,6 +16,7 @@ import {
   Maximize2,
   Moon,
   MousePointer2,
+  Music,
   Pause,
   Pickaxe,
   Play,
@@ -132,9 +133,34 @@ export function App() {
   const [showHelp, setShowHelp] = useState(false);
   const [showOverlay, setShowOverlay] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [musicMuted, setMusicMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [isPortrait, setIsPortrait] = useState(false);
   const [dismissPortrait, setDismissPortrait] = useState(false);
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      sound.setMuted(next);
+      if (!next) {
+        sound.unlock();
+        sound.play('click');
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleMusic = useCallback(() => {
+    setMusicMuted((prev) => {
+      const next = !prev;
+      sound.setMusicMuted(next);
+      if (!next) {
+        sound.unlock();
+        sound.play('click');
+      }
+      return next;
+    });
+  }, []);
 
   const forceUiRefresh = useCallback(() => setUiTick((t) => (t + 1) % 100000), []);
 
@@ -220,6 +246,7 @@ export function App() {
   }, [started, forceUiRefresh]);
 
   const startNewColony = () => {
+    sound.unlock();
     clearSaveGame();
     const cleanName = colonyNameInput.trim() || 'New Horizon';
     stateRef.current = createInitialGameState(
@@ -239,11 +266,13 @@ export function App() {
     setOpenDrawer('none');
     setModalTab('none');
     setStarted(true);
+    sound.setMusicMode('peace');
     sound.play(selectedScenario === 'lost_tribe' ? 'good' : 'droppod');
     forceUiRefresh();
   };
 
   const continueSavedColony = () => {
+    sound.unlock();
     const saved = loadGameState();
     if (saved) {
       stateRef.current = saved;
@@ -254,7 +283,8 @@ export function App() {
       };
     }
     setStarted(true);
-    sound.play('click');
+    sound.setMusicMode('peace');
+    sound.play('good');
     forceUiRefresh();
   };
 
@@ -275,6 +305,15 @@ export function App() {
   const hostilesCount = state.pawns.filter(
     (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
   ).length;
+  const isRaining = started && state.weather.type === 'rain';
+
+  useEffect(() => {
+    sound.setMusicMode(!started ? 'title' : hostilesCount > 0 ? 'combat' : 'peace');
+  }, [started, hostilesCount]);
+
+  useEffect(() => {
+    sound.setRaining(isRaining);
+  }, [isRaining]);
   const anyDrafted = colonists.some((c) => c.drafted);
   const selectedPawn =
     selectedPawnIds.length > 0
@@ -577,12 +616,16 @@ export function App() {
               <Save className="w-3 h-3" />
             </button>
             <button
-              onClick={() => {
-                sound.muted = !muted;
-                setMuted(!muted);
-              }}
-              className="p-1.5 rounded-lg rim-btn-steel"
-              title="Toggle Sound"
+              onClick={handleToggleMusic}
+              className={`p-1.5 rounded-lg rim-btn-steel ${!muted && !musicMuted ? 'text-[#e2a84b]' : 'text-slate-500'}`}
+              title={musicMuted ? 'Unmute Frontier BGM' : 'Mute Frontier BGM'}
+            >
+              <Music className="w-3 h-3" />
+            </button>
+            <button
+              onClick={handleToggleMute}
+              className={`p-1.5 rounded-lg rim-btn-steel ${muted ? 'text-rose-400' : 'text-[#e2a84b]'}`}
+              title={muted ? 'Unmute All Audio' : 'Mute All Audio'}
             >
               {muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
             </button>
@@ -1354,34 +1397,43 @@ export function App() {
           colonyName={colonyNameInput}
           onColonyNameChange={setColonyNameInput}
           onRandomizeName={() => {
+            sound.unlock();
             const others = COLONY_NAME_PRESETS.filter((n) => n !== colonyNameInput);
             setColonyNameInput(others[Math.floor(Math.random() * others.length)]);
             sound.play('click');
           }}
           selectedScenario={selectedScenario}
           onSelectScenario={(sc) => {
+            sound.unlock();
             setSelectedScenario(sc);
             setStartingCrew(generateStartingCrew(sc));
             sound.play('click');
           }}
           selectedBiome={selectedBiome}
           onSelectBiome={(b) => {
+            sound.unlock();
             setSelectedBiome(b);
             sound.play('click');
           }}
           selectedDifficulty={selectedDifficulty}
           onSelectDifficulty={(d) => {
+            sound.unlock();
             setSelectedDifficulty(d);
             sound.play('click');
           }}
           startingCrew={startingCrew}
           onRerollCrew={() => {
+            sound.unlock();
             setStartingCrew(generateStartingCrew(selectedScenario));
             sound.play('click');
           }}
           hasSavedGame={hasSavedGame}
           onStartNew={startNewColony}
           onContinueSaved={continueSavedColony}
+          muted={muted}
+          musicMuted={musicMuted}
+          onToggleMute={handleToggleMute}
+          onToggleMusic={handleToggleMusic}
         />
       )}
 
