@@ -322,6 +322,31 @@ function drawStructure(
       ctx.lineWidth = 1.4;
       ctx.stroke();
       break;
+    case 'horseshoe_pin':
+      ctx.fillStyle = '#78350f';
+      ctx.fillRect(cx - 2, cy - 6, 4, 14);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy + 4, 6, Math.PI * 0.2, Math.PI * 1.8);
+      ctx.stroke();
+      break;
+    case 'solar_panel':
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 4, TILE_SIZE - 6, TILE_SIZE - 8, 3);
+      ctx.fill();
+      ctx.fillStyle = '#0369a1';
+      ctx.fillRect(px + 6, py + 7, TILE_SIZE - 12, TILE_SIZE - 14);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px + 20, py + 7);
+      ctx.lineTo(px + 20, py + TILE_SIZE - 7);
+      ctx.moveTo(px + 6, py + 20);
+      ctx.lineTo(px + TILE_SIZE - 6, py + 20);
+      ctx.stroke();
+      break;
     case 'bed':
     case 'med_bed':
       ctx.fillStyle = '#5c3a1e';
@@ -901,6 +926,19 @@ export function renderGame(
       }
       if (tile.blueprint) drawBlueprint(ctx, tile, px, py);
       if (tile.designation !== 'none') drawDesignation(ctx, tile, px, py);
+      if (tile.fire && tile.fire > 0.05) {
+        const flick = Math.sin(time * 16 + x * 3 + y * 5) * 3;
+        const r = 8 + tile.fire * 8 + flick * 0.4;
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+        ctx.beginPath();
+        ctx.arc(px + 20, py + 22, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.9)';
+        ctx.beginPath();
+        ctx.arc(px + 20, py + 20, r * 0.55, 0, Math.PI * 2);
+        ctx.fill();
+        lights.push({ x: px + 20, y: py + 20, r: 160 });
+      }
     }
   }
 

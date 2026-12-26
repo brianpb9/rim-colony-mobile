@@ -28,8 +28,10 @@ export type StructureType =
   | 'bed'
   | 'med_bed'
   | 'table'
+  | 'horseshoe_pin'
   | 'campfire'
   | 'stove'
+  | 'solar_panel'
   | 'torch'
   | 'turret'
   | 'research_bench'
@@ -114,6 +116,7 @@ export interface Tile {
   designation: DesignationType;
   structure: Structure | null;
   blueprint: Blueprint | null;
+  fire?: number; // 0..1 active fire intensity
 }
 
 export interface Thought {
@@ -145,6 +148,8 @@ export interface PawnJob {
     | 'sow'
     | 'build'
     | 'repair'
+    | 'firefight'
+    | 'recreation'
     | 'deconstruct'
     | 'cook'
     | 'research'

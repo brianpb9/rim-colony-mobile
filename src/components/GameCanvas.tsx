@@ -15,6 +15,7 @@ interface GameCanvasProps {
   setSelectedPawnIds: React.Dispatch<React.SetStateAction<string[]>>;
   activeTool: ActiveTool;
   onStateMutated: () => void;
+  onTileTap?: (tx: number, ty: number) => void;
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -24,6 +25,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   setSelectedPawnIds,
   activeTool,
   onStateMutated,
+  onTileTap,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRectRef = useRef<DragRect | null>(null);
@@ -273,6 +275,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         onStateMutated();
       } else {
         setSelectedPawnIds([]);
+        onTileTap?.(tx, ty);
       }
     }
 

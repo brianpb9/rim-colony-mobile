@@ -258,6 +258,39 @@ export function countBuiltStructure(state: GameState, type: string): number {
   return count;
 }
 
+export function getColonyPower(state: GameState): {
+  generated: number;
+  demand: number;
+  powered: boolean;
+} {
+  const isDay = state.hour >= 6 && state.hour <= 20;
+  const solars = countBuiltStructure(state, 'solar_panel');
+  const generated = solars * (isDay ? 600 : 180);
+  const demand =
+    (countBuiltStructure(state, 'stove') +
+      countBuiltStructure(state, 'turret') +
+      countBuiltStructure(state, 'research_bench')) *
+    200;
+  return {
+    generated,
+    demand,
+    powered: generated > 0 && generated >= demand,
+  };
+}
+
+export function getColonyWealth(state: GameState): number {
+  const r = state.resources;
+  const resWealth =
+    r.wood * 2 +
+    r.steel * 4 +
+    r.stone * 3 +
+    r.raw_food * 2 +
+    r.meal * 10 +
+    r.medicine * 18 +
+    r.silver;
+  return Math.round(resWealth + state.stats.structuresBuilt * 45);
+}
+
 export function getCurrentMilestone(state: GameState): { label: string; done: number; total: number } {
   const beds = countBuiltStructure(state, 'bed') + countBuiltStructure(state, 'med_bed');
   if (beds < 3) {
@@ -711,23 +744,25 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
 
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader'
+  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
     if (state.day === 1) {
       kind = 'trader';
-    } else if (roll < 0.38) {
+    } else if (roll < 0.35) {
       kind = 'raid';
-    } else if (roll < 0.56) {
+    } else if (roll < 0.52) {
       kind = 'trader';
-    } else if (roll < 0.72) {
+    } else if (roll < 0.67) {
       kind = 'cargo';
-    } else if (roll < 0.84 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
+    } else if (roll < 0.78 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
       kind = 'wanderer';
-    } else if (roll < 0.93) {
+    } else if (roll < 0.87) {
       kind = 'manhunter';
+    } else if (roll < 0.94) {
+      kind = 'flashstorm';
     } else {
       kind = 'rain';
     }
@@ -786,13 +821,79 @@ export function triggerStorytellerEvent(
         bobPhase: Math.random() * Math.PI * 2,
       });
     }
+    // Late-game Mechanoid threat (Day 4+ or Ship Launch!)
+    if (state.day >= 4 || state.shipLaunch.active) {
+      const spot = findNearestWalkable(state, pos.x, pos.y, 'raider');
+      state.pawns.push({
+        id: uid('mech'),
+        name: 'Scyther Mech',
+        faction: 'raider',
+        x: spot.x,
+        y: spot.y,
+        hp: 155,
+        maxHp: 155,
+        bleeding: 0,
+        downed: false,
+        dead: false,
+        skinColor: '#e2e8f0',
+        shirtColor: '#f8fafc',
+        hairColor: '#06b6d4',
+        hatColor: '#0891b2',
+        food: 100,
+        rest: 100,
+        mood: 50,
+        targetMood: 50,
+        thoughts: [],
+        mentalBreakUntil: 0,
+        trait: 'Mechanoid',
+        traitDesc: 'Armored late-game mech',
+        skills: { shooting: 9, melee: 10, construction: 0, mining: 0, growing: 0, cooking: 0, medical: 0, intellectual: 0 },
+        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
+        weapon: 'smg',
+        hasArmor: true,
+        drafted: false,
+        attackCooldown: 0,
+        inCover: false,
+        path: [],
+        job: { type: 'attack', label: 'Exterminating colony' },
+        carrying: null,
+        facing: 0,
+        bobPhase: 0,
+      });
+    }
     addAlert(
       state,
-      `Pirate Raid! (${count})`,
-      'Hostile raiders spotted! Tap Draft to position colonists behind cover.',
+      state.day >= 4 || state.shipLaunch.active
+        ? `Mechanoid & Pirate Raid! (${count + 1})`
+        : `Pirate Raid! (${count})`,
+      'Hostiles spotted! Draft colonists behind cover & Spike Traps.',
       'danger',
       pos.x,
       pos.y
+    );
+  } else if (kind === 'flashstorm') {
+    const center = getColonyCenter(state);
+    let litX = Math.floor(center.x);
+    let litY = Math.floor(center.y);
+    for (let i = 0; i < 3; i++) {
+      const fx = Math.max(2, Math.min(state.width - 3, Math.floor(center.x + (Math.random() - 0.5) * 14)));
+      const fy = Math.max(2, Math.min(state.height - 3, Math.floor(center.y + (Math.random() - 0.5) * 10)));
+      const t = state.tiles[fy]?.[fx];
+      if (t && t.terrain !== 'water' && t.structure?.type !== 'stone_wall') {
+        t.fire = 0.85;
+        litX = fx;
+        litY = fy;
+        spawnParticles(state, fx + 0.5, fy + 0.5, '#fde047', 12, 3.2);
+      }
+    }
+    state.screenShake = 6;
+    addAlert(
+      state,
+      'Dry Flashstorm!',
+      'Lightning sparked a fire! Colonists will rush to extinguish it. Stone walls are fireproof!',
+      'warn',
+      litX,
+      litY
     );
   } else if (kind === 'trader') {
     const names = ['Orbital Bulk Goods', 'Rim Starfarer Guild', 'Frontier Caravan'];
@@ -972,6 +1073,21 @@ function findNearestTile(
 }
 
 function assignColonistJob(state: GameState, pawn: Pawn) {
+  // 0. Emergency Firefighting!
+  const fireTile = findNearestTile(state, pawn.x, pawn.y, (t) => (t.fire ?? 0) > 0.05);
+  if (fireTile) {
+    pawn.path = findPath(state, pawn.x, pawn.y, fireTile.x, fireTile.y, { adjacentOk: true });
+    pawn.job = {
+      type: 'firefight',
+      targetX: fireTile.x,
+      targetY: fireTile.y,
+      progress: 0,
+      progressMax: 1.4,
+      label: 'Extinguishing fire!',
+    };
+    return;
+  }
+
   // 1. Eat if hungry (prefer Dining Table!)
   if (pawn.food < 34 && (state.resources.meal > 0 || state.resources.raw_food > 0)) {
     const table = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'table');
@@ -1192,6 +1308,24 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     if (loose) {
       pawn.path = findPath(state, pawn.x, pawn.y, loose.x, loose.y);
       pawn.job = { type: 'haul', targetId: loose.id, label: `Hauling ${loose.type.replace('_', ' ')}` };
+      return;
+    }
+  }
+
+  // 10.5 Recreation at Horseshoe Pin
+  const hasFunThought = pawn.thoughts.some((t) => t.id === 'had_fun');
+  if (!hasFunThought) {
+    const pin = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'horseshoe_pin');
+    if (pin) {
+      pawn.path = findPath(state, pawn.x, pawn.y, pin.x, pin.y, { adjacentOk: true });
+      pawn.job = {
+        type: 'recreation',
+        targetX: pin.x,
+        targetY: pin.y,
+        progress: 0,
+        progressMax: 2.4,
+        label: 'Playing horseshoes',
+      };
       return;
     }
   }
@@ -1426,6 +1560,38 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (job.type === 'firefight') {
+    if (!tile.fire || tile.fire <= 0) {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    tile.fire = Math.max(0, tile.fire - dt * 0.72 * workMult);
+    job.progress = 1 - tile.fire;
+    job.progressMax = 1;
+    if (Math.random() < dt * 4) spawnParticles(state, tx + 0.5, ty + 0.5, '#cbd5e1', 2, 1.4);
+    if (tile.fire <= 0) {
+      tile.fire = 0;
+      addFloatingText(state, tx + 0.5, ty + 0.3, 'Fire Out!', '#38bdf8');
+      pawn.job = { type: 'idle', label: 'Idle' };
+    }
+    return;
+  }
+
+  if (job.type === 'recreation') {
+    if (tile.structure?.type !== 'horseshoe_pin') {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    job.progress = (job.progress ?? 0) + dt;
+    if (job.progress >= 2.4) {
+      addThought(pawn, 'had_fun', 'Played horseshoes', 6, 150, state.gameTime);
+      addFloatingText(state, pawn.x, pawn.y - 0.5, '+6 Fun!', '#facc15');
+      sound.play('nuzzle');
+      pawn.job = { type: 'idle', label: 'Idle' };
+    }
+    return;
+  }
+
   if (job.type === 'research') {
     const techId = state.research.activeTech;
     if (!techId || state.research.unlocked[techId] || tile.structure?.type !== 'research_bench') {
@@ -1433,7 +1599,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       return;
     }
     const def = TECH_TREE.find((t) => t.id === techId)!;
-    const rate = (1.8 + pawn.skills.intellectual * 0.25) * workMult;
+    const powerMult = getColonyPower(state).powered ? 1.35 : 1.0;
+    const rate = (1.8 + pawn.skills.intellectual * 0.25) * workMult * powerMult;
     state.research.progress[techId] = Math.min(def.cost, state.research.progress[techId] + dt * rate);
     job.progress = state.research.progress[techId];
     job.progressMax = def.cost;
@@ -1896,8 +2063,11 @@ export function stepSimulation(state: GameState, rawDt: number) {
   const hostiles = state.pawns.filter(
     (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
   );
+  const powerState = getColonyPower(state);
   const turretRange = state.research.unlocked.precision_turrets ? 12.5 : 9.5;
-  const turretDmg = state.research.unlocked.precision_turrets ? 20 : 14;
+  const turretDmg = Math.round(
+    (state.research.unlocked.precision_turrets ? 20 : 14) * (powerState.powered ? 1.35 : 1.0)
+  );
 
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
@@ -1907,6 +2077,51 @@ export function stepSimulation(state: GameState, rawDt: number) {
         tile.cropGrowth = Math.min(1, tile.cropGrowth + dt * 0.011 * soilMult * rainMult);
       } else if (tile.natural === 'berry_bush' && tile.cropGrowth < 1) {
         tile.cropGrowth = Math.min(1, tile.cropGrowth + dt * 0.004 * rainMult);
+      }
+
+      // Active Fire simulation (burns wood & trees, stone walls are 100% fireproof!)
+      if (tile.fire && tile.fire > 0) {
+        if (state.weather.type === 'rain' || tile.terrain === 'water') {
+          tile.fire = Math.max(0, tile.fire - dt * 0.55);
+        } else {
+          tile.fire = Math.max(0, tile.fire - dt * 0.035);
+          if (Math.random() < dt * 2.5) {
+            spawnParticles(state, x + 0.5, y + 0.4, '#f97316', 1, 1.2);
+          }
+          if (tile.structure && tile.structure.type !== 'stone_wall') {
+            tile.structure.hp -= dt * 7;
+            if (tile.structure.hp <= 0) tile.structure = null;
+          }
+          if (tile.natural === 'tree' || tile.natural === 'crop_rice') {
+            tile.naturalHp -= dt * 14;
+            if (tile.naturalHp <= 0) tile.natural = 'none';
+          }
+          // Spread to adjacent flammable wood/tree tiles
+          if (Math.random() < dt * 0.08) {
+            const dirs = [
+              [1, 0],
+              [-1, 0],
+              [0, 1],
+              [0, -1],
+            ];
+            const [dx, dy] = dirs[Math.floor(Math.random() * 4)];
+            const nt = state.tiles[y + dy]?.[x + dx];
+            if (
+              nt &&
+              !nt.fire &&
+              nt.terrain !== 'water' &&
+              nt.terrain !== 'stone_floor' &&
+              nt.structure?.type !== 'stone_wall' &&
+              (nt.natural === 'tree' ||
+                nt.structure?.type === 'wood_wall' ||
+                nt.structure?.type === 'door' ||
+                nt.structure?.type === 'bed' ||
+                nt.terrain === 'wood_floor')
+            ) {
+              nt.fire = 0.6;
+            }
+          }
+        }
       }
 
       if (

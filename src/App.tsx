@@ -29,6 +29,7 @@ import {
   Trophy,
   Volume2,
   VolumeX,
+  Zap,
   ZoomIn,
   ZoomOut,
   Package,
@@ -40,9 +41,12 @@ import {
 } from 'lucide-react';
 import { BUILD_MENU_ORDER, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
+  applyToolAtTile,
   craftFlakArmor,
   equipColonistWeapon,
   executeTrade,
+  getColonyPower,
+  getColonyWealth,
   getCurrentMilestone,
   hasBuiltStructure,
   recruitDownedRaider,
@@ -94,6 +98,7 @@ export function App() {
   const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [openDrawer, setOpenDrawer] = useState<'none' | 'orders' | 'build' | 'zones'>('none');
+  const [quickTile, setQuickTile] = useState<{ x: number; y: number } | null>(null);
   const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade'>('none');
   const [muted, setMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -230,8 +235,14 @@ export function App() {
 
   const isNight = state.hour >= 20 || state.hour < 6;
   const milestone = getCurrentMilestone(state);
+  const power = getColonyPower(state);
+  const wealth = getColonyWealth(state);
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const hasResearchDesk = hasBuiltStructure(state, 'research_bench');
+  const inspectedTile =
+    quickTile && state.tiles[quickTile.y]?.[quickTile.x]
+      ? state.tiles[quickTile.y][quickTile.x]
+      : null;
 
   return (
     <div className="relative w-full h-full bg-[#0f1419] overflow-hidden select-none">
@@ -240,15 +251,32 @@ export function App() {
         stateRef={stateRef}
         cameraRef={cameraRef}
         selectedPawnIds={selectedPawnIds}
-        setSelectedPawnIds={setSelectedPawnIds}
+        setSelectedPawnIds={(ids) => {
+          setSelectedPawnIds(ids);
+          setQuickTile(null);
+        }}
         activeTool={activeTool}
         onStateMutated={forceUiRefresh}
+        onTileTap={(tx, ty) => {
+          const t = stateRef.current.tiles[ty]?.[tx];
+          if (
+            t &&
+            (t.natural === 'tree' ||
+              t.natural === 'rock' ||
+              t.natural === 'steel_ore' ||
+              t.natural === 'berry_bush')
+          ) {
+            setQuickTile({ x: tx, y: ty });
+          } else {
+            setQuickTile(null);
+          }
+        }}
       />
 
       {/* TOP HUD BAR */}
       {started && (
         <div className="pointer-events-none absolute top-0 left-0 right-0 p-1.5 sm:p-2 flex items-start justify-between gap-2 z-20">
-          {/* Left: Compact Resource Strip + Milestone Pill */}
+          {/* Left: Compact Resource Strip + Milestone & Power Pill */}
           <div className="flex flex-col items-start gap-1">
             <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px] font-semibold">
               <span className="flex items-center gap-0.5 text-amber-400" title="Wood">
@@ -280,14 +308,34 @@ export function App() {
               </span>
             </div>
 
-            {/* Compact Milestone Tracker / Launch Button */}
-            <div className="pointer-events-auto flex items-center gap-1.5">
+            {/* Compact Milestone Tracker, Power Grid & Wealth Pill */}
+            <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap">
               <div className="bg-slate-900/82 backdrop-blur border border-slate-700/70 rounded-lg px-2 py-0.5 text-[10px] text-slate-200 flex items-center gap-1.5 shadow">
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                 <span className="font-semibold">{milestone.label}</span>
                 <span className="text-amber-300 font-mono font-bold">
                   {milestone.done}/{milestone.total}
                 </span>
+              </div>
+
+              {(power.generated > 0 || power.demand > 0) && (
+                <div
+                  className={`backdrop-blur border rounded-lg px-1.5 py-0.5 text-[10px] font-bold flex items-center gap-0.5 shadow ${
+                    power.powered
+                      ? 'bg-sky-950/80 border-sky-500/60 text-sky-300'
+                      : 'bg-amber-950/80 border-amber-500/60 text-amber-300'
+                  }`}
+                  title="Colony Power Grid (+35% boost when powered!)"
+                >
+                  <Zap className="w-3 h-3" /> {power.generated}W/{power.demand}W
+                </div>
+              )}
+
+              <div
+                className="bg-slate-900/78 border border-slate-700/60 rounded-lg px-1.5 py-0.5 text-[10px] text-slate-300 font-mono"
+                title="Colony Wealth"
+              >
+                ${wealth}
               </div>
 
               {hasReactor && !state.shipLaunch.active && (
@@ -546,6 +594,45 @@ export function App() {
               forceUiRefresh();
             }}
           />
+        </div>
+      )}
+
+      {/* BOTTOM-LEFT 1-TAP QUICK-ACTION FOR TAPPED RESOURCE TILE */}
+      {started && !selectedPawn && inspectedTile && (
+        <div className="pointer-events-auto absolute bottom-16 left-2 z-20 bg-slate-900/94 backdrop-blur-md border border-slate-700 rounded-xl px-3 py-2 shadow-2xl flex items-center gap-2">
+          <span className="text-xs font-bold text-slate-100 capitalize">
+            {inspectedTile.natural.replace('_', ' ')}
+          </span>
+          <button
+            onClick={() => {
+              const action =
+                inspectedTile.natural === 'tree'
+                  ? 'chop'
+                  : inspectedTile.natural === 'berry_bush'
+                    ? 'harvest'
+                    : 'mine';
+              applyToolAtTile(stateRef.current, inspectedTile.x, inspectedTile.y, {
+                category: 'orders',
+                action,
+              });
+              sound.play('click');
+              setQuickTile(null);
+              forceUiRefresh();
+            }}
+            className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black text-[11px]"
+          >
+            {inspectedTile.natural === 'tree'
+              ? 'Chop'
+              : inspectedTile.natural === 'berry_bush'
+                ? 'Harvest'
+                : 'Mine'}
+          </button>
+          <button
+            onClick={() => setQuickTile(null)}
+            className="text-slate-400 hover:text-white text-xs px-1"
+          >
+            ✕
+          </button>
         </div>
       )}
 
