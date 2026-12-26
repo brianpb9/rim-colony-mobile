@@ -592,6 +592,16 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
   const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) : rawDamage;
   target.hp -= damage;
   spawnParticles(state, target.x, target.y, '#ef4444', 7, 2.4);
+  state.decals.push({
+    x: target.x + (Math.random() - 0.5) * 0.35,
+    y: target.y + (Math.random() - 0.5) * 0.35,
+    radius: 4 + Math.random() * 4,
+    color: 'rgba(153, 27, 27, 0.55)',
+    life: 24,
+    maxLife: 24,
+  });
+  if (state.decals.length > 45) state.decals.shift();
+  state.screenShake = Math.min(7, state.screenShake + (damage >= 20 ? 3.5 : 1.6));
   addFloatingText(state, target.x, target.y - 0.5, `-${damage}`, '#f87171');
 
   if (causeBleed || damage >= 14) {
@@ -962,18 +972,21 @@ function findNearestTile(
 }
 
 function assignColonistJob(state: GameState, pawn: Pawn) {
-  // 1. Eat if hungry
+  // 1. Eat if hungry (prefer Dining Table!)
   if (pawn.food < 34 && (state.resources.meal > 0 || state.resources.raw_food > 0)) {
-    const fire = findNearestTile(
-      state,
-      pawn.x,
-      pawn.y,
-      (t) => t.structure?.type === 'campfire' || t.structure?.type === 'stove'
-    );
+    const table = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'table');
+    const fire =
+      table ||
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) => t.structure?.type === 'campfire' || t.structure?.type === 'stove'
+      );
     const tx = fire ? fire.x : Math.floor(pawn.x);
     const ty = fire ? fire.y : Math.floor(pawn.y);
     pawn.path = findPath(state, pawn.x, pawn.y, tx, ty, { adjacentOk: true });
-    pawn.job = { type: 'eat', targetX: tx, targetY: ty, progress: 0, progressMax: 1.5, label: 'Eating meal' };
+    pawn.job = { type: 'eat', targetX: tx, targetY: ty, progress: 0, progressMax: 1.5, label: table ? 'Eating at table' : 'Eating meal' };
     return;
   }
 
@@ -1033,6 +1046,24 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
         targetX: bpTile.x,
         targetY: bpTile.y,
         label: `Building ${STRUCTURES[bpTile.blueprint!.structure].shortName}`,
+      };
+      return;
+    }
+    const repairTile = findNearestTile(
+      state,
+      pawn.x,
+      pawn.y,
+      (t) => t.structure !== null && t.structure.hp < t.structure.maxHp
+    );
+    if (repairTile) {
+      pawn.path = findPath(state, pawn.x, pawn.y, repairTile.x, repairTile.y, { adjacentOk: true });
+      pawn.job = {
+        type: 'repair',
+        targetX: repairTile.x,
+        targetY: repairTile.y,
+        progress: 0,
+        progressMax: 2.0,
+        label: `Repairing ${STRUCTURES[repairTile.structure!.type].shortName}`,
       };
       return;
     }
@@ -1271,6 +1302,15 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         pawn.food = Math.min(100, pawn.food + 45);
         addThought(pawn, 'ate_raw', 'Ate raw food', -4, 80, state.gameTime);
       }
+      const nearTable =
+        job.targetX !== undefined &&
+        job.targetY !== undefined &&
+        state.tiles[job.targetY]?.[job.targetX]?.structure?.type === 'table';
+      if (nearTable) {
+        addThought(pawn, 'ate_table', 'Ate at table', 4, 120, state.gameTime);
+      } else {
+        addThought(pawn, 'no_table', 'Ate without table', -3, 90, state.gameTime);
+      }
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -1452,6 +1492,24 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
           ty
         );
       }
+      pawn.job = { type: 'idle', label: 'Idle' };
+    }
+    return;
+  }
+
+  if (job.type === 'repair') {
+    if (!tile.structure || tile.structure.hp >= tile.structure.maxHp) {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    const healRate = (24 + pawn.skills.construction * 3) * workMult;
+    tile.structure.hp = Math.min(tile.structure.maxHp, tile.structure.hp + healRate * dt);
+    job.progress = tile.structure.hp;
+    job.progressMax = tile.structure.maxHp;
+    if (Math.random() < dt * 2.5) spawnParticles(state, tx + 0.5, ty + 0.5, '#fde047', 2, 1.2);
+    if (tile.structure.hp >= tile.structure.maxHp) {
+      sound.play('build');
+      addFloatingText(state, tx + 0.5, ty + 0.3, 'Repaired!', '#4ade80');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -1643,7 +1701,83 @@ function updateWildlifeAI(state: GameState, pawn: Pawn, dt: number) {
   }
 }
 
+function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
+  // Defend against very close hostiles
+  const nearbyHostile = state.pawns.find(
+    (h) =>
+      (h.faction === 'raider' || h.faction === 'animal') &&
+      !h.dead &&
+      !h.downed &&
+      Math.hypot(h.x - pawn.x, h.y - pawn.y) <= 4.5
+  );
+  if (nearbyHostile) {
+    const d = Math.hypot(nearbyHostile.x - pawn.x, nearbyHostile.y - pawn.y);
+    if (d <= 1.45) {
+      pawn.path = [];
+      if (pawn.attackCooldown <= 0) {
+        pawn.attackCooldown = 1.0;
+        sound.play('hit');
+        applyDamageToPawn(state, nearbyHostile, 10, true);
+      }
+      pawn.job = { type: 'attack', label: `Biting ${nearbyHostile.name}!` };
+      return;
+    }
+    if (pawn.path.length === 0) {
+      pawn.path = findPath(state, pawn.x, pawn.y, nearbyHostile.x, nearbyHostile.y, {
+        adjacentOk: true,
+        faction: 'pet',
+      });
+    }
+    movePawnAlongPath(state, pawn, dt);
+    return;
+  }
+
+  // Occasionally nuzzle a nearby colonist (+5 Mood!)
+  if (Math.random() < dt * 0.08) {
+    const friend = state.pawns.find(
+      (c) =>
+        c.faction === 'colony' &&
+        !c.dead &&
+        Math.hypot(c.x - pawn.x, c.y - pawn.y) <= 2.4
+    );
+    if (friend) {
+      addThought(friend, 'nuzzled', 'Nuzzled by Rex', 5, 140, state.gameTime);
+      addFloatingText(state, friend.x, friend.y - 0.6, '♥ Nuzzled +5', '#f472b6');
+      sound.play('nuzzle');
+    }
+  }
+
+  if (pawn.path.length === 0) {
+    if (Math.random() < dt * 0.55) {
+      const center = getColonyCenter(state);
+      const dest = findNearestWalkable(
+        state,
+        center.x + (Math.random() - 0.5) * 6,
+        center.y + (Math.random() - 0.5) * 6,
+        'pet'
+      );
+      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'pet', maxIterations: 250 });
+    }
+  } else {
+    movePawnAlongPath(state, pawn, dt * 0.85);
+  }
+  pawn.job = { type: 'idle', label: 'Guarding colony' };
+}
+
 function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
+  // Check if hostile stepped on a Spike Trap!
+  const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
+  if (curTile?.structure?.type === 'spike_trap') {
+    curTile.structure = null;
+    sound.play('trap');
+    haptic(35);
+    state.screenShake = Math.min(8, state.screenShake + 4.5);
+    spawnParticles(state, pawn.x, pawn.y, '#ef4444', 14, 3.0);
+    addFloatingText(state, pawn.x, pawn.y - 0.6, 'SNAP! -42', '#fbbf24');
+    applyDamageToPawn(state, pawn, 42, true);
+    if (pawn.dead || pawn.downed) return;
+  }
+
   const w = WEAPONS[pawn.weapon];
 
   let target: Pawn | null = null;
@@ -1892,10 +2026,23 @@ export function stepSimulation(state: GameState, rawDt: number) {
       } else {
         updateColonistJob(state, pawn, dt);
       }
+    } else if (pawn.faction === 'pet') {
+      updatePetAI(state, pawn, dt);
     } else if (pawn.faction === 'wildlife') {
       updateWildlifeAI(state, pawn, dt);
     } else if (!pawn.downed) {
       updateHostileAI(state, pawn, dt);
+    }
+  }
+
+  // Decay screenShake and ground decals
+  if (state.screenShake > 0) {
+    state.screenShake = Math.max(0, state.screenShake - dt * 16);
+  }
+  if (state.decals) {
+    for (let i = state.decals.length - 1; i >= 0; i--) {
+      state.decals[i].life -= dt;
+      if (state.decals[i].life <= 0) state.decals.splice(i, 1);
     }
   }
 

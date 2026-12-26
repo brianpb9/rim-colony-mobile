@@ -24,8 +24,10 @@ export type StructureType =
   | 'stone_wall'
   | 'door'
   | 'sandbag'
+  | 'spike_trap'
   | 'bed'
   | 'med_bed'
+  | 'table'
   | 'campfire'
   | 'stove'
   | 'torch'
@@ -142,6 +144,7 @@ export interface PawnJob {
     | 'hunt'
     | 'sow'
     | 'build'
+    | 'repair'
     | 'deconstruct'
     | 'cook'
     | 'research'
@@ -163,7 +166,7 @@ export interface PawnJob {
 export interface Pawn {
   id: string;
   name: string;
-  faction: 'colony' | 'raider' | 'animal' | 'wildlife';
+  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
   x: number;
   y: number;
   hp: number;
@@ -220,7 +223,7 @@ export interface Projectile {
   targetX: number;
   targetY: number;
   damage: number;
-  sourceFaction: 'colony' | 'raider' | 'animal' | 'wildlife';
+  sourceFaction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
   color: string;
   life: number;
 }
@@ -279,6 +282,15 @@ export interface ShipLaunchState {
   wavesSpawned: number;
 }
 
+export interface GroundDecal {
+  x: number;
+  y: number;
+  radius: number;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
 export interface GameState {
   version: number;
   colonyName: string;
@@ -291,7 +303,9 @@ export interface GameState {
   groundItems: GroundItem[];
   projectiles: Projectile[];
   particles: Particle[];
+  decals: GroundDecal[];
   floatingTexts: FloatingText[];
+  screenShake: number;
   resources: Record<ResourceType, number>;
   alerts: GameAlert[];
   gameTime: number;

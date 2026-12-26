@@ -93,12 +93,23 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const drawLoop = () => {
       resize();
+      const cam = cameraRef.current;
+      if (cam.targetX !== undefined && cam.targetY !== undefined) {
+        cam.x += (cam.targetX - cam.x) * 0.16;
+        cam.y += (cam.targetY - cam.y) * 0.16;
+        if (Math.hypot(cam.targetX - cam.x, cam.targetY - cam.y) < 1.5) {
+          cam.x = cam.targetX;
+          cam.y = cam.targetY;
+          cam.targetX = undefined;
+          cam.targetY = undefined;
+        }
+      }
       renderGame(
         ctx,
         canvas.clientWidth,
         canvas.clientHeight,
         stateRef.current,
-        cameraRef.current,
+        cam,
         selectedIdsRef.current,
         activeToolRef.current,
         dragRectRef.current
@@ -141,6 +152,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    cameraRef.current.targetX = undefined;
+    cameraRef.current.targetY = undefined;
 
     if (pointersRef.current.size === 1 && jumpCameraFromMinimap(e.clientX, e.clientY)) {
       gestureRef.current.mode = 'minimap';

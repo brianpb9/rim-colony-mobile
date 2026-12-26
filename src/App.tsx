@@ -213,8 +213,8 @@ export function App() {
   };
 
   const focusCamera = (tx: number, ty: number) => {
-    cameraRef.current.x = tx * TILE_SIZE;
-    cameraRef.current.y = ty * TILE_SIZE;
+    cameraRef.current.targetX = tx * TILE_SIZE;
+    cameraRef.current.targetY = ty * TILE_SIZE;
   };
 
   const state = stateRef.current;

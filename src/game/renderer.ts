@@ -5,6 +5,8 @@ export interface Camera {
   x: number;
   y: number;
   zoom: number;
+  targetX?: number;
+  targetY?: number;
 }
 
 export interface DragRect {
@@ -284,6 +286,42 @@ function drawStructure(
       ctx.roundRect(px + 12, py + 17, 16, 11, 4);
       ctx.fill();
       break;
+    case 'spike_trap':
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 5, py + 5, TILE_SIZE - 10, TILE_SIZE - 10);
+      ctx.fillStyle = '#cbd5e1';
+      for (const [sx, sy] of [
+        [12, 12],
+        [28, 12],
+        [20, 20],
+        [12, 28],
+        [28, 28],
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(px + sx, py + sy - 5);
+        ctx.lineTo(px + sx + 3.5, py + sy + 3);
+        ctx.lineTo(px + sx - 3.5, py + sy + 3);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px + 5, py + 5, TILE_SIZE - 10, TILE_SIZE - 10);
+      break;
+    case 'table':
+      // Stools
+      ctx.fillStyle = '#78350f';
+      ctx.fillRect(px + 14, py + 3, 12, 5);
+      ctx.fillRect(px + 14, py + TILE_SIZE - 8, 12, 5);
+      // Tabletop
+      ctx.fillStyle = '#a16207';
+      ctx.beginPath();
+      ctx.roundRect(px + 4, py + 9, TILE_SIZE - 8, TILE_SIZE - 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      break;
     case 'bed':
     case 'med_bed':
       ctx.fillStyle = '#5c3a1e';
@@ -506,7 +544,37 @@ function drawPawn(
     ctx.rotate(Math.PI / 2);
   }
 
-  if (pawn.faction === 'animal') {
+  if (pawn.faction === 'pet') {
+    const wag = Math.sin(time * 14) * 3;
+    // Tail
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-8, 0 + bob);
+    ctx.lineTo(-13, -4 + wag + bob);
+    ctx.stroke();
+    // Dog body
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.ellipse(0, 1 + bob, 9, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Head
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(7, -2 + bob, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    // Cute nose & collar
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(10.5, -2 + bob, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(4, -5 + bob);
+    ctx.lineTo(4, 3 + bob);
+    ctx.stroke();
+  } else if (pawn.faction === 'animal') {
     ctx.fillStyle = pawn.shirtColor;
     ctx.beginPath();
     ctx.ellipse(0, bob, 11, 7, 0, 0, Math.PI * 2);
@@ -713,11 +781,13 @@ function drawMinimap(
     ctx.fillStyle =
       p.faction === 'colony'
         ? '#4ade80'
-        : p.faction === 'wildlife'
-          ? '#fbbf24'
-          : p.downed
-            ? '#f59e0b'
-            : '#ef4444';
+        : p.faction === 'pet'
+          ? '#f472b6'
+          : p.faction === 'wildlife'
+            ? '#fbbf24'
+            : p.downed
+              ? '#f59e0b'
+              : '#ef4444';
     ctx.beginPath();
     ctx.arc(mx + p.x * sx, my + p.y * sy, p.faction === 'colony' ? 2.4 : 2.2, 0, Math.PI * 2);
     ctx.fill();
@@ -788,8 +858,11 @@ export function renderGame(
   ctx.fillStyle = '#0f1419';
   ctx.fillRect(0, 0, width, height);
 
+  const shakeX = state.screenShake > 0 ? (Math.random() - 0.5) * state.screenShake * 2 : 0;
+  const shakeY = state.screenShake > 0 ? (Math.random() - 0.5) * state.screenShake * 2 : 0;
+
   ctx.save();
-  ctx.translate(width / 2, height / 2);
+  ctx.translate(width / 2 + shakeX, height / 2 + shakeY);
   ctx.scale(camera.zoom, camera.zoom);
   ctx.translate(-camera.x, -camera.y);
 
@@ -873,10 +946,38 @@ export function renderGame(
     ctx.setLineDash([]);
   }
 
+  // Ground battle decals
+  if (state.decals) {
+    for (const d of state.decals) {
+      ctx.globalAlpha = Math.max(0, d.life / d.maxLife);
+      ctx.fillStyle = d.color;
+      ctx.beginPath();
+      ctx.arc(d.x * TILE_SIZE, d.y * TILE_SIZE, d.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  const focusIds = new Set(
+    state.pawns
+      .filter((p) => p.faction === 'colony' && p.drafted && p.draftAttackId)
+      .map((p) => p.draftAttackId!)
+  );
+
   const sortedPawns = [...state.pawns].sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
     if (pawn.dead && pawn.faction !== 'colony') continue;
     drawPawn(ctx, pawn, selectedPawnIds.includes(pawn.id), time);
+    if (focusIds.has(pawn.id) && !pawn.dead) {
+      const rx = pawn.x * TILE_SIZE;
+      const ry = pawn.y * TILE_SIZE;
+      const pulse = 16 + Math.sin(time * 10) * 2.5;
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(rx, ry, pulse, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
 
   for (const proj of state.projectiles) {
@@ -961,6 +1062,16 @@ export function renderGame(
       ctx.lineTo(rx - 6, ry + 18);
     }
     ctx.stroke();
+  } else if (state.biome === 'tundra') {
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.55)';
+    const t = performance.now() * 0.04;
+    for (let i = 0; i < 42; i++) {
+      const sx = ((i * 83 + Math.sin(t * 0.06 + i) * 28 + t * 0.6) % (width + 40)) - 20;
+      const sy = ((i * 127 + t * 1.1) % (height + 40)) - 20;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 1.5 + (i % 2), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   // Off-screen hostile radar arrows & Tactical Minimap

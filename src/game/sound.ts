@@ -29,6 +29,8 @@ class SoundManager {
       | 'good'
       | 'draft'
       | 'trade'
+      | 'trap'
+      | 'nuzzle'
       | 'victory'
   ) {
     const ctx = this.ensureCtx();
@@ -132,6 +134,24 @@ class SoundManager {
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
         osc.start(now);
         osc.stop(now + 0.34);
+        break;
+      case 'trap':
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(65, now + 0.14);
+        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+        osc.start(now);
+        osc.stop(now + 0.17);
+        break;
+      case 'nuzzle':
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(420, now);
+        osc.frequency.exponentialRampToValueAtTime(640, now + 0.08);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+        osc.start(now);
+        osc.stop(now + 0.11);
         break;
       case 'victory':
         osc.type = 'triangle';

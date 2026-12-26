@@ -298,6 +298,43 @@ export function createInitialGameState(
   pawns[2].skills.mining = 9;
   pawns[2].skills.medical = 9;
 
+  // Loyal crashlanded Colony Dog (iconic RimWorld starter pet!)
+  pawns.push({
+    id: uid('pet'),
+    name: 'Rex',
+    faction: 'pet',
+    x: cx - 0.5,
+    y: cy + 1.5,
+    hp: 75,
+    maxHp: 75,
+    bleeding: 0,
+    downed: false,
+    dead: false,
+    skinColor: '#d97706',
+    shirtColor: '#b45309',
+    hairColor: '#78350f',
+    food: 100,
+    rest: 100,
+    mood: 90,
+    targetMood: 90,
+    thoughts: [],
+    mentalBreakUntil: 0,
+    trait: 'Loyal Pet',
+    traitDesc: 'Nuzzles colonists (+5 Mood)',
+    skills: { shooting: 0, melee: 6, construction: 0, mining: 0, growing: 0, cooking: 0, medical: 0, intellectual: 0 },
+    roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
+    weapon: 'club',
+    hasArmor: false,
+    drafted: false,
+    attackCooldown: 0,
+    inCover: false,
+    path: [],
+    job: { type: 'idle', label: 'Following colonists' },
+    carrying: null,
+    facing: 0,
+    bobPhase: 0,
+  });
+
   // Spawn 5 roaming Wild Deer around the map for hunting
   const deerOffsets = [
     { dx: -11, dy: -7 },
@@ -326,7 +363,9 @@ export function createInitialGameState(
     groundItems,
     projectiles: [],
     particles: [],
+    decals: [],
     floatingTexts: [],
+    screenShake: 0,
     resources: {
       wood: biome === 'tundra' ? 150 : biome === 'desert' ? 140 : 130,
       steel: biome === 'desert' ? 100 : biome === 'tundra' ? 95 : 80,
