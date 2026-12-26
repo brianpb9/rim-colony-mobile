@@ -8,7 +8,9 @@ import {
   Flame,
   FlaskConical,
   Hammer,
+  Home,
   Layers,
+  Maximize2,
   Moon,
   MousePointer2,
   Pause,
@@ -76,7 +78,7 @@ function formatClock(hour: number): string {
 }
 
 export function App() {
-  const [hasSavedGame] = useState(() => loadGameState() !== null);
+  const [hasSavedGame, setHasSavedGame] = useState(() => loadGameState() !== null);
   const [started, setStarted] = useState(false);
   const [selectedBiome, setSelectedBiome] = useState<BiomeType>('temperate');
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
@@ -218,7 +220,7 @@ export function App() {
   const state = stateRef.current;
   const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   const hostilesCount = state.pawns.filter(
-    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
   ).length;
   const anyDrafted = colonists.some((c) => c.drafted);
   const selectedPawn =
@@ -411,6 +413,31 @@ export function App() {
               title="Toggle Sound"
             >
               {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              onClick={() => {
+                if (!document.fullscreenElement) {
+                  document.documentElement.requestFullscreen?.().catch(() => {});
+                } else {
+                  document.exitFullscreen?.().catch(() => {});
+                }
+              }}
+              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              title="Toggle Fullscreen"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => {
+                saveGameState(stateRef.current);
+                setHasSavedGame(true);
+                setStarted(false);
+                sound.play('click');
+              }}
+              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              title="Main Menu / Switch Biome"
+            >
+              <Home className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -759,15 +786,27 @@ export function App() {
 
       {/* Active Tool Helper Pill */}
       {started && activeTool.category !== 'select' && (
-        <div className="pointer-events-none absolute top-[68px] left-2 bg-slate-900/88 border border-sky-500/50 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20">
-          Drag on map:{' '}
-          <span className="text-white uppercase">
-            {activeTool.category === 'orders'
-              ? activeTool.action
-              : activeTool.category === 'zones'
-                ? activeTool.zone
-                : STRUCTURES[activeTool.structure].name}
+        <div className="pointer-events-auto absolute top-[68px] left-2 bg-slate-900/92 border border-sky-500/60 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20 flex items-center gap-2 shadow-lg">
+          <span>
+            Drag on map:{' '}
+            <strong className="text-white uppercase">
+              {activeTool.category === 'orders'
+                ? activeTool.action
+                : activeTool.category === 'zones'
+                  ? activeTool.zone
+                  : STRUCTURES[activeTool.structure].name}
+            </strong>
           </span>
+          <button
+            onClick={() => {
+              setActiveTool({ category: 'select' });
+              setOpenDrawer('none');
+              sound.play('click');
+            }}
+            className="px-1.5 py-0.5 rounded bg-sky-500 text-slate-950 font-black text-[9px]"
+          >
+            Done
+          </button>
         </div>
       )}
 

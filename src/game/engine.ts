@@ -676,7 +676,7 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
         addFloatingText(state, target.x, target.y - 0.7, `+${silverDrop} Ag & ${lootType}`, '#fde047');
 
         const remainingHostiles = state.pawns.filter(
-          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead
+          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
         );
         if (remainingHostiles.length === 0) {
           state.raidsDefeated += 1;
@@ -1191,12 +1191,13 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
-  // Self-defense against hostiles (not peaceful wildlife)
+  // Self-defense against active hostiles (not downed prisoners or peaceful wildlife)
   if (!pawn.drafted) {
     const nearbyHostile = state.pawns.find(
       (h) =>
         (h.faction === 'raider' || h.faction === 'animal') &&
         !h.dead &&
+        !h.downed &&
         Math.hypot(h.x - pawn.x, h.y - pawn.y) <= Math.min(7.5, WEAPONS[pawn.weapon].range)
     );
     if (nearbyHostile) {
@@ -1288,6 +1289,19 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     if (inBed) {
       addThought(pawn, 'slept_bed', 'Slept in bed', 5, 130, state.gameTime);
+      // Check for enclosed shelter (2+ nearby walls/doors)
+      const px = Math.floor(pawn.x);
+      const py = Math.floor(pawn.y);
+      let wallCount = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const st = state.tiles[py + dy]?.[px + dx]?.structure?.type;
+          if (st === 'wood_wall' || st === 'stone_wall' || st === 'door') wallCount++;
+        }
+      }
+      if (wallCount >= 2) {
+        addThought(pawn, 'cozy_shelter', 'Cozy shelter', 5, 150, state.gameTime);
+      }
     } else {
       addThought(pawn, 'slept_ground', 'Slept on ground', -5, 100, state.gameTime);
     }
@@ -1588,7 +1602,7 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
   if (!target) {
     let bestDist = w.range;
     for (const h of state.pawns) {
-      if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead) continue;
+      if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead || h.downed) continue;
       const d = Math.hypot(h.x - pawn.x, h.y - pawn.y);
       if (d <= bestDist) {
         bestDist = d;
