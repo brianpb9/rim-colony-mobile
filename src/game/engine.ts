@@ -220,6 +220,39 @@ export function recruitDownedRaider(state: GameState, raiderId: string): boolean
   return true;
 }
 
+export function useFieldMedkit(state: GameState, pawnId: string): boolean {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn) return false;
+  if (state.resources.medicine < 1) return false;
+  if (pawn.hp >= pawn.maxHp && pawn.bleeding <= 0 && !pawn.downed) return false;
+
+  state.resources.medicine -= 1;
+  pawn.bleeding = 0;
+  pawn.downed = false;
+  pawn.hp = Math.min(pawn.maxHp, pawn.hp + 40);
+  addThought(pawn, 'tended', 'Field Medkit patched', 6, 120, state.gameTime);
+  spawnParticles(state, pawn.x, pawn.y, '#4ade80', 10, 2.2);
+  addFloatingText(state, pawn.x, pawn.y - 0.6, '+40 HP Medkit!', '#4ade80');
+  sound.play('good');
+  haptic(20);
+  return true;
+}
+
+function maybeLevelSkill(
+  state: GameState,
+  pawn: Pawn,
+  skill: keyof Pawn['skills'],
+  chance = 0.22
+) {
+  if (pawn.faction !== 'colony' || pawn.skills[skill] >= 15) return;
+  if (Math.random() < chance) {
+    pawn.skills[skill] += 1;
+    const label = skill.charAt(0).toUpperCase() + skill.slice(1);
+    addFloatingText(state, pawn.x, pawn.y - 0.75, `★ ${label} Lv.${pawn.skills[skill]}!`, '#fde047');
+    sound.play('nuzzle');
+  }
+}
+
 export function startShipLaunch(state: GameState): boolean {
   if (state.shipLaunch.active || state.victory) return false;
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
@@ -1640,15 +1673,31 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (tile.blueprint.progress >= tile.blueprint.workRequired) {
       const st = tile.blueprint.structure;
       const def = STRUCTURES[st];
+      let isMasterwork = false;
       if (st === 'wood_floor' || st === 'stone_floor') {
         tile.terrain = st;
       } else {
-        tile.structure = { type: st, hp: def.maxHp, maxHp: def.maxHp, cooldown: 0 };
+        isMasterwork = pawn.skills.construction >= 8 && Math.random() < 0.28;
+        const finalHp = isMasterwork ? Math.round(def.maxHp * 1.35) : def.maxHp;
+        tile.structure = {
+          type: st,
+          hp: finalHp,
+          maxHp: finalHp,
+          quality: isMasterwork ? 'masterwork' : 'normal',
+          cooldown: 0,
+        };
       }
       tile.blueprint = null;
       state.stats.structuresBuilt += 1;
-      sound.play('build');
-      addFloatingText(state, tx + 0.5, ty + 0.3, `Built ${def.shortName}`, '#fde047');
+      sound.play(isMasterwork ? 'good' : 'build');
+      addFloatingText(
+        state,
+        tx + 0.5,
+        ty + 0.3,
+        isMasterwork ? `★ Masterwork ${def.shortName}!` : `Built ${def.shortName}`,
+        isMasterwork ? '#facc15' : '#fde047'
+      );
+      maybeLevelSkill(state, pawn, 'construction', 0.25);
       if (st === 'ship_reactor') {
         addAlert(
           state,

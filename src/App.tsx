@@ -8,6 +8,7 @@ import {
   Flame,
   FlaskConical,
   Hammer,
+  HelpCircle,
   Home,
   Layers,
   Maximize2,
@@ -56,6 +57,7 @@ import {
   stepSimulation,
   toggleDraft,
   triggerStorytellerEvent,
+  useFieldMedkit,
 } from './game/engine';
 import { createInitialGameState } from './game/mapGen';
 import { Camera } from './game/renderer';
@@ -100,6 +102,7 @@ export function App() {
   const [openDrawer, setOpenDrawer] = useState<'none' | 'orders' | 'build' | 'zones'>('none');
   const [quickTile, setQuickTile] = useState<{ x: number; y: number } | null>(null);
   const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade'>('none');
+  const [showHelp, setShowHelp] = useState(false);
   const [muted, setMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [isPortrait, setIsPortrait] = useState(false);
@@ -261,7 +264,8 @@ export function App() {
           const t = stateRef.current.tiles[ty]?.[tx];
           if (
             t &&
-            (t.natural === 'tree' ||
+            (t.structure ||
+              t.natural === 'tree' ||
               t.natural === 'rock' ||
               t.natural === 'steel_ore' ||
               t.natural === 'berry_bush')
@@ -388,6 +392,16 @@ export function App() {
                         !
                       </span>
                     )}
+                    {!c.downed && c.food < 25 && (
+                      <span className="text-[9px] leading-none" title="Hungry!">
+                        🍗
+                      </span>
+                    )}
+                    {!c.downed && c.mood < 28 && (
+                      <span className="text-[9px] leading-none" title="Mental Break Risk!">
+                        ⚠
+                      </span>
+                    )}
                   </div>
                   <div className="w-10 h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
                     <div
@@ -477,6 +491,16 @@ export function App() {
             </button>
             <button
               onClick={() => {
+                setShowHelp(true);
+                sound.play('click');
+              }}
+              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
+              title="Controls & Guide"
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => {
                 saveGameState(stateRef.current);
                 setHasSavedGame(true);
                 setStarted(false);
@@ -487,6 +511,27 @@ export function App() {
             >
               <Home className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* LIVE SHIP LAUNCH REACTOR STARTUP BAR */}
+      {started && state.shipLaunch.active && (
+        <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-30 bg-slate-900/94 border border-cyan-400/80 rounded-xl px-3 py-1.5 shadow-2xl flex items-center gap-2.5">
+          <Rocket className="w-4 h-4 text-cyan-300 animate-bounce" />
+          <div className="w-44">
+            <div className="flex justify-between text-[10px] font-bold text-cyan-200 mb-0.5">
+              <span>Ship Reactor Launch</span>
+              <span>
+                {Math.round(state.shipLaunch.progress)}% · Wave {state.shipLaunch.wavesSpawned}/3
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-cyan-400 to-sky-300 transition-all"
+                style={{ width: `${state.shipLaunch.progress}%` }}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -568,6 +613,7 @@ export function App() {
             armoryUnlocked={state.research.unlocked.armory}
             steelCount={state.resources.steel}
             silverCount={state.resources.silver}
+            medicineCount={state.resources.medicine}
             onClose={() => setSelectedPawnIds([])}
             onToggleDraft={(id) => {
               toggleDraft(stateRef.current, id);
@@ -593,40 +639,103 @@ export function App() {
               recruitDownedRaider(stateRef.current, id);
               forceUiRefresh();
             }}
+            onUseMedkit={(id) => {
+              useFieldMedkit(stateRef.current, id);
+              forceUiRefresh();
+            }}
           />
         </div>
       )}
 
-      {/* BOTTOM-LEFT 1-TAP QUICK-ACTION FOR TAPPED RESOURCE TILE */}
+      {/* BOTTOM-LEFT 1-TAP QUICK-ACTION FOR TAPPED STRUCTURE OR RESOURCE TILE */}
       {started && !selectedPawn && inspectedTile && (
-        <div className="pointer-events-auto absolute bottom-16 left-2 z-20 bg-slate-900/94 backdrop-blur-md border border-slate-700 rounded-xl px-3 py-2 shadow-2xl flex items-center gap-2">
-          <span className="text-xs font-bold text-slate-100 capitalize">
-            {inspectedTile.natural.replace('_', ' ')}
-          </span>
-          <button
-            onClick={() => {
-              const action =
-                inspectedTile.natural === 'tree'
-                  ? 'chop'
+        <div className="pointer-events-auto absolute bottom-16 left-2 z-20 bg-slate-900/94 backdrop-blur-md border border-slate-700 rounded-xl px-3 py-2 shadow-2xl flex items-center gap-2 max-w-[300px]">
+          {inspectedTile.structure ? (
+            <>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-100 flex items-center gap-1">
+                  {STRUCTURES[inspectedTile.structure.type].name}
+                  {inspectedTile.structure.quality === 'masterwork' && (
+                    <span className="text-[10px] text-amber-300 font-black">★</span>
+                  )}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  HP {Math.ceil(inspectedTile.structure.hp)}/{inspectedTile.structure.maxHp}
+                  {STRUCTURES[inspectedTile.structure.type].cover > 0
+                    ? ` · ${Math.round(STRUCTURES[inspectedTile.structure.type].cover * 100)}% Cover`
+                    : ''}
+                </div>
+              </div>
+              {inspectedTile.structure.type === 'research_bench' && (
+                <button
+                  onClick={() => {
+                    setModalTab('research');
+                    setQuickTile(null);
+                    sound.play('click');
+                  }}
+                  className="px-2 py-1 rounded-lg bg-purple-500 text-slate-950 font-black text-[10px] shrink-0"
+                >
+                  Open Tech
+                </button>
+              )}
+              {inspectedTile.structure.type === 'ship_reactor' && !state.shipLaunch.active && (
+                <button
+                  onClick={() => {
+                    startShipLaunch(stateRef.current);
+                    setQuickTile(null);
+                    forceUiRefresh();
+                  }}
+                  className="px-2 py-1 rounded-lg bg-cyan-400 text-slate-950 font-black text-[10px] shrink-0"
+                >
+                  Launch!
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  applyToolAtTile(stateRef.current, inspectedTile.x, inspectedTile.y, {
+                    category: 'orders',
+                    action: 'deconstruct',
+                  });
+                  sound.play('click');
+                  setQuickTile(null);
+                  forceUiRefresh();
+                }}
+                className="px-2 py-1 rounded-lg bg-rose-950/90 border border-rose-700 text-rose-200 font-bold text-[10px] shrink-0"
+              >
+                Decon
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="text-xs font-bold text-slate-100 capitalize">
+                {inspectedTile.natural.replace('_', ' ')}
+              </span>
+              <button
+                onClick={() => {
+                  const action =
+                    inspectedTile.natural === 'tree'
+                      ? 'chop'
+                      : inspectedTile.natural === 'berry_bush'
+                        ? 'harvest'
+                        : 'mine';
+                  applyToolAtTile(stateRef.current, inspectedTile.x, inspectedTile.y, {
+                    category: 'orders',
+                    action,
+                  });
+                  sound.play('click');
+                  setQuickTile(null);
+                  forceUiRefresh();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black text-[11px]"
+              >
+                {inspectedTile.natural === 'tree'
+                  ? 'Chop'
                   : inspectedTile.natural === 'berry_bush'
-                    ? 'harvest'
-                    : 'mine';
-              applyToolAtTile(stateRef.current, inspectedTile.x, inspectedTile.y, {
-                category: 'orders',
-                action,
-              });
-              sound.play('click');
-              setQuickTile(null);
-              forceUiRefresh();
-            }}
-            className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black text-[11px]"
-          >
-            {inspectedTile.natural === 'tree'
-              ? 'Chop'
-              : inspectedTile.natural === 'berry_bush'
-                ? 'Harvest'
-                : 'Mine'}
-          </button>
+                    ? 'Harvest'
+                    : 'Mine'}
+              </button>
+            </>
+          )}
           <button
             onClick={() => setQuickTile(null)}
             className="text-slate-400 hover:text-white text-xs px-1"
@@ -871,11 +980,10 @@ export function App() {
         </div>
       )}
 
-      {/* Active Tool Helper Pill */}
+      {/* Active Tool Helper Pill (with touchscreen description!) */}
       {started && activeTool.category !== 'select' && (
-        <div className="pointer-events-auto absolute top-[68px] left-2 bg-slate-900/92 border border-sky-500/60 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20 flex items-center gap-2 shadow-lg">
-          <span>
-            Drag on map:{' '}
+        <div className="pointer-events-auto absolute top-[68px] left-2 bg-slate-900/94 border border-sky-500/60 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20 flex items-center gap-2 shadow-lg max-w-[68vw]">
+          <span className="truncate">
             <strong className="text-white uppercase">
               {activeTool.category === 'orders'
                 ? activeTool.action
@@ -883,6 +991,11 @@ export function App() {
                   ? activeTool.zone
                   : STRUCTURES[activeTool.structure].name}
             </strong>
+            {activeTool.category === 'build' && (
+              <span className="text-slate-300 font-normal">
+                {' '}— {STRUCTURES[activeTool.structure].description}
+              </span>
+            )}
           </span>
           <button
             onClick={() => {
@@ -890,10 +1003,45 @@ export function App() {
               setOpenDrawer('none');
               sound.play('click');
             }}
-            className="px-1.5 py-0.5 rounded bg-sky-500 text-slate-950 font-black text-[9px]"
+            className="px-1.5 py-0.5 rounded bg-sky-500 text-slate-950 font-black text-[9px] shrink-0"
           >
             Done
           </button>
+        </div>
+      )}
+
+      {/* Mobile Controls & Guide Modal (?) */}
+      {started && showHelp && (
+        <div className="fixed inset-0 bg-slate-950/78 backdrop-blur-sm z-50 flex items-center justify-center p-3">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-4 shadow-2xl text-xs">
+            <div className="flex items-center justify-between mb-2.5">
+              <h3 className="font-black text-sm text-amber-300">RimFront Mobile Controls & Tips</h3>
+              <button
+                onClick={() => setShowHelp(false)}
+                className="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white font-bold"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-200">
+              <div className="bg-slate-800/70 rounded-xl p-2">
+                <div className="font-bold text-sky-300 mb-0.5">Camera & Map</div>
+                <p className="text-slate-300">1-finger drag to pan, 2-finger pinch to zoom, or tap anywhere on the bottom-right Minimap to jump.</p>
+              </div>
+              <div className="bg-slate-800/70 rounded-xl p-2">
+                <div className="font-bold text-amber-300 mb-0.5">Quick Build & Orders</div>
+                <p className="text-slate-300">Drag across tiles to paint walls/orders, or tap any Tree, Ore, or Structure directly in Select mode!</p>
+              </div>
+              <div className="bg-slate-800/70 rounded-xl p-2">
+                <div className="font-bold text-rose-300 mb-0.5">Combat & Prisoners</div>
+                <p className="text-slate-300">Tap Draft All, position behind Sandbags/Walls & Spike Traps, use Field Medkit, and Recruit Downed Raiders!</p>
+              </div>
+              <div className="bg-slate-800/70 rounded-xl p-2">
+                <div className="font-bold text-emerald-300 mb-0.5">Late Game & Escape</div>
+                <p className="text-slate-300">Replace Wood with fireproof Stone, build Solar Panels (+35% boost), Research Starship & Launch!</p>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

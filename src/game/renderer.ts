@@ -460,6 +460,13 @@ function drawStructure(
       break;
   }
 
+  if (s.quality === 'masterwork') {
+    ctx.fillStyle = '#facc15';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('★', px + TILE_SIZE - 3, py + 11);
+  }
+
   if (s.hp < s.maxHp) {
     const pct = Math.max(0, s.hp / s.maxHp);
     ctx.fillStyle = 'rgba(0,0,0,0.65)';

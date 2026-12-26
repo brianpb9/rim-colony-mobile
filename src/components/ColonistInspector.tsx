@@ -8,12 +8,14 @@ interface ColonistInspectorProps {
   armoryUnlocked: boolean;
   steelCount: number;
   silverCount: number;
+  medicineCount: number;
   onClose: () => void;
   onToggleDraft: (pawnId: string) => void;
   onToggleRole: (pawnId: string, role: RoleType) => void;
   onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
   onCraftArmor: (pawnId: string) => void;
   onRecruitRaider: (pawnId: string) => void;
+  onUseMedkit: (pawnId: string) => void;
 }
 
 const NEED_BAR = (value: number, color: string) => (
@@ -30,12 +32,14 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   armoryUnlocked,
   steelCount,
   silverCount,
+  medicineCount,
   onClose,
   onToggleDraft,
   onToggleRole,
   onEquipWeapon,
   onCraftArmor,
   onRecruitRaider,
+  onUseMedkit,
 }) => {
   const isColony = pawn.faction === 'colony';
   const hpPct = (pawn.hp / pawn.maxHp) * 100;
@@ -150,6 +154,17 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               ))}
             </select>
           </div>
+
+          {/* 1-Tap Emergency Field Medkit */}
+          {(pawn.hp < pawn.maxHp || pawn.bleeding > 0 || pawn.downed) && (
+            <button
+              onClick={() => onUseMedkit(pawn.id)}
+              disabled={medicineCount < 1}
+              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-black bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40 transition"
+            >
+              + Field Medkit (1 Med · Heal +40 HP)
+            </button>
+          )}
 
           {/* Flak Armor Status / Craft */}
           {pawn.hasArmor ? (

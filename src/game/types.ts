@@ -93,6 +93,7 @@ export interface Structure {
   type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>;
   hp: number;
   maxHp: number;
+  quality?: 'normal' | 'masterwork';
   cooldown?: number;
   claimedBy?: string;
 }
