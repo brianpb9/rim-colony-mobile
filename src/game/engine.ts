@@ -338,14 +338,17 @@ export function getColonyPower(state: GameState): {
   demand: number;
   powered: boolean;
 } {
-  const isDay = state.hour >= 6 && state.hour <= 20;
-  const solars = countBuiltStructure(state, 'solar_panel');
-  const generated = solars * (isDay ? 600 : 180);
   const demand =
     (countBuiltStructure(state, 'stove') +
       countBuiltStructure(state, 'turret') +
       countBuiltStructure(state, 'research_bench')) *
     200;
+  if (state.weather.type === 'solar_flare') {
+    return { generated: 0, demand, powered: false };
+  }
+  const isDay = state.hour >= 6 && state.hour <= 20;
+  const solars = countBuiltStructure(state, 'solar_panel');
+  const generated = solars * (isDay ? 600 : 180);
   return {
     generated,
     demand,
@@ -562,24 +565,18 @@ export function commandDraftedMove(state: GameState, pawnIds: string[], tx: numb
   );
   if (draftedPawns.length === 0) return;
 
-  const offsets = [
-    { dx: 0, dy: 0 },
-    { dx: 1, dy: 0 },
-    { dx: -1, dy: 0 },
-    { dx: 0, dy: 1 },
-    { dx: 0, dy: -1 },
-    { dx: 1, dy: 1 },
-    { dx: -1, dy: 1 },
-  ];
+  const n = draftedPawns.length;
+  const half = Math.floor((n - 1) / 2);
 
   draftedPawns.forEach((p, idx) => {
-    const off = offsets[idx % offsets.length];
-    const dest = findNearestWalkable(state, tx + off.dx, ty + off.dy, 'colony');
+    const dx = idx - half;
+    const dy = 0;
+    const dest = findNearestWalkable(state, tx + dx, ty + dy, 'colony');
     p.draftTargetX = dest.x;
     p.draftTargetY = dest.y;
     p.draftAttackId = undefined;
     p.path = findPath(state, p.x, p.y, dest.x, dest.y, { faction: 'colony' });
-    p.job = { type: 'move', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: 'Moving' };
+    p.job = { type: 'move', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: 'Line Formation' };
   });
   sound.play('click');
 }
@@ -885,29 +882,31 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
 
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest'
+  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest' | 'solar_flare'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
     if (state.day === 1) {
       kind = 'quest';
-    } else if (roll < 0.28) {
+    } else if (roll < 0.27) {
       kind = 'raid';
-    } else if (roll < 0.4 && state.day >= 3) {
+    } else if (roll < 0.39 && state.day >= 3) {
       kind = 'drop_pod_raid';
-    } else if (roll < 0.54) {
+    } else if (roll < 0.52) {
       kind = 'trader';
-    } else if (roll < 0.68 && !state.activeQuest) {
+    } else if (roll < 0.65 && !state.activeQuest) {
       kind = 'quest';
-    } else if (roll < 0.78) {
+    } else if (roll < 0.75) {
       kind = 'cargo';
-    } else if (roll < 0.86 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
+    } else if (roll < 0.83 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
       kind = 'wanderer';
-    } else if (roll < 0.92) {
+    } else if (roll < 0.89) {
       kind = 'manhunter';
-    } else if (roll < 0.96) {
+    } else if (roll < 0.93) {
       kind = 'flashstorm';
+    } else if (roll < 0.97 && state.day >= 2) {
+      kind = 'solar_flare';
     } else {
       kind = 'rain';
     }
@@ -923,7 +922,8 @@ export function triggerStorytellerEvent(
 
   if (kind === 'raid') {
     const pos = edgeSpawn();
-    const count = Math.min(6, Math.max(1, Math.floor(1 + state.day * 0.55)));
+    const wealthBonus = Math.min(2, Math.floor(getColonyWealth(state) / 1400));
+    const count = Math.min(7, Math.max(1, Math.floor(1 + state.day * 0.55) + wealthBonus));
     const weapons: WeaponType[] = ['club', 'knife', 'bow', 'pistol', 'smg'];
     for (let i = 0; i < count; i++) {
       const spot = findNearestWalkable(state, pos.x + (i % 3) - 1, pos.y + Math.floor(i / 3), 'raider');
@@ -1006,12 +1006,13 @@ export function triggerStorytellerEvent(
         bobPhase: 0,
       });
     }
+    state.speed = 0; // RimWorld Auto-Pause on Threat!
     addAlert(
       state,
       state.day >= 4 || state.shipLaunch.active
         ? `Mechanoid & Pirate Raid! (${count + 1})`
         : `Pirate Raid! (${count})`,
-      'Hostiles spotted! Draft colonists behind cover & Spike Traps.',
+      'Auto-paused! Draft colonists behind cover, Spike Traps & Mortars.',
       'danger',
       pos.x,
       pos.y
@@ -1039,6 +1040,14 @@ export function triggerStorytellerEvent(
       'warn',
       litX,
       litY
+    );
+  } else if (kind === 'solar_flare') {
+    state.weather = { type: 'solar_flare', endsAt: state.gameTime + 35 };
+    addAlert(
+      state,
+      'Solar Flare!',
+      'Electromagnetic interference knocked out your Power Grid temporarily!',
+      'warn'
     );
   } else if (kind === 'drop_pod_raid') {
     const center = getColonyCenter(state);
@@ -1090,10 +1099,11 @@ export function triggerStorytellerEvent(
     sound.play('droppod');
     state.screenShake = 7;
     haptic(50);
+    state.speed = 0; // RimWorld Auto-Pause on Threat!
     addAlert(
       state,
       'Drop Pod Raid!',
-      'Enemy drop pods crashed right near your colony! Draft & take cover!',
+      'Auto-paused! Enemy drop pods crashed near your colony! Draft & take cover!',
       'danger',
       dropX,
       dropY
@@ -1170,10 +1180,11 @@ export function triggerStorytellerEvent(
         bobPhase: Math.random() * Math.PI * 2,
       });
     }
+    state.speed = 0; // RimWorld Auto-Pause on Threat!
     addAlert(
       state,
       `Manhunter Pack! (${count})`,
-      'Maddened wolves are charging your colony!',
+      'Auto-paused! Maddened wolves are charging your colony!',
       'danger',
       pos.x,
       pos.y
@@ -2309,6 +2320,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
     (state.research.unlocked.precision_turrets ? 20 : 14) * (powerState.powered ? 1.35 : 1.0)
   );
 
+  let burningCount = 0;
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
       const tile = state.tiles[y][x];
@@ -2321,6 +2333,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
 
       // Active Fire simulation (burns wood & trees, stone walls are 100% fireproof!)
       if (tile.fire && tile.fire > 0) {
+        burningCount++;
         if (state.weather.type === 'rain' || tile.terrain === 'water') {
           tile.fire = Math.max(0, tile.fire - dt * 0.55);
         } else {
@@ -2412,8 +2425,56 @@ export function stepSimulation(state: GameState, rawDt: number) {
             });
           }
         }
+      } else if (tile.structure?.type === 'mortar') {
+        tile.structure.cooldown = Math.max(0, (tile.structure.cooldown ?? 0) - dt);
+        if (tile.structure.cooldown <= 0 && hostiles.length > 0) {
+          let targetHostile: Pawn | null = null;
+          let bestD = 26;
+          for (const h of hostiles) {
+            const d = Math.hypot(h.x - (x + 0.5), h.y - (y + 0.5));
+            if (d >= 5 && d < bestD) {
+              bestD = d;
+              targetHostile = h;
+            }
+          }
+          if (targetHostile) {
+            tile.structure.cooldown = 4.8;
+            sound.play('droppod');
+            const aimX = targetHostile.x + (Math.random() - 0.5) * 1.4;
+            const aimY = targetHostile.y + (Math.random() - 0.5) * 1.4;
+            const dist = Math.hypot(aimX - (x + 0.5), aimY - (y + 0.5));
+            const angle = Math.atan2(aimY - (y + 0.5), aimX - (x + 0.5));
+            const spd = 12;
+            spawnParticles(state, x + 0.5, y + 0.5, '#f97316', 6, 2.2);
+            state.projectiles.push({
+              id: uid('mproj'),
+              x: x + 0.5,
+              y: y + 0.5,
+              vx: Math.cos(angle) * spd,
+              vy: Math.sin(angle) * spd,
+              targetX: aimX,
+              targetY: aimY,
+              damage: 45,
+              sourceFaction: 'colony',
+              color: '#fb923c',
+              life: Math.max(0.25, dist / spd),
+              explosiveRadius: 2.2,
+            });
+          }
+        }
       }
     }
+  }
+
+  // RimWorld authentic Auto-Rain fire suppression when wildfires grow large
+  if (burningCount >= 7 && state.weather.type !== 'rain') {
+    state.weather = { type: 'rain', endsAt: state.gameTime + 45 };
+    addAlert(
+      state,
+      'Wildfire Rain!',
+      'Heavy rainclouds rolled in to douse the spreading wildfire!',
+      'info'
+    );
   }
 
   // Update Pawns
@@ -2531,11 +2592,41 @@ export function stepSimulation(state: GameState, rawDt: number) {
   }
 
   // Update Projectiles
+  const detonateMortar = (px: number, py: number, radius: number, damage: number) => {
+    sound.play('droppod');
+    state.screenShake = Math.min(8, state.screenShake + 5.5);
+    spawnParticles(state, px, py, '#f97316', 18, 4.2);
+    spawnParticles(state, px, py, '#fde047', 12, 3.0);
+    state.decals.push({
+      x: px,
+      y: py,
+      radius: 16,
+      color: 'rgba(15, 23, 42, 0.55)',
+      life: 32,
+      maxLife: 32,
+    });
+    if (state.decals.length > 45) state.decals.shift();
+    for (const target of state.pawns) {
+      if (target.dead || target.faction === 'colony' || target.faction === 'pet') continue;
+      if (Math.hypot(target.x - px, target.y - py) <= radius) {
+        applyDamageToPawn(state, target, damage, true);
+      }
+    }
+  };
+
   for (let i = state.projectiles.length - 1; i >= 0; i--) {
     const p = state.projectiles[i];
     p.x += p.vx * dt;
     p.y += p.vy * dt;
     p.life -= dt;
+
+    if (p.explosiveRadius) {
+      if (p.life <= 0) {
+        detonateMortar(p.x, p.y, p.explosiveRadius, p.damage);
+        state.projectiles.splice(i, 1);
+      }
+      continue;
+    }
 
     const tile = state.tiles[Math.floor(p.y)]?.[Math.floor(p.x)];
     if (

@@ -538,6 +538,45 @@ function drawStructure(
       ctx.fill();
       break;
     }
+    case 'mortar': {
+      let aimAngle = -Math.PI / 3;
+      let bestD = 26;
+      for (const h of state.pawns) {
+        if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead || h.downed) continue;
+        const d = Math.hypot(h.x - (tile.x + 0.5), h.y - (tile.y + 0.5));
+        if (d >= 5 && d < bestD) {
+          bestD = d;
+          aimAngle = Math.atan2(h.y - (tile.y + 0.5), h.x - (tile.x + 0.5));
+        }
+      }
+      // Heavy olive/steel artillery base plate
+      ctx.fillStyle = '#365314';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 6, 6);
+      ctx.fill();
+      ctx.strokeStyle = '#1a2e05';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      // Rotating thick mortar tube
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(aimAngle);
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(-4, -5, 20, 10);
+      ctx.strokeRect(-4, -5, 20, 10);
+      ctx.fillStyle = '#f97316';
+      ctx.fillRect(12, -3.5, 4, 7);
+      ctx.restore();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
   }
 
   if (s.quality === 'masterwork') {
@@ -1197,6 +1236,17 @@ export function renderGame(
   }
 
   for (const proj of state.projectiles) {
+    if (proj.explosiveRadius) {
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath();
+      ctx.arc(proj.x * TILE_SIZE, proj.y * TILE_SIZE, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(proj.x * TILE_SIZE, proj.y * TILE_SIZE, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
     ctx.strokeStyle = proj.color;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
@@ -1266,7 +1316,11 @@ export function renderGame(
     ctx.fillRect(0, 0, width, height);
   }
 
-  if (state.weather.type === 'rain') {
+  if (state.weather.type === 'solar_flare') {
+    const shimmer = 0.1 + Math.sin(performance.now() * 0.004) * 0.04;
+    ctx.fillStyle = `rgba(245, 158, 11, ${shimmer})`;
+    ctx.fillRect(0, 0, width, height);
+  } else if (state.weather.type === 'rain') {
     ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
     ctx.lineWidth = 1.2;
     const t = performance.now() * 0.45;

@@ -35,6 +35,7 @@ export type StructureType =
   | 'solar_panel'
   | 'torch'
   | 'turret'
+  | 'mortar'
   | 'research_bench'
   | 'ship_reactor'
   | 'wood_floor'
@@ -232,6 +233,7 @@ export interface Projectile {
   targetX: number;
   targetY: number;
   damage: number;
+  explosiveRadius?: number;
   sourceFaction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
   color: string;
   life: number;
@@ -268,7 +270,7 @@ export interface GameAlert {
 }
 
 export interface WeatherState {
-  type: 'clear' | 'rain' | 'eclipse' | 'heatwave';
+  type: 'clear' | 'rain' | 'eclipse' | 'heatwave' | 'solar_flare';
   endsAt: number;
 }
 
