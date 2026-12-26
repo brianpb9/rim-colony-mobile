@@ -1299,15 +1299,50 @@ export function renderGame(
   ctx.globalAlpha = 1;
 
   if (dragRect && activeTool.category !== 'select') {
+    const tilesW = Math.abs(dragRect.x1 - dragRect.x0) + 1;
+    const tilesH = Math.abs(dragRect.y1 - dragRect.y0) + 1;
+    const count = tilesW * tilesH;
     const rx0 = Math.min(dragRect.x0, dragRect.x1) * TILE_SIZE;
     const ry0 = Math.min(dragRect.y0, dragRect.y1) * TILE_SIZE;
-    const rw = (Math.abs(dragRect.x1 - dragRect.x0) + 1) * TILE_SIZE;
-    const rh = (Math.abs(dragRect.y1 - dragRect.y0) + 1) * TILE_SIZE;
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+    const rw = tilesW * TILE_SIZE;
+    const rh = tilesH * TILE_SIZE;
+
+    let canPay = true;
+    let label = `${tilesW}×${tilesH}`;
+    if (activeTool.category === 'build') {
+      const def = STRUCTURES[activeTool.structure];
+      const parts: string[] = [];
+      for (const [k, v] of Object.entries(def.cost)) {
+        const total = (v ?? 0) * count;
+        if ((state.resources[k as keyof typeof state.resources] ?? 0) < total) canPay = false;
+        parts.push(`${total}${k[0].toUpperCase()}`);
+      }
+      label = `${tilesW}×${tilesH} · ${parts.join(' ')}`;
+    } else {
+      label = `${tilesW}×${tilesH} (${count})`;
+    }
+
+    ctx.fillStyle = canPay ? 'rgba(56, 189, 248, 0.22)' : 'rgba(239, 68, 68, 0.24)';
     ctx.fillRect(rx0, ry0, rw, rh);
-    ctx.strokeStyle = '#38bdf8';
+    ctx.strokeStyle = canPay ? '#38bdf8' : '#ef4444';
     ctx.lineWidth = 2;
     ctx.strokeRect(rx0, ry0, rw, rh);
+
+    // Floating RimWorld dimension & total cost badge
+    ctx.font = 'bold 10px Inter, sans-serif';
+    const tw = ctx.measureText(label).width + 12;
+    const bx = rx0 + rw / 2 - tw / 2;
+    const by = ry0 - 20;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, tw, 16, 4);
+    ctx.fill();
+    ctx.strokeStyle = canPay ? '#38bdf8' : '#ef4444';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = canPay ? '#e0f2fe' : '#fca5a5';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, rx0 + rw / 2, by + 11.5);
   }
 
   const hour = state.hour;

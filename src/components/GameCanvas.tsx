@@ -260,7 +260,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       );
 
       if (tappedPawn) {
-        if (tappedPawn.faction !== 'colony' && draftedSelected.length > 0) {
+        if (
+          tappedPawn.faction !== 'colony' &&
+          tappedPawn.faction !== 'pet' &&
+          !tappedPawn.downed &&
+          draftedSelected.length > 0
+        ) {
           commandDraftedAttack(
             state,
             draftedSelected.map((p) => p.id),

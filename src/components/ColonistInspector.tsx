@@ -50,9 +50,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const moodColor = pawn.mood >= 60 ? '#22c55e' : pawn.mood >= 32 ? '#f59e0b' : '#ef4444';
 
   return (
-    <div className="w-64 sm:w-72 bg-slate-900/94 backdrop-blur-md border border-slate-700/80 rounded-xl p-2.5 shadow-2xl text-slate-100 pointer-events-auto">
+    <div className="w-64 sm:w-72 max-h-[calc(100vh-126px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden bg-slate-900/94 backdrop-blur-md border border-slate-700/80 rounded-xl p-2 shadow-2xl text-slate-100 pointer-events-auto">
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 mb-1.5">
+      <div className="flex items-center justify-between gap-2 mb-1">
         <div className="flex items-center gap-2 min-w-0">
           <div
             className="w-7 h-7 rounded-full border-2 flex items-center justify-center shrink-0 text-xs font-bold"
@@ -69,6 +69,14 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
                 {pawn.trait}
               </span>
+              {pawn.drafted && pawn.inCover && (
+                <span
+                  className="text-[9px] px-1 py-0.5 rounded bg-sky-950 border border-sky-500/70 text-sky-200 font-bold"
+                  title="In Cover (-55% enemy accuracy)"
+                >
+                  🛡Cover
+                </span>
+              )}
               {pawn.bleeding > 0 && (
                 <span className="text-[9px] px-1 py-0.5 rounded bg-rose-950 border border-rose-500/70 text-rose-200 font-bold animate-pulse">
                   🩸Bleed
@@ -93,7 +101,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       </div>
 
       {/* Needs Bars */}
-      <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 mb-2 text-[10px]">
+      <div className="grid grid-cols-2 gap-x-2.5 gap-y-1 mb-1.5 text-[10px]">
         <div>
           <div className="flex items-center justify-between text-slate-300 mb-0.5">
             <span className="flex items-center gap-1">
@@ -145,7 +153,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             <button
               onClick={() => onToggleDraft(pawn.id)}
               disabled={pawn.downed}
-              className={`flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-bold transition ${
+              className={`flex-1 flex items-center justify-center gap-1 py-1 px-2 rounded-lg text-[11px] font-bold transition ${
                 pawn.drafted
                   ? 'bg-sky-500 text-slate-950 shadow-md shadow-sky-500/30'
                   : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600'
@@ -158,7 +166,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             <select
               value={pawn.weapon}
               onChange={(e) => onEquipWeapon(pawn.id, e.target.value as WeaponType)}
-              className="bg-slate-800 border border-slate-700 text-[10px] text-slate-200 rounded-lg px-1.5 py-1.5 outline-none"
+              className="bg-slate-800 border border-slate-700 text-[10px] text-slate-200 rounded-lg px-1.5 py-1 outline-none"
               title="Equip Weapon"
             >
               {(
@@ -178,7 +186,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             <button
               onClick={() => onUseMedkit(pawn.id)}
               disabled={medicineCount < 1}
-              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-black bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40 transition"
+              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-black bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40 transition"
             >
               + Field Medkit (1 Med · Heal +40 HP)
             </button>
@@ -186,38 +194,32 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
           {/* Flak Armor Status / Craft */}
           {pawn.hasArmor ? (
-            <div className="flex items-center gap-1 text-[10px] text-amber-300 bg-amber-950/50 border border-amber-700/50 rounded px-2 py-0.5 mb-1.5">
+            <div className="flex items-center gap-1 text-[10px] text-amber-300 bg-amber-950/50 border border-amber-700/50 rounded px-2 py-0.5 mb-1">
               <Shield className="w-3 h-3" /> Flak Vest Equipped (-35% dmg)
             </div>
           ) : armoryUnlocked ? (
             <button
               onClick={() => onCraftArmor(pawn.id)}
               disabled={steelCount < 15}
-              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-bold bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
+              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-bold bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
             >
               Craft Flak Vest (15 Steel)
             </button>
           ) : null}
 
           {pawn.hasBionic ? (
-            <div className="flex items-center gap-1 text-[10px] text-cyan-300 bg-cyan-950/50 border border-cyan-700/50 rounded px-2 py-0.5 mb-1.5">
+            <div className="flex items-center gap-1 text-[10px] text-cyan-300 bg-cyan-950/50 border border-cyan-700/50 rounded px-2 py-0.5 mb-1">
               🦾 Bionic Enhanced (+30% Speed, +25 HP)
             </div>
           ) : bionicUnlocked ? (
             <button
               onClick={() => onInstallBionic(pawn.id)}
               disabled={steelCount < 40 || medicineCount < 2}
-              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-bold bg-cyan-500/20 border border-cyan-500/60 text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40"
+              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-bold bg-cyan-500/20 border border-cyan-500/60 text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40"
             >
               Install Bionic (40 Steel + 2 Med)
             </button>
           ) : null}
-
-          {pawn.drafted && pawn.inCover && (
-            <div className="flex items-center gap-1 text-[10px] text-sky-300 bg-sky-950/60 border border-sky-800/60 rounded px-2 py-0.5 mb-1.5">
-              <Shield className="w-3 h-3" /> In Cover (-55% enemy accuracy)
-            </div>
-          )}
 
           {/* RimWorld Top Skills & Passion Strip */}
           <div className="flex flex-wrap gap-1 mb-1.5">

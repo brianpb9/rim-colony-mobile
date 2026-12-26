@@ -301,8 +301,8 @@ export function createInitialGameState(
         if (isEdge && !isDoorGap && hash2D(tx, ty, seed + 505) > 0.22) {
           tile.structure = {
             type: 'stone_wall',
-            hp: 210,
-            maxHp: 340,
+            hp: 240,
+            maxHp: 240,
           };
         }
       }

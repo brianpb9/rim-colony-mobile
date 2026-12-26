@@ -1362,6 +1362,26 @@ function findNearestTile(
   return best;
 }
 
+function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: number): boolean {
+  for (const other of state.pawns) {
+    if (other.id === pawnId || other.faction !== 'colony' || other.dead || other.downed || other.drafted) {
+      continue;
+    }
+    if (other.job.targetX === tx && other.job.targetY === ty) return true;
+  }
+  return false;
+}
+
+function isItemClaimedByOther(state: GameState, pawnId: string, itemId: string): boolean {
+  for (const other of state.pawns) {
+    if (other.id === pawnId || other.faction !== 'colony' || other.dead || other.downed || other.drafted) {
+      continue;
+    }
+    if (other.job.type === 'haul' && other.job.targetId === itemId) return true;
+  }
+  return false;
+}
+
 function assignColonistJob(state: GameState, pawn: Pawn) {
   // 0. Emergency Firefighting!
   const fireTile = findNearestTile(state, pawn.x, pawn.y, (t) => (t.fire ?? 0) > 0.05);
@@ -1442,9 +1462,15 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 4. Builder: Construct blueprints or deconstruct
+  // 4. Builder: Construct blueprints, repair damaged colony structures, or deconstruct (spread across tiles!)
   if (pawn.roles.builder) {
-    const bpTile = findNearestTile(state, pawn.x, pawn.y, (t) => t.blueprint !== null);
+    const bpTile =
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) => t.blueprint !== null && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      ) || findNearestTile(state, pawn.x, pawn.y, (t) => t.blueprint !== null);
     if (bpTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, bpTile.x, bpTile.y, { adjacentOk: true });
       pawn.job = {
@@ -1459,7 +1485,10 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
       state,
       pawn.x,
       pawn.y,
-      (t) => t.structure !== null && t.structure.hp < t.structure.maxHp
+      (t) =>
+        t.structure !== null &&
+        t.structure.hp < t.structure.maxHp &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (repairTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, repairTile.x, repairTile.y, { adjacentOk: true });
@@ -1477,7 +1506,10 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
       state,
       pawn.x,
       pawn.y,
-      (t) => t.designation === 'deconstruct' && t.structure !== null
+      (t) =>
+        t.designation === 'deconstruct' &&
+        t.structure !== null &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (deconTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, deconTile.x, deconTile.y, { adjacentOk: true });
@@ -1524,25 +1556,40 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     return;
   }
 
-  // 7. Miner / Orders: Mine rock/steel, Chop trees
+  // 7. Miner / Orders: Mine rock/steel, Chop trees (spread across tiles!)
   if (pawn.roles.miner) {
-    const mineTile = findNearestTile(
-      state,
-      pawn.x,
-      pawn.y,
-      (t) => t.designation === 'mine' && (t.natural === 'rock' || t.natural === 'steel_ore')
-    );
+    const mineTile =
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) =>
+          t.designation === 'mine' &&
+          (t.natural === 'rock' || t.natural === 'steel_ore') &&
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      ) ||
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) => t.designation === 'mine' && (t.natural === 'rock' || t.natural === 'steel_ore')
+      );
     if (mineTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, mineTile.x, mineTile.y, { adjacentOk: true });
       pawn.job = { type: 'mine', targetX: mineTile.x, targetY: mineTile.y, label: 'Mining' };
       return;
     }
-    const chopTile = findNearestTile(
-      state,
-      pawn.x,
-      pawn.y,
-      (t) => t.designation === 'chop' && t.natural === 'tree'
-    );
+    const chopTile =
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) =>
+          t.designation === 'chop' &&
+          t.natural === 'tree' &&
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      ) ||
+      findNearestTile(state, pawn.x, pawn.y, (t) => t.designation === 'chop' && t.natural === 'tree');
     if (chopTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, chopTile.x, chopTile.y, { adjacentOk: true });
       pawn.job = { type: 'chop', targetX: chopTile.x, targetY: chopTile.y, label: 'Chopping wood' };
@@ -1550,16 +1597,26 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 8. Grower: Harvest designated berries/crops, harvest mature crops, or sow Grow Zones
+  // 8. Grower: Harvest designated berries/crops, harvest mature crops, or sow Grow Zones (spread across tiles!)
   if (pawn.roles.grower) {
-    const harvestTile = findNearestTile(
-      state,
-      pawn.x,
-      pawn.y,
-      (t) =>
-        (t.designation === 'harvest' && (t.natural === 'berry_bush' || t.natural === 'crop_rice')) ||
-        (t.zone === 'grow' && t.natural === 'crop_rice' && t.cropGrowth >= 0.99)
-    );
+    const harvestTile =
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) =>
+          ((t.designation === 'harvest' && (t.natural === 'berry_bush' || t.natural === 'crop_rice')) ||
+            (t.zone === 'grow' && t.natural === 'crop_rice' && t.cropGrowth >= 0.99)) &&
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      ) ||
+      findNearestTile(
+        state,
+        pawn.x,
+        pawn.y,
+        (t) =>
+          (t.designation === 'harvest' && (t.natural === 'berry_bush' || t.natural === 'crop_rice')) ||
+          (t.zone === 'grow' && t.natural === 'crop_rice' && t.cropGrowth >= 0.99)
+      );
     if (harvestTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, harvestTile.x, harvestTile.y, { adjacentOk: true });
       pawn.job = { type: 'harvest', targetX: harvestTile.x, targetY: harvestTile.y, progress: 0, progressMax: 1.2, label: 'Harvesting' };
@@ -1570,7 +1627,12 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
       state,
       pawn.x,
       pawn.y,
-      (t) => t.zone === 'grow' && t.natural === 'none' && !t.structure && !t.blueprint
+      (t) =>
+        t.zone === 'grow' &&
+        t.natural === 'none' &&
+        !t.structure &&
+        !t.blueprint &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (sowTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, sowTile.x, sowTile.y);
@@ -1589,15 +1651,23 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 10. Hauler: Pick up loose ground items outside stockpile
+  // 10. Hauler: Pick up nearest unclaimed loose ground item outside stockpile
   if (pawn.roles.hauler && state.groundItems.length > 0) {
-    const loose = state.groundItems.find((item) => {
+    let bestLoose = null as typeof state.groundItems[number] | null;
+    let bestDist = Infinity;
+    for (const item of state.groundItems) {
       const t = state.tiles[Math.floor(item.y)]?.[Math.floor(item.x)];
-      return t && t.zone !== 'stockpile';
-    });
-    if (loose) {
-      pawn.path = findPath(state, pawn.x, pawn.y, loose.x, loose.y);
-      pawn.job = { type: 'haul', targetId: loose.id, label: `Hauling ${loose.type.replace('_', ' ')}` };
+      if (!t || t.zone === 'stockpile') continue;
+      if (isItemClaimedByOther(state, pawn.id, item.id)) continue;
+      const d = Math.hypot(item.x - pawn.x, item.y - pawn.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestLoose = item;
+      }
+    }
+    if (bestLoose) {
+      pawn.path = findPath(state, pawn.x, pawn.y, bestLoose.x, bestLoose.y);
+      pawn.job = { type: 'haul', targetId: bestLoose.id, label: `Hauling ${bestLoose.type.replace('_', ' ')}` };
       return;
     }
   }
