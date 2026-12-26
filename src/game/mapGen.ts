@@ -1,14 +1,77 @@
 import {
+  COLONIST_BACKSTORIES,
   COLONIST_FIRST_NAMES,
+  DEFAULT_TRADER_SILVER,
+  DEFAULT_TRADER_STOCK,
+  DIRECTORS,
   HAIR_COLORS,
+  HERO_CREW_PRESETS,
+  HeroCrewPreset,
   MAP_HEIGHT,
   MAP_WIDTH,
   SCENARIOS,
+  SECRET_TRAITS,
   SHIRT_COLORS,
   SKIN_TONES,
   TRAIT_POOL,
 } from './constants';
-import { CrashPodAnim, GameAlert, GameState, GroundItem, Pawn, ScenarioType, Tile, WeaponType } from './types';
+import {
+  BodyPartSlot,
+  BodyPartState,
+  CrashPodAnim,
+  DirectorId,
+  EchoColonyRecord,
+  GameAlert,
+  GameState,
+  GroundItem,
+  Pawn,
+  PawnLifeStats,
+  ScenarioType,
+  SkillKey,
+  Tile,
+  WeaponType,
+} from './types';
+import { createInitialFactions, createWorldNodes } from './world/livingWorld';
+
+const BODY_PART_WEIGHTS: Record<BodyPartSlot, number> = {
+  head: 0.25,
+  torso: 0.4,
+  left_arm: 0.22,
+  right_arm: 0.22,
+  left_leg: 0.25,
+  right_leg: 0.25,
+};
+
+export function createHealthyBodyParts(maxHp = 100): Record<BodyPartSlot, BodyPartState> {
+  const parts = {} as Record<BodyPartSlot, BodyPartState>;
+  (Object.keys(BODY_PART_WEIGHTS) as BodyPartSlot[]).forEach((slot) => {
+    const partMax = Math.max(15, Math.round(maxHp * BODY_PART_WEIGHTS[slot]));
+    parts[slot] = {
+      slot,
+      hp: partMax,
+      maxHp: partMax,
+      status: 'healthy',
+      bleeding: 0,
+      treated: true,
+    };
+  });
+  return parts;
+}
+
+export function createInitialLifeStats(joinedDay = 1): PawnLifeStats {
+  return {
+    joinedDay,
+    structuresBuilt: 0,
+    mealsCooked: 0,
+    raidersDowned: 0,
+    alliesRescued: 0,
+    patientsTended: 0,
+    cropsHarvested: 0,
+    tilesMined: 0,
+    researchPoints: 0,
+    expeditionsReturned: 0,
+  };
+}
 
 function hash2D(x: number, y: number, seed: number): number {
   let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
@@ -45,17 +108,57 @@ export function createColonist(
   y: number,
   index: number,
   weapon: WeaponType,
-  usedNames: Set<string>
+  usedNames: Set<string>,
+  preset?: HeroCrewPreset
 ): Pawn {
   const available = COLONIST_FIRST_NAMES.filter((n) => !usedNames.has(n));
   const name =
-    available.length > 0
-      ? available[Math.floor(Math.random() * available.length)]
-      : `Settler ${index + 1}`;
+    preset && !usedNames.has(preset.name)
+      ? preset.name
+      : available.length > 0
+        ? available[Math.floor(Math.random() * available.length)]
+        : `Settler ${index + 1}`;
   usedNames.add(name);
 
-  const traitObj = TRAIT_POOL[Math.floor(Math.random() * TRAIT_POOL.length)];
+  const traitObj = preset
+    ? { name: preset.trait, desc: preset.traitDesc }
+    : TRAIT_POOL[Math.floor(Math.random() * TRAIT_POOL.length)];
   const maxHp = traitObj.name === 'Tough' ? 130 : 100;
+  const backstory =
+    preset?.backstory ?? COLONIST_BACKSTORIES[Math.floor(Math.random() * COLONIST_BACKSTORIES.length)];
+  const age = preset?.age ?? 20 + Math.floor(Math.random() * 28);
+
+  const skills = {
+    shooting: 4 + Math.floor(Math.random() * 7),
+    melee: 3 + Math.floor(Math.random() * 7),
+    construction: 4 + Math.floor(Math.random() * 7),
+    mining: 4 + Math.floor(Math.random() * 7),
+    growing: 4 + Math.floor(Math.random() * 7),
+    cooking: 3 + Math.floor(Math.random() * 7),
+    medical: 3 + Math.floor(Math.random() * 7),
+    intellectual: 4 + Math.floor(Math.random() * 7),
+  };
+
+  const passions: Record<SkillKey, 0 | 1 | 2> = {
+    shooting: 0,
+    melee: 0,
+    construction: 0,
+    mining: 0,
+    growing: 0,
+    cooking: 0,
+    medical: 0,
+    intellectual: 0,
+  };
+  const keys = Object.keys(skills) as SkillKey[];
+  const sorted = [...keys].sort((a, b) => skills[b] - skills[a]);
+  passions[sorted[0]] = 2; // Burning passion
+  passions[sorted[1]] = 1; // Interested
+  if (Math.random() < 0.65) passions[sorted[2]] = 1;
+
+  const secretRoll =
+    Math.random() < 0.38
+      ? { ...SECRET_TRAITS[Math.floor(Math.random() * SECRET_TRAITS.length)], revealed: false }
+      : undefined;
 
   return {
     id: uid('col'),
@@ -68,11 +171,20 @@ export function createColonist(
     bleeding: 0,
     downed: false,
     dead: false,
-    skinColor: SKIN_TONES[index % SKIN_TONES.length],
-    shirtColor: SHIRT_COLORS[index % SHIRT_COLORS.length],
-    hairColor: HAIR_COLORS[(index * 2) % HAIR_COLORS.length],
+    backstory,
+    age,
+    skinColor: preset?.skinColor ?? SKIN_TONES[index % SKIN_TONES.length],
+    shirtColor: preset?.shirtColor ?? SHIRT_COLORS[index % SHIRT_COLORS.length],
+    hairColor: preset?.hairColor ?? HAIR_COLORS[(index * 2) % HAIR_COLORS.length],
+    hatColor: preset?.hatColor,
+    bodyParts: createHealthyBodyParts(maxHp),
+    lifeStats: createInitialLifeStats(1),
+    lastDecisionTrace: [],
     food: 84 + Math.random() * 12,
     rest: 86 + Math.random() * 12,
+    joy: 80 + Math.random() * 14,
+    social: 76 + Math.random() * 16,
+    comfort: 75,
     mood: 76,
     targetMood: 76,
     thoughts: [
@@ -83,19 +195,24 @@ export function createColonist(
         expiresAt: 240,
       },
     ],
+    memories: [
+      {
+        id: uid('mem'),
+        kind: 'feast',
+        day: 1,
+        moodDelta: 5,
+        opinionDelta: 0,
+        expiresAt: 600,
+        summary: `Landed on Drift-7 as a ${backstory}.`,
+      },
+    ],
+    scars: [],
     mentalBreakUntil: 0,
     trait: traitObj.name,
     traitDesc: traitObj.desc,
-    skills: {
-      shooting: 4 + Math.floor(Math.random() * 7),
-      melee: 3 + Math.floor(Math.random() * 7),
-      construction: 4 + Math.floor(Math.random() * 7),
-      mining: 4 + Math.floor(Math.random() * 7),
-      growing: 4 + Math.floor(Math.random() * 7),
-      cooking: 3 + Math.floor(Math.random() * 7),
-      medical: 3 + Math.floor(Math.random() * 7),
-      intellectual: 4 + Math.floor(Math.random() * 7),
-    },
+    secretTrait: secretRoll,
+    skills,
+    passions,
     roles: {
       builder: true,
       miner: true,
@@ -105,6 +222,16 @@ export function createColonist(
       hauler: true,
       researcher: index === 1,
     },
+    priorities: {
+      doctor: index === 2 ? 1 : 2,
+      cook: index === 1 ? 1 : index === 0 ? 0 : 2,
+      builder: index === 0 ? 1 : 2,
+      grower: index === 1 ? 2 : 3,
+      miner: index === 2 ? 2 : 3,
+      researcher: index === 1 ? 2 : 0,
+      hauler: 3,
+    },
+    schedule: traitObj.name === 'Night Owl' ? 'night_owl' : 'standard',
     weapon,
     hasArmor: false,
     drafted: false,
@@ -157,7 +284,10 @@ export function createDeer(x: number, y: number): Pawn {
   };
 }
 
-export function generateStartingCrew(scenario: ScenarioType = 'crashlanded'): Pawn[] {
+export function generateStartingCrew(
+  scenario: ScenarioType = 'crashlanded',
+  useHeroPresets = true
+): Pawn[] {
   const def = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   const cx = Math.floor(MAP_WIDTH / 2);
   const cy = Math.floor(MAP_HEIGHT / 2);
@@ -167,7 +297,17 @@ export function generateStartingCrew(scenario: ScenarioType = 'crashlanded'): Pa
 
   for (let i = 0; i < def.pawnsCount; i++) {
     const weapon = def.weapons[i % def.weapons.length];
-    const col = createColonist(cx + (i - half) + 0.5, cy + 2 + 0.5, i, weapon, usedNames);
+    let preset: HeroCrewPreset | undefined;
+    if (useHeroPresets) {
+      if (scenario === 'rich_explorer') {
+        preset = HERO_CREW_PRESETS[2]; // Dax
+      } else if (scenario === 'naked_brutality') {
+        preset = HERO_CREW_PRESETS[0]; // Lina
+      } else {
+        preset = HERO_CREW_PRESETS[i];
+      }
+    }
+    const col = createColonist(cx + (i - half) + 0.5, cy + 2 + 0.5, i, weapon, usedNames, preset);
     if (def.startArmor) col.hasArmor = true;
     if (scenario === 'rich_explorer') {
       col.skills.shooting = Math.max(col.skills.shooting, 10);
@@ -176,12 +316,20 @@ export function generateStartingCrew(scenario: ScenarioType = 'crashlanded'): Pa
       col.skills.medical = Math.max(col.skills.medical, 8);
       col.roles.cook = true;
       col.roles.researcher = true;
+      if (col.priorities) {
+        col.priorities.cook = 2;
+        col.priorities.researcher = 2;
+      }
     } else if (scenario === 'naked_brutality') {
       col.skills.growing = Math.max(col.skills.growing, 7);
       col.skills.construction = Math.max(col.skills.construction, 7);
       col.skills.medical = Math.max(col.skills.medical, 7);
       col.roles.cook = true;
       col.roles.researcher = true;
+      if (col.priorities) {
+        col.priorities.cook = 2;
+        col.priorities.researcher = 2;
+      }
     } else if (i === 0) {
       col.skills.shooting = Math.max(col.skills.shooting, 9);
       col.skills.construction = Math.max(col.skills.construction, 9);
@@ -193,6 +341,9 @@ export function generateStartingCrew(scenario: ScenarioType = 'crashlanded'): Pa
       col.skills.melee = Math.max(col.skills.melee, 9);
       col.skills.mining = Math.max(col.skills.mining, 9);
       col.skills.medical = Math.max(col.skills.medical, 9);
+    } else if (i === 3) {
+      col.skills.medical = Math.max(col.skills.medical, 11);
+      col.skills.intellectual = Math.max(col.skills.intellectual, 8);
     }
     crew.push(col);
   }
@@ -204,7 +355,8 @@ export function createInitialGameState(
   biome: GameState['biome'] = 'temperate',
   difficulty: GameState['difficulty'] = 'classic',
   scenario: ScenarioType = 'crashlanded',
-  presetCrew?: Pawn[]
+  presetCrew?: Pawn[],
+  echoColonies?: EchoColonyRecord[]
 ): GameState {
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   const seed = Math.floor(Math.random() * 999999);
@@ -339,7 +491,7 @@ export function createInitialGameState(
           { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
         ];
 
-  // Iconic RimWorld Ancient Stone Ruins with salvageable walls & loot caches!
+  // Ancient Stone Ruins with salvageable walls (loot caches omitted on Zero-Manifest!)
   const ruinCenters = [
     { rx: cx - 10, ry: cy - 7, lootType: 'silver' as const, lootAmt: 55 },
     { rx: cx + 9, ry: cy + 7, lootType: 'steel' as const, lootAmt: 35 },
@@ -364,20 +516,22 @@ export function createInitialGameState(
         }
       }
     }
-    groundItems.push({
-      id: uid('ruin_loot'),
-      type: r.lootType,
-      amount: r.lootAmt,
-      x: r.rx + 0.5,
-      y: r.ry + 0.5,
-    });
-    groundItems.push({
-      id: uid('ruin_med'),
-      type: 'medicine',
-      amount: 2,
-      x: r.rx - 0.5,
-      y: r.ry + 0.5,
-    });
+    if (scenario !== 'naked_brutality') {
+      groundItems.push({
+        id: uid('ruin_loot'),
+        type: r.lootType,
+        amount: r.lootAmt,
+        x: r.rx + 0.5,
+        y: r.ry + 0.5,
+      });
+      groundItems.push({
+        id: uid('ruin_med'),
+        type: 'medicine',
+        amount: 2,
+        x: r.rx - 0.5,
+        y: r.ry + 0.5,
+      });
+    }
   }
 
   const starterColonists =
@@ -388,6 +542,9 @@ export function createInitialGameState(
             ...p,
             x: cx + (idx - half) + 0.5,
             y: cy + 2 + 0.5,
+            bodyParts: p.bodyParts ?? createHealthyBodyParts(p.maxHp),
+            lifeStats: p.lifeStats ?? createInitialLifeStats(1),
+            lastDecisionTrace: p.lastDecisionTrace ?? [],
             thoughts: p.thoughts.map((t) => ({ ...t })),
             skills: { ...p.skills },
             roles: { ...p.roles },
@@ -411,7 +568,7 @@ export function createInitialGameState(
         }))
       : [];
 
-  // Loyal crashlanded Colony Dog (iconic RimWorld starter pet!)
+  // Loyal Starter Frontier Hound
   if (scenDef.hasPet) {
     pawns.push({
       id: uid('pet'),
@@ -477,20 +634,58 @@ export function createInitialGameState(
     }
   }
 
-  // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Every Crashlanding is unique!)
-  const openingRoll = Math.floor(Math.random() * 6);
+  // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Zero-Manifest gets pure survival weather/briefing)
+  const openingRoll = scenario === 'naked_brutality' ? 99 : Math.floor(Math.random() * 6);
   const alerts: GameAlert[] = [];
   const eventLog: string[] = [];
+  const eventHistory: NonNullable<GameState['eventHistory']> = [];
   let weather: GameState['weather'] = { type: 'clear', endsAt: 99999 };
   let trader: GameState['trader'] = {
     available: false,
     leavesAt: 0,
     name: 'Orbital Bulk Goods',
+    stock: {},
+    traderSilver: 0,
   };
   let openingEventTitle = 'Orbital Touchdown';
 
-  if (openingRoll === 0) {
-    // 1. Escape Pod Survivor crashed nearby!
+  const recordInitEvent = (
+    severity: 'info' | 'good' | 'warn' | 'danger',
+    title: string,
+    detail: string,
+    focusX = cx,
+    focusY = cy
+  ) => {
+    alerts.push({
+      id: uid('alert'),
+      title,
+      detail,
+      severity,
+      createdAt: 0,
+      focusX,
+      focusY,
+    });
+    eventHistory.push({
+      id: uid('hist'),
+      day: 1,
+      hour: 7.5,
+      severity,
+      title,
+      detail,
+      focusX,
+      focusY,
+    });
+  };
+
+  if (openingRoll === 99) {
+    openingEventTitle = 'Zero-Manifest Drop';
+    recordInitEvent(
+      'warn',
+      'Zero-Manifest Survival',
+      'Zero cargo, zero weapons, zero safety net. Chop timber, gather wild berries, and build a shelter before nightfall!'
+    );
+    eventLog.push(`D1 07:30 — Zero-Manifest: ${starterColonists[0]?.name ?? 'Survivor'} landed empty-handed in ${colonyName}.`);
+  } else if (openingRoll === 0) {
     openingEventTitle = 'Escape Pod Survivor';
     const podX = cx + 6 + 0.5;
     const podY = cy - 4 + 0.5;
@@ -499,21 +694,25 @@ export function createInitialGameState(
     survivor.hp = 24;
     survivor.downed = true;
     survivor.bleeding = 0.25;
-    survivor.job = { type: 'idle', label: 'Injured Survivor! Needs Doctor/Medkit' };
+    if (survivor.bodyParts) {
+      survivor.bodyParts.torso.hp = Math.round(survivor.bodyParts.torso.maxHp * 0.35);
+      survivor.bodyParts.torso.status = 'wounded';
+      survivor.bodyParts.torso.injuryLabel = 'Drop-pod impact trauma';
+      survivor.bodyParts.torso.bleeding = 0.25;
+      survivor.bodyParts.torso.treated = false;
+    }
+    survivor.job = { type: 'idle', label: 'Injured Survivor! Needs Rescue' };
     pawns.push(survivor);
     crashPods.push({ x: podX, y: podY, startX: podX - 8, startY: podY - 10, progress: 0, landed: false });
-    alerts.push({
-      id: uid('alert'),
-      title: `Opening: Escape Pod (${survivor.name})!`,
-      detail: `Another survivor crashed nearby! Doctor will rescue them or tap them for +Medkit!`,
-      severity: 'good',
-      createdAt: 0,
-      focusX: podX,
-      focusY: podY,
-    });
+    recordInitEvent(
+      'good',
+      `Opening: Escape Pod (${survivor.name})!`,
+      'Another survivor crashed nearby! Your doctor will rescue them automatically or tap to prioritize.',
+      podX,
+      podY
+    );
     eventLog.push(`D1 07:30 — Escape Pod Crash! ${survivor.name} landed injured near ${colonyName}.`);
   } else if (openingRoll === 1) {
-    // 2. Orbital Ship Chunk Shower!
     openingEventTitle = 'Ship Chunk Shower';
     const dropX = cx - 6 + 0.5;
     const dropY = cy + 5 + 0.5;
@@ -522,65 +721,57 @@ export function createInitialGameState(
       { id: uid('chunk_ag'), type: 'silver', amount: 50, x: dropX + 1, y: dropY }
     );
     crashPods.push({ x: dropX, y: dropY, startX: dropX - 7, startY: dropY - 9, progress: 0, landed: false });
-    alerts.push({
-      id: uid('alert'),
-      title: 'Opening: Ship Chunk Shower!',
-      detail: 'Glowing orbital hull debris rained down nearby (+45 Steel, +50 Silver to haul!).',
-      severity: 'good',
-      createdAt: 0,
-      focusX: dropX,
-      focusY: dropY,
-    });
+    recordInitEvent(
+      'good',
+      'Opening: Ship Chunk Shower!',
+      'Glowing orbital hull debris rained down nearby (+45 Steel, +50 Silver to haul!).',
+      dropX,
+      dropY
+    );
     eventLog.push(`D1 07:30 — Ship Chunk Shower dropped +45 Steel & +50 Silver nearby.`);
   } else if (openingRoll === 2) {
-    // 3. Passing Orbital Caravan Overhead!
     openingEventTitle = 'Passing Orbital Trader';
-    trader = { available: true, leavesAt: 110, name: 'Rim Starfarer Guild' };
-    alerts.push({
-      id: uid('alert'),
-      title: 'Opening: Orbital Trader Overhead!',
-      detail: 'Rim Starfarer Guild picked up your distress beacon! Tap Trade for instant Day-1 gear.',
-      severity: 'good',
-      createdAt: 0,
-      focusX: cx,
-      focusY: cy,
-    });
-    eventLog.push(`D1 07:30 — Rim Starfarer Guild hailed ${colonyName} upon touchdown.`);
+    trader = {
+      available: true,
+      leavesAt: 110,
+      name: 'Drift Starfarer Guild',
+      factionId: 'starfarer_guild',
+      stock: { ...DEFAULT_TRADER_STOCK },
+      traderSilver: DEFAULT_TRADER_SILVER,
+      visitId: uid('trv'),
+    };
+    recordInitEvent(
+      'good',
+      'Opening: Orbital Trader Overhead!',
+      'Drift Starfarer Guild picked up your distress beacon! Open Trade for Day-1 supplies.'
+    );
+    eventLog.push(`D1 07:30 — Drift Starfarer Guild hailed ${colonyName} upon touchdown.`);
   } else if (openingRoll === 3) {
-    // 4. Wild Ambrosia & Berry Grove Sprouted!
-    openingEventTitle = 'Ambrosia Sprout';
+    openingEventTitle = 'Wild Fruit Sprout';
     const gx = cx + 6;
     const gy = cy + 4;
     groundItems.push({ id: uid('ambrosia'), type: 'raw_food', amount: 20, x: gx + 0.5, y: gy + 0.5 });
     for (const c of starterColonists) {
       c.thoughts.push({ id: 'bountiful_land', label: 'Bountiful landing', moodDelta: 6, expiresAt: 180 });
     }
-    alerts.push({
-      id: uid('alert'),
-      title: 'Opening: Ambrosia Grove!',
-      detail: 'Lush wild fruit sprouted nearby (+20 Food & +6 Colony Mood!).',
-      severity: 'good',
-      createdAt: 0,
-      focusX: gx,
-      focusY: gy,
-    });
-    eventLog.push(`D1 07:30 — Wild Ambrosia Grove discovered near camp (+20 Food, +6 Mood).`);
+    recordInitEvent(
+      'good',
+      'Opening: Frontier Fruit Grove!',
+      'Lush wild fruit sprouted nearby (+20 Food & +6 Colony Mood!).',
+      gx,
+      gy
+    );
+    eventLog.push(`D1 07:30 — Wild Fruit Grove discovered near camp (+20 Food, +6 Mood).`);
   } else if (openingRoll === 4) {
-    // 5. Refreshing Spring Rain on Arrival!
     openingEventTitle = 'Spring Rainfront';
     weather = { type: 'rain', endsAt: 75 };
-    alerts.push({
-      id: uid('alert'),
-      title: 'Opening: Spring Rainfront!',
-      detail: 'Gentle rain greets your landing — rice crops grow 40% faster while it falls!',
-      severity: 'info',
-      createdAt: 0,
-      focusX: cx,
-      focusY: cy,
-    });
+    recordInitEvent(
+      'info',
+      'Opening: Spring Rainfront!',
+      'Gentle rain greets your landing — rice crops grow 40% faster while it falls!'
+    );
     eventLog.push(`D1 07:30 — Gentle Spring Rainfront welcomed ${colonyName} (+40% crop speed).`);
   } else {
-    // 6. Ancient Distress Cache Signal!
     openingEventTitle = 'Ancient Cache Signal';
     const sx = cx - 7 + 0.5;
     const sy = cy - 4 + 0.5;
@@ -588,15 +779,13 @@ export function createInitialGameState(
       { id: uid('cache_med'), type: 'medicine', amount: 4, x: sx, y: sy },
       { id: uid('cache_meal'), type: 'meal', amount: 6, x: sx + 1, y: sy }
     );
-    alerts.push({
-      id: uid('alert'),
-      title: 'Opening: Ancient Distress Cache!',
-      detail: 'Your scanner pinpointed emergency rations & medkits nearby (+6 Meals, +4 Meds)!',
-      severity: 'good',
-      createdAt: 0,
-      focusX: sx,
-      focusY: sy,
-    });
+    recordInitEvent(
+      'good',
+      'Opening: Ancient Distress Cache!',
+      'Your scanner pinpointed emergency rations & medkits nearby (+6 Meals, +4 Meds)!',
+      sx,
+      sy
+    );
     eventLog.push(`D1 07:30 — Ancient Distress Cache located near camp (+6 Meals, +4 Meds).`);
   }
 
@@ -604,13 +793,30 @@ export function createInitialGameState(
     `D1 07:30 — ${scenDef.name}: ${starterColonists.length} colonist${starterColonists.length > 1 ? 's' : ''} landed in ${colonyName}.`
   );
 
+  const startStash: Partial<Record<WeaponType, number>> =
+    scenario === 'naked_brutality'
+      ? {}
+      : scenario === 'lost_tribe'
+        ? { club: 1, bow: 1 }
+        : { knife: 1, pistol: 1 };
+
+  const matchedDirector = DIRECTORS.find((d) => d.difficulty === difficulty) ?? DIRECTORS[1];
+  const directorId: DirectorId = matchedDirector.id;
+  const colonyId = `col_${Date.now().toString(36)}_${seed.toString(36)}`;
+
   return {
-    version: 2,
+    version: 3,
+    colonyId,
+    saveRevision: 1,
     colonyName,
     scenario,
     openingEventTitle,
     biome,
     difficulty,
+    directorId,
+    season: 'spring',
+    year: 1,
+    gridVersion: 1,
     width: w,
     height: h,
     tiles,
@@ -623,9 +829,50 @@ export function createInitialGameState(
     crashPods,
     screenShake: crashPods.length > 0 ? 6 : 0,
     resources: res,
+    weaponStash: startStash,
+    batteryCharge: 0,
+    relationships: {},
+    factions: createInitialFactions(echoColonies),
+    worldNodes: createWorldNodes(echoColonies),
+    activeExpeditions: [],
+    worldNews: [
+      `Day 1: Frontier radio online. Signal 404 detected in the north-west sector!`,
+    ],
+    marketMultipliers: { wood: 1, stone: 1, meal: 1, steel: 1, medicine: 1 },
+    activeEdict: 'balanced',
+    mayorId: null,
+    exiledNames: [],
+    echoColonies: echoColonies ? [...echoColonies] : [],
+    timelapseFrames: [],
+    directorState: {
+      directorId,
+      tension: 10,
+      lastThreatAt: 0,
+      lastGoodAt: 0,
+      lastMajorThreatDay: 0,
+      playerDefenseScore: 1,
+      manInBlackTriggered: false,
+      raidMemory: { lastFailedAtTrap: false, lastFailedAtTurret: false, raidsCount: 0 },
+    },
+    autoRebuild: true,
+    autoFastNight: false,
+    manInBlackTriggered: false,
+    lastPlayedRealTime: Date.now(),
+    pauseReason: null,
+    pauseDetail: undefined,
+    lastActiveSpeed: 1,
     alerts,
     eventLog,
+    eventHistory,
+    resourceFlowSamples: [{ day: 1, hour: 7.5, resources: { ...res } }],
+    memorials: [],
+    discoveryFlags: {},
+    undoStack: [],
+    owedLifeArc: null,
+    hudPrefs: { reducedMotion: false, noShake: false, noHaptics: false, lowPerf: false },
     pendingEvent: null,
+    pendingSuggestion: null,
+    pendingRaidNegotiation: null,
     gameTime: 0,
     day: 1,
     hour: 7.5,
@@ -666,6 +913,8 @@ export function createInitialGameState(
       mealsCooked: 0,
       raidersDefeated: 0,
       animalsHunted: 0,
+      expeditionsCompleted: 0,
+      weddingsHeld: 0,
     },
   };
 }

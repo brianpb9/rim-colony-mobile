@@ -1,10 +1,11 @@
 {
   "name": "RimFront — Mobile Colony Survival",
   "short_name": "RimFront",
-  "description": "RimWorld-inspired mobile colony survival game in landscape mode.",
+  "description": "Stylized frontier colony survival simulation crafted for mobile portrait and landscape.",
   "start_url": "/",
+  "scope": "/",
   "display": "fullscreen",
-  "orientation": "landscape",
-  "background_color": "#11161c",
-  "theme_color": "#14191f"
+  "orientation": "any",
+  "background_color": "#11191C",
+  "theme_color": "#11191C"
 }

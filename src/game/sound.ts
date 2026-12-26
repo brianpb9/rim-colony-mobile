@@ -1,11 +1,11 @@
 // RimFront Audio Engine — Mobile-Safe Web Audio Synthesizer
 // Features:
-// 1. iOS Safari & Android Chrome first-touch AudioContext unlock (silent buffer + resume)
-// 2. RimWorld-inspired Space-Western Acoustic Guitar & Frontier Pad BGM
-// 3. Dynamic Combat / Raid Percussion Music crossfade + Rain ambient bed
-// 4. Layered, punchy SFX with master DynamicsCompressor so mobile speakers sound crisp
+// 1. iOS Safari & Android Chrome first-touch AudioContext unlock (silent buffer + resume + listener cleanup)
+// 2. Original RimFront Space-Western Acoustic Guitar & Frontier Pad BGM
+// 3. Smoothly crossfaded 4-mode dynamic soundtrack (title, peace, tension, combat) + Rain ambient bed
+// 4. Layered, rate-limited, pitch-varied SFX with master DynamicsCompressor and mobile background lifecycle
 
-export type MusicMode = 'title' | 'peace' | 'combat';
+export type MusicMode = 'title' | 'peace' | 'tension' | 'combat';
 
 export type SfxType =
   | 'click'
@@ -22,7 +22,55 @@ export type SfxType =
   | 'nuzzle'
   | 'charge'
   | 'droppod'
-  | 'victory';
+  | 'victory'
+  | 'research'
+  | 'ranged_hit'
+  | 'bow'
+  | 'footstep'
+  | 'downed'
+  | 'mental_break'
+  | 'milestone';
+
+const ALL_MUSIC_MODES: readonly MusicMode[] = ['title', 'peace', 'tension', 'combat'];
+
+// Per-SFX polyphony cooldowns (ms) to keep 20+ pawns at 3x speed crisp and clip-free
+const SFX_COOLDOWN_MS: Record<SfxType, number> = {
+  click: 40,
+  build: 80,
+  chop: 95,
+  mine: 95,
+  shoot: 75,
+  bow: 85,
+  charge: 85,
+  hit: 75,
+  ranged_hit: 80,
+  footstep: 105,
+  draft: 70,
+  trade: 65,
+  trap: 100,
+  nuzzle: 120,
+  alert: 180,
+  good: 110,
+  droppod: 150,
+  victory: 300,
+  research: 180,
+  downed: 160,
+  mental_break: 200,
+  milestone: 240,
+};
+
+// Repetitive foley receives subtle ±7% pitch variation so colonies never sound robotic
+const PITCH_RANDOMIZED_SFX: ReadonlySet<SfxType> = new Set<SfxType>([
+  'chop',
+  'mine',
+  'shoot',
+  'bow',
+  'ranged_hit',
+  'footstep',
+  'build',
+  'hit',
+  'charge',
+]);
 
 // D-Dorian / A-Minor Frontier guitar voicings (Hz)
 const PEACE_CHORDS: number[][] = [
@@ -34,6 +82,14 @@ const PEACE_CHORDS: number[][] = [
   [110.0, 164.81, 220.0, 277.18, 329.63, 440.0], // A7sus -> frontier resolve
 ];
 
+// D-Phrygian / suspended brooding voicings for approaching threats & low-morale tension (Hz)
+const TENSION_CHORDS: number[][] = [
+  [146.83, 155.56, 220.0, 293.66, 329.63], // Dm(b9) frontier dread
+  [130.81, 155.56, 196.0, 261.63, 311.13], // Cm / Eb brooding
+  [116.54, 146.83, 174.61, 233.08, 293.66], // Bb dark open fifth
+  [110.0, 146.83, 164.81, 220.0, 277.18], // A7sus4 dark resolve
+];
+
 const COMBAT_BASS_NOTES = [73.42, 73.42, 87.31, 73.42, 98.0, 87.31, 65.41, 73.42]; // D2, F2, G2, C2
 
 class SoundManager {
@@ -41,6 +97,7 @@ class SoundManager {
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
+  private modeGains: Record<MusicMode, GainNode> | null = null;
   private rainGain: GainNode | null = null;
   private rainSource: AudioBufferSourceNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
@@ -51,18 +108,97 @@ class SoundManager {
   private musicTimer: number | null = null;
   private musicMode: MusicMode = 'title';
   private isRaining = false;
+  private isBackgrounded = false;
   private stepIdx = 0;
   private chordIdx = 0;
+  private tensionChordIdx = 0;
   private unlocked = false;
+
+  private lastPlayedMs: Partial<Record<SfxType, number>> = {};
+  private unlockHandler: (() => void) | null = null;
+  private unlockListenersAttached = false;
 
   constructor() {
     if (typeof window !== 'undefined') {
-      const unlockHandler = () => {
+      this.unlockHandler = () => {
         this.unlock();
       };
-      window.addEventListener('pointerdown', unlockHandler, { passive: true });
-      window.addEventListener('touchstart', unlockHandler, { passive: true });
-      window.addEventListener('keydown', unlockHandler, { passive: true });
+      this.attachUnlockListeners();
+
+      if (typeof document !== 'undefined') {
+        this.isBackgrounded = document.hidden;
+        document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      }
+      window.addEventListener('pagehide', this.handlePageHide);
+      window.addEventListener('pageshow', this.handlePageShow);
+    }
+  }
+
+  private attachUnlockListeners() {
+    if (typeof window === 'undefined' || this.unlockListenersAttached || !this.unlockHandler) {
+      return;
+    }
+    window.addEventListener('pointerdown', this.unlockHandler, { passive: true });
+    window.addEventListener('touchstart', this.unlockHandler, { passive: true });
+    window.addEventListener('keydown', this.unlockHandler, { passive: true });
+    this.unlockListenersAttached = true;
+  }
+
+  private detachUnlockListeners() {
+    if (typeof window === 'undefined' || !this.unlockListenersAttached || !this.unlockHandler) {
+      return;
+    }
+    window.removeEventListener('pointerdown', this.unlockHandler);
+    window.removeEventListener('touchstart', this.unlockHandler);
+    window.removeEventListener('keydown', this.unlockHandler);
+    this.unlockListenersAttached = false;
+  }
+
+  private handleVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    if (document.hidden) {
+      this.suspendForBackground();
+    } else {
+      this.resumeFromBackground();
+    }
+  };
+
+  private handlePageHide = () => {
+    this.suspendForBackground();
+  };
+
+  private handlePageShow = () => {
+    if (typeof document === 'undefined' || !document.hidden) {
+      this.resumeFromBackground();
+    }
+  };
+
+  private suspendForBackground() {
+    this.isBackgrounded = true;
+    this.stopMusicLoop();
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  private resumeFromBackground() {
+    this.isBackgrounded = false;
+    if (this.muted || !this.ctx || !this.unlocked) return;
+    if (this.ctx.state === 'suspended') {
+      this.ctx
+        .resume()
+        .then(() => {
+          if (!this.isBackgrounded && !this.muted) {
+            this.ensureMusicLoop();
+            this.ensureRainLoop();
+            this.syncGains();
+          }
+        })
+        .catch(() => {});
+    } else if (this.ctx.state === 'running') {
+      this.ensureMusicLoop();
+      this.ensureRainLoop();
+      this.syncGains();
     }
   }
 
@@ -91,6 +227,18 @@ class SoundManager {
       this.musicGain = this.ctx.createGain();
       this.musicGain.gain.value = this.musicMuted ? 0 : 0.42;
 
+      // Dedicated per-mode sub-buses allow click-free crossfades between soundtrack states
+      this.modeGains = {
+        title: this.ctx.createGain(),
+        peace: this.ctx.createGain(),
+        tension: this.ctx.createGain(),
+        combat: this.ctx.createGain(),
+      };
+      for (const mode of ALL_MUSIC_MODES) {
+        this.modeGains[mode].gain.value = mode === this.musicMode ? 1 : 0;
+        this.modeGains[mode].connect(this.musicGain);
+      }
+
       this.rainGain = this.ctx.createGain();
       this.rainGain.gain.value = 0;
 
@@ -100,7 +248,7 @@ class SoundManager {
       compressor.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
 
-      // Pre-generate 2 seconds of white noise for gunshots, wood/stone impacts, rain & drop pods
+      // Pre-generate 2 seconds of white noise for gunshots, impacts, footsteps, rain & drop pods
       const length = this.ctx.sampleRate * 2;
       this.noiseBuffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate);
       const data = this.noiseBuffer.getChannelData(0);
@@ -114,9 +262,7 @@ class SoundManager {
   public unlock(): boolean {
     const ctx = this.initGraph();
     if (!ctx) return false;
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
-    }
+
     if (!this.unlocked) {
       try {
         // 1-sample silent buffer unlocks iOS Safari WebAudio reliably
@@ -130,8 +276,31 @@ class SoundManager {
         // ignore
       }
     }
-    this.ensureMusicLoop();
-    this.ensureRainLoop();
+
+    if (ctx.state === 'suspended' && !this.isBackgrounded) {
+      ctx
+        .resume()
+        .then(() => {
+          if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
+            this.detachUnlockListeners();
+          }
+          if (!this.isBackgrounded) {
+            this.ensureMusicLoop();
+            this.ensureRainLoop();
+            this.syncGains();
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (ctx.state === 'running' && this.unlocked) {
+      this.detachUnlockListeners();
+    }
+
+    if (!this.isBackgrounded) {
+      this.ensureMusicLoop();
+      this.ensureRainLoop();
+    }
     this.syncGains();
     return ctx.state === 'running' || this.unlocked;
   }
@@ -142,7 +311,7 @@ class SoundManager {
 
   public setMuted(m: boolean) {
     this.muted = m;
-    if (!m) {
+    if (!m && !this.isBackgrounded) {
       this.unlock();
     }
     this.syncGains();
@@ -150,7 +319,7 @@ class SoundManager {
 
   public setMusicMuted(m: boolean) {
     this.musicMuted = m;
-    if (!m && !this.muted) {
+    if (!m && !this.muted && !this.isBackgrounded) {
       this.unlock();
     }
     this.syncGains();
@@ -160,6 +329,7 @@ class SoundManager {
     if (this.musicMode === mode) return;
     this.musicMode = mode;
     this.stepIdx = 0;
+    this.syncMusicModeGains();
   }
 
   public setRaining(raining: boolean) {
@@ -167,6 +337,16 @@ class SoundManager {
     if (this.ctx && this.rainGain) {
       const target = !this.muted && !this.musicMuted && raining ? 0.14 : 0;
       this.rainGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.45);
+    }
+  }
+
+  private syncMusicModeGains() {
+    if (!this.ctx || !this.modeGains) return;
+    const now = this.ctx.currentTime;
+    for (const mode of ALL_MUSIC_MODES) {
+      const isActive = mode === this.musicMode;
+      const tau = isActive ? (mode === 'combat' ? 0.22 : 0.38) : 0.35;
+      this.modeGains[mode].gain.setTargetAtTime(isActive ? 1 : 0, now, tau);
     }
   }
 
@@ -180,6 +360,7 @@ class SoundManager {
       now,
       0.35
     );
+    this.syncMusicModeGains();
   }
 
   private ensureRainLoop() {
@@ -204,7 +385,7 @@ class SoundManager {
   }
 
   private ensureMusicLoop() {
-    if (this.musicTimer !== null || typeof window === 'undefined') return;
+    if (this.musicTimer !== null || this.isBackgrounded || typeof window === 'undefined') return;
     // Play an immediate gentle opening note shortly after unlock
     this.tickMusic();
     this.musicTimer = window.setInterval(() => {
@@ -212,8 +393,22 @@ class SoundManager {
     }, 460);
   }
 
-  private playAcousticGuitarNote(freq: number, time: number, duration: number, volume: number) {
-    if (!this.ctx || !this.musicGain) return;
+  private stopMusicLoop() {
+    if (this.musicTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.musicTimer);
+      this.musicTimer = null;
+    }
+  }
+
+  private playAcousticGuitarNote(
+    freq: number,
+    time: number,
+    duration: number,
+    volume: number,
+    dest?: AudioNode
+  ) {
+    const target = dest ?? this.musicGain;
+    if (!this.ctx || !target) return;
     // Two slightly detuned oscillators + warm low-pass envelope for western acoustic guitar timbre
     const osc1 = this.ctx.createOscillator();
     const osc2 = this.ctx.createOscillator();
@@ -227,7 +422,10 @@ class SoundManager {
 
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(Math.min(2800, freq * 5.2), time);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(380, freq * 1.4), time + duration * 0.85);
+    filter.frequency.exponentialRampToValueAtTime(
+      Math.max(380, freq * 1.4),
+      time + duration * 0.85
+    );
     filter.Q.value = 1.2;
 
     gain.gain.setValueAtTime(0.0001, time);
@@ -242,7 +440,7 @@ class SoundManager {
     osc2.connect(osc2Gain);
     osc2Gain.connect(filter);
     filter.connect(gain);
-    gain.connect(this.musicGain);
+    gain.connect(target);
 
     osc1.start(time);
     osc2.start(time);
@@ -250,8 +448,15 @@ class SoundManager {
     osc2.stop(time + duration + 0.04);
   }
 
-  private playWarmPad(freqs: number[], time: number, duration: number, volume: number) {
-    if (!this.ctx || !this.musicGain) return;
+  private playWarmPad(
+    freqs: number[],
+    time: number,
+    duration: number,
+    volume: number,
+    dest?: AudioNode
+  ) {
+    const target = dest ?? this.musicGain;
+    if (!this.ctx || !target) return;
     for (const f of freqs) {
       const osc = this.ctx.createOscillator();
       const filter = this.ctx.createBiquadFilter();
@@ -270,25 +475,54 @@ class SoundManager {
 
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(this.musicGain);
+      gain.connect(target);
 
       osc.start(time);
       osc.stop(time + duration + 0.05);
     }
   }
 
-  private playCombatDrum(time: number, accent: boolean) {
-    if (!this.ctx || !this.musicGain) return;
+  private playTensionPulse(time: number, strong: boolean, dest?: AudioNode) {
+    const target = dest ?? this.musicGain;
+    if (!this.ctx || !target) return;
+    // Muted frontier heartbeat pulse for low-intensity dread
+    const osc = this.ctx.createOscillator();
+    const filter = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(strong ? 78 : 66, time);
+    osc.frequency.exponentialRampToValueAtTime(42, time + 0.22);
+
+    filter.type = 'lowpass';
+    filter.frequency.value = 180;
+
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.linearRampToValueAtTime(strong ? 0.24 : 0.14, time + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.25);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(target);
+
+    osc.start(time);
+    osc.stop(time + 0.27);
+  }
+
+  private playCombatDrum(time: number, accent: boolean, dest?: AudioNode) {
+    const target = dest ?? this.musicGain;
+    if (!this.ctx || !target) return;
     // Deep tribal/frontier war drum
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(accent ? 115 : 88, time);
     osc.frequency.exponentialRampToValueAtTime(38, time + 0.16);
-    gain.gain.setValueAtTime(accent ? 0.34 : 0.2, time);
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.linearRampToValueAtTime(accent ? 0.34 : 0.2, time + 0.005);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.19);
     osc.connect(gain);
-    gain.connect(this.musicGain);
+    gain.connect(target);
     osc.start(time);
     osc.stop(time + 0.2);
 
@@ -303,62 +537,106 @@ class SoundManager {
       ng.gain.exponentialRampToValueAtTime(0.001, time + 0.08);
       n.connect(bp);
       bp.connect(ng);
-      ng.connect(this.musicGain);
+      ng.connect(target);
       n.start(time);
       n.stop(time + 0.09);
     }
   }
 
   private tickMusic() {
-    if (this.muted || this.musicMuted || !this.ctx || this.ctx.state !== 'running') return;
+    if (
+      this.muted ||
+      this.musicMuted ||
+      this.isBackgrounded ||
+      !this.ctx ||
+      this.ctx.state !== 'running'
+    ) {
+      return;
+    }
     const now = this.ctx.currentTime + 0.02;
+    const bus = this.modeGains?.[this.musicMode] ?? this.musicGain ?? undefined;
 
     if (this.musicMode === 'combat') {
-      // Driving RimWorld raid pulse
+      // Driving frontier raid pulse
       const beat = this.stepIdx % 8;
-      this.playCombatDrum(now, beat === 0 || beat === 3 || beat === 6);
+      this.playCombatDrum(now, beat === 0 || beat === 3 || beat === 6, bus);
       const bassNote = COMBAT_BASS_NOTES[beat];
-      this.playAcousticGuitarNote(bassNote * 2, now, 0.35, 0.22);
+      this.playAcousticGuitarNote(bassNote * 2, now, 0.35, 0.22, bus);
       if (beat % 2 === 0) {
-        this.playAcousticGuitarNote(bassNote * 3, now + 0.22, 0.24, 0.14);
+        this.playAcousticGuitarNote(bassNote * 3, now + 0.22, 0.24, 0.14, bus);
       }
       if (beat === 0) {
-        this.playWarmPad([146.83, 174.61, 220.0], now, 3.2, 0.06);
+        this.playWarmPad([146.83, 174.61, 220.0], now, 3.2, 0.06, bus);
       }
       this.stepIdx++;
       return;
     }
 
-    // Peaceful / Title Space-Western RimWorld Acoustic Guitar Picking
+    if (this.musicMode === 'tension') {
+      // Brooding frontier dread — sparse Phrygian plucks & low heartbeat drone
+      const chord = TENSION_CHORDS[this.tensionChordIdx % TENSION_CHORDS.length];
+      const barStep = this.stepIdx % 8;
+
+      if (barStep === 0) {
+        this.playWarmPad([chord[0] * 0.5, chord[2]], now, 3.6, 0.08, bus);
+        this.playTensionPulse(now, true, bus);
+        this.playAcousticGuitarNote(chord[0], now, 2.0, 0.18, bus);
+      } else if (barStep === 2) {
+        this.playAcousticGuitarNote(chord[1] * 2, now, 1.5, 0.11, bus);
+      } else if (barStep === 4) {
+        this.playTensionPulse(now, false, bus);
+        this.playAcousticGuitarNote(chord[3], now, 1.7, 0.14, bus);
+      } else if (barStep === 6) {
+        if (Math.random() < 0.7) {
+          this.playAcousticGuitarNote(chord[4], now, 1.5, 0.12, bus);
+        }
+      } else if (barStep === 7) {
+        if (Math.random() < 0.45) {
+          this.playAcousticGuitarNote(chord[1] * 4, now, 1.4, 0.075, bus);
+        }
+        this.tensionChordIdx = (this.tensionChordIdx + 1) % TENSION_CHORDS.length;
+      }
+
+      this.stepIdx++;
+      return;
+    }
+
+    // Peaceful / Title RimFront Space-Western Acoustic Guitar Picking
     const chord = PEACE_CHORDS[this.chordIdx % PEACE_CHORDS.length];
     const barStep = this.stepIdx % 8;
 
     if (barStep === 0) {
       // Warm atmospheric frontier pad + root bass pluck
-      this.playWarmPad([chord[0], chord[2]], now, 3.5, this.musicMode === 'title' ? 0.09 : 0.065);
-      this.playAcousticGuitarNote(chord[0], now, 2.2, 0.24);
-      this.playAcousticGuitarNote(chord[2], now + 0.04, 1.8, 0.15);
+      this.playWarmPad(
+        [chord[0], chord[2]],
+        now,
+        3.5,
+        this.musicMode === 'title' ? 0.09 : 0.065,
+        bus
+      );
+      this.playAcousticGuitarNote(chord[0], now, 2.2, 0.24, bus);
+      this.playAcousticGuitarNote(chord[2], now + 0.04, 1.8, 0.15, bus);
     } else if (barStep === 1) {
-      this.playAcousticGuitarNote(chord[3], now, 1.5, 0.16);
+      this.playAcousticGuitarNote(chord[3], now, 1.5, 0.16, bus);
     } else if (barStep === 2) {
-      this.playAcousticGuitarNote(chord[4], now, 1.6, 0.17);
+      this.playAcousticGuitarNote(chord[4], now, 1.6, 0.17, bus);
     } else if (barStep === 3) {
       // Gentle rest or soft inner string
       if (Math.random() < 0.65) {
-        this.playAcousticGuitarNote(chord[1], now, 1.3, 0.13);
+        this.playAcousticGuitarNote(chord[1], now, 1.3, 0.13, bus);
       }
     } else if (barStep === 4) {
-      this.playAcousticGuitarNote(chord[5], now, 1.9, 0.18);
+      this.playAcousticGuitarNote(chord[5], now, 1.9, 0.18, bus);
     } else if (barStep === 5) {
-      this.playAcousticGuitarNote(chord[3], now, 1.4, 0.14);
+      this.playAcousticGuitarNote(chord[3], now, 1.4, 0.14, bus);
     } else if (barStep === 6) {
       if (Math.random() < 0.75) {
-        this.playAcousticGuitarNote(chord[2], now, 1.5, 0.15);
+        this.playAcousticGuitarNote(chord[2], now, 1.5, 0.15, bus);
       }
     } else if (barStep === 7) {
-      // Subtle slide-lead melody note on rare beats (classic Alistair Lindsay RimWorld vibe)
+      // Subtle high-string frontier lead note on rare beats
       if (Math.random() < 0.55) {
-        this.playAcousticGuitarNote(chord[4] * 1.5, now, 1.6, 0.11);
+        this.playAcousticGuitarNote(chord[4] * 1.5, now, 1.6, 0.11, bus);
       }
       this.chordIdx = (this.chordIdx + 1) % PEACE_CHORDS.length;
     }
@@ -379,11 +657,12 @@ class SoundManager {
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = filterType;
-    filter.frequency.setValueAtTime(freq, now);
+    filter.frequency.setValueAtTime(Math.max(40, freq), now);
     filter.Q.value = q;
 
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(volume, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(volume, now + Math.min(0.004, duration * 0.2));
     gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
     src.connect(filter);
@@ -407,26 +686,45 @@ class SoundManager {
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = oscType;
-    osc.frequency.setValueAtTime(startFreq, t);
+    osc.frequency.setValueAtTime(Math.max(20, startFreq), t);
     if (endFreq !== startFreq) {
       osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t + duration);
     }
-    gain.gain.setValueAtTime(volume, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+    const attack = Math.min(0.004, duration * 0.15);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(volume, t + attack);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + Math.max(attack + 0.008, duration));
     osc.connect(gain);
     gain.connect(this.sfxGain);
     osc.start(t);
-    osc.stop(t + duration + 0.02);
+    osc.stop(t + duration + 0.025);
   }
 
   public play(type: SfxType) {
-    if (this.muted) return;
+    if (this.muted || this.isBackgrounded) return;
+
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const cooldown = SFX_COOLDOWN_MS[type] ?? 0;
+    const lastMs = this.lastPlayedMs[type] ?? -Infinity;
+    if (cooldown > 0 && nowMs - lastMs < cooldown) {
+      return;
+    }
+    this.lastPlayedMs[type] = nowMs;
+
     const ctx = this.initGraph();
     if (!ctx) return;
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+      ctx
+        .resume()
+        .then(() => {
+          if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
+            this.detachUnlockListeners();
+          }
+        })
+        .catch(() => {});
     }
     const now = ctx.currentTime;
+    const p = PITCH_RANDOMIZED_SFX.has(type) ? 1 + (Math.random() * 2 - 1) * 0.07 : 1;
 
     switch (type) {
       case 'click':
@@ -436,41 +734,61 @@ class SoundManager {
 
       case 'build':
         // Double hammer wood/steel tap
-        this.playTone(now, 'triangle', 220, 120, 0.07, 0.28);
-        this.playNoiseBurst(now, 0.045, 'bandpass', 900, 0.22, 1.5);
-        this.playTone(now, 'triangle', 320, 210, 0.09, 0.24, 0.065);
-        this.playNoiseBurst(now + 0.065, 0.05, 'bandpass', 1200, 0.18, 1.5);
+        this.playTone(now, 'triangle', 220 * p, 120 * p, 0.07, 0.28);
+        this.playNoiseBurst(now, 0.045, 'bandpass', 900 * p, 0.22, 1.5);
+        this.playTone(now, 'triangle', 320 * p, 210 * p, 0.09, 0.24, 0.065);
+        this.playNoiseBurst(now + 0.065, 0.05, 'bandpass', 1200 * p, 0.18, 1.5);
         break;
 
       case 'chop':
         // Crisp axe-into-wood thwack
-        this.playTone(now, 'triangle', 190, 68, 0.08, 0.24);
-        this.playNoiseBurst(now, 0.06, 'bandpass', 720, 0.26, 1.4);
+        this.playTone(now, 'triangle', 190 * p, 68 * p, 0.08, 0.24);
+        this.playNoiseBurst(now, 0.06, 'bandpass', 720 * p, 0.26, 1.4);
         break;
 
       case 'mine':
         // Metallic pickaxe clang + stone chip
-        this.playTone(now, 'triangle', 1420, 980, 0.09, 0.18);
-        this.playTone(now, 'sine', 2180, 1850, 0.07, 0.12);
-        this.playNoiseBurst(now, 0.05, 'highpass', 1800, 0.16);
+        this.playTone(now, 'triangle', 1420 * p, 980 * p, 0.09, 0.18);
+        this.playTone(now, 'sine', 2180 * p, 1850 * p, 0.07, 0.12);
+        this.playNoiseBurst(now, 0.05, 'highpass', 1800 * p, 0.16);
         break;
 
       case 'shoot':
         // Punchy gunshot crack + low barrel thump
-        this.playNoiseBurst(now, 0.11, 'bandpass', 1350, 0.38, 0.8);
-        this.playTone(now, 'sawtooth', 260, 58, 0.11, 0.26);
+        this.playNoiseBurst(now, 0.11, 'bandpass', 1350 * p, 0.38, 0.8);
+        this.playTone(now, 'sawtooth', 260 * p, 58 * p, 0.11, 0.26);
+        break;
+
+      case 'bow':
+        // Taut bowstring twang + airy arrow fletching whoosh
+        this.playTone(now, 'triangle', 310 * p, 145 * p, 0.13, 0.24);
+        this.playTone(now, 'sawtooth', 620 * p, 290 * p, 0.07, 0.09);
+        this.playNoiseBurst(now + 0.012, 0.095, 'bandpass', 2100 * p, 0.18, 1.8);
         break;
 
       case 'charge':
-        // Sci-fi RimWorld Charge Rifle plasma snap
-        this.playNoiseBurst(now, 0.08, 'highpass', 2600, 0.24);
-        this.playTone(now, 'sawtooth', 1240, 260, 0.13, 0.24);
-        this.playTone(now, 'sine', 520, 140, 0.14, 0.2);
+        // Sci-fi RimFront Charge Rifle plasma snap
+        this.playNoiseBurst(now, 0.08, 'highpass', 2600 * p, 0.24);
+        this.playTone(now, 'sawtooth', 1240 * p, 260 * p, 0.13, 0.24);
+        this.playTone(now, 'sine', 520 * p, 140 * p, 0.14, 0.2);
         break;
 
       case 'hit':
-        this.playNoiseBurst(now, 0.07, 'lowpass', 750, 0.28);
-        this.playTone(now, 'sawtooth', 165, 52, 0.09, 0.24);
+        this.playNoiseBurst(now, 0.07, 'lowpass', 750 * p, 0.28);
+        this.playTone(now, 'sawtooth', 165 * p, 52 * p, 0.09, 0.24);
+        break;
+
+      case 'ranged_hit':
+        // Sharp projectile impact crack + dense body thud
+        this.playNoiseBurst(now, 0.045, 'bandpass', 1850 * p, 0.28, 1.3);
+        this.playTone(now, 'triangle', 210 * p, 62 * p, 0.085, 0.26);
+        this.playTone(now, 'sine', 920 * p, 340 * p, 0.055, 0.1);
+        break;
+
+      case 'footstep':
+        // Subtle earthy boot step on frontier terrain
+        this.playNoiseBurst(now, 0.032, 'bandpass', 620 * p, 0.085, 1.1);
+        this.playTone(now, 'sine', 115 * p, 52 * p, 0.038, 0.075);
         break;
 
       case 'draft':
@@ -488,7 +806,7 @@ class SoundManager {
         break;
 
       case 'alert':
-        // Urgent RimWorld red-letter alarm
+        // Urgent RimFront red-alert alarm
         this.playTone(now, 'sawtooth', 440, 440, 0.14, 0.28);
         this.playTone(now, 'sawtooth', 349.23, 349.23, 0.14, 0.28, 0.15);
         this.playTone(now, 'sawtooth', 440, 415, 0.24, 0.3, 0.3);
@@ -499,6 +817,42 @@ class SoundManager {
         this.playTone(now, 'triangle', 440, 440, 0.22, 0.22);
         this.playTone(now, 'triangle', 554.37, 554.37, 0.25, 0.22, 0.065);
         this.playTone(now, 'triangle', 659.25, 659.25, 0.32, 0.24, 0.13);
+        break;
+
+      case 'research':
+        // Crisp frontier-tech crystalline discovery arpeggio
+        this.playTone(now, 'triangle', 587.33, 587.33, 0.18, 0.2);
+        this.playTone(now, 'triangle', 739.99, 739.99, 0.2, 0.2, 0.055);
+        this.playTone(now, 'triangle', 880, 880, 0.24, 0.22, 0.11);
+        this.playTone(now, 'sine', 1174.66, 1174.66, 0.36, 0.22, 0.165);
+        this.playTone(now, 'sine', 2349.32, 2349.32, 0.32, 0.08, 0.165);
+        this.playNoiseBurst(now + 0.165, 0.04, 'highpass', 3600, 0.05);
+        break;
+
+      case 'milestone':
+        // Warm celebratory colony achievement flourish
+        this.playTone(now, 'triangle', 293.66, 293.66, 0.42, 0.22);
+        this.playTone(now, 'triangle', 440, 440, 0.32, 0.22, 0.06);
+        this.playTone(now, 'triangle', 587.33, 587.33, 0.36, 0.24, 0.12);
+        this.playTone(now, 'triangle', 739.99, 739.99, 0.44, 0.24, 0.19);
+        this.playTone(now, 'sine', 880, 880, 0.52, 0.22, 0.26);
+        this.playTone(now, 'sine', 1479.98, 1479.98, 0.4, 0.1, 0.26);
+        break;
+
+      case 'downed':
+        // Somber low collapse thud + descending minor horn cue
+        this.playNoiseBurst(now, 0.09, 'lowpass', 480, 0.24);
+        this.playTone(now, 'triangle', 329.63, 220, 0.26, 0.26);
+        this.playTone(now, 'sawtooth', 164.81, 110, 0.34, 0.14, 0.06);
+        this.playTone(now, 'sine', 220, 146.83, 0.38, 0.2, 0.18);
+        break;
+
+      case 'mental_break':
+        // Unsettling dissonant frontier psychological sting
+        this.playTone(now, 'triangle', 293.66, 277.18, 0.34, 0.22);
+        this.playTone(now, 'sawtooth', 415.3, 392, 0.28, 0.14);
+        this.playTone(now, 'sine', 587.33, 415.3, 0.36, 0.16, 0.07);
+        this.playNoiseBurst(now, 0.22, 'bandpass', 1500, 0.12, 3.2);
         break;
 
       case 'trap':

@@ -1,155 +1,321 @@
 import React from 'react';
-import { AlertTriangle, Check, Gift, Lock, Shield, UserCheck, UserX } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Gift,
+  Lock,
+  Shield,
+  ShieldAlert,
+  Swords,
+  UserCheck,
+  UserX,
+} from 'lucide-react';
 import { WEAPONS } from '../game/constants';
-import { PendingArrivalEvent } from '../game/types';
+import { PendingArrivalEvent, RaidNegotiation, SkillKey } from '../game/types';
+import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import { ResourceIcon } from './ResourceIcon';
 
-interface EventDecisionModalProps {
-  event: PendingArrivalEvent;
-  onDecision: (decision: 'accept' | 'decline' | 'arrest') => void;
+export interface EventDecisionModalProps {
+  event?: PendingArrivalEvent | null;
+  raidNegotiation?: RaidNegotiation | null;
+  colonySilver?: number;
+  onDecision?: (decision: 'accept' | 'decline' | 'arrest') => void;
+  onRaidDecision?: (payTribute: boolean) => void;
 }
 
-export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({ event, onDecision }) => {
-  const c = event.candidate;
-  const allSkills: Array<[string, number]> = [
-    ['Shooting', c.skills.shooting],
-    ['Melee', c.skills.melee],
-    ['Build', c.skills.construction],
-    ['Mining', c.skills.mining],
-    ['Growing', c.skills.growing],
-    ['Cooking', c.skills.cooking],
-    ['Medical', c.skills.medical],
-    ['Intellect', c.skills.intellectual],
-  ];
+const SKILL_ENTRIES: Array<{ key: SkillKey; label: string }> = [
+  { key: 'shooting', label: 'Shooting' },
+  { key: 'melee', label: 'Melee' },
+  { key: 'construction', label: 'Build' },
+  { key: 'mining', label: 'Mining' },
+  { key: 'growing', label: 'Growing' },
+  { key: 'cooking', label: 'Cooking' },
+  { key: 'medical', label: 'Medical' },
+  { key: 'intellectual', label: 'Intellect' },
+];
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/72 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
-      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rim-panel-warm rounded-2xl p-3.5 sm:p-4 shadow-2xl space-y-3">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-2 border-b border-white/10 pb-2">
-          <div>
-            <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#e6b365]">
-              {event.kind === 'chased_refugee'
-                ? 'Urgent RimWorld Event'
-                : event.kind === 'traveler_offer'
-                  ? 'Visitor Interaction'
-                  : 'Arrival Event'}
-            </div>
-            <h2 className="rim-display text-lg font-bold text-[#f8f3e9] leading-tight">
-              {event.title}
-            </h2>
-          </div>
-          <span className="px-2 py-0.5 rounded-md bg-[#2a2216] border border-[#e2a84b]/45 text-[10px] font-bold text-[#f3ce8d] shrink-0">
-            Age {event.age}
-          </span>
-        </div>
+export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
+  event,
+  raidNegotiation,
+  colonySilver,
+  onDecision,
+  onRaidDecision,
+}) => {
+  // -------------------------------------------------------------------------
+  // MODE A: Arrival / Visitor / Chased Refugee / Exile Return Decision Modal
+  // -------------------------------------------------------------------------
+  if (event) {
+    const c = event.candidate;
+    const isFactionVisitor =
+      event.kind === 'traveler_offer' ||
+      Boolean(event.factionId) ||
+      c.faction === 'visitor' ||
+      c.faction === 'trader';
 
-        <p className="text-xs text-[#d6dce6] leading-relaxed">{event.story}</p>
+    const rankedSkills = SKILL_ENTRIES.map(({ key, label }) => ({
+      key,
+      label,
+      val: c.skills[key],
+      passion: c.passions?.[key] ?? 0,
+    }));
 
-        {/* Randomized Stranger Profile Card */}
-        <div className="bg-[#11161e]/90 border border-white/12 rounded-xl p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              {/* RimWorld Pawn Silhouette Portrait */}
-              <div className="relative w-10 h-10 rounded-lg bg-[#0c1016] border border-[#e2a84b]/45 flex items-center justify-center shrink-0 overflow-hidden">
-                <span
-                  className="absolute bottom-0 w-7 h-4 rounded-t-full border border-black/50"
-                  style={{ backgroundColor: c.shirtColor }}
-                />
-                <span
-                  className="absolute top-1.5 w-4.5 h-4.5 rounded-full border border-black/60"
-                  style={{ backgroundColor: c.skinColor }}
-                />
-                <span
-                  className="absolute top-1 w-4.5 h-2 rounded-t-full"
-                  style={{ backgroundColor: c.hairColor }}
-                />
+    const topSkills = [...rankedSkills].sort((a, b) => b.val - a.val).slice(0, 3);
+
+    const headerTag =
+      event.kind === 'chased_refugee'
+        ? 'Urgent Distress Call'
+        : event.kind === 'traveler_offer'
+          ? 'Faction Visitor Encounter'
+          : event.kind === 'exile_return'
+            ? 'Returning Frontier Exile'
+            : 'Frontier Arrival';
+
+    return (
+      <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
+        <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2]">
+          {/* Header */}
+          <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#E8AD55]">
+                {headerTag}
               </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-sm font-bold text-white">{c.name}</span>
-                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2a2216] border border-[#e2a84b]/35 text-[#f0c77c] font-bold">
+              <h2 className="rim-display text-xl font-bold text-[#F1EDE2] leading-tight">
+                {event.title}
+              </h2>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-[#26363B] border border-[#E8AD55]/45 text-xs font-bold text-[#E8AD55] rf-nums shrink-0">
+              Age {event.age}
+            </span>
+          </div>
+
+          <p className="text-xs sm:text-sm text-[#F1EDE2]/90 leading-relaxed">{event.story}</p>
+
+          {/* Candidate Profile Card with Large CharacterPortraitSVG (size={76}) */}
+          <div className="rounded-2xl bg-[#11191C]/90 border border-[#AEC0C1]/22 p-3 space-y-3">
+            <div className="flex items-center gap-3">
+              <div className="rounded-xl overflow-hidden border border-[#E8AD55]/55 bg-[#1C282D] shrink-0">
+                <CharacterPortraitSVG pawn={c} size={76} />
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="rim-display text-lg font-bold text-[#F1EDE2] leading-none">
+                    {c.name}
+                  </span>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#2B281E] border border-[#E8AD55]/45 text-[#E8AD55]">
                     {c.trait}
                   </span>
+                  {c.hasArmor && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#65B5CE]">
+                      <Shield className="w-3.5 h-3.5" /> Vest
+                    </span>
+                  )}
                 </div>
-                <div className="text-[10.5px] text-[#9aa6b8] truncate">
-                  {event.backstory} · Gear: <span className="text-[#e2e8f0]">{WEAPONS[c.weapon].name}</span>
-                  {c.hasArmor && <Shield className="inline w-3 h-3 text-amber-400 ml-1" />}
+
+                <div className="text-xs text-[#AEC0C1]">
+                  {event.backstory} · Gear:{' '}
+                  <strong className="text-[#F1EDE2]">{WEAPONS[c.weapon].name}</strong>
+                </div>
+
+                {c.traitDesc && (
+                  <div className="text-[11px] text-[#AEC0C1] leading-snug">{c.traitDesc}</div>
+                )}
+
+                {/* Top 3 Highlighted Skills */}
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {topSkills.map((sk) => (
+                    <span
+                      key={sk.key}
+                      className="text-[11px] font-bold rf-nums px-2 py-0.5 rounded-md bg-[#26363B] border border-[#E8AD55]/40 text-[#E8AD55]"
+                    >
+                      {sk.label} {sk.val}
+                    </span>
+                  ))}
                 </div>
               </div>
             </div>
-          </div>
 
-          {/* All 8 Skills Profiling Grid */}
-          <div className="grid grid-cols-4 gap-1.5 pt-1 border-t border-white/10">
-            {allSkills.map(([label, lv]) => {
-              const isHigh = lv >= 10;
-              const isGood = lv >= 8 && lv < 10;
-              return (
-                <div
-                  key={label}
-                  className={`rounded-lg px-1.5 py-1 border text-center ${
-                    isHigh
-                      ? 'bg-[#362612]/90 border-[#e2a84b]/80 text-[#fde6b8]'
-                      : isGood
-                        ? 'bg-[#1a2433]/90 border-sky-400/40 text-sky-200'
-                        : 'bg-[#131820]/80 border-white/8 text-[#9aa6b8]'
-                  }`}
-                >
-                  <div className="text-[9px] font-semibold truncate">{label}</div>
-                  <div className="rim-mono text-xs font-bold leading-tight">
-                    {isHigh ? '🔥' : ''}
-                    {lv}
+            {/* Full 8-Skill Profiling Grid */}
+            <div className="grid grid-cols-4 gap-1.5 pt-2.5 border-t border-[#AEC0C1]/18">
+              {rankedSkills.map((sk) => {
+                const isHigh = sk.val >= 9 || sk.passion >= 2;
+                const isGood = !isHigh && (sk.val >= 7 || sk.passion === 1);
+                return (
+                  <div
+                    key={sk.key}
+                    className={`rounded-xl px-2 py-1.5 border text-center ${
+                      isHigh
+                        ? 'bg-[#2E261A] border-[#E8AD55]/70 text-[#E8AD55]'
+                        : isGood
+                          ? 'bg-[#1A2A31] border-[#65B5CE]/45 text-[#65B5CE]'
+                          : 'bg-[#1C282D] border-[#AEC0C1]/18 text-[#AEC0C1]'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold truncate">{sk.label}</div>
+                    <div className="text-xs font-extrabold rf-nums leading-tight mt-0.5">
+                      {sk.val}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-        </div>
 
-        {/* Optional Gift or Raid Risk Callout */}
-        {event.giftNote && (
-          <div className="flex items-center gap-2 bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold">
-            <Gift className="w-4 h-4 shrink-0 text-emerald-300" />
-            <span>{event.giftNote}</span>
+          {/* Gift & Risk Callouts */}
+          {event.giftNote && (
+            <div className="flex items-start gap-2 rounded-xl bg-[#162921] border border-[#71BD88]/55 px-3 py-2 text-xs font-semibold text-[#71BD88]">
+              <Gift className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{event.giftNote}</span>
+            </div>
+          )}
+
+          {event.riskNote && (
+            <div className="flex items-start gap-2 rounded-xl bg-[#2E1B1C] border border-[#E56358]/65 px-3 py-2 text-xs font-semibold text-[#F08076]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#E56358]" />
+              <span>{event.riskNote}</span>
+            </div>
+          )}
+
+          {/* Explicit Faction Warning when arresting a Visitor/Trader */}
+          {isFactionVisitor && (
+            <div className="flex items-start gap-2 rounded-xl bg-[#2D2318] border border-[#F1A543]/60 px-3 py-2 text-xs text-[#F1A543]">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>Faction Warning:</strong> Arresting a peaceful visitor or trader severely
+                damages diplomatic Goodwill with their faction!
+              </span>
+            </div>
+          )}
+
+          {/* 3 >=44px Decision Buttons */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => onDecision?.('accept')}
+              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-brass font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+            >
+              <UserCheck className="w-4 h-4 shrink-0" />
+              <span>Accept into Colony</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onDecision?.('decline')}
+              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-steel font-bold text-xs flex items-center justify-center gap-1.5 transition"
+            >
+              <UserX className="w-4 h-4 shrink-0" />
+              <span>Turn Away</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onDecision?.('arrest')}
+              className={`min-h-[44px] px-3 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition ${
+                isFactionVisitor
+                  ? 'rim-btn-danger'
+                  : 'bg-[#332718] border border-[#F1A543]/70 text-[#F1A543] hover:bg-[#3F301D]'
+              }`}
+            >
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>Arrest as Prisoner</span>
+            </button>
           </div>
-        )}
-        {event.riskNote && (
-          <div className="flex items-center gap-2 bg-rose-950/85 border border-rose-500/60 text-rose-200 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
-            <span>{event.riskNote}</span>
+
+          <div className="text-[11px] text-[#AEC0C1] text-center flex items-center justify-center gap-1.5">
+            <Check className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+            <span>
+              Prisoners can be recruited later in a Prison Cot or ransomed for Silver.
+            </span>
           </div>
-        )}
-
-        {/* 3 Authentic RimWorld Choices (Comfy Large Mobile Buttons) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-          <button
-            onClick={() => onDecision('accept')}
-            className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass font-black text-xs flex items-center justify-center gap-1.5 transition"
-          >
-            <UserCheck className="w-4 h-4" />
-            Accept Join
-          </button>
-          <button
-            onClick={() => onDecision('arrest')}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-500/70 text-amber-200 hover:bg-amber-900 font-bold text-xs flex items-center justify-center gap-1.5 transition"
-          >
-            <Lock className="w-4 h-4" />
-            Arrest (Prison)
-          </button>
-          <button
-            onClick={() => onDecision('decline')}
-            className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel font-bold text-xs flex items-center justify-center gap-1.5 transition"
-          >
-            <UserX className="w-4 h-4" />
-            Turn Away
-          </button>
-        </div>
-
-        <div className="text-[10px] text-[#9aa6b8] text-center flex items-center justify-center gap-1">
-          <Check className="w-3 h-3 text-[#e2a84b]" />
-          Arrested prisoners can be Recruited later (25 Ag) or Ransomed (+90 Ag)!
         </div>
       </div>
-    </div>
-  );
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // MODE B: Raider Tribute Negotiation Modal (`state.pendingRaidNegotiation`)
+  // -------------------------------------------------------------------------
+  if (raidNegotiation) {
+    const canAffordTribute =
+      colonySilver === undefined ? true : colonySilver >= raidNegotiation.demandSilver;
+
+    return (
+      <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
+        <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2] border-[#E56358]/65">
+          <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#F08076] flex items-center gap-1.5">
+                <Swords className="w-3.5 h-3.5" />
+                Raider Parley · {raidNegotiation.factionName}
+              </div>
+              <h2 className="rim-display text-xl font-bold text-[#F1EDE2] leading-tight mt-0.5">
+                {raidNegotiation.leaderName} Demands Tribute
+              </h2>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-[#B9382F]/30 border border-[#E56358]/65 text-xs font-bold text-[#F08076] rf-nums shrink-0">
+              {raidNegotiation.raiderCount} Raiders
+            </span>
+          </div>
+
+          <p className="text-xs sm:text-sm text-[#F1EDE2]/90 leading-relaxed">
+            &ldquo;Drop{' '}
+            <strong className="text-[#E8AD55] rf-nums">{raidNegotiation.demandSilver} Silver</strong>{' '}
+            at the perimeter and my crew walks away clean. Refuse, and we take everything.&rdquo;
+          </p>
+
+          <div className="rounded-xl bg-[#11191C]/90 border border-[#AEC0C1]/22 p-3 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#AEC0C1] font-semibold">Tribute Demand</span>
+              <span className="inline-flex items-center gap-1.5 font-extrabold text-[#E8AD55] rf-nums">
+                <ResourceIcon type="silver" className="w-4 h-4" />
+                {raidNegotiation.demandSilver} Silver
+              </span>
+            </div>
+            {colonySilver !== undefined && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#AEC0C1] font-semibold">Colony Treasury</span>
+                <span
+                  className={`font-bold rf-nums ${
+                    canAffordTribute ? 'text-[#71BD88]' : 'text-[#F08076]'
+                  }`}
+                >
+                  {Math.floor(colonySilver)} Silver
+                </span>
+              </div>
+            )}
+            <div className="pt-2 border-t border-[#AEC0C1]/18 text-xs text-[#65B5CE]">
+              <strong>Scout Intel:</strong> {raidNegotiation.tacticHint}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              disabled={!canAffordTribute}
+              onClick={() => onRaidDecision?.(true)}
+              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-brass font-extrabold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 transition"
+            >
+              <ResourceIcon type="silver" className="w-4 h-4" />
+              <span>
+                {canAffordTribute
+                  ? `Pay ${raidNegotiation.demandSilver} Silver`
+                  : 'Insufficient Silver'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onRaidDecision?.(false)}
+              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-danger font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+            >
+              <Swords className="w-4 h-4" />
+              <span>Refuse &amp; Defend!</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
 };

@@ -1,14 +1,22 @@
 import React, { useEffect, useRef } from 'react';
 import { TILE_SIZE } from '../game/constants';
 import {
-  applyToolAtTile,
+  applyToolBatch,
   commandDraftedAttack,
   commandDraftedMove,
+  getDragTiles,
 } from '../game/engine';
 import { Camera, DragRect, getMinimapRect, renderGame } from '../game/renderer';
-import { ActiveTool, GameState } from '../game/types';
+import { ActiveTool, GameState, Pawn, ResourceType } from '../game/types';
 
-interface GameCanvasProps {
+export interface MissingResourceInfo {
+  type: ResourceType;
+  missing: number;
+  required: number;
+  available: number;
+}
+
+export interface GameCanvasProps {
   stateRef: React.MutableRefObject<GameState>;
   cameraRef: React.MutableRefObject<Camera>;
   selectedPawnIds: string[];
@@ -18,7 +26,50 @@ interface GameCanvasProps {
   showMinimap?: boolean;
   onStateMutated: () => void;
   onTileTap?: (tx: number, ty: number) => void;
+  onVisitorTap?: (visitorId: string) => void;
+  onMissingResource?: (info: MissingResourceInfo) => void;
+  active?: boolean;
 }
+
+/**
+ * 7-State Zero-Conflict Touch Machine:
+ * 1. 'idle'          - No active gesture
+ * 2. 'tap_candidate' - 1-finger down in Select mode before exceeding drag threshold
+ * 3. 'pan'           - 1-finger camera pan (Select drag > 8px or right/middle mouse drag)
+ * 4. 'paint'         - 1-finger drag/tap for Build, Orders, Zones, or Prefab tools
+ * 5. 'minimap'       - 1-finger drag/jump on the tactical minimap
+ * 6. 'pinch'         - 2-finger simultaneous zoom-at-midpoint + 2-finger pan (all tools)
+ * 7. 'cooldown'      - Post-pinch lingering-finger / 180ms guard (prevents accidental tap/build)
+ */
+type GestureMode =
+  | 'idle'
+  | 'tap_candidate'
+  | 'pan'
+  | 'paint'
+  | 'minimap'
+  | 'pinch'
+  | 'cooldown';
+
+interface GestureState {
+  mode: GestureMode;
+  primaryPointerId: number | null;
+  pinchIds: [number, number] | null;
+  startX: number;
+  startY: number;
+  camStartX: number;
+  camStartY: number;
+  pinchStartDist: number;
+  pinchStartZoom: number;
+  pinchWorldX: number;
+  pinchWorldY: number;
+  moved: boolean;
+}
+
+const PINCH_COOLDOWN_MS = 180;
+const DRAG_THRESHOLD_PX = 8;
+const IDLE_REDRAW_INTERVAL_MS = 200; // ~5 fps when paused & idle
+const MIN_ZOOM = 0.45;
+const MAX_ZOOM = 2.2;
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
   stateRef,
@@ -30,6 +81,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   showMinimap = true,
   onStateMutated,
   onTileTap,
+  onVisitorTap,
+  onMissingResource,
+  active = true,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRectRef = useRef<DragRect | null>(null);
@@ -37,31 +91,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const activeToolRef = useRef(activeTool);
   const showOverlayRef = useRef(showOverlay);
   const showMinimapRef = useRef(showMinimap);
+  const forceRedrawRef = useRef(true);
+  const pinchCooldownUntilRef = useRef(0);
 
   selectedIdsRef.current = selectedPawnIds;
   activeToolRef.current = activeTool;
   showOverlayRef.current = showOverlay;
   showMinimapRef.current = showMinimap;
+  // Trigger an immediate redraw whenever props or parent state updates re-render the canvas
+  forceRedrawRef.current = true;
 
-  // Pointer tracking for smooth mobile touch (1-finger pan/paint, 2-finger pinch zoom)
+  // Pointer tracking for 7-state zero-conflict mobile touch
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const gestureRef = useRef<{
-    mode: 'none' | 'pan' | 'paint' | 'pinch' | 'minimap';
-    startX: number;
-    startY: number;
-    camStartX: number;
-    camStartY: number;
-    pinchStartDist: number;
-    pinchStartZoom: number;
-    moved: boolean;
-  }>({
-    mode: 'none',
+  const gestureRef = useRef<GestureState>({
+    mode: 'idle',
+    primaryPointerId: null,
+    pinchIds: null,
     startX: 0,
     startY: 0,
     camStartX: 0,
     camStartY: 0,
     pinchStartDist: 1,
     pinchStartZoom: 1,
+    pinchWorldX: 0,
+    pinchWorldY: 0,
     moved: false,
   });
 
@@ -83,30 +136,72 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   useEffect(() => {
+    if (!active) {
+      // Stop GPU work completely on Title screen & clear any lingering gestures
+      pointersRef.current.clear();
+      dragRectRef.current = null;
+      gestureRef.current.mode = 'idle';
+      gestureRef.current.primaryPointerId = null;
+      gestureRef.current.pinchIds = null;
+      return;
+    }
+
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
+    let lastDrawTime = -IDLE_REDRAW_INTERVAL_MS;
+    let lastCamX = Number.NaN;
+    let lastCamY = Number.NaN;
+    let lastCamZoom = Number.NaN;
+    let lastGridVersion = -1;
+    let lastCanvasW = 0;
+    let lastCanvasH = 0;
+    forceRedrawRef.current = true;
 
-    const resize = () => {
+    const handleWindowResize = () => {
+      forceRedrawRef.current = true;
+    };
+
+    const handleWindowBlur = () => {
+      pointersRef.current.clear();
+      dragRectRef.current = null;
+      gestureRef.current.mode = 'idle';
+      gestureRef.current.primaryPointerId = null;
+      gestureRef.current.pinchIds = null;
+      forceRedrawRef.current = true;
+    };
+
+    window.addEventListener('resize', handleWindowResize);
+    window.addEventListener('blur', handleWindowBlur);
+
+    const resize = (): { dpr: number; resized: boolean } => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+      const targetW = Math.floor(w * dpr);
+      const targetH = Math.floor(h * dpr);
+      let resized = false;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        resized = true;
       }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { dpr, resized };
     };
 
-    const drawLoop = () => {
-      resize();
+    const drawLoop = (now: number) => {
+      const { dpr, resized } = resize();
+      const state = stateRef.current;
       const cam = cameraRef.current;
+      let camLerping = false;
+
       if (cam.targetX !== undefined && cam.targetY !== undefined) {
         cam.x += (cam.targetX - cam.x) * 0.16;
         cam.y += (cam.targetY - cam.y) * 0.16;
+        camLerping = true;
         if (Math.hypot(cam.targetX - cam.x, cam.targetY - cam.y) < 1.5) {
           cam.x = cam.targetX;
           cam.y = cam.targetY;
@@ -114,24 +209,66 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           cam.targetY = undefined;
         }
       }
-      renderGame(
-        ctx,
-        canvas.clientWidth,
-        canvas.clientHeight,
-        stateRef.current,
-        cam,
-        selectedIdsRef.current,
-        activeToolRef.current,
-        dragRectRef.current,
-        showOverlayRef.current,
-        showMinimapRef.current
-      );
+
+      const camChanged =
+        camLerping ||
+        cam.x !== lastCamX ||
+        cam.y !== lastCamY ||
+        cam.zoom !== lastCamZoom;
+      const gridVersion = state.gridVersion ?? 0;
+      const gridChanged = gridVersion !== lastGridVersion;
+      const sizeChanged =
+        resized || canvas.clientWidth !== lastCanvasW || canvas.clientHeight !== lastCanvasH;
+
+      const isIdlePaused =
+        state.speed === 0 &&
+        !camChanged &&
+        dragRectRef.current === null &&
+        (state.crashPods?.length ?? 0) === 0 &&
+        state.particles.length === 0;
+
+      const shouldDraw =
+        forceRedrawRef.current ||
+        sizeChanged ||
+        gridChanged ||
+        !isIdlePaused ||
+        now - lastDrawTime >= IDLE_REDRAW_INTERVAL_MS;
+
+      if (shouldDraw) {
+        forceRedrawRef.current = false;
+        lastDrawTime = now;
+        lastCamX = cam.x;
+        lastCamY = cam.y;
+        lastCamZoom = cam.zoom;
+        lastGridVersion = gridVersion;
+        lastCanvasW = canvas.clientWidth;
+        lastCanvasH = canvas.clientHeight;
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        renderGame(
+          ctx,
+          canvas.clientWidth,
+          canvas.clientHeight,
+          state,
+          cam,
+          selectedIdsRef.current,
+          activeToolRef.current,
+          dragRectRef.current,
+          showOverlayRef.current,
+          showMinimapRef.current
+        );
+      }
+
       rafId = requestAnimationFrame(drawLoop);
     };
 
     rafId = requestAnimationFrame(drawLoop);
-    return () => cancelAnimationFrame(rafId);
-  }, [stateRef, cameraRef]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', handleWindowResize);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [stateRef, cameraRef, active]);
 
   const clampCamera = () => {
     const state = stateRef.current;
@@ -140,7 +277,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const maxH = state.height * TILE_SIZE;
     cam.x = Math.max(0, Math.min(maxW, cam.x));
     cam.y = Math.max(0, Math.min(maxH, cam.y));
-    cam.zoom = Math.max(0.45, Math.min(2.2, cam.zoom));
+    cam.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom));
   };
 
   const jumpCameraFromMinimap = (clientX: number, clientY: number): boolean => {
@@ -157,42 +294,111 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       cameraRef.current.x = rx * stateRef.current.width * TILE_SIZE;
       cameraRef.current.y = ry * stateRef.current.height * TILE_SIZE;
       clampCamera();
+      forceRedrawRef.current = true;
       return true;
     }
     return false;
   };
 
+  const enterPinchMode = () => {
+    const entries = Array.from(pointersRef.current.entries());
+    if (entries.length < 2) return;
+    const [id0, p0] = entries[0];
+    const [id1, p1] = entries[1];
+    const dist = Math.max(1, Math.hypot(p0.x - p1.x, p0.y - p1.y));
+    const midX = (p0.x + p1.x) / 2;
+    const midY = (p0.y + p1.y) / 2;
+    const cam = cameraRef.current;
+    const canvas = canvasRef.current;
+
+    let worldMidX = cam.x;
+    let worldMidY = cam.y;
+    if (canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const sx0 = midX - rect.left - rect.width / 2;
+      const sy0 = midY - rect.top - rect.height / 2;
+      worldMidX = cam.x + sx0 / cam.zoom;
+      worldMidY = cam.y + sy0 / cam.zoom;
+    }
+
+    const g = gestureRef.current;
+    g.mode = 'pinch';
+    g.primaryPointerId = null;
+    g.pinchIds = [id0, id1];
+    g.pinchStartDist = dist;
+    g.pinchStartZoom = cam.zoom;
+    g.pinchWorldX = worldMidX;
+    g.pinchWorldY = worldMidY;
+    g.camStartX = cam.x;
+    g.camStartY = cam.y;
+    g.moved = true;
+    // Immediately abort any in-progress paint drag
+    dragRectRef.current = null;
+  };
+
+  const safeReleasePointerCapture = (target: HTMLCanvasElement, pointerId: number) => {
+    try {
+      if (target.hasPointerCapture(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // ignore synthetic or already-released capture errors
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    forceRedrawRef.current = true;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic pointer events
+    }
+
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     cameraRef.current.targetX = undefined;
     cameraRef.current.targetY = undefined;
 
-    if (pointersRef.current.size === 1 && jumpCameraFromMinimap(e.clientX, e.clientY)) {
-      gestureRef.current.mode = 'minimap';
+    const g = gestureRef.current;
+
+    // 2+ pointers: Zero-Conflict Pinch + Simultaneous 2-Finger Pan in ALL tools
+    if (pointersRef.current.size >= 2) {
+      // Ignore 3rd/4th accidental palm touches without corrupting the 2-finger pinch anchor
+      if (g.mode === 'pinch' && g.pinchIds) {
+        return;
+      }
+      enterPinchMode();
       return;
     }
 
-    if (pointersRef.current.size === 2) {
-      const pts = Array.from(pointersRef.current.values());
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
-      gestureRef.current.mode = 'pinch';
-      gestureRef.current.pinchStartDist = dist;
-      gestureRef.current.pinchStartZoom = cameraRef.current.zoom;
+    // Guard against accidental tap/build immediately after releasing a pinch gesture
+    if (performance.now() < pinchCooldownUntilRef.current) {
+      g.mode = 'cooldown';
+      g.primaryPointerId = null;
+      dragRectRef.current = null;
+      return;
+    }
+
+    if (jumpCameraFromMinimap(e.clientX, e.clientY)) {
+      g.mode = 'minimap';
+      g.primaryPointerId = e.pointerId;
       dragRectRef.current = null;
       return;
     }
 
     const tool = activeToolRef.current;
-    const g = gestureRef.current;
+    g.primaryPointerId = e.pointerId;
     g.startX = e.clientX;
     g.startY = e.clientY;
     g.camStartX = cameraRef.current.x;
     g.camStartY = cameraRef.current.y;
     g.moved = false;
 
-    if (tool.category === 'select' || e.button === 2 || e.button === 1) {
+    if (e.button === 2 || e.button === 1) {
       g.mode = 'pan';
+      dragRectRef.current = null;
+    } else if (tool.category === 'select') {
+      g.mode = 'tap_candidate';
+      dragRectRef.current = null;
     } else {
       g.mode = 'paint';
       const { tx, ty } = screenToTile(e.clientX, e.clientY);
@@ -203,23 +409,60 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!pointersRef.current.has(e.pointerId)) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    forceRedrawRef.current = true;
 
     const g = gestureRef.current;
+    if (g.mode === 'idle' || g.mode === 'cooldown') return;
+
     if (g.mode === 'minimap') {
-      jumpCameraFromMinimap(e.clientX, e.clientY);
+      if (e.pointerId === g.primaryPointerId) {
+        jumpCameraFromMinimap(e.clientX, e.clientY);
+      }
       return;
     }
-    if (g.mode === 'pinch' && pointersRef.current.size >= 2) {
-      const pts = Array.from(pointersRef.current.values());
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
-      cameraRef.current.zoom = g.pinchStartZoom * (dist / g.pinchStartDist);
+
+    if (g.mode === 'pinch') {
+      if (!g.pinchIds || !g.pinchIds.includes(e.pointerId)) {
+        // Ignore 3rd/4th palm touches
+        return;
+      }
+      const p0 = pointersRef.current.get(g.pinchIds[0]);
+      const p1 = pointersRef.current.get(g.pinchIds[1]);
+      if (!p0 || !p1) return;
+
+      const dist = Math.max(1, Math.hypot(p0.x - p1.x, p0.y - p1.y));
+      const midX = (p0.x + p1.x) / 2;
+      const midY = (p0.y + p1.y) / 2;
+      const newZoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, g.pinchStartZoom * (dist / g.pinchStartDist))
+      );
+
+      const cam = cameraRef.current;
+      const canvas = canvasRef.current;
+      cam.zoom = newZoom;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = midX - rect.left - rect.width / 2;
+        const sy = midY - rect.top - rect.height / 2;
+        // Pins initial world midpoint to current midpoint -> exact zoom-at-midpoint + 2-finger pan
+        cam.x = g.pinchWorldX - sx / newZoom;
+        cam.y = g.pinchWorldY - sy / newZoom;
+      }
       clampCamera();
       return;
     }
 
+    if (e.pointerId !== g.primaryPointerId) return;
+
     const dx = e.clientX - g.startX;
     const dy = e.clientY - g.startY;
-    if (Math.hypot(dx, dy) > 8) g.moved = true;
+    if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+      g.moved = true;
+      if (g.mode === 'tap_candidate') {
+        g.mode = 'pan';
+      }
+    }
 
     if (g.mode === 'pan') {
       cameraRef.current.x = g.camStartX - dx / cameraRef.current.zoom;
@@ -227,82 +470,219 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       clampCamera();
     } else if (g.mode === 'paint' && dragRectRef.current) {
       const { tx, ty } = screenToTile(e.clientX, e.clientY);
-      dragRectRef.current = { ...dragRectRef.current, x1: tx, y1: ty };
+      if (activeToolRef.current.category === 'prefab') {
+        dragRectRef.current = { x0: tx, y0: ty, x1: tx, y1: ty };
+      } else {
+        dragRectRef.current = { ...dragRectRef.current, x1: tx, y1: ty };
+      }
+    }
+  };
+
+  const handleSelectTap = (clientX: number, clientY: number) => {
+    const { tx, ty, wx, wy } = screenToTile(clientX, clientY);
+    const state = stateRef.current;
+    const cam = cameraRef.current;
+
+    // Screen-space >= 48 CSS px diameter touch target even when zoomed out
+    const hitRadiusPx = Math.max(24, 0.72 * TILE_SIZE * cam.zoom);
+    const candidates: Array<{ pawn: Pawn; distPx: number }> = [];
+
+    for (const p of state.pawns) {
+      if (p.dead || p.awayOnExpeditionId) continue;
+      const distPx = Math.hypot(
+        (p.x - wx) * TILE_SIZE * cam.zoom,
+        (p.y - wy) * TILE_SIZE * cam.zoom
+      );
+      if (distPx <= hitRadiusPx) {
+        candidates.push({ pawn: p, distPx });
+      }
+    }
+
+    candidates.sort((a, b) => a.distPx - b.distPx);
+
+    let tappedPawn: Pawn | undefined;
+    if (candidates.length === 1) {
+      tappedPawn = candidates[0].pawn;
+    } else if (candidates.length > 1) {
+      const currentSelectedId =
+        selectedIdsRef.current.length === 1 ? selectedIdsRef.current[0] : null;
+      const currentIdx = currentSelectedId
+        ? candidates.findIndex((c) => c.pawn.id === currentSelectedId)
+        : -1;
+      tappedPawn =
+        currentIdx >= 0
+          ? candidates[(currentIdx + 1) % candidates.length].pawn
+          : candidates[0].pawn;
+    }
+
+    const draftedSelected = state.pawns.filter(
+      (p) =>
+        selectedIdsRef.current.includes(p.id) &&
+        p.faction === 'colony' &&
+        p.drafted &&
+        !p.dead &&
+        !p.downed
+    );
+
+    if (tappedPawn) {
+      // P0-04 Fix: Drafted colonists ONLY attack raiders, hostile animals, or wildlife marked for hunt
+      const isValidHostileTarget =
+        !tappedPawn.downed &&
+        (tappedPawn.faction === 'raider' ||
+          tappedPawn.faction === 'animal' ||
+          (tappedPawn.faction === 'wildlife' && Boolean(tappedPawn.markedForHunt)));
+
+      if (isValidHostileTarget && draftedSelected.length > 0) {
+        commandDraftedAttack(
+          state,
+          draftedSelected.map((p) => p.id),
+          tappedPawn.id
+        );
+        onStateMutated();
+      } else if (tappedPawn.faction === 'trader' || tappedPawn.faction === 'visitor') {
+        if (onVisitorTap) {
+          onVisitorTap(tappedPawn.id);
+        } else {
+          setSelectedPawnIds([tappedPawn.id]);
+        }
+      } else {
+        setSelectedPawnIds([tappedPawn.id]);
+      }
+    } else if (draftedSelected.length > 0) {
+      commandDraftedMove(
+        state,
+        draftedSelected.map((p) => p.id),
+        tx,
+        ty
+      );
+      onStateMutated();
+    } else {
+      setSelectedPawnIds([]);
+      onTileTap?.(tx, ty);
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    forceRedrawRef.current = true;
+    safeReleasePointerCapture(e.currentTarget, e.pointerId);
     pointersRef.current.delete(e.pointerId);
+
     const g = gestureRef.current;
 
-    if (g.mode === 'paint' && dragRectRef.current) {
-      const r = dragRectRef.current;
-      const minX = Math.min(r.x0, r.x1);
-      const maxX = Math.max(r.x0, r.x1);
-      const minY = Math.min(r.y0, r.y1);
-      const maxY = Math.max(r.y0, r.y1);
-      let anyChanged = false;
-      for (let y = minY; y <= maxY; y++) {
-        for (let x = minX; x <= maxX; x++) {
-          if (applyToolAtTile(stateRef.current, x, y, activeToolRef.current)) {
-            anyChanged = true;
-          }
-        }
+    if (g.mode === 'pinch') {
+      // Ignore lifting of an unanchored 3rd/4th palm touch
+      if (g.pinchIds && !g.pinchIds.includes(e.pointerId)) {
+        return;
       }
+      g.pinchIds = null;
+      g.primaryPointerId = null;
       dragRectRef.current = null;
-      if (anyChanged) onStateMutated();
-    } else if (g.mode === 'pan' && !g.moved) {
-      // Tap in Select mode!
-      const { tx, ty, wx, wy } = screenToTile(e.clientX, e.clientY);
-      const state = stateRef.current;
+      pinchCooldownUntilRef.current = performance.now() + PINCH_COOLDOWN_MS;
+      g.mode = pointersRef.current.size > 0 ? 'cooldown' : 'idle';
+      return;
+    }
 
-      // Check if tapped a pawn
-      const tappedPawn = state.pawns.find(
-        (p) => !p.dead && Math.hypot(p.x - wx, p.y - wy) < 0.72
-      );
-
-      const draftedSelected = state.pawns.filter(
-        (p) => selectedIdsRef.current.includes(p.id) && p.faction === 'colony' && p.drafted && !p.dead
-      );
-
-      if (tappedPawn) {
-        if (
-          tappedPawn.faction !== 'colony' &&
-          tappedPawn.faction !== 'pet' &&
-          !tappedPawn.downed &&
-          draftedSelected.length > 0
-        ) {
-          commandDraftedAttack(
-            state,
-            draftedSelected.map((p) => p.id),
-            tappedPawn.id
-          );
-          onStateMutated();
-        } else {
-          setSelectedPawnIds([tappedPawn.id]);
-        }
-      } else if (draftedSelected.length > 0) {
-        commandDraftedMove(
-          state,
-          draftedSelected.map((p) => p.id),
-          tx,
-          ty
-        );
-        onStateMutated();
-      } else {
-        setSelectedPawnIds([]);
-        onTileTap?.(tx, ty);
+    if (g.mode === 'cooldown') {
+      dragRectRef.current = null;
+      if (pointersRef.current.size === 0) {
+        g.mode = 'idle';
+        g.primaryPointerId = null;
+        g.pinchIds = null;
       }
+      return;
+    }
+
+    if (g.mode === 'minimap') {
+      if (e.pointerId === g.primaryPointerId || pointersRef.current.size === 0) {
+        g.mode = 'idle';
+        g.primaryPointerId = null;
+      }
+      return;
+    }
+
+    if (g.mode === 'paint' && e.pointerId === g.primaryPointerId) {
+      const r = dragRectRef.current;
+      dragRectRef.current = null;
+      if (r && performance.now() >= pinchCooldownUntilRef.current) {
+        const coords = getDragTiles(r.x0, r.y0, r.x1, r.y1, activeToolRef.current);
+        const res = applyToolBatch(stateRef.current, coords, activeToolRef.current);
+        if (res.missingResource) {
+          onMissingResource?.(res.missingResource);
+        }
+        if (res.placed > 0) {
+          onStateMutated();
+        }
+      }
+    } else if (
+      g.mode === 'tap_candidate' &&
+      !g.moved &&
+      e.pointerId === g.primaryPointerId &&
+      performance.now() >= pinchCooldownUntilRef.current
+    ) {
+      handleSelectTap(e.clientX, e.clientY);
     }
 
     if (pointersRef.current.size === 0) {
-      g.mode = 'none';
+      g.mode = 'idle';
+      g.primaryPointerId = null;
+      g.pinchIds = null;
+    }
+  };
+
+  /**
+   * Dedicated pointer cancel handler: NEVER commits builds, orders, or taps!
+   */
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    forceRedrawRef.current = true;
+    safeReleasePointerCapture(e.currentTarget, e.pointerId);
+    pointersRef.current.delete(e.pointerId);
+    dragRectRef.current = null;
+
+    const g = gestureRef.current;
+    if (g.mode === 'pinch') {
+      if (g.pinchIds && !g.pinchIds.includes(e.pointerId)) {
+        return;
+      }
+      g.pinchIds = null;
+      g.primaryPointerId = null;
+      pinchCooldownUntilRef.current = performance.now() + PINCH_COOLDOWN_MS;
+      g.mode = pointersRef.current.size > 0 ? 'cooldown' : 'idle';
+      return;
+    }
+
+    if (pointersRef.current.size === 0) {
+      g.mode = 'idle';
+      g.primaryPointerId = null;
+      g.pinchIds = null;
+    } else if (e.pointerId === g.primaryPointerId) {
+      g.mode = 'cooldown';
+      g.primaryPointerId = null;
     }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    forceRedrawRef.current = true;
+    const cam = cameraRef.current;
+    cam.targetX = undefined;
+    cam.targetY = undefined;
+
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    cameraRef.current.zoom *= factor;
+    const oldZoom = cam.zoom;
+    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * factor));
+    const canvas = canvasRef.current;
+
+    if (canvas && newZoom !== oldZoom) {
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left - rect.width / 2;
+      const sy = e.clientY - rect.top - rect.height / 2;
+      const worldX = cam.x + sx / oldZoom;
+      const worldY = cam.y + sy / oldZoom;
+      cam.zoom = newZoom;
+      cam.x = worldX - sx / newZoom;
+      cam.y = worldY - sy / newZoom;
+    } else {
+      cam.zoom = newZoom;
+    }
     clampCamera();
   };
 
@@ -313,9 +693,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
       onWheel={handleWheel}
       onContextMenu={(e) => e.preventDefault()}
     />
   );
 };
+

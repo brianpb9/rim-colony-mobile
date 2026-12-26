@@ -1,0 +1,1354 @@
+import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
+import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
+import { findPath } from '../pathfinding';
+import { getRelation } from '../social/social';
+import {
+  BodyPartSlot,
+  DecisionTraceEntry,
+  GameState,
+  GroundItem,
+  Pawn,
+  PawnJob,
+  RoleType,
+  Tile,
+} from '../types';
+
+function dist(ax: number, ay: number, bx: number, by: number): number {
+  return Math.hypot(ax - bx, ay - by);
+}
+
+export function isScheduleSleepHour(pawn: Pawn, hour: number): boolean {
+  const sched = pawn.schedule ?? (pawn.trait === 'Night Owl' ? 'night_owl' : 'standard');
+  if (sched === 'night_owl') return hour >= 10 && hour < 17;
+  if (sched === 'workaholic') return hour >= 23 || hour < 4;
+  if (sched === 'leisure') return hour >= 21.5 || hour < 6.5;
+  return hour >= 22 || hour < 5.5;
+}
+
+export function isHearthSocialHour(pawn: Pawn, hour: number): boolean {
+  const sched = pawn.schedule ?? (pawn.trait === 'Night Owl' ? 'night_owl' : 'standard');
+  if (sched === 'night_owl') return hour >= 6 && hour < 9;
+  if (sched === 'leisure') return hour >= 16 && hour < 21.5;
+  return hour >= 18 && hour < 21.5;
+}
+
+export function getRolePriority(pawn: Pawn, role: RoleType): number {
+  if (!pawn.roles[role]) return 0;
+  const p = pawn.priorities?.[role];
+  if (p !== undefined) return p;
+  return 2;
+}
+
+function priorityScore(prio: number): number {
+  // 1 = highest (75), 2 = high (62), 3 = normal (49), 4 = low (36)
+  if (prio <= 0) return 0;
+  return 88 - prio * 13;
+}
+
+function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: number): boolean {
+  for (const p of state.pawns) {
+    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.job.targetX === tx && p.job.targetY === ty && p.job.type !== 'idle') return true;
+  }
+  return false;
+}
+
+export function isItemClaimedByOther(state: GameState, itemId: string, pawnId: string): boolean {
+  for (const p of state.pawns) {
+    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.job.type === 'haul' && p.job.targetId === itemId) return true;
+  }
+  return false;
+}
+
+export function isTargetPawnClaimedByOther(
+  state: GameState,
+  targetPawnId: string,
+  pawnId: string,
+  jobTypes: PawnJob['type'][]
+): boolean {
+  for (const p of state.pawns) {
+    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.job.targetId === targetPawnId && jobTypes.includes(p.job.type)) return true;
+  }
+  return false;
+}
+
+function formatSlotName(slot: BodyPartSlot): string {
+  return slot.replace('_', ' ');
+}
+
+interface LimbImpairment {
+  heavyWorkPenalty: number; // negative or 0
+  restBoost: number; // positive or 0
+  anySevere: boolean;
+  injuredLabels: string[];
+}
+
+function getLimbImpairment(pawn: Pawn): LimbImpairment {
+  if (!pawn.bodyParts) {
+    const lowHp = pawn.hp < pawn.maxHp * 0.65 || pawn.bleeding > 0.05;
+    return {
+      heavyWorkPenalty: lowHp ? -6 : 0,
+      restBoost: lowHp ? 10 : 0,
+      anySevere: lowHp,
+      injuredLabels: lowHp ? ['wounded'] : [],
+    };
+  }
+
+  let armPenalty = 0;
+  let legPenalty = 0;
+  let restBoost = 0;
+  let anySevere = false;
+  const injuredLabels: string[] = [];
+
+  const slots: BodyPartSlot[] = ['head', 'torso', 'left_arm', 'right_arm', 'left_leg', 'right_leg'];
+  for (const slot of slots) {
+    const part = pawn.bodyParts[slot];
+    if (!part) continue;
+    const isCritical = part.status === 'critical';
+    const isWounded = part.status === 'wounded';
+    const isBleeding = part.bleeding > 0.05;
+    const isInfected = Boolean(part.infected);
+
+    if (isCritical || isWounded || isBleeding || isInfected) {
+      anySevere = true;
+      const sevLabel = isCritical ? 'critical' : isInfected ? 'infected' : 'injured';
+      injuredLabels.push(`${sevLabel} ${formatSlotName(slot)}`);
+      restBoost += isCritical ? 14 : isInfected ? 12 : isWounded ? 7 : 5;
+      if (!part.treated && isBleeding) restBoost += 6;
+
+      if (slot === 'left_arm' || slot === 'right_arm') {
+        armPenalty -= isCritical ? 14 : isWounded ? 6 : 3;
+      } else if (slot === 'left_leg' || slot === 'right_leg') {
+        legPenalty -= isCritical ? 12 : isWounded ? 5 : 2;
+      }
+    }
+  }
+
+  return {
+    heavyWorkPenalty: Math.max(-24, armPenalty + Math.round(legPenalty * 0.5)),
+    restBoost: Math.min(24, restBoost),
+    anySevere,
+    injuredLabels,
+  };
+}
+
+function nearestFromList(
+  tiles: Tile[],
+  x: number,
+  y: number,
+  filter?: (t: Tile) => boolean
+): Tile | null {
+  let best: Tile | null = null;
+  let bestD = Infinity;
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    if (filter && !filter(t)) continue;
+    const d = Math.hypot(t.x + 0.5 - x, t.y + 0.5 - y);
+    if (d < bestD) {
+      bestD = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
+function nearestGroundItem(
+  items: GroundItem[],
+  x: number,
+  y: number,
+  filter: (gi: GroundItem) => boolean
+): GroundItem | null {
+  let best: GroundItem | null = null;
+  let bestD = Infinity;
+  for (let i = 0; i < items.length; i++) {
+    const gi = items[i];
+    if (!filter(gi)) continue;
+    const d = Math.hypot(gi.x - x, gi.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = gi;
+    }
+  }
+  return best;
+}
+
+export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
+  if (pawn.drafted || pawn.downed || pawn.dead || pawn.mentalBreakUntil > state.gameTime) {
+    return false;
+  }
+  const j = pawn.job.type;
+  if (j === 'idle' || j === 'firefight' || j === 'rescue' || j === 'tend' || j === 'eat') {
+    return false;
+  }
+  const idx = getColonyIndex(state);
+  // Interrupt immediately if an unclaimed fire is within 9.5 tiles!
+  if (idx.fireTiles.length > 0) {
+    const fire = nearestFromList(
+      idx.fireTiles,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (fire && dist(pawn.x, pawn.y, fire.x + 0.5, fire.y + 0.5) < 9.5) {
+      return true;
+    }
+  }
+  // Interrupt non-critical work if starving!
+  if (pawn.food <= 14 && (state.resources.meal > 0 || state.resources.raw_food > 0)) {
+    return true;
+  }
+  // Interrupt non-sleep work if critically exhausted
+  if (j !== 'sleep' && pawn.rest <= 10) {
+    return true;
+  }
+  return false;
+}
+
+interface CandidateAction {
+  jobType: PawnJob['type'];
+  label: string;
+  score: number;
+  reason: string;
+  apply: () => boolean;
+}
+
+function recordDecisionTrace(
+  state: GameState,
+  pawn: Pawn,
+  sortedCandidates: CandidateAction[],
+  chosenIdx: number
+): void {
+  if (sortedCandidates.length === 0 || chosenIdx < 0) {
+    pawn.lastDecisionTrace = sortedCandidates.slice(0, 3).map((c) => ({
+      jobType: c.jobType,
+      label: c.label,
+      score: Math.round(c.score),
+      reason: `${c.reason} (unreachable)`,
+      chosen: false,
+    }));
+    const reasons = explainWhyNotWorking(state, pawn);
+    pawn.lastWorkReason = reasons[0] ?? 'Idle: no reachable tasks match enabled priorities.';
+    return;
+  }
+
+  const winner = sortedCandidates[chosenIdx];
+  const topThree: CandidateAction[] = [];
+  if (chosenIdx < 3) {
+    for (let i = 0; i < Math.min(3, sortedCandidates.length); i++) {
+      topThree.push(sortedCandidates[i]);
+    }
+  } else {
+    topThree.push(winner);
+    for (let i = 0; i < sortedCandidates.length && topThree.length < 3; i++) {
+      if (i !== chosenIdx) topThree.push(sortedCandidates[i]);
+    }
+  }
+
+  pawn.lastDecisionTrace = topThree.map((c) => ({
+    jobType: c.jobType,
+    label: c.label,
+    score: Math.round(c.score),
+    reason: c.reason,
+    chosen: c === winner,
+  }));
+
+  const runnerUp = sortedCandidates.find((_, idx) => idx !== chosenIdx);
+  if (runnerUp) {
+    pawn.lastWorkReason = `Chose ${winner.label} (score ${Math.round(winner.score)}) over ${runnerUp.label} (score ${Math.round(runnerUp.score)}): ${winner.reason}.`;
+  } else {
+    pawn.lastWorkReason = `${winner.label} (score ${Math.round(winner.score)}): ${winner.reason}.`;
+  }
+}
+
+export function chooseUtilityJob(
+  state: GameState,
+  pawn: Pawn,
+  ambientTemp: number,
+  isPowered: boolean
+): boolean {
+  const idx = getColonyIndex(state);
+  const candidates: CandidateAction[] = [];
+  const limbInfo = getLimbImpairment(pawn);
+
+  // 1. EMERGENCY FIREFIGHTING (Tile-reserved so colonists spread across flames)
+  if (idx.fireTiles.length > 0) {
+    const fireTile = nearestFromList(
+      idx.fireTiles,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (fireTile) {
+      const d = dist(pawn.x, pawn.y, fireTile.x + 0.5, fireTile.y + 0.5);
+      candidates.push({
+        jobType: 'firefight',
+        label: 'Firefighting',
+        score: 108 - d * 0.4,
+        reason: `active fire ${Math.round(d)} tiles away threatens the colony`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, fireTile.x, fireTile.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'firefight',
+            targetX: fireTile.x,
+            targetY: fireTile.y,
+            progress: 0,
+            progressMax: 1.4,
+            label: 'Extinguishing fire!',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // 2. EMERGENCY RESCUE / TEND (Patient-reserved + Doctor priority + Bond bonus!)
+  const docPrio = getRolePriority(pawn, 'doctor');
+  if (docPrio > 0) {
+    const patients = state.pawns.filter(
+      (p) =>
+        p.faction === 'colony' &&
+        !p.dead &&
+        p.id !== pawn.id &&
+        !p.awayOnExpeditionId &&
+        (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
+        !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
+    );
+    patients.sort((a, b) => {
+      const aUrg = (a.downed ? 40 : 0) + a.bleeding * 80;
+      const bUrg = (b.downed ? 40 : 0) + b.bleeding * 80;
+      if (aUrg !== bUrg) return bUrg - aUrg;
+      return dist(pawn.x, pawn.y, a.x, a.y) - dist(pawn.x, pawn.y, b.x, b.y);
+    });
+    const downedAlly = patients[0];
+    if (downedAlly) {
+      const rel = getRelation(state, pawn.id, downedAlly.id);
+      const bondBonus = rel.opinion > 25 ? 16 : pawn.trait === 'Brave' ? 12 : 0;
+      const urgent = downedAlly.downed || downedAlly.bleeding > 0.15 ? 96 : 78;
+      const jobType: PawnJob['type'] = downedAlly.downed ? 'rescue' : 'tend';
+      const medReason = downedAlly.downed
+        ? `${downedAlly.name} is downed (Doctor priority ${docPrio})`
+        : downedAlly.bleeding > 0.05
+          ? `${downedAlly.name} is bleeding (Doctor priority ${docPrio})`
+          : `${downedAlly.name} needs illness care (Doctor priority ${docPrio})`;
+      candidates.push({
+        jobType,
+        label: downedAlly.downed ? `Rescue ${downedAlly.name}` : `Tend ${downedAlly.name}`,
+        score: urgent + bondBonus + (4 - docPrio) * 3,
+        reason: medReason,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, downedAlly.x, downedAlly.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && dist(pawn.x, pawn.y, downedAlly.x, downedAlly.y) > 2.2) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: jobType,
+            targetId: downedAlly.id,
+            targetX: Math.floor(downedAlly.x),
+            targetY: Math.floor(downedAlly.y),
+            progress: 0,
+            progressMax: downedAlly.illness ? 2.4 : 2.0,
+            label: downedAlly.downed ? `Rescuing ${downedAlly.name}` : `Tending ${downedAlly.name}`,
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // 3. EAT (Urgent hunger OR shared dinner window)
+  const hasFood = state.resources.meal > 0 || state.resources.raw_food > 0;
+  const isMealWindow =
+    (state.hour >= 7 && state.hour <= 8.8) || (state.hour >= 18 && state.hour <= 19.6);
+  if (hasFood && (pawn.food < 36 || (isMealWindow && pawn.food < 62))) {
+    const eatScore = pawn.food < 16 ? 98 : pawn.food < 36 ? 84 : 52;
+    const eatReason =
+      pawn.food < 16
+        ? `starving (${Math.round(pawn.food)}% food)`
+        : pawn.food < 36
+          ? `hungry (${Math.round(pawn.food)}% food)`
+          : `colony mealtime (${Math.round(pawn.food)}% food)`;
+    candidates.push({
+      jobType: 'eat',
+      label: 'Eating',
+      score: eatScore,
+      reason: eatReason,
+      apply: () => {
+        const table = nearestFromList(idx.structureTiles.table ?? [], pawn.x, pawn.y);
+        const fire = nearestFromList(idx.structureTiles.campfire ?? [], pawn.x, pawn.y);
+        const spot = table ?? fire;
+        if (spot) {
+          pawn.path = findPath(state, pawn.x, pawn.y, spot.x, spot.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          pawn.job = {
+            type: 'eat',
+            targetX: spot.x,
+            targetY: spot.y,
+            progress: 0,
+            progressMax: 1.6,
+            label: table ? 'Eating at table' : 'Eating meal',
+          };
+        } else {
+          pawn.path = [];
+          pawn.job = {
+            type: 'eat',
+            progress: 0,
+            progressMax: 1.4,
+            label: 'Eating meal',
+          };
+        }
+        return true;
+      },
+    });
+  }
+
+  // 4. SLEEP / MEDICAL REST (Tired, injured limbs, illness, or scheduled sleep hour)
+  const sleepHour = isScheduleSleepHour(pawn, state.hour);
+  const needsMedicalRest =
+    pawn.hp < pawn.maxHp * 0.65 ||
+    limbInfo.anySevere ||
+    Boolean(pawn.illness && pawn.illness.severity > 0.25);
+  if (
+    pawn.rest < 26 ||
+    (sleepHour && pawn.rest < 86) ||
+    (needsMedicalRest && pawn.rest < 84)
+  ) {
+    const baseSleepScore =
+      pawn.rest < 14 ? 95 : pawn.rest < 26 ? 82 : sleepHour ? 68 : 60;
+    const sleepScore = baseSleepScore + limbInfo.restBoost;
+    const restParts: string[] = [];
+    if (pawn.rest < 30) restParts.push(`low energy (${Math.round(pawn.rest)}%)`);
+    else if (sleepHour) restParts.push('scheduled sleep hours');
+    if (limbInfo.injuredLabels.length > 0) {
+      restParts.push(limbInfo.injuredLabels.slice(0, 2).join(' & '));
+    } else if (pawn.illness) {
+      restParts.push(`recovering from ${pawn.illness.name}`);
+    }
+    const sleepReason =
+      restParts.length > 0 ? restParts.join(' and ') : `energy at ${Math.round(pawn.rest)}%`;
+
+    candidates.push({
+      jobType: 'sleep',
+      label: needsMedicalRest ? 'Medical Rest' : 'Resting',
+      score: sleepScore,
+      reason: sleepReason,
+      apply: () => {
+        const medBeds = idx.structureTiles.med_bed ?? [];
+        const beds = idx.structureTiles.bed ?? [];
+        const needMed = pawn.hp < pawn.maxHp * 0.85 || limbInfo.anySevere || Boolean(pawn.illness);
+        const pool = needMed && medBeds.length > 0 ? [...medBeds, ...beds] : [...beds, ...medBeds];
+        const bed = nearestFromList(
+          pool,
+          pawn.x,
+          pawn.y,
+          (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        );
+        if (bed) {
+          pawn.path = findPath(state, pawn.x, pawn.y, bed.x, bed.y, { faction: 'colony' });
+          pawn.job = {
+            type: 'sleep',
+            targetX: bed.x,
+            targetY: bed.y,
+            label: bed.structure?.type === 'med_bed' ? 'Resting in Med Bed' : 'Sleeping in Bed',
+          };
+        } else {
+          pawn.path = [];
+          pawn.job = { type: 'sleep', label: 'Sleeping on ground' };
+        }
+        return true;
+      },
+    });
+  }
+
+  // 5. SELF-PRESERVATION: WARM UP IN COLD (O(H) heat check via idx.heatTiles!)
+  const indoors = isTileEnclosed(state, pawn.x, pawn.y);
+  if (ambientTemp <= 3 && !indoors && idx.heatTiles.length > 0) {
+    let nearHeat = false;
+    let closestHeat = idx.heatTiles[0];
+    let closestHeatDist = Infinity;
+    for (let i = 0; i < idx.heatTiles.length; i++) {
+      const ht = idx.heatTiles[i];
+      const d = dist(pawn.x, pawn.y, ht.x + 0.5, ht.y + 0.5);
+      if (d <= ht.radius * 0.55) {
+        nearHeat = true;
+        break;
+      }
+      if (d < closestHeatDist) {
+        closestHeatDist = d;
+        closestHeat = ht;
+      }
+    }
+    if (!nearHeat && closestHeat && closestHeatDist > 2.8) {
+      candidates.push({
+        jobType: 'warm_up',
+        label: 'Warming Up',
+        score: 72,
+        reason: `freezing outdoors (${Math.round(ambientTemp)}°C)`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, closestHeat.x, closestHeat.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'warm_up',
+            targetX: closestHeat.x,
+            targetY: closestHeat.y,
+            progress: 0,
+            progressMax: 3.5,
+            label: 'Warming by fire',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // 6. BURY FALLEN COLONIST (if unburied dead colonist + empty Grave, reserved!)
+  const deadCol = state.pawns.find(
+    (p) =>
+      p.faction === 'colony' &&
+      p.dead &&
+      !p.buried &&
+      !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['bury'])
+  );
+  const emptyGrave = nearestFromList(
+    idx.structureTiles.grave ?? [],
+    pawn.x,
+    pawn.y,
+    (t) => !t.structure?.buriedName && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+  );
+  if (deadCol && emptyGrave) {
+    candidates.push({
+      jobType: 'bury',
+      label: `Bury ${deadCol.name}`,
+      score: 70,
+      reason: `giving fallen colonist ${deadCol.name} a proper burial`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, emptyGrave.x, emptyGrave.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        if (path.length === 0 && dist(pawn.x, pawn.y, emptyGrave.x + 0.5, emptyGrave.y + 0.5) > 2) return false;
+        pawn.path = path;
+        pawn.job = {
+          type: 'bury',
+          targetId: deadCol.id,
+          targetX: emptyGrave.x,
+          targetY: emptyGrave.y,
+          progress: 0,
+          progressMax: 3.2,
+          label: `Burying ${deadCol.name}`,
+        };
+        return true;
+      },
+    });
+  }
+
+  // 7. WORK TASKS (Scored by Priority 1-4 + Skill Affinity + Limb Impairment + Distance Decay)
+  const hearthTime = isHearthSocialHour(pawn, state.hour);
+  const workSchedMod = hearthTime ? -14 : 0;
+  const heavyPenalty = limbInfo.heavyWorkPenalty;
+
+  // 7a. BUILD / DECONSTRUCT / REPAIR
+  const buildPrio = getRolePriority(pawn, 'builder');
+  if (buildPrio > 0) {
+    const bp = nearestFromList(
+      idx.blueprints,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (bp && bp.blueprint) {
+      const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);
+      const bpName = STRUCTURES[bp.blueprint.structure].shortName;
+      candidates.push({
+        jobType: 'build',
+        label: 'Build',
+        score: priorityScore(buildPrio) + pawn.skills.construction * 1.1 + heavyPenalty - d * 0.25 + workSchedMod,
+        reason: `${bpName} blueprint waiting and Build priority is ${buildPrio}`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, bp.x, bp.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'build',
+            targetX: bp.x,
+            targetY: bp.y,
+            label: `Building ${bpName}`,
+          };
+          return true;
+        },
+      });
+    }
+
+    const decon = nearestFromList(
+      idx.designations.deconstruct,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (decon) {
+      const d = dist(pawn.x, pawn.y, decon.x + 0.5, decon.y + 0.5);
+      candidates.push({
+        jobType: 'deconstruct',
+        label: 'Deconstruct',
+        score: priorityScore(buildPrio) - 2 + pawn.skills.construction * 0.8 + heavyPenalty - d * 0.25 + workSchedMod,
+        reason: `deconstruct order queued and Build priority is ${buildPrio}`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, decon.x, decon.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'deconstruct',
+            targetX: decon.x,
+            targetY: decon.y,
+            progress: 0,
+            progressMax: 2.0,
+            label: 'Deconstructing',
+          };
+          return true;
+        },
+      });
+    }
+
+    const damaged = nearestFromList(
+      idx.damagedStructures,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (damaged && damaged.structure) {
+      const d = dist(pawn.x, pawn.y, damaged.x + 0.5, damaged.y + 0.5);
+      const stName = STRUCTURES[damaged.structure.type].shortName;
+      candidates.push({
+        jobType: 'repair',
+        label: 'Repair',
+        score: priorityScore(buildPrio) - 5 + pawn.skills.construction * 0.6 + heavyPenalty - d * 0.25 + workSchedMod,
+        reason: `damaged ${stName} needs repair (Build priority ${buildPrio})`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, damaged.x, damaged.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'repair',
+            targetX: damaged.x,
+            targetY: damaged.y,
+            progress: 0,
+            progressMax: 1.6,
+            label: `Repairing ${stName}`,
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // 7b. COOK (Only powered stoves or campfires!)
+  const cookPrio = getRolePriority(pawn, 'cook');
+  const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+  if (cookPrio > 0 && state.resources.raw_food >= 3 && state.resources.meal < Math.max(8, colonistCount * 5)) {
+    const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
+    const campfires = idx.structureTiles.campfire ?? [];
+    const kitchen = nearestFromList(
+      [...poweredStoves, ...campfires],
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (kitchen && kitchen.structure) {
+      const lowFood = state.resources.meal < colonistCount * 2;
+      const lowFoodBoost = lowFood ? 14 : 0;
+      candidates.push({
+        jobType: 'cook',
+        label: 'Cooking',
+        score: priorityScore(cookPrio) + pawn.skills.cooking * 1.2 + lowFoodBoost + workSchedMod,
+        reason: lowFood
+          ? `meals are low (${Math.floor(state.resources.meal)}) and Cook priority is ${cookPrio}`
+          : `stocking meals (${Math.floor(state.resources.meal)}) at Cook priority ${cookPrio}`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, kitchen.x, kitchen.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          const d = dist(pawn.x, pawn.y, kitchen.x + 0.5, kitchen.y + 0.5);
+          if (path.length === 0 && d > 1.8) return false;
+          const isStove = kitchen.structure!.type === 'stove';
+          pawn.path = path;
+          pawn.job = {
+            type: 'cook',
+            targetX: kitchen.x,
+            targetY: kitchen.y,
+            progress: 0,
+            progressMax: isStove ? 1.8 : 3.2,
+            label: isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // 7c. MINE & CHOP
+  const minePrio = getRolePriority(pawn, 'miner');
+  if (minePrio > 0) {
+    const mineT = nearestFromList(
+      idx.designations.mine,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (mineT) {
+      const d = dist(pawn.x, pawn.y, mineT.x + 0.5, mineT.y + 0.5);
+      candidates.push({
+        jobType: 'mine',
+        label: 'Mining',
+        score: priorityScore(minePrio) + pawn.skills.mining * 1.0 + heavyPenalty - d * 0.25 + workSchedMod,
+        reason: `mining order marked and Mine priority is ${minePrio}`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, mineT.x, mineT.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'mine',
+            targetX: mineT.x,
+            targetY: mineT.y,
+            label: mineT.natural === 'steel_ore' ? 'Mining Steel' : 'Mining Stone',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  const growPrio = getRolePriority(pawn, 'grower');
+  if (growPrio > 0) {
+    // Chop designated trees
+    const chopT = nearestFromList(
+      idx.designations.chop,
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (chopT) {
+      const d = dist(pawn.x, pawn.y, chopT.x + 0.5, chopT.y + 0.5);
+      candidates.push({
+        jobType: 'chop',
+        label: 'Chopping',
+        score: priorityScore(growPrio) + pawn.skills.growing * 0.9 + heavyPenalty - d * 0.25 + workSchedMod,
+        reason: `timber marked for chopping (Grow priority ${growPrio})`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, chopT.x, chopT.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = { type: 'chop', targetX: chopT.x, targetY: chopT.y, label: 'Chopping Wood' };
+          return true;
+        },
+      });
+    }
+
+    // Harvest designated berries OR mature rice
+    const harvT = nearestFromList(
+      [...idx.designations.harvest, ...idx.growTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
+      pawn.x,
+      pawn.y,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (harvT) {
+      const d = dist(pawn.x, pawn.y, harvT.x + 0.5, harvT.y + 0.5);
+      candidates.push({
+        jobType: 'harvest',
+        label: 'Harvesting',
+        score: priorityScore(growPrio) + 3 + pawn.skills.growing * 1.1 - d * 0.25 + workSchedMod,
+        reason: `ripe crops or berries ready (Grow priority ${growPrio})`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, harvT.x, harvT.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = { type: 'harvest', targetX: harvT.x, targetY: harvT.y, label: 'Harvesting' };
+          return true;
+        },
+      });
+    }
+
+    // Sow empty grow tiles (skip during Winter freeze!)
+    if (state.season !== 'winter' && ambientTemp > 0) {
+      const sowT = nearestFromList(
+        idx.growTiles,
+        pawn.x,
+        pawn.y,
+        (t) => t.natural === 'none' && !t.structure && !t.blueprint && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (sowT) {
+        const d = dist(pawn.x, pawn.y, sowT.x + 0.5, sowT.y + 0.5);
+        candidates.push({
+          jobType: 'sow',
+          label: 'Sowing',
+          score: priorityScore(growPrio) - 1 + pawn.skills.growing * 1.0 - d * 0.25 + workSchedMod,
+          reason: `open farm zone ready for rice (Grow priority ${growPrio})`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, sowT.x, sowT.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            if (path.length === 0 && d > 1.8) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'sow',
+              targetX: sowT.x,
+              targetY: sowT.y,
+              progress: 0,
+              progressMax: 1.5,
+              label: 'Sowing Rice',
+            };
+            return true;
+          },
+        });
+      }
+    }
+
+    // Proactive wild berry foraging if colony food is running low!
+    if (state.resources.raw_food + state.resources.meal * 2 < 14 && idx.berryTiles.length > 0) {
+      const berry = nearestFromList(
+        idx.berryTiles,
+        pawn.x,
+        pawn.y,
+        (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (berry) {
+        const d = dist(pawn.x, pawn.y, berry.x + 0.5, berry.y + 0.5);
+        candidates.push({
+          jobType: 'harvest',
+          label: 'Foraging',
+          score: priorityScore(growPrio) + 8 - d * 0.25,
+          reason: `colony food reserves are low — foraging wild berries`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, berry.x, berry.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            if (path.length === 0 && d > 1.8) return false;
+            pawn.path = path;
+            pawn.job = { type: 'harvest', targetX: berry.x, targetY: berry.y, label: 'Foraging Berries' };
+            return true;
+          },
+        });
+      }
+    }
+  }
+
+  // 7d. HUNT MARKED WILDLIFE (Target-reserved!)
+  const huntTarget = state.pawns.find(
+    (p) =>
+      p.faction === 'wildlife' &&
+      !p.dead &&
+      p.markedForHunt &&
+      !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['hunt'])
+  );
+  if (huntTarget && pawn.skills.shooting >= 3) {
+    candidates.push({
+      jobType: 'hunt',
+      label: 'Hunting',
+      score: 64 + pawn.skills.shooting * 1.2 + workSchedMod,
+      reason: `marked ${huntTarget.name} nearby (Shooting ${pawn.skills.shooting})`,
+      apply: () => {
+        pawn.path = findPath(state, pawn.x, pawn.y, huntTarget.x, huntTarget.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.job = { type: 'hunt', targetId: huntTarget.id, label: `Hunting ${huntTarget.name}` };
+        return true;
+      },
+    });
+  }
+
+  // 7e. RESEARCH (Auto-select eligible next tech respecting prerequisites!)
+  const resPrio = getRolePriority(pawn, 'researcher');
+  const desks = idx.structureTiles.research_bench ?? [];
+  if (resPrio > 0 && desks.length > 0) {
+    if (!state.research.activeTech || state.research.unlocked[state.research.activeTech]) {
+      const nextTech = TECH_TREE.find(
+        (t) =>
+          !state.research.unlocked[t.id] &&
+          (!t.requires || t.requires.every((req) => state.research.unlocked[req]))
+      );
+      if (nextTech) state.research.activeTech = nextTech.id;
+    }
+    if (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
+      const desk = nearestFromList(
+        desks,
+        pawn.x,
+        pawn.y,
+        (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (desk) {
+        const techName =
+          TECH_TREE.find((t) => t.id === state.research.activeTech)?.name ?? 'Tech';
+        candidates.push({
+          jobType: 'research',
+          label: 'Research',
+          score: priorityScore(resPrio) + pawn.skills.intellectual * 1.3 + workSchedMod,
+          reason: `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            const d = dist(pawn.x, pawn.y, desk.x + 0.5, desk.y + 0.5);
+            if (path.length === 0 && d > 1.8) return false;
+            pawn.path = path;
+            pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching' };
+            return true;
+          },
+        });
+      }
+    }
+  }
+
+  // 7f. HAULING (Ground-item reserved!) & CLEANING FILTH
+  const haulPrio = getRolePriority(pawn, 'hauler');
+  if (haulPrio > 0) {
+    const looseItem =
+      idx.stockpileTiles.length > 0
+        ? nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
+            const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
+            return Boolean(t && t.zone !== 'stockpile' && !isItemClaimedByOther(state, gi.id, pawn.id));
+          })
+        : null;
+    if (looseItem) {
+      const d = dist(pawn.x, pawn.y, looseItem.x, looseItem.y);
+      candidates.push({
+        jobType: 'haul',
+        label: 'Hauling',
+        score: priorityScore(haulPrio) + heavyPenalty - d * 0.2 + workSchedMod,
+        reason: `loose ${looseItem.type.replace('_', ' ')} outside stockpile (Haul priority ${haulPrio})`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, looseItem.x, looseItem.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0 && d > 1.8) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'haul',
+            targetId: looseItem.id,
+            targetX: Math.floor(looseItem.x),
+            targetY: Math.floor(looseItem.y),
+            label: `Hauling ${looseItem.type}`,
+          };
+          return true;
+        },
+      });
+    }
+
+    if (idx.filthTiles.length > 0) {
+      const filth = nearestFromList(
+        idx.filthTiles,
+        pawn.x,
+        pawn.y,
+        (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (filth) {
+        candidates.push({
+          jobType: 'clean',
+          label: 'Cleaning',
+          score: priorityScore(haulPrio) - 10 + workSchedMod,
+          reason: `colony floors need cleaning (Haul priority ${haulPrio})`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, filth.x, filth.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            const d = dist(pawn.x, pawn.y, filth.x + 0.5, filth.y + 0.5);
+            if (path.length === 0 && d > 1.8) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'clean',
+              targetX: filth.x,
+              targetY: filth.y,
+              progress: 0,
+              progressMax: 1.5,
+              label: 'Cleaning floor',
+            };
+            return true;
+          },
+        });
+      }
+    }
+  }
+
+  // 8. LIVING COLONY AUTONOMY ("ANT-FARM WATCHABILITY"!)
+  const joyNeed = 100 - (pawn.joy ?? 75);
+  const socialNeed = 100 - (pawn.social ?? 75);
+
+  // 8a. Seek a friend / colonist to socialize with!
+  const otherCol = state.pawns.find(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      !p.awayOnExpeditionId &&
+      p.id !== pawn.id &&
+      p.job.type !== 'sleep' &&
+      dist(pawn.x, pawn.y, p.x, p.y) < 16
+  );
+  if (otherCol && (socialNeed > 28 || hearthTime)) {
+    const rel = getRelation(state, pawn.id, otherCol.id);
+    const socScore =
+      34 +
+      socialNeed * 0.45 +
+      (hearthTime ? 16 : 0) +
+      (rel.opinion > 15 ? 8 : 0) +
+      (pawn.trait === 'Socialite' ? 10 : pawn.trait === 'Loner' ? -15 : 0);
+    candidates.push({
+      jobType: 'socialize',
+      label: 'Socializing',
+      score: socScore,
+      reason: hearthTime
+        ? `evening hearth hour — catching up with ${otherCol.name}`
+        : `social need is low (${Math.round(pawn.social ?? 75)}%)`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, otherCol.x, otherCol.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.path = path;
+        pawn.job = {
+          type: 'socialize',
+          targetId: otherCol.id,
+          targetX: Math.floor(otherCol.x),
+          targetY: Math.floor(otherCol.y),
+          progress: 0,
+          progressMax: 2.4,
+          label: `Chatting with ${otherCol.name}`,
+        };
+        return true;
+      },
+    });
+  }
+
+  // 8b. Evening Hearthside Gathering around Campfire / Dining Table!
+  const hearthSpot = nearestFromList(
+    [...(idx.structureTiles.campfire ?? []), ...(idx.structureTiles.table ?? [])],
+    pawn.x,
+    pawn.y
+  );
+  if (hearthSpot && (hearthTime || joyNeed > 30)) {
+    candidates.push({
+      jobType: 'hearth',
+      label: 'Hearthside',
+      score: 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0),
+      reason: hearthTime ? 'evening hearthside leisure window' : `seeking comfort & joy (${Math.round(pawn.joy ?? 75)}%)`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, hearthSpot.x, hearthSpot.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.path = path;
+        pawn.job = {
+          type: 'hearth',
+          targetX: hearthSpot.x,
+          targetY: hearthSpot.y,
+          progress: 0,
+          progressMax: 4.5,
+          label: 'Relaxing by hearth',
+        };
+        return true;
+      },
+    });
+  }
+
+  // 8c. Horseshoes Recreation
+  const pin = nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
+  if (pin && (joyNeed > 24 || hearthTime)) {
+    candidates.push({
+      jobType: 'recreation',
+      label: 'Recreation',
+      score: 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0),
+      reason: `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, pin.x, pin.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.path = path;
+        pawn.job = {
+          type: 'recreation',
+          targetX: pin.x,
+          targetY: pin.y,
+          progress: 0,
+          progressMax: 4.0,
+          label: 'Playing Horseshoes',
+        };
+        return true;
+      },
+    });
+  }
+
+  // 8d. Play with Pet (Rex)
+  const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
+  if (pet && (joyNeed > 20 || Math.random() < 0.25)) {
+    candidates.push({
+      jobType: 'play_pet',
+      label: `Play with ${pet.name}`,
+      score: 32 + joyNeed * 0.32,
+      reason: `lifting spirits with colony pet ${pet.name}`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, pet.x, pet.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.path = path;
+        pawn.job = {
+          type: 'play_pet',
+          targetId: pet.id,
+          progress: 0,
+          progressMax: 2.5,
+          label: `Playing with ${pet.name}`,
+        };
+        return true;
+      },
+    });
+  }
+
+  // 8e. Visit a Fallen Colonist's Grave
+  const filledGrave = nearestFromList(
+    idx.structureTiles.grave ?? [],
+    pawn.x,
+    pawn.y,
+    (t) => Boolean(t.structure?.buriedName)
+  );
+  if (filledGrave && Math.random() < 0.22) {
+    candidates.push({
+      jobType: 'visit_grave',
+      label: 'Visit Grave',
+      score: 34,
+      reason: `paying respects to ${filledGrave.structure?.buriedName}`,
+      apply: () => {
+        const path = findPath(state, pawn.x, pawn.y, filledGrave.x, filledGrave.y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        pawn.path = path;
+        pawn.job = {
+          type: 'visit_grave',
+          targetX: filledGrave.x,
+          targetY: filledGrave.y,
+          progress: 0,
+          progressMax: 3.5,
+          label: `Visiting ${filledGrave.structure?.buriedName}'s grave`,
+        };
+        return true;
+      },
+    });
+  }
+
+  // 8f. Shelter indoors during heavy rain if idle!
+  if (state.weather.type === 'rain' && !indoors && idx.rooms.size > 0) {
+    const indoorBedOrTable = nearestFromList(
+      [...(idx.structureTiles.table ?? []), ...(idx.structureTiles.bed ?? [])],
+      pawn.x,
+      pawn.y,
+      (t) => isTileEnclosed(state, t.x, t.y)
+    );
+    if (indoorBedOrTable) {
+      candidates.push({
+        jobType: 'shelter',
+        label: 'Shelter',
+        score: 38,
+        reason: 'heavy rain outside — moving into an enclosed room',
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, indoorBedOrTable.x, indoorBedOrTable.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          pawn.path = path;
+          pawn.job = {
+            type: 'shelter',
+            targetX: indoorBedOrTable.x,
+            targetY: indoorBedOrTable.y,
+            progress: 0,
+            progressMax: 4.0,
+            label: 'Sheltering from rain',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
+  // Sort candidates by score descending and execute the first reachable one!
+  candidates.sort((a, b) => b.score - a.score);
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i].apply()) {
+      recordDecisionTrace(state, pawn, candidates, i);
+      return true;
+    }
+  }
+
+  recordDecisionTrace(state, pawn, candidates, -1);
+  return false;
+}
+
+export const pickBestUtilityJob = chooseUtilityJob;
+
+export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
+  const reasons: string[] = [];
+
+  if (pawn.dead) return ['Colonist has fallen.'];
+  if (pawn.downed) return ['Incapacitated — needs rescue and tending by a colony doctor.'];
+  if (pawn.awayOnExpeditionId) return ['Currently away on a World Map expedition.'];
+  if (pawn.drafted) {
+    reasons.push('Drafted for manual combat orders — undraft to resume autonomous colony work.');
+  }
+  if (pawn.mentalBreakUntil > state.gameTime) {
+    reasons.push(`Experiencing a mental break (${(pawn.mentalBreakType ?? 'stress').replace('_', ' ')}).`);
+  }
+
+  const idx = getColonyIndex(state);
+  const limbInfo = getLimbImpairment(pawn);
+
+  // Survival & medical blockers
+  const hasFood = state.resources.meal > 0 || state.resources.raw_food > 0;
+  if (pawn.food < 30) {
+    reasons.push(
+      hasFood
+        ? `Very hungry (${Math.round(pawn.food)}% food) — prioritizing eating.`
+        : `Hungry (${Math.round(pawn.food)}% food), but the colony has no Meals or Raw Food.`
+    );
+  }
+  if (pawn.rest < 26) {
+    reasons.push(`Low energy (${Math.round(pawn.rest)}%) — prioritizing sleep.`);
+  } else if (isScheduleSleepHour(pawn, state.hour) && pawn.rest < 86) {
+    reasons.push(`In scheduled sleep hours (${(pawn.schedule ?? 'standard').replace('_', ' ')} schedule).`);
+  }
+  if (limbInfo.injuredLabels.length > 0) {
+    reasons.push(
+      `Impaired by ${limbInfo.injuredLabels.slice(0, 2).join(' and ')} — heavy work penalized and medical rest boosted.`
+    );
+  } else if (pawn.bleeding > 0.05 || pawn.hp < pawn.maxHp * 0.65) {
+    reasons.push(`Wounded (${Math.round(pawn.hp)}/${pawn.maxHp} HP) — prioritizing recovery.`);
+  }
+  if (pawn.illness) {
+    reasons.push(
+      `Recovering from ${pawn.illness.name} (${Math.round(pawn.illness.immunity * 100)}% immunity).`
+    );
+  }
+
+  // Emergency overrides
+  if (idx.fireTiles.length > 0) {
+    reasons.push(`Active fire (${idx.fireTiles.length} tile${idx.fireTiles.length > 1 ? 's' : ''}) overrides routine work.`);
+  }
+  const downedFriend = state.pawns.find(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      p.id !== pawn.id &&
+      !p.awayOnExpeditionId &&
+      (p.downed || p.bleeding > 0.05)
+  );
+  if (downedFriend && getRolePriority(pawn, 'doctor') > 0) {
+    reasons.push(`Injured ally (${downedFriend.name}) takes priority over routine tasks.`);
+  }
+
+  // Role & material checks
+  const allRoles: RoleType[] = ['builder', 'miner', 'grower', 'cook', 'doctor', 'hauler', 'researcher'];
+  const enabledRoles = allRoles.filter((r) => getRolePriority(pawn, r) > 0);
+  if (enabledRoles.length === 0) {
+    reasons.push('All work roles are turned off in Work Priorities.');
+    return reasons;
+  }
+
+  if (idx.blueprints.length > 0 && getRolePriority(pawn, 'builder') === 0) {
+    reasons.push(`${idx.blueprints.length} blueprint(s) queued, but Builder role is disabled.`);
+  }
+  if (getRolePriority(pawn, 'cook') > 0) {
+    const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    const hasKitchen =
+      (idx.structureCounts.campfire ?? 0) > 0 || (idx.structureCounts.stove ?? 0) > 0;
+    if (!hasKitchen) {
+      reasons.push('Cooking paused: no Campfire or Electric Stove built.');
+    } else if (state.resources.raw_food < 3) {
+      reasons.push(`Cooking paused: need 3 Raw Food (have ${Math.floor(state.resources.raw_food)}).`);
+    } else if (state.resources.meal >= Math.max(8, colonistCount * 5)) {
+      reasons.push(`Cooking paused: Meal stockpile is full (${Math.floor(state.resources.meal)} Meals).`);
+    }
+  }
+  if (getRolePriority(pawn, 'researcher') > 0 && (idx.structureCounts.research_bench ?? 0) === 0) {
+    reasons.push('Research paused: no Research Desk built yet.');
+  }
+  if (getRolePriority(pawn, 'grower') > 0 && idx.growTiles.length > 0 && state.season === 'winter') {
+    reasons.push('Sowing paused: outdoor crops cannot be planted during Winter freeze.');
+  }
+  if (getRolePriority(pawn, 'hauler') > 0 && state.groundItems.length > 0 && idx.stockpileTiles.length === 0) {
+    reasons.push('Hauling paused: mark a Stockpile Zone so items have somewhere to go.');
+  }
+
+  // Check if any active orders match enabled roles
+  const hasBuildOrders =
+    getRolePriority(pawn, 'builder') > 0 &&
+    (idx.blueprints.length > 0 || idx.designations.deconstruct.length > 0 || idx.damagedStructures.length > 0);
+  const hasMineOrders = getRolePriority(pawn, 'miner') > 0 && idx.designations.mine.length > 0;
+  const hasGrowOrders =
+    getRolePriority(pawn, 'grower') > 0 &&
+    (idx.designations.chop.length > 0 ||
+      idx.designations.harvest.length > 0 ||
+      (state.season !== 'winter' && idx.growTiles.some((t) => t.natural === 'none' && !t.structure && !t.blueprint)) ||
+      idx.growTiles.some((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1));
+  const hasHaulOrders =
+    getRolePriority(pawn, 'hauler') > 0 &&
+    ((idx.stockpileTiles.length > 0 &&
+      state.groundItems.some((gi) => state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)]?.zone !== 'stockpile')) ||
+      idx.filthTiles.length > 0);
+  const hasResearchOrder =
+    getRolePriority(pawn, 'researcher') > 0 &&
+    (idx.structureCounts.research_bench ?? 0) > 0 &&
+    Boolean(state.research.activeTech && !state.research.unlocked[state.research.activeTech]);
+
+  if (!hasBuildOrders && !hasMineOrders && !hasGrowOrders && !hasHaulOrders && !hasResearchOrder && reasons.length === 0) {
+    const roleNames = enabledRoles.map((r) => ROLE_LABELS[r].short).join(', ');
+    reasons.push(`No pending orders match enabled roles (${roleNames}).`);
+  }
+
+  if (reasons.length === 0) {
+    if (pawn.lastWorkReason) {
+      reasons.push(pawn.lastWorkReason);
+    } else if (pawn.job.type !== 'idle') {
+      reasons.push(`Actively working: ${pawn.job.label}.`);
+    } else {
+      reasons.push('Between tasks — evaluating next colony priority.');
+    }
+  }
+
+  return reasons;
+}
+

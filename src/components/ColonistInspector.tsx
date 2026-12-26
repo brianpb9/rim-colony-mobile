@@ -1,366 +1,646 @@
-import React from 'react';
-import { Crosshair, Heart, Shield, Sparkles, Utensils, Moon, X } from 'lucide-react';
-import { ROLE_LABELS, WEAPONS } from '../game/constants';
-import { Pawn, RoleType, WeaponType } from '../game/types';
+import React, { useMemo } from 'react';
+import {
+  AlertTriangle,
+  Crosshair,
+  Crown,
+  Heart,
+  HeartPulse,
+  MapPin,
+  Pin,
+  Shield,
+  Sparkles,
+  Swords,
+  UserCheck,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { ROLE_LABELS, TRAIT_POOL, WEAPONS } from '../game/constants';
+import {
+  EXPRESSION_LABELS,
+  resolveExpression,
+} from '../game/character/expressions';
+import {
+  commandRescuePawn,
+  getPrisonerRecruitCost,
+  openVisitorProfile,
+  ransomPrisoner,
+  recruitDownedRaider,
+  toggleDraft,
+  togglePawnPinned,
+  useFieldMedkit,
+} from '../game/engine';
+import type { BodyPartSlot, GameState, Pawn } from '../game/types';
+import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import { BODY_PART_NAMES } from './HealthBodyMapSVG';
 
-interface ColonistInspectorProps {
+export interface ColonistInspectorProps {
+  state: GameState;
   pawn: Pawn;
-  armoryUnlocked: boolean;
-  bionicUnlocked: boolean;
-  steelCount: number;
-  silverCount: number;
-  medicineCount: number;
+  isLandscape?: boolean;
   onClose: () => void;
-  onToggleDraft: (pawnId: string) => void;
-  onToggleRole: (pawnId: string, role: RoleType) => void;
-  onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
-  onCraftArmor: (pawnId: string) => void;
-  onRecruitRaider: (pawnId: string) => void;
-  onRansomPrisoner?: (pawnId: string) => void;
-  onOpenVisitorProfile?: (pawnId: string) => void;
-  onOpenTrade?: () => void;
-  onUseMedkit: (pawnId: string) => void;
-  onInstallBionic: (pawnId: string) => void;
+  onLocate: (x: number, y: number) => void;
+  onOpenFullProfile: (pawnId: string) => void;
+  onMutate: () => void;
 }
 
-const NEED_BAR = (value: number, color: string) => (
-  <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-    <div
-      className="h-full rounded-full transition-all duration-200"
-      style={{ width: `${Math.max(0, Math.min(100, value))}%`, backgroundColor: color }}
-    />
-  </div>
-);
+interface UrgentConcern {
+  label: string;
+  severity: 'danger' | 'warn';
+}
+
+function getMostUrgentConcern(state: GameState, pawn: Pawn): UrgentConcern | null {
+  if (pawn.dead) {
+    return { label: 'Fallen Colonist', severity: 'danger' };
+  }
+
+  if (pawn.mentalBreakUntil > state.gameTime) {
+    const breakName = (pawn.mentalBreakType ?? 'stress').replace(/_/g, ' ');
+    return {
+      label: `Mental Break: ${breakName.charAt(0).toUpperCase() + breakName.slice(1)}`,
+      severity: 'danger',
+    };
+  }
+
+  // Check highest bleeding limb from live per-limb bodyParts
+  if (pawn.bodyParts) {
+    const slots = Object.keys(pawn.bodyParts) as BodyPartSlot[];
+    let worstBleedSlot: BodyPartSlot | null = null;
+    let worstBleed = 0.02;
+    for (const slot of slots) {
+      const part = pawn.bodyParts[slot];
+      if (part && part.bleeding > worstBleed) {
+        worstBleed = part.bleeding;
+        worstBleedSlot = slot;
+      }
+    }
+    if (worstBleedSlot) {
+      const part = pawn.bodyParts[worstBleedSlot];
+      return {
+        label: `Bleeding: ${BODY_PART_NAMES[worstBleedSlot].full}${part.injuryLabel ? ` (${part.injuryLabel})` : ''}`,
+        severity: 'danger',
+      };
+    }
+  }
+
+  if (pawn.bleeding > 0.05) {
+    return { label: 'Active Bleeding — Needs Tending', severity: 'danger' };
+  }
+
+  if (pawn.downed) {
+    return {
+      label: pawn.faction === 'raider' ? 'Captured Prisoner (Downed)' : 'Downed — Needs Rescue',
+      severity: pawn.faction === 'raider' ? 'warn' : 'danger',
+    };
+  }
+
+  if (pawn.illness && pawn.illness.severity > 0.1) {
+    const immPct = Math.round(pawn.illness.immunity * 100);
+    return {
+      label: `${pawn.illness.name} (${immPct}% Immunity)`,
+      severity: pawn.illness.severity > 0.55 ? 'danger' : 'warn',
+    };
+  }
+
+  if (pawn.faction === 'colony' && pawn.food < 20) {
+    return { label: `Starving (${Math.round(pawn.food)}% Food)`, severity: 'danger' };
+  }
+
+  if (pawn.bodyParts) {
+    const slots = Object.keys(pawn.bodyParts) as BodyPartSlot[];
+    const severeSlot =
+      slots.find((s) => pawn.bodyParts?.[s]?.status === 'critical') ??
+      slots.find((s) => pawn.bodyParts?.[s]?.status === 'wounded');
+    if (severeSlot) {
+      const part = pawn.bodyParts[severeSlot];
+      return {
+        label: `${part.status === 'critical' ? 'Critical' : 'Wounded'}: ${BODY_PART_NAMES[severeSlot].full}`,
+        severity: part.status === 'critical' ? 'danger' : 'warn',
+      };
+    }
+  }
+
+  if (pawn.faction === 'colony' && pawn.rest < 15) {
+    return { label: `Exhausted (${Math.round(pawn.rest)}% Rest)`, severity: 'warn' };
+  }
+
+  if (pawn.faction === 'colony' && pawn.mood < 28) {
+    return { label: `Mental Break Risk (${Math.round(pawn.mood)}% Mood)`, severity: 'warn' };
+  }
+
+  return null;
+}
 
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
+  state,
   pawn,
-  armoryUnlocked,
-  bionicUnlocked,
-  steelCount,
-  silverCount,
-  medicineCount,
+  isLandscape = false,
   onClose,
-  onToggleDraft,
-  onToggleRole,
-  onEquipWeapon,
-  onCraftArmor,
-  onRecruitRaider,
-  onRansomPrisoner,
-  onOpenVisitorProfile,
-  onOpenTrade,
-  onUseMedkit,
-  onInstallBionic,
+  onLocate,
+  onOpenFullProfile,
+  onMutate,
 }) => {
   const isColony = pawn.faction === 'colony';
-  const hpPct = (pawn.hp / pawn.maxHp) * 100;
-  const moodColor = pawn.mood >= 60 ? '#22c55e' : pawn.mood >= 32 ? '#f59e0b' : '#ef4444';
+  const isRaiderPrisoner = pawn.faction === 'raider' && pawn.downed && !pawn.dead;
+  const isVisitorOrTrader = (pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead;
+  const isPaused = state.speed === 0;
+
+  const hasHostiles = useMemo(
+    () =>
+      state.pawns.some(
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+      ),
+    [state.pawns]
+  );
+
+  const isRally = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
+  const expression = resolveExpression(pawn, hasHostiles, isRally);
+  const expressionLabel = EXPRESSION_LABELS[expression];
+  const concern = getMostUrgentConcern(state, pawn);
+
+  const traitDef = useMemo(
+    () => TRAIT_POOL.find((t) => t.name === pawn.trait),
+    [pawn.trait]
+  );
+
+  const hpPct = Math.max(0, Math.min(100, (pawn.hp / Math.max(1, pawn.maxHp)) * 100));
+  const hpColor = hpPct >= 65 ? '#71BD88' : hpPct >= 35 ? '#F1A543' : '#E56358';
+  const moodPct = Math.max(0, Math.min(100, pawn.mood));
+  const moodColor = moodPct >= 60 ? '#71BD88' : moodPct >= 32 ? '#F1A543' : '#E56358';
+
+  const weaponDef = WEAPONS[pawn.weapon] ?? WEAPONS.fists;
+  const needsMedical =
+    isColony &&
+    !pawn.dead &&
+    (pawn.downed || pawn.bleeding > 0 || pawn.hp < pawn.maxHp || Boolean(pawn.illness));
+
+  const medkitCooldownLeft =
+    pawn.medicalRecoveryUntil && pawn.medicalRecoveryUntil > state.gameTime
+      ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
+      : 0;
+  const medkitDisabled =
+    isPaused ||
+    state.resources.medicine < 1 ||
+    (medkitCooldownLeft > 0 && pawn.bleeding <= 0);
+  const medkitTooltip = isPaused
+    ? 'Simulation is paused — unpause to apply Field Medkit'
+    : state.resources.medicine < 1
+      ? 'No Medicine available in stockpile'
+      : medkitCooldownLeft > 0 && pawn.bleeding <= 0
+        ? `Stabilized — next medkit ready in ${medkitCooldownLeft}s`
+        : 'Use 1 Medicine to stop bleeding & restore +18 HP';
+
+  const recruitCost = getPrisonerRecruitCost(state);
+  const canAffordRecruit = state.resources.silver >= recruitCost;
+  const wasFriendlyPrisoner =
+    pawn.factionId === 'starfarer_guild' || pawn.factionId === 'outlander_union';
+  const ransomPayout = wasFriendlyPrisoner ? 25 : 75;
+
+  const isMayor = Boolean(pawn.isMayor || state.mayorId === pawn.id);
+
+  // Active top role tag for compact context
+  const primaryRoleLabel = useMemo(() => {
+    if (!isColony) return null;
+    const roles = Object.keys(ROLE_LABELS) as Array<keyof typeof ROLE_LABELS>;
+    let bestRole: keyof typeof ROLE_LABELS | null = null;
+    let bestPrio = 99;
+    for (const r of roles) {
+      if (!pawn.roles[r]) continue;
+      const p = pawn.priorities?.[r] ?? 2;
+      if (p > 0 && p < bestPrio) {
+        bestPrio = p;
+        bestRole = r;
+      }
+    }
+    return bestRole ? ROLE_LABELS[bestRole].label : null;
+  }, [isColony, pawn.priorities, pawn.roles]);
+
+  const handleTogglePin = () => {
+    if (togglePawnPinned(state, pawn.id)) {
+      onMutate();
+    }
+  };
+
+  const handleToggleDraft = () => {
+    toggleDraft(state, pawn.id);
+    onMutate();
+  };
+
+  const handleRescue = () => {
+    if (commandRescuePawn(state, pawn.id)) {
+      onMutate();
+    }
+  };
+
+  const handleMedkit = () => {
+    if (useFieldMedkit(state, pawn.id)) {
+      onMutate();
+    }
+  };
+
+  const handleRecruit = () => {
+    if (recruitDownedRaider(state, pawn.id)) {
+      onMutate();
+    }
+  };
+
+  const handleRansom = () => {
+    if (ransomPrisoner(state, pawn.id)) {
+      onMutate();
+      onClose();
+    }
+  };
+
+  const handleOpenVisitor = () => {
+    if (openVisitorProfile(state, pawn.id)) {
+      onMutate();
+    }
+  };
 
   return (
-    <div className="w-64 sm:w-72 max-h-[calc(100vh-126px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rim-panel rounded-xl p-2 text-[#f3efe6] pointer-events-auto">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 mb-1">
-        <div className="flex items-center gap-2 min-w-0">
-          <div
-            className="relative w-7 h-7 rounded-md bg-[#11151b] border-2 flex items-center justify-center shrink-0 overflow-hidden shadow-inner"
-            style={{
-              borderColor: isColony ? moodColor : pawn.faction === 'wildlife' ? '#d99b43' : '#ef4444',
-            }}
-          >
-            <span
-              className="absolute bottom-0 w-5 h-3 rounded-t-full border border-black/50"
-              style={{ backgroundColor: pawn.shirtColor }}
-            />
-            <span
-              className="absolute top-1 w-3.5 h-3.5 rounded-full border border-black/60"
-              style={{ backgroundColor: pawn.skinColor }}
-            />
-            <span
-              className="absolute top-0.5 w-3.5 h-1.5 rounded-t-full"
-              style={{ backgroundColor: pawn.hairColor }}
-            />
+    <div
+      className={`${
+        isLandscape ? 'w-[272px] p-2.5' : 'w-full max-w-[420px] p-3'
+      } max-h-[calc(100vh-140px)] overflow-y-auto no-scrollbar rim-panel rounded-2xl text-[#F1EDE2] pointer-events-auto`}
+      role="region"
+      aria-label={`Quick inspector for ${pawn.name}`}
+    >
+      {/* Top Row: Portrait, Identity, Pin & Close */}
+      <div className="flex items-start gap-2.5">
+        <button
+          type="button"
+          onClick={() => isColony && onOpenFullProfile(pawn.id)}
+          className={`shrink-0 rounded-xl overflow-hidden focus:outline-none focus:ring-2 focus:ring-[#E8AD55] ${
+            isColony ? 'cursor-pointer' : 'cursor-default'
+          }`}
+          title={isColony ? 'Open Full Profile' : pawn.name}
+        >
+          <CharacterPortraitSVG
+            pawn={pawn}
+            size={56}
+            hasHostiles={hasHostiles}
+            isRally={isRally}
+            memorial={pawn.dead}
+          />
+        </button>
+
+        <div className="min-w-0 flex-1 pt-0.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <h3 className="rim-display text-base font-bold text-[#F1EDE2] leading-tight truncate">
+              {pawn.name}
+            </h3>
+            {isMayor && (
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/50 text-[#E8AD55] text-[11px] font-bold leading-none"
+                title="Elected Colony Mayor"
+              >
+                <Crown className="w-3 h-3" />
+                Mayor
+              </span>
+            )}
+            {pawn.age !== undefined && (
+              <span className="text-[11px] text-[#AEC0C1] rf-nums font-medium">
+                Age {pawn.age}
+              </span>
+            )}
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1 flex-wrap">
-              <span className="font-bold text-xs truncate text-[#f6f1e7]">{pawn.name}</span>
-              <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-[#2a241b] text-[#e6ba6e] border border-[#e2a84b]/35 font-semibold">
+
+          <div className="text-[11px] text-[#AEC0C1] truncate mt-0.5">
+            {pawn.backstory ||
+              (pawn.faction === 'raider'
+                ? 'Hostile Raider'
+                : pawn.faction === 'trader'
+                  ? 'Caravan Merchant'
+                  : pawn.faction === 'visitor'
+                    ? 'Frontier Traveler'
+                    : pawn.faction === 'pet'
+                      ? 'Colony Companion'
+                      : 'Frontier Settler')}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap mt-1">
+            {pawn.trait && (
+              <span
+                title={pawn.traitDesc}
+                className={`text-[11px] px-1.5 py-0.5 rounded font-semibold leading-none border ${
+                  traitDef?.flaw
+                    ? 'bg-[#F1A543]/15 text-[#F1A543] border-[#F1A543]/40'
+                    : 'bg-[#26363B] text-[#E8AD55] border-[#E8AD55]/35'
+                }`}
+              >
                 {pawn.trait}
               </span>
-              {pawn.drafted && pawn.inCover && (
-                <span
-                  className="text-[9px] px-1 py-0.2 rounded bg-[#182936] border border-[#56a8d8]/60 text-[#bfe4fb] font-bold"
-                  title="In Cover (-55% enemy accuracy)"
-                >
-                  🛡Cover
-                </span>
-              )}
-              {pawn.bleeding > 0 && (
-                <span className="text-[9px] px-1 py-0.2 rounded bg-rose-950 border border-rose-500/70 text-rose-200 font-bold animate-pulse">
-                  🩸Bleed
-                </span>
-              )}
-              {pawn.downed && (
-                <span className="text-[9px] px-1 py-0.2 rounded bg-amber-950 border border-amber-500/70 text-amber-200 font-bold">
-                  ⚠Down
-                </span>
-              )}
-            </div>
-            <div className="text-[10px] text-[#9aa6b8] truncate">{pawn.job.label}</div>
+            )}
+            {primaryRoleLabel && !isLandscape && (
+              <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#26363B] text-[#AEC0C1] border border-white/10 font-medium leading-none">
+                {primaryRoleLabel}
+              </span>
+            )}
+            {pawn.drafted && pawn.inCover && (
+              <span
+                className="text-[11px] px-1.5 py-0.5 rounded bg-[#65B5CE]/20 text-[#65B5CE] border border-[#65B5CE]/45 font-semibold leading-none"
+                title="In Ballistic Cover"
+              >
+                In Cover
+              </span>
+            )}
           </div>
         </div>
-        <button
-          onClick={onClose}
-          className="p-1 rounded-lg hover:bg-white/10 text-[#9aa6b8] hover:text-white"
-          aria-label="Close inspector"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+
+        <div className="flex items-center gap-1 shrink-0 -mr-1 -mt-1">
+          {isColony && !pawn.dead && (
+            <button
+              type="button"
+              onClick={handleTogglePin}
+              aria-label={pawn.pinned ? 'Unpin colonist' : 'Pin colonist'}
+              aria-pressed={Boolean(pawn.pinned)}
+              title={pawn.pinned ? 'Unpin from HUD strip' : 'Pin colonist'}
+              className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition border ${
+                pawn.pinned
+                  ? 'bg-[#E8AD55]/20 border-[#E8AD55]/60 text-[#E8AD55]'
+                  : 'bg-transparent border-transparent text-[#AEC0C1] hover:bg-white/10 hover:text-[#F1EDE2]'
+              }`}
+            >
+              <Pin className={`w-4 h-4 ${pawn.pinned ? 'fill-[#E8AD55]' : ''}`} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close inspector"
+            className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[#AEC0C1] hover:bg-white/10 hover:text-[#F1EDE2] transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Needs Bars */}
-      <div className="grid grid-cols-2 gap-x-2.5 gap-y-1 mb-1.5 text-[10px]">
-        <div>
-          <div className="flex items-center justify-between text-slate-300 mb-0.5">
-            <span className="flex items-center gap-1">
-              <Heart className="w-2.5 h-2.5 text-rose-400" /> HP
+      {/* Live Expression & Current Activity */}
+      <div className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#11191C]/80 border border-white/10 flex items-center justify-between gap-2">
+        <span className="text-[11px] font-semibold text-[#65B5CE] shrink-0">
+          {expressionLabel}
+        </span>
+        <span className="text-[11px] text-[#F1EDE2] truncate font-medium">
+          {pawn.awayOnExpeditionId ? 'On World Expedition' : pawn.job.label}
+        </span>
+      </div>
+
+      {/* Single Most Urgent Concern Pill */}
+      {concern && (
+        <div
+          className={`mt-2 px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 text-[11px] font-semibold ${
+            concern.severity === 'danger'
+              ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
+              : 'bg-[#F1A543]/15 border-[#F1A543]/50 text-[#F1A543]'
+          }`}
+          role="status"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{concern.label}</span>
+        </div>
+      )}
+
+      {/* Compact HP & Mood Bars */}
+      <div className={`mt-2 grid ${isColony ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
+        <div className="bg-[#11191C]/65 rounded-xl px-2 py-1.5 border border-white/5">
+          <div className="flex items-center justify-between text-[11px] mb-1">
+            <span className="flex items-center gap-1 text-[#AEC0C1] font-medium">
+              <Heart className="w-3 h-3 text-[#E56358]" />
+              HP
             </span>
-            <span>
+            <span className="rf-nums font-bold text-[#F1EDE2]">
               {Math.ceil(pawn.hp)}/{pawn.maxHp}
             </span>
           </div>
-          {NEED_BAR(hpPct, hpPct > 45 ? '#22c55e' : '#ef4444')}
+          <div className="w-full h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-200"
+              style={{ width: `${hpPct}%`, backgroundColor: hpColor }}
+            />
+          </div>
         </div>
 
         {isColony && (
-          <>
-            <div>
-              <div className="flex items-center justify-between text-slate-300 mb-0.5">
-                <span className="flex items-center gap-1">
-                  <Sparkles className="w-2.5 h-2.5 text-amber-400" /> Mood
-                </span>
-                <span>{Math.round(pawn.mood)}%</span>
-              </div>
-              {NEED_BAR(pawn.mood, moodColor)}
+          <div className="bg-[#11191C]/65 rounded-xl px-2 py-1.5 border border-white/5">
+            <div className="flex items-center justify-between text-[11px] mb-1">
+              <span className="flex items-center gap-1 text-[#AEC0C1] font-medium">
+                <Sparkles className="w-3 h-3 text-[#E8AD55]" />
+                Mood
+              </span>
+              <span className="rf-nums font-bold text-[#F1EDE2]">{Math.round(moodPct)}%</span>
             </div>
-            <div>
-              <div className="flex items-center justify-between text-slate-300 mb-0.5">
-                <span className="flex items-center gap-1">
-                  <Utensils className="w-2.5 h-2.5 text-emerald-400" /> Food
-                </span>
-                <span>{Math.round(pawn.food)}%</span>
-              </div>
-              {NEED_BAR(pawn.food, pawn.food > 30 ? '#10b981' : '#ef4444')}
+            <div className="w-full h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all duration-200"
+                style={{ width: `${moodPct}%`, backgroundColor: moodColor }}
+              />
             </div>
-            <div>
-              <div className="flex items-center justify-between text-slate-300 mb-0.5">
-                <span className="flex items-center gap-1">
-                  <Moon className="w-2.5 h-2.5 text-sky-400" /> Rest
-                </span>
-                <span>{Math.round(pawn.rest)}%</span>
-              </div>
-              {NEED_BAR(pawn.rest, pawn.rest > 28 ? '#38bdf8' : '#f59e0b')}
-            </div>
-          </>
+          </div>
         )}
       </div>
 
-      {isColony && !pawn.dead && (
-        <>
-          <div className="flex items-center gap-1.5 mb-1.5">
-            <button
-              onClick={() => onToggleDraft(pawn.id)}
-              disabled={pawn.downed}
-              className={`flex-1 flex items-center justify-center gap-1 py-1 px-2 rounded-lg text-[11px] font-bold transition ${
-                pawn.drafted
-                  ? 'bg-sky-500 text-slate-950 shadow-md shadow-sky-500/30'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-              {pawn.drafted ? 'DRAFTED' : 'Draft'}
-            </button>
-
-            <select
-              value={pawn.weapon}
-              onChange={(e) => onEquipWeapon(pawn.id, e.target.value as WeaponType)}
-              className="bg-slate-800 border border-slate-700 text-[10px] text-slate-200 rounded-lg px-1.5 py-1 outline-none"
-              title="Equip Weapon"
-            >
-              {(
-                armoryUnlocked
-                  ? (['charge_rifle', 'rifle', 'smg', 'pistol', 'bow', 'knife', 'club'] as WeaponType[])
-                  : (['rifle', 'smg', 'pistol', 'bow', 'knife', 'club'] as WeaponType[])
-              ).map((w) => (
-                <option key={w} value={w}>
-                  {WEAPONS[w].name}
-                </option>
-              ))}
-            </select>
+      {/* Equipped Weapon Badge (P0-03: NO free weapon dropdown — links to Full Profile -> Gear) */}
+      {(isColony || pawn.faction === 'raider' || isVisitorOrTrader) && (
+        <div className="mt-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#26363B]/75 border border-white/10">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Swords className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+            <span className="text-[11px] font-semibold text-[#F1EDE2] truncate">
+              {weaponDef.name}
+            </span>
+            {pawn.hasArmor && (
+              <span
+                className="inline-flex items-center gap-0.5 text-[11px] text-[#71BD88] shrink-0"
+                title="Composite Vest Equipped (-35% incoming damage)"
+              >
+                <Shield className="w-3 h-3" />
+              </span>
+            )}
           </div>
-
-          {/* 1-Tap Emergency Field Medkit */}
-          {(pawn.hp < pawn.maxHp || pawn.bleeding > 0 || pawn.downed) && (
+          {isColony && !pawn.dead && (
             <button
-              onClick={() => onUseMedkit(pawn.id)}
-              disabled={medicineCount < 1}
-              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-black bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40 transition"
+              type="button"
+              onClick={() => onOpenFullProfile(pawn.id)}
+              className="text-[11px] font-semibold text-[#E8AD55] hover:underline shrink-0 py-0.5"
+              title="Equip owned armory stock or craft weapons in Full Profile → Gear"
             >
-              + Field Medkit (1 Med · Heal +40 HP)
-            </button>
-          )}
-
-          {/* Flak Armor Status / Craft */}
-          {pawn.hasArmor ? (
-            <div className="flex items-center gap-1 text-[10px] text-amber-300 bg-amber-950/50 border border-amber-700/50 rounded px-2 py-0.5 mb-1">
-              <Shield className="w-3 h-3" /> Flak Vest Equipped (-35% dmg)
-            </div>
-          ) : armoryUnlocked ? (
-            <button
-              onClick={() => onCraftArmor(pawn.id)}
-              disabled={steelCount < 15}
-              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-bold bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
-            >
-              Craft Flak Vest (15 Steel)
-            </button>
-          ) : null}
-
-          {pawn.hasBionic ? (
-            <div className="flex items-center gap-1 text-[10px] text-cyan-300 bg-cyan-950/50 border border-cyan-700/50 rounded px-2 py-0.5 mb-1">
-              🦾 Bionic Enhanced (+30% Speed, +25 HP)
-            </div>
-          ) : bionicUnlocked ? (
-            <button
-              onClick={() => onInstallBionic(pawn.id)}
-              disabled={steelCount < 40 || medicineCount < 2}
-              className="w-full mb-1 py-1 px-2 rounded-lg text-[10px] font-bold bg-cyan-500/20 border border-cyan-500/60 text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40"
-            >
-              Install Bionic (40 Steel + 2 Med)
-            </button>
-          ) : null}
-
-          {/* RimWorld Top Skills & Passion Strip */}
-          <div className="flex flex-wrap gap-1 mb-1.5">
-            {(
-              [
-                ['Shoot', pawn.skills.shooting],
-                ['Melee', pawn.skills.melee],
-                ['Build', pawn.skills.construction],
-                ['Mine', pawn.skills.mining],
-                ['Grow', pawn.skills.growing],
-                ['Cook', pawn.skills.cooking],
-                ['Med', pawn.skills.medical],
-                ['Intel', pawn.skills.intellectual],
-              ] as Array<[string, number]>
-            )
-              .sort((a, b) => b[1] - a[1])
-              .slice(0, 4)
-              .map(([label, lv]) => (
-                <span
-                  key={label}
-                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
-                    lv >= 8
-                      ? 'bg-amber-950/60 border-amber-500/60 text-amber-200'
-                      : 'bg-slate-950/70 border-slate-800 text-slate-300'
-                  }`}
-                >
-                  {lv >= 8 ? '🔥' : ''}
-                  {label} {lv}
-                </span>
-              ))}
-          </div>
-
-          {/* Streamlined Role Toggles */}
-          <div className="mb-1.5">
-            <div className="grid grid-cols-4 gap-1">
-              {(Object.keys(ROLE_LABELS) as RoleType[]).map((role) => {
-                const active = pawn.roles[role];
-                const meta = ROLE_LABELS[role];
-                return (
-                  <button
-                    key={role}
-                    onClick={() => onToggleRole(pawn.id, role)}
-                    className={`py-0.5 px-1 rounded text-[9px] font-semibold border transition ${
-                      active
-                        ? 'bg-slate-800 text-white border-slate-500'
-                        : 'bg-slate-950/50 text-slate-500 border-slate-800'
-                    }`}
-                  >
-                    <span
-                      className="inline-block w-1.5 h-1.5 rounded-full mr-0.5"
-                      style={{ backgroundColor: active ? meta.color : '#475569' }}
-                    />
-                    {meta.short}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {pawn.thoughts.length > 0 && (
-            <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-800">
-              {pawn.thoughts.slice(0, 3).map((t) => (
-                <span
-                  key={t.id}
-                  className={`text-[9px] px-1.5 py-0.5 rounded ${
-                    t.moodDelta >= 0
-                      ? 'bg-emerald-950/70 text-emerald-300'
-                      : 'bg-rose-950/70 text-rose-300'
-                  }`}
-                >
-                  {t.label} {t.moodDelta >= 0 ? `+${t.moodDelta}` : t.moodDelta}
-                </span>
-              ))}
-            </div>
-          )}
-        </>
-      )}
-      {pawn.faction === 'raider' && pawn.downed && !pawn.dead && (
-        <div className="grid grid-cols-2 gap-1.5 mt-1">
-          <button
-            onClick={() => onRecruitRaider(pawn.id)}
-            disabled={silverCount < 25}
-            className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black bg-emerald-400 text-slate-950 hover:brightness-110 disabled:opacity-40 transition"
-          >
-            Recruit (25 Ag)
-          </button>
-          {onRansomPrisoner && (
-            <button
-              onClick={() => onRansomPrisoner(pawn.id)}
-              className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black rim-btn-brass transition"
-            >
-              Ransom (+90 Ag)
+              Armory &rarr;
             </button>
           )}
         </div>
       )}
-      {(pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead && (
-        <div className="space-y-1.5 mt-1 pt-1 border-t border-white/10">
-          {pawn.backstory && (
-            <div className="text-[10px] text-[#b4bfd0]">
-              {pawn.backstory} · {WEAPONS[pawn.weapon].name}
+
+      {/* Colony Pawn Actions (>=44px touch targets) */}
+      {isColony && !pawn.dead && (
+        <div className="mt-2.5 space-y-1.5">
+          <div className={`grid ${isLandscape ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5`}>
+            <button
+              type="button"
+              onClick={() => onOpenFullProfile(pawn.id)}
+              className={`${
+                isLandscape ? 'col-span-3' : 'col-span-2'
+              } min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition`}
+            >
+              Full Profile
+            </button>
+            <button
+              type="button"
+              onClick={handleToggleDraft}
+              disabled={pawn.downed || Boolean(pawn.awayOnExpeditionId)}
+              className={`${
+                isLandscape ? 'col-span-2' : 'col-span-1'
+              } min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                pawn.drafted
+                  ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
+                  : 'rim-btn-steel'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5 shrink-0" />
+              <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onLocate(pawn.x, pawn.y)}
+              aria-label={`Locate ${pawn.name}`}
+              className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+            >
+              <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+              {!isLandscape && <span>Locate</span>}
+            </button>
+          </div>
+
+          {needsMedical && (
+            <div className={`grid ${pawn.downed ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
+              {pawn.downed && (
+                <button
+                  type="button"
+                  onClick={handleRescue}
+                  className="min-h-[44px] px-2.5 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <HeartPulse className="w-4 h-4 shrink-0" />
+                  <span>Rescue</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleMedkit}
+                disabled={medkitDisabled}
+                title={medkitTooltip}
+                className="min-h-[44px] px-2.5 rounded-xl bg-[#71BD88]/15 border border-[#71BD88]/50 text-[#F1EDE2] hover:bg-[#71BD88]/25 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold flex flex-col items-center justify-center leading-tight transition"
+              >
+                <span className="flex items-center gap-1">
+                  <HeartPulse className="w-3.5 h-3.5 text-[#71BD88]" />
+                  <span>Medkit (1 Med)</span>
+                </span>
+                {isPaused && (
+                  <span className="text-[11px] font-medium text-[#F1A543]">
+                    Unpause to use
+                  </span>
+                )}
+                {!isPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
+                  <span className="text-[11px] font-medium text-[#AEC0C1] rf-nums">
+                    Ready in {medkitCooldownLeft}s
+                  </span>
+                )}
+              </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Fallen Colony Pawn Action */}
+      {isColony && pawn.dead && (
+        <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => onOpenFullProfile(pawn.id)}
+            className="min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center transition"
+          >
+            Life &amp; Memorial
+          </button>
+          <button
+            type="button"
+            onClick={() => onLocate(pawn.x, pawn.y)}
+            className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
+            Locate
+          </button>
+        </div>
+      )}
+
+      {/* Downed Raider (Prisoner) Actions */}
+      {isRaiderPrisoner && (
+        <div className="mt-2.5 space-y-1.5">
           <div className="grid grid-cols-2 gap-1.5">
-            {pawn.faction === 'trader' && onOpenTrade && (
-              <button
-                onClick={onOpenTrade}
-                className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black rim-btn-brass transition"
-              >
-                💰 Trade Caravan
-              </button>
-            )}
-            {onOpenVisitorProfile && (
-              <button
-                onClick={() => onOpenVisitorProfile(pawn.id)}
-                className={`${
-                  pawn.faction === 'trader' ? '' : 'col-span-2'
-                } min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-bold bg-teal-900/90 border border-teal-400/60 text-teal-100 hover:bg-teal-800 transition`}
-              >
-                Inspect / Invite / Arrest
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleRecruit}
+              disabled={!canAffordRecruit}
+              title={
+                canAffordRecruit
+                  ? `Recruit ${pawn.name} for ${recruitCost} Silver`
+                  : `Need ${recruitCost} Silver (have ${Math.floor(state.resources.silver)})`
+              }
+              className="min-h-[44px] px-2 rounded-xl bg-[#71BD88] text-[#11191C] hover:brightness-105 disabled:opacity-40 text-xs font-bold flex items-center justify-center gap-1 transition rf-nums"
+            >
+              <UserPlus className="w-3.5 h-3.5 shrink-0" />
+              <span>Recruit ({recruitCost} Ag)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRansom}
+              className="min-h-[44px] px-2 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1 transition rf-nums"
+            >
+              <span>Ransom (+{ransomPayout} Ag)</span>
+            </button>
           </div>
+          <button
+            type="button"
+            onClick={() => onLocate(pawn.x, pawn.y)}
+            className="w-full min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
+            <span>Locate Prisoner</span>
+          </button>
+        </div>
+      )}
+
+      {/* Visitor / Trader Actions */}
+      {isVisitorOrTrader && (
+        <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            onClick={handleOpenVisitor}
+            className="col-span-2 min-h-[44px] px-2.5 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 transition"
+          >
+            <UserCheck className="w-4 h-4 shrink-0" />
+            <span>Inspect / Offer Shelter</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onLocate(pawn.x, pawn.y)}
+            className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
+            {!isLandscape && <span>Locate</span>}
+          </button>
+        </div>
+      )}
+
+      {/* Wildlife / Pet / Active Hostile fallback */}
+      {!isColony && !isRaiderPrisoner && !isVisitorOrTrader && (
+        <div className="mt-2.5">
+          <button
+            type="button"
+            onClick={() => onLocate(pawn.x, pawn.y)}
+            className="w-full min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
+            <span>Locate on Map</span>
+          </button>
         </div>
       )}
     </div>
   );
 };
+
+export default ColonistInspector;

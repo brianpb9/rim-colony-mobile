@@ -1,4 +1,13 @@
-import { ResourceType, RoleType, ScenarioType, StructureType, TechId, WeaponType } from './types';
+import {
+  EdictId,
+  PrefabId,
+  ResourceType,
+  RoleType,
+  ScenarioType,
+  StructureType,
+  TechId,
+  WeaponType,
+} from './types';
 
 export const MAP_WIDTH = 54;
 export const MAP_HEIGHT = 36;
@@ -6,6 +15,7 @@ export const TILE_SIZE = 40;
 
 // 1 game day = 120 real seconds at 1x speed (38s at 3x)
 export const SECONDS_PER_DAY = 120;
+export const DAYS_PER_SEASON = 3; // 4 seasons * 3 days = 12-day Frontier Year!
 
 export interface StructureDef {
   id: StructureType;
@@ -19,6 +29,7 @@ export interface StructureDef {
   moveCost: number;
   cover: number;
   lightRadius: number;
+  powerUse?: number;
   description: string;
   color: string;
   requiresTech?: TechId;
@@ -37,7 +48,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.72,
     lightRadius: 0,
-    description: 'Blocks enemies and encloses warm rooms.',
+    description: 'Blocks enemies and encloses warm rooms. Drag 3x3+ for hollow walls.',
     color: '#8b5a2b',
   },
   stone_wall: {
@@ -52,7 +63,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.82,
     lightRadius: 0,
-    description: 'Fortified wall with high HP.',
+    description: 'Fireproof fortified wall with high HP.',
     color: '#7c8594',
   },
   door: {
@@ -67,7 +78,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 1.25,
     cover: 0.3,
     lightRadius: 0,
-    description: 'Colonists pass freely; raiders must break it.',
+    description: 'Tap any wall to swap directly into a door. Colonists pass freely.',
     color: '#b07b42',
   },
   bed: {
@@ -82,7 +93,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 1.25,
     cover: 0.15,
     lightRadius: 0,
-    description: 'Fast rest & +5 Mood bonus.',
+    description: 'Fast rest & +5 Mood. Put in an enclosed room for Bedroom bonus.',
     color: '#3b82f6',
   },
   med_bed: {
@@ -97,9 +108,24 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 1.25,
     cover: 0.15,
     lightRadius: 0,
-    description: 'Heals injured colonists 2x faster. Requires Field Medicine.',
+    description: 'Heals injuries & boosts illness immunity 2x faster. Requires Field Medicine.',
     color: '#e2e8f0',
     requiresTech: 'medicine_craft',
+  },
+  prison_bed: {
+    id: 'prison_bed',
+    name: 'Prison Cot',
+    shortName: 'Prison',
+    category: 'furniture',
+    cost: { wood: 14 },
+    maxHp: 85,
+    work: 2.2,
+    walkable: true,
+    moveCost: 1.25,
+    cover: 0.1,
+    lightRadius: 0,
+    description: 'Designates a Prison Cell for captured raiders & lowers recruit cost.',
+    color: '#f59e0b',
   },
   table: {
     id: 'table',
@@ -113,7 +139,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.25,
     lightRadius: 0,
-    description: 'Prevents "Ate without table -3" & gives +4 Mood!',
+    description: 'Prevents "Ate without table -3" & hosts social colony meals (+4 Mood).',
     color: '#a16207',
   },
   shelf: {
@@ -128,7 +154,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 1.2,
     cover: 0.2,
     lightRadius: 0,
-    description: 'RimWorld 1.4 tidy storage! Gives +3 Colony Beauty mood.',
+    description: 'Tidy storage that boosts room impressiveness & +3 Colony Beauty.',
     color: '#92400e',
   },
   horseshoe_pin: {
@@ -143,8 +169,74 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 1.05,
     cover: 0,
     lightRadius: 0,
-    description: 'RimWorld recreation! Gives idle colonists +6 Mood.',
+    description: 'Recreation activity! Restores Joy & gives +6 Mood.',
     color: '#eab308',
+  },
+  grave: {
+    id: 'grave',
+    name: 'Stone Grave',
+    shortName: 'Grave',
+    category: 'furniture',
+    cost: { stone: 8 },
+    maxHp: 140,
+    work: 2.6,
+    walkable: true,
+    moveCost: 1.2,
+    cover: 0.15,
+    lightRadius: 0,
+    description: 'Bury fallen colonists with honor & epitaphs so friends can visit.',
+    color: '#94a3b8',
+  },
+  lamp: {
+    id: 'lamp',
+    name: 'Standing Lamp',
+    shortName: 'Lamp',
+    category: 'furniture',
+    cost: { steel: 8 },
+    maxHp: 60,
+    work: 1.4,
+    walkable: true,
+    moveCost: 1.05,
+    cover: 0,
+    lightRadius: 7.5,
+    powerUse: 40,
+    description: 'Bright electric indoor/outdoor lamp (40W). Requires Electricity.',
+    color: '#fde047',
+    requiresTech: 'electricity',
+  },
+  heater: {
+    id: 'heater',
+    name: 'Electric Heater',
+    shortName: 'Heater',
+    category: 'furniture',
+    cost: { steel: 16 },
+    maxHp: 85,
+    work: 2.4,
+    walkable: true,
+    moveCost: 1.15,
+    cover: 0.1,
+    lightRadius: 2.2,
+    powerUse: 90,
+    description: 'Warms enclosed rooms through Winter & Cold Snaps (90W). Requires Electricity.',
+    color: '#fb7185',
+    requiresTech: 'electricity',
+  },
+  cooler: {
+    id: 'cooler',
+    name: 'Freezer Cooler',
+    shortName: 'Cooler',
+    category: 'furniture',
+    cost: { steel: 18 },
+    maxHp: 85,
+    work: 2.6,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.3,
+    lightRadius: 0,
+    powerUse: 110,
+    description: 'Cools rooms in Heatwaves & stops food spoilage (110W). Requires Electricity.',
+    color: '#38bdf8',
+    requiresTech: 'electricity',
   },
   solar_panel: {
     id: 'solar_panel',
@@ -158,7 +250,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.3,
     lightRadius: 0,
-    description: 'Generates +600W Power (+35% boost). Requires Solar & Batteries tech.',
+    description: 'Generates +420W during daytime (06:00–19:00). Pair with Batteries!',
     color: '#0284c7',
     requiresTech: 'electricity',
   },
@@ -174,7 +266,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.25,
     lightRadius: 0,
-    description: 'Stores +350W stable 24/7 power. Requires Solar & Batteries tech.',
+    description: 'Stores 600 Wh from Solar Panels to power turrets & stoves overnight.',
     color: '#10b981',
     requiresTech: 'electricity',
   },
@@ -204,8 +296,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     walkable: true,
     moveCost: 1.4,
     cover: 0,
-    lightRadius: 5.5,
-    description: 'Cooks Simple Meals & lights up the night.',
+    lightRadius: 6.2,
+    description: 'Cooks Simple Meals, warms colonists & anchors evening hearth gatherings.',
     color: '#f97316',
   },
   stove: {
@@ -219,8 +311,9 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     walkable: false,
     moveCost: 999,
     cover: 0.35,
-    lightRadius: 2.5,
-    description: 'Cooks Meals 2x faster (+4 Mood). Requires Electricity.',
+    lightRadius: 2.8,
+    powerUse: 140,
+    description: 'Cooks Fine Meals 2x faster when powered (140W). Requires Electricity.',
     color: '#64748b',
     requiresTech: 'electricity',
   },
@@ -235,8 +328,9 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     walkable: false,
     moveCost: 999,
     cover: 0.25,
-    lightRadius: 2,
-    description: 'Build early to unlock Electricity, Solar, Turrets & Ship!',
+    lightRadius: 2.4,
+    powerUse: 80,
+    description: 'Unlocks Electricity, Armory, Medicine, Turrets & Starship (+35% faster when powered).',
     color: '#a855f7',
   },
   torch: {
@@ -250,8 +344,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     walkable: true,
     moveCost: 1.05,
     cover: 0,
-    lightRadius: 6.5,
-    description: 'Illuminates dark areas and boosts mood.',
+    lightRadius: 6.8,
+    description: 'Warm firelight that cuts through night darkness and warms nearby tiles.',
     color: '#fbbf24',
   },
   sandbag: {
@@ -281,7 +375,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 999,
     cover: 0.35,
     lightRadius: 2.5,
-    description: 'Automated defense gun. Requires Gun Turrets tech.',
+    powerUse: 150,
+    description: 'Automated defense gun (requires 150W power; offline during blackouts/flares).',
     color: '#38bdf8',
     requiresTech: 'precision_turrets',
   },
@@ -312,8 +407,9 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     walkable: false,
     moveCost: 999,
     cover: 0.5,
-    lightRadius: 7.0,
-    description: 'Endgame! Build & defend during launch to win.',
+    lightRadius: 7.5,
+    powerUse: 200,
+    description: 'Endgame! Requires 200W stable grid power during launch waves to lift off from Drift-7.',
     color: '#22d3ee',
     requiresTech: 'starship',
   },
@@ -329,7 +425,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 0.82,
     cover: 0,
     lightRadius: 0,
-    description: '+18% walk speed & clean interior.',
+    description: '+18% walk speed & boosts room impressiveness.',
     color: '#9a6b3e',
   },
   stone_floor: {
@@ -344,7 +440,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     moveCost: 0.8,
     cover: 0,
     lightRadius: 0,
-    description: '+20% walk speed & durable floor.',
+    description: '+20% walk speed, fireproof & durable room floor.',
     color: '#8892a0',
   },
 };
@@ -352,7 +448,9 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
 export interface TechDef {
   id: TechId;
   name: string;
-  cost: number; // research points
+  cost: number;
+  requires?: TechId[];
+  discoveryHint?: string;
   description: string;
   effectSummary: string;
   color: string;
@@ -362,49 +460,58 @@ export const TECH_TREE: TechDef[] = [
   {
     id: 'electricity',
     name: 'Solar & Batteries',
-    cost: 35,
-    description: 'Harness electrical power for modern colony machines.',
-    effectSummary: 'Unlocks Solar Panel, Battery & Electric Stove!',
+    cost: 120,
+    discoveryHint: 'Build a Research Desk and mine steel ore (+20% discovery boost).',
+    description: 'Harness solar grids and battery banks for modern frontier machines.',
+    effectSummary: 'Unlocks Solar Panel, Battery, Electric Stove, Lamp, Heater & Freezer!',
     color: '#eab308',
   },
   {
     id: 'stonecutting',
     name: 'Advanced Mining',
-    cost: 40,
-    description: 'Improved drills and stone masonry techniques.',
+    cost: 130,
+    discoveryHint: 'Mine 3+ stone or ore veins (+20% discovery boost).',
+    description: 'Improved core drills and reinforced stone masonry techniques.',
     effectSummary: '+50% Steel & Stone yield when mining.',
     color: '#94a3b8',
   },
   {
     id: 'armory',
-    name: 'Flak Armory',
-    cost: 55,
-    description: 'Craft protective Flak Vests & advanced guns.',
-    effectSummary: 'Colonists can craft Flak Armor (-35% dmg) & SMGs.',
+    name: 'Composite Armory',
+    cost: 190,
+    requires: ['electricity'],
+    discoveryHint: 'Repel a frontier raid or salvage enemy gear (+20% discovery boost).',
+    description: 'Forge Composite Vests and precision frontier firearms.',
+    effectSummary: 'Unlocks Composite Vest (-35% dmg), Heavy SMG & Arc-Rail Carbine crafting.',
     color: '#f59e0b',
   },
   {
     id: 'medicine_craft',
     name: 'Field Medicine',
-    cost: 55,
-    description: 'Hospital beds, triage, and herbal poultices.',
-    effectSummary: 'Unlocks Med Bed, +50% heal speed & +4 Medicine.',
+    cost: 165,
+    discoveryHint: 'Treat an injured colonist in camp (+20% discovery boost).',
+    description: 'Surgical med beds, limb triage, and antiseptic compounds.',
+    effectSummary: 'Unlocks Med Bed, +50% heal/immunity speed & +4 Medicine.',
     color: '#ef4444',
   },
   {
     id: 'precision_turrets',
     name: 'Gun Turrets & Mortars',
-    cost: 70,
-    description: 'Automated optical turrets and long-range artillery.',
+    cost: 260,
+    requires: ['electricity', 'armory'],
+    discoveryHint: 'Defeat 2 raids or scout an Outpost (+15% discovery boost).',
+    description: 'Automated optical turrets (150W) and long-range mortar batteries.',
     effectSummary: 'Unlocks Auto-Turret & Mortar Artillery!',
     color: '#38bdf8',
   },
   {
     id: 'starship',
-    name: 'Starship Escape',
-    cost: 100,
-    description: 'Design an orbital Escape Ship Reactor.',
-    effectSummary: 'Unlocks Ship Reactor to win the game!',
+    name: 'Orbital Launch Drive',
+    cost: 420,
+    requires: ['electricity', 'precision_turrets'],
+    discoveryHint: 'Investigate a Drift-7 Signal or Bunker node (+15% discovery boost).',
+    description: 'Design an orbital escape reactor requiring 200W sustained launch power.',
+    effectSummary: 'Unlocks Ship Reactor to launch & win (or migrate via Echo Network)!',
     color: '#22d3ee',
   },
 ];
@@ -419,6 +526,8 @@ export interface WeaponDef {
   projectileSpeed: number;
   color: string;
   melee: boolean;
+  craftCost?: Partial<Record<ResourceType, number>>;
+  requiresTech?: TechId;
 }
 
 export const WEAPONS: Record<WeaponType, WeaponDef> = {
@@ -443,6 +552,7 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 0,
     color: '#b45309',
     melee: true,
+    craftCost: { wood: 14 },
   },
   knife: {
     id: 'knife',
@@ -454,6 +564,7 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 0,
     color: '#cbd5e1',
     melee: true,
+    craftCost: { steel: 12 },
   },
   bow: {
     id: 'bow',
@@ -465,6 +576,7 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 18,
     color: '#fde68a',
     melee: false,
+    craftCost: { wood: 22 },
   },
   pistol: {
     id: 'pistol',
@@ -476,6 +588,7 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 24,
     color: '#fef08a',
     melee: false,
+    craftCost: { steel: 22 },
   },
   rifle: {
     id: 'rifle',
@@ -487,6 +600,7 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 30,
     color: '#fbbf24',
     melee: false,
+    craftCost: { steel: 32, wood: 12 },
   },
   smg: {
     id: 'smg',
@@ -498,10 +612,12 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 25,
     color: '#38bdf8',
     melee: false,
+    craftCost: { steel: 36 },
+    requiresTech: 'armory',
   },
   charge_rifle: {
     id: 'charge_rifle',
-    name: 'Charge Rifle',
+    name: 'Arc-Rail Carbine',
     range: 12.5,
     damage: 29,
     cooldown: 0.85,
@@ -509,6 +625,8 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     projectileSpeed: 34,
     color: '#22d3ee',
     melee: false,
+    craftCost: { steel: 55 },
+    requiresTech: 'armory',
   },
 };
 
@@ -535,6 +653,35 @@ export const COLONIST_FIRST_NAMES = [
   'Dax',
   'Raya',
   'Bram',
+  'Elena',
+  'Caleb',
+  'Zara',
+  'Rowan',
+  'Freya',
+  'Silas',
+  'Iris',
+  'Kael',
+  'Nora',
+  'Theo',
+  'Yuki',
+  'Milo',
+];
+
+export const COLONIST_BACKSTORIES = [
+  'Orbital Botanist',
+  'Ex-Frontier Medic',
+  'Scrapyard Mechanic',
+  'Caravan Scout',
+  'Colony Chef',
+  'Deep-Shaft Miner',
+  'Disgraced Officer',
+  'Wandering Bard',
+  'Starship Engineer',
+  'Coreworld Archivist',
+  'Outpost Architect',
+  'Ranch Hand',
+  'Smuggler Navigator',
+  'Field Surgeon',
 ];
 
 export const RAIDER_NAMES = [
@@ -548,15 +695,43 @@ export const RAIDER_NAMES = [
   'Bane',
   'Jagged',
   'Cinder',
+  'Hex',
+  'Gorge',
 ];
 
-export const TRAIT_POOL = [
+export interface TraitDef {
+  name: string;
+  desc: string;
+  flaw?: boolean;
+}
+
+export const TRAIT_POOL: TraitDef[] = [
   { name: 'Optimist', desc: '+10 permanent Mood' },
+  { name: 'Pessimist', desc: '-8 Mood, sharp survival instincts', flaw: true },
+  { name: 'Kind', desc: 'Never insults; cheers up nearby friends (+Social)' },
+  { name: 'Abrasive', desc: 'Harsh tongue — sparks rivalries & social fights', flaw: true },
   { name: 'Fast Walker', desc: '+22% move speed' },
   { name: 'Industrious', desc: '+30% work speed' },
+  { name: 'Lazy', desc: '-20% work speed, loves lounging', flaw: true },
   { name: 'Trigger-Happy', desc: '+25% faster firing' },
-  { name: 'Tough', desc: '+30 Max HP' },
+  { name: 'Tough', desc: '+30 Max HP & -20% pain' },
+  { name: 'Wimp', desc: 'Flees combat early when hurt', flaw: true },
+  { name: 'Brave', desc: 'Rescues downed allies even under fire' },
   { name: 'Iron Stomach', desc: 'Gets hungry 25% slower' },
+  { name: 'Gourmand', desc: 'Hungers faster; binge-eats when stressed', flaw: true },
+  { name: 'Night Owl', desc: '+8 Mood at night; prefers night shifts' },
+  { name: 'Socialite', desc: 'Builds friendships & romance 2x faster' },
+  { name: 'Loner', desc: 'Prefers solitude; social need decays 50% slower' },
+  { name: 'Bloodlust', desc: 'Gains Mood boost from winning battles', flaw: true },
+  { name: 'Pyromaniac', desc: 'Fascinated by fire; risky during mental breaks', flaw: true },
+];
+
+export const SECRET_TRAITS = [
+  { id: 'ex_pirate', label: 'Former Bloodclaw Pirate Scout' },
+  { id: 'noble_heir', label: 'Runaway Coreworld Heir' },
+  { id: 'fire_obsessed', label: 'Secret Firestarter' },
+  { id: 'field_hero', label: 'Decorated Veteran (Hidden Grit)' },
+  { id: 'smuggler_contact', label: 'Knows Black-Market Frequencies' },
 ];
 
 export const SKIN_TONES = ['#f5cfa0', '#e8b686', '#d69969', '#b8784c', '#8d5533'];
@@ -571,15 +746,20 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'spike_trap',
   'bed',
   'med_bed',
+  'prison_bed',
   'table',
   'shelf',
   'horseshoe_pin',
   'campfire',
   'stove',
+  'torch',
+  'lamp',
+  'heater',
+  'cooler',
+  'grave',
   'solar_panel',
   'battery',
   'research_bench',
-  'torch',
   'turret',
   'mortar',
   'ship_reactor',
@@ -587,20 +767,274 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'stone_floor',
 ];
 
+export interface PrefabDef {
+  id: PrefabId;
+  name: string;
+  shortName: string;
+  desc: string;
+  width: number;
+  height: number;
+  cells: Array<{ dx: number; dy: number; structure: StructureType }>;
+}
+
+export const ROOM_PREFABS: PrefabDef[] = [
+  {
+    id: 'cabin_4x4',
+    name: '4x4 Wood Cabin',
+    shortName: '4x4 Cabin',
+    desc: 'Enclosed room with door, floor, bed & torch.',
+    width: 4,
+    height: 4,
+    cells: [
+      { dx: 0, dy: 0, structure: 'wood_wall' },
+      { dx: 1, dy: 0, structure: 'wood_wall' },
+      { dx: 2, dy: 0, structure: 'wood_wall' },
+      { dx: 3, dy: 0, structure: 'wood_wall' },
+      { dx: 0, dy: 1, structure: 'wood_wall' },
+      { dx: 3, dy: 1, structure: 'wood_wall' },
+      { dx: 0, dy: 2, structure: 'wood_wall' },
+      { dx: 3, dy: 2, structure: 'wood_wall' },
+      { dx: 0, dy: 3, structure: 'wood_wall' },
+      { dx: 1, dy: 3, structure: 'door' },
+      { dx: 2, dy: 3, structure: 'wood_wall' },
+      { dx: 3, dy: 3, structure: 'wood_wall' },
+      { dx: 1, dy: 1, structure: 'bed' },
+      { dx: 2, dy: 1, structure: 'torch' },
+    ],
+  },
+  {
+    id: 'dorm_3bed',
+    name: '5x4 Crew Dorm',
+    shortName: '3-Bed Dorm',
+    desc: 'Warm starter barracks with 3 beds, door & torch.',
+    width: 5,
+    height: 4,
+    cells: [
+      { dx: 0, dy: 0, structure: 'wood_wall' },
+      { dx: 1, dy: 0, structure: 'wood_wall' },
+      { dx: 2, dy: 0, structure: 'wood_wall' },
+      { dx: 3, dy: 0, structure: 'wood_wall' },
+      { dx: 4, dy: 0, structure: 'wood_wall' },
+      { dx: 0, dy: 1, structure: 'wood_wall' },
+      { dx: 4, dy: 1, structure: 'wood_wall' },
+      { dx: 0, dy: 2, structure: 'wood_wall' },
+      { dx: 4, dy: 2, structure: 'wood_wall' },
+      { dx: 0, dy: 3, structure: 'wood_wall' },
+      { dx: 1, dy: 3, structure: 'wood_wall' },
+      { dx: 2, dy: 3, structure: 'door' },
+      { dx: 3, dy: 3, structure: 'wood_wall' },
+      { dx: 4, dy: 3, structure: 'wood_wall' },
+      { dx: 1, dy: 1, structure: 'bed' },
+      { dx: 2, dy: 1, structure: 'bed' },
+      { dx: 3, dy: 1, structure: 'bed' },
+      { dx: 1, dy: 2, structure: 'torch' },
+    ],
+  },
+  {
+    id: 'dining_hearth',
+    name: 'Dining Hearth',
+    shortName: 'Hearth Hub',
+    desc: 'Campfire, Dining Table, Shelf & Horseshoe Pin.',
+    width: 4,
+    height: 3,
+    cells: [
+      { dx: 1, dy: 1, structure: 'campfire' },
+      { dx: 2, dy: 1, structure: 'table' },
+      { dx: 0, dy: 0, structure: 'shelf' },
+      { dx: 3, dy: 2, structure: 'horseshoe_pin' },
+    ],
+  },
+  {
+    id: 'pillbox_def',
+    name: 'Defense Pillbox',
+    shortName: 'Pillbox',
+    desc: 'Sandbag firing line backed by 2 Spike Traps.',
+    width: 5,
+    height: 2,
+    cells: [
+      { dx: 0, dy: 0, structure: 'wood_wall' },
+      { dx: 1, dy: 0, structure: 'sandbag' },
+      { dx: 2, dy: 0, structure: 'sandbag' },
+      { dx: 3, dy: 0, structure: 'sandbag' },
+      { dx: 4, dy: 0, structure: 'wood_wall' },
+      { dx: 1, dy: 1, structure: 'spike_trap' },
+      { dx: 3, dy: 1, structure: 'spike_trap' },
+    ],
+  },
+];
+
+export interface EdictDef {
+  id: EdictId;
+  name: string;
+  effect: string;
+  tradeoff: string;
+}
+
+export const COLONY_EDICTS: EdictDef[] = [
+  {
+    id: 'balanced',
+    name: 'Balanced Charter',
+    effect: 'Standard work pace, fair rations, steady morale.',
+    tradeoff: 'No penalties.',
+  },
+  {
+    id: 'generous_rations',
+    name: 'Generous Rations',
+    effect: '+7 Mood across the colony & faster friendships.',
+    tradeoff: 'Food drains 20% faster.',
+  },
+  {
+    id: 'overtime',
+    name: 'Emergency Overtime',
+    effect: '+25% build, mining & research speed.',
+    tradeoff: '-6 Mood & rest drains 18% faster.',
+  },
+  {
+    id: 'open_hospitality',
+    name: 'Open Frontier',
+    effect: '+50% Trade Caravan & friendly Visitor frequency + Faction Goodwill.',
+    tradeoff: 'Higher chance of disguised wanderers.',
+  },
+  {
+    id: 'martial_law',
+    name: 'Frontier Militia',
+    effect: '+18% ranged/melee combat effectiveness & faster recovery.',
+    tradeoff: '-5 Mood from strict curfews.',
+  },
+];
+
 export interface TradeOffer {
   id: string;
   label: string;
+  side: 'sell' | 'buy';
+  resource: Exclude<ResourceType, 'silver'>;
+  quantity: number;
   give: { type: ResourceType; amount: number };
   receive: { type: ResourceType; amount: number };
 }
 
+/**
+ * Canonical fair-value silver unit prices.
+ * Buy price >= 1.35x base; Sell price <= 0.72x base -> zero same-trader arbitrage guaranteed!
+ */
+export const BASE_UNIT_PRICES: Record<Exclude<ResourceType, 'silver'>, number> = {
+  wood: 1.15,
+  stone: 1.75,
+  steel: 2.0,
+  raw_food: 3.0,
+  meal: 11.0,
+  medicine: 17.5,
+};
+
 export const TRADE_OFFERS: TradeOffer[] = [
-  { id: 'sell_wood', label: 'Sell 40 Wood', give: { type: 'wood', amount: 40 }, receive: { type: 'silver', amount: 45 } },
-  { id: 'sell_stone', label: 'Sell 30 Stone', give: { type: 'stone', amount: 30 }, receive: { type: 'silver', amount: 50 } },
-  { id: 'sell_meals', label: 'Sell 5 Meals', give: { type: 'meal', amount: 5 }, receive: { type: 'silver', amount: 60 } },
-  { id: 'buy_steel', label: 'Buy 35 Steel', give: { type: 'silver', amount: 65 }, receive: { type: 'steel', amount: 35 } },
-  { id: 'buy_meds', label: 'Buy 4 Medicine', give: { type: 'silver', amount: 70 }, receive: { type: 'medicine', amount: 4 } },
-  { id: 'buy_meals', label: 'Buy 6 Meals', give: { type: 'silver', amount: 55 }, receive: { type: 'meal', amount: 6 } },
+  {
+    id: 'sell_wood',
+    label: 'Sell 40 Wood',
+    side: 'sell',
+    resource: 'wood',
+    quantity: 40,
+    give: { type: 'wood', amount: 40 },
+    receive: { type: 'silver', amount: 32 }, // 0.80 Ag/wood
+  },
+  {
+    id: 'sell_stone',
+    label: 'Sell 30 Stone',
+    side: 'sell',
+    resource: 'stone',
+    quantity: 30,
+    give: { type: 'stone', amount: 30 },
+    receive: { type: 'silver', amount: 36 }, // 1.20 Ag/stone
+  },
+  {
+    id: 'sell_meals',
+    label: 'Sell 5 Meals',
+    side: 'sell',
+    resource: 'meal',
+    quantity: 5,
+    give: { type: 'meal', amount: 5 },
+    receive: { type: 'silver', amount: 40 }, // 8.00 Ag/meal
+  },
+  {
+    id: 'buy_steel',
+    label: 'Buy 35 Steel',
+    side: 'buy',
+    resource: 'steel',
+    quantity: 35,
+    give: { type: 'silver', amount: 88 }, // 2.51 Ag/steel
+    receive: { type: 'steel', amount: 35 },
+  },
+  {
+    id: 'buy_meds',
+    label: 'Buy 4 Medicine',
+    side: 'buy',
+    resource: 'medicine',
+    quantity: 4,
+    give: { type: 'silver', amount: 96 }, // 24.00 Ag/med
+    receive: { type: 'medicine', amount: 4 },
+  },
+  {
+    id: 'buy_meals',
+    label: 'Buy 6 Meals',
+    side: 'buy',
+    resource: 'meal',
+    quantity: 6,
+    give: { type: 'silver', amount: 90 }, // 15.00 Ag/meal (vs 8.00 sell -> zero arbitrage!)
+    receive: { type: 'meal', amount: 6 },
+  },
+];
+
+export const DEFAULT_TRADER_STOCK: Partial<Record<ResourceType, number>> = {
+  steel: 140,
+  medicine: 12,
+  meal: 24,
+  wood: 160,
+  stone: 90,
+};
+
+export const DEFAULT_TRADER_SILVER = 420;
+
+export interface DirectorDef {
+  id: 'vera' | 'kestrel' | 'zero_signal';
+  difficulty: 'chill' | 'classic' | 'merciless';
+  name: string;
+  tagline: string;
+  summary: string;
+  eventCadenceMult: number;
+  threatScaleMult: number;
+  color: string;
+}
+
+export const DIRECTORS: DirectorDef[] = [
+  {
+    id: 'vera',
+    difficulty: 'chill',
+    name: 'Arbiter Vera',
+    tagline: 'Measured Growth',
+    summary: 'Longer breathing room between raids, stronger recovery aid, steady colony pacing.',
+    eventCadenceMult: 1.35,
+    threatScaleMult: 0.72,
+    color: '#71BD88',
+  },
+  {
+    id: 'kestrel',
+    difficulty: 'classic',
+    name: 'Director Kestrel',
+    tagline: 'Rising Frontier',
+    summary: 'Classic escalating pressure: calm build phases alternating with tactical crises.',
+    eventCadenceMult: 1.0,
+    threatScaleMult: 1.0,
+    color: '#E8AD55',
+  },
+  {
+    id: 'zero_signal',
+    difficulty: 'merciless',
+    name: 'Zero-Signal',
+    tagline: 'Unpredictable Drift',
+    summary: 'Erratic overlapping storms, surprise double raids, and sudden windfalls.',
+    eventCadenceMult: 0.78,
+    threatScaleMult: 1.28,
+    color: '#E56358',
+  },
 ];
 
 export interface ScenarioDef {
@@ -618,30 +1052,30 @@ export interface ScenarioDef {
 export const SCENARIOS: ScenarioDef[] = [
   {
     id: 'crashlanded',
-    name: 'Crashlanded',
+    name: 'Drop-Pod Survivors',
     tag: 'Classic',
     pawnsCount: 3,
-    summary: '3 survivors + Rex · Rifle, Pistol, Knife · Balanced drop pods.',
+    summary: '3 survivors + Rex · Bolt Rifle, Autopistol, Knife · Balanced starter drop.',
     weapons: ['rifle', 'pistol', 'knife'],
     hasPet: true,
     startResources: { wood: 130, steel: 80, stone: 45, raw_food: 10, meal: 13, medicine: 8, silver: 120 },
   },
   {
     id: 'lost_tribe',
-    name: 'Lost Tribe',
-    tag: '5 Pawns',
+    name: 'Wayfarer Clan',
+    tag: '5 Settlers',
     pawnsCount: 5,
-    summary: '5 tribal settlers + Rex · Bows & Clubs · High Wood/Food, 0 Steel.',
+    summary: '5 frontier settlers + Rex · Bows & Clubs · Abundant timber & rations, 0 Steel.',
     weapons: ['bow', 'bow', 'bow', 'club', 'knife'],
     hasPet: true,
     startResources: { wood: 185, steel: 0, stone: 60, raw_food: 24, meal: 16, medicine: 6, silver: 40 },
   },
   {
     id: 'rich_explorer',
-    name: 'Rich Explorer',
+    name: 'Charter Envoy',
     tag: 'Elite Solo',
     pawnsCount: 1,
-    summary: '1 elite explorer · Charge Rifle + Flak Vest + 450 Silver & 150 Steel.',
+    summary: '1 elite pioneer · Arc-Rail Carbine + Composite Vest + 450 Silver & 150 Steel.',
     weapons: ['charge_rifle'],
     hasPet: false,
     startArmor: true,
@@ -649,12 +1083,77 @@ export const SCENARIOS: ScenarioDef[] = [
   },
   {
     id: 'naked_brutality',
-    name: 'Naked Brutality',
+    name: 'Zero-Manifest',
     tag: 'Hardcore',
     pawnsCount: 1,
-    summary: '1 lone survivor · No weapons, no gear, 0 supplies · Pure RimWorld.',
+    summary: '1 lone survivor · Bare fists, zero cargo, zero drop crates · Pure grit.',
     weapons: ['fists'],
     hasPet: false,
     startResources: { wood: 0, steel: 0, stone: 0, raw_food: 0, meal: 0, medicine: 0, silver: 0 },
+  },
+];
+
+export interface HeroCrewPreset {
+  name: string;
+  age: number;
+  backstory: string;
+  trait: string;
+  traitDesc: string;
+  skinColor: string;
+  hairColor: string;
+  shirtColor: string;
+  hatColor?: string;
+}
+
+export const HERO_CREW_PRESETS: HeroCrewPreset[] = [
+  {
+    name: 'Lina',
+    age: 28,
+    backstory: 'Outpost Architect',
+    trait: 'Industrious',
+    traitDesc: '+30% work speed',
+    skinColor: '#e8b686',
+    hairColor: '#451a03',
+    shirtColor: '#2563eb',
+  },
+  {
+    name: 'Bram',
+    age: 34,
+    backstory: 'Scrapyard Mechanic',
+    trait: 'Tough',
+    traitDesc: '+30 Max HP & -20% pain',
+    skinColor: '#d69969',
+    hairColor: '#92400e',
+    shirtColor: '#16a34a',
+  },
+  {
+    name: 'Dax',
+    age: 31,
+    backstory: 'Caravan Scout',
+    trait: 'Brave',
+    traitDesc: 'Rescues downed allies even under fire',
+    skinColor: '#b8784c',
+    hairColor: '#1e293b',
+    shirtColor: '#ca8a04',
+  },
+  {
+    name: 'Raya',
+    age: 36,
+    backstory: 'Field Surgeon',
+    trait: 'Fast Walker',
+    traitDesc: '+22% move speed',
+    skinColor: '#f5cfa0',
+    hairColor: '#991b1b',
+    shirtColor: '#0891b2',
+  },
+  {
+    name: 'Tarek',
+    age: 26,
+    backstory: 'Orbital Botanist',
+    trait: 'Optimist',
+    traitDesc: '+10 permanent Mood',
+    skinColor: '#8d5533',
+    hairColor: '#1e293b',
+    shirtColor: '#9333ea',
   },
 ];

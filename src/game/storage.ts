@@ -1,46 +1,1470 @@
-import { GameState } from './types';
+import { TECH_TREE } from './constants';
+import {
+  BiomeType,
+  Blueprint,
+  DesignationType,
+  DirectorId,
+  EchoColonyRecord,
+  GameState,
+  NaturalObjectType,
+  ScenarioType,
+  SeasonType,
+  Structure,
+  TechId,
+  TerrainType,
+  Tile,
+  ZoneType,
+} from './types';
 
-const SAVE_KEY = 'rimfront_colony_save_v2';
+// ---------------------------------------------------------------------------
+// Storage Keys & Constants
+// ---------------------------------------------------------------------------
 
-export function saveGameState(state: GameState): boolean {
-  try {
-    localStorage.setItem(SAVE_KEY, JSON.stringify(state));
-    return true;
-  } catch {
-    return false;
-  }
+export const LEGACY_SAVE_KEY = 'rimfront_colony_save_v2';
+export const SLOTS_INDEX_KEY = 'rimfront_slots_index_v3';
+export const COLONY_KEY_PREFIX = 'rimfront_colony_v3_';
+export const ECHO_COLONIES_KEY = 'rimfront_echo_colonies_v1';
+export const PLAYER_LEGACY_KEY = 'rimfront_player_legacy_v1';
+
+// Previous interim numeric slot keys (migrated automatically if present)
+const LEGACY_NUMERIC_SLOT_PREFIX = 'rimfront_slot_v3_';
+const LEGACY_ACTIVE_SLOT_KEY = 'rimfront_active_slot_v3';
+const LEGACY_META_KEY = 'rimfront_slots_meta_v3';
+
+export const MAX_SAVE_SLOTS = 5;
+const SAVE_FORMAT_VERSION = 3;
+const MAX_ECHO_COLONIES = 12;
+const MAX_LEGACY_ARCHIVES = 25;
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+export interface SaveSlotPreviewPawn {
+  id: string;
+  name: string;
+  skinColor: string;
+  hairColor: string;
+  shirtColor: string;
+  trait: string;
+  hp: number;
+  maxHp: number;
+  downed: boolean;
 }
 
-export function loadGameState(): GameState | null {
+export interface SaveSlotMeta {
+  colonyId: string;
+  colonyName: string;
+  day: number;
+  hour: number;
+  season: SeasonType;
+  biome: BiomeType;
+  scenario: ScenarioType;
+  directorId: DirectorId;
+  survivorsCount: number;
+  injuredCount: number;
+  lastEvent: string;
+  nextChallenge: string;
+  savedAt: number;
+  saveRevision: number;
+  bytes: number;
+  hasBackup: boolean;
+  previewPawns: SaveSlotPreviewPawn[];
+}
+
+export interface SaveResult {
+  ok: boolean;
+  colonyId: string;
+  error?: string;
+  bytes?: number;
+  pruned?: boolean;
+}
+
+export interface LoadedSaveState extends GameState {
+  recoveredFromBackup?: boolean;
+}
+
+export type CompactTile = [
+  terrain: number | TerrainType,
+  natural?: number | NaturalObjectType,
+  naturalHp?: number,
+  cropGrowth?: number,
+  zone?: number | ZoneType,
+  designation?: number | DesignationType,
+  structure?: Structure | 0,
+  blueprint?: Blueprint | 0,
+  fire?: number,
+  filth?: number,
+];
+
+export type LegacyEndingType = 'escaped' | 'fallen' | 'abandoned' | 'active';
+
+export interface ColonyLegacyArchive {
+  colonyId: string;
+  colonyName: string;
+  biome: BiomeType;
+  scenario: ScenarioType;
+  directorId: DirectorId;
+  daysSurvived: number;
+  peakPopulation: number;
+  survivorsCount: number;
+  raidsDefeated: number;
+  rescuedCount: number;
+  techsUnlocked: TechId[];
+  ending: LegacyEndingType;
+  archivedAt: number;
+  epitaph?: string;
+}
+
+export interface PlayerLegacyProfile {
+  playerName: string;
+  emblem: string;
+  totalColonies: number;
+  totalDaysSurvived: number;
+  longestRunDays: number;
+  peakPopulation: number;
+  totalRescued: number;
+  totalRaidsDefeated: number;
+  biomesPlayed: BiomeType[];
+  techsDiscovered: TechId[];
+  endingsAchieved: string[];
+  archives: ColonyLegacyArchive[];
+}
+
+interface CompactColonyPayloadV3 extends Omit<GameState, 'tiles'> {
+  formatVersion: 3;
+  encodedTiles: CompactTile[][];
+}
+
+// ---------------------------------------------------------------------------
+// Tile Codec Tables (Lossless Compact Tuple Serialization)
+// ---------------------------------------------------------------------------
+
+const TERRAIN_TO_CODE: Record<TerrainType, number> = {
+  grass: 0,
+  rich_soil: 1,
+  dirt: 2,
+  sand: 3,
+  snow: 4,
+  water: 5,
+  wood_floor: 6,
+  stone_floor: 7,
+};
+
+const CODE_TO_TERRAIN: readonly TerrainType[] = [
+  'grass',
+  'rich_soil',
+  'dirt',
+  'sand',
+  'snow',
+  'water',
+  'wood_floor',
+  'stone_floor',
+];
+
+const NATURAL_TO_CODE: Record<NaturalObjectType, number> = {
+  none: 0,
+  tree: 1,
+  berry_bush: 2,
+  rock: 3,
+  steel_ore: 4,
+  crop_rice: 5,
+};
+
+const CODE_TO_NATURAL: readonly NaturalObjectType[] = [
+  'none',
+  'tree',
+  'berry_bush',
+  'rock',
+  'steel_ore',
+  'crop_rice',
+];
+
+const ZONE_TO_CODE: Record<ZoneType, number> = {
+  none: 0,
+  stockpile: 1,
+  grow: 2,
+};
+
+const CODE_TO_ZONE: readonly ZoneType[] = ['none', 'stockpile', 'grow'];
+
+const DESIGNATION_TO_CODE: Record<DesignationType, number> = {
+  none: 0,
+  chop: 1,
+  mine: 2,
+  harvest: 3,
+  deconstruct: 4,
+};
+
+const CODE_TO_DESIGNATION: readonly DesignationType[] = [
+  'none',
+  'chop',
+  'mine',
+  'harvest',
+  'deconstruct',
+];
+
+const ALL_TECH_IDS: readonly TechId[] = [
+  'electricity',
+  'stonecutting',
+  'armory',
+  'medicine_craft',
+  'precision_turrets',
+  'starship',
+];
+
+const WEATHER_LABELS: Record<string, string> = {
+  rain: 'Rainstorm',
+  eclipse: 'Solar Eclipse',
+  heatwave: 'Heatwave',
+  cold_snap: 'Cold Snap',
+  solar_flare: 'Solar Flare',
+};
+
+// Monotonic clock guard so rapid back-to-back saves stay strictly ordered
+let lastSaveTimestamp = 0;
+
+function nextSavedAt(preferred?: number): number {
+  if (typeof preferred === 'number' && Number.isFinite(preferred) && preferred > 0) {
+    if (preferred > lastSaveTimestamp) lastSaveTimestamp = preferred;
+    return preferred;
+  }
+  const now = Date.now();
+  const next = now > lastSaveTimestamp ? now : lastSaveTimestamp + 1;
+  lastSaveTimestamp = next;
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Safe Storage Helpers (Browser + Headless Node / Mocked localStorage)
+// ---------------------------------------------------------------------------
+
+function getStorage(): Storage | null {
   try {
-    const raw = localStorage.getItem(SAVE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as GameState;
-    if (
-      parsed &&
-      parsed.version === 2 &&
-      Array.isArray(parsed.tiles) &&
-      Array.isArray(parsed.pawns) &&
-      parsed.research
-    ) {
-      if (parsed.research.progress.electricity === undefined) {
-        parsed.research.progress.electricity = 0;
-      }
-      if (parsed.research.unlocked.electricity === undefined) {
-        parsed.research.unlocked.electricity = false;
-      }
-      return parsed;
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
     }
-    return null;
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      return localStorage;
+    }
+  } catch {
+    // Restricted storage access (e.g. opaque iframe / private mode)
+  }
+  return null;
+}
+
+function safeGetItem(storage: Storage, key: string): string | null {
+  try {
+    return storage.getItem(key);
   } catch {
     return null;
   }
 }
 
-export function clearSaveGame() {
+function safeRemoveItem(storage: Storage, key: string): void {
   try {
-    localStorage.removeItem(SAVE_KEY);
+    storage.removeItem(key);
   } catch {
     // ignore
   }
+}
+
+function getByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  return text.length * 2;
+}
+
+function isQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; message?: string; code?: number };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    (typeof e.message === 'string' && /quota/i.test(e.message))
+  );
+}
+
+function slotPrimaryKey(colonyId: string): string {
+  return `${COLONY_KEY_PREFIX}${colonyId}`;
+}
+
+function slotBackupKey(colonyId: string): string {
+  return `${COLONY_KEY_PREFIX}${colonyId}_bak`;
+}
+
+export function generateColonyId(): string {
+  return `col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Compact Tile Serialization (encodeTiles / decodeTiles)
+// ---------------------------------------------------------------------------
+
+export function encodeTiles(tiles: Tile[][]): CompactTile[][] {
+  const rows: CompactTile[][] = new Array(tiles.length);
+  for (let y = 0; y < tiles.length; y++) {
+    const srcRow = tiles[y];
+    const outRow: CompactTile[] = new Array(srcRow.length);
+    for (let x = 0; x < srcRow.length; x++) {
+      const tile = srcRow[x];
+      const t: number | TerrainType =
+        TERRAIN_TO_CODE[tile.terrain] !== undefined ? TERRAIN_TO_CODE[tile.terrain] : tile.terrain;
+      const n: number | NaturalObjectType =
+        NATURAL_TO_CODE[tile.natural] !== undefined ? NATURAL_TO_CODE[tile.natural] : tile.natural;
+      const nhp = tile.naturalHp || 0;
+      const cg = tile.cropGrowth || 0;
+      const z: number | ZoneType =
+        ZONE_TO_CODE[tile.zone] !== undefined ? ZONE_TO_CODE[tile.zone] : tile.zone;
+      const d: number | DesignationType =
+        DESIGNATION_TO_CODE[tile.designation] !== undefined
+          ? DESIGNATION_TO_CODE[tile.designation]
+          : tile.designation;
+      const s: Structure | 0 = tile.structure ? tile.structure : 0;
+      const b: Blueprint | 0 = tile.blueprint ? tile.blueprint : 0;
+      const fire = tile.fire && tile.fire > 0 ? tile.fire : 0;
+      const filth = tile.filth && tile.filth > 0 ? tile.filth : 0;
+
+      const tuple: CompactTile = [t, n, nhp, cg, z, d, s, b, fire, filth];
+      // Strip trailing default/empty slots so plain tiles serialize as `[0]`
+      while (tuple.length > 1 && tuple[tuple.length - 1] === 0) {
+        tuple.pop();
+      }
+      outRow[x] = tuple;
+    }
+    rows[y] = outRow;
+  }
+  return rows;
+}
+
+function isRawTileObject(value: unknown): value is Tile {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    'terrain' in (value as Record<string, unknown>)
+  );
+}
+
+export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
+  if (!Array.isArray(encoded)) return [];
+  const height = encoded.length;
+  const out: Tile[][] = new Array(height);
+
+  for (let y = 0; y < height; y++) {
+    const srcRow = encoded[y];
+    if (!Array.isArray(srcRow)) {
+      out[y] = [];
+      continue;
+    }
+    const width = srcRow.length;
+    const outRow: Tile[] = new Array(width);
+
+    for (let x = 0; x < width; x++) {
+      const cell = srcRow[x];
+      if (isRawTileObject(cell)) {
+        const tile: Tile = {
+          x: typeof cell.x === 'number' ? cell.x : x,
+          y: typeof cell.y === 'number' ? cell.y : y,
+          terrain: cell.terrain || 'grass',
+          natural: cell.natural || 'none',
+          naturalHp: typeof cell.naturalHp === 'number' ? cell.naturalHp : 0,
+          cropGrowth: typeof cell.cropGrowth === 'number' ? cell.cropGrowth : 0,
+          zone: cell.zone || 'none',
+          designation: cell.designation || 'none',
+          structure: cell.structure ? { ...cell.structure } : null,
+          blueprint: cell.blueprint ? { ...cell.blueprint } : null,
+        };
+        if (typeof cell.fire === 'number' && cell.fire > 0) tile.fire = cell.fire;
+        if (typeof cell.filth === 'number' && cell.filth > 0) tile.filth = cell.filth;
+        outRow[x] = tile;
+        continue;
+      }
+
+      const tuple = Array.isArray(cell) ? (cell as CompactTile) : ([0] as CompactTile);
+      const rawTerrain = tuple[0];
+      const terrain: TerrainType =
+        typeof rawTerrain === 'number'
+          ? (CODE_TO_TERRAIN[rawTerrain] ?? 'grass')
+          : ((rawTerrain as TerrainType) || 'grass');
+
+      const rawNatural = tuple[1];
+      const natural: NaturalObjectType =
+        rawNatural === undefined
+          ? 'none'
+          : typeof rawNatural === 'number'
+            ? (CODE_TO_NATURAL[rawNatural] ?? 'none')
+            : (rawNatural as NaturalObjectType);
+
+      const naturalHp = typeof tuple[2] === 'number' ? tuple[2] : 0;
+      const cropGrowth = typeof tuple[3] === 'number' ? tuple[3] : 0;
+
+      const rawZone = tuple[4];
+      const zone: ZoneType =
+        rawZone === undefined
+          ? 'none'
+          : typeof rawZone === 'number'
+            ? (CODE_TO_ZONE[rawZone] ?? 'none')
+            : (rawZone as ZoneType);
+
+      const rawDes = tuple[5];
+      const designation: DesignationType =
+        rawDes === undefined
+          ? 'none'
+          : typeof rawDes === 'number'
+            ? (CODE_TO_DESIGNATION[rawDes] ?? 'none')
+            : (rawDes as DesignationType);
+
+      const rawStruct = tuple[6];
+      const structure: Structure | null =
+        rawStruct && typeof rawStruct === 'object' ? { ...(rawStruct as Structure) } : null;
+
+      const rawBp = tuple[7];
+      const blueprint: Blueprint | null =
+        rawBp && typeof rawBp === 'object' ? { ...(rawBp as Blueprint) } : null;
+
+      const tile: Tile = {
+        x,
+        y,
+        terrain,
+        natural,
+        naturalHp,
+        cropGrowth,
+        zone,
+        designation,
+        structure,
+        blueprint,
+      };
+
+      const rawFire = tuple[8];
+      if (typeof rawFire === 'number' && rawFire > 0) {
+        tile.fire = rawFire;
+      }
+      const rawFilth = tuple[9];
+      if (typeof rawFilth === 'number' && rawFilth > 0) {
+        tile.filth = rawFilth;
+      }
+
+      outRow[x] = tile;
+    }
+    out[y] = outRow;
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Serialization, Validation & Migration
+// ---------------------------------------------------------------------------
+
+function buildCompactPayload(state: GameState, aggressivePrune: boolean): CompactColonyPayloadV3 {
+  const { tiles, ...rest } = state;
+  const encodedTiles = encodeTiles(tiles);
+
+  return {
+    ...rest,
+    formatVersion: SAVE_FORMAT_VERSION,
+    encodedTiles,
+    particles: [],
+    projectiles: [],
+    floatingTexts: [],
+    crashPods: [],
+    decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-24) : [],
+    timelapseFrames: aggressivePrune ? [] : state.timelapseFrames ?? [],
+    resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
+    undoStack: [],
+    pawns: state.pawns.map((p) => ({
+      ...p,
+      path: [],
+      speechBubble: null,
+      ...(aggressivePrune ? { lastDecisionTrace: undefined } : {}),
+    })),
+  };
+}
+
+function validateAndDecodePayload(parsed: unknown): GameState | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const obj = parsed as Record<string, unknown>;
+
+  // Support both flat v3 payload and wrapped `{ formatVersion: 3, state, encodedTiles }`
+  let source: Record<string, unknown> = obj;
+  let encodedTilesField: unknown = obj.encodedTiles;
+  let rawTilesField: unknown = obj.tiles;
+
+  if (obj.state && typeof obj.state === 'object' && !Array.isArray(obj.state)) {
+    source = obj.state as Record<string, unknown>;
+    if (encodedTilesField === undefined) encodedTilesField = source.encodedTiles;
+    if (rawTilesField === undefined) rawTilesField = source.tiles;
+  }
+
+  const width = source.width;
+  const height = source.height;
+  if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return null;
+  if (typeof height !== 'number' || !Number.isFinite(height) || height <= 0) return null;
+  if (!Array.isArray(source.pawns)) return null;
+  if (!source.research || typeof source.research !== 'object') return null;
+  if (!source.resources || typeof source.resources !== 'object') return null;
+
+  let tiles: Tile[][] | null = null;
+  if (Array.isArray(encodedTilesField)) {
+    tiles = decodeTiles(encodedTilesField as CompactTile[][]);
+  } else if (Array.isArray(rawTilesField)) {
+    tiles = decodeTiles(rawTilesField as Tile[][]);
+  }
+
+  if (!tiles || tiles.length !== height) return null;
+  for (let y = 0; y < height; y++) {
+    if (!Array.isArray(tiles[y]) || tiles[y].length !== width) {
+      return null;
+    }
+  }
+
+  // Strip serializer-only metadata before returning GameState
+  const rest: Record<string, unknown> = { ...source };
+  delete rest.formatVersion;
+  delete rest.encodedTiles;
+
+  const state = {
+    ...rest,
+    tiles,
+  } as unknown as GameState;
+
+  return migrateGameState(state);
+}
+
+function parseAndValidateRaw(raw: string | null): GameState | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return validateAndDecodePayload(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function migrateGameState(parsed: GameState): GameState {
+  if (!parsed.version) parsed.version = 2;
+  if (!parsed.colonyName) parsed.colonyName = 'New Horizon';
+  if (!parsed.biome) parsed.biome = 'temperate';
+  if (!parsed.difficulty) parsed.difficulty = 'classic';
+  if (!parsed.scenario) parsed.scenario = 'crashlanded';
+  if (!parsed.directorId) parsed.directorId = parsed.directorState?.directorId || 'vera';
+  if (!parsed.season) parsed.season = 'spring';
+  if (!parsed.year) parsed.year = 1;
+  if (parsed.gridVersion === undefined) parsed.gridVersion = 1;
+  if (parsed.batteryCharge === undefined) parsed.batteryCharge = 200;
+  if (!parsed.weaponStash) parsed.weaponStash = { club: 1, bow: 1, pistol: 1 };
+  if (!parsed.relationships) parsed.relationships = {};
+  if (!parsed.worldNews) parsed.worldNews = [];
+  if (!parsed.marketMultipliers) parsed.marketMultipliers = {};
+  if (!parsed.activeEdict) parsed.activeEdict = 'balanced';
+  if (!parsed.activeExpeditions) parsed.activeExpeditions = [];
+  if (!parsed.echoColonies) parsed.echoColonies = [];
+  if (!parsed.timelapseFrames) parsed.timelapseFrames = [];
+  if (!parsed.exiledNames) parsed.exiledNames = [];
+  if (!Array.isArray(parsed.alerts)) parsed.alerts = [];
+  if (!Array.isArray(parsed.particles)) parsed.particles = [];
+  if (!Array.isArray(parsed.projectiles)) parsed.projectiles = [];
+  if (!Array.isArray(parsed.decals)) parsed.decals = [];
+  if (!Array.isArray(parsed.floatingTexts)) parsed.floatingTexts = [];
+  if (!Array.isArray(parsed.groundItems)) parsed.groundItems = [];
+  if (!parsed.eventLog) parsed.eventLog = [];
+  if (!parsed.eventHistory) parsed.eventHistory = [];
+  if (!parsed.memorials) parsed.memorials = [];
+  if (!parsed.discoveryFlags) parsed.discoveryFlags = {};
+  if (!parsed.undoStack) parsed.undoStack = [];
+  if (parsed.saveRevision === undefined) parsed.saveRevision = 1;
+
+  if (!parsed.research.progress) {
+    parsed.research.progress = {
+      electricity: 0,
+      stonecutting: 0,
+      armory: 0,
+      medicine_craft: 0,
+      precision_turrets: 0,
+      starship: 0,
+    };
+  }
+  if (!parsed.research.unlocked) {
+    parsed.research.unlocked = {
+      electricity: false,
+      stonecutting: false,
+      armory: false,
+      medicine_craft: false,
+      precision_turrets: false,
+      starship: false,
+    };
+  }
+  for (const techId of ALL_TECH_IDS) {
+    if (parsed.research.progress[techId] === undefined) {
+      parsed.research.progress[techId] = 0;
+    }
+    if (parsed.research.unlocked[techId] === undefined) {
+      parsed.research.unlocked[techId] = false;
+    }
+  }
+
+  if (!parsed.directorState) {
+    parsed.directorState = {
+      directorId: parsed.directorId,
+      tension: 12,
+      lastThreatAt: 0,
+      lastGoodAt: 0,
+      raidMemory: { lastFailedAtTrap: false, lastFailedAtTurret: false, raidsCount: 0 },
+    };
+  } else if (!parsed.directorState.directorId) {
+    parsed.directorState.directorId = parsed.directorId;
+  }
+
+  for (const p of parsed.pawns) {
+    if (p.joy === undefined) p.joy = 78;
+    if (p.social === undefined) p.social = 75;
+    if (p.comfort === undefined) p.comfort = 72;
+    if (!p.memories) p.memories = [];
+    if (!p.scars) p.scars = [];
+    if (!p.schedule) p.schedule = 'standard';
+    if (!Array.isArray(p.path)) p.path = [];
+    if (!Array.isArray(p.thoughts)) p.thoughts = [];
+    if (!p.passions && p.skills) {
+      p.passions = {
+        shooting: p.skills.shooting >= 9 ? 2 : p.skills.shooting >= 7 ? 1 : 0,
+        melee: p.skills.melee >= 9 ? 2 : p.skills.melee >= 7 ? 1 : 0,
+        construction: p.skills.construction >= 9 ? 2 : p.skills.construction >= 7 ? 1 : 0,
+        mining: p.skills.mining >= 9 ? 2 : p.skills.mining >= 7 ? 1 : 0,
+        growing: p.skills.growing >= 9 ? 2 : p.skills.growing >= 7 ? 1 : 0,
+        cooking: p.skills.cooking >= 9 ? 2 : p.skills.cooking >= 7 ? 1 : 0,
+        medical: p.skills.medical >= 9 ? 2 : p.skills.medical >= 7 ? 1 : 0,
+        intellectual: p.skills.intellectual >= 9 ? 2 : p.skills.intellectual >= 7 ? 1 : 0,
+      };
+    }
+    if (!p.priorities && p.roles) {
+      p.priorities = {
+        doctor: p.roles.doctor ? 1 : 0,
+        cook: p.roles.cook ? 2 : 0,
+        builder: p.roles.builder ? 2 : 0,
+        grower: p.roles.grower ? 2 : 0,
+        miner: p.roles.miner ? 3 : 0,
+        researcher: p.roles.researcher ? 3 : 0,
+        hauler: p.roles.hauler ? 3 : 0,
+      };
+    }
+  }
+
+  return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// Rich Metadata Extraction for Continue Cards
+// ---------------------------------------------------------------------------
+
+function computeLastEvent(state: GameState): string {
+  if (state.eventHistory && state.eventHistory.length > 0 && state.eventHistory[0]?.title) {
+    return state.eventHistory[0].title;
+  }
+  if (state.alerts && state.alerts.length > 0 && state.alerts[0]?.title) {
+    return state.alerts[0].title;
+  }
+  if (state.eventLog && state.eventLog.length > 0 && state.eventLog[0]) {
+    const raw = state.eventLog[0];
+    const dashIdx = raw.indexOf('—');
+    const clean = dashIdx >= 0 ? raw.slice(dashIdx + 1).trim() : raw;
+    return clean.length > 64 ? `${clean.slice(0, 61)}...` : clean;
+  }
+  if (state.openingEventTitle) {
+    return state.openingEventTitle;
+  }
+  return 'Touchdown on Drift-7';
+}
+
+function computeNextChallenge(state: GameState): string {
+  if (state.victory) return 'Starship Launched — Victory!';
+  if (state.gameOver) return 'Colony Fallen';
+  if (state.shipLaunch?.active) {
+    return `Defend Ship Reactor (${Math.round(state.shipLaunch.progress)}%)`;
+  }
+  const activeRaiders = state.pawns.filter(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing
+  ).length;
+  if (activeRaiders > 0) {
+    return `Repel ${activeRaiders} Raider${activeRaiders === 1 ? '' : 's'}`;
+  }
+  if (state.weather && state.weather.type !== 'clear') {
+    const label = WEATHER_LABELS[state.weather.type] || state.weather.type;
+    return `Survive ${label}`;
+  }
+  if (state.activeQuest?.title) {
+    return state.activeQuest.title;
+  }
+  if (state.research?.activeTech) {
+    const def = TECH_TREE.find((t) => t.id === state.research.activeTech);
+    return `Research ${def ? def.name : state.research.activeTech}`;
+  }
+  if (state.season === 'autumn') return 'Prepare for Winter';
+  if (state.season === 'winter') return 'Endure Deep Winter';
+  if ((state.day || 1) <= 2) return 'Build Shelter & Stockpiles';
+  if (!state.research?.unlocked?.electricity) return 'Unlock Solar & Batteries';
+  if (!state.research?.unlocked?.starship) return 'Advance Frontier Tech';
+  return 'Build Orbital Ship Reactor';
+}
+
+function buildSlotMeta(
+  state: GameState,
+  colonyId: string,
+  bytes: number,
+  hasBackup: boolean
+): SaveSlotMeta {
+  const livingColonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const injuredCount = livingColonists.filter(
+    (p) => p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.9 || Boolean(p.illness)
+  ).length;
+
+  const previewPawns: SaveSlotPreviewPawn[] = livingColonists.slice(0, 8).map((p) => ({
+    id: p.id,
+    name: p.name,
+    skinColor: p.skinColor,
+    hairColor: p.hairColor,
+    shirtColor: p.shirtColor,
+    trait: p.trait,
+    hp: Math.round(p.hp),
+    maxHp: Math.round(p.maxHp),
+    downed: Boolean(p.downed),
+  }));
+
+  return {
+    colonyId,
+    colonyName: state.colonyName || 'New Horizon',
+    day: state.day || 1,
+    hour: typeof state.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 8,
+    season: state.season || 'spring',
+    biome: state.biome || 'temperate',
+    scenario: state.scenario || 'crashlanded',
+    directorId: state.directorId || state.directorState?.directorId || 'vera',
+    survivorsCount: livingColonists.length,
+    injuredCount,
+    lastEvent: computeLastEvent(state),
+    nextChallenge: computeNextChallenge(state),
+    savedAt: state.lastSavedAt || Date.now(),
+    saveRevision: state.saveRevision || 1,
+    bytes,
+    hasBackup,
+    previewPawns,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Index Management & Automatic Legacy Migration
+// ---------------------------------------------------------------------------
+
+function readRawIndex(storage: Storage): SaveSlotMeta[] {
+  const raw = safeGetItem(storage, SLOTS_INDEX_KEY);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SaveSlotMeta =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as SaveSlotMeta).colonyId === 'string' &&
+        (item as SaveSlotMeta).colonyId.length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeRawIndex(storage: Storage, entries: SaveSlotMeta[]): void {
+  const sorted = [...entries]
+    .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
+    .slice(0, MAX_SAVE_SLOTS);
+  storage.setItem(SLOTS_INDEX_KEY, JSON.stringify(sorted));
+}
+
+function writeColonySlotInternal(
+  state: GameState,
+  opts?: { preserveSavedAt?: boolean }
+): SaveResult {
+  if (!state.colonyId || typeof state.colonyId !== 'string' || !state.colonyId.trim()) {
+    state.colonyId = generateColonyId();
+  }
+  const colonyId = state.colonyId;
+
+  const storage = getStorage();
+  if (!storage) {
+    return {
+      ok: false,
+      colonyId,
+      error: 'Local storage is unavailable in this environment.',
+    };
+  }
+
+  state.saveRevision = (state.saveRevision ?? 0) + 1;
+  state.lastSavedAt = nextSavedAt(opts?.preserveSavedAt ? state.lastSavedAt : undefined);
+
+  const primaryKey = slotPrimaryKey(colonyId);
+  const backupKey = slotBackupKey(colonyId);
+
+  // Atomic backup: copy existing valid primary payload to `_bak` before overwriting
+  const existingRaw = safeGetItem(storage, primaryKey);
+  if (existingRaw && parseAndValidateRaw(existingRaw) !== null) {
+    try {
+      storage.setItem(backupKey, existingRaw);
+    } catch {
+      // Do not abort primary save if backup write hits quota
+    }
+  }
+
+  let payloadStr: string;
+  try {
+    payloadStr = JSON.stringify(buildCompactPayload(state, false));
+  } catch (err) {
+    return {
+      ok: false,
+      colonyId,
+      error: err instanceof Error ? err.message : 'Failed to serialize colony state.',
+    };
+  }
+
+  let pruned = false;
+
+  try {
+    storage.setItem(primaryKey, payloadStr);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      // Retry once after stripping timelapseFrames, decals, and transient buffers
+      try {
+        const prunedPayloadStr = JSON.stringify(buildCompactPayload(state, true));
+        storage.setItem(primaryKey, prunedPayloadStr);
+        payloadStr = prunedPayloadStr;
+        pruned = true;
+      } catch (retryErr) {
+        if (isQuotaError(retryErr)) {
+          return {
+            ok: false,
+            colonyId,
+            error: 'Storage quota exceeded. Delete an old colony slot to free space.',
+          };
+        }
+        return {
+          ok: false,
+          colonyId,
+          error:
+            retryErr instanceof Error
+              ? retryErr.message
+              : 'Failed to save colony to local storage.',
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        colonyId,
+        error: err instanceof Error ? err.message : 'Failed to save colony to local storage.',
+      };
+    }
+  }
+
+  const bytes = getByteLength(payloadStr);
+  const hasBackup = safeGetItem(storage, backupKey) !== null;
+  const meta = buildSlotMeta(state, colonyId, bytes, hasBackup);
+
+  const existingIndex = readRawIndex(storage).filter((m) => m.colonyId !== colonyId);
+  const combined = [meta, ...existingIndex].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+
+  // Enforce MAX_SAVE_SLOTS cap by pruning oldest excess slots
+  if (combined.length > MAX_SAVE_SLOTS) {
+    const evicted = combined.slice(MAX_SAVE_SLOTS);
+    for (const old of evicted) {
+      safeRemoveItem(storage, slotPrimaryKey(old.colonyId));
+      safeRemoveItem(storage, slotBackupKey(old.colonyId));
+    }
+    pruned = true;
+  }
+
+  try {
+    writeRawIndex(storage, combined.slice(0, MAX_SAVE_SLOTS));
+  } catch (err) {
+    if (isQuotaError(err)) {
+      return {
+        ok: false,
+        colonyId,
+        error: 'Storage quota exceeded. Delete an old colony slot to free space.',
+      };
+    }
+    return {
+      ok: false,
+      colonyId,
+      error: err instanceof Error ? err.message : 'Failed to update colony save index.',
+    };
+  }
+
+  return pruned ? { ok: true, colonyId, bytes, pruned: true } : { ok: true, colonyId, bytes };
+}
+
+function stableLegacyColonyId(baseId: string, state: GameState): string {
+  if (state.colonyId && typeof state.colonyId === 'string' && state.colonyId.trim()) {
+    return state.colonyId.trim();
+  }
+  const slug = (state.colonyName || 'colony')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 20);
+  return slug ? `${baseId}_${slug}` : baseId;
+}
+
+function migrateLegacySavesIfNeeded(storage: Storage): void {
+  // 1. Migrate legacy `rimfront_colony_save_v2`
+  const legacyV2Raw = safeGetItem(storage, LEGACY_SAVE_KEY);
+  if (legacyV2Raw) {
+    const parsed = parseAndValidateRaw(legacyV2Raw);
+    if (parsed) {
+      const targetId = stableLegacyColonyId('col_legacy_v2', parsed);
+      parsed.colonyId = targetId;
+      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true });
+      if (result.ok) {
+        // Verify written slot reads back cleanly before removing legacy key
+        const verified = parseAndValidateRaw(safeGetItem(storage, slotPrimaryKey(targetId)));
+        if (verified) {
+          safeRemoveItem(storage, LEGACY_SAVE_KEY);
+        }
+      }
+    }
+  }
+
+  // 2. Migrate any interim numeric slots (`rimfront_slot_v3_0..2`) into colonyId-keyed v3
+  let migratedNumeric = false;
+  for (let i = 0; i < 3; i++) {
+    const oldKey = `${LEGACY_NUMERIC_SLOT_PREFIX}${i}`;
+    const raw = safeGetItem(storage, oldKey);
+    if (!raw) continue;
+    const parsed = parseAndValidateRaw(raw);
+    if (parsed) {
+      const targetId = stableLegacyColonyId(`col_legacy_slot_${i}`, parsed);
+      parsed.colonyId = targetId;
+      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true });
+      if (result.ok) {
+        const verified = parseAndValidateRaw(safeGetItem(storage, slotPrimaryKey(targetId)));
+        if (verified) {
+          safeRemoveItem(storage, oldKey);
+          migratedNumeric = true;
+        }
+      }
+    }
+  }
+  if (migratedNumeric) {
+    safeRemoveItem(storage, LEGACY_META_KEY);
+    safeRemoveItem(storage, LEGACY_ACTIVE_SLOT_KEY);
+  }
+}
+
+function discoverUnindexedColonyKeys(storage: Storage, knownIds: Set<string>): SaveSlotMeta[] {
+  const discovered: SaveSlotMeta[] = [];
+  if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
+    return discovered;
+  }
+
+  try {
+    const candidateIds = new Set<string>();
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key || !key.startsWith(COLONY_KEY_PREFIX)) continue;
+      const suffix = key.slice(COLONY_KEY_PREFIX.length);
+      const colonyId = suffix.endsWith('_bak') ? suffix.slice(0, -4) : suffix;
+      if (colonyId && !knownIds.has(colonyId)) {
+        candidateIds.add(colonyId);
+      }
+    }
+
+    for (const colonyId of candidateIds) {
+      const primaryRaw = safeGetItem(storage, slotPrimaryKey(colonyId));
+      const backupRaw = safeGetItem(storage, slotBackupKey(colonyId));
+      const validPrimary = parseAndValidateRaw(primaryRaw);
+      const state = validPrimary ?? parseAndValidateRaw(backupRaw);
+      if (!state) continue;
+      state.colonyId = state.colonyId || colonyId;
+      const activeRaw = validPrimary ? primaryRaw! : backupRaw!;
+      discovered.push(buildSlotMeta(state, colonyId, getByteLength(activeRaw), backupRaw !== null));
+    }
+  } catch {
+    // Some minimal mocks do not support key enumeration
+  }
+
+  return discovered;
+}
+
+// ---------------------------------------------------------------------------
+// Primary Multi-Slot Save / Load / Delete / Export / Import API
+// ---------------------------------------------------------------------------
+
+export function saveGame(state: GameState): SaveResult {
+  return writeColonySlotInternal(state);
+}
+
+export function listSaveSlots(): SaveSlotMeta[] {
+  const storage = getStorage();
+  if (!storage) return [];
+
+  migrateLegacySavesIfNeeded(storage);
+
+  const indexEntries = readRawIndex(storage);
+  const liveEntries: SaveSlotMeta[] = [];
+  const knownIds = new Set<string>();
+  let indexDirty = false;
+
+  for (const entry of indexEntries) {
+    if (knownIds.has(entry.colonyId)) {
+      indexDirty = true;
+      continue;
+    }
+    const hasPrimary = safeGetItem(storage, slotPrimaryKey(entry.colonyId)) !== null;
+    const hasBackup = safeGetItem(storage, slotBackupKey(entry.colonyId)) !== null;
+    if (!hasPrimary && !hasBackup) {
+      indexDirty = true;
+      continue;
+    }
+    knownIds.add(entry.colonyId);
+    if (entry.hasBackup !== hasBackup) {
+      indexDirty = true;
+    }
+    liveEntries.push({ ...entry, hasBackup });
+  }
+
+  // Self-heal if valid v3 slot keys exist without an index entry
+  const recovered = discoverUnindexedColonyKeys(storage, knownIds);
+  if (recovered.length > 0) {
+    liveEntries.push(...recovered);
+    indexDirty = true;
+  }
+
+  const sorted = liveEntries
+    .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
+    .slice(0, MAX_SAVE_SLOTS);
+
+  if (indexDirty) {
+    try {
+      writeRawIndex(storage, sorted);
+    } catch {
+      // non-fatal during read
+    }
+  }
+
+  return sorted;
+}
+
+export function loadSaveSlot(colonyId: string): LoadedSaveState | null {
+  if (!colonyId || typeof colonyId !== 'string') return null;
+  const storage = getStorage();
+  if (!storage) return null;
+
+  const primaryKey = slotPrimaryKey(colonyId);
+  const backupKey = slotBackupKey(colonyId);
+
+  const primaryRaw = safeGetItem(storage, primaryKey);
+  const primaryState = parseAndValidateRaw(primaryRaw);
+  if (primaryState) {
+    primaryState.colonyId = primaryState.colonyId || colonyId;
+    return primaryState;
+  }
+
+  // Primary missing or corrupted — automatically recover from `_bak`
+  const backupRaw = safeGetItem(storage, backupKey);
+  const backupState = parseAndValidateRaw(backupRaw);
+  if (backupState) {
+    backupState.colonyId = backupState.colonyId || colonyId;
+    const recovered: LoadedSaveState = backupState;
+    recovered.recoveredFromBackup = true;
+
+    const alreadyNotified = recovered.alerts.some((a) => a.title === 'Colony Recovered from Backup');
+    if (!alreadyNotified) {
+      recovered.alerts.unshift({
+        id: `backup_recover_${Date.now()}`,
+        title: 'Colony Recovered from Backup',
+        detail: 'Primary save data was corrupted and automatically restored from backup.',
+        severity: 'warn',
+        createdAt: recovered.gameTime || 0,
+      });
+    }
+
+    // Attempt to heal the corrupted primary slot with the valid backup raw string
+    if (backupRaw) {
+      try {
+        storage.setItem(primaryKey, backupRaw);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    return recovered;
+  }
+
+  return null;
+}
+
+export function loadSaveGame(): LoadedSaveState | null {
+  const storage = getStorage();
+  if (!storage) return null;
+
+  const slots = listSaveSlots();
+  for (const slot of slots) {
+    const loaded = loadSaveSlot(slot.colonyId);
+    if (loaded) return loaded;
+  }
+
+  // Fallback: if legacy v2 could not be migrated (e.g. storage full), still allow loading it directly
+  const legacyDirect = parseAndValidateRaw(safeGetItem(storage, LEGACY_SAVE_KEY));
+  if (legacyDirect) {
+    legacyDirect.colonyId = stableLegacyColonyId('col_legacy_v2', legacyDirect);
+    return legacyDirect;
+  }
+
+  return null;
+}
+
+export function hasSaveGame(): boolean {
+  const storage = getStorage();
+  if (!storage) return false;
+  if (listSaveSlots().length > 0) return true;
+  return parseAndValidateRaw(safeGetItem(storage, LEGACY_SAVE_KEY)) !== null;
+}
+
+export function deleteSaveSlot(colonyId: string): boolean {
+  if (!colonyId || typeof colonyId !== 'string') return false;
+  const storage = getStorage();
+  if (!storage) return false;
+
+  const primaryKey = slotPrimaryKey(colonyId);
+  const backupKey = slotBackupKey(colonyId);
+  const existed =
+    safeGetItem(storage, primaryKey) !== null ||
+    safeGetItem(storage, backupKey) !== null ||
+    readRawIndex(storage).some((m) => m.colonyId === colonyId);
+
+  safeRemoveItem(storage, primaryKey);
+  safeRemoveItem(storage, backupKey);
+
+  const remaining = readRawIndex(storage).filter((m) => m.colonyId !== colonyId);
+  try {
+    writeRawIndex(storage, remaining);
+  } catch {
+    // ignore
+  }
+
+  return existed;
+}
+
+/**
+ * Safe clear helper:
+ * - When `colonyId` is provided, deletes ONLY that specific slot (+ its backup).
+ * - When omitted, ONLY cleans up the deprecated legacy v2 key and NEVER wipes v3 slots!
+ */
+export function clearSaveGame(colonyId?: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+
+  if (typeof colonyId === 'string' && colonyId.trim().length > 0) {
+    deleteSaveSlot(colonyId.trim());
+    return;
+  }
+
+  safeRemoveItem(storage, LEGACY_SAVE_KEY);
+}
+
+export function exportSaveJson(colonyId?: string): string | null {
+  const storage = getStorage();
+  if (!storage) return null;
+
+  const slots = listSaveSlots();
+  const targetId = colonyId || slots[0]?.colonyId;
+  if (!targetId) return null;
+
+  const primaryRaw = safeGetItem(storage, slotPrimaryKey(targetId));
+  if (primaryRaw && parseAndValidateRaw(primaryRaw) !== null) {
+    return primaryRaw;
+  }
+
+  const backupRaw = safeGetItem(storage, slotBackupKey(targetId));
+  if (backupRaw && parseAndValidateRaw(backupRaw) !== null) {
+    return backupRaw;
+  }
+
+  return null;
+}
+
+export function importSaveJson(raw: string): SaveResult {
+  if (!raw || typeof raw !== 'string') {
+    return { ok: false, colonyId: '', error: 'Save JSON is empty.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, colonyId: '', error: 'Invalid JSON format.' };
+  }
+
+  const state = validateAndDecodePayload(parsed);
+  if (!state) {
+    return {
+      ok: false,
+      colonyId: '',
+      error: 'Invalid or corrupted colony save data.',
+    };
+  }
+
+  if (!state.colonyId || !state.colonyId.trim()) {
+    state.colonyId = generateColonyId();
+  }
+
+  return saveGame(state);
+}
+
+// ---------------------------------------------------------------------------
+// Echo Colonies Persistence
+// ---------------------------------------------------------------------------
+
+export function loadEchoColonies(): EchoColonyRecord[] {
+  const storage = getStorage();
+  if (!storage) return [];
+
+  const raw = safeGetItem(storage, ECHO_COLONIES_KEY);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is EchoColonyRecord =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as EchoColonyRecord).id === 'string' &&
+        typeof (item as EchoColonyRecord).name === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveEchoColony(record: EchoColonyRecord): EchoColonyRecord[] {
+  const existing = loadEchoColonies();
+  const next = [record, ...existing.filter((e) => e.id !== record.id)].slice(0, MAX_ECHO_COLONIES);
+
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.setItem(ECHO_COLONIES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota failures for optional echo record
+    }
+  }
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Player Profile & Colony Legacy Persistence
+// ---------------------------------------------------------------------------
+
+function createDefaultPlayerLegacy(): PlayerLegacyProfile {
+  return {
+    playerName: 'Commander',
+    emblem: 'compass',
+    totalColonies: 0,
+    totalDaysSurvived: 0,
+    longestRunDays: 0,
+    peakPopulation: 0,
+    totalRescued: 0,
+    totalRaidsDefeated: 0,
+    biomesPlayed: [],
+    techsDiscovered: [],
+    endingsAchieved: [],
+    archives: [],
+  };
+}
+
+function persistPlayerLegacy(profile: PlayerLegacyProfile): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(PLAYER_LEGACY_KEY, JSON.stringify(profile));
+  } catch {
+    // non-fatal
+  }
+}
+
+export function loadPlayerLegacy(): PlayerLegacyProfile {
+  const defaults = createDefaultPlayerLegacy();
+  const storage = getStorage();
+  if (!storage) return defaults;
+
+  const raw = safeGetItem(storage, PLAYER_LEGACY_KEY);
+  if (!raw) return defaults;
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<PlayerLegacyProfile>;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      playerName:
+        typeof parsed.playerName === 'string' && parsed.playerName.trim()
+          ? parsed.playerName.trim()
+          : defaults.playerName,
+      emblem:
+        typeof parsed.emblem === 'string' && parsed.emblem.trim()
+          ? parsed.emblem.trim()
+          : defaults.emblem,
+      totalColonies:
+        typeof parsed.totalColonies === 'number' && Number.isFinite(parsed.totalColonies)
+          ? parsed.totalColonies
+          : 0,
+      totalDaysSurvived:
+        typeof parsed.totalDaysSurvived === 'number' && Number.isFinite(parsed.totalDaysSurvived)
+          ? parsed.totalDaysSurvived
+          : 0,
+      longestRunDays:
+        typeof parsed.longestRunDays === 'number' && Number.isFinite(parsed.longestRunDays)
+          ? parsed.longestRunDays
+          : 0,
+      peakPopulation:
+        typeof parsed.peakPopulation === 'number' && Number.isFinite(parsed.peakPopulation)
+          ? parsed.peakPopulation
+          : 0,
+      totalRescued:
+        typeof parsed.totalRescued === 'number' && Number.isFinite(parsed.totalRescued)
+          ? parsed.totalRescued
+          : 0,
+      totalRaidsDefeated:
+        typeof parsed.totalRaidsDefeated === 'number' && Number.isFinite(parsed.totalRaidsDefeated)
+          ? parsed.totalRaidsDefeated
+          : 0,
+      biomesPlayed: Array.isArray(parsed.biomesPlayed) ? [...parsed.biomesPlayed] : [],
+      techsDiscovered: Array.isArray(parsed.techsDiscovered) ? [...parsed.techsDiscovered] : [],
+      endingsAchieved: Array.isArray(parsed.endingsAchieved) ? [...parsed.endingsAchieved] : [],
+      archives: Array.isArray(parsed.archives) ? [...parsed.archives] : [],
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function updatePlayerProfile(
+  patch: Partial<Pick<PlayerLegacyProfile, 'playerName' | 'emblem'>>
+): PlayerLegacyProfile {
+  const current = loadPlayerLegacy();
+  const next: PlayerLegacyProfile = {
+    ...current,
+    playerName:
+      typeof patch.playerName === 'string' && patch.playerName.trim()
+        ? patch.playerName.trim().slice(0, 32)
+        : current.playerName,
+    emblem:
+      typeof patch.emblem === 'string' && patch.emblem.trim()
+        ? patch.emblem.trim().slice(0, 32)
+        : current.emblem,
+  };
+  persistPlayerLegacy(next);
+  return next;
+}
+
+export function archiveColonyLegacy(
+  state: GameState,
+  ending?: LegacyEndingType,
+  epitaph?: string
+): PlayerLegacyProfile {
+  const current = loadPlayerLegacy();
+  const colonyId =
+    state.colonyId && state.colonyId.trim() ? state.colonyId.trim() : generateColonyId();
+  if (!state.colonyId) state.colonyId = colonyId;
+
+  const resolvedEnding: LegacyEndingType =
+    ending ?? (state.victory ? 'escaped' : state.gameOver ? 'fallen' : 'active');
+
+  const colonyPawns = state.pawns.filter((p) => p.faction === 'colony');
+  const livingColonists = colonyPawns.filter((p) => !p.dead);
+  const survivorsCount = livingColonists.length;
+  const peakPopulation = Math.max(survivorsCount, colonyPawns.length);
+  const daysSurvived = Math.max(1, Math.floor(state.day || 1));
+  const raidsDefeated = Math.max(0, state.raidsDefeated || 0);
+  const rescuedCount = colonyPawns.reduce(
+    (sum, p) => sum + (p.lifeStats?.alliesRescued ?? (p.owedLifeTo ? 1 : 0)),
+    0
+  );
+
+  const techsUnlocked: TechId[] = ALL_TECH_IDS.filter((id) => Boolean(state.research?.unlocked?.[id]));
+
+  const archive: ColonyLegacyArchive = {
+    colonyId,
+    colonyName: state.colonyName || 'New Horizon',
+    biome: state.biome || 'temperate',
+    scenario: state.scenario || 'crashlanded',
+    directorId: state.directorId || state.directorState?.directorId || 'vera',
+    daysSurvived,
+    peakPopulation,
+    survivorsCount,
+    raidsDefeated,
+    rescuedCount,
+    techsUnlocked,
+    ending: resolvedEnding,
+    archivedAt: Date.now(),
+    ...(epitaph ? { epitaph } : {}),
+  };
+
+  const prev = current.archives.find((a) => a.colonyId === colonyId);
+  const nextArchives = [archive, ...current.archives.filter((a) => a.colonyId !== colonyId)].slice(
+    0,
+    MAX_LEGACY_ARCHIVES
+  );
+
+  const biomesSet = new Set<BiomeType>(current.biomesPlayed);
+  biomesSet.add(archive.biome);
+
+  const techsSet = new Set<TechId>(current.techsDiscovered);
+  for (const t of techsUnlocked) techsSet.add(t);
+
+  const endingsSet = new Set<string>(current.endingsAchieved);
+  if (resolvedEnding !== 'active') {
+    endingsSet.add(resolvedEnding);
+  }
+
+  const next: PlayerLegacyProfile = {
+    ...current,
+    totalColonies: prev ? current.totalColonies : current.totalColonies + 1,
+    totalDaysSurvived:
+      current.totalDaysSurvived + Math.max(0, daysSurvived - (prev ? prev.daysSurvived : 0)),
+    longestRunDays: Math.max(current.longestRunDays, daysSurvived),
+    peakPopulation: Math.max(current.peakPopulation, peakPopulation),
+    totalRescued:
+      current.totalRescued + Math.max(0, rescuedCount - (prev ? prev.rescuedCount : 0)),
+    totalRaidsDefeated:
+      current.totalRaidsDefeated + Math.max(0, raidsDefeated - (prev ? prev.raidsDefeated : 0)),
+    biomesPlayed: Array.from(biomesSet),
+    techsDiscovered: Array.from(techsSet),
+    endingsAchieved: Array.from(endingsSet),
+    archives: nextArchives,
+  };
+
+  persistPlayerLegacy(next);
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Backwards-Compatible Wrappers for Legacy Callers
+// ---------------------------------------------------------------------------
+
+export function saveGameState(state: GameState, _slot?: number): boolean {
+  return saveGame(state).ok;
+}
+
+export function loadGameState(_slot?: number): LoadedSaveState | null {
+  return loadSaveGame();
+}
+
+export function getActiveSaveSlot(): number {
+  return 0;
+}
+
+export function setActiveSaveSlot(_slot: number): void {
+  // Multi-slot storage is now keyed by unique colonyId
 }

@@ -10,7 +10,47 @@ export type TerrainType =
 
 export type BiomeType = 'temperate' | 'desert' | 'tundra';
 export type DifficultyType = 'chill' | 'classic' | 'merciless';
+export type DirectorId = 'vera' | 'kestrel' | 'zero_signal';
 export type ScenarioType = 'crashlanded' | 'lost_tribe' | 'rich_explorer' | 'naked_brutality';
+export type SeasonType = 'spring' | 'summer' | 'autumn' | 'winter';
+export type PauseReason = 'manual' | 'raid' | 'modal' | 'event' | 'background' | 'victory' | 'gameover' | null;
+
+export type BodyPartSlot = 'head' | 'torso' | 'left_arm' | 'right_arm' | 'left_leg' | 'right_leg';
+export type InjurySeverity = 'healthy' | 'bruised' | 'wounded' | 'critical';
+
+export interface BodyPartState {
+  slot: BodyPartSlot;
+  hp: number;
+  maxHp: number;
+  status: InjurySeverity;
+  injuryLabel?: string;
+  bleeding: number;
+  treated: boolean;
+  treatedBy?: string;
+  infected?: boolean;
+  scarred?: boolean;
+}
+
+export interface PawnLifeStats {
+  joinedDay: number;
+  structuresBuilt: number;
+  mealsCooked: number;
+  raidersDowned: number;
+  alliesRescued: number;
+  patientsTended: number;
+  cropsHarvested: number;
+  tilesMined: number;
+  researchPoints: number;
+  expeditionsReturned: number;
+}
+
+export interface DecisionTraceEntry {
+  jobType: PawnJob['type'];
+  label: string;
+  score: number;
+  reason: string;
+  chosen?: boolean;
+}
 
 export type NaturalObjectType =
   | 'none'
@@ -28,11 +68,16 @@ export type StructureType =
   | 'spike_trap'
   | 'bed'
   | 'med_bed'
+  | 'prison_bed'
   | 'table'
   | 'shelf'
   | 'horseshoe_pin'
   | 'campfire'
   | 'stove'
+  | 'lamp'
+  | 'heater'
+  | 'cooler'
+  | 'grave'
   | 'solar_panel'
   | 'battery'
   | 'torch'
@@ -42,6 +87,8 @@ export type StructureType =
   | 'ship_reactor'
   | 'wood_floor'
   | 'stone_floor';
+
+export type PrefabId = 'cabin_4x4' | 'dorm_3bed' | 'dining_hearth' | 'pillbox_def';
 
 export type ResourceType =
   | 'wood'
@@ -83,10 +130,25 @@ export type TechId =
   | 'precision_turrets'
   | 'starship';
 
+export type EdictId =
+  | 'balanced'
+  | 'generous_rations'
+  | 'overtime'
+  | 'open_hospitality'
+  | 'martial_law';
+
+export type FactionId =
+  | 'outlander_union'
+  | 'starfarer_guild'
+  | 'bloodclaw_pirates'
+  | 'mechanoid_hive'
+  | string;
+
 export type ActiveTool =
   | { category: 'select' }
   | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct' }
   | { category: 'build'; structure: StructureType }
+  | { category: 'prefab'; prefab: PrefabId }
   | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear' };
 
 export interface Blueprint {
@@ -100,8 +162,12 @@ export interface Structure {
   hp: number;
   maxHp: number;
   quality?: 'normal' | 'masterwork';
+  qualityTitle?: string;
   cooldown?: number;
   claimedBy?: string;
+  buriedName?: string;
+  buriedEpitaph?: string;
+  isAncientSeal?: boolean;
 }
 
 export interface GroundItem {
@@ -124,6 +190,7 @@ export interface Tile {
   structure: Structure | null;
   blueprint: Blueprint | null;
   fire?: number; // 0..1 active fire intensity
+  filth?: number; // 0..1 blood/debris dirtiness
 }
 
 export interface Thought {
@@ -143,6 +210,52 @@ export interface Skills {
   medical: number;
   intellectual: number;
 }
+
+export type SkillKey = keyof Skills;
+
+export interface PawnMemory {
+  id: string;
+  kind:
+    | 'saved_life'
+    | 'fought_together'
+    | 'chat'
+    | 'insult'
+    | 'social_fight'
+    | 'romance'
+    | 'wedding'
+    | 'grief'
+    | 'masterwork'
+    | 'expedition'
+    | 'mentored'
+    | 'betrayal'
+    | 'feast'
+    | 'recruited'
+    | 'witnessed_death'
+    | 'owed_life';
+  day: number;
+  otherId?: string;
+  otherName?: string;
+  moodDelta: number;
+  opinionDelta: number;
+  expiresAt: number;
+  summary: string;
+}
+
+export interface RelationEdge {
+  opinion: number; // -100..100
+  status: 'stranger' | 'acquaintance' | 'friend' | 'rival' | 'lover' | 'spouse' | 'ex';
+  lastInteractAt: number;
+  sharedEvents: number;
+}
+
+export type SchedulePreset = 'standard' | 'night_owl' | 'workaholic' | 'leisure';
+
+export type MentalBreakType =
+  | 'daze'
+  | 'food_binge'
+  | 'insulting_spree'
+  | 'hide_in_room'
+  | 'berserk';
 
 export interface PawnJob {
   type:
@@ -166,7 +279,16 @@ export interface PawnJob {
     | 'tend'
     | 'rescue'
     | 'attack'
-    | 'wander_break';
+    | 'wander_break'
+    | 'socialize'
+    | 'hearth'
+    | 'clean'
+    | 'bury'
+    | 'warm_up'
+    | 'shelter'
+    | 'play_pet'
+    | 'visit_grave'
+    | 'social_fight';
   targetX?: number;
   targetY?: number;
   targetId?: string;
@@ -181,6 +303,8 @@ export interface Pawn {
   id: string;
   name: string;
   faction: PawnFaction;
+  factionId?: FactionId;
+  raiderRole?: 'grunt' | 'scout' | 'flanker' | 'sapper' | 'kidnapper' | 'breacher' | 'sniper' | 'looter';
   x: number;
   y: number;
   hp: number;
@@ -188,12 +312,21 @@ export interface Pawn {
   bleeding: number;
   downed: boolean;
   dead: boolean;
+  buried?: boolean;
   fleeing?: boolean;
   markedForHunt?: boolean;
   backstory?: string;
+  epithet?: string;
   age?: number;
+  isYouth?: boolean;
+  growthProgress?: number; // 0..100 for youths growing into full adults
   leavesAt?: number;
   idleWaitUntil?: number;
+  repathCooldown?: number;
+  lastAiEval?: number;
+  pinned?: boolean;
+  owedLifeTo?: string;
+  medicalRecoveryUntil?: number;
 
   // Appearance
   skinColor: string;
@@ -201,23 +334,45 @@ export interface Pawn {
   hairColor: string;
   hatColor?: string;
 
+  // Per-Limb Health, Life Journey & Explainable AI
+  bodyParts?: Record<BodyPartSlot, BodyPartState>;
+  lifeStats?: PawnLifeStats;
+  lastDecisionTrace?: DecisionTraceEntry[];
+  lastWorkReason?: string;
+
   // Needs (0..100)
   food: number;
   rest: number;
+  joy?: number;
+  social?: number;
+  comfort?: number;
   mood: number;
   targetMood: number;
   thoughts: Thought[];
+  memories?: PawnMemory[];
   mentalBreakUntil: number;
+  mentalBreakType?: MentalBreakType | null;
+  illness?: { name: string; severity: number; immunity: number } | null;
+  scars?: string[];
+  speechBubble?: { icon: string; text?: string; until: number } | null;
 
-  // Traits & Skills
+  // Traits, Secrets, Politics & Skills
   trait: string;
   traitDesc: string;
+  secretTrait?: { id: string; label: string; revealed: boolean };
+  isMayor?: boolean;
+  bondedPetId?: string;
+  mentorId?: string;
+  awayOnExpeditionId?: string | null;
   skills: Skills;
+  passions?: Record<SkillKey, 0 | 1 | 2>;
   roles: Record<RoleType, boolean>;
+  priorities?: Record<RoleType, 0 | 1 | 2 | 3 | 4>;
+  schedule?: SchedulePreset;
 
   // Combat & Gear
   weapon: WeaponType;
-  hasArmor: boolean; // Flak Vest (-35% incoming damage)
+  hasArmor: boolean; // Composite Vest (-35% incoming damage)
   hasBionic?: boolean; // Bionic Upgrade (+30% speed/work, +25 Max HP)
   drafted: boolean;
   attackCooldown: number;
@@ -238,6 +393,8 @@ export interface Projectile {
   id: string;
   x: number;
   y: number;
+  prevX?: number;
+  prevY?: number;
   vx: number;
   vy: number;
   targetX: number;
@@ -245,6 +402,7 @@ export interface Projectile {
   damage: number;
   explosiveRadius?: number;
   sourceFaction: PawnFaction;
+  sourceId?: string;
   color: string;
   life: number;
 }
@@ -294,6 +452,10 @@ export interface TraderState {
   available: boolean;
   leavesAt: number;
   name: string;
+  factionId?: FactionId;
+  stock?: Partial<Record<ResourceType, number>>;
+  traderSilver?: number;
+  visitId?: string;
 }
 
 export interface ShipLaunchState {
@@ -319,6 +481,7 @@ export interface ActiveQuest {
   needAmount: number;
   rewardSilver: number;
   rewardMed: number;
+  factionId?: FactionId;
   expiresAt: number;
 }
 
@@ -333,7 +496,7 @@ export interface CrashPodAnim {
 
 export interface PendingArrivalEvent {
   id: string;
-  kind: 'wanderer' | 'chased_refugee' | 'traveler_offer';
+  kind: 'wanderer' | 'chased_refugee' | 'traveler_offer' | 'exile_return';
   title: string;
   story: string;
   backstory: string;
@@ -343,16 +506,189 @@ export interface PendingArrivalEvent {
   giftSilver?: number;
   giftMed?: number;
   pursuersCount?: number;
+  factionId?: FactionId;
   candidate: Pawn;
+}
+
+export interface FactionState {
+  id: FactionId;
+  name: string;
+  kind: 'outlander' | 'guild' | 'pirate' | 'mech' | 'echo_colony';
+  color: string;
+  goodwill: number; // -100..100
+  strength: number; // 1..10
+  description: string;
+  isEchoColony?: boolean;
+}
+
+export interface WorldNodeChoice {
+  id: string;
+  label: string;
+  desc: string;
+  skillCheck?: SkillKey;
+  difficulty?: number;
+}
+
+export interface WorldNode {
+  id: string;
+  name: string;
+  kind: 'signal' | 'bunker' | 'ruined_city' | 'shipwreck' | 'shrine' | 'smuggler' | 'pirate_camp' | 'echo_city';
+  x: number; // 0..100 on World Map
+  y: number; // 0..100 on World Map
+  distanceDays: number;
+  risk: 'low' | 'medium' | 'high';
+  mysteryStage: number; // 0=undiscovered/clue, 1=investigated, 2=resolved
+  clueText: string;
+  discovered: boolean;
+  resolved: boolean;
+  rewardSummary: string;
+  nextNodeId?: string;
+}
+
+export interface Expedition {
+  id: string;
+  nodeId: string;
+  nodeName: string;
+  pawnIds: string[];
+  departedAt: number;
+  arrivesAt: number;
+  returnsAt: number;
+  status: 'traveling' | 'dilemma' | 'returning';
+  dilemmaTitle?: string;
+  dilemmaText?: string;
+  choices?: WorldNodeChoice[];
+  lootLog?: string;
+}
+
+export interface ColonistSuggestion {
+  id: string;
+  pawnId: string;
+  pawnName: string;
+  text: string;
+  actionKind: 'build_heater' | 'build_cooler' | 'build_desk' | 'expand_farm' | 'hold_feast' | 'recruit_ally';
+  createdAt: number;
+}
+
+export interface RaidNegotiation {
+  id: string;
+  factionId: FactionId;
+  factionName: string;
+  leaderName: string;
+  demandSilver: number;
+  raiderCount: number;
+  tacticHint: string;
+}
+
+export interface EchoColonyRecord {
+  id: string;
+  name: string;
+  biome: BiomeType;
+  dayFounded: number;
+  dayArchived: number;
+  population: number;
+  wealth: number;
+  goodwill: number;
+  legacyBonus: string;
+}
+
+export interface TimelapseFrame {
+  day: number;
+  cells: string; // compact 27x18 palette string
+}
+
+export interface EventHistoryEntry {
+  id: string;
+  day: number;
+  hour: number;
+  severity: 'info' | 'good' | 'warn' | 'danger';
+  title: string;
+  detail: string;
+  actorIds?: string[];
+  focusX?: number;
+  focusY?: number;
+}
+
+export interface ResourceFlowBucket {
+  day: number;
+  hour: number;
+  resources: Record<ResourceType, number>;
+}
+
+export interface ColonyMemorial {
+  id: string;
+  name: string;
+  backstory: string;
+  trait: string;
+  joinedDay: number;
+  diedDay: number;
+  causeOfDeath: string;
+  epitaph: string;
+  lifeStats?: PawnLifeStats;
+}
+
+export interface UndoBuildAction {
+  x: number;
+  y: number;
+  structure: StructureType;
+  refund: Partial<Record<ResourceType, number>>;
+}
+
+export interface UndoBuildBatch {
+  id: string;
+  createdAt: number;
+  label: string;
+  actions: UndoBuildAction[];
+}
+
+export interface OwedLifeArcState {
+  id: string;
+  rescuerId: string;
+  rescuerName: string;
+  savedId: string;
+  savedName: string;
+  stage: 'bonded' | 'quest_offered' | 'promised' | 'delayed' | 'resolved';
+  triggeredDay: number;
+  expiresDay?: number;
+  nodeId?: string;
+  outcome?: string;
+}
+
+export interface DirectorState {
+  directorId?: DirectorId;
+  tension: number; // 0..100
+  lastThreatAt: number;
+  lastGoodAt: number;
+  lastMajorThreatDay?: number;
+  lastRaidApproach?: string;
+  playerDefenseScore?: number;
+  manInBlackTriggered?: boolean;
+  raidMemory: {
+    lastFailedAtTrap: boolean;
+    lastFailedAtTurret: boolean;
+    raidsCount: number;
+  };
+}
+
+export interface HudPreferences {
+  reducedMotion?: boolean;
+  noShake?: boolean;
+  noHaptics?: boolean;
+  lowPerf?: boolean;
 }
 
 export interface GameState {
   version: number;
+  colonyId?: string;
+  saveRevision?: number;
   colonyName: string;
   scenario?: ScenarioType;
   openingEventTitle?: string;
   biome: BiomeType;
   difficulty: DifficultyType;
+  directorId?: DirectorId;
+  season?: SeasonType;
+  year?: number;
+  gridVersion?: number;
   width: number;
   height: number;
   tiles: Tile[][];
@@ -364,10 +700,44 @@ export interface GameState {
   floatingTexts: FloatingText[];
   crashPods?: CrashPodAnim[];
   pendingEvent?: PendingArrivalEvent | null;
+  pendingSuggestion?: ColonistSuggestion | null;
+  pendingRaidNegotiation?: RaidNegotiation | null;
+  owedLifeArc?: OwedLifeArcState | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
+  weaponStash?: Partial<Record<WeaponType, number>>;
+  batteryCharge?: number;
+  relationships?: Record<string, Record<string, RelationEdge>>;
+  factions?: FactionState[];
+  worldNodes?: WorldNode[];
+  activeExpeditions?: Expedition[];
+  worldNews?: string[];
+  marketMultipliers?: Partial<Record<ResourceType, number>>;
+  activeEdict?: EdictId;
+  mayorId?: string | null;
+  exiledNames?: Array<{ name: string; day: number; trait: string }>;
+  echoColonies?: EchoColonyRecord[];
+  timelapseFrames?: TimelapseFrame[];
+  directorState?: DirectorState;
+  autoRebuild?: boolean;
+  autoFastNight?: boolean;
+  manInBlackTriggered?: boolean;
+  lastSavedAt?: number;
+  lastPlayedRealTime?: number;
+  lastCameraX?: number;
+  lastCameraY?: number;
+  lastCameraZoom?: number;
+  pauseReason?: PauseReason;
+  pauseDetail?: string;
+  lastActiveSpeed?: 1 | 2 | 3;
   alerts: GameAlert[];
   eventLog?: string[];
+  eventHistory?: EventHistoryEntry[];
+  resourceFlowSamples?: ResourceFlowBucket[];
+  memorials?: ColonyMemorial[];
+  discoveryFlags?: Partial<Record<TechId, string>>;
+  undoStack?: UndoBuildBatch[];
+  hudPrefs?: HudPreferences;
   activeQuest?: ActiveQuest | null;
   rallyUntil?: number;
   gameTime: number;
@@ -387,5 +757,7 @@ export interface GameState {
     mealsCooked: number;
     raidersDefeated: number;
     animalsHunted: number;
+    expeditionsCompleted?: number;
+    weddingsHeld?: number;
   };
 }

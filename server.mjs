@@ -14,6 +14,10 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
 };
@@ -22,7 +26,7 @@ const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
   let filePath = path.join(DIST_DIR, urlPath === '/' ? 'index.html' : urlPath);
 
-  if (!filePath.startsWith(DIST_DIR)) {
+  if (filePath !== DIST_DIR && !filePath.startsWith(DIST_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -33,8 +37,18 @@ const server = http.createServer((req, res) => {
   }
 
   const ext = path.extname(filePath).toLowerCase();
+  const baseName = path.basename(filePath);
+  const relPath = path.relative(DIST_DIR, filePath).split(path.sep).join('/');
   const contentType = MIME[ext] || 'application/octet-stream';
-  const cacheControl = ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable';
+
+  const isNoCache =
+    ext === '.html' || baseName === 'sw.js' || baseName === 'manifest.json';
+  const isHashedAsset = relPath.startsWith('assets/');
+  const cacheControl = isNoCache
+    ? 'no-cache'
+    : isHashedAsset
+      ? 'public, max-age=31536000, immutable'
+      : 'public, max-age=3600';
 
   res.writeHead(200, {
     'Content-Type': contentType,

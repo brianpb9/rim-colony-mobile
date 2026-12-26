@@ -196,6 +196,50 @@ export const BuildIcon: React.FC<BuildIconProps> = ({ type, className = 'w-4 h-4
           <circle cx="10" cy="10" r="1.8" fill="#ecfeff" />
         </svg>
       );
+    case 'prison_bed':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="2.5" width="14" height="15" rx="2.2" fill="#475569" stroke="#1e293b" strokeWidth="1.3" />
+          <rect x="5" y="4.2" width="10" height="3.5" rx="1" fill="#e2e8f0" />
+          <rect x="5" y="8.5" width="10" height="7.2" rx="1" fill="#d97706" />
+          <line x1="7.5" y1="3" x2="7.5" y2="17" stroke="#0f172a" strokeWidth="1.2" opacity="0.65" />
+          <line x1="12.5" y1="3" x2="12.5" y2="17" stroke="#0f172a" strokeWidth="1.2" opacity="0.65" />
+        </svg>
+      );
+    case 'lamp':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <line x1="10" y1="9" x2="10" y2="16.5" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" />
+          <line x1="6.5" y1="16.5" x2="13.5" y2="16.5" stroke="#64748b" strokeWidth="2" strokeLinecap="round" />
+          <circle cx="10" cy="6.8" r="4" fill="#fde047" stroke="#ca8a04" strokeWidth="1.2" />
+          <circle cx="10" cy="6.8" r="1.8" fill="#fefce8" />
+        </svg>
+      );
+    case 'heater':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="4" width="14" height="12" rx="2" fill="#334155" stroke="#0f172a" strokeWidth="1.3" />
+          <line x1="5.5" y1="7.2" x2="14.5" y2="7.2" stroke="#fb7185" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="5.5" y1="10.2" x2="14.5" y2="10.2" stroke="#f97316" strokeWidth="1.8" strokeLinecap="round" />
+          <line x1="5.5" y1="13.2" x2="14.5" y2="13.2" stroke="#fb7185" strokeWidth="1.8" strokeLinecap="round" />
+        </svg>
+      );
+    case 'cooler':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.8" y="3.5" width="14.4" height="13" rx="2" fill="#0c4a6e" stroke="#38bdf8" strokeWidth="1.3" />
+          <path d="M10 6V14M6 10H14M7.2 7.2L12.8 12.8M12.8 7.2L7.2 12.8" stroke="#bae6fd" strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
+      );
+    case 'grave':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <path d="M5.5 16V8.5A4.5 4.5 0 0 1 14.5 8.5V16H5.5Z" fill="#94a3b8" stroke="#334155" strokeWidth="1.3" />
+          <line x1="8" y1="9" x2="12" y2="9" stroke="#334155" strokeWidth="1.2" strokeLinecap="round" />
+          <line x1="10" y1="7" x2="10" y2="12" stroke="#334155" strokeWidth="1.2" strokeLinecap="round" />
+          <rect x="3.5" y="15.5" width="13" height="2.2" rx="0.8" fill="#475569" />
+        </svg>
+      );
     default:
       return (
         <svg viewBox="0 0 20 20" className={className} fill="none">

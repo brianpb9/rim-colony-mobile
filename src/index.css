@@ -1,5 +1,28 @@
 @import "tailwindcss";
 
+:root {
+  /* Directional safe-area insets */
+  --sat: env(safe-area-inset-top, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+
+  /* RimFront Stylized Frontier Survival Palette */
+  --rf-bg: #11191C;
+  --rf-panel: #1C282D;
+  --rf-elevated: #26363B;
+  --rf-text: #F1EDE2;
+  --rf-muted: #AEC0C1;
+  --rf-gold: #E8AD55;
+  --rf-pos: #71BD88;
+  --rf-warn: #F1A543;
+  --rf-danger: #E56358;
+  --rf-danger-text: #F08076;
+  --rf-danger-solid: #B9382F;
+  --rf-info: #65B5CE;
+  --rf-research: #A799D6;
+}
+
 @layer base {
   html,
   body,
@@ -14,91 +37,184 @@
     -webkit-user-select: none;
     user-select: none;
     -webkit-tap-highlight-color: transparent;
+    background-color: var(--rf-bg);
+    color: var(--rf-text);
     font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
 }
 
-/* Custom sleek dark scrollbar for compact mobile panels */
+/* Custom sleek frontier scrollbar for compact mobile panels */
 ::-webkit-scrollbar {
   width: 4px;
   height: 4px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(14, 18, 23, 0.5);
+  background: rgba(17, 25, 28, 0.65);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(217, 155, 67, 0.35);
+  background: rgba(232, 173, 85, 0.38);
   border-radius: 9999px;
 }
 
+/* Typography utilities */
 .rim-display {
   font-family: 'Rajdhani', 'Inter', system-ui, sans-serif;
   letter-spacing: 0.04em;
 }
 
 .rim-mono {
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
-/* Authentic RimWorld beveled gunmetal & warm-brass HUD surfaces */
+.rf-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hit-44 {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Tactile opaque matte slate & forged brass HUD surfaces */
 .rim-panel {
-  background: linear-gradient(180deg, rgba(25, 31, 39, 0.94) 0%, rgba(16, 20, 26, 0.96) 100%);
-  border: 1px solid rgba(154, 168, 186, 0.22);
+  background: linear-gradient(180deg, #213036 0%, var(--rf-panel) 100%);
+  border: 1px solid rgba(174, 192, 193, 0.24);
   box-shadow:
-    inset 0 1px 0 rgba(255, 246, 230, 0.08),
-    0 10px 26px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(10px);
+    inset 0 1px 0 rgba(241, 237, 226, 0.08),
+    inset 0 -1px 0 rgba(10, 15, 18, 0.55),
+    0 10px 24px rgba(0, 0, 0, 0.45);
 }
 
 .rim-panel-warm {
-  background: linear-gradient(180deg, rgba(31, 28, 24, 0.94) 0%, rgba(18, 17, 15, 0.97) 100%);
-  border: 1px solid rgba(217, 155, 67, 0.34);
+  background: linear-gradient(180deg, #283438 0%, #1B2529 100%);
+  border: 1px solid rgba(232, 173, 85, 0.42);
   box-shadow:
-    inset 0 1px 0 rgba(255, 224, 170, 0.14),
-    0 12px 30px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(12px);
+    inset 0 1px 0 rgba(241, 224, 186, 0.14),
+    inset 0 -1px 0 rgba(12, 17, 19, 0.65),
+    0 12px 28px rgba(0, 0, 0, 0.52);
+}
+
+/* Ensure zero backdrop-filter GPU lag when blur is disabled */
+[data-blur="off"] .rim-panel,
+[data-blur="off"] .rim-panel-warm,
+[data-blur="off"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 .rim-btn-brass {
-  background: linear-gradient(180deg, #e5ae56 0%, #c6842c 100%);
-  color: #12151a;
-  border: 1px solid rgba(255, 226, 168, 0.6);
+  background: linear-gradient(180deg, #f0be6a 0%, #cf8d36 100%);
+  color: var(--rf-bg);
+  border: 1px solid rgba(255, 229, 178, 0.65);
   box-shadow:
-    inset 0 1px 0 rgba(255, 247, 224, 0.55),
-    0 4px 16px rgba(198, 132, 44, 0.35);
+    inset 0 1px 0 rgba(255, 248, 228, 0.58),
+    inset 0 -1px 0 rgba(128, 78, 18, 0.45),
+    0 4px 14px rgba(207, 141, 54, 0.32);
 }
 .rim-btn-brass:hover {
-  filter: brightness(1.07);
+  filter: brightness(1.06);
 }
 .rim-btn-brass:active {
   transform: translateY(1px);
+  filter: brightness(0.97);
 }
 
 .rim-btn-steel {
-  background: linear-gradient(180deg, rgba(38, 46, 58, 0.9) 0%, rgba(24, 30, 38, 0.94) 100%);
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  color: #e6e2d8;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, var(--rf-elevated) 0%, var(--rf-panel) 100%);
+  border: 1px solid rgba(174, 192, 193, 0.26);
+  color: var(--rf-text);
+  box-shadow:
+    inset 0 1px 0 rgba(241, 237, 226, 0.08),
+    inset 0 -1px 0 rgba(10, 15, 18, 0.48);
 }
 .rim-btn-steel:hover {
-  border-color: rgba(217, 155, 67, 0.48);
+  border-color: rgba(232, 173, 85, 0.52);
   color: #ffffff;
 }
-
-@keyframes pulseAlert {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55); }
-  50% { box-shadow: 0 0 0 7px rgba(220, 38, 38, 0); }
+.rim-btn-steel:active {
+  transform: translateY(1px);
 }
 
+.rim-btn-danger {
+  background: linear-gradient(180deg, #d55046 0%, var(--rf-danger-solid) 100%);
+  border: 1px solid rgba(240, 128, 118, 0.58);
+  color: var(--rf-text);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 214, 210, 0.28),
+    inset 0 -1px 0 rgba(92, 22, 18, 0.55),
+    0 4px 14px rgba(185, 56, 47, 0.34);
+}
+.rim-btn-danger:hover {
+  filter: brightness(1.07);
+}
+.rim-btn-danger:active {
+  transform: translateY(1px);
+  filter: brightness(0.96);
+}
+
+/* Living portrait micro-animations & danger alert pulse */
+@keyframes rfBreathe {
+  0%, 100% {
+    transform: translateY(0) scaleY(1);
+  }
+  50% {
+    transform: translateY(-1px) scaleY(1.018);
+  }
+}
+
+@keyframes rfBlink {
+  0%, 92%, 100% {
+    transform: scaleY(1);
+  }
+  95%, 97% {
+    transform: scaleY(0.08);
+  }
+}
+
+@keyframes rfPulseDanger {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(229, 99, 88, 0.58);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(229, 99, 88, 0);
+  }
+}
+
+.rf-breathe {
+  transform-origin: center bottom;
+  animation: rfBreathe 3.6s ease-in-out infinite;
+}
+
+.rf-blink {
+  transform-origin: center center;
+  animation: rfBlink 4.8s ease-in-out infinite;
+}
+
+.rf-pulse-danger,
 .animate-alert-pulse {
-  animation: pulseAlert 1.8s infinite;
+  animation: rfPulseDanger 1.7s ease-in-out infinite;
 }
 
+/* Directional safe-area padding utilities */
+.safe-top {
+  padding-top: max(0.35rem, var(--sat));
+}
+
+.safe-bottom {
+  padding-bottom: max(0.35rem, var(--sab));
+}
+
+.safe-x {
+  padding-left: max(0.5rem, var(--sal));
+  padding-right: max(0.5rem, var(--sar));
+}
+
+/* Backward-compatible horizontal + top safe padding (does not add bottom inset to top HUDs) */
 .safe-pad {
-  padding-left: max(0.5rem, env(safe-area-inset-left));
-  padding-right: max(0.5rem, env(safe-area-inset-right));
-  padding-top: max(0.35rem, env(safe-area-inset-top));
-  padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
+  padding-left: max(0.5rem, var(--sal));
+  padding-right: max(0.5rem, var(--sar));
+  padding-top: max(0.35rem, var(--sat));
 }
 
 .no-scrollbar {
@@ -109,3 +225,42 @@
   display: none;
 }
 
+/* Reduced motion accessibility & battery-saver overrides */
+@media (prefers-reduced-motion: reduce) {
+  .rf-breathe,
+  .rf-blink,
+  .rf-pulse-danger,
+  .animate-alert-pulse {
+    animation: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+[data-reduced-motion="true"] .rf-breathe,
+[data-reduced-motion="true"] .rf-blink,
+[data-reduced-motion="true"] .rf-pulse-danger,
+[data-reduced-motion="true"] .animate-alert-pulse,
+.rf-breathe[data-reduced-motion="true"],
+.rf-blink[data-reduced-motion="true"],
+.rf-pulse-danger[data-reduced-motion="true"],
+.animate-alert-pulse[data-reduced-motion="true"] {
+  animation: none !important;
+}
+
+[data-reduced-motion="true"],
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
