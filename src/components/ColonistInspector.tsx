@@ -5,10 +5,13 @@ import { Pawn, RoleType, WeaponType } from '../game/types';
 
 interface ColonistInspectorProps {
   pawn: Pawn;
+  armoryUnlocked: boolean;
+  steelCount: number;
   onClose: () => void;
   onToggleDraft: (pawnId: string) => void;
   onToggleRole: (pawnId: string, role: RoleType) => void;
   onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
+  onCraftArmor: (pawnId: string) => void;
 }
 
 const NEED_BAR = (value: number, color: string) => (
@@ -22,17 +25,20 @@ const NEED_BAR = (value: number, color: string) => (
 
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   pawn,
+  armoryUnlocked,
+  steelCount,
   onClose,
   onToggleDraft,
   onToggleRole,
   onEquipWeapon,
+  onCraftArmor,
 }) => {
   const isColony = pawn.faction === 'colony';
   const hpPct = (pawn.hp / pawn.maxHp) * 100;
   const moodColor = pawn.mood >= 60 ? '#22c55e' : pawn.mood >= 32 ? '#f59e0b' : '#ef4444';
 
   return (
-    <div className="w-64 sm:w-72 bg-slate-900/92 backdrop-blur-md border border-slate-700/80 rounded-xl p-2.5 shadow-2xl text-slate-100 pointer-events-auto">
+    <div className="w-64 sm:w-72 bg-slate-900/94 backdrop-blur-md border border-slate-700/80 rounded-xl p-2.5 shadow-2xl text-slate-100 pointer-events-auto">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 mb-1.5">
         <div className="flex items-center gap-2 min-w-0">
@@ -40,7 +46,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             className="w-7 h-7 rounded-full border-2 flex items-center justify-center shrink-0 text-xs font-bold"
             style={{
               backgroundColor: pawn.shirtColor,
-              borderColor: isColony ? moodColor : '#ef4444',
+              borderColor: isColony ? moodColor : pawn.faction === 'wildlife' ? '#f59e0b' : '#ef4444',
             }}
           >
             {pawn.name.slice(0, 2)}
@@ -111,10 +117,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         )}
       </div>
 
-      {/* Draft & Weapon Row */}
       {isColony && !pawn.dead && (
         <>
-          <div className="flex items-center gap-1.5 mb-2">
+          <div className="flex items-center gap-1.5 mb-1.5">
             <button
               onClick={() => onToggleDraft(pawn.id)}
               disabled={pawn.downed}
@@ -125,7 +130,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               }`}
             >
               <Crosshair className="w-3.5 h-3.5" />
-              {pawn.drafted ? 'DRAFTED (Tap Map)' : 'Draft'}
+              {pawn.drafted ? 'DRAFTED' : 'Draft'}
             </button>
 
             <select
@@ -142,18 +147,30 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </select>
           </div>
 
+          {/* Flak Armor Status / Craft */}
+          {pawn.hasArmor ? (
+            <div className="flex items-center gap-1 text-[10px] text-amber-300 bg-amber-950/50 border border-amber-700/50 rounded px-2 py-0.5 mb-1.5">
+              <Shield className="w-3 h-3" /> Flak Vest Equipped (-35% dmg)
+            </div>
+          ) : armoryUnlocked ? (
+            <button
+              onClick={() => onCraftArmor(pawn.id)}
+              disabled={steelCount < 15}
+              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-bold bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
+            >
+              Craft Flak Vest (15 Steel)
+            </button>
+          ) : null}
+
           {pawn.drafted && pawn.inCover && (
-            <div className="flex items-center gap-1 text-[10px] text-sky-300 bg-sky-950/60 border border-sky-800/60 rounded px-2 py-0.5 mb-2">
+            <div className="flex items-center gap-1 text-[10px] text-sky-300 bg-sky-950/60 border border-sky-800/60 rounded px-2 py-0.5 mb-1.5">
               <Shield className="w-3 h-3" /> In Cover (-55% enemy accuracy)
             </div>
           )}
 
-          {/* Streamlined Polytopia-style Role Toggles */}
+          {/* Streamlined Role Toggles */}
           <div className="mb-1.5">
-            <div className="text-[9px] uppercase tracking-wider text-slate-400 mb-1">
-              Work Roles (Tap to Toggle)
-            </div>
-            <div className="grid grid-cols-3 gap-1">
+            <div className="grid grid-cols-4 gap-1">
               {(Object.keys(ROLE_LABELS) as RoleType[]).map((role) => {
                 const active = pawn.roles[role];
                 const meta = ROLE_LABELS[role];
@@ -161,14 +178,14 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                   <button
                     key={role}
                     onClick={() => onToggleRole(pawn.id, role)}
-                    className={`py-1 px-1.5 rounded text-[10px] font-semibold border transition ${
+                    className={`py-0.5 px-1 rounded text-[9px] font-semibold border transition ${
                       active
                         ? 'bg-slate-800 text-white border-slate-500'
                         : 'bg-slate-950/50 text-slate-500 border-slate-800'
                     }`}
                   >
                     <span
-                      className="inline-block w-1.5 h-1.5 rounded-full mr-1"
+                      className="inline-block w-1.5 h-1.5 rounded-full mr-0.5"
                       style={{ backgroundColor: active ? meta.color : '#475569' }}
                     />
                     {meta.short}
@@ -178,7 +195,6 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </div>
           </div>
 
-          {/* Active Thoughts */}
           {pawn.thoughts.length > 0 && (
             <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-800">
               {pawn.thoughts.slice(0, 3).map((t) => (

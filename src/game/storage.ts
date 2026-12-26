@@ -1,6 +1,6 @@
 import { GameState } from './types';
 
-const SAVE_KEY = 'rimfront_colony_save_v1';
+const SAVE_KEY = 'rimfront_colony_save_v2';
 
 export function saveGameState(state: GameState): boolean {
   try {
@@ -16,7 +16,13 @@ export function loadGameState(): GameState | null {
     const raw = localStorage.getItem(SAVE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GameState;
-    if (parsed && parsed.version === 1 && Array.isArray(parsed.tiles) && Array.isArray(parsed.pawns)) {
+    if (
+      parsed &&
+      parsed.version === 2 &&
+      Array.isArray(parsed.tiles) &&
+      Array.isArray(parsed.pawns) &&
+      parsed.research
+    ) {
       return parsed;
     }
     return null;

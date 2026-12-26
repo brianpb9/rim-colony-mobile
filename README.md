@@ -1,21 +1,22 @@
 # RimFront — Mobile Colony Survival
 
-Game colony survival terinspirasi **RimWorld**, dirancang khusus untuk dimainkan nyaman di **mobile landscape** (touch-first, kontrol ringkas ala *Polytopia*, tanpa mengorbankan kedalaman mekanik RimWorld).
+Game colony survival terinspirasi **RimWorld**, dirancang khusus untuk **mobile landscape** (touch-first, alur ringkas ala *Polytopia*, dengan kedalaman mekanik RimWorld).
 
-## Fitur Utama
-- **3 Crash-Landed Colonists**: Masing-masing punya trait (*Optimist*, *Fast Walker*, *Industrious*, *Trigger-Happy*, *Tough*, *Iron Stomach*), skill, senjata, dan kepribadian unik.
-- **Needs, Mood & Mental Break**: Kelola lapar, tidur, rasa sakit, dan *thoughts* (makan hangat, tidur di kasur vs lantai, menang raid). Mood rendah memicu *Mental Break* (Daze + Catharsis).
-- **AI Pekerjaan Otomatis + Role Toggle 1-Tap**: Colonist otomatis menebang, menambang batu/besi, bertani padi, memasak di campfire/stove, membangun blueprint, mengangkut loot ke stockpile, hingga menyelamatkan & mengobati teman yang terluka.
-- **Tactical Draft & Cover Combat**: Mode **Draft** per colonist atau **Draft All**, sistem **Cover** di balik Sandbag/Wall (-55% akurasi musuh), **Auto-Turret**, serta sistem *Downed* & *Rescue*.
-- **AI Storyteller & Siklus Siang/Malam**: Event acak (Pirate Raid, Manhunter Pack, Cargo Pods, Wanderer Joins, Refreshing Rain), siklus 24 jam dengan pencahayaan api unggun/obor, dan kontrol kecepatan (`||`, `1x`, `2x`, `3x`).
-- **Kontrol Mobile Landscape**: 1-jari pan, 2-jari pinch-to-zoom, drag-to-paint untuk Orders/Build/Zones, auto-save ke `localStorage`, dan PWA manifest landscape.
+## Fitur Lengkap
+- **3 Crash-Landed Colonists**: Trait unik (*Optimist*, *Fast Walker*, *Industrious*, *Trigger-Happy*, *Tough*, *Iron Stomach*), skill, senjata, dan **Flak Armor Vest** (-35% damage).
+- **Needs, Mood & Mental Break**: Lapar, tidur, rasa sakit, *thoughts* dinamis, serta *Mental Break* (*Daze* + *Catharsis*).
+- **AI Pekerjaan Otomatis + 7 Role Toggle 1-Tap**: *Build, Mine, Grow, Cook, Doc, Haul, Tech* — tebang kayu, tambang batu/steel, bertani padi, berburu rusa liar (*Hunt*), memasak, membangun blueprint, meneliti teknologi, dan menyelamatkan colonist yang *Downed*.
+- **Tactical Draft, Cover & Auto-Turret**: Mode **Draft** + *weapon range ring*, sistem **Cover** di balik Sandbag/Wall (-55% akurasi musuh), **Connected Auto-Tiled Walls**, dan **Auto-Turret** (bisa di-upgrade dengan *Precision Turrets*).
+- **Research Tree & Starship Escape Endgame**: Bangun *Research Desk* untuk membuka 5 teknologi hingga **Escape Ship Reactor** — aktifkan peluncuran dan tahan 3 gelombang Pirate Raid terakhir untuk menang!
+- **Orbital Trader & Silver**: Event pedagang orbital (atau panggil via *Hail*) untuk jual-beli resource dengan Silver.
+- **Mobile Landscape Polish**: Tactical Minimap di sudut kanan bawah, Milestone Quest Tracker, efek suara procedural Web Audio, auto-save `localStorage`, dan PWA manifest landscape.
 
 ## Menjalankan Secara Lokal
 ```bash
 npm install
 npm run dev
 ```
-Untuk build produksi:
+Build produksi:
 ```bash
 npm run build
 ```

@@ -18,7 +18,18 @@ class SoundManager {
   }
 
   public play(
-    type: 'click' | 'build' | 'chop' | 'mine' | 'shoot' | 'hit' | 'alert' | 'good' | 'draft'
+    type:
+      | 'click'
+      | 'build'
+      | 'chop'
+      | 'mine'
+      | 'shoot'
+      | 'hit'
+      | 'alert'
+      | 'good'
+      | 'draft'
+      | 'trade'
+      | 'victory'
   ) {
     const ctx = this.ensureCtx();
     if (!ctx) return;
@@ -70,7 +81,7 @@ class SoundManager {
         osc.type = 'sawtooth';
         osc.frequency.setValueAtTime(420, now);
         osc.frequency.exponentialRampToValueAtTime(90, now + 0.09);
-        gain.gain.setValueAtTime(0.07, now);
+        gain.gain.setValueAtTime(0.065, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
         osc.start(now);
         osc.stop(now + 0.105);
@@ -93,6 +104,15 @@ class SoundManager {
         osc.start(now);
         osc.stop(now + 0.17);
         break;
+      case 'trade':
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1174.66, now + 0.07);
+        gain.gain.setValueAtTime(0.07, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.start(now);
+        osc.stop(now + 0.24);
+        break;
       case 'alert':
         osc.type = 'sawtooth';
         osc.frequency.setValueAtTime(440, now);
@@ -112,6 +132,17 @@ class SoundManager {
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
         osc.start(now);
         osc.stop(now + 0.34);
+        break;
+      case 'victory':
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(523.25, now);
+        osc.frequency.setValueAtTime(659.25, now + 0.1);
+        osc.frequency.setValueAtTime(783.99, now + 0.2);
+        osc.frequency.setValueAtTime(1046.5, now + 0.32);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+        osc.start(now);
+        osc.stop(now + 0.72);
         break;
     }
   }

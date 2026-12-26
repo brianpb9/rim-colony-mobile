@@ -26,6 +26,8 @@ export type StructureType =
   | 'stove'
   | 'torch'
   | 'turret'
+  | 'research_bench'
+  | 'ship_reactor'
   | 'wood_floor'
   | 'stone_floor';
 
@@ -35,7 +37,8 @@ export type ResourceType =
   | 'stone'
   | 'raw_food'
   | 'meal'
-  | 'medicine';
+  | 'medicine'
+  | 'silver';
 
 export type ZoneType = 'none' | 'stockpile' | 'grow';
 
@@ -47,7 +50,8 @@ export type RoleType =
   | 'grower'
   | 'cook'
   | 'doctor'
-  | 'hauler';
+  | 'hauler'
+  | 'researcher';
 
 export type WeaponType =
   | 'fists'
@@ -58,17 +62,22 @@ export type WeaponType =
   | 'rifle'
   | 'smg';
 
-export type ToolCategory = 'select' | 'orders' | 'build' | 'zones';
+export type TechId =
+  | 'stonecutting'
+  | 'armory'
+  | 'medicine_craft'
+  | 'precision_turrets'
+  | 'starship';
 
 export type ActiveTool =
   | { category: 'select' }
-  | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'cancel' | 'deconstruct' }
+  | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct' }
   | { category: 'build'; structure: StructureType }
   | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear' };
 
 export interface Blueprint {
   structure: StructureType;
-  progress: number; // 0..workRequired
+  progress: number;
   workRequired: number;
 }
 
@@ -76,8 +85,8 @@ export interface Structure {
   type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>;
   hp: number;
   maxHp: number;
-  cooldown?: number; // for turrets
-  claimedBy?: string; // pawn id
+  cooldown?: number;
+  claimedBy?: string;
 }
 
 export interface GroundItem {
@@ -94,7 +103,7 @@ export interface Tile {
   terrain: TerrainType;
   natural: NaturalObjectType;
   naturalHp: number;
-  cropGrowth: number; // 0..1 for crop_rice / berry_bush
+  cropGrowth: number;
   zone: ZoneType;
   designation: DesignationType;
   structure: Structure | null;
@@ -105,17 +114,18 @@ export interface Thought {
   id: string;
   label: string;
   moodDelta: number;
-  expiresAt: number; // gameTime seconds
+  expiresAt: number;
 }
 
 export interface Skills {
-  shooting: number; // 1..15
+  shooting: number;
   melee: number;
   construction: number;
   mining: number;
   growing: number;
   cooking: number;
   medical: number;
+  intellectual: number;
 }
 
 export interface PawnJob {
@@ -125,10 +135,12 @@ export interface PawnJob {
     | 'chop'
     | 'mine'
     | 'harvest'
+    | 'hunt'
     | 'sow'
     | 'build'
     | 'deconstruct'
     | 'cook'
+    | 'research'
     | 'haul'
     | 'eat'
     | 'sleep'
@@ -138,22 +150,24 @@ export interface PawnJob {
     | 'wander_break';
   targetX?: number;
   targetY?: number;
-  targetId?: string; // pawn or item id
+  targetId?: string;
   progress?: number;
+  progressMax?: number;
   label: string;
 }
 
 export interface Pawn {
   id: string;
   name: string;
-  faction: 'colony' | 'raider' | 'animal';
-  x: number; // tile-space float
+  faction: 'colony' | 'raider' | 'animal' | 'wildlife';
+  x: number;
   y: number;
   hp: number;
   maxHp: number;
-  bleeding: number; // hp lost per second
+  bleeding: number;
   downed: boolean;
   dead: boolean;
+  markedForHunt?: boolean;
 
   // Appearance
   skinColor: string;
@@ -167,7 +181,7 @@ export interface Pawn {
   mood: number;
   targetMood: number;
   thoughts: Thought[];
-  mentalBreakUntil: number; // gameTime
+  mentalBreakUntil: number;
 
   // Traits & Skills
   trait: string;
@@ -175,8 +189,9 @@ export interface Pawn {
   skills: Skills;
   roles: Record<RoleType, boolean>;
 
-  // Combat
+  // Combat & Gear
   weapon: WeaponType;
+  hasArmor: boolean; // Flak Vest (-35% incoming damage)
   drafted: boolean;
   attackCooldown: number;
   draftTargetX?: number;
@@ -188,7 +203,7 @@ export interface Pawn {
   path: Array<{ x: number; y: number }>;
   job: PawnJob;
   carrying?: { type: ResourceType; amount: number } | null;
-  facing: number; // radians
+  facing: number;
   bobPhase: number;
 }
 
@@ -201,7 +216,7 @@ export interface Projectile {
   targetX: number;
   targetY: number;
   damage: number;
-  sourceFaction: 'colony' | 'raider' | 'animal';
+  sourceFaction: 'colony' | 'raider' | 'animal' | 'wildlife';
   color: string;
   life: number;
 }
@@ -241,6 +256,25 @@ export interface WeatherState {
   endsAt: number;
 }
 
+export interface ResearchState {
+  activeTech: TechId | null;
+  progress: Record<TechId, number>;
+  unlocked: Record<TechId, boolean>;
+}
+
+export interface TraderState {
+  available: boolean;
+  leavesAt: number;
+  name: string;
+}
+
+export interface ShipLaunchState {
+  active: boolean;
+  progress: number; // 0..100
+  nextWaveAt: number;
+  wavesSpawned: number;
+}
+
 export interface GameState {
   version: number;
   colonyName: string;
@@ -254,17 +288,22 @@ export interface GameState {
   floatingTexts: FloatingText[];
   resources: Record<ResourceType, number>;
   alerts: GameAlert[];
-  gameTime: number; // total elapsed game seconds
+  gameTime: number;
   day: number;
-  hour: number; // 0..24
+  hour: number;
   speed: 0 | 1 | 2 | 3;
   weather: WeatherState;
+  research: ResearchState;
+  trader: TraderState;
+  shipLaunch: ShipLaunchState;
   nextEventAt: number;
   raidsDefeated: number;
   gameOver: boolean;
+  victory: boolean;
   stats: {
     structuresBuilt: number;
     mealsCooked: number;
     raidersDefeated: number;
+    animalsHunted: number;
   };
 }

@@ -1,26 +1,27 @@
-import { ResourceType, RoleType, StructureType, WeaponType } from './types';
+import { ResourceType, RoleType, StructureType, TechId, WeaponType } from './types';
 
 export const MAP_WIDTH = 54;
 export const MAP_HEIGHT = 36;
 export const TILE_SIZE = 40;
 
-// 1 game day = 120 real seconds at 1x speed (40s at 3x) — snappy for mobile sessions
+// 1 game day = 120 real seconds at 1x speed (38s at 3x)
 export const SECONDS_PER_DAY = 120;
 
 export interface StructureDef {
   id: StructureType;
   name: string;
   shortName: string;
-  category: 'structure' | 'furniture' | 'defense' | 'floor';
+  category: 'structure' | 'furniture' | 'defense' | 'floor' | 'special';
   cost: Partial<Record<ResourceType, number>>;
   maxHp: number;
   work: number;
   walkable: boolean;
   moveCost: number;
-  cover: number; // 0..1 hit reduction
+  cover: number;
   lightRadius: number;
   description: string;
   color: string;
+  requiresTech?: TechId;
 }
 
 export const STRUCTURES: Record<StructureType, StructureDef> = {
@@ -31,12 +32,12 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'structure',
     cost: { wood: 5 },
     maxHp: 140,
-    work: 2.2,
+    work: 2.0,
     walkable: false,
     moveCost: 999,
     cover: 0.72,
     lightRadius: 0,
-    description: 'Blocks enemies and protects your base.',
+    description: 'Blocks enemies and encloses warm rooms.',
     color: '#8b5a2b',
   },
   stone_wall: {
@@ -45,11 +46,11 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     shortName: 'Stone',
     category: 'structure',
     cost: { stone: 5 },
-    maxHp: 320,
-    work: 3.8,
+    maxHp: 340,
+    work: 3.4,
     walkable: false,
     moveCost: 999,
-    cover: 0.8,
+    cover: 0.82,
     lightRadius: 0,
     description: 'Fortified wall with high HP.',
     color: '#7c8594',
@@ -61,9 +62,9 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'structure',
     cost: { wood: 12 },
     maxHp: 110,
-    work: 2.5,
+    work: 2.2,
     walkable: true,
-    moveCost: 1.3,
+    moveCost: 1.25,
     cover: 0.3,
     lightRadius: 0,
     description: 'Colonists pass freely; raiders must break it.',
@@ -76,7 +77,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'furniture',
     cost: { wood: 18 },
     maxHp: 90,
-    work: 3.0,
+    work: 2.8,
     walkable: true,
     moveCost: 1.25,
     cover: 0.15,
@@ -91,7 +92,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'furniture',
     cost: { steel: 15, wood: 12 },
     maxHp: 120,
-    work: 4.0,
+    work: 3.8,
     walkable: true,
     moveCost: 1.25,
     cover: 0.15,
@@ -106,7 +107,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'furniture',
     cost: { wood: 12 },
     maxHp: 70,
-    work: 2.0,
+    work: 1.8,
     walkable: true,
     moveCost: 1.4,
     cover: 0,
@@ -121,13 +122,28 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'furniture',
     cost: { steel: 22, wood: 10 },
     maxHp: 140,
-    work: 4.5,
+    work: 4.0,
     walkable: false,
     moveCost: 999,
     cover: 0.35,
     lightRadius: 2.5,
     description: 'Cooks Meals 2x faster with +4 Mood bonus.',
     color: '#64748b',
+  },
+  research_bench: {
+    id: 'research_bench',
+    name: 'Research Desk',
+    shortName: 'Desk',
+    category: 'special',
+    cost: { wood: 25, steel: 15 },
+    maxHp: 110,
+    work: 4.2,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.25,
+    lightRadius: 2,
+    description: 'Unlocks RimWorld Tech Tree & Escape Ship!',
+    color: '#a855f7',
   },
   torch: {
     id: 'torch',
@@ -136,7 +152,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'furniture',
     cost: { wood: 8 },
     maxHp: 50,
-    work: 1.2,
+    work: 1.1,
     walkable: true,
     moveCost: 1.05,
     cover: 0,
@@ -151,7 +167,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'defense',
     cost: { wood: 4, stone: 3 },
     maxHp: 180,
-    work: 2.0,
+    work: 1.8,
     walkable: true,
     moveCost: 1.8,
     cover: 0.6,
@@ -166,13 +182,29 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'defense',
     cost: { steel: 32, wood: 10 },
     maxHp: 160,
-    work: 5.5,
+    work: 5.0,
     walkable: false,
     moveCost: 999,
     cover: 0.35,
     lightRadius: 2.5,
     description: 'Automatically shoots nearby raiders!',
     color: '#38bdf8',
+  },
+  ship_reactor: {
+    id: 'ship_reactor',
+    name: 'Ship Reactor',
+    shortName: 'Ship',
+    category: 'special',
+    cost: { steel: 90, wood: 40, stone: 30 },
+    maxHp: 450,
+    work: 8.0,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.5,
+    lightRadius: 7.0,
+    description: 'Endgame! Build & defend during launch to win.',
+    color: '#22d3ee',
+    requiresTech: 'starship',
   },
   wood_floor: {
     id: 'wood_floor',
@@ -181,7 +213,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'floor',
     cost: { wood: 2 },
     maxHp: 100,
-    work: 0.9,
+    work: 0.8,
     walkable: true,
     moveCost: 0.82,
     cover: 0,
@@ -196,7 +228,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     category: 'floor',
     cost: { stone: 2 },
     maxHp: 150,
-    work: 1.1,
+    work: 1.0,
     walkable: true,
     moveCost: 0.8,
     cover: 0,
@@ -206,13 +238,65 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
   },
 };
 
+export interface TechDef {
+  id: TechId;
+  name: string;
+  cost: number; // research points
+  description: string;
+  effectSummary: string;
+  color: string;
+}
+
+export const TECH_TREE: TechDef[] = [
+  {
+    id: 'stonecutting',
+    name: 'Advanced Mining',
+    cost: 40,
+    description: 'Improved drills and stone masonry techniques.',
+    effectSummary: '+50% Steel & Stone yield when mining.',
+    color: '#94a3b8',
+  },
+  {
+    id: 'armory',
+    name: 'Flak Armory',
+    cost: 55,
+    description: 'Craft protective Flak Vests for your colonists.',
+    effectSummary: 'Colonists can equip Flak Armor (-35% dmg).',
+    color: '#f59e0b',
+  },
+  {
+    id: 'medicine_craft',
+    name: 'Field Medicine',
+    cost: 55,
+    description: 'Better triage and herbal poultices.',
+    effectSummary: '+50% healing speed & +4 Medicine grant.',
+    color: '#ef4444',
+  },
+  {
+    id: 'precision_turrets',
+    name: 'Precision Turrets',
+    cost: 70,
+    description: 'Smart optical targeting for Auto-Turrets.',
+    effectSummary: '+40% Turret damage & +3 tile range.',
+    color: '#38bdf8',
+  },
+  {
+    id: 'starship',
+    name: 'Starship Escape',
+    cost: 100,
+    description: 'Design an orbital Escape Ship Reactor.',
+    effectSummary: 'Unlocks Ship Reactor to win the game!',
+    color: '#22d3ee',
+  },
+];
+
 export interface WeaponDef {
   id: WeaponType;
   name: string;
-  range: number; // tiles
+  range: number;
   damage: number;
-  cooldown: number; // seconds
-  accuracy: number; // 0..1 base
+  cooldown: number;
+  accuracy: number;
   projectileSpeed: number;
   color: string;
   melee: boolean;
@@ -305,6 +389,7 @@ export const ROLE_LABELS: Record<RoleType, { label: string; short: string; color
   cook: { label: 'Cook', short: 'Cook', color: '#fb923c' },
   doctor: { label: 'Doctor', short: 'Doc', color: '#ef4444' },
   hauler: { label: 'Hauler', short: 'Haul', color: '#38bdf8' },
+  researcher: { label: 'Research', short: 'Tech', color: '#a855f7' },
 };
 
 export const COLONIST_FIRST_NAMES = [
@@ -357,8 +442,26 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'med_bed',
   'campfire',
   'stove',
+  'research_bench',
   'torch',
   'turret',
+  'ship_reactor',
   'wood_floor',
   'stone_floor',
+];
+
+export interface TradeOffer {
+  id: string;
+  label: string;
+  give: { type: ResourceType; amount: number };
+  receive: { type: ResourceType; amount: number };
+}
+
+export const TRADE_OFFERS: TradeOffer[] = [
+  { id: 'sell_wood', label: 'Sell 40 Wood', give: { type: 'wood', amount: 40 }, receive: { type: 'silver', amount: 45 } },
+  { id: 'sell_stone', label: 'Sell 30 Stone', give: { type: 'stone', amount: 30 }, receive: { type: 'silver', amount: 50 } },
+  { id: 'sell_meals', label: 'Sell 5 Meals', give: { type: 'meal', amount: 5 }, receive: { type: 'silver', amount: 60 } },
+  { id: 'buy_steel', label: 'Buy 35 Steel', give: { type: 'silver', amount: 65 }, receive: { type: 'steel', amount: 35 } },
+  { id: 'buy_meds', label: 'Buy 4 Medicine', give: { type: 'silver', amount: 70 }, receive: { type: 'medicine', amount: 4 } },
+  { id: 'buy_meals', label: 'Buy 6 Meals', give: { type: 'silver', amount: 55 }, receive: { type: 'meal', amount: 6 } },
 ];

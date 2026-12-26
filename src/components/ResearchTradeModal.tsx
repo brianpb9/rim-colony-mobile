@@ -1,0 +1,190 @@
+import React from 'react';
+import { CheckCircle2, Coins, FlaskConical, Radio, X } from 'lucide-react';
+import { TECH_TREE, TRADE_OFFERS } from '../game/constants';
+import { GameState, TechId } from '../game/types';
+
+interface ResearchTradeModalProps {
+  tab: 'research' | 'trade';
+  setTab: (t: 'research' | 'trade') => void;
+  state: GameState;
+  hasResearchDesk: boolean;
+  onSelectTech: (id: TechId) => void;
+  onTrade: (offerId: string) => void;
+  onHailTrader: () => void;
+  onClose: () => void;
+}
+
+export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
+  tab,
+  setTab,
+  state,
+  hasResearchDesk,
+  onSelectTech,
+  onTrade,
+  onHailTrader,
+  onClose,
+}) => {
+  return (
+    <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-40 flex items-center justify-center p-3">
+      <div className="w-full max-w-xl max-h-[88vh] flex flex-col bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
+        {/* Header Tabs */}
+        <div className="flex items-center justify-between px-3 py-2 bg-slate-950/70 border-b border-slate-800">
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setTab('research')}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition ${
+                tab === 'research'
+                  ? 'bg-purple-500 text-slate-950'
+                  : 'bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              Research Tree
+            </button>
+            <button
+              onClick={() => setTab('trade')}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition ${
+                tab === 'trade'
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Coins className="w-3.5 h-3.5" />
+              Orbital Trader
+              {state.trader.available && (
+                <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              )}
+            </button>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-1 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+            aria-label="Close panel"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-3 overflow-y-auto flex-1">
+          {tab === 'research' && (
+            <div>
+              {!hasResearchDesk && (
+                <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-purple-950/60 border border-purple-700/60 text-purple-200 text-[11px]">
+                  Tip: Build a <strong>Research Desk</strong> (Build → Desk) so colonists with the{' '}
+                  <strong>Tech</strong> role generate Research Points!
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {TECH_TREE.map((tech) => {
+                  const unlocked = state.research.unlocked[tech.id];
+                  const active = state.research.activeTech === tech.id;
+                  const prog = state.research.progress[tech.id] ?? 0;
+                  const pct = Math.min(100, (prog / tech.cost) * 100);
+                  return (
+                    <button
+                      key={tech.id}
+                      onClick={() => onSelectTech(tech.id)}
+                      disabled={unlocked}
+                      className={`text-left p-2.5 rounded-xl border transition ${
+                        unlocked
+                          ? 'bg-emerald-950/40 border-emerald-600/60'
+                          : active
+                            ? 'bg-purple-950/50 border-purple-400 shadow-md'
+                            : 'bg-slate-800/70 border-slate-700 hover:border-slate-500'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 mb-0.5">
+                        <span className="font-bold text-xs text-white flex items-center gap-1.5">
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: tech.color }}
+                          />
+                          {tech.name}
+                        </span>
+                        {unlocked ? (
+                          <span className="flex items-center gap-0.5 text-[10px] font-bold text-emerald-400">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Done
+                          </span>
+                        ) : active ? (
+                          <span className="text-[10px] font-bold text-purple-300">Active</span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">{tech.cost} pts</span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-300 mb-1.5">{tech.effectSummary}</p>
+                      <div className="w-full h-1.5 bg-slate-950 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: `${unlocked ? 100 : pct}%`,
+                            backgroundColor: unlocked ? '#22c55e' : '#a855f7',
+                          }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {tab === 'trade' && (
+            <div>
+              <div className="flex items-center justify-between mb-2.5 bg-slate-800/70 border border-slate-700 rounded-xl px-3 py-2">
+                <div>
+                  <div className="text-xs font-bold text-white">
+                    {state.trader.available ? state.trader.name : 'No Orbital Trader Overhead'}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {state.trader.available
+                      ? 'Instant orbital drop-pod exchange available!'
+                      : 'Wait for a passing ship or hail one now.'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-black text-amber-300 flex items-center gap-1">
+                    <Coins className="w-3.5 h-3.5" /> {state.resources.silver} Silver
+                  </span>
+                  {!state.trader.available && (
+                    <button
+                      onClick={onHailTrader}
+                      disabled={state.resources.silver < 20}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-bold disabled:opacity-40"
+                    >
+                      <Radio className="w-3 h-3" /> Hail (20 Ag)
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {TRADE_OFFERS.map((offer) => {
+                  const canDo =
+                    state.trader.available &&
+                    (state.resources[offer.give.type] ?? 0) >= offer.give.amount;
+                  return (
+                    <button
+                      key={offer.id}
+                      onClick={() => onTrade(offer.id)}
+                      disabled={!canDo}
+                      className="p-2.5 rounded-xl bg-slate-800/80 border border-slate-700 hover:border-amber-400 disabled:opacity-40 text-left transition"
+                    >
+                      <div className="text-xs font-bold text-white mb-0.5">{offer.label}</div>
+                      <div className="text-[10px] text-rose-300">
+                        Give: {offer.give.amount} {offer.give.type.replace('_', ' ')}
+                      </div>
+                      <div className="text-[10px] text-emerald-300 font-semibold">
+                        Get: +{offer.receive.amount} {offer.receive.type.replace('_', ' ')}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

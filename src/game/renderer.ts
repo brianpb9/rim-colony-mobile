@@ -1,8 +1,8 @@
-import { TILE_SIZE } from './constants';
+import { TILE_SIZE, WEAPONS } from './constants';
 import { ActiveTool, GameState, Pawn, Tile } from './types';
 
 export interface Camera {
-  x: number; // world px center
+  x: number;
   y: number;
   zoom: number;
 }
@@ -105,10 +105,8 @@ function drawNatural(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
   if (tile.natural === 'rock' || tile.natural === 'steel_ore') {
     ctx.fillStyle = tile.natural === 'steel_ore' ? '#525b68' : '#57534e';
     ctx.fillRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
-    // Top bevel
     ctx.fillStyle = tile.natural === 'steel_ore' ? '#687485' : '#6c665f';
     ctx.fillRect(px + 3, py + 3, TILE_SIZE - 8, TILE_SIZE - 10);
-    // Steel veins
     if (tile.natural === 'steel_ore') {
       ctx.fillStyle = '#93c5fd';
       ctx.fillRect(px + 8, py + 9, 8, 4);
@@ -122,15 +120,12 @@ function drawNatural(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
 
   if (tile.natural === 'tree') {
     const sway = Math.sin(time * 1.4 + tile.x * 0.9 + tile.y * 0.7) * 1.5;
-    // Shadow
     ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
     ctx.beginPath();
     ctx.ellipse(cx + 3, cy + 9, 13, 8, 0, 0, Math.PI * 2);
     ctx.fill();
-    // Trunk
     ctx.fillStyle = '#6b4423';
     ctx.fillRect(cx - 3, cy + 1, 6, 11);
-    // Canopy
     ctx.fillStyle = '#1f5e2c';
     ctx.beginPath();
     ctx.arc(cx + sway, cy - 3, 14, 0, Math.PI * 2);
@@ -177,7 +172,81 @@ function drawNatural(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
   }
 }
 
-function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: number, time: number) {
+function isWallLike(tile: Tile | undefined): boolean {
+  const t = tile?.structure?.type;
+  return t === 'wood_wall' || t === 'stone_wall' || t === 'door';
+}
+
+function drawConnectedWall(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tile: Tile,
+  px: number,
+  py: number,
+  isStone: boolean
+) {
+  const n = isWallLike(state.tiles[tile.y - 1]?.[tile.x]);
+  const s = isWallLike(state.tiles[tile.y + 1]?.[tile.x]);
+  const w = isWallLike(state.tiles[tile.y]?.[tile.x - 1]);
+  const e = isWallLike(state.tiles[tile.y]?.[tile.x + 1]);
+
+  const baseColor = isStone ? '#475569' : '#5c3a1e';
+  const topColor = isStone ? '#8491a3' : '#966334';
+  const rimColor = isStone ? '#334155' : '#3e2510';
+
+  // Drop shadow on south if open
+  if (!s) {
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.fillRect(px + 2, py + TILE_SIZE, TILE_SIZE - 4, 5);
+  }
+
+  const insetL = w ? 0 : 3;
+  const insetR = e ? 0 : 3;
+  const insetT = n ? 0 : 3;
+  const insetB = s ? 0 : 3;
+
+  ctx.fillStyle = baseColor;
+  ctx.fillRect(px + insetL, py + insetT, TILE_SIZE - insetL - insetR, TILE_SIZE - insetT - insetB);
+
+  ctx.fillStyle = topColor;
+  ctx.fillRect(
+    px + insetL + (w ? 0 : 2),
+    py + insetT + (n ? 0 : 2),
+    TILE_SIZE - insetL - insetR - (w ? 0 : 2) - (e ? 0 : 2),
+    TILE_SIZE - insetT - insetB - (n ? 0 : 2) - (s ? 0 : 5)
+  );
+
+  // Subtle exterior outline
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  if (!n) {
+    ctx.moveTo(px + insetL, py + insetT + 0.5);
+    ctx.lineTo(px + TILE_SIZE - insetR, py + insetT + 0.5);
+  }
+  if (!s) {
+    ctx.moveTo(px + insetL, py + TILE_SIZE - insetB - 0.5);
+    ctx.lineTo(px + TILE_SIZE - insetR, py + TILE_SIZE - insetB - 0.5);
+  }
+  if (!w) {
+    ctx.moveTo(px + insetL + 0.5, py + insetT);
+    ctx.lineTo(px + insetL + 0.5, py + TILE_SIZE - insetB);
+  }
+  if (!e) {
+    ctx.moveTo(px + TILE_SIZE - insetR - 0.5, py + insetT);
+    ctx.lineTo(px + TILE_SIZE - insetR - 0.5, py + TILE_SIZE - insetB);
+  }
+  ctx.stroke();
+}
+
+function drawStructure(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tile: Tile,
+  px: number,
+  py: number,
+  time: number
+) {
   const s = tile.structure;
   if (!s) return;
   const cx = px + TILE_SIZE / 2;
@@ -185,22 +254,10 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
 
   switch (s.type) {
     case 'wood_wall':
-      ctx.fillStyle = '#5c3a1e';
-      ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-      ctx.fillStyle = '#8b5a2b';
-      ctx.fillRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 6);
-      ctx.strokeStyle = '#3e2510';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+      drawConnectedWall(ctx, state, tile, px, py, false);
       break;
     case 'stone_wall':
-      ctx.fillStyle = '#475569';
-      ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-      ctx.fillStyle = '#7c8798';
-      ctx.fillRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 6);
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+      drawConnectedWall(ctx, state, tile, px, py, true);
       break;
     case 'door':
       ctx.fillStyle = '#5c3a1e';
@@ -230,10 +287,8 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
       ctx.beginPath();
       ctx.roundRect(px + 5, py + 4, TILE_SIZE - 10, TILE_SIZE - 8, 4);
       ctx.fill();
-      // Pillow
       ctx.fillStyle = '#f8fafc';
       ctx.fillRect(px + 8, py + 7, TILE_SIZE - 16, 8);
-      // Blanket
       ctx.fillStyle = s.type === 'med_bed' ? '#e2e8f0' : '#2563eb';
       ctx.fillRect(px + 8, py + 16, TILE_SIZE - 16, TILE_SIZE - 22);
       if (s.type === 'med_bed') {
@@ -244,7 +299,6 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
       break;
     case 'campfire': {
       const flicker = Math.sin(time * 12 + tile.x) * 2;
-      // Stones
       ctx.fillStyle = '#64748b';
       for (let i = 0; i < 6; i++) {
         const a = (i / 6) * Math.PI * 2;
@@ -252,7 +306,6 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
         ctx.arc(cx + Math.cos(a) * 10, cy + Math.sin(a) * 9, 4, 0, Math.PI * 2);
         ctx.fill();
       }
-      // Flame
       ctx.fillStyle = '#f97316';
       ctx.beginPath();
       ctx.arc(cx, cy, 8 + flicker * 0.4, 0, Math.PI * 2);
@@ -276,6 +329,40 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
       ctx.arc(px + 27, cy, 4, 0, Math.PI * 2);
       ctx.fill();
       break;
+    case 'research_bench': {
+      ctx.fillStyle = '#4c1d95';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 5, TILE_SIZE - 6, TILE_SIZE - 10, 5);
+      ctx.fill();
+      ctx.fillStyle = '#7c3aed';
+      ctx.fillRect(px + 6, py + 8, TILE_SIZE - 12, TILE_SIZE - 16);
+      // Glowing holo screen
+      const pulse = 0.7 + Math.sin(time * 5) * 0.25;
+      ctx.fillStyle = `rgba(192, 132, 252, ${pulse})`;
+      ctx.fillRect(px + 10, py + 11, 14, 9);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(px + 26, py + 13, 6, 12);
+      break;
+    }
+    case 'ship_reactor': {
+      const pulse = 0.65 + Math.sin(time * (state.shipLaunch.active ? 14 : 4)) * 0.35;
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.roundRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.fillStyle = `rgba(34, 211, 238, ${pulse})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ecfeff';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
     case 'torch': {
       const flicker = Math.sin(time * 14 + tile.y) * 1.4;
       ctx.fillStyle = '#78350f';
@@ -295,19 +382,18 @@ function drawStructure(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
       ctx.beginPath();
       ctx.arc(cx, cy, 12, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#38bdf8';
+      ctx.strokeStyle = state.research.unlocked.precision_turrets ? '#fbbf24' : '#38bdf8';
       ctx.lineWidth = 2;
       ctx.stroke();
       ctx.fillStyle = '#94a3b8';
       ctx.fillRect(cx - 3, cy - 14, 6, 14);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = state.research.unlocked.precision_turrets ? '#fbbf24' : '#38bdf8';
       ctx.beginPath();
       ctx.arc(cx, cy, 4, 0, Math.PI * 2);
       ctx.fill();
       break;
   }
 
-  // Damage bar on damaged structures
   if (s.hp < s.maxHp) {
     const pct = Math.max(0, s.hp / s.maxHp);
     ctx.fillStyle = 'rgba(0,0,0,0.65)';
@@ -375,10 +461,25 @@ function drawPawn(
   const py = pawn.y * TILE_SIZE;
   const bob = pawn.path.length > 0 && !pawn.downed ? Math.sin(pawn.bobPhase) * 2.2 : 0;
 
+  // Drafted weapon range circle when selected!
+  if (isSelected && pawn.faction === 'colony' && pawn.drafted && !pawn.dead) {
+    const rangePx = WEAPONS[pawn.weapon].range * TILE_SIZE;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.38)';
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.05)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.arc(px, py, rangePx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
   ctx.save();
   ctx.translate(px, py);
 
-  // Selection or Drafted ring
   if (isSelected) {
     ctx.strokeStyle = '#fde047';
     ctx.lineWidth = 2.5;
@@ -393,7 +494,6 @@ function drawPawn(
     ctx.stroke();
   }
 
-  // Shadow
   ctx.fillStyle = 'rgba(0,0,0,0.32)';
   ctx.beginPath();
   ctx.ellipse(0, 11, 10, 5, 0, 0, Math.PI * 2);
@@ -404,7 +504,6 @@ function drawPawn(
   }
 
   if (pawn.faction === 'animal') {
-    // Wolf body
     ctx.fillStyle = pawn.shirtColor;
     ctx.beginPath();
     ctx.ellipse(0, bob, 11, 7, 0, 0, Math.PI * 2);
@@ -413,17 +512,47 @@ function drawPawn(
     ctx.beginPath();
     ctx.arc(7, -2 + bob, 2, 0, Math.PI * 2);
     ctx.fill();
+  } else if (pawn.faction === 'wildlife') {
+    // Wild Deer
+    ctx.fillStyle = '#b47b48';
+    ctx.beginPath();
+    ctx.ellipse(0, 1 + bob, 11, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#925e32';
+    ctx.beginPath();
+    ctx.arc(8, -4 + bob, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    // Antlers
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(8, -8 + bob);
+    ctx.lineTo(12, -13 + bob);
+    ctx.moveTo(7, -8 + bob);
+    ctx.lineTo(4, -13 + bob);
+    ctx.stroke();
   } else {
-    // Iconic RimWorld pawn body (rounded capsule)
+    // RimWorld Pawn
     ctx.fillStyle = pawn.shirtColor;
     ctx.beginPath();
     ctx.roundRect(-8, -2 + bob, 16, 13, 6);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
 
-    // Head
+    // Flak Armor Vest overlay
+    if (pawn.hasArmor) {
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.roundRect(-7, 0 + bob, 14, 9, 3);
+      ctx.fill();
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
     ctx.fillStyle = pawn.skinColor;
     ctx.beginPath();
     ctx.arc(0, -7 + bob, 7.5, 0, Math.PI * 2);
@@ -431,19 +560,16 @@ function drawPawn(
     ctx.strokeStyle = 'rgba(0,0,0,0.45)';
     ctx.stroke();
 
-    // Hair / Raider Helmet
     ctx.fillStyle = pawn.hatColor || pawn.hairColor;
     ctx.beginPath();
     ctx.arc(0, -9 + bob, 7.2, Math.PI, Math.PI * 2);
     ctx.fill();
 
-    // Eyes
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(-3, -7 + bob, 1.8, 1.8);
     ctx.fillRect(1.5, -7 + bob, 1.8, 1.8);
 
-    // Weapon indicator when drafted or raider
-    if (pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack') {
+    if (pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt') {
       const wx = Math.cos(pawn.facing) * 10;
       const wy = Math.sin(pawn.facing) * 10;
       ctx.strokeStyle = pawn.weapon === 'rifle' ? '#e2e8f0' : pawn.weapon === 'pistol' ? '#cbd5e1' : '#f59e0b';
@@ -459,7 +585,15 @@ function drawPawn(
 
   if (pawn.dead) return;
 
-  // Cover shield badge
+  // Hunt target badge on deer
+  if (pawn.faction === 'wildlife' && pawn.markedForHunt) {
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(px, py, 14, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
   if (pawn.drafted && pawn.inCover) {
     ctx.fillStyle = '#38bdf8';
     ctx.font = 'bold 10px sans-serif';
@@ -467,7 +601,6 @@ function drawPawn(
     ctx.fillText('🛡', px + 14, py - 10);
   }
 
-  // Sleeping Zzz
   if (pawn.job.type === 'sleep') {
     const zOff = (time * 12) % 12;
     ctx.fillStyle = '#93c5fd';
@@ -476,16 +609,22 @@ function drawPawn(
     ctx.fillText('Zzz', px + 10, py - 14 - zOff * 0.5);
   }
 
-  // Mental break exclamation
-  if (pawn.mentalBreakUntil > 0 && pawn.job.type === 'wander_break') {
-    ctx.fillStyle = '#f59e0b';
-    ctx.font = 'bold 13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('!', px, py - 20);
+  // Active work progress bar above colonist
+  if (
+    pawn.faction === 'colony' &&
+    pawn.job.progress !== undefined &&
+    pawn.job.progressMax &&
+    pawn.job.progress > 0 &&
+    pawn.path.length === 0
+  ) {
+    const pct = Math.min(1, pawn.job.progress / pawn.job.progressMax);
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(px - 12, py - 28, 24, 3.5);
+    ctx.fillStyle = pawn.job.type === 'research' ? '#c084fc' : '#fbbf24';
+    ctx.fillRect(px - 12, py - 28, 24 * pct, 3.5);
   }
 
-  // HP Bar (if injured or hostile)
-  if (pawn.hp < pawn.maxHp || pawn.faction !== 'colony') {
+  if (pawn.hp < pawn.maxHp || pawn.faction === 'raider' || pawn.faction === 'animal') {
     const pct = Math.max(0, pawn.hp / pawn.maxHp);
     ctx.fillStyle = 'rgba(0,0,0,0.7)';
     ctx.fillRect(px - 14, py - 22, 28, 4);
@@ -493,22 +632,99 @@ function drawPawn(
     ctx.fillRect(px - 14, py - 22, 28 * pct, 4);
   }
 
-  // Name pill
-  ctx.font = '600 10px Inter, sans-serif';
-  ctx.textAlign = 'center';
-  const label = pawn.name;
-  const textW = ctx.measureText(label).width + 8;
-  ctx.fillStyle =
-    pawn.faction === 'colony'
-      ? pawn.drafted
-        ? 'rgba(14, 116, 144, 0.88)'
-        : 'rgba(15, 23, 42, 0.78)'
-      : 'rgba(153, 27, 27, 0.88)';
+  if (pawn.faction !== 'wildlife' || isSelected || pawn.markedForHunt) {
+    ctx.font = '600 10px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    const label = pawn.name;
+    const textW = ctx.measureText(label).width + 8;
+    ctx.fillStyle =
+      pawn.faction === 'colony'
+        ? pawn.drafted
+          ? 'rgba(14, 116, 144, 0.88)'
+          : 'rgba(15, 23, 42, 0.78)'
+        : pawn.faction === 'wildlife'
+          ? 'rgba(120, 53, 15, 0.85)'
+          : 'rgba(153, 27, 27, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(px - textW / 2, py + 13, textW, 13, 4);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(label, px, py + 23);
+  }
+}
+
+function drawMinimap(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  camera: Camera
+) {
+  const mw = 108;
+  const mh = 72;
+  const mx = width - mw - 10;
+  const my = height - mh - 56;
+  const sx = mw / state.width;
+  const sy = mh / state.height;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.roundRect(px - textW / 2, py + 13, textW, 13, 4);
+  ctx.roundRect(mx - 3, my - 3, mw + 6, mh + 6, 8);
   ctx.fill();
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillText(label, px, py + 23);
+  ctx.stroke();
+
+  // Terrain & Structures
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) {
+      const t = state.tiles[y][x];
+      if (t.structure) {
+        ctx.fillStyle = t.structure.type === 'ship_reactor' ? '#22d3ee' : '#e2e8f0';
+      } else if (t.natural === 'rock' || t.natural === 'steel_ore') {
+        ctx.fillStyle = t.natural === 'steel_ore' ? '#60a5fa' : '#57534e';
+      } else if (t.terrain === 'water') {
+        ctx.fillStyle = '#256091';
+      } else if (t.zone === 'grow') {
+        ctx.fillStyle = '#22c55e';
+      } else if (t.zone === 'stockpile') {
+        ctx.fillStyle = '#0284c7';
+      } else {
+        ctx.fillStyle = '#365a2e';
+      }
+      ctx.fillRect(mx + x * sx, my + y * sy, sx + 0.4, sy + 0.4);
+    }
+  }
+
+  // Pawns
+  for (const p of state.pawns) {
+    if (p.dead) continue;
+    ctx.fillStyle =
+      p.faction === 'colony'
+        ? '#4ade80'
+        : p.faction === 'wildlife'
+          ? '#fbbf24'
+          : '#ef4444';
+    ctx.beginPath();
+    ctx.arc(mx + p.x * sx, my + p.y * sy, p.faction === 'colony' ? 2.4 : 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Camera Viewport Box
+  const viewW = (width / camera.zoom / TILE_SIZE) * sx;
+  const viewH = (height / camera.zoom / TILE_SIZE) * sy;
+  const viewX = mx + (camera.x / TILE_SIZE) * sx - viewW / 2;
+  const viewY = my + (camera.y / TILE_SIZE) * sy - viewH / 2;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(
+    Math.max(mx, viewX),
+    Math.max(my, viewY),
+    Math.min(mw, viewW),
+    Math.min(mh, viewH)
+  );
+  ctx.restore();
 }
 
 export function renderGame(
@@ -530,7 +746,6 @@ export function renderGame(
   ctx.scale(camera.zoom, camera.zoom);
   ctx.translate(-camera.x, -camera.y);
 
-  // Compute visible tile bounds
   const halfW = width / 2 / camera.zoom;
   const halfH = height / 2 / camera.zoom;
   const minX = Math.max(0, Math.floor((camera.x - halfW) / TILE_SIZE) - 1);
@@ -540,7 +755,6 @@ export function renderGame(
 
   const time = state.gameTime;
 
-  // 1. Terrain & Zones
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
       const tile = state.tiles[y][x];
@@ -551,7 +765,6 @@ export function renderGame(
     }
   }
 
-  // 2. Natural objects, Structures, Blueprints, Designations
   const lights: Array<{ x: number; y: number; r: number }> = [];
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
@@ -560,17 +773,17 @@ export function renderGame(
       const py = y * TILE_SIZE;
       if (tile.natural !== 'none') drawNatural(ctx, tile, px, py, time);
       if (tile.structure) {
-        drawStructure(ctx, tile, px, py, time);
+        drawStructure(ctx, state, tile, px, py, time);
         if (tile.structure.type === 'campfire') lights.push({ x: px + 20, y: py + 20, r: 190 });
         else if (tile.structure.type === 'torch') lights.push({ x: px + 20, y: py + 20, r: 220 });
         else if (tile.structure.type === 'stove') lights.push({ x: px + 20, y: py + 20, r: 100 });
+        else if (tile.structure.type === 'ship_reactor') lights.push({ x: px + 20, y: py + 20, r: 260 });
       }
       if (tile.blueprint) drawBlueprint(ctx, tile, px, py);
       if (tile.designation !== 'none') drawDesignation(ctx, tile, px, py);
     }
   }
 
-  // 3. Ground Items
   for (const item of state.groundItems) {
     const ix = item.x * TILE_SIZE;
     const iy = item.y * TILE_SIZE;
@@ -579,11 +792,13 @@ export function renderGame(
         ? '#b45309'
         : item.type === 'steel'
           ? '#64748b'
-          : item.type === 'medicine'
-            ? '#ef4444'
-            : item.type === 'meal'
-              ? '#f97316'
-              : '#22c55e';
+          : item.type === 'silver'
+            ? '#eab308'
+            : item.type === 'medicine'
+              ? '#ef4444'
+              : item.type === 'meal'
+                ? '#f97316'
+                : '#22c55e';
     ctx.beginPath();
     ctx.roundRect(ix - 8, iy - 6, 16, 12, 3);
     ctx.fill();
@@ -596,7 +811,6 @@ export function renderGame(
     ctx.fillText(String(item.amount), ix, iy + 3);
   }
 
-  // 4. Drafted / Selected movement paths
   for (const pawn of state.pawns) {
     if (pawn.dead || pawn.path.length === 0) continue;
     if (!selectedPawnIds.includes(pawn.id) && !pawn.drafted) continue;
@@ -612,14 +826,12 @@ export function renderGame(
     ctx.setLineDash([]);
   }
 
-  // 5. Pawns (sorted by Y for depth)
   const sortedPawns = [...state.pawns].sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
     if (pawn.dead && pawn.faction !== 'colony') continue;
     drawPawn(ctx, pawn, selectedPawnIds.includes(pawn.id), time);
   }
 
-  // 6. Projectiles
   for (const proj of state.projectiles) {
     ctx.strokeStyle = proj.color;
     ctx.lineWidth = 2.5;
@@ -629,7 +841,6 @@ export function renderGame(
     ctx.stroke();
   }
 
-  // 7. Particles
   for (const pt of state.particles) {
     ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
     ctx.fillStyle = pt.color;
@@ -639,7 +850,6 @@ export function renderGame(
   }
   ctx.globalAlpha = 1;
 
-  // 8. Drag-paint preview rectangle
   if (dragRect && activeTool.category !== 'select') {
     const rx0 = Math.min(dragRect.x0, dragRect.x1) * TILE_SIZE;
     const ry0 = Math.min(dragRect.y0, dragRect.y1) * TILE_SIZE;
@@ -652,21 +862,20 @@ export function renderGame(
     ctx.strokeRect(rx0, ry0, rw, rh);
   }
 
-  // 9. Warm light glow halos at dusk/night
   const hour = state.hour;
   let darkness = 0;
   if (hour >= 20 || hour < 5) {
-    darkness = 0.46;
+    darkness = 0.45;
   } else if (hour >= 18 && hour < 20) {
-    darkness = ((hour - 18) / 2) * 0.46;
+    darkness = ((hour - 18) / 2) * 0.45;
   } else if (hour >= 5 && hour < 7) {
-    darkness = ((7 - hour) / 2) * 0.46;
+    darkness = ((7 - hour) / 2) * 0.45;
   }
 
   if (darkness > 0.05) {
     for (const l of lights) {
       const grad = ctx.createRadialGradient(l.x, l.y, 10, l.x, l.y, l.r);
-      grad.addColorStop(0, 'rgba(255, 190, 92, 0.25)');
+      grad.addColorStop(0, 'rgba(255, 190, 92, 0.28)');
       grad.addColorStop(1, 'rgba(255, 190, 92, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
@@ -675,7 +884,6 @@ export function renderGame(
     }
   }
 
-  // 10. Floating Texts
   for (const ft of state.floatingTexts) {
     ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
     ctx.font = 'bold 12px Inter, sans-serif';
@@ -689,13 +897,11 @@ export function renderGame(
 
   ctx.restore();
 
-  // Screen-space Day/Night ambient tint
   if (darkness > 0.01) {
     ctx.fillStyle = `rgba(10, 18, 38, ${darkness})`;
     ctx.fillRect(0, 0, width, height);
   }
 
-  // Screen-space Rain effect
   if (state.weather.type === 'rain') {
     ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
     ctx.lineWidth = 1.2;
@@ -709,4 +915,7 @@ export function renderGame(
     }
     ctx.stroke();
   }
+
+  // Tactical Minimap in bottom-right corner
+  drawMinimap(ctx, width, height, state, camera);
 }

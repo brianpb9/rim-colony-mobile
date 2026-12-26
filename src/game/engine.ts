@@ -2,9 +2,11 @@ import {
   RAIDER_NAMES,
   SECONDS_PER_DAY,
   STRUCTURES,
+  TECH_TREE,
+  TRADE_OFFERS,
   WEAPONS,
 } from './constants';
-import { createColonist, uid } from './mapGen';
+import { createColonist, createDeer, uid } from './mapGen';
 import { findNearestWalkable, findPath, getTileMoveCost, isTileWalkable } from './pathfinding';
 import { sound } from './sound';
 import {
@@ -13,7 +15,7 @@ import {
   GameState,
   Pawn,
   ResourceType,
-  StructureType,
+  TechId,
   Tile,
   WeaponType,
 } from './types';
@@ -54,8 +56,8 @@ export function addFloatingText(
     y,
     text,
     color,
-    life: 1.15,
-    maxLife: 1.15,
+    life: 1.2,
+    maxLife: 1.2,
   });
 }
 
@@ -141,6 +143,94 @@ export function refundResources(
   }
 }
 
+export function executeTrade(state: GameState, offerId: string): boolean {
+  const offer = TRADE_OFFERS.find((o) => o.id === offerId);
+  if (!offer) return false;
+  if ((state.resources[offer.give.type] ?? 0) < offer.give.amount) return false;
+  state.resources[offer.give.type] -= offer.give.amount;
+  state.resources[offer.receive.type] =
+    (state.resources[offer.receive.type] ?? 0) + offer.receive.amount;
+  sound.play('trade');
+  return true;
+}
+
+export function craftFlakArmor(state: GameState, pawnId: string): boolean {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn || pawn.hasArmor) return false;
+  if (!state.research.unlocked.armory) return false;
+  if (state.resources.steel < 15) return false;
+  state.resources.steel -= 15;
+  pawn.hasArmor = true;
+  sound.play('build');
+  addFloatingText(state, pawn.x, pawn.y - 0.5, '+Flak Armor!', '#fbbf24');
+  return true;
+}
+
+export function startShipLaunch(state: GameState): boolean {
+  if (state.shipLaunch.active || state.victory) return false;
+  const hasReactor = hasBuiltStructure(state, 'ship_reactor');
+  if (!hasReactor) return false;
+  state.shipLaunch = {
+    active: true,
+    progress: 0,
+    nextWaveAt: state.gameTime + 6,
+    wavesSpawned: 0,
+  };
+  addAlert(
+    state,
+    'Ship Reactor Charging!',
+    'Defend the Ship Reactor against final pirate waves until launch reaches 100%!',
+    'danger'
+  );
+  return true;
+}
+
+export function hasBuiltStructure(state: GameState, type: string): boolean {
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) {
+      if (state.tiles[y][x].structure?.type === type) return true;
+    }
+  }
+  return false;
+}
+
+export function countBuiltStructure(state: GameState, type: string): number {
+  let count = 0;
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) {
+      if (state.tiles[y][x].structure?.type === type) count++;
+    }
+  }
+  return count;
+}
+
+export function getCurrentMilestone(state: GameState): { label: string; done: number; total: number } {
+  const beds = countBuiltStructure(state, 'bed') + countBuiltStructure(state, 'med_bed');
+  if (beds < 3) {
+    return { label: 'Build Beds for Colonists', done: beds, total: 3 };
+  }
+  const cover = countBuiltStructure(state, 'sandbag') + countBuiltStructure(state, 'turret');
+  if (cover < 3) {
+    return { label: 'Build Sandbags or Turret', done: cover, total: 3 };
+  }
+  const desks = countBuiltStructure(state, 'research_bench');
+  if (desks < 1) {
+    return { label: 'Build a Research Desk', done: 0, total: 1 };
+  }
+  if (!state.research.unlocked.starship) {
+    const unlockedCount = Object.values(state.research.unlocked).filter(Boolean).length;
+    return { label: 'Research Starship Escape', done: unlockedCount, total: TECH_TREE.length };
+  }
+  if (!hasBuiltStructure(state, 'ship_reactor')) {
+    return { label: 'Build Escape Ship Reactor', done: 0, total: 1 };
+  }
+  return {
+    label: state.shipLaunch.active ? 'Defend Ship Launch!' : 'Activate Ship Launch!',
+    done: Math.round(state.shipLaunch.progress),
+    total: 100,
+  };
+}
+
 export function applyToolAtTile(
   state: GameState,
   tx: number,
@@ -161,6 +251,28 @@ export function applyToolAtTile(
         refundResources(state, STRUCTURES[tile.blueprint.structure].cost, 1);
         tile.blueprint = null;
         changed = true;
+      }
+      for (const p of state.pawns) {
+        if (p.faction === 'wildlife' && !p.dead && Math.floor(p.x) === tx && Math.floor(p.y) === ty && p.markedForHunt) {
+          p.markedForHunt = false;
+          changed = true;
+        }
+      }
+      return changed;
+    }
+    if (tool.action === 'hunt') {
+      let changed = false;
+      for (const p of state.pawns) {
+        if (
+          p.faction === 'wildlife' &&
+          !p.dead &&
+          !p.markedForHunt &&
+          Math.hypot(p.x - (tx + 0.5), p.y - (ty + 0.5)) < 1.25
+        ) {
+          p.markedForHunt = true;
+          addFloatingText(state, p.x, p.y - 0.5, 'Marked: Hunt', '#f59e0b');
+          changed = true;
+        }
       }
       return changed;
     }
@@ -219,6 +331,10 @@ export function applyToolAtTile(
   if (tool.category === 'build') {
     const structType = tool.structure;
     const def = STRUCTURES[structType];
+    if (def.requiresTech && !state.research.unlocked[def.requiresTech]) {
+      addFloatingText(state, tx + 0.5, ty + 0.3, `Requires ${def.requiresTech} tech!`, '#f87171');
+      return false;
+    }
     if (tile.terrain === 'water' || tile.natural === 'rock' || tile.natural === 'steel_ore') {
       return false;
     }
@@ -237,7 +353,6 @@ export function applyToolAtTile(
     }
 
     spendResources(state, def.cost);
-    // Auto-clear tree/bush if building on top
     if (tile.natural === 'tree' || tile.natural === 'berry_bush') {
       tile.natural = 'none';
     }
@@ -389,7 +504,6 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     return;
   }
 
-  // Ranged projectile
   sound.play('shoot');
   const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
   const cover = computeCoverBonus(state, target, attacker.x, attacker.y);
@@ -419,14 +533,15 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   });
 }
 
-function applyDamageToPawn(state: GameState, target: Pawn, damage: number, causeBleed: boolean) {
+function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, causeBleed: boolean) {
   if (target.dead) return;
+  const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) : rawDamage;
   target.hp -= damage;
   spawnParticles(state, target.x, target.y, '#ef4444', 7, 2.4);
   addFloatingText(state, target.x, target.y - 0.5, `-${damage}`, '#f87171');
 
   if (causeBleed || damage >= 14) {
-    target.bleeding = Math.min(2.2, target.bleeding + 0.35);
+    target.bleeding = Math.min(2.2, target.bleeding + 0.32);
   }
 
   if (target.faction === 'colony') {
@@ -435,8 +550,7 @@ function applyDamageToPawn(state: GameState, target: Pawn, damage: number, cause
 
   if (target.hp <= 0) {
     if (target.faction === 'colony' && !target.downed && target.hp > -30) {
-      // RimWorld downed state! Can be rescued & tended!
-      target.hp = 12;
+      target.hp = 14;
       target.downed = true;
       target.drafted = false;
       target.path = [];
@@ -444,7 +558,7 @@ function applyDamageToPawn(state: GameState, target: Pawn, damage: number, cause
       addAlert(
         state,
         `${target.name} is Downed!`,
-        'Another colonist with Doctor role can rescue & tend them.',
+        'A colonist with Doctor role will rescue & tend them.',
         'danger',
         target.x,
         target.y
@@ -464,18 +578,24 @@ function applyDamageToPawn(state: GameState, target: Pawn, damage: number, cause
             addThought(c, 'colonist_died', 'Colonist died', -14, 180, state.gameTime);
           }
         }
+      } else if (target.faction === 'wildlife') {
+        state.stats.animalsHunted += 1;
+        state.resources.raw_food += 10;
+        addFloatingText(state, target.x, target.y - 0.6, '+10 Meat', '#4ade80');
       } else {
         state.stats.raidersDefeated += 1;
-        // Drop loot!
+        // Drop silver + resource loot
+        const silverDrop = 22 + Math.floor(Math.random() * 18);
+        state.resources.silver += silverDrop;
         const lootType: ResourceType =
           target.faction === 'animal'
             ? 'raw_food'
-            : Math.random() < 0.4
+            : Math.random() < 0.45
               ? 'steel'
-              : Math.random() < 0.7
+              : Math.random() < 0.75
                 ? 'medicine'
                 : 'meal';
-        const amount = lootType === 'steel' ? 12 : lootType === 'raw_food' ? 8 : 2;
+        const amount = lootType === 'steel' ? 14 : lootType === 'raw_food' ? 8 : 2;
         state.groundItems.push({
           id: uid('loot'),
           type: lootType,
@@ -483,16 +603,17 @@ function applyDamageToPawn(state: GameState, target: Pawn, damage: number, cause
           x: target.x,
           y: target.y,
         });
-        addFloatingText(state, target.x, target.y - 0.7, `+${amount} ${lootType}`, '#4ade80');
+        addFloatingText(state, target.x, target.y - 0.7, `+${silverDrop} Ag & ${lootType}`, '#fde047');
 
-        // Check if raid fully defeated
-        const remainingHostiles = state.pawns.filter((p) => p.faction !== 'colony' && !p.dead);
+        const remainingHostiles = state.pawns.filter(
+          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead
+        );
         if (remainingHostiles.length === 0) {
           state.raidsDefeated += 1;
           addAlert(
             state,
             'Threat Defeated!',
-            'All hostiles have been eliminated. Haul their dropped loot!',
+            'All hostiles eliminated! Haul dropped supplies & tend the wounded.',
             'good',
             target.x,
             target.y
@@ -510,20 +631,22 @@ function applyDamageToPawn(state: GameState, target: Pawn, damage: number, cause
 
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain'
+  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
     if (state.day === 1) {
-      kind = 'cargo';
-    } else if (roll < 0.45) {
+      kind = 'trader';
+    } else if (roll < 0.38) {
       kind = 'raid';
-    } else if (roll < 0.65) {
+    } else if (roll < 0.56) {
+      kind = 'trader';
+    } else if (roll < 0.72) {
       kind = 'cargo';
-    } else if (roll < 0.8 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
+    } else if (roll < 0.84 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
       kind = 'wanderer';
-    } else if (roll < 0.92) {
+    } else if (roll < 0.93) {
       kind = 'manhunter';
     } else {
       kind = 'rain';
@@ -569,9 +692,10 @@ export function triggerStorytellerEvent(
         mentalBreakUntil: 0,
         trait: 'Raider',
         traitDesc: 'Hostile pirate',
-        skills: { shooting: 5, melee: 5, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1 },
-        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false },
+        skills: { shooting: 5, melee: 5, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1, intellectual: 1 },
+        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
         weapon,
+        hasArmor: state.day >= 4 && Math.random() < 0.35,
         drafted: false,
         attackCooldown: 0,
         inCover: false,
@@ -589,6 +713,19 @@ export function triggerStorytellerEvent(
       'danger',
       pos.x,
       pos.y
+    );
+  } else if (kind === 'trader') {
+    const names = ['Orbital Bulk Goods', 'Rim Starfarer Guild', 'Frontier Caravan'];
+    state.trader = {
+      available: true,
+      leavesAt: state.gameTime + 95,
+      name: names[Math.floor(Math.random() * names.length)],
+    };
+    addAlert(
+      state,
+      'Orbital Trader in Range!',
+      `${state.trader.name} is ready to trade! Tap the Trade button in the top bar.`,
+      'good'
     );
   } else if (kind === 'manhunter') {
     const pos = edgeSpawn();
@@ -617,9 +754,10 @@ export function triggerStorytellerEvent(
         mentalBreakUntil: 0,
         trait: 'Manhunter',
         traitDesc: 'Fast melee attacker',
-        skills: { shooting: 1, melee: 7, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1 },
-        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false },
+        skills: { shooting: 1, melee: 7, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1, intellectual: 1 },
+        roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
         weapon: 'club',
+        hasArmor: false,
         drafted: false,
         attackCooldown: 0,
         inCover: false,
@@ -648,10 +786,10 @@ export function triggerStorytellerEvent(
       center.y + Math.sin(angle) * dist
     );
     const dropPool: Array<{ type: ResourceType; amount: number }> = [
-      { type: 'steel', amount: 35 },
+      { type: 'steel', amount: 38 },
       { type: 'meal', amount: 8 },
       { type: 'medicine', amount: 5 },
-      { type: 'wood', amount: 45 },
+      { type: 'silver', amount: 90 },
     ];
     const drop = dropPool[Math.floor(Math.random() * dropPool.length)];
     state.groundItems.push({
@@ -712,7 +850,7 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
   const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
   const terrainSpeed = curTile ? 1 / getTileMoveCost(curTile) : 1;
   const traitMult = pawn.trait === 'Fast Walker' ? 1.22 : 1;
-  const animalMult = pawn.faction === 'animal' ? 1.28 : 1;
+  const animalMult = pawn.faction === 'animal' ? 1.28 : pawn.faction === 'wildlife' ? 0.65 : 1;
   const baseSpeed = 3.1 * terrainSpeed * traitMult * animalMult;
   const step = baseSpeed * dt;
 
@@ -765,7 +903,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     const tx = fire ? fire.x : Math.floor(pawn.x);
     const ty = fire ? fire.y : Math.floor(pawn.y);
     pawn.path = findPath(state, pawn.x, pawn.y, tx, ty, { adjacentOk: true });
-    pawn.job = { type: 'eat', targetX: tx, targetY: ty, progress: 0, label: 'Eating meal' };
+    pawn.job = { type: 'eat', targetX: tx, targetY: ty, progress: 0, progressMax: 1.5, label: 'Eating meal' };
     return;
   }
 
@@ -798,7 +936,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     );
     if (downed) {
       pawn.path = findPath(state, pawn.x, pawn.y, downed.x, downed.y, { adjacentOk: true });
-      pawn.job = { type: 'rescue', targetId: downed.id, progress: 0, label: `Tending ${downed.name}` };
+      pawn.job = { type: 'rescue', targetId: downed.id, progress: 0, progressMax: 2.2, label: `Tending ${downed.name}` };
       return;
     }
     const injured = state.pawns.find(
@@ -810,7 +948,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     );
     if (injured) {
       pawn.path = findPath(state, pawn.x, pawn.y, injured.x, injured.y, { adjacentOk: true });
-      pawn.job = { type: 'tend', targetId: injured.id, progress: 0, label: `Healing ${injured.name}` };
+      pawn.job = { type: 'tend', targetId: injured.id, progress: 0, progressMax: 2.2, label: `Healing ${injured.name}` };
       return;
     }
   }
@@ -841,6 +979,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
         targetX: deconTile.x,
         targetY: deconTile.y,
         progress: 0,
+        progressMax: 1.5,
         label: 'Deconstructing',
       };
       return;
@@ -863,13 +1002,22 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
         targetX: cooker.x,
         targetY: cooker.y,
         progress: 0,
+        progressMax: 2.8,
         label: cooker.structure?.type === 'stove' ? 'Cooking fine meal' : 'Cooking meal',
       };
       return;
     }
   }
 
-  // 6. Miner / Orders: Mine rock/steel, Chop trees
+  // 6. Hunt marked wildlife
+  const markedPrey = state.pawns.find((p) => p.faction === 'wildlife' && !p.dead && p.markedForHunt);
+  if (markedPrey && !WEAPONS[pawn.weapon].melee) {
+    pawn.path = findPath(state, pawn.x, pawn.y, markedPrey.x, markedPrey.y, { adjacentOk: true });
+    pawn.job = { type: 'hunt', targetId: markedPrey.id, label: `Hunting ${markedPrey.name}` };
+    return;
+  }
+
+  // 7. Miner / Orders: Mine rock/steel, Chop trees
   if (pawn.roles.miner) {
     const mineTile = findNearestTile(
       state,
@@ -895,7 +1043,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 7. Grower: Harvest designated berries/crops, harvest mature crops, or sow Grow Zones
+  // 8. Grower: Harvest designated berries/crops, harvest mature crops, or sow Grow Zones
   if (pawn.roles.grower) {
     const harvestTile = findNearestTile(
       state,
@@ -907,7 +1055,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     );
     if (harvestTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, harvestTile.x, harvestTile.y, { adjacentOk: true });
-      pawn.job = { type: 'harvest', targetX: harvestTile.x, targetY: harvestTile.y, progress: 0, label: 'Harvesting' };
+      pawn.job = { type: 'harvest', targetX: harvestTile.x, targetY: harvestTile.y, progress: 0, progressMax: 1.2, label: 'Harvesting' };
       return;
     }
 
@@ -919,12 +1067,22 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     );
     if (sowTile) {
       pawn.path = findPath(state, pawn.x, pawn.y, sowTile.x, sowTile.y);
-      pawn.job = { type: 'sow', targetX: sowTile.x, targetY: sowTile.y, progress: 0, label: 'Planting rice' };
+      pawn.job = { type: 'sow', targetX: sowTile.x, targetY: sowTile.y, progress: 0, progressMax: 1.1, label: 'Planting rice' };
       return;
     }
   }
 
-  // 8. Hauler: Pick up loose ground items outside stockpile
+  // 9. Researcher: Work at Research Desk
+  if (pawn.roles.researcher && state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
+    const desk = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'research_bench');
+    if (desk) {
+      pawn.path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, { adjacentOk: true });
+      pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching tech' };
+      return;
+    }
+  }
+
+  // 10. Hauler: Pick up loose ground items outside stockpile
   if (pawn.roles.hauler && state.groundItems.length > 0) {
     const loose = state.groundItems.find((item) => {
       const t = state.tiles[Math.floor(item.y)]?.[Math.floor(item.x)];
@@ -937,7 +1095,7 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 9. Idle wander around colony
+  // 11. Idle wander around colony
   const center = getColonyCenter(state);
   const wx = Math.floor(center.x + (Math.random() - 0.5) * 7);
   const wy = Math.floor(center.y + (Math.random() - 0.5) * 7);
@@ -949,7 +1107,6 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
 function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const workMult = pawn.trait === 'Industrious' ? 1.3 : 1.0;
 
-  // Mental break wander
   if (pawn.mentalBreakUntil > state.gameTime) {
     if (pawn.path.length === 0) {
       const dest = findNearestWalkable(
@@ -964,11 +1121,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
-  // Self-defense when undrafted and hostile is very close
+  // Self-defense against hostiles (not peaceful wildlife)
   if (!pawn.drafted) {
     const nearbyHostile = state.pawns.find(
       (h) =>
-        h.faction !== 'colony' &&
+        (h.faction === 'raider' || h.faction === 'animal') &&
         !h.dead &&
         Math.hypot(h.x - pawn.x, h.y - pawn.y) <= Math.min(7.5, WEAPONS[pawn.weapon].range)
     );
@@ -981,7 +1138,6 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
   }
 
-  // Carrying item to stockpile
   if (pawn.carrying) {
     const arrived = movePawnAlongPath(state, pawn, dt);
     if (arrived) {
@@ -1003,8 +1159,28 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const job = pawn.job;
   if (job.type === 'idle') {
     const arrived = movePawnAlongPath(state, pawn, dt * 0.7);
-    if (arrived) {
-      assignColonistJob(state, pawn);
+    if (arrived) assignColonistJob(state, pawn);
+    return;
+  }
+
+  if (job.type === 'hunt') {
+    const prey = state.pawns.find((p) => p.id === job.targetId && !p.dead && p.markedForHunt);
+    if (!prey) {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    const w = WEAPONS[pawn.weapon];
+    const dist = Math.hypot(prey.x - pawn.x, prey.y - pawn.y);
+    if (dist <= w.range) {
+      pawn.path = [];
+      if (pawn.attackCooldown <= 0) {
+        fireWeapon(state, pawn, prey);
+      }
+    } else {
+      if (pawn.path.length === 0) {
+        pawn.path = findPath(state, pawn.x, pawn.y, prey.x, prey.y, { adjacentOk: true });
+      }
+      movePawnAlongPath(state, pawn, dt);
     }
     return;
   }
@@ -1016,7 +1192,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (job.progress >= 1.5) {
       if (state.resources.meal > 0) {
         state.resources.meal -= 1;
-        pawn.food = Math.min(100, pawn.food + 72);
+        pawn.food = Math.min(100, pawn.food + 74);
         addThought(pawn, 'ate_meal', 'Ate warm meal', 6, 110, state.gameTime);
         addFloatingText(state, pawn.x, pawn.y - 0.5, 'Yum! +Meal', '#4ade80');
       } else if (state.resources.raw_food > 0) {
@@ -1035,9 +1211,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     const tile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
     const inBed = tile?.structure?.type === 'bed' || tile?.structure?.type === 'med_bed';
     const isMedBed = tile?.structure?.type === 'med_bed';
+    const medTechBonus = state.research.unlocked.medicine_craft ? 1.5 : 1.0;
     pawn.rest = Math.min(100, pawn.rest + (inBed ? 17 : 10) * dt);
     if (pawn.hp < pawn.maxHp) {
-      pawn.hp = Math.min(pawn.maxHp, pawn.hp + (isMedBed ? 6 : inBed ? 3 : 1.2) * dt);
+      pawn.hp = Math.min(pawn.maxHp, pawn.hp + (isMedBed ? 6.5 : inBed ? 3 : 1.2) * medTechBonus * dt);
     }
     if (inBed) {
       addThought(pawn, 'slept_bed', 'Slept in bed', 5, 130, state.gameTime);
@@ -1065,12 +1242,13 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       movePawnAlongPath(state, pawn, dt);
       return;
     }
-    job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.medical * 0.08);
+    const medMult = state.research.unlocked.medicine_craft ? 1.5 : 1.0;
+    job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.medical * 0.08) * medMult;
     if (job.progress >= 2.2) {
       const hasMed = state.resources.medicine > 0;
       if (hasMed) state.resources.medicine -= 1;
       patient.bleeding = 0;
-      patient.hp = Math.min(patient.maxHp, patient.hp + (hasMed ? 38 : 18));
+      patient.hp = Math.min(patient.maxHp, patient.hp + (hasMed ? 42 : 20) * medMult);
       patient.downed = false;
       addThought(patient, 'tended', 'Received medical care', 6, 120, state.gameTime);
       addFloatingText(state, patient.x, patient.y - 0.5, hasMed ? '+Tended!' : '+Bandaged', '#4ade80');
@@ -1099,7 +1277,6 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
-  // Tile-targeted jobs
   const tx = job.targetX;
   const ty = job.targetY;
   if (tx === undefined || ty === undefined) {
@@ -1125,6 +1302,40 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (job.type === 'research') {
+    const techId = state.research.activeTech;
+    if (!techId || state.research.unlocked[techId] || tile.structure?.type !== 'research_bench') {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    const def = TECH_TREE.find((t) => t.id === techId)!;
+    const rate = (1.8 + pawn.skills.intellectual * 0.25) * workMult;
+    state.research.progress[techId] = Math.min(def.cost, state.research.progress[techId] + dt * rate);
+    job.progress = state.research.progress[techId];
+    job.progressMax = def.cost;
+
+    if (state.research.progress[techId] >= def.cost) {
+      state.research.unlocked[techId] = true;
+      if (techId === 'medicine_craft') {
+        state.resources.medicine += 4;
+      }
+      addAlert(
+        state,
+        `Tech Unlocked: ${def.name}!`,
+        def.effectSummary,
+        'good',
+        tx,
+        ty
+      );
+      addFloatingText(state, tx + 0.5, ty + 0.2, `Unlocked ${def.name}!`, '#c084fc');
+      // Auto-select next locked tech
+      const next = TECH_TREE.find((t) => !state.research.unlocked[t.id]);
+      state.research.activeTech = next ? next.id : null;
+      pawn.job = { type: 'idle', label: 'Idle' };
+    }
+    return;
+  }
+
   if (job.type === 'build') {
     if (!tile.blueprint) {
       pawn.job = { type: 'idle', label: 'Idle' };
@@ -1132,6 +1343,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     const rate = (1 + pawn.skills.construction * 0.09) * workMult;
     tile.blueprint.progress += dt * rate;
+    job.progress = tile.blueprint.progress;
+    job.progressMax = tile.blueprint.workRequired;
     if (Math.random() < dt * 3) spawnParticles(state, tx + 0.5, ty + 0.5, '#fbbf24', 2, 1.4);
     if (tile.blueprint.progress >= tile.blueprint.workRequired) {
       const st = tile.blueprint.structure;
@@ -1145,6 +1358,16 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       state.stats.structuresBuilt += 1;
       sound.play('build');
       addFloatingText(state, tx + 0.5, ty + 0.3, `Built ${def.shortName}`, '#fde047');
+      if (st === 'ship_reactor') {
+        addAlert(
+          state,
+          'Ship Reactor Built!',
+          'Tap the "Launch Ship" button in the top bar when ready to defend & escape!',
+          'good',
+          tx,
+          ty
+        );
+      }
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -1172,6 +1395,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       return;
     }
     tile.naturalHp -= dt * 42 * workMult;
+    job.progress = 100 - tile.naturalHp;
+    job.progressMax = 100;
     if (Math.random() < dt * 3.5) {
       spawnParticles(state, tx + 0.5, ty + 0.5, '#a16207', 2, 1.5);
       sound.play('chop');
@@ -1179,9 +1404,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (tile.naturalHp <= 0) {
       tile.natural = 'none';
       tile.designation = 'none';
-      const yieldAmt = 22;
-      state.resources.wood += yieldAmt;
-      addFloatingText(state, tx + 0.5, ty + 0.4, `+${yieldAmt} Wood`, '#d97706');
+      state.resources.wood += 22;
+      addFloatingText(state, tx + 0.5, ty + 0.4, '+22 Wood', '#d97706');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -1194,20 +1418,25 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     const rate = (30 + pawn.skills.mining * 3.5) * workMult;
     tile.naturalHp -= dt * rate;
+    job.progress = 100 - tile.naturalHp;
+    job.progressMax = 100;
     if (Math.random() < dt * 3.5) {
       spawnParticles(state, tx + 0.5, ty + 0.5, tile.natural === 'steel_ore' ? '#93c5fd' : '#94a3b8', 2, 1.8);
       sound.play('mine');
     }
     if (tile.naturalHp <= 0) {
       const isSteel = tile.natural === 'steel_ore';
+      const yieldMult = state.research.unlocked.stonecutting ? 1.5 : 1.0;
       tile.natural = 'none';
       tile.designation = 'none';
       if (isSteel) {
-        state.resources.steel += 26;
-        addFloatingText(state, tx + 0.5, ty + 0.4, '+26 Steel', '#7dd3fc');
+        const amt = Math.round(26 * yieldMult);
+        state.resources.steel += amt;
+        addFloatingText(state, tx + 0.5, ty + 0.4, `+${amt} Steel`, '#7dd3fc');
       } else {
-        state.resources.stone += 18;
-        addFloatingText(state, tx + 0.5, ty + 0.4, '+18 Stone', '#cbd5e1');
+        const amt = Math.round(18 * yieldMult);
+        state.resources.stone += amt;
+        addFloatingText(state, tx + 0.5, ty + 0.4, `+${amt} Stone`, '#cbd5e1');
       }
       pawn.job = { type: 'idle', label: 'Idle' };
     }
@@ -1280,7 +1509,6 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
-  // Acquire target
   const w = WEAPONS[pawn.weapon];
   let target: Pawn | undefined;
   if (pawn.draftAttackId) {
@@ -1290,7 +1518,7 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
   if (!target) {
     let bestDist = w.range;
     for (const h of state.pawns) {
-      if (h.faction === 'colony' || h.dead) continue;
+      if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead) continue;
       const d = Math.hypot(h.x - pawn.x, h.y - pawn.y);
       if (d <= bestDist) {
         bestDist = d;
@@ -1307,7 +1535,6 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
         fireWeapon(state, pawn, target);
       }
     } else if (pawn.draftAttackId) {
-      // Chase explicit attack target
       pawn.path = findPath(state, pawn.x, pawn.y, target.x, target.y, { adjacentOk: true });
       movePawnAlongPath(state, pawn, dt);
     }
@@ -1316,10 +1543,25 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
   }
 }
 
+function updateWildlifeAI(state: GameState, pawn: Pawn, dt: number) {
+  if (pawn.path.length === 0) {
+    if (Math.random() < dt * 0.4) {
+      const dest = findNearestWalkable(
+        state,
+        pawn.x + (Math.random() - 0.5) * 6,
+        pawn.y + (Math.random() - 0.5) * 6,
+        'wildlife'
+      );
+      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'wildlife', maxIterations: 200 });
+    }
+  } else {
+    movePawnAlongPath(state, pawn, dt);
+  }
+}
+
 function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
   const w = WEAPONS[pawn.weapon];
 
-  // Find nearest living colonist
   let target: Pawn | null = null;
   let bestDist = Infinity;
   for (const c of state.pawns) {
@@ -1340,13 +1582,11 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
-  // Move toward target
   if (pawn.path.length === 0) {
     pawn.path = findPath(state, pawn.x, pawn.y, target.x, target.y, {
       adjacentOk: true,
       faction: pawn.faction,
     });
-    // If completely walled off, bash nearest adjacent door/wall toward target
     if (pawn.path.length === 0) {
       const dx = Math.sign(target.x - pawn.x);
       const dy = Math.sign(target.y - pawn.y);
@@ -1363,7 +1603,6 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
         }
         return;
       }
-      // Step directly toward target if pathfinder hit limit
       const stepX = pawn.x + (dx || 0) * dt * 2.2;
       const stepY = pawn.y + (dy || 0) * dt * 2.2;
       const nextTile = state.tiles[Math.floor(stepY)]?.[Math.floor(stepX)];
@@ -1379,7 +1618,7 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
 }
 
 export function stepSimulation(state: GameState, rawDt: number) {
-  if (state.speed === 0 || state.gameOver) return;
+  if (state.speed === 0 || state.gameOver || state.victory) return;
   const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
 
   state.gameTime += dt;
@@ -1387,12 +1626,42 @@ export function stepSimulation(state: GameState, rawDt: number) {
   const newDay = Math.floor(totalDays) + 1;
   if (newDay > state.day) {
     state.day = newDay;
+    // Respawn a deer if wildlife population is low
+    const deerCount = state.pawns.filter((p) => p.faction === 'wildlife' && !p.dead).length;
+    if (deerCount < 4) {
+      const spot = findNearestWalkable(state, 4 + Math.random() * (state.width - 8), 4, 'wildlife');
+      state.pawns.push(createDeer(spot.x, spot.y));
+    }
   }
   state.hour = (7.5 + (totalDays % 1) * 24) % 24;
 
-  // Weather expiration
   if (state.weather.type !== 'clear' && state.gameTime >= state.weather.endsAt) {
     state.weather.type = 'clear';
+  }
+
+  if (state.trader.available && state.gameTime >= state.trader.leavesAt) {
+    state.trader.available = false;
+  }
+
+  // Ship Launch Endgame Sequence
+  if (state.shipLaunch.active) {
+    if (!hasBuiltStructure(state, 'ship_reactor')) {
+      state.shipLaunch.active = false;
+      state.shipLaunch.progress = 0;
+      addAlert(state, 'Ship Reactor Destroyed!', 'Rebuild the Ship Reactor to attempt launch again.', 'danger');
+    } else {
+      state.shipLaunch.progress = Math.min(100, state.shipLaunch.progress + dt * 1.85);
+      if (state.gameTime >= state.shipLaunch.nextWaveAt && state.shipLaunch.wavesSpawned < 3) {
+        state.shipLaunch.wavesSpawned += 1;
+        state.shipLaunch.nextWaveAt = state.gameTime + 18;
+        triggerStorytellerEvent(state, 'raid');
+      }
+      if (state.shipLaunch.progress >= 100) {
+        state.victory = true;
+        sound.play('victory');
+        return;
+      }
+    }
   }
 
   // Storyteller scheduler
@@ -1404,7 +1673,9 @@ export function stepSimulation(state: GameState, rawDt: number) {
   // Grow crops & update turrets
   const isDaylight = state.hour >= 6 && state.hour <= 20;
   const rainMult = state.weather.type === 'rain' ? 1.4 : 1.0;
-  const hostiles = state.pawns.filter((p) => p.faction !== 'colony' && !p.dead);
+  const hostiles = state.pawns.filter((p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead);
+  const turretRange = state.research.unlocked.precision_turrets ? 12.5 : 9.5;
+  const turretDmg = state.research.unlocked.precision_turrets ? 20 : 14;
 
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
@@ -1420,7 +1691,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
         tile.structure.cooldown = Math.max(0, (tile.structure.cooldown ?? 0) - dt);
         if (tile.structure.cooldown <= 0 && hostiles.length > 0) {
           let nearest: Pawn | null = null;
-          let bestD = 9.5;
+          let bestD = turretRange;
           for (const h of hostiles) {
             const d = Math.hypot(h.x - (x + 0.5), h.y - (y + 0.5));
             if (d < bestD) {
@@ -1429,7 +1700,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
             }
           }
           if (nearest) {
-            tile.structure.cooldown = 0.65;
+            tile.structure.cooldown = 0.62;
             sound.play('shoot');
             const angle = Math.atan2(nearest.y - (y + 0.5), nearest.x - (x + 0.5));
             spawnParticles(state, x + 0.5, y + 0.5, '#38bdf8', 3, 1.8);
@@ -1437,14 +1708,14 @@ export function stepSimulation(state: GameState, rawDt: number) {
               id: uid('tproj'),
               x: x + 0.5,
               y: y + 0.5,
-              vx: Math.cos(angle) * 26,
-              vy: Math.sin(angle) * 26,
+              vx: Math.cos(angle) * 28,
+              vy: Math.sin(angle) * 28,
               targetX: nearest.x,
               targetY: nearest.y,
-              damage: 14,
+              damage: turretDmg,
               sourceFaction: 'colony',
               color: '#38bdf8',
-              life: 0.65,
+              life: 0.7,
             });
           }
         }
@@ -1455,10 +1726,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
   // Update Pawns
   for (const pawn of state.pawns) {
     if (pawn.dead) continue;
-
     pawn.attackCooldown = Math.max(0, pawn.attackCooldown - dt);
 
-    // Bleeding
     if (pawn.bleeding > 0) {
       pawn.hp -= pawn.bleeding * dt;
       if (Math.random() < dt * 1.4) {
@@ -1471,14 +1740,12 @@ export function stepSimulation(state: GameState, rawDt: number) {
     }
 
     if (pawn.faction === 'colony') {
-      // Needs decay
       const foodRate = pawn.trait === 'Iron Stomach' ? 0.32 : 0.44;
       pawn.food = Math.max(0, pawn.food - dt * foodRate);
       if (pawn.job.type !== 'sleep') {
         pawn.rest = Math.max(0, pawn.rest - dt * 0.36);
       }
 
-      // Starvation damage
       if (pawn.food <= 0) {
         pawn.hp -= dt * 0.8;
         addThought(pawn, 'starving', 'Starving!', -16, 15, state.gameTime);
@@ -1486,7 +1753,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
         addThought(pawn, 'hungry', 'Hungry', -6, 15, state.gameTime);
       }
 
-      // Expire old thoughts & recompute mood
       pawn.thoughts = pawn.thoughts.filter((t) => t.expiresAt > state.gameTime);
       let moodTarget = 55;
       if (pawn.trait === 'Optimist') moodTarget += 10;
@@ -1496,7 +1762,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
       pawn.targetMood = Math.max(5, Math.min(100, moodTarget));
       pawn.mood += (pawn.targetMood - pawn.mood) * Math.min(1, dt * 0.12);
 
-      // Mental break check
       if (
         !pawn.downed &&
         !pawn.drafted &&
@@ -1523,6 +1788,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
       } else {
         updateColonistJob(state, pawn, dt);
       }
+    } else if (pawn.faction === 'wildlife') {
+      updateWildlifeAI(state, pawn, dt);
     } else {
       updateHostileAI(state, pawn, dt);
     }
@@ -1535,7 +1802,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
     p.y += p.vy * dt;
     p.life -= dt;
 
-    // Wall collision
     const tile = state.tiles[Math.floor(p.y)]?.[Math.floor(p.x)];
     if (
       tile &&
@@ -1549,7 +1815,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
       continue;
     }
 
-    // Pawn hit check
     let hit = false;
     for (const target of state.pawns) {
       if (target.dead) continue;
@@ -1571,7 +1836,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
     }
   }
 
-  // Update Particles
   for (let i = state.particles.length - 1; i >= 0; i--) {
     const pt = state.particles[i];
     pt.x += pt.vx * dt;
@@ -1580,7 +1844,6 @@ export function stepSimulation(state: GameState, rawDt: number) {
     if (pt.life <= 0) state.particles.splice(i, 1);
   }
 
-  // Update Floating Texts
   for (let i = state.floatingTexts.length - 1; i >= 0; i--) {
     const ft = state.floatingTexts[i];
     ft.y -= dt * 0.9;
@@ -1588,12 +1851,10 @@ export function stepSimulation(state: GameState, rawDt: number) {
     if (ft.life <= 0) state.floatingTexts.splice(i, 1);
   }
 
-  // Clean up dead raiders after a while (keep array small)
-  if (state.pawns.length > 40) {
+  if (state.pawns.length > 48) {
     state.pawns = state.pawns.filter((p) => p.faction === 'colony' || !p.dead);
   }
 
-  // Check Game Over
   const aliveColonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   if (aliveColonists.length === 0) {
     state.gameOver = true;
@@ -1604,5 +1865,11 @@ export function equipColonistWeapon(state: GameState, pawnId: string, weapon: We
   const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony');
   if (!pawn) return;
   pawn.weapon = weapon;
+  sound.play('click');
+}
+
+export function selectResearchTech(state: GameState, techId: TechId) {
+  if (state.research.unlocked[techId]) return;
+  state.research.activeTech = techId;
   sound.play('click');
 }

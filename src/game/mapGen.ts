@@ -70,10 +70,10 @@ export function createColonist(
     skinColor: SKIN_TONES[index % SKIN_TONES.length],
     shirtColor: SHIRT_COLORS[index % SHIRT_COLORS.length],
     hairColor: HAIR_COLORS[(index * 2) % HAIR_COLORS.length],
-    food: 82 + Math.random() * 14,
-    rest: 84 + Math.random() * 14,
-    mood: 74,
-    targetMood: 74,
+    food: 84 + Math.random() * 12,
+    rest: 86 + Math.random() * 12,
+    mood: 76,
+    targetMood: 76,
     thoughts: [
       {
         id: 'new_colony',
@@ -93,6 +93,7 @@ export function createColonist(
       growing: 4 + Math.floor(Math.random() * 7),
       cooking: 3 + Math.floor(Math.random() * 7),
       medical: 3 + Math.floor(Math.random() * 7),
+      intellectual: 4 + Math.floor(Math.random() * 7),
     },
     roles: {
       builder: true,
@@ -101,13 +102,54 @@ export function createColonist(
       cook: index !== 0,
       doctor: true,
       hauler: true,
+      researcher: index === 1,
     },
     weapon,
+    hasArmor: false,
     drafted: false,
     attackCooldown: 0,
     inCover: false,
     path: [],
     job: { type: 'idle', label: 'Idle' },
+    carrying: null,
+    facing: 0,
+    bobPhase: Math.random() * Math.PI * 2,
+  };
+}
+
+export function createDeer(x: number, y: number): Pawn {
+  return {
+    id: uid('deer'),
+    name: 'Wild Deer',
+    faction: 'wildlife',
+    x,
+    y,
+    hp: 45,
+    maxHp: 45,
+    bleeding: 0,
+    downed: false,
+    dead: false,
+    markedForHunt: false,
+    skinColor: '#b47b48',
+    shirtColor: '#a16207',
+    hairColor: '#713f12',
+    food: 100,
+    rest: 100,
+    mood: 60,
+    targetMood: 60,
+    thoughts: [],
+    mentalBreakUntil: 0,
+    trait: 'Wildlife',
+    traitDesc: 'Hunt for fresh meat',
+    skills: { shooting: 0, melee: 2, construction: 0, mining: 0, growing: 0, cooking: 0, medical: 0, intellectual: 0 },
+    roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
+    weapon: 'fists',
+    hasArmor: false,
+    drafted: false,
+    attackCooldown: 0,
+    inCover: false,
+    path: [],
+    job: { type: 'idle', label: 'Grazing' },
     carrying: null,
     facing: 0,
     bobPhase: Math.random() * Math.PI * 2,
@@ -132,7 +174,6 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
       const moist = smoothNoise(x, y, 8.5, seed + 41);
       const oreNoise = smoothNoise(x, y, 2.8, seed + 93);
 
-      // River along the right-bottom edge
       const riverCenter = w - 9 + Math.sin(y * 0.22 + seed) * 3.2;
       const distRiver = Math.abs(x - riverCenter);
 
@@ -151,10 +192,8 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
         terrain = 'dirt';
       }
 
-      // Mountains & Steel Ore outside landing zone
       if (distCenter > 8.5 && terrain !== 'water' && terrain !== 'sand') {
-        const edgeBoost =
-          x < 4 || x > w - 5 || y < 3 || y > h - 4 ? 0.14 : 0;
+        const edgeBoost = x < 4 || x > w - 5 || y < 3 || y > h - 4 ? 0.14 : 0;
         if (elev + edgeBoost > 0.72) {
           if (oreNoise > 0.64) {
             natural = 'steel_ore';
@@ -167,7 +206,6 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
         }
       }
 
-      // Trees & Berry Bushes
       if (natural === 'none' && terrain !== 'water' && terrain !== 'sand') {
         const r = hash2D(x, y, seed + 211);
         if (distCenter > 5.5) {
@@ -198,7 +236,6 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     tiles.push(row);
   }
 
-  // Clear starter landing meadow
   for (let y = cy - 4; y <= cy + 4; y++) {
     for (let x = cx - 5; x <= cx + 5; x++) {
       if (tiles[y]?.[x]) {
@@ -208,14 +245,14 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     }
   }
 
-  // Starter Stockpile Zone (left of center)
+  // Starter Stockpile Zone
   for (let y = cy - 1; y <= cy + 1; y++) {
     for (let x = cx - 5; x <= cx - 2; x++) {
       tiles[y][x].zone = 'stockpile';
     }
   }
 
-  // Starter Grow Zone (right of center on rich soil)
+  // Starter Grow Zone on rich soil
   for (let y = cy - 1; y <= cy + 1; y++) {
     for (let x = cx + 2; x <= cx + 5; x++) {
       tiles[y][x].terrain = 'rich_soil';
@@ -223,14 +260,13 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     }
   }
 
-  // Starter Campfire in the center so colonists feel cozy right away
+  // Starter Campfire
   tiles[cy][cx].structure = {
     type: 'campfire',
     hp: 70,
     maxHp: 70,
   };
 
-  // Scattered crash-landed supplies on the stockpile
   const groundItems: GroundItem[] = [
     { id: uid('item'), type: 'wood', amount: 45, x: cx - 4 + 0.5, y: cy - 1 + 0.5 },
     { id: uid('item'), type: 'steel', amount: 30, x: cx - 3 + 0.5, y: cy - 1 + 0.5 },
@@ -238,7 +274,6 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
   ];
 
-  // Create 3 crash-landed colonists (classic RimWorld start!)
   const usedNames = new Set<string>();
   const pawns: Pawn[] = [
     createColonist(cx - 1 + 0.5, cy + 2 + 0.5, 0, 'rifle', usedNames),
@@ -246,17 +281,33 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     createColonist(cx + 1 + 0.5, cy + 2 + 0.5, 2, 'knife', usedNames),
   ];
 
-  // Give specialist boosts so each colonist feels unique
   pawns[0].skills.shooting = 10;
   pawns[0].skills.construction = 9;
   pawns[1].skills.growing = 10;
   pawns[1].skills.cooking = 9;
+  pawns[1].skills.intellectual = 10;
   pawns[2].skills.melee = 10;
   pawns[2].skills.mining = 9;
   pawns[2].skills.medical = 9;
 
+  // Spawn 5 roaming Wild Deer around the map for hunting
+  const deerOffsets = [
+    { dx: -11, dy: -7 },
+    { dx: 10, dy: -8 },
+    { dx: -12, dy: 8 },
+    { dx: 9, dy: 9 },
+    { dx: 0, dy: -11 },
+  ];
+  for (const off of deerOffsets) {
+    const dx = Math.max(3, Math.min(w - 4, cx + off.dx));
+    const dy = Math.max(3, Math.min(h - 4, cy + off.dy));
+    if (tiles[dy][dx].natural === 'none' && tiles[dy][dx].terrain !== 'water') {
+      pawns.push(createDeer(dx + 0.5, dy + 0.5));
+    }
+  }
+
   return {
-    version: 1,
+    version: 2,
     colonyName,
     width: w,
     height: h,
@@ -267,18 +318,19 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     particles: [],
     floatingTexts: [],
     resources: {
-      wood: 120,
-      steel: 75,
-      stone: 40,
+      wood: 130,
+      steel: 80,
+      stone: 45,
       raw_food: 16,
       meal: 10,
       medicine: 8,
+      silver: 120,
     },
     alerts: [
       {
         id: uid('alert'),
         title: 'Crashlanded!',
-        detail: 'Build beds & walls before nightfall. Tap Orders to chop trees or mine steel.',
+        detail: 'Build beds & defenses, research tech, and eventually launch the Escape Ship!',
         severity: 'info',
         createdAt: 0,
         focusX: cx,
@@ -287,16 +339,46 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     ],
     gameTime: 0,
     day: 1,
-    hour: 7.5, // Start at 07:30 morning
+    hour: 7.5,
     speed: 1,
     weather: { type: 'clear', endsAt: 99999 },
-    nextEventAt: 75, // First storyteller event around Day 1 afternoon
+    research: {
+      activeTech: 'stonecutting',
+      progress: {
+        stonecutting: 0,
+        armory: 0,
+        medicine_craft: 0,
+        precision_turrets: 0,
+        starship: 0,
+      },
+      unlocked: {
+        stonecutting: false,
+        armory: false,
+        medicine_craft: false,
+        precision_turrets: false,
+        starship: false,
+      },
+    },
+    trader: {
+      available: false,
+      leavesAt: 0,
+      name: 'Orbital Bulk Goods',
+    },
+    shipLaunch: {
+      active: false,
+      progress: 0,
+      nextWaveAt: 0,
+      wavesSpawned: 0,
+    },
+    nextEventAt: 70,
     raidsDefeated: 0,
     gameOver: false,
+    victory: false,
     stats: {
       structuresBuilt: 0,
       mealsCooked: 0,
       raidersDefeated: 0,
+      animalsHunted: 0,
     },
   };
 }

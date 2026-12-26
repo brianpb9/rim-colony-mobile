@@ -3,8 +3,10 @@ import {
   Axe,
   Check,
   CloudRain,
+  Coins,
   Crosshair,
   Flame,
+  FlaskConical,
   Hammer,
   Layers,
   Moon,
@@ -13,13 +15,16 @@ import {
   Pickaxe,
   Play,
   FastForward,
+  Rocket,
   RotateCcw,
   Save,
   ShieldAlert,
   Sprout,
   Sun,
   Swords,
+  Target,
   Trash2,
+  Trophy,
   Volume2,
   VolumeX,
   ZoomIn,
@@ -33,8 +38,14 @@ import {
 } from 'lucide-react';
 import { BUILD_MENU_ORDER, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
+  craftFlakArmor,
   equipColonistWeapon,
+  executeTrade,
+  getCurrentMilestone,
+  hasBuiltStructure,
+  selectResearchTech,
   setAllDrafted,
+  startShipLaunch,
   stepSimulation,
   toggleDraft,
   triggerStorytellerEvent,
@@ -43,9 +54,10 @@ import { createInitialGameState } from './game/mapGen';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import { clearSaveGame, loadGameState, saveGameState } from './game/storage';
-import { ActiveTool, GameState, RoleType, StructureType, WeaponType } from './game/types';
+import { ActiveTool, GameState, RoleType, StructureType, TechId, WeaponType } from './game/types';
 import { GameCanvas } from './components/GameCanvas';
 import { ColonistInspector } from './components/ColonistInspector';
+import { ResearchTradeModal } from './components/ResearchTradeModal';
 
 function formatClock(hour: number): string {
   const h = Math.floor(hour) % 24;
@@ -68,6 +80,7 @@ export function App() {
   const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [openDrawer, setOpenDrawer] = useState<'none' | 'orders' | 'build' | 'zones'>('none');
+  const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade'>('none');
   const [muted, setMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [isPortrait, setIsPortrait] = useState(false);
@@ -75,7 +88,6 @@ export function App() {
 
   const forceUiRefresh = useCallback(() => setUiTick((t) => (t + 1) % 100000), []);
 
-  // Orientation check for mobile landscape hint
   useEffect(() => {
     const check = () => setIsPortrait(window.innerHeight > window.innerWidth * 1.08);
     check();
@@ -83,7 +95,6 @@ export function App() {
     return () => window.removeEventListener('resize', check);
   }, []);
 
-  // Simulation loop (fixed tick + throttled React HUD refresh at ~8fps for 60fps Canvas smoothness)
   useEffect(() => {
     if (!started) return;
     let lastTime = performance.now();
@@ -127,6 +138,7 @@ export function App() {
     setSelectedPawnIds([]);
     setActiveTool({ category: 'select' });
     setOpenDrawer('none');
+    setModalTab('none');
     setStarted(true);
     sound.play('good');
     forceUiRefresh();
@@ -161,7 +173,9 @@ export function App() {
 
   const state = stateRef.current;
   const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
-  const hostilesCount = state.pawns.filter((p) => p.faction !== 'colony' && !p.dead).length;
+  const hostilesCount = state.pawns.filter(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead
+  ).length;
   const anyDrafted = colonists.some((c) => c.drafted);
   const selectedPawn =
     selectedPawnIds.length > 0
@@ -169,6 +183,9 @@ export function App() {
       : null;
 
   const isNight = state.hour >= 20 || state.hour < 6;
+  const milestone = getCurrentMilestone(state);
+  const hasReactor = hasBuiltStructure(state, 'ship_reactor');
+  const hasResearchDesk = hasBuiltStructure(state, 'research_bench');
 
   return (
     <div className="relative w-full h-full bg-[#0f1419] overflow-hidden select-none">
@@ -185,35 +202,64 @@ export function App() {
       {/* TOP HUD BAR */}
       {started && (
         <div className="pointer-events-none absolute top-0 left-0 right-0 p-1.5 sm:p-2 flex items-start justify-between gap-2 z-20">
-          {/* Left: Compact Resource Strip */}
-          <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-slate-900/88 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px] font-semibold">
-            <span className="flex items-center gap-1 text-amber-400" title="Wood">
-              <Trees className="w-3.5 h-3.5" /> {state.resources.wood}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="flex items-center gap-1 text-sky-300" title="Steel">
-              <Gem className="w-3.5 h-3.5" /> {state.resources.steel}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="flex items-center gap-1 text-slate-300" title="Stone">
-              <Mountain className="w-3.5 h-3.5" /> {state.resources.stone}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="flex items-center gap-1 text-emerald-400" title="Raw Food">
-              <Sprout className="w-3.5 h-3.5" /> {state.resources.raw_food}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="flex items-center gap-1 text-orange-400" title="Cooked Meals">
-              <UtensilsCrossed className="w-3.5 h-3.5" /> {state.resources.meal}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="flex items-center gap-1 text-rose-400" title="Medicine">
-              <HeartPulse className="w-3.5 h-3.5" /> {state.resources.medicine}
-            </span>
+          {/* Left: Compact Resource Strip + Milestone Pill */}
+          <div className="flex flex-col items-start gap-1">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px] font-semibold">
+              <span className="flex items-center gap-0.5 text-amber-400" title="Wood">
+                <Trees className="w-3 h-3" /> {state.resources.wood}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-sky-300" title="Steel">
+                <Gem className="w-3 h-3" /> {state.resources.steel}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-slate-300" title="Stone">
+                <Mountain className="w-3 h-3" /> {state.resources.stone}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-emerald-400" title="Raw Food">
+                <Sprout className="w-3 h-3" /> {state.resources.raw_food}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-orange-400" title="Meals">
+                <UtensilsCrossed className="w-3 h-3" /> {state.resources.meal}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-rose-400" title="Medicine">
+                <HeartPulse className="w-3 h-3" /> {state.resources.medicine}
+              </span>
+              <span className="text-slate-700">|</span>
+              <span className="flex items-center gap-0.5 text-yellow-300" title="Silver">
+                <Coins className="w-3 h-3" /> {state.resources.silver}
+              </span>
+            </div>
+
+            {/* Compact Milestone Tracker / Launch Button */}
+            <div className="pointer-events-auto flex items-center gap-1.5">
+              <div className="bg-slate-900/82 backdrop-blur border border-slate-700/70 rounded-lg px-2 py-0.5 text-[10px] text-slate-200 flex items-center gap-1.5 shadow">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                <span className="font-semibold">{milestone.label}</span>
+                <span className="text-amber-300 font-mono font-bold">
+                  {milestone.done}/{milestone.total}
+                </span>
+              </div>
+
+              {hasReactor && !state.shipLaunch.active && (
+                <button
+                  onClick={() => {
+                    startShipLaunch(stateRef.current);
+                    forceUiRefresh();
+                  }}
+                  className="animate-pulse flex items-center gap-1 bg-cyan-400 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-lg shadow-lg"
+                >
+                  <Rocket className="w-3 h-3" /> Launch Ship!
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Center: Iconic RimWorld Colonist Portrait Bar */}
-          <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto max-w-[42vw] px-1.5 py-1">
+          <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto max-w-[36vw] px-1.5 py-0.5">
             {colonists.map((c) => {
               const isSel = selectedPawnIds.includes(c.id);
               const moodBg =
@@ -234,7 +280,7 @@ export function App() {
                 >
                   <div className="flex items-center gap-1">
                     <span
-                      className="w-3 h-3 rounded-full border border-black/40"
+                      className="w-2.5 h-2.5 rounded-full border border-black/40"
                       style={{ backgroundColor: c.shirtColor }}
                     />
                     <span className="text-[10px] font-bold text-slate-100">{c.name}</span>
@@ -264,8 +310,8 @@ export function App() {
           </div>
 
           {/* Right: Day/Time, Speed Controls & Utility Buttons */}
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            <div className="flex items-center gap-1.5 bg-slate-900/88 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px]">
+          <div className="pointer-events-auto flex items-center gap-1">
+            <div className="flex items-center gap-1.5 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-2 py-1 shadow-lg text-[11px]">
               {state.weather.type === 'rain' ? (
                 <CloudRain className="w-3.5 h-3.5 text-sky-400" />
               ) : isNight ? (
@@ -307,7 +353,7 @@ export function App() {
 
             <button
               onClick={handleSave}
-              className="p-1.5 rounded-xl bg-slate-900/88 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
               title="Save Colony"
             >
               <Save className="w-3.5 h-3.5" />
@@ -317,7 +363,7 @@ export function App() {
                 sound.muted = !muted;
                 setMuted(!muted);
               }}
-              className="p-1.5 rounded-xl bg-slate-900/88 border border-slate-700/80 text-slate-300 hover:text-white"
+              className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-slate-300 hover:text-white"
               title="Toggle Sound"
             >
               {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
@@ -328,7 +374,7 @@ export function App() {
 
       {/* RIGHT-SIDE RIMWORLD ALERTS & ZOOM/RAID CONTROLS */}
       {started && (
-        <div className="pointer-events-none absolute top-14 right-2 flex flex-col items-end gap-1.5 z-20 max-w-[210px]">
+        <div className="pointer-events-none absolute top-14 right-2 flex flex-col items-end gap-1.5 z-20 max-w-[205px]">
           {hostilesCount > 0 && (
             <div className="pointer-events-auto animate-alert-pulse bg-rose-600/95 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-lg">
               <ShieldAlert className="w-3.5 h-3.5" />
@@ -336,7 +382,7 @@ export function App() {
             </div>
           )}
 
-          {state.alerts.slice(0, 3).map((al) => (
+          {state.alerts.slice(0, 2).map((al) => (
             <button
               key={al.id}
               onClick={() => {
@@ -362,7 +408,7 @@ export function App() {
           ))}
 
           {/* Quick Zoom & Storyteller Raid Trigger */}
-          <div className="pointer-events-auto flex flex-col gap-1 mt-1">
+          <div className="pointer-events-auto flex items-center gap-1 mt-0.5">
             <button
               onClick={() => {
                 cameraRef.current.zoom = Math.min(2.2, cameraRef.current.zoom * 1.2);
@@ -370,7 +416,7 @@ export function App() {
               className="p-1.5 rounded-lg bg-slate-900/85 border border-slate-700 text-slate-300 hover:text-white"
               title="Zoom In"
             >
-              <ZoomIn className="w-4 h-4" />
+              <ZoomIn className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => {
@@ -379,7 +425,7 @@ export function App() {
               className="p-1.5 rounded-lg bg-slate-900/85 border border-slate-700 text-slate-300 hover:text-white"
               title="Zoom Out"
             >
-              <ZoomOut className="w-4 h-4" />
+              <ZoomOut className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => {
@@ -389,7 +435,7 @@ export function App() {
               className="p-1.5 rounded-lg bg-rose-950/85 border border-rose-700/80 text-rose-300 hover:text-white"
               title="Trigger Raid Now"
             >
-              <Swords className="w-4 h-4" />
+              <Swords className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -400,6 +446,8 @@ export function App() {
         <div className="pointer-events-none absolute bottom-16 left-2 z-20">
           <ColonistInspector
             pawn={selectedPawn}
+            armoryUnlocked={state.research.unlocked.armory}
+            steelCount={state.resources.steel}
             onClose={() => setSelectedPawnIds([])}
             onToggleDraft={(id) => {
               toggleDraft(stateRef.current, id);
@@ -417,13 +465,17 @@ export function App() {
               equipColonistWeapon(stateRef.current, id, w);
               forceUiRefresh();
             }}
+            onCraftArmor={(id) => {
+              craftFlakArmor(stateRef.current, id);
+              forceUiRefresh();
+            }}
           />
         </div>
       )}
 
       {/* BOTTOM SUB-DRAWER (Orders / Build / Zones) */}
       {started && openDrawer !== 'none' && (
-        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[94vw] bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
+        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-250px)] bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
           {openDrawer === 'orders' && (
             <>
               {(
@@ -431,6 +483,7 @@ export function App() {
                   { id: 'chop', label: 'Chop', icon: Axe, color: 'text-amber-400' },
                   { id: 'mine', label: 'Mine', icon: Pickaxe, color: 'text-sky-400' },
                   { id: 'harvest', label: 'Harvest', icon: Sprout, color: 'text-emerald-400' },
+                  { id: 'hunt', label: 'Hunt', icon: Target, color: 'text-orange-400' },
                   { id: 'deconstruct', label: 'Decon', icon: Trash2, color: 'text-rose-400' },
                   { id: 'cancel', label: 'Cancel', icon: RotateCcw, color: 'text-slate-300' },
                 ] as const
@@ -495,6 +548,7 @@ export function App() {
           {openDrawer === 'build' &&
             BUILD_MENU_ORDER.map((st: StructureType) => {
               const def = STRUCTURES[st];
+              const locked = def.requiresTech && !state.research.unlocked[def.requiresTech];
               const isActive =
                 activeTool.category === 'build' && activeTool.structure === st;
               const costStr = Object.entries(def.cost)
@@ -503,12 +557,13 @@ export function App() {
               return (
                 <button
                   key={st}
+                  disabled={Boolean(locked)}
                   onClick={() => {
                     setActiveTool({ category: 'build', structure: st });
                     sound.play('click');
                   }}
-                  title={def.description}
-                  className={`flex flex-col items-start px-2.5 py-1 rounded-lg border shrink-0 transition ${
+                  title={locked ? `Unlock ${def.requiresTech} tech first` : def.description}
+                  className={`flex flex-col items-start px-2.5 py-1 rounded-lg border shrink-0 transition disabled:opacity-40 ${
                     isActive
                       ? 'bg-amber-500/20 border-amber-400 text-white'
                       : 'bg-slate-800/80 border-slate-700 text-slate-200'
@@ -521,7 +576,9 @@ export function App() {
                     />
                     {def.shortName}
                   </div>
-                  <div className="text-[9px] text-slate-400">{costStr}</div>
+                  <div className="text-[9px] text-slate-400">
+                    {locked ? 'Locked' : costStr}
+                  </div>
                 </button>
               );
             })}
@@ -531,14 +588,14 @@ export function App() {
       {/* BOTTOM MAIN THUMB DOCK */}
       {started && (
         <div className="pointer-events-none absolute bottom-2 left-0 right-0 flex items-center justify-center z-20 px-2">
-          <div className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/92 backdrop-blur-md border border-slate-700/90 rounded-2xl p-1 shadow-2xl">
+          <div className="pointer-events-auto flex items-center gap-1 bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-2xl p-1 shadow-2xl">
             <button
               onClick={() => {
                 setActiveTool({ category: 'select' });
                 setOpenDrawer('none');
                 sound.play('click');
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                 activeTool.category === 'select'
                   ? 'bg-amber-400 text-slate-950'
                   : 'text-slate-300 hover:bg-slate-800'
@@ -555,7 +612,7 @@ export function App() {
                 if (next === 'orders') setActiveTool({ category: 'orders', action: 'chop' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                 openDrawer === 'orders' || activeTool.category === 'orders'
                   ? 'bg-sky-500 text-slate-950'
                   : 'text-slate-300 hover:bg-slate-800'
@@ -572,7 +629,7 @@ export function App() {
                 if (next === 'build') setActiveTool({ category: 'build', structure: 'wood_wall' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                 openDrawer === 'build' || activeTool.category === 'build'
                   ? 'bg-orange-400 text-slate-950'
                   : 'text-slate-300 hover:bg-slate-800'
@@ -589,7 +646,7 @@ export function App() {
                 if (next === 'zones') setActiveTool({ category: 'zones', zone: 'grow' });
                 sound.play('click');
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                 openDrawer === 'zones' || activeTool.category === 'zones'
                   ? 'bg-emerald-400 text-slate-950'
                   : 'text-slate-300 hover:bg-slate-800'
@@ -603,6 +660,32 @@ export function App() {
 
             <button
               onClick={() => {
+                setModalTab('research');
+                sound.play('click');
+              }}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-purple-300 hover:bg-purple-950/60 border border-purple-800/50 transition"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              Tech
+            </button>
+
+            <button
+              onClick={() => {
+                setModalTab('trade');
+                sound.play('click');
+              }}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition ${
+                state.trader.available
+                  ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                  : 'text-amber-300 hover:bg-amber-950/50 border-amber-800/50'
+              }`}
+            >
+              <Coins className="w-3.5 h-3.5" />
+              Trade
+            </button>
+
+            <button
+              onClick={() => {
                 const nextDraft = !anyDrafted;
                 setAllDrafted(stateRef.current, nextDraft);
                 if (nextDraft) {
@@ -612,14 +695,14 @@ export function App() {
                 }
                 forceUiRefresh();
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                 anyDrafted
                   ? 'bg-rose-500 text-white shadow-md shadow-rose-500/30'
                   : 'bg-slate-800 text-rose-300 hover:bg-rose-950/80 border border-rose-800/60'
               }`}
             >
               <Crosshair className="w-3.5 h-3.5" />
-              {anyDrafted ? 'Undraft All' : 'Draft All'}
+              {anyDrafted ? 'Undraft' : 'Draft All'}
             </button>
           </div>
         </div>
@@ -627,8 +710,8 @@ export function App() {
 
       {/* Active Tool Helper Pill */}
       {started && activeTool.category !== 'select' && (
-        <div className="pointer-events-none absolute top-14 left-2 bg-slate-900/85 border border-sky-500/50 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20">
-          Drag on map to apply:{' '}
+        <div className="pointer-events-none absolute top-[68px] left-2 bg-slate-900/88 border border-sky-500/50 text-sky-200 text-[10px] font-semibold px-2.5 py-1 rounded-lg z-20">
+          Drag on map:{' '}
           <span className="text-white uppercase">
             {activeTool.category === 'orders'
               ? activeTool.action
@@ -637,6 +720,32 @@ export function App() {
                 : STRUCTURES[activeTool.structure].name}
           </span>
         </div>
+      )}
+
+      {/* Research & Trade Modal */}
+      {started && modalTab !== 'none' && (
+        <ResearchTradeModal
+          tab={modalTab}
+          setTab={(t) => setModalTab(t)}
+          state={state}
+          hasResearchDesk={hasResearchDesk}
+          onSelectTech={(id: TechId) => {
+            selectResearchTech(stateRef.current, id);
+            forceUiRefresh();
+          }}
+          onTrade={(offerId) => {
+            executeTrade(stateRef.current, offerId);
+            forceUiRefresh();
+          }}
+          onHailTrader={() => {
+            if (stateRef.current.resources.silver >= 20) {
+              stateRef.current.resources.silver -= 20;
+              triggerStorytellerEvent(stateRef.current, 'trader');
+              forceUiRefresh();
+            }
+          }}
+          onClose={() => setModalTab('none')}
+        />
       )}
 
       {/* Save Toast */}
@@ -654,7 +763,7 @@ export function App() {
           </div>
           <h2 className="text-lg font-bold text-white mb-1">Rotate to Landscape</h2>
           <p className="text-xs text-slate-300 max-w-xs mb-4">
-            RimFront is designed for wide landscape play so you can see your whole colony & battle
+            RimFront is designed for wide landscape play so you can command your colony & battle
             lines comfortably.
           </p>
           <button
@@ -677,28 +786,28 @@ export function App() {
               <div>
                 <h1 className="text-xl font-black tracking-tight text-white">RIMFRONT</h1>
                 <p className="text-xs text-amber-300/90 font-medium">
-                  Mobile Colony Survival · RimWorld Mechanics, Streamlined for Touch
+                  Mobile Colony Survival · RimWorld Depth, Polytopia Touch Flow
                 </p>
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-2 mb-4 text-[11px]">
               <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
-                <div className="font-bold text-amber-300 mb-0.5">1. Build & Survive</div>
+                <div className="font-bold text-amber-300 mb-0.5">1. Survive & Hunt</div>
                 <p className="text-slate-300 leading-snug">
-                  Drag to chop trees, mine steel, farm rice, build beds & cook warm meals.
+                  Chop, mine steel, hunt wild deer, farm rice, cook meals & keep mood high.
                 </p>
               </div>
               <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
-                <div className="font-bold text-sky-300 mb-0.5">2. Draft & Cover</div>
+                <div className="font-bold text-sky-300 mb-0.5">2. Draft & Defend</div>
                 <p className="text-slate-300 leading-snug">
-                  When raiders strike, tap Draft to position colonists behind sandbags & turrets.
+                  Draft colonists behind sandbags, equip Flak Vests & deploy Auto-Turrets.
                 </p>
               </div>
               <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2.5">
-                <div className="font-bold text-emerald-300 mb-0.5">3. Keep Mood High</div>
+                <div className="font-bold text-purple-300 mb-0.5">3. Research & Escape</div>
                 <p className="text-slate-300 leading-snug">
-                  Watch food, rest & thoughts—low mood triggers RimWorld mental breaks!
+                  Trade with orbital ships, unlock techs & launch the Escape Ship Reactor!
                 </p>
               </div>
             </div>
@@ -719,6 +828,29 @@ export function App() {
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* VICTORY OVERLAY */}
+      {started && state.victory && (
+        <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-slate-900 border border-cyan-400/80 rounded-2xl p-5 text-center shadow-2xl">
+            <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-cyan-500/20 border border-cyan-400 flex items-center justify-center">
+              <Trophy className="w-6 h-6 text-cyan-300" />
+            </div>
+            <h2 className="text-xl font-black text-cyan-300 mb-1">Escape Ship Launched!</h2>
+            <p className="text-xs text-slate-300 mb-4">
+              Your colonists escaped the rimworld on Day {state.day} after building{' '}
+              {state.stats.structuresBuilt} structures, hunting {state.stats.animalsHunted} deer,
+              and defeating {state.stats.raidersDefeated} raiders!
+            </p>
+            <button
+              onClick={startNewColony}
+              className="w-full py-2.5 rounded-xl bg-cyan-400 text-slate-950 font-black text-sm"
+            >
+              Play Again
+            </button>
           </div>
         </div>
       )}
