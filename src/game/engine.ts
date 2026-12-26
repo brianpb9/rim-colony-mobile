@@ -238,6 +238,25 @@ export function useFieldMedkit(state: GameState, pawnId: string): boolean {
   return true;
 }
 
+export function installBionicUpgrade(state: GameState, pawnId: string): boolean {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn || pawn.hasBionic) return false;
+  if (!state.research.unlocked.medicine_craft && !state.research.unlocked.armory) return false;
+  if (state.resources.steel < 40 || state.resources.medicine < 2) return false;
+
+  state.resources.steel -= 40;
+  state.resources.medicine -= 2;
+  pawn.hasBionic = true;
+  pawn.maxHp += 25;
+  pawn.hp = Math.min(pawn.maxHp, pawn.hp + 25);
+  spawnParticles(state, pawn.x, pawn.y, '#22d3ee', 14, 2.8);
+  addFloatingText(state, pawn.x, pawn.y - 0.6, '🦾 Bionic Installed!', '#22d3ee');
+  addThought(pawn, 'bionic_joy', 'Bionic body', 8, 240, state.gameTime);
+  sound.play('good');
+  haptic(30);
+  return true;
+}
+
 function maybeLevelSkill(
   state: GameState,
   pawn: Pawn,
@@ -554,6 +573,66 @@ export function commandDraftedAttack(state: GameState, pawnIds: string[], target
   sound.play('draft');
 }
 
+export function commandDraftedAutoCover(state: GameState): number {
+  const drafted = state.pawns.filter(
+    (p) => p.faction === 'colony' && p.drafted && !p.dead && !p.downed
+  );
+  if (drafted.length === 0) return 0;
+
+  // Collect all walkable tiles adjacent to sandbags or walls
+  const coverSpots: Array<{ x: number; y: number; priority: number }> = [];
+  for (let y = 1; y < state.height - 1; y++) {
+    for (let x = 1; x < state.width - 1; x++) {
+      const tile = state.tiles[y][x];
+      if (!isTileWalkable(tile, 'colony') || tile.terrain === 'water') continue;
+      let prio = 0;
+      for (const [dx, dy] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ]) {
+        const st = state.tiles[y + dy]?.[x + dx]?.structure?.type;
+        if (st === 'sandbag') prio = Math.max(prio, 2);
+        else if (st === 'wood_wall' || st === 'stone_wall') prio = Math.max(prio, 1);
+      }
+      if (prio > 0) coverSpots.push({ x, y, priority: prio });
+    }
+  }
+
+  if (coverSpots.length === 0) {
+    addFloatingText(state, drafted[0].x, drafted[0].y - 0.6, 'Build Sandbags for cover!', '#f59e0b');
+    return 0;
+  }
+
+  const claimed = new Set<string>();
+  let assigned = 0;
+  for (const p of drafted) {
+    let best: { x: number; y: number; score: number } | null = null;
+    for (const spot of coverSpots) {
+      const key = `${spot.x},${spot.y}`;
+      if (claimed.has(key)) continue;
+      const dist = Math.hypot(spot.x + 0.5 - p.x, spot.y + 0.5 - p.y);
+      const score = dist - spot.priority * 4;
+      if (!best || score < best.score) {
+        best = { x: spot.x, y: spot.y, score };
+      }
+    }
+    if (best) {
+      claimed.add(`${best.x},${best.y}`);
+      p.draftTargetX = best.x + 0.5;
+      p.draftTargetY = best.y + 0.5;
+      p.path = findPath(state, p.x, p.y, best.x + 0.5, best.y + 0.5, { faction: 'colony' });
+      p.job = { type: 'move', targetX: best.x, targetY: best.y, label: 'Taking cover!' };
+      addFloatingText(state, p.x, p.y - 0.5, 'Taking Cover!', '#38bdf8');
+      assigned++;
+    }
+  }
+  sound.play('draft');
+  haptic(20);
+  return assigned;
+}
+
 function getColonyCenter(state: GameState): { x: number; y: number } {
   const cols = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   if (cols.length > 0) {
@@ -631,6 +710,12 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const hitChance = Math.min(0.94, Math.max(0.18, w.accuracy + skillBonus - cover * 0.55 - dist * 0.015));
 
   const willHit = Math.random() <= hitChance;
+  const isCrit = willHit && attacker.skills.shooting >= 8 && Math.random() < 0.18;
+  const finalDmg = willHit ? (isCrit ? Math.round(w.damage * 1.6) : w.damage) : 0;
+  if (isCrit) {
+    addFloatingText(state, attacker.x, attacker.y - 0.65, 'CRIT!', '#facc15');
+    maybeLevelSkill(state, attacker, 'shooting', 0.35);
+  }
   const jitter = willHit ? 0.12 : 0.95;
   const aimX = target.x + (Math.random() - 0.5) * jitter;
   const aimY = target.y + (Math.random() - 0.5) * jitter;
@@ -646,9 +731,9 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     vy: Math.sin(angle) * w.projectileSpeed,
     targetX: aimX,
     targetY: aimY,
-    damage: willHit ? w.damage : 0,
+    damage: finalDmg,
     sourceFaction: attacker.faction,
-    color: w.color,
+    color: isCrit ? '#facc15' : w.color,
     life: Math.min(1.4, (dist + 2) / w.projectileSpeed),
   });
 }
@@ -1063,7 +1148,7 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
 
   const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
   const terrainSpeed = curTile ? 1 / getTileMoveCost(curTile) : 1;
-  const traitMult = pawn.trait === 'Fast Walker' ? 1.22 : 1;
+  const traitMult = (pawn.trait === 'Fast Walker' ? 1.22 : 1) * (pawn.hasBionic ? 1.3 : 1);
   const animalMult = pawn.faction === 'animal' ? 1.28 : pawn.faction === 'wildlife' ? 0.65 : 1;
   const baseSpeed = 3.1 * terrainSpeed * traitMult * animalMult;
   const step = baseSpeed * dt;
@@ -2289,6 +2374,23 @@ export function stepSimulation(state: GameState, rawDt: number) {
         updateDraftedColonist(state, pawn, dt);
       } else {
         updateColonistJob(state, pawn, dt);
+        // Occasional friendly social chat with a nearby colonist!
+        if (Math.random() < dt * 0.035) {
+          const buddy = state.pawns.find(
+            (other) =>
+              other.id !== pawn.id &&
+              other.faction === 'colony' &&
+              !other.dead &&
+              !other.downed &&
+              !other.drafted &&
+              Math.hypot(other.x - pawn.x, other.y - pawn.y) <= 2.5
+          );
+          if (buddy && !pawn.thoughts.some((t) => t.id === 'social_chat')) {
+            addThought(pawn, 'social_chat', 'Friendly chat', 4, 110, state.gameTime);
+            addThought(buddy, 'social_chat', 'Friendly chat', 4, 110, state.gameTime);
+            addFloatingText(state, (pawn.x + buddy.x) / 2, pawn.y - 0.65, '💬 +4 Chat', '#38bdf8');
+          }
+        }
       }
     } else if (pawn.faction === 'pet') {
       updatePetAI(state, pawn, dt);

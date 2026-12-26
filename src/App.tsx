@@ -21,6 +21,7 @@ import {
   Rocket,
   RotateCcw,
   Save,
+  Shield,
   ShieldAlert,
   Sprout,
   Sun,
@@ -43,6 +44,7 @@ import {
 import { BUILD_MENU_ORDER, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
   applyToolAtTile,
+  commandDraftedAutoCover,
   craftFlakArmor,
   equipColonistWeapon,
   executeTrade,
@@ -50,6 +52,7 @@ import {
   getColonyWealth,
   getCurrentMilestone,
   hasBuiltStructure,
+  installBionicUpgrade,
   recruitDownedRaider,
   selectResearchTech,
   setAllDrafted,
@@ -100,8 +103,9 @@ export function App() {
   const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [openDrawer, setOpenDrawer] = useState<'none' | 'orders' | 'build' | 'zones'>('none');
+  const [buildCat, setBuildCat] = useState<'all' | 'base' | 'defense' | 'tech'>('all');
   const [quickTile, setQuickTile] = useState<{ x: number; y: number } | null>(null);
-  const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade'>('none');
+  const [modalTab, setModalTab] = useState<'none' | 'research' | 'trade' | 'colony'>('none');
   const [showHelp, setShowHelp] = useState(false);
   const [muted, setMuted] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -357,7 +361,7 @@ export function App() {
           </div>
 
           {/* Center: Iconic RimWorld Colonist Portrait Bar */}
-          <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto max-w-[36vw] px-1.5 py-0.5">
+          <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto max-w-[30vw] px-1 py-0.5">
             {colonists.map((c) => {
               const isSel = selectedPawnIds.includes(c.id);
               const moodBg =
@@ -611,6 +615,9 @@ export function App() {
           <ColonistInspector
             pawn={selectedPawn}
             armoryUnlocked={state.research.unlocked.armory}
+            bionicUnlocked={
+              state.research.unlocked.medicine_craft || state.research.unlocked.armory
+            }
             steelCount={state.resources.steel}
             silverCount={state.resources.silver}
             medicineCount={state.resources.medicine}
@@ -641,6 +648,10 @@ export function App() {
             }}
             onUseMedkit={(id) => {
               useFieldMedkit(stateRef.current, id);
+              forceUiRefresh();
+            }}
+            onInstallBionic={(id) => {
+              installBionicUpgrade(stateRef.current, id);
               forceUiRefresh();
             }}
           />
@@ -745,9 +756,52 @@ export function App() {
         </div>
       )}
 
+      {/* 1-TAP TACTICAL AUTO-COVER BAR WHEN DRAFTED */}
+      {started && anyDrafted && openDrawer === 'none' && (
+        <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-sky-950/94 backdrop-blur-md border border-sky-400/70 rounded-xl px-2.5 py-1 shadow-2xl whitespace-nowrap">
+          <span className="text-[10px] font-bold text-sky-200">Tap map / enemy</span>
+          <button
+            onClick={() => {
+              commandDraftedAutoCover(stateRef.current);
+              forceUiRefresh();
+            }}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-400 text-slate-950 font-black text-[10px] hover:brightness-110 transition shrink-0"
+          >
+            <Shield className="w-3 h-3" /> Auto-Cover
+          </button>
+        </div>
+      )}
+
       {/* BOTTOM SUB-DRAWER (Orders / Build / Zones) */}
       {started && openDrawer !== 'none' && (
         <div className="pointer-events-auto absolute bottom-14 left-1/2 -translate-x-1/2 max-w-[calc(100vw-250px)] bg-slate-900/94 backdrop-blur-md border border-slate-700/90 rounded-xl p-1.5 shadow-2xl z-20 flex items-center gap-1.5 overflow-x-auto">
+          {openDrawer === 'build' && (
+            <div className="flex items-center gap-1 pr-1.5 mr-0.5 border-r border-slate-700 shrink-0">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'base', label: 'Base' },
+                  { id: 'defense', label: 'Def' },
+                  { id: 'tech', label: 'Tech' },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  onClick={() => {
+                    setBuildCat(cat.id);
+                    sound.play('click');
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-black transition ${
+                    buildCat === cat.id
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+          )}
           {openDrawer === 'orders' && (
             <>
               {(
@@ -818,7 +872,13 @@ export function App() {
           )}
 
           {openDrawer === 'build' &&
-            BUILD_MENU_ORDER.map((st: StructureType) => {
+            BUILD_MENU_ORDER.filter((st: StructureType) => {
+              if (buildCat === 'all') return true;
+              const c = STRUCTURES[st].category;
+              if (buildCat === 'base') return c === 'structure' || c === 'furniture' || c === 'floor';
+              if (buildCat === 'defense') return c === 'defense' || st === 'wood_wall' || st === 'stone_wall';
+              return c === 'special' || st === 'stove';
+            }).map((st: StructureType) => {
               const def = STRUCTURES[st];
               const locked = def.requiresTech && !state.research.unlocked[def.requiresTech];
               const isActive =
@@ -1066,6 +1126,11 @@ export function App() {
               triggerStorytellerEvent(stateRef.current, 'trader');
               forceUiRefresh();
             }
+          }}
+          onFocusPawn={(pawnId, x, y) => {
+            setSelectedPawnIds([pawnId]);
+            focusCamera(x, y);
+            sound.play('click');
           }}
           onClose={() => setModalTab('none')}
         />

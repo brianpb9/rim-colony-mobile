@@ -205,6 +205,7 @@ export interface Pawn {
   // Combat & Gear
   weapon: WeaponType;
   hasArmor: boolean; // Flak Vest (-35% incoming damage)
+  hasBionic?: boolean; // Bionic Upgrade (+30% speed/work, +25 Max HP)
   drafted: boolean;
   attackCooldown: number;
   draftTargetX?: number;

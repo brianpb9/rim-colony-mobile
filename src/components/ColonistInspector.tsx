@@ -6,6 +6,7 @@ import { Pawn, RoleType, WeaponType } from '../game/types';
 interface ColonistInspectorProps {
   pawn: Pawn;
   armoryUnlocked: boolean;
+  bionicUnlocked: boolean;
   steelCount: number;
   silverCount: number;
   medicineCount: number;
@@ -16,6 +17,7 @@ interface ColonistInspectorProps {
   onCraftArmor: (pawnId: string) => void;
   onRecruitRaider: (pawnId: string) => void;
   onUseMedkit: (pawnId: string) => void;
+  onInstallBionic: (pawnId: string) => void;
 }
 
 const NEED_BAR = (value: number, color: string) => (
@@ -30,6 +32,7 @@ const NEED_BAR = (value: number, color: string) => (
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   pawn,
   armoryUnlocked,
+  bionicUnlocked,
   steelCount,
   silverCount,
   medicineCount,
@@ -40,6 +43,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   onCraftArmor,
   onRecruitRaider,
   onUseMedkit,
+  onInstallBionic,
 }) => {
   const isColony = pawn.faction === 'colony';
   const hpPct = (pawn.hp / pawn.maxHp) * 100;
@@ -178,6 +182,20 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-bold bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
             >
               Craft Flak Vest (15 Steel)
+            </button>
+          ) : null}
+
+          {pawn.hasBionic ? (
+            <div className="flex items-center gap-1 text-[10px] text-cyan-300 bg-cyan-950/50 border border-cyan-700/50 rounded px-2 py-0.5 mb-1.5">
+              🦾 Bionic Enhanced (+30% Speed, +25 HP)
+            </div>
+          ) : bionicUnlocked ? (
+            <button
+              onClick={() => onInstallBionic(pawn.id)}
+              disabled={steelCount < 40 || medicineCount < 2}
+              className="w-full mb-1.5 py-1 px-2 rounded-lg text-[10px] font-bold bg-cyan-500/20 border border-cyan-500/60 text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40"
+            >
+              Install Bionic (40 Steel + 2 Med)
             </button>
           ) : null}
 

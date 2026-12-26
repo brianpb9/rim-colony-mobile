@@ -1117,6 +1117,17 @@ export function renderGame(
       ctx.arc(sx, sy, 1.5 + (i % 2), 0, Math.PI * 2);
       ctx.fill();
     }
+  } else if (state.biome === 'temperate' && darkness > 0.15) {
+    const t = performance.now() * 0.002;
+    for (let i = 0; i < 16; i++) {
+      const glow = 0.25 + 0.55 * (Math.sin(t * 2.5 + i * 1.7) * 0.5 + 0.5);
+      const fx = ((i * 113 + Math.sin(t + i) * 35) % (width - 40)) + 20;
+      const fy = ((i * 79 + Math.cos(t * 0.8 + i) * 25) % (height - 80)) + 40;
+      ctx.fillStyle = `rgba(250, 204, 21, ${glow})`;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   // Off-screen hostile radar arrows & Tactical Minimap

@@ -1,16 +1,18 @@
 import React from 'react';
-import { CheckCircle2, Coins, FlaskConical, Radio, X } from 'lucide-react';
-import { TECH_TREE, TRADE_OFFERS } from '../game/constants';
+import { CheckCircle2, Coins, FlaskConical, Radio, Users, X } from 'lucide-react';
+import { TECH_TREE, TRADE_OFFERS, WEAPONS } from '../game/constants';
+import { getColonyWealth } from '../game/engine';
 import { GameState, TechId } from '../game/types';
 
 interface ResearchTradeModalProps {
-  tab: 'research' | 'trade';
-  setTab: (t: 'research' | 'trade') => void;
+  tab: 'research' | 'trade' | 'colony';
+  setTab: (t: 'research' | 'trade' | 'colony') => void;
   state: GameState;
   hasResearchDesk: boolean;
   onSelectTech: (id: TechId) => void;
   onTrade: (offerId: string) => void;
   onHailTrader: () => void;
+  onFocusPawn: (pawnId: string, x: number, y: number) => void;
   onClose: () => void;
 }
 
@@ -22,8 +24,12 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   onSelectTech,
   onTrade,
   onHailTrader,
+  onFocusPawn,
   onClose,
 }) => {
+  const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const wealth = getColonyWealth(state);
+
   return (
     <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-40 flex items-center justify-center p-3">
       <div className="w-full max-w-xl max-h-[88vh] flex flex-col bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
@@ -32,28 +38,37 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => setTab('research')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                 tab === 'research'
                   ? 'bg-purple-500 text-slate-950'
                   : 'bg-slate-800 text-slate-300 hover:text-white'
               }`}
             >
               <FlaskConical className="w-3.5 h-3.5" />
-              Research Tree
+              Research
             </button>
             <button
               onClick={() => setTab('trade')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition ${
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                 tab === 'trade'
                   ? 'bg-amber-400 text-slate-950'
                   : 'bg-slate-800 text-slate-300 hover:text-white'
               }`}
             >
               <Coins className="w-3.5 h-3.5" />
-              Orbital Trader
-              {state.trader.available && (
-                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-              )}
+              Trader
+              {state.trader.available && <span className="w-2 h-2 rounded-full bg-emerald-400" />}
+            </button>
+            <button
+              onClick={() => setTab('colony')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                tab === 'colony'
+                  ? 'bg-sky-400 text-slate-950'
+                  : 'bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              Colony ({colonists.length})
             </button>
           </div>
           <button
@@ -71,8 +86,8 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
             <div>
               {!hasResearchDesk && (
                 <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-purple-950/60 border border-purple-700/60 text-purple-200 text-[11px]">
-                  Tip: Build a <strong>Research Desk</strong> (Build → Desk) so colonists with the{' '}
-                  <strong>Tech</strong> role generate Research Points!
+                  Tip: Build a <strong>Research Desk</strong> (Build → Tech → Desk) so colonists
+                  generate Research Points!
                 </div>
               )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -180,6 +195,76 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {tab === 'colony' && (
+            <div className="space-y-2.5">
+              {/* Colony Summary Stats */}
+              <div className="grid grid-cols-4 gap-1.5 text-center">
+                <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
+                  <div className="text-[9px] uppercase text-slate-400 font-bold">Wealth</div>
+                  <div className="text-xs font-black text-amber-300 font-mono">${wealth}</div>
+                </div>
+                <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
+                  <div className="text-[9px] uppercase text-slate-400 font-bold">Day / Biome</div>
+                  <div className="text-xs font-black text-sky-300 capitalize">
+                    D{state.day} · {state.biome}
+                  </div>
+                </div>
+                <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
+                  <div className="text-[9px] uppercase text-slate-400 font-bold">Raiders Beat</div>
+                  <div className="text-xs font-black text-rose-300">{state.stats.raidersDefeated}</div>
+                </div>
+                <div className="bg-slate-800/70 border border-slate-700/70 rounded-xl p-2">
+                  <div className="text-[9px] uppercase text-slate-400 font-bold">Built / Meals</div>
+                  <div className="text-xs font-black text-emerald-300">
+                    {state.stats.structuresBuilt} / {state.stats.mealsCooked}
+                  </div>
+                </div>
+              </div>
+
+              {/* Colonist Roster */}
+              <div className="space-y-1.5">
+                {colonists.map((c) => (
+                  <div
+                    key={c.id}
+                    className="flex items-center justify-between gap-2 bg-slate-800/75 border border-slate-700/80 rounded-xl px-2.5 py-1.5"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-6 h-6 rounded-full border-2 border-slate-500 flex items-center justify-center text-[10px] font-bold shrink-0"
+                        style={{ backgroundColor: c.shirtColor }}
+                      >
+                        {c.name.slice(0, 2)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                          <span>{c.name}</span>
+                          <span className="text-[9px] px-1 py-0.2 rounded bg-slate-900 text-amber-300">
+                            {c.trait}
+                          </span>
+                          {c.hasArmor && <span className="text-[9px] text-amber-400">🛡</span>}
+                          {c.hasBionic && <span className="text-[9px] text-cyan-300">🦾</span>}
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate">
+                          {WEAPONS[c.weapon].name} · HP {Math.ceil(c.hp)}/{c.maxHp} · Mood{' '}
+                          {Math.round(c.mood)}% · {c.job.label}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        onFocusPawn(c.id, c.x, c.y);
+                        onClose();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-sky-500 text-slate-950 font-black text-[10px] shrink-0"
+                    >
+                      Focus
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}
