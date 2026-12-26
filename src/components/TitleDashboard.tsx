@@ -80,16 +80,16 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
   const stInfo = STORYTELLER_INFO[selectedDifficulty];
 
   return (
-    <div className="fixed inset-0 z-40 overflow-hidden bg-[#0c0f14] flex flex-col justify-between p-2.5 sm:p-4">
+    <div className="fixed inset-0 z-40 overflow-y-auto sm:overflow-hidden bg-[#0c0f14] flex flex-col justify-between p-2.5 sm:p-4 safe-pad">
       {/* Full-bleed Frontier Key Art Backdrop */}
       <img
         src="/frontier-bg.jpg"
         alt="RimFront Frontier Planet"
-        className="absolute inset-0 w-full h-full object-cover object-center opacity-90 pointer-events-none select-none"
+        className="fixed inset-0 w-full h-full object-cover object-center opacity-90 pointer-events-none select-none"
       />
       {/* Warm Atmospheric Vignette — lets frontier planet & sunset shine through */}
       <div
-        className="absolute inset-0 pointer-events-none"
+        className="fixed inset-0 pointer-events-none"
         style={{
           background:
             'linear-gradient(90deg, rgba(10,14,20,0.68) 0%, rgba(10,14,20,0.28) 50%, rgba(10,14,20,0.68) 100%), linear-gradient(180deg, rgba(10,14,20,0.62) 0%, rgba(10,14,20,0.12) 40%, rgba(10,14,20,0.72) 100%)',
@@ -97,22 +97,22 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
       />
 
       {/* TOP BAR: Frontier Wordmark + Colony Name + Audio + Continue Saved */}
-      <div className="relative z-10 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 rounded-lg rim-btn-brass flex items-center justify-center shrink-0">
-            <Flame className="w-5 h-5 text-[#12151a]" />
+      <div className="relative z-10 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg rim-btn-brass flex items-center justify-center shrink-0">
+            <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-[#12151a]" />
           </div>
           <div className="min-w-0">
-            <h1 className="rim-display text-xl sm:text-2xl font-bold tracking-[0.14em] text-[#f8f3e9] leading-none drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)]">
+            <h1 className="rim-display text-lg sm:text-2xl font-bold tracking-[0.14em] text-[#f8f3e9] leading-none drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)]">
               RIMFRONT
             </h1>
-            <p className="text-[10px] tracking-[0.12em] uppercase text-[#f0be6a] font-bold mt-0.5 truncate drop-shadow">
-              Colony Story Generator · Mobile Landscape
+            <p className="text-[9px] sm:text-[10px] tracking-[0.12em] uppercase text-[#f0be6a] font-bold mt-0.5 truncate drop-shadow">
+              Colony Story Generator · Portrait &amp; Landscape
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
           <button
             type="button"
             onClick={onToggleMusic}
@@ -124,7 +124,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
             }`}
           >
             <Music className="w-3 h-3" />
-            <span className="hidden sm:inline">{!muted && !musicMuted ? 'BGM' : 'Off'}</span>
+            <span>{!muted && !musicMuted ? 'BGM' : 'Off'}</span>
           </button>
           <button
             type="button"
@@ -140,7 +140,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
           </button>
 
           <div className="bg-[#121720]/82 backdrop-blur-md border border-white/15 shadow-lg rounded-lg px-2 py-1 flex items-center gap-1.5">
-            <span className="text-[9px] uppercase tracking-wider text-[#a7b2c2] font-bold hidden sm:inline">
+            <span className="text-[9px] uppercase tracking-wider text-[#a7b2c2] font-bold hidden md:inline">
               Colony
             </span>
             <input
@@ -150,7 +150,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
               onChange={(e) => onColonyNameChange(e.target.value)}
               aria-label="Colony Name"
               placeholder="Colony Name"
-              className="w-20 sm:w-28 bg-transparent text-xs font-bold text-[#f3efe6] outline-none"
+              className="w-20 sm:w-24 md:w-28 bg-transparent text-xs font-bold text-[#f3efe6] outline-none"
             />
             <button
               type="button"
@@ -174,8 +174,8 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         </div>
       </div>
 
-      {/* CENTER TWO-COLUMN MISSION COMMAND COCKPIT */}
-      <div className="relative z-10 grid grid-cols-[1.18fr_1fr] gap-2.5 my-1.5 flex-1 min-h-0">
+      {/* CENTER TWO-COLUMN MISSION COMMAND COCKPIT (stacks vertically in Portrait, 2-col in Landscape) */}
+      <div className="relative z-10 grid grid-cols-1 sm:grid-cols-[1.18fr_1fr] gap-2.5 my-2 sm:my-1.5 flex-1 min-h-0">
         {/* LEFT: Scenario + Starting Supplies Intel + Biome + AI Storyteller */}
         <div className="bg-[#12171f]/78 backdrop-blur-md border border-white/15 shadow-2xl rounded-xl p-2.5 flex flex-col justify-between min-h-0">
           <div>

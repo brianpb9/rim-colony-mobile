@@ -1317,7 +1317,9 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
   const dist = Math.hypot(dx, dy);
 
   const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
-  const terrainSpeed = curTile ? 1 / getTileMoveCost(curTile) : 1;
+  // Never divide by 999 (solid wall moveCost) — prevents permanent freeze if a pawn ever clips a wall
+  const safeCost = curTile ? Math.min(2.4, Math.max(0.75, getTileMoveCost(curTile))) : 1;
+  const terrainSpeed = 1 / safeCost;
   const rallyMult =
     pawn.faction === 'colony' && state.rallyUntil && state.rallyUntil > state.gameTime ? 1.25 : 1;
   const traitMult = (pawn.trait === 'Fast Walker' ? 1.22 : 1) * (pawn.hasBionic ? 1.3 : 1) * rallyMult;
@@ -1338,6 +1340,46 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
     pawn.y += (dy / dist) * step;
     return false;
   }
+}
+
+function findBestExitTile(
+  state: GameState,
+  tx: number,
+  ty: number,
+  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' = 'colony'
+): { x: number; y: number } {
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [-1, 1],
+    [1, -1],
+    [-1, -1],
+  ];
+  let best: { x: number; y: number; score: number } | null = null;
+  for (const [dx, dy] of dirs) {
+    const nx = tx + dx;
+    const ny = ty + dy;
+    if (nx < 0 || ny < 0 || nx >= state.width || ny >= state.height) continue;
+    const t = state.tiles[ny][nx];
+    if (!isTileWalkable(t, faction)) continue;
+    // Prefer open/outside tiles (more walkable neighbors & no unbuilt wall blueprint)
+    let openNeighbors = 0;
+    for (const [ox, oy] of dirs) {
+      const nt = state.tiles[ny + oy]?.[nx + ox];
+      if (nt && isTileWalkable(nt, faction) && !nt.blueprint) openNeighbors++;
+    }
+    const cardinalBonus = dx === 0 || dy === 0 ? 1.5 : 0;
+    const bpPenalty = t.blueprint && !STRUCTURES[t.blueprint.structure].walkable ? -4 : 0;
+    const score = openNeighbors + cardinalBonus + bpPenalty;
+    if (!best || score > best.score) {
+      best = { x: nx + 0.5, y: ny + 0.5, score };
+    }
+  }
+  if (best) return { x: best.x, y: best.y };
+  return findNearestWalkable(state, tx, ty, faction);
 }
 
 function findNearestTile(
@@ -1992,6 +2034,14 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
+    const bpDef = STRUCTURES[tile.blueprint.structure];
+    // Never build a solid wall directly under our own feet — step out to the best open adjacent tile first!
+    if (!bpDef.walkable && Math.floor(pawn.x) === tx && Math.floor(pawn.y) === ty) {
+      const exit = findBestExitTile(state, tx, ty, 'colony');
+      pawn.x = exit.x;
+      pawn.y = exit.y;
+      pawn.path = [];
+    }
     const rate = (1 + pawn.skills.construction * 0.09) * workMult;
     tile.blueprint.progress += dt * rate;
     job.progress = tile.blueprint.progress;
@@ -2001,6 +2051,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       const st = tile.blueprint.structure;
       const def = STRUCTURES[st];
       let isMasterwork = false;
+      let autoDoorTrapPrevented = false;
       if (st === 'wood_floor' || st === 'stone_floor') {
         tile.terrain = st;
       } else {
@@ -2013,6 +2064,45 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
           quality: isMasterwork ? 'masterwork' : 'normal',
           cooldown: 0,
         };
+        // Eject any living pawn standing on the newly built solid tile
+        if (!def.walkable) {
+          for (const other of state.pawns) {
+            if (other.dead) continue;
+            if (Math.floor(other.x) === tx && Math.floor(other.y) === ty) {
+              const exit = findBestExitTile(state, tx, ty, other.faction);
+              other.x = exit.x;
+              other.y = exit.y;
+              other.path = [];
+            }
+          }
+          // Anti-Trap Auto-Door: if building a wall completely sealed any colonist inside a room with no exit,
+          // convert this closing wall into a Wood Door so mobile players never accidentally trap their pawns!
+          if (st === 'wood_wall' || st === 'stone_wall') {
+            const colonyAnchor = getColonyCenter(state);
+            const anchorWalk = findNearestWalkable(state, colonyAnchor.x, colonyAnchor.y, 'colony');
+            for (const col of state.pawns) {
+              if (col.faction !== 'colony' || col.dead || col.downed) continue;
+              if (Math.hypot(col.x - (tx + 0.5), col.y - (ty + 0.5)) > 6) continue;
+              if (Math.hypot(col.x - anchorWalk.x, col.y - anchorWalk.y) <= 1.8) continue;
+              const canReachCenter = findPath(state, col.x, col.y, anchorWalk.x, anchorWalk.y, {
+                adjacentOk: true,
+                faction: 'colony',
+                maxIterations: 450,
+              });
+              if (canReachCenter.length === 0) {
+                tile.structure = {
+                  type: 'door',
+                  hp: STRUCTURES.door.maxHp,
+                  maxHp: STRUCTURES.door.maxHp,
+                  quality: 'normal',
+                  cooldown: 0,
+                };
+                autoDoorTrapPrevented = true;
+                break;
+              }
+            }
+          }
+        }
       }
       tile.blueprint = null;
       state.stats.structuresBuilt += 1;
@@ -2021,8 +2111,12 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         state,
         tx + 0.5,
         ty + 0.3,
-        isMasterwork ? `★ Masterwork ${def.shortName}!` : `Built ${def.shortName}`,
-        isMasterwork ? '#facc15' : '#fde047'
+        autoDoorTrapPrevented
+          ? 'Auto-Door (Anti-Trap)!'
+          : isMasterwork
+            ? `★ Masterwork ${def.shortName}!`
+            : `Built ${def.shortName}`,
+        autoDoorTrapPrevented ? '#38bdf8' : isMasterwork ? '#facc15' : '#fde047'
       );
       maybeLevelSkill(state, pawn, 'construction', 0.25);
       if (st === 'ship_reactor') {
@@ -2702,6 +2796,17 @@ export function stepSimulation(state: GameState, rawDt: number) {
   for (const pawn of state.pawns) {
     if (pawn.dead) continue;
     pawn.attackCooldown = Math.max(0, pawn.attackCooldown - dt);
+
+    // Global Anti-Stuck Rescue: if any pawn is standing inside a solid wall/rock (e.g. from loaded save or wall edge), immediately free them!
+    const ptx = Math.max(0, Math.min(state.width - 1, Math.floor(pawn.x)));
+    const pty = Math.max(0, Math.min(state.height - 1, Math.floor(pawn.y)));
+    const standingTile = state.tiles[pty]?.[ptx];
+    if (standingTile && !isTileWalkable(standingTile, pawn.faction)) {
+      const exit = findBestExitTile(state, ptx, pty, pawn.faction);
+      pawn.x = exit.x;
+      pawn.y = exit.y;
+      pawn.path = [];
+    }
 
     if (pawn.bleeding > 0) {
       pawn.hp -= pawn.bleeding * dt;

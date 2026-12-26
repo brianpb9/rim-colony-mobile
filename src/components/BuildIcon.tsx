@@ -1,0 +1,206 @@
+import React from 'react';
+import { StructureType } from '../game/types';
+
+interface BuildIconProps {
+  type: StructureType;
+  className?: string;
+}
+
+export const BuildIcon: React.FC<BuildIconProps> = ({ type, className = 'w-4 h-4 shrink-0' }) => {
+  switch (type) {
+    case 'wood_wall':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2" y="3" width="16" height="14" rx="2" fill="#8f582c" stroke="#3b210d" strokeWidth="1.4" />
+          <line x1="2.5" y1="7.5" x2="17.5" y2="7.5" stroke="#4a2a11" strokeWidth="1.2" />
+          <line x1="2.5" y1="12.5" x2="17.5" y2="12.5" stroke="#4a2a11" strokeWidth="1.2" />
+          <line x1="8" y1="3.5" x2="8" y2="7.5" stroke="#5c3618" strokeWidth="1.1" />
+          <line x1="13" y1="7.5" x2="13" y2="12.5" stroke="#5c3618" strokeWidth="1.1" />
+          <line x1="6" y1="12.5" x2="6" y2="16.5" stroke="#5c3618" strokeWidth="1.1" />
+          <rect x="3" y="4" width="14" height="2" rx="0.8" fill="#be7e46" opacity="0.65" />
+        </svg>
+      );
+    case 'stone_wall':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2" y="3" width="16" height="14" rx="2" fill="#7c8798" stroke="#2c3544" strokeWidth="1.4" />
+          <line x1="2.5" y1="8" x2="17.5" y2="8" stroke="#334155" strokeWidth="1.2" />
+          <line x1="2.5" y1="12.8" x2="17.5" y2="12.8" stroke="#334155" strokeWidth="1.2" />
+          <line x1="10" y1="3.5" x2="10" y2="8" stroke="#334155" strokeWidth="1.2" />
+          <line x1="6" y1="8" x2="6" y2="12.8" stroke="#334155" strokeWidth="1.2" />
+          <line x1="14" y1="8" x2="14" y2="12.8" stroke="#334155" strokeWidth="1.2" />
+          <line x1="10" y1="12.8" x2="10" y2="16.5" stroke="#334155" strokeWidth="1.2" />
+          <rect x="3" y="4" width="14" height="1.8" rx="0.6" fill="#cbd5e1" opacity="0.45" />
+        </svg>
+      );
+    case 'door':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="4" y="2.5" width="12" height="15" rx="1.5" fill="#a86d38" stroke="#3e220d" strokeWidth="1.5" />
+          <rect x="6.5" y="4.8" width="7" height="4.2" rx="0.8" fill="#804e23" />
+          <rect x="6.5" y="10.8" width="7" height="4.5" rx="0.8" fill="#804e23" />
+          <circle cx="13.5" cy="10.2" r="1.2" fill="#facc15" stroke="#422006" strokeWidth="0.6" />
+        </svg>
+      );
+    case 'bed':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="2.5" width="14" height="15" rx="2.2" fill="#7c4a21" stroke="#3a200b" strokeWidth="1.3" />
+          <rect x="5" y="4.2" width="10" height="3.8" rx="1.2" fill="#f8fafc" />
+          <rect x="5" y="8.8" width="10" height="7" rx="1" fill="#3b82f6" />
+          <line x1="5" y1="10.6" x2="15" y2="10.6" stroke="#93c5fd" strokeWidth="1.1" />
+        </svg>
+      );
+    case 'med_bed':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="2.5" width="14" height="15" rx="2.2" fill="#475569" stroke="#1e293b" strokeWidth="1.3" />
+          <rect x="5" y="4.2" width="10" height="3.5" rx="1.2" fill="#ffffff" />
+          <rect x="5" y="8.5" width="10" height="7.3" rx="1" fill="#e2e8f0" />
+          <path d="M10 10V14.4M7.8 12.2H12.2" stroke="#ef4444" strokeWidth="1.8" strokeLinecap="round" />
+        </svg>
+      );
+    case 'table':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="7" y="2" width="6" height="2.4" rx="1" fill="#78350f" />
+          <rect x="7" y="15.6" width="6" height="2.4" rx="1" fill="#78350f" />
+          <rect x="2.5" y="5.2" width="15" height="9.6" rx="2" fill="#b47133" stroke="#451a03" strokeWidth="1.4" />
+          <line x1="4" y1="8.5" x2="16" y2="8.5" stroke="#7c471b" strokeWidth="0.9" />
+          <line x1="4" y1="11.5" x2="16" y2="11.5" stroke="#7c471b" strokeWidth="0.9" />
+        </svg>
+      );
+    case 'shelf':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="3" width="15" height="14" rx="2" fill="#6b3e1b" stroke="#2c1708" strokeWidth="1.3" />
+          <rect x="4" y="9.2" width="12" height="1.6" fill="#a86832" />
+          <rect x="4.5" y="4.8" width="4.8" height="3.8" rx="0.8" fill="#cbd5e1" />
+          <rect x="10.5" y="4.8" width="5" height="3.8" rx="0.8" fill="#f59e0b" />
+          <rect x="5.5" y="11.5" width="9" height="3.8" rx="0.8" fill="#38bdf8" />
+        </svg>
+      );
+    case 'campfire':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <line x1="4" y1="15.5" x2="16" y2="11.5" stroke="#78350f" strokeWidth="2.4" strokeLinecap="round" />
+          <line x1="4" y1="11.5" x2="16" y2="15.5" stroke="#92400e" strokeWidth="2.4" strokeLinecap="round" />
+          <path d="M10 3C12.5 6.2 14 8.5 14 11.2A4 4 0 1 1 6 11.2C6 8.5 7.5 6.2 10 3Z" fill="#f97316" />
+          <path d="M10 6.5C11.4 8.5 12.2 9.8 12.2 11.3A2.2 2.2 0 1 1 7.8 11.3C7.8 9.8 8.6 8.5 10 6.5Z" fill="#fde047" />
+        </svg>
+      );
+    case 'stove':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="3.5" width="15" height="13" rx="2" fill="#475569" stroke="#1e293b" strokeWidth="1.4" />
+          <circle cx="7" cy="8.5" r="2.3" fill="#1e293b" stroke="#f97316" strokeWidth="1" />
+          <circle cx="13" cy="8.5" r="2.3" fill="#1e293b" stroke="#94a3b8" strokeWidth="1" />
+          <rect x="5" y="12.8" width="10" height="2" rx="0.8" fill="#cbd5e1" />
+        </svg>
+      );
+    case 'sandbag':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="10" width="7" height="5.5" rx="2.4" fill="#c9b084" stroke="#5c4a2d" strokeWidth="1.2" />
+          <rect x="10.5" y="10" width="7" height="5.5" rx="2.4" fill="#c9b084" stroke="#5c4a2d" strokeWidth="1.2" />
+          <rect x="6" y="5.2" width="8" height="5.5" rx="2.4" fill="#dec89d" stroke="#5c4a2d" strokeWidth="1.2" />
+        </svg>
+      );
+    case 'spike_trap':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="3" width="14" height="14" rx="2" fill="#334155" stroke="#ef4444" strokeWidth="1.2" />
+          <path d="M6.5 6L8 10H5L6.5 6ZM13.5 6L15 10H12L13.5 6ZM10 10L11.8 14.5H8.2L10 10Z" fill="#e2e8f0" />
+        </svg>
+      );
+    case 'turret':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <circle cx="10" cy="11" r="6" fill="#475569" stroke="#0f172a" strokeWidth="1.4" />
+          <rect x="8.5" y="2.5" width="3" height="8" rx="1" fill="#cbd5e1" stroke="#0f172a" strokeWidth="1" />
+          <circle cx="10" cy="11" r="2.2" fill="#38bdf8" />
+        </svg>
+      );
+    case 'mortar':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="4" width="14" height="12" rx="3" fill="#3f6212" stroke="#1a2e05" strokeWidth="1.3" />
+          <path d="M7 13L13.5 5.5" stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+          <circle cx="13.5" cy="5.5" r="1.8" fill="#f97316" />
+        </svg>
+      );
+    case 'solar_panel':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="3.5" width="15" height="13" rx="1.8" fill="#0369a1" stroke="#0f172a" strokeWidth="1.3" />
+          <line x1="10" y1="4" x2="10" y2="16" stroke="#38bdf8" strokeWidth="1.1" />
+          <line x1="3" y1="10" x2="17" y2="10" stroke="#38bdf8" strokeWidth="1.1" />
+        </svg>
+      );
+    case 'battery':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="4" y="3" width="12" height="14" rx="2" fill="#1e293b" stroke="#64748b" strokeWidth="1.3" />
+          <rect x="6.5" y="5.5" width="7" height="2" rx="0.5" fill="#10b981" />
+          <rect x="6.5" y="9" width="7" height="2" rx="0.5" fill="#10b981" />
+          <rect x="6.5" y="12.5" width="7" height="2" rx="0.5" fill="#10b981" />
+        </svg>
+      );
+    case 'research_bench':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="5" width="15" height="11" rx="2" fill="#4c1d95" stroke="#1e1b4b" strokeWidth="1.3" />
+          <rect x="4.5" y="7" width="6" height="5" rx="0.8" fill="#c084fc" />
+          <circle cx="13.8" cy="10.5" r="2.2" fill="#38bdf8" />
+        </svg>
+      );
+    case 'torch':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="8.8" y="9" width="2.4" height="8" rx="1" fill="#854d0e" />
+          <path d="M10 2.5C12 5 13 6.8 13 8.2A3 3 0 1 1 7 8.2C7 6.8 8 5 10 2.5Z" fill="#f59e0b" />
+          <circle cx="10" cy="8.2" r="1.4" fill="#fef08a" />
+        </svg>
+      );
+    case 'horseshoe_pin':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="9" y="4" width="2" height="12" rx="1" fill="#78350f" />
+          <path d="M6.5 13.5A3.8 3.8 0 1 0 13.5 13.5" stroke="#facc15" strokeWidth="2.2" strokeLinecap="round" />
+        </svg>
+      );
+    case 'wood_floor':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="2.5" width="15" height="15" rx="1.8" fill="#a87243" stroke="#4a2b13" strokeWidth="1.3" />
+          <line x1="3" y1="7.5" x2="17" y2="7.5" stroke="#5c3618" strokeWidth="1" />
+          <line x1="3" y1="12.5" x2="17" y2="12.5" stroke="#5c3618" strokeWidth="1" />
+          <line x1="9" y1="3" x2="9" y2="7.5" stroke="#6c401d" strokeWidth="1" />
+          <line x1="13" y1="7.5" x2="13" y2="12.5" stroke="#6c401d" strokeWidth="1" />
+          <line x1="7" y1="12.5" x2="7" y2="17" stroke="#6c401d" strokeWidth="1" />
+        </svg>
+      );
+    case 'stone_floor':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="2.5" width="15" height="15" rx="1.8" fill="#8b95a5" stroke="#334155" strokeWidth="1.3" />
+          <line x1="10" y1="3" x2="10" y2="17" stroke="#475569" strokeWidth="1" />
+          <line x1="3" y1="10" x2="17" y2="10" stroke="#475569" strokeWidth="1" />
+        </svg>
+      );
+    case 'ship_reactor':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="3" width="14" height="14" rx="3" fill="#0f172a" stroke="#22d3ee" strokeWidth="1.5" />
+          <circle cx="10" cy="10" r="4" fill="#06b6d4" />
+          <circle cx="10" cy="10" r="1.8" fill="#ecfeff" />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="3" width="14" height="14" rx="2" fill="#94a3b8" />
+        </svg>
+      );
+  }
+};

@@ -71,18 +71,52 @@ function drawTerrain(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
     ctx.lineTo(gx + 2, gy - 4);
     ctx.stroke();
   } else if (tile.terrain === 'wood_floor') {
-    ctx.strokeStyle = 'rgba(42, 24, 10, 0.36)';
+    // Rich warm honey-oak staggered cabin floorboards
+    ctx.fillStyle = '#9c6b3d';
+    ctx.fillRect(px, py, TILE_SIZE + 0.5, TILE_SIZE * 0.33);
+    ctx.fillStyle = '#8d5e34';
+    ctx.fillRect(px, py + TILE_SIZE * 0.33, TILE_SIZE + 0.5, TILE_SIZE * 0.33);
+    ctx.fillStyle = '#96663a';
+    ctx.fillRect(px, py + TILE_SIZE * 0.66, TILE_SIZE + 0.5, TILE_SIZE * 0.35);
+
+    ctx.strokeStyle = 'rgba(42, 22, 8, 0.45)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(px, py + TILE_SIZE * 0.33);
     ctx.lineTo(px + TILE_SIZE, py + TILE_SIZE * 0.33);
     ctx.moveTo(px, py + TILE_SIZE * 0.66);
     ctx.lineTo(px + TILE_SIZE, py + TILE_SIZE * 0.66);
+    // Staggered vertical plank seams
+    const j1 = (tile.x + tile.y) % 2 === 0 ? 15 : 25;
+    const j2 = (tile.x + tile.y) % 2 === 0 ? 29 : 11;
+    ctx.moveTo(px + j1, py);
+    ctx.lineTo(px + j1, py + TILE_SIZE * 0.33);
+    ctx.moveTo(px + j2, py + TILE_SIZE * 0.33);
+    ctx.lineTo(px + j2, py + TILE_SIZE * 0.66);
+    ctx.moveTo(px + j1 - 4, py + TILE_SIZE * 0.66);
+    ctx.lineTo(px + j1 - 4, py + TILE_SIZE);
     ctx.stroke();
+
+    // Subtle warm wood highlight
+    ctx.fillStyle = 'rgba(255, 226, 178, 0.11)';
+    ctx.fillRect(px + 1, py + 1.5, TILE_SIZE - 2, 2);
+    ctx.fillRect(px + 1, py + TILE_SIZE * 0.66 + 1.5, TILE_SIZE - 2, 2);
   } else if (tile.terrain === 'stone_floor') {
-    ctx.strokeStyle = 'rgba(30, 41, 59, 0.34)';
+    // Chiseled granite flagstone tiles
+    ctx.fillStyle = '#85909e';
+    ctx.fillRect(px, py, TILE_SIZE + 0.5, TILE_SIZE + 0.5);
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillRect(px + 1.5, py + 1.5, TILE_SIZE * 0.46, TILE_SIZE * 0.46);
+    ctx.fillRect(px + TILE_SIZE * 0.52, py + TILE_SIZE * 0.52, TILE_SIZE * 0.44, TILE_SIZE * 0.44);
+    ctx.strokeStyle = 'rgba(25, 34, 48, 0.42)';
     ctx.lineWidth = 1;
     ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+    ctx.beginPath();
+    ctx.moveTo(px + TILE_SIZE * 0.5, py);
+    ctx.lineTo(px + TILE_SIZE * 0.5, py + TILE_SIZE);
+    ctx.moveTo(px, py + TILE_SIZE * 0.5);
+    ctx.lineTo(px + TILE_SIZE, py + TILE_SIZE * 0.5);
+    ctx.stroke();
   } else if (tile.terrain === 'water') {
     const waveOffset = Math.sin(time * 2 + tile.x + tile.y) * 3;
     ctx.strokeStyle = 'rgba(186, 230, 253, 0.34)';
@@ -238,51 +272,106 @@ function drawConnectedWall(
   const w = isWallLike(state.tiles[tile.y]?.[tile.x - 1]);
   const e = isWallLike(state.tiles[tile.y]?.[tile.x + 1]);
 
-  const baseColor = isStone ? '#475569' : '#5c3a1e';
-  const topColor = isStone ? '#8491a3' : '#966334';
-  const rimColor = isStone ? '#334155' : '#3e2510';
+  const baseColor = isStone ? '#3f4a59' : '#4f2f16';
+  const topColor = isStone ? '#8c98a8' : '#a66d39';
+  const highlightColor = isStone ? 'rgba(226, 232, 240, 0.34)' : 'rgba(255, 224, 178, 0.28)';
+  const seamColor = isStone ? 'rgba(30, 41, 59, 0.55)' : 'rgba(46, 24, 9, 0.52)';
+  const rimColor = isStone ? '#27313f' : '#2d1809';
 
-  // Drop shadow on south if open
+  // Soft directional drop shadow on south/east if open
   if (!s) {
-    ctx.fillStyle = 'rgba(0,0,0,0.28)';
-    ctx.fillRect(px + 2, py + TILE_SIZE, TILE_SIZE - 4, 5);
-  }
-
-  const insetL = w ? 0 : 3;
-  const insetR = e ? 0 : 3;
-  const insetT = n ? 0 : 3;
-  const insetB = s ? 0 : 3;
-
-  ctx.fillStyle = baseColor;
-  ctx.fillRect(px + insetL, py + insetT, TILE_SIZE - insetL - insetR, TILE_SIZE - insetT - insetB);
-
-  ctx.fillStyle = topColor;
-  ctx.fillRect(
-    px + insetL + (w ? 0 : 2),
-    py + insetT + (n ? 0 : 2),
-    TILE_SIZE - insetL - insetR - (w ? 0 : 2) - (e ? 0 : 2),
-    TILE_SIZE - insetT - insetB - (n ? 0 : 2) - (s ? 0 : 5)
-  );
-
-  // Subtle exterior outline
-  ctx.strokeStyle = rimColor;
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  if (!n) {
-    ctx.moveTo(px + insetL, py + insetT + 0.5);
-    ctx.lineTo(px + TILE_SIZE - insetR, py + insetT + 0.5);
-  }
-  if (!s) {
-    ctx.moveTo(px + insetL, py + TILE_SIZE - insetB - 0.5);
-    ctx.lineTo(px + TILE_SIZE - insetR, py + TILE_SIZE - insetB - 0.5);
-  }
-  if (!w) {
-    ctx.moveTo(px + insetL + 0.5, py + insetT);
-    ctx.lineTo(px + insetL + 0.5, py + TILE_SIZE - insetB);
+    ctx.fillStyle = 'rgba(0,0,0,0.34)';
+    ctx.fillRect(px + 2, py + TILE_SIZE - 1, TILE_SIZE - 2, 6);
   }
   if (!e) {
-    ctx.moveTo(px + TILE_SIZE - insetR - 0.5, py + insetT);
-    ctx.lineTo(px + TILE_SIZE - insetR - 0.5, py + TILE_SIZE - insetB);
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.fillRect(px + TILE_SIZE - 2, py + 4, 4, TILE_SIZE - 4);
+  }
+
+  const insetL = w ? 0 : 2.5;
+  const insetR = e ? 0 : 2.5;
+  const insetT = n ? 0 : 2.5;
+  const insetB = s ? 0 : 2.5;
+  const wallX = px + insetL;
+  const wallY = py + insetT;
+  const wallW = TILE_SIZE - insetL - insetR;
+  const wallH = TILE_SIZE - insetT - insetB;
+
+  // Base 3D extrusion body
+  ctx.fillStyle = baseColor;
+  ctx.fillRect(wallX, wallY, wallW, wallH);
+
+  // Raised top cap
+  const capX = wallX + (w ? 0 : 2);
+  const capY = wallY + (n ? 0 : 2);
+  const capW = wallW - (w ? 0 : 2) - (e ? 0 : 2);
+  const capH = wallH - (n ? 0 : 2) - (s ? 0 : 5.5);
+  ctx.fillStyle = topColor;
+  ctx.fillRect(capX, capY, capW, capH);
+
+  // Subtle top bevel highlight
+  ctx.fillStyle = highlightColor;
+  ctx.fillRect(capX, capY, capW, 2.5);
+
+  // Rich interior texture: Timber planks vs Carved Stone Masonry bricks
+  ctx.strokeStyle = seamColor;
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  if (isStone) {
+    // Staggered stone masonry blocks
+    const midY = capY + capH * 0.5;
+    ctx.moveTo(capX, midY);
+    ctx.lineTo(capX + capW, midY);
+    ctx.moveTo(capX + capW * 0.45, capY);
+    ctx.lineTo(capX + capW * 0.45, midY);
+    ctx.moveTo(capX + capW * 0.22, midY);
+    ctx.lineTo(capX + capW * 0.22, capY + capH);
+    ctx.moveTo(capX + capW * 0.76, midY);
+    ctx.lineTo(capX + capW * 0.76, capY + capH);
+  } else {
+    // Timber cabin log/plank courses + wood grain ticks
+    const r1 = capY + capH * 0.34;
+    const r2 = capY + capH * 0.68;
+    ctx.moveTo(capX, r1);
+    ctx.lineTo(capX + capW, r1);
+    ctx.moveTo(capX, r2);
+    ctx.lineTo(capX + capW, r2);
+    ctx.moveTo(capX + capW * 0.36, capY);
+    ctx.lineTo(capX + capW * 0.36, r1);
+    ctx.moveTo(capX + capW * 0.68, r1);
+    ctx.lineTo(capX + capW * 0.68, r2);
+  }
+  ctx.stroke();
+
+  // Sturdy wooden/stone corner post cap when a wall turns a corner or ends
+  const isCornerOrEnd = (n !== s && w !== e) || (!n && !s) || (!w && !e);
+  if (isCornerOrEnd) {
+    ctx.fillStyle = isStone ? '#64748b' : '#6e4320';
+    ctx.fillRect(px + TILE_SIZE / 2 - 4, py + TILE_SIZE / 2 - 5, 8, 8);
+    ctx.strokeStyle = rimColor;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + TILE_SIZE / 2 - 4, py + TILE_SIZE / 2 - 5, 8, 8);
+  }
+
+  // Crisp exterior dark trim
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  if (!n) {
+    ctx.moveTo(wallX, wallY + 0.5);
+    ctx.lineTo(wallX + wallW, wallY + 0.5);
+  }
+  if (!s) {
+    ctx.moveTo(wallX, wallY + wallH - 0.5);
+    ctx.lineTo(wallX + wallW, wallY + wallH - 0.5);
+  }
+  if (!w) {
+    ctx.moveTo(wallX + 0.5, wallY);
+    ctx.lineTo(wallX + 0.5, wallY + wallH);
+  }
+  if (!e) {
+    ctx.moveTo(wallX + wallW - 0.5, wallY);
+    ctx.lineTo(wallX + wallW - 0.5, wallY + wallH);
   }
   ctx.stroke();
 }
@@ -307,16 +396,44 @@ function drawStructure(
     case 'stone_wall':
       drawConnectedWall(ctx, state, tile, px, py, true);
       break;
-    case 'door':
-      ctx.fillStyle = '#5c3a1e';
-      ctx.fillRect(px + 2, py + 6, TILE_SIZE - 4, TILE_SIZE - 12);
-      ctx.fillStyle = '#b07b42';
-      ctx.fillRect(px + 5, py + 9, TILE_SIZE - 10, TILE_SIZE - 18);
-      ctx.fillStyle = '#fde047';
-      ctx.beginPath();
-      ctx.arc(px + TILE_SIZE - 10, cy, 2, 0, Math.PI * 2);
-      ctx.fill();
+    case 'door': {
+      // Framed cabin doorway with dual carved wood panels & brass doorknob
+      const vertWall =
+        isWallLike(state.tiles[tile.y - 1]?.[tile.x]) ||
+        isWallLike(state.tiles[tile.y + 1]?.[tile.x]);
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.fillRect(px + 2, py + TILE_SIZE - 5, TILE_SIZE - 4, 4);
+      if (vertWall) {
+        ctx.fillStyle = '#4a2b13';
+        ctx.beginPath();
+        ctx.roundRect(px + 8, py + 1, TILE_SIZE - 16, TILE_SIZE - 2, 2);
+        ctx.fill();
+        ctx.fillStyle = '#ba7e42';
+        ctx.fillRect(px + 11, py + 4, TILE_SIZE - 22, TILE_SIZE - 8);
+        ctx.strokeStyle = '#693d18';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 13, py + 6, TILE_SIZE - 26, TILE_SIZE - 12);
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(cx, py + TILE_SIZE - 11, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#4a2b13';
+        ctx.beginPath();
+        ctx.roundRect(px + 1, py + 7, TILE_SIZE - 2, TILE_SIZE - 14, 2);
+        ctx.fill();
+        ctx.fillStyle = '#ba7e42';
+        ctx.fillRect(px + 4, py + 10, TILE_SIZE - 8, TILE_SIZE - 20);
+        ctx.strokeStyle = '#693d18';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 6, py + 12, TILE_SIZE - 12, TILE_SIZE - 24);
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(px + TILE_SIZE - 9, cy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
       break;
+    }
     case 'sandbag':
       ctx.fillStyle = '#9c8258';
       ctx.beginPath();
@@ -425,18 +542,38 @@ function drawStructure(
     }
     case 'bed':
     case 'med_bed':
-      ctx.fillStyle = '#5c3a1e';
+      // Drop shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
       ctx.beginPath();
-      ctx.roundRect(px + 5, py + 4, TILE_SIZE - 10, TILE_SIZE - 8, 4);
+      ctx.roundRect(px + 6, py + 6, TILE_SIZE - 10, TILE_SIZE - 8, 4);
       ctx.fill();
+      // Bed frame & headboard
+      ctx.fillStyle = s.type === 'med_bed' ? '#475569' : '#6b3e1b';
+      ctx.beginPath();
+      ctx.roundRect(px + 5, py + 3, TILE_SIZE - 10, TILE_SIZE - 6, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#1e1208';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      // Plump shaded pillow
       ctx.fillStyle = '#f8fafc';
-      ctx.fillRect(px + 8, py + 7, TILE_SIZE - 16, 8);
+      ctx.beginPath();
+      ctx.roundRect(px + 8, py + 6, TILE_SIZE - 16, 8, 3);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(148,163,184,0.35)';
+      ctx.fillRect(px + 10, py + 11, TILE_SIZE - 20, 2);
+      // Folded quilted blanket
       ctx.fillStyle = s.type === 'med_bed' ? '#e2e8f0' : '#2563eb';
-      ctx.fillRect(px + 8, py + 16, TILE_SIZE - 16, TILE_SIZE - 22);
+      ctx.beginPath();
+      ctx.roundRect(px + 8, py + 15, TILE_SIZE - 16, TILE_SIZE - 20, 2.5);
+      ctx.fill();
+      // Blanket top fold trim
+      ctx.fillStyle = s.type === 'med_bed' ? '#cbd5e1' : '#60a5fa';
+      ctx.fillRect(px + 8, py + 15, TILE_SIZE - 16, 3.5);
       if (s.type === 'med_bed') {
         ctx.fillStyle = '#ef4444';
-        ctx.fillRect(cx - 5, cy + 3, 10, 3);
-        ctx.fillRect(cx - 1.5, cy - 0.5, 3, 10);
+        ctx.fillRect(cx - 5, cy + 4, 10, 3);
+        ctx.fillRect(cx - 1.5, cy + 0.5, 3, 10);
       }
       break;
     case 'campfire': {
@@ -961,10 +1098,11 @@ function drawPawn(
 }
 
 export function getMinimapRect(width: number, height: number) {
-  const mw = 108;
-  const mh = 72;
+  const isNarrow = width < 540;
+  const mw = isNarrow ? 92 : 108;
+  const mh = isNarrow ? 62 : 72;
   const mx = width - mw - 10;
-  const my = height - mh - 56;
+  const my = height - mh - (isNarrow ? 64 : 56);
   return { mx, my, mw, mh };
 }
 
@@ -1089,7 +1227,8 @@ export function renderGame(
   selectedPawnIds: string[],
   activeTool: ActiveTool,
   dragRect: DragRect | null,
-  showOverlay = false
+  showOverlay = false,
+  showMinimap = true
 ) {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#0f1419';
@@ -1185,28 +1324,144 @@ export function renderGame(
   for (const item of state.groundItems) {
     const ix = item.x * TILE_SIZE;
     const iy = item.y * TILE_SIZE;
-    ctx.fillStyle =
-      item.type === 'wood'
-        ? '#b45309'
-        : item.type === 'steel'
-          ? '#64748b'
-          : item.type === 'silver'
-            ? '#eab308'
-            : item.type === 'medicine'
-              ? '#ef4444'
-              : item.type === 'meal'
-                ? '#f97316'
-                : '#22c55e';
+
+    // Soft ground shadow under item stack
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
     ctx.beginPath();
-    ctx.roundRect(ix - 8, iy - 6, 16, 12, 3);
+    ctx.ellipse(ix, iy + 8, 12, 5, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 1;
+
+    if (item.type === 'wood') {
+      // Stacked brown timber logs with light tan cut end-rings
+      for (const [lx, ly] of [
+        [-10, 0],
+        [-10, -5],
+        [-7, -9],
+      ]) {
+        ctx.fillStyle = '#8b5224';
+        ctx.strokeStyle = '#3b1f0b';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(ix + lx, iy + ly, 19, 5.5, 2.5);
+        ctx.fill();
+        ctx.stroke();
+        // Cut timber end-grain circle
+        ctx.fillStyle = '#e4b882';
+        ctx.beginPath();
+        ctx.arc(ix + lx + 17, iy + ly + 2.75, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (item.type === 'steel') {
+      // Metallic steel ingots / beams with specular highlight
+      for (const [lx, ly] of [
+        [-10, 1],
+        [-8, -4],
+        [-6, -9],
+      ]) {
+        ctx.fillStyle = '#64748b';
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(ix + lx, iy + ly, 18, 5.5, 1.5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(ix + lx + 2, iy + ly + 1, 13, 1.6);
+      }
+    } else if (item.type === 'stone') {
+      // Sculpted granite stone blocks
+      ctx.fillStyle = '#78716c';
+      ctx.strokeStyle = '#292524';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(ix - 10, iy - 2, 11, 8, 2);
+      ctx.roundRect(ix - 1, iy - 1, 11, 7, 2);
+      ctx.roundRect(ix - 6, iy - 8, 12, 7, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      ctx.fillRect(ix - 4, iy - 7, 8, 2);
+    } else if (item.type === 'medicine') {
+      // Crisp RimWorld white first-aid case with red cross
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(ix - 9, iy - 7, 18, 13, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#dc2626';
+      ctx.fillRect(ix - 4.5, iy - 1.5, 9, 2.8);
+      ctx.fillRect(ix - 1.4, iy - 4.5, 2.8, 9);
+    } else if (item.type === 'meal') {
+      // Warm RimWorld simple meal ration tray
+      ctx.fillStyle = '#d97706';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(ix - 9, iy - 6, 18, 12, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.ellipse(ix, iy - 0.5, 6.2, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.arc(ix + 2, iy - 1, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (item.type === 'silver') {
+      // Gleaming silver coin stacks
+      for (const [cxOff, cyOff] of [
+        [-4, 1],
+        [4, 2],
+        [0, -4],
+      ]) {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(ix + cxOff, iy + cyOff, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(ix + cxOff - 1.2, iy + cyOff - 1.2, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // Raw food / rice harvest bundle
+      ctx.fillStyle = '#16a34a';
+      ctx.strokeStyle = '#14532d';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(ix, iy - 1, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#86efac';
+      ctx.beginPath();
+      ctx.arc(ix - 2, iy - 3, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ef4444';
+      ctx.beginPath();
+      ctx.arc(ix + 2.5, iy + 0.5, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Crisp corner quantity pill badge
+    const amtText = String(item.amount);
+    const badgeW = Math.max(14, amtText.length * 5.6 + 5);
+    ctx.fillStyle = 'rgba(11, 15, 22, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(ix + 1, iy + 1, badgeW, 10.5, 3);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(226, 178, 99, 0.55)';
+    ctx.lineWidth = 0.8;
     ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 9px sans-serif';
+    ctx.fillStyle = '#f8f3e9';
+    ctx.font = 'bold 8px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(String(item.amount), ix, iy + 3);
+    ctx.fillText(amtText, ix + 1 + badgeW / 2, iy + 9);
   }
 
   for (const pawn of state.pawns) {
@@ -1485,5 +1740,7 @@ export function renderGame(
 
   // Off-screen hostile radar arrows & Tactical Minimap
   drawOffscreenHostileArrows(ctx, width, height, state, camera);
-  drawMinimap(ctx, width, height, state, camera);
+  if (showMinimap) {
+    drawMinimap(ctx, width, height, state, camera);
+  }
 }

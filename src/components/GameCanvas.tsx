@@ -15,6 +15,7 @@ interface GameCanvasProps {
   setSelectedPawnIds: React.Dispatch<React.SetStateAction<string[]>>;
   activeTool: ActiveTool;
   showOverlay?: boolean;
+  showMinimap?: boolean;
   onStateMutated: () => void;
   onTileTap?: (tx: number, ty: number) => void;
 }
@@ -26,6 +27,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   setSelectedPawnIds,
   activeTool,
   showOverlay = false,
+  showMinimap = true,
   onStateMutated,
   onTileTap,
 }) => {
@@ -34,10 +36,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const selectedIdsRef = useRef(selectedPawnIds);
   const activeToolRef = useRef(activeTool);
   const showOverlayRef = useRef(showOverlay);
+  const showMinimapRef = useRef(showMinimap);
 
   selectedIdsRef.current = selectedPawnIds;
   activeToolRef.current = activeTool;
   showOverlayRef.current = showOverlay;
+  showMinimapRef.current = showMinimap;
 
   // Pointer tracking for smooth mobile touch (1-finger pan/paint, 2-finger pinch zoom)
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -119,7 +123,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         selectedIdsRef.current,
         activeToolRef.current,
         dragRectRef.current,
-        showOverlayRef.current
+        showOverlayRef.current,
+        showMinimapRef.current
       );
       rafId = requestAnimationFrame(drawLoop);
     };
@@ -139,6 +144,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   const jumpCameraFromMinimap = (clientX: number, clientY: number): boolean => {
+    if (!showMinimapRef.current) return false;
     const canvas = canvasRef.current;
     if (!canvas) return false;
     const rect = canvas.getBoundingClientRect();
