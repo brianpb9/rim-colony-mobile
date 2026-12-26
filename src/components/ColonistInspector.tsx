@@ -209,6 +209,37 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </div>
           )}
 
+          {/* RimWorld Top Skills & Passion Strip */}
+          <div className="flex flex-wrap gap-1 mb-1.5">
+            {(
+              [
+                ['Shoot', pawn.skills.shooting],
+                ['Melee', pawn.skills.melee],
+                ['Build', pawn.skills.construction],
+                ['Mine', pawn.skills.mining],
+                ['Grow', pawn.skills.growing],
+                ['Cook', pawn.skills.cooking],
+                ['Med', pawn.skills.medical],
+                ['Intel', pawn.skills.intellectual],
+              ] as Array<[string, number]>
+            )
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 4)
+              .map(([label, lv]) => (
+                <span
+                  key={label}
+                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                    lv >= 8
+                      ? 'bg-amber-950/60 border-amber-500/60 text-amber-200'
+                      : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                  }`}
+                >
+                  {lv >= 8 ? '🔥' : ''}
+                  {label} {lv}
+                </span>
+              ))}
+          </div>
+
           {/* Streamlined Role Toggles */}
           <div className="mb-1.5">
             <div className="grid grid-cols-4 gap-1">

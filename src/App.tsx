@@ -24,6 +24,7 @@ import {
   Save,
   Shield,
   ShieldAlert,
+  Snowflake,
   Sprout,
   Sun,
   Swords,
@@ -50,6 +51,7 @@ import {
   craftFlakArmor,
   equipColonistWeapon,
   executeTrade,
+  getAmbientTemperature,
   getColonyPower,
   getColonyWealth,
   getCurrentMilestone,
@@ -61,6 +63,7 @@ import {
   startShipLaunch,
   stepSimulation,
   toggleDraft,
+  triggerColonyRally,
   triggerStorytellerEvent,
   useFieldMedkit,
 } from './game/engine';
@@ -247,6 +250,7 @@ export function App() {
   const milestone = getCurrentMilestone(state);
   const power = getColonyPower(state);
   const wealth = getColonyWealth(state);
+  const ambientTemp = getAmbientTemperature(state);
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const hasResearchDesk = hasBuiltStructure(state, 'research_bench');
   const inspectedTile =
@@ -352,6 +356,19 @@ export function App() {
                   ${wealth}
                 </div>
 
+                <div
+                  className={`border rounded-lg px-1.5 py-0.5 text-[10px] font-mono font-bold ${
+                    ambientTemp <= 5
+                      ? 'bg-sky-950/85 border-sky-500/60 text-sky-300'
+                      : ambientTemp >= 36
+                        ? 'bg-orange-950/85 border-orange-500/60 text-orange-300'
+                        : 'bg-slate-900/78 border-slate-700/60 text-emerald-300'
+                  }`}
+                  title="Ambient Outdoor Temperature (Build Campfires in cold, Floors indoors in heat)"
+                >
+                  {ambientTemp}°C
+                </div>
+
                 {hasReactor && !state.shipLaunch.active && (
                   <button
                     onClick={() => {
@@ -445,6 +462,10 @@ export function App() {
             <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-xl px-1.5 py-1 shadow-lg text-[10.5px]">
               {state.weather.type === 'solar_flare' ? (
                 <Zap className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+              ) : state.weather.type === 'cold_snap' ? (
+                <Snowflake className="w-3.5 h-3.5 text-sky-300 animate-pulse" />
+              ) : state.weather.type === 'heatwave' ? (
+                <Flame className="w-3.5 h-3.5 text-orange-400 animate-pulse" />
               ) : state.weather.type === 'rain' ? (
                 <CloudRain className="w-3.5 h-3.5 text-sky-400" />
               ) : isNight ? (
@@ -1199,6 +1220,10 @@ export function App() {
               triggerStorytellerEvent(stateRef.current, 'trader');
               forceUiRefresh();
             }
+          }}
+          onRallyColony={() => {
+            triggerColonyRally(stateRef.current);
+            forceUiRefresh();
           }}
           onFocusPawn={(pawnId, x, y) => {
             setSelectedPawnIds([pawnId]);

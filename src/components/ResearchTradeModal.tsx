@@ -12,6 +12,7 @@ interface ResearchTradeModalProps {
   onSelectTech: (id: TechId) => void;
   onTrade: (offerId: string) => void;
   onHailTrader: () => void;
+  onRallyColony: () => void;
   onFocusPawn: (pawnId: string, x: number, y: number) => void;
   onClose: () => void;
 }
@@ -24,11 +25,13 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   onSelectTech,
   onTrade,
   onHailTrader,
+  onRallyColony,
   onFocusPawn,
   onClose,
 }) => {
   const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   const wealth = getColonyWealth(state);
+  const rallyActive = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
 
   return (
     <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-40 flex items-center justify-center p-3">
@@ -225,46 +228,82 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                 </div>
               </div>
 
+              {/* Ideology Leader Rally / Work & Combat Drive */}
+              <div className="flex items-center justify-between gap-2 bg-amber-950/35 border border-amber-500/40 rounded-xl px-2.5 py-1.5">
+                <div>
+                  <div className="text-[11px] font-black text-amber-200">
+                    ⚡ Leader Combat & Work Rally
+                  </div>
+                  <div className="text-[9.5px] text-slate-300">
+                    +10 Inspired Mood & +25% move/fire speed for all colonists (35s)
+                  </div>
+                </div>
+                <button
+                  onClick={onRallyColony}
+                  disabled={rallyActive || state.resources.silver < 30}
+                  className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black text-[10px] shrink-0 disabled:opacity-40"
+                >
+                  {rallyActive ? 'Active!' : 'Rally (30 Ag)'}
+                </button>
+              </div>
+
               {/* Colonist Roster */}
               <div className="space-y-1.5">
-                {colonists.map((c) => (
-                  <div
-                    key={c.id}
-                    className="flex items-center justify-between gap-2 bg-slate-800/75 border border-slate-700/80 rounded-xl px-2.5 py-1.5"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="w-6 h-6 rounded-full border-2 border-slate-500 flex items-center justify-center text-[10px] font-bold shrink-0"
-                        style={{ backgroundColor: c.shirtColor }}
-                      >
-                        {c.name.slice(0, 2)}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-                          <span>{c.name}</span>
-                          <span className="text-[9px] px-1 py-0.2 rounded bg-slate-900 text-amber-300">
-                            {c.trait}
-                          </span>
-                          {c.hasArmor && <span className="text-[9px] text-amber-400">🛡</span>}
-                          {c.hasBionic && <span className="text-[9px] text-cyan-300">🦾</span>}
-                        </div>
-                        <div className="text-[10px] text-slate-400 truncate">
-                          {WEAPONS[c.weapon].name} · HP {Math.ceil(c.hp)}/{c.maxHp} · Mood{' '}
-                          {Math.round(c.mood)}% · {c.job.label}
+                {colonists.map((c) => {
+                  const bestSkill = (
+                    [
+                      ['Shoot', c.skills.shooting],
+                      ['Melee', c.skills.melee],
+                      ['Build', c.skills.construction],
+                      ['Mine', c.skills.mining],
+                      ['Grow', c.skills.growing],
+                      ['Cook', c.skills.cooking],
+                      ['Med', c.skills.medical],
+                      ['Intel', c.skills.intellectual],
+                    ] as Array<[string, number]>
+                  ).sort((a, b) => b[1] - a[1])[0];
+                  return (
+                    <div
+                      key={c.id}
+                      className="flex items-center justify-between gap-2 bg-slate-800/75 border border-slate-700/80 rounded-xl px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-6 h-6 rounded-full border-2 border-slate-500 flex items-center justify-center text-[10px] font-bold shrink-0"
+                          style={{ backgroundColor: c.shirtColor }}
+                        >
+                          {c.name.slice(0, 2)}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                            <span>{c.name}</span>
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-slate-900 text-amber-300">
+                              {c.trait}
+                            </span>
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-amber-950/70 text-amber-200">
+                              🔥{bestSkill[0]} {bestSkill[1]}
+                            </span>
+                            {c.hasArmor && <span className="text-[9px] text-amber-400">🛡</span>}
+                            {c.hasBionic && <span className="text-[9px] text-cyan-300">🦾</span>}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {WEAPONS[c.weapon].name} · HP {Math.ceil(c.hp)}/{c.maxHp} · Mood{' '}
+                            {Math.round(c.mood)}% · {c.job.label}
+                          </div>
                         </div>
                       </div>
+                      <button
+                        onClick={() => {
+                          onFocusPawn(c.id, c.x, c.y);
+                          onClose();
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-sky-500 text-slate-950 font-black text-[10px] shrink-0"
+                      >
+                        Focus
+                      </button>
                     </div>
-                    <button
-                      onClick={() => {
-                        onFocusPawn(c.id, c.x, c.y);
-                        onClose();
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-sky-500 text-slate-950 font-black text-[10px] shrink-0"
-                    >
-                      Focus
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
               {/* Recent Colony Event Log */}
               {state.eventLog && state.eventLog.length > 0 && (

@@ -348,12 +348,46 @@ export function getColonyPower(state: GameState): {
   }
   const isDay = state.hour >= 6 && state.hour <= 20;
   const solars = countBuiltStructure(state, 'solar_panel');
-  const generated = solars * (isDay ? 600 : 180);
+  const batteries = countBuiltStructure(state, 'battery');
+  const generated = solars * (isDay ? 600 : 180) + batteries * 350;
   return {
     generated,
     demand,
     powered: generated > 0 && generated >= demand,
   };
+}
+
+export function getAmbientTemperature(state: GameState): number {
+  const base = state.biome === 'desert' ? 31 : state.biome === 'tundra' ? -6 : 20;
+  const diurnal = Math.sin(((state.hour - 8) / 24) * Math.PI * 2) * (state.biome === 'desert' ? 9 : 6);
+  let weatherDelta = 0;
+  if (state.weather.type === 'heatwave') weatherDelta = 14;
+  else if (state.weather.type === 'cold_snap') weatherDelta = -16;
+  else if (state.weather.type === 'rain') weatherDelta = -3;
+  return Math.round(base + diurnal + weatherDelta);
+}
+
+export function triggerColonyRally(state: GameState): boolean {
+  if (state.resources.silver < 30) return false;
+  if (state.rallyUntil && state.rallyUntil > state.gameTime) return false;
+  state.resources.silver -= 30;
+  state.rallyUntil = state.gameTime + 35;
+  for (const c of state.pawns) {
+    if (c.faction === 'colony' && !c.dead) {
+      addThought(c, 'inspired_rally', 'Inspired Rally!', 10, 60, state.gameTime);
+      spawnParticles(state, c.x, c.y, '#facc15', 10, 2.5);
+      addFloatingText(state, c.x, c.y - 0.65, '⚡ RALLY +10!', '#fde047');
+    }
+  }
+  sound.play('victory');
+  haptic(25);
+  addAlert(
+    state,
+    'Colony Rally Active!',
+    'All colonists gain +10 Mood and +25% move & fire speed for 35s!',
+    'good'
+  );
+  return true;
 }
 
 export function getColonyWealth(state: GameState): number {
@@ -707,7 +741,9 @@ function isPawnNearCover(state: GameState, pawn: Pawn): boolean {
 
 function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const w = WEAPONS[attacker.weapon];
-  const speedMult = attacker.trait === 'Trigger-Happy' ? 0.75 : 1;
+  const rallyMult =
+    attacker.faction === 'colony' && state.rallyUntil && state.rallyUntil > state.gameTime ? 0.78 : 1;
+  const speedMult = (attacker.trait === 'Trigger-Happy' ? 0.75 : 1) * rallyMult;
   attacker.attackCooldown = w.cooldown * speedMult;
   attacker.facing = Math.atan2(target.y - attacker.y, target.x - attacker.x);
 
@@ -882,31 +918,35 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
 
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest' | 'solar_flare'
+  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest' | 'solar_flare' | 'heatwave' | 'cold_snap'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
     if (state.day === 1) {
       kind = 'quest';
-    } else if (roll < 0.27) {
+    } else if (roll < 0.26) {
       kind = 'raid';
-    } else if (roll < 0.39 && state.day >= 3) {
+    } else if (roll < 0.37 && state.day >= 3) {
       kind = 'drop_pod_raid';
-    } else if (roll < 0.52) {
+    } else if (roll < 0.5) {
       kind = 'trader';
-    } else if (roll < 0.65 && !state.activeQuest) {
+    } else if (roll < 0.62 && !state.activeQuest) {
       kind = 'quest';
-    } else if (roll < 0.75) {
+    } else if (roll < 0.72) {
       kind = 'cargo';
-    } else if (roll < 0.83 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
+    } else if (roll < 0.8 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
       kind = 'wanderer';
-    } else if (roll < 0.89) {
+    } else if (roll < 0.86) {
       kind = 'manhunter';
-    } else if (roll < 0.93) {
+    } else if (roll < 0.9) {
       kind = 'flashstorm';
-    } else if (roll < 0.97 && state.day >= 2) {
+    } else if (roll < 0.93 && state.day >= 2) {
       kind = 'solar_flare';
+    } else if (roll < 0.96 && state.day >= 2) {
+      kind = state.biome === 'tundra' ? 'cold_snap' : 'heatwave';
+    } else if (roll < 0.985 && state.day >= 2) {
+      kind = 'cold_snap';
     } else {
       kind = 'rain';
     }
@@ -1250,6 +1290,22 @@ export function triggerStorytellerEvent(
       'Crops grow 40% faster while the gentle rain falls.',
       'info'
     );
+  } else if (kind === 'heatwave') {
+    state.weather = { type: 'heatwave', endsAt: state.gameTime + 55 };
+    addAlert(
+      state,
+      'Heat Wave!',
+      'Scorching heat! Keep colonists indoors on Wood/Stone Floors to stay cool.',
+      'warn'
+    );
+  } else if (kind === 'cold_snap') {
+    state.weather = { type: 'cold_snap', endsAt: state.gameTime + 55 };
+    addAlert(
+      state,
+      'Cold Snap!',
+      'Freezing winds! Build Campfires or Torches to keep colonists warm.',
+      'warn'
+    );
   }
 }
 
@@ -1262,7 +1318,9 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
 
   const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
   const terrainSpeed = curTile ? 1 / getTileMoveCost(curTile) : 1;
-  const traitMult = (pawn.trait === 'Fast Walker' ? 1.22 : 1) * (pawn.hasBionic ? 1.3 : 1);
+  const rallyMult =
+    pawn.faction === 'colony' && state.rallyUntil && state.rallyUntil > state.gameTime ? 1.25 : 1;
+  const traitMult = (pawn.trait === 'Fast Walker' ? 1.22 : 1) * (pawn.hasBionic ? 1.3 : 1) * rallyMult;
   const animalMult = pawn.faction === 'animal' ? 1.28 : pawn.faction === 'wildlife' ? 0.65 : 1;
   const baseSpeed = 3.1 * terrainSpeed * traitMult * animalMult;
   const step = baseSpeed * dt;
@@ -2511,7 +2569,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
       let moodTarget = 55;
       if (pawn.trait === 'Optimist') moodTarget += 10;
       if (countBuiltStructure(state, 'shelf') > 0) moodTarget += 3;
-      if (state.biome === 'tundra' && (state.hour >= 20 || state.hour < 6)) {
+      const ambientTemp = getAmbientTemperature(state);
+      if (ambientTemp <= 5) {
         const nearWarmth = findNearestTile(
           state,
           pawn.x,
@@ -2520,7 +2579,11 @@ export function stepSimulation(state: GameState, rawDt: number) {
             (t.structure?.type === 'campfire' || t.structure?.type === 'torch') &&
             Math.hypot(t.x + 0.5 - pawn.x, t.y + 0.5 - pawn.y) <= 6.5
         );
-        moodTarget += nearWarmth ? 4 : -3;
+        moodTarget += nearWarmth ? 4 : -5;
+      } else if (ambientTemp >= 36) {
+        const curT = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
+        const indoors = curT && (curT.terrain === 'wood_floor' || curT.terrain === 'stone_floor');
+        moodTarget += indoors ? 2 : -4;
       }
       if (pawn.rest < 20) moodTarget -= 8;
       if (hostiles.length > 0) moodTarget -= 4;

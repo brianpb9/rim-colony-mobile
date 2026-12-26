@@ -406,6 +406,21 @@ function drawStructure(
       ctx.lineTo(px + TILE_SIZE - 6, py + 20);
       ctx.stroke();
       break;
+    case 'battery': {
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.roundRect(px + 5, py + 4, TILE_SIZE - 10, TILE_SIZE - 8, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      const isOff = state.weather.type === 'solar_flare';
+      ctx.fillStyle = isOff ? '#ef4444' : '#10b981';
+      for (let i = 0; i < 4; i++) {
+        ctx.fillRect(px + 9, py + 9 + i * 6, TILE_SIZE - 18, 4);
+      }
+      break;
+    }
     case 'bed':
     case 'med_bed':
       ctx.fillStyle = '#5c3a1e';
@@ -1237,6 +1252,17 @@ export function renderGame(
 
   for (const proj of state.projectiles) {
     if (proj.explosiveRadius) {
+      // Pulsing Mortar impact target reticle
+      const rPulse = proj.explosiveRadius * TILE_SIZE * (0.85 + Math.sin(time * 12) * 0.12);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251, 146, 60, 0.72)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.arc(proj.targetX * TILE_SIZE, proj.targetY * TILE_SIZE, rPulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
       ctx.fillStyle = '#fb923c';
       ctx.beginPath();
       ctx.arc(proj.x * TILE_SIZE, proj.y * TILE_SIZE, 5, 0, Math.PI * 2);
@@ -1320,6 +1346,21 @@ export function renderGame(
     const shimmer = 0.1 + Math.sin(performance.now() * 0.004) * 0.04;
     ctx.fillStyle = `rgba(245, 158, 11, ${shimmer})`;
     ctx.fillRect(0, 0, width, height);
+  } else if (state.weather.type === 'heatwave') {
+    ctx.fillStyle = 'rgba(234, 88, 12, 0.11)';
+    ctx.fillRect(0, 0, width, height);
+  } else if (state.weather.type === 'cold_snap') {
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.65)';
+    const t = performance.now() * 0.055;
+    for (let i = 0; i < 52; i++) {
+      const sx = ((i * 83 + Math.sin(t * 0.06 + i) * 32 + t * 0.9) % (width + 40)) - 20;
+      const sy = ((i * 127 + t * 1.4) % (height + 40)) - 20;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 1.6 + (i % 2), 0, Math.PI * 2);
+      ctx.fill();
+    }
   } else if (state.weather.type === 'rain') {
     ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
     ctx.lineWidth = 1.2;

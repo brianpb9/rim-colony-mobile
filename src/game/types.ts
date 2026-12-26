@@ -33,6 +33,7 @@ export type StructureType =
   | 'campfire'
   | 'stove'
   | 'solar_panel'
+  | 'battery'
   | 'torch'
   | 'turret'
   | 'mortar'
@@ -270,7 +271,7 @@ export interface GameAlert {
 }
 
 export interface WeatherState {
-  type: 'clear' | 'rain' | 'eclipse' | 'heatwave' | 'solar_flare';
+  type: 'clear' | 'rain' | 'eclipse' | 'heatwave' | 'cold_snap' | 'solar_flare';
   endsAt: number;
 }
 
@@ -331,6 +332,7 @@ export interface GameState {
   alerts: GameAlert[];
   eventLog?: string[];
   activeQuest?: ActiveQuest | null;
+  rallyUntil?: number;
   gameTime: number;
   day: number;
   hour: number;
