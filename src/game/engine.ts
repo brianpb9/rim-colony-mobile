@@ -2197,7 +2197,7 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
   const w = WEAPONS[pawn.weapon];
   let target: Pawn | undefined;
   if (pawn.draftAttackId) {
-    target = state.pawns.find((p) => p.id === pawn.draftAttackId && !p.dead);
+    target = state.pawns.find((p) => p.id === pawn.draftAttackId && !p.dead && !p.downed);
     if (!target) pawn.draftAttackId = undefined;
   }
   if (!target) {
@@ -2321,12 +2321,71 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
     if (pawn.dead || pawn.downed) return;
   }
 
+  // RimWorld authentic "Raiders Fleeing!" morale check for injured lone pirate survivors
+  if (
+    !pawn.fleeing &&
+    pawn.faction === 'raider' &&
+    pawn.trait !== 'Mechanoid' &&
+    pawn.hp < pawn.maxHp * 0.42
+  ) {
+    const activeRaiders = state.pawns.filter(
+      (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing
+    );
+    const fallenRaiders = state.pawns.filter((p) => p.faction === 'raider' && (p.dead || p.downed));
+    if (activeRaiders.length === 1 && fallenRaiders.length >= 1) {
+      pawn.fleeing = true;
+      pawn.path = [];
+      pawn.job = { type: 'move', label: 'Fleeing!' };
+      addFloatingText(state, pawn.x, pawn.y - 0.65, 'Retreat!', '#fbbf24');
+      addAlert(
+        state,
+        'Raider Fleeing!',
+        `${pawn.name} panicked and is fleeing the map!`,
+        'good',
+        pawn.x,
+        pawn.y
+      );
+    }
+  }
+
+  if (pawn.fleeing) {
+    const edgeX = pawn.x < state.width / 2 ? 1 : state.width - 2;
+    const edgeY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
+    if (pawn.x <= 2.2 || pawn.x >= state.width - 2.2 || pawn.y <= 2.2 || pawn.y >= state.height - 2.2) {
+      pawn.dead = true; // escaped off map edge
+      pawn.hp = 0;
+      const remaining = state.pawns.filter(
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+      );
+      if (remaining.length === 0) {
+        state.raidsDefeated += 1;
+        addAlert(state, 'Raid Repelled!', 'Surviving raiders fled the map! Colony is safe.', 'good');
+      }
+      return;
+    }
+    if (pawn.path.length === 0) {
+      pawn.path = findPath(state, pawn.x, pawn.y, edgeX, edgeY, { faction: 'raider', maxIterations: 400 });
+      if (pawn.path.length === 0) {
+        pawn.x += (edgeX > pawn.x ? 1 : -1) * dt * 2.8;
+        return;
+      }
+    }
+    movePawnAlongPath(state, pawn, dt * 1.12);
+    return;
+  }
+
   const w = WEAPONS[pawn.weapon];
+
+  // Prioritize standing colonists over downed ones (gives Colony Doctors a rescue window!)
+  const standingColonists = state.pawns.filter((c) => c.faction === 'colony' && !c.dead && !c.downed);
+  const candidates =
+    standingColonists.length > 0
+      ? standingColonists
+      : state.pawns.filter((c) => c.faction === 'colony' && !c.dead);
 
   let target: Pawn | null = null;
   let bestDist = Infinity;
-  for (const c of state.pawns) {
-    if (c.faction !== 'colony' || c.dead) continue;
+  for (const c of candidates) {
     const d = Math.hypot(c.x - pawn.x, c.y - pawn.y);
     if (d < bestDist) {
       bestDist = d;

@@ -184,6 +184,7 @@ export interface Pawn {
   bleeding: number;
   downed: boolean;
   dead: boolean;
+  fleeing?: boolean;
   markedForHunt?: boolean;
 
   // Appearance

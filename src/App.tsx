@@ -12,6 +12,7 @@ import {
   HelpCircle,
   Home,
   Layers,
+  LocateFixed,
   Maximize2,
   Moon,
   MousePointer2,
@@ -165,6 +166,16 @@ export function App() {
         cameraRef.current.x = Math.max(0, cameraRef.current.x - 48);
       } else if (e.key === 'd' || e.key === 'ArrowRight') {
         cameraRef.current.x = Math.min(stateRef.current.width * TILE_SIZE, cameraRef.current.x + 48);
+      } else if (e.key === 'r' || e.key === 'R') {
+        const cols = stateRef.current.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+        const nextDraft = !cols.some((c) => c.drafted);
+        setAllDrafted(stateRef.current, nextDraft);
+        if (nextDraft) {
+          setSelectedPawnIds(cols.map((c) => c.id));
+          setActiveTool({ category: 'select' });
+          setOpenDrawer('none');
+        }
+        forceUiRefresh();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -609,15 +620,41 @@ export function App() {
 
       {/* RIGHT-SIDE RIMWORLD ALERTS & ZOOM/RAID CONTROLS (pinned cleanly above Tactical Minimap) */}
       {started && (
-        <div className="pointer-events-none absolute top-11 right-2 flex flex-col items-end gap-1 z-20 max-w-[196px] max-h-[222px] overflow-hidden">
-          {/* Quick Zoom, Overlay Toggle & Storyteller Raid Trigger — pinned at top so never pushed onto minimap */}
-          <div className="pointer-events-auto flex items-center gap-1 shrink-0">
+        <div className="pointer-events-none absolute top-11 right-2 flex flex-col items-end gap-1 z-20 max-w-[204px] max-h-[222px] overflow-hidden">
+          {/* Quick Zoom, Center Colony, Overlay Toggle & Storyteller Raid Trigger — pinned at top so never pushed onto minimap */}
+          <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1 shrink-0">
+            {colonists.some((c) => c.downed) && (
+              <button
+                onClick={() => {
+                  const d = colonists.find((c) => c.downed);
+                  if (d) {
+                    setSelectedPawnIds([d.id]);
+                    focusCamera(d.x, d.y);
+                    sound.play('alert');
+                  }
+                }}
+                className="animate-pulse bg-amber-500 text-slate-950 text-[10px] font-black px-2 py-1 rounded-lg flex items-center gap-1 shadow-lg"
+                title="Jump to Downed Colonist"
+              >
+                ⚠ Downed!
+              </button>
+            )}
             {hostilesCount > 0 && (
               <div className="animate-alert-pulse bg-rose-600/95 text-white text-[10px] font-bold px-2 py-1 rounded-lg flex items-center gap-1 shadow-lg">
                 <ShieldAlert className="w-3 h-3" />
                 {hostilesCount} Hostile{hostilesCount > 1 ? 's' : ''}
               </div>
             )}
+            <button
+              onClick={() => {
+                focusCamera(state.width / 2, state.height / 2);
+                sound.play('click');
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/85 border border-slate-700 text-slate-300 hover:text-white"
+              title="Center Camera on Colony"
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+            </button>
             <button
               onClick={() => {
                 setShowOverlay((v) => !v);
