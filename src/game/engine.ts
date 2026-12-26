@@ -22,6 +22,7 @@ import {
   recordRescueBond,
   respondToOwedLifeQuest,
   setSpeechBubble,
+  tickPromisesAndConsequences,
   triggerRichMentalBreak,
 } from './social/social';
 import {
@@ -44,7 +45,16 @@ import {
   createInitialLifeStats,
   uid,
 } from './mapGen';
-import { findNearestWalkable, findPath, getTileMoveCost, isTileWalkable } from './pathfinding';
+import {
+  CardinalEdge,
+  computeReachableTiles,
+  findNearestBlockingTile,
+  findNearestWalkable,
+  findPath,
+  findReachableEdgeSpawn,
+  getTileMoveCost,
+  isTileWalkable,
+} from './pathfinding';
 import { sound } from './sound';
 import {
   ActiveTool,
@@ -55,6 +65,7 @@ import {
   GameState,
   Pawn,
   PawnFaction,
+  PawnJob,
   ResourceType,
   RoleType,
   SchedulePreset,
@@ -64,6 +75,26 @@ import {
   UndoBuildAction,
   WeaponType,
 } from './types';
+
+const JOB_TO_ROLE: Partial<Record<PawnJob['type'], RoleType>> = {
+  build: 'builder',
+  repair: 'builder',
+  deconstruct: 'builder',
+  mine: 'miner',
+  chop: 'grower',
+  harvest: 'grower',
+  sow: 'grower',
+  cook: 'cook',
+  tend: 'doctor',
+  rescue: 'doctor',
+  haul: 'hauler',
+  clean: 'hauler',
+  research: 'researcher',
+};
+
+function isRoleDisabledForPawn(pawn: Pawn, role: RoleType): boolean {
+  return !pawn.roles[role] || (pawn.priorities?.[role] ?? (pawn.roles[role] ? 2 : 0)) === 0;
+}
 
 export function addAlert(
   state: GameState,
@@ -316,7 +347,11 @@ export function recruitDownedRaider(state: GameState, raiderId: string): boolean
   raider.bleeding = 0;
   raider.hp = Math.round(raider.maxHp * 0.65);
   raider.bodyParts = raider.bodyParts ?? createHealthyBodyParts(raider.maxHp);
-  raider.lifeStats = raider.lifeStats ?? createInitialLifeStats(state.day);
+  raider.lifeStats = {
+    ...(raider.lifeStats ?? createInitialLifeStats(state.day)),
+    joinedDay: state.day,
+  };
+  if (!raider.backstory) raider.backstory = 'Former Frontier Raider';
   raider.shirtColor = '#0ea5e9';
   raider.hatColor = undefined;
   raider.trait = 'Reformed';
@@ -446,7 +481,11 @@ export function resolveArrivalEvent(
       dead: false,
       leavesAt: undefined,
       bodyParts: cand.bodyParts ?? createHealthyBodyParts(cand.maxHp),
-      lifeStats: cand.lifeStats ?? createInitialLifeStats(state.day),
+      lifeStats: {
+        ...(cand.lifeStats ?? createInitialLifeStats(state.day)),
+        joinedDay: state.day,
+      },
+      backstory: cand.backstory ?? ev.backstory,
       mood: 76,
       food: 82,
       rest: 82,
@@ -465,7 +504,7 @@ export function resolveArrivalEvent(
     addAlert(
       state,
       `${joined.name} Joined ${state.colonyName}!`,
-      `${joined.name} (${joined.trait} · ${ev.backstory}) is now a colonist!`,
+      `${joined.name} (${joined.trait} · ${joined.backstory ?? ev.backstory}) is now a colonist!`,
       'good',
       joined.x,
       joined.y
@@ -562,12 +601,13 @@ export function resolveArrivalEvent(
 
 /**
  * Field Medkit (Part 10 Realistic Stabilization):
- * - Cannot be spammed while paused (must run live or be stabilized in real-time)
+ * - Usable live OR while inspecting the Full Profile modal (pauseReason === 'modal'),
+ *   but blocked during manual/combat pause so it cannot be spammed while paused
  * - Stops bleeding, treats open limb wounds, +18 HP, 12s stabilization cooldown
  * - Critically wounded pawns (<40% HP) remain recovering until tended/rested!
  */
 export function useFieldMedkit(state: GameState, pawnId: string): boolean {
-  if (state.speed === 0) {
+  if (state.speed === 0 && state.pauseReason !== 'modal') {
     addFloatingText(state, getColonyCenter(state).x, getColonyCenter(state).y - 0.5, 'Unpause to apply medkit!', '#f59e0b');
     return false;
   }
@@ -2187,6 +2227,7 @@ function createProfiledStranger(
   base.faction = faction;
   base.backstory = arch.backstory;
   base.age = age;
+  base.lifeStats = createInitialLifeStats(state.day);
   if (faction === 'trader') {
     base.factionId = 'starfarer_guild';
     base.shirtColor = '#d97706';
@@ -2207,6 +2248,76 @@ function createProfiledStranger(
     giftSilver: arch.giftSilver ?? 0,
     giftMed: arch.giftMed ?? 0,
   };
+}
+
+const EDGE_TO_WORD: Record<CardinalEdge, 'north' | 'south' | 'east' | 'west'> = {
+  N: 'north',
+  S: 'south',
+  E: 'east',
+  W: 'west',
+};
+
+const EDGE_DISPLAY: Record<CardinalEdge, string> = {
+  N: 'North',
+  S: 'South',
+  E: 'East',
+  W: 'West',
+};
+
+const WORD_TO_EDGE: Record<string, CardinalEdge> = {
+  north: 'N',
+  south: 'S',
+  east: 'E',
+  west: 'W',
+  N: 'N',
+  S: 'S',
+  E: 'E',
+  W: 'W',
+};
+
+const GROUP_OFFSETS: ReadonlyArray<[number, number]> = [
+  [0, 0],
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [1, 1],
+  [-1, 1],
+  [1, -1],
+  [-1, -1],
+  [2, 0],
+  [-2, 0],
+  [0, 2],
+  [0, -2],
+];
+
+function findGroupSpawnSpot(
+  state: GameState,
+  baseX: number,
+  baseY: number,
+  offsetIdx: number,
+  reachable: Uint8Array,
+  faction: PawnFaction
+): { x: number; y: number } {
+  const bx = Math.max(0, Math.min(state.width - 1, Math.floor(baseX)));
+  const by = Math.max(0, Math.min(state.height - 1, Math.floor(baseY)));
+  const anchorReachable = reachable[by * state.width + bx] === 1;
+
+  for (let k = 0; k < GROUP_OFFSETS.length; k++) {
+    const [dx, dy] = GROUP_OFFSETS[(offsetIdx + k) % GROUP_OFFSETS.length];
+    const nx = bx + dx;
+    const ny = by + dy;
+    if (nx < 1 || ny < 1 || nx >= state.width - 1 || ny >= state.height - 1) continue;
+    const t = state.tiles[ny]?.[nx];
+    if (!t || !isTileWalkable(t, faction)) continue;
+    if (anchorReachable && reachable[ny * state.width + nx] !== 1) continue;
+    return { x: nx + 0.5, y: ny + 0.5 };
+  }
+
+  if (isTileWalkable(state.tiles[by][bx], faction)) {
+    return { x: bx + 0.5, y: by + 0.5 };
+  }
+  return findNearestWalkable(state, baseX, baseY, faction);
 }
 
 export function triggerStorytellerEvent(
@@ -2288,22 +2399,64 @@ export function triggerStorytellerEvent(
     }
   }
 
-  const approaches: Array<'north' | 'south' | 'east' | 'west'> = ['north', 'south', 'east', 'west'];
-  const edgeSpawn = (avoidDir?: string) => {
-    const choices = avoidDir ? approaches.filter((d) => d !== avoidDir) : approaches;
-    const picked = choices[Math.floor(Math.random() * choices.length)];
-    if (picked === 'west') return { x: 2, y: 4 + Math.floor(Math.random() * (state.height - 8)), dir: picked };
-    if (picked === 'east') return { x: state.width - 3, y: 4 + Math.floor(Math.random() * (state.height - 8)), dir: picked };
-    if (picked === 'north') return { x: 4 + Math.floor(Math.random() * (state.width - 8)), y: 2, dir: picked };
-    return { x: 4 + Math.floor(Math.random() * (state.width - 8)), y: state.height - 3, dir: picked };
+  const allEdges: CardinalEdge[] = ['N', 'S', 'E', 'W'];
+  const pickEdgeSpawn = (
+    avoidEdges: Array<CardinalEdge | undefined> = []
+  ): {
+    x: number;
+    y: number;
+    edge: CardinalEdge;
+    dir: 'north' | 'south' | 'east' | 'west';
+    preferredEdge: CardinalEdge;
+    blockedPreferredEdge: boolean;
+    reachable: Uint8Array;
+    allEdgesSealed: boolean;
+  } => {
+    const center = getColonyCenter(state);
+    const blocked = new Set(avoidEdges.filter((e): e is CardinalEdge => Boolean(e)));
+    let pool = allEdges.filter((e) => !blocked.has(e));
+    if (pool.length === 0 && avoidEdges[0]) {
+      pool = allEdges.filter((e) => e !== avoidEdges[0]);
+    }
+    if (pool.length === 0) pool = [...allEdges];
+    const preferredEdge = pool[Math.floor(Math.random() * pool.length)];
+    const spawn = findReachableEdgeSpawn(state, preferredEdge, center.x, center.y);
+    const reachable = computeReachableTiles(state, center.x, center.y, 'colony');
+    const sx = Math.max(0, Math.min(state.width - 1, Math.floor(spawn.x)));
+    const sy = Math.max(0, Math.min(state.height - 1, Math.floor(spawn.y)));
+    const allEdgesSealed = reachable[sy * state.width + sx] === 0;
+    return {
+      x: spawn.x,
+      y: spawn.y,
+      edge: spawn.edge,
+      dir: EDGE_TO_WORD[spawn.edge],
+      preferredEdge,
+      blockedPreferredEdge: spawn.blockedPreferredEdge,
+      reachable,
+      allEdgesSealed,
+    };
   };
 
   if (kind === 'raid') {
     dir.lastMajorThreatDay = state.day;
     dir.lastThreatAt = state.gameTime;
-    dir.raidMemory.raidsCount += 1;
-    const pos = edgeSpawn(dir.lastRaidApproach);
+    const mem = dir.raidMemory;
+    mem.raidsCount += 1;
+
+    const prevBlockedEdge = mem.lastBlockedEdge;
+    const prevEntryEdge = mem.lastEntryEdge ?? WORD_TO_EDGE[dir.lastRaidApproach ?? ''];
+    const failedAtTurret = mem.lastFailedAtTurret;
+    const failedAtTrap = mem.lastFailedAtTrap;
+    const hadWallBreaches = (mem.wallBreachesNeeded ?? 0) > 0;
+
+    // Avoid lastBlockedEdge first, then also flank away from lastEntryEdge!
+    const pos = pickEdgeSpawn([prevBlockedEdge, prevEntryEdge]);
+    if (pos.blockedPreferredEdge) {
+      mem.lastBlockedEdge = pos.preferredEdge;
+    }
+    mem.lastEntryEdge = pos.edge;
     dir.lastRaidApproach = pos.dir;
+
     const turrets = countBuiltStructure(state, 'turret');
     const traps = countBuiltStructure(state, 'spike_trap');
     dir.playerDefenseScore = turrets * 2 + traps;
@@ -2323,14 +2476,49 @@ export function triggerStorytellerEvent(
         ? state.exiledNames.shift()
         : null;
 
-    const raiderRoles: Array<'breacher' | 'flanker' | 'sniper' | 'looter'> =
-      dir.playerDefenseScore >= 4
-        ? ['breacher', 'sniper', 'flanker', 'breacher']
-        : ['flanker', 'looter', 'sniper', 'breacher'];
+    // Genuine adaptive role selection based on Raid Memory & perimeter reachability!
+    const needsSappers = pos.allEdgesSealed || pos.blockedPreferredEdge || hadWallBreaches || failedAtTurret;
+    const needsSnipers = failedAtTurret || dir.playerDefenseScore >= 4;
+    const needsFlankers = failedAtTrap || Boolean(prevBlockedEdge && prevBlockedEdge !== pos.edge);
+
+    let raiderRoles: Array<'sapper' | 'breacher' | 'flanker' | 'sniper' | 'looter'>;
+    if (pos.allEdgesSealed) {
+      raiderRoles = ['sapper', 'sapper', 'sapper', 'breacher'];
+    } else if (needsSappers && needsSnipers) {
+      raiderRoles = ['sapper', 'sniper', 'flanker', 'sapper', 'breacher'];
+    } else if (needsSappers) {
+      raiderRoles = ['sapper', 'flanker', 'sapper', 'sniper'];
+    } else if (needsSnipers) {
+      raiderRoles = ['sniper', 'breacher', 'flanker', 'sapper'];
+    } else if (needsFlankers) {
+      raiderRoles = ['flanker', 'sniper', 'sapper', 'flanker'];
+    } else {
+      raiderRoles = ['flanker', 'looter', 'sniper', 'breacher'];
+    }
+
+    // Build concise tactical summary for Raid Memory, Raid Alert, and Colony Chronicle
+    const entryName = EDGE_DISPLAY[pos.edge];
+    let tacticNote: string;
+    if (pos.allEdgesSealed) {
+      tacticNote = `Bloodclaw Sappers deployed from the ${entryName} to blast through our sealed perimeter!`;
+    } else if (prevBlockedEdge && prevBlockedEdge !== pos.edge && needsSappers) {
+      tacticNote = `Bloodclaw scouts bypassed our fortified ${EDGE_DISPLAY[prevBlockedEdge]} perimeter and brought Sappers from the ${entryName}!`;
+    } else if (failedAtTurret) {
+      tacticNote = `Bloodclaw scouts adapted to our Auto-Turrets, deploying Snipers & Sappers from the ${entryName}!`;
+    } else if (failedAtTrap) {
+      tacticNote = `Bloodclaw raiders learned from our spike traps and flanked from the ${entryName}!`;
+    } else if (hadWallBreaches || pos.blockedPreferredEdge) {
+      tacticNote = `Bloodclaw raiders brought Sappers from the ${entryName} to breach our defenses!`;
+    } else {
+      tacticNote = `Bloodclaw raiders probing from the ${entryName} (${raiderRoles[0]} lead).`;
+    }
+    mem.adaptedTacticNote = tacticNote;
+    mem.lastFailedAtTurret = false;
+    mem.lastFailedAtTrap = false;
 
     let leaderName = 'Raider Captain';
     for (let i = 0; i < count; i++) {
-      const spot = findNearestWalkable(state, pos.x + (i % 3) - 1, pos.y + Math.floor(i / 3), 'raider');
+      const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'raider');
       const role = raiderRoles[i % raiderRoles.length];
       const weapon: WeaponType =
         role === 'sniper'
@@ -2352,27 +2540,52 @@ export function triggerStorytellerEvent(
         raiderRole: role,
         x: spot.x,
         y: spot.y,
+        lastTileX: spot.x,
+        lastTileY: spot.y,
+        stuckTimer: 0,
+        breachTarget: null,
         hp: (isBoss ? 105 : 75) + state.day * 6,
         maxHp: (isBoss ? 105 : 75) + state.day * 6,
         bleeding: 0,
         downed: false,
         dead: false,
         skinColor: '#e2b49a',
-        shirtColor: isBoss ? '#581c87' : '#991b1b',
+        shirtColor: isBoss ? '#581c87' : role === 'sapper' ? '#b45309' : '#991b1b',
         hairColor: '#111827',
-        hatColor: isBoss ? '#3b0764' : '#450a0a',
+        hatColor: isBoss ? '#3b0764' : role === 'sapper' ? '#78350f' : '#450a0a',
         food: 100,
         rest: 100,
         mood: 50,
         targetMood: 50,
         thoughts: [],
         mentalBreakUntil: 0,
-        trait: isBoss ? 'Vengeful Exile' : role === 'breacher' ? 'Breacher' : role === 'sniper' ? 'Marksman' : 'Raider',
+        trait: isBoss
+          ? 'Vengeful Exile'
+          : role === 'sapper'
+            ? 'Sapper'
+            : role === 'breacher'
+              ? 'Breacher'
+              : role === 'sniper'
+                ? 'Marksman'
+                : 'Raider',
         traitDesc:
           isBoss && returningExile
             ? `Turned away on Day ${returningExile.day} — returned with pirates!`
-            : `Adaptive ${role} raider`,
-        skills: { shooting: role === 'sniper' ? 8 : 5, melee: role === 'breacher' ? 7 : 5, construction: 1, mining: 1, growing: 1, cooking: 1, medical: 1, intellectual: 1 },
+            : role === 'sapper'
+              ? 'Adaptive sapper — tears through walls & rock (+75% breach damage)'
+              : role === 'sniper'
+                ? 'Adaptive sniper — engages from extended standoff range'
+                : `Adaptive ${role} raider`,
+        skills: {
+          shooting: role === 'sniper' ? 8 : 5,
+          melee: role === 'sapper' || role === 'breacher' ? 7 : 5,
+          construction: 1,
+          mining: role === 'sapper' ? 8 : 1,
+          growing: 1,
+          cooking: 1,
+          medical: 1,
+          intellectual: 1,
+        },
         roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
         weapon,
         hasArmor: isBoss || (state.day >= 4 && Math.random() < 0.35),
@@ -2388,15 +2601,19 @@ export function triggerStorytellerEvent(
     }
 
     if (state.day >= 4 || state.shipLaunch.active) {
-      const spot = findNearestWalkable(state, pos.x, pos.y, 'raider');
+      const spot = findGroupSpawnSpot(state, pos.x, pos.y, count, pos.reachable, 'raider');
       state.pawns.push({
         id: uid('mech'),
         name: 'Drift Strider',
         faction: 'raider',
         factionId: 'mechanoid_hive',
-        raiderRole: 'breacher',
+        raiderRole: pos.allEdgesSealed ? 'sapper' : 'breacher',
         x: spot.x,
         y: spot.y,
+        lastTileX: spot.x,
+        lastTileY: spot.y,
+        stuckTimer: 0,
+        breachTarget: null,
         hp: 155,
         maxHp: 155,
         bleeding: 0,
@@ -2438,24 +2655,24 @@ export function triggerStorytellerEvent(
         leaderName,
         demandSilver: tribute,
         raiderCount: count,
-        tacticHint: `Approaching from ${pos.dir.toUpperCase()} (${dir.playerDefenseScore >= 4 ? 'Breachers + Marksmen' : 'Flankers'})`,
+        tacticHint: tacticNote,
       };
     }
 
     if (state.speed !== 0) state.lastActiveSpeed = state.speed;
     state.speed = 0;
     state.pauseReason = 'raid';
-    state.pauseDetail = `Raid detected from ${pos.dir.toUpperCase()}`;
+    state.pauseDetail = `Raid detected from ${entryName.toUpperCase()}`;
     addAlert(
       state,
       returningExile
         ? `Exile Returns: ${returningExile.name}! (${count})`
         : state.day >= 4 || state.shipLaunch.active
           ? `Automaton & Raider Assault! (${count + 1})`
-          : `Raider Assault from ${pos.dir.toUpperCase()}! (${count})`,
+          : `Raider Assault from ${entryName.toUpperCase()}! (${count})`,
       returningExile
-        ? `${returningExile.name} remembers being turned away on Day ${returningExile.day}! Draft colonists or negotiate tribute.`
-        : `Adaptive raiders (${pos.dir})! Draft colonists behind cover or pay tribute.`,
+        ? `${returningExile.name} remembers being turned away on Day ${returningExile.day}! ${tacticNote}`
+        : `${tacticNote} Draft colonists behind cover or negotiate tribute.`,
       'danger',
       pos.x,
       pos.y
@@ -2497,12 +2714,29 @@ export function triggerStorytellerEvent(
     dir.lastMajorThreatDay = state.day;
     dir.lastThreatAt = state.gameTime;
     const center = getColonyCenter(state);
-    const angle = Math.random() * Math.PI * 2;
-    const dist = 7 + Math.random() * 4;
-    const dropX = Math.max(3, Math.min(state.width - 4, center.x + Math.cos(angle) * dist));
-    const dropY = Math.max(3, Math.min(state.height - 4, center.y + Math.sin(angle) * dist));
+    const reachable = computeReachableTiles(state, center.x, center.y, 'colony');
+    let dropX = center.x;
+    let dropY = center.y;
+    let foundDrop = false;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 7 + Math.random() * 4;
+      const cx = Math.max(3, Math.min(state.width - 4, Math.floor(center.x + Math.cos(angle) * dist)));
+      const cy = Math.max(3, Math.min(state.height - 4, Math.floor(center.y + Math.sin(angle) * dist)));
+      if (reachable[cy * state.width + cx] === 1 && isTileWalkable(state.tiles[cy][cx], 'raider')) {
+        dropX = cx + 0.5;
+        dropY = cy + 0.5;
+        foundDrop = true;
+        break;
+      }
+    }
+    if (!foundDrop) {
+      const fallback = pickEdgeSpawn();
+      dropX = fallback.x;
+      dropY = fallback.y;
+    }
     for (let i = 0; i < 2; i++) {
-      const spot = findNearestWalkable(state, dropX + i, dropY, 'raider');
+      const spot = findGroupSpawnSpot(state, dropX, dropY, i, reachable, 'raider');
       spawnParticles(state, spot.x, spot.y, '#94a3b8', 16, 3.5);
       spawnParticles(state, spot.x, spot.y, '#f97316', 10, 2.5);
       state.pawns.push({
@@ -2513,6 +2747,10 @@ export function triggerStorytellerEvent(
         raiderRole: 'flanker',
         x: spot.x,
         y: spot.y,
+        lastTileX: spot.x,
+        lastTileY: spot.y,
+        stuckTimer: 0,
+        breachTarget: null,
         hp: 90 + state.day * 5,
         maxHp: 90 + state.day * 5,
         bleeding: 0,
@@ -2589,10 +2827,10 @@ export function triggerStorytellerEvent(
       traderSilver: DEFAULT_TRADER_SILVER,
       visitId: uid('trv'),
     };
-    const pos = edgeSpawn();
+    const pos = pickEdgeSpawn();
     const center = getColonyCenter(state);
     for (let i = 0; i < 2; i++) {
-      const spot = findNearestWalkable(state, pos.x + i, pos.y, 'trader');
+      const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'trader');
       const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'trader');
       const dest = findNearestWalkable(state, center.x + (i === 0 ? -3 : 3), center.y + 2, 'trader');
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'trader' });
@@ -2601,17 +2839,17 @@ export function triggerStorytellerEvent(
     addAlert(
       state,
       'Trade Caravan Arrived!',
-      `${caravanName} walked onto the map! Open Trade or tap a merchant to barter.`,
+      `${caravanName} walked onto the map from the ${EDGE_DISPLAY[pos.edge]}! Open Trade or tap a merchant to barter.`,
       'good',
       pos.x,
       pos.y
     );
   } else if (kind === 'visitor') {
-    const pos = edgeSpawn();
+    const pos = pickEdgeSpawn();
     const center = getColonyCenter(state);
     const spawnedNames: string[] = [];
     for (let i = 0; i < 2; i++) {
-      const spot = findNearestWalkable(state, pos.x + i, pos.y, 'visitor');
+      const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'visitor');
       const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'visitor');
       const dest = findNearestWalkable(state, center.x + (i === 0 ? -4 : 4), center.y - 2, 'visitor');
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'visitor' });
@@ -2627,16 +2865,20 @@ export function triggerStorytellerEvent(
       pos.y
     );
   } else if (kind === 'manhunter') {
-    const pos = edgeSpawn();
+    const pos = pickEdgeSpawn();
     const count = Math.min(5, Math.max(2, Math.floor(1 + state.day * 0.45)));
     for (let i = 0; i < count; i++) {
-      const spot = findNearestWalkable(state, pos.x + (i % 2), pos.y + Math.floor(i / 2), 'animal');
+      const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'animal');
       state.pawns.push({
         id: uid('wolf'),
         name: 'Mad Wolf',
         faction: 'animal',
         x: spot.x,
         y: spot.y,
+        lastTileX: spot.x,
+        lastTileY: spot.y,
+        stuckTimer: 0,
+        breachTarget: null,
         hp: 60,
         maxHp: 60,
         bleeding: 0,
@@ -2670,11 +2912,11 @@ export function triggerStorytellerEvent(
     if (state.speed !== 0) state.lastActiveSpeed = state.speed;
     state.speed = 0;
     state.pauseReason = 'raid';
-    state.pauseDetail = `Manhunter pack (${count}) approaching`;
+    state.pauseDetail = `Manhunter pack (${count}) approaching from ${EDGE_DISPLAY[pos.edge]}`;
     addAlert(
       state,
       `Manhunter Pack! (${count})`,
-      'Auto-paused! Maddened wolves are charging your colony!',
+      `Auto-paused! Maddened wolves are charging from the ${EDGE_DISPLAY[pos.edge]}!`,
       'danger',
       pos.x,
       pos.y
@@ -2712,8 +2954,8 @@ export function triggerStorytellerEvent(
       spot.y
     );
   } else if (kind === 'wanderer' || kind === 'refugee') {
-    const pos = edgeSpawn();
-    const spot = findNearestWalkable(state, pos.x, pos.y);
+    const pos = pickEdgeSpawn();
+    const spot = findGroupSpawnSpot(state, pos.x, pos.y, 0, pos.reachable, 'colony');
     const { pawn, backstory, age, giftSilver, giftMed } = createProfiledStranger(state, spot.x, spot.y, 'colony');
     const isChased = kind === 'refugee';
     const giftParts: string[] = [];
@@ -3018,6 +3260,14 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         assignColonistJob(state, pawn);
       }
     }
+    return;
+  }
+
+  // Immediately cancel active work if the pawn's role/priority was turned Off (0 / false)
+  const activeJobRole = JOB_TO_ROLE[job.type];
+  if (activeJobRole && isRoleDisabledForPawn(pawn, activeJobRole)) {
+    pawn.job = { type: 'idle', label: 'Idle' };
+    pawn.path = [];
     return;
   }
 
@@ -3424,6 +3674,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'research') {
+    if (isRoleDisabledForPawn(pawn, 'researcher')) {
+      pawn.job = { type: 'idle', label: 'Idle' };
+      pawn.path = [];
+      return;
+    }
     const techId = state.research.activeTech;
     if (!techId || state.research.unlocked[techId] || tile.structure?.type !== 'research_bench') {
       pawn.job = { type: 'idle', label: 'Idle' };
@@ -3876,6 +4131,144 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
   pawn.job = { type: 'idle', label: 'Guarding colony' };
 }
 
+function inferNearestEdge(state: GameState, x: number, y: number): CardinalEdge {
+  const dN = y;
+  const dS = state.height - 1 - y;
+  const dW = x;
+  const dE = state.width - 1 - x;
+  const m = Math.min(dN, dS, dW, dE);
+  if (m === dN) return 'N';
+  if (m === dS) return 'S';
+  if (m === dW) return 'W';
+  return 'E';
+}
+
+function isTileObstacleForHostile(tile: Tile | undefined, faction: PawnFaction): boolean {
+  if (!tile) return false;
+  if (!isTileWalkable(tile, faction)) return true;
+  if (tile.structure?.type === 'sandbag') return true;
+  return false;
+}
+
+function executeHostileBreach(
+  state: GameState,
+  pawn: Pawn,
+  dt: number
+): boolean {
+  const btPos = pawn.breachTarget;
+  if (!btPos) return false;
+  const bt = state.tiles[btPos.y]?.[btPos.x];
+  if (!bt || !isTileObstacleForHostile(bt, pawn.faction)) {
+    pawn.breachTarget = null;
+    pawn.stuckTimer = 0;
+    pawn.path = [];
+    return false;
+  }
+
+  pawn.job = {
+    type: 'attack',
+    targetX: bt.x,
+    targetY: bt.y,
+    label: 'Breaching perimeter!',
+  };
+
+  const dToBreach = Math.hypot(bt.x + 0.5 - pawn.x, bt.y + 0.5 - pawn.y);
+  if (dToBreach > 1.65) {
+    if (pawn.path.length === 0) {
+      pawn.path = findPath(state, pawn.x, pawn.y, bt.x, bt.y, {
+        adjacentOk: true,
+        faction: pawn.faction,
+        maxIterations: 500,
+      });
+      if (pawn.path.length === 0) {
+        // Another obstacle sits between pawn and bt — retarget closer blocker
+        const closer = findNearestBlockingTile(state, pawn.x, pawn.y, bt.x + 0.5, bt.y + 0.5);
+        if (closer && (closer.x !== bt.x || closer.y !== bt.y)) {
+          pawn.breachTarget = closer;
+        } else {
+          // Direct nudge on walkable tile toward breach target
+          const dx = Math.sign(bt.x + 0.5 - pawn.x);
+          const dy = Math.sign(bt.y + 0.5 - pawn.y);
+          const nx = pawn.x + dx * dt * 2.4;
+          const ny = pawn.y + dy * dt * 2.4;
+          const nt = state.tiles[Math.floor(ny)]?.[Math.floor(nx)];
+          if (nt && isTileWalkable(nt, pawn.faction)) {
+            pawn.x = nx;
+            pawn.y = ny;
+          }
+        }
+        return true;
+      }
+    }
+    movePawnAlongPath(state, pawn, dt);
+    return true;
+  }
+
+  // Adjacent to blocking tile — sap / bash continuously!
+  pawn.path = [];
+  pawn.stuckTimer = 0;
+  pawn.lastTileX = pawn.x;
+  pawn.lastTileY = pawn.y;
+  pawn.facing = Math.atan2(bt.y + 0.5 - pawn.y, bt.x + 0.5 - pawn.x);
+
+  const breachDps =
+    pawn.raiderRole === 'sapper'
+      ? 42
+      : pawn.raiderRole === 'breacher'
+        ? 36
+        : pawn.faction === 'animal'
+          ? 18
+          : 24;
+
+  if (bt.structure) {
+    bt.structure.hp -= breachDps * dt;
+    if (pawn.attackCooldown <= 0) {
+      pawn.attackCooldown = 0.55;
+      spawnParticles(state, bt.x + 0.5, bt.y + 0.5, '#f59e0b', 5, 2.0);
+      sound.play('chop');
+    }
+    if (bt.structure.hp <= 0) {
+      const brokenName = STRUCTURES[bt.structure.type].shortName;
+      bt.structure = null;
+      markGridDirty(state);
+      spawnParticles(state, bt.x + 0.5, bt.y + 0.5, '#fbbf24', 10, 2.8);
+      addFloatingText(state, bt.x + 0.5, bt.y + 0.2, `Breached ${brokenName}!`, '#f97316');
+      pawn.breachTarget = null;
+      pawn.stuckTimer = 0;
+      pawn.path = [];
+    }
+    return true;
+  }
+
+  const nat = bt.natural as string;
+  if (nat === 'rock' || nat === 'steel_ore' || nat === 'ore' || nat === 'gold_ore') {
+    if (!Number.isFinite(bt.naturalHp) || bt.naturalHp <= 0) {
+      bt.naturalHp = 80;
+    }
+    bt.naturalHp -= breachDps * dt;
+    if (pawn.attackCooldown <= 0) {
+      pawn.attackCooldown = 0.55;
+      spawnParticles(state, bt.x + 0.5, bt.y + 0.5, '#fbbf24', 5, 2.2);
+      spawnParticles(state, bt.x + 0.5, bt.y + 0.5, '#cbd5e1', 3, 1.5);
+      sound.play('mine');
+    }
+    if (bt.naturalHp <= 0) {
+      bt.natural = 'none';
+      bt.naturalHp = 0;
+      markGridDirty(state);
+      spawnParticles(state, bt.x + 0.5, bt.y + 0.5, '#94a3b8', 12, 2.8);
+      addFloatingText(state, bt.x + 0.5, bt.y + 0.2, 'Rock Breached!', '#f97316');
+      pawn.breachTarget = null;
+      pawn.stuckTimer = 0;
+      pawn.path = [];
+    }
+    return true;
+  }
+
+  pawn.breachTarget = null;
+  return false;
+}
+
 function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
   const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
   if (curTile?.structure?.type === 'spike_trap') {
@@ -3905,6 +4298,7 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
     const fallenRaiders = state.pawns.filter((p) => p.faction === 'raider' && (p.dead || p.downed));
     if (activeRaiders.length === 1 && fallenRaiders.length >= 1) {
       pawn.fleeing = true;
+      pawn.breachTarget = null;
       pawn.path = [];
       pawn.job = { type: 'move', label: 'Fleeing!' };
       addFloatingText(state, pawn.x, pawn.y - 0.65, 'Retreat!', '#fbbf24');
@@ -3923,15 +4317,25 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
     const edgeX = pawn.x < state.width / 2 ? 1 : state.width - 2;
     const edgeY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
     if (pawn.x <= 2.2 || pawn.x >= state.width - 2.2 || pawn.y <= 2.2 || pawn.y >= state.height - 2.2) {
+      const leftWithTribute = pawn.job.label === 'Leaving with tribute';
       pawn.dead = true;
       pawn.hp = 0;
       const remaining = state.pawns.filter(
         (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
       );
       if (remaining.length === 0) {
-        state.raidsDefeated += 1;
         state.pendingRaidNegotiation = null;
-        addAlert(state, 'Raid Repelled!', 'Surviving raiders fled the map! Colony is safe.', 'good');
+        if (leftWithTribute) {
+          addAlert(
+            state,
+            'Raiders Withdrew',
+            'The raiders left the map with your silver tribute.',
+            'info'
+          );
+        } else {
+          state.raidsDefeated += 1;
+          addAlert(state, 'Raid Repelled!', 'Surviving raiders fled the map! Colony is safe.', 'good');
+        }
       }
       return;
     }
@@ -3966,12 +4370,29 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
   }
   if (!target) return;
 
-  if (bestDist <= w.range && (w.melee || hasLineOfSight(state, pawn.x, pawn.y, target.x, target.y))) {
+  const effectiveRange = pawn.raiderRole === 'sniper' ? w.range + 1.5 : w.range;
+  if (bestDist <= effectiveRange && (w.melee || hasLineOfSight(state, pawn.x, pawn.y, target.x, target.y))) {
     pawn.path = [];
+    pawn.breachTarget = null;
+    pawn.stuckTimer = 0;
+    pawn.lastTileX = pawn.x;
+    pawn.lastTileY = pawn.y;
     if (pawn.attackCooldown <= 0) {
       fireWeapon(state, pawn, target);
     }
     return;
+  }
+
+  // Continue active sapper/breacher perimeter breach until the blocking rock/wall breaks
+  if (pawn.breachTarget && executeHostileBreach(state, pawn, dt)) {
+    return;
+  }
+
+  // Initialize movement anchor for stuck detection
+  if (pawn.lastTileX === undefined || pawn.lastTileY === undefined) {
+    pawn.lastTileX = pawn.x;
+    pawn.lastTileY = pawn.y;
+    pawn.stuckTimer = 0;
   }
 
   if (pawn.path.length === 0) {
@@ -3979,43 +4400,161 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
       adjacentOk: true,
       faction: pawn.faction,
     });
-    if (pawn.path.length === 0) {
-      const dx = Math.sign(target.x - pawn.x);
-      const dy = Math.sign(target.y - pawn.y);
-      const blockTile = state.tiles[Math.floor(pawn.y) + dy]?.[Math.floor(pawn.x) + dx];
-      if (blockTile?.structure) {
-        if (pawn.attackCooldown <= 0) {
-          pawn.attackCooldown = 1.0;
-          const breachDmg = pawn.raiderRole === 'breacher' ? 28 : 16;
-          blockTile.structure.hp -= breachDmg;
-          spawnParticles(state, blockTile.x + 0.5, blockTile.y + 0.5, '#d97706', 4, 1.5);
-          sound.play('chop');
-          if (blockTile.structure.hp <= 0) {
-            blockTile.structure = null;
-            markGridDirty(state);
-          }
-        }
-        return;
+  }
+
+  const stuckNow = (pawn.stuckTimer ?? 0) >= 3.5;
+  if (pawn.path.length === 0 || stuckNow) {
+    const blocker = findNearestBlockingTile(state, pawn.x, pawn.y, target.x, target.y);
+    if (blocker) {
+      pawn.breachTarget = blocker;
+      pawn.stuckTimer = 0;
+      pawn.path = [];
+      pawn.job = {
+        type: 'attack',
+        targetX: blocker.x,
+        targetY: blocker.y,
+        label: 'Breaching perimeter!',
+      };
+
+      // Record breach telemetry in Raid Memory so the next raid adapts!
+      if (state.directorState) {
+        const mem = state.directorState.raidMemory;
+        mem.wallBreachesNeeded = (mem.wallBreachesNeeded ?? 0) + 1;
+        mem.lastBlockedEdge = mem.lastEntryEdge ?? inferNearestEdge(state, pawn.x, pawn.y);
       }
-      const stepX = pawn.x + (dx || 0) * dt * 2.2;
-      const stepY = pawn.y + (dy || 0) * dt * 2.2;
-      const nextTile = state.tiles[Math.floor(stepY)]?.[Math.floor(stepX)];
-      if (nextTile && isTileWalkable(nextTile, pawn.faction)) {
-        pawn.x = stepX;
-        pawn.y = stepY;
+
+      // Emit a one-time tactical alert for the breach
+      const recentBreachAlert = state.alerts.some(
+        (a) => a.title === 'Perimeter Breach!' && state.gameTime - a.createdAt < 35
+      );
+      if (!recentBreachAlert) {
+        const bt = state.tiles[blocker.y]?.[blocker.x];
+        const obstacleName = bt?.structure
+          ? STRUCTURES[bt.structure.type].name
+          : bt?.natural === 'steel_ore'
+            ? 'steel vein'
+            : 'mountain rock';
+        addAlert(
+          state,
+          'Perimeter Breach!',
+          `${pawn.name} is breaching through ${obstacleName} to force a path into ${state.colonyName}!`,
+          'danger',
+          blocker.x + 0.5,
+          blocker.y + 0.5
+        );
       }
+
+      executeHostileBreach(state, pawn, dt);
       return;
     }
+
+    // No blocking tile found on ray: gentle walkable nudge + track stuckTimer
+    const dx = Math.sign(target.x - pawn.x);
+    const dy = Math.sign(target.y - pawn.y);
+    const stepX = pawn.x + (dx || 0) * dt * 2.2;
+    const stepY = pawn.y + (dy || 0) * dt * 2.2;
+    const nextTile = state.tiles[Math.floor(stepY)]?.[Math.floor(stepX)];
+    if (nextTile && isTileWalkable(nextTile, pawn.faction)) {
+      pawn.x = stepX;
+      pawn.y = stepY;
+    }
+    const moved = Math.hypot(pawn.x - pawn.lastTileX, pawn.y - pawn.lastTileY);
+    if (moved >= 0.08) {
+      pawn.lastTileX = pawn.x;
+      pawn.lastTileY = pawn.y;
+      pawn.stuckTimer = 0;
+    } else {
+      pawn.stuckTimer = (pawn.stuckTimer ?? 0) + dt;
+    }
+    return;
   }
 
   movePawnAlongPath(state, pawn, dt);
+  const moved = Math.hypot(pawn.x - pawn.lastTileX, pawn.y - pawn.lastTileY);
+  if (moved >= 0.08) {
+    pawn.lastTileX = pawn.x;
+    pawn.lastTileY = pawn.y;
+    pawn.stuckTimer = 0;
+  } else {
+    pawn.stuckTimer = (pawn.stuckTimer ?? 0) + dt;
+  }
+}
+
+function validatePendingSuggestion(state: GameState): boolean {
+  const sug = state.pendingSuggestion;
+  if (!sug) return false;
+  const pawn = state.pawns.find((p) => p.id === sug.pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn) {
+    state.pendingSuggestion = null;
+    return true;
+  }
+  const idx = getColonyIndex(state);
+  let fulfilled = false;
+  if (sug.actionKind === 'build_desk' && (idx.structureCounts.research_bench ?? 0) > 0) {
+    fulfilled = true;
+  } else if (sug.actionKind === 'build_heater' && (idx.structureCounts.heater ?? 0) > 0) {
+    fulfilled = true;
+  } else if (sug.actionKind === 'build_cooler' && (idx.structureCounts.cooler ?? 0) > 0) {
+    fulfilled = true;
+  } else if (sug.actionKind === 'expand_farm' && idx.growTiles.length >= 16) {
+    fulfilled = true;
+  } else if (
+    sug.actionKind === 'recruit_ally' &&
+    state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length >= 5
+  ) {
+    fulfilled = true;
+  }
+
+  if (fulfilled) {
+    state.pendingSuggestion = null;
+    addThought(
+      pawn,
+      `suggestion_fulfilled_${sug.actionKind}`,
+      'Leadership built what I suggested',
+      6,
+      240,
+      state.gameTime
+    );
+    addPawnMemory(state, pawn, {
+      kind: 'chat',
+      moodDelta: 6,
+      opinionDelta: 0,
+      summary: `Leadership built what I suggested (${sug.actionKind.replace('_', ' ')}).`,
+    });
+    setSpeechBubble(pawn, '✨', state.gameTime, 4.5, 'Built!');
+    addAlert(
+      state,
+      'Suggestion Fulfilled',
+      `${sug.pawnName}'s suggestion was completed (+6 Mood)!`,
+      'good',
+      pawn.x,
+      pawn.y
+    );
+    return true;
+  }
+  return false;
 }
 
 export function stepSimulation(state: GameState, rawDt: number) {
   if (state.speed === 0 || state.gameOver || state.victory) return;
+
+  // Auto-pause if a blocking arrival/decision event is open so time doesn't tick while reading
+  if (state.pendingEvent) {
+    state.lastActiveSpeed = state.speed;
+    state.speed = 0;
+    state.pauseReason = 'event';
+    state.pauseDetail = state.pendingEvent.title;
+    return;
+  }
+
   const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
 
   state.gameTime += dt;
+
+  // Auto-clear stale colonist suggestions when the goal is already met or pawn left
+  if (state.pendingSuggestion) {
+    validatePendingSuggestion(state);
+  }
 
   // Animate streaking orbital drop pods on landing
   if (state.crashPods && state.crashPods.length > 0) {
@@ -4062,6 +4601,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
     state.season = season;
     state.year = year;
     stepLivingWorldDay(state, addAlert);
+    tickPromisesAndConsequences(state, addAlert);
     captureTimelapseFrame(state);
 
     if (!state.resourceFlowSamples) state.resourceFlowSamples = [];
@@ -4072,11 +4612,14 @@ export function stepSimulation(state: GameState, rawDt: number) {
     });
     if (state.resourceFlowSamples.length > 24) state.resourceFlowSamples.shift();
 
-    // Respawn wildlife if low
+    // Respawn wildlife on a reachable map edge if low
     const deerCount = state.pawns.filter((p) => p.faction === 'wildlife' && !p.dead).length;
     if (deerCount < 4) {
-      const spot = findNearestWalkable(state, 4 + Math.random() * (state.width - 8), 4, 'wildlife');
-      state.pawns.push(createDeer(spot.x, spot.y));
+      const center = getColonyCenter(state);
+      const edges: CardinalEdge[] = ['N', 'S', 'E', 'W'];
+      const pref = edges[Math.floor(Math.random() * edges.length)];
+      const spawn = findReachableEdgeSpawn(state, pref, center.x, center.y);
+      state.pawns.push(createDeer(spawn.x, spawn.y));
     }
   }
 
@@ -4091,9 +4634,12 @@ export function stepSimulation(state: GameState, rawDt: number) {
     state.activeQuest = null;
   }
 
-  // Advance World Map Expeditions
+  // Advance World Map Expeditions & evaluate any resolved/expired promises
   if (state.activeExpeditions && state.activeExpeditions.length > 0) {
     stepExpeditions(state, addAlert);
+    tickPromisesAndConsequences(state, addAlert);
+  } else if (state.activePromises && state.activePromises.some((p) => p.status === 'active')) {
+    tickPromisesAndConsequences(state, addAlert);
   }
 
   // Real Battery Wh Charging & Discharging
@@ -4575,6 +5121,13 @@ export function stepSimulation(state: GameState, rawDt: number) {
         if (!canFactionDamage(p.sourceFaction, target.faction)) continue;
         if (Math.hypot(target.x - sx, target.y - sy) < 0.55) {
           if (p.damage > 0) {
+            if (
+              p.id.startsWith('tproj') &&
+              (target.faction === 'raider' || target.faction === 'animal') &&
+              state.directorState
+            ) {
+              state.directorState.raidMemory.lastFailedAtTurret = true;
+            }
             applyDamageToPawn(state, target, p.damage, true, 'Gunshot wound', p.sourceId);
           } else {
             addFloatingText(state, target.x, target.y - 0.4, 'Miss', '#94a3b8');
@@ -4709,8 +5262,23 @@ export function setPawnPriority(
   }
   pawn.priorities[role] = priority;
   pawn.roles[role] = priority > 0;
+  if (priority === 0 && JOB_TO_ROLE[pawn.job.type] === role) {
+    pawn.job = { type: 'idle', label: 'Idle' };
+    pawn.path = [];
+  }
   sound.play('click');
   return true;
+}
+
+export function togglePawnRole(
+  state: GameState,
+  pawnId: string,
+  role: RoleType
+): boolean {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn) return false;
+  const currentlyOn = pawn.roles[role] && (pawn.priorities?.[role] ?? 2) > 0;
+  return setPawnPriority(state, pawnId, role, currentlyOn ? 0 : 2);
 }
 
 export function setPawnSchedule(
@@ -4742,6 +5310,7 @@ export function resolveRaidNegotiation(state: GameState, payTribute: boolean): b
     for (const p of state.pawns) {
       if (p.faction === 'raider' && !p.dead && !p.downed) {
         p.fleeing = true;
+        p.breachTarget = null;
         p.path = [];
         p.job = { type: 'move', label: 'Leaving with tribute' };
       }
@@ -4770,6 +5339,11 @@ export function resolveRaidNegotiation(state: GameState, payTribute: boolean): b
 export function resolveColonistSuggestion(state: GameState, accept: boolean): boolean {
   const sug = state.pendingSuggestion;
   if (!sug) return false;
+  // Auto-clear if suggesting pawn died/left or goal is already met
+  if (validatePendingSuggestion(state)) {
+    sound.play('click');
+    return true;
+  }
   const pawn = state.pawns.find((p) => p.id === sug.pawnId && !p.dead);
   if (accept && pawn) {
     addThought(pawn, 'listened_to', 'Leadership listened to me', 6, 180, state.gameTime);
@@ -4838,11 +5412,6 @@ export function startEchoWorldMigration(
   chosenPawnIds: string[],
   targetBiome?: BiomeType
 ): GameState {
-  const wealth = getColonyWealth(state);
-  const echoRec = buildEchoRecordFromState(state, wealth);
-  const nextEchos = [...(state.echoColonies ?? []), echoRec].slice(-5);
-  const biome = targetBiome ?? getNextBiome(state.biome);
-
   const carriedCrew = state.pawns
     .filter((p) => chosenPawnIds.includes(p.id) && p.faction === 'colony' && !p.dead)
     .slice(0, 3)
@@ -4858,6 +5427,12 @@ export function startEchoWorldMigration(
       path: [],
       job: { type: 'idle' as const, label: 'Arrived via Echo Migration' },
     }));
+
+  const wealth = getColonyWealth(state);
+  const migratingPawnIds = carriedCrew.map((p) => p.id);
+  const echoRec = buildEchoRecordFromState(state, wealth, migratingPawnIds);
+  const nextEchos = [...(state.echoColonies ?? []), echoRec].slice(-5);
+  const biome = targetBiome ?? getNextBiome(state.biome);
 
   const nextState = createInitialGameState(
     newColonyName.trim() || `${state.colonyName} II`,

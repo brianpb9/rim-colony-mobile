@@ -25,7 +25,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { COLONY_EDICTS } from '../game/constants';
+import { COLONY_EDICTS, SECONDS_PER_DAY } from '../game/constants';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
@@ -36,6 +36,7 @@ import {
 } from '../game/engine';
 import {
   BiomeType,
+  EchoColonyRecord,
   Expedition,
   FactionState,
   GameState,
@@ -44,7 +45,14 @@ import {
   SkillKey,
   WorldNode,
 } from '../game/types';
-import { createInitialFactions, createWorldNodes, getNextBiome } from '../game/world/livingWorld';
+import {
+  createInitialFactions,
+  createWorldNodes,
+  ensureEchoStockpile,
+  findEchoForNode,
+  getExpeditionTravelEstimate,
+  getNextBiome,
+} from '../game/world/livingWorld';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
@@ -82,7 +90,7 @@ const NODE_KIND_META: Record<
   shrine: { label: 'Monolith Site', color: '#71BD88', short: 'SHR' },
   smuggler: { label: 'Trade Relay', color: '#F1A543', short: 'RLY' },
   pirate_camp: { label: 'Raider Outpost', color: '#E56358', short: 'RDR' },
-  echo_city: { label: 'Echo Ally', color: '#71BD88', short: 'ECO' },
+  echo_city: { label: 'Echo Settlement', color: '#71BD88', short: 'ECO' },
 };
 
 const MARKET_RESOURCES: Array<Exclude<ResourceType, 'silver' | 'raw_food'>> = [
@@ -91,6 +99,15 @@ const MARKET_RESOURCES: Array<Exclude<ResourceType, 'silver' | 'raw_food'>> = [
   'meal',
   'steel',
   'medicine',
+];
+
+const MIGRATION_KEY_SKILLS: SkillKey[] = [
+  'shooting',
+  'construction',
+  'growing',
+  'cooking',
+  'medical',
+  'intellectual',
 ];
 
 const ECHO_NAME_PRESETS = [
@@ -130,6 +147,41 @@ function getFactionStance(goodwill: number): { label: string; color: string } {
   if (goodwill >= -15) return { label: 'Neutral', color: '#AEC0C1' };
   if (goodwill >= -50) return { label: 'Hostile', color: '#F1A543' };
   return { label: 'At War', color: '#E56358' };
+}
+
+function getEchoStatusMeta(echo: EchoColonyRecord): {
+  label: 'Thriving' | 'Struggling' | 'Abandoned';
+  color: string;
+} {
+  if (echo.status === 'abandoned' || echo.population <= 0) {
+    return { label: 'Abandoned', color: '#94A3B8' };
+  }
+  if (echo.status === 'struggling') {
+    return { label: 'Struggling', color: '#F1A543' };
+  }
+  return { label: 'Thriving', color: '#71BD88' };
+}
+
+function formatEdictLabel(edictId: string): string {
+  const found = COLONY_EDICTS.find((e) => e.id === edictId);
+  if (found) return found.name;
+  return edictId
+    .split('_')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+function isNodeDepleted(node: WorldNode, state: GameState): boolean {
+  if (node.kind !== 'echo_city') return Boolean(node.resolved);
+  const echo = findEchoForNode(state, node);
+  const isAbandoned = !echo || echo.status === 'abandoned' || echo.population <= 0;
+  return Boolean((isAbandoned && echo?.salvaged) || (isAbandoned && node.resolved));
+}
+
+function formatSimHoursFromSec(sec: number): string {
+  const secPerHour = SECONDS_PER_DAY / 24;
+  const hrs = Math.max(0.1, sec / secPerHour);
+  return `${hrs.toFixed(1)}h`;
 }
 
 function isActiveDoctor(pawn: Pawn): boolean {
@@ -261,6 +313,51 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     [worldNodes, selectedNodeId]
   );
 
+  const selectedEcho = useMemo(
+    () => (selectedNode?.kind === 'echo_city' ? findEchoForNode(state, selectedNode) ?? null : null),
+    [selectedNode, state]
+  );
+
+  const selectedNodeDepleted = useMemo(
+    () => (selectedNode ? isNodeDepleted(selectedNode, state) : false),
+    [selectedNode, state]
+  );
+
+  const selectedTravelEst = useMemo(
+    () => (selectedNode ? getExpeditionTravelEstimate(selectedNode.distanceDays) : null),
+    [selectedNode]
+  );
+
+  // Echo Migration Preview (Who Leaves vs Who Stays + Predicted Leader)
+  const validEchoVeteranIds = useMemo(
+    () => echoVeteranIds.filter((id) => livingColonists.some((p) => p.id === id)).slice(0, 3),
+    [echoVeteranIds, livingColonists]
+  );
+  const leavingVeterans = useMemo(
+    () => livingColonists.filter((p) => validEchoVeteranIds.includes(p.id)),
+    [livingColonists, validEchoVeteranIds]
+  );
+  const stayingColonists = useMemo(
+    () => livingColonists.filter((p) => !validEchoVeteranIds.includes(p.id)),
+    [livingColonists, validEchoVeteranIds]
+  );
+  const predictedEchoLeader = useMemo(() => {
+    if (stayingColonists.length === 0) return null;
+    const mayorStaying = stayingColonists.find((p) => p.id === state.mayorId);
+    if (mayorStaying) return mayorStaying;
+    return [...stayingColonists].sort((a, b) => {
+      const scoreA =
+        a.skills.intellectual * 5 +
+        (a.social ?? 50) * 0.5 +
+        (a.trait === 'Kind' || a.trait === 'Socialite' ? 15 : 0);
+      const scoreB =
+        b.skills.intellectual * 5 +
+        (b.social ?? 50) * 0.5 +
+        (b.trait === 'Kind' || b.trait === 'Socialite' ? 15 : 0);
+      return scoreB - scoreA;
+    })[0];
+  }, [stayingColonists, state.mayorId]);
+
   // Doctor Warning calculation
   const healthyDoctorsAtCamp = useMemo(
     () => availableColonists.filter(isActiveDoctor),
@@ -381,7 +478,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   };
 
   const handleLaunchExpedition = () => {
-    if (!selectedNode || validSquadIds.length === 0) return;
+    if (!selectedNode || selectedNodeDepleted || validSquadIds.length === 0) return;
     const ok = sendWorldExpedition(state, selectedNode.id, validSquadIds);
     if (ok) {
       setSelectedSquadIds([]);
@@ -411,7 +508,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     const nextState = startEchoWorldMigration(
       state,
       echoColonyName.trim() || `${state.colonyName} II`,
-      echoVeteranIds,
+      validEchoVeteranIds,
       echoTargetBiome
     );
     onMigrateEcho(nextState);
@@ -509,7 +606,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                 </div>
               )}
 
-              {/* Active Expedition Dilemmas (3 Against-the-Storm tactical approaches) */}
+              {/* Active Expedition Dilemmas (tactical choices) */}
               {dilemmaExpeditions.map((exp) => {
                 const team = state.pawns.filter((p) => exp.pawnIds.includes(p.id));
                 const isOwedKin = exp.nodeId === 'owed_life_kin';
@@ -731,6 +828,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     {worldNodes.map((node) => {
                       const isSelected = selectedNode?.id === node.id;
                       const isOwedKin = node.id === 'owed_life_kin';
+                      const depleted = isNodeDepleted(node, state);
                       const activeExp = activeExpeditions.find((e) => e.nodeId === node.id);
                       const kindMeta = NODE_KIND_META[node.kind] ?? NODE_KIND_META.signal;
 
@@ -749,17 +847,17 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                 ? 'bg-[#1C282D]/90 border-[#AEC0C1]/40 text-[#AEC0C1]'
                                 : isOwedKin
                                   ? 'bg-[#B9382F] border-[#F1EDE2] text-[#F1EDE2] rf-pulse-danger'
-                                  : node.resolved
-                                    ? 'bg-[#26363B] border-[#71BD88]/70 text-[#71BD88]'
+                                  : depleted
+                                    ? 'bg-[#1B2529] border-[#94A3B8]/60 text-[#94A3B8] opacity-80'
                                     : 'bg-[#1C282D] text-[#F1EDE2]'
                             } ${isSelected ? 'scale-115 ring-2 ring-[#E8AD55]' : 'hover:scale-105'}`}
                             style={
-                              node.discovered && !isOwedKin && !node.resolved
+                              node.discovered && !isOwedKin && !depleted
                                 ? { borderColor: kindMeta.color }
                                 : undefined
                             }
                           >
-                            {!node.discovered ? '?' : isOwedKin ? 'SOS' : node.resolved ? '✓' : kindMeta.short}
+                            {!node.discovered ? '?' : isOwedKin ? 'SOS' : depleted ? '✓' : kindMeta.short}
                           </span>
                           <span
                             className={`mt-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold whitespace-nowrap max-w-[172px] truncate border ${
@@ -767,7 +865,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                 ? 'bg-[#E8AD55] text-[#11191C] border-[#F1EDE2]'
                                 : isOwedKin
                                   ? 'bg-[#B9382F]/95 text-[#F1EDE2] border-[#F08076]'
-                                  : 'bg-[#11191C]/90 text-[#F1EDE2] border-[#AEC0C1]/25'
+                                  : depleted
+                                    ? 'bg-[#11191C]/80 text-[#94A3B8] border-[#94A3B8]/30'
+                                    : 'bg-[#11191C]/90 text-[#F1EDE2] border-[#AEC0C1]/25'
                             }`}
                           >
                             {node.discovered ? node.name.split(' (')[0] : 'Uncharted'}
@@ -800,6 +900,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               : exp.status === 'returning'
                                 ? Math.max(0, Math.round(exp.returnsAt - state.gameTime))
                                 : 0;
+                          const etaSim = eta > 0 ? formatSimHoursFromSec(eta) : '0.0h';
                           return (
                             <div
                               key={exp.id}
@@ -814,8 +915,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   {exp.status === 'dilemma'
                                     ? 'Awaiting tactical order'
                                     : exp.status === 'returning'
-                                      ? `Home in ${eta}s`
-                                      : `Arrives in ${eta}s`}
+                                      ? `Home in ~${etaSim} (${eta}s)`
+                                      : `Arrives in ~${etaSim} (${eta}s)`}
                                 </div>
                               </div>
                               <span
@@ -844,6 +945,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#AEC0C1]/15">
                     {worldNodes.map((node) => {
                       const active = selectedNode?.id === node.id;
+                      const depleted = isNodeDepleted(node, state);
                       return (
                         <button
                           key={`chip_${node.id}`}
@@ -854,11 +956,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
                               : node.id === 'owed_life_kin'
                                 ? 'bg-[#B9382F]/25 border-[#E56358]/70 text-[#F08076]'
-                                : 'bg-[#26363B]/75 border-[#AEC0C1]/20 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                                : depleted
+                                  ? 'bg-[#192327]/75 border-[#94A3B8]/25 text-[#94A3B8]'
+                                  : 'bg-[#26363B]/75 border-[#AEC0C1]/20 text-[#AEC0C1] hover:text-[#F1EDE2]'
                           }`}
                         >
                           <MapPin className="w-3.5 h-3.5 shrink-0" />
-                          <span>{node.discovered ? node.name : 'Uncharted Signal'}</span>
+                          <span>
+                            {node.discovered ? node.name : 'Uncharted Signal'}
+                            {depleted ? ' (Depleted)' : ''}
+                          </span>
                         </button>
                       );
                     })}
@@ -886,14 +993,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           {selectedNode.discovered && (
                             <span
                               className={`text-[11px] font-bold uppercase px-2 py-0.5 rounded-md border shrink-0 ${
-                                selectedNode.risk === 'high'
-                                  ? 'bg-[#E56358]/20 border-[#E56358]/60 text-[#F08076]'
-                                  : selectedNode.risk === 'medium'
-                                    ? 'bg-[#F1A543]/20 border-[#F1A543]/60 text-[#F1A543]'
-                                    : 'bg-[#71BD88]/20 border-[#71BD88]/60 text-[#71BD88]'
+                                selectedNodeDepleted
+                                  ? 'bg-[#94A3B8]/15 border-[#94A3B8]/50 text-[#CBD5E1]'
+                                  : selectedNode.risk === 'high'
+                                    ? 'bg-[#E56358]/20 border-[#E56358]/60 text-[#F08076]'
+                                    : selectedNode.risk === 'medium'
+                                      ? 'bg-[#F1A543]/20 border-[#F1A543]/60 text-[#F1A543]'
+                                      : 'bg-[#71BD88]/20 border-[#71BD88]/60 text-[#71BD88]'
                               }`}
                             >
-                              {selectedNode.risk} Risk
+                              {selectedNodeDepleted ? 'Depleted' : `${selectedNode.risk} Risk`}
                             </span>
                           )}
                         </div>
@@ -907,39 +1016,209 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           </div>
                         ) : (
                           <>
+                            {/* Priority 1: Clear SITE DEPLETED badge & historical outcome */}
+                            {selectedNodeDepleted && (
+                              <div className="rounded-xl bg-[#192327] border border-[#94A3B8]/55 p-2.5 space-y-1.5">
+                                <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#94A3B8]/20 text-[11px] font-extrabold uppercase tracking-[0.08em] text-[#E2E8F0] rf-nums">
+                                  SITE DEPLETED
+                                  {selectedNode.resolvedDay !== undefined
+                                    ? ` · Resolved Day ${selectedNode.resolvedDay}`
+                                    : ' · Already Explored'}
+                                </div>
+                                {selectedNode.resolvedOutcome ? (
+                                  <p className="text-xs text-[#AEC0C1] leading-snug">
+                                    {selectedNode.resolvedOutcome}
+                                  </p>
+                                ) : (
+                                  <p className="text-xs text-[#AEC0C1] leading-snug">
+                                    This sector site has already been cleared. Nothing of value remains.
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
                             <p className="text-xs text-[#AEC0C1] leading-relaxed">
                               {selectedNode.clueText}
                             </p>
 
                             <div className="grid grid-cols-2 gap-2 text-xs">
                               <div className="rounded-xl bg-[#26363B] border border-[#AEC0C1]/20 p-2">
-                                <div className="text-[11px] text-[#AEC0C1]">Travel Distance</div>
+                                <div className="text-[11px] text-[#AEC0C1]">Est. Round-Trip</div>
                                 <div className="font-bold text-[#F1EDE2] rf-nums">
-                                  {selectedNode.distanceDays} Day{selectedNode.distanceDays > 1 ? 's' : ''} (~
-                                  {Math.max(22, selectedNode.distanceDays * 28)}s)
+                                  ~{selectedTravelEst?.roundTripHours ?? 8.8}h sim
+                                </div>
+                                <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                                  {selectedTravelEst?.outboundHours ?? 5.6}h out ({selectedTravelEst?.outboundSec ?? 28}s) ·{' '}
+                                  {selectedTravelEst?.returnHours ?? 3.2}h back ({selectedTravelEst?.returnSec ?? 16}s)
                                 </div>
                               </div>
                               <div className="rounded-xl bg-[#26363B] border border-[#AEC0C1]/20 p-2">
                                 <div className="text-[11px] text-[#AEC0C1]">Site Status</div>
-                                <div className="font-bold text-[#F1EDE2]">
+                                <div
+                                  className={`font-bold ${
+                                    selectedNodeDepleted
+                                      ? 'text-[#94A3B8]'
+                                      : nodeActiveExpedition
+                                        ? 'text-[#65B5CE]'
+                                        : 'text-[#71BD88]'
+                                  }`}
+                                >
                                   {nodeActiveExpedition
                                     ? 'Expedition Active'
-                                    : selectedNode.resolved
-                                      ? 'Resolved'
+                                    : selectedNodeDepleted
+                                      ? 'Depleted'
                                       : 'Ready to Scout'}
                                 </div>
+                                {selectedNode.visits !== undefined && selectedNode.visits > 0 && (
+                                  <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                                    Visits: {selectedNode.visits}
+                                  </div>
+                                )}
                               </div>
                             </div>
 
-                            <div className="rounded-xl bg-[#162125] border border-[#65B5CE]/35 p-2.5">
-                              <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#65B5CE] mb-0.5">
-                                Projected Salvage &amp; Outcomes
-                              </div>
-                              <div className="text-xs text-[#F1EDE2]">{selectedNode.rewardSummary}</div>
-                            </div>
+                            {/* Priority 4: Live Echo Settlement Telemetry when selecting an echo_city node */}
+                            {selectedNode.kind === 'echo_city' && selectedEcho && (() => {
+                              const statusMeta = getEchoStatusMeta(selectedEcho);
+                              const sp = ensureEchoStockpile(selectedEcho);
+                              const isAbandoned =
+                                selectedEcho.status === 'abandoned' || selectedEcho.population <= 0;
+                              const edicts = selectedEcho.edicts ?? [];
+                              const recentChronicle = [...(selectedEcho.chronicle ?? [])].slice(-4).reverse();
+                              const aidCooldownLeft =
+                                selectedEcho.lastAidDay !== undefined
+                                  ? Math.max(0, 4 - (state.day - selectedEcho.lastAidDay))
+                                  : 0;
 
-                            {/* Squad Picker */}
-                            {!nodeActiveExpedition && (
+                              return (
+                                <div className="rounded-xl bg-[#162226] border border-[#71BD88]/40 p-2.5 space-y-2">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#71BD88]">
+                                      Echo Settlement Live Status
+                                    </span>
+                                    <span
+                                      className="text-[11px] font-extrabold px-2 py-0.5 rounded border"
+                                      style={{
+                                        color: statusMeta.color,
+                                        borderColor: `${statusMeta.color}66`,
+                                        backgroundColor: `${statusMeta.color}1F`,
+                                      }}
+                                    >
+                                      {statusMeta.label}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                                    <div className="rounded-lg bg-[#11191C]/75 px-2 py-1.5 border border-[#AEC0C1]/15">
+                                      <div className="text-[#AEC0C1]">Leadership</div>
+                                      <div className="font-bold text-[#F1EDE2] truncate">
+                                        {isAbandoned
+                                          ? 'Uninhabited Ghost Outpost'
+                                          : selectedEcho.leaderName ?? 'Settler Council'}
+                                      </div>
+                                      {!isAbandoned && selectedEcho.leaderTrait && (
+                                        <div className="text-[10px] text-[#E8AD55]">{selectedEcho.leaderTrait}</div>
+                                      )}
+                                    </div>
+                                    <div className="rounded-lg bg-[#11191C]/75 px-2 py-1.5 border border-[#AEC0C1]/15 rf-nums">
+                                      <div className="text-[#AEC0C1]">Residents &amp; Trust</div>
+                                      <div className="font-bold text-[#F1EDE2]">
+                                        {selectedEcho.population} pop · GW{' '}
+                                        {selectedEcho.goodwill >= 0 ? `+${selectedEcho.goodwill}` : selectedEcho.goodwill}
+                                      </div>
+                                      <div className="text-[10px] text-[#AEC0C1] capitalize">
+                                        {selectedEcho.biome} biome
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Real Stockpile */}
+                                  <div className="space-y-1">
+                                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                                      <span>Real Storeroom Stockpile</span>
+                                      {selectedEcho.salvaged && (
+                                        <span className="text-[#F08076]">Salvaged Clean</span>
+                                      )}
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-1 text-[11px] rf-nums">
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Wood: <strong>{sp.wood}</strong>
+                                      </div>
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Steel: <strong>{sp.steel}</strong>
+                                      </div>
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Meals: <strong>{sp.meal}</strong>
+                                      </div>
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Silver: <strong>{sp.silver}</strong>
+                                      </div>
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Meds: <strong>{sp.medicine}</strong>
+                                      </div>
+                                      <div className="rounded bg-[#11191C]/75 px-1.5 py-1 text-[#F1EDE2]">
+                                        Stone: <strong>{sp.stone}</strong>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Policies / Edicts */}
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="text-[10px] font-bold uppercase text-[#AEC0C1] mr-1">
+                                      Policy:
+                                    </span>
+                                    {edicts.length > 0 ? (
+                                      edicts.map((ed) => (
+                                        <span
+                                          key={ed}
+                                          className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#26363B] border border-[#E8AD55]/35 text-[#E8AD55]"
+                                        >
+                                          {formatEdictLabel(ed)}
+                                        </span>
+                                      ))
+                                    ) : (
+                                      <span className="text-[10px] text-[#AEC0C1]">Balanced Charter</span>
+                                    )}
+                                    {!isAbandoned && aidCooldownLeft > 0 && (
+                                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F1A543]/15 text-[#F1A543] rf-nums">
+                                        Aid Cooldown: {aidCooldownLeft}d
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Echo Chronicle */}
+                                  {recentChronicle.length > 0 && (
+                                    <div className="space-y-1 pt-1 border-t border-[#AEC0C1]/15">
+                                      <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#65B5CE]">
+                                        Echo Chronicle
+                                      </div>
+                                      <div className="space-y-1 max-h-24 overflow-y-auto pr-0.5">
+                                        {recentChronicle.map((entry, idx) => (
+                                          <div
+                                            key={idx}
+                                            className="text-[11px] text-[#AEC0C1] leading-snug bg-[#11191C]/65 rounded px-2 py-1"
+                                          >
+                                            {entry}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+
+                            {!selectedNodeDepleted && (
+                              <div className="rounded-xl bg-[#162125] border border-[#65B5CE]/35 p-2.5">
+                                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#65B5CE] mb-0.5">
+                                  Projected Salvage &amp; Outcomes
+                                </div>
+                                <div className="text-xs text-[#F1EDE2]">{selectedNode.rewardSummary}</div>
+                              </div>
+                            )}
+
+                            {/* Squad Picker (hidden when site is depleted) */}
+                            {!nodeActiveExpedition && !selectedNodeDepleted && (
                               <div className="space-y-2">
                                 <div className="flex items-center justify-between">
                                   <span className="text-xs font-bold text-[#F1EDE2]">
@@ -1030,12 +1309,18 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       {selectedNode.discovered && !nodeActiveExpedition && (
                         <button
                           type="button"
-                          disabled={validSquadIds.length === 0}
+                          disabled={selectedNodeDepleted || validSquadIds.length === 0}
                           onClick={handleLaunchExpedition}
-                          className="w-full min-h-[44px] px-4 py-2.5 rounded-xl rim-btn-brass rim-display text-sm font-bold uppercase tracking-[0.08em] flex items-center justify-center gap-2 disabled:opacity-40 transition"
+                          className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl rim-display text-sm font-bold uppercase tracking-[0.08em] flex items-center justify-center gap-2 transition ${
+                            selectedNodeDepleted
+                              ? 'bg-[#1C282D] border border-[#94A3B8]/35 text-[#94A3B8] cursor-not-allowed'
+                              : 'rim-btn-brass disabled:opacity-40'
+                          }`}
                         >
                           <Send className="w-4 h-4" />
-                          Launch Expedition ({validSquadIds.length}/3)
+                          {selectedNodeDepleted
+                            ? 'Site Depleted — Already Explored'
+                            : `Launch Expedition (${validSquadIds.length}/3)`}
                         </button>
                       )}
                     </>
@@ -1555,34 +1840,130 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   )}
                 </div>
 
-                {/* Existing Echo Colonies List */}
-                <div className="pt-2.5 border-t border-[#AEC0C1]/18 space-y-1.5">
-                  <div className="text-xs font-bold text-[#F1EDE2]">
-                    Archived Echo Allies ({state.echoColonies?.length ?? 0})
+                {/* Existing Echo Colonies Live Ledger */}
+                <div className="pt-2.5 border-t border-[#AEC0C1]/18 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-[#F1EDE2]">
+                      Echo Network Settlements ({state.echoColonies?.length ?? 0})
+                    </div>
+                    <span className="text-[10px] text-[#AEC0C1]">Simulated daily on Drift-7</span>
                   </div>
                   {state.echoColonies && state.echoColonies.length > 0 ? (
-                    <div className="space-y-1.5 max-h-32 overflow-y-auto">
-                      {state.echoColonies.map((ec) => (
-                        <div
-                          key={ec.id}
-                          className="rounded-xl bg-[#26363B] border border-[#71BD88]/35 px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-bold text-[#F1EDE2] truncate">{ec.name}</div>
-                            <div className="text-[11px] text-[#AEC0C1] capitalize">
-                              {ec.biome} · Day {ec.dayFounded}–{ec.dayArchived} · {ec.population} pop
+                    <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                      {state.echoColonies.map((ec) => {
+                        const statusMeta = getEchoStatusMeta(ec);
+                        const sp = ensureEchoStockpile(ec);
+                        const isAbandoned = ec.status === 'abandoned' || ec.population <= 0;
+                        const edicts = ec.edicts ?? [];
+                        const recentChronicle = [...(ec.chronicle ?? [])].slice(-3).reverse();
+                        return (
+                          <div
+                            key={ec.id}
+                            className="rounded-xl bg-[#202D32] border border-[#AEC0C1]/25 p-2.5 space-y-2 text-xs"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-bold text-[#F1EDE2] truncate">{ec.name}</div>
+                                <div className="text-[11px] text-[#AEC0C1] capitalize rf-nums">
+                                  {ec.biome} · Day {ec.dayFounded}–{ec.dayArchived} · {ec.population} pop
+                                  {!isAbandoned ? ` · GW ${ec.goodwill >= 0 ? `+${ec.goodwill}` : ec.goodwill}` : ''}
+                                </div>
+                              </div>
+                              <span
+                                className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded border shrink-0"
+                                style={{
+                                  color: statusMeta.color,
+                                  borderColor: `${statusMeta.color}66`,
+                                  backgroundColor: `${statusMeta.color}1F`,
+                                }}
+                              >
+                                {statusMeta.label}
+                              </span>
                             </div>
+
+                            {/* Leader & Policies */}
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                              <span className="text-[#AEC0C1]">
+                                Leader:{' '}
+                                <strong className="text-[#F1EDE2]">
+                                  {isAbandoned
+                                    ? 'Uninhabited Ghost Outpost'
+                                    : ec.leaderName ?? 'Settler Council'}
+                                </strong>
+                                {!isAbandoned && ec.leaderTrait ? (
+                                  <span className="text-[#E8AD55]"> ({ec.leaderTrait})</span>
+                                ) : null}
+                              </span>
+                              <div className="flex flex-wrap gap-1">
+                                {edicts.length > 0 ? (
+                                  edicts.map((ed) => (
+                                    <span
+                                      key={ed}
+                                      className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#11191C] border border-[#E8AD55]/35 text-[#E8AD55]"
+                                    >
+                                      {formatEdictLabel(ed)}
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#11191C] text-[#AEC0C1]">
+                                    Balanced Charter
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Real Stockpile */}
+                            <div className="grid grid-cols-3 gap-1 text-[10px] rf-nums">
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Wood <strong>{sp.wood}</strong>
+                              </div>
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Steel <strong>{sp.steel}</strong>
+                              </div>
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Meals <strong>{sp.meal}</strong>
+                              </div>
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Silver <strong>{sp.silver}</strong>
+                              </div>
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Meds <strong>{sp.medicine}</strong>
+                              </div>
+                              <div className="rounded bg-[#11191C]/80 px-1.5 py-1 text-[#F1EDE2]">
+                                Stone <strong>{sp.stone}</strong>
+                              </div>
+                            </div>
+                            {ec.salvaged && (
+                              <div className="text-[10px] font-bold text-[#F08076]">
+                                Storeroom salvaged clean — no supplies remain.
+                              </div>
+                            )}
+
+                            {/* Latest Chronicle */}
+                            {recentChronicle.length > 0 && (
+                              <div className="space-y-1 pt-1 border-t border-[#AEC0C1]/15">
+                                <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#65B5CE]">
+                                  Latest Chronicle
+                                </div>
+                                {recentChronicle.map((line, i) => (
+                                  <div
+                                    key={i}
+                                    className="text-[11px] text-[#AEC0C1] leading-snug bg-[#11191C]/65 rounded px-2 py-1"
+                                  >
+                                    {line}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
-                          <span className="text-[11px] font-bold text-[#71BD88] shrink-0">
-                            {ec.legacyBonus.split(' &')[0]}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <p className="text-[11px] text-[#AEC0C1]">
-                      No Echo Allies archived yet. Migrating turns your current settlement into a
-                      permanent supply-dropping ally on Drift-7!
+                      No Echo settlements archived yet. Migrating turns your remaining colonists and
+                      real storeroom into an autonomous settlement (or silent outpost if everyone
+                      departs) on Drift-7!
                     </p>
                   )}
                 </div>
@@ -1599,10 +1980,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       Echo Network Migration
                     </h3>
                     <p className="text-xs text-[#AEC0C1] mt-0.5 leading-relaxed">
-                      Archive <strong className="text-[#F1EDE2]">{state.colonyName}</strong> as an
-                      autonomous Echo Ally on the Sector Map (sending supply pods &amp; caravans),
-                      and dispatch up to <strong className="text-[#E8AD55]">3 veterans</strong> to
-                      establish a new frontier outpost!
+                      Archive <strong className="text-[#F1EDE2]">{state.colonyName}</strong> on the
+                      Drift-7 Sector Map with its real remaining residents and storeroom, and
+                      dispatch up to <strong className="text-[#E8AD55]">3 veterans</strong> to found
+                      a new frontier outpost!
                     </p>
                   </div>
 
@@ -1668,13 +2049,13 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-[#F1EDE2] flex items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-[#E8AD55]" />
-                        Carry Up to 3 Veterans ({echoVeteranIds.length}/3)
+                        Carry Up to 3 Veterans ({validEchoVeteranIds.length}/3)
                       </span>
                       <span className="text-[11px] text-[#AEC0C1]">Keep skills &amp; gear</span>
                     </div>
-                    <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
                       {livingColonists.map((pawn) => {
-                        const picked = echoVeteranIds.includes(pawn.id);
+                        const picked = validEchoVeteranIds.includes(pawn.id);
                         return (
                           <button
                             key={pawn.id}
@@ -1709,12 +2090,131 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   : 'bg-[#11191C] text-[#AEC0C1]'
                               }`}
                             >
-                              {picked ? 'Veteran' : 'Select'}
+                              {picked ? 'Leaving' : 'Staying'}
                             </span>
                           </button>
                         );
                       })}
                     </div>
+                  </div>
+
+                  {/* Truthful Echo Migration Preview: Who Leaves vs Who Stays, Skills & Leftover Stockpile */}
+                  <div className="rounded-xl bg-[#162125] border border-[#AEC0C1]/25 p-2.5 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#65B5CE]">
+                        Migration Impact Preview
+                      </span>
+                      <span className="text-[11px] font-bold rf-nums text-[#AEC0C1]">
+                        {leavingVeterans.length} leaving · {stayingColonists.length} staying
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                      <div className="rounded-lg bg-[#11191C]/80 border border-[#71BD88]/30 p-2 space-y-0.5">
+                        <div className="font-bold text-[#71BD88]">
+                          Departing Veterans ({leavingVeterans.length})
+                        </div>
+                        <div className="text-[#F1EDE2]">
+                          {leavingVeterans.length > 0
+                            ? leavingVeterans.map((p) => p.name).join(', ')
+                            : 'None selected (fresh crew)'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[#11191C]/80 border border-[#E8AD55]/30 p-2 space-y-0.5">
+                        <div className="font-bold text-[#E8AD55]">
+                          Staying at {state.colonyName} ({stayingColonists.length})
+                        </div>
+                        <div className="text-[#F1EDE2]">
+                          {stayingColonists.length > 0
+                            ? stayingColonists.map((p) => p.name).join(', ')
+                            : 'Nobody — Ghost Outpost'}
+                        </div>
+                        {predictedEchoLeader && (
+                          <div className="text-[10px] text-[#71BD88]">
+                            Projected Leader: <strong>{predictedEchoLeader.name}</strong>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Best Skills Leaving vs Staying */}
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                        Peak Skills (Leaving / Staying)
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 text-[10px] rf-nums">
+                        {MIGRATION_KEY_SKILLS.map((sk) => {
+                          const leaveMax =
+                            leavingVeterans.length > 0
+                              ? Math.max(...leavingVeterans.map((p) => p.skills[sk]))
+                              : 0;
+                          const stayMax =
+                            stayingColonists.length > 0
+                              ? Math.max(...stayingColonists.map((p) => p.skills[sk]))
+                              : 0;
+                          const stayZero = stayingColonists.length === 0 || stayMax === 0;
+                          return (
+                            <div
+                              key={sk}
+                              className="rounded bg-[#11191C]/75 px-1.5 py-1 flex items-center justify-between"
+                            >
+                              <span className="text-[#AEC0C1]">{SKILL_LABELS[sk]}</span>
+                              <span>
+                                <strong className="text-[#71BD88]">{leaveMax}</strong>
+                                <span className="text-[#AEC0C1]">/</span>
+                                <strong className={stayZero ? 'text-[#F08076]' : 'text-[#E8AD55]'}>
+                                  {stayMax}
+                                </strong>
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Real Leftover Stockpile */}
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                        Real Leftover Stockpile Archived at {state.colonyName}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[10px] rf-nums text-[#F1EDE2]">
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Wood <strong>{Math.max(0, Math.round(state.resources.wood ?? 0))}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Steel <strong>{Math.max(0, Math.round(state.resources.steel ?? 0))}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Stone <strong>{Math.max(0, Math.round(state.resources.stone ?? 0))}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Meals <strong>{Math.max(0, Math.round(state.resources.meal ?? 0))}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Meds <strong>{Math.max(0, Math.round(state.resources.medicine ?? 0))}</strong>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#11191C]">
+                          Silver <strong>{Math.max(0, Math.round(state.resources.silver ?? 0))}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Explicit Warning when migrating everyone */}
+                    {stayingColonists.length === 0 && (
+                      <div
+                        role="alert"
+                        className="rounded-lg bg-[#B9382F]/25 border border-[#E56358] p-2 flex items-start gap-2 text-[11px] text-[#F08076]"
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#E56358]" />
+                        <div>
+                          <strong className="text-[#F1EDE2]">Abandoned Outpost Warning:</strong>{' '}
+                          Migrating all living colonists leaves <strong>0 residents</strong> behind.{' '}
+                          <strong>{state.colonyName}</strong> will become an uninhabited{' '}
+                          <strong>Abandoned Outpost</strong> (no future supply pods — only leftover
+                          storeroom salvage).
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1734,7 +2234,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       <div className="flex items-start gap-2 text-xs text-[#F1EDE2]">
                         <ShieldAlert className="w-4 h-4 text-[#E8AD55] shrink-0 mt-0.5" />
                         <span>
-                          Archive <strong>{state.colonyName}</strong> as an Echo Ally and launch{' '}
+                          Archive <strong>{state.colonyName}</strong> as{' '}
+                          {stayingColonists.length === 0 ? (
+                            <strong className="text-[#F08076]">an Abandoned Ghost Outpost (0 pop)</strong>
+                          ) : (
+                            <>
+                              an autonomous Echo Settlement ({stayingColonists.length} staying under{' '}
+                              <strong>{predictedEchoLeader?.name ?? 'Settlers'}</strong>)
+                            </>
+                          )}{' '}
+                          and launch{' '}
                           <strong>{echoColonyName.trim() || `${state.colonyName} II`}</strong> in{' '}
                           <strong className="capitalize">{echoTargetBiome}</strong>?
                         </span>

@@ -31,6 +31,7 @@ import {
 } from '../game/engine';
 import type { BodyPartSlot, GameState, Pawn } from '../game/types';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import type { ProfileTab } from './CharacterProfileModal';
 import { BODY_PART_NAMES } from './HealthBodyMapSVG';
 
 export interface ColonistInspectorProps {
@@ -39,7 +40,7 @@ export interface ColonistInspectorProps {
   isLandscape?: boolean;
   onClose: () => void;
   onLocate: (x: number, y: number) => void;
-  onOpenFullProfile: (pawnId: string) => void;
+  onOpenFullProfile: (pawnId: string, tab?: ProfileTab) => void;
   onMutate: () => void;
 }
 
@@ -142,7 +143,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const isColony = pawn.faction === 'colony';
   const isRaiderPrisoner = pawn.faction === 'raider' && pawn.downed && !pawn.dead;
   const isVisitorOrTrader = (pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead;
-  const isPaused = state.speed === 0;
+  const isHardPaused = state.speed === 0 && state.pauseReason !== 'modal';
 
   const hasHostiles = useMemo(
     () =>
@@ -178,16 +179,19 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
       : 0;
   const medkitDisabled =
-    isPaused ||
+    !needsMedical ||
+    isHardPaused ||
     state.resources.medicine < 1 ||
     (medkitCooldownLeft > 0 && pawn.bleeding <= 0);
-  const medkitTooltip = isPaused
-    ? 'Simulation is paused — unpause to apply Field Medkit'
-    : state.resources.medicine < 1
-      ? 'No Medicine available in stockpile'
-      : medkitCooldownLeft > 0 && pawn.bleeding <= 0
-        ? `Stabilized — next medkit ready in ${medkitCooldownLeft}s`
-        : 'Use 1 Medicine to stop bleeding & restore +18 HP';
+  const medkitTooltip = !needsMedical
+    ? `${pawn.name} has no active injuries or illness`
+    : isHardPaused
+      ? 'Simulation is paused — unpause to apply Field Medkit'
+      : state.resources.medicine < 1
+        ? 'No Medicine available in stockpile'
+        : medkitCooldownLeft > 0 && pawn.bleeding <= 0
+          ? `Stabilized — next medkit ready in ${medkitCooldownLeft}s`
+          : 'Use 1 Medicine to stop bleeding & restore +18 HP';
 
   const recruitCost = getPrisonerRecruitCost(state);
   const canAffordRecruit = state.resources.silver >= recruitCost;
@@ -232,6 +236,19 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   };
 
   const handleMedkit = () => {
+    if (medkitDisabled) return;
+    if (state.speed === 0 && state.pauseReason === 'modal') {
+      const prevSpeed = state.speed;
+      state.speed = state.lastActiveSpeed ?? 1;
+      try {
+        if (useFieldMedkit(state, pawn.id)) {
+          onMutate();
+        }
+      } finally {
+        state.speed = prevSpeed;
+      }
+      return;
+    }
     if (useFieldMedkit(state, pawn.id)) {
       onMutate();
     }
@@ -458,7 +475,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           {isColony && !pawn.dead && (
             <button
               type="button"
-              onClick={() => onOpenFullProfile(pawn.id)}
+              onClick={() => onOpenFullProfile(pawn.id, 'gear')}
               className="text-[11px] font-semibold text-[#E8AD55] hover:underline shrink-0 py-0.5"
               title="Equip owned armory stock or craft weapons in Full Profile → Gear"
             >
@@ -530,12 +547,12 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                   <HeartPulse className="w-3.5 h-3.5 text-[#71BD88]" />
                   <span>Medkit (1 Med)</span>
                 </span>
-                {isPaused && (
+                {isHardPaused && (
                   <span className="text-[11px] font-medium text-[#F1A543]">
                     Unpause to use
                   </span>
                 )}
-                {!isPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
+                {!isHardPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
                   <span className="text-[11px] font-medium text-[#AEC0C1] rf-nums">
                     Ready in {medkitCooldownLeft}s
                   </span>

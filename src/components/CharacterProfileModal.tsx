@@ -5,8 +5,10 @@ import {
   Award,
   BookOpen,
   Brain,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Cpu,
   Crosshair,
@@ -85,16 +87,7 @@ import {
 } from './HealthBodyMapSVG';
 import { ResourceCostPills } from './ResourceIcon';
 
-export interface CharacterProfileModalProps {
-  state: GameState;
-  pawnId: string;
-  onSelectPawn: (pawnId: string) => void;
-  onLocate: (x: number, y: number) => void;
-  onClose: () => void;
-  onMutate: () => void;
-}
-
-type ProfileTab =
+export type ProfileTab =
   | 'overview'
   | 'health'
   | 'skills'
@@ -102,6 +95,16 @@ type ProfileTab =
   | 'social'
   | 'mind'
   | 'story';
+
+export interface CharacterProfileModalProps {
+  state: GameState;
+  pawnId: string;
+  initialTab?: ProfileTab;
+  onSelectPawn: (pawnId: string) => void;
+  onLocate: (x: number, y: number) => void;
+  onClose: () => void;
+  onMutate: () => void;
+}
 
 const ALL_SKILLS: Array<{
   key: SkillKey;
@@ -314,6 +317,12 @@ function formatMemoryKind(kind: PawnMemory['kind']): string {
       return 'Loss';
     case 'owed_life':
       return 'Life Debt';
+    case 'broken_promise':
+      return 'Broken Promise';
+    case 'kept_promise':
+      return 'Promise Kept';
+    default:
+      return 'Memory';
   }
 }
 
@@ -388,16 +397,161 @@ function resolveMemorialPawn(state: GameState, memorial: ColonyMemorial): Pawn {
   };
 }
 
+function buildHumanMindSummary(
+  state: GameState,
+  pawn: Pawn,
+  impairment: ReturnType<typeof getPawnImpairment>
+): { headline: string; narrative: string } {
+  const name = pawn.name;
+  const foodPct = Math.round(pawn.food);
+  const restPct = Math.round(pawn.rest);
+  const moodPct = Math.round(pawn.mood);
+  const joyPct = Math.round(pawn.joy ?? 75);
+
+  if (pawn.dead) {
+    return {
+      headline: 'In Memory',
+      narrative: `${name} has fallen, leaving behind their story in ${state.colonyName}.`,
+    };
+  }
+
+  let firstSentence: string;
+  let headline: string;
+
+  if (pawn.awayOnExpeditionId) {
+    headline = 'Away on Expedition';
+    firstSentence = `${name} is out on a frontier expedition across Drift-7 right now, away from base duties.`;
+  } else if (pawn.downed) {
+    headline = 'Needs Urgent Rescue';
+    firstSentence = `${name} is incapacitated and unable to move on their own — a teammate needs to carry them to a bed and tend their wounds.`;
+  } else if (pawn.mentalBreakUntil > state.gameTime) {
+    const breakName = (pawn.mentalBreakType ?? 'stress').replace(/_/g, ' ');
+    headline = 'Overwhelmed by Stress';
+    firstSentence = `${name} is overwhelmed and currently experiencing a ${breakName} mental break, ignoring normal colony work until their nerves settle.`;
+  } else if (pawn.drafted) {
+    headline = 'Under Combat Orders';
+    firstSentence = `${name} is holding position under direct combat orders${pawn.inCover ? ' behind ballistic cover' : ''}, watching for threats instead of routine chores.`;
+  } else if (pawn.job.type === 'eat') {
+    headline = 'Stopping for a Meal';
+    firstSentence = `${name} stepped away to eat because their hunger dropped to ${foodPct}% Food.`;
+  } else if (pawn.job.type === 'sleep') {
+    headline = 'Recovering Energy';
+    firstSentence = `${name} is getting some sleep (${restPct}% Rest) to recover strength for the next shift.`;
+  } else if (pawn.job.type === 'socialize') {
+    headline = 'Taking a Breather';
+    firstSentence = `${name} is taking a short break to unwind and connect with the crew (Mood ${moodPct}%, Joy ${joyPct}%).`;
+  } else if (pawn.job.type === 'tend' || pawn.job.type === 'rescue') {
+    headline = 'Helping a Teammate';
+    firstSentence = `${name} dropped routine tasks to help an injured teammate — currently ${pawn.job.label.toLowerCase()}.`;
+  } else if (pawn.job.type === 'idle') {
+    headline = 'Between Tasks';
+    firstSentence = `${name} is currently taking a quiet moment because no queued task matches their enabled work priorities nearby.`;
+  } else {
+    headline = pawn.job.label;
+    firstSentence = `${name} is focused on ${pawn.job.label.toLowerCase()} because it is the most helpful available job matching their work priorities right now.`;
+  }
+
+  // Second sentence: personal human context (injuries, urgent needs, promise/grief/memory, or top thought)
+  const isActivelyWorking =
+    !pawn.awayOnExpeditionId &&
+    !pawn.downed &&
+    pawn.job.type !== 'sleep' &&
+    pawn.job.type !== 'eat' &&
+    pawn.job.type !== 'socialize' &&
+    pawn.job.type !== 'idle';
+
+  const injuredLimbs = impairment.woundedParts
+    .slice(0, 2)
+    .map((slot) => BODY_PART_NAMES[slot]?.full.toLowerCase() ?? slot.replace('_', ' '));
+
+  let secondSentence: string;
+  if (injuredLimbs.length > 0 || pawn.bleeding > 0.05 || pawn.illness) {
+    const limbList =
+      injuredLimbs.length > 0
+        ? `an injured ${injuredLimbs.join(' and ')}`
+        : pawn.illness
+          ? `${pawn.illness.name.toLowerCase()}`
+          : 'active wounds';
+    const bleedNote = pawn.bleeding > 0.05 ? ' with active bleeding' : '';
+    if (isActivelyWorking) {
+      secondSentence = `Even so, they are pushing through ${limbList}${bleedNote}, which slows their pace — a Field Medkit or rest in bed will help them recover.`;
+    } else {
+      secondSentence = `Their body is still dealing with ${limbList}${bleedNote}, so keeping them tended and fed will speed up recovery.`;
+    }
+  } else if (foodPct < 28 || restPct < 25) {
+    secondSentence =
+      foodPct < 28
+        ? `They are getting quite hungry (${foodPct}% Food), so they will likely pause for a meal soon.`
+        : `Fatigue is catching up (${restPct}% Rest), so they will need a bed before long.`;
+  } else {
+    const activePromise = (state.activePromises ?? []).find(
+      (pr) => pr.status === 'active' && pr.pawnId === pawn.id
+    );
+    const recentGrief = (pawn.memories ?? []).find(
+      (m) =>
+        (m.kind === 'grief' ||
+          m.kind === 'witnessed_death' ||
+          m.kind === 'betrayal' ||
+          m.kind === 'broken_promise') &&
+        state.day - m.day <= 4
+    );
+    const recentWarmMem = (pawn.memories ?? []).find(
+      (m) =>
+        (m.kind === 'saved_life' ||
+          m.kind === 'wedding' ||
+          m.kind === 'romance' ||
+          m.kind === 'feast' ||
+          m.kind === 'masterwork' ||
+          m.kind === 'kept_promise') &&
+        state.day - m.day <= 3
+    );
+    const owedPawn = pawn.owedLifeTo
+      ? state.pawns.find((p) => p.id === pawn.owedLifeTo) ?? null
+      : null;
+    const topThought = [...pawn.thoughts].sort(
+      (a, b) => Math.abs(b.moodDelta) - Math.abs(a.moodDelta)
+    )[0];
+
+    if (activePromise) {
+      secondSentence = `What is foremost on their mind is your promise: "${activePromise.label}" (expected by Day ${activePromise.deadlineDay}).`;
+    } else if (recentGrief) {
+      secondSentence = `They are still carrying heavy grief from Day ${recentGrief.day} (${recentGrief.summary}).`;
+    } else if (owedPawn) {
+      secondSentence = `They still hold deep gratitude toward ${owedPawn.name} for saving their life.`;
+    } else if (recentWarmMem) {
+      secondSentence = `Their spirits are lifted by a recent memory from Day ${recentWarmMem.day}: ${recentWarmMem.summary}.`;
+    } else if (topThought) {
+      secondSentence =
+        topThought.moodDelta < 0
+          ? `What is weighing on them most right now is "${topThought.label}" (${topThought.moodDelta} mood).`
+          : `They are in good spirits thanks to "${topThought.label}" (+${topThought.moodDelta} mood).`;
+    } else {
+      secondSentence = `Their everyday needs are steady (Food ${foodPct}%, Rest ${restPct}%, Mood ${moodPct}%), letting them focus calmly on colony life.`;
+    }
+  }
+
+  return {
+    headline,
+    narrative: `${firstSentence} ${secondSentence}`,
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
+  initialTab,
   onSelectPawn,
   onLocate,
   onClose,
   onMutate,
 }) => {
-  const [activeTab, setActiveTab] = useState<ProfileTab>('overview');
+  const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab ?? 'overview');
   const [socialView, setSocialView] = useState<'list' | 'graph'>('list');
+  const [showScoreBreakdown, setShowScoreBreakdown] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(initialTab ?? 'overview');
+  }, [initialTab]);
 
   const livingColonists = useMemo(
     () => state.pawns.filter((p) => p.faction === 'colony' && !p.dead),
@@ -450,7 +604,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
   const isColony = pawn.faction === 'colony';
   const isAliveColony = isColony && !pawn.dead;
-  const isPaused = state.speed === 0;
+  const isHardPaused = state.speed === 0 && state.pauseReason !== 'modal';
   const isMayor = Boolean(pawn.isMayor || state.mayorId === pawn.id);
 
   const hasHostiles = state.pawns.some(
@@ -501,18 +655,39 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     (pawn.downed || pawn.bleeding > 0 || pawn.hp < pawn.maxHp || Boolean(pawn.illness));
   const medkitDisabled =
     !needsMedical ||
-    isPaused ||
+    isHardPaused ||
     state.resources.medicine < 1 ||
     (medkitCooldownLeft > 0 && pawn.bleeding <= 0);
-  const medkitReason = isPaused
-    ? 'Simulation paused — unpause to apply Field Medkit.'
-    : state.resources.medicine < 1
-      ? 'No Medicine in colony stockpile.'
-      : medkitCooldownLeft > 0 && pawn.bleeding <= 0
-        ? `Recently stabilized — ready again in ${medkitCooldownLeft}s.`
-        : !needsMedical
-          ? `${pawn.name} has no active injuries or illness.`
-          : 'Stops bleeding, tends open wounds & restores +18 HP (1 Medicine).';
+  const medkitReason = !isAliveColony
+    ? 'Cannot apply Field Medkit to this unit.'
+    : !needsMedical
+      ? `${pawn.name} has no active injuries or illness.`
+      : isHardPaused
+        ? 'Simulation is manually paused — unpause to apply Field Medkit.'
+        : state.resources.medicine < 1
+          ? 'No Medicine in colony stockpile.'
+          : medkitCooldownLeft > 0 && pawn.bleeding <= 0
+            ? `Recently stabilized — ready again in ${medkitCooldownLeft}s.`
+            : 'Stops bleeding, tends open wounds & restores +18 HP (1 Medicine).';
+
+  const handleApplyMedkit = () => {
+    if (medkitDisabled) return;
+    if (state.speed === 0 && state.pauseReason === 'modal') {
+      const prevSpeed = state.speed;
+      state.speed = state.lastActiveSpeed ?? 1;
+      try {
+        if (useFieldMedkit(state, pawn.id)) {
+          onMutate();
+        }
+      } finally {
+        state.speed = prevSpeed;
+      }
+      return;
+    }
+    if (useFieldMedkit(state, pawn.id)) {
+      onMutate();
+    }
+  };
 
   const bionicTechUnlocked = Boolean(
     state.research.unlocked.medicine_craft || state.research.unlocked.armory
@@ -1001,16 +1176,19 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   {needsMedical && (
                     <button
                       type="button"
-                      onClick={() => {
-                        if (useFieldMedkit(state, pawn.id)) onMutate();
-                      }}
+                      onClick={handleApplyMedkit}
                       disabled={medkitDisabled}
                       title={medkitReason}
                       className="min-h-[44px] px-3 rounded-xl bg-[#71BD88]/15 border border-[#71BD88]/50 text-[#F1EDE2] hover:bg-[#71BD88]/25 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold flex flex-col items-center justify-center leading-tight transition"
                     >
                       <span>Field Medkit (1 Med)</span>
-                      {isPaused && (
+                      {isHardPaused && (
                         <span className="text-[11px] font-medium text-[#F1A543]">Unpause first</span>
+                      )}
+                      {!isHardPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
+                        <span className="text-[11px] font-medium text-[#AEC0C1] rf-nums">
+                          Ready in {medkitCooldownLeft}s
+                        </span>
                       )}
                     </button>
                   )}
@@ -1264,9 +1442,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => {
-                        if (useFieldMedkit(state, pawn.id)) onMutate();
-                      }}
+                      onClick={handleApplyMedkit}
                       disabled={medkitDisabled}
                       title={medkitReason}
                       className="flex-1 min-w-[180px] min-h-[44px] px-4 rounded-xl rim-btn-brass disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5 transition"
@@ -2198,208 +2374,247 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           )}
 
           {/* ======================== TAB 6: MIND & WHY? ======================== */}
-          {activeTab === 'mind' && (
-            <>
-              {/* Mood Meter */}
-              <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
-                    Morale &amp; Mental State
-                  </h3>
-                  <span className="rf-nums text-xs text-[#AEC0C1]">
-                    Target: <strong className="text-[#F1EDE2]">{Math.round(pawn.targetMood)}%</strong>
-                  </span>
-                </div>
-
-                <div className="flex items-end justify-between mb-1.5">
-                  <span className="rim-display text-2xl font-bold rf-nums text-[#F1EDE2]">
-                    {Math.round(pawn.mood)}%
-                  </span>
-                  <span className="text-xs text-[#AEC0C1]">
-                    Break risk below <span className="text-[#F08076] rf-nums font-bold">22%</span>
-                  </span>
-                </div>
-
-                <div className="relative w-full h-3 bg-[#26363B] rounded-full overflow-hidden">
-                  <div
-                    className="h-full rounded-full transition-all duration-200"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, pawn.mood))}%`,
-                      backgroundColor:
-                        pawn.mood >= 60 ? '#71BD88' : pawn.mood >= 32 ? '#F1A543' : '#E56358',
-                    }}
-                  />
-                  {/* Break threshold tick at 22% */}
-                  <div
-                    className="absolute top-0 bottom-0 w-0.5 bg-[#F08076]"
-                    style={{ left: '22%' }}
-                    title="Mental Break threshold (22%)"
-                  />
-                </div>
-
-                {pawn.mentalBreakUntil > state.gameTime && (
-                  <div className="mt-2.5 px-3 py-2 rounded-xl bg-[#B9382F]/25 border border-[#E56358]/60 text-[#F08076] text-xs font-semibold flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      Active Mental Break: {(pawn.mentalBreakType ?? 'stress').replace(/_/g, ' ')}
-                    </span>
-                    <span className="rf-nums shrink-0">
-                      {formatDurationSec(pawn.mentalBreakUntil - state.gameTime)} left
+          {activeTab === 'mind' && (() => {
+            const humanSummary = buildHumanMindSummary(state, pawn, impairment);
+            return (
+              <>
+                {/* 1. Human-First Plain-English Explanation */}
+                <div className="rounded-2xl bg-[#1C282D] border border-[#E8AD55]/55 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                      <HelpCircle className="w-4 h-4 shrink-0" />
+                      Why {pawn.name} Is Doing This
+                    </h3>
+                    <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[11px] text-[#65B5CE] font-semibold">
+                      {humanSummary.headline}
                     </span>
                   </div>
-                )}
 
-                {/* Active Thoughts List */}
-                <div className="mt-3.5">
-                  <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-2">
-                    Active Thoughts ({sortedThoughts.length})
-                  </div>
-                  {sortedThoughts.length === 0 ? (
-                    <p className="text-xs text-[#AEC0C1]">
-                      Calm mind — no active mood modifiers right now.
-                    </p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {sortedThoughts.map((t) => {
-                        const rem = Math.max(0, t.expiresAt - state.gameTime);
-                        const positive = t.moodDelta >= 0;
-                        return (
-                          <div
-                            key={t.id}
-                            className="rounded-xl bg-[#11191C]/80 border border-white/10 px-3 py-2 flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-[#F1EDE2] truncate">
-                                {t.label}
-                              </div>
-                              <div className="text-[11px] text-[#AEC0C1] rf-nums">
-                                {formatDurationSec(rem)} remaining
-                              </div>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-xs font-bold rf-nums shrink-0 ${
-                                positive
-                                  ? 'bg-[#71BD88]/18 text-[#71BD88]'
-                                  : 'bg-[#B9382F]/25 text-[#F08076]'
-                              }`}
-                            >
-                              {positive ? `+${t.moodDelta}` : t.moodDelta}
-                            </span>
+                  <p className="text-sm text-[#F1EDE2] leading-relaxed">
+                    {humanSummary.narrative}
+                  </p>
+                </div>
+
+                {/* 2. Collapsible Secondary Utility AI Score Breakdown */}
+                <div className="rounded-2xl bg-[#1C282D] border border-[#65B5CE]/35 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowScoreBreakdown((prev) => !prev)}
+                    aria-expanded={showScoreBreakdown}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#26363B]/60 transition"
+                  >
+                    <div className="min-w-0">
+                      <div className="rim-display text-xs font-bold uppercase tracking-wider text-[#65B5CE]">
+                        Decision Score Breakdown
+                      </div>
+                      <div className="text-[11px] text-[#AEC0C1]">
+                        {showScoreBreakdown
+                          ? 'Hide Utility AI candidate scores & diagnostics'
+                          : 'View Utility AI candidate scores, trace & diagnostics'}
+                      </div>
+                    </div>
+                    <span className="min-w-[32px] min-h-[32px] rounded-lg bg-[#11191C]/80 border border-white/10 flex items-center justify-center text-[#65B5CE] shrink-0">
+                      {showScoreBreakdown ? (
+                        <ChevronUp className="w-4 h-4" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" />
+                      )}
+                    </span>
+                  </button>
+
+                  {showScoreBreakdown && (
+                    <div className="px-3.5 pb-3.5 pt-2 border-t border-white/10 space-y-3">
+                      {/* Live lastWorkReason */}
+                      <div className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 text-xs text-[#F1EDE2] leading-relaxed">
+                        <div className="text-[11px] uppercase tracking-wider text-[#E8AD55] font-bold mb-1">
+                          Latest Decision Trace
+                        </div>
+                        {pawn.lastWorkReason ||
+                          `${pawn.name} is currently performing "${pawn.job.label}". Decision trace updates on the next AI evaluation tick.`}
+                      </div>
+
+                      {/* Top-3 Live Utility Scores */}
+                      <div>
+                        <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-2">
+                          Top-3 Evaluated Tasks (Utility Scores)
+                        </div>
+                        {pawn.lastDecisionTrace && pawn.lastDecisionTrace.length > 0 ? (
+                          <div className="space-y-2">
+                            {(() => {
+                              const maxScore = Math.max(
+                                100,
+                                ...pawn.lastDecisionTrace.map((e) => Math.max(1, e.score))
+                              );
+                              return pawn.lastDecisionTrace.slice(0, 3).map((entry, idx) => {
+                                const barPct = Math.max(
+                                  6,
+                                  Math.min(100, (Math.max(0, entry.score) / maxScore) * 100)
+                                );
+                                return (
+                                  <div
+                                    key={`${entry.jobType}_${idx}`}
+                                    className={`rounded-xl p-2.5 border ${
+                                      entry.chosen
+                                        ? 'bg-[#26363B] border-[#E8AD55]/60'
+                                        : 'bg-[#11191C]/75 border-white/10'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2 mb-1">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-xs font-bold text-[#F1EDE2] truncate">
+                                          {entry.label}
+                                        </span>
+                                        {entry.chosen && (
+                                          <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/25 text-[#E8AD55] text-[11px] font-bold uppercase">
+                                            Chosen
+                                          </span>
+                                        )}
+                                      </div>
+                                      <span className="rf-nums text-xs font-bold text-[#E8AD55] shrink-0">
+                                        Score {entry.score}
+                                      </span>
+                                    </div>
+                                    <div className="w-full h-1.5 bg-[#11191C] rounded-full overflow-hidden mb-1.5">
+                                      <div
+                                        className="h-full rounded-full"
+                                        style={{
+                                          width: `${barPct}%`,
+                                          backgroundColor: entry.chosen ? '#E8AD55' : '#65B5CE',
+                                        }}
+                                      />
+                                    </div>
+                                    <div className="text-[11px] text-[#AEC0C1] leading-snug">
+                                      {entry.reason}
+                                    </div>
+                                  </div>
+                                );
+                              });
+                            })()}
                           </div>
-                        );
-                      })}
+                        ) : (
+                          <p className="text-xs text-[#AEC0C1]">
+                            No utility decision trace recorded yet — unpause simulation for a moment
+                            to capture live scoring.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Live Diagnostics from explainWhyNotWorking */}
+                      <div>
+                        <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-1.5">
+                          Live AI Diagnostics
+                        </div>
+                        <ul className="space-y-1.5">
+                          {whyDiagnostics.map((reason, idx) => (
+                            <li
+                              key={idx}
+                              className="rounded-xl bg-[#11191C]/80 border border-white/5 px-3 py-2 text-xs text-[#F1EDE2] flex items-start gap-2"
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#65B5CE] mt-1.5 shrink-0" />
+                              <span>{reason}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     </div>
                   )}
                 </div>
-              </div>
 
-              {/* Signature Explainable AI ("WHY?") Panel */}
-              <div className="rounded-2xl bg-[#1C282D] border border-[#65B5CE]/45 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#65B5CE] flex items-center gap-1.5">
-                    <HelpCircle className="w-4 h-4" />
-                    Explainable AI &mdash; WHY?
-                  </h3>
-                  <span className="text-[11px] text-[#AEC0C1] font-medium">
-                    Current: <strong className="text-[#F1EDE2]">{pawn.job.label}</strong>
-                  </span>
-                </div>
-
-                {/* Live lastWorkReason */}
-                <div className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 text-xs text-[#F1EDE2] leading-relaxed">
-                  <div className="text-[11px] uppercase tracking-wider text-[#E8AD55] font-bold mb-1">
-                    Latest Decision Reasoning
+                {/* 3. Mood Meter & Active Thoughts */}
+                <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
+                      Morale &amp; Mental State
+                    </h3>
+                    <span className="rf-nums text-xs text-[#AEC0C1]">
+                      Target: <strong className="text-[#F1EDE2]">{Math.round(pawn.targetMood)}%</strong>
+                    </span>
                   </div>
-                  {pawn.lastWorkReason ||
-                    `${pawn.name} is currently performing "${pawn.job.label}". Decision trace updates on the next AI evaluation tick.`}
-                </div>
 
-                {/* Top-3 Live Utility Scores */}
-                <div>
-                  <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-2">
-                    Top-3 Evaluated Tasks (Utility Scores)
+                  <div className="flex items-end justify-between mb-1.5">
+                    <span className="rim-display text-2xl font-bold rf-nums text-[#F1EDE2]">
+                      {Math.round(pawn.mood)}%
+                    </span>
+                    <span className="text-xs text-[#AEC0C1]">
+                      Break risk below <span className="text-[#F08076] rf-nums font-bold">22%</span>
+                    </span>
                   </div>
-                  {pawn.lastDecisionTrace && pawn.lastDecisionTrace.length > 0 ? (
-                    <div className="space-y-2">
-                      {(() => {
-                        const maxScore = Math.max(
-                          100,
-                          ...pawn.lastDecisionTrace.map((e) => Math.max(1, e.score))
-                        );
-                        return pawn.lastDecisionTrace.slice(0, 3).map((entry, idx) => {
-                          const barPct = Math.max(
-                            6,
-                            Math.min(100, (Math.max(0, entry.score) / maxScore) * 100)
-                          );
+
+                  <div className="relative w-full h-3 bg-[#26363B] rounded-full overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, pawn.mood))}%`,
+                        backgroundColor:
+                          pawn.mood >= 60 ? '#71BD88' : pawn.mood >= 32 ? '#F1A543' : '#E56358',
+                      }}
+                    />
+                    {/* Break threshold tick at 22% */}
+                    <div
+                      className="absolute top-0 bottom-0 w-0.5 bg-[#F08076]"
+                      style={{ left: '22%' }}
+                      title="Mental Break threshold (22%)"
+                    />
+                  </div>
+
+                  {pawn.mentalBreakUntil > state.gameTime && (
+                    <div className="mt-2.5 px-3 py-2 rounded-xl bg-[#B9382F]/25 border border-[#E56358]/60 text-[#F08076] text-xs font-semibold flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        Active Mental Break: {(pawn.mentalBreakType ?? 'stress').replace(/_/g, ' ')}
+                      </span>
+                      <span className="rf-nums shrink-0">
+                        {formatDurationSec(pawn.mentalBreakUntil - state.gameTime)} left
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Active Thoughts List */}
+                  <div className="mt-3.5">
+                    <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-2">
+                      Active Thoughts ({sortedThoughts.length})
+                    </div>
+                    {sortedThoughts.length === 0 ? (
+                      <p className="text-xs text-[#AEC0C1]">
+                        Calm mind — no active mood modifiers right now.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {sortedThoughts.map((t) => {
+                          const rem = Math.max(0, t.expiresAt - state.gameTime);
+                          const positive = t.moodDelta >= 0;
                           return (
                             <div
-                              key={`${entry.jobType}_${idx}`}
-                              className={`rounded-xl p-2.5 border ${
-                                entry.chosen
-                                  ? 'bg-[#26363B] border-[#E8AD55]/60'
-                                  : 'bg-[#11191C]/75 border-white/10'
-                              }`}
+                              key={t.id}
+                              className="rounded-xl bg-[#11191C]/80 border border-white/10 px-3 py-2 flex items-center justify-between gap-2"
                             >
-                              <div className="flex items-center justify-between gap-2 mb-1">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="text-xs font-bold text-[#F1EDE2] truncate">
-                                    {entry.label}
-                                  </span>
-                                  {entry.chosen && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/25 text-[#E8AD55] text-[11px] font-bold uppercase">
-                                      Chosen
-                                    </span>
-                                  )}
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium text-[#F1EDE2] truncate">
+                                  {t.label}
                                 </div>
-                                <span className="rf-nums text-xs font-bold text-[#E8AD55] shrink-0">
-                                  Score {entry.score}
-                                </span>
+                                <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                                  {formatDurationSec(rem)} remaining
+                                </div>
                               </div>
-                              <div className="w-full h-1.5 bg-[#11191C] rounded-full overflow-hidden mb-1.5">
-                                <div
-                                  className="h-full rounded-full"
-                                  style={{
-                                    width: `${barPct}%`,
-                                    backgroundColor: entry.chosen ? '#E8AD55' : '#65B5CE',
-                                  }}
-                                />
-                              </div>
-                              <div className="text-[11px] text-[#AEC0C1] leading-snug">
-                                {entry.reason}
-                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-xs font-bold rf-nums shrink-0 ${
+                                  positive
+                                    ? 'bg-[#71BD88]/18 text-[#71BD88]'
+                                    : 'bg-[#B9382F]/25 text-[#F08076]'
+                                }`}
+                              >
+                                {positive ? `+${t.moodDelta}` : t.moodDelta}
+                              </span>
                             </div>
                           );
-                        });
-                      })()}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#AEC0C1]">
-                      No utility decision trace recorded yet — unpause simulation for a moment to
-                      capture live scoring.
-                    </p>
-                  )}
-                </div>
-
-                {/* Live Diagnostics from explainWhyNotWorking */}
-                <div>
-                  <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold mb-1.5">
-                    Live AI Diagnostics
+                        })}
+                      </div>
+                    )}
                   </div>
-                  <ul className="space-y-1.5">
-                    {whyDiagnostics.map((reason, idx) => (
-                      <li
-                        key={idx}
-                        className="rounded-xl bg-[#11191C]/80 border border-white/5 px-3 py-2 text-xs text-[#F1EDE2] flex items-start gap-2"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#65B5CE] mt-1.5 shrink-0" />
-                        <span>{reason}</span>
-                      </li>
-                    ))}
-                  </ul>
                 </div>
-              </div>
-            </>
-          )}
+              </>
+            );
+          })()}
 
           {/* ======================== TAB 7: LIFE STORY ======================== */}
           {activeTab === 'story' && (

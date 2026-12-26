@@ -231,7 +231,9 @@ export interface PawnMemory {
     | 'feast'
     | 'recruited'
     | 'witnessed_death'
-    | 'owed_life';
+    | 'owed_life'
+    | 'broken_promise'
+    | 'kept_promise';
   day: number;
   otherId?: string;
   otherName?: string;
@@ -327,6 +329,11 @@ export interface Pawn {
   pinned?: boolean;
   owedLifeTo?: string;
   medicalRecoveryUntil?: number;
+  stuckTimer?: number;
+  breachTarget?: { x: number; y: number } | null;
+  lastTileX?: number;
+  lastTileY?: number;
+  promiseBrokenAtDay?: number;
 
   // Appearance
   skinColor: string;
@@ -541,6 +548,10 @@ export interface WorldNode {
   clueText: string;
   discovered: boolean;
   resolved: boolean;
+  resolvedDay?: number;
+  resolvedOutcome?: string;
+  unlockedNext?: boolean;
+  visits?: number;
   rewardSummary: string;
   nextNodeId?: string;
 }
@@ -579,6 +590,15 @@ export interface RaidNegotiation {
   tacticHint: string;
 }
 
+export interface EchoColonyStockpile {
+  wood: number;
+  steel: number;
+  stone: number;
+  meal: number;
+  medicine: number;
+  silver: number;
+}
+
 export interface EchoColonyRecord {
   id: string;
   name: string;
@@ -589,6 +609,16 @@ export interface EchoColonyRecord {
   wealth: number;
   goodwill: number;
   legacyBonus: string;
+  status?: 'thriving' | 'struggling' | 'abandoned';
+  leaderName?: string | null;
+  leaderTrait?: string;
+  remainingRoster?: Array<{ name: string; trait: string; role: string }>;
+  stockpile?: EchoColonyStockpile;
+  edicts?: EdictId[];
+  lastSimulatedDay?: number;
+  lastAidDay?: number;
+  salvaged?: boolean;
+  chronicle?: string[];
 }
 
 export interface TimelapseFrame {
@@ -646,11 +676,24 @@ export interface OwedLifeArcState {
   rescuerName: string;
   savedId: string;
   savedName: string;
-  stage: 'bonded' | 'quest_offered' | 'promised' | 'delayed' | 'resolved';
+  stage: 'bonded' | 'quest_offered' | 'promised' | 'delayed' | 'broken' | 'resolved';
   triggeredDay: number;
   expiresDay?: number;
+  promiseDeadlineDay?: number;
+  consequenceApplied?: boolean;
   nodeId?: string;
   outcome?: string;
+}
+
+export interface ColonyPromise {
+  id: string;
+  pawnId: string;
+  pawnName: string;
+  kind: 'owed_life' | 'shelter' | 'food' | 'defense';
+  label: string;
+  createdDay: number;
+  deadlineDay: number;
+  status: 'active' | 'kept' | 'broken';
 }
 
 export interface DirectorState {
@@ -666,6 +709,10 @@ export interface DirectorState {
     lastFailedAtTrap: boolean;
     lastFailedAtTurret: boolean;
     raidsCount: number;
+    lastBlockedEdge?: 'N' | 'S' | 'E' | 'W';
+    lastEntryEdge?: 'N' | 'S' | 'E' | 'W';
+    wallBreachesNeeded?: number;
+    adaptedTacticNote?: string;
   };
 }
 
@@ -703,6 +750,7 @@ export interface GameState {
   pendingSuggestion?: ColonistSuggestion | null;
   pendingRaidNegotiation?: RaidNegotiation | null;
   owedLifeArc?: OwedLifeArcState | null;
+  activePromises?: ColonyPromise[];
   screenShake: number;
   resources: Record<ResourceType, number>;
   weaponStash?: Partial<Record<WeaponType, number>>;

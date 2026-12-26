@@ -615,7 +615,10 @@ export function maybeAdvanceOwedLifeArc(
   pushAlertFn?: PushAlertCallback
 ): boolean {
   const arc = state.owedLifeArc;
-  if (!arc || arc.stage === 'resolved') return false;
+  if (!arc || arc.stage === 'resolved' || arc.stage === 'broken') {
+    tickPromisesAndConsequences(state, pushAlertFn);
+    return false;
+  }
 
   const rescuer = state.pawns.find(
     (p) => p.id === arc.rescuerId && p.faction === 'colony' && !p.dead
@@ -689,41 +692,43 @@ export function maybeAdvanceOwedLifeArc(
     return true;
   }
 
-  // Handle deadline expiry for promised / delayed quests if no expedition is already underway
+  // Promised arcs are evaluated via tickPromisesAndConsequences (triggers 'broken' stage & full fallout)
+  if (arc.stage === 'promised') {
+    const beforeStage = arc.stage;
+    tickPromisesAndConsequences(state, pushAlertFn);
+    return arc.stage !== beforeStage;
+  }
+
+  // Handle deadline expiry for delayed / unanswered offers if no expedition is already underway
   const expInFlight = Boolean(
     state.activeExpeditions?.some((e) => e.nodeId === 'owed_life_kin')
   );
   if (
     !expInFlight &&
-    (arc.stage === 'promised' || arc.stage === 'delayed' || arc.stage === 'quest_offered') &&
+    (arc.stage === 'delayed' || arc.stage === 'quest_offered') &&
     arc.expiresDay !== undefined &&
     state.day > arc.expiresDay
   ) {
-    const wasPromised = arc.stage === 'promised';
     arc.stage = 'resolved';
-    arc.outcome = wasPromised
-      ? 'Broken promise — the rescue signal faded into Drift-7 static.'
-      : 'The distress beacon went silent before a rescue team departed.';
+    arc.outcome = 'The distress beacon went silent before a rescue team departed.';
 
     const kinNode = state.worldNodes?.find((n) => n.id === 'owed_life_kin');
     if (kinNode) kinNode.resolved = true;
 
     addPawnMemory(state, saved, {
-      kind: wasPromised ? 'betrayal' : 'grief',
+      kind: 'grief',
       otherId: rescuer.id,
       otherName: rescuer.name,
-      moodDelta: wasPromised ? -14 : -8,
-      opinionDelta: wasPromised ? -22 : -8,
+      moodDelta: -8,
+      opinionDelta: -8,
       durationSec: 600,
-      summary: wasPromised
-        ? `We promised to rescue my kin, but nobody ever went before the signal died.`
-        : `My missing kin's signal went dark before we could send an expedition.`,
+      summary: `My missing kin's signal went dark before we could send an expedition.`,
     });
     upsertThought(
       saved,
       'owed_life_expired',
-      wasPromised ? 'Broken rescue promise' : 'Lost kin signal',
-      wasPromised ? -14 : -8,
+      'Lost kin signal',
+      -8,
       360,
       state.gameTime
     );
@@ -742,9 +747,220 @@ export function maybeAdvanceOwedLifeArc(
   return false;
 }
 
+const DEFIANT_TRAITS = new Set(['Brave', 'Steadfast', 'Volatile']);
+const NON_SURVIVAL_JOBS = new Set([
+  'haul',
+  'clean',
+  'mine',
+  'chop',
+  'build',
+  'deconstruct',
+  'repair',
+  'sow',
+  'harvest',
+  'research',
+  'cook',
+]);
+
+function applyBrokenPromiseFallout(
+  state: GameState,
+  pawn: Pawn,
+  summary: string,
+  otherId?: string,
+  otherName?: string,
+  pushAlertFn?: PushAlertCallback
+): void {
+  // Permanent broken_promise memory
+  addPawnMemory(state, pawn, {
+    kind: 'broken_promise',
+    otherId,
+    otherName,
+    moodDelta: -16,
+    opinionDelta: -28,
+    durationSec: 9_999_999,
+    summary,
+  });
+  pawn.promiseBrokenAtDay = state.day;
+  upsertThought(
+    pawn,
+    'broken_promise_betrayed',
+    'Broken promise — betrayed by leadership',
+    -14,
+    720,
+    state.gameTime
+  );
+
+  // Leadership trust collapse (-25 with Mayor, or with all other colonists if no Mayor)
+  const mayor = state.mayorId
+    ? state.pawns.find(
+        (p) => p.id === state.mayorId && p.faction === 'colony' && !p.dead && p.id !== pawn.id
+      )
+    : undefined;
+  if (mayor) {
+    adjustRelation(state, pawn.id, mayor.id, -25, false);
+  } else {
+    for (const col of state.pawns) {
+      if (col.faction === 'colony' && !col.dead && col.id !== pawn.id) {
+        adjustRelation(state, pawn.id, col.id, -25, false);
+      }
+    }
+  }
+
+  const isDefiant = DEFIANT_TRAITS.has(pawn.trait);
+  setSpeechBubble(
+    pawn,
+    isDefiant ? '✊' : '💔',
+    state.gameTime,
+    7.0,
+    isDefiant ? 'Betrayed!' : 'Broken vow...'
+  );
+  if (isDefiant && !pawn.drafted && NON_SURVIVAL_JOBS.has(pawn.job.type)) {
+    pawn.job = { type: 'idle', label: 'Protesting broken promise' };
+    pawn.path = [];
+  }
+
+  sound.play('alert');
+  const consequenceDetail = isDefiant
+    ? `${pawn.name} (${pawn.trait}) refuses non-survival chores in protest for 1 day (-14 Mood, -25 Leadership Opinion) after the colony broke its promise!`
+    : `${pawn.name} lost faith in leadership (-14 Mood, -25 Opinion, -22 non-essential work motivation for 1 day) after the colony failed to honor its promise in time.`;
+
+  emitSocialAlert(
+    state,
+    pushAlertFn,
+    `Broken Promise: ${pawn.name} Lost Faith in Leadership!`,
+    consequenceDetail,
+    'danger',
+    pawn.x,
+    pawn.y
+  );
+}
+
+/**
+ * Evaluates active colony promises and Owed Life promise deadlines:
+ * - Kept promises grant permanent 'kept_promise' memory and leadership loyalty boost.
+ * - Broken promises transition owedLifeArc -> 'broken', inflict lasting mood/opinion fallout,
+ *   set pawn.promiseBrokenAtDay, and trigger behavioral protest for defiant colonists.
+ */
+export function tickPromisesAndConsequences(
+  state: GameState,
+  pushAlertFn?: PushAlertCallback
+): void {
+  if (!state.activePromises) state.activePromises = [];
+  const arc = state.owedLifeArc;
+
+  // 1. Promise Kept: Owed Life arc resolved successfully while an active owed_life promise exists
+  if (arc && arc.stage === 'resolved') {
+    const matchingActive = state.activePromises.filter(
+      (p) => p.kind === 'owed_life' && p.status === 'active'
+    );
+    const wasDeclinedOrSilenced = Boolean(
+      arc.outcome && /declined|ended in silence|went silent/i.test(arc.outcome)
+    );
+    if (matchingActive.length > 0 && !wasDeclinedOrSilenced) {
+      for (const prom of matchingActive) {
+        prom.status = 'kept';
+      }
+      const saved = state.pawns.find((p) => p.id === arc.savedId && !p.dead);
+      const rescuer = state.pawns.find((p) => p.id === arc.rescuerId && !p.dead);
+      if (saved && !saved.memories?.some((m) => m.kind === 'kept_promise')) {
+        addPawnMemory(state, saved, {
+          kind: 'kept_promise',
+          otherId: rescuer?.id,
+          otherName: rescuer?.name,
+          moodDelta: 14,
+          opinionDelta: 20,
+          durationSec: 1200,
+          summary: `Leadership honored their promise to rescue my kin on Day ${state.day}.`,
+        });
+        upsertThought(
+          saved,
+          'kept_promise_loyalty',
+          'Promise kept — loyal to colony',
+          14,
+          480,
+          state.gameTime
+        );
+        const mayor = state.mayorId
+          ? state.pawns.find(
+              (p) => p.id === state.mayorId && p.faction === 'colony' && !p.dead && p.id !== saved.id
+            )
+          : undefined;
+        if (mayor) {
+          adjustRelation(state, saved.id, mayor.id, 18, false);
+        } else {
+          for (const col of state.pawns) {
+            if (col.faction === 'colony' && !col.dead && col.id !== saved.id) {
+              adjustRelation(state, saved.id, col.id, 10, false);
+            }
+          }
+        }
+        setSpeechBubble(saved, '🤝', state.gameTime, 5.5, 'Promise kept!');
+      }
+    }
+  }
+
+  // 2. Promise Broken: Owed Life promised deadline expired without launching expedition
+  const expInFlight = Boolean(
+    state.activeExpeditions?.some((e) => e.nodeId === 'owed_life_kin')
+  );
+  if (
+    arc &&
+    arc.stage === 'promised' &&
+    !expInFlight &&
+    !arc.consequenceApplied &&
+    state.day > (arc.promiseDeadlineDay ?? arc.triggeredDay + 5)
+  ) {
+    arc.stage = 'broken';
+    arc.consequenceApplied = true;
+    arc.outcome = 'Colony failed to honor its promise in time.';
+
+    const kinNode = state.worldNodes?.find((n) => n.id === 'owed_life_kin');
+    if (kinNode) kinNode.resolved = true;
+
+    for (const prom of state.activePromises) {
+      if (prom.kind === 'owed_life' && prom.status === 'active') {
+        prom.status = 'broken';
+      }
+    }
+
+    const saved = state.pawns.find((p) => p.id === arc.savedId && !p.dead);
+    const rescuer = state.pawns.find((p) => p.id === arc.rescuerId && !p.dead);
+    if (saved) {
+      applyBrokenPromiseFallout(
+        state,
+        saved,
+        `Leadership broke their promise to rescue my kin before Day ${arc.promiseDeadlineDay ?? arc.triggeredDay + 5}.`,
+        rescuer?.id,
+        rescuer?.name,
+        pushAlertFn
+      );
+    }
+  }
+
+  // 3. Any other non-owed_life active colony promises past deadline
+  for (const prom of state.activePromises) {
+    if (prom.status !== 'active' || prom.kind === 'owed_life') continue;
+    if (state.day > prom.deadlineDay) {
+      prom.status = 'broken';
+      const pawn = state.pawns.find((p) => p.id === prom.pawnId && p.faction === 'colony' && !p.dead);
+      if (pawn) {
+        applyBrokenPromiseFallout(
+          state,
+          pawn,
+          `Leadership failed to keep their promise: ${prom.label}.`,
+          undefined,
+          undefined,
+          pushAlertFn
+        );
+      }
+    }
+  }
+}
+
 /**
  * Owed Life — Act 2 Player Decision Handler:
- * Promise Expedition (high loyalty + World Map target), Delay (+2 days grace, mild worry),
+ * Promise Expedition (high loyalty + World Map target + 4-day promise deadline),
+ * Delay (+2 days grace, mild worry),
  * or Decline (closes arc with betrayal mood/opinion fallout).
  */
 export function respondToOwedLifeQuest(
@@ -753,18 +969,39 @@ export function respondToOwedLifeQuest(
   pushAlertFn?: PushAlertCallback
 ): string {
   const arc = state.owedLifeArc;
-  if (!arc || arc.stage === 'resolved') return '';
+  if (!arc || arc.stage === 'resolved' || arc.stage === 'broken') return '';
 
   const rescuer = state.pawns.find((p) => p.id === arc.rescuerId && !p.dead);
   const saved = state.pawns.find((p) => p.id === arc.savedId && !p.dead);
   const kinNode = state.worldNodes?.find((n) => n.id === 'owed_life_kin');
 
   if (choice === 'promise') {
+    const deadlineDay = state.day + 4;
     arc.stage = 'promised';
-    arc.expiresDay = state.day + 4;
+    arc.expiresDay = deadlineDay;
+    arc.promiseDeadlineDay = deadlineDay;
+    arc.consequenceApplied = false;
     if (kinNode) {
       kinNode.discovered = true;
       kinNode.resolved = false;
+    }
+    if (!state.activePromises) state.activePromises = [];
+    const existingProm = state.activePromises.find(
+      (p) => p.kind === 'owed_life' && p.pawnId === arc.savedId && p.status === 'active'
+    );
+    if (existingProm) {
+      existingProm.deadlineDay = deadlineDay;
+    } else {
+      state.activePromises.push({
+        id: uid('prom'),
+        pawnId: arc.savedId,
+        pawnName: arc.savedName,
+        kind: 'owed_life',
+        label: `Rescue ${arc.savedName}'s missing kin`,
+        createdDay: state.day,
+        deadlineDay,
+        status: 'active',
+      });
     }
     if (saved) {
       addPawnMemory(state, saved, {
@@ -774,13 +1011,13 @@ export function respondToOwedLifeQuest(
         moodDelta: 12,
         opinionDelta: 18,
         durationSec: 600,
-        summary: `Promised a rescue expedition to bring my kin home from the relay canyon!`,
+        summary: `Promised a rescue expedition to bring my kin home from the relay canyon by Day ${deadlineDay}!`,
       });
       upsertThought(saved, 'owed_life_promised', 'Colony promised to rescue my kin!', 12, 360, state.gameTime);
       setSpeechBubble(saved, '🌟', state.gameTime, 5.5, 'Thank you!');
     }
     sound.play('good');
-    const msg = `Promised ${arc.savedName} a rescue expedition! Launch a team to "${arc.savedName}'s Missing Kin" on the World Map within 4 days.`;
+    const msg = `Promised ${arc.savedName} a rescue expedition! Launch a team to "${arc.savedName}'s Missing Kin" on the World Map by Day ${deadlineDay}.`;
     emitSocialAlert(state, pushAlertFn, 'Rescue Expedition Promised', msg, 'good', saved?.x, saved?.y);
     return msg;
   }
@@ -802,6 +1039,13 @@ export function respondToOwedLifeQuest(
   arc.stage = 'resolved';
   arc.outcome = 'Declined to launch a kin rescue expedition.';
   if (kinNode) kinNode.resolved = true;
+  if (state.activePromises) {
+    for (const prom of state.activePromises) {
+      if (prom.kind === 'owed_life' && prom.status === 'active') {
+        prom.status = 'broken';
+      }
+    }
+  }
   if (saved) {
     addPawnMemory(state, saved, {
       kind: 'betrayal',
@@ -820,4 +1064,5 @@ export function respondToOwedLifeQuest(
   emitSocialAlert(state, pushAlertFn, 'Kin Rescue Declined', msg, 'warn', saved?.x, saved?.y);
   return msg;
 }
+
 

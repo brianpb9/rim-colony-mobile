@@ -151,6 +151,24 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
   const completedCount = steps.filter((s) => s.done).length;
   const milestonePct = Math.min(100, Math.round((milestone.done / Math.max(1, milestone.total)) * 100));
 
+  const activeTech = state.research.activeTech
+    ? TECH_TREE.find((t) => t.id === state.research.activeTech) ?? null
+    : null;
+  const recommendedTech =
+    activeTech && !state.research.unlocked[activeTech.id]
+      ? activeTech
+      : TECH_TREE.find(
+          (t) =>
+            !state.research.unlocked[t.id] &&
+            (!t.requires || t.requires.every((req) => state.research.unlocked[req]))
+        ) ?? null;
+  const recTechProgress = recommendedTech
+    ? Math.min(recommendedTech.cost, Math.round(state.research.progress[recommendedTech.id] ?? 0))
+    : 0;
+  const recTechPct = recommendedTech
+    ? Math.min(100, Math.round((recTechProgress / Math.max(1, recommendedTech.cost)) * 100))
+    : 100;
+
   return (
     <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
       <div className="w-full max-w-2xl max-h-[92vh] flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
@@ -182,13 +200,13 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3 bg-[#11191C]/65">
-          {/* Live Adaptive Milestone Hero Banner */}
-          <div className="rounded-2xl bg-[#202C30] border border-[#E8AD55]/55 p-3.5 space-y-2.5">
+          {/* 1. Primary Objective (Single Source of Truth matching Home & HUD) */}
+          <div className="rounded-2xl bg-[#202C30] border border-[#E8AD55]/60 p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4 text-[#E8AD55]" />
                 <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#E8AD55]">
-                  Active Priority Milestone
+                  Primary Objective · Next Objective
                 </span>
               </div>
               <span className="text-xs font-extrabold text-[#F1EDE2] rf-nums">
@@ -235,6 +253,62 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
             </div>
           </div>
 
+          {/* 2. Recommended Research (Clearly separated from Primary Objective) */}
+          <div className="rounded-2xl bg-[#1A242B] border border-[#A799D6]/45 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <FlaskConical className="w-4 h-4 text-[#A799D6]" />
+                <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#A799D6]">
+                  {activeTech && recommendedTech?.id === activeTech.id
+                    ? 'Active Research · Tech Track'
+                    : 'Recommended Research · Tech Track'}
+                </span>
+              </div>
+              {recommendedTech && (
+                <span className="text-xs font-bold text-[#F1EDE2] rf-nums">
+                  {recTechProgress}/{recommendedTech.cost} RP
+                </span>
+              )}
+            </div>
+
+            {recommendedTech ? (
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-sm font-bold text-[#F1EDE2]">{recommendedTech.name}</div>
+                  <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                    {recommendedTech.effectSummary}
+                  </p>
+                  {desk < 1 && (
+                    <p className="text-[11px] text-[#E8AD55] leading-snug">
+                      Build a Research Desk first — focus on your Primary Objective above, then study this tech.
+                    </p>
+                  )}
+                  <div className="w-full h-1.5 rounded-full bg-[#11191C] border border-[#AEC0C1]/15 overflow-hidden pt-0">
+                    <div
+                      className="h-full rounded-full bg-[#A799D6] transition-all"
+                      style={{ width: `${recTechPct}%` }}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenTech();
+                    onClose();
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl rim-btn-steel text-xs font-bold text-[#A799D6] flex items-center gap-1.5 shrink-0"
+                >
+                  <FlaskConical className="w-4 h-4" />
+                  <span>Open Tech</span>
+                </button>
+              </div>
+            ) : (
+              <p className="text-xs text-[#71BD88] font-medium">
+                All frontier technologies unlocked — ready for Orbital Launch!
+              </p>
+            )}
+          </div>
+
           {/* Scenario-Aware Tip */}
           <div className="rounded-xl bg-[#1C282D] border border-[#65B5CE]/35 px-3 py-2.5 text-xs text-[#F1EDE2] leading-relaxed">
             <strong className="text-[#65B5CE]">Scenario Briefing:</strong> {scenarioTip}
@@ -242,15 +316,21 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
 
           {/* Adaptive 6-Step Checklist */}
           <div className="space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#AEC0C1] px-0.5">
+              Full Colony Roadmap
+            </div>
             {steps.map((s) => {
               const CtaIcon = s.ctaIcon;
+              const isPrimaryStep = !s.done && s.num === milestone.step;
               return (
                 <div
                   key={s.num}
                   className={`rounded-xl border p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 ${
                     s.done
                       ? 'bg-[#172821] border-[#71BD88]/50'
-                      : 'bg-[#1C282D] border-[#AEC0C1]/20'
+                      : isPrimaryStep
+                        ? 'bg-[#222F34] border-[#E8AD55]/70'
+                        : 'bg-[#1C282D] border-[#AEC0C1]/20'
                   }`}
                 >
                   <div className="flex items-start gap-2.5 min-w-0 flex-1">
@@ -264,6 +344,11 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
                         <span className="text-xs font-bold text-[#F1EDE2]">
                           {s.num}. {s.title}
                         </span>
+                        {isPrimaryStep && (
+                          <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/50 text-[#E8AD55]">
+                            Primary Objective
+                          </span>
+                        )}
                         <span className="text-[11px] font-bold rf-nums px-2 py-0.5 rounded bg-[#11191C] text-[#E8AD55]">
                           {s.progress}
                         </span>

@@ -3,6 +3,7 @@ import {
   DEFAULT_TRADER_SILVER,
   DEFAULT_TRADER_STOCK,
   SECONDS_PER_DAY,
+  TECH_TREE,
   TRADE_OFFERS,
   TradeOffer,
   WEAPONS,
@@ -23,10 +24,15 @@ import {
   getCurrentMilestone,
   getPawnImpairment,
   getShelterStatus,
+  resolveArrivalEvent,
   resolveOwedLifeOffer,
+  resolveRaidNegotiation,
   selectResearchTech,
+  setPawnPriority,
+  startEchoWorldMigration,
   startShipLaunch,
   stepSimulation,
+  triggerStorytellerEvent,
   useFieldMedkit,
 } from '../src/game/engine';
 import {
@@ -35,20 +41,37 @@ import {
   createInitialGameState,
   uid,
 } from '../src/game/mapGen';
-import { findNearestWalkable } from '../src/game/pathfinding';
-import { recordRescueBond } from '../src/game/social/social';
+import {
+  computeReachableTiles,
+  findNearestWalkable,
+  findReachableEdgeSpawn,
+} from '../src/game/pathfinding';
+import {
+  recordRescueBond,
+  tickPromisesAndConsequences,
+} from '../src/game/social/social';
 import {
   COLONY_KEY_PREFIX,
   LEGACY_SAVE_KEY,
+  MAX_SAVE_SLOTS,
+  SLOTS_INDEX_KEY,
   encodeTiles,
   listSaveSlots,
+  loadPlayerLegacy,
   loadSaveSlot,
+  recoverOrphanedSlots,
   saveGame,
+  togglePinSaveSlot,
 } from '../src/game/storage';
-import { GameState, Pawn, ResourceType } from '../src/game/types';
+import { GameState, Pawn, ResourceType, TechId } from '../src/game/types';
 import {
+  buildEchoRecordFromState,
   getOfferEffectivePrice,
+  launchExpedition,
+  resolveExpeditionChoice,
+  stepExpeditions,
   stepLivingWorldDay,
+  tickEchoColonies,
 } from '../src/game/world/livingWorld';
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1210,1129 @@ function suite10PerformanceBenchmark(): string {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 11: Expedition Depletion, Physical Cargo on Return & Zero Farming
+// ---------------------------------------------------------------------------
+function suite11ExpeditionDepletionAndCargo(): string {
+  return withSeededRandom(1101, () => {
+    const s = createCleanState('Expedition QA', 'temperate', 'classic', 'crashlanded');
+    s.nextEventAt = 99999;
+
+    assertEqual(selectResearchTech(s, 'electricity'), true, 'Select electricity tech for radio RP');
+    s.research.progress.electricity = 0;
+
+    const scout = s.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    scout.skills.intellectual = 10; // Guarantees decode skill check (difficulty 6) passes
+
+    const signalNode = s.worldNodes?.find((n) => n.id === 'node_signal_404');
+    const bunkerNode = s.worldNodes?.find((n) => n.id === 'node_bunker_d7');
+    assert(Boolean(signalNode), 'Signal 404 Crater node must exist');
+    assert(Boolean(bunkerNode), 'Buried Bunker Delta-7 node must exist');
+    assertEqual(signalNode!.name, 'Signal 404 Crater', 'Signal 404 Crater name matches');
+    assertEqual(bunkerNode!.discovered, false, 'Buried Bunker Delta-7 starts undiscovered');
+
+    const steelBefore = s.resources.steel;
+    const silverBefore = s.resources.silver;
+    const rpBefore = s.research.progress.electricity;
+
+    // 1. Launch expedition to Signal 404 Crater
+    const launched = launchExpedition(s, 'node_signal_404', [scout.id], addAlert);
+    assertEqual(launched, true, 'First launchExpedition to Signal 404 Crater must succeed');
+    assertEqual(s.activeExpeditions?.length, 1, 'Exactly 1 active expedition after launch');
+    assert(Boolean(scout.awayOnExpeditionId), 'Scout must be detached on expedition');
+
+    const exp = s.activeExpeditions![0];
+    assertEqual(exp.status, 'traveling', 'Expedition starts in traveling status');
+
+    // 2. Advance to arrival -> dilemma
+    s.gameTime = exp.arrivesAt + 0.1;
+    stepExpeditions(s, addAlert);
+    assertEqual(exp.status, 'dilemma', 'Expedition must reach dilemma status at arrivesAt');
+
+    // 3. Choose 'decode' -> radio rewards immediate, physical cargo held until return
+    const msg = resolveExpeditionChoice(s, exp.id, 'decode');
+    assert(msg.length > 0, 'resolveExpeditionChoice(decode) must return outcome message');
+    assertEqual(exp.status, 'returning', 'Expedition must transition to returning after choice');
+    assertEqual(
+      s.research.progress.electricity,
+      rpBefore + 18,
+      'Radio Tech RP (+18) must be credited immediately on decode'
+    );
+    assertEqual(bunkerNode!.discovered, true, 'Buried Bunker Delta-7 must be discovered on decode');
+    assertEqual(signalNode!.unlockedNext, true, 'Signal 404 unlockedNext flag must be true');
+    assertEqual(signalNode!.resolved, true, 'Signal 404 resolved flag must be true');
+    assertEqual(signalNode!.resolvedDay, s.day, 'Signal 404 resolvedDay must equal current day');
+
+    // Physical Steel & Silver MUST NOT be credited while returning!
+    assertEqual(
+      s.resources.steel,
+      steelBefore,
+      'Physical Steel must NOT be credited while expedition is still returning'
+    );
+    assertEqual(
+      s.resources.silver,
+      silverBefore,
+      'Physical Silver must NOT be credited while expedition is still returning'
+    );
+
+    // 4. Advance to returnsAt -> physical cargo IS credited upon safe return
+    s.gameTime = exp.returnsAt + 0.1;
+    stepExpeditions(s, addAlert);
+    assertEqual(s.activeExpeditions?.length, 0, 'Expedition completes and clears on return');
+    assertEqual(scout.awayOnExpeditionId, null, 'Scout returns to camp');
+    assertEqual(
+      s.resources.steel,
+      steelBefore + 50,
+      'Physical Steel (+50) must be credited upon safe return'
+    );
+    assertEqual(
+      s.resources.silver,
+      silverBefore + 95,
+      'Physical Silver (+95) must be credited upon safe return'
+    );
+
+    // 5. Hard-block 2nd dispatch to depleted Signal 404 Crater
+    const steelAfterReturn = s.resources.steel;
+    const silverAfterReturn = s.resources.silver;
+    const rpAfterReturn = s.research.progress.electricity;
+
+    const secondLaunch = launchExpedition(s, 'node_signal_404', [scout.id], addAlert);
+    assertEqual(secondLaunch, false, '2nd launchExpedition to depleted Signal 404 Crater must return false');
+    assertEqual(s.activeExpeditions?.length, 0, 'No expedition queued on blocked re-dispatch');
+    assertEqual(scout.awayOnExpeditionId, null, '0 pawns detached on blocked re-dispatch');
+    assertEqual(s.resources.steel, steelAfterReturn, '0 extra Steel on blocked re-dispatch');
+    assertEqual(s.resources.silver, silverAfterReturn, '0 extra Silver on blocked re-dispatch');
+    assertEqual(s.research.progress.electricity, rpAfterReturn, '0 extra RP on blocked re-dispatch');
+
+    // 6. Direct resolveExpeditionChoice on depleted node yields 0 extra rewards
+    const fakeExpId = uid('exp_exploit');
+    s.activeExpeditions!.push({
+      id: fakeExpId,
+      nodeId: 'node_signal_404',
+      nodeName: 'Signal 404 Crater',
+      pawnIds: [scout.id],
+      departedAt: s.gameTime,
+      arrivesAt: s.gameTime,
+      returnsAt: s.gameTime + 20,
+      status: 'dilemma',
+      choices: [{ id: 'decode', label: 'Decode', desc: 'Exploit attempt' }],
+    });
+    const exploitMsg = resolveExpeditionChoice(s, fakeExpId, 'decode');
+    assert(
+      /depleted/i.test(exploitMsg),
+      `Direct resolveExpeditionChoice on depleted node must report depleted (got "${exploitMsg}")`
+    );
+    const fakeExp = s.activeExpeditions!.find((e) => e.id === fakeExpId)!;
+    s.gameTime = fakeExp.returnsAt + 0.1;
+    stepExpeditions(s, addAlert);
+    assertEqual(s.resources.steel, steelAfterReturn, 'Direct resolve on depleted node grants 0 Steel');
+    assertEqual(s.resources.silver, silverAfterReturn, 'Direct resolve on depleted node grants 0 Silver');
+    assertEqual(s.research.progress.electricity, rpAfterReturn, 'Direct resolve on depleted node grants 0 RP');
+
+    return 'radio RP immediate, cargo +50S/+95Ag on return, depleted re-dispatch & direct resolve hard-blocked';
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Suite 12: Echo Colony Real Roster, 0-Survivor Ghost Outpost, Daily Sim & Refusal
+// ---------------------------------------------------------------------------
+function suite12EchoColonyRealRosterSimAndRefusal(): string {
+  return withSeededRandom(1202, () => {
+    // 12a. Solo Migration (naked_brutality / 1 colonist Lina, 0 Steel, 7 Meals)
+    const sSolo = createCleanState('Silent Ridge', 'tundra', 'classic', 'naked_brutality');
+    const soloCols = sSolo.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assertEqual(soloCols.length, 1, 'naked_brutality starts with exactly 1 colonist');
+    const lina = soloCols[0];
+    lina.name = 'Lina';
+    sSolo.resources = {
+      wood: 0,
+      steel: 0,
+      stone: 0,
+      raw_food: 0,
+      meal: 7,
+      medicine: 0,
+      silver: 0,
+    };
+
+    const directEcho = buildEchoRecordFromState(sSolo, 120, [lina.id]);
+    assertEqual(directEcho.population, 0, 'Direct solo buildEchoRecordFromState has population === 0');
+    assertEqual(directEcho.status, 'abandoned', 'Direct solo Echo has status === abandoned');
+    assertEqual(directEcho.leaderName, null, 'Direct solo Echo has leaderName === null');
+    assertEqual(directEcho.stockpile?.steel, 0, 'Direct solo Echo stockpile steel === 0');
+    assertEqual(directEcho.stockpile?.meal, 7, 'Direct solo Echo stockpile meal === 7');
+
+    const migratedSolo = startEchoWorldMigration(sSolo, 'New Dawn Solo', [lina.id], 'temperate');
+    const ghostEcho = migratedSolo.echoColonies?.[0];
+    assert(Boolean(ghostEcho), 'startEchoWorldMigration must create EchoColonyRecord');
+    assertEqual(ghostEcho!.population, 0, 'Migrated solo Echo population === 0');
+    assertEqual(ghostEcho!.status, 'abandoned', 'Migrated solo Echo status === abandoned');
+    assertEqual(ghostEcho!.leaderName, null, 'Migrated solo Echo leaderName === null');
+    assertEqual(ghostEcho!.stockpile?.steel, 0, 'Migrated solo Echo starts with 0 Steel');
+    assertEqual(ghostEcho!.stockpile?.meal, 7, 'Migrated solo Echo starts with 7 Meals');
+
+    // Run tickEchoColonies across 5 days -> never conjures resources or survivors!
+    for (let d = 2; d <= 6; d++) {
+      migratedSolo.day = d;
+      tickEchoColonies(migratedSolo);
+      assertEqual(ghostEcho!.population, 0, `Abandoned Echo population stays 0 on Day ${d}`);
+      assertEqual(ghostEcho!.status, 'abandoned', `Abandoned Echo status stays abandoned on Day ${d}`);
+      assertEqual(ghostEcho!.stockpile?.steel, 0, `Abandoned Echo never conjures Steel on Day ${d}`);
+      assertEqual(ghostEcho!.stockpile?.silver, 0, `Abandoned Echo never conjures Silver on Day ${d}`);
+      assert(
+        (ghostEcho!.stockpile?.meal ?? 0) <= 7 && (ghostEcho!.stockpile?.meal ?? 0) >= 0,
+        `Abandoned Echo meals stay bounded in [0, 7] on Day ${d}`
+      );
+    }
+
+    // Visit abandoned Echo node -> salvage yields ONLY real leftover stockpile (0 Steel, <= 7 Meals)
+    const ghostNode = migratedSolo.worldNodes?.find((n) => n.kind === 'echo_city');
+    assert(Boolean(ghostNode), 'Abandoned Echo world node must exist');
+    const ghostScout = migratedSolo.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    const leftoverMeals = ghostEcho!.stockpile?.meal ?? 0;
+    const soloSteelBefore = migratedSolo.resources.steel;
+    const soloSilverBefore = migratedSolo.resources.silver;
+    const soloMealBefore = migratedSolo.resources.meal;
+
+    assertEqual(
+      launchExpedition(migratedSolo, ghostNode!.id, [ghostScout.id], addAlert),
+      true,
+      'First expedition to abandoned Echo outpost succeeds'
+    );
+    const ghostExp = migratedSolo.activeExpeditions![0];
+    migratedSolo.gameTime = ghostExp.arrivesAt + 0.1;
+    stepExpeditions(migratedSolo, addAlert);
+    assertEqual(ghostExp.status, 'dilemma', 'Abandoned Echo expedition reaches dilemma');
+
+    resolveExpeditionChoice(migratedSolo, ghostExp.id, 'salvage_all');
+    assertEqual(ghostEcho!.salvaged, true, 'Abandoned Echo marked salvaged === true');
+    assertEqual(ghostNode!.resolved, true, 'Abandoned Echo world node marked resolved === true');
+    assertEqual(
+      migratedSolo.resources.meal,
+      soloMealBefore,
+      'Salvaged meals held in cargo until return'
+    );
+
+    migratedSolo.gameTime = ghostExp.returnsAt + 0.1;
+    stepExpeditions(migratedSolo, addAlert);
+    assertEqual(migratedSolo.resources.steel, soloSteelBefore, 'Salvaging 0-Steel Echo yields 0 Steel');
+    assertEqual(migratedSolo.resources.silver, soloSilverBefore, 'Salvaging 0-Silver Echo yields 0 Silver');
+    assertEqual(
+      migratedSolo.resources.meal,
+      soloMealBefore + leftoverMeals,
+      'Salvaging abandoned Echo yields ONLY real leftover Meals'
+    );
+    assert(leftoverMeals <= 7, 'Leftover Meals salvaged must be <= 7');
+
+    // 2nd dispatch to salvaged abandoned Echo is hard-blocked
+    assertEqual(
+      launchExpedition(migratedSolo, ghostNode!.id, [ghostScout.id], addAlert),
+      false,
+      '2nd dispatch to salvaged abandoned Echo outpost must be hard-blocked'
+    );
+
+    // 12b. Multi-Colonist Migration (4 colonists, 1 migrates, 3 stay behind)
+    const sMulti = createCleanState('Ironspire', 'temperate', 'classic', 'crashlanded');
+    const existingCols = sMulti.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const usedNames = new Set(existingCols.map((p) => p.name));
+    const fourthCol = createColonist(24.5, 18.5, 4, 'pistol', usedNames);
+    sMulti.pawns.push(fourthCol);
+
+    const allFour = sMulti.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assertEqual(allFour.length, 4, 'Multi-colonist test has 4 living colonists');
+    for (const c of allFour) c.mood = 75;
+    sMulti.resources.wood = 70;
+    sMulti.resources.steel = 85;
+    sMulti.resources.meal = 24;
+    sMulti.resources.medicine = 4;
+    sMulti.resources.silver = 130;
+
+    const migratingPawn = allFour[0];
+    const stayingNames = new Set(allFour.slice(1).map((p) => p.name));
+
+    const migratedMulti = startEchoWorldMigration(sMulti, 'Vanguard II', [migratingPawn.id], 'desert');
+    const livingEcho = migratedMulti.echoColonies?.[0];
+    assert(Boolean(livingEcho), 'Multi-colonist migration must produce living Echo record');
+    assertEqual(livingEcho!.population, 3, 'Living Echo must have population === 3');
+    assertEqual(livingEcho!.remainingRoster?.length, 3, 'Living Echo remainingRoster.length === 3');
+    assert(
+      Boolean(livingEcho!.leaderName) && stayingNames.has(livingEcho!.leaderName!),
+      `Living Echo leaderName (${livingEcho!.leaderName}) must be one of the 3 staying colonists`
+    );
+    assert(
+      livingEcho!.leaderName !== migratingPawn.name,
+      'Living Echo leaderName must NOT be the migrating colonist'
+    );
+    assert(
+      livingEcho!.status === 'thriving' || livingEcho!.status === 'struggling',
+      `Living Echo status must be thriving or struggling (got ${livingEcho!.status})`
+    );
+
+    // Advance 6 days calling tickEchoColonies -> chronicle grows & real stockpile changes
+    const snapBeforeSim = { ...livingEcho!.stockpile! };
+    for (let d = 2; d <= 7; d++) {
+      migratedMulti.day = d;
+      tickEchoColonies(migratedMulti);
+    }
+    assert(
+      (livingEcho!.chronicle?.length ?? 0) >= 2,
+      `Echo chronicle must grow across 6 days (got ${livingEcho!.chronicle?.length ?? 0} entries)`
+    );
+    const spAfterSim = livingEcho!.stockpile!;
+    const stockpileChanged =
+      spAfterSim.wood !== snapBeforeSim.wood ||
+      spAfterSim.steel !== snapBeforeSim.steel ||
+      spAfterSim.silver !== snapBeforeSim.silver ||
+      spAfterSim.meal !== snapBeforeSim.meal;
+    assert(stockpileChanged, 'Echo Colony real stockpile must evolve during 6 days of autonomous sim');
+
+    const livingNode = migratedMulti.worldNodes?.find((n) => n.kind === 'echo_city')!;
+    const scoutMulti = migratedMulti.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+
+    // Helper to dispatch an expedition to livingNode and resolve a choice through return
+    const runEchoVisit = (choiceId: string): string => {
+      assertEqual(
+        launchExpedition(migratedMulti, livingNode.id, [scoutMulti.id], addAlert),
+        true,
+        `Launch expedition to living Echo (${choiceId})`
+      );
+      const exp = migratedMulti.activeExpeditions![0];
+      migratedMulti.gameTime = exp.arrivesAt + 0.1;
+      stepExpeditions(migratedMulti, addAlert);
+      const out = resolveExpeditionChoice(migratedMulti, exp.id, choiceId);
+      migratedMulti.gameTime = exp.returnsAt + 0.1;
+      stepExpeditions(migratedMulti, addAlert);
+      return out;
+    };
+
+    // Force low goodwill (5) & low stockpile -> aid MUST BE REFUSED with 0 transfer
+    livingEcho!.goodwill = 5;
+    livingEcho!.lastAidDay = undefined;
+    livingEcho!.stockpile = { wood: 15, steel: 10, stone: 10, meal: 3, medicine: 1, silver: 15 };
+    const pSteelRef = migratedMulti.resources.steel;
+    const pMealRef = migratedMulti.resources.meal;
+    const pSilverRef = migratedMulti.resources.silver;
+
+    const refusedMsg = runEchoVisit('aid');
+    assert(
+      /refused|apologized|declined/i.test(refusedMsg),
+      `Low goodwill aid must be refused (got "${refusedMsg}")`
+    );
+    assertEqual(migratedMulti.resources.steel, pSteelRef, 'Refused aid transfers 0 Steel');
+    assertEqual(migratedMulti.resources.meal, pMealRef, 'Refused aid transfers 0 Meals');
+    assertEqual(migratedMulti.resources.silver, pSilverRef, 'Refused aid transfers 0 Silver');
+    assertEqual(livingEcho!.stockpile.steel, 10, 'Refused aid deducts 0 Steel from Echo');
+    assertEqual(livingEcho!.stockpile.meal, 3, 'Refused aid deducts 0 Meals from Echo');
+    assertEqual(livingEcho!.stockpile.silver, 15, 'Refused aid deducts 0 Silver from Echo');
+
+    // Restore healthy stockpile & goodwill (70) -> aid succeeds & strictly deducts from Echo stockpile
+    livingEcho!.goodwill = 70;
+    livingEcho!.status = 'thriving';
+    livingEcho!.lastAidDay = undefined;
+    livingEcho!.stockpile = { wood: 80, steel: 100, stone: 40, meal: 30, medicine: 5, silver: 150 };
+
+    const echoBeforeAid = { ...livingEcho!.stockpile };
+    const pSteelBeforeAid = migratedMulti.resources.steel;
+    const pMealBeforeAid = migratedMulti.resources.meal;
+    const pSilverBeforeAid = migratedMulti.resources.silver;
+
+    assertEqual(
+      launchExpedition(migratedMulti, livingNode.id, [scoutMulti.id], addAlert),
+      true,
+      'Launch aid expedition to healthy allied Echo'
+    );
+    const aidExp = migratedMulti.activeExpeditions![0];
+    migratedMulti.gameTime = aidExp.arrivesAt + 0.1;
+    stepExpeditions(migratedMulti, addAlert);
+    const aidMsg = resolveExpeditionChoice(migratedMulti, aidExp.id, 'aid');
+    assert(/transferred real surplus aid/i.test(aidMsg), `Aid should succeed (got "${aidMsg}")`);
+
+    const deductedSteel = echoBeforeAid.steel - livingEcho!.stockpile.steel;
+    const deductedMeal = echoBeforeAid.meal - livingEcho!.stockpile.meal;
+    const deductedSilver = echoBeforeAid.silver - livingEcho!.stockpile.silver;
+    assert(deductedSteel > 0, `Echo stockpile must strictly deduct Steel (deducted ${deductedSteel})`);
+    assert(deductedMeal > 0, `Echo stockpile must strictly deduct Meals (deducted ${deductedMeal})`);
+    assert(deductedSilver > 0, `Echo stockpile must strictly deduct Silver (deducted ${deductedSilver})`);
+
+    // Cargo held until return
+    assertEqual(migratedMulti.resources.steel, pSteelBeforeAid, 'Aid Steel held until return');
+    migratedMulti.gameTime = aidExp.returnsAt + 0.1;
+    stepExpeditions(migratedMulti, addAlert);
+
+    assertEqual(
+      migratedMulti.resources.steel,
+      pSteelBeforeAid + deductedSteel,
+      'Player receives exact Steel deducted from Echo stockpile'
+    );
+    assertEqual(
+      migratedMulti.resources.meal,
+      pMealBeforeAid + deductedMeal,
+      'Player receives exact Meals deducted from Echo stockpile'
+    );
+    assertEqual(
+      migratedMulti.resources.silver,
+      pSilverBeforeAid + deductedSilver,
+      'Player receives exact Silver deducted from Echo stockpile'
+    );
+
+    // 2nd immediate request within 4-day cooldown MUST be refused!
+    const echoBeforeCd = { ...livingEcho!.stockpile };
+    const pSteelBeforeCd = migratedMulti.resources.steel;
+    const pMealBeforeCd = migratedMulti.resources.meal;
+    const pSilverBeforeCd = migratedMulti.resources.silver;
+
+    migratedMulti.day += 1; // Only 1 day elapsed (< 4d cooldown)
+    const cooldownMsg = runEchoVisit('aid');
+    assert(
+      /declined|recover/i.test(cooldownMsg),
+      `Aid within 4-day cooldown must be refused (got "${cooldownMsg}")`
+    );
+    assertEqual(migratedMulti.resources.steel, pSteelBeforeCd, 'Cooldown refusal transfers 0 Steel');
+    assertEqual(migratedMulti.resources.meal, pMealBeforeCd, 'Cooldown refusal transfers 0 Meals');
+    assertEqual(migratedMulti.resources.silver, pSilverBeforeCd, 'Cooldown refusal transfers 0 Silver');
+    assertEqual(livingEcho!.stockpile.steel, echoBeforeCd.steel, 'Cooldown refusal deducts 0 Steel from Echo');
+
+    return `solo ghost(0 pop, 0 steel, ${leftoverMeals} meals) + living echo(pop=3, leader=${livingEcho!.leaderName}, aid -${deductedSteel}S/-${deductedMeal}M/-${deductedSilver}Ag, cooldown enforced)`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Suite 13: Bulletproof Enemy Spawn, Sapper Breaching, Adaptive Raids & Tribute Counter
+// ---------------------------------------------------------------------------
+function suite13EnemySpawnSapperAdaptiveAndTribute(): string {
+  return withSeededRandom(1303, () => {
+    // 13a. Seal entire West edge with solid rock -> findReachableEdgeSpawn picks reachable open edge !== 'W'
+    const sWest = createCleanState('West Seal QA', 'temperate', 'classic', 'crashlanded');
+    const cx = Math.floor(sWest.width / 2);
+    const cy = Math.floor(sWest.height / 2);
+    clearTileArea(sWest, 0, 0, sWest.width - 1, sWest.height - 1);
+
+    for (let y = 0; y < sWest.height; y++) {
+      for (let x = 0; x <= 3; x++) {
+        const t = sWest.tiles[y][x];
+        t.natural = 'rock';
+        t.naturalHp = 120;
+        t.structure = null;
+      }
+    }
+    markGridDirty(sWest);
+
+    const westFallback = findReachableEdgeSpawn(sWest, 'W', cx, cy);
+    assert(
+      westFallback.edge !== 'W',
+      `Sealed West edge must redirect spawn to an open edge (got ${westFallback.edge})`
+    );
+    assertEqual(westFallback.blockedPreferredEdge, true, 'blockedPreferredEdge must be true');
+    const reachMap = computeReachableTiles(sWest, cx, cy, 'colony');
+    const sx = Math.floor(westFallback.x);
+    const sy = Math.floor(westFallback.y);
+    assertEqual(
+      reachMap[sy * sWest.width + sx],
+      1,
+      `Fallback spawn (${sx},${sy}) on edge ${westFallback.edge} must be reachable from colony center`
+    );
+
+    // 13b. Seal ALL 4 edges with solid rock ring -> raiders spawn as sappers, breach rock, bump gridVersion & raidMemory
+    const sBox = createCleanState('All Sealed QA', 'temperate', 'classic', 'crashlanded');
+    sBox.nextEventAt = 99999;
+    sBox.resources.silver = 10; // Avoid raid negotiation modal interfering
+    clearTileArea(sBox, 0, 0, sBox.width - 1, sBox.height - 1);
+
+    // Park colonists safely at center, unarmed & drafted so they don't kill sappers before breach
+    const bcx = Math.floor(sBox.width / 2);
+    const bcy = Math.floor(sBox.height / 2);
+    for (const p of sBox.pawns) {
+      if (p.faction === 'colony') {
+        p.x = bcx + 0.5;
+        p.y = bcy + 0.5;
+        p.drafted = true;
+        p.weapon = 'fists';
+        p.path = [];
+      }
+    }
+
+    // Complete 1-tile rock perimeter ring at x=3, x=w-4, y=3, y=h-4 (sealing all 4 edges' border coords [1..2] & [w-3..w-2])
+    const ringCoords: Array<{ x: number; y: number }> = [];
+    for (let x = 3; x <= sBox.width - 4; x++) {
+      ringCoords.push({ x, y: 3 }, { x, y: sBox.height - 4 });
+    }
+    for (let y = 4; y <= sBox.height - 5; y++) {
+      ringCoords.push({ x: 3, y }, { x: sBox.width - 4, y });
+    }
+    for (const c of ringCoords) {
+      sBox.tiles[c.y][c.x].natural = 'rock';
+      sBox.tiles[c.y][c.x].naturalHp = 80;
+    }
+    markGridDirty(sBox);
+
+    const gridVersionBefore = sBox.gridVersion ?? 0;
+    triggerStorytellerEvent(sBox, 'raid');
+
+    const sappers = sBox.pawns.filter((p) => p.faction === 'raider' && !p.dead);
+    assert(sappers.length > 0, 'Sealed-perimeter raid must spawn raiders');
+    assert(
+      sappers.some((r) => r.raiderRole === 'sapper'),
+      'Raiders against a sealed perimeter must spawn with sapper role'
+    );
+
+    sBox.speed = 1;
+    let sawBreachTarget = false;
+    let rockBroken = false;
+    for (let tick = 0; tick < 120; tick++) {
+      sBox.speed = 1;
+      stepSimulation(sBox, 0.1);
+      if (sappers.some((r) => Boolean(r.breachTarget))) {
+        sawBreachTarget = true;
+      }
+      if (ringCoords.some((c) => sBox.tiles[c.y][c.x].natural === 'none')) {
+        rockBroken = true;
+        break;
+      }
+    }
+
+    assertEqual(sawBreachTarget, true, 'Sapper must assign breachTarget on blocking rock');
+    assertEqual(rockBroken, true, 'Sapper must bash through blocking rock until it breaks');
+    assert(
+      (sBox.gridVersion ?? 0) > gridVersionBefore,
+      `gridVersion must increment when rock is breached (${gridVersionBefore} -> ${sBox.gridVersion})`
+    );
+    assert(
+      (sBox.directorState?.raidMemory.wallBreachesNeeded ?? 0) >= 1,
+      'raidMemory.wallBreachesNeeded must be >= 1 after sapper breach'
+    );
+
+    // 13c. Tribute Payment: Silver decreases, raiders leave with tribute, raidsDefeated does NOT increment
+    const sTrib = createCleanState('Tribute QA', 'temperate', 'classic', 'crashlanded');
+    sTrib.nextEventAt = 99999;
+    sTrib.resources.silver = 250;
+    sTrib.raidsDefeated = 0;
+    clearTileArea(sTrib, 0, 0, sTrib.width - 1, sTrib.height - 1);
+    for (const p of sTrib.pawns) {
+      if (p.faction === 'colony') {
+        p.x = Math.floor(sTrib.width / 2) + 0.5;
+        p.y = Math.floor(sTrib.height / 2) + 0.5;
+        p.drafted = true;
+        p.weapon = 'fists';
+        p.path = [];
+      }
+    }
+
+    triggerStorytellerEvent(sTrib, 'raid');
+    assert(Boolean(sTrib.pendingRaidNegotiation), 'Raid with >=45 Silver must offer pendingRaidNegotiation');
+    const demand = sTrib.pendingRaidNegotiation!.demandSilver;
+    const silverBeforeTribute = sTrib.resources.silver;
+
+    assertEqual(resolveRaidNegotiation(sTrib, true), true, 'resolveRaidNegotiation(true) must succeed');
+    assertEqual(
+      sTrib.resources.silver,
+      silverBeforeTribute - demand,
+      `Paying tribute must deduct ${demand} Silver`
+    );
+
+    const tributeRaiders = sTrib.pawns.filter((p) => p.faction === 'raider' && !p.dead);
+    assert(tributeRaiders.length > 0, 'Tribute raiders exist before exiting map');
+    for (const r of tributeRaiders) {
+      assertEqual(r.fleeing, true, 'Tribute raider must have fleeing === true');
+      assertEqual(r.job.label, 'Leaving with tribute', 'Tribute raider job label must be Leaving with tribute');
+    }
+
+    // Step until all tribute raiders exit the map
+    sTrib.speed = 3;
+    for (let tick = 0; tick < 180; tick++) {
+      sTrib.speed = 3;
+      stepSimulation(sTrib, 0.1);
+      const active = sTrib.pawns.filter((p) => p.faction === 'raider' && !p.dead && !p.downed);
+      if (active.length === 0) break;
+    }
+
+    const remainingRaiders = sTrib.pawns.filter((p) => p.faction === 'raider' && !p.dead && !p.downed);
+    assertEqual(remainingRaiders.length, 0, 'All tribute raiders must exit the map cleanly');
+    assertEqual(
+      sTrib.raidsDefeated,
+      0,
+      'state.raidsDefeated must NOT increment when raiders withdraw with paid tribute'
+    );
+
+    return `west->${westFallback.edge}, sapper rock breach (mem=${sBox.directorState?.raidMemory.wallBreachesNeeded}), tribute -${demand}Ag & raidsDefeated=0`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Suite 14: 15-Slot Save Protection, Pin Immunity, Auto-Legacy Archiving & Orphan Recovery
+// ---------------------------------------------------------------------------
+function suite14SaveSlotsPinLegacyAndOrphanRecovery(): string {
+  const storage = resetStorage();
+
+  // Save slot #1 ("New Horizon") with a memorial and pin it
+  const horizon = createCleanState('New Horizon', 'temperate', 'classic', 'crashlanded');
+  horizon.day = 6;
+  horizon.memorials = [
+    {
+      id: 'mem_taro_1',
+      name: 'Taro',
+      backstory: 'Orbital Welder',
+      trait: 'Brave',
+      joinedDay: 1,
+      diedDay: 4,
+      causeOfDeath: 'Bloodclaw firefight',
+      epitaph: 'Held the western timber barricade so two friends could live.',
+    },
+  ];
+  const res1 = saveGame(horizon);
+  assertEqual(res1.ok, true, 'Saving New Horizon succeeds');
+  const horizonId = horizon.colonyId!;
+  assertEqual(togglePinSaveSlot(horizonId), true, 'Pinning New Horizon returns true');
+
+  // Reuse a fast template clone to create 15 more distinct colonies (slots #2..#16)
+  const baseTemplate = createCleanState('Frontier Template', 'desert', 'classic', 'crashlanded');
+  const savedIds: string[] = [horizonId];
+
+  for (let i = 2; i <= 16; i++) {
+    const col: GameState = {
+      ...baseTemplate,
+      colonyId: `col_slot_qa_${i}`,
+      colonyName: `Frontier ${i}`,
+      day: i,
+      saveRevision: 0,
+      lastSavedAt: undefined,
+      memorials: [],
+      alerts: [],
+      chronicle: [],
+    };
+    const r = saveGame(col);
+    assertEqual(r.ok, true, `Saving colony #${i} (Frontier ${i}) must succeed`);
+    savedIds.push(col.colonyId!);
+  }
+
+  const slotsAfter16 = listSaveSlots();
+  assertEqual(
+    slotsAfter16.length,
+    MAX_SAVE_SLOTS,
+    `listSaveSlots().length must be capped at ${MAX_SAVE_SLOTS}`
+  );
+
+  const horizonSlot = slotsAfter16.find((s) => s.colonyId === horizonId);
+  assert(Boolean(horizonSlot), 'Pinned New Horizon MUST survive 16-colony save overflow');
+  assertEqual(horizonSlot!.pinned, true, 'New Horizon remains marked pinned === true');
+
+  const loadedHorizon = loadSaveSlot(horizonId);
+  assert(loadedHorizon !== null, 'Pinned New Horizon must remain loadable');
+  assertEqual(loadedHorizon.colonyName, 'New Horizon', 'Loaded New Horizon name matches');
+  assertEqual(loadedHorizon.memorials?.length, 1, 'Pinned New Horizon memorial preserved');
+  assertEqual(loadedHorizon.memorials?.[0]?.name, 'Taro', 'Memorial colonist name preserved');
+
+  // Oldest unpinned slot (Frontier 2) must be evicted from active slots AND archived in PlayerLegacy
+  assert(
+    !slotsAfter16.some((s) => s.colonyName === 'Frontier 2'),
+    'Oldest unpinned colony (Frontier 2) must be evicted when saving slot #16'
+  );
+  const legacy = loadPlayerLegacy();
+  assert(
+    legacy.archives.some((a) => a.colonyName === 'Frontier 2'),
+    'Evicted unpinned colony (Frontier 2) must be automatically archived into PlayerLegacy.archives'
+  );
+
+  // Wipe SLOTS_INDEX_KEY while leaving rimfront_colony_v3_* keys intact -> recoverOrphanedSlots restores them!
+  storage.removeItem(SLOTS_INDEX_KEY);
+  assertEqual(storage.getItem(SLOTS_INDEX_KEY), null, 'SLOTS_INDEX_KEY wiped for orphan recovery test');
+
+  const recoveredViaList = listSaveSlots();
+  assertEqual(
+    recoveredViaList.length,
+    MAX_SAVE_SLOTS,
+    'listSaveSlots() must recover all 15 orphaned colony saves from storage keys'
+  );
+  assert(
+    recoveredViaList.some((s) => s.colonyId === horizonId && s.colonyName === 'New Horizon'),
+    'Recovered slots include New Horizon'
+  );
+  assert(
+    recoveredViaList.some((s) => s.colonyName === 'Frontier 16'),
+    'Recovered slots include Frontier 16'
+  );
+
+  // Also test direct recoverOrphanedSlots(storage) call with wiped index
+  storage.removeItem(SLOTS_INDEX_KEY);
+  const directRecovered = recoverOrphanedSlots(storage);
+  assertEqual(
+    directRecovered.length,
+    MAX_SAVE_SLOTS,
+    'Direct recoverOrphanedSlots(storage) restores all 15 colony keys'
+  );
+
+  return `15-slot cap, pinned New Horizon + memorial immune, Frontier 2 auto-archived, 15/15 orphans recovered`;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 15: Research Off Stop, Stale Suggestion, Recruited joinedDay, Modal Medkit & Broken-Promise AI
+// ---------------------------------------------------------------------------
+function suite15ResearchOffSuggestionJoinedDayMedkitAndPromiseAI(): string {
+  return withSeededRandom(1505, () => {
+    // 15a. Research Off Instant Stop
+    const sRes = createCleanState('Research Off QA', 'temperate', 'classic', 'crashlanded');
+    sRes.nextEventAt = 99999;
+    const scholar = sRes.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    sRes.pawns = [scholar];
+    const deskX = 24;
+    const deskY = 18;
+    clearTileArea(sRes, deskX - 2, deskY - 2, deskX + 2, deskY + 2);
+    sRes.tiles[deskY][deskX].structure = { type: 'research_bench', hp: 110, maxHp: 110 };
+    markGridDirty(sRes);
+
+    scholar.x = deskX + 0.5;
+    scholar.y = deskY + 1.1;
+    scholar.food = 100;
+    scholar.rest = 100;
+    scholar.skills.intellectual = 10;
+    scholar.roles = {
+      builder: false,
+      miner: false,
+      grower: false,
+      cook: false,
+      doctor: false,
+      hauler: false,
+      researcher: true,
+    };
+    scholar.priorities = {
+      builder: 0,
+      miner: 0,
+      grower: 0,
+      cook: 0,
+      doctor: 0,
+      hauler: 0,
+      researcher: 1,
+    };
+    assertEqual(selectResearchTech(sRes, 'electricity'), true, 'Select electricity tech');
+    sRes.research.progress.electricity = 0;
+    scholar.job = { type: 'research', targetX: deskX, targetY: deskY, label: 'Researching' };
+
+    sRes.speed = 1;
+    for (let i = 0; i < 3; i++) {
+      stepSimulation(sRes, 0.1);
+    }
+    const rpAfter3 = sRes.research.progress.electricity;
+    assert(rpAfter3 > 0, `Research RP must increase over 3 ticks (got ${rpAfter3.toFixed(3)})`);
+
+    assertEqual(
+      setPawnPriority(sRes, scholar.id, 'researcher', 0),
+      true,
+      'setPawnPriority(researcher, 0) succeeds'
+    );
+    assertEqual(scholar.roles.researcher, false, 'researcher role disabled immediately');
+    assertEqual(scholar.job.type, 'idle', 'Active research job cancels immediately to idle');
+
+    for (let i = 0; i < 10; i++) {
+      stepSimulation(sRes, 0.1);
+    }
+    assertEqual(
+      sRes.research.progress.electricity,
+      rpAfter3,
+      '10 more ticks with Research Off must produce 0.00 additional RP'
+    );
+
+    // 15b. Stale Suggestion Auto-Clear
+    const sSug = createCleanState('Suggestion QA', 'temperate', 'classic', 'crashlanded');
+    sSug.nextEventAt = 99999;
+    const sugPawn = sSug.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    clearTileArea(sSug, 22, 16, 26, 20);
+    sSug.pendingSuggestion = {
+      id: 'sug_desk_qa',
+      pawnId: sugPawn.id,
+      pawnName: sugPawn.name,
+      message: 'Let us build a Research Desk to unlock Solar & Batteries!',
+      actionLabel: 'Build Research Desk',
+      actionKind: 'build_desk',
+      createdAt: sSug.gameTime,
+    };
+    // Place completed research_bench manually without clicking Approve
+    sSug.tiles[18][24].structure = { type: 'research_bench', hp: 110, maxHp: 110 };
+    markGridDirty(sSug);
+
+    sSug.speed = 1;
+    stepSimulation(sSug, 0.05);
+    assertEqual(
+      sSug.pendingSuggestion,
+      null,
+      'Stale build_desk suggestion must auto-clear to null once research_bench exists'
+    );
+    assert(
+      sugPawn.thoughts.some((t) => t.id === 'suggestion_fulfilled_build_desk' && t.moodDelta > 0),
+      'Suggesting pawn must receive positive acknowledgment thought when suggestion auto-clears'
+    );
+
+    // 15c. Recruited joinedDay & Backstory Preservation
+    const sArr = createCleanState('Arrival QA', 'temperate', 'classic', 'crashlanded');
+    sArr.nextEventAt = 99999;
+    sArr.day = 3;
+    triggerStorytellerEvent(sArr, 'wanderer');
+    assert(Boolean(sArr.pendingEvent), 'triggerStorytellerEvent(wanderer) must open pendingEvent');
+    const candId = sArr.pendingEvent!.candidate.id;
+    sArr.pendingEvent!.backstory = 'Orbital Cartographer';
+    sArr.pendingEvent!.candidate.backstory = 'Orbital Cartographer';
+
+    assertEqual(resolveArrivalEvent(sArr, 'accept'), true, 'resolveArrivalEvent(accept) succeeds');
+    const recruited = sArr.pawns.find((p) => p.id === candId);
+    assert(Boolean(recruited), 'Recruited stranger must be in state.pawns');
+    assertEqual(recruited!.faction, 'colony', 'Recruited stranger has colony faction');
+    assertEqual(
+      recruited!.lifeStats?.joinedDay,
+      3,
+      'Recruited stranger lifeStats.joinedDay must equal arrival day (3)'
+    );
+    assertEqual(
+      recruited!.backstory,
+      'Orbital Cartographer',
+      'Recruited stranger backstory must be preserved verbatim'
+    );
+
+    // 15d. Modal-Paused Medkit
+    const sMed = createCleanState('Modal Medkit QA', 'temperate', 'classic', 'crashlanded');
+    const patient = sMed.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    patient.hp = 50;
+    patient.maxHp = 100;
+    patient.bleeding = 0.6;
+    patient.medicalRecoveryUntil = 0;
+    sMed.resources.medicine = 3;
+    sMed.speed = 0;
+    sMed.pauseReason = 'modal';
+
+    assertEqual(
+      useFieldMedkit(sMed, patient.id),
+      true,
+      'useFieldMedkit must succeed when paused by modal (pauseReason === modal)'
+    );
+    assertEqual(sMed.resources.medicine, 2, 'Modal-paused medkit decrements medicine by 1');
+    assertEqual(patient.hp, 68, 'Modal-paused medkit increases HP by +18 (50 -> 68)');
+    assertEqual(patient.bleeding, 0, 'Modal-paused medkit stops bleeding');
+
+    // Control: manual pause still blocks medkit
+    patient.medicalRecoveryUntil = 0;
+    sMed.pauseReason = 'manual';
+    assertEqual(
+      useFieldMedkit(sMed, patient.id),
+      false,
+      'Control: manual pause (pauseReason === manual) still blocks useFieldMedkit'
+    );
+
+    // 15e. Broken-Promise AI Fallout
+    const sProm = createCleanState('Promise AI QA', 'temperate', 'classic', 'crashlanded');
+    sProm.nextEventAt = 99999;
+    const cols = sProm.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const [rescuer, saved] = cols;
+    clearTileArea(sProm, 20, 14, 28, 22);
+    saved.x = 24.5;
+    saved.y = 18.5;
+    // Place campfire + blueprint so utility AI has competing work & protest candidates
+    sProm.tiles[18][23].structure = { type: 'campfire', hp: 80, maxHp: 80 };
+    sProm.tiles[18][26].blueprint = { structure: 'wood_wall', progress: 0, workRequired: 2.0 };
+    markGridDirty(sProm);
+
+    assertEqual(recordRescueBond(sProm, rescuer, saved, addAlert), true, 'recordRescueBond succeeds');
+    sProm.day += 1;
+    stepLivingWorldDay(sProm, addAlert);
+    sProm.day += 1;
+    stepLivingWorldDay(sProm, addAlert);
+    assertEqual(sProm.owedLifeArc?.stage, 'quest_offered', 'Owed Life reaches quest_offered');
+
+    resolveOwedLifeOffer(sProm, 'promise');
+    assertEqual(sProm.owedLifeArc?.stage, 'promised', 'Owed Life reaches promised');
+    const deadline = sProm.owedLifeArc?.promiseDeadlineDay ?? sProm.day + 4;
+    assertEqual(deadline, sProm.day + 4, 'Promise deadline is day + 4');
+
+    // Advance past deadline without sending expedition
+    sProm.day = deadline + 1;
+    tickPromisesAndConsequences(sProm, addAlert);
+
+    assertEqual(sProm.owedLifeArc?.stage, 'broken', 'Expired promise transitions owedLifeArc to broken');
+    assert(
+      Boolean(saved.memories?.some((m) => m.kind === 'broken_promise')),
+      'Broken promise adds permanent broken_promise memory'
+    );
+
+    saved.food = 85;
+    saved.rest = 85;
+    saved.joy = 65;
+    saved.drafted = false;
+    saved.job = { type: 'idle', label: 'Idle' };
+    chooseUtilityJob(sProm, saved, 20, true);
+    assert(
+      Boolean(
+        saved.lastDecisionTrace?.some(
+          (t) =>
+            /Protesting broken promise/i.test(t.reason) || /Protesting broken promise/i.test(t.label)
+        )
+      ),
+      'chooseUtilityJob must reflect "Protesting broken promise" in lastDecisionTrace'
+    );
+
+    return `researchOff(+0.00RP), staleSuggestion cleared, joinedDay=3+backstory, modalMedkit(+18HP), brokenPromise trace verified`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Suite 16: Priority 7 — Long-Horizon Headless Simulation Benchmark (Day 10, 30, 100, 300)
+// ---------------------------------------------------------------------------
+function suite16LongHorizonBalancingBenchmark(): string {
+  resetStorage();
+
+  return withSeededRandom(1606, () => {
+    const s = createCleanState('Long Horizon', 'temperate', 'classic', 'crashlanded');
+    s.nextEventAt = 99999;
+
+    // Establish a sustainable base + Echo Colony for 300-day longitudinal simulation
+    const cx = Math.floor(s.width / 2);
+    const cy = Math.floor(s.height / 2);
+    clearTileArea(s, cx - 5, cy - 4, cx + 5, cy + 4);
+
+    // Enclosed shelter with 3 beds + hearth + dining + power + research desk
+    for (let x = cx - 3; x <= cx + 1; x++) {
+      s.tiles[cy - 3][x].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+      s.tiles[cy][x].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+    }
+    for (let y = cy - 2; y <= cy - 1; y++) {
+      s.tiles[y][cx - 3].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+      s.tiles[y][cx + 1].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+    }
+    s.tiles[cy][cx - 1].structure = { type: 'door', hp: 110, maxHp: 110 };
+    s.tiles[cy - 2][cx - 2].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    s.tiles[cy - 2][cx - 1].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    s.tiles[cy - 2][cx].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    s.tiles[cy + 1][cx - 2].structure = { type: 'campfire', hp: 80, maxHp: 80 };
+    s.tiles[cy + 1][cx - 1].structure = { type: 'table', hp: 90, maxHp: 90 };
+    s.tiles[cy + 1][cx + 1].structure = { type: 'research_bench', hp: 110, maxHp: 110 };
+    s.tiles[cy + 2][cx - 2].structure = { type: 'solar_panel', hp: 130, maxHp: 130 };
+    s.tiles[cy + 2][cx - 1].structure = { type: 'battery', hp: 100, maxHp: 100 };
+    s.tiles[cy + 2][cx + 2].structure = { type: 'turret', hp: 160, maxHp: 160, cooldown: 0 };
+    s.batteryCharge = 400;
+    markGridDirty(s);
+
+    // Attach a living Echo Colony so daily Echo simulation runs across all 300 days
+    s.echoColonies = [
+      {
+        id: 'echo_long_horizon',
+        name: 'Aurelia Sister',
+        biome: 'temperate',
+        dayFounded: 1,
+        dayArchived: 1,
+        population: 3,
+        wealth: 900,
+        goodwill: 60,
+        legacyBonus: 'Autonomous Echo Ally · Surplus Aid & Trade',
+        status: 'thriving',
+        leaderName: 'Elena',
+        leaderTrait: 'Kind',
+        remainingRoster: [
+          { name: 'Elena', trait: 'Kind', role: 'Scholar' },
+          { name: 'Marcus', trait: 'Hardy', role: 'Guard' },
+          { name: 'Sora', trait: 'Quick', role: 'Farmer' },
+        ],
+        stockpile: { wood: 80, steel: 70, stone: 40, meal: 24, medicine: 5, silver: 140 },
+        edicts: ['free_market'],
+        salvaged: false,
+        chronicle: ['Day 1: Elena assumed leadership of 3 settlers after Echo Migration.'],
+      },
+    ];
+
+    const deskX = cx + 1;
+    const deskY = cy + 1;
+    const cols = s.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const scholar = cols[0];
+    scholar.x = deskX + 0.5;
+    scholar.y = deskY + 1.1;
+    scholar.skills.intellectual = 10;
+    scholar.roles = {
+      builder: false,
+      miner: false,
+      grower: false,
+      cook: false,
+      doctor: false,
+      hauler: false,
+      researcher: true,
+    };
+    scholar.priorities = {
+      builder: 0,
+      miner: 0,
+      grower: 0,
+      cook: 0,
+      doctor: 0,
+      hauler: 0,
+      researcher: 1,
+    };
+    for (const c of cols) {
+      c.weapon = 'rifle';
+      c.hasArmor = true;
+    }
+
+    const techOrder: TechId[] = [
+      'electricity',
+      'stonecutting',
+      'medicine_craft',
+      'armory',
+      'precision_turrets',
+      'starship',
+    ];
+    selectResearchTech(s, 'electricity');
+
+    const countUnlockedTechs = () =>
+      TECH_TREE.filter((t) => Boolean(s.research.unlocked[t.id])).length;
+    const totalRpEarned = () =>
+      TECH_TREE.reduce((sum, t) => sum + (s.research.progress[t.id] ?? 0), 0);
+
+    const checkpoints = new Set([10, 30, 100, 300]);
+    const checkpointSummaries: string[] = [];
+    let rpAtDay10 = 0;
+
+    for (let day = 1; day <= 300; day++) {
+      s.day = day;
+      s.gameTime = (day - 1) * SECONDS_PER_DAY + 22.5; // Noon each day
+      s.hour = 12;
+      s.nextEventAt = s.gameTime + 99999;
+
+      if (day > 1) {
+        stepLivingWorldDay(s, addAlert);
+      }
+
+      // Ensure active tech stays queued as earlier techs unlock naturally
+      if (!s.research.activeTech) {
+        for (const tid of techOrder) {
+          if (!s.research.unlocked[tid] && selectResearchTech(s, tid)) {
+            break;
+          }
+        }
+      }
+
+      // Sustain living colony economy & run daily simulation ticks
+      s.resources.meal = Math.max(s.resources.meal, 15);
+      for (const c of cols) {
+        if (!c.dead) {
+          c.hp = c.maxHp;
+          c.downed = false;
+          c.bleeding = 0;
+          c.food = 90;
+          c.rest = 90;
+          c.mood = Math.max(c.mood, 65);
+        }
+      }
+      if (s.research.activeTech && !scholar.dead) {
+        scholar.x = deskX + 0.5;
+        scholar.y = deskY + 1.1;
+        scholar.path = [];
+        scholar.job = { type: 'research', targetX: deskX, targetY: deskY, label: 'Researching' };
+      }
+
+      // Run 5 ticks/day at 3x speed (dt=0.32s * 5 = 1.6s/day -> realistic ~1.1 RP/day pacing across 300 days)
+      s.speed = 3;
+      s.pendingEvent = null;
+      for (let t = 0; t < 5; t++) {
+        stepSimulation(s, 0.1);
+      }
+
+      // Day 2 pacing invariant: NOT all 6 techs done on Day 2!
+      if (day === 2) {
+        assert(
+          countUnlockedTechs() < 6,
+          `Research pacing failed: all 6 techs must NOT unlock by Day 2 (unlocked=${countUnlockedTechs()})`
+        );
+      }
+
+      if (checkpoints.has(day)) {
+        // Spawn a real checkpoint raid to validate pathfinding, stuckTimer & tick latency
+        s.pendingRaidNegotiation = null;
+        triggerStorytellerEvent(s, 'raid');
+        s.pendingRaidNegotiation = null;
+        s.speed = 1;
+
+        const burstTicks = 20;
+        const t0 = performance.now();
+        for (let t = 0; t < burstTicks; t++) {
+          s.speed = 1;
+          s.pendingEvent = null;
+          stepSimulation(s, 0.08);
+        }
+        const avgTickMs = (performance.now() - t0) / burstTicks;
+
+        // 1. 0 NaN coordinates across all pawns & projectiles
+        for (const p of s.pawns) {
+          assert(
+            Number.isFinite(p.x) && Number.isFinite(p.y) && !Number.isNaN(p.x) && !Number.isNaN(p.y),
+            `Day ${day}: Pawn ${p.id} has NaN/invalid coords (${p.x}, ${p.y})`
+          );
+        }
+        for (const proj of s.projectiles) {
+          assert(
+            Number.isFinite(proj.x) && Number.isFinite(proj.y),
+            `Day ${day}: Projectile ${proj.id} has NaN/invalid coords`
+          );
+        }
+
+        // 2. 0 negative or non-finite resources
+        for (const [k, val] of Object.entries(s.resources)) {
+          assert(
+            Number.isFinite(val) && val >= 0,
+            `Day ${day}: Resource ${k} must be finite & >= 0 (got ${val})`
+          );
+        }
+
+        // 3. 0 permanently stuck raiders (stuckTimer < 20)
+        const raiders = s.pawns.filter((p) => p.faction === 'raider' && !p.dead);
+        for (const r of raiders) {
+          assert(
+            (r.stuckTimer ?? 0) < 20,
+            `Day ${day}: Raider ${r.id} permanently stuck (stuckTimer=${r.stuckTimer})`
+          );
+        }
+
+        // 4. Echo Colony stockpiles non-negative and bounded (no runaway overflow)
+        for (const ec of s.echoColonies ?? []) {
+          const sp = ec.stockpile;
+          assert(Boolean(sp), `Day ${day}: Echo Colony ${ec.name} has stockpile`);
+          assert(sp!.wood >= 0 && sp!.wood <= 999, `Day ${day}: Echo wood bounded (${sp!.wood})`);
+          assert(sp!.steel >= 0 && sp!.steel <= 999, `Day ${day}: Echo steel bounded (${sp!.steel})`);
+          assert(sp!.stone >= 0 && sp!.stone <= 999, `Day ${day}: Echo stone bounded (${sp!.stone})`);
+          assert(sp!.meal >= 0 && sp!.meal <= 120, `Day ${day}: Echo meal bounded (${sp!.meal})`);
+          assert(sp!.medicine >= 0 && sp!.medicine <= 40, `Day ${day}: Echo medicine bounded (${sp!.medicine})`);
+          assert(sp!.silver >= 0 && sp!.silver <= 2500, `Day ${day}: Echo silver bounded (${sp!.silver})`);
+        }
+
+        // 5. Save payload size < 120 KB & avg tick time < 10 ms/tick
+        const saveRes = saveGame(s);
+        assertEqual(saveRes.ok, true, `Day ${day}: saveGame must succeed`);
+        const saveKb = (saveRes.bytes ?? 0) / 1024;
+        assert(
+          (saveRes.bytes ?? 0) < 120 * 1024,
+          `Day ${day}: Save payload must be < 120 KB (got ${saveKb.toFixed(1)} KB)`
+        );
+        assert(
+          avgTickMs < 10,
+          `Day ${day}: Average tick time must be < 10 ms/tick (got ${avgTickMs.toFixed(2)} ms)`
+        );
+
+        const unlocked = countUnlockedTechs();
+        if (day === 10) rpAtDay10 = totalRpEarned();
+
+        checkpointSummaries.push(
+          `D${day}(tech=${unlocked}/6, tick=${avgTickMs.toFixed(2)}ms, save=${saveKb.toFixed(1)}KB, echoPop=${s.echoColonies?.[0]?.population ?? 0})`
+        );
+
+        // Clear checkpoint raiders so subsequent days run cleanly without corpse buildup
+        s.pawns = s.pawns.filter((p) => p.faction !== 'raider');
+        s.projectiles = [];
+      }
+    }
+
+    // Verify steady research unlocks across mid/late game (Day 10 -> Day 300)
+    assert(
+      totalRpEarned() > rpAtDay10 + 150,
+      `Research must progress steadily from Day 10 (${rpAtDay10.toFixed(0)} RP) to Day 300 (${totalRpEarned().toFixed(0)} RP)`
+    );
+    assert(
+      countUnlockedTechs() >= 2,
+      `At least 2 techs should unlock over 300-day horizon (got ${countUnlockedTechs()}/6)`
+    );
+
+    return checkpointSummaries.join(' | ');
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Runner Export
 // ---------------------------------------------------------------------------
 
@@ -1201,6 +2347,12 @@ const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 8 (Part 14 Power Consistency — Reactor, Solar Flare & Turrets)', fn: suite8PowerReactorFlareTurrets },
   { name: 'Suite 9 (Explainable AI WHY? & Owed Life 3-Act Arc)', fn: suite9ExplainableAiAndOwedLife },
   { name: 'Suite 10 (Part 17 Performance Benchmark)', fn: suite10PerformanceBenchmark },
+  { name: 'Suite 11 (Expedition Depletion, Physical Cargo on Return & Zero Farming)', fn: suite11ExpeditionDepletionAndCargo },
+  { name: 'Suite 12 (Echo Colony Real Roster, 0-Survivor Ghost Outpost, Daily Sim & Refusal)', fn: suite12EchoColonyRealRosterSimAndRefusal },
+  { name: 'Suite 13 (Bulletproof Enemy Spawn, Sapper Breaching, Adaptive Raids & Tribute Counter)', fn: suite13EnemySpawnSapperAdaptiveAndTribute },
+  { name: 'Suite 14 (15-Slot Save Protection, Pin Immunity, Auto-Legacy Archiving & Orphan Recovery)', fn: suite14SaveSlotsPinLegacyAndOrphanRecovery },
+  { name: 'Suite 15 (Research Off Stop, Stale Suggestion, Recruited joinedDay, Modal Medkit & Broken-Promise AI)', fn: suite15ResearchOffSuggestionJoinedDayMedkitAndPromiseAI },
+  { name: 'Suite 16 (Priority 7 — Long-Horizon Headless Balancing: Day 10, 30, 100, 300)', fn: suite16LongHorizonBalancingBenchmark },
 ];
 
 export async function runAllTests() {
@@ -1208,7 +2360,7 @@ export async function runAllTests() {
   let assertionsPassed = 0;
   let assertionsFailed = 0;
 
-  console.log('Running RimFront Mobile Automated QA & Regression Suite (10 suites)...\n');
+  console.log(`Running RimFront Mobile Automated QA & Regression Suite (${SUITES.length} suites)...\n`);
 
   for (const suite of SUITES) {
     currentSuiteAssertions = 0;

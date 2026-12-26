@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   Check,
   Compass,
@@ -9,6 +10,7 @@ import {
   HeartPulse,
   Mountain,
   Music,
+  Pin,
   Play,
   Plus,
   Rocket,
@@ -36,9 +38,11 @@ import {
   importSaveJson,
   listSaveSlots,
   loadPlayerLegacy,
+  MAX_SAVE_SLOTS,
   PlayerLegacyProfile,
   SaveSlotMeta,
   SaveSlotPreviewPawn,
+  togglePinSaveSlot,
   updatePlayerProfile,
 } from '../game/storage';
 import { BiomeType, DifficultyType, Pawn, ScenarioType } from '../game/types';
@@ -306,13 +310,27 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
     setColonyName(pool[Math.floor(Math.random() * pool.length)]);
   };
 
+  const handleTogglePin = (slot: SaveSlotMeta) => {
+    sound.unlock();
+    sound.play('click');
+    const nowPinned = togglePinSaveSlot(slot.colonyId);
+    setSlots(listSaveSlots());
+    showToast(
+      'good',
+      nowPinned
+        ? `"${slot.colonyName}" pinned — protected from auto-archiving.`
+        : `"${slot.colonyName}" unpinned.`
+    );
+  };
+
   const handleDeleteSlot = (colonyId: string) => {
     deleteSaveSlot(colonyId);
     const updated = listSaveSlots();
     setSlots(updated);
+    setLegacy(loadPlayerLegacy());
     setConfirmDeleteId(null);
     sound.play('click');
-    showToast('good', 'Colony save slot deleted.');
+    showToast('good', 'Colony slot removed — chronicle preserved in Colony Legacy.');
     if (updated.length === 0 && view === 'colonies') {
       setView('new');
     }
@@ -356,8 +374,14 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
       if (result.ok) {
         const updated = listSaveSlots();
         setSlots(updated);
+        setLegacy(loadPlayerLegacy());
         setView('colonies');
-        showToast('good', 'Colony save imported cleanly!');
+        showToast(
+          'good',
+          result.archivedEvictedName
+            ? `Colony imported! "${result.archivedEvictedName}" was archived to Colony Legacy.`
+            : 'Colony save imported cleanly!'
+        );
       } else {
         showToast('warn', result.error ?? 'Invalid colony save file.');
       }
@@ -376,6 +400,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
 
   const primarySlot = slots[0] ?? null;
   const secondarySlots = slots.slice(1);
+  const slotsFull = slots.length >= MAX_SAVE_SLOTS;
+  const oldestUnpinnedSlot =
+    slots
+      .filter((s) => !s.pinned)
+      .sort((a, b) => (a.savedAt || 0) - (b.savedAt || 0))[0] ?? null;
   const scenarioDef = SCENARIOS.find((s) => s.id === selectedScenario) ?? SCENARIOS[0];
   const directorDef = DIRECTORS.find((d) => d.difficulty === selectedDifficulty) ?? DIRECTORS[1];
 
@@ -538,12 +567,14 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setView('colonies')}
-                  className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                  className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition rf-nums ${
                     view === 'colonies' ? 'rim-btn-brass' : 'text-[#AEC0C1] hover:text-[#F1EDE2]'
                   }`}
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>Colonies ({slots.length})</span>
+                  <span>
+                    Colonies ({slots.length} / {MAX_SAVE_SLOTS})
+                  </span>
                 </button>
               )}
               <button
@@ -636,6 +667,12 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#E8AD55]">
                         Active Frontier Save
                       </span>
+                      {primarySlot.pinned && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8AD55]/20 border border-[#E8AD55]/60 text-[#E8AD55]">
+                          <Pin className="w-3 h-3 fill-current" />
+                          Protected
+                        </span>
+                      )}
                       {primarySlot.hasBackup && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#71BD88]/20 border border-[#71BD88]/50 text-[#71BD88]">
                           <ShieldCheck className="w-3.5 h-3.5" />
@@ -721,7 +758,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                   <span className="text-[#F1EDE2]">{primarySlot.lastEvent}</span>
                 </div>
 
-                {/* Primary Hero CTA + Export / Delete */}
+                {/* Primary Hero CTA + Pin / Export / Delete */}
                 <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
                   <button
                     type="button"
@@ -729,7 +766,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       sound.unlock();
                       onContinueSlot(primarySlot.colonyId);
                     }}
-                    className="flex-1 min-w-[168px] min-h-[48px] px-3.5 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-sm sm:text-base font-bold uppercase tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-2"
+                    className="flex-1 min-w-[168px] min-h-[48px] px-3 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-sm sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
                   >
                     <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current shrink-0" />
                     <span>CONTINUE COLONY</span>
@@ -737,12 +774,35 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
 
                   <button
                     type="button"
+                    onClick={() => handleTogglePin(primarySlot)}
+                    className={`min-h-[48px] min-w-[44px] px-3 rounded-xl text-xs font-bold whitespace-nowrap flex items-center justify-center gap-1.5 shrink-0 border transition ${
+                      primarySlot.pinned
+                        ? 'bg-[#2C281E] border-[#E8AD55] text-[#E8AD55]'
+                        : 'rim-btn-steel text-[#AEC0C1] hover:text-[#E8AD55]'
+                    }`}
+                    title={primarySlot.pinned ? 'Unpin Colony' : 'Pin & Protect Colony'}
+                    aria-label={
+                      primarySlot.pinned
+                        ? `Unpin ${primarySlot.colonyName}`
+                        : `Pin and protect ${primarySlot.colonyName}`
+                    }
+                    aria-pressed={Boolean(primarySlot.pinned)}
+                  >
+                    <Pin className={`w-4 h-4 shrink-0 ${primarySlot.pinned ? 'fill-current' : ''}`} />
+                    <span className="hidden sm:inline">
+                      {primarySlot.pinned ? 'Protected' : 'Pin'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => handleExportSlot(primarySlot)}
-                    className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold whitespace-nowrap flex items-center gap-1.5 shrink-0"
+                    className="min-h-[48px] min-w-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold whitespace-nowrap flex items-center justify-center gap-1.5 shrink-0"
                     title="Export Save JSON"
+                    aria-label={`Export ${primarySlot.colonyName}`}
                   >
                     <Download className="w-4 h-4 text-[#65B5CE] shrink-0" />
-                    <span className="hidden xs:inline sm:inline">Export</span>
+                    <span className="hidden sm:inline">Export</span>
                   </button>
 
                   {confirmDeleteId === primarySlot.colonyId ? (
@@ -766,7 +826,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(primarySlot.colonyId)}
-                      className="min-h-[48px] min-w-[44px] px-3 rounded-xl rim-btn-steel text-[#F08076] hover:border-[#E56358] flex items-center justify-center"
+                      className="min-h-[48px] min-w-[44px] px-3 rounded-xl rim-btn-steel text-[#F08076] hover:border-[#E56358] flex items-center justify-center shrink-0"
                       aria-label={`Delete ${primarySlot.colonyName}`}
                     >
                       <Trash2 className="w-4 h-4" />
@@ -778,11 +838,13 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
               {/* Secondary Save Slots List */}
               {secondarySlots.length > 0 && (
                 <section className="rim-panel rounded-2xl p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h3 className="rim-display text-sm font-bold uppercase tracking-[0.1em] text-[#AEC0C1]">
                       Other Saved Colonies ({secondarySlots.length})
                     </h3>
-                    <span className="text-[11px] text-[#AEC0C1]">Up to 5 local slots</span>
+                    <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                      {slots.length} / {MAX_SAVE_SLOTS} local slots
+                    </span>
                   </div>
 
                   <div className="space-y-2">
@@ -796,6 +858,12 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             <span className="text-sm font-bold text-[#F1EDE2] truncate">
                               {slot.colonyName}
                             </span>
+                            {slot.pinned && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8AD55]/20 border border-[#E8AD55]/60 text-[#E8AD55]">
+                                <Pin className="w-3 h-3 fill-current" />
+                                Protected
+                              </span>
+                            )}
                             {slot.hasBackup && (
                               <span className="text-[11px] font-bold text-[#71BD88] inline-flex items-center gap-0.5">
                                 <ShieldCheck className="w-3.5 h-3.5" /> Safe
@@ -819,6 +887,24 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                           >
                             <Play className="w-3.5 h-3.5 fill-current" />
                             Load
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePin(slot)}
+                            className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center border transition ${
+                              slot.pinned
+                                ? 'bg-[#2C281E] border-[#E8AD55] text-[#E8AD55]'
+                                : 'rim-btn-steel text-[#AEC0C1] hover:text-[#E8AD55]'
+                            }`}
+                            title={slot.pinned ? 'Unpin Colony' : 'Pin & Protect Colony'}
+                            aria-label={
+                              slot.pinned
+                                ? `Unpin ${slot.colonyName}`
+                                : `Pin and protect ${slot.colonyName}`
+                            }
+                            aria-pressed={Boolean(slot.pinned)}
+                          >
+                            <Pin className={`w-4 h-4 ${slot.pinned ? 'fill-current' : ''}`} />
                           </button>
                           <button
                             type="button"
@@ -973,6 +1059,45 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         {/* ================================================================ */}
         {view === 'new' && (
           <main className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4 flex-1 items-start">
+            {slotsFull && (
+              <div
+                role="alert"
+                className="lg:col-span-2 rounded-2xl bg-[#332514]/95 border border-[#F1A543]/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertTriangle className="w-5 h-5 text-[#F1A543] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 text-xs">
+                    <div className="font-bold text-[#F1A543] rf-nums">
+                      All {MAX_SAVE_SLOTS} Local Save Slots Full ({slots.length} / {MAX_SAVE_SLOTS})
+                    </div>
+                    {oldestUnpinnedSlot ? (
+                      <p className="text-[#F1EDE2]/90 leading-relaxed">
+                        Launching a new colony will automatically archive your oldest unpinned save{' '}
+                        <strong className="text-[#E8AD55]">
+                          &ldquo;{oldestUnpinnedSlot.colonyName}&rdquo; (Day {oldestUnpinnedSlot.day})
+                        </strong>{' '}
+                        into Colony Legacy so its record is permanently preserved. Pin it to keep
+                        its slot, or delete another colony first.
+                      </p>
+                    ) : (
+                      <p className="text-[#F1EDE2]/90 leading-relaxed">
+                        All {MAX_SAVE_SLOTS} local save slots are currently pinned and protected. No
+                        pinned colony will be evicted — unpin or delete a slot if you want to stay
+                        within {MAX_SAVE_SLOTS} slots.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setView('colonies')}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[#2C281E] border border-[#F1A543]/70 text-[#F1A543] hover:bg-[#3D3322] text-xs font-bold shrink-0 transition"
+                >
+                  Manage Slots
+                </button>
+              </div>
+            )}
+
             {/* LEFT: Colony Name, Biome, AI Director, Scenario */}
             <section className="rim-panel rounded-2xl p-4 space-y-4">
               {/* Colony Name + Import */}
@@ -1463,6 +1588,19 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                           <span className="text-[#AEC0C1]">·</span>
                           <span>{arch.techsUnlocked.length}/6 Techs</span>
                         </div>
+
+                        {arch.memorials && arch.memorials.length > 0 && (
+                          <div className="text-[11px] text-[#AEC0C1]">
+                            <span className="text-[#F08076] font-bold">
+                              Memorials ({arch.memorials.length}):
+                            </span>{' '}
+                            {arch.memorials
+                              .slice(0, 4)
+                              .map((m) => m.name)
+                              .join(', ')}
+                            {arch.memorials.length > 4 ? ` +${arch.memorials.length - 4}` : ''}
+                          </div>
+                        )}
 
                         {arch.epitaph && (
                           <p className="text-xs italic text-[#AEC0C1] border-t border-[#AEC0C1]/15 pt-1.5">

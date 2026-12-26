@@ -3,6 +3,8 @@ import {
   BodyPartSlot,
   BodyPartState,
   EchoColonyRecord,
+  EchoColonyStockpile,
+  EdictId,
   Expedition,
   FactionId,
   FactionState,
@@ -11,6 +13,7 @@ import {
   PawnLifeStats,
   ResourceType,
   SeasonType,
+  WeaponType,
   WorldNode,
 } from '../types';
 import {
@@ -18,6 +21,7 @@ import {
   COLONIST_FIRST_NAMES,
   DAYS_PER_SEASON,
   HAIR_COLORS,
+  SECONDS_PER_DAY,
   SHIRT_COLORS,
   SKIN_TONES,
   TRAIT_POOL,
@@ -33,6 +37,44 @@ import { sound } from '../sound';
 
 const MIN_MARKET_MULT = 0.82;
 const MAX_MARKET_MULT = 1.25;
+const EXPEDITION_RETURN_SEC = 16;
+
+export interface PendingExpeditionCargo {
+  resources?: Partial<Record<ResourceType, number>>;
+  weapons?: Partial<Record<WeaponType, number>>;
+  delivered?: boolean;
+}
+
+type ExpeditionWithCargo = Expedition & {
+  pendingLoot?: PendingExpeditionCargo;
+  claimId?: string;
+};
+
+type WorldNodeWithClaims = WorldNode & {
+  claimedIds?: string[];
+};
+
+export function getExpeditionTravelEstimate(distanceDays: number): {
+  outboundSec: number;
+  returnSec: number;
+  roundTripSec: number;
+  outboundHours: number;
+  returnHours: number;
+  roundTripHours: number;
+} {
+  const outboundSec = Math.max(22, distanceDays * 28);
+  const returnSec = EXPEDITION_RETURN_SEC;
+  const roundTripSec = outboundSec + returnSec;
+  const secPerHour = SECONDS_PER_DAY / 24;
+  return {
+    outboundSec,
+    returnSec,
+    roundTripSec,
+    outboundHours: Number((outboundSec / secPerHour).toFixed(1)),
+    returnHours: Number((returnSec / secPerHour).toFixed(1)),
+    roundTripHours: Number((roundTripSec / secPerHour).toFixed(1)),
+  };
+}
 
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
@@ -168,6 +210,152 @@ function createRescuedKinPawn(state: GameState, savedName: string, x: number, y:
   };
 }
 
+function pushEchoChronicle(echo: EchoColonyRecord, entry: string) {
+  if (!echo.chronicle) echo.chronicle = [];
+  echo.chronicle.push(entry);
+  if (echo.chronicle.length > 12) {
+    echo.chronicle = echo.chronicle.slice(-12);
+  }
+}
+
+export function ensureEchoStockpile(echo: EchoColonyRecord): EchoColonyStockpile {
+  if (echo.stockpile) {
+    echo.stockpile.wood = Math.max(0, Math.round(echo.stockpile.wood || 0));
+    echo.stockpile.steel = Math.max(0, Math.round(echo.stockpile.steel || 0));
+    echo.stockpile.stone = Math.max(0, Math.round(echo.stockpile.stone || 0));
+    echo.stockpile.meal = Math.max(0, Math.round(echo.stockpile.meal || 0));
+    echo.stockpile.medicine = Math.max(0, Math.round(echo.stockpile.medicine || 0));
+    echo.stockpile.silver = Math.max(0, Math.round(echo.stockpile.silver || 0));
+    return echo.stockpile;
+  }
+  // Cleanly migrate legacy saves missing a stockpile snapshot using modest wealth-derived reserves
+  const isEmptyAbandoned = (echo.status === 'abandoned' || echo.population <= 0) && Boolean(echo.salvaged);
+  if (isEmptyAbandoned) {
+    echo.stockpile = { wood: 0, steel: 0, stone: 0, meal: 0, medicine: 0, silver: 0 };
+    return echo.stockpile;
+  }
+  const w = Math.max(0, echo.wealth || 0);
+  echo.stockpile = {
+    wood: Math.min(200, Math.round(w * 0.08)),
+    steel: Math.min(180, Math.round(w * 0.05)),
+    stone: Math.min(140, Math.round(w * 0.04)),
+    meal: Math.min(40, Math.max(echo.population * 2, Math.round(w * 0.008))),
+    medicine: Math.min(12, Math.round(w * 0.003)),
+    silver: Math.min(350, Math.round(w * 0.12)),
+  };
+  return echo.stockpile;
+}
+
+export function formatStockpileSummary(sp: EchoColonyStockpile): string {
+  const parts: string[] = [];
+  if (sp.wood > 0) parts.push(`${sp.wood} Wood`);
+  if (sp.steel > 0) parts.push(`${sp.steel} Steel`);
+  if (sp.stone > 0) parts.push(`${sp.stone} Stone`);
+  if (sp.meal > 0) parts.push(`${sp.meal} Meals`);
+  if (sp.medicine > 0) parts.push(`${sp.medicine} Medicine`);
+  if (sp.silver > 0) parts.push(`${sp.silver} Silver`);
+  return parts.length > 0 ? parts.join(', ') : 'Empty storerooms (0 supplies)';
+}
+
+export function findEchoForNode(
+  state: GameState,
+  node: Pick<WorldNode, 'id' | 'name'>
+): EchoColonyRecord | undefined {
+  const echos = state.echoColonies ?? [];
+  return echos.find(
+    (e) =>
+      `node_${e.id}` === node.id ||
+      `node_echo_${e.id}` === node.id ||
+      e.name === node.name ||
+      `${e.name} (Your Legacy)` === node.name ||
+      `${e.name} (Abandoned Outpost)` === node.name ||
+      node.name.startsWith(`${e.name} (`)
+  );
+}
+
+function findFactionForEcho(
+  state: GameState,
+  echo: EchoColonyRecord
+): FactionState | undefined {
+  const factions = state.factions ?? [];
+  return factions.find(
+    (f) =>
+      f.id === `echo_${echo.id}` ||
+      f.id === echo.id ||
+      (Boolean(f.isEchoColony) && (f.name === echo.name || f.name.startsWith(`${echo.name} (`)))
+  );
+}
+
+function getPrimaryRoleLabel(pawn: Pawn): string {
+  const skillRoles: Array<[keyof Pawn['skills'], string]> = [
+    ['shooting', 'Guard'],
+    ['melee', 'Brawler'],
+    ['construction', 'Builder'],
+    ['mining', 'Miner'],
+    ['growing', 'Farmer'],
+    ['cooking', 'Cook'],
+    ['medical', 'Medic'],
+    ['intellectual', 'Scholar'],
+  ];
+  let bestLabel = 'Settler';
+  let bestVal = -1;
+  for (const [key, label] of skillRoles) {
+    const val = pawn.skills[key] ?? 0;
+    if (val > bestVal) {
+      bestVal = val;
+      bestLabel = label;
+    }
+  }
+  return bestLabel;
+}
+
+function echoDayHash(id: string, day: number): number {
+  let hash = day * 37 + 17;
+  for (let i = 0; i < id.length; i++) {
+    hash = (hash * 31 + id.charCodeAt(i)) % 10000;
+  }
+  return Math.abs(hash) % 100;
+}
+
+function syncEchoColonyWorldLinks(state: GameState, echo: EchoColonyRecord) {
+  const isAbandoned = echo.status === 'abandoned' || echo.population <= 0;
+  const isDepleted = isAbandoned && Boolean(echo.salvaged);
+
+  const faction = findFactionForEcho(state, echo);
+  if (faction) {
+    faction.name = isAbandoned ? `${echo.name} (Abandoned Outpost)` : `${echo.name} (Legacy)`;
+    faction.color = isAbandoned ? '#94a3b8' : '#34d399';
+    faction.goodwill = isAbandoned ? 0 : Math.max(-100, Math.min(100, Math.round(echo.goodwill)));
+    faction.strength = isAbandoned ? 0 : Math.max(2, Math.min(10, Math.round(echo.population * 1.1)));
+    faction.description = isAbandoned
+      ? `Your archived outpost from Day ${echo.dayFounded}–${echo.dayArchived} (${echo.biome}). Uninhabited ghost settlement.`
+      : `Autonomous Echo Colony (${echo.biome}). Led by ${echo.leaderName ?? 'Settlers'} · ${echo.population} pop · ${echo.status === 'struggling' ? 'Struggling' : 'Thriving'}.`;
+  }
+
+  const node = state.worldNodes?.find(
+    (n) =>
+      n.kind === 'echo_city' &&
+      (`node_${echo.id}` === n.id ||
+        `node_echo_${echo.id}` === n.id ||
+        n.name === echo.name ||
+        n.name.startsWith(`${echo.name} (`))
+  );
+  if (node) {
+    node.name = isAbandoned ? `${echo.name} (Abandoned Outpost)` : `${echo.name} (Your Legacy)`;
+    if (isDepleted) {
+      node.resolved = true;
+      node.clueText = `Empty ruins of ${echo.name}. All leftover supplies have already been salvaged.`;
+      node.rewardSummary = 'Site depleted — nothing remains to recover.';
+    } else if (isAbandoned) {
+      node.clueText = `Silent abandoned outpost (${echo.biome}). No colonists remain — leftover storeroom supplies may still be salvaged.`;
+      node.rewardSummary = 'Salvage real leftover storeroom stockpile or raise a Frontier Monument';
+    } else {
+      node.clueText = `Autonomous settlement led by ${echo.leaderName ?? 'Settlers'} (${echo.population} citizens · ${echo.status === 'struggling' ? 'Struggling' : 'Thriving'} · Goodwill ${echo.goodwill >= 0 ? '+' : ''}${echo.goodwill}).`;
+      node.rewardSummary = 'Real Surplus Aid (4d cooldown), Fair Barter, or Diplomatic Alliance';
+    }
+  }
+}
+
 export function createInitialFactions(echoColonies?: EchoColonyRecord[]): FactionState[] {
   const base: FactionState[] = [
     {
@@ -209,14 +397,17 @@ export function createInitialFactions(echoColonies?: EchoColonyRecord[]): Factio
   ];
   if (echoColonies && echoColonies.length > 0) {
     for (const ec of echoColonies) {
+      const isAbandoned = ec.status === 'abandoned' || ec.population <= 0;
       base.push({
         id: `echo_${ec.id}`,
-        name: `${ec.name} (Legacy)`,
+        name: isAbandoned ? `${ec.name} (Abandoned Outpost)` : `${ec.name} (Legacy)`,
         kind: 'echo_colony',
-        color: '#34d399',
-        goodwill: ec.goodwill,
-        strength: Math.max(4, Math.min(10, Math.round(ec.population * 1.1))),
-        description: `Your previous colony from Day ${ec.dayFounded}–${ec.dayArchived} (${ec.biome}). Sends supply caravans or reinforcements!`,
+        color: isAbandoned ? '#94a3b8' : '#34d399',
+        goodwill: isAbandoned ? 0 : ec.goodwill,
+        strength: isAbandoned ? 0 : Math.max(2, Math.min(10, Math.round(ec.population * 1.1))),
+        description: isAbandoned
+          ? `Your archived outpost from Day ${ec.dayFounded}–${ec.dayArchived} (${ec.biome}). Uninhabited ghost settlement.`
+          : `Autonomous Echo Colony from Day ${ec.dayFounded}–${ec.dayArchived} (${ec.biome}). Led by ${ec.leaderName ?? 'Settlers'} (${ec.population} pop · ${ec.status === 'struggling' ? 'Struggling' : 'Thriving'}).`,
         isEchoColony: true,
       });
     }
@@ -329,19 +520,29 @@ export function createWorldNodes(echoColonies?: EchoColonyRecord[]): WorldNode[]
   ];
   if (echoColonies && echoColonies.length > 0) {
     echoColonies.forEach((ec, i) => {
+      const isAbandoned = ec.status === 'abandoned' || ec.population <= 0;
+      const isDepleted = isAbandoned && Boolean(ec.salvaged);
       nodes.push({
-        id: `node_echo_${ec.id}`,
-        name: `${ec.name} (Your Legacy)`,
+        id: `node_${ec.id}`,
+        name: isAbandoned ? `${ec.name} (Abandoned Outpost)` : `${ec.name} (Your Legacy)`,
         kind: 'echo_city',
         x: 48 + (i % 3) * 14,
         y: 80 - Math.floor(i / 3) * 12,
         distanceDays: 1,
         risk: 'low',
-        mysteryStage: 0,
-        clueText: `Your archived settlement (${ec.population} citizens, $${ec.wealth} wealth). Visit to request aid!`,
+        mysteryStage: isDepleted ? 2 : 0,
+        clueText: isAbandoned
+          ? isDepleted
+            ? `Empty ruins of ${ec.name}. All leftover supplies have already been salvaged.`
+            : `Silent abandoned outpost (${ec.biome}). No colonists remain — leftover storeroom supplies may still be salvaged.`
+          : `Autonomous settlement led by ${ec.leaderName ?? 'Settlers'} (${ec.population} citizens · ${ec.status === 'struggling' ? 'Struggling' : 'Thriving'}).`,
         discovered: true,
-        resolved: false,
-        rewardSummary: 'Allied Supply Drop, Tech Exchange or Trade Waystation',
+        resolved: isDepleted,
+        rewardSummary: isAbandoned
+          ? isDepleted
+            ? 'Site depleted — nothing remains to recover.'
+            : 'Salvage real leftover storeroom stockpile or raise a Frontier Monument'
+          : 'Real Surplus Aid (4d cooldown), Fair Barter, or Diplomatic Alliance',
       });
     });
   }
@@ -484,17 +685,52 @@ export function stepLivingWorldDay(
   state.worldNews.unshift(headline);
   if (state.worldNews.length > 14) state.worldNews.length = 14;
 
-  // Echo Colony friendly tribute / aid if allied!
-  const echoAlly = state.factions.find((f) => f.isEchoColony && f.goodwill >= 35);
-  if (echoAlly && state.day % 3 === 0) {
-    state.resources.silver += 35;
-    state.resources.meal += 3;
-    pushAlertFn(
-      state,
-      `Supply Pod from ${echoAlly.name}!`,
-      `Your legacy settlement dropped +35 Silver & +3 Meals to support your Drift-7 expansion!`,
-      'good'
-    );
+  // Advance autonomous Echo Colonies once per day (idempotent per day)
+  tickEchoColonies(state);
+
+  // Echo Colony friendly supply drop ONLY from thriving, living, allied Echo Colonies with real surplus!
+  if (state.day % 3 === 0 && state.echoColonies && state.echoColonies.length > 0) {
+    const donor = state.echoColonies.find((ec) => {
+      if (ec.status === 'abandoned' || ec.population <= 0 || ec.status === 'struggling') return false;
+      if (ec.goodwill < 35) return false;
+      const edicts = (ec.edicts ?? []) as string[];
+      if (edicts.includes('martial_law') && ec.goodwill < 50) return false;
+      if (ec.lastAidDay !== undefined && state.day - ec.lastAidDay < 4) return false;
+      const sp = ensureEchoStockpile(ec);
+      return sp.silver >= 50 || (sp.meal >= ec.population * 3 + 3 && sp.steel >= 15);
+    });
+    if (donor) {
+      const sp = ensureEchoStockpile(donor);
+      const sendSilver = sp.silver >= 50 ? Math.min(35, Math.floor(sp.silver * 0.2)) : 0;
+      const sendMeal =
+        sp.meal >= donor.population * 3 + 2
+          ? Math.min(3, Math.floor((sp.meal - donor.population * 2) * 0.25))
+          : 0;
+      if (sendSilver > 0 || sendMeal > 0) {
+        sp.silver -= sendSilver;
+        sp.meal -= sendMeal;
+        donor.lastAidDay = state.day;
+        state.resources.silver += sendSilver;
+        state.resources.meal += sendMeal;
+        const sentParts: string[] = [];
+        if (sendSilver > 0) sentParts.push(`+${sendSilver} Silver`);
+        if (sendMeal > 0) sentParts.push(`+${sendMeal} Meals`);
+        const deductParts: string[] = [];
+        if (sendSilver > 0) deductParts.push(`-${sendSilver} Silver`);
+        if (sendMeal > 0) deductParts.push(`-${sendMeal} Meals`);
+        pushEchoChronicle(
+          donor,
+          `Day ${state.day}: ${donor.leaderName ?? donor.name} dispatched allied supply pod (${deductParts.join(', ')} from storeroom) to ${state.colonyName}.`
+        );
+        syncEchoColonyWorldLinks(state, donor);
+        pushAlertFn(
+          state,
+          `Supply Pod from ${donor.name}!`,
+          `${donor.leaderName ?? donor.name} sent ${sentParts.join(' & ')} from their real surplus to support ${state.colonyName}!`,
+          'good'
+        );
+      }
+    }
   }
 
   // Mayor Election once colony hits 4+ colonists
@@ -576,6 +812,234 @@ export function stepLivingWorldDay(
   }
 }
 
+export function tickEchoColonies(state: GameState): void {
+  const echos = state.echoColonies ?? [];
+  if (echos.length === 0) return;
+
+  for (const echo of echos) {
+    if (echo.lastSimulatedDay === state.day) continue;
+    echo.lastSimulatedDay = state.day;
+
+    const sp = ensureEchoStockpile(echo);
+    if (!echo.chronicle) echo.chronicle = [];
+    if (!echo.edicts) echo.edicts = [];
+
+    // Branch A: Abandoned ghost outpost
+    if (echo.status === 'abandoned' || echo.population <= 0) {
+      echo.population = 0;
+      echo.status = 'abandoned';
+      echo.leaderName = null;
+      echo.leaderTrait = undefined;
+      echo.goodwill = 0;
+      echo.legacyBonus = 'Abandoned Outpost (Leftover Stockpile Only)';
+
+      const roll = echoDayHash(echo.id, state.day);
+      if (!echo.salvaged && sp.meal > 0 && roll < 22) {
+        sp.meal = Math.max(0, sp.meal - 1);
+        pushEchoChronicle(
+          echo,
+          `Day ${state.day}: Weather and wandering scavengers claimed 1 leftover meal from the silent storeroom.`
+        );
+      }
+
+      syncEchoColonyWorldLinks(state, echo);
+      continue;
+    }
+
+    // Branch B: Living autonomous Echo Colony
+    const edictNames = echo.edicts as string[];
+    const hasRationing = edictNames.includes('rationing');
+    const hasGenerousRations = edictNames.includes('generous_rations');
+    const hasOvertime = edictNames.includes('overtime');
+    const hasMartialLaw = edictNames.includes('martial_law');
+    const hasFreeMarket = edictNames.includes('free_market') || edictNames.includes('open_hospitality');
+    const hasFestivals = edictNames.includes('festivals');
+
+    // Ensure living roster exists for leadership succession on legacy saves
+    if (!echo.remainingRoster || echo.remainingRoster.length === 0) {
+      const roles = ['Builder', 'Farmer', 'Guard', 'Medic', 'Miner', 'Cook'];
+      echo.remainingRoster = [];
+      for (let i = 0; i < Math.min(12, echo.population); i++) {
+        const name =
+          i === 0 && echo.leaderName
+            ? echo.leaderName
+            : COLONIST_FIRST_NAMES[(i * 7 + echo.name.length) % COLONIST_FIRST_NAMES.length];
+        const trait = TRAIT_POOL[(i * 3 + echo.name.length) % TRAIT_POOL.length]?.name ?? 'Steady';
+        echo.remainingRoster.push({ name, trait, role: roles[i % roles.length] });
+      }
+    }
+    if (!echo.leaderName) {
+      echo.leaderName = echo.remainingRoster[0]?.name ?? 'Settlement Elder';
+      echo.leaderTrait = echo.remainingRoster[0]?.trait;
+    }
+
+    const pop = echo.population;
+
+    // 1. Daily food production vs consumption based on biome & edicts
+    const biomeFoodRate = echo.biome === 'temperate' ? 2.4 : echo.biome === 'desert' ? 1.8 : 1.5;
+    const foodProduced = Math.round(pop * biomeFoodRate);
+    const eatRate = hasRationing ? 1.2 : hasGenerousRations ? 2.1 : 1.8;
+    const foodConsumed = Math.round(pop * eatRate);
+    sp.meal = Math.max(0, Math.min(120, sp.meal + foodProduced - foodConsumed));
+
+    // 2. Daily wood / steel / silver real production
+    const thrivingFactor = echo.status === 'struggling' ? 0.5 : 1;
+    const overtimeMult = hasOvertime ? 1.3 : 1;
+    sp.steel = Math.min(999, sp.steel + Math.round(pop * 2 * thrivingFactor * overtimeMult));
+    sp.wood = Math.min(999, sp.wood + Math.round(pop * 3 * thrivingFactor * overtimeMult));
+    sp.silver = Math.min(
+      2500,
+      sp.silver + Math.round(pop * 4 * thrivingFactor) + (hasFreeMarket ? 6 : 0)
+    );
+    if (echo.status !== 'struggling' && state.day % 2 === 0) {
+      sp.stone = Math.min(999, sp.stone + Math.max(2, Math.round(pop * 1.2)));
+    }
+    if (echo.status !== 'struggling' && state.day % 3 === 0) {
+      sp.medicine = Math.min(40, sp.medicine + 1);
+    }
+
+    // 3. Edict goodwill effects
+    let gwDelta = 0;
+    if (hasRationing) gwDelta -= 1;
+    if (hasOvertime) gwDelta -= 1;
+    if (hasMartialLaw) gwDelta -= 2;
+    if (hasGenerousRations || hasFreeMarket) gwDelta += 1;
+    if (hasFestivals) gwDelta += 2;
+    echo.goodwill = Math.max(-100, Math.min(100, Math.round(echo.goodwill + gwDelta)));
+
+    // 4. Deterministic-feeling periodic autonomous events every 3-5 days
+    const hash = echoDayHash(echo.id, state.day);
+    const cadence = 3 + (echo.name.length % 3); // 3, 4, or 5 days
+    if (state.day >= 2 && (state.day + echo.name.length) % cadence === 0) {
+      if (hash < 38 && (sp.wood >= 25 || sp.steel >= 18)) {
+        // Trade caravan visits: converts real surplus wood/steel into real silver
+        const soldWood = sp.wood >= 25 ? Math.min(35, Math.floor(sp.wood * 0.3)) : 0;
+        const soldSteel = sp.steel >= 18 ? Math.min(20, Math.floor(sp.steel * 0.25)) : 0;
+        const earnedSilver = soldWood * 2 + soldSteel * 4;
+        if (earnedSilver > 0) {
+          sp.wood -= soldWood;
+          sp.steel -= soldSteel;
+          sp.silver = Math.min(2500, sp.silver + earnedSilver);
+          const goods: string[] = [];
+          if (soldWood > 0) goods.push(`${soldWood} Wood`);
+          if (soldSteel > 0) goods.push(`${soldSteel} Steel`);
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Trade caravan bought ${goods.join(' & ')} for +${earnedSilver} Silver.`
+          );
+        }
+      } else if (hash < 72) {
+        // Raider skirmish! Martial law or steel defenses reduce losses; struggling settlements risk casualties & leadership succession
+        const wellDefended = hasMartialLaw || sp.steel >= 55;
+        const steelLost = Math.min(sp.steel, wellDefended ? 10 : 18);
+        const medLost = Math.min(sp.medicine, wellDefended ? 1 : 2);
+        sp.steel -= steelLost;
+        sp.medicine -= medLost;
+
+        const suffersCasualty =
+          !wellDefended && (echo.status === 'struggling' || sp.meal < pop * 2 || hash >= 58);
+
+        if (suffersCasualty) {
+          echo.population = Math.max(0, echo.population - 1);
+          const leaderHit = echo.population === 0 || hash % 3 === 0;
+          let fallenName = 'a defender';
+          if (echo.remainingRoster.length > 0) {
+            const fallenIdx = leaderHit
+              ? Math.max(
+                  0,
+                  echo.remainingRoster.findIndex((r) => r.name === echo.leaderName)
+                )
+              : echo.remainingRoster.length - 1;
+            const [fallen] = echo.remainingRoster.splice(fallenIdx, 1);
+            fallenName = fallen?.name ?? fallenName;
+          }
+
+          if (echo.population <= 0) {
+            echo.population = 0;
+            echo.remainingRoster = [];
+            echo.leaderName = null;
+            echo.leaderTrait = undefined;
+            echo.status = 'abandoned';
+            echo.goodwill = 0;
+            echo.salvaged = false;
+            echo.legacyBonus = 'Abandoned Outpost (Leftover Stockpile Only)';
+            pushEchoChronicle(
+              echo,
+              `Day ${state.day}: Raider assault claimed ${fallenName}, the last defender. ${echo.name} fell silent and is now abandoned.`
+            );
+          } else if (fallenName === echo.leaderName || leaderHit) {
+            const successor = echo.remainingRoster[0];
+            echo.leaderName = successor?.name ?? 'Council Elder';
+            echo.leaderTrait = successor?.trait;
+            pushEchoChronicle(
+              echo,
+              `Day ${state.day}: Leader ${fallenName} fell in a raider skirmish (-${steelLost} Steel). ${echo.leaderName} assumed leadership (${echo.population} settlers remain).`
+            );
+          } else {
+            pushEchoChronicle(
+              echo,
+              `Day ${state.day}: Raider skirmish cost ${fallenName} and ${steelLost} Steel (${echo.population} settlers remain).`
+            );
+          }
+        } else {
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: ${hasMartialLaw ? 'Frontier Militia' : 'Settler guards'} repelled a raider probe (-${steelLost} Steel${medLost > 0 ? `, -${medLost} Med` : ''}).`
+          );
+        }
+      } else if (echo.status === 'thriving' && sp.meal >= echo.population * 4 && echo.population < 12) {
+        // Thriving settlement attracts a new wanderer
+        const existingNames = new Set(echo.remainingRoster.map((r) => r.name));
+        const freeNames = COLONIST_FIRST_NAMES.filter((n) => !existingNames.has(n));
+        const newName =
+          freeNames.length > 0
+            ? freeNames[hash % freeNames.length]
+            : `Settler-${state.day}`;
+        const pickedTrait = TRAIT_POOL[hash % TRAIT_POOL.length]?.name ?? 'Hardy';
+        const roles = ['Farmer', 'Builder', 'Guard', 'Medic', 'Miner', 'Scholar'];
+        const pickedRole = roles[hash % roles.length];
+        echo.population += 1;
+        echo.remainingRoster.push({ name: newName, trait: pickedTrait, role: pickedRole });
+        if (echo.remainingRoster.length > 12) echo.remainingRoster = echo.remainingRoster.slice(0, 12);
+        pushEchoChronicle(
+          echo,
+          `Day ${state.day}: Wanderer ${newName} (${pickedTrait} ${pickedRole}) joined ${echo.name} (pop ${echo.population}).`
+        );
+      }
+    }
+
+    // 5. Recompute status, wealth, and sync factions/nodes
+    if (echo.population <= 0) {
+      echo.population = 0;
+      echo.status = 'abandoned';
+      echo.leaderName = null;
+      echo.leaderTrait = undefined;
+      echo.goodwill = 0;
+      echo.legacyBonus = 'Abandoned Outpost (Leftover Stockpile Only)';
+    } else {
+      echo.status =
+        sp.meal >= echo.population * 2 && (sp.steel >= 15 || sp.silver >= 40)
+          ? 'thriving'
+          : 'struggling';
+      echo.wealth = Math.round(
+        sp.wood * 2 +
+          sp.steel * 6 +
+          sp.stone * 3 +
+          sp.meal * 8 +
+          sp.medicine * 22 +
+          sp.silver +
+          echo.population * 120
+      );
+      echo.legacyBonus =
+        echo.status === 'thriving'
+          ? 'Autonomous Echo Ally · Surplus Aid & Trade'
+          : 'Struggling Outpost · Rationing Supplies';
+    }
+
+    syncEchoColonyWorldLinks(state, echo);
+  }
+}
+
 export function launchExpedition(
   state: GameState,
   nodeId: string,
@@ -590,8 +1054,62 @@ export function launchExpedition(
   if (!state.worldNodes) state.worldNodes = createWorldNodes(state.echoColonies);
   if (!state.activeExpeditions) state.activeExpeditions = [];
   const node = state.worldNodes.find((n) => n.id === nodeId);
-  if (!node || !node.discovered || pawnIds.length === 0) return false;
-  if (state.activeExpeditions.some((e) => e.nodeId === nodeId)) return false;
+  if (!node || !node.discovered) {
+    pushAlertFn(
+      state,
+      'Site Unreachable',
+      'This sector coordinate has not been discovered yet.',
+      'warn'
+    );
+    return false;
+  }
+  if (pawnIds.length === 0) return false;
+
+  // Hard reject duplicate expedition to the exact same nodeId
+  if (state.activeExpeditions.some((e) => e.nodeId === nodeId)) {
+    pushAlertFn(
+      state,
+      'Expedition Already Active',
+      `A squad is already deployed to ${node.name}.`,
+      'warn'
+    );
+    return false;
+  }
+
+  // Strict One-Time Site Depletion for all non-echo sites
+  if (node.kind !== 'echo_city' && node.resolved) {
+    pushAlertFn(
+      state,
+      'Site Already Depleted',
+      `${node.name} has already been explored and cleared${node.resolvedDay ? ` on Day ${node.resolvedDay}` : ''}.`,
+      'warn'
+    );
+    return false;
+  }
+
+  // Echo City validation: reject salvaged or permanently closed abandoned outposts
+  if (node.kind === 'echo_city') {
+    const echo = findEchoForNode(state, node);
+    if (echo && echo.status === 'abandoned' && echo.salvaged) {
+      node.resolved = true;
+      pushAlertFn(
+        state,
+        'Outpost Already Stripped Clean',
+        `${echo.name} has already been salvaged — nothing remains in its storerooms.`,
+        'warn'
+      );
+      return false;
+    }
+    if (node.resolved && (!echo || echo.status === 'abandoned' || echo.population <= 0)) {
+      pushAlertFn(
+        state,
+        'Site Already Depleted',
+        `${node.name} has already been resolved and cannot be raided again.`,
+        'warn'
+      );
+      return false;
+    }
+  }
 
   const validPawns = state.pawns.filter(
     (p) => pawnIds.includes(p.id) && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
@@ -599,7 +1117,7 @@ export function launchExpedition(
   if (validPawns.length === 0) return false;
 
   const expId = uid('exp');
-  const travelSec = Math.max(22, node.distanceDays * 28);
+  const travel = getExpeditionTravelEstimate(node.distanceDays);
   for (const p of validPawns) {
     p.awayOnExpeditionId = expId;
     p.drafted = false;
@@ -613,8 +1131,8 @@ export function launchExpedition(
     nodeName: node.name,
     pawnIds: validPawns.map((p) => p.id),
     departedAt: state.gameTime,
-    arrivesAt: state.gameTime + travelSec,
-    returnsAt: state.gameTime + travelSec * 2,
+    arrivesAt: state.gameTime + travel.outboundSec,
+    returnsAt: state.gameTime + travel.roundTripSec,
     status: 'traveling',
   });
 
@@ -622,10 +1140,62 @@ export function launchExpedition(
   pushAlertFn(
     state,
     `Expedition Departed: ${node.name}`,
-    `${validPawns.map((p) => p.name).join(', ')} headed out (${Math.round(travelSec)}s travel).`,
+    `${validPawns.map((p) => p.name).join(', ')} headed out (~${travel.outboundHours}h outbound · ~${travel.roundTripHours}h round-trip).`,
     'info'
   );
   return true;
+}
+
+function deliverPendingExpeditionCargo(state: GameState, exp: ExpeditionWithCargo): string {
+  const cargo = exp.pendingLoot;
+  if (!cargo || cargo.delivered) return '';
+  const survivors = exp.pawnIds
+    .map((pid) => state.pawns.find((p) => p.id === pid))
+    .filter((p): p is Pawn => Boolean(p && !p.dead));
+  if (survivors.length === 0) {
+    // Team lost before returning — physical cargo is NOT credited
+    cargo.delivered = true;
+    return '';
+  }
+
+  const deliveredParts: string[] = [];
+  if (cargo.resources) {
+    const resKeys: Array<[ResourceType, string]> = [
+      ['wood', 'Wood'],
+      ['steel', 'Steel'],
+      ['stone', 'Stone'],
+      ['meal', 'Meals'],
+      ['medicine', 'Medicine'],
+      ['silver', 'Silver'],
+      ['raw_food', 'Raw Food'],
+    ];
+    for (const [key, label] of resKeys) {
+      const amt = Math.max(0, Math.round(cargo.resources[key] ?? 0));
+      if (amt > 0) {
+        state.resources[key] = (state.resources[key] ?? 0) + amt;
+        deliveredParts.push(`+${amt} ${label}`);
+      }
+    }
+  }
+  if (cargo.weapons) {
+    if (!state.weaponStash) state.weaponStash = {};
+    const weaponLabels: Partial<Record<WeaponType, string>> = {
+      charge_rifle: 'Arc-Rail Carbine',
+      rifle: 'Bolt Rifle',
+      smg: 'Heavy SMG',
+      pistol: 'Frontier Pistol',
+    };
+    for (const [wKey, count] of Object.entries(cargo.weapons) as Array<[WeaponType, number]>) {
+      const amt = Math.max(0, Math.round(count ?? 0));
+      if (amt > 0) {
+        state.weaponStash[wKey] = (state.weaponStash[wKey] ?? 0) + amt;
+        deliveredParts.push(`${amt}x ${weaponLabels[wKey] ?? wKey}`);
+      }
+    }
+  }
+
+  cargo.delivered = true;
+  return deliveredParts.length > 0 ? `Cargo unloaded at camp: ${deliveredParts.join(', ')}.` : '';
 }
 
 export function stepExpeditions(
@@ -640,9 +1210,33 @@ export function stepExpeditions(
   if (!state.activeExpeditions || state.activeExpeditions.length === 0) return;
   const remaining: Expedition[] = [];
 
-  for (const exp of state.activeExpeditions) {
+  for (const expRaw of state.activeExpeditions) {
+    const exp = expRaw as ExpeditionWithCargo;
     if (exp.status === 'traveling' && state.gameTime >= exp.arrivesAt) {
       const node = state.worldNodes?.find((n) => n.id === exp.nodeId);
+
+      // Guard: if a non-echo site was already depleted before arrival, return empty-handed
+      if (node && node.kind !== 'echo_city' && node.resolved) {
+        exp.status = 'returning';
+        exp.lootLog = 'Site already depleted — nothing left to recover.';
+        exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
+        remaining.push(exp);
+        continue;
+      }
+
+      if (node?.kind === 'echo_city') {
+        const echo = findEchoForNode(state, node);
+        const isAbandoned = !echo || echo.status === 'abandoned' || echo.population <= 0;
+        if (isAbandoned && (echo?.salvaged || node.resolved)) {
+          node.resolved = true;
+          exp.status = 'returning';
+          exp.lootLog = 'Site already depleted — nothing left to recover.';
+          exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
+          remaining.push(exp);
+          continue;
+        }
+      }
+
       exp.status = 'dilemma';
       exp.dilemmaTitle = `Expedition Arrived: ${exp.nodeName}`;
 
@@ -653,21 +1247,21 @@ export function stepExpeditions(
           {
             id: 'rescue_assault',
             label: 'Breach Ambush & Extract (Shooting)',
-            desc: 'High reward: rescue kin, seize +95 Silver & forge an Unbreakable Bond!',
+            desc: 'High reward: rescue kin, seize +95 Silver & +25 Steel on return & forge an Unbreakable Bond!',
             skillCheck: 'shooting',
             difficulty: 6,
           },
           {
             id: 'rescue_triage',
             label: 'Smoke Cover & Field Triage (Medical)',
-            desc: 'Controlled extraction: rescue kin safely + recover +3 Medicine & +60 Silver.',
+            desc: 'Controlled extraction: rescue kin safely + recover +3 Medicine & +60 Silver on return.',
             skillCheck: 'medical',
             difficulty: 5,
           },
           {
             id: 'rescue_cache',
             label: 'Drop Extraction Beacon & Field Cache',
-            desc: 'Guaranteed safe rescue: extract kin cleanly + leave a cache (+35 Steel, +4 Meals).',
+            desc: 'Guaranteed safe rescue: extract kin cleanly + haul +35 Steel, +4 Meals & +40 Silver home.',
           },
         ];
       } else if (node?.kind === 'signal') {
@@ -677,19 +1271,19 @@ export function stepExpeditions(
           {
             id: 'strip',
             label: 'Salvage Safely',
-            desc: 'Zero risk: +40 Steel, +55 Silver & Buried Bunker Delta-7 coordinates.',
+            desc: 'Zero risk: haul +40 Steel & +55 Silver home + transmit Buried Bunker Delta-7 coordinates.',
           },
           {
             id: 'decode',
             label: 'Repair Relay & Decode (Intellect)',
-            desc: 'High reward: +50 Steel, +95 Silver, +18 Tech RP & Bunker coordinates.',
+            desc: 'High reward: +18 Tech RP immediately + haul +50 Steel & +95 Silver + Bunker coordinates.',
             skillCheck: 'intellectual',
             difficulty: 6,
           },
           {
             id: 'cache',
             label: 'Establish Field Cache (Construction)',
-            desc: 'Build a waystation: +30 Steel, +6 Meals, +15 Outlander Goodwill & Bunker map.',
+            desc: 'Waystation: +15 Outlander Goodwill immediately + haul +30 Steel & +6 Meals + Bunker map.',
             skillCheck: 'construction',
             difficulty: 5,
           },
@@ -701,19 +1295,19 @@ export function stepExpeditions(
           {
             id: 'loot',
             label: 'Salvage Armory Safely',
-            desc: 'Zero risk: +65 Steel, +4 Medicine & unlock Archon Orbital Vault.',
+            desc: 'Zero risk: haul +65 Steel & +4 Medicine home & unlock Archon Orbital Vault.',
           },
           {
             id: 'hack',
             label: 'Hack Archon Terminal (Intellect)',
-            desc: 'High reward: +42 Research RP, +5 Medicine & unlock Archon Orbital Vault!',
+            desc: 'High reward: +42 Research RP immediately + haul +5 Medicine & unlock Archon Orbital Vault!',
             skillCheck: 'intellectual',
             difficulty: 7,
           },
           {
             id: 'cache',
             label: 'Convert to Forward Cache (Construction)',
-            desc: 'Reinforce vault: +45 Steel, +120 Silver, +4 Medicine & unlock Orbital Vault.',
+            desc: 'Reinforce vault: haul +45 Steel, +120 Silver & +4 Medicine home & unlock Orbital Vault.',
             skillCheck: 'construction',
             difficulty: 6,
           },
@@ -725,19 +1319,19 @@ export function stepExpeditions(
           {
             id: 'salvage',
             label: 'Strip Outer Hull Safely',
-            desc: 'Zero risk: +120 Silver, +55 Steel & +20 Research RP from hull plating.',
+            desc: 'Zero risk: +20 Research RP immediately + haul +120 Silver & +55 Steel home.',
           },
           {
             id: 'assault',
             label: 'Disable Turrets & Claim Core (Shooting)',
-            desc: 'High risk/reward: Arc-Rail Carbine, +220 Silver & +60 Research RP!',
+            desc: 'High risk/reward: +60 Research RP + haul Arc-Rail Carbine & +220 Silver home!',
             skillCheck: 'shooting',
             difficulty: 8,
           },
           {
             id: 'commune',
             label: 'Hack Dormant Relay (Intellect)',
-            desc: 'Precision sync: +55 Research RP, +140 Silver & +3 Coreworld Medkits.',
+            desc: 'Precision sync: +55 Research RP immediately + haul +140 Silver & +3 Coreworld Medkits.',
             skillCheck: 'intellectual',
             difficulty: 7,
           },
@@ -749,19 +1343,19 @@ export function stepExpeditions(
           {
             id: 'sneak',
             label: 'Stealth Heist (Safe)',
-            desc: 'Zero risk: quietly lift +95 Silver & +3 Medicine.',
+            desc: 'Zero risk: quietly lift +95 Silver & +3 Medicine (delivered on return).',
           },
           {
             id: 'ambush',
             label: 'Night Ambush (Shooting)',
-            desc: 'High reward: +185 Silver, Bolt Rifle & +25 Outlander Goodwill!',
+            desc: 'High reward: +25 Outlander Goodwill + haul +185 Silver & 1x Bolt Rifle home!',
             skillCheck: 'shooting',
             difficulty: 7,
           },
           {
             id: 'sabotage',
             label: 'Sabotage Fuel & Establish Cache (Construction)',
-            desc: 'Disrupt raiders: +120 Silver, +40 Steel & +18 Starfarer Goodwill!',
+            desc: 'Disrupt raiders: +18 Starfarer Goodwill + haul +120 Silver & +40 Steel home!',
             skillCheck: 'construction',
             difficulty: 6,
           },
@@ -773,19 +1367,19 @@ export function stepExpeditions(
           {
             id: 'barter',
             label: 'Salvage & Fair Barter (Safe)',
-            desc: 'Guaranteed deal: +4 Medicine & +80 Silver with zero conflict.',
+            desc: 'Guaranteed deal: haul +4 Medicine & +80 Silver home with zero conflict.',
           },
           {
             id: 'hack',
             label: 'Hack Cipher & Crack Vault (Intellect)',
-            desc: 'High reward: Heavy SMG & +115 Silver from locked courier pods.',
+            desc: 'High reward: haul 1x Heavy SMG & +115 Silver home from locked courier pods.',
             skillCheck: 'intellectual',
             difficulty: 6,
           },
           {
             id: 'cache',
             label: 'Establish Smuggler Supply Cache (Cooking)',
-            desc: 'Trade rations for a standing drop: +50 Steel, +6 Meals & +15 Guild Goodwill.',
+            desc: 'Broker standing drop: +15 Guild Goodwill + haul +50 Steel & +6 Meals home.',
             skillCheck: 'cooking',
             difficulty: 5,
           },
@@ -797,47 +1391,73 @@ export function stepExpeditions(
           {
             id: 'meditate',
             label: 'Quiet Vigil (Safe)',
-            desc: 'Guaranteed clarity: +24 Research RP & colony-wide +10 Inspiration Mood!',
+            desc: 'Guaranteed clarity: +24 Research RP & colony-wide +10 Inspiration Mood immediately!',
           },
           {
             id: 'study',
             label: 'Decode Monolith Glyphs (Intellect)',
-            desc: 'Deep study: +45 Research RP & +90 Silver in ancient offerings.',
+            desc: 'Deep study: +45 Research RP immediately + haul +90 Silver in ancient offerings.',
             skillCheck: 'intellectual',
             difficulty: 6,
           },
           {
             id: 'cache',
             label: 'Build Pilgrim Field Cache (Construction)',
-            desc: 'Shelter travelers: +35 Stone, +4 Medicine & +20 Outlander Goodwill.',
+            desc: 'Shelter travelers: +20 Outlander Goodwill + haul +35 Stone & +4 Medicine home.',
             skillCheck: 'construction',
             difficulty: 5,
           },
         ];
       } else if (node?.kind === 'echo_city') {
-        exp.dilemmaText =
-          'Your former colonists welcome your expedition team with cheers and open the depot gates!';
-        exp.choices = [
-          {
-            id: 'aid',
-            label: 'Accept Supply Drop (Safe)',
-            desc: 'Guaranteed aid: +45 Steel, +8 Meals & +100 Silver!',
-          },
-          {
-            id: 'exchange',
-            label: 'Technical Archive Exchange (Intellect)',
-            desc: 'Share blueprints: +40 Research RP, +3 Medicine & +65 Silver.',
-            skillCheck: 'intellectual',
-            difficulty: 5,
-          },
-          {
-            id: 'cache',
-            label: 'Establish Shared Relay Cache (Construction)',
-            desc: 'Link supply lines: +35 Wood, +35 Steel, +80 Silver & +15 Legacy Goodwill.',
-            skillCheck: 'construction',
-            difficulty: 5,
-          },
-        ];
+        const echo = findEchoForNode(state, node);
+        if (!echo || echo.status === 'abandoned' || echo.population <= 0) {
+          const sp = echo
+            ? ensureEchoStockpile(echo)
+            : { wood: 0, steel: 0, stone: 0, meal: 0, medicine: 0, silver: 0 };
+          const spSummary = formatStockpileSummary(sp);
+          exp.dilemmaTitle = `Silent Outpost: ${echo?.name ?? node.name}`;
+          exp.dilemmaText = `Wind sweeps through empty cabins. No colonists remain here. Only leftover supplies remain in the storeroom: ${spSummary}.`;
+          exp.choices = [
+            {
+              id: 'salvage_all',
+              label: 'Salvage Leftover Storeroom',
+              desc: `Pack all real leftover supplies (${spSummary}) for the trip home and permanently close the outpost.`,
+            },
+            {
+              id: 'leave_memorial',
+              label: 'Raise Frontier Monument',
+              desc: 'Leave the ruins untouched as a memorial (+10 colony-wide Mood, permanently closes site).',
+            },
+          ];
+        } else {
+          const sp = ensureEchoStockpile(echo);
+          const statusLabel = echo.status === 'struggling' ? 'Struggling' : 'Thriving';
+          const edictStr =
+            echo.edicts && echo.edicts.length > 0
+              ? echo.edicts.map((e) => e.replace(/_/g, ' ')).join(', ')
+              : 'Balanced Charter';
+          exp.dilemmaTitle = `Echo Settlement: ${echo.name}`;
+          exp.dilemmaText = `Led by ${echo.leaderName ?? 'Settlers'} (${echo.population} citizens · ${statusLabel} · Goodwill ${echo.goodwill >= 0 ? '+' : ''}${echo.goodwill} · Policy: ${edictStr}). Storeroom: ${formatStockpileSummary(sp)}.`;
+          exp.choices = [
+            {
+              id: 'aid',
+              label: 'Request Emergency Aid',
+              desc: 'Request surplus Steel, Meals & Silver drawn strictly from their real storeroom (4d cooldown; refused if struggling or distrustful).',
+            },
+            {
+              id: 'exchange',
+              label: 'Fair Barter & Archive Exchange (Intellect)',
+              desc: 'Pay 35 Silver to barter for real Medicine/Steel (delivered on return) + Tech RP (if under 35 Silver, blueprint share only).',
+              skillCheck: 'intellectual',
+              difficulty: 5,
+            },
+            {
+              id: 'diplomacy',
+              label: 'Strengthen Alliance & Share Intel',
+              desc: 'Raise Echo Goodwill (+12) and exchange scouting telemetry (+12 active Tech RP if not recently shared).',
+            },
+          ];
+        }
       } else {
         exp.dilemmaText =
           'Your scouts found intact market crates, overgrown terraces, and a sealed basement hatch.';
@@ -845,19 +1465,19 @@ export function stepExpeditions(
           {
             id: 'quick',
             label: 'Salvage Safely',
-            desc: 'Zero risk: +4 Meals, +3 Medicine & +55 Silver.',
+            desc: 'Zero risk: haul +4 Meals, +3 Medicine & +55 Silver home.',
           },
           {
             id: 'explore',
             label: 'Breach Sealed Vault (Mining)',
-            desc: 'High reward: +50 Wood, +55 Steel, +90 Silver & +24 Tech RP.',
+            desc: 'High reward: +24 Tech RP immediately + haul +50 Wood, +55 Steel & +90 Silver home.',
             skillCheck: 'mining',
             difficulty: 6,
           },
           {
             id: 'cache',
             label: 'Establish Field Cache (Construction)',
-            desc: 'Fortify ruin depot: +40 Wood, +30 Steel, +6 Meals & +65 Silver.',
+            desc: 'Fortify ruin depot: haul +40 Wood, +30 Steel, +6 Meals & +65 Silver home.',
             skillCheck: 'construction',
             difficulty: 5,
           },
@@ -866,12 +1486,15 @@ export function stepExpeditions(
       pushAlertFn(
         state,
         `Expedition Ready: ${exp.nodeName}`,
-        `Open World Map to pick 1 of 3 tactical approaches for your expedition team!`,
+        `Open World Map to choose your team's tactical order!`,
         'good'
       );
       sound.play('alert');
       remaining.push(exp);
     } else if (exp.status === 'returning' && state.gameTime >= exp.returnsAt) {
+      // Deliver physical cargo ONLY now that surviving scouts are back home!
+      const cargoSummary = deliverPendingExpeditionCargo(state, exp);
+
       // Return pawns to colony center!
       const cx = Math.floor(state.width / 2);
       const cy = Math.floor(state.height / 2);
@@ -961,23 +1584,21 @@ export function stepExpeditions(
             summary: `Rescued from the relay canyon and reunited with ${savedName}!`,
           });
           setSpeechBubble(kin, '🙌', state.gameTime, 7, 'Thank you!');
-          reunionDetail = `${kin.name} (${savedName}'s rescued kin) joined the colony! (+20 Loyalty Mood & Unbreakable Bond)`;
+          reunionDetail = `${kin.name} (${savedName}'s rescued kin) joined the colony!${cargoSummary ? ` ${cargoSummary}` : ''}`;
         } else {
           state.resources.silver += 100;
           state.resources.medicine += 4;
-          reunionDetail = `${savedName}'s kin reached safety via allied shuttle and gifted +100 Silver & +4 Medicine! (+20 Loyalty Mood)`;
+          reunionDetail = `${savedName}'s kin reached safety via allied shuttle and gifted +100 Silver & +4 Medicine!${cargoSummary ? ` ${cargoSummary}` : ''}`;
         }
 
         sound.play('milestone');
         pushAlertFn(state, `Owed Life Fulfilled: ${savedName}'s Kin Rescued!`, reunionDetail, 'good');
       } else {
         sound.play('research');
-        pushAlertFn(
-          state,
-          `Expedition Returned: ${exp.nodeName}!`,
-          exp.lootLog || 'Your explorers arrived home safely with spoils!',
-          'good'
-        );
+        const returnDetail = cargoSummary
+          ? `${cargoSummary} ${exp.lootLog ?? ''}`.trim()
+          : exp.lootLog || 'Your explorers arrived home safely!';
+        pushAlertFn(state, `Expedition Returned: ${exp.nodeName}!`, returnDetail, 'good');
       }
     } else {
       remaining.push(exp);
@@ -992,9 +1613,40 @@ export function resolveExpeditionChoice(
   expeditionId: string,
   choiceId: string
 ): string {
-  const exp = state.activeExpeditions?.find((e) => e.id === expeditionId);
+  const exp = state.activeExpeditions?.find((e) => e.id === expeditionId) as
+    | ExpeditionWithCargo
+    | undefined;
   if (!exp || exp.status !== 'dilemma') return '';
-  const node = state.worldNodes?.find((n) => n.id === exp.nodeId);
+  if (exp.claimId) return ''; // Persistent claim guard: choice already processed
+
+  const node = state.worldNodes?.find((n) => n.id === exp.nodeId) as WorldNodeWithClaims | undefined;
+
+  // Strict Idempotency Guard: never grant rewards twice for any depleted site
+  if (node && node.kind !== 'echo_city') {
+    const siteClaimKey = `claim_${node.id}`;
+    if (node.resolved || node.claimedIds?.includes(siteClaimKey)) {
+      const depletedMsg = 'Site already depleted — nothing left to recover.';
+      node.resolved = true;
+      exp.status = 'returning';
+      exp.lootLog = depletedMsg;
+      exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
+      return depletedMsg;
+    }
+  }
+
+  if (node && node.kind === 'echo_city') {
+    const echoCheck = findEchoForNode(state, node);
+    const isAbandoned = !echoCheck || echoCheck.status === 'abandoned' || echoCheck.population <= 0;
+    if (isAbandoned && (echoCheck?.salvaged || node.resolved)) {
+      const depletedMsg = 'Site already depleted — nothing left to recover.';
+      node.resolved = true;
+      exp.status = 'returning';
+      exp.lootLog = depletedMsg;
+      exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
+      return depletedMsg;
+    }
+  }
+
   const team = state.pawns.filter((p) => exp.pawnIds.includes(p.id));
   const choice = exp.choices?.find((c) => c.id === choiceId);
 
@@ -1007,164 +1659,176 @@ export function resolveExpeditionChoice(
     passed = bestSkill + Math.floor(Math.random() * 4) >= choice.difficulty;
   }
 
+  // Physical cargo is packed on the expedition and ONLY credited when scouts arrive home!
+  const cargoResources: Partial<Record<ResourceType, number>> = {};
+  const cargoWeapons: Partial<Record<WeaponType, number>> = {};
+  const addCargoRes = (res: ResourceType, amount: number) => {
+    const clean = Math.max(0, Math.round(amount));
+    if (clean > 0) cargoResources[res] = (cargoResources[res] ?? 0) + clean;
+  };
+  const addCargoWeapon = (weapon: WeaponType, count = 1) => {
+    const clean = Math.max(0, Math.round(count));
+    if (clean > 0) cargoWeapons[weapon] = (cargoWeapons[weapon] ?? 0) + clean;
+  };
+
   let lootMsg = '';
-  if (!state.weaponStash) state.weaponStash = {};
+  let markEchoResolved = false;
 
   if (exp.nodeId === 'owed_life_kin') {
     if (choiceId === 'rescue_assault') {
       if (passed) {
-        state.resources.silver += 95;
-        state.resources.steel += 25;
-        lootMsg = 'Clean breach! Extracted missing kin and seized +95 Silver & +25 Steel!';
+        addCargoRes('silver', 95);
+        addCargoRes('steel', 25);
+        lootMsg = 'Clean breach! Extracted missing kin and packed +95 Silver & +25 Steel for return.';
       } else {
-        state.resources.silver += 50;
+        addCargoRes('silver', 50);
         team.forEach((p) => (p.hp = Math.max(30, p.hp - 12)));
-        lootMsg = 'Scraped past Bloodclaw fire — kin extracted safely with +50 Silver!';
+        lootMsg = 'Scraped past Bloodclaw fire — kin extracted safely with +50 Silver packed for return.';
       }
     } else if (choiceId === 'rescue_triage') {
-      state.resources.medicine += passed ? 3 : 2;
-      state.resources.silver += passed ? 60 : 35;
+      addCargoRes('medicine', passed ? 3 : 2);
+      addCargoRes('silver', passed ? 60 : 35);
       lootMsg = passed
-        ? 'Flawless field triage under smoke cover! Kin stabilized (+3 Meds, +60 Silver).'
-        : 'Extracted kin safely through smoke cover (+2 Meds, +35 Silver).';
+        ? 'Flawless field triage under smoke cover! Kin stabilized (+3 Meds, +60 Silver packed for return).'
+        : 'Extracted kin safely through smoke cover (+2 Meds, +35 Silver packed for return).';
     } else {
-      state.resources.steel += 35;
-      state.resources.meal += 4;
-      state.resources.silver += 40;
-      lootMsg = 'Extraction beacon worked! Kin rescued cleanly + Field Cache (+35 Steel, +4 Meals, +40 Silver).';
+      addCargoRes('steel', 35);
+      addCargoRes('meal', 4);
+      addCargoRes('silver', 40);
+      lootMsg = 'Extraction beacon worked! Kin rescued cleanly (+35 Steel, +4 Meals, +40 Silver packed for return).';
     }
   } else if (node?.kind === 'signal') {
     if (choiceId === 'decode') {
-      state.resources.steel += passed ? 50 : 28;
-      state.resources.silver += passed ? 95 : 48;
+      addCargoRes('steel', passed ? 50 : 28);
+      addCargoRes('silver', passed ? 95 : 48);
       if (passed && state.research.activeTech) {
         state.research.progress[state.research.activeTech] += 18;
       }
       lootMsg = passed
-        ? 'Repaired relay & decoded Signal 404! +50 Steel, +95 Silver, +18 Tech RP & Bunker Delta-7 unlocked!'
-        : 'Partial relay decode: +28 Steel, +48 Silver & Bunker Delta-7 coordinates.';
+        ? 'Repaired relay & decoded Signal 404! +18 Tech RP transmitted; +50 Steel & +95 Silver packed for return.'
+        : 'Partial relay decode: +28 Steel & +48 Silver packed for return.';
     } else if (choiceId === 'cache') {
-      state.resources.steel += passed ? 30 : 20;
-      state.resources.meal += passed ? 6 : 3;
+      addCargoRes('steel', passed ? 30 : 20);
+      addCargoRes('meal', passed ? 6 : 3);
       adjustFactionGoodwill(state, 'outlander_union', passed ? 15 : 8);
       lootMsg = passed
-        ? 'Established crater Field Cache! +30 Steel, +6 Meals, +15 Outlander Goodwill & Bunker Delta-7 map!'
-        : 'Built basic waystation: +20 Steel, +3 Meals, +8 Goodwill & Bunker coordinates.';
+        ? 'Established crater Field Cache! +15 Outlander Goodwill; +30 Steel & +6 Meals packed for return.'
+        : 'Built basic waystation: +8 Outlander Goodwill; +20 Steel & +3 Meals packed for return.';
     } else {
-      state.resources.steel += 40;
-      state.resources.silver += 55;
-      lootMsg = 'Salvaged crater safely: +40 Steel, +55 Silver & Buried Bunker Delta-7 coordinates!';
+      addCargoRes('steel', 40);
+      addCargoRes('silver', 55);
+      lootMsg = 'Salvaged crater safely: +40 Steel & +55 Silver packed for return.';
     }
   } else if (node?.kind === 'bunker') {
     if (choiceId === 'hack') {
       if (state.research.activeTech) {
         state.research.progress[state.research.activeTech] += passed ? 42 : 22;
       }
-      state.resources.medicine += passed ? 5 : 3;
+      addCargoRes('medicine', passed ? 5 : 3);
       lootMsg = passed
-        ? 'Hacked Archon terminal (+42 Tech RP, +5 Meds) & unlocked Archon Orbital Vault!'
-        : 'Recovered partial schematics (+22 Tech RP, +3 Meds) & unlocked Orbital Vault.';
+        ? 'Hacked Archon terminal: +42 Tech RP transmitted; +5 Meds packed for return.'
+        : 'Recovered partial schematics: +22 Tech RP transmitted; +3 Meds packed for return.';
     } else if (choiceId === 'cache') {
-      state.resources.steel += passed ? 45 : 30;
-      state.resources.silver += passed ? 120 : 65;
-      state.resources.medicine += 4;
+      addCargoRes('steel', passed ? 45 : 30);
+      addCargoRes('silver', passed ? 120 : 65);
+      addCargoRes('medicine', 4);
       lootMsg = passed
-        ? 'Converted bunker into Supply Cache (+45 Steel, +120 Silver, +4 Meds) & unlocked Orbital Vault!'
-        : 'Secured forward depot (+30 Steel, +65 Silver, +4 Meds) & unlocked Orbital Vault.';
+        ? 'Converted bunker into Supply Cache: +45 Steel, +120 Silver & +4 Meds packed for return.'
+        : 'Secured forward depot: +30 Steel, +65 Silver & +4 Meds packed for return.';
     } else {
-      state.resources.medicine += 4;
-      state.resources.steel += 65;
-      lootMsg = 'Salvaged bunker armory safely (+65 Steel, +4 Meds) & unlocked Archon Orbital Vault!';
+      addCargoRes('medicine', 4);
+      addCargoRes('steel', 65);
+      lootMsg = 'Salvaged bunker armory safely: +65 Steel & +4 Meds packed for return.';
     }
   } else if (node?.kind === 'shipwreck') {
     if (choiceId === 'assault') {
       if (passed) {
-        state.weaponStash.charge_rifle = (state.weaponStash.charge_rifle ?? 0) + 1;
-        state.resources.silver += 220;
+        addCargoWeapon('charge_rifle', 1);
+        addCargoRes('silver', 220);
         if (state.research.activeTech) state.research.progress[state.research.activeTech] += 60;
-        lootMsg = 'Legendary haul! Claimed 1x Arc-Rail Carbine, +220 Silver & +60 Tech RP!';
+        lootMsg = 'Legendary haul! +60 Tech RP transmitted; 1x Arc-Rail Carbine & +220 Silver packed for return!';
       } else {
-        state.resources.silver += 110;
+        addCargoRes('silver', 110);
         team.forEach((p) => (p.hp = Math.max(25, p.hp - 18)));
-        lootMsg = 'Automaton turrets grazed the team, but they escaped with +110 Silver!';
+        lootMsg = 'Automaton turrets grazed the team, but they escaped with +110 Silver packed for return.';
       }
     } else if (choiceId === 'commune') {
       if (state.research.activeTech) {
         state.research.progress[state.research.activeTech] += passed ? 55 : 30;
       }
-      state.resources.silver += passed ? 140 : 80;
-      state.resources.medicine += passed ? 3 : 1;
+      addCargoRes('silver', passed ? 140 : 80);
+      addCargoRes('medicine', passed ? 3 : 1);
       lootMsg = passed
-        ? 'Synced with dormant relay! +55 Tech RP, +140 Silver & +3 Coreworld Medkits!'
-        : 'Partial relay sync: +30 Tech RP, +80 Silver & +1 Medicine.';
+        ? 'Synced with dormant relay! +55 Tech RP transmitted; +140 Silver & +3 Medkits packed for return.'
+        : 'Partial relay sync: +30 Tech RP transmitted; +80 Silver & +1 Medicine packed for return.';
     } else {
-      state.resources.silver += 120;
-      state.resources.steel += 55;
+      addCargoRes('silver', 120);
+      addCargoRes('steel', 55);
       if (state.research.activeTech) state.research.progress[state.research.activeTech] += 20;
-      lootMsg = 'Stripped outer ark-ship hull safely: +120 Silver, +55 Steel & +20 Tech RP!';
+      lootMsg = 'Stripped outer ark-ship hull safely: +20 Tech RP transmitted; +120 Silver & +55 Steel packed for return.';
     }
   } else if (node?.kind === 'pirate_camp') {
     if (choiceId === 'ambush') {
       if (passed) {
-        state.resources.silver += 185;
-        state.weaponStash.rifle = (state.weaponStash.rifle ?? 0) + 1;
+        addCargoRes('silver', 185);
+        addCargoWeapon('rifle', 1);
         adjustFactionGoodwill(state, 'outlander_union', 25);
-        lootMsg = 'Crushed Bloodclaw camp! +185 Silver, 1x Bolt Rifle & +25 Outlander Goodwill!';
+        lootMsg = 'Crushed Bloodclaw camp! +25 Outlander Goodwill; +185 Silver & 1x Bolt Rifle packed for return!';
       } else {
-        state.resources.silver += 80;
+        addCargoRes('silver', 80);
         team.forEach((p) => (p.hp = Math.max(30, p.hp - 14)));
-        lootMsg = 'Skirmished with Bloodclaw guards and withdrew with +80 Silver.';
+        lootMsg = 'Skirmished with Bloodclaw guards and withdrew with +80 Silver packed for return.';
       }
     } else if (choiceId === 'sabotage') {
-      state.resources.silver += passed ? 120 : 70;
-      state.resources.steel += passed ? 40 : 25;
+      addCargoRes('silver', passed ? 120 : 70);
+      addCargoRes('steel', passed ? 40 : 25);
       adjustFactionGoodwill(state, 'starfarer_guild', passed ? 18 : 10);
       lootMsg = passed
-        ? 'Sabotaged raider fuel depot & cached loot! +120 Silver, +40 Steel & +18 Guild Goodwill!'
-        : 'Damaged raider supplies and grabbed +70 Silver, +25 Steel & +10 Guild Goodwill.';
+        ? 'Sabotaged raider fuel depot! +18 Guild Goodwill; +120 Silver & +40 Steel packed for return.'
+        : 'Damaged raider supplies: +10 Guild Goodwill; +70 Silver & +25 Steel packed for return.';
     } else {
-      state.resources.silver += 95;
-      state.resources.medicine += 3;
-      lootMsg = 'Clean stealth heist! +95 Silver & +3 Medicine secured without a scratch.';
+      addCargoRes('silver', 95);
+      addCargoRes('medicine', 3);
+      lootMsg = 'Clean stealth heist! +95 Silver & +3 Medicine packed for return without a scratch.';
     }
   } else if (node?.kind === 'smuggler') {
     if (choiceId === 'hack') {
       if (passed) {
-        state.weaponStash.smg = (state.weaponStash.smg ?? 0) + 1;
-        state.resources.silver += 115;
-        lootMsg = 'Cracked smuggler vault! Claimed 1x Heavy SMG & +115 Silver!';
+        addCargoWeapon('smg', 1);
+        addCargoRes('silver', 115);
+        lootMsg = 'Cracked smuggler vault! 1x Heavy SMG & +115 Silver packed for return!';
       } else {
-        state.resources.silver += 65;
-        lootMsg = 'Cipher tripped an alarm — team escaped with +65 Silver.';
+        addCargoRes('silver', 65);
+        lootMsg = 'Cipher tripped an alarm — team escaped with +65 Silver packed for return.';
       }
     } else if (choiceId === 'cache') {
-      state.resources.steel += passed ? 50 : 30;
-      state.resources.meal += passed ? 6 : 3;
+      addCargoRes('steel', passed ? 50 : 30);
+      addCargoRes('meal', passed ? 6 : 3);
       adjustFactionGoodwill(state, 'starfarer_guild', passed ? 15 : 8);
       lootMsg = passed
-        ? 'Brokered smuggler supply cache: +50 Steel, +6 Meals & +15 Starfarer Goodwill!'
-        : 'Secured small cache: +30 Steel, +3 Meals & +8 Starfarer Goodwill.';
+        ? 'Brokered smuggler supply cache: +15 Starfarer Goodwill; +50 Steel & +6 Meals packed for return.'
+        : 'Secured small cache: +8 Starfarer Goodwill; +30 Steel & +3 Meals packed for return.';
     } else {
-      state.resources.medicine += 4;
-      state.resources.silver += 80;
-      lootMsg = 'Fair relay barter complete: +4 Medicine & +80 Silver!';
+      addCargoRes('medicine', 4);
+      addCargoRes('silver', 80);
+      lootMsg = 'Fair relay barter complete: +4 Medicine & +80 Silver packed for return.';
     }
   } else if (node?.kind === 'shrine') {
     if (choiceId === 'study') {
       if (state.research.activeTech) {
         state.research.progress[state.research.activeTech] += passed ? 45 : 25;
       }
-      state.resources.silver += passed ? 90 : 45;
+      addCargoRes('silver', passed ? 90 : 45);
       lootMsg = passed
-        ? 'Decoded Monolith glyphs! +45 Research RP & +90 Silver in ancient offerings.'
-        : 'Sketched partial glyphs: +25 Research RP & +45 Silver.';
+        ? 'Decoded Monolith glyphs! +45 Research RP transmitted; +90 Silver packed for return.'
+        : 'Sketched partial glyphs: +25 Research RP transmitted; +45 Silver packed for return.';
     } else if (choiceId === 'cache') {
-      state.resources.stone += passed ? 35 : 20;
-      state.resources.medicine += passed ? 4 : 2;
+      addCargoRes('stone', passed ? 35 : 20);
+      addCargoRes('medicine', passed ? 4 : 2);
       adjustFactionGoodwill(state, 'outlander_union', passed ? 20 : 10);
       lootMsg = passed
-        ? 'Built Pilgrim Field Cache! +35 Stone, +4 Medicine & +20 Outlander Goodwill!'
-        : 'Left pilgrim supplies: +20 Stone, +2 Medicine & +10 Outlander Goodwill.';
+        ? 'Built Pilgrim Field Cache! +20 Outlander Goodwill; +35 Stone & +4 Medicine packed for return.'
+        : 'Left pilgrim supplies: +10 Outlander Goodwill; +20 Stone & +2 Medicine packed for return.';
     } else {
       if (state.research.activeTech) {
         state.research.progress[state.research.activeTech] += 24;
@@ -1182,86 +1846,375 @@ export function resolveExpeditionChoice(
       lootMsg = 'Quiet vigil complete: +24 Research RP & colony-wide +10 Inspiration Mood!';
     }
   } else if (node?.kind === 'echo_city') {
-    if (choiceId === 'exchange') {
-      if (state.research.activeTech) {
-        state.research.progress[state.research.activeTech] += passed ? 40 : 24;
+    const echo = findEchoForNode(state, node);
+    const isAbandoned = !echo || echo.status === 'abandoned' || echo.population <= 0;
+
+    if (isAbandoned) {
+      if (choiceId === 'leave_memorial') {
+        for (const p of state.pawns) {
+          if (p.faction === 'colony' && !p.dead) {
+            p.thoughts.push({
+              id: 'echo_memorial',
+              label: `Honored ${echo?.name ?? 'legacy outpost'} monument`,
+              moodDelta: 10,
+              expiresAt: state.gameTime + 320,
+            });
+          }
+        }
+        if (echo) {
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Scouts raised a frontier monument and left the silent ruins untouched.`
+          );
+          syncEchoColonyWorldLinks(state, echo);
+        }
+        markEchoResolved = true;
+        lootMsg = `Raised a frontier monument at ${echo?.name ?? node.name}. Colony inspired (+10 Mood) and site permanently honored.`;
+      } else {
+        // salvage_all: recover strictly whatever REAL leftover supplies exist in echo.stockpile
+        const sp = echo
+          ? ensureEchoStockpile(echo)
+          : { wood: 0, steel: 0, stone: 0, meal: 0, medicine: 0, silver: 0 };
+        const total = sp.wood + sp.steel + sp.stone + sp.meal + sp.medicine + sp.silver;
+        if (total <= 0) {
+          lootMsg = `Searched ${echo?.name ?? node.name}'s empty storeroom — nothing remains to recover.`;
+        } else {
+          const recoveredText = formatStockpileSummary(sp);
+          addCargoRes('wood', sp.wood);
+          addCargoRes('steel', sp.steel);
+          addCargoRes('stone', sp.stone);
+          addCargoRes('meal', sp.meal);
+          addCargoRes('medicine', sp.medicine);
+          addCargoRes('silver', sp.silver);
+          if (echo) {
+            echo.stockpile = { wood: 0, steel: 0, stone: 0, meal: 0, medicine: 0, silver: 0 };
+          }
+          lootMsg = `Packed all leftover storeroom supplies from ${echo?.name ?? node.name} (${recoveredText}) for return. Outpost stripped clean.`;
+        }
+        if (echo) {
+          echo.salvaged = true;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Expedition salvaged all remaining storeroom supplies from ${echo.name}.`
+          );
+          syncEchoColonyWorldLinks(state, echo);
+        }
+        markEchoResolved = true;
       }
-      state.resources.medicine += passed ? 3 : 2;
-      state.resources.silver += passed ? 65 : 40;
-      lootMsg = `Archive exchange with ${node.name}: +${passed ? 40 : 24} Tech RP, +${passed ? 3 : 2} Meds & +${passed ? 65 : 40} Silver!`;
-    } else if (choiceId === 'cache') {
-      state.resources.wood += 35;
-      state.resources.steel += 35;
-      state.resources.silver += 80;
-      const echoFactionId = node.id.replace('node_', '');
-      adjustFactionGoodwill(state, echoFactionId, 15);
-      lootMsg = `Linked relay waystation with ${node.name}: +35 Wood, +35 Steel, +80 Silver & +15 Legacy Goodwill!`;
     } else {
-      state.resources.steel += 45;
-      state.resources.meal += 8;
-      state.resources.silver += 100;
-      lootMsg = `Received allied aid from ${node.name}: +45 Steel, +8 Meals, +100 Silver!`;
+      // Living autonomous Echo Colony — ZERO conjured resources!
+      const sp = ensureEchoStockpile(echo);
+      const leader = echo.leaderName ?? 'the settlement council';
+      const edicts = (echo.edicts ?? []) as string[];
+
+      if (choiceId === 'aid') {
+        if (echo.lastAidDay !== undefined && state.day - echo.lastAidDay < 4) {
+          lootMsg = `${leader} declined: "We just sent aid on Day ${echo.lastAidDay} — give our storerooms time to recover."`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: ${leader} declined early aid request from ${state.colonyName} (cooldown active).`
+          );
+        } else if (echo.goodwill < 20 || (edicts.includes('martial_law') && echo.goodwill < 40)) {
+          const policyReason = edicts.includes('martial_law')
+            ? 'Frontier Militia lockdown policy'
+            : 'insufficient diplomatic trust';
+          lootMsg = `${leader} refused aid citing ${policyReason} (Goodwill ${echo.goodwill}). Strengthen relations first.`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: ${leader} refused an aid request from ${state.colonyName} (${policyReason}).`
+          );
+        } else if (
+          echo.status === 'struggling' ||
+          (sp.steel < 15 && sp.meal < 4 && sp.silver < 25)
+        ) {
+          lootMsg = `${leader} apologized: "Our own people are rationing — we have only ${sp.meal} Meals and ${sp.steel} Steel left!"`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: ${leader} could not spare aid for ${state.colonyName} (${sp.meal} Meals, ${sp.steel} Steel left).`
+          );
+        } else {
+          const giveSteel = Math.min(35, Math.floor(sp.steel * 0.3));
+          const giveMeal = Math.min(6, Math.floor(sp.meal * 0.25));
+          const giveSilver = Math.min(60, Math.floor(sp.silver * 0.3));
+          if (giveSteel + giveMeal + giveSilver <= 0) {
+            lootMsg = `${leader} checked the depot — no surplus could be spared right now.`;
+          } else {
+            sp.steel -= giveSteel;
+            sp.meal -= giveMeal;
+            sp.silver -= giveSilver;
+            addCargoRes('steel', giveSteel);
+            addCargoRes('meal', giveMeal);
+            addCargoRes('silver', giveSilver);
+            echo.lastAidDay = state.day;
+
+            const parts: string[] = [];
+            if (giveSteel > 0) parts.push(`+${giveSteel} Steel`);
+            if (giveMeal > 0) parts.push(`+${giveMeal} Meals`);
+            if (giveSilver > 0) parts.push(`+${giveSilver} Silver`);
+
+            if (sp.meal < echo.population * 2) {
+              echo.status = 'struggling';
+            }
+            lootMsg = `${leader} transferred real surplus aid from ${echo.name}'s storeroom (${parts.join(', ')}) — packed for return!`;
+            pushEchoChronicle(
+              echo,
+              `Day ${state.day}: ${leader} transferred surplus aid (${parts.join(', ')}) to ${state.colonyName}.`
+            );
+          }
+        }
+      } else if (choiceId === 'exchange') {
+        if (state.resources.silver >= 35) {
+          state.resources.silver -= 35;
+          sp.silver = Math.min(2500, sp.silver + 35);
+
+          const medTransfer = Math.min(passed ? 3 : 2, sp.medicine);
+          const steelTransfer = Math.min(passed ? 25 : 15, sp.steel);
+          sp.medicine -= medTransfer;
+          sp.steel -= steelTransfer;
+          addCargoRes('medicine', medTransfer);
+          addCargoRes('steel', steelTransfer);
+
+          const rp = passed ? 28 : 16;
+          if (state.research.activeTech) {
+            state.research.progress[state.research.activeTech] += rp;
+          }
+          echo.goodwill = Math.min(100, echo.goodwill + 4);
+
+          const tradedGoods: string[] = [];
+          if (medTransfer > 0) tradedGoods.push(`+${medTransfer} Medicine`);
+          if (steelTransfer > 0) tradedGoods.push(`+${steelTransfer} Steel`);
+          const goodsNote =
+            tradedGoods.length > 0
+              ? `${tradedGoods.join(' & ')} packed for return`
+              : 'storeroom had no spare Meds/Steel';
+          lootMsg = `Fair barter with ${echo.name}: paid 35 Silver, received +${rp} Tech RP immediately (${goodsNote}).`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Fair barter with ${state.colonyName} (+35 Silver received; traded ${tradedGoods.length > 0 ? tradedGoods.join(', ') : 'blueprints only'}).`
+          );
+        } else {
+          const rp = passed ? 18 : 10;
+          if (state.research.activeTech) {
+            state.research.progress[state.research.activeTech] += rp;
+          }
+          lootMsg = `Insufficient Silver (need 35 for goods barter) — ${leader} shared technical notes instead (+${rp} Tech RP).`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Exchanged frontier blueprints with ${state.colonyName} (no goods traded).`
+          );
+        }
+      } else {
+        // diplomacy: Strengthen Alliance & Share Intel
+        echo.goodwill = Math.min(100, echo.goodwill + 12);
+        const recentlySharedIntel = (echo.chronicle ?? []).some((line) => {
+          const m = line.match(/^Day (\d+): Shared scouting intel/);
+          return m ? state.day - Number(m[1]) < 3 : false;
+        });
+        if (!recentlySharedIntel) {
+          if (state.research.activeTech) {
+            state.research.progress[state.research.activeTech] += 12;
+          }
+          lootMsg = `Strengthened alliance with ${echo.name} (+12 Goodwill -> ${echo.goodwill}) and shared scouting intel (+12 Tech RP)!`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Shared scouting intel & strengthened alliance with ${state.colonyName} (+12 Goodwill).`
+          );
+        } else {
+          lootMsg = `Strengthened alliance with ${echo.name} (+12 Goodwill -> ${echo.goodwill}). Sector intel was already up to date.`;
+          pushEchoChronicle(
+            echo,
+            `Day ${state.day}: Diplomatic delegation from ${state.colonyName} improved relations (+12 Goodwill).`
+          );
+        }
+      }
+
+      syncEchoColonyWorldLinks(state, echo);
     }
   } else {
     if (choiceId === 'explore') {
-      state.resources.wood += passed ? 50 : 30;
-      state.resources.steel += passed ? 55 : 28;
-      state.resources.silver += passed ? 90 : 45;
+      addCargoRes('wood', passed ? 50 : 30);
+      addCargoRes('steel', passed ? 55 : 28);
+      addCargoRes('silver', passed ? 90 : 45);
       if (state.research.activeTech) {
         state.research.progress[state.research.activeTech] += passed ? 24 : 12;
       }
       lootMsg = passed
-        ? 'Breached sealed market vault: +50 Wood, +55 Steel, +90 Silver & +24 Tech RP!'
-        : 'Cleared collapsed doorway: +30 Wood, +28 Steel, +45 Silver & +12 Tech RP.';
+        ? 'Breached sealed market vault: +24 Tech RP transmitted; +50 Wood, +55 Steel & +90 Silver packed for return!'
+        : 'Cleared collapsed doorway: +12 Tech RP transmitted; +30 Wood, +28 Steel & +45 Silver packed for return.';
     } else if (choiceId === 'cache') {
-      state.resources.wood += 40;
-      state.resources.steel += 30;
-      state.resources.meal += 6;
-      state.resources.silver += 65;
-      lootMsg = 'Established ruins Field Cache: +40 Wood, +30 Steel, +6 Meals & +65 Silver!';
+      addCargoRes('wood', 40);
+      addCargoRes('steel', 30);
+      addCargoRes('meal', 6);
+      addCargoRes('silver', 65);
+      lootMsg = 'Established ruins Field Cache: +40 Wood, +30 Steel, +6 Meals & +65 Silver packed for return.';
     } else {
-      state.resources.meal += 4;
-      state.resources.medicine += 3;
-      state.resources.silver += 55;
-      lootMsg = 'Safe surface salvage: +4 Meals, +3 Medicine & +55 Silver!';
+      addCargoRes('meal', 4);
+      addCargoRes('medicine', 3);
+      addCargoRes('silver', 55);
+      lootMsg = 'Safe surface salvage: +4 Meals, +3 Medicine & +55 Silver packed for return.';
     }
   }
 
-  // Unlock next chained mystery node!
+  // Record persistent claim ID, visits, and one-time chain unlock!
   if (node) {
-    node.resolved = node.kind !== 'echo_city';
-    node.mysteryStage = 2;
-    if (node.nextNodeId) {
-      const next = state.worldNodes?.find((n) => n.id === node.nextNodeId);
-      if (next) next.discovered = true;
+    const isEcho = node.kind === 'echo_city';
+    if (!node.claimedIds) node.claimedIds = [];
+    const claimId = isEcho
+      ? `claim_${node.id}_d${state.day}_v${(node.visits ?? 0) + 1}`
+      : `claim_${node.id}`;
+    if (!node.claimedIds.includes(claimId)) {
+      node.claimedIds.push(claimId);
     }
+    exp.claimId = claimId;
+
+    if (!isEcho) {
+      node.resolved = true;
+    } else if (markEchoResolved) {
+      node.resolved = true;
+    }
+
+    node.mysteryStage = 2;
+    node.visits = (node.visits ?? 0) + 1;
+
+    // One-time chain unlock: never repeat unlock notifications!
+    if (node.nextNodeId && !node.unlockedNext) {
+      const next = state.worldNodes?.find((n) => n.id === node.nextNodeId);
+      if (next) {
+        next.discovered = true;
+        node.unlockedNext = true;
+        lootMsg = `${lootMsg} Unlocked ${next.name}!`;
+      }
+    }
+
+    node.resolvedDay = state.day;
+    node.resolvedOutcome = lootMsg;
+  } else {
+    exp.claimId = `claim_${exp.id}`;
+  }
+
+  // Attach physical cargo for delivery ONLY when team returns home
+  const hasResCargo = Object.keys(cargoResources).length > 0;
+  const hasWeaponCargo = Object.keys(cargoWeapons).length > 0;
+  if (hasResCargo || hasWeaponCargo) {
+    exp.pendingLoot = {
+      resources: hasResCargo ? cargoResources : undefined,
+      weapons: hasWeaponCargo ? cargoWeapons : undefined,
+      delivered: false,
+    };
   }
 
   exp.status = 'returning';
   exp.lootLog = lootMsg;
-  exp.returnsAt = state.gameTime + 16;
+  exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
   sound.play('trade');
   return lootMsg;
 }
 
-export function buildEchoRecordFromState(state: GameState, wealth: number): EchoColonyRecord {
-  const pop = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
-  const avgMood =
-    pop > 0
-      ? state.pawns
-          .filter((p) => p.faction === 'colony' && !p.dead)
-          .reduce((a, b) => a + b.mood, 0) / pop
-      : 60;
+export function buildEchoRecordFromState(
+  state: GameState,
+  wealth: number,
+  migratingPawnIds: string[] = []
+): EchoColonyRecord {
+  const remainingPawns = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !migratingPawnIds.includes(p.id)
+  );
+  const remainingPop = remainingPawns.length;
+
+  // Snapshot REAL leftover stockpile (clamped >= 0 rounded integers, NEVER conjured!)
+  const stockpile: EchoColonyStockpile = {
+    wood: Math.max(0, Math.round(state.resources.wood ?? 0)),
+    steel: Math.max(0, Math.round(state.resources.steel ?? 0)),
+    stone: Math.max(0, Math.round(state.resources.stone ?? 0)),
+    meal: Math.max(0, Math.round(state.resources.meal ?? 0)),
+    medicine: Math.max(0, Math.round(state.resources.medicine ?? 0)),
+    silver: Math.max(0, Math.round(state.resources.silver ?? 0)),
+  };
+
+  const edicts: EdictId[] = state.activeEdict ? [state.activeEdict] : [];
+
+  if (remainingPop === 0) {
+    return {
+      id: uid('echo'),
+      name: state.colonyName,
+      biome: state.biome,
+      dayFounded: 1,
+      dayArchived: state.day,
+      population: 0,
+      wealth: Math.max(0, Math.round(wealth)),
+      goodwill: 0,
+      legacyBonus: 'Abandoned Outpost (Leftover Stockpile Only)',
+      status: 'abandoned',
+      leaderName: null,
+      leaderTrait: undefined,
+      remainingRoster: [],
+      stockpile,
+      edicts,
+      salvaged: false,
+      chronicle: [
+        `Day ${state.day}: All residents departed during Echo Migration. Settlement stands silent.`,
+      ],
+    };
+  }
+
+  // Pick REAL leader among remainingPawns: keep mayor if staying, else highest intellectual + social
+  let leader = remainingPawns.find((p) => p.id === state.mayorId);
+  if (!leader) {
+    leader = [...remainingPawns].sort((a, b) => {
+      const scoreA =
+        a.skills.intellectual * 5 +
+        (a.social ?? 50) * 0.5 +
+        (a.trait === 'Kind' || a.trait === 'Socialite' ? 15 : 0);
+      const scoreB =
+        b.skills.intellectual * 5 +
+        (b.social ?? 50) * 0.5 +
+        (b.trait === 'Kind' || b.trait === 'Socialite' ? 15 : 0);
+      return scoreB - scoreA;
+    })[0];
+  }
+
+  const avgMood = remainingPawns.reduce((sum, p) => sum + p.mood, 0) / remainingPop;
+  const status: 'thriving' | 'struggling' =
+    avgMood >= 50 && stockpile.meal >= remainingPop * 2 ? 'thriving' : 'struggling';
+
+  const orderedRemaining = [
+    leader,
+    ...remainingPawns.filter((p) => p.id !== leader.id),
+  ];
+  const remainingRoster = orderedRemaining.slice(0, 12).map((p) => ({
+    name: p.name,
+    trait: p.trait,
+    role: getPrimaryRoleLabel(p),
+  }));
+
+  const baseGoodwill = status === 'thriving' ? (avgMood >= 65 ? 65 : 50) : 30;
+  const goodwill = Math.max(
+    10,
+    Math.min(100, baseGoodwill - (edicts.includes('martial_law') ? 10 : 0))
+  );
+
   return {
     id: uid('echo'),
     name: state.colonyName,
     biome: state.biome,
     dayFounded: 1,
     dayArchived: state.day,
-    population: pop,
-    wealth,
-    goodwill: avgMood >= 55 ? 65 : 20,
-    legacyBonus: avgMood >= 55 ? 'Allied Supply Drops & Trade Caravans' : 'Independent Drift-7 Rival',
+    population: remainingPop,
+    wealth: Math.max(0, Math.round(wealth)),
+    goodwill,
+    legacyBonus:
+      status === 'thriving'
+        ? 'Autonomous Echo Ally · Surplus Aid & Trade'
+        : 'Struggling Outpost · Rationing Supplies',
+    status,
+    leaderName: leader.name,
+    leaderTrait: leader.trait,
+    remainingRoster,
+    stockpile,
+    edicts,
+    salvaged: false,
+    chronicle: [
+      `Day ${state.day}: ${leader.name} assumed leadership of ${remainingPop} remaining settler${remainingPop > 1 ? 's' : ''} after Echo Migration.`,
+    ],
   };
 }
 

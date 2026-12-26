@@ -9,12 +9,85 @@ import {
   GroundItem,
   Pawn,
   PawnJob,
+  PawnMemory,
   RoleType,
+  SkillKey,
   Tile,
 } from '../types';
 
 function dist(ax: number, ay: number, bx: number, by: number): number {
   return Math.hypot(ax - bx, ay - by);
+}
+
+const ALL_SKILL_KEYS: SkillKey[] = [
+  'shooting',
+  'melee',
+  'construction',
+  'mining',
+  'growing',
+  'cooking',
+  'medical',
+  'intellectual',
+];
+
+function getActiveGriefMemory(state: GameState, pawn: Pawn): PawnMemory | null {
+  const mems = pawn.memories;
+  if (!mems || mems.length === 0) return null;
+  return (
+    mems.find(
+      (m) =>
+        (m.kind === 'grief' || m.kind === 'witnessed_death') &&
+        m.expiresAt > state.gameTime
+    ) ?? null
+  );
+}
+
+function isBrokenPromiseActive(state: GameState, pawn: Pawn): boolean {
+  if (
+    pawn.promiseBrokenAtDay !== undefined &&
+    state.day - pawn.promiseBrokenAtDay >= 0 &&
+    state.day - pawn.promiseBrokenAtDay <= 1
+  ) {
+    return true;
+  }
+  const mems = pawn.memories;
+  if (!mems || mems.length === 0) return false;
+  return mems.some(
+    (m) =>
+      m.kind === 'broken_promise' &&
+      m.expiresAt > state.gameTime &&
+      state.day - m.day >= 0 &&
+      state.day - m.day <= 1
+  );
+}
+
+function getMentoredBonus(
+  state: GameState,
+  pawn: Pawn,
+  skill: SkillKey
+): { bonus: number; note: string } {
+  const mems = pawn.memories;
+  if (!mems || mems.length === 0) return { bonus: 0, note: '' };
+  const skillLower = skill.toLowerCase();
+  const specific = mems.find(
+    (m) =>
+      m.kind === 'mentored' &&
+      m.expiresAt > state.gameTime &&
+      m.summary.toLowerCase().includes(skillLower)
+  );
+  if (specific) {
+    return { bonus: 8, note: `Inspired by mentor ${specific.otherName ?? 'mentor'}` };
+  }
+  // Fallback: if a mentored memory doesn't name any specific skill, treat as general pride bonus
+  const general = mems.find((m) => {
+    if (m.kind !== 'mentored' || m.expiresAt <= state.gameTime) return false;
+    const low = m.summary.toLowerCase();
+    return !ALL_SKILL_KEYS.some((k) => low.includes(k));
+  });
+  if (general) {
+    return { bonus: 8, note: `Inspired by mentor ${general.otherName ?? 'mentor'}` };
+  }
+  return { bonus: 0, note: '' };
 }
 
 export function isScheduleSleepHour(pawn: Pawn, hour: number): boolean {
@@ -271,6 +344,10 @@ export function chooseUtilityJob(
   const idx = getColonyIndex(state);
   const candidates: CandidateAction[] = [];
   const limbInfo = getLimbImpairment(pawn);
+  const griefMem = getActiveGriefMemory(state, pawn);
+  const griefName = griefMem?.otherName ?? 'a fallen ally';
+  const protestingPromise = isBrokenPromiseActive(state, pawn);
+  const protestLaborPenalty = protestingPromise ? -22 : 0;
 
   // 1. EMERGENCY FIREFIGHTING (Tile-reserved so colonists spread across flames)
   if (idx.fireTiles.length > 0) {
@@ -308,7 +385,7 @@ export function chooseUtilityJob(
     }
   }
 
-  // 2. EMERGENCY RESCUE / TEND (Patient-reserved + Doctor priority + Bond bonus!)
+  // 2. EMERGENCY RESCUE / TEND (Patient-reserved + Doctor priority + Bond/Savior +25 bonus!)
   const docPrio = getRolePriority(pawn, 'doctor');
   if (docPrio > 0) {
     const patients = state.pawns.filter(
@@ -321,27 +398,46 @@ export function chooseUtilityJob(
         !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
     );
     patients.sort((a, b) => {
-      const aUrg = (a.downed ? 40 : 0) + a.bleeding * 80;
-      const bUrg = (b.downed ? 40 : 0) + b.bleeding * 80;
+      const aBond =
+        pawn.owedLifeTo === a.id || getRelation(state, pawn.id, a.id).opinion >= 45 ? 25 : 0;
+      const bBond =
+        pawn.owedLifeTo === b.id || getRelation(state, pawn.id, b.id).opinion >= 45 ? 25 : 0;
+      const aUrg = (a.downed ? 40 : 0) + a.bleeding * 80 + aBond;
+      const bUrg = (b.downed ? 40 : 0) + b.bleeding * 80 + bBond;
       if (aUrg !== bUrg) return bUrg - aUrg;
       return dist(pawn.x, pawn.y, a.x, a.y) - dist(pawn.x, pawn.y, b.x, b.y);
     });
     const downedAlly = patients[0];
     if (downedAlly) {
       const rel = getRelation(state, pawn.id, downedAlly.id);
-      const bondBonus = rel.opinion > 25 ? 16 : pawn.trait === 'Brave' ? 12 : 0;
+      const isOwedSavior = pawn.owedLifeTo === downedAlly.id;
+      const isDeepBond = rel.opinion >= 45;
+      const bondBonus =
+        isOwedSavior || isDeepBond
+          ? 25
+          : rel.opinion > 25
+            ? 16
+            : pawn.trait === 'Brave'
+              ? 12
+              : 0;
+      const mentorMed = getMentoredBonus(state, pawn, 'medical');
       const urgent = downedAlly.downed || downedAlly.bleeding > 0.15 ? 96 : 78;
       const jobType: PawnJob['type'] = downedAlly.downed ? 'rescue' : 'tend';
-      const medReason = downedAlly.downed
+      const baseMedReason = downedAlly.downed
         ? `${downedAlly.name} is downed (Doctor priority ${docPrio})`
         : downedAlly.bleeding > 0.05
           ? `${downedAlly.name} is bleeding (Doctor priority ${docPrio})`
           : `${downedAlly.name} needs illness care (Doctor priority ${docPrio})`;
+      const medParts = [baseMedReason];
+      if (isOwedSavior || isDeepBond) {
+        medParts.unshift(`Saving bonded ally / savior ${downedAlly.name}`);
+      }
+      if (mentorMed.note) medParts.push(mentorMed.note);
       candidates.push({
         jobType,
         label: downedAlly.downed ? `Rescue ${downedAlly.name}` : `Tend ${downedAlly.name}`,
-        score: urgent + bondBonus + (4 - docPrio) * 3,
-        reason: medReason,
+        score: urgent + bondBonus + mentorMed.bonus + (4 - docPrio) * 3,
+        reason: medParts.join(' — '),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, downedAlly.x, downedAlly.y, {
             adjacentOk: true,
@@ -556,10 +652,20 @@ export function chooseUtilityJob(
     });
   }
 
-  // 7. WORK TASKS (Scored by Priority 1-4 + Skill Affinity + Limb Impairment + Distance Decay)
+  // 7. WORK TASKS (Scored by Priority 1-4 + Skill Affinity + Limb Impairment + Memories + Distance Decay)
   const hearthTime = isHearthSocialHour(pawn, state.hour);
   const workSchedMod = hearthTime ? -14 : 0;
   const heavyPenalty = limbInfo.heavyWorkPenalty;
+  const joinReason = (base: string, ...notes: string[]) => {
+    const clean = notes.filter(Boolean);
+    return clean.length > 0 ? `${base} — ${clean.join('; ')}` : base;
+  };
+  const mentorBuild = getMentoredBonus(state, pawn, 'construction');
+  const mentorCook = getMentoredBonus(state, pawn, 'cooking');
+  const mentorMine = getMentoredBonus(state, pawn, 'mining');
+  const mentorGrow = getMentoredBonus(state, pawn, 'growing');
+  const mentorShoot = getMentoredBonus(state, pawn, 'shooting');
+  const mentorResearch = getMentoredBonus(state, pawn, 'intellectual');
 
   // 7a. BUILD / DECONSTRUCT / REPAIR
   const buildPrio = getRolePriority(pawn, 'builder');
@@ -576,8 +682,14 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'build',
         label: 'Build',
-        score: priorityScore(buildPrio) + pawn.skills.construction * 1.1 + heavyPenalty - d * 0.25 + workSchedMod,
-        reason: `${bpName} blueprint waiting and Build priority is ${buildPrio}`,
+        score:
+          priorityScore(buildPrio) +
+          pawn.skills.construction * 1.1 +
+          mentorBuild.bonus +
+          heavyPenalty -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(`${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, bp.x, bp.y, {
             adjacentOk: true,
@@ -607,8 +719,15 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'deconstruct',
         label: 'Deconstruct',
-        score: priorityScore(buildPrio) - 2 + pawn.skills.construction * 0.8 + heavyPenalty - d * 0.25 + workSchedMod,
-        reason: `deconstruct order queued and Build priority is ${buildPrio}`,
+        score:
+          priorityScore(buildPrio) -
+          2 +
+          pawn.skills.construction * 0.8 +
+          mentorBuild.bonus +
+          heavyPenalty -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(`deconstruct order queued and Build priority is ${buildPrio}`, mentorBuild.note),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, decon.x, decon.y, {
             adjacentOk: true,
@@ -641,8 +760,15 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'repair',
         label: 'Repair',
-        score: priorityScore(buildPrio) - 5 + pawn.skills.construction * 0.6 + heavyPenalty - d * 0.25 + workSchedMod,
-        reason: `damaged ${stName} needs repair (Build priority ${buildPrio})`,
+        score:
+          priorityScore(buildPrio) -
+          5 +
+          pawn.skills.construction * 0.6 +
+          mentorBuild.bonus +
+          heavyPenalty -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(`damaged ${stName} needs repair (Build priority ${buildPrio})`, mentorBuild.note),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, damaged.x, damaged.y, {
             adjacentOk: true,
@@ -682,10 +808,18 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'cook',
         label: 'Cooking',
-        score: priorityScore(cookPrio) + pawn.skills.cooking * 1.2 + lowFoodBoost + workSchedMod,
-        reason: lowFood
-          ? `meals are low (${Math.floor(state.resources.meal)}) and Cook priority is ${cookPrio}`
-          : `stocking meals (${Math.floor(state.resources.meal)}) at Cook priority ${cookPrio}`,
+        score:
+          priorityScore(cookPrio) +
+          pawn.skills.cooking * 1.2 +
+          mentorCook.bonus +
+          lowFoodBoost +
+          workSchedMod,
+        reason: joinReason(
+          lowFood
+            ? `meals are low (${Math.floor(state.resources.meal)}) and Cook priority is ${cookPrio}`
+            : `stocking meals (${Math.floor(state.resources.meal)}) at Cook priority ${cookPrio}`,
+          mentorCook.note
+        ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, kitchen.x, kitchen.y, {
             adjacentOk: true,
@@ -723,8 +857,19 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'mine',
         label: 'Mining',
-        score: priorityScore(minePrio) + pawn.skills.mining * 1.0 + heavyPenalty - d * 0.25 + workSchedMod,
-        reason: `mining order marked and Mine priority is ${minePrio}`,
+        score:
+          priorityScore(minePrio) +
+          pawn.skills.mining * 1.0 +
+          mentorMine.bonus +
+          protestLaborPenalty +
+          heavyPenalty -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(
+          `mining order marked and Mine priority is ${minePrio}`,
+          mentorMine.note,
+          protestingPromise ? 'Protesting broken promise (-22)' : ''
+        ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, mineT.x, mineT.y, {
             adjacentOk: true,
@@ -758,8 +903,19 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'chop',
         label: 'Chopping',
-        score: priorityScore(growPrio) + pawn.skills.growing * 0.9 + heavyPenalty - d * 0.25 + workSchedMod,
-        reason: `timber marked for chopping (Grow priority ${growPrio})`,
+        score:
+          priorityScore(growPrio) +
+          pawn.skills.growing * 0.9 +
+          mentorGrow.bonus +
+          protestLaborPenalty +
+          heavyPenalty -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(
+          `timber marked for chopping (Grow priority ${growPrio})`,
+          mentorGrow.note,
+          protestingPromise ? 'Protesting broken promise (-22)' : ''
+        ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, chopT.x, chopT.y, {
             adjacentOk: true,
@@ -785,8 +941,14 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'harvest',
         label: 'Harvesting',
-        score: priorityScore(growPrio) + 3 + pawn.skills.growing * 1.1 - d * 0.25 + workSchedMod,
-        reason: `ripe crops or berries ready (Grow priority ${growPrio})`,
+        score:
+          priorityScore(growPrio) +
+          3 +
+          pawn.skills.growing * 1.1 +
+          mentorGrow.bonus -
+          d * 0.25 +
+          workSchedMod,
+        reason: joinReason(`ripe crops or berries ready (Grow priority ${growPrio})`, mentorGrow.note),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, harvT.x, harvT.y, {
             adjacentOk: true,
@@ -813,8 +975,14 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'sow',
           label: 'Sowing',
-          score: priorityScore(growPrio) - 1 + pawn.skills.growing * 1.0 - d * 0.25 + workSchedMod,
-          reason: `open farm zone ready for rice (Grow priority ${growPrio})`,
+          score:
+            priorityScore(growPrio) -
+            1 +
+            pawn.skills.growing * 1.0 +
+            mentorGrow.bonus -
+            d * 0.25 +
+            workSchedMod,
+          reason: joinReason(`open farm zone ready for rice (Grow priority ${growPrio})`, mentorGrow.note),
           apply: () => {
             const path = findPath(state, pawn.x, pawn.y, sowT.x, sowT.y, {
               adjacentOk: true,
@@ -849,8 +1017,8 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'harvest',
           label: 'Foraging',
-          score: priorityScore(growPrio) + 8 - d * 0.25,
-          reason: `colony food reserves are low — foraging wild berries`,
+          score: priorityScore(growPrio) + 8 + mentorGrow.bonus - d * 0.25,
+          reason: joinReason('colony food reserves are low — foraging wild berries', mentorGrow.note),
           apply: () => {
             const path = findPath(state, pawn.x, pawn.y, berry.x, berry.y, {
               adjacentOk: true,
@@ -878,8 +1046,8 @@ export function chooseUtilityJob(
     candidates.push({
       jobType: 'hunt',
       label: 'Hunting',
-      score: 64 + pawn.skills.shooting * 1.2 + workSchedMod,
-      reason: `marked ${huntTarget.name} nearby (Shooting ${pawn.skills.shooting})`,
+      score: 64 + pawn.skills.shooting * 1.2 + mentorShoot.bonus + workSchedMod,
+      reason: joinReason(`marked ${huntTarget.name} nearby (Shooting ${pawn.skills.shooting})`, mentorShoot.note),
       apply: () => {
         pawn.path = findPath(state, pawn.x, pawn.y, huntTarget.x, huntTarget.y, {
           adjacentOk: true,
@@ -916,8 +1084,15 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'research',
           label: 'Research',
-          score: priorityScore(resPrio) + pawn.skills.intellectual * 1.3 + workSchedMod,
-          reason: `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
+          score:
+            priorityScore(resPrio) +
+            pawn.skills.intellectual * 1.3 +
+            mentorResearch.bonus +
+            workSchedMod,
+          reason: joinReason(
+            `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
+            mentorResearch.note
+          ),
           apply: () => {
             const path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, {
               adjacentOk: true,
@@ -949,8 +1124,11 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'haul',
         label: 'Hauling',
-        score: priorityScore(haulPrio) + heavyPenalty - d * 0.2 + workSchedMod,
-        reason: `loose ${looseItem.type.replace('_', ' ')} outside stockpile (Haul priority ${haulPrio})`,
+        score: priorityScore(haulPrio) + protestLaborPenalty + heavyPenalty - d * 0.2 + workSchedMod,
+        reason: joinReason(
+          `loose ${looseItem.type.replace('_', ' ')} outside stockpile (Haul priority ${haulPrio})`,
+          protestingPromise ? 'Protesting broken promise (-22)' : ''
+        ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, looseItem.x, looseItem.y, {
             adjacentOk: true,
@@ -963,7 +1141,7 @@ export function chooseUtilityJob(
             targetId: looseItem.id,
             targetX: Math.floor(looseItem.x),
             targetY: Math.floor(looseItem.y),
-            label: `Hauling ${looseItem.type}`,
+            label: `Hauling ${looseItem.type.replace(/_/g, ' ')}`,
           };
           return true;
         },
@@ -981,8 +1159,11 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'clean',
           label: 'Cleaning',
-          score: priorityScore(haulPrio) - 10 + workSchedMod,
-          reason: `colony floors need cleaning (Haul priority ${haulPrio})`,
+          score: priorityScore(haulPrio) - 10 + protestLaborPenalty + workSchedMod,
+          reason: joinReason(
+            `colony floors need cleaning (Haul priority ${haulPrio})`,
+            protestingPromise ? 'Protesting broken promise (-22)' : ''
+          ),
           apply: () => {
             const path = findPath(state, pawn.x, pawn.y, filth.x, filth.y, {
               adjacentOk: true,
@@ -1009,6 +1190,10 @@ export function chooseUtilityJob(
   // 8. LIVING COLONY AUTONOMY ("ANT-FARM WATCHABILITY"!)
   const joyNeed = 100 - (pawn.joy ?? 75);
   const socialNeed = 100 - (pawn.social ?? 75);
+  const griefBoost = griefMem ? 14 : 0;
+  const griefNote = griefMem ? `Grieving loss of ${griefName}` : '';
+  const protestLeisureBoost = protestingPromise ? 22 : 0;
+  const protestNote = protestingPromise ? 'Protesting broken promise' : '';
 
   // 8a. Seek a friend / colonist to socialize with!
   const otherCol = state.pawns.find(
@@ -1021,21 +1206,25 @@ export function chooseUtilityJob(
       p.job.type !== 'sleep' &&
       dist(pawn.x, pawn.y, p.x, p.y) < 16
   );
-  if (otherCol && (socialNeed > 28 || hearthTime)) {
+  if (otherCol && (socialNeed > 28 || hearthTime || Boolean(griefMem))) {
     const rel = getRelation(state, pawn.id, otherCol.id);
     const socScore =
       34 +
       socialNeed * 0.45 +
       (hearthTime ? 16 : 0) +
       (rel.opinion > 15 ? 8 : 0) +
+      griefBoost +
       (pawn.trait === 'Socialite' ? 10 : pawn.trait === 'Loner' ? -15 : 0);
     candidates.push({
       jobType: 'socialize',
       label: 'Socializing',
       score: socScore,
-      reason: hearthTime
-        ? `evening hearth hour — catching up with ${otherCol.name}`
-        : `social need is low (${Math.round(pawn.social ?? 75)}%)`,
+      reason: joinReason(
+        hearthTime
+          ? `evening hearth hour — catching up with ${otherCol.name}`
+          : `seeking companionship with ${otherCol.name} (social ${Math.round(pawn.social ?? 75)}%)`,
+        griefNote
+      ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, otherCol.x, otherCol.y, {
           adjacentOk: true,
@@ -1062,12 +1251,19 @@ export function chooseUtilityJob(
     pawn.x,
     pawn.y
   );
-  if (hearthSpot && (hearthTime || joyNeed > 30)) {
+  if (hearthSpot && (hearthTime || joyNeed > 30 || Boolean(griefMem) || protestingPromise)) {
     candidates.push({
       jobType: 'hearth',
-      label: 'Hearthside',
-      score: 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0),
-      reason: hearthTime ? 'evening hearthside leisure window' : `seeking comfort & joy (${Math.round(pawn.joy ?? 75)}%)`,
+      label: protestingPromise ? 'Hearthside Protest' : 'Hearthside',
+      score: 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost,
+      reason: joinReason(
+        protestingPromise
+          ? 'Protesting broken promise'
+          : hearthTime
+            ? 'evening hearthside leisure window'
+            : `seeking comfort & joy (${Math.round(pawn.joy ?? 75)}%)`,
+        griefNote
+      ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, hearthSpot.x, hearthSpot.y, {
           adjacentOk: true,
@@ -1080,7 +1276,7 @@ export function chooseUtilityJob(
           targetY: hearthSpot.y,
           progress: 0,
           progressMax: 4.5,
-          label: 'Relaxing by hearth',
+          label: protestingPromise ? 'Protesting broken promise' : 'Relaxing by hearth',
         };
         return true;
       },
@@ -1089,12 +1285,17 @@ export function chooseUtilityJob(
 
   // 8c. Horseshoes Recreation
   const pin = nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
-  if (pin && (joyNeed > 24 || hearthTime)) {
+  if (pin && (joyNeed > 24 || hearthTime || protestingPromise)) {
     candidates.push({
       jobType: 'recreation',
       label: 'Recreation',
-      score: 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0),
-      reason: `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`,
+      score: 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0) + protestLeisureBoost,
+      reason: joinReason(
+        protestingPromise
+          ? 'Protesting broken promise'
+          : `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`,
+        protestingPromise ? 'refusing routine chores for recreation' : ''
+      ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, pin.x, pin.y, {
           adjacentOk: true,
@@ -1107,7 +1308,27 @@ export function chooseUtilityJob(
           targetY: pin.y,
           progress: 0,
           progressMax: 4.0,
-          label: 'Playing Horseshoes',
+          label: protestingPromise ? 'Protesting broken promise' : 'Playing Horseshoes',
+        };
+        return true;
+      },
+    });
+  }
+
+  // Fallback protest vigil when no campfire/table/horseshoe_pin is built yet
+  if (protestingPromise && !hearthSpot && !pin) {
+    candidates.push({
+      jobType: 'hearth',
+      label: 'Protest Vigil',
+      score: 36 + joyNeed * 0.35 + protestLeisureBoost + griefBoost,
+      reason: joinReason(protestNote, griefNote),
+      apply: () => {
+        pawn.path = [];
+        pawn.job = {
+          type: 'hearth',
+          progress: 0,
+          progressMax: 3.5,
+          label: 'Protesting broken promise',
         };
         return true;
       },
@@ -1147,12 +1368,12 @@ export function chooseUtilityJob(
     pawn.y,
     (t) => Boolean(t.structure?.buriedName)
   );
-  if (filledGrave && Math.random() < 0.22) {
+  if (filledGrave && (Boolean(griefMem) || Math.random() < 0.22)) {
     candidates.push({
       jobType: 'visit_grave',
       label: 'Visit Grave',
-      score: 34,
-      reason: `paying respects to ${filledGrave.structure?.buriedName}`,
+      score: 34 + griefBoost,
+      reason: joinReason(`paying respects to ${filledGrave.structure?.buriedName}`, griefNote),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, filledGrave.x, filledGrave.y, {
           adjacentOk: true,
@@ -1232,6 +1453,13 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
   }
   if (pawn.mentalBreakUntil > state.gameTime) {
     reasons.push(`Experiencing a mental break (${(pawn.mentalBreakType ?? 'stress').replace('_', ' ')}).`);
+  }
+  if (isBrokenPromiseActive(state, pawn)) {
+    reasons.push('Protesting broken promise — non-essential labor penalized (-22) while decompressing.');
+  }
+  const activeGrief = getActiveGriefMemory(state, pawn);
+  if (activeGrief) {
+    reasons.push(`Grieving loss of ${activeGrief.otherName ?? 'a fallen ally'} — drawn to graves, hearth, and companions.`);
   }
 
   const idx = getColonyIndex(state);

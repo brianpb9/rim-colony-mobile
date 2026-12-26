@@ -380,3 +380,367 @@ export function findNearestWalkable(
   }
   return { x: cx + 0.5, y: cy + 0.5 };
 }
+
+export type CardinalEdge = 'N' | 'S' | 'E' | 'W';
+
+/**
+ * Fast 4-directional BFS returning a Uint8Array mask (1 = reachable, 0 = unreachable)
+ * over walkable tiles connected to (startX, startY) (or nearest walkable tile).
+ */
+export function computeReachableTiles(
+  state: GameState,
+  startX: number,
+  startY: number,
+  faction: PawnFaction = 'colony'
+): Uint8Array {
+  const w = state.width;
+  const h = state.height;
+  const size = w * h;
+  const reachable = new Uint8Array(size);
+  if (size === 0) return reachable;
+
+  let sx = Math.max(0, Math.min(w - 1, Math.floor(startX)));
+  let sy = Math.max(0, Math.min(h - 1, Math.floor(startY)));
+
+  if (!isTileWalkable(state.tiles[sy][sx], faction)) {
+    const near = findNearestWalkable(state, sx, sy, faction);
+    sx = Math.max(0, Math.min(w - 1, Math.floor(near.x)));
+    sy = Math.max(0, Math.min(h - 1, Math.floor(near.y)));
+  }
+
+  // Wide fallback if start was deep inside solid rock (> 5 tiles)
+  if (!isTileWalkable(state.tiles[sy][sx], faction)) {
+    let bestDist = Infinity;
+    let found = false;
+    for (let y = 0; y < h; y++) {
+      const row = state.tiles[y];
+      for (let x = 0; x < w; x++) {
+        if (!isTileWalkable(row[x], faction)) continue;
+        const d = (x - sx) * (x - sx) + (y - sy) * (y - sy);
+        if (d < bestDist) {
+          bestDist = d;
+          sx = x;
+          sy = y;
+          found = true;
+        }
+      }
+    }
+    if (!found) return reachable;
+  }
+
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  const startIdx = sy * w + sx;
+  reachable[startIdx] = 1;
+  queue[tail++] = startIdx;
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const cx = idx % w;
+    const cy = (idx / w) | 0;
+
+    if (cx + 1 < w) {
+      const ni = idx + 1;
+      if (reachable[ni] === 0 && isTileWalkable(state.tiles[cy][cx + 1], faction)) {
+        reachable[ni] = 1;
+        queue[tail++] = ni;
+      }
+    }
+    if (cx - 1 >= 0) {
+      const ni = idx - 1;
+      if (reachable[ni] === 0 && isTileWalkable(state.tiles[cy][cx - 1], faction)) {
+        reachable[ni] = 1;
+        queue[tail++] = ni;
+      }
+    }
+    if (cy + 1 < h) {
+      const ni = idx + w;
+      if (reachable[ni] === 0 && isTileWalkable(state.tiles[cy + 1][cx], faction)) {
+        reachable[ni] = 1;
+        queue[tail++] = ni;
+      }
+    }
+    if (cy - 1 >= 0) {
+      const ni = idx - w;
+      if (reachable[ni] === 0 && isTileWalkable(state.tiles[cy - 1][cx], faction)) {
+        reachable[ni] = 1;
+        queue[tail++] = ni;
+      }
+    }
+  }
+
+  return reachable;
+}
+
+function collectEdgeBorderCoords(
+  w: number,
+  h: number,
+  edge: CardinalEdge
+): Array<{ x: number; y: number }> {
+  const coords: Array<{ x: number; y: number }> = [];
+  const xMin = Math.min(2, Math.max(0, w - 1));
+  const xMax = Math.max(xMin, w - 3);
+  const yMin = Math.min(2, Math.max(0, h - 1));
+  const yMax = Math.max(yMin, h - 3);
+
+  if (edge === 'N') {
+    const ys = h > 3 ? [1, 2] : [0];
+    for (const y of ys) {
+      for (let x = xMin; x <= xMax; x++) coords.push({ x, y });
+    }
+  } else if (edge === 'S') {
+    const ys = h > 3 ? [h - 2, h - 3] : [h - 1];
+    for (const y of ys) {
+      for (let x = xMin; x <= xMax; x++) coords.push({ x, y });
+    }
+  } else if (edge === 'W') {
+    const xs = w > 3 ? [1, 2] : [0];
+    for (const x of xs) {
+      for (let y = yMin; y <= yMax; y++) coords.push({ x, y });
+    }
+  } else {
+    const xs = w > 3 ? [w - 2, w - 3] : [w - 1];
+    for (const x of xs) {
+      for (let y = yMin; y <= yMax; y++) coords.push({ x, y });
+    }
+  }
+  return coords;
+}
+
+/**
+ * Finds a guaranteed reachable border spawn tile along `preferredEdge` first,
+ * falling back to the other 3 cardinal edges if `preferredEdge` is rock-sealed/walled off.
+ * If ALL 4 edges are sealed, picks the border tile closest to the reachable colony region
+ * and sets `blockedPreferredEdge = true` so raiders can deploy as sappers to breach in.
+ */
+export function findReachableEdgeSpawn(
+  state: GameState,
+  preferredEdge: CardinalEdge,
+  targetX: number,
+  targetY: number
+): { x: number; y: number; edge: CardinalEdge; blockedPreferredEdge: boolean } {
+  const w = state.width;
+  const h = state.height;
+  const reachable = computeReachableTiles(state, targetX, targetY, 'colony');
+
+  const pickReachableOnEdge = (edge: CardinalEdge): { x: number; y: number } | null => {
+    const coords = collectEdgeBorderCoords(w, h, edge);
+    const dry: Array<{ x: number; y: number }> = [];
+    const anyWalkable: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < coords.length; i++) {
+      const c = coords[i];
+      const tile = state.tiles[c.y]?.[c.x];
+      if (!tile) continue;
+      if (reachable[c.y * w + c.x] !== 1) continue;
+      if (!isTileWalkable(tile, 'raider')) continue;
+      anyWalkable.push(c);
+      if (tile.terrain !== 'water') dry.push(c);
+    }
+    const pool = dry.length > 0 ? dry : anyWalkable;
+    if (pool.length === 0) return null;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    return { x: chosen.x + 0.5, y: chosen.y + 0.5 };
+  };
+
+  // 1. Try preferred edge first
+  const preferredHit = pickReachableOnEdge(preferredEdge);
+  if (preferredHit) {
+    return {
+      x: preferredHit.x,
+      y: preferredHit.y,
+      edge: preferredEdge,
+      blockedPreferredEdge: false,
+    };
+  }
+
+  // 2. Fallback to the other 3 edges (randomized order for flanking variety)
+  const otherEdges: CardinalEdge[] = (['N', 'S', 'E', 'W'] as CardinalEdge[]).filter(
+    (e) => e !== preferredEdge
+  );
+  for (let i = otherEdges.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = otherEdges[i];
+    otherEdges[i] = otherEdges[j];
+    otherEdges[j] = tmp;
+  }
+
+  for (const altEdge of otherEdges) {
+    const altHit = pickReachableOnEdge(altEdge);
+    if (altHit) {
+      return {
+        x: altHit.x,
+        y: altHit.y,
+        edge: altEdge,
+        blockedPreferredEdge: true,
+      };
+    }
+  }
+
+  // 3. ALL 4 edges are sealed! Compute Manhattan distance from reachable region to every tile
+  // and pick the border tile closest to a reachable tile (preferring walkable border tiles).
+  const size = w * h;
+  const distGrid = new Int32Array(size);
+  distGrid.fill(-1);
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  for (let i = 0; i < size; i++) {
+    if (reachable[i] === 1) {
+      distGrid[i] = 0;
+      queue[tail++] = i;
+    }
+  }
+  while (head < tail) {
+    const idx = queue[head++];
+    const d = distGrid[idx] + 1;
+    const cx = idx % w;
+    const cy = (idx / w) | 0;
+    if (cx + 1 < w && distGrid[idx + 1] === -1) {
+      distGrid[idx + 1] = d;
+      queue[tail++] = idx + 1;
+    }
+    if (cx - 1 >= 0 && distGrid[idx - 1] === -1) {
+      distGrid[idx - 1] = d;
+      queue[tail++] = idx - 1;
+    }
+    if (cy + 1 < h && distGrid[idx + w] === -1) {
+      distGrid[idx + w] = d;
+      queue[tail++] = idx + w;
+    }
+    if (cy - 1 >= 0 && distGrid[idx - w] === -1) {
+      distGrid[idx - w] = d;
+      queue[tail++] = idx - w;
+    }
+  }
+
+  const orderedEdges: CardinalEdge[] = [preferredEdge, ...otherEdges];
+  let bestWalkable: { x: number; y: number; edge: CardinalEdge; dist: number } | null = null;
+  let bestAny: { x: number; y: number; edge: CardinalEdge; dist: number } | null = null;
+
+  for (const edge of orderedEdges) {
+    const coords = collectEdgeBorderCoords(w, h, edge);
+    for (let i = 0; i < coords.length; i++) {
+      const c = coords[i];
+      const tile = state.tiles[c.y]?.[c.x];
+      if (!tile) continue;
+      const dRaw = distGrid[c.y * w + c.x];
+      const d =
+        dRaw >= 0
+          ? dRaw
+          : Math.hypot(c.x + 0.5 - targetX, c.y + 0.5 - targetY);
+      if (isTileWalkable(tile, 'raider')) {
+        if (!bestWalkable || d < bestWalkable.dist) {
+          bestWalkable = { x: c.x, y: c.y, edge, dist: d };
+        }
+      }
+      if (!bestAny || d < bestAny.dist) {
+        bestAny = { x: c.x, y: c.y, edge, dist: d };
+      }
+    }
+  }
+
+  const picked = bestWalkable ?? bestAny ?? { x: 1, y: 1, edge: preferredEdge, dist: 0 };
+  return {
+    x: picked.x + 0.5,
+    y: picked.y + 0.5,
+    edge: picked.edge,
+    blockedPreferredEdge: true,
+  };
+}
+
+function isHardBlockingTile(tile: Tile): boolean {
+  const nat = tile.natural as string;
+  if (nat === 'rock' || nat === 'steel_ore' || nat === 'ore' || nat === 'gold_ore') {
+    return true;
+  }
+  if (tile.structure) {
+    const def = STRUCTURES[tile.structure.type];
+    if (!def.walkable || tile.structure.type === 'door') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Walks a DDA ray from (fromX, fromY) toward (toX, toY) and returns the first
+ * non-walkable rock/ore or destructible structure (wall, door, sandbag, etc.)
+ * blocking the raider's path toward the colony target.
+ */
+export function findNearestBlockingTile(
+  state: GameState,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number
+): { x: number; y: number } | null {
+  const w = state.width;
+  const h = state.height;
+  const sx = Math.max(0, Math.min(w - 1, Math.floor(fromX)));
+  const sy = Math.max(0, Math.min(h - 1, Math.floor(fromY)));
+
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const dist = Math.hypot(dx, dy);
+  const steps = Math.max(1, Math.ceil(dist * 4));
+
+  let lastTx = sx;
+  let lastTy = sy;
+  let fallbackSandbag: { x: number; y: number } | null = null;
+
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const rx = fromX + dx * t;
+    const ry = fromY + dy * t;
+    const tx = Math.max(0, Math.min(w - 1, Math.floor(rx)));
+    const ty = Math.max(0, Math.min(h - 1, Math.floor(ry)));
+    if (tx === lastTx && ty === lastTy) continue;
+    lastTx = tx;
+    lastTy = ty;
+
+    const tile = state.tiles[ty]?.[tx];
+    if (!tile) continue;
+    if (isHardBlockingTile(tile)) {
+      return { x: tx, y: ty };
+    }
+    if (!fallbackSandbag && tile.structure?.type === 'sandbag') {
+      fallbackSandbag = { x: tx, y: ty };
+    }
+  }
+
+  if (fallbackSandbag) return fallbackSandbag;
+
+  // Fallback: check immediate 8 neighbors (then radius 2) biased toward target direction
+  let bestX = -1;
+  let bestY = -1;
+  let bestScore = Infinity;
+  for (let r = 1; r <= 2; r++) {
+    for (let oy = -r; oy <= r; oy++) {
+      for (let ox = -r; ox <= r; ox++) {
+        if (ox === 0 && oy === 0) continue;
+        const nx = sx + ox;
+        const ny = sy + oy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const tile = state.tiles[ny][nx];
+        if (!isHardBlockingTile(tile) && tile.structure?.type !== 'sandbag') continue;
+        const score = Math.hypot(nx + 0.5 - toX, ny + 0.5 - toY) + r * 0.5;
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = nx;
+          bestY = ny;
+        }
+      }
+    }
+    if (bestX >= 0) return { x: bestX, y: bestY };
+  }
+
+  // Last resort: pawn is standing inside a blocked tile itself
+  const selfTile = state.tiles[sy]?.[sx];
+  if (selfTile && isHardBlockingTile(selfTile)) {
+    return { x: sx, y: sy };
+  }
+
+  return null;
+}
+

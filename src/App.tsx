@@ -91,7 +91,7 @@ import {
 } from './game/types';
 import { GameCanvas, MissingResourceInfo } from './components/GameCanvas';
 import { ColonistInspector } from './components/ColonistInspector';
-import { CharacterProfileModal } from './components/CharacterProfileModal';
+import { CharacterProfileModal, ProfileTab } from './components/CharacterProfileModal';
 import { ResearchTradeModal } from './components/ResearchTradeModal';
 import { TitleDashboard } from './components/TitleDashboard';
 import { WorldModal } from './components/WorldModal';
@@ -158,7 +158,7 @@ export function App() {
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
 
   // Modals & Popovers
-  const [profilePawnId, setProfilePawnId] = useState<string | null>(null);
+  const [profileModal, setProfileModal] = useState<{ pawnId: string; tab?: ProfileTab } | null>(null);
   const [researchTradeTab, setResearchTradeTab] = useState<'research' | 'trade' | 'overview' | null>(null);
   const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -185,7 +185,7 @@ export function App() {
 
   const isLandscape = viewport.w > viewport.h && viewport.h < 540;
   const isWide = viewport.w >= 768 || isLandscape;
-  const isCompactMobile = viewport.w < 640 || viewport.h < 540;
+  const isNarrow = viewport.w < 420;
 
   const forceUiSync = useCallback(() => {
     setUiTick((t) => t + 1);
@@ -205,6 +205,15 @@ export function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // Auto-dismiss Welcome Back banner after 10 seconds
+  useEffect(() => {
+    if (!welcomeBackMsg) return;
+    const timer = window.setTimeout(() => {
+      setWelcomeBackMsg(null);
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [welcomeBackMsg]);
+
   // Sync accessibility prefs to DOM & GameState
   useEffect(() => {
     try {
@@ -222,11 +231,20 @@ export function App() {
     };
   }, [settings]);
 
+  const hasBlockingDecision = Boolean(
+    stateRef.current.pendingEvent || stateRef.current.pendingRaidNegotiation
+  );
   const anyFullModalOpen = Boolean(
-    profilePawnId || researchTradeTab || worldTab || guideOpen || moreOpen || settingsOpen
+    profileModal ||
+      researchTradeTab ||
+      worldTab ||
+      guideOpen ||
+      moreOpen ||
+      settingsOpen ||
+      hasBlockingDecision
   );
 
-  // Modal Auto-Pause Stack (P1-03): auto-pause behind full modals & restore previous speed cleanly
+  // Modal Auto-Pause Stack (P1-03): auto-pause behind full modals & arrival/negotiation cards, then restore speed cleanly
   useEffect(() => {
     if (!started) return;
     const st = stateRef.current;
@@ -235,22 +253,39 @@ export function App() {
         modalPausedSpeedRef.current = st.speed;
         st.lastActiveSpeed = st.speed;
         st.speed = 0;
-        st.pauseReason = 'modal';
-        st.pauseDetail = 'Paused while viewing menu';
+        st.pauseReason = hasBlockingDecision ? 'event' : 'modal';
+        st.pauseDetail = st.pendingRaidNegotiation
+          ? 'Raid demand — decide now'
+          : st.pendingEvent
+            ? 'Arrival decision required'
+            : 'Paused while viewing menu';
         forceUiSync();
       }
     } else if (modalPausedSpeedRef.current !== null) {
       const resumeSpd = modalPausedSpeedRef.current;
       modalPausedSpeedRef.current = null;
-      const hasBlockingEvent = Boolean(st.pendingEvent || st.pendingRaidNegotiation || st.gameOver || st.victory);
-      if (st.speed === 0 && st.pauseReason === 'modal' && !hasBlockingEvent) {
+      const hasBlockingEvent = Boolean(
+        st.pendingEvent || st.pendingRaidNegotiation || st.gameOver || st.victory
+      );
+      const hasActiveHostiles = st.pawns.some(
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !p.fleeing
+      );
+      if (
+        st.speed === 0 &&
+        (st.pauseReason === 'modal' || (st.pauseReason === 'event' && !hasActiveHostiles)) &&
+        !hasBlockingEvent
+      ) {
         st.speed = resumeSpd;
         st.pauseReason = null;
         st.pauseDetail = undefined;
         forceUiSync();
       }
+    } else if (!anyFullModalOpen && st.speed === 0 && st.pauseReason === 'modal') {
+      st.pauseReason = 'manual';
+      st.pauseDetail = undefined;
+      forceUiSync();
     }
-  }, [anyFullModalOpen, started, forceUiSync]);
+  }, [anyFullModalOpen, hasBlockingDecision, started, forceUiSync]);
 
   // Save helper with honest error feedback (P0-01)
   const performSave = useCallback(
@@ -331,6 +366,22 @@ export function App() {
         uiAccum += rawDt;
         saveAccum += rawDt;
 
+        // Immediately auto-pause on the exact frame an arrival/negotiation decision appears
+        const postStepSpeed = st.speed as 0 | 1 | 2 | 3;
+        if ((st.pendingEvent || st.pendingRaidNegotiation) && postStepSpeed !== 0) {
+          if (modalPausedSpeedRef.current === null) {
+            modalPausedSpeedRef.current = postStepSpeed;
+          }
+          st.lastActiveSpeed = postStepSpeed;
+          st.speed = 0;
+          st.pauseReason = 'event';
+          st.pauseDetail = st.pendingRaidNegotiation
+            ? 'Raid demand — decide now'
+            : 'Arrival decision required';
+          uiAccum = 0;
+          setUiTick((t) => t + 1);
+        }
+
         // Update music mode dynamically
         const hasHostiles = st.pawns.some(
           (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
@@ -377,6 +428,7 @@ export function App() {
           st.speed = st.lastActiveSpeed ?? 1;
           st.pauseReason = null;
           st.pauseDetail = undefined;
+          setWelcomeBackMsg(null);
         } else {
           st.lastActiveSpeed = st.speed;
           st.speed = 0;
@@ -390,9 +442,10 @@ export function App() {
         st.lastActiveSpeed = s;
         st.pauseReason = null;
         st.pauseDetail = undefined;
+        setWelcomeBackMsg(null);
         forceUiSync();
       } else if (e.key === 'Escape') {
-        if (profilePawnId) setProfilePawnId(null);
+        if (profileModal) setProfileModal(null);
         else if (researchTradeTab) setResearchTradeTab(null);
         else if (worldTab) setWorldTab(null);
         else if (guideOpen) setGuideOpen(false);
@@ -408,7 +461,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [started, profilePawnId, researchTradeTab, worldTab, guideOpen, moreOpen, settingsOpen, resourcePopover, forceUiSync]);
+  }, [started, profileModal, researchTradeTab, worldTab, guideOpen, moreOpen, settingsOpen, resourcePopover, forceUiSync]);
 
   // Title Dashboard handlers
   const handleContinueSlot = useCallback((colonyId: string) => {
@@ -432,6 +485,7 @@ export function App() {
     };
     archivedEndRef.current = null;
     modalPausedSpeedRef.current = null;
+    setWelcomeBackMsg(null);
     setSelectedPawnIds([]);
     setActiveTool({ category: 'select' });
     setDockTab('select');
@@ -472,6 +526,7 @@ export function App() {
       };
       archivedEndRef.current = null;
       modalPausedSpeedRef.current = null;
+      setWelcomeBackMsg(null);
       setSelectedPawnIds([]);
       setActiveTool({ category: 'select' });
       setDockTab('select');
@@ -509,6 +564,7 @@ export function App() {
     (spd: 0 | 1 | 2 | 3) => {
       sound.unlock();
       const st = stateRef.current;
+      setWelcomeBackMsg(null);
       if (spd === 0) {
         if (st.speed !== 0) st.lastActiveSpeed = st.speed;
         st.speed = 0;
@@ -612,6 +668,7 @@ export function App() {
   const shelter = getShelterStatus(state);
   const foodStats = getColonyFoodAnalytics(state);
   const activeAlerts = computeActiveAlerts(state);
+  const readyExpedition = (state.activeExpeditions ?? []).find((e) => e.status === 'dilemma') ?? null;
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const undoCount = state.undoStack?.length ?? 0;
 
@@ -665,21 +722,35 @@ export function App() {
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col gap-1.5 px-2 pt-2 safe-top safe-x">
         {/* ROW 1: UNIFIED TOP STATUS BAR */}
-        <div className="pointer-events-auto flex items-center justify-between gap-2 rim-panel rounded-xl px-2.5 py-1.5 shadow-lg">
+        <div
+          className={`pointer-events-auto flex items-center justify-between rim-panel rounded-xl py-1.5 shadow-lg ${
+            isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'
+          }`}
+        >
           {/* Colony + Day/Clock + Weather */}
-          <div className="flex items-center gap-2 min-w-0">
+          <div className={`flex items-center min-w-0 ${isNarrow ? 'gap-1' : 'gap-2'}`}>
             <button
               type="button"
               onClick={() => setResearchTradeTab('overview')}
-              className="flex items-center gap-1.5 min-h-[44px] px-2 rounded-lg hover:bg-[#26363B] active:scale-[0.98] transition text-left min-w-0"
+              className={`flex items-center min-h-[44px] rounded-lg hover:bg-[#26363B] active:scale-[0.98] transition text-left min-w-0 ${
+                isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
+              }`}
               title="Open Colony Overview"
             >
-              <Home className="w-4 h-4 text-[#E8AD55] shrink-0" />
+              <Home className={`${isNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[#E8AD55] shrink-0`} />
               <div className="min-w-0 leading-tight">
-                <div className="rim-display text-sm font-bold tracking-wide truncate text-[#F1EDE2]">
+                <div
+                  className={`rim-display font-bold tracking-wide truncate whitespace-nowrap text-[#F1EDE2] ${
+                    isNarrow ? 'text-[13px]' : 'text-sm'
+                  }`}
+                >
                   {state.colonyName}
                 </div>
-                <div className="rf-nums text-[11px] text-[#AEC0C1] flex items-center gap-1.5">
+                <div
+                  className={`rf-nums text-[#AEC0C1] flex items-center whitespace-nowrap ${
+                    isNarrow ? 'text-[10px] gap-1' : 'text-[11px] gap-1.5'
+                  }`}
+                >
                   <span>Day {state.day}</span>
                   <span>·</span>
                   <span>{formatClock(state.hour)}</span>
@@ -702,13 +773,13 @@ export function App() {
               <span>{ambientTemp}°C</span>
             </div>
 
-            {/* Adaptive Milestone Pill */}
+            {/* Adaptive Milestone Pill (Primary Objective synced with Guide & Home) */}
             {!isLandscape && (
               <button
                 type="button"
                 onClick={() => setGuideOpen(true)}
-                className="hidden md:flex items-center gap-1.5 min-h-[40px] px-2.5 rounded-lg bg-[#26363B] border border-[#E8AD55]/35 hover:border-[#E8AD55] text-xs text-[#F1EDE2] transition"
-                title={milestone.tip}
+                className="hidden md:flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-lg bg-[#26363B] border border-[#E8AD55]/35 hover:border-[#E8AD55] text-xs text-[#F1EDE2] transition"
+                title={`Primary Objective: ${milestone.tip}`}
               >
                 <Compass className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
                 <span className="truncate max-w-[200px] font-medium">{milestone.label}</span>
@@ -747,7 +818,7 @@ export function App() {
           </div>
 
           {/* RIGHT: >=44x44px Time Controls + Audio + Save */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className={`flex items-center shrink-0 ${isNarrow ? 'gap-0.5' : 'gap-1'}`}>
             <button
               type="button"
               onClick={() => handleSetSpeed(state.speed === 0 ? (state.lastActiveSpeed ?? 1) : 0)}
@@ -768,7 +839,9 @@ export function App() {
                 type="button"
                 onClick={() => handleSetSpeed(spd)}
                 aria-label={`Set speed ${spd}x`}
-                className={`min-h-[44px] min-w-[44px] px-2 rounded-lg text-xs font-bold rf-nums border transition ${
+                className={`min-h-[44px] min-w-[44px] rounded-lg text-xs font-bold rf-nums border transition ${
+                  isNarrow ? 'px-1' : 'px-2'
+                } ${
                   state.speed === spd
                     ? 'bg-[#E8AD55]/25 text-[#E8AD55] border-[#E8AD55]'
                     : 'bg-[#26363B] text-[#AEC0C1] border-[#3E5056]/70 hover:text-[#F1EDE2]'
@@ -816,7 +889,7 @@ export function App() {
                 type="button"
                 onClick={() => setResourcePopover((prev) => (prev === item.key ? null : item.key))}
                 data-testid={`res-pill-${item.key}`}
-                className={`flex items-center gap-1 min-h-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
+                className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
                   resourcePopover === item.key
                     ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
                     : item.warn
@@ -832,7 +905,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setResourcePopover((prev) => (prev === 'power' ? null : 'power'))}
-              className={`flex items-center gap-1 min-h-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
+              className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
                 resourcePopover === 'power'
                   ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
                   : state.weather.type === 'solar_flare' || (!power.powered && power.demand > 0)
@@ -862,15 +935,15 @@ export function App() {
           {state.speed === 0 && (
             <div
               data-testid="paused-banner"
-              className="pointer-events-auto flex items-center gap-2 rounded-xl px-3 py-1 bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg"
+              className="pointer-events-auto flex items-center gap-2 rounded-xl pl-3 pr-1.5 py-1 bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg"
             >
-              <span className="w-2 h-2 rounded-full bg-[#E8AD55] animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-[#E8AD55] animate-pulse shrink-0" />
               <span className="text-xs font-bold tracking-wide text-[#E8AD55]">{pauseLabel}</span>
               {!anyFullModalOpen && !state.pendingEvent && !state.gameOver && !state.victory && (
                 <button
                   type="button"
                   onClick={() => handleSetSpeed(state.lastActiveSpeed ?? 1)}
-                  className="px-2.5 py-1 rounded-md bg-[#E8AD55] text-[#11191C] text-[11px] font-bold"
+                  className="min-h-[44px] min-w-[44px] px-3 rounded-lg bg-[#E8AD55] text-[#11191C] text-xs font-bold flex items-center justify-center"
                 >
                   Resume
                 </button>
@@ -901,7 +974,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setResourcePopover(null)}
-                className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center hover:bg-[#26363B] text-[#AEC0C1]"
+                className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center hover:bg-[#26363B] text-[#AEC0C1]"
                 aria-label="Close resource details"
               >
                 <X className="w-4 h-4" />
@@ -950,7 +1023,7 @@ export function App() {
                       handleSelectTool({ category: 'zones', zone: 'grow' }, 'orders');
                       setResourcePopover(null);
                     }}
-                    className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-semibold"
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold"
                   >
                     Expand Farm
                   </button>
@@ -961,7 +1034,7 @@ export function App() {
                       forceUiSync();
                       setResourcePopover(null);
                     }}
-                    className="min-h-[38px] px-2.5 rounded-lg rim-btn-brass text-[11px] font-semibold"
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-semibold"
                   >
                     Mark Berries
                   </button>
@@ -999,7 +1072,7 @@ export function App() {
                       setBuildCat('power');
                       handleSelectTool({ category: 'build', structure: 'solar_panel' }, 'build');
                     }}
-                    className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-semibold"
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold"
                   >
                     Build Solar
                   </button>
@@ -1009,7 +1082,7 @@ export function App() {
                       setBuildCat('power');
                       handleSelectTool({ category: 'build', structure: 'battery' }, 'build');
                     }}
-                    className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-semibold"
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold"
                   >
                     Build Battery
                   </button>
@@ -1032,7 +1105,7 @@ export function App() {
                         forceUiSync();
                         setResourcePopover(null);
                       }}
-                      className="min-h-[38px] px-3 rounded-lg rim-btn-brass text-[11px] font-semibold"
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-semibold"
                     >
                       Mark 5 Nearby {resourcePopover === 'wood' ? 'Trees' : 'Steel Veins'}
                     </button>
@@ -1043,7 +1116,7 @@ export function App() {
                         setResourcePopover(null);
                         setResearchTradeTab('trade');
                       }}
-                      className="min-h-[38px] px-3 rounded-lg rim-btn-brass text-[11px] font-semibold"
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-semibold"
                     >
                       Open Trade Caravan
                     </button>
@@ -1109,7 +1182,7 @@ export function App() {
                   setDockTab('select');
                   jumpToTile(p.x, p.y);
                 }}
-                onDoubleClick={() => setProfilePawnId(p.id)}
+                onDoubleClick={() => setProfileModal({ pawnId: p.id })}
                 className={`relative shrink-0 w-[62px] rounded-xl px-1.5 pt-1 pb-1.5 flex flex-col items-center transition border ${
                   isSelected
                     ? 'bg-[#26363B] border-[#E8AD55] shadow-md ring-1 ring-[#E8AD55]/60'
@@ -1170,9 +1243,27 @@ export function App() {
           })}
         </div>
 
-        {/* REACTIVE LIVE ALERTS (max 2 pills, auto-resolved!) */}
-        {activeAlerts.length > 0 && (
+        {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets) */}
+        {(readyExpedition || activeAlerts.length > 0) && (
           <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 max-w-xl">
+            {readyExpedition && (
+              <button
+                type="button"
+                data-testid="hud-expedition-dilemma-pill"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  setWorldTab('map');
+                }}
+                className="min-h-[44px] flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold rim-btn-brass shadow-lg transition"
+                title={`Resolve expedition dilemma at ${readyExpedition.nodeName}`}
+              >
+                <Globe className="w-4 h-4 shrink-0" />
+                <span className="truncate max-w-[260px]">
+                  Expedition Ready: {readyExpedition.nodeName} — Choose
+                </span>
+              </button>
+            )}
             {activeAlerts.slice(0, 2).map((al) => (
               <button
                 key={al.id}
@@ -1184,7 +1275,7 @@ export function App() {
                   if (al.actionKind === 'trade') setResearchTradeTab('trade');
                   else if (al.actionKind === 'owed_life') setWorldTab('politics');
                 }}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold border shadow transition ${
+                className={`min-h-[44px] flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border shadow transition ${
                   al.severity === 'danger'
                     ? 'bg-[#B9382F]/90 border-[#F08076] text-white'
                     : al.severity === 'warn'
@@ -1200,7 +1291,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setResearchTradeTab('overview')}
-                className="rounded-lg px-2 py-1 text-[11px] font-bold bg-[#1C282D]/90 border border-[#3E5056] text-[#AEC0C1]"
+                className="min-h-[44px] min-w-[44px] rounded-xl px-3 py-1.5 text-xs font-bold bg-[#1C282D]/90 border border-[#3E5056] text-[#AEC0C1]"
               >
                 +{activeAlerts.length - 2} more
               </button>
@@ -1216,13 +1307,14 @@ export function App() {
         }`}
       >
         {welcomeBackMsg && (
-          <div className="pointer-events-auto rim-panel-warm rounded-xl px-3 py-2 flex items-center gap-2 text-xs shadow-xl max-w-md">
+          <div className="pointer-events-auto rim-panel-warm rounded-xl pl-3 pr-1.5 py-1.5 flex items-center gap-2 text-xs shadow-xl max-w-md">
             <Compass className="w-4 h-4 text-[#E8AD55] shrink-0" />
             <span className="text-[#F1EDE2]">{welcomeBackMsg}</span>
             <button
               type="button"
               onClick={() => setWelcomeBackMsg(null)}
-              className="p-1 text-[#AEC0C1] hover:text-white"
+              aria-label="Dismiss welcome back banner"
+              className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-white shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1264,7 +1356,7 @@ export function App() {
                   setMissingResBanner(null);
                   forceUiSync();
                 }}
-                className="min-h-[38px] px-2.5 rounded-lg rim-btn-brass text-[11px] font-bold shrink-0"
+                className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold shrink-0"
               >
                 Mark Nearby
               </button>
@@ -1272,7 +1364,8 @@ export function App() {
             <button
               type="button"
               onClick={() => setMissingResBanner(null)}
-              className="p-1 text-[#AEC0C1]"
+              aria-label="Dismiss insufficient resource notice"
+              className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[#AEC0C1] shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1335,7 +1428,7 @@ export function App() {
             isLandscape={isWide}
             onClose={() => setSelectedPawnIds([])}
             onLocate={jumpToTile}
-            onOpenFullProfile={(id) => setProfilePawnId(id)}
+            onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
             onMutate={forceUiSync}
           />
         </div>
@@ -1356,7 +1449,7 @@ export function App() {
                   jumpToTile(d.x, d.y);
                   forceUiSync();
                 }}
-                className="min-h-[40px] px-3 rounded-lg bg-[#B9382F] text-white text-xs font-bold shrink-0"
+                className="min-h-[44px] px-3 rounded-lg bg-[#B9382F] text-white text-xs font-bold shrink-0"
               >
                 Rescue {d.name}
               </button>
@@ -1719,6 +1812,28 @@ export function App() {
               </button>
             </div>
 
+            {/* Synced Primary Objective Summary (matches Home, HUD & Guide) */}
+            <button
+              type="button"
+              onClick={() => {
+                setMoreOpen(false);
+                setGuideOpen(true);
+              }}
+              className="w-full min-h-[44px] rounded-xl bg-[#11191C]/80 border border-[#E8AD55]/45 hover:border-[#E8AD55] p-2.5 text-left flex items-center justify-between gap-2 transition"
+            >
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[#E8AD55]">
+                  Primary Objective
+                </div>
+                <div className="text-xs font-semibold text-[#F1EDE2] truncate">
+                  {milestone.label}
+                </div>
+              </div>
+              <span className="rf-nums text-xs font-bold text-[#E8AD55] shrink-0">
+                {milestone.done}/{milestone.total}
+              </span>
+            </button>
+
             {/* Active Shelter Status Summary */}
             <div className="rounded-xl bg-[#11191C]/70 border border-[#3E5056]/60 p-2.5 text-xs flex items-center justify-between">
               <span className="text-[#AEC0C1]">Shelter Status</span>
@@ -1738,7 +1853,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setRaidConfirmOpen(true)}
-                    className="min-h-[38px] px-3 rounded-lg bg-[#B9382F]/30 border border-[#E56358]/60 text-[#F08076] text-xs font-bold"
+                    className="min-h-[44px] px-3 rounded-lg bg-[#B9382F]/30 border border-[#E56358]/60 text-[#F08076] text-xs font-bold"
                   >
                     Trigger Raid...
                   </button>
@@ -1747,7 +1862,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setRaidConfirmOpen(false)}
-                      className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-xs"
+                      className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs"
                     >
                       Cancel
                     </button>
@@ -1759,7 +1874,7 @@ export function App() {
                         setMoreOpen(false);
                         forceUiSync();
                       }}
-                      className="min-h-[38px] px-3 rounded-lg rim-btn-danger text-xs font-bold"
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-danger text-xs font-bold"
                     >
                       Confirm Raid!
                     </button>
@@ -1818,7 +1933,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleToggleMute}
-                  className="min-h-[38px] px-3 rounded-lg rim-btn-steel font-bold flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-lg rim-btn-steel font-bold flex items-center gap-1.5"
                 >
                   {muted ? <VolumeX className="w-4 h-4 text-[#E56358]" /> : <Volume2 className="w-4 h-4 text-[#71BD88]" />}
                   <span>{muted ? 'Muted' : 'On'}</span>
@@ -1829,7 +1944,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleToggleMusic}
-                  className="min-h-[38px] px-3 rounded-lg rim-btn-steel font-bold flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-lg rim-btn-steel font-bold flex items-center gap-1.5"
                 >
                   <Music className="w-4 h-4 text-[#E8AD55]" />
                   <span>{musicMuted ? 'Off' : 'On'}</span>
@@ -1867,19 +1982,20 @@ export function App() {
       )}
 
       {/* LEVEL 2 FULL 7-TAB CHARACTER PROFILE MODAL */}
-      {profilePawnId && (
+      {profileModal && (
         <CharacterProfileModal
           state={state}
-          pawnId={profilePawnId}
+          pawnId={profileModal.pawnId}
+          initialTab={profileModal.tab}
           onSelectPawn={(id) => {
-            setProfilePawnId(id);
+            setProfileModal((curr) => ({ pawnId: id, tab: curr?.tab }));
             setSelectedPawnIds([id]);
           }}
           onLocate={(x, y) => {
-            setProfilePawnId(null);
+            setProfileModal(null);
             jumpToTile(x, y);
           }}
-          onClose={() => setProfilePawnId(null)}
+          onClose={() => setProfileModal(null)}
           onMutate={forceUiSync}
         />
       )}
@@ -1893,7 +2009,7 @@ export function App() {
           onMutate={forceUiSync}
           onOpenProfile={(pid) => {
             setResearchTradeTab(null);
-            setProfilePawnId(pid);
+            setProfileModal({ pawnId: pid });
           }}
           onJumpTo={(x, y) => {
             setResearchTradeTab(null);

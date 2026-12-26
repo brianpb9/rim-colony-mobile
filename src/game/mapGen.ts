@@ -203,7 +203,7 @@ export function createColonist(
         moodDelta: 5,
         opinionDelta: 0,
         expiresAt: 600,
-        summary: `Landed on Drift-7 as a ${backstory}.`,
+        summary: `Landed on Drift-7 as ${/^[aeiou]/i.test(backstory) ? 'an' : 'a'} ${backstory}.`,
       },
     ],
     scars: [],
