@@ -76,6 +76,7 @@ export type WeaponType =
   | 'charge_rifle';
 
 export type TechId =
+  | 'electricity'
   | 'stonecutting'
   | 'armory'
   | 'medicine_craft'
@@ -174,10 +175,12 @@ export interface PawnJob {
   label: string;
 }
 
+export type PawnFaction = 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' | 'visitor' | 'trader';
+
 export interface Pawn {
   id: string;
   name: string;
-  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
+  faction: PawnFaction;
   x: number;
   y: number;
   hp: number;
@@ -187,6 +190,10 @@ export interface Pawn {
   dead: boolean;
   fleeing?: boolean;
   markedForHunt?: boolean;
+  backstory?: string;
+  age?: number;
+  leavesAt?: number;
+  idleWaitUntil?: number;
 
   // Appearance
   skinColor: string;
@@ -237,7 +244,7 @@ export interface Projectile {
   targetY: number;
   damage: number;
   explosiveRadius?: number;
-  sourceFaction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
+  sourceFaction: PawnFaction;
   color: string;
   life: number;
 }
@@ -324,6 +331,21 @@ export interface CrashPodAnim {
   landed: boolean;
 }
 
+export interface PendingArrivalEvent {
+  id: string;
+  kind: 'wanderer' | 'chased_refugee' | 'traveler_offer';
+  title: string;
+  story: string;
+  backstory: string;
+  age: number;
+  riskNote?: string;
+  giftNote?: string;
+  giftSilver?: number;
+  giftMed?: number;
+  pursuersCount?: number;
+  candidate: Pawn;
+}
+
 export interface GameState {
   version: number;
   colonyName: string;
@@ -341,6 +363,7 @@ export interface GameState {
   decals: GroundDecal[];
   floatingTexts: FloatingText[];
   crashPods?: CrashPodAnim[];
+  pendingEvent?: PendingArrivalEvent | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
   alerts: GameAlert[];

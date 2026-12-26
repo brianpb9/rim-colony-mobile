@@ -14,6 +14,7 @@ import {
   GameAlert,
   GameState,
   Pawn,
+  PawnFaction,
   ResourceType,
   TechId,
   Tile,
@@ -243,6 +244,156 @@ export function recruitDownedRaider(state: GameState, raiderId: string): boolean
   return true;
 }
 
+export function ransomPrisoner(state: GameState, raiderId: string): boolean {
+  const idx = state.pawns.findIndex(
+    (p) => p.id === raiderId && p.faction === 'raider' && p.downed && !p.dead
+  );
+  if (idx === -1) return false;
+  const pris = state.pawns[idx];
+  state.resources.silver += 90;
+  addFloatingText(state, pris.x, pris.y - 0.5, '+90 Silver (Ransom!)', '#facc15');
+  addAlert(
+    state,
+    `Prisoner Ransomed: ${pris.name}`,
+    `A passing faction paid +90 Silver to ransom ${pris.name}.`,
+    'good'
+  );
+  state.pawns.splice(idx, 1);
+  sound.play('trade');
+  haptic(25);
+  return true;
+}
+
+export function openVisitorProfile(state: GameState, visitorId: string): boolean {
+  const v = state.pawns.find(
+    (p) => p.id === visitorId && (p.faction === 'visitor' || p.faction === 'trader') && !p.dead
+  );
+  if (!v) return false;
+  state.pendingEvent = {
+    id: uid('ev'),
+    kind: 'traveler_offer',
+    title: v.faction === 'trader' ? `Caravan Merchant: ${v.name}` : `Passing Traveler: ${v.name}`,
+    story:
+      v.faction === 'trader'
+        ? `${v.name} is traveling with the frontier caravan. You can recruit them for your settlement, send them on their way, or arrest them (risky!).`
+        : `${v.name} is passing near ${state.colonyName}. Inspect their skills — invite them to settle, let them pass, or arrest them into prison!`,
+    backstory: v.backstory ?? 'Frontier Drifter',
+    age: v.age ?? 28,
+    giftNote: v.faction === 'trader' ? 'Carries merchant supplies (+35 Silver)' : undefined,
+    giftSilver: v.faction === 'trader' ? 35 : 0,
+    candidate: v,
+  };
+  state.speed = 0;
+  sound.play('click');
+  return true;
+}
+
+export function resolveArrivalEvent(
+  state: GameState,
+  decision: 'accept' | 'decline' | 'arrest'
+): boolean {
+  const ev = state.pendingEvent;
+  if (!ev) return false;
+  const cand = ev.candidate;
+  const center = getColonyCenter(state);
+  const existingIdx = state.pawns.findIndex((p) => p.id === cand.id);
+
+  if (decision === 'accept') {
+    const spot =
+      existingIdx >= 0
+        ? { x: state.pawns[existingIdx].x, y: state.pawns[existingIdx].y }
+        : findNearestWalkable(state, center.x + (Math.random() - 0.5) * 4, center.y + (Math.random() - 0.5) * 4, 'colony');
+    const joined: Pawn = {
+      ...cand,
+      faction: 'colony',
+      x: spot.x,
+      y: spot.y,
+      downed: false,
+      dead: false,
+      leavesAt: undefined,
+      mood: 76,
+      food: 82,
+      rest: 82,
+      job: { type: 'idle', label: 'Settling in' },
+      path: [],
+    };
+    addThought(joined, 'welcomed', 'Welcomed to colony', 10, 180, state.gameTime);
+    if (existingIdx >= 0) {
+      state.pawns[existingIdx] = joined;
+    } else {
+      state.pawns.push(joined);
+    }
+    if (ev.giftSilver) state.resources.silver += ev.giftSilver;
+    if (ev.giftMed) state.resources.medicine += ev.giftMed;
+    addFloatingText(state, joined.x, joined.y - 0.6, `${joined.name} Joined!`, '#4ade80');
+    addAlert(
+      state,
+      `${joined.name} Joined ${state.colonyName}!`,
+      `${joined.name} (${joined.trait} · ${ev.backstory}) is now a colonist!`,
+      'good',
+      joined.x,
+      joined.y
+    );
+    sound.play('good');
+    if (ev.pursuersCount && ev.pursuersCount > 0) {
+      // Spawn chasing raiders from map edge!
+      triggerStorytellerEvent(state, 'raid');
+    }
+  } else if (decision === 'arrest') {
+    const spot =
+      existingIdx >= 0
+        ? { x: state.pawns[existingIdx].x, y: state.pawns[existingIdx].y }
+        : findNearestWalkable(state, center.x + 2, center.y + 1, 'colony');
+    const prisoner: Pawn = {
+      ...cand,
+      faction: 'raider',
+      x: spot.x,
+      y: spot.y,
+      hp: Math.max(30, Math.round(cand.maxHp * 0.45)),
+      downed: true,
+      bleeding: 0,
+      leavesAt: undefined,
+      hatColor: '#450a0a',
+      job: { type: 'idle', label: 'Captured Prisoner' },
+      path: [],
+    };
+    if (existingIdx >= 0) {
+      state.pawns[existingIdx] = prisoner;
+    } else {
+      state.pawns.push(prisoner);
+    }
+    addFloatingText(state, prisoner.x, prisoner.y - 0.6, `Arrested ${prisoner.name}!`, '#f59e0b');
+    addAlert(
+      state,
+      `Captured Prisoner: ${prisoner.name}`,
+      `Tap ${prisoner.name} to Recruit (25 Silver) or Ransom (+90 Silver)!`,
+      'warn',
+      prisoner.x,
+      prisoner.y
+    );
+    sound.play('draft');
+  } else {
+    // Decline / turn away
+    if (existingIdx >= 0) {
+      state.pawns[existingIdx].leavesAt = state.gameTime;
+    }
+    addAlert(
+      state,
+      `Turned Away ${cand.name}`,
+      `${cand.name} moved on down the frontier trail.`,
+      'info'
+    );
+    sound.play('click');
+  }
+
+  state.pendingEvent = null;
+  if (state.speed === 0 && !(ev.pursuersCount && decision === 'accept')) {
+    state.speed = 1;
+  }
+  haptic(25);
+  return true;
+}
+
 export function useFieldMedkit(state: GameState, pawnId: string): boolean {
   const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
   if (!pawn) return false;
@@ -403,28 +554,89 @@ export function getColonyWealth(state: GameState): number {
   return Math.round(resWealth + state.stats.structuresBuilt * 45);
 }
 
-export function getCurrentMilestone(state: GameState): { label: string; done: number; total: number } {
+export function getCurrentMilestone(state: GameState): {
+  step: number;
+  label: string;
+  tip: string;
+  done: number;
+  total: number;
+} {
   const beds = countBuiltStructure(state, 'bed') + countBuiltStructure(state, 'med_bed');
   if (beds < 3) {
-    return { label: 'Build Beds for Colonists', done: beds, total: 3 };
+    return {
+      step: 1,
+      label: 'Step 1: Build 3 Beds & Shelter',
+      tip: 'Build Wood Walls + Door + 3 Beds so colonists rest well (+5 Mood).',
+      done: beds,
+      total: 3,
+    };
   }
-  const cover = countBuiltStructure(state, 'sandbag') + countBuiltStructure(state, 'turret');
-  if (cover < 3) {
-    return { label: 'Build Sandbags or Turret', done: cover, total: 3 };
+  const hearth = countBuiltStructure(state, 'campfire') + countBuiltStructure(state, 'stove');
+  const tables = countBuiltStructure(state, 'table');
+  if (hearth < 1 || tables < 1) {
+    return {
+      step: 2,
+      label: 'Step 2: Build Campfire & Table',
+      tip: 'Build a Campfire to cook meals & a Dining Table (+4 Mood).',
+      done: (hearth >= 1 ? 1 : 0) + (tables >= 1 ? 1 : 0),
+      total: 2,
+    };
   }
   const desks = countBuiltStructure(state, 'research_bench');
   if (desks < 1) {
-    return { label: 'Build a Research Desk', done: 0, total: 1 };
+    return {
+      step: 3,
+      label: 'Step 3: Build Research Desk',
+      tip: 'Build a Research Desk so colonists can unlock Solar Panels & Batteries!',
+      done: 0,
+      total: 1,
+    };
+  }
+  if (!state.research.unlocked.electricity) {
+    const pct = Math.min(35, Math.round(state.research.progress.electricity ?? 0));
+    return {
+      step: 4,
+      label: 'Step 4: Research Solar & Batteries',
+      tip: 'Your researcher is studying Electricity at the Research Desk!',
+      done: pct,
+      total: 35,
+    };
+  }
+  const powerAndDef =
+    Math.min(1, countBuiltStructure(state, 'solar_panel')) +
+    Math.min(2, countBuiltStructure(state, 'sandbag') + countBuiltStructure(state, 'turret'));
+  if (powerAndDef < 3) {
+    return {
+      step: 5,
+      label: 'Step 5: Build Solar & Defenses',
+      tip: 'Build 1 Solar Panel (+600W) and 2 Sandbags/Turrets for raid defense.',
+      done: powerAndDef,
+      total: 3,
+    };
   }
   if (!state.research.unlocked.starship) {
     const unlockedCount = Object.values(state.research.unlocked).filter(Boolean).length;
-    return { label: 'Research Starship Escape', done: unlockedCount, total: TECH_TREE.length };
+    return {
+      step: 6,
+      label: 'Step 6: Research Starship Escape',
+      tip: 'Unlock Turrets, Flak Armor & Starship Escape to leave the rimworld!',
+      done: unlockedCount,
+      total: TECH_TREE.length,
+    };
   }
   if (!hasBuiltStructure(state, 'ship_reactor')) {
-    return { label: 'Build Escape Ship Reactor', done: 0, total: 1 };
+    return {
+      step: 6,
+      label: 'Final: Build Ship Reactor',
+      tip: 'Build the Escape Ship Reactor and fortify your perimeter!',
+      done: 0,
+      total: 1,
+    };
   }
   return {
+    step: 6,
     label: state.shipLaunch.active ? 'Defend Ship Launch!' : 'Activate Ship Launch!',
+    tip: 'Hold off 3 final pirate & mechanoid waves to escape orbit!',
     done: Math.round(state.shipLaunch.progress),
     total: 100,
   };
@@ -916,34 +1128,108 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
   }
 }
 
+const VISITOR_ARCHETYPES: Array<{
+  backstory: string;
+  specialty: keyof Pawn['skills'];
+  weapon: WeaponType;
+  giftSilver?: number;
+  giftMed?: number;
+}> = [
+  { backstory: 'Ex-Space Marine', specialty: 'shooting', weapon: 'rifle' },
+  { backstory: 'Glitterworld Surgeon', specialty: 'medical', weapon: 'pistol', giftMed: 3 },
+  { backstory: 'Frontier Architect', specialty: 'construction', weapon: 'pistol' },
+  { backstory: 'Tribal Sharpshooter', specialty: 'shooting', weapon: 'bow' },
+  { backstory: 'Pit Brawler', specialty: 'melee', weapon: 'knife' },
+  { backstory: 'Orbital Chef', specialty: 'cooking', weapon: 'knife', giftSilver: 45 },
+  { backstory: 'Deep-Core Miner', specialty: 'mining', weapon: 'pistol' },
+  { backstory: 'Xenobiologist', specialty: 'intellectual', weapon: 'pistol', giftSilver: 55 },
+  { backstory: 'Botanist Nomad', specialty: 'growing', weapon: 'bow' },
+];
+
+function createProfiledStranger(
+  state: GameState,
+  x: number,
+  y: number,
+  faction: 'colony' | 'visitor' | 'trader'
+): { pawn: Pawn; backstory: string; age: number; giftSilver: number; giftMed: number } {
+  const used = new Set(state.pawns.map((p) => p.name));
+  const arch = VISITOR_ARCHETYPES[Math.floor(Math.random() * VISITOR_ARCHETYPES.length)];
+  const base = createColonist(x, y, state.pawns.length + Math.floor(Math.random() * 50), arch.weapon, used);
+  const age = 21 + Math.floor(Math.random() * 29);
+  // Make their specialty unmistakably strong (10–14) so profiling choices are super meaningful!
+  base.skills[arch.specialty] = 10 + Math.floor(Math.random() * 5);
+  base.faction = faction;
+  base.backstory = arch.backstory;
+  base.age = age;
+  if (faction === 'trader') {
+    base.shirtColor = '#d97706';
+    base.hatColor = '#78350f';
+    base.leavesAt = state.gameTime + 95;
+    base.job = { type: 'move', label: 'Trading caravan' };
+  } else if (faction === 'visitor') {
+    base.shirtColor = '#0d9488';
+    base.hatColor = '#134e4a';
+    base.leavesAt = state.gameTime + 80;
+    base.job = { type: 'move', label: 'Passing traveler' };
+  }
+  return {
+    pawn: base,
+    backstory: arch.backstory,
+    age,
+    giftSilver: arch.giftSilver ?? 0,
+    giftMed: arch.giftMed ?? 0,
+  };
+}
+
 export function triggerStorytellerEvent(
   state: GameState,
-  forced?: 'raid' | 'cargo' | 'wanderer' | 'manhunter' | 'rain' | 'trader' | 'flashstorm' | 'drop_pod_raid' | 'quest' | 'solar_flare' | 'heatwave' | 'cold_snap'
+  forced?:
+    | 'raid'
+    | 'cargo'
+    | 'wanderer'
+    | 'refugee'
+    | 'visitor'
+    | 'manhunter'
+    | 'rain'
+    | 'trader'
+    | 'flashstorm'
+    | 'drop_pod_raid'
+    | 'quest'
+    | 'solar_flare'
+    | 'heatwave'
+    | 'cold_snap'
 ) {
   const roll = Math.random();
   let kind = forced;
   if (!kind) {
+    const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
     if (state.day === 1) {
-      kind = 'quest';
-    } else if (roll < 0.26) {
+      // Lively Day-1 RimWorld world: travelers, caravan, wanderer seeking settlement, or quest!
+      if (roll < 0.34 && !state.pendingEvent) kind = 'wanderer';
+      else if (roll < 0.64) kind = 'trader';
+      else if (roll < 0.85) kind = 'visitor';
+      else kind = 'quest';
+    } else if (roll < 0.22) {
       kind = 'raid';
-    } else if (roll < 0.37 && state.day >= 3) {
+    } else if (roll < 0.31 && state.day >= 3) {
       kind = 'drop_pod_raid';
-    } else if (roll < 0.5) {
+    } else if (roll < 0.44) {
       kind = 'trader';
-    } else if (roll < 0.62 && !state.activeQuest) {
+    } else if (roll < 0.56 && !state.pendingEvent && colonistCount < 8) {
+      kind = Math.random() < 0.5 ? 'wanderer' : 'refugee';
+    } else if (roll < 0.66) {
+      kind = 'visitor';
+    } else if (roll < 0.74 && !state.activeQuest) {
       kind = 'quest';
-    } else if (roll < 0.72) {
+    } else if (roll < 0.81) {
       kind = 'cargo';
-    } else if (roll < 0.8 && state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 7) {
-      kind = 'wanderer';
-    } else if (roll < 0.86) {
+    } else if (roll < 0.87) {
       kind = 'manhunter';
-    } else if (roll < 0.9) {
+    } else if (roll < 0.91) {
       kind = 'flashstorm';
-    } else if (roll < 0.93 && state.day >= 2) {
+    } else if (roll < 0.94 && state.day >= 2) {
       kind = 'solar_flare';
-    } else if (roll < 0.96 && state.day >= 2) {
+    } else if (roll < 0.97 && state.day >= 2) {
       kind = state.biome === 'tundra' ? 'cold_snap' : 'heatwave';
     } else if (roll < 0.985 && state.day >= 2) {
       kind = 'cold_snap';
@@ -1167,17 +1453,49 @@ export function triggerStorytellerEvent(
       'good'
     );
   } else if (kind === 'trader') {
-    const names = ['Orbital Bulk Goods', 'Rim Starfarer Guild', 'Frontier Caravan'];
+    const names = ['Frontier Bulk Caravan', 'Rim Starfarer Guild', 'Outlander Trade Caravan'];
+    const caravanName = names[Math.floor(Math.random() * names.length)];
     state.trader = {
       available: true,
       leavesAt: state.gameTime + 95,
-      name: names[Math.floor(Math.random() * names.length)],
+      name: caravanName,
     };
+    const pos = edgeSpawn();
+    const center = getColonyCenter(state);
+    for (let i = 0; i < 2; i++) {
+      const spot = findNearestWalkable(state, pos.x + i, pos.y, 'trader');
+      const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'trader');
+      const dest = findNearestWalkable(state, center.x + (i === 0 ? -3 : 3), center.y + 2, 'trader');
+      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'trader' });
+      state.pawns.push(pawn);
+    }
     addAlert(
       state,
-      'Orbital Trader in Range!',
-      `${state.trader.name} is ready to trade! Tap the Trade button in the top bar.`,
-      'good'
+      `Trade Caravan Arrived!`,
+      `${caravanName} walked onto the map! Tap Trade or tap a merchant to barter.`,
+      'good',
+      pos.x,
+      pos.y
+    );
+  } else if (kind === 'visitor') {
+    const pos = edgeSpawn();
+    const center = getColonyCenter(state);
+    const spawnedNames: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const spot = findNearestWalkable(state, pos.x + i, pos.y, 'visitor');
+      const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'visitor');
+      const dest = findNearestWalkable(state, center.x + (i === 0 ? -4 : 4), center.y - 2, 'visitor');
+      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'visitor' });
+      state.pawns.push(pawn);
+      spawnedNames.push(pawn.name);
+    }
+    addAlert(
+      state,
+      `Passing Travelers (${spawnedNames.join(' & ')})`,
+      `Neutral travelers are visiting! Tap them to inspect skills, invite to join, or arrest.`,
+      'info',
+      pos.x,
+      pos.y
     );
   } else if (kind === 'manhunter') {
     const pos = edgeSpawn();
@@ -1261,24 +1579,36 @@ export function triggerStorytellerEvent(
       spot.x,
       spot.y
     );
-  } else if (kind === 'wanderer') {
+  } else if (kind === 'wanderer' || kind === 'refugee') {
     const pos = edgeSpawn();
     const spot = findNearestWalkable(state, pos.x, pos.y);
-    const used = new Set(state.pawns.map((p) => p.name));
-    const weapons: WeaponType[] = ['pistol', 'bow', 'smg', 'knife'];
-    const col = createColonist(
-      spot.x,
-      spot.y,
-      state.pawns.length,
-      weapons[Math.floor(Math.random() * weapons.length)],
-      used
-    );
-    state.pawns.push(col);
+    const { pawn, backstory, age, giftSilver, giftMed } = createProfiledStranger(state, spot.x, spot.y, 'colony');
+    const isChased = kind === 'refugee';
+    const giftParts: string[] = [];
+    if (giftSilver > 0) giftParts.push(`+${giftSilver} Silver`);
+    if (giftMed > 0) giftParts.push(`+${giftMed} Med`);
+    state.pendingEvent = {
+      id: uid('arr'),
+      kind: isChased ? 'chased_refugee' : 'wanderer',
+      title: isChased ? `Chased Refugee: ${pawn.name}` : `Wanderer Seeks Shelter: ${pawn.name}`,
+      story: isChased
+        ? `${pawn.name}, a ${age}-year-old ${backstory}, radios for asylum! Pirates are hunting them — accept them and defend, turn them away, or arrest them!`
+        : `${pawn.name}, a ${age}-year-old ${backstory}, arrived looking for a settlement to call home. Review their skills and decide their fate!`,
+      backstory,
+      age,
+      riskNote: isChased ? 'Warning: Accepting triggers a pursuing Pirate Raid!' : undefined,
+      giftNote: giftParts.length > 0 ? `Brings supplies: ${giftParts.join(', ')}` : undefined,
+      giftSilver,
+      giftMed,
+      pursuersCount: isChased ? 2 : 0,
+      candidate: pawn,
+    };
+    state.speed = 0; // Pause so player can read the profile & decide!
     addAlert(
       state,
-      `Wanderer Joined: ${col.name}`,
-      `${col.name} (${col.trait}) has joined your colony!`,
-      'good',
+      isChased ? `Chased Refugee: ${pawn.name}!` : `Wanderer at Gate: ${pawn.name}`,
+      `Inspect ${pawn.name}'s skills (${backstory}) — Accept, Turn Away, or Arrest!`,
+      isChased ? 'warn' : 'good',
       spot.x,
       spot.y
     );
@@ -1346,7 +1676,7 @@ function findBestExitTile(
   state: GameState,
   tx: number,
   ty: number,
-  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' = 'colony'
+  faction: PawnFaction = 'colony'
 ): { x: number; y: number } {
   const dirs = [
     [1, 0],
@@ -1683,13 +2013,19 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 9. Researcher: Work at Research Desk
-  if (pawn.roles.researcher && state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
-    const desk = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'research_bench');
-    if (desk) {
-      pawn.path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, { adjacentOk: true });
-      pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching tech' };
-      return;
+  // 9. Researcher: Work at Research Desk (auto-select next unresearched tech if activeTech is done!)
+  if (pawn.roles.researcher) {
+    if (!state.research.activeTech || state.research.unlocked[state.research.activeTech]) {
+      const nextTech = TECH_TREE.find((t) => !state.research.unlocked[t.id]);
+      if (nextTech) state.research.activeTech = nextTech.id;
+    }
+    if (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
+      const desk = findNearestTile(state, pawn.x, pawn.y, (t) => t.structure?.type === 'research_bench');
+      if (desk) {
+        pawn.path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, { adjacentOk: true });
+        pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching tech' };
+        return;
+      }
     }
   }
 
@@ -1714,6 +2050,32 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
+  // 10.2 Proactive Berry Foraging if Colony Food is Low (< 14 total)
+  if (pawn.roles.grower && state.resources.meal + state.resources.raw_food < 14) {
+    const nearBerry = findNearestTile(
+      state,
+      pawn.x,
+      pawn.y,
+      (t) =>
+        t.natural === 'berry_bush' &&
+        t.cropGrowth >= 0.6 &&
+        Math.hypot(t.x - pawn.x, t.y - pawn.y) <= 12 &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    if (nearBerry) {
+      pawn.path = findPath(state, pawn.x, pawn.y, nearBerry.x, nearBerry.y, { adjacentOk: true });
+      pawn.job = {
+        type: 'harvest',
+        targetX: nearBerry.x,
+        targetY: nearBerry.y,
+        progress: 0,
+        progressMax: 1.2,
+        label: 'Foraging berries',
+      };
+      return;
+    }
+  }
+
   // 10.5 Recreation at Horseshoe Pin
   const hasFunThought = pawn.thoughts.some((t) => t.id === 'had_fun');
   if (!hasFunThought) {
@@ -1732,13 +2094,21 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
     }
   }
 
-  // 11. Idle wander around colony
+  // 11. Calm idle rest near colony hearth/center (pauses briefly instead of aimless nonstop jittering!)
   const center = getColonyCenter(state);
-  const wx = Math.floor(center.x + (Math.random() - 0.5) * 7);
-  const wy = Math.floor(center.y + (Math.random() - 0.5) * 7);
+  const distToCenter = Math.hypot(pawn.x - center.x, pawn.y - center.y);
+  if (distToCenter <= 5 && Math.random() < 0.6) {
+    pawn.path = [];
+    pawn.idleWaitUntil = state.gameTime + 2.4 + Math.random() * 2.2;
+    pawn.job = { type: 'idle', label: 'Standing by' };
+    return;
+  }
+  const wx = Math.floor(center.x + (Math.random() - 0.5) * 5);
+  const wy = Math.floor(center.y + (Math.random() - 0.5) * 5);
   const dest = findNearestWalkable(state, wx, wy);
   pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y);
-  pawn.job = { type: 'idle', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: 'Wandering' };
+  pawn.idleWaitUntil = state.gameTime + 1.8;
+  pawn.job = { type: 'idle', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: 'Patrolling base' };
 }
 
 function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
@@ -1796,8 +2166,18 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
 
   const job = pawn.job;
   if (job.type === 'idle') {
-    const arrived = movePawnAlongPath(state, pawn, dt * 0.7);
-    if (arrived) assignColonistJob(state, pawn);
+    const arrived = movePawnAlongPath(state, pawn, dt * 0.65);
+    if (arrived) {
+      // Immediately check for real work (or wait calmly if genuinely nothing to do)
+      const hasUrgentWork =
+        state.tiles.some((row) =>
+          row.some((t) => t.blueprint !== null || t.designation !== 'none' || (t.fire ?? 0) > 0.05)
+        ) ||
+        (state.groundItems.length > 0 && pawn.roles.hauler);
+      if (hasUrgentWork || !pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil) {
+        assignColonistJob(state, pawn);
+      }
+    }
     return;
   }
 
@@ -2906,6 +3286,45 @@ export function stepSimulation(state: GameState, rawDt: number) {
       updatePetAI(state, pawn, dt);
     } else if (pawn.faction === 'wildlife') {
       updateWildlifeAI(state, pawn, dt);
+    } else if (pawn.faction === 'visitor' || pawn.faction === 'trader') {
+      // Friendly travelers & caravan guards defend themselves against nearby raiders!
+      const nearbyHostile = state.pawns.find(
+        (h) =>
+          (h.faction === 'raider' || h.faction === 'animal') &&
+          !h.dead &&
+          !h.downed &&
+          Math.hypot(h.x - pawn.x, h.y - pawn.y) <= Math.min(7.5, WEAPONS[pawn.weapon].range)
+      );
+      if (nearbyHostile) {
+        if (pawn.attackCooldown <= 0) fireWeapon(state, pawn, nearbyHostile);
+        pawn.job = { type: 'attack', label: 'Defending caravan!' };
+      } else {
+        const leaving = pawn.leavesAt !== undefined && state.gameTime >= pawn.leavesAt;
+        if (leaving) {
+          pawn.job = { type: 'move', label: 'Leaving map' };
+          if (pawn.x <= 2.5 || pawn.x >= state.width - 2.5 || pawn.y <= 2.5 || pawn.y >= state.height - 2.5) {
+            pawn.dead = true; // Cleanly departed the map
+          } else if (pawn.path.length === 0) {
+            const exitX = pawn.x < state.width / 2 ? 1 : state.width - 2;
+            const exitY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
+            pawn.path = findPath(state, pawn.x, pawn.y, exitX, exitY, { faction: pawn.faction });
+          }
+          movePawnAlongPath(state, pawn, dt * 0.85);
+        } else {
+          const arrived = movePawnAlongPath(state, pawn, dt * 0.72);
+          if (arrived && (!pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil)) {
+            const center = getColonyCenter(state);
+            const dest = findNearestWalkable(
+              state,
+              center.x + (Math.random() - 0.5) * 9,
+              center.y + (Math.random() - 0.5) * 7,
+              pawn.faction
+            );
+            pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: pawn.faction });
+            pawn.idleWaitUntil = state.gameTime + 3 + Math.random() * 3;
+          }
+        }
+      }
     } else if (!pawn.downed) {
       updateHostileAI(state, pawn, dt);
     }

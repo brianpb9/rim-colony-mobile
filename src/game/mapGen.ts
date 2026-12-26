@@ -625,14 +625,16 @@ export function createInitialGameState(
     resources: res,
     alerts,
     eventLog,
+    pendingEvent: null,
     gameTime: 0,
     day: 1,
     hour: 7.5,
     speed: 1,
     weather,
     research: {
-      activeTech: 'stonecutting',
+      activeTech: 'electricity',
       progress: {
+        electricity: 0,
         stonecutting: 0,
         armory: 0,
         medicine_craft: 0,
@@ -640,6 +642,7 @@ export function createInitialGameState(
         starship: 0,
       },
       unlocked: {
+        electricity: false,
         stonecutting: false,
         armory: false,
         medicine_craft: false,

@@ -1,9 +1,9 @@
 import { STRUCTURES } from './constants';
-import { GameState, Tile } from './types';
+import { GameState, PawnFaction, Tile } from './types';
 
 export function isTileWalkable(
   tile: Tile,
-  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' = 'colony'
+  faction: PawnFaction = 'colony'
 ): boolean {
   if (tile.natural === 'rock' || tile.natural === 'steel_ore') return false;
   if (tile.structure) {
@@ -54,7 +54,7 @@ export function findPath(
   goalY: number,
   options?: {
     adjacentOk?: boolean;
-    faction?: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet';
+    faction?: PawnFaction;
     maxIterations?: number;
   }
 ): Array<{ x: number; y: number }> {
@@ -165,7 +165,7 @@ export function findNearestWalkable(
   state: GameState,
   tx: number,
   ty: number,
-  faction: 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' = 'colony'
+  faction: PawnFaction = 'colony'
 ): { x: number; y: number } {
   const cx = Math.max(0, Math.min(state.width - 1, Math.floor(tx)));
   const cy = Math.max(0, Math.min(state.height - 1, Math.floor(ty)));

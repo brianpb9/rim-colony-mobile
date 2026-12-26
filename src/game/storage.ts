@@ -23,6 +23,12 @@ export function loadGameState(): GameState | null {
       Array.isArray(parsed.pawns) &&
       parsed.research
     ) {
+      if (parsed.research.progress.electricity === undefined) {
+        parsed.research.progress.electricity = 0;
+      }
+      if (parsed.research.unlocked.electricity === undefined) {
+        parsed.research.unlocked.electricity = false;
+      }
       return parsed;
     }
     return null;

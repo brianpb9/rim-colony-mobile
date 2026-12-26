@@ -1079,21 +1079,49 @@ function drawPawn(
   if (pawn.faction !== 'wildlife' || isSelected || pawn.markedForHunt) {
     ctx.font = '600 10px Inter, sans-serif';
     ctx.textAlign = 'center';
-    const label = pawn.name;
+    const label =
+      pawn.faction === 'trader'
+        ? `💰 ${pawn.name}`
+        : pawn.faction === 'visitor'
+          ? `🧭 ${pawn.name}`
+          : pawn.name;
     const textW = ctx.measureText(label).width + 8;
     ctx.fillStyle =
       pawn.faction === 'colony'
         ? pawn.drafted
           ? 'rgba(14, 116, 144, 0.88)'
-          : 'rgba(15, 23, 42, 0.78)'
-        : pawn.faction === 'wildlife'
-          ? 'rgba(120, 53, 15, 0.85)'
-          : 'rgba(153, 27, 27, 0.88)';
+          : 'rgba(15, 23, 42, 0.82)'
+        : pawn.faction === 'trader'
+          ? 'rgba(180, 83, 9, 0.92)'
+          : pawn.faction === 'visitor'
+            ? 'rgba(15, 118, 110, 0.92)'
+            : pawn.faction === 'wildlife'
+              ? 'rgba(120, 53, 15, 0.85)'
+              : 'rgba(153, 27, 27, 0.88)';
     ctx.beginPath();
     ctx.roundRect(px - textW / 2, py + 13, textW, 13, 4);
     ctx.fill();
     ctx.fillStyle = '#f8fafc';
     ctx.fillText(label, px, py + 23);
+
+    // Live subtle job sub-label under working colonists so players see purposeful AI at a glance!
+    if (
+      pawn.faction === 'colony' &&
+      !pawn.downed &&
+      !pawn.drafted &&
+      pawn.job.type !== 'idle' &&
+      pawn.job.label
+    ) {
+      const shortJob = pawn.job.label.length > 16 ? pawn.job.label.slice(0, 15) + '…' : pawn.job.label;
+      ctx.font = '600 8px Inter, sans-serif';
+      const jw = ctx.measureText(shortJob).width + 6;
+      ctx.fillStyle = 'rgba(11, 15, 22, 0.72)';
+      ctx.beginPath();
+      ctx.roundRect(px - jw / 2, py + 26.5, jw, 10, 3);
+      ctx.fill();
+      ctx.fillStyle = '#e6ba6e';
+      ctx.fillText(shortJob, px, py + 34);
+    }
   }
 }
 
@@ -1155,13 +1183,17 @@ function drawMinimap(
     ctx.fillStyle =
       p.faction === 'colony'
         ? '#4ade80'
-        : p.faction === 'pet'
-          ? '#f472b6'
-          : p.faction === 'wildlife'
-            ? '#fbbf24'
-            : p.downed
-              ? '#f59e0b'
-              : '#ef4444';
+        : p.faction === 'trader'
+          ? '#facc15'
+          : p.faction === 'visitor'
+            ? '#2dd4bf'
+            : p.faction === 'pet'
+              ? '#f472b6'
+              : p.faction === 'wildlife'
+                ? '#fbbf24'
+                : p.downed
+                  ? '#f59e0b'
+                  : '#ef4444';
     ctx.beginPath();
     ctx.arc(mx + p.x * sx, my + p.y * sy, p.faction === 'colony' ? 2.4 : 2.2, 0, Math.PI * 2);
     ctx.fill();

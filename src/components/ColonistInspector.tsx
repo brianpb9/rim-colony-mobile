@@ -16,6 +16,9 @@ interface ColonistInspectorProps {
   onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
   onCraftArmor: (pawnId: string) => void;
   onRecruitRaider: (pawnId: string) => void;
+  onRansomPrisoner?: (pawnId: string) => void;
+  onOpenVisitorProfile?: (pawnId: string) => void;
+  onOpenTrade?: () => void;
   onUseMedkit: (pawnId: string) => void;
   onInstallBionic: (pawnId: string) => void;
 }
@@ -42,6 +45,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   onEquipWeapon,
   onCraftArmor,
   onRecruitRaider,
+  onRansomPrisoner,
+  onOpenVisitorProfile,
+  onOpenTrade,
   onUseMedkit,
   onInstallBionic,
 }) => {
@@ -308,13 +314,52 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         </>
       )}
       {pawn.faction === 'raider' && pawn.downed && !pawn.dead && (
-        <button
-          onClick={() => onRecruitRaider(pawn.id)}
-          disabled={silverCount < 25}
-          className="w-full py-1.5 px-2 rounded-lg text-xs font-black bg-emerald-400 text-slate-950 hover:brightness-110 disabled:opacity-40 transition"
-        >
-          Capture & Recruit (25 Silver)
-        </button>
+        <div className="grid grid-cols-2 gap-1.5 mt-1">
+          <button
+            onClick={() => onRecruitRaider(pawn.id)}
+            disabled={silverCount < 25}
+            className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black bg-emerald-400 text-slate-950 hover:brightness-110 disabled:opacity-40 transition"
+          >
+            Recruit (25 Ag)
+          </button>
+          {onRansomPrisoner && (
+            <button
+              onClick={() => onRansomPrisoner(pawn.id)}
+              className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black rim-btn-brass transition"
+            >
+              Ransom (+90 Ag)
+            </button>
+          )}
+        </div>
+      )}
+      {(pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead && (
+        <div className="space-y-1.5 mt-1 pt-1 border-t border-white/10">
+          {pawn.backstory && (
+            <div className="text-[10px] text-[#b4bfd0]">
+              {pawn.backstory} · {WEAPONS[pawn.weapon].name}
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            {pawn.faction === 'trader' && onOpenTrade && (
+              <button
+                onClick={onOpenTrade}
+                className="min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-black rim-btn-brass transition"
+              >
+                💰 Trade Caravan
+              </button>
+            )}
+            {onOpenVisitorProfile && (
+              <button
+                onClick={() => onOpenVisitorProfile(pawn.id)}
+                className={`${
+                  pawn.faction === 'trader' ? '' : 'col-span-2'
+                } min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-bold bg-teal-900/90 border border-teal-400/60 text-teal-100 hover:bg-teal-800 transition`}
+              >
+                Inspect / Invite / Arrest
+              </button>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
