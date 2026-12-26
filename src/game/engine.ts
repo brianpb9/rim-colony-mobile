@@ -154,6 +154,16 @@ export function executeTrade(state: GameState, offerId: string): boolean {
   return true;
 }
 
+export function haptic(ms = 18) {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(ms);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function craftFlakArmor(state: GameState, pawnId: string): boolean {
   const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
   if (!pawn || pawn.hasArmor) return false;
@@ -162,7 +172,51 @@ export function craftFlakArmor(state: GameState, pawnId: string): boolean {
   state.resources.steel -= 15;
   pawn.hasArmor = true;
   sound.play('build');
+  haptic(20);
   addFloatingText(state, pawn.x, pawn.y - 0.5, '+Flak Armor!', '#fbbf24');
+  return true;
+}
+
+export function recruitDownedRaider(state: GameState, raiderId: string): boolean {
+  const raider = state.pawns.find(
+    (p) => p.id === raiderId && p.faction === 'raider' && p.downed && !p.dead
+  );
+  if (!raider) return false;
+  if (state.resources.silver < 25) return false;
+
+  state.resources.silver -= 25;
+  raider.faction = 'colony';
+  raider.downed = false;
+  raider.bleeding = 0;
+  raider.hp = Math.round(raider.maxHp * 0.65);
+  raider.shirtColor = '#0ea5e9';
+  raider.hatColor = undefined;
+  raider.trait = 'Reformed';
+  raider.traitDesc = 'Recruited former pirate';
+  raider.roles = {
+    builder: true,
+    miner: true,
+    grower: true,
+    cook: false,
+    doctor: false,
+    hauler: true,
+    researcher: false,
+  };
+  raider.food = 75;
+  raider.rest = 75;
+  raider.mood = 72;
+  raider.job = { type: 'idle', label: 'Recruited!' };
+  addThought(raider, 'recruited', 'New beginning', 12, 180, state.gameTime);
+  addFloatingText(state, raider.x, raider.y - 0.6, `${raider.name} Joined!`, '#4ade80');
+  addAlert(
+    state,
+    `Recruited ${raider.name}!`,
+    `${raider.name} joined your colony with their ${WEAPONS[raider.weapon].name}!`,
+    'good',
+    raider.x,
+    raider.y
+  );
+  haptic(30);
   return true;
 }
 
@@ -555,11 +609,27 @@ function applyDamageToPawn(state: GameState, target: Pawn, rawDamage: number, ca
       target.drafted = false;
       target.path = [];
       target.job = { type: 'idle', label: 'Downed! Needs rescue' };
+      haptic(40);
       addAlert(
         state,
         `${target.name} is Downed!`,
         'A colonist with Doctor role will rescue & tend them.',
         'danger',
+        target.x,
+        target.y
+      );
+    } else if (target.faction === 'raider' && !target.downed && Math.random() < 0.4) {
+      target.hp = 15;
+      target.downed = true;
+      target.bleeding = 0;
+      target.path = [];
+      target.job = { type: 'idle', label: 'Downed Pirate (Tap to Recruit!)' };
+      addFloatingText(state, target.x, target.y - 0.6, 'Downed!', '#fbbf24');
+      addAlert(
+        state,
+        `Prisoner Downed: ${target.name}`,
+        'Tap the downed pirate to Recruit them for 25 Silver!',
+        'good',
         target.x,
         target.y
       );
@@ -1664,16 +1734,20 @@ export function stepSimulation(state: GameState, rawDt: number) {
     }
   }
 
-  // Storyteller scheduler
+  // Storyteller scheduler scaled by difficulty
   if (state.gameTime >= state.nextEventAt) {
     triggerStorytellerEvent(state);
-    state.nextEventAt = state.gameTime + 68 + Math.random() * 48;
+    const diffMult =
+      state.difficulty === 'chill' ? 1.45 : state.difficulty === 'merciless' ? 0.65 : 1.0;
+    state.nextEventAt = state.gameTime + (65 + Math.random() * 45) * diffMult;
   }
 
-  // Grow crops & update turrets
+  // Grow crops, emit embers & update turrets
   const isDaylight = state.hour >= 6 && state.hour <= 20;
   const rainMult = state.weather.type === 'rain' ? 1.4 : 1.0;
-  const hostiles = state.pawns.filter((p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead);
+  const hostiles = state.pawns.filter(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+  );
   const turretRange = state.research.unlocked.precision_turrets ? 12.5 : 9.5;
   const turretDmg = state.research.unlocked.precision_turrets ? 20 : 14;
 
@@ -1685,6 +1759,22 @@ export function stepSimulation(state: GameState, rawDt: number) {
         tile.cropGrowth = Math.min(1, tile.cropGrowth + dt * 0.011 * soilMult * rainMult);
       } else if (tile.natural === 'berry_bush' && tile.cropGrowth < 1) {
         tile.cropGrowth = Math.min(1, tile.cropGrowth + dt * 0.004 * rainMult);
+      }
+
+      if (
+        (tile.structure?.type === 'campfire' || tile.structure?.type === 'torch') &&
+        Math.random() < dt * 1.1
+      ) {
+        state.particles.push({
+          x: x + 0.5 + (Math.random() - 0.5) * 0.2,
+          y: y + 0.35,
+          vx: (Math.random() - 0.5) * 0.35,
+          vy: -0.9 - Math.random() * 0.6,
+          life: 0.65,
+          maxLife: 0.65,
+          size: 1.8 + Math.random() * 1.4,
+          color: Math.random() < 0.5 ? '#fb923c' : '#fde047',
+        });
       }
 
       if (tile.structure?.type === 'turret') {
@@ -1790,7 +1880,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
       }
     } else if (pawn.faction === 'wildlife') {
       updateWildlifeAI(state, pawn, dt);
-    } else {
+    } else if (!pawn.downed) {
       updateHostileAI(state, pawn, dt);
     }
   }

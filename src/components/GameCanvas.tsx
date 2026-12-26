@@ -5,7 +5,7 @@ import {
   commandDraftedAttack,
   commandDraftedMove,
 } from '../game/engine';
-import { Camera, DragRect, renderGame } from '../game/renderer';
+import { Camera, DragRect, getMinimapRect, renderGame } from '../game/renderer';
 import { ActiveTool, GameState } from '../game/types';
 
 interface GameCanvasProps {
@@ -36,7 +36,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   // Pointer tracking for smooth mobile touch (1-finger pan/paint, 2-finger pinch zoom)
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const gestureRef = useRef<{
-    mode: 'none' | 'pan' | 'paint' | 'pinch';
+    mode: 'none' | 'pan' | 'paint' | 'pinch' | 'minimap';
     startX: number;
     startY: number;
     camStartX: number;
@@ -120,9 +120,32 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     cam.zoom = Math.max(0.45, Math.min(2.2, cam.zoom));
   };
 
+  const jumpCameraFromMinimap = (clientX: number, clientY: number): boolean => {
+    const canvas = canvasRef.current;
+    if (!canvas) return false;
+    const rect = canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const { mx, my, mw, mh } = getMinimapRect(rect.width, rect.height);
+    if (sx >= mx - 4 && sx <= mx + mw + 4 && sy >= my - 4 && sy <= my + mh + 4) {
+      const rx = Math.max(0, Math.min(1, (sx - mx) / mw));
+      const ry = Math.max(0, Math.min(1, (sy - my) / mh));
+      cameraRef.current.x = rx * stateRef.current.width * TILE_SIZE;
+      cameraRef.current.y = ry * stateRef.current.height * TILE_SIZE;
+      clampCamera();
+      return true;
+    }
+    return false;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 1 && jumpCameraFromMinimap(e.clientX, e.clientY)) {
+      gestureRef.current.mode = 'minimap';
+      return;
+    }
 
     if (pointersRef.current.size === 2) {
       const pts = Array.from(pointersRef.current.values());
@@ -156,6 +179,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     const g = gestureRef.current;
+    if (g.mode === 'minimap') {
+      jumpCameraFromMinimap(e.clientX, e.clientY);
+      return;
+    }
     if (g.mode === 'pinch' && pointersRef.current.size >= 2) {
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;

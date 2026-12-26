@@ -3,9 +3,13 @@ export type TerrainType =
   | 'rich_soil'
   | 'dirt'
   | 'sand'
+  | 'snow'
   | 'water'
   | 'wood_floor'
   | 'stone_floor';
+
+export type BiomeType = 'temperate' | 'desert' | 'tundra';
+export type DifficultyType = 'chill' | 'classic' | 'merciless';
 
 export type NaturalObjectType =
   | 'none'
@@ -278,6 +282,8 @@ export interface ShipLaunchState {
 export interface GameState {
   version: number;
   colonyName: string;
+  biome: BiomeType;
+  difficulty: DifficultyType;
   width: number;
   height: number;
   tiles: Tile[][];

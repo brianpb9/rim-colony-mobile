@@ -156,7 +156,11 @@ export function createDeer(x: number, y: number): Pawn {
   };
 }
 
-export function createInitialGameState(colonyName = 'New Horizon'): GameState {
+export function createInitialGameState(
+  colonyName = 'New Horizon',
+  biome: GameState['biome'] = 'temperate',
+  difficulty: GameState['difficulty'] = 'classic'
+): GameState {
   const seed = Math.floor(Math.random() * 999999);
   const w = MAP_WIDTH;
   const h = MAP_HEIGHT;
@@ -177,7 +181,8 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
       const riverCenter = w - 9 + Math.sin(y * 0.22 + seed) * 3.2;
       const distRiver = Math.abs(x - riverCenter);
 
-      let terrain: Tile['terrain'] = 'grass';
+      let terrain: Tile['terrain'] =
+        biome === 'desert' ? 'sand' : biome === 'tundra' ? 'snow' : 'grass';
       let natural: Tile['natural'] = 'none';
       let naturalHp = 0;
       let cropGrowth = 0;
@@ -185,17 +190,17 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
       if (distRiver < 1.9 && distCenter > 8) {
         terrain = 'water';
       } else if (distRiver < 3.1 && distCenter > 8) {
-        terrain = 'sand';
+        terrain = biome === 'tundra' ? 'dirt' : 'sand';
       } else if (moist > 0.64) {
-        terrain = 'rich_soil';
+        terrain = biome === 'desert' ? 'dirt' : biome === 'tundra' ? 'grass' : 'rich_soil';
       } else if (moist < 0.32) {
         terrain = 'dirt';
       }
 
-      if (distCenter > 8.5 && terrain !== 'water' && terrain !== 'sand') {
+      if (distCenter > 8.5 && terrain !== 'water' && (biome === 'desert' || terrain !== 'sand')) {
         const edgeBoost = x < 4 || x > w - 5 || y < 3 || y > h - 4 ? 0.14 : 0;
-        if (elev + edgeBoost > 0.72) {
-          if (oreNoise > 0.64) {
+        if (elev + edgeBoost > (biome === 'desert' ? 0.69 : 0.72)) {
+          if (oreNoise > (biome === 'desert' ? 0.56 : 0.64)) {
             natural = 'steel_ore';
             naturalHp = 100;
           } else {
@@ -206,10 +211,11 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
         }
       }
 
-      if (natural === 'none' && terrain !== 'water' && terrain !== 'sand') {
+      if (natural === 'none' && terrain !== 'water') {
         const r = hash2D(x, y, seed + 211);
-        if (distCenter > 5.5) {
-          if (r < 0.145) {
+        const treeChance = biome === 'desert' ? 0.055 : biome === 'tundra' ? 0.11 : 0.145;
+        if (distCenter > 5.5 && (biome === 'desert' || terrain !== 'sand')) {
+          if (r < treeChance) {
             natural = 'tree';
             naturalHp = 100;
           } else if (r > 0.965) {
@@ -240,7 +246,9 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     for (let x = cx - 5; x <= cx + 5; x++) {
       if (tiles[y]?.[x]) {
         tiles[y][x].natural = 'none';
-        if (tiles[y][x].terrain === 'water') tiles[y][x].terrain = 'grass';
+        if (tiles[y][x].terrain === 'water') {
+          tiles[y][x].terrain = biome === 'desert' ? 'dirt' : biome === 'tundra' ? 'snow' : 'grass';
+        }
       }
     }
   }
@@ -309,6 +317,8 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
   return {
     version: 2,
     colonyName,
+    biome,
+    difficulty,
     width: w,
     height: h,
     tiles,
@@ -318,13 +328,13 @@ export function createInitialGameState(colonyName = 'New Horizon'): GameState {
     particles: [],
     floatingTexts: [],
     resources: {
-      wood: 130,
-      steel: 80,
+      wood: biome === 'tundra' ? 150 : biome === 'desert' ? 140 : 130,
+      steel: biome === 'desert' ? 100 : biome === 'tundra' ? 95 : 80,
       stone: 45,
       raw_food: 16,
-      meal: 10,
-      medicine: 8,
-      silver: 120,
+      meal: difficulty === 'chill' ? 14 : 10,
+      medicine: difficulty === 'chill' ? 10 : 8,
+      silver: biome === 'desert' ? 180 : 120,
     },
     alerts: [
       {

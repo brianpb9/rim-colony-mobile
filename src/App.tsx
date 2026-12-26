@@ -43,6 +43,7 @@ import {
   executeTrade,
   getCurrentMilestone,
   hasBuiltStructure,
+  recruitDownedRaider,
   selectResearchTech,
   setAllDrafted,
   startShipLaunch,
@@ -54,7 +55,16 @@ import { createInitialGameState } from './game/mapGen';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import { clearSaveGame, loadGameState, saveGameState } from './game/storage';
-import { ActiveTool, GameState, RoleType, StructureType, TechId, WeaponType } from './game/types';
+import {
+  ActiveTool,
+  BiomeType,
+  DifficultyType,
+  GameState,
+  RoleType,
+  StructureType,
+  TechId,
+  WeaponType,
+} from './game/types';
 import { GameCanvas } from './components/GameCanvas';
 import { ColonistInspector } from './components/ColonistInspector';
 import { ResearchTradeModal } from './components/ResearchTradeModal';
@@ -68,8 +78,10 @@ function formatClock(hour: number): string {
 export function App() {
   const [hasSavedGame] = useState(() => loadGameState() !== null);
   const [started, setStarted] = useState(false);
+  const [selectedBiome, setSelectedBiome] = useState<BiomeType>('temperate');
+  const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
 
-  const stateRef = useRef<GameState>(createInitialGameState('New Horizon'));
+  const stateRef = useRef<GameState>(createInitialGameState('New Horizon', 'temperate', 'classic'));
   const cameraRef = useRef<Camera>({
     x: (stateRef.current.width * TILE_SIZE) / 2,
     y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -94,6 +106,38 @@ export function App() {
     window.addEventListener('resize', check);
     return () => window.removeEventListener('resize', check);
   }, []);
+
+  // Desktop keyboard shortcuts (Space pause, 1/2/3 speed, WASD/Arrows pan)
+  useEffect(() => {
+    if (!started) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        stateRef.current.speed = stateRef.current.speed === 0 ? 1 : 0;
+        forceUiRefresh();
+      } else if (e.key === '1') {
+        stateRef.current.speed = 1;
+        forceUiRefresh();
+      } else if (e.key === '2') {
+        stateRef.current.speed = 2;
+        forceUiRefresh();
+      } else if (e.key === '3') {
+        stateRef.current.speed = 3;
+        forceUiRefresh();
+      } else if (e.key === 'w' || e.key === 'ArrowUp') {
+        cameraRef.current.y = Math.max(0, cameraRef.current.y - 48);
+      } else if (e.key === 's' || e.key === 'ArrowDown') {
+        cameraRef.current.y = Math.min(stateRef.current.height * TILE_SIZE, cameraRef.current.y + 48);
+      } else if (e.key === 'a' || e.key === 'ArrowLeft') {
+        cameraRef.current.x = Math.max(0, cameraRef.current.x - 48);
+      } else if (e.key === 'd' || e.key === 'ArrowRight') {
+        cameraRef.current.x = Math.min(stateRef.current.width * TILE_SIZE, cameraRef.current.x + 48);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [started, forceUiRefresh]);
 
   useEffect(() => {
     if (!started) return;
@@ -129,7 +173,7 @@ export function App() {
 
   const startNewColony = () => {
     clearSaveGame();
-    stateRef.current = createInitialGameState('New Horizon');
+    stateRef.current = createInitialGameState('New Horizon', selectedBiome, selectedDifficulty);
     cameraRef.current = {
       x: (stateRef.current.width * TILE_SIZE) / 2,
       y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -448,6 +492,7 @@ export function App() {
             pawn={selectedPawn}
             armoryUnlocked={state.research.unlocked.armory}
             steelCount={state.resources.steel}
+            silverCount={state.resources.silver}
             onClose={() => setSelectedPawnIds([])}
             onToggleDraft={(id) => {
               toggleDraft(stateRef.current, id);
@@ -467,6 +512,10 @@ export function App() {
             }}
             onCraftArmor={(id) => {
               craftFlakArmor(stateRef.current, id);
+              forceUiRefresh();
+            }}
+            onRecruitRaider={(id) => {
+              recruitDownedRaider(stateRef.current, id);
               forceUiRefresh();
             }}
           />
@@ -809,6 +858,69 @@ export function App() {
                 <p className="text-slate-300 leading-snug">
                   Trade with orbital ships, unlock techs & launch the Escape Ship Reactor!
                 </p>
+              </div>
+            </div>
+
+            {/* Biome & Storyteller Difficulty Selector */}
+            <div className="grid grid-cols-2 gap-2 mb-3.5 text-[11px]">
+              <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
+                  Landing Biome
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'temperate', label: 'Forest' },
+                      { id: 'desert', label: 'Desert' },
+                      { id: 'tundra', label: 'Tundra' },
+                    ] as const
+                  ).map((b) => (
+                    <button
+                      key={b.id}
+                      onClick={() => {
+                        setSelectedBiome(b.id);
+                        sound.play('click');
+                      }}
+                      className={`py-1 rounded-lg font-bold text-[10px] border transition ${
+                        selectedBiome === b.id
+                          ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+                          : 'bg-slate-900/70 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-slate-800/60 border border-slate-700/70 rounded-xl p-2">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold mb-1">
+                  Storyteller
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'chill', label: 'Chill' },
+                      { id: 'classic', label: 'Classic' },
+                      { id: 'merciless', label: 'Brutal' },
+                    ] as const
+                  ).map((d) => (
+                    <button
+                      key={d.id}
+                      onClick={() => {
+                        setSelectedDifficulty(d.id);
+                        sound.play('click');
+                      }}
+                      className={`py-1 rounded-lg font-bold text-[10px] border transition ${
+                        selectedDifficulty === d.id
+                          ? 'bg-amber-400 text-slate-950 border-amber-300'
+                          : 'bg-slate-900/70 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 

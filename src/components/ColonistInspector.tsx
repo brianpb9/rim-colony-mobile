@@ -7,11 +7,13 @@ interface ColonistInspectorProps {
   pawn: Pawn;
   armoryUnlocked: boolean;
   steelCount: number;
+  silverCount: number;
   onClose: () => void;
   onToggleDraft: (pawnId: string) => void;
   onToggleRole: (pawnId: string, role: RoleType) => void;
   onEquipWeapon: (pawnId: string, weapon: WeaponType) => void;
   onCraftArmor: (pawnId: string) => void;
+  onRecruitRaider: (pawnId: string) => void;
 }
 
 const NEED_BAR = (value: number, color: string) => (
@@ -27,11 +29,13 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   pawn,
   armoryUnlocked,
   steelCount,
+  silverCount,
   onClose,
   onToggleDraft,
   onToggleRole,
   onEquipWeapon,
   onCraftArmor,
+  onRecruitRaider,
 }) => {
   const isColony = pawn.faction === 'colony';
   const hpPct = (pawn.hp / pawn.maxHp) * 100;
@@ -212,6 +216,15 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </div>
           )}
         </>
+      )}
+      {pawn.faction === 'raider' && pawn.downed && !pawn.dead && (
+        <button
+          onClick={() => onRecruitRaider(pawn.id)}
+          disabled={silverCount < 25}
+          className="w-full py-1.5 px-2 rounded-lg text-xs font-black bg-emerald-400 text-slate-950 hover:brightness-110 disabled:opacity-40 transition"
+        >
+          Capture & Recruit (25 Silver)
+        </button>
       )}
     </div>
   );

@@ -37,6 +37,9 @@ function drawTerrain(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: 
     case 'sand':
       fill = h > 0.5 ? '#c7b07b' : '#bda56f';
       break;
+    case 'snow':
+      fill = h > 0.66 ? '#e2e8f0' : h < 0.33 ? '#cbd5e1' : '#dbe4ef';
+      break;
     case 'water': {
       const shimmer = Math.sin(time * 2.2 + tile.x * 0.7 + tile.y * 0.5) * 0.5 + 0.5;
       fill = shimmer > 0.6 ? '#2d6ea3' : '#256091';
@@ -653,6 +656,14 @@ function drawPawn(
   }
 }
 
+export function getMinimapRect(width: number, height: number) {
+  const mw = 108;
+  const mh = 72;
+  const mx = width - mw - 10;
+  const my = height - mh - 56;
+  return { mx, my, mw, mh };
+}
+
 function drawMinimap(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -660,10 +671,7 @@ function drawMinimap(
   state: GameState,
   camera: Camera
 ) {
-  const mw = 108;
-  const mh = 72;
-  const mx = width - mw - 10;
-  const my = height - mh - 56;
+  const { mx, my, mw, mh } = getMinimapRect(width, height);
   const sx = mw / state.width;
   const sy = mh / state.height;
 
@@ -676,7 +684,6 @@ function drawMinimap(
   ctx.fill();
   ctx.stroke();
 
-  // Terrain & Structures
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
       const t = state.tiles[y][x];
@@ -686,6 +693,10 @@ function drawMinimap(
         ctx.fillStyle = t.natural === 'steel_ore' ? '#60a5fa' : '#57534e';
       } else if (t.terrain === 'water') {
         ctx.fillStyle = '#256091';
+      } else if (t.terrain === 'snow') {
+        ctx.fillStyle = '#cbd5e1';
+      } else if (t.terrain === 'sand') {
+        ctx.fillStyle = '#b49c68';
       } else if (t.zone === 'grow') {
         ctx.fillStyle = '#22c55e';
       } else if (t.zone === 'stockpile') {
@@ -697,7 +708,6 @@ function drawMinimap(
     }
   }
 
-  // Pawns
   for (const p of state.pawns) {
     if (p.dead) continue;
     ctx.fillStyle =
@@ -705,13 +715,14 @@ function drawMinimap(
         ? '#4ade80'
         : p.faction === 'wildlife'
           ? '#fbbf24'
-          : '#ef4444';
+          : p.downed
+            ? '#f59e0b'
+            : '#ef4444';
     ctx.beginPath();
     ctx.arc(mx + p.x * sx, my + p.y * sy, p.faction === 'colony' ? 2.4 : 2.2, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Camera Viewport Box
   const viewW = (width / camera.zoom / TILE_SIZE) * sx;
   const viewH = (height / camera.zoom / TILE_SIZE) * sy;
   const viewX = mx + (camera.x / TILE_SIZE) * sx - viewW / 2;
@@ -725,6 +736,42 @@ function drawMinimap(
     Math.min(mh, viewH)
   );
   ctx.restore();
+}
+
+function drawOffscreenHostileArrows(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  camera: Camera
+) {
+  const margin = 46;
+  for (const p of state.pawns) {
+    if ((p.faction !== 'raider' && p.faction !== 'animal') || p.dead || p.downed) continue;
+    const sx = (p.x * TILE_SIZE - camera.x) * camera.zoom + width / 2;
+    const sy = (p.y * TILE_SIZE - camera.y) * camera.zoom + height / 2;
+    if (sx >= 24 && sx <= width - 24 && sy >= 44 && sy <= height - 56) continue;
+
+    const angle = Math.atan2(sy - height / 2, sx - width / 2);
+    const ex = Math.max(margin, Math.min(width - margin, sx));
+    const ey = Math.max(58, Math.min(height - 68, sy));
+
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.rotate(angle);
+    ctx.fillStyle = '#ef4444';
+    ctx.strokeStyle = '#fef2f2';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(-7, -6);
+    ctx.lineTo(-4, 0);
+    ctx.lineTo(-7, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 export function renderGame(
@@ -916,6 +963,7 @@ export function renderGame(
     ctx.stroke();
   }
 
-  // Tactical Minimap in bottom-right corner
+  // Off-screen hostile radar arrows & Tactical Minimap
+  drawOffscreenHostileArrows(ctx, width, height, state, camera);
   drawMinimap(ctx, width, height, state, camera);
 }
