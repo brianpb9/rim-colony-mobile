@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { BookOpen, ChevronDown, Crown, GraduationCap, MessageCircleWarning, ScrollText, Users } from 'lucide-react';
+import { BookOpen, ChevronDown, Coins, Crown, GraduationCap, MessageCircleWarning, ScrollText, Users } from 'lucide-react';
 import { SECONDS_PER_DAY } from '../game/constants';
 import { professionOf, professions, skillKeys, skillNames } from '../game/crew';
 import type { GameState, Pawn, SkillKey } from '../game/types';
 import { residents } from '../game/world/leadership';
+import { payCases, settlePay } from '../game/world/lastPay';
 import { adult, APPEAL_COST, intermediaries, aspirationProgress, BED_COST, civicAction, civicBlock, evidence, graduateBed, hearing, HEARING_COST, household,
   keeperOf, ranks, SCHOOL_COST, standing, testimony, type CivicAction } from '../game/world/legacyPolitics';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
@@ -21,6 +22,41 @@ const task:Record<SkillKey,string>={
   cooking:'cook a meal', intellectual:'earn a research point', medical:'treat a patient',
   shooting:'return from an expedition', melee:'stop a raider',
 };
+
+function LastPay({s,save}:{s:GameState;save:()=>void}) {
+  const [notice,setNotice]=useState('');
+  const cases=payCases(s);
+  if (!cases.length && !notice) return null;
+  function settle(item:typeof cases[number],choice:'return'|'forgive') {
+    const current=payCases(s).find(entry=>entry.id===item.id);
+    if (current?.state!=='reported' || current.recoverable!==item.recoverable || !settlePay(s,item.id,choice)) {
+      setNotice('This case changed. Check the latest report before deciding.');
+      return;
+    }
+    setNotice(choice==='return' ? item.recoverable+' silver returned.' : 'Case closed.');
+    save();
+  }
+  return <section className={panel} data-testid="last-pay">
+    <h3 className={title}><Coins size={18} aria-hidden="true"/> Last pay</h3>
+    <p role="status" className="text-sm text-[#A1DCEB] empty:hidden">{notice}</p>
+    {cases.map(item=><article key={item.id} aria-label={item.title} className="space-y-1.5 border-t border-white/10 pt-2.5">
+      <div className={flex}>
+        <h4 className="font-bold text-[#F5EFE5]">{item.title}</h4>
+        <span className={tag}>{item.amount} silver</span>
+      </div>
+      <p>{item.text}</p>
+      {item.state==='reported' && <>
+        <p className={hint}>{item.recoverable>0?'Return unspent wages for +5 trust or waive the claim for +10. Colony funds stay untouched.':'No silver remains. Closing the case forgives the debt and restores 10 trust.'}</p>
+        <div className={flex}>
+          {item.recoverable>0 && <button type="button" className="rim-btn-brass min-h-11 flex-auto rounded-xl px-3 py-2 text-[13px] font-bold"
+            onClick={()=>settle(item,'return')}>Return {item.recoverable} silver</button>}
+          <button type="button" className="rim-btn-steel min-h-11 flex-auto rounded-xl px-3 py-2 text-[13px] font-bold"
+            onClick={()=>settle(item,'forgive')}>{item.recoverable>0?'Forgive':'Close case'}</button>
+        </div>
+      </>}
+    </article>)}
+  </section>;
+}
 
 export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
   const [delegate,setDelegate]=useState('');
@@ -41,7 +77,7 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
   const member=get(focus) ?? heir ?? crew.find(p=>p!==keeper && adult(s,p)) ?? keeper ?? crew[0];
   const ward=c.ward;
   const bed=graduateBed(s,c);
-  if (!member) return <p>No residents left at camp.</p>;
+  if (!member) return <><LastPay s={s} save={save}/><p>No residents left at camp.</p></>;
   const m=c.people.find(a=>a.id===member.id)!;
   const role=professions.find(x=>x.skill===m.skill)?.job;
   const progress=aspirationProgress(member,m);
@@ -127,6 +163,7 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
         {act({type:'mediate',serial:h.q.id},'Mediate · '+HEARING_COST+' Silver',true)}
       </div>
     </section>}
+    <LastPay s={s} save={save}/>
     <section className={panel}>
       <h3 className={title}><Crown size={17}/> House succession</h3>
       <div className="grid grid-cols-2 gap-2 p-2 bg-[#11191C] rounded-xl">

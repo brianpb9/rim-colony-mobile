@@ -2,6 +2,7 @@ import { FreightChart } from './FreightChart';
 import { useState } from 'react';
 import { FlaskConical, Landmark, Route } from 'lucide-react';
 import { pantry } from '../game/recipes';
+import { payCases } from '../game/world/lastPay';
 import type { GameState } from '../game/types';
 import {
   batchBlock, economyAction, economyView, livelihoodOf, quotation, routeName, routeStatus,
@@ -123,6 +124,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
       <section className={card}>
         <div className={row}><h4 className={title}>Household purses</h4>
           {!!poor && <span className="text-amber-300">{poor} in hardship</span>}</div>
+        {!payCases(s).length && <p className={hint}>At burial, workers leave their remaining wages behind. Follow their last pay in Households.</p>}
         <p className={hint}>Basic rations stay free. Below 30 food with no supplies, or missing two stall purchases on price, leads to hardship. Six saved silver brings independence.</p>
         {residents.map(p=>{
           const a=e.accounts.find(x=>x.id===p.id), job=livelihoodOf(s,p);

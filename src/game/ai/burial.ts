@@ -1,3 +1,4 @@
+import { collectPay } from '../world/lastPay';
 import { rememberVacancy } from './succession';
 import type { GameState, Pawn, Tile } from '../types';
 import { availableForAssignment, isAtCamp } from '../character/journey';
@@ -175,6 +176,7 @@ export function stepBurial(s: GameState,p: Pawn,dt: number,workMult=1) {
   if (j.burialPlan && j.burialDecision) emitLiving(s,{kind:'effect',actor:p.id,other:body.id,
     action:'bury',target:body.id,x:t.x,y:t.y,text,plan:j.burialPlan,decision:j.burialDecision,
     before:'Unburied',after:earth?'Earthen grave':'Stone Grave'});
+  collectPay(s,body,p);
   rememberVacancy(s,p,body);
   stopBurial(p);
 }

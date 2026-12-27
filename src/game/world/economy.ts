@@ -1,3 +1,4 @@
+import { sealPay, spendMarkedPay, stepPay } from './lastPay';
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { BASE_UNIT_PRICES, SECONDS_PER_DAY, WEAPONS } from '../constants';
@@ -117,6 +118,7 @@ function thought(s:GameState,p:Pawn,id:string,label:string,moodDelta:number) {
 }
 
 function shifts(s:GameState,e:FrontierLedger) {
+  for(const p of s.pawns)if(p.dead)sealPay(s,e,p);
   const crew=residents(s);
   const next=crew.map(p=>e.accounts.find(a=>a.id===p.id)??account(p));
   e.accounts=next;
@@ -200,6 +202,7 @@ function market(s:GameState,e:FrontierLedger) {
       continue;
     }
     serve(s,p,a,e);
+    spendMarkedPay(s,p.id,e.price);
     a.silver-=e.price;
     s.resources.silver+=e.price;
     note(s,p.name+' bought a cordial for '+e.price+' silver.');
@@ -440,6 +443,7 @@ export function stepEconomy(s:GameState) {
   receive(e);
   if(s.day>e.day) {e.day=s.day;abroad(s,e);}
   shifts(s,e);
+  stepPay(s);
   workshop(s,e);
   if(prev<(s.day-1)*24+18 && s.hour>=18) market(s,e);
 }

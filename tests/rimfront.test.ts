@@ -1,3 +1,4 @@
+import { runLastPayTests } from './lastPay.test';
 import { runPantryCareTests } from './pantryCare.test';
 import { runFieldSenseTests } from './fieldSense.test';
 import { runBriefingTests } from './briefing.test';
@@ -5613,6 +5614,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 90 (Food storage and serving safety)', fn: () => withSeededRandom(9000, () => {
     const r = runPantryCareTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 91 (Last pay)', fn: () => withSeededRandom(9100, () => {
+    const r = runLastPayTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

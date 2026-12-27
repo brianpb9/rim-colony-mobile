@@ -392,6 +392,7 @@ export interface Pawn {
   downed: boolean;
   dead: boolean;
   buried?: boolean;
+  lastPay?: import('./world/lastPay').LastPay;
   unburiedSince?: number;
   fleeing?: boolean;
   leftUndefended?: boolean;
