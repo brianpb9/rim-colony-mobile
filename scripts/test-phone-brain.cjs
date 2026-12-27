@@ -330,8 +330,6 @@ async function run(browser, width, mode) {
       if(mode==='api'){
         const receipt=await p.getByTestId('shift-result').innerText();
         assert(receipt.includes(models[0]+' chose cook')&&receipt.includes('Quiet Finch')&&receipt.includes(team?models[1]:'Local AI'),receipt);
-        const receipt=await p.getByTestId('shift-result').innerText();
-        assert(receipt.includes(models[0]+' chose cook')&&receipt.includes('Quiet Finch')&&receipt.includes(team?models[1]:'Local AI'),receipt);
         const before=await status.innerText();
         await leader.selectOption(models[1]);
         await worker.selectOption(models[0]);

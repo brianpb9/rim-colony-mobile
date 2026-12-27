@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel,adviceLabel } from '../game/ai/adviser';
+import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
-type Link={kind:Kind;interval:number;result?:string;interval:number;result?:string;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+type Link={kind:Kind;interval:number;result?:string;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
 const links=new WeakMap<GameState,Link>();
 const device=()=>location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const limit=6;
@@ -95,7 +95,6 @@ function ModelControls({kind,models,leader,crew,chooseLeader,chooseCrew}:{
     </label>
     <label className="block">Crew · selects a worker
       <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>chooseCrew(e.target.value)}>
-        {!crew&&<option value="" disabled>Choose crew model</option>}
         {!crew&&<option value="" disabled>Choose crew model</option>}
         <option value="local">Local AI</option>{names}
       </select>
@@ -236,12 +235,6 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
         <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. A crew model can use one extra request.</p>
       </>:<p>Disconnect to set up a new session.</p>}
-      <div className="border-t border-white/15 pt-2 space-y-1">
-        <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
-        <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
-        {link.result&&<p className="break-words" data-testid="shift-result">{link.result}</p>}
-        {link.pending?<p>Asking your models…</p>:link.used>0&&link.used<limit&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
-      </div>
       <div className="border-t border-white/15 pt-2 space-y-1">
         <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
         <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
