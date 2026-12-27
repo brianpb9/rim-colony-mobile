@@ -1,6 +1,6 @@
 import { restJobLabel } from '../game/character/rest';
 import type { GameState, Pawn } from '../game/types';
-import type { LivingEvent } from '../game/ai/living';
+import { handsFreeActive, type LivingEvent } from '../game/ai/living';
 import type { Point, Project } from '../game/ai/planTypes';
 import { isAtCamp } from '../game/character/journey';
 import { SECONDS_PER_DAY, TECH_TREE } from '../game/constants';
@@ -54,6 +54,17 @@ export function watchObservation(state: GameState, pawn: Pawn) {
       return 'Chatting with '+peer.name+' · Lesson still owed';
     }
   }
+  if (job.type==='idle' && !pawn.drafted && !pawn.downed && !pawn.bleeding && !pawn.path.length &&
+      (job.label==='Idle' || job.label==='Taking a breather') && state.autonomy) {
+    const {projects,policy}=state.autonomy;
+    const wood=state.resources.wood<=policy.reserve && policy.woodTarget>0;
+    const blocked=projects.find(p=>(p.goal==='wood' && wood || p.goal==='solar_panel' || p.goal==='battery') &&
+      p.status==='blocked' && p.blocked);
+    if (blocked) return blocked.blocked!;
+    if (wood && !handsFreeActive(state) && policy.mode!=='delegate') return 'Low wood · Check Plans or start Hands-free';
+    if (wood && policy.overrides.wood==='manual') return 'Wood is manual · Mark a tree to chop';
+    if (wood && policy.overrides.wood==='ask') return 'Low wood · Review the timber plan';
+  }
   const label = job.label==='Idle' ? 'Between tasks' : watchActivity(pawn);
   if (pawn.hp<pawn.maxHp*.82 && !pawn.drafted && !pawn.downed && !job.lesson &&
       ['idle','recreation','sleep','socialize','eat'].includes(job.type)) {
@@ -92,7 +103,14 @@ export function watchCost(s:GameState,event?:LivingEvent) {
 
 export function watchTopic(e:LivingEvent) {
   if (e.kind==='effect') return 'Result';
+  if (e.plan.startsWith('forage-')) return 'Wild berries';
+  if (e.plan.startsWith('harvest-')) return 'Field harvest';
+  if (e.plan.startsWith('cook-')) return 'Cooking';
   if (e.plan.startsWith('kin-')) return 'Family';
+  if (e.plan.startsWith('recovery-')) return 'Aftercare';
+  if (e.plan.startsWith('studyvisit-')) return 'Lab visit';
+  if (e.plan.startsWith('cleanup-')) return 'Cleanup';
+  if (e.plan.startsWith('gathering-')) return 'Table game';
   if (e.plan.startsWith('favor-')) return 'Watch duty';
   if (e.plan.startsWith('outfit-')) return 'Defense';
   return e.kind==='decision' ? 'Decision' : 'Report';
@@ -136,15 +154,18 @@ export function eventClock(state: GameState, event: Pick<LivingEvent,'sim'>) {
 export const crewHere = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
 const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','protect','tribute'].includes(e.action ?? '');
 const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('kin-') ? 15 :
-  e.plan.startsWith('favor-') ? 13 : e.plan.startsWith('outfit-') ? 12 :
+  e.plan.startsWith('recovery-') ? 14 : e.plan.startsWith('favor-') ? 13 :
+  e.plan.startsWith('outfit-') ? 12 :
+  /^(gathering|studyvisit|cleanup|forage|harvest|cook)-/.test(e.plan) ? 11 :
   e.plan.startsWith('research-') && (e.debate || e.kind==='effect') ? 12 :
+  e.action==='power' || e.action==='deliver' ? 10 :
   e.memory ? 8 : e.debate ? 7 :
   e.action === 'assign' ? 2 : ['share','repair','train'].includes(e.action ?? '') ? 6 :
   e.kind === 'effect' ? 5 : e.kind === 'decision' ? 3 : 1;
 const score = (p: Pawn) => {
   if (p.downed || ['rescue','firefight','tend','attack'].includes(p.job.type)) return 6;
   if (['socialize','play_pet','visit_grave','social_fight'].includes(p.job.type)) return 5;
-  if (['build','repair','chop','cook','eat','research'].includes(p.job.type)) return 4;
+  if (['build','repair','chop','mine','harvest','cook','eat','research'].includes(p.job.type)) return 4;
   if (p.job.type === 'sleep') return 0;
   return p.job.type === 'idle' ? 1 : 2;
 };

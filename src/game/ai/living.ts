@@ -117,6 +117,12 @@ export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' 
 // own marks. Paid construction retains its tile progress and its receipt.
 export function releaseSessionWork(s:GameState) {
   releaseCare(s);
+  for (const p of s.pawns) {
+    if (p.job.type!=='harvest' || !p.job.shiftPlan?.startsWith('forage-')) continue;
+    p.path=[];
+    p.job={type:'idle',label:'Idle'};
+    p.idleWaitUntil=0;
+  }
   releaseOutfit(s);
   const a=s.autonomy;
   if (!a || !s.living?.sessions) return;

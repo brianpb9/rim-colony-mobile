@@ -48,7 +48,9 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
     const idx=X.getColonyIndex(s), living=citizens();
     peak=Math.max(peak,living.length);
     for(const [k,v] of Object.entries({dorm:idx.shelteredBeds>=init,desk:idx.structureCounts.research_bench,table:idx.structureCounts.table,
-      sandbag:idx.structureCounts.sandbag,turret:idx.structureCounts.turret,death:s.memorials.length,down:living.some(p=>p.downed)}))
+      electricity:s.research.unlocked.electricity,panel:idx.structureCounts.solar_panel,bank:idx.structureCounts.battery,
+      secondBattery:idx.structureCounts.battery>1,solarOutput:idx.structureCounts.solar_panel && X.getColonyPower(s).generated>0 && s.hour>=6 && s.hour<=19,
+      charged:s.batteryCharge>0,sandbag:idx.structureCounts.sandbag,turret:idx.structureCounts.turret,death:s.memorials.length,down:living.some(p=>p.downed)}))
       if(v&&first[k]==null)first[k]=short(s.gameTime);
     if(s.living.serial>serial){
       events.push(...s.living.events.filter(e=>Number(e.id.slice(5))>serial));serial=s.living.serial;
@@ -72,7 +74,7 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
     if(s.defense?.spent>2)flags.add('medicine');
     if(!tribute && s.living.tributeReceipt)flags.add('unapproved');
     const book=s.living.readiness;
-    if(book && (book.steel>187 || book.wood>24 || book.marked>6))flags.add('gear');
+    if(book && (book.steel>242 || book.wood>24 || book.marked>9))flags.add('gear');
     if(s.gameOver||s.victory)break;
     if(!s.speed||X.decisionBlocks(s)||!X.handsFreeActive(s)){flags.add('pause');break}
     if(horizon===7&&h7)break;
@@ -94,14 +96,14 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
   const out={group,seed,speed,hz,horizon,tribute,initial,domain:hash(domain),rng:s.simulation.rng,day:s.day,sim:short(s.gameTime),
     h7,status,init,peak,alive:citizens().length,first,tableUse:impacts.find(a=>a.action==='share'&&/table/i.test(a.text))?.sim,
     loss:s.memorials.length,causes:s.memorials.map(m=>m.causeOfDeath??m.cause),phases,events:serial,flags:[...flags],raids:records.length,
-    paid:s.living.tributeReceipt?.amount??0,balance:s.living.tributeReceipt?.balance,gear:s.living.readiness?.steel,veins:s.living.readiness?.marked};
+    paid:s.living.tributeReceipt?.amount??0,balance:s.living.tributeReceipt?.balance,gear:s.living.readiness?.steel,veins:s.living.readiness?.marked,boards:s.living.readiness?.wood};
   if(mode!=='reuse'&&hz===30&&speed===1&&horizon!==7)save(resolve(root,id+'.json.gz'),{events,names,records,history:s.eventHistory,summary:out});
   return out;
 }
 if(mode==='build'){
   fs.mkdirSync(root,{recursive:true});
   fs.mkdirSync(snapshots,{recursive:true});
-  const modules=['engine','mapGen','colonyIndex','ai/living','ai/handsFree','social/social'];
+  const modules=['engine','mapGen','colonyIndex','ai/living','ai/projects','ai/handsFree','social/social'];
   await build({stdin:{contents:modules.map(f=>"export * from './src/game/"+f+"';").join('\n'),resolveDir:resolve(game)},bundle:true,platform:'node',format:'esm',outfile:engine});
 } else if(mode==='one'||mode==='reuse'){
   X=await import(pathToFileURL(engine).href);

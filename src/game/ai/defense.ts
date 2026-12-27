@@ -269,6 +269,76 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
     label:falling?'Falling back to reload':'Taking cover!'};
 }
 
+const sidestep = 'Sidestepping fire';
+
+// Guards only observe incoming trajectories. At close quarters there is
+// no time to clear a shot. At rifle range the guard may have time for a
+// single step. Normal movement, injury penalties and collision still apply.
+function evadeFire(s: GameState, p: Pawn, claimed: Set<number>) {
+  if (!s.projectiles.length || p.carrying || isMedical(p) || p.draftAttackId) return false;
+  const incoming = s.projectiles.filter(b => {
+    if (b.sourceFaction !== 'raider' || b.explosiveRadius) return false;
+    const range = distance(p, b), speed = Math.hypot(b.vx, b.vy);
+    const dx = p.x - b.x, dy = p.y - b.y;
+    if ((!p.path.length && range < .17 * speed) || range > speed * b.life + 1 || dx*b.vx + dy*b.vy <= 0) return false;
+    return Math.abs(dx*b.vy - dy*b.vx) < speed * .92 && hasLineOfSight(s, p.x, p.y, b.x, b.y);
+  });
+  if (!incoming.length) return false;
+
+  // Approximate lateral clearance at the time each round reaches the guard,
+  // at a walking pace of 3 tiles/s. Evaluate the tightest lane in a volley.
+  function clearance(next: Point) {
+    const length = distance(p, next);
+    let closest = 1;
+    for (const b of incoming) {
+      const speed = Math.hypot(b.vx, b.vy);
+      const seconds = ((p.x-b.x)*b.vx + (p.y-b.y)*b.vy) / (speed*speed);
+      const k = length > 0 ? Math.min(1, 3*seconds/length) : 0;
+      const x = p.x + (next.x-p.x)*k, y = p.y + (next.y-p.y)*k;
+      closest = Math.min(closest, Math.abs((x-b.x)*b.vy - (y-b.y)*b.vx) / speed);
+    }
+    return closest;
+  }
+
+  const current = p.path[0] ?? p;
+  let best = clearance(current);
+  let destination: Point | undefined;
+  // Once committed, finish a viable step through the volley. Interrupting
+  // it to take a shot at the last instant leaves the guard in the lane.
+  if (p.job.label === sidestep && p.path.length && best > .5) {
+    claimed.add(Math.floor(current.y)*s.width + Math.floor(current.x));
+    return true;
+  }
+  // Break close ties in favor of cover and distance from nearby pursuers.
+  if (best < .62) {
+    const pursuers = s.pawns.filter(h => threat(h) && distance(p,h)<9 && hasLineOfSight(s,p.x,p.y,h.x,h.y));
+    const margin = (at: Point) => Math.min(9, ...pursuers.map(h => distance(at,h))) +
+      computeCoverBonus(s, at, incoming[0].x, incoming[0].y);
+    for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const x = Math.floor(p.x) + dx, y = Math.floor(p.y) + dy;
+      const t = s.tiles[y]?.[x];
+      if (!t || t.fire || t.terrain === 'water' || !isTileWalkable(t) || claimed.has(y*s.width+x)) continue;
+      const next = {x:x+.5, y:y+.5};
+      const value = clearance(next);
+      // A pawn's collision radius is .55 tiles.
+      if (value > .55 && (best < .55 || value + .3*margin(next) > best + .3*margin(destination ?? current) + .01)) {
+        best = value;
+        destination = next;
+      }
+    }
+  }
+  if (destination) {
+    p.path = [destination];
+    p.draftTargetX = destination.x;
+    p.draftTargetY = destination.y;
+    p.job = {type:'move', targetX:Math.floor(destination.x), targetY:Math.floor(destination.y),
+      label:sidestep};
+  }
+  if (!p.path.length || best < .55) return false;
+  claimed.add(Math.floor(p.path[0].y)*s.width + Math.floor(p.path[0].x));
+  return true;
+}
+
 function aid(s: GameState, d: Defense, team: Pawn[]) {
   if (d.nextKit <= s.gameTime) d.result = undefined;
   const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4));
@@ -334,7 +404,19 @@ export function stepDefense(s: GameState) {
   // A guard can enter a new fire between tactical checks. Interrupt the
   // current route before movement, even on the fastest simulation setting.
   if (d.next > s.gameTime && !s.pawns.some(p => p.drafted && d.controlled.includes(p.id) &&
-    (p.path.length ? burning(p.path[0]) : burning(p)))) return;
+    (p.path.length ? burning(p.path[0]) : burning(p)))) {
+    // Shots can cross the whole lane between two path searches. The quick
+    // check only adjusts the next step. It does not rerun triage or orders.
+    if (handsFreeActive(s) && s.projectiles.some(b => b.sourceFaction === 'raider')) {
+      const reserved = new Set<number>();
+      for (const p of s.pawns) {
+        if (p.drafted && resident(p) && d.controlled.includes(p.id) && !p.downed && !burning(p)) {
+          evadeFire(s,p,reserved);
+        }
+      }
+    }
+    return;
+  }
   d.next = s.gameTime + (handsFreeActive(s) ? .14 : .32);
   const defenders: Pawn[] = [];
   const fresh: Pawn[] = [];
@@ -384,6 +466,7 @@ export function stepDefense(s: GameState) {
       const t = s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)];
       return !t || t.fire || !isTileWalkable(t);
     });
+    if (!blocked && !burning(p) && handsFreeActive(s) && evadeFire(s,p,claimed)) continue;
     // If an ally's approach becomes exposed, do not march past a clear
     // shot. Continue moving while reloading or if cover is actually better.
     if (!blocked && p.path.length && !burning(p) && handsFreeActive(s) &&

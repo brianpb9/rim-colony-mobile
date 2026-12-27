@@ -1,4 +1,13 @@
 # RimFront Mobile — Engineering Handoff for Codex
+## 27 Desember 2026 · Pasokan, tenaga surya dan penjaga
+
+Cabang lokal `codex/rimfront-survival-watch` berbasis `4d0317b`. Hanya preview privat. Google Play HDRV Studios sudah memiliki draf **RimFront: Survival Colony Sim** dengan paket `studio.hdrv.rimfront`. AAB uji lokal belum ditandatangani. Jangan unggah atau terbitkan sebagai bagian dari preview web.
+
+- `ai/projects.ts`, `ai/powerPlan.ts` dan `ai/readiness.ts` menghubungkan pesanan kecil, pencarian baja, listrik siang dan cadangan setelah listrik malam padam. Satu panel memberi 420 W pada siang hari. Baterai kedua membutuhkan bukti padam dan cadangan baja. Riset sendiri tidak menghasilkan daya. Periksa dashboard Watch dan Plans → Policies bila pekerja tertahan izin, pembatalan, target nol atau batas area.
+- `ai/forage.ts`, `ai/provisions.ts` dan `ai/utility.ts` mengatur pangan. `ai/lateLife.ts` mengelola kunjungan ke meja riset, permainan yang berasal dari pengalaman kerja dan pendampingan pasien stabil. `ai/apprentice.ts` memakai hasilnya untuk pilihan latihan selanjutnya. `watchDirector.ts` memberi prioritas kepada orang dan pekerjaan yang relevan. Mode Watch saja tidak mengaktifkan mandat.
+- `ai/rescue.ts`, `ai/defense.ts` dan `engine.ts` menangani kompresi, balut mandiri dan langkah menghindari proyektil yang terlihat. Batas dua obat per serangan dan satu cadangan dipertahankan. Mandat baru menjelaskan maksimum sembilan urat baja, anggaran perlengkapan 242 baja dan 24 kayu, serta batas area. Cadangan 30 baja berlaku untuk perlengkapan. Simpanan lama tetap manual bila belum punya pengaturan. Izin sesi hilang saat memuat ulang.
+- `index.html`, `public/manifest.json`, `public/sw.js` dan aset PNG menangani ikon Apple, Android, maskable serta cache luring. Jangan kirim bundel QA. Gunakan `npm test`, `npm run build` dan `scripts/test-watch-offline.cjs` di kedua browser sebelum rilis selanjutnya.
+- Pengujian acuan memakai `scripts/test-living-campaigns.mjs` dengan snapshot penuh. Jalankan `node scripts/test-work-scarcity.mjs DIR_BUNDLE DIR_SNAPSHOT` untuk eksperimen stok kosong secara terpisah. Jangan memasukkan eksperimen itu ke tingkat bertahan. Kelompok 97601–97664 dan 97801–97928 kini sudah dipakai. Gunakan kelompok baru untuk validasi berikutnya.
 
 ## 27 Desember 2026 · Triase dan kehidupan koloni · Playtest terbatas
 

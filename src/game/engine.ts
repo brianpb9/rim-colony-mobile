@@ -2,6 +2,7 @@ import { cancelOutfitMine, deliveredSteel, witnessHit, reviewReadiness } from '.
 import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
 import { handsFreeActive as underMandate } from './ai/living';
+import { continueForage } from './ai/forage';
 import { notePortion, finishProvision, riceGrowth } from './ai/provisions';
 import { advanceCareJob, stepCare } from './ai/care';
 import { stepWorkshop } from './ai/apprentice';
@@ -14,9 +15,9 @@ import { reconcileLeadership } from './world/leadership';
 import { stepCampLife, awaitingSupper, mealHeld, cookedMeal, ateMeal } from './story/campLife';
 import { findCompanion, rememberPartner, normalizeBonds } from './social/bonds';
 import { learnFromWork } from './social/learning';
-import { recordMeal, stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
+import { cancelTimberTrip, recordMeal, stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
 import {
-  activeMedic, assessRescue, bloodSeconds, rankCare, checkApproach, coordinateAid, dispatch,
+  activeMedic, assessRescue, bloodSeconds, rankCare, checkApproach, coordinateAid, dispatch, bindWound, pressureRate,
   estimateAid, evacuationPath, isMedical, onStandby, recovering, treatmentRate, urgentPatient,
 } from './ai/rescue';
 import { projectOnHold } from './ai/projectWork';
@@ -1513,12 +1514,16 @@ export function applyToolAtTile(
   if (tool.category === 'orders') {
     if (tool.action === 'cancel') {
       cancelOutfitMine(state,tile);
-      let changed = false;
+      let changed = tile.designation !== 'none';
+      if (tile.designation==='chop') cancelTimberTrip(state,tile);
       if (tile.designation !== 'none') {
         tile.designation = 'none';
         changed = true;
       }
       if (tile.blueprint) {
+        const id=tile.blueprint.projectId;
+        const grid=id && state.autonomy?.projects.find(p=>p.id===id && (p.goal==='solar_panel' || p.goal==='battery'));
+        if(grid)grid.siteWithdrawn=true; // Don't retry an explicit removal as accidental damage.
         refundResources(state, STRUCTURES[tile.blueprint.structure].cost, 1);
         tile.blueprint = null;
         changed = true;
@@ -3440,6 +3445,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
 
   // A conscious patient can slow blood loss while waiting for help. Leave
   // defence, movement and active rescue work in the hands of the player.
+  if (bindWound(state,pawn,dt)) return;
   if (canHoldPressure(state, pawn)) {
     if (pawn.job.label !== PRESSURE_LABEL) {
       pawn.path = [];
@@ -3931,6 +3937,12 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const tile = state.tiles[ty]?.[tx];
   if (!tile) {
     pawn.job = { type: 'idle', label: 'Idle' };
+    return;
+  }
+
+  if (job.type==='harvest' && job.shiftPlan?.startsWith('forage-') && !continueForage(state,pawn,tile)) {
+    pawn.path=[];
+    pawn.job={type:'idle',label:'Idle'};
     return;
   }
 
@@ -5388,7 +5400,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
 
     if (pawn.bleeding > 0 && !isWithdrawingUnderTruce(pawn)) {
       const pressing = pawn.job.label === PRESSURE_LABEL && canHoldPressure(state, pawn);
-      pawn.hp -= pawn.bleeding * dt * (pressing ? 0.4 : 1);
+      pawn.hp -= pawn.bleeding * dt * (pressing ? 0.4 : pressureRate(state,pawn));
       if (Math.random() < dt * 1.4) {
         spawnParticles(state, pawn.x, pawn.y, '#b91c1c', 1, 0.5);
       }
@@ -6341,11 +6353,12 @@ export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | 
   const patient = first.patient;
   const stable = recovering(state, patient);
   const medic = activeMedic(state, patient);
+  const pressure = pressureRate(state, patient);
   const status: CriticalTriageInfo = {
     patientId: patient.id, patientName: patient.name,
     threatLabel: stable ? 'Stable' : patient.downed ? 'Downed' : patient.bleeding ? 'Bleeding' : 'Wounded',
     hp: Math.max(0, Math.ceil(patient.hp)), maxHp: patient.maxHp,
-    bleeding: patient.bleeding, downed: patient.downed, bloodSeconds: bloodSeconds(patient),
+    bleeding: patient.bleeding, downed: patient.downed, bloodSeconds: bloodSeconds(patient) / pressure,
     phase: stable ? 'Stable' : 'Waiting',
     triageReason: first.candidate && !stable ? first.reason : undefined,
   };
@@ -6355,6 +6368,7 @@ export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | 
       stage === 'assigned' ? 'Assigned' : 'On the way';
     status.rescuerId = medic.id;
     status.rescuerName = medic.name;
+    if (patient.downed && pressure < 1) status.triageReason = 'Direct pressure · bleeding slowed';
     if (stage !== 'evacuating') {
       const eta = estimateAid(state, medic);
       if (!Number.isFinite(eta)) {
@@ -6366,7 +6380,12 @@ export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | 
     }
   } else if (!stable || patient.downed) {
     const {candidate, reason} = assessRescue(state, patient);
-    status.noSafeRescuerReason = reason;
+    if (!patient.downed && pressure < 1) {
+      const remaining = (patient.job.progressMax ?? 0) - (patient.job.progress ?? 0);
+      status.phase = 'Treating';
+      status.etaSec = Math.max(1, Math.ceil(remaining / treatmentRate(state, patient)));
+      status.triageReason = patient.job.label;
+    } else status.noSafeRescuerReason = reason;
     status.release = candidate?.medic.drafted;
     status.canDispatch = !!candidate;
   }

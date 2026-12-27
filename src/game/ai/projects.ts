@@ -1,3 +1,5 @@
+import { reviewMiningPermission } from './readiness';
+import { checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
 import { handsFreeActive, endHandsFree, stopProjectTrips } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
@@ -81,6 +83,7 @@ function need(s: GameState, goal: Goal) {
   if (goal === 'farm') return i.growTiles.length < Math.max(16,home(s).length*3);
   const type = structure(goal);
   const count = (i.structureCounts[type] ?? 0) + i.blueprints.filter(t=>t.blueprint?.structure===type).length;
+  if (goal === 'battery' && count === 1 && extendStorage(s)) return true;
   return goal === 'sandbag' ? count + (i.structureCounts.turret ?? 0) < 2 : !count;
 }
 
@@ -92,8 +95,33 @@ const coldTrees='The timber is outside the fire’s warmth. We’ll check again 
 function warmTree(s:GameState, t:Point) {
   return getColonyIndex(s).heatTiles.some(h=>Math.hypot(h.x-t.x,h.y-t.y)+1<=h.radius);
 }
+// A cancelled tile is off limits for this mandate, including when a
+// different project needs timber. The player's own future marks still work.
+const declinedTrees=new WeakMap<GameState,{session:number; tiles:Set<number>}>();
+export function cancelTimberTrip(s:GameState,t:Point) {
+  if (!handsFreeActive(s) || !s.living || get(s,t)?.designation!=='chop') return;
+  let skip=declinedTrees.get(s);
+  if(!skip || skip.session!==s.living.sessions){
+    skip={session:s.living.sessions,tiles:new Set()};
+    declinedTrees.set(s,skip);
+  }
+  skip.tiles.add(t.y*s.width+t.x);
+  const p=s.autonomy?.projects.find(p=>p.status==='gathering' && !p.paid &&
+    p.decision==='delegate' && p.trees.some(pt=>same(pt,t)));
+  if (!p) return;
+  stopProjectTrips(s,p,'takeover');
+  release(s,p);
+  p.permissionId=undefined;
+  p.decision=undefined;
+  p.status='blocked';
+  p.blocked='Timber order withdrawn. Checking other trees.';
+  p.retryAt=s.gameTime+1;
+  note(s,p,p.blocked);
+}
 function woodRoutes(s:GameState,radius:number) {
-  const trees=safeTrees(s,radius);
+  const cancelled = declinedTrees.get(s);
+  const trees=safeTrees(s,radius).filter(t=>!cancelled || !handsFreeActive(s) ||
+    cancelled.session!==s.living?.sessions || !cancelled.tiles.has(t.y*s.width+t.x) || get(s,t)?.designation==='chop');
   return getAmbientTemperature(s)>3 ? trees : trees.filter(t=>warmTree(s,t));
 }
 function coldDelivery(s:GameState,p:Project) {
@@ -213,6 +241,13 @@ function priorityBlock(s:GameState, goal:Goal) {
   if (goal==='heater' && s.civicIdea?.goal==='heater' && s.civicIdea.stage==='supported') return 'Review the heater with the council first.';
 }
 
+function woodTarget(s: GameState) {
+  const policy = policyFor(s);
+  // A zero target explicitly disables routine restocking.
+  return handsFreeActive(s) && policy.woodTarget > 0 ?
+    Math.max(policy.woodTarget, policy.reserve) : policy.woodTarget;
+}
+
 function quote(s: GameState, p: Project) {
   const { radius, reserve } = policyFor(s);
   const { goal } = p;
@@ -228,8 +263,17 @@ function quote(s: GameState, p: Project) {
     if (!p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
     else if (!p.sites.some((pt) => same(pt, p.site!))) p.sites.unshift(p.site);
   }
-  const count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
+  const restocking = goal === 'wood' && handsFreeActive(s) && p.supplySession === s.living?.sessions &&
+    mode(policyFor(s), 'wood') === 'delegate';
+  if (restocking) p.target = woodTarget(s);
+  let count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
   p.trees = count ? woodRoutes(s, radius).slice(0, count) : [];
+  // A policy target is a goal, not a minimum shipment. If only one safe
+  // tree remains, use it. Explicit and construction quotes stay all-or-none.
+  if (restocking && p.trees.length && p.trees.length < count) {
+    count = p.trees.length;
+    p.target = Math.floor(s.resources.wood) + count * TREE_WOOD;
+  }
   p.woodLeft = Math.floor(s.resources.wood) + p.trees.length * TREE_WOOD - p.cost.wood;
   const builder = candidates(s, goal==='farm' ? 'grower':'builder')[0],
     cutter = candidates(s, 'grower')[0];
@@ -243,6 +287,7 @@ function quote(s: GameState, p: Project) {
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
         : goal==='table' && !getColonyIndex(s).structureCounts.campfire ? 'Could we have a place to eat together?' :
+          goal==='battery' && extendStorage(s) ? 'Power ran out overnight. Add storage for the next shift?' :
           goal !== 'dorm' ? projectReasons[goal]
         : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
         : p.housing === 'cabin' ? 'We need one sheltered bed. Can we build a cabin?'
@@ -254,6 +299,8 @@ function quote(s: GameState, p: Project) {
             : 'Can we build a dorm?');
   p.blocked =
     projectDanger(s,p,danger(s)) || priorityBlock(s,goal) ||
+    (goal==='battery' && extendStorage(s) && s.resources.steel < p.cost.steel+30 ?
+      'Keep 30 steel in reserve before expanding the battery bank.' : undefined) ||
     (goal !== 'wood' && !p.site
       ? goal==='table' ? 'Clear a space near camp with room on two sides to sit.' :
         goal==='heater' ? 'Clear one tile inside a sheltered room.' : 'No clear site. Free a plot or widen the work area.'
@@ -262,7 +309,8 @@ function quote(s: GameState, p: Project) {
         : s.resources.stone < (p.cost.stone??0)
           ? 'Mine '+Math.ceil(p.cost.stone!-s.resources.stone)+' more stone for cover.'
         : s.resources.steel < p.cost.steel
-          ? `Need ${Math.ceil(p.cost.steel - s.resources.steel)} more steel. Mine or trade first.`
+          ? handsFreeActive(s) && (goal==='solar_panel' || goal==='battery') && s.living?.readiness?.oreBlock ?
+              s.living.readiness.oreBlock : `Need ${Math.ceil(p.cost.steel - s.resources.steel)} more steel. Mine or trade first.`
           : count && !cutter
             ? 'Enable Grow for an available woodcutter.'
             : count > p.trees.length
@@ -275,7 +323,7 @@ function quote(s: GameState, p: Project) {
   p.retryAt = s.gameTime + (p.blocked ? 5 : 3);
 }
 
-function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget) {
+function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget, restock = false) {
   const a = data(s);
   const team = home(s);
   const suggested =
@@ -310,6 +358,7 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget) {
     total: 0, // quote chooses the footprint and sets the count
     retryAt: 0,
   };
+  if (restock && handsFreeActive(s)) p.supplySession = s.living?.sessions;
   a.projects = [p, ...a.projects.filter((old) => old.goal !== goal)];
   quote(s, p);
   if (suggested) s.pendingSuggestion = null;
@@ -542,6 +591,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
     return 'That plan is no longer current.';
   if (action === 'cancel' || action === 'takeover') {
     stopProjectTrips(s, p, 'takeover');
+    if (p.goal === 'wood' && handsFreeActive(s)) p.supplySession = s.living?.sessions;
     if (!p.paid) p.permissionId = undefined;
   }
   if (action === 'cancel') return stop(s, p, 'Cancelled. Only unfinished work was refunded.', true);
@@ -613,6 +663,7 @@ export function setPolicy(s: GameState, patch: Partial<Policy>) {
   const prev = policyFor(s);
   if (patch.mode) endHandsFree(s);
   a.policy = { ...a.policy, ...patch };
+  reviewMiningPermission(s);
   const pol = policyFor(s);
   a.serial++;
   a.nextCheck = 0;
@@ -688,10 +739,14 @@ function inspect(s: GameState, p: Project) {
     ({ tile, expected }) =>
       tile?.structure?.type === expected || (expected === 'wood_wall' && tile?.structure?.type === 'door')
   );
-  if (parts.some((part) => !finished.includes(part) && part.tile?.blueprint?.projectId !== p.id))
+  if (parts.some((part) => !finished.includes(part) && part.tile?.blueprint?.projectId !== p.id)) {
+    if (!p.siteWithdrawn && handsFreeActive(s) && p.decision==='delegate' && (p.goal==='battery' || p.goal==='solar_panel'))
+      p.lostSiteSession=s.living?.sessions;
     return stop(s, p, 'Layout changed. Remaining work is manual.');
+  }
   p.completed = finished.length;
   if (p.completed < p.total) {
+    makeRoomForPower(s,p);
     const builders = candidates(s, 'builder');
     p.blocked = builders.length ? undefined : 'Waiting for a builder. Check work priorities.';
     const working = builders.filter(
@@ -782,8 +837,25 @@ export function stepProjects(s: GameState) {
   a.nextCheck = s.gameTime + 0.55;
   const crisis = danger(s);
   observeCamp(s);
+  observeBlackout(s);
+  if (handsFreeActive(s) && a.projects.some(p=>p.lostSiteSession!=null))
+    a.projects=a.projects.filter(p=>p.status!=='cancelled' || p.lostSiteSession==null ||
+      p.lostSiteSession===s.living?.sessions || (p.goal!=='solar_panel' && p.goal!=='battery'));
   for (const p of a.projects) {
     if (p.status === 'cancelled') continue;
+    if (p.goal === 'wood' && handsFreeActive(s) && mode(policyFor(s), 'wood') === 'delegate' &&
+        !p.paid && (p.status === 'blocked' || p.status === 'proposed')) {
+      // An old unapproved quote with no outstanding delivery has no job site.
+      // Retire it before another restock can be considered.
+      if (p.target <= s.resources.wood) {
+        release(s,p);
+        p.status = 'used';
+        note(s,p,'Previous timber request already covered.');
+        continue;
+      }
+      if (p.decision !== 'player' && p.target === policyFor(s).woodTarget)
+        p.supplySession = s.living?.sessions;
+    }
     if (handsFreeActive(s) && p.goal==='table' && p.paid && p.site && get(s,p.site)?.designation==='deconstruct') {
       stop(s,p,'The table is marked for removal. Request a new one when ready.');
       continue;
@@ -844,7 +916,11 @@ export function stepProjects(s: GameState) {
       }
       continue;
     }
-    if (p.paid) inspect(s, p);
+    if (p.paid) {
+      inspect(s,p);
+      const status=checkGridUse(s,p);
+      if (status) note(s,p,status);
+    }
     else if (p.status === 'gathering') advance(s, p);
     else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth || (p.blocked===coldTrees && getAmbientTemperature(s)>3)) {
       p.deferred = false;
@@ -885,7 +961,8 @@ export function stepProjects(s: GameState) {
         active('campfire')?.status==='cancelled') propose('table');
     else propose('campfire');
   }
-  const queued=a.projects.some(p=>p.goal!=='wood'&&['building','proposed'].includes(p.status));
+  const pendingPlan=(p:Project)=>p.status==='proposed' && (!handsFreeActive(s) || delegated(p.goal));
+  const queued=a.projects.some(p=>p.goal!=='wood' && (p.status==='building' || pendingPlan(p)));
   if (
     !queued && !dormBuilding && !shelterFirst &&
     !active('desk') &&
@@ -895,7 +972,7 @@ export function stepProjects(s: GameState) {
       s.pendingSuggestion?.actionKind === 'build_desk')
   )
     create(s, 'desk');
-  if (!queued && sheltered && !shelterFirst && !a.projects.some(p=>p.status==='proposed')) {
+  if (!queued && sheltered && !shelterFirst && !a.projects.some(pendingPlan)) {
     const idx=getColonyIndex(s);
     const foodShort=idx.growTiles.length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
     const power=!!s.research.unlocked.electricity;
@@ -912,8 +989,13 @@ export function stepProjects(s: GameState) {
     order.some(propose);
   }
   const old = active('wood');
-  if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used') &&
-    !a.projects.some(p=>p.status==='proposed'&&delegated(p.goal))) create(s, 'wood');
+  const restock = woodTarget(s);
+  // A cancellation stands throughout this mandate. A *new* mandate may
+  // respond to a fresh shortage with its own quote, never the old permission.
+  const stale = handsFreeActive(s) && old?.status === 'cancelled' && old.supplySession !== s.living?.sessions &&
+    s.resources.wood <= pol.reserve;
+  if (delegated('wood') && s.resources.wood < restock && (!old || old.status === 'used' || stale) &&
+    !a.projects.some(p=>p.status==='proposed'&&delegated(p.goal))) create(s, 'wood', restock, true);
   const pending = a.projects.filter(p => p.status === 'proposed' && delegated(p.goal) && !p.blocked &&
     (!shelterFirst || p.goal !== 'desk'));
   // Newly opened cards are at the front of the presentation list. During

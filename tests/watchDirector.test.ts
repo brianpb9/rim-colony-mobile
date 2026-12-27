@@ -51,10 +51,19 @@ export function runWatchDirectorTests() {
       check(x>15 && x<width-15 && y>58 && y<height-99,'Proof site behind a fixed bar');
     }
     check(!camera.tick(s,3.1).event && JSON.stringify(s)===before,'Presentation changed simulation state');
+    const lateScenes = new WatchDirector(s);
+    emitLiving(s,{...basis,kind:'decision',plan:'practice-1',text:'Can we train?'});
+    emitLiving(s,{...basis,kind:'decision',plan:'gathering-1',text:'A game at our table?'});
+    emitLiving(s,{...basis,kind:'decision',plan:'recovery-1',text:'I’ll sit with you.'});
+    const care = lateScenes.tick(s,.1);
+    check(care.event && watchTopic(care.event)==='Aftercare' && care.companion===b.id,
+      'A routine lesson displaced a visit to a casualty');
+    const game = lateScenes.tick(s,4);
+    check(game.event && watchTopic(game.event)==='Table game','Lost the gathering while tending a friend');
     const returned = new WatchDirector(s);
     check(!returned.tick(s,1).event,'Replayed stale conversation after returning');
     emitLiving(s,{...basis,kind:'fact',text:'A fresh report.'});
-    check(camera.tick(s,.1).focus===a.id,'Missed fresh report');
+    check(returned.tick(s,.1).focus===a.id,'Missed fresh report');
     a.awayOnExpeditionId = 'test';
     check(!camera.tick(s,.1).event,'Absent speaker still talking');
     const hostile = {...b, faction:'raider' as const, id:'visible-raider'};

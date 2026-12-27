@@ -1,3 +1,4 @@
+import { personalChoice, personalProgress, stopPersonal, type PersonalPlans } from './lateLife';
 import { getExpeditionTravelEstimate } from '../world/livingWorld';
 import { availableForAssignment, hasArrived, isAtCamp } from '../character/journey';
 import { isResting, tryRestAt } from '../character/rest';
@@ -27,6 +28,7 @@ interface Work {
   gift?:'rescue'|'lesson'|'family'; nextBreak?:boolean;
 }
 export interface Care {
+  personal?:PersonalPlans;
   version:1; next:number; serial:number; last?:number; kin?:KinSearch;
   active?:Work; promise?:PromiseOfRelief;
   lastPair?:{guard:string; sleeper:string; day:number};
@@ -57,6 +59,7 @@ const emergency=(s:GameState)=>getColonyIndex(s).burningTiles.length>0 ||
 // Release only orders still owned by this conversation. A normal bed rest
 // already under way can finish. The promise belongs to the people, not the grant.
 export function releaseCare(s:GameState) {
+  stopPersonal(s);
   const c=s.care, w=c?.active;
   if (!c || !w) return;
   if (typeof w.id!=='string' || !w.id) { delete c.active; return; }
@@ -368,29 +371,39 @@ function continueWork(s:GameState,c:Care,w:Work) {
 
 export function stepCare(s:GameState) {
   if (!handsFreeActive(s)) {
-    if (s.care?.active) releaseCare(s);
+    if (s.care?.active || s.care?.personal?.active) releaseCare(s);
     return;
   }
   if (s.care?.version!==1 || !Number.isFinite(s.care.next) || !Number.isSafeInteger(s.care.serial))
     s.care={version:1,next:0,serial:0};
   const c=s.care;
   if (c.active) return continueWork(s,c,c.active);
+  if (c.personal?.active) {
+    if (emergency(s) || s.defense || s.pendingRaidNegotiation) return stopPersonal(s);
+    return personalProgress(s);
+  }
   if (s.gameTime<c.next) return;
   c.next=s.gameTime+.65;
   const urgent=emergency(s);
   if (s.owedLifeArc) seekKin(s,c,urgent);
-  if (!urgent && !c.active && s.campLife?.arc?.stage!=='work') offerShift(s,c);
+  if (!urgent && !c.active && s.campLife?.arc?.stage!=='work') {
+    offerShift(s,c);
+    if (!c.active) personalChoice(s);
+  }
 }
 
 // The ordinary job loop still handles danger and interruptions before any
 // listening or guard duty. Saved path loss cannot count as arrival.
 export function advanceCareJob(s:GameState,p:Pawn,dt:number,move:(s:GameState,p:Pawn,dt:number)=>boolean) {
-  const w=s.care?.active;
+  const w=s.care?.active??s.care?.personal?.active;
   if (!w || w.id!==p.job.care || !handsFreeActive(s)) {
     p.job={type:'idle',label:'Idle'};
     p.path=[];
     return;
   }
   if (p.path.length) move(s,p,dt);
-  else p.job.progress=(p.job.progress??0)+dt;
+  else if (s.care?.personal?.active?.id===w.id) {
+    const since=s.care.personal.active.together;
+    p.job.progress=since===undefined?0:s.gameTime-since;
+  } else p.job.progress=(p.job.progress??0)+dt;
 }

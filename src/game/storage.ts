@@ -5,7 +5,7 @@ import { reconcileLeadership } from './world/leadership';
 import { normalizeBonds } from './social/bonds';
 import { refreshMemoryNames } from './story/campLife';
 import { freezeAppearance } from './character/appearance';
-import { restoreAutonomy } from "./ai/planTypes";
+import { newAutonomy, restoreAutonomy } from "./ai/planTypes";
 import { STRUCTURES } from './constants';
 import { getActiveObjective } from './activeObjective';
 import {
@@ -607,7 +607,9 @@ function parseAndValidateRaw(raw: string | null): GameState | null {
 }
 
 export function migrateGameState(parsed: GameState): GameState {
-  parsed.autonomy = restoreAutonomy(parsed.autonomy);
+  // A legacy colony can opt in through Watch immediately. It starts with
+  // manual control and no active mandate or fabricated project history.
+  parsed.autonomy = parsed.autonomy == null ? newAutonomy('manual') : restoreAutonomy(parsed.autonomy);
   if (parsed.living && (parsed.living.version!==1 || !Array.isArray(parsed.living.events) ||
       !Number.isSafeInteger(parsed.living.sessions) || !Number.isSafeInteger(parsed.living.serial) ||
       parsed.living.events.some(e=>!e || typeof e.id!=='string' || typeof e.text!=='string' || !Number.isFinite(e.sim))))

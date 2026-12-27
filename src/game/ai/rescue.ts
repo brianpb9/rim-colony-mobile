@@ -39,7 +39,8 @@ export function onStandby(s: GameState, p: Pawn) {
 
 function able(s: GameState, p: Pawn) {
   return local(p) && !p.downed && !p.carrying && !(p.mentalBreakUntil > s.gameTime) &&
-    p.hp > p.maxHp * 0.32 && !criticalBloodLoss(p) && p.bleeding < 1.5;
+    (p.hp > p.maxHp * 0.32 || (handsFreeActive(s) && !p.bleeding && p.hp > p.maxHp*0.1 && !recovering(s,p) && !s.pawns.some(armed))) &&
+    !criticalBloodLoss(p) && p.bleeding < 1.5;
 }
 
 function contact(s: GameState, a: Point, b: Point) {
@@ -61,6 +62,16 @@ function danger(s: GameState, pt: Point, threats: Pawn[]) {
     const reach = weapon.melee ? 3 : weapon.range + (h.raiderRole === 'sniper' ? 1.5 : 0);
     return distance(h, pt) <= reach && hasLineOfSight(s, h.x, h.y, pt.x, pt.y);
   });
+}
+
+// In a delegated emergency, a fallen patient may be exposed while an
+// adjacent medic is still behind the wall or outside the enemy's range.
+// Every step, including the actual treatment position, must stay safe.
+function patientUnsafe(s: GameState, p: Pawn, threats: Pawn[]) {
+  if (!danger(s,p,threats)) return false;
+  const at=tile(s,p);
+  return !p.downed || !handsFreeActive(s) || s.defense?.order !== 'delegate' ||
+    s.defense.excluded.includes(p.id) || !at || !isTileWalkable(at) || !!at.fire;
 }
 
 // Start with the normal colony route, then search for a detour around fire and fields of fire.
@@ -118,6 +129,67 @@ export function treatmentRate(s: GameState, p: Pawn) {
   return (0.75 + p.skills.medical * 0.055) * (s.research.unlocked.medicine_craft ? 1.35 : 1);
 }
 
+const binding = 'Binding own wounds';
+const pressureWork = 0.35;
+const pressedRate = 0.3;
+
+// Travel costs full blood loss. Only after the medic reaches the patient and
+// starts compression does the loss slow. The full tending job is still owed.
+function bloodCost(s: GameState, patient: Pawn, medic: Pawn, seconds: number, progress=0) {
+  if (!patient.downed || !handsFreeActive(s) || s.defense?.excluded.includes(patient.id)) return seconds;
+  const pressed = Math.max(0,3.6-Math.max(progress,pressureWork)) / treatmentRate(s,medic);
+  return Math.max(0,seconds - pressed * (1-pressedRate));
+}
+
+export function pressureRate(s: GameState, patient: Pawn) {
+  if (!handsFreeActive(s) || s.defense?.excluded.includes(patient.id)) return 1;
+  if (!patient.downed) {
+    if (patient.job.label !== binding || patient.drafted || patient.carrying ||
+        patient.mentalBreakUntil > s.gameTime || danger(s,patient,s.pawns.filter(armed))) return 1;
+    return 0.4;
+  }
+  const medic = activeMedic(s,patient);
+  if (!medic || medic.job.rescuePhase !== 'treating' || (medic.job.progress??0) < pressureWork ||
+      !contact(s,medic,patient)) return 1;
+  // A routine dressing already reaches hemostasis in time. Reserve direct
+  // compression for the interval when the patient could bleed out first.
+  if (bloodSeconds(patient) > duration(s,medic,[],medic.job.progress) + 0.5) return 1;
+  const threats=s.pawns.filter(armed);
+  return patientUnsafe(s,patient,threats) || danger(s,medic,threats) ? 1 : pressedRate;
+}
+
+// A conscious survivor can bind a wound in safety when no helper is coming.
+// This occupies their hands and does not restore HP, cure injury or spend a kit.
+export function bindWound(s:GameState,p:Pawn,dt:number) {
+  const bindingNow = p.job.type==='idle' && p.job.label===binding;
+  if (!p.bleeding && !bindingNow) return false;
+  const free = p.bleeding>0 && handsFreeActive(s) && local(p) && !p.downed && !p.drafted &&
+    !p.carrying && !isMedical(p) && p.job.type!=='move' && p.job.type!=='firefight' &&
+    !s.defense?.excluded.includes(p.id) && !(p.mentalBreakUntil>s.gameTime);
+  if (!free || activeMedic(s,p) || danger(s,p,s.pawns.filter(armed))) {
+    if (bindingNow) stop(p);
+    return false;
+  }
+  if (!bindingNow) {
+    // Give a reachable doctor the first chance to perform a full treatment.
+    if (!criticalBloodLoss(p) && s.pawns.some(q => q !== p && isMedical(q) && able(s,q))) return false;
+    if (assessRescue(s,p,true).candidate) return false;
+    // A healthy worker first responds to a casualty who cannot help themselves.
+    if (s.pawns.some(q=>q!==p && q.downed && q.bleeding>0 && !activeMedic(s,q) &&
+        assessRescue(s,q,true,p).candidate)) return false;
+    p.path=[];
+    p.job={type:'idle',label:binding,progress:0,progressMax:5.4};
+  }
+  p.job.progress=(p.job.progress??0)+dt*treatmentRate(s,p);
+  if (p.job.progress>=5.4) {
+    p.bleeding=0;
+    if (p.bodyParts) for (const part of Object.values(p.bodyParts)) part.bleeding=0;
+    p.job={type:'idle',label:'Bleeding controlled'};
+    p.lastAiEval=0;
+  }
+  return true;
+}
+
 export function reserveMedic(s: GameState) {
   const threats = s.pawns.filter(armed);
   const team = s.pawns.filter(p => able(s, p) && !danger(s, p, threats) && p.drafted && !p.draftAttackId && !isMedical(p) &&
@@ -156,7 +228,9 @@ function authorized(s: GameState, p: Pawn) {
 
 function eligible(s: GameState, patient: Pawn, p: Pawn, manual: boolean) {
   if (p.id === patient.id || !able(s, p) || isMedical(p)) return false;
-  if (p.drafted) return manual && !p.draftAttackId && (p.job.type === 'idle' || p.job.type === 'attack' || p.job.label === 'Taking cover!');
+  if (p.drafted) return manual && !p.draftAttackId && (p.job.type === 'idle' || p.job.type === 'attack' ||
+    p.job.label === 'Taking cover!' || (patient.downed && handsFreeActive(s) &&
+      s.defense?.controlled.includes(p.id) && !s.defense.excluded.includes(p.id) && p.job.type === 'move'));
   if (p.job.type === 'move' || p.job.type === 'firefight') return false;
   return manual || authorized(s,p);
 }
@@ -183,7 +257,7 @@ export function assessRescue(s: GameState, patient: Pawn, automatic = false, onl
   if (!candidates.length) return { reason: 'No available rescuer at camp' };
   const threats = s.pawns.filter(armed);
   const drafted = candidates.every(p => p.drafted) ? 'All drafted · ' : '';
-  if (danger(s, patient, threats)) return { reason: drafted + 'No safe route · patient exposed' };
+  if (patientUnsafe(s, patient, threats)) return { reason: drafted + 'No safe route · patient exposed' };
   let best: Dispatch | undefined;
   let late = false;
   for (const medic of candidates) {
@@ -191,7 +265,7 @@ export function assessRescue(s: GameState, patient: Pawn, automatic = false, onl
     const path = route(s, medic, patient, threats, false);
     if (!path) continue;
     const seconds = duration(s, medic, path);
-    if (seconds >= bloodSeconds(patient)) { late = true; continue; }
+    if (bloodCost(s,patient,medic,seconds) >= bloodSeconds(patient)) { late = true; continue; }
     const candidate = { medic, path, seconds };
     if (!best || compare(candidate, best) < 0) best = candidate;
   }
@@ -227,10 +301,13 @@ export function dispatch(s: GameState, patient: Pawn, automatic: boolean, only?:
 
 export function rescueLabel(s: GameState, patient: Pawn) {
   const medic = activeMedic(s, patient);
-  if (medic) return {text: [medic.job.label, medic.name, medic.job.triageReason].filter(Boolean).join(' · '),
-    helper: medic, button: null};
+  if (medic) {
+    const why = patient.downed && pressureRate(s,patient)<1 ? 'Direct pressure' : medic.job.triageReason;
+    return {text: [medic.job.label, medic.name, why].filter(Boolean).join(' · '), helper: medic, button: null};
+  }
   const {candidate, reason} = assessRescue(s, patient);
-  return {text: reason, helper: candidate?.medic,
+  const text = patient.bleeding && !patient.downed && pressureRate(s,patient)<1 ? binding : reason;
+  return {text, helper: candidate?.medic,
     button: candidate ? (candidate.medic.drafted ? 'Release one medic' : 'Rescue') : null};
 }
 
@@ -247,11 +324,11 @@ function stop(medic: Pawn) {
 export function checkApproach(s: GameState, medic: Pawn, patient: Pawn) {
   const job = medic.job;
   const threats = s.pawns.filter(armed);
-  if (danger(s, medic, threats) || danger(s, patient, threats)) return false;
+  if (danger(s, medic, threats) || patientUnsafe(s, patient, threats)) return false;
   job.targetX = Math.floor(patient.x);
   job.targetY = Math.floor(patient.y);
   if (contact(s, medic, patient)) {
-    if (duration(s, medic, [], job.progress) >= bloodSeconds(patient)) return false;
+    if (bloodCost(s,patient,medic,duration(s, medic, [], job.progress), job.progress) >= bloodSeconds(patient)) return false;
     medic.path = [];
     job.rescuePhase = 'treating';
     job.label = 'Treating ' + patient.name;
@@ -264,7 +341,7 @@ export function checkApproach(s: GameState, medic: Pawn, patient: Pawn) {
     if (!next) return false;
     medic.path = next;
   }
-  if (duration(s, medic, medic.path, job.progress) >= bloodSeconds(patient)) return false;
+  if (bloodCost(s,patient,medic,duration(s, medic, medic.path, job.progress),job.progress) >= bloodSeconds(patient)) return false;
   job.rescuePhase = 'departed';
   job.label = 'On the way to ' + patient.name;
   return true;
@@ -293,11 +370,11 @@ function secondArrival(s: GameState, first: Dispatch, patient: Pawn, threats: Pa
   const path = route(s, start, patient, threats, false);
   if (!path) return Infinity;
   // Jobs complete on separate simulation ticks.
-  return first.seconds + 1 / 30 + duration(s, first.medic, path, 0, start);
+  return first.seconds + 1 / 30 + bloodCost(s,patient,first.medic,duration(s, first.medic, path, 0, start));
 }
 
 function currentRoute(s: GameState, medic: Pawn, patient: Pawn, threats: Pawn[]): Dispatch | undefined {
-  if (danger(s, medic, threats) || danger(s, patient, threats)) return;
+  if (danger(s, medic, threats) || patientUnsafe(s, patient, threats)) return;
   const path = route(s, medic, patient, threats, false);
   if (path) return {medic, path, seconds: duration(s, medic, path, medic.job.progress)};
 }
@@ -313,7 +390,7 @@ export function rankCare(s: GameState, patients: Pawn[], team = s.pawns, release
     const choices: Dispatch[] = [];
     if (incumbent && incumbent.job.rescuePhase !== 'evacuating') {
       const current = currentRoute(s, incumbent, patient, threats);
-      if (current && current.seconds < bloodSeconds(patient)) choices.push(current);
+      if (current && bloodCost(s,patient,incumbent,current.seconds,incumbent.job.progress) < bloodSeconds(patient)) choices.push(current);
     } else if (!incumbent) {
       for (const responder of team) {
         const medic: Pawn = responder === reconsider

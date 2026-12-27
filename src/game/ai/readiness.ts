@@ -2,13 +2,14 @@ import { campAnchor, getColonyIndex, markGridDirty } from '../colonyIndex';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
 import { applyToolAtTile, craftFlakArmor, craftWeapon, hasLineOfSight } from '../engine';
-import { findPath } from '../pathfinding';
+import { extendStorage } from './powerPlan';
+import { canColonyReach, findPath } from '../pathfinding';
 import type { GameState, Pawn, Tile } from '../types';
 import { emitLiving, handsFreeActive } from './living';
 
-// Enough for one bolt rifle, two carbines and three vests. No spending
+// Enough for one bolt rifle, three carbines and three vests. No spending
 // unless an explicit session is active, and never below the two reserves.
-export const outfitLimits={steel:187, wood:24, keep:30, veins:6, radius:16} as const;
+export const outfitLimits={steel:242, wood:24, keep:30, veins:9, radius:24} as const;
 type Side = 'N' | 'S' | 'E' | 'W';
 type FieldReport = {
   time:number; witness:string; patient:string; edge:Side; incident:number;
@@ -17,7 +18,8 @@ type FieldReport = {
 export type Readiness = {
   next:number; session:number; steel:number; wood:number; report?:FieldReport;
   order?: {builder:string; plan:string; decision:string; target?:string; item:string; due:number; knownBy:string[]};
-  mine?: {x:number; y:number; decision:string; plan:string};
+  mine?: {power?:'battery'|'solar_panel'; x:number; y:number; decision:string; plan:string};
+  oreBlock?:string;
   marked?:number; stopMining?:boolean;
   lastPlan?:string; waiting?:'materials'|'study'|'witness';
 };
@@ -27,7 +29,7 @@ function ledger(s:GameState) {
   const log=s.living!;
   const book=log.readiness ??= {next:0,session:log.sessions,steel:0,wood:0};
   if(book.session!==log.sessions){
-    delete book.order; delete book.mine; delete book.stopMining; book.marked=0;
+    delete book.order; delete book.mine; delete book.stopMining; delete book.oreBlock; book.marked=0;
     book.next=0; book.session=log.sessions; book.steel=0; book.wood=0;
   }
   return book;
@@ -75,6 +77,22 @@ export function releaseOutfit(s:GameState) {
   const book=s.living?.readiness;
   if(!book)return;
   delete book.order;
+  delete book.oreBlock;
+  releaseMiningTrip(s,book);
+}
+
+export function reviewMiningPermission(s:GameState) {
+  const book=s.living?.readiness, at=book?.mine;
+  if(!book || !at || !s.autonomy || !handsFreeActive(s))return;
+  const c=base(s), policy=s.autonomy.policy;
+  if(Math.hypot(at.x-c.x,at.y-c.y)>Math.min(policy.radius,outfitLimits.radius) ||
+    (at.power && (policy.overrides[at.power]??'delegate')!=='delegate')){
+    releaseMiningTrip(s,book);
+    book.next=0;
+  }
+}
+
+function releaseMiningTrip(s:GameState,book:Readiness) {
   const at=book.mine;
   if(!at)return;
   const tile=s.tiles[at.y]?.[at.x];
@@ -96,22 +114,34 @@ export function cancelOutfitMine(s:GameState, t:Tile) {
   if(!b?.mine || b.mine.x!==t.x || b.mine.y!==t.y)return;
   delete b.mine;
   b.stopMining=true;
+  b.oreBlock='Mining stopped by player.';
 }
 export function deliveredSteel(s:GameState, p:Pawn, t:Tile, amount:number) {
   const b=s.living?.readiness;
   if(!b?.mine || b.mine.x!==t.x || b.mine.y!==t.y)return;
-  emitLiving(s,{...b.mine,kind:'effect',actor:p.id,action:'mine',target:'steel',
+  const {power,...trip}=b.mine;
+  emitLiving(s,{...trip,kind:'effect',actor:p.id,action:'mine',target:'steel',
     before:String(s.resources.steel-amount),after:String(s.resources.steel),
-    text:p.name+' brought back '+amount+' steel for the watch.'});
+    text:p.name+' brought back '+amount+(power?' steel for camp power.':' steel for the watch.')});
   delete b.mine;
 }
 
 // One ordinary mining designation at a time, on a reachable local vein.
 // Only actual extraction grants resources, credit or a discovery.
-function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number) {
-  if(book.mine || book.stopMining || (book.marked??0)>=outfitLimits.veins || getColonyIndex(s).designations.mine.length)return;
+function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number, power?:'battery'|'solar_panel') {
+  if(book.mine || book.stopMining)return;
+  if((book.marked??0)>=outfitLimits.veins) {
+    book.oreBlock='Mining limit reached. Trade or order mining.';
+    return;
+  }
   const miner=residents.find(p=>p.roles.miner && p.priorities?.miner!==0);
-  if(!miner)return;
+  if(!miner) {
+    book.oreBlock='Waiting for a miner. Check Mine priority.';
+    return;
+  }
+  // Give reachable manual orders first use of the miner. A buried, sealed
+  // order stays untouched, but must not suppress every other ore run.
+  if(getColonyIndex(s).designations.mine.some(t=>canColonyReach(s,miner.x,miner.y,t.x,t.y,true)))return;
   const c=base(s), veins:Tile[]=[];
   const dist=(t:Tile)=>Math.hypot(c.x-t.x,c.y-t.y);
   for(let y=Math.max(0,c.y-radius);y<=Math.min(s.height-1,c.y+radius);y++)
@@ -128,14 +158,18 @@ function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number) {
     if(!applyToolAtTile(s,t.x,t.y,{category:'orders',action:'mine'},true))continue;
     const plan='ore-'+s.living!.sessions+'-'+s.living!.serial;
     const common={actor:miner.id,plan,x:t.x,y:t.y};
-    const why='We need steel for gear without using our last 30.';
+    const why=power?'We need steel for the '+(power==='solar_panel'?'solar panel.':'battery.') :
+      'We need steel for gear without using our last 30.';
     const fact=emitLiving(s,{...common,kind:'fact',text:why});
     const decision=emitLiving(s,{...common,kind:'decision',choice:'mine',causes:[fact],why,
       text:'Mark one nearby steel vein.',alternative:'Wait for salvage.',next:'Check our stock after mining.'});
-    book.mine={x:t.x,y:t.y,plan,decision};
+    delete book.oreBlock;
+    book.mine={x:t.x,y:t.y,plan,decision,power};
     book.marked=(book.marked??0)+1;
     return;
   }
+  book.oreBlock=radius<outfitLimits.radius?'No safe steel within '+radius+' tiles. Widen the area in Policies.':
+    'No safe steel nearby. Trade or order mining.';
 }
 
 // Review stock on a coarse clock. Craft through the existing armory only.
@@ -153,13 +187,25 @@ export function reviewReadiness(s:GameState){
   delete book.order;
   book.next=s.gameTime+3;
   const idx=getColonyIndex(s);
-  if(!idx.structureCounts.research_bench || !idx.structureCounts.table || idx.fireTiles.length ||
-    s.autonomy.projects.some(p=>p.status==='gathering'&&p.goal!=='wood'))return;
+  if(idx.fireTiles.length)return;
   const members=s.pawns.filter(able), residents=members.filter(p=>!p.drafted&&!p.carrying&&
     p.mentalBreakUntil<=s.gameTime && p.job.type!=='sleep'&&p.job.type!=='tend'&&p.job.type!=='rescue');
   if(!residents.length || idx.shelteredBeds<members.length || s.resources.meal<members.length ||
      members.some(p=>p.bleeding>.1)||s.pawns.some(p=>p.faction==='colony'&&!p.dead&&p.downed&&isAtCamp(p)))return;
   const center=base(s),radius=s.autonomy.policy.radius;
+  // A blocked power project can request a real mining trip even without
+  // a dining table. It shares the existing per-session vein cap with gear.
+  const grid=s.autonomy.projects.find(p=>!p.paid && !p.deferred && p.site &&
+    (p.goal==='solar_panel'||(p.goal==='battery' && idx.structureCounts.solar_panel)) && p.status==='blocked' &&
+    (s.autonomy?.policy.overrides[p.goal]??'delegate')==='delegate' &&
+    p.cost.steel+(p.goal==='battery' && extendStorage(s)?outfitLimits.keep:0)>s.resources.steel &&
+    s.research.unlocked.electricity);
+  if(grid && (grid.goal==='solar_panel'||grid.goal==='battery')){
+    seekOre(s,book,residents,Math.min(outfitLimits.radius,Math.floor(radius)),grid.goal);
+    return;
+  }
+  if(!idx.structureCounts.research_bench || !idx.structureCounts.table ||
+    s.autonomy.projects.some(p=>p.status==='gathering'&&p.goal!=='wood'))return;
   const builders=residents.filter(p=>p.roles.builder&&p.priorities?.builder!==0&&
     Math.hypot(p.x-center.x,p.y-center.y)<=radius);
   if(!builders.length)return;
@@ -177,7 +223,7 @@ export function reviewReadiness(s:GameState){
   const carbines=(s.weaponStash?.charge_rifle??0)+line.filter(p=>p.weapon==='charge_rifle').length;
   const budget=outfitLimits.steel-book.steel;
   const steel=Math.min(budget,s.resources.steel-outfitLimits.keep);
-  const upgrade=carbines<Math.min(2,line.length);
+  const upgrade=carbines<Math.min(3,line.length);
   const wood=Math.min(outfitLimits.wood-book.wood,s.resources.wood-Math.max(0,s.autonomy.policy.reserve));
   const armory=!!s.research.unlocked.armory;
   const injured=report && residents.find(p=>p.id===report.patient&&!p.hasArmor);

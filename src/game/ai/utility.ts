@@ -1,5 +1,6 @@
 import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
+import { planForage } from './forage';
 import { provisionPriority, beginProvision } from './provisions';
 import { handsFreeActive } from './living';
 import { shiftBonus } from './deliberation';
@@ -13,7 +14,7 @@ import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
-import { findPath } from '../pathfinding';
+import { canColonyReach, findPath } from '../pathfinding';
 import { getRelation } from '../social/social';
 import { findCompanion } from '../social/bonds';
 import {
@@ -846,7 +847,9 @@ export function chooseUtilityJob(
       idx.designations.mine,
       pawn.x,
       pawn.y,
-      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
+        (idx.designations.mine.length<2 || !handsFreeActive(state) ||
+          canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true))
     );
     if (mineT) {
       const d = dist(pawn.x, pawn.y, mineT.x + 0.5, mineT.y + 0.5);
@@ -887,9 +890,18 @@ export function chooseUtilityJob(
 
   const growPrio = getRolePriority(pawn, 'grower');
   if (growPrio > 0) {
-    // Chop designated trees
+    // Empty stores can strand an entire shift beside the hearth. Only an
+    // authorized delivery may take priority over routine social time.
+    const shortage = handsFreeActive(state) && state.resources.wood <= (state.autonomy?.policy.reserve ?? 0) &&
+      pawn.food > 30 && pawn.rest > 30 && pawn.bleeding <= 0 && !protestingPromise &&
+      !state.pawns.some(c=>c.faction==='colony' && !c.dead && !c.downed && c.job.type==='chop');
+    const delivery = shortage && state.autonomy?.projects.find(p => p.status==='gathering' &&
+      !p.blocked && p.permissionId && p.decision==='delegate');
+    const assigned = delivery && idx.designations.chop.filter(t => t.natural==='tree' &&
+      delivery.trees.some(pt=>pt.x===t.x && pt.y===t.y) && !isTileClaimedByOther(state,pawn.id,t.x,t.y));
+    const restock = !!assigned && assigned.length > 0;
     const chopT = nearestFromList(
-      idx.designations.chop,
+      restock ? assigned : idx.designations.chop,
       pawn.x,
       pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
@@ -899,7 +911,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'chop',
         label: 'Chopping',
-        score: shiftBonus(state,pawn,chopT,'chop') +
+        score: restock ? 86 : shiftBonus(state,pawn,chopT,'chop') +
           priorityScore(growPrio) +
           pawn.skills.growing * 0.9 +
           mentorGrow.bonus +
@@ -908,6 +920,7 @@ export function chooseUtilityJob(
           d * 0.25 +
           workSchedMod,
         reason: joinReason(
+          restock ? `only ${Math.floor(state.resources.wood)} wood left, replenishing the reserve` :
           `timber marked for chopping (Grow priority ${growPrio})`,
           mentorGrow.note,
           protestingPromise ? 'Protesting broken promise (-22)' : ''
@@ -925,7 +938,10 @@ export function chooseUtilityJob(
       });
     }
 
-    // Harvest designated berries OR mature rice
+    // A ready crop gets first refusal over a wild trip when the pantry is
+    // empty. Keep a reachable backup if the best crop is behind a wall.
+    const emptyPantry = handsFreeActive(state) && state.resources.raw_food < 2 &&
+      state.resources.meal <= mealHeld(state);
     const harvT = nearestFromList(
       [...idx.designations.harvest.filter(readyToHarvest), ...idx.growTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
       pawn.x,
@@ -937,7 +953,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'harvest',
         label: 'Harvesting',
-        score:
+        score: emptyPantry ? 93 :
           priorityScore(growPrio) +
           3 + provisionPriority(state,pawn,'harvest') +
           pawn.skills.growing * 1.1 +
@@ -1001,8 +1017,26 @@ export function chooseUtilityJob(
       }
     }
 
-    // Proactive wild berry foraging if colony food is running low!
-    if (state.resources.raw_food + state.resources.meal * 2 < 14 && idx.berryTiles.length > 0) {
+    if (handsFreeActive(state)) {
+      const trip = (!harvT || emptyPantry) && idx.berryTiles.length ? planForage(state,pawn) : undefined;
+      if (trip) {
+        const {tile,path,urgent,target}=trip;
+        candidates.push({
+          jobType:'harvest',
+          label:'Picking wild berries',
+          score:urgent ? 92 : priorityScore(growPrio) + 8 + mentorGrow.bonus - path.length * .25 + workSchedMod,
+          reason:joinReason(urgent ? 'too few meals for the crew' :
+            `ripe berries in sight · ${state.resources.raw_food}/${target} raw food in reserve`,mentorGrow.note),
+          apply:()=>{
+            pawn.path=path;
+            pawn.job={type:'harvest',targetX:tile.x,targetY:tile.y,label:'Picking wild berries',
+              progress:0,progressMax:1.2,shiftPlan:'forage-'+state.day};
+            beginProvision(state,pawn,'forage',tile);
+            return true;
+          },
+        });
+      }
+    } else if (state.resources.raw_food + state.resources.meal * 2 < 14 && idx.berryTiles.length > 0) {
       const berry = nearestFromList(
         idx.berryTiles,
         pawn.x,

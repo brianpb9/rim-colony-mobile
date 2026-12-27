@@ -56,7 +56,7 @@ async function exercise(browser,width,height,enlarged=false) {
     await tap('Hands-free');
     assert.equal(await consent.isChecked(),false,'A dismissed draft authorized spending');
     const limits=await page.getByRole('dialog').innerText();
-    for (const term of ['6 reachable steel veins','No silver spent without permission','187 steel','24 wood','30 steel','4+ active raiders','175 silver','at least 75']) {
+    for (const term of ['9 reachable steel veins','No silver spent without permission','242 steel','24 wood','30 steel','4+ active raiders','175 silver','at least 75']) {
       assert.ok(limits.includes(term),'Missing spending limit '+term);
     }
     await shot('mandate');

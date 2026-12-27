@@ -22,6 +22,20 @@ const assert=require('node:assert/strict');
   assert.ok(cached.some(f=>f.endsWith('.js')) && cached.some(f=>f.endsWith('.css')));
   await ctx.setOffline(true);
   await p.reload({waitUntil:'domcontentloaded'});
+  const icons=await p.evaluate(async()=>{
+    const apple=document.querySelector('link[rel="apple-touch-icon"]');
+    const manifest=await (await fetch(document.querySelector('link[rel="manifest"]').href)).json();
+    const files=[{src:apple.href,sizes:apple.sizes.value,purpose:'apple'},...manifest.icons];
+    return Promise.all(files.map(async f=>{
+      const img=new Image(); img.src=f.src; await img.decode();
+      return {kind:f.purpose,size:f.sizes,actual:img.naturalWidth+'x'+img.naturalHeight};
+    }));
+  });
+  assert.ok(icons.some(f=>f.kind==='apple' && f.size==='180x180'));
+  assert.ok(icons.some(f=>f.kind==='maskable' && f.size==='512x512'));
+  assert.ok(icons.some(f=>f.kind==='any' && f.size==='192x192'));
+  assert.ok(icons.every(f=>f.size===f.actual));
+  console.log('Offline icons',JSON.stringify(icons));
   await tap('Continue');await tap('Watch');
   assert.equal(await p.locator('[data-mandate="hands-free"]').count(),0);
   if(await btn('Play simulation').isVisible())await tap('Play simulation');

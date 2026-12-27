@@ -6,7 +6,7 @@ import { mealHeld } from '../story/campLife';
 import type { GameState, Pawn, Tile } from '../types';
 import { emitLiving, handsFreeActive } from './living';
 
-type Task='cook'|'harvest';
+type Task='cook'|'harvest'|'forage';
 export type Pantry = {
   measuredDay:number;
   used:number;
@@ -106,37 +106,40 @@ export function beginProvision(s:GameState,p:Pawn,task:Task,t:Tile) {
   const n=foodOutlook(s);
   const data=s.pantry??={measuredDay:s.day,start:s.gameTime,used:0,expected:n.target,extra:0};
   const last=data.last??={};
-  if(last[task]===s.day || (task==='cook' && n.prepared>=n.target+3) ||
-    (task==='harvest' && s.resources.raw_food>=n.target*4))return;
   const plan=task+'-'+s.day;
+  if(last[task]===s.day || s.pawns.some(q=>q!==p && q.job.shiftPlan===plan && q.job.provision))return;
   const actor=p.id;
   const at={x:t.x,y:t.y};
-  const gather=task==='harvest';
-  const hasReport=gather && Math.hypot(p.x-t.x,p.y-t.y)<6 && hasLineOfSight(s,p.x,p.y,t.x+.5,t.y+.5);
+  const gather=task!=='cook';
+  const hasReport=gather && Math.hypot(p.x-t.x-.5,p.y-t.y-.5)<=10 && hasLineOfSight(s,p.x,p.y,t.x+.5,t.y+.5);
   const fact=emitLiving(s,{kind:'fact',actor,plan,...at,
     text:hasReport ? (t.natural==='crop_rice'?'The rice is ready.':'The berries are ripe.') :
+      n.prepared>=n.target ? n.prepared+' meals stored. The next shift is covered.' :
       n.prepared+' meals ready. We aim for '+n.target+'.'});
   const choice=gather ? 'harvest' : 'cook';
-  const why=gather && n.cookIn<=shift && !n.cooks.length ? 'A cook is due back. Collect ingredients while we wait.' :
+  const why=task==='forage' ? s.resources.raw_food+' of '+n.target*2+' raw food in reserve. Pick ripe berries nearby.' :
+    gather && n.cookIn<=shift && !n.cooks.length ? 'A cook is due back. Collect ingredients while we wait.' :
     !gather && n.reserve && harvestWindow(s,p)==='later' ? 'The rice nearby needs more daylight. Use our stores now.' :
     n.returning && !gather ? 'Prepare for the crew due back from the field.' :
     gather ? n.cooks.length===0?'No cook free. Gather food we can eat raw.':'Harvest before another round of planting.' :
     n.short?'Fewer meals than people. Cook from stock first.':data.extra?'We ran closer to the limit than expected.':'Keep a second serving for each of us.';
   p.job.provision=emitLiving(s,{kind:'decision',actor,plan,choice,why,causes:[fact],...at,
-    text:gather ? s.resources.raw_food<2?'I’ll gather food before we cook.':'I’ll bring in the harvest.' :
+    text:task==='forage' ? 'I’ll pick the wild berries near camp.' : gather ? s.resources.raw_food<2?'I’ll gather food before we cook.':'I’ll bring in the harvest.' :
       n.short?'I’ll make a meal before the next shift.':data.extra?'We ran short. I’ll cook extra.':'I’ll cook ahead for the crew.',
     alternative:gather?'Wait for more to ripen.':'Leave the ingredients raw.',
     next:gather?'Bring food back for supper.':'Check the stock after supper.'});
   p.job.shiftPlan=plan;
-  last[task]=s.day;
 }
 export function finishProvision(s:GameState,p:Pawn,task:Task,amount:number) {
   const {provision,shiftPlan}=p.job;
   if (!handsFreeActive(s) || !provision || !shiftPlan) return;
+  const forage=shiftPlan.startsWith('forage-');
+  if (s.pantry) (s.pantry.last??={})[forage?'forage':task]=s.day;
   const cook=task==='cook';
   const target=cook?'meal':'raw_food';
   const total=s.resources[target];
   emitLiving(s,{actor:p.id,kind:'effect',plan:shiftPlan,decision:provision,action:'provision',target,
     before:String(total-amount),after:String(total),x:p.x,y:p.y,
-    text:cook?'One hot meal ready. '+total+' in store.':'Brought in '+amount+' food. '+total+' in store.'});
+    text:cook?'One hot meal ready. '+total+' in store.':
+      (forage?'Picked '+amount+' berries. ':'Harvested '+amount+' food. ')+total+' raw food in store.'});
 }

@@ -1,8 +1,10 @@
 // Vite includes the exact versioned JS and CSS for this HTML document.
 // Direct development serving has no compiled asset list.
 const CORE = /* rimfront-assets */ [];
-const CACHE_NAME = 'rimfront-cache-v5-' + CORE.join(',');
-const PRECACHE_URLS = ['/', '/index.html', '/manifest.json', '/frontier-bg.jpg', ...CORE];
+const CACHE_NAME = 'rimfront-cache-v6-' + CORE.join(',');
+const PRECACHE_URLS = ['/', '/index.html', '/manifest.json', '/frontier-bg.jpg',
+  '/apple-touch-icon.png', '/icons/campfire-48.png', '/icons/campfire-192.png', '/icons/campfire-512.png',
+  '/icons/campfire-mask-512.png', ...CORE];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

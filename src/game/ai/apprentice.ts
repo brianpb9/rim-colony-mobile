@@ -7,7 +7,7 @@ import { remember } from '../story/campLife';
 import { learnFromWork } from '../social/learning';
 import { emitLiving, handsFreeActive } from './living';
 
-type Offer = {student:string; skill:SkillKey; value:number; reason:string};
+type Offer = {student:string; skill:SkillKey; value:number; reason:string; memory?:string};
 export type ChoiceInput = {mine:Offer; theirs:Offer; favor?:string};
 export function agree(input:ChoiceInput) {
   const {mine,theirs,favor} = input;
@@ -46,9 +46,15 @@ function wants(s:GameState, w:Workshop, p:Pawn, teacher:Pawn):Offer|undefined {
       (skill==='cooking' && level<6 && s.resources.meal < 4) ||
       (skill==='construction' && level<6 && getAmbientTemperature(s)<10);
     const tired = last?.skill===skill && last.day+2>s.day;
-    const value = gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
+    const {study,match}=s.care?.personal??{};
+    const notes=skill==='intellectual' && study?.student===p.id && study.teacher===teacher.id && study.day+3>=s.day;
+    const practice=match?.student===p.id && match.winner===teacher.id && match.skill===skill &&
+      match.day+3>=s.day && p.skills[skill]<=match.level;
+    const memory=notes?study.effect:practice?match.effect:undefined;
+    const value = (memory?5:0) + gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
       - (tired ? last.success ? 2 : 5 : 0);
-    if (value>0) ranked.push({student:p.id,skill,value,reason:need ? 'We need a backup for '+action[skill]+'.' :
+    if (value>0) ranked.push({student:p.id,skill,value,memory,reason:notes?'I want to understand the notes I took at the desk.':
+      practice?'I lost our game. Teach me before the rematch.':need ? 'We need a backup for '+action[skill]+'.' :
       relevant ? job.reason : 'I could learn '+action[skill]+' from '+teacher.name+'.'});
   }
   return ranked.sort((a,b)=>b.value-a.value)[0];
@@ -81,6 +87,8 @@ function finish(s:GameState,w:Workshop,lesson:Lesson,p:Pawn,q:Pawn) {
     next:due??(improved?'Try '+action[skill]+' on my own.':'Consider a different drill next time.')});
   if (w.favors[q.id]?.teacher===p.id) delete w.favors[q.id];
   if (!w.favors[p.id]) w.favors[p.id]={teacher:q.id,effect};
+  const personal=s.care?.personal;
+  if (skill==='intellectual' && personal?.study?.student===p.id && personal.study.teacher===q.id) delete personal.study;
   w.last[q.id]=w.last[p.id]=s.day;
   w.results[p.id]={skill,day:s.day,success:improved};
   remember(s,p,q,effect,q.name+' taught me '+action[skill]+'.'+(reverse?' I used to teach them.':''),improved?2:1);
@@ -121,7 +129,7 @@ export function stepWorkshop(s:GameState) {
   if (urgent || s.gameTime<15 || s.hour<6 || s.hour>22 || index.blueprints.length ||
       index.designations.chop.length || getAmbientTemperature(s)<3 ||
       (s.campLife?.arc && ['decide','deliver','recover'].includes(s.campLife.arc.stage))) return;
-  const ready = s.pawns.filter(p=>canAttend(s,p) && !p.path.length &&
+  const ready = s.pawns.filter(p=>!p.job.care && canAttend(s,p) && !p.path.length &&
     (p.job.type==='idle' || (p.job.type==='socialize' && !p.job.progress)) && w!.last[p.id]!==s.day)
     .sort((a,b)=>(w!.last[a.id]??0)-(w!.last[b.id]??0)||a.id.localeCompare(b.id));
   for (const a of ready) for (const b of ready) {
@@ -149,7 +157,7 @@ export function stepWorkshop(s:GameState) {
       why:remembered?b.name+' taught me. I can put off '+action[mine.skill]+' to return the favor.':chosen.reason,alternative:changed?mine.reason:theirs?.reason??'Rest instead',
       next:changed?'Teach '+action[skill]+' before my own practice.':'Try '+action[skill]+' myself.',
       debate:changed ? {speakers:pair,reporter:b.id,before:a.id+'-'+mine.skill,evidence,exchange,revision:plan+'-2'} : undefined,
-      memory:remembered ? favor : undefined,x:a.x,y:a.y});
+      memory:remembered ? favor : chosen.memory,x:a.x,y:a.y});
     w.lesson={id:decision,plan,decision,student:student.id,teacher:teacher.id,skill,start:s.gameTime};
     for (const p of [a,b]) p.job={type:'socialize',lesson:decision,targetId:p===a?b.id:a.id,
       progress:0,progressMax:6,label:(p===student?'Learning ':'Teaching ')+action[skill]};

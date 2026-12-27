@@ -37,6 +37,12 @@ export type Project = {
   approvedReserve?: number;
   target: number;
   sessionHeld?: boolean;
+  /** Identifies a routine restock or its dismissal, never spending authority. */
+  supplySession?: number;
+  // A damaged site can be proposed again on a fresh grant. Explicit
+  // cancellations and manual takeovers stay cancelled.
+  lostSiteSession?: number;
+  siteWithdrawn?: boolean;
   paid: boolean;
   approvedAt?: number;
   deferred?: boolean;
@@ -61,6 +67,7 @@ export function projectLabel(p: Project, compact = false) {
 }
 
 export type Autonomy = {
+  outage?: number;
   schema: 1;
   policy: Policy;
   projects: Project[];

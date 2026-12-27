@@ -1,3 +1,9 @@
+import { runPowerPlanTests } from './powerPlan.test';
+import { runFoodRunTests } from './foodRun.test';
+import { runWoodSupplyTests } from './woodSupply.test';
+import { runLateLifeTests } from './lateLife.test';
+import { runSquadTests } from './squad.test';
+import { runBleedResponseTests } from './bleedResponse.test';
 import { runMandateTests } from './mandate.test';
 import { runReadinessTests } from './readiness.test';
 import { runCareTests } from './care.test';
@@ -5447,6 +5453,36 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 63 (Mandates and beds)', fn: () => withSeededRandom(6300, () => {
     const r = runMandateTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 64 (Control bleeding)', fn: () => withSeededRandom(6400, () => {
+    const r = runBleedResponseTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 65 (Guard tactics)', fn: () => withSeededRandom(6500, () => {
+    const r = runSquadTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 66 (Visits and challenges)', fn: () => withSeededRandom(6600, () => {
+    const r = runLateLifeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 67 (Small timber runs)', fn: () => withSeededRandom(6700, () => {
+    const r = runWoodSupplyTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 68 (Forage and harvest)', fn: () => withSeededRandom(6800, () => {
+    const r = runFoodRunTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 69 (Working solar power)', fn: () => withSeededRandom(6900, () => {
+    const r = runPowerPlanTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },
