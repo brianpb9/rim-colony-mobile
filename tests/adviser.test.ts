@@ -137,7 +137,7 @@ export function runAdviserTests() {
         case 'noninteger':i=.2;break;
         case 'out of range':i=99;break;
         case 'disabled role':s.pawns[0].roles.cook=false;break;
-        case 'guided':s.pawns[0].aim={skill:'growing',guided:true,until:s.gameTime+30};break;
+        case 'guided':s.pawns[0].aim={skill:'growing',guided:true,level:4,until:s.gameTime+30};break;
         case 'patient':s.pawns[0].downed=true;break;
         case 'hostile':s.pawns.push({...structuredClone(s.pawns[0]),id:'enemy',faction:'raider'});break;
       }
@@ -150,7 +150,7 @@ export function runAdviserTests() {
         case 'off':endHandsFree(s);break;
         case 'cancel':clearAdvice(s);break;
         case 'age':s.gameTime+=SECONDS_PER_DAY;break;
-        case 'manual':p.aim={skill:'growing',guided:true,until:s.gameTime+60};break;
+        case 'manual':p.aim={skill:'growing',guided:true,level:4,until:s.gameTime+60};break;
         case 'succession':p.vacancy={id:'friend',until:s.gameTime+30};break;
         case 'priority':p.priorities!.cook=0;break;
         case 'urgent':s.tiles[19][31].fire=1;markGridDirty(s);break;
@@ -196,7 +196,7 @@ export function runAdviserTests() {
         case 'policy':s.autonomy!.policy.overrides.wood='manual';break;
         case 'mandate':endHandsFree(s);startHandsFree(s);break;
         case 'bleeding':p.bleeding=.1;break;
-        case 'focus':p.aim={skill:'growing',guided:true,until:s.gameTime+5};break;
+        case 'focus':p.aim={skill:'growing',guided:true,level:4,until:s.gameTime+5};break;
         case 'priority':p.priorities!.cook=1;break;
         case 'tech':s.research.activeTech='stonecutting';break;
       }
@@ -262,7 +262,7 @@ export function runAdviserTests() {
         case 'downed':other.downed=true;break;
         case 'drafted':other.drafted=true;break;
         case 'away':other.awayOnExpeditionId='expedition';break;
-        case 'study':other.aim={skill:'growing',guided:true,until:s.gameTime+30};break;
+        case 'study':other.aim={skill:'growing',guided:true,level:4,until:s.gameTime+30};break;
         case 'vacancy':other.vacancy={id:'friend',until:s.gameTime+30};break;
         case 'blocked':
           other.x=15.5;other.y=14.5;

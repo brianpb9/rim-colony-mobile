@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Archive, ChevronRight, Download, Ellipsis, FileWarning, Pencil, Pin, PinOff,
-  Rocket, TentTree, Trash2, Upload, UserRound, Warehouse,
+  Rocket, TentTree, Trash2, Upload, UserRound, Warehouse, Share2,
 } from 'lucide-react';
 import { DIRECTORS, SCENARIOS, TECH_TREE } from '../game/constants';
 import {
@@ -128,6 +128,19 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
     }
   }
 
+  async function shareCopy(slot: LibrarySlot) {
+    const data=exportSaveJson(slot.colonyId);
+    if(!data)return setNotice('Save unavailable. Check your browser storage.');
+    try {
+      const file=new File([data], 'rimfront-day-'+slot.day+'.json', {type:'application/json'});
+      if(!navigator.canShare?.({files:[file]}))return setNotice('Use Export save to move this colony as a file.');
+      await navigator.share({files:[file]});
+      setNotice('Open All colonies on the other device and choose Import save. This file is a snapshot.');
+    } catch(error) {
+      if(!(error instanceof Error&&error.name==='AbortError'))setNotice('Share unavailable. Choose Export save instead.');
+    }
+  }
+
   async function download(slot: LibrarySlot) {
     const damaged = slot.status === 'unreadable';
     const data = damaged ? exportDamagedSlot(slot.colonyId) : exportSaveJson(slot.colonyId);
@@ -196,6 +209,7 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
       <div className="colony-library">
         {(notice || error) && <p className="library-notice" role="status">{notice || error}</p>}
         {page.kind === 'colonies' && <>
+          <p className="text-xs text-[#b9cccf]">Saved on this device. To move a colony, export its file from the ••• menu and import it on your other device.</p>
           <div className="library-head">
             <span>{slots.length} / {MAX_SAVE_SLOTS} slots</span>
             <input type="file" ref={input} hidden accept=".json,application/json" aria-label="Colony JSON file" onChange={readFile} />
@@ -247,6 +261,8 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
             <button type="button" onClick={() => download(page.slot)}><Download aria-hidden />
               {page.slot.status === 'unreadable' ? 'Download raw data' : 'Export save'}
             </button>
+            {page.slot.status!=='unreadable' && typeof navigator.share==='function' && typeof navigator.canShare==='function' &&
+              <button type="button" onClick={()=>shareCopy(page.slot)}><Share2 aria-hidden/>Share save file…</button>}
           </div>
           <button type="button" className="library-delete" onClick={() => show({ kind: 'delete', slot: page.slot })}>
             <Trash2 aria-hidden />Delete colony

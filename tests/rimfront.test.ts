@@ -1,3 +1,8 @@
+import { runMobilePlanTests } from './mobilePlan.test';
+import { runInfirmaryTests } from './infirmary.test';
+import { runBeliefsTests } from './beliefs.test';
+import { runEconomyTests } from './economy.test';
+import { runLegacyPoliticsTests } from './legacyPolitics.test';
 import { runWorkCapacityTests } from './workCapacity.test';
 import { runAdviserTests } from './adviser.test';
 import { runLandscapeTests } from './landscape.test';
@@ -5565,6 +5570,31 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 82 (Work capacity)', fn: () => withSeededRandom(8200, () => {
     const r = runWorkCapacityTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 83 (Household succession and intrigue)', fn: () => withSeededRandom(8300, () => {
+    const r = runLegacyPoliticsTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 84 (Economy and industry)', fn: () => withSeededRandom(8400, () => {
+    const r = runEconomyTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 85 (Belief and dissent)', fn: () => withSeededRandom(8500, () => {
+    const r = runBeliefsTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 86 (Infirmary and aftercare)', fn: () => withSeededRandom(8600, () => {
+    const r = runInfirmaryTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 87 (Mobile shift plans)', fn: () => withSeededRandom(8700, () => {
+    const r = runMobilePlanTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

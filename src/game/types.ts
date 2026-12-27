@@ -1004,6 +1004,10 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  civicLife?: import('./world/legacyPolitics').CivicLife;
+  economy?: import('./world/economy').FrontierLedger;
+  beliefs?: import('./world/beliefs').BeliefState;
+  infirmary?: import('./world/infirmary').InfirmaryState;
   kitchen?: import('./recipes').Kitchen;
   autopilot?: import('./ai/autopilot').Autopilot;
   nextGreeting?: number;

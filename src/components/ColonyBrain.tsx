@@ -1,3 +1,8 @@
+import { useSyncExternalStore } from 'react';
+import { isCompanion, linkView, paired, requestCouncil, subscribeLink } from './councilLink';
+import { PairPanel } from './PairCouncils';
+import { MobilePlan } from './MobilePlan';
+import { tickMobilePlan, stopMobilePlan, mobilePlanActive } from '../game/ai/mobilePlan';
 import { useEffect, useReducer, useRef, useState } from 'react';
 import type { GameState } from '../game/types';
 import { acceptAdvice, acceptLiveAdvice, adviceLabel, briefFor, clearAdvice, crewFor } from '../game/ai/adviser';
@@ -22,17 +27,16 @@ type Session={
 };
 const running=new WeakMap<GameState,Session>();
 const redraw=new WeakMap<GameState,()=>void>();
-const companion=()=>location.hostname==='127.0.0.1' &&
-  !!document.querySelector('meta[name="rimfront-local-brain"][content="codex"]');
-
+const companion=()=>isCompanion()||paired();
 export function stopCouncil(s:GameState){
   running.get(s)?.request?.abort();
   running.delete(s);
+  stopMobilePlan(s);
   clearAdvice(s);
 }
 function activeSession(s:GameState){
   const link=running.get(s);
-  if(link&&(!handsFreeActive(s)||s.living?.sessions!==link.grant||s.gameOver||s.victory)){
+  if(link&&(!companion()||!handsFreeActive(s)||s.living?.sessions!==link.grant||s.gameOver||s.victory)){
     stopCouncil(s);
     return;
   }
@@ -42,7 +46,8 @@ function activeSession(s:GameState){
 // Poll the local scheduler only while connected. Network latency never holds a frame.
 export function councilTick(s:GameState){
   const link=activeSession(s);
-  if(!link||link.request||link.count>=6||document.hidden||performance.now()<link.next)return;
+  if(!link||(!link.request&&(link.count>=6||!Number.isFinite(link.next))))return tickMobilePlan(s);
+  if(link.request||link.count>=6||document.hidden||performance.now()<link.next)return;
   link.next=performance.now()+2000;
   if(!companion())return stopCouncil(s);
   const brief=briefFor(s);
@@ -62,9 +67,7 @@ export function councilTick(s:GameState){
   const timer=setTimeout(()=>req.abort(),70000);
   const {leader,members}=link.roles;
   const options=members==='local'?{}:{members,crewOptions:crewFor(s,brief)};
-  void fetch('/brain',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
-    signal:req.signal,headers:{'Content-Type':'application/json','X-RimFront':'council-v1'},
-    body:JSON.stringify({...brief,model:leader,...options})})
+  void requestCouncil(JSON.stringify({...brief,model:leader,...options}),req.signal)
     .then(async res=>{
       if(res.status===429){
         link.note='Council limit reached. Local AI continues. Try again later.';
@@ -84,7 +87,7 @@ export function councilTick(s:GameState){
       }
     }).catch(()=>{
       if(activeSession(s)===link){
-        link.note='Codex unavailable. Check ChatGPT sign-in and limits. Local AI continues.';
+        link.note='Adviser unavailable. Check the Mac connection, ChatGPT sign-in and usage limits. Local AI continues.';
         link.next=Infinity;
       }
     }).finally(()=>{clearTimeout(timer);delete link.request;redraw.get(s)?.()});
@@ -136,8 +139,12 @@ function CopyAdvice({s}:{s:GameState}){
 export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
   const [,draw]=useReducer(n=>n+1,0);
   useEffect(()=>{redraw.set(s,draw);return ()=>{redraw.delete(s)}},[s]);
+  const connection=useSyncExternalStore(subscribeLink,linkView);
   const session=activeSession(s);
-  const local=companion();
+  const local=companion(), mac=isCompanion();
+  const [mode,setMode]=useState<'apps'|'live'>(()=>!mobilePlanActive(s)&&(local||connection.stage!=='off')?'live':'apps');
+  const allowPair=location.hostname!=='appassets.androidplatform.net';
+  const showLive=settings?allowPair&&mode==='live':local;
   const [roles,set]=useState<Roles>(()=>session?.roles??loadRoles());
   const change=(next:Roles)=>{
     set(next);
@@ -153,9 +160,14 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
   return <section aria-label="Colony brain" className={settings?'text-sm bg-[#11191C]/80 rounded-xl p-3 space-y-2':'text-[13px] border-t border-white/20 mt-3'}>
     <div className="flex items-center justify-between gap-1 mt-1">
       <strong className="text-[15px] text-[#f7c36e]">Colony brain</strong>
-      <span className="text-[#aae5c7] font-bold">{on?'Codex on':'Local AI'}</span>
+      <span className="text-[#aae5c7] font-bold">{on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
     </div>
-    {local?<><div className="grid gap-2 mt-2 mb-2">
+    {settings&&allowPair&&<div className="grid grid-cols-2 gap-1.5">
+      {(['apps','live'] as const).map(id=><button key={id} type="button" aria-pressed={mode===id}
+        onClick={()=>setMode(id)} className={'min-h-11 rounded-xl px-2 font-bold text-sm '+(id===mode?'rim-btn-brass':'rim-btn-steel')}>
+        {id==='apps'?'AI apps':'Live · Mac'}</button>)}
+    </div>}
+    {showLive&&local?<><div className="grid gap-2 mt-2 mb-2">
       <label className="block"><b>{mayorName}</b> · chooses the job
         <select aria-label="Leader model" className={style} disabled={on} value={roles.leader} onChange={e=>change({...roles,leader:e.target.value as Model})}>
           {choices}
@@ -167,8 +179,9 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
         </select>
       </label>
     </div>
-    <p>Uses your ChatGPT allowance. One council every five minutes, up to six model calls per launch. Shares stocks, job options and anonymous skill, rest and food scores. Local AI handles emergencies.</p>
-    {!active&&<p className="text-[#f7c36e]">Turn on Autopilot first. Your model choices are saved on this Mac.</p>}
+    <p>Uses your own ChatGPT allowance. One council every five minutes, up to six model calls per launch. Shares stocks, job options and anonymous skill, rest and food scores. Local AI handles emergencies.</p>
+    {!active&&<p className="text-[#f7c36e]">Turn on Autopilot first. Your model choices are saved on this device.</p>}
+    {mobilePlanActive(s)&&<p className="text-[#f7c36e]">Enabling live advice ends your current shift plan.</p>}
     {active&&<button className="min-h-11 px-3 w-full rounded-lg rim-btn-steel font-bold" type="button" onClick={()=>{
         stopCouncil(s);
         if(!on){
@@ -182,8 +195,11 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
       {session.report&&<p><b>Leader</b> · {session.report}</p>}
       {session.crewNote&&<p><b>Crew</b> · {session.crewNote}</p>}
     </div>}
-    </>:<p>Automatic leader and crew models are available in the private Mac edition. {active?'Use a manual brief to ask your AI app.':'Turn on Autopilot to prepare a manual brief.'}</p>}
+    </>:null}
     {live&&<p className="text-[#aae5c7]">{session?.report?live.split(' · '+session.report)[0]:live}</p>}
-    {active&&!on&&<CopyAdvice s={s}/>}
+    {settings&&!showLive&&on&&<p>Use local AI under Live · Mac before applying an app plan.</p>}
+    {(!showLive||!settings)&&!on&&<MobilePlan s={s} settings={settings} onChange={draw}/>}
+    {settings&&showLive&&(mac?<a href="/#pair" target="_blank" rel="noopener noreferrer" className="rim-btn-steel rounded-xl flex items-center justify-center min-h-11 px-3 font-bold text-sm">Pair a phone</a>:<PairPanel/>)}
+    {active&&(!showLive||!settings)&&!on&&!mobilePlanActive(s)&&<CopyAdvice s={s}/>}
   </section>
 }

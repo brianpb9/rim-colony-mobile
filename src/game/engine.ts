@@ -1,3 +1,7 @@
+import { stepInfirmary } from './world/infirmary';
+import { stepLegacyPolitics } from './world/legacyPolitics';
+import { stepEconomy } from './world/economy';
+import { solidarityRate, stepBeliefs } from './world/beliefs';
 import { finishAdvice } from './ai/adviser';
 import { finishVacancy } from './ai/succession';
 import { finishRecipe, gatherIngredient, recipes, recipeStillValid, servedDish, settleKitchen } from './recipes';
@@ -3443,7 +3447,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const edictWork = state.activeEdict === 'overtime' ? 1.25 : 1.0;
   const bionicWork = pawn.hasBionic ? 1.3 : 1.0;
   const impair = getPawnImpairment(pawn);
-  const workMult = traitWork * edictWork * bionicWork * impair.workMult * workGearRate(pawn);
+  const workMult = traitWork * edictWork * bionicWork * impair.workMult * workGearRate(pawn) * solidarityRate(state,pawn);
 
   if (pawn.mentalBreakUntil > state.gameTime) {
     if (pawn.job.type === 'bury') stopBurial(pawn);
@@ -5114,6 +5118,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Day 1 starts at 07:30 -> rolls to Day 2 cleanly at 00:00 midnight!
   const totalHours = 7.5 + (state.gameTime / SECONDS_PER_DAY) * 24;
   const newDay = Math.floor(totalHours / 24) + 1;
+  const previousHour = Math.floor(state.hour);
   state.hour = totalHours % 24;
   if (newDay > state.day) {
     state.day = newDay;
@@ -5141,6 +5146,14 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
       const spawn = findReachableEdgeSpawn(state, pref, center.x, center.y);
       state.pawns.push(createDeer(spawn.x, spawn.y));
     }
+  }
+
+  const hourChanged = previousHour !== Math.floor(state.hour);
+  if (hourChanged || !state.economy) stepEconomy(state);
+  if (hourChanged) {
+    stepInfirmary(state);
+    stepBeliefs(state);
+    stepLegacyPolitics(state);
   }
 
   if (state.weather.type !== 'clear' && state.gameTime >= state.weather.endsAt) {

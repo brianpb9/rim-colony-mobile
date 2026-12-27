@@ -19,13 +19,15 @@ const jobs = {
 } as const;
 type Job=keyof typeof jobs;
 type Option={job:Job;skill:number;priority:number;count:number};
-type Action={jobType:PawnJob['type'];score:number;reason:string;label:string};
+export type Action={jobType:PawnJob['type'];score:number;reason:string;label:string;adviserSite?:Tile};
 export type Brief={day:number;crew:number;meals:number;raw:number;wood:number;steel:number;options:Option[]};
 type Session={grant:number; advice?:Advice};
 type Profile={skill:number;priority:number;rest:number;food:number};
 type Candidate={worker:Pawn;sites:Set<string>;policy:string};
 type Entry={worker:Pawn;sites:Tile[]};
+type PlanOwner={completed:number;result?:string;until:number};
 type Advice=Candidate & {
+  owner?:PlanOwner;
   job:Job; until:number; note:string;
   started?:{assignment:PawnJob;decision:string;plan:string};
   done?:string;
@@ -168,6 +170,20 @@ export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:st
   return accept(s,brief,choice,reason,true,worker);
 }
 
+// Ownership is session-local. A plan can neither clear a subsequent one-off
+// suggestion nor claim its result, even if the two display labels match.
+export function acceptPlanAdvice(s:GameState,brief:Brief,choice:number,reason:string,worker:number,owner:PlanOwner){
+  if(!acceptLiveAdvice(s,brief,choice,reason,worker))return false;
+  const a=sessions.get(s)!.advice!;
+  a.owner=owner;
+  a.until=Math.min(a.until,owner.until);
+  return true;
+}
+export function planAdviceStatus(s:GameState,owner:PlanOwner){
+  const a=currentAdvice(s);
+  if(a)return {ours:a.owner===owner,worker:a.worker,job:a.job,started:!!a.started,done:!!a.done};
+}
+
 function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number) {
   const proposal=proposals.get(brief);
   proposals.delete(brief);
@@ -217,6 +233,39 @@ export function adviceLabel(s:GameState) {
   return a.worker.name+' · '+status;
 }
 
+// A mobile plan is an order of preferences, not an order to work. Compare
+// the *current* alternatives before a shift starts. A busy peer is not an
+// applicant for this shift, but its higher manual role priority still counts.
+export function planOpportunity(s:GameState,p:Pawn,options:Action[],order:Job[],pick:(row:Profile[])=>number){
+  if(options.length<2||!calm(s)||!available(s,p)||s.kitchen?.order||s.weaponOrders?.items?.length)return;
+  const best=options.reduce((x,y)=>y.score>x.score?y:x);
+  if(!routine(best.jobType)||best.score>=78)return;
+  const priority=(j:Job)=>p.priorities?.[jobs[j][0]]??2;
+  const rank=priority(best.jobType);
+  // If the locally winning job already has precedence, leave the choice
+  // untouched. Never claim credit for an assignment we did not change.
+  const limit=order.indexOf(best.jobType);
+  const candidates=order.slice(0,limit<0?order.length:limit).filter(j=>{
+    const offer=options.find(o=>o.jobType===j);
+    return offer?.adviserSite&&offer.score+10>best.score&&priority(j)>0&&priority(j)<=rank;
+  });
+  if(!candidates.length)return;
+  const brief=briefFor(s),proposal=proposals.get(brief);
+  if(!proposal||brief.meals<brief.crew*2||brief.wood<(s.autonomy?.policy.reserve??0))return;
+  const rows=crewFor(s,brief);
+  for(const job of candidates){
+    const index=brief.options.findIndex(o=>o.job===job);
+    if(index<0||!rows[index])continue;
+    const peers=proposal.candidates[index];
+    const indices=peers.map((_,i)=>i).filter(i=>peers[i].worker===p||peers[i].worker.job.type==='idle');
+    if(!indices.length)continue;
+    const worker=indices[pick(indices.map(i=>rows[index][i]))];
+    const candidate=peers[worker];
+    const site=options.find(o=>o.jobType===job)!.adviserSite!;
+    if(candidate?.worker===p&&candidate.sites.has(target(site)))return {brief,index,job,worker};
+  }
+}
+
 // Re-rank only offers already made by the normal scheduler. No direct command,
 // no designation or permission changes, and no bonus to an emergency task.
 export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
@@ -240,8 +289,8 @@ export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
     if(winner!==offer||!entry.sites.some(t=>p.job.targetX===t.x&&p.job.targetY===t.y))return;
     const plan='adviser-'+s.living!.sessions+'-'+s.living!.serial;
     const decision=emitLiving(s,{kind:'decision',actor:p.id,plan,action:'adviser',choice:a.job,
-      alternative:best.label,why:'The player accepted a suggestion for one routine job.',
-      text:p.name+' chose '+offer.label.toLowerCase()+' before '+best.label.toLowerCase()+'.',
+      alternative:best.label,why:a.owner?'The player’s shift plan favored this close choice.':'The player accepted a suggestion for one routine job.',
+      text:p.name+' chose '+jobs[a.job][2].toLowerCase()+' over '+(best.jobType==='build'?'building':best.label.toLowerCase())+'.',
       x:p.job.targetX,y:p.job.targetY});
     a.started={assignment:p.job,decision,plan};
     offer.reason+=' · one player-approved suggestion';
@@ -255,7 +304,12 @@ export function finishAdvice(s:GameState,p:Pawn,job:Job) {
   const result={build:'One structure built',cook:'One meal cooked',mine:'One deposit mined',
     harvest:'One harvest gathered',chop:TREE_WOOD+' wood gathered',research:'Research advanced'}[job];
   a.done=result+' · suggestion fulfilled';
+  const text=p.name+' followed the suggestion. '+result+'.';
+  if(a.owner){
+    a.owner.completed++;
+    a.owner.result=text;
+  }
   emitLiving(s,{kind:'effect',actor:p.id,plan,decision,action:'adviser',target:job,
-    before:'In progress',after:result,text:p.name+' followed the suggestion. '+result+'.',
+    before:'In progress',after:result,text,
     x:p.job.targetX,y:p.job.targetY});
 }

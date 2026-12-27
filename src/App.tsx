@@ -153,6 +153,7 @@ import { ColonistInspector } from './components/ColonistInspector';
 import { CharacterProfileModal, ProfileTab } from './components/CharacterProfileModal';
 import { ResearchTradeModal } from './components/ResearchTradeModal';
 import { TitleDashboard, type ColonyConfig } from './components/TitleDashboard';
+import { SocietyModal } from './components/SocietyModal';
 import { WorldModal } from './components/WorldModal';
 import { BuildIcon } from './components/BuildIcon';
 import { EventDecisionModal } from './components/EventDecisionModal';
@@ -287,7 +288,7 @@ export function App() {
   // Modals & Popovers
   const [profileModal, setProfileModal] = useState<{ pawnId: string; tab?: ProfileTab } | null>(null);
   const [researchTradeTab, setResearchTradeTab] = useState<'research' | 'trade' | 'overview' | null>(null);
-  const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | null>(null);
+  const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | 'society' | null>(null);
   const prePlanCamera = useRef<Camera|null>(null);
   const [planTarget, setPlanTarget] = useState<PlanTarget>();
   const [plansOpen, setPlansOpen] = useState(false);
@@ -296,7 +297,7 @@ export function App() {
   const [follow, setFollow] = useState<string|null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean|'ai'>(false);
   const [storyCardOpen, setStoryCardOpen] = useState(false);
   const [raidConfirmOpen, setRaidConfirmOpen] = useState(false);
   const [resourcePopover, setResourcePopover] = useState<'meal' | 'medicine' | 'wood' | 'steel' | 'power' | 'all' | null>(null);
@@ -3926,6 +3927,16 @@ export function App() {
                 <SlidersHorizontal className="w-4 h-4 text-[#71BD88]" />
                 <span>Edicts & Echoes</span>
               </button>
+              <button type="button" onClick={()=>{setMoreOpen(false); setWorldTab('society')}}
+                className="min-h-[48px] px-3 rounded-xl rim-btn-steel flex items-center gap-2 text-xs font-bold">
+                <Users className="w-4 h-4 text-[#E8AD55]" />
+                <span>Society</span>
+              </button>
+              <button type="button" onClick={()=>{setMoreOpen(false);setSettingsOpen('ai')}}
+                className="min-h-[48px] px-3 rounded-xl rim-btn-steel flex items-center gap-2 text-xs font-bold">
+                <SlidersHorizontal className="w-4 h-4 text-[#71BD88]" />
+                <span>Colony AI</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -4104,7 +4115,7 @@ export function App() {
         <div className="rf-modal-frame fixed inset-0 z-40 bg-black/65 flex items-center justify-center">
           <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
             <div className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 py-2 bg-[#1C282D] flex items-center justify-between gap-2 border-b border-white/10">
-              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">SETTINGS & ACCESSIBILITY</h2>
+              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">{settingsOpen==='ai'?'COLONY AI':'SETTINGS & ACCESSIBILITY'}</h2>
               <button
                 type="button"
                 aria-label="Close settings"
@@ -4116,6 +4127,7 @@ export function App() {
             </div>
 
             <ColonyBrain key={state.colonyId} s={state} settings/>
+            {settingsOpen!=='ai'&&<>
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
                 <span className="font-semibold">Master audio</span>
@@ -4167,6 +4179,7 @@ export function App() {
                 </button>
               ))}
             </div>
+            </>}
           </div>
         </div>
       )}
@@ -4210,7 +4223,9 @@ export function App() {
       )}
 
       {/* WORLD MAP, FACTIONS, POLITICS, TIME-LAPSE & ECHO MIGRATION MODAL */}
-      {worldTab && (
+      {worldTab==='society' ? (
+        <SocietyModal s={state} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
+      ) : worldTab && (
         <WorldModal
           onPlans={() => {setWorldTab(null); openPlans();}}
           state={state}

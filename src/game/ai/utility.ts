@@ -1,4 +1,4 @@
-import { weighAdvice } from './adviser';
+import { weighShiftPlan } from './mobilePlan';
 import { weighVacancy } from './succession';
 import { canHeatStove } from './powerPlan';
 import { kitchenPlan, recipes, storyCook } from '../recipes';
@@ -310,6 +310,7 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
 }
 
 interface CandidateAction {
+  adviserSite?: Tile;
   jobType: PawnJob['type'];
   label: string;
   score: number;
@@ -662,7 +663,7 @@ export function chooseUtilityJob(
       const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);
       const bpName = STRUCTURES[bp.blueprint.structure].shortName;
       candidates.push({
-        jobType: 'build',
+        jobType: 'build', adviserSite: bp,
         label: 'Build',
         score: shiftBonus(state,pawn,bp,'build') +
           priorityScore(buildPrio) +
@@ -807,7 +808,7 @@ export function chooseUtilityJob(
       const lowFood = state.resources.meal < colonistCount * 2;
       const lowFoodBoost = lowFood ? 14 : 0;
       candidates.push({
-        jobType: 'cook',
+        jobType: 'cook', adviserSite: kitchen,
         label: 'Cooking',
         score:
           priorityScore(cookPrio) +
@@ -874,7 +875,7 @@ export function chooseUtilityJob(
     if (mineT) {
       const d = dist(pawn.x, pawn.y, mineT.x + 0.5, mineT.y + 0.5);
       candidates.push({
-        jobType: 'mine',
+        jobType: 'mine', adviserSite: mineT,
         label: 'Mining',
         score: assigned ? 87 :
           priorityScore(minePrio) +
@@ -929,7 +930,7 @@ export function chooseUtilityJob(
     if (chopT) {
       const d = dist(pawn.x, pawn.y, chopT.x + 0.5, chopT.y + 0.5);
       candidates.push({
-        jobType: 'chop',
+        jobType: 'chop', adviserSite: chopT,
         label: 'Chopping',
         score: restock ? 86 : shiftBonus(state,pawn,chopT,'chop') +
           priorityScore(growPrio) +
@@ -971,7 +972,7 @@ export function chooseUtilityJob(
     if (harvT) {
       const d = dist(pawn.x, pawn.y, harvT.x + 0.5, harvT.y + 0.5);
       candidates.push({
-        jobType: 'harvest',
+        jobType: 'harvest', adviserSite: harvT,
         label: 'Harvesting',
         score: emptyPantry ? 93 :
           priorityScore(growPrio) +
@@ -1124,7 +1125,7 @@ export function chooseUtilityJob(
         const techName =
           TECH_TREE.find((t) => t.id === state.research.activeTech)?.name ?? 'Tech';
         candidates.push({
-          jobType: 'research',
+          jobType: 'research', adviserSite: desk,
           label: 'Research',
           score: Math.max(focused ? 81 : 0, priorityScore(resPrio) +
             pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod),
@@ -1477,7 +1478,7 @@ export function chooseUtilityJob(
     if (needsInterrupt(state, pawn, candidates[i].jobType)) candidates.splice(i, 1);
   }
   const confirmShift = weighVacancy(state,pawn,candidates);
-  const confirmAdvice = !confirmShift ? weighAdvice(state,pawn,candidates) : undefined;
+  const confirmAdvice = !confirmShift ? weighShiftPlan(state,pawn,candidates) : undefined;
   candidates.sort((a, b) => b.score - a.score);
   for (let i = 0; i < candidates.length; i++) {
     if (candidates[i].apply()) {
