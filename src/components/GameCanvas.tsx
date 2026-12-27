@@ -517,7 +517,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           activeToolRef.current,
           dragRectRef.current,
           showOverlayRef.current,
-          showMinimapRef.current
+          showMinimapRef.current,
+          view.watching
         );
         if (ghost && plan) {
           drawProposal(ctx, state, cam, plan, canvas.clientWidth, canvas.clientHeight, showMinimapRef.current);

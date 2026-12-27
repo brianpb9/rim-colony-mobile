@@ -4046,38 +4046,6 @@ function drawPawnBody(
     ctx.fillStyle = pawn.job.type === 'research' ? '#c084fc' : '#f5a642';
     ctx.fillRect(px - 12, py - 27, 24 * pct, 3.8);
   }
-
-  // Speech bubble cleanly above head when active
-  if (pawn.speechBubble && pawn.speechBubble.until > state.gameTime) {
-    const sb = pawn.speechBubble;
-    const raw = sb.text ? `${sb.icon} ${sb.text}` : sb.icon;
-    const bubbleText = raw.length > 22 ? raw.slice(0, 21) + '…' : raw;
-    ctx.save();
-    ctx.font = '600 9px Inter, sans-serif';
-    const bw = Math.max(20, ctx.measureText(bubbleText).width + 10);
-    const bh = 15;
-    const bx = px - bw / 2;
-    const by = py - 38;
-    ctx.fillStyle = 'rgba(248, 243, 233, 0.96)';
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.roundRect(bx, by, bw, bh, 5);
-    ctx.fill();
-    ctx.stroke();
-    // Tiny speech tail
-    ctx.fillStyle = 'rgba(248, 243, 233, 0.96)';
-    ctx.beginPath();
-    ctx.moveTo(px - 3, by + bh - 0.5);
-    ctx.lineTo(px + 3, by + bh - 0.5);
-    ctx.lineTo(px, by + bh + 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#0f172a';
-    ctx.textAlign = 'center';
-    ctx.fillText(bubbleText, px, by + 10.5);
-    ctx.restore();
-  }
 }
 
 // ============================================================================
@@ -4108,7 +4076,8 @@ function drawScreenPawnLabels(
   camera: Camera,
   selectedPawnIds: string[],
   shakeX: number,
-  shakeY: number
+  shakeY: number,
+  watching: boolean
 ) {
   const zoom = camera.zoom;
   const showNames = zoom >= 0.72;
@@ -4189,43 +4158,35 @@ function drawScreenPawnLabels(
   // Sort high-priority first; deterministic top-to-bottom tie-breaker
   entries.sort((a, b) => b.priority - a.priority || a.sy - b.sy || a.sx - b.sx);
 
-  // Resolve screen-space overlapping label boxes
-  const placed: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
-  if (showNames) {
-    const maxY = height - 62;
-    const minY = 46;
-    for (const entry of entries) {
-      let y = Math.max(minY, Math.min(maxY - entry.boxH, entry.baseY));
-      const halfW = entry.boxW / 2 + 2;
-      const step = entry.boxH + 2;
-      const nudgeDir = y + step * 2 > maxY ? -1 : 1;
-
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const x0 = entry.sx - halfW;
-        const x1 = entry.sx + halfW;
-        const y0 = y;
-        const y1 = y + entry.boxH;
-        let hit = false;
-        for (let j = 0; j < placed.length; j++) {
-          const p = placed[j];
-          if (x0 < p.x1 && x1 > p.x0 && y0 < p.y1 && y1 > p.y0) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) break;
-        y += step * nudgeDir;
-        y = Math.max(minY, Math.min(maxY - entry.boxH, y));
-      }
-
-      entry.boxY = y;
-      placed.push({
-        x0: entry.sx - halfW,
-        y0: y,
-        x1: entry.sx + halfW,
-        y1: y + entry.boxH,
-      });
+  // All transient text shares one screen-space layout. Reserve the bodies
+  // first so a name cannot cover a neighbour's face or a patient's HP bar.
+  const sideBars=watching && width>height && height<=520;
+  const top=watching && !sideBars ? 61 : 8;
+  const bottom=height-(watching && !sideBars ? 123 : 10);
+  const occupied=entries.map(e=>({
+    left:e.sx-12*zoom,right:e.sx+12*zoom,
+    top:e.sy-(e.showHpBar || e.pawn.job.progress ? 27:18)*zoom,bottom:e.sy+10*zoom
+  }));
+  if(sideBars) occupied.push(
+    {left:0,right:338,top:0,bottom:60},
+    {left:width-340,right:width,top:height-115,bottom:height}
+  );
+  function fit(x:number, preferred:number, w:number, h:number, direction:1|-1) {
+    const left=x-w/2-2, right=x+w/2+2;
+    if (left<0 || right>width) return;
+    for (let attempt=0;attempt<6;attempt++) {
+      const y=preferred+attempt*(h+2)*direction;
+      if(y<top || y+h>bottom)continue;
+      if(occupied.some(r=>left<r.right && right>r.left && y<r.bottom+1 && y+h+1>r.top)) continue;
+      occupied.push({left,right,top:y,bottom:y+h});
+      return y;
     }
+  }
+  if(showNames) for (const e of entries) {
+    const y=fit(e.sx,e.baseY,e.boxW,e.boxH,1) ??
+      fit(e.sx,e.sy-29*zoom-e.boxH,e.boxW,e.boxH,-1);
+    if (y===undefined) e.showName=false;
+    else e.boxY=y;
   }
 
   // Draw in reverse priority order so highest priority labels render on top
@@ -4270,7 +4231,7 @@ function drawScreenPawnLabels(
             : 'rgba(12, 23, 38, 0.86)'
         : p.faction === 'trader'
           ? 'rgba(180, 83, 9, 0.94)'
-          : p.faction === 'visitor'
+          : p.faction === 'visitor' || p.faction === 'pet'
             ? 'rgba(15, 118, 110, 0.94)'
             : p.faction === 'wildlife'
               ? 'rgba(120, 53, 15, 0.88)'
@@ -4302,6 +4263,55 @@ function drawScreenPawnLabels(
     }
   }
 
+  // Speech has priority over incidental gains and damage. Keep text at a
+  // legible CSS size independent of the camera zoom, just like the names.
+  ctx.font = '600 11px Inter, sans-serif';
+  ctx.textAlign='center';
+  for (const e of entries) {
+    const speech=e.pawn.speechBubble;
+    if(!speech || speech.until<=state.gameTime)continue;
+    const raw=((speech.icon??'')+' '+(speech.text??'')).trim();
+    if(!raw)continue;
+    const words=raw.length>22?raw.slice(0,21)+'…':raw;
+    const nearby=entries.some(n=>n!==e && Math.abs(n.sx-e.sx)<60 && Math.abs(n.sy-e.sy)<46);
+    const text=nearby ? e.pawn.name+' · '+words : words;
+    const w=ctx.measureText(text).width+12;
+    const x=Math.max(w/2+4,Math.min(width-4-w/2,e.sx));
+    const y=fit(x,e.sy-24*zoom-19,w,19,-1);
+    if(y===undefined)continue;
+    ctx.beginPath();
+    ctx.roundRect(x-w/2,y,w,18,6);
+    ctx.fillStyle='rgba(248,243,233,0.97)';
+    ctx.fill();
+    ctx.lineWidth=1;
+    ctx.strokeStyle='#475569';
+    ctx.stroke();
+    if(!nearby && y+19>e.sy-24*zoom-2) {
+      ctx.beginPath();
+      ctx.moveTo(x-4,y+17);
+      ctx.lineTo(x+4,y+17);
+      ctx.lineTo(x,y+22);
+      ctx.fill();
+    }
+    ctx.fillStyle='#0f172a';
+    ctx.fillText(text,x,y+13);
+  }
+  ctx.font='bold 12px Inter, sans-serif';
+  for(const ft of state.floatingTexts) {
+    const x=(ft.x*TILE_SIZE-camera.x)*zoom+width/2+shakeX;
+    const projected=(ft.y*TILE_SIZE-camera.y)*zoom+height/2+shakeY;
+    if(x<0 || x>width || projected<0 || projected>height) continue;
+    const w=ctx.measureText(ft.text).width+4;
+    const y=fit(x,projected-12,w,16,-1);
+    if(y===undefined)continue;
+    ctx.globalAlpha=Math.max(0,ft.life/ft.maxLife);
+    ctx.lineWidth=2.8;
+    ctx.lineJoin='round';
+    ctx.strokeStyle='rgba(10,18,25,.92)';
+    ctx.strokeText(ft.text,x,y+12);
+    ctx.fillStyle=ft.color;
+    ctx.fillText(ft.text,x,y+12);
+  }
   ctx.restore();
 }
 
@@ -6603,7 +6613,8 @@ export function renderGame(
   activeTool: ActiveTool,
   dragRect: DragRect | null,
   showOverlay = false,
-  showMinimap = true
+  showMinimap = true,
+  watching = false
 ) {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#0f1419';
@@ -7185,24 +7196,7 @@ export function renderGame(
   }
 
   // Pass 2: 2-Pass Anti-Overlapping Crowd Pawn Labels + Zoom LOD
-  drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY);
-
-  // Floating combat/work texts projected crisply above darkness
-  if (state.floatingTexts.length > 0) {
-    ctx.save();
-    ctx.font = 'bold 12px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    for (const ft of state.floatingTexts) {
-      const fx = (ft.x * TILE_SIZE - camera.x) * camera.zoom + width / 2 + shakeX;
-      const fy = (ft.y * TILE_SIZE - camera.y) * camera.zoom + height / 2 + shakeY;
-      ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
-      ctx.fillStyle = '#000000';
-      ctx.fillText(ft.text, fx + 1, fy + 1);
-      ctx.fillStyle = ft.color;
-      ctx.fillText(ft.text, fx, fy);
-    }
-    ctx.restore();
-  }
+  drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY, watching);
 
   // Clustered Off-Screen Threat Edge Pills & Cached Tactical Minimap
   drawOffscreenHostileArrows(ctx, width, height, state, camera, showMinimap, animTime, reducedMotion);
