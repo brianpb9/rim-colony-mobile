@@ -4,7 +4,7 @@ import { findPath, isTileWalkable } from '../pathfinding';
 import { addPawnMemory, getRelation, setSpeechBubble } from '../social/social';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { planRest } from '../character/rest';
-import { applyToolBatch, addAlert } from '../engine';
+import { applyToolBatch, addAlert, hasLineOfSight } from '../engine';
 import { findSites, validSite } from '../ai/projectSites';
 import type { GameState, Pawn, Tile } from '../types';
 
@@ -47,6 +47,7 @@ export type LifeFact = {
   recipients: string[];
   witnesses: string[];
   outcome: string;
+  restTransfer?: number;
   items?: Partial<Record<'meal' | 'raw_food' | 'wood', number>>;
 };
 export type CampLife = {
@@ -55,6 +56,8 @@ export type CampLife = {
   facts: LifeFact[];
   serial: number;
   recipeCount?: number;
+  // Persistent receipts outlive the rolling feed of routine cooking and eating.
+  favors?: Partial<Record<'hearth' | 'table' | 'return', LifeFact>>;
   arc?: MealArc;
 };
 
@@ -83,7 +86,9 @@ const close = (s: GameState, a: Pawn, b: Pawn) => {
   const x = point(a),
     y = point(b);
   if (Math.max(Math.abs(x.x - y.x), Math.abs(x.y - y.y)) > 1) return false;
-  return x.x === y.x || x.y === y.y || (isTileWalkable(s.tiles[x.y][y.x]) && isTileWalkable(s.tiles[y.y][x.x]));
+  return (
+    x.x === y.x || x.y === y.y || (isTileWalkable(s.tiles[x.y][y.x]) && isTileWalkable(s.tiles[y.y][x.x]))
+  );
 };
 
 function fact(
@@ -208,7 +213,14 @@ export function prepareLastMeal(s: GameState) {
   };
   guard.job.label = 'Taking first watch';
   patient.job.label = 'Resting after the crash';
-  remember(s, cook, patient, life.arc.id + '-mentor', patient.name + ' taught me to cook before we landed.', 8);
+  remember(
+    s,
+    cook,
+    patient,
+    life.arc.id + '-mentor',
+    patient.name + ' taught me to cook before we landed.',
+    8
+  );
   remember(s, patient, cook, life.arc.id + '-mentor', 'I taught ' + cook.name + ' to cook.', 6);
   alert(s, 'A hard landing', patient.name + ' is hurt. ' + guard.name + ' has the first watch.', patient);
 }
@@ -272,7 +284,14 @@ export function cookedMeal(s: GameState, cook: Pawn, kitchen: Point) {
         p.schedule === 'night_owl' &&
         p.job.type !== 'idle'
     );
-    if (patient && guard && patient.hp < patient.maxHp && patient.food < 45 && canMeet(s, patient) && !danger(s))
+    if (
+      patient &&
+      guard &&
+      patient.hp < patient.maxHp &&
+      patient.food < 45 &&
+      canMeet(s, patient) &&
+      !danger(s)
+    )
       life.arc = {
         id: 'life-' + ++life.serial,
         cook: cook.id,
@@ -295,7 +314,9 @@ export function ateMeal(s: GameState, eater: Pawn) {
   const life = s.campLife;
   if (!life?.meals.length || s.resources.meal >= life.meals.length) return;
   const a = life.arc;
-  const index = life.meals.findIndex((m) => !mealHeld(s) || !a || m.cook !== a.cook || m.when < (a.asked ?? 0));
+  const index = life.meals.findIndex(
+    (m) => !mealHeld(s) || !a || m.cook !== a.cook || m.when < (a.asked ?? 0)
+  );
   if (index < 0) return;
   const [source] = life.meals.splice(index, 1);
   const cook = person(s, source.cook);
@@ -303,6 +324,112 @@ export function ateMeal(s: GameState, eater: Pawn) {
   const id = source.id + '-ate';
   if (fact(s, id, eater, [cook], 'ate', { meal: -1 }, source.id))
     remember(s, eater, cook, id, cook.name + ' made my supper.', 1);
+}
+
+// A diner can pass the washing-up to a more rested companion, or return
+// that small kindness on a later day. Only people within sight can be involved.
+export function shareAPlace(s: GameState, eater: Pawn, table?: Tile) {
+  if (!s.autonomy || !canMeet(s, eater) || danger(s)) return;
+  const life = camp(s);
+  if (!table && (life.arc || life.favors?.hearth || life.favors?.table || s.day > 3)) return;
+  const first = life.favors?.table ?? life.favors?.hearth;
+  const returning = !!table && !!life.favors?.table;
+  if (returning && (!first || s.day <= first.day || life.favors?.return)) return;
+  const nearby = s.pawns.filter(
+    (c) =>
+      c !== eater &&
+      canMeet(s, c) &&
+      Math.hypot(c.x - eater.x, c.y - eater.y) <= 2.8 &&
+      hasLineOfSight(s, c.x, c.y, eater.x, eater.y)
+  );
+  const other = returning
+    ? nearby.find(
+        (p) =>
+          (first?.actor === p.id && first.recipients.includes(eater.id)) ||
+          (first?.actor === eater.id && first.recipients.includes(p.id))
+      )
+    : nearby.sort(
+        (a, b) => Number(b.job.type === 'eat') - Number(a.job.type === 'eat') || b.rest - a.rest
+      )[0];
+  if (!other) return;
+  const helper = returning
+    ? first!.actor === other.id
+      ? eater
+      : other
+    : eater.rest > other.rest
+      ? eater
+      : other;
+  const guest = helper === eater ? other : eater;
+  if (helper.rest < 32 || helper.hp < helper.maxHp * 0.65) return;
+  const amount = Math.min(5, Math.floor(100 - guest.rest));
+  if (amount < 1) return;
+  const kind = returning ? 'return' : table ? 'table' : 'hearth';
+  const id = 'life-place-' + kind;
+  const event = fact(
+    s,
+    id,
+    helper,
+    [guest],
+    returning ? 'returned the favor' : table ? 'cleared the table' : 'washed the bowls',
+    undefined,
+    returning ? first?.id : undefined,
+    table ? point(table) : point(eater)
+  );
+  if (!event) return;
+  const receipt = { ...event, restTransfer: amount };
+  life.facts[0] = receipt;
+  (life.favors ??= {})[kind] = receipt;
+  helper.rest -= amount;
+  guest.rest += amount;
+  const text = returning
+    ? 'My turn to wash up.'
+    : guest.rest < 45
+      ? 'Rest. I’ll wash up.'
+      : 'I’ll take your bowl.';
+  setSpeechBubble(helper, '🍲', s.gameTime, 5, text);
+  setSpeechBubble(guest, '♥', s.gameTime, 5, 'Thanks, ' + helper.name + '!');
+  remember(
+    s,
+    guest,
+    helper,
+    id,
+    helper.name + (returning ? ' returned the favor and washed up for me.' : ' washed up so I could rest.'),
+    returning ? 6 : 4
+  );
+  remember(
+    s,
+    helper,
+    guest,
+    id,
+    (returning ? 'I returned the favor for ' : 'I washed up for ') + guest.name + '.',
+    2
+  );
+  for (const id of event.witnesses) {
+    const witness = person(s, id);
+    if (witness)
+      remember(s, witness, helper, event.id, 'I saw ' + helper.name + ' take care of the dishes.', 1);
+  }
+  life.serial++;
+  addAlert(
+    s,
+    returning ? 'A favor returned' : table ? 'Our first table' : 'Bowls by the fire',
+    helper.name +
+      ' washed up for ' +
+      guest.name +
+      '. ' +
+      guest.name +
+      ' gained ' +
+      amount +
+      ' rest, ' +
+      helper.name +
+      ' spent ' +
+      amount +
+      '.',
+    'good',
+    event.at.x,
+    event.at.y,
+    { actorId: helper.id }
+  );
 }
 
 export function chooseServing(s: GameState, choice: Serving) {
@@ -370,8 +497,8 @@ function deliver(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Paw
 }
 
 export function siteForPromise(s: GameState, a: MealArc) {
-  if (a.site && validSite(s, 'desk', a.site, 12)) return a.site;
-  return findSites(s, 'desk', 12)[0];
+  if (a.site && validSite(s, 'table', a.site, 12)) return a.site;
+  return findSites(s, 'table', 12)[0];
 }
 export function brokenWall(s: GameState, a: MealArc) {
   const t = a.wall && tile(s, a.wall);
@@ -394,7 +521,12 @@ export function answerPromise(s: GameState, action: 'approve' | 'later' | 'defen
     return '';
   }
   const owner = person(s, a.owner);
-  if (!owner || !canMeet(s, owner) || !s.pawns.some((p) => p.id === a.cook && !p.dead && isAtCamp(p)) || danger(s))
+  if (
+    !owner ||
+    !canMeet(s, owner) ||
+    !s.pawns.some((p) => p.id === a.cook && !p.dead && isAtCamp(p)) ||
+    danger(s)
+  )
     return 'Wait for the crew to be safe and available.';
   if (action === 'defend') {
     const t = brokenWall(s, a);
@@ -514,7 +646,8 @@ export function stepCampLife(s: GameState) {
     return;
   }
   if (a.stage === 'cooking') {
-    if (s.gameTime - a.started > 30) release('Cooking was interrupted. The crew will look after their own meals.');
+    if (s.gameTime - a.started > 30)
+      release('Cooking was interrupted. The crew will look after their own meals.');
     return;
   }
   if (a.stage === 'decide' || a.stage === 'deliver') {
@@ -550,7 +683,8 @@ export function stepCampLife(s: GameState) {
         owner &&
         (getRelation(s, c.id, owner.id).opinion >= 30 || c.familyIds?.includes(owner.id))
     );
-    if (!heir) return release('The promise ended with its maker. No friend who heard it is able to continue.');
+    if (!heir)
+      return release('The promise ended with its maker. No friend who heard it is able to continue.');
     a.owner = heir.id;
     a.successor = heir.id;
     a.stage = 'promise';
@@ -562,14 +696,23 @@ export function stepCampLife(s: GameState) {
       if (patient.job.type === 'idle' && canMeet(s, patient)) planRest(s, patient, true);
       return;
     }
-    if (s.gameTime - (a.served ?? 0) < 4 || !owner || !isAtCamp(owner) || !canMeet(s, owner) || !canMeet(s, cook))
+    if (
+      s.gameTime - (a.served ?? 0) < 4 ||
+      !owner ||
+      !isAtCamp(owner) ||
+      !canMeet(s, owner) ||
+      !canMeet(s, cook)
+    )
       return;
     a.stage = 'promise';
     a.site = a.choice === 'give' ? siteForPromise(s, a) : undefined;
     const id = a.id + '-promise';
     const pledge = fact(s, id, owner, [cook], 'promise', undefined, a.id + '-served');
     a.witnessIds = pledge?.witnesses ?? [];
-    if (a.choice === 'watch' && life.facts.find((f) => f.id === a.id + '-served')?.witnesses.includes(patient.id))
+    if (
+      a.choice === 'watch' &&
+      life.facts.find((f) => f.id === a.id + '-served')?.witnesses.includes(patient.id)
+    )
       remember(s, patient, cook, id, 'I want to ask ' + cook.name + ' why the night watch came first.', -2);
     remember(s, owner, cook, id, 'I owe ' + cook.name + ' a favor after that last meal.', 4);
     setSpeechBubble(owner, '♥', s.gameTime, 4, 'My turn to help.');

@@ -20,9 +20,10 @@ export function isProjectJob(pawn: Pawn, plan: Project): boolean {
   }
   const site = plan.site;
   if (!site || x == null || y == null) return false;
+  if (plan.goal==='table' && type==='eat') return site.x===x && site.y===y;
   if (plan.goal === 'desk' && type === 'research') return site.x === x && site.y === y;
   if (type !== 'build' || plan.status !== 'building') return false;
-  if (plan.goal === 'desk') return site.x === x && site.y === y;
+  if (plan.goal !== 'dorm') return site.x === x && site.y === y;
   return plan.goal === 'dorm' && housingShape(plan.housing).cells.some(c => site.x + c.dx === x && site.y + c.dy === y);
 }
 
@@ -42,6 +43,7 @@ export function watchProject(state: GameState) {
 }
 
 export function watchActivity(pawn: Pawn) {
+  if (pawn.path.length && pawn.job.type==='eat') return 'Walking to eat';
   if (pawn.path.length && pawn.job.type === 'chop') return 'Walking to the tree';
   if (pawn.path.length && pawn.job.type === 'build') return 'Walking to the site';
   return restJobLabel(pawn);
@@ -74,6 +76,8 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
   const danger = state.alerts.find(a => a.severity === 'danger' && state.gameTime - a.createdAt < 7);
   if (danger) return { text: danger.title, urgent: true };
   if (state.pauseReason === 'background') return { text: 'Paused while away · Tap play to continue' };
+  const favor = state.alerts.find(a=>a.actorId && !a.projectId && a.severity==='good' && state.gameTime-a.createdAt<7);
+  if (favor) return {text:favor.detail};
   const project = plan && planTarget(state, plan, 'watch');
   if (plan && project?.result) {
     const news = recentSiteNews(state, plan);

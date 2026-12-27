@@ -1,3 +1,4 @@
+import { takePlayerControl } from './defense';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
 import { getPawnImpairment, hasLineOfSight, criticalBloodLoss } from '../engine';
@@ -121,6 +122,7 @@ export function rescueWatch(s: GameState) {
 export function releaseMedic(s: GameState) {
   const medic = reserveMedic(s);
   if (!medic) return;
+  takePlayerControl(s, medic);
   medic.drafted = false;
   medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
   medic.job = {type: 'idle', label: 'Rescue standby'};

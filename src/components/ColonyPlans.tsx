@@ -1,10 +1,10 @@
 import { CouncilAgenda } from './CouncilAgenda';
 import { housingShape } from '../game/ai/projectSites';
-import { projectLabel } from '../game/ai/planTypes';
+import { projectLabel, projectNames as goals } from '../game/ai/planTypes';
 import { useEffect, useRef, useState } from 'react';
 import {
   Axe, BedDouble, Check, ChevronRight, CircleCheck, ClipboardList, FlaskConical, Hammer,
-  MapPin, Minus, Plus, SlidersHorizontal, Trees, X,
+  MapPin, Minus, Plus, SlidersHorizontal, Trees, X, Utensils, Flame, Sprout, Sun, Battery, Shield, Thermometer,
 } from 'lucide-react';
 import type { GameState } from '../game/types';
 import { TREE_WOOD } from '../game/constants';
@@ -31,8 +31,9 @@ interface PlanProps {
   onPreview?: (id?: string) => void;
 }
 
-const goals = { dorm: 'Crew dorm', desk: 'Research desk', wood: 'Wood supply' };
-const icons = { dorm: BedDouble, desk: FlaskConical, wood: Trees };
+const icons = { dorm: BedDouble, desk: FlaskConical, wood: Trees, table:Utensils, farm:Sprout,
+  solar_panel:Sun,battery:Battery,sandbag:Shield,campfire:Flame,heater:Thermometer };
+const price = (p:Project) => Object.entries(p.cost).filter(([,amount])=>amount).map(([kind,amount])=>amount+' '+kind).join(' · ');
 const modes = { manual: 'Manual', ask: 'Ask Me', delegate: 'Delegate' };
 const stages: Record<Project['status'], string> = {
   proposed: 'Proposed', blocked: 'Blocked', gathering: 'Gathering wood',
@@ -40,7 +41,7 @@ const stages: Record<Project['status'], string> = {
 };
 const isOffer = (p: Project) => p.status === 'proposed' || p.status === 'blocked';
 const isWorking = (p: Project) => p.status === 'building' || p.status === 'gathering';
-const approveText = (p: Project) => p.goal === 'wood' ? 'Gather Wood' : 'Approve & Build';
+const approveText = (p: Project) => p.goal === 'wood' ? 'Gather Wood' : p.goal==='table' ? 'Build here' : p.goal==='farm' ? 'Mark plot' : 'Approve & Build';
 
 type Facts = ReturnType<typeof planFacts>;
 type WarmthProps = Pick<PlanProps, 'onLocate' | 'onBuildFire'>;
@@ -61,7 +62,9 @@ function benefit(p: Project, facts: Facts) {
     const count = facts.beds === 1 ? '1 bed' : facts.beds + ' beds';
     return facts.stillNeeded ? count + ' now · ' + facts.stillNeeded + ' still needed' : count;
   }
-  return p.goal === 'desk' ? `${facts.cost} wood · ${p.cost.steel} steel` : `Target ${p.target} wood`;
+  if (p.goal==='farm') return '2 × 2 plots · No cost';
+  if (facts.dining) return price(p)+' · '+facts.dining.seats+' places';
+  return p.goal==='wood' ? `Target ${p.target} wood` : price(p);
 }
 
 function Proposal({state, project: p, facts}: {state: GameState; project: Project; facts: Facts}) {
@@ -69,6 +72,7 @@ function Proposal({state, project: p, facts}: {state: GameState; project: Projec
   const Icon = icons[p.goal];
   const request = p.goal === 'wood' ? 'Can we restock the woodpile?'
     : p.goal === 'desk' ? 'Can we build a desk for research?'
+    : p.goal !== 'dorm' ? p.reason
     : p.housing === 'bed' ? 'Can we fit another bed indoors?'
     : p.housing === 'cabin' ? 'Can we build a cabin for one?'
     : state.hour >= 6 && state.hour < 17 ? 'Can we build a dorm before dark?' : 'Can we build a dorm for the crew?';
@@ -85,9 +89,12 @@ function Proposal({state, project: p, facts}: {state: GameState; project: Projec
       </div>
       <p className="rp-summary">
         {benefit(p, facts)}
-        {!p.blocked && <>
+        {p.goal==='table' && !p.blocked ? <>
+          {facts.incoming>0 && <> · Gather {facts.incoming}</>}
+          {' · '}{facts.remaining} left
+        </> : !p.blocked && <>
           {facts.incoming > 0 && <> · <span className="rp-long">Gather </span><span className="rp-short">+</span>{facts.incoming} wood</>}
-          {p.goal !== 'wood' && <> · {facts.remaining} <span className="rp-long">wood </span>left</>}
+          {facts.cost>0 && <> · {facts.remaining} <span className="rp-long">wood </span>left</>}
         </>}
       </p>
     </>
@@ -174,13 +181,15 @@ export function PlanCard({ state, onOpen, onChange, onFollow, onLocate, onBuildF
   if (!isOffer(p)) return null;
   const blocked = Boolean(p.blocked) || p.status === 'blocked';
   const destination = planTarget(state, p, 'details');
-  const dorm = p.goal === 'desk' && state.autonomy?.projects.find(project => project.goal === 'dorm' && finished(project));
+  const prior = (p.goal === 'desk' || p.goal==='table') && state.autonomy?.projects.find(project =>
+    (project.goal === 'dorm' || project.goal==='table') && finished(project) &&
+    state.alerts.some(a=>a.projectId===project.id && state.gameTime-a.createdAt<15));
   return (
-    <section className="rp-card" aria-label="Colony proposal"
+    <section className="rp-card" aria-label="Colony proposal" data-goal={p.goal}
       onPointerDown={() => { pressed.current = {id, version}; }}
       onPointerCancel={() => { pressed.current = null; }}
       onKeyDown={() => { pressed.current = null; }}>
-      {dorm && <ResultLink state={state} project={dorm} onOpen={onOpen}/>}
+      {prior && <ResultLink state={state} project={prior} onOpen={onOpen}/>}
       <Proposal state={state} project={p} facts={facts}/>
       <Hold project={p} facts={facts} onLocate={onLocate} onBuildFire={onBuildFire}/>
       {notice?.id === id && notice.version === version && notice.text && !blocked &&
@@ -189,7 +198,7 @@ export function PlanCard({ state, onOpen, onChange, onFollow, onLocate, onBuildF
         {!blocked && <button type="button" className="rp-primary" onClick={() => act('approve')}>
           {approveText(p)}
         </button>}
-        <button type="button" data-plan-source="details" className="rp-link" onClick={() => onOpen(destination)}>Plan details</button>
+        <button type="button" data-plan-source="details" className="rp-link" onClick={() => onOpen(destination)}>{p.goal==='table'&&!blocked?'Choose spot':'Plan details'}</button>
         <button type="button" className="rp-subtle" onClick={() => act('later')}>Later</button>
       </div>
     </section>
@@ -216,9 +225,9 @@ function PolicyControls({state, onChange}: Pick<PlanProps, 'state' | 'onChange'>
       </div>
       <p className="rp-note">
         {policy.mode === 'manual' && 'You place orders. Residents still care for themselves.'}
-        {policy.mode === 'ask' && 'Residents suggest plans and wait for your approval.'}
-        {policy.mode === 'delegate' && 'Residents can gather and build within the limits below.'}
-        {' '}Only these three tasks follow this policy. Crew dorm includes indoor beds and one-person cabins.
+        {policy.mode === 'ask' && 'Residents wait for you to approve plans and emergency cover.'}
+        {policy.mode === 'delegate' && 'Residents can gather and build within these limits. Emergency cover can use up to 2 medicine per attack and keeps the last one in reserve.'}
+        {' '}You can set each task separately. Crew dorm includes indoor beds and one-person cabins.
       </p>
       <h3 className="rp-caption">Task permissions</h3>
       {(Object.keys(goals) as Goal[]).map(goal => {
@@ -262,15 +271,20 @@ function PolicyControls({state, onChange}: Pick<PlanProps, 'state' | 'onChange'>
 }
 
 function Ledger({project:p, facts}: {project:Project; facts:Facts}) {
+  if (p.goal==='farm') return <p className="rp-note">A grower plants the plot when the ground is warm.</p>;
   return (
     <dl className="rp-ledger">
+      {facts.dining && <>
+        <dt>From {facts.fire ? 'campfire':'camp'}</dt><dd>{facts.dining.distance} tiles</dd>
+        <dt>Open places</dt><dd>{facts.dining.seats}</dd>
+      </>}
       <dt>{p.paid ? 'Starting stock' : 'In stock'}</dt><dd>{facts.stock} wood</dd>
       {facts.incoming > 0 && <>
         <dt>{p.paid ? 'Gathered' : 'Gather nearby'}</dt><dd>+{facts.incoming} wood</dd>
       </>}
       {p.goal !== 'wood' && <>
         <dt>{p.paid ? 'Paid' : 'Build cost'}</dt>
-        <dd>−{facts.cost} wood{p.cost.steel > 0 && <> · {p.cost.steel} steel</>}</dd>
+        <dd>−{price(p)}</dd>
         <dt>After building</dt><dd>{facts.remaining} wood</dd>
         <dt>Minimum reserve</dt><dd>{facts.reserve} wood</dd>
       </>}
@@ -339,7 +353,7 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
             {!tree ? 'View Tree' : treeIndex + 1 < p.trees.length ? 'Next Tree' : 'View Site'}
           </button>}
           {movable && <button type="button" className="rp-secondary" onClick={onMove}>
-            Next Site <ChevronRight size={15} />
+            {p.goal==='table'?'Next spot':'Next Site'} <ChevronRight size={15} />
           </button>}
         </div>
       )}
@@ -354,6 +368,7 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
         <strong>{facts.beds} {facts.beds === 1 ? 'bed' : 'beds'} for {residents} {residents === 1 ? 'resident' : 'residents'}.</strong>
         {' '}{facts.shiftNote ?? 'Settlers choose free beds at bedtime.'}
       </p>}
+      {p.goal==='table' && <p className="rp-note">Each diner gets a separate place and +4 mood. Urgent repairs come first.</p>}
       {p.decision && <p className="rp-note">
         {p.decision === 'delegate' ? 'Authorized by colony policy.' : 'Approved by you.'}
       </p>}
@@ -520,10 +535,13 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
                   <button type="button" className="rp-link" onClick={() => act('takeover')}>Take Over</button>}
                 <button type="button" className="rp-subtle" onClick={() => act('cancel')}>Cancel Plan</button>
               </div>}
-              {(['dorm', 'desk'] as const).map(kind => !projects.some(item => item.goal === kind) &&
+              <details>
+                <summary className="min-h-[44px] py-3 font-bold cursor-pointer">Request another plan</summary>
+              {(['dorm', 'table', 'desk','campfire','farm','solar_panel','battery','heater','sandbag'] as const).map(kind => !projects.some(item => item.goal === kind) &&
                 <button type="button" key={kind} className="rp-request" onClick={() => request(kind)}>
-                  <Plus size={16} /> Request {kind === 'dorm' ? 'Dorm' : 'Desk'} Plan
+                  <Plus size={16} /> Request {kind === 'dorm' ? 'Dorm' : kind==='desk'?'Desk':goals[kind]} Plan
                 </button>)}
+              </details>
               {Boolean(state.autonomy?.log.length) && (
                 <details className="text-xs text-[var(--rf-muted)]">
                   <summary className="min-h-[44px] py-3 font-bold cursor-pointer">Recent decisions</summary>

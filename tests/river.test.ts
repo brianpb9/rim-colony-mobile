@@ -56,6 +56,7 @@ export function runRiverTests() {
           for (const ending of ['trail','welcomed'] as const) {
             globalThis.localStorage.clear();
             const run = structuredClone(source);
+            run.colonyId += '-' + ending;
             const alive = () => run.pawns.filter(p => p.faction === 'colony' && !p.dead);
             const oldCount = alive().length;
             run.resources.meal = 1;

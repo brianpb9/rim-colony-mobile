@@ -1,5 +1,6 @@
+import { simulationRandom, simulationId } from '../simulation';
 import { councilBusy, needsWarmShelter } from '../ai/council';
-import { electMayor } from './leadership';
+import { electMayor, reviewMandate } from './leadership';
 import { availableForAssignment } from '../character/journey';
 import {
   BiomeType,
@@ -207,7 +208,9 @@ export function getExpeditionBriefingSummary(
 }
 
 function uid(prefix: string): string {
-  return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
+  const scoped = simulationId(prefix);
+  if (scoped) return scoped;
+  return `${prefix}_${simulationRandom().toString(36).slice(2, 8)}`;
 }
 
 function clampMarketMult(mult: number | undefined): number {
@@ -241,7 +244,7 @@ function applyExpeditionWound(
   pawn: Pawn,
   hpDamage: number,
   injuryLabel: string,
-  rng: () => number = Math.random
+  rng: () => number = simulationRandom
 ): void {
   const actualDamage = Math.max(1, Math.round(hpDamage));
   pawn.hp = Math.max(15, pawn.hp - actualDamage);
@@ -283,10 +286,10 @@ function createRescuedKinPawn(state: GameState, savedName: string, x: number, y:
   const freeNames = COLONIST_FIRST_NAMES.filter((n) => !usedNames.has(n));
   const name =
     freeNames.length > 0
-      ? freeNames[Math.floor(Math.random() * freeNames.length)]
-      : `Kin-${Math.floor(10 + Math.random() * 89)}`;
+      ? freeNames[Math.floor(simulationRandom() * freeNames.length)]
+      : `Kin-${Math.floor(10 + simulationRandom() * 89)}`;
   const traitPool = TRAIT_POOL.filter((t) => !t.flaw);
-  const pickedTrait = traitPool[Math.floor(Math.random() * traitPool.length)] ?? TRAIT_POOL[0];
+  const pickedTrait = traitPool[Math.floor(simulationRandom() * traitPool.length)] ?? TRAIT_POOL[0];
   const maxHp = pickedTrait.name === 'Tough' ? 130 : 100;
 
   return {
@@ -301,10 +304,10 @@ function createRescuedKinPawn(state: GameState, savedName: string, x: number, y:
     downed: false,
     dead: false,
     backstory: `${savedName}'s Rescued Kin`,
-    age: 22 + Math.floor(Math.random() * 14),
-    skinColor: SKIN_TONES[Math.floor(Math.random() * SKIN_TONES.length)],
-    shirtColor: SHIRT_COLORS[Math.floor(Math.random() * SHIRT_COLORS.length)],
-    hairColor: HAIR_COLORS[Math.floor(Math.random() * HAIR_COLORS.length)],
+    age: 22 + Math.floor(simulationRandom() * 14),
+    skinColor: SKIN_TONES[Math.floor(simulationRandom() * SKIN_TONES.length)],
+    shirtColor: SHIRT_COLORS[Math.floor(simulationRandom() * SHIRT_COLORS.length)],
+    hairColor: HAIR_COLORS[Math.floor(simulationRandom() * HAIR_COLORS.length)],
     bodyParts: createHealthyParts(maxHp),
     lifeStats: createLifeStats(state.day),
     food: 75,
@@ -327,14 +330,14 @@ function createRescuedKinPawn(state: GameState, savedName: string, x: number, y:
     trait: pickedTrait.name,
     traitDesc: pickedTrait.desc,
     skills: {
-      shooting: 4 + Math.floor(Math.random() * 5),
-      melee: 3 + Math.floor(Math.random() * 5),
-      construction: 4 + Math.floor(Math.random() * 5),
-      mining: 3 + Math.floor(Math.random() * 5),
-      growing: 4 + Math.floor(Math.random() * 5),
-      cooking: 3 + Math.floor(Math.random() * 5),
-      medical: 3 + Math.floor(Math.random() * 5),
-      intellectual: 3 + Math.floor(Math.random() * 5),
+      shooting: 4 + Math.floor(simulationRandom() * 5),
+      melee: 3 + Math.floor(simulationRandom() * 5),
+      construction: 4 + Math.floor(simulationRandom() * 5),
+      mining: 3 + Math.floor(simulationRandom() * 5),
+      growing: 4 + Math.floor(simulationRandom() * 5),
+      cooking: 3 + Math.floor(simulationRandom() * 5),
+      medical: 3 + Math.floor(simulationRandom() * 5),
+      intellectual: 3 + Math.floor(simulationRandom() * 5),
     },
     roles: {
       builder: true,
@@ -362,7 +365,7 @@ function createRescuedKinPawn(state: GameState, savedName: string, x: number, y:
     path: [],
     job: { type: 'idle', label: 'Reunited!' },
     facing: 1,
-    bobPhase: Math.random() * Math.PI * 2,
+    bobPhase: simulationRandom() * Math.PI * 2,
   };
 }
 
@@ -810,7 +813,7 @@ export function stepLivingWorldDay(
   maybeAdvanceOwedLifeArc(state, pushAlertFn);
 
   // Dynamic Regional World Events & Supply/Demand Market Shifts (clamped to [0.82, 1.25])
-  const roll = Math.random();
+  const roll = simulationRandom();
   let headline = '';
   const market: Partial<Record<ResourceType, number>> = {
     wood: 1,
@@ -893,6 +896,8 @@ export function stepLivingWorldDay(
   const colonists = state.pawns.filter(
     (p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
   );
+  const outcome = reviewMandate(state);
+  if (outcome) pushAlertFn(state, 'Mayor’s pledge', outcome, 'info');
   const best = electMayor(state, colonists);
   if (best) {
     pushAlertFn(
@@ -1666,8 +1671,8 @@ export function stepExpeditions(
         const p = state.pawns.find((x) => x.id === pid);
         if (p) {
           p.awayOnExpeditionId = null;
-          p.x = Math.max(2, Math.min(state.width - 3, cx + (Math.random() - 0.5) * 4));
-          p.y = Math.max(2, Math.min(state.height - 3, cy + (Math.random() - 0.5) * 4));
+          p.x = Math.max(2, Math.min(state.width - 3, cx + (simulationRandom() - 0.5) * 4));
+          p.y = Math.max(2, Math.min(state.height - 3, cy + (simulationRandom() - 0.5) * 4));
           p.job = { type: 'idle', label: 'Returned from Expedition!' };
           if (!p.lifeStats) p.lifeStats = createLifeStats(1);
           p.lifeStats.expeditionsReturned += 1;
@@ -1728,8 +1733,8 @@ export function stepExpeditions(
         const livingCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
         let reunionDetail = exp.lootLog || `Brought ${savedName}'s kin back safely!`;
         if (livingCount < 10) {
-          const spawnX = Math.max(2, Math.min(state.width - 3, cx + (Math.random() - 0.5) * 3));
-          const spawnY = Math.max(2, Math.min(state.height - 3, cy + (Math.random() - 0.5) * 3));
+          const spawnX = Math.max(2, Math.min(state.width - 3, cx + (simulationRandom() - 0.5) * 3));
+          const spawnY = Math.max(2, Math.min(state.height - 3, cy + (simulationRandom() - 0.5) * 3));
           const kin = createRescuedKinPawn(state, savedName, spawnX, spawnY);
           state.pawns.push(kin);
           if (saved) {
@@ -1778,7 +1783,7 @@ export function resolveExpeditionChoice(
   state: GameState,
   expeditionId: string,
   choiceId: string,
-  rng: () => number = Math.random
+  rng: () => number = simulationRandom
 ): string {
   const exp = state.activeExpeditions?.find((e) => e.id === expeditionId) as
     | ExpeditionWithCargo

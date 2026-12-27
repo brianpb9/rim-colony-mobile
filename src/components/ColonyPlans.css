@@ -262,3 +262,12 @@
   .rp-sheet {animation:rp-arrive .18s ease-out;}
   @keyframes rp-arrive {from {opacity:0;transform:translateY(12px);}}
 }
+
+/* Keep all three dining choices together on a phone and expose the map. */
+.rp-card[data-goal="table"] .rp-actions .rp-primary {flex:1 1 6.5rem;}
+.rp-card[data-goal="table"] .rp-summary {text-wrap:balance;}
+@media (max-height:650px) {
+  .rp-sheet:has(.rp-ledger) .rp-switcher {margin-bottom:6px;}
+  .rp-sheet:has(.rp-ledger) .rp-speaker {gap:7px;}
+  .rp-sheet:has(.rp-ledger) .rp-speaker h3 {font-size:.94rem;}
+}

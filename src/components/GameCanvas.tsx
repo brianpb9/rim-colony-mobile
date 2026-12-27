@@ -113,8 +113,8 @@ function drawProposal(
   if (site && !plan.paid && plan.goal !== 'wood') {
     const room = plan.goal === 'dorm';
     const dorm = housingShape(plan.housing);
-    const w = room ? dorm.width : 1;
-    const h = room ? dorm.height : 1;
+    const w = room ? dorm.width : plan.goal==='farm'?2:1;
+    const h = room ? dorm.height : plan.goal==='farm'?2:1;
     ctx.save();
     ctx.translate(site.x, site.y);
     ctx.fillStyle = '#0d323754';
@@ -155,6 +155,19 @@ function drawProposal(
         }
         ctx.restore();
       }
+    } else if (plan.goal==='table') {
+      ctx.fillStyle='#c08344';
+      ctx.fillRect(.08,.18,.84,.64);
+      ctx.strokeRect(.08,.18,.84,.64);
+      ctx.fillStyle='#fff0c7';
+      for (const x of [.3,.7]) {
+        ctx.beginPath();
+        ctx.arc(x,.5,.14,0,Math.PI*2);
+        ctx.fill();
+      }
+    } else if (plan.goal==='farm') {
+      ctx.fillStyle='#9bcd8199';
+      for (const x of [0,1]) for (const y of [0,1]) ctx.fillRect(x+.08,y+.08,.84,.84);
     } else {
       ctx.strokeRect(.14, .22, .72, .45);
       ctx.fillStyle = '#d0f5f7';

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, ChevronLeft, ChevronRight, Ellipsis, Layers3, Music, Orbit, Trophy, Volume2 } from 'lucide-react';
 import { generateStartingCrew } from '../game/mapGen';
-import { listColonyLibrary, MAX_SAVE_SLOTS, peekSaveSlot } from '../game/storage';
+import { SaveConflict } from './SaveConflict';
+import { accessSaves, listColonyLibrary, loadSaveSlot, MAX_SAVE_SLOTS, displayedSave, sameSave, type LibrarySlot } from '../game/storage';
 import { sound } from '../game/sound';
-import type { BiomeType, DifficultyType, Pawn, ScenarioType } from '../game/types';
+import type { BiomeType, DifficultyType, GameState, Pawn, ScenarioType } from '../game/types';
 import { CrewPortraits, EntrySheet, useEntryBack } from './EntryUI';
 import { ColonyLibrary } from './ColonyLibrary';
 import { ColonyWizard } from './ColonyWizard';
@@ -22,8 +23,8 @@ export type ColonyConfig = {
 };
 
 interface TitleDashboardProps {
-  onContinueSlot: (colonyId: string) => string | void;
-  onStartNewColony: (config: ColonyConfig) => string | void;
+  onContinueSlot: (state: GameState) => void;
+  onStartNewColony: (config: ColonyConfig) => Promise<string | void>;
   muted: boolean;
   musicMuted: boolean;
   onToggleMute: () => void;
@@ -81,7 +82,9 @@ function Settings({onClose, onLegacy, controls}: {
 }
 
 export function TitleDashboard(props: TitleDashboardProps) {
-  const [slots, setSlots] = useState(listColonyLibrary);
+  const [slots, setSlots] = useState<LibrarySlot[]>([]);
+  const [ready,setReady] = useState(false);
+  const [changed,setChanged] = useState<LibrarySlot>();
   const [preset] = useState(() => generateStartingCrew('crashlanded', true));
   const [custom, setCustom] = useState(false);
   const [chooseNew, setChooseNew] = useState(false);
@@ -92,29 +95,36 @@ export function TitleDashboard(props: TitleDashboardProps) {
   const [error, setError] = useState('');
   const active = slots.find(s => s.status === 'active');
   const returning = chooseNew ? undefined : active;
-  const crew = useMemo(() => returning
-    ? peekSaveSlot(returning.colonyId)?.pawns.filter(p => !p.dead && p.faction === 'colony') ?? []
-    : preset, [returning, preset]);
+  // Keep the entire displayed card pinned to a single snapshot until the
+  // player explicitly refreshes the library. Another tab can reorder slots
+  // between pointerdown and click, or while the user reads the objective.
+  const preview = useMemo(() => returning ? displayedSave(returning) : null,[returning]);
+  const crew = preview ? preview.pawns.filter(p => !p.dead && p.faction === 'colony') : preset;
   const names = preset.map(p => p.name).reduce((list, name, i) =>
     list + (i === preset.length - 1 ? ' and ' : ', ') + name);
   const full = slots.length >= MAX_SAVE_SLOTS;
   const refresh = () => setSlots(listColonyLibrary());
   useEffect(() => {
-    window.addEventListener('storage', refresh);
-    return () => window.removeEventListener('storage', refresh);
+    let active = true;
+    accessSaves(listColonyLibrary).then(items=>{
+      if (active) setSlots(items);
+    }).catch(()=>{
+      if (active) { refresh(); setError('Cannot coordinate saves. Allow browser storage to play.'); }
+    }).finally(()=>{ if (active) setReady(true); });
+    return () => { active=false; };
   }, []);
   function back() {
     setChooseNew(false);
     setError('');
   }
   useEntryBack(chooseNew, back);
-  function launch(start: () => string | void) {
+  async function launch(start: () => Promise<string | void>) {
     if (starting.current) return;
     starting.current = true;
     setBusy(true);
     setError('');
     try {
-      const message = start();
+      const message = await start();
       if (!message) return;
       setError(message);
     } catch {
@@ -122,12 +132,22 @@ export function TitleDashboard(props: TitleDashboardProps) {
     }
     starting.current = false;
     setBusy(false);
-    refresh();
   }
-  const resume = (id: string) => launch(() => props.onContinueSlot(id));
+  const resume = (slot: LibrarySlot) => launch(async () => {
+    sound.unlock();
+    const current = await accessSaves(()=>loadSaveSlot(slot.colonyId));
+    if (!current || !sameSave(current,slot)) {
+      setChanged(slot);
+      starting.current = false;
+      setBusy(false);
+      return;
+    }
+    props.onContinueSlot(current);
+  });
   const start = (config: ColonyConfig) => launch(() => props.onStartNewColony(config));
   const openLibrary = () => { setError(''); refresh(); setLibrary('colonies'); };
   const retryFocus = useRef<HTMLButtonElement>(null);
+  if (!ready) return <div className="rf-entry" aria-busy="true"/>;
   return <div className="rf-entry" onKeyDown={e => {
     if (e.key === 'Escape' && chooseNew && !custom && !settings && !library) back();
   }}>
@@ -149,7 +169,7 @@ export function TitleDashboard(props: TitleDashboardProps) {
           {!returning && full ? <>
             <p>All slots are full. Export a colony and free a slot to start a new one.</p>
             <button className="entry-primary" onClick={openLibrary}>All colonies</button>
-          </> : <button className="entry-primary" disabled={busy} onClick={() => returning ? resume(returning.colonyId) :
+          </> : <button className="entry-primary" disabled={busy} onClick={() => returning ? resume(returning) :
             start({colonyName:'First Roof', biome:'temperate', difficulty:'chill', scenario:'crashlanded', crew:preset, firstRoof:true})}>
             {returning ? 'Continue' : 'Play now'}
           </button>}
@@ -168,6 +188,9 @@ export function TitleDashboard(props: TitleDashboardProps) {
       requestAnimationFrame(() => retryFocus.current?.focus({preventScroll:true}));
     }} onStart={start} busy={busy} error={error}/>
     {settings && <Settings controls={props} onClose={() => setSettings(false)} onLegacy={() => setLibrary('legacy')}/>}
+    {changed && <SaveConflict id={changed.colonyId} name={changed.colonyName}
+      snapshot={displayedSave(changed)}
+      onOpen={props.onContinueSlot} onBack={()=>{setChanged(undefined);refresh();}}/>}
     {library && <ColonyLibrary view={library} slots={slots} onRefresh={refresh} error={error}
       onContinue={resume} onClose={() => {setError(''); setLibrary(null); if (library === 'colonies' && !custom) back();}}/>}
   </div>;

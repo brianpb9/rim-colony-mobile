@@ -64,6 +64,7 @@ export function runCampLifeTests() {
   const shared = reload(start);
   for (const choice of ['give', 'split', 'watch'] as const) {
     let s = copy(shared);
+    s.colonyId += '-' + choice;
     const { cook, patient, guard, id } = arc(s);
     const mentor = find(s, patient),
       scout = find(s, guard);
@@ -105,6 +106,7 @@ export function runCampLifeTests() {
     const before = s.resources.wood;
     if (choice === 'give') {
       const delayed = copy(s);
+      delayed.colonyId += '-delay';
       check(
         !answerPromise(delayed, 'later') && arc(reload(delayed)).hidden && delayed.resources.wood === before,
         'Delay spent wood'

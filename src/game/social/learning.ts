@@ -1,3 +1,4 @@
+import { simulationRandom } from '../simulation';
 import { SECONDS_PER_DAY } from '../constants';
 import { isAtCamp } from '../character/journey';
 import type { GameState, Pawn, SkillKey } from '../types';
@@ -29,7 +30,7 @@ export function learnFromWork(s: GameState, pawn: Pawn, skill: SkillKey, chance:
     mentors.sort((a,b) => b.skills[skill] - a.skills[skill] || a.id.localeCompare(b.id))[0];
   const ease = (passion === 2 ? 2.1 : passion === 1 ? 1.45 : .75) * (mentor ? 1.6 : 1);
   const odds = chance * ease / ((1 + repetitions * .32) * (1 + Math.max(0, level - 7) * .16));
-  if (Math.random() >= Math.min(.85, odds)) return;
+  if (simulationRandom() >= Math.min(.85, odds)) return;
 
   pawn.skills[skill]++;
   record.lastGain = s.gameTime;

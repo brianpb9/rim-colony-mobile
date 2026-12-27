@@ -1,3 +1,4 @@
+import { simulationRandom } from '../simulation';
 import { SECONDS_PER_DAY } from '../constants';
 import { isAtCamp } from '../character/journey';
 import type { GameState, Pawn, RelationEdge } from '../types';
@@ -92,7 +93,7 @@ export function courtshipStep(s: GameState, a: Pawn, b: Pawn) {
       now - since < (lovers ? 4 : 2) * SECONDS_PER_DAY) return;
 
   const wants = (p: Pawn) => p.mood >= 45 && p.food >= 24 && p.rest >= 20 &&
-    Math.random() < (lovers ? .64 : p.trait === 'Loner' ? .28 : .43);
+    simulationRandom() < (lovers ? .64 : p.trait === 'Loner' ? .28 : .43);
   left.interested = wants(a);
   right.interested = wants(b);
   left.nextAsk = right.nextAsk = now + SECONDS_PER_DAY * 2;

@@ -1,3 +1,4 @@
+import { matchesCommittedToken, mayWriteSlots, recordCommit, withSaveLock } from './saveLock';
 import { reconcileLeadership } from './world/leadership';
 import { normalizeBonds } from './social/bonds';
 import { refreshMemoryNames } from './story/campLife';
@@ -60,6 +61,7 @@ export interface SaveSlotPreviewPawn {
 }
 
 export interface SaveSlotMeta {
+  saveToken?: string;
   colonyId: string;
   colonyName: string;
   day: number;
@@ -84,6 +86,7 @@ export interface SaveSlotMeta {
 }
 
 export interface SaveResult {
+  conflict?: boolean;
   ok: boolean;
   colonyId: string;
   error?: string;
@@ -93,6 +96,9 @@ export interface SaveResult {
 }
 
 export interface LoadedSaveState extends GameState {
+  saveToken?: string;
+  savedColonyId?: string;
+  previousSaveToken?: string;
   recoveredFromBackup?: boolean;
 }
 
@@ -687,6 +693,11 @@ export function migrateGameState(parsed: GameState): GameState {
     if (!p.scars) p.scars = [];
     if (!p.schedule) p.schedule = 'standard';
     if (!Array.isArray(p.path)) p.path = [];
+    // Saves omit paths. Never serve a meal at a distant table on reload.
+    if (p.job.type === 'eat' && p.job.targetX != null && p.job.targetY != null && !p.path.length &&
+        Math.hypot(p.job.targetX+.5-p.x,p.job.targetY+.5-p.y)>1.65) {
+      p.job = { type:'idle', label:'Finding a place to eat' };
+    }
     if (!Array.isArray(p.thoughts)) p.thoughts = [];
     if (!p.passions && p.skills) {
       p.passions = {
@@ -787,6 +798,7 @@ function buildSlotMeta(
     nextChallenge: state.victory ? 'Escaped orbit' : state.gameOver ? 'Colony fallen' : getActiveObjective(state),
     savedAt: state.lastSavedAt || Date.now(),
     saveRevision: state.saveRevision || 1,
+    saveToken: (state as LoadedSaveState).saveToken,
     bytes,
     hasBackup,
     pinned: Boolean(pinned),
@@ -824,14 +836,46 @@ function writeRawIndex(storage: Storage, entries: SaveSlotMeta[]): void {
   storage.setItem(SLOTS_INDEX_KEY, JSON.stringify(sorted));
 }
 
+// New writes have a unique generation, including after deletion and
+// re-import. Existing v2/v3 snapshots continue to compare revision and time.
+function token() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(36)).join('-');
+}
+
+const conflict = (colonyId:string): SaveResult => ({
+  colonyId, ok:false, conflict:true,
+  error:'This colony changed in another tab. Your progress has not replaced it.',
+});
+
+export function sameSave(a: LoadedSaveState, b: LoadedSaveState | SaveSlotMeta) {
+  // Legacy library cards can have a display timestamp synthesized by an
+  // index rebuild. Only compare a real payload timestamp when present.
+  const timestamp = 'savedAt' in b ? b.savedAt : b.lastSavedAt;
+  return a.colonyId === b.colonyId && a.saveRevision === b.saveRevision &&
+    a.saveToken === b.saveToken && (a.lastSavedAt === timestamp || ('savedAt' in b && a.lastSavedAt == null));
+}
+
+// A few older builds could leave the furthest progress in the backup under
+// the same revision. Prefer that copy, and never rotate stale bytes over it.
+function bestSnapshot(primary: string | null, backup: string | null) {
+  const a = parseAndValidateRaw(primary);
+  const b = parseAndValidateRaw(backup);
+  const ahead = a && b && ((b.saveRevision ?? 0) > (a.saveRevision ?? 0) ||
+    (b.saveRevision === a.saveRevision && b.gameTime > a.gameTime));
+  if (a && !ahead) return {state:a, raw:primary!, backup:false};
+  if (b) return {state:b, raw:backup!, backup:true};
+}
+
 function writeColonySlotInternal(
   state: GameState,
-  opts?: { preserveSavedAt?: boolean; newOnly?: boolean }
+  opts?: { preserveSavedAt?: boolean; newOnly?: boolean; nextToken?: string }
 ): SaveResult {
   if (!state.colonyId || typeof state.colonyId !== 'string' || !state.colonyId.trim()) {
     state.colonyId = generateColonyId();
   }
   const colonyId = state.colonyId;
+  if (!mayWriteSlots()) return {ok:false,colonyId,error:'Open the save library to coordinate this write.'};
+  if (colonyId.endsWith('_bak')) return conflict(colonyId);
 
   const storage = getStorage();
   if (!storage) {
@@ -858,21 +902,36 @@ function writeColonySlotInternal(
     }
   }
 
-  state.saveRevision = (state.saveRevision ?? 0) + 1;
-  state.lastSavedAt = nextSavedAt(opts?.preserveSavedAt ? state.lastSavedAt : undefined);
-
   const primaryKey = slotPrimaryKey(colonyId);
   const backupKey = slotBackupKey(colonyId);
-
-  // Atomic backup: copy existing valid primary payload to `_bak` before overwriting
-  const existingRaw = safeGetItem(storage, primaryKey);
-  if (existingRaw && parseAndValidateRaw(existingRaw) !== null) {
-    try {
-      storage.setItem(backupKey, existingRaw);
-    } catch {
-      // Do not abort primary save if backup write hits quota
-    }
+  let existingRaw: string | null, oldBackup: string | null;
+  try {
+    existingRaw = storage.getItem(primaryKey);
+    oldBackup = storage.getItem(backupKey);
+  } catch {
+    return {ok:false,colonyId,error:'Unable to verify the existing save. Check browser storage.'};
   }
+  const best = bestSnapshot(existingRaw,oldBackup);
+  const source: LoadedSaveState = state;
+  const stored: LoadedSaveState | undefined = best?.state;
+  if (!matchesCommittedToken(colonyId,stored?.saveToken,stored?.previousSaveToken)) {
+    return conflict(colonyId);
+  }
+  if (existingRaw !== null || oldBackup !== null) {
+    if (!best || opts?.newOnly) return conflict(colonyId);
+    best.state.colonyId = colonyId;
+    if (!sameSave(source,best.state)) return conflict(colonyId);
+  } else if (!opts?.newOnly && (source.savedColonyId === colonyId || typeof window !== 'undefined')) {
+    // An open tab cannot recreate a deleted save. New slots use saveNewColony.
+    return conflict(colonyId);
+  }
+  // Do not advance the running state's revision on quota or encoding failure.
+  const generation = {
+    saveRevision:(state.saveRevision ?? 0)+1,
+    lastSavedAt:nextSavedAt(opts?.preserveSavedAt ? state.lastSavedAt : undefined),
+    savedColonyId:colonyId, saveToken:opts?.nextToken ?? token(), previousSaveToken:stored?.saveToken,
+  };
+  state = {...state,...generation};
 
   let payloadStr: string;
   try {
@@ -883,6 +942,19 @@ function writeColonySlotInternal(
       colonyId,
       error: err instanceof Error ? err.message : 'Failed to serialize colony state.',
     };
+  }
+
+  // Rotate only after revision validation. If a write is interrupted, the
+  // most recent committed state remains readable via the previous primary.
+  let backupToken = stored?.saveToken;
+  if (best && !best.backup) {
+    try { storage.setItem(backupKey,best.raw); }
+    catch {
+      // A smaller primary can still fit. Keep the recovery ledger pointing
+      // at the backup that survived, even if it is several revisions older.
+      const retained: LoadedSaveState | null = parseAndValidateRaw(oldBackup);
+      backupToken = retained?.saveToken;
+    }
   }
 
   let pruned = false;
@@ -923,6 +995,7 @@ function writeColonySlotInternal(
     }
   }
 
+  recordCommit(colonyId,generation.saveToken,backupToken);
   const bytes = getByteLength(payloadStr);
   const hasBackup = safeGetItem(storage, backupKey) !== null;
 
@@ -987,9 +1060,13 @@ function writeColonySlotInternal(
   try {
     writeRawIndex(storage, finalSlots);
   } catch (err) {
+    // The existing primary may already be committed despite index quota.
+    // Keep the in-memory generation aligned with what the player can reopen.
+    if (!opts?.newOnly && safeGetItem(storage, primaryKey) === payloadStr) Object.assign(source,generation);
     // A failed start must not appear later as a second, orphaned colony.
     if (opts?.newOnly && existingRaw === null && safeGetItem(storage, primaryKey) === payloadStr) {
       safeRemoveItem(storage, primaryKey);
+      recordCommit(colonyId);
     }
     if (isQuotaError(err)) {
       return {
@@ -1005,6 +1082,7 @@ function writeColonySlotInternal(
     };
   }
 
+  Object.assign(source,generation);
   return {
     ok: true,
     colonyId,
@@ -1111,7 +1189,7 @@ export function recoverOrphanedSlots(storage: Storage, knownIdsArg?: Set<string>
   }
 
   // If called directly without caller-managed index merge, persist recovered slots automatically
-  if (!knownIdsArg && discovered.length > 0 && existingIndex) {
+  if (mayWriteSlots() && !knownIdsArg && discovered.length > 0 && existingIndex) {
     try {
       writeRawIndex(storage, [...existingIndex, ...discovered]);
     } catch {
@@ -1126,6 +1204,106 @@ export function recoverOrphanedSlots(storage: Storage, knownIdsArg?: Set<string>
 // Primary Multi-Slot Save / Load / Delete / Export / Import API
 // ---------------------------------------------------------------------------
 
+// pagehide can destroy a document before a lock request even runs. A tab can
+// append a private checkpoint synchronously, never overwrite a shared slot.
+// The next coordinated operation compares it to the head before promotion.
+const pendingPrefix = 'rimfront_exit_v1_';
+const pendingStates = new WeakMap<GameState,string>();
+
+export function checkpointOnExit(state: GameState) {
+  const storage = getStorage();
+  if (!storage || !state.colonyId) return false;
+  try {
+    const head = peekSaveSlot(state.colonyId);
+    if (!head || !sameSave(state,head)) return false;
+    const id = pendingStates.get(state) ?? token();
+    storage.setItem(pendingPrefix+id, JSON.stringify(buildCompactPayload(state,false)));
+    pendingStates.set(state,id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reconcileExits() {
+  const storage = getStorage();
+  if (!storage) return;
+  const keys: string[] = [];
+  for (let i=0;i<storage.length;i++) {
+    const key = storage.key(i);
+    if (key?.startsWith(pendingPrefix)) keys.push(key);
+  }
+  for (const key of keys) {
+    const raw = storage.getItem(key);
+    const state = parseAndValidateRaw(raw);
+    if (!state?.colonyId) continue;
+    const head = peekSaveSlot(state.colonyId);
+    // Never resurrect a deleted slot or replay a stale pagehide over a newer
+    // save. Only this transient checkpoint may be retired on a mismatch.
+    if (head && sameSave(state,head)) {
+      const result = writeColonySlotInternal(state,{nextToken:key.slice(pendingPrefix.length)});
+      if (!result.ok && !result.conflict) continue;
+    }
+    if (storage.getItem(key) === raw) safeRemoveItem(storage,key);
+  }
+}
+
+export function accessSaves<T>(operation: () => T): Promise<T> {
+  return withSaveLock(() => {
+    reconcileExits();
+    return operation();
+  });
+}
+
+// On a back-forward-cache restore another document may already have promoted
+// this exact tab's exit checkpoint. Only its unique token allows reattachment.
+export function currentSaveMatches(state: LoadedSaveState) {
+  if (!state.colonyId) return false;
+  const head = peekSaveSlot(state.colonyId);
+  if (!head) return false;
+  if (head.saveToken && head.saveToken === pendingStates.get(state)) {
+    state.saveToken = head.saveToken;
+    state.previousSaveToken = head.previousSaveToken;
+    state.saveRevision = head.saveRevision;
+    state.lastSavedAt = head.lastSavedAt;
+    pendingStates.delete(state);
+  }
+  return sameSave(state,head) && matchesCommittedToken(state.colonyId,head.saveToken,head.previousSaveToken);
+}
+
+export function saveCopy(state: GameState) {
+  const copy: LoadedSaveState = structuredClone(state);
+  copy.colonyId = generateColonyId();
+  copy.colonyName = state.colonyName+' (copy)';
+  copy.saveRevision = 0;
+  const result = saveNewColony(copy);
+  return {result,copy};
+}
+
+export function exportCurrentProgress(state: GameState) {
+  return JSON.stringify(buildCompactPayload(state,false));
+}
+
+export async function saveProgress(state: GameState, archiveEnding = false): Promise<SaveResult> {
+  try {
+    return await accessSaves(() => {
+      const exiting = pendingStates.get(state);
+      if (exiting) {
+        if (!currentSaveMatches(state)) return conflict(state.colonyId ?? '');
+        // visibilitychange and pagehide may arrive in either order. The
+        // promoted checkpoint already committed this generation. Never
+        // advance two generations within a single closing transaction.
+        if ((state as LoadedSaveState).saveToken === exiting) return {ok:true,colonyId:state.colonyId!};
+      }
+      const result = saveGame(state);
+      if (result.ok && archiveEnding) archiveColonyLegacy(state, state.victory ? 'escaped' : 'fallen');
+      return result;
+    });
+  } catch {
+    return {ok:false,colonyId:state.colonyId ?? '',error:'Saving unavailable. Check browser storage and try again.'};
+  }
+}
+
 export function saveGame(state: GameState): SaveResult {
   return writeColonySlotInternal(state);
 }
@@ -1134,7 +1312,7 @@ export function listSaveSlots(): SaveSlotMeta[] {
   const storage = getStorage();
   if (!storage) return [];
 
-  migrateLegacySavesIfNeeded(storage);
+  if (mayWriteSlots()) migrateLegacySavesIfNeeded(storage);
 
   const indexEntries = readRawIndex(storage);
   const liveEntries: SaveSlotMeta[] = [];
@@ -1168,7 +1346,7 @@ export function listSaveSlots(): SaveSlotMeta[] {
 
   const sorted = liveEntries.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
 
-  if (indexDirty) {
+  if (mayWriteSlots() && indexDirty) {
     try {
       writeRawIndex(storage, sorted);
     } catch {
@@ -1183,6 +1361,16 @@ export function listSaveSlots(): SaveSlotMeta[] {
 export function saveNewColony(state: GameState): SaveResult {
   listSaveSlots(); // Reconcile missing index entries and pending migrations first.
   return writeColonySlotInternal(state, { newOnly: true });
+}
+
+// Hold compressed card snapshots only as long as their cards are mounted.
+// This lets a player fork the version they saw, even after its slot changes.
+const displayedSaves = new WeakMap<LibrarySlot,string>();
+export function displayedSave(slot:LibrarySlot): LoadedSaveState | undefined {
+  const state = parseAndValidateRaw(displayedSaves.get(slot) ?? null);
+  if (!state) return;
+  state.colonyId = slot.colonyId;
+  return state;
 }
 
 /** Read live metadata so a stale index or an older backup can't advertise the wrong day or objective. */
@@ -1207,7 +1395,9 @@ export function listColonyLibrary(): LibrarySlot[] {
       const raw = safeGetItem(storage, fromBackup ? slotBackupKey(id) : slotPrimaryKey(id));
       const meta = buildSlotMeta(state, id, getByteLength(raw ?? ''), hasBackup, pinned);
       const status = state.victory ? 'escaped' : state.gameOver || meta.survivorsCount === 0 ? 'fallen' : 'active';
-      slots.push({ ...meta, status, fromBackup, savedAt: state.lastSavedAt || cached?.savedAt || 0 });
+      const slot: LibrarySlot = { ...meta, status, fromBackup, savedAt: state.lastSavedAt || cached?.savedAt || 0 };
+      if (raw) displayedSaves.set(slot,raw);
+      slots.push(slot);
     } else {
       // Index data is untrusted in this branch. Keep only its human-readable label.
       slots.push({
@@ -1234,6 +1424,9 @@ export function importColonyFile(raw: string, asCopy = false): SaveResult & { du
   }
   const existing = slots.find(slot => slot.colonyId === state.colonyId);
   if (existing && !asCopy) return { ok: false, colonyId: existing.colonyId, duplicate: existing.colonyName };
+  if (!asCopy && state.colonyId && !matchesCommittedToken(state.colonyId)) {
+    return {ok:false,colonyId:state.colonyId,duplicate:state.colonyName};
+  }
   if (asCopy || state.colonyId?.endsWith('_bak')) {
     state.colonyId = generateColonyId();
     state.colonyName = `${state.colonyName} (copy)`;
@@ -1251,6 +1444,7 @@ export function exportDamagedSlot(colonyId: string): string | null {
 }
 
 export function togglePinSaveSlot(colonyId: string): boolean {
+  if (!mayWriteSlots()) return false;
   if (!colonyId || typeof colonyId !== 'string') return false;
   const storage = getStorage();
   if (!storage) return false;
@@ -1290,22 +1484,23 @@ function readSlot(colonyId: string, repair: boolean): LoadedSaveState | null {
   const primaryKey = slotPrimaryKey(colonyId);
   const backupKey = slotBackupKey(colonyId);
 
-  const primaryRaw = safeGetItem(storage, primaryKey);
-  const primaryState = parseAndValidateRaw(primaryRaw);
-  if (primaryState) {
-    primaryState.colonyId = colonyId;
-    delete (primaryState as LoadedSaveState).recoveredFromBackup;
-    return primaryState;
+  const primaryRaw = safeGetItem(storage,primaryKey);
+  const backupRaw = safeGetItem(storage,backupKey);
+  const head = bestSnapshot(primaryRaw,backupRaw);
+  if (!head) return null;
+  const recovered: LoadedSaveState = head.state;
+  recovered.colonyId = colonyId;
+  recovered.savedColonyId = colonyId;
+  if (!head.backup) {
+    if (repair && !matchesCommittedToken(colonyId,recovered.saveToken,recovered.previousSaveToken)) return null;
+    delete recovered.recoveredFromBackup;
+    return recovered;
   }
 
-  // Primary missing or corrupted — automatically recover from `_bak`
-  const backupRaw = safeGetItem(storage, backupKey);
-  const backupState = parseAndValidateRaw(backupRaw);
-  if (backupState) {
-    backupState.colonyId = colonyId;
-    const recovered: LoadedSaveState = backupState;
+  if (head.backup) {
     recovered.recoveredFromBackup = true;
-    if (!repair) return recovered;
+    if (!repair || !mayWriteSlots()) return recovered;
+    if (!matchesCommittedToken(colonyId,recovered.saveToken,recovered.previousSaveToken,true)) return null;
 
     const alreadyNotified = recovered.alerts.some((a) => a.title === 'Colony Recovered from Backup');
     if (!alreadyNotified) {
@@ -1321,7 +1516,10 @@ function readSlot(colonyId: string, repair: boolean): LoadedSaveState | null {
     // Attempt to heal the corrupted primary slot with the valid backup raw string
     if (backupRaw) {
       try {
-        storage.setItem(primaryKey, backupRaw);
+        if (storage.getItem(primaryKey) === primaryRaw) {
+          storage.setItem(primaryKey, backupRaw);
+          recordCommit(colonyId,recovered.saveToken);
+        }
       } catch {
         // non-fatal
       }
@@ -1361,6 +1559,7 @@ export function hasSaveGame(): boolean {
 }
 
 export function deleteSaveSlot(colonyId: string, options?: { verifyArchive: boolean }): boolean {
+  if (!mayWriteSlots()) return false;
   if (!colonyId || typeof colonyId !== 'string') return false;
   const storage = getStorage();
   if (!storage) return false;
@@ -1375,7 +1574,9 @@ export function deleteSaveSlot(colonyId: string, options?: { verifyArchive: bool
     readRawIndex(storage).some((m) => m.colonyId === colonyId);
 
   // Auto-archive to Colony Legacy BEFORE removing slot keys so no colony's story is lost
-  const existingState = parseAndValidateRaw(primaryRaw) ?? parseAndValidateRaw(backupRaw);
+  const current = bestSnapshot(primaryRaw,backupRaw);
+  const existingState: LoadedSaveState | undefined = current?.state;
+  if (existingState && !matchesCommittedToken(colonyId,existingState.saveToken,existingState.previousSaveToken,current?.backup)) return false;
   if (existingState) {
     existingState.colonyId = colonyId;
     const survivedDays =
@@ -1401,6 +1602,7 @@ export function deleteSaveSlot(colonyId: string, options?: { verifyArchive: bool
 
   safeRemoveItem(storage, primaryKey);
   safeRemoveItem(storage, backupKey);
+  if (safeGetItem(storage,primaryKey)===null) recordCommit(colonyId);
 
   const remaining = readRawIndex(storage).filter((m) => m.colonyId !== colonyId);
   try {
@@ -1418,6 +1620,7 @@ export function deleteSaveSlot(colonyId: string, options?: { verifyArchive: bool
  * - When omitted, ONLY cleans up the deprecated legacy v2 key and NEVER wipes v3 slots!
  */
 export function clearSaveGame(colonyId?: string): void {
+  if (!mayWriteSlots()) return;
   const storage = getStorage();
   if (!storage) return;
 
@@ -1437,38 +1640,13 @@ export function exportSaveJson(colonyId?: string): string | null {
   const targetId = colonyId || slots[0]?.colonyId;
   if (!targetId) return null;
 
-  const primaryRaw = safeGetItem(storage, slotPrimaryKey(targetId));
-  if (primaryRaw && parseAndValidateRaw(primaryRaw) !== null) {
-    return primaryRaw;
-  }
-
-  const backupRaw = safeGetItem(storage, slotBackupKey(targetId));
-  if (backupRaw && parseAndValidateRaw(backupRaw) !== null) {
-    return backupRaw;
-  }
-
-  return null;
+  return bestSnapshot(safeGetItem(storage,slotPrimaryKey(targetId)),
+    safeGetItem(storage,slotBackupKey(targetId)))?.raw ?? null;
 }
 
 export function importSaveJson(raw: string): SaveResult {
-  if (!raw || typeof raw !== 'string') {
-    return { ok: false, colonyId: '', error: 'Save JSON is empty.' };
-  }
-
-  const state = parseAndValidateRaw(raw);
-  if (!state) {
-    return {
-      ok: false,
-      colonyId: '',
-      error: 'Invalid or corrupted colony save data.',
-    };
-  }
-
-  if (!state.colonyId || !state.colonyId.trim()) {
-    state.colonyId = generateColonyId();
-  }
-
-  return saveGame(state);
+  const result = importColonyFile(raw);
+  return result.duplicate ? conflict(result.colonyId) : result;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,3 +1,5 @@
+import { hasArrived } from '../game/character/journey';
+import { professionOf, limitationOf } from '../game/crew';
 import { residents } from '../game/world/leadership';
 import { recovering, rescueLabel } from '../game/ai/rescue';
 import { restJobLabel, isResting } from '../game/character/rest';
@@ -293,7 +295,9 @@ function formatRelationTag(status: RelationEdge['status']): {
   }
 }
 
-function formatMemoryKind(kind: PawnMemory['kind']): string {
+function formatMemoryKind({kind,eventId}: PawnMemory): string {
+  if (eventId==='life-place-table') return 'A shared table';
+  if (eventId==='life-place-hearth') return 'Bowls by the fire';
   switch (kind) {
     case 'saved_life':
       return 'Life Saved';
@@ -680,6 +684,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     return null;
   }
 
+  const arrived = hasArrived(state,pawn);
+  const mentor = pawn.origin?.mentorId && (state.pawns.find(c=>c.id===pawn.origin?.mentorId) ??
+    state.memorials?.find(m=>m.id===pawn.origin?.mentorId));
   const isColony = pawn.faction === 'colony';
   const isAliveColony = isColony && !pawn.dead;
   const isHardPaused = state.speed === 0 && !canApplyAidNow(state, pawn);
@@ -1018,8 +1025,13 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               <span>&middot;</span>
               <span>{pawn.backstory || 'Frontier Settler'}</span>
               <span>&middot;</span>
-              <span className="rf-nums">Joined Day {lifeStats.joinedDay}</span>
+              <span className="rf-nums">{arrived ? 'Joined Day ' + lifeStats.joinedDay : isColony ? 'On the way' : 'Visitor'}</span>
             </div>
+            {pawn.origin && <div className="mt-1 text-xs text-[#BEC9CD]">
+              Profession · {professionOf(pawn).name}
+              {mentor && <> · Mentor · {mentor.name}</>}
+              {pawn.origin.limitation !== 'none' && <div>Limitation · {limitationOf(pawn).name}</div>}
+            </div>}
 
             {/* Trait, Status & Loadout Pills */}
             <div className="flex items-center gap-1.5 flex-wrap mt-2">
@@ -1160,7 +1172,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         Defining Moment
                       </span>
                       <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] text-[11px] font-semibold">
-                        {formatMemoryKind(definingMemory.kind)}
+                        {formatMemoryKind(definingMemory)}
                       </span>
                     </div>
                     <span className="text-[11px] font-bold text-[#E8AD55] rf-nums">
@@ -1190,7 +1202,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                           <span>
                             {definingSharedPeers.length > 0
                               ? `Shared Event · ${definingSharedPeers.slice(0, 2).join(', ')}`
-                              : `Event ${definingMemory.eventId}`}
+                              : 'Colony memory'}
                           </span>
                         </span>
                       )}
@@ -2772,7 +2784,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         Defining Moment
                       </span>
                       <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] text-[11px] font-semibold">
-                        {formatMemoryKind(definingMemory.kind)}
+                        {formatMemoryKind(definingMemory)}
                       </span>
                     </div>
                     <span className="px-2 py-0.5 rounded-md bg-[#E8AD55]/18 border border-[#E8AD55]/45 text-[#E8AD55] text-xs font-bold rf-nums">
@@ -2801,11 +2813,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                       {definingMemory.eventId && (
                         <span
                           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#26363B] border border-[#E8AD55]/45 text-[#E8AD55] font-semibold rf-nums"
-                          title={`Linked Colony Event ID: ${definingMemory.eventId}`}
                         >
                           <Link2 className="w-3.5 h-3.5" />
                           <span>
-                            Event #{definingMemory.eventId}
+                            Colony memory
                             {definingSharedPeers.length > 0
                               ? ` · Shared with ${definingSharedPeers.slice(0, 2).join(', ')}`
                               : ''}
@@ -2869,7 +2880,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                 {item.daySpan ?? `Day ${mem.day}`}
                               </span>
                               <span className="text-[11px] font-semibold text-[#AEC0C1]">
-                                {formatMemoryKind(mem.kind)}
+                                {formatMemoryKind(mem)}
                               </span>
                               {isDefining && (
                                 <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/45 text-[#E8AD55] text-[10px] font-bold uppercase tracking-wide">
@@ -2911,7 +2922,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                               {mem.eventId && (
                                 <span className="inline-flex items-center gap-1 text-[#E8AD55]/90 rf-nums">
                                   <Link2 className="w-3 h-3" />
-                                  #{mem.eventId}
+                                  Colony memory
                                 </span>
                               )}
                             </div>
@@ -2921,8 +2932,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     );
                   })}
 
-                  {/* Arrival Milestone */}
-                  <div className="relative">
+                  {arrived && <div className="relative">
                     <span className="absolute -left-5 top-1.5 w-3.5 h-3.5 rounded-full bg-[#E8AD55] border-2 border-[#1C282D]" />
                     <div className="rounded-xl bg-[#11191C]/80 border border-[#E8AD55]/30 p-2.5">
                       <div className="flex items-center gap-1.5 mb-1">
@@ -2937,7 +2947,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         Arrived at {state.colonyName} ({pawn.backstory || 'Frontier Settler'}).
                       </p>
                     </div>
-                  </div>
+                  </div>}
                 </div>
               </div>
 

@@ -1,3 +1,8 @@
+import { runContinuityTests } from './continuity.test';
+import { runDiningTests } from './dining.test';
+import { runDefenseTests } from './defense.test';
+import { runSaveSafetyTests } from './saveSafety.test';
+import { runRaidExitTests } from './raidExit.test';
 import { runRiverReunionTests } from './riverReunion.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
@@ -5366,6 +5371,31 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   } },
+  { name: 'Suite 50 (Hostile withdrawal)', fn: () => {
+    const r = runRaidExitTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 51 (Save conflicts)', fn: () => withSeededRandom(5100, () => {
+    const r = runSaveSafetyTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 52 (Emergency orders)', fn: () => withSeededRandom(5200, () => {
+    const r = runDefenseTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 53 (Shared table)', fn: () => withSeededRandom(5300, () => {
+    const r = runDiningTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 54 (Replay and history)', fn: () => withSeededRandom(5400, () => {
+    const r = runContinuityTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
 ];
 
 export async function runAllTests() {

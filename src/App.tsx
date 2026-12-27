@@ -1,3 +1,5 @@
+import { SaveConflict } from './components/SaveConflict';
+import { DefenseCard, DefenseStatus } from './components/DefenseCard';
 import { CampDecisions, hasCampCard } from './components/CampDecisions';
 import { RescueBanner, RescueControls } from './components/RescueBanner';
 import { rescueLabel } from './game/ai/rescue';
@@ -6,7 +8,7 @@ import type { PlanTarget } from './components/planTarget';
 import { availableForAssignment } from './game/character/journey';
 import { PlanCard, PlanSheet, shouldShowPlanCard } from './components/ColonyPlans';
 import { WatchBar } from './components/WatchBar';
-import { focusProject, gatherWood, planAction, policyFor } from './game/ai/projects';
+import { gatherWood, planAction, policyFor } from './game/ai/projects';
 import { Eye, ClipboardList } from 'lucide-react';
 import { MixSettings } from './components/MixSettings';
 import { isResting } from './game/character/rest';
@@ -122,10 +124,10 @@ import {
 import {
   archiveColonyLegacy,
   loadEchoColonies,
-  loadSaveSlot,
+  accessSaves, checkpointOnExit, COLONY_KEY_PREFIX, currentSaveMatches,
   saveNewColony,
   saveEchoColony,
-  saveGame,
+  saveProgress,
 } from './game/storage';
 import {
   ActiveTool,
@@ -252,6 +254,8 @@ function buildWelcomeBackDelta(st: GameState): string {
 
 export function App() {
   const [started, setStarted] = useState(false);
+  const [saveConflict,setSaveConflict] = useState(false);
+  const conflicted = useRef<GameState | null>(null);
   const [, setUiTick] = useState(0);
   const [muted, setMuted] = useState(sound.muted);
   const [musicMuted, setMusicMuted] = useState(sound.musicMuted);
@@ -402,7 +406,7 @@ export function App() {
 
   const menuOpen = Boolean(plansOpen || profileModal || researchTradeTab || worldTab ||
     guideOpen || moreOpen || settingsOpen || storyCardOpen);
-  const anyFullModalOpen = menuOpen || hasBlockingDecision;
+  const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
   const supper = stateRef.current.campLife?.arc;
   const mealDecision = supper?.stage === 'decide' && !supper.hidden && dockTab==='select' &&
@@ -482,16 +486,36 @@ export function App() {
     }
   }, [anyFullModalOpen, hasBlockingDecision, mealDecision, started, forceUiSync]);
 
-  // Save helper with honest error feedback (P0-01)
+  const blockStaleSave = useCallback((snapshot: GameState) => {
+    if (stateRef.current !== snapshot || conflicted.current === snapshot) return;
+    conflicted.current = snapshot;
+    setSaveConflict(true);
+    setMoreOpen(false);
+    setRaidConfirmOpen(false);
+    setStoryCardOpen(false);
+    setWorldTab(null);
+    setResearchTradeTab(null);
+    setProfileModal(null);
+    setGuideOpen(false);
+    setSettingsOpen(false);
+    setWatch(false);
+    closePlans();
+  },[stateRef,closePlans]);
+
+  // All entry points, including manual and background saves, take the same
+  // library lock and re-check the actual primary before rotating a backup.
   const performSave = useCallback(
-    (silent = false) => {
+    async (silent = false, archiveEnding = false) => {
       const st = stateRef.current;
+      if (conflicted.current === st) return {ok:false};
       st.lastCameraX = cameraRef.current.x;
       st.lastCameraY = cameraRef.current.y;
       st.lastCameraZoom = cameraRef.current.zoom;
       st.lastPlayedRealTime = Date.now();
-      const res = saveGame(st);
-      if (!res.ok) {
+      const res = await saveProgress(st,archiveEnding);
+      if (stateRef.current !== st) return {ok:false};
+      if (res.conflict) blockStaleSave(st);
+      else if (!res.ok) {
         showToast(res.error ?? 'Save failed! Free a colony slot.', false);
       } else if (!silent) {
         const kb = res.bytes ? ` (${(res.bytes / 1024).toFixed(0)} KB)` : '';
@@ -499,12 +523,23 @@ export function App() {
       }
       return res;
     },
-    [showToast]
+    [showToast,blockStaleSave,stateRef]
   );
 
   // Visibilitychange & pagehide auto-pause + autosave (P0-01 & P1-03)
   useEffect(() => {
     if (!started) return;
+    const checkRevision = () => {
+      const st=stateRef.current;
+      if (conflicted.current === st) return;
+      accessSaves(()=>currentSaveMatches(st)).then(current=>{
+        if (live && !current) blockStaleSave(st);
+      }).catch(()=>{if (live) showToast('Cannot verify this save. Check browser storage.',false);});
+    };
+    let live=true;
+    const onStored = (event:StorageEvent) => {
+      if (!event.key || event.key === COLONY_KEY_PREFIX+stateRef.current.colonyId) checkRevision();
+    };
     const onVisChange = () => {
       const st = stateRef.current;
       if (document.hidden) {
@@ -517,6 +552,7 @@ export function App() {
         }
         performSave(true);
       } else {
+        checkRevision();
         const awaySec = hiddenAtRef.current ? Math.round((Date.now() - hiddenAtRef.current) / 1000) : 0;
         hiddenAtRef.current = null;
         if (awaySec >= 20) {
@@ -526,15 +562,21 @@ export function App() {
       }
     };
     const onPageHide = () => {
-      performSave(true);
+      const st=stateRef.current;
+      if (conflicted.current !== st && !checkpointOnExit(st)) performSave(true);
     };
+    window.addEventListener('storage',onStored);
+    window.addEventListener('pageshow',checkRevision);
     document.addEventListener('visibilitychange', onVisChange);
     window.addEventListener('pagehide', onPageHide);
     return () => {
+      live=false;
+      window.removeEventListener('storage',onStored);
+      window.removeEventListener('pageshow',checkRevision);
       document.removeEventListener('visibilitychange', onVisChange);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [started, performSave, forceUiSync]);
+  }, [started, performSave, forceUiSync,blockStaleSave,showToast,stateRef]);
 
   // Main Simulation Loop (0Hz React re-render while paused!)
   useEffect(() => {
@@ -594,8 +636,7 @@ export function App() {
         // Archive legacy once on Victory / Game Over
         if ((st.victory || st.gameOver) && archivedEndRef.current !== st.colonyId) {
           archivedEndRef.current = st.colonyId ?? 'ended';
-          archiveColonyLegacy(st, st.victory ? 'escaped' : 'fallen');
-          performSave(true);
+          performSave(true,true);
           setUiTick((t) => t + 1);
         } else if (uiAccum >= 0.18 || postStepSpeed === 0) {
           uiAccum = 0;
@@ -687,12 +728,10 @@ export function App() {
   ]);
 
   // Title Dashboard handlers
-  const handleContinueSlot = useCallback((colonyId: string) => {
+  const handleContinueSlot = useCallback((loaded: GameState) => {
     sound.unlock();
-    const loaded = loadSaveSlot(colonyId);
-    if (!loaded) {
-      return 'Could not read this save. Open All colonies to check the slot or import a backup.';
-    }
+    conflicted.current = null;
+    setSaveConflict(false);
     loaded.hudPrefs = {
       reducedMotion: settings.reducedMotion,
       noShake: settings.noShake,
@@ -726,7 +765,7 @@ export function App() {
   }, [settings, showToast, forceUiSync]);
 
   const handleStartNewColony = useCallback(
-    (config: ColonyConfig) => {
+    async (config: ColonyConfig) => {
       sound.unlock();
       // NEVER call clearSaveGame() here — Colony A stays preserved in its own slot (P0-01)!
       const echos = loadEchoColonies();
@@ -748,7 +787,7 @@ export function App() {
         noHaptics: settings.noHaptics,
         lowPerf: settings.lowPerf,
       };
-      const saved = saveNewColony(fresh);
+      const saved = await accessSaves(()=>saveNewColony(fresh));
       if (!saved.ok) return saved.error ?? 'Could not save. Check All colonies or free up browser storage.';
       stateRef.current = fresh;
       cameraRef.current = {
@@ -844,12 +883,27 @@ export function App() {
     sound.play('click');
   }, []);
 
+  const migrating = useRef(false);
   const handleMigrateEcho = useCallback(
-    (newState: GameState) => {
+    async (newState: GameState) => {
       const old = stateRef.current;
-      const latestEcho = newState.echoColonies?.[newState.echoColonies.length - 1];
-      if (latestEcho) saveEchoColony(latestEcho);
-      archiveColonyLegacy(old, 'active');
+      if (migrating.current) return;
+      migrating.current = true;
+      try {
+        const migrated = await accessSaves(()=>{
+          if (!currentSaveMatches(old)) {blockStaleSave(old); return false;}
+          const saved=saveNewColony(newState);
+          if (!saved.ok) {showToast(saved.error || 'Could not save the new colony.',false); return false;}
+          const latestEcho = newState.echoColonies?.[newState.echoColonies.length - 1];
+          if (latestEcho) saveEchoColony(latestEcho);
+          archiveColonyLegacy(old,'active');
+          return true;
+        });
+        if (!migrated) return;
+      } catch {
+        showToast('Could not migrate. Check browser storage.',false);
+        return;
+      } finally { migrating.current = false; }
       stateRef.current = newState;
       cameraRef.current = {
         x: (newState.width * TILE_SIZE) / 2,
@@ -863,10 +917,9 @@ export function App() {
       setStoryCardOpen(false);
       setActiveTool({ category: 'select' });
       setDockTab('select');
-      performSave(true);
       forceUiSync();
     },
-    [performSave, forceUiSync]
+    [blockStaleSave,showToast,forceUiSync,stateRef]
   );
 
   // Derived HUD snapshot (only evaluated when started)
@@ -919,6 +972,7 @@ export function App() {
     .sort((a, b) => a.hp / a.bleeding - b.hp / b.bleeding)[0];
   const anyDrafted = colonists.some((p) => p.drafted && !p.awayOnExpeditionId);
   const isTacticalMode = hostiles.length > 0 || anyDrafted;
+  const canMobilize = colonists.some(p => !p.downed && isAtCamp(p));
 
   const displayedColonists = colonists.filter((p) => {
     if (rosterFilter === 'injured') return p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.85;
@@ -964,6 +1018,7 @@ export function App() {
       : null;
   const canShowStoryPrototypeCard =
     !hasUrgentColonyCrisis(state) &&
+    riverPhase !== 'answered' && // Keep the other signal queued until the invitation is answered.
     !state.pendingEvent &&
     !state.pendingRaidNegotiation &&
     !activePostRaidProposal &&
@@ -1073,7 +1128,6 @@ export function App() {
             ? Sun
             : Moon;
 
-  const project = focusProject(state);
   const openPlans = (target?: PlanTarget) => {
     setPlanTarget(target);
     prePlanCamera.current ??= { ...cameraRef.current };
@@ -1091,9 +1145,8 @@ export function App() {
   };
   const inspectorActions = {
     onFollow: enterWatch, onPlans: openPlans,
-    onTakeOver: () => {
-      if (!project) return;
-      showToast(planAction(state,project.id,project.version,'takeover'));
+    onTakeOver: (id:string,version:number) => {
+      showToast(planAction(state,id,version,'takeover'));
       persistPlan();
     },
   };
@@ -1187,6 +1240,9 @@ export function App() {
           Tap to restore sound
         </button>
       )}
+      {saveConflict && <SaveConflict id={state.colonyId!} name={state.colonyName} snapshot={state}
+        onOpen={handleContinueSlot}
+        onExit={()=>{conflicted.current=null; setSaveConflict(false);setStarted(false);}}/>}
       {/* FULL-BLEED GAME WORLD CANVAS */}
       <GameCanvas
         inputBlocked={anyFullModalOpen}
@@ -1268,15 +1324,9 @@ export function App() {
       {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
         onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans} />}
       {!watch && !plansOpen && <>
-      {!inlineTools && (
-        <div className={`absolute z-[26] ${isLandscape
-          ? 'bottom-[calc(72px+var(--sab))]' : 'top-[40%] [&>div]:flex-col'}`} style={{left:'max(8px,var(--sal))'}}>
-          {planTools}
-        </div>
-      )}
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div
-        className={`rf-play-hud pointer-events-none absolute top-0 inset-x-0 ${compactMap ? "rf-compact-map" : ""} ${
+        className={`rf-play-hud ${freeHUD && !inlineTools && !isLandscape ? 'rf-hud-rails' : ''} pointer-events-none absolute top-0 inset-x-0 ${compactMap ? "rf-compact-map" : ""} ${
           resourcePopover ? 'z-30' : 'z-20'
         } flex flex-col px-2 safe-top safe-x ${
           shortLandscape ? 'gap-1 pt-1' : 'gap-1.5 pt-2'
@@ -1339,7 +1389,7 @@ export function App() {
              (!firstLightChipMode || storyChipCollapsed) && (
               <button
                 type="button"
-                onClick={() => setGuideOpen(true)}
+                onClick={() => state.autonomy ? openPlans() : setGuideOpen(true)}
                 className="hidden md:flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-lg bg-[#26363B] border border-[#E8AD55]/35 hover:border-[#E8AD55] text-xs text-[#F1EDE2] transition"
                 title={`Primary Objective: ${milestone.tip}`}
               >
@@ -1860,21 +1910,21 @@ export function App() {
           })}
         </div>
 
-        {inlineTools && <div className="flex items-center justify-between gap-1">
-          {planTools}
-          <div className="pointer-events-auto flex gap-1">{mapTools}</div>
-        </div>}
-
+        {/* A wrapping crew status, pause reason or safe area moves alerts
+            and field controls together, even after rotation. */}
+        <div className={isLandscape ? 'rf-side-alerts flex items-start gap-2 empty:hidden' : 'contents'}>
+          {isLandscape && planTools}
         {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets; routine alerts suppressed during critical triage) */}
         {(() => {
           const displayedAlerts =
-            shortLandscape && hostiles.length > 0
+            (shortLandscape || (state.defense?.order === 'ask' && viewport.h < 690 && !criticalTriage && !critical)) &&
+            canMobilize && hostiles.length > 0
               ? visibleAlerts.filter((al) => !al.title.startsWith('Hostiles Active'))
               : visibleAlerts;
           if (!((!criticalTriage && readyExpedition) || displayedAlerts.length > 0)) return null;
           return (
           <div
-            className={`pointer-events-auto flex flex-wrap items-center gap-1.5 ${
+            className={`flex min-w-0 items-center gap-1.5 [&>button]:pointer-events-auto [&>button]:min-w-[44px] ${isLandscape ? 'flex-nowrap' : 'flex-wrap'} ${!freeHUD && !isLandscape ? 'rf-side-alerts' : ''} ${
               isInspectorOpenInLandscape ? 'max-w-[calc(100%-344px)]' : 'max-w-xl'
             }`}
           >
@@ -1891,8 +1941,8 @@ export function App() {
                 title={`Resolve expedition dilemma at ${readyExpedition.nodeName}`}
               >
                 <Globe className="w-4 h-4 shrink-0" />
-                <span className="truncate max-w-[260px]">
-                  Expedition Ready: {readyExpedition.nodeName} — Choose
+                <span className="min-w-0 truncate">
+                  Expedition Ready: {readyExpedition.nodeName}
                 </span>
               </button>
             )}
@@ -1931,6 +1981,13 @@ export function App() {
           </div>
           );
         })()}
+        </div>
+        {!isLandscape && freeHUD && (
+          <div className="rf-field-tools flex items-start justify-between gap-1 pt-1">
+            {planTools}
+            <div className="pointer-events-auto flex gap-1.5">{mapTools}</div>
+          </div>
+        )}
       </div>
 
       {/* WELCOME BACK / SAVE / MISSING RESOURCE TOASTS (positioned clear of portrait bar) */}
@@ -2009,8 +2066,8 @@ export function App() {
         )}
       </div>
 
-      {!inlineTools && <div className={`absolute z-20 flex flex-col gap-1.5 ${!isWide && selectedPawn
-        ? 'top-[32%]' : 'top-1/2 -translate-y-1/2'}`} style={{right:'max(10px,var(--sar))'}}>{mapTools}</div>}
+      {(isLandscape || !freeHUD) && <div className={`rf-side-map absolute z-20 flex flex-col gap-1.5 ${!isWide && selectedPawn
+        ? 'top-[32%]' : 'top-1/2 -translate-y-1/2'}`}>{mapTools}</div>}
 
       {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape — clean z-40 drawer in mobile landscape) */}
       {isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
@@ -2042,7 +2099,8 @@ export function App() {
       >
         {showCamp && (
           <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
-            <CampDecisions state={state} change={persistPlan} message={showToast} onMap={()=>setWorldTab('map')}/>
+            <CampDecisions state={state} change={persistPlan} message={showToast} onMap={()=>setWorldTab('map')}
+              onStory={pawnId=>setProfileModal({pawnId,tab:'story'})}/>
           </div>
         )}
         {showPlan && (
@@ -3345,8 +3403,11 @@ export function App() {
           </div>
         )}
 
+        {isTacticalMode && !anyFullModalOpen && !criticalTriage && !critical && (
+          <DefenseCard state={state} refresh={forceUiSync} narrow={isInspectorOpenInLandscape} />
+        )}
         {/* TACTICAL RAID MODE BAR */}
-        {isTacticalMode && (
+        {isTacticalMode && canMobilize && (
           <div
             data-testid="tactical-raid-bar"
             className={`pointer-events-auto flex items-center gap-1.5 rim-panel rounded-xl px-2 py-1.5 border border-[#E56358]/80 shadow-xl overflow-x-auto ${
@@ -3357,6 +3418,7 @@ export function App() {
               <ShieldAlert className="w-4 h-4" />
               {hostiles.length > 0 ? `Combat (${hostiles.length})` : 'Drafted'}
             </span>
+            <DefenseStatus state={state} refresh={forceUiSync} />
             <button
               type="button"
               onClick={() => {
@@ -3878,7 +3940,8 @@ export function App() {
               type="button"
               onClick={() => {
                 setMoreOpen(false);
-                setGuideOpen(true);
+                if (state.autonomy) openPlans();
+                else setGuideOpen(true);
               }}
               className="w-full min-h-[44px] rounded-xl bg-[#11191C]/80 border border-[#E8AD55]/45 hover:border-[#E8AD55] p-2.5 text-left flex items-center justify-between gap-2 transition"
             >
@@ -3992,8 +4055,8 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (!performSave(true).ok) return;
+                onClick={async () => {
+                  if (!(await performSave(true)).ok) return;
                   setMoreOpen(false);
                   setStarted(false);
                 }}

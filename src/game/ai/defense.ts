@@ -1,0 +1,257 @@
+import { isAtCamp } from '../character/journey';
+import { WEAPONS } from '../constants';
+import { addAlert, computeCoverBonus, hasLineOfSight, useFieldMedkit } from '../engine';
+import { isTileWalkable } from '../pathfinding';
+import type { GameState, Pawn } from '../types';
+import { activeMedic, byUrgency, dispatch, isMedical, recovering } from './rescue';
+
+export type Defense = {
+  version: 1;
+  started: number;
+  until: number;
+  next: number;
+  order: 'ask' | 'player' | 'delegate' | 'manual';
+  controlled: string[];
+  excluded: string[];
+  spent: number;
+  limit: number;
+  nextKit: number;
+  reconsider: Record<string, number>;
+  reserve?: string;
+  result?: string;
+};
+
+const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
+  !p.dead && !p.downed && !p.fleeing && isAtCamp(p);
+const resident = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
+const active = (d: Defense) => d.order === 'player' || d.order === 'delegate';
+const eligible = (s: GameState, p: Pawn) => resident(p) && !p.downed &&
+  !p.drafted && !p.carrying && !isMedical(p) && p.job.type !== 'move' &&
+  p.id !== s.rescueWatch?.reserveId && p.mentalBreakUntil <= s.gameTime &&
+  !s.defense?.excluded.includes(p.id);
+
+function startDefense(s: GameState, order: 'manual' | 'delegate' | 'ask'): Defense {
+  return s.defense = {
+    version:1, started:s.gameTime, until:s.gameTime + 18, next:0, order,
+    controlled:[], reconsider:{}, excluded:s.pawns.filter(p => p.drafted).map(p => p.id), spent:0,
+    limit: Math.min(2, Math.max(0, Math.floor(s.resources.medicine) - 1)), nextKit:s.gameTime + .65,
+  };
+}
+
+export function takePlayerControl(s: GameState, p: Pawn) {
+  const mode = s.autonomy?.policy.mode;
+  // A player can undraft an already mobilized crew before this incident gets
+  // an automatic order. Remember that instruction for the rest of the attack.
+  if (!s.defense && p.drafted && mode && mode !== 'manual' && s.pawns.some(threat)) {
+    startDefense(s, s.pawns.some(other => eligible(s, other)) ? mode : 'manual');
+  }
+  const d = s.defense;
+  if (!d) return;
+  if (!d.excluded.includes(p.id)) d.excluded.push(p.id);
+  d.controlled = d.controlled.filter(id => id !== p.id);
+  if (d.reserve === p.id) d.reserve = undefined;
+  if (!d.controlled.length && !s.pawns.some(other => eligible(s, other))) d.order = 'manual';
+}
+
+function standDown(s: GameState, d: Defense) {
+  for (const p of s.pawns) {
+    if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
+    p.drafted = false;
+    p.draftTargetX = p.draftTargetY = undefined;
+    p.path = [];
+    if (resident(p) && !p.downed) {
+      // The normal scheduler revalidates the interrupted blueprint, designation,
+      // meal, etc. Replaying an obsolete target could pay twice or destroy work.
+      p.job = {type:'idle', label:'Returning to work'};
+      p.lastAiEval = 0;
+    }
+  }
+  d.controlled.length = 0;
+  d.reserve = undefined;
+}
+
+export function answerDefense(s: GameState, approve: boolean) {
+  const d = s.defense;
+  if (!d || !s.pawns.some(threat)) return;
+  if (!approve) {
+    standDown(s, d);
+    d.order = 'manual';
+    return;
+  }
+  if (d.order !== 'ask' || s.gameTime >= d.until) return;
+  d.order = 'player';
+  stepDefense(s);
+}
+
+// Only emergency orders consume the approved budget. Existing manually
+// requested treatments and ordinary medical jobs retain their own rules.
+export function allowTreatmentSupply(s: GameState, p: Pawn) {
+  const d = s.defense;
+  if (!d || !active(d) || !d.controlled.includes(p.id)) return true;
+  if (s.resources.medicine < 2 || d.spent >= d.limit) return false;
+  d.spent++;
+  return true;
+}
+
+type Point = Pawn['path'][number];
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// A short walk to cover is useful only if the approach is safe and the
+// defender can still fire. Use the exact cover and sight rules from combat.
+function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, protect: boolean) {
+  const weapon = WEAPONS[p.weapon];
+  const tileId = (pos: Point) => Math.floor(pos.y) * s.width + Math.floor(pos.x);
+  const risk = (pos: Point) => {
+    let exposed = 0, shot = false, near = Infinity, cover = 0;
+    for (const h of enemies) {
+      const range = distance(pos, h);
+      near = Math.min(near, range);
+      const w = WEAPONS[h.weapon];
+      const enemyRange = w.melee ? 2.5 : w.range + (h.raiderRole === 'sniper' ? 1.5 : 0);
+      if (!hasLineOfSight(s, pos.x, pos.y, h.x, h.y)) continue;
+      if (range <= weapon.range) shot = true;
+      const shield = w.melee ? 0 : computeCoverBonus(s, pos, h.x, h.y);
+      if (range <= enemyRange) exposed += 1 - shield;
+      cover += shield;
+    }
+    return {exposed, shot, near, cover};
+  };
+  const origin = risk(p);
+  const score = (r: typeof origin, length: number) =>
+    (r.shot && !weapon.melee ? 5 : 0) + r.cover * 2 -
+    r.exposed * (protect ? 6 : 2.5) - length * .56 +
+    (protect ? Math.min(10, r.near) * .25 : 0);
+  let best = score(origin, 0);
+  let path: Point[] = [];
+  const visited = new Set<number>([tileId(p)]);
+  const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
+  for (let i = 0; i < queue.length; i++) {
+    const {at, steps} = queue[i];
+    if (steps.length >= 4) continue;
+    for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const x = Math.floor(at.x) + dx, y = Math.floor(at.y) + dy;
+      const t = s.tiles[y]?.[x], key = y * s.width + x;
+      if (!t || visited.has(key) || t.fire || t.terrain === 'water' || !isTileWalkable(t)) continue;
+      visited.add(key);
+      const next = {x:x+.5, y:y+.5};
+      const r = risk(next);
+      if (r.exposed > origin.exposed + .01 || r.near < 2 && r.near < origin.near) continue;
+      const trail = [...steps, next];
+      queue.push({at:next, steps:trail});
+      const value = score(r, trail.length);
+      if (claimed.has(key) || value <= best) continue;
+      best = value;
+      path = trail;
+    }
+  }
+  const target = path.at(-1);
+  claimed.add(tileId(target ?? p));
+  if (!target) return;
+  p.path = path;
+  p.draftTargetX = target.x;
+  p.draftTargetY = target.y;
+  p.job = {type:'move', targetX:Math.floor(target.x), targetY:Math.floor(target.y), label:'Taking cover!'};
+}
+
+function aid(s: GameState, d: Defense, team: Pawn[]) {
+  if (d.nextKit <= s.gameTime) d.result = undefined;
+  const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4))
+    .sort(byUrgency);
+  for (const patient of patients) {
+    const assigned = activeMedic(s, patient);
+    if (assigned) {
+      d.result = assigned.name + ' → ' + patient.name;
+      continue;
+    }
+    if (patient.downed || patient.bleeding >= 1.5) {
+      const medics = team.filter(p => p.id !== patient.id && p.drafted && p.roles.doctor && p.priorities?.doctor !== 0);
+      medics.sort((a,b) => Number(b.id === d.reserve) - Number(a.id === d.reserve) ||
+        b.skills.medical - a.skills.medical);
+      for (const medic of medics) {
+        if (!dispatch(s, patient, false, medic, true)) continue;
+        d.reserve = medic.id;
+        d.result = medic.name + ' → ' + patient.name;
+        return;
+      }
+    }
+    if (recovering(s, patient) || d.nextKit > s.gameTime ||
+        (!patient.downed && patient.hp > patient.maxHp * .64 && patient.bleeding < 1)) continue;
+    if (s.resources.medicine < 2 || d.spent >= d.limit) {
+      d.result = s.resources.medicine < 2 ? 'No spare medicine' : 'Medicine limit reached';
+      return;
+    }
+    if (!useFieldMedkit(s, patient.id)) continue;
+    d.spent++;
+    d.nextKit = s.gameTime + 2;
+    d.result = patient.name + ' · field kit';
+    return;
+  }
+}
+
+export function stepDefense(s: GameState) {
+  if (s.pendingEvent || s.pendingRaidNegotiation || s.gameOver || s.victory) return;
+  let d = s.defense;
+  if (d && (d.version !== 1 || !Array.isArray(d.controlled) || !Array.isArray(d.excluded) ||
+      !d.reconsider || !Number.isSafeInteger(d.limit) || d.limit < 0 || d.limit > 2 ||
+      !Number.isSafeInteger(d.spent) || d.spent < 0 || d.spent > d.limit)) {
+    delete s.defense;
+    return;
+  }
+  if (!s.pawns.some(threat)) {
+    if (d) {
+      standDown(s, d);
+      if (d.spent) addAlert(s, 'Emergency orders ended', d.spent + ' medicine used. Routine work can resume.', 'info');
+      delete s.defense;
+    }
+    return;
+  }
+  const policy = s.autonomy?.policy.mode ?? 'manual';
+  if (!d) {
+    if (policy === 'manual' || !s.pawns.some(p => eligible(s,p))) return;
+    d = startDefense(s, policy);
+  }
+  if (d.order === 'delegate' && policy !== 'delegate' || d.order === 'player' && policy === 'manual') {
+    standDown(s,d);
+    d.order = 'manual';
+  }
+  if (d.order === 'ask') {
+    if (policy === 'delegate') d.order = 'delegate';
+    else if (s.gameTime >= d.until || policy === 'manual') d.order = 'manual';
+  }
+  if (!active(d) || d.next > s.gameTime) return;
+  d.next = s.gameTime + .32;
+  const defenders: Pawn[] = [];
+  const fresh: Pawn[] = [];
+  for (const p of s.pawns) {
+    if (eligible(s,p)) {
+      if (!d.controlled.includes(p.id)) d.controlled.push(p.id);
+      p.drafted = true;
+      p.job = {type:'idle', label:'Guarding camp'};
+      p.path = [];
+      fresh.push(p);
+    }
+    if (d.controlled.includes(p.id) && resident(p) && !p.downed) defenders.push(p);
+  }
+  const candidates = defenders.filter(p => p.roles.doctor && p.priorities?.doctor !== 0 &&
+    p.hp > p.maxHp * .32 && p.bleeding < 1.5 && !p.carrying);
+  if (!candidates.some(p => p.id === d.reserve)) {
+    const rank = (p: Pawn) => p.skills.medical - WEAPONS[p.weapon].range * .5;
+    d.reserve = defenders.length > 1 ? candidates.sort((a,b) => rank(b) - rank(a))[0]?.id : undefined;
+  }
+  const enemies = s.pawns.filter(threat);
+  const claimed = new Set<number>();
+  // Allow the current shot or short move to complete before changing cover.
+  // Reassess immediately if a new fire or wall closes the approach.
+  for (const p of defenders) {
+    if (!p.drafted) continue;
+    const blocked = p.path.some(pt => {
+      const t = s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)];
+      return !t || t.fire || !isTileWalkable(t);
+    });
+    if (blocked) p.path = [];
+    if (!blocked && (p.path.length || !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
+    d.reconsider[p.id] = s.gameTime + 2.6;
+    position(s, p, enemies, claimed, p.id === d.reserve || p.hp < p.maxHp * .6 || WEAPONS[p.weapon].melee);
+  }
+  aid(s,d,defenders);
+}

@@ -1,3 +1,4 @@
+import { simulationRandom, simulationId } from '../simulation';
 import {
   GameState,
   MentalBreakType,
@@ -23,7 +24,9 @@ const MILESTONES = new Set<PawnMemory['kind']>([
 ]);
 
 function uid(prefix: string): string {
-  return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
+  const scoped = simulationId(prefix);
+  if (scoped) return scoped;
+  return `${prefix}_${simulationRandom().toString(36).slice(2, 8)}`;
 }
 
 function defaultLifeStats(joinedDay = 1): PawnLifeStats {
@@ -216,7 +219,7 @@ export function performSocialInteraction(
   b.joy = Math.min(100, (b.joy ?? 70) + 6);
 
   // Secret trait reveal over campfire gossip!
-  if (a.secretTrait && !a.secretTrait.revealed && Math.random() < 0.14) {
+  if (a.secretTrait && !a.secretTrait.revealed && simulationRandom() < 0.14) {
     a.secretTrait.revealed = true;
     setSpeechBubble(a, '🤫', state.gameTime, 5, 'Secret!');
     setSpeechBubble(b, '😲', state.gameTime, 5);
@@ -246,7 +249,7 @@ export function performSocialInteraction(
     (a.mood < 35 ? 0.18 : 0) -
     (a.trait === 'Kind' || b.trait === 'Kind' ? 0.25 : 0);
 
-  if (Math.random() < Math.max(0, negativeChance)) {
+  if (simulationRandom() < Math.max(0, negativeChance)) {
     // Insult or non-lethal Social Fight!
     adjustRelation(state, a.id, b.id, -10);
     setSpeechBubble(a, '💢', state.gameTime, 4.5, 'Insult!');
@@ -270,7 +273,7 @@ export function performSocialInteraction(
     });
 
     // If deep rivals, spark a non-lethal brawl!
-    if (edgeAB.opinion <= -35 && !a.drafted && !b.drafted && Math.random() < 0.4) {
+    if (edgeAB.opinion <= -35 && !a.drafted && !b.drafted && simulationRandom() < 0.4) {
       a.hp = Math.max(25, a.hp - 12);
       b.hp = Math.max(25, b.hp - 12);
       sound.play('hit');
@@ -410,7 +413,7 @@ export function performSocialInteraction(
   // Normal friendly chat
   adjustRelation(state, a.id, b.id, boost, true);
   const chatIcons = ['💬', '😄', '☕', '🤝'];
-  const ic = chatIcons[Math.floor(Math.random() * chatIcons.length)];
+  const ic = chatIcons[Math.floor(simulationRandom() * chatIcons.length)];
   setSpeechBubble(a, ic, state.gameTime, 4.0);
   setSpeechBubble(b, '😄', state.gameTime, 4.0);
   addThoughtFn(a, 'good_chat', `Nice chat with ${b.name}`, 4, 90, state.gameTime);
@@ -434,12 +437,12 @@ export function triggerRichMentalBreak(
   let kind: MentalBreakType = 'daze';
   if (pawn.trait === 'Gourmand' && state.resources.meal > 0) {
     kind = 'food_binge';
-  } else if (pawn.trait === 'Abrasive' && Math.random() < 0.65) {
+  } else if (pawn.trait === 'Abrasive' && simulationRandom() < 0.65) {
     kind = 'insulting_spree';
-  } else if (pawn.mood < 12 && (pawn.trait === 'Bloodlust' || Math.random() < 0.28)) {
+  } else if (pawn.mood < 12 && (pawn.trait === 'Bloodlust' || simulationRandom() < 0.28)) {
     kind = 'berserk';
   } else {
-    const roll = Math.random();
+    const roll = simulationRandom();
     if (roll < 0.32) kind = 'daze';
     else if (roll < 0.56) kind = 'food_binge';
     else if (roll < 0.78) kind = 'hide_in_room';
@@ -681,7 +684,7 @@ export function maybeAdvanceOwedLifeArc(
   if (arc.stage === 'bonded') {
     const daysElapsed = state.day - arc.triggeredDay;
     if (daysElapsed < 1) return false;
-    if (daysElapsed === 1 && Math.random() > 0.65) return false;
+    if (daysElapsed === 1 && simulationRandom() > 0.65) return false;
 
     arc.stage = 'quest_offered';
     arc.expiresDay = state.day + 4;

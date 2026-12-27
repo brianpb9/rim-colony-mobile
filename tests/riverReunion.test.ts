@@ -72,6 +72,7 @@ export function runRiverReunionTests() {
     check(watch(waiting).phase === 'answered' && watch(waiting).witnessId === alternate.id, 'Unexpected reply witness');
     const before = waiting.resources.meal;
     const trail = copy(waiting);
+    trail.colonyId += '-trail';
     const unavailable = copy(waiting);
     unavailable.resources.meal = 1;
     check(!settleRiverLight(unavailable,'welcomed') && unavailable.resources.meal === 1, 'Spent unavailable provisions');
@@ -153,6 +154,7 @@ export function runRiverReunionTests() {
     check(met.resources.meal === before - 2 && mutual(met,seeker(met),medic(met),25), 'Repaid greeting on reload');
     for (const rounds of [true,false]) {
       const branch = copy(met);
+      branch.colonyId += rounds ? '-rounds' : '-space';
       check(answerReunion(branch,rounds) && !answerReunion(branch,!rounds), 'Follow-up not one-shot');
       const done = reload(branch);
       tick(done);

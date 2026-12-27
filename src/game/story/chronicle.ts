@@ -241,7 +241,8 @@ export function extractRealStoryMoments(state: GameState): StoryMoment[] {
       if (mem.otherId && !actorIds.includes(mem.otherId)) actorIds.push(mem.otherId);
       if (mem.otherName && !actorNames.includes(mem.otherName)) actorNames.push(mem.otherName);
 
-      const kindTitle = MEMORY_TITLES[mem.kind] ?? 'Colony Memory';
+      const kindTitle = mem.eventId==='life-place-table' ? 'A shared table' :
+        mem.eventId==='life-place-hearth' ? 'Bowls by the fire' : MEMORY_TITLES[mem.kind] ?? 'Colony Memory';
       const title =
         mem.otherName && (mem.kind === 'saved_life' || mem.kind === 'reciprocity' || mem.kind === 'owed_life' || mem.kind === 'wedding')
           ? `${kindTitle}: ${pawn.name} & ${mem.otherName}`

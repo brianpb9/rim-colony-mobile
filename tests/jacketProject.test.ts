@@ -4,7 +4,7 @@ import { ROOM_PREFABS } from '../src/game/constants';
 import { stepSimulation, triggerStorytellerEvent } from '../src/game/engine';
 import { createInitialGameState } from '../src/game/mapGen';
 import { adjustRelation, getRelation } from '../src/game/social/social';
-import { deleteSaveSlot, loadSaveSlot, saveGame } from '../src/game/storage';
+import { deleteSaveSlot, loadSaveSlot, saveNewColony } from '../src/game/storage';
 import { resolveBedJacketChoice, stepEarlyPrototypes } from '../src/game/story/earlyPrototypes';
 import type { GameState } from '../src/game/types';
 import { launchExpedition, stepExpeditions } from '../src/game/world/livingWorld';
@@ -16,7 +16,7 @@ export function runJacketProjectTests() {
     assertions++;
   }
   function reload(s: GameState) {
-    check(saveGame(s).ok, 'Save jacket scenario');
+    check(saveNewColony(s).ok, 'Save jacket scenario');
     const reloaded = loadSaveSlot(s.colonyId!)!;
     deleteSaveSlot(s.colonyId!);
     reloaded.speed = 1;

@@ -33,17 +33,18 @@ async function run() {
     if (slots.length !== 1) throw Error('Expected exactly one colony');
     const s = JSON.parse(localStorage['rimfront_colony_v3_' + slots[0].colonyId]);
     const dorm = s.autonomy.projects.find(p => p.goal === 'dorm');
-    const desk = s.autonomy.projects.find(p => p.goal === 'desk');
+    const table = s.autonomy.projects.find(p => p.goal === 'table');
     return {day:s.day, hour:s.hour, speed:s.speed, pause:s.pauseReason, colony:s.colonyName,
       biome:s.biome, scenario:s.scenario, difficulty:s.difficulty, firstLight:!!s.firstLight?.enabled,
       crew:s.pawns.filter(p=>p.faction==='colony').map(p=>p.name), wood:s.resources.wood,
-      status:dorm?.status, progress:dorm?.completed, trust:dorm?.trust, id:dorm?.id, desk:desk?.status,
+      status:dorm?.status, progress:dorm?.completed, trust:dorm?.trust, id:dorm?.id, table:table?.status,
       mode:s.autonomy.policy.mode, objective:slots[0].nextChallenge};
   });
   try {
     await fresh(315);
     await shot('01-home');
     await tap('Play now');
+    await page.getByTestId('portrait-card-lina').waitFor();
     assert.equal((await save()).colony, 'First Roof');
     await button('Approve & Build').waitFor();
     await shot('06-proposal');
@@ -61,7 +62,7 @@ async function run() {
     assert.equal(await button('Approve & Build').count(), 0);
     const completed = await save();
     assert.equal(completed.trust, 4);
-    assert.equal(completed.desk, 'proposed');
+    assert.equal(completed.table, 'proposed');
     await shot('07-result');
     console.log('A PASS', completed);
     // A regular arrival. Seed 315 also generates an escape pod with a sixth survivor.
@@ -81,6 +82,7 @@ async function run() {
     await tap('Next');
     await shot('05-pace');
     await tap('Start colony');
+    await page.locator('[data-testid^=portrait-card-]').first().waitFor();
     const ridge = await save();
     assert.deepEqual([ridge.colony, ridge.crew.length, ridge.biome, ridge.difficulty, ridge.wood],
       ['QC Ridge',5,'tundra','chill',205]);
@@ -100,6 +102,11 @@ async function run() {
       null, {timeout:40000});
     await tap('Pause simulation');
     await tap('Save colony');
+    await page.waitForFunction(()=>{
+      const slot=JSON.parse(localStorage.rimfront_slots_index_v3)[0];
+      const saved=JSON.parse(localStorage['rimfront_colony_v3_'+slot.colonyId]);
+      return saved.speed===0 && saved.pauseReason==='manual';
+    });
     const before = await save();
     assert.ok(before.progress >= 6 && before.progress < 18);
     await tap('More');
@@ -124,6 +131,10 @@ async function run() {
     await tap('Done');
     await tap('Watch');
     await button('Play simulation').waitFor();
+    await page.waitForFunction(()=>{
+      const slot=JSON.parse(localStorage.rimfront_slots_index_v3)[0];
+      return JSON.parse(localStorage['rimfront_colony_v3_'+slot.colonyId]).autonomy.policy.mode==='manual';
+    });
     assert.equal((await save()).mode,'manual');
     console.log('C PASS', before);
     await fresh(70, 320, 568);
@@ -140,6 +151,7 @@ async function run() {
     assert.equal(await button(/First Light/).count(),0);
     await tap('Done');
     await button('Start colony').evaluate(b => { b.click(); b.click(); });
+    await page.locator('[data-testid^=portrait-card-]').first().waitFor();
     const solo = await save();
     assert.equal(solo.crew.length,1);
     assert.equal(solo.wood,0);
@@ -147,6 +159,7 @@ async function run() {
     console.log('D PASS',solo);
     await fresh(751, 375,667);
     for (const action of ['Customize colony','Next','Next','Start colony']) await tap(action);
+    await page.locator('[data-testid^=portrait-card-]').first().waitFor();
     assert.equal((await save()).crew.length,3);
     assert.deepEqual(errors, []);
     console.log('PASS: four taps to start with defaults, no page errors');

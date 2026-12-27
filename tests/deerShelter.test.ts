@@ -1,7 +1,7 @@
 import { markGridDirty } from '../src/game/colonyIndex';
 import { addAlert, applyToolAtTile, stepSimulation, quickMarkNearbyResource } from '../src/game/engine';
 import { createDeer, createInitialGameState } from '../src/game/mapGen';
-import { deleteSaveSlot, loadSaveSlot, saveGame } from '../src/game/storage';
+import { deleteSaveSlot, loadSaveSlot, saveNewColony } from '../src/game/storage';
 import { stepDeerShelter } from '../src/game/story/deerShelter';
 import type { GameState } from '../src/game/types';
 
@@ -31,7 +31,7 @@ function setup() {
 }
 
 function roundTrip(s: GameState) {
-  const saved = saveGame(s);
+  const saved = saveNewColony(s);
   if (!saved.ok) throw Error('Could not save deer encounter');
   const loaded = loadSaveSlot(saved.colonyId)!;
   deleteSaveSlot(saved.colonyId);

@@ -8,13 +8,25 @@ import { isResting } from '../character/rest';
 import { isAtCamp, availableForAssignment } from '../character/journey';
 import { getRolePriority, isScheduleSleepHour } from './utility';
 import { newAutonomy, projectLabel, type Goal, type Point, type Policy, type Project } from './planTypes';
-import { accessibleDesk, accessibleDorm, findSites, housingShape, safeTrees, validSite, withinArea } from './projectSites';
+import { accessibleDesk, accessibleDorm, findSites, housingShape, safeTrees, validSite, withinArea, tableFacts } from './projectSites';
+import { shareAPlace, wallReserved } from '../story/campLife';
 import type { GameState, Pawn } from '../types';
 
 const cabin = ROOM_PREFABS.find(p => p.id === 'cabin_4x4')!;
 const dorm = ROOM_PREFABS.find(p => p.id === 'dorm_3bed')!;
-const desk = [{ dx: 0, dy: 0, structure: 'research_bench' as const }];
-const cells = (p: Project) => p.goal === 'dorm' ? housingShape(p.housing).cells : p.goal === 'desk' ? desk : [];
+const structure = (goal: Exclude<Goal, 'wood' | 'dorm' | 'farm'>) => goal === 'desk' ? 'research_bench' as const : goal;
+const cells = (p: Project) => p.goal === 'dorm' ? housingShape(p.housing).cells :
+  p.goal === 'wood' || p.goal === 'farm' ? [] : [{dx:0,dy:0,structure:structure(p.goal)}];
+const farmTiles = ({x,y}:Point) => [{x,y},{x:x+1,y},{x,y:y+1},{x:x+1,y:y+1}];
+const projectReasons = {
+  table: 'Could we eat together by the fire?',
+  campfire: 'Can we light a fire for cooking and warmth?',
+  solar_panel: 'Can we power the camp during daylight?',
+  battery: 'Can we save solar power for the night?',
+  heater: 'Could we warm a sheltered room?',
+  sandbag: 'Can we set up cover near camp?',
+  farm: 'Can we plant four more patches of rice?',
+};
 const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y;
 const get = (s: GameState, p: Point) => s.tiles[p.y]?.[p.x];
 const data = (s: GameState) => (s.autonomy ??= newAutonomy('manual'));
@@ -30,6 +42,8 @@ function home(s: GameState) {
 export function focusProject(s: GameState) {
   const list = s.autonomy?.projects ?? [];
   if (getAmbientTemperature(s) <= 5) {
+    const fire = list.find(p => p.goal==='campfire' && ['building','proposed'].includes(p.status));
+    if (fire) return fire;
     const shelter = list.find(p => p.goal === 'dorm' &&
       ['building','gathering','proposed','blocked'].includes(p.status));
     if (shelter) return shelter;
@@ -58,14 +72,29 @@ function missingBeds(s: GameState) {
 function need(s: GameState, goal: Goal) {
   const i = getColonyIndex(s);
   if (goal === 'dorm') return missingBeds(s) > 0;
-  if (goal === 'desk')
-    return (
-      !i.structureCounts.research_bench && !i.blueprints.some((t) => t.blueprint?.structure === 'research_bench')
-    );
-  return true;
+  if (goal === 'wood') return true;
+  if (goal === 'farm') return i.growTiles.length < Math.max(16,home(s).length*3);
+  const type = structure(goal);
+  const count = (i.structureCounts[type] ?? 0) + i.blueprints.filter(t=>t.blueprint?.structure===type).length;
+  return goal === 'sandbag' ? count + (i.structureCounts.turret ?? 0) < 2 : !count;
 }
 
 const warmth = 'Wait for warmth or light a fire.';
+const coldTrees='The timber is outside the fire’s warmth. We’ll check again when it warms up.';
+
+// Cold snaps turn a long trip into a loop of walking out and rushing back.
+// Keep a full step inside warmth for the working side of a tree.
+function warmTree(s:GameState, t:Point) {
+  return getColonyIndex(s).heatTiles.some(h=>Math.hypot(h.x-t.x,h.y-t.y)+1<=h.radius);
+}
+function woodRoutes(s:GameState,radius:number) {
+  const trees=safeTrees(s,radius);
+  return getAmbientTemperature(s)>3 ? trees : trees.filter(t=>warmTree(s,t));
+}
+function coldDelivery(s:GameState,p:Project) {
+  if (p.status==='gathering' && s.resources.wood<p.target && getAmbientTemperature(s)<=3 &&
+    p.trees.some(t=>get(s,t)?.natural==='tree' && !warmTree(s,t))) return coldTrees;
+}
 
 function exposedResident(s: GameState) {
   if (getAmbientTemperature(s) > 3) return;
@@ -107,6 +136,7 @@ export function planFacts(s: GameState, p: Project) {
   return { stock, incoming, cost, remaining: stock + incoming - cost, reserve, beds, stillNeeded, coldPawn, fire,
     shiftNote: p.goal === 'dorm' && !p.paid ? sleepCapacity(s, idx.shelteredBeds) : undefined,
     canBuildFire: !fire && canAfford(s, STRUCTURES.campfire.cost),
+    dining:p.goal==='table' && p.site ? tableFacts(s,p.site) : undefined,
     users: s.pawns.filter(c => p.usedBy.includes(c.id)) };
 }
 
@@ -122,6 +152,14 @@ function danger(s: GameState): string | undefined {
   if (residents.some((p) => p.food < 15)) return 'Feed the crew first.';
   if (exposedResident(s)) return warmth;
   if (getAmbientTemperature(s) >= 40) return 'Wait for the heat to ease.';
+}
+
+function projectDanger(s:GameState,p:Project,crisis:string|undefined) {
+  // A missing hearth can otherwise leave every order waiting for the warmth
+  // it was meant to provide. Only use stock on hand and a nearby, safe plot.
+  if (crisis===warmth && p.goal==='campfire' && (p.paid || s.resources.wood>=p.target) &&
+      p.site && withinArea(s,p.site,3)) return;
+  return crisis;
 }
 
 function candidates(s: GameState, task: 'builder' | 'grower' | 'researcher') {
@@ -142,8 +180,23 @@ function candidates(s: GameState, task: 'builder' | 'grower' | 'researcher') {
 function projectCost(p: Project) {
   const cost = p.goal === 'dorm'
     ? p.housing === 'bed' ? STRUCTURES.bed.cost : prefabCost(p.housing === 'cabin' ? cabin : dorm)
-    : p.goal === 'desk' ? STRUCTURES.research_bench.cost : {};
-  return { wood: cost.wood ?? 0, steel: cost.steel ?? 0 };
+    : p.goal==='wood'||p.goal==='farm' ? {} : STRUCTURES[structure(p.goal)].cost;
+  return { wood: cost.wood ?? 0, steel: cost.steel ?? 0, stone: cost.stone ?? 0 };
+}
+
+function priorityBlock(s:GameState, goal:Goal) {
+  if (goal==='wood'||goal==='dorm'||goal==='campfire') return;
+  const idx=getColonyIndex(s);
+  const repair=idx.damagedStructures.find(t=>t.structure && !wallReserved(s,t) && t.designation!=='deconstruct' &&
+    t.structure.hp < t.structure.maxHp*.5 && ['wood_wall','stone_wall','door','campfire','bed'].includes(t.structure.type));
+  if (repair) return 'Repair the damaged '+STRUCTURES[repair.structure!.type].name.toLowerCase()+' at '+repair.x+', '+repair.y+' first. Check Build priority.';
+  if (goal==='table' && s.campLife?.arc?.stage==='promise' && s.campLife.arc.choice==='give')
+    return 'Review the kitchen promise first in Plans.';
+  if (goal==='farm') return s.season==='winter' ? 'Wait for spring to sow rice.' : undefined;
+  const tech=STRUCTURES[structure(goal)].requiresTech;
+  if (tech && !s.research.unlocked[tech]) return 'Research Electricity first.';
+  if ((goal==='heater'||goal==='battery') && !idx.structureCounts.solar_panel) return 'Build a solar panel first.';
+  if (goal==='heater' && s.civicIdea?.goal==='heater' && s.civicIdea.stage==='supported') return 'Review the heater with the council first.';
 }
 
 function quote(s: GameState, p: Project) {
@@ -156,15 +209,15 @@ function quote(s: GameState, p: Project) {
   p.total = cells(p).length;
   p.cost = projectCost(p);
   if (goal !== 'wood') {
-    p.target = p.cost.wood + reserve;
+    p.target = p.cost.wood ? p.cost.wood + reserve : 0;
     p.sites = findSites(s, p.housing ?? goal, radius);
     if (!p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
     else if (!p.sites.some((pt) => same(pt, p.site!))) p.sites.unshift(p.site);
   }
   const count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
-  p.trees = count ? safeTrees(s, radius).slice(0, count) : [];
+  p.trees = count ? woodRoutes(s, radius).slice(0, count) : [];
   p.woodLeft = Math.floor(s.resources.wood) + p.trees.length * TREE_WOOD - p.cost.wood;
-  const builder = candidates(s, 'builder')[0],
+  const builder = candidates(s, goal==='farm' ? 'grower':'builder')[0],
     cutter = candidates(s, 'grower')[0];
   p.crew = [
     ...new Set([...(count && cutter ? [cutter.id] : []), ...(goal !== 'wood' && builder ? [builder.id] : [])]),
@@ -175,6 +228,8 @@ function quote(s: GameState, p: Project) {
       ? `Let's bring our timber supply up to ${p.target} wood.`
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
+        : goal==='table' && !getColonyIndex(s).structureCounts.campfire ? 'Could we have a place to eat together?' :
+          goal !== 'dorm' ? projectReasons[goal]
         : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
         : p.housing === 'cabin' ? 'We need one sheltered bed. Can we build a cabin?'
         : (getColonyIndex(s).totalBeds === 0
@@ -184,17 +239,21 @@ function quote(s: GameState, p: Project) {
             ? 'One tree gets us a dorm by the fire.'
             : 'Can we build a dorm?');
   p.blocked =
-    danger(s) ||
+    projectDanger(s,p,danger(s)) || priorityBlock(s,goal) ||
     (goal !== 'wood' && !p.site
-      ? 'No clear site. Free a plot or widen the work area.'
+      ? goal==='table' ? 'Clear a space near camp with room on two sides to sit.' :
+        goal==='heater' ? 'Clear one tile inside a sheltered room.' : 'No clear site. Free a plot or widen the work area.'
       : goal !== 'wood' && !builder
-        ? 'Enable Build for an available settler.'
+        ? goal==='farm' ? 'Enable Grow for an available settler.' : 'Enable Build for an available settler.'
+        : s.resources.stone < (p.cost.stone??0)
+          ? 'Mine '+Math.ceil(p.cost.stone!-s.resources.stone)+' more stone for cover.'
         : s.resources.steel < p.cost.steel
           ? `Need ${Math.ceil(p.cost.steel - s.resources.steel)} more steel. Mine or trade first.`
           : count && !cutter
             ? 'Enable Grow for an available woodcutter.'
             : count > p.trees.length
-              ? 'Not enough safe trees. Widen the area or trade for wood.'
+              ? getAmbientTemperature(s)<=3 && safeTrees(s,radius).length>=count ? coldTrees :
+                'Not enough safe trees. Widen the area or trade for wood.'
               : data(s).projects.some((other) => other !== p && other.status === 'gathering')
                 ? 'Timber is reserved. Waiting for the current delivery.'
                 : undefined);
@@ -211,7 +270,9 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget) {
       : undefined;
   const lead =
     suggested ??
-    candidates(s, goal === 'desk' ? 'researcher' : goal === 'wood' ? 'grower' : 'builder')[0] ??
+    (goal === 'table' ? team.filter(c=>availableForAssignment(s,c) && !c.drafted)
+      .sort((a,b)=>Number(b.roles.cook)-Number(a.roles.cook)||b.skills.cooking-a.skills.cooking)[0] : undefined) ??
+    candidates(s, goal === 'desk' ? 'researcher' : goal === 'wood'||goal==='farm' ? 'grower' : 'builder')[0] ??
     team[0];
   if (!lead) return;
   const p: Project = {
@@ -290,6 +351,7 @@ function begin(s: GameState, p: Project, authority: 'player' | 'delegate') {
   if (
     (original.site && (!p.site || !same(original.site, p.site))) ||
     original.target !== p.target ||
+    (original.cost.stone??0)!==(p.cost.stone??0) ||
     original.cost.steel !== p.cost.steel ||
     original.cost.wood !== p.cost.wood ||
     p.trees.some((t) => !original.trees.some((old) => same(t, old)))
@@ -314,6 +376,16 @@ function begin(s: GameState, p: Project, authority: 'player' | 'delegate') {
     p.announced = true;
   }
   p.status = 'gathering';
+  if (p.trees.length) {
+    // A second visible quote loses its spending permission immediately, even
+    // between ticks or if a player opens it from a second panel.
+    for (const other of data(s).projects) if (other!==p && other.status==='proposed') {
+      other.status='blocked';
+      other.blocked='Timber is reserved. Waiting for the current delivery.';
+      other.retryAt=s.gameTime+3;
+      other.version++;
+    }
+  }
   for (const t of p.trees) {
     if (get(s, t).designation === 'none' && applyToolBatch(s, [t], { category: 'orders', action: 'chop' }).placed)
       p.marked.push(t);
@@ -327,12 +399,12 @@ function advance(s: GameState, p: Project) {
   const pol = policyFor(s);
   // A save may have been authorized under another balance revision.
   const price = projectCost(p);
-  if (price.wood !== p.cost.wood || price.steel !== p.cost.steel)
+  if (price.wood !== p.cost.wood || price.steel !== p.cost.steel || (price.stone??0)!==(p.cost.stone??0))
     return invalidate(s, p, 'Cost changed. Review the new price.');
   if (
     !p.permissionId ||
     !p.decision ||
-    p.target < p.cost.wood + (p.goal === 'wood' ? 0 : pol.reserve) ||
+    p.target < p.cost.wood + (p.cost.wood ? pol.reserve : 0) ||
     (p.decision === 'delegate' && mode(pol, p.goal) !== 'delegate')
   )
     return invalidate(s, p, 'Permission changed. Review the plan.');
@@ -346,14 +418,14 @@ function advance(s: GameState, p: Project) {
   );
   p.suspended = undefined;
   p.blocked = undefined;
-  if (count > (p.treeLimit ?? 0) || count > remaining.length || s.resources.steel < p.cost.steel)
+  if (count > (p.treeLimit ?? 0) || count > remaining.length || s.resources.steel < p.cost.steel || s.resources.stone < (p.cost.stone??0))
     return invalidate(s, p, 'Stock changed. Review the new cost.');
-  const crew = candidates(s, count ? 'grower' : 'builder');
+  const crew = candidates(s, count || p.goal==='farm' ? 'grower' : 'builder');
   if (p.goal !== 'wood' && (!p.site || !validSite(s, p.housing ?? p.goal, p.site, pol.radius)))
     return invalidate(s, p, 'Site changed. Review the new location.');
   if (count) {
     if (!crew.length) return invalidate(s, p, 'Waiting for a woodcutter.');
-    const safe = safeTrees(s, pol.radius);
+    const safe = woodRoutes(s, pol.radius);
     const selected = remaining.slice(0, count);
     if (selected.some((pt) => !safe.some((t) => same(t, pt))))
       return invalidate(s, p, 'Route changed. Review the new trees.');
@@ -380,6 +452,15 @@ function advance(s: GameState, p: Project) {
   }
   if (!crew.length || !p.site) return invalidate(s, p, 'Waiting for a builder.');
   p.ownerId = crew[0].id;
+  if (p.goal==='farm') {
+    // The site survey validates all four growable, unclaimed cells before zoning.
+    const result=applyToolBatch(s,farmTiles(p.site),{category:'zones',zone:'grow'});
+    if (result.placed!==4) return invalidate(s,p,'Check all four planting spots.');
+    p.status='operational';
+    p.completed=p.total=4;
+    note(s,p,'Four growing spots marked');
+    return 'Rice plot marked.';
+  }
   // The engine validates the whole footprint, charges once and creates one undo batch.
   const result = applyToolBatch(
     s,
@@ -387,7 +468,7 @@ function advance(s: GameState, p: Project) {
     p.goal === 'dorm'
       ? p.housing === 'bed' ? { category: 'build', structure: 'bed' }
         : { category: 'prefab', prefab: p.housing === 'cabin' ? 'cabin_4x4' : 'dorm_3bed' }
-      : { category: 'build', structure: 'research_bench' }
+      : { category: 'build', structure: structure(p.goal) }
   );
   if (!result.placed) return invalidate(s, p, 'Could not place the plan. Review the site.');
   for (const cell of cells(p)) {
@@ -398,7 +479,7 @@ function advance(s: GameState, p: Project) {
   for (const other of data(s).projects) if (other !== p) other.retryAt = other.deferred ? other.retryAt : 0;
   p.status = 'building';
   p.woodLeft = Math.floor(s.resources.wood);
-  note(s, p, `Paid ${p.cost.wood} wood${p.cost.steel ? ' and ' + p.cost.steel + ' steel' : ''}`);
+  note(s,p,'Paid '+Object.entries(p.cost).filter(([,n])=>n).map(([kind,n])=>n+' '+kind).join(', '));
   return 'Construction started.';
 }
 
@@ -579,8 +660,8 @@ function inspect(s: GameState, p: Project) {
   }
   if (p.status === 'building') {
     const ready =
-      p.goal === 'desk'
-        ? accessibleDesk(s, p.site)
+      p.goal !== 'dorm'
+        ? p.goal!=='farm' && p.goal!=='wood' && accessibleDesk(s, p.site, structure(p.goal))
         : accessibleDorm(s, p.site, p.housing) &&
           parts.every(({ tile, expected }) => expected !== 'bed' || isTileEnclosed(s, tile.x, tile.y));
     if (!ready) {
@@ -654,9 +735,19 @@ export function stepProjects(s: GameState) {
   const crisis = danger(s);
   for (const p of a.projects) {
     if (p.status === 'cancelled') continue;
+    if (p.goal==='farm' && p.site && (p.status==='operational'||p.status==='used')) {
+      const plot=farmTiles(p.site).map(pt=>get(s,pt));
+      if (plot.some(t=>t?.zone!=='grow')) stop(s,p,'Plot changed. Remaining crops kept.');
+      else if (p.status!=='used' && plot.some(t=>t.natural==='crop_rice')) {
+        p.status='used';
+        note(s,p,'Rice planted');
+      }
+      continue;
+    }
     // A fourth resident does not have to wait until all three original residents
     // sleep. Keep the result briefly visible before offering a separate quote.
-    const needExtension = p.goal === 'dorm' && p.status === 'operational' && missingBeds(s) > 0 &&
+    const needExtension = p.status === 'operational' && (p.goal==='dorm' ? missingBeds(s)>0 :
+      p.goal==='sandbag' && need(s,'sandbag')) &&
       !s.alerts.some(a => a.projectId === p.id && s.gameTime - a.createdAt < 12);
     if (p.status === 'used' || needExtension) {
       if (p.paid && need(s, p.goal)) {
@@ -682,21 +773,22 @@ export function stepProjects(s: GameState) {
         note(s, p, successor.name + ' took over the work.');
       }
     }
-    if (p.status === 'operational' && !crisis) p.blocked = undefined;
-    if (crisis) {
+    const hold = projectDanger(s,p,crisis) || coldDelivery(s,p) || (!p.paid || p.status==='building' ? priorityBlock(s,p.goal) : undefined);
+    if (p.status === 'operational' && !hold) p.blocked = undefined;
+    if (hold) {
       if (p.status === 'gathering' && !p.suspended) {
         p.suspended = p.marked.slice();
         release(s, p);
       }
-      if (p.blocked !== crisis) {
-        p.blocked = crisis;
-        note(s, p, crisis);
+      if (p.blocked !== hold) {
+        p.blocked = hold;
+        note(s, p, hold);
       }
       continue;
     }
     if (p.paid) inspect(s, p);
     else if (p.status === 'gathering') advance(s, p);
-    else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth) {
+    else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth || (p.blocked===coldTrees && getAmbientTemperature(s)>3)) {
       p.deferred = false;
       refresh(s, p);
     }
@@ -709,13 +801,31 @@ export function stepProjects(s: GameState) {
   // inventory after the first has converted its claim into paid blueprints.
   if (a.projects.some((p) => p.status === 'gathering')) return;
   if (!active('dorm') && mode(pol, 'dorm') !== 'manual' && need(s, 'dorm')) create(s, 'dorm');
-  if (crisis) return; // A cold crew may ask for shelter, never start a new order.
-  const old = active('wood');
-  if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used')) create(s, 'wood');
+  if (crisis) {
+    if (crisis===warmth && need(s,'campfire') && mode(pol,'campfire')!=='manual') {
+      const fire=active('campfire') ?? create(s,'campfire');
+      if (fire?.status==='proposed' && !fire.blocked && delegated('campfire')) begin(s,fire,'delegate');
+    }
+    return;
+  }
+
   const dormBuilding = active('dorm')?.status === 'building';
   const shelterFirst = getAmbientTemperature(s) <= 5 && (missingBeds(s) > 0 || dormBuilding);
+  const sheltered=getColonyIndex(s).shelteredBeds>=s.pawns.filter(alive).length;
+  const propose=(goal:Goal)=>{
+    if (active(goal) || mode(pol,goal)==='manual' || !need(s,goal)) return false;
+    return !!create(s,goal);
+  };
+  const promise=s.campLife?.arc;
+  const kitchenPromise=promise?.choice==='give' && ['deliver','recover','promise','work'].includes(promise.stage);
+  if (!dormBuilding && !shelterFirst && sheltered && !kitchenPromise) {
+    if (!need(s,'campfire') || mode(pol,'campfire')==='manual' || active('campfire')?.deferred ||
+        active('campfire')?.status==='cancelled') propose('table');
+    else propose('campfire');
+  }
+  const queued=a.projects.some(p=>p.goal!=='wood'&&['building','proposed'].includes(p.status));
   if (
-    !dormBuilding && !shelterFirst &&
+    !queued && !dormBuilding && !shelterFirst &&
     !active('desk') &&
     mode(pol, 'desk') !== 'manual' &&
     need(s, 'desk') &&
@@ -723,7 +833,46 @@ export function stepProjects(s: GameState) {
       s.pendingSuggestion?.actionKind === 'build_desk')
   )
     create(s, 'desk');
+  if (!queued && sheltered && !shelterFirst && !a.projects.some(p=>p.status==='proposed')) {
+    const idx=getColonyIndex(s);
+    const foodShort=idx.growTiles.length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
+    const power=!!s.research.unlocked.electricity;
+    const heating=getAmbientTemperature(s)<=5 && !s.civicIdea && !!idx.structureCounts.solar_panel;
+    const order:Goal[]=[];
+    if (foodShort) order.push('farm');
+    if (power) {
+      order.push('solar_panel');
+      if (heating) order.push('heater');
+      order.push('battery','sandbag');
+    }
+    order.some(propose);
+  }
+  const old = active('wood');
+  if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used') &&
+    !a.projects.some(p=>p.status==='proposed'&&delegated(p.goal))) create(s, 'wood');
   const next = a.projects.find(p => p.status === 'proposed' && delegated(p.goal) && !p.blocked &&
     (!shelterFirst || p.goal !== 'desk'));
   if (next) begin(s, next, 'delegate');
+}
+
+// Called after real food consumption, before the eat job is cleared.
+export function recordMeal(s: GameState, pawn: Pawn, nearTable: boolean) {
+  const x=pawn.job.targetX,y=pawn.job.targetY;
+  const tile=x!=null && y!=null ? s.tiles[y]?.[x] : undefined;
+  const table=nearTable && tile?.structure?.type==='table' ? tile : undefined;
+  if (table) {
+    const history=table.structure?.history;
+    if (history && !history.firstUserId) {
+      history.firstUserId=pawn.id;
+      history.firstUserName=pawn.name;
+    }
+    const p=s.autonomy?.projects.find(p=>p.goal==='table' && p.paid && p.site && same(p.site,table));
+    if (p?.status==='building') inspect(s,p);
+    if (p && (p.status==='operational'||p.status==='used') && !p.usedBy.includes(pawn.id)) {
+      p.status='used';
+      p.usedBy.push(pawn.id);
+      note(s,p,pawn.name+' ate at the shared table.');
+    }
+  }
+  shareAPlace(s,pawn,table);
 }

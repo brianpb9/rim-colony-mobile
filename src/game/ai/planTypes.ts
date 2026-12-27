@@ -1,4 +1,9 @@
-export type Goal = 'dorm' | 'desk' | 'wood';
+export const projectNames = {
+  dorm: 'Crew dorm', table: 'Shared table', desk: 'Research desk', wood: 'Wood supply',
+  campfire: 'Campfire', farm: 'Rice plot', solar_panel: 'Solar panel', battery: 'Battery',
+  heater: 'Heater', sandbag: 'Sandbags',
+};
+export type Goal = keyof typeof projectNames;
 export type Mode = 'manual' | 'ask' | 'delegate';
 export type Point = { x: number; y: number };
 export type Policy = {
@@ -24,7 +29,7 @@ export type Project = {
   site?: Point;
   trees: Point[];
   marked: Point[];
-  cost: { wood: number; steel: number };
+  cost: { wood: number; steel: number; stone?: number };
   woodLeft: number;
   deliveredWood?: number;
   approvedReserve?: number;
@@ -46,7 +51,7 @@ export type Project = {
 };
 export function projectLabel(p: Project, compact = false) {
   if (p.goal === 'wood') return 'Timber';
-  if (p.goal === 'desk') return 'Research desk';
+  if (p.goal !== 'dorm') return projectNames[p.goal];
   if (p.housing === 'bed') return 'Extra bed';
   if (p.housing === 'cabin') return 'Cabin';
   return compact ? 'Dorm' : 'Crew dorm';
@@ -91,7 +96,7 @@ export function restoreAutonomy(value: Autonomy | undefined): Autonomy | undefin
   for (const p of value.projects) {
     if (
       !p ||
-      !['dorm', 'desk', 'wood'].includes(p.goal) ||
+      !Object.hasOwn(projectNames,p.goal) ||
       (p.housing !== undefined && (p.goal !== 'dorm' || !['bed','cabin'].includes(p.housing))) ||
       goals.has(p.goal) ||
       !p.cost ||

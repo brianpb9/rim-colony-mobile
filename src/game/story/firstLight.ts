@@ -1,3 +1,4 @@
+import { simulationRandom, simulationId } from '../simulation';
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY, HAIR_COLORS, SHIRT_COLORS, SKIN_TONES, TRAIT_POOL } from '../constants';
@@ -60,6 +61,8 @@ const ROLE_TO_SKILL: Record<RoleType, SkillKey> = {
 
 let flCounter = 1;
 function uid(prefix: string): string {
+  const scoped = simulationId(prefix);
+  if (scoped) return scoped;
   flCounter += 1;
   return `${prefix}_${Date.now().toString(36)}_${flCounter}`;
 }
@@ -591,7 +594,7 @@ function createWayfarerPawn(
   y: number,
   name: string
 ): Pawn {
-  const traitName = WAYFARER_TRAITS[Math.floor(Math.random() * WAYFARER_TRAITS.length)] ?? 'Kind';
+  const traitName = WAYFARER_TRAITS[Math.floor(simulationRandom() * WAYFARER_TRAITS.length)] ?? 'Kind';
   const traitObj = TRAIT_POOL.find((t) => t.name === traitName) ?? TRAIT_POOL[0];
   const maxHp = traitObj.name === 'Tough' ? 130 : 100;
 
@@ -607,10 +610,10 @@ function createWayfarerPawn(
     downed: false,
     dead: false,
     backstory: 'Signal Wayfarer',
-    age: 26 + Math.floor(Math.random() * 11),
-    skinColor: SKIN_TONES[Math.floor(Math.random() * SKIN_TONES.length)],
+    age: 26 + Math.floor(simulationRandom() * 11),
+    skinColor: SKIN_TONES[Math.floor(simulationRandom() * SKIN_TONES.length)],
     shirtColor: '#0e7490',
-    hairColor: HAIR_COLORS[Math.floor(Math.random() * HAIR_COLORS.length)],
+    hairColor: HAIR_COLORS[Math.floor(simulationRandom() * HAIR_COLORS.length)],
     hatColor: '#b45309',
     bodyParts: createHealthyParts(maxHp),
     lifeStats: createLifeStats(state.day),
@@ -693,7 +696,7 @@ function createWayfarerPawn(
     job: { type: 'move', label: 'Approaching camp lamp' },
     carrying: null,
     facing: 0,
-    bobPhase: Math.random() * Math.PI * 2,
+    bobPhase: simulationRandom() * Math.PI * 2,
   };
 }
 
@@ -792,7 +795,7 @@ function enterStrangerChoiceStage(state: GameState, fl: FirstLightState): void {
 
   const existingNames = new Set(state.pawns.map((p) => p.name));
   const strangerName =
-    WAYFARER_NAMES.find((n) => !existingNames.has(n)) ?? `Wayfarer-${Math.floor(10 + Math.random() * 89)}`;
+    WAYFARER_NAMES.find((n) => !existingNames.has(n)) ?? `Wayfarer-${Math.floor(10 + simulationRandom() * 89)}`;
   const friendName =
     MISSING_FRIEND_NAMES.find((n) => n !== strangerName && !existingNames.has(n)) ?? 'Talin';
 

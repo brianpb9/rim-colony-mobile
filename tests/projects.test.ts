@@ -8,7 +8,7 @@ import {
 import { createInitialGameState } from '../src/game/mapGen';
 import { getColonyIndex, markGridDirty } from '../src/game/colonyIndex';
 import { focusProject, gatherWood, planAction, policyFor, requestPlan, setPolicy } from '../src/game/ai/projects';
-import { deleteSaveSlot, exportSaveJson, importSaveJson, loadSaveSlot, saveGame } from '../src/game/storage';
+import { deleteSaveSlot, exportSaveJson, importSaveJson, loadSaveSlot, saveNewColony } from '../src/game/storage';
 import type { Goal } from '../src/game/ai/planTypes';
 import type { GameState } from '../src/game/types';
 import { availableForAssignment } from '../src/game/character/journey';
@@ -33,7 +33,7 @@ export function runProjectTests() {
     );
   }
   function reload(s: GameState) {
-    check(saveGame(s).ok, 'Save project');
+    check(saveNewColony(s).ok, 'Save project');
     const json = exportSaveJson(s.colonyId)!;
     deleteSaveSlot(s.colonyId!);
     check(importSaveJson(json).ok, 'Import in empty slot');

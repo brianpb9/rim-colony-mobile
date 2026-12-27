@@ -1,9 +1,11 @@
+import { simulationRandom, runWithClock } from './simulation';
+import { stepDefense, takePlayerControl, allowTreatmentSupply } from './ai/defense';
 import { appliance, reviewCouncil, recordIdea } from './ai/council';
 import { reconcileLeadership } from './world/leadership';
 import { stepCampLife, awaitingSupper, mealHeld, cookedMeal, ateMeal } from './story/campLife';
 import { findCompanion, rememberPartner, normalizeBonds } from './social/bonds';
 import { learnFromWork } from './social/learning';
-import { stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
+import { recordMeal, stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
 import {
   activeMedic, assessRescue, bloodSeconds, byUrgency, checkApproach, coordinateAid, dispatch,
   estimateAid, evacuationPath, isMedical, onStandby, recovering, treatmentRate, urgentPatient,
@@ -71,6 +73,7 @@ import {
   findNearestWalkable,
   findPath,
   findReachableEdgeSpawn,
+  withdrawalRoute,
   getTileMoveCost,
   isTileWalkable,
 } from './pathfinding';
@@ -154,7 +157,7 @@ export function addAlert(
   severity: GameAlert['severity'],
   focusX?: number,
   focusY?: number,
-  project?: { projectId: string; actorId: string }
+  project?: { projectId?: string; actorId: string }
 ) {
   const id = uid('alert');
   state.alerts.unshift({
@@ -525,7 +528,7 @@ export function resolveArrivalEvent(
     const spot =
       existingIdx >= 0
         ? { x: state.pawns[existingIdx].x, y: state.pawns[existingIdx].y }
-        : findNearestWalkable(state, center.x + (Math.random() - 0.5) * 4, center.y + (Math.random() - 0.5) * 4, 'colony');
+        : findNearestWalkable(state, center.x + (simulationRandom() - 0.5) * 4, center.y + (simulationRandom() - 0.5) * 4, 'colony');
     const joined: Pawn = {
       ...cand,
       faction: 'colony',
@@ -1039,14 +1042,16 @@ export function computeActiveAlerts(state: GameState): LiveActiveAlert[] {
     (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p)
   );
   if (hostiles.length > 0) {
+    const leaving = hostiles.every(h => h.fleeing);
     live.push({
       id: 'live_raid',
-      severity: 'danger',
-      title: `Hostiles Active (${hostiles.length})`,
-      detail: 'Draft colonists and take cover behind sandbags or walls.',
+      severity: leaving ? 'info' : 'danger',
+      title: (leaving ? 'Withdrawing' : 'Hostiles Active') + ' (' + hostiles.length + ')',
+      detail: leaving ? 'The attackers are heading for the edge of the map.' :
+        'Draft colonists and take cover behind sandbags or walls.',
       focusX: hostiles[0].x,
       focusY: hostiles[0].y,
-      actionKind: 'draft',
+      actionKind: leaving ? undefined : 'draft',
     });
   }
   const downedCols = state.pawns.filter((p) => isCampColonist(p) && p.downed);
@@ -1684,6 +1689,7 @@ export function quickMarkNearbyResource(
 export function toggleDraft(state: GameState, pawnId: string) {
   const pawn = state.pawns.find((p) => p.id === pawnId && isCampColonist(p) && !p.downed);
   if (!pawn) return;
+  takePlayerControl(state, pawn);
   pawn.drafted = !pawn.drafted;
   pawn.path = [];
   pawn.draftTargetX = undefined;
@@ -1697,6 +1703,7 @@ export function setAllDrafted(state: GameState, drafted: boolean, preserveRescue
   for (const p of state.pawns) {
     if (preserveRescue && (isMedical(p) || p.id === state.rescueWatch?.reserveId)) continue;
     if (isCampColonist(p) && !p.downed) {
+      takePlayerControl(state, p);
       p.drafted = drafted;
       p.path = [];
       p.draftTargetX = undefined;
@@ -1721,6 +1728,7 @@ export function commandDraftedMove(state: GameState, pawnIds: string[], tx: numb
     const dx = idx - half;
     const dy = 0;
     const dest = findNearestWalkable(state, tx + dx, ty + dy, 'colony');
+    takePlayerControl(state, p);
     p.draftTargetX = dest.x;
     p.draftTargetY = dest.y;
     p.draftAttackId = undefined;
@@ -1735,6 +1743,7 @@ export function commandDraftedAttack(state: GameState, pawnIds: string[], target
   if (!target) return;
   for (const p of state.pawns) {
     if (pawnIds.includes(p.id) && isCampColonist(p) && p.drafted && !p.downed) {
+      takePlayerControl(state, p);
       p.draftAttackId = targetId;
       p.job = { type: 'attack', targetId, label: `Attacking ${target.name}` };
     }
@@ -1849,6 +1858,7 @@ export function commandDraftedAutoCover(state: GameState, protect?: Pawn): numbe
       if ((!path.length && (Math.floor(p.x) !== best.x || Math.floor(p.y) !== best.y)) ||
           path.some(pt => state.tiles[Math.floor(pt.y)][Math.floor(pt.x)].fire)) continue;
       claimed.add(`${best.x},${best.y}`);
+      takePlayerControl(state, p);
       p.draftTargetX = best.x + 0.5;
       p.draftTargetY = best.y + 0.5;
       p.path = path;
@@ -1876,7 +1886,7 @@ function getColonyCenter(state: GameState): { x: number; y: number } {
   return { x: state.width / 2, y: state.height / 2 };
 }
 
-function computeCoverBonus(state: GameState, defender: Pawn, attackerX: number, attackerY: number): number {
+export function computeCoverBonus(state: GameState, defender: Pick<Pawn, 'x' | 'y'>, attackerX: number, attackerY: number): number {
   const dx = attackerX - defender.x;
   const dy = attackerY - defender.y;
   const len = Math.hypot(dx, dy) || 1;
@@ -1978,7 +1988,7 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     const skillBonus = (attacker.skills.melee - 5) * 0.025;
     const hitChance = Math.min(0.95, Math.max(0.35, (w.accuracy + skillBonus) * impair.accuracyMult));
     sound.play('hit');
-    if (Math.random() <= hitChance) {
+    if (simulationRandom() <= hitChance) {
       applyDamageToPawn(
         state,
         target,
@@ -2004,16 +2014,16 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     Math.max(0.18, (w.accuracy + skillBonus - cover * 0.55 - dist * 0.015) * impair.accuracyMult)
   );
 
-  const willHit = Math.random() <= hitChance;
-  const isCrit = willHit && attacker.skills.shooting >= 8 && Math.random() < 0.18;
+  const willHit = simulationRandom() <= hitChance;
+  const isCrit = willHit && attacker.skills.shooting >= 8 && simulationRandom() < 0.18;
   const finalDmg = willHit ? (isCrit ? Math.round(w.damage * 1.6) : w.damage) : 0;
   if (isCrit) {
     addFloatingText(state, attacker.x, attacker.y - 0.65, 'CRIT!', '#facc15');
     maybeLevelSkill(state, attacker, 'shooting', 0.35);
   }
   const jitter = willHit ? 0.12 : 0.95;
-  const aimX = target.x + (Math.random() - 0.5) * jitter;
-  const aimY = target.y + (Math.random() - 0.5) * jitter;
+  const aimX = target.x + (simulationRandom() - 0.5) * jitter;
+  const aimY = target.y + (simulationRandom() - 0.5) * jitter;
   const angle = Math.atan2(aimY - attacker.y, aimX - attacker.x);
 
   spawnParticles(state, attacker.x + Math.cos(angle) * 0.4, attacker.y + Math.sin(angle) * 0.4, '#fef08a', 3, 1.5);
@@ -2044,7 +2054,7 @@ function applyLimbDamage(
 ) {
   if (target.faction !== 'colony' && !target.bodyParts) return;
   if (!target.bodyParts) target.bodyParts = createHealthyBodyParts(target.maxHp);
-  const roll = Math.random();
+  const roll = simulationRandom();
   const slot: BodyPartSlot =
     roll < 0.32
       ? 'torso'
@@ -2093,7 +2103,7 @@ export function grantTechDiscoveryBoost(state: GameState, techId: TechId, reason
 function finishDefense(
   state: GameState,
   last: Pawn,
-  outcome: 'killed' | 'downed' | 'fled' | 'tribute',
+  outcome: 'killed' | 'downed' | 'fled' | 'tribute' | 'withdrew',
   sourceId?: string
 ) {
   if (state.pawns.some(
@@ -2104,6 +2114,11 @@ function finishDefense(
   if (outcome === 'tribute') {
     if (state.pawns.some(p => !p.dead && isWithdrawingUnderTruce(p))) return;
     addAlert(state, 'Raiders Withdrew', 'The raiders left the map with your silver tribute.', 'info');
+    return;
+  }
+
+  if (outcome === 'withdrew') {
+    addAlert(state, 'Threat Passed', 'The attackers found no one left at camp and moved on.', 'info');
     return;
   }
 
@@ -2189,10 +2204,10 @@ function applyDamageToPawn(
     target.bleeding = Math.min(2.2, target.bleeding + 0.32);
   }
 
-  if (target.faction === 'colony' && damage >= 24 && Math.random() < 0.25) {
+  if (target.faction === 'colony' && damage >= 24 && simulationRandom() < 0.25) {
     if (!target.scars) target.scars = [];
     const scarNames = ['Jaw Scar', 'Shoulder Gash', 'Burn Mark', 'Brow Scar', 'Rib Fracture'];
-    const scar = scarNames[Math.floor(Math.random() * scarNames.length)];
+    const scar = scarNames[Math.floor(simulationRandom() * scarNames.length)];
     if (!target.scars.includes(scar) && target.scars.length < 3) {
       target.scars.push(scar);
       addFloatingText(state, target.x, target.y - 0.85, `Scar: ${scar}`, '#fda4af');
@@ -2225,7 +2240,7 @@ function applyDamageToPawn(
         target.x,
         target.y
       );
-    } else if (target.faction === 'raider' && !target.downed && Math.random() < 0.4) {
+    } else if (target.faction === 'raider' && !target.downed && simulationRandom() < 0.4) {
       target.hp = 15;
       target.downed = true;
       target.bleeding = 0;
@@ -2312,10 +2327,10 @@ function applyDamageToPawn(
           const killer = state.pawns.find((p) => p.id === sourceId);
           if (killer?.lifeStats) killer.lifeStats.raidersDowned += 1;
         }
-        const silverDrop = 22 + Math.floor(Math.random() * 18);
+        const silverDrop = 22 + Math.floor(simulationRandom() * 18);
         state.resources.silver += silverDrop;
         // Raiders also occasionally drop their weapon into the Colony Armory!
-        if (target.faction === 'raider' && target.weapon !== 'fists' && Math.random() < 0.35) {
+        if (target.faction === 'raider' && target.weapon !== 'fists' && simulationRandom() < 0.35) {
           if (!state.weaponStash) state.weaponStash = {};
           state.weaponStash[target.weapon] = (state.weaponStash[target.weapon] ?? 0) + 1;
           addFloatingText(state, target.x, target.y - 1.0, `+1 ${WEAPONS[target.weapon].name} Stashed`, '#E8AD55');
@@ -2323,9 +2338,9 @@ function applyDamageToPawn(
         const lootType: ResourceType =
           target.faction === 'animal'
             ? 'raw_food'
-            : Math.random() < 0.45
+            : simulationRandom() < 0.45
               ? 'steel'
-              : Math.random() < 0.75
+              : simulationRandom() < 0.75
                 ? 'medicine'
                 : 'meal';
         const amount = lootType === 'steel' ? 14 : lootType === 'raw_food' ? 8 : 2;
@@ -2369,10 +2384,10 @@ function createProfiledStranger(
   faction: 'colony' | 'visitor' | 'trader'
 ): { pawn: Pawn; backstory: string; age: number; giftSilver: number; giftMed: number } {
   const used = new Set(state.pawns.map((p) => p.name));
-  const arch = VISITOR_ARCHETYPES[Math.floor(Math.random() * VISITOR_ARCHETYPES.length)];
-  const base = createColonist(x, y, state.pawns.length + Math.floor(Math.random() * 50), arch.weapon, used);
-  const age = 21 + Math.floor(Math.random() * 29);
-  base.skills[arch.specialty] = 10 + Math.floor(Math.random() * 5);
+  const arch = VISITOR_ARCHETYPES[Math.floor(simulationRandom() * VISITOR_ARCHETYPES.length)];
+  const base = createColonist(x, y, state.pawns.length + Math.floor(simulationRandom() * 50), arch.weapon, used);
+  const age = 21 + Math.floor(simulationRandom() * 29);
+  base.skills[arch.specialty] = 10 + Math.floor(simulationRandom() * 5);
   base.faction = faction;
   base.backstory = arch.backstory;
   base.age = age;
@@ -2487,7 +2502,7 @@ export function triggerStorytellerEvent(
     | 'heatwave'
     | 'cold_snap'
 ) {
-  const roll = Math.random();
+  const roll = simulationRandom();
   let kind = forced;
   const directorId =
     state.directorId ??
@@ -2526,7 +2541,7 @@ export function triggerStorytellerEvent(
     } else if (roll < 0.45) {
       kind = 'trader';
     } else if (roll < 0.57 && !state.pendingEvent && colonistCount < 8) {
-      kind = Math.random() < 0.5 ? 'wanderer' : 'refugee';
+      kind = simulationRandom() < 0.5 ? 'wanderer' : 'refugee';
     } else if (roll < 0.67) {
       kind = 'visitor';
     } else if (roll < 0.75 && !state.activeQuest) {
@@ -2568,7 +2583,7 @@ export function triggerStorytellerEvent(
       pool = allEdges.filter((e) => e !== avoidEdges[0]);
     }
     if (pool.length === 0) pool = [...allEdges];
-    const preferredEdge = pool[Math.floor(Math.random() * pool.length)];
+    const preferredEdge = pool[Math.floor(simulationRandom() * pool.length)];
     const spawn = findReachableEdgeSpawn(state, preferredEdge, center.x, center.y);
     const reachable = computeReachableTiles(state, center.x, center.y, 'colony');
     const sx = Math.max(0, Math.min(state.width - 1, Math.floor(spawn.x)));
@@ -2635,7 +2650,7 @@ export function triggerStorytellerEvent(
       state.exiledNames &&
       state.exiledNames.length > 0 &&
       state.day >= 2 &&
-      Math.random() < 0.35
+      simulationRandom() < 0.35
         ? state.exiledNames.shift()
         : null;
 
@@ -2688,12 +2703,12 @@ export function triggerStorytellerEvent(
           ? state.day >= 3
             ? 'rifle'
             : 'bow'
-          : weapons[Math.min(weapons.length - 1, Math.floor(Math.random() * (2 + state.day * 0.5)))];
+          : weapons[Math.min(weapons.length - 1, Math.floor(simulationRandom() * (2 + state.day * 0.5)))];
       const isBoss = Boolean(i === 0 && returningExile);
       const name =
         isBoss && returningExile
           ? returningExile.name
-          : RAIDER_NAMES[Math.floor(Math.random() * RAIDER_NAMES.length)];
+          : RAIDER_NAMES[Math.floor(simulationRandom() * RAIDER_NAMES.length)];
       if (i === 0) leaderName = name;
       state.pawns.push({
         id: uid('raid'),
@@ -2751,7 +2766,7 @@ export function triggerStorytellerEvent(
         },
         roles: { builder: false, miner: false, grower: false, cook: false, doctor: false, hauler: false, researcher: false },
         weapon,
-        hasArmor: isBoss || (state.day >= 4 && Math.random() < 0.35),
+        hasArmor: isBoss || (state.day >= 4 && simulationRandom() < 0.35),
         drafted: false,
         attackCooldown: 0,
         inCover: false,
@@ -2759,7 +2774,7 @@ export function triggerStorytellerEvent(
         job: { type: 'attack', label: isBoss ? 'Seeking vengeance!' : `Raiding (${role})` },
         carrying: null,
         facing: 0,
-        bobPhase: Math.random() * Math.PI * 2,
+        bobPhase: simulationRandom() * Math.PI * 2,
       });
     }
 
@@ -2861,8 +2876,8 @@ export function triggerStorytellerEvent(
     let litX = Math.floor(center.x);
     let litY = Math.floor(center.y);
     for (let i = 0; i < 3; i++) {
-      const fx = Math.max(2, Math.min(state.width - 3, Math.floor(center.x + (Math.random() - 0.5) * 14)));
-      const fy = Math.max(2, Math.min(state.height - 3, Math.floor(center.y + (Math.random() - 0.5) * 10)));
+      const fx = Math.max(2, Math.min(state.width - 3, Math.floor(center.x + (simulationRandom() - 0.5) * 14)));
+      const fy = Math.max(2, Math.min(state.height - 3, Math.floor(center.y + (simulationRandom() - 0.5) * 10)));
       const t = state.tiles[fy]?.[fx];
       if (t && t.terrain !== 'water' && t.structure?.type !== 'stone_wall') {
         t.fire = 0.85;
@@ -2898,8 +2913,8 @@ export function triggerStorytellerEvent(
     let dropY = center.y;
     let foundDrop = false;
     for (let attempt = 0; attempt < 16; attempt++) {
-      const angle = Math.random() * Math.PI * 2;
-      const dist = 7 + Math.random() * 4;
+      const angle = simulationRandom() * Math.PI * 2;
+      const dist = 7 + simulationRandom() * 4;
       const cx = Math.max(3, Math.min(state.width - 4, Math.floor(center.x + Math.cos(angle) * dist)));
       const cy = Math.max(3, Math.min(state.height - 4, Math.floor(center.y + Math.sin(angle) * dist)));
       if (reachable[cy * state.width + cx] === 1 && isTileWalkable(state.tiles[cy][cx], 'raider')) {
@@ -2920,7 +2935,7 @@ export function triggerStorytellerEvent(
       spawnParticles(state, spot.x, spot.y, '#f97316', 10, 2.5);
       state.pawns.push({
         id: uid('dropraid'),
-        name: RAIDER_NAMES[Math.floor(Math.random() * RAIDER_NAMES.length)],
+        name: RAIDER_NAMES[Math.floor(simulationRandom() * RAIDER_NAMES.length)],
         faction: 'raider',
         factionId: 'bloodclaw_pirates',
         raiderRole: 'flanker',
@@ -2982,7 +2997,7 @@ export function triggerStorytellerEvent(
       { title: 'Rations Drop', needType: 'meal', needAmount: 4, rewardSilver: 110, rewardMed: 3 },
       { title: 'Stone Masonry', needType: 'stone', needAmount: 25, rewardSilver: 100, rewardMed: 2 },
     ];
-    const q = quests[Math.floor(Math.random() * quests.length)];
+    const q = quests[Math.floor(simulationRandom() * quests.length)];
     state.activeQuest = {
       id: uid('quest'),
       ...q,
@@ -2996,7 +3011,7 @@ export function triggerStorytellerEvent(
     );
   } else if (kind === 'trader') {
     const names = ['Frontier Bulk Caravan', 'Drift Starfarer Guild', 'Outlander Trade Caravan'];
-    const caravanName = names[Math.floor(Math.random() * names.length)];
+    const caravanName = names[Math.floor(simulationRandom() * names.length)];
     state.trader = {
       available: true,
       leavesAt: state.gameTime + 95,
@@ -3085,7 +3100,7 @@ export function triggerStorytellerEvent(
         job: { type: 'attack', label: 'Hunting colonists' },
         carrying: null,
         facing: 0,
-        bobPhase: Math.random() * Math.PI * 2,
+        bobPhase: simulationRandom() * Math.PI * 2,
       });
     }
     if (state.speed !== 0) state.lastActiveSpeed = state.speed;
@@ -3102,8 +3117,8 @@ export function triggerStorytellerEvent(
     );
   } else if (kind === 'cargo') {
     const center = getColonyCenter(state);
-    const angle = Math.random() * Math.PI * 2;
-    const dist = 5 + Math.random() * 6;
+    const angle = simulationRandom() * Math.PI * 2;
+    const dist = 5 + simulationRandom() * 6;
     const spot = findNearestWalkable(
       state,
       center.x + Math.cos(angle) * dist,
@@ -3115,7 +3130,7 @@ export function triggerStorytellerEvent(
       { type: 'medicine', amount: 5 },
       { type: 'silver', amount: 90 },
     ];
-    const drop = dropPool[Math.floor(Math.random() * dropPool.length)];
+    const drop = dropPool[Math.floor(simulationRandom() * dropPool.length)];
     state.groundItems.push({
       id: uid('pod'),
       type: drop.type,
@@ -3314,14 +3329,14 @@ function assignColonistJob(state: GameState, pawn: Pawn) {
 
   const center = getColonyCenter(state);
   const distToCenter = Math.hypot(pawn.x - center.x, pawn.y - center.y);
-  if (distToCenter <= 5.5 && Math.random() < 0.68) {
+  if (distToCenter <= 5.5 && simulationRandom() < 0.68) {
     pawn.path = [];
-    pawn.idleWaitUntil = state.gameTime + 2.6 + Math.random() * 2.4;
+    pawn.idleWaitUntil = state.gameTime + 2.6 + simulationRandom() * 2.4;
     pawn.job = { type: 'idle', label: 'Taking a breather' };
     return;
   }
-  const wx = Math.floor(center.x + (Math.random() - 0.5) * 6);
-  const wy = Math.floor(center.y + (Math.random() - 0.5) * 6);
+  const wx = Math.floor(center.x + (simulationRandom() - 0.5) * 6);
+  const wy = Math.floor(center.y + (simulationRandom() - 0.5) * 6);
   const dest = findNearestWalkable(state, wx, wy, 'colony');
   pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'colony' });
   pawn.idleWaitUntil = state.gameTime + 2.0;
@@ -3378,8 +3393,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (pawn.path.length === 0) {
       const dest = findNearestWalkable(
         state,
-        pawn.x + (Math.random() - 0.5) * 10,
-        pawn.y + (Math.random() - 0.5) * 10
+        pawn.x + (simulationRandom() - 0.5) * 10,
+        pawn.y + (simulationRandom() - 0.5) * 10
       );
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y);
     }
@@ -3661,6 +3676,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (!arrived) return;
     job.progress = (job.progress ?? 0) + dt;
     if (job.progress >= 1.5) {
+      if (state.resources.meal <= mealHeld(state) && state.resources.raw_food <= 0) {
+        pawn.job = { type: 'idle', label: 'Looking for food' };
+        return;
+      }
       if (state.resources.meal > mealHeld(state)) {
         state.resources.meal -= 1;
         ateMeal(state,pawn);
@@ -3676,7 +3695,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       const nearTable =
         job.targetX !== undefined &&
         job.targetY !== undefined &&
+        Math.hypot(pawn.x - job.targetX - .5, pawn.y - job.targetY - .5) < 1.65 &&
         state.tiles[job.targetY]?.[job.targetX]?.structure?.type === 'table';
+      recordMeal(state, pawn, nearTable);
       if (nearTable) {
         addThought(pawn, 'ate_table', 'Ate at table', 4, 120, state.gameTime);
         pawn.comfort = Math.min(100, (pawn.comfort ?? 70) + 12);
@@ -3809,7 +3830,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (job.progress >= 3.6) {
       const wasDowned = patient.downed;
       const alreadyTreated = recovering(state, patient);
-      const hasMed = !alreadyTreated && state.resources.medicine >= 1;
+      const hasMed = !alreadyTreated && state.resources.medicine >= 1 && allowTreatmentSupply(state, pawn);
       if (hasMed) state.resources.medicine -= 1;
       patient.bleeding = 0;
       patient.medicalRecoveryUntil = state.gameTime + 12;
@@ -3974,7 +3995,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     recordDeskUse(state, pawn, tx, ty);
     job.progress = state.research.progress[techId];
     job.progressMax = def.cost;
-    if (Math.random() < dt * 0.05) maybeLevelSkill(state, pawn, 'intellectual', 0.35);
+    if (simulationRandom() < dt * 0.05) maybeLevelSkill(state, pawn, 'intellectual', 0.35);
 
     if (state.research.progress[techId] >= def.cost) {
       state.research.unlocked[techId] = true;
@@ -4044,7 +4065,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if (st === 'wood_floor' || st === 'stone_floor') {
         tile.terrain = st;
       } else {
-        isMasterwork = pawn.skills.construction >= 8 && Math.random() < 0.28;
+        isMasterwork = pawn.skills.construction >= 8 && simulationRandom() < 0.28;
         const finalHp = isMasterwork ? Math.round(def.maxHp * 1.35) : def.maxHp;
         const matchedRecipOffer =
           st === 'bed'
@@ -4392,11 +4413,11 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
 function updateWildlifeAI(state: GameState, pawn: Pawn, dt: number) {
   if (state.deerShelter?.stage === 'waiting' && state.deerShelter.deerId === pawn.id) return;
   if (pawn.path.length === 0) {
-    if (Math.random() < dt * 0.4) {
+    if (simulationRandom() < dt * 0.4) {
       const dest = findNearestWalkable(
         state,
-        pawn.x + (Math.random() - 0.5) * 6,
-        pawn.y + (Math.random() - 0.5) * 6,
+        pawn.x + (simulationRandom() - 0.5) * 6,
+        pawn.y + (simulationRandom() - 0.5) * 6,
         'wildlife'
       );
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'wildlife', maxIterations: 200 });
@@ -4438,7 +4459,7 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
   }
 
   // Occasionally nuzzle a nearby colonist (+5 Mood!)
-  if (Math.random() < dt * 0.08) {
+  if (simulationRandom() < dt * 0.08) {
     const friend = state.pawns.find(
       (c) =>
         isCampColonist(c) &&
@@ -4461,12 +4482,12 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (pawn.path.length === 0) {
-    if (Math.random() < dt * 0.55) {
+    if (simulationRandom() < dt * 0.55) {
       const center = getColonyCenter(state);
       const dest = findNearestWalkable(
         state,
-        center.x + (Math.random() - 0.5) * 6,
-        center.y + (Math.random() - 0.5) * 6,
+        center.x + (simulationRandom() - 0.5) * 6,
+        center.y + (simulationRandom() - 0.5) * 6,
         'pet'
       );
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'pet', maxIterations: 250 });
@@ -4634,6 +4655,16 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
     if (pawn.dead || pawn.downed) return;
   }
 
+  // A pending expedition may be the entire surviving colony. Never target
+  // absent travelers or hold combat open until the player resolves a choice.
+  const residents = state.pawns.filter(c => isCampColonist(c) && !isPawnAway(state, c));
+  if (!residents.length && !isWithdrawingUnderTruce(pawn) && !pawn.leftUndefended) {
+    pawn.fleeing = pawn.leftUndefended = true;
+    pawn.path = [];
+    pawn.breachTarget = null;
+    pawn.job = { type: 'move', label: 'Leaving empty camp' };
+  }
+
   // Authentic morale check for injured lone raider survivors
   if (
     !pawn.fleeing &&
@@ -4664,34 +4695,35 @@ function updateHostileAI(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (pawn.fleeing) {
-    const edgeX = pawn.x < state.width / 2 ? 1 : state.width - 2;
-    const edgeY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
-    if (pawn.x <= 2.2 || pawn.x >= state.width - 2.2 || pawn.y <= 2.2 || pawn.y >= state.height - 2.2) {
-      const leftWithTribute = pawn.job.label === 'Leaving with tribute';
-      pawn.dead = true;
-      pawn.hp = 0;
-      finishDefense(state, pawn, leftWithTribute ? 'tribute' : 'fled');
-      return;
-    }
-    if (pawn.path.length === 0) {
-      pawn.path = findPath(state, pawn.x, pawn.y, edgeX, edgeY, { faction: 'raider', maxIterations: 400 });
-      if (pawn.path.length === 0) {
-        pawn.x += (edgeX > pawn.x ? 1 : -1) * dt * 2.8;
+    const truce = isWithdrawingUnderTruce(pawn);
+    const atEdge = Math.min(pawn.x, pawn.y, state.width - pawn.x, state.height - pawn.y) <= 2.2;
+    if (!atEdge) {
+      const next = pawn.path[0];
+      if (!next || !isTileWalkable(state.tiles[Math.floor(next.y)][Math.floor(next.x)], pawn.faction)) {
+        const route = withdrawalRoute(state, pawn.x, pawn.y, pawn.faction);
+        pawn.path = route.path;
+        if (!pawn.path.length && route.breach && !truce) {
+          pawn.breachTarget = route.breach;
+          executeHostileBreach(state, pawn, dt);
+          return;
+        }
+      }
+      if (pawn.path.length) {
+        movePawnAlongPath(state, pawn, dt * 1.12);
         return;
       }
+      // An entirely walled-in tribute party must still honor the ceasefire.
     }
-    movePawnAlongPath(state, pawn, dt * 1.12);
+    pawn.dead = true;
+    pawn.hp = 0;
+    finishDefense(state, pawn, truce ? 'tribute' : pawn.leftUndefended ? 'withdrew' : 'fled');
     return;
   }
 
   const w = WEAPONS[pawn.weapon];
-
-  // Prioritize standing colonists over downed ones (gives Colony Doctors a rescue window!)
-  const standingColonists = state.pawns.filter((c) => isCampColonist(c) && !c.downed);
-  const candidates =
-    standingColonists.length > 0
-      ? standingColonists
-      : state.pawns.filter(isCampColonist);
+  // Prioritize standing colonists to give doctors a rescue window.
+  const standingColonists = residents.filter(c => !c.downed);
+  const candidates = standingColonists.length ? standingColonists : residents;
 
   let target: Pawn | null = null;
   let bestDist = Infinity;
@@ -4889,8 +4921,28 @@ export function stepSimulation(state: GameState, rawDt: number) {
   }
 
   const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
+  const clock = state.simulation;
+  if (!clock || typeof clock !== 'object') return advanceSimulation(state, dt, rawDt); // Preserve timing in existing campaigns.
+  const interval = 1 / 30;
+  // Validate optional save extensions before adding the current frame.
+  if (!(clock.remainder >= 0 && clock.remainder < interval)) clock.remainder = 0;
+  if (!Number.isSafeInteger(clock.sequence) || clock.sequence < 0) clock.sequence = 0;
+  clock.remainder += dt;
+  runWithClock(clock, () => {
+    while (clock.remainder + 1e-10 >= interval) {
+      clock.remainder = Math.max(0, clock.remainder - interval);
+      advanceSimulation(state, interval, interval / (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1));
+      if (!state.speed || state.gameOver || state.victory || state.pendingEvent) {
+        clock.remainder = 0;
+        break;
+      }
+    }
+  });
+}
 
+function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   state.gameTime += dt;
+  stepDefense(state);
   stepCampLife(state);
   reviewCouncil(state);
   stepProjects(state);
@@ -4961,7 +5013,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
     if (deerCount < 4) {
       const center = getColonyCenter(state);
       const edges: CardinalEdge[] = ['N', 'S', 'E', 'W'];
-      const pref = edges[Math.floor(Math.random() * edges.length)];
+      const pref = edges[Math.floor(simulationRandom() * edges.length)];
       const spawn = findReachableEdgeSpawn(state, pref, center.x, center.y);
       state.pawns.push(createDeer(spawn.x, spawn.y));
     }
@@ -5043,7 +5095,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
       (state.difficulty === 'chill' ? 'vera' : state.difficulty === 'merciless' ? 'zero_signal' : 'kestrel');
     const dirDef = DIRECTORS.find((d) => d.id === dirId) ?? DIRECTORS[1];
     const edictMult = state.activeEdict === 'open_hospitality' ? 0.82 : 1.0;
-    state.nextEventAt = state.gameTime + (65 + Math.random() * 45) * dirDef.eventCadenceMult * edictMult;
+    state.nextEventAt = state.gameTime + (65 + simulationRandom() * 45) * dirDef.eventCadenceMult * edictMult;
   }
 
   const isDaylight = state.hour >= 6 && state.hour <= 20;
@@ -5095,14 +5147,14 @@ export function stepSimulation(state: GameState, rawDt: number) {
           fireGridChanged = true;
         }
       }
-      if (Math.random() < dt * 0.08) {
+      if (simulationRandom() < dt * 0.08) {
         const dirs = [
           [1, 0],
           [-1, 0],
           [0, 1],
           [0, -1],
         ];
-        const [dx, dy] = dirs[Math.floor(Math.random() * 4)];
+        const [dx, dy] = dirs[Math.floor(simulationRandom() * 4)];
         const nt = state.tiles[tile.y + dy]?.[tile.x + dx];
         if (
           nt &&
@@ -5232,8 +5284,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
       if (targetHostile) {
         tile.structure.cooldown = 4.8;
         sound.play('droppod');
-        const aimX = targetHostile.x + (Math.random() - 0.5) * 1.4;
-        const aimY = targetHostile.y + (Math.random() - 0.5) * 1.4;
+        const aimX = targetHostile.x + (simulationRandom() - 0.5) * 1.4;
+        const aimY = targetHostile.y + (simulationRandom() - 0.5) * 1.4;
         const dist = Math.hypot(aimX - (tile.x + 0.5), aimY - (tile.y + 0.5));
         const angle = Math.atan2(aimY - (tile.y + 0.5), aimX - (tile.x + 0.5));
         const spd = 12;
@@ -5375,7 +5427,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
         !pawn.drafted &&
         pawn.mood < 22 &&
         pawn.mentalBreakUntil < state.gameTime &&
-        Math.random() < dt * 0.04
+        simulationRandom() < dt * 0.04
       ) {
         sound.play('mental_break');
         triggerRichMentalBreak(state, pawn, addThought, addAlert);
@@ -5417,7 +5469,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
         updateDraftedColonist(state, pawn, dt);
       } else {
         updateColonistJob(state, pawn, dt);
-        if (Math.random() < dt * 0.035) {
+        if (simulationRandom() < dt * 0.035) {
           const buddy = pawn.job.type !== 'sleep' && findCompanion(state, pawn, 2.5);
           if (buddy && !pawn.thoughts.some((t) => t.id === 'social_chat')) {
             addThought(pawn, 'social_chat', 'Friendly chat', 4, 110, state.gameTime);
@@ -5446,14 +5498,19 @@ export function stepSimulation(state: GameState, rawDt: number) {
       } else {
         const leaving = pawn.leavesAt !== undefined && state.gameTime >= pawn.leavesAt;
         if (leaving) {
-          if (pawn.job.type === 'sleep') pawn.path = [];
-          pawn.job = { type: 'move', label: 'Leaving map' };
+          if (pawn.job.label !== 'Leaving map') {
+            pawn.path = [];
+            pawn.idleWaitUntil = 0;
+            pawn.job = { type: 'move', label: 'Leaving map' };
+          }
           if (pawn.x <= 2.5 || pawn.x >= state.width - 2.5 || pawn.y <= 2.5 || pawn.y >= state.height - 2.5) {
             pawn.dead = true;
           } else if (pawn.path.length === 0) {
-            const exitX = pawn.x < state.width / 2 ? 1 : state.width - 2;
-            const exitY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
-            pawn.path = findPath(state, pawn.x, pawn.y, exitX, exitY, { faction: access });
+            // The nearest horizontal edge may be across a mountain. Avoid
+            // unbounded per-tick A* retries as more caravans visit the map.
+            if ((pawn.idleWaitUntil ?? 0) > state.gameTime) continue;
+            pawn.path = withdrawalRoute(state, pawn.x, pawn.y, access).path;
+            if (!pawn.path.length) pawn.idleWaitUntil = state.gameTime + 2;
           }
           movePawnAlongPath(state, pawn, dt * 0.85);
         } else if (invited && pawn.job.type === 'sleep') {
@@ -5474,12 +5531,12 @@ export function stepSimulation(state: GameState, rawDt: number) {
             const center = getColonyCenter(state);
             const dest = findNearestWalkable(
               state,
-              center.x + (Math.random() - 0.5) * 9,
-              center.y + (Math.random() - 0.5) * 7,
+              center.x + (simulationRandom() - 0.5) * 9,
+              center.y + (simulationRandom() - 0.5) * 7,
               pawn.faction
             );
             pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: access });
-            pawn.idleWaitUntil = state.gameTime + 3 + Math.random() * 3;
+            pawn.idleWaitUntil = state.gameTime + 3 + simulationRandom() * 3;
           }
         }
       }

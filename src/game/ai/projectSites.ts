@@ -2,9 +2,9 @@ import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../constants';
 import { computeReachableTiles, isTileWalkable } from '../pathfinding';
 import type { GameState, Tile } from '../types';
-import type { Point } from './planTypes';
+import type { Point, Goal as PlanGoal } from './planTypes';
 
-type Goal = 'heater' | 'cooler' | 'dorm' | 'cabin' | 'bed' | 'desk';
+type Goal = Exclude<PlanGoal, 'wood'> | 'cooler' | 'cabin' | 'bed';
 
 const dorm = ROOM_PREFABS.find((p) => p.id === 'dorm_3bed')!;
 const cabin = ROOM_PREFABS.find(p => p.id === 'cabin_4x4')!;
@@ -12,8 +12,10 @@ const bed = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'bed' as c
 export const housingShape = (housing?: 'cabin' | 'bed') =>
   housing === 'bed' ? bed : housing === 'cabin' ? cabin : dorm;
 const desk = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'research_bench' as const }] };
-const shapes = { dorm, cabin, bed, desk, cooler:desk, heater:bed };
-const doors = {
+const shapes = { dorm, cabin, bed, desk, cooler:desk, heater:bed, table:desk, campfire:bed,
+  farm: { width:2, height:2, cells:[] }, solar_panel:desk, battery:desk, sandbag:bed };
+type PointOffset = {dx:number;dy:number};
+const doors: Partial<Record<Goal, PointOffset>> = {
   dorm: dorm.cells.find(c => c.structure === 'door')!,
   cabin: cabin.cells.find(c => c.structure === 'door')!, bed: undefined, desk: undefined, cooler:undefined, heater:undefined,
 };
@@ -127,15 +129,34 @@ export function safeTrees(s: GameState, radius: number): Point[] {
 
 type Survey = ReturnType<typeof survey>;
 
+// Seats are walkable places beside a table, never the table itself.
+// Keep them clear of fires, doors, beds, crops and construction orders.
+export function diningSpots(s: GameState, p: Point) {
+  return [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dy]) => s.tiles[p.y+dy]?.[p.x+dx]).filter(t =>
+    t && !t.fire && !t.structure && !t.blueprint && t.terrain !== 'water' && t.natural==='none' &&
+    t.zone==='none' && t.designation==='none' && isTileWalkable(t));
+}
+
+export function tableFacts(s:GameState, p:Point) {
+  const h=camp(s);
+  return { seats:diningSpots(s,p).length, distance:Math.round(Math.sqrt(dist2(h,p))) };
+}
+
 function vacant(q: Survey, goal: Goal, x: number, y: number) {
   const shape = shapes[goal];
   if (x < 1 || y < 1 || x + shape.width >= q.w || y + shape.height >= q.s.height) return false;
   for (let row = y; row < y + shape.height; row++) {
     for (let col = x; col < x + shape.width; col++) {
       const t = q.s.tiles[row][col];
+      if (goal === 'farm' && t.terrain === 'sand') return false;
+      if (goal !== 'table' && [[0,1],[0,-1],[1,0],[-1,0]].some(([dx,dy])=>{
+        const n=q.s.tiles[row+dy]?.[col+dx];
+        return n?.structure?.type==='table' || n?.blueprint?.structure==='table';
+      })) return false;
       if (t.natural !== 'none' || t.designation !== 'none' || !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
     }
   }
+  if (goal === 'table') return diningSpots(q.s,{x,y}).filter(t=>q.steps[t.y*q.w+t.x]).length >= 2;
   if (goal === 'bed' || goal==='heater' || goal==='cooler') return isTileEnclosed(q.s, x, y);
   const door = doors[goal];
   return !door || !!q.steps[(y + door.dy + 1) * q.w + x + door.dx];
@@ -185,7 +206,10 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
       // Leave space around the hearth for meals and paths, prefer a short approach.
       const doorway = goal === 'bed' && [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy]) =>
         s.tiles[y+dy][x+dx].structure?.type === 'door');
-      const score = steps + (doorway ? 8 : 0) + (goal === 'desk' && steps < 3 ? 8 : 0) + dist2(q.home, { x, y }) * 0.01;
+      const spacing=goal==='table' ? (4 - diningSpots(s,{x,y}).length)*2 :
+        goal==='sandbag' ? Math.abs(steps-6)*3 + (q.home.y>=y ? 4 : 0) :
+        goal==='solar_panel' || goal==='battery' || goal==='farm' ? Math.max(0,4-steps)*2 : 0;
+      const score = spacing + steps + (doorway ? 8 : 0) + (goal === 'desk' && steps < 3 ? 8 : 0) + dist2(q.home, { x, y }) * 0.01;
       ranked.push({ x, y, score });
     }
   ranked.sort((a, b) => a.score - b.score);
@@ -208,6 +232,7 @@ export function accessibleDorm(s: GameState, p: Point, housing?: 'bed' | 'cabin'
     isTileEnclosed(s,p.x,p.y) && !!open[p.y * s.width + p.x];
   const door = doors[housing ?? 'dorm'];
   const beds = housingShape(housing).cells.filter(c => c.structure === 'bed');
+  if (!door) return false;
   const x = p.x + door.dx,
     y = p.y + door.dy;
   return (
@@ -217,10 +242,11 @@ export function accessibleDorm(s: GameState, p: Point, housing?: 'bed' | 'cabin'
   );
 }
 
-export function accessibleDesk(s: GameState, p: Point): boolean {
-  if (s.tiles[p.y]?.[p.x]?.structure?.type !== 'research_bench') return false;
+export function accessibleDesk(s: GameState, p: Point, expected: NonNullable<Tile['structure']>['type']='research_bench'): boolean {
+  if (s.tiles[p.y]?.[p.x]?.structure?.type !== expected) return false;
   const home = camp(s);
   const open = computeReachableTiles(s, home.x, home.y);
+  if (expected==='table') return diningSpots(s,p).some(t=>open[t.y*s.width+t.x]);
   const k = p.y * s.width + p.x;
   return !!(
     open[k - s.width] ||

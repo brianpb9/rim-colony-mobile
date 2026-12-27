@@ -361,6 +361,7 @@ export interface Pawn {
   dead: boolean;
   buried?: boolean;
   fleeing?: boolean;
+  leftUndefended?: boolean;
   markedForHunt?: boolean;
   backstory?: string;
   epithet?: string;
@@ -966,6 +967,8 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  simulation?: import('./simulation').SimulationClock;
+  defense?: import('./ai/defense').Defense;
   campLife?: import('./story/campLife').CampLife;
   rescueWatch?: { version: 1; pauseAtSpeed?: boolean; pausedForIncident?: boolean; reserveId?: string };
   autonomy?: import("./ai/planTypes").Autonomy;

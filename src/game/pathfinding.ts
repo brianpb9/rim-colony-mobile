@@ -1,3 +1,4 @@
+import { simulationRandom } from './simulation';
 import { STRUCTURES } from './constants';
 import { GameState, PawnFaction, Tile } from './types';
 
@@ -115,6 +116,7 @@ function heapPop(): { key: number; g: number } {
 }
 
 // Cached walkability region IDs (O(1) unreachable rejection!)
+let regionCacheState: GameState | undefined;
 let regionCacheVersion = -1;
 let regionCacheW = 0;
 let regionCacheH = 0;
@@ -125,6 +127,7 @@ function getColonyRegions(state: GameState): Int32Array {
   const gv = state.gridVersion ?? 0;
   const size = state.width * state.height;
   if (
+    regionCacheState === state &&
     regionCacheVersion === gv &&
     regionCacheW === state.width &&
     regionCacheH === state.height &&
@@ -132,6 +135,7 @@ function getColonyRegions(state: GameState): Int32Array {
   ) {
     return colonyRegions;
   }
+  regionCacheState = state;
   regionCacheVersion = gv;
   regionCacheW = state.width;
   regionCacheH = state.height;
@@ -539,7 +543,7 @@ export function findReachableEdgeSpawn(
     }
     const pool = dry.length > 0 ? dry : anyWalkable;
     if (pool.length === 0) return null;
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    const chosen = pool[Math.floor(simulationRandom() * pool.length)];
     return { x: chosen.x + 0.5, y: chosen.y + 0.5 };
   };
 
@@ -559,7 +563,7 @@ export function findReachableEdgeSpawn(
     (e) => e !== preferredEdge
   );
   for (let i = otherEdges.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(simulationRandom() * (i + 1));
     const tmp = otherEdges[i];
     otherEdges[i] = otherEdges[j];
     otherEdges[j] = tmp;
@@ -744,3 +748,38 @@ export function findNearestBlockingTile(
   return null;
 }
 
+
+// A retreat can end at ANY edge. Search once per exit, not once per target
+// or frame. If completely sealed, head to the nearest edge of the enclosure.
+export function withdrawalRoute(state: GameState, x: number, y: number, faction: PawnFaction) {
+  const { width: w, height: h, tiles } = state;
+  const root = Math.floor(y) * w + Math.floor(x);
+  const queue = new Int32Array(w * h);
+  const parent = new Int32Array(w * h).fill(-1);
+  queue[0] = root;
+  parent[root] = root;
+  let best = root, gap = Infinity;
+  for (let read = 0, end = 1; read < end; read++) {
+    const idx = queue[read], ix = idx % w, iy = Math.floor(idx / w);
+    const distance = Math.min(ix, iy, w - 1 - ix, h - 1 - iy);
+    if (distance < gap) {
+      gap = distance;
+      best = idx;
+      if (gap <= 1) break;
+    }
+    for (const to of [idx - 1, idx + 1, idx - w, idx + w]) {
+      if (parent[to] !== -1 || !isTileWalkable(tiles[Math.floor(to / w)][to % w], faction)) continue;
+      parent[to] = idx;
+      queue[end++] = to;
+    }
+  }
+  const path = [];
+  for (let i = best; i !== root; i = parent[i]) {
+    path.push({ x: i % w + .5, y: Math.floor(i / w) + .5 });
+  }
+  const bx = best % w, by = Math.floor(best / w);
+  const breach = gap <= 1 ? null :
+    bx === gap ? { x: bx - 1, y: by } : by === gap ? { x: bx, y: by - 1 } :
+    w - 1 - bx === gap ? { x: bx + 1, y: by } : { x: bx, y: by + 1 };
+  return { path: path.reverse(), breach };
+}

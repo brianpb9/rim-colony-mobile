@@ -1,5 +1,6 @@
 import { availableForAssignment } from '../character/journey';
-import type { GameState, Pawn } from '../types';
+import { adjustRelation } from '../social/social';
+import type { GameState, Pawn, PawnLifeStats } from '../types';
 
 export interface MayorTerm {
   pawnId: string;
@@ -7,6 +8,16 @@ export interface MayorTerm {
   electedDay?: number; // Older saves know the officeholder but not the date.
   diedDay?: number;
   ended?: 'death' | 'left';
+  mandate?: {
+    runnerUp?: string;
+    reason: string;
+    pledge: string;
+    task: keyof PawnLifeStats;
+    start: number;
+    due: number;
+    backers: string[];
+    outcome?: 'kept' | 'missed';
+  };
 }
 
 // Recruitment and death mutate the array in place, including in paused menus.
@@ -62,26 +73,62 @@ export function reconcileLeadership(s: GameState) {
   }
 }
 
+// Use public work records for nominations. A personal memory influences only
+// its owner's ballot, never a whole settlement's opinion of a candidate.
+const jobs = [
+  ['structuresBuilt', 'structures finished', 'finish a structure'],
+  ['mealsCooked', 'meals prepared', 'cook a meal'],
+  ['cropsHarvested', 'harvests', 'bring in a harvest'],
+  ['researchPoints', 'research points', 'advance research'],
+  ['tilesMined', 'mining shifts', 'mine a deposit'],
+] as const;
+
+export function reviewMandate(s: GameState) {
+  const {mayor, last} = leadership(s);
+  const m = last?.mandate;
+  if (!mayor || last?.pawnId !== mayor.id || !m || m.outcome || last.ended) return;
+  const kept = (mayor.lifeStats?.[m.task] ?? 0) > m.start;
+  if (!kept && s.day < m.due) return;
+  m.outcome = kept ? 'kept' : 'missed';
+  for (const voter of residents(s)) {
+    if (m.backers.includes(voter.id) && availableForAssignment(s,voter)) {
+      adjustRelation(s, voter.id, mayor.id, kept ? 4 : -3);
+    }
+  }
+  return mayor.name + (kept ? ' kept the pledge to ' : ' missed the deadline to ') + m.pledge + '.';
+}
+
 export function electMayor(s: GameState, voters: Pawn[]) {
   reconcileLeadership(s);
   if (s.mayorId || voters.length < 4) return;
-  let best: Pawn | undefined;
-  let bestScore = -Infinity;
-  for (const candidate of voters) {
-    if (!eligible(s,candidate)) continue;
-    let score = candidate.skills.intellectual * 2 +
-      (candidate.trait === 'Kind' || candidate.trait === 'Socialite' ? 12 : 0);
-    for (const other of voters) {
-      if (other.id !== candidate.id) score += s.relationships?.[other.id]?.[candidate.id]?.opinion ?? 0;
-    }
-    if (score > bestScore || (score === bestScore && best && candidate.id < best.id)) {
-      best = candidate;
-      bestScore = score;
-    }
+  const candidates = voters.filter(p=>eligible(s,p)).map(p=>{
+    const work = jobs.map(([task,label,pledge])=>{
+      const count = p.lifeStats?.[task] ?? 0;
+      const weight = task === 'researchPoints' ? .06 : task === 'structuresBuilt' ? .65 : 1;
+      return {task, label, pledge, count, impact:count * weight};
+    }).sort((a,b)=>b.impact-a.impact)[0];
+    const care = (p.lifeStats?.alliesRescued ?? 0) + (p.lifeStats?.patientsTended ?? 0);
+    const terms = s.mayorHistory!.filter(t=>t.pawnId===p.id).length;
+    const reason = care > work.impact ? care + ' acts of care' : work.count ?
+      Math.floor(work.count) + ' ' + work.label : 'planning skill ' + p.skills.intellectual;
+    const score = Math.min(18,work.impact*2) + Math.min(12,care*3) + p.skills.intellectual*.45 +
+      (p.trait === 'Kind' || p.trait === 'Socialite' ? 2 : 0) + Math.min(3,terms);
+    return {p, score, work, reason:reason+(terms ? ' · prior terms '+terms : ''), backers:[] as string[]};
+  });
+  if (!candidates.length) return;
+  for (const voter of voters.filter(v=>eligible(s,v))) {
+    const rank = (c:typeof candidates[number])=>c.score + (s.relationships?.[voter.id]?.[c.p.id]?.opinion ?? 0);
+    const choice = candidates.filter(c=>c.p!==voter).sort((a,b)=>rank(b)-rank(a))[0];
+    choice?.backers.push(voter.id);
   }
-  if (!best) return;
-  s.mayorId = best.id;
-  best.isMayor = true;
-  s.mayorHistory!.push({pawnId:best.id,name:best.name,electedDay:s.day});
+  const [winner, second] = candidates.sort((a,b)=>b.backers.length-a.backers.length || b.score-a.score ||
+    a.p.id.localeCompare(b.p.id));
+  const best=winner.p;
+  s.mayorId=best.id;
+  best.isMayor=true;
+  const {task,pledge,count}=winner.work;
+  s.mayorHistory!.push({pawnId:best.id,name:best.name,electedDay:s.day, mandate:{
+    runnerUp:second?.p.name, reason:winner.reason, pledge, task, start:count, due:s.day+2, backers:winner.backers,
+  }});
   return best;
 }

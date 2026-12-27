@@ -1,3 +1,4 @@
+import { simulationRandom } from '../simulation';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { computeReachableTiles, findPath, isTileWalkable } from '../pathfinding';
 import { isResting, tryRestAt } from '../character/rest';
@@ -179,7 +180,7 @@ function isExplorerStillAway(state: GameState, explorer: Pawn | undefined): bool
 export function initStoryPrototypes(state: GameState, enabled: boolean, seed?: number): void {
   state.storyPrototypes = {
     enabled,
-    seed: seed ?? Math.floor(Math.random() * 1_000_000),
+    seed: seed ?? Math.floor(simulationRandom() * 1_000_000),
     bedJacket: null,
     offBeatSignal: null,
   };

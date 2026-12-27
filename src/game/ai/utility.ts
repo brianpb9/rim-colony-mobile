@@ -1,3 +1,5 @@
+import { simulationRandom } from '../simulation';
+import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
 import { dispatch, recovering } from './rescue';
 import { projectOnHold } from './projectWork';
@@ -472,9 +474,26 @@ export function chooseUtilityJob(
       score: eatScore,
       reason: eatReason,
       apply: () => {
-        const table = nearestFromList(idx.structureTiles.table ?? [], pawn.x, pawn.y);
-        const fire = nearestFromList(idx.structureTiles.campfire ?? [], pawn.x, pawn.y);
-        const spot = table ?? fire;
+        // Claim distinct places using the actual destination. Empty paths
+        // are valid only when already seated, never for a sealed dining room.
+        const claimed=new Set(state.pawns.filter(c=>c!==pawn&&isAtCamp(c)&&!c.dead&&c.job.type==='eat').map(c=>{
+          const dest=c.path.at(-1)??c;
+          return Math.floor(dest.y)*state.width+Math.floor(dest.x);
+        }));
+        const distance=(t:Tile)=>dist(pawn.x,pawn.y,t.x+.5,t.y+.5);
+        const tables=(idx.structureTiles.table??[]).slice().sort((a,b)=>distance(a)-distance(b));
+        for (const table of tables) {
+          const seats=diningSpots(state,table).sort((a,b)=>distance(a)-distance(b));
+          for (const seat of seats) {
+            if (claimed.has(seat.y*state.width+seat.x)) continue;
+            const path=findPath(state,pawn.x,pawn.y,seat.x,seat.y,{faction:'colony'});
+            if (!path.length && distance(seat)>.74) continue;
+            pawn.path=path;
+            pawn.job={type:'eat',targetX:table.x,targetY:table.y,progress:0,progressMax:1.5,label:'Eating at table'};
+            return true;
+          }
+        }
+        const spot = nearestFromList(idx.structureTiles.campfire ?? [], pawn.x, pawn.y);
         if (spot) {
           pawn.path = findPath(state, pawn.x, pawn.y, spot.x, spot.y, {
             adjacentOk: true,
@@ -486,7 +505,7 @@ export function chooseUtilityJob(
             targetY: spot.y,
             progress: 0,
             progressMax: 1.6,
-            label: table ? 'Eating at table' : 'Eating meal',
+            label: 'Eating meal',
           };
         } else {
           pawn.path = [];
@@ -1246,7 +1265,8 @@ export function chooseUtilityJob(
           targetY: hearthSpot.y,
           progress: 0,
           progressMax: 4.5,
-          label: protestingPromise ? 'Protesting broken promise' : 'Relaxing by hearth',
+          label: protestingPromise ? 'Protesting broken promise' :
+            hearthSpot.structure?.type==='table'?'Relaxing at the table':'Relaxing by hearth',
         };
         return true;
       },
@@ -1307,7 +1327,7 @@ export function chooseUtilityJob(
 
   // 8d. Play with Pet (Rex)
   const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
-  if (pet && (joyNeed > 20 || Math.random() < 0.25)) {
+  if (pet && (joyNeed > 20 || simulationRandom() < 0.25)) {
     candidates.push({
       jobType: 'play_pet',
       label: `Play with ${pet.name}`,
@@ -1338,7 +1358,7 @@ export function chooseUtilityJob(
     pawn.y,
     (t) => Boolean(t.structure?.buriedName)
   );
-  if (filledGrave && (Boolean(griefMem) || Math.random() < 0.22)) {
+  if (filledGrave && (Boolean(griefMem) || simulationRandom() < 0.22)) {
     candidates.push({
       jobType: 'visit_grave',
       label: 'Visit Grave',

@@ -315,6 +315,23 @@
 }
 
 /* Keep navigation and the touch targets above the proposal on shorter phones. */
+/* Shared previews inject a 66px feedback target on the right edge.
+   Leave it usable without moving controls on ordinary installs. */
+body { --rf-feedback: 0px; }
+body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
+.rf-side-map { right: max(10px,var(--sar),var(--rf-feedback)); }
+.rf-side-alerts { margin-right: calc(56px + max(0px, var(--rf-feedback) - max(8px,var(--sar)))); }
+.rf-field-tools {
+  padding-right: max(0px, var(--rf-feedback) - max(8px,var(--sar)));
+  flex-wrap: wrap;
+}
+@media (max-width: 355px) {
+  body:has(> vercel-live-feedback) .rf-field-tools > div { gap: 2px; }
+  body:has(> vercel-live-feedback) .rf-field-tools button { min-width: 44px; }
+}
+.rf-hud-rails { min-height: calc(50% + 72px); }
+.rf-hud-rails .rf-field-tools { margin-top:auto; }
+.rf-hud-rails .rf-field-tools > div { flex-direction:column; }
 .rf-compact-map { gap: 4px; }
 .rf-compact-map > :first-child { padding-block: 2px; }
 .rf-compact-map [data-testid^="portrait-card-"] { padding-block: 2px; }

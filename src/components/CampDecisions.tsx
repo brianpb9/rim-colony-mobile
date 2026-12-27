@@ -6,10 +6,23 @@ import type { GameState, Pawn } from '../game/types';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import './CampDecisions.css';
 
+function recentFavor(s: GameState) {
+  const favorites = s.campLife?.favors;
+  const arc = s.campLife?.arc;
+  if (!favorites || (arc && !['complete', 'released'].includes(arc.stage))) return;
+  const event = favorites.return ?? favorites.table ?? favorites.hearth;
+  if (!event || s.gameTime - event.when > 14) return;
+  const helper = s.pawns.find((p) => p.id === event.actor);
+  const guest = s.pawns.find((p) => p.id === event.recipients[0]);
+  if (helper && guest)
+    return { helper, guest, rest: event.restTransfer, returned: event === favorites.return };
+}
+
 export function hasCampCard(s: GameState) {
   const a = s.campLife?.arc;
   return (
     s.firstLight?.riverWatch?.reunion === 'met' ||
+    !!recentFavor(s) ||
     (!!a &&
       a.stage !== 'released' &&
       (!a.hidden || a.stage === 'decide') &&
@@ -38,8 +51,9 @@ type Props = {
   change: () => void;
   message: (msg: string, success: boolean) => void;
   onMap: () => void;
+  onStory?: (id: string) => void;
 };
-export function CampDecisions({ state: s, change, message, onMap }: Props) {
+export function CampDecisions({ state: s, change, message, onMap, onStory }: Props) {
   const byId = (id?: string) => s.pawns.find((p) => p.id === id);
   const w = s.firstLight?.riverWatch;
   const seeker = byId(w?.seekerId),
@@ -65,6 +79,32 @@ export function CampDecisions({ state: s, change, message, onMap }: Props) {
           </button>
           <button className="rp-secondary" onClick={() => answer(false)}>
             Give them space
+          </button>
+        </div>
+      </section>
+    );
+  }
+  const favor = recentFavor(s);
+  if (favor) {
+    const { helper, guest, rest, returned } = favor;
+    return (
+      <section className="rp-card camp-story" aria-label="A favor at supper">
+        <div className="camp-line">
+          <div className="rp-speaker">
+            <span className="rp-medallion">
+              <CharacterPortraitSVG pawn={helper} size={48} />
+            </span>
+            <div>
+              <strong>
+                {helper.name} {returned ? 'returned the favor' : 'washed up for ' + guest.name}.
+              </strong>
+              <p>
+                {guest.name} gained {rest} rest · {helper.name} spent {rest}
+              </p>
+            </div>
+          </div>
+          <button className="rp-secondary" onClick={() => onStory?.(guest.id)}>
+            Life Story
           </button>
         </div>
       </section>
@@ -169,10 +209,16 @@ export function CampDecisions({ state: s, change, message, onMap }: Props) {
               ? STRUCTURES.table.cost.wood +
                 ' wood · ' +
                 (a.site ? 'Tile ' + a.site.x + ', ' + a.site.y : 'Needs a clear site') +
-                (wall ? ' · Wall at ' + Math.round((wall.structure!.hp / wall.structure!.maxHp) * 100) + '%' : '')
+                (wall
+                  ? ' · Wall at ' + Math.round((wall.structure!.hp / wall.structure!.maxHp) * 100) + '%'
+                  : '')
               : watch
                 ? 'Next expedition with ' + guard.name + ' · 20% shorter outbound trip. No guaranteed finds.'
-                : '8 rest per helper · ' + cook.name + ' gets up to ' + (a.choice === 'split' ? 16 : 8) + ' rest.'}
+                : '8 rest per helper · ' +
+                  cook.name +
+                  ' gets up to ' +
+                  (a.choice === 'split' ? 16 : 8) +
+                  ' rest.'}
           </p>
           <div className="rp-actions">
             <button className="rp-primary" onClick={() => respond('approve')}>

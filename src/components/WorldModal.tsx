@@ -1786,6 +1786,15 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       <p className="mt-1">With four residents at camp, the colony can elect a mayor at midnight.</p>
                     </div>
                   )}
+                  {mayorPawn && last?.mandate && last.pawnId === mayorPawn.id && (
+                    <div className="text-sm text-[#BEC9CD] leading-relaxed">
+                      <p>{last.mandate.backers.length} votes · {last.mandate.reason}
+                        {last.mandate.runnerUp && ' · Runner-up ' + last.mandate.runnerUp}</p>
+                      <p className="text-[#FFCB75]">“I’ll {last.mandate.pledge} by Day {last.mandate.due}.”</p>
+                      {last.mandate.outcome && <p>Pledge {last.mandate.outcome} ·
+                        {' '}present supporters {last.mandate.outcome === 'kept' ? '+4' : '−3'} trust</p>}
+                    </div>
+                  )}
                   {steward && (
                     <p className="text-sm text-[#BEC9CD]">
                       {mayorPawn?.awayOnExpeditionId && <>{mayorPawn.name} is away. </>}

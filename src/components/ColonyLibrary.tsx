@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { DIRECTORS, SCENARIOS, TECH_TREE } from '../game/constants';
 import {
-  deleteSaveSlot, exportDamagedSlot, exportSaveJson, importColonyFile, listColonyLibrary,
+  accessSaves, deleteSaveSlot, exportDamagedSlot, exportSaveJson, importColonyFile, listColonyLibrary,
   loadPlayerLegacy, MAX_SAVE_SLOTS, togglePinSaveSlot, updatePlayerProfile,
   type ColonyLegacyArchive, type LibrarySlot,
 } from '../game/storage';
@@ -17,7 +17,7 @@ interface LibraryProps {
   slots: LibrarySlot[];
   onClose: () => void;
   onRefresh: () => void;
-  onContinue: (id: string) => void;
+  onContinue: (slot: LibrarySlot) => void;
   error: string;
 }
 
@@ -94,8 +94,14 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
     else show({ kind: view });
   }
 
-  function importData(file: string, copy = false) {
-    const result = importColonyFile(file, copy);
+  async function importData(file: string, copy = false) {
+    const token=pending.current;
+    setReading(true);
+    const result = await accessSaves(()=>token===pending.current ? importColonyFile(file,copy) : null)
+      .catch(()=>null);
+    if (pending.current !== token) return;
+    setReading(false);
+    if (!result) return setNotice('Could not access the save library. Check browser storage.');
     if (result.duplicate) {
       show({ kind: 'duplicate', name: result.duplicate, file });
       return;
@@ -114,7 +120,7 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
     setReading(true);
     try {
       const raw = await file.text();
-      if (pending.current === token) importData(raw);
+      if (pending.current === token) await importData(raw);
     } catch {
       setNotice('Cannot read this file. Try another JSON backup.');
     } finally {
@@ -147,10 +153,19 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
     }
   }
 
+  function modify(operation:()=>void) {
+    const token = pending.current;
+    if (reading) return;
+    setReading(true);
+    accessSaves(()=>{ if (pending.current === token) operation(); })
+      .catch(()=>setNotice('Could not update the library. Check browser storage.'))
+      .finally(()=>setReading(false));
+  }
+
   function remove(slot: LibrarySlot) {
     // Never apply a stale confirmation to a colony modified in another tab.
     const current = listColonyLibrary().find(s => s.colonyId === slot.colonyId);
-    if (!current || current.savedAt !== slot.savedAt || current.saveRevision !== slot.saveRevision ||
+    if (!current || current.savedAt !== slot.savedAt || current.saveRevision !== slot.saveRevision || current.saveToken !== slot.saveToken ||
         current.status !== slot.status || current.colonyName !== slot.colonyName) {
       onRefresh();
       return show({ kind: 'colonies' }, 'The save changed. Review the list before deleting.');
@@ -199,7 +214,7 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
                     <button type="button" className="library-row" disabled={reading} onClick={() => {
                       if (slot.status === 'unreadable') return show({ kind: 'actions', slot });
                       setNotice('');
-                      onContinue(slot.colonyId);
+                      onContinue(slot);
                     }}>
                       <Icon aria-hidden className={slot.pinned ? 'library-tint' : ''} />
                       <span><b>{slot.colonyName}</b>
@@ -225,7 +240,7 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
             </p>}
           <div className="entry-surface library-options">
             {page.slot.status !== 'unreadable' &&
-              <button type="button" onClick={() => pin(page.slot)}>
+              <button type="button" disabled={reading} onClick={() => modify(()=>pin(page.slot))}>
                 {page.slot.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}
                 {page.slot.pinned ? 'Unpin' : 'Pin'} colony
               </button>}
@@ -240,13 +255,13 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
         {page.kind === 'delete' && <>
           <p>Delete <strong>“{page.slot.colonyName}”</strong> and its local backup? This cannot be undone.</p>
           <button type="button" className="entry-secondary" onClick={back}>Cancel</button>
-          <button type="button" className="library-delete" onClick={() => remove(page.slot)}>
+          <button type="button" className="library-delete" disabled={reading} onClick={() => modify(()=>remove(page.slot))}>
             <Trash2 aria-hidden />Delete permanently
           </button>
         </>}
         {page.kind === 'duplicate' && <>
           <p>“{page.name}” already uses this save ID. Importing a copy keeps the original and its backup intact.</p>
-          <button type="button" className="entry-primary" onClick={() => importData(page.file, true)}>Import as copy</button>
+          <button type="button" className="entry-primary" disabled={reading} onClick={() => importData(page.file, true)}>Import as copy</button>
           <button type="button" className="entry-secondary" onClick={back}>Cancel</button>
         </>}
         {page.kind === 'legacy' && <>
@@ -289,16 +304,18 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
           <form onSubmit={e => {
             e.preventDefault();
             if (!name.trim()) return;
-            updatePlayerProfile({ playerName: name });
-            const current = loadPlayerLegacy();
-            if (current.playerName !== name.trim()) return setNotice('Cannot save the name. Check browser storage.');
-            setLegacy(current);
-            show({ kind: 'legacy' });
+            modify(()=>{
+              updatePlayerProfile({ playerName: name });
+              const current = loadPlayerLegacy();
+              if (current.playerName !== name.trim()) return setNotice('Cannot save the name. Check browser storage.');
+              setLegacy(current);
+              show({ kind: 'legacy' });
+            });
           }}>
             <label htmlFor="commander-name">Commander name</label>
             <input id="commander-name" type="text" maxLength={32} autoComplete="off" enterKeyHint="done"
               value={name} onChange={e => setName(e.target.value)} />
-            <button className="entry-primary" type="submit" disabled={!name.trim()}>Save name</button>
+            <button className="entry-primary" type="submit" disabled={reading || !name.trim()}>Save name</button>
           </form>
         )}
         {page.kind === 'archive' && <ArchiveDetails record={page.record} />}

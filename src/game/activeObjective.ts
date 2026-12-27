@@ -12,7 +12,8 @@ export function activeMilestone(state: GameState) {
   const name = projectLabel(plan);
   const gathering = plan.status === 'gathering';
   return {
-    step: plan.goal === 'desk' ? 3 : 1,
+    step: plan.goal === 'desk' ? 3 : plan.goal==='dorm'||plan.goal==='wood'?1:
+      plan.goal==='table'||plan.goal==='campfire'||plan.goal==='farm'?2:5,
     label: gathering ? (plan.goal === 'wood' ? 'Gather wood' : name + ' · Gather wood') : name,
     done: gathering ? Math.floor(state.resources.wood) : plan.completed,
     total: gathering ? plan.target : plan.total,

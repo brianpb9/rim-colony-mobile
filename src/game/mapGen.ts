@@ -1,3 +1,4 @@
+import { simulationRandom, simulationId } from './simulation';
 import { appearanceSeed, freezeAppearance, type HeroKey } from './character/appearance';
 import { mealCast, professions, trainCandidate } from './crew';
 import { newAutonomy } from './ai/planTypes';
@@ -35,7 +36,7 @@ import {
   WeaponType,
 } from './types';
 import { createInitialFactions, createWorldNodes } from './world/livingWorld';
-import { prepareLastMeal } from './story/campLife';
+import { prepareLastMeal, remember } from './story/campLife';
 import { initFirstLightState } from './story/firstLight';
 import { initStoryPrototypes } from './story/earlyPrototypes';
 
@@ -107,6 +108,8 @@ function smoothNoise(x: number, y: number, scale: number, seed: number): number 
 
 let idCounter = 1;
 export function uid(prefix: string): string {
+  const scoped = simulationId(prefix);
+  if (scoped) return scoped;
   idCounter += 1;
   return `${prefix}_${Date.now().toString(36)}_${idCounter}`;
 }
@@ -124,27 +127,27 @@ export function createColonist(
     preset && !usedNames.has(preset.name)
       ? preset.name
       : available.length > 0
-        ? available[Math.floor(Math.random() * available.length)]
+        ? available[Math.floor(simulationRandom() * available.length)]
         : `Settler ${index + 1}`;
   usedNames.add(name);
 
   const traitObj = preset
     ? { name: preset.trait, desc: preset.traitDesc }
-    : TRAIT_POOL[Math.floor(Math.random() * TRAIT_POOL.length)];
+    : TRAIT_POOL[Math.floor(simulationRandom() * TRAIT_POOL.length)];
   const maxHp = traitObj.name === 'Tough' ? 130 : 100;
   const backstory =
-    preset?.backstory ?? COLONIST_BACKSTORIES[Math.floor(Math.random() * COLONIST_BACKSTORIES.length)];
-  const age = preset?.age ?? 20 + Math.floor(Math.random() * 28);
+    preset?.backstory ?? COLONIST_BACKSTORIES[Math.floor(simulationRandom() * COLONIST_BACKSTORIES.length)];
+  const age = preset?.age ?? 20 + Math.floor(simulationRandom() * 28);
 
   const skills = {
-    shooting: 4 + Math.floor(Math.random() * 7),
-    melee: 3 + Math.floor(Math.random() * 7),
-    construction: 4 + Math.floor(Math.random() * 7),
-    mining: 4 + Math.floor(Math.random() * 7),
-    growing: 4 + Math.floor(Math.random() * 7),
-    cooking: 3 + Math.floor(Math.random() * 7),
-    medical: 3 + Math.floor(Math.random() * 7),
-    intellectual: 4 + Math.floor(Math.random() * 7),
+    shooting: 4 + Math.floor(simulationRandom() * 7),
+    melee: 3 + Math.floor(simulationRandom() * 7),
+    construction: 4 + Math.floor(simulationRandom() * 7),
+    mining: 4 + Math.floor(simulationRandom() * 7),
+    growing: 4 + Math.floor(simulationRandom() * 7),
+    cooking: 3 + Math.floor(simulationRandom() * 7),
+    medical: 3 + Math.floor(simulationRandom() * 7),
+    intellectual: 4 + Math.floor(simulationRandom() * 7),
   };
 
   const passions: Record<SkillKey, 0 | 1 | 2> = {
@@ -161,11 +164,11 @@ export function createColonist(
   const sorted = [...keys].sort((a, b) => skills[b] - skills[a]);
   passions[sorted[0]] = 2; // Burning passion
   passions[sorted[1]] = 1; // Interested
-  if (Math.random() < 0.65) passions[sorted[2]] = 1;
+  if (simulationRandom() < 0.65) passions[sorted[2]] = 1;
 
   const secretRoll =
-    Math.random() < 0.38
-      ? { ...SECRET_TRAITS[Math.floor(Math.random() * SECRET_TRAITS.length)], revealed: false }
+    simulationRandom() < 0.38
+      ? { ...SECRET_TRAITS[Math.floor(simulationRandom() * SECRET_TRAITS.length)], revealed: false }
       : undefined;
 
   const id = uid('col');
@@ -191,10 +194,10 @@ export function createColonist(
     bodyParts: createHealthyBodyParts(maxHp),
     lifeStats: createInitialLifeStats(1),
     lastDecisionTrace: [],
-    food: 84 + Math.random() * 12,
-    rest: 86 + Math.random() * 12,
-    joy: 80 + Math.random() * 14,
-    social: 76 + Math.random() * 16,
+    food: 84 + simulationRandom() * 12,
+    rest: 86 + simulationRandom() * 12,
+    joy: 80 + simulationRandom() * 14,
+    social: 76 + simulationRandom() * 16,
     comfort: 75,
     mood: 76,
     targetMood: 76,
@@ -243,7 +246,7 @@ export function createColonist(
     job: { type: 'idle', label: 'Idle' },
     carrying: null,
     facing: 0,
-    bobPhase: Math.random() * Math.PI * 2,
+    bobPhase: simulationRandom() * Math.PI * 2,
   };
 }
 
@@ -282,7 +285,7 @@ export function createDeer(x: number, y: number): Pawn {
     job: { type: 'idle', label: 'Grazing' },
     carrying: null,
     facing: 0,
-    bobPhase: Math.random() * Math.PI * 2,
+    bobPhase: simulationRandom() * Math.PI * 2,
   };
 }
 
@@ -295,9 +298,9 @@ export function generateCandidates(scenario: ScenarioType, count: number, avoid:
     const x = Math.floor(MAP_WIDTH/2) + i - half + 0.5;
     const y = Math.floor(MAP_HEIGHT/2) + 2.5;
     const pawn = createColonist(x, y, i, def.weapons[i%def.weapons.length], names);
-    pawn.appearanceSeed = Math.floor(Math.random()*0x100000000);
-    pawn.skinColor = SKIN_TONES[Math.floor(Math.random()*SKIN_TONES.length)];
-    pawn.hairColor = HAIR_COLORS[Math.floor(Math.random()*HAIR_COLORS.length)];
+    pawn.appearanceSeed = Math.floor(simulationRandom()*0x100000000);
+    pawn.skinColor = SKIN_TONES[Math.floor(simulationRandom()*SKIN_TONES.length)];
+    pawn.hairColor = HAIR_COLORS[Math.floor(simulationRandom()*HAIR_COLORS.length)];
     pawn.hasArmor = !!def.startArmor;
     return trainCandidate(pawn, def.pawnsCount === 1, undefined, true);
   });
@@ -421,7 +424,7 @@ export function createInitialGameState(
   }
   const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
-  const seed = Math.floor(Math.random() * 999999);
+  const seed = Math.floor(simulationRandom() * 999999);
   const w = MAP_WIDTH;
   const h = MAP_HEIGHT;
   const cx = Math.floor(w / 2);
@@ -481,7 +484,7 @@ export function createInitialGameState(
           } else if (r > 0.965) {
             natural = 'berry_bush';
             naturalHp = 60;
-            cropGrowth = 0.85 + Math.random() * 0.15;
+            cropGrowth = 0.85 + simulationRandom() * 0.15;
           }
         }
       }
@@ -705,7 +708,7 @@ export function createInitialGameState(
       ? 99
       : useFirstLight
         ? 98
-        : firstRoof ? 3 : Math.floor(Math.random() * 6);
+        : firstRoof ? 3 : Math.floor(simulationRandom() * 6);
   const alerts: GameAlert[] = [];
   const eventLog: string[] = [];
   const eventHistory: NonNullable<GameState['eventHistory']> = [];
@@ -1003,6 +1006,7 @@ export function createInitialGameState(
       nextWaveAt: 0,
       wavesSpawned: 0,
     },
+    simulation: firstRoof ? { rng: seed, sequence: 0, remainder: 0 } : undefined,
     nextEventAt: lastMeal || firstRoof ? 210 : useFirstLight ? 180 : 70,
     raidsDefeated: 0,
     gameOver: false,
@@ -1022,6 +1026,19 @@ export function createInitialGameState(
   }
   initStoryPrototypes(state, earlyStoryPrototypes, seed);
   if (lastMeal) prepareLastMeal(state);
+  // The link comes from the editor. Keep it on every start, even when
+  // the chef's special supper scene is disabled. Never infer from a name.
+  for (const student of state.pawns) {
+    const id = student.origin?.mentorId;
+    if (!id || student.faction !== 'colony' || id === student.id) continue;
+    const teacher = state.pawns.find(p => p.id === id && p.faction === 'colony');
+    if (!teacher) continue;
+    const arc = state.campLife?.arc;
+    if (arc && arc.cook === student.id && arc.patient === id) continue;
+    const lesson = 'life-mentor-' + student.id;
+    remember(state, student, teacher, lesson, teacher.name + ' was my mentor before we landed.', 8);
+    remember(state, teacher, student, lesson, 'I taught ' + student.name + ' before we landed.', 6);
+  }
 
   return state;
 }

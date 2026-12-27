@@ -146,7 +146,9 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     const idle = livingColonists.filter(
       (p) => !p.downed && !p.awayOnExpeditionId && p.job.type === 'idle'
     ).length;
-    const working = Math.max(0, livingColonists.length - away.length - idle - livingColonists.filter((p) => p.downed).length);
+    const working = livingColonists.filter(p=>!p.downed && !p.awayOnExpeditionId && !p.drafted &&
+      ['chop','mine','harvest','hunt','sow','build','repair','firefight','deconstruct','cook','research','haul',
+       'tend','rescue','clean','bury'].includes(p.job.type)).length;
 
     const avgMood =
       livingColonists.length > 0
