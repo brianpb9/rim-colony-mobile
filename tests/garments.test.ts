@@ -103,6 +103,75 @@ export function runGarmentTests(){
       check(!sunProtection(p),'wear removes heat protection');
     }
     {
+      const s=workshop(),[tailor,miner]=s.pawns;
+      saveStraw(s,9);
+      check(!requestLayer(s,miner,'mining'),'mining armor requires Pattern cutting');
+      s.research.unlocked.weaving=true;
+      check(requestLayer(s,miner,'mining') && fiberShort(s,'mining')===1 && !begin(s,tailor) &&
+        clothStock(s).fiber===9,'nine fiber cannot fund a five-cloth suit');
+      saveStraw(s,1);
+      check(begin(s,tailor),'the tenth fiber funds one mining suit');
+      for(let i=0;i<600 && tailor.job.tailoring?.spinning;i++)work(s,tailor,1);
+      const store=clothStock(s);
+      check(store.cloth===5 && store.fiber===0 && !store.tools?.length &&
+        tailor.job.targetX===23 && tailor.job.progressMax===9.75,
+        'five cloth woven before starting 13 seconds of sewing at a 25% time discount');
+      check(requestLayer(s,miner) && store.cloth===5 && !store.tools?.length &&
+        requestLayer(s,miner,'mining') && begin(s,tailor),'cancel before stitching keeps the cloth, not an item');
+      work(s,tailor);
+      const suit=store.tools?.[0];
+      check(suit?.kind==='mining' && suit.madeFor===miner.id && suit.maker===tailor.id &&
+        store.tools?.length===1 && !store.fiber && !store.cloth && !miner.workGear && !miner.sewingRequest,
+        'one stored suit costs exactly five cloth, charged once at completion');
+
+      // Compare actual tile progress and incoming hits on identical copies.
+      // Each probe uses the gear on the resident, never a second copy of it.
+      function progress(state:GameState,job:'mine'|'chop'){
+        const snap=structuredClone(state),p=snap.pawns[1],target=snap.tiles[15][19];
+        Object.assign(target,{natural:job==='mine'?'rock':'tree',naturalHp:100,designation:job});
+        p.roles.miner=true;p.priorities!.miner=1;
+        p.job={type:job,label:'Working',targetX:target.x,targetY:target.y,progress:0};
+        markGridDirty(snap);
+        for(let i=0;i<3;i++)stepSimulation(snap,1/30);
+        return 100-target.naturalHp;
+      }
+      function damage(state:GameState,job:'mine'|'idle',armored=false,hit=true){
+        const snap=structuredClone(state),p=snap.pawns[1],before=p.hp;
+        p.job={type:job,label:'Working'};
+        p.hasArmor=armored;
+        applyDamageToPawn(snap,p,hit?20:1,hit,hit?'Gunshot wound':'Blood loss');
+        return before-p.hp;
+      }
+      const normal=progress(s,'mine'),chop=progress(s,'chop');
+      check(normal>0 && chop>0 && damage(s,'mine')===20,'stored armor confers no protection');
+      check(changeWorkGear(s,miner,suit!.id) && !changeWorkGear(s,tailor,suit!.id) &&
+        !store.tools?.length,'only the wearer owns the suit');
+      const loaded=reload(s),wearer=loaded.pawns[1];
+      check(wearer.workGear?.id===suit!.id && !clothStock(loaded).tools?.length,'single mining suit survives reload');
+      check(Math.abs(progress(loaded,'mine')/normal-1.18)<1e-7 && progress(loaded,'chop')===chop &&
+        workGearRate(wearer)===1,'18% faster mining in the simulation, no boost for chopping or idling');
+      check(damage(loaded,'mine')===15 && damage(loaded,'idle')===18,
+        'physical hits reduced by 25% while mining and 10% elsewhere');
+      check(damage(loaded,'mine',true)===13 && damage(loaded,'idle',true)===13 &&
+        damage(s,'mine',true)===13,'body armor takes precedence without stacking');
+      check(damage(loaded,'mine',false,false)===1,'a mining suit cannot reduce blood loss');
+      saveStraw(loaded,8);
+      const maker=loaded.pawns[0];
+      check(requestLayer(loaded,wearer,'vest') && begin(loaded,maker),'order a padded vest for the same wearer');
+      work(loaded,maker);
+      const tools=clothStock(loaded).tools!;
+      const vest=tools.find(x=>x.kind==='vest');
+      check(vest && changeWorkGear(loaded,wearer,vest.id) && tools.length===1 && tools[0].id===suit!.id,
+        'swapping to the vest returns the suit exactly once');
+      check(Math.abs(damage(loaded,'mine')-17.6)<1e-7 && progress(loaded,'mine')===normal,
+        'only the padded vest applies after the swap, with no retained mining speed');
+      check(changeWorkGear(loaded,wearer,suit!.id) && changeWorkGear(loaded,wearer) &&
+        !changeWorkGear(loaded,wearer) && tools.length===2 && new Set(tools.map(t=>t.id)).size===2,
+        're-equip and remove without duplicating either item');
+      check(progress(loaded,'mine')===normal && damage(loaded,'mine')===20 && damage(loaded,'idle')===20,
+        'unequipping removes all mining speed and protection');
+    }
+    {
       const s=workshop(),[p,q]=s.pawns;
       s.research.unlocked.weaving=true;
       for(const kind of Object.keys(kitPatterns) as KitKind[]){

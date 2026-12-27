@@ -139,7 +139,7 @@ function CopyAdvice({s}:{s:GameState}){
     <p role="status">{msg}</p>
   </details>
 }
-export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
+export function ColonyBrain({s,settings=false,startPilot}:{s:GameState;settings?:boolean;startPilot?:()=>void}){
   const [,draw]=useReducer(n=>n+1,0);
   useEffect(()=>{redraw.set(s,draw);return ()=>{redraw.delete(s)}},[s]);
   const connection=useSyncExternalStore(subscribeLink,linkView);
@@ -166,7 +166,7 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
       <strong className="text-[15px] text-[#f7c36e]">Colony brain</strong>
       <span className="text-[#aae5c7] font-bold">{phone&&(Number.isFinite(phone.next)&&phone.used<6||phone.pending)?phone.kind+' on':on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
     </div>
-    {settings&&!mac&&!on&&location.hostname!=='appassets.androidplatform.net'&&<PhoneBrain s={s} reset={()=>stopCouncil(s)} update={draw}/>}
+    {settings&&!mac&&!on&&location.hostname!=='appassets.androidplatform.net'&&<PhoneBrain s={s} startPilot={startPilot} reset={()=>stopCouncil(s)} update={draw}/>}
     {settings&&!phone&&!local&&<p className="text-[#c1d1d5] text-xs pt-2">Other options · AI apps require copy and paste. Live requires a Mac.</p>}
     {settings&&allowPair&&!phone&&<div className="grid grid-cols-2 gap-1.5">
       {(['apps','live'] as const).map(id=><button key={id} type="button" aria-pressed={mode===id}

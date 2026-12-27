@@ -72,8 +72,8 @@ const cors = {
 
 // Every external URL terminates here. Even the sign-in popup is a dummy page.
 // No external server, Mac companion, local account, browser profile or clipboard.
-async function network(context, mode, calls, errors, team) {
-  let signedIn = false, release;
+async function network(context, mode, calls, errors, team, sessions) {
+  let signedIn = false, release, owner;
   const pending = new Promise(resolve=>{ release=resolve; });
   const edition = mode==='mac'?'<meta name="rimfront-local-brain" content="codex">':
     mode==='subscription'?'<meta name="rimfront-device" content="local">':'';
@@ -84,6 +84,9 @@ async function network(context, mode, calls, errors, team) {
     const answer = {choice:0,reason:fakeReason};
     try {
       assert(!dest.href.includes(token), 'Credential in URL');
+      const session = req.headers()['x-rimfront-session'];
+      assert(!session || (local && dest.pathname.startsWith('/device/')), 'Session left the local service');
+      assert(![...sessions].some(s=>dest.href.includes(s)),'Session in URL');
       if (dest.hostname==='fonts.googleapis.com' && req.resourceType()==='stylesheet')
         return route.fulfill({contentType:'text/css', body:''});
       if (dest.href===authPage && mode==='subscription') {
@@ -93,17 +96,24 @@ async function network(context, mode, calls, errors, team) {
         return route.fulfill({contentType:'text/html', body:'Mock sign-in complete'});
       }
       if (local && dest.pathname.startsWith('/device/') && mode==='subscription') {
-        if (method==='GET' && dest.pathname==='/device/status') return reply({connected:signedIn,
-          models:signedIn ? [{slug:models[1],display_name:'GPT-6 Luna'}] : []});
+        assert(/^[0-9a-f]{64}$/.test(session),'Missing tab session');
+        sessions.add(session);
+        const connected = signedIn && session===owner;
+        if (method==='GET' && dest.pathname==='/device/status') return reply({connected,
+          active:connected?'Account 2':null, accounts:['Account 1','Account 2'],used:0,
+          models:connected ? [{slug:models[1],display_name:'GPT-6 Luna'}] : []});
         assert.equal(method,'POST');
         if (dest.pathname==='/device/login') {
+          owner=session;
           calls.push('login');
           return reply({url:authPage});
         }
+        assert(owner===session,'Mismatched tab session');
         if (dest.pathname==='/device/logout') {
           calls.push('logout');
+          if (process.env.LOGOUT_CASE==='offline') return route.abort('failed');
           signedIn=false;
-          return reply({});
+          return reply({closed:true},process.env.LOGOUT_CASE==='revoke'?502:200);
         }
         assert(signedIn && dest.pathname==='/device/respond');
         assert(!req.postData().match(/Quiet Finch|Shy Bird|private-peer|Private camp|col_my/));
@@ -207,12 +217,14 @@ async function run(browser, width, mode) {
     };
   });
   const team = width===768 && (mode==='control'||mode==='api');
-  const release = await network(context, mode, calls, errors, team);
+  const sessions=new Set();
+  const release = await network(context, mode, calls, errors, team, sessions);
   async function checkStorage() {
     const state = await context.storageState({indexedDB:true});
     const ephemeral = await p.evaluate(()=>JSON.stringify(sessionStorage));
     const data = JSON.stringify(state)+ephemeral;
     assert(!data.includes(token),'Credential in browser storage');
+    assert(![...sessions].some(s=>data.includes(s)),'Session in browser storage');
     assert(!data.includes(fakeReason),'Provider reply saved');
     assert(!await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),'Horizontal overflow');
   }
@@ -258,12 +270,14 @@ async function run(browser, width, mode) {
       await popup.waitForLoadState();
       await p.bringToFront();
       await field('ChatGPT leader model').waitFor({timeout:11000});
+      assert((await brain.innerText()).includes('ChatGPT · Account 2'));
       await field('ChatGPT leader model').selectOption(models[1]);
       await field('ChatGPT crew model').selectOption('local');
       assert.deepEqual(calls,['login','popup']);
       await tap('Enable ChatGPT adviser');
       await p.getByText(fakeReason,{exact:false}).first().waitFor();
       assert.deepEqual(calls,['login','popup','subscription']);
+      assert((await brain.innerText()).includes('ChatGPT · Account 2'));
       await shot('accepted');
     }
     if (['api','limited','cancel'].includes(mode)) {
@@ -343,6 +357,11 @@ async function run(browser, width, mode) {
     if (mode==='subscription') {
       await settings();
       await tap('Disconnect ChatGPT');
+      if(process.env.LOGOUT_CASE==='offline'){
+        await p.getByText(/Sign-out unconfirmed/).waitFor();
+        assert(!(await brain.innerText()).includes('Signed out locally.'));
+      }else if(process.env.LOGOUT_CASE==='revoke')await p.getByText(/Remote revocation unconfirmed/).waitFor();
+      else await button('Sign in with ChatGPT').waitFor();
       assert.deepEqual(calls,['login','popup','subscription','logout']);
     }
     if (mode==='api') {

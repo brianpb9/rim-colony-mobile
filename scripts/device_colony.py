@@ -245,21 +245,25 @@ class Device:
         self.registry = Registry(directory)
         self.lock = threading.Lock()
         self.pending = self.account = None
-        self.failed = False
+        self.failed = None
         self.busy = False
 
-    def login(self, body):
+    def login(self, body, owner):
         require(isinstance(body, dict) and set(body) <= {'account'})
         with self.lock:
+            # Each authorization has a fresh, tab-private capability. Do not
+            # replace an existing grant with another identity on the same ID.
+            require(not self.account or self.account['owner'] != owner)
+            require(not self.pending or self.pending['owner'] != owner)
             reg = self.registry
             if not reg.file.exists():
                 reg.save([])
             labels = reg.labels()
             label = body.get('account', labels[0] if labels else 'new')
             prior = reg.accounts[labels.index(label)] if label != 'new' else None
-            ticket = {'prior': prior, 'nonce': secrets.token_urlsafe(32), 'state': secrets.token_urlsafe(32),
+            ticket = {'owner': owner, 'prior': prior, 'nonce': secrets.token_urlsafe(32), 'state': secrets.token_urlsafe(32),
                       'verifier': secrets.token_urlsafe(64), 'until': time.monotonic()+216, 'used': False}
-            self.pending, self.failed = ticket, False
+            self.pending, self.failed = ticket, None
             digest = hashlib.sha256(ticket['verifier'].encode()).digest()
             params = {'client_id': prior['client'] if prior else DYNAMIC, 'ext_agent_host_id': reg.host,
                       'response_type': 'code', 'redirect_uri': CALLBACK, 'scope': SCOPES,
@@ -290,7 +294,7 @@ class Device:
                 'grant_type': 'authorization_code', 'redirect_uri': CALLBACK, 'resource': API,
                 'code_verifier': ticket['verifier']})
             sub = verify(credentials['id_token'], client, ticket['nonce'])
-            session = {'client': client, 'refresh': credentials.get('refresh_token'), 'used': 0}
+            session = {'owner': ticket['owner'], 'client': client, 'refresh': credentials.get('refresh_token'), 'used': 0}
             require(not prior or prior['sub'] == sub)
             require({'openid', 'resource.invoke', 'chatgpt.tokens.use.direct'} <= set(credentials['scope'].split()))
             require(credentials['token_type'].lower() == 'bearer' and integer(credentials['expires_in'], 1, 86400*365))
@@ -316,25 +320,27 @@ class Device:
         except Exception:
             with self.lock:
                 if self.pending is ticket:
-                    self.pending, self.failed = None, True
+                    self.pending, self.failed = None, ticket['owner']
             revoke(session)
             return False
 
-    def status(self):
+    def status(self, owner):
         with self.lock:
             if self.pending and self.pending['until'] <= time.monotonic():
-                self.pending, self.failed = None, True
+                self.pending, self.failed = None, self.pending['owner']
             account = self.account
-            connected = bool(account and not self.pending and time.monotonic() < account['until'])
-            return {'connected':connected, 'accounts':self.registry.labels(), 'failed':self.failed,
+            connected = bool(account and secrets.compare_digest(account['owner'], owner)
+                             and time.monotonic() < account['until'])
+            return {'connected':connected, 'accounts':self.registry.labels(), 'failed':self.failed == owner,
+                    'used':account['used'] if connected else 0,
                     'active':account['label'] if connected else None,
                     'models':account['models'] if connected else []}
 
-    def respond(self, body):
+    def respond(self, body, owner):
         obj, payload = briefing(body)
         with self.lock:
             account = self.account
-            require(account and not self.pending and not self.busy and account['used'] < 6)
+            require(account and secrets.compare_digest(account['owner'], owner) and not self.busy and account['used'] < 6)
             require(time.monotonic() < account['until'])
             require(body['model'] in [m['slug'] for m in account['models']])
             if 'candidates' in obj:
@@ -344,7 +350,7 @@ class Device:
             account.pop('job', None)
         try:
             choices = obj.get('options') or obj['candidates']
-            current = lambda: self.account is account and not self.pending and time.monotonic() < account['until']
+            current = lambda: self.account is account and time.monotonic() < account['until']
             with request(API+'/responses', body=payload, bearer=account['access'], stream=True) as response:
                 text = stream_answer(response, len(choices), current)
             with self.lock:
@@ -357,11 +363,16 @@ class Device:
             with self.lock:
                 self.busy = False
 
-    def logout(self):
+    def logout(self, owner=None):
+        # Only the server shutdown path may clear another tab's grant.
         with self.lock:
-            old = self.account
-            self.pending = self.account = None
-            self.failed = False
+            old = None
+            if self.account and (owner is None or secrets.compare_digest(self.account['owner'], owner)):
+                old, self.account = self.account, None
+            if self.pending and (owner is None or secrets.compare_digest(self.pending['owner'], owner)):
+                self.pending = None
+            if owner is None or self.failed == owner:
+                self.failed = None
         return revoke(old)
 
 
@@ -430,14 +441,16 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ('/device/status','/device/login','/device/logout','/device/respond'):
             return self.send(404)
         origins = self.headers.get_all('Origin')
+        owners = self.headers.get_all('X-RimFront-Session') or []
         if (target.query or self.headers.get_all('X-RimFront') != ['1'] or
+                len(owners) != 1 or not re.fullmatch('[a-f0-9]{64}', owners[0]) or
                 (origins != [ORIGIN] and (not get or origins)) or
                 self.headers.get('Sec-Fetch-Site','same-origin') != 'same-origin'):
             return self.send(403)
         if get != (path == '/device/status'):
             return self.send(405)
         if get:
-            result = device.status()
+            result = device.status(owners[0])
         else:
             lengths = self.headers.get_all('Content-Length') or []
             if self.headers.get_content_type() != 'application/json' or len(lengths)!=1:
@@ -447,11 +460,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(413)
             data = json.loads(self.rfile.read(size))
             if path == '/device/login':
-                result = device.login(data)
+                result = device.login(data, owners[0])
             elif path == '/device/logout':
-                return self.send(200 if device.logout() else 502, b'{}')
+                return self.send(200 if device.logout(owners[0]) else 502, b'{"closed":true}')
             else:
-                result = device.respond(data)
+                result = device.respond(data, owners[0])
         return self.send(200, stringify(result).encode())
 
     def do_GET(self):

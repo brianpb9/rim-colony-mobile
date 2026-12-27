@@ -46,6 +46,7 @@ class LocalTest(unittest.TestCase):
         (root/'secret.txt').write_text('unserved')
         self.directory = Path(tmp.name)/'private'
         self.network = []
+        self.tab = os.urandom(32).hex()
         self.problems = []
         self.auth = self.issued = None
         self.claim = {}
@@ -137,10 +138,14 @@ class LocalTest(unittest.TestCase):
             conn.close()
 
     def device(self, path, body=None, expected=200):
-        headers = {'Content-Type':'application/json','X-RimFront':'1','Origin':app.ORIGIN}
-        return json.loads(self.http('/device/'+path,body,headers,expected) or '{}')
+        headers = {'Content-Type':'application/json','X-RimFront':'1','Origin':app.ORIGIN,
+                   'X-RimFront-Session':self.tab}
+        data=self.http('/device/'+path,body,headers,expected)
+        self.assertNotIn(self.tab.encode(),data)
+        return json.loads(data or '{}')
 
     def login(self, **body):
+        self.tab = os.urandom(32).hex()
         dest=urlsplit(self.device('login',body)['url'])
         self.assertEqual(dest.geturl().split('?')[0],app.AUTHORIZE)
         self.auth=dict(parse_qsl(dest.query))
@@ -171,7 +176,10 @@ class LocalTest(unittest.TestCase):
                         {'X-RimFront':'1','Origin':app.ORIGIN,'Sec-Fetch-Site':'cross-site'}]:
             self.http('/device/login',{},headers,403)
         self.http('/device/status',expected=403)
-        self.http('/device/status',headers={'X-RimFront':'1'})
+        for bad in ('','xyz','a'*63,'b'*65):
+            self.http('/device/status',headers={'X-RimFront':'1','X-RimFront-Session':bad},expected=403)
+        self.http('/device/status',headers={'X-RimFront':'1'},expected=403)
+        self.http('/device/status',headers={'X-RimFront':'1','X-RimFront-Session':self.tab})
         self.assertFalse(self.network)
         self.assertFalse(self.directory.exists())
 
@@ -251,6 +259,49 @@ class LocalTest(unittest.TestCase):
         self.assertTrue(self.device('status')['failed'])
         self.assertNotIn(app.API+'/models',self.network)
 
+    def test_two_tabs_and_stale_account(self):
+        self.login()
+        first = self.tab
+        self.finish()
+        self.device('login',{'account':'new'},400)
+        self.device('respond',BODY)
+        self.assertEqual(self.device('status')['used'],1)
+        self.tab = os.urandom(32).hex()
+        private = self.device('status')
+        self.assertEqual((private['active'], private['models'], private['used']),(None, [], 0))
+        self.device('respond',BODY,400)
+        self.device('logout',{})
+        self.assertEqual(self.revoked,0)
+        self.login(account='new')
+        second = self.tab
+        self.tab = first
+        self.assertTrue(self.device('status')['connected'])
+        self.claim={'sub':'other'}
+        self.finish(client='oaiapp_second')
+        self.assertEqual(self.revoked,1)
+        self.assertFalse(self.device('status')['connected'])
+        self.device('respond',BODY,400)
+        self.device('logout',{})
+        self.tab = second
+        self.assertEqual(self.device('status')['active'],'Account 2')
+        self.assertEqual(self.device('status')['used'],0)
+        self.assertEqual(self.network.count(app.API+'/responses'),1)
+        self.assertEqual(self.revoked,1)
+        self.device('respond',BODY)
+        self.assertNotIn(self.tab,(self.directory/'registrations.json').read_text())
+        self.device('logout',{})
+        self.assertEqual(self.revoked,2)
+
+    def test_foreign_tab_cannot_cancel_login(self):
+        self.login()
+        owner=self.tab
+        self.tab=os.urandom(32).hex()
+        self.device('logout',{})
+        self.finish()
+        self.assertFalse(self.device('status')['connected'])
+        self.tab=owner
+        self.assertTrue(self.device('status')['connected'])
+
     def test_restrict_jobs_and_reject_partial_stream(self):
         self.login()
         self.finish()
@@ -282,7 +333,7 @@ class LocalTest(unittest.TestCase):
         self.login()
         self.finish()
         self.fail_revoke=True
-        self.device('logout',{},502)
+        self.assertEqual(self.device('logout',{},502),{'closed':True})
         self.assertFalse(self.device('status')['connected'])
 
 

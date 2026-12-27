@@ -5,15 +5,24 @@ import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneMode
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
-type Link={kind:Kind;key:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+type Link={kind:Kind;key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
 const links=new WeakMap<GameState,Link>();
 const device=()=>location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const limit=6;
-async function local(op:'status'|'login'|'respond'|'logout',body?:unknown,signal?:AbortSignal){
+// Fresh per authorization, private to this document. Never use sessionStorage:
+// browsers can copy it into a duplicated tab.
+let tab='';
+const freshTab=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+async function local(op:'status'|'login'|'respond'|'logout',body?:unknown,signal?:AbortSignal,owner=tab){
   if(!device())throw Error('Local edition required.');
+  if(!owner)owner=tab=freshTab();
   const r=await fetch('/device/'+op,{method:op==='status'?'GET':'POST',signal,mode:'same-origin',cache:'no-store',redirect:'error',
-    credentials:'omit',referrerPolicy:'same-origin',headers:{'Content-Type':'application/json','X-RimFront':'1'},
+    credentials:'omit',referrerPolicy:'same-origin',headers:{'Content-Type':'application/json','X-RimFront':'1','X-RimFront-Session':owner},
     body:op==='status'?undefined:JSON.stringify(body??{})});
+  if(op==='logout'){
+    if((r.ok||r.status===502)&&(await r.json()).closed===true)return {revoked:r.ok};
+    throw Error('Logout not confirmed.');
+  }
   if(!r.ok)throw Object.assign(new Error('ChatGPT plan unavailable.'),{status:r.status});
   return r.json();
 }
@@ -44,7 +53,7 @@ export function tickPhone(s:GameState){
   x.next=performance.now()+300000;
   const timer=setTimeout(()=>req.abort(),60000);
   const request=x.kind==='API'?requestPhoneOpenAI(x.key,body,req.signal,reserve):
-    requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal)).text,req.signal,reserve);
+    requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
     const accepted=active()&&acceptLiveAdvice(s,brief,a.choice,a.reason,a.worker);
@@ -65,24 +74,39 @@ const box='rounded-xl bg-[#17272d] border border-[#42555c] p-3 space-y-2 min-w-0
 const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 ';
 const field='block w-full min-w-0 max-w-full rounded-lg bg-[#24383f] p-2 min-h-11 border border-white/20 text-base';
 type Model={slug:string;display_name:string};
-export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:()=>void}){
+export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
   const [accounts,setAccounts]=useState<string[]>([]),[selected,choose]=useState('');
   const [show,setShow]=useState(false),[plan,setPlan]=useState(false);
   const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
   const [list,options]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
   const [leader,pick]=useState(''),[crew,pickCrew]=useState('local');
+  const [account,identify]=useState<{owner:string;label:string;used:number}>();
+  const [closing,setClosing]=useState(false),[warning,warn]=useState('');
   const attempt=useRef<AbortController|undefined>(undefined);
+  const signing=useRef('');
   const link=phoneLink(s),enabled=handsFreeActive(s);
   const init=(k:Kind,models:Model[])=>{
     method(k);options(models);pick(models[0]?.slug??'');pickCrew('local');
-    setMsg(models.length?'Access checked. Confirm the models below.':'No compatible models. Check your access.');
+    setMsg(models.length?'Models found. Choose a leader and an optional crew model.':'No compatible models. Check your access.');
+  };
+  const restore=(info:{active:string;used:number;models:Model[]},owner:string)=>{
+    if(owner!==tab||typeof info.active!=='string'||!/^Account [0-9]+$/.test(info.active)||
+      !Number.isInteger(info.used)||info.used<0||info.used>limit||!Array.isArray(info.models))return false;
+    const models=info.models.filter(m=>validPhoneModel(m.slug)&&typeof m.display_name==='string');
+    if(!models.length)return false;
+    identify({owner,label:info.active,used:info.used});
+    init('ChatGPT',models);
+    return true;
   };
   useEffect(()=>{
     const t=setInterval(update,550);
-    return ()=>{clearInterval(t);attempt.current?.abort()};
+    return ()=>{
+      clearInterval(t);attempt.current?.abort();
+      if(signing.current)void local('logout',{},undefined,signing.current).catch(()=>{});
+    };
   },[update]);
   useEffect(()=>{
-    if(!device()||busy||link||list.length||show)return;
+    if(!device()||busy||closing||link||list.length||show)return;
     const req=new AbortController();
     void local('status',undefined,req.signal).then(r=>{
       if(req.signal.aborted)return;
@@ -90,12 +114,12 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
         const labels=r.accounts.filter((a:unknown)=>typeof a==='string'&&/^Account [0-9]+$/.test(a));
         setAccounts(labels);choose(labels.includes(r.active)?r.active:labels[0]??'');
       }
-      if(r.connected&&Array.isArray(r.models))init('ChatGPT',r.models.filter((m:Model)=>validPhoneModel(m.slug)&&typeof m.display_name==='string'));
+      if(r.connected)restore(r,tab);
     }).catch(()=>{});
     return ()=>req.abort();
-  },[busy,link,list.length,show]);
+  },[busy,closing,link,list.length,show]);
   function cancel(){
-    attempt.current?.abort();setBusy(false);setKey('');options([]);setMsg('');setShow(false);
+    attempt.current?.abort();setBusy(false);setKey('');options([]);identify(undefined);setMsg('');setShow(false);
   }
   async function check(){
     const request=attempt.current=new AbortController();
@@ -108,47 +132,73 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
   }
   async function signIn(){
     cancel();
+    warn('');
     const request=attempt.current=new AbortController();
     const popup=window.open('about:blank','_blank');
     if(!popup){setMsg('Allow pop-ups for this local game, then try again.');return}
     popup.opener=null;
+    const owner=signing.current=tab=freshTab();
     setBusy(true);setMsg('Complete ChatGPT sign-in and allow plan usage, then return here.');
     try{
-      const r=await local('login',selected?{account:selected}:{},request.signal);
+      const r=await local('login',selected?{account:selected}:{},request.signal,owner);
       const u=new URL(r.url);
       if(u.origin!=='https://auth.openai.com'||u.pathname!=='/api/accounts/authorize'||u.username||u.password)throw Error();
       popup.location.replace(u.href);
       for(let i=0;i<180&&!request.signal.aborted;i++){
         await new Promise(r=>setTimeout(r,1200));
-        const info=await local('status',undefined,request.signal);
+        const info=await local('status',undefined,request.signal,owner);
+        if(request.signal.aborted)return;
         if(info.failed)break;
         if(info.connected){
-          init('ChatGPT',info.models.filter((m:Model)=>validPhoneModel(m.slug)&&typeof m.display_name==='string'));
+          if(!restore(info,owner))throw Error();
           return;
         }
       }
       throw Error();
-    }catch{if(!request.signal.aborted)setMsg('Sign-in not completed. Check plan access or try again.')}
-    finally{if(!request.signal.aborted)setBusy(false)}
+    }catch{if(!request.signal.aborted){
+      setMsg('Sign-in not completed. Check plan access or try again.');
+      await endSession(owner);
+    }}
+    finally{if(signing.current===owner)signing.current='';if(!request.signal.aborted)setBusy(false)}
+  }
+  async function endSession(owner:string){
+    signing.current='';
+    setClosing(true);
+    try{
+      const result=await local('logout',{},undefined,owner);
+      if(tab===owner)tab='';
+      warn(result.revoked?'':'Signed out locally. Remote revocation unconfirmed. Check ChatGPT settings.');
+    }catch{
+      warn('Sign-out unconfirmed. Stop the local Python service and check ChatGPT settings.');
+    }finally{setClosing(false)}
   }
   function stop(){
-    const logout=(link?.kind??kind)==='ChatGPT';
+    const owner=link?.owner||account?.owner||signing.current;
     cancel();stopPhone(s);update();
-    if(logout)void local('logout').catch(()=>setMsg('Signed out locally. Remote revocation unconfirmed. Check ChatGPT settings.'));
+    if(owner)void endSession(owner);
   }
   function start(){
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
+    if(kind==='ChatGPT'&&(!account||account.owner!==tab||account.used>=limit))return;
     reset();
-    links.set(s,{kind,key:kind==='API'?key.trim():'',leader,crew,grant:s.living!.sessions,used:0,next:0,message:'Waiting for safe work.'});
+    links.set(s,{kind,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
     cancel();tickPhone(s);update();
   }
   const status=link?link.used+' / '+limit+' requests · '+link.message+(!link.pending&&link.used>=limit?' Limit reached. Local AI continues.':''):msg;
   return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0">
-    {link?<div className={box}>
-      <b className="text-[#f6c987]">{link.kind} · {link.leader}</b>
-      <p>Crew · {link.crew==='local'?'Local AI':link.crew}</p>
+    {!enabled&&startPilot&&!closing&&!busy&&<div className={box}>
+      <b className="text-[#f6c987]">Autopilot is off</b>
+      <p>Let residents build, assign work and handle threats. Automatic advice needs Autopilot. No AI request is sent until you enable an adviser.</p>
+      <button className={btn+'rim-btn-steel'} onClick={startPilot}>Start Autopilot here</button>
+    </div>}
+    {warning&&<p role="alert" className="text-amber-200">{warning}</p>}
+    {closing?<p role="status">Signing out of ChatGPT…</p>:link?<div className={box}>
+      <b className="break-all text-[#f6c987]">{link.kind} · {link.leader}</b>
+      {link.label&&<p>ChatGPT · {link.label}</p>}
+      <p className="break-all">Crew · {link.crew==='local'?'Local AI':link.crew}</p>
       <button className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
     </div>:list.length?<div className={box}>
+      {account&&<p>ChatGPT · {account.label} · {limit-account.used} requests left</p>}
       <label className="block">Leader · selects a job
         <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>pick(e.target.value)}>
           {list.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>)}
@@ -163,13 +213,13 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
       <p className="text-[#bfcdcd]">Shares stock totals, job options and anonymous worker scores. One decision every 5 minutes at most, up to 6 model requests this session. Emergencies stay local.</p>
       <p>{kind==='API'?'Uses your paid OpenAI API balance.':'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}
-      <button disabled={!enabled} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
+      <button disabled={!enabled||account?.used===limit} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
       <button className={btn+'rim-btn-steel'} onClick={stop}>Cancel connection</button>
     </div>:<>
       <section className={box}>
         <strong className="text-[#f7c36e]">ChatGPT subscription</strong>
         {device()?<>
-          <p>Sign in on this device and authorize plan usage. No API key or Mac required.</p>
+          <p>Sign in on this device and authorize plan usage. Signing in replaces any other tab’s ChatGPT session.</p>
           {!!accounts.length&&<label className="block">ChatGPT registration
             <select className={field} value={selected} disabled={busy} onChange={e=>choose(e.target.value)}>
               {accounts.map(a=><option key={a}>{a}</option>)}<option value="new">Add another account</option>
@@ -177,23 +227,24 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
           </label>}
           <button disabled={busy} className={btn+'bg-white text-black'} onClick={signIn}>Sign in with ChatGPT</button>
         </>:<>
-          <p>This website cannot use a ChatGPT subscription. The personal edition requires a local Python service.</p>
+          <p>ChatGPT plan access is not available on this website yet. Sign in from the personal edition with its local service.</p>
           <button aria-expanded={plan} className={btn+'rim-btn-steel'} onClick={()=>setPlan(!plan)}>Use a ChatGPT plan</button>
           {plan&&<p>Start the personal edition on the same device and open http://127.0.0.1:18767/ in its browser. Open Colony AI there, choose Sign in with ChatGPT, and allow plan usage. Use Export save to move a colony. Never paste login codes here.</p>}
         </>}
       </section>
       <section className={box}>
         <strong className="text-[#f7c36e]">OpenAI API</strong>
-        <p>Automatic advice on this device. API billing is separate from ChatGPT.</p>
+        <p>Connect on this phone or tablet. No Mac required. API billing is separate from ChatGPT.</p>
         {show?<>
           <p className="text-xs text-[#f4cd9a]">Use a restricted personal key on a trusted device. Page scripts and extensions could read it. Sent only to OpenAI and kept only in this tab until disconnected or reloaded. Grant Models read and Responses write access only.</p>
+          <p className="text-xs">Check key only lists models. Paid requests start after you enable advice and two safe jobs are available.</p>
           <label className="block">OpenAI API key
-            <input className={field} type="password" aria-label="OpenAI API key" value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" disabled={busy} onChange={e=>setKey(e.target.value)}/>
+            <input className={field} type="password" aria-label="OpenAI API key" value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
           </label>
           <button className={btn+'rim-btn-brass'} disabled={busy||!key.trim()} onClick={check}>Check key</button>
         </>:<button className={btn+'rim-btn-brass'} disabled={busy} onClick={()=>setShow(true)}>Connect API</button>}
       </section>
-      {(busy||show)&&<button className={btn+'rim-btn-steel'} onClick={()=>{if(busy&&!show)void local('logout').catch(()=>{});cancel()}}>Cancel connection</button>}
+      {(busy||show)&&<button className={btn+'rim-btn-steel'} onClick={busy&&!show?stop:cancel}>Cancel connection</button>}
     </>}
     <p data-testid="phone-status" className="text-[#abdfca] break-words" role="status">{status}</p>
   </div>

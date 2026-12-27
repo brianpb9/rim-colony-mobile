@@ -1207,7 +1207,7 @@ export function App() {
     setPlansOpen(true);
   };
   const persistPlan = () => { performSave(true); forceUiSync(); };
-  const runPilot = () => {
+  const runPilot = (keepSettings=false) => {
     if (state.gameOver || state.victory || saveConflict || document.hidden) return;
     sound.unlock();
     if(!activateAutopilot(state)) {showToast('Autopilot unavailable for this colony.',false);return;}
@@ -1219,7 +1219,7 @@ export function App() {
     setResearchTradeTab(null);
     setWorldTab(null);
     setGuideOpen(false);
-    setSettingsOpen(false);
+    if(!keepSettings)setSettingsOpen(false);
     setMoreOpen(false);
     setStoryCardOpen(false);
     if(plansOpen)closePlans();
@@ -1557,7 +1557,7 @@ export function App() {
 
           {/* The speed menu also contains Autopilot preferences and the session report. */}
           <div className={`flex items-center shrink-0 ${isNarrow ? 'gap-0.5' : 'gap-1'}`}>
-            {!state.gameOver && !state.victory && <PilotControls s={state} begin={runPilot} stop={takeColony} speed={handleSetSpeed} save={persistPlan}/>}
+            {!state.gameOver && !state.victory && <PilotControls s={state} begin={()=>runPilot()} stop={takeColony} speed={handleSetSpeed} save={persistPlan}/>}
             <button
               type="button"
               onClick={() => handleSetSpeed(state.speed === 0 ? (state.lastActiveSpeed ?? 1) : 0)}
@@ -4172,7 +4172,7 @@ export function App() {
               </button>
             </div>
 
-            {settingsOpen==='production'?<Production key={station} initial={station} s={state} save={persistPlan}/>:settingsOpen==='release'?<ReleaseNotes/>:<ColonyBrain key={state.colonyId} s={state} settings/>}
+            {settingsOpen==='production'?<Production key={station} initial={station} s={state} save={persistPlan}/>:settingsOpen==='release'?<ReleaseNotes/>:<ColonyBrain key={state.colonyId} s={state} settings startPilot={()=>runPilot(true)}/>}
             {settingsOpen===true&&<>
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
@@ -4311,7 +4311,7 @@ export function App() {
       {(hasBlockingDecision || (delegatedSession && state.pendingEvent?.kind==='traveler_offer' &&
         state.pendingEvent.id!==dismissedProfile)) && (
         <EventDecisionModal
-          onAuto={runPilot}
+          onAuto={()=>runPilot()}
           event={state.pendingEvent}
           raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
           colonySilver={state.resources.silver}
