@@ -372,6 +372,17 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     [selectedNode, state]
   );
 
+  const kin = state.care?.kin;
+  const mission = state.owedLifeArc;
+  const kinReport = kin && mission && kin.arc===mission.id && kin.owner===mission.savedId &&
+    ['quest_offered','promised','delayed'].includes(mission.stage) && kin.report &&
+    state.worldNodes?.some(n=>n.id===mission.nodeId && n.discovered && !n.resolved)
+      ? <div className="rounded-xl border border-[#69C1AE]/40 bg-[#143431] p-3 text-sm break-words">
+          <strong className="block text-[#97E3CC]">{mission.savedName} · {kin.report.method==='trader'?'Caravan contact':'Route checked'}</strong>
+          <span className="text-[#F1EDE2]">{kin.report.text}</span>
+        </div>
+      : null;
+
   const watchGuard = state.campLife?.arc?.watchBonus ? state.campLife.arc.guard : undefined;
   const watchTrip = !!watchGuard && validSquadIds.includes(watchGuard);
   const selectedTravelEst = selectedNode ? getExpeditionTravelEstimate(selectedNode.distanceDays, watchTrip) : null;
@@ -1117,6 +1128,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           </div>
                         ) : (
                           <>
+                            {selectedNode.id===mission?.nodeId && kinReport}
                             {/* Priority 1: Clear SITE DEPLETED badge & historical outcome */}
                             {selectedNodeDepleted && (
                               <div className="rounded-xl bg-[#192327] border border-[#94A3B8]/55 p-2.5 space-y-1.5">
@@ -1927,6 +1939,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             : state.owedLifeArc.outcome ?? 'The bond continues to shape colony morale.'}
                       </p>
 
+                      {kinReport}
                       {state.owedLifeArc.stage === 'quest_offered' && (
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           <button

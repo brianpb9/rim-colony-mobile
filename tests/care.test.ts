@@ -1,3 +1,4 @@
+import { getExpeditionTravelEstimate } from '../src/game/world/livingWorld';
 import { stepCare } from '../src/game/ai/care';
 import { startHandsFree, endHandsFree, handsFreeActive } from '../src/game/ai/living';
 import { markGridDirty } from '../src/game/colonyIndex';
@@ -131,6 +132,10 @@ export function runCareTests() {
       run(s,6);
       check(s.pawns[2].x!==before && s.care?.kin?.report?.method==='map' &&
         s.owedLifeArc?.stage==='quest_offered' && !s.activeExpeditions?.length,'Route not checked in person');
+      const site=s.worldNodes!.find(n=>n.id===s.owedLifeArc?.nodeId)!;
+      const hours=getExpeditionTravelEstimate(site.distanceDays).outboundHours;
+      check(s.care?.kin?.report?.text.includes(hours+'h out at normal pace') && !s.activeExpeditions?.length,
+        'Map notes must reflect the outbound estimate without sending anyone');
       check(!s.trader.available && !s.pawns.some(p=>p.faction==='trader'),'Fabricated trader');
     }
     {

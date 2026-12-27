@@ -1,3 +1,4 @@
+import { getExpeditionTravelEstimate } from '../world/livingWorld';
 import { availableForAssignment, hasArrived, isAtCamp } from '../character/journey';
 import { isResting, tryRestAt } from '../character/rest';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
@@ -354,7 +355,7 @@ function continueWork(s:GameState,c:Care,w:Work) {
   } else {
     const n=lead.node;
     const text=w.kind==='trader'?'I showed '+other!.name+' the signal. They know who’s missing.':
-      'The route to my kin takes '+n.distanceDays+(n.distanceDays===1?' day':' days')+'. '+n.risk+' risk.';
+      'Route to my kin · '+getExpeditionTravelEstimate(n.distanceDays).outboundHours+'h out at normal pace · '+n.risk+' risk.';
     const effect=emitLiving(s,{...base,action:'listen',target:n.id,text,other:other?.id,
       knownBy:other?[p.id,other.id]:[p.id],before:'Signal only',after:w.kind==='trader'?'Signal shared':'Route checked',
       next:'An expedition still needs your orders.'});

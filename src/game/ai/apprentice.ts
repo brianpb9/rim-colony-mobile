@@ -143,10 +143,10 @@ export function stepWorkshop(s:GameState) {
     const evidence=changed ? emitLiving(s,{kind:'fact',plan,actor:b.id,other:a.id,knownBy:pair,
       text:'Could we try '+action[skill]+' first? I need help.',x:b.x,y:b.y}) : exchange;
     const decision=emitLiving(s,{kind:'decision',actor:a.id,other:b.id,plan,knownBy:pair,offers,
-      text:changed ? (remembered?'You taught me. My turn to help.':'All right. '+skillNames[skill]+' first, '+b.name+'.') :
+      text:changed ? (remembered?b.name+', I owe you. Let’s work on '+action[skill]+'.':'All right. '+skillNames[skill]+' first, '+b.name+'.') :
         'I’m learning '+action[skill]+' from '+b.name+'.',
       choice:student.id+'-'+skill,causes:remembered?[exchange,evidence,favor!]:[...new Set([exchange,evidence])],
-      why:remembered?'I owe '+b.name+' a lesson.':chosen.reason,alternative:changed?mine.reason:theirs?.reason??'Rest instead',
+      why:remembered?b.name+' taught me. I can put off '+action[mine.skill]+' to return the favor.':chosen.reason,alternative:changed?mine.reason:theirs?.reason??'Rest instead',
       next:changed?'Teach '+action[skill]+' before my own practice.':'Try '+action[skill]+' myself.',
       debate:changed ? {speakers:pair,reporter:b.id,before:a.id+'-'+mine.skill,evidence,exchange,revision:plan+'-2'} : undefined,
       memory:remembered ? favor : undefined,x:a.x,y:a.y});

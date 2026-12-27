@@ -225,7 +225,7 @@ export function reviewReadiness(s:GameState){
   const before=weapon?WEAPONS[weapon].name:changed?'Fit '+standard.name+' first':'Keep supplies in reserve';
   const decision=emitLiving(s,{...common,kind:'decision',actor:builder.id,choice:vest?'vest':weapon,
     causes:[fact],alternative:vest?before:'Keep the steel for construction.',why,
-    text:vest?'I’ll fit '+armorTarget.name+' with armor.':'I’ll make '+(weapon==='charge_rifle'?'an ':'a ')+item+' for the next watch.',
+    text:vest?(armorTarget===builder?'I’ll make myself a vest.':'I’ll fit '+armorTarget.name+' with armor.'):'I’ll make '+(weapon==='charge_rifle'?'an ':'a ')+item+' for the next watch.',
     next:vest?'Fit the vest for 15 steel.':'Store it for the next attack.',
     debate:changed?{reporter:source.id,speakers:knownBy,before,evidence:fact,exchange:why,
       revision:before+' postponed for armor'}:undefined});
