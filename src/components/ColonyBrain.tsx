@@ -167,6 +167,7 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
       <span className="text-[#aae5c7] font-bold">{phone&&(Number.isFinite(phone.next)&&phone.used<6||phone.pending)?phone.kind+' on':on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
     </div>
     {settings&&!mac&&!on&&location.hostname!=='appassets.androidplatform.net'&&<PhoneBrain s={s} reset={()=>stopCouncil(s)} update={draw}/>}
+    {settings&&!phone&&!local&&<p className="text-[#c1d1d5] text-xs pt-2">Other options · AI apps require copy and paste. Live requires a Mac.</p>}
     {settings&&allowPair&&!phone&&<div className="grid grid-cols-2 gap-1.5">
       {(['apps','live'] as const).map(id=><button key={id} type="button" aria-pressed={mode===id}
         onClick={()=>setMode(id)} className={'min-h-11 rounded-xl px-2 font-bold text-sm '+(id===mode?'rim-btn-brass':'rim-btn-steel')}>

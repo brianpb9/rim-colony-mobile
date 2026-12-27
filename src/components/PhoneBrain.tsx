@@ -12,7 +12,7 @@ const limit=6;
 async function local(op:'status'|'login'|'respond'|'logout',body?:unknown,signal?:AbortSignal){
   if(!device())throw Error('Local edition required.');
   const r=await fetch('/device/'+op,{method:op==='status'?'GET':'POST',signal,mode:'same-origin',cache:'no-store',redirect:'error',
-    credentials:'omit',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json','X-RimFront':'1'},
+    credentials:'omit',referrerPolicy:'same-origin',headers:{'Content-Type':'application/json','X-RimFront':'1'},
     body:op==='status'?undefined:JSON.stringify(body??{})});
   if(!r.ok)throw Object.assign(new Error('ChatGPT plan unavailable.'),{status:r.status});
   return r.json();
@@ -66,6 +66,7 @@ const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 ';
 const field='block w-full min-w-0 max-w-full rounded-lg bg-[#24383f] p-2 min-h-11 border border-white/20 text-base';
 type Model={slug:string;display_name:string};
 export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:()=>void}){
+  const [accounts,setAccounts]=useState<string[]>([]),[selected,choose]=useState('');
   const [show,setShow]=useState(false),[plan,setPlan]=useState(false);
   const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
   const [list,options]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
@@ -80,6 +81,19 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
     const t=setInterval(update,550);
     return ()=>{clearInterval(t);attempt.current?.abort()};
   },[update]);
+  useEffect(()=>{
+    if(!device()||busy||link||list.length||show)return;
+    const req=new AbortController();
+    void local('status',undefined,req.signal).then(r=>{
+      if(req.signal.aborted)return;
+      if(Array.isArray(r.accounts)){
+        const labels=r.accounts.filter((a:unknown)=>typeof a==='string'&&/^Account [0-9]+$/.test(a));
+        setAccounts(labels);choose(labels.includes(r.active)?r.active:labels[0]??'');
+      }
+      if(r.connected&&Array.isArray(r.models))init('ChatGPT',r.models.filter((m:Model)=>validPhoneModel(m.slug)&&typeof m.display_name==='string'));
+    }).catch(()=>{});
+    return ()=>req.abort();
+  },[busy,link,list.length,show]);
   function cancel(){
     attempt.current?.abort();setBusy(false);setKey('');options([]);setMsg('');setShow(false);
   }
@@ -100,7 +114,7 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
     popup.opener=null;
     setBusy(true);setMsg('Complete ChatGPT sign-in and allow plan usage, then return here.');
     try{
-      const r=await local('login',{},request.signal);
+      const r=await local('login',selected?{account:selected}:{},request.signal);
       const u=new URL(r.url);
       if(u.origin!=='https://auth.openai.com'||u.pathname!=='/api/accounts/authorize'||u.username||u.password)throw Error();
       popup.location.replace(u.href);
@@ -120,7 +134,7 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
   function stop(){
     const logout=(link?.kind??kind)==='ChatGPT';
     cancel();stopPhone(s);update();
-    if(logout)void local('logout').catch(()=>setMsg('Stop the local service to clear its session.'));
+    if(logout)void local('logout').catch(()=>setMsg('Signed out locally. Remote revocation unconfirmed. Check ChatGPT settings.'));
   }
   function start(){
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
@@ -156,18 +170,23 @@ export function PhoneBrain({s,reset,update}:{s:GameState;reset:()=>void;update:(
         <strong className="text-[#f7c36e]">ChatGPT subscription</strong>
         {device()?<>
           <p>Sign in on this device and authorize plan usage. No API key or Mac required.</p>
+          {!!accounts.length&&<label className="block">ChatGPT registration
+            <select className={field} value={selected} disabled={busy} onChange={e=>choose(e.target.value)}>
+              {accounts.map(a=><option key={a}>{a}</option>)}<option value="new">Add another account</option>
+            </select>
+          </label>}
           <button disabled={busy} className={btn+'bg-white text-black'} onClick={signIn}>Sign in with ChatGPT</button>
         </>:<>
-          <p>Plan access is available in the local edition. This website has no ChatGPT plan authorization.</p>
+          <p>This website cannot use a ChatGPT subscription. The personal edition requires a local Python service.</p>
           <button aria-expanded={plan} className={btn+'rim-btn-steel'} onClick={()=>setPlan(!plan)}>Use a ChatGPT plan</button>
-          {plan&&<p>Launch the personal edition on your own device. Open Colony AI there, choose Sign in with ChatGPT, and allow plan usage. Use Export save to move a colony. Never paste login codes here.</p>}
+          {plan&&<p>Start the personal edition on the same device and open http://127.0.0.1:18767/ in its browser. Open Colony AI there, choose Sign in with ChatGPT, and allow plan usage. Use Export save to move a colony. Never paste login codes here.</p>}
         </>}
       </section>
       <section className={box}>
         <strong className="text-[#f7c36e]">OpenAI API</strong>
         <p>Automatic advice on this device. API billing is separate from ChatGPT.</p>
         {show?<>
-          <p className="text-xs text-[#f4cd9a]">Use a restricted personal key on a trusted device. Page scripts and extensions could read it. Sent only to OpenAI and held in memory until disconnected or reloaded.</p>
+          <p className="text-xs text-[#f4cd9a]">Use a restricted personal key on a trusted device. Page scripts and extensions could read it. Sent only to OpenAI and kept only in this tab until disconnected or reloaded. Grant Models read and Responses write access only.</p>
           <label className="block">OpenAI API key
             <input className={field} type="password" aria-label="OpenAI API key" value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" disabled={busy} onChange={e=>setKey(e.target.value)}/>
           </label>

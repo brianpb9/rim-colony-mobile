@@ -3982,7 +3982,7 @@ export function App() {
                 <span>Colony AI</span>
               </button>
               <button type="button" onClick={()=>{setMoreOpen(false);openStation('sewing_table')}} className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold">Work orders</button>
-              <button type="button" onClick={()=>{setMoreOpen(false);setSettingsOpen('release')}} className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold">What's new · 1.2</button>
+              <button type="button" onClick={()=>{setMoreOpen(false);setSettingsOpen('release')}} className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold">What's new · 1.3</button>
               <button
                 type="button"
                 onClick={() => {
@@ -4161,7 +4161,7 @@ export function App() {
         <div className="rf-modal-frame fixed inset-0 z-40 bg-black/65 flex items-center justify-center">
           <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
             <div className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 py-2 bg-[#1C282D] flex items-center justify-between gap-2 border-b border-white/10">
-              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">{settingsOpen==='ai'?'COLONY AI':settingsOpen==='production'?'PRODUCTION':settingsOpen==='release'?'RIMFRONT · 1.2':'SETTINGS & ACCESSIBILITY'}</h2>
+              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">{settingsOpen==='ai'?'COLONY AI':settingsOpen==='production'?'PRODUCTION':settingsOpen==='release'?'RIMFRONT · 1.3':'SETTINGS & ACCESSIBILITY'}</h2>
               <button
                 type="button"
                 aria-label="Close settings"

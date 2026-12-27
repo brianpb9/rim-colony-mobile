@@ -1,5 +1,8 @@
 export function ReleaseNotes(){
  return <div className="space-y-4 text-sm">
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.3 beta · Your colony adviser</h3>
+  <p>Open More → Colony AI. Choose Connect API for a personal OpenAI API key. In the personal edition, Sign in with ChatGPT uses a local service. Opening an AI app is a manual exchange only.</p>
+  <p>Enable Autopilot and select a leader and crew model. The leader picks a job and the crew can pick the worker. Check the decision in Colony AI. Use Disconnect to stop.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.2.1 · From field to table</h3>
   <p>Open More → Work orders. Choose Food for 16 recipes, Hunt to mark wild animals, Weapons for the forge, or Armor to fit a mining suit. Check the landing party before boarding the reactor.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.2 beta · Room to grow</h3>
@@ -9,7 +12,7 @@ export function ReleaseNotes(){
     ['From cotton to coats','Build → Production has a loom and a sewing table. Order clothing for a resident in More → Work orders.'],
     ['Village industry','Mill grain and bake bread, boil dressings or forge tools. Workers walk to the station. Each batch uses materials when it finishes.'],
     ['Six new studies','Research crops, irrigation, specialist clothing, remedies, grinding and tool steel.'],
-    ['Optional advice','More → Colony AI can consult an OpenAI API account. A ChatGPT plan requires the on-device edition. Local AI remains the default.'],
+
   ].map(([title,body])=><section key={title}><h4 className="font-bold text-[#9ddabe]">{title}</h4><p>{body}</p></section>)}
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.1.1 · One beta address</h3>
   <p>The beta opens without a Vercel account. To move a colony from an older address, choose All colonies → Export save there and Import save here.</p>
