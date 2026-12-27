@@ -1,4 +1,55 @@
 # RimFront Mobile — Engineering Handoff for Codex
+
+## 2026-12-27 · Hands-free Watch and living settlers · protected playtest
+
+Use the local branch `codex/rimfront-living-watch`. It descends from the released `4702a25` via the mobile safety work in `a8fc511`. The old public playtest remains unchanged. The new simulation is `2ac39a2`. The crowd label pass in `2462c79` and offline asset manifest in `7ed00a6` keep that simulation. Use the protected preview supplied separately. Do not put a share token in the repo.
+
+### Playing and taking over
+
+Play now → Watch → Hands-free → Start hands-free. Starting from a manual pause requires Play. Camera-only Watch never grants a mandate. Pan to keep a fixed shot, choose Follow or Resume camera, tap the portrait or Why?, and review Transcript. Take over → This task releases the selected project while leaving the grant active. Whole colony stops it and leaves the clock paused. Leaving just the camera keeps delegation active. Re-enter Watch to take over. A pending invitation, risky expedition or personal promise can be reviewed in Plans. Returning from the background needs Play. Screen wake is optional, visible only when supported, and only requested during running Hands-free Watch.
+
+Player slots remain local to their origin and browser. Use the colony library to export from the previous site and import a copy on a separate preview. Schema v3 accepts old slots. Optional memories, orders, favors, simulation clocks and project receipts survive. Temporary authority lives only in a WeakMap keyed by the actual game, never in a saved slot. Migration releases marks, guard orders and borrowed equipment without refunding completed work or duplicating costs. Leave CAS checks and the Web Locks / IndexedDB fallbacks intact. No external model, API key, new server or background progression.
+
+### Ownership
+
+- `game/ai/living.ts` owns the grant, opt-out flag, and last 100 facts, choices and effects. Use `setLivingEnabled(state,false)` to withdraw the grant and disable future starts on that colony while preserving history. Per-goal exceptions, radius and reserve still apply. Do not turn an observer or a React effect into an input driver.
+- `handsFree.ts` owns deadlines through normal resolution. Arrivals move on after 18 simulation seconds and extortion lapses after 8 without payment. The pre-existing critical pause preference comes back after a session. A manual pause, app backgrounding and end states never get automatic resumes. `defense.ts` and `rescue.ts` share emergency supply at the moment of treatment. Two doses per incident at most with one left in reserve. Do not extend that limit to explicit player actions.
+- `projects.ts`, `projectSites.ts`, `projectWork.ts` and `deliberation.ts` connect the existing construction and work loop to local evidence, changing offers, reserves, blocked routes, witnessed succession and receipts. A damaged wall can be repaired with labor under the existing rules. No fictitious timber charge. A structure in use is a different fact from a completed blueprint.
+- `provisions.ts` keeps a short estimate of returning crew, cooking capacity and possible ripening under changing weather. Potential harvest is never credited as stock. `research.ts` uses the next vacant study slot. A player's existing study has priority. `company.ts` handles pet breaks and social preferences. `apprentice.ts` requires six actual seconds of practice together, with the existing learning limit. A debt can reverse the chosen pupil. The debt is settled on completion. `world/leadership.ts` resolves equal votes deterministically using persistent identities.
+- `watchDirector.ts`, `WatchBar`, `WatchPanels` and `GameCanvas` use a presentation clock and a separate camera. The renderer shares placement across names, speech and floating numbers. Some crowded captions are skipped, and not every event is shown. The explanation panel is for evidence and alternatives. It is not a second simulation.
+- The worker caches the Vite bundle and CSS on first load. Keep the placeholder in `public/sw.js` aligned with the build plugin. No QA reader should appear in the standard Vite bundle.
+
+### Reproducing tests
+
+Use Node 22.24 with `npm ci`, `npx tsc --noEmit`, `npm test`, `npm run build` and `PORT=8197 npm start`. The local QA environment supplies playwright-core 1.66.1, Chrome and Playwright WebKit separately. Browser tests always use isolated profiles. The following examples assume the appropriate local server is running.
+
+```sh
+node scripts/test-watch-interface.cjs chrome http://127.0.0.1:8197/
+node scripts/test-watch-wake.cjs webkit http://127.0.0.1:8197/
+node scripts/test-watch-offline.cjs webkit http://127.0.0.1:8197/
+node scripts/test-mobile-navigation.cjs chrome http://127.0.0.1:8197/
+node scripts/test-mobile-hud.cjs webkit http://127.0.0.1:8197/
+node scripts/test-mobile-lifecycle.cjs webkit http://127.0.0.1:8197/
+OUT=../checkpoints CHECKPOINT=1 node scripts/replay-watch.mjs 91701 16 5 > ../first.jsonl
+GROUP=1 RATE=1 HZ=30 DAYS=30 REUSE=1 node scripts/replay-watch.mjs 93201 32 1 > ../endurance.jsonl
+```
+
+Keep the local recording build isolated. For example build with `VITE_WATCH_QA=1 npx vite build --outDir ../watch-observer` and serve it with `python3 -m http.server 8209 --bind 127.0.0.1 --directory ../watch-observer`. Never deploy that observer. Record without preselection by default. Setting `SCREEN=1` projects copies before starting and records exclusions in candidates.jsonl. Always label those sessions as selected. `RESUME=1` saves and continues before starting. Browser seed numbers are not the same map generator inputs as the headless matrix. Reproduce a specific observed run with its saved snapshots and matching revision.
+
+```sh
+node scripts/test-watch-crowd.cjs chrome http://127.0.0.1:8209/
+node scripts/record-watch.cjs http://127.0.0.1:8209/ ../session 97601 1800 1
+node scripts/verify-watch-state.mjs ../session
+node scripts/watch-evidence.mjs ../session
+node ../qa/cek-watch.mjs ../session/watch.jsonl
+```
+
+For external QA recordings add `BUILD=$(git rev-parse --short HEAD)` to the recorder environment. Set `MOVIE` and `OFFSET` in the evidence pass when sharing a transcoded file. Measure the offset to the first active Hands-free frame in the uncut capture. Browser inputs and clock are collected at runtime. Counterfactual forks are computed afterwards on copies. Compare the raw trace and video. A passing verifier cannot establish enjoyment. A terminal loss ends Watch and is a failed timing run.
+
+### Release gates
+
+The evidence archive lists each scenario, build, video, parity check, cohort and remaining gap. The 91717 holdout was observed in the first round. Use the independent 97101 cohort for the later revision and reserve fresh seeds for future tuning. Long campaigns and the harder starts still have substantial losses. Some routine periods have sparse new conversations. Verify physical Android and iPhone, heat and battery, actual incoming app switches and voluntary playtests before any release decision. No 10/10 rating has been established.
+
 ## 2026-12-27 · Living AI, stage A (Preview)
 
 Local branch `codex/rimfront-living-ai` builds on `02eadf9`. Keep the new entry flow, First Roof, Plans and Watch. The public production deployment was left in place. This iteration uses browser-local simulation and save slots. Opening a new preview origin requires importing a copy of any save you want to test.
