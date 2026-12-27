@@ -117,6 +117,7 @@ class SoundManager {
   private lastPlayedMs: Partial<Record<SfxType, number>> = {};
   private unlockHandler: (() => void) | null = null;
   private unlockListenersAttached = false;
+  private lastRampTime = -1;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -131,6 +132,7 @@ class SoundManager {
       }
       window.addEventListener('pagehide', this.handlePageHide);
       window.addEventListener('pageshow', this.handlePageShow);
+      window.addEventListener('focus', this.handleWindowFocus);
     }
   }
 
@@ -138,9 +140,9 @@ class SoundManager {
     if (typeof window === 'undefined' || this.unlockListenersAttached || !this.unlockHandler) {
       return;
     }
-    window.addEventListener('pointerdown', this.unlockHandler, { passive: true });
-    window.addEventListener('touchstart', this.unlockHandler, { passive: true });
-    window.addEventListener('keydown', this.unlockHandler, { passive: true });
+    window.addEventListener('pointerdown', this.unlockHandler, { passive: true, capture: true });
+    window.addEventListener('touchstart', this.unlockHandler, { passive: true, capture: true });
+    window.addEventListener('keydown', this.unlockHandler, { passive: true, capture: true });
     this.unlockListenersAttached = true;
   }
 
@@ -148,10 +150,36 @@ class SoundManager {
     if (typeof window === 'undefined' || !this.unlockListenersAttached || !this.unlockHandler) {
       return;
     }
-    window.removeEventListener('pointerdown', this.unlockHandler);
-    window.removeEventListener('touchstart', this.unlockHandler);
-    window.removeEventListener('keydown', this.unlockHandler);
+    window.removeEventListener('pointerdown', this.unlockHandler, { capture: true });
+    window.removeEventListener('touchstart', this.unlockHandler, { capture: true });
+    window.removeEventListener('keydown', this.unlockHandler, { capture: true });
     this.unlockListenersAttached = false;
+  }
+
+  private isCtxPaused(ctx: AudioContext | null): boolean {
+    if (!ctx) return false;
+    const st = ctx.state as string;
+    return st === 'suspended' || st === 'interrupted';
+  }
+
+  private rampParam(param: AudioParam, target: number, tau: number) {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    try {
+      if (typeof param.cancelScheduledValues === 'function') {
+        param.cancelScheduledValues(now);
+      }
+      if (typeof param.setValueAtTime === 'function') {
+        param.setValueAtTime(param.value, now);
+      }
+      param.setTargetAtTime(target, now, tau);
+    } catch {
+      try {
+        param.value = target;
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private handleVisibilityChange = () => {
@@ -173,9 +201,17 @@ class SoundManager {
     }
   };
 
+  private handleWindowFocus = () => {
+    if (typeof document === 'undefined' || !document.hidden) {
+      this.resumeFromBackground();
+    }
+  };
+
   private suspendForBackground() {
     this.isBackgrounded = true;
     this.stopMusicLoop();
+    // Always re-arm gesture unlock so the very next tap after waking recovers audio on iOS/Android
+    this.attachUnlockListeners();
     if (this.ctx && this.ctx.state === 'running') {
       this.ctx.suspend().catch(() => {});
     }
@@ -183,18 +219,27 @@ class SoundManager {
 
   private resumeFromBackground() {
     this.isBackgrounded = false;
-    if (this.muted || !this.ctx || !this.unlocked) return;
-    if (this.ctx.state === 'suspended') {
+    if (this.muted) return;
+    if (!this.ctx || (this.ctx.state as string) === 'closed') {
+      this.attachUnlockListeners();
+      return;
+    }
+    if (this.isCtxPaused(this.ctx)) {
+      // Keep gesture listeners armed until resume actually reaches 'running'
+      this.attachUnlockListeners();
       this.ctx
         .resume()
         .then(() => {
-          if (!this.isBackgrounded && !this.muted) {
+          if (!this.isBackgrounded && !this.muted && this.ctx && this.ctx.state === 'running') {
+            this.detachUnlockListeners();
             this.ensureMusicLoop();
             this.ensureRainLoop();
             this.syncGains();
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          this.attachUnlockListeners();
+        });
     } else if (this.ctx.state === 'running') {
       this.ensureMusicLoop();
       this.ensureRainLoop();
@@ -202,55 +247,91 @@ class SoundManager {
     }
   }
 
+  private resetGraphRefs() {
+    this.stopMusicLoop();
+    this.ctx = null;
+    this.masterGain = null;
+    this.sfxGain = null;
+    this.musicGain = null;
+    this.modeGains = null;
+    this.rainGain = null;
+    this.rainSource = null;
+    this.noiseBuffer = null;
+    this.unlocked = false;
+    this.lastRampTime = -1;
+  }
+
   private initGraph(): AudioContext | null {
     if (typeof window === 'undefined') return null;
+    if (this.ctx && (this.ctx.state as string) === 'closed') {
+      this.resetGraphRefs();
+    }
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
-      this.ctx = new AudioCtx();
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
 
-      const compressor = this.ctx.createDynamicsCompressor();
+      // Auto-recover from mid-game OS interruptions (iOS Safari 'interrupted', calls, Bluetooth, tab throttling)
+      ctx.onstatechange = () => {
+        if (this.ctx !== ctx) return;
+        const st = ctx.state as string;
+        if (st === 'closed') {
+          this.resetGraphRefs();
+          this.attachUnlockListeners();
+        } else if (st !== 'running') {
+          // Immediately re-arm tap/key unlock so the user's next tap silently revives sound
+          this.attachUnlockListeners();
+        } else if (!this.isBackgrounded && !this.muted) {
+          this.detachUnlockListeners();
+          this.ensureMusicLoop();
+          this.ensureRainLoop();
+          this.syncGains();
+        }
+      };
+
+      const compressor = ctx.createDynamicsCompressor();
       compressor.threshold.value = -14;
       compressor.knee.value = 18;
       compressor.ratio.value = 6;
       compressor.attack.value = 0.004;
       compressor.release.value = 0.18;
 
-      this.masterGain = this.ctx.createGain();
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.85;
 
-      this.sfxGain = this.ctx.createGain();
+      this.sfxGain = ctx.createGain();
       this.sfxGain.gain.value = 0.92;
 
-      this.musicGain = this.ctx.createGain();
+      this.musicGain = ctx.createGain();
       this.musicGain.gain.value = this.musicMuted ? 0 : 0.42;
 
       // Dedicated per-mode sub-buses allow click-free crossfades between soundtrack states
       this.modeGains = {
-        title: this.ctx.createGain(),
-        peace: this.ctx.createGain(),
-        tension: this.ctx.createGain(),
-        combat: this.ctx.createGain(),
+        title: ctx.createGain(),
+        peace: ctx.createGain(),
+        tension: ctx.createGain(),
+        combat: ctx.createGain(),
       };
       for (const mode of ALL_MUSIC_MODES) {
         this.modeGains[mode].gain.value = mode === this.musicMode ? 1 : 0;
         this.modeGains[mode].connect(this.musicGain);
       }
 
-      this.rainGain = this.ctx.createGain();
+      this.rainGain = ctx.createGain();
       this.rainGain.gain.value = 0;
 
       this.sfxGain.connect(compressor);
       this.musicGain.connect(compressor);
       this.rainGain.connect(compressor);
       compressor.connect(this.masterGain);
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(ctx.destination);
 
       // Pre-generate 2 seconds of white noise for gunshots, impacts, footsteps, rain & drop pods
-      const length = this.ctx.sampleRate * 2;
-      this.noiseBuffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate);
+      const length = ctx.sampleRate * 2;
+      this.noiseBuffer = ctx.createBuffer(1, length, ctx.sampleRate);
       const data = this.noiseBuffer.getChannelData(0);
       for (let i = 0; i < length; i++) {
         data[i] = Math.random() * 2 - 1;
@@ -277,24 +358,28 @@ class SoundManager {
       }
     }
 
-    if (ctx.state === 'suspended' && !this.isBackgrounded) {
+    if (this.isCtxPaused(ctx) && !this.isBackgrounded) {
       ctx
         .resume()
         .then(() => {
           if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
             this.detachUnlockListeners();
           }
-          if (!this.isBackgrounded) {
+          if (!this.isBackgrounded && !this.muted) {
             this.ensureMusicLoop();
             this.ensureRainLoop();
             this.syncGains();
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          this.attachUnlockListeners();
+        });
     }
 
     if (ctx.state === 'running' && this.unlocked) {
       this.detachUnlockListeners();
+    } else {
+      this.attachUnlockListeners();
     }
 
     if (!this.isBackgrounded) {
@@ -333,31 +418,34 @@ class SoundManager {
   }
 
   public setRaining(raining: boolean) {
+    // CRITICAL: Early-return prevents 60fps AudioParam timeline flooding from the RAF loop!
+    if (this.isRaining === raining) return;
     this.isRaining = raining;
     if (this.ctx && this.rainGain) {
       const target = !this.muted && !this.musicMuted && raining ? 0.14 : 0;
-      this.rainGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.45);
+      this.rampParam(this.rainGain.gain, target, 0.45);
     }
   }
 
   private syncMusicModeGains() {
     if (!this.ctx || !this.modeGains) return;
-    const now = this.ctx.currentTime;
     for (const mode of ALL_MUSIC_MODES) {
       const isActive = mode === this.musicMode;
       const tau = isActive ? (mode === 'combat' ? 0.22 : 0.38) : 0.35;
-      this.modeGains[mode].gain.setTargetAtTime(isActive ? 1 : 0, now, tau);
+      this.rampParam(this.modeGains[mode].gain, isActive ? 1 : 0, tau);
     }
   }
 
   private syncGains() {
     if (!this.ctx || !this.masterGain || !this.musicGain || !this.rainGain) return;
     const now = this.ctx.currentTime;
-    this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.85, now, 0.04);
-    this.musicGain.gain.setTargetAtTime(this.musicMuted ? 0 : 0.42, now, 0.08);
-    this.rainGain.gain.setTargetAtTime(
+    if (Math.abs(now - this.lastRampTime) < 0.015) return;
+    this.lastRampTime = now;
+    this.rampParam(this.masterGain.gain, this.muted ? 0 : 0.85, 0.04);
+    this.rampParam(this.musicGain.gain, this.musicMuted ? 0 : 0.42, 0.08);
+    this.rampParam(
+      this.rainGain.gain,
       !this.muted && !this.musicMuted && this.isRaining ? 0.14 : 0,
-      now,
       0.35
     );
     this.syncMusicModeGains();
@@ -377,10 +465,15 @@ class SoundManager {
 
       src.connect(filter);
       filter.connect(this.rainGain);
+      src.onended = () => {
+        if (this.rainSource === src) {
+          this.rainSource = null;
+        }
+      };
       src.start();
       this.rainSource = src;
     } catch {
-      // ignore
+      this.rainSource = null;
     }
   }
 
@@ -544,104 +637,108 @@ class SoundManager {
   }
 
   private tickMusic() {
-    if (
-      this.muted ||
-      this.musicMuted ||
-      this.isBackgrounded ||
-      !this.ctx ||
-      this.ctx.state !== 'running'
-    ) {
+    if (this.muted || this.musicMuted || this.isBackgrounded || !this.ctx) {
       return;
     }
-    const now = this.ctx.currentTime + 0.02;
-    const bus = this.modeGains?.[this.musicMode] ?? this.musicGain ?? undefined;
-
-    if (this.musicMode === 'combat') {
-      // Driving frontier raid pulse
-      const beat = this.stepIdx % 8;
-      this.playCombatDrum(now, beat === 0 || beat === 3 || beat === 6, bus);
-      const bassNote = COMBAT_BASS_NOTES[beat];
-      this.playAcousticGuitarNote(bassNote * 2, now, 0.35, 0.22, bus);
-      if (beat % 2 === 0) {
-        this.playAcousticGuitarNote(bassNote * 3, now + 0.22, 0.24, 0.14, bus);
+    if (this.ctx.state !== 'running') {
+      if (this.isCtxPaused(this.ctx)) {
+        this.attachUnlockListeners();
       }
-      if (beat === 0) {
-        this.playWarmPad([146.83, 174.61, 220.0], now, 3.2, 0.06, bus);
-      }
-      this.stepIdx++;
       return;
     }
+    try {
+      const now = this.ctx.currentTime + 0.02;
+      const bus = this.modeGains?.[this.musicMode] ?? this.musicGain ?? undefined;
 
-    if (this.musicMode === 'tension') {
-      // Brooding frontier dread — sparse Phrygian plucks & low heartbeat drone
-      const chord = TENSION_CHORDS[this.tensionChordIdx % TENSION_CHORDS.length];
+      if (this.musicMode === 'combat') {
+        // Driving frontier raid pulse
+        const beat = this.stepIdx % 8;
+        this.playCombatDrum(now, beat === 0 || beat === 3 || beat === 6, bus);
+        const bassNote = COMBAT_BASS_NOTES[beat];
+        this.playAcousticGuitarNote(bassNote * 2, now, 0.35, 0.22, bus);
+        if (beat % 2 === 0) {
+          this.playAcousticGuitarNote(bassNote * 3, now + 0.22, 0.24, 0.14, bus);
+        }
+        if (beat === 0) {
+          this.playWarmPad([146.83, 174.61, 220.0], now, 3.2, 0.06, bus);
+        }
+        this.stepIdx++;
+        return;
+      }
+
+      if (this.musicMode === 'tension') {
+        // Brooding frontier dread — sparse Phrygian plucks & low heartbeat drone
+        const chord = TENSION_CHORDS[this.tensionChordIdx % TENSION_CHORDS.length];
+        const barStep = this.stepIdx % 8;
+
+        if (barStep === 0) {
+          this.playWarmPad([chord[0] * 0.5, chord[2]], now, 3.6, 0.08, bus);
+          this.playTensionPulse(now, true, bus);
+          this.playAcousticGuitarNote(chord[0], now, 2.0, 0.18, bus);
+        } else if (barStep === 2) {
+          this.playAcousticGuitarNote(chord[1] * 2, now, 1.5, 0.11, bus);
+        } else if (barStep === 4) {
+          this.playTensionPulse(now, false, bus);
+          this.playAcousticGuitarNote(chord[3], now, 1.7, 0.14, bus);
+        } else if (barStep === 6) {
+          if (Math.random() < 0.7) {
+            this.playAcousticGuitarNote(chord[4], now, 1.5, 0.12, bus);
+          }
+        } else if (barStep === 7) {
+          if (Math.random() < 0.45) {
+            this.playAcousticGuitarNote(chord[1] * 4, now, 1.4, 0.075, bus);
+          }
+          this.tensionChordIdx = (this.tensionChordIdx + 1) % TENSION_CHORDS.length;
+        }
+
+        this.stepIdx++;
+        return;
+      }
+
+      // Peaceful / Title RimFront Space-Western Acoustic Guitar Picking
+      const chord = PEACE_CHORDS[this.chordIdx % PEACE_CHORDS.length];
       const barStep = this.stepIdx % 8;
 
       if (barStep === 0) {
-        this.playWarmPad([chord[0] * 0.5, chord[2]], now, 3.6, 0.08, bus);
-        this.playTensionPulse(now, true, bus);
-        this.playAcousticGuitarNote(chord[0], now, 2.0, 0.18, bus);
+        // Warm atmospheric frontier pad + root bass pluck
+        this.playWarmPad(
+          [chord[0], chord[2]],
+          now,
+          3.5,
+          this.musicMode === 'title' ? 0.09 : 0.065,
+          bus
+        );
+        this.playAcousticGuitarNote(chord[0], now, 2.2, 0.24, bus);
+        this.playAcousticGuitarNote(chord[2], now + 0.04, 1.8, 0.15, bus);
+      } else if (barStep === 1) {
+        this.playAcousticGuitarNote(chord[3], now, 1.5, 0.16, bus);
       } else if (barStep === 2) {
-        this.playAcousticGuitarNote(chord[1] * 2, now, 1.5, 0.11, bus);
+        this.playAcousticGuitarNote(chord[4], now, 1.6, 0.17, bus);
+      } else if (barStep === 3) {
+        // Gentle rest or soft inner string
+        if (Math.random() < 0.65) {
+          this.playAcousticGuitarNote(chord[1], now, 1.3, 0.13, bus);
+        }
       } else if (barStep === 4) {
-        this.playTensionPulse(now, false, bus);
-        this.playAcousticGuitarNote(chord[3], now, 1.7, 0.14, bus);
+        this.playAcousticGuitarNote(chord[5], now, 1.9, 0.18, bus);
+      } else if (barStep === 5) {
+        this.playAcousticGuitarNote(chord[3], now, 1.4, 0.14, bus);
       } else if (barStep === 6) {
-        if (Math.random() < 0.7) {
-          this.playAcousticGuitarNote(chord[4], now, 1.5, 0.12, bus);
+        if (Math.random() < 0.75) {
+          this.playAcousticGuitarNote(chord[2], now, 1.5, 0.15, bus);
         }
       } else if (barStep === 7) {
-        if (Math.random() < 0.45) {
-          this.playAcousticGuitarNote(chord[1] * 4, now, 1.4, 0.075, bus);
+        // Subtle high-string frontier lead note on rare beats
+        if (Math.random() < 0.55) {
+          this.playAcousticGuitarNote(chord[4] * 1.5, now, 1.6, 0.11, bus);
         }
-        this.tensionChordIdx = (this.tensionChordIdx + 1) % TENSION_CHORDS.length;
+        this.chordIdx = (this.chordIdx + 1) % PEACE_CHORDS.length;
       }
 
       this.stepIdx++;
-      return;
+    } catch {
+      // Never let a single WebAudio scheduling glitch halt the music loop
     }
-
-    // Peaceful / Title RimFront Space-Western Acoustic Guitar Picking
-    const chord = PEACE_CHORDS[this.chordIdx % PEACE_CHORDS.length];
-    const barStep = this.stepIdx % 8;
-
-    if (barStep === 0) {
-      // Warm atmospheric frontier pad + root bass pluck
-      this.playWarmPad(
-        [chord[0], chord[2]],
-        now,
-        3.5,
-        this.musicMode === 'title' ? 0.09 : 0.065,
-        bus
-      );
-      this.playAcousticGuitarNote(chord[0], now, 2.2, 0.24, bus);
-      this.playAcousticGuitarNote(chord[2], now + 0.04, 1.8, 0.15, bus);
-    } else if (barStep === 1) {
-      this.playAcousticGuitarNote(chord[3], now, 1.5, 0.16, bus);
-    } else if (barStep === 2) {
-      this.playAcousticGuitarNote(chord[4], now, 1.6, 0.17, bus);
-    } else if (barStep === 3) {
-      // Gentle rest or soft inner string
-      if (Math.random() < 0.65) {
-        this.playAcousticGuitarNote(chord[1], now, 1.3, 0.13, bus);
-      }
-    } else if (barStep === 4) {
-      this.playAcousticGuitarNote(chord[5], now, 1.9, 0.18, bus);
-    } else if (barStep === 5) {
-      this.playAcousticGuitarNote(chord[3], now, 1.4, 0.14, bus);
-    } else if (barStep === 6) {
-      if (Math.random() < 0.75) {
-        this.playAcousticGuitarNote(chord[2], now, 1.5, 0.15, bus);
-      }
-    } else if (barStep === 7) {
-      // Subtle high-string frontier lead note on rare beats
-      if (Math.random() < 0.55) {
-        this.playAcousticGuitarNote(chord[4] * 1.5, now, 1.6, 0.11, bus);
-      }
-      this.chordIdx = (this.chordIdx + 1) % PEACE_CHORDS.length;
-    }
-
-    this.stepIdx++;
   }
 
   private playNoiseBurst(
@@ -713,18 +810,30 @@ class SoundManager {
 
     const ctx = this.initGraph();
     if (!ctx) return;
-    if (ctx.state === 'suspended') {
+    if (this.isCtxPaused(ctx)) {
+      this.attachUnlockListeners();
       ctx
         .resume()
         .then(() => {
-          if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
-            this.detachUnlockListeners();
+          if (this.ctx && this.ctx.state === 'running') {
+            if (this.unlocked) this.detachUnlockListeners();
+            if (!this.isBackgrounded && !this.muted) {
+              this.ensureMusicLoop();
+              this.ensureRainLoop();
+              this.syncGains();
+            }
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          this.attachUnlockListeners();
+        });
+    } else if (ctx.state === 'running' && !this.musicMuted && this.musicTimer === null) {
+      this.ensureMusicLoop();
+      this.ensureRainLoop();
     }
     const now = ctx.currentTime;
     const p = PITCH_RANDOMIZED_SFX.has(type) ? 1 + (Math.random() * 2 - 1) * 0.07 : 1;
+    try {
 
     switch (type) {
       case 'click':
@@ -878,6 +987,9 @@ class SoundManager {
         this.playTone(now, 'triangle', 783.99, 783.99, 0.28, 0.3, 0.22);
         this.playTone(now, 'triangle', 1046.5, 1046.5, 0.65, 0.34, 0.34);
         break;
+      }
+    } catch {
+      // Ignore transient WebAudio scheduling errors during OS focus transitions
     }
   }
 }
