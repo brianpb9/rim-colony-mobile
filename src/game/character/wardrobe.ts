@@ -25,6 +25,7 @@ export const kitPatterns = {
   satchel:{name:'Medic satchel',label:'Stitching a medic satchel',benefit:'+15% treatment speed',cloth:2,work:7,rate:1.15},
   cuffs:{name:'Drafting cuffs',label:'Sewing drafting cuffs',benefit:'+12% research speed',cloth:2,work:6,rate:1.12},
   vest:{name:'Padded vest',label:'Quilting a padded vest',benefit:'12% less hit damage without armor',cloth:4,work:12,rate:1},
+  mining:{name:'Miner’s armor',label:'Stitching a reinforced mining suit',benefit:'Mining +18%. Hit damage −25% while mining, −10% otherwise. Does not stack with body armor.',cloth:5,work:13,rate:1.18},
   apron:{name:'Tailor’s apron',label:'Sewing a tailor’s apron',benefit:'+20% weaving and sewing speed',cloth:2,work:6,rate:1.2},
 } as const;
 export const patterns={
@@ -44,6 +45,7 @@ export const advancedPattern=(kind:Pattern)=>!['coat','mend','belt','mitts','glo
 export function workGearRate(p:Pawn) {
   const kind=p.workGear?.kind;
   const job=p.job.type;
+  if (kind==='mining' && job==='mine') return kitPatterns.mining.rate;
   if (kind==='belt' && (job==='build'||job==='mine')) return kitPatterns.belt.rate;
   if (kind==='mitts' && job==='cook') return kitPatterns.mitts.rate;
   if (kind==='gloves' && (job==='sow'||job==='harvest')) return kitPatterns.gloves.rate;

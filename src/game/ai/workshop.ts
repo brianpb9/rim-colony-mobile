@@ -1,3 +1,4 @@
+import {settleKitchen} from '../recipes';
 import type { GameState,Pawn,ResourceType,RoleType,TechId,Tile } from '../types';
 import { getColonyIndex } from '../colonyIndex';
 import { availableForAssignment,isAtCamp } from '../character/journey';
@@ -115,6 +116,7 @@ export function stepBatch(s:GameState,p:Pawn,dt:number,rate:number){
   if(o.work<r.time)return;
   for(const [key,n] of entries(r.cost))change(s,q,key,-n);
   for(const [key,n] of entries(output(s,o.product)))change(s,q,key,n);
+  settleKitchen(s);
   q.orders.splice(q.orders.indexOf(o),1);
   q.receipt=p.name+' finished '+r.name.toLowerCase()+'.';
   emitLiving(s,{kind:'effect',plan:'workshop-'+o.id,decision:o.decision,actor:p.id,text:q.receipt,before:'Ordered',after:'Delivered',x:t.x,y:t.y});

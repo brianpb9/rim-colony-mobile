@@ -1,5 +1,7 @@
 export function ReleaseNotes(){
  return <div className="space-y-4 text-sm">
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.2.1 · From field to table</h3>
+  <p>Open More → Work orders. Choose Food for 16 recipes, Hunt to mark wild animals, Weapons for the forge, or Armor to fit a mining suit. Check the landing party before boarding the reactor.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.2 beta · Room to grow</h3>
   {[
     ['A second roof','Autopilot can plan a lit annex with a path after the first dorm. Check Build → Room Prefabs for progress, or place a room yourself.'],

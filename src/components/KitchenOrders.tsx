@@ -19,7 +19,7 @@ function effect(dish:Dish) {
     .filter(Boolean).join(' · ');
 }
 
-export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>void}) {
+export function KitchenOrders({state:s,onChange,expanded=false}:{state:GameState; onChange:()=>void;expanded?:boolean}) {
   const report=pantryReport(s);
   const k=s.kitchen;
   const order=k?.order;
@@ -43,9 +43,9 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
   const select=(value:Menu)=>{if(order?.menu!==value) update({menu:value});};
   const target=plan.target;
 
-  return <details className="kitchen-orders" onToggle={e=>{
+  return <details open={expanded||undefined} className="kitchen-orders" onToggle={e=>{
     const el=e.currentTarget;
-    if (el.open) el.scrollIntoView({block:'nearest'});
+    if (el.open && !expanded) el.scrollIntoView({block:'nearest'});
   }}>
     <summary><ChefHat aria-hidden/><strong>Kitchen orders</strong>
       <span>{order?.paused?'Paused':s.resources.meal+' / '+target}</span>
@@ -53,7 +53,7 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
     <div className="ko-body">
       <div className="ko-stock" aria-label="Kitchen inventory">
         <span>Meals <b>{s.resources.meal}</b></span><span>Raw food <b>{s.resources.raw_food}</b></span>
-        <span>Rice <b>{goods.rice}</b></span><span>Berries <b>{goods.berries}</b></span><span>Meat <b>{goods.meat}</b></span>
+        {ingredients.filter(i=>goods[i]>0||i==='meat'||i==='rice'||i==='berries').map(i=><span key={i}>{i.charAt(0).toUpperCase()+i.slice(1)} <b>{goods[i]}</b></span>)}
       </div>
       <div className="p-2 rounded-lg bg-black/20 space-y-1" aria-label="Food storage">
         <strong className="text-[#a8daca]">{report.label} · {Math.round(report.temp)}°C outside</strong>
@@ -63,7 +63,7 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
         {report.last&&<p>{report.last}</p>}
         <p>A powered cooler draws 110 W. Heat shortens shelf life. Supplies without a cook date keep their original shelf life.</p>
       </div>
-      <p>Ingredients are part of raw food. Harvest rice, pick berries or hunt wildlife for special dishes.</p>
+      <p>Ingredients are part of raw food. Plant food crops or hunt wildlife for special dishes. Auto menu rotates recipes as ingredients arrive.</p>
       <div role="group" aria-label="Recipe" className="ko-menu">
         <button type="button" aria-pressed={menu==='auto'} onClick={()=>select('auto')}>
           <strong>Auto menu</strong>

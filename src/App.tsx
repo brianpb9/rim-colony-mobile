@@ -107,7 +107,7 @@ import {
   resolveOwedLifeOffer,
   resolvePostRaidProposal,
   resolveRaidNegotiation,
-  startShipLaunch,
+  startShipLaunch, launchStatus, cancelShipLaunch,
   stepSimulation,
   triggerStorytellerEvent,
   undoLastBuildBatch,
@@ -339,6 +339,7 @@ export function App() {
   // Modal Auto-Pause Stack tracking (P1-03)
   const modalPausedSpeedRef = useRef<1 | 2 | 3 | 5 | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
+  const [launchOpen,setLaunchOpen]=useState(false);
   const archivedEndRef = useRef<string | null>(null);
 
   const isLandscape = viewport.w > viewport.h && viewport.h < 540;
@@ -427,7 +428,7 @@ export function App() {
     setPlanTarget(undefined);
   }, []);
 
-  const menuOpen = Boolean(zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
+  const menuOpen = Boolean(launchOpen || zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
     guideOpen || moreOpen || settingsOpen || storyCardOpen);
   const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
@@ -449,6 +450,7 @@ export function App() {
       return; // Some embedded browsers disallow history changes.
     }
     const backToColony = () => {
+      setLaunchOpen(false);
       setZoneReview(null);
       if (prePlanCamera.current) closePlans();
       setWorldTab(null);
@@ -679,6 +681,8 @@ export function App() {
 
         // Archive legacy once on Victory / Game Over
         if ((st.victory || st.gameOver) && archivedEndRef.current !== st.colonyId) {
+          setLaunchOpen(false);
+          setWorldTab(null);
           archivedEndRef.current = st.colonyId ?? 'ended';
           performSave(true,true);
           setUiTick((t) => t + 1);
@@ -687,7 +691,7 @@ export function App() {
           setUiTick((t) => t + 1);
         }
 
-        if (saveAccum >= 25 || revision !== st.autonomy?.serial || campRevision !== st.campLife?.serial) {
+        if (!st.victory && !st.gameOver && (saveAccum >= 25 || revision !== st.autonomy?.serial || campRevision !== st.campLife?.serial)) {
           saveAccum = 0;
           performSave(true);
         }
@@ -713,6 +717,7 @@ export function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
           e.target instanceof HTMLSelectElement || (e.code === 'Space' && e.target instanceof HTMLButtonElement)) return;
       const st = stateRef.current;
+      if ((st.victory || st.gameOver) && e.key!=='Escape')return;
       if (zoneReview || ((anyFullModalOpen || mealDecision) && e.key !== 'Escape')) return;
       if (e.code === 'Space') {
         e.preventDefault();
@@ -737,7 +742,8 @@ export function App() {
         setWelcomeBackMsg(null);
         forceUiSync();
       } else if (e.key === 'Escape') {
-        if (plansOpen) closePlans();
+        if (launchOpen) setLaunchOpen(false);
+        else if (plansOpen) closePlans();
         else if (worldTab) setWorldTab(null);
         else if (profileModal) setProfileModal(null);
         else if (researchTradeTab) setResearchTradeTab(null);
@@ -762,7 +768,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started, anyFullModalOpen, mealDecision, plansOpen, closePlans, watch, zoneReview,
+    started, anyFullModalOpen, launchOpen, mealDecision, plansOpen, closePlans, watch, zoneReview,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -947,7 +953,7 @@ export function App() {
   const handleMigrateEcho = useCallback(
     async (newState: GameState) => {
       const old = stateRef.current;
-      if (migrating.current) return;
+      if (migrating.current || old===newState || old.gameOver) return;
       migrating.current = true;
       try {
         const migrated = await accessSaves(()=>{
@@ -956,7 +962,7 @@ export function App() {
           if (!saved.ok) {showToast(saved.error || 'Could not save the new colony.',false); return false;}
           const latestEcho = newState.echoColonies?.[newState.echoColonies.length - 1];
           if (latestEcho) saveEchoColony(latestEcho);
-          archiveColonyLegacy(old,'active');
+          if (!old.victory) archiveColonyLegacy(old,'active');
           return true;
         });
         if (!migrated) return;
@@ -965,6 +971,9 @@ export function App() {
         return;
       } finally { migrating.current = false; }
       stateRef.current = newState;
+      setWelcomeBackMsg(null);
+      archivedEndRef.current=null;
+      modalPausedSpeedRef.current=null;
       cameraRef.current = {
         x: ((newState.landing?.x ?? newState.width/2)+.5)*TILE_SIZE,
         y: ((newState.landing?.y ?? newState.height/2)+.5)*TILE_SIZE,
@@ -1107,6 +1116,8 @@ export function App() {
     : 'Structure';
   const readyExpedition = (state.activeExpeditions ?? []).find((e) => e.status === 'dilemma') ?? null;
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
+  const launch=hasReactor && (launchOpen || state.victory || state.shipLaunch.active && state.shipLaunch.progress>=100) ?
+    launchStatus(state):null;
   const undoCount = state.undoStack?.length ?? 0;
   const isPlacementOrOrderTool =
     activeTool.category === 'build' ||
@@ -1512,29 +1523,34 @@ export function App() {
             )}
 
             {/* Ship Launch CTA when built */}
-            {hasReactor && (
+            {hasReactor && !state.victory && !state.gameOver && (
               <button
                 type="button"
                 onClick={() => {
-                  if (!state.shipLaunch.active) {
-                    startShipLaunch(state);
+                  if (state.shipLaunch.active) setLaunchOpen(true);
+                  else {
+                    if(startShipLaunch(state))void performSave(true);
                     forceUiSync();
                   }
                 }}
-                className={`min-h-[44px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                className={`min-h-[44px] min-w-[44px] shrink-0 rounded-lg text-xs font-bold flex items-center justify-center transition ${viewport.w<540?'flex-col leading-tight':'px-2.5 gap-1.5'} ${
                   state.shipLaunch.active
                     ? 'bg-[#65B5CE]/25 border border-[#65B5CE] text-[#F1EDE2]'
                     : 'rim-btn-brass'
                 }`}
               >
                 <Rocket className="w-4 h-4 shrink-0" />
-                <span className="rf-nums">
+                <span className={viewport.w<540?'sr-only':'rf-nums'}>
                   {state.shipLaunch.active
                     ? state.weather.type === 'solar_flare' || !power.powered
                       ? `PAUSED ${Math.round(state.shipLaunch.progress)}%`
-                      : `Launch ${Math.round(state.shipLaunch.progress)}%`
+                      : state.shipLaunch.progress>=100 && launch?.reason?'Boarding'
+                      : `Launch ${Math.floor(state.shipLaunch.progress)}%`
                     : 'Launch Ship'}
                 </span>
+                {viewport.w<540 && <span aria-hidden className="text-[11px]">
+                  {!state.shipLaunch.active?'Ship':state.shipLaunch.progress>=100?'Board':Math.floor(state.shipLaunch.progress)+'%'}
+                </span>}
               </button>
             )}
           </div>
@@ -4362,10 +4378,35 @@ export function App() {
         </div>
       )}
 
-      {/* VICTORY / GAME OVER OVERLAY */}
-      {(state.victory || state.gameOver) && (
+      {launchOpen && launch && state.shipLaunch.active && !state.victory && !state.gameOver &&
         <div className="rf-modal-frame fixed inset-0 z-50 bg-black/75 flex items-center justify-center">
-          <div className="w-full max-w-md rim-panel-warm rounded-2xl p-6 text-center space-y-4 shadow-2xl overflow-y-auto">
+          <section role="dialog" aria-label="Launch control" className="w-full max-w-sm max-h-full overflow-y-auto rim-panel-warm rounded-2xl p-4 space-y-3 text-sm text-[#F1EDE2]">
+            <h2 className="font-bold text-base">Launch · {Math.floor(state.shipLaunch.progress)}% · Wave {state.shipLaunch.wavesSpawned}/3</h2>
+            <p>{launch.reason || 'Ready for liftoff.'}</p>
+            <p>Move the crew next to the reactor. Only settlers standing beside it can board when the last wave clears.</p>
+            <p>At the hatch · {launch.crew.map(p=>p.name).join(', ') || 'Nobody'}</p>
+            <p>Still outside · {launch.waiting.map(p=>p.name).join(', ') || 'Nobody'}</p>
+            <div className="flex gap-2">
+              <button className="rim-btn-brass rounded-xl min-h-11 flex-1" onClick={()=>{
+                if(launch.reactor)jumpToTile(launch.reactor.x,launch.reactor.y);
+                setLaunchOpen(false);
+              }}>Find reactor</button>
+              <button className="rim-btn-steel rounded-xl min-h-11 flex-1" onClick={()=>setLaunchOpen(false)}>Close</button>
+            </div>
+            <details><summary className="min-h-11 py-3 cursor-pointer">Abort launch…</summary>
+              <p>Lose this charge and restart all three waves next time. Attackers already here will keep fighting.</p>
+              <button className="rim-btn-steel w-full rounded-xl min-h-11 mt-2" onClick={()=>{
+                if(cancelShipLaunch(state))void performSave(true);
+                setLaunchOpen(false);
+              }}>Abort and lose charge</button>
+            </details>
+          </section>
+        </div>}
+
+      {/* VICTORY / GAME OVER OVERLAY */}
+      {((state.victory && worldTab!=='legacy') || state.gameOver) && (
+        <div className="rf-modal-frame fixed inset-0 z-50 bg-black/75 flex items-center justify-center">
+          <div className="w-full max-w-md max-h-full rim-panel-warm rounded-2xl p-6 text-center space-y-4 shadow-2xl overflow-y-auto">
             <div className="inline-flex w-14 h-14 rounded-2xl bg-[#E8AD55]/20 border border-[#E8AD55] items-center justify-center mx-auto">
               {state.victory ? (
                 <Trophy className="w-8 h-8 text-[#E8AD55]" />
@@ -4381,12 +4422,15 @@ export function App() {
                 ? `Survived ${state.day} ${state.day === 1 ? 'day' : 'days'} across Drift-7, repelled ${state.raidsDefeated} ${state.raidsDefeated === 1 ? 'assault' : 'assaults'}, and ignited the Orbital Launch Drive. Your colony legacy has been archived!`
                 : `Your settlers fought bravely for ${state.day} ${state.day === 1 ? 'day' : 'days'} and defeated ${state.raidsDefeated} ${state.raidsDefeated === 1 ? 'raid' : 'raids'}. Their chronicle has been preserved in your Colony Legacy archive.`}
             </p>
+            {state.victory && launch && launch.crew.length>0 && <p className="text-xs text-[#F1EDE2]">
+              Aboard · {launch.crew.map(p=>p.name).join(', ')}<br/>
+              Stayed behind · {launch.waiting.map(p=>p.name).join(', ') || 'Nobody'}
+            </p>}
             <div className="flex flex-col sm:flex-row gap-2 pt-2">
               {state.victory && (
                 <button
                   type="button"
                   onClick={() => {
-                    state.victory = false;
                     setWorldTab('legacy');
                     forceUiSync();
                   }}

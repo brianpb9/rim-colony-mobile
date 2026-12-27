@@ -1554,7 +1554,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
               <path d="M39 81L45 81L47 91H73L75 81L81 81L80 101L86 131H34L40 101Z" fill="#367365"/>
               <path d="M44 108H76V118Q60 126 44 118Z" fill="#98cead"/>
             </g>}
-            {pawn.workGear?.kind==='vest' && !pawn.hasArmor && <g stroke={INK} strokeWidth="2">
+            {(pawn.workGear?.kind==='vest'||pawn.workGear?.kind==='mining') && !pawn.hasArmor && <g stroke={INK} strokeWidth="2">
               <path d="M33 84L46 80L60 96L74 80L87 84L84 119H36Z" fill="#353e57"/>
               <path d="M36 99H84M36 106H84M36 113H84" stroke="#7989a0"/>
             </g>}

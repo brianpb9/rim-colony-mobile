@@ -43,7 +43,7 @@ import {
   resolveColonistSuggestion,
   resolveOwedLifeOffer,
   sendWorldExpedition,
-  startEchoWorldMigration,
+  startEchoWorldMigration, veteranBlock, veteranMedicine, migrationBlock,
 } from '../game/engine';
 import {
   BiomeType,
@@ -316,7 +316,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const [echoTargetBiome, setEchoTargetBiome] = useState<BiomeType>(() => getNextBiome(state.biome));
   const [echoVeteranIds, setEchoVeteranIds] = useState<string[]>(() =>
     state.pawns
-      .filter((p) => p.faction === 'colony' && !p.dead)
+      .filter(p => !veteranBlock(state,p))
       .slice(0, 3)
       .map((p) => p.id)
   );
@@ -398,13 +398,15 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
   // Echo Migration Preview (Who Leaves vs Who Stays + Predicted Leader)
   const validEchoVeteranIds = useMemo(
-    () => echoVeteranIds.filter((id) => livingColonists.some((p) => p.id === id)).slice(0, 3),
+    () => echoVeteranIds.filter((id) => livingColonists.some((p) => p.id === id && !veteranBlock(state,p))).slice(0, 3),
     [echoVeteranIds, livingColonists]
   );
   const leavingVeterans = useMemo(
     () => livingColonists.filter((p) => validEchoVeteranIds.includes(p.id)),
     [livingColonists, validEchoVeteranIds]
   );
+  const migrationHold=migrationBlock(state,validEchoVeteranIds);
+  const arrivalCare=leavingVeterans.reduce((n,p)=>n+veteranMedicine(p),0);
   const stayingColonists = useMemo(
     () => livingColonists.filter((p) => !validEchoVeteranIds.includes(p.id)),
     [livingColonists, validEchoVeteranIds]
@@ -564,13 +566,14 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   };
 
   const handleEchoMigrate = () => {
+    if(migrationHold)return;
     const nextState = startEchoWorldMigration(
       state,
       echoColonyName.trim() || `${state.colonyName} II`,
       validEchoVeteranIds,
       echoTargetBiome
     );
-    onMigrateEcho(nextState);
+    if(nextState!==state)onMigrateEcho(nextState);
   };
 
   const project = focusProject(state);
@@ -619,7 +622,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
         {/* 4 Crisp Tabs (>=44px buttons) */}
         <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-4 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
-          {tabItems.map((item) => {
+          {tabItems.filter(item=>!state.victory || item.id==='legacy').map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -2396,10 +2399,12 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
                       {livingColonists.map((pawn) => {
                         const picked = validEchoVeteranIds.includes(pawn.id);
+                        const hold=veteranBlock(state,pawn);
                         return (
                           <button
                             key={pawn.id}
                             type="button"
+                            disabled={!!hold}
                             onClick={() => toggleEchoVeteran(pawn.id)}
                             className={`w-full min-h-[44px] text-left rounded-xl px-2.5 py-1.5 border transition flex items-center justify-between gap-2 ${
                               picked
@@ -2430,7 +2435,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   : 'bg-[#11191C] text-[#AEC0C1]'
                               }`}
                             >
-                              {picked ? 'Leaving' : 'Staying'}
+                              {hold || (picked ? 'Leaving' : 'Staying')}
                             </span>
                           </button>
                         );
@@ -2576,9 +2581,12 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                 {/* Inline Confirm Migration */}
                 <div className="pt-2 border-t border-[#AEC0C1]/18">
+                  {arrivalCare>0 && <p className="text-xs text-[#F1EDE2] mb-2">Arrival care for the wounded uses {arrivalCare} medicine from the new colony.</p>}
+                  {migrationHold && <p role="status" className="text-xs text-[#E8AD55] mb-2">{migrationHold}</p>}
                   {!confirmEchoMigrate ? (
                     <button
                       type="button"
+                      disabled={!!migrationHold}
                       onClick={() => setConfirmEchoMigrate(true)}
                       className="w-full min-h-[44px] px-4 py-2.5 rounded-xl rim-btn-brass rim-display text-sm font-bold uppercase tracking-[0.08em] flex items-center justify-center gap-2"
                     >
@@ -2607,6 +2615,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
+                          disabled={!!migrationHold}
                           onClick={handleEchoMigrate}
                           className="min-h-[44px] rounded-xl rim-btn-brass text-xs font-extrabold"
                         >
@@ -2614,7 +2623,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setConfirmEchoMigrate(false)}
+                          onClick={() => state.victory ? onClose() : setConfirmEchoMigrate(false)}
                           className="min-h-[44px] rounded-xl rim-btn-steel text-xs font-bold"
                         >
                           Cancel

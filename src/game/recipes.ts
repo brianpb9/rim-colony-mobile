@@ -1,8 +1,8 @@
 import { serveSoon } from './world/pantryCare';
 import type { GameState, Pawn } from './types';
 
-export type Ingredient = 'rice' | 'berries' | 'meat';
-export type Dish = 'standard' | 'riceBowl' | 'berryCakes' | 'stew' | 'porridge';
+export type Ingredient = 'rice' | 'berries' | 'meat' | 'beans' | 'potato' | 'maize' | 'wheat' | 'barley' | 'tomato' | 'squash' | 'sweetpotato';
+export type Dish = 'standard' | 'riceBowl' | 'berryCakes' | 'stew' | 'porridge' | 'soup' | 'baked' | 'cakes' | 'flatbread' | 'broth' | 'roast' | 'mash' | 'chili' | 'skewer' | 'venison' | 'feast';
 export type Menu = Dish | 'auto';
 type Pantry = Record<Ingredient,number>;
 type Recipe = {
@@ -16,6 +16,17 @@ type Recipe = {
   care?:{mood:number;comfort:number};
 };
 export const recipes:Record<Dish,Recipe> = {
+  soup:{name:'Bean pot',raw:2,use:{'beans': 2},work:3.2,mood:2,fullness:7,comfort:2},
+  baked:{name:'Ash-baked potato',raw:2,use:{'potato': 2},work:3.2,mood:1,fullness:8,comfort:1},
+  cakes:{name:'Maize cakes',raw:2,use:{'maize': 2},work:3.2,mood:3,fullness:2,comfort:0},
+  flatbread:{name:'Skillet flatbread',raw:2,use:{'wheat': 2},work:3.2,mood:2,fullness:5,comfort:1},
+  broth:{name:'Barley broth',raw:2,use:{'barley': 2},work:3.2,mood:1,fullness:4,comfort:4},
+  roast:{name:'Roast squash',raw:2,use:{'squash': 2},work:3.2,mood:2,fullness:5,comfort:3},
+  mash:{name:'Honeyroot mash',raw:2,use:{'sweetpotato': 2},work:3.2,mood:3,fullness:6,comfort:1},
+  chili:{name:'Red valley chili',raw:3,use:{'tomato': 1, 'beans': 1, 'meat': 1},work:3.9,mood:5,fullness:13,comfort:3},
+  skewer:{name:'Fireside skewers',raw:3,use:{'meat': 2, 'tomato': 1},work:3.9,mood:4,fullness:10,comfort:1},
+  venison:{name:'Peppered roast',raw:2,use:{'meat': 2},work:3.2,mood:1,fullness:10,comfort:0},
+  feast:{name:'Harvest feast',raw:4,use:{'wheat': 1, 'meat': 1, 'squash': 1, 'tomato': 1},work:4.6,mood:7,fullness:15,comfort:5},
   standard:{name:'Everyday meal',raw:2,use:{},work:2.8,mood:0,fullness:0,comfort:0},
   riceBowl:{name:'Hearth rice bowl',raw:2,use:{rice:2},work:3.1,mood:2,fullness:0,comfort:4},
   berryCakes:{name:'Berry griddlecakes',raw:3,use:{rice:1,berries:2},work:3.5,mood:4,fullness:0,comfort:0},
@@ -23,8 +34,8 @@ export const recipes:Record<Dish,Recipe> = {
   porridge:{name:'Ember porridge',raw:4,use:{rice:2,berries:2},work:4.1,mood:1,fullness:0,comfort:3,
     care:{mood:6,comfort:8}},
 };
-export const dishes = Object.keys(recipes) as Dish[];
-export const ingredients:Ingredient[]=['rice','berries','meat'];
+export const dishes:Dish[] = ['standard','riceBowl','berryCakes','stew','porridge','soup','baked','cakes','flatbread','broth','roast','mash','chili','skewer','venison','feast'];
+export const ingredients:Ingredient[]=['rice','berries','meat','beans','potato','maize','wheat','barley','tomato','squash','sweetpotato'];
 export type KitchenOrder = { menu:Menu; target:number; paused:boolean };
 export type Kitchen = {
   version:1;
@@ -37,8 +48,8 @@ export type Kitchen = {
 };
 const stock=(n:number)=>Number.isFinite(n)?Math.max(0,Math.floor(n)):0;
 const validDish=(v:unknown):v is Dish=>dishes.includes(v as Dish);
-const empty=():Pantry=>({rice:0,berries:0,meat:0});
-const total=(p:Pantry)=>p.rice+p.berries+p.meat;
+const empty=():Pantry=>({rice:0,berries:0,meat:0,beans:0,potato:0,maize:0,wheat:0,barley:0,tomato:0,squash:0,sweetpotato:0});
+const total=(p:Pantry)=>ingredients.reduce((n,key)=>n+p[key],0);
 
 function take(goods:Pantry,n:number) {
   for (const type of ingredients) {
@@ -170,7 +181,7 @@ export function kitchenPlan(s:GameState) {
   else if (order?.menu==='auto') {
     // Make scarce food stretch first. Once there is a buffer, rotate through
     // dishes the crew actually has ingredients for.
-    const menu:Dish[]=['riceBowl','berryCakes','stew'];
+    const menu:Dish[]=['riceBowl','berryCakes','stew','soup','baked','cakes','flatbread','broth','roast','mash','chili','skewer','venison','feast'];
     const start=menu.indexOf(s.kitchen?.latest?.dish??'standard')+1;
     if (s.resources.meal>=2) dish=menu.slice(start).concat(menu.slice(0,start)).find(id=>fits(id,raw,goods));
     if (!dish && raw>=2) dish='standard';

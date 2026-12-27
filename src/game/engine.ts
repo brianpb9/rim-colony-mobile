@@ -825,10 +825,73 @@ function maybeLevelSkill(
   }
 }
 
+function canWalkOut(s:GameState,p:Pawn) {
+  return isCampColonist(p) && !isPawnAway(s,p) && !p.downed && p.hp>p.maxHp*.2 &&
+    !(p.bodyParts && p.bodyParts.left_leg.hp<=0 && p.bodyParts.right_leg.hp<=0);
+}
+function crewAtHatch(s:GameState,reactor:Tile,p:Pawn) {
+  const x=Math.floor(p.x),y=Math.floor(p.y), t=s.tiles[y]?.[x];
+  return t && !t.fire && isTileWalkable(t) && Math.abs(x-reactor.x)+Math.abs(y-reactor.y)===1 &&
+    canWalkOut(s,p) && !isResting(p) && !(p.mentalBreakUntil>s.gameTime);
+}
+function launchPad(s:GameState) {
+  const pads=getColonyIndex(s).structureTiles.ship_reactor?.filter(t=>
+    t.structure && t.structure.hp>0 && t.designation!=='deconstruct' && !t.fire)??[];
+  return pads.find(t=>s.pawns.some(p=>crewAtHatch(s,t,p)))??pads[0];
+}
+function tripsOut(s:GameState) {
+  return !!s.activeExpeditions?.length || s.pawns.some(p=>p.faction==='colony'&&!p.dead&&isPawnAway(s,p));
+}
+
+// A stranded enemy at the far edge cannot hold a launch forever. A shooter
+// with a firing lane, an incoming shot, or a reachable attacker still can.
+function landingThreat(s:GameState,pad:Tile,crew:Pawn[]) {
+  const targets=[{x:pad.x+.5,y:pad.y+.5},...crew];
+  const hostile=(f:Pawn['faction'])=>f==='animal'||f==='raider';
+  if(s.projectiles.some(b=>hostile(b.sourceFaction)&&b.life>0 &&
+    targets.some(t=>Math.hypot(b.targetX-t.x,b.targetY-t.y)<=1+(b.explosiveRadius??0))))return true;
+  let region:Uint8Array|undefined;
+  for(const p of s.pawns){
+    if(!hostile(p.faction)||p.dead||p.downed||p.fleeing||isPawnAway(s,p))continue;
+    const range=WEAPONS[p.weapon]?.range??1.4;
+    if(targets.some(t=>Math.hypot(p.x-t.x,p.y-t.y)<=range && hasLineOfSight(s,p.x,p.y,t.x,t.y)))return true;
+    // Doors obstruct the hostile route. Test each occupied side of the
+    // reactor, without using colony-only routes or teleporting across walls.
+    for(const c of crew) {
+      const x=Math.floor(c.x),y=Math.floor(c.y);
+      if(!isTileWalkable(s.tiles[y][x],'raider'))continue;
+      if(!region || !region[y*s.width+x])region=computeReachableTiles(s,x,y,'raider');
+      if(region[Math.floor(p.y)*s.width+Math.floor(p.x)])return true;
+    }
+  }
+  return false;
+}
+export function launchStatus(s:GameState) {
+  const reactor=launchPad(s), crew=reactor?s.pawns.filter(p=>crewAtHatch(s,reactor,p)):[];
+  const waiting=s.pawns.filter(p=>p.faction==='colony'&&!p.dead&&!crew.includes(p));
+  const reason=!reactor?'Repair or extinguish the reactor.':
+    s.weather.type==='solar_flare'?'Wait for the solar flare to pass.':
+    !getColonyPower(s).powered?'Restore 200 W for the reactor.':
+    s.shipLaunch.progress<100?'Charge the reactor and defend the boarding area.':
+    s.shipLaunch.wavesSpawned<3?'Hold the reactor through three assault waves.':
+    tripsOut(s)?'Wait for the expedition and its cargo to return.':
+    !crew.length?'Draft a mobile settler and move them beside the reactor.':
+    s.pendingRaidNegotiation||landingThreat(s,reactor,crew)?'Clear the boarding area of attackers.':'';
+  return {reactor,crew,waiting,reason};
+}
+export function cancelShipLaunch(s:GameState) {
+  if(!s.shipLaunch.active || s.victory || s.gameOver)return false;
+  s.shipLaunch={active:false,progress:0,nextWaveAt:0,wavesSpawned:0};
+  addAlert(s,'Launch aborted','Charge lost. Any attackers still in camp remain a threat.','warn');
+  return true;
+}
+
 export function startShipLaunch(state: GameState): boolean {
-  if (state.shipLaunch.active || state.victory) return false;
-  const hasReactor = hasBuiltStructure(state, 'ship_reactor');
-  if (!hasReactor) return false;
+  if (state.shipLaunch.active || state.victory || state.gameOver || !launchPad(state)) return false;
+  if (!state.pawns.some(p=>canWalkOut(state,p))) {
+    addAlert(state,'No boarding crew','At least one settler must be at camp and able to walk.','warn');
+    return false;
+  }
   if (state.weather.type === 'solar_flare') {
     addAlert(
       state,
@@ -839,7 +902,8 @@ export function startShipLaunch(state: GameState): boolean {
     return false;
   }
   const pwr = getColonyPower(state);
-  const netWithReactor = pwr.generated >= pwr.demand + 200 || (pwr.storedWh >= 60 && pwr.maxWh > 0);
+  const solar=(state.hour>=6 && state.hour<=19)?countBuiltStructure(state,'solar_panel')*420:0;
+  const netWithReactor = solar+(pwr.storedWh>=60 ? countBuiltStructure(state,'battery')*320:0)>=pwr.demand+200;
   if (!netWithReactor) {
     addAlert(
       state,
@@ -858,7 +922,7 @@ export function startShipLaunch(state: GameState): boolean {
   addAlert(
     state,
     'Ship Reactor Charging!',
-    'Maintain 200W power and defend the Ship Reactor against 3 final assault waves until 100%!',
+    'Maintain 200 W through 3 waves. Move a settler beside the reactor before boarding.',
     'danger'
   );
   sound.play('milestone');
@@ -2257,6 +2321,7 @@ export function applyDamageToPawn(
 ) {
   if (target.dead || !isAtCamp(target) || isWithdrawingUnderTruce(target)) return;
   const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) :
+    target.workGear?.kind==='mining' && causeBleed ? Math.round(rawDamage*(target.job.type==='mine'?75:90))/100 :
     target.workGear?.kind==='vest' && causeBleed ? Math.round(rawDamage*88)/100 : rawDamage;
   target.hp -= damage;
   witnessHit(state,target,sourceId);
@@ -4424,14 +4489,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if(product==='fiber')saveStraw(state,yieldAmt);
       else if(product==='medicine')state.resources.medicine+=yieldAmt;
       else {
-        if(plant==='rice' || plant==='berries')gatherIngredient(state,plant,yieldAmt);
-        else {
-          // Settle any intervening withdrawals before adding ordinary produce.
-          // Potatoes, beans and maize never confer a specialty recipe label.
-          settleKitchen(state);
-          state.resources.raw_food+=yieldAmt;
-          if(state.kitchen)state.kitchen.raw=state.resources.raw_food;
-        }
+        if(plant!=='flax'&&plant!=='cotton'&&plant!=='yarrow'&&plant!=='aloe')gatherIngredient(state,plant,yieldAmt);
         if(crops[plant].straw)saveStraw(state,crops[plant].straw);
         finishProvision(state,pawn,'harvest',yieldAmt);
       }
@@ -5234,19 +5292,21 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
 
   // Ship Launch Endgame Sequence (Requires live 200W power & pauses during Solar Flares!)
   if (state.shipLaunch.active) {
-    if (!hasBuiltStructure(state, 'ship_reactor')) {
-      state.shipLaunch.active = false;
-      state.shipLaunch.progress = 0;
+    if (!getColonyIndex(state).structureTiles.ship_reactor?.some(t=>t.structure && t.structure.hp>0)) {
+      state.shipLaunch={active:false,progress:0,nextWaveAt:0,wavesSpawned:0};
       addAlert(state, 'Ship Reactor Destroyed!', 'Rebuild the Ship Reactor to attempt launch again.', 'danger');
-    } else if (state.weather.type !== 'solar_flare' && powerState.powered) {
+    } else if (state.weather.type !== 'solar_flare' && powerState.powered && launchPad(state)) {
       state.shipLaunch.progress = Math.min(100, state.shipLaunch.progress + dt * 1.65);
       if (state.gameTime >= state.shipLaunch.nextWaveAt && state.shipLaunch.wavesSpawned < 3) {
         state.shipLaunch.wavesSpawned += 1;
         state.shipLaunch.nextWaveAt = state.gameTime + 18;
         triggerStorytellerEvent(state, 'raid');
       }
-      if (state.shipLaunch.progress >= 100) {
+      if (state.shipLaunch.progress >= 100 && !launchStatus(state).reason) {
+        state.shipLaunch.active=false;
         state.victory = true;
+        state.speed=0;
+        state.pauseDetail=undefined;
         state.pauseReason = 'victory';
         sound.play('victory');
         return;
@@ -5848,6 +5908,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
 
   const aliveColonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   if (aliveColonists.length === 0) {
+    if(state.shipLaunch.active)state.shipLaunch.active=false;
     state.gameOver = true;
     state.pauseReason = 'gameover';
   } else {
@@ -6108,6 +6169,32 @@ export function chooseExpeditionOption(
   return msg;
 }
 
+export function veteranBlock(s:GameState,p:Pawn):string {
+  if(p.dead || p.faction!=='colony')return 'Unavailable';
+  if(isPawnAway(s,p))return 'Away';
+  if(!canWalkOut(s,p))return 'Needs care';
+  if(s.victory && !s.shipLaunch.active && s.shipLaunch.wavesSpawned===3 && s.shipLaunch.progress===100) {
+    const pad=launchPad(s);
+    if(!pad || !crewAtHatch(s,pad,p))return 'Stayed behind';
+  }
+  return '';
+}
+export function veteranMedicine(p:Pawn) {
+  return Number(p.hp<p.maxHp || p.bleeding>0 || Object.values(p.bodyParts??{}).some(part=>
+    part.hp<part.maxHp || part.bleeding>0 || part.infected || part.status!=='healthy'));
+}
+export function migrationBlock(s:GameState,ids:string[]) {
+  if(s.gameOver)return 'No surviving colony.';
+  if(s.shipLaunch.active && !s.victory)return 'Finish or abort the reactor launch first.';
+  if(tripsOut(s) && !s.victory)return 'Wait for expeditions and their cargo to return.';
+  if(!ids.length || ids.length>3 || new Set(ids).size!==ids.length)return 'Choose one to three different veterans.';
+  for(const id of ids){
+    const p=s.pawns.find(person=>person.id===id);
+    if(!p || veteranBlock(s,p))return 'Choose only mobile veterans who are present.';
+  }
+  return '';
+}
+
 export function startEchoWorldMigration(
   state: GameState,
   newColonyName: string,
@@ -6115,8 +6202,12 @@ export function startEchoWorldMigration(
   targetBiome?: BiomeType
 ): GameState {
   const oldGameTime = state.gameTime ?? 0;
+  // Return the unchanged source on stale or invalid selection. Never create
+  // an unrelated random crew or persist an Echo as a side effect of rejection.
+  if(migrationBlock(state,chosenPawnIds))return state;
   const resolvedNewName = newColonyName.trim() || `${state.colonyName} II`;
 
+  const medicine=state.pawns.filter(p=>chosenPawnIds.includes(p.id)).reduce((n,p)=>n+veteranMedicine(p),0);
   const carriedCrew = state.pawns
     .filter((p) => chosenPawnIds.includes(p.id) && p.faction === 'colony' && !p.dead)
     .slice(0, 3)
@@ -6216,6 +6307,10 @@ export function startEchoWorldMigration(
     Boolean(state.storyPrototypes?.enabled)
   );
 
+  // Arrival care comes from the new settlement's actual medical stock.
+  // The origin and its Echo remain untouched, even if saving the branch fails.
+  if(nextState.resources.medicine<medicine)return state;
+  nextState.resources.medicine-=medicine;
   // Preserve mutual relationships between carried crew members
   const carriedIdSet = new Set(migratingPawnIds);
   const preservedRelationships: Record<string, Record<string, RelationEdge>> = {};

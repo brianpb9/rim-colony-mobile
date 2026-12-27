@@ -14,10 +14,10 @@ const catalog:[string,Pattern[]][]=[
   ['Material',['weave']],
 ];
 
-export function TailorShop({s,save}:{s:GameState;save:()=>void}) {
+export function TailorShop({s,save,initial='coat'}:{s:GameState;save:()=>void;initial?:Pattern}) {
   const crew=s.pawns.filter(p=>p.faction==='colony' && !p.dead);
   const [recipient,select]=useState(crew[0]?.id);
-  const [pattern,pick]=useState<Pattern>('coat');
+  const [pattern,pick]=useState<Pattern>(initial);
   const [notice,say]=useState('');
   const p=crew.find(q=>q.id===recipient)??crew[0];
   const w=clothStock(s), orders=pendingSewing(s);

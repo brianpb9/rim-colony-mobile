@@ -18,10 +18,10 @@ export function WeaponOrders({ state, onChange }: {state: GameState; onChange: (
     <section aria-label="Weapon orders" className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 text-xs text-[#AEC0C1] space-y-3">
       <div className="flex gap-2 items-center">
         <Hammer aria-hidden="true" size={17} className="text-[#E8AD55]" />
-        <h3 className="rim-display text-sm uppercase font-bold text-[#E8AD55]">Tabletop bench</h3>
+        <h3 className="rim-display text-sm uppercase font-bold text-[#E8AD55]">Weapons workshop</h3>
         <span className="ml-auto rf-nums text-[#F1EDE2]">{orders.length} / {ORDER_LIMIT}</span>
       </div>
-      <p className="leading-relaxed">A builder uses a free Dining Table. Materials stay available until each weapon is finished and stored. Shortages pause work.</p>
+      <p className="leading-relaxed">A builder uses a free dining table or charcoal forge (+25% speed). Materials stay available until each weapon is finished and stored. Shortages pause work.</p>
       <select aria-label="Weapon to make" value={weapon} onChange={event=>setWeapon(event.target.value as WeaponType)}
         className="w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#11191C] px-2 text-base text-[#F1EDE2]">
         {recipes.map(r=><option key={r.id} value={r.id}>{r.name}{r.requiresTech && !state.research.unlocked[r.requiresTech]?' · Locked':''}</option>)}

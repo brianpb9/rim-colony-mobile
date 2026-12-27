@@ -1,3 +1,5 @@
+import {runFoodchainTests} from './foodchain.test';
+import {runEndgameTests} from './endgame.test';
 import {runProductionTests} from './production.test';
 import {runFieldCropsTests} from './fieldCrops.test';
 import {runNeighborhoodTests} from './neighborhood.test';
@@ -5670,6 +5672,12 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   } },
+  { name:'Suite 100 (Endgame departure)', fn:()=>{
+    const r=runEndgameTests();currentSuiteAssertions+=r.assertions;return r.detail;
+  }},
+  { name:'Suite 101 (Farm to table and forge)', fn:()=>{
+    const r=runFoodchainTests();currentSuiteAssertions+=r.assertions;return r.detail;
+  }},
 ];
 
 export async function runAllTests() {

@@ -3868,7 +3868,7 @@ function drawPawnBody(
       ctx.beginPath();ctx.moveTo(-8,bob);ctx.lineTo(8,bob);ctx.lineTo(11,bob+9);
       ctx.lineTo(5,bob+5);ctx.lineTo(-5,bob+5);ctx.lineTo(-11,bob+9);ctx.fill();
       ctx.fillStyle='#fbc672'; ctx.fillRect(-2,bob+2,4,2);
-    } else if(pawn.workGear?.kind==='apron'||pawn.workGear?.kind==='vest') {
+    } else if(pawn.workGear?.kind==='apron'||pawn.workGear?.kind==='vest'||pawn.workGear?.kind==='mining') {
       const apron=pawn.workGear.kind==='apron';
       ctx.fillStyle=apron?'#367365':'#353e57';ctx.fillRect(-6,1+bob,12,10);
       ctx.fillStyle=apron?'#98cead':'#7989a0';

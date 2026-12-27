@@ -99,7 +99,7 @@ function shortage(s: GameState, items: WeaponType[]) {
 }
 
 function usable(t: Tile) {
-  return t.structure?.type === 'table' && t.structure.hp > 0 && !t.fire && !t.blueprint &&
+  return (t.structure?.type === 'table'||t.structure?.type==='forge') && t.structure.hp > 0 && !t.fire && !t.blueprint &&
     t.designation !== 'deconstruct';
 }
 
@@ -108,7 +108,7 @@ function free(s: GameState, t: Tile, worker?: Pawn) {
     p.job.targetX === t.x && p.job.targetY === t.y);
 }
 
-const tables = (s: GameState) => (getColonyIndex(s).structureTiles.table ?? []).filter(usable);
+const tables = (s: GameState) => [...(getColonyIndex(s).structureTiles.forge??[]),...(getColonyIndex(s).structureTiles.table ?? [])].filter(usable);
 const stop = (p: Pawn) => { p.job = { type: 'idle', label: 'Idle' }; p.path = []; };
 
 export function orderBlock(s: GameState, weapon: WeaponType) {
@@ -116,7 +116,7 @@ export function orderBlock(s: GameState, weapon: WeaponType) {
   if (queue.length >= ORDER_LIMIT) return 'Finish or cancel an order first.';
   const problem = shortage(s, [...queue.map(q => q.weapon), weapon]);
   if (problem) return problem;
-  return tables(s).length ? '' : 'Build a Dining Table under Furniture first.';
+  return tables(s).length ? '' : 'Build a forge or dining table first.';
 }
 
 export function queueWeapon(s: GameState, weapon: WeaponType, fitted = false) {
@@ -192,7 +192,7 @@ export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
     p.job = { type:'craft_weapon', weaponOrder:id, label:'Making ' + WEAPONS[o.weapon].name,
       targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon, o.fitted) };
     o.decision = emitLiving(s,{kind:'decision',plan:orderPlan(o),actor:p.id,x:t.x,y:t.y,
-      text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the table.', why:'The player ordered it.',
+      text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the '+(t.structure?.type==='forge'?'forge.':'table.'), why:'The player ordered it.',
       next:'Use ' + price(o.weapon) + ' and store it in the Armory.'});
     return true;
   }
@@ -215,7 +215,7 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
     return;
   }
   p.path = [];
-  const work = o.work + dt * rate * (1 + .035 * p.skills.construction);
+  const work = o.work + dt * rate * (t.structure?.type==='forge'?1.25:1) * (1 + .035 * p.skills.construction);
   if (work < benchSeconds(o.weapon, o.fitted)) {
     o.work = j.progress = work;
     return;

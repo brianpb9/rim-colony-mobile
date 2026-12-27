@@ -113,7 +113,8 @@ export function runGarmentTests(){
         check(item && !clothStock(s).fiber && !clothStock(s).cloth && changeWorkGear(s,q,item.id) &&
           !changeWorkGear(s,p,item.id),'supply and equip uniquely '+kind);
       }
-      check(clothStock(s).tools?.length===7 && q.workGear?.kind==='apron','swaps return each old tool exactly once');
+      check(clothStock(s).tools?.length===8 && q.workGear?.kind==='apron','swaps return each old tool exactly once');
+      check(!!clothStock(s).tools?.find(x=>x.kind==='mining'),'mining armor is a physical item');
       const all=[...clothStock(s).tools!,q.workGear!];
       const tool=(kind:KitKind)=>all.find(a=>a.kind===kind)!;
       const rate=(type:Pawn['job']['type'],g?:WorkGear)=>{
@@ -140,6 +141,6 @@ export function runGarmentTests(){
       applyDamageToPawn(s,p,10,true);
       check(armored-p.hp===7,'no stacking with armor');
     }
-    return {assertions,detail:'Cotton to cloth, real loom and table walks, advanced layers, 8 gear patterns, queue and reload, protection and work rates'};
+    return {assertions,detail:'Cotton to cloth, real loom and table walks, advanced layers, 9 gear patterns, queue and reload, protection and work rates'};
   }finally{Math.random=prev;}
 }

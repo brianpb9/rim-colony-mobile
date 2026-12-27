@@ -38,3 +38,21 @@
 .ko-actions button:last-child:not(:first-child) { min-width:72px }
 .ko-info { display:grid; gap:4px }
 .ko-info p:first-child { color:#f5cc89; font-weight:650 }
+
+/* Work orders already has one scrolling surface. The smaller inspection
+   card retains its own height limit when opened from the map. */
+[data-testid="production"] .ko-body {
+  max-height:none;
+  overflow:visible;
+  grid-template-columns:minmax(0,1fr);
+  overflow-wrap:anywhere;
+}
+[data-testid="production"] .ko-actions {flex-wrap:wrap}
+[data-testid="production"] .ko-target strong {min-width:0}
+[data-testid="production"] select {
+  /* WebKit can ignore min-height alone on a native menu. */
+  height:max(44px,2.75rem);
+  min-width:0;
+  max-width:100%;
+  text-overflow:ellipsis;
+}
