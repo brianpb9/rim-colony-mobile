@@ -1695,12 +1695,13 @@ export function stepFirstLight(state: GameState, dt: number): void {
     return;
   }
 
-  // Beat 5: Aftermath open — gentle drifting river lantern glint
+  // Beat 5: Aftermath open — gentle drifting river lantern glint & upriver follow-up
   if (fl.stage === 'aftermath_open') {
     if (!fl.riverLeadPos) {
       fl.riverLeadPos = computeRiverLeadPos(state, fl);
     }
     checkRiverReply(state, fl);
+    checkUpriverFollowUp(state, fl);
     if (fl.riverLeadAction === 'found') return;
     if (Math.random() < dt * 0.45 && state.particles.length < 70) {
       state.particles.push({
@@ -1716,3 +1717,154 @@ export function stepFirstLight(state: GameState, dt: number): void {
     }
   }
 }
+
+function checkUpriverFollowUp(state: GameState, fl: FirstLightState): void {
+  const watch = fl.riverWatch;
+  if (!watch || watch.phase !== 'trail' || fl.upriverReport) return;
+
+  const minDay = (fl.choiceDay ?? 1) + 2;
+  const readyByDay = state.day >= minDay;
+  const readyByTime = state.gameTime >= watch.replyAt + 95;
+  if (!readyByDay && !readyByTime) return;
+
+  const friendName = fl.missingFriendName ?? 'Talin';
+  const echo = state.echoColonies?.[0];
+
+  if (echo) {
+    if (echo.status === 'abandoned' || echo.population === 0) {
+      const sp = echo.stockpile;
+      const stockParts: string[] = [];
+      if ((sp?.wood ?? 0) > 0) stockParts.push(`${sp!.wood} Wood`);
+      if ((sp?.steel ?? 0) > 0) stockParts.push(`${sp!.steel} Steel`);
+      if ((sp?.meal ?? 0) > 0) stockParts.push(`${sp!.meal} Meals`);
+      const stockSummary =
+        stockParts.length > 0
+          ? `Leftover stockpile found: ${stockParts.join(', ')}.`
+          : 'Leftover crates were empty, only weathered frames remain.';
+      const pennantLabel = echo.campLabel || echo.name;
+      const summary = `${friendName} found ${echo.name} abandoned upriver — their old "${pennantLabel}" pennant still hangs there. ${stockSummary}`;
+
+      fl.upriverReport = {
+        day: state.day,
+        echoName: echo.name,
+        summary,
+        foundPennant: pennantLabel,
+        foundBannerColor: echo.campBannerColor,
+      };
+    } else {
+      const campSuffix = echo.campLabel ? ` ("${echo.campLabel}")` : '';
+      const crewText = echo.leaderName
+        ? `${echo.leaderName} and ${echo.population} settlers`
+        : `${echo.population} settlers`;
+      const summary = `Reached ${echo.name}${campSuffix} upriver — ${crewText} still hold the camp.`;
+
+      fl.upriverReport = {
+        day: state.day,
+        echoName: echo.name,
+        summary,
+        foundPennant: echo.campLabel,
+        foundBannerColor: echo.campBannerColor,
+      };
+    }
+  } else {
+    state.resources.wood = (state.resources.wood ?? 0) + 12;
+    state.resources.medicine = (state.resources.medicine ?? 0) + 2;
+    const summary = `${friendName} charted a real upriver supply trail past the bend and stashed +12 Wood and +2 Medicine for camp.`;
+
+    fl.upriverReport = {
+      day: state.day,
+      echoName: 'Upriver Bend',
+      summary,
+    };
+  }
+
+  fl.riverLeadSummary = fl.upriverReport.summary;
+
+  const witness = riverWitness(state);
+  if (witness) {
+    setSpeechBubble(witness, '✉️', state.gameTime, 5.5, `Word from ${friendName}!`);
+    addPawnMemory(state, witness, {
+      kind: 'river_light',
+      eventId: uid('evt_upriver'),
+      place: fl.upriverReport.echoName,
+      otherName: friendName,
+      moodDelta: 4,
+      opinionDelta: 0,
+      durationSec: 12 * SECONDS_PER_DAY,
+      summary: fl.upriverReport.summary,
+    });
+  }
+
+  pushStoryAlert(
+    state,
+    `Upriver Report: ${fl.upriverReport.echoName}`,
+    fl.upriverReport.summary,
+    'good',
+    fl.riverLeadPos?.x,
+    fl.riverLeadPos?.y
+  );
+  sound.play('good');
+}
+
+/**
+ * Records a warm personal memory when a welcomed River Medic treats the colonist
+ * who originally welcomed them (witnessId or strangerId) via the real medical system.
+ */
+export function maybeRecordRiverMedicTreatmentMemory(
+  state: GameState,
+  doctor: Pawn,
+  patient: Pawn
+): boolean {
+  const fl = state.firstLight;
+  if (!fl?.enabled || fl.riverWatch?.phase !== 'welcomed') return false;
+  if (!fl.riverWatch.friendId || doctor.id !== fl.riverWatch.friendId) return false;
+
+  const isWelcomer =
+    patient.id === fl.riverWatch.witnessId ||
+    (fl.strangerId !== undefined && patient.id === fl.strangerId);
+  if (!isWelcomer) return false;
+
+  const alreadyRecorded = doctor.memories?.some(
+    (m) =>
+      m.kind === 'river_light' &&
+      m.otherId === patient.id &&
+      m.summary.includes(`Treated my welcomer ${patient.name}`)
+  );
+  if (alreadyRecorded) return false;
+
+  const camp = fl.campLabel || state.colonyName;
+  const evtId = uid('evt_river_treat');
+  addPawnMemory(state, doctor, {
+    kind: 'river_light',
+    eventId: evtId,
+    place: camp,
+    otherId: patient.id,
+    otherName: patient.name,
+    moodDelta: 8,
+    opinionDelta: 12,
+    durationSec: 12 * SECONDS_PER_DAY,
+    summary: `Treated my welcomer ${patient.name} at ${camp}.`,
+  });
+  addPawnMemory(state, patient, {
+    kind: 'river_light',
+    eventId: evtId,
+    place: camp,
+    otherId: doctor.id,
+    otherName: doctor.name,
+    moodDelta: 8,
+    opinionDelta: 10,
+    durationSec: 12 * SECONDS_PER_DAY,
+    summary: `${doctor.name} tended my wounds — glad we kept a light on by the river.`,
+  });
+  upsertThought(
+    doctor,
+    `treated_welcomer_${patient.id}`,
+    `Treated my welcomer ${patient.name}`,
+    8,
+    280,
+    state.gameTime
+  );
+  setSpeechBubble(doctor, '💚', state.gameTime, 5.0, `Got you covered, ${patient.name}.`);
+  return true;
+}
+

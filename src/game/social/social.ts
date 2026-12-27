@@ -4,16 +4,21 @@ import {
   Pawn,
   PawnLifeStats,
   PawnMemory,
+  ReciprocityOffer,
   RelationEdge,
+  Tile,
   WorldNode,
 } from '../types';
+import { getColonyIndex, isTileIndoors, markGridDirty } from '../colonyIndex';
+import { STRUCTURES } from '../constants';
 import { isAtCamp } from '../character/journey';
+import { findPath, isTileWalkable } from '../pathfinding';
 import { sound } from '../sound';
 
 const MAX_MEMORIES = 16;
 const MILESTONES = new Set<PawnMemory['kind']>([
   'river_light', 'raid_survived', 'saved_life', 'owed_life', 'witnessed_death', 'wedding',
-  'kept_promise', 'broken_promise',
+  'kept_promise', 'broken_promise', 'reciprocity',
 ]);
 
 function uid(prefix: string): string {
@@ -75,6 +80,8 @@ export function addPawnMemory(
   const opDelta = entry.opinionDelta ?? 0;
   const mem: PawnMemory = {
     id: uid('mem'),
+    ...(entry.eventId ? { eventId: entry.eventId } : {}),
+    ...(entry.place ? { place: entry.place } : {}),
     kind: entry.kind,
     day: state.day,
     otherId: entry.otherId,
@@ -573,8 +580,11 @@ export function recordRescueBond(
     return false;
   }
 
+  const rescueEventId = uid('evt_rescue');
   addPawnMemory(state, saved, {
     kind: 'saved_life',
+    eventId: rescueEventId,
+    place: state.colonyName,
     otherId: rescuer.id,
     otherName: rescuer.name,
     moodDelta: 18,
@@ -589,8 +599,14 @@ export function recordRescueBond(
   // +14 once, so there is no second opinion reward for opening a profile.
   const returnedFavor = rescuer.owedLifeTo === saved.id;
   addPawnMemory(state, rescuer, {
-    kind: 'saved_life', otherId: saved.id, otherName: saved.name,
-    moodDelta: 8, opinionDelta: 14, durationSec: 720,
+    kind: 'saved_life',
+    eventId: rescueEventId,
+    place: state.colonyName,
+    otherId: saved.id,
+    otherName: saved.name,
+    moodDelta: 8,
+    opinionDelta: 14,
+    durationSec: 720,
     summary: returnedFavor
       ? `${saved.name} once carried me to safety. Today I carried ${saved.name} home.`
       : `I carried ${saved.name} to safety on Day ${state.day}.`,
@@ -1089,5 +1105,334 @@ export function respondToOwedLifeQuest(
   emitSocialAlert(state, pushAlertFn, 'Kin Rescue Declined', msg, 'warn', saved?.x, saved?.y);
   return msg;
 }
+
+function findReciprocityBedSpot(
+  state: GameState,
+  helper: Pawn,
+  beneficiary?: Pawn
+): Tile | null {
+  const anchorX =
+    beneficiary && !beneficiary.dead && isAtCamp(beneficiary) ? beneficiary.x : helper.x;
+  const anchorY =
+    beneficiary && !beneficiary.dead && isAtCamp(beneficiary) ? beneficiary.y : helper.y;
+  const ax = Math.floor(anchorX);
+  const ay = Math.floor(anchorY);
+
+  let bestTile: Tile | null = null;
+  let bestScore = -Infinity;
+  for (let radius = 1; radius <= 10; radius++) {
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue;
+        const tx = ax + dx;
+        const ty = ay + dy;
+        if (tx < 1 || ty < 1 || tx >= state.width - 1 || ty >= state.height - 1) continue;
+        const tile = state.tiles[ty]?.[tx];
+        if (!tile) continue;
+        if (tile.terrain === 'water' || tile.structure || tile.blueprint) continue;
+        if (tile.natural !== 'none') continue;
+        if (!isTileWalkable(tile, 'colony')) continue;
+        const indoors = isTileIndoors(state, tx, ty) ? 12 : 0;
+        const dist = Math.hypot(tx + 0.5 - anchorX, ty + 0.5 - anchorY);
+        const score = indoors - dist;
+        if (score > bestScore) {
+          bestTile = tile;
+          bestScore = score;
+        }
+      }
+    }
+    if (bestTile && bestScore > 4) break;
+  }
+
+  return bestTile;
+}
+
+function findNearbyTreesForChop(state: GameState, helper: Pawn, count = 2): Tile[] {
+  const trees: Array<{ tile: Tile; dist: number }> = [];
+  for (let y = 1; y < state.height - 1; y++) {
+    for (let x = 1; x < state.width - 1; x++) {
+      const tile = state.tiles[y]?.[x];
+      if (!tile) continue;
+      if (tile.natural !== 'tree' || tile.designation !== 'none') continue;
+      if (tile.structure || tile.blueprint) continue;
+      const dist = Math.hypot(x + 0.5 - helper.x, y + 0.5 - helper.y);
+      trees.push({ tile, dist });
+    }
+  }
+  trees.sort((a, b) => a.dist - b.dist);
+  return trees.slice(0, count).map((entry) => entry.tile);
+}
+
+/**
+ * Evaluates whether a recovered/bonded colonist wants to offer a concrete act of
+ * reciprocity to someone who saved or helped them, based strictly on real colony state.
+ */
+export function evaluateReciprocityForPawn(
+  state: GameState,
+  helperId: string,
+  beneficiaryId: string,
+  sourceEventId?: string
+): ReciprocityOffer | null {
+  if (!helperId || !beneficiaryId || helperId === beneficiaryId) return null;
+
+  const helper = state.pawns.find((p) => p.id === helperId && p.faction === 'colony');
+  if (!helper || helper.dead || helper.downed || !isAtCamp(helper)) {
+    return null;
+  }
+
+  const beneficiary = state.pawns.find((p) => p.id === beneficiaryId);
+  if (!beneficiary) return null;
+
+  if (!state.reciprocityOffers) state.reciprocityOffers = [];
+  const existing = state.reciprocityOffers.find(
+    (o) => o.helperId === helperId && o.beneficiaryId === beneficiaryId
+  );
+  if (existing) return null;
+
+  let kind: ReciprocityOffer['kind'] | null = null;
+  let costWood = 0;
+  let reason = '';
+
+  if (beneficiary.dead) {
+    const hasLivingLovedOne = Boolean(
+      (beneficiary.bondedPetId &&
+        state.pawns.some((p) => p.id === beneficiary.bondedPetId && !p.dead)) ||
+        Object.entries(state.relationships?.[beneficiary.id] ?? {}).some(
+          ([oid, edge]) =>
+            oid !== helper.id &&
+            (edge.status === 'lover' || edge.status === 'spouse') &&
+            state.pawns.some((p) => p.id === oid && !p.dead)
+        )
+    );
+    kind = hasLivingLovedOne ? 'watch_loved_one' : 'finish_project';
+    costWood = 0;
+    reason =
+      kind === 'watch_loved_one'
+        ? `${helper.name} wants to finish what ${beneficiary.name} started and watch over their loved ones.`
+        : `${helper.name} wants to finish what ${beneficiary.name} started.`;
+  } else {
+    const livingPop = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    const shelteredBeds = getColonyIndex(state).shelteredBeds;
+    const wood = state.resources.wood ?? 0;
+
+    if (shelteredBeds < livingPop && wood >= 15 && helper.roles.builder !== false) {
+      kind = 'build_bed';
+      costWood = 15;
+      reason = `${helper.name} recovered and wants to build a bed for ${beneficiary.name}.`;
+    } else if (wood < 15) {
+      kind = 'chop_timber';
+      costWood = 0;
+      reason = `${helper.name} wants to chop timber to repay ${beneficiary.name}.`;
+    }
+  }
+
+  if (!kind) return null;
+
+  const offer: ReciprocityOffer = {
+    id: uid('recip'),
+    eventId: sourceEventId || uid('evt_recip'),
+    helperId: helper.id,
+    helperName: helper.name,
+    beneficiaryId: beneficiary.id,
+    beneficiaryName: beneficiary.name,
+    kind,
+    status: 'pending',
+    createdDay: state.day,
+    reason,
+    costWood,
+  };
+  state.reciprocityOffers.push(offer);
+  return offer;
+}
+
+/**
+ * Resolves a pending/deferred ReciprocityOffer:
+ * - 'defer': marks status='deferred' with zero resource spent and bond preserved.
+ * - 'accept': verifies helper & materials, executes real world action, writes shared eventId
+ *   across reciprocity memory, relationship (+10), structure history (for build_bed), and Chronicle.
+ */
+export function respondToReciprocityOffer(
+  state: GameState,
+  offerId: string,
+  decision: 'accept' | 'defer'
+): boolean {
+  const offer = state.reciprocityOffers?.find((o) => o.id === offerId);
+  if (!offer) return false;
+  if (offer.status !== 'pending' && offer.status !== 'deferred') return false;
+
+  if (decision === 'defer') {
+    offer.status = 'deferred';
+    return true;
+  }
+
+  const helper = state.pawns.find(
+    (p) =>
+      p.id === offer.helperId &&
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      isAtCamp(p)
+  );
+  if (!helper) return false;
+
+  const beneficiary = state.pawns.find((p) => p.id === offer.beneficiaryId);
+  const beneficiaryName = beneficiary?.name ?? offer.beneficiaryName;
+
+  if (offer.kind === 'build_bed') {
+    const cost = offer.costWood ?? 15;
+    if ((state.resources.wood ?? 0) < cost) return false;
+
+    const spot = findReciprocityBedSpot(state, helper, beneficiary);
+    if (!spot) return false;
+
+    state.resources.wood -= cost;
+    spot.blueprint = {
+      structure: 'bed',
+      progress: 0,
+      workRequired: STRUCTURES.bed.work,
+    };
+    offer.targetX = spot.x;
+    offer.targetY = spot.y;
+    markGridDirty(state);
+
+    if (!helper.drafted && (helper.job.type === 'idle' || helper.job.type === 'wander_break')) {
+      helper.path = findPath(state, helper.x, helper.y, spot.x, spot.y, {
+        adjacentOk: true,
+        faction: 'colony',
+      });
+      helper.job = {
+        type: 'build',
+        targetX: spot.x,
+        targetY: spot.y,
+        progress: 0,
+        progressMax: STRUCTURES.bed.work,
+        label: `Building bed for ${beneficiaryName}`,
+      };
+    }
+
+    setSpeechBubble(helper, '🛏️', state.gameTime, 5.5, `${beneficiaryName}, first bed's for you.`);
+  } else if (offer.kind === 'chop_timber') {
+    const trees = findNearbyTreesForChop(state, helper, 2);
+    for (const tree of trees) {
+      tree.designation = 'chop';
+    }
+    if (trees.length > 0) {
+      offer.targetX = trees[0].x;
+      offer.targetY = trees[0].y;
+      markGridDirty(state);
+      if (!helper.drafted && (helper.job.type === 'idle' || helper.job.type === 'wander_break')) {
+        helper.path = findPath(state, helper.x, helper.y, trees[0].x, trees[0].y, {
+          adjacentOk: true,
+          faction: 'colony',
+        });
+        helper.job = {
+          type: 'chop',
+          targetX: trees[0].x,
+          targetY: trees[0].y,
+          progress: 0,
+          progressMax: 100,
+          label: `Chopping timber for ${beneficiaryName}`,
+        };
+      }
+    }
+    setSpeechBubble(
+      helper,
+      '🪓',
+      state.gameTime,
+      5.5,
+      `Cutting timber to pay you back, ${beneficiaryName}.`
+    );
+  } else {
+    // finish_project | watch_loved_one
+    upsertThought(
+      helper,
+      `reciprocity_honor_${offer.beneficiaryId}`,
+      `Honoring ${beneficiaryName}'s work`,
+      8,
+      360,
+      state.gameTime
+    );
+    helper.mood = Math.min(100, helper.mood + 8);
+    setSpeechBubble(
+      helper,
+      '🕯️',
+      state.gameTime,
+      5.5,
+      `I won't let ${beneficiaryName}'s work go unfinished.`
+    );
+  }
+
+  offer.status = 'accepted';
+
+  const memorySummary =
+    offer.kind === 'build_bed'
+      ? `Started building a bed in ${state.colonyName} for ${beneficiaryName} to repay their help.`
+      : offer.kind === 'chop_timber'
+        ? `Marked timber in ${state.colonyName} to repay ${beneficiaryName}.`
+        : `Vowed in ${state.colonyName} not to let ${beneficiaryName}'s work go unfinished.`;
+
+  addPawnMemory(state, helper, {
+    kind: 'reciprocity',
+    eventId: offer.eventId,
+    place: state.colonyName,
+    otherId: offer.beneficiaryId,
+    otherName: beneficiaryName,
+    moodDelta: offer.kind === 'finish_project' || offer.kind === 'watch_loved_one' ? 8 : 6,
+    opinionDelta: 0,
+    durationSec: 1200,
+    summary: memorySummary,
+  });
+
+  if (beneficiary && !beneficiary.dead) {
+    addPawnMemory(state, beneficiary, {
+      kind: 'reciprocity',
+      eventId: offer.eventId,
+      place: state.colonyName,
+      otherId: helper.id,
+      otherName: helper.name,
+      moodDelta: 6,
+      opinionDelta: 0,
+      durationSec: 1200,
+      summary:
+        offer.kind === 'build_bed'
+          ? `${helper.name} began building a bed for me in ${state.colonyName}.`
+          : `${helper.name} stepped up to repay me in ${state.colonyName}.`,
+    });
+    adjustRelation(state, helper.id, beneficiary.id, 10, true);
+  } else {
+    adjustRelation(state, helper.id, offer.beneficiaryId, 10, false);
+  }
+
+  const title =
+    offer.kind === 'build_bed'
+      ? `Reciprocity: ${helper.name} Builds a Bed for ${beneficiaryName}`
+      : offer.kind === 'chop_timber'
+        ? `Reciprocity: ${helper.name} Cuts Timber for ${beneficiaryName}`
+        : `Reciprocity: ${helper.name} Honors ${beneficiaryName}`;
+
+  if (!state.eventHistory) state.eventHistory = [];
+  state.eventHistory.unshift({
+    id: offer.eventId,
+    day: state.day,
+    hour: state.hour,
+    severity: 'good',
+    title,
+    detail: memorySummary,
+    actorIds: [helper.id, offer.beneficiaryId],
+    focusX: offer.targetX ?? helper.x,
+    focusY: offer.targetY ?? helper.y,
+  });
+  if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+
+  if (!state.eventLog) state.eventLog = [];
+  const hh = String(Math.floor(state.hour) % 24).padStart(2, '0');
+  const mm = String(Math.floor((state.hour % 1) * 60)).padStart(2, '0');
+  state.eventLog.unshift(`D${state.day} ${hh}:${mm} — ${title}: ${memorySummary}`);
+  if (state.eventLog.length > 24) state.eventLog.length = 24;
+
+  sound.play('good');
+  return true;
+}
+
 
 

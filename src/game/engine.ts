@@ -18,10 +18,12 @@ import { chooseUtilityJob, shouldPreemptJob } from './ai/utility';
 import {
   addPawnMemory,
   adjustRelation,
+  evaluateReciprocityForPawn,
   getRelation,
   performSocialInteraction,
   recordRescueBond,
   respondToOwedLifeQuest,
+  respondToReciprocityOffer,
   setSpeechBubble,
   tickPromisesAndConsequences,
   triggerRichMentalBreak,
@@ -57,7 +59,7 @@ import {
   isTileWalkable,
 } from './pathfinding';
 import { sound } from './sound';
-import { stepFirstLight } from './story/firstLight';
+import { maybeRecordRiverMedicTreatmentMemory, stepFirstLight } from './story/firstLight';
 import {
   ActiveTool,
   BiomeType,
@@ -68,15 +70,20 @@ import {
   Pawn,
   PawnFaction,
   PawnJob,
+  PostRaidProposal,
   ResourceType,
   RoleType,
   SchedulePreset,
+  Structure,
+  StructureHistory,
   StructureType,
   TechId,
   Tile,
   UndoBuildAction,
   WeaponType,
 } from './types';
+
+export { evaluateReciprocityForPawn, respondToReciprocityOffer };
 
 const JOB_TO_ROLE: Partial<Record<PawnJob['type'], RoleType>> = {
   build: 'builder',
@@ -1713,7 +1720,12 @@ export function commandDraftedRetreat(state: GameState): number {
 }
 
 export function commandRescuePawn(state: GameState, patientId: string): boolean {
-  const patient = state.pawns.find((p) => p.id === patientId && isCampColonist(p) && p.downed);
+  const patient = state.pawns.find(
+    (p) =>
+      p.id === patientId &&
+      isCampColonist(p) &&
+      (p.downed || p.bleeding >= 1.5 || p.hp / Math.max(1, p.maxHp) <= 0.32)
+  );
   if (!patient) return false;
   const rescuers = state.pawns
     .filter((p) => isCampColonist(p) && !p.downed && p.id !== patient.id)
@@ -1722,8 +1734,20 @@ export function commandRescuePawn(state: GameState, patientId: string): boolean 
   if (!rescuer) return false;
   rescuer.drafted = false;
   rescuer.path = findPath(state, rescuer.x, rescuer.y, patient.x, patient.y, { adjacentOk: true, faction: 'colony' });
-  rescuer.job = { type: 'rescue', targetId: patient.id, progress: 0, label: `Rescuing ${patient.name}` };
-  addFloatingText(state, rescuer.x, rescuer.y - 0.6, `Rescuing ${patient.name}!`, '#71BD88');
+  const jobType = patient.downed ? 'rescue' : 'tend';
+  rescuer.job = {
+    type: jobType,
+    targetId: patient.id,
+    progress: 0,
+    label: patient.downed ? `Rescuing ${patient.name}` : `Tending ${patient.name}`,
+  };
+  addFloatingText(
+    state,
+    rescuer.x,
+    rescuer.y - 0.6,
+    patient.downed ? `Rescuing ${patient.name}!` : `Tending ${patient.name}!`,
+    '#71BD88'
+  );
   sound.play('click');
   return true;
 }
@@ -2090,6 +2114,8 @@ function finishDefense(
       summary: account + aftermath,
     });
   }
+
+  maybeCreatePostRaidProposal(state, last);
 }
 
 function applyDamageToPawn(
@@ -3606,6 +3632,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.illness.immunity = Math.min(1, pawn.illness.immunity + dt * 0.015 * medTechBonus * hospitalBonus);
     }
     if (inBed) {
+      if (tile?.structure?.history && !tile.structure.history.firstUserId) {
+        tile.structure.history.firstUserId = pawn.id;
+        tile.structure.history.firstUserName = pawn.name;
+      }
       addThought(pawn, 'slept_bed', 'Slept in bed', 5, 130, state.gameTime);
       if (room && room.enclosed) {
         const roomBonus =
@@ -3698,6 +3728,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         adjustRelation(state, patient.id, pawn.id, 6, true);
       }
       if (pawn.lifeStats) pawn.lifeStats.patientsTended += 1;
+      maybeRecordRiverMedicTreatmentMemory(state, pawn, patient);
       grantTechDiscoveryBoost(state, 'medicine_craft', `${pawn.name} performed field triage`, 0.2);
       addThought(patient, 'tended', `Treated by ${pawn.name}`, 6, 120, state.gameTime);
       maybeLevelSkill(state, pawn, 'medical', 0.35);
@@ -3881,6 +3912,28 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       } else {
         isMasterwork = pawn.skills.construction >= 8 && Math.random() < 0.28;
         const finalHp = isMasterwork ? Math.round(def.maxHp * 1.35) : def.maxHp;
+        const matchedRecipOffer = state.reciprocityOffers?.find(
+          (o) =>
+            o.kind === 'build_bed' &&
+            o.status === 'accepted' &&
+            o.targetX === tx &&
+            o.targetY === ty
+        );
+        const structHistory: StructureHistory = {
+          id: uid('hist'),
+          builtById: pawn.id,
+          builtByName: pawn.name,
+          builtDay: state.day,
+          ...(matchedRecipOffer
+            ? {
+                reciprocalForName: matchedRecipOffer.beneficiaryName,
+                eventId: matchedRecipOffer.eventId,
+              }
+            : {}),
+        };
+        if (matchedRecipOffer) {
+          matchedRecipOffer.status = 'completed';
+        }
         tile.structure = {
           type: st,
           hp: finalHp,
@@ -3888,6 +3941,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
           quality: isMasterwork ? 'masterwork' : 'normal',
           qualityTitle: isMasterwork ? `"${state.colonyName} Day ${state.day} Pride"` : undefined,
           cooldown: 0,
+          history: structHistory,
         };
         if (isMasterwork) {
           addPawnMemory(state, pawn, {
@@ -3928,6 +3982,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
                   maxHp: STRUCTURES.door.maxHp,
                   quality: 'normal',
                   cooldown: 0,
+                  history: structHistory,
                 };
                 autoDoorTrapPrevented = true;
                 break;
@@ -3979,6 +4034,14 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     job.progressMax = tile.structure.maxHp;
     if (Math.random() < dt * 2.5) spawnParticles(state, tx + 0.5, ty + 0.5, '#fde047', 2, 1.2);
     if (tile.structure.hp >= tile.structure.maxHp) {
+      if (!tile.structure.history) {
+        tile.structure.history = {
+          id: uid('hist'),
+          builtDay: state.day,
+        };
+      }
+      if (!tile.structure.history.notes) tile.structure.history.notes = [];
+      tile.structure.history.notes.push(`Repaired on Day ${state.day}`);
       markGridDirty(state);
       sound.play('build');
       maybeLevelSkill(state, pawn, 'construction', 0.15);
@@ -4769,6 +4832,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
   // Advance opt-in First Light 30-Minute Opening Prototype (no-op when disabled/absent)
   if (state.firstLight?.enabled) {
     stepFirstLight(state, dt);
+  } else {
+    maybeTriggerClassicHumanMoment(state);
   }
 
   // Real Battery Wh Charging & Discharging
@@ -5147,6 +5212,34 @@ export function stepSimulation(state: GameState, rawDt: number) {
       }
 
       if (pawn.downed) continue;
+
+      if (
+        pawn.bleeding <= 0 &&
+        pawn.hp >= pawn.maxHp * 0.65 &&
+        pawn.memories &&
+        pawn.memories.length > 0
+      ) {
+        const bondMem = pawn.memories.find((m) => {
+          if (m.kind !== 'saved_life' && m.kind !== 'owed_life') return false;
+          if (!m.otherId || m.otherId === pawn.id) return false;
+          if (
+            m.kind === 'saved_life' &&
+            /^I carried\b/i.test(m.summary) &&
+            pawn.owedLifeTo !== m.otherId
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (bondMem?.otherId) {
+          const alreadyOffered = state.reciprocityOffers?.some(
+            (o) => o.helperId === pawn.id && o.beneficiaryId === bondMem.otherId
+          );
+          if (!alreadyOffered) {
+            evaluateReciprocityForPawn(state, pawn.id, bondMem.otherId, bondMem.eventId);
+          }
+        }
+      }
 
       if (pawn.drafted) {
         updateDraftedColonist(state, pawn, dt);
@@ -5621,3 +5714,559 @@ export function startEchoWorldMigration(
   );
   return nextState;
 }
+
+/**
+ * Dynamic Classic Early Moment (Tahap 1):
+ * Runs once between gameTime 22..120 on non-First-Light runs with >= 2 living colonists.
+ * Inspects real weather, shelter, pets, and colonist needs with zero penalty if ignored.
+ */
+export function maybeTriggerClassicHumanMoment(state: GameState): void {
+  if (state.firstLight?.enabled || state.classicMomentTriggered) return;
+  if (state.gameTime < 22 || state.gameTime > 120) return;
+
+  const living = state.pawns.filter((p) => isCampColonist(p));
+  if (living.length < 2) return;
+
+  const able = living.filter((p) => !p.downed);
+  const primary = able[0] ?? living[0];
+  const idx = getColonyIndex(state);
+
+  if (state.weather.type === 'rain' && idx.shelteredBeds === 0) {
+    setSpeechBubble(
+      primary,
+      '🌧️',
+      state.gameTime,
+      5.5,
+      "Rain's soaking our timber—need a roof!"
+    );
+  } else {
+    const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead && !p.downed);
+    if (pet) {
+      pet.path = findPath(state, pet.x, pet.y, primary.x, primary.y, {
+        adjacentOk: true,
+        faction: 'pet',
+        maxIterations: 350,
+      });
+      pet.job = {
+        type: 'move',
+        targetX: Math.floor(primary.x),
+        targetY: Math.floor(primary.y),
+        label: `Trotting to ${primary.name}`,
+      };
+      setSpeechBubble(pet, '🐾', state.gameTime, 4.5, 'Woof!');
+      setSpeechBubble(primary, '🐾', state.gameTime, 5.2, "Easy boy, let's get camp set.");
+      adjustRelation(state, primary.id, pet.id, 5, true);
+    } else {
+      const checked =
+        living.find((p) => p.hp < p.maxHp || p.rest < 75 || p.food < 75) ?? living[1];
+      const checker =
+        able.find((p) => p.id !== checked.id) ??
+        living.find((p) => p.id !== checked.id) ??
+        primary;
+      setSpeechBubble(
+        checker,
+        '🤝',
+        state.gameTime,
+        5.5,
+        "You alright? Let's get beds up before dark."
+      );
+      setSpeechBubble(checked, '🙂', state.gameTime, 4.5);
+      adjustRelation(state, checker.id, checked.id, 5, true);
+    }
+  }
+
+  state.classicMomentTriggered = true;
+}
+
+const MOVABLE_STRUCTURE_TYPES = new Set<Structure['type']>([
+  'bed',
+  'med_bed',
+  'table',
+  'research_bench',
+  'lamp',
+  'heater',
+  'cooler',
+  'shelf',
+]);
+
+/**
+ * Moves a built movable structure to an open walkable tile while preserving its exact StructureHistory.
+ */
+export function relocateStructureWithHistory(
+  state: GameState,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number
+): boolean {
+  const fx = Math.floor(fromX);
+  const fy = Math.floor(fromY);
+  const tx = Math.floor(toX);
+  const ty = Math.floor(toY);
+
+  if (fx === tx && fy === ty) return false;
+  if (fx < 0 || fy < 0 || fx >= state.width || fy >= state.height) return false;
+  if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) return false;
+
+  const src = state.tiles[fy]?.[fx];
+  const dst = state.tiles[ty]?.[tx];
+  if (!src?.structure || !dst) return false;
+  if (!MOVABLE_STRUCTURE_TYPES.has(src.structure.type)) return false;
+
+  if (dst.terrain === 'water' || dst.structure || dst.blueprint) return false;
+  if (dst.natural !== 'none') return false;
+  if (!isTileWalkable(dst, 'colony')) return false;
+
+  const moved = src.structure;
+  dst.structure = moved;
+  src.structure = null;
+  if (src.designation === 'deconstruct') {
+    src.designation = 'none';
+  }
+
+  if (!STRUCTURES[moved.type].walkable) {
+    for (const pawn of state.pawns) {
+      if (pawn.dead || !isAtCamp(pawn)) continue;
+      if (Math.floor(pawn.x) === tx && Math.floor(pawn.y) === ty) {
+        const exit = findBestExitTile(state, tx, ty, pawn.faction);
+        pawn.x = exit.x;
+        pawn.y = exit.y;
+        pawn.path = [];
+      }
+    }
+  }
+
+  markGridDirty(state);
+  sound.play('build');
+  addFloatingText(state, tx + 0.5, ty + 0.3, 'Relocated', '#fde047');
+  return true;
+}
+
+/**
+ * Repairs a damaged structure at (tx, ty): spends modest wood/steel if available for
+ * immediate repair (recording "Repaired on Day X" in structure.history.notes), or
+ * dispatches an available builder to prioritize the repair.
+ */
+export function repairStructureAt(state: GameState, tx: number, ty: number): boolean {
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) return false;
+
+  const tile = state.tiles[iy]?.[ix];
+  if (!tile?.structure || tile.structure.hp >= tile.structure.maxHp) return false;
+
+  const def = STRUCTURES[tile.structure.type];
+  let paidMaterial = false;
+  if ((def.cost.steel ?? 0) > 0 && (state.resources.steel ?? 0) >= 4) {
+    state.resources.steel -= 4;
+    paidMaterial = true;
+  } else if ((def.cost.stone ?? 0) > 0 && (state.resources.stone ?? 0) >= 4) {
+    state.resources.stone -= 4;
+    paidMaterial = true;
+  } else if ((state.resources.wood ?? 0) >= 4) {
+    state.resources.wood -= 4;
+    paidMaterial = true;
+  } else if ((state.resources.steel ?? 0) >= 4) {
+    state.resources.steel -= 4;
+    paidMaterial = true;
+  }
+
+  if (paidMaterial) {
+    tile.structure.hp = tile.structure.maxHp;
+    if (!tile.structure.history) {
+      tile.structure.history = {
+        id: uid('hist'),
+        builtDay: state.day,
+      };
+    }
+    if (!tile.structure.history.notes) tile.structure.history.notes = [];
+    tile.structure.history.notes.push(`Repaired on Day ${state.day}`);
+    markGridDirty(state);
+    sound.play('build');
+    addFloatingText(state, ix + 0.5, iy + 0.3, 'Repaired!', '#4ade80');
+    return true;
+  }
+
+  const builders = state.pawns
+    .filter((p) => isCampColonist(p) && !p.downed && !p.drafted && p.mentalBreakUntil <= state.gameTime)
+    .sort((a, b) => {
+      const aCan = isRoleDisabledForPawn(a, 'builder') ? 0 : 1;
+      const bCan = isRoleDisabledForPawn(b, 'builder') ? 0 : 1;
+      if (aCan !== bCan) return bCan - aCan;
+      return b.skills.construction - a.skills.construction;
+    });
+  const builder = builders[0];
+  if (!builder) return false;
+
+  builder.path = findPath(state, builder.x, builder.y, ix, iy, {
+    adjacentOk: true,
+    faction: 'colony',
+  });
+  builder.job = {
+    type: 'repair',
+    targetX: ix,
+    targetY: iy,
+    progress: tile.structure.hp,
+    progressMax: tile.structure.maxHp,
+    label: `Repairing ${def.shortName}`,
+  };
+  addFloatingText(state, builder.x, builder.y - 0.5, `Repairing ${def.shortName}`, '#fde047');
+  sound.play('click');
+  return true;
+}
+
+export interface CriticalTriageInfo {
+  patientId: string;
+  patientName: string;
+  threatLabel: string;
+  hp: number;
+  maxHp: number;
+  bleeding: number;
+  downed: boolean;
+  rescuerId?: string;
+  rescuerName?: string;
+  etaSec?: number;
+  noSafeRescuerReason?: string;
+}
+
+/**
+ * Returns live critical triage information for the most urgent living camp colonist
+ * who is downed, bleeding >= 1.5, or at <= 32% HP, including active rescuer ETA
+ * or an honest explanation when nobody is currently on the way.
+ */
+export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | null {
+  const urgent = state.pawns.filter(
+    (p) =>
+      isCampColonist(p) &&
+      (p.downed || p.bleeding >= 1.5 || p.hp / Math.max(1, p.maxHp) <= 0.32)
+  );
+  if (urgent.length === 0) return null;
+
+  urgent.sort((a, b) => {
+    const scoreA =
+      (a.downed ? 1000 : 0) +
+      a.bleeding * 120 +
+      (1 - a.hp / Math.max(1, a.maxHp)) * 100;
+    const scoreB =
+      (b.downed ? 1000 : 0) +
+      b.bleeding * 120 +
+      (1 - b.hp / Math.max(1, b.maxHp)) * 100;
+    return scoreB - scoreA;
+  });
+
+  const patient = urgent[0];
+  const threatLabel =
+    patient.downed && patient.bleeding > 0
+      ? 'Downed & Bleeding'
+      : patient.downed
+        ? 'Downed — Needs Rescue'
+        : patient.bleeding >= 1.5
+          ? 'Critical Bleeding'
+          : 'Critically Wounded';
+
+  const activeRescuer = state.pawns.find(
+    (p) =>
+      p.id !== patient.id &&
+      isCampColonist(p) &&
+      !p.downed &&
+      (p.job.type === 'rescue' || p.job.type === 'tend') &&
+      p.job.targetId === patient.id
+  );
+
+  if (activeRescuer) {
+    const dist = Math.hypot(activeRescuer.x - patient.x, activeRescuer.y - patient.y);
+    return {
+      patientId: patient.id,
+      patientName: patient.name,
+      threatLabel,
+      hp: Math.max(0, Math.round(patient.hp)),
+      maxHp: patient.maxHp,
+      bleeding: Number(patient.bleeding.toFixed(1)),
+      downed: patient.downed,
+      rescuerId: activeRescuer.id,
+      rescuerName: activeRescuer.name,
+      etaSec: Math.ceil(dist / 3.0),
+    };
+  }
+
+  const others = state.pawns.filter(
+    (p) =>
+      p.id !== patient.id &&
+      isCampColonist(p) &&
+      !p.downed &&
+      p.mentalBreakUntil <= state.gameTime
+  );
+  const nearbyHostile = state.pawns.some(
+    (h) =>
+      (h.faction === 'raider' || h.faction === 'animal') &&
+      !h.dead &&
+      !h.downed &&
+      !isWithdrawingUnderTruce(h) &&
+      Math.hypot(h.x - patient.x, h.y - patient.y) <= 9.5
+  );
+
+  let noSafeRescuerReason: string;
+  if (others.length === 0) {
+    noSafeRescuerReason = 'No other able colonist available';
+  } else if (others.every((p) => p.drafted)) {
+    noSafeRescuerReason = 'All other colonists are drafted';
+  } else if (nearbyHostile) {
+    noSafeRescuerReason = 'Hostiles still engaging nearby';
+  } else {
+    noSafeRescuerReason = 'Ready — tap Rescue to dispatch';
+  }
+
+  return {
+    patientId: patient.id,
+    patientName: patient.name,
+    threatLabel,
+    hp: Math.max(0, Math.round(patient.hp)),
+    maxHp: patient.maxHp,
+    bleeding: Number(patient.bleeding.toFixed(1)),
+    downed: patient.downed,
+    noSafeRescuerReason,
+  };
+}
+
+const EDGE_NAMES: Record<'N' | 'S' | 'E' | 'W', string> = {
+  N: 'north',
+  S: 'south',
+  E: 'east',
+  W: 'west',
+};
+
+function maybeCreatePostRaidProposal(state: GameState, lastHostile: Pawn): void {
+  if (state.postRaidProposal) return;
+
+  const proposer = state.pawns.find((p) => isCampColonist(p) && !p.downed);
+  if (!proposer) return;
+
+  const edge: 'N' | 'S' | 'E' | 'W' =
+    state.directorState?.raidMemory?.lastEntryEdge ??
+    inferNearestEdge(state, lastHostile.x, lastHostile.y);
+  const edgeWord = EDGE_NAMES[edge];
+
+  const perimeterTypes = new Set<Structure['type']>([
+    'wood_wall',
+    'stone_wall',
+    'door',
+    'sandbag',
+    'turret',
+  ]);
+  let damagedPerimeter: Tile | null = null;
+  let damagedOther: Tile | null = null;
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const t = row[x];
+      if (!t?.structure || t.structure.hp >= t.structure.maxHp) continue;
+      if (perimeterTypes.has(t.structure.type)) {
+        if (!damagedPerimeter || t.structure.hp < damagedPerimeter.structure!.hp) {
+          damagedPerimeter = t;
+        }
+      } else if (!damagedOther || t.structure.hp < damagedOther.structure!.hp) {
+        damagedOther = t;
+      }
+    }
+  }
+  const damagedTile = damagedPerimeter ?? damagedOther;
+
+  const injuredCandidates = state.pawns
+    .filter((p) => isCampColonist(p) && (p.hp < p.maxHp * 0.85 || p.bleeding > 0 || p.downed))
+    .sort((a, b) => {
+      const aDoc = a.roles.doctor ? 1 : 0;
+      const bDoc = b.roles.doctor ? 1 : 0;
+      if (aDoc !== bDoc) return bDoc - aDoc;
+      return a.hp / Math.max(1, a.maxHp) - b.hp / Math.max(1, b.maxHp);
+    });
+  const injured = injuredCandidates[0];
+
+  let issueKind: PostRaidProposal['issueKind'];
+  let issueSummary: string;
+  let focusX: number;
+  let focusY: number;
+
+  if (damagedTile && damagedTile.structure) {
+    issueKind = 'breached_wall';
+    const sName = STRUCTURES[damagedTile.structure.type]?.name ?? 'Structure';
+    issueSummary = `${proposer.name}: "${sName} on the ${edgeWord} side took heavy damage (${Math.round(damagedTile.structure.hp)}/${damagedTile.structure.maxHp} HP). Reinforce the ${edgeWord} flank or focus on triage?"`;
+    focusX = damagedTile.x;
+    focusY = damagedTile.y;
+  } else if (injured) {
+    issueKind = 'injured_medic';
+    const roleHint = injured.roles.doctor ? 'our medic ' : '';
+    issueSummary = `${proposer.name}: "${roleHint}${injured.name} is wounded (${Math.round(injured.hp)}/${injured.maxHp} HP) after the ${edgeWord} attack. Prioritize triage or reinforce that flank?"`;
+    focusX = Math.floor(injured.x);
+    focusY = Math.floor(injured.y);
+  } else {
+    issueKind = 'weak_flank';
+    issueSummary = `${proposer.name}: "Raiders pushed in from the ${edgeWord} edge. Spend 20 Steel to fortify that flank, or spend 1 Medicine on recovery?"`;
+    focusX = Math.floor(lastHostile.x);
+    focusY = Math.floor(lastHostile.y);
+  }
+
+  state.postRaidProposal = {
+    id: uid('postraid'),
+    eventId: uid('evt_postraid'),
+    proposerId: proposer.id,
+    proposerName: proposer.name,
+    issueKind,
+    issueSummary,
+    focusX,
+    focusY,
+    edge,
+    reinforceCostSteel: 20,
+    medicalCostMeds: 1,
+    createdDay: state.day,
+  };
+}
+
+/**
+ * Resolves an active PostRaidProposal:
+ * - 'reinforce': spends steel, repairs damaged structures, records raidMemory.lastBlockedEdge
+ *   so the next raid adapts around the reinforced flank, and logs to Chronicle.
+ * - 'triage': spends medicine, stabilizes & heals injured colonists (+22 HP, stops bleeding,
+ *   +8 mood "Colony prioritized care"), and logs to Chronicle.
+ * - 'ignore': dismisses cleanly with zero resources spent.
+ */
+export function resolvePostRaidProposal(
+  state: GameState,
+  choice: 'reinforce' | 'triage' | 'ignore'
+): string {
+  const proposal = state.postRaidProposal;
+  if (!proposal) return '';
+
+  if (choice === 'ignore') {
+    state.postRaidProposal = null;
+    sound.play('click');
+    return 'Dismissed post-raid proposal.';
+  }
+
+  const recordChronicle = (
+    title: string,
+    detail: string,
+    severity: GameAlert['severity']
+  ) => {
+    state.alerts.unshift({
+      id: proposal.eventId,
+      title,
+      detail,
+      severity,
+      createdAt: state.gameTime,
+      focusX: proposal.focusX,
+      focusY: proposal.focusY,
+    });
+    if (state.alerts.length > 10) state.alerts.length = 10;
+
+    if (!state.eventHistory) state.eventHistory = [];
+    state.eventHistory.unshift({
+      id: proposal.eventId,
+      day: state.day,
+      hour: state.hour,
+      severity,
+      title,
+      detail,
+      actorIds: [proposal.proposerId],
+      focusX: proposal.focusX,
+      focusY: proposal.focusY,
+    });
+    if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+
+    if (!state.eventLog) state.eventLog = [];
+    const hh = String(Math.floor(state.hour) % 24).padStart(2, '0');
+    const mm = String(Math.floor((state.hour % 1) * 60)).padStart(2, '0');
+    state.eventLog.unshift(`D${state.day} ${hh}:${mm} — ${title}: ${detail}`);
+    if (state.eventLog.length > 24) state.eventLog.length = 24;
+  };
+
+  if (choice === 'reinforce') {
+    const cost = proposal.reinforceCostSteel;
+    if ((state.resources.steel ?? 0) < cost) {
+      return `Need ${cost} Steel to reinforce the perimeter.`;
+    }
+    state.resources.steel -= cost;
+
+    let repairedCount = 0;
+    for (let y = 0; y < state.height; y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < state.width; x++) {
+        const t = row[x];
+        if (!t?.structure || t.structure.hp >= t.structure.maxHp) continue;
+        t.structure.hp = t.structure.maxHp;
+        if (!t.structure.history) {
+          t.structure.history = {
+            id: uid('hist'),
+            builtDay: state.day,
+          };
+        }
+        if (!t.structure.history.notes) t.structure.history.notes = [];
+        t.structure.history.notes.push(`Repaired on Day ${state.day}`);
+        repairedCount += 1;
+      }
+    }
+    if (repairedCount > 0) {
+      markGridDirty(state);
+    }
+
+    if (!state.directorState) {
+      state.directorState = {
+        directorId: state.directorId ?? 'kestrel',
+        tension: 25,
+        lastThreatAt: state.gameTime,
+        lastGoodAt: state.gameTime,
+        raidMemory: {
+          lastFailedAtTrap: false,
+          lastFailedAtTurret: false,
+          raidsCount: state.raidsDefeated,
+        },
+      };
+    }
+    if (proposal.edge) {
+      state.directorState.raidMemory.lastBlockedEdge = proposal.edge;
+    }
+
+    const edgeWord = proposal.edge ? EDGE_NAMES[proposal.edge] : 'colony';
+    const msg =
+      `Spent ${cost} Steel to reinforce the ${edgeWord} flank` +
+      (repairedCount > 0 ? ` and repaired ${repairedCount} damaged structure(s)` : '') +
+      `. Raiders will adapt around that edge next time.`;
+
+    state.postRaidProposal = null;
+    recordChronicle(`Flank Reinforced (${edgeWord.toUpperCase()})`, msg, 'good');
+    sound.play('build');
+    return msg;
+  }
+
+  // 'triage'
+  const medCost = proposal.medicalCostMeds;
+  if ((state.resources.medicine ?? 0) < medCost) {
+    return `Need ${medCost} Medicine for post-raid triage.`;
+  }
+  state.resources.medicine -= medCost;
+
+  let treatedCount = 0;
+  for (const col of state.pawns) {
+    if (!isCampColonist(col)) continue;
+    if (col.hp < col.maxHp || col.bleeding > 0 || col.downed) {
+      col.hp = Math.min(col.maxHp, col.hp + 22);
+      col.bleeding = 0;
+      healPawnLimbs(col, 8, proposal.proposerName);
+      if (col.downed && col.hp >= col.maxHp * 0.35) {
+        col.downed = false;
+        col.job = { type: 'idle', label: 'Stabilized after raid' };
+      }
+      treatedCount += 1;
+    }
+    addThought(col, 'post_raid_care', 'Colony prioritized care', 8, 240, state.gameTime);
+    col.mood = Math.min(100, col.mood + 8);
+  }
+
+  const msg = `Spent ${medCost} Medicine on post-raid triage — stabilized ${treatedCount} wounded colonist(s) and boosted morale (+8 Mood: "Colony prioritized care").`;
+  state.postRaidProposal = null;
+  recordChronicle('Post-Raid Triage Complete', msg, 'good');
+  sound.play('good');
+  return msg;
+}
+

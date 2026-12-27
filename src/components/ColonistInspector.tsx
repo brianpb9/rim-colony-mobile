@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import {
   AlertTriangle,
+  Compass,
   Crosshair,
   Crown,
   Heart,
@@ -15,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { ROLE_LABELS, TRAIT_POOL, WEAPONS } from '../game/constants';
-import { getPawnJourney } from '../game/character/journey';
+import { getPawnJourney, isAtCamp } from '../game/character/journey';
 import {
   EXPRESSION_LABELS,
   resolveExpression,
@@ -161,7 +162,56 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const expression = resolveExpression(pawn, hasHostiles, isRally);
   const expressionLabel = EXPRESSION_LABELS[expression];
   const journey = getPawnJourney(state, pawn);
+  const isAway = !isAtCamp(pawn) || Boolean(journey);
   const concern = getMostUrgentConcern(state, pawn);
+
+  const isCriticalDanger =
+    isColony &&
+    !pawn.dead &&
+    !isAway &&
+    (pawn.downed || pawn.bleeding > 0.05 || pawn.hp / Math.max(1, pawn.maxHp) < 0.3);
+
+  const criticalHelperInfo = useMemo(() => {
+    if (!isCriticalDanger) return null;
+    const activeHelper = state.pawns.find(
+      (other) =>
+        other.id !== pawn.id &&
+        other.faction === 'colony' &&
+        !other.dead &&
+        !other.downed &&
+        isAtCamp(other) &&
+        (other.job.type === 'rescue' || other.job.type === 'tend') &&
+        other.job.targetId === pawn.id
+    );
+    if (activeHelper) {
+      return { kind: 'en_route' as const, helper: activeHelper };
+    }
+    const candidates = state.pawns
+      .filter(
+        (other) =>
+          other.id !== pawn.id &&
+          other.faction === 'colony' &&
+          !other.dead &&
+          !other.downed &&
+          isAtCamp(other) &&
+          other.mentalBreakUntil <= state.gameTime
+      )
+      .sort((a, b) => {
+        const scoreA =
+          (a.roles.doctor ? 20 : 0) +
+          a.skills.medical * 2 -
+          Math.hypot(a.x - pawn.x, a.y - pawn.y) * 0.4;
+        const scoreB =
+          (b.roles.doctor ? 20 : 0) +
+          b.skills.medical * 2 -
+          Math.hypot(b.x - pawn.x, b.y - pawn.y) * 0.4;
+        return scoreB - scoreA;
+      });
+    if (candidates[0]) {
+      return { kind: 'available' as const, helper: candidates[0] };
+    }
+    return { kind: 'none' as const, helper: null };
+  }, [isCriticalDanger, state.pawns, state.gameTime, pawn.id, pawn.x, pawn.y]);
 
   const traitDef = useMemo(
     () => TRAIT_POOL.find((t) => t.name === pawn.trait),
@@ -395,6 +445,21 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         </span>
       </div>
 
+      {/* Away Expedition / Scouting Destination & ETA Pill */}
+      {isAway && (
+        <div
+          data-testid="inspector-away-status"
+          className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#65B5CE]/15 border border-[#65B5CE]/45 flex items-center justify-between gap-2 text-[11px]"
+          role="status"
+        >
+          <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC] min-w-0">
+            <Compass className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{journey?.summary ?? 'Away from camp'}</span>
+          </span>
+          <span className="shrink-0 font-bold text-[#65B5CE]">Off-Map</span>
+        </div>
+      )}
+
       {/* Single Most Urgent Concern Pill */}
       {concern && (
         <div
@@ -407,6 +472,35 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">{concern.label}</span>
+        </div>
+      )}
+
+      {/* Critical Danger: Highlight Who Can Help */}
+      {criticalHelperInfo && (
+        <div
+          data-testid="inspector-helper-highlight"
+          className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#162624]/90 border border-[#71BD88]/50 flex items-center justify-between gap-2 text-[11px]"
+          role="status"
+        >
+          <span className="flex items-center gap-1.5 min-w-0 text-[#F1EDE2] font-semibold">
+            <HeartPulse className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+            <span className="truncate">
+              {criticalHelperInfo.kind === 'en_route' && criticalHelperInfo.helper
+                ? `${criticalHelperInfo.helper.name} en route to help`
+                : criticalHelperInfo.kind === 'available' && criticalHelperInfo.helper
+                  ? `${criticalHelperInfo.helper.name} can help (Med ${criticalHelperInfo.helper.skills.medical})`
+                  : 'No conscious rescuer available at camp'}
+            </span>
+          </span>
+          {criticalHelperInfo.helper && (
+            <button
+              type="button"
+              onClick={() => onLocate(criticalHelperInfo.helper!.x, criticalHelperInfo.helper!.y)}
+              className="min-h-[44px] px-2.5 rounded-lg bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] font-bold shrink-0 transition hover:bg-[#71BD88]/30"
+            >
+              {criticalHelperInfo.kind === 'en_route' ? 'Follow' : 'Locate'}
+            </button>
+          )}
         </div>
       )}
 
@@ -479,54 +573,70 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         </div>
       )}
 
-      {/* Colony Pawn Actions (>=44px touch targets) */}
+      {/* Colony Pawn Actions (>=44px touch targets; Locate ONLY shown when pawn is on the map) */}
       {isColony && !pawn.dead && (
         <div className="mt-2.5 space-y-1.5">
-          <div className={`grid ${isLandscape ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5`}>
-            <button
-              type="button"
-              onClick={() => onOpenFullProfile(pawn.id)}
-              className={`${
-                isLandscape ? 'col-span-3' : 'col-span-2'
-              } min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition`}
-            >
-              Full Profile
-            </button>
-            <button
-              type="button"
-              onClick={handleToggleDraft}
-              disabled={pawn.downed || Boolean(pawn.awayOnExpeditionId)}
-              className={`${
-                isLandscape ? 'col-span-2' : 'col-span-1'
-              } min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
-                pawn.drafted
-                  ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
-                  : 'rim-btn-steel'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5 shrink-0" />
-              <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(journey && (journey.isScout || !onOpenWorld))}
-              onClick={() => journey ? onOpenWorld?.() : onLocate(pawn.x, pawn.y)}
-              aria-label={journey ? journey.isScout ? journey.summary : 'Open World Map' : `Locate ${pawn.name}`}
-              title={journey?.summary}
-              className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition disabled:opacity-40"
-            >
-              {journey ? (
-                <span>{journey.isScout ? 'Away' : 'World'}</span>
-              ) : (
-                <>
-                  <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-                  {!isLandscape && <span>Locate</span>}
-                </>
+          {isAway ? (
+            <div className={`grid ${journey && !journey.isScout && onOpenWorld ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
+              <button
+                type="button"
+                onClick={() => onOpenFullProfile(pawn.id)}
+                className="min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
+              >
+                Full Profile
+              </button>
+              {journey && !journey.isScout && onOpenWorld && (
+                <button
+                  type="button"
+                  onClick={() => onOpenWorld()}
+                  aria-label="Open World Map"
+                  title={journey.summary}
+                  className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                >
+                  <Compass className="w-3.5 h-3.5 text-[#65B5CE] shrink-0" />
+                  <span>World Map</span>
+                </button>
               )}
-            </button>
-          </div>
+            </div>
+          ) : (
+            <div className={`grid ${isLandscape ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5`}>
+              <button
+                type="button"
+                onClick={() => onOpenFullProfile(pawn.id)}
+                className={`${
+                  isLandscape ? 'col-span-3' : 'col-span-2'
+                } min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition`}
+              >
+                Full Profile
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleDraft}
+                disabled={pawn.downed}
+                className={`${
+                  isLandscape ? 'col-span-2' : 'col-span-1'
+                } min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                  pawn.drafted
+                    ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
+                    : 'rim-btn-steel'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onLocate(pawn.x, pawn.y)}
+                aria-label={`Locate ${pawn.name}`}
+                className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+              >
+                <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                {!isLandscape && <span>Locate</span>}
+              </button>
+            </div>
+          )}
 
-          {needsMedical && !journey && (
+          {needsMedical && !isAway && (
             <div className={`grid ${pawn.downed ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
               {pawn.downed && (
                 <button

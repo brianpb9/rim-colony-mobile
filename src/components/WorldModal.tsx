@@ -1,11 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Clock,
   Compass,
+  Cpu,
+  Crosshair,
   Crown,
   Dices,
   Film,
   Flag,
+  Flame,
   Globe2,
   HeartHandshake,
   Landmark,
@@ -18,6 +22,7 @@ import {
   ScrollText,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Stethoscope,
   TrendingDown,
@@ -25,7 +30,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { COLONY_EDICTS, SECONDS_PER_DAY } from '../game/constants';
+import { COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
@@ -50,8 +55,10 @@ import {
   createWorldNodes,
   ensureEchoStockpile,
   findEchoForNode,
+  getExpeditionBriefingSummary,
   getExpeditionTravelEstimate,
   getNextBiome,
+  isRangedWeapon,
 } from '../game/world/livingWorld';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
@@ -78,6 +85,37 @@ const SKILL_LABELS: Record<SkillKey, string> = {
   medical: 'Medical',
   intellectual: 'Intellect',
 };
+
+const TACTIC_ROLE_META: Record<
+  'shooting' | 'hacking' | 'distraction',
+  {
+    label: string;
+    badgeClass: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }
+> = {
+  shooting: {
+    label: 'Shooting · Ranged Req.',
+    badgeClass: 'bg-[#E56358]/20 border-[#E56358]/55 text-[#F08076]',
+    icon: Crosshair,
+  },
+  hacking: {
+    label: 'Hacking · Intellect',
+    badgeClass: 'bg-[#65B5CE]/20 border-[#65B5CE]/55 text-[#65B5CE]',
+    icon: Cpu,
+  },
+  distraction: {
+    label: 'Distraction · Low Risk',
+    badgeClass: 'bg-[#71BD88]/20 border-[#71BD88]/55 text-[#71BD88]',
+    icon: Flame,
+  },
+};
+
+function getWeaponRangeBonusForUi(weapon: Pawn['weapon']): number {
+  if (weapon === 'rifle' || weapon === 'charge_rifle' || weapon === 'smg') return 2;
+  if (weapon === 'pistol' || weapon === 'bow') return 1;
+  return -5;
+}
 
 const NODE_KIND_META: Record<
   WorldNode['kind'],
@@ -326,6 +364,14 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const selectedTravelEst = useMemo(
     () => (selectedNode ? getExpeditionTravelEstimate(selectedNode.distanceDays) : null),
     [selectedNode]
+  );
+
+  const dispatchBriefing = useMemo(
+    () =>
+      selectedNode
+        ? getExpeditionBriefingSummary(state, selectedNode.id, validSquadIds)
+        : null,
+    [state, selectedNode, validSquadIds]
   );
 
   // Echo Migration Preview (Who Leaves vs Who Stays + Predicted Leader)
@@ -609,6 +655,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
               {/* Active Expedition Dilemmas (tactical choices) */}
               {dilemmaExpeditions.map((exp) => {
                 const team = state.pawns.filter((p) => exp.pawnIds.includes(p.id));
+                const teamHasRanged = team.some((p) => isRangedWeapon(p.weapon));
                 const isOwedKin = exp.nodeId === 'owed_life_kin';
                 return (
                   <div
@@ -628,16 +675,29 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           {exp.dilemmaTitle ?? `Expedition at ${exp.nodeName}`}
                         </h3>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {team.map((p) => (
-                          <div
-                            key={p.id}
-                            className="flex items-center gap-1 bg-[#11191C] border border-[#AEC0C1]/25 rounded-lg px-2 py-1"
-                          >
-                            <CharacterPortraitSVG pawn={p} size={26} />
-                            <span className="text-[11px] font-bold text-[#F1EDE2]">{p.name}</span>
-                          </div>
-                        ))}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {team.map((p) => {
+                          const wName = WEAPONS[p.weapon]?.name ?? p.weapon;
+                          const ranged = isRangedWeapon(p.weapon);
+                          return (
+                            <div
+                              key={p.id}
+                              className="flex items-center gap-1.5 bg-[#11191C] border border-[#AEC0C1]/25 rounded-lg px-2 py-1"
+                            >
+                              <CharacterPortraitSVG pawn={p} size={26} />
+                              <div className="leading-tight">
+                                <div className="text-[11px] font-bold text-[#F1EDE2]">{p.name}</div>
+                                <div
+                                  className={`text-[10px] font-semibold ${
+                                    ranged ? 'text-[#71BD88]' : 'text-[#F1A543]'
+                                  }`}
+                                >
+                                  {wName}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
 
@@ -645,25 +705,58 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       {(exp.choices ?? []).map((ch) => {
+                        const roleMeta = ch.tacticRole ? TACTIC_ROLE_META[ch.tacticRole] : null;
+                        const RoleIcon = roleMeta?.icon;
+                        const missingRanged = Boolean(ch.requiresRanged && !teamHasRanged);
                         const bestSkill = ch.skillCheck
-                          ? Math.max(
-                              0,
-                              ...team.map((p) => p.skills[ch.skillCheck!] + (p.hasBionic ? 3 : 0))
-                            )
+                          ? team.length > 0
+                            ? ch.requiresRanged
+                              ? Math.max(
+                                  ...team.map(
+                                    (p) =>
+                                      p.skills[ch.skillCheck!] +
+                                      (p.hasBionic ? 3 : 0) +
+                                      getWeaponRangeBonusForUi(p.weapon)
+                                  )
+                                )
+                              : Math.max(
+                                  ...team.map((p) => p.skills[ch.skillCheck!] + (p.hasBionic ? 3 : 0))
+                                )
+                            : 0
                           : null;
                         const strongOdds =
-                          bestSkill !== null && ch.difficulty !== undefined
+                          !missingRanged &&
+                          (bestSkill !== null && ch.difficulty !== undefined
                             ? bestSkill >= ch.difficulty
-                            : true;
+                            : true);
 
                         return (
                           <button
                             key={ch.id}
                             type="button"
                             onClick={() => handleResolveDilemma(exp.id, ch.id)}
-                            className="min-h-[44px] text-left rounded-xl p-3 bg-[#1C282D] border border-[#AEC0C1]/30 hover:border-[#E8AD55] transition flex flex-col justify-between gap-2"
+                            className={`min-h-[44px] text-left rounded-xl p-3 bg-[#1C282D] border transition flex flex-col justify-between gap-2 ${
+                              missingRanged
+                                ? 'border-[#E56358]/60 hover:border-[#E56358]'
+                                : 'border-[#AEC0C1]/30 hover:border-[#E8AD55]'
+                            }`}
                           >
-                            <div className="space-y-1">
+                            <div className="space-y-1.5">
+                              {roleMeta && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <span
+                                    className={`inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-[0.05em] px-1.5 py-0.5 rounded border ${roleMeta.badgeClass}`}
+                                  >
+                                    {RoleIcon && <RoleIcon className="w-3 h-3 shrink-0" />}
+                                    {roleMeta.label}
+                                  </span>
+                                  {missingRanged && (
+                                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#B9382F]/35 border border-[#E56358]/65 text-[#F08076] rf-nums">
+                                      No Ranged (-5)
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
                                 {ch.label}
                               </div>
@@ -673,9 +766,11 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               {ch.skillCheck && ch.difficulty !== undefined ? (
                                 <span
                                   className={`text-[11px] font-bold rf-nums px-2 py-0.5 rounded-md ${
-                                    strongOdds
-                                      ? 'bg-[#71BD88]/20 text-[#71BD88]'
-                                      : 'bg-[#F1A543]/20 text-[#F1A543]'
+                                    missingRanged
+                                      ? 'bg-[#E56358]/20 text-[#F08076]'
+                                      : strongOdds
+                                        ? 'bg-[#71BD88]/20 text-[#71BD88]'
+                                        : 'bg-[#F1A543]/20 text-[#F1A543]'
                                   }`}
                                 >
                                   {SKILL_LABELS[ch.skillCheck]} {bestSkill}/{ch.difficulty}
@@ -1092,10 +1187,30 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                               return (
                                 <div className="rounded-xl bg-[#162226] border border-[#71BD88]/40 p-2.5 space-y-2">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#71BD88]">
-                                      Echo Settlement Live Status
-                                    </span>
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#71BD88]">
+                                        Echo Settlement Live Status
+                                      </span>
+                                      {(selectedEcho.campLabel || selectedEcho.campBannerColor) && (
+                                        <span
+                                          data-testid="map-echo-pennant"
+                                          className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#11191C] border border-[#AEC0C1]/35 text-[#F1EDE2]"
+                                        >
+                                          <span
+                                            className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/35"
+                                            style={{
+                                              backgroundColor:
+                                                selectedEcho.campBannerColor || '#E8AD55',
+                                            }}
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate max-w-[130px]">
+                                            {selectedEcho.campLabel || selectedEcho.name}
+                                          </span>
+                                        </span>
+                                      )}
+                                    </div>
                                     <span
                                       className="text-[11px] font-extrabold px-2 py-0.5 rounded border"
                                       style={{
@@ -1239,6 +1354,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                       const picked = validSquadIds.includes(pawn.id);
                                       const top = getTopSkills(pawn);
                                       const doc = isActiveDoctor(pawn);
+                                      const weaponName = WEAPONS[pawn.weapon]?.name ?? pawn.weapon;
+                                      const ranged = isRangedWeapon(pawn.weapon);
                                       return (
                                         <button
                                           key={pawn.id}
@@ -1253,9 +1370,18 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                           <div className="flex items-center gap-2 min-w-0">
                                             <CharacterPortraitSVG pawn={pawn} size={32} />
                                             <div className="min-w-0">
-                                              <div className="flex items-center gap-1.5">
+                                              <div className="flex items-center gap-1.5 flex-wrap">
                                                 <span className="text-xs font-bold text-[#F1EDE2] truncate">
                                                   {pawn.name}
+                                                </span>
+                                                <span
+                                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                                    ranged
+                                                      ? 'bg-[#71BD88]/18 text-[#71BD88]'
+                                                      : 'bg-[#F1A543]/18 text-[#F1A543]'
+                                                  }`}
+                                                >
+                                                  {weaponName}
                                                 </span>
                                                 {doc && (
                                                   <span className="inline-flex items-center gap-0.5 text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#E56358]/20 text-[#F08076]">
@@ -1282,6 +1408,130 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                         </button>
                                       );
                                     })}
+                                  </div>
+                                )}
+
+                                {/* Honest Pre-Dispatch Squad & Home Readiness Card */}
+                                {dispatchBriefing && (
+                                  <div
+                                    data-testid="squad-home-readiness"
+                                    className="rounded-xl bg-[#162125] border border-[#AEC0C1]/30 p-2.5 space-y-2 text-[11px]"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-bold uppercase tracking-[0.08em] text-[#E8AD55] flex items-center gap-1">
+                                        <ShieldCheck className="w-3.5 h-3.5" />
+                                        Squad &amp; Home Readiness
+                                      </span>
+                                      {validSquadIds.length > 0 ? (
+                                        <span
+                                          className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
+                                            dispatchBriefing.hasRangedWeapon
+                                              ? 'bg-[#71BD88]/18 border-[#71BD88]/50 text-[#71BD88]'
+                                              : 'bg-[#F1A543]/18 border-[#F1A543]/55 text-[#F1A543]'
+                                          }`}
+                                        >
+                                          {dispatchBriefing.hasRangedWeapon
+                                            ? 'Ranged Armed'
+                                            : 'Melee-Only'}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] text-[#AEC0C1]">
+                                          Pick 1–3 scouts
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {/* Equipped Weapons & Peak Squad Skills */}
+                                    <div className="rounded-lg bg-[#11191C]/80 border border-[#AEC0C1]/15 p-2 space-y-1">
+                                      <div className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-[0.06em] text-[#AEC0C1]">
+                                        <span>Equipped Weapons</span>
+                                        {validSquadIds.length > 0 && (
+                                          <span className="rf-nums text-[#F1EDE2]">
+                                            Shoot {dispatchBriefing.bestShooting} · Int{' '}
+                                            {dispatchBriefing.bestIntellectual} · Med{' '}
+                                            {dispatchBriefing.bestMedical}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {dispatchBriefing.equippedWeapons.length > 0 ? (
+                                        <div className="flex flex-wrap gap-1">
+                                          {dispatchBriefing.equippedWeapons.map((w) => (
+                                            <span
+                                              key={w.pawnId}
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                                w.ranged
+                                                  ? 'bg-[#71BD88]/15 border-[#71BD88]/40 text-[#71BD88]'
+                                                  : 'bg-[#F1A543]/15 border-[#F1A543]/40 text-[#F1A543]'
+                                              }`}
+                                            >
+                                              {w.pawnName}: {WEAPONS[w.weapon]?.name ?? w.weapon}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      ) : (
+                                        <div className="text-[11px] text-[#AEC0C1]">
+                                          No scouts assigned yet.
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {/* Amber Gear Warning Callout (Melee-only vs Turret Vault / Combat Site) */}
+                                    {dispatchBriefing.gearWarning && (
+                                      <div
+                                        role="alert"
+                                        className="rounded-lg bg-[#F1A543]/18 border border-[#F1A543]/75 p-2 flex items-start gap-2 text-[11px] text-[#FDE68A]"
+                                      >
+                                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#F1A543]" />
+                                        <div>
+                                          <strong className="text-[#F1EDE2]">Gear Readiness Warning:</strong>{' '}
+                                          {dispatchBriefing.gearWarning}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {/* Staying at Camp + Trip Cost & Estimated Return */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                      <div className="rounded-lg bg-[#11191C]/80 border border-[#AEC0C1]/15 p-2 space-y-0.5">
+                                        <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#AEC0C1]">
+                                          Staying at Camp ({dispatchBriefing.stayingCount})
+                                        </div>
+                                        <div className="text-[11px] font-semibold text-[#F1EDE2] leading-snug">
+                                          {dispatchBriefing.stayingNames.length > 0
+                                            ? dispatchBriefing.stayingNames.join(', ')
+                                            : 'Nobody — camp left unattended!'}
+                                        </div>
+                                        <div
+                                          className={`text-[10px] font-bold ${
+                                            dispatchBriefing.doctorStayingHome
+                                              ? 'text-[#71BD88]'
+                                              : 'text-[#F08076]'
+                                          }`}
+                                        >
+                                          {dispatchBriefing.doctorStayingHome
+                                            ? 'Doctor on duty at camp'
+                                            : 'No healthy doctor staying home'}
+                                        </div>
+                                      </div>
+
+                                      <div className="rounded-lg bg-[#11191C]/80 border border-[#AEC0C1]/15 p-2 space-y-0.5 rf-nums">
+                                        <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#AEC0C1] flex items-center gap-1">
+                                          <Clock className="w-3 h-3 text-[#65B5CE]" />
+                                          Trip Cost &amp; Est. Return
+                                        </div>
+                                        <div className="text-[11px] font-bold text-[#F1EDE2]">
+                                          ~{dispatchBriefing.travelHours}h sim round-trip
+                                        </div>
+                                        <div className="text-[10px] text-[#AEC0C1]">
+                                          {dispatchBriefing.outboundHours}h out ·{' '}
+                                          {dispatchBriefing.returnHours}h return
+                                        </div>
+                                        <div className="text-[10px] font-semibold text-[#E8AD55]">
+                                          Est. Rations: ~{dispatchBriefing.mealConsumptionEstimate}{' '}
+                                          Meal{dispatchBriefing.mealConsumptionEstimate === 1 ? '' : 's'}{' '}
+                                          (Camp: {Math.max(0, Math.round(state.resources.meal ?? 0))})
+                                        </div>
+                                      </div>
+                                    </div>
                                   </div>
                                 )}
 
@@ -1862,8 +2112,27 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             className="rounded-xl bg-[#202D32] border border-[#AEC0C1]/25 p-2.5 space-y-2 text-xs"
                           >
                             <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="font-bold text-[#F1EDE2] truncate">{ec.name}</div>
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <div className="font-bold text-[#F1EDE2] truncate">{ec.name}</div>
+                                  {(ec.campLabel || ec.campBannerColor) && (
+                                    <span
+                                      data-testid="echo-ledger-pennant"
+                                      className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#11191C] border border-[#AEC0C1]/35 text-[#F1EDE2]"
+                                    >
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/35"
+                                        style={{
+                                          backgroundColor: ec.campBannerColor || '#E8AD55',
+                                        }}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="truncate max-w-[130px]">
+                                        {ec.campLabel || ec.name}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[11px] text-[#AEC0C1] capitalize rf-nums">
                                   {ec.biome} · Day {ec.dayFounded}–{ec.dayArchived} · {ec.population} pop
                                   {!isAbandoned ? ` · GW ${ec.goodwill >= 0 ? `+${ec.goodwill}` : ec.goodwill}` : ''}
@@ -2100,10 +2369,26 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                   {/* Truthful Echo Migration Preview: Who Leaves vs Who Stays, Skills & Leftover Stockpile */}
                   <div className="rounded-xl bg-[#162125] border border-[#AEC0C1]/25 p-2.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#65B5CE]">
-                        Migration Impact Preview
-                      </span>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#65B5CE]">
+                          Migration Impact Preview
+                        </span>
+                        {(state.firstLight?.campLabel || state.firstLight?.campBannerColor) && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#11191C] border border-[#AEC0C1]/30 text-[#F1EDE2]">
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/35"
+                              style={{
+                                backgroundColor: state.firstLight?.campBannerColor || '#E8AD55',
+                              }}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate max-w-[120px]">
+                              {state.firstLight?.campLabel || state.colonyName}
+                            </span>
+                          </span>
+                        )}
+                      </div>
                       <span className="text-[11px] font-bold rf-nums text-[#AEC0C1]">
                         {leavingVeterans.length} leaving · {stayingColonists.length} staying
                       </span>

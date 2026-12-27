@@ -6,6 +6,7 @@ import {
   commandDraftedAttack,
   commandDraftedMove,
   getDragTiles,
+  relocateStructureWithHistory,
 } from '../game/engine';
 import { Camera, DragRect, getMinimapRect, renderGame } from '../game/renderer';
 import { callRexToPawn, placePortableLamp } from '../game/story/firstLight';
@@ -28,6 +29,9 @@ export interface GameCanvasProps {
   showMinimap?: boolean;
   onStateMutated: () => void;
   onTileTap?: (tx: number, ty: number) => void;
+  onStructureTap?: (tx: number, ty: number) => void;
+  movingStructureFrom?: { x: number; y: number } | null;
+  onMoveStructureComplete?: (toX: number, toY: number, moved: boolean) => void;
   onVisitorTap?: (visitorId: string) => void;
   onLampTap?: () => void;
   onMissingResource?: (info: MissingResourceInfo) => void;
@@ -84,6 +88,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   showMinimap = true,
   onStateMutated,
   onTileTap,
+  onStructureTap,
+  movingStructureFrom = null,
+  onMoveStructureComplete,
   onVisitorTap,
   onLampTap,
   onMissingResource,
@@ -95,6 +102,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const activeToolRef = useRef(activeTool);
   const showOverlayRef = useRef(showOverlay);
   const showMinimapRef = useRef(showMinimap);
+  const movingStructureFromRef = useRef(movingStructureFrom);
   const forceRedrawRef = useRef(true);
   const pinchCooldownUntilRef = useRef(0);
 
@@ -102,6 +110,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   activeToolRef.current = activeTool;
   showOverlayRef.current = showOverlay;
   showMinimapRef.current = showMinimap;
+  movingStructureFromRef.current = movingStructureFrom;
   // Trigger an immediate redraw whenever props or parent state updates re-render the canvas
   forceRedrawRef.current = true;
 
@@ -400,7 +409,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (e.button === 2 || e.button === 1) {
       g.mode = 'pan';
       dragRectRef.current = null;
-    } else if (tool.category === 'select') {
+    } else if (tool.category === 'select' || movingStructureFromRef.current) {
       g.mode = 'tap_candidate';
       dragRectRef.current = null;
     } else {
@@ -486,6 +495,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const { tx, ty, wx, wy } = screenToTile(clientX, clientY);
     const state = stateRef.current;
     const cam = cameraRef.current;
+
+    const moveFrom = movingStructureFromRef.current;
+    if (moveFrom) {
+      if (tx >= 0 && ty >= 0 && tx < state.width && ty < state.height) {
+        const moved = relocateStructureWithHistory(state, moveFrom.x, moveFrom.y, tx, ty);
+        if (moved) {
+          onStateMutated();
+        }
+        onMoveStructureComplete?.(tx, ty, moved);
+      }
+      return;
+    }
 
     // Screen-space >= 48 CSS px diameter touch target even when zoomed out
     const hitRadiusPx = Math.max(24, 0.72 * TILE_SIZE * cam.zoom);
@@ -611,6 +632,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           onLampTap?.();
           return;
         }
+      }
+
+      // 1-Tap Object History inspection for storied structures (built beds, campfires, tables, benches, etc.)
+      const tappedTile =
+        tx >= 0 && ty >= 0 && tx < state.width && ty < state.height
+          ? state.tiles[ty]?.[tx]
+          : null;
+      if (tappedTile?.structure?.history) {
+        setSelectedPawnIds([]);
+        onStructureTap?.(tx, ty);
+        return;
       }
 
       setSelectedPawnIds([]);

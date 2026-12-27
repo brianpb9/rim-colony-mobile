@@ -8,6 +8,7 @@ import {
   FlaskConical,
   Globe,
   Hammer,
+  Heart,
   HeartPulse,
   HelpCircle,
   Home,
@@ -15,6 +16,7 @@ import {
   MapPin,
   MoreHorizontal,
   MousePointer2,
+  Move,
   Music,
   Pause,
   Pickaxe,
@@ -22,6 +24,7 @@ import {
   Rocket,
   RotateCcw,
   Save,
+  ScrollText,
   Settings,
   Shield,
   ShieldAlert,
@@ -39,6 +42,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Wrench,
   X,
   Zap,
   ZoomIn,
@@ -63,13 +67,16 @@ import {
   getAmbientTemperature,
   getColonyFoodAnalytics,
   getColonyPower,
+  getCriticalTriageStatus,
   getCurrentMilestone,
   getShelterStatus,
   hasBuiltStructure,
   openVisitorProfile,
   quickMarkNearbyResource,
+  repairStructureAt,
   resolveArrivalEvent,
   resolveOwedLifeOffer,
+  resolvePostRaidProposal,
   resolveRaidNegotiation,
   setAllDrafted,
   startShipLaunch,
@@ -77,8 +84,9 @@ import {
   triggerStorytellerEvent,
   undoLastBuildBatch,
 } from './game/engine';
+import { respondToReciprocityOffer } from './game/social/social';
 import { createInitialGameState } from './game/mapGen';
-import { getPawnJourney } from './game/character/journey';
+import { getPawnJourney, isAtCamp } from './game/character/journey';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import {
@@ -109,6 +117,7 @@ import {
   Pawn,
   ResourceType,
   ScenarioType,
+  Structure,
   StructureType,
 } from './game/types';
 import { GameCanvas, MissingResourceInfo } from './components/GameCanvas';
@@ -122,10 +131,22 @@ import { EventDecisionModal } from './components/EventDecisionModal';
 import { EarlyGameGuide } from './components/EarlyGameGuide';
 import { CharacterPortraitSVG } from './components/CharacterPortraitSVG';
 import { RESOURCE_META, ResourceCostPills, ResourceIcon } from './components/ResourceIcon';
+import { StoryCardModal } from './components/StoryCardModal';
 
 type DockTab = 'select' | 'orders' | 'build' | 'colony' | 'more';
 type BuildCategory = 'structure' | 'furniture' | 'defense' | 'power' | 'prefab';
 type RosterFilter = 'all' | 'injured' | 'drafted' | 'pinned';
+
+const MOVABLE_STRUCTURE_TYPES: ReadonlySet<Structure['type']> = new Set([
+  'bed',
+  'med_bed',
+  'table',
+  'research_bench',
+  'lamp',
+  'heater',
+  'cooler',
+  'shelf',
+]);
 
 interface UiSettings {
   showMinimap: boolean;
@@ -161,6 +182,54 @@ function formatClock(hour: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+function isPawnAway(state: GameState, pawn: Pawn): boolean {
+  return !isAtCamp(pawn) || Boolean(getPawnJourney(state, pawn));
+}
+
+function buildWelcomeBackDelta(st: GameState): string {
+  const header = `Welcome back to ${st.colonyName} (Day ${st.day}, ${formatClock(st.hour)}).`;
+  const lastEventTitle = st.eventHistory?.[0]?.title;
+  const eventPart = lastEventTitle ? ` Last event: ${lastEventTitle}.` : '';
+
+  const pendingOffer = st.reciprocityOffers?.find((o) => o.status === 'pending');
+  const readyExp = (st.activeExpeditions ?? []).find((e) => e.status === 'dilemma');
+  const activeExp = (st.activeExpeditions ?? [])[0];
+  const fl = st.firstLight;
+
+  let leadPart = '';
+  if (st.pendingRaidNegotiation) {
+    leadPart = ` Open decision: Raid demand from ${st.pendingRaidNegotiation.factionName}.`;
+  } else if (st.pendingEvent) {
+    leadPart = ` Open decision: ${st.pendingEvent.title}.`;
+  } else if (st.postRaidProposal && !st.postRaidProposal.resolvedChoice) {
+    leadPart = ` Open decision: ${st.postRaidProposal.proposerName} proposed a post-raid plan.`;
+  } else if (pendingOffer) {
+    leadPart = ` Open offer: ${pendingOffer.reason}`;
+  } else if (readyExp) {
+    leadPart = ` Open lead: Expedition ready at ${readyExp.nodeName}.`;
+  } else if (activeExp) {
+    leadPart = ` Active expedition: ${activeExp.nodeName}.`;
+  } else if (fl?.enabled && fl.stage !== 'skipped') {
+    if (fl.riverWatch?.phase === 'answered') {
+      leadPart = ` Open lead: ${fl.missingFriendName ?? 'Traveler'} answered at the river.`;
+    } else if (fl.stage === 'aftermath_open' && !fl.riverLeadAction) {
+      leadPart = ' Open lead: River lantern sighting awaits your call.';
+    } else if (fl.stage === 'stranger_choice' && !fl.choiceMade) {
+      leadPart = ` Open decision: ${fl.strangerName ?? 'Traveler'} awaits your choice.`;
+    } else if (fl.stage === 'signal_reply') {
+      leadPart = ' Open lead: Distant signal beyond the trees.';
+    } else if (fl.stage === 'lamp_setup' && !fl.lampPlaced) {
+      leadPart = ' Open lead: Place the portable emergency lamp.';
+    } else {
+      leadPart = ` Next goal: ${getCurrentMilestone(st).label}.`;
+    }
+  } else {
+    leadPart = ` Next goal: ${getCurrentMilestone(st).label}.`;
+  }
+
+  return `${header}${eventPart}${leadPart}`;
+}
+
 export function App() {
   const [started, setStarted] = useState(false);
   const [, setUiTick] = useState(0);
@@ -186,11 +255,16 @@ export function App() {
   const [guideOpen, setGuideOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [storyCardOpen, setStoryCardOpen] = useState(false);
   const [raidConfirmOpen, setRaidConfirmOpen] = useState(false);
   const [resourcePopover, setResourcePopover] = useState<'meal' | 'medicine' | 'wood' | 'steel' | 'power' | 'all' | null>(null);
   const [missingResBanner, setMissingResBanner] = useState<MissingResourceInfo | null>(null);
   const [saveToast, setSaveToast] = useState<{ text: string; ok: boolean } | null>(null);
   const [welcomeBackMsg, setWelcomeBackMsg] = useState<string | null>(null);
+
+  // 1-Tap Object History & Move Mode state
+  const [inspectedStructureTile, setInspectedStructureTile] = useState<{ x: number; y: number } | null>(null);
+  const [movingStructureFrom, setMovingStructureFrom] = useState<{ x: number; y: number } | null>(null);
 
   // First Light non-blocking Story Chip & Lamp Control state
   const [lampPanelOpen, setLampPanelOpen] = useState(false);
@@ -274,6 +348,14 @@ export function App() {
     };
   }, [settings]);
 
+  // Dismiss structure inspection when a pawn is selected
+  useEffect(() => {
+    if (selectedPawnIds.length > 0) {
+      setInspectedStructureTile(null);
+      setMovingStructureFrom(null);
+    }
+  }, [selectedPawnIds]);
+
   const hasBlockingDecision = Boolean(
     stateRef.current.pendingEvent || stateRef.current.pendingRaidNegotiation
   );
@@ -284,6 +366,7 @@ export function App() {
       guideOpen ||
       moreOpen ||
       settingsOpen ||
+      storyCardOpen ||
       hasBlockingDecision
   );
 
@@ -368,10 +451,7 @@ export function App() {
         const awaySec = hiddenAtRef.current ? Math.round((Date.now() - hiddenAtRef.current) / 1000) : 0;
         hiddenAtRef.current = null;
         if (awaySec >= 20) {
-          const alive = st.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
-          setWelcomeBackMsg(
-            `Welcome back to ${st.colonyName} (Day ${st.day}, ${formatClock(st.hour)}) — ${alive} survivors safe while paused.`
-          );
+          setWelcomeBackMsg(buildWelcomeBackDelta(st));
         }
         forceUiSync();
       }
@@ -494,7 +574,10 @@ export function App() {
         else if (guideOpen) setGuideOpen(false);
         else if (moreOpen) setMoreOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
+        else if (storyCardOpen) setStoryCardOpen(false);
         else if (resourcePopover) setResourcePopover(null);
+        else if (movingStructureFrom) setMovingStructureFrom(null);
+        else if (inspectedStructureTile) setInspectedStructureTile(null);
         else if (lampPanelOpen) {
           setLampPanelOpen(false);
           setLampCustomizeMode(false);
@@ -507,7 +590,21 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [started, profileModal, researchTradeTab, worldTab, guideOpen, moreOpen, settingsOpen, resourcePopover, lampPanelOpen, forceUiSync]);
+  }, [
+    started,
+    profileModal,
+    researchTradeTab,
+    worldTab,
+    guideOpen,
+    moreOpen,
+    settingsOpen,
+    storyCardOpen,
+    resourcePopover,
+    movingStructureFrom,
+    inspectedStructureTile,
+    lampPanelOpen,
+    forceUiSync,
+  ]);
 
   // Title Dashboard handlers
   const handleContinueSlot = useCallback((colonyId: string) => {
@@ -531,8 +628,11 @@ export function App() {
     };
     archivedEndRef.current = null;
     modalPausedSpeedRef.current = null;
-    setWelcomeBackMsg(null);
+    setWelcomeBackMsg(buildWelcomeBackDelta(loaded));
     setSelectedPawnIds([]);
+    setInspectedStructureTile(null);
+    setMovingStructureFrom(null);
+    setStoryCardOpen(false);
     setActiveTool({ category: 'select' });
     setDockTab('select');
     setLampPanelOpen(false);
@@ -582,6 +682,9 @@ export function App() {
       modalPausedSpeedRef.current = null;
       setWelcomeBackMsg(null);
       setSelectedPawnIds([]);
+      setInspectedStructureTile(null);
+      setMovingStructureFrom(null);
+      setStoryCardOpen(false);
       setActiveTool({ category: 'select' });
       setDockTab('select');
       setLampPanelOpen(false);
@@ -647,8 +750,10 @@ export function App() {
     setActiveTool(tool);
     if (tab) setDockTab(tab);
     setResourcePopover(null);
+    setMovingStructureFrom(null);
     if (tool.category !== 'select') {
       setSelectedPawnIds([]);
+      setInspectedStructureTile(null);
     }
     sound.play('click');
   }, []);
@@ -667,6 +772,9 @@ export function App() {
       };
       setWorldTab(null);
       setSelectedPawnIds([]);
+      setInspectedStructureTile(null);
+      setMovingStructureFrom(null);
+      setStoryCardOpen(false);
       setActiveTool({ category: 'select' });
       setDockTab('select');
       performSave(true);
@@ -730,6 +838,28 @@ export function App() {
   const shelter = getShelterStatus(state);
   const foodStats = getColonyFoodAnalytics(state);
   const activeAlerts = computeActiveAlerts(state);
+  const criticalTriage = getCriticalTriageStatus(state);
+  const visibleAlerts = criticalTriage
+    ? activeAlerts.filter(
+        (al) => al.severity === 'danger' && al.id !== `live_downed_${criticalTriage.patientId}`
+      )
+    : activeAlerts;
+  const pendingReciprocityOffer =
+    state.reciprocityOffers?.find((o) => o.status === 'pending') ?? null;
+  const activePostRaidProposal =
+    state.postRaidProposal && !state.postRaidProposal.resolvedChoice
+      ? state.postRaidProposal
+      : null;
+  const inspectedTile = inspectedStructureTile
+    ? state.tiles[inspectedStructureTile.y]?.[inspectedStructureTile.x] ?? null
+    : null;
+  const inspectedStructure = inspectedTile?.structure?.history ? inspectedTile.structure : null;
+  const movingTile = movingStructureFrom
+    ? state.tiles[movingStructureFrom.y]?.[movingStructureFrom.x] ?? null
+    : null;
+  const movingStructureName = movingTile?.structure
+    ? STRUCTURES[movingTile.structure.type]?.name ?? movingTile.structure.type
+    : 'Structure';
   const readyExpedition = (state.activeExpeditions ?? []).find((e) => e.status === 'dilemma') ?? null;
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const undoCount = state.undoStack?.length ?? 0;
@@ -755,7 +885,7 @@ export function App() {
     | 'river_reply';
 
   let firstLightChipMode: FirstLightChipMode = null;
-  if (flActive && fl && !critical && !hostiles.length && !downedColonists.length) {
+  if (flActive && fl && !criticalTriage && !critical && !hostiles.length && !downedColonists.length) {
     if (fl.stage === 'rex_wrench' && fl.rexHasWrench) {
       firstLightChipMode = 'rex_wrench';
     } else if (activeTool.category === 'lamp') {
@@ -832,6 +962,23 @@ export function App() {
         showMinimap={settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
         active={started}
         onStateMutated={forceUiSync}
+        onTileTap={() => setInspectedStructureTile(null)}
+        onStructureTap={(tx, ty) => {
+          sound.unlock();
+          sound.play('click');
+          setInspectedStructureTile({ x: tx, y: ty });
+        }}
+        movingStructureFrom={movingStructureFrom}
+        onMoveStructureComplete={(toX, toY, moved) => {
+          if (moved) {
+            setMovingStructureFrom(null);
+            setInspectedStructureTile({ x: toX, y: toY });
+            showToast('Relocated structure with its history intact.', true);
+          } else {
+            showToast('Tap an open floor tile to relocate this structure.', false);
+          }
+          forceUiSync();
+        }}
         onVisitorTap={(vid) => {
           openVisitorProfile(stateRef.current, vid);
           forceUiSync();
@@ -914,8 +1061,8 @@ export function App() {
               <span>{ambientTemp}°C</span>
             </div>
 
-            {/* Adaptive Milestone Pill (Primary Objective synced with Guide & Home) */}
-            {!isLandscape && !critical && !hostiles.length && !downedColonists.length &&
+            {/* Adaptive Milestone Pill (Primary Objective synced with Guide & Home — suppressed during critical triage) */}
+            {!isLandscape && !criticalTriage && !critical && !hostiles.length && !downedColonists.length &&
              (!firstLightChipMode || storyChipCollapsed) && (
               <button
                 type="button"
@@ -1307,6 +1454,7 @@ export function App() {
 
           {displayedColonists.map((p) => {
             const journey = getPawnJourney(state, p);
+            const away = isPawnAway(state, p);
             const isSelected = selectedPawnIds.includes(p.id);
             const hpPct = Math.max(0, Math.min(100, (p.hp / Math.max(1, p.maxHp)) * 100));
             const moodPct = Math.max(0, Math.min(100, p.mood));
@@ -1321,10 +1469,54 @@ export function App() {
                 data-testid={`portrait-card-${p.name.toLowerCase()}`}
                 onClick={() => {
                   sound.unlock();
+                  setInspectedStructureTile(null);
+                  setMovingStructureFrom(null);
                   setSelectedPawnIds([p.id]);
                   setActiveTool({ category: 'select' });
                   setDockTab('select');
-                  if (!journey) jumpToTile(p.x, p.y);
+                  if (away) {
+                    // Away on expedition/scouting: do NOT jump camera to an empty camp spot
+                    return;
+                  }
+                  jumpToTile(p.x, p.y);
+                  const isCriticalPawn = p.downed || p.bleeding > 0.05 || p.hp < p.maxHp * 0.3;
+                  if (isCriticalPawn) {
+                    const activeHelper = state.pawns.find(
+                      (other) =>
+                        other.id !== p.id &&
+                        other.faction === 'colony' &&
+                        !other.dead &&
+                        !other.downed &&
+                        isAtCamp(other) &&
+                        (other.job.type === 'rescue' || other.job.type === 'tend') &&
+                        other.job.targetId === p.id
+                    );
+                    if (activeHelper) {
+                      showToast(`${activeHelper.name} is en route to help ${p.name}.`, true);
+                    } else {
+                      const bestHelper = state.pawns
+                        .filter(
+                          (other) =>
+                            other.id !== p.id &&
+                            other.faction === 'colony' &&
+                            !other.dead &&
+                            !other.downed &&
+                            isAtCamp(other) &&
+                            other.mentalBreakUntil <= state.gameTime
+                        )
+                        .sort(
+                          (a, b) =>
+                            (b.roles.doctor ? 20 : 0) +
+                            b.skills.medical * 2 -
+                            ((a.roles.doctor ? 20 : 0) + a.skills.medical * 2)
+                        )[0];
+                      if (bestHelper) {
+                        showToast(`${bestHelper.name} (Med ${bestHelper.skills.medical}) can help ${p.name}.`, true);
+                      } else {
+                        showToast(`No conscious rescuer available at camp for ${p.name}.`, false);
+                      }
+                    }
+                  }
                 }}
                 onDoubleClick={() => setProfileModal({ pawnId: p.id })}
                 className={`relative shrink-0 w-[62px] rounded-xl px-1.5 pt-1 pb-1.5 flex flex-col items-center transition border ${
@@ -1392,10 +1584,10 @@ export function App() {
           })}
         </div>
 
-        {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets) */}
-        {(readyExpedition || activeAlerts.length > 0) && (
+        {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets; routine alerts suppressed during critical triage) */}
+        {((!criticalTriage && readyExpedition) || visibleAlerts.length > 0) && (
           <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 max-w-xl">
-            {readyExpedition && (
+            {!criticalTriage && readyExpedition && (
               <button
                 type="button"
                 data-testid="hud-expedition-dilemma-pill"
@@ -1413,7 +1605,7 @@ export function App() {
                 </span>
               </button>
             )}
-            {activeAlerts.slice(0, 2).map((al) => (
+            {visibleAlerts.slice(0, 2).map((al) => (
               <button
                 key={al.id}
                 type="button"
@@ -1436,13 +1628,13 @@ export function App() {
                 <span className="truncate max-w-[230px]">{al.title}</span>
               </button>
             ))}
-            {activeAlerts.length > 2 && (
+            {visibleAlerts.length > 2 && (
               <button
                 type="button"
                 onClick={() => setResearchTradeTab('overview')}
                 className="min-h-[44px] min-w-[44px] rounded-xl px-3 py-1.5 text-xs font-bold bg-[#1C282D]/90 border border-[#3E5056] text-[#AEC0C1]"
               >
-                +{activeAlerts.length - 2} more
+                +{visibleAlerts.length - 2} more
               </button>
             )}
           </div>
@@ -1577,7 +1769,7 @@ export function App() {
       {/* BOTTOM CONTEXTUAL DOCK & SUB-BARS */}
       <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col items-center gap-1.5 px-2 pb-2 safe-bottom safe-x">
         {flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
-         !isTacticalMode && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
+         !isTacticalMode && !criticalTriage && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
           <button type="button" onClick={() => {
               if (fl.riverLeadPos) jumpToTile(fl.riverLeadPos.x, fl.riverLeadPos.y);
             }}
@@ -2262,7 +2454,328 @@ export function App() {
           </div>
         )}
 
-        {critical && !anyFullModalOpen && (
+        {/* MOVE STRUCTURE MODE BANNER */}
+        {movingStructureFrom && !anyFullModalOpen && (
+          <div
+            data-testid="move-structure-banner"
+            className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55] px-3 py-2 shadow-2xl flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Move className="w-4 h-4 text-[#E8AD55] shrink-0" />
+              <span className="font-semibold text-[#F1EDE2] leading-snug">
+                Tap any open floor tile to move <strong>{movingStructureName}</strong> (keeps its history).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMovingStructureFrom(null)}
+              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold shrink-0"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {/* 1-TAP OBJECT HISTORY CARD (Non-blocking, above dock) */}
+        {inspectedStructure &&
+          inspectedStructureTile &&
+          inspectedStructure.history &&
+          !movingStructureFrom &&
+          !anyFullModalOpen &&
+          dockTab === 'select' && (() => {
+            const history = inspectedStructure.history;
+            const structDef = STRUCTURES[inspectedStructure.type];
+            const structName = structDef?.name ?? inspectedStructure.type.replace(/_/g, ' ');
+            const isDamaged = inspectedStructure.hp < inspectedStructure.maxHp;
+            const isMovable = MOVABLE_STRUCTURE_TYPES.has(inspectedStructure.type);
+            const builderPawn = state.pawns.find(
+              (p) =>
+                (history.builtById && p.id === history.builtById) ||
+                (history.builtByName && p.name === history.builtByName)
+            );
+            const builderLabel = history.builtByName ?? builderPawn?.name;
+            const recentNotes = (history.notes ?? []).slice(-2);
+
+            return (
+              <section
+                data-testid="object-history-card"
+                aria-label={`${structName} history`}
+                className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-2.5 shadow-2xl space-y-2 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="rim-display text-sm font-bold text-[#F1EDE2] leading-tight">
+                        {structName}
+                      </span>
+                      {history.customLabel && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/45 text-[#E8AD55] text-[11px] font-semibold leading-none">
+                          {history.customLabel}
+                        </span>
+                      )}
+                      {isDamaged && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#B9382F]/25 border border-[#E56358]/50 text-[#F08076] text-[11px] font-bold rf-nums leading-none">
+                          HP {Math.ceil(inspectedStructure.hp)}/{inspectedStructure.maxHp}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#F1EDE2]/90 mt-0.5">
+                      {builderLabel
+                        ? `Built by ${builderLabel} on Day ${history.builtDay}`
+                        : `Built on Day ${history.builtDay}`}
+                    </div>
+                    {history.firstUserName && (
+                      <div className="text-[11px] text-[#AEC0C1]">
+                        First used by <span className="text-[#F1EDE2] font-semibold">{history.firstUserName}</span>
+                      </div>
+                    )}
+                    {history.reciprocalForName && (
+                      <div className="text-[11px] text-[#E8AD55] flex items-center gap-1 mt-0.5">
+                        <Heart className="w-3 h-3 shrink-0" />
+                        <span>Built in gratitude for {history.reciprocalForName}</span>
+                      </div>
+                    )}
+                    {recentNotes.length > 0 && (
+                      <div className="mt-1 space-y-0.5">
+                        {recentNotes.map((note, idx) => (
+                          <div key={idx} className="text-[11px] text-[#AEC0C1] italic leading-snug">
+                            “{note}”
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInspectedStructureTile(null)}
+                    aria-label="Close object history"
+                    className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {builderLabel && (
+                    <button
+                      type="button"
+                      data-testid="object-history-locate-builder"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setInspectedStructureTile(null);
+                        if (builderPawn && !builderPawn.dead) {
+                          setSelectedPawnIds([builderPawn.id]);
+                          setActiveTool({ category: 'select' });
+                          setDockTab('select');
+                          if (!isPawnAway(state, builderPawn)) {
+                            jumpToTile(builderPawn.x, builderPawn.y);
+                          }
+                        } else if (builderPawn && builderPawn.dead) {
+                          setProfileModal({ pawnId: builderPawn.id });
+                        } else {
+                          setWorldTab('legacy');
+                        }
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <MapPin className="w-3.5 h-3.5 shrink-0" />
+                      <span>Locate {builderLabel}</span>
+                    </button>
+                  )}
+
+                  {isDamaged && (
+                    <button
+                      type="button"
+                      data-testid="object-history-repair"
+                      onClick={() => {
+                        sound.unlock();
+                        const ok = repairStructureAt(
+                          state,
+                          inspectedStructureTile.x,
+                          inspectedStructureTile.y
+                        );
+                        if (ok) {
+                          showToast(`Repaired ${structName}.`, true);
+                        } else {
+                          showToast(`Need materials or a builder to repair ${structName}.`, false);
+                        }
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Wrench className="w-3.5 h-3.5 shrink-0" />
+                      <span>Repair</span>
+                    </button>
+                  )}
+
+                  {isMovable && (
+                    <button
+                      type="button"
+                      data-testid="object-history-move"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setMovingStructureFrom(inspectedStructureTile);
+                        setInspectedStructureTile(null);
+                        setSelectedPawnIds([]);
+                        setActiveTool({ category: 'select' });
+                        setDockTab('select');
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Move className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                      <span>Move</span>
+                    </button>
+                  )}
+
+                  {isDamaged && (
+                    <button
+                      type="button"
+                      data-testid="object-history-leave"
+                      onClick={() => setInspectedStructureTile(null)}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+                    >
+                      Leave
+                    </button>
+                  )}
+                </div>
+              </section>
+            );
+          })()}
+
+        {/* HIGH-PRIORITY CRITICAL TRIAGE BANNER (Always wins screen priority over routine banners) */}
+        {criticalTriage && !anyFullModalOpen && (() => {
+          const patient = state.pawns.find((p) => p.id === criticalTriage.patientId) ?? null;
+          const rescuer = criticalTriage.rescuerId
+            ? state.pawns.find((p) => p.id === criticalTriage.rescuerId) ?? null
+            : criticalTriage.rescuerName
+              ? state.pawns.find((p) => p.name === criticalTriage.rescuerName) ?? null
+              : null;
+          const canMedkit = Boolean(
+            patient && canApplyAidNow(state, patient) && state.resources.medicine >= 1
+          );
+          const hasAbleRescuer = colonists.some(
+            (c) =>
+              c.id !== criticalTriage.patientId &&
+              !c.downed &&
+              !c.awayOnExpeditionId &&
+              c.mentalBreakUntil <= state.gameTime
+          );
+
+          return (
+            <div
+              role="alert"
+              data-testid="critical-triage-banner"
+              className="pointer-events-auto w-full max-w-xl rounded-2xl bg-[#4A141A]/95 border-2 border-[#F08076] text-white px-3 py-2 shadow-2xl space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[#FFE2DF] rf-nums">
+                    <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
+                    <span className="truncate">
+                      {criticalTriage.patientName} · {criticalTriage.threatLabel} · HP{' '}
+                      {Math.ceil(criticalTriage.hp)}/{criticalTriage.maxHp}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#FFD0CC] mt-0.5 leading-snug">
+                    {criticalTriage.rescuerName
+                      ? `${criticalTriage.rescuerName} en route (~${criticalTriage.etaSec ?? 0}s)`
+                      : criticalTriage.noSafeRescuerReason
+                        ? criticalTriage.noSafeRescuerReason
+                        : 'Immediate medical triage needed'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {criticalTriage.rescuerName ? (
+                  <button
+                    type="button"
+                    data-testid="critical-triage-follow-rescuer"
+                    onClick={() => {
+                      sound.unlock();
+                      sound.play('click');
+                      if (rescuer) {
+                        jumpToTile(rescuer.x, rescuer.y);
+                        setSelectedPawnIds([rescuer.id]);
+                      } else if (patient) {
+                        jumpToTile(patient.x, patient.y);
+                        setSelectedPawnIds([patient.id]);
+                      }
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>Follow {criticalTriage.rescuerName}</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="critical-triage-locate-patient"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        if (patient) {
+                          jumpToTile(patient.x, patient.y);
+                          setSelectedPawnIds([patient.id]);
+                        }
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl bg-white/15 border border-[#F08076]/70 text-white text-xs font-bold flex items-center gap-1.5 hover:bg-white/25"
+                    >
+                      <MapPin className="w-3.5 h-3.5 shrink-0" />
+                      <span>Locate Patient</span>
+                    </button>
+                    {hasAbleRescuer && (
+                      <button
+                        type="button"
+                        data-testid="critical-triage-rescue"
+                        onClick={() => {
+                          sound.unlock();
+                          if (commandRescuePawn(state, criticalTriage.patientId)) {
+                            showToast(`Rescue dispatched for ${criticalTriage.patientName}.`, true);
+                          } else {
+                            showToast(`No safe rescuer able to reach ${criticalTriage.patientName}.`, false);
+                          }
+                          if (patient) jumpToTile(patient.x, patient.y);
+                          forceUiSync();
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl bg-[#B9382F] border border-[#F08076] text-white text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <HeartPulse className="w-3.5 h-3.5 shrink-0" />
+                        <span>Rescue</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {patient && (
+                  <button
+                    type="button"
+                    disabled={!canMedkit}
+                    onClick={() => {
+                      sound.unlock();
+                      if (useFieldMedkit(state, patient.id)) {
+                        forceUiSync();
+                      }
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-55"
+                  >
+                    {state.resources.medicine < 1
+                      ? 'No Meds'
+                      : canApplyAidNow(state, patient)
+                        ? 'Medkit · 1'
+                        : 'Resume for Aid'}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Fallback critical blood loss alert only if criticalTriage did not fire */}
+        {!criticalTriage && critical && !anyFullModalOpen && (
           <div role="alert" className="pointer-events-auto flex gap-2 items-center max-w-full rounded-xl bg-[#421C22] border border-[#F08076] text-white text-xs px-2 py-1">
             <button type="button" className="min-h-[44px] px-2 text-left font-bold"
               onClick={() => { jumpToTile(critical.x, critical.y); setProfileModal({ pawnId: critical.id, tab: 'health' }); }}>
@@ -2276,24 +2789,156 @@ export function App() {
           </div>
         )}
 
-        {/* DOWNED RESCUE BAR (Instant triage during combat or emergencies) */}
-        {downedColonists.length > 0 && (
-          <div className="pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl max-w-full overflow-x-auto">
-            <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
-            {downedColonists.map((d) => (
+        {/* DOWNED RESCUE BAR (Only for additional downed colonists not already covered by Critical Triage Banner) */}
+        {(() => {
+          const extraDowned = criticalTriage
+            ? downedColonists.filter((d) => d.id !== criticalTriage.patientId)
+            : downedColonists;
+          if (extraDowned.length === 0) return null;
+          return (
+            <div className="pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl max-w-full overflow-x-auto">
+              <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
+              {extraDowned.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => {
+                    commandRescuePawn(state, d.id);
+                    jumpToTile(d.x, d.y);
+                    forceUiSync();
+                  }}
+                  className="min-h-[44px] px-3 rounded-lg bg-[#B9382F] text-white text-xs font-bold shrink-0"
+                >
+                  Rescue {d.name}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
+
+        {/* POST-RAID AFTERMATH PROPOSAL CHIP (Suppressed while criticalTriage is active) */}
+        {activePostRaidProposal && !criticalTriage && !anyFullModalOpen && (
+          <section
+            data-testid="post-raid-proposal-chip"
+            aria-label="Post-raid proposal"
+            className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55] px-3 py-2.5 shadow-2xl space-y-2 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                  <Shield className="w-3 h-3 shrink-0" />
+                  <span>Post-Raid Proposal · {activePostRaidProposal.proposerName}</span>
+                </div>
+                <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                  {activePostRaidProposal.issueSummary}
+                </p>
+              </div>
+              {activePostRaidProposal.focusX !== undefined &&
+                activePostRaidProposal.focusY !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      jumpToTile(activePostRaidProposal.focusX!, activePostRaidProposal.focusY!)
+                    }
+                    aria-label="Locate raid aftermath area"
+                    className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#E8AD55] hover:bg-white/10 shrink-0"
+                  >
+                    <MapPin className="w-4 h-4" />
+                  </button>
+                )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
-                key={d.id}
                 type="button"
+                data-testid="post-raid-reinforce"
                 onClick={() => {
-                  commandRescuePawn(state, d.id);
-                  jumpToTile(d.x, d.y);
+                  sound.unlock();
+                  const msg = resolvePostRaidProposal(state, 'reinforce');
+                  showToast(msg, true);
                   forceUiSync();
                 }}
-                className="min-h-[44px] px-3 rounded-lg bg-[#B9382F] text-white text-xs font-bold shrink-0"
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[130px] rf-nums"
               >
-                Rescue {d.name}
+                Reinforce ({activePostRaidProposal.reinforceCostSteel} Steel)
               </button>
-            ))}
+              <button
+                type="button"
+                data-testid="post-raid-triage"
+                onClick={() => {
+                  sound.unlock();
+                  const msg = resolvePostRaidProposal(state, 'triage');
+                  showToast(msg, true);
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold flex-1 min-w-[130px] rf-nums"
+              >
+                Medical Care ({activePostRaidProposal.medicalCostMeds} Med)
+              </button>
+              <button
+                type="button"
+                data-testid="post-raid-ignore"
+                onClick={() => {
+                  sound.unlock();
+                  const msg = resolvePostRaidProposal(state, 'ignore');
+                  showToast(msg, true);
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+              >
+                Hold Stock
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* RECIPROCITY OFFER CHIP (Compact 1-line warm chip, suppressed while criticalTriage is active) */}
+        {pendingReciprocityOffer && !criticalTriage && !anyFullModalOpen && (
+          <div
+            data-testid="reciprocity-offer-chip"
+            className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-1.5 shadow-xl flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <Heart className="w-4 h-4 text-[#E8AD55] shrink-0" />
+              <span className="text-[#F1EDE2] font-semibold leading-snug">
+                {pendingReciprocityOffer.reason}
+              </span>
+              {(pendingReciprocityOffer.costWood ?? 0) > 0 && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#26363B] border border-[#E8AD55]/40 text-[#E8AD55] text-[11px] font-bold rf-nums">
+                  {pendingReciprocityOffer.costWood} Wood
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="reciprocity-accept"
+                onClick={() => {
+                  sound.unlock();
+                  const ok = respondToReciprocityOffer(state, pendingReciprocityOffer.id, 'accept');
+                  if (ok) {
+                    showToast(`${pendingReciprocityOffer.helperName} stepped in to help.`, true);
+                  } else {
+                    showToast('Not enough wood or space to start that right now.', false);
+                  }
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                data-testid="reciprocity-defer"
+                onClick={() => {
+                  sound.unlock();
+                  respondToReciprocityOffer(state, pendingReciprocityOffer.id, 'defer');
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+              >
+                Later
+              </button>
+            </div>
           </div>
         )}
 
@@ -2651,6 +3296,20 @@ export function App() {
                 <Settings className="w-4 h-4 text-[#AEC0C1]" />
                 <span>Settings & Perf</span>
               </button>
+              <button
+                type="button"
+                data-testid="more-story-card-btn"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  setMoreOpen(false);
+                  setStoryCardOpen(true);
+                }}
+                className="col-span-2 min-h-[48px] px-3 rounded-xl rim-btn-brass flex items-center justify-center gap-2 text-xs font-bold"
+              >
+                <ScrollText className="w-4 h-4 shrink-0" />
+                <span>Story Card</span>
+              </button>
             </div>
 
             {/* Synced Primary Objective Summary (matches Home, HUD & Guide) */}
@@ -2909,8 +3568,13 @@ export function App() {
         />
       )}
 
-      {/* OWED LIFE PERSONAL PLEA QUICK PROMPT (when offered and no other modal open) */}
-      {state.owedLifeArc?.stage === 'quest_offered' && !anyFullModalOpen && !state.pendingEvent && (
+      {/* OPTIONAL STORY CARD MODAL */}
+      {storyCardOpen && (
+        <StoryCardModal state={state} onClose={() => setStoryCardOpen(false)} />
+      )}
+
+      {/* OWED LIFE PERSONAL PLEA QUICK PROMPT (when offered and no other modal open; suppressed during critical triage) */}
+      {state.owedLifeArc?.stage === 'quest_offered' && !criticalTriage && !anyFullModalOpen && !state.pendingEvent && (
         <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-24px)] max-w-md rim-panel-warm rounded-2xl p-3.5 shadow-2xl border border-[#E8AD55]">
           <div className="text-xs font-bold text-[#E8AD55] rim-display uppercase tracking-wide">
             Owed Life · Personal Plea

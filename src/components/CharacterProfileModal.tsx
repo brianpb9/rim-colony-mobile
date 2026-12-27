@@ -19,6 +19,7 @@ import {
   HeartHandshake,
   HeartPulse,
   HelpCircle,
+  Link2,
   Lock,
   MapPin,
   Moon,
@@ -328,9 +329,318 @@ function formatMemoryKind(kind: PawnMemory['kind']): string {
       return 'Broken Promise';
     case 'kept_promise':
       return 'Promise Kept';
+    case 'reciprocity':
+      return 'Repaid Favor';
     default:
       return 'Memory';
   }
+}
+
+const SKILL_NAME_MAP: Record<string, string> = {
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+  shooting: 'Shooting',
+  melee: 'Melee',
+};
+
+interface ParsedSkillEntry {
+  prefix: string;
+  actor: string;
+  mentorTag?: string;
+  skill: string;
+  level?: number;
+  delta: number;
+  bareLevelOnly?: boolean;
+}
+
+interface SkillRun {
+  rawEntries: string[];
+  prefix: string;
+  actor: string;
+  mentorTag?: string;
+  skill: string;
+  levels: number[];
+  totalDelta: number;
+}
+
+function parseSkillEntry(raw: string): ParsedSkillEntry | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let prefix = '';
+  let body = trimmed;
+  const prefixMatch = body.match(/^(D\d+\s+\d{1,2}:\d{2}\s*[—–-]\s*)(.+)$/);
+  if (prefixMatch) {
+    prefix = prefixMatch[1];
+    body = prefixMatch[2].trim();
+  }
+
+  // Bare level continuation: "Lv 6", "Lv. 7", "Level 8"
+  const bareLv = body.match(/^(?:Lv\.?\s*|Level\s+)(\d+)[!.\s]*$/i);
+  if (bareLv) {
+    return {
+      prefix,
+      actor: '',
+      skill: '',
+      level: Number(bareLv[1]),
+      delta: 1,
+      bareLevelOnly: true,
+    };
+  }
+
+  // Mentoring format: "Kael mentored me in Construction (Lv.5)."
+  const mentorMatch = body.match(
+    /^([A-Za-z][A-Za-z0-9' -]{0,24}?)\s+mentored\s+(me|[A-Za-z][A-Za-z0-9' -]{0,24}?)\s+in\s+([A-Za-z]+)\s*\(?(?:Lv\.?\s*|Level\s+)(\d+)\)?[!.\s]*$/i
+  );
+  if (mentorMatch) {
+    const canonicalSkill = SKILL_NAME_MAP[mentorMatch[3].toLowerCase()];
+    if (canonicalSkill) {
+      const target = mentorMatch[2].trim();
+      return {
+        prefix,
+        actor: target.toLowerCase() === 'me' ? '' : target,
+        mentorTag: mentorMatch[1].trim(),
+        skill: canonicalSkill,
+        level: Number(mentorMatch[4]),
+        delta: 1,
+      };
+    }
+  }
+
+  // Level-up format: "Lina reached Construction Lv 5", "Construction Lv.5!"
+  const levelMatch = body.match(
+    /^(?:[★📖]\s*)?(?:([A-Za-z][A-Za-z0-9' -]{0,24}?)\s+(?:reached|leveled\s+up(?:\s+in)?|gained|improved)\s+)?([A-Za-z]+)\s+(?:Lv\.?\s*|Level\s+)(\d+)[!.\s]*$/i
+  );
+  if (levelMatch) {
+    const canonicalSkill = SKILL_NAME_MAP[levelMatch[2].toLowerCase()];
+    if (canonicalSkill) {
+      return {
+        prefix,
+        actor: (levelMatch[1] ?? '').trim(),
+        skill: canonicalSkill,
+        level: Number(levelMatch[3]),
+        delta: 1,
+      };
+    }
+  }
+
+  // Plus-delta format: "+1 Construction", "Lina: +1 Construction", "Lina gained +1 Construction"
+  const deltaMatch = body.match(
+    /^(?:([A-Za-z][A-Za-z0-9' -]{0,24}?)(?:\s*[:—–-]\s*|\s+gained\s+|\s+))?\+(\d+)\s+([A-Za-z]+)(?:\s+levels?)?[!.\s]*$/i
+  );
+  if (deltaMatch) {
+    const canonicalSkill = SKILL_NAME_MAP[deltaMatch[3].toLowerCase()];
+    if (canonicalSkill) {
+      return {
+        prefix,
+        actor: (deltaMatch[1] ?? '').trim(),
+        skill: canonicalSkill,
+        delta: Math.max(1, Number(deltaMatch[2])),
+      };
+    }
+  }
+
+  return null;
+}
+
+function formatSkillRun(run: SkillRun): string {
+  if (run.rawEntries.length <= 1) {
+    return run.rawEntries[0] ?? '';
+  }
+  const count = run.totalDelta;
+  const unit = count === 1 ? 'level' : 'levels';
+  let core = `${run.skill} +${count} ${unit}`;
+  if (run.levels.length >= 2) {
+    const low = Math.min(...run.levels);
+    const high = Math.max(...run.levels);
+    core += low !== high ? ` (Lv ${low} → Lv ${high})` : ` (Lv ${high})`;
+  } else if (run.levels.length === 1) {
+    core += ` (Lv ${run.levels[0]})`;
+  }
+
+  let body: string;
+  if (run.mentorTag) {
+    body = run.actor
+      ? `${run.actor} — Mentored by ${run.mentorTag}: ${core}`
+      : `Mentored by ${run.mentorTag}: ${core}`;
+  } else if (run.actor) {
+    body = `${run.actor}: ${core}`;
+  } else {
+    body = core;
+  }
+
+  return run.prefix ? `${run.prefix}${body}` : body;
+}
+
+/**
+ * Collapses consecutive skill-up log entries for the same colonist & skill
+ * into a single crisp summary line (e.g., "Lina: Construction +4 levels (Lv 5 → Lv 8)").
+ */
+export function coalesceSkillEntries(entries: string[]): string[] {
+  const result: string[] = [];
+  let run: SkillRun | null = null;
+
+  const flush = () => {
+    if (!run) return;
+    result.push(formatSkillRun(run));
+    run = null;
+  };
+
+  for (const raw of entries) {
+    const parsed = parseSkillEntry(raw);
+    if (!parsed) {
+      flush();
+      result.push(raw);
+      continue;
+    }
+
+    if (parsed.bareLevelOnly) {
+      if (run && parsed.level !== undefined) {
+        run.rawEntries.push(raw);
+        run.levels.push(parsed.level);
+        run.totalDelta += parsed.delta;
+      } else {
+        flush();
+        result.push(raw);
+      }
+      continue;
+    }
+
+    const canMerge =
+      run !== null &&
+      run.skill === parsed.skill &&
+      run.actor.toLowerCase() === parsed.actor.toLowerCase() &&
+      (run.mentorTag ?? '').toLowerCase() === (parsed.mentorTag ?? '').toLowerCase();
+
+    if (canMerge && run) {
+      run.rawEntries.push(raw);
+      if (parsed.level !== undefined) run.levels.push(parsed.level);
+      run.totalDelta += parsed.delta;
+    } else {
+      flush();
+      run = {
+        rawEntries: [raw],
+        prefix: parsed.prefix,
+        actor: parsed.actor,
+        mentorTag: parsed.mentorTag,
+        skill: parsed.skill,
+        levels: parsed.level !== undefined ? [parsed.level] : [],
+        totalDelta: parsed.delta,
+      };
+    }
+  }
+
+  flush();
+  return result;
+}
+
+const DEFINING_MEMORY_PRIORITY: PawnMemory['kind'][] = [
+  'saved_life',
+  'owed_life',
+  'reciprocity',
+  'river_light',
+  'raid_survived',
+  'grief',
+  'wedding',
+];
+
+const SECONDARY_DEFINING_PRIORITY: PawnMemory['kind'][] = [
+  'witnessed_death',
+  'kept_promise',
+  'broken_promise',
+  'betrayal',
+  'fought_together',
+  'masterwork',
+  'expedition',
+  'romance',
+];
+
+/**
+ * Picks 1 real Life-Defining Event from a pawn's actual memories.
+ * Strictly returns null if no real defining/milestone memories exist (never invented).
+ */
+export function pickLifeDefiningMemory(memories?: PawnMemory[]): PawnMemory | null {
+  if (!memories || memories.length === 0) return null;
+  let best: PawnMemory | null = null;
+  let bestRank = Number.POSITIVE_INFINITY;
+  let bestWeight = -1;
+
+  for (const mem of memories) {
+    const primaryIdx = DEFINING_MEMORY_PRIORITY.indexOf(mem.kind);
+    const secondaryIdx =
+      primaryIdx === -1 ? SECONDARY_DEFINING_PRIORITY.indexOf(mem.kind) : -1;
+    if (primaryIdx === -1 && secondaryIdx === -1) continue;
+
+    const rank =
+      primaryIdx !== -1 ? primaryIdx : DEFINING_MEMORY_PRIORITY.length + secondaryIdx;
+    const weight = Math.abs(mem.moodDelta) + Math.abs(mem.opinionDelta) * 0.5;
+    if (
+      rank < bestRank ||
+      (rank === bestRank &&
+        (weight > bestWeight || (weight === bestWeight && mem.day > (best?.day ?? -1))))
+    ) {
+      best = mem;
+      bestRank = rank;
+      bestWeight = weight;
+    }
+  }
+
+  return best;
+}
+
+interface TimelineMemoryItem {
+  memory: PawnMemory;
+  summary: string;
+  coalescedCount: number;
+  daySpan?: string;
+}
+
+function buildCoalescedTimelineMemories(memories: PawnMemory[]): TimelineMemoryItem[] {
+  const items: TimelineMemoryItem[] = [];
+  let i = 0;
+
+  while (i < memories.length) {
+    const current = memories[i];
+    if (current.kind === 'mentored' && parseSkillEntry(current.summary)) {
+      const group: PawnMemory[] = [current];
+      let j = i + 1;
+      while (j < memories.length && memories[j].kind === 'mentored') {
+        const candidateSummaries = [...group.map((m) => m.summary), memories[j].summary];
+        if (coalesceSkillEntries(candidateSummaries).length === 1) {
+          group.push(memories[j]);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      if (group.length > 1) {
+        const coalesced = coalesceSkillEntries(group.map((m) => m.summary))[0] ?? current.summary;
+        const minDay = Math.min(...group.map((m) => m.day));
+        const maxDay = Math.max(...group.map((m) => m.day));
+        items.push({
+          memory: current,
+          summary: coalesced,
+          coalescedCount: group.length,
+          daySpan: minDay !== maxDay ? `Days ${minDay}–${maxDay}` : undefined,
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    items.push({
+      memory: current,
+      summary: current.summary,
+      coalescedCount: 1,
+    });
+    i += 1;
+  }
+
+  return items;
 }
 
 function hashSeed(input: string): number {
@@ -508,6 +818,7 @@ function buildHumanMindSummary(
     const recentWarmMem = (pawn.memories ?? []).find(
       (m) =>
         (m.kind === 'saved_life' ||
+          m.kind === 'reciprocity' ||
           m.kind === 'wedding' ||
           m.kind === 'romance' ||
           m.kind === 'feast' ||
@@ -765,6 +1076,33 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     }
     return list;
   }, [pawn.bodyParts, pawn.scars]);
+
+  const definingMemory = useMemo(
+    () => pickLifeDefiningMemory(pawn.memories),
+    [pawn.memories]
+  );
+
+  const definingSharedPeers = useMemo(() => {
+    if (!definingMemory?.eventId) return [];
+    const targetEventId = definingMemory.eventId;
+    return state.pawns
+      .filter(
+        (other) =>
+          other.id !== pawn.id &&
+          (other.memories ?? []).some((m) => m.eventId === targetEventId)
+      )
+      .map((other) => other.name);
+  }, [definingMemory?.eventId, pawn.id, state.pawns]);
+
+  const definingOtherPawn = useMemo(() => {
+    if (!definingMemory?.otherId) return null;
+    return state.pawns.find((other) => other.id === definingMemory.otherId) ?? null;
+  }, [definingMemory?.otherId, state.pawns]);
+
+  const timelineMemories = useMemo(
+    () => buildCoalescedTimelineMemories(pawn.memories ?? []),
+    [pawn.memories]
+  );
 
   const tabs: Array<{
     id: ProfileTab;
@@ -1079,6 +1417,64 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* Defining Moment Highlight (strictly from real memories) */}
+              {definingMemory && (
+                <div className="rounded-2xl bg-gradient-to-br from-[#283438] via-[#1C282D] to-[#131C20] border border-[#E8AD55]/65 p-3.5 shadow-[0_4px_18px_rgba(232,173,85,0.1)]">
+                  <div className="flex items-center justify-between gap-2 flex-wrap mb-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8AD55]/20 border border-[#E8AD55]/55 text-[#E8AD55] text-[11px] font-bold uppercase tracking-wider">
+                        <Award className="w-3.5 h-3.5" />
+                        Defining Moment
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] text-[11px] font-semibold">
+                        {formatMemoryKind(definingMemory.kind)}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-bold text-[#E8AD55] rf-nums">
+                      Day {definingMemory.day}
+                    </span>
+                  </div>
+
+                  <p className="text-sm text-[#F1EDE2] font-medium leading-snug">
+                    {definingMemory.summary}
+                  </p>
+
+                  <div className="mt-2.5 flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[#AEC0C1]">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#11191C]/80 border border-white/10">
+                        <MapPin className="w-3 h-3 text-[#E8AD55]" />
+                        <span>{definingMemory.place || state.colonyName}</span>
+                      </span>
+                      {definingMemory.otherName && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#11191C]/80 border border-white/10 text-[#65B5CE] font-semibold">
+                          <Users className="w-3 h-3" />
+                          <span>With {definingMemory.otherName}</span>
+                        </span>
+                      )}
+                      {definingMemory.eventId && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#26363B] border border-[#E8AD55]/35 text-[#E8AD55] font-semibold rf-nums">
+                          <Link2 className="w-3 h-3" />
+                          <span>
+                            {definingSharedPeers.length > 0
+                              ? `Shared Event · ${definingSharedPeers.slice(0, 2).join(', ')}`
+                              : `Event ${definingMemory.eventId}`}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('story')}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 text-[#E8AD55]" />
+                      <span>Life Story</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Impairment Summary */}
               <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
@@ -2622,39 +3018,131 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           {/* ======================== TAB 7: LIFE STORY ======================== */}
           {activeTab === 'story' && (
             <>
+              {/* Brass-Trimmed Defining Moment Callout Card (strictly from real memories) */}
+              {definingMemory && (
+                <div className="rounded-2xl bg-gradient-to-br from-[#2B373B] via-[#1C282D] to-[#121B1F] border-2 border-[#E8AD55]/75 p-4 shadow-[0_8px_28px_rgba(232,173,85,0.14)] relative overflow-hidden">
+                  <div
+                    className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#cf8d36] via-[#f0be6a] to-[#cf8d36]"
+                    aria-hidden="true"
+                  />
+                  <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#E8AD55]/22 border border-[#E8AD55]/65 text-[#E8AD55] text-xs font-bold uppercase tracking-wider">
+                        <Award className="w-3.5 h-3.5" />
+                        Defining Moment
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] text-[11px] font-semibold">
+                        {formatMemoryKind(definingMemory.kind)}
+                      </span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-md bg-[#E8AD55]/18 border border-[#E8AD55]/45 text-[#E8AD55] text-xs font-bold rf-nums">
+                      Day {definingMemory.day}
+                    </span>
+                  </div>
+
+                  <p className="text-sm sm:text-base font-semibold text-[#F1EDE2] leading-relaxed">
+                    {definingMemory.summary}
+                  </p>
+
+                  <div className="mt-3 flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap text-xs">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#11191C]/85 border border-white/10 text-[#F1EDE2]">
+                        <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
+                        <span>{definingMemory.place || state.colonyName}</span>
+                      </span>
+
+                      {definingMemory.otherName && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#11191C]/85 border border-[#65B5CE]/35 text-[#65B5CE] font-semibold">
+                          <Users className="w-3.5 h-3.5" />
+                          <span>With {definingMemory.otherName}</span>
+                        </span>
+                      )}
+
+                      {definingMemory.eventId && (
+                        <span
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#26363B] border border-[#E8AD55]/45 text-[#E8AD55] font-semibold rf-nums"
+                          title={`Linked Colony Event ID: ${definingMemory.eventId}`}
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          <span>
+                            Event #{definingMemory.eventId}
+                            {definingSharedPeers.length > 0
+                              ? ` · Shared with ${definingSharedPeers.slice(0, 2).join(', ')}`
+                              : ''}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    {definingOtherPawn && definingOtherPawn.id !== pawn.id && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectPawn(definingOtherPawn.id)}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center gap-1.5 shrink-0 transition"
+                      >
+                        <span>Inspect {definingOtherPawn.name}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Chronological Visual Timeline */}
               <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
-                <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] mb-3">
-                  Personal Timeline
-                </h3>
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
+                    Personal Timeline
+                  </h3>
+                  <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                    {timelineMemories.length} recorded{' '}
+                    {timelineMemories.length === 1 ? 'entry' : 'entries'}
+                  </span>
+                </div>
 
                 <div className="relative pl-5 space-y-3 before:content-[''] before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-0.5 before:bg-[#26363B]">
-                  {(pawn.memories ?? []).map((mem) => {
+                  {timelineMemories.map((item) => {
+                    const mem = item.memory;
                     const positive = mem.moodDelta >= 0;
+                    const isDefining = definingMemory?.id === mem.id;
                     return (
                       <div key={mem.id} className="relative">
                         <span
                           className="absolute -left-5 top-1.5 w-3.5 h-3.5 rounded-full border-2 border-[#1C282D]"
                           style={{
-                            backgroundColor:
-                              mem.moodDelta > 0
+                            backgroundColor: isDefining
+                              ? '#E8AD55'
+                              : mem.moodDelta > 0
                                 ? '#71BD88'
                                 : mem.moodDelta < 0
                                   ? '#E56358'
                                   : '#65B5CE',
                           }}
                         />
-                        <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5">
+                        <div
+                          className={`rounded-xl bg-[#11191C]/80 border p-2.5 ${
+                            isDefining ? 'border-[#E8AD55]/55' : 'border-white/10'
+                          }`}
+                        >
                           <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="px-1.5 py-0.5 rounded bg-[#26363B] text-[#E8AD55] text-[11px] font-bold rf-nums">
-                                Day {mem.day}
+                                {item.daySpan ?? `Day ${mem.day}`}
                               </span>
                               <span className="text-[11px] font-semibold text-[#AEC0C1]">
                                 {formatMemoryKind(mem.kind)}
                               </span>
+                              {isDefining && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/45 text-[#E8AD55] text-[10px] font-bold uppercase tracking-wide">
+                                  Defining
+                                </span>
+                              )}
+                              {item.coalescedCount > 1 && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/15 border border-[#65B5CE]/35 text-[#65B5CE] text-[10px] font-bold rf-nums">
+                                  {item.coalescedCount}x Coalesced
+                                </span>
+                              )}
                             </div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               {mem.moodDelta !== 0 && (
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[11px] font-bold rf-nums ${
@@ -2676,7 +3164,23 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                               )}
                             </div>
                           </div>
-                          <p className="text-xs text-[#F1EDE2] leading-snug">{mem.summary}</p>
+                          <p className="text-xs text-[#F1EDE2] leading-snug">{item.summary}</p>
+                          {(mem.place || mem.eventId) && (
+                            <div className="mt-1.5 flex items-center gap-2 flex-wrap text-[10px] text-[#AEC0C1]">
+                              {mem.place && (
+                                <span className="inline-flex items-center gap-1">
+                                  <MapPin className="w-3 h-3 text-[#E8AD55]" />
+                                  {mem.place}
+                                </span>
+                              )}
+                              {mem.eventId && (
+                                <span className="inline-flex items-center gap-1 text-[#E8AD55]/90 rf-nums">
+                                  <Link2 className="w-3 h-3" />
+                                  #{mem.eventId}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );

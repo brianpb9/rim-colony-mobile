@@ -23,15 +23,21 @@ import { chooseUtilityJob, explainWhyNotWorking } from '../src/game/ai/utility';
 import {
   addAlert,
   canFactionDamage,
+  commandRescuePawn,
   craftWeapon,
   equipColonistWeapon,
   executeTrade,
   getColonyPower,
+  getCriticalTriageStatus,
   getCurrentMilestone,
   getPawnImpairment,
   getShelterStatus,
+  maybeTriggerClassicHumanMoment,
+  relocateStructureWithHistory,
+  repairStructureAt,
   resolveArrivalEvent,
   resolveOwedLifeOffer,
+  resolvePostRaidProposal,
   resolveRaidNegotiation,
   selectResearchTech,
   setPawnPriority,
@@ -53,7 +59,10 @@ import {
   findReachableEdgeSpawn,
 } from '../src/game/pathfinding';
 import {
+  evaluateReciprocityForPawn,
+  getRelation,
   recordRescueBond,
+  respondToReciprocityOffer,
   tickPromisesAndConsequences,
 } from '../src/game/social/social';
 import {
@@ -76,6 +85,7 @@ import {
   customizeFirstLightCamp,
   getScoutChoreImpact,
   placePortableLamp,
+  settleRiverLight,
   triggerLampBlink,
 } from '../src/game/story/firstLight';
 import { GameState, Pawn, ResourceType, TechId } from '../src/game/types';
@@ -84,6 +94,7 @@ import {
   getOfferEffectivePrice,
   launchExpedition,
   resolveExpeditionChoice,
+  runVault30SeedComparison,
   stepExpeditions,
   stepLivingWorldDay,
   tickEchoColonies,
@@ -2876,6 +2887,787 @@ function suiteStarterDorm(): string {
   return `130 wood cannot buy the ${wood}-wood dorm. Three beds and full refund verified.`;
 }
 
+function suite25ClassicMomentAndReciprocity(): string {
+  return withSeededRandom(2501, () => {
+    resetStorage();
+
+    // 1. Classic Early Moment triggers once on Classic (>= 2 colonists, firstLight == null)
+    const classic = createCleanState('ClassicMomentQC', 'temperate', 'classic', 'crashlanded');
+    assertEqual(classic.firstLight ?? null, null, 'Classic run must not enable First Light');
+    const classicCols = classic.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assert(classicCols.length >= 2, 'Classic crashlanded must start with >= 2 colonists');
+
+    classic.gameTime = 10;
+    maybeTriggerClassicHumanMoment(classic);
+    assert(!classic.classicMomentTriggered, 'Classic early moment must not fire before gameTime 22');
+
+    classic.gameTime = 30;
+    maybeTriggerClassicHumanMoment(classic);
+    assertEqual(classic.classicMomentTriggered, true, 'Classic early moment must trigger at gameTime 30');
+    const hadBubble = classic.pawns.some(
+      (p) => Boolean(p.speechBubble) && (p.speechBubble!.until ?? 0) > classic.gameTime
+    );
+    assert(hadBubble, 'Classic early moment must produce a visible in-world speech bubble');
+
+    // Clear bubbles and re-invoke: must stay strictly one-shot
+    for (const p of classic.pawns) {
+      p.speechBubble = null;
+    }
+    classic.gameTime = 45;
+    maybeTriggerClassicHumanMoment(classic);
+    const reTriggeredBubble = classic.pawns.some((p) => Boolean(p.speechBubble));
+    assertEqual(reTriggeredBubble, false, 'Classic early moment must only trigger once');
+
+    // Solo (naked_brutality) must stay silent
+    const solo = createCleanState('SoloMomentQC', 'temperate', 'classic', 'naked_brutality');
+    const soloLiving = solo.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assertEqual(soloLiving.length, 1, 'Naked brutality must start with exactly 1 colonist');
+    solo.gameTime = 35;
+    maybeTriggerClassicHumanMoment(solo);
+    assert(!solo.classicMomentTriggered, 'Classic early moment must stay silent on solo scenario');
+    assert(!soloLiving[0].speechBubble, 'Solo colonist must not emit classic moment bubble');
+
+    // 2. Reciprocity 3-Way Proof from Identical Saved Snapshot
+    const base = createCleanState('ReciprocityQC', 'temperate', 'classic', 'crashlanded');
+    base.nextEventAt = 99999;
+    base.speed = 1;
+    base.resources.wood = 45;
+    const baseCols = base.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const rescuer = baseCols[0];
+    const saved = baseCols[1];
+
+    clearTileArea(base, 12, 12, 24, 24);
+    rescuer.x = 17.5;
+    rescuer.y = 17.5;
+    saved.x = 18.5;
+    saved.y = 17.5;
+    saved.hp = saved.maxHp;
+    saved.bleeding = 0;
+    saved.downed = false;
+    saved.drafted = false;
+    saved.awayOnExpeditionId = null;
+    saved.roles.builder = true;
+    saved.job = { type: 'idle', label: 'Idle' };
+    markGridDirty(base);
+    invalidateColonyIndex();
+
+    assertEqual(recordRescueBond(base, rescuer, saved), true, 'recordRescueBond must succeed');
+    const savedLifeMem = saved.memories?.find(
+      (m) => m.kind === 'saved_life' && m.otherId === rescuer.id
+    );
+    const rescuerLifeMem = rescuer.memories?.find(
+      (m) => m.kind === 'saved_life' && m.otherId === saved.id
+    );
+    assert(Boolean(savedLifeMem?.eventId), 'Saved colonist must have saved_life memory with eventId');
+    assertEqual(
+      rescuerLifeMem?.eventId,
+      savedLifeMem!.eventId,
+      'Rescuer and saved colonist must share exact rescue eventId'
+    );
+    const sharedEventId = savedLifeMem!.eventId!;
+
+    const saveBase = saveGame(base);
+    assertEqual(saveBase.ok, true, 'Base reciprocity snapshot must save cleanly');
+    const baseColonyId = base.colonyId!;
+
+    // Load all THREE branches from the exact same saved snapshot
+    const branchA = loadSaveSlot(baseColonyId)!;
+    const branchB = loadSaveSlot(baseColonyId)!;
+    const branchC = loadSaveSlot(baseColonyId)!;
+    assert(Boolean(branchA && branchB && branchC), 'All 3 branches must load from identical save');
+
+    // --- Branch A: accept build_bed with Wood >= 15 ---
+    invalidateColonyIndex();
+    const helperA = branchA.pawns.find((p) => p.id === saved.id)!;
+    const benefA = branchA.pawns.find((p) => p.id === rescuer.id)!;
+    const woodBeforeA = branchA.resources.wood;
+    assert(woodBeforeA >= 15, 'Branch A must start with Wood >= 15');
+
+    const offerA = evaluateReciprocityForPawn(branchA, helperA.id, benefA.id, sharedEventId);
+    assert(offerA !== null, 'Branch A must produce a reciprocity offer');
+    assertEqual(offerA.kind, 'build_bed', 'Branch A offer must be build_bed when beds < pop & wood >= 15');
+    assertEqual(offerA.eventId, sharedEventId, 'Branch A offer must carry exact shared eventId');
+    assertEqual(offerA.status, 'pending', 'New reciprocity offer must start pending');
+
+    const acceptedA = respondToReciprocityOffer(branchA, offerA.id, 'accept');
+    assertEqual(acceptedA, true, 'respondToReciprocityOffer(accept) must succeed');
+    assertEqual(branchA.resources.wood, woodBeforeA - 15, 'Accepting build_bed must deduct 15 Wood');
+    assertEqual(offerA.status, 'accepted', 'Accepted offer status must be accepted');
+    assert(
+      typeof offerA.targetX === 'number' && typeof offerA.targetY === 'number',
+      'Accepted build_bed must record blueprint tile coordinates'
+    );
+    const bedTx = offerA.targetX!;
+    const bedTy = offerA.targetY!;
+    assertEqual(
+      branchA.tiles[bedTy][bedTx].blueprint?.structure,
+      'bed',
+      'Accepting build_bed must place a real bed blueprint'
+    );
+    assert(
+      helperA.memories?.some((m) => m.kind === 'reciprocity' && m.eventId === sharedEventId),
+      'Helper must log reciprocity memory with exact shared eventId'
+    );
+    assert(
+      benefA.memories?.some((m) => m.kind === 'reciprocity' && m.eventId === sharedEventId),
+      'Beneficiary must log reciprocity memory with exact shared eventId'
+    );
+    assert(
+      branchA.eventHistory?.some((e) => e.id === sharedEventId),
+      'Chronicle (eventHistory) must log reciprocity event with exact shared eventId'
+    );
+
+    // Complete the bed blueprint via simulation step
+    helperA.x = bedTx + 0.5;
+    helperA.y = bedTy + 0.5;
+    helperA.path = [];
+    helperA.drafted = false;
+    helperA.job = {
+      type: 'build',
+      targetX: bedTx,
+      targetY: bedTy,
+      progress: 0,
+      progressMax: branchA.tiles[bedTy][bedTx].blueprint!.workRequired,
+      label: `Building bed for ${benefA.name}`,
+    };
+    branchA.nextEventAt = 99999;
+    branchA.speed = 1;
+    for (let i = 0; i < 60 && !branchA.tiles[bedTy][bedTx].structure; i++) {
+      stepSimulation(branchA, 0.25);
+    }
+
+    const builtBed = branchA.tiles[bedTy][bedTx].structure;
+    assert(builtBed?.type === 'bed', 'Reciprocity bed blueprint must finish into a built bed');
+    assertEqual(
+      builtBed!.history?.reciprocalForName,
+      benefA.name,
+      'Completed reciprocity bed must stamp structure.history.reciprocalForName'
+    );
+    assertEqual(
+      builtBed!.history?.eventId,
+      sharedEventId,
+      'Completed reciprocity bed must stamp exact shared eventId'
+    );
+    assertEqual(offerA.status, 'completed', 'Reciprocity offer status must become completed');
+
+    // Save/reload Branch A and confirm history persists
+    branchA.colonyId = uid('col_recip_a');
+    assertEqual(saveGame(branchA).ok, true, 'Branch A save must succeed');
+    const reloadedA = loadSaveSlot(branchA.colonyId)!;
+    assert(reloadedA !== null, 'Branch A must reload cleanly');
+    const reloadedBed = reloadedA.tiles[bedTy][bedTx].structure;
+    assertEqual(
+      reloadedBed?.history?.reciprocalForName,
+      benefA.name,
+      'Reloaded bed must preserve structure.history.reciprocalForName'
+    );
+    assertEqual(
+      reloadedBed?.history?.eventId,
+      sharedEventId,
+      'Reloaded bed must preserve structure.history.eventId'
+    );
+
+    // --- Branch B: defer ---
+    invalidateColonyIndex();
+    const helperB = branchB.pawns.find((p) => p.id === saved.id)!;
+    const benefB = branchB.pawns.find((p) => p.id === rescuer.id)!;
+    const woodBeforeB = branchB.resources.wood;
+    const relBeforeB = getRelation(branchB, helperB.id, benefB.id).opinion;
+
+    const offerB = evaluateReciprocityForPawn(branchB, helperB.id, benefB.id, sharedEventId);
+    assert(offerB !== null && offerB.kind === 'build_bed', 'Branch B must evaluate identical build_bed offer');
+    const deferredB = respondToReciprocityOffer(branchB, offerB.id, 'defer');
+    assertEqual(deferredB, true, 'respondToReciprocityOffer(defer) must succeed');
+    assertEqual(branchB.resources.wood, woodBeforeB, 'Deferring reciprocity must spend 0 Wood');
+    assertEqual(offerB.status, 'deferred', 'Deferring reciprocity must set status === deferred');
+    assert(
+      getRelation(branchB, helperB.id, benefB.id).opinion >= relBeforeB && helperB.owedLifeTo === benefB.id,
+      'Deferring reciprocity must preserve the colonist bond'
+    );
+
+    branchB.colonyId = uid('col_recip_b');
+    assertEqual(saveGame(branchB).ok, true, 'Branch B save must succeed');
+    const reloadedB = loadSaveSlot(branchB.colonyId)!;
+    assertEqual(
+      reloadedB.reciprocityOffers?.find((o) => o.id === offerB.id)?.status,
+      'deferred',
+      'Deferred reciprocity status must survive save/reload'
+    );
+    assertEqual(reloadedB.resources.wood, woodBeforeB, 'Deferred wood count must survive save/reload');
+
+    // --- Branch C: helper away on expedition ---
+    invalidateColonyIndex();
+    const helperC = branchC.pawns.find((p) => p.id === saved.id)!;
+    const benefC = branchC.pawns.find((p) => p.id === rescuer.id)!;
+    const targetNode = branchC.worldNodes?.find((n) => n.discovered && !n.resolved);
+    if (targetNode) {
+      const launched = launchExpedition(branchC, targetNode.id, [helperC.id], () => {});
+      assertEqual(launched, true, 'Branch C helper expedition launch must succeed');
+    } else {
+      helperC.awayOnExpeditionId = 'exp_away_proof';
+    }
+    assert(Boolean(helperC.awayOnExpeditionId), 'Branch C helper must be away on expedition');
+    const offerC = evaluateReciprocityForPawn(branchC, helperC.id, benefC.id, sharedEventId);
+    assertEqual(offerC, null, 'evaluateReciprocityForPawn must return null while helper is away on expedition');
+
+    // --- Beneficiary dead -> finish_project / watch_loved_one ---
+    const deadBase1 = loadSaveSlot(baseColonyId)!;
+    const helperD1 = deadBase1.pawns.find((p) => p.id === saved.id)!;
+    const benefD1 = deadBase1.pawns.find((p) => p.id === rescuer.id)!;
+    benefD1.dead = true;
+    benefD1.bondedPetId = undefined;
+    if (deadBase1.relationships?.[benefD1.id]) {
+      for (const edge of Object.values(deadBase1.relationships[benefD1.id])) {
+        if (edge.status === 'lover' || edge.status === 'spouse') edge.status = 'friend';
+      }
+    }
+    const offerFinish = evaluateReciprocityForPawn(deadBase1, helperD1.id, benefD1.id, sharedEventId);
+    assert(offerFinish !== null, 'Dead beneficiary with no living loved one must still generate offer');
+    assertEqual(offerFinish.kind, 'finish_project', 'Dead beneficiary without loved one must offer finish_project');
+    assertEqual(offerFinish.costWood, 0, 'finish_project must cost 0 wood');
+    assertEqual(respondToReciprocityOffer(deadBase1, offerFinish.id, 'accept'), true, 'Accepting finish_project must succeed');
+
+    const deadBase2 = loadSaveSlot(baseColonyId)!;
+    const helperD2 = deadBase2.pawns.find((p) => p.id === saved.id)!;
+    const benefD2 = deadBase2.pawns.find((p) => p.id === rescuer.id)!;
+    const thirdCol = deadBase2.pawns.find(
+      (p) => p.faction === 'colony' && !p.dead && p.id !== helperD2.id && p.id !== benefD2.id
+    )!;
+    benefD2.dead = true;
+    if (!deadBase2.relationships) deadBase2.relationships = {};
+    if (!deadBase2.relationships[benefD2.id]) deadBase2.relationships[benefD2.id] = {};
+    deadBase2.relationships[benefD2.id][thirdCol.id] = {
+      opinion: 85,
+      status: 'spouse',
+      lastInteractAt: 0,
+      sharedEvents: 2,
+    };
+    const offerWatch = evaluateReciprocityForPawn(deadBase2, helperD2.id, benefD2.id, sharedEventId);
+    assert(offerWatch !== null, 'Dead beneficiary with living spouse must generate watch_loved_one offer');
+    assertEqual(offerWatch.kind, 'watch_loved_one', 'Dead beneficiary with living loved one must offer watch_loved_one');
+    assertEqual(offerWatch.costWood, 0, 'watch_loved_one must cost 0 wood');
+
+    return (
+      `classicMoment=once(solo=silent) | 3-way save(${sharedEventId}): ` +
+      `A=build_bed(-15W,history+reload), B=defer(0W,bond+reload), C=away(null) | ` +
+      `deadBeneficiary=${offerFinish.kind}/${offerWatch.kind}`
+    );
+  });
+}
+
+function suite26ObjectHistoryAndEchoMigration(): string {
+  return withSeededRandom(2601, () => {
+    resetStorage();
+
+    // 1. Persistent Object History: Build -> First Sleep -> Damage/Repair -> Relocate -> Save/Reload
+    const state = createCleanState('ObjectHistoryQC', 'temperate', 'classic', 'crashlanded');
+    state.nextEventAt = 99999;
+    state.speed = 1;
+    state.day = 3;
+    state.resources.wood = 60;
+
+    const cols = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const builder = cols[0];
+    const sleeper = cols[1];
+
+    const x1 = 15;
+    const y1 = 15;
+    const x2 = 18;
+    const y2 = 15;
+    clearTileArea(state, 13, 13, 21, 18);
+    markGridDirty(state);
+
+    // Build bed via blueprint completion
+    const placed = applyToolBatch(state, [{ x: x1, y: y1 }], { category: 'build', structure: 'bed' });
+    assertEqual(placed.placed, 1, 'Bed blueprint placement must succeed');
+    assertEqual(state.tiles[y1][x1].blueprint?.structure, 'bed', 'Blueprint at (x1, y1) must be bed');
+
+    builder.x = x1 + 0.5;
+    builder.y = y1 + 0.5;
+    builder.path = [];
+    builder.drafted = false;
+    builder.job = {
+      type: 'build',
+      targetX: x1,
+      targetY: y1,
+      progress: 0,
+      progressMax: state.tiles[y1][x1].blueprint!.workRequired,
+      label: 'Building Bed',
+    };
+    for (let i = 0; i < 60 && !state.tiles[y1][x1].structure; i++) {
+      stepSimulation(state, 0.25);
+    }
+
+    const bed1 = state.tiles[y1][x1].structure;
+    assert(bed1?.type === 'bed', 'Bed blueprint must complete into bed structure');
+    assertEqual(bed1!.history?.builtByName, builder.name, 'Bed history must record builtByName');
+    assertEqual(bed1!.history?.builtDay, 3, 'Bed history must record builtDay');
+
+    // Record first sleep
+    sleeper.x = x1 + 0.5;
+    sleeper.y = y1 + 0.5;
+    sleeper.path = [];
+    sleeper.drafted = false;
+    sleeper.rest = 18;
+    sleeper.job = {
+      type: 'sleep',
+      targetX: x1,
+      targetY: y1,
+      label: 'Sleeping in Bed',
+    };
+    stepSimulation(state, 0.2);
+    assertEqual(
+      bed1!.history?.firstUserName,
+      sleeper.name,
+      'First sleep must stamp structure.history.firstUserName'
+    );
+
+    // Damage bed and repair via repairStructureAt
+    bed1!.hp = Math.max(1, Math.floor(bed1!.maxHp * 0.45));
+    const repaired = repairStructureAt(state, x1, y1);
+    assertEqual(repaired, true, 'repairStructureAt must repair damaged bed');
+    assertEqual(bed1!.hp, bed1!.maxHp, 'Repaired bed must restore full maxHp');
+    assert(
+      bed1!.history?.notes?.some((n) => n.includes('Repaired on Day')),
+      'repairStructureAt must append "Repaired on Day" note to structure.history.notes'
+    );
+
+    const expectedHistoryId = bed1!.history!.id;
+    const expectedNotes = [...(bed1!.history!.notes ?? [])];
+
+    // Relocate bed via relocateStructureWithHistory(state, x1, y1, x2, y2)
+    const relocated = relocateStructureWithHistory(state, x1, y1, x2, y2);
+    assertEqual(relocated, true, 'relocateStructureWithHistory must succeed to open tile');
+    assertEqual(state.tiles[y1][x1].structure, null, 'Old tile (x1, y1) must be empty after relocation');
+    const movedBed = state.tiles[y2][x2].structure;
+    assert(movedBed?.type === 'bed', 'New tile (x2, y2) must hold the relocated bed');
+    assertEqual(movedBed!.history?.id, expectedHistoryId, 'Relocated bed must preserve history id');
+    assertEqual(movedBed!.history?.builtByName, builder.name, 'Relocated bed must preserve builtByName');
+    assertEqual(movedBed!.history?.builtDay, 3, 'Relocated bed must preserve builtDay');
+    assertEqual(movedBed!.history?.firstUserName, sleeper.name, 'Relocated bed must preserve firstUserName');
+    assertEqual(
+      JSON.stringify(movedBed!.history?.notes ?? []),
+      JSON.stringify(expectedNotes),
+      'Relocated bed must preserve exact repair notes'
+    );
+
+    // Save/reload and verify moved bed history survives intact
+    assertEqual(saveGame(state).ok, true, 'Relocated bed state must save cleanly');
+    const reloadedHist = loadSaveSlot(state.colonyId!)!;
+    assertEqual(reloadedHist.tiles[y1][x1].structure, null, 'Reloaded old tile must remain empty');
+    const reloadedMovedBed = reloadedHist.tiles[y2][x2].structure;
+    assertEqual(reloadedMovedBed?.type, 'bed', 'Reloaded new tile must contain relocated bed');
+    assertEqual(reloadedMovedBed?.history?.id, expectedHistoryId, 'Reloaded bed must keep exact history id');
+    assertEqual(reloadedMovedBed?.history?.builtByName, builder.name, 'Reloaded bed must keep builtByName');
+    assertEqual(reloadedMovedBed?.history?.firstUserName, sleeper.name, 'Reloaded bed must keep firstUserName');
+    assert(
+      reloadedMovedBed?.history?.notes?.some((n) => n.includes('Repaired on Day')),
+      'Reloaded bed must keep "Repaired on Day" note'
+    );
+
+    // 2. Named Pennant Echo Migration WITH remaining colonists (1 leaves, 2 stay) + Sora Upriver Report
+    const originLiving = createInitialGameState(
+      'Moss Haven',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    customizeFirstLightCamp(originLiving, 'Moss Bend', '#65B5CE');
+    assertEqual(originLiving.firstLight?.campLabel, 'Moss Bend', 'Origin campLabel must be Moss Bend');
+    assertEqual(originLiving.firstLight?.campBannerColor, '#65B5CE', 'Origin campBannerColor must be #65B5CE');
+
+    const livingOriginCrew = originLiving.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assert(livingOriginCrew.length >= 3, 'First Light origin must have >= 3 colonists');
+    // Keep exact 3 colonists so 1 leaves, 2 stay
+    const threeCrew = livingOriginCrew.slice(0, 3);
+    originLiving.pawns = threeCrew;
+    const migrant = threeCrew[0];
+    const stayers = [threeCrew[1], threeCrew[2]];
+    originLiving.resources.wood = 64;
+    originLiving.resources.steel = 35;
+    originLiving.resources.meal = 22;
+
+    const migratedLiving = startEchoWorldMigration(originLiving, 'North Crossing', [migrant.id], 'tundra');
+    const echoLiving = migratedLiving.echoColonies?.[0];
+    assert(Boolean(echoLiving), 'Echo migration must create an EchoColonyRecord');
+    assertEqual(echoLiving!.campLabel, 'Moss Bend', 'Echo must preserve campLabel="Moss Bend"');
+    assertEqual(echoLiving!.campBannerColor, '#65B5CE', 'Echo must preserve campBannerColor="#65B5CE"');
+    assertEqual(echoLiving!.population, 2, 'Echo population must be exact 2 remaining colonists');
+    assert(echoLiving!.status !== 'abandoned', 'Echo with 2 remaining colonists must not be abandoned');
+
+    const newCityColonists = migratedLiving.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const newCityNames = new Set(newCityColonists.map((p) => p.name));
+    const echoRosterNames = (echoLiving!.remainingRoster ?? []).map((r) => r.name);
+    assertEqual(echoRosterNames.length, 2, 'remainingRoster must contain the 2 staying colonists');
+    assert(!echoRosterNames.includes(migrant.name), 'remainingRoster must strictly exclude migrant');
+    assert(
+      stayers.every((s) => echoRosterNames.includes(s.name) && !newCityNames.has(s.name)),
+      'Zero duplicate colonist between migrated colony and Echo remainingRoster'
+    );
+    assert(
+      Boolean(echoLiving!.leaderName) && echoRosterNames.includes(echoLiving!.leaderName!),
+      'Echo leaderName must be a real staying resident'
+    );
+
+    // Verify Sora's upriver follow-up (riverWatch.phase = 'trail') even when ALL 7 world nodes are discovered
+    const flLiving = createInitialGameState(
+      'Downstream Camp',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      migratedLiving.echoColonies,
+      true
+    );
+    assert((flLiving.worldNodes?.length ?? 0) >= 7, 'World map must have >= 7 world nodes');
+    for (const node of flLiving.worldNodes ?? []) {
+      node.discovered = true;
+    }
+    assert(
+      flLiving.worldNodes!.every((n) => n.discovered),
+      'All world nodes must already be discovered prior to Sora trail report'
+    );
+    const witnessLiving = flLiving.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    flLiving.firstLight!.stage = 'aftermath_open';
+    flLiving.firstLight!.choiceDay = 1;
+    flLiving.firstLight!.missingFriendName = 'Sora';
+    flLiving.firstLight!.riverLeadPos = { x: 14, y: 14 };
+    flLiving.firstLight!.riverLeadAction = 'marked';
+    flLiving.firstLight!.riverWatch = {
+      method: 'marked',
+      replyAt: 10,
+      phase: 'answered',
+      witnessId: witnessLiving.id,
+    };
+    assertEqual(settleRiverLight(flLiving, 'trail'), true, 'settleRiverLight(trail) must succeed even with all nodes discovered');
+    assertEqual(flLiving.firstLight!.riverWatch!.phase, 'trail', 'riverWatch phase must transition to trail');
+
+    flLiving.day = 4;
+    flLiving.gameTime = 200;
+    flLiving.nextEventAt = 99999;
+    flLiving.speed = 1;
+    stepSimulation(flLiving, 0.2);
+
+    const reportLiving = flLiving.firstLight!.upriverReport;
+    assert(Boolean(reportLiving), 'Sora upriver follow-up must generate fl.upriverReport');
+    assertEqual(reportLiving!.echoName, echoLiving!.name, 'upriverReport must name real Echo colony');
+    assertEqual(reportLiving!.foundPennant, 'Moss Bend', 'upriverReport must carry Moss Bend pennant');
+    assertEqual(reportLiving!.foundBannerColor, '#65B5CE', 'upriverReport must carry #65B5CE banner color');
+    assert(
+      reportLiving!.summary.includes(echoLiving!.leaderName!) &&
+        reportLiving!.summary.includes('Moss Bend') &&
+        reportLiving!.summary.includes(`${echoLiving!.population} settlers`),
+      `upriverReport must name real Echo leader & residents (got: ${reportLiving!.summary})`
+    );
+
+    // 3. Named Pennant Echo Migration WITHOUT remaining colonists (solo leaves -> abandoned)
+    const originSolo = createInitialGameState(
+      'Quiet Shoal',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    customizeFirstLightCamp(originSolo, 'Moss Bend', '#65B5CE');
+    const loneColonist = originSolo.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    originSolo.pawns = [loneColonist];
+    originSolo.resources.wood = 42;
+    originSolo.resources.steel = 19;
+    originSolo.resources.meal = 7;
+
+    const migratedAbandoned = startEchoWorldMigration(originSolo, 'Far Ridge', [loneColonist.id], 'desert');
+    const echoAbandoned = migratedAbandoned.echoColonies?.[0];
+    assert(Boolean(echoAbandoned), 'Solo Echo migration must create abandoned EchoColonyRecord');
+    assertEqual(echoAbandoned!.status, 'abandoned', 'Solo departure must mark Echo status as abandoned');
+    assertEqual(echoAbandoned!.population, 0, 'Abandoned Echo must have population 0');
+    assertEqual(echoAbandoned!.campLabel, 'Moss Bend', 'Abandoned Echo must retain Moss Bend pennant');
+    assertEqual(echoAbandoned!.campBannerColor, '#65B5CE', 'Abandoned Echo must retain #65B5CE banner color');
+    assertEqual(echoAbandoned!.stockpile.wood, 42, 'Abandoned Echo must record exact leftover wood');
+    assertEqual(echoAbandoned!.stockpile.steel, 19, 'Abandoned Echo must record exact leftover steel');
+    assertEqual(echoAbandoned!.stockpile.meal, 7, 'Abandoned Echo must record exact leftover meals');
+
+    const flAbandoned = createInitialGameState(
+      'Lower Bend',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      migratedAbandoned.echoColonies,
+      true
+    );
+    for (const node of flAbandoned.worldNodes ?? []) {
+      node.discovered = true;
+    }
+    const witnessAband = flAbandoned.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    flAbandoned.firstLight!.stage = 'aftermath_open';
+    flAbandoned.firstLight!.choiceDay = 1;
+    flAbandoned.firstLight!.missingFriendName = 'Sora';
+    flAbandoned.firstLight!.riverLeadPos = { x: 14, y: 14 };
+    flAbandoned.firstLight!.riverLeadAction = 'found';
+    flAbandoned.firstLight!.riverWatch = {
+      method: 'marked',
+      replyAt: 10,
+      phase: 'trail',
+      witnessId: witnessAband.id,
+    };
+    flAbandoned.day = 4;
+    flAbandoned.gameTime = 200;
+    flAbandoned.nextEventAt = 99999;
+    flAbandoned.speed = 1;
+    stepSimulation(flAbandoned, 0.2);
+
+    const reportAbandoned = flAbandoned.firstLight!.upriverReport;
+    assert(Boolean(reportAbandoned), 'Abandoned Echo upriver follow-up must generate fl.upriverReport');
+    assertEqual(reportAbandoned!.foundPennant, 'Moss Bend', 'Abandoned upriverReport must find Moss Bend pennant');
+    assertEqual(reportAbandoned!.foundBannerColor, '#65B5CE', 'Abandoned upriverReport must preserve banner color');
+    assert(
+      reportAbandoned!.summary.includes('abandoned') &&
+        reportAbandoned!.summary.includes('Moss Bend') &&
+        reportAbandoned!.summary.includes('42 Wood') &&
+        reportAbandoned!.summary.includes('19 Steel') &&
+        reportAbandoned!.summary.includes('7 Meals'),
+      `Abandoned upriverReport must cite old pennant & real leftover stockpile (got: ${reportAbandoned!.summary})`
+    );
+
+    return (
+      `bedHistory(built=${builder.name}/D3, firstUser=${sleeper.name}, repaired+moved->${x2},${y2}+reload) | ` +
+      `echoLiving(Moss Bend, pop=2, leader=${echoLiving!.leaderName}, 0 dupes) | ` +
+      `echoAbandoned(Moss Bend, 42W/19S/7M)`
+    );
+  });
+}
+
+function suite27TriageVault30SeedAndPostRaid(): string {
+  return withSeededRandom(2701, () => {
+    resetStorage();
+
+    // 1. Critical Triage Status: Drafted honest reason -> Active rescuer & ETA
+    const triageState = createCleanState('TriageQC', 'temperate', 'classic', 'crashlanded');
+    triageState.nextEventAt = 99999;
+    triageState.speed = 1;
+    assertEqual(getCriticalTriageStatus(triageState), null, 'Healthy colony must return null critical triage status');
+
+    const tCols = triageState.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const patient = tCols[0];
+    const medic = tCols[1];
+    const third = tCols[2];
+    clearTileArea(triageState, 12, 12, 24, 24);
+    patient.x = 15.5;
+    patient.y = 16.5;
+    medic.x = 21.5;
+    medic.y = 16.5;
+    third.x = 22.5;
+    third.y = 17.5;
+    medic.skills.medical = 10;
+    third.skills.medical = 2;
+
+    patient.hp = 18;
+    patient.bleeding = 2.4;
+    patient.downed = true;
+
+    // Draft all other colonists -> honest noSafeRescuerReason
+    medic.drafted = true;
+    third.drafted = true;
+    const draftedTriage = getCriticalTriageStatus(triageState);
+    assert(draftedTriage !== null, 'Critical downed/bleeding colonist must surface in getCriticalTriageStatus');
+    assertEqual(draftedTriage!.patientId, patient.id, 'Critical triage must identify exact patient');
+    assertEqual(draftedTriage!.downed, true, 'Critical triage must report downed=true');
+    assertEqual(draftedTriage!.rescuerId, undefined, 'No active rescuer when all others are drafted');
+    assert(
+      typeof draftedTriage!.noSafeRescuerReason === 'string' &&
+        draftedTriage!.noSafeRescuerReason.toLowerCase().includes('drafted'),
+      `Drafted triage must explain why nobody is rescuing (got: ${draftedTriage!.noSafeRescuerReason})`
+    );
+
+    // Dispatch rescue -> identifies active rescuer & etaSec
+    const rescuedDispatched = commandRescuePawn(triageState, patient.id);
+    assertEqual(rescuedDispatched, true, 'commandRescuePawn must dispatch best medic');
+    const activeTriage = getCriticalTriageStatus(triageState);
+    assert(activeTriage !== null, 'Active rescue triage status must remain non-null');
+    assertEqual(activeTriage!.patientId, patient.id, 'Active rescue must target same patient');
+    assertEqual(activeTriage!.rescuerId, medic.id, 'Active rescue must report best medic as rescuer');
+    assertEqual(activeTriage!.rescuerName, medic.name, 'Active rescue must report rescuer name');
+    assert(
+      typeof activeTriage!.etaSec === 'number' && activeTriage!.etaSec >= 1,
+      `Active rescue must compute positive etaSec (got: ${activeTriage!.etaSec})`
+    );
+    assertEqual(activeTriage!.noSafeRescuerReason, undefined, 'Active rescue must clear noSafeRescuerReason');
+
+    // 2. 30-Seed Vault Tactical Comparison
+    const vaultRes = runVault30SeedComparison(() =>
+      createInitialGameState('VaultQC', 'temperate', 'classic', 'crashlanded')
+    );
+    assertEqual(vaultRes.seeds, 30, 'Vault tactical comparison must run exactly 30 seeds');
+
+    const knifeAssault = vaultRes.profiles.knife_only.assault;
+    const rangedAssault = vaultRes.profiles.ranged_rifle.assault;
+    const knifeCommune = vaultRes.profiles.knife_only.commune;
+    const knifeSalvage = vaultRes.profiles.knife_only.salvage;
+    const mixedAssault = vaultRes.profiles.mixed_squad.assault;
+
+    assert(
+      knifeAssault.passRate < rangedAssault.passRate,
+      `knife_only+assault passRate (${knifeAssault.passRate}) must be lower than ranged_rifle+assault (${rangedAssault.passRate})`
+    );
+    assert(
+      knifeAssault.avgWounds > rangedAssault.avgWounds,
+      `knife_only+assault avgWounds (${knifeAssault.avgWounds}) must exceed ranged_rifle+assault (${rangedAssault.avgWounds})`
+    );
+    assert(
+      knifeCommune.passRate > knifeAssault.passRate && knifeCommune.passRate >= 0.4,
+      `knife_only+commune (Hacking) must remain viable (${knifeCommune.passRate} vs assault ${knifeAssault.passRate})`
+    );
+    assert(
+      knifeSalvage.passRate > knifeAssault.passRate && knifeSalvage.passRate >= 0.5,
+      `knife_only+salvage (Distraction) must remain viable (${knifeSalvage.passRate} vs assault ${knifeAssault.passRate})`
+    );
+
+    // 3. Trigger & Resolve Post-Raid Proposal across 'reinforce', 'triage', and 'ignore'
+    const raidBase = createCleanState('PostRaidQC', 'temperate', 'classic', 'crashlanded');
+    raidBase.nextEventAt = 99999;
+    raidBase.speed = 1;
+    raidBase.day = 5;
+    raidBase.resources.steel = 50;
+    raidBase.resources.medicine = 5;
+    raidBase.resources.wood = 40;
+
+    clearTileArea(raidBase, 10, 14, 26, 22);
+    // Place a damaged wood wall on the east flank so proposal detects breached perimeter
+    const wallX = 16;
+    const wallY = 17;
+    raidBase.tiles[wallY][wallX].structure = {
+      type: 'wood_wall',
+      hp: 45,
+      maxHp: 120,
+      history: { id: uid('hist_wall'), builtDay: 1 },
+    };
+    markGridDirty(raidBase);
+
+    const defenders = raidBase.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const shooter = defenders[0];
+    const wounded = defenders[1];
+    shooter.x = 12.5;
+    shooter.y = 18.5;
+    shooter.drafted = true;
+    shooter.attackCooldown = 100;
+
+    wounded.x = 13.5;
+    wounded.y = 19.5;
+    wounded.hp = 50;
+    wounded.maxHp = 100;
+    wounded.bleeding = 1.6;
+    wounded.drafted = true;
+
+    const raider: Pawn = {
+      ...createColonist(22.5, 18.5, 1, 'fists', new Set()),
+      name: 'Vane',
+      faction: 'raider',
+      attackCooldown: 100,
+      hasArmor: false,
+    };
+    raidBase.pawns.push(raider);
+    if (raidBase.directorState) {
+      raidBase.directorState.raidMemory.lastEntryEdge = 'E';
+    }
+
+    // Kill the last hostile through real projectile collision to trigger finishDefense -> postRaidProposal
+    raidBase.projectiles.push({
+      id: 'shot_postraid_test',
+      x: raider.x - 0.6,
+      prevX: raider.x - 0.6,
+      y: raider.y,
+      prevY: raider.y,
+      vx: 24,
+      vy: 0,
+      life: 1,
+      targetX: raider.x,
+      targetY: raider.y,
+      sourceFaction: 'colony',
+      sourceId: shooter.id,
+      color: '#fff',
+      damage: 180,
+    });
+    withRandomSequence([0.8], () => {
+      stepSimulation(raidBase, 0.04);
+    });
+
+    assertEqual(raider.dead, true, 'Final raider must be defeated by colony shot');
+    assert(raidBase.postRaidProposal != null, 'Defeating raid must automatically create postRaidProposal');
+    const proposalEdge = raidBase.postRaidProposal!.edge;
+    const proposalEventId = raidBase.postRaidProposal!.eventId;
+    assert(Boolean(proposalEdge), 'postRaidProposal must capture attack edge');
+
+    // Save triggered postRaidProposal and load 3 identical branches for reinforce / triage / ignore
+    assertEqual(saveGame(raidBase).ok, true, 'Post-raid proposal state must save cleanly');
+    const raidSaveId = raidBase.colonyId!;
+
+    // Branch 1: 'reinforce'
+    const raidReinforce = loadSaveSlot(raidSaveId)!;
+    const steelBefore = raidReinforce.resources.steel;
+    const reinforceMsg = resolvePostRaidProposal(raidReinforce, 'reinforce');
+    assert(reinforceMsg.length > 0, 'resolvePostRaidProposal(reinforce) must return summary');
+    assertEqual(raidReinforce.resources.steel, steelBefore - 20, 'reinforce must deduct 20 steel');
+    assertEqual(
+      raidReinforce.tiles[wallY][wallX].structure?.hp,
+      raidReinforce.tiles[wallY][wallX].structure?.maxHp,
+      'reinforce must repair damaged walls to full maxHp'
+    );
+    assertEqual(
+      raidReinforce.directorState?.raidMemory?.lastBlockedEdge,
+      proposalEdge,
+      'reinforce must stamp raidMemory.lastBlockedEdge to the defended flank'
+    );
+    assertEqual(raidReinforce.postRaidProposal, null, 'reinforce must clear active postRaidProposal');
+    assert(
+      raidReinforce.eventHistory?.some((e) => e.id === proposalEventId),
+      'reinforce must record Chronicle entry'
+    );
+
+    // Branch 2: 'triage'
+    const raidTriage = loadSaveSlot(raidSaveId)!;
+    const medsBefore = raidTriage.resources.medicine;
+    const woundedTriage = raidTriage.pawns.find((p) => p.id === wounded.id)!;
+    const hpBefore = woundedTriage.hp;
+    const triageMsg = resolvePostRaidProposal(raidTriage, 'triage');
+    assert(triageMsg.length > 0, 'resolvePostRaidProposal(triage) must return summary');
+    assertEqual(raidTriage.resources.medicine, medsBefore - 1, 'triage must deduct 1 medicine');
+    assertEqual(
+      woundedTriage.hp,
+      Math.min(woundedTriage.maxHp, hpBefore + 22),
+      'triage must heal wounded colonist by +22 HP'
+    );
+    assertEqual(woundedTriage.bleeding, 0, 'triage must stop bleeding');
+    assertEqual(raidTriage.postRaidProposal, null, 'triage must clear active postRaidProposal');
+
+    // Branch 3: 'ignore'
+    const raidIgnore = loadSaveSlot(raidSaveId)!;
+    const steelIgnoreBefore = raidIgnore.resources.steel;
+    const medsIgnoreBefore = raidIgnore.resources.medicine;
+    const woodIgnoreBefore = raidIgnore.resources.wood;
+    const ignoreMsg = resolvePostRaidProposal(raidIgnore, 'ignore');
+    assert(ignoreMsg.length > 0, 'resolvePostRaidProposal(ignore) must return summary');
+    assertEqual(raidIgnore.resources.steel, steelIgnoreBefore, 'ignore must spend 0 steel');
+    assertEqual(raidIgnore.resources.medicine, medsIgnoreBefore, 'ignore must spend 0 medicine');
+    assertEqual(raidIgnore.resources.wood, woodIgnoreBefore, 'ignore must spend 0 wood');
+    assertEqual(raidIgnore.postRaidProposal, null, 'ignore must clear active postRaidProposal');
+
+    const pct = (v: number) => `${Math.round(v * 100)}%`;
+    return (
+      `triage(drafted->${medic.name} ETA ${activeTriage!.etaSec}s) | ` +
+      `Vault30[knifeAssault=${pct(knifeAssault.passRate)}/${knifeAssault.avgWounds}dmg vs ` +
+      `rangedAssault=${pct(rangedAssault.passRate)}/${rangedAssault.avgWounds}dmg, ` +
+      `mixedAssault=${pct(mixedAssault.passRate)}/${mixedAssault.avgWounds}dmg, ` +
+      `knifeCommune=${pct(knifeCommune.passRate)}, knifeSalvage=${pct(knifeSalvage.passRate)}] | ` +
+      `postRaid(reinforce=-20S/edge=${proposalEdge}, triage=-1M/+22HP, ignore=0)`
+    );
+  });
+}
+
 const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
@@ -2925,6 +3717,9 @@ const SUITES: Array<{ name: string; fn: () => string }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   } },
+  { name: 'Suite 25 (Tahap 1 — Classic Early Moment & Reciprocity 3-Way Proof from Identical Save)', fn: suite25ClassicMomentAndReciprocity },
+  { name: 'Suite 26 (Tahap 2 — Persistent Object History Across Move/Repair & Named Pennant Echo Migration + Sora Upriver Report)', fn: suite26ObjectHistoryAndEchoMigration },
+  { name: 'Suite 27 (Tahap 3 — Critical Triage Status, 30-Seed Vault Tactical Comparison & Post-Raid Proposal)', fn: suite27TriageVault30SeedAndPostRaid },
 ];
 
 export async function runAllTests() {

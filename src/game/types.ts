@@ -158,6 +158,19 @@ export interface Blueprint {
   workRequired: number;
 }
 
+export interface StructureHistory {
+  id: string;
+  builtById?: string;
+  builtByName?: string;
+  builtDay: number;
+  firstUserId?: string;
+  firstUserName?: string;
+  reciprocalForName?: string;
+  eventId?: string;
+  customLabel?: string;
+  notes?: string[];
+}
+
 export interface Structure {
   type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>;
   hp: number;
@@ -169,6 +182,7 @@ export interface Structure {
   buriedName?: string;
   buriedEpitaph?: string;
   isAncientSeal?: boolean;
+  history?: StructureHistory;
 }
 
 export interface GroundItem {
@@ -216,6 +230,8 @@ export type SkillKey = keyof Skills;
 
 export interface PawnMemory {
   id: string;
+  eventId?: string;
+  place?: string;
   kind:
     | 'saved_life'
     | 'raid_survived'
@@ -236,7 +252,8 @@ export interface PawnMemory {
     | 'witnessed_death'
     | 'owed_life'
     | 'broken_promise'
-    | 'kept_promise';
+    | 'kept_promise'
+    | 'reciprocity';
   day: number;
   otherId?: string;
   otherName?: string;
@@ -537,6 +554,8 @@ export interface WorldNodeChoice {
   desc: string;
   skillCheck?: SkillKey;
   difficulty?: number;
+  tacticRole?: 'shooting' | 'hacking' | 'distraction';
+  requiresRanged?: boolean;
 }
 
 export interface WorldNode {
@@ -622,6 +641,8 @@ export interface EchoColonyRecord {
   lastAidDay?: number;
   salvaged?: boolean;
   chronicle?: string[];
+  campLabel?: string;
+  campBannerColor?: string;
 }
 
 export interface TimelapseFrame {
@@ -806,6 +827,45 @@ export interface FirstLightState {
     phase: 'waiting' | 'answered' | 'welcomed' | 'trail';
     friendId?: string;
   };
+  upriverReport?: {
+    day: number;
+    echoName: string;
+    summary: string;
+    foundPennant?: string;
+    foundBannerColor?: string;
+  };
+}
+
+export interface ReciprocityOffer {
+  id: string;
+  eventId: string;
+  helperId: string;
+  helperName: string;
+  beneficiaryId: string;
+  beneficiaryName: string;
+  kind: 'build_bed' | 'chop_timber' | 'finish_project' | 'watch_loved_one';
+  status: 'pending' | 'accepted' | 'deferred' | 'completed' | 'expired';
+  createdDay: number;
+  reason: string;
+  costWood?: number;
+  targetX?: number;
+  targetY?: number;
+}
+
+export interface PostRaidProposal {
+  id: string;
+  eventId: string;
+  proposerId: string;
+  proposerName: string;
+  issueKind: 'breached_wall' | 'injured_medic' | 'weak_flank';
+  issueSummary: string;
+  focusX?: number;
+  focusY?: number;
+  edge?: 'N' | 'S' | 'E' | 'W';
+  reinforceCostSteel: number;
+  medicalCostMeds: number;
+  createdDay: number;
+  resolvedChoice?: 'reinforce' | 'triage' | 'ignore';
 }
 
 export interface GameState {
@@ -837,6 +897,9 @@ export interface GameState {
   owedLifeArc?: OwedLifeArcState | null;
   activePromises?: ColonyPromise[];
   firstLight?: FirstLightState | null;
+  reciprocityOffers?: ReciprocityOffer[];
+  classicMomentTriggered?: boolean;
+  postRaidProposal?: PostRaidProposal | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
   weaponStash?: Partial<Record<WeaponType, number>>;

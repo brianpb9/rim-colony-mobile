@@ -76,6 +76,132 @@ export function getExpeditionTravelEstimate(distanceDays: number): {
   };
 }
 
+export function isRangedWeapon(weapon: WeaponType): boolean {
+  return (
+    weapon === 'rifle' ||
+    weapon === 'pistol' ||
+    weapon === 'smg' ||
+    weapon === 'charge_rifle' ||
+    weapon === 'bow'
+  );
+}
+
+function getWeaponRangeBonus(weapon: WeaponType): number {
+  if (weapon === 'rifle' || weapon === 'charge_rifle' || weapon === 'smg') return 2;
+  if (weapon === 'pistol' || weapon === 'bow') return 1;
+  return -5;
+}
+
+export interface ExpeditionBriefingSummary {
+  hasRangedWeapon: boolean;
+  equippedWeapons: Array<{
+    pawnId: string;
+    pawnName: string;
+    weapon: WeaponType;
+    ranged: boolean;
+  }>;
+  bestShooting: number;
+  bestIntellectual: number;
+  bestMedical: number;
+  bestMelee: number;
+  stayingCount: number;
+  stayingNames: string[];
+  doctorStayingHome: boolean;
+  travelHours: number;
+  outboundHours: number;
+  returnHours: number;
+  mealConsumptionEstimate: number;
+  isTurretSite: boolean;
+  gearWarning?: string;
+}
+
+export function getExpeditionBriefingSummary(
+  state: GameState,
+  nodeId: string,
+  selectedPawnIds: string[]
+): ExpeditionBriefingSummary {
+  const node = state.worldNodes?.find((n) => n.id === nodeId);
+  const travel = getExpeditionTravelEstimate(node?.distanceDays ?? 1);
+  const selectedSet = new Set(selectedPawnIds);
+
+  const squad = state.pawns.filter(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      !p.awayOnExpeditionId &&
+      selectedSet.has(p.id)
+  );
+  const staying = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId && !selectedSet.has(p.id)
+  );
+
+  const equippedWeapons = squad.map((p) => ({
+    pawnId: p.id,
+    pawnName: p.name,
+    weapon: p.weapon,
+    ranged: isRangedWeapon(p.weapon),
+  }));
+  const hasRangedWeapon = equippedWeapons.some((w) => w.ranged);
+
+  const bestShooting =
+    squad.length > 0
+      ? Math.max(...squad.map((p) => p.skills.shooting + (p.hasBionic ? 3 : 0)))
+      : 0;
+  const bestIntellectual =
+    squad.length > 0
+      ? Math.max(...squad.map((p) => p.skills.intellectual + (p.hasBionic ? 3 : 0)))
+      : 0;
+  const bestMedical =
+    squad.length > 0
+      ? Math.max(...squad.map((p) => p.skills.medical + (p.hasBionic ? 3 : 0)))
+      : 0;
+  const bestMelee =
+    squad.length > 0
+      ? Math.max(...squad.map((p) => p.skills.melee + (p.hasBionic ? 3 : 0)))
+      : 0;
+
+  const stayingNames = staying.map((p) => p.name);
+  const doctorStayingHome = staying.some(
+    (p) => !p.downed && Boolean(p.roles?.doctor) && (p.priorities?.doctor ?? 2) > 0
+  );
+
+  const mealConsumptionEstimate =
+    squad.length > 0 ? Math.max(1, Math.ceil((squad.length * travel.roundTripHours * 2) / 24)) : 0;
+
+  const isTurretSite = node?.kind === 'shipwreck' || node?.kind === 'bunker';
+  let gearWarning: string | undefined;
+  if (squad.length > 0 && !hasRangedWeapon && isTurretSite) {
+    gearWarning =
+      'Melee-only squad — turret Shooting assault faces heavy range penalty (-5 & -26 HP on fail); Hacking or Distraction recommended.';
+  } else if (
+    squad.length > 0 &&
+    !hasRangedWeapon &&
+    (node?.kind === 'pirate_camp' || node?.id === 'owed_life_kin')
+  ) {
+    gearWarning =
+      'Melee-only squad — no ranged weapons equipped; stealth or triage approach recommended over direct gunfights.';
+  }
+
+  return {
+    hasRangedWeapon,
+    equippedWeapons,
+    bestShooting,
+    bestIntellectual,
+    bestMedical,
+    bestMelee,
+    stayingCount: staying.length,
+    stayingNames,
+    doctorStayingHome,
+    travelHours: travel.roundTripHours,
+    outboundHours: travel.outboundHours,
+    returnHours: travel.returnHours,
+    mealConsumptionEstimate,
+    isTurretSite,
+    gearWarning,
+  };
+}
+
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -105,6 +231,32 @@ function createHealthyParts(maxHp = 100): Record<BodyPartSlot, BodyPartState> {
     left_leg: mk('left_leg', 0.24),
     right_leg: mk('right_leg', 0.24),
   };
+}
+
+function applyExpeditionWound(
+  pawn: Pawn,
+  hpDamage: number,
+  injuryLabel: string,
+  rng: () => number = Math.random
+): void {
+  const actualDamage = Math.max(1, Math.round(hpDamage));
+  pawn.hp = Math.max(15, pawn.hp - actualDamage);
+  if (!pawn.bodyParts) {
+    pawn.bodyParts = createHealthyParts(pawn.maxHp);
+  }
+  const slots: BodyPartSlot[] = ['torso', 'left_arm', 'right_arm', 'left_leg', 'right_leg'];
+  const slot = slots[Math.floor(rng() * slots.length)] ?? 'torso';
+  const part = pawn.bodyParts[slot];
+  if (part) {
+    const partDamage = Math.max(4, Math.min(part.hp - 1, Math.round(actualDamage * 0.45)));
+    part.hp = Math.max(1, part.hp - partDamage);
+    const ratio = part.hp / Math.max(1, part.maxHp);
+    part.status = ratio <= 0.35 ? 'critical' : ratio <= 0.65 ? 'wounded' : 'bruised';
+    part.injuryLabel = injuryLabel;
+    part.bleeding = Math.max(part.bleeding, actualDamage >= 20 ? 0.35 : 0.12);
+    part.treated = false;
+  }
+  pawn.bleeding = Math.max(pawn.bleeding ?? 0, actualDamage >= 20 ? 0.3 : 0.1);
 }
 
 function createLifeStats(joinedDay: number): PawnLifeStats {
@@ -441,10 +593,10 @@ export function createWorldNodes(echoColonies?: EchoColonyRecord[]): WorldNode[]
       distanceDays: 2,
       risk: 'medium',
       mysteryStage: 0,
-      clueText: 'Sealed blast doors stamped with pre-collapse Starfarer insignia.',
+      clueText: 'Sealed blast doors stamped with pre-collapse Starfarer insignia and active sentry turrets.',
       discovered: false,
       resolved: false,
-      rewardSummary: 'Lost Tech RP (+42), Medicine, Supply Cache & key to Orbital Vault',
+      rewardSummary: 'Shooting (Ranged vs Sentries), IFF Hacking (+36 Tech RP + Meds), or Decoy Distraction (Steel + Meds) & Orbital Vault key',
       nextNodeId: 'node_ancient_vault',
     },
     {
@@ -456,10 +608,10 @@ export function createWorldNodes(echoColonies?: EchoColonyRecord[]): WorldNode[]
       distanceDays: 2,
       risk: 'high',
       mysteryStage: 0,
-      clueText: 'A fractured ark-ship core humming with dormant Drift-7 intelligence.',
+      clueText: 'A fractured ark-ship core defended by automated perimeter turrets and dormant Drift-7 relays.',
       discovered: false,
       resolved: false,
-      rewardSummary: 'Arc-Rail Carbine, +220 Silver, +60 Tech RP & Coreworld Relic',
+      rewardSummary: 'Shooting (Ranged Req: Bolt Rifle, +145 Silver, +38 Tech RP), IFF Hacking (+36 Tech RP, +95 Silver), or Decoy Distraction (+55 Steel, +85 Silver)',
     },
     {
       id: 'node_dead_town',
@@ -988,8 +1140,13 @@ export function tickEchoColonies(state: GameState): void {
           );
         }
       } else if (echo.status === 'thriving' && sp.meal >= echo.population * 4 && echo.population < 12) {
-        // Thriving settlement attracts a new wanderer
-        const existingNames = new Set(echo.remainingRoster.map((r) => r.name));
+        // Thriving settlement attracts a new wanderer (never duplicating active colony identities)
+        const existingNames = new Set([
+          ...echo.remainingRoster.map((r) => r.name),
+          ...state.pawns
+            .filter((p) => p.faction === 'colony' && !p.dead)
+            .map((p) => p.name),
+        ]);
         const freeNames = COLONIST_FIRST_NAMES.filter((n) => !existingNames.has(n));
         const newName =
           freeNames.length > 0
@@ -1290,50 +1447,66 @@ export function stepExpeditions(
         ];
       } else if (node?.kind === 'bunker') {
         exp.dilemmaText =
-          'The blast door opens to a cold vault of cryopods, medical crates, and a blinking Archon data terminal.';
+          'The blast door opens to a cold vault of cryopods, medical crates, active sentry turrets, and a blinking Archon data terminal.';
         exp.choices = [
           {
-            id: 'loot',
-            label: 'Salvage Armory Safely',
-            desc: 'Zero risk: haul +65 Steel & +4 Medicine home & unlock Archon Orbital Vault.',
+            id: 'assault',
+            label: 'Suppress Sentries & Clear Armory (Shooting)',
+            desc: 'Ranged weapon required vs turrets (+2 Rifle/SMG, +1 Pistol/Bow; melee-only suffers -5 range penalty & -26 HP on fail): +55 Steel, +115 Silver & +4 Meds + Vault key.',
+            skillCheck: 'shooting',
+            difficulty: 7,
+            tacticRole: 'shooting',
+            requiresRanged: true,
           },
           {
             id: 'hack',
-            label: 'Hack Archon Terminal (Intellect)',
-            desc: 'High reward: +42 Research RP immediately + haul +5 Medicine & unlock Archon Orbital Vault!',
+            label: 'Spoof Sentry IFF & Hack Terminal (Intellect)',
+            desc: 'No firearm needed — spoof turret IFF from cover for +36 Tech RP immediately + haul +4 Medicine & +55 Silver + Vault key (zero weapon drop).',
             skillCheck: 'intellectual',
-            difficulty: 7,
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
           },
           {
-            id: 'cache',
-            label: 'Convert to Forward Cache (Construction)',
-            desc: 'Reinforce vault: haul +45 Steel, +120 Silver & +4 Medicine home & unlock Orbital Vault.',
-            skillCheck: 'construction',
-            difficulty: 6,
+            id: 'distraction',
+            label: 'Decoy Flare Distraction & Outer Strip (Melee)',
+            desc: 'Low wound risk, no firearm needed: lure outer patrol drones away to strip +50 Steel, +65 Silver & +3 Medicine + Vault key (zero weapon drop).',
+            skillCheck: 'melee',
+            difficulty: 5,
+            tacticRole: 'distraction',
+            requiresRanged: false,
           },
         ];
       } else if (node?.kind === 'shipwreck') {
         exp.dilemmaText =
-          'An ancient Drift Automaton core flickers inside the wrecked ark-ship. Defense turrets track your team!';
+          'An ancient Drift Automaton core flickers inside the wrecked ark-ship. Automated Vault turrets sweep the approach corridor!';
         exp.choices = [
           {
-            id: 'salvage',
-            label: 'Strip Outer Hull Safely',
-            desc: 'Zero risk: +20 Research RP immediately + haul +120 Silver & +55 Steel home.',
-          },
-          {
             id: 'assault',
-            label: 'Disable Turrets & Claim Core (Shooting)',
-            desc: 'High risk/reward: +60 Research RP + haul Arc-Rail Carbine & +220 Silver home!',
+            label: 'Suppress Turrets & Breach Core (Shooting)',
+            desc: 'Ranged weapon required vs turrets (+2 Rifle/SMG, +1 Pistol/Bow; melee-only suffers -5 penalty & -26 HP on fail): +38 Tech RP, 1x Bolt Rifle, +145 Silver & +25 Steel.',
             skillCheck: 'shooting',
-            difficulty: 8,
+            difficulty: 7,
+            tacticRole: 'shooting',
+            requiresRanged: true,
           },
           {
             id: 'commune',
-            label: 'Hack Dormant Relay (Intellect)',
-            desc: 'Precision sync: +55 Research RP immediately + haul +140 Silver & +3 Coreworld Medkits.',
+            label: 'Spoof Turret IFF & Extract Data (Intellect)',
+            desc: 'No firearm needed — spoof turret IFF from cover to extract +36 Tech RP immediately + haul +95 Silver & +2 Medkits (zero firearm drop).',
             skillCheck: 'intellectual',
-            difficulty: 7,
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'salvage',
+            label: 'Decoy Flare Distraction & Strip Alloy (Melee)',
+            desc: 'Low wound risk, no firearm needed: lure outer drones with flares to strip +55 Steel, +85 Silver & +12 Tech RP (zero weapon drop).',
+            skillCheck: 'melee',
+            difficulty: 5,
+            tacticRole: 'distraction',
+            requiresRanged: false,
           },
         ];
       } else if (node?.kind === 'pirate_camp') {
@@ -1611,7 +1784,8 @@ export function stepExpeditions(
 export function resolveExpeditionChoice(
   state: GameState,
   expeditionId: string,
-  choiceId: string
+  choiceId: string,
+  rng: () => number = Math.random
 ): string {
   const exp = state.activeExpeditions?.find((e) => e.id === expeditionId) as
     | ExpeditionWithCargo
@@ -1649,14 +1823,26 @@ export function resolveExpeditionChoice(
 
   const team = state.pawns.filter((p) => exp.pawnIds.includes(p.id));
   const choice = exp.choices?.find((c) => c.id === choiceId);
+  const squadHasRanged = team.some((p) => isRangedWeapon(p.weapon));
 
   let passed = true;
   if (choice?.skillCheck && choice.difficulty) {
-    const bestSkill = Math.max(
-      0,
-      ...team.map((p) => p.skills[choice.skillCheck!] + (p.hasBionic ? 3 : 0))
-    );
-    passed = bestSkill + Math.floor(Math.random() * 4) >= choice.difficulty;
+    let bestEffectiveSkill = 0;
+    if (team.length > 0) {
+      if (choice.requiresRanged) {
+        bestEffectiveSkill = Math.max(
+          ...team.map((p) => {
+            const base = p.skills[choice.skillCheck!] + (p.hasBionic ? 3 : 0);
+            return base + getWeaponRangeBonus(p.weapon);
+          })
+        );
+      } else {
+        bestEffectiveSkill = Math.max(
+          ...team.map((p) => p.skills[choice.skillCheck!] + (p.hasBionic ? 3 : 0))
+        );
+      }
+    }
+    passed = bestEffectiveSkill + Math.floor(rng() * 4) >= choice.difficulty;
   }
 
   // Physical cargo is packed on the expedition and ONLY credited when scouts arrive home!
@@ -1720,14 +1906,36 @@ export function resolveExpeditionChoice(
       lootMsg = 'Salvaged crater safely: +40 Steel & +55 Silver packed for return.';
     }
   } else if (node?.kind === 'bunker') {
-    if (choiceId === 'hack') {
-      if (state.research.activeTech) {
-        state.research.progress[state.research.activeTech] += passed ? 42 : 22;
+    if (choiceId === 'assault') {
+      if (passed) {
+        addCargoRes('steel', 55);
+        addCargoRes('silver', 115);
+        addCargoRes('medicine', 4);
+        lootMsg =
+          'Suppressed bunker sentry turrets from range! Packed +55 Steel, +115 Silver & +4 Medicine for return.';
+      } else if (!squadHasRanged) {
+        addCargoRes('steel', 20);
+        addCargoRes('medicine', 1);
+        team.forEach((p) => applyExpeditionWound(p, 26, 'Sentry turret burst wound', rng));
+        lootMsg =
+          'Melee-only scouts (-5 range penalty) took heavy bunker turret fire trying to close distance (-26 HP limb wounds); withdrew with +20 Steel & +1 Medicine.';
+      } else {
+        addCargoRes('steel', 35);
+        addCargoRes('silver', 55);
+        addCargoRes('medicine', 2);
+        team.forEach((p) => applyExpeditionWound(p, 14, 'Sentry turret graze', rng));
+        lootMsg =
+          'Bunker sentry turrets pinned your ranged team behind cover (-14 HP wounds); extracted +35 Steel, +55 Silver & +2 Medicine.';
       }
-      addCargoRes('medicine', passed ? 5 : 3);
+    } else if (choiceId === 'hack') {
+      if (state.research.activeTech) {
+        state.research.progress[state.research.activeTech] += passed ? 36 : 18;
+      }
+      addCargoRes('medicine', passed ? 4 : 2);
+      addCargoRes('silver', passed ? 55 : 25);
       lootMsg = passed
-        ? 'Hacked Archon terminal: +42 Tech RP transmitted; +5 Meds packed for return.'
-        : 'Recovered partial schematics: +22 Tech RP transmitted; +3 Meds packed for return.';
+        ? 'Spoofed bunker sentry IFF & hacked Archon terminal (no firearm needed): +36 Tech RP transmitted; +4 Medicine & +55 Silver packed for return.'
+        : 'Partial IFF bypass before lockout (no firearm needed): +18 Tech RP transmitted; +2 Medicine & +25 Silver packed for return.';
     } else if (choiceId === 'cache') {
       addCargoRes('steel', passed ? 45 : 30);
       addCargoRes('silver', passed ? 120 : 65);
@@ -1736,36 +1944,71 @@ export function resolveExpeditionChoice(
         ? 'Converted bunker into Supply Cache: +45 Steel, +120 Silver & +4 Meds packed for return.'
         : 'Secured forward depot: +30 Steel, +65 Silver & +4 Meds packed for return.';
     } else {
-      addCargoRes('medicine', 4);
-      addCargoRes('steel', 65);
-      lootMsg = 'Salvaged bunker armory safely: +65 Steel & +4 Meds packed for return.';
+      // distraction (or legacy 'loot')
+      if (passed) {
+        addCargoRes('steel', 50);
+        addCargoRes('silver', 65);
+        addCargoRes('medicine', 3);
+        lootMsg =
+          'Decoy flare lured outer bunker drones off-axis! Stripped exterior crates safely (+50 Steel, +65 Silver & +3 Medicine packed for return).';
+      } else {
+        addCargoRes('steel', 30);
+        addCargoRes('silver', 40);
+        addCargoRes('medicine', 2);
+        if (team[0]) applyExpeditionWound(team[0], 6, 'Patrol drone scrape', rng);
+        lootMsg =
+          'Decoy flare drew most drones away (1 scout grazed -6 HP); recovered +30 Steel, +40 Silver & +2 Medicine safely.';
+      }
     }
   } else if (node?.kind === 'shipwreck') {
     if (choiceId === 'assault') {
       if (passed) {
-        addCargoWeapon('charge_rifle', 1);
-        addCargoRes('silver', 220);
-        if (state.research.activeTech) state.research.progress[state.research.activeTech] += 60;
-        lootMsg = 'Legendary haul! +60 Tech RP transmitted; 1x Arc-Rail Carbine & +220 Silver packed for return!';
+        addCargoWeapon('rifle', 1);
+        addCargoRes('silver', 145);
+        addCargoRes('steel', 25);
+        if (state.research.activeTech) state.research.progress[state.research.activeTech] += 38;
+        lootMsg =
+          'Vault turrets suppressed from range! +38 Tech RP transmitted; 1x Bolt Rifle, +145 Silver & +25 Steel packed for return.';
+      } else if (!squadHasRanged) {
+        addCargoRes('silver', 40);
+        team.forEach((p) => applyExpeditionWound(p, 26, 'Vault turret burst wound', rng));
+        lootMsg =
+          'Melee-only scouts (-5 range penalty) took heavy Vault turret fire trying to close distance (-26 HP limb wounds); retreated with only +40 Silver.';
       } else {
-        addCargoRes('silver', 110);
-        team.forEach((p) => (p.hp = Math.max(25, p.hp - 18)));
-        lootMsg = 'Automaton turrets grazed the team, but they escaped with +110 Silver packed for return.';
+        addCargoRes('silver', 75);
+        addCargoRes('steel', 20);
+        team.forEach((p) => applyExpeditionWound(p, 14, 'Vault turret graze', rng));
+        lootMsg =
+          'Automated Vault turrets forced your ranged squad behind cover (-14 HP wounds); withdrew with +75 Silver & +20 Steel.';
       }
     } else if (choiceId === 'commune') {
       if (state.research.activeTech) {
-        state.research.progress[state.research.activeTech] += passed ? 55 : 30;
+        state.research.progress[state.research.activeTech] += passed ? 36 : 18;
       }
-      addCargoRes('silver', passed ? 140 : 80);
-      addCargoRes('medicine', passed ? 3 : 1);
+      addCargoRes('silver', passed ? 95 : 50);
+      addCargoRes('medicine', passed ? 2 : 1);
+      if (!passed && team[0]) {
+        applyExpeditionWound(team[0], 4, 'Relay feedback shock', rng);
+      }
       lootMsg = passed
-        ? 'Synced with dormant relay! +55 Tech RP transmitted; +140 Silver & +3 Medkits packed for return.'
-        : 'Partial relay sync: +30 Tech RP transmitted; +80 Silver & +1 Medicine packed for return.';
+        ? 'Spoofed Vault turret IFF from cover (no firearm needed): +36 Tech RP transmitted; +95 Silver & +2 Medkits packed for return (zero weapon drop).'
+        : 'Partial IFF spoof before Vault lockout (no firearm needed): +18 Tech RP transmitted; +50 Silver & +1 Medicine packed for return.';
     } else {
-      addCargoRes('silver', 120);
-      addCargoRes('steel', 55);
-      if (state.research.activeTech) state.research.progress[state.research.activeTech] += 20;
-      lootMsg = 'Stripped outer ark-ship hull safely: +20 Tech RP transmitted; +120 Silver & +55 Steel packed for return.';
+      // salvage / distraction
+      if (passed) {
+        addCargoRes('steel', 55);
+        addCargoRes('silver', 85);
+        if (state.research.activeTech) state.research.progress[state.research.activeTech] += 12;
+        lootMsg =
+          'Decoy flare lured outer Vault drones off-axis! Stripped exterior alloy plates cleanly (+12 Tech RP, +55 Steel & +85 Silver packed for return).';
+      } else {
+        addCargoRes('steel', 35);
+        addCargoRes('silver', 55);
+        if (state.research.activeTech) state.research.progress[state.research.activeTech] += 6;
+        if (team[0]) applyExpeditionWound(team[0], 6, 'Outer drone scrape', rng);
+        lootMsg =
+          'Outer patrol drone grazed a scout (-6 HP) during decoy withdrawal; stripped +35 Steel & +55 Silver safely.';
+      }
     }
   } else if (node?.kind === 'pirate_camp') {
     if (choiceId === 'ambush') {
@@ -2115,10 +2358,20 @@ export function buildEchoRecordFromState(
   wealth: number,
   migratingPawnIds: string[] = []
 ): EchoColonyRecord {
-  const remainingPawns = state.pawns.filter(
-    (p) => p.faction === 'colony' && !p.dead && !migratingPawnIds.includes(p.id)
-  );
+  const migratingIdSet = new Set(migratingPawnIds);
+  const seenRemainingIds = new Set<string>();
+  const remainingPawns: Pawn[] = [];
+  for (const p of state.pawns) {
+    if (p.faction !== 'colony' || p.dead) continue;
+    if (migratingIdSet.has(p.id)) continue;
+    if (seenRemainingIds.has(p.id)) continue;
+    seenRemainingIds.add(p.id);
+    remainingPawns.push(p);
+  }
   const remainingPop = remainingPawns.length;
+
+  const campLabel = state.firstLight?.campLabel?.trim() || undefined;
+  const campBannerColor = state.firstLight?.campBannerColor?.trim() || undefined;
 
   // Snapshot REAL leftover stockpile (clamped >= 0 rounded integers, NEVER conjured!)
   const stockpile: EchoColonyStockpile = {
@@ -2150,6 +2403,8 @@ export function buildEchoRecordFromState(
       stockpile,
       edicts,
       salvaged: false,
+      ...(campLabel ? { campLabel } : {}),
+      ...(campBannerColor ? { campBannerColor } : {}),
       chronicle: [
         `Day ${state.day}: All residents departed during Echo Migration. Settlement stands silent.`,
       ],
@@ -2178,7 +2433,7 @@ export function buildEchoRecordFromState(
 
   const orderedRemaining = [
     leader,
-    ...remainingPawns.filter((p) => p.id !== leader.id),
+    ...remainingPawns.filter((p) => p.id !== leader.id && !migratingIdSet.has(p.id)),
   ];
   const remainingRoster = orderedRemaining.slice(0, 12).map((p) => ({
     name: p.name,
@@ -2212,6 +2467,8 @@ export function buildEchoRecordFromState(
     stockpile,
     edicts,
     salvaged: false,
+    ...(campLabel ? { campLabel } : {}),
+    ...(campBannerColor ? { campBannerColor } : {}),
     chronicle: [
       `Day ${state.day}: ${leader.name} assumed leadership of ${remainingPop} remaining settler${remainingPop > 1 ? 's' : ''} after Echo Migration.`,
     ],
@@ -2273,4 +2530,193 @@ export function getNextBiome(current: BiomeType): BiomeType {
   if (current === 'tundra') return 'desert';
   return 'temperate';
 }
+
+export type VaultLoadoutProfile = 'knife_only' | 'ranged_rifle' | 'mixed_squad';
+export type VaultApproachId = 'assault' | 'commune' | 'salvage';
+
+export interface VaultApproachMetrics {
+  loadout: VaultLoadoutProfile;
+  approach: VaultApproachId;
+  seeds: number;
+  passRate: number;
+  avgWounds: number;
+  avgTravelHours: number;
+  avgMealsConsumed: number;
+  campRiskCount: number;
+  techRpAvg: number;
+  weaponDrops: number;
+}
+
+export interface Vault30SeedComparisonResult {
+  seeds: number;
+  profiles: Record<VaultLoadoutProfile, Record<VaultApproachId, VaultApproachMetrics>>;
+  rows: VaultApproachMetrics[];
+}
+
+function createSeededRng(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) | 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Deterministic 30-seed comparison runner evaluating knife_only, ranged_rifle,
+ * and mixed_squad across the 3 Archon Orbital Vault approaches (assault, commune, salvage).
+ */
+export function runVault30SeedComparison(
+  createStateFn: () => GameState
+): Vault30SeedComparisonResult {
+  const SEEDS = 30;
+  const loadouts: VaultLoadoutProfile[] = ['knife_only', 'ranged_rifle', 'mixed_squad'];
+  const approaches: VaultApproachId[] = ['assault', 'commune', 'salvage'];
+  const noopAlert = () => {};
+
+  const profiles = {} as Record<VaultLoadoutProfile, Record<VaultApproachId, VaultApproachMetrics>>;
+  const rows: VaultApproachMetrics[] = [];
+
+  loadouts.forEach((loadout, loadoutIdx) => {
+    profiles[loadout] = {} as Record<VaultApproachId, VaultApproachMetrics>;
+
+    approaches.forEach((approach, approachIdx) => {
+      let passes = 0;
+      let totalWounds = 0;
+      let totalTravelHours = 0;
+      let totalMeals = 0;
+      let campRiskCount = 0;
+      let totalTechRp = 0;
+      let weaponDrops = 0;
+
+      for (let seed = 1; seed <= SEEDS; seed++) {
+        const rng = createSeededRng(seed * 7919 + loadoutIdx * 353 + approachIdx * 97 + 13);
+        const state = createStateFn();
+        if (!state.worldNodes) state.worldNodes = createWorldNodes(state.echoColonies);
+        const vault = state.worldNodes.find((n) => n.id === 'node_ancient_vault');
+        if (vault) {
+          vault.discovered = true;
+          vault.resolved = false;
+          vault.visits = 0;
+          (vault as WorldNodeWithClaims).claimedIds = [];
+        }
+        state.activeExpeditions = [];
+        const activeTech = state.research.activeTech ?? 'electricity';
+        state.research.activeTech = activeTech;
+        state.research.progress[activeTech] = 0;
+
+        const living = state.pawns.filter(
+          (p) => p.faction === 'colony' && !p.dead && !p.downed
+        );
+        const squad = living.slice(0, Math.min(2, living.length));
+        const squadIds = squad.map((p) => p.id);
+
+        const jitterA = Math.floor(rng() * 3); // 0..2
+        const jitterB = Math.floor(rng() * 2); // 0..1
+
+        squad.forEach((p, idx) => {
+          p.hp = p.maxHp;
+          p.bleeding = 0;
+          p.hasBionic = false;
+          p.bodyParts = createHealthyParts(p.maxHp);
+          if (loadout === 'knife_only') {
+            p.weapon = idx === 0 ? 'knife' : 'fists';
+            p.skills.shooting = (idx === 0 ? 4 : 3) + jitterA;
+            p.skills.intellectual = 4 + (idx === 0 ? jitterA : jitterB);
+            p.skills.melee = 4 + (idx === 0 ? jitterA : jitterB);
+          } else if (loadout === 'ranged_rifle') {
+            p.weapon = idx === 0 ? 'rifle' : 'pistol';
+            p.skills.shooting = 4 + (idx === 0 ? jitterA : jitterB);
+            p.skills.intellectual = 4 + (idx === 0 ? jitterB : jitterA);
+            p.skills.melee = 3 + jitterB;
+          } else {
+            // mixed_squad: 1 ranged point scout (pistol) + 1 melee/intellect specialist (knife)
+            if (idx === 0) {
+              p.weapon = 'pistol';
+              p.skills.shooting = 4 + jitterA;
+              p.skills.intellectual = 4 + jitterB;
+              p.skills.melee = 3 + jitterB;
+            } else {
+              p.weapon = 'knife';
+              p.skills.shooting = 3 + jitterB;
+              p.skills.intellectual = 5 + jitterA;
+              p.skills.melee = 5 + jitterA;
+            }
+          }
+        });
+
+        const briefing = getExpeditionBriefingSummary(state, 'node_ancient_vault', squadIds);
+        totalTravelHours += briefing.travelHours;
+        totalMeals += briefing.mealConsumptionEstimate;
+        if (!briefing.doctorStayingHome || briefing.stayingCount === 0) {
+          campRiskCount += 1;
+        }
+
+        const hpBefore = squad.map((p) => p.hp);
+        const weaponsBefore = Object.values(state.weaponStash ?? {}).reduce(
+          (sum, n) => sum + (n ?? 0),
+          0
+        );
+
+        const launched = launchExpedition(state, 'node_ancient_vault', squadIds, noopAlert);
+        if (!launched) continue;
+
+        const exp = state.activeExpeditions[0];
+        if (!exp) continue;
+        state.gameTime = exp.arrivesAt + 0.1;
+        stepExpeditions(state, noopAlert);
+
+        resolveExpeditionChoice(state, exp.id, approach, rng);
+
+        state.gameTime = exp.returnsAt + 0.1;
+        stepExpeditions(state, noopAlert);
+
+        const woundsPerScout =
+          squad.reduce((sum, p, idx) => sum + Math.max(0, hpBefore[idx] - p.hp), 0) /
+          Math.max(1, squad.length);
+        const techGain = state.research.progress[activeTech] ?? 0;
+        const weaponsAfter = Object.values(state.weaponStash ?? {}).reduce(
+          (sum, n) => sum + (n ?? 0),
+          0
+        );
+        const gotWeapon = weaponsAfter > weaponsBefore;
+
+        const didPass =
+          approach === 'assault'
+            ? gotWeapon
+            : approach === 'commune'
+              ? techGain >= 30
+              : woundsPerScout === 0;
+
+        if (didPass) passes += 1;
+        if (gotWeapon) weaponDrops += 1;
+        totalWounds += woundsPerScout;
+        totalTechRp += techGain;
+      }
+
+      const metrics: VaultApproachMetrics = {
+        loadout,
+        approach,
+        seeds: SEEDS,
+        passRate: Number((passes / SEEDS).toFixed(3)),
+        avgWounds: Number((totalWounds / SEEDS).toFixed(2)),
+        avgTravelHours: Number((totalTravelHours / SEEDS).toFixed(1)),
+        avgMealsConsumed: Number((totalMeals / SEEDS).toFixed(2)),
+        campRiskCount,
+        techRpAvg: Number((totalTechRp / SEEDS).toFixed(2)),
+        weaponDrops,
+      };
+      profiles[loadout][approach] = metrics;
+      rows.push(metrics);
+    });
+  });
+
+  return {
+    seeds: SEEDS,
+    profiles,
+    rows,
+  };
+}
+
 
