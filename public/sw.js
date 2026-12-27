@@ -1,12 +1,14 @@
-const CACHE_NAME = 'rimfront-cache-v4';
-const PRECACHE_URLS = ['/', '/index.html', '/manifest.json'];
+// Vite includes the exact versioned JS and CSS for this HTML document.
+// Direct development serving has no compiled asset list.
+const CORE = /* rimfront-assets */ [];
+const CACHE_NAME = 'rimfront-cache-v5-' + CORE.join(',');
+const PRECACHE_URLS = ['/', '/index.html', '/manifest.json', '/frontier-bg.jpg', ...CORE];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
       .then((cache) => cache.addAll(PRECACHE_URLS))
-      .catch(() => undefined)
       .then(() => self.skipWaiting()),
   );
 });
@@ -18,7 +20,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_NAME)
+            .filter((key) => key.startsWith('rimfront-cache-') && key !== CACHE_NAME)
             .map((key) => caches.delete(key)),
         ),
       )
