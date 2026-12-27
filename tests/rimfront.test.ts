@@ -1,4 +1,5 @@
 import { runPowerPlanTests } from './powerPlan.test';
+import { runBurialTests } from './burial.test';
 import { runFoodRunTests } from './foodRun.test';
 import { runWoodSupplyTests } from './woodSupply.test';
 import { runLateLifeTests } from './lateLife.test';
@@ -5483,6 +5484,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 69 (Working solar power)', fn: () => withSeededRandom(6900, () => {
     const r = runPowerPlanTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 70 (Burial and remembrance)', fn: () => withSeededRandom(7000, () => {
+    const r = runBurialTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

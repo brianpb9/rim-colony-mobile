@@ -1,3 +1,4 @@
+import { unburiedResident, startBurial } from './burial';
 import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
 import { planForage } from './forage';
@@ -262,12 +263,25 @@ function nearestGroundItem(
   return best;
 }
 
+// Picking a job that the next needs check will cancel resets its progress
+// every 0.6 s. Apply the same limits to new and ongoing work.
+function urgentJob(job: PawnJob['type']) {
+  return job === 'firefight' || job === 'rescue' || job === 'tend' || job === 'eat';
+}
+
+function needsInterrupt(state: GameState, pawn: Pawn, job: PawnJob['type']) {
+  if (urgentJob(job)) return false;
+  if (pawn.food <= 14 && (state.resources.meal > mealHeld(state) || state.resources.raw_food > 0)) return true;
+  return job !== 'sleep' && (pawn.rest <= 10 ||
+    (pawn.rest < 42 && (pawn.mourning?.until ?? 0) > state.gameTime && job !== 'warm_up'));
+}
+
 export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
   if (pawn.drafted || pawn.downed || pawn.dead || pawn.mentalBreakUntil > state.gameTime) {
     return false;
   }
   const j = pawn.job.type;
-  if (j === 'idle' || j === 'firefight' || j === 'rescue' || j === 'tend' || j === 'eat') {
+  if (j === 'idle' || urgentJob(j)) {
     return false;
   }
   const idx = getColonyIndex(state);
@@ -283,16 +297,7 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
       return true;
     }
   }
-  // Interrupt non-critical work if starving!
-  if (pawn.food <= 14 && (state.resources.meal > mealHeld(state) || state.resources.raw_food > 0)) {
-    return true;
-  }
-  // Interrupt non-sleep work if critically exhausted
-  if (j !== 'sleep' && (pawn.rest <= 10 ||
-      (pawn.rest < 42 && (pawn.mourning?.until ?? 0) > state.gameTime && j !== 'warm_up'))) {
-    return true;
-  }
-  return false;
+  return needsInterrupt(state, pawn, j);
 }
 
 interface CandidateAction {
@@ -605,44 +610,15 @@ export function chooseUtilityJob(
     }
   }
 
-  // 6. BURY FALLEN COLONIST (if unburied dead colonist + empty Grave, reserved!)
-  const deadCol = state.pawns.find(
-    (p) =>
-      p.faction === 'colony' &&
-      p.dead &&
-      !p.buried &&
-      !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['bury'])
-  );
-  const emptyGrave = nearestFromList(
-    idx.structureTiles.grave ?? [],
-    pawn.x,
-    pawn.y,
-    (t) => !t.structure?.buriedName && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-  );
-  if (deadCol && emptyGrave) {
+  // Reserve only when the job wins. Search for a reachable marker before
+  // considering a new plot, even if a closer grave is inaccessible.
+  if (state.pawns.some(unburiedResident) && (handsFreeActive(state) || idx.structureTiles.grave?.length)) {
     candidates.push({
       jobType: 'bury',
-      label: `Bury ${deadCol.name}`,
+      label: 'Burial',
       score: 70,
-      reason: `giving fallen colonist ${deadCol.name} a proper burial`,
-      apply: () => {
-        const path = findPath(state, pawn.x, pawn.y, emptyGrave.x, emptyGrave.y, {
-          adjacentOk: true,
-          faction: 'colony',
-        });
-        if (path.length === 0 && dist(pawn.x, pawn.y, emptyGrave.x + 0.5, emptyGrave.y + 0.5) > 2) return false;
-        pawn.path = path;
-        pawn.job = {
-          type: 'bury',
-          targetId: deadCol.id,
-          targetX: emptyGrave.x,
-          targetY: emptyGrave.y,
-          progress: 0,
-          progressMax: 3.2,
-          label: `Burying ${deadCol.name}`,
-        };
-        return true;
-      },
+      reason: 'laying a fallen colonist to rest',
+      apply: () => startBurial(state, pawn),
     });
   }
 
@@ -1448,7 +1424,11 @@ export function chooseUtilityJob(
     }
   }
 
-  // Sort candidates by score descending and execute the first reachable one!
+  // Keep emergency care and fire response eligible. The decision trace
+  // should also exclude work that cannot run until the colonist recovers.
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    if (needsInterrupt(state, pawn, candidates[i].jobType)) candidates.splice(i, 1);
+  }
   candidates.sort((a, b) => b.score - a.score);
   for (let i = 0; i < candidates.length; i++) {
     if (candidates[i].apply()) {

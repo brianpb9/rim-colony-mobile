@@ -127,6 +127,22 @@ export function runFoodRunTests() {
       check(s.resources.raw_food===36 && s.living!.events.some(e=>e.kind==='effect' &&
         e.plan.startsWith('harvest-') && e.before==='30' && e.after==='36'),'first real field harvest visible even above reserve');
     }
+    // A skilled cook can outrank sleep, even while too tired to complete
+    // a single meal between interruptions. Needs must win before assignment.
+    for (const hungry of [false,true]) {
+      const {s,cook}=patch();
+      cook.roles.cook=true;
+      cook.skills.cooking=20;
+      cook.rest=5;
+      cook.food=hungry?10:90;
+      s.resources.meal=3;
+      chooseUtilityJob(s,cook,20,true);
+      check(cook.job.type===(hungry?'eat':'sleep'),'recover before restarting a high-scoring cook job');
+      check(!s.living!.events.some(e=>e.plan.startsWith('cook-')), 'no false kitchen trip while exhausted');
+      run(s,2);
+      check(cook.job.type!=='cook' && !s.living!.events.some(e=>e.actor===cook.id && e.plan.startsWith('cook-')),
+        'no repeated cook announcements while resting');
+    }
     for(const boxed of [false,true]) {
       const {s,p,ripe}=patch();
       s.resources.raw_food=0;

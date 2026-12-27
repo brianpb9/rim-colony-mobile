@@ -1892,6 +1892,40 @@ function drawStructure(
       break;
     }
     case 'grave': {
+      if (s.earthGrave) {
+        // A soil mound and a spray of wildflowers distinguish a hand-dug grave.
+        ctx.fillStyle = 'rgba(17,25,24,.35)';
+        ctx.beginPath();
+        ctx.ellipse(cx + 1, cy + 3, 10.5, 14.5, -.12, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.fillStyle = '#79503d';
+        ctx.strokeStyle = '#3e3030';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, 10, 14, -.12, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#aa7550';
+        ctx.beginPath();
+        ctx.ellipse(cx - 1, cy - 2, 8, 11, -.12, 0, 2 * Math.PI);
+        ctx.fill();
+        for (const dx of [-4, 3, 0]) {
+          const tip = cy - (dx === 0 ? 7 : 2);
+          ctx.strokeStyle = '#354832';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx - 1, cy + 7);
+          ctx.lineTo(cx + dx, tip);
+          ctx.stroke();
+          ctx.fillStyle = dx === 0 ? '#ffe4a0' : '#fff4cf';
+          ctx.beginPath();
+          ctx.arc(cx + dx, tip, 2.35, 0, 2 * Math.PI);
+          ctx.fill();
+          ctx.fillStyle = '#d28130';
+          ctx.fillRect(cx + dx - 1, tip - 1, 2, 2);
+        }
+        break;
+      }
       // Weathered carved stone mound + arched headstone + brass flower/plaque when occupied
       const occupied = Boolean(s.buriedName);
       // Soft ground shadow
@@ -6969,7 +7003,7 @@ export function renderGame(
 
   const sortedPawns = state.pawns.filter(isAtCamp).sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
-    if (pawn.dead && pawn.faction !== 'colony') continue;
+    if (pawn.dead && (pawn.faction !== 'colony' || pawn.buried)) continue;
     drawPawnBody(
       ctx,
       state,

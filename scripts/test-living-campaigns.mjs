@@ -95,6 +95,10 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
   const status=s.gameOver?'lost':s.victory?'win':flags.has('pause')?'pause':'full';
   const out={group,seed,speed,hz,horizon,tribute,initial,domain:hash(domain),rng:s.simulation.rng,day:s.day,sim:short(s.gameTime),
     h7,status,init,peak,alive:citizens().length,first,tableUse:impacts.find(a=>a.action==='share'&&/table/i.test(a.text))?.sim,
+    fallen:s.pawns.filter(p=>p.faction==='colony' && p.dead).map(p=>({
+      name:p.name,buried:!!p.buried,away:!!p.awayOnExpeditionId,
+      x:short(p.x),y:short(p.y),marker:s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.structure?.buriedName,
+    })),
     loss:s.memorials.length,causes:s.memorials.map(m=>m.causeOfDeath??m.cause),phases,events:serial,flags:[...flags],raids:records.length,
     paid:s.living.tributeReceipt?.amount??0,balance:s.living.tributeReceipt?.balance,gear:s.living.readiness?.steel,veins:s.living.readiness?.marked,boards:s.living.readiness?.wood};
   if(mode!=='reuse'&&hz===30&&speed===1&&horizon!==7)save(resolve(root,id+'.json.gz'),{events,names,records,history:s.eventHistory,summary:out});

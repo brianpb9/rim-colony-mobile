@@ -48,7 +48,7 @@ function Mandate({state, onActivate, onClose, onPanel, wakeUnavailable}: PanelPr
       policy.mode === 'delegate' ? 'Keep Delegate and let the crew handle crises.' :
       'Switch from ' + modeName[policy.mode] + ' to Delegate for this session.'} Time keeps moving during attacks and decisions.</p>
     <div className="rw-limits">
-      <div><Trees size={20}/><p><strong>Work within {policy.radius} tiles</strong>Keep {policy.reserve} wood in reserve. The crew can share a meal and build solar power with up to two batteries.
+      <div><Trees size={20}/><p><strong>Work within {policy.radius} tiles</strong>Keep {policy.reserve} wood in reserve. The crew can share a meal, build solar power with up to two batteries and dig graves away from camp once it’s safe.
         {exceptions.length > 0 && <span>Your exceptions stay in force. {exceptions.join(' · ')}</span>}</p></div>
       <div><Shield size={20}/><p><strong>Supply power and defense</strong>Mine up to {outfitLimits.veins} reachable steel veins within {Math.min(policy.radius,outfitLimits.radius)} tiles per session. Equip up to three guards with carbines. Gear budget up to {outfitLimits.steel} steel and {outfitLimits.wood} wood per session. Gear leaves {outfitLimits.keep} steel and your wood reserve. Borrow weapons only during attacks.
         <span>Use up to 2 medicine per raid and keep 1. {state.rescueWatch?.pauseAtSpeed ? 'Your 3× crisis pause is temporarily off.' : 'No crisis pause, even at 3×.'}</span></p></div>

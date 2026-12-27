@@ -118,7 +118,9 @@ export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' 
 export function releaseSessionWork(s:GameState) {
   releaseCare(s);
   for (const p of s.pawns) {
-    if (p.job.type!=='harvest' || !p.job.shiftPlan?.startsWith('forage-')) continue;
+    const digging=p.job.type==='bury' && p.job.earthGrave;
+    const foraging=p.job.type==='harvest' && p.job.shiftPlan?.startsWith('forage-');
+    if (!digging && !foraging) continue;
     p.path=[];
     p.job={type:'idle',label:'Idle'};
     p.idleWaitUntil=0;

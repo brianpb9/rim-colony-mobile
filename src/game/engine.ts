@@ -1,3 +1,4 @@
+import { stepBurial, stopBurial } from './ai/burial';
 import { cancelOutfitMine, deliveredSteel, witnessHit, reviewReadiness } from './ai/readiness';
 import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
@@ -3220,7 +3221,7 @@ export function triggerStorytellerEvent(
   }
 }
 
-function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
+export function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
   if (pawn.path.length === 0) return true;
   const next = pawn.path[0];
   const dx = next.x - pawn.x;
@@ -3396,6 +3397,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const workMult = traitWork * edictWork * bionicWork * impair.workMult;
 
   if (pawn.mentalBreakUntil > state.gameTime) {
+    if (pawn.job.type === 'bury') stopBurial(pawn);
     if (pawn.job.type === 'sleep') {
       pawn.path = [];
       pawn.job = { type: 'idle', label: 'Distraught' };
@@ -3626,34 +3628,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'bury') {
-    const arrived = movePawnAlongPath(state, pawn, dt);
-    if (!arrived) return;
-    job.progress = (job.progress ?? 0) + dt * workMult;
-    if (job.progress >= 3.0) {
-      const deadPawn = state.pawns.find((p) => p.id === job.targetId && p.dead);
-      const gt = job.targetX !== undefined && job.targetY !== undefined ? state.tiles[job.targetY]?.[job.targetX] : null;
-      if (deadPawn && gt?.structure?.type === 'grave') {
-        deadPawn.buried = true;
-        gt.structure.buriedName = deadPawn.name;
-        gt.structure.buriedEpitaph = `Here lies ${deadPawn.name} (${deadPawn.backstory ?? 'Pioneer'}), remembered forever.`;
-        markGridDirty(state);
-        for (const col of state.pawns) {
-          if (isCampColonist(col)) {
-            addThought(col, 'funeral', `Honored ${deadPawn.name}'s funeral`, 6, 200, state.gameTime);
-            setSpeechBubble(col, '🕯️', state.gameTime, 5);
-          }
-        }
-        addAlert(
-          state,
-          `Funeral Held for ${deadPawn.name}`,
-          `${pawn.name} laid ${deadPawn.name} to rest in a Stone Grave. Colonists can now visit.`,
-          'info',
-          gt.x,
-          gt.y
-        );
-      }
-      pawn.job = { type: 'idle', label: 'Idle' };
-    }
+    stepBurial(state, pawn, dt, workMult);
     return;
   }
 
@@ -4242,7 +4217,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     job.progress = (job.progress ?? 0) + dt * workMult;
     if (job.progress >= 1.5) {
-      refundResources(state, STRUCTURES[tile.structure.type].cost, 0.75);
+      // Hand-dug graves contain no recoverable masonry.
+      if (!tile.structure.earthGrave) refundResources(state, STRUCTURES[tile.structure.type].cost, 0.75);
       tile.structure = null;
       tile.designation = 'none';
       markGridDirty(state);

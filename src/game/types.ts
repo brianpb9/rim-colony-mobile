@@ -180,6 +180,7 @@ export interface Structure {
   qualityTitle?: string;
   cooldown?: number;
   claimedBy?: string;
+  earthGrave?: boolean;
   buriedName?: string;
   buriedEpitaph?: string;
   isAncientSeal?: boolean;
@@ -292,6 +293,10 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  burialPhase?: 'fetch' | 'carry' | 'inter';
+  earthGrave?: boolean;
+  burialPlan?: string;
+  burialDecision?: string;
   care?: string;
   provision?: string;
   shiftPlan?: string;

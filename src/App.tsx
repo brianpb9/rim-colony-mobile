@@ -2872,7 +2872,7 @@ export function App() {
           dockTab === 'select' && (() => {
             const history = inspectedStructure.history;
             const structDef = STRUCTURES[inspectedStructure.type];
-            const structName = structDef?.name ?? inspectedStructure.type.replace(/_/g, ' ');
+            const structName = inspectedStructure.earthGrave ? 'Earthen Grave' : structDef?.name ?? inspectedStructure.type.replace(/_/g, ' ');
             const isDamaged = inspectedStructure.hp < inspectedStructure.maxHp;
             const isMovable = MOVABLE_STRUCTURE_TYPES.has(inspectedStructure.type);
             const isPowerStruct =
@@ -2932,6 +2932,13 @@ export function App() {
                       )}
                     </div>
 
+                    {inspectedStructure.type === 'grave' && (
+                      <p className="text-xs leading-snug text-[#EBC88F]">
+                        {inspectedStructure.buriedEpitaph ?? (inspectedStructure.buriedName
+                          ? 'In memory of ' + inspectedStructure.buriedName
+                          : 'An empty grave. The crew will bring a fallen colonist here when it’s safe.')}
+                      </p>
+                    )}
                     {isBedStruct && (
                       <div
                         data-testid="inspected-bed-shelter-status"
