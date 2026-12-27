@@ -1,5 +1,7 @@
 import { markGridDirty } from '../colonyIndex';
 import { endEmergencyOrders } from './defense';
+import type { Project } from './planTypes';
+import { isAtCamp } from '../character/journey';
 import type { GameState } from '../types';
 
 export interface LivingEvent {
@@ -70,6 +72,21 @@ export function startHandsFree(s: GameState): boolean {
   s.autonomy.nextCheck = 0;
   return true;
 }
+// Only project-owned marks belong to this trip. A tree on the quote may
+// already carry a player's order and therefore not be in marked.
+export function stopTimberTrips(s: GameState, project: Project, label = 'Idle') {
+  if (!project.marked.length) return;
+  for (const pawn of s.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || pawn.drafted || pawn.downed ||
+        pawn.job.type !== 'chop' || !isAtCamp(pawn) ||
+        s.activeExpeditions?.some(e => e.pawnIds.includes(pawn.id))) continue;
+    if (!project.marked.some(t => t.x === pawn.job.targetX && t.y === pawn.job.targetY)) continue;
+    pawn.job = { type: 'idle', label };
+    pawn.path = [];
+    pawn.idleWaitUntil = 0;
+  }
+}
+
 // An unpaid wood order belongs to the temporary grant. Release only its
 // own marks. Paid construction retains its tile progress and its receipt.
 export function releaseSessionWork(s:GameState) {
@@ -78,6 +95,7 @@ export function releaseSessionWork(s:GameState) {
   for (const p of a.projects) {
     if (p.decision!=='delegate' || (a.policy.overrides[p.goal]??a.policy.mode)==='delegate' ||
         (p.status!=='building' && p.status!=='gathering')) continue;
+    stopTimberTrips(s, p);
     for (const at of p.marked) {
       const t=s.tiles[at.y]?.[at.x];
       if (t?.designation==='chop') {

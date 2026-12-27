@@ -56,6 +56,26 @@ export function runWatchSessionTests() {
   const project=ask.autonomy!.projects.find(p=>p.status==='gathering')!;
   check(project?.marked.length,'RF-03 no real wood order');
   const mark=project.marked[0];
+  for (const scope of ['takeover','cancel','whole'] as const) {
+    const trip=structuredClone(ask);
+    startHandsFree(trip);
+    const active=trip.autonomy!.projects.find(p=>p.id===project.id)!;
+    const [cutter,other]=trip.pawns.filter(p=>p.faction==='colony');
+    const own=trip.tiles.flat().find(t=>t.natural==='tree' && t.designation==='none' &&
+      !active.marked.some(m=>m.x===t.x && m.y===t.y))!;
+    own.designation='chop';
+    for(const [pawn,tree] of [[cutter,mark],[other,own]] as const) {
+      pawn.job={type:'chop',label:'Cutting wood',targetX:tree.x,targetY:tree.y};
+      pawn.path=[{x:tree.x,y:tree.y}];
+    }
+    const manualJob=other.job;
+    if(scope==='whole') endHandsFree(trip);
+    else planAction(trip,active.id,active.version,scope);
+    check(cutter.job.type==='idle' && !cutter.path.length && !active.permissionId,
+      'RF-03 abandoned tree still has a worker in transit');
+    check(other.job===manualJob && other.path.length===1 && own.designation==='chop',
+      'RF-03 player tree order interrupted');
+  }
   const fork=restore(ask);
   check(!handsFreeActive(fork)&&fork.autonomy?.policy.mode==='ask'&&fork.tiles[mark.y][mark.x].designation!=='chop','RF-23 unauthorized tree after reload');
   const price=ask.resources.wood;

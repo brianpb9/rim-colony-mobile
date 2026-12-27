@@ -2,7 +2,7 @@
 
 ## 2026-12-27 · Hands-free Watch and living settlers · protected playtest
 
-Use the local branch `codex/rimfront-living-watch`. It descends from the released `4702a25` via the mobile safety work in `a8fc511`. The old public playtest remains unchanged. The new simulation is `2ac39a2`. The crowd label pass in `2462c79` and offline asset manifest in `7ed00a6` keep that simulation. Use the protected preview supplied separately. Do not put a share token in the repo.
+Use the local branch `codex/rimfront-living-watch`. It descends from the released `4702a25` via the mobile safety work in `a8fc511`. The old public playtest remains unchanged. The new simulation is `2ac39a2`. The crowd label pass in `2462c79` and offline asset manifest in `7ed00a6` keep that simulation. The visual pass in `5e3fac0` separates co-located actors and their tap targets. A follow-up ends outbound project timber trips immediately on explicit cancellation, takeover and grant release, including at load. Existing player marks and paid progress stay intact. The full recordings predate these corrections. Replay against the appropriate simulation revision for each session. Use the protected preview supplied separately. Do not put a share token in the repo.
 
 ### Playing and taking over
 

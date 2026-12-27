@@ -1,5 +1,5 @@
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
-import { handsFreeActive, endHandsFree } from './living';
+import { handsFreeActive, endHandsFree, stopTimberTrips } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
 // At most one job can reserve future timber. Once paid, the blueprint is the receipt.
 import { getColonyIndex, markGridDirty, isTileEnclosed } from '../colonyIndex';
@@ -540,6 +540,10 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
   const p = data(s).projects.find((item) => item.id === id);
   if (!p || p.version !== version || ['used', 'operational', 'cancelled'].includes(p.status))
     return 'That plan is no longer current.';
+  if (action === 'cancel' || action === 'takeover') {
+    stopTimberTrips(s, p);
+    if (!p.paid) p.permissionId = undefined;
+  }
   if (action === 'cancel') return stop(s, p, 'Cancelled. Only unfinished work was refunded.', true);
   if (action === 'takeover') return stop(s, p, 'Manual control. Existing blueprints kept.');
   if (action === 'resume' && p.status === 'paused') {
@@ -830,15 +834,7 @@ export function stepProjects(s: GameState) {
         if (hold===warmth||hold===coldTrees) rememberColdTrip(s,p);
         p.suspended = p.marked.slice();
         if (handsFreeActive(s) && p.decision==='delegate') {
-          // Stop the actual outbound trip before clearing the automatic
-          // mark. Never cancel an unrelated player-marked chop order.
-          for (const c of home(s)) {
-            if (c.drafted || c.downed || c.job.type!=='chop' ||
-                !p.marked.some(t=>t.x===c.job.targetX && t.y===c.job.targetY)) continue;
-            c.job={type:'idle',label:'Waiting for a safe route'};
-            c.path=[];
-            c.idleWaitUntil=0;
-          }
+          stopTimberTrips(s, p, 'Waiting for a safe route');
         }
         release(s, p);
       }
