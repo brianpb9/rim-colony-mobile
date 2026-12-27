@@ -301,9 +301,12 @@ async function run(browser, width, mode) {
       await tap('Check key');
       const leader = field('API leader model'), worker = field('API crew model');
       await leader.waitFor();
-      assert.equal(await worker.inputValue(),'local');
+      assert.equal(await worker.inputValue(),'');
+      assert.equal(await leader.inputValue(),'');
+      assert(!await button('Enable API adviser').isEnabled());
       await leader.selectOption(models[0]);
-      if (team) await worker.selectOption(models[1]);
+      assert(!await button('Enable API adviser').isEnabled());
+      await worker.selectOption(team?models[1]:'local');
       assert.deepEqual(calls,['models']);
       await checkStorage();
       const enable = button('Enable API adviser');
@@ -325,6 +328,10 @@ async function run(browser, width, mode) {
       }
       assert.deepEqual(calls,team?['models','api','crew']:['models','api']);
       if(mode==='api'){
+        const receipt=await p.getByTestId('shift-result').innerText();
+        assert(receipt.includes(models[0]+' chose cook')&&receipt.includes('Quiet Finch')&&receipt.includes(team?models[1]:'Local AI'),receipt);
+        const receipt=await p.getByTestId('shift-result').innerText();
+        assert(receipt.includes(models[0]+' chose cook')&&receipt.includes('Quiet Finch')&&receipt.includes(team?models[1]:'Local AI'),receipt);
         const before=await status.innerText();
         await leader.selectOption(models[1]);
         await worker.selectOption(models[0]);

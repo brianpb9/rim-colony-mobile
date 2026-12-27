@@ -164,7 +164,7 @@ export function ColonyBrain({s,settings=false,startPilot}:{s:GameState;settings?
   return <section aria-label="Colony brain" className={settings?'text-sm bg-[#11191C]/80 rounded-xl p-3 space-y-2':'text-[13px] border-t border-white/20 mt-3'}>
     <div className="flex items-center justify-between gap-1 mt-1">
       <strong className="text-[15px] text-[#f7c36e]">Colony brain</strong>
-      <span className="text-[#aae5c7] font-bold">{phone&&(Number.isFinite(phone.next)&&phone.used<6||phone.pending)?phone.kind+' on':on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
+      <span className="text-[#aae5c7] font-bold">{phone&&(Number.isFinite(phone.next)&&phone.used<6||phone.pending)?phone.kind+(phone.pending?' · Thinking':phone.used?' · Connected':' · Waiting'):on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
     </div>
     {settings&&!mac&&!on&&location.hostname!=='appassets.androidplatform.net'&&<PhoneBrain s={s} startPilot={startPilot} reset={()=>stopCouncil(s)} update={draw}/>}
     {settings&&!phone&&!local&&<p className="text-[#c1d1d5] text-xs pt-2">Other options · AI apps require copy and paste. Live requires a Mac.</p>}

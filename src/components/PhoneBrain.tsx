@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice } from '../game/ai/adviser';
+import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel,adviceLabel } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
-type Link={kind:Kind;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+type Link={kind:Kind;interval:number;result?:string;interval:number;result?:string;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
 const links=new WeakMap<GameState,Link>();
 const device=()=>location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const limit=6;
@@ -45,22 +45,28 @@ export function tickPhone(s:GameState){
   if(brief.meals<brief.crew*2||brief.wood<(s.autonomy?.policy.reserve??0)){
     x.message='Local AI is protecting food and wood reserves.';return true;
   }
-  if(brief.options.length<2){x.message='Waiting for two safe jobs. Keep the game running.';return true}
+  if(brief.options.length<2){
+    x.message=brief.options.length?'Only one job is open ('+brief.options[0].job+'). The leader needs a second option.':
+      'No open jobs to compare. Local AI continues until two safe jobs are available.';return true
+  }
   const req=x.pending=new AbortController();
   const body={...brief,model:x.leader,...(x.crew==='local'?{}:{members:x.crew,crewOptions:crewFor(s,brief)})};
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
     !s.gameOver&&!s.victory&&!document.hidden;
   const reserve=()=>{if(!active()||x.used>=limit)return false;x.used++;return true};
   x.message='Comparing '+brief.options.map(o=>o.job).join(', ')+'…';
-  x.next=performance.now()+300000;
+  x.next=performance.now()+x.interval;
   const timer=setTimeout(()=>req.abort(),60000);
   const request=x.kind==='API'?requestPhoneOpenAI(x.key,body,req.signal,reserve):
     requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
     const accepted=active()&&acceptLiveAdvice(s,brief,a.choice,a.reason,a.worker);
-    x.message=accepted?'Leader · '+a.reason+(a.workerReason?' Crew · '+a.workerReason:
-      a.memberFailed?' Local AI chose the worker.':''):'Conditions changed. Local AI kept control.';
+    const crewModel=a.worker!==undefined?body.members:'Local AI';
+    x.result=accepted?'Leader · '+body.model+' chose '+brief.options[a.choice].job+
+      '. Crew · '+crewModel+' · '+(adviceLabel(s)?.split(' · ')[0]??'resident')+'.':undefined;
+    x.message=accepted?a.reason+(a.workerReason?' '+a.workerReason:
+      a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':''):'Conditions changed. Local AI kept control.';
   }).catch((e:unknown)=>{
     if(links.get(s)!==x)return;
     x.key='';x.next=Infinity;
@@ -84,11 +90,13 @@ function ModelControls({kind,models,leader,crew,chooseLeader,chooseCrew}:{
   return <>
     <label className="block">Leader · selects a job
       <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>chooseLeader(e.target.value)}>
-        {names}
+        {!leader&&<option value="" disabled>Choose leader model</option>}{names}
       </select>
     </label>
     <label className="block">Crew · selects a worker
       <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>chooseCrew(e.target.value)}>
+        {!crew&&<option value="" disabled>Choose crew model</option>}
+        {!crew&&<option value="" disabled>Choose crew model</option>}
         <option value="local">Local AI</option>{names}
       </select>
     </label>
@@ -100,15 +108,16 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   const [show,setShow]=useState(false),[plan,setPlan]=useState(false);
   const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
   const [list,options]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
-  const [leader,pick]=useState(''),[crew,pickCrew]=useState('local');
+  const [leader,pick]=useState(''),[crew,pickCrew]=useState('');
+  const [interval,period]=useState(300000);
   const [account,identify]=useState<{owner:string;label:string;used:number}>();
   const [closing,setClosing]=useState(false),[warning,warn]=useState('');
   const attempt=useRef<AbortController|undefined>(undefined);
   const signing=useRef('');
   const link=phoneLink(s),enabled=handsFreeActive(s);
   const init=(k:Kind,models:Model[])=>{
-    method(k);options(models);pick(models[0]?.slug??'');pickCrew('local');
-    setMsg(models.length?'Models found. Choose a leader and an optional crew model.':'No compatible models. Check your access.');
+    method(k);options(models);pick('');pickCrew('');
+    setMsg(models.length?'Choose both roles. Select Local AI for crew to save requests.':'No compatible models. Check your access.');
   };
   const restore=(info:{active:string;used:number;models:Model[]},owner:string)=>{
     if(owner!==tab||typeof info.active!=='string'||!/^Account [0-9]+$/.test(info.active)||
@@ -202,7 +211,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
     if(kind==='ChatGPT'&&(!account||account.owner!==tab||account.used>=limit))return;
     reset();
-    links.set(s,{kind,models:list,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
+    links.set(s,{kind,interval,models:list,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
     cancel();tickPhone(s);update();
   }
   function changeModel(role:'leader'|'crew',slug:string){
@@ -212,7 +221,8 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     link[role]=slug;
     update();
   }
-  const status=link?link.used+' / '+limit+' requests · '+link.message+(!link.pending&&link.used>=limit?' Limit reached. Local AI continues.':''):msg;
+  const seconds=link&&Number.isFinite(link.next)?Math.max(0,Math.ceil((link.next-performance.now())/1000)):0;
+  const status=link?link.message+(!link.pending&&link.used>=limit?' Limit reached. Local AI continues.':''):msg;
   return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0">
     {!enabled&&startPilot&&!closing&&!busy&&<div className={box}>
       <b className="text-[#f6c987]">Autopilot is off</b>
@@ -226,14 +236,32 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
         <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. A crew model can use one extra request.</p>
       </>:<p>Disconnect to set up a new session.</p>}
+      <div className="border-t border-white/15 pt-2 space-y-1">
+        <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
+        <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
+        {link.result&&<p className="break-words" data-testid="shift-result">{link.result}</p>}
+        {link.pending?<p>Asking your models…</p>:link.used>0&&link.used<limit&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
+      </div>
+      <div className="border-t border-white/15 pt-2 space-y-1">
+        <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
+        <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
+        {link.result&&<p className="break-words" data-testid="shift-result">{link.result}</p>}
+        {link.pending?<p>Asking your models…</p>:link.used>0&&link.used<limit&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
+      </div>
       <button className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
     </div>:list.length?<div className={box}>
       {account&&<p>ChatGPT · {account.label} · {limit-account.used} requests left</p>}
       <ModelControls kind={kind} models={list} leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
-      <p className="text-[#bfcdcd]">Shares stock totals, job options and anonymous worker scores. One decision every 5 minutes at most, up to 6 model requests this session. Emergencies stay local.</p>
+      <label className="block">Decision interval
+        <select className={field} value={interval} onChange={e=>period(Number(e.target.value))}>
+          <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
+        </select>
+      </label>
+      <p className="text-[#bfcdcd]">The leader compares safe jobs. Crew picks between eligible workers. Local AI handles emergencies and carries out the work.</p>
+      <p className="text-xs">Up to 6 calls per session. One for the leader and one if crew has a choice. Sends stock totals, job options and anonymous worker scores.</p>
       <p>{kind==='API'?'Uses your paid OpenAI API balance.':'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}
-      <button disabled={!enabled||account?.used===limit} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
+      <button disabled={!enabled||!leader||!crew||account?.used===limit} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
       <button className={btn+'rim-btn-steel'} onClick={stop}>Cancel connection</button>
     </div>:<>
       <section className={box}>
