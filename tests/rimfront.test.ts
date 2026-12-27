@@ -72,6 +72,14 @@ import { runSupplyLogistics15Tests } from './supplyLogistics15.test';
 import { runTransportOrbit17Tests } from './transportOrbit17.test';
 import { runCivicPolitics16Tests } from './civicPolitics16.test';
 import { runPerfPlatform18Tests } from './perfPlatform18.test';
+import { runReadinessSurvival14Tests } from './readinessSurvival14.test';
+import { runSettlementContinuity14Tests } from './settlementContinuity14.test';
+import { runCognitionAndMemory16Tests } from './cognitionAndMemory16.test';
+import { runEverydayBonds16Tests } from './everydayBonds16.test';
+import { runSocietyLegacy16Tests } from './societyLegacy16.test';
+import { runTacticalMedicine17Tests } from './tacticalMedicine17.test';
+import { runGeopoliticsLegacy17Tests } from './geopoliticsLegacy17.test';
+import { runUxAndContent18Tests } from './uxAndContent18.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5724,6 +5732,14 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 120 (Transport & Orbit 1.7.0 — shipyards, airlift, orbital launch gate, site archetypes & causal ledger)',fn:async()=>{const r=await runTransportOrbit17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 121 (Civic Politics 1.6.0 — delegated commitments, kinship grief, HVAC feasibility, tavern & life stages)',fn:async()=>{const r=await runCivicPolitics16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 122 (Performance & Platform 1.8.0 — code-splitting, audio/SW/server contract, PWA & touch targets)',fn:async()=>{const r=await runPerfPlatform18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 123 (Readiness Survival 1.4.0 — 2nd rifle budget, cardinal ore mining & vest targeting)',fn:async()=>{const r=await runReadinessSurvival14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 124 (Settlement Continuity 1.4.0 — distant city LOD, outage pivot, experience loop & start matrix)',fn:async()=>{const r=await runSettlementContinuity14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 125 (Cognition & Memory 1.6.0 — 3-horizon planner, epistemic ledger, learning divergence & causal graph)',fn:async()=>{const r=await runCognitionAndMemory16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 126 (Everyday Bonds 1.6.0 — gatherings, Sari tavern arc, bed yield, portion check, dining & hygiene)',fn:async()=>{const r=await runEverydayBonds16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 127 (Society & Legacy 1.6.0 — households, justice, wages, strikes, secrets, succession & cues)',fn:async()=>{const r=await runSocietyLegacy16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 128 (Tactical Medicine 1.7.0 — 3-tier response, flank memory, physiology, etiology, prosthetics & siege)',fn:async()=>{const r=await runTacticalMedicine17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 129 (Geopolitics & Legacy 1.7.0 — world history, dynamic trade, anomaly, post-orbit & campaign legacy)',fn:async()=>{const r=await runGeopoliticsLegacy17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 130 (UX & Content Platform 1.8.0 — story dedup, map cues, mood tracer, content packs & Title challenge code)',fn:async()=>{const r=await runUxAndContent18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

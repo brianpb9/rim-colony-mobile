@@ -1,0 +1,4306 @@
+import { availableForAssignment } from '../character/journey';
+import type {
+  BiomeType,
+  FactionId,
+  FactionState,
+  GameState,
+  Pawn,
+  ResourceType,
+  SkillKey,
+  WeatherState,
+} from '../types';
+import { getWorldDay } from './worldCalendar';
+
+// ============================================================================
+// Constants & Shared Helpers
+// ============================================================================
+
+export const GEOPOLITICS_LEGACY_17_VERSION = 1 as const;
+
+const RESOURCE_KEYS: readonly ResourceType[] = [
+  'wood',
+  'steel',
+  'stone',
+  'raw_food',
+  'meal',
+  'medicine',
+  'silver',
+] as const;
+
+const BASE_RESOURCE_PRICE: Record<ResourceType, number> = {
+  wood: 2.5,
+  steel: 6.5,
+  stone: 3.0,
+  raw_food: 3.2,
+  meal: 6.0,
+  medicine: 18.0,
+  silver: 1.0,
+};
+
+const RESOURCE_WEIGHT_KG: Record<ResourceType, number> = {
+  wood: 1.2,
+  steel: 2.4,
+  stone: 3.0,
+  raw_food: 0.7,
+  meal: 0.5,
+  medicine: 0.3,
+  silver: 0.02,
+};
+
+function clamp(n: number, min: number, max: number): number {
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function mulberry32(seed: number): () => number {
+  let a = (seed >>> 0) || 1;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function nextId(mod: GeopoliticsLegacy17State, prefix: string): string {
+  mod.serial += 1;
+  return `${prefix}_${mod.serial}`;
+}
+
+function livingColonyPawns(state: GameState): Pawn[] {
+  return state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+}
+
+function findFaction(state: GameState, factionId: FactionId): FactionState | undefined {
+  return state.factions?.find((f) => f.id === factionId);
+}
+
+function adjustFactionGoodwill(state: GameState, factionId: FactionId, delta: number): number {
+  const f = findFaction(state, factionId);
+  if (!f) return 0;
+  f.goodwill = clamp(Math.round(f.goodwill + delta), -100, 100);
+  return f.goodwill;
+}
+
+function pushWorldNews(state: GameState, line: string): void {
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  state.worldNews.push(line);
+  if (state.worldNews.length > 80) {
+    state.worldNews.splice(0, state.worldNews.length - 80);
+  }
+}
+
+function applyResourceDelta(
+  state: GameState,
+  delta?: Partial<Record<ResourceType, number>>
+): void {
+  if (!delta) return;
+  for (const key of RESOURCE_KEYS) {
+    const d = delta[key];
+    if (typeof d === 'number' && Number.isFinite(d) && d !== 0) {
+      state.resources[key] = Math.max(0, Math.round((state.resources[key] ?? 0) + d));
+    }
+  }
+}
+
+function hasResources(
+  state: GameState,
+  cost: Partial<Record<ResourceType, number>>
+): { ok: boolean; missing: Partial<Record<ResourceType, number>> } {
+  const missing: Partial<Record<ResourceType, number>> = {};
+  let ok = true;
+  for (const key of RESOURCE_KEYS) {
+    const need = cost[key] ?? 0;
+    if (need > 0) {
+      const have = state.resources[key] ?? 0;
+      if (have < need) {
+        ok = false;
+        missing[key] = need - have;
+      }
+    }
+  }
+  return { ok, missing };
+}
+
+function debitResources(state: GameState, cost: Partial<Record<ResourceType, number>>): void {
+  for (const key of RESOURCE_KEYS) {
+    const need = cost[key] ?? 0;
+    if (need > 0) {
+      state.resources[key] = Math.max(0, (state.resources[key] ?? 0) - need);
+    }
+  }
+}
+
+// ============================================================================
+// RF-095 Types: History-Driven World Event Selector
+// ============================================================================
+
+export type HistoricalArcKind =
+  | 'upstream_talin'
+  | 'former_comrade_dax'
+  | 'cook_apprentice_medicine'
+  | 'unpaid_debt';
+
+export type HistoricalArcStatus = 'unresolved' | 'escalated' | 'resolved' | 'expired';
+
+export interface HistoricalArcRecord {
+  id: string;
+  kind: HistoricalArcKind;
+  title: string;
+  originWorldDay: number;
+  involvedNames: string[];
+  originRegion: string;
+  factionId?: FactionId;
+  severity: number; // 1..10
+  status: HistoricalArcStatus;
+  followUpCount: number;
+  lastTriggeredWorldDay?: number;
+  resolutionNote?: string;
+  causalEvidenceIds: string[];
+}
+
+export interface WorldFollowUpChoice {
+  id: string;
+  label: string;
+  resolvesArc: boolean;
+  goodwillDelta: number;
+  resourceDelta?: Partial<Record<ResourceType, number>>;
+  outcomeNote: string;
+}
+
+export interface WorldFollowUpEvent {
+  id: string;
+  arcId: string;
+  arcKind: HistoricalArcKind;
+  headline: string;
+  summary: string;
+  causalReason: string;
+  urgencyScore: number;
+  triggeredWorldDay: number;
+  choices: WorldFollowUpChoice[];
+  resolvedChoiceId?: string;
+  resolvedWorldDay?: number;
+}
+
+// ============================================================================
+// RF-134 Types: Scout Knowledge & Medical-Backup / Permission Departure Gate
+// ============================================================================
+
+export interface ScoutMapKnowledge {
+  id: string;
+  scoutPawnId: string;
+  scoutName: string;
+  siteId: string;
+  siteName: string;
+  learnedWorldDay: number;
+  routeClarity: number; // 0..100
+  hazardNotes: string[];
+  sharedWithPawnIds: string[];
+  unlockedFollowUpSiteIds: string[];
+}
+
+export interface ExpeditionPermissionReview {
+  id: string;
+  targetSiteId: string;
+  partyPawnIds: string[];
+  authorized: boolean;
+  approvedBy: string;
+  reviewedWorldDay: number;
+  scoutKnowledgeUsedId?: string;
+  medicalCoverageOk: boolean;
+  remainingMedicIds: string[];
+  departingMedicIds: string[];
+  reasons: string[];
+}
+
+// ============================================================================
+// RF-219 Types: Pre-Landing Site-Plan Differentiator
+// ============================================================================
+
+export type SiteAccessRoute =
+  | 'river_corridor'
+  | 'mountain_pass'
+  | 'coastal_inlet'
+  | 'arid_caravan_track'
+  | 'frozen_ridge';
+
+export type SiteHazard =
+  | 'seasonal_flooding'
+  | 'deep_freeze'
+  | 'heat_drought'
+  | 'bandit_corridor'
+  | 'unstable_ruins'
+  | 'blight_spores';
+
+export type SiteDoctrine =
+  | 'river_trade_hub'
+  | 'insulated_fortress'
+  | 'arid_water_bastion'
+  | 'frontier_homestead';
+
+export interface PreLandingSiteInput {
+  siteId: string;
+  siteName: string;
+  biome: BiomeType;
+  accessRoutes: SiteAccessRoute[];
+  hazards: SiteHazard[];
+  watershedQuality: number; // 0..100
+  neighborPosture: 'cooperative' | 'wary' | 'hostile';
+  historicalImprint?: string;
+}
+
+export interface PreLandingSitePlan {
+  siteId: string;
+  siteName: string;
+  biome: BiomeType;
+  recommendedDoctrine: SiteDoctrine;
+  priorityBuilds: string[];
+  initialRationDaysRecommended: number;
+  hazardMitigations: string[];
+  routeLogisticsModifier: number;
+  waterAccessScore: number;
+  historicalModifiers: string[];
+  distinctPlanSignature: string;
+}
+
+// ============================================================================
+// RF-221 Types: Population-Aware Quests & Offers (No Railroading)
+// ============================================================================
+
+export type PopulationOfferKind =
+  | 'seasonal_contract'
+  | 'refugee_escort'
+  | 'artisan_commission'
+  | 'frontier_levy';
+
+export type PopulationOfferStatus = 'open' | 'accepted' | 'refused' | 'expired';
+
+export interface PopulationOffer {
+  id: string;
+  kind: PopulationOfferKind;
+  title: string;
+  factionId: FactionId;
+  targetPopulationBand: { min: number; max: number };
+  currentPopulationAtOffer: number;
+  requiresPopulationGrowth: false; // Invariant: offers never force colony growth
+  benefits: {
+    silver: number;
+    medicine: number;
+    goodwill: number;
+    optionalRecruitCount: number;
+  };
+  hazards: {
+    raidRiskDelta: number;
+    rationDrain: number;
+    hazardNote: string;
+  };
+  refusalCost: {
+    goodwillDelta: number;
+    reputationNote: string;
+    longTermPenaltyDays: number;
+  };
+  createdWorldDay: number;
+  deadlineWorldDay: number;
+  status: PopulationOfferStatus;
+  decidedWorldDay?: number;
+}
+
+export interface RefusalReputationRecord {
+  factionId: FactionId;
+  offerId: string;
+  expiresWorldDay: number;
+  note: string;
+}
+
+// ============================================================================
+// RF-234 Types: Dynamic Regional Pricing & Caravan Risk
+// ============================================================================
+
+export interface RegionalMarketQuoteInput {
+  regionId: string;
+  factionId: FactionId;
+  resource: ResourceType;
+  quantity: number;
+  side: 'buy' | 'sell';
+  distanceDays: number;
+  regionalSupplyRatio: number; // 0.1 (severe scarcity) .. 3.0 (glut)
+  routeThreatLevel?: number; // 0..1
+}
+
+export interface TransactionConsequencePreview {
+  regionId: string;
+  factionId: FactionId;
+  resource: ResourceType;
+  quantity: number;
+  side: 'buy' | 'sell';
+  baseUnitPrice: number;
+  scarcityMultiplier: number;
+  distanceMultiplier: number;
+  reputationMultiplier: number;
+  wealthAttentionMultiplier: number;
+  finalUnitPrice: number;
+  totalSilver: number;
+  caravanAmbushRisk: number; // 0..1
+  postTradeSilver: number;
+  postTradeResourceStock: number;
+  netColonyWealthDelta: number;
+  affordable: boolean;
+  warnings: string[];
+  transparentSummary: string;
+}
+
+export interface RegionalTradeRecord {
+  id: string;
+  worldDay: number;
+  regionId: string;
+  factionId: FactionId;
+  resource: ResourceType;
+  quantity: number;
+  side: 'buy' | 'sell';
+  totalSilver: number;
+  caravanAmbushRisk: number;
+}
+
+// ============================================================================
+// RF-237 Types: Trust-Gated Mutual Aid & Caravan Opportunity Cost
+// ============================================================================
+
+export type TrustGateTier = 'closed' | 'cautious_trade' | 'mutual_aid' | 'allied_compact';
+
+export interface CaravanDispatchPlan {
+  targetFactionId: FactionId;
+  targetRegionId: string;
+  purpose: 'trade' | 'mutual_aid';
+  tier: TrustGateTier;
+  allowed: boolean;
+  denialReasons: string[];
+  pawnIds: string[];
+  roundTripDays: number;
+  cargoWeightKg: number;
+  maxCarryCapacityKg: number;
+  rationsRequiredMeals: number;
+  packAnimalFeedRequired: number;
+  routeRiskScore: number; // 0..1
+  homeCampOpportunityCost: {
+    lostWorkHoursPerDay: number;
+    remainingWorkers: number;
+    remainingDefenders: number;
+    homeCoverageRatio: number; // 0..1
+    criticalRoleVacancies: string[];
+  };
+}
+
+export interface CommittedCaravanRecord {
+  id: string;
+  worldDay: number;
+  targetFactionId: FactionId;
+  targetRegionId: string;
+  purpose: 'trade' | 'mutual_aid';
+  pawnIds: string[];
+  roundTripDays: number;
+  rationsDebited: number;
+  cargo: Partial<Record<ResourceType, number>>;
+}
+
+// ============================================================================
+// RF-238 Types: Distinct Campaign Outcome Branches & Persistent Aftermath
+// ============================================================================
+
+export type CampaignOutcomeBranch =
+  | 'stay_and_endure'
+  | 'migrate_frontier'
+  | 'leave_world_orbit';
+
+export interface ColonistAftermathRecord {
+  pawnId: string;
+  name: string;
+  alive: boolean;
+  role: string;
+  fate:
+    | 'remained_homestead'
+    | 'migrated_caravan'
+    | 'departed_orbit'
+    | 'stayed_behind_after_launch'
+    | 'fallen_in_memory';
+  healthNote: string;
+  legacyTitle: string;
+}
+
+export interface CampaignOutcomeRecord {
+  id: string;
+  branch: CampaignOutcomeBranch;
+  resolvedWorldDay: number;
+  colonyName: string;
+  colonistFates: ColonistAftermathRecord[];
+  persistentAftermath: {
+    worldRegionStatus: string;
+    successorHook: string;
+    tradeNetworkEffect: string;
+    monumentsKept: number;
+    echoRecordEligible: boolean;
+  };
+  summary: string;
+}
+
+// ============================================================================
+// RF-243 Types: Optional Original Anomaly Investigation & Containment
+// ============================================================================
+
+export type OriginalArtifactKind =
+  | 'resonance_monolith'
+  | 'amber_chronolith'
+  | 'pale_geode_core';
+
+export type AnomalyDecision = 'study_deep' | 'observe_cautiously' | 'seal_and_leave';
+
+export interface ContainmentRoomSpec {
+  id: string;
+  roomLabel: string;
+  stoneWallIntegrity: number; // 0..100
+  doubleDoorAirlock: boolean;
+  powerShielding: boolean;
+  dedicatedGuardAssigned: boolean;
+  preparedWorldDay: number;
+  ready: boolean;
+  deficiencies: string[];
+}
+
+export interface AnomalyInvestigationState {
+  id: string;
+  artifactKind: OriginalArtifactKind;
+  artifactName: string;
+  siteId: string;
+  status:
+    | 'ignored_unopened'
+    | 'researched_safely'
+    | 'researched_with_residual_risk'
+    | 'sealed_permanently';
+  containmentRoomId?: string;
+  baseRiskScore: number; // 0..100
+  projectedResearchGain: number;
+  decision?: AnomalyDecision;
+  residualRiskActive: boolean;
+  residualHazardNote?: string;
+  researchYieldAwarded: number;
+  decidedWorldDay?: number;
+  outcomeSummary?: string;
+}
+
+export interface AnomalyRiskBenefitPreview {
+  anomalyId: string;
+  artifactName: string;
+  optionalNote: string;
+  containmentReady: boolean;
+  containmentDeficiencies: string[];
+  estimatedRiskDeepStudy: number; // 0..100
+  estimatedRiskCautiousObserve: number; // 0..100
+  projectedGainDeepStudy: number;
+  projectedGainCautiousObserve: number;
+  projectedResidualHazard: string;
+  sealOptionSafe: true;
+}
+
+// ============================================================================
+// RF-244 & RF-281 Types: Post-Orbit Discoveries & Late-Game Missions
+// ============================================================================
+
+export interface SpecialistRequirement {
+  skill: SkillKey;
+  minLevel: number;
+  roleLabel: string;
+}
+
+export interface PostOrbitDiscovery {
+  id: string;
+  sourceVoyageId: string;
+  discoveryName: string;
+  unlockedSiteId: string;
+  unlockedSiteName: string;
+  unlockedTechKey: string;
+  requiredCargo: Partial<Record<ResourceType, number>>;
+  requiredSpecialists: SpecialistRequirement[];
+  discoveredWorldDay: number;
+}
+
+export interface LateGameMissionRecord {
+  id: string;
+  discoveryId: string;
+  siteId: string;
+  siteName: string;
+  originColonyName: string;
+  launchedWorldDay: number;
+  arrivalWorldDay: number;
+  sharedCalendarSpanDays: number;
+  cargoLoaded: Partial<Record<ResourceType, number>>;
+  specialistPawnIds: string[];
+  status: 'en_route' | 'completed' | 'aborted';
+  unlockedTechKey: string;
+  unlockedOutcome?: string;
+}
+
+// ============================================================================
+// RF-257 Types: Autonomous Distant-City Leadership & Inter-Official Relations
+// ============================================================================
+
+export type CityPolicyId =
+  | 'open_trade'
+  | 'protectionist_tariffs'
+  | 'martial_conscription'
+  | 'humanitarian_relief'
+  | 'isolationist_quarantine';
+
+export interface CityOfficial {
+  id: string;
+  name: string;
+  title: 'mayor' | 'magistrate' | 'marshal' | 'envoy';
+  trait: 'pragmatic' | 'hawkish' | 'mercantile' | 'compassionate';
+  approval: number; // 0..100
+  tenureDays: number;
+}
+
+export interface AutonomousCityState {
+  cityId: string;
+  cityName: string;
+  factionId: FactionId;
+  leader: CityOfficial;
+  council: CityOfficial[];
+  policy: CityPolicyId;
+  prosperity: number; // 0..100
+  unrest: number; // 0..100
+  officialRelations: Record<string, number>; // -100..100 keyed by counterpart cityId / colonyId
+  leadershipHistory: Array<{
+    leaderName: string;
+    replacedWorldDay: number;
+    reason: string;
+  }>;
+}
+
+export interface InterOfficialDecision {
+  cityId: string;
+  counterpartId: string;
+  requestKind: 'aid' | 'travel_permit' | 'treaty';
+  approved: boolean;
+  relationScore: number;
+  activePolicy: CityPolicyId;
+  termsNote: string;
+  tariffModifier: number;
+}
+
+// ============================================================================
+// RF-258 Types: Eyewitness Intelligence & Regional Coalitions
+// ============================================================================
+
+export type IntelClaimKind =
+  | 'treaty_breach'
+  | 'smuggling_ring'
+  | 'imminent_invasion'
+  | 'war_crime';
+
+export interface EyewitnessIntel {
+  id: string;
+  witnessName: string;
+  sourceLocationId: string;
+  subjectFactionId: FactionId;
+  claimKind: IntelClaimKind;
+  credibility: number; // 0..100
+  corroboratedBy: string[];
+  recordedWorldDay: number;
+  usedFor: string[];
+}
+
+export interface RegionalCoalition {
+  id: string;
+  name: string;
+  targetThreatFactionId: FactionId;
+  memberFactionIds: FactionId[];
+  evidenceIntelIds: string[];
+  formedWorldDay: number;
+  cohesion: number; // 0..100
+  active: boolean;
+}
+
+// ============================================================================
+// RF-262 Types: Pre-Landing World History Generator
+// ============================================================================
+
+export interface HistoricalFigure {
+  id: string;
+  name: string;
+  eraYear: number;
+  role: 'founder' | 'peacekeeper' | 'raider_chieftain' | 'engineer' | 'chronicler';
+  factionOrigin: string;
+  deed: string;
+  legacyEffect: string;
+}
+
+export interface PastConflictRecord {
+  id: string;
+  name: string;
+  eraYear: number;
+  belligerents: [string, string];
+  outcome: string;
+  scarOnSite: string;
+  unresolvedTension: number; // 0..100
+}
+
+export interface SettlementOriginRecord {
+  siteId: string;
+  siteName: string;
+  foundedYear: number;
+  originKind:
+    | 'hydro_mill_commune'
+    | 'relay_outpost'
+    | 'salt_caravan_crossroads'
+    | 'observatory_haven';
+  founderId: string;
+  conflictId: string;
+  currentConditionExplanation: string;
+}
+
+export interface PreLandingWorldHistory {
+  seed: number;
+  biome: BiomeType;
+  eraSpanYears: number;
+  figures: HistoricalFigure[];
+  conflicts: PastConflictRecord[];
+  settlementOrigins: SettlementOriginRecord[];
+  regionalStateSummary: string;
+}
+
+// ============================================================================
+// RF-267 Types: Seasonal Lodging Guests
+// ============================================================================
+
+export type LodgingGuestStatus =
+  | 'staying'
+  | 'departed_amicable'
+  | 'departed_soured'
+  | 'returned_partner'
+  | 'returned_rival'
+  | 'joined_colony';
+
+export interface LodgingGuest {
+  id: string;
+  name: string;
+  originFactionId: FactionId;
+  skill: SkillKey;
+  skillLevel: number;
+  arrivedWorldDay: number;
+  seasonLengthDays: number;
+  daysStayed: number;
+  dailyBedFeeSilver: number;
+  dailyMealFeeSilver: number;
+  mealsConsumed: number;
+  silverPaid: number;
+  workHoursContributed: number;
+  hospitalityScore: number; // 0..100
+  status: LodgingGuestStatus;
+  departedWorldDay?: number;
+  returnOutcomeNote?: string;
+}
+
+// ============================================================================
+// RF-271 Types: Leadership Turnover & Crime Crackdowns on Corridors
+// ============================================================================
+
+export interface CorridorUpheavalEntry {
+  worldDay: number;
+  kind: 'leadership_turnover' | 'crime_crackdown' | 'district_takeover';
+  summary: string;
+}
+
+export interface RegionalCorridorState {
+  corridorId: string;
+  name: string;
+  controllingFactionId: FactionId;
+  safetyScore: number; // 0..100
+  crimeIndex: number; // 0..100
+  priceIndexMultiplier: number; // e.g. 0.8 .. 2.5
+  recentUpheavals: CorridorUpheavalEntry[];
+}
+
+// ============================================================================
+// RF-277 Types: Administrative Overhead, Law Upkeep & Diplomatic Friction
+// ============================================================================
+
+export interface TerritoryGovernanceInput {
+  controlledDistricts: number;
+  garrisonStrength: number;
+  activeAnnexations: number;
+  neighborFactionCount: number;
+  averageNeighborGoodwill: number;
+}
+
+export interface ExpansionFrictionReport {
+  controlledDistricts: number;
+  adminOverheadSilverPerDay: number;
+  lawEnforcementUpkeepSilverPerDay: number;
+  foodUpkeepMealsPerDay: number;
+  diplomaticFrictionPerDay: number;
+  overextensionIndex: number; // 0..100
+  expansionCapped: boolean;
+  sustainabilityStatus: 'balanced' | 'strained' | 'overextended';
+  breakdown: string[];
+}
+
+// ============================================================================
+// RF-306 Types: Cross-Campaign Veteran/Descendant Return (Anti-Clone / Anti-Dupe)
+// ============================================================================
+
+export interface CrossCampaignPersonIdentity {
+  canonicalPersonId: string;
+  fullName: string;
+  generation: number;
+  lineageParentId?: string;
+  originColonyId: string;
+  birthWorldDay: number;
+  status: 'active_in_colony' | 'archived_echo' | 'deceased';
+  currentColonyId?: string;
+  carriedHeirloomIds: string[];
+  obligationIds: string[];
+}
+
+export interface HeirloomAssetRecord {
+  assetId: string;
+  label: string;
+  ownerCanonicalPersonId: string;
+  currentColonyId: string;
+  transferHistory: Array<{
+    fromColonyId: string;
+    toColonyId: string;
+    worldDay: number;
+  }>;
+}
+
+export interface LineageObligationRecord {
+  obligationId: string;
+  description: string;
+  debtorCanonicalPersonId: string;
+  creditorFactionId: FactionId;
+  activeColonyId: string;
+  settled: boolean;
+}
+
+export interface LineageImportResult {
+  ok: boolean;
+  reason?: string;
+  importedPersonId?: string;
+  transferredHeirloomIds: string[];
+  transferredObligationIds: string[];
+}
+
+// ============================================================================
+// RF-311 Types: Compound Context Outcome Resolver
+// ============================================================================
+
+export type CompoundActionKind =
+  | 'field_harvest'
+  | 'night_watch'
+  | 'frontier_rescue'
+  | 'caravan_march';
+
+export interface CompoundContextInput {
+  actionKind: CompoundActionKind;
+  actorPawnId: string;
+  weather: WeatherState['type'];
+  dependentCount: number;
+  apparelInsulation: number; // 0..100
+  activeEventSeverity: 'none' | 'minor' | 'major';
+  allyRelationshipScore: number; // -100..100
+}
+
+export interface CompoundCauseFactor {
+  domain: 'weather' | 'dependents' | 'apparel' | 'event' | 'relationship';
+  impact: number;
+  explanation: string;
+}
+
+export interface CompoundOutcomeResult {
+  id: string;
+  worldDay: number;
+  actionKind: CompoundActionKind;
+  actorPawnId: string;
+  baseScore: number;
+  successScore: number; // 0..100
+  outcomeTier: 'triumph' | 'success' | 'strained_success' | 'setback';
+  fatigueDelta: number;
+  moodDelta: number;
+  causalFactors: CompoundCauseFactor[];
+  traceSummary: string;
+}
+
+// ============================================================================
+// RF-312 Types: Controlled Campaign-Legacy Challenge Modifiers (Zero Free Goods)
+// ============================================================================
+
+export type LegacyModifierId =
+  | 'winter_oath_memory'
+  | 'broken_truce_shadow'
+  | 'guild_charter_reputation'
+  | 'river_flood_chronicle';
+
+export interface CampaignLegacyChoice {
+  modifierId: LegacyModifierId;
+  sourceColonyName: string;
+  sourceMemoryTitle: string;
+  optInEnabled: boolean;
+  challengeEffects: {
+    hazardIntensityDelta: number; // bounded -0.15..+0.25
+    diplomacyStartDelta: number; // bounded -15..+15
+    narrativeHook: string;
+  };
+  freeStartingGoodsGranted: 0;
+  preservesInitialChoices: true;
+}
+
+// ============================================================================
+// RF-317 Types: RimFront Original Identity Emphasis Profile
+// ============================================================================
+
+export type IdentityEmphasisProfileId =
+  | 'multi_gen_artisans'
+  | 'city_network'
+  | 'frontier_family';
+
+export interface LongHorizonObjective {
+  id: string;
+  label: string;
+  metricKey:
+    | 'masterworkHeirlooms'
+    | 'apprenticeLineages'
+    | 'alliedCities'
+    | 'activeTradeCorridors'
+    | 'multiGenHouseholds'
+    | 'familyReunions';
+  targetValue: number;
+  currentValue: number;
+  completed: boolean;
+  replayHook: string;
+}
+
+export interface IdentityEmphasisState {
+  activeProfile: IdentityEmphasisProfileId;
+  selectedWorldDay: number;
+  worldFocusWeights: {
+    craftMastery: number;
+    interCityDiplomacy: number;
+    householdContinuity: number;
+  };
+  objectives: LongHorizonObjective[];
+  epilogueReplayReasons: string[];
+}
+
+// ============================================================================
+// Aggregate Root State & Serialization
+// ============================================================================
+
+export interface GeopoliticsLegacy17State {
+  version: 1;
+  serial: number;
+  // RF-095
+  historicalArcs: HistoricalArcRecord[];
+  followUpEvents: WorldFollowUpEvent[];
+  // RF-134
+  scoutKnowledge: ScoutMapKnowledge[];
+  departureReviews: ExpeditionPermissionReview[];
+  // RF-219
+  preLandingPlans: PreLandingSitePlan[];
+  // RF-221
+  populationOffers: PopulationOffer[];
+  refusalReputationLog: RefusalReputationRecord[];
+  // RF-234
+  regionalScarcityOverrides: Record<string, number>; // `${regionId}:${resource}` -> ratio
+  regionalTradeHistory: RegionalTradeRecord[];
+  // RF-237
+  committedCaravans: CommittedCaravanRecord[];
+  // RF-238
+  campaignOutcomes: CampaignOutcomeRecord[];
+  // RF-243
+  containmentRooms: ContainmentRoomSpec[];
+  anomalies: AnomalyInvestigationState[];
+  // RF-244 & RF-281
+  postOrbitDiscoveries: PostOrbitDiscovery[];
+  lateGameMissions: LateGameMissionRecord[];
+  unlockedLateTechKeys: string[];
+  // RF-257
+  autonomousCities: AutonomousCityState[];
+  // RF-258
+  eyewitnessIntel: EyewitnessIntel[];
+  regionalCoalitions: RegionalCoalition[];
+  treatyModifiers: Record<string, number>; // factionId/cityId -> price multiplier delta
+  // RF-262
+  preLandingHistory: PreLandingWorldHistory | null;
+  // RF-267
+  lodgingGuests: LodgingGuest[];
+  // RF-271
+  corridors: RegionalCorridorState[];
+  // RF-277
+  lastGovernanceReport: ExpansionFrictionReport | null;
+  governanceDeficitStreak: number;
+  // RF-306
+  lineageRegistry: {
+    persons: CrossCampaignPersonIdentity[];
+    heirlooms: HeirloomAssetRecord[];
+    obligations: LineageObligationRecord[];
+  };
+  // RF-311
+  compoundOutcomeTraces: CompoundOutcomeResult[];
+  // RF-312
+  availableLegacyModifiers: CampaignLegacyChoice[];
+  activeLegacyModifiers: CampaignLegacyChoice[];
+  // RF-317
+  identityEmphasis: IdentityEmphasisState | null;
+}
+
+type GameStateWithGeopoliticsLegacy17 = GameState & {
+  geopoliticsLegacy17?: GeopoliticsLegacy17State;
+};
+
+function createFreshState(): GeopoliticsLegacy17State {
+  return {
+    version: 1,
+    serial: 0,
+    historicalArcs: [],
+    followUpEvents: [],
+    scoutKnowledge: [],
+    departureReviews: [],
+    preLandingPlans: [],
+    populationOffers: [],
+    refusalReputationLog: [],
+    regionalScarcityOverrides: {},
+    regionalTradeHistory: [],
+    committedCaravans: [],
+    campaignOutcomes: [],
+    containmentRooms: [],
+    anomalies: [],
+    postOrbitDiscoveries: [],
+    lateGameMissions: [],
+    unlockedLateTechKeys: [],
+    autonomousCities: [],
+    eyewitnessIntel: [],
+    regionalCoalitions: [],
+    treatyModifiers: {},
+    preLandingHistory: null,
+    lodgingGuests: [],
+    corridors: [],
+    lastGovernanceReport: null,
+    governanceDeficitStreak: 0,
+    lineageRegistry: {
+      persons: [],
+      heirlooms: [],
+      obligations: [],
+    },
+    compoundOutcomeTraces: [],
+    availableLegacyModifiers: [],
+    activeLegacyModifiers: [],
+    identityEmphasis: null,
+  };
+}
+
+export function ensureGeopoliticsLegacy17(state: GameState): GeopoliticsLegacy17State {
+  const s = state as GameStateWithGeopoliticsLegacy17;
+  if (s.geopoliticsLegacy17 && s.geopoliticsLegacy17.version === 1) {
+    const mod = s.geopoliticsLegacy17;
+    if (!Number.isFinite(mod.serial)) mod.serial = 0;
+    if (!Array.isArray(mod.historicalArcs)) mod.historicalArcs = [];
+    if (!Array.isArray(mod.followUpEvents)) mod.followUpEvents = [];
+    if (!Array.isArray(mod.scoutKnowledge)) mod.scoutKnowledge = [];
+    if (!Array.isArray(mod.departureReviews)) mod.departureReviews = [];
+    if (!Array.isArray(mod.preLandingPlans)) mod.preLandingPlans = [];
+    if (!Array.isArray(mod.populationOffers)) mod.populationOffers = [];
+    if (!Array.isArray(mod.refusalReputationLog)) mod.refusalReputationLog = [];
+    if (!isPlainObject(mod.regionalScarcityOverrides)) mod.regionalScarcityOverrides = {};
+    if (!Array.isArray(mod.regionalTradeHistory)) mod.regionalTradeHistory = [];
+    if (!Array.isArray(mod.committedCaravans)) mod.committedCaravans = [];
+    if (!Array.isArray(mod.campaignOutcomes)) mod.campaignOutcomes = [];
+    if (!Array.isArray(mod.containmentRooms)) mod.containmentRooms = [];
+    if (!Array.isArray(mod.anomalies)) mod.anomalies = [];
+    if (!Array.isArray(mod.postOrbitDiscoveries)) mod.postOrbitDiscoveries = [];
+    if (!Array.isArray(mod.lateGameMissions)) mod.lateGameMissions = [];
+    if (!Array.isArray(mod.unlockedLateTechKeys)) mod.unlockedLateTechKeys = [];
+    if (!Array.isArray(mod.autonomousCities)) mod.autonomousCities = [];
+    if (!Array.isArray(mod.eyewitnessIntel)) mod.eyewitnessIntel = [];
+    if (!Array.isArray(mod.regionalCoalitions)) mod.regionalCoalitions = [];
+    if (!isPlainObject(mod.treatyModifiers)) mod.treatyModifiers = {};
+    if (!Array.isArray(mod.lodgingGuests)) mod.lodgingGuests = [];
+    if (!Array.isArray(mod.corridors)) mod.corridors = [];
+    if (!Number.isFinite(mod.governanceDeficitStreak)) mod.governanceDeficitStreak = 0;
+    if (!isPlainObject(mod.lineageRegistry)) {
+      mod.lineageRegistry = { persons: [], heirlooms: [], obligations: [] };
+    }
+    if (!Array.isArray(mod.lineageRegistry.persons)) mod.lineageRegistry.persons = [];
+    if (!Array.isArray(mod.lineageRegistry.heirlooms)) mod.lineageRegistry.heirlooms = [];
+    if (!Array.isArray(mod.lineageRegistry.obligations)) mod.lineageRegistry.obligations = [];
+    if (!Array.isArray(mod.compoundOutcomeTraces)) mod.compoundOutcomeTraces = [];
+    if (!Array.isArray(mod.availableLegacyModifiers)) mod.availableLegacyModifiers = [];
+    if (!Array.isArray(mod.activeLegacyModifiers)) mod.activeLegacyModifiers = [];
+    return mod;
+  }
+  const fresh = createFreshState();
+  s.geopoliticsLegacy17 = fresh;
+  return fresh;
+}
+
+export function serializeGeopoliticsLegacy17State(state: GameState): string {
+  return JSON.stringify(ensureGeopoliticsLegacy17(state));
+}
+
+function sanitizeNumberRecord(raw: unknown): Record<string, number> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function deserializeGeopoliticsLegacy17State(
+  raw: string
+): GeopoliticsLegacy17State | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.version !== 1) return null;
+    if (
+      typeof parsed.serial !== 'number' ||
+      !Number.isFinite(parsed.serial) ||
+      parsed.serial < 0
+    ) {
+      return null;
+    }
+    // Validate required structural anchors so truncated/arbitrary objects fail cleanly
+    if (!isPlainObject(parsed.lineageRegistry)) return null;
+    const lr = parsed.lineageRegistry;
+    if (
+      !Array.isArray(lr.persons) ||
+      !Array.isArray(lr.heirlooms) ||
+      !Array.isArray(lr.obligations)
+    ) {
+      return null;
+    }
+
+    const base = createFreshState();
+    const restored: GeopoliticsLegacy17State = {
+      ...base,
+      version: 1,
+      serial: Math.floor(parsed.serial),
+      historicalArcs: Array.isArray(parsed.historicalArcs)
+        ? (parsed.historicalArcs as HistoricalArcRecord[])
+        : [],
+      followUpEvents: Array.isArray(parsed.followUpEvents)
+        ? (parsed.followUpEvents as WorldFollowUpEvent[])
+        : [],
+      scoutKnowledge: Array.isArray(parsed.scoutKnowledge)
+        ? (parsed.scoutKnowledge as ScoutMapKnowledge[])
+        : [],
+      departureReviews: Array.isArray(parsed.departureReviews)
+        ? (parsed.departureReviews as ExpeditionPermissionReview[])
+        : [],
+      preLandingPlans: Array.isArray(parsed.preLandingPlans)
+        ? (parsed.preLandingPlans as PreLandingSitePlan[])
+        : [],
+      populationOffers: Array.isArray(parsed.populationOffers)
+        ? (parsed.populationOffers as PopulationOffer[])
+        : [],
+      refusalReputationLog: Array.isArray(parsed.refusalReputationLog)
+        ? (parsed.refusalReputationLog as RefusalReputationRecord[])
+        : [],
+      regionalScarcityOverrides: sanitizeNumberRecord(parsed.regionalScarcityOverrides),
+      regionalTradeHistory: Array.isArray(parsed.regionalTradeHistory)
+        ? (parsed.regionalTradeHistory as RegionalTradeRecord[])
+        : [],
+      committedCaravans: Array.isArray(parsed.committedCaravans)
+        ? (parsed.committedCaravans as CommittedCaravanRecord[])
+        : [],
+      campaignOutcomes: Array.isArray(parsed.campaignOutcomes)
+        ? (parsed.campaignOutcomes as CampaignOutcomeRecord[])
+        : [],
+      containmentRooms: Array.isArray(parsed.containmentRooms)
+        ? (parsed.containmentRooms as ContainmentRoomSpec[])
+        : [],
+      anomalies: Array.isArray(parsed.anomalies)
+        ? (parsed.anomalies as AnomalyInvestigationState[])
+        : [],
+      postOrbitDiscoveries: Array.isArray(parsed.postOrbitDiscoveries)
+        ? (parsed.postOrbitDiscoveries as PostOrbitDiscovery[])
+        : [],
+      lateGameMissions: Array.isArray(parsed.lateGameMissions)
+        ? (parsed.lateGameMissions as LateGameMissionRecord[])
+        : [],
+      unlockedLateTechKeys: Array.isArray(parsed.unlockedLateTechKeys)
+        ? (parsed.unlockedLateTechKeys.filter((x): x is string => typeof x === 'string'))
+        : [],
+      autonomousCities: Array.isArray(parsed.autonomousCities)
+        ? (parsed.autonomousCities as AutonomousCityState[])
+        : [],
+      eyewitnessIntel: Array.isArray(parsed.eyewitnessIntel)
+        ? (parsed.eyewitnessIntel as EyewitnessIntel[])
+        : [],
+      regionalCoalitions: Array.isArray(parsed.regionalCoalitions)
+        ? (parsed.regionalCoalitions as RegionalCoalition[])
+        : [],
+      treatyModifiers: sanitizeNumberRecord(parsed.treatyModifiers),
+      preLandingHistory: isPlainObject(parsed.preLandingHistory)
+        ? (parsed.preLandingHistory as unknown as PreLandingWorldHistory)
+        : null,
+      lodgingGuests: Array.isArray(parsed.lodgingGuests)
+        ? (parsed.lodgingGuests as LodgingGuest[])
+        : [],
+      corridors: Array.isArray(parsed.corridors)
+        ? (parsed.corridors as RegionalCorridorState[])
+        : [],
+      lastGovernanceReport: isPlainObject(parsed.lastGovernanceReport)
+        ? (parsed.lastGovernanceReport as unknown as ExpansionFrictionReport)
+        : null,
+      governanceDeficitStreak:
+        typeof parsed.governanceDeficitStreak === 'number' &&
+        Number.isFinite(parsed.governanceDeficitStreak)
+          ? Math.max(0, Math.floor(parsed.governanceDeficitStreak))
+          : 0,
+      lineageRegistry: {
+        persons: lr.persons as CrossCampaignPersonIdentity[],
+        heirlooms: lr.heirlooms as HeirloomAssetRecord[],
+        obligations: lr.obligations as LineageObligationRecord[],
+      },
+      compoundOutcomeTraces: Array.isArray(parsed.compoundOutcomeTraces)
+        ? (parsed.compoundOutcomeTraces as CompoundOutcomeResult[])
+        : [],
+      availableLegacyModifiers: Array.isArray(parsed.availableLegacyModifiers)
+        ? (parsed.availableLegacyModifiers as CampaignLegacyChoice[])
+        : [],
+      activeLegacyModifiers: Array.isArray(parsed.activeLegacyModifiers)
+        ? (parsed.activeLegacyModifiers as CampaignLegacyChoice[])
+        : [],
+      identityEmphasis: isPlainObject(parsed.identityEmphasis)
+        ? (parsed.identityEmphasis as unknown as IdentityEmphasisState)
+        : null,
+    };
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
+export function restoreGeopoliticsLegacy17State(
+  state: GameState,
+  raw: string | GeopoliticsLegacy17State
+): boolean {
+  const restored =
+    typeof raw === 'string' ? deserializeGeopoliticsLegacy17State(raw) : raw;
+  if (!restored || restored.version !== 1) return false;
+  (state as GameStateWithGeopoliticsLegacy17).geopoliticsLegacy17 = restored;
+  ensureGeopoliticsLegacy17(state);
+  return true;
+}
+
+// ============================================================================
+// 1. RF-095: History-Driven World Event Selector
+// ============================================================================
+
+export function recordHistoricalArc(
+  state: GameState,
+  input: {
+    id?: string;
+    kind: HistoricalArcKind;
+    title: string;
+    involvedNames: string[];
+    originRegion: string;
+    factionId?: FactionId;
+    severity?: number;
+    causalEvidenceIds?: string[];
+  }
+): HistoricalArcRecord | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const title = input.title.trim();
+  if (!title || input.involvedNames.length === 0) return null;
+  const id = input.id?.trim() || nextId(mod, 'arc');
+  if (mod.historicalArcs.some((a) => a.id === id)) return null;
+
+  const arc: HistoricalArcRecord = {
+    id,
+    kind: input.kind,
+    title,
+    originWorldDay: getWorldDay(state),
+    involvedNames: input.involvedNames.map((n) => n.trim()).filter(Boolean),
+    originRegion: input.originRegion.trim() || 'Frontier Valley',
+    factionId: input.factionId,
+    severity: clamp(Math.round(input.severity ?? 6), 1, 10),
+    status: 'unresolved',
+    followUpCount: 0,
+    causalEvidenceIds: [...(input.causalEvidenceIds ?? [])],
+  };
+  mod.historicalArcs.push(arc);
+  return arc;
+}
+
+export function selectHistoryDrivenWorldEvent(
+  state: GameState,
+  options?: { minCooldownDays?: number; preferredKind?: HistoricalArcKind }
+): WorldFollowUpEvent | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+  const cooldown = Math.max(0, options?.minCooldownDays ?? 3);
+
+  const candidates = mod.historicalArcs.filter((arc) => {
+    if (arc.status !== 'unresolved' && arc.status !== 'escalated') return false;
+    if (
+      arc.lastTriggeredWorldDay !== undefined &&
+      today - arc.lastTriggeredWorldDay < cooldown
+    ) {
+      return false;
+    }
+    if (options?.preferredKind && arc.kind !== options.preferredKind) return false;
+    return true;
+  });
+
+  if (candidates.length === 0) return null;
+
+  // Deterministic priority: higher severity + older unresolved age + escalation bonus
+  candidates.sort((a, b) => {
+    const scoreA =
+      a.severity * 10 +
+      Math.max(0, today - a.originWorldDay) * 1.5 +
+      (a.status === 'escalated' ? 18 : 0) -
+      a.followUpCount * 4;
+    const scoreB =
+      b.severity * 10 +
+      Math.max(0, today - b.originWorldDay) * 1.5 +
+      (b.status === 'escalated' ? 18 : 0) -
+      b.followUpCount * 4;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.id.localeCompare(b.id);
+  });
+
+  const chosen = candidates[0];
+  const primaryName = chosen.involvedNames[0] ?? 'an old contact';
+  const ageDays = Math.max(0, today - chosen.originWorldDay);
+  const urgencyScore = clamp(
+    Math.round(chosen.severity * 8 + ageDays * 1.2 + (chosen.status === 'escalated' ? 15 : 0)),
+    10,
+    100
+  );
+
+  let headline = '';
+  let summary = '';
+  let choices: WorldFollowUpChoice[] = [];
+
+  switch (chosen.kind) {
+    case 'upstream_talin':
+      headline = `Upstream Talin Watershed Reckoning (${chosen.originRegion})`;
+      summary = `Silt and timber markers linked to ${primaryName} wash downriver from ${chosen.originRegion}, reopening "${chosen.title}".`;
+      choices = [
+        {
+          id: 'broker_watershed_pact',
+          label: 'Broker joint sluice maintenance pact',
+          resolvesArc: true,
+          goodwillDelta: 14,
+          resourceDelta: { wood: -15, silver: -25 },
+          outcomeNote: 'Upstream Talin sluices stabilized; regional accord logged.',
+        },
+        {
+          id: 'fortify_downstream_weir',
+          label: 'Fortify our downstream weir alone',
+          resolvesArc: false,
+          goodwillDelta: -8,
+          resourceDelta: { stone: -10 },
+          outcomeNote: 'Short-term weir holds, but upstream resentment escalates.',
+        },
+      ];
+      break;
+    case 'former_comrade_dax':
+      headline = `Former Comrade ${primaryName} Sends Urgent Dispatch`;
+      summary = `Years after "${chosen.title}", ${primaryName}'s old watch crew seeks shelter and proof of loyalty near ${chosen.originRegion}.`;
+      choices = [
+        {
+          id: 'honor_watch_oath',
+          label: 'Honor old watch oath and shelter courier',
+          resolvesArc: true,
+          goodwillDelta: 16,
+          resourceDelta: { meal: -6, medicine: -1 },
+          outcomeNote: `Former comrade ${primaryName} settles the old blood-debt honorably.`,
+        },
+        {
+          id: 'turn_away_comrade',
+          label: 'Refuse involvement to stay neutral',
+          resolvesArc: false,
+          goodwillDelta: -12,
+          outcomeNote: `${primaryName}'s faction marks the refusal as a lingering grievance.`,
+        },
+      ];
+      break;
+    case 'cook_apprentice_medicine':
+      headline = `Cook's Apprentice Arrives With Medicine Satchel`;
+      summary = `The apprentice remembered from "${chosen.title}" (${primaryName}) traveled from ${chosen.originRegion} bearing herbal tinctures and news.`;
+      choices = [
+        {
+          id: 'accept_and_repay_hospitality',
+          label: 'Welcome apprentice and exchange provisions',
+          resolvesArc: true,
+          goodwillDelta: 12,
+          resourceDelta: { medicine: 3, meal: -4 },
+          outcomeNote: 'Generational hospitality repaid with vital medicine.',
+        },
+        {
+          id: 'take_medicine_dismiss',
+          label: 'Accept delivery without reciprocal lodging',
+          resolvesArc: false,
+          goodwillDelta: -6,
+          resourceDelta: { medicine: 2 },
+          outcomeNote: 'Medicine received, though goodwill cools along the road.',
+        },
+      ];
+      break;
+    case 'unpaid_debt':
+      headline = `Unpaid Frontier Debt Called Due (${primaryName})`;
+      summary = `Envoys tied to "${chosen.title}" arrive from ${chosen.originRegion} citing unresolved ledger obligations after ${ageDays} days.`;
+      choices = [
+        {
+          id: 'settle_ledger_full',
+          label: 'Pay principal and clear the ledger',
+          resolvesArc: true,
+          goodwillDelta: 10,
+          resourceDelta: { silver: -45 },
+          outcomeNote: 'Unpaid debt cleared and receipts archived.',
+        },
+        {
+          id: 'defer_payment',
+          label: 'Defer settlement under protest',
+          resolvesArc: false,
+          goodwillDelta: -14,
+          outcomeNote: 'Creditors escalate pressure on nearby trade routes.',
+        },
+      ];
+      break;
+  }
+
+  chosen.followUpCount += 1;
+  chosen.lastTriggeredWorldDay = today;
+
+  const ev: WorldFollowUpEvent = {
+    id: nextId(mod, 'hist_ev'),
+    arcId: chosen.id,
+    arcKind: chosen.kind,
+    headline,
+    summary,
+    causalReason: `Triggered by unresolved arc "${chosen.title}" (day ${chosen.originWorldDay}, severity ${chosen.severity}, evidence: ${chosen.causalEvidenceIds.join(', ') || 'direct_record'}).`,
+    urgencyScore,
+    triggeredWorldDay: today,
+    choices,
+  };
+  mod.followUpEvents.push(ev);
+  pushWorldNews(state, `[History] ${ev.headline}`);
+  return ev;
+}
+
+export function resolveHistoricalArcEvent(
+  state: GameState,
+  eventId: string,
+  choiceId: string
+): { ok: boolean; reason?: string; arcStatus?: HistoricalArcStatus; outcomeNote?: string } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const ev = mod.followUpEvents.find((e) => e.id === eventId);
+  if (!ev) return { ok: false, reason: 'event_not_found' };
+  if (ev.resolvedChoiceId) return { ok: false, reason: 'event_already_resolved' };
+
+  const choice = ev.choices.find((c) => c.id === choiceId);
+  if (!choice) return { ok: false, reason: 'choice_not_found' };
+
+  const arc = mod.historicalArcs.find((a) => a.id === ev.arcId);
+  if (!arc) return { ok: false, reason: 'arc_not_found' };
+
+  // Check affordability for negative resource costs
+  if (choice.resourceDelta) {
+    const cost: Partial<Record<ResourceType, number>> = {};
+    for (const key of RESOURCE_KEYS) {
+      const val = choice.resourceDelta[key];
+      if (typeof val === 'number' && val < 0) cost[key] = Math.abs(val);
+    }
+    const afford = hasResources(state, cost);
+    if (!afford.ok) return { ok: false, reason: 'insufficient_resources' };
+    applyResourceDelta(state, choice.resourceDelta);
+  }
+
+  if (arc.factionId) {
+    adjustFactionGoodwill(state, arc.factionId, choice.goodwillDelta);
+  }
+
+  ev.resolvedChoiceId = choice.id;
+  ev.resolvedWorldDay = getWorldDay(state);
+  arc.status = choice.resolvesArc ? 'resolved' : 'escalated';
+  if (!choice.resolvesArc) {
+    arc.severity = clamp(arc.severity + 2, 1, 10);
+  }
+  arc.resolutionNote = choice.outcomeNote;
+
+  return { ok: true, arcStatus: arc.status, outcomeNote: choice.outcomeNote };
+}
+
+// ============================================================================
+// 2. RF-134: Scout Knowledge, Medical Backup & Permission Review Gate
+// ============================================================================
+
+export function recordScoutMapKnowledge(
+  state: GameState,
+  scoutPawnId: string,
+  siteId: string,
+  siteName: string,
+  unlockedFollowUpSiteIds: string[],
+  hazardNotes: string[] = []
+): ScoutMapKnowledge | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const scout = state.pawns.find((p) => p.id === scoutPawnId && p.faction === 'colony');
+  if (!scout || scout.dead) return null;
+  if (!siteId.trim() || !siteName.trim()) return null;
+
+  const existing = mod.scoutKnowledge.find(
+    (k) => k.scoutPawnId === scoutPawnId && k.siteId === siteId
+  );
+  if (existing) {
+    existing.routeClarity = clamp(existing.routeClarity + 15, 0, 100);
+    for (const nextSite of unlockedFollowUpSiteIds) {
+      if (!existing.unlockedFollowUpSiteIds.includes(nextSite)) {
+        existing.unlockedFollowUpSiteIds.push(nextSite);
+      }
+    }
+    for (const note of hazardNotes) {
+      if (!existing.hazardNotes.includes(note)) existing.hazardNotes.push(note);
+    }
+    return existing;
+  }
+
+  const record: ScoutMapKnowledge = {
+    id: nextId(mod, 'map'),
+    scoutPawnId: scout.id,
+    scoutName: scout.name,
+    siteId: siteId.trim(),
+    siteName: siteName.trim(),
+    learnedWorldDay: getWorldDay(state),
+    routeClarity: clamp(55 + (scout.skills.intellectual ?? 0) * 4, 40, 100),
+    hazardNotes: [...hazardNotes],
+    sharedWithPawnIds: [],
+    unlockedFollowUpSiteIds: [...unlockedFollowUpSiteIds],
+  };
+  mod.scoutKnowledge.push(record);
+  return record;
+}
+
+export function shareScoutMapKnowledge(
+  state: GameState,
+  knowledgeId: string,
+  recipientPawnId: string
+): { ok: boolean; reason?: string } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const record = mod.scoutKnowledge.find((k) => k.id === knowledgeId);
+  if (!record) return { ok: false, reason: 'knowledge_not_found' };
+
+  const scout = state.pawns.find((p) => p.id === record.scoutPawnId);
+  if (!scout || scout.dead || scout.awayOnExpeditionId) {
+    return { ok: false, reason: 'scout_unavailable_to_brief' };
+  }
+  const recipient = state.pawns.find(
+    (p) => p.id === recipientPawnId && p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
+  );
+  if (!recipient) return { ok: false, reason: 'recipient_unavailable' };
+  if (recipient.id === scout.id) return { ok: false, reason: 'cannot_share_with_self' };
+
+  if (!record.sharedWithPawnIds.includes(recipient.id)) {
+    record.sharedWithPawnIds.push(recipient.id);
+  }
+  return { ok: true };
+}
+
+export function reviewExpeditionDeparture(
+  state: GameState,
+  params: {
+    targetSiteId: string;
+    partyPawnIds: string[];
+    commanderPermission: boolean;
+    approverName?: string;
+    minMedicalSkill?: number;
+  }
+): ExpeditionPermissionReview {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const minMed = Math.max(1, params.minMedicalSkill ?? 4);
+  const reasons: string[] = [];
+  const partySet = new Set(params.partyPawnIds);
+
+  if (params.partyPawnIds.length === 0) {
+    reasons.push('empty_party');
+  }
+
+  const partyPawns: Pawn[] = [];
+  for (const id of params.partyPawnIds) {
+    const p = state.pawns.find((x) => x.id === id && x.faction === 'colony');
+    if (!p || p.dead || p.downed || p.awayOnExpeditionId || !availableForAssignment(state, p)) {
+      reasons.push(`pawn_unavailable:${id}`);
+    } else {
+      partyPawns.push(p);
+    }
+  }
+
+  // 1. Individual scout map ownership check (direct site or unlocked follow-up)
+  const matchingKnowledge = mod.scoutKnowledge.find((k) => {
+    const coversTarget =
+      k.siteId === params.targetSiteId ||
+      k.unlockedFollowUpSiteIds.includes(params.targetSiteId);
+    if (!coversTarget) return false;
+    // Must be held by a living departing party member (either original scout or briefed recipient)
+    const scoutInParty = partySet.has(k.scoutPawnId);
+    const briefedInParty = k.sharedWithPawnIds.some((id) => partySet.has(id));
+    return scoutInParty || briefedInParty;
+  });
+
+  if (!matchingKnowledge) {
+    reasons.push('missing_scout_knowledge');
+  }
+
+  // 2. Home-camp medical backup review
+  const homePool = livingColonyPawns(state).filter(
+    (p) => !partySet.has(p.id) && !p.downed && !p.awayOnExpeditionId
+  );
+  const remainingMedics = homePool.filter((p) => (p.skills.medical ?? 0) >= minMed);
+  const departingMedics = partyPawns.filter((p) => (p.skills.medical ?? 0) >= minMed);
+  const medicalCoverageOk = remainingMedics.length >= 1;
+
+  if (!medicalCoverageOk) {
+    reasons.push('no_home_medical_backup');
+  }
+
+  // 3. Explicit permission review
+  if (!params.commanderPermission) {
+    reasons.push('permission_not_granted');
+  }
+
+  const review: ExpeditionPermissionReview = {
+    id: nextId(mod, 'dep_rev'),
+    targetSiteId: params.targetSiteId,
+    partyPawnIds: [...params.partyPawnIds],
+    authorized: reasons.length === 0,
+    approvedBy: params.commanderPermission
+      ? params.approverName?.trim() || 'Colony Council'
+      : 'UNAPPROVED',
+    reviewedWorldDay: getWorldDay(state),
+    scoutKnowledgeUsedId: matchingKnowledge?.id,
+    medicalCoverageOk,
+    remainingMedicIds: remainingMedics.map((p) => p.id),
+    departingMedicIds: departingMedics.map((p) => p.id),
+    reasons,
+  };
+
+  mod.departureReviews.push(review);
+  return review;
+}
+
+// ============================================================================
+// 3. RF-219: Pre-Landing Site-Plan Differentiator
+// ============================================================================
+
+export function generatePreLandingSitePlan(
+  state: GameState,
+  input: PreLandingSiteInput
+): PreLandingSitePlan {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const priorityBuilds: string[] = [];
+  const hazardMitigations: string[] = [];
+  const historicalModifiers: string[] = [];
+
+  // Biome baseline doctrine & builds
+  let recommendedDoctrine: SiteDoctrine = 'frontier_homestead';
+  let initialRationDaysRecommended = 8;
+
+  if (input.biome === 'tundra') {
+    recommendedDoctrine = 'insulated_fortress';
+    initialRationDaysRecommended = 14;
+    priorityBuilds.push('insulated_hearth_core', 'thermal_storehouse', 'heavy_coat_loom');
+  } else if (input.biome === 'desert') {
+    recommendedDoctrine = 'arid_water_bastion';
+    initialRationDaysRecommended = 12;
+    priorityBuilds.push('deep_cistern_well', 'evaporative_cooler', 'sunshade_granary');
+  } else {
+    recommendedDoctrine = input.accessRoutes.includes('river_corridor')
+      ? 'river_trade_hub'
+      : 'frontier_homestead';
+    initialRationDaysRecommended = 7;
+    priorityBuilds.push('timber_longhouse', 'fertile_crop_beds', 'drying_shed');
+  }
+
+  // Access route logistics impact
+  let routeLogisticsModifier = 1.0;
+  if (input.accessRoutes.includes('river_corridor')) {
+    routeLogisticsModifier += 0.22;
+    priorityBuilds.push('river_landing_pier');
+  }
+  if (input.accessRoutes.includes('coastal_inlet')) {
+    routeLogisticsModifier += 0.18;
+    priorityBuilds.push('tidal_slipway');
+  }
+  if (input.accessRoutes.includes('mountain_pass')) {
+    routeLogisticsModifier -= 0.12;
+    priorityBuilds.push('switchback_gatehouse');
+  }
+  if (input.accessRoutes.includes('frozen_ridge')) {
+    routeLogisticsModifier -= 0.2;
+    initialRationDaysRecommended += 3;
+  }
+  if (input.accessRoutes.includes('arid_caravan_track')) {
+    routeLogisticsModifier += 0.08;
+    priorityBuilds.push('caravan_watering_post');
+  }
+
+  // Hazards
+  for (const h of input.hazards) {
+    if (h === 'seasonal_flooding') {
+      hazardMitigations.push('elevated_foundation_dykes');
+      priorityBuilds.push('flood_levee');
+    } else if (h === 'deep_freeze') {
+      hazardMitigations.push('redundant_fuel_stockpile');
+      initialRationDaysRecommended += 2;
+    } else if (h === 'heat_drought') {
+      hazardMitigations.push('shaded_water_rationing');
+      initialRationDaysRecommended += 2;
+    } else if (h === 'bandit_corridor') {
+      hazardMitigations.push('early_watchtower_and_palisade');
+      priorityBuilds.push('perimeter_watchtower');
+    } else if (h === 'unstable_ruins') {
+      hazardMitigations.push('structural_shoring_before_salvage');
+    } else if (h === 'blight_spores') {
+      hazardMitigations.push('quarantine_herb_bench');
+      priorityBuilds.push('herb_bench');
+    }
+  }
+
+  // Neighbor posture
+  if (input.neighborPosture === 'hostile') {
+    hazardMitigations.push('fortified_entry_chokepoint');
+    if (recommendedDoctrine === 'river_trade_hub') {
+      recommendedDoctrine = 'insulated_fortress';
+    }
+  } else if (input.neighborPosture === 'cooperative') {
+    historicalModifiers.push('neighbor_charter_open_for_early_barter');
+  }
+
+  // Local history imprint + link to RF-262 generated world history if present
+  if (input.historicalImprint && input.historicalImprint.trim()) {
+    historicalModifiers.push(`site_imprint:${input.historicalImprint.trim()}`);
+  }
+  const matchingOrigin = mod.preLandingHistory?.settlementOrigins.find(
+    (o) => o.siteId === input.siteId
+  );
+  if (matchingOrigin) {
+    historicalModifiers.push(
+      `origin:${matchingOrigin.originKind}:${matchingOrigin.currentConditionExplanation}`
+    );
+  }
+
+  const waterAccessScore = clamp(
+    Math.round(
+      input.watershedQuality * 0.75 +
+        (input.accessRoutes.includes('river_corridor') ? 20 : 0) -
+        (input.hazards.includes('heat_drought') ? 15 : 0)
+    ),
+    0,
+    100
+  );
+
+  const uniqueBuilds = Array.from(new Set(priorityBuilds));
+  const uniqueMitigations = Array.from(new Set(hazardMitigations));
+  const distinctPlanSignature = [
+    input.biome,
+    recommendedDoctrine,
+    [...input.accessRoutes].sort().join('+'),
+    [...input.hazards].sort().join('+'),
+    input.neighborPosture,
+    historicalModifiers.length > 0 ? historicalModifiers[0] : 'blank_history',
+  ].join('|');
+
+  const plan: PreLandingSitePlan = {
+    siteId: input.siteId,
+    siteName: input.siteName,
+    biome: input.biome,
+    recommendedDoctrine,
+    priorityBuilds: uniqueBuilds,
+    initialRationDaysRecommended,
+    hazardMitigations: uniqueMitigations,
+    routeLogisticsModifier: round2(clamp(routeLogisticsModifier, 0.45, 1.6)),
+    waterAccessScore,
+    historicalModifiers,
+    distinctPlanSignature,
+  };
+
+  const idx = mod.preLandingPlans.findIndex((p) => p.siteId === plan.siteId);
+  if (idx >= 0) mod.preLandingPlans[idx] = plan;
+  else mod.preLandingPlans.push(plan);
+
+  return plan;
+}
+
+// ============================================================================
+// 4. RF-221: Population-Aware Quests & Offers (No Forced Growth)
+// ============================================================================
+
+export function generatePopulationAwareOffer(
+  state: GameState,
+  params: {
+    factionId: FactionId;
+    kind: PopulationOfferKind;
+    deadlineDays?: number;
+  }
+): PopulationOffer {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+  const pop = Math.max(1, livingColonyPawns(state).length);
+  const deadlineDays = clamp(Math.round(params.deadlineDays ?? 6), 1, 30);
+
+  // Scale offer band and stakes to current population without ever forcing expansion
+  const smallBand = pop <= 4;
+  const mediumBand = pop >= 5 && pop <= 9;
+  const band = smallBand
+    ? { min: 1, max: 4 }
+    : mediumBand
+      ? { min: 5, max: 9 }
+      : { min: 10, max: 30 };
+
+  const tierScale = smallBand ? 1 : mediumBand ? 1.65 : 2.4;
+  const priorRefusals = mod.refusalReputationLog.filter(
+    (r) => r.factionId === params.factionId && r.expiresWorldDay >= today
+  ).length;
+  const refusalDiscount = Math.max(0.65, 1 - priorRefusals * 0.12);
+
+  const silver = Math.round(55 * tierScale * refusalDiscount);
+  const medicine = Math.max(1, Math.round(1.5 * tierScale));
+  const goodwill = Math.round(8 * tierScale);
+  const optionalRecruitCount =
+    params.kind === 'refugee_escort' ? (smallBand ? 1 : 2) : 0;
+
+  const raidRiskDelta = round2(
+    clamp(
+      (params.kind === 'refugee_escort' ? 0.22 : params.kind === 'frontier_levy' ? 0.28 : 0.1) *
+        (smallBand ? 0.7 : 1.15),
+      0.05,
+      0.55
+    )
+  );
+  const rationDrain = Math.round((params.kind === 'refugee_escort' ? 6 : 3) * tierScale);
+
+  const refusalPenalty = smallBand ? -3 : -6;
+  const longTermPenaltyDays = smallBand ? 6 : 12;
+
+  const offer: PopulationOffer = {
+    id: nextId(mod, 'pop_offer'),
+    kind: params.kind,
+    title: `${params.kind.replace(/_/g, ' ')} (${band.min}-${band.max} crew tier)`,
+    factionId: params.factionId,
+    targetPopulationBand: band,
+    currentPopulationAtOffer: pop,
+    requiresPopulationGrowth: false,
+    benefits: {
+      silver,
+      medicine,
+      goodwill,
+      optionalRecruitCount,
+    },
+    hazards: {
+      raidRiskDelta,
+      rationDrain,
+      hazardNote: smallBand
+        ? 'Right-sized frontier errand with bounded escort risk.'
+        : 'Regional contract drawing extra patrol attention and ration load.',
+    },
+    refusalCost: {
+      goodwillDelta: refusalPenalty,
+      reputationNote: `Declining cools ${params.factionId} contract enthusiasm for ${longTermPenaltyDays} days without forcing recruitment.`,
+      longTermPenaltyDays,
+    },
+    createdWorldDay: today,
+    deadlineWorldDay: today + deadlineDays,
+    status: 'open',
+  };
+
+  mod.populationOffers.push(offer);
+  return offer;
+}
+
+export function expireOverduePopulationOffers(state: GameState): number {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+  let expired = 0;
+  for (const offer of mod.populationOffers) {
+    if (offer.status === 'open' && today > offer.deadlineWorldDay) {
+      offer.status = 'expired';
+      offer.decidedWorldDay = today;
+      expired += 1;
+    }
+  }
+  return expired;
+}
+
+export function respondToPopulationOffer(
+  state: GameState,
+  offerId: string,
+  decision: 'accept' | 'refuse'
+): { ok: boolean; reason?: string; status?: PopulationOfferStatus } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+  const offer = mod.populationOffers.find((o) => o.id === offerId);
+  if (!offer) return { ok: false, reason: 'offer_not_found' };
+  if (offer.status !== 'open') return { ok: false, reason: `offer_already_${offer.status}` };
+  if (today > offer.deadlineWorldDay) {
+    offer.status = 'expired';
+    offer.decidedWorldDay = today;
+    return { ok: false, reason: 'offer_expired', status: 'expired' };
+  }
+
+  if (decision === 'accept') {
+    if ((state.resources.meal ?? 0) < offer.hazards.rationDrain) {
+      return { ok: false, reason: 'insufficient_meals_for_contract' };
+    }
+    state.resources.meal -= offer.hazards.rationDrain;
+    state.resources.silver = (state.resources.silver ?? 0) + offer.benefits.silver;
+    state.resources.medicine = (state.resources.medicine ?? 0) + offer.benefits.medicine;
+    adjustFactionGoodwill(state, offer.factionId, offer.benefits.goodwill);
+    offer.status = 'accepted';
+    offer.decidedWorldDay = today;
+    return { ok: true, status: 'accepted' };
+  }
+
+  // Refusal path: transparent cost, no forced population growth
+  adjustFactionGoodwill(state, offer.factionId, offer.refusalCost.goodwillDelta);
+  mod.refusalReputationLog.push({
+    factionId: offer.factionId,
+    offerId: offer.id,
+    expiresWorldDay: today + offer.refusalCost.longTermPenaltyDays,
+    note: offer.refusalCost.reputationNote,
+  });
+  offer.status = 'refused';
+  offer.decidedWorldDay = today;
+  return { ok: true, status: 'refused' };
+}
+
+// ============================================================================
+// 5. RF-234: Dynamic Regional Pricing & Caravan Risk
+// ============================================================================
+
+export function computeColonyWealth(state: GameState): number {
+  let wealth = 0;
+  for (const key of RESOURCE_KEYS) {
+    wealth += (state.resources[key] ?? 0) * BASE_RESOURCE_PRICE[key];
+  }
+  wealth += (state.stats?.structuresBuilt ?? 0) * 35;
+  return Math.round(wealth);
+}
+
+export function previewRegionalTrade(
+  state: GameState,
+  input: RegionalMarketQuoteInput
+): TransactionConsequencePreview | null {
+  if (!Number.isFinite(input.quantity) || input.quantity <= 0) return null;
+  if (!Number.isFinite(input.distanceDays) || input.distanceDays < 0) return null;
+  if (input.resource === 'silver') return null;
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  const qty = Math.floor(input.quantity);
+  if (qty <= 0) return null;
+
+  const overrideKey = `${input.regionId}:${input.resource}`;
+  const effectiveSupplyRatio = clamp(
+    mod.regionalScarcityOverrides[overrideKey] ?? input.regionalSupplyRatio,
+    0.15,
+    3.0
+  );
+
+  const faction = findFaction(state, input.factionId);
+  const goodwill = faction?.goodwill ?? 0;
+  const colonyWealth = computeColonyWealth(state);
+
+  const baseUnitPrice = BASE_RESOURCE_PRICE[input.resource];
+  // Scarcity (<1) raises price sharply; surplus (>1) lowers price
+  const scarcityMultiplier = round2(clamp(1 / Math.pow(effectiveSupplyRatio, 0.72), 0.5, 2.8));
+  // Longer distance increases buy cost and reduces net sell margin
+  const distanceMultiplier = round2(
+    input.side === 'buy'
+      ? 1 + input.distanceDays * 0.06
+      : Math.max(0.55, 1 - input.distanceDays * 0.04)
+  );
+  // Reputation shifts prices favorably for allies, unfavorably for distrusted colonies
+  const treatyShift = mod.treatyModifiers[input.factionId] ?? 0;
+  const repBase =
+    input.side === 'buy'
+      ? 1 - goodwill * 0.0025 + treatyShift
+      : 1 + goodwill * 0.0025 - treatyShift;
+  const reputationMultiplier = round2(clamp(repBase, 0.65, 1.55));
+
+  // Corridor price index if regionId matches a tracked corridor (RF-271 synergy)
+  const corridor = mod.corridors.find((c) => c.corridorId === input.regionId);
+  const corridorPriceFactor = corridor ? corridor.priceIndexMultiplier : 1.0;
+
+  // High colony wealth attracts opportunistic markups & caravan raiders
+  const wealthFactor = clamp(colonyWealth / 4000, 0, 1.5);
+  const wealthAttentionMultiplier = round2(
+    input.side === 'buy' ? 1 + wealthFactor * 0.12 : 1 - wealthFactor * 0.04
+  );
+
+  const finalUnitPrice = round2(
+    Math.max(
+      0.5,
+      baseUnitPrice *
+        scarcityMultiplier *
+        distanceMultiplier *
+        reputationMultiplier *
+        wealthAttentionMultiplier *
+        corridorPriceFactor
+    )
+  );
+  const totalSilver = Math.max(1, Math.round(finalUnitPrice * qty));
+
+  const routeThreat = clamp(
+    input.routeThreatLevel ?? (corridor ? (100 - corridor.safetyScore) / 100 : 0.2),
+    0,
+    1
+  );
+  const caravanAmbushRisk = round2(
+    clamp(
+      0.05 +
+        input.distanceDays * 0.035 +
+        routeThreat * 0.35 +
+        wealthFactor * 0.18 +
+        (goodwill < 0 ? Math.abs(goodwill) * 0.002 : -goodwill * 0.001),
+      0.02,
+      0.92
+    )
+  );
+
+  const curSilver = state.resources.silver ?? 0;
+  const curStock = state.resources[input.resource] ?? 0;
+  const affordable = input.side === 'buy' ? curSilver >= totalSilver : curStock >= qty;
+  const postTradeSilver = input.side === 'buy' ? curSilver - totalSilver : curSilver + totalSilver;
+  const postTradeResourceStock = input.side === 'buy' ? curStock + qty : curStock - qty;
+
+  const intrinsicValue = Math.round(baseUnitPrice * qty);
+  const netColonyWealthDelta =
+    input.side === 'buy' ? intrinsicValue - totalSilver : totalSilver - intrinsicValue;
+
+  const warnings: string[] = [];
+  if (!affordable) {
+    warnings.push(
+      input.side === 'buy'
+        ? `Insufficient silver: need ${totalSilver}, have ${curSilver}.`
+        : `Insufficient ${input.resource}: need ${qty}, have ${curStock}.`
+    );
+  }
+  if (effectiveSupplyRatio < 0.6) {
+    warnings.push('Severe regional scarcity is driving steep prices.');
+  }
+  if (caravanAmbushRisk >= 0.45) {
+    warnings.push(
+      `High caravan ambush risk (${Math.round(caravanAmbushRisk * 100)}%) due to distance, wealth, or corridor threat.`
+    );
+  }
+  if (goodwill < -15) {
+    warnings.push('Poor faction reputation imposes a heavy price penalty.');
+  }
+
+  const transparentSummary = `${input.side.toUpperCase()} ${qty} ${input.resource} @ ${finalUnitPrice} silver/u = ${totalSilver} silver | ambush risk ${Math.round(
+    caravanAmbushRisk * 100
+  )}% | post-trade silver ${postTradeSilver}.`;
+
+  return {
+    regionId: input.regionId,
+    factionId: input.factionId,
+    resource: input.resource,
+    quantity: qty,
+    side: input.side,
+    baseUnitPrice,
+    scarcityMultiplier,
+    distanceMultiplier,
+    reputationMultiplier,
+    wealthAttentionMultiplier,
+    finalUnitPrice,
+    totalSilver,
+    caravanAmbushRisk,
+    postTradeSilver,
+    postTradeResourceStock,
+    netColonyWealthDelta,
+    affordable,
+    warnings,
+    transparentSummary,
+  };
+}
+
+export function executeRegionalTrade(
+  state: GameState,
+  input: RegionalMarketQuoteInput,
+  confirmedAfterPreview: boolean
+): { ok: boolean; reason?: string; preview?: TransactionConsequencePreview } {
+  if (!confirmedAfterPreview) {
+    return { ok: false, reason: 'preview_confirmation_required' };
+  }
+  const preview = previewRegionalTrade(state, input);
+  if (!preview) return { ok: false, reason: 'invalid_trade_quote' };
+  if (!preview.affordable) {
+    return { ok: false, reason: 'unaffordable_trade', preview };
+  }
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  state.resources.silver = preview.postTradeSilver;
+  state.resources[preview.resource] = preview.postTradeResourceStock;
+
+  // Cascading regional supply impact
+  const key = `${preview.regionId}:${preview.resource}`;
+  const curRatio = mod.regionalScarcityOverrides[key] ?? input.regionalSupplyRatio;
+  const shift = Math.min(0.35, preview.quantity * 0.008);
+  mod.regionalScarcityOverrides[key] = round2(
+    clamp(preview.side === 'buy' ? curRatio - shift : curRatio + shift, 0.15, 3.0)
+  );
+
+  mod.regionalTradeHistory.push({
+    id: nextId(mod, 'rtrade'),
+    worldDay: getWorldDay(state),
+    regionId: preview.regionId,
+    factionId: preview.factionId,
+    resource: preview.resource,
+    quantity: preview.quantity,
+    side: preview.side,
+    totalSilver: preview.totalSilver,
+    caravanAmbushRisk: preview.caravanAmbushRisk,
+  });
+
+  return { ok: true, preview };
+}
+
+// ============================================================================
+// 6. RF-237: Trust-Gated Mutual Aid & Caravan Opportunity Cost
+// ============================================================================
+
+export function classifyTrustGateTier(goodwill: number): TrustGateTier {
+  if (goodwill >= 65) return 'allied_compact';
+  if (goodwill >= 35) return 'mutual_aid';
+  if (goodwill >= -10) return 'cautious_trade';
+  return 'closed';
+}
+
+export function evaluateTrustGatedCaravan(
+  state: GameState,
+  params: {
+    factionId: FactionId;
+    targetRegionId: string;
+    purpose: 'trade' | 'mutual_aid';
+    pawnIds: string[];
+    roundTripDays: number;
+    cargo: Partial<Record<ResourceType, number>>;
+    packAnimals?: number;
+  }
+): CaravanDispatchPlan {
+  const faction = findFaction(state, params.factionId);
+  const goodwill = faction?.goodwill ?? 0;
+  const tier = classifyTrustGateTier(goodwill);
+  const denialReasons: string[] = [];
+
+  if (tier === 'closed') {
+    denialReasons.push('trust_below_trade_threshold');
+  }
+  if (params.purpose === 'mutual_aid' && tier !== 'mutual_aid' && tier !== 'allied_compact') {
+    denialReasons.push('trust_below_mutual_aid_threshold');
+  }
+
+  const uniquePawnIds = Array.from(new Set(params.pawnIds));
+  if (uniquePawnIds.length === 0) {
+    denialReasons.push('empty_caravan_crew');
+  }
+
+  const roundTripDays = Math.max(1, Math.round(params.roundTripDays));
+  const packAnimals = Math.max(0, Math.floor(params.packAnimals ?? 0));
+
+  const crewPawns: Pawn[] = [];
+  for (const id of uniquePawnIds) {
+    const p = state.pawns.find((x) => x.id === id && x.faction === 'colony');
+    if (!p || p.dead || p.downed || p.awayOnExpeditionId) {
+      denialReasons.push(`crew_unavailable:${id}`);
+    } else {
+      crewPawns.push(p);
+    }
+  }
+
+  // Cargo weight vs carry capacity
+  let cargoWeightKg = 0;
+  for (const key of RESOURCE_KEYS) {
+    const amt = params.cargo[key] ?? 0;
+    if (amt < 0) denialReasons.push(`negative_cargo:${key}`);
+    if (amt > 0) cargoWeightKg += amt * RESOURCE_WEIGHT_KG[key];
+  }
+  cargoWeightKg = round2(cargoWeightKg);
+  const maxCarryCapacityKg = round2(crewPawns.length * 32 + packAnimals * 75);
+  if (cargoWeightKg > maxCarryCapacityKg) {
+    denialReasons.push('cargo_overweight');
+  }
+
+  // Rations & pack-animal feed
+  const rationsRequiredMeals = Math.max(1, Math.ceil(crewPawns.length * roundTripDays * 2));
+  const packAnimalFeedRequired = Math.ceil(packAnimals * roundTripDays * 1.5);
+  if ((state.resources.meal ?? 0) < rationsRequiredMeals) {
+    denialReasons.push('insufficient_rations');
+  }
+  if ((state.resources.raw_food ?? 0) < packAnimalFeedRequired) {
+    denialReasons.push('insufficient_pack_feed');
+  }
+  const cargoAfford = hasResources(state, params.cargo);
+  if (!cargoAfford.ok) {
+    denialReasons.push('insufficient_outbound_cargo');
+  }
+
+  // Home-camp opportunity cost
+  const living = livingColonyPawns(state);
+  const leavingSet = new Set(uniquePawnIds);
+  const remaining = living.filter((p) => !leavingSet.has(p.id) && !p.awayOnExpeditionId);
+  const remainingWorkers = remaining.filter((p) => !p.downed).length;
+  const remainingDefenders = remaining.filter(
+    (p) => !p.downed && ((p.skills.shooting ?? 0) >= 4 || (p.skills.melee ?? 0) >= 4)
+  ).length;
+  const lostWorkHoursPerDay = crewPawns.length * 10;
+  const homeCoverageRatio = round2(living.length > 0 ? remainingWorkers / living.length : 0);
+
+  const criticalRoleVacancies: string[] = [];
+  if (!remaining.some((p) => !p.downed && (p.skills.medical ?? 0) >= 4)) {
+    criticalRoleVacancies.push('doctor');
+  }
+  if (!remaining.some((p) => !p.downed && (p.skills.cooking ?? 0) >= 3)) {
+    criticalRoleVacancies.push('cook');
+  }
+  if (remainingDefenders === 0) {
+    criticalRoleVacancies.push('defender');
+  }
+  if (remainingWorkers <= 0) {
+    denialReasons.push('home_camp_left_unmanned');
+  }
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  const corridor = mod.corridors.find((c) => c.corridorId === params.targetRegionId);
+  const routeRiskScore = round2(
+    clamp(
+      0.1 +
+        roundTripDays * 0.04 +
+        (corridor ? (100 - corridor.safetyScore) / 140 : 0.15) -
+        crewPawns.length * 0.04,
+      0.04,
+      0.95
+    )
+  );
+
+  return {
+    targetFactionId: params.factionId,
+    targetRegionId: params.targetRegionId,
+    purpose: params.purpose,
+    tier,
+    allowed: denialReasons.length === 0,
+    denialReasons,
+    pawnIds: uniquePawnIds,
+    roundTripDays,
+    cargoWeightKg,
+    maxCarryCapacityKg,
+    rationsRequiredMeals,
+    packAnimalFeedRequired,
+    routeRiskScore,
+    homeCampOpportunityCost: {
+      lostWorkHoursPerDay,
+      remainingWorkers,
+      remainingDefenders,
+      homeCoverageRatio,
+      criticalRoleVacancies,
+    },
+  };
+}
+
+export function commitTrustGatedCaravan(
+  state: GameState,
+  params: {
+    factionId: FactionId;
+    targetRegionId: string;
+    purpose: 'trade' | 'mutual_aid';
+    pawnIds: string[];
+    roundTripDays: number;
+    cargo: Partial<Record<ResourceType, number>>;
+    packAnimals?: number;
+  }
+): { ok: boolean; plan: CaravanDispatchPlan; record?: CommittedCaravanRecord } {
+  const plan = evaluateTrustGatedCaravan(state, params);
+  if (!plan.allowed) return { ok: false, plan };
+
+  // Also ensure combined meal deduction (rations + cargo meals) does not underflow
+  const totalMealsNeeded = plan.rationsRequiredMeals + (params.cargo.meal ?? 0);
+  const totalRawNeeded = plan.packAnimalFeedRequired + (params.cargo.raw_food ?? 0);
+  if ((state.resources.meal ?? 0) < totalMealsNeeded) {
+    plan.allowed = false;
+    plan.denialReasons.push('insufficient_combined_meals');
+    return { ok: false, plan };
+  }
+  if ((state.resources.raw_food ?? 0) < totalRawNeeded) {
+    plan.allowed = false;
+    plan.denialReasons.push('insufficient_combined_raw_food');
+    return { ok: false, plan };
+  }
+
+  state.resources.meal -= plan.rationsRequiredMeals;
+  state.resources.raw_food -= plan.packAnimalFeedRequired;
+  debitResources(state, params.cargo);
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  const record: CommittedCaravanRecord = {
+    id: nextId(mod, 'caravan'),
+    worldDay: getWorldDay(state),
+    targetFactionId: plan.targetFactionId,
+    targetRegionId: plan.targetRegionId,
+    purpose: plan.purpose,
+    pawnIds: [...plan.pawnIds],
+    roundTripDays: plan.roundTripDays,
+    rationsDebited: plan.rationsRequiredMeals,
+    cargo: { ...params.cargo },
+  };
+  mod.committedCaravans.push(record);
+  return { ok: true, plan, record };
+}
+
+// ============================================================================
+// 7. RF-238: Distinct Campaign Outcome Branches & Persistent Aftermath
+// ============================================================================
+
+export function resolveCampaignOutcomeBranch(
+  state: GameState,
+  branch: CampaignOutcomeBranch,
+  options?: {
+    destinationName?: string;
+    stayCharterNote?: string;
+    boardingPawnIds?: string[];
+  }
+): { ok: boolean; reason?: string; outcome?: CampaignOutcomeRecord } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const living = livingColonyPawns(state);
+  if (living.length === 0) {
+    return { ok: false, reason: 'no_living_colonists' };
+  }
+
+  const boardingSet = new Set(options?.boardingPawnIds ?? living.map((p) => p.id));
+  if (branch === 'leave_world_orbit') {
+    const validBoarders = living.filter((p) => boardingSet.has(p.id));
+    if (validBoarders.length === 0) {
+      return { ok: false, reason: 'no_valid_orbit_boarders' };
+    }
+  }
+
+  const colonistFates: ColonistAftermathRecord[] = [];
+  for (const p of state.pawns.filter((x) => x.faction === 'colony')) {
+    const topRole = Object.entries(p.roles ?? {}).find(([, active]) => active)?.[0] ?? 'settler';
+    if (p.dead) {
+      colonistFates.push({
+        pawnId: p.id,
+        name: p.name,
+        alive: false,
+        role: topRole,
+        fate: 'fallen_in_memory',
+        healthNote: 'Remembered in colony memorials.',
+        legacyTitle: `${p.name} the Remembered`,
+      });
+      continue;
+    }
+
+    if (branch === 'stay_and_endure') {
+      colonistFates.push({
+        pawnId: p.id,
+        name: p.name,
+        alive: true,
+        role: topRole,
+        fate: 'remained_homestead',
+        healthNote: p.hp < p.maxHp * 0.7 ? 'Recovering at home infirmary.' : 'Healthy steward.',
+        legacyTitle: `Charter Keeper ${p.name}`,
+      });
+    } else if (branch === 'migrate_frontier') {
+      colonistFates.push({
+        pawnId: p.id,
+        name: p.name,
+        alive: true,
+        role: topRole,
+        fate: 'migrated_caravan',
+        healthNote: 'Marched with packed stores and livestock.',
+        legacyTitle: `Wayfarer ${p.name}`,
+      });
+    } else {
+      const boarded = boardingSet.has(p.id);
+      colonistFates.push({
+        pawnId: p.id,
+        name: p.name,
+        alive: true,
+        role: topRole,
+        fate: boarded ? 'departed_orbit' : 'stayed_behind_after_launch',
+        healthNote: boarded
+          ? 'Ascended aboard orbital craft.'
+          : 'Remained groundside to tend the beacon.',
+        legacyTitle: boarded ? `Starfarer ${p.name}` : `Ground Anchor ${p.name}`,
+      });
+    }
+  }
+
+  // Also preserve names from memorials not present in pawns[]
+  for (const m of state.memorials ?? []) {
+    if (!colonistFates.some((c) => c.name === m.name)) {
+      colonistFates.push({
+        pawnId: m.id,
+        name: m.name,
+        alive: false,
+        role: 'fallen',
+        fate: 'fallen_in_memory',
+        healthNote: `Fell on day ${m.diedDay}.`,
+        legacyTitle: `${m.name} of the Cairn`,
+      });
+    }
+  }
+
+  const dest = options?.destinationName?.trim() || 'High Basin Frontier';
+  const stayNote = options?.stayCharterNote?.trim() || 'Permanent Charter of the Hearth';
+
+  const persistentAftermath =
+    branch === 'stay_and_endure'
+      ? {
+          worldRegionStatus: `Anchored regional township (${stayNote})`,
+          successorHook: `Future campaigns recognize ${state.colonyName} as an enduring regional hub.`,
+          tradeNetworkEffect: 'Permanent +15% regional caravan stability around valley.',
+          monumentsKept: (state.memorials?.length ?? 0) + 1,
+          echoRecordEligible: true,
+        }
+      : branch === 'migrate_frontier'
+        ? {
+            worldRegionStatus: `Homestead archived as Echo; caravan settled ${dest}`,
+            successorHook: `Old camp remains visitable on the world map while migrants open ${dest}.`,
+            tradeNetworkEffect: `New frontier corridor opened toward ${dest}.`,
+            monumentsKept: state.memorials?.length ?? 0,
+            echoRecordEligible: true,
+          }
+        : {
+            worldRegionStatus: 'Orbital ascent achieved; ground beacon left in valley',
+            successorHook: 'Unlocks post-orbit telemetry and orbital-era discoveries for successors.',
+            tradeNetworkEffect: 'High-tech salvage & orbital relay contracts emerge regionally.',
+            monumentsKept: state.memorials?.length ?? 0,
+            echoRecordEligible: colonistFates.some((c) => c.fate === 'stayed_behind_after_launch'),
+          };
+
+  const outcome: CampaignOutcomeRecord = {
+    id: nextId(mod, 'ending'),
+    branch,
+    resolvedWorldDay: getWorldDay(state),
+    colonyName: state.colonyName,
+    colonistFates,
+    persistentAftermath,
+    summary: `[${branch}] ${state.colonyName} concluded on day ${getWorldDay(state)} with ${colonistFates.length} named records preserved.`,
+  };
+
+  mod.campaignOutcomes.push(outcome);
+  pushWorldNews(state, outcome.summary);
+  return { ok: true, outcome };
+}
+
+// ============================================================================
+// 8. RF-243: Optional Original Anomaly Investigation & Containment Room
+// ============================================================================
+
+export function prepareAnomalyContainmentRoom(
+  state: GameState,
+  spec: {
+    roomLabel: string;
+    stoneWallIntegrity: number;
+    doubleDoorAirlock: boolean;
+    powerShielding: boolean;
+    dedicatedGuardAssigned: boolean;
+  }
+): ContainmentRoomSpec {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const deficiencies: string[] = [];
+  if (spec.stoneWallIntegrity < 70) deficiencies.push('stone_walls_below_70');
+  if (!spec.doubleDoorAirlock) deficiencies.push('missing_double_door_airlock');
+  if (!spec.powerShielding) deficiencies.push('missing_power_shielding');
+
+  const room: ContainmentRoomSpec = {
+    id: nextId(mod, 'contain'),
+    roomLabel: spec.roomLabel.trim() || 'Containment Vault',
+    stoneWallIntegrity: clamp(Math.round(spec.stoneWallIntegrity), 0, 100),
+    doubleDoorAirlock: Boolean(spec.doubleDoorAirlock),
+    powerShielding: Boolean(spec.powerShielding),
+    dedicatedGuardAssigned: Boolean(spec.dedicatedGuardAssigned),
+    preparedWorldDay: getWorldDay(state),
+    ready: deficiencies.length === 0,
+    deficiencies,
+  };
+  mod.containmentRooms.push(room);
+  return room;
+}
+
+export function registerUnknownArtifact(
+  state: GameState,
+  params: {
+    artifactKind: OriginalArtifactKind;
+    artifactName: string;
+    siteId: string;
+    baseRiskScore?: number;
+    projectedResearchGain?: number;
+  }
+): AnomalyInvestigationState | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!params.artifactName.trim() || !params.siteId.trim()) return null;
+
+  const baseRiskByKind: Record<OriginalArtifactKind, number> = {
+    resonance_monolith: 68,
+    amber_chronolith: 52,
+    pale_geode_core: 44,
+  };
+  const baseGainByKind: Record<OriginalArtifactKind, number> = {
+    resonance_monolith: 95,
+    amber_chronolith: 75,
+    pale_geode_core: 60,
+  };
+
+  const anomaly: AnomalyInvestigationState = {
+    id: nextId(mod, 'anom'),
+    artifactKind: params.artifactKind,
+    artifactName: params.artifactName.trim(),
+    siteId: params.siteId.trim(),
+    status: 'ignored_unopened',
+    baseRiskScore: clamp(
+      Math.round(params.baseRiskScore ?? baseRiskByKind[params.artifactKind]),
+      10,
+      95
+    ),
+    projectedResearchGain: clamp(
+      Math.round(params.projectedResearchGain ?? baseGainByKind[params.artifactKind]),
+      15,
+      200
+    ),
+    residualRiskActive: false,
+    researchYieldAwarded: 0,
+  };
+  mod.anomalies.push(anomaly);
+  return anomaly;
+}
+
+export function previewAnomalyRiskVsBenefit(
+  state: GameState,
+  anomalyId: string,
+  containmentRoomId?: string
+): AnomalyRiskBenefitPreview | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const anomaly = mod.anomalies.find((a) => a.id === anomalyId);
+  if (!anomaly) return null;
+
+  const room = containmentRoomId
+    ? mod.containmentRooms.find((r) => r.id === containmentRoomId)
+    : undefined;
+  const ready = Boolean(room?.ready);
+  const guardReduction = room?.dedicatedGuardAssigned ? 18 : 0;
+  const integrityReduction = room ? Math.round((room.stoneWallIntegrity - 60) * 0.4) : 0;
+
+  const estimatedRiskDeepStudy = clamp(
+    anomaly.baseRiskScore - (ready ? 20 + guardReduction + integrityReduction : -20),
+    8,
+    98
+  );
+  const estimatedRiskCautiousObserve = clamp(
+    Math.round(estimatedRiskDeepStudy * 0.45),
+    4,
+    70
+  );
+
+  return {
+    anomalyId: anomaly.id,
+    artifactName: anomaly.artifactName,
+    optionalNote: 'Strictly optional investigation: sealing leaves zero residual threat.',
+    containmentReady: ready,
+    containmentDeficiencies: room ? [...room.deficiencies] : ['no_containment_room_assigned'],
+    estimatedRiskDeepStudy,
+    estimatedRiskCautiousObserve,
+    projectedGainDeepStudy: anomaly.projectedResearchGain,
+    projectedGainCautiousObserve: Math.round(anomaly.projectedResearchGain * 0.55),
+    projectedResidualHazard:
+      estimatedRiskDeepStudy >= 35
+        ? 'Acoustic resonance pulses may persist after deep study.'
+        : 'Containment dampens residual emissions.',
+    sealOptionSafe: true,
+  };
+}
+
+export function decideAnomalyInvestigation(
+  state: GameState,
+  anomalyId: string,
+  decision: AnomalyDecision,
+  containmentRoomId?: string
+): {
+  ok: boolean;
+  reason?: string;
+  anomaly?: AnomalyInvestigationState;
+} {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const anomaly = mod.anomalies.find((a) => a.id === anomalyId);
+  if (!anomaly) return { ok: false, reason: 'anomaly_not_found' };
+  if (anomaly.status !== 'ignored_unopened') {
+    return { ok: false, reason: 'anomaly_already_decided' };
+  }
+
+  if (decision === 'seal_and_leave') {
+    anomaly.decision = 'seal_and_leave';
+    anomaly.status = 'sealed_permanently';
+    anomaly.residualRiskActive = false;
+    anomaly.researchYieldAwarded = 0;
+    anomaly.decidedWorldDay = getWorldDay(state);
+    anomaly.outcomeSummary = `${anomaly.artifactName} sealed untouched; zero residual hazard.`;
+    return { ok: true, anomaly };
+  }
+
+  // Research decisions REQUIRE a prepared containment room
+  const room = containmentRoomId
+    ? mod.containmentRooms.find((r) => r.id === containmentRoomId)
+    : undefined;
+  if (!room) return { ok: false, reason: 'containment_room_required' };
+  if (!room.ready) return { ok: false, reason: 'containment_room_not_ready' };
+
+  const preview = previewAnomalyRiskVsBenefit(state, anomalyId, room.id);
+  if (!preview) return { ok: false, reason: 'preview_failed' };
+
+  anomaly.containmentRoomId = room.id;
+  anomaly.decision = decision;
+  anomaly.decidedWorldDay = getWorldDay(state);
+
+  if (decision === 'study_deep') {
+    const residual = preview.estimatedRiskDeepStudy >= 35;
+    anomaly.researchYieldAwarded = preview.projectedGainDeepStudy;
+    anomaly.residualRiskActive = residual;
+    anomaly.residualHazardNote = residual ? preview.projectedResidualHazard : undefined;
+    anomaly.status = residual ? 'researched_with_residual_risk' : 'researched_safely';
+    anomaly.outcomeSummary = residual
+      ? `Deep study of ${anomaly.artifactName} yielded ${anomaly.researchYieldAwarded} insight with lingering containment hum.`
+      : `Deep study of ${anomaly.artifactName} yielded ${anomaly.researchYieldAwarded} insight safely inside ${room.roomLabel}.`;
+  } else {
+    anomaly.researchYieldAwarded = preview.projectedGainCautiousObserve;
+    anomaly.residualRiskActive = false;
+    anomaly.status = 'researched_safely';
+    anomaly.outcomeSummary = `Cautious observation of ${anomaly.artifactName} yielded ${anomaly.researchYieldAwarded} insight with clean shutdown.`;
+  }
+
+  return { ok: true, anomaly };
+}
+
+// ============================================================================
+// 9 & 10. RF-244 & RF-281: Post-Orbit Discoveries & Late-Game Missions
+// ============================================================================
+
+export function recordPostOrbitDiscovery(
+  state: GameState,
+  params: {
+    sourceVoyageId: string;
+    orbitAchieved: boolean;
+    discoveryName: string;
+    unlockedSiteId: string;
+    unlockedSiteName: string;
+    unlockedTechKey: string;
+    requiredCargo: Partial<Record<ResourceType, number>>;
+    requiredSpecialists: SpecialistRequirement[];
+  }
+): { ok: boolean; reason?: string; discovery?: PostOrbitDiscovery } {
+  if (!params.orbitAchieved) {
+    return { ok: false, reason: 'orbit_or_major_voyage_not_achieved' };
+  }
+  if (!params.discoveryName.trim() || !params.unlockedSiteId.trim() || !params.unlockedTechKey.trim()) {
+    return { ok: false, reason: 'invalid_discovery_fields' };
+  }
+  if (params.requiredSpecialists.length === 0) {
+    return { ok: false, reason: 'specialist_requirements_required' };
+  }
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (mod.postOrbitDiscoveries.some((d) => d.unlockedSiteId === params.unlockedSiteId)) {
+    return { ok: false, reason: 'site_already_discovered' };
+  }
+
+  const discovery: PostOrbitDiscovery = {
+    id: nextId(mod, 'orbit_disc'),
+    sourceVoyageId: params.sourceVoyageId,
+    discoveryName: params.discoveryName.trim(),
+    unlockedSiteId: params.unlockedSiteId.trim(),
+    unlockedSiteName: params.unlockedSiteName.trim(),
+    unlockedTechKey: params.unlockedTechKey.trim(),
+    requiredCargo: { ...params.requiredCargo },
+    requiredSpecialists: params.requiredSpecialists.map((s) => ({ ...s })),
+    discoveredWorldDay: getWorldDay(state),
+  };
+
+  mod.postOrbitDiscoveries.push(discovery);
+  pushWorldNews(
+    state,
+    `[Orbit] Discovery "${discovery.discoveryName}" unlocked distant site ${discovery.unlockedSiteName}.`
+  );
+  return { ok: true, discovery };
+}
+
+export function launchPostOrbitFollowUpMission(
+  state: GameState,
+  params: {
+    discoveryId: string;
+    specialistPawnIds: string[];
+    cargoToLoad: Partial<Record<ResourceType, number>>;
+    transitDays: number;
+  }
+): { ok: boolean; reasons: string[]; mission?: LateGameMissionRecord } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const reasons: string[] = [];
+  const discovery = mod.postOrbitDiscoveries.find((d) => d.id === params.discoveryId);
+  if (!discovery) {
+    return { ok: false, reasons: ['discovery_not_found'] };
+  }
+
+  const uniquePawns = Array.from(new Set(params.specialistPawnIds));
+  const specialists: Pawn[] = [];
+  for (const id of uniquePawns) {
+    const p = state.pawns.find((x) => x.id === id && x.faction === 'colony');
+    if (!p || p.dead || p.downed || p.awayOnExpeditionId) {
+      reasons.push(`specialist_unavailable:${id}`);
+    } else {
+      specialists.push(p);
+    }
+  }
+
+  // Verify each distinct late-game specialist requirement is satisfied
+  for (const req of discovery.requiredSpecialists) {
+    const met = specialists.some((p) => (p.skills[req.skill] ?? 0) >= req.minLevel);
+    if (!met) {
+      reasons.push(`missing_specialist:${req.roleLabel}(${req.skill}>=${req.minLevel})`);
+    }
+  }
+
+  // Verify player-chosen cargo meets distinct late-game manifest
+  for (const key of RESOURCE_KEYS) {
+    const reqAmt = discovery.requiredCargo[key] ?? 0;
+    const loadedAmt = params.cargoToLoad[key] ?? 0;
+    if (loadedAmt < reqAmt) {
+      reasons.push(`insufficient_manifest_cargo:${key}`);
+    }
+  }
+
+  // Verify actual colony stock covers cargoToLoad
+  const stockCheck = hasResources(state, params.cargoToLoad);
+  if (!stockCheck.ok) {
+    reasons.push('insufficient_colony_stock');
+  }
+
+  const transitDays = Math.max(2, Math.round(params.transitDays));
+  if (reasons.length > 0) {
+    return { ok: false, reasons };
+  }
+
+  debitResources(state, params.cargoToLoad);
+  const today = getWorldDay(state);
+  const mission: LateGameMissionRecord = {
+    id: nextId(mod, 'orbit_msn'),
+    discoveryId: discovery.id,
+    siteId: discovery.unlockedSiteId,
+    siteName: discovery.unlockedSiteName,
+    originColonyName: state.colonyName,
+    launchedWorldDay: today,
+    arrivalWorldDay: today + transitDays,
+    sharedCalendarSpanDays: transitDays,
+    cargoLoaded: { ...params.cargoToLoad },
+    specialistPawnIds: [...uniquePawns],
+    status: 'en_route',
+    unlockedTechKey: discovery.unlockedTechKey,
+  };
+  mod.lateGameMissions.push(mission);
+  return { ok: true, reasons: [], mission };
+}
+
+export function stepPostOrbitMissions(state: GameState): LateGameMissionRecord[] {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+  const completedNow: LateGameMissionRecord[] = [];
+
+  for (const m of mod.lateGameMissions) {
+    if (m.status === 'en_route' && today >= m.arrivalWorldDay) {
+      m.status = 'completed';
+      m.unlockedOutcome = `${m.originColonyName} linked to ${m.siteName} on world day ${today}; tech "${m.unlockedTechKey}" operational.`;
+      if (!mod.unlockedLateTechKeys.includes(m.unlockedTechKey)) {
+        mod.unlockedLateTechKeys.push(m.unlockedTechKey);
+      }
+      pushWorldNews(state, `[Orbit Mission] ${m.unlockedOutcome}`);
+      completedNow.push(m);
+    }
+  }
+  return completedNow;
+}
+
+// ============================================================================
+// 11. RF-257: Autonomous Distant-City Leadership & Policy Evolution
+// ============================================================================
+
+export function registerAutonomousCity(
+  state: GameState,
+  input: {
+    cityId: string;
+    cityName: string;
+    factionId: FactionId;
+    leader: CityOfficial;
+    council: CityOfficial[];
+    policy: CityPolicyId;
+    prosperity?: number;
+    unrest?: number;
+    officialRelations?: Record<string, number>;
+  }
+): AutonomousCityState | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!input.cityId.trim() || !input.cityName.trim()) return null;
+  if (mod.autonomousCities.some((c) => c.cityId === input.cityId)) return null;
+
+  const city: AutonomousCityState = {
+    cityId: input.cityId.trim(),
+    cityName: input.cityName.trim(),
+    factionId: input.factionId,
+    leader: { ...input.leader },
+    council: input.council.map((c) => ({ ...c })),
+    policy: input.policy,
+    prosperity: clamp(Math.round(input.prosperity ?? 60), 0, 100),
+    unrest: clamp(Math.round(input.unrest ?? 20), 0, 100),
+    officialRelations: { ...(input.officialRelations ?? {}) },
+    leadershipHistory: [],
+  };
+  mod.autonomousCities.push(city);
+  return city;
+}
+
+export function adjustOfficialRelation(
+  state: GameState,
+  cityId: string,
+  counterpartId: string,
+  delta: number
+): number | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const city = mod.autonomousCities.find((c) => c.cityId === cityId);
+  if (!city) return null;
+  const next = clamp(Math.round((city.officialRelations[counterpartId] ?? 0) + delta), -100, 100);
+  city.officialRelations[counterpartId] = next;
+  return next;
+}
+
+export function stepAutonomousCityPolitics(
+  state: GameState,
+  cityId: string,
+  daysElapsed: number,
+  pressure?: { raidPressure?: number; faminePressure?: number; tradeBoom?: number }
+): {
+  city: AutonomousCityState | null;
+  policyChanged: boolean;
+  leaderReplaced: boolean;
+} {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const city = mod.autonomousCities.find((c) => c.cityId === cityId);
+  if (!city || daysElapsed <= 0) {
+    return { city: null, policyChanged: false, leaderReplaced: false };
+  }
+
+  const raid = clamp(pressure?.raidPressure ?? 0, 0, 100);
+  const famine = clamp(pressure?.faminePressure ?? 0, 0, 100);
+  const boom = clamp(pressure?.tradeBoom ?? 0, 0, 100);
+
+  city.leader.tenureDays += Math.round(daysElapsed);
+  city.prosperity = clamp(
+    Math.round(city.prosperity + boom * 0.35 - famine * 0.4 - raid * 0.25),
+    0,
+    100
+  );
+  city.unrest = clamp(
+    Math.round(city.unrest + famine * 0.45 + raid * 0.35 - boom * 0.3),
+    0,
+    100
+  );
+  city.leader.approval = clamp(
+    Math.round(city.leader.approval + boom * 0.25 - city.unrest * 0.35),
+    0,
+    100
+  );
+
+  let leaderReplaced = false;
+  if ((city.unrest >= 75 || city.leader.approval <= 20) && city.council.length > 0) {
+    const oldLeader = city.leader;
+    // Promote highest-approval council member
+    city.council.sort((a, b) => b.approval - a.approval);
+    const successor = city.council.shift()!;
+    successor.approval = clamp(Math.max(55, successor.approval), 55, 90);
+    city.leadershipHistory.push({
+      leaderName: oldLeader.name,
+      replacedWorldDay: getWorldDay(state),
+      reason: city.unrest >= 75 ? 'civic_unrest_ousting' : 'council_no_confidence',
+    });
+    city.leader = successor;
+    city.unrest = clamp(city.unrest - 22, 10, 100);
+    leaderReplaced = true;
+    pushWorldNews(
+      state,
+      `[City] ${city.cityName} replaced ${oldLeader.name} with ${successor.name}.`
+    );
+  }
+
+  const prevPolicy = city.policy;
+  if (raid >= 60 || city.leader.trait === 'hawkish') {
+    city.policy = 'martial_conscription';
+  } else if (famine >= 55) {
+    city.policy =
+      city.leader.trait === 'compassionate'
+        ? 'humanitarian_relief'
+        : 'protectionist_tariffs';
+  } else if (city.unrest >= 65) {
+    city.policy = 'isolationist_quarantine';
+  } else if (boom >= 40 || city.leader.trait === 'mercantile') {
+    city.policy = 'open_trade';
+  }
+
+  return {
+    city,
+    policyChanged: city.policy !== prevPolicy,
+    leaderReplaced,
+  };
+}
+
+export function evaluateInterOfficialRequest(
+  state: GameState,
+  cityId: string,
+  counterpartId: string,
+  requestKind: 'aid' | 'travel_permit' | 'treaty'
+): InterOfficialDecision | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const city = mod.autonomousCities.find((c) => c.cityId === cityId);
+  if (!city) return null;
+
+  const relation = city.officialRelations[counterpartId] ?? 0;
+  let approved = false;
+  let tariffModifier = 0;
+  let termsNote = '';
+
+  if (requestKind === 'travel_permit') {
+    if (city.policy === 'isolationist_quarantine') {
+      approved = relation >= 60;
+      tariffModifier = 0.25;
+      termsNote = approved
+        ? 'Quarantine exception granted via strong inter-official trust.'
+        : 'Isolationist quarantine blocks travel permits for low-trust officials.';
+    } else if (city.policy === 'open_trade') {
+      approved = relation >= -10;
+      tariffModifier = -0.08;
+      termsNote = approved
+        ? 'Open trade charter expedites border passage.'
+        : 'Border denied due to active hostility.';
+    } else {
+      approved = relation >= 15;
+      tariffModifier = city.policy === 'protectionist_tariffs' ? 0.15 : 0.05;
+      termsNote = approved
+        ? 'Standard official transit seal issued.'
+        : 'Official standing too low for transit clearance.';
+    }
+  } else if (requestKind === 'aid') {
+    const threshold =
+      city.policy === 'humanitarian_relief'
+        ? 10
+        : city.policy === 'martial_conscription'
+          ? 45
+          : 25;
+    approved = relation >= threshold && city.prosperity >= 30;
+    termsNote = approved
+      ? city.policy === 'martial_conscription'
+        ? 'Aid approved on condition of mutual defense pledge.'
+        : `City ${city.cityName} authorizes relief convoy under ${city.leader.name}.`
+      : `Aid denied (relation ${relation} < ${threshold} or prosperity ${city.prosperity} < 30).`;
+  } else {
+    // treaty
+    const threshold = city.policy === 'protectionist_tariffs' ? 40 : 20;
+    approved = relation >= threshold;
+    tariffModifier = approved ? -0.12 : 0.1;
+    termsNote = approved
+      ? `Inter-official treaty ratified between ${city.cityName} and ${counterpartId}.`
+      : `Officials declined treaty talks (relation ${relation} < ${threshold}).`;
+  }
+
+  return {
+    cityId: city.cityId,
+    counterpartId,
+    requestKind,
+    approved,
+    relationScore: relation,
+    activePolicy: city.policy,
+    termsNote,
+    tariffModifier,
+  };
+}
+
+// ============================================================================
+// 12. RF-258: Eyewitness Intelligence & Multi-Faction Coalitions
+// ============================================================================
+
+export function recordEyewitnessIntel(
+  state: GameState,
+  input: {
+    witnessName: string;
+    sourceLocationId: string;
+    subjectFactionId: FactionId;
+    claimKind: IntelClaimKind;
+    credibility: number;
+  }
+): EyewitnessIntel | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!input.witnessName.trim() || !input.sourceLocationId.trim()) return null;
+
+  const intel: EyewitnessIntel = {
+    id: nextId(mod, 'intel'),
+    witnessName: input.witnessName.trim(),
+    sourceLocationId: input.sourceLocationId.trim(),
+    subjectFactionId: input.subjectFactionId,
+    claimKind: input.claimKind,
+    credibility: clamp(Math.round(input.credibility), 5, 100),
+    corroboratedBy: [],
+    recordedWorldDay: getWorldDay(state),
+    usedFor: [],
+  };
+  mod.eyewitnessIntel.push(intel);
+  return intel;
+}
+
+export function corroborateEyewitnessIntel(
+  state: GameState,
+  intelId: string,
+  secondWitnessName: string
+): { ok: boolean; reason?: string; credibility?: number } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const intel = mod.eyewitnessIntel.find((i) => i.id === intelId);
+  if (!intel) return { ok: false, reason: 'intel_not_found' };
+  const name = secondWitnessName.trim();
+  if (!name) return { ok: false, reason: 'empty_witness_name' };
+  if (name === intel.witnessName || intel.corroboratedBy.includes(name)) {
+    return { ok: false, reason: 'duplicate_witness' };
+  }
+  intel.corroboratedBy.push(name);
+  intel.credibility = clamp(intel.credibility + 24, 0, 100);
+  return { ok: true, credibility: intel.credibility };
+}
+
+export function leverageIntelOnTradeTreaty(
+  state: GameState,
+  intelId: string,
+  targetFactionId: FactionId,
+  action: 'renegotiate_discount' | 'sanction_violator'
+): { ok: boolean; reason?: string; treatyDelta?: number } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const intel = mod.eyewitnessIntel.find((i) => i.id === intelId);
+  if (!intel) return { ok: false, reason: 'intel_not_found' };
+  if (intel.credibility < 50) {
+    return { ok: false, reason: 'uncorroborated_intel_too_weak' };
+  }
+
+  const delta = action === 'renegotiate_discount' ? -0.15 : 0.22;
+  mod.treatyModifiers[targetFactionId] = round2(
+    clamp((mod.treatyModifiers[targetFactionId] ?? 0) + delta, -0.35, 0.45)
+  );
+  if (action === 'sanction_violator') {
+    adjustFactionGoodwill(state, intel.subjectFactionId, -15);
+  }
+  intel.usedFor.push(`${action}:${targetFactionId}`);
+  pushWorldNews(
+    state,
+    `[Intel] Eyewitness ${intel.witnessName}'s testimony reshaped trade terms with ${targetFactionId}.`
+  );
+  return { ok: true, treatyDelta: mod.treatyModifiers[targetFactionId] };
+}
+
+export function rallyRegionalCoalition(
+  state: GameState,
+  params: {
+    coalitionName: string;
+    targetThreatFactionId: FactionId;
+    candidateFactionIds: FactionId[];
+    intelIds: string[];
+  }
+): { ok: boolean; reason?: string; coalition?: RegionalCoalition } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const matchingIntel = mod.eyewitnessIntel.filter(
+    (i) =>
+      params.intelIds.includes(i.id) &&
+      i.subjectFactionId === params.targetThreatFactionId &&
+      i.credibility >= 60
+  );
+  if (matchingIntel.length === 0) {
+    return { ok: false, reason: 'insufficient_credible_evidence' };
+  }
+
+  const avgCred =
+    matchingIntel.reduce((sum, i) => sum + i.credibility, 0) / matchingIntel.length;
+
+  const joined: FactionId[] = [];
+  for (const fid of Array.from(new Set(params.candidateFactionIds))) {
+    if (fid === params.targetThreatFactionId) continue;
+    const fac = findFaction(state, fid);
+    const goodwill = fac?.goodwill ?? 0;
+    // Faction joins if friendly enough OR strong evidence overcomes lukewarm standing
+    if (goodwill + avgCred * 0.45 >= 35) {
+      joined.push(fid);
+    }
+  }
+
+  if (joined.length < 2) {
+    return { ok: false, reason: 'not_enough_coalition_members' };
+  }
+
+  const coalition: RegionalCoalition = {
+    id: nextId(mod, 'coal'),
+    name: params.coalitionName.trim() || 'Frontier Defense Compact',
+    targetThreatFactionId: params.targetThreatFactionId,
+    memberFactionIds: joined,
+    evidenceIntelIds: matchingIntel.map((i) => i.id),
+    formedWorldDay: getWorldDay(state),
+    cohesion: clamp(Math.round(avgCred * 0.7 + joined.length * 8), 40, 100),
+    active: true,
+  };
+  mod.regionalCoalitions.push(coalition);
+  for (const i of matchingIntel) {
+    i.usedFor.push(`coalition:${coalition.id}`);
+  }
+  pushWorldNews(
+    state,
+    `[Coalition] "${coalition.name}" rallied ${joined.join(', ')} against ${params.targetThreatFactionId}.`
+  );
+  return { ok: true, coalition };
+}
+
+// ============================================================================
+// 13. RF-262: Pre-Landing World History Generator
+// ============================================================================
+
+const HIST_FIRST_NAMES = [
+  'Maren',
+  'Kestrel',
+  'Talin',
+  'Sora',
+  'Bram',
+  'Nadia',
+  'Orin',
+  'Vesper',
+  'Halen',
+  'Rina',
+];
+const HIST_SURNAMES = [
+  'Vane',
+  'Korro',
+  'Ashford',
+  'Siltweaver',
+  'Morrow',
+  'Hearthstone',
+  'Dusk',
+  'Crest',
+  'Linden',
+  'Barrow',
+];
+const HIST_ROLES: HistoricalFigure['role'][] = [
+  'founder',
+  'peacekeeper',
+  'raider_chieftain',
+  'engineer',
+  'chronicler',
+];
+const ORIGIN_KINDS: SettlementOriginRecord['originKind'][] = [
+  'hydro_mill_commune',
+  'relay_outpost',
+  'salt_caravan_crossroads',
+  'observatory_haven',
+];
+
+export function generatePreLandingWorldHistory(
+  state: GameState,
+  seed: number,
+  options?: { biome?: BiomeType; regionCount?: number }
+): PreLandingWorldHistory {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const rng = mulberry32(seed);
+  const biome = options?.biome ?? state.biome;
+  const regionCount = clamp(Math.round(options?.regionCount ?? 3), 2, 6);
+  const eraSpanYears = 45 + Math.floor(rng() * 80);
+
+  const usedNames = new Set<string>();
+  const pickName = (): string => {
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const fn = HIST_FIRST_NAMES[Math.floor(rng() * HIST_FIRST_NAMES.length)];
+      const sn = HIST_SURNAMES[Math.floor(rng() * HIST_SURNAMES.length)];
+      const full = `${fn} ${sn}`;
+      if (!usedNames.has(full)) {
+        usedNames.add(full);
+        return full;
+      }
+    }
+    return `Elder_${usedNames.size + 1}`;
+  };
+
+  const figures: HistoricalFigure[] = [];
+  for (let i = 0; i < regionCount + 1; i++) {
+    const name = pickName();
+    const role = HIST_ROLES[i % HIST_ROLES.length];
+    const eraYear = -eraSpanYears + Math.floor(rng() * (eraSpanYears - 5));
+    figures.push({
+      id: `hfig_${seed}_${i + 1}`,
+      name,
+      eraYear,
+      role,
+      factionOrigin: i % 2 === 0 ? 'Old Valley League' : 'Highland Guilds',
+      deed:
+        role === 'founder'
+          ? `Chartered the first ${biome} river-stone hearth.`
+          : role === 'engineer'
+            ? 'Built the floodgate aqueducts still visible in ruins.'
+            : role === 'raider_chieftain'
+              ? 'Taxed the salt roads until ousted by local watch.'
+              : role === 'peacekeeper'
+                ? 'Signed the Three-Lantern Truce.'
+                : 'Preserved regional census tablets in stone vaults.',
+      legacyEffect:
+        role === 'raider_chieftain'
+          ? 'Fortified roadblocks and wary caravans.'
+          : 'Trusted boundary markers and salvageable masonry.',
+    });
+  }
+
+  const conflicts: PastConflictRecord[] = [];
+  for (let i = 0; i < regionCount; i++) {
+    const fA = figures[i % figures.length];
+    const fB = figures[(i + 1) % figures.length];
+    const eraYear = Math.max(fA.eraYear, fB.eraYear) + 4;
+    const unresolvedTension = Math.floor(25 + rng() * 65);
+    conflicts.push({
+      id: `hconf_${seed}_${i + 1}`,
+      name: `Dispute of the ${['Sluice', 'Ridge', 'Granary', 'Lantern', 'Ford', 'Cistern'][i % 6]}`,
+      eraYear,
+      belligerents: [fA.name, fB.name],
+      outcome:
+        unresolvedTension > 55
+          ? 'Stalemate leaving fractured toll borders.'
+          : 'Negotiated partition with shared pasture rights.',
+      scarOnSite:
+        biome === 'tundra'
+          ? 'Burnt timber watch-cairns along frozen pass.'
+          : biome === 'desert'
+            ? 'Shattered cistern arches along caravan basin.'
+            : 'Half-sunken mill wheels and terraced dykes.',
+      unresolvedTension,
+    });
+  }
+
+  const settlementOrigins: SettlementOriginRecord[] = [];
+  for (let i = 0; i < regionCount; i++) {
+    const founder = figures[i % figures.length];
+    const conflict = conflicts[i % conflicts.length];
+    const originKind = ORIGIN_KINDS[Math.floor(rng() * ORIGIN_KINDS.length)];
+    const siteId = `site_hist_${i + 1}`;
+    const siteName = `${HIST_SURNAMES[(i + Math.floor(rng() * 5)) % HIST_SURNAMES.length]} Crossing`;
+    settlementOrigins.push({
+      siteId,
+      siteName,
+      foundedYear: founder.eraYear,
+      originKind,
+      founderId: founder.id,
+      conflictId: conflict.id,
+      currentConditionExplanation: `Founded by ${founder.name} as a ${originKind.replace(/_/g, ' ')}; shaped by "${conflict.name}" (${conflict.scarOnSite}).`,
+    });
+  }
+
+  const history: PreLandingWorldHistory = {
+    seed,
+    biome,
+    eraSpanYears,
+    figures,
+    conflicts,
+    settlementOrigins,
+    regionalStateSummary: `${eraSpanYears}-year ${biome} history with ${figures.length} named figures, ${conflicts.length} past conflicts, and ${settlementOrigins.length} explained settlement sites.`,
+  };
+
+  mod.preLandingHistory = history;
+  return history;
+}
+
+// ============================================================================
+// 14. RF-267: Seasonal Lodging Guests (Pay, Assist, Return as Partner/Rival)
+// ============================================================================
+
+export function admitLodgingGuest(
+  state: GameState,
+  params: {
+    name: string;
+    originFactionId: FactionId;
+    skill: SkillKey;
+    skillLevel: number;
+    dailyBedFeeSilver: number;
+    dailyMealFeeSilver: number;
+    seasonLengthDays?: number;
+    availableGuestBeds: number;
+  }
+): { ok: boolean; reason?: string; guest?: LodgingGuest } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!params.name.trim()) return { ok: false, reason: 'invalid_guest_name' };
+  if (params.dailyBedFeeSilver < 0 || params.dailyMealFeeSilver < 0) {
+    return { ok: false, reason: 'negative_lodging_fee' };
+  }
+  const activeCount = mod.lodgingGuests.filter((g) => g.status === 'staying').length;
+  if (activeCount >= Math.max(0, Math.floor(params.availableGuestBeds))) {
+    return { ok: false, reason: 'no_available_guest_beds' };
+  }
+
+  const guest: LodgingGuest = {
+    id: nextId(mod, 'guest'),
+    name: params.name.trim(),
+    originFactionId: params.originFactionId,
+    skill: params.skill,
+    skillLevel: clamp(Math.round(params.skillLevel), 1, 20),
+    arrivedWorldDay: getWorldDay(state),
+    seasonLengthDays: clamp(Math.round(params.seasonLengthDays ?? 12), 3, 30),
+    daysStayed: 0,
+    dailyBedFeeSilver: round2(params.dailyBedFeeSilver),
+    dailyMealFeeSilver: round2(params.dailyMealFeeSilver),
+    mealsConsumed: 0,
+    silverPaid: 0,
+    workHoursContributed: 0,
+    hospitalityScore: 65,
+    status: 'staying',
+  };
+  mod.lodgingGuests.push(guest);
+  return { ok: true, guest };
+}
+
+export function stepLodgingGuestsDay(
+  state: GameState,
+  options?: { mealsProvidedPerGuest?: number; bedComfortScore?: number }
+): { silverEarned: number; workHoursGained: number; departedIds: string[] } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const mealsTarget = Math.max(0, Math.round(options?.mealsProvidedPerGuest ?? 2));
+  const bedComfort = clamp(Math.round(options?.bedComfortScore ?? 70), 0, 100);
+  const today = getWorldDay(state);
+
+  let silverEarned = 0;
+  let workHoursGained = 0;
+  const departedIds: string[] = [];
+
+  for (const guest of mod.lodgingGuests) {
+    if (guest.status !== 'staying') continue;
+
+    guest.daysStayed += 1;
+
+    // Meals check
+    const fedMeals = Math.min(mealsTarget, state.resources.meal ?? 0);
+    if (fedMeals > 0) {
+      state.resources.meal -= fedMeals;
+      guest.mealsConsumed += fedMeals;
+    }
+
+    // Payment: pays bed fee always + meal fee proportionally if fed
+    const mealPayment =
+      mealsTarget > 0 ? Math.round((guest.dailyMealFeeSilver * fedMeals) / mealsTarget) : 0;
+    const dayFee = Math.round(guest.dailyBedFeeSilver) + mealPayment;
+    guest.silverPaid += dayFee;
+    state.resources.silver = (state.resources.silver ?? 0) + dayFee;
+    silverEarned += dayFee;
+
+    // Seasonal labor assistance (scales with skill & whether fed)
+    const hours = fedMeals > 0 ? Math.round(4 + guest.skillLevel * 0.4) : 1;
+    guest.workHoursContributed += hours;
+    workHoursGained += hours;
+
+    // Hospitality tracking
+    if (fedMeals < Math.max(1, mealsTarget)) {
+      guest.hospitalityScore = clamp(guest.hospitalityScore - 14, 0, 100);
+    } else if (bedComfort >= 65) {
+      guest.hospitalityScore = clamp(guest.hospitalityScore + 3, 0, 100);
+    } else if (bedComfort < 35) {
+      guest.hospitalityScore = clamp(guest.hospitalityScore - 8, 0, 100);
+    }
+
+    if (guest.daysStayed >= guest.seasonLengthDays) {
+      guest.departedWorldDay = today;
+      guest.status = guest.hospitalityScore >= 55 ? 'departed_amicable' : 'departed_soured';
+      departedIds.push(guest.id);
+    }
+  }
+
+  return { silverEarned, workHoursGained, departedIds };
+}
+
+export function triggerGuestReturn(
+  state: GameState,
+  guestId: string,
+  choice: 'partner' | 'recruit' = 'partner'
+): { ok: boolean; reason?: string; status?: LodgingGuestStatus; goodwillDelta?: number } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const guest = mod.lodgingGuests.find((g) => g.id === guestId);
+  if (!guest) return { ok: false, reason: 'guest_not_found' };
+  if (guest.status === 'staying') return { ok: false, reason: 'guest_still_staying' };
+  if (
+    guest.status === 'returned_partner' ||
+    guest.status === 'returned_rival' ||
+    guest.status === 'joined_colony'
+  ) {
+    return { ok: false, reason: 'guest_already_returned' };
+  }
+
+  if (guest.status === 'departed_soured') {
+    guest.status = 'returned_rival';
+    guest.returnOutcomeNote = `${guest.name} returned as a regional rival citing poor lodging hospitality (${guest.hospitalityScore}).`;
+    adjustFactionGoodwill(state, guest.originFactionId, -12);
+    return { ok: true, status: guest.status, goodwillDelta: -12 };
+  }
+
+  if (choice === 'recruit') {
+    guest.status = 'joined_colony';
+    guest.returnOutcomeNote = `${guest.name} returned to settle permanently after a welcoming season.`;
+    adjustFactionGoodwill(state, guest.originFactionId, 6);
+    return { ok: true, status: guest.status, goodwillDelta: 6 };
+  }
+
+  guest.status = 'returned_partner';
+  guest.returnOutcomeNote = `${guest.name} returned as a trusted trade partner bringing preferred rates.`;
+  adjustFactionGoodwill(state, guest.originFactionId, 10);
+  return { ok: true, status: guest.status, goodwillDelta: 10 };
+}
+
+// ============================================================================
+// 15. RF-271: Leadership Turnover & Crime Crackdowns on Regional Corridors
+// ============================================================================
+
+export function registerRegionalCorridor(
+  state: GameState,
+  input: {
+    corridorId: string;
+    name: string;
+    controllingFactionId: FactionId;
+    safetyScore?: number;
+    crimeIndex?: number;
+    priceIndexMultiplier?: number;
+  }
+): RegionalCorridorState | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!input.corridorId.trim() || !input.name.trim()) return null;
+  if (mod.corridors.some((c) => c.corridorId === input.corridorId)) return null;
+
+  const corridor: RegionalCorridorState = {
+    corridorId: input.corridorId.trim(),
+    name: input.name.trim(),
+    controllingFactionId: input.controllingFactionId,
+    safetyScore: clamp(Math.round(input.safetyScore ?? 65), 0, 100),
+    crimeIndex: clamp(Math.round(input.crimeIndex ?? 30), 0, 100),
+    priceIndexMultiplier: round2(clamp(input.priceIndexMultiplier ?? 1.0, 0.7, 2.5)),
+    recentUpheavals: [],
+  };
+  mod.corridors.push(corridor);
+  return corridor;
+}
+
+export function applyLeadershipTurnover(
+  state: GameState,
+  corridorId: string,
+  params: {
+    newControllerFactionId: FactionId;
+    transitionKind: 'peaceful_succession' | 'violent_coup';
+    newLeaderName: string;
+  }
+): RegionalCorridorState | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const corridor = mod.corridors.find((c) => c.corridorId === corridorId);
+  if (!corridor) return null;
+
+  const prevController = corridor.controllingFactionId;
+  corridor.controllingFactionId = params.newControllerFactionId;
+
+  if (params.transitionKind === 'violent_coup') {
+    corridor.safetyScore = clamp(corridor.safetyScore - 28, 5, 100);
+    corridor.crimeIndex = clamp(corridor.crimeIndex + 25, 0, 100);
+    corridor.priceIndexMultiplier = round2(
+      clamp(corridor.priceIndexMultiplier + 0.32, 0.7, 2.5)
+    );
+  } else {
+    corridor.safetyScore = clamp(corridor.safetyScore - 4, 5, 100);
+    corridor.crimeIndex = clamp(corridor.crimeIndex + 2, 0, 100);
+    corridor.priceIndexMultiplier = round2(
+      clamp(corridor.priceIndexMultiplier + 0.05, 0.7, 2.5)
+    );
+  }
+
+  const summary = `${params.transitionKind} under ${params.newLeaderName}: control shifted ${prevController} -> ${params.newControllerFactionId}.`;
+  corridor.recentUpheavals.push({
+    worldDay: getWorldDay(state),
+    kind: 'leadership_turnover',
+    summary,
+  });
+  pushWorldNews(state, `[Corridor] ${corridor.name}: ${summary}`);
+  return corridor;
+}
+
+export function executeCrimeCrackdown(
+  state: GameState,
+  corridorId: string,
+  params: {
+    intensity: 'targeted_patrol' | 'martial_sweep';
+    enforcingFactionId: FactionId;
+  }
+): RegionalCorridorState | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const corridor = mod.corridors.find((c) => c.corridorId === corridorId);
+  if (!corridor) return null;
+
+  const wasCrimeDominant = corridor.crimeIndex >= 65;
+  if (params.intensity === 'martial_sweep') {
+    corridor.crimeIndex = clamp(corridor.crimeIndex - 38, 0, 100);
+    corridor.safetyScore = clamp(corridor.safetyScore + 26, 0, 100);
+    // Lowers bandit premium overall, but martial checkpoints keep a small surcharge vs targeted patrol
+    corridor.priceIndexMultiplier = round2(
+      clamp(corridor.priceIndexMultiplier - 0.14, 0.75, 2.5)
+    );
+    if (wasCrimeDominant) {
+      corridor.controllingFactionId = params.enforcingFactionId;
+    }
+  } else {
+    corridor.crimeIndex = clamp(corridor.crimeIndex - 22, 0, 100);
+    corridor.safetyScore = clamp(corridor.safetyScore + 16, 0, 100);
+    corridor.priceIndexMultiplier = round2(
+      clamp(corridor.priceIndexMultiplier - 0.18, 0.75, 2.5)
+    );
+  }
+
+  const summary = `${params.intensity} by ${params.enforcingFactionId} raised safety to ${corridor.safetyScore} and trimmed prices to ${corridor.priceIndexMultiplier}x.`;
+  corridor.recentUpheavals.push({
+    worldDay: getWorldDay(state),
+    kind: wasCrimeDominant && params.intensity === 'martial_sweep' ? 'district_takeover' : 'crime_crackdown',
+    summary,
+  });
+  return corridor;
+}
+
+// ============================================================================
+// 16. RF-277: Administrative Overhead, Law Upkeep & Diplomatic Expansion Cap
+// ============================================================================
+
+export function evaluateExpansionOverhead(
+  state: GameState,
+  input: TerritoryGovernanceInput
+): ExpansionFrictionReport {
+  const districts = Math.max(1, Math.floor(input.controlledDistricts));
+  const garrison = Math.max(0, Math.floor(input.garrisonStrength));
+  const annexations = Math.max(0, Math.floor(input.activeAnnexations));
+  const neighbors = Math.max(0, Math.floor(input.neighborFactionCount));
+
+  // Superlinear administrative overhead past 2 districts caps runaway expansion naturally
+  const extraDistricts = Math.max(0, districts - 2);
+  const adminOverheadSilverPerDay = Math.round(
+    districts * 8 + extraDistricts * extraDistricts * 14
+  );
+  const lawEnforcementUpkeepSilverPerDay = Math.round(districts * 6 + garrison * 4);
+  const foodUpkeepMealsPerDay = Math.round(garrison * 1.5 + districts * 1);
+
+  // Diplomatic friction climbs with aggressive annexations, big garrisons, and low goodwill
+  const hostilityAmplifier = input.averageNeighborGoodwill < 0 ? 1.45 : 1.0;
+  const diplomaticFrictionPerDay = round2(
+    (extraDistricts * 1.6 + annexations * 4.5 + garrison * 0.45) *
+      Math.max(1, neighbors * 0.5) *
+      hostilityAmplifier
+  );
+
+  const silverStock = state.resources.silver ?? 0;
+  const totalDailySilver = adminOverheadSilverPerDay + lawEnforcementUpkeepSilverPerDay;
+  const treasuryStrain =
+    totalDailySilver > 0 ? clamp((totalDailySilver * 5) / Math.max(25, silverStock), 0, 2) : 0;
+
+  const overextensionIndex = clamp(
+    Math.round(
+      extraDistricts * 14 +
+        annexations * 15 +
+        diplomaticFrictionPerDay * 1.8 +
+        treasuryStrain * 18
+    ),
+    0,
+    100
+  );
+
+  const expansionCapped =
+    overextensionIndex >= 75 || totalDailySilver > silverStock || (state.resources.meal ?? 0) < foodUpkeepMealsPerDay;
+
+  const sustainabilityStatus: ExpansionFrictionReport['sustainabilityStatus'] =
+    overextensionIndex >= 75
+      ? 'overextended'
+      : overextensionIndex >= 40
+        ? 'strained'
+        : 'balanced';
+
+  const breakdown = [
+    `Admin overhead: ${adminOverheadSilverPerDay} silver/day across ${districts} districts.`,
+    `Law enforcement upkeep: ${lawEnforcementUpkeepSilverPerDay} silver/day & ${foodUpkeepMealsPerDay} meals/day for garrison ${garrison}.`,
+    `Diplomatic friction: ${diplomaticFrictionPerDay}/day across ${neighbors} neighbors.`,
+  ];
+
+  const report: ExpansionFrictionReport = {
+    controlledDistricts: districts,
+    adminOverheadSilverPerDay,
+    lawEnforcementUpkeepSilverPerDay,
+    foodUpkeepMealsPerDay,
+    diplomaticFrictionPerDay,
+    overextensionIndex,
+    expansionCapped,
+    sustainabilityStatus,
+    breakdown,
+  };
+
+  ensureGeopoliticsLegacy17(state).lastGovernanceReport = report;
+  return report;
+}
+
+export function applyGovernanceUpkeepTick(
+  state: GameState,
+  input: TerritoryGovernanceInput
+): { ok: boolean; covered: boolean; report: ExpansionFrictionReport; annexationBlocked: boolean } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const report = evaluateExpansionOverhead(state, input);
+  const totalSilver =
+    report.adminOverheadSilverPerDay + report.lawEnforcementUpkeepSilverPerDay;
+  const covered =
+    (state.resources.silver ?? 0) >= totalSilver &&
+    (state.resources.meal ?? 0) >= report.foodUpkeepMealsPerDay;
+
+  if (covered) {
+    state.resources.silver -= totalSilver;
+    state.resources.meal -= report.foodUpkeepMealsPerDay;
+    mod.governanceDeficitStreak = 0;
+  } else {
+    state.resources.silver = Math.max(0, (state.resources.silver ?? 0) - totalSilver);
+    state.resources.meal = Math.max(0, (state.resources.meal ?? 0) - report.foodUpkeepMealsPerDay);
+    mod.governanceDeficitStreak += 1;
+  }
+
+  // Apply diplomatic friction to non-pirate neighbor factions
+  if (report.diplomaticFrictionPerDay >= 4 && state.factions) {
+    const penalty = -Math.min(8, Math.round(report.diplomaticFrictionPerDay * 0.5));
+    for (const f of state.factions) {
+      if (f.kind === 'outlander' || f.kind === 'guild' || f.kind === 'echo_colony') {
+        f.goodwill = clamp(f.goodwill + penalty, -100, 100);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    covered,
+    report,
+    annexationBlocked: report.expansionCapped || !covered,
+  };
+}
+
+// ============================================================================
+// 17. RF-306: Cross-Campaign Veteran/Descendant Return (Anti-Clone / Anti-Dupe)
+// ============================================================================
+
+export function registerCrossCampaignLineage(
+  state: GameState,
+  person: CrossCampaignPersonIdentity,
+  heirlooms: HeirloomAssetRecord[] = [],
+  obligations: LineageObligationRecord[] = []
+): { ok: boolean; reason?: string } {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const reg = mod.lineageRegistry;
+
+  if (!person.canonicalPersonId.trim() || !person.fullName.trim()) {
+    return { ok: false, reason: 'invalid_person_identity' };
+  }
+  if (reg.persons.some((p) => p.canonicalPersonId === person.canonicalPersonId)) {
+    return { ok: false, reason: 'duplicate_canonical_person_id' };
+  }
+  for (const h of heirlooms) {
+    if (reg.heirlooms.some((x) => x.assetId === h.assetId)) {
+      return { ok: false, reason: `duplicate_heirloom_id:${h.assetId}` };
+    }
+  }
+  for (const o of obligations) {
+    if (reg.obligations.some((x) => x.obligationId === o.obligationId)) {
+      return { ok: false, reason: `duplicate_obligation_id:${o.obligationId}` };
+    }
+  }
+
+  reg.persons.push({
+    ...person,
+    carriedHeirloomIds: [...person.carriedHeirloomIds],
+    obligationIds: [...person.obligationIds],
+  });
+  for (const h of heirlooms) {
+    reg.heirlooms.push({
+      ...h,
+      transferHistory: [...h.transferHistory],
+    });
+  }
+  for (const o of obligations) {
+    reg.obligations.push({ ...o });
+  }
+  return { ok: true };
+}
+
+export function importVeteranOrDescendant(
+  state: GameState,
+  params: {
+    canonicalPersonId: string;
+    mode: 'veteran_return' | 'descendant_arrival';
+    targetColonyId: string;
+    descendantName?: string;
+    descendantBirthWorldDay?: number;
+    requestedHeirloomIds?: string[];
+    requestedObligationIds?: string[];
+  }
+): LineageImportResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const reg = mod.lineageRegistry;
+  const today = getWorldDay(state);
+
+  const source = reg.persons.find((p) => p.canonicalPersonId === params.canonicalPersonId);
+  if (!source) {
+    return {
+      ok: false,
+      reason: 'canonical_person_not_found',
+      transferredHeirloomIds: [],
+      transferredObligationIds: [],
+    };
+  }
+
+  // Validate requested heirlooms BEFORE mutating anything (atomic transfer, zero duplication)
+  const reqHeirlooms = Array.from(new Set(params.requestedHeirloomIds ?? []));
+  const heirloomRecords: HeirloomAssetRecord[] = [];
+  for (const assetId of reqHeirlooms) {
+    const asset = reg.heirlooms.find((h) => h.assetId === assetId);
+    if (!asset) {
+      return {
+        ok: false,
+        reason: `heirloom_not_found:${assetId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    if (asset.currentColonyId === params.targetColonyId) {
+      return {
+        ok: false,
+        reason: `heirloom_already_in_target_colony:${assetId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    if (asset.ownerCanonicalPersonId !== source.canonicalPersonId) {
+      return {
+        ok: false,
+        reason: `heirloom_owned_by_another_person:${assetId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    heirloomRecords.push(asset);
+  }
+
+  // Validate requested obligations BEFORE mutating (never resurrect settled or duplicate active debts)
+  const reqObligations = Array.from(new Set(params.requestedObligationIds ?? []));
+  const obligationRecords: LineageObligationRecord[] = [];
+  for (const obId of reqObligations) {
+    const ob = reg.obligations.find((o) => o.obligationId === obId);
+    if (!ob) {
+      return {
+        ok: false,
+        reason: `obligation_not_found:${obId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    if (ob.settled) {
+      return {
+        ok: false,
+        reason: `obligation_already_settled:${obId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    if (ob.activeColonyId === params.targetColonyId) {
+      return {
+        ok: false,
+        reason: `obligation_already_active_in_colony:${obId}`,
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    obligationRecords.push(ob);
+  }
+
+  if (params.mode === 'veteran_return') {
+    // STRICT anti-cloning guards
+    if (source.status === 'deceased') {
+      return {
+        ok: false,
+        reason: 'cannot_clone_deceased_veteran',
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+    if (source.status === 'active_in_colony') {
+      return {
+        ok: false,
+        reason: 'veteran_already_active_elsewhere_or_here',
+        transferredHeirloomIds: [],
+        transferredObligationIds: [],
+      };
+    }
+
+    source.status = 'active_in_colony';
+    source.currentColonyId = params.targetColonyId;
+
+    for (const h of heirloomRecords) {
+      const prev = h.currentColonyId;
+      h.currentColonyId = params.targetColonyId;
+      h.transferHistory.push({
+        fromColonyId: prev,
+        toColonyId: params.targetColonyId,
+        worldDay: today,
+      });
+    }
+    for (const ob of obligationRecords) {
+      ob.activeColonyId = params.targetColonyId;
+    }
+
+    return {
+      ok: true,
+      importedPersonId: source.canonicalPersonId,
+      transferredHeirloomIds: heirloomRecords.map((h) => h.assetId),
+      transferredObligationIds: obligationRecords.map((o) => o.obligationId),
+    };
+  }
+
+  // Descendant arrival mode: enforce historical timeline plausibility
+  const descName = params.descendantName?.trim();
+  if (!descName) {
+    return {
+      ok: false,
+      reason: 'descendant_name_required',
+      transferredHeirloomIds: [],
+      transferredObligationIds: [],
+    };
+  }
+  const birthDay = params.descendantBirthWorldDay ?? today - 18 * 60;
+  // Parent must be at least 16 years (960 days at 60 days/year) older than descendant,
+  // and descendant cannot be born in the future.
+  if (birthDay < source.birthWorldDay + 960 || birthDay > today) {
+    return {
+      ok: false,
+      reason: 'historical_timeline_paradox',
+      transferredHeirloomIds: [],
+      transferredObligationIds: [],
+    };
+  }
+
+  const descId = nextId(mod, 'desc');
+  const descendant: CrossCampaignPersonIdentity = {
+    canonicalPersonId: descId,
+    fullName: descName,
+    generation: source.generation + 1,
+    lineageParentId: source.canonicalPersonId,
+    originColonyId: source.currentColonyId ?? source.originColonyId,
+    birthWorldDay: birthDay,
+    status: 'active_in_colony',
+    currentColonyId: params.targetColonyId,
+    carriedHeirloomIds: heirloomRecords.map((h) => h.assetId),
+    obligationIds: obligationRecords.map((o) => o.obligationId),
+  };
+  reg.persons.push(descendant);
+
+  // Atomically move heirloom ownership from parent to descendant (no cloning!)
+  for (const h of heirloomRecords) {
+    const prev = h.currentColonyId;
+    h.ownerCanonicalPersonId = descId;
+    h.currentColonyId = params.targetColonyId;
+    h.transferHistory.push({
+      fromColonyId: prev,
+      toColonyId: params.targetColonyId,
+      worldDay: today,
+    });
+    source.carriedHeirloomIds = source.carriedHeirloomIds.filter((id) => id !== h.assetId);
+  }
+  for (const ob of obligationRecords) {
+    ob.debtorCanonicalPersonId = descId;
+    ob.activeColonyId = params.targetColonyId;
+    source.obligationIds = source.obligationIds.filter((id) => id !== ob.obligationId);
+  }
+
+  return {
+    ok: true,
+    importedPersonId: descId,
+    transferredHeirloomIds: heirloomRecords.map((h) => h.assetId),
+    transferredObligationIds: obligationRecords.map((o) => o.obligationId),
+  };
+}
+
+// ============================================================================
+// 18. RF-311: Compound Context Outcome Resolver (Traceable Multi-System Divergence)
+// ============================================================================
+
+export function resolveCompoundActionOutcome(
+  state: GameState,
+  input: CompoundContextInput
+): CompoundOutcomeResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const baseScore = 62;
+  const factors: CompoundCauseFactor[] = [];
+
+  // 1. Weather impact
+  let weatherImpact = 0;
+  let weatherExp = 'Clear sky supports steady work.';
+  if (input.weather === 'cold_snap') {
+    weatherImpact = -22;
+    weatherExp = 'Biting cold snap drains stamina and slows fine work.';
+  } else if (input.weather === 'heatwave') {
+    weatherImpact = -18;
+    weatherExp = 'Severe heatwave risks exhaustion outdoors.';
+  } else if (input.weather === 'rain') {
+    weatherImpact = -8;
+    weatherExp = 'Slick rain reduces footing and visibility.';
+  } else if (input.weather === 'eclipse') {
+    weatherImpact = -10;
+    weatherExp = 'Eclipse gloom unsettles field crews.';
+  } else if (input.weather === 'solar_flare') {
+    weatherImpact = -12;
+    weatherExp = 'Solar flare disrupts relays and field coordination.';
+  }
+  factors.push({ domain: 'weather', impact: weatherImpact, explanation: weatherExp });
+
+  // 2. Apparel insulation (counteracts harsh weather or causes heat burden)
+  const insulation = clamp(Math.round(input.apparelInsulation), 0, 100);
+  let apparelImpact = 0;
+  let apparelExp = 'Standard garments fit conditions.';
+  if (input.weather === 'cold_snap') {
+    apparelImpact = insulation >= 70 ? 16 : insulation >= 40 ? 4 : -14;
+    apparelExp =
+      insulation >= 70
+        ? 'Heavy insulated coat offsets cold snap.'
+        : 'Light garments expose worker to hypothermia.';
+  } else if (input.weather === 'heatwave') {
+    apparelImpact = insulation <= 35 ? 10 : insulation >= 75 ? -12 : 0;
+    apparelExp =
+      insulation <= 35
+        ? 'Breathable light clothing mitigates heatstroke.'
+        : 'Heavy coat causes overheating in heatwave.';
+  } else {
+    apparelImpact = insulation >= 45 ? 4 : -2;
+  }
+  factors.push({ domain: 'apparel', impact: apparelImpact, explanation: apparelExp });
+
+  // 3. Dependents pressure (caring for youths/wounded splits attention)
+  const deps = Math.max(0, Math.floor(input.dependentCount));
+  const depImpact = deps === 0 ? 4 : -Math.min(20, deps * 7);
+  factors.push({
+    domain: 'dependents',
+    impact: depImpact,
+    explanation:
+      deps === 0
+        ? 'No dependents requiring immediate care during shift.'
+        : `${deps} dependent(s) divide focus and limit risk tolerance.`,
+  });
+
+  // 4. Active crisis/world event pressure
+  const eventImpact =
+    input.activeEventSeverity === 'major'
+      ? -16
+      : input.activeEventSeverity === 'minor'
+        ? -7
+        : 3;
+  factors.push({
+    domain: 'event',
+    impact: eventImpact,
+    explanation:
+      input.activeEventSeverity === 'none'
+        ? 'Calm camp schedule with no competing incident.'
+        : `Ongoing ${input.activeEventSeverity} event strains camp cadence.`,
+  });
+
+  // 5. Relationship / ally solidarity
+  const rel = clamp(Math.round(input.allyRelationshipScore), -100, 100);
+  const relImpact = Math.round(rel * 0.16);
+  factors.push({
+    domain: 'relationship',
+    impact: relImpact,
+    explanation:
+      rel >= 30
+        ? 'Trusted ally solidarity boosts coordination and morale.'
+        : rel <= -30
+          ? 'Strained personal rivalry undermines teamwork.'
+          : 'Neutral working rapport.',
+  });
+
+  const rawTotal = baseScore + factors.reduce((s, f) => s + f.impact, 0);
+  const successScore = clamp(Math.round(rawTotal), 0, 100);
+
+  const outcomeTier: CompoundOutcomeResult['outcomeTier'] =
+    successScore >= 80
+      ? 'triumph'
+      : successScore >= 58
+        ? 'success'
+        : successScore >= 38
+          ? 'strained_success'
+          : 'setback';
+
+  const fatigueDelta =
+    outcomeTier === 'triumph'
+      ? -8
+      : outcomeTier === 'success'
+        ? -14
+        : outcomeTier === 'strained_success'
+          ? -24
+          : -34;
+
+  const moodDelta =
+    outcomeTier === 'triumph'
+      ? 10
+      : outcomeTier === 'success'
+        ? 4
+        : outcomeTier === 'strained_success'
+          ? -5
+          : -14;
+
+  const traceSummary = `${input.actionKind} => ${outcomeTier} (${successScore}/100): ${factors
+    .map((f) => `${f.domain}:${f.impact >= 0 ? '+' : ''}${f.impact}`)
+    .join(', ')}`;
+
+  const result: CompoundOutcomeResult = {
+    id: nextId(mod, 'cmp'),
+    worldDay: getWorldDay(state),
+    actionKind: input.actionKind,
+    actorPawnId: input.actorPawnId,
+    baseScore,
+    successScore,
+    outcomeTier,
+    fatigueDelta,
+    moodDelta,
+    causalFactors: factors,
+    traceSummary,
+  };
+  mod.compoundOutcomeTraces.push(result);
+  return result;
+}
+
+// ============================================================================
+// 19. RF-312: Controlled Campaign-Legacy Modifiers (Zero Free Starting Goods)
+// ============================================================================
+
+const LEGACY_MODIFIER_CATALOG: Record<
+  LegacyModifierId,
+  {
+    hazardIntensityDelta: number;
+    diplomacyStartDelta: number;
+    narrativeHook: string;
+  }
+> = {
+  winter_oath_memory: {
+    hazardIntensityDelta: 0.12,
+    diplomacyStartDelta: 8,
+    narrativeHook: 'Harsher first winter echoes the Oath of the Frost, yet neighbors remember your word.',
+  },
+  broken_truce_shadow: {
+    hazardIntensityDelta: 0.15,
+    diplomacyStartDelta: -12,
+    narrativeHook: 'Frontier factions start guarded due to a prior broken truce, creating steeper diplomacy.',
+  },
+  guild_charter_reputation: {
+    hazardIntensityDelta: 0.05,
+    diplomacyStartDelta: 10,
+    narrativeHook: 'Guild chroniclers note past craftsmanship; higher contract standards, zero free supplies.',
+  },
+  river_flood_chronicle: {
+    hazardIntensityDelta: 0.18,
+    diplomacyStartDelta: 4,
+    narrativeHook: 'Watershed markers warn of seasonal surges while upstream elders recognize old surveys.',
+  },
+};
+
+export function deriveLegacyModifiersFromArchive(
+  state: GameState,
+  archiveRecords: Array<{
+    colonyName: string;
+    memoryTag: LegacyModifierId;
+    summary: string;
+  }>
+): CampaignLegacyChoice[] {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const seen = new Set<LegacyModifierId>();
+  const choices: CampaignLegacyChoice[] = [];
+
+  for (const rec of archiveRecords) {
+    if (seen.has(rec.memoryTag)) continue;
+    const spec = LEGACY_MODIFIER_CATALOG[rec.memoryTag];
+    if (!spec) continue;
+    seen.add(rec.memoryTag);
+    choices.push({
+      modifierId: rec.memoryTag,
+      sourceColonyName: rec.colonyName.trim() || 'Prior Settlement',
+      sourceMemoryTitle: rec.summary.trim() || rec.memoryTag,
+      optInEnabled: false,
+      challengeEffects: {
+        hazardIntensityDelta: clamp(spec.hazardIntensityDelta, -0.15, 0.25),
+        diplomacyStartDelta: clamp(spec.diplomacyStartDelta, -15, 15),
+        narrativeHook: spec.narrativeHook,
+      },
+      freeStartingGoodsGranted: 0,
+      preservesInitialChoices: true,
+    });
+  }
+
+  mod.availableLegacyModifiers = choices;
+  return choices;
+}
+
+export function applySelectedLegacyModifiers(
+  state: GameState,
+  selectedModifierIds: LegacyModifierId[],
+  playerOptIn: boolean
+): {
+  ok: boolean;
+  appliedCount: number;
+  totalHazardDelta: number;
+  totalDiplomacyDelta: number;
+  freeGoodsGranted: 0;
+  initialChoicesPreserved: true;
+} {
+  const mod = ensureGeopoliticsLegacy17(state);
+
+  // Strict invariant: NEVER mutate starting goods/resources
+  if (!playerOptIn || selectedModifierIds.length === 0) {
+    mod.activeLegacyModifiers = [];
+    for (const c of mod.availableLegacyModifiers) c.optInEnabled = false;
+    return {
+      ok: true,
+      appliedCount: 0,
+      totalHazardDelta: 0,
+      totalDiplomacyDelta: 0,
+      freeGoodsGranted: 0,
+      initialChoicesPreserved: true,
+    };
+  }
+
+  const chosenSet = new Set(selectedModifierIds);
+  const applied: CampaignLegacyChoice[] = [];
+  for (const choice of mod.availableLegacyModifiers) {
+    if (chosenSet.has(choice.modifierId)) {
+      choice.optInEnabled = true;
+      applied.push({
+        ...choice,
+        freeStartingGoodsGranted: 0,
+        preservesInitialChoices: true,
+      });
+    } else {
+      choice.optInEnabled = false;
+    }
+  }
+
+  mod.activeLegacyModifiers = applied;
+  const totalHazardDelta = round2(
+    clamp(
+      applied.reduce((s, c) => s + c.challengeEffects.hazardIntensityDelta, 0),
+      -0.2,
+      0.35
+    )
+  );
+  const totalDiplomacyDelta = clamp(
+    applied.reduce((s, c) => s + c.challengeEffects.diplomacyStartDelta, 0),
+    -20,
+    20
+  );
+
+  // Apply bounded diplomacy shift to outlander/guild factions only; zero free goods!
+  if (totalDiplomacyDelta !== 0 && state.factions) {
+    for (const f of state.factions) {
+      if (f.kind === 'outlander' || f.kind === 'guild') {
+        f.goodwill = clamp(f.goodwill + totalDiplomacyDelta, -100, 100);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    appliedCount: applied.length,
+    totalHazardDelta,
+    totalDiplomacyDelta,
+    freeGoodsGranted: 0,
+    initialChoicesPreserved: true,
+  };
+}
+
+// ============================================================================
+// 20. RF-317: RimFront Original Identity Emphasis Profile
+// ============================================================================
+
+export function selectIdentityEmphasisProfile(
+  state: GameState,
+  profile: IdentityEmphasisProfileId
+): IdentityEmphasisState {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const today = getWorldDay(state);
+
+  let emphasis: IdentityEmphasisState;
+  if (profile === 'multi_gen_artisans') {
+    emphasis = {
+      activeProfile: 'multi_gen_artisans',
+      selectedWorldDay: today,
+      worldFocusWeights: {
+        craftMastery: 0.6,
+        interCityDiplomacy: 0.2,
+        householdContinuity: 0.2,
+      },
+      objectives: [
+        {
+          id: 'obj_artisan_heirlooms',
+          label: 'Forge signed masterwork heirlooms passed to next generation',
+          metricKey: 'masterworkHeirlooms',
+          targetValue: 3,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Signed heirlooms reappear in descendant caravans in future campaigns.',
+        },
+        {
+          id: 'obj_artisan_apprentices',
+          label: 'Graduate apprentice-to-master workshop lineages',
+          metricKey: 'apprenticeLineages',
+          targetValue: 2,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Guild halls remember your signature craft school.',
+        },
+      ],
+      epilogueReplayReasons: [
+        'Track signed heirlooms across generations without cloning.',
+        'Found a successor workshop specializing in a rival biome craft.',
+      ],
+    };
+  } else if (profile === 'city_network') {
+    emphasis = {
+      activeProfile: 'city_network',
+      selectedWorldDay: today,
+      worldFocusWeights: {
+        craftMastery: 0.2,
+        interCityDiplomacy: 0.6,
+        householdContinuity: 0.2,
+      },
+      objectives: [
+        {
+          id: 'obj_city_allies',
+          label: 'Establish inter-official compacts with autonomous cities',
+          metricKey: 'alliedCities',
+          targetValue: 2,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Allied autonomous cities evolve policies across subsequent runs.',
+        },
+        {
+          id: 'obj_city_corridors',
+          label: 'Stabilize regional trade corridors through policing & treaties',
+          metricKey: 'activeTradeCorridors',
+          targetValue: 2,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Echo townships anchor a living multi-city frontier network.',
+        },
+      ],
+      epilogueReplayReasons: [
+        'Re-enter the same world calendar to see allied cities shift policies.',
+        'Test federation limits against administrative overextension.',
+      ],
+    };
+  } else {
+    emphasis = {
+      activeProfile: 'frontier_family',
+      selectedWorldDay: today,
+      worldFocusWeights: {
+        craftMastery: 0.2,
+        interCityDiplomacy: 0.2,
+        householdContinuity: 0.6,
+      },
+      objectives: [
+        {
+          id: 'obj_family_generations',
+          label: 'Sustain multi-generational households through harsh winters',
+          metricKey: 'multiGenHouseholds',
+          targetValue: 2,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Named descendants carry family memories and kinship into new valleys.',
+        },
+        {
+          id: 'obj_family_reunions',
+          label: 'Achieve cross-region family reunions and lodging returns',
+          metricKey: 'familyReunions',
+          targetValue: 2,
+          currentValue: 0,
+          completed: false,
+          replayHook: 'Every settler name and fate echoes honestly in the chronicle.',
+        },
+      ],
+      epilogueReplayReasons: [
+        'Follow descendants returning years later on the shared world calendar.',
+        'Compare how weather, dependents, and bonds reshape family survival.',
+      ],
+    };
+  }
+
+  mod.identityEmphasis = emphasis;
+  return emphasis;
+}
+
+export function evaluateIdentityEmphasisProgress(
+  state: GameState,
+  metrics: Partial<
+    Record<
+      | 'masterworkHeirlooms'
+      | 'apprenticeLineages'
+      | 'alliedCities'
+      | 'activeTradeCorridors'
+      | 'multiGenHouseholds'
+      | 'familyReunions',
+      number
+    >
+  >
+): {
+  activeProfile: IdentityEmphasisProfileId;
+  completedCount: number;
+  totalObjectives: number;
+  completionRatio: number;
+  replayHooksUnlocked: string[];
+} | null {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const em = mod.identityEmphasis;
+  if (!em) return null;
+
+  let completedCount = 0;
+  const replayHooksUnlocked: string[] = [];
+
+  for (const obj of em.objectives) {
+    const val = metrics[obj.metricKey];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      obj.currentValue = Math.max(obj.currentValue, Math.floor(val));
+    }
+    obj.completed = obj.currentValue >= obj.targetValue;
+    if (obj.completed) {
+      completedCount += 1;
+      replayHooksUnlocked.push(obj.replayHook);
+    }
+  }
+
+  return {
+    activeProfile: em.activeProfile,
+    completedCount,
+    totalObjectives: em.objectives.length,
+    completionRatio: round2(em.objectives.length > 0 ? completedCount / em.objectives.length : 0),
+    replayHooksUnlocked,
+  };
+}

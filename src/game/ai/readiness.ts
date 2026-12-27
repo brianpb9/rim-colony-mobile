@@ -4,7 +4,7 @@ import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
 import { applyToolAtTile, craftFlakArmor, craftWeapon, hasLineOfSight } from '../engine';
 import { extendStorage } from './powerPlan';
-import { canColonyReach, findPath } from '../pathfinding';
+import { canWorkHere, routeToWork } from './fieldSense';
 import type { GameState, Pawn, Tile } from '../types';
 import { emitLiving, handsFreeActive } from './living';
 
@@ -142,27 +142,30 @@ function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number, p
     book.oreBlock='Mining limit reached. Trade or order mining.';
     return;
   }
-  const miner=residents.find(p=>p.roles.miner && p.priorities?.miner!==0);
-  if(!miner) {
+  const miners=residents.filter(p=>p.roles.miner && p.priorities?.miner!==0);
+  if(!miners.length) {
     book.oreBlock='Waiting for a miner. Check Mine priority.';
     return;
   }
-  // Give reachable manual orders first use of the miner. A buried, sealed
-  // order stays untouched, but must not suppress every other ore run.
-  if(getColonyIndex(s).designations.mine.some(t=>t.natural==='steel_ore'&&canColonyReach(s,miner.x,miner.y,t.x,t.y,true)))return;
+  // Give workable manual orders first use of the miner. A buried, sealed or
+  // closed-corner order stays untouched, but must not suppress other ore runs.
+  if(getColonyIndex(s).designations.mine.some(t=>t.natural==='steel_ore'&&miners.some(m=>canWorkHere(s,m,t))))return;
   const c=base(s), veins:Tile[]=[];
   const dist=(t:Tile)=>Math.hypot(c.x-t.x,c.y-t.y);
   for(let y=Math.max(0,c.y-radius);y<=Math.min(s.height-1,c.y+radius);y++)
     for(let x=Math.max(0,c.x-radius);x<=Math.min(s.width-1,c.x+radius);x++){
       const t=s.tiles[y][x];
       if(t.natural==='steel_ore'&&!t.structure&&!t.blueprint&&!t.fire&&t.designation==='none'&&
-        t.zone==='none'&&!t.zonePolicy&&dist(t)<=radius&&canColonyReach(s,miner.x,miner.y,t.x,t.y,true))veins.push(t);
+        t.zone==='none'&&!t.zonePolicy&&dist(t)<=radius&&miners.some(m=>canWorkHere(s,m,t)))veins.push(t);
     }
-  for(const t of veins.sort((a,b)=>dist(a)-dist(b)).slice(0,6)){
-    const route=findPath(s,miner.x,miner.y,t.x,t.y,{adjacentOk:true,maxIterations:420});
-    if((!route.length&&Math.hypot(t.x+.5-miner.x,t.y+.5-miner.y)>1.55) ||
-      route.some(a=>s.tiles[Math.floor(a.y)][Math.floor(a.x)].fire ||
-        Math.hypot(a.x-.5-c.x,a.y-.5-c.y)>radius))continue;
+  for(const t of veins.sort((a,b)=>dist(a)-dist(b)).slice(0,12)){
+    const miner=miners.find(m=>{
+      if(!canWorkHere(s,m,t))return false;
+      const route=routeToWork(s,m,t);
+      return !!route && !route.some(a=>s.tiles[Math.floor(a.y)][Math.floor(a.x)].fire ||
+        Math.hypot(a.x-.5-c.x,a.y-.5-c.y)>radius);
+    });
+    if(!miner)continue;
     if(!applyToolAtTile(s,t.x,t.y,{category:'orders',action:'mine'},true))continue;
     const plan='ore-'+s.living!.sessions+'-'+s.living!.serial;
     const common={actor:miner.id,plan,x:t.x,y:t.y};
@@ -188,8 +191,10 @@ export function reviewReadiness(s:GameState){
   reviewQuarry(s,book);
   if(book.mine){
     const job=book.mine,t=s.tiles[job.y]?.[job.x];
+    const miners=s.pawns.filter(p=>able(p)&&!p.drafted&&p.roles.miner&&p.priorities?.miner!==0);
     if(!t || t.designation!=='mine' || t.natural!=='steel_ore' || t.fire || t.structure ||
-      t.blueprint || t.zone!=='none' || t.zonePolicy || (job.power && !s.autonomy.projects.some(
+      t.blueprint || t.zone!=='none' || t.zonePolicy || (miners.length && !miners.some(m=>canWorkHere(s,m,t))) ||
+      (job.power && !s.autonomy.projects.some(
         p=>p.goal===job.power && !p.paid && p.status==='blocked' && !p.deferred))) {
       releaseMiningTrip(s,book);
       book.next=0;
@@ -245,23 +250,31 @@ export function reviewReadiness(s:GameState){
   const wood=Math.min(outfitLimits.wood-book.wood,s.resources.wood-Math.max(0,s.autonomy.policy.reserve));
   const armory=!!s.research.unlocked.armory;
   const injured=report && residents.find(p=>p.id===report.patient&&!p.hasArmor);
-  const standard=residents.filter(p=>!p.hasArmor).sort((a,b)=>
-    Number(b.roles.doctor)-Number(a.roles.doctor)||b.skills.medical-a.skills.medical)[0];
-  const armorTarget=injured||standard;
+  const near=(p:Pawn)=>p===builder || (Math.hypot(builder.x-p.x,builder.y-p.y)<=4 &&
+    hasLineOfSight(s,builder.x,builder.y,p.x,p.y));
+  const unarmored=residents.filter(p=>!p.hasArmor).sort((a,b)=>
+    Number(b.roles.doctor)-Number(a.roles.doctor)||b.skills.medical-a.skills.medical);
+  const standard=unarmored[0];
+  const armorTarget=injured||unarmored.find(near)||standard;
   const canVest=armory && armorTarget && steel>=15;
   const weapon=(shortage || upgrade) && armory && steel>=55?'charge_rifle':
-    shortage && (!rifles || !book.wood) && steel>=32 && wood>=12?'rifle':undefined;
+    shortage && steel>=32 && wood>=12?'rifle':undefined;
   const favorVest=!!(report && WEAPONS[report.weapon] && !WEAPONS[report.weapon].melee && injured && canVest);
   const vest=canVest && (favorVest||!weapon);
-  if(!vest&&!weapon){
+  const needOre=()=>{
     if((upgrade && budget>=55 && steel<(armory?55:96) || shortage&&wood>=12&&budget>=32&&steel<32 ||
       standard && budget>=15 && steel<15) && radius>=1)
       seekOre(s,book,residents,Math.min(outfitLimits.radius,Math.floor(radius)));
+  };
+  if(!vest&&!weapon){
+    needOre();
     book.waiting=shortage?'materials':!armory?'study':undefined;
     return;
   }
-  if(vest && armorTarget!==builder && (Math.hypot(builder.x-armorTarget.x,builder.y-armorTarget.y)>4 ||
-     !hasLineOfSight(s,builder.x,builder.y,armorTarget.x,armorTarget.y)))return;
+  if(vest && !near(armorTarget)){
+    needOre();
+    return;
+  }
   const stock=s.resources, pre={steel:stock.steel,wood:stock.wood};
   const item=vest?'Composite Vest':WEAPONS[weapon!].name;
   const target=vest?armorTarget.id:undefined;

@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, ChevronLeft, ChevronRight, Ellipsis, Layers3, Music, Orbit, Trophy, Volume2 } from 'lucide-react';
+import { BookOpen, Check, ChevronLeft, ChevronRight, Copy, Ellipsis, KeyRound, Layers3, Music, Orbit, Trophy, Volume2 } from 'lucide-react';
+import {
+  CURATED_CHALLENGE_PRESETS,
+  decodeChallengeCode,
+  describeChallenge,
+  encodeChallengeCode,
+  findChallengePreset,
+} from '../game/challengeCode';
+import {
+  buildColonyConfigFromChallenge,
+  buildShareableTitleChallengeCode,
+} from '../game/platform/uxAndContent18';
 import { generateStartingCrew } from '../game/mapGen';
 import { SaveConflict } from './SaveConflict';
 import { accessSaves, listColonyLibrary, loadSaveSlot, MAX_SAVE_SLOTS, displayedSave, sameSave, type LibrarySlot } from '../game/storage';
@@ -9,6 +20,8 @@ import { CrewPortraits, EntrySheet, useEntryBack } from './EntryUI';
 import { ColonyLibrary } from './ColonyLibrary';
 import { ColonyWizard } from './ColonyWizard';
 import './TitleDashboard.css';
+
+export { buildColonyConfigFromChallenge, buildShareableTitleChallengeCode };
 
 export type ColonyConfig = {
   colonyName: string;
@@ -30,6 +43,219 @@ interface TitleDashboardProps {
   musicMuted: boolean;
   onToggleMute: () => void;
   onToggleMusic: () => void;
+}
+
+function ChallengeCodeSheet({
+  shareCode,
+  shareLabel,
+  busy,
+  full,
+  onOpenLibrary,
+  onApply,
+  onClose,
+}: {
+  shareCode: string;
+  shareLabel: string;
+  busy: boolean;
+  full: boolean;
+  onOpenLibrary: () => void;
+  onApply: (config: ColonyConfig) => void;
+  onClose: () => void;
+}) {
+  const [inputCode, setInputCode] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [copyNotice, setCopyNotice] = useState('');
+
+  const trimmed = inputCode.trim();
+  const decoded = useMemo(() => (trimmed ? decodeChallengeCode(trimmed) : null), [trimmed]);
+  const matchedPreset = useMemo(
+    () => (decoded?.ok && decoded.code ? findChallengePreset(decoded.code) : undefined),
+    [decoded]
+  );
+
+  async function handleCopy() {
+    setCopyNotice('');
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareCode);
+        setCopied(true);
+        setCopyNotice('Challenge code copied to clipboard.');
+        return;
+      }
+      setCopyNotice('Copy unavailable here. Select the code above manually.');
+    } catch {
+      setCopyNotice('Could not access clipboard. Select the code above manually.');
+    }
+  }
+
+  function handleLaunchChallenge() {
+    if (!decoded?.ok || !decoded.config || busy || full) return;
+    onApply(buildColonyConfigFromChallenge(decoded.config, matchedPreset?.name));
+  }
+
+  return (
+    <EntrySheet title="Challenge code" onClose={onClose}>
+      <div
+        data-testid="challenge-code-sheet"
+        style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+      >
+        <section
+          className="entry-surface"
+          style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <div style={{ fontSize: '0.85rem', color: 'var(--muted)', fontWeight: 600 }}>
+            {shareLabel}
+          </div>
+          <code
+            data-testid="challenge-share-code"
+            style={{
+              display: 'block',
+              padding: '10px 12px',
+              borderRadius: 12,
+              background: '#121c22',
+              color: 'var(--tint)',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.92rem',
+              letterSpacing: '0.03em',
+              overflowWrap: 'anywhere',
+              userSelect: 'all',
+            }}
+          >
+            {shareCode}
+          </code>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--muted)' }}>
+            Shares only seed, biome, difficulty, scenario, and mode flags. Never includes colony names, settlers, or private notes.
+          </p>
+          <button
+            type="button"
+            className="entry-secondary min-h-[44px]"
+            data-testid="challenge-copy-btn"
+            style={{ minHeight: 44, marginTop: 2, background: '#2a3942' }}
+            onClick={handleCopy}
+          >
+            {copied ? <Check size={18} aria-hidden /> : <Copy size={18} aria-hidden />}
+            {copied ? 'Copied' : 'Copy shareable code'}
+          </button>
+          {copyNotice && (
+            <div role="status" style={{ fontSize: '0.82rem', color: 'var(--tint)' }}>
+              {copyNotice}
+            </div>
+          )}
+        </section>
+
+        <section
+          className="entry-surface"
+          style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
+          <label
+            htmlFor="rf-challenge-code-input"
+            style={{ fontSize: '0.9rem', fontWeight: 650, color: 'var(--ink)' }}
+          >
+            Paste or enter a challenge code
+          </label>
+          <input
+            id="rf-challenge-code-input"
+            data-testid="challenge-code-input"
+            value={inputCode}
+            onChange={(e) => setInputCode(e.target.value)}
+            placeholder={CURATED_CHALLENGE_PRESETS[0].code}
+            autoComplete="off"
+            spellCheck={false}
+            style={{
+              width: '100%',
+              minHeight: 44,
+              padding: '10px 12px',
+              borderRadius: 12,
+              border: '1px solid var(--line)',
+              background: '#121c22',
+              color: 'var(--ink)',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.9rem',
+            }}
+          />
+          {decoded && !decoded.ok && (
+            <div role="alert" data-testid="challenge-code-error" style={{ margin: 0, fontSize: '0.88rem' }}>
+              {decoded.error || 'Invalid challenge code.'}
+            </div>
+          )}
+          {decoded?.ok && decoded.config && (
+            <div
+              data-testid="challenge-code-preview"
+              style={{
+                padding: '10px 12px',
+                borderRadius: 12,
+                background: '#162922',
+                border: '1px solid #356953',
+                fontSize: '0.88rem',
+                color: '#d9f5e6',
+              }}
+            >
+              <strong>{matchedPreset ? matchedPreset.name : 'Valid challenge'}</strong>
+              <div>{describeChallenge(decoded.config)}</div>
+            </div>
+          )}
+          {full ? (
+            <>
+              <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--muted)' }}>
+                All save slots are full. Export and free a slot to launch a challenge run.
+              </p>
+              <button
+                type="button"
+                className="entry-primary min-h-[44px]"
+                style={{ minHeight: 48 }}
+                onClick={onOpenLibrary}
+              >
+                All colonies
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="entry-primary min-h-[44px]"
+              data-testid="challenge-launch-btn"
+              style={{ minHeight: 48 }}
+              disabled={busy || !decoded?.ok}
+              onClick={handleLaunchChallenge}
+            >
+              Launch challenge
+            </button>
+          )}
+        </section>
+
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ fontSize: '0.85rem', color: 'var(--muted)', fontWeight: 650 }}>
+            Curated challenge presets
+          </div>
+          <div className="entry-surface entry-menu" data-testid="challenge-presets-list">
+            {CURATED_CHALLENGE_PRESETS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="min-h-[44px]"
+                data-testid={`challenge-preset-${item.id}`}
+                style={{ minHeight: 56, alignItems: 'flex-start', flexDirection: 'column', gap: 2 }}
+                onClick={() => setInputCode(encodeChallengeCode(item.config))}
+              >
+                <span style={{ fontWeight: 700, color: 'var(--ink)' }}>{item.name}</span>
+                <span style={{ fontSize: '0.82rem', color: 'var(--muted)', fontWeight: 400 }}>
+                  {item.summary}
+                </span>
+                <span
+                  style={{
+                    fontSize: '0.76rem',
+                    color: 'var(--tint)',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  }}
+                >
+                  {item.code}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
+    </EntrySheet>
+  );
 }
 
 function Settings({onClose, onLegacy, controls}: {
@@ -89,6 +315,7 @@ export function TitleDashboard(props: TitleDashboardProps) {
   const [preset] = useState(() => generateStartingCrew('crashlanded', true));
   const [custom, setCustom] = useState(false);
   const [chooseNew, setChooseNew] = useState(false);
+  const [challengeOpen, setChallengeOpen] = useState(false);
   const [settings, setSettings] = useState(false);
   const [library, setLibrary] = useState<'colonies' | 'legacy' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -100,6 +327,7 @@ export function TitleDashboard(props: TitleDashboardProps) {
   // player explicitly refreshes the library. Another tab can reorder slots
   // between pointerdown and click, or while the user reads the objective.
   const preview = useMemo(() => returning ? displayedSave(returning) : null,[returning]);
+  const shareableCode = useMemo(() => buildShareableTitleChallengeCode(preview), [preview]);
   const crew = preview ? preview.pawns.filter(p => !p.dead && p.faction === 'colony') : preset;
   const names = preset.map(p => p.name).reduce((list, name, i) =>
     list + (i === preset.length - 1 ? ' and ' : ', ') + name);
@@ -150,7 +378,7 @@ export function TitleDashboard(props: TitleDashboardProps) {
   const retryFocus = useRef<HTMLButtonElement>(null);
   if (!ready) return <div className="rf-entry" aria-busy="true"/>;
   return <div className="rf-entry" onKeyDown={e => {
-    if (e.key === 'Escape' && chooseNew && !custom && !settings && !library) back();
+    if (e.key === 'Escape' && chooseNew && !custom && !settings && !library && !challengeOpen) back();
   }}>
     {!custom && <main className="entry-home">
       <nav aria-label="Home">
@@ -181,6 +409,18 @@ export function TitleDashboard(props: TitleDashboardProps) {
           }}>
             {returning ? 'New colony' : 'Customize colony'}<ChevronRight size={18}/>
           </button>
+          <button
+            type="button"
+            className="entry-secondary min-h-[44px]"
+            data-testid="open-challenge-code"
+            disabled={busy}
+            onClick={() => {
+              setError('');
+              setChallengeOpen(true);
+            }}
+          >
+            <KeyRound size={18} aria-hidden />Challenge code<ChevronRight size={18}/>
+          </button>
         </section>
       </div>
     </main>}
@@ -188,6 +428,23 @@ export function TitleDashboard(props: TitleDashboardProps) {
       setCustom(false); setError('');
       requestAnimationFrame(() => retryFocus.current?.focus({preventScroll:true}));
     }} onStart={start} busy={busy} error={error}/>
+    {challengeOpen && (
+      <ChallengeCodeSheet
+        shareCode={shareableCode}
+        shareLabel={returning ? 'Share active colony seed & rules' : 'Share starter challenge code'}
+        busy={busy}
+        full={full}
+        onOpenLibrary={() => {
+          setChallengeOpen(false);
+          openLibrary();
+        }}
+        onApply={(config) => {
+          setChallengeOpen(false);
+          start(config);
+        }}
+        onClose={() => setChallengeOpen(false)}
+      />
+    )}
     {settings && <Settings controls={props} onClose={() => setSettings(false)} onLegacy={() => setLibrary('legacy')}/>}
     {changed && <SaveConflict id={changed.colonyId} name={changed.colonyName}
       snapshot={displayedSave(changed)}
