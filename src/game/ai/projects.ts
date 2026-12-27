@@ -2,7 +2,7 @@
 // At most one job can reserve future timber. Once paid, the blueprint is the receipt.
 import { getColonyIndex, markGridDirty, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES, TREE_WOOD, SECONDS_PER_DAY } from '../constants';
-import { addAlert, addThought, applyToolBatch, getAmbientTemperature, prefabCost } from '../engine';
+import { addAlert, addThought, applyToolBatch, canAfford, getAmbientTemperature, prefabCost } from '../engine';
 import { addPawnMemory, setSpeechBubble } from '../social/social';
 import { isResting } from '../character/rest';
 import { isAtCamp, availableForAssignment } from '../character/journey';
@@ -55,6 +55,39 @@ function need(s: GameState, goal: Goal) {
   return true;
 }
 
+const warmth = 'Wait for warmth or light a fire.';
+
+function exposedResident(s: GameState) {
+  if (getAmbientTemperature(s) > 3) return;
+  const {heatTiles} = getColonyIndex(s);
+  return home(s).find(c => !isTileEnclosed(s, c.x, c.y) && !heatTiles.some(h => Math.hypot(h.x + .5 - c.x, h.y + .5 - c.y) <= h.radius));
+}
+
+export function recordTimber(s: GameState, tile: Point) {
+  const p = s.autonomy?.projects.find(p => p.status === 'gathering' && p.trees.some(t => same(t, tile)));
+  if (p) p.deliveredWood = (p.deliveredWood ?? 0) + TREE_WOOD;
+}
+
+// Before payment, only trees still standing count as incoming. After payment
+// the receipt stays fixed even if another job changes the stockpile.
+export function planFacts(s: GameState, p: Project) {
+  const idx = getColonyIndex(s);
+  const cost = p.cost.wood;
+  const incoming = p.paid ? p.deliveredWood ?? 0 :
+    p.trees.filter(pt => get(s, pt)?.natural === 'tree').length * TREE_WOOD;
+  const stock = p.paid ? p.woodLeft + cost - incoming : Math.floor(s.resources.wood);
+  const reserve = p.paid ? p.approvedReserve ?? Math.max(0, p.target - cost) : policyFor(s).reserve;
+  const beds = cells(p.goal).filter(c => c.structure === 'bed').length;
+  const inside = p.paid && beds ? footprint(s, p).filter(({tile,expected}) =>
+    expected === 'bed' && tile?.structure?.type === 'bed' && isTileEnclosed(s, tile.x, tile.y)).length : 0;
+  const stillNeeded = Math.max(0, s.pawns.filter(alive).length - idx.shelteredBeds - (beds - inside));
+  const coldPawn = exposedResident(s);
+  const fire = (idx.structureTiles.campfire ?? [])[0] ?? idx.blueprints.find(t => t.blueprint?.structure === 'campfire');
+  return { stock, incoming, cost, remaining: stock + incoming - cost, reserve, beds, stillNeeded, coldPawn, fire,
+    canBuildFire: !fire && canAfford(s, STRUCTURES.campfire.cost),
+    users: s.pawns.filter(c => p.usedBy.includes(c.id)) };
+}
+
 function danger(s: GameState): string | undefined {
   if (
     s.pendingRaidNegotiation ||
@@ -65,15 +98,8 @@ function danger(s: GameState): string | undefined {
   const residents = home(s);
   if (residents.some((p) => p.downed || p.hp < 35 || p.bleeding > 0.35)) return 'Someone needs urgent care.';
   if (residents.some((p) => p.food < 15)) return 'Feed the crew first.';
-  const temp = getAmbientTemperature(s);
-  if (
-    temp <= 3 &&
-    residents.some(
-      (p) => !getColonyIndex(s).heatTiles.some((h) => Math.hypot(h.x + 0.5 - p.x, h.y + 0.5 - p.y) <= h.radius)
-    )
-  )
-    return 'Wait for warmth or light a fire.';
-  if (temp >= 40) return 'Wait for the heat to ease.';
+  if (exposedResident(s)) return warmth;
+  if (getAmbientTemperature(s) >= 40) return 'Wait for the heat to ease.';
 }
 
 function candidates(s: GameState, task: 'builder' | 'grower' | 'researcher') {
@@ -121,8 +147,8 @@ function quote(s: GameState, p: Project) {
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
         : (getColonyIndex(s).totalBeds === 0
-            ? 'Boss, three of us are sleeping outside. '
-            : 'We need three more beds. ') +
+            ? 'We need somewhere to sleep. '
+            : 'We need more beds. ') +
           (count === 1 && p.trees.length && getColonyIndex(s).structureCounts.campfire
             ? 'One tree gets us a dorm by the fire.'
             : 'Can we build a dorm?');
@@ -243,6 +269,8 @@ function begin(s: GameState, p: Project, authority: 'player' | 'delegate') {
   p.permissionId = p.id + '-' + p.version;
   p.decision = authority;
   p.approvedAt = s.gameTime;
+  p.approvedReserve = policyFor(s).reserve;
+  p.deliveredWood = 0;
   p.treeLimit = p.trees.length;
   p.suspended = undefined;
   if (!p.announced && p.goal !== 'wood') {
@@ -492,7 +520,8 @@ function finish(s: GameState, p: Project) {
   }
   const outcome = lead ? `${lead.name}: “${memory}”` : `${label[p.goal]} is ready.`;
   note(s, p, outcome);
-  addAlert(s, `${label[p.goal]} ready`, outcome, 'good', p.site?.x, p.site?.y);
+  addAlert(s, `${label[p.goal]} ready`, outcome, 'good', p.site?.x, p.site?.y,
+    {projectId: p.id, actorId: p.proposerId});
 }
 
 function inspect(s: GameState, p: Project) {
@@ -550,7 +579,8 @@ function inspect(s: GameState, p: Project) {
         names.join(', ') + ' have slept in the dorm.',
         'good',
         p.site.x,
-        p.site.y
+        p.site.y,
+        {projectId: p.id, actorId: p.proposerId}
       );
     }
   }
@@ -617,12 +647,12 @@ export function stepProjects(s: GameState) {
     }
     if (p.paid) inspect(s, p);
     else if (p.status === 'gathering') advance(s, p);
-    else if (p.retryAt <= s.gameTime || p.status === 'paused') {
+    else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth) {
       p.deferred = false;
       refresh(s, p);
     }
   }
-  if (crisis || !home(s).length) return;
+  if ((crisis && crisis !== warmth) || !home(s).length) return;
   const pol = a.policy;
   const active = (goal: Goal) => a.projects.find((p) => p.goal === goal);
   const delegated = (goal: Goal) => mode(pol, goal) === 'delegate';
@@ -630,6 +660,7 @@ export function stepProjects(s: GameState) {
   // inventory after the first has converted its claim into paid blueprints.
   if (a.projects.some((p) => p.status === 'gathering')) return;
   if (!active('dorm') && mode(pol, 'dorm') !== 'manual' && need(s, 'dorm')) create(s, 'dorm');
+  if (crisis) return; // A cold crew may ask for shelter, never start a new order.
   const old = active('wood');
   if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used')) create(s, 'wood');
   const dormBuilding = active('dorm')?.status === 'building';

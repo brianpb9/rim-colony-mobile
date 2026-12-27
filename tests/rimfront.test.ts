@@ -1,3 +1,5 @@
+import { runEntryTests } from './entry.test';
+import { runLibraryTests } from './library.test';
 import { runJacketProjectTests } from './jacketProject.test';
 import { runProjectTests } from './projects.test';
 import { runProjectSiteTests } from './projectSites.test';
@@ -5311,6 +5313,16 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 40 (JacketProject)', fn: () => withSeededRandom(4000, () => {
     const r = runJacketProjectTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 41 (Colony library)', fn: () => withSeededRandom(4100, () => {
+    const r = runLibraryTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 42 (Entry and first decision)', fn: () => withSeededRandom(4200, () => {
+    const r = runEntryTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

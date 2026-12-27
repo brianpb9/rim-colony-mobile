@@ -37,7 +37,7 @@ async function main() {
     };
     await page.goto(process.argv[3] || 'http://127.0.0.1:8080/', { waitUntil: 'domcontentloaded' });
     await page.addStyleTag({ content: ':root {--sat:59px;--sab:34px;--sal:0px;--sar:0px}' });
-    await tap('Play The First Roof');
+    await tap('Play now');
     await openMap();
     await checkExits();
     await tap(/Lina.*Bolt Rifle/i);

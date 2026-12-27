@@ -1,5 +1,14 @@
 # RimFront Mobile — Engineering Handoff for Codex
 
+## 2026-12-27 · Welcome and first decisions (Preview)
+
+Branch `codex/rimfront-welcome` starts at `1b5af27`, the source verified against the live mobile navigation build. This iteration is preview only. Production stays at the original Vercel address below. Each preview origin has its own local storage. Move saves with All colonies → Import save and choose Import as copy when needed.
+
+- `TitleDashboard` keeps the quick-start cast separate from the session draft in `ColonyWizard`. `EntryUI` provides modal focus, viewport fitting and browser Back. `ColonyLibrary` holds save actions and Legacy. Use `listColonyLibrary` and `peekSaveSlot` for reads, `saveNewColony` for new starts and `importColonyFile` for the player-facing import flow. Preserve storage format v3, including backups, pinned saves and the original slot when importing a duplicate.
+- The preview and map share `getStartingResources`. Ground pickups and random events remain distinct. An escape pod can add a sixth injured survivor to a five-person landing. The HUD, guide and save cards use `activeMilestone` and `getActiveObjective`. Temporary menu pauses do not replace a running speed in a new save. Manual, background and event pauses are preserved.
+- `planFacts` separates current residents, beds and actual users and reconciles timber deliveries with paid blueprints. A blocked proposal is unsigned. An existing valid order can resume without a new payment. Result links use project and actor IDs, with a read-only fallback for archived projects. New project fields are optional on older saves.
+- Run `npx tsc --noEmit`, `npm test`, `npm run build`, then `npm start`. Run `node scripts/test-mobile-entry.cjs chrome http://127.0.0.1:8080/` and the navigation script below against a local build. Use `webkit` instead of `chrome` for Playwright WebKit. The scripts resolve playwright-core from the QA environment. Optional `SHOTS` names a directory for entry screenshots. The browser tests use isolated contexts. Assembly checks covered both engines, four journeys and both Sector Map exits. Physical iOS app switching remains unverified.
+
 ## 2026-12-27 · Mobile navigation fix
 
 The current game is served at https://rimfront-playtest.vercel.app/ on Vercel. Keep this origin stable because saves are local. The preview and previous Cloud Run origins have separate storage. No Cloud Run, domain, IAM or main changes were made. The earlier preview notes below describe the pre-release deployment.

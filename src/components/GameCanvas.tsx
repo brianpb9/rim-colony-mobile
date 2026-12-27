@@ -336,8 +336,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       lastFrameTime = now;
       const view = viewRef.current;
       const preview = view.previewPlan || !!view.previewId;
-      const selectedPlan = view.previewId && state.autonomy?.projects.find(p => p.id === view.previewId);
-      const plan = selectedPlan || (view.watching ? watchProject(state) : preview ? focusProject(state) : undefined);
+      // An archived receipt has no live site. Never draw a newer proposal behind it.
+      const plan = view.previewId
+        ? state.autonomy?.projects.find(p => p.id === view.previewId)
+        : view.watching ? watchProject(state) : preview ? focusProject(state) : undefined;
       const ghost = (preview || (view.watching && view.follow === 'project')) && plan &&
         ['proposed', 'blocked', 'gathering'].includes(plan.status);
       const subject = view.watching ? watchSubject(state, view.follow, plan) : undefined;

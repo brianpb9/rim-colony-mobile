@@ -624,6 +624,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   onMutate,
 }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab ?? 'overview');
+  const selectedTab = React.useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    selectedTab.current?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  }, [activeTab]);
   const [socialView, setSocialView] = useState<'list' | 'graph'>('list');
   const [showScoreBreakdown, setShowScoreBreakdown] = useState(false);
 
@@ -1094,7 +1098,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
         {/* Adaptive Horizontal Scrollable 7-Tab Bar */}
         <nav
-          className="flex items-center gap-1.5 px-3 py-2 bg-[#141E22] border-y border-white/10 overflow-x-auto no-scrollbar shrink-0"
+          className="flex items-center gap-1.5 px-3 py-2 bg-[#141E22] border-y border-white/10 overflow-x-auto touch-pan-x no-scrollbar shrink-0"
           role="tablist"
           aria-label="Character profile sections"
         >
@@ -1105,6 +1109,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 key={tab.id}
                 type="button"
                 role="tab"
+                ref={active ? selectedTab : undefined}
                 aria-selected={active}
                 onClick={() => setActiveTab(tab.id)}
                 className={`relative min-h-[44px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition ${
@@ -2849,10 +2854,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
                     Personal Timeline
                   </h3>
-                  <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                  {timelineMemories.length > 0 && <span className="text-[11px] text-[#AEC0C1] rf-nums">
                     {timelineMemories.length} recorded{' '}
                     {timelineMemories.length === 1 ? 'entry' : 'entries'}
-                  </span>
+                  </span>}
                 </div>
 
                 <div className="relative pl-5 space-y-3 before:content-[''] before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-0.5 before:bg-[#26363B]">
@@ -2890,11 +2895,6 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                               {isDefining && (
                                 <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/45 text-[#E8AD55] text-[10px] font-bold uppercase tracking-wide">
                                   Defining
-                                </span>
-                              )}
-                              {item.coalescedCount > 1 && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/15 border border-[#65B5CE]/35 text-[#65B5CE] text-[10px] font-bold rf-nums">
-                                  {item.coalescedCount}x Coalesced
                                 </span>
                               )}
                             </div>

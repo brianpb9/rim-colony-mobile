@@ -1,4 +1,4 @@
-import { stepProjects, approveDeskSuggestion, recordDeskUse } from './ai/projects';
+import { stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
 import { projectOnHold } from './ai/projectWork';
 import { readyToHarvest } from './harvest';
 import { stepDeerShelter } from './story/deerShelter';
@@ -144,7 +144,8 @@ export function addAlert(
   detail: string,
   severity: GameAlert['severity'],
   focusX?: number,
-  focusY?: number
+  focusY?: number,
+  project?: { projectId: string; actorId: string }
 ) {
   const id = uid('alert');
   state.alerts.unshift({
@@ -155,6 +156,7 @@ export function addAlert(
     createdAt: state.gameTime,
     focusX,
     focusY,
+    ...project,
   });
   if (state.alerts.length > 10) {
     state.alerts.length = 10;
@@ -175,6 +177,7 @@ export function addAlert(
     detail,
     focusX,
     focusY,
+    ...project,
   });
   if (state.eventHistory.length > 60) state.eventHistory.length = 60;
 
@@ -872,7 +875,7 @@ export function getColonyPower(state: GameState): {
   };
 }
 
-export function getAmbientTemperature(state: GameState): number {
+export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' | 'hour' | 'weather'>): number {
   const base = state.biome === 'desert' ? 31 : state.biome === 'tundra' ? -5 : 19;
   const seasonDelta =
     state.season === 'summer'
@@ -4189,6 +4192,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       tile.designation = 'none';
       markGridDirty(state);
       state.resources.wood += TREE_WOOD;
+      recordTimber(state, tile);
       maybeLevelSkill(state, pawn, 'growing', 0.14);
       addFloatingText(state, tx + 0.5, ty + 0.4, `+${TREE_WOOD} Wood`, '#d97706');
       pawn.job = { type: 'idle', label: 'Idle' };

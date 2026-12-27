@@ -459,6 +459,8 @@ export interface FloatingText {
 }
 
 export interface GameAlert {
+  projectId?: string;
+  actorId?: string;
   id: string;
   title: string;
   detail: string;
@@ -655,6 +657,8 @@ export interface TimelapseFrame {
 }
 
 export interface EventHistoryEntry {
+  projectId?: string;
+  actorId?: string;
   id: string;
   day: number;
   hour: number;

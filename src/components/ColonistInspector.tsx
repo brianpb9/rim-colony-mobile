@@ -1,6 +1,8 @@
 import { explainWhyNotWorking } from '../game/ai/utility';
 import { focusProject } from '../game/ai/projects';
-import { isProjectJob, projectNames, watchActivity } from './WatchBar';
+import { isProjectJob, watchActivity } from './WatchBar';
+import { projectNames } from './planTarget';
+import { buildCoalescedTimelineMemories } from '../game/story/profileTimeline';
 import { readyToHarvest } from '../game/harvest';
 import React, { useMemo } from 'react';
 import { wildlifeIdentity } from '../game/character/wildlife';
@@ -151,15 +153,13 @@ function workContext(state: GameState, pawn: Pawn) {
   const interrupted = pawn.downed || pawn.drafted || pawn.mentalBreakUntil > state.gameTime;
   const why = (!interrupted && choice?.reason) ||
     (interrupted || pawn.job.type === 'idle' ? explainWhyNotWorking(state, pawn)[0] : 'Following current orders');
-  const beneficiary = assigned?.beneficiaryIds.find(id => id !== pawn.id);
-  const person = beneficiary && state.pawns.find(p => p.id === beneficiary && !p.dead);
   const title = assigned && projectNames[assigned.goal];
   let next = 'Recheck needs and priorities';
   if (interrupted) next = pawn.drafted ? 'Await orders' : 'Recover';
   else if (pawn.path.length && pawn.job.type === 'sleep') next = 'Rest on arrival';
   else if (assigned?.status === 'gathering') next = assigned.goal === 'wood' ?
     'Restock the wood supply' : `Plan the ${title?.toLowerCase()} when timber arrives`;
-  else if (assigned?.status === 'building') next = `${title} · ${assigned.completed}/${assigned.total} built${person ? ' for ' + person.name : ''}`;
+  else if (assigned?.status === 'building') next = `${title} · ${assigned.completed}/${assigned.total} built`;
   else if (assigned?.status === 'proposed') next = `${title} · Awaiting approval`;
   else if (assigned?.status === 'operational') next = assigned.goal === 'dorm' ? 'Rest when tired' : 'Research when scheduled';
   else if (pawn.path.length) next = 'Reach the destination';
@@ -206,6 +206,10 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const isAway = !isAtCamp(pawn) || Boolean(journey);
   const concern = getMostUrgentConcern(state, pawn);
   const work = isColony && !pawn.dead && !isAway ? workContext(state, pawn) : null;
+  const memories = isColony ? buildCoalescedTimelineMemories(pawn.memories ?? []) : [];
+  const moment = memories.find(item => item.summary && item.memory.kind !== 'chat') ??
+    memories.find(item => item.summary);
+  const day = moment?.memory.day ?? pawn.lifeStats?.joinedDay;
 
   const isCriticalDanger =
     isColony &&
@@ -362,7 +366,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const portrait = (
     <CharacterPortraitSVG
       pawn={pawn}
-      size={isLandscape ? 40 : 56}
+      size={isLandscape ? 44 : 56}
       hasHostiles={hasHostiles}
       isRally={isRally}
       memorial={pawn.dead}
@@ -371,7 +375,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
   return (
     <div
-      className={`${
+      className={`rp-inspector ${
         isLandscape
           ? 'w-[272px] p-2 max-h-[calc(100dvh-118px)]'
           : 'w-full max-w-[420px] p-3 max-h-[calc(100dvh-140px)]'
@@ -386,7 +390,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             type="button"
             onClick={() => onOpenFullProfile(pawn.id)}
             className="shrink-0 rounded-xl overflow-hidden cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#E8AD55]"
-            title="Open Full Profile"
+            aria-label={`Open ${pawn.name}’s full profile`}
           >
             {portrait}
           </button>
@@ -415,8 +419,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-            <span className="text-[11px] text-[#AEC0C1] truncate">
+          <div className="flex items-center gap-1.5 mt-0.5 min-w-0 flex-wrap">
+            <span className="text-[13px] text-[#BEC9CD]">
               {wildlifeIdentity(pawn) || pawn.backstory ||
                 (pawn.faction === 'raider'
                   ? 'Hostile Raider'
@@ -506,7 +510,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         <span className="text-[11px] font-semibold text-[#65B5CE] shrink-0">
           {expressionLabel}
         </span>
-        <span className="text-[11px] text-[#F1EDE2] font-medium truncate">
+        <span className="text-sm text-[#FFF9F0] font-semibold text-right">
           {work && <span className="text-[#AEC0C1]">Now · </span>}
           {isAway
             ? journey?.isScout
@@ -591,27 +595,33 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       )}
 
       {work && (
-        <section className="mt-1.5 text-[11px] leading-snug">
+        <section className="mt-2 text-sm leading-snug">
           <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 px-1">
-            <dt className="text-[#AEC0C1]">Why?</dt><dd>{work.why}</dd>
+            <dt className="text-[#AEC0C1]">Why?</dt><dd className="first-letter:uppercase">{work.why}</dd>
             <dt className="text-[#AEC0C1]">Next</dt><dd>{work.next}</dd>
-            <dt className="text-[#AEC0C1]">Blocked by</dt>
-            <dd className={work.blocked ? 'text-[#F1A543]' : ''}>{work.blocked ?? 'Nothing'}</dd>
+            {work.blocked && <>
+              <dt className="text-[#BEC9CD]">Blocked by</dt>
+              <dd className="text-[#FFCB75]">{work.blocked}</dd>
+            </>}
             {!!work.trust && <>
               <dt className="text-[#AEC0C1]">Trust</dt>
               <dd className="text-[#71BD88]">+{work.trust} from colony plans</dd>
             </>}
           </dl>
-          <div className="flex gap-1 mt-1.5 font-bold">
+          {day != null && <button type="button" className="rp-moment" onClick={() => onOpenFullProfile(pawn.id, 'story')}>
+            <span>Life Story · {moment?.daySpan ?? `Day ${day}`}</span>
+            {moment?.summary ?? `Arrived at ${state.colonyName}.`}
+          </button>}
+          <div className="rp-quick-actions flex flex-wrap gap-1 mt-2 font-bold">
             {onFollow && <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
               onClick={() => onFollow(pawn.id)}>Follow</button>}
             <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
               onClick={() => onOpenFullProfile(pawn.id, 'skills')}>Prioritize</button>
             {onTakeOver && work.assigned && ['building', 'gathering', 'proposed', 'blocked'].includes(work.assigned.status)
-              ? <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-brass"
+              ? <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
                 onClick={onTakeOver}>Take Over</button>
               : onPlans && <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
-                onClick={onPlans}>Plans</button>}
+                onClick={() => onPlans()}>Plans</button>}
           </div>
         </section>
       )}
@@ -742,11 +752,11 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-4 gap-1.5">
+            <div className="rp-profile-actions flex flex-wrap gap-1.5">
               <button
                 type="button"
                 onClick={() => onOpenFullProfile(pawn.id)}
-                className="col-span-2 min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
+                className="flex-1 min-h-[52px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
               >
                 Full Profile
               </button>
@@ -754,7 +764,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 type="button"
                 onClick={handleToggleDraft}
                 disabled={pawn.downed}
-                className={`col-span-1 min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                className={`min-w-[44px] min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
                   pawn.drafted
                     ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
                     : 'rim-btn-steel'
@@ -767,7 +777,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 type="button"
                 onClick={() => onLocate(pawn.x, pawn.y)}
                 aria-label={`Locate ${pawn.name}`}
-                className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+                className="min-w-[44px] min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
               >
                 <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
                 <span>Locate</span>

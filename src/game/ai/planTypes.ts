@@ -24,6 +24,8 @@ export type Project = {
   marked: Point[];
   cost: { wood: number; steel: number };
   woodLeft: number;
+  deliveredWood?: number;
+  approvedReserve?: number;
   target: number;
   paid: boolean;
   approvedAt?: number;

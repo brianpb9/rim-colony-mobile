@@ -1,3 +1,5 @@
+import { activeMilestone, getActiveObjective } from './game/activeObjective';
+import type { PlanTarget } from './components/planTarget';
 import { availableForAssignment } from './game/character/journey';
 import { PlanCard, PlanSheet, shouldShowPlanCard } from './components/ColonyPlans';
 import { WatchBar } from './components/WatchBar';
@@ -77,7 +79,6 @@ import {
   getColonyFoodAnalytics,
   getColonyPower,
   getCriticalTriageStatus,
-  getCurrentMilestone,
   getShelterStatus,
   hasBuiltStructure,
   openVisitorProfile,
@@ -120,6 +121,7 @@ import {
   archiveColonyLegacy,
   loadEchoColonies,
   loadSaveSlot,
+  saveNewColony,
   saveEchoColony,
   saveGame,
 } from './game/storage';
@@ -138,7 +140,7 @@ import { GameCanvas, MissingResourceInfo } from './components/GameCanvas';
 import { ColonistInspector } from './components/ColonistInspector';
 import { CharacterProfileModal, ProfileTab } from './components/CharacterProfileModal';
 import { ResearchTradeModal } from './components/ResearchTradeModal';
-import { TitleDashboard } from './components/TitleDashboard';
+import { TitleDashboard, type ColonyConfig } from './components/TitleDashboard';
 import { WorldModal } from './components/WorldModal';
 import { BuildIcon } from './components/BuildIcon';
 import { EventDecisionModal } from './components/EventDecisionModal';
@@ -237,10 +239,10 @@ function buildWelcomeBackDelta(st: GameState): string {
     } else if (fl.stage === 'lamp_setup' && !fl.lampPlaced) {
       leadPart = ' Open lead: Place the portable emergency lamp.';
     } else {
-      leadPart = ` Next goal: ${getCurrentMilestone(st).label}.`;
+      leadPart = ` Next goal: ${getActiveObjective(st)}.`;
     }
   } else {
-    leadPart = ` Next goal: ${getCurrentMilestone(st).label}.`;
+    leadPart = ` Next goal: ${getActiveObjective(st)}.`;
   }
 
   return `${header}${eventPart}${leadPart}`;
@@ -272,6 +274,7 @@ export function App() {
   const [researchTradeTab, setResearchTradeTab] = useState<'research' | 'trade' | 'overview' | null>(null);
   const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | null>(null);
   const prePlanCamera = useRef<Camera|null>(null);
+  const [planTarget, setPlanTarget] = useState<PlanTarget>();
   const [plansOpen, setPlansOpen] = useState(false);
   const [previewId, setPreviewId] = useState<string>();
   const [watch, setWatch] = useState(false);
@@ -392,6 +395,7 @@ export function App() {
       cameraRef.current.targetY = previous.targetY ?? previous.y;
     }
     setPlansOpen(false);
+    setPlanTarget(undefined);
   }, []);
 
   const menuOpen = Boolean(plansOpen || profileModal || researchTradeTab || worldTab ||
@@ -606,7 +610,8 @@ export function App() {
   useEffect(() => {
     if (!started) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
+          e.target instanceof HTMLSelectElement || (e.code === 'Space' && e.target instanceof HTMLButtonElement)) return;
       const st = stateRef.current;
       if (anyFullModalOpen && e.key !== 'Escape') return;
       if (e.code === 'Space') {
@@ -677,8 +682,7 @@ export function App() {
     sound.unlock();
     const loaded = loadSaveSlot(colonyId);
     if (!loaded) {
-      showToast('Could not load colony slot.', false);
-      return;
+      return 'Could not read this save. Open All colonies to check the slot or import a backup.';
     }
     loaded.hudPrefs = {
       reducedMotion: settings.reducedMotion,
@@ -694,7 +698,8 @@ export function App() {
     };
     archivedEndRef.current = null;
     modalPausedSpeedRef.current = null;
-    setWelcomeBackMsg(buildWelcomeBackDelta(loaded));
+    setWelcomeBackMsg(loaded.autonomy?.projects.some(p => p.status === 'building' || p.status === 'gathering')
+      ? null : buildWelcomeBackDelta(loaded));
     setSelectedPawnIds([]);
     setInspectedStructureTile(null);
     setMovingStructureFrom(null);
@@ -712,16 +717,7 @@ export function App() {
   }, [settings, showToast, forceUiSync]);
 
   const handleStartNewColony = useCallback(
-    (config: {
-      colonyName: string;
-      biome: BiomeType;
-      difficulty: DifficultyType;
-      scenario: ScenarioType;
-      crew: Pawn[];
-      firstRoof?: boolean;
-      firstLightPrototype?: boolean;
-      earlyStoryPrototypes?: boolean;
-    }) => {
+    (config: ColonyConfig) => {
       sound.unlock();
       // NEVER call clearSaveGame() here — Colony A stays preserved in its own slot (P0-01)!
       const echos = loadEchoColonies();
@@ -742,6 +738,8 @@ export function App() {
         noHaptics: settings.noHaptics,
         lowPerf: settings.lowPerf,
       };
+      const saved = saveNewColony(fresh);
+      if (!saved.ok) return saved.error ?? 'Could not save. Check All colonies or free up browser storage.';
       stateRef.current = fresh;
       cameraRef.current = {
         x: (fresh.width * TILE_SIZE) / 2,
@@ -929,7 +927,7 @@ export function App() {
 
   const power = getColonyPower(state);
   const ambientTemp = getAmbientTemperature(state);
-  const milestone = getCurrentMilestone(state);
+  const milestone = activeMilestone(state);
   const shelter = getShelterStatus(state);
   const { exposedBeds, blueprintBeds, exposedBedCoords } = shelter;
   const foodStats = getColonyFoodAnalytics(state);
@@ -1066,8 +1064,9 @@ export function App() {
             : Moon;
 
   const project = focusProject(state);
-  const openPlans = () => {
-    prePlanCamera.current = { ...cameraRef.current };
+  const openPlans = (target?: PlanTarget) => {
+    setPlanTarget(target);
+    prePlanCamera.current ??= { ...cameraRef.current };
     setResourcePopover(null);
     setPlansOpen(true);
   };
@@ -1090,12 +1089,19 @@ export function App() {
   };
   const planProps = {
     state, onOpen:openPlans, onClose:closePlans, onChange:persistPlan,
-    onPreview:setPreviewId,
+    target:planTarget, onPreview:setPreviewId,
+    onFollow:(id:string) => { closePlans(); enterWatch(id); },
+    onLocate:(x:number,y:number) => { closePlans(); setWatch(false); jumpToTile(x,y); },
+    onBuildFire:() => {
+      closePlans();
+      setWatch(false);
+      handleSelectTool({category:'build', structure:'campfire'}, 'build');
+    },
     onFocus:(x:number,y:number) => {
-      const side = window.innerWidth >= 720;
+      const side = window.innerWidth >= 720 || (window.innerWidth > window.innerHeight && window.innerHeight < 465);
       const scale = TILE_SIZE * cameraRef.current.zoom;
       jumpToTile(x + (side ? Math.min(380,window.innerWidth*.42)/(2*scale) : 0),
-        y + (side ? 0 : window.innerHeight*.225/scale));
+        y + (side ? 0 : window.innerHeight*.275/scale));
     },
   };
   const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !resourcePopover &&
@@ -1114,6 +1120,51 @@ export function App() {
           : state.pauseReason === 'background'
             ? 'PAUSED · Returned from Background'
             : 'PAUSED';
+
+  const inlineTools = !isLandscape && viewport.h < 755 && freeHUD;
+  const compactMap = (showPlan && isLandscape) || inlineTools;
+  const planTools = freeHUD && (
+    <div className="pointer-events-auto flex gap-1.5 text-[12px] font-bold">
+          <button type="button" data-plan-source="plans" onClick={() => openPlans()}
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            <ClipboardList size={17} className="text-[#E8AD55]" />Plans
+          </button>
+          <button type="button" onClick={() => enterWatch('project')}
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            <Eye size={17} className="text-[#E8AD55]" />Watch
+          </button>
+    </div>
+  );
+  const mapTools = <>
+        <button
+          type="button"
+          onClick={() => handleZoom(1.22)}
+          aria-label="Zoom in"
+          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#F1EDE2] hover:border-[#E8AD55] shadow-lg"
+        >
+          <ZoomIn className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => handleZoom(0.82)}
+          aria-label="Zoom out"
+          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#F1EDE2] hover:border-[#E8AD55] shadow-lg"
+        >
+          <ZoomOut className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const c = colonists.find(p => !p.awayOnExpeditionId);
+            if (c) jumpToTile(c.x, c.y);
+          }}
+          aria-label="Center on colony"
+          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#E8AD55] hover:border-[#E8AD55] shadow-lg"
+          title="Center on Colony"
+        >
+          <MapPin className="w-5 h-5" />
+        </button>
+  </>;
 
   return (
     <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#11191C] text-[#F1EDE2] select-none">
@@ -1205,22 +1256,15 @@ export function App() {
       {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
         onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans} />}
       {!watch && !plansOpen && <>
-      {freeHUD && (
-        <div className={`absolute flex gap-1.5 z-[26] text-xs font-bold ${isLandscape
-          ? 'bottom-[76px] left-2' : 'left-2 top-[38%] flex-col'}`}>
-          <button type="button" onClick={openPlans}
-            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
-            <ClipboardList size={17} className="text-[#E8AD55]" />Plans
-          </button>
-          <button type="button" onClick={() => enterWatch('project')}
-            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
-            <Eye size={17} className="text-[#E8AD55]" />Watch
-          </button>
+      {!inlineTools && (
+        <div className={`absolute z-[26] ${isLandscape
+          ? 'bottom-[calc(72px+var(--sab))]' : 'top-[40%] [&>div]:flex-col'}`} style={{left:'max(8px,var(--sal))'}}>
+          {planTools}
         </div>
       )}
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div
-        className={`pointer-events-none absolute top-0 inset-x-0 ${
+        className={`rf-play-hud pointer-events-none absolute top-0 inset-x-0 ${compactMap ? "rf-compact-map" : ""} ${
           resourcePopover ? 'z-30' : 'z-20'
         } flex flex-col px-2 safe-top safe-x ${
           shortLandscape ? 'gap-1 pt-1' : 'gap-1.5 pt-2'
@@ -1238,11 +1282,11 @@ export function App() {
               type="button"
               onClick={() => setResearchTradeTab('overview')}
               className={`flex items-center min-h-[44px] rounded-lg hover:bg-[#26363B] active:scale-[0.98] transition text-left min-w-0 ${
-                isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
+                viewport.w < 360 ? 'gap-0 px-0' : isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
               }`}
               title="Open Colony Overview"
             >
-              <Home className={`${isNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[#E8AD55] shrink-0`} />
+              <Home className={`${viewport.w < 360 ? "hidden" : isNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[#E8AD55] shrink-0`} />
               <div className="min-w-0 leading-tight">
                 <div
                   className={`rim-display font-bold tracking-wide truncate whitespace-nowrap text-[#F1EDE2] ${
@@ -1253,10 +1297,10 @@ export function App() {
                 </div>
                 <div
                   className={`rf-nums text-[#AEC0C1] flex items-center whitespace-nowrap ${
-                    isNarrow ? 'text-[10px] gap-1' : 'text-[11px] gap-1.5'
+                    viewport.w < 360 ? 'text-[10px] gap-0.5' : isNarrow ? 'text-[10px] gap-1' : 'text-[11px] gap-1.5'
                   }`}
                 >
-                  <span>Day {state.day}</span>
+                  <span>{viewport.w < 360 ? 'D' : 'Day '}{state.day}</span>
                   <span>·</span>
                   <span>{formatClock(state.hour)}</span>
                   <span className="capitalize hidden sm:inline">· {state.season ?? 'spring'}</span>
@@ -1381,6 +1425,7 @@ export function App() {
 
         {/* ROW 2: PRIORITY-5 RESOURCE STRIP + NON-DARKENING PAUSE PILL */}
         <div
+          style={showPlan && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
           className={`flex flex-wrap items-center gap-1.5 ${
             isInspectorOpenInLandscape ? 'justify-start pr-[344px]' : 'justify-between'
           }`}
@@ -1448,7 +1493,7 @@ export function App() {
           </div>
 
           {/* Explicit Non-Darkening PAUSED Banner */}
-          {state.speed === 0 && (
+          {state.speed === 0 && !(compactMap && state.pauseReason === 'manual') && (
             <div
               data-testid="paused-banner"
               className={`pointer-events-auto flex items-center rounded-xl bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg max-w-full ${
@@ -1682,6 +1727,7 @@ export function App() {
 
         {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges) */}
         <div
+          style={showPlan && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
           className={`pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
             isInspectorOpenInLandscape ? 'pr-[344px]' : ''
           }`}
@@ -1783,7 +1829,7 @@ export function App() {
                 <div className="relative">
                   <CharacterPortraitSVG
                     pawn={p}
-                    size={36}
+                    size={compactMap ? 28 : 36}
                     hasHostiles={hostiles.length > 0}
                     isRally={Boolean(state.rallyUntil && state.rallyUntil > state.gameTime)}
                   />
@@ -1834,6 +1880,11 @@ export function App() {
             );
           })}
         </div>
+
+        {inlineTools && <div className="flex items-center justify-between gap-1">
+          {planTools}
+          <div className="pointer-events-auto flex gap-1">{mapTools}</div>
+        </div>}
 
         {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets; routine alerts suppressed during critical triage) */}
         {(() => {
@@ -1979,41 +2030,8 @@ export function App() {
         )}
       </div>
 
-      {/* CLEAN RIGHT-EDGE ZOOM CONTROLS (Zero dangerous buttons nearby! P1-05 fixed) */}
-      <div
-        className={`pointer-events-auto absolute right-2.5 z-20 flex flex-col gap-1.5 safe-x transition-all ${
-          !isWide && selectedPawn ? 'top-[32%]' : 'top-1/2 -translate-y-1/2'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => handleZoom(1.22)}
-          aria-label="Zoom in"
-          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#F1EDE2] hover:border-[#E8AD55] shadow-lg"
-        >
-          <ZoomIn className="w-5 h-5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => handleZoom(0.82)}
-          aria-label="Zoom out"
-          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#F1EDE2] hover:border-[#E8AD55] shadow-lg"
-        >
-          <ZoomOut className="w-5 h-5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            const c = colonists.find(p => !p.awayOnExpeditionId);
-            if (c) jumpToTile(c.x, c.y);
-          }}
-          aria-label="Center on colony"
-          className="min-h-[44px] min-w-[44px] rim-panel rounded-xl flex items-center justify-center text-[#E8AD55] hover:border-[#E8AD55] shadow-lg"
-          title="Center on Colony"
-        >
-          <MapPin className="w-5 h-5" />
-        </button>
-      </div>
+      {!inlineTools && <div className={`absolute z-20 flex flex-col gap-1.5 ${!isWide && selectedPawn
+        ? 'top-[32%]' : 'top-1/2 -translate-y-1/2'}`} style={{right:'max(10px,var(--sar))'}}>{mapTools}</div>}
 
       {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape — clean z-40 drawer in mobile landscape) */}
       {isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
@@ -2044,7 +2062,7 @@ export function App() {
         }`}
       >
         {showPlan && (
-          <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : 'w-full max-w-[390px]'}>
+          <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
             <PlanCard {...planProps} />
           </div>
         )}
@@ -4079,7 +4097,7 @@ export function App() {
               )}
             </div>
 
-            {/* Challenge / Debug Raid with explicit 2-step confirmation (P1-05 fixed!) */}
+            {import.meta.env.DEV && (
             <div className="rounded-xl bg-[#11191C]/70 border border-[#E56358]/40 p-2.5 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-[#F08076] flex items-center gap-1.5">
@@ -4119,6 +4137,7 @@ export function App() {
                 )}
               </div>
             </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
@@ -4135,7 +4154,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
-                  performSave(true);
+                  if (!performSave(true).ok) return;
                   setMoreOpen(false);
                   setStarted(false);
                 }}

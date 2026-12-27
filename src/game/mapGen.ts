@@ -344,6 +344,21 @@ export function generateStartingCrew(
   return crew;
 }
 
+export function getStartingResources(scenario: ScenarioType, biome: GameState['biome'], difficulty: GameState['difficulty']) {
+  const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
+  // Scenario-based starting resources + biome/difficulty balance
+  const res = { ...scenDef.startResources };
+  if (scenario !== 'naked_brutality') {
+    if (biome === 'tundra') res.wood += 20;
+    if (biome === 'desert') res.silver += 50;
+    if (difficulty === 'chill') {
+      res.meal += 4;
+      res.medicine += 2;
+    }
+  }
+  return res;
+}
+
 export function createInitialGameState(
   colonyName = 'New Horizon',
   biome: GameState['biome'] = 'temperate',
@@ -627,16 +642,7 @@ export function createInitialGameState(
     }
   }
 
-  // Scenario-based starting resources + biome/difficulty balance
-  const res = { ...scenDef.startResources };
-  if (scenario !== 'naked_brutality') {
-    if (biome === 'tundra') res.wood += 20;
-    if (biome === 'desert') res.silver += 50;
-    if (difficulty === 'chill') {
-      res.meal += 4;
-      res.medicine += 2;
-    }
-  }
+  const res = getStartingResources(scenario, biome, difficulty);
 
   // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Zero-Manifest gets pure survival weather/briefing;
   // First Light opt-in prototype opens calmly with Rex & the swiped wrench)

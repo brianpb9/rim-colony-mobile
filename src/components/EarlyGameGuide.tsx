@@ -1,3 +1,4 @@
+import { activeMilestone } from '../game/activeObjective';
 import React from 'react';
 import {
   BookOpen,
@@ -19,7 +20,6 @@ import { SCENARIOS, TECH_TREE } from '../game/constants';
 import {
   countBuiltStructure,
   getAmbientTemperature,
-  getCurrentMilestone,
   getShelterStatus,
   hasBuiltStructure,
 } from '../game/engine';
@@ -44,7 +44,7 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
   onTriggerSampleEvent,
   onClose,
 }) => {
-  const milestone = getCurrentMilestone(state);
+  const milestone = activeMilestone(state);
   const shelter = getShelterStatus(state);
   const { exposedBeds, blueprintBeds, exposedBedCoords } = shelter;
   const ambientTemp = getAmbientTemperature(state);
@@ -67,7 +67,7 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
         ? 'Wayfarer Clan start: you begin with 5 settlers and 0 Steel — build a 5-bed dorm and mine Steel Ore early for your Research Desk.'
         : state.scenario === 'rich_explorer'
           ? 'Charter Envoy start: your elite pioneer has an Arc-Rail Carbine & Armor — rush a small enclosed cabin, Campfire, and Research Desk.'
-          : `Drop-Pod Survivors start: enclose ${state.firstLight?.enabled && state.firstLight.stage !== 'skipped' ? 2 : 3} Sheltered Beds first, pair a Campfire with a Dining Table, then build a Research Desk to unlock Solar Grids.`;
+          : `Drop-Pod Survivors start: enclose ${shelter.neededBeds} Sheltered Beds first, pair a Campfire with a Dining Table, then build a Research Desk to unlock Solar Grids.`;
 
   const step1Progress = [
     `Beds Built ${shelter.beds}/${shelter.neededBeds}`,
@@ -229,7 +229,7 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
               <div className="flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4 text-[#E8AD55]" />
                 <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#E8AD55]">
-                  Primary Objective · Next Objective
+                  Primary Objective
                 </span>
               </div>
               <span className="text-xs font-extrabold text-[#F1EDE2] rf-nums">

@@ -1,6 +1,6 @@
 import { restoreAutonomy } from "./ai/planTypes";
-import { TECH_TREE } from './constants';
-import { getColonyIndex } from './colonyIndex';
+import { STRUCTURES } from './constants';
+import { getActiveObjective } from './activeObjective';
 import {
   BiomeType,
   Blueprint,
@@ -92,6 +92,11 @@ export interface LoadedSaveState extends GameState {
   recoveredFromBackup?: boolean;
 }
 
+export interface LibrarySlot extends SaveSlotMeta {
+  status: 'active' | 'fallen' | 'escaped' | 'unreadable';
+  fromBackup: boolean;
+}
+
 export type CompactTile = [
   terrain: number | TerrainType,
   natural?: number | NaturalObjectType,
@@ -126,6 +131,8 @@ export interface ColonyLegacyArchive {
 }
 
 export interface PlayerLegacyProfile {
+  /** Read-only warning, never serialized into the profile. */
+  damaged?: boolean;
   playerName: string;
   emblem: string;
   totalColonies: number;
@@ -221,14 +228,6 @@ const ALL_TECH_IDS: readonly TechId[] = [
   'precision_turrets',
   'starship',
 ];
-
-const WEATHER_LABELS: Record<string, string> = {
-  rain: 'Rainstorm',
-  eclipse: 'Solar Eclipse',
-  heatwave: 'Heatwave',
-  cold_snap: 'Cold Snap',
-  solar_flare: 'Solar Flare',
-};
 
 // Monotonic clock guard so rapid back-to-back saves stay strictly ordered
 let lastSaveTimestamp = 0;
@@ -475,6 +474,11 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
 
   return {
     ...rest,
+    // A menu isn't part of the save. Preserve deliberate pauses and events,
+    // but resume at the player's chosen speed after saving from Plans or More.
+    ...(state.speed === 0 && state.pauseReason === 'modal' && state.lastActiveSpeed
+        && !state.pendingRaidNegotiation && !state.pendingEvent && !state.gameOver && !state.victory
+      ? { speed: state.lastActiveSpeed, pauseReason: null, pauseDetail: undefined } : {}),
     formatVersion: SAVE_FORMAT_VERSION,
     encodedTiles,
     particles: [],
@@ -516,9 +520,37 @@ function validateAndDecodePayload(parsed: unknown): GameState | null {
   const height = source.height;
   if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return null;
   if (typeof height !== 'number' || !Number.isFinite(height) || height <= 0) return null;
-  if (!Array.isArray(source.pawns)) return null;
-  if (!source.research || typeof source.research !== 'object') return null;
-  if (!source.resources || typeof source.resources !== 'object') return null;
+  if (typeof obj.formatVersion === 'number' && obj.formatVersion > SAVE_FORMAT_VERSION) return null;
+  for (const field of ['colonyId', 'colonyName', 'scenario', 'directorId', 'season', 'difficulty', 'openingEventTitle']) {
+    if (source[field] != null && typeof source[field] !== 'string') return null;
+  }
+  if (source.biome != null && !['temperate', 'desert', 'tundra'].includes(source.biome as string)) return null;
+  for (const field of ['lastSavedAt', 'saveRevision', 'lastCameraX', 'lastCameraY', 'lastCameraZoom']) {
+    if (source[field] != null && !Number.isFinite(source[field])) return null;
+  }
+  if (!Array.isArray(source.pawns) || source.pawns.some(p => !p || typeof p.id !== 'string' ||
+      typeof p.name !== 'string' || !p.job || !p.skills || !p.roles || !Number.isFinite(p.x) ||
+      !Number.isFinite(p.y) || !Number.isFinite(p.hp))) return null;
+  if (!Number.isFinite(source.day) || !Number.isFinite(source.hour) || !Number.isFinite(source.gameTime)) return null;
+  for (const field of ['research', 'resources', 'weather', 'stats', 'trader', 'shipLaunch']) {
+    if (!source[field] || typeof source[field] !== 'object' || Array.isArray(source[field])) return null;
+  }
+  const stock = source.resources as GameState['resources'];
+  if (!Number.isFinite(stock.wood) || !Object.values(stock).every(Number.isFinite)) return null;
+  const tech = (source.research as GameState['research']).activeTech;
+  if (tech && !ALL_TECH_IDS.includes(tech)) return null;
+  for (const field of ['eventHistory', 'alerts', 'activeExpeditions', 'memorials', 'worldNodes']) {
+    const list = source[field];
+    if (list != null && (!Array.isArray(list) || list.some(entry => !entry || typeof entry !== 'object'))) return null;
+  }
+  if (source.eventLog != null && (!Array.isArray(source.eventLog) || source.eventLog.some(e => typeof e !== 'string'))) return null;
+  for (const field of ['eventHistory', 'alerts']) {
+    const entries = source[field] as GameState['alerts'] | undefined;
+    if (entries?.some(e => typeof e.title !== 'string' || typeof e.detail !== 'string')) return null;
+  }
+  const map = encodedTilesField ?? rawTilesField;
+  if (!Array.isArray(map) || map.some(row => !Array.isArray(row) ||
+    row.some(cell => !isRawTileObject(cell) && !(Array.isArray(cell) && cell.length > 0)))) return null;
 
   let tiles: Tile[][] | null = null;
   if (Array.isArray(encodedTilesField)) {
@@ -531,6 +563,11 @@ function validateAndDecodePayload(parsed: unknown): GameState | null {
   for (let y = 0; y < height; y++) {
     if (!Array.isArray(tiles[y]) || tiles[y].length !== width) {
       return null;
+    }
+    for (const t of tiles[y]) {
+      if ((t.structure && !Object.hasOwn(STRUCTURES, t.structure.type)) ||
+          (t.blueprint && !Object.hasOwn(STRUCTURES, t.blueprint.structure)) ||
+          !Object.hasOwn(DESIGNATION_TO_CODE, t.designation)) return null;
     }
   }
 
@@ -698,67 +735,6 @@ function computeLastEvent(state: GameState): string {
   return 'Touchdown on Drift-7';
 }
 
-function computeNextChallenge(state: GameState): string {
-  if (state.victory) return 'Starship Launched — Victory!';
-  if (state.gameOver) return 'Colony Fallen';
-  if (state.shipLaunch?.active) {
-    return `Defend Ship Reactor (${Math.round(state.shipLaunch.progress)}%)`;
-  }
-  const activeRaiders = state.pawns.filter(
-    (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing
-  ).length;
-  if (activeRaiders > 0) {
-    return `Repel ${activeRaiders} Raider${activeRaiders === 1 ? '' : 's'}`;
-  }
-  if (state.weather && state.weather.type !== 'clear') {
-    const label = WEATHER_LABELS[state.weather.type] || state.weather.type;
-    return `Survive ${label}`;
-  }
-  if (state.activeQuest?.title) {
-    return state.activeQuest.title;
-  }
-
-  // Single source of truth with HUD getCurrentMilestone: check early colony steps before tech
-  const livingPop = Math.max(
-    1,
-    state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length
-  );
-  if (state.tiles && state.tiles.length > 0) {
-    const idx = getColonyIndex(state);
-    if (
-      state.scenario === 'naked_brutality' &&
-      idx.shelteredBeds === 0 &&
-      (state.resources?.wood ?? 0) < 35 &&
-      (state.stats?.structuresBuilt ?? 0) === 0
-    ) {
-      return `Chop Timber & Gather Berries (${Math.round(state.resources?.wood ?? 0)}/35W)`;
-    }
-    if (idx.shelteredBeds < livingPop) {
-      return `Build ${livingPop} Sheltered Bed${livingPop > 1 ? 's' : ''} (${idx.shelteredBeds}/${livingPop})`;
-    }
-    const hearthCount =
-      (idx.structureTiles.campfire?.length ?? 0) + (idx.structureTiles.stove?.length ?? 0);
-    const tableCount = idx.structureTiles.table?.length ?? 0;
-    if (hearthCount < 1 || tableCount < 1) {
-      return 'Build Campfire & Dining Table';
-    }
-    const deskCount = idx.structureTiles.research_bench?.length ?? 0;
-    if (deskCount < 1) {
-      return 'Build Research Bench';
-    }
-  }
-
-  if (state.research?.activeTech) {
-    const def = TECH_TREE.find((t) => t.id === state.research.activeTech);
-    return `Research ${def ? def.name : state.research.activeTech}`;
-  }
-  if (state.season === 'autumn') return 'Prepare for Winter';
-  if (state.season === 'winter') return 'Endure Deep Winter';
-  if (!state.research?.unlocked?.electricity) return 'Unlock Solar & Batteries';
-  if (!state.research?.unlocked?.starship) return 'Advance Frontier Tech';
-  return 'Build Orbital Ship Reactor';
-}
-
 function buildSlotMeta(
   state: GameState,
   colonyId: string,
@@ -797,7 +773,7 @@ function buildSlotMeta(
     survivorsCount: livingColonists.length,
     injuredCount,
     lastEvent: computeLastEvent(state),
-    nextChallenge: computeNextChallenge(state),
+    nextChallenge: state.victory ? 'Escaped orbit' : state.gameOver ? 'Colony fallen' : getActiveObjective(state),
     savedAt: state.lastSavedAt || Date.now(),
     saveRevision: state.saveRevision || 1,
     bytes,
@@ -826,7 +802,7 @@ function readRawIndex(storage: Storage): SaveSlotMeta[] {
         typeof item === 'object' &&
         typeof (item as SaveSlotMeta).colonyId === 'string' &&
         (item as SaveSlotMeta).colonyId.length > 0
-    );
+    ).map(entry => Number.isFinite(entry.savedAt) ? entry : { ...entry, savedAt: 0 });
   } catch {
     return [];
   }
@@ -839,7 +815,7 @@ function writeRawIndex(storage: Storage, entries: SaveSlotMeta[]): void {
 
 function writeColonySlotInternal(
   state: GameState,
-  opts?: { preserveSavedAt?: boolean }
+  opts?: { preserveSavedAt?: boolean; newOnly?: boolean }
 ): SaveResult {
   if (!state.colonyId || typeof state.colonyId !== 'string' || !state.colonyId.trim()) {
     state.colonyId = generateColonyId();
@@ -853,6 +829,22 @@ function writeColonySlotInternal(
       colonyId,
       error: 'Local storage is unavailable in this environment.',
     };
+  }
+
+  // Starts, library imports and migrations must not trigger automatic eviction.
+  // Check the physical keys too. Unreadable and backup-only slots still belong to the player.
+  if (opts?.newOnly) {
+    try {
+      const ids = storedIds(storage);
+      if (colonyId.endsWith('_bak') || ids.has(colonyId)) {
+        return { ok: false, colonyId, error: 'A save with this ID already exists.' };
+      }
+      if (ids.size >= MAX_SAVE_SLOTS || readRawIndex(storage).length >= MAX_SAVE_SLOTS) {
+        return { ok: false, colonyId, error: 'All save slots are full. Export a colony and delete its slot first.' };
+      }
+    } catch {
+      return { ok: false, colonyId, error: 'Unable to check save slots. Allow local storage and try again.' };
+    }
   }
 
   state.saveRevision = (state.saveRevision ?? 0) + 1;
@@ -936,7 +928,8 @@ function writeColonySlotInternal(
 
   // Enforce MAX_SAVE_SLOTS cap by archiving and pruning oldest UNPINNED excess slots only.
   // Pinned slots are NEVER evicted.
-  if (combined.length > MAX_SAVE_SLOTS) {
+  // An autosave on an over-capacity recovered library may never prune another colony.
+  if (combined.length > MAX_SAVE_SLOTS && !previousMeta && !opts?.newOnly && existingRaw === null && !hasBackup) {
     const excessCount = combined.length - MAX_SAVE_SLOTS;
     const evictionCandidates = combined
       .filter((slot) => !slot.pinned && slot.colonyId !== colonyId)
@@ -983,6 +976,10 @@ function writeColonySlotInternal(
   try {
     writeRawIndex(storage, finalSlots);
   } catch (err) {
+    // A failed start must not appear later as a second, orphaned colony.
+    if (opts?.newOnly && existingRaw === null && safeGetItem(storage, primaryKey) === payloadStr) {
+      safeRemoveItem(storage, primaryKey);
+    }
     if (isQuotaError(err)) {
       return {
         ok: false,
@@ -1026,7 +1023,7 @@ function migrateLegacySavesIfNeeded(storage: Storage): void {
     if (parsed) {
       const targetId = stableLegacyColonyId('col_legacy_v2', parsed);
       parsed.colonyId = targetId;
-      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true });
+      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true, newOnly: true });
       if (result.ok) {
         // Verify written slot reads back cleanly before removing legacy key
         const verified = parseAndValidateRaw(safeGetItem(storage, slotPrimaryKey(targetId)));
@@ -1047,7 +1044,7 @@ function migrateLegacySavesIfNeeded(storage: Storage): void {
     if (parsed) {
       const targetId = stableLegacyColonyId(`col_legacy_slot_${i}`, parsed);
       parsed.colonyId = targetId;
-      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true });
+      const result = writeColonySlotInternal(parsed, { preserveSavedAt: true, newOnly: true });
       if (result.ok) {
         const verified = parseAndValidateRaw(safeGetItem(storage, slotPrimaryKey(targetId)));
         if (verified) {
@@ -1063,6 +1060,17 @@ function migrateLegacySavesIfNeeded(storage: Storage): void {
   }
 }
 
+function storedIds(storage: Storage): Set<string> {
+  const ids = new Set<string>();
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key?.startsWith(COLONY_KEY_PREFIX)) continue;
+    const id = key.slice(COLONY_KEY_PREFIX.length).replace(/_bak$/, '');
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
 export function recoverOrphanedSlots(storage: Storage, knownIdsArg?: Set<string>): SaveSlotMeta[] {
   const discovered: SaveSlotMeta[] = [];
   if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
@@ -1074,29 +1082,8 @@ export function recoverOrphanedSlots(storage: Storage, knownIdsArg?: Set<string>
     knownIdsArg ?? new Set<string>((existingIndex ?? []).map((entry) => entry.colonyId));
 
   try {
-    const candidateIds = new Set<string>();
-
-    // First scan primary colony keys (excluding `_bak` backup mirrors)
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (!key || !key.startsWith(COLONY_KEY_PREFIX) || key.endsWith('_bak')) continue;
-      const colonyId = key.slice(COLONY_KEY_PREFIX.length);
-      if (colonyId && !knownIds.has(colonyId)) {
-        candidateIds.add(colonyId);
-      }
-    }
-
-    // Fallback scan for backup-only orphans whose primary key is missing
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (!key || !key.startsWith(COLONY_KEY_PREFIX) || !key.endsWith('_bak')) continue;
-      const colonyId = key.slice(COLONY_KEY_PREFIX.length, -4);
-      if (colonyId && !knownIds.has(colonyId)) {
-        candidateIds.add(colonyId);
-      }
-    }
-
-    for (const colonyId of candidateIds) {
+    for (const colonyId of storedIds(storage)) {
+      if (knownIds.has(colonyId)) continue;
       const primaryRaw = safeGetItem(storage, slotPrimaryKey(colonyId));
       const backupRaw = safeGetItem(storage, slotBackupKey(colonyId));
       const validPrimary = parseAndValidateRaw(primaryRaw);
@@ -1181,6 +1168,77 @@ export function listSaveSlots(): SaveSlotMeta[] {
   return sorted;
 }
 
+/** New starts and file imports have no authority to replace any existing slot. */
+export function saveNewColony(state: GameState): SaveResult {
+  listSaveSlots(); // Reconcile missing index entries and pending migrations first.
+  return writeColonySlotInternal(state, { newOnly: true });
+}
+
+/** Read live metadata so a stale index or an older backup can't advertise the wrong day or objective. */
+export function listColonyLibrary(): LibrarySlot[] {
+  const storage = getStorage();
+  if (!storage) return [];
+  const index = new Map(listSaveSlots().map(slot => [slot.colonyId, slot]));
+  const ids = new Set(index.keys());
+  try {
+    for (const id of storedIds(storage)) ids.add(id);
+  } catch {
+    // A restricted browser may still allow direct access to indexed slots.
+  }
+  const slots: LibrarySlot[] = [];
+  for (const id of ids) {
+    const cached = index.get(id);
+    const state = peekSaveSlot(id);
+    const pinned = cached?.pinned === true;
+    const hasBackup = safeGetItem(storage, slotBackupKey(id)) !== null;
+    if (state) {
+      const fromBackup = !!state.recoveredFromBackup;
+      const raw = safeGetItem(storage, fromBackup ? slotBackupKey(id) : slotPrimaryKey(id));
+      const meta = buildSlotMeta(state, id, getByteLength(raw ?? ''), hasBackup, pinned);
+      const status = state.victory ? 'escaped' : state.gameOver || meta.survivorsCount === 0 ? 'fallen' : 'active';
+      slots.push({ ...meta, status, fromBackup, savedAt: state.lastSavedAt || cached?.savedAt || 0 });
+    } else {
+      // Index data is untrusted in this branch. Keep only its human-readable label.
+      slots.push({
+        colonyId: id,
+        colonyName: typeof cached?.colonyName === 'string' && cached.colonyName.trim()
+          ? cached.colonyName : `Unreadable save ${slots.length + 1}`,
+        status: 'unreadable', pinned, hasBackup, fromBackup: false,
+        savedAt: Number.isFinite(cached?.savedAt) ? cached!.savedAt : 0,
+        bytes: 0, saveRevision: 0, day: 0, hour: 0, survivorsCount: 0, injuredCount: 0,
+        previewPawns: [], lastEvent: '', nextChallenge: '',
+        biome: 'temperate', scenario: 'crashlanded', season: 'spring', directorId: 'vera',
+      });
+    }
+  }
+  return slots.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.savedAt - a.savedAt);
+}
+
+export function importColonyFile(raw: string, asCopy = false): SaveResult & { duplicate?: string } {
+  const state = parseAndValidateRaw(raw);
+  if (!state) return { ok: false, colonyId: '', error: 'Cannot read this save. Choose a valid RimFront JSON file.' };
+  const slots = listColonyLibrary();
+  if (slots.length >= MAX_SAVE_SLOTS) {
+    return { ok: false, colonyId: '', error: 'All save slots are full. Export a colony and delete its slot first.' };
+  }
+  const existing = slots.find(slot => slot.colonyId === state.colonyId);
+  if (existing && !asCopy) return { ok: false, colonyId: existing.colonyId, duplicate: existing.colonyName };
+  if (asCopy || state.colonyId?.endsWith('_bak')) {
+    state.colonyId = generateColonyId();
+    state.colonyName = `${state.colonyName} (copy)`;
+  }
+  return saveNewColony(state);
+}
+
+/** Recovery download preserves both strings, including malformed JSON. */
+export function exportDamagedSlot(colonyId: string): string | null {
+  const storage = getStorage();
+  if (!storage || !colonyId) return null;
+  const primary = safeGetItem(storage, slotPrimaryKey(colonyId));
+  const backup = safeGetItem(storage, slotBackupKey(colonyId));
+  return primary === null && backup === null ? null : JSON.stringify({ colonyId, primary, backup });
+}
+
 export function togglePinSaveSlot(colonyId: string): boolean {
   if (!colonyId || typeof colonyId !== 'string') return false;
   const storage = getStorage();
@@ -1204,7 +1262,16 @@ export function togglePinSaveSlot(colonyId: string): boolean {
   return nextPinned;
 }
 
+// Opening the title screen must not replace an unreadable primary with its backup.
+export function peekSaveSlot(colonyId: string): LoadedSaveState | null {
+  return readSlot(colonyId, false);
+}
+
 export function loadSaveSlot(colonyId: string): LoadedSaveState | null {
+  return readSlot(colonyId, true);
+}
+
+function readSlot(colonyId: string, repair: boolean): LoadedSaveState | null {
   if (!colonyId || typeof colonyId !== 'string') return null;
   const storage = getStorage();
   if (!storage) return null;
@@ -1215,7 +1282,8 @@ export function loadSaveSlot(colonyId: string): LoadedSaveState | null {
   const primaryRaw = safeGetItem(storage, primaryKey);
   const primaryState = parseAndValidateRaw(primaryRaw);
   if (primaryState) {
-    primaryState.colonyId = primaryState.colonyId || colonyId;
+    primaryState.colonyId = colonyId;
+    delete (primaryState as LoadedSaveState).recoveredFromBackup;
     return primaryState;
   }
 
@@ -1223,9 +1291,10 @@ export function loadSaveSlot(colonyId: string): LoadedSaveState | null {
   const backupRaw = safeGetItem(storage, backupKey);
   const backupState = parseAndValidateRaw(backupRaw);
   if (backupState) {
-    backupState.colonyId = backupState.colonyId || colonyId;
+    backupState.colonyId = colonyId;
     const recovered: LoadedSaveState = backupState;
     recovered.recoveredFromBackup = true;
+    if (!repair) return recovered;
 
     const alreadyNotified = recovered.alerts.some((a) => a.title === 'Colony Recovered from Backup');
     if (!alreadyNotified) {
@@ -1280,7 +1349,7 @@ export function hasSaveGame(): boolean {
   return parseAndValidateRaw(safeGetItem(storage, LEGACY_SAVE_KEY)) !== null;
 }
 
-export function deleteSaveSlot(colonyId: string): boolean {
+export function deleteSaveSlot(colonyId: string, options?: { verifyArchive: boolean }): boolean {
   if (!colonyId || typeof colonyId !== 'string') return false;
   const storage = getStorage();
   if (!storage) return false;
@@ -1297,7 +1366,7 @@ export function deleteSaveSlot(colonyId: string): boolean {
   // Auto-archive to Colony Legacy BEFORE removing slot keys so no colony's story is lost
   const existingState = parseAndValidateRaw(primaryRaw) ?? parseAndValidateRaw(backupRaw);
   if (existingState) {
-    existingState.colonyId = existingState.colonyId || colonyId;
+    existingState.colonyId = colonyId;
     const survivedDays =
       typeof existingState.day === 'number' && Number.isFinite(existingState.day)
         ? existingState.day
@@ -1315,6 +1384,7 @@ export function deleteSaveSlot(colonyId: string): boolean {
         ending,
         'Archived to Colony Legacy when save slot was cleared.'
       );
+      if (options?.verifyArchive && !loadPlayerLegacy().archives.some(a => a.colonyId === colonyId)) return false;
     }
   }
 
@@ -1328,7 +1398,7 @@ export function deleteSaveSlot(colonyId: string): boolean {
     // ignore
   }
 
-  return existed;
+  return existed && safeGetItem(storage, primaryKey) === null && safeGetItem(storage, backupKey) === null;
 }
 
 /**
@@ -1374,14 +1444,7 @@ export function importSaveJson(raw: string): SaveResult {
     return { ok: false, colonyId: '', error: 'Save JSON is empty.' };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { ok: false, colonyId: '', error: 'Invalid JSON format.' };
-  }
-
-  const state = validateAndDecodePayload(parsed);
+  const state = parseAndValidateRaw(raw);
   if (!state) {
     return {
       ok: false,
@@ -1462,10 +1525,29 @@ function persistPlayerLegacy(profile: PlayerLegacyProfile): void {
   const storage = getStorage();
   if (!storage) return;
   try {
-    storage.setItem(PLAYER_LEGACY_KEY, JSON.stringify(profile));
+    const { damaged, ...clean } = profile;
+    if (damaged) {
+      // Explicit edits or end-of-run archives must not discard damaged records.
+      const raw = storage.getItem(PLAYER_LEGACY_KEY);
+      const backup = storage.getItem(PLAYER_LEGACY_KEY + '_bak');
+      if (raw === null || (backup !== null && backup !== raw)) return;
+      storage.setItem(PLAYER_LEGACY_KEY + '_bak', raw);
+    }
+    storage.setItem(PLAYER_LEGACY_KEY, JSON.stringify(clean));
   } catch {
     // non-fatal
   }
+}
+
+function readableArchive(record: ColonyLegacyArchive): boolean {
+  return !!record && typeof record.colonyId === 'string' && typeof record.colonyName === 'string' &&
+    ['active', 'fallen', 'escaped', 'abandoned'].includes(record.ending) &&
+    typeof record.biome === 'string' && (record.epitaph == null || typeof record.epitaph === 'string') &&
+    [record.daysSurvived, record.survivorsCount, record.peakPopulation, record.rescuedCount,
+      record.raidsDefeated].every(Number.isFinite) && Array.isArray(record.techsUnlocked) &&
+    (record.memorials == null || (Array.isArray(record.memorials) && record.memorials.every(m =>
+      !!m && typeof m.name === 'string' && Number.isFinite(m.diedDay) &&
+      typeof (m.epitaph || m.causeOfDeath || '') === 'string')));
 }
 
 export function loadPlayerLegacy(): PlayerLegacyProfile {
@@ -1474,12 +1556,16 @@ export function loadPlayerLegacy(): PlayerLegacyProfile {
   if (!storage) return defaults;
 
   const raw = safeGetItem(storage, PLAYER_LEGACY_KEY);
-  if (!raw) return defaults;
+  if (raw === null) return defaults;
 
   try {
     const parsed = JSON.parse(raw) as Partial<PlayerLegacyProfile>;
-    if (!parsed || typeof parsed !== 'object') return defaults;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ...defaults, damaged: true };
+    const archives = Array.isArray(parsed.archives) ? parsed.archives.filter(readableArchive) : [];
+    const damaged = parsed.archives != null &&
+      (!Array.isArray(parsed.archives) || parsed.archives.length !== archives.length);
     return {
+      ...(damaged && { damaged: true }),
       playerName:
         typeof parsed.playerName === 'string' && parsed.playerName.trim()
           ? parsed.playerName.trim()
@@ -1514,11 +1600,11 @@ export function loadPlayerLegacy(): PlayerLegacyProfile {
           : 0,
       biomesPlayed: Array.isArray(parsed.biomesPlayed) ? [...parsed.biomesPlayed] : [],
       techsDiscovered: Array.isArray(parsed.techsDiscovered) ? [...parsed.techsDiscovered] : [],
-      endingsAchieved: Array.isArray(parsed.endingsAchieved) ? [...parsed.endingsAchieved] : [],
-      archives: Array.isArray(parsed.archives) ? [...parsed.archives] : [],
+      endingsAchieved: Array.isArray(parsed.endingsAchieved) ? parsed.endingsAchieved.filter(e => typeof e === 'string') : [],
+      archives,
     };
   } catch {
-    return defaults;
+    return { ...defaults, damaged: true };
   }
 }
 
