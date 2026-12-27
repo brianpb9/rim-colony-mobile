@@ -56,7 +56,7 @@ export function RescueBanner({state, info, locate, narrow, others, refresh, toas
     (p.faction === 'raider' || p.faction === 'animal'));
   const time = countdown === null ? '' : ' · ' + (patient.downed ? 'Blood loss' : 'Collapse') + ' ~' + countdown + 's';
   const phase = [info.phase, info.rescuerName, info.etaSec && 'Aid ~' + secondsAtSpeed(state, info.etaSec) + 's',
-    info.noSafeRescuerReason].filter(Boolean).join(' · ');
+    info.noSafeRescuerReason, info.triageReason].filter(Boolean).join(' · ');
   const act = (p: Pawn, release: boolean) => {
     if (commandRescuePawn(state, p.id, release)) toast('Rescue assigned for ' + p.name + '.');
     else toast(rescueLabel(state, p).text, false);

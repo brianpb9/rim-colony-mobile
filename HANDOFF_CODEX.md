@@ -1,5 +1,38 @@
 # RimFront Mobile — Engineering Handoff for Codex
 
+## 27 Desember 2026 · Triase dan kehidupan koloni · Playtest terbatas
+
+Gunakan branch lokal `codex/rimfront-hands-free-care` berbasis `052512f`. Produksi tetap di build sebelumnya. Gunakan bundle biasa untuk pratinjau privat. Flag `VITE_WATCH_QA=1` khusus pengukuran lokal.
+
+- `ai/rescue.ts` membandingkan waktu perjalanan, penanganan dan dua urutan pertolongan. Klaim, jalur aman, tugas manual, serta biaya penanganan tetap diperiksa sebelum tindakan. `social/social.ts` memeriksa tawaran ranjang pada saat ditampilkan dan disetujui.
+- `ai/care.ts` menangani kabar tentang keluarga, rute nyata dan giliran jaga. Pengetahuan bersifat lokal. `ai/readiness.ts`, `ai/research.ts`, `ai/projectSites.ts` dan `ai/defense.ts` menghubungkan kesaksian, baju pelindung, senjata dan tindakan saat serangan. Jadwal serangan dan jam simulasi dipertahankan.
+- Watch sendiri tidak memberi izin. Pemain bisa memilih Start hands-free dan menghentikan mandat lewat Take over → Whole colony. Persetujuan khusus upeti berlaku sekali untuk tuntutan baru dari minimal empat raider aktif. Jumlah maksimal 175 silver dengan saldo minimal 75. Default mati. Izin tidak tersimpan saat muat ulang.
+- Batas persiapan per sesi adalah enam petak bijih baja terjangkau di dalam radius kebijakan hingga 16 petak, 187 baja dan 24 kayu untuk peralatan. Peralatan menyisakan minimal 30 baja serta cadangan kayu pemain. Peminjaman senjata terbatas selama serangan. Pembuatan menggunakan transaksi armory dan inventaris yang ada. Persiapan ini tidak mencakup pembuatan turret otomatis.
+- Save v3 tetap memakai kunci dan penyimpanan lokal yang sama. Alamat preview baru memakai penyimpanan browser terpisah. Untuk uji lintas alamat gunakan ekspor, lalu impor salinan. Tidak ada sinkronisasi akun baru. Biarkan batas riwayat, kunci penulis, validasi cadangan dan pembersihan mandat saat migrasi tetap aktif.
+
+### Pengulangan QA
+
+Jalankan `npm ci`, `npm test` dan `npm run build`. Untuk migrasi, buat salinan git dari commit acuan di folder terpisah dengan dependensi terinstal. Jalankan `node scripts/test-save-migration.mjs ../baseline ../qc/migration`. Contoh berikut memakai POSIX shell. Jalankan setiap grup berurutan agar seluruh snapshot tersedia sebelum menjalankan kandidat.
+
+```sh
+node scripts/test-living-campaigns.mjs ../qc/base ../baseline build
+for group in reference new quiet freeze
+do
+  node scripts/test-living-campaigns.mjs ../qc/base ../baseline "$group"
+done
+export SNAP="$PWD/../qc/base"
+node scripts/test-living-campaigns.mjs ../qc/current . build
+for group in reference new quiet tribute matrix rates long3
+do
+  node scripts/test-living-campaigns.mjs ../qc/current . "$group"
+done
+seq 91701 91732 | awk '{print "1,"$1",1,30,1800"}' | xargs -n 32 node scripts/test-living-campaigns.mjs ../qc/current . reuse > ../qc/current/reuse.jsonl
+```
+
+`reference` memakai 96 awal First Roof dan `new` memakai 96201–96232. Satu hasil utama per seed, 1×, 30 Hz, batas 1.800 detik dunia, tanpa upeti. Jangan menghitung grup mandataris, pengulangan kecepatan, kontrol damai atau percobaan suntikan sebagai sampel tambahan. Matriks memakai delapan keluarga hingga akhir H7. `rates` menyamakan durasi dunia dengan 1× sedangkan `long3` memakai 5.760 detik dunia untuk 30 menit ideal pada 3×. Jadwal frame dan durasi nyata dicatat terpisah di `scripts/watch-frames.cjs`. Pengujian browser memerlukan Playwright Core, Chrome, WebKit dan FFmpeg yang sesuai. `scripts/record-watch.cjs` berjalan terhadap build QA. Opsi SCREEN hanya untuk contoh rekaman terpilih dan wajib diungkapkan.
+
+Pada kelompok acuan, H7 naik dari 81 menjadi 92 dan durasi penuh naik dari 33 menjadi 51. Kelompok baru mencapai 32 dan 14 dari 32. Sasaran durasi penuh 70% belum tercapai. Prioritas berikutnya adalah penanganan saat kalah jumlah, jarak dokter ke pasien, pilihan setelah peristiwa pribadi di akhir sesi, serta pengujian HP fisik dan penonton. Belum ada persetujuan produksi.
+
 ## 2026-12-27 · Hands-free Watch and living settlers · protected playtest
 
 Use the local branch `codex/rimfront-living-watch`. It descends from the released `4702a25` via the mobile safety work in `a8fc511`. The old public playtest remains unchanged. The new simulation is `2ac39a2`. The crowd label pass in `2462c79` and offline asset manifest in `7ed00a6` keep that simulation. The visual pass in `5e3fac0` separates co-located actors and their tap targets. A follow-up ends outbound project timber trips immediately on explicit cancellation, takeover and grant release, including at load. Existing player marks and paid progress stay intact. The full recordings predate these corrections. Replay against the appropriate simulation revision for each session. Use the protected preview supplied separately. Do not put a share token in the repo.

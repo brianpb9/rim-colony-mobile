@@ -118,19 +118,28 @@
 .rw-layer .entry-sheet header h2 { outline:0 }
 .rw-layer .entry-primary { font-weight:720; margin-top:10px }
 .rw-layer .entry-menu button { justify-content:flex-start; gap:10px; font-size:.95rem }
-.rw-summary { margin:4px 0 16px; line-height:1.45 }
+.rw-summary { margin:4px 0 12px; line-height:1.4 }
 .rw-keep { display:flex; align-items:center; gap:10px; min-height:44px; font-size:.93rem; cursor:pointer }
-.rw-keep input { width:20px; height:20px; accent-color:#ffc76a; flex-shrink:0 }
-.rw-footnote { margin:14px 0 6px; font-size:.875rem; color:var(--muted) }
+.rw-keep input,.rw-tribute input { width:20px; height:20px; accent-color:#ffc76a; flex-shrink:0 }
+.rw-tribute {
+  display:flex; gap:10px; align-items:flex-start; padding:11px 14px;
+  border:1px solid #535d5d; border-radius:16px; margin-top:10px;
+  color:var(--muted); font-size:.91rem; line-height:1.35;
+}
+label.rw-tribute { cursor:pointer }
+.rw-tribute strong { display:block; font-weight:670; color:var(--ink); margin-bottom:3px }
+.rw-tribute:has(input:checked) { background:#ffcb7512; border-color:#ffcb75 }
+.rw-tribute button { color:var(--tint); width:100%; margin-top:8px; background:#ffcb7512; border-radius:12px }
+.rw-footnote { margin:10px 0 4px; font-size:.875rem; color:var(--muted) }
 .rw-limits { background:#1f2d35; padding-inline:14px; border-radius:20px }
 .rw-limits > div {
-  display:flex; align-items:flex-start; gap:12px; padding-block:13px;
-  font-size:.9375rem; color:var(--muted);
+  display:flex; align-items:flex-start; gap:10px; padding-block:10px;
+  font-size:.9125rem; line-height:1.35; color:var(--muted);
 }
 .rw-limits svg { color:var(--tint); margin-top:1px }
 .rw-limits > div + div,.rw-log li + li { border-top:1px solid #bbc8ca27 }
 .rw-limits strong,.rw-controls strong,.rw-person strong { display:block; color:var(--ink); font-weight:670; margin-bottom:3px }
-.rw-limits span { display:block; margin-top:6px; color:var(--tint) }
+.rw-limits span { display:block; margin-top:5px }
 .rw-controls span { color:var(--muted); font-size:.94rem; font-weight:450; line-height:1.4 }
 .rw-person { display:flex; align-items:center; gap:12px; margin-bottom:16px }
 .rw-person svg { border-radius:50%; background:#231d16 }

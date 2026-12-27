@@ -1,5 +1,5 @@
 import { professionOf, limitationOf } from '../game/crew';
-import { recovering, rescueLabel } from '../game/ai/rescue';
+import { recovering, rescueLabel, urgentPatient } from '../game/ai/rescue';
 import { explainWhyNotWorking } from '../game/ai/utility';
 import { focusProject } from '../game/ai/projects';
 import { isProjectJob, watchActivity } from './WatchBar';
@@ -224,7 +224,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
     isColony &&
     !pawn.dead &&
     !isAway &&
-    (pawn.downed || pawn.bleeding > 0.05 || pawn.hp / Math.max(1, pawn.maxHp) < 0.3);
+    (urgentPatient(pawn) || pawn.bleeding > 0.05);
 
   const criticalHelperInfo = isCriticalDanger ? rescueLabel(state, pawn) : null;
 
@@ -761,8 +761,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           )}
 
           {needsMedical && !isAway && (
-            <div className={`grid ${pawn.downed ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
-              {pawn.downed && (
+            <div className={`grid ${urgentPatient(pawn) ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
+              {urgentPatient(pawn) && (
                 <button
                   type="button"
                   disabled={!criticalHelperInfo?.button}

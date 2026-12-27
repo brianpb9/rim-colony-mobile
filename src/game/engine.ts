@@ -1,7 +1,9 @@
+import { cancelOutfitMine, deliveredSteel, witnessHit, reviewReadiness } from './ai/readiness';
 import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
 import { handsFreeActive as underMandate } from './ai/living';
 import { notePortion, finishProvision, riceGrowth } from './ai/provisions';
+import { advanceCareJob, stepCare } from './ai/care';
 import { stepWorkshop } from './ai/apprentice';
 import { arrivalBlocks, decisionBlocks, requestIncidentPause, stepOffers } from './ai/handsFree';
 import { handsFreeActive } from './ai/living';
@@ -14,7 +16,7 @@ import { findCompanion, rememberPartner, normalizeBonds } from './social/bonds';
 import { learnFromWork } from './social/learning';
 import { recordMeal, stepProjects, approveDeskSuggestion, recordDeskUse, recordTimber } from './ai/projects';
 import {
-  activeMedic, assessRescue, bloodSeconds, byUrgency, checkApproach, coordinateAid, dispatch,
+  activeMedic, assessRescue, bloodSeconds, rankCare, checkApproach, coordinateAid, dispatch,
   estimateAid, evacuationPath, isMedical, onStandby, recovering, treatmentRate, urgentPatient,
 } from './ai/rescue';
 import { projectOnHold } from './ai/projectWork';
@@ -43,6 +45,7 @@ import {
   addPawnMemory,
   adjustRelation,
   evaluateReciprocityForPawn,
+  reviewBedOffers,
   getRelation,
   performSocialInteraction,
   recordRescueBond,
@@ -1509,6 +1512,7 @@ export function applyToolAtTile(
 
   if (tool.category === 'orders') {
     if (tool.action === 'cancel') {
+      cancelOutfitMine(state,tile);
       let changed = false;
       if (tile.designation !== 'none') {
         tile.designation = 'none';
@@ -2177,7 +2181,7 @@ function finishDefense(
   maybeCreatePostRaidProposal(state, last);
 }
 
-function applyDamageToPawn(
+export function applyDamageToPawn(
   state: GameState,
   target: Pawn,
   rawDamage: number,
@@ -2188,6 +2192,7 @@ function applyDamageToPawn(
   if (target.dead || !isAtCamp(target) || isWithdrawingUnderTruce(target)) return;
   const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) : rawDamage;
   target.hp -= damage;
+  witnessHit(state,target,sourceId);
   applyLimbDamage(target, damage, causeBleed, injuryLabel);
   spawnParticles(state, target.x, target.y, '#ef4444', 7, 2.4);
   const dmgTile = state.tiles[Math.floor(target.y)]?.[Math.floor(target.x)];
@@ -3512,6 +3517,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (job.type === 'socialize' && job.care) {
+    advanceCareJob(state,pawn,dt,movePawnAlongPath);
+    return;
+  }
   if (job.type === 'socialize' && job.lesson) {
     if (state.workshop?.lesson?.id !== job.lesson) pawn.job = { type:'idle',label:'Idle' };
     return;
@@ -3808,12 +3817,16 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       const available = bed && (bed.structure?.type === 'bed' || bed.structure?.type === 'med_bed') &&
         !state.pawns.some(p => p !== patient && isCampColonist(p) && p.job.type === 'sleep' &&
           p.job.targetX === bed.x && p.job.targetY === bed.y);
-      const path = available && evacuationPath(state, pawn, target);
+      // Treatment is possible from an adjacent tile. Step up to the patient
+      // before carrying them, even after loading an old save without a path.
+      const pickup = pawn.x !== patient.x || pawn.y !== patient.y;
+      const path = available && evacuationPath(state, pawn, pickup ? patient : target);
       if (!path) {
         patient.job = { type: 'idle', label: 'Stable · no safe bed route' };
       } else {
         pawn.path = path;
         const arrived = movePawnAlongPath(state, pawn, dt * 0.78);
+        if (pickup) return;
         patient.x = pawn.x;
         patient.y = pawn.y;
         if (!arrived) return;
@@ -3852,23 +3865,18 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if (wasDowned) {
         patient.downed = false;
         patient.stabilizedWhileDown = false;
-        const bed = planRest(state, patient, true);
+        // Stabilize another casualty before escorting a stable patient.
+        const urgent = state.pawns.some(p => p !== patient && urgentPatient(p) && p.bleeding > 0 && !activeMedic(state,p));
+        const bed = urgent ? null : planRest(state, patient, true);
         patient.path = [];
         if (bed) {
           patient.rest = Math.min(patient.rest, 55);
-          if (job.rescuePhase) {
-            // New dispatches escort the stabilized patient along a real path.
-            job.rescuePhase = 'evacuating';
-            job.targetX = bed.x;
-            job.targetY = bed.y;
-            job.label = 'Evacuating ' + patient.name;
-            patient.job.label = 'Being evacuated';
-          } else {
-            // A pre-update rescue already in progress finishes under the old rules.
-            patient.x = bed.x + 0.5;
-            patient.y = bed.y + 0.5;
-            patient.job.label = 'Recovering in bed';
-          }
+          // Legacy jobs may lack a phase. They still need a physical escort.
+          job.rescuePhase = 'evacuating';
+          job.targetX = bed.x;
+          job.targetY = bed.y;
+          job.label = 'Evacuating ' + patient.name;
+          patient.job.label = 'Being evacuated';
         } else {
           patient.job = { type: 'idle', label: 'Stable · recovering in place' };
         }
@@ -4281,6 +4289,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if (isSteel) {
         const amt = Math.round(26 * yieldMult);
         state.resources.steel += amt;
+        deliveredSteel(state,pawn,tile,amt);
         grantTechDiscoveryBoost(state, 'electricity', `${pawn.name} extracted conductive steel ore`, 0.2);
         addFloatingText(state, tx + 0.5, ty + 0.4, `+${amt} Steel`, '#7dd3fc');
       } else {
@@ -4963,6 +4972,9 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepCampLife(state);
   reviewCouncil(state);
   stepProjects(state);
+  reviewBedOffers(state);
+  reviewReadiness(state);
+  stepCare(state);
   stepWorkshop(state);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
@@ -6307,6 +6319,7 @@ export interface CriticalTriageInfo {
   rescuerName?: string;
   etaSec?: number;
   noSafeRescuerReason?: string;
+  triageReason?: string;
   phase: 'Waiting' | 'Assigned' | 'On the way' | 'Evacuating' | 'Treating' | 'Stable';
   bloodSeconds: number;
   release?: boolean;
@@ -6319,11 +6332,13 @@ export interface CriticalTriageInfo {
  * or an honest explanation when nobody is currently on the way.
  */
 export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | null {
-  const patient = state.pawns.filter(p => urgentPatient(p) && (p.downed || !recovering(state, p)) ||
+  const patients = state.pawns.filter(p => urgentPatient(p) && (p.downed || !recovering(state, p)) ||
     (isCampColonist(p) && recovering(state, p) &&
-      ((p.medicalRecoveryUntil ?? 0) > state.gameTime + 9 || activeMedic(state, p)?.job.rescuePhase === 'evacuating')))
-    .sort(byUrgency)[0];
-  if (!patient) return null;
+      ((p.medicalRecoveryUntil ?? 0) > state.gameTime + 9 || activeMedic(state, p)?.job.rescuePhase === 'evacuating')));
+  if (!patients.length) return null;
+  const auto = rankCare(state, patients)[0];
+  const first = auto.candidate ? auto : rankCare(state, patients, state.pawns, true)[0];
+  const patient = first.patient;
   const stable = recovering(state, patient);
   const medic = activeMedic(state, patient);
   const status: CriticalTriageInfo = {
@@ -6332,6 +6347,7 @@ export function getCriticalTriageStatus(state: GameState): CriticalTriageInfo | 
     hp: Math.max(0, Math.ceil(patient.hp)), maxHp: patient.maxHp,
     bleeding: patient.bleeding, downed: patient.downed, bloodSeconds: bloodSeconds(patient),
     phase: stable ? 'Stable' : 'Waiting',
+    triageReason: first.candidate && !stable ? first.reason : undefined,
   };
   if (medic) {
     const stage = medic.job.rescuePhase;

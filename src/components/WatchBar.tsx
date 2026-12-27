@@ -5,7 +5,7 @@ import { ArrowLeft, Captions, Focus, History, Pause, Play, Radio, ScanEye } from
 import { handsFreeActive, handsFreeAvailable } from '../game/ai/living';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { WatchPanels, type Panel } from './WatchPanels';
-import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, type Scene } from './watchDirector';
+import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, watchTopic, type Scene } from './watchDirector';
 import './WatchBar.css';
 import type { GameState, Pawn } from '../game/types';
 import type { Point, Project } from '../game/ai/planTypes';
@@ -40,10 +40,10 @@ function recentSiteNews(state: GameState, plan: Project) {
 // suggestion. The plans sheet can still open the next pending proposal.
 export function watchProject(state: GameState) {
   const projects = state.autonomy?.projects;
+  const next = focusProject(state);
   return projects?.find(p => p.status === 'building' || p.status === 'gathering')
-    ?? projects?.find(p => p.goal === 'dorm' && (p.status === 'operational' ||
-      (p.status === 'used' && recentSiteNews(state, p))))
-    ?? focusProject(state);
+    ?? projects?.find(p => (p.status === 'operational' || p.status === 'used') && recentSiteNews(state,p))
+    ?? (next && !['used','operational','cancelled'].includes(next.status) ? next : undefined);
 }
 
 export { watchActivity } from './watchDirector';
@@ -81,7 +81,6 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
   if (danger) return { text: danger.title, urgent: true };
   if (state.pauseReason === 'background') return { text: 'Paused while away · Tap play to continue' };
   const favor = state.alerts.find(a=>a.actorId && !a.projectId && a.severity==='good' && state.gameTime-a.createdAt<7);
-  if (favor) return {text:favor.detail};
   const project = plan && planTarget(state, plan, 'watch');
   if (plan && project?.result) {
     const news = recentSiteNews(state, plan);
@@ -94,6 +93,7 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
       summary: news.title, source: 'watch'};
     return { text: news.title, target };
   }
+  if (favor) return {text:favor.detail};
   if (plan?.blocked) return { text: plan.blocked, target: project };
   if (plan && (plan.status === 'building' || plan.status === 'gathering')) {
     const workers = state.pawns.filter(p => isProjectJob(p, plan));
@@ -123,7 +123,7 @@ interface WatchBarProps {
   onExit: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3) => void;
   onPlans: (target?: PlanTarget) => void;
-  onBeginHandsFree: (keepAwake:boolean) => void;
+  onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
   onTakeOver: (scope:'task'|'colony',projectId?:string) => void;
 }
 
@@ -208,8 +208,12 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
     actionable?.find(p=>actor && isProjectJob(actor,p)) ?? actionable?.[0];
   const unavailable = follow && !followed && !projectView && !pinned && follow !== 'director';
   const current = watchMessage(state,followed?.id ?? (projectView ? 'project' : null),plan);
-  const routine = active && !projectView || followed && !current.target || !plan;
-  const observation = !followed && !projectView && active ? scene.observation : undefined;
+  // Manual Follow still delivers the completion receipt for the project
+  // that brought the player here, without hiding live worker activity.
+  const routine = active && !projectView || (!plan || !!followed) && !current.target?.result;
+  const tracked = ['research','eat'];
+  const changing = actor && (tracked.includes(actor.job.type) || tracked.includes(scene.observation?.job ?? ''));
+  const observation = !followed && !projectView && active && !changing ? scene.observation : undefined;
   const activity = actor?.downed ? 'Downed' : observation?.label || actor && watchObservation(state,actor);
   const line = event?.text || (background ? 'Paused while away. Tap play to resume.' :
     !active && current.urgent ? current.text :
@@ -253,9 +257,9 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
     if (message.target) onPlans(message.target);
     else openPanel(message.prompt.actor ? message.prompt : {kind:'transcript'});
   };
-  const activate = (requested:boolean) => {
+  const activate = (requested:boolean, tribute:boolean) => {
     close();
-    if (handsFreeAvailable(state)) onBeginHandsFree(requested);
+    if (handsFreeAvailable(state)) onBeginHandsFree(requested,tribute);
   };
   const take = (scope:'task'|'colony',id?:string) => {
     resume.current = 0;
@@ -302,7 +306,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
             onKeyDown={()=>{pressed.current=null;}}
             aria-label={(target?.result ? 'Project result' : target ? 'Colony plans' : heading) + ' · ' + line}>
             <span className="rw-byline"><strong>{heading}</strong>
-              {event && <small>{event.kind==='effect' ? 'Result' : event.kind==='decision' ? 'Decision' : 'Report'}
+              {event && <small>{watchTopic(event)}
                 {' · '}{eventClock(state,event).slice(-5)}</small>}
               {observation && !event && !background && <small>{eventClock(state,observation).slice(-5)}</small>}
               {background && <small>Paused</small>}

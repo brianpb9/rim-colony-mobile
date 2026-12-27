@@ -292,10 +292,13 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  care?: string;
   provision?: string;
   shiftPlan?: string;
   lesson?: string;
   play?: string;
+  triageReason?: string;
+  manualAid?: boolean;
   rescuePhase?: 'assigned' | 'departed' | 'treating' | 'evacuating';
   type:
     | 'idle'
@@ -973,6 +976,7 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  care?: import('./ai/care').Care;
   pantry?: import('./ai/provisions').Pantry;
   workshop?: import('./ai/apprentice').Workshop;
   living?: import('./ai/living').Living;

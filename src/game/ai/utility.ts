@@ -6,7 +6,7 @@ import { shiftBonus } from './deliberation';
 import { simulationRandom } from '../simulation';
 import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
-import { dispatch, recovering } from './rescue';
+import { dispatch, rankCare, recovering, urgentPatient } from './rescue';
 import { projectOnHold } from './projectWork';
 import { readyToHarvest } from '../harvest';
 import { planRest, restJobLabel } from '../character/rest';
@@ -403,7 +403,7 @@ export function chooseUtilityJob(
     }
   }
 
-  // 2. EMERGENCY RESCUE / TEND (Patient-reserved + Doctor priority + Bond/Savior +25 bonus!)
+  // 2. RESCUE / TEND. Social motivation may raise the job score, never override triage.
   const docPrio = getRolePriority(pawn, 'doctor');
   if (docPrio > 0) {
     const patients = state.pawns.filter(
@@ -415,17 +415,11 @@ export function chooseUtilityJob(
         !recovering(state, p) && (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
         !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
     );
-    patients.sort((a, b) => {
-      const aBond =
-        pawn.owedLifeTo === a.id || getRelation(state, pawn.id, a.id).opinion >= 45 ? 25 : 0;
-      const bBond =
-        pawn.owedLifeTo === b.id || getRelation(state, pawn.id, b.id).opinion >= 45 ? 25 : 0;
-      const aUrg = (a.downed ? 40 : 0) + a.bleeding * 80 + aBond;
-      const bUrg = (b.downed ? 40 : 0) + b.bleeding * 80 + bBond;
-      if (aUrg !== bUrg) return bUrg - aUrg;
-      return dist(pawn.x, pawn.y, a.x, a.y) - dist(pawn.x, pawn.y, b.x, b.y);
-    });
-    const downedAlly = patients[0];
+    const urgent = patients.some(urgentPatient);
+    // Emergency dispatch and the banner see all capable responders. Never
+    // let the first actor in the frame steal another doctor's assignment.
+    const care = rankCare(state, patients, urgent ? state.pawns : [pawn])[0];
+    const downedAlly = care?.candidate?.medic === pawn ? care.patient : undefined;
     if (downedAlly) {
       const rel = getRelation(state, pawn.id, downedAlly.id);
       const isOwedSavior = pawn.owedLifeTo === downedAlly.id;
@@ -446,7 +440,7 @@ export function chooseUtilityJob(
         : downedAlly.bleeding > 0.05
           ? `${downedAlly.name} is bleeding (Doctor priority ${docPrio})`
           : `${downedAlly.name} needs illness care (Doctor priority ${docPrio})`;
-      const medParts = [baseMedReason];
+      const medParts = [baseMedReason, care.reason];
       if (isOwedSavior || isDeepBond) {
         medParts.unshift(`Saving bonded ally / savior ${downedAlly.name}`);
       }
@@ -456,7 +450,7 @@ export function chooseUtilityJob(
         label: downedAlly.downed ? `Rescue ${downedAlly.name}` : `Tend ${downedAlly.name}`,
         score: urgent + bondBonus + mentorMed.bonus + (4 - docPrio) * 3,
         reason: medParts.join(' — '),
-        apply: () => dispatch(state, downedAlly, true, pawn),
+        apply: () => dispatch(state, downedAlly, true, pawn, false, care.reason),
       });
     }
   }

@@ -4,6 +4,7 @@
 // SCREEN=1 preflights a *copy* of each candidate using the exact frozen source.
 // All rejected projections go to candidates.jsonl and are never counted as playtests.
 const {chromium,webkit}=require('playwright-core');
+const {installFrameObserver,frameFiles}=require('./watch-frames.cjs');
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
 const [url,dir,start='95001',length='1800',speed='1']=process.argv.slice(2);
 const e=process.env;
@@ -73,12 +74,14 @@ function attach({length}) {
     else if(t-lastHeartbeat>=4.88){snap.type='heartbeat';lastHeartbeat=t;}
     else snap.type='sample';
     window.trace.push(snap);
-    if(!done)setTimeout(sample,Math.min(200,Math.max(15,(length-t)*1000)));
+    if(done)window.watchMeter.stop();
+    else setTimeout(sample,Math.min(200,Math.max(15,(length-t)*1000)));
   }
   const start=()=>{
     if (watch()?.dataset.mandate!=='hands-free') return;
     observer.disconnect();
     zero=performance.now();
+    window.watchMeter.start(zero);
     sample();
     window.initial=JSON.stringify(window.rimfrontQA());
   };
@@ -131,6 +134,8 @@ function attach({length}) {
         ua:await p.evaluate(()=>navigator.userAgent),device:require('node:os').type()+' '+require('node:os').release(),
         clock:new Date().toISOString(),preflight:!!e.SCREEN,resumed:!!e.RESUME};
       save('meta.json',meta);
+      const timing=frameFiles(dir);
+      await p.evaluate(installFrameObserver);
       await p.evaluate(attach,{length:+length});
       console.log('Activating',meta);
       await btn('Start hands-free').tap();
@@ -141,7 +146,8 @@ function attach({length}) {
       fs.writeFileSync(file('initial.json'),initial);
       let lastLog=-30;
       while(true){
-        const chunk=await p.evaluate(()=>window.trace.splice(0));
+        const {chunk,rows}=await p.evaluate(()=>({chunk:window.trace.splice(0),rows:window.watchMeter.drain()}));
+        timing.write(rows);
         if(chunk.length) {
           fs.appendFileSync(file('trace.jsonl'),chunk.map(x=>JSON.stringify(x)).join('\n')+'\n');
           const last=chunk.at(-1);
@@ -153,6 +159,7 @@ function attach({length}) {
         await p.waitForTimeout(1000);
       }
       save('final.json',await p.evaluate(()=>window.rimfrontQA()));
+      timing.finish();
       await ctx.close();fs.renameSync(await video.path(),file('screen.webm'));
       return;
     }

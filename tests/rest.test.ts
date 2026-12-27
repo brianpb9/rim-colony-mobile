@@ -185,6 +185,13 @@ export function runRestTests() {
     other.job = { type: 'rescue', label: 'Rescue', targetId: p.id, progress: 3.59 };
     s.pawns.push(other);
     stepSimulation(s, 0.1);
+    check(!p.downed && !isResting(p) && p.x === 5.5 && other.job.rescuePhase === 'evacuating',
+      'A legacy rescue must not jump to bed');
+    for (let i = 0; i < 100 && !isResting(p); i++) {
+      const x = p.x;
+      stepSimulation(s, 0.1);
+      check(Math.abs(p.x - x) < 0.5, 'Patient moved without a physical escort');
+    }
     check(!p.downed && isResting(p) && p.x === 15.5 && p.y === 10.5, 'Rescue failed to place patient');
     check(!p.path.length && restJobLabel(p) === 'Recovering in bed', 'Rescued patient kept stale path');
   }

@@ -1,6 +1,7 @@
+import { bedOfferState } from '../social/social';
 import { resolveArrivalEvent, resolveRaidNegotiation } from '../engine';
 import type { GameState } from '../types';
-import { handsFreeActive } from './living';
+import { allowsDemand, handsFreeActive, revokeTribute } from './living';
 
 // Store only the clocks. Invitations, rewards, ownership and expedition choices
 // stay with the subsystem that validates and resolves them, including on reload.
@@ -55,11 +56,33 @@ function registerOffers(s: GameState) {
   if (!timers.demand && !timers.arrival) delete s.eventWait;
 }
 
-// These are deadline outcomes, never player decisions. A demand cannot
-// authorize spending. An unanswered application has no exile or gift effects.
+// Explicit one-use authority is separate from the deadline fallback. Spend
+// through the normal parley command so the actual raiders must withdraw.
+function tryTribute(s: GameState) {
+  const demand = s.pendingRaidNegotiation;
+  if (!s.living || !demand || typeof demand.id !== 'string' || !demand.id.trim() ||
+      !Number.isSafeInteger(demand.raiderCount) || !allowsDemand(s,demand.id) ||
+      s.eventWait?.demand?.id !== demand.id || s.eventWait.demand.until <= s.gameTime) return;
+  const amount = demand.demandSilver;
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 175 ||
+      !Number.isFinite(s.resources.silver) || s.resources.silver - amount < 75) return;
+  const attackers = s.pawns.filter(p=>p.faction==='raider' && !p.dead && !p.downed &&
+    !p.fleeing && !p.awayOnExpeditionId).length;
+  if (attackers < 4 || demand.raiderCount < 4) return;
+  if (!resolveRaidNegotiation(s,true)) return;
+  revokeTribute(s);
+  const reason = attackers + ' active raiders. One payment authorized for this session.';
+  s.living.tributeReceipt = {session:s.living.sessions, demand:demand.id,amount,
+    balance:s.resources.silver,reason};
+  (s.eventHistory ??= []).unshift({id:demand.id+'-payment',day:s.day,hour:s.hour,severity:'warn',
+    title:'Paid '+amount+' silver to protect the camp',detail:reason+' '+s.resources.silver+' silver left.'});
+  if (s.eventHistory.length>60) s.eventHistory.length=60;
+}
+
 export function stepOffers(s: GameState) {
   if (!handsFreeActive(s) || (!s.pendingEvent && !s.pendingRaidNegotiation && !s.eventWait)) return;
   registerOffers(s);
+  tryTribute(s);
   if ((s.eventWait?.demand?.until ?? Infinity) <= s.gameTime) resolveRaidNegotiation(s, 'expired');
   if ((s.eventWait?.arrival?.until ?? Infinity) <= s.gameTime) resolveArrivalEvent(s, 'expired');
 }
@@ -70,7 +93,8 @@ export function eventInbox(s: GameState): InboxItem[] {
   const list: InboxItem[] = [];
   const demand = s.pendingRaidNegotiation;
   if (demand) list.push({id:demand.id, kind:'raid', title:'Tribute demand',
-    detail:'Defend the camp. No silver will be paid.', deadline:s.eventWait?.demand?.until});
+    detail:allowsDemand(s,demand.id) ? 'One payment allowed for 4+ raiders. Keep 75 silver.' :
+      'Defend the camp. No silver will be paid.', deadline:s.eventWait?.demand?.until});
   const arrival = s.pendingEvent;
   if (arrival) list.push({id:arrival.id, kind:'arrival', title:arrival.title,
     detail:arrival.kind === 'traveler_offer' ? 'Visitor profile' : 'Without an invitation they will move on.',
@@ -103,7 +127,7 @@ export function eventInbox(s: GameState): InboxItem[] {
   const plea = s.owedLifeArc;
   if (plea?.stage === 'quest_offered') list.push({id:plea.id,kind:'quest',
     title:plea.savedName + ' asks for help',detail:'No rescue trip will launch without you.'});
-  for (const offer of s.reciprocityOffers ?? []) if (offer.status === 'pending')
+  for (const offer of s.reciprocityOffers ?? []) if (offer.status === 'pending' && bedOfferState(s,offer) === 'ready')
     list.push({id:offer.id,kind:'favor',title:offer.helperName+' offers help',detail:offer.reason});
   return list;
 }

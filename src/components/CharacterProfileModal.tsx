@@ -1,7 +1,7 @@
 import { hasArrived } from '../game/character/journey';
 import { professionOf, limitationOf } from '../game/crew';
 import { residents } from '../game/world/leadership';
-import { recovering, rescueLabel } from '../game/ai/rescue';
+import { recovering, rescueLabel, urgentPatient } from '../game/ai/rescue';
 import { restJobLabel, isResting } from '../game/character/rest';
 import { buildCoalescedTimelineMemories } from '../game/story/profileTimeline';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -737,7 +737,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     pawn.medicalRecoveryUntil && pawn.medicalRecoveryUntil > state.gameTime
       ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
       : 0;
-  const rescue = isAliveColony && pawn.downed && !journey ? rescueLabel(state, pawn) : null;
+  const rescue = isAliveColony && !journey && urgentPatient(pawn) ? rescueLabel(state, pawn) : null;
   const needsMedical =
     isAliveColony &&
     (pawn.downed || pawn.bleeding > 0 || pawn.hp < pawn.maxHp || Boolean(pawn.illness));
@@ -1303,10 +1303,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </button>
                   )}
 
-                  {isAliveColony && pawn.downed && !journey && (
+                  {rescue && (
                     <button
                       type="button"
-                      disabled={!rescue?.button}
+                      disabled={!rescue.button}
                       onClick={() => {
                         if (rescue?.button && commandRescuePawn(state, pawn.id, rescue.button === 'Release one medic')) onMutate();
                       }}
@@ -1572,10 +1572,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               {isAliveColony && !journey && (
                 <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-2">
                   <div className="flex flex-wrap gap-2">
-                    {pawn.downed && (
+                    {rescue && (
                       <button
                         type="button"
-                        disabled={!rescue?.button}
+                        disabled={!rescue.button}
                         onClick={() => {
                           if (rescue?.button && commandRescuePawn(state, pawn.id, rescue.button === 'Release one medic')) onMutate();
                         }}

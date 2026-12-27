@@ -1,3 +1,4 @@
+import { reportedSide } from './readiness';
 import { handsFreeActive } from './living';
 import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../constants';
@@ -199,7 +200,7 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
   const q = survey(s, radius);
   // The public after-action report is a past observation. Never query the
   // storyteller for a future spawn. A different approach can still surprise us.
-  const edge=goal==='sandbag' && handsFreeActive(s) ? s.postRaidProposal?.edge : undefined;
+  const edge=goal==='sandbag' && handsFreeActive(s) ? reportedSide(s) ?? s.postRaidProposal?.edge : undefined;
   const ranked: (Point & { score: number })[] = [];
   for (let y = 1; y < s.height - 1; y++)
     for (let x = 1; x < q.w - 1; x++) {

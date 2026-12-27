@@ -1,4 +1,6 @@
+import { releaseOutfit } from './readiness';
 import { markGridDirty } from '../colonyIndex';
+import { releaseCare } from './care';
 import { endEmergencyOrders } from './defense';
 import type { Project } from './planTypes';
 import { isAtCamp } from '../character/journey';
@@ -36,6 +38,8 @@ export interface Living {
   serial: number;
   sessions: number;
   keepAwake?: boolean;
+  readiness?: import('./readiness').Readiness;
+  tributeReceipt?: {session:number; demand:string; amount:number; balance:number; reason:string};
   events: LivingEvent[];
   disabled?: boolean;
 }
@@ -43,6 +47,19 @@ export interface Living {
 // Authority is deliberately out of the save. A copy, a restored backup, and a
 // cold start all require a new explicit grant. Camera state never grants one.
 const grants = new WeakMap<GameState, string>();
+// Silver permission expires with this specific live session. A receipt in
+// a saved game can explain a payment, but can never authorize another one.
+const tribute = new WeakMap<GameState, {existing?: string}>();
+export function tributeAvailable(s: GameState) {
+  return handsFreeActive(s) && tribute.has(s);
+}
+export function revokeTribute(s: GameState) {
+  tribute.delete(s);
+}
+export function allowsDemand(s: GameState, demand: string) {
+  return tributeAvailable(s) && tribute.get(s)?.existing !== demand &&
+    s.living?.tributeReceipt?.demand !== demand;
+}
 function journal(s: GameState): Living {
   if (s.living?.version !== 1 || !Array.isArray(s.living.events))
     s.living = {version:1, serial:0, sessions:0, events:[]};
@@ -54,11 +71,12 @@ export function handsFreeAvailable(s: GameState): boolean {
 export function handsFreeActive(s: GameState): boolean {
   return grants.has(s) && handsFreeAvailable(s);
 }
-export function startHandsFree(s: GameState): boolean {
+export function startHandsFree(s: GameState, options?: {tribute?:boolean}): boolean {
   if (!handsFreeAvailable(s) || !s.autonomy || s.pendingEvent?.kind==='traveler_offer') return false;
   if (grants.has(s)) return true;
   const log = journal(s);
   grants.set(s, 'mandate-' + (++log.sessions));
+  if (options?.tribute === true) tribute.set(s,{existing:s.pendingRaidNegotiation?.id});
   s.simulation ??= {rng:(s.mapSeed ?? s.storyPrototypes?.seed ?? Math.trunc(1000*s.gameTime)) >>> 0, sequence:0, remainder:0};
   for (const p of s.autonomy.projects) {
     if (p.status==='paused' && p.sessionHeld && (s.autonomy.policy.overrides[p.goal]??'delegate')==='delegate') {
@@ -98,6 +116,8 @@ export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' 
 // An unpaid wood order belongs to the temporary grant. Release only its
 // own marks. Paid construction retains its tile progress and its receipt.
 export function releaseSessionWork(s:GameState) {
+  releaseCare(s);
+  releaseOutfit(s);
   const a=s.autonomy;
   if (!a || !s.living?.sessions) return;
   for (const p of a.projects) {
@@ -122,6 +142,7 @@ export function releaseSessionWork(s:GameState) {
   a.nextCheck=0;
 }
 export function endHandsFree(s: GameState) {
+  revokeTribute(s);
   if (grants.delete(s)) {
     endEmergencyOrders(s);
     releaseSessionWork(s);

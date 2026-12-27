@@ -5,10 +5,18 @@ import type { Point, Project } from '../game/ai/planTypes';
 import { isAtCamp } from '../game/character/journey';
 import { SECONDS_PER_DAY, TECH_TREE } from '../game/constants';
 
+// Work can begin in an adjacent cell before the movement queue empties.
+// Match the engine's interaction radius. A remaining waypoint is not
+// evidence that the worker is still travelling.
+function outsideReach(pawn: Pawn) {
+  const {targetX:x,targetY:y}=pawn.job;
+  return x==null || y==null ? !!pawn.path.length : Math.hypot(x+.5-pawn.x,y+.5-pawn.y)>1.55;
+}
+
 export function watchActivity(pawn: Pawn) {
   if (pawn.path.length && pawn.job.type==='eat') return 'Walking to eat';
-  if (pawn.path.length && pawn.job.type === 'chop') return 'Walking to the tree';
-  if (pawn.path.length && pawn.job.type === 'build') return 'Walking to the site';
+  if (pawn.path.length && outsideReach(pawn) && pawn.job.type === 'chop') return 'Walking to the tree';
+  if (pawn.path.length && outsideReach(pawn) && pawn.job.type === 'build') return 'Walking to the site';
   return restJobLabel(pawn);
 }
 
@@ -17,15 +25,29 @@ export function watchActivity(pawn: Pawn) {
 export function watchObservation(state: GameState, pawn: Pawn) {
   const job = pawn.job;
   const topic = state.research.activeTech;
-  if (job.type==='research' && topic && !state.research.unlocked[topic]) {
+  if (job.type==='research') {
+    const located=job.targetX!=null && job.targetY!=null;
+    if (located && state.tiles[job.targetY!]?.[job.targetX!]?.structure?.type!=='research_bench')
+      return 'Research paused · Desk unavailable';
+    if (located && !topic) return 'Waiting for a research topic';
+    if (located && topic && state.research.unlocked[topic]) return 'Research complete';
+    if (!topic || state.research.unlocked[topic]) return watchActivity(pawn);
     const tech = TECH_TREE.find(t=>t.id===topic);
     const progress = state.research.progress[topic];
     if (tech && Number.isFinite(progress)) {
-      const prefix = pawn.path.length ? 'To the desk' : 'Studying';
+      if (tech.requires?.some(id=>!state.research.unlocked[id])) return 'Research paused · Prerequisite missing';
+      if (outsideReach(pawn) && !pawn.path.length) return 'Research paused · Checking the route';
+      const prefix = outsideReach(pawn) ? 'To the desk' : located && !job.progress ? 'At the desk' : 'Studying';
       return prefix+' · '+tech.name+' '+Math.floor(100*progress/tech.cost)+'%';
     }
   }
-  if (job.type==='socialize' && job.targetId && !job.lesson && !pawn.path.length) {
+  if (job.type==='eat' && job.targetX!=null && job.targetY!=null) {
+    const table=state.tiles[job.targetY]?.[job.targetX]?.structure?.type==='table';
+    if (pawn.path.length) return table?'Walking to the table':'Walking to eat';
+    if (!table) return 'Eating';
+    if (Math.hypot(pawn.x-job.targetX-.5,pawn.y-job.targetY-.5)>=1.65) return 'Waiting for a seat';
+  }
+  if (job.type==='socialize' && job.targetId && !job.lesson && !job.care && !pawn.path.length) {
     const peer = present(state,job.targetId);
     const favor = state.workshop?.favors[pawn.id];
     if (peer && !peer.downed && favor?.teacher===peer.id && Math.hypot(peer.x-pawn.x,peer.y-pawn.y)<=2.9) {
@@ -40,8 +62,44 @@ export function watchObservation(state: GameState, pawn: Pawn) {
   return label;
 }
 
+// Show a quote only while the matching plan still exists. Work already
+// charged uses its own paid flag. No future yields are credited here.
+export function watchCost(s:GameState,event?:LivingEvent) {
+  if (!event) return;
+  const project=s.autonomy?.projects.find(p=>p.id===event.plan && p.status!=='cancelled');
+  if (project) {
+    const {wood,steel,stone}=project.cost;
+    const parts=[wood && wood+' wood',steel && steel+' steel',stone && stone+' stone'].filter(Boolean);
+    if (parts.length) return (project.paid?'Paid · ':'Quote · ')+parts.join(', ');
+  }
+  if (event.plan.startsWith('research-')) {
+    const topic=TECH_TREE.find(t=>event.plan==='research-'+t.id);
+    if (topic) return topic.name+' · '+Math.floor(s.research.progress[topic.id]??0)+' / '+topic.cost+' RP';
+  }
+  if (event.plan.startsWith('favor-')) return 'A shift away from my own tasks.';
+  if (event.plan.startsWith('practice-')) return '6 seconds together, away from work.';
+  if (event.plan.startsWith('outfit-')) {
+    const receipt = s.living?.events.find(e=>e.plan===event.plan && e.kind==='effect' && e.action==='prepare');
+    if (receipt && receipt.id!==event.id) return receipt.text;
+    if (!receipt && s.living?.readiness?.order?.plan===event.plan) {
+      const choice=s.living.events.find(e=>e.id===s.living?.readiness?.order?.decision)?.choice;
+      if (choice==='vest') return 'Quote · 15 steel';
+      if (choice==='charge_rifle') return 'Quote · 55 steel';
+      if (choice==='rifle') return 'Quote · 32 steel, 12 wood';
+    }
+  }
+}
+
+export function watchTopic(e:LivingEvent) {
+  if (e.kind==='effect') return 'Result';
+  if (e.plan.startsWith('kin-')) return 'Family';
+  if (e.plan.startsWith('favor-')) return 'Watch duty';
+  if (e.plan.startsWith('outfit-')) return 'Defense';
+  return e.kind==='decision' ? 'Decision' : 'Report';
+}
+
 export interface Scene {
-  observation?: {sim:number; label:string};
+  observation?: {sim:number; label:string; job:Pawn['job']['type']};
   focus?: string;
   event?: LivingEvent;
   companion?: string;
@@ -76,8 +134,11 @@ export function eventClock(state: GameState, event: Pick<LivingEvent,'sim'>) {
 }
 
 export const crewHere = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
-const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','protect'].includes(e.action ?? '');
-const importance = (e: LivingEvent) => urgent(e) ? 10 : e.memory ? 8 : e.debate ? 7 :
+const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','protect','tribute'].includes(e.action ?? '');
+const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('kin-') ? 15 :
+  e.plan.startsWith('favor-') ? 13 : e.plan.startsWith('outfit-') ? 12 :
+  e.plan.startsWith('research-') && (e.debate || e.kind==='effect') ? 12 :
+  e.memory ? 8 : e.debate ? 7 :
   e.action === 'assign' ? 2 : ['share','repair','train'].includes(e.action ?? '') ? 6 :
   e.kind === 'effect' ? 5 : e.kind === 'decision' ? 3 : 1;
 const score = (p: Pawn) => {
@@ -122,7 +183,8 @@ export class WatchDirector {
     const start = this.latest ? events.findIndex(e => e.id === this.latest) : -1;
     for (const event of events.slice(start+1)) {
       if (!event.text?.trim() || s.gameTime-event.sim > 25) continue;
-      if (this.seen.has(event.text) || this.queue.some(b => b.event.text === event.text)) continue;
+      if (this.seen.has(event.actor+'|'+event.text) || this.queue.some(b =>
+        b.event.actor===event.actor && b.event.text===event.text)) continue;
       this.queue.push({event,received:this.clock});
     }
     this.latest = events.at(-1)?.id;
@@ -149,7 +211,7 @@ export class WatchDirector {
       b.event.sim <= beat.event.sim && (beat.event.kind === 'effect' ||
         (beat.event.kind === 'decision' && b.event.kind === 'fact'))));
     const e = beat.event;
-    this.seen.set(e.text,this.clock);
+    this.seen.set(e.actor+'|'+e.text,this.clock);
     this.readUntil = this.clock + Math.min(6,Math.max(3,1.75+e.text.length/28));
     return e;
   }
@@ -171,7 +233,7 @@ export class WatchDirector {
       this.cut = this.clock;
       if (focus) this.recent = [focus.id,...this.recent.filter(id => id !== focus.id)].slice(0,3);
     }
-    const observation = !event && focus ? {sim:s.gameTime,
+    const observation = !event && focus ? {sim:s.gameTime,job:focus.job.type,
       label:watchObservation(s,focus)} : undefined;
     // Quick successive utility jobs can change in just a few frames at 3×.
     // Keep a timestamped observation readable instead of flashing labels.

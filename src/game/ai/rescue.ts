@@ -1,5 +1,5 @@
 import { handsFreeActive } from './living';
-import { takePlayerControl } from './defense';
+import { allowTreatmentSupply, takePlayerControl } from './defense';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
 import { getPawnImpairment, hasLineOfSight, criticalBloodLoss } from '../engine';
@@ -45,13 +45,20 @@ function able(s: GameState, p: Pawn) {
 function contact(s: GameState, a: Point, b: Point) {
   if (distance(a, b) > 1.6) return false;
   const x = Math.floor(a.x), y = Math.floor(a.y), u = Math.floor(b.x), v = Math.floor(b.y);
+  // Two actors can be within reach on opposite edges of a narrow tile.
+  // A wall between them still blocks first aid.
+  if (Math.abs(x-u) > 1 || Math.abs(y-v) > 1) {
+    const between = s.tiles[Math.floor((a.y+b.y)/2)]?.[Math.floor((a.x+b.x)/2)];
+    if (!between || !isTileWalkable(between) || between.fire) return false;
+  }
   return x === u || y === v || (isTileWalkable(s.tiles[y][u]) && isTileWalkable(s.tiles[v][x]));
 }
 
 function danger(s: GameState, pt: Point, threats: Pawn[]) {
-  return (tile(s, pt)?.fire ?? 0) > 0 || threats.some(h => {
+  const here = tile(s, pt);
+  return !here || !isTileWalkable(here) || (here.fire ?? 0) > 0 || threats.some(h => {
     const weapon = WEAPONS[h.weapon];
-    const reach = weapon.melee ? 3 : weapon.range;
+    const reach = weapon.melee ? 3 : weapon.range + (h.raiderRole === 'sniper' ? 1.5 : 0);
     return distance(h, pt) <= reach && hasLineOfSight(s, h.x, h.y, pt.x, pt.y);
   });
 }
@@ -64,6 +71,7 @@ function route(s: GameState, start: Point, target: Point, threats: Pawn[], exact
   const path = findPath(s, start.x, start.y, target.x, target.y, { faction: 'colony', maxIterations: s.width * s.height });
   if (!path.length && tile(s, start) === tile(s, target)) path.push({x: target.x, y: target.y});
   if (!path.length) return null;
+  if (exact && !arrived(path[path.length - 1])) path.push({x: target.x, y: target.y});
   if (path.length > 1 && arrived(path[path.length - 2])) path.pop();
   if (arrived(path[path.length - 1]) && path.every(pt => !danger(s, pt, threats))) return path;
   const w = s.width;
@@ -91,14 +99,16 @@ function route(s: GameState, start: Point, target: Point, threats: Pawn[], exact
   return null;
 }
 
-function duration(s: GameState, p: Pawn, path: Point[], progress = 0) {
+function duration(s: GameState, p: Pawn, path: Point[], progress = 0, start: Point = p) {
   let seconds = 0;
   const speed = 3.1 * getPawnImpairment(p).moveMult * (p.trait === 'Fast Walker' ? 1.22 : 1) *
     (p.hasBionic ? 1.3 : 1) * ((s.rallyUntil ?? 0) > s.gameTime ? 1.25 : 1);
-  let cur: Point = p;
+  let cur = start;
   for (const next of path) {
     const cost = Math.min(2.4, Math.max(0.75, getTileMoveCost(tile(s, cur))));
-    seconds += distance(cur, next) * cost / speed;
+    const shortcut = s.firstLight?.shortcutTiles?.some(t =>
+      t.x === Math.floor(cur.x) && t.y === Math.floor(cur.y));
+    seconds += distance(cur, next) * cost / (speed * (shortcut ? 1.22 : 1));
     cur = next;
   }
   return seconds + Math.max(0, 3.6 - progress) / treatmentRate(s, p);
@@ -110,9 +120,11 @@ export function treatmentRate(s: GameState, p: Pawn) {
 
 export function reserveMedic(s: GameState) {
   const threats = s.pawns.filter(armed);
-  return s.pawns.filter(p => able(s, p) && !danger(s, p, threats) && p.drafted && !p.draftAttackId && !isMedical(p) &&
+  const team = s.pawns.filter(p => able(s, p) && !danger(s, p, threats) && p.drafted && !p.draftAttackId && !isMedical(p) &&
     (p.job.type === 'idle' || p.job.type === 'attack' || p.job.label === 'Taking cover!'))
-    .sort((a, b) => b.skills.medical - a.skills.medical || a.id.localeCompare(b.id))[0];
+    .sort((a, b) => b.skills.medical - a.skills.medical || a.id.localeCompare(b.id));
+  const waiting = s.pawns.filter(p => urgentPatient(p) && !activeMedic(s,p));
+  return waiting.length ? rankCare(s, waiting, team, true)[0]?.candidate?.medic : team[0];
 }
 
 export function rescueWatch(s: GameState) {
@@ -133,25 +145,40 @@ export function releaseMedic(s: GameState) {
 }
 
 export function activeMedic(s: GameState, patient: Pawn) {
-  return s.pawns.find(p => p.id !== patient.id && isMedical(p) && p.job.targetId === patient.id &&
-    !p.drafted && able(s, p));
+  return s.pawns.filter(p => p.id !== patient.id && isMedical(p) && p.job.targetId === patient.id &&
+    !p.drafted && able(s, p) && (p.job.manualAid !== false || authorized(s,p))).sort((a,b) => Number(!!b.job.manualAid) - Number(!!a.job.manualAid) ||
+      (b.job.progress ?? 0) - (a.job.progress ?? 0) || a.id.localeCompare(b.id))[0];
+}
+
+function authorized(s: GameState, p: Pawn) {
+  return s.rescueWatch?.reserveId === p.id || (p.roles.doctor && p.priorities?.doctor !== 0);
 }
 
 function eligible(s: GameState, patient: Pawn, p: Pawn, manual: boolean) {
   if (p.id === patient.id || !able(s, p) || isMedical(p)) return false;
   if (p.drafted) return manual && !p.draftAttackId && (p.job.type === 'idle' || p.job.type === 'attack' || p.job.label === 'Taking cover!');
   if (p.job.type === 'move' || p.job.type === 'firefight') return false;
-  return manual || s.rescueWatch?.reserveId === p.id || (p.roles.doctor && p.priorities?.doctor !== 0);
+  return manual || authorized(s,p);
 }
 
 function compare(a: Dispatch, b: Dispatch) {
   return Number(a.medic.drafted) - Number(b.medic.drafted) ||
-    a.seconds - b.seconds || a.medic.id.localeCompare(b.medic.id);
+    Number(a.medic.bleeding > 0) - Number(b.medic.bleeding > 0) ||
+    a.seconds - b.seconds || (a.medic.priorities?.doctor ?? 2) - (b.medic.priorities?.doctor ?? 2) ||
+    a.medic.id.localeCompare(b.medic.id);
 }
 
 type Assessment = { candidate?: Dispatch; reason: string };
 export function assessRescue(s: GameState, patient: Pawn, automatic = false, only?: Pawn): Assessment {
   if (!local(patient) || (!patient.downed && recovering(s, patient))) return { reason: 'Stable' };
+  // The manual button should offer the same responder the clinical queue
+  // selected, unless only a player-authorized release could make it in time.
+  if (!only && !automatic && urgentPatient(patient) && !activeMedic(s,patient)) {
+    const cases = s.pawns.filter(p => urgentPatient(p) && !activeMedic(s,p));
+    const auto = rankCare(s, cases).find(r => r.patient === patient)?.candidate;
+    const pick = auto ?? rankCare(s, cases, s.pawns, true).find(r => r.patient === patient)?.candidate;
+    if (pick) only = pick.medic;
+  }
   const candidates = (only ? [only] : s.pawns).filter(p => eligible(s, patient, p, !automatic));
   if (!candidates.length) return { reason: 'No available rescuer at camp' };
   const threats = s.pawns.filter(armed);
@@ -168,11 +195,13 @@ export function assessRescue(s: GameState, patient: Pawn, automatic = false, onl
     const candidate = { medic, path, seconds };
     if (!best || compare(candidate, best) < 0) best = candidate;
   }
-  if (!best) return {reason: drafted + (late ? 'Too late on foot · use a medkit' : 'No safe route')};
+  if (!best) return {reason: drafted + (late
+    ? 'Too late on foot' + (s.resources.medicine >= 1 ? ' · use a medkit' : ' · no medicine')
+    : 'No safe route')};
   return {candidate: best, reason: drafted + best.medic.name + ' · ~' + secondsAtSpeed(s,best.seconds) + 's if sent'};
 }
 
-function assign(s: GameState, patient: Pawn, {medic, path}: Dispatch) {
+function assign(s: GameState, patient: Pawn, {medic, path}: Dispatch, reason: string, manual: boolean) {
   if (medic.drafted) {
     medic.drafted = false;
     medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
@@ -181,22 +210,25 @@ function assign(s: GameState, patient: Pawn, {medic, path}: Dispatch) {
   medic.path = path;
   medic.job = {
     type: patient.downed ? 'rescue' : 'tend', targetId: patient.id,
+    manualAid: manual, triageReason: reason,
     targetX: Math.floor(patient.x), targetY: Math.floor(patient.y),
     progress: 0, progressMax: 3.6, rescuePhase: 'assigned', label: 'Assigned to ' + patient.name,
   };
 }
 
-export function dispatch(s: GameState, patient: Pawn, automatic: boolean, only?: Pawn, releaseDrafted = false) {
+export function dispatch(s: GameState, patient: Pawn, automatic: boolean, only?: Pawn, releaseDrafted = false, reason?: string) {
   if (activeMedic(s, patient)) return false;
   const {candidate} = assessRescue(s, patient, automatic, only);
   if (!candidate || (candidate.medic.drafted && !releaseDrafted)) return false;
-  assign(s, patient, candidate);
+  const manual = !automatic && !only;
+  assign(s, patient, candidate, reason ?? (manual ? 'Player order' : 'First available aid'), manual);
   return true;
 }
 
 export function rescueLabel(s: GameState, patient: Pawn) {
   const medic = activeMedic(s, patient);
-  if (medic) return {text: medic.job.label + ' · ' + medic.name, helper: medic, button: null};
+  if (medic) return {text: [medic.job.label, medic.name, medic.job.triageReason].filter(Boolean).join(' · '),
+    helper: medic, button: null};
   const {candidate, reason} = assessRescue(s, patient);
   return {text: reason, helper: candidate?.medic,
     button: candidate ? (candidate.medic.drafted ? 'Release one medic' : 'Rescue') : null};
@@ -216,9 +248,12 @@ export function checkApproach(s: GameState, medic: Pawn, patient: Pawn) {
   const job = medic.job;
   const threats = s.pawns.filter(armed);
   if (danger(s, medic, threats) || danger(s, patient, threats)) return false;
+  job.targetX = Math.floor(patient.x);
+  job.targetY = Math.floor(patient.y);
   if (contact(s, medic, patient)) {
+    if (duration(s, medic, [], job.progress) >= bloodSeconds(patient)) return false;
     medic.path = [];
-    if (job.rescuePhase) job.rescuePhase = 'treating';
+    job.rescuePhase = 'treating';
     job.label = 'Treating ' + patient.name;
     return true;
   }
@@ -230,7 +265,7 @@ export function checkApproach(s: GameState, medic: Pawn, patient: Pawn) {
     medic.path = next;
   }
   if (duration(s, medic, medic.path, job.progress) >= bloodSeconds(patient)) return false;
-  if (job.rescuePhase) job.rescuePhase = 'departed';
+  job.rescuePhase = 'departed';
   job.label = 'On the way to ' + patient.name;
   return true;
 }
@@ -243,14 +278,101 @@ export function evacuationPath(s: GameState, medic: Pawn, target: Point) {
 
 export function estimateAid(s: GameState, medic: Pawn) {
   const patient = s.pawns.find(p => p.id === medic.job.targetId);
-  const path = patient && !medic.path.length && !contact(s, medic, patient)
-    ? route(s, medic, patient, s.pawns.filter(armed), false) : medic.path;
-  return path ? duration(s, medic, path, medic.job.progress) : Infinity;
+  return patient ? currentRoute(s, medic, patient, s.pawns.filter(armed))?.seconds ?? Infinity : Infinity;
 }
 
 export function byUrgency(a: Pawn, b: Pawn) {
   return bloodSeconds(a) - bloodSeconds(b) || Number(b.downed) - Number(a.downed) ||
     a.hp / a.maxHp - b.hp / b.maxHp || a.id.localeCompare(b.id);
+}
+
+// A candidate has already passed the permission, exposure, route and deadline
+// checks. Neither the route estimate nor a supply preview claims or spends anything.
+function secondArrival(s: GameState, first: Dispatch, patient: Pawn, threats: Pawn[]) {
+  const start = first.path[first.path.length - 1] ?? first.medic;
+  const path = route(s, start, patient, threats, false);
+  if (!path) return Infinity;
+  // Jobs complete on separate simulation ticks.
+  return first.seconds + 1 / 30 + duration(s, first.medic, path, 0, start);
+}
+
+function currentRoute(s: GameState, medic: Pawn, patient: Pawn, threats: Pawn[]): Dispatch | undefined {
+  if (danger(s, medic, threats) || danger(s, patient, threats)) return;
+  const path = route(s, medic, patient, threats, false);
+  if (path) return {medic, path, seconds: duration(s, medic, path, medic.job.progress)};
+}
+
+// Score complete first actions against the same set of reachable casualties.
+// Pairwise comparisons of "would B survive after A?" are not transitive.
+// With several casualties this is two steps of lookahead, not a global schedule.
+export function rankCare(s: GameState, patients: Pawn[], team = s.pawns, release = false, reconsider?: Pawn) {
+  if (!patients.length) return [];
+  const threats = s.pawns.filter(armed);
+  const rows = patients.map(patient => {
+    const incumbent = activeMedic(s, patient);
+    const choices: Dispatch[] = [];
+    if (incumbent && incumbent.job.rescuePhase !== 'evacuating') {
+      const current = currentRoute(s, incumbent, patient, threats);
+      if (current && current.seconds < bloodSeconds(patient)) choices.push(current);
+    } else if (!incumbent) {
+      for (const responder of team) {
+        const medic: Pawn = responder === reconsider
+          ? {...responder, job:{type:'idle', label:'Available'}} : responder;
+        const {candidate} = assessRescue(s, patient, !release, medic);
+        if (candidate) choices.push({...candidate, medic: responder});
+      }
+    }
+    const emergency = urgentPatient(patient);
+    const deadline = emergency ? bloodSeconds(patient) : Infinity;
+    const tier = emergency && patient.bleeding > 0 ? 0 : patient.downed ? 1 : 2;
+    return {patient, choices, incumbent, deadline, tier};
+  });
+  const ranked = rows.map(row => {
+    const {patient, choices, incumbent, deadline, tier} = row;
+    const options = choices.map(candidate => {
+      let losses = 0;
+      for (const other of rows) {
+        if (other === row || !Number.isFinite(other.deadline) || !other.choices.length ||
+            other.choices.some(c => c.medic !== candidate.medic)) continue;
+        if (secondArrival(s, candidate, other.patient, threats) >= other.deadline) losses++;
+      }
+      return {candidate, losses};
+    }).sort((a,b) => a.losses - b.losses || compare(a.candidate, b.candidate));
+    const candidate = options[0]?.candidate;
+    const losses = options[0]?.losses ?? 0;
+    const medic = candidate?.medic;
+    const bond = !!medic && (medic.owedLifeTo === patient.id ||
+      (s.relationships?.[medic.id]?.[patient.id]?.opinion ?? 0) >= 45);
+    const supply = !!medic && s.resources.medicine >= 1 && allowTreatmentSupply(s, medic, false);
+    // Medicine improves recovery, but a bandage arrests bleeding in the same time.
+    const score = patient.bleeding * 80 + (bond ? 25 : 0);
+    const stable = !patient.downed && recovering(s, patient);
+    const available = candidate ? 0 : stable ? 2 : 1;
+    return {patient, candidate, losses, deadline, tier, available, score, bond, supply, incumbent, reason:''};
+  });
+  ranked.sort((a,b) => a.available - b.available || a.tier - b.tier ||
+    a.losses - b.losses || a.deadline - b.deadline || b.score - a.score ||
+    (a.candidate?.seconds ?? Infinity) - (b.candidate?.seconds ?? Infinity) || byUrgency(a.patient,b.patient));
+  for (const r of ranked) {
+    const same = ranked.filter(other => other !== r && other.candidate && other.tier === r.tier);
+    const reason = same.some(o => o.losses > r.losses) ? 'More lives within reach' :
+      r.bond && same.some(o => o.deadline === r.deadline && o.losses === r.losses) ? 'Safe tie · close bond' :
+      r.tier === 0 ? (same.some(o => o.deadline > r.deadline) ? 'Less time left' : 'Urgent bleeding') :
+      r.tier === 1 ? 'Needs help up' : 'Needs care';
+    r.reason = r.incumbent?.job.triageReason ?? (reason + (r.supply ? '' : ' · bandage only'));
+  }
+  return ranked;
+}
+
+// Switch only if another casualty would otherwise miss a reachable deadline.
+// A new bond, a tie or a small ETA change never resets work. Player orders win.
+function reconsiderAid(s: GameState, medic: Pawn, patient: Pawn, waiting: Pawn[]) {
+  if (medic.job.manualAid || medic.job.rescuePhase === 'evacuating' || (medic.job.progress ?? 0) >= 3.1) return;
+  const ranked = rankCare(s, [patient,...waiting], [medic], false, medic);
+  const next = ranked[0], current = ranked.find(r => r.patient === patient)!;
+  if (next.patient === patient || !next.candidate || next.tier !== 0 ||
+      (current.candidate && next.losses >= current.losses)) return;
+  assign(s, next.patient, next.candidate, 'New bleeding deadline', false);
 }
 
 // Do not pathfind for a whole colony on every frame while an exit is sealed.
@@ -278,17 +400,34 @@ export function coordinateAid(s: GameState) {
   for (const medic of s.pawns) {
     if (!local(medic) || !isMedical(medic)) continue;
     const patient = s.pawns.find(p => p.id === medic.job.targetId);
-    if (!patient || !local(patient) || assigned.has(patient.id) || medic.drafted || !able(s, medic) ||
+    if (!patient || !local(patient) || activeMedic(s,patient) !== medic ||
         (medic.job.rescuePhase !== 'evacuating' && !patient.downed && recovering(s, patient))) {
       stop(medic);
     } else assigned.add(patient.id);
   }
-  const waiting = casualties.filter(p => !assigned.has(p.id) && (p.downed || p.bleeding > 0)).sort(byUrgency);
+  const waiting = casualties.filter(p => !assigned.has(p.id) && (p.downed || p.bleeding > 0));
   if (!waiting.length) { retry.delete(s); return; }
-  const key = [s.gridVersion, ...waiting.map(p => p.id), 'responders', ...s.pawns.filter(p =>
-    armed(p) || (able(s,p) && !p.drafted && !isMedical(p))).map(p => p.id)].join('|');
+  const key = [s.gridVersion, ...waiting.map(p => p.id + '@' + Math.floor(p.x) + '/' + Math.floor(p.y)), 'responders', ...s.pawns.filter(p =>
+    armed(p) || (able(s,p) && !p.drafted && authorized(s,p) && !isMedical(p) &&
+      p.job.type !== 'move' && p.job.type !== 'firefight')).map(p => p.id)].join('|');
   const last = retry.get(s);
   if (last && last.key === key && last.at > s.gameTime) return;
   retry.set(s, { key, at: s.gameTime + 0.4 });
-  for (const p of waiting) dispatch(s, p, true);
+  let open = waiting;
+  while (open.length) {
+    const option = rankCare(s, open)[0];
+    if (!option.candidate) break;
+    assign(s, option.patient, option.candidate, option.reason, false);
+    open = open.filter(p => p !== option.patient);
+  }
+  if (open.some(p => p.bleeding > 0)) {
+    for (const medic of s.pawns.filter(isMedical)) {
+      const patient = s.pawns.find(p => p.id === medic.job.targetId);
+      if (patient && activeMedic(s,patient) === medic) {
+        reconsiderAid(s, medic, patient, open);
+        open = open.filter(p => !activeMedic(s,p));
+        if (!open.length) break;
+      }
+    }
+  }
 }

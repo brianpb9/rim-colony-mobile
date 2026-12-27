@@ -47,11 +47,20 @@ async function exercise(browser,width,height,enlarged=false) {
     assert.equal(await watch.getAttribute('data-mandate'),'ask');
     await tap('Pause simulation');
     await tap('Hands-free');
+    const consent=page.getByRole('checkbox',{name:'Allow one tribute'});
+    assert.equal(await consent.isChecked(),false);
+    await consent.check();
     await tap('Keep current settings');
     assert.equal(await watch.getAttribute('data-mandate'),'ask');
     await button('Play simulation').waitFor();
     await tap('Hands-free');
+    assert.equal(await consent.isChecked(),false,'A dismissed draft authorized spending');
+    const limits=await page.getByRole('dialog').innerText();
+    for (const term of ['6 reachable steel veins','No silver spent without permission','187 steel','24 wood','30 steel','4+ active raiders','175 silver','at least 75']) {
+      assert.ok(limits.includes(term),'Missing spending limit '+term);
+    }
     await shot('mandate');
+    if(width===844)await consent.check();
     await tap('Start hands-free');
     await button('Play simulation').waitFor();
     assert.equal(await watch.getAttribute('data-mandate'),'hands-free');
@@ -96,6 +105,11 @@ async function exercise(browser,width,height,enlarged=false) {
     await tap(enlarged ? 'Hands-free' : 'Watch');
     await button('Play simulation').waitFor();
     assert.equal(await watch.getAttribute('data-mandate'),enlarged?'hands-free':'ask');
+    if(width===844) {
+      await tap('Hands-free');
+      assert.equal(await consent.isChecked(),false,'Payment authority survived taking over');
+      await tap('Keep current settings');
+    }
     assert.deepEqual(errors,[]);
     console.log(label,'PASS',percent+'% map at first event');
   } catch(error) {
@@ -104,11 +118,54 @@ async function exercise(browser,width,height,enlarged=false) {
   } finally { await page.context().close(); }
 }
 
+async function tribute(browser,width,revoke) {
+  const page=await browser.newPage({viewport:{width,height:width===320?568:844},
+    hasTouch:true,isMobile:true,serviceWorkers:'block'});
+  const tap=name=>page.getByRole('button',{name,exact:true}).first().tap();
+  const consent=page.getByRole('checkbox',{name:'Allow one tribute'});
+  page.setDefaultTimeout(10000);
+  try {
+    await page.goto(url);
+    await tap('Play now');
+    await tap('Watch');
+    await tap('Pause simulation');
+    await tap('Hands-free');
+    await consent.check();
+    await tap('Start hands-free');
+    await tap('Hands-free');
+    await page.getByText('One tribute allowed',{exact:true}).waitFor();
+    assert.equal(await consent.count(),0,'An active session can grant new authority');
+    if (revoke) {
+      await tap('Revoke tribute');
+      await page.getByText('Tribute revoked. No payment is allowed.').waitFor();
+      await tap('Keep watching');
+      await tap('Hands-free');
+      await page.getByText('Tribute is off for this session.').waitFor();
+    }
+    await tap('Keep watching');
+    await tap('Exit Watch');
+    await tap('Save colony');
+    await page.waitForFunction(()=>{
+      const id=JSON.parse(localStorage.rimfront_slots_index_v3)?.[0]?.colonyId;
+      return JSON.parse(localStorage['rimfront_colony_v3_'+id])?.living?.sessions===1;
+    });
+    await page.reload();
+    await tap('Continue');
+    await tap('Watch');
+    assert.equal(await page.getByTestId('watch-mode').getAttribute('data-mandate'),'ask');
+    await tap('Hands-free');
+    assert.equal(await consent.isChecked(),false,'Payment authority survived a reload');
+    console.log(engine,width,'PASS',revoke?'revoke and reload':'unused permission expires on reload');
+  }finally{await page.context().close()}
+}
+
 (async()=>{
   const browser = await (engine==='webkit' ? webkit.launch() : chromium.launch({channel:'chrome'}));
   try {
     for (const viewport of [[320,568],[390,844],[844,390],[320,568,true]]) {
       await exercise(browser,...viewport);
     }
+    await tribute(browser,320,true);
+    await tribute(browser,390,false);
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

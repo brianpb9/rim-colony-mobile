@@ -100,7 +100,7 @@ import {
   triggerStorytellerEvent,
   undoLastBuildBatch,
 } from './game/engine';
-import { respondToReciprocityOffer } from './game/social/social';
+import { pendingFavor, respondToReciprocityOffer } from './game/social/social';
 import { createInitialGameState } from './game/mapGen';
 import { getPawnJourney, isAtCamp } from './game/character/journey';
 import { Camera } from './game/renderer';
@@ -213,7 +213,7 @@ function buildWelcomeBackDelta(st: GameState): string {
   const lastEventTitle = st.eventHistory?.[0]?.title;
   const eventPart = lastEventTitle ? ` Last event: ${lastEventTitle}.` : '';
 
-  const pendingOffer = st.reciprocityOffers?.find((o) => o.status === 'pending');
+  const pendingOffer = pendingFavor(st);
   const readyExp = (st.activeExpeditions ?? []).find((e) => e.status === 'dilemma');
   const activeExp = (st.activeExpeditions ?? [])[0];
   const fl = st.firstLight;
@@ -594,6 +594,8 @@ export function App() {
     let nextFireCheck = 0;
 
     const tick = (now: number) => {
+      const qaOnly = import.meta.env.VITE_WATCH_QA === '1';
+      const inputMs = qaOnly ? now - lastTime : 0;
       const rawDt = Math.min(0.08, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
 
@@ -601,7 +603,17 @@ export function App() {
       if (!document.hidden && st.speed !== 0 && !st.gameOver && !st.victory) {
         const revision = st.autonomy?.serial;
         const campRevision = st.campLife?.serial;
+        const simBefore = qaOnly ? st.gameTime : 0;
+        const start = qaOnly ? performance.now() : 0;
         stepSimulation(st, rawDt);
+        // Local measurement only. Keep the real input and admitted delta
+        // separate, including on an artificially stalled renderer.
+        if (qaOnly) {
+          (window as Window & {rimfrontTick?: (row:Record<string,number>)=>void}).rimfrontTick?.({
+            raf:now, inputMs, admittedMs:rawDt*1000,
+            simulationMs:performance.now()-start, tickDelta:st.gameTime-simBefore,
+          });
+        }
         uiAccum += rawDt;
         saveAccum += rawDt;
 
@@ -1005,7 +1017,7 @@ export function App() {
       )
     : activeAlerts;
   const pendingReciprocityOffer = delegatedSession ? null :
-    state.reciprocityOffers?.find((o) => o.status === 'pending') ?? null;
+    pendingFavor(state) ?? null;
   const activePostRaidProposal =
     !delegatedSession && state.postRaidProposal && !state.postRaidProposal.resolvedChoice
       ? state.postRaidProposal
@@ -1325,8 +1337,8 @@ export function App() {
       {plansOpen && <PlanSheet {...planProps} />}
       {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
         onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
-        onBeginHandsFree={keepAwake => {
-          if (startHandsFree(state) && state.living) {
+        onBeginHandsFree={(keepAwake,tribute) => {
+          if ((handsFreeActive(state) || startHandsFree(state,{tribute})) && state.living) {
             state.living.keepAwake = keepAwake;
             persistPlan();
           }
@@ -3397,7 +3409,7 @@ export function App() {
                   if (ok) {
                     showToast(`${pendingReciprocityOffer.helperName} stepped in to help.`, true);
                   } else {
-                    showToast('Not enough wood or space to start that right now.', false);
+                    showToast('Needs or supplies changed. Check the plan again.', false);
                   }
                   forceUiSync();
                 }}

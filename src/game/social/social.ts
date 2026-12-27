@@ -1249,6 +1249,53 @@ export function evaluateReciprocityForPawn(
   return offer;
 }
 
+// The card, the inbox and the actual transaction consult the same current
+// capacity. A blueprint protects a claim but is not a bed someone can use.
+export function bedOfferState(s: GameState, offer: ReciprocityOffer) {
+  if (offer.kind !== 'build_bed') return 'ready';
+  const helper = s.pawns.find(p => p.id === offer.helperId);
+  const guest = s.pawns.find(p => p.id === offer.beneficiaryId);
+  if (!guest || guest.dead || guest.faction !== 'colony' || !helper || helper.dead ||
+      helper.faction !== 'colony') return 'expired';
+  const people = s.pawns.filter(p => p.faction === 'colony' && !p.dead).length;
+  const index = getColonyIndex(s);
+  if (index.shelteredBeds >= people) return 'fulfilled';
+  if (index.shelteredBeds + index.blueprintBeds >= people ||
+      s.autonomy?.projects.some(p => p.goal === 'dorm' && !p.paid &&
+        p.status === 'gathering' && p.permissionId)) return 'committed';
+  if (!isAtCamp(guest) || !isAtCamp(helper) || helper.downed || helper.drafted ||
+      helper.roles.builder === false || helper.priorities?.builder === 0) return 'unavailable';
+  const cost = STRUCTURES.bed.cost.wood ?? 18;
+  if (offer.costWood != null && offer.costWood !== cost) return 'expired';
+  const reserve = Math.max(0,s.autonomy?.policy.reserve ?? 0);
+  const held = s.autonomy?.projects.reduce((n,p) =>
+    !p.paid && p.status === 'gathering' && p.permissionId ? n + (p.cost.wood ?? 0) : n, 0) ?? 0;
+  return s.resources.wood >= cost + reserve + held ? 'ready' : 'reserved';
+}
+
+export function reviewBedOffers(s: GameState) {
+  if (!s.reciprocityOffers?.length) return;
+  for (const offer of s.reciprocityOffers) {
+    if (offer.kind !== 'build_bed' || !['pending','deferred'].includes(offer.status)) continue;
+    const status = bedOfferState(s,offer);
+    if (status === 'expired') offer.status = 'expired';
+    if (status !== 'fulfilled') continue;
+    offer.status = 'completed';
+    const note = offer.helperName + ' wanted a bed for ' + offer.beneficiaryName +
+      '. The crew provided enough sheltered beds. No extra wood spent.';
+    offer.reason = note;
+    // Keep the acknowledgement without assigning credit for someone else's
+    // construction, or awarding a second relationship bonus for the rescue.
+    (s.eventHistory ??= []).unshift({id:offer.id+'-covered',day:s.day,hour:s.hour,severity:'good',
+      title:'A bed for ' + offer.beneficiaryName, detail:note,actorIds:[offer.helperId,offer.beneficiaryId]});
+    if (s.eventHistory.length > 60) s.eventHistory.length = 60;
+  }
+}
+
+export function pendingFavor(s: GameState) {
+  return s.reciprocityOffers?.find(o => o.status === 'pending' && bedOfferState(s,o) === 'ready');
+}
+
 /**
  * Resolves a pending/deferred ReciprocityOffer:
  * - 'defer': marks status='deferred' with zero resource spent and bond preserved.
@@ -1260,6 +1307,7 @@ export function respondToReciprocityOffer(
   offerId: string,
   decision: 'accept' | 'defer'
 ): boolean {
+  reviewBedOffers(state);
   const offer = state.reciprocityOffers?.find((o) => o.id === offerId);
   if (!offer) return false;
   if (offer.status !== 'pending' && offer.status !== 'deferred') return false;
@@ -1283,7 +1331,8 @@ export function respondToReciprocityOffer(
   const beneficiaryName = beneficiary?.name ?? offer.beneficiaryName;
 
   if (offer.kind === 'build_bed') {
-    const cost = offer.costWood ?? STRUCTURES.bed.cost.wood ?? 18;
+    if (bedOfferState(state,offer) !== 'ready') return false;
+    const cost = STRUCTURES.bed.cost.wood ?? 18;
     if ((state.resources.wood ?? 0) < cost) return false;
 
     const spot = findReciprocityBedSpot(state, helper, beneficiary);

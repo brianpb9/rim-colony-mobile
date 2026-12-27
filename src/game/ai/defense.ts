@@ -5,7 +5,7 @@ import { WEAPONS } from '../constants';
 import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, useFieldMedkit } from '../engine';
 import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
-import { activeMedic, byUrgency, dispatch, isMedical, recovering } from './rescue';
+import { activeMedic, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
 
 export type Defense = {
   version: 1;
@@ -23,6 +23,7 @@ export type Defense = {
   result?: string;
   alarm?: string;
   loan?: {id:string; previous:Pawn['weapon']};
+  rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'}[];
 };
 
 const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
@@ -51,11 +52,42 @@ export function takePlayerControl(s: GameState, p: Pawn) {
   }
   const d = s.defense;
   if (!d) return;
+  returnRifles(s,d,p.id);
   if (d.loan?.id===p.id) returnPistol(s,d);
   if (!d.excluded.includes(p.id)) d.excluded.push(p.id);
   d.controlled = d.controlled.filter(id => id !== p.id);
   if (d.reserve === p.id) d.reserve = undefined;
   if (!d.controlled.length && !s.pawns.some(other => eligible(s, other))) d.order = 'manual';
+}
+
+// Do not borrow a pawn's old weapon a second time while it is in the
+// armory. Any subsequent manual change of loadout takes precedence.
+function returnRifles(s:GameState,d:Defense,only?:string) {
+  if(!Array.isArray(d.rifles))return;
+  d.rifles=d.rifles.filter(loan=>{
+    if(only && loan.id!==only)return true;
+    const c=s.pawns.find(p=>p.id===loan.id);
+    if(c && resident(c) && d.controlled.includes(c.id) && c.weapon===loan.issued &&
+       WEAPONS[loan.previous] && !equipColonistWeapon(s,c.id,loan.previous,true))
+      addAlert(s,'Loadout changed',c.name+' kept the rifle. The old weapon is no longer in storage.','info');
+    return false;
+  });
+  if(!d.rifles.length)delete d.rifles;
+}
+
+function issueRifles(s:GameState,d:Defense,fresh:Pawn[]) {
+  if(!handsFreeActive(s) || !fresh.length)return;
+  for(const issued of ['charge_rifle','rifle'] as const){
+    const available=(s.weaponStash?.[issued]??0)-(d.rifles??[]).filter(r=>r.previous===issued).length;
+    if(available<1)continue;
+    const team=fresh.filter(p=>(p.age??18)>=18 && (WEAPONS[p.weapon].range<12 || (issued==='charge_rifle'&&p.weapon==='rifle')) &&
+      d.loan?.id!==p.id && !d.rifles?.some(l=>l.id===p.id))
+      .sort((a,b)=>b.skills.shooting-a.skills.shooting || a.id.localeCompare(b.id));
+    for(const c of team.slice(0,available)){
+      const previous=c.weapon;
+      if(equipColonistWeapon(s,c.id,issued,true))(d.rifles??=[]).push({id:c.id,previous,issued});
+    }
+  }
 }
 
 function returnPistol(s: GameState, d: Defense) {
@@ -72,6 +104,7 @@ function returnPistol(s: GameState, d: Defense) {
 
 function standDown(s: GameState, d: Defense) {
   returnPistol(s,d);
+  returnRifles(s,d);
   for (const p of s.pawns) {
     if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
     p.drafted = false;
@@ -95,6 +128,7 @@ export function endEmergencyOrders(s: GameState) {
   const prior = s.autonomy?.policy.mode ?? 'manual';
   if (!d || !Array.isArray(d.controlled)) return;
   returnPistol(s,d);
+  returnRifles(s,d);
   if (d.order !== 'delegate' || prior === 'delegate') return;
   standDown(s,d);
   d.order = prior === 'ask' && s.gameTime < d.until ? 'ask' : 'manual';
@@ -116,14 +150,14 @@ export function answerDefense(s: GameState, approve: boolean) {
 // An existing care job can finish after the alarm. Charge the same incident
 // even if this medic was busy and never joined the guard team. Without a
 // budget under fire they can still apply pressure and stabilize the patient.
-export function allowTreatmentSupply(s: GameState, p: Pawn) {
+export function allowTreatmentSupply(s: GameState, p: Pawn, consume = true) {
   const d = s.defense;
   if (handsFreeActive(s)) {
     if (s.resources.medicine < 2) return false;
     if (!d) return !s.pawns.some(threat);
   } else if (!d || !active(d) || !d.controlled.includes(p.id)) return true;
   if (s.resources.medicine < 2 || d.spent >= d.limit) return false;
-  d.spent++;
+  if (consume) d.spent++;
   return true;
 }
 
@@ -143,7 +177,8 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
     const range = distance(p,h);
     if (range > weapon.range || !hasLineOfSight(s,p.x,p.y,h.x,h.y)) continue;
     const w = WEAPONS[h.weapon];
-    const score = (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
+    const sniper = handsFreeActive(s) && h.raiderRole==='sniper' && !w.melee;
+    const score = (sniper?5:0) + (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
       w.damage/w.cooldown*.1 + (range<2 ? 5:0) - (w.melee && range>4 ? 2:0) - range*.04;
     if (score > priority) {best=h;priority=score;}
   }
@@ -174,20 +209,36 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   // Enemy rifles can outrange an isolated guard. When a teammate is already
   // taking fire, look for a short supporting lane instead of abandoning them.
   // A healthy guard can cross one covered line, never a crossfire.
-  const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .42;
+  const squad = handsFreeActive(s) && enemies.length>=2 && !weapon.melee;
+  const allies=squad?s.pawns.filter(a=>a!==p && resident(a)&& a.drafted && !a.downed && s.defense?.controlled.includes(a.id)):[];
+  const spacing = (pos:Point) => {
+    let value=0;
+    for(const a of allies){
+      const d=distance(a,pos);
+      value+=d<1.4?-1.5: -Math.max(0,d-3)*.52;
+    }
+    return value;
+  };
+  const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .32;
   const evacuate = (s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.fire ?? 0) > 0;
+  // A disciplined watch can yield ground during a reload. Use a visible
+  // threat's effective range, avoid bottlenecks and keep a firing lane.
+  const falling = handsFreeActive(s) && !evacuate && !weapon.melee && weapon.range >= 8 &&
+    p.attackCooldown > .12 && (origin.exposed>0 || origin.shot && origin.near<weapon.range);
   const maxExposure = evacuate ? Infinity : support ? Math.max(1,origin.exposed) : origin.exposed;
-  const score = (r: typeof origin, length: number) =>
+  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + (falling ?
+    Math.min(weapon.range,r.near)*1.7 + r.cover*2 + (r.shot?2:0) -
+      r.exposed*5 - length*.09 :
     (r.shot && !weapon.melee ? (support ? 12 : protect ? 6 : 8) : 0) + r.cover * 2 -
     r.exposed * (protect ? 6 : 2.5) - length * .56 +
-    (protect ? Math.min(10, r.near) * .25 : 0);
-  let best = evacuate ? -Infinity : score(origin, 0);
+    (protect ? Math.min(10, r.near) * .25 : 0));
+  let best = evacuate ? -Infinity : score(origin, 0,p);
   let path: Point[] = [];
   const visited = new Set<number>([tileId(p)]);
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
   for (let i = 0; i < queue.length; i++) {
     const {at, steps} = queue[i];
-    if (steps.length >= (support ? 7 : 4)) continue;
+    if (steps.length >= (falling ? Math.min(5,Math.ceil(4*p.attackCooldown)) : support ? 7 : 4)) continue;
     for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const x = Math.floor(at.x) + dx, y = Math.floor(at.y) + dy;
       const t = s.tiles[y]?.[x], key = y * s.width + x;
@@ -199,7 +250,10 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});
       if (!evacuate && r.exposed > origin.exposed && !r.shot) continue;
-      const value = score(r, trail.length);
+      // Move across the firing line during reload, not straight down it.
+      const lateral = falling ? Math.min(...enemies.map(h=>
+        Math.abs((next.x-p.x)*(h.y-p.y)-(next.y-p.y)*(h.x-p.x))/Math.max(1,distance(h,p)))) : 0;
+      const value = score(r, trail.length,next)+Math.min(3,lateral)*2.5;
       if (claimed.has(key) || value <= best) continue;
       best = value;
       path = trail;
@@ -211,29 +265,25 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   p.path = path;
   p.draftTargetX = target.x;
   p.draftTargetY = target.y;
-  p.job = {type:'move', targetX:Math.floor(target.x), targetY:Math.floor(target.y), label:'Taking cover!'};
+  p.job = {type:'move', targetX:Math.floor(target.x), targetY:Math.floor(target.y),
+    label:falling?'Falling back to reload':'Taking cover!'};
 }
 
 function aid(s: GameState, d: Defense, team: Pawn[]) {
   if (d.nextKit <= s.gameTime) d.result = undefined;
-  const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4))
-    .sort(byUrgency);
-  for (const patient of patients) {
+  const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4));
+  const medics = team.filter(p => p.drafted && p.roles.doctor && p.priorities?.doctor !== 0);
+  for (const {patient, candidate, reason} of rankCare(s, patients, medics, true)) {
     const assigned = activeMedic(s, patient);
     if (assigned) {
       d.result = assigned.name + ' → ' + patient.name;
       continue;
     }
-    if (patient.downed || patient.bleeding >= 1.5) {
-      const medics = team.filter(p => p.id !== patient.id && p.drafted && p.roles.doctor && p.priorities?.doctor !== 0);
-      medics.sort((a,b) => Number(b.id === d.reserve) - Number(a.id === d.reserve) ||
-        b.skills.medical - a.skills.medical);
-      for (const medic of medics) {
-        if (!dispatch(s, patient, false, medic, true)) continue;
-        d.reserve = medic.id;
-        d.result = medic.name + ' → ' + patient.name;
-        return;
-      }
+    if (candidate && urgentPatient(patient) && (patient.downed || patient.bleeding > 0) &&
+        dispatch(s, patient, false, candidate.medic, true, reason)) {
+      d.reserve = candidate.medic.id;
+      d.result = candidate.medic.name + ' → ' + patient.name;
+      return;
     }
     if (recovering(s, patient) || d.nextKit > s.gameTime ||
         (!patient.downed && patient.hp > patient.maxHp * .64 && patient.bleeding < 1)) continue;
@@ -285,7 +335,7 @@ export function stepDefense(s: GameState) {
   // current route before movement, even on the fastest simulation setting.
   if (d.next > s.gameTime && !s.pawns.some(p => p.drafted && d.controlled.includes(p.id) &&
     (p.path.length ? burning(p.path[0]) : burning(p)))) return;
-  d.next = s.gameTime + .32;
+  d.next = s.gameTime + (handsFreeActive(s) ? .14 : .32);
   const defenders: Pawn[] = [];
   const fresh: Pawn[] = [];
   for (const p of s.pawns) {
@@ -303,9 +353,11 @@ export function stepDefense(s: GameState) {
     }
     if (d.controlled.includes(p.id) && resident(p) && !p.downed) defenders.push(p);
   }
+  issueRifles(s,d,fresh);
   // One existing sidearm can extend a guard's reach. Use the same stock
   // exchange as the armory. Never create a weapon or replace a manual loadout.
-  if (!d.loan && handsFreeActive(s) && (s.weaponStash?.pistol ?? 0) >= 1) {
+  if (!d.loan && handsFreeActive(s) &&
+      (s.weaponStash?.pistol ?? 0) > (d.rifles??[]).filter(r=>r.previous==='pistol').length) {
     const guard = fresh.filter(p => WEAPONS[p.weapon].melee && (p.age ?? 0) >= 18)
       .sort((a,b) => b.skills.shooting - a.skills.shooting || a.id.localeCompare(b.id))[0];
     if (guard) {
@@ -348,7 +400,7 @@ export function stepDefense(s: GameState) {
       const destination = p.path[p.path.length - 1];
       const now = exposure(p);
       const atEnd = exposure(destination);
-      if (atEnd > 0 && atEnd + .01 >= now && enemies.some(h => !WEAPONS[h.weapon].melee &&
+      if (p.job.label==='Falling back to reload' || atEnd > 0 && atEnd + .01 >= now && enemies.some(h => !WEAPONS[h.weapon].melee &&
           distance(h,destination) < distance(h,p))) {
         p.path = [];
         p.draftTargetX = p.draftTargetY = undefined;
@@ -357,7 +409,9 @@ export function stepDefense(s: GameState) {
     }
     if (blocked) p.path = [];
     if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
-    d.reconsider[p.id] = s.gameTime + 2.6;
+    const armed=handsFreeActive(s) && !WEAPONS[p.weapon].melee;
+    d.reconsider[p.id] = s.gameTime + (armed ? .15 : 2.6);
+    if (armed && !fresh.includes(p) && !burning(p) && p.attackCooldown<=0 && defenseTarget(s,p)) continue;
     position(s, p, enemies, claimed, p.id === d.reserve || p.hp < p.maxHp * .6 || WEAPONS[p.weapon].melee,pinned);
   }
   if (fresh.length && !d.alarm && handsFreeActive(s)) {
@@ -375,7 +429,7 @@ export function stepDefense(s: GameState) {
     emitLiving(s,{...at,kind:'effect',action:'assign',decision:d.alarm,target:'guard-duty',
       before:'0 newly drafted',after:fresh.length + ' newly drafted',
       text:fresh.length + (fresh.length === 1 ? ' defender on duty.' : ' defenders on duty.') +
-        (borrower ? ' ' + borrower.name + ' borrowed a pistol.' :
+        (d.rifles?.length ? ' Rifles issued: '+d.rifles.length+'.' : borrower ? ' ' + borrower.name + ' borrowed a pistol.' :
           moved ? ' ' + moved + ' moving to cover.' : ' Holding position.')});
   }
   aid(s,d,defenders);

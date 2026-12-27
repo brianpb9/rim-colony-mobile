@@ -25,12 +25,21 @@ export function chooseStudy(s:GameState,p:Pawn) {
   const supply=s.resources.medicine;
   const shortage=supply < residents+2;
   const medicine=choices.find(t=>t.id==='medicine_craft');
-  const chosen=medicine && (shortage || nearbyDoctor) ? medicine : normal;
-  const changed=chosen!==normal && !!nearbyDoctor && !shortage;
-  const reporter=changed?nearbyDoctor!:p;
+  // A local account can move body armor ahead of the next discretionary
+  // study. Urgent care and explicit selections always take precedence.
+  const incident=s.living?.readiness?.report;
+  const witness=incident && s.gameTime-incident.time<=720 && s.pawns.find(q=>
+    q.id===incident.witness&&availableForAssignment(s,q)&&q.job.type!=='sleep'&&
+    !q.drafted&&!q.mentalBreakType&&Math.hypot(q.x-p.x,q.y-p.y)<4&&hasLineOfSight(s,q.x,q.y,p.x,p.y));
+  const armory=choices.find(t=>t.id==='armory');
+  const chosen=medicine && (shortage || nearbyDoctor) ? medicine :
+    witness && armory && s.resources.steel>=45 ? armory : normal;
+  const reprioritized=chosen!==normal&&chosen===armory&&!!witness;
+  const changed=reprioritized?witness!==p:chosen!==normal && !!nearbyDoctor && !shortage;
+  const reporter=reprioritized?witness!:changed?nearbyDoctor!:p;
   const plan='research-'+chosen.id;
   const team=changed?[p.id,reporter.id]:[p.id];
-  const why=changed?'I’m hurt. Can we study field care first?':
+  const why=reprioritized?'I saw someone hit. We have steel for armor.':changed?'I’m hurt. Can we study field care first?':
     chosen===medicine && shortage ? supply+' medicine left for '+residents+' at camp.' :
       'We can '+purpose[chosen.id]+' with more research.';
   const common={plan,knownBy:team,x:p.x,y:p.y};
@@ -39,7 +48,7 @@ export function chooseStudy(s:GameState,p:Pawn) {
   lab.study={tech:chosen.id,decision:emitLiving(s,{...common,kind:'decision',actor:p.id,
     choice:chosen.id,causes:[fact],why,other:changed?reporter.id:undefined,
     alternative:choices.find(t=>t.id!==chosen.id)?.name??'Postpone research.',
-    text:changed?'Field care first. The other work can wait.':'Next I’ll study '+chosen.name+'.',
+    text:reprioritized?'Armor first. Mining can wait.':changed?'Field care first. The other work can wait.':'Next I’ll study '+chosen.name+'.',
     next:'Finish the study to '+purpose[chosen.id]+'.',
     debate:changed ? {speakers:team,reporter:reporter.id,before:normal.id,evidence:fact,exchange:why,
       revision:normal.name+' deferred for '+chosen.name} : undefined})};

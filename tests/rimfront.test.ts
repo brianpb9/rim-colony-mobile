@@ -1,3 +1,7 @@
+import { runMandateTests } from './mandate.test';
+import { runReadinessTests } from './readiness.test';
+import { runCareTests } from './care.test';
+import { runTriageSafetyTests } from './triageSafety.test';
 import { runWatchContinuityTests } from './watchContinuity.test';
 import { runWatchSessionTests } from './watchSession.test';
 import { runWatchDirectorTests } from './watchDirector.test';
@@ -5423,6 +5427,26 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 59 (Colony continuity)', fn: () => withSeededRandom(5900, () => {
     const r = runWatchContinuityTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 60 (Rescue safety)', fn: () => withSeededRandom(6000, () => {
+    const r = runTriageSafetyTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 61 (Kin and shared shifts)', fn: () => withSeededRandom(6100, () => {
+    const r = runCareTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 62 (After-action decisions)', fn: () => withSeededRandom(6200, () => {
+    const r = runReadinessTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 63 (Mandates and beds)', fn: () => withSeededRandom(6300, () => {
+    const r = runMandateTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },
