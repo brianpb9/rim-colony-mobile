@@ -1,3 +1,8 @@
+import { runAdviserTests } from './adviser.test';
+import { runLandscapeTests } from './landscape.test';
+import { runSuccessionTests } from './succession.test';
+import { runWeaponOrderTests } from './weaponOrders.test';
+import { runRecipeTests } from './recipes.test';
 import { runResearchOnlyTests } from './researchOnly.test';
 import { runZoneCareTests } from './zoneCare.test';
 import { runWardrobeTests } from './wardrobe.test';
@@ -1068,13 +1073,17 @@ function suite8PowerReactorFlareTurrets(): string {
     'During solar_flare, Auto-Turrets must NOT fire projectiles'
   );
 
+  assertEqual(raider.hp,100,'During the flare, no same-frame shot may hit either');
   // Control: clear solar flare -> Auto-Turret fires & shipLaunch resumes
   s.weather = { type: 'clear', endsAt: s.gameTime + 100 };
   s.tiles[18][25].structure!.cooldown = 0;
+  const enemyBefore=raider.hp;
   let turretFired = false;
   for (let i = 0; i < 6; i++) {
     stepSimulation(s, 0.05);
-    if (s.projectiles.some((p) => p.id.startsWith('tproj'))) {
+    // A nearby raider can be hit within the very first 50 ms tick.
+    if (s.projectiles.some((p) => p.id.startsWith('tproj')) ||
+        (raider.hp < enemyBefore && (s.tiles[18][25].structure!.cooldown??0)>0)) {
       turretFired = true;
     }
   }
@@ -5525,6 +5534,31 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 76 (Research only)', fn: () => withSeededRandom(7600, () => {
     const r = runResearchOnlyTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 77 (Kitchen orders)', fn: () => withSeededRandom(7700, () => {
+    const r = runRecipeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 78 (Weapon orders)', fn: () => withSeededRandom(7800, () => {
+    const r = runWeaponOrderTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 79 (Vacant shifts)', fn: () => withSeededRandom(7900, () => {
+    const r = runSuccessionTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 80 (Landing sites)', fn: () => withSeededRandom(8000, () => {
+    const r = runLandscapeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 81 (Optional adviser)', fn: () => withSeededRandom(8100, () => {
+    const r = runAdviserTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

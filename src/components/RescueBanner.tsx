@@ -31,10 +31,10 @@ export function RescueControls({state, refresh, toast, showReserve}: Props & {sh
       className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold shrink-0"
       onClick={() => {
         rescueWatch(state).pauseAtSpeed = !paused;
-        toast(paused ? '3× rescue pause off.' : 'At 3×, pause on the first critical bleed.');
+        toast(paused ? '3× / 5× rescue pause off.' : 'At 3× / 5×, pause on the first critical bleed.');
         refresh();
       }}>
-      Pause at 3× · {paused ? 'On' : 'Off'}
+      Pause at 3× / 5× · {paused ? 'On' : 'Off'}
     </button>
   </>;
 }

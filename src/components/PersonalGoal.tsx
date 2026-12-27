@@ -13,6 +13,7 @@ export function PersonalGoal({state,pawn:p}:{state:GameState;pawn:Pawn}) {
       <span>{skillNames[x.goal.skill]} {p.skills[x.goal.skill]} / {x.level}</span></div>
     <p className="text-sm font-bold text-[#fff3dc]">{x.goal.ambition}</p>
     <p>Now · {p.job.label}</p><p>{x.blocked?'On hold · '+x.blocked:'Next · '+x.next}</p>
+    {p.vacancy?.done && <p className="text-[#eabb70]">After the funeral · {p.vacancy.done}</p>}
     {x.memory && <p className="text-[#b2cecc]">{x.memory}</p>}
     <label className="block">Support a career
       <select aria-label="Support a career" className="mt-1 block w-full min-h-11 rounded-lg bg-[#182529] px-2 text-white"

@@ -74,6 +74,7 @@
 .rw-resume { flex-shrink:0; border-radius:30px; padding-inline:16px; color:#ffd08a }
 .rw-feed {
   width:100%; overflow:auto; max-height:48dvh;
+  container-type:inline-size;
   overscroll-behavior:contain; scrollbar-width:thin;
 }
 .rw-speaking { display:flex; align-items:center; gap:10px; padding:8px 12px; }
@@ -180,4 +181,33 @@ label.rw-tribute { cursor:pointer }
 }
 @media (prefers-reduced-motion:reduce) {
   .rw-layer .entry-sheet[open] { animation:none }
+}
+.rw-nav {width:min(100%,440px); max-width:440px}
+.rw-plans svg {display:none}
+/* Favor single-row controls at enlarged text sizes. The native camera
+   picker still announces the selected subject and offers all options. */
+@container (max-width:18.5rem) {
+  .rw-follow {flex:1 0 44px; min-width:44px}
+  .rw-follow span,.rw-plans span {display:none}
+  .rw-plans svg {display:block}
+  .rw-tools > * {padding-inline:2px}
+}
+.rw-compact-time {display:none}
+/* At phone width the day and time share the pause control. Keep all
+   four speeds directly reachable without covering a second row of map. */
+@media (max-width:410px) {
+  .rw-watch .rw-nav {display:grid;grid-template-columns:44px minmax(44px,1.5fr) minmax(44px,1fr) repeat(4,44px);padding:1px}
+  .rw-watch .rw-nav:not(:has(.rw-mandate)) {grid-template-columns:repeat(6,minmax(44px,1fr))}
+  .rw-nav .rw-clock {display:none}
+  .rw-nav .rw-mandate {margin:0;gap:0;font-size:clamp(11px,3.6vw,13px);line-height:1.08}
+  .rw-nav .rw-mandate small {font-size:11px}
+  .rw-nav .rw-pause {flex-direction:column;gap:1px}
+  .rw-pause>span {display:flex;align-items:center;gap:1px}
+  .rw-pause svg {width:14px;height:14px}
+  .rw-compact-time {display:block;font-size:clamp(12px,3.8vw,14px);line-height:1.05;font-variant-numeric:tabular-nums}
+}
+@media (max-width:351px) {
+  .rw-nav .rw-mandate[aria-pressed=true] > span {display:none}
+  .rw-nav .rw-mandate[aria-pressed=true] small {flex-direction:column;gap:1px}
+  .rw-nav .rw-mandate[aria-pressed=true] svg {width:20px;height:20px}
 }

@@ -297,7 +297,8 @@ export function runBurialTests() {
       s.pawns.push(second);updateBurials(s);updateBurials(s);
       check(odor(porter).length===1&&odor(porter)[0].moodDelta===-3,'nearby deaths do not stack');
       second.buried=true;
-      for(let y=16;y<=20;y++)for(let x=21;x<=25;x++)if(x===21||x===25||y===16||y===20)
+      const midX=Math.floor(body.x),midY=Math.floor(body.y);
+      for(let y=midY-2;y<=midY+2;y++)for(let x=midX-2;x<=midX+2;x++)if(Math.abs(x-midX)===2||Math.abs(y-midY)===2)
         s.tiles[y][x].structure={type:'wood_wall',hp:90,maxHp:90};
       markGridDirty(s);updateBurials(s);
       check(isTileEnclosed(s,porter.x,porter.y)&&odor(porter)[0]?.moodDelta===-6,'confined room intensifies odor');

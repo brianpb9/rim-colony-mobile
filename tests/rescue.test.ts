@@ -9,7 +9,7 @@ import { createInitialGameState } from '../src/game/mapGen';
 import { deleteSaveSlot, loadSaveSlot, saveGame } from '../src/game/storage';
 import type { GameState, Pawn } from '../src/game/types';
 
-function fixture(speed: 1 | 3) {
+function fixture(speed: 1 | 3 | 5) {
   const s = createInitialGameState('Hill Watch', 'temperate', 'classic', 'crashlanded',
     undefined, [], false, false, true);
   s.pawns = s.pawns.filter(p => p.faction === 'colony').slice(0, 3);
@@ -56,13 +56,14 @@ export function runRescueTestsLiving() {
   Math.random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
   const reports: string[] = [];
   try {
-    for (const speed of [1, 3] as const) {
+    for (const speed of [1, 3, 5] as const) {
       {
         const {s, patient, medic, backup} = fixture(speed);
         rescueWatch(s).pauseAtSpeed = true;
         stepSimulation(s, .1);
         check(patient.downed || s.speed === 0, 'Real damage did not trigger an emergency');
-        check((s.speed === 0) === (speed === 3), 'Only 3× should stop');
+        check((s.speed === 0) === (speed >= 3), 'Only 3× or 5× should stop');
+        if(speed >= 3)check(s.lastActiveSpeed===speed,'Preserve speed across emergency pause');
         if (!patient.downed) { s.speed = speed; stepSimulation(s,.1); }
         const triage = getCriticalTriageStatus(s)!;
         check(triage.phase === 'Waiting' && triage.release && triage.noSafeRescuerReason?.includes('drafted'),

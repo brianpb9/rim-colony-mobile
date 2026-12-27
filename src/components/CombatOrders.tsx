@@ -8,7 +8,7 @@ import { DefenseStatus } from './DefenseCard';
 import { RescueControls } from './RescueBanner';
 
 type Props={state:GameState;refresh:()=>void;toast:(t:string,ok?:boolean)=>void;reserve:boolean;
-  narrow:boolean;select:(ids:string[])=>void;resume:(speed:1|2|3)=>void};
+  narrow:boolean;select:(ids:string[])=>void;resume:(speed:1|2|3|5)=>void};
 export function CombatOrders({state:s,refresh,toast,reserve,narrow,select,resume}:Props){
   const [more,toggle]=useState(false);
   const threats=s.pawns.filter(hostile);

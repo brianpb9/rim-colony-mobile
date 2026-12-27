@@ -1,0 +1,40 @@
+.kitchen-orders {
+  border-radius:14px; background:#132126; color:#f3eee3; border:1px solid #425256;
+  font-size:13px; line-height:1.35; overflow:hidden;
+}
+.kitchen-orders summary,.kitchen-orders button,.ko-actions,.ko-target,.ko-stock {
+  display:flex; align-items:center; gap:8px;
+}
+.kitchen-orders summary { min-height:46px; padding:0 12px; cursor:pointer; color:#f2c788; list-style:none }
+.kitchen-orders summary::-webkit-details-marker { display:none }
+.kitchen-orders summary span { margin-left:auto; color:#c2d5d6; font-variant-numeric:tabular-nums }
+.kitchen-orders[open] summary svg:last-child { transform:rotate(180deg) }
+.kitchen-orders svg { width:17px; height:17px; flex-shrink:0 }
+.ko-body {
+  display:grid; gap:9px; padding:0 10px 10px; max-height:min(45dvh,390px); overflow:auto;
+  touch-action:pan-y; overscroll-behavior:contain;
+}
+.ko-body p,.ko-menu button span { color:#c0d2d3; line-height:1.35 }
+.ko-stock { flex-wrap:wrap; gap:4px }
+.ko-stock span { padding:4px 7px; border-radius:6px; background:#25383c; color:#c7d5d3 }
+.ko-stock b { color:#fff6de; font-variant-numeric:tabular-nums }
+.ko-menu { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px }
+.kitchen-orders button {
+  min-height:44px; min-width:44px; padding:6px; justify-content:center;
+  border:1px solid #44585f; background:#23363b; color:#fffbec; border-radius:10px;
+}
+.kitchen-orders button:disabled { opacity:.55 }
+.ko-menu button {
+  flex-direction:column; align-items:start; justify-content:start; gap:2px;
+  text-align:left; padding:9px; font-size:12px;
+}
+.ko-menu button:first-child { grid-column:1/-1 }
+.ko-menu button[aria-pressed=true] { border-color:#efc17a; background:#393328; color:#ffd79d }
+.ko-menu em { display:block; color:#a8eccd; font-size:11px; font-style:normal }
+.ko-menu strong { font-size:13px }
+.ko-target strong { flex:1 }
+.ko-target b { min-width:24px; text-align:center; font-variant-numeric:tabular-nums }
+.ko-actions button:first-child { flex:1; color:#ffe2ad }
+.ko-actions button:last-child:not(:first-child) { min-width:72px }
+.ko-info { display:grid; gap:4px }
+.ko-info p:first-child { color:#f5cc89; font-weight:650 }

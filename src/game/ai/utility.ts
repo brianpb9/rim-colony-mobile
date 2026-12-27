@@ -1,3 +1,7 @@
+import { weighAdvice } from './adviser';
+import { weighVacancy } from './succession';
+import { canHeatStove } from './powerPlan';
+import { kitchenPlan, recipes, storyCook } from '../recipes';
 import { deskStatus, researchOnly, scholarsDesk } from './scholar';
 import { quarryRoute } from './quarry';
 import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
@@ -784,13 +788,19 @@ export function chooseUtilityJob(
   // 7b. COOK (Only powered stoves or campfires!)
   const cookPrio = getRolePriority(pawn, 'cook');
   const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
-  if (cookPrio > 0 && state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < Math.max(8, colonistCount * 5)) {
+  const ordered=cookPrio>0 && state.kitchen?.order && !storyCook(state,pawn) ? kitchenPlan(state):null;
+  if (cookPrio > 0 && (ordered ? ordered.dish :
+      state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < Math.max(8, colonistCount * 5))) {
     const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
     const campfires = idx.structureTiles.campfire ?? [];
     // Up to three extra walking steps can pay for themselves during
     // stove cooking. If the stove is occupied or offline, keep the fire.
-    const kitchens=[...poweredStoves,...campfires].filter(t=>!t.fire && t.designation!=='deconstruct' &&
-      !isTileClaimedByOther(state,pawn.id,t.x,t.y));
+    const freeKitchen=(t:Tile)=>!t.fire && t.designation!=='deconstruct' &&
+      !isTileClaimedByOther(state,pawn.id,t.x,t.y);
+    const hasFire=()=>campfires.some(t=>freeKitchen(t) &&
+      canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true));
+    const kitchens=[...poweredStoves,...campfires].filter(t=>freeKitchen(t) &&
+      (t.structure?.type!=='stove' || canHeatStove(state,t,hasFire)));
     const cost=(t:Tile)=>dist(pawn.x,pawn.y,t.x+.5,t.y+.5)-(t.structure?.type==='stove'?3:0);
     const kitchen = kitchens.sort((a,b)=>cost(a)-cost(b)).find(t=>canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true));
     if (kitchen && kitchen.structure) {
@@ -825,8 +835,9 @@ export function chooseUtilityJob(
             targetX: kitchen.x,
             targetY: kitchen.y,
             progress: 0,
-            progressMax: isStove ? 1.8 : 3.2,
-            label: isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
+            progressMax: ordered?.dish ? recipes[ordered.dish].work : isStove ? 1.8 : 3.2,
+            label: ordered?.dish ? 'Cooking '+recipes[ordered.dish].name : isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
+            ...(ordered?.dish ? {dish:ordered.dish} : {}),
           };
           beginProvision(state,pawn,'cook',kitchen);
           return true;
@@ -1465,9 +1476,13 @@ export function chooseUtilityJob(
   for (let i = candidates.length - 1; i >= 0; i--) {
     if (needsInterrupt(state, pawn, candidates[i].jobType)) candidates.splice(i, 1);
   }
+  const confirmShift = weighVacancy(state,pawn,candidates);
+  const confirmAdvice = !confirmShift ? weighAdvice(state,pawn,candidates) : undefined;
   candidates.sort((a, b) => b.score - a.score);
   for (let i = 0; i < candidates.length; i++) {
     if (candidates[i].apply()) {
+      confirmShift?.(candidates[i]);
+      confirmAdvice?.(candidates[i]);
       recordDecisionTrace(state, pawn, candidates, i);
       return true;
     }
@@ -1486,7 +1501,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
   if (pawn.downed) return ['Incapacitated — needs rescue and tending by a colony doctor.'];
   if (!isAtCamp(pawn)) return ['Currently away on a World Map expedition.'];
   if (pawn.drafted) {
-    reasons.push('Under combat orders. Choose Back to Work to release this fighter.');
+    reasons.push('Under combat orders (drafted). Choose Back to Work to release this fighter.');
   }
   if (pawn.mentalBreakUntil > state.gameTime) {
     reasons.push(`Experiencing a mental break (${(pawn.mentalBreakType ?? 'stress').replace('_', ' ')}).`);
@@ -1563,6 +1578,9 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
       (idx.structureCounts.campfire ?? 0) > 0 || (idx.structureCounts.stove ?? 0) > 0;
     if (!hasKitchen) {
       reasons.push('Cooking paused: no Campfire or Electric Stove built.');
+    } else if (state.kitchen?.order) {
+      const why=kitchenPlan(state).why;
+      if (why) reasons.push(why);
     } else if (state.resources.raw_food < 3) {
       reasons.push(`Cooking paused: need 3 Raw Food (have ${Math.floor(state.resources.raw_food)}).`);
     } else if (state.resources.meal >= Math.max(8, colonistCount * 5)) {

@@ -71,6 +71,46 @@ export function makeRoomForPower(s: GameState, p: Project) {
   }
 }
 
+// Only a paid, delegated project can manage its own switch. A player-built
+// stove, a withdrawn site and a colony without a live mandate retain the
+// original continuous load. Never persist a stale off/on bit in the save.
+function managedStove(s:GameState,t:Tile) {
+  const a=s.autonomy;
+  return !!a && handsFreeActive(s) && !a.withdrawn?.stove &&
+    (a.policy.overrides.stove??'delegate')==='delegate' &&
+    a.projects.some(p=>p.goal==='stove' && p.paid && p.decision==='delegate' && !p.siteWithdrawn &&
+      p.site?.x===t.x && p.site.y===t.y &&
+      (p.status==='building' || p.status==='operational' || p.status==='used'));
+}
+
+export function stoveDemand(s:GameState,stoves?:Tile[],starting?:Tile) {
+  if(!stoves?.length)return 0;
+  const watts=STRUCTURES.stove.powerUse!;
+  if(!handsFreeActive(s))return watts*stoves.length;
+  let demand=0;
+  for(const t of stoves) {
+    // Preheat from assignment through completion. An interrupted cook
+    // releases this load as soon as they release the kitchen.
+    if(t===starting || !managedStove(s,t) || s.pawns.some(p=>p.faction==='colony' &&
+        !p.dead && !p.downed && !p.awayOnExpeditionId && p.job.type==='cook' &&
+        p.job.targetX===t.x && p.job.targetY===t.y)) demand+=watts;
+  }
+  return demand;
+}
+
+// Test the full load before routing the cook. At night use the campfire
+// instead of spending the charge needed by existing loads until sunrise.
+export function canHeatStove(s:GameState,t:Tile,hasFire:()=>boolean) {
+  if(!managedStove(s,t))return true;
+  const on=getColonyPower(s,t);
+  if(!on.powered)return false;
+  if(s.hour>=6 && s.hour<=19)return true;
+  const untilSunrise=s.hour<6?6-s.hour:30-s.hour;
+  const gridReserve=(on.demand-STRUCTURES.stove.powerUse!)*untilSunrise;
+  const preheatAndCook=STRUCTURES.stove.powerUse!*Math.min(untilSunrise,24*5/SECONDS_PER_DAY);
+  return on.storedWh>=gridReserve+preheatAndCook+3 || !hasFire();
+}
+
 // New throughput is useful after repeated cooking and a raw surplus.
 // Protect the same steel cushion as gear and the whole timber target.
 // Keep enough discharge capacity for the existing loads and one stove.

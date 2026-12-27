@@ -24,3 +24,6 @@ export function simulationRandom(): number {
 export function simulationId(prefix: string) {
   return active ? prefix + '_sim_' + (++active.sequence).toString(36) : undefined;
 }
+
+// Keep established game pacing for existing saves and add a literal 5×.
+export const paceMultiplier=(speed:number)=>speed===5?5:speed===3?3.2:speed===2?1.9:1;

@@ -1,3 +1,4 @@
+import { recipes, type Dish } from '../recipes';
 import { handsFreeActive, emitLiving } from '../ai/living';
 import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getColonyIndex, markGridDirty } from '../colonyIndex';
@@ -56,7 +57,7 @@ export type LifeFact = {
 };
 export type CampLife = {
   version: 1;
-  meals: { cook: string; id: string; at: Point; when: number }[];
+  meals: { cook: string; id: string; at: Point; when: number; dish?:Dish }[];
   facts: LifeFact[];
   serial: number;
   recipeCount?: number;
@@ -266,14 +267,15 @@ export function wallReserved(s: GameState, p: Point) {
   );
 }
 
-export function cookedMeal(s: GameState, cook: Pawn, kitchen: Point) {
-  if (s.campLife?.version !== 1 && !cook.origin) return;
+export function cookedMeal(s: GameState, cook: Pawn, kitchen: Point, dish?:Dish) {
+  if (s.campLife?.version !== 1 && !cook.origin && !dish) return;
   const life = camp(s);
   life.recipeCount = (life.recipeCount ?? 0) + 1;
   const id = 'life-cook-' + life.recipeCount;
-  life.meals.push({ id, cook: cook.id, at: point(kitchen), when: s.gameTime });
-  life.meals = life.meals.slice(-Math.min(32, Math.floor(s.resources.meal)));
-  fact(s, id, cook, [], 'cooked', { raw_food: -2, meal: 1 }, undefined, point(kitchen));
+  life.meals.push({ id, cook: cook.id, at: point(kitchen), when: s.gameTime, ...(dish ? {dish} : {}) });
+  const capacity=dish || life.meals.some(m=>m.dish) ? 100 : 32;
+  life.meals = life.meals.slice(-Math.min(capacity, Math.floor(s.resources.meal)));
+  fact(s, id, cook, [], 'cooked', { raw_food: -(dish?recipes[dish].raw:2), meal: 1 }, undefined, point(kitchen));
   if (s.resources.meal !== 1) return;
   // An emergent opportunity also exists outside the optional landing, when an
   // injured mentor and an actual night worker are present for the last serving.
@@ -324,10 +326,11 @@ export function ateMeal(s: GameState, eater: Pawn) {
   if (index < 0) return;
   const [source] = life.meals.splice(index, 1);
   const cook = person(s, source.cook);
-  if (!cook || cook === eater) return;
+  if (!cook || cook === eater) return source.dish;
   const id = source.id + '-ate';
   if (fact(s, id, eater, [cook], 'ate', { meal: -1 }, source.id))
     remember(s, eater, cook, id, cook.name + ' made my supper.', 1);
+  return source.dish;
 }
 
 // A diner can pass the washing-up to a more rested companion, or return
@@ -492,6 +495,7 @@ function deliver(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Paw
   const e = fact(s, id, cook, recipients, a.choice!, { meal: -1 }, meal.id);
   if (!e) return;
   s.resources.meal--;
+  if (s.kitchen) s.kitchen.meals=s.resources.meal;
   if (a.servingDecision) emitLiving(s,{actor:cook.id,plan:a.id,kind:'effect',action:'share',
     decision:a.servingDecision,target:meal.id,knownBy:[cook.id,...e.recipients,...e.witnesses],
     x:cook.x,y:cook.y,before:'1 reserved serving',after:'0 reserved servings',

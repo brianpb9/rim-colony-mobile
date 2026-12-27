@@ -1,3 +1,4 @@
+import { restoreKitchen } from './recipes';
 import { endEmergencyOrders } from './ai/defense';
 import { releaseSessionWork } from './ai/living';
 import { matchesCommittedToken, mayWriteSlots, recordCommit, withSaveLock } from './saveLock';
@@ -651,6 +652,7 @@ export function migrateGameState(parsed: GameState): GameState {
   if (!parsed.eventHistory) parsed.eventHistory = [];
   if (!parsed.memorials) parsed.memorials = [];
   if (!parsed.discoveryFlags) parsed.discoveryFlags = {};
+  restoreKitchen(parsed);
   if (!parsed.undoStack) parsed.undoStack = [];
   // Zone history is independent of construction refunds. Ignore a malformed
   // optional history rather than rejecting an otherwise playable old colony.

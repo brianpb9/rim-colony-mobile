@@ -99,17 +99,6 @@ function tileHash(x: number, y: number): number {
 // Terrain, Organic Biome Transitions, Shoreline Reeds, Footpaths & Filth
 // ============================================================================
 
-const TERRAIN_OVERLAP_PRIORITY: Record<TerrainType, number> = {
-  wood_floor: -1,
-  stone_floor: -1,
-  water: 0,
-  sand: 1,
-  dirt: 2,
-  rich_soil: 3,
-  grass: 4,
-  snow: 5,
-};
-
 const QUILT_PALETTE: ReadonlyArray<{ base: string; cuff: string; stitch: string }> = [
   { base: '#1f6f78', cuff: '#5fb4b8', stitch: 'rgba(241, 245, 249, 0.28)' }, // Frontier Teal
   { base: '#b86c25', cuff: '#e5a858', stitch: 'rgba(254, 243, 199, 0.3)' },  // Warm Ochre
@@ -138,93 +127,147 @@ function getTerrainBaseFill(terrain: TerrainType, h: number): string {
   }
 }
 
-function getTerrainShadeFill(terrain: TerrainType): string {
-  switch (terrain) {
-    case 'grass':
-      return 'rgba(26, 52, 22, 0.22)';
-    case 'rich_soil':
-      return 'rgba(20, 36, 16, 0.26)';
-    case 'dirt':
-      return 'rgba(54, 38, 22, 0.24)';
-    case 'sand':
-      return 'rgba(130, 102, 56, 0.22)';
-    case 'snow':
-      return 'rgba(148, 163, 184, 0.28)';
-    default:
-      return 'rgba(15, 23, 42, 0.2)';
+// A world-space texture with a fixed pixel pitch. Build only the visible
+// blocks on first visit. Floors, fire, jobs and growing plants stay live.
+// A 72 × 50 world uses one 720 × 500 RGBA canvas, about 1.4 MiB.
+const GROUND_PITCH = 10;
+const BLOCK = 8;
+interface Ground {
+  tiles: Tile[][];
+  biome: GameState['biome'];
+  seed: number;
+  blocks: Array<{ version:number; terrain:TerrainType[] } | undefined>;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+}
+let ground: Ground | undefined;
+const groundWave=Float32Array.from({length:4096},(_,i)=>Math.sin(i*Math.PI*2/4096));
+const wave=(radians:number)=>groundWave[(radians*(4096/(Math.PI*2)))&4095];
+
+// Four neighboring tile centers determine the shore and soil boundaries.
+// Keep displacement under a fifth of a tile so a water tile stays legible at
+// its center. The same samples on either side of a block give seamless edges.
+function paintGroundBlock(g:Ground, x0:number, y0:number, width:number, height:number) {
+  const image=g.ctx.createImageData(width,height);
+  const data=image.data;
+  const rows=g.tiles, maxY=rows.length-1, maxX=rows[0].length-1;
+  const desert=g.biome==='desert', frost=g.biome==='tundra';
+  const land:Record<TerrainType,number>={
+    water:0, sand:desert?0xe0ae6d:0xd1ba81, snow:0xd8e6ed,
+    dirt:desert?0xba754d:frost?0x91887e:0x937553,
+    grass:frost?0x819885:0x628b49, rich_soil:0x416239,
+    wood_floor:0x977347, stone_floor:0x898582,
+  };
+  const sand=land.sand;
+  const phase=g.seed%1024;
+  let n=0;
+  for(let iy=0;iy<height;iy++){
+    const y=iy+y0, ty=(y+.5)/GROUND_PITCH-.5;
+    for(let ix=0;ix<width;ix++){
+      const x=ix+x0;
+      const grain=tileHash(x+phase,y)-.5;
+      const fold=wave(x*.106+y*.213+phase)+.46*wave(x*.351-y*.44);
+      const sway=wave(x*.197-y*.122+phase)+.53*wave(x*.45+y*.35);
+      const u=Math.max(0,Math.min(maxX,(x+.5)/GROUND_PITCH-.5+fold*.10+grain*.09));
+      const v=Math.max(0,Math.min(maxY,ty+sway*.10+grain*.07));
+      const l=u|0,t=v|0,r=Math.min(l+1,maxX),b=Math.min(t+1,maxY);
+      const a=land[rows[t][l].terrain], c=land[rows[t][r].terrain];
+      const d=land[rows[b][l].terrain], e=land[rows[b][r].terrain];
+      const h=u-l, k=v-t;
+      const nw=(1-h)*(1-k),ne=h*(1-k),sw=(1-h)*k,se=h*k;
+      const wet=(a?0:nw)+(c?0:ne)+(d?0:sw)+(e?0:se);
+      // Tone bands continue across tiles. The lee face of a dune drops
+      // sharply and a pale wind ridge crosses the sunward slope.
+      const roll=wave(x*.058+y*.097+phase)+wave(y*.076-x*.042)+fold*.35;
+      let tone=Math.round((roll*4.7+grain*6)/5)*5;
+      let color=a;
+      if(wet>.5){
+        color=wet<.56 ? (frost?0xe3f5fa:0xa1e1d2) :
+          wet<.66 ? (frost?0x95cada:0x54b6ae) :
+          wet<.82 ? (frost?0x6fa4bf:0x349c9e) :
+          wet<.99 ? (frost?0x5480a9:0x287d92) :
+          frost?0x426a94:desert?0x1f7489:0x266e88;
+        tone+=Math.round(sway*1.5)*3;
+      }else if(wet>.25){
+        color=wet>.43?(frost?0x829ba4:0x916741):frost?0xc1dbe1:desert?0xeebd79:0xd8c085;
+      }else if(a!==c || a!==d || a!==e){
+        // Sum weights of equal neighbors before picking the dominant soil.
+        // This rounds headlands and solitary patches in either orientation.
+        const wa=a?nw+(c===a?ne:0)+(d===a?sw:0)+(e===a?se:0):0;
+        const wc=c?ne+(d===c?sw:0)+(e===c?se:0):0;
+        const wd=d?sw+(e===d?se:0):0;
+        const we=e?se:0;
+        const peak=Math.max(wa,wc,wd,we);
+        color=peak===wa?a:peak===wc?c:peak===wd?d:e;
+        if(peak<.72) {
+          // Thin transitional bands of gravel, dry grasses or frosted moss.
+          color=frost?(peak<.56?0xa3aba1:color===land.snow?0xc4d2d6:0x929886):
+            color===land.rich_soil?0x52743b:desert?(color===sand?0xd99a5e:0xc58552):
+            color===land.grass?0x79874b:color===sand?0xbfa769:0x927b48;
+        }
+      }
+      if((color===sand && desert) || color===land.snow){
+        const crest=wave(y*.38-x*.077+roll*.73+fold*.32);
+        const face=wave(y*.38-x*.077+roll*.73+fold*.32+1.1);
+        if(crest>.89) tone+=face>.46?12:-4;
+        else if(face<-.45) tone-=6;
+      }
+      data[n++]=(color>>16)+tone;
+      data[n++]=((color>>8)&255)+tone;
+      data[n++]=(color&255)+tone;
+      data[n++]=255;
+    }
   }
+  g.ctx.putImageData(image,x0,y0);
 }
 
-/**
- * Renders deterministic rounded organic tufted fringe arcs along a shared cardinal edge
- * (side: 0=North, 1=South, 2=West, 3=East) to eliminate harsh boxy tile seams.
- */
-function drawOrganicEdgeFringe(
-  ctx: CanvasRenderingContext2D,
-  px: number,
-  py: number,
-  side: number,
-  neighborTerrain: TerrainType,
-  seed: number
-) {
-  const fill = getTerrainBaseFill(neighborTerrain, seed);
-  const shade = getTerrainShadeFill(neighborTerrain);
-  const r0 = 4.2 + (seed * 3.1) % 2.4;
-  const r1 = 4.8 + (seed * 5.7) % 2.6;
-  const r2 = 4.0 + (seed * 7.3) % 2.5;
-  const r3 = 3.8 + (seed * 2.9) % 2.2;
-
-  // Soft underside edge lip shadow for 2.5D depth
-  ctx.fillStyle = shade;
-  ctx.beginPath();
-  if (side === 0) {
-    ctx.arc(px + 6, py + 1.2, r0, 0, Math.PI);
-    ctx.arc(px + 16, py + 1.2, r1, 0, Math.PI);
-    ctx.arc(px + 27, py + 1.2, r2, 0, Math.PI);
-    ctx.arc(px + 35, py + 1.2, r3, 0, Math.PI);
-  } else if (side === 1) {
-    ctx.arc(px + 6, py + TILE_SIZE - 1.2, r0, Math.PI, Math.PI * 2);
-    ctx.arc(px + 17, py + TILE_SIZE - 1.2, r1, Math.PI, Math.PI * 2);
-    ctx.arc(px + 28, py + TILE_SIZE - 1.2, r2, Math.PI, Math.PI * 2);
-    ctx.arc(px + 35, py + TILE_SIZE - 1.2, r3, Math.PI, Math.PI * 2);
-  } else if (side === 2) {
-    ctx.arc(px + 1.2, py + 6, r0, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px + 1.2, py + 17, r1, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px + 1.2, py + 27, r2, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px + 1.2, py + 35, r3, -Math.PI / 2, Math.PI / 2);
-  } else {
-    ctx.arc(px + TILE_SIZE - 1.2, py + 6, r0, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE - 1.2, py + 17, r1, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE - 1.2, py + 28, r2, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE - 1.2, py + 35, r3, Math.PI / 2, Math.PI * 1.5);
+function drawGround(ctx: CanvasRenderingContext2D, state:GameState,
+  minX:number,maxX:number,minY:number,maxY:number) {
+  if(typeof document==='undefined' || maxX<minX || maxY<minY)return false;
+  const pitch=GROUND_PITCH;
+  const cols=Math.ceil(state.width/BLOCK);
+  const seed=state.mapSeed??0;
+  if(ground?.tiles!==state.tiles || ground.biome!==state.biome || ground.seed!==seed) {
+    const canvas=document.createElement('canvas');
+    canvas.width=state.width*pitch;
+    canvas.height=state.height*pitch;
+    const context=canvas.getContext('2d');
+    if(!context?.createImageData)return false;
+    ground={tiles:state.tiles,biome:state.biome,seed,blocks:[],canvas,ctx:context};
   }
-  ctx.fill();
-
-  // Soft overlapping organic turf/earth scallops
-  ctx.fillStyle = fill;
-  ctx.beginPath();
-  if (side === 0) {
-    ctx.arc(px + 6, py - 0.5, r0, 0, Math.PI);
-    ctx.arc(px + 16, py - 0.5, r1, 0, Math.PI);
-    ctx.arc(px + 27, py - 0.5, r2, 0, Math.PI);
-    ctx.arc(px + 35, py - 0.5, r3, 0, Math.PI);
-  } else if (side === 1) {
-    ctx.arc(px + 6, py + TILE_SIZE + 0.5, r0, Math.PI, Math.PI * 2);
-    ctx.arc(px + 17, py + TILE_SIZE + 0.5, r1, Math.PI, Math.PI * 2);
-    ctx.arc(px + 28, py + TILE_SIZE + 0.5, r2, Math.PI, Math.PI * 2);
-    ctx.arc(px + 35, py + TILE_SIZE + 0.5, r3, Math.PI, Math.PI * 2);
-  } else if (side === 2) {
-    ctx.arc(px - 0.5, py + 6, r0, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px - 0.5, py + 17, r1, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px - 0.5, py + 27, r2, -Math.PI / 2, Math.PI / 2);
-    ctx.arc(px - 0.5, py + 35, r3, -Math.PI / 2, Math.PI / 2);
-  } else {
-    ctx.arc(px + TILE_SIZE + 0.5, py + 6, r0, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE + 0.5, py + 17, r1, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE + 0.5, py + 28, r2, Math.PI / 2, Math.PI * 1.5);
-    ctx.arc(px + TILE_SIZE + 0.5, py + 35, r3, Math.PI / 2, Math.PI * 1.5);
+  for(let by=Math.floor(minY/BLOCK);by*BLOCK<=maxY;by++){
+    for(let bx=Math.floor(minX/BLOCK);bx*BLOCK<=maxX;bx++){
+      const i=by*cols+bx;
+      const version=state.gridVersion??0;
+      const old=ground.blocks[i];
+      if(old?.version===version)continue;
+      // A fire, harvest or zoning edit can also mark the grid dirty. Redraw
+      // only changed terrain and the one-tile halo sampled across boundaries.
+      const x=bx*BLOCK,y=by*BLOCK;
+      const width=Math.min(BLOCK,state.width-x), height=Math.min(BLOCK,state.height-y);
+      const terrain=old?.terrain??[];
+      let changed=false, index=0;
+      for(let yy=Math.max(0,y-1); yy<=Math.min(state.height-1,y+height); yy++){
+        const row=state.tiles[yy];
+        for(let xx=Math.max(0,x-1); xx<=Math.min(state.width-1,x+width); xx++){
+          if(terrain[index]!==row[xx].terrain) {
+            changed=true;
+            terrain[index]=row[xx].terrain;
+          }
+          index++;
+        }
+      }
+      if(changed)paintGroundBlock(ground,x*pitch,y*pitch,width*pitch,height*pitch);
+      if(old)old.version=version;
+      else ground.blocks[i]={version,terrain};
+    }
   }
-  ctx.fill();
+  const w=maxX-minX+1,h=maxY-minY+1;
+  const smooth=ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled=false;
+  ctx.drawImage(ground.canvas,minX*pitch,minY*pitch,w*pitch,h*pitch,minX*TILE_SIZE,minY*TILE_SIZE,w*TILE_SIZE,h*TILE_SIZE);
+  ctx.imageSmoothingEnabled=smooth;
+  return true;
 }
 
 function isDoorOrHubTile(t: Tile | undefined): number {
@@ -348,74 +391,8 @@ function drawTerrain(
   lowPerf: boolean,
   reducedMotion: boolean
 ) {
-  const h = tileHash(tile.x, tile.y);
+  const h = tileHash(tile.x + (state.mapSeed??0), tile.y);
   const h2 = tileHash(tile.x + 31, tile.y + 17);
-  let fill = getTerrainBaseFill(tile.terrain, h);
-
-  if (tile.terrain === 'water') {
-    const shimmer = reducedMotion
-      ? 0.5
-      : Math.sin(animTime * 2.1 + tile.x * 0.7 + tile.y * 0.5) * 0.5 + 0.5;
-    fill = shimmer > 0.58 ? '#2a6c9e' : '#225a87';
-  }
-
-  ctx.fillStyle = fill;
-  ctx.fillRect(px, py, TILE_SIZE + 0.6, TILE_SIZE + 0.6);
-
-  // Subtle multi-tone organic ground variation patches to break grid uniformity
-  if (!lowPerf && tile.terrain !== 'wood_floor' && tile.terrain !== 'stone_floor' && tile.terrain !== 'water') {
-    if (h2 > 0.45) {
-      const patchX = px + 8 + ((h * 27) % 24);
-      const patchY = py + 8 + ((h2 * 23) % 24);
-      const rx = 8 + (h * 7);
-      const ry = 5 + (h2 * 5);
-      if (tile.terrain === 'grass') {
-        ctx.fillStyle = h > 0.5 ? 'rgba(116, 168, 86, 0.16)' : 'rgba(34, 66, 28, 0.14)';
-      } else if (tile.terrain === 'rich_soil') {
-        ctx.fillStyle = h > 0.5 ? 'rgba(84, 128, 56, 0.15)' : 'rgba(20, 38, 16, 0.18)';
-      } else if (tile.terrain === 'dirt') {
-        ctx.fillStyle = h > 0.5 ? 'rgba(145, 118, 86, 0.16)' : 'rgba(72, 54, 36, 0.16)';
-      } else if (tile.terrain === 'sand') {
-        ctx.fillStyle = h > 0.5 ? 'rgba(232, 212, 158, 0.2)' : 'rgba(156, 126, 76, 0.16)';
-      } else {
-        ctx.fillStyle = h > 0.5 ? 'rgba(255, 255, 255, 0.24)' : 'rgba(148, 175, 206, 0.16)';
-      }
-      ctx.beginPath();
-      ctx.ellipse(patchX, patchY, rx, ry, h * Math.PI, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  // Organic rounded edge overlaps from higher-layer cardinal neighbors (breaks boxy grid seams!)
-  const myLayer = TERRAIN_OVERLAP_PRIORITY[tile.terrain];
-  if (myLayer >= 0) {
-    const tiles = state.tiles;
-    if (tile.y > 0) {
-      const nt = tiles[tile.y - 1][tile.x].terrain;
-      if (TERRAIN_OVERLAP_PRIORITY[nt] > myLayer) {
-        drawOrganicEdgeFringe(ctx, px, py, 0, nt, tileHash(tile.x, tile.y - 1));
-      }
-    }
-    if (tile.y < state.height - 1) {
-      const st = tiles[tile.y + 1][tile.x].terrain;
-      if (TERRAIN_OVERLAP_PRIORITY[st] > myLayer) {
-        drawOrganicEdgeFringe(ctx, px, py, 1, st, tileHash(tile.x, tile.y + 1));
-      }
-    }
-    if (tile.x > 0) {
-      const wt = tiles[tile.y][tile.x - 1].terrain;
-      if (TERRAIN_OVERLAP_PRIORITY[wt] > myLayer) {
-        drawOrganicEdgeFringe(ctx, px, py, 2, wt, tileHash(tile.x - 1, tile.y));
-      }
-    }
-    if (tile.x < state.width - 1) {
-      const et = tiles[tile.y][tile.x + 1].terrain;
-      if (TERRAIN_OVERLAP_PRIORITY[et] > myLayer) {
-        drawOrganicEdgeFringe(ctx, px, py, 3, et, tileHash(tile.x + 1, tile.y));
-      }
-    }
-  }
-
   // Subtle worn dirt footpaths near doors & colony hubs
   if (!lowPerf) {
     drawWornFootpath(ctx, state, tile, px, py, h);
@@ -587,50 +564,9 @@ function drawTerrain(
     const sLand = tile.y < state.height - 1 && state.tiles[tile.y + 1][tile.x].terrain !== 'water';
     const wLand = tile.x > 0 && state.tiles[tile.y][tile.x - 1].terrain !== 'water';
     const eLand = tile.x < state.width - 1 && state.tiles[tile.y][tile.x + 1].terrain !== 'water';
-    const foamPulse = reducedMotion
-      ? 1
-      : 1 + Math.sin(animTime * 2.3 + tile.x * 1.1 + tile.y * 0.9) * 0.85;
-
     if (nLand || sLand || wLand || eLand) {
-      ctx.fillStyle = 'rgba(125, 211, 252, 0.24)';
-      if (nLand) ctx.fillRect(px, py, TILE_SIZE, 7);
-      if (sLand) ctx.fillRect(px, py + TILE_SIZE - 7, TILE_SIZE, 7);
-      if (wLand) ctx.fillRect(px, py, 7, TILE_SIZE);
-      if (eLand) ctx.fillRect(px + TILE_SIZE - 7, py, 7, TILE_SIZE);
-
-      ctx.strokeStyle = 'rgba(224, 242, 254, 0.56)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      if (nLand) {
-        ctx.moveTo(px + 2, py + 4 + foamPulse * 0.5);
-        ctx.quadraticCurveTo(px + TILE_SIZE * 0.5, py + 6.5 + foamPulse, px + TILE_SIZE - 2, py + 4 + foamPulse * 0.5);
-      }
-      if (sLand) {
-        ctx.moveTo(px + 2, py + TILE_SIZE - 4 - foamPulse * 0.5);
-        ctx.quadraticCurveTo(
-          px + TILE_SIZE * 0.5,
-          py + TILE_SIZE - 6.5 - foamPulse,
-          px + TILE_SIZE - 2,
-          py + TILE_SIZE - 4 - foamPulse * 0.5
-        );
-      }
-      if (wLand) {
-        ctx.moveTo(px + 4 + foamPulse * 0.5, py + 2);
-        ctx.quadraticCurveTo(px + 6.5 + foamPulse, py + TILE_SIZE * 0.5, px + 4 + foamPulse * 0.5, py + TILE_SIZE - 2);
-      }
-      if (eLand) {
-        ctx.moveTo(px + TILE_SIZE - 4 - foamPulse * 0.5, py + 2);
-        ctx.quadraticCurveTo(
-          px + TILE_SIZE - 6.5 - foamPulse,
-          py + TILE_SIZE * 0.5,
-          px + TILE_SIZE - 4 - foamPulse * 0.5,
-          py + TILE_SIZE - 2
-        );
-      }
-      ctx.stroke();
-
       // Curved shoreline reeds & cattails along land-water banks
-      if (!lowPerf && h > 0.44) {
+      if (!lowPerf && h > 0.61) {
         const reedSway = reducedMotion ? 0 : Math.sin(animTime * 2.1 + tile.x * 1.4 + tile.y) * 1.5;
         const rx = nLand
           ? px + 10 + ((h * 20) % 20)
@@ -667,15 +603,19 @@ function drawTerrain(
     }
 
     // Gentle specular water ripples & sunlit shimmer lines
-    if (!lowPerf || h > 0.45) {
+    if (h > (lowPerf ? 0.74 : 0.48)) {
       const waveOffset = reducedMotion ? 0 : Math.sin(animTime * 2 + tile.x + tile.y) * 2.8;
       ctx.strokeStyle = 'rgba(186, 230, 253, 0.36)';
       ctx.lineWidth = 1.35;
       ctx.beginPath();
-      ctx.moveTo(px + 7 + waveOffset, py + TILE_SIZE * 0.36);
-      ctx.quadraticCurveTo(px + 13 + waveOffset, py + TILE_SIZE * 0.32, px + 19 + waveOffset, py + TILE_SIZE * 0.36);
-      ctx.moveTo(px + 16 - waveOffset, py + TILE_SIZE * 0.68);
-      ctx.quadraticCurveTo(px + 22.5 - waveOffset, py + TILE_SIZE * 0.64, px + 29 - waveOffset, py + TILE_SIZE * 0.68);
+      const wx=px+7+((h*47)%12)+waveOffset;
+      const wy=py+10+h2*17;
+      ctx.moveTo(wx,wy);
+      ctx.quadraticCurveTo(wx+6,wy-1.6,wx+11+h2*5,wy);
+      if(h2>.51){
+        ctx.moveTo(wx-1,wy+4);
+        ctx.lineTo(wx+4,wy+4);
+      }
       ctx.stroke();
 
       // Tiny specular sun glint sparkle on open water
@@ -690,12 +630,11 @@ function drawTerrain(
       }
     }
   } else if (tile.terrain === 'rich_soil') {
-    ctx.fillStyle = 'rgba(20, 35, 16, 0.32)';
-    ctx.beginPath();
-    ctx.ellipse(px + 8, py + 10, 3.8, 1.8, 0.2, 0, Math.PI * 2);
-    ctx.ellipse(px + 26, py + 27, 4.2, 1.8, -0.15, 0, Math.PI * 2);
-    ctx.ellipse(px + 17, py + 19, 2.8, 1.4, 0.1, 0, Math.PI * 2);
-    ctx.fill();
+    if (h>.48) {
+      ctx.fillStyle='rgba(23, 36, 18, 0.26)';
+      ctx.fillRect(px+7+h2*16,py+9+h*21,5,2);
+      ctx.fillRect(px+15+h2*12,py+6+h*18,3,2);
+    }
   }
 }
 
@@ -766,106 +705,81 @@ function drawNatural(
 ) {
   const cx = px + TILE_SIZE / 2;
   const cy = py + TILE_SIZE / 2;
-  const h = tileHash(tile.x, tile.y);
+  const h = tileHash(tile.x+(state.mapSeed??0), tile.y);
 
   if (tile.natural === 'rock' || tile.natural === 'steel_ore') {
     const isOre = tile.natural === 'steel_ore';
-    // Grounded 2.5D south-east drop shadow
-    ctx.fillStyle = 'rgba(11, 17, 20, 0.34)';
-    ctx.beginPath();
-    ctx.roundRect(px + 2, py + 4, TILE_SIZE - 1, TILE_SIZE - 1, 5);
-    ctx.fill();
-
-    // Base dark cliff mass
-    ctx.fillStyle = isOre ? '#1e293b' : '#292524';
-    ctx.beginPath();
-    ctx.roundRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1, 5);
-    ctx.fill();
-
-    // South/East deep shaded rock face
-    ctx.fillStyle = isOre ? '#334155' : '#44403c';
-    ctx.beginPath();
-    ctx.roundRect(px + 1.5, py + 1.5, TILE_SIZE - 3, TILE_SIZE - 3, 4.5);
-    ctx.fill();
-
-    // Midtone sculpted boulder body (slightly faceted polygon)
-    ctx.fillStyle = isOre ? '#4b5c73' : '#635c55';
-    ctx.beginPath();
-    ctx.moveTo(px + 4, py + 7);
-    ctx.lineTo(px + 13, py + 2.5);
-    ctx.lineTo(px + 30, py + 3.5);
-    ctx.lineTo(px + 36, py + 11);
-    ctx.lineTo(px + 35, py + 29);
-    ctx.lineTo(px + 25, py + 33.5);
-    ctx.lineTo(px + 7, py + 31);
-    ctx.lineTo(px + 3.5, py + 20);
-    ctx.closePath();
-    ctx.fill();
-
-    // Top-left sunlit chiseled facet plane
-    ctx.fillStyle = isOre ? '#647994' : '#857d75';
-    ctx.beginPath();
-    ctx.moveTo(px + 5, py + 8);
-    ctx.lineTo(px + 14, py + 3.5);
-    ctx.lineTo(px + 29, py + 4.5);
-    ctx.lineTo(px + 22, py + 15);
-    ctx.lineTo(px + 10, py + 18);
-    ctx.closePath();
-    ctx.fill();
-
-    // Crisp top sunlit ridge rim
-    ctx.strokeStyle = 'rgba(241, 245, 249, 0.24)';
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.moveTo(px + 7, py + 7.5);
-    ctx.lineTo(px + 14.5, py + 4);
-    ctx.lineTo(px + 27.5, py + 5);
-    ctx.stroke();
-
-    // Chiseled fracture & strata lines
-    ctx.strokeStyle = 'rgba(15, 23, 42, 0.48)';
-    ctx.lineWidth = 1.15;
-    ctx.beginPath();
-    ctx.moveTo(px + 10, py + 18);
-    ctx.lineTo(px + 22, py + 15);
-    ctx.lineTo(px + 33, py + 22);
-    ctx.moveTo(px + 22, py + 15);
-    ctx.lineTo(px + 19, py + 30);
-    ctx.stroke();
+    // Neighboring rock cells share displaced corners. Cut an irregular
+    // silhouette at the outside and keep a lit facet on each mineable cell.
+    const rock = (t?:Tile)=>t?.natural==='rock'||t?.natural==='steel_ore';
+    const {x,y}=tile;
+    const w=rock(state.tiles[y][x-1]), e=rock(state.tiles[y][x+1]);
+    const n=rock(state.tiles[y-1]?.[x]), s=rock(state.tiles[y+1]?.[x]);
+    const v=tileHash(y+103,x);
+    const desert=state.biome==='desert', frost=state.biome==='tundra';
+    const dark=isOre?'#283547':desert?'#66362b':frost?'#394557':'#3f3936';
+    const wall=isOre?'#3a4d61':desert?'#914732':frost?'#566a7e':'#64584c';
+    const mid=isOre?'#506680':desert?'#b95d3d':frost?'#778d9d':'#837467';
+    const cap=isOre?'#7690a6':desert?(h>.45?'#e1935c':'#d98050'):frost?'#a7bcca':h>.45?'#a2937e':'#998673';
+    const shape=(color:string,...points:number[])=>{
+      ctx.fillStyle=color;
+      ctx.beginPath();
+      ctx.moveTo(points[0],points[1]);
+      for(let i=2;i<points.length;i+=2)ctx.lineTo(points[i],points[i+1]);
+      ctx.closePath();
+      ctx.fill();
+    };
+    const nw=tileHash(x,y),ne=tileHash(x+1,y),sw=tileHash(x,y+1),se=tileHash(x+1,y+1);
+    const ax=px+(w?nw*17-9:5+nw*7),ay=py+(n?tileHash(y,x+4)*18-10:nw*8+1);
+    const bx=px+(e?ne*17+32:36-ne*6),by=py+(n?tileHash(y,x+5)*18-10:ne*9+1);
+    const cx1=px+(w?sw*17-9:sw*9+4),cy1=py+(s?tileHash(y+1,x+4)*18+32:39-sw*4);
+    const dx=px+(e?se*17+32:36-se*8),dy=py+(s?tileHash(y+1,x+5)*18+32:39-se*4);
+    const u=px+10+17*h,m=py+11+13*v,b=px+20+v*9,z=py+21+h*7;
+    const wallH=s?0:10;
+    if(!s || !e){
+      ctx.fillStyle='rgba(45,26,23,.28)';
+      ctx.beginPath();
+      ctx.ellipse(cx+3,cy+9,18,12,.12,0,Math.PI*2);
+      ctx.fill();
+    }
+    const lx=px+(w?(nw+sw)*8.5-9:1), rx=px+(e?(ne+se)*8.5+32:39);
+    const ly=(ay+cy1)*.5,ry=(by+dy)*.5;
+    shape(dark,ax,ay,bx,by,rx,ry,dx,dy,cx1,cy1,lx,ly);
+    shape(mid,ax,ay,bx,by,rx,ry,dx,dy-wallH,cx1,cy1-wallH,lx,ly);
+    const ridge=py+v*7+4;
+    const edge=n && h>.51;
+    shape(cap,lx,ly,ax,ay,bx,by,bx-5,edge?ridge:m-3,u,m,lx+5,ly+2);
+    if(!lowPerf)shape('rgba(255,229,187,.14)',ax+4,ay+3,u,ridge,bx-5,by,u,m);
+    shape(e && s?'rgba(25,19,20,.13)':wall,u,m,bx-5,edge?ridge:m-3,bx,by,rx,ry,dx,dy-wallH,u+6,m+7);
+    if(!s){
+      shape(wall,lx+1,ly+2,cx1,cy1-wallH,dx,dy-wallH,dx,dy-2,cx1+1,cy1-2);
+      if(desert && !isOre)shape('#e59460',cx1,cy1-9,dx,dy-9,dx,dy-7,cx1+1,cy1-7);
+    }
+    if(!lowPerf || frost){
+      shape(frost&&!isOre?'#e8f4f7':'rgba(255,224,169,.55)',
+        lx+1,ly,ax+1,ay+1,bx,by,ax+4,ay+(frost?9:3));
+      if(frost&&!isOre && h>.35)shape('#c8dce5',ax+4,ay+9,bx,by,bx-6,by+6,u,m,lx+1,ly);
+      if(h>.36)shape('rgba(28,24,30,.33)',u,m,u-3,m+6,lx+5,ly+4,u-5,m+4);
+      if(!s && v>.38){
+        ctx.fillStyle=wall;
+        ctx.fillRect(dx+1,dy-2,5,3);
+        ctx.fillStyle=cap;
+        ctx.fillRect(dx+1,dy-3,4,2);
+      }
+    }
 
     if (isOre) {
-      // Glowing metallic steel & subtle gold-pyrite ore seams
-      ctx.fillStyle = '#60a5fa';
-      ctx.beginPath();
-      ctx.moveTo(px + 7, py + 11);
-      ctx.lineTo(px + 16, py + 8);
-      ctx.lineTo(px + 18, py + 12.5);
-      ctx.lineTo(px + 9, py + 15);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.moveTo(px + 21, py + 22);
-      ctx.lineTo(px + 32, py + 19);
-      ctx.lineTo(px + 33, py + 24.5);
-      ctx.lineTo(px + 22, py + 27);
-      ctx.closePath();
-      ctx.fill();
-
-      // Warm metallic glint highlight
-      const glint =
-        reducedMotion || lowPerf
-          ? 0.7
-          : 0.45 + 0.55 * (Math.sin(animTime * 2.8 + tile.x * 1.9 + tile.y * 1.3) * 0.5 + 0.5);
-      ctx.fillStyle = `rgba(224, 242, 254, ${glint.toFixed(2)})`;
-      ctx.fillRect(px + 10, py + 10, 4.5, 2);
-      ctx.fillRect(px + 24, py + 21.5, 5.5, 2.2);
-      if (h > 0.65) {
-        ctx.fillStyle = `rgba(253, 224, 71, ${(glint * 0.85).toFixed(2)})`;
-        ctx.beginPath();
-        ctx.arc(px + 26, py + 10.5, 2, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      // Cool blue facets distinguish the ore even under snow or dusk.
+      const offset=5-h*9;
+      shape('#4076ad',px+6,py+13+offset,px+15,py+7+offset,px+20,py+12+offset,px+11,py+18+offset);
+      shape('#83c3f4',px+6,py+13+offset,px+15,py+7+offset,px+17,py+10+offset,px+9,py+15+offset);
+      shape('#60a5fa',px+18,z-2,b+4,z-8,b+6,z-3,px+20,z+2);
+      const glint = reducedMotion || lowPerf
+        ? .7
+        : .45+.55*(Math.sin(animTime*2.8+x*1.9+y*1.3)*.5+.5);
+      ctx.fillStyle='rgba(224,242,254,'+glint.toFixed(2)+')';
+      ctx.fillRect(px+11,py+10+offset,4,2);
+      ctx.fillRect(b-1,z-5,4,2);
     }
     return;
   }
@@ -883,6 +797,28 @@ function drawNatural(
     ctx.fill();
 
     if (state.biome === 'desert') {
+      if(h<.19){
+        // A low flowering paddle cactus uses the same wood-source marker.
+        for(const [dx,dy,angle] of [[0,6,0],[-6,0,-.7],[6,1,.72],[1,-6,.3],[-8,-8,.08]]){
+          const ax=cx+dx+sway*.28,ay=cy+dy;
+          ctx.fillStyle=dy<0?'#589456':'#31704b';
+          ctx.strokeStyle='#274334';
+          ctx.lineWidth=1.3;
+          ctx.beginPath();
+          ctx.ellipse(ax,ay,4.4,6.8,angle,0,Math.PI*2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle='#a6bd66';
+          ctx.fillRect(ax-2,ay-3,1.7,3.3);
+          ctx.fillRect(ax+1,ay+1,1.4,1.4);
+        }
+        ctx.fillStyle='#c34039';
+        ctx.fillRect(cx-10,cy-17,5,4);
+        ctx.fillRect(cx,cy-15,4,3);
+        ctx.fillStyle='#ffca5f';
+        ctx.fillRect(cx-9,cy-17,3,2);
+        return;
+      }
       if (h > 0.58) {
         // Twisted Desert Acacia with flared roots & layered umbrella canopy
         ctx.strokeStyle = '#5c3a1d';
@@ -964,7 +900,7 @@ function drawNatural(
         ctx.fillStyle = 'rgba(15, 42, 22, 0.32)';
         ctx.fillRect(cx + 1.4 + csw, cy - 12, 1.4, 21.5);
         // Occasional warm desert crown blossom
-        if (h < 0.24) {
+        if (h < 0.34) {
           ctx.fillStyle = '#f59e0b';
           ctx.beginPath();
           ctx.arc(cx - 0.5 + csw, cy - 15.2, 2.4, 0, Math.PI * 2);
@@ -1574,6 +1510,33 @@ function drawStructure(
       ctx.beginPath();
       ctx.roundRect(px + 4, py + 8.5, TILE_SIZE - 8, TILE_SIZE - 17, 4);
       ctx.stroke();
+
+      // A temporary work mat, vise and blank replace the place setting only
+      // while a builder is physically working on a tabletop order.
+      if (state.weaponOrders?.items?.length && state.pawns.some(p =>
+          p.job.type === 'craft_weapon' && p.job.targetX === tile.x && p.job.targetY === tile.y &&
+          !p.dead && !p.downed && !p.awayOnExpeditionId && !p.path.length &&
+          Math.hypot(tile.x + .5 - p.x, tile.y + .5 - p.y) <= 1.55)) {
+        ctx.fillStyle = '#263941';
+        ctx.beginPath();
+        ctx.roundRect(px + 7, cy - 7, 26, 14, 2);
+        ctx.fill();
+        ctx.fillStyle = '#965623';
+        ctx.fillRect(px + 9, cy - 2, 12, 4);
+        ctx.fillStyle = '#f3b84b';
+        ctx.fillRect(px + 10, cy - 1.5, 9, 1);
+        ctx.fillStyle = '#b2c0cc';
+        ctx.fillRect(px + 18, cy - 1.5, 13, 3);
+        ctx.fillStyle = '#f2f5ea';
+        ctx.fillRect(px + 18, cy - 1.5, 13, 1);
+        ctx.fillStyle = '#8095a6';
+        ctx.fillRect(px + 17, cy - 5, 7, 3.5);
+        ctx.fillRect(px + 17, cy + 1.5, 7, 3.5);
+        ctx.fillStyle = '#e3a44d';
+        ctx.fillRect(px + 20, cy + 5, 1.5, 3);
+        ctx.fillRect(px + 17.5, cy + 8, 6.5, 1.5);
+        break;
+      }
 
       // Lived-in frontier tableware (ceramic mug & wooden plate or warm candle)
       const th = tileHash(tile.x, tile.y);
@@ -2681,6 +2644,7 @@ const ACTIVE_WORK_JOBS = new Set<string>([
   'tend',
   'rescue',
   'clean',
+  'craft_weapon',
   'bury',
 ]);
 
@@ -3204,7 +3168,7 @@ function drawWorkToolAndVfx(
       ctx.arc(10 + p * 9, 0 - p * 2, 1.1, 0, Math.PI * 2);
       ctx.fill();
     }
-  } else if (jt === 'build' || jt === 'repair' || jt === 'deconstruct') {
+  } else if (jt === 'build' || jt === 'repair' || jt === 'deconstruct' || jt === 'craft_weapon') {
     // Swinging Carpenter's Hammer + Timber Dust Puffs
     ctx.save();
     ctx.translate(6.5, 1.5 + bob);
@@ -6803,12 +6767,17 @@ export function renderGame(
   const maxY = Math.min(state.height - 1, Math.ceil((camera.y + halfH) / TILE_SIZE) + 1);
 
   // Layer 1: Organic Terrain, Biome Transitions, Shoreline Reeds, Footpaths, Zones & Filth
+  const textured = drawGround(ctx,state,minX,maxX,minY,maxY);
   for (let y = minY; y <= maxY; y++) {
     const row = state.tiles[y];
     for (let x = minX; x <= maxX; x++) {
       const tile = row[x];
       const px = x * TILE_SIZE;
       const py = y * TILE_SIZE;
+      if (!textured) {
+        ctx.fillStyle=getTerrainBaseFill(tile.terrain, tileHash(x,y));
+        ctx.fillRect(px,py,TILE_SIZE+1,TILE_SIZE+1);
+      }
       drawTerrain(ctx, state, tile, px, py, animTime, lowPerf, reducedMotion);
       drawZone(ctx, tile, px, py);
       if ((tile.filth ?? 0) > 0.15) {

@@ -16,7 +16,7 @@ export interface Autopilot {
 const completed=(s:GameState)=>s.autonomy?.projects.filter(p=>p.status==='used'||p.status==='operational').map(p=>p.id)??[];
 export function clockSpeed(s:GameState) {
   const speed=s.speed||s.lastActiveSpeed;
-  return speed===2 || speed===3 ? speed : 1;
+  return speed===2 || speed===3 || speed===5 ? speed : 1;
 }
 function resume(s:GameState) {
   s.lastActiveSpeed=clockSpeed(s);

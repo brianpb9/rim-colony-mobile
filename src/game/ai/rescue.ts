@@ -1,3 +1,4 @@
+import { paceMultiplier } from '../simulation';
 import { handsFreeActive } from './living';
 import { allowTreatmentSupply, takePlayerControl } from './defense';
 import { isAtCamp } from '../character/journey';
@@ -18,7 +19,7 @@ const armed = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
 
 export function secondsAtSpeed(s: GameState, simulated: number) {
   const speed = s.speed || s.lastActiveSpeed || 1;
-  return Math.ceil(simulated / (speed === 3 ? 3.2 : speed === 2 ? 1.9 : 1));
+  return Math.ceil(simulated / paceMultiplier(speed));
 }
 
 export function bloodSeconds(p: Pawn): number {
@@ -464,10 +465,10 @@ export function coordinateAid(s: GameState) {
   }
   const critical = casualties.find(criticalBloodLoss);
   if (watch?.pausedForIncident && !critical && !s.pawns.some(armed)) watch.pausedForIncident = false;
-  if (critical && !handsFreeActive(s) && watch?.pauseAtSpeed && !watch.pausedForIncident && s.speed === 3 &&
+  if (critical && !handsFreeActive(s) && watch?.pauseAtSpeed && !watch.pausedForIncident && s.speed >= 3 &&
       !s.pendingRaidNegotiation && !s.pendingEvent && !s.gameOver && !s.victory) {
     watch.pausedForIncident = true;
-    s.lastActiveSpeed = 3;
+    s.lastActiveSpeed = s.speed === 5 ? 5 : 3;
     s.speed = 0;
     s.pauseReason = 'manual';
     s.pauseDetail = critical.name + ' · Critical bleeding';

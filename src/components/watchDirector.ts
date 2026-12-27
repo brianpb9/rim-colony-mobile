@@ -113,6 +113,7 @@ export function watchTopic(e:LivingEvent) {
   if (e.kind==='effect') return 'Result';
   if (e.plan.startsWith('tailor-')) return 'Tailoring';
   if (e.plan.startsWith('burial-')) return 'Farewell';
+  if (e.action==='succession') return 'Taking over a shift';
   if (e.plan.startsWith('forage-')) return 'Wild berries';
   if (e.plan.startsWith('harvest-')) return 'Field harvest';
   if (e.plan.startsWith('cook-')) return 'Cooking';
@@ -163,7 +164,7 @@ export function eventClock(state: GameState, event: Pick<LivingEvent,'sim'>) {
 
 export const crewHere = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
 const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','protect','tribute'].includes(e.action ?? '');
-const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('burial-') ? 16 : e.plan.startsWith('kin-') ? 15 :
+const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('burial-') ? 16 : e.action==='succession' ? 15 : e.plan.startsWith('kin-') ? 15 :
   e.plan.startsWith('recovery-') ? 14 : e.plan.startsWith('favor-') ? 13 :
   e.plan.startsWith('outfit-') ? 12 :
   /^(gathering|studyvisit|cleanup|forage|harvest|cook|tailor)-/.test(e.plan) ? 11 :

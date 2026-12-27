@@ -14,6 +14,16 @@ const disassemble={category:'orders',action:'deconstruct'} as const;
 function setup(seed:number) {
   const s=runWithClock({rng:seed,sequence:10000000,remainder:0},()=>createInitialGameState(
     'Zone care','temperate','chill','crashlanded',generateStartingCrew('crashlanded',true),[],false,false,true,false));
+  // A fixed, mixed 4×3 brush fixture independent of generated plots.
+  const {x:cx,y:cy}=s.landing!;
+  for(const t of s.tiles.flat()){
+    t.zone='none';
+    if(Math.abs(t.y-cy)<=1 && Math.abs(t.x-cx)>=2 && Math.abs(t.x-cx)<=5){
+      t.zone=t.x<cx?'stockpile':'grow';
+      t.terrain=t.x<cx?'grass':'rich_soil';
+    }
+  }
+  markGridDirty(s);
   s.nextEventAt=100000;
   s.speed=1;
   s.autonomy!.policy.mode='manual';
@@ -45,7 +55,7 @@ export function runZoneCareTests() {
       Date.now=()=>1798361109187+seed*1000;
       Math.random=()=>((rng=(Math.imul(rng,1664525)+1013904223)>>>0)/4294967296);
       const s=setup(seed);
-      const cx=s.width/2,cy=s.height/2;
+      const {x:cx,y:cy}=s.landing!;
       const t=(x:number,y=0)=>s.tiles[cy+y][cx+x];
       const field=t(2),store=t(-3),vacant=t(1),rice=t(3);
       const walls=[t(-5),t(-4),t(-2),t(5)];
@@ -126,7 +136,7 @@ export function runZoneCareTests() {
     {
       const s=setup(92807);
       const worker=s.pawns.find(p=>p.faction==='colony')!;
-      const cx=s.width/2,cy=s.height/2;
+      const {x:cx,y:cy}=s.landing!;
       const original=getColonyIndex(s).stockpileTiles[0];
       const alternate=s.tiles[cy+3][cx+4];
       s.groundItems=[{x:cx+.5,y:cy+2.5,id:'zone-crate',type:'steel',amount:27}];

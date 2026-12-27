@@ -86,6 +86,7 @@ import type {
   SkillKey,
   WeaponType,
 } from '../game/types';
+import { WeaponOrders } from './WeaponOrders';
 import { PersonalGoal } from './PersonalGoal';
 import { WardrobePanel } from './WardrobePanel';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
@@ -98,6 +99,8 @@ import {
   deriveBodyPartsFromPawn,
 } from './HealthBodyMapSVG';
 import { ResourceCostPills } from './ResourceIcon';
+
+const DevAIInspector = import.meta.env.DEV ? React.lazy(() => import('./DevAIInspector')) : null;
 
 export { coalesceSkillEntries } from '../game/story/profileTimeline';
 
@@ -1126,6 +1129,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           {activeTab === 'overview' && (
             <>
               <PersonalGoal state={state} pawn={pawn}/>
+              {import.meta.env.DEV && DevAIInspector && (
+                <React.Suspense fallback={null}>
+                  <DevAIInspector state={state} pawn={pawn} />
+                </React.Suspense>
+              )}
               {/* Needs Bars */}
               <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
                 <div className="flex items-center justify-between mb-2.5">
@@ -1992,6 +2000,8 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   )}
                 </div>
               </div>
+
+              <WeaponOrders state={state} onChange={onMutate}/>
 
               {/* Colony Armory (Owned Stock ONLY — P0-03 zero free weapon exploit) */}
               <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">

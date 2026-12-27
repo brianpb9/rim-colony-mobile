@@ -1,3 +1,4 @@
+import { settleKitchen } from '../recipes';
 import { simulationRandom, simulationId } from '../simulation';
 import {
   GameState,
@@ -457,6 +458,7 @@ export function triggerRichMentalBreak(
   if (kind === 'food_binge') {
     if (state.resources.meal > 0) {
       state.resources.meal = Math.max(0, state.resources.meal - 2);
+      settleKitchen(state,0,2);
       pawn.food = 100;
     }
     pawn.job = { type: 'wander_break', label: 'Mental Break: Food Binge' };

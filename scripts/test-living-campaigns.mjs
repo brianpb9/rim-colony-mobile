@@ -63,13 +63,13 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
     if(Object.values(s.resources).some(v=>!Number.isFinite(v)||v<-.001)||living.some(p=>![p.x,p.y,p.hp,p.mood].every(Number.isFinite)))flags.add('invalid');
     next=s.gameTime+1.5;
   }
-  const limit=horizon===7?Math.ceil(805*hz/(speed===3?3.2:1)):Math.round(horizon*hz/(speed===3?3.2:1));
+  const limit=horizon===7?Math.ceil(805*hz/(speed===5?5:speed===3?3.2:1)):Math.round(horizon*hz/(speed===5?5:speed===3?3.2:1));
   for(;frame<limit;){
     // Do not give the 3× group extra world ticks at the finish line.
     // Repeated 1/30 addition reaches H8 on tick 24076 (07:30 start).
     const left=horizon===7 ? 24076/30-s.gameTime-s.simulation.remainder : Infinity;
     if(left<=0)break;
-    X.stepSimulation(s,Math.min(1/hz,left/(speed===3?3.2:1)));frame++;
+    X.stepSimulation(s,Math.min(1/hz,left/(speed===5?5:speed===3?3.2:1)));frame++;
     if (s.gameTime>=nextSample && horizon!==7) {
       nextSample+=1;
       for(const p of citizens()) {
@@ -137,6 +137,7 @@ if(mode==='build'){
   if(mode==='tribute')add([1],extra,[1],[30],1800,1);
   if(mode==='matrix')add(range(1,8),range(91701,32),[1,3],[30,60],7);
   if(mode==='freeze')add(range(2,8),range(91701,32),[1],[30],0);
+  if(mode==='five')add([1],range(98101,16),[1,5],[30,60],1800);
   if(mode==='long3')add([1],range(91701,32),[3],[30],5760);
   if(mode==='rates')add([1],range(91701,32),[1,3],[30,60],1800);
   if(mode==='sample')add([1],range(+args[0],+args[1]),[1],[30],1800);

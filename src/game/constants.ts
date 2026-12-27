@@ -9,11 +9,11 @@ import {
   WeaponType,
 } from './types';
 
-export const MAP_WIDTH = 54;
-export const MAP_HEIGHT = 36;
+export const MAP_WIDTH = 72;
+export const MAP_HEIGHT = 50;
 export const TILE_SIZE = 40;
 
-// 1 game day = 120 real seconds at 1x speed (38s at 3x)
+// 1 game day = 120 real seconds at 1x speed (38s at 3x, 24s at 5x)
 export const TREE_WOOD = 22;
 export const SECONDS_PER_DAY = 120;
 export const DAYS_PER_SEASON = 3; // 4 seasons * 3 days = 12-day Frontier Year!
@@ -334,7 +334,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 2.8,
     powerUse: 140,
     description: 'Cooks Fine Meals 2x faster when powered (140W). Requires Electricity.',
-    helpTip: 'Cooks meals faster than a Campfire. Draws -140W (auto-linked colony-wide, no wires needed).',
+    helpTip: 'Draws 140 W. Autopilot switches its own stoves off between meals and uses a campfire when charge is low.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#64748b',
     requiresTech: 'electricity',

@@ -1,3 +1,5 @@
+import { councilTick, stopCouncil } from './components/ColonyBrain';
+import { KitchenOrders } from './components/KitchenOrders';
 import { CombatOrders } from './components/CombatOrders';
 import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
 import { newcomer } from './game/ai/arrivals';
@@ -326,7 +328,7 @@ export function App() {
   });
 
   // Modal Auto-Pause Stack tracking (P1-03)
-  const modalPausedSpeedRef = useRef<1 | 2 | 3 | null>(null);
+  const modalPausedSpeedRef = useRef<1 | 2 | 3 | 5 | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
   const archivedEndRef = useRef<string | null>(null);
 
@@ -624,6 +626,7 @@ export function App() {
         const simBefore = qaOnly ? st.gameTime : 0;
         const start = qaOnly ? performance.now() : 0;
         stepSimulation(st, rawDt);
+        councilTick(st);
         // Local measurement only. Keep the real input and admitted delta
         // separate, including on an artificially stalled renderer.
         if (qaOnly) {
@@ -636,7 +639,7 @@ export function App() {
         saveAccum += rawDt;
 
         // Immediately auto-pause on the exact frame an arrival/negotiation decision appears
-        const postStepSpeed = st.speed as 0 | 1 | 2 | 3;
+        const postStepSpeed = st.speed as 0 | 1 | 2 | 3 | 5;
         if (decisionBlocks(st) && postStepSpeed !== 0) {
           if (modalPausedSpeedRef.current === null) {
             modalPausedSpeedRef.current = postStepSpeed;
@@ -688,7 +691,13 @@ export function App() {
     return () => cancelAnimationFrame(rafId);
   }, [started, performSave]);
 
-  // Keyboard shortcuts (desktop convenience: Space pause, 1/2/3 speed, Esc clear tool/modal)
+  useEffect(()=>{
+    if(!started)return;
+    const current=stateRef.current;
+    return ()=>stopCouncil(current);
+  },[started]);
+
+  // Keyboard shortcuts (desktop convenience: Space pause, 1/2/3/5 speed, Esc clear tool/modal)
   useEffect(() => {
     if (!started) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -710,8 +719,8 @@ export function App() {
           st.pauseDetail = 'Paused by commander';
         }
         forceUiSync();
-      } else if (e.key === '1' || e.key === '2' || e.key === '3') {
-        const s = Number(e.key) as 1 | 2 | 3;
+      } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '5') {
+        const s = Number(e.key) as 1 | 2 | 3 | 5;
         st.speed = s;
         st.lastActiveSpeed = s;
         st.pauseReason = null;
@@ -773,8 +782,8 @@ export function App() {
     restoreAutopilot(loaded);
     stateRef.current = loaded;
     cameraRef.current = {
-      x: loaded.lastCameraX ?? (loaded.width * TILE_SIZE) / 2,
-      y: loaded.lastCameraY ?? (loaded.height * TILE_SIZE) / 2,
+      x: loaded.lastCameraX ?? ((loaded.landing?.x ?? loaded.width/2)+.5)*TILE_SIZE,
+      y: loaded.lastCameraY ?? ((loaded.landing?.y ?? loaded.height/2)+.5)*TILE_SIZE,
       zoom: loaded.lastCameraZoom ?? (window.innerWidth < 640 ? 0.85 : 1.0),
     };
     archivedEndRef.current = null;
@@ -812,7 +821,8 @@ export function App() {
         config.firstLightPrototype ?? false,
         config.earlyStoryPrototypes ?? false,
         config.firstRoof,
-        config.lastMeal
+        config.lastMeal,
+        config.landingSeed
       );
       fresh.hudPrefs = {
         reducedMotion: settings.reducedMotion,
@@ -824,9 +834,9 @@ export function App() {
       if (!saved.ok) return saved.error ?? 'Could not save. Check All colonies or free up browser storage.';
       stateRef.current = fresh;
       cameraRef.current = {
-        x: (fresh.width * TILE_SIZE) / 2,
-        y: (fresh.height * TILE_SIZE) / 2,
-        zoom: config.firstRoof && window.innerHeight < 540 ? .64 : window.innerWidth < 640 ? .85 : 1.0,
+        x: ((fresh.landing?.x ?? fresh.width/2)+.5)*TILE_SIZE,
+        y: ((fresh.landing?.y ?? fresh.height/2)+.5)*TILE_SIZE,
+        zoom: window.innerHeight < 540 ? .64 : window.innerHeight < 610 ? .72 : window.innerWidth < 640 ? .85 : 1.0,
       };
       archivedEndRef.current = null;
       modalPausedSpeedRef.current = null;
@@ -874,7 +884,7 @@ export function App() {
   }, [forceUiSync]);
 
   const handleSetSpeed = useCallback(
-    (spd: 0 | 1 | 2 | 3) => {
+    (spd: 0 | 1 | 2 | 3 | 5) => {
       sound.unlock();
       const st = stateRef.current;
       setWelcomeBackMsg(null);
@@ -947,8 +957,8 @@ export function App() {
       } finally { migrating.current = false; }
       stateRef.current = newState;
       cameraRef.current = {
-        x: (newState.width * TILE_SIZE) / 2,
-        y: (newState.height * TILE_SIZE) / 2,
+        x: ((newState.landing?.x ?? newState.width/2)+.5)*TILE_SIZE,
+        y: ((newState.landing?.y ?? newState.height/2)+.5)*TILE_SIZE,
         zoom: window.innerWidth < 640 ? .85 : 1.0,
       };
       setWorldTab(null);
@@ -1195,6 +1205,7 @@ export function App() {
     persistPlan();
   };
   const takeColony = () => {
+    stopCouncil(state);
     stopAutopilot(state);
     handleSetSpeed(0);
     persistPlan();
@@ -2214,7 +2225,7 @@ export function App() {
               aria-label="First Light Story Prompt"
               className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/85 shadow-2xl ${
                 isLandscape
-                  ? 'max-w-[min(42rem,calc(100vw-112px))] px-3 pt-2 pb-3.5 space-y-1.5'
+                  ? 'max-w-[min(350px,calc(100vw-194px))] self-end mr-14 px-2 pt-2 pb-2 space-y-1.5'
                   : 'max-w-xl px-3 py-2.5 space-y-2'
               } ${
                 firstLightChipMode === 'stranger_choice'
@@ -2948,6 +2959,7 @@ export function App() {
             return (
               <section
                 data-testid="object-history-card"
+                style={{maxHeight:'min(64dvh, calc(100dvh - 145px - var(--sat) - var(--sab)))',overflowY:'auto',overscrollBehavior:'contain'}}
                 aria-label={`${structName} history`}
                 className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-2.5 shadow-2xl space-y-2 text-xs"
               >
@@ -2975,6 +2987,8 @@ export function App() {
                       )}
                     </div>
 
+                    {(inspectedStructure.type==='stove'||inspectedStructure.type==='campfire') &&
+                      <KitchenOrders state={state} onChange={persistPlan}/>}
                     {inspectedStructure.type === 'grave' && (
                       <p className="text-xs leading-snug text-[#EBC88F]">
                         {inspectedStructure.buriedEpitaph ?? (inspectedStructure.buriedName

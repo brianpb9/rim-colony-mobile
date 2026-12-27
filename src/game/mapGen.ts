@@ -1,3 +1,4 @@
+import { surveyLandscape } from './landscape';
 import { simulationRandom, simulationId } from './simulation';
 import { appearanceSeed, freezeAppearance, type HeroKey } from './character/appearance';
 import { mealCast, professions, trainCandidate } from './crew';
@@ -80,30 +81,6 @@ export function createInitialLifeStats(joinedDay = 1): PawnLifeStats {
     researchPoints: 0,
     expeditionsReturned: 0,
   };
-}
-
-function hash2D(x: number, y: number, seed: number): number {
-  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
-  n = (n ^ (n >>> 13)) * 1274126177;
-  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
-}
-
-function smoothNoise(x: number, y: number, scale: number, seed: number): number {
-  const sx = x / scale;
-  const sy = y / scale;
-  const x0 = Math.floor(sx);
-  const y0 = Math.floor(sy);
-  const fx = sx - x0;
-  const fy = sy - y0;
-  const ux = fx * fx * (3 - 2 * fx);
-  const uy = fy * fy * (3 - 2 * fy);
-
-  const a = hash2D(x0, y0, seed);
-  const b = hash2D(x0 + 1, y0, seed);
-  const c = hash2D(x0, y0 + 1, seed);
-  const d = hash2D(x0 + 1, y0 + 1, seed);
-
-  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
 let idCounter = 1;
@@ -415,7 +392,8 @@ export function createInitialGameState(
   firstLightPrototype = false,
   earlyStoryPrototypes = false,
   firstRoof = false,
-  lastMeal = false
+  lastMeal = false,
+  landingSeed?: number
 ): GameState {
   lastMeal = lastMeal && scenario === 'crashlanded' && !!mealCast(presetCrew ?? []);
   if (lastMeal) {
@@ -424,112 +402,8 @@ export function createInitialGameState(
   }
   const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
-  const seed = Math.floor(simulationRandom() * 999999);
-  const w = MAP_WIDTH;
-  const h = MAP_HEIGHT;
-  const cx = Math.floor(w / 2);
-  const cy = Math.floor(h / 2);
-
-  const tiles: Tile[][] = [];
-
-  for (let y = 0; y < h; y++) {
-    const row: Tile[] = [];
-    for (let x = 0; x < w; x++) {
-      const distCenter = Math.hypot(x - cx, y - cy);
-      const elev =
-        smoothNoise(x, y, 7.5, seed) * 0.65 + smoothNoise(x, y, 3.2, seed + 17) * 0.35;
-      const moist = smoothNoise(x, y, 8.5, seed + 41);
-      const oreNoise = smoothNoise(x, y, 2.8, seed + 93);
-
-      const riverCenter = w - 9 + Math.sin(y * 0.22 + seed) * 3.2;
-      const distRiver = Math.abs(x - riverCenter);
-
-      let terrain: Tile['terrain'] =
-        biome === 'desert' ? 'sand' : biome === 'tundra' ? 'snow' : 'grass';
-      let natural: Tile['natural'] = 'none';
-      let naturalHp = 0;
-      let cropGrowth = 0;
-
-      if (distRiver < 1.9 && distCenter > 8) {
-        terrain = 'water';
-      } else if (distRiver < 3.1 && distCenter > 8) {
-        terrain = biome === 'tundra' ? 'dirt' : 'sand';
-      } else if (moist > 0.64) {
-        terrain = biome === 'desert' ? 'dirt' : biome === 'tundra' ? 'grass' : 'rich_soil';
-      } else if (moist < 0.32) {
-        terrain = 'dirt';
-      }
-
-      if (distCenter > 8.5 && terrain !== 'water' && (biome === 'desert' || terrain !== 'sand')) {
-        const edgeBoost = x < 4 || x > w - 5 || y < 3 || y > h - 4 ? 0.14 : 0;
-        if (elev + edgeBoost > (biome === 'desert' ? 0.69 : 0.72)) {
-          if (oreNoise > (biome === 'desert' ? 0.56 : 0.64)) {
-            natural = 'steel_ore';
-            naturalHp = 100;
-          } else {
-            natural = 'rock';
-            naturalHp = 100;
-          }
-          terrain = 'dirt';
-        }
-      }
-
-      if (natural === 'none' && terrain !== 'water') {
-        const r = hash2D(x, y, seed + 211);
-        const treeChance = biome === 'desert' ? 0.055 : biome === 'tundra' ? 0.11 : 0.145;
-        if (distCenter > 5.5 && (biome === 'desert' || terrain !== 'sand')) {
-          if (r < treeChance) {
-            natural = 'tree';
-            naturalHp = 100;
-          } else if (r > 0.965) {
-            natural = 'berry_bush';
-            naturalHp = 60;
-            cropGrowth = 0.85 + simulationRandom() * 0.15;
-          }
-        }
-      }
-
-      row.push({
-        x,
-        y,
-        terrain,
-        natural,
-        naturalHp,
-        cropGrowth,
-        zone: 'none',
-        designation: 'none',
-        structure: null,
-        blueprint: null,
-      });
-    }
-    tiles.push(row);
-  }
-
-  for (let y = cy - 4; y <= cy + 4; y++) {
-    for (let x = cx - 5; x <= cx + 5; x++) {
-      if (tiles[y]?.[x]) {
-        tiles[y][x].natural = 'none';
-        if (tiles[y][x].terrain === 'water') {
-          tiles[y][x].terrain = biome === 'desert' ? 'dirt' : biome === 'tundra' ? 'snow' : 'grass';
-        }
-      }
-    }
-  }
-
-  // Starter Stockpile Zone
-  for (let y = cy - 1; y <= cy + 1; y++) {
-    for (let x = cx - 5; x <= cx - 2; x++) {
-      tiles[y][x].zone = 'stockpile';
-    }
-  }
-
-  // Starter Grow Zone on rich soil
-  for (let y = cy - 1; y <= cy + 1; y++) {
-    for (let x = cx + 2; x <= cx + 5; x++) {
-      tiles[y][x].terrain = 'rich_soil';
-      tiles[y][x].zone = 'grow';
-    }
-  }
+  const seed = landingSeed ?? Math.floor(simulationRandom() * 1000000);
+  const {w,h,cx,cy,tiles,stock,ruins,deer,name:landform} = surveyLandscape(biome,seed);
 
   // Starter Campfire (except Naked Brutality!)
   if (scenario !== 'naked_brutality') {
@@ -540,47 +414,18 @@ export function createInitialGameState(
     };
   }
 
-  const groundItems: GroundItem[] =
-    scenario === 'naked_brutality'
-      ? []
-      : [
-          { id: uid('item'), type: 'wood', amount: 45, x: cx - 4 + 0.5, y: cy - 1 + 0.5 },
-          {
-            id: uid('item'),
-            type: scenario === 'lost_tribe' ? 'raw_food' : 'steel',
-            amount: 30,
-            x: cx - 3 + 0.5,
-            y: cy - 1 + 0.5,
-          },
-          { id: uid('item'), type: 'meal', amount: 8, x: cx - 4 + 0.5, y: cy + 0.5 },
-          { id: uid('item'), type: 'medicine', amount: 6, x: cx - 3 + 0.5, y: cy + 0.5 },
-        ];
-
-  // Ancient Stone Ruins with salvageable walls (loot caches omitted on Zero-Manifest!)
-  const ruinCenters = [
-    { rx: cx - 10, ry: cy - 7, lootType: 'silver' as const, lootAmt: 55 },
-    { rx: cx + 9, ry: cy + 7, lootType: 'steel' as const, lootAmt: 35 },
-  ];
-  for (const r of ruinCenters) {
-    for (let dy = -2; dy <= 2; dy++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        const tx = r.rx + dx;
-        const ty = r.ry + dy;
-        const tile = tiles[ty]?.[tx];
-        if (!tile || tile.terrain === 'water') continue;
-        tile.natural = 'none';
-        tile.terrain = 'stone_floor';
-        const isEdge = Math.abs(dx) === 2 || Math.abs(dy) === 2;
-        const isDoorGap = (dx === 0 && dy === 2) || (dx === 2 && dy === 0);
-        if (isEdge && !isDoorGap && hash2D(tx, ty, seed + 505) > 0.22) {
-          tile.structure = {
-            type: 'stone_wall',
-            hp: 240,
-            maxHp: 240,
-          };
-        }
-      }
+  const groundItems:GroundItem[]=[];
+  if(scenario!=='naked_brutality'){
+    const cargo= [
+      ['wood',45],[scenario==='lost_tribe'?'raw_food':'steel',30],['meal',8],['medicine',6],
+    ] as const;
+    for(const [i,[type,amount]] of cargo.entries()){
+      const t=stock[i+3];
+      groundItems.push({id:uid('item'),type,amount,x:t.x+.5,y:t.y+.5});
     }
+  }
+  for (const [i,ruin] of ruins.entries()) {
+    const r = {rx:ruin.x, ry:ruin.y, lootType:i===0?'silver' as const:'steel' as const, lootAmt:i===0?55:35};
     if (scenario !== 'naked_brutality') {
       groundItems.push({
         id: uid('ruin_loot'),
@@ -601,16 +446,13 @@ export function createInitialGameState(
 
   const starterColonists =
     presetCrew && presetCrew.length > 0
-      ? presetCrew.map((p, idx) => {
+      ? presetCrew.map(p => {
           // Supplied pawns also include Echo migrants. Never re-train a veteran
           // or reassign a person by slot when launching a customized party.
           p = structuredClone(p);
           freezeAppearance(p);
-          const half = Math.floor((presetCrew.length - 1) / 2);
           return {
             ...p,
-            x: cx + (idx - half) + 0.5,
-            y: cy + 2 + 0.5,
             bodyParts: p.bodyParts ?? createHealthyBodyParts(p.maxHp),
             lifeStats: p.lifeStats ?? createInitialLifeStats(1),
             lastDecisionTrace: p.lastDecisionTrace ?? [],
@@ -623,6 +465,10 @@ export function createInitialGameState(
           };
         })
       : generateStartingCrew(scenario);
+  starterColonists.forEach((p,i)=>{
+    p.x = cx+i-Math.floor((starterColonists.length-1)/2)+.5;
+    p.y = cy+2.5;
+  });
 
   const pawns: Pawn[] = [...starterColonists];
 
@@ -678,21 +524,7 @@ export function createInitialGameState(
     });
   }
 
-  // Spawn 5 roaming Wild Deer around the map for hunting
-  const deerOffsets = [
-    { dx: -11, dy: -7 },
-    { dx: 10, dy: -8 },
-    { dx: -12, dy: 8 },
-    { dx: 9, dy: 9 },
-    { dx: 0, dy: -11 },
-  ];
-  for (const off of deerOffsets) {
-    const dx = Math.max(3, Math.min(w - 4, cx + off.dx));
-    const dy = Math.max(3, Math.min(h - 4, cy + off.dy));
-    if (tiles[dy][dx].natural === 'none' && tiles[dy][dx].terrain !== 'water') {
-      pawns.push(createDeer(dx + 0.5, dy + 0.5));
-    }
-  }
+  for(const {x,y} of deer)pawns.push(createDeer(x+.5,y+.5));
 
   const res = getStartingResources(scenario, biome, difficulty, lastMeal);
   if (lastMeal) {
@@ -798,7 +630,7 @@ export function createInitialGameState(
   } else if (openingRoll === 1) {
     openingEventTitle = 'Ship Chunk Shower';
     const dropX = cx - 6 + 0.5;
-    const dropY = cy + 5 + 0.5;
+    const dropY = cy + 4 + 0.5;
     groundItems.push(
       { id: uid('chunk_st'), type: 'steel', amount: 45, x: dropX, y: dropY },
       { id: uid('chunk_ag'), type: 'silver', amount: 50, x: dropX + 1, y: dropY }
@@ -856,7 +688,7 @@ export function createInitialGameState(
     eventLog.push(`D1 07:30 — Gentle Spring Rainfront welcomed ${colonyName} (+40% crop speed).`);
   } else {
     openingEventTitle = 'Ancient Cache Signal';
-    const sx = cx - 7 + 0.5;
+    const sx = cx - 6 + 0.5;
     const sy = cy - 4 + 0.5;
     groundItems.push(
       { id: uid('cache_med'), type: 'medicine', amount: 4, x: sx, y: sy },
@@ -1007,6 +839,7 @@ export function createInitialGameState(
       wavesSpawned: 0,
     },
     mapSeed: seed,
+    landing: {x:cx,y:cy,landform},
     simulation: firstRoof ? { rng: seed, sequence: 0, remainder: 0 } : undefined,
     nextEventAt: lastMeal || firstRoof ? 210 : useFirstLight ? 180 : 70,
     raidsDefeated: 0,

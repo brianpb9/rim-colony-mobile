@@ -1,0 +1,234 @@
+import { availableForAssignment, isAtCamp } from '../character/journey';
+import { getColonyIndex } from '../colonyIndex';
+import { SECONDS_PER_DAY, TECH_TREE, TREE_WOOD } from '../constants';
+import { getColonyPower } from '../engine';
+import { readyToHarvest } from '../harvest';
+import { canColonyReach } from '../pathfinding';
+import type { GameState, Pawn, PawnJob, Tile } from '../types';
+import { mayHarvest } from '../zones';
+import { emitLiving, handsFreeActive } from './living';
+import { projectOnHold } from './projectWork';
+
+const jobs = {
+  build: ['builder','construction','Building'],
+  cook: ['cook','cooking','Cooking'],
+  harvest: ['grower','growing','Harvesting'],
+  mine: ['miner','mining','Mining'],
+  research: ['researcher','intellectual','Research'],
+  chop: ['grower','growing','Chopping'],
+} as const;
+type Job=keyof typeof jobs;
+type Option={job:Job;skill:number;priority:number;count:number};
+type Action={jobType:PawnJob['type'];score:number;reason:string;label:string};
+type Brief={day:number;crew:number;meals:number;raw:number;wood:number;steel:number;options:Option[]};
+type Session={grant:number; advice?:Advice};
+type Candidate={worker:Pawn;sites:Set<string>;policy:string};
+type Advice=Candidate & {
+  job:Job; until:number; note:string;
+  started?:{assignment:PawnJob;decision:string;plan:string};
+  done?:string;
+};
+type Proposal={session:Session;time:number;fingerprint:string;request:string;candidates:Candidate[]};
+const target=(t:Tile)=>JSON.stringify([t.x,t.y,t.blueprint?.projectId,t.blueprint?.structure,t.structure?.type,t.natural]);
+function permissions(s:GameState,p:Pawn,job:Job) {
+  return JSON.stringify([s.autonomy?.policy,p.roles,p.priorities,job==='research'?s.research.activeTech:null,
+    s.kitchen?.order,s.weaponOrders?.items?.map(o=>o.id)]);
+}
+
+// The UI keeps the original brief until the reply arrives. A serialized copy,
+// another colony and a previous mandate have no authority. Neither object is
+// stored on GameState or sent as part of an option.
+const sessions=new WeakMap<GameState,Session>();
+const proposals=new WeakMap<Brief,Proposal>();
+const bounded=(v:number)=>Number.isFinite(v)?Math.max(0,Math.min(9999,Math.floor(v))):0;
+const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
+const routine=(type:string):type is Job=>Object.hasOwn(jobs,type);
+
+function calm(s:GameState) {
+  return handsFreeActive(s) && !s.pendingEvent && !s.pendingRaidNegotiation && !s.defense &&
+    !getColonyIndex(s).fireTiles.length && !s.pawns.some(p=>
+      local(p) ? p.downed || p.bleeding>0 || p.food<15 || p.mentalBreakUntil>s.gameTime :
+      (p.faction==='raider'||p.faction==='animal')&&!p.dead&&!p.downed&&!p.fleeing);
+}
+
+function available(s:GameState,p:Pawn) {
+  return availableForAssignment(s,p)&&!p.drafted&&!p.carrying&&p.food>=35&&p.rest>=35&&
+    p.hp>=p.maxHp*.5&&!p.aim?.guided&&(p.aim?.until??0)<=s.gameTime&&
+    !(p.vacancy&&!p.vacancy.done&&p.vacancy.until>s.gameTime)&&
+    !p.mourning?.work&&!p.sewingRequest&&!p.job.shiftPlan&&
+    (p.job.type==='idle'||routine(p.job.type));
+}
+
+function possible(s:GameState,job:Job) {
+  const idx=getColonyIndex(s);
+  const q=s.living?.readiness?.quarry;
+  switch(job) {
+    case 'build': return idx.blueprints.filter(t=>t.blueprint&&!projectOnHold(s,t));
+    case 'cook': {
+      const mouths=s.pawns.filter(p=>p.faction==='colony'&&!p.dead).length;
+      if(s.kitchen?.order || s.resources.raw_food<2 || s.resources.meal>=Math.max(8,mouths*5))return [];
+      return [...(idx.structureTiles.campfire??[]),
+        ...(idx.structureTiles.stove??[]).filter(t=>getColonyPower(s,t).powered)];
+    }
+    case 'harvest': return [...new Set([...idx.designations.harvest,...idx.harvestTiles.filter(t=>t.natural==='crop_rice')])]
+      .filter(t=>mayHarvest(t)&&readyToHarvest(t));
+    case 'mine': return idx.designations.mine.filter(t=>t.designation==='mine'&&
+      (t.natural==='rock'||t.natural==='steel_ore')&&(q?.x!==t.x||q.y!==t.y));
+    case 'chop': return idx.designations.chop.filter(t=>t.designation==='chop'&&t.natural==='tree');
+    case 'research': {
+      const tech=TECH_TREE.find(t=>t.id===s.research.activeTech);
+      return tech && !s.research.unlocked[tech.id] && !tech.requires?.some(id=>!s.research.unlocked[id])
+        ? (idx.structureTiles.research_bench??[]) : [];
+    }
+  }
+}
+
+function inspect(s:GameState) {
+  const {meal,raw_food,wood,steel}=s.resources;
+  const crew=s.pawns.filter(local);
+  const brief:Brief={day:bounded(s.day),crew:bounded(crew.length),meals:bounded(meal),
+    raw:bounded(raw_food),wood:bounded(wood),steel:bounded(steel),options:[]};
+  const choices:{worker:Pawn;sites:Tile[]}[]=[];
+  if(calm(s))for(const job of Object.keys(jobs) as Job[]) {
+    const [role,skill]=jobs[job];
+    const workers=crew.filter(p=>available(s,p)&&p.roles[role]&&p.priorities?.[role]!==0);
+    if(!workers.length)continue;
+    const free=possible(s,job).filter(t=>!t.fire&&t.designation!=='deconstruct'&&
+      !crew.some(p=>p.job.type!=='idle'&&p.job.targetX===t.x&&p.job.targetY===t.y));
+    if(!free.length)continue;
+    const rank=(p:Pawn)=>p.priorities?.[role]??2;
+    workers.sort((a,b)=>rank(a)-rank(b)||b.skills[skill]-a.skills[skill]);
+    for(const worker of workers) {
+      const sites=free.filter(t=>canColonyReach(s,worker.x,worker.y,t.x,t.y,true));
+      if(!sites.length)continue;
+      const count=job==='cook'?Math.min(sites.length,Math.floor(raw_food/2)):sites.length;
+      brief.options.push({job,skill:bounded(worker.skills[skill]),priority:bounded(rank(worker)),count:bounded(count)});
+      choices.push({worker,sites});
+      break;
+    }
+  }
+  // Keep worker identity and exact locations entirely local. Even a changed
+  // target with the same aggregate count invalidates a pending reply.
+  const fingerprint=JSON.stringify([brief,s.research.activeTech,choices.map(c=>[c.worker.id,
+    c.sites.map(t=>[t.x,t.y,t.blueprint?.structure,t.structure?.type,t.natural])])]);
+  return {brief,choices,fingerprint};
+}
+
+export function briefFor(s:GameState):Brief {
+  const {brief,choices,fingerprint}=inspect(s);
+  if(brief.options.length) {
+    const grant=s.living!.sessions;
+    let session=sessions.get(s);
+    if(!session||session.grant!==grant) {
+      session={grant};
+      sessions.set(s,session);
+    }
+    const candidates=choices.map(({worker,sites},i)=>({worker,sites:new Set(sites.map(target)),
+      policy:permissions(s,worker,brief.options[i].job)}));
+    proposals.set(brief,{session,time:s.gameTime,fingerprint,request:JSON.stringify(brief),candidates});
+  }
+  return brief;
+}
+
+export function clearAdvice(s:GameState) {
+  sessions.delete(s);
+}
+
+export function acceptAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
+  return accept(s,brief,choice,reason,false);
+}
+
+// A live reply may arrive after unrelated work changed the stock ledger or
+// reordered the menu. The index always denotes the original job.
+export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
+  return accept(s,brief,choice,reason,true);
+}
+
+function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean) {
+  const proposal=proposals.get(brief);
+  proposals.delete(brief);
+  if(!proposal || proposal.session!==sessions.get(s) || proposal.session.grant!==s.living?.sessions ||
+      !calm(s) || !(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=(live?50:30)) ||
+      !Number.isSafeInteger(choice) || choice<0 || typeof reason!=='string' || !reason.trim())return false;
+  if(JSON.stringify(brief)!==proposal.request)return false;
+  const option=brief.options[choice];
+  const candidate=proposal.candidates[choice];
+  if(!option||!candidate||candidate.policy!==permissions(s,candidate.worker,option.job))return false;
+  const current=inspect(s);
+  const index=current.brief.options.findIndex(o=>o.job===option.job);
+  const entry=current.choices[index];
+  if(!entry||entry.worker!==candidate.worker||!entry.sites.some(t=>candidate.sites.has(target(t))))return false;
+  if(!live&&proposal.fingerprint!==current.fingerprint)return false;
+  if(live) {
+    const now=current.brief;
+    const reserve=s.autonomy?.policy.reserve??0;
+    if(now.meals<now.crew*2 || now.wood<reserve ||
+      (brief.steel>=30&&now.steel<30) || (brief.raw>=2&&now.raw<2))return false;
+  }
+  const note=reason.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,160);
+  if(!note)return false;
+  // Rotate the session object so outstanding replies cannot supersede this choice.
+  sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,
+    ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
+  return true;
+}
+
+function currentAdvice(s:GameState) {
+  const session=sessions.get(s);
+  if(!session?.advice)return;
+  const a=session.advice;
+  if(!handsFreeActive(s)||session.grant!==s.living?.sessions||s.gameTime>=a.until||
+     !s.pawns.includes(a.worker)||a.worker.dead||(!a.done&&a.started&&a.worker.job!==a.started.assignment)) {
+    clearAdvice(s);
+    return;
+  }
+  return a;
+}
+
+export function adviceLabel(s:GameState) {
+  const a=currentAdvice(s);
+  if(!a)return;
+  return a.done??(jobs[a.job][2]+(a.started?' in progress':' suggested')+' · '+a.note);
+}
+
+// Re-rank only offers already made by the normal scheduler. No direct command,
+// no designation or permission changes, and no bonus to an emergency task.
+export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
+  const a=currentAdvice(s);
+  if(!a||a.worker!==p||a.started||a.done||!calm(s)||!available(s,p)||s.kitchen?.order||
+     s.weaponOrders?.items?.length||options.length<2)return;
+  const best=options.reduce((x,y)=>y.score>x.score?y:x);
+  const offer=options.find(o=>o.jobType===a.job);
+  if(!offer||offer===best||!routine(best.jobType)||best.score>=78||offer.score+10<=best.score)return;
+  const [role]=jobs[a.job];
+  const [competing]=jobs[best.jobType];
+  if(!p.roles[role]||p.priorities?.[role]===0||
+     (p.priorities?.[role]??2)>(p.priorities?.[competing]??2))return;
+  const {brief,choices}=inspect(s);
+  const entry=choices[brief.options.findIndex(o=>o.job===a.job)];
+  if(entry?.worker!==p || a.policy!==permissions(s,p,a.job) ||
+    !entry.sites.every(t=>a.sites.has(target(t))))return;
+  offer.score=Math.min(78,offer.score+10);
+  return (winner:Action)=>{
+    if(winner!==offer||!entry.sites.some(t=>p.job.targetX===t.x&&p.job.targetY===t.y))return;
+    const plan='adviser-'+s.living!.sessions+'-'+s.living!.serial;
+    const decision=emitLiving(s,{kind:'decision',actor:p.id,plan,action:'adviser',choice:a.job,
+      alternative:best.label,why:'The player accepted a suggestion for one routine job.',
+      text:p.name+' chose '+offer.label.toLowerCase()+' before '+best.label.toLowerCase()+'.',
+      x:p.job.targetX,y:p.job.targetY});
+    a.started={assignment:p.job,decision,plan};
+    offer.reason+=' · one player-approved suggestion';
+  };
+}
+
+export function finishAdvice(s:GameState,p:Pawn,job:Job) {
+  const a=currentAdvice(s);
+  if(!a?.started||a.done||a.worker!==p||a.job!==job||p.job.type!==job)return;
+  const {plan,decision}=a.started;
+  const result={build:'One structure built',cook:'One meal cooked',mine:'One deposit mined',
+    harvest:'One harvest gathered',chop:TREE_WOOD+' wood gathered',research:'Research advanced'}[job];
+  a.done=result+' · suggestion fulfilled';
+  emitLiving(s,{kind:'effect',actor:p.id,plan,decision,action:'adviser',target:job,
+    before:'In progress',after:result,text:p.name+' followed the suggestion. '+result+'.',
+    x:p.job.targetX,y:p.job.targetY});
+}

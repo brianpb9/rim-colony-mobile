@@ -297,6 +297,7 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  dish?: import('./recipes').Dish;
   weaponOrder?: number;
   tailoring?: import('./character/wardrobe').Tailoring;
   burialPhase?: 'fetch' | 'carry' | 'inter';
@@ -355,6 +356,7 @@ export interface PawnJob {
 export type PawnFaction = 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' | 'visitor' | 'trader';
 
 export interface Pawn {
+  vacancy?: import('./ai/succession').Succession;
   aim?: { skill:SkillKey; guided:boolean; level:number; until:number };
   welcome?: { joinedAt:number; skill:SkillKey; seen?:boolean; greeting?: {from:number;until:number;text:string;icon:string} };
   play?: {day:number; friend?:string};
@@ -1001,6 +1003,7 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  kitchen?: import('./recipes').Kitchen;
   autopilot?: import('./ai/autopilot').Autopilot;
   nextGreeting?: number;
   wardrobe?: import('./character/wardrobe').Wardrobe;
@@ -1011,6 +1014,7 @@ export interface GameState {
   eventWait?: import('./ai/handsFree').EventWait;
   deliberation?: import('./ai/deliberation').Deliberation;
   mapSeed?: number;
+  landing?: {x:number;y:number;landform:string};
   simulation?: import('./simulation').SimulationClock;
   defense?: import('./ai/defense').Defense;
   campLife?: import('./story/campLife').CampLife;
@@ -1089,7 +1093,7 @@ export interface GameState {
   lastCameraZoom?: number;
   pauseReason?: PauseReason;
   pauseDetail?: string;
-  lastActiveSpeed?: 1 | 2 | 3;
+  lastActiveSpeed?: 1 | 2 | 3 | 5;
   alerts: GameAlert[];
   eventLog?: string[];
   eventHistory?: EventHistoryEntry[];
@@ -1104,7 +1108,7 @@ export interface GameState {
   gameTime: number;
   day: number;
   hour: number;
-  speed: 0 | 1 | 2 | 3;
+  speed: 0 | 1 | 2 | 3 | 5;
   weather: WeatherState;
   research: ResearchState;
   trader: TraderState;

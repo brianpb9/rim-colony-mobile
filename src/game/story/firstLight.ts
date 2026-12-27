@@ -1,3 +1,4 @@
+import { settleKitchen } from '../recipes';
 import { introduce } from '../ai/arrivals';
 import { simulationRandom, simulationId } from '../simulation';
 import { availableForAssignment } from '../character/journey';
@@ -1462,6 +1463,7 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
     ally.memories = [];
     ally.thoughts = [];
     state.resources.meal -= 2;
+    settleKitchen(state,0,2);
     state.pawns.push(ally);
     watch.friendId = ally.id;
     watch.welcome = 'pending';
@@ -1504,7 +1506,7 @@ function nearCamp(state: GameState, pawn: Pawn): boolean {
   // Suggested lamp sites can be fourteen tiles from the original clearing.
   // Use either real landmark, never a moving average of the two travelers.
   const fl = state.firstLight;
-  return Math.hypot(pawn.x - state.width / 2, pawn.y - state.height / 2) <= 9 ||
+  return Math.hypot(pawn.x - (state.landing?.x ?? state.width / 2), pawn.y - (state.landing?.y ?? state.height / 2)) <= 9 ||
     (!!fl?.lampPlaced && fl.lampX !== undefined && fl.lampY !== undefined &&
       Math.hypot(pawn.x - fl.lampX - 0.5, pawn.y - fl.lampY - 0.5) <= 7);
 }

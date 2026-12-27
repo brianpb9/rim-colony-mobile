@@ -121,7 +121,7 @@ let regionCacheVersion = -1;
 let regionCacheW = 0;
 let regionCacheH = 0;
 let colonyRegions = new Int32Array(0);
-const bfsQueue = new Int32Array(4096);
+let bfsQueue = new Int32Array(4096);
 
 function getColonyRegions(state: GameState): Int32Array {
   const gv = state.gridVersion ?? 0;
@@ -141,6 +141,7 @@ function getColonyRegions(state: GameState): Int32Array {
   regionCacheH = state.height;
   if (colonyRegions.length !== size) {
     colonyRegions = new Int32Array(size);
+    if (bfsQueue.length < size) bfsQueue = new Int32Array(size);
   } else {
     colonyRegions.fill(0);
   }
@@ -261,7 +262,7 @@ export function findPath(
 
   const adjacentOk = options?.adjacentOk ?? false;
   const faction = options?.faction ?? 'colony';
-  const maxIter = options?.maxIterations ?? 900;
+  const maxIter = options?.maxIterations ?? (w*h>1944 ? w*h*2 : 900);
 
   if (sx === gx && sy === gy) return [];
   if (adjacentOk && Math.abs(sx - gx) <= 1 && Math.abs(sy - gy) <= 1) {

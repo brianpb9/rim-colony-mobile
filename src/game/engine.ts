@@ -1,6 +1,9 @@
+import { finishAdvice } from './ai/adviser';
+import { finishVacancy } from './ai/succession';
+import { finishRecipe, gatherIngredient, recipes, recipeStillValid, servedDish, settleKitchen } from './recipes';
 import { deskStatus, researchOnly } from './ai/scholar';
 import { advanceAttack, closestThreat, combatReady, targetable } from './ai/attack';
-import { recordStoveMeal, withdrawAppliance } from './ai/powerPlan';
+import { recordStoveMeal, stoveDemand, withdrawAppliance } from './ai/powerPlan';
 import { cancelQuarry, stoneDelivered } from './ai/quarry';
 import { saveStraw, stepTailoring, warmth, wearLayer, workGearRate } from './character/wardrobe';
 import { introduce } from './ai/arrivals';
@@ -16,7 +19,7 @@ import { advanceCareJob, stepCare } from './ai/care';
 import { stepWorkshop } from './ai/apprentice';
 import { arrivalBlocks, decisionBlocks, requestIncidentPause, stepOffers } from './ai/handsFree';
 import { handsFreeActive } from './ai/living';
-import { simulationRandom, runWithClock } from './simulation';
+import { simulationRandom, runWithClock, paceMultiplier } from './simulation';
 import { stepDefense, takePlayerControl, allowTreatmentSupply, defenseTarget } from './ai/defense';
 import { appliance, reviewCouncil, recordIdea } from './ai/council';
 import { reconcileLeadership } from './world/leadership';
@@ -223,6 +226,8 @@ export function completeActiveQuest(state: GameState): boolean {
   if (!q) return false;
   if ((state.resources[q.needType] ?? 0) < q.needAmount) return false;
   state.resources[q.needType] -= q.needAmount;
+  if (q.needType==='raw_food' || q.needType==='meal')
+    settleKitchen(state,q.needType==='raw_food'?q.needAmount:0,q.needType==='meal'?q.needAmount:0);
   state.resources.silver += q.rewardSilver;
   state.resources.medicine += q.rewardMed;
   state.activeQuest = null;
@@ -324,6 +329,7 @@ export function spendResources(
       (state.resources[k as ResourceType] ?? 0) - (v ?? 0)
     );
   }
+  if (cost.raw_food || cost.meal) settleKitchen(state,cost.raw_food,cost.meal);
 }
 
 export function refundResources(
@@ -371,6 +377,8 @@ export function executeTrade(state: GameState, offerId: string): boolean {
   }
 
   state.resources[offer.give.type] -= giveAmount;
+  if (offer.give.type==='raw_food' || offer.give.type==='meal')
+    settleKitchen(state,offer.give.type==='raw_food'?giveAmount:0,offer.give.type==='meal'?giveAmount:0);
   state.resources[offer.receive.type] = (state.resources[offer.receive.type] ?? 0) + receiveAmount;
 
   const visitKey = state.trader.visitId ?? `${state.trader.name}_${Math.floor(state.trader.leavesAt)}`;
@@ -858,7 +866,7 @@ export function countBuiltStructure(state: GameState, type: string): number {
   return idx.structureCounts[type as StructureType] ?? 0;
 }
 
-export function getColonyPower(state: GameState): {
+export function getColonyPower(state: GameState, startingStove?: Tile): {
   generated: number;
   demand: number;
   powered: boolean;
@@ -869,7 +877,7 @@ export function getColonyPower(state: GameState): {
   const c = idx.structureCounts;
   const reactorDemand = state.shipLaunch.active && (c.ship_reactor ?? 0) > 0 ? 200 : 0;
   const demand =
-    (c.stove ?? 0) * 140 +
+    stoveDemand(state, idx.structureTiles.stove, startingStove) +
     (c.turret ?? 0) * 150 +
     (c.research_bench ?? 0) * 80 +
     (c.lamp ?? 0) * 40 +
@@ -2359,7 +2367,7 @@ export function applyDamageToPawn(
         }
       } else if (target.faction === 'wildlife') {
         state.stats.animalsHunted += 1;
-        state.resources.raw_food += 10;
+        gatherIngredient(state,'meat',10);
         addFloatingText(state, target.x, target.y - 0.6, '+10 Meat', '#4ade80');
       } else if (target.faction === 'raider' || target.faction === 'animal') {
         state.stats.raidersDefeated += 1;
@@ -3694,15 +3702,17 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         return;
       }
       if (state.resources.meal > mealHeld(state)) {
+        settleKitchen(state);
         state.resources.meal -= 1;
         notePortion(state);
-        ateMeal(state,pawn);
-        pawn.food = Math.min(100, pawn.food + 74);
-        addThought(pawn, 'ate_meal', 'Ate warm meal', 6, 110, state.gameTime);
+        const dish=servedDish(state,pawn,ateMeal(state,pawn));
+        pawn.food = Math.min(100, pawn.food + 74 + (dish?.fullness??0));
+        addThought(pawn, 'ate_meal', dish ? 'Ate '+dish.name.toLowerCase() : 'Ate warm meal', 6+(dish?.mood??0), 110, state.gameTime);
         setSpeechBubble(pawn, '🍲', state.gameTime, 3.0);
-        addFloatingText(state, pawn.x, pawn.y - 0.5, 'Yum! +Meal', '#4ade80');
+        addFloatingText(state, pawn.x, pawn.y - 0.5, dish?.name??'Yum! +Meal', '#4ade80');
       } else if (state.resources.raw_food > 0) {
         state.resources.raw_food -= 1;
+        settleKitchen(state,1);
         notePortion(state);
         pawn.food = Math.min(100, pawn.food + 45);
         addThought(pawn, 'ate_raw', 'Ate raw food', -4, 80, state.gameTime);
@@ -4024,6 +4034,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     const gained = dt * rate;
     state.research.progress[techId] = Math.min(def.cost, state.research.progress[techId] + gained);
     if (pawn.lifeStats) pawn.lifeStats.researchPoints += gained;
+    finishVacancy(state,pawn,'research');
+    finishAdvice(state,pawn,'research');
     recordDeskUse(state, pawn, tx, ty);
     job.progress = state.research.progress[techId];
     job.progressMax = def.cost;
@@ -4087,7 +4099,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       // A canceled plan must neither remove a tree nor create timber out of thin air.
       if (tile.natural === 'tree' || tile.natural === 'berry_bush') {
         if (tile.natural === 'tree') state.resources.wood += 10;
-        else if (readyToHarvest(tile)) state.resources.raw_food += 3;
+        else if (readyToHarvest(tile)) gatherIngredient(state,'berries',3);
         tile.natural = 'none';
         if (tile.designation === 'chop' || tile.designation === 'harvest') tile.designation = 'none';
       }
@@ -4183,6 +4195,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       markGridDirty(state);
       state.stats.structuresBuilt += 1;
       if (pawn.lifeStats) pawn.lifeStats.structuresBuilt += 1;
+      finishVacancy(state,pawn,'build');
+      finishAdvice(state,pawn,'build');
       sound.play(isMasterwork ? 'milestone' : 'build');
       addFloatingText(
         state,
@@ -4276,6 +4290,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       markGridDirty(state);
       state.resources.wood += TREE_WOOD;
       recordTimber(state, tile);
+      finishAdvice(state,pawn,'chop');
       maybeLevelSkill(state, pawn, 'growing', 0.14);
       addFloatingText(state, tx + 0.5, ty + 0.4, `+${TREE_WOOD} Wood`, '#d97706');
       pawn.job = { type: 'idle', label: 'Idle' };
@@ -4303,17 +4318,20 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       tile.designation = 'none';
       markGridDirty(state);
       if (pawn.lifeStats) pawn.lifeStats.tilesMined += 1;
+      finishVacancy(state,pawn,'mine');
       maybeLevelSkill(state, pawn, 'mining', 0.25, isSteel ? 'steel' : 'rock');
       if (isSteel) {
         const amt = Math.round(26 * yieldMult);
         state.resources.steel += amt;
         deliveredSteel(state,pawn,tile,amt);
+        finishAdvice(state,pawn,'mine');
         grantTechDiscoveryBoost(state, 'electricity', `${pawn.name} extracted conductive steel ore`, 0.2);
         addFloatingText(state, tx + 0.5, ty + 0.4, `+${amt} Steel`, '#7dd3fc');
       } else {
         const amt = Math.round(18 * yieldMult);
         state.resources.stone += amt;
         stoneDelivered(state,pawn,tile,amt);
+        finishAdvice(state,pawn,'mine');
         if ((pawn.lifeStats?.tilesMined ?? 0) >= 3) {
           grantTechDiscoveryBoost(state, 'stonecutting', `${pawn.name} mastered bedrock fracture lines`, 0.2);
         }
@@ -4349,10 +4367,12 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.growing * 0.09) * workMult;
     if (job.progress >= 1.2) {
       const yieldAmt = tile.natural === 'crop_rice' ? 6 : 5;
-      state.resources.raw_food += yieldAmt;
+      gatherIngredient(state,tile.natural==='crop_rice'?'rice':'berries',yieldAmt);
       if (tile.natural==='crop_rice') saveStraw(state);
       finishProvision(state,pawn,'harvest',yieldAmt);
       if (pawn.lifeStats) pawn.lifeStats.cropsHarvested += 1;
+      finishVacancy(state,pawn,'harvest');
+      finishAdvice(state,pawn,'harvest');
       maybeLevelSkill(state, pawn, 'growing', 0.22, tile.natural + '-' + state.season);
       addFloatingText(state, tx + 0.5, ty + 0.4, `+${yieldAmt} Food`, '#4ade80');
       if (tile.natural === 'crop_rice') {
@@ -4378,22 +4398,27 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
-    if (state.resources.raw_food < 2) {
+    if (!recipeStillValid(state,pawn)) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
     const stoveBonus = tile.structure.type === 'stove' ? 1.85 : 1.0;
     job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.cooking * 0.08) * stoveBonus * workMult;
-    if (job.progress >= 2.8) {
-      state.resources.raw_food -= 2;
-      state.resources.meal += 1;
+    const recipe=recipes[job.dish??'standard'];
+    if (job.progress >= recipe.work) {
+      if (!finishRecipe(state,pawn)) {
+        pawn.job={type:'idle',label:'Waiting for ingredients'};
+        return;
+      }
       state.stats.mealsCooked += 1;
       finishProvision(state,pawn,'cook',1);
-      cookedMeal(state,pawn,tile);
+      cookedMeal(state,pawn,tile,job.dish);
       recordStoveMeal(state,pawn,tile);
       if (pawn.lifeStats) pawn.lifeStats.mealsCooked += 1;
+      finishVacancy(state,pawn,'cook');
+      finishAdvice(state,pawn,'cook');
       maybeLevelSkill(state, pawn, 'cooking', 0.25, tile.structure.type + '-' + state.season);
-      addFloatingText(state, tx + 0.5, ty + 0.3, tile.structure.type === 'stove' ? '+1 Fine Meal' : '+1 Meal', '#fb923c');
+      addFloatingText(state, tx + 0.5, ty + 0.3, job.dish ? '+1 '+recipe.name : tile.structure.type === 'stove' ? '+1 Fine Meal' : '+1 Meal', '#fb923c');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
   }
@@ -4959,16 +4984,27 @@ export function stepSimulation(state: GameState, rawDt: number) {
     return;
   }
 
-  // A restored 3× session may already be less than a frame from losing someone.
-  if (!handsFreeActive(state) && state.speed === 3 && state.rescueWatch?.pauseAtSpeed && !state.rescueWatch.pausedForIncident &&
+  // A restored fast session may already be less than a frame from losing someone.
+  if (!handsFreeActive(state) && state.speed >= 3 && state.rescueWatch?.pauseAtSpeed && !state.rescueWatch.pausedForIncident &&
       !state.pendingRaidNegotiation && state.pawns.some(criticalBloodLoss)) {
     coordinateAid(state);
     return;
   }
 
-  const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
+  const rate=paceMultiplier(state.speed);
+  const dt = Math.min(0.1, rawDt) * rate;
   const clock = state.simulation;
-  if (!clock || typeof clock !== 'object') return advanceSimulation(state, dt, rawDt); // Preserve timing in existing campaigns.
+  if (!clock || typeof clock !== 'object') {
+    if(state.speed!==5)return advanceSimulation(state, dt, rawDt);
+    // Old worlds have no fixed-step clock. Split fast frames so that rescue,
+    // pathing and bullets never jump over a decision at the new speed.
+    const steps=Math.ceil(dt*30);
+    for(let i=0;i<steps;i++){
+      advanceSimulation(state,dt/steps,dt/steps/rate);
+      if(!state.speed||state.gameOver||state.victory||arrivalBlocks(state)) break;
+    }
+    return;
+  }
   const interval = 1 / 30;
   // Validate optional save extensions before adding the current frame.
   if (!(clock.remainder >= 0 && clock.remainder < interval)) clock.remainder = 0;
@@ -4977,7 +5013,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
   runWithClock(clock, () => {
     while (clock.remainder + 1e-10 >= interval) {
       clock.remainder = Math.max(0, clock.remainder - interval);
-      advanceSimulation(state, interval, interval / (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1));
+      advanceSimulation(state, interval, interval / rate);
       if (!state.speed || state.gameOver || state.victory || arrivalBlocks(state)) {
         clock.remainder = 0;
         break;
@@ -5927,6 +5963,7 @@ export function resolveColonistSuggestion(state: GameState, accept: boolean): bo
     addThought(pawn, 'listened_to', 'Leadership listened to me', 6, 180, state.gameTime);
     if (sug.actionKind === 'hold_feast' && state.resources.meal >= 3) {
       state.resources.meal -= 3;
+      settleKitchen(state,0,3);
       for (const c of state.pawns) {
         if (isCampColonist(c)) {
           addThought(c, 'colony_feast', 'Colony Feast!', 10, 180, state.gameTime);

@@ -19,8 +19,7 @@ export function runProjectSiteTests() {
   }
 
   const s = createInitialGameState('Planning');
-  const cx = Math.floor(s.width / 2),
-    cy = Math.floor(s.height / 2);
+  const {x:cx,y:cy}=s.landing!;
   const at = (dx: number, dy: number) => s.tiles[cy + dy][cx + dx];
   const starter = findSites(s, 'dorm', 16);
   check(starter.length >= 2, 'Starter map must have a safe alternate site');
@@ -31,7 +30,7 @@ export function runProjectSiteTests() {
   check(findSites(s, 'dorm', 6).length > 0, 'A compact work radius still permits a north dorm');
   check(withinArea(s, at(6, 0), 6) && !withinArea(s, at(6, 1), 6), 'Mandate boundary must be circular');
   check(
-    !validSite(s, 'desk', at(-2, 1), 12) && !validSite(s, 'desk', at(2, 0), 12),
+    s.tiles.flat().filter(t=>t.zone!=='none').every(t=>!validSite(s,'desk',t,12)),
     'Stockpiles and farm plots must be preserved'
   );
 

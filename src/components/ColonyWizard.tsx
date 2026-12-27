@@ -1,3 +1,5 @@
+import { LandingSurvey } from './LandingSurvey';
+import { randomSite } from '../game/landscape';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowRight, Check, ChevronLeft, ChevronRight, Dices, Leaf, MapPin, Pencil,
@@ -18,6 +20,7 @@ import './ColonyWizard.css';
 
 type Step = 0 | 1 | 2;
 type Draft = Pick<ColonyConfig, 'colonyName' | 'scenario' | 'biome' | 'difficulty'> & {
+  seed:number;
   rosters: Partial<Record<ScenarioType, Roster>>;
   firstLight: boolean;
   experiments: boolean;
@@ -58,7 +61,7 @@ const paces: Record<DifficultyType, [LucideIcon, string, string]> = {
 };
 function initialDraft(): Draft {
   return {
-    colonyName: names[0], scenario: 'crashlanded', biome: 'temperate', difficulty: 'classic',
+    seed:randomSite(), colonyName: names[0], scenario: 'crashlanded', biome: 'temperate', difficulty: 'classic',
     firstLight: true, experiments: false,
     rosters: { crashlanded: { heroes: generateStartingCrew('crashlanded', true) } },
   };
@@ -150,7 +153,7 @@ function AdvancedSheet({draft, crew, onSave, onClose}: {
         {lastMeal && <p><strong>The Last Meal</strong> · No prepared meals. To switch openings or try experiments, turn off The Last Meal in Meet the crew.</p>}
         {draft.scenario === 'crashlanded' && !lastMeal && (
           <div className="entry-surface" role="group" aria-label="Opening" data-testid="opening-style-ab-toggle">
-            <Choice title="First Light" icon={Sunrise} hint="Follow Rex and a mysterious light across the river."
+            <Choice title="First Light" icon={Sunrise} hint="Follow Rex and a mysterious light beyond camp."
               selected={firstLight} onSelect={() => setFirstLight(true)} testId="opening-style-first-light" />
             <Choice title="Classic Opening" icon={TentTree} hint="Build freely without the lantern story."
               selected={!firstLight} onSelect={() => setFirstLight(false)} testId="opening-style-classic" />
@@ -271,7 +274,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
     try {
       onStart({
         colonyName: draft.colonyName, biome: draft.biome, difficulty: draft.difficulty,
-        scenario: draft.scenario, crew: structuredClone(crew),
+        landingSeed:draft.seed, scenario: draft.scenario, crew: structuredClone(crew),
         lastMeal: !!roster.lastMeal,
         firstLightPrototype: !roster.lastMeal && draft.scenario === 'crashlanded' && draft.firstLight,
         earlyStoryPrototypes: !roster.lastMeal && draft.experiments,
@@ -332,7 +335,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
           )}
           {step === 1 && (
             <div className="cw-under">
-              <CrewPortraits crew={crew} size={52} />
+              <LandingSurvey biome={draft.biome} seed={draft.seed} change={seed=>setDraft({...draft,seed})}/>
               <p aria-live="polite">{climate(draft.biome)}<br />{biomes[draft.biome][3]}</p>
             </div>
           )}

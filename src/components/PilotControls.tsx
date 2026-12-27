@@ -1,3 +1,4 @@
+import { ColonyBrain } from './ColonyBrain';
 import { ChevronDown, Compass, Play, X } from 'lucide-react';
 import type { GameState } from '../game/types';
 import { clockSpeed, pilotReport } from '../game/ai/autopilot';
@@ -6,7 +7,7 @@ import { eventInbox } from '../game/ai/handsFree';
 import { useEffect, useRef, useState } from 'react';
 
 const diff=(n:number)=>(n>0?'+':'')+n;
-export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>void;stop:()=>void;speed:(s:1|2|3)=>void;save:()=>void}) {
+export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>void;stop:()=>void;speed:(s:1|2|3|5)=>void;save:()=>void}) {
   const [open,set]=useState(false);
   const close=()=>set(false);
   const active=handsFreeActive(s);
@@ -31,11 +32,12 @@ export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>v
         onClick={()=>set(!open)}>{clockSpeed(s)}×<ChevronDown size={12}/></button>
       {open&&<div role="dialog" aria-label="Colony pace" className="rf-auto-sheet rim-panel-warm">
         <header><strong>Simulation speed</strong><button onClick={close} aria-label="Close"><X size={18}/></button></header>
-        <div className="flex gap-1">{([1,2,3] as const).map(k=><button key={k} aria-pressed={s.speed===k} aria-label={'Set speed '+k+'x'}
+        <div className="flex gap-1">{([1,2,3,5] as const).map(k=><button key={k} aria-pressed={s.speed===k} aria-label={'Set speed '+k+'x'}
           onClick={()=>{speed(k);close()}}>{k}×</button>)}</div>
         <h3>Autopilot {active?'on':'off'}</h3>
         <p>Gather supplies, build, defend camp and tend wounds. No tribute by default. Your work limits still apply.</p>
         <p>Check Watch for permissions and Plans for individual jobs. Autopilot resumes on this colony. Manual pauses stay paused.</p>
+        {active && <ColonyBrain s={s}/>}
         {s.autopilot?.enabled&&<label className="flex gap-2 items-center"><input className="w-5 h-5" type="checkbox"
           checked={!!s.autopilot.invite} onChange={e=>{s.autopilot!.invite=e.target.checked;save()}}/>
           <span>Welcome lone wanderers when safe, with a spare bed and two meals each</span></label>}

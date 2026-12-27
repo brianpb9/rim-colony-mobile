@@ -1,0 +1,93 @@
+import { ChefHat, ChevronDown, Minus, Pause, Play, Plus } from 'lucide-react';
+import { getColonyIndex } from '../game/colonyIndex';
+import { getColonyPower } from '../game/engine';
+import {
+  dishes, ingredients, kitchenPlan, mealTarget, pantry, recipes, setKitchenOrder,
+  type Dish, type KitchenOrder, type Menu,
+} from '../game/recipes';
+import type { GameState } from '../game/types';
+import './KitchenOrders.css';
+
+function recipeCost(dish:Dish) {
+  const r=recipes[dish];
+  return dish==='standard'?'2 raw food':ingredients.filter(ing=>r.use[ing]).map(ing=>r.use[ing]+' '+ing).join(' + ');
+}
+function effect(dish:Dish) {
+  const r=recipes[dish];
+  return ['+'+(6+r.mood)+' mood','+'+(74+r.fullness)+' food',r.comfort?'+'+r.comfort+' comfort':'']
+    .filter(Boolean).join(' · ');
+}
+
+export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>void}) {
+  const k=s.kitchen;
+  const order=k?.order;
+  const goods=pantry(s), plan=kitchenPlan(s);
+  const menu=order?.menu??'standard';
+  const kitchens=getColonyIndex(s).structureTiles;
+  const working=(kitchens.campfire??[]).some(t=>!t.fire && t.designation!=='deconstruct') ||
+    ((kitchens.stove??[]).some(t=>!t.fire && t.designation!=='deconstruct') && getColonyPower(s).powered);
+  const cooks=s.pawns.filter(p=>p.faction==='colony' && !p.dead && !p.awayOnExpeditionId);
+  const busy=cooks.filter(p=>!p.downed && p.job.type==='cook');
+  const short=order?.paused?'Cooking is paused.':!working?'Needs a safe fire or a powered stove.':
+    !cooks.some(p=>!p.downed && p.roles.cook && p.priorities?.cook!==0)?
+      'No cook on duty. Check Work Priorities.':plan.why;
+  const prepared=s.campLife?.meals??[];
+  const update=(patch:Partial<KitchenOrder>)=>{
+    if(setKitchenOrder(s,{menu,target:order?.target??Math.min(100,mealTarget(s)),paused:order?.paused??false,...patch})) onChange();
+  };
+  const select=(value:Menu)=>{if(order?.menu!==value) update({menu:value});};
+  const target=plan.target;
+
+  return <details className="kitchen-orders" onToggle={e=>{
+    const el=e.currentTarget;
+    if (el.open) el.scrollIntoView({block:'nearest'});
+  }}>
+    <summary><ChefHat aria-hidden/><strong>Kitchen orders</strong>
+      <span>{order?.paused?'Paused':s.resources.meal+' / '+target}</span>
+      <ChevronDown aria-hidden/></summary>
+    <div className="ko-body">
+      <div className="ko-stock" aria-label="Kitchen inventory">
+        <span>Meals <b>{s.resources.meal}</b></span><span>Raw food <b>{s.resources.raw_food}</b></span>
+        <span>Rice <b>{goods.rice}</b></span><span>Berries <b>{goods.berries}</b></span><span>Meat <b>{goods.meat}</b></span>
+      </div>
+      <p>Ingredients are part of raw food. Harvest rice, pick berries or hunt wildlife for special dishes.</p>
+      <div role="group" aria-label="Recipe" className="ko-menu">
+        <button type="button" aria-pressed={menu==='auto'} onClick={()=>select('auto')}>
+          <strong>Auto menu</strong>
+          <span>Keep two meals ready, then rotate specials. Fall back to everyday meals when needed.</span>
+        </button>
+        {dishes.map(id=>{
+          const ready=prepared.filter(m=>m.dish===id).length;
+          return <button type="button" key={id} aria-pressed={id===menu} onClick={()=>select(id)}>
+            <strong>{recipes[id].name}{ready>0 && id!=='standard' && <em>{ready} ready</em>}</strong>
+            <span>{recipeCost(id)}</span>
+            <span>{effect(id)}</span>
+          </button>;
+        })}
+      </div>
+      <div className="ko-target" role="group" aria-label="Meal stock target">
+        <strong>Keep in stock</strong>
+        <button type="button" disabled={target<=1} aria-label="Lower meal target"
+          onClick={()=>update({target:Math.min(100,target-1)})}><Minus/></button>
+        <b>{target}</b>
+        <button type="button" disabled={target>=100} aria-label="Raise meal target"
+          onClick={()=>update({target:target+1})}><Plus/></button>
+      </div>
+      <div className="ko-actions">
+        <button type="button" onClick={()=>update({paused:!order?.paused})}>
+          {order?.paused?<><Play/>Resume cooking</>:<><Pause/>Pause cooking</>}
+        </button>
+        {order && <button type="button" onClick={()=>{setKitchenOrder(s,null);onChange();}}>Reset</button>}
+      </div>
+      <div className="ko-info" role="status">
+        {s.campLife?.arc?.stage==='cooking' && <p>The promised supper will be finished first.</p>}
+        {busy.slice(0,3).map(p=><p key={p.id}>{p.name} · {p.job.label}</p>)}
+        {short ? <p>{short}</p> : order && plan.dish ? <p>Next dish · {recipes[plan.dish].name}</p> :
+          <p>House routine · Target follows crew size.</p>}
+        {k?.latest && <p>Day {k.latest.day} · {k.latest.name} cooked {recipes[k.latest.dish].name.toLowerCase()}.</p>}
+        {k?.served && <p>Day {k.served.day} · {k.served.name} ate {recipes[k.served.dish].name.toLowerCase()}.</p>}
+      </div>
+      <p>Orders apply to all campfires and stoves. Changes stop unfinished batches. A specific recipe waits for its ingredients. Mood lasts 110s.</p>
+    </div>
+  </details>;
+}

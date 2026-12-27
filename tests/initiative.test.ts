@@ -3,6 +3,7 @@ import { getColonyIndex, markGridDirty } from '../src/game/colonyIndex';
 import { projectNames, type Goal } from '../src/game/ai/planTypes';
 import { startHandsFree, endHandsFree } from '../src/game/ai/living';
 import { setPolicy, stepProjects, planAction, requestPlan } from '../src/game/ai/projects';
+import { canHeatStove } from '../src/game/ai/powerPlan';
 import { reviewReadiness } from '../src/game/ai/readiness';
 import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { STRUCTURES, TREE_WOOD } from '../src/game/constants';
@@ -225,11 +226,37 @@ export function runInitiativeTests(){
       tick(s,20);
       if(mode!=='surplus'){check(!counts(s).stove,'unapproved kitchen: '+mode);continue;}
       check(counts(s).stove===1&&s.resources.steel===30&&s.resources.wood===80,'stove price and buffers');
-      check(getColonyPower(s).demand===STRUCTURES.stove.powerUse,'no active electrical load');
+      const stove=getColonyIndex(s).structureTiles.stove![0];
+      const watts=STRUCTURES.stove.powerUse!;
+      check(getColonyPower(s).demand===0 && getColonyPower(s,stove).demand===watts,'stove standby or preview');
       s.resources.meal=10;
-      tick(s,14);
+      let heated=false;
+      for(let frame=0;frame<14*30;frame++) {
+        stepSimulation(s,1/30);
+        if(s.pawns.some(c=>c.job.type==='cook' && c.job.targetX===stove.x && c.job.targetY===stove.y)) {
+          heated=true;
+          if(getColonyPower(s).demand!==watts)throw Error('Stove cooked without power');
+        }
+      }
+      check(heated,'no real active stove load');
       const p=s.autonomy!.projects.find(p=>p.goal==='stove');
       check(p?.status==='used'&&!!p.stoveMeals&&s.living!.events.some(e=>e.action==='stove'&&e.decision),'missing powered meal');
+      check(getColonyPower(s).demand===0,'finished cook did not turn off');
+      s.hour=21;s.batteryCharge=35;
+      check(!canHeatStove(s,stove,()=>true),'did not prefer free fire on low battery');
+      check(canHeatStove(s,stove,()=>false),'blocked last available powered stove');
+      s.batteryCharge=0;
+      check(!canHeatStove(s,stove,()=>false),'stove worked without charge');
+      s.batteryCharge=600;
+      check(canHeatStove(s,stove,()=>true),'adequate discharge denied');
+      s.autonomy!.policy.overrides.stove='manual';
+      check(getColonyPower(s).demand===watts,'manual override ignored');
+      delete s.autonomy!.policy.overrides.stove;
+      s.tiles[16][32].structure={type:'stove',hp:90,maxHp:90};markGridDirty(s);
+      check(getColonyPower(s).demand===watts,'manual second stove switched off');
+      check(getColonyPower(s,stove).demand===2*watts,'activation mispriced');
+      endHandsFree(s);
+      check(getColonyPower(s).demand===2*watts,'standby persisted without consent');
     }
     return {assertions,detail:'Split gathering, stone permissions, rotating timber shortages, grid recovery and powered cooking'};
   } finally {Math.random=random;}

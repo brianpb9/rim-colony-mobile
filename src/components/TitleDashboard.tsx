@@ -16,6 +16,7 @@ export type ColonyConfig = {
   difficulty: DifficultyType;
   scenario: ScenarioType;
   crew: Pawn[];
+  landingSeed?: number;
   firstRoof?: boolean;
   lastMeal?: boolean;
   firstLightPrototype?: boolean;

@@ -263,3 +263,9 @@
   .cw-page { animation: none; }
   .cw-track span { transition: none; }
 }
+.cw-survey { display:grid;grid-template-columns:minmax(0,1.35fr) minmax(122px,1fr);align-items:center;gap:14px;margin-top:16px;text-align:left }
+.cw-survey canvas {width:100%;aspect-ratio:72/50;display:block;image-rendering:pixelated;border-radius:12px;box-shadow:0 0 0 1px #acbfaf5c}
+.cw-survey strong,.cw-survey small {display:block;line-height:1.25}
+.cw-survey small {color:#b0c3c8;font-size:.8rem;font-variant-numeric:tabular-nums;margin:3px 0 9px}
+.cw-survey button {display:flex;align-items:center;justify-content:center;min-height:44px;width:100%;gap:6px;font-size:.88rem;font-weight:700;color:var(--tint);background:#ffcb7512;border:1px solid #ffcb7569;border-radius:12px}
+@media(max-width:360px) {.cw-survey {gap:10px}}

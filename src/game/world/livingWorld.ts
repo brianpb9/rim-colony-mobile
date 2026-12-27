@@ -1665,8 +1665,8 @@ export function stepExpeditions(
       const cargoSummary = deliverPendingExpeditionCargo(state, exp);
 
       // Return pawns to colony center!
-      const cx = Math.floor(state.width / 2);
-      const cy = Math.floor(state.height / 2);
+      const cx = state.landing?.x ?? Math.floor(state.width / 2);
+      const cy = state.landing?.y ?? Math.floor(state.height / 2);
       for (const pid of exp.pawnIds) {
         const p = state.pawns.find((x) => x.id === pid);
         if (p) {

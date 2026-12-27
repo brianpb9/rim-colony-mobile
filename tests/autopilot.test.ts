@@ -16,7 +16,7 @@ function camp() {
 export function runAutopilotTests() {
   let assertions=0;
   function check(ok:unknown,msg:string) {if(!ok) throw Error(msg);assertions++}
-  for(const speed of [1,3] as const) for (const incident of ['visitor','manhunter','raid','both'] as const) {
+  for(const speed of [1,3,5] as const) for (const incident of ['visitor','manhunter','raid','both'] as const) {
     const s=camp();
     s.speed=speed;
     const silver=s.resources.silver;
@@ -73,5 +73,5 @@ export function runAutopilotTests() {
     stepOffers(s);stepOffers(s);
     check(s.pawns.filter(p=>p.id===id && p.faction==='colony').length===(spare?1:0),'beds and food required for opted in arrival');
   }
-  return {assertions,detail:'One tap at 1× and 3×, simultaneous incidents, return, manual pause, visitors and invitations'};
+  return {assertions,detail:'One tap at 1×, 3× and 5×, simultaneous incidents, return, manual pause, visitors and invitations'};
 }

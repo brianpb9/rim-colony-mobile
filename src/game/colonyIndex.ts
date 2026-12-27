@@ -38,7 +38,7 @@ export interface HeatTile {
 
 // Keep construction mandates and usable bed counts tied to the same camp.
 export function campAnchor(s: GameState, fires: Tile[] | undefined, stock: Tile[]) {
-  const center = { x: Math.floor(s.width / 2), y: Math.floor(s.height / 2) };
+  const center = s.landing ?? { x: Math.floor(s.width / 2), y: Math.floor(s.height / 2) };
   const choices = fires ?? stock.filter(t => isTileWalkable(t));
   const d = (p: Tile) => (p.x - center.x) ** 2 + (p.y - center.y) ** 2;
   return choices.length ? choices.reduce((a,b) => d(b) < d(a) ? b : a) : center;

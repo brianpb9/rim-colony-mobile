@@ -1,7 +1,7 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Captions, Focus, History, Pause, Play, Radio, ScanEye } from 'lucide-react';
+import { ArrowLeft, Captions, ClipboardList, Focus, History, Pause, Play, Radio, ScanEye } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable } from '../game/ai/living';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { WatchPanels, type Panel } from './WatchPanels';
@@ -121,7 +121,7 @@ interface WatchBarProps {
   follow: string | null;
   onFollow: (id: string | null) => void;
   onExit: () => void;
-  onSpeed: (speed: 0 | 1 | 2 | 3) => void;
+  onSpeed: (speed: 0 | 1 | 2 | 3 | 5) => void;
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
   onTakeOver: (scope:'task'|'colony',projectId?:string) => void;
@@ -268,6 +268,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   };
   const resumeLabel = pinned || !follow || unavailable;
   const followLabel = follow === 'director' ? 'Camera' : followed?.name ?? (projectView ? 'Project' : 'Free');
+  const clock = String(hour%24).padStart(2,'0')+':'+String(minute).padStart(2,'0');
   const limit = state.resources.meal < 1 && state.resources.raw_food < 1;
   return <section aria-label="Watch mode" data-testid="watch-mode"
     data-event-id={captions && !panel ? event?.id ?? '' : ''} data-focus={subject} data-camera={follow || 'fixed'}
@@ -275,18 +276,20 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
     className="rp-watch rw-watch">
     <div className="rw-bar rw-nav">
       <button onClick={onExit} aria-label="Exit Watch" title="Exit Watch"><ArrowLeft size={20}/></button>
-      <div className="rw-clock"><span>Day {state.day}</span>
-        <b>{String(hour%24).padStart(2,'0')}:{String(minute).padStart(2,'0')}</b></div>
-      {handsFreeAvailable(state) && <button aria-label="Hands-free" aria-pressed={active}
+      <div className="rw-clock"><span>Day {state.day}</span><b>{clock}</b></div>
+      {handsFreeAvailable(state) && <button aria-label="Hands-free" title="Hands-free" aria-pressed={active}
         className="rw-mandate" data-testid="watch-mandate" onClick={()=>openPanel({kind:'mandate'})}>
         <span>Hands-<wbr/>free</span>{active && <small><Radio size={13}/> On</small>}
       </button>}
       <button onClick={()=>onSpeed(paused ? state.lastActiveSpeed ?? 1 : 0)}
         aria-label={paused ? 'Play simulation' : 'Pause simulation'}
-        className={paused ? 'rim-btn-brass' : 'rim-btn-steel'}>
-        {paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}
+        title={'Day '+state.day+' · '+clock}
+        className={'rw-pause '+(paused ? 'rim-btn-brass' : 'rim-btn-steel')}>
+        <span>{paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}
+          <span className="rw-compact-time">D{state.day}</span></span>
+        <b className="rw-compact-time">{clock}</b>
       </button>
-      {([1,2,3] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
+      {([1,2,3,5] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
         onClick={()=>onSpeed(speed)} aria-label={'Set speed '+speed+'x'}>{speed}×</button>)}
     </div>
     {(limit || scene.threat) && <div className="rw-risk" role="status">{scene.threat ? 'Threat at camp' : 'No food in stock'}</div>}
@@ -330,7 +333,9 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
             {captions ? <History size={18}/> : <Captions size={18}/>}
           </button>
           <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}>Why?</button>
-          <button onClick={()=>onPlans()}>Plans</button>
+          <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans">
+            <ClipboardList size={20}/><span>Plans</span>
+          </button>
           {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take">Take over</button>}
         </div>
       </div>

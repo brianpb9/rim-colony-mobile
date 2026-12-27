@@ -64,9 +64,10 @@ export function runCrewTests() {
       // feasibility check, not a claim that all 1,000 colonies survived.
       const biome = (['desert','temperate','tundra'] as const)[i%3];
       const s = createInitialGameState('Path',biome,'classic',scenario.id,team);
+      const landed=s.pawns.find(p=>p.id===pinned.id)!;
       const plot = s.tiles.flat().find(t=>t.zone==='grow');
       const tree = safeTrees(s,24)[0];
-      check(tree && plot && [tree,plot].every(t=>findPath(s,pinned.x,pinned.y,t.x,t.y,
+      check(tree && plot && [tree,plot].every(t=>findPath(s,landed.x,landed.y,t.x,t.y,
         {faction:'colony',adjacentOk:true}).length>0), 'No opening route '+scenario.id+' '+biome+' team '+i);
     }
     check(solo===500 && jobs.size===professions.length && names.size===COLONIST_FIRST_NAMES.length &&

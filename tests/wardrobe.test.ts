@@ -1,6 +1,6 @@
 import { endHandsFree, startHandsFree } from '../src/game/ai/living';
 import { chooseUtilityJob } from '../src/game/ai/utility';
-import { changeLayer, clothStock, lockLayer, renameResident, requestLayer, startTailoring,
+import { changeLayer, changeWorkGear, clothStock, lockLayer, renameResident, requestLayer, startTailoring, type WorkGear,
   stepTailoring, tailoringOrder, warmth, wearLayer } from '../src/game/character/wardrobe';
 import { resolveAppearance } from '../src/game/character/appearance';
 import { markGridDirty } from '../src/game/colonyIndex';
@@ -192,6 +192,59 @@ export function runWardrobeTests() {
       check(equipColonistWeapon(a,x.id,weapon,true) && a.weaponStash?.[weapon]===before &&
         !warmth(x),'weapon and clothing inventories remain independent');
     }
-    return {assertions,detail:'Four real rice harvests → 2 cloth → 1 patch coat · warmth, choices, fit, lock, repair and reload'};
+    {
+      const a=camp(false,2),[x,y]=a.pawns;
+      supplies(a,6);
+      const w=a.wardrobe!;
+      check(!tailoringOrder(a,x,-1) && !w.tools,'work gear is never granted on startup');
+      check(requestLayer(a,x,'belt') && !requestLayer(a,x,'mitts'),'only one order for this resident');
+      const order=tailoringOrder(a,y,5)!;
+      check(!startTailoring(a,x,{...order,automatic:true}) && startTailoring(a,y,order) &&
+        !startTailoring(a,x,order),'a single worker claims the manual request');
+      for(let i=0;i<410 && y.job.type==='tailor';++i)stepTailoring(a,y,1/30,1);
+      const belt=w.tools?.[0];
+      check(belt?.kind==='belt' && belt.maker===y.id && belt.madeFor===x.id &&
+        w.fiber===2 && !w.cloth && !x.workGear && !x.sewingRequest,'one belt on shelf after weaving two cloth');
+      check(changeWorkGear(a,x,belt!.id) && !changeWorkGear(a,y,belt!.id) && !w.tools!.length,
+        'a stale second tap cannot clone the belt');
+      x.gearLocked=true;
+      check(!changeWorkGear(a,x) && !changeWorkGear(a,x,'missing'),'lock prevents removal');
+      const copy=roundtrip(a);
+      check(copy.pawns[0].workGear?.id===belt!.id && copy.pawns[0].gearLocked && !copy.wardrobe!.tools!.length,
+        'equipped item and player lock persist');
+      check(requestLayer(a,x,'mitts'),'a second order may use the remaining straw');
+      run(a,17);
+      const mitts=w.tools![0];
+      check(mitts?.kind==='mitts' && !w.cloth && !w.fiber && w.serial===2 &&
+        !changeWorkGear(a,x,mitts.id),'one cloth for mitts, no auto swap');
+      x.gearLocked=false;
+      check(changeWorkGear(a,x,mitts.id) && w.tools!.length===1 && w.tools![0].id===belt!.id &&
+        x.workGear?.id===mitts.id && !warmth(x),'swapping returns the previous piece to storage');
+      check(changeWorkGear(a,x) && !changeWorkGear(a,x) && new Set(w.tools!.map(t=>t.id)).size===2,
+        'unequipping twice returns exactly one pair of mitts');
+      check(requestLayer(a,x,'mitts') && !tailoringOrder(a,x,12),'empty stores cannot pay for another pair');
+      const baseline=camp(false);
+      function progress(kind:'build'|'mine'|'cook',gear?:WorkGear) {
+        const b=roundtrip(baseline),p=b.pawns[0],t=b.tiles[15][15];
+        p.workGear=gear;
+        p.roles.builder=p.roles.miner=p.roles.cook=true;
+        p.priorities!.builder=p.priorities!.miner=p.priorities!.cook=1;
+        b.resources.raw_food=6;
+        if(kind!=='cook')t.structure=null;
+        if(kind==='mine')Object.assign(t,{natural:'rock',naturalHp:100,designation:'mine'});
+        if(kind==='build')t.blueprint={structure:'table',workRequired:100,progress:0};
+        markGridDirty(b);
+        p.job={type:kind,targetX:15,targetY:15,progress:0,label:'Working'};
+        run(b,.1);
+        return p.job.progress??0;
+      }
+      for(const k of ['build','mine','cook'] as const) {
+        const bare=progress(k);
+        const wearing=progress(k,k==='cook'?mitts:belt);
+        check(bare>0 && Math.abs(wearing/bare-(k==='cook'?1.2:1.15))<1e-6,k+' actual progress reflects the matching tool');
+        check(progress(k,k==='cook'?belt:mitts)===bare,k+' receives no bonus from unrelated tools');
+      }
+    }
+    return {assertions,detail:'Rice straw → cloth → coat, belt and mitts · warmth, fit, lock, repair, reload and measured work rates'};
   } finally { Math.random=previous; }
 }
