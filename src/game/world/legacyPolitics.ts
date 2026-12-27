@@ -22,6 +22,8 @@ const day = SECONDS_PER_DAY;
 const year = 4 * DAYS_PER_SEASON;
 export const SCHOOL_COST = 48;
 export const HEARING_COST = 16;
+export const APPEAL_COST = 6;
+const appealDelay=day*3/24;
 export const BED_COST = STRUCTURES.bed.cost.wood!;
 export const ranks = ['Aspiring','Proven','Respected','Distinguished'];
 export const evidence = {
@@ -55,6 +57,7 @@ interface Challenge {
   id:number; actor:string; target:string; witness?:string; cause:string; due:number;
   office:'house'|'mayor'; state:'canvassing'|'split'; decision?:string;
   accounts?:Account[];
+  appeal?:{mediator:string; readyAt:number; impact?:number};
 }
 interface Pledge { patron:string; member:string; due:number; rank:number }
 export interface CivicLife {
@@ -65,6 +68,7 @@ export interface CivicLife {
 export type CivicAction =
   | {type:'name'|'pledge'; id:string; keeper:string}
   | {type:'pass'; id:string; keeper:string}
+  | {type:'appeal'; serial:number; mediator:string}
   | {type:'school'; id:string; skill:SkillKey}
   | {type:'bed'; serial:number; x:number; y:number}
   | {type:'welcome'|'hear'|'mediate'|'recall'|'verify'; serial:number};
@@ -334,12 +338,43 @@ export function hearing(s:GameState,c:CivicLife) {
   const ready=adult(s,a) && adult(s,t) && (!ally || adult(s,ally));
   const account=Array.isArray(q.accounts)?q.accounts.find(r=>r.listener===q.witness):undefined;
   const report=influence(account);
-  return {q,a,t,ally,service,voice,trust,broken,report,account,score:trust+service+voice+broken+report,ready,panel};
+  const appeal=q.appeal?.impact ?? 0;
+  return {q,a,t,ally,service,voice,trust,broken,report,account,appeal,score:trust+service+voice+broken+report+appeal,ready,panel};
+}
+type Hearing=NonNullable<ReturnType<typeof hearing>>;
+export function intermediaries(s:GameState,c:CivicLife,h:Hearing) {
+  const voter=h.ally;
+  if (!voter || h.q.state!=='canvassing') return [];
+  return h.panel.filter(p=>p!==h.a && p!==h.t && p!==voter).map(p=>{
+    const trust=opinion(s,voter.id,p.id);
+    const bias=Math.floor(Math.abs(opinion(s,p.id,h.a.id)-opinion(s,p.id,h.t.id))/2);
+    const standing=rank(c,p)*3;
+    const credibility=trust+standing-bias;
+    return {p,trust,bias,standing,impact:credibility<0 ? 5 : -Math.min(10,4+Math.floor(credibility/10))};
+  });
+}
+function approach(s:GameState,c:CivicLife,h:Hearing) {
+  const request=h.q.appeal, voter=h.ally;
+  if (!request || request.impact!=null || !voter || s.gameTime<request.readyAt || !h.ready) return;
+  const pick=intermediaries(s,c,h).find(x=>x.p.id===request.mediator);
+  if (!pick || !freeToTalk(pick.p) || !freeToTalk(voter) || !company(s,pick.p,voter)) return;
+  // A conversation uses the actual relationship at the meeting, never the preview.
+  const {p,impact}=pick;
+  request.impact=impact;
+  if (impact>0) adjustRelation(s,voter.id,p.id,-5);
+  const text=impact>0 ? voter.name+' rejected pressure from '+p.name+'. Trust −5. Support for '+h.a.name+' +5.' :
+    p.name+' urged '+voter.name+' to give '+h.t.name+' time. Support for '+h.a.name+' '+impact+'.';
+  record(s,c,text);
+  emitLiving(s,{kind:'fact',actor:p.id,other:voter.id,knownBy:[p.id,voter.id],plan:'challenge-'+h.q.id,text,x:p.x,y:p.y});
 }
 function settle(s:GameState,c:CivicLife,mediate:boolean) {
   const h=hearing(s,c);
   if (!h?.ready) return false;
   const {q,a,t,ally,score}=h;
+  if (q.appeal && q.appeal.impact==null) {
+    q.appeal.impact=0;
+    record(s,c,'The hearing began before the private meeting. The fee was spent.');
+  }
   let text:string;
   if (mediate) {
     if (!(s.resources.silver>=HEARING_COST)) return false;
@@ -386,7 +421,10 @@ function politics(s:GameState,c:CivicLife) {
         record(s,c,'The recall window closed. Earlier votes stand. Lost trust remains.');
         delete c.plot;
       } else if (h.ready) settle(s,c,false);
-    } else exchange(s,c,q);
+    } else {
+      exchange(s,c,q);
+      if (q.appeal) approach(s,c,h);
+    }
     return;
   }
   const keeper=person(s,keeperOf(c)?.id);
@@ -535,6 +573,13 @@ export function civicBlock(s:GameState,c:CivicLife,action:CivicAction):string {
     return '';
   }
   if (action.type==='welcome') return c.ward?.serial===action.serial ? homecoming(s,c.ward) : 'This place has changed.';
+  if (action.type==='appeal') {
+    const h=hearing(s,c);
+    if (!h || h.q.id!==action.serial || h.q.appeal || h.q.state!=='canvassing') return 'No open request.';
+    if (!h.ready || !intermediaries(s,c,h).some(x=>x.p.id===action.mediator)) return 'Choose another available adult.';
+    if (h.q.due<=s.gameTime+appealDelay) return 'Too late to arrange a meeting.';
+    return s.resources.silver>=APPEAL_COST ? '' : 'Need '+APPEAL_COST+' Silver.';
+  }
   if (action.type==='hear' || action.type==='mediate' || action.type==='recall' || action.type==='verify') {
     const h=hearing(s,c);
     if (!h || h.q.id!==action.serial || (h.q.witness && !h.ally)) return 'This case has closed.';
@@ -581,6 +626,13 @@ export function civicAction(s:GameState,action:CivicAction):boolean {
     return true;
   }
   if (action.type==='welcome') return welcome(s,c,c.ward!);
+  if (action.type==='appeal') {
+    const h=hearing(s,c)!;
+    h.q.appeal={mediator:action.mediator,readyAt:s.gameTime+appealDelay};
+    s.resources.silver-=APPEAL_COST;
+    record(s,c,person(s,action.mediator)!.name+' agreed to speak to '+h.ally!.name+' for '+APPEAL_COST+' Silver.');
+    return true;
+  }
   if (action.type==='verify') {
     const h=hearing(s,c)!;
     h.account!.check='requested';

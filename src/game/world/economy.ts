@@ -139,11 +139,56 @@ function shifts(s:GameState,e:FrontierLedger) {
   }
 }
 
-function market(s:GameState,e:FrontierLedger) {
-  if (!e.price || !e.cordial) return;
-  const line=residents(s).filter(p=>availableForAssignment(s,p) && !p.drafted && p.bleeding<=0 &&
+// A reservation labels stock in place. It cannot raise the stock ceiling,
+// export the same bottle or authorize spending after a reload.
+const sponsorship=new WeakMap<FrontierLedger,{day:number;count:number}>();
+export function heldCordial(s:GameState,e:FrontierLedger) {
+  const held=sponsorship.get(e);
+  return held?.day===s.day?Math.min(e.cordial,held.count):0;
+}
+function stallLine(s:GameState) {
+  return residents(s).filter(p=>availableForAssignment(s,p) && !p.drafted && p.bleeding<=0 &&
     p.mood<75 && !p.mentalBreakType && p.job.type!=='sleep')
     .sort((p,q)=>p.mood-q.mood);
+}
+export function stallPreview(s:GameState,e:FrontierLedger) {
+  const held=heldCordial(s,e);
+  const line=stallLine(s).flatMap(p=>{
+    const a=e.accounts.find(x=>x.id===p.id);
+    return a && a.lastDrink!==s.day?[{p,a}]:[];
+  });
+  const need=line.filter(({a})=>a.silver<(e.price||1));
+  const guests=need.slice(0,held);
+  let stock=e.cordial-guests.length;
+  const missed=line.filter(({a})=>{
+    if(!e.price || !stock || guests.some(x=>x.a===a))return false;
+    if(a.silver<e.price)return true;
+    stock--;
+    return false;
+  });
+  return {held,guests,missed};
+}
+function serve(s:GameState,p:Pawn,a:Account,e:FrontierLedger) {
+  e.cordial--;
+  a.lastDrink=s.day;
+  a.short=0;
+  p.thoughts=p.thoughts.filter(t=>t.id!=='priced_out');
+  thought(s,p,'cordial','Berry cordial at dusk',6);
+}
+function market(s:GameState,e:FrontierLedger) {
+  const held=heldCordial(s,e);
+  if(held){
+    const {guests}=stallPreview(s,e);
+    sponsorship.delete(e);
+    for(const {p,a} of guests){
+      serve(s,p,a,e);
+      note(s,p.name+' received a sponsored cordial. No charge.');
+    }
+    const left=held-guests.length;
+    if(left)note(s,'Returned '+left+' unused cordial to the stall.');
+  }
+  if (!e.price || !e.cordial) return;
+  const line=stallLine(s);
   for (const p of line) {
     const a=e.accounts.find(x=>x.id===p.id);
     if (!a || a.lastDrink===s.day || !e.cordial) continue;
@@ -154,12 +199,9 @@ function market(s:GameState,e:FrontierLedger) {
       note(s,p.name+' could not afford cordial ('+a.silver+' of '+e.price+').');
       continue;
     }
-    e.cordial--;
+    serve(s,p,a,e);
     a.silver-=e.price;
-    a.short=0;
     s.resources.silver+=e.price;
-    p.thoughts=p.thoughts.filter(t=>t.id!=='priced_out');
-    thought(s,p,'cordial','Berry cordial at dusk',6);
     note(s,p.name+' bought a cordial for '+e.price+' silver.');
   }
 }
@@ -406,6 +448,7 @@ type Deal='buy'|'flask'|'cordial'|'relief';
 export type EconomyAction =
   | {type:'fund';wage:1|3} | {type:'withdraw'} | {type:'grant';id:string}
   | {type:'price';price:0|1|3}
+  | {type:'sponsor';count:1|2|3} | {type:'releaseSponsor'}
   | {type:'batch';kind:Product} | {type:'cancel'}
   | ({type:'standing'} & Terms) | {type:'hold'|'renew'|'endStanding'}
   | {type:'deal';id:string;deal:Deal;day:number;amount:number};
@@ -456,7 +499,7 @@ function deal(s:GameState,e:FrontierLedger,x:Extract<EconomyAction,{type:'deal'}
       s.resources[d.product]+=6;
       note(s,'Bought 6 '+d.product+' from '+f.name+' for '+q.buy+' silver.');
     } else {
-      if(!(e[k]>=1 && d.silver>=q[k])) return false;
+      if(!(e[k]>=1 && d.silver>=q[k]) || (k==='cordial' && e.cordial<=heldCordial(s,e))) return false;
       d.silver-=q[k];
       s.resources.silver+=q[k];
       e[k]--;
@@ -501,6 +544,16 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
       note(s,p.name+' received 3 silver in relief.');
       break;
     }
+    case 'sponsor':
+      if(s.hour>=18 || heldCordial(s,e) || ![1,2,3].includes(x.count) || e.cordial<x.count)return false;
+      sponsorship.set(e,{day:s.day,count:x.count});
+      note(s,'Reserved '+x.count+' cordial for tonight.');
+      break;
+    case 'releaseSponsor':
+      if(!heldCordial(s,e))return false;
+      sponsorship.delete(e);
+      note(s,'Released tonight’s cordial reservation.');
+      break;
     case 'price':
       if (![0,1,3].includes(x.price) || e.price===x.price) return false;
       e.price=x.price;

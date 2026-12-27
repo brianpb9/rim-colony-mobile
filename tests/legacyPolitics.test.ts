@@ -5,7 +5,7 @@ import { canPair } from '../src/game/social/bonds';
 import { adjustRelation } from '../src/game/social/social';
 import { SECONDS_PER_DAY as DAY } from '../src/game/constants';
 import { decodeTiles, exportCurrentProgress, migrateGameState } from '../src/game/storage';
-import { BED_COST, civicAction, civicFracture, graduateBed, HEARING_COST, hearing, household, keeperOf, SCHOOL_COST,
+import { APPEAL_COST, intermediaries, BED_COST, civicAction, civicFracture, graduateBed, HEARING_COST, hearing, household, keeperOf, SCHOOL_COST,
   standing, stepLegacyPolitics } from '../src/game/world/legacyPolitics';
 import type { GameState } from '../src/game/types';
 
@@ -266,6 +266,69 @@ export function runLegacyPoliticsTests() {
       for(let n=0;n<240;n++) stepSimulation(s,1/30);
       check(s.civicLife?.people.length===3 && !s.civicLife?.ward,'simulation hook without implicit household spending');
     }
-    return {assertions,detail:'Household ambitions, retirement and inheritance, betrayal and recall, three generations at relay school'};
+    {
+      const s=world(),[k,a,v]=s.pawns;
+      adjustRelation(s,v.id,a.id,2);
+      civicAction(s,{type:'name',id:a.id,keeper:k.id});
+      later(s,.5);
+      civicAction(s,{type:'name',id:v.id,keeper:k.id});
+      const view=(state:GameState)=>hearing(state,state.civicLife!)!;
+      const serial=view(s).q.id;
+      const order={type:'appeal',serial,mediator:v.id} as const;
+      check(!civicAction(s,order) && !intermediaries(s,s.civicLife!,view(s)).length,'three founders cannot petition themselves');
+      const m=createColonist(25.5,18.5,3,'fists',new Set(s.pawns.map(p=>p.name)));
+      m.lifeStats!.joinedDay=4;
+      s.pawns.push(m);
+      const ask={...order,mediator:m.id};
+      adjustRelation(s,v.id,m.id,35);
+      const control=structuredClone(s), biased=structuredClone(s), late=structuredClone(s);
+      const base=view(s).score;
+      check(base>=0 && base<7,'close challenge fixture');
+      later(late,22/24);
+      check(!civicAction(late,ask) && late.resources.silver===160,'meeting cannot be booked too late');
+      m.drafted=true;
+      check(!civicAction(s,ask),'drafted mediator unavailable');
+      m.drafted=false;
+      s.resources.silver=APPEAL_COST-1;
+      check(!civicAction(s,ask),'short on Silver');
+      s.resources.silver=160;
+      check(!civicAction(s,{...ask,serial:serial+1}) && s.resources.silver===160,'stale case cannot spend');
+      check(civicAction(s,ask) && !civicAction(s,ask) && s.resources.silver===160-APPEAL_COST,'pay once');
+      const capped=structuredClone(s);
+      adjustRelation(capped,v.id,m.id,60);
+      later(capped,3/24);
+      check(view(capped).appeal===-10,'maximum support swing at three hours');
+      const busy=structuredClone(s);
+      busy.pawns[3].path=[{x:25,y:19}];
+      later(busy,4/24);
+      check(!view(busy).appeal && busy.pawns[3].path.length===1,'busy intermediary keeps their route');
+      later(busy,1);
+      check(view(busy).q.state==='split' && !view(busy).appeal && busy.resources.silver===154,'missed conversation lapses at hearing');
+      const rushed=structuredClone(s);
+      check(civicAction(rushed,{type:'hear',serial}) && view(rushed).q.state==='split' &&
+        view(rushed).appeal===0 && rushed.resources.silver===154,'early hearing preserves the fee, ignores pending meeting');
+      later(s,2/24);
+      check(view(s).score===base && m.x===25.5 && !m.path.length,'no premature pressure or forced route');
+      const r=reload(s), envoy=r.pawns.find(p=>p.id===m.id)!;
+      envoy.x+=10;
+      later(r,2/24);
+      check(view(r).appeal===0 && !civicAction(r,ask),'out of earshot after reload');
+      envoy.x-=10;
+      later(r,1/24);
+      check(view(r).appeal===-7 && view(r).score<0,'trusted meeting swings vote');
+      later(r,1/24);
+      check(view(r).appeal===-7 && r.resources.silver===154,'no stacking');
+      later(control,1);later(r,1);
+      check(!r.civicLife?.plot && control.civicLife?.plot?.state==='split' && control.resources.silver===160,
+        'same hearing without opt-in splits at no charge');
+      check(civicAction(biased,ask),'second world books the same speaker');
+      adjustRelation(biased,m.id,k.id,90);
+      later(biased,4/24);
+      check(view(biased).appeal===5 && biased.relationships![v.id][m.id].opinion===30,
+        'new conflict of interest at meeting costs voter trust and raises support');
+      check(civicAction(biased,{type:'mediate',serial}) && !biased.civicLife?.plot &&
+        biased.resources.silver===160-APPEAL_COST-HEARING_COST,'full mediation remains available');
+    }
+    return {assertions,detail:'Household ambitions, retirement and inheritance, betrayal and recall, private appeals, three generations at relay school'};
   } finally {Math.random=random;}
 }

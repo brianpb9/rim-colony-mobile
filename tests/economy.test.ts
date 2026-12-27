@@ -5,7 +5,7 @@ import { gatherIngredient, pantry } from '../src/game/recipes';
 import { runWithClock } from '../src/game/simulation';
 import { deleteSaveSlot, loadSaveSlot, saveCopy } from '../src/game/storage';
 import type { GameState } from '../src/game/types';
-import { standingStatus, batchBlock, economyAction, economyView, livelihoodOf, quotation, routeStatus, stepEconomy } from '../src/game/world/economy';
+import { heldCordial, stallPreview, standingStatus, batchBlock, economyAction, economyView, livelihoodOf, quotation, routeStatus, stepEconomy } from '../src/game/world/economy';
 
 function setup(seed=92801) {
   const s=runWithClock({rng:seed,sequence:1e7,remainder:0},()=>createInitialGameState('Ledger test','temperate',
@@ -41,6 +41,50 @@ export function runEconomyTests(){
   let assertions=0;
   const check=(test:unknown,msg:string)=>{if(!test)throw Error('Economy · '+msg);assertions++;};
   let compacts=0, embargoes=0,loads=0;
+  {
+    const s=setup();
+    stepEconomy(s);
+    const e=s.economy!,d=e.depots[0], [a,b,c]=e.accounts;
+    const crew=s.pawns.filter(p=>p.faction==='colony');
+    for(const [i,p] of crew.entries()){
+      p.job={type:'idle',label:'Waiting'};
+      p.food=p.rest=75;
+      p.mood=25+10*i;
+      p.bleeding=0;
+    }
+    a.silver=3;
+    b.short=1;
+    e.cordial=2;
+    const old=total(s);
+    check(economyAction(s,{type:'price',price:3}) && stallPreview(s,e).missed[0].a===b,'preview price hardship');
+    check(!economyAction(s,{type:'sponsor',count:3}),'overbooked stock');
+    check(economyAction(s,{type:'sponsor',count:2}) && heldCordial(s,e)===2 && e.cordial===2,'hold labels existing stock');
+    check(!economyAction(s,{type:'sponsor',count:1}),'duplicate hold');
+    const offer={type:'deal',id:d.id,deal:'cordial',amount:quotation(s,e,d).cordial,day:1} as const;
+    check(!economyAction(s,offer) && !d.visit && total(s)===old,'reserved drink exported');
+    const copy=reload(s);
+    check(heldCordial(copy,copy.economy!)===0 && copy.economy!.cordial===2,'reload authorized giveaway or lost stock');
+    check(economyAction(s,{type:'releaseSponsor'}) && !heldCordial(s,e) && e.cordial===2,'release');
+    check(economyAction(s,{type:'sponsor',count:1}) && stallPreview(s,e).guests[0].a===b,'priority to lowest mood priced out');
+    time(s,1,18);
+    check(e.cordial===0 && a.silver===0 && b.silver===0 && !b.short && total(s)===old && s.resources.silver===63,
+      'sponsored before sales, independent purses, no money created');
+    check(a.lastDrink===1 && b.lastDrink===1 && !c.lastDrink && !heldCordial(s,e),'two served once');
+    check(crew[1].thoughts.some(t=>t.id==='cordial') && !crew[2].thoughts.some(t=>t.id==='cordial') &&
+      e.receipts.some(x=>x.includes(crew[1].name+' received a sponsored cordial')),'real benefit and receipt only for recipient');
+    e.cordial=3;
+    check(!economyAction(s,{type:'sponsor',count:1}),'late reservation');
+    time(s,2,7);
+    economyAction(s,{type:'price',price:0});
+    check(economyAction(s,{type:'sponsor',count:3}),'independent of paid sales');
+    crew[0].awayOnExpeditionId='trip';
+    crew[2].mood=90;
+    time(s,2,18);
+    check(e.cordial===2 && b.lastDrink===2 && a.lastDrink===1 && !c.lastDrink && !heldCordial(s,e) &&
+      e.receipts.some(t=>t.includes('Returned 2 unused cordial')) && total(s)===old,'unused returned after re-evaluation');
+    time(s,3,18);
+    check(e.cordial===2 && b.lastDrink===2,'tonight did not expire');
+  }
   const standing={type:'standing',kind:'flask',target:6,limit:4,skill:5} as const;
   {
     let s=setup();
@@ -344,5 +388,5 @@ export function runEconomyTests(){
     check(s.economy!.flask===6 && s.economy!.standing?.remaining===3 &&
       s.stats.mealsCooked>cooked && total(s)===sum,'natural repeat used fresh labor');
   }
-  return {assertions,detail:'Standing orders, household wages, hardship, hearth chains, relief and '+loads+' autonomous loads over 120 days ('+compacts+' compact-days, '+embargoes+' embargo-days)'};
+  return {assertions,detail:'Sponsored cordial, standing orders, household wages, hardship, hearth chains, relief and '+loads+' autonomous loads over 120 days ('+compacts+' compact-days, '+embargoes+' embargo-days)'};
 }

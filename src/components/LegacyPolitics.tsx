@@ -4,7 +4,7 @@ import { SECONDS_PER_DAY } from '../game/constants';
 import { professionOf, professions, skillKeys, skillNames } from '../game/crew';
 import type { GameState, Pawn, SkillKey } from '../game/types';
 import { residents } from '../game/world/leadership';
-import { adult, aspirationProgress, BED_COST, civicAction, civicBlock, evidence, graduateBed, hearing, HEARING_COST, household,
+import { adult, APPEAL_COST, intermediaries, aspirationProgress, BED_COST, civicAction, civicBlock, evidence, graduateBed, hearing, HEARING_COST, household,
   keeperOf, ranks, SCHOOL_COST, standing, testimony, type CivicAction } from '../game/world/legacyPolitics';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 
@@ -23,6 +23,7 @@ const task:Record<SkillKey,string>={
 };
 
 export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
+  const [delegate,setDelegate]=useState('');
   const [focus,setFocus]=useState('');
   const [course,setCourse]=useState<SkillKey>();
   const [message,setMessage]=useState('');
@@ -35,6 +36,8 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
   const keeper=get(current?.id), heir=get(c.heir?.id);
   const hours=(deadline:number)=>Math.max(0,Math.ceil((deadline-s.gameTime)*24/SECONDS_PER_DAY));
   const h=hearing(s,c);
+  const choices=h && !h.q.appeal?intermediaries(s,c,h):[];
+  const pick=choices.find(x=>x.p.id===delegate) ?? choices[0];
   const member=get(focus) ?? heir ?? crew.find(p=>p!==keeper && adult(s,p)) ?? keeper ?? crew[0];
   const ward=c.ward;
   const bed=graduateBed(s,c);
@@ -92,10 +95,28 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
         <p>{h.ally ? h.ally.name+(h.score>=0?' leans toward ':' is resisting ')+h.a.name+'.' : 'No other adult is available to back this challenge.'}</p>
         {h.ally && <div className="rounded-xl p-2.5 bg-[#11191C] space-y-1">
           <strong className="text-[#FFCA80]">Support {signed(h.score)}</strong>
-          <p className={hint}>Trust {signed(h.trust)} · Rank {signed(h.service)} · Persuasion {signed(h.voice)} · Missed pledge {signed(h.broken)} · Testimony {signed(h.report)}</p>
+          <p className={hint}>Trust {signed(h.trust)} · Rank {signed(h.service)} · Persuasion {signed(h.voice)} · Missed pledge {signed(h.broken)} · Testimony {signed(h.report)}{h.appeal!==0?' · Go-between '+signed(h.appeal):''}</p>
           {!h.account && <p className={hint}>{h.ally.name} has not heard the account yet.</p>}
           <p className={hint}>At zero or higher, {h.ally.name} will switch sides. A split costs trust and opens a recall.</p>
         </div>}
+        {h.ally && (h.q.appeal ?
+          <p role="status" className={hint}>{name(h.q.appeal.mediator)} · {h.q.appeal.impact==null ?
+            (hours(h.q.appeal.readyAt)?'Preparing for '+hours(h.q.appeal.readyAt)+'h. ':'')+'Waiting to meet '+h.ally.name+' on a break. No refund for an early hearing.' :
+            h.appeal>0?'Pressure backfired. Trust −5.':'Spoke for '+h.t.name+'.'}</p> :
+          !pick ? <p className={hint}>A fourth available adult can act as a go-between.</p> :
+          <details className="rounded-xl bg-[#20333A] px-3">
+            <summary className="cursor-pointer font-bold py-3 text-[#A1DCEB]">Ask a go-between</summary>
+            <div className="space-y-2 pb-3">
+              <p className={hint}>Ask someone to defend {h.t.name}. After 3h they must meet {h.ally.name} on a break before the hearing. One attempt. No refunds.</p>
+              <div className="relative"><select aria-label="Go-between" className={select} value={pick.p.id} onChange={e=>setDelegate(e.target.value)}>
+                {choices.map(x=><option key={x.p.id} value={x.p.id}>{x.p.name}</option>)}
+              </select>{arrow}</div>
+              <p className={hint}>Trust {signed(pick.trust)} · Rank +{pick.standing} · Bias −{pick.bias}</p>
+              <p>Forecast · {signed(pick.impact)} support for {h.a.name}</p>
+              <p className={hint}>If bias outweighs trust and rank when they meet, support rises by 5 and trust falls by 5.</p>
+              {act({type:'appeal',serial:h.q.id,mediator:pick.p.id},'Ask '+pick.p.name+' · '+APPEAL_COST+' Silver')}
+            </div>
+          </details>)}
         <p className={hint}>Hearing in {hours(h.q.due)}h. Mediation restores trust and prevents a split.</p>
       </>:<p>{h.ally?.name} backed {h.a.name}. {h.q.office==='house'?
         'A recall hands the house to the challenger and voids the current succession.' :

@@ -5,7 +5,7 @@ import { pantry } from '../game/recipes';
 import type { GameState } from '../game/types';
 import {
   batchBlock, economyAction, economyView, livelihoodOf, quotation, routeName, routeStatus,
-  standingStatus, type FrontierLedger, type EconomyAction
+  standingStatus, stallPreview, heldCordial, type FrontierLedger, type EconomyAction
 } from '../game/world/economy';
 
 const card='rounded-xl bg-[#101b1f] border border-[#36494f] p-3 space-y-2';
@@ -82,6 +82,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
   const [message,setMessage]=useState('');
   const e=economyView(s), r=s.resources;
   const residents=s.pawns.filter(p=>p.faction==='colony'&&!p.dead);
+  const stall=stallPreview(s,e);
   const poor=residents.filter(p=>livelihoodOf(s,p).poor).length;
   function act(x:EconomyAction) {
     if(economyAction(s,x)){
@@ -161,6 +162,17 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
         <div className={row}>{([0,1,3] as const).map(price=><button type="button" key={price} aria-pressed={e.price===price}
           onClick={()=>act({type:'price',price})} className={e.price===price?active:action}>{price?price+' silver':'Closed'}</button>)}</div>
         <p className={hint}>Sales return silver to the colony. Drinking gives +6 mood for 18 hours. Being priced out twice costs 3 mood. Closing the stall keeps bottles for export.</p>
+        <div className="pt-2 border-t border-[#33484f] space-y-2">
+          <h4 className={title}>Sponsor tonight</h4>
+          {s.hour>=18?<p className={hint}>Tonight’s stall has closed. Reserve again tomorrow.</p>:<>
+            <p className={hint}>Set aside up to 3 bottles for people who cannot afford one. With the stall closed, empty purses qualify. Free servings come first at 18:00. Unused stock returns to the stall. Loading a save releases the hold.</p>
+            {stall.held?<button type="button" className={action+' w-full'} onClick={()=>act({type:'releaseSponsor'})}>Release {stall.held} reserved</button>:
+              <div className={row}>{([1,2,3] as const).map(count=><button key={count} type="button" className={action} disabled={e.cordial<count}
+                onClick={()=>act({type:'sponsor',count})}>Reserve {count}</button>)}</div>}
+            {!!stall.held && <p className={hint}>Would serve now · {stall.guests.map(x=>x.p.name).join(', ')||'No eligible guests'}</p>}
+            {!!stall.missed.length && <p className="text-xs text-amber-200">Would miss on price · {stall.missed.map(x=>x.p.name+(x.a.short?' (−3 mood)':'')).join(', ')}</p>}
+          </>}
+        </div>
       </section>
     </>}
     {tab===2 && <>
@@ -187,7 +199,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
               Buy 6 {d.product} for {q.buy} silver</button>
             <div className={row}>
               {(['flask','cordial'] as const).map(k=><button type="button" key={k} className={action} onClick={()=>send(k)}
-                disabled={!e[k]||d.silver<q[k]}>Sell 1 {k} · {q[k]} silver</button>)}
+                disabled={!e[k]||d.silver<q[k]||(k==='cordial'&&e.cordial<=heldCordial(s,e))}>Sell 1 {k} · {q[k]} silver</button>)}
             </div>
           </>}
           {d.visit!==s.day && <button type="button" className={action+' w-full'} disabled={!q.canSend||d.stock.wood>54} onClick={()=>send('relief')}>
