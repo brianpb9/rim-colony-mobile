@@ -1,4 +1,12 @@
 # RimFront Mobile — Engineering Handoff for Codex
+## 27 Desember 2026 · Satu alamat beta untuk semua rilis uji
+
+Gunakan **https://rimfront-beta.vercel.app/** untuk setiap pembaruan beta. Alias ini memiliki pengecualian autentikasi khusus alamat beta agar pemain dapat langsung bermain tanpa akun Vercel. Bagikan alamat pendek di atas tanpa parameter. URL acak tiap deployment hanya untuk pemeriksaan internal. Pertahankan proteksi proyek, URL lain dan versi produksi.
+
+Bangun dan uji Preview terlebih dahulu. Catat ID deployment tujuan alias sebelumnya untuk pemulihan. Setelah memastikan deployment baru READY, milik proyek `rimfront-playtest` yang sama dan khusus Preview, gunakan Vercel `assign_alias` pada ID baru dengan alias yang sama, tanpa menghapus alias. Konfirmasi tujuan alias dan pastikan permintaan tanpa cookie ke alamat pendek mengembalikan HTTP 200 berisi RimFront tanpa pengalihan. Periksa Play now di profil bersih dan Continue dengan save lama. Jika ada regresi, arahkan alias kembali ke ID sebelumnya. Rilis beta tidak memerlukan promosi produksi.
+
+Save lokal dari alamat lama perlu dipindahkan sekali melalui **All colonies → Export save**, lalu **All colonies → Import save** pada beta. Chrome dan WebKit telah diuji dengan build e164b6e.
+
 ## 27 Desember 2026 · Pasokan, tenaga surya dan penjaga
 
 Cabang lokal `codex/rimfront-survival-watch` berbasis `4d0317b`. Hanya preview privat. Google Play HDRV Studios sudah memiliki draf **RimFront: Survival Colony Sim** dengan paket `studio.hdrv.rimfront`. AAB uji lokal belum ditandatangani. Jangan unggah atau terbitkan sebagai bagian dari preview web.
