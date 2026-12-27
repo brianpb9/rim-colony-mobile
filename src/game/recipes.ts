@@ -1,3 +1,4 @@
+import { serveSoon } from './world/pantryCare';
 import type { GameState, Pawn } from './types';
 
 export type Ingredient = 'rice' | 'berries' | 'meat';
@@ -231,6 +232,8 @@ type Serving = NonNullable<GameState['campLife']>['meals'][number];
 // Called after one meal has been debited. Preserve anonymous supplies and
 // Last Meal reservations. Never leave a hungry diner without a serving.
 export function servingIndex(s:GameState,eater:Pawn,meals:Serving[],available:(m:Serving)=>boolean) {
+  const perishables=serveSoon(s,eater,meals,available);
+  if(perishables!==undefined)return perishables;
   const anonymous=s.resources.meal>=meals.length;
   if (s.kitchen && meals.some(m=>m.dish==='porridge')) {
     const needsCare=!!comfortNeed(s,eater);

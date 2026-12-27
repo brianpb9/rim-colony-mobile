@@ -1,3 +1,6 @@
+import { runPantryCareTests } from './pantryCare.test';
+import { runFieldSenseTests } from './fieldSense.test';
+import { runBriefingTests } from './briefing.test';
 import { runMobilePlanTests } from './mobilePlan.test';
 import { runInfirmaryTests } from './infirmary.test';
 import { runBeliefsTests } from './beliefs.test';
@@ -5595,6 +5598,21 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 87 (Mobile shift plans)', fn: () => withSeededRandom(8700, () => {
     const r = runMobilePlanTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 88 (Camp briefing)', fn: () => withSeededRandom(8800, () => {
+    const r = runBriefingTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 89 (Reachable jobs)', fn: () => withSeededRandom(8900, () => {
+    const r = runFieldSenseTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 90 (Food storage and serving safety)', fn: () => withSeededRandom(9000, () => {
+    const r = runPantryCareTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

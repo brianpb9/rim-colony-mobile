@@ -1,3 +1,4 @@
+import { pantryReport } from '../game/world/pantryCare';
 import { ChefHat, ChevronDown, Minus, Pause, Play, Plus } from 'lucide-react';
 import { getColonyIndex } from '../game/colonyIndex';
 import { getColonyPower } from '../game/engine';
@@ -19,6 +20,7 @@ function effect(dish:Dish) {
 }
 
 export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>void}) {
+  const report=pantryReport(s);
   const k=s.kitchen;
   const order=k?.order;
   const goods=pantry(s), plan=kitchenPlan(s);
@@ -52,6 +54,14 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
       <div className="ko-stock" aria-label="Kitchen inventory">
         <span>Meals <b>{s.resources.meal}</b></span><span>Raw food <b>{s.resources.raw_food}</b></span>
         <span>Rice <b>{goods.rice}</b></span><span>Berries <b>{goods.berries}</b></span><span>Meat <b>{goods.meat}</b></span>
+      </div>
+      <div className="p-2 rounded-lg bg-black/20 space-y-1" aria-label="Food storage">
+        <strong className="text-[#a8daca]">{report.label} · {Math.round(report.temp)}°C outside</strong>
+        <p>{report.tracked} fresh-cooked · {report.soon} use soon · {report.spoiled} spoiled in total</p>
+        {!!report.tracked&&<p>{Number.isFinite(report.hours)?'First expiry in about '+report.hours+'h at this temperature.':'Spoilage paused.'}</p>}
+        {!!report.dirty&&<p className="text-[#f8bd77]">{report.dirty} servings from a dirty kitchen. Eat them fresh to avoid illness.</p>}
+        {report.last&&<p>{report.last}</p>}
+        <p>A powered cooler draws 110 W. Heat shortens shelf life. Supplies without a cook date keep their original shelf life.</p>
       </div>
       <p>Ingredients are part of raw food. Harvest rice, pick berries or hunt wildlife for special dishes.</p>
       <div role="group" aria-label="Recipe" className="ko-menu">

@@ -1,7 +1,7 @@
 // Vite includes the exact versioned JS and CSS for this HTML document.
 // Direct development serving has no compiled asset list.
 const CORE = /* rimfront-assets */ [];
-const CACHE_NAME = 'rimfront-cache-v6-' + CORE.join(',');
+const CACHE_NAME = 'rimfront-cache-v7-' + CORE.join(',');
 const PRECACHE_URLS = ['/', '/index.html', '/manifest.json', '/frontier-bg.jpg',
   '/apple-touch-icon.png', '/icons/campfire-48.png', '/icons/campfire-192.png', '/icons/campfire-512.png',
   '/icons/campfire-mask-512.png', ...CORE];
@@ -71,6 +71,22 @@ self.addEventListener('fetch', (event) => {
 
   // Always let the browser check for service worker updates directly
   if (url.pathname === '/sw.js') return;
+
+  // Immutable exact-path shell only. A Vary: Origin entry cached by install
+  // may otherwise be missed by a module request with a different fetch mode.
+  if (!url.search && CORE.includes(url.pathname)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const asset = await cache.match(request, {ignoreVary:true});
+      if (asset) return asset;
+      const fresh = await fetch(request);
+      if (fresh.ok && fresh.type==='basic' && !fresh.headers.get('content-type')?.includes('text/html')) {
+        await cache.put(request,fresh.clone()).catch(()=>undefined);
+      }
+      return fresh;
+    })());
+    return;
+  }
 
   if (url.pathname.startsWith('/audio/') && request.headers.has('range')) {
     event.respondWith(audioRange(request));

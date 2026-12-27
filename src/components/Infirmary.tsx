@@ -1,3 +1,4 @@
+import {foodCase} from '../game/world/pantryCare';
 import { useState } from 'react';
 import { BedSingle, HeartPulse } from 'lucide-react';
 import { recovering } from '../game/ai/rescue';
@@ -15,6 +16,7 @@ const stages=['Well','Recovering','Needs care','Infection','Downed','Bleeding','
 export function Infirmary({s,save}:{s:GameState;save:()=>void}) {
   const [message,setMessage]=useState('');
   const patients=woundTriage(s);
+  const diners=s.pawns.filter(p=>!p.dead&&p.faction==='colony'&&!p.awayOnExpeditionId&&foodCase(s,p));
   const {notes}=infirmaryView(s);
   const beds=(getColonyIndex(s).structureTiles.med_bed??[]).filter(t=>!t.fire && t.designation!=='deconstruct' && (t.structure?.hp??0)>0);
   const away=s.pawns.filter(p=>p.faction==='colony'&&!p.dead&&p.awayOnExpeditionId).length;
@@ -24,7 +26,11 @@ export function Infirmary({s,save}:{s:GameState;save:()=>void}) {
       <span className="text-[#f5c779] font-semibold">{s.resources.medicine} medicine · {beds.length} med beds</span>
     </div>
     {!!away && <p className={hint}>{away} away. Wound checks resume on return.</p>}
-    {!patients.length && <div className={card}>
+    {diners.map(pawn=>{
+      const i=foodCase(s,pawn);
+      return i?<p key={pawn.id} className="text-[#fcc275]">{pawn.name} · {i.phase} after a meal · {i.left}h left. Rest prevents fatigue.</p>:null;
+    })}
+    {!patients.length && !diners.length && <div className={card}>
       <p className="text-[#98dfb8] font-semibold">No patients at camp</p>
       <p>Keep a clear route to a medical bed. Wounded residents need to reach it before it helps.</p>
     </div>}

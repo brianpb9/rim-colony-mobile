@@ -1,3 +1,4 @@
+import { canWorkHere, routeToWork, workSite } from './fieldSense';
 import { weighShiftPlan } from './mobilePlan';
 import { weighVacancy } from './succession';
 import { canHeatStove } from './powerPlan';
@@ -232,6 +233,8 @@ function getLimbImpairment(pawn: Pawn): LimbImpairment {
   };
 }
 
+const routeReason=(reason:string,access:string)=>access?reason+' — '+access:reason;
+
 function nearestFromList(
   tiles: Tile[],
   x: number,
@@ -296,10 +299,7 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
   const idx = getColonyIndex(state);
   // Interrupt immediately if an unclaimed fire is within 9.5 tiles!
   if (idx.fireTiles.length > 0) {
-    const fire = nearestFromList(
-      idx.fireTiles,
-      pawn.x,
-      pawn.y,
+    const {tile:fire} = workSite(state,pawn,idx.fireTiles,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (fire && dist(pawn.x, pawn.y, fire.x + 0.5, fire.y + 0.5) < 9.5) {
@@ -385,10 +385,8 @@ export function chooseUtilityJob(
 
   // 1. EMERGENCY FIREFIGHTING (Tile-reserved so colonists spread across flames)
   if (idx.fireTiles.length > 0) {
-    const fireTile = nearestFromList(
+    const {tile:fireTile,reason:fireTileAccess} = workSite(state,pawn,
       idx.fireTiles,
-      pawn.x,
-      pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (fireTile) {
@@ -397,13 +395,10 @@ export function chooseUtilityJob(
         jobType: 'firefight',
         label: 'Firefighting',
         score: 108 - d * 0.4,
-        reason: `active fire ${Math.round(d)} tiles away threatens the colony`,
+        reason: routeReason(`active fire ${Math.round(d)} tiles away threatens the colony`, fireTileAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, fireTile.x, fireTile.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,fireTile);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = {
             type: 'firefight',
@@ -658,7 +653,7 @@ export function chooseUtilityJob(
     const remembered = work && pawn.rest >= 55 && idx.blueprints.find(t =>
       t.x === work.x && t.y === work.y && t.blueprint?.structure === work.structure &&
       t.blueprint.projectId === work.projectId && available(t));
-    const bp = remembered || nearestFromList(idx.blueprints, pawn.x, pawn.y, available);
+    const {tile:bp,reason:bpAccess} = workSite(state,pawn,idx.blueprints,available,remembered||undefined);
     if (bp && bp.blueprint) {
       const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);
       const bpName = STRUCTURES[bp.blueprint.structure].shortName;
@@ -668,18 +663,15 @@ export function chooseUtilityJob(
         score: shiftBonus(state,pawn,bp,'build') +
           priorityScore(buildPrio) +
           pawn.skills.construction * 1.1 +
-          mentorBuild.bonus + (remembered ? 9 : 0) +
+          mentorBuild.bonus + (remembered===bp ? 9 : 0) +
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(remembered ? `finishing ${griefName}’s ${bpName}` :
-          `${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note),
+        reason: routeReason(joinReason(remembered===bp ? `finishing ${griefName}’s ${bpName}` :
+          `${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note), bpAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, bp.x, bp.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,bp);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = {
             type: 'build',
@@ -692,10 +684,8 @@ export function chooseUtilityJob(
       });
     }
 
-    const decon = nearestFromList(
+    const {tile:decon,reason:deconAccess} = workSite(state,pawn,
       idx.designations.deconstruct,
-      pawn.x,
-      pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (decon) {
@@ -711,13 +701,10 @@ export function chooseUtilityJob(
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(`deconstruct order queued and Build priority is ${buildPrio}`, mentorBuild.note),
+        reason: routeReason(joinReason(`deconstruct order queued and Build priority is ${buildPrio}`, mentorBuild.note), deconAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, decon.x, decon.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,decon);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = {
             type: 'deconstruct',
@@ -732,10 +719,8 @@ export function chooseUtilityJob(
       });
     }
 
-    const damaged = nearestFromList(
+    const {tile:damaged,reason:damagedAccess} = workSite(state,pawn,
       idx.damagedStructures,
-      pawn.x,
-      pawn.y,
       (t) => !wallReserved(state,t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (damaged && damaged.structure) {
@@ -752,13 +737,10 @@ export function chooseUtilityJob(
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(`damaged ${stName} needs repair (Build priority ${buildPrio})`, mentorBuild.note),
+        reason: routeReason(joinReason(`damaged ${stName} needs repair (Build priority ${buildPrio})`, mentorBuild.note), damagedAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, damaged.x, damaged.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,damaged);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = {
             type: 'repair',
@@ -863,14 +845,10 @@ export function chooseUtilityJob(
   const minePrio = getRolePriority(pawn, 'miner');
   if (minePrio > 0) {
     const assigned = quarry?.worker===pawn.id ? state.tiles[quarry.y]?.[quarry.x] : undefined;
-    const mineT = nearestFromList(
+    const {tile:mineT,reason:mineTAccess} = workSite(state,pawn,
       assigned ? [assigned] : idx.designations.mine,
-      pawn.x,
-      pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
-        (assigned || !quarry || t.x!==quarry.x || t.y!==quarry.y) &&
-        (idx.designations.mine.length<2 || !handsFreeActive(state) ||
-          canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true))
+        (!!assigned || !quarry || t.x!==quarry.x || t.y!==quarry.y)
     );
     if (mineT) {
       const d = dist(pawn.x, pawn.y, mineT.x + 0.5, mineT.y + 0.5);
@@ -885,17 +863,14 @@ export function chooseUtilityJob(
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: assigned ? 'the sandbag crew needs stone for cover' : joinReason(
+        reason: routeReason(assigned ? 'the sandbag crew needs stone for cover' : joinReason(
           `mining order marked and Mine priority is ${minePrio}`,
           mentorMine.note,
           protestingPromise ? 'Protesting broken promise (-22)' : ''
-        ),
+        ), mineTAccess),
         apply: () => {
-          const path = assigned ? quarryRoute(state,pawn,mineT) : findPath(state, pawn.x, pawn.y, mineT.x, mineT.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (!path || (path.length === 0 && d > 1.8)) return false;
+          const path = assigned ? quarryRoute(state,pawn,mineT) : routeToWork(state,pawn,mineT);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = {
             type: 'mine', shiftPlan:assigned?quarry?.plan:undefined,
@@ -921,10 +896,8 @@ export function chooseUtilityJob(
     const assigned = delivery && idx.designations.chop.filter(t => t.natural==='tree' &&
       delivery.trees.some(pt=>pt.x===t.x && pt.y===t.y) && !isTileClaimedByOther(state,pawn.id,t.x,t.y));
     const restock = !!assigned && assigned.length > 0;
-    const chopT = nearestFromList(
+    const {tile:chopT,reason:chopTAccess} = workSite(state,pawn,
       restock ? assigned : idx.designations.chop,
-      pawn.x,
-      pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (chopT) {
@@ -940,18 +913,15 @@ export function chooseUtilityJob(
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(
+        reason: routeReason(joinReason(
           restock ? `only ${Math.floor(state.resources.wood)} wood left, replenishing the reserve` :
           `timber marked for chopping (Grow priority ${growPrio})`,
           mentorGrow.note,
           protestingPromise ? 'Protesting broken promise (-22)' : ''
-        ),
+        ), chopTAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, chopT.x, chopT.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,chopT);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = { type: 'chop', targetX: chopT.x, targetY: chopT.y, label: 'Chopping Wood' };
           return true;
@@ -963,10 +933,8 @@ export function chooseUtilityJob(
     // empty. Keep a reachable backup if the best crop is behind a wall.
     const emptyPantry = handsFreeActive(state) && state.resources.raw_food < 2 &&
       state.resources.meal <= mealHeld(state);
-    const harvT = nearestFromList(
+    const {tile:harvT,reason:harvTAccess} = workSite(state,pawn,
       [...idx.designations.harvest.filter(readyToHarvest), ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
-      pawn.x,
-      pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (harvT) {
@@ -981,13 +949,10 @@ export function chooseUtilityJob(
           mentorGrow.bonus -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(`ripe crops or berries ready (Grow priority ${growPrio})`, mentorGrow.note),
+        reason: routeReason(joinReason(`ripe crops or berries ready (Grow priority ${growPrio})`, mentorGrow.note), harvTAccess),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, harvT.x, harvT.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && d > 1.8) return false;
+          const path = routeToWork(state,pawn,harvT);
+          if (!path) return false;
           pawn.path = path;
           pawn.job = { type: 'harvest', targetX: harvT.x, targetY: harvT.y, label: 'Harvesting' };
           beginProvision(state,pawn,'harvest',harvT);
@@ -998,10 +963,8 @@ export function chooseUtilityJob(
 
     // Sow empty grow tiles (skip during Winter freeze!)
     if (state.season !== 'winter' && ambientTemp > 0) {
-      const sowT = nearestFromList(
+      const {tile:sowT,reason:sowTAccess} = workSite(state,pawn,
         idx.growTiles,
-        pawn.x,
-        pawn.y,
         (t) => t.natural === 'none' && !t.structure && !t.blueprint && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
       );
       if (sowT) {
@@ -1016,13 +979,10 @@ export function chooseUtilityJob(
             mentorGrow.bonus -
             d * 0.25 +
             workSchedMod,
-          reason: joinReason(`open farm zone ready for rice (Grow priority ${growPrio})`, mentorGrow.note),
+          reason: routeReason(joinReason(`open farm zone ready for rice (Grow priority ${growPrio})`, mentorGrow.note), sowTAccess),
           apply: () => {
-            const path = findPath(state, pawn.x, pawn.y, sowT.x, sowT.y, {
-              adjacentOk: true,
-              faction: 'colony',
-            });
-            if (path.length === 0 && d > 1.8) return false;
+            const path = routeToWork(state,pawn,sowT);
+            if (!path) return false;
             pawn.path = path;
             pawn.job = {
               type: 'sow',
@@ -1189,10 +1149,8 @@ export function chooseUtilityJob(
     }
 
     if (idx.filthTiles.length > 0) {
-      const filth = nearestFromList(
+      const {tile:filth,reason:filthAccess} = workSite(state,pawn,
         idx.filthTiles,
-        pawn.x,
-        pawn.y,
         (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
       );
       if (filth) {
@@ -1200,17 +1158,13 @@ export function chooseUtilityJob(
           jobType: 'clean',
           label: 'Cleaning',
           score: priorityScore(haulPrio) - 10 + protestLaborPenalty + workSchedMod,
-          reason: joinReason(
+          reason: routeReason(joinReason(
             `colony floors need cleaning (Haul priority ${haulPrio})`,
             protestingPromise ? 'Protesting broken promise (-22)' : ''
-          ),
+          ), filthAccess),
           apply: () => {
-            const path = findPath(state, pawn.x, pawn.y, filth.x, filth.y, {
-              adjacentOk: true,
-              faction: 'colony',
-            });
-            const d = dist(pawn.x, pawn.y, filth.x + 0.5, filth.y + 0.5);
-            if (path.length === 0 && d > 1.8) return false;
+            const path = routeToWork(state,pawn,filth);
+            if (!path) return false;
             pawn.path = path;
             pawn.job = {
               type: 'clean',
@@ -1547,7 +1501,8 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
 
   // Emergency overrides
   if (idx.fireTiles.length > 0) {
-    reasons.push(`Active fire (${idx.fireTiles.length} tile${idx.fireTiles.length > 1 ? 's' : ''}) overrides routine work.`);
+    if(!idx.fireTiles.some(t=>canWorkHere(state,pawn,t)))reasons.push('Fire access is blocked. Open a route to the flames.');
+    else reasons.push(`Active fire (${idx.fireTiles.length} tile${idx.fireTiles.length > 1 ? 's' : ''}) overrides routine work.`);
   }
   const downedFriend = state.pawns.find(
     (p) =>
@@ -1569,6 +1524,14 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
     reasons.push('All work roles are turned off in Work Priorities.');
     return reasons;
   }
+
+  const blocked=(tiles:Tile[])=>tiles.length>0&&!tiles.some(t=>canWorkHere(state,pawn,t));
+  if(enabledRoles.includes('grower')){
+    if(blocked(idx.designations.chop))reasons.push('Access to marked trees is blocked. Open a route or mark another tree.');
+    if(blocked(idx.harvestTiles.filter(readyToHarvest)))reasons.push('Access to ripe crops is blocked. Check the field entrance.');
+  }
+  if(enabledRoles.includes('builder')&&blocked(idx.blueprints))reasons.push('Access to every blueprint is blocked. Open a route to a work site.');
+  if(enabledRoles.includes('miner')&&blocked(idx.designations.mine))reasons.push('Mining access is blocked. Mark an exposed edge first.');
 
   if (idx.blueprints.length > 0 && getRolePriority(pawn, 'builder') === 0) {
     reasons.push(`${idx.blueprints.length} blueprint(s) queued, but Builder role is disabled.`);

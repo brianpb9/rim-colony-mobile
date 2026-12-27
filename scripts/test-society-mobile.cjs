@@ -55,6 +55,14 @@ async function exercise(b,width,height) {
     await tap('Close settings');
     await tap('More');await tap('Society');
     await snap('home');
+    await tap('Briefing');
+    const card=p.getByTestId('camp-briefing');
+    await card.getByRole('button',{name:/^Crew/}).tap();
+    await tap('Search briefing');
+    await card.getByRole('searchbox').fill('Lina');
+    await card.getByText(/Lina/).first().waitFor({state:'attached'});
+    await snap('briefing');
+    await tap('Close search');
     await tap('Economy');await tap('Routes');
     await p.getByText('Freight network',{exact:true}).waitFor();
     await snap('freight');

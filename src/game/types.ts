@@ -1004,6 +1004,7 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  foodWatch?: import('./world/pantryCare').FoodWatch;
   civicLife?: import('./world/legacyPolitics').CivicLife;
   economy?: import('./world/economy').FrontierLedger;
   beliefs?: import('./world/beliefs').BeliefState;

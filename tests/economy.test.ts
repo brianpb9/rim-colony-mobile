@@ -5,7 +5,7 @@ import { gatherIngredient, pantry } from '../src/game/recipes';
 import { runWithClock } from '../src/game/simulation';
 import { deleteSaveSlot, loadSaveSlot, saveCopy } from '../src/game/storage';
 import type { GameState } from '../src/game/types';
-import { batchBlock, economyAction, economyView, livelihoodOf, quotation, routeStatus, stepEconomy } from '../src/game/world/economy';
+import { standingStatus, batchBlock, economyAction, economyView, livelihoodOf, quotation, routeStatus, stepEconomy } from '../src/game/world/economy';
 
 function setup(seed=92801) {
   const s=runWithClock({rng:seed,sequence:1e7,remainder:0},()=>createInitialGameState('Ledger test','temperate',
@@ -41,6 +41,118 @@ export function runEconomyTests(){
   let assertions=0;
   const check=(test:unknown,msg:string)=>{if(!test)throw Error('Economy · '+msg);assertions++;};
   let compacts=0, embargoes=0,loads=0;
+  const standing={type:'standing',kind:'flask',target:6,limit:4,skill:5} as const;
+  {
+    let s=setup();
+    const p=s.pawns[0];
+    p.food=p.rest=80;
+    p.skills.mining=7;p.skills.cooking=3;
+    p.lifeStats!.tilesMined+=6;
+    check(economyAction(s,standing) && !economyAction(s,standing),'duplicate standing order');
+    time(s,1,8);
+    check(!s.economy!.flask,'retroactive work');
+    p.lifeStats!.mealsCooked++;
+    time(s,1,9);
+    check(!s.economy!.flask,'borrowed skill from unrelated trade');
+    p.lifeStats!.tilesMined++;
+    time(s,1,10);
+    check(s.economy!.flask===3 && s.economy!.standing?.remaining===3,'first firing');
+    check(s.resources.stone===12 && s.resources.wood===29,'firing costs');
+    s=reload(s);
+    const a=s.pawns[0];
+    a.lifeStats!.tilesMined++;
+    time(s,1,11);
+    check(!standingStatus(s)?.active && s.economy!.flask===3,'reloaded order retained authority');
+    check(economyAction(s,{type:'renew'}) && !economyAction(s,{type:'renew'}),'renew once');
+    time(s,1,12);
+    check(s.economy!.flask===3,'renewal banked old work');
+    a.lifeStats!.tilesMined+=5;
+    time(s,1,13);
+    check(s.economy!.flask===6 && s.economy!.standing?.remaining===2,'one batch per hour');
+    a.lifeStats!.tilesMined++;
+    time(s,1,14);
+    check(s.economy!.flask===6 && standingStatus(s)?.blocked.includes('three'),'full stock');
+    const e=s.economy!, d=e.depots[0];
+    check(economyAction(s,{type:'deal',id:d.id,day:s.day,deal:'flask',amount:quotation(s,e,d).flask}),'manual sale');
+    a.lifeStats!.tilesMined++;
+    time(s,1,15);
+    check(e.flask===5 && e.standing?.remaining===2,'refill would overshoot ceiling');
+    e.flask-=2;
+    a.lifeStats!.tilesMined++;
+    time(s,1,16);
+    check(e.flask===6 && e.standing?.remaining===1,'fresh demand restored production');
+    check(economyAction(s,{type:'hold'}),'pause order');
+    e.flask=3;
+    a.lifeStats!.tilesMined++;
+    time(s,1,17);
+    check(e.flask===3 && economyAction(s,{type:'renew'}),'no use while held');
+    a.lifeStats!.tilesMined++;
+    time(s,1,18);
+    check(!standingStatus(s)?.active && !e.standing?.remaining && !economyAction(s,{type:'renew'}),'cannot renew spent permit');
+    check(economyAction(s,{type:'endStanding'}) && !e.standing,'clear finished order');
+  }
+  {
+    const s=setup(), p=s.pawns[0];
+    p.food=p.rest=80;
+    p.skills.construction=p.skills.growing=9;
+    s.resources.raw_food=12;
+    check(economyAction(s,{...standing,kind:'cordial',limit:2}),'cordial order');
+    p.lifeStats!.structuresBuilt++;
+    time(s,1,8);
+    check(!s.economy!.flask,'missing actual berries prevented early firing');
+    gatherIngredient(s,'berries',3);gatherIngredient(s,'rice',1);
+    s.kitchen!.order={menu:'berryCakes',target:24,paused:false};
+    s.resources.meal=2;
+    p.lifeStats!.structuresBuilt++;
+    time(s,1,9);
+    check(!s.economy!.flask && standingStatus(s)?.blocked.includes('kitchen'),'manual kitchen priority');
+    delete s.kitchen!.order;
+    p.lifeStats!.structuresBuilt++;
+    time(s,1,10);
+    check(s.economy!.flask===3 && s.economy!.standing?.remaining===1,'chain starts with missing flasks');
+    p.lifeStats!.cropsHarvested++;
+    time(s,1,11);
+    check(!s.economy!.flask && s.economy!.cordial===3 && pantry(s).berries===1 && pantry(s).rice===1 && s.resources.raw_food===14,'chain paid in real harvested ingredients');
+    check(!s.economy!.standing?.remaining && s.resources.silver===60 && !s.economy!.depots.some(d=>d.visit),'no automatic sale or extra charge');
+  }
+  {
+    const s=setup(),p=s.pawns[0],q=s.pawns[1];
+    p.food=p.rest=80;p.skills.mining=10;
+    economyAction(s,standing);
+    q.downed=true;
+    p.lifeStats!.tilesMined++;
+    time(s,1,8);
+    check(standingStatus(s)?.blocked.includes('danger') && !s.economy!.flask,'danger gate');
+    q.downed=false;
+    time(s,1,9);
+    check(!s.economy!.flask,'production resumed without fresh work');
+    s.resources.wood=12;
+    p.lifeStats!.tilesMined++;
+    time(s,1,10);
+    check(!s.economy!.flask && s.resources.wood===12,'wood reserve');
+    s.resources.wood=24;
+    p.drafted=true;
+    p.lifeStats!.tilesMined++;
+    time(s,1,11);
+    check(!s.economy!.flask,'drafted worker');
+    p.drafted=false;
+    economyAction(s,{type:'batch',kind:'flask'});
+    p.lifeStats!.tilesMined++;
+    time(s,1,12);
+    check(s.economy!.flask===3 && s.economy!.standing?.remaining===4,'manual order took precedence');
+    time(s,1,13);
+    check(s.economy!.flask===3,'manual completion reused by automation');
+    check(economyAction(s,{type:'endStanding'}),'cancel running order');
+    p.lifeStats!.tilesMined++;
+    time(s,1,14);
+    check(s.economy!.flask===3 && !s.economy!.standing,'cancelled permit triggered production');
+    const e=s.economy!;
+    e.standing={...standing,remaining:100};
+    check(!standingStatus(s) && economyView(s).flask===3,'corrupt terms damaged unrelated stock');
+    time(s,1,15);
+    check(!s.economy!.standing && s.economy!.flask===3,'corrupt order not discarded');
+  }
+
   {
     const s=setup(),rain=setup();
     stepEconomy(s);
@@ -226,6 +338,11 @@ export function runEconomyTests(){
     for(let i=0;i<750 && !s.economy!.flask;i++)stepSimulation(s,1/30);
     check(s.stats.mealsCooked>0 && s.economy!.flask===3,'natural labor did not fill order');
     check(s.economy!.accounts.some(a=>a.earned>0) && total(s)===sum,'natural payroll');
+    const cooked=s.stats.mealsCooked;
+    economyAction(s,{...standing,skill:0});
+    for(let i=0;i<750 && s.economy!.flask<6;i++)stepSimulation(s,1/30);
+    check(s.economy!.flask===6 && s.economy!.standing?.remaining===3 &&
+      s.stats.mealsCooked>cooked && total(s)===sum,'natural repeat used fresh labor');
   }
-  return {assertions,detail:'Household wages, hardship, hearth chains, relief and '+loads+' autonomous loads over 120 days ('+compacts+' compact-days, '+embargoes+' embargo-days)'};
+  return {assertions,detail:'Standing orders, household wages, hardship, hearth chains, relief and '+loads+' autonomous loads over 120 days ('+compacts+' compact-days, '+embargoes+' embargo-days)'};
 }

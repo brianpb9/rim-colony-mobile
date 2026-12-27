@@ -1,6 +1,6 @@
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
-import { BASE_UNIT_PRICES, SECONDS_PER_DAY } from '../constants';
+import { BASE_UNIT_PRICES, SECONDS_PER_DAY, WEAPONS } from '../constants';
 import { pantry, settleKitchen } from '../recipes';
 import type { GameState, Pawn } from '../types';
 
@@ -26,6 +26,7 @@ type Freight = {
   paid:number; departed:number; arrival:number; delay:number;
 }
 export type FrontierLedger = {
+  standing?:Standing;
   freight?:Freight[];
   version:1; hour:number; day:number; accounts:Account[];
   budget:number; wage:1|3; price:0|1|3; flask:number; cordial:number;
@@ -93,8 +94,15 @@ function validLedger(e:FrontierLedger|undefined):e is FrontierLedger {
     Array.isArray(e.roads) && e.roads.length<=3 && e.roads.every(r=>r && named(r.a) && named(r.b) &&
       whole(r.closedUntil) && whole(r.loads) && Number.isSafeInteger(r.trust));
 }
-export function economyView(s:GameState) {
-  return validLedger(s.economy)?s.economy:start(s);
+export function economyView(s:GameState):FrontierLedger {
+  const e=s.economy;
+  if(!validLedger(e))return start(s);
+  // Malformed optional terms never invalidate a paid shipment or purse.
+  if(e.standing!==undefined && !validOrder(e.standing)){
+    const {standing,...safe}=e;
+    return safe;
+  }
+  return e;
 }
 function note(s:GameState,text:string,foreign=false) {
   const list=foreign?s.economy!.news:s.economy!.receipts;
@@ -175,7 +183,101 @@ export function batchBlock(s:GameState,kind:Product,e=economyView(s)) {
   }
   return '';
 }
+// Saves contain the terms, never a live permit or banked labor. Reload,
+// suspension and editing all require a fresh baseline of completed jobs.
+type Terms={kind:Product; target:3|6|9; skill:0|5|9; limit:2|4|6};
+type Standing=Terms & {remaining:number};
+const permits=new WeakMap<Standing,Map<string,number[]>>();
+function terms(t:Terms) {
+  return t && ['flask','cordial'].includes(t.kind) && [3,6,9].includes(t.target) &&
+    [0,5,9].includes(t.skill) && [2,4,6].includes(t.limit);
+}
+function validOrder(t:Standing) {
+  return !!terms(t) && whole(t.remaining) && t.remaining<=t.limit;
+}
+function snapshot(s:GameState) {
+  return new Map(residents(s).map(p=>[p.id,workCount(p).slice(0,4)]));
+}
+const skills=['construction','mining','cooking','growing'] as const;
+function qualified(s:GameState,p:Pawn,kind:Product,min:number,counts?:number[]) {
+  if(!availableForAssignment(s,p) || p.drafted || p.bleeding || p.mentalBreakType || p.food<25 || p.rest<20)return -1;
+  const now=counts?workCount(p):[];
+  const indices=kind==='flask'?[0,1,2]:[2,3];
+  return indices.reduce((best,i)=>{
+    const level=p.skills[skills[i]];
+    if(level<min || (counts && !(now[i]>counts[i]))) return best;
+    return Math.max(best,level);
+  },-1);
+}
+function reason(s:GameState,e:FrontierLedger,t:Standing,kind:Product) {
+  if(!t.remaining)return 'Batch limit reached. Set a new order to continue.';
+  if(!permits.has(t))return 'On hold. Renew to use the remaining batches.';
+  if(e.batch)return 'One-time order takes priority.';
+  if(e[t.kind]+3>t.target)return 'Stock is high enough. Waiting for room for three.';
+  if(kind!==t.kind && t.remaining<2)return 'One batch left. Supply three flasks first.';
+  if(s.pendingRaidNegotiation || s.pawns.some(p=>!p.dead && !p.awayOnExpeditionId &&
+      ((p.faction==='raider'||p.faction==='animal') && !p.downed && !p.fleeing ||
+       p.faction==='colony' && (p.downed || p.bleeding>0))))return 'On hold during danger or urgent care.';
+  const hazard=getColonyIndex(s);
+  if(hazard.burningTiles.length)return 'Waiting for fires to be put out.';
+  const blocked=batchBlock(s,kind,e);
+  if(blocked)return blocked;
+  const r=s.resources;
+  const home=residents(s).filter(p=>!p.awayOnExpeditionId);
+  const reserve=(k:'stone'|'wood'|'raw_food')=>s.activeQuest?.needType===k && s.activeQuest.expiresAt>s.gameTime?
+    s.activeQuest.needAmount:0;
+  if(t.kind==='cordial'){
+    if(s.campLife?.arc && ['decide','deliver','cooking'].includes(s.campLife.arc.stage))return 'The promised supper comes first.';
+    const o=s.kitchen?.order;
+    if(o && r.meal<o.target)return 'Waiting for the kitchen order to be filled.';
+    if(home.some(p=>p.job.type==='cook'))return 'Ingredients are in use at the kitchen.';
+    if(pantry(s).berries<2)return 'Needs 2 harvested berries.';
+    const raw=2*Math.max(1,home.length)+reserve('raw_food');
+    if(r.raw_food<raw+2)return 'Keep '+raw+' raw food for residents and quests.';
+  }
+  if(kind==='flask'){
+    let wood=reserve('wood')+Math.max(0,s.autonomy?.policy.reserve??10), stone=reserve('stone');
+    for(const p of s.autonomy?.projects??[]) {
+      if(p.paid || p.approvedAt==null || ['used','cancelled','operational'].includes(p.status)) continue;
+      wood+=p.cost.wood;
+      stone+=p.cost.stone??0;
+    }
+    for(const job of s.weaponOrders?.items??[])wood+=WEAPONS[job.weapon]?.craftCost?.wood??0;
+    if(!(r.wood>=wood+3 && r.stone>=stone+4))return 'Protecting '+wood+' wood and '+stone+' stone for reserves and orders.';
+  }
+  return '';
+}
+
+export function standingStatus(s:GameState,e=economyView(s)) {
+  const t=e.standing;
+  if(!t)return;
+  const kind=t.kind==='cordial' && e.flask<3?'flask':t.kind;
+  const crew=residents(s).filter(p=>qualified(s,p,kind,t.skill)>=0);
+  const blocked=reason(s,e,t,kind) || (!crew.length?'No qualifying workers available.':'');
+  return {kind,blocked,active:permits.has(t),crew};
+}
+
+function automaticBatch(s:GameState,e:FrontierLedger) {
+  const t=e.standing;
+  if(!t)return;
+  const before=permits.get(t);
+  if(!before)return;
+  permits.set(t,snapshot(s));
+  const status=standingStatus(s,e);
+  if(!status || status.blocked)return;
+  const {kind,crew}=status;
+  const [maker]=crew.map(p=>({p,score:qualified(s,p,kind,t.skill,before.get(p.id)??[])}))
+    .filter(x=>x.score>=0).sort((a,b)=>b.score-a.score);
+  if(!maker)return;
+  produce(s,e,kind,maker.p);
+  if(--t.remaining===0) {
+    permits.delete(t);
+    note(s,'Standing order complete. No batches left.');
+  }
+}
+
 function workshop(s:GameState,e:FrontierLedger) {
+  if(e.standing)automaticBatch(s,e);
   const job=e.batch;
   if (!job) return;
   const crew=residents(s);
@@ -184,7 +286,11 @@ function workshop(s:GameState,e:FrontierLedger) {
   // A missing input or closed hearth cannot bank a prior work opportunity.
   job.started=crew.map(p=>({id:p.id,count:labor(p,job.kind)}));
   if (!artisan || batchBlock(s,job.kind,e)) return;
-  if (job.kind==='flask') {
+  produce(s,e,job.kind,artisan);
+  delete e.batch;
+}
+function produce(s:GameState,e:FrontierLedger,kind:Product,artisan:Pawn){
+  if (kind==='flask') {
     s.resources.stone-=4;
     s.resources.wood-=3;
     e.flask+=3;
@@ -198,7 +304,6 @@ function workshop(s:GameState,e:FrontierLedger) {
     e.cordial+=3;
     note(s,artisan.name+' filled 3 flasks with cordial from 2 berries.');
   }
-  delete e.batch;
 }
 
 const faction = (s:GameState,id:string) => s.factions?.find(x=>x.id===id);
@@ -302,6 +407,7 @@ export type EconomyAction =
   | {type:'fund';wage:1|3} | {type:'withdraw'} | {type:'grant';id:string}
   | {type:'price';price:0|1|3}
   | {type:'batch';kind:Product} | {type:'cancel'}
+  | ({type:'standing'} & Terms) | {type:'hold'|'renew'|'endStanding'}
   | {type:'deal';id:string;deal:Deal;day:number;amount:number};
 
 export function quotation(s:GameState,e:FrontierLedger,d:Depot) {
@@ -400,13 +506,38 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
       e.price=x.price;
       note(s,x.price?'Cordial posted at '+x.price+' silver per drink.':'Stall closed.');
       break;
+    case 'standing': {
+      if(e.standing || !terms(x))return false;
+      const {kind,target,skill,limit}=x;
+      e.standing={kind,target,skill,limit,remaining:limit};
+      permits.set(e.standing,snapshot(s));
+      note(s,'Standing order for '+kind+' stock up to '+target+'. Limit '+limit+' batches.');
+      break;
+    }
+    case 'hold':
+      if(!e.standing || !permits.delete(e.standing))return false;
+      note(s,'Standing order on hold.');
+      break;
+    case 'renew':
+      if(!e.standing || !e.standing.remaining || permits.has(e.standing))return false;
+      permits.set(e.standing,snapshot(s));
+      note(s,'Standing order renewed. '+e.standing.remaining+' batches left.');
+      break;
+    case 'endStanding':
+      if(!e.standing)return false;
+      permits.delete(e.standing);
+      delete e.standing;
+      note(s,'Standing order removed.');
+      break;
     case 'batch':
       if(e.batch || !['flask','cordial'].includes(x.kind))return false;
+      if(e.standing && permits.has(e.standing))permits.set(e.standing,snapshot(s));
       e.batch={kind:x.kind,started:residents(s).map(p=>({id:p.id,count:labor(p,x.kind)}))};
       note(s,'Ordered one batch of '+(x.kind==='flask'?'flasks':'cordial')+'.');
       break;
     case 'cancel':
       if(!e.batch)return false;
+      if(e.standing && permits.has(e.standing))permits.set(e.standing,snapshot(s));
       delete e.batch;
       note(s,'Cancelled the batch. No materials spent.');
       break;

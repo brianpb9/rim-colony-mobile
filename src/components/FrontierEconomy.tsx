@@ -5,7 +5,7 @@ import { pantry } from '../game/recipes';
 import type { GameState } from '../game/types';
 import {
   batchBlock, economyAction, economyView, livelihoodOf, quotation, routeName, routeStatus,
-  type EconomyAction
+  standingStatus, type FrontierLedger, type EconomyAction
 } from '../game/world/economy';
 
 const card='rounded-xl bg-[#101b1f] border border-[#36494f] p-3 space-y-2';
@@ -16,6 +16,66 @@ const button='min-h-11 px-3 py-2 rounded-xl text-xs font-bold flex-auto disabled
 const action=button+'rim-btn-steel';
 const active=button+'rim-btn-brass';
 const tabs=[['Wages',Landmark],['Craft',FlaskConical],['Routes',Route]] as const;
+
+function StandingOrders({s,e,act}:{s:GameState;e:FrontierLedger;act:(x:EconomyAction)=>void}){
+  const [product,chooseProduct]=useState<'flask'|'cordial'>('flask');
+  const [target,chooseTarget]=useState<3|6|9>(6);
+  const [skill,chooseSkill]=useState<0|5|9>(0);
+  const [limit,chooseLimit]=useState<2|4|6>(4);
+  const t=e.standing, status=standingStatus(s,e), kind=t?.kind??product;
+  const best=e.depots.map(d=>({d,q:quotation(s,e,d)})).filter(x=>!x.q.blocked && x.d.silver>=x.q[kind])
+    .sort((a,b)=>b.q[kind]-a.q[kind])[0];
+  const flasks=kind==='flask', stock=e[kind], amount=t?.remaining??limit;
+  const selectClass='w-full min-h-11 px-2 rounded-lg bg-[#1a2a30] border border-[#3f5558] text-sm text-[#f7e6bd]';
+  return <section className={card}>
+    <div className={row}><h4 className={title}>Standing order</h4>
+      <span className="text-xs font-bold text-[#f5c779]">{!t?'Off':!amount?'Finished':!status?.active?'On hold':status.blocked?'Waiting':'Active'}</span></div>
+    {t && status?<div className="space-y-2">
+      <p className="font-semibold">{stock} / {t.target} {flasks?'flasks':'cordial'} · {amount} of {t.limit} batches left</p>
+      <p className={hint}>{t.skill?'Skill '+t.skill+' or higher':'Any skill level'}{amount>0?' · Next stage · '+(status.kind==='flask'?'Fire flasks':'Bottle cordial'):''}</p>
+      {status.blocked?<p className="text-amber-200 text-xs" role="status">{status.blocked}</p>:
+        <p className={hint}>Waiting for {status.kind==='flask'?'construction, mining or cooking':'harvesting or cooking'}.
+          {' '}Eligible now · {status.crew.map(p=>p.name).join(', ')}</p>}
+      <div className={row}>
+        {!!amount && <button type="button" className={action} onClick={()=>act({type:status.active?'hold':'renew'})}>
+          {status.active?'Pause order':'Renew order'}</button>}
+        <button type="button" className={action} onClick={()=>act({type:'endStanding'})}>{amount?'End order':'Clear order'}</button>
+      </div>
+    </div>:<>
+      <p className={hint}>Set a stock ceiling. Refill only when three more fit. Cordial includes making missing flasks. Each stage uses one batch.</p>
+      <div className="grid grid-cols-2 gap-2">
+        <label className={hint}>Product
+          <select aria-label="Product" className={selectClass} value={product} onChange={ev=>chooseProduct(ev.target.value==='flask'?'flask':'cordial')}>
+            <option value="flask">Flasks</option><option value="cordial">Cordial</option>
+          </select>
+        </label>
+        <label className={hint}>Stock ceiling
+          <select aria-label="Stock ceiling" className={selectClass} value={target} onChange={ev=>chooseTarget(Number(ev.target.value) as typeof target)}>
+            {[3,6,9].map(n=><option key={n}>{n}</option>)}
+          </select>
+        </label>
+        <label className={hint}>Minimum skill
+          <select aria-label="Minimum skill" className={selectClass} value={skill} onChange={ev=>chooseSkill(Number(ev.target.value) as typeof skill)}>
+            <option value={0}>Any</option><option value={5}>5</option><option value={9}>9</option>
+          </select>
+        </label>
+        <label className={hint}>Batch limit
+          <select aria-label="Batch limit" className={selectClass} value={limit} onChange={ev=>chooseLimit(Number(ev.target.value) as typeof limit)}>
+            {[2,4,6].map(n=><option key={n}>{n}</option>)}
+          </select>
+        </label>
+      </div>
+    </>}
+    {!!amount && <div className={hint}>
+      <p>Each firing uses 4 stone and 3 wood for 3 flasks.</p>
+      {!flasks && <p>Each bottling uses 3 flasks and 2 berries for 3 cordial. Keep 2 raw food per resident.</p>}
+      <p>One batch per hour after matching work. Waits for safety, reserves and one-time orders. Renew after loading.</p>
+    </div>}
+    <p className="text-xs text-[#9edac4]">{best?'Best offer today · '+routeName(s,best.d.id)+' pays '+best.q[kind]+' silver each.':'No buyers available today.'} Sales are manual in Routes.</p>
+    {!t && <button type="button" className={action+' w-full'} onClick={()=>act({type:'standing',kind:product,target,skill,limit})}>
+      Authorize up to {limit} batches</button>}
+  </section>;
+}
 
 export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
   const [tab,select]=useState(0);
@@ -94,6 +154,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
         })}
         <p className={hint}>One batch per order. A safe campfire and materials are required at the hourly check. Until then, you can cancel for free.</p>
       </section>
+      <StandingOrders s={s} e={e} act={act}/>
       <section className={card}>
         <div className={row}><h4 className={title}>Evening stall</h4><span>{e.cordial} left</span></div>
         <p>At 18:00, awake, stable residents below 75 mood can buy one bottle each. Drafted residents skip the stall. Lowest mood first.</p>

@@ -1,3 +1,4 @@
+import { stepPantryCare } from './world/pantryCare';
 import { stepInfirmary } from './world/infirmary';
 import { stepLegacyPolitics } from './world/legacyPolitics';
 import { stepEconomy } from './world/economy';
@@ -5152,6 +5153,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   if (hourChanged || !state.economy) stepEconomy(state);
   if (hourChanged) {
     stepInfirmary(state);
+    stepPantryCare(state);
     stepBeliefs(state);
     stepLegacyPolitics(state);
   }

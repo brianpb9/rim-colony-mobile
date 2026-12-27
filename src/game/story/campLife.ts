@@ -1,3 +1,4 @@
+import { packMeal, exposedToMeal, type Batch } from '../world/pantryCare';
 import { recipes, servingIndex, type Dish } from '../recipes';
 import { handsFreeActive, emitLiving } from '../ai/living';
 import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
@@ -57,7 +58,7 @@ export type LifeFact = {
 };
 export type CampLife = {
   version: 1;
-  meals: { cook: string; id: string; at: Point; when: number; dish?:Dish }[];
+  meals: { cook: string; id: string; at: Point; when: number; dish?:Dish; batch?: Batch }[];
   facts: LifeFact[];
   serial: number;
   recipeCount?: number;
@@ -272,7 +273,7 @@ export function cookedMeal(s: GameState, cook: Pawn, kitchen: Point, dish?:Dish)
   const life = camp(s);
   life.recipeCount = (life.recipeCount ?? 0) + 1;
   const id = 'life-cook-' + life.recipeCount;
-  life.meals.push({ id, cook: cook.id, at: point(kitchen), when: s.gameTime, ...(dish ? {dish} : {}) });
+  life.meals.push({ id, cook: cook.id, at: point(kitchen), when: s.gameTime, batch:packMeal(s,cook,kitchen,dish), ...(dish ? {dish} : {}) });
   const capacity=dish || life.meals.some(m=>m.dish) ? 100 : 32;
   life.meals = life.meals.slice(-Math.min(capacity, Math.floor(s.resources.meal)));
   fact(s, id, cook, [], 'cooked', { raw_food: -(dish?recipes[dish].raw:2), meal: 1 }, undefined, point(kitchen));
@@ -325,6 +326,7 @@ export function ateMeal(s: GameState, eater: Pawn) {
   );
   if (index < 0) return;
   const [source] = life.meals.splice(index, 1);
+  exposedToMeal(s,eater,source);
   const cook = person(s, source.cook);
   if (!cook || cook === eater) return source.dish;
   const id = source.id + '-ate';

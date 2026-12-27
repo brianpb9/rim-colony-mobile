@@ -4224,7 +4224,7 @@ export function App() {
 
       {/* WORLD MAP, FACTIONS, POLITICS, TIME-LAPSE & ECHO MIGRATION MODAL */}
       {worldTab==='society' ? (
-        <SocietyModal s={state} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
+        <SocietyModal s={state} focus={(x,y)=>{setWorldTab(null);jumpToTile(Math.floor(x),Math.floor(y))}} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
       ) : worldTab && (
         <WorldModal
           onPlans={() => {setWorldTab(null); openPlans();}}

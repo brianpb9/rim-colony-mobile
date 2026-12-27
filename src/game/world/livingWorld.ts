@@ -935,12 +935,15 @@ export function stepLivingWorldDay(
         actionKind: 'build_heater',
         createdAt: state.gameTime,
       };
-    } else if (season === 'summer' && state.research.unlocked.electricity && !hasCooler) {
+    } else if ((season === 'summer' || (state.foodWatch?.lastLoss??-Infinity)>state.gameTime-SECONDS_PER_DAY)
+        && state.research.unlocked.electricity && !hasCooler && !state.tiles.some(row=>row.some(t=>t.blueprint?.structure==='cooler'))) {
       state.pendingSuggestion = {
         id: uid('sug'),
         pawnId: thinker.id,
         pawnName: thinker.name,
-        text: `"Could we keep food fresh through the summer with a Freezer Cooler?"`,
+        text: (state.foodWatch?.lastLoss??-Infinity)>state.gameTime-SECONDS_PER_DAY?
+          'We lost food to spoilage. Can we build a cooler? It needs 110 W.' :
+          'Could we keep food fresh through the summer with a Freezer Cooler?',
         actionKind: 'build_cooler',
         createdAt: state.gameTime,
       };
