@@ -15,6 +15,7 @@ import {
   DEFAULT_TRADER_SILVER,
   DEFAULT_TRADER_STOCK,
   SECONDS_PER_DAY,
+  STRUCTURES,
   TECH_TREE,
   TRADE_OFFERS,
   TradeOffer,
@@ -28,6 +29,7 @@ import {
 import { chooseUtilityJob, explainWhyNotWorking } from '../src/game/ai/utility';
 import {
   addAlert,
+  applyToolAtTile,
   canFactionDamage,
   commandRescuePawn,
   craftWeapon,
@@ -38,6 +40,7 @@ import {
   getCurrentMilestone,
   getPawnImpairment,
   getShelterStatus,
+  hasLineOfSight,
   maybeTriggerClassicHumanMoment,
   relocateStructureWithHistory,
   repairStructureAt,
@@ -56,6 +59,7 @@ import {
 import {
   createColonist,
   createDeer,
+  createHealthyBodyParts,
   createInitialGameState,
   uid,
 } from '../src/game/mapGen';
@@ -65,6 +69,7 @@ import {
   findReachableEdgeSpawn,
 } from '../src/game/pathfinding';
 import {
+  adjustRelation,
   evaluateReciprocityForPawn,
   getRelation,
   recordRescueBond,
@@ -84,6 +89,13 @@ import {
   saveGame,
   togglePinSaveSlot,
 } from '../src/game/storage';
+import {
+  hasUrgentColonyCrisis,
+  initStoryPrototypes,
+  resolveBedJacketChoice,
+  resolveOffBeatSignalChoice,
+  stepEarlyPrototypes,
+} from '../src/game/story/earlyPrototypes';
 import {
   actOnRiverLead,
   callRexToPawn,
@@ -2986,18 +2998,19 @@ function suite25ClassicMomentAndReciprocity(): string {
     invalidateColonyIndex();
     const helperA = branchA.pawns.find((p) => p.id === saved.id)!;
     const benefA = branchA.pawns.find((p) => p.id === rescuer.id)!;
+    const bedCostWood = STRUCTURES.bed.cost.wood ?? 18;
     const woodBeforeA = branchA.resources.wood;
-    assert(woodBeforeA >= 15, 'Branch A must start with Wood >= 15');
+    assert(woodBeforeA >= bedCostWood, `Branch A must start with Wood >= ${bedCostWood}`);
 
     const offerA = evaluateReciprocityForPawn(branchA, helperA.id, benefA.id, sharedEventId);
     assert(offerA !== null, 'Branch A must produce a reciprocity offer');
-    assertEqual(offerA.kind, 'build_bed', 'Branch A offer must be build_bed when beds < pop & wood >= 15');
+    assertEqual(offerA.kind, 'build_bed', `Branch A offer must be build_bed when beds < pop & wood >= ${bedCostWood}`);
     assertEqual(offerA.eventId, sharedEventId, 'Branch A offer must carry exact shared eventId');
     assertEqual(offerA.status, 'pending', 'New reciprocity offer must start pending');
 
     const acceptedA = respondToReciprocityOffer(branchA, offerA.id, 'accept');
     assertEqual(acceptedA, true, 'respondToReciprocityOffer(accept) must succeed');
-    assertEqual(branchA.resources.wood, woodBeforeA - 15, 'Accepting build_bed must deduct 15 Wood');
+    assertEqual(branchA.resources.wood, woodBeforeA - bedCostWood, `Accepting build_bed must deduct ${bedCostWood} Wood`);
     assertEqual(offerA.status, 'accepted', 'Accepted offer status must be accepted');
     assert(
       typeof offerA.targetX === 'number' && typeof offerA.targetY === 'number',
@@ -3155,7 +3168,7 @@ function suite25ClassicMomentAndReciprocity(): string {
 
     return (
       `classicMoment=once(solo=silent) | 3-way save(${sharedEventId}): ` +
-      `A=build_bed(-15W,history+reload), B=defer(0W,bond+reload), C=away(null) | ` +
+      `A=build_bed(-${bedCostWood}W,history+reload), B=defer(0W,bond+reload), C=away(null) | ` +
       `deadBeneficiary=${offerFinish.kind}/${offerWatch.kind}`
     );
   });
@@ -3674,6 +3687,959 @@ function suite27TriageVault30SeedAndPostRaid(): string {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Suite 34: P0 Echo Migration Unfrozen Crew, P1 Drafted LOS & P1 Reciprocity Parity
+// ---------------------------------------------------------------------------
+function suite34EchoMigrationDraftedLosAndReciprocityParity(): string {
+  resetStorage();
+
+  return withSeededRandom(3401, () => {
+    // =========================================================================
+    // 1. P0 Echo Migration — Unfrozen Crew, Relationships, BodyParts & Abandoned Alert
+    // =========================================================================
+    const origin = createCleanState('Old Frontier', 'temperate', 'classic', 'crashlanded');
+    origin.gameTime = 900;
+    origin.nextEventAt = 99999;
+
+    const originCols = origin.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assert(originCols.length >= 3, 'Origin colony must have >= 3 living colonists');
+    const c0 = originCols[0];
+    const c1 = originCols[1];
+    const stayer = originCols[2];
+
+    for (const carried of [c0, c1]) {
+      carried.lastAiEval = 895;
+      carried.idleWaitUntil = 950;
+      carried.repathCooldown = 920;
+      carried.thoughts.push({
+        id: 'echo_carry_warmth',
+        label: 'Shared watch by the fire',
+        moodDelta: 6,
+        expiresAt: 1020,
+      });
+    }
+
+    // Injure a body part on c0 to confirm migration heals per-limb state
+    c0.bodyParts = createHealthyBodyParts(c0.maxHp);
+    c0.bodyParts.left_arm = {
+      slot: 'left_arm',
+      hp: 8,
+      maxHp: c0.bodyParts.left_arm.maxHp,
+      status: 'wounded',
+      injuryLabel: 'Shrapnel laceration',
+      bleeding: 0.9,
+      treated: false,
+    };
+    c0.hp = Math.max(25, c0.maxHp - 35);
+    c0.bleeding = 0.9;
+
+    // Mutual positive relationship between carried pawns + relation with non-carried stayer
+    adjustRelation(origin, c0.id, c1.id, 45, true);
+    adjustRelation(origin, c0.id, stayer.id, 30, true);
+    const mutualOpinionAB = getRelation(origin, c0.id, c1.id).opinion;
+    const mutualOpinionBA = getRelation(origin, c1.id, c0.id).opinion;
+    assert(
+      mutualOpinionAB >= 40 && mutualOpinionBA >= 35,
+      `Mutual carried relationship should be positive (got ${mutualOpinionAB}/${mutualOpinionBA})`
+    );
+
+    const next = startEchoWorldMigration(origin, 'Echo Haven', [c0.id, c1.id], 'temperate');
+    invalidateColonyIndex();
+
+    assertEqual(next.gameTime, 0, 'Migrated colony gameTime must reset to 0');
+    const mc0 = next.pawns.find((p) => p.id === c0.id);
+    const mc1 = next.pawns.find((p) => p.id === c1.id);
+    assert(Boolean(mc0 && mc1), 'Both carried colonists must arrive in migrated colony');
+
+    for (const mp of [mc0!, mc1!]) {
+      assert(
+        (mp.lastAiEval ?? 0) <= 0,
+        `Carried pawn ${mp.name} lastAiEval must be reset <= 0 (got ${mp.lastAiEval})`
+      );
+      assert(
+        (mp.idleWaitUntil ?? 0) <= 0,
+        `Carried pawn ${mp.name} idleWaitUntil must be reset <= 0 (got ${mp.idleWaitUntil})`
+      );
+      assert(
+        (mp.repathCooldown ?? 0) <= 0,
+        `Carried pawn ${mp.name} repathCooldown must be reset <= 0 (got ${mp.repathCooldown})`
+      );
+      const carriedThought = mp.thoughts.find((t) => t.id === 'echo_carry_warmth');
+      if (carriedThought) {
+        assert(
+          carriedThought.expiresAt < 900,
+          `Carried thought expiresAt must be rebased to new gameTime (got ${carriedThought.expiresAt})`
+        );
+      }
+    }
+
+    // Mutual relationship preserved & non-carried stayer pruned
+    assertEqual(
+      getRelation(next, mc0!.id, mc1!.id).opinion,
+      mutualOpinionAB,
+      'Mutual carried relationship (c0 -> c1) must be preserved across Echo Migration'
+    );
+    assertEqual(
+      getRelation(next, mc1!.id, mc0!.id).opinion,
+      mutualOpinionBA,
+      'Mutual carried relationship (c1 -> c0) must be preserved across Echo Migration'
+    );
+    assert(
+      !next.relationships?.[stayer.id],
+      'Non-carried colonist must be pruned as source key in migrated relationships'
+    );
+    assert(
+      !next.relationships?.[mc0!.id]?.[stayer.id],
+      'Non-carried colonist must be pruned as target key in migrated relationships'
+    );
+
+    // Carried pawns' bodyParts healed completely
+    assert(Boolean(mc0!.bodyParts), 'Carried colonist must retain bodyParts map');
+    for (const part of Object.values(mc0!.bodyParts!)) {
+      assertEqual(part.hp, part.maxHp, `Carried body part ${part.slot} must heal to maxHp`);
+      assertEqual(part.bleeding, 0, `Carried body part ${part.slot} must stop bleeding`);
+    }
+
+    // Stepping simulation immediately evaluates & moves carried pawns (not frozen until gameTime=900)
+    next.crashPods = [];
+    next.nextEventAt = 99999;
+    next.speed = 1;
+    const baseTx = Math.floor(mc0!.x);
+    const baseTy = Math.floor(mc0!.y);
+    clearTileArea(next, baseTx - 3, baseTy - 3, baseTx + 4, baseTy + 3);
+    const bpX = Math.min(next.width - 2, baseTx + 2);
+    const bpY = baseTy;
+    next.tiles[bpY][bpX].blueprint = {
+      structure: 'wood_wall',
+      progress: 0,
+      workRequired: STRUCTURES.wood_wall.work,
+    };
+    mc0!.roles.builder = true;
+    mc0!.priorities = { ...(mc0!.priorities ?? { builder: 2, miner: 2, grower: 2, cook: 2, doctor: 2, hauler: 2, researcher: 2 }), builder: 1 };
+    mc0!.drafted = false;
+    mc0!.job = { type: 'idle', label: 'Idle' };
+    markGridDirty(next);
+    const startX = mc0!.x;
+    const startY = mc0!.y;
+    for (let i = 0; i < 20; i++) {
+      stepSimulation(next, 0.2);
+    }
+    const movedDist = Math.hypot(mc0!.x - startX, mc0!.y - startY);
+    assert(
+      (mc0!.lastAiEval ?? 0) > 0,
+      `Carried pawn must evaluate AI immediately after migration (lastAiEval=${mc0!.lastAiEval}, gameTime=${next.gameTime.toFixed(1)})`
+    );
+    assert(
+      mc0!.job.type !== 'idle' || movedDist > 0.05 || next.tiles[bpY][bpX].structure != null,
+      `Carried pawn must act or move immediately instead of freezing (job=${mc0!.job.type}, moved=${movedDist.toFixed(2)})`
+    );
+
+    // 0 colonists left behind -> abandoned Echo alert must NOT falsely claim old colony "thrives"
+    const soloOrigin = createCleanState('Empty Hollow', 'temperate', 'classic', 'crashlanded');
+    const lone = soloOrigin.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    soloOrigin.pawns = [lone];
+    const nextAband = startEchoWorldMigration(soloOrigin, 'New Dawn', [lone.id], 'desert');
+    assertEqual(
+      nextAband.echoColonies?.[0]?.status,
+      'abandoned',
+      'Migrating all colonists must archive old colony as abandoned'
+    );
+    assert(
+      !nextAband.alerts.some((a) => /thrives/i.test(`${a.title} ${a.message}`)),
+      'Abandoned Echo migration alert must NOT falsely claim the old colony thrives'
+    );
+
+    // =========================================================================
+    // 2. P1 Drafted Colonist LOS Target-Lock Fix
+    // =========================================================================
+    const losState = createCleanState('Drafted LOS QA', 'temperate', 'classic', 'crashlanded');
+    losState.nextEventAt = 99999;
+    losState.speed = 1;
+    losState.crashPods = [];
+    clearTileArea(losState, 8, 10, 30, 24);
+
+    const shooter = losState.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    shooter.x = 16.5;
+    shooter.y = 16.5;
+    shooter.weapon = 'rifle';
+    shooter.drafted = true;
+    shooter.draftAttackId = undefined;
+    shooter.path = [];
+    shooter.attackCooldown = 0;
+    shooter.skills.shooting = 12;
+    shooter.hp = shooter.maxHp;
+    shooter.bleeding = 0;
+
+    // Solid stone wall at x=14 blocking LOS to the closer west raider
+    for (let wy = 14; wy <= 18; wy++) {
+      losState.tiles[wy][14].structure = { type: 'stone_wall', hp: 340, maxHp: 340 };
+    }
+
+    const walledRaider: Pawn = {
+      ...createColonist(12.5, 16.5, 1, 'fists', new Set()),
+      name: 'Walled Raider',
+      faction: 'raider',
+      hp: 100,
+      maxHp: 100,
+      attackCooldown: 100,
+      hasArmor: false,
+    };
+    const openRaider: Pawn = {
+      ...createColonist(22.5, 16.5, 1, 'fists', new Set()),
+      name: 'Open Raider',
+      faction: 'raider',
+      hp: 100,
+      maxHp: 100,
+      attackCooldown: 100,
+      hasArmor: false,
+    };
+    losState.pawns = [shooter, walledRaider, openRaider];
+    markGridDirty(losState);
+    invalidateColonyIndex();
+
+    assert(
+      Math.hypot(walledRaider.x - shooter.x, walledRaider.y - shooter.y) <
+        Math.hypot(openRaider.x - shooter.x, openRaider.y - shooter.y),
+      'Test setup: walledRaider must be closer than openRaider'
+    );
+    assert(
+      Math.hypot(openRaider.x - shooter.x, openRaider.y - shooter.y) <= WEAPONS.rifle.range,
+      'Test setup: openRaider must be within rifle range'
+    );
+    assertEqual(
+      hasLineOfSight(losState, shooter.x, shooter.y, walledRaider.x, walledRaider.y),
+      false,
+      'Test setup: stone wall must block LOS to walledRaider'
+    );
+    assertEqual(
+      hasLineOfSight(losState, shooter.x, shooter.y, openRaider.x, openRaider.y),
+      true,
+      'Test setup: clear open LOS to openRaider'
+    );
+
+    let targetedOpenRaider = false;
+    for (let i = 0; i < 45 && openRaider.hp === openRaider.maxHp && !openRaider.dead; i++) {
+      walledRaider.x = 12.5;
+      walledRaider.y = 16.5;
+      walledRaider.path = [];
+      openRaider.x = 22.5;
+      openRaider.y = 16.5;
+      openRaider.path = [];
+      stepSimulation(losState, 0.08);
+      if (shooter.job.type === 'attack' && shooter.job.targetId === openRaider.id) {
+        targetedOpenRaider = true;
+      }
+    }
+    assert(
+      targetedOpenRaider,
+      `Drafted colonist must acquire openRaider instead of locking onto walledRaider (job=${shooter.job.type}:${shooter.job.targetId})`
+    );
+    assert(
+      openRaider.hp < openRaider.maxHp || openRaider.dead,
+      `Drafted colonist must fire at and damage openRaider (hp=${openRaider.hp}/${openRaider.maxHp})`
+    );
+    assertEqual(
+      walledRaider.hp,
+      walledRaider.maxHp,
+      'Walled-off raider must take 0 damage through solid stone wall'
+    );
+
+    // =========================================================================
+    // 3. P1 Reciprocity build_bed 18W Cost & st === 'bed' Structure Parity
+    // =========================================================================
+    assertEqual(STRUCTURES.bed.cost.wood, 18, 'STRUCTURES.bed.cost.wood must equal 18');
+
+    const rState = createCleanState('Reciprocity Parity', 'temperate', 'classic', 'crashlanded');
+    rState.nextEventAt = 99999;
+    rState.speed = 1;
+    rState.crashPods = [];
+    rState.resources.wood = 40;
+    clearTileArea(rState, 12, 12, 24, 24);
+    for (const row of rState.tiles) {
+      for (const t of row) {
+        if (t.structure?.type === 'bed') t.structure = null;
+      }
+    }
+
+    const rCols = rState.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const rescuer = rCols[0];
+    const saved = rCols[1];
+    rescuer.x = 17.5;
+    rescuer.y = 17.5;
+    saved.x = 18.5;
+    saved.y = 17.5;
+    saved.hp = saved.maxHp;
+    saved.bleeding = 0;
+    saved.downed = false;
+    saved.drafted = false;
+    saved.awayOnExpeditionId = null;
+    saved.roles.builder = true;
+    saved.job = { type: 'idle', label: 'Idle' };
+    markGridDirty(rState);
+    invalidateColonyIndex();
+
+    assertEqual(recordRescueBond(rState, rescuer, saved), true, 'recordRescueBond must succeed');
+    const offer = evaluateReciprocityForPawn(rState, saved.id, rescuer.id, 'evt_recip_18w');
+    assert(offer !== null, 'evaluateReciprocityForPawn must return a reciprocity offer');
+    assertEqual(offer!.kind, 'build_bed', 'Offer kind must be build_bed');
+    assertEqual(
+      offer!.costWood,
+      STRUCTURES.bed.cost.wood,
+      'build_bed offer costWood must equal exact STRUCTURES.bed.cost.wood (18)'
+    );
+
+    const woodBeforeAccept = rState.resources.wood;
+    assertEqual(
+      respondToReciprocityOffer(rState, offer!.id, 'accept'),
+      true,
+      'Accepting build_bed reciprocity offer must succeed'
+    );
+    assertEqual(
+      rState.resources.wood,
+      woodBeforeAccept - (STRUCTURES.bed.cost.wood ?? 18),
+      'Accepting build_bed must charge exact STRUCTURES.bed.cost.wood (18)'
+    );
+    const tx = offer!.targetX!;
+    const ty = offer!.targetY!;
+    assertEqual(
+      rState.tiles[ty][tx].blueprint?.structure,
+      'bed',
+      'Accepted build_bed must place a bed blueprint on target tile'
+    );
+
+    // Cancel bed blueprint -> exact wood returned (zero net gain / zero arbitrage)
+    assertEqual(
+      applyToolAtTile(rState, tx, ty, { category: 'orders', action: 'cancel' }),
+      true,
+      'Canceling reciprocity bed blueprint must succeed'
+    );
+    assertEqual(
+      rState.resources.wood,
+      woodBeforeAccept,
+      'Canceling reciprocity bed blueprint must return exact wood with zero net gain'
+    );
+
+    // Completing a non-bed structure (wood_wall) on target tile must NOT satisfy build_bed offer
+    assertEqual(
+      applyToolAtTile(rState, tx, ty, { category: 'build', structure: 'wood_wall' }),
+      true,
+      'Placing non-bed wood_wall blueprint on target tile must succeed'
+    );
+    saved.x = tx + 0.5;
+    saved.y = ty + 0.5;
+    saved.path = [];
+    saved.drafted = false;
+    saved.job = {
+      type: 'build',
+      targetX: tx,
+      targetY: ty,
+      progress: 0,
+      progressMax: rState.tiles[ty][tx].blueprint!.workRequired,
+      label: 'Building Wall',
+    };
+    for (let i = 0; i < 60 && !rState.tiles[ty][tx].structure; i++) {
+      stepSimulation(rState, 0.25);
+    }
+    assertEqual(
+      rState.tiles[ty][tx].structure?.type,
+      'wood_wall',
+      'Non-bed blueprint must finish into wood_wall'
+    );
+    assertEqual(
+      offer!.status,
+      'accepted',
+      'Completing a non-bed structure on target tile must NOT mark build_bed offer completed'
+    );
+    assert(
+      !rState.tiles[ty][tx].structure?.history?.reciprocalForName,
+      'Non-bed structure must NOT receive reciprocity bed history'
+    );
+
+    return (
+      `echoUnfrozen(t=0, aiEval=${mc0!.lastAiEval?.toFixed(2)}, rel=${mutualOpinionAB}/${mutualOpinionBA}, healed, abandAlertOK) | ` +
+      `draftedLOS(openHP=${openRaider.hp}/${openRaider.maxHp}, walledHP=${walledRaider.hp}) | ` +
+      `recipParity(cost=${STRUCTURES.bed.cost.wood}W, cancelDelta=0, wallIgnored)`
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Suite 35: Section 4 Early Story Prototypes (Jacket on Empty Bed & Off-Beat River Reply)
+// ---------------------------------------------------------------------------
+function suite35EarlyStoryPrototypes(): string {
+  resetStorage();
+
+  return withSeededRandom(3501, () => {
+    const clearAllStructures = (s: GameState) => {
+      for (const row of s.tiles) {
+        for (const t of row) {
+          t.structure = null;
+          t.blueprint = null;
+          t.fire = 0;
+        }
+      }
+      markGridDirty(s);
+      invalidateColonyIndex();
+    };
+
+    const prepareBedPrototypeState = (seed: number) => {
+      const s = createInitialGameState(
+        'Bed Jacket Camp',
+        'temperate',
+        'classic',
+        'crashlanded',
+        undefined,
+        undefined,
+        true
+      );
+      initStoryPrototypes(s, true, seed);
+      s.crashPods = [];
+      s.nextEventAt = 99999;
+      s.speed = 1;
+      s.day = 2;
+      s.hour = 14;
+      s.gameTime = 160;
+      clearAllStructures(s);
+      clearTileArea(s, 14, 14, 24, 22);
+
+      const cols = s.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+      assert(cols.length >= 3, 'Prototype camp must have >= 3 living colonists');
+      const [explorer, friend, third] = cols;
+      for (const c of cols) {
+        c.hp = c.maxHp;
+        c.bleeding = 0;
+        c.downed = false;
+        c.drafted = false;
+        c.food = 90;
+        c.rest = 85;
+        c.mood = 75;
+        c.awayOnExpeditionId = null;
+      }
+      explorer.x = 17.5;
+      explorer.y = 17.5;
+      friend.x = 18.5;
+      friend.y = 17.5;
+      third.x = 19.5;
+      third.y = 17.5;
+
+      // Establish close friendship between explorer and friend
+      adjustRelation(s, explorer.id, friend.id, 60, true);
+
+      // Send explorer on an actual expedition (sets both awayOnExpeditionId & activeExpeditions)
+      const node = s.worldNodes?.find((n) => n.discovered && !n.resolved) ?? s.worldNodes?.[0];
+      if (node) {
+        node.discovered = true;
+        node.resolved = false;
+        const launched = launchExpedition(s, node.id, [explorer.id], () => {});
+        assertEqual(launched, true, 'Explorer expedition launch must succeed');
+      } else {
+        explorer.awayOnExpeditionId = 'exp_proto_bed';
+      }
+      assert(Boolean(explorer.awayOnExpeditionId), 'Explorer must be away on expedition');
+
+      return { s, explorer, friend, third };
+    };
+
+    // =========================================================================
+    // 1. Feature-Toggle Isolation
+    // =========================================================================
+    const sOff = createInitialGameState(
+      'Toggle Off Camp',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    initStoryPrototypes(sOff, false, 42);
+    assertEqual(
+      sOff.storyPrototypes?.enabled,
+      false,
+      'initStoryPrototypes(false) must set storyPrototypes.enabled === false'
+    );
+    sOff.crashPods = [];
+    sOff.nextEventAt = 99999;
+    sOff.speed = 1;
+    sOff.day = 2;
+    sOff.hour = 21;
+    sOff.gameTime = 160;
+    sOff.firstLight!.lampPlaced = true;
+    sOff.firstLight!.lampX = 18;
+    sOff.firstLight!.lampY = 18;
+    clearTileArea(sOff, 15, 15, 22, 20);
+    sOff.tiles[16][18].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    sOff.tiles[16][20].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    markGridDirty(sOff);
+    const offCols = sOff.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    adjustRelation(sOff, offCols[0].id, offCols[1].id, 60, true);
+    offCols[0].awayOnExpeditionId = 'exp_toggle_off';
+
+    for (let i = 0; i < 20; i++) {
+      sOff.gameTime += 0.5;
+      stepEarlyPrototypes(sOff, 0.5);
+      stepSimulation(sOff, 0.1);
+    }
+    assert(
+      sOff.storyPrototypes?.bedJacket == null,
+      'Disabled storyPrototypes must NEVER create bedJacket'
+    );
+    assert(
+      sOff.storyPrototypes?.offBeatSignal == null,
+      'Disabled storyPrototypes must NEVER create offBeatSignal'
+    );
+
+    // =========================================================================
+    // 2. Prototype 1 — Jacket on Empty Bed
+    // =========================================================================
+    const { s: sBed, explorer, friend, third } = prepareBedPrototypeState(1001);
+
+    // 2a. Never locks last bed (only 1 built bed on entire map)
+    sBed.tiles[16][18].structure = {
+      type: 'bed',
+      hp: 90,
+      maxHp: 90,
+      claimedBy: explorer.id,
+      history: {
+        id: uid('hist'),
+        builtById: explorer.id,
+        builtByName: explorer.name,
+        builtDay: 1,
+        firstUserId: explorer.id,
+        firstUserName: explorer.name,
+      },
+    };
+    markGridDirty(sBed);
+    invalidateColonyIndex();
+
+    for (let i = 0; i < 25; i++) {
+      sBed.gameTime += 0.5;
+      stepEarlyPrototypes(sBed, 0.5);
+    }
+    assert(
+      sBed.storyPrototypes?.bedJacket == null,
+      'bedJacket must NOT trigger when only 1 bed exists (never lock the last bed)'
+    );
+
+    // 2b. Triggers with >= 2 beds without creating any economic resource item
+    sBed.tiles[16][20].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    sBed.tiles[18][20].structure = { type: 'table', hp: 90, maxHp: 90 };
+    markGridDirty(sBed);
+    invalidateColonyIndex();
+
+    const resourcesBeforeJacket = JSON.stringify(sBed.resources);
+    const groundItemsBeforeJacket = sBed.groundItems.length;
+
+    for (let i = 0; i < 60 && !sBed.storyPrototypes?.bedJacket; i++) {
+      sBed.gameTime += 0.5;
+      stepEarlyPrototypes(sBed, 0.5);
+    }
+    const bj = sBed.storyPrototypes?.bedJacket;
+    assert(bj != null, 'bedJacket must trigger with >= 2 beds, away explorer, and close friend');
+    assertEqual(bj!.stage, 'on_bed', 'bedJacket must start in on_bed stage');
+    assertEqual(bj!.explorerId, explorer.id, 'bedJacket must reference the away explorer');
+    assert(
+      Boolean(bj!.eventId) && bj!.clothColor.length > 0,
+      'bedJacket must persist non-empty eventId and clothColor'
+    );
+    assertEqual(
+      JSON.stringify(sBed.resources),
+      resourcesBeforeJacket,
+      'bedJacket must NOT create or modify any economic resources'
+    );
+    assertEqual(
+      sBed.groundItems.length,
+      groundItemsBeforeJacket,
+      'bedJacket must NOT spawn economic ground items'
+    );
+
+    // Transition to victim_waiting (non-critical injured/exhausted camp colonist needing a bed)
+    const otherBedX = bj!.bedX === 18 ? 20 : 18;
+    const otherBedTile = sBed.tiles[16][otherBedX];
+    if (otherBedTile?.structure) {
+      otherBedTile.structure.claimedBy = friend.id;
+    }
+    friend.x = otherBedX + 0.5;
+    friend.y = 16.5;
+    friend.job = { type: 'sleep', targetX: otherBedX, targetY: 16, label: 'Sleeping' };
+
+    third.hp = Math.round(third.maxHp * 0.6);
+    third.bleeding = 0;
+    third.downed = false;
+    third.rest = 16;
+
+    for (let i = 0; i < 80 && sBed.storyPrototypes!.bedJacket!.stage === 'on_bed'; i++) {
+      sBed.gameTime += 0.5;
+      stepEarlyPrototypes(sBed, 0.5);
+    }
+    assertEqual(
+      sBed.storyPrototypes!.bedJacket!.stage,
+      'victim_waiting',
+      'bedJacket must advance to victim_waiting when a tired/injured colonist needs a bed'
+    );
+
+    const origBjEventId = sBed.storyPrototypes!.bedJacket!.eventId;
+    const origBedX = sBed.storyPrototypes!.bedJacket!.bedX;
+    const origBedY = sBed.storyPrototypes!.bedJacket!.bedY;
+    const origClothColor = sBed.storyPrototypes!.bedJacket!.clothColor;
+
+    // Clone identical JSON snapshot at victim_waiting for Branch A vs Branch B divergence
+    const bjSnapshotJson = JSON.stringify(sBed);
+    const stateA: GameState = JSON.parse(bjSnapshotJson);
+    const stateB: GameState = JSON.parse(bjSnapshotJson);
+
+    // Branch A: yield_to_victim -> transitions to on_chair, sets chairX/chairY, frees bed
+    const msgA = resolveBedJacketChoice(stateA, 'yield_to_victim');
+    assert(msgA.length > 0, 'resolveBedJacketChoice(yield_to_victim) must return a summary');
+    const bjA = stateA.storyPrototypes!.bedJacket!;
+    assertEqual(bjA.stage, 'on_chair', 'yield_to_victim must transition bedJacket to on_chair');
+    assertEqual(bjA.decision, 'yield_to_victim', 'yield_to_victim must record decision');
+    assert(
+      typeof bjA.chairX === 'number' && typeof bjA.chairY === 'number',
+      `yield_to_victim must record chairX/chairY (got ${bjA.chairX}, ${bjA.chairY})`
+    );
+    const occA = stateA.pawns.find((p) => p.id === bjA.occupantId);
+    assert(
+      Boolean(
+        occA &&
+          occA.job.type === 'sleep' &&
+          occA.job.targetX === origBedX &&
+          occA.job.targetY === origBedY
+      ),
+      'yield_to_victim must free the reserved bed and send the waiting colonist to sleep in it'
+    );
+
+    // Save/reload preservation mid-event (at on_chair with chairX/chairY set)
+    const reloadedMidA: GameState = JSON.parse(JSON.stringify(stateA));
+    const reloadedBjA = reloadedMidA.storyPrototypes!.bedJacket!;
+    assertEqual(reloadedBjA.eventId, origBjEventId, 'Reloaded bedJacket must preserve eventId');
+    assertEqual(reloadedBjA.stage, 'on_chair', 'Reloaded bedJacket must preserve stage');
+    assertEqual(reloadedBjA.bedX, origBedX, 'Reloaded bedJacket must preserve bedX');
+    assertEqual(reloadedBjA.bedY, origBedY, 'Reloaded bedJacket must preserve bedY');
+    assertEqual(reloadedBjA.chairX, bjA.chairX, 'Reloaded bedJacket must preserve chairX');
+    assertEqual(reloadedBjA.chairY, bjA.chairY, 'Reloaded bedJacket must preserve chairY');
+    assertEqual(reloadedBjA.clothColor, origClothColor, 'Reloaded bedJacket must preserve clothColor');
+
+    // Also verify storage saveGame / loadSaveSlot roundtrip
+    reloadedMidA.colonyId = uid('col_proto_bj');
+    assertEqual(saveGame(reloadedMidA).ok, true, 'saveGame must succeed mid-bedJacket event');
+    const diskReloadedA = loadSaveSlot(reloadedMidA.colonyId!)!;
+    assertEqual(
+      diskReloadedA.storyPrototypes?.bedJacket?.eventId,
+      origBjEventId,
+      'Disk save/reload must preserve bedJacket eventId'
+    );
+    assertEqual(
+      diskReloadedA.storyPrototypes?.bedJacket?.chairX,
+      bjA.chairX,
+      'Disk save/reload must preserve bedJacket chairX'
+    );
+
+    // Return explorer on Branch A
+    const expA = reloadedMidA.pawns.find((p) => p.id === explorer.id)!;
+    expA.awayOnExpeditionId = null;
+    reloadedMidA.activeExpeditions = [];
+    for (let i = 0; i < 40 && reloadedMidA.storyPrototypes!.bedJacket!.stage !== 'resolved'; i++) {
+      reloadedMidA.gameTime += 0.5;
+      stepEarlyPrototypes(reloadedMidA, 0.5);
+    }
+    assertEqual(
+      reloadedMidA.storyPrototypes!.bedJacket!.stage,
+      'resolved',
+      'Explorer return on Branch A must resolve bedJacket'
+    );
+    assertEqual(
+      reloadedMidA.storyPrototypes!.bedJacket!.eventId,
+      origBjEventId,
+      'Resolved Branch A must preserve persistent eventId'
+    );
+    const outcomeA = reloadedMidA.storyPrototypes!.bedJacket!.outcome ?? '';
+    assert(outcomeA.length > 0, 'Branch A return reaction must populate honest outcome');
+
+    // Branch B: keep_reserved -> keeps on_bed, distinct outcome & mood/relationship delta on return
+    const msgB = resolveBedJacketChoice(stateB, 'keep_reserved');
+    assert(msgB.length > 0, 'resolveBedJacketChoice(keep_reserved) must return a summary');
+    const bjB = stateB.storyPrototypes!.bedJacket!;
+    assertEqual(bjB.stage, 'on_bed', 'keep_reserved must keep bedJacket in on_bed stage');
+    assertEqual(bjB.decision, 'keep_reserved', 'keep_reserved must record decision');
+
+    const expB = stateB.pawns.find((p) => p.id === explorer.id)!;
+    expB.awayOnExpeditionId = null;
+    stateB.activeExpeditions = [];
+    for (let i = 0; i < 40 && stateB.storyPrototypes!.bedJacket!.stage !== 'resolved'; i++) {
+      stateB.gameTime += 0.5;
+      stepEarlyPrototypes(stateB, 0.5);
+    }
+    assertEqual(
+      stateB.storyPrototypes!.bedJacket!.stage,
+      'resolved',
+      'Explorer return on Branch B must resolve bedJacket'
+    );
+    assertEqual(
+      stateB.storyPrototypes!.bedJacket!.eventId,
+      origBjEventId,
+      'Resolved Branch B must preserve persistent eventId'
+    );
+    const outcomeB = stateB.storyPrototypes!.bedJacket!.outcome ?? '';
+    assert(outcomeB.length > 0, 'Branch B return reaction must populate outcome');
+    assert(
+      outcomeA !== outcomeB,
+      `Branch A and Branch B must diverge with distinct outcomes (A="${outcomeA}", B="${outcomeB}")`
+    );
+
+    const relA = getRelation(reloadedMidA, explorer.id, third.id).opinion;
+    const relB = getRelation(stateB, explorer.id, third.id).opinion;
+    const relFriendA = getRelation(reloadedMidA, explorer.id, bjA.placedById).opinion;
+    const relFriendB = getRelation(stateB, explorer.id, bjB.placedById).opinion;
+    const thoughtsSigA = JSON.stringify(expA.thoughts.map((t) => `${t.id}:${t.moodDelta}`));
+    const thoughtsSigB = JSON.stringify(expB.thoughts.map((t) => `${t.id}:${t.moodDelta}`));
+    assert(
+      relA !== relB || relFriendA !== relFriendB || thoughtsSigA !== thoughtsSigB,
+      'Branch A and Branch B must produce distinct mood/relationship deltas on return'
+    );
+
+    // =========================================================================
+    // 3. Prototype 2 — Off-Beat River Reply
+    // =========================================================================
+    const sSig = createInitialGameState(
+      'Lantern Bend',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    initStoryPrototypes(sSig, true, 2026);
+    sSig.crashPods = [];
+    sSig.nextEventAt = 99999;
+    sSig.speed = 1;
+    sSig.day = 2;
+    sSig.hour = 21;
+    sSig.gameTime = 160;
+    sSig.firstLight!.lampPlaced = false;
+
+    // 3a. Requires lantern: does NOT trigger when lampPlaced === false
+    for (let i = 0; i < 25; i++) {
+      sSig.gameTime += 0.5;
+      stepEarlyPrototypes(sSig, 0.5);
+    }
+    assert(
+      sSig.storyPrototypes?.offBeatSignal == null,
+      'offBeatSignal must NOT trigger when firstLight.lampPlaced is false'
+    );
+
+    // 3b. Triggers at night with lampPlaced === true & persists source across reload
+    sSig.firstLight!.lampPlaced = true;
+    sSig.firstLight!.lampX = 18;
+    sSig.firstLight!.lampY = 18;
+    for (let i = 0; i < 60 && !sSig.storyPrototypes?.offBeatSignal; i++) {
+      sSig.gameTime += 0.5;
+      stepEarlyPrototypes(sSig, 0.5);
+    }
+    const sig = sSig.storyPrototypes?.offBeatSignal;
+    assert(sig != null, 'offBeatSignal must trigger at night (hour=21) once lantern is placed');
+    assertEqual(sig!.stage, 'heard', 'offBeatSignal must start in heard stage');
+    assert(
+      sig!.source === 'lost_traveler' || sig!.source === 'metal_wreckage',
+      `offBeatSignal must commit to concrete source (got ${sig!.source})`
+    );
+    assert(
+      Number.isFinite(sig!.sourceX) && Number.isFinite(sig!.sourceY),
+      'offBeatSignal must commit to concrete (sourceX, sourceY)'
+    );
+    const origSource = sig!.source;
+    const origSourceX = sig!.sourceX;
+    const origSourceY = sig!.sourceY;
+    const origSigEventId = sig!.eventId;
+    assert(Boolean(origSigEventId), 'offBeatSignal must persist non-empty eventId');
+
+    // Serialize/reload and step -> source, sourceX, sourceY, eventId NEVER change
+    sSig.colonyId = uid('col_proto_sig');
+    assertEqual(saveGame(sSig).ok, true, 'saveGame must succeed with active offBeatSignal');
+    const sigReloaded = loadSaveSlot(sSig.colonyId!)!;
+    for (let i = 0; i < 5; i++) {
+      sigReloaded.gameTime += 0.5;
+      stepEarlyPrototypes(sigReloaded, 0.5);
+    }
+    const sigAfterReload = sigReloaded.storyPrototypes!.offBeatSignal!;
+    assertEqual(sigAfterReload.source, origSource, 'offBeatSignal.source must NEVER change after reload');
+    assertEqual(sigAfterReload.sourceX, origSourceX, 'offBeatSignal.sourceX must NEVER change after reload');
+    assertEqual(sigAfterReload.sourceY, origSourceY, 'offBeatSignal.sourceY must NEVER change after reload');
+    assertEqual(sigAfterReload.eventId, origSigEventId, 'offBeatSignal.eventId must NEVER change after reload');
+
+    // 3c. Talin recognition when Talin is recruited in camp
+    const sTalin = createInitialGameState(
+      'Talin Watch',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    initStoryPrototypes(sTalin, true, 3030);
+    sTalin.crashPods = [];
+    sTalin.nextEventAt = 99999;
+    sTalin.speed = 1;
+    sTalin.day = 2;
+    sTalin.hour = 21;
+    sTalin.gameTime = 160;
+    sTalin.firstLight!.lampPlaced = true;
+    sTalin.firstLight!.lampX = 18;
+    sTalin.firstLight!.lampY = 18;
+    const talin = createColonist(18.5, 18.5, 2, 'knife', new Set());
+    talin.name = 'Talin';
+    talin.faction = 'colony';
+    sTalin.pawns.push(talin);
+
+    for (let i = 0; i < 60 && !sTalin.storyPrototypes?.offBeatSignal; i++) {
+      sTalin.gameTime += 0.5;
+      stepEarlyPrototypes(sTalin, 0.5);
+    }
+    assert(sTalin.storyPrototypes?.offBeatSignal != null, 'Talin camp must trigger offBeatSignal');
+    assertEqual(
+      sTalin.storyPrototypes!.offBeatSignal!.recognizedByName,
+      'Talin',
+      'When Talin is recruited in camp, offBeatSignal.recognizedByName must be Talin'
+    );
+
+    // 3d. 3 divergent choices from identical save at heard stage
+    const sigSnapJson = JSON.stringify(sSig);
+    const sigA: GameState = JSON.parse(sigSnapJson);
+    const sigB: GameState = JSON.parse(sigSnapJson);
+    const sigC: GameState = JSON.parse(sigSnapJson);
+
+    // Branch A: send_scout -> scouting, spends real scout energy/time, resolves after scoutReturnsAt
+    const scoutA = sigA.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.downed)!;
+    scoutA.rest = 90;
+    const restBeforeScout = scoutA.rest;
+    const msgSigA = resolveOffBeatSignalChoice(sigA, 'send_scout', scoutA.id);
+    assert(msgSigA.length > 0, 'resolveOffBeatSignalChoice(send_scout) must return a summary');
+    const stSigA = sigA.storyPrototypes!.offBeatSignal!;
+    assertEqual(stSigA.stage, 'scouting', 'send_scout must transition stage to scouting');
+    assertEqual(stSigA.decision, 'send_scout', 'send_scout must record decision');
+    assertEqual(stSigA.scoutId, scoutA.id, 'send_scout must record scoutId');
+    assert(
+      typeof stSigA.scoutReturnsAt === 'number' && stSigA.scoutReturnsAt > sigA.gameTime,
+      `send_scout must set future scoutReturnsAt (got ${stSigA.scoutReturnsAt} vs gameTime ${sigA.gameTime})`
+    );
+    sigA.gameTime = stSigA.scoutReturnsAt! + 1;
+    stepEarlyPrototypes(sigA, 0.5);
+    assertEqual(stSigA.stage, 'resolved', 'send_scout must resolve after scoutReturnsAt');
+    assertEqual(stSigA.source, origSource, 'Resolved scout outcome must keep original source');
+    assert(Boolean(stSigA.outcome), 'Resolved scout must record concrete outcome');
+    assert(
+      scoutA.rest < restBeforeScout,
+      `send_scout must spend real scout energy/rest (before=${restBeforeScout}, after=${scoutA.rest})`
+    );
+
+    // Branch B: watch_dawn -> watching_dawn, resolves when morning (hour >= 6) arrives
+    const msgSigB = resolveOffBeatSignalChoice(sigB, 'watch_dawn');
+    assert(msgSigB.length > 0, 'resolveOffBeatSignalChoice(watch_dawn) must return a summary');
+    const stSigB = sigB.storyPrototypes!.offBeatSignal!;
+    assertEqual(stSigB.stage, 'watching_dawn', 'watch_dawn must transition stage to watching_dawn');
+    assertEqual(stSigB.decision, 'watch_dawn', 'watch_dawn must record decision');
+    sigB.hour = 22;
+    sigB.gameTime += 1;
+    stepEarlyPrototypes(sigB, 0.5);
+    assertEqual(
+      stSigB.stage,
+      'watching_dawn',
+      'watch_dawn must stay watching_dawn during the night before dawn'
+    );
+    sigB.day += 1;
+    sigB.hour = 6.5;
+    sigB.gameTime += 10;
+    stepEarlyPrototypes(sigB, 0.5);
+    assertEqual(stSigB.stage, 'resolved', 'watch_dawn must resolve once morning (hour >= 6) arrives');
+    assertEqual(stSigB.source, origSource, 'Resolved dawn watch must keep original source');
+    assert(Boolean(stSigB.outcome), 'Resolved dawn watch must record concrete observation');
+
+    // Branch C: shutter_lantern -> shuttered cleanly without phantom rewards
+    const resBeforeShutter = JSON.stringify(sigC.resources);
+    const msgSigC = resolveOffBeatSignalChoice(sigC, 'shutter_lantern');
+    assert(msgSigC.length > 0, 'resolveOffBeatSignalChoice(shutter_lantern) must return a summary');
+    const stSigC = sigC.storyPrototypes!.offBeatSignal!;
+    assertEqual(stSigC.stage, 'shuttered', 'shutter_lantern must transition stage to shuttered');
+    assertEqual(stSigC.decision, 'shutter_lantern', 'shutter_lantern must record decision');
+    assertEqual(
+      JSON.stringify(sigC.resources),
+      resBeforeShutter,
+      'shutter_lantern must NOT award any phantom resources'
+    );
+
+    // =========================================================================
+    // 4. Story Director Safety Priority (Active Raid & Critical Bleeding Deferral)
+    // =========================================================================
+    const { s: sCrisis, friend: crisisFriend } = prepareBedPrototypeState(4040);
+    sCrisis.tiles[16][18].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    sCrisis.tiles[16][20].structure = { type: 'bed', hp: 90, maxHp: 90 };
+    sCrisis.firstLight!.lampPlaced = true;
+    sCrisis.firstLight!.lampX = 18;
+    sCrisis.firstLight!.lampY = 18;
+    sCrisis.hour = 21;
+    markGridDirty(sCrisis);
+    invalidateColonyIndex();
+
+    assertEqual(
+      hasUrgentColonyCrisis(sCrisis),
+      false,
+      'Peaceful healthy colony must report hasUrgentColonyCrisis === false'
+    );
+
+    // Active raid defers both casual prototypes
+    const crisisRaider: Pawn = {
+      ...createColonist(5.5, 5.5, 1, 'knife', new Set()),
+      name: 'Crisis Raider',
+      faction: 'raider',
+      hp: 100,
+      maxHp: 100,
+      dead: false,
+      downed: false,
+    };
+    sCrisis.pawns.push(crisisRaider);
+    assertEqual(
+      hasUrgentColonyCrisis(sCrisis),
+      true,
+      'Active hostile raider must set hasUrgentColonyCrisis === true'
+    );
+    for (let i = 0; i < 25; i++) {
+      sCrisis.gameTime += 0.5;
+      stepEarlyPrototypes(sCrisis, 0.5);
+    }
+    assert(
+      sCrisis.storyPrototypes?.bedJacket == null && sCrisis.storyPrototypes?.offBeatSignal == null,
+      'Active raid must defer casual prototype triggers'
+    );
+
+    // Remove raider, trigger critical bleeding -> still defers casual prototypes
+    sCrisis.pawns = sCrisis.pawns.filter((p) => p.id !== crisisRaider.id);
+    crisisFriend.hp = 18;
+    crisisFriend.bleeding = 2.2;
+    crisisFriend.downed = true;
+    assertEqual(
+      hasUrgentColonyCrisis(sCrisis),
+      true,
+      'Critical bleeding colonist must set hasUrgentColonyCrisis === true'
+    );
+    for (let i = 0; i < 25; i++) {
+      sCrisis.gameTime += 0.5;
+      stepEarlyPrototypes(sCrisis, 0.5);
+    }
+    assert(
+      sCrisis.storyPrototypes?.bedJacket == null && sCrisis.storyPrototypes?.offBeatSignal == null,
+      'Critical bleeding must defer casual prototype triggers'
+    );
+
+    return (
+      `toggleOff=clean | bedJacket(1bed=blocked, 2bed=0res, yield->on_chair vs keep->on_bed, reloadOK) | ` +
+      `offBeat(noLamp=blocked, src=${origSource}@${origSourceX},${origSourceY}, talin=OK, 3-branch) | ` +
+      `crisisDefer(raid+bleed)`
+    );
+  });
+}
+
 const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
@@ -3756,6 +4722,8 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   } },
+  { name: 'Suite 34 (P0 Echo Migration Unfrozen Crew, P1 Drafted LOS & P1 Reciprocity Parity)', fn: suite34EchoMigrationDraftedLosAndReciprocityParity },
+  { name: 'Suite 35 (Section 4 Early Story Prototypes — Jacket on Empty Bed & Off-Beat River Reply)', fn: suite35EarlyStoryPrototypes },
 ];
 
 export async function runAllTests() {

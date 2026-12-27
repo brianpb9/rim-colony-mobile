@@ -4635,6 +4635,24 @@ function collectWorldLights(
     }
   }
 
+  // Early Story Prototypes: Off-Beat River Reply bank glow (steady under reducedMotion)
+  const offBeatSig = state.storyPrototypes?.offBeatSignal;
+  if (
+    offBeatSig &&
+    (offBeatSig.stage === 'heard' ||
+      offBeatSig.stage === 'watching_dawn' ||
+      offBeatSig.stage === 'scouting')
+  ) {
+    const pulse = computeOffBeatPulse(animTime, offBeatSig.pulseAt, reducedMotion);
+    lights.push({
+      wx: (offBeatSig.sourceX + 0.5) * TILE_SIZE,
+      wy: (offBeatSig.sourceY + 0.5) * TILE_SIZE,
+      r: (1.55 + pulse * 0.95) * TILE_SIZE,
+      haloColor: pulse > 0.45 ? '245, 180, 72' : '56, 189, 248',
+      haloAlpha: reducedMotion ? 0.22 : 0.12 + pulse * 0.2,
+    });
+  }
+
   return lights;
 }
 
@@ -4904,6 +4922,25 @@ function drawMinimap(
       );
       ctx.fill();
     }
+  }
+
+  // Early Story Prototypes markers on minimap (Off-Beat River Signal)
+  const spSig = state.storyPrototypes?.offBeatSignal;
+  if (
+    spSig &&
+    (spSig.stage === 'heard' || spSig.stage === 'watching_dawn' || spSig.stage === 'scouting')
+  ) {
+    const ox = mx + (spSig.sourceX + 0.5) * sx;
+    const oy = my + (spSig.sourceY + 0.5) * sy;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(ox, oy, 3.2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(ox, oy, 1.8, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   // Live pawn dots
@@ -6137,6 +6174,419 @@ function drawFirstLightPostLightSignals(
 }
 
 // ============================================================================
+// Early Story Prototypes World Visuals (Jacket on Empty Bed & Off-Beat River)
+// ============================================================================
+
+/**
+ * Computes a 1-beat-delayed off-beat cadence bloom in [0, 1].
+ * Cycle (3.2s = 4 beats of 0.8s):
+ * - Beats 0–1 (0.0s–1.6s): double-pause quiet baseline
+ * - Beats 2–3.5 (1.6s–2.95s): soft steady amber-cyan bloom
+ * - Tail (2.95s–3.2s): quiet settle before next cycle
+ * Under reducedMotion, returns a calm constant so nothing flashes.
+ */
+function computeOffBeatPulse(
+  animTime: number,
+  pulseAt: number,
+  reducedMotion: boolean
+): number {
+  if (reducedMotion) return 0.72;
+  const cycle = 3.2;
+  const elapsed = animTime - (Number.isFinite(pulseAt) ? pulseAt : 0);
+  const phase = ((elapsed % cycle) + cycle) % cycle;
+  if (phase < 1.6 || phase > 2.95) return 0;
+  const u = (phase - 1.6) / 1.35;
+  return Math.pow(Math.sin(u * Math.PI), 0.78);
+}
+
+/**
+ * Draws a folded frontier jacket/cloth marker either neatly across an empty bed
+ * (`on_bed`) or draped respectfully over a nearby chair/post (`on_chair`).
+ */
+function drawFoldedFrontierJacket(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  clothColor: string,
+  variant: 'on_bed' | 'on_chair',
+  hasExistingStructure: boolean
+) {
+  const fill = clothColor || '#b86c25';
+  ctx.save();
+
+  if (variant === 'on_bed') {
+    const jx = px + 9.5;
+    const jy = py + 17.5;
+    const jw = 21;
+    const jh = 13.5;
+
+    // Soft grounded shadow over the quilt
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.36)';
+    ctx.beginPath();
+    ctx.roundRect(jx + 1.2, jy + 1.8, jw, jh, 3.2);
+    ctx.fill();
+
+    // Main folded frontier jacket body
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(jx, jy, jw, jh, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Upper folded sleeve/shoulder band highlight
+    ctx.fillStyle = 'rgba(255, 248, 231, 0.18)';
+    ctx.beginPath();
+    ctx.roundRect(jx + 1.5, jy + 1.2, jw - 3, 4.6, 1.8);
+    ctx.fill();
+
+    // Folded collar V-lapel accent + warm shearling inner peek
+    const midX = jx + jw * 0.5;
+    ctx.fillStyle = '#f1ede2';
+    ctx.beginPath();
+    ctx.moveTo(midX - 3.6, jy + 0.6);
+    ctx.lineTo(midX + 3.6, jy + 0.6);
+    ctx.lineTo(midX, jy + 5.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(midX - 5.2, jy + 1);
+    ctx.lineTo(midX - 1.4, jy + 5.6);
+    ctx.lineTo(midX, jy + 4.4);
+    ctx.lineTo(midX + 1.4, jy + 5.6);
+    ctx.lineTo(midX + 5.2, jy + 1);
+    ctx.stroke();
+
+    // Subtle horizontal fold crease line + highlight
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.38)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(jx + 2.2, jy + 8.6);
+    ctx.lineTo(jx + jw - 2.2, jy + 8.6);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(jx + 2.4, jy + 9.6);
+    ctx.lineTo(jx + jw - 2.4, jy + 9.6);
+    ctx.stroke();
+
+    // Tiny brass frontier coat button accent
+    ctx.fillStyle = '#e8ad55';
+    ctx.beginPath();
+    ctx.arc(midX, jy + 6.9, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Draped respectfully over a nearby chair/post
+    const cx = px + TILE_SIZE * 0.5;
+    const cy = py + TILE_SIZE * 0.5;
+
+    // If the tile has no furniture structure, draw a grounded wooden chair/post frame beneath the jacket
+    if (!hasExistingStructure) {
+      ctx.fillStyle = 'rgba(11, 17, 20, 0.3)';
+      ctx.beginPath();
+      ctx.ellipse(cx + 1, cy + 9.5, 10.5, 4.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Simple wooden stool/chair rails & backrest posts
+      ctx.fillStyle = '#6b3e1b';
+      ctx.strokeStyle = '#1e1208';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(cx - 8.5, cy + 1.5, 17, 7.5, 2.2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#8d5324';
+      ctx.fillRect(cx - 8, cy - 8.5, 2.6, 11);
+      ctx.fillRect(cx + 5.4, cy - 8.5, 2.6, 11);
+      ctx.fillRect(cx - 8, cy - 8.5, 16, 3.2);
+    }
+
+    // Soft drop shadow for draped jacket
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.34)';
+    ctx.beginPath();
+    ctx.roundRect(cx - 8.5, cy - 5.5, 18.5, 14, 3.5);
+    ctx.fill();
+
+    // Draped jacket body curving over the chair back/post
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.8)';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(cx - 8.5, cy - 6.8);
+    ctx.quadraticCurveTo(cx, cy - 9.4, cx + 8.5, cy - 6.8);
+    ctx.lineTo(cx + 9.2, cy + 5.5);
+    ctx.quadraticCurveTo(cx + 4, cy + 7.2, cx, cy + 5.6);
+    ctx.quadraticCurveTo(cx - 4, cy + 7.2, cx - 9.2, cy + 5.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft draped shoulder highlight & collar lapel accent
+    ctx.fillStyle = 'rgba(255, 248, 231, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 5.5, 6.8, 2.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f1ede2';
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.2, cy - 7.4);
+    ctx.lineTo(cx + 3.2, cy - 7.4);
+    ctx.lineTo(cx, cy - 3.2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Vertical drape fold lines + brass button
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.6, cy - 3.5);
+    ctx.lineTo(cx - 4.2, cy + 4.8);
+    ctx.moveTo(cx + 3.6, cy - 3.5);
+    ctx.lineTo(cx + 4.2, cy + 4.8);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e8ad55';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 1.2, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawStoryPrototypesWorldProps(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+) {
+  const sp = state.storyPrototypes;
+  if (!sp) return;
+
+  // 1. Jacket on Empty Bed (or moved respectfully onto a nearby chair/post)
+  const bj = sp.bedJacket;
+  if (bj) {
+    if (bj.stage === 'on_bed' || bj.stage === 'victim_waiting') {
+      if (
+        bj.bedX >= minX - 1 &&
+        bj.bedX <= maxX + 1 &&
+        bj.bedY >= minY - 1 &&
+        bj.bedY <= maxY + 1
+      ) {
+        drawFoldedFrontierJacket(
+          ctx,
+          bj.bedX * TILE_SIZE,
+          bj.bedY * TILE_SIZE,
+          bj.clothColor,
+          'on_bed',
+          true
+        );
+      }
+    } else if (
+      bj.stage === 'on_chair' &&
+      bj.chairX !== undefined &&
+      bj.chairY !== undefined &&
+      bj.chairX >= minX - 1 &&
+      bj.chairX <= maxX + 1 &&
+      bj.chairY >= minY - 1 &&
+      bj.chairY <= maxY + 1
+    ) {
+      const chairTile = state.tiles[bj.chairY]?.[bj.chairX];
+      drawFoldedFrontierJacket(
+        ctx,
+        bj.chairX * TILE_SIZE,
+        bj.chairY * TILE_SIZE,
+        bj.clothColor,
+        'on_chair',
+        Boolean(chairTile?.structure)
+      );
+    }
+  }
+
+  // 2. Off-Beat River Reply — amber-cyan water bank reflection & delayed pulse
+  const sig = sp.offBeatSignal;
+  if (
+    sig &&
+    (sig.stage === 'heard' || sig.stage === 'watching_dawn' || sig.stage === 'scouting') &&
+    sig.sourceX >= minX - 2 &&
+    sig.sourceX <= maxX + 2 &&
+    sig.sourceY >= minY - 2 &&
+    sig.sourceY <= maxY + 2
+  ) {
+    const rx = (sig.sourceX + 0.5) * TILE_SIZE;
+    const ry = (sig.sourceY + 0.5) * TILE_SIZE;
+    const pulse = computeOffBeatPulse(animTime, sig.pulseAt, reducedMotion);
+
+    ctx.save();
+    if (reducedMotion) {
+      // Calm, steady, high-contrast amber-cyan reflection + static ripple arcs (no rapid flashing)
+      const steadyGlow = ctx.createRadialGradient(rx, ry, 2, rx, ry, 24);
+      steadyGlow.addColorStop(0, 'rgba(254, 240, 138, 0.52)');
+      steadyGlow.addColorStop(0.45, 'rgba(245, 158, 11, 0.28)');
+      steadyGlow.addColorStop(0.8, 'rgba(56, 189, 248, 0.2)');
+      steadyGlow.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = steadyGlow;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 24, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Static high-contrast ripple arcs on the river water
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry + 3.5, 14, 6.2, 0, Math.PI * 0.08, Math.PI * 0.92);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 10.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Crisp calm reflection core
+      ctx.fillStyle = '#fef3c7';
+      ctx.strokeStyle = '#0284c7';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // Baseline subtle river reflection shimmer during the 2-beat pause
+      const baseShimmer = 0.22 + 0.08 * Math.sin(animTime * 1.6);
+      const glowR = 16 + pulse * 14;
+      const reflectionGlow = ctx.createRadialGradient(rx, ry + 1, 1.5, rx, ry + 1, glowR);
+      reflectionGlow.addColorStop(0, `rgba(254, 243, 199, ${(0.35 + pulse * 0.55).toFixed(3)})`);
+      reflectionGlow.addColorStop(0.42, `rgba(245, 158, 11, ${(0.18 + pulse * 0.36).toFixed(3)})`);
+      reflectionGlow.addColorStop(0.75, `rgba(56, 189, 248, ${(baseShimmer + pulse * 0.26).toFixed(3)})`);
+      reflectionGlow.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = reflectionGlow;
+      ctx.beginPath();
+      ctx.arc(rx, ry + 1, glowR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Horizontal water reflection streaks beneath the signal point
+      if (!lowPerf) {
+        const streakAlpha = (0.28 + pulse * 0.52).toFixed(3);
+        ctx.strokeStyle = `rgba(253, 224, 71, ${streakAlpha})`;
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.moveTo(rx - 6 - pulse * 3, ry + 6.5);
+        ctx.lineTo(rx + 6 + pulse * 3, ry + 6.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(103, 232, 249, ${(0.24 + pulse * 0.45).toFixed(3)})`;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.moveTo(rx - 9 - pulse * 4, ry + 10);
+        ctx.lineTo(rx + 9 + pulse * 4, ry + 10);
+        ctx.stroke();
+      }
+
+      // Expanding off-beat amber-cyan ripple arc during bloom phase
+      if (pulse > 0.03) {
+        const ringExpand = (1 - Math.abs(pulse - 0.5)) * 6 + pulse * 10;
+        ctx.strokeStyle = `rgba(56, 189, 248, ${(pulse * 0.72).toFixed(3)})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(rx, ry + 3, 9 + ringExpand, 4.4 + ringExpand * 0.45, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(251, 191, 36, ${(pulse * 0.82).toFixed(3)})`;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 5.5 + pulse * 8.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Luminous reflection glint core
+      ctx.fillStyle = pulse > 0.25 ? '#fef08a' : '#7dd3fc';
+      ctx.beginPath();
+      ctx.arc(rx, ry, 2.8 + pulse * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Post-night-lighting readability pass for the Off-Beat River Signal so dusk/night
+ * players (including muted & reduced-motion players) keep clear visual parity.
+ */
+function drawStoryPrototypesPostLight(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  camera: Camera,
+  animTime: number,
+  reducedMotion: boolean,
+  lowPerf: boolean,
+  shakeX: number,
+  shakeY: number
+) {
+  const sig = state.storyPrototypes?.offBeatSignal;
+  if (
+    !sig ||
+    (sig.stage !== 'heard' && sig.stage !== 'watching_dawn' && sig.stage !== 'scouting')
+  ) {
+    return;
+  }
+
+  const zoom = camera.zoom;
+  const sx = ((sig.sourceX + 0.5) * TILE_SIZE - camera.x) * zoom + width / 2 + shakeX;
+  const sy = ((sig.sourceY + 0.5) * TILE_SIZE - camera.y) * zoom + height / 2 + shakeY;
+  if (sx < -48 || sx > width + 48 || sy < -48 || sy > height + 48) return;
+
+  const scale = Math.max(0.75, Math.min(1.4, zoom));
+  const pulse = computeOffBeatPulse(animTime, sig.pulseAt, reducedMotion);
+
+  ctx.save();
+  if (reducedMotion) {
+    // High-contrast steady marker ring + ripple arc projected crisply above night overlay
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)';
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 13.5 * scale, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 19 * scale, Math.PI * 0.12, Math.PI * 0.88);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(sx, sy, 19 * scale, Math.PI * 1.12, Math.PI * 1.88);
+    ctx.stroke();
+  } else if (pulse > 0.04) {
+    // Soft off-beat amber-cyan pulse halo above darkness
+    const outerR = (11 + pulse * 17) * scale;
+    ctx.strokeStyle = `rgba(56, 189, 248, ${(pulse * 0.52).toFixed(3)})`;
+    ctx.lineWidth = lowPerf ? 1.5 : 2.2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(253, 224, 71, ${(pulse * 0.82).toFixed(3)})`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(sx, sy, (7 + pulse * 10) * scale, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ============================================================================
 // Main Render Entry Point (Preserves Exact Public Signature)
 // ============================================================================
 
@@ -6311,6 +6761,21 @@ export function renderGame(
       minY,
       maxY,
       darkness,
+      animTime,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  // Layer 2c: Early Story Prototypes World Props (Folded Bed/Chair Jacket & Off-Beat River Signal)
+  if (state.storyPrototypes) {
+    drawStoryPrototypesWorldProps(
+      ctx,
+      state,
+      minX,
+      maxX,
+      minY,
+      maxY,
       animTime,
       lowPerf,
       reducedMotion
@@ -6693,6 +7158,21 @@ export function renderGame(
       fl,
       camera,
       showMinimap,
+      animTime,
+      reducedMotion,
+      lowPerf,
+      shakeX,
+      shakeY
+    );
+  }
+
+  if (state.storyPrototypes) {
+    drawStoryPrototypesPostLight(
+      ctx,
+      width,
+      height,
+      state,
+      camera,
       animTime,
       reducedMotion,
       lowPerf,

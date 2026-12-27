@@ -33,6 +33,7 @@ import {
 } from './types';
 import { createInitialFactions, createWorldNodes } from './world/livingWorld';
 import { initFirstLightState } from './story/firstLight';
+import { initStoryPrototypes } from './story/earlyPrototypes';
 
 const BODY_PART_WEIGHTS: Record<BodyPartSlot, number> = {
   head: 0.25,
@@ -349,7 +350,8 @@ export function createInitialGameState(
   scenario: ScenarioType = 'crashlanded',
   presetCrew?: Pawn[],
   echoColonies?: EchoColonyRecord[],
-  firstLightPrototype = false
+  firstLightPrototype = false,
+  earlyStoryPrototypes = false
 ): GameState {
   const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
@@ -539,7 +541,13 @@ export function createInitialGameState(
             bodyParts: p.bodyParts ?? createHealthyBodyParts(p.maxHp),
             lifeStats: p.lifeStats ?? createInitialLifeStats(1),
             lastDecisionTrace: p.lastDecisionTrace ?? [],
+            lastAiEval: Math.min(0, p.lastAiEval ?? 0),
+            idleWaitUntil: Math.min(0, p.idleWaitUntil ?? 0),
+            repathCooldown: Math.min(0, p.repathCooldown ?? 0),
+            mentalBreakUntil: Math.min(0, p.mentalBreakUntil ?? 0),
+            medicalRecoveryUntil: Math.min(0, p.medicalRecoveryUntil ?? 0),
             thoughts: p.thoughts.map((t) => ({ ...t })),
+            memories: p.memories ? p.memories.map((m) => ({ ...m })) : undefined,
             skills: { ...p.skills },
             roles: { ...p.roles },
             path: [],
@@ -947,6 +955,7 @@ export function createInitialGameState(
   if (useFirstLight) {
     initFirstLightState(state);
   }
+  initStoryPrototypes(state, earlyStoryPrototypes, seed);
 
   return state;
 }

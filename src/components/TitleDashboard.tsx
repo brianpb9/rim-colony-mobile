@@ -58,6 +58,7 @@ export interface TitleDashboardProps {
     scenario: ScenarioType;
     crew: Pawn[];
     firstLightPrototype?: boolean;
+    earlyStoryPrototypes?: boolean;
   }) => void;
   onQuickStart?: () => void;
   muted?: boolean;
@@ -237,6 +238,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>('crashlanded');
   const [firstLightPrototype, setFirstLightPrototype] = useState(true);
+  const [earlyStoryPrototypes, setEarlyStoryPrototypes] = useState(false);
   const [crewMode, setCrewMode] = useState<'hero' | 'random'>('hero');
   const [crew, setCrew] = useState<Pawn[]>(() => generateStartingCrew('crashlanded', true));
 
@@ -1393,6 +1395,51 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                 </div>
               )}
 
+              {/* Early Story Prototypes (Opt-In alongside Classic or First Light) */}
+              <div className="space-y-1.5" data-testid="early-story-prototypes-section">
+                <button
+                  type="button"
+                  data-testid="early-story-prototypes-toggle"
+                  aria-pressed={earlyStoryPrototypes}
+                  onClick={() => {
+                    sound.unlock();
+                    sound.play('click');
+                    setEarlyStoryPrototypes((prev) => !prev);
+                  }}
+                  className={`w-full min-h-[44px] text-left rounded-xl p-2.5 border transition flex items-start justify-between gap-2.5 ${
+                    earlyStoryPrototypes
+                      ? 'bg-[#2B281E] border-[#E8AD55] shadow-md'
+                      : 'bg-[#162024] border-[#AEC0C1]/20 hover:border-[#AEC0C1]/45'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          earlyStoryPrototypes ? 'text-[#E8AD55]' : 'text-[#AEC0C1]'
+                        }`}
+                      />
+                      <span className="text-xs font-bold text-[#F1EDE2]">
+                        Early Story Prototypes
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#AEC0C1] mt-1 leading-snug">
+                      Enable Jacket on Empty Bed &amp; Off-Beat River Reply alongside Classic or First Light
+                    </p>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-md shrink-0 mt-0.5 ${
+                      earlyStoryPrototypes
+                        ? 'bg-[#E8AD55] text-[#11191C]'
+                        : 'bg-[#26363B] text-[#AEC0C1]'
+                    }`}
+                  >
+                    {earlyStoryPrototypes && <Check className="w-3 h-3 shrink-0" />}
+                    <span>{earlyStoryPrototypes ? 'ON' : 'OFF'}</span>
+                  </span>
+                </button>
+              </div>
+
               {/* Starting Cargo Manifest Strip */}
               <div className="rounded-xl bg-[#11191C]/85 border border-[#AEC0C1]/20 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-[0.1em] text-[#AEC0C1]">
@@ -1532,6 +1579,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       scenario: selectedScenario,
                       crew,
                       firstLightPrototype: selectedScenario === 'crashlanded' ? firstLightPrototype : false,
+                      earlyStoryPrototypes,
                     });
                   }}
                   className="w-full min-h-[48px] px-4 py-3 rounded-xl rim-btn-brass rim-display text-base font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2"

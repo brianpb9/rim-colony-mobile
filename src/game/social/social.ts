@@ -1216,11 +1216,12 @@ export function evaluateReciprocityForPawn(
     const shelteredBeds = getColonyIndex(state).shelteredBeds;
     const wood = state.resources.wood ?? 0;
 
-    if (shelteredBeds < livingPop && wood >= 15 && helper.roles.builder !== false) {
+    const bedWoodCost = STRUCTURES.bed.cost.wood ?? 18;
+    if (shelteredBeds < livingPop && wood >= bedWoodCost && helper.roles.builder !== false) {
       kind = 'build_bed';
-      costWood = 15;
+      costWood = bedWoodCost;
       reason = `${helper.name} recovered and wants to build a bed for ${beneficiary.name}.`;
-    } else if (wood < 15) {
+    } else if (wood < bedWoodCost) {
       kind = 'chop_timber';
       costWood = 0;
       reason = `${helper.name} wants to chop timber to repay ${beneficiary.name}.`;
@@ -1280,7 +1281,7 @@ export function respondToReciprocityOffer(
   const beneficiaryName = beneficiary?.name ?? offer.beneficiaryName;
 
   if (offer.kind === 'build_bed') {
-    const cost = offer.costWood ?? 15;
+    const cost = offer.costWood ?? STRUCTURES.bed.cost.wood ?? 18;
     if ((state.resources.wood ?? 0) < cost) return false;
 
     const spot = findReciprocityBedSpot(state, helper, beneficiary);

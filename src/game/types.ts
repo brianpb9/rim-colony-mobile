@@ -874,6 +874,50 @@ export interface PostRaidProposal {
   resolvedChoice?: 'reinforce' | 'triage' | 'ignore';
 }
 
+export interface BedJacketPrototypeState {
+  eventId: string;
+  stage: 'on_bed' | 'victim_waiting' | 'on_chair' | 'resolved' | 'expired';
+  explorerId: string;
+  explorerName: string;
+  placedById: string;
+  placedByName: string;
+  clothColor: string;
+  bedX: number;
+  bedY: number;
+  chairX?: number;
+  chairY?: number;
+  occupantId?: string;
+  occupantName?: string;
+  decision?: 'yield_to_victim' | 'keep_reserved';
+  createdDay: number;
+  deadlineTime: number;
+  outcome?: string;
+}
+
+export interface OffBeatSignalPrototypeState {
+  eventId: string;
+  stage: 'heard' | 'scouting' | 'watching_dawn' | 'shuttered' | 'resolved' | 'expired';
+  source: 'lost_traveler' | 'metal_wreckage';
+  sourceX: number;
+  sourceY: number;
+  recognizedById?: string;
+  recognizedByName?: string;
+  scoutId?: string;
+  scoutReturnsAt?: number;
+  decision?: 'send_scout' | 'watch_dawn' | 'shutter_lantern';
+  createdDay: number;
+  deadlineTime: number;
+  pulseAt: number;
+  outcome?: string;
+}
+
+export interface StoryPrototypesState {
+  enabled: boolean;
+  seed: number;
+  bedJacket?: BedJacketPrototypeState | null;
+  offBeatSignal?: OffBeatSignalPrototypeState | null;
+}
+
 export interface GameState {
   version: number;
   colonyId?: string;
@@ -914,6 +958,7 @@ export interface GameState {
     targetY: number;
     deadline: number;
   };
+  storyPrototypes?: StoryPrototypesState | null;
   firstLight?: FirstLightState | null;
   reciprocityOffers?: ReciprocityOffer[];
   classicMomentTriggered?: boolean;

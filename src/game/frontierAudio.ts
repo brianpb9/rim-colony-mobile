@@ -41,10 +41,21 @@ export class FrontierAudio {
     }
   }
 
+  private audioUrl(name: Clip): string {
+    const rawBase =
+      (typeof import.meta !== 'undefined' &&
+        (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
+      '/';
+    const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+    return `${base}audio/${name}${name === 'home' ? '.mp3' : '.wav'}`;
+  }
+
   private async load(name: Clip) {
     try {
-      const res = await window.fetch('/audio/' + name + (name === 'home' ? '.mp3' : '.wav'));
+      const res = await window.fetch(this.audioUrl(name));
       if (!res.ok || !this.live) return;
+      const ct = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) return;
       const bytes = await res.arrayBuffer();
       if (!this.live) return;
       const buffer = await this.ctx.decodeAudioData(bytes);

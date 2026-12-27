@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rimfront-cache-v2';
+const CACHE_NAME = 'rimfront-cache-v3';
 const PRECACHE_URLS = ['/', '/index.html', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
@@ -72,13 +72,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for same-origin static assets & images
+  // Stale-while-revalidate for same-origin static assets, audio & images
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(request);
       const networkPromise = fetch(request)
         .then((response) => {
-          if (response && response.ok && response.type === 'basic') {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          // Guard against SPA HTML fallback poisoning cached JS/CSS/audio entries!
+          if (response && response.ok && response.type === 'basic' && !ct.includes('text/html')) {
             cache.put(request, response.clone());
           }
           return response;

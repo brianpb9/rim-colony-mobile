@@ -105,6 +105,11 @@ import {
   triggerLampBlink,
 } from './game/story/firstLight';
 import {
+  hasUrgentColonyCrisis,
+  resolveBedJacketChoice,
+  resolveOffBeatSignalChoice,
+} from './game/story/earlyPrototypes';
+import {
   archiveColonyLegacy,
   loadEchoColonies,
   loadSaveSlot,
@@ -663,6 +668,7 @@ export function App() {
       scenario: ScenarioType;
       crew: Pawn[];
       firstLightPrototype?: boolean;
+      earlyStoryPrototypes?: boolean;
     }) => {
       sound.unlock();
       // NEVER call clearSaveGame() here — Colony A stays preserved in its own slot (P0-01)!
@@ -674,7 +680,8 @@ export function App() {
         config.scenario,
         config.crew,
         echos,
-        config.firstLightPrototype
+        config.firstLightPrototype ?? false,
+        config.earlyStoryPrototypes ?? false
       );
       fresh.hudPrefs = {
         reducedMotion: settings.reducedMotion,
@@ -860,6 +867,31 @@ export function App() {
     state.postRaidProposal && !state.postRaidProposal.resolvedChoice
       ? state.postRaidProposal
       : null;
+  const bedJacketPrompt =
+    state.storyPrototypes?.bedJacket?.stage === 'victim_waiting'
+      ? state.storyPrototypes.bedJacket
+      : null;
+  const offBeatSignalPrompt =
+    state.storyPrototypes?.offBeatSignal?.stage === 'heard'
+      ? state.storyPrototypes.offBeatSignal
+      : null;
+  const canShowStoryPrototypeCard =
+    !hasUrgentColonyCrisis(state) &&
+    !state.pendingEvent &&
+    !state.pendingRaidNegotiation &&
+    !activePostRaidProposal &&
+    !anyFullModalOpen &&
+    !state.gameOver &&
+    !state.victory &&
+    !criticalTriage;
+  const activeStoryPrototypeCard: 'bed_jacket' | 'off_beat_signal' | null =
+    !canShowStoryPrototypeCard
+      ? null
+      : bedJacketPrompt
+        ? 'bed_jacket'
+        : offBeatSignalPrompt
+          ? 'off_beat_signal'
+          : null;
   const inspectedTile = inspectedStructureTile
     ? state.tiles[inspectedStructureTile.y]?.[inspectedStructureTile.x] ?? null
     : null;
@@ -2904,6 +2936,173 @@ export function App() {
                 className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
               >
                 Hold Stock
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* EARLY STORY PROTOTYPES DECISION CARD (At most one compact non-blocking card; deferred during crises/modals) */}
+        {activeStoryPrototypeCard === 'bed_jacket' && bedJacketPrompt && (
+          <section
+            data-testid="story-prototype-bed-jacket-card"
+            aria-label="Jacket on Empty Bed"
+            className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/85 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+              isLandscape ? 'max-h-[124px] overflow-y-auto' : ''
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1.5">
+                  <span
+                    className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/40"
+                    style={{ backgroundColor: bedJacketPrompt.clothColor || '#b86c25' }}
+                    aria-hidden="true"
+                  />
+                  <span>Jacket on Empty Bed</span>
+                </div>
+                <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                  <strong>{bedJacketPrompt.placedByName}</strong> folded{' '}
+                  <strong>{bedJacketPrompt.explorerName}</strong>&apos;s jacket across this empty bed.{' '}
+                  <strong>{bedJacketPrompt.occupantName || 'An injured settler'}</strong> needs a place to rest now.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => jumpToTile(bedJacketPrompt.bedX, bedJacketPrompt.bedY)}
+                aria-label="Locate reserved bed"
+                className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#E8AD55] hover:bg-white/10 shrink-0"
+              >
+                <MapPin className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="bed-jacket-yield"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  const res: unknown = resolveBedJacketChoice(state, 'yield_to_victim');
+                  const toastText =
+                    typeof res === 'string' && res.trim().length > 0
+                      ? res
+                      : state.storyPrototypes?.bedJacket?.outcome ||
+                        `${bedJacketPrompt.explorerName}'s jacket was moved to a nearby chair.`;
+                  showToast(toastText, true);
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[140px]"
+              >
+                Yield Bed (Move Jacket)
+              </button>
+              <button
+                type="button"
+                data-testid="bed-jacket-keep"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  const res: unknown = resolveBedJacketChoice(state, 'keep_reserved');
+                  if (typeof res === 'string' && res.trim().length > 0) {
+                    showToast(res, true);
+                  }
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold flex-1 min-w-[130px] text-[#F1EDE2]"
+              >
+                Keep Bed Reserved
+              </button>
+            </div>
+          </section>
+        )}
+
+        {activeStoryPrototypeCard === 'off_beat_signal' && offBeatSignalPrompt && (
+          <section
+            data-testid="story-prototype-offbeat-signal-card"
+            aria-label="Off-Beat River Signal"
+            className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#65B5CE]/85 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+              isLandscape ? 'max-h-[124px] overflow-y-auto' : ''
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#65B5CE] flex items-center gap-1">
+                  <Radio className="w-3 h-3 shrink-0" />
+                  <span>Off-Beat River Signal</span>
+                </div>
+                <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                  Your lantern received a river reply one beat late from the far bank.
+                  {offBeatSignalPrompt.recognizedByName && (
+                    <>
+                      {' '}
+                      <strong className="text-[#E8AD55]">{offBeatSignalPrompt.recognizedByName}</strong>{' '}
+                      recognizes the cadence from upstream.
+                    </>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => jumpToTile(offBeatSignalPrompt.sourceX, offBeatSignalPrompt.sourceY)}
+                aria-label="Locate river signal"
+                className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#65B5CE] hover:bg-white/10 shrink-0"
+              >
+                <MapPin className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="offbeat-signal-scout"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  const res: unknown = resolveOffBeatSignalChoice(state, 'send_scout');
+                  const toastText =
+                    typeof res === 'string' && res.trim().length > 0
+                      ? res
+                      : state.storyPrototypes?.offBeatSignal?.outcome ||
+                        'A scout is heading toward the river bank signal.';
+                  showToast(toastText, true);
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[100px]"
+              >
+                Send Scout
+              </button>
+              <button
+                type="button"
+                data-testid="offbeat-signal-watch"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  const res: unknown = resolveOffBeatSignalChoice(state, 'watch_dawn');
+                  const toastText =
+                    typeof res === 'string' && res.trim().length > 0
+                      ? res
+                      : state.storyPrototypes?.offBeatSignal?.outcome ||
+                        'Watch set for first light along the river.';
+                  showToast(toastText, true);
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold flex-1 min-w-[112px] text-[#F1EDE2]"
+              >
+                Watch at Dawn
+              </button>
+              <button
+                type="button"
+                data-testid="offbeat-signal-shutter"
+                onClick={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  const res: unknown = resolveOffBeatSignalChoice(state, 'shutter_lantern');
+                  if (typeof res === 'string' && res.trim().length > 0) {
+                    showToast(res, true);
+                  }
+                  forceUiSync();
+                }}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+              >
+                Shutter Lantern
               </button>
             </div>
           </section>

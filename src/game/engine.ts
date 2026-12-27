@@ -63,10 +63,12 @@ import {
 } from './pathfinding';
 import { sound } from './sound';
 import { maybeRecordRiverMedicTreatmentMemory, stepFirstLight } from './story/firstLight';
+import { stepEarlyPrototypes } from './story/earlyPrototypes';
 import {
   ActiveTool,
   BiomeType,
   BodyPartSlot,
+  BodyPartState,
   EdictId,
   GameAlert,
   GameState,
@@ -74,6 +76,7 @@ import {
   PawnFaction,
   PawnJob,
   PostRaidProposal,
+  RelationEdge,
   ResourceType,
   RoleType,
   SchedulePreset,
@@ -3929,13 +3932,16 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       } else {
         isMasterwork = pawn.skills.construction >= 8 && Math.random() < 0.28;
         const finalHp = isMasterwork ? Math.round(def.maxHp * 1.35) : def.maxHp;
-        const matchedRecipOffer = state.reciprocityOffers?.find(
-          (o) =>
-            o.kind === 'build_bed' &&
-            o.status === 'accepted' &&
-            o.targetX === tx &&
-            o.targetY === ty
-        );
+        const matchedRecipOffer =
+          st === 'bed'
+            ? state.reciprocityOffers?.find(
+                (o) =>
+                  o.kind === 'build_bed' &&
+                  o.status === 'accepted' &&
+                  o.targetX === tx &&
+                  o.targetY === ty
+              )
+            : undefined;
         const structHistory: StructureHistory = {
           id: uid('hist'),
           builtById: pawn.id,
@@ -4233,15 +4239,25 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
     if (!target) pawn.draftAttackId = undefined;
   }
   if (!target) {
-    let bestDist = w.range;
+    let bestLosDist = Infinity;
+    let bestLosTarget: Pawn | undefined;
+    let bestBlockedDist = Infinity;
+    let bestBlockedTarget: Pawn | undefined;
     for (const h of state.pawns) {
       if ((h.faction !== 'raider' && h.faction !== 'animal') || h.dead || h.downed || isWithdrawingUnderTruce(h)) continue;
       const d = Math.hypot(h.x - pawn.x, h.y - pawn.y);
-      if (d <= bestDist) {
-        bestDist = d;
-        target = h;
+      if (d > w.range) continue;
+      if (hasLineOfSight(state, pawn.x, pawn.y, h.x, h.y)) {
+        if (d < bestLosDist) {
+          bestLosDist = d;
+          bestLosTarget = h;
+        }
+      } else if (d < bestBlockedDist) {
+        bestBlockedDist = d;
+        bestBlockedTarget = h;
       }
     }
+    target = bestLosTarget ?? bestBlockedTarget;
   }
 
   if (target) {
@@ -4853,6 +4869,9 @@ export function stepSimulation(state: GameState, rawDt: number) {
   } else {
     maybeTriggerClassicHumanMoment(state);
   }
+
+  // Advance opt-in Early-Game Story Prototypes (no-op when disabled/absent)
+  stepEarlyPrototypes(state, dt);
 
   // Real Battery Wh Charging & Discharging
   const idx = getColonyIndex(state);
@@ -5696,21 +5715,78 @@ export function startEchoWorldMigration(
   chosenPawnIds: string[],
   targetBiome?: BiomeType
 ): GameState {
+  const oldGameTime = state.gameTime ?? 0;
+  const resolvedNewName = newColonyName.trim() || `${state.colonyName} II`;
+
   const carriedCrew = state.pawns
     .filter((p) => chosenPawnIds.includes(p.id) && p.faction === 'colony' && !p.dead)
     .slice(0, 3)
-    .map((p) => ({
-      ...p,
-      downed: false,
-      bleeding: 0,
-      hp: p.maxHp,
-      food: 90,
-      rest: 90,
-      drafted: false,
-      awayOnExpeditionId: null,
-      path: [],
-      job: { type: 'idle' as const, label: 'Arrived via Echo Migration' },
-    }));
+    .map((p) => {
+      const healedBodyParts: Record<BodyPartSlot, BodyPartState> = p.bodyParts
+        ? (Object.fromEntries(
+            Object.entries(p.bodyParts).map(([slot, part]) => [
+              slot,
+              {
+                ...part,
+                hp: part.maxHp,
+                status: 'healthy' as const,
+                bleeding: 0,
+                infected: false,
+                treated: false,
+                injuryLabel: undefined,
+                treatedBy: undefined,
+              },
+            ])
+          ) as Record<BodyPartSlot, BodyPartState>)
+        : createHealthyBodyParts(p.maxHp);
+
+      const reanchoredThoughts = (p.thoughts ?? [])
+        .map((t) => {
+          if (typeof t.expiresAt !== 'number') return { ...t };
+          const remaining = Math.max(0, t.expiresAt - oldGameTime);
+          return remaining > 0 ? { ...t, expiresAt: remaining } : null;
+        })
+        .filter((t): t is NonNullable<typeof t> => t !== null);
+
+      const reanchoredMemories = p.memories
+        ? p.memories.map((m) => ({
+            ...m,
+            expiresAt:
+              typeof m.expiresAt === 'number' && Number.isFinite(m.expiresAt)
+                ? Math.max(0, m.expiresAt - oldGameTime)
+                : m.expiresAt,
+          }))
+        : undefined;
+
+      return {
+        ...p,
+        downed: false,
+        bleeding: 0,
+        hp: p.maxHp,
+        bodyParts: healedBodyParts,
+        food: 90,
+        rest: 90,
+        lastAiEval: 0,
+        idleWaitUntil: 0,
+        mentalBreakUntil: 0,
+        mentalBreakType: null,
+        medicalRecoveryUntil: 0,
+        repathCooldown: 0,
+        speechBubble: null,
+        stuckTimer: 0,
+        attackCooldown: 0,
+        drafted: false,
+        draftTargetX: undefined,
+        draftTargetY: undefined,
+        draftAttackId: undefined,
+        carrying: null,
+        awayOnExpeditionId: null,
+        thoughts: reanchoredThoughts,
+        memories: reanchoredMemories,
+        path: [],
+        job: { type: 'idle' as const, label: 'Arriving' },
+      };
+    });
 
   const wealth = getColonyWealth(state);
   const migratingPawnIds = carriedCrew.map((p) => p.id);
@@ -5719,19 +5795,49 @@ export function startEchoWorldMigration(
   const biome = targetBiome ?? getNextBiome(state.biome);
 
   const nextState = createInitialGameState(
-    newColonyName.trim() || `${state.colonyName} II`,
+    resolvedNewName,
     biome,
     state.difficulty,
     'crashlanded',
     carriedCrew.length > 0 ? carriedCrew : undefined,
-    nextEchos
+    nextEchos,
+    false,
+    Boolean(state.storyPrototypes?.enabled)
   );
-  addAlert(
-    nextState,
-    `Echo World Migration Complete!`,
-    `${state.colonyName} now thrives on the World Map as an autonomous Echo Ally!`,
-    'good'
-  );
+
+  // Preserve mutual relationships between carried crew members
+  const carriedIdSet = new Set(migratingPawnIds);
+  const preservedRelationships: Record<string, Record<string, RelationEdge>> = {};
+  if (state.relationships) {
+    for (const [srcId, targets] of Object.entries(state.relationships)) {
+      if (!carriedIdSet.has(srcId)) continue;
+      for (const [dstId, edge] of Object.entries(targets)) {
+        if (!carriedIdSet.has(dstId) || srcId === dstId) continue;
+        if (!preservedRelationships[srcId]) preservedRelationships[srcId] = {};
+        preservedRelationships[srcId][dstId] = {
+          ...edge,
+          lastInteractAt: 0,
+        };
+      }
+    }
+  }
+  nextState.relationships = preservedRelationships;
+
+  if (echoRec.status === 'abandoned') {
+    addAlert(
+      nextState,
+      `Echo World Migration Complete`,
+      `${state.colonyName} was left unmanned (Abandoned) as you migrated to ${resolvedNewName}.`,
+      'info'
+    );
+  } else {
+    addAlert(
+      nextState,
+      `Echo World Migration Complete!`,
+      `${state.colonyName} now thrives on the World Map as an autonomous Echo Ally!`,
+      'good'
+    );
+  }
   return nextState;
 }
 
