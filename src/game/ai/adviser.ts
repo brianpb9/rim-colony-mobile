@@ -48,12 +48,19 @@ const bounded=(v:number)=>Number.isFinite(v)?Math.max(0,Math.min(9999,Math.floor
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
 const routine=(type:string):type is Job=>Object.hasOwn(jobs,type);
 
-function calm(s:GameState) {
-  return handsFreeActive(s) && !s.pendingEvent && !s.pendingRaidNegotiation && !s.defense &&
-    !getColonyIndex(s).fireTiles.length && !s.pawns.some(p=>
-      local(p) ? p.downed || p.bleeding>0 || p.food<15 || p.mentalBreakUntil>s.gameTime :
-      (p.faction==='raider'||p.faction==='animal')&&!p.dead&&!p.downed&&!p.fleeing);
+/** Explain the same safety gate used to generate and accept a shift. */
+export function adviceHold(s:GameState) {
+  if(!handsFreeActive(s))return 'Turn on Autopilot to use automatic advice.';
+  if(s.defense || s.pendingRaidNegotiation || s.pawns.some(p=>
+      (p.faction==='raider'||p.faction==='animal')&&!p.dead&&!p.downed&&!p.fleeing))
+    return 'Threat nearby. Local AI handles combat and rescue first.';
+  if(getColonyIndex(s).fireTiles.length)return 'Fire in camp. Local AI handles the emergency first.';
+  if(s.pawns.some(p=>local(p)&&(p.downed || p.bleeding>0)))return 'A resident needs medical attention. Local AI handles care first.';
+  if(s.pawns.some(p=>local(p)&&(p.food<15 || p.mentalBreakUntil>s.gameTime)))return 'Local AI is handling urgent needs.';
+  if(s.pendingEvent)return 'Waiting for the current event to finish.';
+  return '';
 }
+function calm(s:GameState) { return !adviceHold(s); }
 
 function available(s:GameState,p:Pawn) {
   return availableForAssignment(s,p)&&!p.drafted&&!p.carrying&&p.food>=35&&p.rest>=35&&

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdvice,briefFor,crewFor,clearAdvice } from '../game/ai/adviser';
+import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
-type Link={kind:Kind;key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+type Link={kind:Kind;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
 const links=new WeakMap<GameState,Link>();
 const device=()=>location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const limit=6;
@@ -39,6 +39,8 @@ export function tickPhone(s:GameState){
   }
   if(x.pending||x.used>=limit||performance.now()<x.next||document.hidden)return true;
   x.next=performance.now()+2400;
+  const wait=adviceHold(s);
+  if(wait){x.message=wait;return true}
   const brief=briefFor(s);
   if(brief.meals<brief.crew*2||brief.wood<(s.autonomy?.policy.reserve??0)){
     x.message='Local AI is protecting food and wood reserves.';return true;
@@ -74,6 +76,25 @@ const box='rounded-xl bg-[#17272d] border border-[#42555c] p-3 space-y-2 min-w-0
 const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 ';
 const field='block w-full min-w-0 max-w-full rounded-lg bg-[#24383f] p-2 min-h-11 border border-white/20 text-base';
 type Model={slug:string;display_name:string};
+function ModelControls({kind,models,leader,crew,chooseLeader,chooseCrew}:{
+  kind:Kind;models:Model[];leader:string;crew:string;
+  chooseLeader:(id:string)=>void;chooseCrew:(id:string)=>void;
+}){
+  const names=models.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
+  return <>
+    <label className="block">Leader · selects a job
+      <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>chooseLeader(e.target.value)}>
+        {names}
+      </select>
+    </label>
+    <label className="block">Crew · selects a worker
+      <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>chooseCrew(e.target.value)}>
+        <option value="local">Local AI</option>{names}
+      </select>
+    </label>
+    {models.length===1&&<p className="text-xs text-[#f4cd9a]">This account listed one compatible model.</p>}
+  </>;
+}
 export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
   const [accounts,setAccounts]=useState<string[]>([]),[selected,choose]=useState('');
   const [show,setShow]=useState(false),[plan,setPlan]=useState(false);
@@ -181,8 +202,15 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
     if(kind==='ChatGPT'&&(!account||account.owner!==tab||account.used>=limit))return;
     reset();
-    links.set(s,{kind,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
+    links.set(s,{kind,models:list,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
     cancel();tickPhone(s);update();
+  }
+  function changeModel(role:'leader'|'crew',slug:string){
+    if(!link||links.get(s)!==link||!Number.isFinite(link.next)||link.used>=limit)return;
+    if(!(role==='crew'&&slug==='local')&&!link.models.some(m=>m.slug===slug))return;
+    // The request in flight already has a snapshot. Retain budget, grant and cooldown.
+    link[role]=slug;
+    update();
   }
   const status=link?link.used+' / '+limit+' requests · '+link.message+(!link.pending&&link.used>=limit?' Limit reached. Local AI continues.':''):msg;
   return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0">
@@ -193,23 +221,15 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     </div>}
     {warning&&<p role="alert" className="text-amber-200">{warning}</p>}
     {closing?<p role="status">Signing out of ChatGPT…</p>:link?<div className={box}>
-      <b className="break-all text-[#f6c987]">{link.kind} · {link.leader}</b>
-      {link.label&&<p>ChatGPT · {link.label}</p>}
-      <p className="break-all">Crew · {link.crew==='local'?'Local AI':link.crew}</p>
+      <b className="text-[#f6c987]">{link.label?'ChatGPT · '+link.label:'OpenAI API'} · Models</b>
+      {Number.isFinite(link.next)&&link.used<limit?<><ModelControls kind={link.kind} models={link.models}
+          leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
+        <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. A crew model can use one extra request.</p>
+      </>:<p>Disconnect to set up a new session.</p>}
       <button className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
     </div>:list.length?<div className={box}>
       {account&&<p>ChatGPT · {account.label} · {limit-account.used} requests left</p>}
-      <label className="block">Leader · selects a job
-        <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>pick(e.target.value)}>
-          {list.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>)}
-        </select>
-      </label>
-      <label className="block">Crew · selects a worker
-        <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>pickCrew(e.target.value)}>
-          <option value="local">Local AI</option>
-          {list.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>)}
-        </select>
-      </label>
+      <ModelControls kind={kind} models={list} leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
       <p className="text-[#bfcdcd]">Shares stock totals, job options and anonymous worker scores. One decision every 5 minutes at most, up to 6 model requests this session. Emergencies stay local.</p>
       <p>{kind==='API'?'Uses your paid OpenAI API balance.':'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}

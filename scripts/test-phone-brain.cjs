@@ -277,6 +277,10 @@ async function run(browser, width, mode) {
       await tap('Enable ChatGPT adviser');
       await p.getByText(fakeReason,{exact:false}).first().waitFor();
       assert.deepEqual(calls,['login','popup','subscription']);
+      await field('ChatGPT crew model').selectOption(models[1]);
+      assert.equal(await field('ChatGPT crew model').inputValue(),models[1]);
+      await field('ChatGPT crew model').selectOption('local');
+      assert.deepEqual(calls,['login','popup','subscription']);
       assert((await brain.innerText()).includes('ChatGPT · Account 2'));
       await shot('accepted');
     }
@@ -320,6 +324,16 @@ async function run(browser, width, mode) {
         await p.getByText(fakeReason,{exact:false}).first().waitFor();
       }
       assert.deepEqual(calls,team?['models','api','crew']:['models','api']);
+      if(mode==='api'){
+        const before=await status.innerText();
+        await leader.selectOption(models[1]);
+        await worker.selectOption(models[0]);
+        assert.equal(await leader.inputValue(),models[1]);
+        assert.equal(await worker.inputValue(),models[0]);
+        assert.equal(await status.innerText(),before);
+        assert.equal(await field('OpenAI API key').count(),0);
+        assert.deepEqual(calls,team?['models','api','crew']:['models','api']);
+      }
       await shot('result');
       await checkStorage();
     }
@@ -365,6 +379,9 @@ async function run(browser, width, mode) {
       assert.deepEqual(calls,['login','popup','subscription','logout']);
     }
     if (mode==='api') {
+      await settings();
+      assert.equal(await field('API leader model').inputValue(),models[1]);
+      assert.equal(await field('API crew model').inputValue(),models[0]);
       await checkStorage();
       await p.reload();
       await tap('Continue');
