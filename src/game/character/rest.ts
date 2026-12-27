@@ -3,12 +3,31 @@ import { findPath, isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn, Tile } from '../types';
 import { isAtCamp } from './journey';
 
-// Both pawns share one path during an evacuation. Offset only the drawing
-// and tap target, leaving collision, cover and the moment of arrival alone.
+function sharesStandingSpace(p:Pawn) {
+  return p.faction==='colony' && !p.dead && !p.downed && !p.drafted &&
+    !p.job.rescuePhase && p.job.type!=='sleep' && isAtCamp(p);
+}
+// Offsets apply only to the drawing and tap target. Evacuees still share
+// a path, with collision, cover and arrival handled by the simulation.
 export function pawnAnchor(s:GameState,p:Pawn) {
   if (p.job.rescuePhase==='evacuating') return {x:p.x-.23,y:p.y+.06};
   if (p.job.type==='sleep' && s.pawns.some(c=>!c.dead && !c.downed &&
     c.job.rescuePhase==='evacuating' && c.job.targetId===p.id)) return {x:p.x+.28,y:p.y-.23};
+  // Partners can stand together for a lesson and then share the same path to dinner. Use
+  // persistent IDs for stable sides and the same offset for taps and labels.
+  if (sharesStandingSpace(p)) {
+    let index=0,count=1;
+    for (const peer of s.pawns) {
+      if (p===peer || peer.x!==p.x || peer.y!==p.y || !sharesStandingSpace(peer))continue;
+      if (peer.id<p.id) index++;
+      count++;
+    }
+    if (count===2) return {x:p.x+(index===0?-.29:.29),y:p.y};
+    if (count>2) {
+      const angle=2*Math.PI*index/count-Math.PI/2;
+      return {x:p.x+.36*Math.cos(angle),y:p.y+.32*Math.sin(angle)};
+    }
+  }
   return p;
 }
 function atCenter(p: Pawn, x: number, y: number): boolean {

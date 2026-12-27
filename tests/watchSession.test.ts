@@ -112,6 +112,18 @@ export function runWatchSessionTests() {
   medic.job={type:'rescue',targetId:patient.id,rescuePhase:'evacuating',label:'Carrying'};
   patient.x=medic.x;patient.y=medic.y;
   check(pawnAnchor(core,patient).x>pawnAnchor(core,medic).x && patient.x===medic.x,'Carried patient hidden');
+  for(const p of [patient,medic]) {
+    p.job={type:'socialize',label:'Practice',lesson:'pair'};
+    p.path=[];
+  }
+  const grouped=JSON.stringify(core.pawns);
+  const lhs=pawnAnchor(core,patient),rhs=pawnAnchor(core,medic);
+  check(Math.abs(lhs.x-rhs.x)>.55 && grouped===JSON.stringify(core.pawns),'Lesson partners overlap or moved in the world');
+  core.pawns.reverse();
+  check(pawnAnchor(core,patient).x===lhs.x && pawnAnchor(core,medic).x===rhs.x,'Churned presentation after roster change');
+  patient.path=[{x:patient.x,y:patient.y+1}];
+  medic.path=[...patient.path];
+  check(pawnAnchor(core,patient).x===lhs.x && pawnAnchor(core,medic).x===rhs.x,'Partners collapsed into one figure walking together');
   const fixed=fresh();
   const bare=structuredClone(fixed);
   startHandsFree(fixed);startHandsFree(bare);
