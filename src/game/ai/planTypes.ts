@@ -1,0 +1,98 @@
+export type Goal = 'dorm' | 'desk' | 'wood';
+export type Mode = 'manual' | 'ask' | 'delegate';
+export type Point = { x: number; y: number };
+export type Policy = {
+  mode: Mode;
+  overrides: Partial<Record<Goal, Mode>>;
+  reserve: number;
+  radius: number;
+  woodTarget: number;
+};
+export type Project = {
+  id: string;
+  version: number;
+  goal: Goal;
+  proposerId: string;
+  ownerId: string;
+  beneficiaryIds: string[];
+  reason: string;
+  status: 'proposed' | 'gathering' | 'building' | 'operational' | 'used' | 'paused' | 'blocked' | 'cancelled';
+  blocked?: string;
+  sites: Point[];
+  site?: Point;
+  trees: Point[];
+  marked: Point[];
+  cost: { wood: number; steel: number };
+  woodLeft: number;
+  target: number;
+  paid: boolean;
+  approvedAt?: number;
+  deferred?: boolean;
+  announced?: boolean;
+  permissionId?: string;
+  treeLimit?: number;
+  crew?: string[];
+  trust?: number;
+  suspended?: Point[];
+  decision?: 'player' | 'delegate';
+  usedBy: string[];
+  completed: number;
+  total: number;
+  retryAt: number;
+};
+export type Autonomy = {
+  schema: 1;
+  policy: Policy;
+  projects: Project[];
+  serial: number;
+  nextCheck: number;
+  log: string[];
+};
+
+export function newAutonomy(mode: Mode): Autonomy {
+  return {
+    schema: 1,
+    policy: { mode, overrides: {}, reserve: 10, radius: 16, woodTarget: 80 },
+    projects: [],
+    serial: 0,
+    nextCheck: 1.5,
+    log: [],
+  };
+}
+
+// Missing or future schemas leave the existing manual game intact. Compact
+// saves keep the paid blueprint tags and tile designations, never transient paths.
+export function restoreAutonomy(value: Autonomy | undefined): Autonomy | undefined {
+  if (
+    !value ||
+    value.schema !== 1 ||
+    !Array.isArray(value.projects) ||
+    !Array.isArray(value.log) ||
+    !Number.isSafeInteger(value.serial) ||
+    !value.policy?.overrides
+  )
+    return undefined;
+  const { radius, reserve, woodTarget } = value.policy;
+  if (!(radius >= 6 && radius <= 24 && reserve >= 0 && reserve <= 100 && woodTarget >= 0 && woodTarget <= 200))
+    return undefined;
+  const goals = new Set<Goal>();
+  for (const p of value.projects) {
+    if (
+      !p ||
+      !['dorm', 'desk', 'wood'].includes(p.goal) ||
+      goals.has(p.goal) ||
+      !p.cost ||
+      !Array.isArray(p.beneficiaryIds) ||
+      !Array.isArray(p.usedBy) ||
+      ![p.trees, p.marked, p.sites, p.suspended ?? [], p.site ? [p.site] : []].every(
+        (list) => Array.isArray(list) && list.every((pt) => pt && Number.isInteger(pt.x) && Number.isInteger(pt.y))
+      )
+    )
+      return undefined;
+    goals.add(p.goal);
+    // An unsigned or inconsistent future order must never authorize spending.
+    if (p.status === 'gathering' && (!p.decision || !p.permissionId || p.paid)) p.status = 'paused';
+  }
+  value.nextCheck = 0;
+  return value;
+}

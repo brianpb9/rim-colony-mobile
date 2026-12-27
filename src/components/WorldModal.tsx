@@ -1,3 +1,4 @@
+import { availableForAssignment } from '../game/character/journey';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -31,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import { COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
+import { focusProject, requestPlan } from '../game/ai/projects';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
@@ -61,6 +63,7 @@ import {
   isRangedWeapon,
 } from '../game/world/livingWorld';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import { projectLine } from './ColonyPlans';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
 export interface WorldModalProps {
@@ -68,6 +71,7 @@ export interface WorldModalProps {
   initialTab?: 'map' | 'factions' | 'politics' | 'legacy';
   onClose: () => void;
   onMutate: () => void;
+  onPlans: () => void;
   onMigrateEcho: (newState: GameState) => void;
 }
 
@@ -281,6 +285,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   initialTab = 'map',
   onClose,
   onMutate,
+  onPlans,
   onMigrateEcho,
 }) => {
   const [tab, setTab] = useState<WorldTab>(initialTab);
@@ -293,6 +298,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const [selectedSquadIds, setSelectedSquadIds] = useState<string[]>([]);
   const [dilemmaFeedback, setDilemmaFeedback] = useState<string | null>(null);
   const [owedFeedback, setOwedFeedback] = useState<string | null>(null);
+  const [proposalFeedback, setProposalFeedback] = useState('');
 
   // Time-lapse player state
   const [frameIdx, setFrameIdx] = useState(0);
@@ -330,7 +336,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const availableColonists = useMemo(
     () =>
       state.pawns.filter(
-        (p) => p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+        (p) => availableForAssignment(state,p)
       ),
     [state.pawns]
   );
@@ -560,8 +566,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     onMigrateEcho(nextState);
   };
 
+  const project = focusProject(state);
   const hasPoliticsAlert =
-    state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion);
+    state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
+    project?.status === 'proposed';
 
   const tabItems: Array<{ id: WorldTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number | boolean }> = [
     { id: 'map', label: 'Sector Map', icon: Compass, badge: dilemmaExpeditions.length > 0 ? dilemmaExpeditions.length : undefined },
@@ -1806,12 +1814,21 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            if (state.pendingSuggestion?.actionKind === 'build_desk') {
+                              const result = requestPlan(state, 'desk');
+                              onMutate();
+                              if (focusProject(state)?.goal === 'desk') onPlans();
+                              else setProposalFeedback(result);
+                              return;
+                            }
                             resolveColonistSuggestion(state, true);
                             onMutate();
                           }}
                           className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold"
                         >
-                          Approve Proposal (+6 Mood)
+                          {state.pendingSuggestion.actionKind === 'build_desk'
+                            ? 'Review Desk Plan'
+                            : 'Approve Proposal (+6 Mood)'}
                         </button>
                         <button
                           type="button"
@@ -1827,9 +1844,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     </div>
                   ) : (
                     <div className="rounded-xl bg-[#26363B] border border-[#AEC0C1]/20 p-3 text-xs text-[#AEC0C1]">
-                      No pending citizen proposals. Colonists periodically suggest key upgrades,
-                      heaters, coolers, or colony feasts as needs evolve.
+                      {project ? projectLine(project) :
+                        'No proposals right now. Check colony plans to request a project or change who makes decisions.'}
                     </div>
+                  )}
+                  {proposalFeedback && <p role="status" className="text-xs text-[#E8AD55]">{proposalFeedback}</p>}
+                  {state.pendingSuggestion?.actionKind !== 'build_desk' && (
+                    <button type="button" onClick={onPlans}
+                      className="min-h-[44px] w-full px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold">
+                      View Colony Plans
+                    </button>
                   )}
                 </div>
               </div>

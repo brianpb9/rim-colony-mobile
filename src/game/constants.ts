@@ -14,6 +14,7 @@ export const MAP_HEIGHT = 36;
 export const TILE_SIZE = 40;
 
 // 1 game day = 120 real seconds at 1x speed (38s at 3x)
+export const TREE_WOOD = 22;
 export const SECONDS_PER_DAY = 120;
 export const DAYS_PER_SEASON = 3; // 4 seasons * 3 days = 12-day Frontier Year!
 

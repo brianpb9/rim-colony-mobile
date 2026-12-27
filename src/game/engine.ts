@@ -1,3 +1,5 @@
+import { stepProjects, approveDeskSuggestion, recordDeskUse } from './ai/projects';
+import { projectOnHold } from './ai/projectWork';
 import { readyToHarvest } from './harvest';
 import { stepDeerShelter } from './story/deerShelter';
 import { isResting, planRest, prepareRestRoute, restJobLabel } from './character/rest';
@@ -9,6 +11,7 @@ import {
   RAIDER_NAMES,
   ROOM_PREFABS,
   SCENARIOS,
+  TREE_WOOD,
   SECONDS_PER_DAY,
   STRUCTURES,
   TECH_TREE,
@@ -53,6 +56,7 @@ import {
 } from './mapGen';
 import {
   CardinalEdge,
+  canColonyReach,
   computeReachableTiles,
   findNearestBlockingTile,
   findNearestWalkable,
@@ -1210,6 +1214,20 @@ export function getCurrentMilestone(state: GameState): {
   }
 
   // Enclosed shelter validation: requires BOTH beds AND walls/door enclosing them!
+  const shortBeds = shelter.neededBeds - shelter.shelteredBeds;
+  const hasRoof = state.autonomy?.projects.some(p => p.goal === 'dorm' &&
+    (p.status === 'operational' || p.status === 'used'));
+  const research = state.research.activeTech;
+  if (shortBeds > 0 && hasRoof && research && state.research.progress[research] > 0) {
+    const tech = TECH_TREE.find(t => t.id === research)!;
+    const done = Math.floor(state.research.progress[research]);
+    const team = state.autonomy?.projects.find(p => p.goal === 'dorm')?.beneficiaryIds;
+    const newcomers = state.pawns.filter(c => c.faction === 'colony' && !c.dead && !team?.includes(c.id));
+    const need = shortBeds === 1 && newcomers.length === 1
+      ? newcomers[0].name + ' needs a bed' : `${shortBeds} more sheltered beds needed`;
+    return {step:4, label:`Research ${tech.name}`, done, total:tech.cost, subStatus:need,
+      tip:`${need}. Research continues at ${done}/${tech.cost}.`};
+  }
   if (shelter.shelteredBeds < shelter.neededBeds) {
     const need = shelter.neededBeds;
     const tip =
@@ -3923,6 +3941,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     const gained = dt * rate;
     state.research.progress[techId] = Math.min(def.cost, state.research.progress[techId] + gained);
     if (pawn.lifeStats) pawn.lifeStats.researchPoints += gained;
+    recordDeskUse(state, pawn, tx, ty);
     job.progress = state.research.progress[techId];
     job.progressMax = def.cost;
     if (Math.random() < dt * 0.05) maybeLevelSkill(state, pawn, 'intellectual', 0.35);
@@ -3951,16 +3970,28 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'build') {
-    if (!tile.blueprint) {
+    if (!tile.blueprint || projectOnHold(state, tile)) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
     const bpDef = STRUCTURES[tile.blueprint.structure];
     if (!bpDef.walkable && Math.floor(pawn.x) === tx && Math.floor(pawn.y) === ty) {
       const exit = findBestExitTile(state, tx, ty, 'colony');
+      if (tile.blueprint.projectId) {
+        pawn.path = [exit];
+        movePawnAlongPath(state,pawn,dt);
+        return;
+      }
       pawn.x = exit.x;
       pawn.y = exit.y;
       pawn.path = [];
+    }
+    if (tile.blueprint.projectId && !bpDef.walkable && state.pawns.some(other =>
+        !other.dead && isAtCamp(other) && Math.floor(other.x) === tx && Math.floor(other.y) === ty)) {
+      // Give passers-by room to walk clear. Never build over a sleeping or downed resident.
+      pawn.job = { type:'idle', label:'Waiting for a clear site' };
+      pawn.path = [];
+      return;
     }
     const rate = (1 + pawn.skills.construction * 0.09) * workMult;
     tile.blueprint.progress += dt * rate;
@@ -4046,12 +4077,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
               if (!isCampColonist(col) || col.downed) continue;
               if (Math.hypot(col.x - (tx + 0.5), col.y - (ty + 0.5)) > 6) continue;
               if (Math.hypot(col.x - anchorWalk.x, col.y - anchorWalk.y) <= 1.8) continue;
-              const canReachCenter = findPath(state, col.x, col.y, anchorWalk.x, anchorWalk.y, {
-                adjacentOk: true,
-                faction: 'colony',
-                maxIterations: 450,
-              });
-              if (canReachCenter.length === 0) {
+              // A* also returns [] for arrival. Compare actual connected regions
+              // before replacing a paid wall with an emergency door.
+              if (!canColonyReach(state, col.x, col.y, anchorWalk.x, anchorWalk.y)) {
                 tile.structure = {
                   type: 'door',
                   hp: STRUCTURES.door.maxHp,
@@ -4160,9 +4188,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       tile.natural = 'none';
       tile.designation = 'none';
       markGridDirty(state);
-      state.resources.wood += 22;
+      state.resources.wood += TREE_WOOD;
       maybeLevelSkill(state, pawn, 'growing', 0.14);
-      addFloatingText(state, tx + 0.5, ty + 0.4, '+22 Wood', '#d97706');
+      addFloatingText(state, tx + 0.5, ty + 0.4, `+${TREE_WOOD} Wood`, '#d97706');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -4824,6 +4852,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
   const dt = Math.min(0.1, rawDt) * (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1.0);
 
   state.gameTime += dt;
+  stepProjects(state);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
   if (state.pendingSuggestion) {
@@ -5222,7 +5251,13 @@ export function stepSimulation(state: GameState, rawDt: number) {
     const ptx = Math.max(0, Math.min(state.width - 1, Math.floor(pawn.x)));
     const pty = Math.max(0, Math.min(state.height - 1, Math.floor(pawn.y)));
     const standingTile = state.tiles[pty]?.[ptx];
-    if (standingTile && !isTileWalkable(standingTile, pawn.faction)) {
+    // A personal invitation lets this visitor use the dorm door, including
+    // on the way out. Everyone else keeps the normal faction access rules.
+    const jacket = state.storyPrototypes?.enabled && state.storyPrototypes.bedJacket;
+    const invited = pawn.faction === 'visitor' && jacket && jacket.decision === 'yield_to_victim' &&
+      jacket.occupantId === pawn.id;
+    const access = invited ? 'colony' : pawn.faction;
+    if (standingTile && !isTileWalkable(standingTile, access)) {
       const exit = findBestExitTile(state, ptx, pty, pawn.faction);
       pawn.x = exit.x;
       pawn.y = exit.y;
@@ -5367,20 +5402,34 @@ export function stepSimulation(state: GameState, rawDt: number) {
           Math.hypot(h.x - pawn.x, h.y - pawn.y) <= Math.min(7.5, WEAPONS[pawn.weapon].range)
       );
       if (nearbyHostile) {
+        if (pawn.job.type === 'sleep') pawn.path = [];
         if (pawn.attackCooldown <= 0) fireWeapon(state, pawn, nearbyHostile);
         pawn.job = { type: 'attack', label: 'Defending caravan!' };
       } else {
         const leaving = pawn.leavesAt !== undefined && state.gameTime >= pawn.leavesAt;
         if (leaving) {
+          if (pawn.job.type === 'sleep') pawn.path = [];
           pawn.job = { type: 'move', label: 'Leaving map' };
           if (pawn.x <= 2.5 || pawn.x >= state.width - 2.5 || pawn.y <= 2.5 || pawn.y >= state.height - 2.5) {
             pawn.dead = true;
           } else if (pawn.path.length === 0) {
             const exitX = pawn.x < state.width / 2 ? 1 : state.width - 2;
             const exitY = Math.max(2, Math.min(state.height - 3, Math.floor(pawn.y)));
-            pawn.path = findPath(state, pawn.x, pawn.y, exitX, exitY, { faction: pawn.faction });
+            pawn.path = findPath(state, pawn.x, pawn.y, exitX, exitY, { faction: access });
           }
           movePawnAlongPath(state, pawn, dt * 0.85);
+        } else if (invited && pawn.job.type === 'sleep') {
+          if (pawn.downed || !prepareRestRoute(state, pawn)) {
+            pawn.path = [];
+            pawn.job = { type: 'idle', label: 'Visiting' };
+          } else if (!isResting(pawn)) {
+            movePawnAlongPath(state, pawn, dt);
+          } else {
+            pawn.job.label = 'Recovering in bed';
+            pawn.rest = Math.min(100, pawn.rest + dt * 12.5);
+            pawn.hp = Math.min(pawn.maxHp, pawn.hp + dt * 1.5);
+            if (pawn.rest >= 96) pawn.job = { type: 'idle', label: 'Visiting' };
+          }
         } else {
           const arrived = movePawnAlongPath(state, pawn, dt * 0.72);
           if (arrived && (!pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil)) {
@@ -5391,7 +5440,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
               center.y + (Math.random() - 0.5) * 7,
               pawn.faction
             );
-            pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: pawn.faction });
+            pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: access });
             pawn.idleWaitUntil = state.gameTime + 3 + Math.random() * 3;
           }
         }
@@ -5701,6 +5750,7 @@ export function resolveColonistSuggestion(state: GameState, accept: boolean): bo
     return true;
   }
   const pawn = state.pawns.find((p) => p.id === sug.pawnId && !p.dead);
+  if (accept && pawn && sug.actionKind === 'build_desk') return approveDeskSuggestion(state);
   if (accept && pawn) {
     addThought(pawn, 'listened_to', 'Leadership listened to me', 6, 180, state.gameTime);
     if (sug.actionKind === 'hold_feast' && state.resources.meal >= 3) {

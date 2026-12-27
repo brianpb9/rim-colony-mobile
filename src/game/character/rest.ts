@@ -34,7 +34,7 @@ function available(state: GameState, p: Pawn, t?: Tile): t is Tile {
   if (!t || (t.structure?.type !== 'bed' && t.structure?.type !== 'med_bed') ||
       t.structure.hp <= 0 || (t.fire ?? 0) > 0 || !isTileWalkable(t)) return false;
   return !state.pawns.some(other =>
-    other.id !== p.id && other.faction === 'colony' && isAtCamp(other) &&
+    other.id !== p.id && (other.faction === 'colony' || other.faction === 'visitor') && isAtCamp(other) &&
     !other.dead && !other.downed && !other.drafted && other.job.type === 'sleep' &&
     other.job.targetX === t.x && other.job.targetY === t.y);
 }
@@ -49,24 +49,37 @@ function pathToBed(state: GameState, p: Pawn, bed: Tile): Pawn['path'] | null {
   return path.length ? path : null;
 }
 
+// An invitation targets one specific bunk. A failed route must leave the
+// current job intact, never silently pick a different bed or the ground.
+export function tryRestAt(state: GameState, p: Pawn, bed: Tile): boolean {
+  if (!available(state, p, bed)) return false;
+  const path = pathToBed(state, p, bed);
+  if (path === null) return false;
+  p.path = path;
+  const label = path.length ? 'Walking to bed'
+    : bed.structure?.type === 'med_bed' ? 'Resting in Med Bed' : 'Sleeping in Bed';
+  p.job = { type: 'sleep', targetX: bed.x, targetY: bed.y, label };
+  return true;
+}
+
 export function planRest(state: GameState, p: Pawn, medical: boolean): Tile | null {
   const tiles = getColonyIndex(state).structureTiles;
   const preferred = medical ? tiles.med_bed : tiles.bed;
   const fallback = medical ? tiles.bed : tiles.med_bed;
   const distance = (t: Tile) => Math.hypot(t.x + 0.5 - p.x, t.y + 0.5 - p.y);
+  const jacket = state.storyPrototypes?.enabled && state.storyPrototypes.bedJacket;
+  let lastResort: Tile | undefined;
   for (const group of [preferred, fallback]) {
     if (!group) continue;
     for (const bed of [...group].sort((a, b) => distance(a) - distance(b))) {
-      if (!available(state, p, bed)) continue;
-      const path = pathToBed(state, p, bed);
-      if (path === null) continue;
-      p.path = path;
-      const label = path.length ? 'Walking to bed'
-        : bed.structure?.type === 'med_bed' ? 'Resting in Med Bed' : 'Sleeping in Bed';
-      p.job = { type: 'sleep', targetX: bed.x, targetY: bed.y, label };
-      return bed;
+      // Respect the marker when possible. It never locks the last bed.
+      if (jacket && (jacket.stage === 'on_bed' || jacket.stage === 'victim_waiting') &&
+          bed.x === jacket.bedX && bed.y === jacket.bedY) {
+        lastResort = bed;
+      } else if (tryRestAt(state, p, bed)) return bed;
     }
   }
+  if (lastResort && tryRestAt(state, p, lastResort)) return lastResort;
   p.path = [];
   p.job = { type: 'sleep', label: 'Sleeping on ground' };
   return null;

@@ -57,6 +57,7 @@ export interface TitleDashboardProps {
     difficulty: DifficultyType;
     scenario: ScenarioType;
     crew: Pawn[];
+    firstRoof?: boolean;
     firstLightPrototype?: boolean;
     earlyStoryPrototypes?: boolean;
   }) => void;
@@ -1185,6 +1186,20 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         {/* ================================================================ */}
         {view === 'new' && (
           <main className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4 flex-1 items-start">
+            {!slotsFull && (
+              <section className="lg:col-span-2 rim-panel-warm rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3">
+                <div className="flex-1 min-w-[155px]">
+                  <h2 className="rim-display text-lg font-bold text-[#E8AD55]">The First Roof</h2>
+                  <p className="text-xs text-[#D2DFDC]">Lina, Bram &amp; Dax · 130 wood · Ask Me</p>
+                  <p className="text-xs text-[#AEC0C1]">Approve a dorm and watch the crew build it.</p>
+                </div>
+                <button type="button" className="rim-btn-brass min-h-[46px] px-4 rounded-xl font-bold text-sm grow sm:grow-0"
+                  onClick={() => onStartNewColony({colonyName:'First Roof', biome:'temperate',
+                    difficulty:'chill', scenario:'crashlanded', crew:generateStartingCrew(), firstRoof:true})}>
+                  Play The First Roof
+                </button>
+              </section>
+            )}
             {slotsFull && (
               <div
                 role="alert"

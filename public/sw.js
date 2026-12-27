@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rimfront-cache-v3';
+const CACHE_NAME = 'rimfront-cache-v4';
 const PRECACHE_URLS = ['/', '/index.html', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
@@ -26,6 +26,34 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Cache Storage can return a complete 200 for a Range request and rejects
+// putting a partial 206. Serve byte ranges from the full cached clip offline.
+async function audioRange(request) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') || '');
+  if (!match || (!match[1] && !match[2])) return fetch(request);
+  try {
+    const cached = await caches.match(request.url);
+    if (cached?.status === 200 && cached.headers.get('content-type')?.startsWith('audio/')) {
+      const blob = await cached.blob();
+      const start = match[1] ? Number(match[1]) : Math.max(0, blob.size - Number(match[2]));
+      const end = match[1] && match[2] ? Math.min(blob.size - 1, Number(match[2])) : blob.size - 1;
+      if (start > end) return new Response(null, {
+        status: 416, headers: { 'Content-Range': `bytes */${blob.size}` },
+      });
+      return new Response(blob.slice(start, end + 1), {
+        status: 206,
+        headers: {
+          'Accept-Ranges': 'bytes',
+          'Content-Type': blob.type,
+          'Content-Length': String(end - start + 1),
+          'Content-Range': `bytes ${start}-${end}/${blob.size}`,
+        },
+      });
+    }
+  } catch { /* Storage may be unavailable. Keep network playback working. */ }
+  return fetch(request);
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
 
@@ -39,6 +67,11 @@ self.addEventListener('fetch', (event) => {
 
   // Always let the browser check for service worker updates directly
   if (url.pathname === '/sw.js') return;
+
+  if (url.pathname.startsWith('/audio/') && request.headers.has('range')) {
+    event.respondWith(audioRange(request));
+    return;
+  }
 
   const acceptHeader = request.headers.get('accept') || '';
   const isNavigation =
@@ -81,7 +114,7 @@ self.addEventListener('fetch', (event) => {
           const ct = (response.headers.get('content-type') || '').toLowerCase();
           // Guard against SPA HTML fallback poisoning cached JS/CSS/audio entries!
           if (response && response.ok && response.type === 'basic' && !ct.includes('text/html')) {
-            cache.put(request, response.clone());
+            cache.put(request, response.clone()).catch(() => undefined);
           }
           return response;
         })
@@ -92,6 +125,6 @@ self.addEventListener('fetch', (event) => {
         return cached;
       }
       return networkPromise;
-    }),
+    }).catch(() => fetch(request)),
   );
 });

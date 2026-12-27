@@ -32,3 +32,11 @@ export function getPawnJourney(state: GameState, pawn: Pawn) {
   }
   return { isScout, label, summary: `${destination} · ${label}` };
 }
+
+// A river lookout stays on the map but cannot also leave with an expedition.
+export function availableForAssignment(state: GameState, pawn: Pawn) {
+  const river = state.storyPrototypes?.offBeatSignal;
+  return pawn.faction === 'colony' && !pawn.dead && !pawn.downed && isAtCamp(pawn) &&
+    !(river?.stage === 'scouting' && river.scoutId === pawn.id) &&
+    !state.activeExpeditions?.some(e => e.pawnIds.includes(pawn.id));
+}

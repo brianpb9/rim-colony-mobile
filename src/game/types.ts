@@ -153,6 +153,7 @@ export type ActiveTool =
   | { category: 'lamp' };
 
 export interface Blueprint {
+  projectId?: string;
   structure: StructureType;
   progress: number;
   workRequired: number;
@@ -888,6 +889,8 @@ export interface BedJacketPrototypeState {
   chairY?: number;
   occupantId?: string;
   occupantName?: string;
+  wasInjured?: boolean;
+  restedAt?: number;
   decision?: 'yield_to_victim' | 'keep_reserved';
   createdDay: number;
   deadlineTime: number;
@@ -919,6 +922,7 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  autonomy?: import("./ai/planTypes").Autonomy;
   version: number;
   colonyId?: string;
   saveRevision?: number;

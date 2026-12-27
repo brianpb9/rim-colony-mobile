@@ -1,3 +1,4 @@
+import { restoreAutonomy } from "./ai/planTypes";
 import { TECH_TREE } from './constants';
 import { getColonyIndex } from './colonyIndex';
 import {
@@ -557,6 +558,7 @@ function parseAndValidateRaw(raw: string | null): GameState | null {
 }
 
 export function migrateGameState(parsed: GameState): GameState {
+  parsed.autonomy = restoreAutonomy(parsed.autonomy);
   if (!parsed.version) parsed.version = 2;
   if (!parsed.colonyName) parsed.colonyName = 'New Horizon';
   if (!parsed.biome) parsed.biome = 'temperate';

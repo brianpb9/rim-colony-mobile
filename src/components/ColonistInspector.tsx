@@ -1,5 +1,7 @@
+import { explainWhyNotWorking } from '../game/ai/utility';
+import { focusProject } from '../game/ai/projects';
+import { isProjectJob, projectNames, watchActivity } from './WatchBar';
 import { readyToHarvest } from '../game/harvest';
-import { restJobLabel } from '../game/character/rest';
 import React, { useMemo } from 'react';
 import { wildlifeIdentity } from '../game/character/wildlife';
 import {
@@ -49,6 +51,9 @@ export interface ColonistInspectorProps {
   onOpenWorld?: () => void;
   onOpenFullProfile: (pawnId: string, tab?: ProfileTab) => void;
   onMutate: () => void;
+  onFollow?: (id: string) => void;
+  onPlans?: () => void;
+  onTakeOver?: () => void;
 }
 
 interface UrgentConcern {
@@ -138,6 +143,33 @@ function getMostUrgentConcern(state: GameState, pawn: Pawn): UrgentConcern | nul
   return null;
 }
 
+function workContext(state: GameState, pawn: Pawn) {
+  const project = focusProject(state);
+  const assigned = project && (isProjectJob(pawn, project) || project.ownerId === pawn.id ||
+    project.crew?.includes(pawn.id)) ? project : undefined;
+  const choice = pawn.lastDecisionTrace?.find(t => t.chosen && t.jobType === pawn.job.type);
+  const interrupted = pawn.downed || pawn.drafted || pawn.mentalBreakUntil > state.gameTime;
+  const why = (!interrupted && choice?.reason) ||
+    (interrupted || pawn.job.type === 'idle' ? explainWhyNotWorking(state, pawn)[0] : 'Following current orders');
+  const beneficiary = assigned?.beneficiaryIds.find(id => id !== pawn.id);
+  const person = beneficiary && state.pawns.find(p => p.id === beneficiary && !p.dead);
+  const title = assigned && projectNames[assigned.goal];
+  let next = 'Recheck needs and priorities';
+  if (interrupted) next = pawn.drafted ? 'Await orders' : 'Recover';
+  else if (pawn.path.length && pawn.job.type === 'sleep') next = 'Rest on arrival';
+  else if (assigned?.status === 'gathering') next = assigned.goal === 'wood' ?
+    'Restock the wood supply' : `Plan the ${title?.toLowerCase()} when timber arrives`;
+  else if (assigned?.status === 'building') next = `${title} · ${assigned.completed}/${assigned.total} built${person ? ' for ' + person.name : ''}`;
+  else if (assigned?.status === 'proposed') next = `${title} · Awaiting approval`;
+  else if (assigned?.status === 'operational') next = assigned.goal === 'dorm' ? 'Rest when tired' : 'Research when scheduled';
+  else if (pawn.path.length) next = 'Reach the destination';
+  const blocked = interrupted ? 'Routine work on hold' : assigned?.blocked ||
+    (assigned?.status === 'paused' ? 'Project on hold' : undefined);
+  const trust = state.autonomy?.projects.reduce((total, p) =>
+    p.proposerId === pawn.id ? total + (p.trust ?? 0) : total, 0);
+  return { why, next, blocked, trust, assigned };
+}
+
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   state,
   pawn,
@@ -147,6 +179,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   onOpenWorld,
   onOpenFullProfile,
   onMutate,
+  onFollow,
+  onPlans,
+  onTakeOver,
 }) => {
   const visit = state.deerShelter;
   const trail = visit && !pawn.dead && (visit.deerId === pawn.id || visit.petId === pawn.id) ? visit : null;
@@ -170,6 +205,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const journey = getPawnJourney(state, pawn);
   const isAway = !isAtCamp(pawn) || Boolean(journey);
   const concern = getMostUrgentConcern(state, pawn);
+  const work = isColony && !pawn.dead && !isAway ? workContext(state, pawn) : null;
 
   const isCriticalDanger =
     isColony &&
@@ -471,13 +507,14 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           {expressionLabel}
         </span>
         <span className="text-[11px] text-[#F1EDE2] font-medium truncate">
+          {work && <span className="text-[#AEC0C1]">Now · </span>}
           {isAway
             ? journey?.isScout
               ? 'Scouting Trail'
               : 'On Expedition'
             : pawn.faction === 'wildlife' && pawn.job.label === 'Grazing' && pawn.path.length
               ? 'Roaming'
-              : restJobLabel(pawn)}
+              : watchActivity(pawn)}
         </span>
       </div>
 
@@ -551,6 +588,32 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </button>
           )}
         </div>
+      )}
+
+      {work && (
+        <section className="mt-1.5 text-[11px] leading-snug">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 px-1">
+            <dt className="text-[#AEC0C1]">Why?</dt><dd>{work.why}</dd>
+            <dt className="text-[#AEC0C1]">Next</dt><dd>{work.next}</dd>
+            <dt className="text-[#AEC0C1]">Blocked by</dt>
+            <dd className={work.blocked ? 'text-[#F1A543]' : ''}>{work.blocked ?? 'Nothing'}</dd>
+            {!!work.trust && <>
+              <dt className="text-[#AEC0C1]">Trust</dt>
+              <dd className="text-[#71BD88]">+{work.trust} from colony plans</dd>
+            </>}
+          </dl>
+          <div className="flex gap-1 mt-1.5 font-bold">
+            {onFollow && <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
+              onClick={() => onFollow(pawn.id)}>Follow</button>}
+            <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
+              onClick={() => onOpenFullProfile(pawn.id, 'skills')}>Prioritize</button>
+            {onTakeOver && work.assigned && ['building', 'gathering', 'proposed', 'blocked'].includes(work.assigned.status)
+              ? <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-brass"
+                onClick={onTakeOver}>Take Over</button>
+              : onPlans && <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
+                onClick={onPlans}>Plans</button>}
+          </div>
+        </section>
       )}
 
       {/* Compact HP & Mood Bars */}

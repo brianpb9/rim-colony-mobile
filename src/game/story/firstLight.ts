@@ -1,3 +1,4 @@
+import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY, HAIR_COLORS, SHIRT_COLORS, SKIN_TONES, TRAIT_POOL } from '../constants';
 import {
@@ -68,7 +69,7 @@ function getLivingColonists(state: GameState): Pawn[] {
 
 function getAvailableColonists(state: GameState): Pawn[] {
   return state.pawns.filter(
-    (p) => p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+    (p) => availableForAssignment(state,p)
   );
 }
 

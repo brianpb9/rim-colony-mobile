@@ -1,3 +1,4 @@
+import { newAutonomy } from './ai/planTypes';
 import {
   COLONIST_BACKSTORIES,
   COLONIST_FIRST_NAMES,
@@ -351,7 +352,8 @@ export function createInitialGameState(
   presetCrew?: Pawn[],
   echoColonies?: EchoColonyRecord[],
   firstLightPrototype = false,
-  earlyStoryPrototypes = false
+  earlyStoryPrototypes = false,
+  firstRoof = false
 ): GameState {
   const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
@@ -643,7 +645,7 @@ export function createInitialGameState(
       ? 99
       : useFirstLight
         ? 98
-        : Math.floor(Math.random() * 6);
+        : firstRoof ? 3 : Math.floor(Math.random() * 6);
   const alerts: GameAlert[] = [];
   const eventLog: string[] = [];
   const eventHistory: NonNullable<GameState['eventHistory']> = [];
@@ -905,6 +907,7 @@ export function createInitialGameState(
     firstLight: null,
     hudPrefs: { reducedMotion: false, noShake: false, noHaptics: false, lowPerf: false },
     pendingEvent: null,
+    autonomy: newAutonomy('ask'),
     pendingSuggestion: null,
     pendingRaidNegotiation: null,
     gameTime: 0,
@@ -938,7 +941,7 @@ export function createInitialGameState(
       nextWaveAt: 0,
       wavesSpawned: 0,
     },
-    nextEventAt: useFirstLight ? 180 : 70,
+    nextEventAt: firstRoof ? 210 : useFirstLight ? 180 : 70,
     raidsDefeated: 0,
     gameOver: false,
     victory: false,

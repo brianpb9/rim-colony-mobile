@@ -1,5 +1,7 @@
-import { isAtCamp } from '../character/journey';
-import { findPath, isTileWalkable } from '../pathfinding';
+import { availableForAssignment, isAtCamp } from '../character/journey';
+import { computeReachableTiles, findPath, isTileWalkable } from '../pathfinding';
+import { isResting, tryRestAt } from '../character/rest';
+import { getColonyIndex } from '../colonyIndex';
 import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from '../social/social';
 import { sound } from '../sound';
 import type {
@@ -89,16 +91,8 @@ function isBuiltBedTile(tile: Tile | undefined): tile is Tile {
 }
 
 function getBuiltBedTiles(state: GameState): Tile[] {
-  const beds: Tile[] = [];
-  for (let y = 0; y < state.tiles.length; y++) {
-    const row = state.tiles[y];
-    if (!row) continue;
-    for (let x = 0; x < row.length; x++) {
-      const t = row[x];
-      if (isBuiltBedTile(t)) beds.push(t);
-    }
-  }
-  return beds;
+  const beds = getColonyIndex(state).structureTiles;
+  return [...(beds.bed ?? []), ...(beds.med_bed ?? [])].filter(isBuiltBedTile);
 }
 
 function isBedOccupied(state: GameState, x: number, y: number): boolean {
@@ -111,49 +105,31 @@ function isBedOccupied(state: GameState, x: number, y: number): boolean {
   );
 }
 
-function findNearestChairSpot(state: GameState, bedX: number, bedY: number): { x: number; y: number } {
-  let furnitureBest: { x: number; y: number; dist: number } | null = null;
-  let wallPostBest: { x: number; y: number; dist: number } | null = null;
-  let walkableBest: { x: number; y: number; dist: number } | null = null;
+function jacketSpot(state: GameState, bedX: number, bedY: number) {
+  // Legacy chairX/Y are marker coordinates. Use real furniture within reach,
+  // or fold the jacket at the foot of the bunk without inventing a chair.
+  const reach = computeReachableTiles(state, bedX, bedY);
+  const w = state.width;
+  const furniture = getColonyIndex(state).structureTiles;
+  const dist = (t: Tile) => Math.hypot(t.x - bedX, t.y - bedY);
+  const spot = [...(furniture.table ?? []), ...(furniture.shelf ?? [])]
+    .filter(t => {
+      const k = t.y * w + t.x;
+      return dist(t) <= 4 && !t.fire && t.structure!.hp > 0 &&
+        (reach[k - w] || reach[k + w] || (t.x > 0 && reach[k - 1]) || (t.x < w - 1 && reach[k + 1]));
+    }).sort((a, b) => dist(a) - dist(b))[0];
+  return spot ? { x: spot.x, y: spot.y, where: `on the ${spot.structure!.type}` }
+    : { x: bedX, y: bedY, where: 'at the foot of the bunk' };
+}
 
-  for (let dy = -4; dy <= 4; dy++) {
-    for (let dx = -4; dx <= 4; dx++) {
-      if (dx === 0 && dy === 0) continue;
-      const x = bedX + dx;
-      const y = bedY + dy;
-      const tile = state.tiles[y]?.[x];
-      if (!tile || (tile.fire ?? 0) > 0) continue;
-      const dist = Math.hypot(dx, dy);
-
-      if (tile.structure?.type === 'table' || tile.structure?.type === 'shelf') {
-        if (!furnitureBest || dist < furnitureBest.dist) {
-          furnitureBest = { x, y, dist };
-        }
-        continue;
-      }
-
-      if (isTileWalkable(tile, 'colony') && tile.structure?.type !== 'bed' && tile.structure?.type !== 'med_bed') {
-        const nearWall =
-          state.tiles[y - 1]?.[x]?.structure?.type === 'wood_wall' ||
-          state.tiles[y + 1]?.[x]?.structure?.type === 'wood_wall' ||
-          state.tiles[y]?.[x - 1]?.structure?.type === 'wood_wall' ||
-          state.tiles[y]?.[x + 1]?.structure?.type === 'wood_wall' ||
-          state.tiles[y - 1]?.[x]?.structure?.type === 'stone_wall' ||
-          state.tiles[y + 1]?.[x]?.structure?.type === 'stone_wall' ||
-          state.tiles[y]?.[x - 1]?.structure?.type === 'stone_wall' ||
-          state.tiles[y]?.[x + 1]?.structure?.type === 'stone_wall';
-        if (nearWall && (!wallPostBest || dist < wallPostBest.dist)) {
-          wallPostBest = { x, y, dist };
-        }
-        if (!walkableBest || dist < walkableBest.dist) {
-          walkableBest = { x, y, dist };
-        }
-      }
-    }
-  }
-
-  const chosen = furnitureBest ?? wallPostBest ?? walkableBest;
-  return chosen ? { x: chosen.x, y: chosen.y } : { x: bedX, y: bedY };
+function needsBunk(state: GameState, p: Pawn) {
+  if ((p.faction !== 'visitor' && p.faction !== 'colony') || p.dead || p.downed ||
+      p.drafted || p.carrying || isExplorerStillAway(state, p) || p.mentalBreakUntil > state.gameTime ||
+      (p.leavesAt !== undefined && p.leavesAt <= state.gameTime) ||
+      (p.job.type === 'sleep' && p.job.targetX !== undefined) ||
+      (p.faction === 'colony' && (p.job.type === 'move' || !availableForAssignment(state, p))) ||
+      ['rescue', 'tend', 'firefight', 'attack'].includes(p.job.type)) return false;
+  return p.hp < p.maxHp * (p.faction === 'visitor' ? 1 : 0.8) || p.bleeding > 0 || p.rest < 35;
 }
 
 function findRiverEdgeCoordinate(state: GameState, seed: number): { x: number; y: number } {
@@ -216,7 +192,7 @@ export function initStoryPrototypes(state: GameState, enabled: boolean, seed?: n
 export function hasUrgentColonyCrisis(state: GameState): boolean {
   for (const p of state.pawns) {
     if (p.dead) continue;
-    if (p.faction === 'raider' && !p.downed) {
+    if ((p.faction === 'raider' || p.faction === 'animal') && !p.downed) {
       return true;
     }
     if (p.faction === 'colony' && isAtCamp(p)) {
@@ -240,15 +216,15 @@ export function hasUrgentColonyCrisis(state: GameState): boolean {
 }
 
 function handleExplorerReturn(state: GameState, bj: BedJacketPrototypeState, explorer: Pawn): void {
-  const placedBy = state.pawns.find((p) => p.id === bj.placedById && !p.dead);
-  const occupant = bj.occupantId ? state.pawns.find((p) => p.id === bj.occupantId) : undefined;
+  const placedBy = state.pawns.find(p => p.id === bj.placedById && !p.dead && !isExplorerStillAway(state, p));
   const actorIds = [explorer.id, bj.placedById, ...(bj.occupantId ? [bj.occupantId] : [])];
 
-  if (bj.decision === 'yield_to_victim' || bj.stage === 'on_chair') {
+  if (bj.decision === 'yield_to_victim' && bj.restedAt === undefined) {
+    bj.outcome = `${explorer.name} returned before ${bj.occupantName ?? 'the patient'} could rest in the offered bunk.`;
+  } else if (bj.decision === 'yield_to_victim') {
     const opinion = bj.occupantId ? getRelation(state, explorer.id, bj.occupantId).opinion : 0;
-    const occupantInjured = Boolean(
-      occupant && (occupant.hp < occupant.maxHp || (occupant.bleeding ?? 0) > 0 || occupant.downed)
-    );
+    // Healing or departure after the visit cannot erase the reason for the loan.
+    const occupantInjured = bj.wasInjured;
 
     if (opinion >= 10 || occupantInjured) {
       upsertThought(
@@ -270,13 +246,15 @@ function handleExplorerReturn(state: GameState, bj: BedJacketPrototypeState, exp
         );
         adjustRelation(state, explorer.id, placedBy.id, 8, true);
       }
-      bj.outcome = `${explorer.name} returned, spotted their jacket folded neatly on the chair, and thanked ${bj.placedByName} for lending the bunk to ${bj.occupantName ?? 'someone in need'}.`;
+      bj.outcome = placedBy
+        ? `${explorer.name} came home and thanked ${bj.placedByName} for lending the bunk to ${bj.occupantName}.`
+        : `${explorer.name} came home glad that ${bj.occupantName} had rested in the bunk.`;
       setSpeechBubble(explorer, '💛', state.gameTime, 5.5, 'Glad it helped.');
     } else if (opinion < 0) {
       upsertThought(
         explorer,
         'jacket_yield_guarded',
-        `Found ${bj.occupantName ?? 'a rival'} in my bunk`,
+        `${bj.occupantName ?? 'A rival'} used my bunk`,
         -3,
         240,
         state.gameTime
@@ -295,7 +273,7 @@ function handleExplorerReturn(state: GameState, bj: BedJacketPrototypeState, exp
       if (placedBy) {
         adjustRelation(state, explorer.id, placedBy.id, 4, true);
       }
-      bj.outcome = `${explorer.name} returned, nodded at their jacket folded on the chair, and understood camp needed the bunk.`;
+      bj.outcome = `${explorer.name} came home and nodded when told ${bj.occupantName} had used the bunk.`;
       setSpeechBubble(explorer, '🙂', state.gameTime, 4.5, 'Good call.');
     }
 
@@ -310,6 +288,10 @@ function handleExplorerReturn(state: GameState, bj: BedJacketPrototypeState, exp
       durationSec: 900,
       summary: bj.outcome,
     });
+  } else if (isBedOccupied(state, bj.bedX, bj.bedY)) {
+    bj.outcome = `${explorer.name} came home to find someone else needed the bunk after all.`;
+  } else if (!bj.decision) {
+    bj.outcome = `${explorer.name} came home and picked up the jacket ${bj.placedByName} had left on the bunk.`;
   } else {
     upsertThought(
       explorer,
@@ -382,7 +364,7 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
 
     // Find a close friend at camp (opinion >= 15, or fallback best friend when >= 2 camp colonists remain)
     const campColonists = state.pawns.filter(
-      (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.id !== explorer.id
+      p => !p.drafted && availableForAssignment(state, p)
     );
     if (campColonists.length === 0) return;
 
@@ -401,10 +383,14 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
     if (bestFriend.opinion < 15 && campColonists.length < 2) return;
 
     const friend = bestFriend.pawn;
+    const reach = computeReachableTiles(state, friend.x, friend.y);
+    const accessible = freeBeds.filter(t => reach[t.y * state.width + t.x]);
+    if (accessible.length < 2) return;
     const chosenBed =
-      freeBeds.find((t) => t.structure?.claimedBy === explorer.id) ??
-      freeBeds.find((t) => t.structure?.type === 'bed') ??
-      freeBeds[0];
+      accessible.find(t => t.structure?.claimedBy === explorer.id) ??
+      accessible.find(t => !t.structure?.claimedBy && t.structure?.history?.firstUserId === explorer.id) ??
+      accessible.find(t => !t.structure?.claimedBy && !t.structure?.history?.firstUserId && t.structure?.type === 'bed');
+    if (!chosenBed) return;
 
     const eventId = `proto_jacket_d${state.day}_${Math.abs(sp.seed) % 997}`;
     const clothColor = explorer.shirtColor || friend.shirtColor || '#b45309';
@@ -458,6 +444,22 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
     return;
   }
 
+  const guest = state.pawns.find(p => p.id === bj.occupantId);
+  if (bj.stage === 'on_chair' && bj.restedAt === undefined && guest && isResting(guest) &&
+      guest.job.targetX === bj.bedX && guest.job.targetY === bj.bedY) {
+    bj.restedAt = state.gameTime;
+    upsertThought(guest, 'given_warm_bed', 'Given a bunk to recover', 5, 240, state.gameTime);
+    guest.comfort = Math.min(100, (guest.comfort ?? 60) + 15);
+    recordPrototypeChronicle(state, bj.eventId, 'A Bunk for the Night',
+      `${guest.name} reached ${bj.explorerName}'s bunk and settled in.`, 'good',
+      [guest.id, bj.explorerId], bj.bedX + 0.5, bj.bedY + 0.5, false);
+  }
+  if (bj.stage === 'victim_waiting' &&
+      (!guest || !needsBunk(state, guest) || isBedOccupied(state, bj.bedX, bj.bedY))) {
+    bj.stage = 'on_bed';
+    bj.occupantId = bj.occupantName = undefined;
+  }
+
   // Emergency auto-yield: NEVER block emergency medical care if no other free bed exists
   if (bj.stage === 'on_bed' || bj.stage === 'victim_waiting') {
     const builtBeds = getBuiltBedTiles(state);
@@ -472,9 +474,9 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
         (p.downed || (p.bleeding ?? 0) > 0.35 || p.hp < 50)
     );
     if ((builtBeds.length < 2 || otherFreeBeds.length === 0) && emergencyPatient) {
-      bj.occupantId = bj.occupantId ?? emergencyPatient.id;
-      bj.occupantName = bj.occupantName ?? emergencyPatient.name;
-      resolveBedJacketChoice(state, 'yield_to_victim');
+      bj.occupantId = emergencyPatient.id;
+      bj.occupantName = emergencyPatient.name;
+      lendBunk(state, bj, emergencyPatient, true);
       return;
     }
   }
@@ -483,7 +485,7 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
   const explorer = state.pawns.find((p) => p.id === bj.explorerId);
   if (!explorer || explorer.dead) {
     bj.stage = 'resolved';
-    bj.outcome = `${bj.explorerName} never returned; ${bj.placedByName} quietly folded the jacket away.`;
+    bj.outcome = `${bj.explorerName} never returned. The jacket was put away.`;
     recordPrototypeChronicle(
       state,
       bj.eventId,
@@ -503,23 +505,14 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
   }
 
   // Transition Stage 1 -> Stage 2 ('victim_waiting') when a wounded/exhausted colonist or visitor needs rest
-  if (bj.stage === 'on_bed' && !bj.decision && !crisis) {
-    const woundedOrTired = state.pawns.find(
-      (p) =>
-        !p.dead &&
-        isAtCamp(p) &&
-        p.id !== bj.explorerId &&
-        ((p.faction === 'colony' &&
-          (p.hp < 80 || (p.bleeding ?? 0) > 0 || p.downed || p.rest < 35)) ||
-          p.faction === 'visitor')
-    );
-    const candidate = woundedOrTired ?? state.pendingEvent?.candidate;
-
-    if (candidate) {
+  if (bj.stage === 'on_bed' && !bj.decision && !crisis && !isBedOccupied(state, bj.bedX, bj.bedY)) {
+    const candidate = state.pawns.find(p => p.faction === 'visitor' && needsBunk(state, p)) ??
+      state.pawns.find(p => needsBunk(state, p));
+    if (candidate && computeReachableTiles(state, candidate.x, candidate.y)[bj.bedY * state.width + bj.bedX]) {
       bj.stage = 'victim_waiting';
       bj.occupantId = candidate.id;
       bj.occupantName = candidate.name;
-      const placedBy = state.pawns.find((p) => p.id === bj.placedById && !p.dead);
+      const placedBy = state.pawns.find(p => p.id === bj.placedById && !p.dead && !isExplorerStillAway(state, p));
       if (placedBy) {
         setSpeechBubble(
           placedBy,
@@ -533,7 +526,7 @@ function stepBedJacketPrototype(state: GameState, crisis: boolean): void {
         state,
         bj.eventId,
         `Jacket on Empty Bed: ${candidate.name} Needs Rest`,
-        `${candidate.name} needs a bunk while ${bj.explorerName}'s jacket still marks this bed. Fold it onto a chair or keep it reserved?`,
+        `${candidate.name} needs a bunk while ${bj.explorerName}'s jacket still marks this bed. Set the jacket aside or keep the bunk reserved?`,
         'info',
         [bj.placedById, bj.explorerId, candidate.id],
         bj.bedX + 0.5,
@@ -819,89 +812,47 @@ export function stepEarlyPrototypes(state: GameState, _dt: number): void {
   stepOffBeatSignalPrototype(state, crisis);
 }
 
-/**
- * Resolves the player's decision for Prototype 1 (Jacket on Empty Bed).
- */
+function lendBunk(state: GameState, bj: BedJacketPrototypeState, guest: Pawn, emergency = false): string {
+  // A downed patient still needs a rescue. Moving the marker is not a rescue.
+  const bed = state.tiles[bj.bedY]?.[bj.bedX];
+  const assigned = needsBunk(state, guest) && tryRestAt(state, guest, bed);
+  if (!assigned && !emergency) return 'The bunk is no longer reachable. Check the door and try again.';
+
+  const spot = jacketSpot(state, bj.bedX, bj.bedY);
+  bj.chairX = spot.x;
+  bj.chairY = spot.y;
+  bj.stage = 'on_chair';
+  bj.decision = 'yield_to_victim';
+  bj.wasInjured = guest.hp < guest.maxHp || guest.bleeding > 0 || guest.downed;
+  const msg = `${bj.explorerName}'s jacket was folded ${spot.where}. The bunk is open to ${guest.name}.`;
+  recordPrototypeChronicle(state, bj.eventId, 'Jacket Set Aside', msg, 'info',
+    [bj.placedById, bj.explorerId, guest.id], spot.x + 0.5, spot.y + 0.5);
+  sound.play('click');
+  return msg;
+}
+
+/** Resolve only a live invitation. A repeated tap cannot switch the decision. */
 export function resolveBedJacketChoice(
   state: GameState,
   choice: 'yield_to_victim' | 'keep_reserved'
 ): string {
-  const bj = state.storyPrototypes?.bedJacket;
+  const bj = state.storyPrototypes?.enabled && state.storyPrototypes.bedJacket;
   if (!bj) return '';
-  if (bj.stage === 'resolved' || bj.stage === 'expired') {
-    return bj.outcome ?? '';
+  if (bj.stage !== 'victim_waiting' || bj.decision) return bj.outcome ?? 'That invitation has closed.';
+  const explorer = state.pawns.find(p => p.id === bj.explorerId);
+  const occupant = state.pawns.find(p => p.id === bj.occupantId);
+  if (!isExplorerStillAway(state, explorer) || !occupant || !needsBunk(state, occupant) ||
+      !isBuiltBedTile(state.tiles[bj.bedY]?.[bj.bedX]) || isBedOccupied(state, bj.bedX, bj.bedY)) {
+    return 'The situation changed. Check the bunk again.';
+  }
+  const emergency = occupant.hp < 50 || occupant.bleeding > 0.35;
+  const beds = getBuiltBedTiles(state);
+  if (choice === 'yield_to_victim' || beds.length < 2 || (emergency && !beds.some(t =>
+      (t.x !== bj.bedX || t.y !== bj.bedY) && !isBedOccupied(state, t.x, t.y)))) {
+    return lendBunk(state, bj, occupant);
   }
 
-  const placedBy = state.pawns.find((p) => p.id === bj.placedById && !p.dead);
-  const occupant = bj.occupantId ? state.pawns.find((p) => p.id === bj.occupantId && !p.dead) : undefined;
-
-  // Never allow reserving the last remaining bed during an emergency
-  let effectiveChoice = choice;
-  if (effectiveChoice === 'keep_reserved') {
-    const builtBeds = getBuiltBedTiles(state);
-    const otherFreeBeds = builtBeds.filter(
-      (t) => !(t.x === bj.bedX && t.y === bj.bedY) && !isBedOccupied(state, t.x, t.y)
-    );
-    if (builtBeds.length <= 1 || (occupant && (occupant.hp < 50 || occupant.downed || (occupant.bleeding ?? 0) > 0.35) && otherFreeBeds.length === 0)) {
-      effectiveChoice = 'yield_to_victim';
-    }
-  }
-
-  if (effectiveChoice === 'yield_to_victim') {
-    const chair = findNearestChairSpot(state, bj.bedX, bj.bedY);
-    bj.chairX = chair.x;
-    bj.chairY = chair.y;
-    bj.stage = 'on_chair';
-    bj.decision = 'yield_to_victim';
-
-    if (occupant) {
-      upsertThought(
-        occupant,
-        'given_warm_bed',
-        'Given a bunk to recover',
-        5,
-        240,
-        state.gameTime
-      );
-      occupant.comfort = Math.min(100, (occupant.comfort ?? 60) + 15);
-      if (
-        occupant.faction === 'colony' &&
-        !occupant.downed &&
-        !occupant.drafted &&
-        isAtCamp(occupant)
-      ) {
-        const path = findPath(state, occupant.x, occupant.y, bj.bedX, bj.bedY, {
-          faction: 'colony',
-        });
-        occupant.path = path;
-        occupant.job = {
-          type: 'sleep',
-          targetX: bj.bedX,
-          targetY: bj.bedY,
-          label: path.length > 0 ? 'Walking to bed' : 'Sleeping in Bed',
-        };
-      }
-    }
-
-    if (placedBy) {
-      setSpeechBubble(placedBy, '🧥', state.gameTime, 5, 'Folded it onto the chair.');
-    }
-
-    const msg = `Moved ${bj.explorerName}'s jacket neatly onto a nearby chair and freed the bunk${bj.occupantName ? ` for ${bj.occupantName}` : ''}.`;
-    recordPrototypeChronicle(
-      state,
-      bj.eventId,
-      `Jacket Moved to Chair`,
-      msg,
-      'info',
-      [bj.placedById, bj.explorerId, ...(bj.occupantId ? [bj.occupantId] : [])],
-      chair.x + 0.5,
-      chair.y + 0.5
-    );
-    sound.play('click');
-    return msg;
-  }
-
+  const placedBy = state.pawns.find(p => p.id === bj.placedById && !p.dead && !isExplorerStillAway(state, p));
   bj.decision = 'keep_reserved';
   bj.stage = 'on_bed';
 
@@ -958,14 +909,9 @@ export function resolveOffBeatSignalChoice(
   }
 
   if (choice === 'send_scout') {
-    const campAble = state.pawns.filter(
-      (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
-    );
-    const scout =
-      (scoutId ? campAble.find((p) => p.id === scoutId) : undefined) ??
-      (sig.recognizedById ? campAble.find((p) => p.id === sig.recognizedById) : undefined) ??
-      campAble.find((p) => !p.drafted) ??
-      campAble[0];
+    const campAble = state.pawns.filter(p => availableForAssignment(state,p));
+    const scout = scoutId ? campAble.find(p => p.id === scoutId) :
+      campAble.find(p => p.id === sig.recognizedById) ?? campAble.find(p => !p.drafted) ?? campAble[0];
 
     if (!scout) {
       return 'No able colonist is available to scout the riverbank right now.';

@@ -1,0 +1,171 @@
+.rp-card, .rp-sheet {
+  color: var(--rf-text);
+  font-size: 13px;
+  line-height: 1.35;
+  pointer-events: auto;
+  overflow-wrap: anywhere;
+}
+.rp-card {
+  display: grid;
+  width: 100%;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 16px;
+}
+.rp-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 9px 12px;
+}
+.rp-medallion {
+  width: 50px;
+  height: 50px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 50%;
+  flex: none;
+  color: var(--rf-gold);
+  background: radial-gradient(ellipse at 50% 90%, #996337 0%, #382b20 78%);
+  border: 1px solid #e8ad55b0;
+  box-shadow: 0 0 0 3px #11191c66;
+}
+.rp-summary {
+  font-size: 12px;
+  color: #94d9a7;
+  font-weight: 650;
+  text-align: center;
+}
+.rp-warn, .rp-notice { color: var(--rf-warn); }
+.rp-notice { padding: 4px 14px; }
+.rp-sheet button, .rp-card button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  min-width: 44px;
+  min-height: 44px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.rp-sheet button:disabled { opacity: .4; }
+.rp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rp-actions .rim-btn-brass { flex: 1 0 auto; }
+.rp-actions .rp-subtle { color: var(--rf-muted); }
+.rp-actions button.rp-subtle:active, .rp-header button:active { background: #ffffff14; }
+.rp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  padding: max(8px, var(--sat)) max(8px, var(--sar)) max(8px, var(--sab)) max(8px, var(--sal));
+  background: transparent;
+  border: none;
+}
+.rp-overlay[open] {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.rp-overlay::backdrop { background: #08141740; }
+.rp-sheet {
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  overflow: hidden;
+  width: min(100%, 420px);
+  max-height: min(100%, max(310px, 45dvh));
+}
+.rp-sheet .rp-summary { margin: 8px auto 4px; }
+.rp-header, .rp-sheet footer {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  background: #10191d59;
+}
+.rp-header {
+  border-bottom: 1px solid #aec0c12e;
+  padding: 0 6px;
+}
+.rp-header button { color: var(--rf-muted); }
+.rp-header button[aria-pressed="true"] {
+  border-radius: 0;
+  color: var(--rf-gold);
+  box-shadow: inset 0 -2px var(--rf-gold);
+}
+.rp-sheet footer {
+  border-top: 1px solid #aec0c12e;
+  padding: 8px;
+}
+.rp-scroll {
+  padding: 10px 14px 12px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+.rp-modes, .rp-switcher { display: flex; gap: 5px; }
+.rp-modes button, .rp-switcher button { flex: 1 1 0; }
+.rp-switcher { margin-bottom: 12px; }
+.rp-switcher button { background: #11191ca6; color: var(--rf-muted); }
+.rp-switcher button[aria-pressed="true"] {
+  background: #33657566;
+  color: #a9edff;
+  border: 1px solid #65b5ce87;
+}
+.rp-row {
+  display: flex;
+  align-items: center;
+  padding: 4px 0;
+  min-height: 32px;
+  gap: 6px;
+  font-size: 12px;
+  border-bottom: 1px solid #aec0c121;
+  color: var(--rf-muted);
+}
+.rp-row strong, .rp-note strong, label.rp-row { color: var(--rf-text); }
+.rp-row select {
+  padding: 0 8px;
+  min-height: 44px;
+  background: #11191cc2;
+  border: 1px solid #aec0c142;
+  color: var(--rf-text);
+  font-size: 13px;
+  border-radius: 10px;
+}
+.rp-caption {
+  margin: 16px 0 4px;
+  color: var(--rf-gold);
+  text-transform: uppercase;
+  letter-spacing: .075em;
+  font-size: 11px;
+  font-weight: 750;
+}
+.rp-note { margin-top: 8px; color: var(--rf-muted); font-size: 12px; }
+.rp-sheet button.rp-request {
+  color: #86c8de;
+  padding-inline: 2px;
+  margin-right: 10px;
+}
+.rp-sheet.rp-policy { max-height: 100%; }
+@media (min-width: 720px) {
+  .rp-overlay[open] { justify-content: flex-end; align-items: center; }
+  .rp-sheet { width: min(42vw, 380px); max-height: 100%; }
+}
+@media (max-width: 355px), (min-width: 720px) and (max-width: 804px) {
+  .rp-sheet button, .rp-card button { padding-inline: 6px; gap: 3px; }
+  .rp-scroll { padding-inline: 9px; }
+}

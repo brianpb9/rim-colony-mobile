@@ -1,3 +1,4 @@
+import { availableForAssignment } from '../character/journey';
 import {
   BiomeType,
   BodyPartSlot,
@@ -923,7 +924,8 @@ export function stepLivingWorldDay(
     const thinker = [...colonists].sort((a, b) => b.skills.intellectual - a.skills.intellectual)[0];
     const hasHeater = state.tiles.some((r) => r.some((t) => t.structure?.type === 'heater'));
     const hasCooler = state.tiles.some((r) => r.some((t) => t.structure?.type === 'cooler'));
-    const hasDesk = state.tiles.some((r) => r.some((t) => t.structure?.type === 'research_bench'));
+    const hasDesk = state.autonomy?.projects.some(p => p.goal === 'desk') ||
+      state.tiles.some((r) => r.some((t) => t.structure?.type === 'research_bench' || t.blueprint?.structure === 'research_bench'));
     if (!hasDesk && state.day >= 2) {
       state.pendingSuggestion = {
         id: uid('sug'),
@@ -1269,9 +1271,9 @@ export function launchExpedition(
   }
 
   const validPawns = state.pawns.filter(
-    (p) => pawnIds.includes(p.id) && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+    (p) => pawnIds.includes(p.id) && availableForAssignment(state,p)
   );
-  if (validPawns.length === 0) return false;
+  if (validPawns.length !== pawnIds.length) return false;
 
   const expId = uid('exp');
   const travel = getExpeditionTravelEstimate(node.distanceDays);

@@ -1,3 +1,6 @@
+import { runJacketProjectTests } from './jacketProject.test';
+import { runProjectTests } from './projects.test';
+import { runProjectSiteTests } from './projectSites.test';
 import { runAudioBankTests } from './audioBank.test';
 import { runDeerShelterTests } from './deerShelter.test';
 import { runAudioTests } from './audio.test';
@@ -5296,6 +5299,21 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 35 (Section 4 Early Story Prototypes — Jacket on Empty Bed & Off-Beat River Reply)', fn: suite35EarlyStoryPrototypes },
   { name: 'Suite 36 (Raid Balance, Off-Map Attribution, Parley Count Sync & Copy Polish)', fn: suite36RaidBalanceOffMapAttributionAndCopyPolish },
   { name: 'Suite 37 (iPhone AudioSession, Click Unlock, Repair Chime & Large-Room/Rock Shelter Detection)', fn: suite37IphoneAudioAndLargeRoomShelterDetection },
+  { name: 'Suite 38 (ProjectSite)', fn: () => withSeededRandom(3800, () => {
+    const r = runProjectSiteTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 39 (Project)', fn: () => withSeededRandom(3900, () => {
+    const r = runProjectTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 40 (JacketProject)', fn: () => withSeededRandom(4000, () => {
+    const r = runJacketProjectTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
 ];
 
 export async function runAllTests() {

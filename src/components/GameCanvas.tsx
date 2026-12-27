@@ -1,4 +1,7 @@
 import React, { useEffect, useRef } from 'react';
+import { focusProject } from '../game/ai/projects';
+import type { Project } from '../game/ai/planTypes';
+import { dorm, isProjectJob, watchProject, watchSubject } from './WatchBar';
 import { TILE_SIZE } from '../game/constants';
 import { isAtCamp } from '../game/character/journey';
 import {
@@ -36,6 +39,12 @@ export interface GameCanvasProps {
   onLampTap?: () => void;
   onMissingResource?: (info: MissingResourceInfo) => void;
   active?: boolean;
+  inputBlocked?: boolean;
+  watching?: boolean;
+  follow?: string | null;
+  onFollow?: (id: string | null) => void;
+  previewPlan?: boolean;
+  previewId?: string;
 }
 
 /**
@@ -78,6 +87,93 @@ const IDLE_REDRAW_INTERVAL_MS = 200; // ~5 fps when paused & idle
 const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 2.2;
 
+const SELECT: ActiveTool = { category: 'select' };
+
+// This ink layer has no footprint in the simulation. The same prefab as the
+// build command defines all cells, including the entrance and the three beds.
+function drawProposal(
+  ctx: CanvasRenderingContext2D, state: GameState, cam: Camera, plan: Project,
+  width: number, height: number, minimap: boolean
+) {
+  ctx.save();
+  if (minimap) {
+    const { mx, my, mw, mh } = getMinimapRect(width, height);
+    ctx.beginPath();
+    ctx.rect(0, 0, width, height);
+    ctx.rect(mx, my, mw, mh);
+    ctx.clip('evenodd');
+  }
+  const size = TILE_SIZE * cam.zoom;
+  ctx.translate(width / 2 - cam.x * cam.zoom, height / 2 - cam.y * cam.zoom);
+  ctx.scale(size, size);
+  ctx.lineWidth = 1.6 / size;
+  ctx.lineJoin = 'round';
+  const { site } = plan;
+  if (site && !plan.paid && plan.goal !== 'wood') {
+    const room = plan.goal === 'dorm';
+    const w = room ? dorm.width : 1;
+    const h = room ? dorm.height : 1;
+    ctx.save();
+    ctx.translate(site.x, site.y);
+    ctx.fillStyle = '#0d323754';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#bff6ff';
+    ctx.setLineDash([5 / size, 3 / size]);
+    ctx.strokeRect(0, 0, w, h);
+    ctx.setLineDash([]);
+    if (room) {
+      for (const { dx, dy, structure } of dorm.cells) {
+        ctx.save();
+        ctx.translate(dx, dy);
+        ctx.fillStyle = '#7cdeed5e';
+        ctx.strokeStyle = '#bff6ff';
+        if (structure === 'wood_wall') {
+          ctx.fillRect(.06, .06, .88, .88);
+        } else if (structure === 'door') {
+          ctx.strokeStyle = '#ffe09c';
+          ctx.fillStyle = '#f7b75355';
+          ctx.fillRect(.06, .06, .88, .88);
+          ctx.beginPath();
+          ctx.moveTo(.5, 1.2);
+          ctx.lineTo(.5, .28);
+          ctx.moveTo(.22, .56);
+          ctx.lineTo(.5, .28);
+          ctx.lineTo(.78, .56);
+          ctx.stroke();
+        } else if (structure === 'bed') {
+          ctx.fillRect(.17, .09, .66, .82);
+          ctx.strokeRect(.17, .09, .66, .82);
+          ctx.fillStyle = '#d0f5f7';
+          ctx.fillRect(.25, .17, .50, .20);
+        } else if (structure === 'torch') {
+          ctx.fillStyle = '#ffdb83';
+          ctx.beginPath();
+          ctx.arc(.5, .5, .13, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    } else {
+      ctx.strokeRect(.14, .22, .72, .45);
+      ctx.fillStyle = '#d0f5f7';
+      ctx.fillRect(.33, .71, .34, .12);
+    }
+    ctx.restore();
+  }
+  for (const tree of plan.trees) {
+    if (state.tiles[tree.y]?.[tree.x]?.natural !== 'tree') continue;
+    ctx.beginPath();
+    ctx.arc(tree.x + .5, tree.y + .5, .56, 0, Math.PI * 2);
+    ctx.lineWidth = 4 / size;
+    ctx.strokeStyle = '#1b2729';
+    ctx.stroke();
+    ctx.lineWidth = 2 / size;
+    ctx.strokeStyle = '#ffce70';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export const GameCanvas: React.FC<GameCanvasProps> = ({
   stateRef,
   cameraRef,
@@ -95,6 +191,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onLampTap,
   onMissingResource,
   active = true,
+  inputBlocked = false,
+  watching = false,
+  follow = null,
+  onFollow,
+  previewPlan = false,
+  previewId,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRectRef = useRef<DragRect | null>(null);
@@ -105,12 +207,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const movingStructureFromRef = useRef(movingStructureFrom);
   const forceRedrawRef = useRef(true);
   const pinchCooldownUntilRef = useRef(0);
+  const viewRef = useRef({ watching, follow, previewPlan, previewId, inputBlocked });
+  viewRef.current = { watching, follow, previewPlan, previewId, inputBlocked };
 
   selectedIdsRef.current = selectedPawnIds;
-  activeToolRef.current = activeTool;
-  showOverlayRef.current = showOverlay;
-  showMinimapRef.current = showMinimap;
-  movingStructureFromRef.current = movingStructureFrom;
+  activeToolRef.current = watching ? SELECT : activeTool;
+  showOverlayRef.current = showOverlay && !watching;
+  showMinimapRef.current = showMinimap && !watching;
+  movingStructureFromRef.current = watching ? null : movingStructureFrom;
   // Trigger an immediate redraw whenever props or parent state updates re-render the canvas
   forceRedrawRef.current = true;
 
@@ -130,6 +234,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     pinchWorldY: 0,
     moved: false,
   });
+
+  // Cancel captured gestures when a modal opens mid-drag. Pointer capture
+  // otherwise delivers the release straight through the new overlay.
+  useEffect(() => {
+    pointersRef.current.clear();
+    gestureRef.current.mode = 'idle';
+    dragRectRef.current = null;
+  }, [watching, inputBlocked]);
+
+  const stopFollowing = () => {
+    if (viewRef.current.follow) {
+      viewRef.current.follow = null;
+      onFollow?.(null);
+    }
+  };
 
   const screenToTile = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -165,6 +284,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (!ctx) return;
 
     let rafId = 0;
+    let lastFrameTime = 0;
     let lastDrawTime = -IDLE_REDRAW_INTERVAL_MS;
     let lastCamX = Number.NaN;
     let lastCamY = Number.NaN;
@@ -189,6 +309,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     window.addEventListener('resize', handleWindowResize);
     window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleWindowBlur);
 
     const resize = (): { dpr: number; resized: boolean } => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -211,7 +332,33 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const cam = cameraRef.current;
       let camLerping = false;
 
-      if (cam.targetX !== undefined && cam.targetY !== undefined) {
+      const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+      lastFrameTime = now;
+      const view = viewRef.current;
+      const preview = view.previewPlan || !!view.previewId;
+      const selectedPlan = view.previewId && state.autonomy?.projects.find(p => p.id === view.previewId);
+      const plan = selectedPlan || (view.watching ? watchProject(state) : preview ? focusProject(state) : undefined);
+      const ghost = (preview || (view.watching && view.follow === 'project')) && plan &&
+        ['proposed', 'blocked', 'gathering'].includes(plan.status);
+      const subject = view.watching ? watchSubject(state, view.follow, plan) : undefined;
+      if (subject && !view.inputBlocked && !document.hidden && gestureRef.current.mode === 'idle') {
+        cam.targetX = cam.targetY = undefined;
+        const dx = subject.x * TILE_SIZE - cam.x;
+        const dy = subject.y * TILE_SIZE - cam.y;
+        const distance = Math.hypot(dx, dy);
+        // Follow without touching zoom. A dead zone in reduced-motion mode
+        // keeps the viewport still until its subject approaches the edge.
+        const reduced = state.hudPrefs?.reducedMotion;
+        const move = reduced
+          ? Math.abs(dx) * cam.zoom > canvas.clientWidth * .26 || Math.abs(dy) * cam.zoom > canvas.clientHeight * .22
+          : distance > .25;
+        if (move) {
+          const amount = reduced ? 1 : Math.min(1 - Math.exp(-dt * 6), 620 * dt / (distance * cam.zoom));
+          cam.x += dx * amount;
+          cam.y += dy * amount;
+          camLerping = true;
+        }
+      } else if (cam.targetX !== undefined && cam.targetY !== undefined) {
         cam.x += (cam.targetX - cam.x) * 0.16;
         cam.y += (cam.targetY - cam.y) * 0.16;
         camLerping = true;
@@ -258,18 +405,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         lastCanvasH = canvas.clientHeight;
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        // Visual focus is separate from the player's actual selection.
+        let highlight = selectedIdsRef.current;
+        if (view.watching && subject && 'id' in subject && typeof subject.id === 'string') {
+          highlight = [subject.id];
+        } else if (plan && (ghost || (view.watching && view.follow === 'project' && plan.status === 'building'))) {
+          const workers = state.pawns.filter(p => isProjectJob(p, plan));
+          highlight = workers.length ? workers.map(p => p.id) : plan.crew?.length ? plan.crew : [plan.ownerId];
+        }
         renderGame(
           ctx,
           canvas.clientWidth,
           canvas.clientHeight,
           state,
           cam,
-          selectedIdsRef.current,
+          highlight,
           activeToolRef.current,
           dragRectRef.current,
           showOverlayRef.current,
           showMinimapRef.current
         );
+        if (ghost && plan) {
+          drawProposal(ctx, state, cam, plan, canvas.clientWidth, canvas.clientHeight, showMinimapRef.current);
+        }
       }
 
       rafId = requestAnimationFrame(drawLoop);
@@ -280,6 +438,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleWindowResize);
       window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleWindowBlur);
     };
   }, [stateRef, cameraRef, active]);
 
@@ -302,6 +461,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const sy = clientY - rect.top;
     const { mx, my, mw, mh } = getMinimapRect(rect.width, rect.height);
     if (sx >= mx - 4 && sx <= mx + mw + 4 && sy >= my - 4 && sy <= my + mh + 4) {
+      stopFollowing();
       const rx = Math.max(0, Math.min(1, (sx - mx) / mw));
       const ry = Math.max(0, Math.min(1, (sy - my) / mh));
       cameraRef.current.x = rx * stateRef.current.width * TILE_SIZE;
@@ -316,6 +476,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const enterPinchMode = () => {
     const entries = Array.from(pointersRef.current.entries());
     if (entries.length < 2) return;
+    stopFollowing();
     const [id0, p0] = entries[0];
     const [id1, p1] = entries[1];
     const dist = Math.max(1, Math.hypot(p0.x - p1.x, p0.y - p1.y));
@@ -407,6 +568,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     g.moved = false;
 
     if (e.button === 2 || e.button === 1) {
+      stopFollowing();
       g.mode = 'pan';
       dragRectRef.current = null;
     } else if (tool.category === 'select' || movingStructureFromRef.current) {
@@ -473,6 +635,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
       g.moved = true;
       if (g.mode === 'tap_candidate') {
+        stopFollowing();
         g.mode = 'pan';
       }
     }
@@ -538,6 +701,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         currentIdx >= 0
           ? candidates[(currentIdx + 1) % candidates.length].pawn
           : candidates[0].pawn;
+    }
+
+    if (watching) {
+      setSelectedPawnIds(tappedPawn ? [tappedPawn.id] : []);
+      return;
     }
 
     const draftedSelected = state.pawns.filter(
@@ -757,6 +925,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    stopFollowing();
     forceRedrawRef.current = true;
     const cam = cameraRef.current;
     cam.targetX = undefined;
@@ -786,11 +955,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     <canvas
       ref={canvasRef}
       className="w-full h-full block cursor-crosshair touch-none"
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
+      onPointerDown={inputBlocked || !active ? undefined : handlePointerDown}
+      onPointerMove={inputBlocked || !active ? undefined : handlePointerMove}
+      onPointerUp={inputBlocked || !active ? undefined : handlePointerUp}
       onPointerCancel={handlePointerCancel}
-      onWheel={handleWheel}
+      onWheel={inputBlocked || !active ? undefined : handleWheel}
       onContextMenu={(e) => e.preventDefault()}
     />
   );

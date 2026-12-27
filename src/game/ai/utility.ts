@@ -1,3 +1,4 @@
+import { projectOnHold } from './projectWork';
 import { readyToHarvest } from '../harvest';
 import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
@@ -658,7 +659,7 @@ export function chooseUtilityJob(
       idx.blueprints,
       pawn.x,
       pawn.y,
-      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      (t) => !projectOnHold(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (bp && bp.blueprint) {
       const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);

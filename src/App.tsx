@@ -1,3 +1,8 @@
+import { availableForAssignment } from './game/character/journey';
+import { PlanCard, PlanSheet, shouldShowPlanCard } from './components/ColonyPlans';
+import { WatchBar } from './components/WatchBar';
+import { focusProject, gatherWood, planAction, policyFor } from './game/ai/projects';
+import { Eye, ClipboardList } from 'lucide-react';
 import { MixSettings } from './components/MixSettings';
 import { isResting } from './game/character/rest';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -56,7 +61,7 @@ import {
   Radio,
   Sparkles,
 } from 'lucide-react';
-import { BUILD_MENU_ORDER, SECONDS_PER_DAY, ROOM_PREFABS, STRUCTURES, TILE_SIZE } from './game/constants';
+import { BUILD_MENU_ORDER, SECONDS_PER_DAY, ROOM_PREFABS, STRUCTURES, TECH_TREE, TILE_SIZE } from './game/constants';
 import { isTileIndoors } from './game/colonyIndex';
 import {
   canApplyAidNow,
@@ -258,6 +263,7 @@ export function App() {
   const [buildCat, setBuildCat] = useState<BuildCategory>('structure');
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [buildInfoDismissed, setBuildInfoDismissed] = useState(false);
+  const [lockedPreview, setLockedPreview] = useState<StructureType | null>(null);
   const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
 
@@ -265,6 +271,11 @@ export function App() {
   const [profileModal, setProfileModal] = useState<{ pawnId: string; tab?: ProfileTab } | null>(null);
   const [researchTradeTab, setResearchTradeTab] = useState<'research' | 'trade' | 'overview' | null>(null);
   const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | null>(null);
+  const prePlanCamera = useRef<Camera|null>(null);
+  const [plansOpen, setPlansOpen] = useState(false);
+  const [previewId, setPreviewId] = useState<string>();
+  const [watch, setWatch] = useState(false);
+  const [follow, setFollow] = useState<string|null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -374,6 +385,7 @@ export function App() {
     stateRef.current.pendingEvent || stateRef.current.pendingRaidNegotiation
   );
   const anyFullModalOpen = Boolean(
+    plansOpen ||
     profileModal ||
       researchTradeTab ||
       worldTab ||
@@ -499,7 +511,8 @@ export function App() {
       lastTime = now;
 
       const st = stateRef.current;
-      if (st.speed !== 0 && !st.gameOver && !st.victory) {
+      if (!document.hidden && st.speed !== 0 && !st.gameOver && !st.victory) {
+        const revision = st.autonomy?.serial;
         stepSimulation(st, rawDt);
         uiAccum += rawDt;
         saveAccum += rawDt;
@@ -545,7 +558,7 @@ export function App() {
           setUiTick((t) => t + 1);
         }
 
-        if (saveAccum >= 25) {
+        if (saveAccum >= 25 || revision !== st.autonomy?.serial) {
           saveAccum = 0;
           performSave(true);
         }
@@ -564,6 +577,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const st = stateRef.current;
+      if (anyFullModalOpen && e.key !== 'Escape') return;
       if (e.code === 'Space') {
         e.preventDefault();
         if (st.speed === 0) {
@@ -587,7 +601,9 @@ export function App() {
         setWelcomeBackMsg(null);
         forceUiSync();
       } else if (e.key === 'Escape') {
-        if (profileModal) setProfileModal(null);
+        if (plansOpen) setPlansOpen(false);
+        else if (watch) setWatch(false);
+        else if (profileModal) setProfileModal(null);
         else if (researchTradeTab) setResearchTradeTab(null);
         else if (worldTab) setWorldTab(null);
         else if (guideOpen) setGuideOpen(false);
@@ -610,7 +626,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started,
+    started, anyFullModalOpen, plansOpen, watch,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -671,6 +687,7 @@ export function App() {
       difficulty: DifficultyType;
       scenario: ScenarioType;
       crew: Pawn[];
+      firstRoof?: boolean;
       firstLightPrototype?: boolean;
       earlyStoryPrototypes?: boolean;
     }) => {
@@ -685,7 +702,8 @@ export function App() {
         config.crew,
         echos,
         config.firstLightPrototype ?? false,
-        config.earlyStoryPrototypes ?? false
+        config.earlyStoryPrototypes ?? false,
+        config.firstRoof
       );
       fresh.hudPrefs = {
         reducedMotion: settings.reducedMotion,
@@ -697,7 +715,7 @@ export function App() {
       cameraRef.current = {
         x: (fresh.width * TILE_SIZE) / 2,
         y: (fresh.height * TILE_SIZE) / 2,
-        zoom: window.innerWidth < 640 ? 0.85 : 1.0,
+        zoom: config.firstRoof && window.innerHeight < 540 ? .64 : window.innerWidth < 640 ? .85 : 1.0,
       };
       archivedEndRef.current = null;
       modalPausedSpeedRef.current = null;
@@ -768,7 +786,12 @@ export function App() {
 
   const handleSelectTool = useCallback((tool: ActiveTool, tab?: DockTab) => {
     sound.unlock();
-    setActiveTool(tool);
+    // Looking up a locked item must also disarm the previous placement tool.
+    const tech = tool.category === 'build' && STRUCTURES[tool.structure].requiresTech;
+    const preview = tool.category === 'build' && tech && !stateRef.current.research.unlocked[tech]
+      ? tool.structure : null;
+    setLockedPreview(preview);
+    setActiveTool(preview ? { category: 'select' } : tool);
     if (tab) setDockTab(tab);
     if (tool.category === 'build') {
       setBuildInfoDismissed(false);
@@ -792,7 +815,7 @@ export function App() {
       cameraRef.current = {
         x: (newState.width * TILE_SIZE) / 2,
         y: (newState.height * TILE_SIZE) / 2,
-        zoom: window.innerWidth < 640 ? 0.85 : 1.0,
+        zoom: window.innerWidth < 640 ? .85 : 1.0,
       };
       setWorldTab(null);
       setSelectedPawnIds([]);
@@ -820,6 +843,20 @@ export function App() {
       return false;
     });
   }, [buildCat]);
+
+  useEffect(() => {
+    if (!started || selectedPawnIds.length || state.gameOver || state.victory ||
+        state.pendingEvent || state.pendingRaidNegotiation || state.pauseReason === 'raid' ||
+        state.pawns.some(p => !p.dead && !p.awayOnExpeditionId &&
+          ((p.faction === 'colony' && (p.downed || criticalBloodLoss(p))) ||
+            (p.faction === 'raider' && !p.fleeing && !p.downed)))) setWatch(false);
+  });
+  useEffect(() => {
+    if (import.meta.env.DEV) {
+      Object.assign(window, { rimfrontQA: () => stateRef.current });
+      return () => { Reflect.deleteProperty(window,'rimfrontQA'); };
+    }
+  }, [stateRef]);
 
   if (!started) {
     return (
@@ -965,6 +1002,7 @@ export function App() {
     }
   }
 
+  if (activeStoryPrototypeCard || activePostRaidProposal) firstLightChipMode = null;
   const watcher = firstLightChipMode === 'aftermath_lead' ? riverWitness(state, true) : undefined;
   const endRiver = (ending: 'welcomed' | 'trail') => {
     sound.unlock();
@@ -977,7 +1015,7 @@ export function App() {
     showToast(fl?.riverLeadSummary || 'The river is quiet.');
     forceUiSync();
   };
-  const eligibleScouts = colonists.filter((p) => !p.downed && !p.awayOnExpeditionId);
+  const eligibleScouts = colonists.filter((p) => availableForAssignment(state,p));
   const effectiveScout =
     eligibleScouts.find((p) => p.id === selectedScoutId) ?? eligibleScouts[0] ?? null;
   const scoutImpact =
@@ -996,6 +1034,53 @@ export function App() {
             ? Sun
             : Moon;
 
+  const project = focusProject(state);
+  const openPlans = () => {
+    prePlanCamera.current = { ...cameraRef.current };
+    setResourcePopover(null);
+    setPlansOpen(true);
+  };
+  const closePlans = () => {
+    const previous = prePlanCamera.current;
+    if (previous) {
+      cameraRef.current.targetX = previous.targetX ?? previous.x;
+      cameraRef.current.targetY = previous.targetY ?? previous.y;
+    }
+    setPlansOpen(false);
+  };
+  const persistPlan = () => { performSave(true); forceUiSync(); };
+  const enterWatch = (id: string) => {
+    setSelectedPawnIds([]);
+    setInspectedStructureTile(null);
+    setMovingStructureFrom(null);
+    handleSelectTool({ category:'select' }, 'select');
+    setFollow(id);
+    setWatch(true);
+  };
+  const inspectorActions = {
+    onFollow: enterWatch, onPlans: openPlans,
+    onTakeOver: () => {
+      if (!project) return;
+      showToast(planAction(state,project.id,project.version,'takeover'));
+      persistPlan();
+    },
+  };
+  const planProps = {
+    state, onOpen:openPlans, onClose:closePlans, onChange:persistPlan,
+    onPreview:setPreviewId,
+    onFocus:(x:number,y:number) => {
+      const side = window.innerWidth >= 720;
+      const scale = TILE_SIZE * cameraRef.current.zoom;
+      jumpToTile(x + (side ? Math.min(380,window.innerWidth*.42)/(2*scale) : 0),
+        y + (side ? 0 : window.innerHeight*.225/scale));
+    },
+  };
+  const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !resourcePopover &&
+    !movingStructureFrom && !criticalTriage && !critical && !isTacticalMode && !state.victory && !state.gameOver &&
+    dockTab === 'select' && activeTool.category === 'select';
+  const showPlan = freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer &&
+    !activePostRaidProposal && (!firstLightChipMode || storyChipCollapsed) &&
+    state.owedLifeArc?.stage !== 'quest_offered' && shouldShowPlanCard(state);
   const pauseLabel =
     state.pauseReason === 'raid'
       ? `PAUSED · ${state.pauseDetail ?? 'Threat Detected'}`
@@ -1018,13 +1103,16 @@ export function App() {
       )}
       {/* FULL-BLEED GAME WORLD CANVAS */}
       <GameCanvas
+        inputBlocked={anyFullModalOpen}
+        watching={watch} follow={follow} onFollow={setFollow}
+        previewPlan={showPlan || plansOpen} previewId={previewId}
         stateRef={stateRef}
         cameraRef={cameraRef}
         selectedPawnIds={selectedPawnIds}
         setSelectedPawnIds={setSelectedPawnIds}
         activeTool={activeTool}
         showOverlay={settings.showOverlay}
-        showMinimap={settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
+        showMinimap={!showPlan && !plansOpen && settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
         active={started}
         onStateMutated={forceUiSync}
         onTileTap={(tx, ty) => {
@@ -1074,7 +1162,7 @@ export function App() {
           forceUiSync();
         }}
         onMissingResource={(info) => {
-          if (activeTool.category === 'prefab') {
+          if (activeTool.category === 'prefab' && info.type !== 'wood') {
             const pf = ROOM_PREFABS.find((p) => p.id === activeTool.prefab);
             const label = RESOURCE_META[info.type]?.label ?? info.type;
             showToast(
@@ -1090,6 +1178,23 @@ export function App() {
         }}
       />
 
+      {plansOpen && <PlanSheet {...planProps} />}
+      {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
+        onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans} />}
+      {!watch && !plansOpen && <>
+      {freeHUD && (
+        <div className={`absolute flex gap-1.5 z-[26] text-xs font-bold ${isLandscape
+          ? 'bottom-[76px] left-2' : 'left-2 top-[38%] flex-col'}`}>
+          <button type="button" onClick={openPlans}
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            <ClipboardList size={17} className="text-[#E8AD55]" />Plans
+          </button>
+          <button type="button" onClick={() => enterWatch('project')}
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            <Eye size={17} className="text-[#E8AD55]" />Watch
+          </button>
+        </div>
+      )}
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div
         className={`pointer-events-none absolute top-0 inset-x-0 ${
@@ -1506,13 +1611,16 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        quickMarkNearbyResource(state, resourcePopover, 5);
+                        if (resourcePopover === 'wood') {
+                          showToast(gatherWood(state));
+                          persistPlan();
+                        } else quickMarkNearbyResource(state, resourcePopover, 5);
                         forceUiSync();
                         setResourcePopover(null);
                       }}
                       className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-semibold"
                     >
-                      Mark 5 Nearby {resourcePopover === 'wood' ? 'Trees' : 'Steel Veins'}
+                      {resourcePopover === 'wood' ? 'Gather Wood' : 'Mark 5 Nearby Steel Veins'}
                     </button>
                   ) : (
                     <button
@@ -1824,13 +1932,16 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
-                  quickMarkNearbyResource(state, missingResBanner.type as 'wood' | 'steel' | 'stone', 5);
+                  if (missingResBanner.type === 'wood') {
+                    showToast(gatherWood(state,missingResBanner.required + policyFor(state).reserve));
+                    persistPlan();
+                  } else quickMarkNearbyResource(state,missingResBanner.type as 'steel' | 'stone',5);
                   setMissingResBanner(null);
                   forceUiSync();
                 }}
                 className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold shrink-0"
               >
-                Mark Nearby
+                {missingResBanner.type === 'wood' ? 'Gather Wood' : 'Mark Nearby'}
               </button>
             )}
             <button
@@ -1890,7 +2001,7 @@ export function App() {
               : 'pointer-events-auto absolute z-30 right-16 top-28'
           }
         >
-          <ColonistInspector
+          <ColonistInspector {...inspectorActions}
             onOpenWorld={() => setWorldTab('map')}
             state={state}
             pawn={selectedPawn}
@@ -1909,6 +2020,11 @@ export function App() {
           shortLandscape ? 'gap-1 pb-1.5' : 'gap-1.5 pb-2'
         }`}
       >
+        {showPlan && (
+          <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : 'w-full max-w-[390px]'}>
+            <PlanCard {...planProps} />
+          </div>
+        )}
         {flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
          !isTacticalMode && !criticalTriage && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
           <button type="button" onClick={() => {
@@ -2595,7 +2711,7 @@ export function App() {
         {/* LEVEL 1 QUICK INSPECTOR ON PORTRAIT (Stacked cleanly below Story Chip & above Tactical/Dock!) */}
         {!isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
           <div className="pointer-events-auto w-full max-w-[420px]">
-            <ColonistInspector
+            <ColonistInspector {...inspectorActions}
               onOpenWorld={() => setWorldTab('map')}
               state={state}
               pawn={selectedPawn}
@@ -3178,7 +3294,7 @@ export function App() {
                     typeof res === 'string' && res.trim().length > 0
                       ? res
                       : state.storyPrototypes?.bedJacket?.outcome ||
-                        `${bedJacketPrompt.explorerName}'s jacket was moved to a nearby chair.`;
+                        `${bedJacketPrompt.explorerName}'s jacket was set aside.`;
                   showToast(toastText, true);
                   forceUiSync();
                 }}
@@ -3245,11 +3361,11 @@ export function App() {
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                data-testid="offbeat-signal-scout"
+                data-testid="offbeat-signal-scout" disabled={!effectiveScout}
                 onClick={() => {
                   sound.unlock();
                   sound.play('click');
-                  const res: unknown = resolveOffBeatSignalChoice(state, 'send_scout');
+                  const res: unknown = resolveOffBeatSignalChoice(state, 'send_scout', effectiveScout?.id);
                   const toastText =
                     typeof res === 'string' && res.trim().length > 0
                       ? res
@@ -3260,7 +3376,7 @@ export function App() {
                 }}
                 className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[100px]"
               >
-                Send Scout
+                {effectiveScout ? `Send ${effectiveScout.name} to Scout` : 'No able scout'}
               </button>
               <button
                 type="button"
@@ -3302,7 +3418,7 @@ export function App() {
         )}
 
         {/* RECIPROCITY OFFER CHIP (Compact 1-line warm chip, suppressed while criticalTriage is active) */}
-        {pendingReciprocityOffer && !criticalTriage && !anyFullModalOpen && (
+        {pendingReciprocityOffer && !activeStoryPrototypeCard && !firstLightChipMode && !activePostRaidProposal && !criticalTriage && !anyFullModalOpen && (
           <div
             data-testid="reciprocity-offer-chip"
             className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-1.5 shadow-xl flex flex-wrap items-center justify-between gap-2 text-xs ${
@@ -3411,10 +3527,9 @@ export function App() {
 
         {/* FLOATING TOP-LEFT ACTION PILLS (Undo + Quick Pan/Select) & BUILD STRUCTURE INFO CARD */}
         {(() => {
-          const activeBuildDef =
-            dockTab === 'build' && activeTool.category === 'build'
-              ? STRUCTURES[activeTool.structure]
-              : null;
+          const inspectedType = lockedPreview ?? (activeTool.category === 'build' ? activeTool.structure : null);
+          const activeBuildDef = dockTab === 'build' && inspectedType ? STRUCTURES[inspectedType] : null;
+          const requiredTech = lockedPreview && TECH_TREE.find(t => t.id === activeBuildDef?.requiresTech);
           const showBuildInfo = Boolean(activeBuildDef && !buildInfoDismissed && !anyFullModalOpen);
           const showFloatingPills = (undoCount > 0 || isPlacementOrOrderTool) && !anyFullModalOpen;
           if (!showFloatingPills && !showBuildInfo) return null;
@@ -3505,10 +3620,15 @@ export function App() {
                             {powerTag}
                           </span>
                         )}
+                        {requiredTech && (
+                          <span className="text-[#D4BFF8] font-bold">
+                            {state.research.unlocked[requiredTech.id] ? 'Unlocked · Tap to select' : `Requires ${requiredTech.name}`}
+                          </span>
+                        )}
                       </div>
                       <p
                         className={`text-[11px] text-[#F1EDE2]/90 leading-snug ${
-                          shortLandscape ? 'line-clamp-1' : ''
+                          shortLandscape && !lockedPreview ? 'line-clamp-1' : ''
                         }`}
                       >
                         {activeBuildDef.helpTip ?? activeBuildDef.description}
@@ -3525,7 +3645,7 @@ export function App() {
                     </button>
                   </div>
 
-                  {isPowerItem && (
+                  {isPowerItem && !(shortLandscape && lockedPreview) && (
                     <div
                       data-testid="build-power-grid-badge"
                       className="rounded-lg bg-[#11191C]/80 border border-[#65B5CE]/40 px-2 py-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#98DBEC] rf-nums leading-snug"
@@ -3611,7 +3731,7 @@ export function App() {
                 <button
                   key={cat.id}
                   type="button"
-                  onClick={() => setBuildCat(cat.id)}
+                  onClick={() => { setBuildCat(cat.id); setLockedPreview(null); }}
                   className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 border transition ${
                     buildCat === cat.id
                       ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
@@ -3668,12 +3788,12 @@ export function App() {
                       <button
                         key={st}
                         type="button"
-                        disabled={locked}
+                        aria-label={locked ? `${def.name} locked · View requirements` : undefined}
                         onClick={() => handleSelectTool({ category: 'build', structure: st }, 'build')}
                         title={locked ? `Requires ${def.requiresTech} technology` : def.description}
                         className={`min-h-[56px] px-2.5 py-1.5 rounded-xl border flex flex-col items-start gap-1 shrink-0 transition ${
                           locked
-                            ? 'bg-[#11191C]/70 border-[#3E5056]/40 opacity-55 cursor-not-allowed'
+                            ? 'bg-[#11191C]/70 border-[#A799D6]/50 text-[#D7D3E8]'
                             : isAct
                               ? 'bg-[#E8AD55]/25 border-[#E8AD55] text-[#F1EDE2]'
                               : 'bg-[#26363B] border-[#3E5056]/80 text-[#F1EDE2] hover:border-[#AEC0C1]'
@@ -3768,6 +3888,7 @@ export function App() {
         </nav>
       </div>
 
+      </>}
       {/* MORE DRAWER (Tech, Trade, World Map, Politics, Guide, Settings, Debug Raid with Confirm) */}
       {moreOpen && (
         <div className="fixed inset-0 z-40 bg-black/60 flex items-end sm:items-center justify-center p-3">
@@ -4116,6 +4237,7 @@ export function App() {
       {/* WORLD MAP, FACTIONS, POLITICS, TIME-LAPSE & ECHO MIGRATION MODAL */}
       {worldTab && (
         <WorldModal
+          onPlans={() => {setWorldTab(null); openPlans();}}
           state={state}
           initialTab={worldTab}
           onClose={() => setWorldTab(null)}

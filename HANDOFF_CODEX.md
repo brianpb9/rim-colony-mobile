@@ -1,5 +1,29 @@
 # RimFront Mobile — Engineering Handoff for Codex
 
+## 2026-12-27 · The First Roof (Phase A playtest)
+
+Branch `codex/rimfront-first-roof` starts at `origin/main` `3ce549dca1cf4b2dc2d9a2f1167dc0504d8686d7`. The rest of this document records the inherited baseline. Its test counts, cache version, release instructions and priority order are historical. Do not deploy, merge, change Cloud Run or publish source without a separate release decision. The existing Cloud Run revision was not independently checked in this session.
+
+**Try it.** Run `npm ci`, `npm run build`, then `PORT=8080 npm start` with Node 22. Choose **Play The First Roof**, then **Approve & Build** and **Watch**. The optional quick start uses a temperate Chill opening with fruit and defers the first random event to simulation second 210. Classic and First Light retain their own pacing. This is an English UI. Owners can also use the [protected Vercel preview](https://rimfront-playtest-iiukehhox-brianpb7.vercel.app/). It contains the static build only. The playtest build guard refuses non-preview environments. Do not unpause the two abandoned, isolated staging projects `rimfront-first-roof` and `rimfront-mobile-preview` whose initial deployments Vercel classified as Production.
+
+**Reproduce the loop.** Expect 130 + 22 − 139 = 13 wood, 18 parts, one door, three enclosed beds, then three residents at rest. At a reserve of 30, two trees leave 35 wood. Use Adjust Plan to inspect a tree or move the site before payment. Let Watch run at 1× for three minutes. Exit, review the desk proposal, approve separately and check actual Solar & Batteries points. An unpowered desk still works more slowly under the existing rules. To test the legacy council path, open a pending desk suggestion via Edicts & Echoes. Reviewing it must never charge resources.
+
+**Ownership and saves**
+
+- `src/game/ai/planTypes.ts` and `storage.ts` keep optional schema 1 on the existing v3 slot. Old saves stay Manual. New colonies use Ask Me. Policies are per colony with task overrides for the three-bed dorm, desk and wood. The work radius and existing private zones, roads and hazards constrain proposals. Freehand exclusion regions and broader civic mandates are outside this slice.
+- `projectSites.ts` checks routes and post-build access. `projects.ts` issues versioned quotes and serializes unpaid claims. It revalidates before calling the same `applyToolBatch` as manual orders. Actual tree cutting credits stock once. `projectWork.ts` blocks suspended blueprints. Paid parts carry the project ID until completion or takeover. Ready and used differ. Actual rest and research credit determine use. Use `window.rimfrontQA()` only in Vite development, on a disposable profile.
+- `ColonyPlans`, `WatchBar`, `GameCanvas`, `ColonistInspector`, `WorldModal` and `App` keep camera state separate from policy. Pan or pinch releases Follow. Reviewing a locked structure disarms placement. Backgrounding stops simulation. Return via Resume when appropriate.
+- The opt-in Jacket on Empty Bed story uses real guest travel, reserved beds and named memories. Keep both story prototypes opt-in. The separate synthetic Ember fixture has Theo at camp and Dax away. Compare Yield Bed against Keep Bed Reserved in independent empty profiles. Never import a duplicate ID over a real colony.
+- Preserve `rimfront_colony_v3_`, its backups, `rimfront_slots_index_v3`, `rimfront_echo_colonies_v1` and `rimfront_player_legacy_v1`. Export a copy before testing. To stop automation, choose Manual, clear category overrides and take over active plans. Take Over retains paid blueprints. Cancel Plan only refunds unfinished parts. For code rollback use the baseline in an isolated checkout and a pre-preview export, never overwrite the only copy with an older client.
+
+**Verification.** Node 22.24.0, npm 10.9.9. Typecheck, 40 suites (2,585 checks on the final run), Vite build and browser smoke tests passed. Added site, project and guest tests in suites 38–40. JS 1,293.05 kB, gzip 369.41 kB. Vite still warns about a large chunk. Service worker v4 handles single byte ranges for cached audio. Check a warm and offline request for bytes 3–8 of wood.wav, expecting 206 and six bytes. Keep tracked compiler metadata out of commits. Real iOS/Android audio and suspension, notch coverage, the personal Iron Mesa save, long campaigns and retention remain unverified.
+
+**Next priorities.** B · People Remember should connect grief, promises and accountability to sustained behavior, including Kira. C · Beyond the River needs actual on-site observation for scouts even after interruption and reachable discovery chains. D · A Signal from Home needs crewed launch checks and migration preserving injured passengers. E · Run physical device tests and a 12-person study at minutes 10 and 30 with voluntary day-two follow-up. Historical QC claims for B–E have not been independently revalidated here.
+
+---
+
+## Original handoff snapshot
+
 **Handover Date:** 2026-12-27  
 **Project:** RimFront Mobile (Original stylized 2.5D frontier colony survival game designed for one-handed mobile portrait & landscape play)  
 **Repository:** `https://github.com/brianpb9/rim-colony-mobile`  
