@@ -1,3 +1,5 @@
+> **Arsip pengembangan.** Sejak 27 Desember 2026, Gemini Neon memegang serah terima berikutnya. Mulai dari [GEMINI.md](GEMINI.md). Acuan game preview 1.3.0-beta.3 adalah ad0cc03. Pertahankan arsip di bawah sebagai riwayat.
+
 # RimFront Mobile — Engineering Handoff for Codex
 ## 27 Desember 2026 · Satu alamat beta untuk semua rilis uji
 
