@@ -81,6 +81,7 @@ import { runTacticalMedicine17Tests } from './tacticalMedicine17.test';
 import { runGeopoliticsLegacy17Tests } from './geopoliticsLegacy17.test';
 import { runUxAndContent18Tests } from './uxAndContent18.test';
 import { runReleaseVerification18Tests } from './releaseVerification18.test';
+import { runDefense5Raider18Tests } from './defense5Raider18.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5742,6 +5743,7 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 129 (Geopolitics & Legacy 1.7.0 — world history, dynamic trade, anomaly, post-orbit & campaign legacy)',fn:async()=>{const r=await runGeopoliticsLegacy17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 130 (UX & Content Platform 1.8.0 — story dedup, map cues, mood tracer, content packs & Title challenge code)',fn:async()=>{const r=await runUxAndContent18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 131 (Release Verification & Regresi Closure — RF-049/164 + 14 multi-system QC invariants)',fn:async()=>{const r=await runReleaseVerification18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 132 (5-Raider Tactical Defense 1.8.0 — focus fire, exposure scaling, cover breakout, volley fire & rescue discipline)',fn:async()=>{const r=await runDefense5Raider18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

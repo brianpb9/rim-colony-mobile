@@ -339,12 +339,6 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
 .rf-compact-offer .rp-card {
   max-height: calc(100dvh - var(--sat) - var(--sab) - 314px - max(0px, 5rem - 80px));
 }
-@media(max-width: 359px) {
-  .rf-play-hud > :first-child { padding-inline:4px; }
-  .rf-play-hud > :first-child button { min-width:44px; }
-  .rf-play-hud > :first-child button[title="Open Colony Overview"] { flex:1; }
-}
-
 @media(max-width:419px) {
   .rf-compact-map { padding-inline: max(8px,var(--sal)) max(8px,var(--sar)); }
   .rf-play-hud > :first-child button[aria-label^="Set speed"] {
@@ -353,6 +347,14 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
     font-size:clamp(12px,.75rem,16px);
   }
   .rf-play-hud > :first-child button > svg:only-child { width:18px; height:18px; }
+}
+
+.rf-res-track {
+  touch-action: pan-x;
+  scroll-snap-type: x proximity;
+}
+.rf-res-fade {
+  background: linear-gradient(90deg, rgba(28, 40, 45, 0) 0%, rgba(28, 40, 45, 0.92) 78%, var(--rf-panel) 100%);
 }
 
 /* The time controls share a single row even at 320 px. */
@@ -384,9 +386,31 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
   background:#283b41;border:1px solid #44565a;font-weight:bold;
 }
 .rf-auto-sheet button[aria-pressed=true]{background:#efb45b;color:#152329}
-@media(max-width:359px) {
-  .rf-auto-button {width:79px;font-size:11px}
-  .rf-auto-button span {font-size:9px}
+@media(max-width:360px) {
+  .rf-play-hud,
+  .rf-play-hud.rf-compact-map {
+    padding-left: max(4px, var(--sal));
+    padding-right: max(4px, var(--sar));
+  }
+  .rf-play-hud > :first-child {
+    padding-inline: 4px;
+    gap: 3px;
+  }
+  .rf-play-hud > :first-child button { min-width: 44px; }
+  .rf-play-hud > :first-child button[title="Open Colony Overview"] {
+    flex: 1 1 auto;
+    min-width: 44px;
+  }
+  .rf-colony-name { letter-spacing: 0.01em; }
+  .rf-auto-button {
+    width: 72px;
+    padding-inline: 3px;
+    font-size: 10px;
+    line-height: 1.15;
+  }
+  .rf-auto-button strong { gap: 2px; white-space: nowrap; }
+  .rf-auto-button svg { width: 9px; height: 9px; flex-shrink: 0; }
+  .rf-auto-button span { font-size: 8.5px; letter-spacing: -0.02em; white-space: nowrap; }
 }
 .rf-fight {position:relative;width:min(100%,560px);padding:6px 6px 4px;border:1px solid #c46153;border-radius:15px;box-shadow:0 5px 18px #0005}
 .rf-fight-side {align-self:start;max-width:calc(100% - 344px)}

@@ -347,7 +347,7 @@ export function App() {
   const [started, setStarted] = useState(false);
   const [saveConflict,setSaveConflict] = useState(false);
   const conflicted = useRef<GameState | null>(null);
-  const [, setUiTick] = useState(0);
+  const [uiTick, setUiTick] = useState(0);
   const [muted, setMuted] = useState(sound.muted);
   const [musicMuted, setMusicMuted] = useState(sound.musicMuted);
   const audioStalled = React.useSyncExternalStore(sound.subscribe, sound.needsTap, sound.needsTap);
@@ -422,6 +422,19 @@ export function App() {
   const shortLandscape = viewport.w > viewport.h && viewport.h <= 460;
   const isWide = viewport.w >= 768 || isLandscape;
   const isNarrow = viewport.w < 420;
+  const isExtraNarrow = viewport.w <= 360;
+  const resTrackRef = useRef<HTMLDivElement>(null);
+  const [resCanScrollRight, setResCanScrollRight] = useState(false);
+
+  const syncResTrackOverflow = useCallback(() => {
+    const el = resTrackRef.current;
+    if (!el) {
+      setResCanScrollRight(false);
+      return;
+    }
+    const canRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+    setResCanScrollRight((prev) => (prev === canRight ? prev : canRight));
+  }, []);
 
   const forceUiSync = useCallback(() => {
     setUiTick((t) => t + 1);
@@ -440,6 +453,20 @@ export function App() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Track horizontal overflow on the resource strip so right-edge fade only shows when scrollable
+  useEffect(() => {
+    if (!started) return;
+    syncResTrackOverflow();
+  }, [started, viewport.w, viewport.h, watch, plansOpen, uiTick, syncResTrackOverflow]);
+  useEffect(() => {
+    if (!started || watch || plansOpen) return;
+    const el = resTrackRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncResTrackOverflow());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [started, watch, plansOpen, syncResTrackOverflow]);
 
   // Auto-dismiss Welcome Back banner after 10 seconds
   useEffect(() => {
@@ -1547,33 +1574,33 @@ export function App() {
         <div
           className={`pointer-events-auto flex items-center justify-between rim-panel rounded-xl shadow-lg ${
             shortLandscape ? 'py-0.5' : 'py-1.5'
-          } ${isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'}`}
+          } ${isExtraNarrow ? 'gap-0.5 px-1' : isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'}`}
         >
           {/* Colony + Day/Clock + Weather */}
-          <div className={`flex items-center min-w-0 ${isNarrow ? 'gap-1' : 'gap-2'}`}>
+          <div className={`flex items-center flex-1 min-w-0 ${isExtraNarrow ? 'gap-0.5' : isNarrow ? 'gap-1' : 'gap-2'}`}>
             <button
               type="button"
               onClick={() => setResearchTradeTab('overview')}
               className={`flex items-center min-h-[44px] rounded-lg hover:bg-[#26363B] active:scale-[0.98] transition text-left min-w-0 ${
-                viewport.w < 360 ? 'gap-0 px-0' : isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
+                isExtraNarrow ? 'gap-1 px-0.5 flex-1' : isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
               }`}
               title="Open Colony Overview"
             >
-              <Home className={`${viewport.w < 360 ? "hidden" : isNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[#E8AD55] shrink-0`} />
-              <div className="min-w-0 leading-tight">
+              <Home className={`${isExtraNarrow ? 'w-3 h-3' : isNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[#E8AD55] shrink-0`} />
+              <div className="min-w-0 flex-1 leading-tight">
                 <div
-                  className={`rim-display font-bold tracking-wide truncate whitespace-nowrap text-[#F1EDE2] ${
-                    isNarrow ? 'text-[13px]' : 'text-sm'
+                  className={`rim-display rf-colony-name font-bold truncate whitespace-nowrap text-[#F1EDE2] ${
+                    isExtraNarrow ? 'text-[12px] tracking-normal' : isNarrow ? 'text-[13px] tracking-wide' : 'text-sm tracking-wide'
                   }`}
                 >
                   {state.colonyName}
                 </div>
                 <div
                   className={`rf-nums text-[#AEC0C1] flex items-center whitespace-nowrap ${
-                    viewport.w < 360 ? 'text-[10px] gap-0.5' : isNarrow ? 'text-[10px] gap-1' : 'text-[11px] gap-1.5'
+                    isExtraNarrow ? 'text-[10px] gap-0.5' : isNarrow ? 'text-[10px] gap-1' : 'text-[11px] gap-1.5'
                   }`}
                 >
-                  <span>{viewport.w < 360 ? 'D' : 'Day '}{state.day}</span>
+                  <span>{isExtraNarrow ? 'D' : 'Day '}{state.day}</span>
                   <span>·</span>
                   <span>{formatClock(state.hour)}</span>
                   <span className="capitalize hidden sm:inline">· {state.season ?? 'spring'}</span>
@@ -1695,62 +1722,88 @@ export function App() {
             isInspectorOpenInLandscape ? 'justify-start pr-[344px]' : 'justify-between'
           }`}
         >
-          <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto no-scrollbar rim-panel rounded-xl px-1.5 py-1 shadow max-w-full">
-            {(
-              [
-                { key: 'meal', val: Math.round(state.resources.meal), warn: foodStats.daysLeft !== null && foodStats.daysLeft < 2 },
-                { key: 'medicine', val: Math.round(state.resources.medicine), warn: state.resources.medicine < 2 },
-                { key: 'wood', val: Math.round(state.resources.wood), warn: state.resources.wood < 15 },
-                { key: 'steel', val: Math.round(state.resources.steel), warn: false },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setResourcePopover((prev) => (prev === item.key ? null : item.key))}
-                data-testid={`res-pill-${item.key}`}
-                className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] ${
-                  shortLandscape ? 'px-1.5' : 'px-2'
-                } rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
-                  resourcePopover === item.key
-                    ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
-                    : item.warn
-                      ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
-                      : 'bg-[#26363B]/80 border-transparent hover:border-[#3E5056] text-[#F1EDE2]'
+          <div
+            data-testid="resource-strip"
+            className={`rf-res-strip pointer-events-auto flex items-center rim-panel rounded-xl shadow max-w-full ${
+              isExtraNarrow ? 'gap-0.5 px-1 py-0.5' : 'gap-1 px-1.5 py-1'
+            }`}
+          >
+            <div className="relative min-w-0 shrink flex items-center">
+              <div
+                ref={resTrackRef}
+                onScroll={syncResTrackOverflow}
+                className={`rf-res-track flex items-center overflow-x-auto no-scrollbar min-w-0 ${
+                  isExtraNarrow ? 'gap-0.5' : 'gap-1'
                 }`}
               >
-                <ResourceIcon type={item.key} className="w-4 h-4" />
-                <span>{item.val}</span>
-              </button>
-            ))}
+                {(
+                  [
+                    { key: 'meal', val: Math.round(state.resources.meal), warn: foodStats.daysLeft !== null && foodStats.daysLeft < 2 },
+                    { key: 'medicine', val: Math.round(state.resources.medicine), warn: state.resources.medicine < 2 },
+                    { key: 'wood', val: Math.round(state.resources.wood), warn: state.resources.wood < 15 },
+                    { key: 'steel', val: Math.round(state.resources.steel), warn: false },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setResourcePopover((prev) => (prev === item.key ? null : item.key))}
+                    data-testid={`res-pill-${item.key}`}
+                    className={`flex items-center justify-center min-h-[44px] min-w-[44px] ${
+                      isExtraNarrow ? 'gap-0.5 px-1 text-[11px]' : (isNarrow || shortLandscape) ? 'gap-1 px-1.5 text-xs' : 'gap-1 px-2 text-xs'
+                    } rounded-lg font-semibold rf-nums transition border shrink-0 ${
+                      resourcePopover === item.key
+                        ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
+                        : item.warn
+                          ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
+                          : 'bg-[#26363B]/80 border-transparent hover:border-[#3E5056] text-[#F1EDE2]'
+                    }`}
+                  >
+                    <ResourceIcon type={item.key} className={`${isExtraNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} shrink-0`} />
+                    <span>{item.val}</span>
+                  </button>
+                ))}
 
-            <button
-              type="button"
-              onClick={() => setResourcePopover((prev) => (prev === 'power' ? null : 'power'))}
-              className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] ${
-                shortLandscape ? 'px-1.5' : 'px-2'
-              } rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
-                resourcePopover === 'power'
-                  ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
-                  : state.weather.type === 'solar_flare' || (!power.powered && power.demand > 0)
-                    ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
-                    : 'bg-[#26363B]/80 border-transparent hover:border-[#3E5056] text-[#E8AD55]'
-              }`}
-              title="Colony Power Grid"
-            >
-              <ResourceIcon type="power" className="w-4 h-4" />
-              <span>{power.generated - power.demand >= 0 ? `+${power.generated - power.demand}W` : `${power.generated - power.demand}W`}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => setResourcePopover((prev) => (prev === 'power' ? null : 'power'))}
+                  data-testid="res-pill-power"
+                  className={`flex items-center justify-center min-h-[44px] min-w-[44px] ${
+                    isExtraNarrow ? 'gap-0.5 px-1 text-[11px]' : (isNarrow || shortLandscape) ? 'gap-1 px-1.5 text-xs' : 'gap-1 px-2 text-xs'
+                  } rounded-lg font-semibold rf-nums transition border shrink-0 ${
+                    resourcePopover === 'power'
+                      ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
+                      : state.weather.type === 'solar_flare' || (!power.powered && power.demand > 0)
+                        ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
+                        : 'bg-[#26363B]/80 border-transparent hover:border-[#3E5056] text-[#E8AD55]'
+                  }`}
+                  title="Colony Power Grid"
+                >
+                  <ResourceIcon type="power" className={`${isExtraNarrow ? 'w-3.5 h-3.5' : 'w-4 h-4'} shrink-0`} />
+                  <span>{power.generated - power.demand >= 0 ? `+${power.generated - power.demand}W` : `${power.generated - power.demand}W`}</span>
+                </button>
+              </div>
+              {resCanScrollRight && (
+                <div
+                  aria-hidden="true"
+                  data-testid="res-strip-fade"
+                  className="rf-res-fade pointer-events-none absolute inset-y-0 right-0 w-5 rounded-r-lg"
+                />
+              )}
+            </div>
 
             <button
               type="button"
               onClick={() => setResourcePopover((prev) => (prev === 'all' ? null : 'all'))}
+              data-testid="res-pill-all"
               className={`min-h-[44px] min-w-[44px] ${
-                shortLandscape ? 'px-1.5' : 'px-2.5'
+                isExtraNarrow || shortLandscape ? 'px-1.5' : isNarrow ? 'px-2' : 'px-2.5'
               } rounded-lg text-[11px] font-semibold border transition shrink-0 ${
                 resourcePopover === 'all'
                   ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
-                  : 'bg-[#26363B]/60 border-transparent text-[#AEC0C1] hover:text-[#F1EDE2]'
+                  : resCanScrollRight
+                    ? 'bg-[#26363B]/90 border-[#3E5056]/80 text-[#F1EDE2] hover:border-[#E8AD55]/60'
+                    : 'bg-[#26363B]/60 border-transparent text-[#AEC0C1] hover:text-[#F1EDE2]'
               }`}
             >
               +All

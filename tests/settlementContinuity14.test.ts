@@ -1,6 +1,6 @@
 import { invalidateColonyIndex, markGridDirty } from '../src/game/colonyIndex';
 import { STRUCTURES } from '../src/game/constants';
-import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
+import { createInitialGameState } from '../src/game/mapGen';
 import type { BiomeType, GameState, StructureType } from '../src/game/types';
 import {
   advancePrerequisiteSubJob,
@@ -46,7 +46,7 @@ function makeColonyState(
     biome,
     'classic',
     'crashlanded',
-    generateStartingCrew('crashlanded', true),
+    undefined,
     [],
     false,
     false,

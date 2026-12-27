@@ -3,7 +3,7 @@ import { decisionBlocks } from './handsFree';
 import { isAtCamp } from '../character/journey';
 import { isTileEnclosed } from '../colonyIndex';
 import { WEAPONS } from '../constants';
-import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, useFieldMedkit } from '../engine';
+import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, spottingBonus, useFieldMedkit } from '../engine';
 import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
 import type {} from '../autoEquip';
@@ -193,6 +193,27 @@ export function allowTreatmentSupply(s: GameState, p: Pawn, consume = true) {
 type Point = Pawn['path'][number];
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
+function isBodyBlocked(s: GameState, shooter: Pawn, target: Pawn, hostiles: Pawn[]): boolean {
+  const dx = target.x - shooter.x, dy = target.y - shooter.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.8) return false;
+  const targetIdx = s.pawns.indexOf(target);
+  for (const other of hostiles) {
+    if (other === target) continue;
+    // Stacked on the same tile ahead in pawn update order intercepts the swept projectile first.
+    if (distance(other, target) < 0.55) {
+      const otherIdx = s.pawns.indexOf(other);
+      if (otherIdx >= 0 && otherIdx < targetIdx) return true;
+    }
+    const ox = other.x - shooter.x, oy = other.y - shooter.y;
+    const proj = (ox * dx + oy * dy) / dist;
+    if (proj <= 0.25 || proj >= dist - 0.15) continue;
+    const perp = Math.abs(ox * dy - oy * dx) / dist;
+    if (perp < 0.56) return true;
+  }
+  return false;
+}
+
 // The player may focus a target manually. Automated defenders concentrate
 // fire only on opponents they can actually engage from their current tile.
 export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
@@ -201,14 +222,38 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
   let best:Pawn|null=null;
   let priority = -Infinity;
   const weapon = WEAPONS[p.weapon];
-  for (const h of s.pawns) {
-    if (!threat(h)) continue;
+  const hf = handsFreeActive(s);
+  const hostiles = hf ? s.pawns.filter(threat) : [];
+  const allies = hf ? s.pawns.filter(a => a !== p && resident(a) && a.drafted && !a.downed && d.controlled.includes(a.id)) : [];
+  for (const h of hf ? hostiles : s.pawns) {
+    if (!hf && !threat(h)) continue;
     const range = distance(p,h);
     if (range > weapon.range || !hasLineOfSight(s,p.x,p.y,h.x,h.y)) continue;
     const w = WEAPONS[h.weapon];
-    const sniper = handsFreeActive(s) && h.raiderRole==='sniper' && !w.melee;
-    const score = (sniper?5:0) + (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
-      w.damage/w.cooldown*.1 + (range<2 ? 5:0) - (w.melee && range>4 ? 2:0) - range*.04;
+    let score: number;
+    if (hf) {
+      const effDmg = h.hasArmor ? Math.max(2, Math.round(weapon.damage * 0.65)) : weapon.damage;
+      const shotsToKill = Math.ceil(Math.max(1, h.hp) / Math.max(1, effDmg));
+      const finishBonus = shotsToKill <= 1 ? 11 : shotsToKill === 2 ? 6.5 : shotsToKill === 3 ? 3 : 0;
+      const spot = spottingBonus(s, p, h) > 0 ? 4.8 : 0;
+      let allyFocus = 0;
+      for (const a of allies) {
+        if (a.job.type === 'attack' && a.job.targetId === h.id) allyFocus++;
+      }
+      const targetCover = w.melee ? 0 : computeCoverBonus(s, h, p.x, p.y);
+      const blocked = !weapon.melee && hostiles.length >= 2 && isBodyBlocked(s, p, h, hostiles);
+      const dpsThreat = (w.damage / w.cooldown) * 0.16;
+      const closeThreat = w.melee
+        ? (range <= 3.8 ? (4.8 - range) * 2.6 : range > 5 ? -2.2 : 0)
+        : (range < 2.5 ? 4.5 : 0);
+      const sniperBonus = h.raiderRole === 'sniper' && !w.melee ? 2.4 : 0;
+      const armorBias = h.hasArmor ? -1.4 : 0.7;
+      score = finishBonus + (1 - h.hp / h.maxHp) * 5.5 + spot + Math.min(2, allyFocus) * 2.8 +
+        dpsThreat + closeThreat + sniperBonus + armorBias - targetCover * 4.5 - (blocked ? 8.5 : 0) - range * 0.08;
+    } else {
+      score = (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
+        w.damage/w.cooldown*.1 + (range<2 ? 5:0) - (w.melee && range>4 ? 2:0) - range*.04;
+    }
     if (score > priority) {best=h;priority=score;}
   }
   return best;
@@ -227,6 +272,7 @@ function openExits(s: GameState, x: number, y: number): number {
 // defender can still fire. Use the exact cover and sight rules from combat.
 function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, protect: boolean, pinned: boolean) {
   const weapon = WEAPONS[p.weapon];
+  const hf = handsFreeActive(s);
   const tileId = (pos: Point) => Math.floor(pos.y) * s.width + Math.floor(pos.x);
   const risk = (pos: Point) => {
     let exposed = 0, shot = false, near = Infinity, cover = 0;
@@ -247,9 +293,10 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   // Enemy rifles can outrange an isolated guard. When a teammate is already
   // taking fire, look for a short supporting lane instead of abandoning them.
   // A healthy guard can cross one covered line, never a crossfire.
-  const squad = handsFreeActive(s) && enemies.length>=2 && !weapon.melee;
+  const squad = hf && enemies.length>=2 && !weapon.melee;
   const allies = s.pawns.filter(a=>a!==p && resident(a) && a.drafted && !a.downed && s.defense?.controlled.includes(a.id));
   const downedAllies = s.pawns.filter(a=>a!==p && resident(a) && a.downed);
+  const hasHealthyAlly = allies.some(a => a.hp >= a.maxHp * .45);
   const spacing = (pos:Point) => {
     let value=0;
     const px = Math.floor(pos.x), py = Math.floor(pos.y);
@@ -258,7 +305,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       if (Math.floor(a.x)===px && Math.floor(a.y)===py) value -= 8;
       else if (d<1.4) value -= 1.8;
       else if (squad) {
-        value -= Math.max(0,d-3)*.52 + Math.max(0,d-6)*.65;
+        value -= Math.max(0,d-3)*.58 + Math.max(0,d-5.5)*.85;
       }
     }
     for(const da of downedAllies){
@@ -278,25 +325,54 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
     return pen;
   };
   const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .32;
+  // Opening skirmish: long-range rifles step out from blind walls to fire on approaching
+  // shorter-range raiders before SMGs and melee close to point-blank.
+  const engage = hf && !support && !origin.shot && !weapon.melee && weapon.range >= 11 &&
+    p.hp >= p.maxHp * .42 && enemies.length >= 2 && origin.near <= weapon.range + 4;
   const evacuate = (s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.fire ?? 0) > 0;
-  // A disciplined watch yields ground during reload only when genuinely exposed
-  // or lacking cover, keeping movement bounded so the squad stays cohesive.
-  const falling = handsFreeActive(s) && !evacuate && !weapon.melee && weapon.range >= 8 &&
-    p.attackCooldown > .12 && origin.exposed > .45 && (origin.near < 7 || origin.cover < .35);
-  const maxExposure = evacuate ? Infinity : support ? Math.max(2.4,origin.exposed) : origin.exposed;
-  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + trapPenalty(r, pos) + (falling ?
-    Math.min(weapon.range,r.near)*1.7 + r.cover*2 + (r.shot?2:0) -
-      r.exposed*5 - length*.09 :
-    (r.shot && !weapon.melee ? (support ? 12 : protect ? 6 : 8) : 0) + r.cover * 2 -
-    r.exposed * (protect ? 6 : 2.5) - length * .56 +
-    (protect ? Math.min(10, r.near) * .25 : 0));
+  const outrangeable = hf && !weapon.melee && weapon.range >= 11 && enemies.some(h => {
+    const hw = WEAPONS[h.weapon];
+    return !hw.melee && hw.range < weapon.range - 1.5 && distance(p, h) <= hw.range + 0.6 &&
+      hasLineOfSight(s, p.x, p.y, h.x, h.y);
+  });
+  const closeMelee = hf && !weapon.melee && enemies.some(h =>
+    WEAPONS[h.weapon].melee && distance(p, h) < 4.5 && hasLineOfSight(s, p.x, p.y, h.x, h.y));
+  const woundedDisengage = hf && !evacuate && !weapon.melee &&
+    (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
+    origin.exposed > .4 && hasHealthyAlly;
+  // A disciplined watch yields ground during reload only when genuinely exposed,
+  // lacking cover, inside shorter-range enemy fire, or critically wounded.
+  const falling = hf && !evacuate && !weapon.melee && weapon.range >= 8 &&
+    (woundedDisengage || (p.attackCooldown > .12 && (
+      (origin.exposed > .45 && (origin.near < 7.5 || origin.cover < .35 || outrangeable)) ||
+      closeMelee
+    )));
+  const escapeTrap = falling && (origin.near < 5.5 || woundedDisengage || closeMelee);
+  const maxExposure = evacuate ? Infinity :
+    support ? (hf ? Math.max(2.4, enemies.length * 0.92, origin.exposed) : Math.max(2.4, origin.exposed)) :
+    engage ? Math.max(1.5, enemies.length * 0.45, origin.exposed) :
+    origin.exposed;
+  const sweetSpot = (r: typeof origin) =>
+    hf && weapon.range >= 11 && enemies.length >= 2 && r.shot && r.near >= 8.8 && r.exposed <= 1.2 ? 3.5 : 0;
+  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + trapPenalty(r, pos) +
+    (woundedDisengage ?
+      (r.exposed <= 0.01 ? 14 : 0) + Math.min(14, r.near) * 1.4 + r.cover * 3.2 - r.exposed * 6.5 - length * .18 :
+    falling ?
+      Math.min(weapon.range,r.near)*1.7 + r.cover*2.2 + (r.shot?2.2:0) + sweetSpot(r) -
+        r.exposed*5 - length*.09 :
+      (r.shot && !weapon.melee ? (support ? 12 : engage ? 10 : protect ? 6 : 8) : 0) + r.cover * 2.2 + sweetSpot(r) -
+      r.exposed * (protect ? 6 : 2.5) - length * .56 +
+      (protect ? Math.min(10, r.near) * .25 : 0));
   let best = evacuate ? -Infinity : score(origin, 0,p);
   let path: Point[] = [];
   const visited = new Set<number>([tileId(p)]);
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
+  const maxSteps = woundedDisengage ? 5 :
+    falling ? Math.min(3, Math.max(1, Math.ceil(2.6 * p.attackCooldown))) :
+    support ? 7 : engage ? 6 : 4;
   for (let i = 0; i < queue.length; i++) {
     const {at, steps} = queue[i];
-    if (steps.length >= (falling ? Math.min(3,Math.ceil(3*p.attackCooldown)) : support ? 7 : 4)) continue;
+    if (steps.length >= maxSteps) continue;
     for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const x = Math.floor(at.x) + dx, y = Math.floor(at.y) + dy;
       const t = s.tiles[y]?.[x], key = y * s.width + x;
@@ -304,15 +380,20 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       visited.add(key);
       const next = {x:x+.5, y:y+.5};
       const r = risk(next);
-      // Allow support defenders to step briefly around a wall corner during BFS transit
-      // while still requiring a covered firing position (line 310) as the final destination.
-      const allowedExposure = support && (!r.shot || r.cover <= 0) ? Math.max(2.0, origin.exposed) : maxExposure;
-      if (r.exposed > allowedExposure + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
+      // Allow support defenders to step briefly around a wall corner during BFS transit,
+      // and allow trapped close-range / wounded defenders to break out of poor cover away from enemies.
+      const transitLimit = escapeTrap && r.near >= origin.near - 0.5
+        ? Math.max(maxExposure + 1.8, enemies.length)
+        : (support && (!r.shot || r.cover <= 0) ? Math.max(2.0, hf ? enemies.length * 0.92 : 2.0, origin.exposed) : maxExposure);
+      if (r.exposed > transitLimit + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});
-      if (!evacuate && r.exposed > origin.exposed && !r.shot) continue;
+      if (engage && (!r.shot || (r.exposed > maxExposure + .01 && r.near < 8.7))) continue;
+      if (escapeTrap && r.exposed > origin.exposed + .01 &&
+          !(r.near >= origin.near + 1.2 || r.near >= 8.7 || (woundedDisengage && r.exposed < 0.5))) continue;
+      if (!evacuate && !escapeTrap && !engage && r.exposed > origin.exposed && !r.shot) continue;
       // Move across the firing line during reload, not straight down it.
-      const lateral = falling ? Math.min(...enemies.map(h=>
+      const lateral = falling && !woundedDisengage ? Math.min(...enemies.map(h=>
         Math.abs((next.x-p.x)*(h.y-p.y)-(next.y-p.y)*(h.x-p.x))/Math.max(1,distance(h,p)))) : 0;
       const value = score(r, trail.length,next)+Math.min(3,lateral)*2.5;
       if (claimed.has(key) || value <= best) continue;
@@ -327,7 +408,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   p.draftTargetX = target.x;
   p.draftTargetY = target.y;
   p.job = {type:'move', targetX:Math.floor(target.x), targetY:Math.floor(target.y),
-    label:falling?'Falling back to reload':'Taking cover!'};
+    label:woundedDisengage?'Falling back to recover':falling?'Falling back to reload':'Taking cover!'};
 }
 
 const sidestep = 'Sidestepping fire';
@@ -370,11 +451,22 @@ function evadeFire(s: GameState, p: Pawn, claimed: Set<number>) {
     claimed.add(Math.floor(current.y)*s.width + Math.floor(current.x));
     return true;
   }
-  // Break close ties in favor of cover and distance from nearby pursuers.
+  // If stationary and ready to fire a ranged shot on this tick, fire first so
+  // rapid enemy SMG volleys cannot lock a rifleman into perpetual dodging without shooting.
+  if (!p.path.length && p.attackCooldown <= 0 && !WEAPONS[p.weapon].melee && defenseTarget(s, p)) {
+    return false;
+  }
+  // Break close ties in favor of cover, distance from nearby pursuers, and squad cohesion.
   if (best < .62) {
     const pursuers = s.pawns.filter(h => threat(h) && distance(p,h)<9 && hasLineOfSight(s,p.x,p.y,h.x,h.y));
+    const allies = s.pawns.filter(a => a !== p && resident(a) && a.drafted && !a.downed && s.defense?.controlled.includes(a.id));
+    const allyCenter = allies.length ? {
+      x: allies.reduce((sum, a) => sum + a.x, 0) / allies.length,
+      y: allies.reduce((sum, a) => sum + a.y, 0) / allies.length,
+    } : null;
     const margin = (at: Point) => Math.min(9, ...pursuers.map(h => distance(at,h))) +
-      computeCoverBonus(s, at, incoming[0].x, incoming[0].y);
+      computeCoverBonus(s, at, incoming[0].x, incoming[0].y) -
+      (allyCenter && pursuers.length >= 2 ? Math.max(0, distance(at, allyCenter) - 5) * 0.18 : 0);
     for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const x = Math.floor(p.x) + dx, y = Math.floor(p.y) + dy;
       const t = s.tiles[y]?.[x];
@@ -400,20 +492,31 @@ function evadeFire(s: GameState, p: Pawn, claimed: Set<number>) {
   return true;
 }
 
-function aid(s: GameState, d: Defense, team: Pawn[]) {
+function aid(s: GameState, d: Defense, team: Pawn[], threatCount = 1) {
   if (d.nextKit <= s.gameTime) d.result = undefined;
   const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4));
   const medics = team.filter(p => p.drafted && p.roles.doctor && p.priorities?.doctor !== 0);
   const ordered = rankCare(s, patients, medics, true)
     .slice()
     .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
+  const hf = handsFreeActive(s);
   for (const {patient, candidate, reason} of ordered) {
     const assigned = activeMedic(s, patient);
     if (assigned) {
       d.result = assigned.name + ' → ' + patient.name;
       continue;
     }
-    if (candidate && urgentPatient(patient) && (patient.downed || patient.bleeding > 0) &&
+    // Never pull an active combatant off the firing line to haul an already-stabilized
+    // casualty or make a long map-spanning detour during a multi-raider firefight.
+    const kitReady = d.nextKit <= s.gameTime && s.resources.medicine >= 2 && d.spent < d.limit;
+    const deferForFirefight = hf && threatCount >= 2 && (
+      recovering(s, patient) ||
+      patient.bleeding <= 0 ||
+      (!patient.downed && bloodSeconds(patient) > 16) ||
+      (candidate && candidate.seconds > 9) ||
+      (threatCount >= 3 && team.length <= 2 && kitReady)
+    );
+    if (!deferForFirefight && candidate && urgentPatient(patient) && (patient.downed || patient.bleeding > 0) &&
         dispatch(s, patient, false, candidate.medic, true, reason)) {
       d.reserve = candidate.medic.id;
       d.result = candidate.medic.name + ' → ' + patient.name;
@@ -554,10 +657,14 @@ export function stepDefense(s: GameState) {
       return !t || t.fire || !isTileWalkable(t);
     });
     if (!blocked && !burning(p) && handsFreeActive(s) && evadeFire(s,p,claimed)) continue;
+    const armed = handsFreeActive(s) && !WEAPONS[p.weapon].melee;
+    const criticalWounded = armed && (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
+    const hasHealthyAlly = defenders.some(a => a !== p && a.hp >= a.maxHp * .45);
     // If an ally's approach becomes exposed, do not march past a clear
-    // shot. Continue moving while reloading or if cover is actually better.
+    // shot. Continue moving while reloading, disengaging while critically wounded, or if cover is actually better.
     if (!blocked && p.path.length && !burning(p) && handsFreeActive(s) &&
-        !WEAPONS[p.weapon].melee && p.job.type === 'move' && p.attackCooldown <= 0 && defenseTarget(s,p)) {
+        !WEAPONS[p.weapon].melee && p.job.type === 'move' && p.attackCooldown <= 0 &&
+        !(criticalWounded && hasHealthyAlly) && p.job.label !== 'Falling back to recover' && defenseTarget(s,p)) {
       const exposure = (pt: Point) => {
         let total = 0;
         for (const h of enemies) {
@@ -579,9 +686,8 @@ export function stepDefense(s: GameState) {
     }
     if (blocked) p.path = [];
     if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
-    const armed=handsFreeActive(s) && !WEAPONS[p.weapon].melee;
     d.reconsider[p.id] = s.gameTime + (armed ? .15 : 2.6);
-    if (armed && !fresh.includes(p) && !burning(p) && p.attackCooldown<=0 && defenseTarget(s,p)) continue;
+    if (armed && !fresh.includes(p) && !burning(p) && p.attackCooldown<=0 && !(criticalWounded && hasHealthyAlly) && defenseTarget(s,p)) continue;
     const prevKey = defenderTiles.get(p.id);
     const sharedByOther = prevKey !== undefined && (
       s.pawns.some(dp => resident(dp) && dp.downed && tileKey(dp) === prevKey) ||
@@ -609,5 +715,5 @@ export function stepDefense(s: GameState) {
         (d.rifles?.length ? ' Rifles issued: '+d.rifles.length+'.' : borrower ? ' ' + borrower.name + ' borrowed a pistol.' :
           moved ? ' ' + moved + ' moving to cover.' : ' Holding position.')});
   }
-  aid(s,d,defenders);
+  aid(s,d,defenders,enemies.length);
 }
