@@ -2,7 +2,7 @@ import { ChefHat, ChevronDown, Minus, Pause, Play, Plus } from 'lucide-react';
 import { getColonyIndex } from '../game/colonyIndex';
 import { getColonyPower } from '../game/engine';
 import {
-  dishes, ingredients, kitchenPlan, mealTarget, pantry, recipes, setKitchenOrder,
+  comfortNeed, dishes, ingredients, kitchenPlan, mealTarget, pantry, recipes, setKitchenOrder,
   type Dish, type KitchenOrder, type Menu,
 } from '../game/recipes';
 import type { GameState } from '../game/types';
@@ -32,6 +32,9 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
     !cooks.some(p=>!p.downed && p.roles.cook && p.priorities?.cook!==0)?
       'No cook on duty. Check Work Priorities.':plan.why;
   const prepared=s.campLife?.meals??[];
+  const priority=cooks.filter(p=>comfortNeed(s,p));
+  const porridge=recipes.porridge;
+  const relief=porridge.care!;
   const update=(patch:Partial<KitchenOrder>)=>{
     if(setKitchenOrder(s,{menu,target:order?.target??Math.min(100,mealTarget(s)),paused:order?.paused??false,...patch})) onChange();
   };
@@ -54,14 +57,19 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
       <div role="group" aria-label="Recipe" className="ko-menu">
         <button type="button" aria-pressed={menu==='auto'} onClick={()=>select('auto')}>
           <strong>Auto menu</strong>
-          <span>Keep two meals ready, then rotate specials. Fall back to everyday meals when needed.</span>
+          <span>Keep two meals ready, then rotate specials. Ember porridge is by request only.</span>
         </button>
         {dishes.map(id=>{
           const ready=prepared.filter(m=>m.dish===id).length;
-          return <button type="button" key={id} aria-pressed={id===menu} onClick={()=>select(id)}>
+          return <button type="button" key={id} className={id==='porridge'?'ko-care':undefined} aria-pressed={id===menu} onClick={()=>select(id)}>
             <strong>{recipes[id].name}{ready>0 && id!=='standard' && <em>{ready} ready</em>}</strong>
             <span>{recipeCost(id)}</span>
             <span>{effect(id)}</span>
+            {id==='porridge' && <>
+              <span>One bowl uses as much food as two everyday meals.</span>
+              <span>First choice for wounded or grieving diners. They get +{6+porridge.mood+relief.mood} mood and +{porridge.comfort+relief.comfort} comfort in total. No healing.</span>
+              <em>{priority.length?'Priority now · '+priority.map(p=>p.name).join(', '):'No priority diners right now.'}</em>
+            </>}
           </button>;
         })}
       </div>
@@ -85,8 +93,9 @@ export function KitchenOrders({state:s,onChange}:{state:GameState; onChange:()=>
         {short ? <p>{short}</p> : order && plan.dish ? <p>Next dish · {recipes[plan.dish].name}</p> :
           <p>House routine · Target follows crew size.</p>}
         {k?.latest && <p>Day {k.latest.day} · {k.latest.name} cooked {recipes[k.latest.dish].name.toLowerCase()}.</p>}
-        {k?.served && <p>Day {k.served.day} · {k.served.name} ate {recipes[k.served.dish].name.toLowerCase()}.</p>}
+        {k?.served && <p>Day {k.served.day} · {k.served.name} ate {recipes[k.served.dish].name.toLowerCase()}{k.served.care==='grief'?' while grieving':k.served.care==='injury'?' while wounded':''}.</p>}
       </div>
+      {menu==='porridge' && <p>Priority is checked when eating. A wound or critical injury, health below 80%, or active grief qualifies. If only porridge is left, anyone can eat it.</p>}
       <p>Orders apply to all campfires and stoves. Changes stop unfinished batches. A specific recipe waits for its ingredients. Mood lasts 110s.</p>
     </div>
   </details>;

@@ -1,10 +1,10 @@
-import { craftWeapon, setPawnPriority, stepSimulation } from '../src/game/engine';
+import { craftWeapon, equipColonistWeapon, setPawnPriority, stepSimulation } from '../src/game/engine';
 import { decodeTiles, exportCurrentProgress, migrateGameState } from '../src/game/storage';
 import { markGridDirty } from '../src/game/colonyIndex';
 import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { startHandsFree } from '../src/game/ai/living';
 import { benchSeconds, benchStatus, cancelWeaponOrder, orderBlock, queueWeapon, startWeaponOrder,
-  stepWeaponOrder, weaponQueue } from '../src/game/ai/weaponOrders';
+  fitBonus, fitPoints, fitsFor, stepWeaponOrder, weaponQueue } from '../src/game/ai/weaponOrders';
 import type { GameState, Pawn } from '../src/game/types';
 
 function fixture() {
@@ -143,6 +143,79 @@ export function runWeaponOrderTests() {
         !weaponQueue(s).length,'real utility dispatch and completion');
       check(s.resources.steel===68 && s.resources.wood===70,'actual simulation payment');
     }
-    return {assertions,detail:'Physical tabletop production, finite orders, atomic Armory transactions, pause, cancel and reload'};
+    {
+      const s=fixture(), [p,q]=s.pawns;
+      p.x=25.5; p.mood=95; p.skills.construction=10;
+      p.weapon=q.weapon='fists';
+      check(fitPoints(p)===6,'skilled and rested builder');
+      p.mood=28;
+      check(fitPoints(p)===4,'low mood affects finish');
+      p.rest=28;
+      check(fitPoints(p)===2,'fatigue affects finish');
+      p.mood=p.rest=95;
+      const hurt=structuredClone(p);
+      if(hurt.bodyParts) hurt.bodyParts.left_arm.hp=0;
+      else hurt.hp=.5*hurt.maxHp;
+      check(fitPoints(hurt)===4,'injury affects finish');
+      check(queueWeapon(s,'knife',true) && startWeaponOrder(s,p,1),'opt in to fitting');
+      work(s,p,benchSeconds('knife'));
+      check(!s.weaponStash?.knife && weaponQueue(s)[0].work>benchSeconds('knife') &&
+        s.resources.steel===80 && !s.weaponOrders?.fits,'extra time with no early marks');
+      const reload=(world:GameState)=>{
+        const data=JSON.parse(exportCurrentProgress(world));
+        return migrateGameState({...data,tiles:decodeTiles(data.encodedTiles)});
+      };
+      const saved=reload(s), [builder,friend]=saved.pawns;
+      check(weaponQueue(saved)[0]?.fitted,'longer order survives compact save');
+      work(saved,builder,5);
+      check(saved.weaponStash?.knife===1 && saved.resources.steel===68 &&
+        fitsFor(saved,'knife')[0]?.points===6 && !fitBonus(saved,builder),'single finished copy and atomic charge');
+      check(builder.practice?.skills.construction?.attempts===1 &&
+        builder.thoughts.some(t=>t.id==='bench_pride' && t.moodDelta===3),'practice and pride');
+      check(queueWeapon(saved,'knife') && startWeaponOrder(saved,builder,2),'standard order after fitting');
+      work(saved,builder,8);
+      check(saved.weaponStash?.knife===2 && fitsFor(saved,'knife').length===1 &&
+        builder.practice?.skills.construction?.attempts===1,'ordinary copies do not inherit finish or practice');
+      check(equipColonistWeapon(saved,builder.id,'knife',true) && fitBonus(saved,builder)===.06 &&
+        equipColonistWeapon(saved,friend.id,'knife',true) && !fitBonus(saved,friend),'one best piece equipped first');
+      check(!equipColonistWeapon(saved,builder.id,'rifle',true) && fitBonus(saved,builder)===.06,
+        'failed swap preserves equipment');
+      const restored=reload(saved),[owner,other]=restored.pawns;
+      check(fitBonus(restored,owner)===.06 && !fitBonus(restored,other),'ownership on reload');
+      owner.dead=true;
+      check(!fitBonus(restored,owner) && !fitsFor(restored,'knife').length,'dead owner does not release a phantom copy');
+      owner.dead=false;
+      check(equipColonistWeapon(restored,owner.id,'fists',true) && !fitBonus(restored,owner) &&
+        restored.weaponStash?.knife===1,'unequip clears bonus');
+      check(equipColonistWeapon(restored,other.id,'fists',true) &&
+        equipColonistWeapon(restored,other.id,'knife',true) && fitBonus(restored,other)===.06 &&
+        restored.weaponStash?.knife===1,'physical copy transfers');
+      check(cancelWeaponOrder(s,1) && !s.weaponOrders?.fits && !s.weaponStash?.knife,'no cancelled finish');
+    }
+    {
+      // 0.91 misses a standard knife at melee 5 (0.88) but hits with a precision fit (0.94).
+      const duel=(fitted:boolean)=>{
+        const s=fixture(), [p,target]=s.pawns;
+        p.x=25.5; p.mood=95; p.skills.construction=10; p.weapon='fists';
+        queueWeapon(s,'knife',fitted); startWeaponOrder(s,p,1); work(s,p,12);
+        equipColonistWeapon(s,p.id,'knife',true);
+        p.skills.melee=5; p.drafted=true; p.attackCooldown=0;
+        target.x=24.5; target.faction='raider'; target.attackCooldown=10;
+        s.pawns=[p,target]; s.simulation=undefined;
+        const hp=target.hp, rng=Math.random;
+        Math.random=()=>.91;
+        try { stepSimulation(s,1/30); } finally { Math.random=rng; }
+        return hp-target.hp;
+      };
+      check(duel(false)===0 && duel(true)>0,'real combat outcome changes at identical attack roll');
+    }
+    {
+      const s=fixture();
+      check(queueWeapon(s,'rifle',true),'fitted rifle request');
+      tick(s,40);
+      check(s.weaponStash?.rifle===1 && fitsFor(s,'rifle').length===1 &&
+        s.resources.steel===48 && s.resources.wood===72,'full fitted dispatch through simulation');
+    }
+    return {assertions,detail:'Physical tabletop orders, trade-offs, practice, equipment provenance, compact save and a controlled combat roll'};
   } finally { Math.random=random; }
 }

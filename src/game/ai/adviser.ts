@@ -20,15 +20,17 @@ const jobs = {
 type Job=keyof typeof jobs;
 type Option={job:Job;skill:number;priority:number;count:number};
 type Action={jobType:PawnJob['type'];score:number;reason:string;label:string};
-type Brief={day:number;crew:number;meals:number;raw:number;wood:number;steel:number;options:Option[]};
+export type Brief={day:number;crew:number;meals:number;raw:number;wood:number;steel:number;options:Option[]};
 type Session={grant:number; advice?:Advice};
+type Profile={skill:number;priority:number;rest:number;food:number};
 type Candidate={worker:Pawn;sites:Set<string>;policy:string};
+type Entry={worker:Pawn;sites:Tile[]};
 type Advice=Candidate & {
   job:Job; until:number; note:string;
   started?:{assignment:PawnJob;decision:string;plan:string};
   done?:string;
 };
-type Proposal={session:Session;time:number;fingerprint:string;request:string;candidates:Candidate[]};
+type Proposal={session:Session;time:number;fingerprint:string;request:string;candidates:Candidate[][];profiles:Profile[][]};
 const target=(t:Tile)=>JSON.stringify([t.x,t.y,t.blueprint?.projectId,t.blueprint?.structure,t.structure?.type,t.natural]);
 function permissions(s:GameState,p:Pawn,job:Job) {
   return JSON.stringify([s.autonomy?.policy,p.roles,p.priorities,job==='research'?s.research.activeTech:null,
@@ -88,7 +90,7 @@ function inspect(s:GameState) {
   const crew=s.pawns.filter(local);
   const brief:Brief={day:bounded(s.day),crew:bounded(crew.length),meals:bounded(meal),
     raw:bounded(raw_food),wood:bounded(wood),steel:bounded(steel),options:[]};
-  const choices:{worker:Pawn;sites:Tile[]}[]=[];
+  const choices:Entry[][]=[];
   if(calm(s))for(const job of Object.keys(jobs) as Job[]) {
     const [role,skill]=jobs[job];
     const workers=crew.filter(p=>available(s,p)&&p.roles[role]&&p.priorities?.[role]!==0);
@@ -98,19 +100,26 @@ function inspect(s:GameState) {
     if(!free.length)continue;
     const rank=(p:Pawn)=>p.priorities?.[role]??2;
     workers.sort((a,b)=>rank(a)-rank(b)||b.skills[skill]-a.skills[skill]);
+    // Keep peers at the best reachable priority. A skilled but lower-priority
+    // worker cannot leapfrog the player's work schedule.
+    const peers:Entry[]=[];
     for(const worker of workers) {
+      if(peers.length && rank(worker)!==rank(peers[0].worker))break;
       const sites=free.filter(t=>canColonyReach(s,worker.x,worker.y,t.x,t.y,true));
       if(!sites.length)continue;
-      const count=job==='cook'?Math.min(sites.length,Math.floor(raw_food/2)):sites.length;
-      brief.options.push({job,skill:bounded(worker.skills[skill]),priority:bounded(rank(worker)),count:bounded(count)});
-      choices.push({worker,sites});
-      break;
+      peers.push({worker,sites});
+      if(peers.length===6)break;
     }
+    if(!peers.length)continue;
+    const {worker,sites}=peers[0];
+    const count=job==='cook'?Math.min(sites.length,Math.floor(raw_food/2)):sites.length;
+    brief.options.push({job,skill:bounded(worker.skills[skill]),priority:bounded(rank(worker)),count:bounded(count)});
+    choices.push(peers);
   }
   // Keep worker identity and exact locations entirely local. Even a changed
   // target with the same aggregate count invalidates a pending reply.
-  const fingerprint=JSON.stringify([brief,s.research.activeTech,choices.map(c=>[c.worker.id,
-    c.sites.map(t=>[t.x,t.y,t.blueprint?.structure,t.structure?.type,t.natural])])]);
+  const fingerprint=JSON.stringify([brief,s.research.activeTech,
+    choices.map(([first])=>[first.worker.id,first.sites.map(target)])]);
   return {brief,choices,fingerprint};
 }
 
@@ -123,11 +132,26 @@ export function briefFor(s:GameState):Brief {
       session={grant};
       sessions.set(s,session);
     }
-    const candidates=choices.map(({worker,sites},i)=>({worker,sites:new Set(sites.map(target)),
-      policy:permissions(s,worker,brief.options[i].job)}));
-    proposals.set(brief,{session,time:s.gameTime,fingerprint,request:JSON.stringify(brief),candidates});
+    const candidates=choices.map((peers,i)=>peers.map(({worker,sites})=>({
+      worker,sites:new Set(sites.map(target)),policy:permissions(s,worker,brief.options[i].job),
+    })));
+    const profiles=choices.map((peers,i)=>peers.map(({worker})=>({
+      skill:bounded(worker.skills[jobs[brief.options[i].job][1]]),
+      priority:brief.options[i].priority,rest:bounded(worker.rest),food:bounded(worker.food),
+    })));
+    proposals.set(brief,{session,time:s.gameTime,fingerprint,request:JSON.stringify(brief),candidates,profiles});
   }
   return brief;
+}
+
+// An optional second tier. Never recompute positions when sending a brief
+// or interpreting a reply. Copies expose no game objects or personal details.
+export function crewFor(s:GameState,brief:Brief):Profile[][] {
+  const proposal=proposals.get(brief);
+  if(!proposal||proposal.session!==sessions.get(s)||proposal.session.grant!==s.living?.sessions||
+    !calm(s)||!(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=50)||
+    JSON.stringify(brief)!==proposal.request)return [];
+  return proposal.profiles.map(row=>row.map(profile=>({...profile})));
 }
 
 export function clearAdvice(s:GameState) {
@@ -135,29 +159,30 @@ export function clearAdvice(s:GameState) {
 }
 
 export function acceptAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
-  return accept(s,brief,choice,reason,false);
+  return accept(s,brief,choice,reason,false,0);
 }
 
 // A live reply may arrive after unrelated work changed the stock ledger or
 // reordered the menu. The index always denotes the original job.
-export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
-  return accept(s,brief,choice,reason,true);
+export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:string,worker=0):boolean {
+  return accept(s,brief,choice,reason,true,worker);
 }
 
-function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean) {
+function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number) {
   const proposal=proposals.get(brief);
   proposals.delete(brief);
   if(!proposal || proposal.session!==sessions.get(s) || proposal.session.grant!==s.living?.sessions ||
       !calm(s) || !(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=(live?50:30)) ||
-      !Number.isSafeInteger(choice) || choice<0 || typeof reason!=='string' || !reason.trim())return false;
+      !Number.isSafeInteger(choice) || choice<0 || !Number.isSafeInteger(worker) || worker<0 ||
+      typeof reason!=='string' || !reason.trim())return false;
   if(JSON.stringify(brief)!==proposal.request)return false;
   const option=brief.options[choice];
-  const candidate=proposal.candidates[choice];
+  const candidate=proposal.candidates[choice]?.[worker];
   if(!option||!candidate||candidate.policy!==permissions(s,candidate.worker,option.job))return false;
   const current=inspect(s);
   const index=current.brief.options.findIndex(o=>o.job===option.job);
-  const entry=current.choices[index];
-  if(!entry||entry.worker!==candidate.worker||!entry.sites.some(t=>candidate.sites.has(target(t))))return false;
+  const entry=current.choices[index]?.find(c=>c.worker===candidate.worker);
+  if(!entry||!entry.sites.some(t=>candidate.sites.has(target(t))))return false;
   if(!live&&proposal.fingerprint!==current.fingerprint)return false;
   if(live) {
     const now=current.brief;
@@ -188,7 +213,8 @@ function currentAdvice(s:GameState) {
 export function adviceLabel(s:GameState) {
   const a=currentAdvice(s);
   if(!a)return;
-  return a.done??(jobs[a.job][2]+(a.started?' in progress':' suggested')+' · '+a.note);
+  const status=a.done??(jobs[a.job][2]+(a.started?' in progress':' suggested')+' · '+a.note);
+  return a.worker.name+' · '+status;
 }
 
 // Re-rank only offers already made by the normal scheduler. No direct command,
@@ -205,8 +231,9 @@ export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
   if(!p.roles[role]||p.priorities?.[role]===0||
      (p.priorities?.[role]??2)>(p.priorities?.[competing]??2))return;
   const {brief,choices}=inspect(s);
-  const entry=choices[brief.options.findIndex(o=>o.job===a.job)];
-  if(entry?.worker!==p || a.policy!==permissions(s,p,a.job) ||
+  const peers=choices[brief.options.findIndex(o=>o.job===a.job)];
+  const entry=peers?.find(c=>c.worker===p);
+  if(!entry || a.policy!==permissions(s,p,a.job) ||
     !entry.sites.every(t=>a.sites.has(target(t))))return;
   offer.score=Math.min(78,offer.score+10);
   return (winner:Action)=>{

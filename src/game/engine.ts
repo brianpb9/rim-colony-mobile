@@ -7,7 +7,7 @@ import { recordStoveMeal, stoveDemand, withdrawAppliance } from './ai/powerPlan'
 import { cancelQuarry, stoneDelivered } from './ai/quarry';
 import { saveStraw, stepTailoring, warmth, wearLayer, workGearRate } from './character/wardrobe';
 import { introduce } from './ai/arrivals';
-import { stepWeaponOrder } from './ai/weaponOrders';
+import { fitBonus, onWeaponSwap, stepWeaponOrder } from './ai/weaponOrders';
 import { stepBurial, stopBurial, updateBurials } from './ai/burial';
 import { cancelOutfitMine, deliveredSteel, witnessHit, reviewReadiness } from './ai/readiness';
 import { finishStudy } from './ai/research';
@@ -2016,6 +2016,24 @@ export function hasLineOfSight(
   return true;
 }
 
+// A second resident can correct their aim from a recent shot at the same
+// threat. Only the target remembers the last call, never an entire squad.
+export function spottingBonus(s:GameState, shooter:Pawn, target:Pawn) {
+  const call=target.fireCall;
+  if (!call || call.from===shooter.id || !isCampColonist(shooter) || shooter.downed ||
+      shooter.mentalBreakUntil>s.gameTime || WEAPONS[shooter.weapon].melee ||
+      (target.faction!=='raider' && target.faction!=='animal') || target.downed || target.dead ||
+      call.time>s.gameTime || s.gameTime-call.time>1.6 || Math.hypot(target.x-call.x,target.y-call.y)>2.5) return 0;
+  const peer=s.pawns.find(p=>p.id===call.from);
+  if (!peer || !isCampColonist(peer) || peer.downed || peer.mentalBreakUntil>s.gameTime ||
+      Math.hypot(shooter.x-peer.x,shooter.y-peer.y)>10 ||
+      !hasLineOfSight(s,peer.x,peer.y,target.x,target.y) ||
+      !hasLineOfSight(s,shooter.x,shooter.y,target.x,target.y)) return 0;
+  const bond=s.relationships?.[shooter.id]?.[peer.id]?.status;
+  if (bond==='rival') return 0;
+  return (bond==='friend'||bond==='lover'||bond==='spouse') ? .13 : .085;
+}
+
 function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const w = WEAPONS[attacker.weapon];
   if (!w.melee && !hasLineOfSight(state, attacker.x, attacker.y, target.x, target.y)) {
@@ -2031,7 +2049,7 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const impair = getPawnImpairment(attacker);
 
   if (w.melee) {
-    const skillBonus = (attacker.skills.melee - 5) * 0.025;
+    const skillBonus = (attacker.skills.melee - 5) * 0.025 + fitBonus(state,attacker);
     const hitChance = Math.min(0.95, Math.max(0.35, (w.accuracy + skillBonus) * impair.accuracyMult));
     sound.play('hit');
     if (simulationRandom() <= hitChance) {
@@ -2054,13 +2072,19 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   );
   const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
   const cover = computeCoverBonus(state, target, attacker.x, attacker.y);
-  const skillBonus = (attacker.skills.shooting - 5) * 0.025;
-  const hitChance = Math.min(
-    0.94,
-    Math.max(0.18, (w.accuracy + skillBonus - cover * 0.55 - dist * 0.015) * impair.accuracyMult)
-  );
-
-  const willHit = simulationRandom() <= hitChance;
+  const skillBonus = (attacker.skills.shooting - 5) * 0.025 + fitBonus(state,attacker);
+  const assist=spottingBonus(state,attacker,target);
+  const base=w.accuracy + skillBonus - cover * 0.55 - dist * 0.015;
+  const chance=(bonus:number)=>Math.min(0.94,Math.max(0.18,(base+bonus)*impair.accuracyMult));
+  const roll=simulationRandom();
+  const willHit=roll<=chance(assist);
+  if (willHit && assist && roll>chance(0)) {
+    const spotter=state.pawns.find(p=>p.id===target.fireCall!.from);
+    if (spotter) addFloatingText(state,attacker.x,attacker.y-1.15,'Spotter · '+spotter.name,'#a0e9de');
+  }
+  if (isCampColonist(attacker) && (target.faction==='raider' || target.faction==='animal')) {
+    target.fireCall={from:attacker.id,time:state.gameTime,x:target.x,y:target.y};
+  }
   const isCrit = willHit && attacker.skills.shooting >= 8 && simulationRandom() < 0.18;
   const finalDmg = willHit ? (isCrit ? Math.round(w.damage * 1.6) : w.damage) : 0;
   if (isCrit) {
@@ -2532,6 +2556,11 @@ function findGroupSpawnSpot(
   return findNearestWalkable(state, baseX, baseY, faction);
 }
 
+export function veraRaidParty(raw:number,residents:number,turrets:number,traps:number) {
+  const strength=residents+turrets+Math.floor(traps/3);
+  return Math.min(raw,Math.max(1,strength+Math.floor(strength/2)));
+}
+
 export function triggerStorytellerEvent(
   state: GameState,
   forced?:
@@ -2679,7 +2708,14 @@ export function triggerStorytellerEvent(
       7,
       Math.max(1, Math.round((1 + state.day * 0.55 + wealthBonus) * dirDef.threatScaleMult))
     );
+    // Vera budgets a field team against living residents and real fortifications.
+    // Off-map residents still count, so dispatching scouts cannot shrink a raid.
+    // Keep the automaton, tactics, combat stats and finale on their own rules.
     let count = rawCount;
+    if (directorId==='vera' && state.difficulty==='chill' && state.day>6 && !state.shipLaunch.active) {
+      const residents=state.pawns.filter(p=>p.faction==='colony'&&!p.dead).length;
+      count=veraRaidParty(rawCount,residents,turrets,traps);
+    }
     if (state.day <= 6 && !state.shipLaunch.active) {
       const campCount = campColonists.length;
       let earlyCap = Math.max(1, campCount + 1);
@@ -5786,7 +5822,10 @@ export function equipColonistWeapon(state: GameState, pawnId: string, weapon: We
   if (weapon !== 'fists') {
     const avail = state.weaponStash[weapon] ?? 0;
     if (avail < 1) return false;
-    state.weaponStash[weapon] = avail - 1;
+  }
+  onWeaponSwap(state,pawn,weapon);
+  if (weapon !== 'fists') {
+    state.weaponStash[weapon] = state.weaponStash[weapon]! - 1;
   }
   if (pawn.weapon !== 'fists') {
     state.weaponStash[pawn.weapon] = (state.weaponStash[pawn.weapon] ?? 0) + 1;

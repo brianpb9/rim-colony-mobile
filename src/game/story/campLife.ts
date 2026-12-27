@@ -1,4 +1,4 @@
-import { recipes, type Dish } from '../recipes';
+import { recipes, servingIndex, type Dish } from '../recipes';
 import { handsFreeActive, emitLiving } from '../ai/living';
 import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getColonyIndex, markGridDirty } from '../colonyIndex';
@@ -318,9 +318,9 @@ export function cookedMeal(s: GameState, cook: Pawn, kitchen: Point, dish?:Dish)
 
 export function ateMeal(s: GameState, eater: Pawn) {
   const life = s.campLife;
-  if (!life?.meals.length || s.resources.meal >= life.meals.length) return;
+  if (!life?.meals.length) return;
   const a = life.arc;
-  const index = life.meals.findIndex(
+  const index = servingIndex(s,eater,life.meals,
     (m) => !mealHeld(s) || !a || m.cook !== a.cook || m.when < (a.asked ?? 0)
   );
   if (index < 0) return;

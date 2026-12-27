@@ -1,4 +1,4 @@
-import { acceptAdvice, acceptLiveAdvice, adviceLabel, briefFor, clearAdvice } from '../src/game/ai/adviser';
+import { acceptAdvice, acceptLiveAdvice, crewFor, adviceLabel, briefFor, clearAdvice } from '../src/game/ai/adviser';
 import { endHandsFree, startHandsFree } from '../src/game/ai/living';
 import { chooseUtilityJob } from '../src/game/ai/utility';
 import { markGridDirty } from '../src/game/colonyIndex';
@@ -204,6 +204,104 @@ export function runAdviserTests() {
       check(acceptLiveAdvice(s,b,i,why)===valid,'live response '+mode);
       if(valid)check(pick(s)==='cook'&&logs(s).length===1,'live selection '+mode);
     }
-    return {assertions,detail:'Local one-use strategic suggestions, paired harvest vs cooking, consent, crisis, stale data and receipts'};
+    function peers() {
+      const s=fresh(),other=structuredClone(s.pawns[0]);
+      other.id='peer-id';other.name='Confidential peer';other.y=21.5;
+      other.food=87.25;other.rest=83.81;other.skills.cooking=3;
+      s.pawns.push(other);
+      Object.assign(s.tiles[21][33],{zone:'grow',natural:'crop_rice',cropGrowth:1,naturalHp:30});
+      markGridDirty(s);
+      return s;
+    }
+    // Same priorities, same two workers, same two ripe crops, same campfire.
+    // A single worker index changes whose harvest gives way to kitchen work.
+    for(const selected of [0,1]) {
+      const s=peers(),b=briefFor(s),slot=b.options.findIndex(o=>o.job==='cook');
+      const roster=crewFor(s,b);
+      check(roster.length===b.options.length && roster[slot].length===2 &&
+        roster[slot][0].skill===b.options[slot].skill && roster[slot][1].skill===3 &&
+        roster[slot][1].rest===83 && roster[slot][1].food===87,'worker order and needs');
+      check(roster.every((row,i)=>row.every(w=>Object.keys(w).sort().join(',')==='food,priority,rest,skill'&&
+        Object.values(w).every(Number.isSafeInteger)&&w.priority===b.options[i].priority)),
+        'crew data minimization');
+      roster[slot][1].skill=500;
+      check(crewFor(s,b)[slot][1].skill===3&&!crewFor(s,structuredClone(b)).length,'shared writable profile');
+      const ok=selected?acceptLiveAdvice(s,b,slot,why,1):acceptLiveAdvice(s,b,slot,why);
+      check(ok&&!crewFor(s,b).length,'rejected worker or exposed consumed request');
+      const [first,second]=s.pawns;
+      const chosen=s.pawns[selected],other=s.pawns[1-selected];
+      check(adviceLabel(s)?.includes(chosen.name)&&adviceLabel(s)?.includes('suggested')&&
+        !JSON.stringify(roster).includes(chosen.name),'local name on pending suggestion');
+      runWithClock(s.simulation!,()=>{
+        chooseUtilityJob(s,first,20,false);
+        chooseUtilityJob(s,second,20,false);
+      });
+      check(chosen.job.type==='cook'&&other.job.type==='harvest'&&
+        logs(s)[0]?.actor===chosen.id&&logs(s)[0].alternative==='Harvesting',
+        'did not respect chosen worker '+selected);
+      check(adviceLabel(s)?.includes(chosen.name)&&adviceLabel(s)?.includes('in progress'),
+        'local name on active suggestion');
+      for(let n=0;n<300&&!chosen.lifeStats?.mealsCooked;n++)stepSimulation(s,1/30);
+      check(chosen.lifeStats?.mealsCooked===1&&!other.lifeStats?.mealsCooked&&s.resources.meal===7&&
+        logs(s).length===2&&logs(s)[1].actor===chosen.id&&logs(s)[1].decision===logs(s)[0].id,
+        'wrong worker or no physical result '+selected);
+    }
+    {
+      const s=peers();
+      for(let i=0;i<9;i++)s.pawns.push({...structuredClone(s.pawns[1]),id:'candidate-'+i});
+      const b=briefFor(s);
+      check(crewFor(s,b).every(list=>list.length===6),'more than six candidates');
+    }
+    for(const mode of ['priority','disabled','tired','hungry','downed','drafted','away','study','vacancy','blocked']) {
+      const s=peers(),other=s.pawns[1];
+      switch(mode) {
+        case 'priority':other.priorities!.cook=3;break;
+        case 'disabled':other.roles.cook=false;break;
+        case 'tired':other.rest=20;break;
+        case 'hungry':other.food=30;break;
+        case 'downed':other.downed=true;break;
+        case 'drafted':other.drafted=true;break;
+        case 'away':other.awayOnExpeditionId='expedition';break;
+        case 'study':other.aim={skill:'growing',guided:true,until:s.gameTime+30};break;
+        case 'vacancy':other.vacancy={id:'friend',until:s.gameTime+30};break;
+        case 'blocked':
+          other.x=15.5;other.y=14.5;
+          for(const [x,y] of [[14,14],[16,14],[15,13],[15,15]])
+            s.tiles[y][x].structure={type:'stone_wall',hp:90,maxHp:90};
+          markGridDirty(s);break;
+      }
+      const b=briefFor(s),slot=b.options.findIndex(o=>o.job==='cook');
+      check((crewFor(s,b)[slot]?.length??0)<2&&!acceptLiveAdvice(s,b,slot,why,1),
+        'unsafe or lower priority peer '+mode);
+    }
+    for(const mode of ['swapped','replaced','priority changed','higher priority','claimed','fire','fraction','negative','unlisted']) {
+      const s=peers(),other=s.pawns[1],b=briefFor(s),slot=b.options.findIndex(o=>o.job==='cook');
+      check(crewFor(s,b)[slot].length===2,'missing second candidate '+mode);
+      let index=1;
+      switch(mode) {
+        case 'swapped':s.pawns.reverse();other.skills.cooking=5;break;
+        case 'replaced':s.pawns[1]=structuredClone(other);break;
+        case 'priority changed':other.priorities!.cook=1;break;
+        case 'higher priority':s.pawns[0].priorities!.cook=1;break;
+        case 'claimed':s.pawns[0].job={type:'cook',targetX:29,targetY:20,label:'Cooking'};break;
+        case 'fire':s.tiles[19][31].fire=1;markGridDirty(s);break;
+        case 'fraction':index=.5;break;
+        case 'negative':index=-1;break;
+        case 'unlisted':index=2;break;
+      }
+      const accepted=acceptLiveAdvice(s,b,slot,why,index);
+      if(mode==='swapped') {
+        check(accepted&&pick(s)==='cook'&&logs(s)[0]?.actor===other.id,
+          'rank change substituted a different worker');
+      } else check(!accepted&&!logs(s).length,'accepted stale worker '+mode);
+    }
+    {
+      const s=peers(),b=briefFor(s),slot=b.options.findIndex(o=>o.job==='cook');
+      check(acceptLiveAdvice(s,b,slot,why,1),'emergency setup');
+      s.tiles[20][31].fire=1;markGridDirty(s);
+      runWithClock(s.simulation!,()=>chooseUtilityJob(s,s.pawns[1],20,false));
+      check(s.pawns[1].job.type==='firefight'&&!logs(s).length,'worker suggestion overrode a fire');
+    }
+    return {assertions,detail:'Local one-use suggestions, anonymous peers, changed worker and completed job, consent, safety and stale data'};
   } finally {Math.random=random;}
 }

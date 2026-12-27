@@ -17,6 +17,21 @@ const anchor = (s: GameState) => {
   return campAnchor(s,idx.structureTiles.campfire,idx.stockpileTiles);
 };
 
+// Permission applies to travel only. The site must still be inside the
+// player's work area. Loading, revoking or renewing a mandate cancels it.
+const recoveryTrips=new WeakMap<GameState,number>();
+export function remoteRecovery(s:GameState) {
+  return handsFreeActive(s) && recoveryTrips.has(s) && recoveryTrips.get(s)===s.living?.sessions;
+}
+export function permitRecovery(s:GameState,allow:boolean) {
+  if(allow && handsFreeActive(s)) recoveryTrips.set(s,s.living!.sessions);
+  else recoveryTrips.delete(s);
+}
+export function outsideRecoveryArea(s:GameState,p:Pawn) {
+  const t=tileAt(s,p);
+  return !!t && distance(anchor(s),t)>(s.autonomy?.policy.radius??0);
+}
+
 export function unburiedResident(p: Pawn) {
   return p.faction==='colony' && p.dead && !p.buried && isAtCamp(p);
 }
@@ -42,7 +57,7 @@ function available(s: GameState,p: Pawn,body: Pawn) {
 
 function validSite(s: GameState, p: Pawn, t: Tile, earth: boolean) {
   if (t.blueprint || t.fire || t.designation!=='none' || s.pawns.some(c=>otherWorker(p,c) &&
-      c.job.type!=='idle' && c.job.targetX===t.x && c.job.targetY===t.y)) return false;
+      (p.job.type==='bury'?c.job.type==='bury':c.job.type!=='idle') && c.job.targetX===t.x && c.job.targetY===t.y)) return false;
   if (!earth) return t.structure?.type==='grave' && !t.structure.buriedName &&
     !s.pawns.some(c=>c.id===t.structure?.claimedBy && otherWorker(p,c));
   if (!handsFreeActive(s) || t.structure || t.zone!=='none' || t.zonePolicy || t.natural!=='none' ||
@@ -53,7 +68,7 @@ function validSite(s: GameState, p: Pawn, t: Tile, earth: boolean) {
   return !light?.shortcutTiles?.some(a=>a.x===t.x && a.y===t.y) &&
     !(light?.lampX===t.x && light.lampY===t.y) && !(light?.secondLampX===t.x && light.secondLampY===t.y) &&
     !s.groundItems.some(item=>tileAt(s,item)===t) &&
-    !s.pawns.some(c=>c!==p && !c.dead && isAtCamp(c) && tileAt(s,c)===t) &&
+    (p.job.type==='bury' || !s.pawns.some(c=>c!==p && !c.dead && isAtCamp(c) && tileAt(s,c)===t)) &&
     !s.autonomy?.projects.some(q=>q.site?.x===t.x && q.site.y===t.y && q.status!=='cancelled');
 }
 
@@ -62,7 +77,7 @@ function validSite(s: GameState, p: Pawn, t: Tile, earth: boolean) {
 function passable(s: GameState, at: Point, earth: boolean) {
   const t=tileAt(s,at);
   return t && isTileWalkable(t) && !t.fire && !getColonyIndex(s).fireTiles.some(f=>distance(f,t)<=2) && (!earth ||
-    (t.terrain!=='water' && distance(anchor(s),t)<=(s.autonomy?.policy.radius??0)));
+    remoteRecovery(s) || distance(anchor(s),t)<=(s.autonomy?.policy.radius??0));
 }
 function route(s: GameState, from: Point, to: Point, earth: boolean) {
   if (!passable(s,from,earth) || !passable(s,to,earth)) return;
@@ -141,6 +156,8 @@ export function stepBurial(s: GameState,p: Pawn,dt: number,workMult=1) {
   if (distance(p,goal)>.1 || distance(body,goal)>.1) return stopBurial(p);
   j.progress=(j.progress??0)+dt*workMult;
   if (j.progress<(earth?8:3)) return;
+  // A visitor crossing the plot does not erase digging progress.
+  if (earth && s.pawns.some(c=>c!==p && !c.dead && isAtCamp(c) && tileAt(s,c)===t)) return;
   if (earth) t.structure={type:'grave',earthGrave:true,hp:40,maxHp:40};
   if (!t.structure) return stopBurial(p);
   body.buried=true;

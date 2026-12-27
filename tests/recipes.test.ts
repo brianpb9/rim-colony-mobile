@@ -2,7 +2,7 @@ import { chooseUtilityJob } from '../src/game/ai/utility';
 import { getColonyIndex,markGridDirty } from '../src/game/colonyIndex';
 import { applyDamageToPawn, spendResources, stepSimulation } from '../src/game/engine';
 import { createInitialGameState,generateStartingCrew } from '../src/game/mapGen';
-import { gatherIngredient,kitchenPlan,pantry,recipes,setKitchenOrder, type Dish, type Menu } from '../src/game/recipes';
+import { comfortNeed,gatherIngredient,kitchenPlan,pantry,recipes,servedDish,servingIndex,setKitchenOrder, type Dish, type Menu } from '../src/game/recipes';
 import { runWithClock } from '../src/game/simulation';
 import { saveCopy,loadSaveSlot,deleteSaveSlot } from '../src/game/storage';
 import type {GameState} from '../src/game/types';
@@ -72,7 +72,7 @@ export function runRecipeTests() {
     s.resources.raw_food=20;
     check(!kitchenPlan(s).dish && pantry(s).meat===0,'withdrawn ingredients reappeared after restocking');
   }
-  for(const id of ['riceBowl','berryCakes','stew','standard'] as Dish[]) {
+  for(const id of ['riceBowl','berryCakes','stew','standard','porridge'] as Dish[]) {
     const s=setup(),p=s.pawns[0],r=recipes[id];
     if (id==='standard') s.resources.raw_food=2;
     else for (const ing of ['rice','berries','meat'] as const) gatherIngredient(s,ing,r.use[ing]??0);
@@ -148,5 +148,88 @@ export function runRecipeTests() {
     spendResources(s,{meal:1});
     check(eat(s)?.moodDelta===10 && s.kitchen?.served?.dish==='berryCakes','sale retired the wrong serving');
   }
-  return {assertions,detail:'Ingredient provenance, kitchen bills, interruption, save/reload, receipts, serving effects, default routine'};
+  {
+    // One real harvest and one paid batch. Branch the same saved serving,
+    // changing only the diner's condition or competing stock.
+    const s=setup(),cook=s.pawns[0];
+    cook.roles.grower=true;
+    if (cook.priorities) cook.priorities.grower=1;
+    const plot=getColonyIndex(s).growTiles[0];
+    for (const natural of ['crop_rice','berry_bush'] as const) {
+      plot.natural=natural;plot.cropGrowth=1;plot.designation='harvest';markGridDirty(s);
+      cook.x=plot.x+.5;cook.y=plot.y+.5;
+      cook.job={type:'harvest',targetX:plot.x,targetY:plot.y,label:'Picking',progress:1.19};
+      run(s,2);
+    }
+    cook.roles.grower=false;
+    const fire=getColonyIndex(s).structureTiles.campfire![0];
+    cook.x=fire.x+.5;cook.y=fire.y+1.5;cook.path=[];
+    check(s.resources.raw_food===11 && pantry(s).rice===6 && pantry(s).berries===5,'harvest not credited');
+    s.resources.meal=2;
+    order(s,'auto',5);
+    check(kitchenPlan(s).dish!=='porridge','auto spent a double portion');
+    s.resources.meal=0;
+    order(s,'porridge');
+    check(chooseUtilityJob(s,cook,20,true) && cook.job.dish==='porridge','porridge not assigned');
+    run(s,190);
+    check(s.resources.meal===1 && s.resources.raw_food===7 && pantry(s).rice===4 && pantry(s).berries===3,
+      'two rice and two berries should yield exactly one bowl');
+    check(!s.kitchen?.served && !cook.thoughts.some(t=>t.id==='ate_meal'),'effect before serving');
+    const count=(state:GameState)=>state.campLife!.meals.filter(m=>m.dish==='porridge').length;
+    const initial=cook.comfort;
+    check(!servedDish(s,cook,'porridge') && !s.kitchen?.served && cook.comfort===initial,
+      'no debit should give no relief');
+    const held=reload(s);
+    held.resources.meal--;
+    held.pawns[0].hp*=.7;
+    check(servingIndex(held,held.pawns[0],held.campLife!.meals,()=>false)===-1,'reserved supper taken');
+    for (const flag of ['downed','dead','away'] as const) {
+      const person=structuredClone(held.pawns[0]);
+      if (flag==='away') person.awayOnExpeditionId='trip';
+      else person[flag]=true;
+      check(!comfortNeed(held,person),'ineligible priority diner '+flag);
+    }
+    for (const condition of ['healthy','injury','grief','both','expired','arm'] as const) {
+      const x=reload(s),p=x.pawns[0];
+      check(count(x)===1 && x.kitchen?.order?.menu==='porridge','saved bowl lost');
+      p.comfort=40;
+      if (condition==='injury'||condition==='both') p.hp=p.maxHp*.7;
+      if (condition==='arm') p.bodyParts!.right_arm.status='wounded';
+      if (condition==='grief'||condition==='both'||condition==='expired') p.memories=[{
+        id:'loss',kind:'witnessed_death',day:x.day,moodDelta:-12,opinionDelta:0,
+        expiresAt:x.gameTime+(condition==='expired'?-1:50),summary:'Lost a friend.'}];
+      const hp=p.hp,care=condition!=='healthy'&&condition!=='expired';
+      check(!!comfortNeed(x,p)===care,'wrong eligibility '+condition);
+      const thought=eat(x);
+      check(thought?.moodDelta===(care?13:7) && Math.abs(p.comfort-(care?51:43))<.1,
+        'incorrect relief '+condition);
+      check(p.hp===hp && count(x)===0 && x.resources.meal===0 && p.thoughts.filter(t=>t.id==='ate_meal').length===1,
+        'healing or duplicate relief '+condition);
+      check(!!reload(x).kitchen?.served?.care===care,'lost serving history '+condition);
+      if (care) {
+        x.resources.meal=1;
+        check(eat(x)?.moodDelta===6 && count(x)===0,'ordinary meal inherited relief');
+      }
+    }
+    for (const hurt of [false,true]) {
+      const x=reload(s);
+      x.resources.meal++; // one anonymous ration from a delivery
+      const p=x.pawns[0];
+      if (hurt) p.hp=p.maxHp*.7;
+      check(eat(x)?.moodDelta===(hurt?13:6) && count(x)===(hurt?0:1) && x.resources.meal===1,
+        'wrong diner took the priority bowl');
+    }
+    const mixed=reload(s);
+    order(mixed,'riceBowl',2);
+    chooseUtilityJob(mixed,mixed.pawns[0],20,true);
+    run(mixed,180);
+    check(mixed.resources.meal===2 && count(mixed)===1 && eat(mixed)?.moodDelta===8 && count(mixed)===1,
+      'healthy diner took porridge ahead of another prepared meal');
+    mixed.pawns[0].hp*=.7;
+    check(eat(mixed)?.moodDelta===13 && !count(mixed) && !mixed.resources.meal,'mixed meal priority failed');
+    const sold=reload(s);
+    spendResources(sold,{meal:1});sold.resources.meal=1;sold.pawns[0].hp*=.7;
+    check(eat(sold)?.moodDelta===6 && !count(sold),'sold bowl gave relief');
+  }
+  return {assertions,detail:'Serving priority and comfort, ingredient provenance, kitchen bills, interruption, save/reload, receipts, serving effects, default routine'};
 }

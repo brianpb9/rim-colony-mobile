@@ -1,19 +1,68 @@
 import { WEAPONS } from '../constants';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
-import { addFloatingText, craftWeapon, movePawnAlongPath } from '../engine';
+import { addFloatingText, addThought, craftWeapon, getPawnImpairment, movePawnAlongPath } from '../engine';
 import { findPath, isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn, ResourceType, Tile, WeaponType } from '../types';
+import { learnFromWork } from '../social/learning';
 import { emitLiving } from './living';
 
 export const ORDER_LIMIT = 5;
 export const recipes = Object.values(WEAPONS).filter(w => w.craftCost);
-export type WeaponOrder = { id: number; weapon: WeaponType; work: number; decision?: string };
-export type WeaponOrders = { serial: number; items: WeaponOrder[] };
+export type WeaponOrder = { id: number; weapon: WeaponType; work: number; fitted?: boolean; decision?: string };
+export type WeaponOrders = { serial: number; items: WeaponOrder[]; fits?: Fit[] };
+type Fit = { id: number; weapon: WeaponType; maker: string; holder?: string; points: 2 | 4 | 6 };
 
-export function benchSeconds(weapon: WeaponType) {
+// The finishing builder sets the grade before earning practice for this piece.
+export function fitPoints(p: Pawn): Fit['points'] {
+  const score = p.skills.construction * getPawnImpairment(p).workMult +
+    (p.rest >= 65 ? 1 : p.rest < 40 ? -2 : 0) + (p.mood >= 70 ? 1 : p.mood < 40 ? -2 : 0);
+  return score >= 11 ? 6 : score >= 7 ? 4 : 2;
+}
+
+export const fitLabel = (points: Fit['points']) =>
+  (points === 6 ? 'Precision' : points === 4 ? 'Balanced' : 'Hand-fit') + ' · +' + points + ' accuracy';
+
+// Marks describe existing weapons, never extra inventory. Validate old/imported
+// data against both the owner and the number actually present in the stash.
+export function fitsFor(s: GameState, weapon: WeaponType): Fit[] {
+  const q = s.weaponOrders;
+  if (!Array.isArray(q?.fits) || !Number.isSafeInteger(q.serial) || !recipes.some(r => r.id === weapon)) return [];
+  const ids = new Set<number>();
+  const holders = new Set<string>();
+  let stored = s.weaponStash?.[weapon] ?? 0;
+  return q.fits.filter(f => {
+    if (!f || !Number.isSafeInteger(f.id) || f.id <= 0 || f.id > q.serial || ids.has(f.id) ||
+        typeof f.maker !== 'string' || ![2,4,6].includes(f.points)) return false;
+    ids.add(f.id);
+    if (f.weapon !== weapon) return false;
+    if (f.holder === undefined) return stored-- > 0;
+    if (holders.has(f.holder) || !s.pawns.some(p => p.id === f.holder && p.faction === 'colony' &&
+        !p.dead && p.weapon === weapon)) return false;
+    holders.add(f.holder);
+    return true;
+  }).sort((a,b) => b.points - a.points);
+}
+
+export function fitBonus(s: GameState, p: Pawn) {
+  if (!s.weaponOrders?.fits?.length || p.dead || p.faction !== 'colony') return 0;
+  return (fitsFor(s,p.weapon).find(f => f.holder === p.id)?.points ?? 0) / 100;
+}
+
+// Called after availability is checked, before the atomic stash transfer.
+// An equipped copy keeps its mark through borrowing, returns and save/load.
+export function onWeaponSwap(s: GameState, p: Pawn, incoming: WeaponType) {
+  if (!s.weaponOrders?.fits?.length || incoming === p.weapon) return;
+  const outgoing = fitsFor(s,p.weapon).find(f => f.holder === p.id);
+  const best = fitsFor(s,incoming).find(f => f.holder === undefined);
+  if (outgoing) delete outgoing.holder;
+  if (best) best.holder = p.id;
+}
+
+export function benchSeconds(weapon: WeaponType, fitted = false) {
   const cost = WEAPONS[weapon].craftCost;
-  return 3 + Math.ceil(((cost?.wood ?? 0) + (cost?.steel ?? 0)) / 6);
+  const seconds = 3 + Math.ceil(((cost?.wood ?? 0) + (cost?.steel ?? 0)) / 6);
+  return fitted ? Math.ceil(seconds * 1.75) : seconds;
 }
 
 export function price(weapon: WeaponType) {
@@ -26,7 +75,7 @@ export function weaponQueue(s: GameState) {
   if (!q || !Number.isSafeInteger(q.serial) || q.serial < 0 || !Array.isArray(q.items) ||
       q.items.length > ORDER_LIMIT || !q.items.every((o, i) => o && Number.isSafeInteger(o.id) &&
         o.id > (i ? q.items[i-1].id : 0) && o.id <= q.serial && recipes.some(r => r.id === o.weapon) &&
-        Number.isFinite(o.work) && o.work >= 0 && o.work < benchSeconds(o.weapon))) return [];
+        (o.fitted === undefined || typeof o.fitted === 'boolean') && Number.isFinite(o.work) && o.work >= 0 && o.work < benchSeconds(o.weapon, o.fitted))) return [];
   return q.items;
 }
 
@@ -70,12 +119,13 @@ export function orderBlock(s: GameState, weapon: WeaponType) {
   return tables(s).length ? '' : 'Build a Dining Table under Furniture first.';
 }
 
-export function queueWeapon(s: GameState, weapon: WeaponType) {
+export function queueWeapon(s: GameState, weapon: WeaponType, fitted = false) {
   if (orderBlock(s, weapon)) return false;
   const items = weaponQueue(s);
   const serial = (items === s.weaponOrders?.items ? s.weaponOrders.serial : 0) + 1;
   if (!Number.isSafeInteger(serial)) return false;
-  s.weaponOrders = { serial, items: [...items, { id: serial, weapon, work: 0 }] };
+  s.weaponOrders = { ...(items === s.weaponOrders?.items ? s.weaponOrders : {}), serial,
+    items: [...items, { id: serial, weapon, work: 0, ...(fitted ? { fitted } : {}) }] };
   for (const p of s.pawns) if (p.job.type === 'idle' && p.roles.builder && availableForAssignment(s,p)) {
     p.idleWaitUntil = 0;
   }
@@ -113,7 +163,8 @@ export function benchStatus(s: GameState, order: WeaponOrder) {
   const sites = tables(s);
   if (!sites.length) return 'Waiting for a Dining Table.';
   const p = benchWorker(s, order.id);
-  if (p) return p.name + (p.path.length ? ' is walking to the table.' : ' is crafting.');
+  if (p) return p.name + (p.path.length ? ' is walking to the table.' : ' is crafting.') +
+    (order.fitted ? ' Expected finish: ' + fitLabel(fitPoints(p)) + '.' : '');
   if (!s.pawns.some(q => builder(s,q))) return 'Enable Building for a colonist.';
   if (!s.pawns.some(q => safe(s,q))) return 'Waiting for a safe shift.';
   if (!sites.some(t => free(s,t))) return 'Waiting for a free table.';
@@ -139,7 +190,7 @@ export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
     if (!path.length && !near(p,t)) continue;
     p.path = path;
     p.job = { type:'craft_weapon', weaponOrder:id, label:'Making ' + WEAPONS[o.weapon].name,
-      targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon) };
+      targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon, o.fitted) };
     o.decision = emitLiving(s,{kind:'decision',plan:orderPlan(o),actor:p.id,x:t.x,y:t.y,
       text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the table.', why:'The player ordered it.',
       next:'Use ' + price(o.weapon) + ' and store it in the Armory.'});
@@ -165,7 +216,7 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
   }
   p.path = [];
   const work = o.work + dt * rate * (1 + .035 * p.skills.construction);
-  if (work < benchSeconds(o.weapon)) {
+  if (work < benchSeconds(o.weapon, o.fitted)) {
     o.work = j.progress = work;
     return;
   }
@@ -176,7 +227,17 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
   queue.shift();
   stop(p);
   const name = WEAPONS[o.weapon].name;
+  let finish = '';
+  if (o.fitted) {
+    const points = fitPoints(p);
+    const q = s.weaponOrders!;
+    if (!Array.isArray(q.fits)) q.fits = [];
+    q.fits.push({id:o.id, weapon:o.weapon, maker:p.name, points});
+    finish = ' ' + fitLabel(points) + '.';
+    learnFromWork(s,p,'construction',.30,'fit-' + o.weapon);
+    addThought(p,'bench_pride','Proud of my ' + name,points / 2,120,s.gameTime);
+  }
   addFloatingText(s,p.x,p.y-.5,'+1 ' + name,'#fbbf24');
   emitLiving(s,{kind:'effect',plan:orderPlan(o),decision:o.decision,actor:p.id,x:t.x,y:t.y,
-    text:p.name + ' stored a ' + name + ' in the Armory.',before:String(before),after:String(before + 1)});
+    text:p.name + ' stored a ' + name + ' in the Armory.' + finish,before:String(before),after:String(before + 1)});
 }

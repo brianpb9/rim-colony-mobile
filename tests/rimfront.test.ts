@@ -1,3 +1,4 @@
+import { runWorkCapacityTests } from './workCapacity.test';
 import { runAdviserTests } from './adviser.test';
 import { runLandscapeTests } from './landscape.test';
 import { runSuccessionTests } from './succession.test';
@@ -5559,6 +5560,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 81 (Optional adviser)', fn: () => withSeededRandom(8100, () => {
     const r = runAdviserTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 82 (Work capacity)', fn: () => withSeededRandom(8200, () => {
+    const r = runWorkCapacityTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

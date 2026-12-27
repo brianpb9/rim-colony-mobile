@@ -1,4 +1,4 @@
-import { startBurial, stepBurial, updateBurials } from '../src/game/ai/burial';
+import { permitRecovery, remoteRecovery, startBurial, stepBurial, updateBurials } from '../src/game/ai/burial';
 import { endHandsFree, startHandsFree } from '../src/game/ai/living';
 import { chooseUtilityJob } from '../src/game/ai/utility';
 import { getColonyIndex, isTileEnclosed, markGridDirty } from '../src/game/colonyIndex';
@@ -349,6 +349,38 @@ export function runBurialTests() {
       check(String(porter.job.type)==='bury','previous threat or idle cooldown did not strand a free grave');
       run(s,24);
       check(body.buried && graves(s).length===1,'safe work resumes after emergency');
+    }
+    {
+      const {s,porter,body,marker,other}=camp(true);
+      s.tiles[marker.y][Math.floor(body.x)].terrain='water';
+      markGridDirty(s);
+      check(startBurial(s,porter),'recover from walkable shallow water');
+      advanceTo(s,porter,'inter');
+      const site=s.tiles[porter.job.targetY!][porter.job.targetX!];
+      check(site.terrain!=='water'&&porter.job.burialPhase==='inter','only dig on dry ground');
+      other.job={type:'socialize',targetX:site.x,targetY:site.y,label:'Visiting'};
+      other.x=site.x+.5; other.y=site.y+.5;
+      for(let i=0;i<270;i++)stepBurial(s,porter,1/30);
+      check(!body.buried&&porter.job.burialPhase==='inter'&&(porter.job.progress??0)>=8,'passing friend cannot reset digging or be built over');
+      other.x+=2;stepBurial(s,porter,1/30);
+      check(body.buried&&site.structure?.buriedName===body.name,'complete once visitor leaves');
+    }
+    {
+      const {s,porter,body,marker}=camp(true);
+      body.x=marker.x+27.5;
+      check(!startBurial(s,porter),'do not cross the work limit without a grant');
+      permitRecovery(s,true);
+      check(startBurial(s,porter)&&remoteRecovery(s),'one recovery permission enables distant pickup');
+      check(Math.hypot(porter.job.targetX!-marker.x-5,porter.job.targetY!-marker.y+1)<=16,'dig inside work area');
+      check(!remoteRecovery(structuredClone(s)),'permission stays local');
+      permitRecovery(s,false);stepBurial(s,porter,1/30);
+      check(porter.job.type==='idle'&&!body.buried,'revocation stops distant pickup');
+      permitRecovery(s,true);
+      check(startBurial(s,porter),'restart authorized trip');
+      for(let i=0;i<60*30&&!body.buried;i++)stepBurial(s,porter,1/30);
+      check(body.buried,'distant resident actually laid to rest');
+      endHandsFree(s);startHandsFree(s);
+      check(!remoteRecovery(s),'replacement mandate cannot inherit distant permissions');
     }
     return {assertions,detail:'Physical carry, graves, interrupted funerals, local odor and sole survivor'};
   } finally { Math.random=saved; }

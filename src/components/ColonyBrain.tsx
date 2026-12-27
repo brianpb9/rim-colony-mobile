@@ -1,11 +1,23 @@
-import { useEffect, useReducer, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import type { GameState } from '../game/types';
-import { acceptAdvice, acceptLiveAdvice, adviceLabel, briefFor, clearAdvice } from '../game/ai/adviser';
+import { acceptAdvice, acceptLiveAdvice, adviceLabel, briefFor, clearAdvice, crewFor } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 
-type Model='default'|'gpt-6.2-sol';
+const models={'gpt-6.2-sol':'GPT-6.2 Sol','gpt-6-luna':'GPT-6 Luna',default:'Account default'};
+type Model=keyof typeof models;
+type Roles={leader:Model;members:Model|'local'};
+const preferences='rimfront.council.models.v1';
+const isModel=(m:unknown):m is Model=>typeof m==='string'&&Object.hasOwn(models,m);
+function loadRoles():Roles {
+  try {
+    const r=JSON.parse(localStorage.getItem(preferences)??'null');
+    if(isModel(r?.leader)&&(r?.members==='local'||isModel(r?.members)))return {leader:r.leader,members:r.members};
+  } catch { /* private storage */ }
+  return {leader:'gpt-6.2-sol',members:'gpt-6-luna'};
+}
 type Session={
-  model:Model; grant:number; next:number; count:number; note:string;
+  roles:Roles; grant:number; next:number; count:number; note:string;
+  report?:string; crewNote?:string;
   request?:AbortController;
 };
 const running=new WeakMap<GameState,Session>();
@@ -44,13 +56,15 @@ export function councilTick(s:GameState){
   }
   const req=new AbortController();
   link.request=req;
-  link.count++;
-  link.note='Asking Codex about '+brief.options.map(o=>o.job).join(', ')+'…';
+  delete link.report;delete link.crewNote;
+  link.note='Choosing a shift from '+brief.options.map(o=>o.job).join(', ')+'…';
   link.next=performance.now()+300000;
-  const timer=setTimeout(()=>req.abort(),35000);
+  const timer=setTimeout(()=>req.abort(),70000);
+  const {leader,members}=link.roles;
+  const options=members==='local'?{}:{members,crewOptions:crewFor(s,brief)};
   void fetch('/brain',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
     signal:req.signal,headers:{'Content-Type':'application/json','X-RimFront':'council-v1'},
-    body:JSON.stringify({...brief,model:link.model})})
+    body:JSON.stringify({...brief,model:leader,...options})})
     .then(async res=>{
       if(res.status===429){
         link.note='Council limit reached. Local AI continues. Try again later.';
@@ -58,11 +72,16 @@ export function councilTick(s:GameState){
         return;
       }
       if(!res.ok)throw Error('Unavailable');
-      const {choice,reason}=await res.json();
+      const {choice,reason,worker,workerReason,memberFailed,used}=await res.json();
       if(activeSession(s)!==link||req.signal.aborted)return;
-      const valid=!document.hidden && acceptLiveAdvice(s,brief,choice,reason);
-      link.note=valid?'Codex proposed '+brief.options[choice].job+' for one shift.':
-        'Conditions changed. The crew kept its current plan.';
+      link.count+=used===2?2:1;
+      const valid=!document.hidden && acceptLiveAdvice(s,brief,choice,reason,worker);
+      link.note=valid?'One shift suggested.':'Conditions changed. The crew kept its current plan.';
+      if(valid){
+        link.report=reason;
+        link.crewNote=memberFailed?'Crew model unavailable. Local AI selected the worker.':
+          workerReason??(members==='local'?'Local AI selected the worker.':'Only one eligible worker. No second request needed.');
+      }
     }).catch(()=>{
       if(activeSession(s)===link){
         link.note='Codex unavailable. Check ChatGPT sign-in and limits. Local AI continues.';
@@ -74,6 +93,14 @@ export function councilTick(s:GameState){
 type Brief=ReturnType<typeof briefFor>;
 function CopyAdvice({s}:{s:GameState}){
   const [brief,setBrief]=useState<Brief>();
+  const text=useRef<HTMLTextAreaElement>(null);
+  const selectAll=()=>{
+    const el=text.current;
+    if(!el)return;
+    el.focus({preventScroll:true});
+    // WebKit places the caret at the touch location after dispatching click.
+    requestAnimationFrame(()=>{if(el.isConnected)el.setSelectionRange(0,el.value.length)});
+  };
   const [answer,setAnswer]=useState('');
   const [msg,note]=useState('');
   const prompt=brief?'Pick the next routine job for this survival game. Priority 1 is highest. Raw is uncooked food. Reply with JSON only: {"choice":0,"reason":"short English reason"}. Use the zero-based option index. '+JSON.stringify(brief):'';
@@ -83,53 +110,80 @@ function CopyAdvice({s}:{s:GameState}){
       const data=JSON.parse(answer);
       if(!Number.isInteger(data?.choice)||typeof data.reason!=='string'||!data.reason.trim()||!brief.options[data.choice])throw Error();
       note(acceptAdvice(s,brief,data.choice,data.reason)?'Suggestion received for one shift.':'The situation changed. Make a fresh brief.');
-      setBrief(undefined);setAnswer('');
+      setBrief(undefined);setAnswer('');redraw.get(s)?.();
     }catch{note('Paste only the requested JSON object.')}
   };
   return <details className="mt-2">
-    <summary className="cursor-pointer py-3 font-bold text-[#f7c36e]">Ask your own AI app</summary>
+    <summary className="cursor-pointer min-h-11 py-3 font-bold text-[#f7c36e]">Ask your own AI app</summary>
     <p>Manual exchange. Pause first to keep the choices valid. Only work options and colony totals are included.</p>
     <button type="button" onClick={()=>{
       const b=briefFor(s);setAnswer('');setBrief(b.options.length>=2?b:undefined);
       note(b.options.length>=2?'':'Try again when two safe jobs are available.');
     }}>Prepare brief</button>
     {brief&&<>
-      <textarea className="mt-2 w-full bg-black/20 p-2 select-text" readOnly aria-label="Shift brief" value={prompt} onFocus={e=>e.currentTarget.select()}/>
+      <textarea className="mt-2 w-full text-base bg-black/20 p-2 select-text" readOnly ref={text} aria-label="Shift brief" value={prompt} onClick={selectAll} onFocus={selectAll}/>
       <button type="button" onClick={async()=>{
         try{await navigator.clipboard.writeText(prompt);note('Copied. Ask your AI app, then paste its reply here.')}
-        catch{note('Select and copy the text above.')}
+        catch{selectAll();note('Select and copy the text above.')}
       }}>Copy brief</button>
-      <textarea aria-label="Suggestion JSON" className="mt-2 w-full bg-black/20 p-2 select-text" maxLength={400} value={answer} onChange={e=>setAnswer(e.target.value)} placeholder="Paste the JSON reply"/>
+      {msg.startsWith('Select and copy')&&<button type="button" onClick={selectAll}>Select all text</button>}
+      <textarea aria-label="Suggestion JSON" className="mt-2 w-full text-base bg-black/20 p-2 select-text" maxLength={400} value={answer} onChange={e=>setAnswer(e.target.value)} placeholder="Paste the JSON reply"/>
       <button type="button" disabled={!answer} onClick={apply}>Use one suggestion</button>
     </>}
     <p role="status">{msg}</p>
   </details>
 }
-export function ColonyBrain({s}:{s:GameState}){
+export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
   const [,draw]=useReducer(n=>n+1,0);
   useEffect(()=>{redraw.set(s,draw);return ()=>{redraw.delete(s)}},[s]);
   const session=activeSession(s);
-  const [model,set]=useState<Model>(session?.model??'default');
-  const live=adviceLabel(s);
   const local=companion();
+  const [roles,set]=useState<Roles>(()=>session?.roles??loadRoles());
+  const change=(next:Roles)=>{
+    set(next);
+    try{localStorage.setItem(preferences,JSON.stringify(next))}catch{ /* use in this page only */ }
+  };
+  const live=adviceLabel(s);
+  const active=handsFreeActive(s);
   const on=!!session&&Number.isFinite(session.next)&&(session.count<6||!!session.request);
-  return <section aria-label="Colony brain" className="border-t border-white/20 mt-3">
-    <h3>Colony brain · {on?'Codex':'Local AI'}</h3>
-    {local?<><p>Codex uses your signed-in ChatGPT allowance. Shares job options and totals only. One suggestion every five minutes, up to six per launch. Local AI handles emergencies.</p>
-      {!on&&<select aria-label="Council model" className="w-full min-h-11 bg-[#25373e] p-2 rounded-lg mb-1" value={model} onChange={e=>set(e.target.value as Model)}>
-        <option value="default">Codex · Account default</option><option value="gpt-6.2-sol">Codex · GPT-6.2 Sol</option>
-      </select>}
-      <button type="button" onClick={()=>{
+  const mayor=s.pawns.find(p=>!p.dead&&s.mayorId===p.id);
+  const mayorName=mayor?'Mayor · '+mayor.name:'Colony leader';
+  const choices=(Object.keys(models) as Model[]).map(m=><option key={m} value={m}>{models[m]}</option>);
+  const style='block text-base w-full min-h-11 bg-[#25373e] px-2 rounded-lg border border-white/15 mt-1 disabled:opacity-90';
+  return <section aria-label="Colony brain" className={settings?'text-sm bg-[#11191C]/80 rounded-xl p-3 space-y-2':'text-[13px] border-t border-white/20 mt-3'}>
+    <div className="flex items-center justify-between gap-1 mt-1">
+      <strong className="text-[15px] text-[#f7c36e]">Colony brain</strong>
+      <span className="text-[#aae5c7] font-bold">{on?'Codex on':'Local AI'}</span>
+    </div>
+    {local?<><div className="grid gap-2 mt-2 mb-2">
+      <label className="block"><b>{mayorName}</b> · chooses the job
+        <select aria-label="Leader model" className={style} disabled={on} value={roles.leader} onChange={e=>change({...roles,leader:e.target.value as Model})}>
+          {choices}
+        </select>
+      </label>
+      <label className="block"><b>Crew members</b> · choose who takes it
+        <select aria-label="Crew model" className={style} disabled={on} value={roles.members} onChange={e=>change({...roles,members:e.target.value as Roles['members']})}>
+          {choices}<option value="local">Local AI</option>
+        </select>
+      </label>
+    </div>
+    <p>Uses your ChatGPT allowance. One council every five minutes, up to six model calls per launch. Shares stocks, job options and anonymous skill, rest and food scores. Local AI handles emergencies.</p>
+    {!active&&<p className="text-[#f7c36e]">Turn on Autopilot first. Your model choices are saved on this Mac.</p>}
+    {active&&<button className="min-h-11 px-3 w-full rounded-lg rim-btn-steel font-bold" type="button" onClick={()=>{
         stopCouncil(s);
         if(!on){
-          running.set(s,{model,grant:s.living!.sessions,count:0,next:0,note:'Waiting for safe work.'});
+          running.set(s,{roles,grant:s.living!.sessions,count:0,next:0,note:'Waiting for safe work.'});
           councilTick(s);
         }
         draw();
-      }}>{on?'Use local AI':'Enable Codex adviser'}</button>
-      {session&&<p role="status">{session.count} / 6 · {session.note}{!on&&session.count>=6?' Session complete. Local AI continues.':''}</p>}
-    </>:<p>Automatic Codex advice is available in the private Mac edition.</p>}
-    {live&&<p className="text-[#aae5c7]">{live}</p>}
-    {!on&&<CopyAdvice s={s}/>}
+      }}>{on?'Use local AI':'Enable Codex adviser'}</button>}
+    {session&&<div role="status">
+      <p>{session.count} / 6 calls · {session.note}{!on&&session.count>=6?' Session complete. Local AI continues.':''}</p>
+      {session.report&&<p><b>Leader</b> · {session.report}</p>}
+      {session.crewNote&&<p><b>Crew</b> · {session.crewNote}</p>}
+    </div>}
+    </>:<p>Automatic leader and crew models are available in the private Mac edition. {active?'Use a manual brief to ask your AI app.':'Turn on Autopilot to prepare a manual brief.'}</p>}
+    {live&&<p className="text-[#aae5c7]">{session?.report?live.split(' · '+session.report)[0]:live}</p>}
+    {active&&!on&&<CopyAdvice s={s}/>}
   </section>
 }

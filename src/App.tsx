@@ -1,4 +1,4 @@
-import { councilTick, stopCouncil } from './components/ColonyBrain';
+import { ColonyBrain, councilTick, stopCouncil } from './components/ColonyBrain';
 import { KitchenOrders } from './components/KitchenOrders';
 import { CombatOrders } from './components/CombatOrders';
 import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
@@ -4115,6 +4115,7 @@ export function App() {
               </button>
             </div>
 
+            <ColonyBrain key={state.colonyId} s={state} settings/>
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
                 <span className="font-semibold">Master audio</span>

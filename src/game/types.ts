@@ -477,6 +477,7 @@ export interface Pawn {
   hasBionic?: boolean; // Bionic Upgrade (+30% speed/work, +25 Max HP)
   drafted: boolean;
   attackCooldown: number;
+  fireCall?: {from:string;time:number;x:number;y:number};
   draftTargetX?: number;
   draftTargetY?: number;
   draftAttackId?: string;

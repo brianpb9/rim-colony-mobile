@@ -1,7 +1,7 @@
 import type { GameState, Pawn } from './types';
 
 export type Ingredient = 'rice' | 'berries' | 'meat';
-export type Dish = 'standard' | 'riceBowl' | 'berryCakes' | 'stew';
+export type Dish = 'standard' | 'riceBowl' | 'berryCakes' | 'stew' | 'porridge';
 export type Menu = Dish | 'auto';
 type Pantry = Record<Ingredient,number>;
 type Recipe = {
@@ -12,12 +12,15 @@ type Recipe = {
   mood:number;
   fullness:number;
   comfort:number;
+  care?:{mood:number;comfort:number};
 };
 export const recipes:Record<Dish,Recipe> = {
   standard:{name:'Everyday meal',raw:2,use:{},work:2.8,mood:0,fullness:0,comfort:0},
   riceBowl:{name:'Hearth rice bowl',raw:2,use:{rice:2},work:3.1,mood:2,fullness:0,comfort:4},
   berryCakes:{name:'Berry griddlecakes',raw:3,use:{rice:1,berries:2},work:3.5,mood:4,fullness:0,comfort:0},
   stew:{name:'Hunter’s stew',raw:3,use:{rice:1,meat:2},work:3.8,mood:2,fullness:12,comfort:0},
+  porridge:{name:'Ember porridge',raw:4,use:{rice:2,berries:2},work:4.1,mood:1,fullness:0,comfort:3,
+    care:{mood:6,comfort:8}},
 };
 export const dishes = Object.keys(recipes) as Dish[];
 export const ingredients:Ingredient[]=['rice','berries','meat'];
@@ -29,7 +32,7 @@ export type Kitchen = {
   meals:number;
   order?:KitchenOrder;
   latest?:{name:string;dish:Dish;day:number};
-  served?:{name:string;dish:Dish;day:number};
+  served?:{name:string;dish:Dish;day:number;care?:'grief'|'injury'};
 };
 const stock=(n:number)=>Number.isFinite(n)?Math.max(0,Math.floor(n)):0;
 const validDish=(v:unknown):v is Dish=>dishes.includes(v as Dish);
@@ -131,6 +134,7 @@ export function restoreKitchen(s:GameState) {
     const entry=k[key];
     if (entry && (!validDish(entry.dish)||typeof entry.name!=='string'||!Number.isFinite(entry.day))) delete k[key];
   }
+  if (k.served && (k.served.dish!=='porridge' || !['grief','injury'].includes(k.served.care??''))) delete k.served.care;
   settleKitchen(s);
 }
 
@@ -186,7 +190,7 @@ export function recipeStillValid(s:GameState,p:Pawn) {
   if (!s.kitchen?.order || storyCook(s,p)) return !p.job.dish && s.resources.raw_food>=2;
   const {menu,target,paused}=s.kitchen.order;
   const dish=p.job.dish;
-  return !paused && validDish(dish) && (menu==='auto'||menu===dish) &&
+  return !paused && validDish(dish) && (menu===dish || (menu==='auto' && !recipes[dish].care)) &&
     s.resources.meal<target && fits(dish,s.resources.raw_food,pantry(s));
 }
 
@@ -210,12 +214,46 @@ export function finishRecipe(s:GameState,p:Pawn) {
   return true;
 }
 
-// Called after a particular receipt was eaten. The ordinary warm-meal
-// thought is enhanced once, never stacked with an extra permanent buff.
+// Check the diner at the time of eating. Earlier distress, the cook's
+// condition, and a finished order alone grant no relief.
+export function comfortNeed(s:GameState,p:Pawn) {
+  if (p.faction!=='colony' || p.dead || p.downed || p.awayOnExpeditionId) return;
+  if ((p.mourning?.until??0)>s.gameTime ||
+      p.memories?.some(m=>(m.kind==='grief' || m.kind==='witnessed_death') &&
+        m.moodDelta<0 && m.expiresAt>s.gameTime) ||
+      p.thoughts.some(t=>t.id==='colonist_died' && t.moodDelta<0 && t.expiresAt>s.gameTime)) return 'grief';
+  if (p.hp<p.maxHp*.8 || Object.values(p.bodyParts??{}).some(part=>
+      part.status==='wounded' || part.status==='critical')) return 'injury';
+}
+
+type Serving = NonNullable<GameState['campLife']>['meals'][number];
+
+// Called after one meal has been debited. Preserve anonymous supplies and
+// Last Meal reservations. Never leave a hungry diner without a serving.
+export function servingIndex(s:GameState,eater:Pawn,meals:Serving[],available:(m:Serving)=>boolean) {
+  const anonymous=s.resources.meal>=meals.length;
+  if (s.kitchen && meals.some(m=>m.dish==='porridge')) {
+    const needsCare=!!comfortNeed(s,eater);
+    if (anonymous && !needsCare) return -1;
+    const first=meals.findIndex(m=>available(m) && (m.dish==='porridge')===needsCare);
+    if (first>=0) return first;
+  }
+  return anonymous ? -1 : meals.findIndex(available);
+}
+
+// Only the selected receipt can improve the existing, non-stacking meal thought.
 export function servedDish(s:GameState,p:Pawn,dish?:Dish) {
-  if (s.kitchen) s.kitchen.meals=stock(s.resources.meal);
-  if (!s.kitchen || !validDish(dish) || dish==='standard') return;
-  s.kitchen.served={name:p.name,dish,day:s.day};
-  if (recipes[dish].comfort) p.comfort=Math.min(100,(p.comfort??70)+recipes[dish].comfort);
-  return recipes[dish];
+  if (!s.kitchen) return;
+  const meals=stock(s.resources.meal);
+  const debited=s.kitchen.meals===meals+1;
+  s.kitchen.meals=meals;
+  if (!debited || !validDish(dish) || dish==='standard') return;
+  const recipe=recipes[dish];
+  const care=recipe.care && comfortNeed(s,p);
+  s.kitchen.served={name:p.name,dish,day:s.day,...(care?{care}:{})};
+  const served=care && recipe.care ? {...recipe,
+    name:recipe.name+(care==='grief'?' while grieving':' while wounded'),
+    mood:recipe.mood+recipe.care.mood,comfort:recipe.comfort+recipe.care.comfort} : recipe;
+  if (served.comfort) p.comfort=Math.min(100,(p.comfort??70)+served.comfort);
+  return served;
 }

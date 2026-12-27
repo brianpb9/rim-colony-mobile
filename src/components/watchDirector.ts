@@ -1,3 +1,4 @@
+import { remoteRecovery, outsideRecoveryArea } from '../game/ai/burial';
 import { restJobLabel } from '../game/character/rest';
 import type { GameState, Pawn } from '../game/types';
 import { handsFreeActive, type LivingEvent } from '../game/ai/living';
@@ -63,6 +64,7 @@ export function watchObservation(state: GameState, pawn: Pawn) {
       if (visibleThreat(state) || state.pawns.some(c=>crewHere(c) && c.downed)) return 'Rescue and safety come before burial';
       if (!handsFreeActive(state)) return fallen.name+' · Check for an empty grave or start Hands-free';
       if (policy.radius<7) return 'Burial · Build a grave or expand the work radius';
+      if (!remoteRecovery(state) && outsideRecoveryArea(state,fallen)) return fallen.name+' · Allow recovery trips in Autopilot or build a grave';
       return fallen.name+' · Waiting for a safe burial shift';
     }
     const wood=state.resources.wood<=policy.reserve && policy.woodTarget>0;

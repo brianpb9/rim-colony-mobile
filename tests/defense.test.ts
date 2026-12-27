@@ -2,7 +2,7 @@ import { answerDefense, stepDefense } from '../src/game/ai/defense';
 import { activeMedic } from '../src/game/ai/rescue';
 import { TREE_WOOD } from '../src/game/constants';
 import { markGridDirty } from '../src/game/colonyIndex';
-import { commandDraftedMove, setAllDrafted, stepSimulation, toggleDraft } from '../src/game/engine';
+import { veraRaidParty, spottingBonus, commandDraftedMove, setAllDrafted, stepSimulation, toggleDraft } from '../src/game/engine';
 import { createColonist, createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { isTileWalkable } from '../src/game/pathfinding';
 import { deleteSaveSlot, loadSaveSlot, saveGame } from '../src/game/storage';
@@ -48,6 +48,34 @@ export function runDefenseTests() {
   Math.random = () => ((seed = Math.imul(seed,1664525)+1013904223 >>> 0) / 4294967296);
   const report: string[] = [];
   try {
+    {
+      check(veraRaidParty(7,3,0,0)===4&&veraRaidParty(7,1,0,0)===1,'rebuild after losses without removing the attack');
+      check(veraRaidParty(7,3,1,0)===6&&veraRaidParty(7,3,1,3)===7,'actual defense changes the threat budget');
+      check(veraRaidParty(2,12,2,7)===2,'a weak raid cannot grow from the cap');
+      const s=watch(),[caller,shooter,,target]=s.pawns;
+      shooter.weapon='pistol';caller.weapon='pistol';
+      check(!spottingBonus(s,shooter,target),'no information before a first shot');
+      target.fireCall={from:caller.id,time:s.gameTime,x:target.x,y:target.y};
+      s.relationships={};
+      check(spottingBonus(s,shooter,target)===.085&&!spottingBonus(s,caller,target),'second shooter only');
+      s.relationships[shooter.id]={[caller.id]:{opinion:60,status:'friend',lastInteractAt:0,sharedEvents:5}};
+      check(spottingBonus(s,shooter,target)===.13,'trust increases the correction');
+      s.relationships[shooter.id][caller.id].status='rival';
+      check(!spottingBonus(s,shooter,target),'a rival will not follow the call');
+      s.relationships={};
+      caller.downed=true;
+      check(!spottingBonus(s,shooter,target),'lost witness');
+      caller.downed=false;
+      target.y+=3;
+      check(!spottingBonus(s,shooter,target),'target left its marked position');
+      target.y-=3;
+      s.tiles[15][23].structure={type:'wood_wall',hp:60,maxHp:60};
+      check(!spottingBonus(s,shooter,target),'occluded target');
+      s.tiles[15][23].structure=null;
+      s.gameTime+=1.7;
+      check(!spottingBonus(s,shooter,target),'stale call');
+    }
+
     const snapshot = watch();
     for (const mode of ['manual','ask','delegate'] as const) {
       let reference = '';

@@ -1,3 +1,4 @@
+import { permitRecovery, remoteRecovery, unburiedResident, outsideRecoveryArea } from '../game/ai/burial';
 import { ColonyBrain } from './ColonyBrain';
 import { ChevronDown, Compass, Play, X } from 'lucide-react';
 import type { GameState } from '../game/types';
@@ -12,6 +13,7 @@ export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>v
   const close=()=>set(false);
   const active=handsFreeActive(s);
   const report=pilotReport(s);
+  const distant=active?s.pawns.filter(p=>unburiedResident(p)&&outsideRecoveryArea(s,p)):[];
   const node=useRef<HTMLDivElement>(null);
   useEffect(()=>{
     if (!open) return;
@@ -37,7 +39,15 @@ export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>v
         <h3>Autopilot {active?'on':'off'}</h3>
         <p>Gather supplies, build, defend camp and tend wounds. No tribute by default. Your work limits still apply.</p>
         <p>Check Watch for permissions and Plans for individual jobs. Autopilot resumes on this colony. Manual pauses stay paused.</p>
-        {active && <ColonyBrain s={s}/>}
+        {active && <>
+          <ColonyBrain s={s}/>
+          {distant.length>0&&<p className="text-[#f7c36e]">Outside the work area · {distant.map(p=>p.name).join(', ')}. Allow recovery trips or provide a grave.</p>}
+          <label className="flex min-h-11 items-center gap-2">
+            <input className="w-5 h-5 shrink-0" type="checkbox" checked={remoteRecovery(s)}
+              onChange={e=>{permitRecovery(s,e.target.checked);save()}}/>
+            <span>Allow safe recovery trips beyond the work area for fallen residents this session</span>
+          </label>
+        </>}
         {s.autopilot?.enabled&&<label className="flex gap-2 items-center"><input className="w-5 h-5" type="checkbox"
           checked={!!s.autopilot.invite} onChange={e=>{s.autopilot!.invite=e.target.checked;save()}}/>
           <span>Welcome lone wanderers when safe, with a spare bed and two meals each</span></label>}

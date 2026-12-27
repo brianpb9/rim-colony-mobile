@@ -60,7 +60,7 @@ export function CombatOrders({state:s,refresh,toast,reserve,narrow,select,resume
         team.length?team.length+' on guard · All Attack moves into range':ready.length+' ready · All Attack moves in and fights'}
     </div>
     {more&&<div className="rf-fight-extra">
-      <p>All Attack sends fit fighters. Medics on duty stay with patients. Hold Here fires only at enemies in sight. Select a fighter and tap an enemy to focus fire.</p>
+      <p>All Attack sends fit fighters. Medics on duty stay with patients. Hold Here fires only at enemies in sight. Tap an enemy to focus fire. Nearby shooters share aim for 1.6s. Friends give a stronger correction. Rivals ignore it.</p>
       <div className="flex gap-1 flex-wrap">
         <button className="rim-btn-steel" onClick={()=>{const held=hold();select(held.map(p=>p.id));run('Tap an enemy to focus fire or a tile to move')}}>Hold Here</button>
         <DefenseStatus state={s} refresh={refresh}/>

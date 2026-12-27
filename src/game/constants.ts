@@ -1039,7 +1039,7 @@ export const DIRECTORS: DirectorDef[] = [
     difficulty: 'chill',
     name: 'Arbiter Vera',
     tagline: 'Measured Growth',
-    summary: 'Longer breathing room between raids, stronger recovery aid, steady colony pacing.',
+    summary: 'Longer breaks between raids. After day six, raiding parties scale with residents and defenses until launch.',
     eventCadenceMult: 1.35,
     threatScaleMult: 0.72,
     color: '#71BD88',

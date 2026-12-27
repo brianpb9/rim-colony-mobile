@@ -78,13 +78,23 @@ async function council(req,res) {
     if (!req.complete || res.destroyed) return;
     const brief = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
     if (!validateBrief(brief)) return fail(res,400,'Invalid brief');
-    attempts++;
     next = performance.now()+300000;
     try {
-      // The adapter enforces existing ChatGPT sign-in before any model call.
-      const {choice,reason} = await decide(brief);
-      if (!Number.isSafeInteger(choice) || choice<0 || choice>=brief.options.length || typeof reason !== 'string') return fail(res,502,'Invalid decision');
-      json(res,200,{choice,reason});
+      // Reserve immediately before each CLI model invocation. Failed calls
+      // consume a slot. Input checks and account status do not.
+      const vote = await decide(brief,()=>{
+        if (attempts>=6 || res.destroyed) return false;
+        attempts++;
+        return true;
+      });
+      const {choice,reason,worker,workerReason,memberFailed,used}=vote;
+      if (!Number.isSafeInteger(choice) || choice<0 || choice>=brief.options.length ||
+          typeof reason!=='string' || (used!==1 && used!==2)) return fail(res,502,'Invalid decision');
+      if (worker!==undefined && (!Number.isSafeInteger(worker) || worker<0 ||
+          worker>=(brief.crewOptions?.[choice]?.length??0) || typeof workerReason!=='string')) {
+        return fail(res,502,'Invalid decision');
+      }
+      json(res,200,{choice,reason,worker,workerReason,memberFailed,used});
     } catch {
       fail(res,503,'Codex unavailable');
     }

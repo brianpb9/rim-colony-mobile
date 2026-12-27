@@ -1,4 +1,5 @@
 import { deskStatus, researchOnly } from '../game/ai/scholar';
+import { workCapacity } from '../game/character/workCapacity';
 import { hasArrived } from '../game/character/journey';
 import { professionOf, limitationOf } from '../game/crew';
 import { residents } from '../game/world/leadership';
@@ -262,18 +263,18 @@ function getLimbImpactSummary(slot: BodyPartId, pawn: Pawn): string {
   const accPct = Math.round(imp.accuracyMult * 100);
   switch (slot) {
     case 'head':
-      return `Governs sight & focus. Current shooting accuracy: ${accPct}%.`;
+      return `Governs sight & focus. Aim retains ${accPct}% of its healthy value.`;
     case 'torso':
       return `Vital core structure. Protects overall vitality (${Math.ceil(pawn.hp)}/${pawn.maxHp} HP).`;
     case 'left_arm':
       return pawn.hasBionic
-        ? `Bionic servo-arm installed (+30% speed/work). Current work efficiency: ${workPct}%, accuracy: ${accPct}%.`
-        : `Affects manipulation & aiming. Current work efficiency: ${workPct}%, accuracy: ${accPct}%.`;
+        ? `Bionic servo-arm installed (+30% speed/work). Compared with full health, work retains ${workPct}% and aim ${accPct}%.`
+        : `Affects manipulation & aiming. Compared with full health, work retains ${workPct}% and aim ${accPct}%.`;
     case 'right_arm':
-      return `Affects manipulation & aiming. Current work efficiency: ${workPct}%, accuracy: ${accPct}%.`;
+      return `Affects manipulation & aiming. Compared with full health, work retains ${workPct}% and aim ${accPct}%.`;
     case 'left_leg':
     case 'right_leg':
-      return `Governs stride & dodge speed. Current movement capacity: ${movePct}%.`;
+      return `Walking speed retains ${movePct}% of its healthy value.`;
   }
 }
 
@@ -640,6 +641,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   useEffect(() => {
     selectedTab.current?.scrollIntoView({block: 'nearest', inline: 'nearest'});
   }, [activeTab]);
+  const quickActions = React.useRef<HTMLDivElement>(null);
   const [socialView, setSocialView] = useState<'list' | 'graph'>('list');
   const [showScoreBreakdown, setShowScoreBreakdown] = useState(false);
 
@@ -727,6 +729,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   };
 
   const impairment = getPawnImpairment(pawn);
+  const capacity = workCapacity(state, pawn, impairment);
   const derivedParts = deriveBodyPartsFromPawn(pawn);
   const selectedLivePart = pawn.bodyParts?.[selectedPart];
   const selectedDerived = derivedParts[selectedPart];
@@ -739,6 +742,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
       impairment.woundedParts.length > 0);
   const hasMindAlert =
     isAliveColony && (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime);
+
+  const capacityFirst = capacity.link==='quick' || capacity.link==='health' || hasMindAlert ||
+    (pawn.mourning?.until??0)>state.gameTime || pawn.food<=14 || pawn.rest<20;
 
   const medkitCooldownLeft =
     pawn.medicalRecoveryUntil && pawn.medicalRecoveryUntil > state.gameTime
@@ -1128,7 +1134,46 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           {/* ======================== TAB 1: OVERVIEW ======================== */}
           {activeTab === 'overview' && (
             <>
-              <PersonalGoal state={state} pawn={pawn}/>
+              {!capacityFirst && <PersonalGoal state={state} pawn={pawn}/>}
+              {isAliveColony && (
+                <section aria-label="Work capacity" className="rounded-xl bg-[#1C282D] border border-white/10 px-3 py-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-1">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
+                      Work capacity
+                    </h3>
+                    <strong className={`text-xs ${rescue ? 'text-[#ffaaa0]' : capacityFirst ? 'text-[#ffcd8c]' : 'text-[#9bdcd3]'}`}>{capacity.status}</strong>
+                  </div>
+                  <p className="text-sm text-[#F1EDE2] leading-snug mt-1.5">{capacity.reason}</p>
+                  <p className="mt-2 text-[11px] text-[#AEC0C1]">Compared with full health</p>
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-[#C2D4D4]">
+                    {([
+                      ['Work', impairment.workMult],
+                      ['Move', impairment.moveMult],
+                      ['Aim', impairment.accuracyMult],
+                    ] as const).map(([label, rate]) => (
+                      <span key={label} className="whitespace-nowrap">{label}{' '}
+                        <b className={rate<1?'text-[#F9BD74]':'text-[#ccede4]'}>{Math.round(rate*100)}%</b>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="mt-1 flex items-center justify-between gap-2">
+                    {pawn.traitDesc && <details className="text-xs text-[#C2D4D4]">
+                      <summary className="min-h-11 py-3 cursor-pointer">{pawn.trait}</summary>
+                      <p className="pb-1">{pawn.traitDesc}</p>
+                    </details>}
+                    <button type="button" className="min-h-[44px] px-2 flex shrink-0 items-center gap-1 rounded-lg rim-btn-steel text-xs font-semibold"
+                      onClick={()=>{
+                        if (capacity.link==='quick') return quickActions.current?.scrollIntoView({block:'start'});
+                        if (capacity.part) setSelectedPart(capacity.part);
+                        setActiveTab(capacity.link);
+                      }}>
+                      {capacity.link==='quick'?'Quick actions':tabs.find(tab=>tab.id===capacity.link)?.label}
+                      <ChevronRight size={14}/>
+                    </button>
+                  </div>
+                </section>
+              )}
+              {capacityFirst && <PersonalGoal state={state} pawn={pawn}/>}
               {import.meta.env.DEV && DevAIInspector && (
                 <React.Suspense fallback={null}>
                   <DevAIInspector state={state} pawn={pawn} />
@@ -1233,52 +1278,8 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 </div>
               )}
 
-              {/* Impairment Summary */}
-              <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
-                <div className="flex items-center justify-between gap-2 mb-2.5">
-                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
-                    Physical Capacity
-                  </h3>
-                  <span className="text-[11px] text-[#AEC0C1]">
-                    {impairment.woundedParts.length === 0
-                      ? 'All limbs operational'
-                      : `${impairment.woundedParts.length} impaired limb${impairment.woundedParts.length > 1 ? 's' : ''}`}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { label: 'Movement', pct: Math.round(impairment.moveMult * 100) },
-                    { label: 'Work Speed', pct: Math.round(impairment.workMult * 100) },
-                    { label: 'Accuracy', pct: Math.round(impairment.accuracyMult * 100) },
-                  ].map((stat) => {
-                    const color =
-                      stat.pct >= 95 ? '#71BD88' : stat.pct >= 75 ? '#F1A543' : '#F08076';
-                    return (
-                      <div
-                        key={stat.label}
-                        className="rounded-xl bg-[#26363B]/75 border border-white/10 p-2.5 text-center"
-                      >
-                        <div className="text-[11px] text-[#AEC0C1] font-medium">{stat.label}</div>
-                        <div
-                          className="rim-display text-xl font-bold rf-nums mt-0.5"
-                          style={{ color }}
-                        >
-                          {stat.pct}%
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                {pawn.traitDesc && (
-                  <div className="mt-2.5 text-xs text-[#AEC0C1] bg-[#11191C]/70 rounded-xl px-3 py-2 border border-white/5">
-                    <span className="font-semibold text-[#E8AD55]">{pawn.trait}:</span>{' '}
-                    {pawn.traitDesc}
-                  </div>
-                )}
-              </div>
-
               {/* Quick Actions */}
-              <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
+              <div ref={quickActions} className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
                 <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] mb-2.5">
                   Quick Actions
                 </h3>
@@ -1448,7 +1449,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
                     {/* Limb HP bar */}
                     {(() => {
-                      const hp = selectedLivePart ? Math.ceil(selectedLivePart.hp) : selectedDerived.hpPercent ?? 100;
+                      const hp = selectedLivePart?.hp ?? selectedDerived.hpPercent ?? 100;
                       const maxHp = selectedLivePart ? selectedLivePart.maxHp : 100;
                       const pct = Math.max(0, Math.min(100, (hp / Math.max(1, maxHp)) * 100));
                       const barColor = BODY_PART_STATUS_COLORS[selectedDerived.status];
@@ -1457,7 +1458,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                           <div className="flex items-center justify-between text-xs mb-1">
                             <span className="text-[#AEC0C1]">Limb Integrity</span>
                             <span className="rf-nums font-bold text-[#F1EDE2]">
-                              {hp} / {maxHp} HP ({Math.round(pct)}%)
+                              {Math.round(hp*10)/10} / {maxHp} HP ({Math.round(pct)}%)
                             </span>
                           </div>
                           <div className="w-full h-2 bg-[#26363B] rounded-full overflow-hidden">
