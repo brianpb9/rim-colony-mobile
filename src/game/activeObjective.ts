@@ -1,3 +1,4 @@
+import { projectLabel } from './ai/planTypes';
 import { getCurrentMilestone } from './engine';
 import type { GameState } from './types';
 
@@ -8,7 +9,7 @@ export function activeMilestone(state: GameState) {
   const projects = state.autonomy?.projects;
   const plan = projects?.find(p => p.status === 'building') ?? projects?.find(p => p.status === 'gathering');
   if (!plan) return { ...milestone, label: milestone.label.replace(/^Step \d+: /, '') };
-  const name = plan.goal === 'dorm' ? 'Crew dorm' : plan.goal === 'desk' ? 'Research desk' : 'Timber';
+  const name = projectLabel(plan);
   const gathering = plan.status === 'gathering';
   return {
     step: plan.goal === 'desk' ? 3 : 1,
@@ -21,6 +22,19 @@ export function activeMilestone(state: GameState) {
 }
 
 export function getActiveObjective(state: GameState): string {
+  const arc = state.campLife?.arc;
+  if (arc && !arc.hidden && arc.stage !== 'released' && arc.stage !== 'complete') {
+    const name = state.pawns.find(p => p.id === (arc.owner ?? arc.cook))?.name ?? 'The crew';
+    if (arc.stage === 'cooking') return name + ' is cooking the last meal.';
+    if (arc.stage === 'decide') return name + ' is waiting for you to choose who eats.';
+    if (arc.stage === 'deliver') return name + ' is taking food to the crew.';
+    if (arc.stage === 'recover') return 'The last meal was served. Check on ' + name + '.';
+    if (arc.stage === 'promise') return name + ' wants to return a favor.';
+    if (arc.work === 'scout') return 'Choose an expedition for ' + name + '.';
+    if (arc.work === 'wall') return 'Repair the damaged wall.';
+    if (arc.work === 'table') return 'Finish the kitchen table.';
+    return 'Cover the kitchen shift.';
+  }
   const {label, done, total} = activeMilestone(state);
   return total > 0 ? `${label} · ${done}/${total}` : label;
 }

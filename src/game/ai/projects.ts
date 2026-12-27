@@ -6,15 +6,15 @@ import { addAlert, addThought, applyToolBatch, canAfford, getAmbientTemperature,
 import { addPawnMemory, setSpeechBubble } from '../social/social';
 import { isResting } from '../character/rest';
 import { isAtCamp, availableForAssignment } from '../character/journey';
-import { getRolePriority } from './utility';
-import { newAutonomy, type Goal, type Point, type Policy, type Project } from './planTypes';
-import { accessibleDesk, accessibleDorm, findSites, safeTrees, validSite, withinArea } from './projectSites';
+import { getRolePriority, isScheduleSleepHour } from './utility';
+import { newAutonomy, projectLabel, type Goal, type Point, type Policy, type Project } from './planTypes';
+import { accessibleDesk, accessibleDorm, findSites, housingShape, safeTrees, validSite, withinArea } from './projectSites';
 import type { GameState, Pawn } from '../types';
 
-const dorm = ROOM_PREFABS.find((p) => p.id === 'dorm_3bed')!;
+const cabin = ROOM_PREFABS.find(p => p.id === 'cabin_4x4')!;
+const dorm = ROOM_PREFABS.find(p => p.id === 'dorm_3bed')!;
 const desk = [{ dx: 0, dy: 0, structure: 'research_bench' as const }];
-const cells = (goal: Goal) => (goal === 'dorm' ? dorm.cells : goal === 'desk' ? desk : []);
-const label = { dorm: 'Crew dorm', desk: 'Research desk', wood: 'Timber' };
+const cells = (p: Project) => p.goal === 'dorm' ? housingShape(p.housing).cells : p.goal === 'desk' ? desk : [];
 const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y;
 const get = (s: GameState, p: Point) => s.tiles[p.y]?.[p.x];
 const data = (s: GameState) => (s.autonomy ??= newAutonomy('manual'));
@@ -29,6 +29,11 @@ function home(s: GameState) {
 
 export function focusProject(s: GameState) {
   const list = s.autonomy?.projects ?? [];
+  if (getAmbientTemperature(s) <= 5) {
+    const shelter = list.find(p => p.goal === 'dorm' &&
+      ['building','gathering','proposed','blocked'].includes(p.status));
+    if (shelter) return shelter;
+  }
   return (
     list.find((p) => !['cancelled', 'used', 'operational', 'paused'].includes(p.status)) ??
     list.find((p) => p.status === 'operational') ??
@@ -39,15 +44,20 @@ export function focusProject(s: GameState) {
 
 function note(s: GameState, p: Project, message: string) {
   const a = data(s);
-  a.log.unshift(`D${s.day} · ${label[p.goal]} · ${message}`);
+  a.log.unshift(`D${s.day} · ${projectLabel(p)} · ${message}`);
   a.log.length = Math.min(12, a.log.length);
   p.version++;
   a.serial++;
 }
 
+function missingBeds(s: GameState) {
+  const i = getColonyIndex(s);
+  return Math.max(0, s.pawns.filter(alive).length - i.shelteredBeds - i.blueprintBeds);
+}
+
 function need(s: GameState, goal: Goal) {
   const i = getColonyIndex(s);
-  if (goal === 'dorm') return s.pawns.filter(alive).length - i.totalBeds - i.blueprintBeds >= 3;
+  if (goal === 'dorm') return missingBeds(s) > 0;
   if (goal === 'desk')
     return (
       !i.structureCounts.research_bench && !i.blueprints.some((t) => t.blueprint?.structure === 'research_bench')
@@ -68,6 +78,17 @@ export function recordTimber(s: GameState, tile: Point) {
   if (p) p.deliveredWood = (p.deliveredWood ?? 0) + TREE_WOOD;
 }
 
+// Current schedule presets overlap at midnight or noon. This is capacity,
+// never evidence that someone actually slept or that a reserved bed is free.
+function sleepCapacity(s: GameState, beds: number) {
+  const people = home(s);
+  if (people.length <= beds || !beds) return;
+  const peak = Math.max(...[0, 12].map(hour => people.filter(p => isScheduleSleepHour(p, hour)).length));
+  if (peak > beds) return `${peak} sleep schedules overlap with only ${beds} sheltered ${beds === 1 ? 'bed' : 'beds'}.`;
+  if (people.some(p => p.downed || p.rest < 60)) return 'Staggered shifts fit, but someone still needs rest.';
+  return 'Our shifts fit the existing beds and everyone at camp has at least 60% rest. An extra bed would be a spare.';
+}
+
 // Before payment, only trees still standing count as incoming. After payment
 // the receipt stays fixed even if another job changes the stockpile.
 export function planFacts(s: GameState, p: Project) {
@@ -77,13 +98,14 @@ export function planFacts(s: GameState, p: Project) {
     p.trees.filter(pt => get(s, pt)?.natural === 'tree').length * TREE_WOOD;
   const stock = p.paid ? p.woodLeft + cost - incoming : Math.floor(s.resources.wood);
   const reserve = p.paid ? p.approvedReserve ?? Math.max(0, p.target - cost) : policyFor(s).reserve;
-  const beds = cells(p.goal).filter(c => c.structure === 'bed').length;
+  const beds = cells(p).filter(c => c.structure === 'bed').length;
   const inside = p.paid && beds ? footprint(s, p).filter(({tile,expected}) =>
     expected === 'bed' && tile?.structure?.type === 'bed' && isTileEnclosed(s, tile.x, tile.y)).length : 0;
   const stillNeeded = Math.max(0, s.pawns.filter(alive).length - idx.shelteredBeds - (beds - inside));
   const coldPawn = exposedResident(s);
   const fire = (idx.structureTiles.campfire ?? [])[0] ?? idx.blueprints.find(t => t.blueprint?.structure === 'campfire');
   return { stock, incoming, cost, remaining: stock + incoming - cost, reserve, beds, stillNeeded, coldPawn, fire,
+    shiftNote: p.goal === 'dorm' && !p.paid ? sleepCapacity(s, idx.shelteredBeds) : undefined,
     canBuildFire: !fire && canAfford(s, STRUCTURES.campfire.cost),
     users: s.pawns.filter(c => p.usedBy.includes(c.id)) };
 }
@@ -117,19 +139,26 @@ function candidates(s: GameState, task: 'builder' | 'grower' | 'researcher') {
     .sort((a, b) => b.skills[skill] - a.skills[skill] || getRolePriority(a, task) - getRolePriority(b, task));
 }
 
-function projectCost(goal: Goal) {
-  const cost = goal === 'dorm' ? prefabCost(dorm) : goal === 'desk' ? STRUCTURES.research_bench.cost : {};
+function projectCost(p: Project) {
+  const cost = p.goal === 'dorm'
+    ? p.housing === 'bed' ? STRUCTURES.bed.cost : prefabCost(p.housing === 'cabin' ? cabin : dorm)
+    : p.goal === 'desk' ? STRUCTURES.research_bench.cost : {};
   return { wood: cost.wood ?? 0, steel: cost.steel ?? 0 };
 }
 
 function quote(s: GameState, p: Project) {
   const { radius, reserve } = policyFor(s);
   const { goal } = p;
-  p.cost = projectCost(goal);
+  if (goal === 'dorm') {
+    const missing = missingBeds(s);
+    p.housing = missing <= 2 && findSites(s, 'bed', radius).length ? 'bed' : missing === 1 ? 'cabin' : undefined;
+  }
+  p.total = cells(p).length;
+  p.cost = projectCost(p);
   if (goal !== 'wood') {
     p.target = p.cost.wood + reserve;
-    p.sites = findSites(s, goal, radius);
-    if (!p.site || !validSite(s, goal, p.site, radius)) p.site = p.sites[0];
+    p.sites = findSites(s, p.housing ?? goal, radius);
+    if (!p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
     else if (!p.sites.some((pt) => same(pt, p.site!))) p.sites.unshift(p.site);
   }
   const count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
@@ -146,6 +175,8 @@ function quote(s: GameState, p: Project) {
       ? `Let's bring our timber supply up to ${p.target} wood.`
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
+        : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
+        : p.housing === 'cabin' ? 'We need one sheltered bed. Can we build a cabin?'
         : (getColonyIndex(s).totalBeds === 0
             ? 'We need somewhere to sleep. '
             : 'We need more beds. ') +
@@ -201,7 +232,7 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget) {
     paid: false,
     usedBy: [],
     completed: 0,
-    total: cells(goal).length,
+    total: 0, // quote chooses the footprint and sets the count
     retryAt: 0,
   };
   a.projects = [p, ...a.projects.filter((old) => old.goal !== goal)];
@@ -295,7 +326,7 @@ function advance(s: GameState, p: Project) {
   if (p.goal !== 'wood' && !need(s, p.goal)) return stop(s, p, 'Already built or planned.');
   const pol = policyFor(s);
   // A save may have been authorized under another balance revision.
-  const price = projectCost(p.goal);
+  const price = projectCost(p);
   if (price.wood !== p.cost.wood || price.steel !== p.cost.steel)
     return invalidate(s, p, 'Cost changed. Review the new price.');
   if (
@@ -318,7 +349,7 @@ function advance(s: GameState, p: Project) {
   if (count > (p.treeLimit ?? 0) || count > remaining.length || s.resources.steel < p.cost.steel)
     return invalidate(s, p, 'Stock changed. Review the new cost.');
   const crew = candidates(s, count ? 'grower' : 'builder');
-  if (p.goal !== 'wood' && (!p.site || !validSite(s, p.goal, p.site, pol.radius)))
+  if (p.goal !== 'wood' && (!p.site || !validSite(s, p.housing ?? p.goal, p.site, pol.radius)))
     return invalidate(s, p, 'Site changed. Review the new location.');
   if (count) {
     if (!crew.length) return invalidate(s, p, 'Waiting for a woodcutter.');
@@ -354,11 +385,12 @@ function advance(s: GameState, p: Project) {
     s,
     [p.site],
     p.goal === 'dorm'
-      ? { category: 'prefab', prefab: 'dorm_3bed' }
+      ? p.housing === 'bed' ? { category: 'build', structure: 'bed' }
+        : { category: 'prefab', prefab: p.housing === 'cabin' ? 'cabin_4x4' : 'dorm_3bed' }
       : { category: 'build', structure: 'research_bench' }
   );
   if (!result.placed) return invalidate(s, p, 'Could not place the plan. Review the site.');
-  for (const cell of cells(p.goal)) {
+  for (const cell of cells(p)) {
     const bp = s.tiles[p.site.y + cell.dy][p.site.x + cell.dx].blueprint!;
     bp.projectId = p.id;
   }
@@ -372,7 +404,7 @@ function advance(s: GameState, p: Project) {
 
 function footprint(s: GameState, p: Project) {
   if (!p.site) return [];
-  return cells(p.goal).map((c) => ({
+  return cells(p).map((c) => ({
     tile: s.tiles[p.site!.y + c.dy]?.[p.site!.x + c.dx],
     expected: c.structure,
   }));
@@ -410,7 +442,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
   }
   if (action === 'move' && p.status === 'gathering' && p.goal !== 'wood' && p.site) {
     const { radius } = policyFor(s);
-    const sites = findSites(s, p.goal, radius);
+    const sites = findSites(s, p.housing ?? p.goal, radius);
     const next = sites[(sites.findIndex((pt) => same(pt, p.site!)) + 1) % sites.length];
     if (!next || same(next, p.site)) return 'No other safe site. Current plan kept.';
     p.sites = sites;
@@ -503,8 +535,8 @@ function finish(s: GameState, p: Project) {
   const builders = footprint(s, p).map(({ tile }) => tile.structure?.history?.builtById);
   const helper = team.find((c) => c !== lead && builders.includes(c.id));
   const memory = helper
-    ? `${helper.name} helped me finish the ${label[p.goal].toLowerCase()}.`
-    : `We finished the ${label[p.goal].toLowerCase()} I asked for.`;
+    ? `${helper.name} helped me finish the ${projectLabel(p).toLowerCase()}.`
+    : `We finished the ${projectLabel(p).toLowerCase()} I asked for.`;
   if (lead) {
     addPawnMemory(s, lead, {
       kind: 'chat',
@@ -518,9 +550,9 @@ function finish(s: GameState, p: Project) {
     p.trust = (p.trust ?? 0) + 3;
     setSpeechBubble(lead, '♥', s.gameTime, 5, helper ? `Thanks, ${helper.name}!` : 'We did it!');
   }
-  const outcome = lead ? `${lead.name}: “${memory}”` : `${label[p.goal]} is ready.`;
+  const outcome = lead ? `${lead.name}: “${memory}”` : `${projectLabel(p)} is ready.`;
   note(s, p, outcome);
-  addAlert(s, `${label[p.goal]} ready`, outcome, 'good', p.site?.x, p.site?.y,
+  addAlert(s, `${projectLabel(p)} ready`, outcome, 'good', p.site?.x, p.site?.y,
     {projectId: p.id, actorId: p.proposerId});
 }
 
@@ -549,7 +581,7 @@ function inspect(s: GameState, p: Project) {
     const ready =
       p.goal === 'desk'
         ? accessibleDesk(s, p.site)
-        : accessibleDorm(s, p.site) &&
+        : accessibleDorm(s, p.site, p.housing) &&
           parts.every(({ tile, expected }) => expected !== 'bed' || isTileEnclosed(s, tile.x, tile.y));
     if (!ready) {
       p.blocked = 'Check access and enclosure at the site.';
@@ -570,13 +602,13 @@ function inspect(s: GameState, p: Project) {
         note(s, p, `${c.name} settled in`);
       }
     }
-    if (p.usedBy.length >= 3) {
+    if (p.usedBy.length >= (p.housing ? 1 : 3)) {
       p.status = 'used';
       const names = p.usedBy.map((id) => s.pawns.find((c) => c.id === id)?.name).filter(Boolean);
       addAlert(
         s,
         'First night under cover',
-        names.join(', ') + ' have slept in the dorm.',
+        p.housing ? names.join(', ') + ' slept in the new bed.' : names.join(', ') + ' have slept in the dorm.',
         'good',
         p.site.x,
         p.site.y,
@@ -605,7 +637,7 @@ export function recordDeskUse(s: GameState, researcher: Pawn, x: number, y: numb
 }
 
 function refresh(s: GameState, p: Project) {
-  const key = () => JSON.stringify([p.status, p.site, p.trees, p.blocked, p.woodLeft, p.proposerId]);
+  const key = () => JSON.stringify([p.status, p.site, p.trees, p.blocked, p.woodLeft, p.proposerId, p.housing]);
   const before = key();
   quote(s, p);
   if (!home(s).some((c) => c.id === p.proposerId)) p.proposerId = p.ownerId;
@@ -613,13 +645,20 @@ function refresh(s: GameState, p: Project) {
 }
 
 export function stepProjects(s: GameState) {
+  const arc = s.campLife?.arc;
+  if (arc && !arc.hidden && ['cooking','decide','deliver','recover','promise'].includes(arc.stage) &&
+      s.gameTime-arc.started < 60 && !s.autonomy?.projects.length) return;
   const a = s.autonomy;
   if (!a || s.gameTime < a.nextCheck || s.gameOver || s.victory) return;
   a.nextCheck = s.gameTime + 0.55;
   const crisis = danger(s);
   for (const p of a.projects) {
     if (p.status === 'cancelled') continue;
-    if (p.status === 'used') {
+    // A fourth resident does not have to wait until all three original residents
+    // sleep. Keep the result briefly visible before offering a separate quote.
+    const needExtension = p.goal === 'dorm' && p.status === 'operational' && missingBeds(s) > 0 &&
+      !s.alerts.some(a => a.projectId === p.id && s.gameTime - a.createdAt < 12);
+    if (p.status === 'used' || needExtension) {
       if (p.paid && need(s, p.goal)) {
         // A fulfilled plan is distinct from a cancellation. Growth or destruction
         // can create another need, which requires its own fresh authorization.
@@ -633,6 +672,16 @@ export function stepProjects(s: GameState) {
       continue;
     }
     if (p.status === 'paused' && (!p.deferred || p.retryAt > s.gameTime)) continue;
+    if (p.status !== 'operational' && !home(s).some(c => c.id === p.ownerId)) {
+      const role = p.status === 'gathering' || p.goal === 'wood' ? 'grower' : 'builder';
+      const successor = candidates(s, role)[0];
+      if (successor) {
+        p.ownerId = successor.id;
+        p.crew = [successor.id];
+        if (!p.announced && !home(s).some(c => c.id === p.proposerId)) p.proposerId = successor.id;
+        note(s, p, successor.name + ' took over the work.');
+      }
+    }
     if (p.status === 'operational' && !crisis) p.blocked = undefined;
     if (crisis) {
       if (p.status === 'gathering' && !p.suspended) {
@@ -664,8 +713,9 @@ export function stepProjects(s: GameState) {
   const old = active('wood');
   if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used')) create(s, 'wood');
   const dormBuilding = active('dorm')?.status === 'building';
+  const shelterFirst = getAmbientTemperature(s) <= 5 && (missingBeds(s) > 0 || dormBuilding);
   if (
-    !dormBuilding &&
+    !dormBuilding && !shelterFirst &&
     !active('desk') &&
     mode(pol, 'desk') !== 'manual' &&
     need(s, 'desk') &&
@@ -673,6 +723,7 @@ export function stepProjects(s: GameState) {
       s.pendingSuggestion?.actionKind === 'build_desk')
   )
     create(s, 'desk');
-  const next = a.projects.find((p) => p.status === 'proposed' && delegated(p.goal) && !p.blocked);
+  const next = a.projects.find(p => p.status === 'proposed' && delegated(p.goal) && !p.blocked &&
+    (!shelterFirst || p.goal !== 'desk'));
   if (next) begin(s, next, 'delegate');
 }

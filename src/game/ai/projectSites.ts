@@ -1,24 +1,29 @@
-import { getColonyIndex } from '../colonyIndex';
+import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../constants';
 import { computeReachableTiles, isTileWalkable } from '../pathfinding';
 import type { GameState, Tile } from '../types';
 import type { Point } from './planTypes';
 
-type Goal = 'dorm' | 'desk';
+type Goal = 'heater' | 'cooler' | 'dorm' | 'cabin' | 'bed' | 'desk';
 
 const dorm = ROOM_PREFABS.find((p) => p.id === 'dorm_3bed')!;
-const door = dorm.cells.find((c) => c.structure === 'door')!;
-const beds = dorm.cells.filter((c) => c.structure === 'bed');
+const cabin = ROOM_PREFABS.find(p => p.id === 'cabin_4x4')!;
+const bed = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'bed' as const }] };
+export const housingShape = (housing?: 'cabin' | 'bed') =>
+  housing === 'bed' ? bed : housing === 'cabin' ? cabin : dorm;
 const desk = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'research_bench' as const }] };
+const shapes = { dorm, cabin, bed, desk, cooler:desk, heater:bed };
+const doors = {
+  dorm: dorm.cells.find(c => c.structure === 'door')!,
+  cabin: cabin.cells.find(c => c.structure === 'door')!, bed: undefined, desk: undefined, cooler:undefined, heater:undefined,
+};
 const dist2 = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
 
 // The original hearth remains the anchor as beds are added. The colony centroid
 // moves with every new building and would change a mandate during construction.
 function camp(s: GameState): Point {
-  const center = { x: Math.floor(s.width / 2), y: Math.floor(s.height / 2) };
   const index = getColonyIndex(s);
-  const anchors = index.structureTiles.campfire ?? index.stockpileTiles.filter((t) => isTileWalkable(t));
-  return anchors.reduce((a, b) => (dist2(b, center) < dist2(a, center) ? b : a), anchors[0] ?? center);
+  return campAnchor(s, index.structureTiles.campfire, index.stockpileTiles);
 }
 
 export function withinArea(s: GameState, p: Point, radius: number): boolean {
@@ -89,7 +94,7 @@ function survey(s: GameState, radius: number) {
     if (fl.secondLampX != null && fl.secondLampY != null) reserve({ x: fl.secondLampX, y: fl.secondLampY });
   }
   const { steps, count } = routes(open, w, start);
-  const available = (t: Tile) => {
+  const available = (t: Tile, allowFloor = false) => {
     const k = t.y * w + t.x;
     return (
       steps[k] &&
@@ -97,8 +102,7 @@ function survey(s: GameState, radius: number) {
       !t.structure &&
       !t.blueprint &&
       t.zone === 'none' &&
-      t.terrain !== 'wood_floor' &&
-      t.terrain !== 'stone_floor'
+      (allowFloor || (t.terrain !== 'wood_floor' && t.terrain !== 'stone_floor'))
     );
   };
   return { s, w, home, start, open, steps, count, available };
@@ -124,29 +128,32 @@ export function safeTrees(s: GameState, radius: number): Point[] {
 type Survey = ReturnType<typeof survey>;
 
 function vacant(q: Survey, goal: Goal, x: number, y: number) {
-  const shape = goal === 'dorm' ? dorm : desk;
+  const shape = shapes[goal];
   if (x < 1 || y < 1 || x + shape.width >= q.w || y + shape.height >= q.s.height) return false;
   for (let row = y; row < y + shape.height; row++) {
     for (let col = x; col < x + shape.width; col++) {
       const t = q.s.tiles[row][col];
-      if (t.natural !== 'none' || t.designation !== 'none' || !q.available(t)) return false;
+      if (t.natural !== 'none' || t.designation !== 'none' || !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
     }
   }
-  // This prefab's only door faces south.
-  return goal !== 'dorm' || !!q.steps[(y + door.dy + 1) * q.w + x + door.dx];
+  if (goal === 'bed' || goal==='heater' || goal==='cooler') return isTileEnclosed(q.s, x, y);
+  const door = doors[goal];
+  return !door || !!q.steps[(y + door.dy + 1) * q.w + x + door.dx];
 }
 
 function preservesAccess(q: Survey, goal: Goal, x: number, y: number) {
+  if (goal === 'bed' || goal==='heater') return true; // Walkable furniture in an existing room.
+  const door = doors[goal];
   const projected = q.open.slice();
   const blocked: number[] = [];
-  for (const c of (goal === 'dorm' ? dorm : desk).cells) {
+  for (const c of shapes[goal].cells) {
     if (STRUCTURES[c.structure].walkable) continue;
     const k = (y + c.dy) * q.w + x + c.dx;
     projected[k] = 0;
     blocked.push(k);
   }
   const after = routes(projected, q.w, q.start);
-  if (goal === 'dorm' && !after.steps[(y + door.dy + 1) * q.w + x + door.dx]) return false;
+  if (door && !after.steps[(y + door.dy + 1) * q.w + x + door.dx]) return false;
   if (
     !blocked.every((k) => after.steps[k - 1] || after.steps[k + 1] || after.steps[k - q.w] || after.steps[k + q.w])
   ) {
@@ -172,10 +179,13 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
   for (let y = 1; y < s.height - 1; y++)
     for (let x = 1; x < q.w - 1; x++) {
       if (!vacant(q, goal, x, y)) continue;
-      const entrance = goal === 'dorm' ? (y + door.dy) * q.w + x + door.dx : y * q.w + x;
+      const door = doors[goal];
+      const entrance = door ? (y + door.dy) * q.w + x + door.dx : y * q.w + x;
       const steps = q.steps[entrance] - 1;
       // Leave space around the hearth for meals and paths, prefer a short approach.
-      const score = steps + (goal === 'desk' && steps < 3 ? 8 : 0) + dist2(q.home, { x, y }) * 0.01;
+      const doorway = goal === 'bed' && [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy]) =>
+        s.tiles[y+dy][x+dx].structure?.type === 'door');
+      const score = steps + (doorway ? 8 : 0) + (goal === 'desk' && steps < 3 ? 8 : 0) + dist2(q.home, { x, y }) * 0.01;
       ranked.push({ x, y, score });
     }
   ranked.sort((a, b) => a.score - b.score);
@@ -183,7 +193,7 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
   const alternate: Point[] = [];
   for (const p of ranked) {
     if (!preservesAccess(q, goal, p.x, p.y)) continue;
-    const near = choices.some((c) => dist2(p, c) < (goal === 'dorm' ? 16 : 4));
+    const near = choices.some((c) => dist2(p, c) < (doors[goal] ? 16 : 4));
     if (!near || alternate.length < 3) (near ? alternate : choices).push({ x: p.x, y: p.y });
     if (choices.length === 4) break;
   }
@@ -191,9 +201,13 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
 }
 
 // Completion is about actual accessibility, independent of the current mandate.
-export function accessibleDorm(s: GameState, p: Point): boolean {
+export function accessibleDorm(s: GameState, p: Point, housing?: 'bed' | 'cabin'): boolean {
   const home = camp(s);
   const open = computeReachableTiles(s, home.x, home.y);
+  if (housing === 'bed') return s.tiles[p.y]?.[p.x]?.structure?.type === 'bed' &&
+    isTileEnclosed(s,p.x,p.y) && !!open[p.y * s.width + p.x];
+  const door = doors[housing ?? 'dorm'];
+  const beds = housingShape(housing).cells.filter(c => c.structure === 'bed');
   const x = p.x + door.dx,
     y = p.y + door.dy;
   return (

@@ -1,3 +1,8 @@
+import { runRiverReunionTests } from './riverReunion.test';
+import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
+import { runRescueTestsLiving } from './rescue.test';
+import { runSocialLivingTests } from './socialLiving.test';
+import { runCrewTests } from './crew.test';
 import { runEntryTests } from './entry.test';
 import { runLibraryTests } from './library.test';
 import { runJacketProjectTests } from './jacketProject.test';
@@ -5326,6 +5331,41 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },
+  { name: 'Suite 43 (Crew)', fn: () => withSeededRandom(4300, () => {
+    const r = runCrewTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 44 (Relationships and succession)', fn: () => withSeededRandom(4400, () => {
+    const r = runSocialLivingTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 45 (Rescue and shelter)', fn: () => withSeededRandom(4500, () => {
+    const r = runRescueTestsLiving();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 46 (The Last Meal)', fn: () => withSeededRandom(4600, () => {
+    const r = runCampLifeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 47 (River reunion)', fn: () => withSeededRandom(4700, () => {
+    const r = runRiverReunionTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 48 (Council)', fn: () => withSeededRandom(4800, () => {
+    const r = runCouncilTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 49 (Camp openings)', fn: () => {
+    const r = runCampMatrix();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
 ];
 
 export async function runAllTests() {

@@ -14,10 +14,11 @@ import { STRUCTURES } from '../constants';
 import { isAtCamp } from '../character/journey';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { sound } from '../sound';
+import { canConverse, courtshipStep, endRelationship } from './bonds';
 
 const MAX_MEMORIES = 16;
 const MILESTONES = new Set<PawnMemory['kind']>([
-  'river_light', 'raid_survived', 'saved_life', 'owed_life', 'witnessed_death', 'wedding',
+  'river_light', 'raid_survived', 'saved_life', 'owed_life', 'witnessed_death', 'wedding', 'romance',
   'kept_promise', 'broken_promise', 'reciprocity',
 ]);
 
@@ -77,6 +78,10 @@ export function addPawnMemory(
   }
 ) {
   if (!pawn.memories) pawn.memories = [];
+  // A single occurrence can have several perspectives (or a later act of
+  // reciprocity). Replaying the same perspective must not pay twice.
+  if (entry.eventId && pawn.memories.some(m => m.eventId === entry.eventId &&
+      m.kind === entry.kind && m.otherId === entry.otherId)) return;
   const opDelta = entry.opinionDelta ?? 0;
   const mem: PawnMemory = {
     id: uid('mem'),
@@ -98,7 +103,9 @@ export function addPawnMemory(
     // a recent turning point, still bounding storage if every entry is important.
     for (let i = pawn.memories.length - 1; i > 0; i--) {
       const older = pawn.memories[i];
-      if (!MILESTONES.has(older.kind) || older.expiresAt <= state.gameTime) {
+      // Mood expiration does not make a marriage or bereavement routine.
+      const defining = older.kind === 'wedding' || older.kind === 'romance' || older.kind === 'witnessed_death';
+      if (!defining && (!MILESTONES.has(older.kind) || older.expiresAt <= state.gameTime)) {
         pawn.memories.splice(i, 1);
         break;
       }
@@ -127,6 +134,7 @@ function deriveStatus(
   opinion: number,
   sharedEvents: number
 ): RelationEdge['status'] {
+  if (prev === 'ex') return 'ex';
   if (prev === 'spouse') return opinion < -35 ? 'ex' : 'spouse';
   if (prev === 'lover') return opinion < -20 ? 'ex' : 'lover';
   if (opinion <= -32) return 'rival';
@@ -156,7 +164,9 @@ export function adjustRelation(
   cur.opinion = Math.max(-100, Math.min(100, Math.round(cur.opinion + delta)));
   cur.lastInteractAt = state.gameTime;
   cur.sharedEvents += 1;
-  cur.status = deriveStatus(cur.status, cur.opinion, cur.sharedEvents);
+  const previous = cur.status;
+  cur.status = deriveStatus(previous, cur.opinion, cur.sharedEvents);
+  if (cur.status === 'ex' && previous !== 'ex') endRelationship(state, aId, bId);
   state.relationships[aId][bId] = cur;
 
   if (symmetric) {
@@ -194,9 +204,10 @@ export function performSocialInteraction(
     fy?: number
   ) => void
 ) {
-  if (!isAtCamp(a) || !isAtCamp(b)) return;
+  if (!canConverse(a,b)) return;
   const edgeAB = getRelation(state, a.id, b.id);
-  const edgeBA = getRelation(state, b.id, a.id);
+  // Both pawns can finish the same conversation a frame apart.
+  if (edgeAB.sharedEvents > 0 && state.gameTime - edgeAB.lastInteractAt < 4) return;
 
   // Restore social & joy needs for both
   a.social = Math.min(100, (a.social ?? 70) + 16);
@@ -237,7 +248,7 @@ export function performSocialInteraction(
 
   if (Math.random() < Math.max(0, negativeChance)) {
     // Insult or non-lethal Social Fight!
-    adjustRelation(state, a.id, b.id, -10, true);
+    adjustRelation(state, a.id, b.id, -10);
     setSpeechBubble(a, '💢', state.gameTime, 4.5, 'Insult!');
     setSpeechBubble(b, '😠', state.gameTime, 4.5);
     addThoughtFn(b, `insult_${a.id}`, `Insulted by ${a.name}`, -6, 120, state.gameTime);
@@ -288,13 +299,15 @@ export function performSocialInteraction(
   // Positive bonding / comfort / romance / wedding!
   const socialBoost = a.trait === 'Socialite' || b.trait === 'Socialite' ? 14 : 8;
   const edictBoost = state.activeEdict === 'generous_rations' ? 4 : 0;
-  const updatedAB = adjustRelation(state, a.id, b.id, socialBoost + edictBoost, true);
-  const avgOpinion = (updatedAB.opinion + edgeBA.opinion) * 0.5;
+  const recovering = edgeAB.opinion < 0 && (a.origin?.socialSkill === 0 || b.origin?.socialSkill === 0);
+  const boost = recovering ? 3 : socialBoost + edictBoost;
 
   // Comforting a sad colonist
-  if (b.mood < 42 && (a.trait === 'Kind' || updatedAB.opinion >= 20)) {
-    setSpeechBubble(a, '💛', state.gameTime, 4.5, 'Cheer up');
-    setSpeechBubble(b, '🙂', state.gameTime, 4.5);
+  if ((b.mood < 42 || (b.mourning?.until ?? 0) > state.gameTime) &&
+      (a.trait === 'Kind' || edgeAB.opinion >= 20)) {
+    adjustRelation(state, a.id, b.id, boost);
+    setSpeechBubble(a, '💛', state.gameTime, 4.5, 'I’m here.');
+    setSpeechBubble(b, '💛', state.gameTime, 4.5);
     addThoughtFn(b, 'comforted', `Comforted by ${a.name}`, 8, 120, state.gameTime);
     addPawnMemory(state, b, {
       kind: 'chat',
@@ -307,30 +320,18 @@ export function performSocialInteraction(
     return;
   }
 
-  // Romance progression (Friends >= 52 -> Lovers -> Wedding >= 76!)
-  const alreadyPartnered =
-    updatedAB.status === 'lover' || updatedAB.status === 'spouse';
-  const hasOtherLover = (pid: string) =>
-    Object.values(state.relationships?.[pid] ?? {}).some(
-      (e) => e.status === 'lover' || e.status === 'spouse'
-    );
-
-  if (
-    !alreadyPartnered &&
-    avgOpinion >= 52 &&
-    !a.isYouth &&
-    !b.isYouth &&
-    !hasOtherLover(a.id) &&
-    !hasOtherLover(b.id) &&
-    Math.random() < 0.35
-  ) {
-    state.relationships![a.id][b.id].status = 'lover';
-    if (!state.relationships![b.id]) state.relationships![b.id] = {};
-    state.relationships![b.id][a.id] = {
-      ...getRelation(state, b.id, a.id),
-      status: 'lover',
-      opinion: Math.max(60, getRelation(state, b.id, a.id).opinion),
-    };
+  const stage = courtshipStep(state,a,b);
+  if (stage === 'a-declines' || stage === 'b-declines') {
+    const [decliner, listener] = stage === 'a-declines' ? [a,b] : [b,a];
+    setSpeechBubble(decliner, '💬', state.gameTime, 4.5, 'Not yet.');
+    addPawnMemory(state, listener, {
+      kind:'chat', otherId:decliner.id, otherName:decliner.name, moodDelta:0,
+      summary:`${decliner.name} asked for more time. I agreed to wait.`,
+    });
+    adjustRelation(state, a.id, b.id, 0, true);
+    return;
+  }
+  if (stage === 'romance') {
     setSpeechBubble(a, '❤️', state.gameTime, 6, 'Lovers!');
     setSpeechBubble(b, '❤️', state.gameTime, 6, 'Lovers!');
     addThoughtFn(a, `lover_${b.id}`, `In love with ${b.name}`, 12, 360, state.gameTime);
@@ -363,20 +364,17 @@ export function performSocialInteraction(
     return;
   }
 
-  if (
-    updatedAB.status === 'lover' &&
-    avgOpinion >= 76 &&
-    Math.random() < 0.32
-  ) {
-    state.relationships![a.id][b.id].status = 'spouse';
-    state.relationships![b.id][a.id].status = 'spouse';
+  if (stage === 'wedding') {
     state.stats.weddingsHeld = (state.stats.weddingsHeld ?? 0) + 1;
     sound.play('research');
     setSpeechBubble(a, '💍', state.gameTime, 7, 'Married!');
     setSpeechBubble(b, '💍', state.gameTime, 7, 'Married!');
     for (const col of state.pawns) {
-      if (col.faction === 'colony' && !col.dead && isAtCamp(col)) {
-        addThoughtFn(col, 'wedding_party', `Attended ${a.name} & ${b.name}'s wedding!`, 15, 260, state.gameTime);
+      if (col.faction === 'colony' && !col.dead && !col.downed && isAtCamp(col) &&
+          col.job.type !== 'sleep' && Math.hypot(col.x - a.x,col.y - a.y) <= 6) {
+        const partner = col === a ? b : col === b ? a : null;
+        addThoughtFn(col, partner ? 'wedding_' + partner.id : 'wedding_party',
+          partner ? `Married ${partner.name}` : `Attended ${a.name} & ${b.name}'s wedding!`, 15, 260, state.gameTime);
         col.joy = 100;
         col.social = 100;
         setSpeechBubble(col, '🎉', state.gameTime, 5);
@@ -401,7 +399,7 @@ export function performSocialInteraction(
     pushAlertFn(
       state,
       `Colony Wedding: ${a.name} & ${b.name}!`,
-      `The whole colony celebrated their wedding around the hearth! (+15 Mood to all)`,
+      `Nearby guests celebrated the ceremony. (+15 Mood for guests)`,
       'good',
       a.x,
       a.y
@@ -410,6 +408,7 @@ export function performSocialInteraction(
   }
 
   // Normal friendly chat
+  adjustRelation(state, a.id, b.id, boost, true);
   const chatIcons = ['💬', '😄', '☕', '🤝'];
   const ic = chatIcons[Math.floor(Math.random() * chatIcons.length)];
   setSpeechBubble(a, ic, state.gameTime, 4.0);
@@ -839,10 +838,10 @@ function applyBrokenPromiseFallout(
       )
     : undefined;
   if (mayor) {
-    adjustRelation(state, pawn.id, mayor.id, -25, false);
+    if (mayor.id !== otherId) adjustRelation(state, pawn.id, mayor.id, -25, false);
   } else {
     for (const col of state.pawns) {
-      if (col.faction === 'colony' && !col.dead && col.id !== pawn.id) {
+      if (col.faction === 'colony' && !col.dead && col.id !== pawn.id && col.id !== otherId) {
         adjustRelation(state, pawn.id, col.id, -25, false);
       }
     }
@@ -928,10 +927,10 @@ export function tickPromisesAndConsequences(
             )
           : undefined;
         if (mayor) {
-          adjustRelation(state, saved.id, mayor.id, 18, false);
+          if (mayor.id !== rescuer?.id) adjustRelation(state, saved.id, mayor.id, 18, false);
         } else {
           for (const col of state.pawns) {
-            if (col.faction === 'colony' && !col.dead && col.id !== saved.id) {
+            if (col.faction === 'colony' && !col.dead && col.id !== saved.id && col.id !== rescuer?.id) {
               adjustRelation(state, saved.id, col.id, 10, false);
             }
           }

@@ -16,6 +16,7 @@ export type ColonyConfig = {
   scenario: ScenarioType;
   crew: Pawn[];
   firstRoof?: boolean;
+  lastMeal?: boolean;
   firstLightPrototype?: boolean;
   earlyStoryPrototypes?: boolean;
 };

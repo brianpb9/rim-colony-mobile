@@ -1,3 +1,5 @@
+import { residents } from '../game/world/leadership';
+import { recovering, rescueLabel } from '../game/ai/rescue';
 import { restJobLabel, isResting } from '../game/character/rest';
 import { buildCoalescedTimelineMemories } from '../game/story/profileTimeline';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -635,15 +637,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     setActiveTab(initialTab ?? 'overview');
   }, [initialTab]);
 
-  const livingColonists = useMemo(
-    () => state.pawns.filter((p) => p.faction === 'colony' && !p.dead),
-    [state.pawns]
-  );
+  const livingColonists = residents(state);
 
-  const pawn = useMemo(
-    () => state.pawns.find((p) => p.id === pawnId) ?? livingColonists[0] ?? null,
-    [state.pawns, pawnId, livingColonists]
-  );
+  const pawn = state.pawns.find(p => p.id === pawnId) ?? livingColonists[0] ?? null;
 
   const [selectedPart, setSelectedPart] = useState<BodyPartId>(() =>
     pawn ? getDefaultSelectedLimb(pawn) : 'torso'
@@ -694,7 +690,8 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   );
   const isRally = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
   const expression = resolveExpression(pawn, hasHostiles, isRally);
-  const expressionLabel = EXPRESSION_LABELS[expression];
+  const expressionLabel = expression === 'sad' && (pawn.mourning?.until ?? 0) > state.gameTime
+    ? 'Grieving' : EXPRESSION_LABELS[expression];
   const journey = getPawnJourney(state, pawn);
 
   const traitDef = TRAIT_POOL.find((t) => t.name === pawn.trait);
@@ -733,15 +730,20 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     pawn.medicalRecoveryUntil && pawn.medicalRecoveryUntil > state.gameTime
       ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
       : 0;
+  const rescue = isAliveColony && pawn.downed && !journey ? rescueLabel(state, pawn) : null;
   const needsMedical =
     isAliveColony &&
     (pawn.downed || pawn.bleeding > 0 || pawn.hp < pawn.maxHp || Boolean(pawn.illness));
+  const stabilized = recovering(state, pawn);
+  const recoveryLabel = pawn.downed && pawn.stabilizedWhileDown
+    ? 'Stabilized · needs rescue'
+    : `Ready in ${medkitCooldownLeft}s`;
   const medkitDisabled =
     Boolean(pawn.awayOnExpeditionId) ||
     !needsMedical ||
     isHardPaused ||
     state.resources.medicine < 1 ||
-    (medkitCooldownLeft > 0 && pawn.bleeding <= 0);
+    stabilized;
   const medkitReason = !isAliveColony
     ? 'Cannot apply Field Medkit to this unit.'
     : !needsMedical
@@ -750,8 +752,8 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
         ? 'Simulation is manually paused — unpause to apply Field Medkit.'
         : state.resources.medicine < 1
           ? 'No Medicine in colony stockpile.'
-          : medkitCooldownLeft > 0 && pawn.bleeding <= 0
-            ? `Recently stabilized — ready again in ${medkitCooldownLeft}s.`
+          : stabilized
+            ? recoveryLabel
             : 'Stops bleeding, tends open wounds & restores +18 HP (1 Medicine).';
 
   const handleApplyMedkit = () => {
@@ -794,29 +796,17 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   );
 
   // Social bonds: live getColonistBonds + remaining living colonists so graph/list is always grounded in live crew
-  const socialBonds = useMemo(() => {
-    const direct = getColonistBonds(state, pawn.id);
-    const seen = new Set(direct.map((b) => b.other.id));
-    const combined = [...direct];
-    for (const col of state.pawns) {
-      if (col.faction === 'colony' && !col.dead && col.id !== pawn.id && !seen.has(col.id)) {
-        combined.push({ other: col, edge: getRelation(state, pawn.id, col.id) });
-      }
+  const socialBonds = getColonistBonds(state, pawn.id);
+  const seen = new Set(socialBonds.map(b => b.other.id));
+  for (const col of livingColonists) {
+    if (col.id !== pawn.id && !seen.has(col.id)) {
+      socialBonds.push({ other:col, edge:getRelation(state,pawn.id,col.id) });
     }
-    return combined;
-  }, [state, pawn.id]);
-
-  const bondedPet = useMemo(() => {
-    if (pawn.bondedPetId) {
-      return state.pawns.find((p) => p.id === pawn.bondedPetId && !p.dead) ?? null;
-    }
-    return state.pawns.find((p) => p.faction === 'pet' && !p.dead) ?? null;
-  }, [state.pawns, pawn.bondedPetId]);
-
-  const owedLifePawn = useMemo(
-    () => (pawn.owedLifeTo ? state.pawns.find((p) => p.id === pawn.owedLifeTo) ?? null : null),
-    [state.pawns, pawn.owedLifeTo]
-  );
+  }
+  const bondedPet = pawn.bondedPetId
+    ? state.pawns.find(p => p.id === pawn.bondedPetId && !p.dead)
+    : state.pawns.find(p => p.faction === 'pet' && !p.dead);
+  const owedLifePawn = pawn.owedLifeTo ? state.pawns.find(p => p.id === pawn.owedLifeTo) : undefined;
 
   const specialization = getSpecializationTitle(pawn);
   const whyDiagnostics = journey ? [journey.summary] : explainWhyNotWorking(state, pawn);
@@ -837,32 +827,13 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     return list;
   }, [pawn.bodyParts, pawn.scars]);
 
-  const definingMemory = useMemo(
-    () => pickLifeDefiningMemory(pawn.memories),
-    [pawn.memories]
-  );
-
-  const definingSharedPeers = useMemo(() => {
-    if (!definingMemory?.eventId) return [];
-    const targetEventId = definingMemory.eventId;
-    return state.pawns
-      .filter(
-        (other) =>
-          other.id !== pawn.id &&
-          (other.memories ?? []).some((m) => m.eventId === targetEventId)
-      )
-      .map((other) => other.name);
-  }, [definingMemory?.eventId, pawn.id, state.pawns]);
-
-  const definingOtherPawn = useMemo(() => {
-    if (!definingMemory?.otherId) return null;
-    return state.pawns.find((other) => other.id === definingMemory.otherId) ?? null;
-  }, [definingMemory?.otherId, state.pawns]);
-
-  const timelineMemories = useMemo(
-    () => buildCoalescedTimelineMemories(pawn.memories ?? []),
-    [pawn.memories]
-  );
+  const definingMemory = pickLifeDefiningMemory(pawn.memories);
+  const definingSharedPeers = definingMemory?.eventId ? state.pawns.filter(other =>
+    other.id !== pawn.id && other.memories?.some(m => m.eventId === definingMemory.eventId)
+  ).map(other => other.name) : [];
+  const definingOtherPawn = definingMemory?.otherId
+    ? state.pawns.find(other => other.id === definingMemory.otherId) : undefined;
+  const timelineMemories = buildCoalescedTimelineMemories(pawn.memories ?? []);
 
   const tabs: Array<{
     id: ProfileTab;
@@ -1323,13 +1294,14 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   {isAliveColony && pawn.downed && !journey && (
                     <button
                       type="button"
+                      disabled={!rescue?.button}
                       onClick={() => {
-                        if (commandRescuePawn(state, pawn.id)) onMutate();
+                        if (rescue?.button && commandRescuePawn(state, pawn.id, rescue.button === 'Release one medic')) onMutate();
                       }}
                       className="min-h-[44px] px-3 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
                     >
                       <HeartPulse className="w-4 h-4" />
-                      <span>Prioritize Rescue</span>
+                      <span>{rescue?.button ?? rescue?.text}</span>
                     </button>
                   )}
 
@@ -1345,9 +1317,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                       {isHardPaused && (
                         <span className="text-[11px] font-medium text-[#F1A543]">Unpause first</span>
                       )}
-                      {!isHardPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
+                      {!isHardPaused && stabilized && (
                         <span className="text-[11px] font-medium text-[#AEC0C1] rf-nums">
-                          Ready in {medkitCooldownLeft}s
+                          {recoveryLabel}
                         </span>
                       )}
                     </button>
@@ -1591,13 +1563,14 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     {pawn.downed && (
                       <button
                         type="button"
+                        disabled={!rescue?.button}
                         onClick={() => {
-                          if (commandRescuePawn(state, pawn.id)) onMutate();
+                          if (rescue?.button && commandRescuePawn(state, pawn.id, rescue.button === 'Release one medic')) onMutate();
                         }}
                         className="flex-1 min-w-[160px] min-h-[44px] px-4 rounded-xl bg-[#71BD88] text-[#11191C] hover:brightness-105 text-xs font-bold flex items-center justify-center gap-1.5 transition"
                       >
                         <HeartPulse className="w-4 h-4" />
-                        <span>Prioritize Rescue</span>
+                        <span>{rescue?.button ?? rescue?.text}</span>
                       </button>
                     )}
                     <button
@@ -1642,7 +1615,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     {specialization.skillLabel} Lv. {specialization.level} / 18
                   </div>
                   <div className="text-[11px] text-[#AEC0C1]">
-                    Passions boost learning up to 2.1x XP
+                    Passion improves the chance to learn.
                   </div>
                 </div>
               </div>
@@ -1652,6 +1625,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] mb-3">
                   Skills &amp; Passions
                 </h3>
+                <p className="mb-3 text-sm text-[#BEC9CD]">
+                  Practice helps less with repetition. Each skill can grow once a day.
+                  Above level 12, try a new project or a different challenge.
+                </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {ALL_SKILLS.map((sk) => {
                     const lv = pawn.skills[sk.key] ?? 0;
@@ -2297,7 +2274,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                     className="px-2 py-0.5 rounded-md text-[11px] font-bold"
                                     style={{ color: tag.color, backgroundColor: tag.bg }}
                                   >
-                                    {tag.label}
+                                    {pawn.familyIds?.includes(other.id) ? 'Family' :
+                                      other.dead && edge.status === 'spouse' ? 'Late spouse' :
+                                      other.dead && edge.status === 'lover' ? 'Late partner' : tag.label}
                                   </span>
                                   {isOwedLife && (
                                     <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/55 text-[#E8AD55] text-[11px] font-bold">

@@ -1,3 +1,6 @@
+import { CouncilAgenda } from './CouncilAgenda';
+import { housingShape } from '../game/ai/projectSites';
+import { projectLabel } from '../game/ai/planTypes';
 import { useEffect, useRef, useState } from 'react';
 import {
   Axe, BedDouble, Check, ChevronRight, CircleCheck, ClipboardList, FlaskConical, Hammer,
@@ -50,12 +53,13 @@ export function shouldShowPlanCard(state: GameState) {
 
 export function projectLine(p: Project) {
   const status = p.blocked ?? (p.status === 'building' ? `${p.completed}/${p.total} built` : stages[p.status]);
-  return `${goals[p.goal]} · ${status}`;
+  return `${projectLabel(p)} · ${status}`;
 }
 
 function benefit(p: Project, facts: Facts) {
   if (p.goal === 'dorm') {
-    return facts.stillNeeded ? `${facts.beds} beds now · ${facts.stillNeeded} still needed` : `${facts.beds} beds`;
+    const count = facts.beds === 1 ? '1 bed' : facts.beds + ' beds';
+    return facts.stillNeeded ? count + ' now · ' + facts.stillNeeded + ' still needed' : count;
   }
   return p.goal === 'desk' ? `${facts.cost} wood · ${p.cost.steel} steel` : `Target ${p.target} wood`;
 }
@@ -65,6 +69,8 @@ function Proposal({state, project: p, facts}: {state: GameState; project: Projec
   const Icon = icons[p.goal];
   const request = p.goal === 'wood' ? 'Can we restock the woodpile?'
     : p.goal === 'desk' ? 'Can we build a desk for research?'
+    : p.housing === 'bed' ? 'Can we fit another bed indoors?'
+    : p.housing === 'cabin' ? 'Can we build a cabin for one?'
     : state.hour >= 6 && state.hour < 17 ? 'Can we build a dorm before dark?' : 'Can we build a dorm for the crew?';
   return (
     <>
@@ -73,7 +79,7 @@ function Proposal({state, project: p, facts}: {state: GameState; project: Projec
           {speaker ? <CharacterPortraitSVG pawn={speaker} size={48} animate={false} /> : <Icon size={22} />}
         </span>
         <div>
-          <p>{speaker && <>{speaker.name} · </>}<span>{goals[p.goal]}</span></p>
+          <p>{speaker && <>{speaker.name} · </>}<span>{projectLabel(p)}</span></p>
           <h3>{request}</h3>
         </div>
       </div>
@@ -154,7 +160,7 @@ export function PlanCard({ state, onOpen, onChange, onFollow, onLocate, onBuildF
         <div className="rp-progress">
           <button type="button" data-plan-source="progress" onClick={() => onOpen(destination)}>
             <span>
-              <strong>{goals[p.goal]}</strong> · {label}
+              <strong>{projectLabel(p)}</strong> · {label}
               {p.status === 'building' && <progress aria-label="Construction" value={p.completed} max={p.total}/>}
             </span>
             <ChevronRight size={17}/>
@@ -212,7 +218,7 @@ function PolicyControls({state, onChange}: Pick<PlanProps, 'state' | 'onChange'>
         {policy.mode === 'manual' && 'You place orders. Residents still care for themselves.'}
         {policy.mode === 'ask' && 'Residents suggest plans and wait for your approval.'}
         {policy.mode === 'delegate' && 'Residents can gather and build within the limits below.'}
-        {' '}Only the three tasks below follow this policy.
+        {' '}Only these three tasks follow this policy. Crew dorm includes indoor beds and one-person cabins.
       </p>
       <h3 className="rp-caption">Task permissions</h3>
       {(Object.keys(goals) as Goal[]).map(goal => {
@@ -285,14 +291,14 @@ function Result({state, project:p, target}: {state: GameState; project?: Project
           <CharacterPortraitSVG pawn={actor} size={48} animate={false} />
         </span> : <CircleCheck size={28}/>}
         <div>
-          <p>{p ? goals[p.goal] : 'Project history'}</p>
+          <p>{p ? projectLabel(p) : 'Project history'}</p>
           <h3>{target.summary}</h3>
         </div>
       </div>
       {event && <p className="rp-note">{event.detail}</p>}
       {p && facts && <>
         {p.goal === 'dorm' && <p className="rp-note"><strong>
-          {facts.stillNeeded ? benefit(p, facts) : `${facts.beds} sheltered beds`}
+          {facts.stillNeeded ? benefit(p, facts) : facts.beds === 1 ? '1 sheltered bed' : facts.beds + ' sheltered beds'}
         </strong></p>}
         {facts.users.length > 0 && <p className="rp-note">
           Used by {facts.users.map(c => c.name).join(', ')}
@@ -312,6 +318,7 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
 }) {
   if (finished(p)) return <Result state={state} project={p} target={planTarget(state, p, 'result')}/>;
   const facts = planFacts(state, p);
+  const residents = state.pawns.filter(c => c.faction === 'colony' && !c.dead).length;
   const crew = state.pawns.filter(person => (p.crew ?? [p.ownerId]).includes(person.id) && !person.dead);
   const site = p.site;
   const siteIndex = p.sites.findIndex(pt => pt.x === site?.x && pt.y === site?.y);
@@ -320,7 +327,7 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
   return (
     <>
       {isOffer(p) ? <Proposal state={state} project={p} facts={facts}/> :
-        <h3>{goals[p.goal]} · {p.status === 'building' ? `${p.completed}/${p.total} built` : stages[p.status]}</h3>}
+        <h3>{projectLabel(p)} · {p.status === 'building' ? `${p.completed}/${p.total} built` : stages[p.status]}</h3>}
       <Hold project={p} facts={facts} {...actions}/>
       {site && (
         <div className="rp-row">
@@ -344,8 +351,8 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
         </p>
       )}
       {p.goal === 'dorm' && <p className="rp-note">
-        <strong>{facts.beds} beds for {state.pawns.filter(c => c.faction === 'colony' && !c.dead).length} residents.</strong>
-        {' '}Settlers choose free beds at bedtime.
+        <strong>{facts.beds} {facts.beds === 1 ? 'bed' : 'beds'} for {residents} {residents === 1 ? 'resident' : 'residents'}.</strong>
+        {' '}{facts.shiftNote ?? 'Settlers choose free beds at bedtime.'}
       </p>}
       {p.decision && <p className="rp-note">
         {p.decision === 'delegate' ? 'Authorized by colony policy.' : 'Approved by you.'}
@@ -367,7 +374,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
   const historical = target && selected === target.projectId && (showResult || !p);
   const {id, version, goal, site} = p ?? {};
   const point = p?.trees[treeIndex] ?? site ?? p?.trees[0];
-  const dormSite = point === site && goal === 'dorm';
+  const dormSite = point === site && goal === 'dorm' ? housingShape(p?.housing) : undefined;
   const x = point?.x, y = point?.y;
   const focus = useRef(onFocus);
   focus.current = onFocus;
@@ -395,7 +402,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
   useEffect(() => {
     preview.current?.(id ?? selected);
     if (settings || x == null || y == null) return;
-    const center = () => focus.current(x + (dormSite ? 2 : 0), y + (dormSite ? 1.5 : 0));
+    const center = () => focus.current(x + ((dormSite?.width ?? 1) - 1) / 2, y + ((dormSite?.height ?? 1) - 1) / 2);
     center();
     window.addEventListener('resize', center);
     return () => window.removeEventListener('resize', center);
@@ -473,12 +480,22 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
           {historical && target ? <Result target={target} state={state} project={p && finished(p) ? p : undefined}/> :
           settings ? <PolicyControls state={state} onChange={onChange} /> : (
             <>
+              {state.campLife?.arc?.hidden && <div className="rp-actions">
+                <h3>The Last Meal</h3>
+                <button className="rp-secondary" onClick={()=>{
+                  const life=state.campLife;
+                  if (life?.arc) { life.arc.hidden=false;life.serial++; }
+                  onChange();
+                  onClose();
+                }}>{state.campLife.arc.stage==='decide'?'Review serving':state.campLife.arc.work==='scout'?'Review expedition':'Review promise'}</button>
+              </div>}
+              <CouncilAgenda state={state} save={onChange}/>
               {projects.length > 1 && (
                 <div className="rp-switcher" role="group" aria-label="Projects">
                   {projects.map(project => (
                     <button type="button" key={project.id} aria-pressed={project.id === id}
                       onClick={() => { select(project.id); report(''); }}>
-                      {goals[project.goal]}
+                      {projectLabel(project)}
                     </button>
                   ))}
                 </div>
@@ -488,7 +505,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
                 <div className="flex gap-3 items-center">
                   <Hammer size={24} className="shrink-0 text-[var(--rf-gold)]" />
                   <div>
-                    <h3 className="text-sm font-bold">No open projects</h3>
+                    <h3 className="text-sm font-bold">{state.civicIdea?.stage==='supported'?'Other projects':'No open projects'}</h3>
                     <p className="rp-note">Request a plan to review the site and cost before you build.</p>
                   </div>
                 </div>}

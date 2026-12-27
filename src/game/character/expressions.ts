@@ -118,7 +118,9 @@ export function resolveExpression(
   }
 
   // Low spirits
-  if (mood < 42) {
+  // Mood is overall welfare. A bereaved partner can still be well cared
+  // for without looking excited. Expired thoughts are pruned by the engine.
+  if (mood < 42 || pawn.thoughts?.some(t => t.id === 'colonist_died' && t.moodDelta <= -16)) {
     return 'sad';
   }
 

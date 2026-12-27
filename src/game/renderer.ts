@@ -55,7 +55,7 @@ interface PawnAppearanceCacheEntry {
 const pawnAppearanceCache = new WeakMap<Pawn, PawnAppearanceCacheEntry>();
 
 function getPawnAppearance(pawn: Pawn): CharacterAppearance {
-  const sig = `${pawn.id}|${pawn.name}|${pawn.faction}|${pawn.skinColor}|${pawn.shirtColor}|${pawn.hairColor}|${pawn.hatColor ?? ''}|${pawn.hasBionic ? 1 : 0}|${pawn.age ?? ''}|${pawn.isYouth ? 1 : 0}|${pawn.scars?.length ?? 0}`;
+  const sig = `${pawn.id}|${pawn.appearanceSeed ?? pawn.name}|${pawn.heroKey}|${pawn.origin?.profession}|${pawn.coatTint}|${pawn.faction}|${pawn.skinColor}|${pawn.shirtColor}|${pawn.hairColor}|${pawn.hatColor ?? ''}|${pawn.hasBionic ? 1 : 0}|${pawn.age ?? ''}|${pawn.isYouth ? 1 : 0}|${pawn.scars?.length ?? 0}`;
   const cached = pawnAppearanceCache.get(pawn);
   if (cached && cached.sig === sig) {
     return cached.app;

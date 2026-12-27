@@ -1,0 +1,42 @@
+.camp-story {
+  border-color: #e8ad5577;
+  background: linear-gradient(160deg, #29363c, #19242a 75%);
+}
+.camp-story:has(> .camp-line) {
+  padding: 6px 12px;
+}
+.camp-line {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 44px;
+}
+.camp-line button {
+  flex: none;
+}
+.camp-line strong {
+  color: var(--rp-accent);
+}
+.camp-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.camp-story .camp-choices button {
+  border: 1px solid #ffcb7550;
+  color: #ffdb9f;
+  background: #364348;
+  min-height: 48px;
+}
+.camp-story .camp-choices button:active {
+  background: #ffcb75;
+  color: #271a0a;
+}
+.camp-note {
+  font-size: 0.875rem;
+  color: var(--rp-muted);
+}
+.camp-story .rp-actions button {
+  flex-grow: 1;
+}

@@ -1,3 +1,7 @@
+import { reconcileLeadership } from './world/leadership';
+import { normalizeBonds } from './social/bonds';
+import { refreshMemoryNames } from './story/campLife';
+import { freezeAppearance } from './character/appearance';
 import { restoreAutonomy } from "./ai/planTypes";
 import { STRUCTURES } from './constants';
 import { getActiveObjective } from './activeObjective';
@@ -709,6 +713,13 @@ export function migrateGameState(parsed: GameState): GameState {
     }
   }
 
+  for (const p of parsed.pawns) freezeAppearance(p);
+  normalizeBonds(parsed);
+  reconcileLeadership(parsed);
+  if (parsed.campLife?.version !== 1 || !Array.isArray(parsed.campLife.meals) ||
+    !Array.isArray(parsed.campLife.facts)) parsed.campLife = undefined;
+  if (parsed.civicIdea && !['cooler','heater'].includes(parsed.civicIdea.goal)) parsed.civicIdea=undefined;
+  refreshMemoryNames(parsed);
   return parsed;
 }
 

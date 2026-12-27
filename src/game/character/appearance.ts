@@ -241,7 +241,7 @@ export const HERO_APPEARANCES: Record<HeroKey, CharacterAppearance> = {
   },
 };
 
-function hashString(input: string): number {
+export function appearanceSeed(input: string): number {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < input.length; i++) {
     h ^= input.charCodeAt(i);
@@ -362,16 +362,29 @@ function mergeScars(baseScars: readonly string[], pawnScars: readonly string[] |
   return Array.from(merged);
 }
 
-/**
- * Deterministically resolves a full Stylized Frontier Survival CharacterAppearance
- * for any Pawn (including signature heroes, raiders, visitors, and legacy v2 saves).
- */
+export function freezeAppearance(pawn: Pawn): void {
+  // Legacy faces used id + display name. Capture that exact seed just once.
+  if (Number.isFinite(pawn.appearanceSeed)) return;
+  const id = typeof pawn.id === 'string' ? pawn.id : 'pawn';
+  const name = typeof pawn.name === 'string' ? pawn.name : 'Settler';
+  pawn.appearanceSeed = appearanceSeed(`${id}:${name}`);
+  if (pawn.faction === 'colony' || !pawn.faction) pawn.heroKey = matchHeroKey(name) ?? undefined;
+}
+
+const workClothes: Record<string, OutfitStyle> = {
+  chef:'work_apron', builder:'timber_vest', medic:'medic_coat', grower:'parka',
+  scout:'scout_tunic', scholar:'engineer_jacket', miner:'work_apron', guard:'frontier_duster',
+};
+
 export function resolveAppearance(pawn: Pawn): CharacterAppearance {
   const safeId = typeof pawn.id === 'string' ? pawn.id : 'pawn';
   const safeName = typeof pawn.name === 'string' ? pawn.name : 'Settler';
-  const seed = hashString(`${safeId}:${safeName}`);
+  const seeded = Number.isFinite(pawn.appearanceSeed);
+  const seed = seeded ? pawn.appearanceSeed! : appearanceSeed(`${safeId}:${safeName}`);
   const hasBionic = Boolean(pawn.hasBionic);
-  const heroKey = pawn.faction === 'colony' || !pawn.faction ? matchHeroKey(safeName) : null;
+  const key = seeded ? pawn.heroKey : matchHeroKey(safeName);
+  const heroKey = (pawn.faction === 'colony' || !pawn.faction) && key && Object.hasOwn(HERO_APPEARANCES, key)
+    ? key : null;
 
   if (heroKey) {
     const preset = HERO_APPEARANCES[heroKey];
@@ -382,6 +395,7 @@ export function resolveAppearance(pawn: Pawn): CharacterAppearance {
 
     return {
       ...preset,
+      coatColor: pawn.coatTint ?? preset.coatColor,
       accessories: [...preset.accessories],
       aging,
       hasBionicArm: hasBionic || preset.hasBionicArm,
@@ -404,9 +418,9 @@ export function resolveAppearance(pawn: Pawn): CharacterAppearance {
   const hairColor = aging === 'elder' && nextHash(seed, 33) % 2 === 0 ? '#BCC4CE' : rawHairHex;
   const hairHighlight = adjustHex(hairColor, 1.24);
 
-  const rawCoatHex = parseHexRgb(pawn.shirtColor)
+  const rawCoatHex = pawn.coatTint ?? (parseHexRgb(pawn.shirtColor)
     ? harmonizeCoatHex(pawn.shirtColor)
-    : pick(DEFAULT_COAT_COLORS, seed, 3);
+    : pick(DEFAULT_COAT_COLORS, seed, 3));
   const coatColor = pawn.faction === 'raider' ? adjustHex(rawCoatHex, 0.68) : rawCoatHex;
   const trimColor =
     pawn.hatColor && parseHexRgb(pawn.hatColor)
@@ -438,9 +452,12 @@ export function resolveAppearance(pawn: Pawn): CharacterAppearance {
     backstory.includes('architect') ||
     backstory.includes('miner');
 
+  const work = pawn.origin?.profession;
   let outfitStyle: OutfitStyle;
   if (pawn.faction === 'raider') {
     outfitStyle = 'raider_rig';
+  } else if (work && Object.hasOwn(workClothes,work)) {
+    outfitStyle = workClothes[work];
   } else if (isMedic && nextHash(seed, 11) % 3 !== 0) {
     outfitStyle = 'medic_coat';
   } else if (isEngineer && nextHash(seed, 12) % 2 === 0) {
@@ -456,15 +473,15 @@ export function resolveAppearance(pawn: Pawn): CharacterAppearance {
     accessories.push('visor');
     if (nextHash(seed, 16) % 2 === 0) accessories.push('bandana');
   } else {
-    if (outfitStyle === 'medic_coat' || isMedic) {
+    if (outfitStyle === 'medic_coat' || (!work && isMedic)) {
       accessories.push('medic_brassard');
     }
     if (outfitStyle === 'parka') {
       accessories.push('collar_fur');
     }
-    if (isEngineer && nextHash(seed, 17) % 3 === 0) {
+    if ((work === 'miner' || !work && isEngineer) && nextHash(seed, 17) % 3 === 0) {
       accessories.push('goggles');
-    } else if (isEngineer && nextHash(seed, 18) % 3 === 1) {
+    } else if ((work === 'scholar' || !work && isEngineer) && nextHash(seed, 18) % 3 === 1) {
       accessories.push('glasses');
     } else if (nextHash(seed, 20) % 9 === 0) {
       accessories.push('glasses');

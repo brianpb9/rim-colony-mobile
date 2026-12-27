@@ -1,7 +1,8 @@
+import { housingShape } from '../game/ai/projectSites';
 import React, { useEffect, useRef } from 'react';
 import { focusProject } from '../game/ai/projects';
 import type { Project } from '../game/ai/planTypes';
-import { dorm, isProjectJob, watchProject, watchSubject } from './WatchBar';
+import { isProjectJob, watchProject, watchSubject } from './WatchBar';
 import { TILE_SIZE } from '../game/constants';
 import { isAtCamp } from '../game/character/journey';
 import {
@@ -111,6 +112,7 @@ function drawProposal(
   const { site } = plan;
   if (site && !plan.paid && plan.goal !== 'wood') {
     const room = plan.goal === 'dorm';
+    const dorm = housingShape(plan.housing);
     const w = room ? dorm.width : 1;
     const h = room ? dorm.height : 1;
     ctx.save();

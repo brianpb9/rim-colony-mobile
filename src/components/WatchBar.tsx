@@ -1,3 +1,5 @@
+import { housingShape } from '../game/ai/projectSites';
+import { projectLabel } from '../game/ai/planTypes';
 import React, { useRef } from 'react';
 import { ArrowLeft, ChevronRight, Focus, Pause, Play } from 'lucide-react';
 import type { GameState, Pawn } from '../game/types';
@@ -5,10 +7,8 @@ import type { Point, Project } from '../game/ai/planTypes';
 import { focusProject } from '../game/ai/projects';
 import { isAtCamp, getPawnJourney } from '../game/character/journey';
 import { restJobLabel } from '../game/character/rest';
-import { ROOM_PREFABS } from '../game/constants';
-import { planTarget, projectNames, type PlanTarget } from './planTarget';
+import { planTarget, type PlanTarget } from './planTarget';
 
-export const dorm = ROOM_PREFABS.find(room => room.id === 'dorm_3bed')!;
 
 // A project owner isn't necessarily the person doing this task. Only highlight
 // actual workers with a matching job target, including player-designated trees.
@@ -23,7 +23,7 @@ export function isProjectJob(pawn: Pawn, plan: Project): boolean {
   if (plan.goal === 'desk' && type === 'research') return site.x === x && site.y === y;
   if (type !== 'build' || plan.status !== 'building') return false;
   if (plan.goal === 'desk') return site.x === x && site.y === y;
-  return plan.goal === 'dorm' && dorm.cells.some(c => site.x + c.dx === x && site.y + c.dy === y);
+  return plan.goal === 'dorm' && housingShape(plan.housing).cells.some(c => site.x + c.dx === x && site.y + c.dy === y);
 }
 
 function recentSiteNews(state: GameState, plan: Project) {
@@ -62,8 +62,8 @@ export function watchSubject(state: GameState, follow: string | null, plan?: Pro
     if (tree) return { x: tree.x + 0.5, y: tree.y + 0.5 };
   }
   if (plan.site) return {
-    x: plan.site.x + (plan.goal === 'dorm' ? dorm.width / 2 : 0.5),
-    y: plan.site.y + (plan.goal === 'dorm' ? dorm.height / 2 : 0.5),
+    x: plan.site.x + (plan.goal === 'dorm' ? housingShape(plan.housing).width / 2 : 0.5),
+    y: plan.site.y + (plan.goal === 'dorm' ? housingShape(plan.housing).height / 2 : 0.5),
   };
   return state.pawns.find(p => p.id === plan.ownerId && !p.dead && isAtCamp(p));
 }
@@ -90,7 +90,7 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
   if (plan && (plan.status === 'building' || plan.status === 'gathering')) {
     const workers = state.pawns.filter(p => isProjectJob(p, plan));
     const worker = workers.find(p => p.id === follow) ?? workers[0];
-    const action = plan.status === 'building' ? `${projectNames[plan.goal]} · ${plan.completed}/${plan.total} built`
+    const action = plan.status === 'building' ? `${projectLabel(plan, true)} · ${plan.completed}/${plan.total} built`
       : worker ? watchActivity(worker) : 'Waiting for timber';
     return { text: worker ? `${worker.name} · ${action}` : action, target: project };
   }
@@ -102,8 +102,8 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
   }
   if (plan) {
     const proposer = state.pawns.find(p => p.id === plan.proposerId);
-    return { text: plan.status === 'paused' ? `${projectNames[plan.goal]} · On hold`
-      : `${proposer?.name ?? 'Crew'} suggests ${plan.goal === 'wood' ? 'gathering timber' : 'a ' + projectNames[plan.goal].toLowerCase()}`, target: project };
+    return { text: plan.status === 'paused' ? `${projectLabel(plan, true)} · On hold`
+      : `${proposer?.name ?? 'Crew'} suggests ${plan.goal === 'wood' ? 'gathering timber' : (plan.housing === 'bed' ? 'an ' : 'a ') + projectLabel(plan, true).toLowerCase()}`, target: project };
   }
   return { text: 'View colony plans' };
 }

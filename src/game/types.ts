@@ -272,6 +272,14 @@ export interface RelationEdge {
   status: 'stranger' | 'acquaintance' | 'friend' | 'rival' | 'lover' | 'spouse' | 'ex';
   lastInteractAt: number;
   sharedEvents: number;
+  courtship?: {
+    firstAt: number;
+    lastAt: number;
+    meetings: number;
+    nextAsk: number;
+    togetherSince?: number;
+    interested?: boolean;
+  };
 }
 
 export type SchedulePreset = 'standard' | 'night_owl' | 'workaholic' | 'leisure';
@@ -284,6 +292,7 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  rescuePhase?: 'assigned' | 'departed' | 'treating' | 'evacuating';
   type:
     | 'idle'
     | 'move'
@@ -327,6 +336,18 @@ export type PawnFaction = 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' | 
 
 export interface Pawn {
   id: string;
+  appearanceSeed?: number;
+  heroKey?: import('./character/appearance').HeroKey;
+  coatTint?: string;
+  origin?: {
+    version: 1;
+    profession: string;
+    ambition: string;
+    limitation: string;
+    reason: string;
+    mentorId?: string;
+    socialSkill: number;
+  };
   name: string;
   faction: PawnFaction;
   factionId?: FactionId;
@@ -345,6 +366,20 @@ export interface Pawn {
   epithet?: string;
   age?: number;
   isYouth?: boolean;
+  /** Known close relatives only. Never infer kinship from names or opinion. */
+  familyIds?: string[];
+  interruptedBuild?: Pick<PawnJob, 'type' | 'targetX' | 'targetY'>;
+  mourning?: {
+    otherId: string;
+    until: number;
+    work?: { x: number; y: number; structure: StructureType; projectId?: string };
+  };
+  practice?: {
+    skills: Partial<Record<SkillKey, {
+      day: number; attempts: number; lastGain?: number; milestones?: string[];
+    }>>;
+    mentorUntil: Record<string, number>;
+  };
   growthProgress?: number; // 0..100 for youths growing into full adults
   leavesAt?: number;
   idleWaitUntil?: number;
@@ -353,6 +388,7 @@ export interface Pawn {
   pinned?: boolean;
   owedLifeTo?: string;
   medicalRecoveryUntil?: number;
+  stabilizedWhileDown?: boolean;
   stuckTimer?: number;
   breachTarget?: { x: number; y: number } | null;
   lastTileX?: number;
@@ -831,6 +867,10 @@ export interface FirstLightState {
   riverWatch?: {
     method: 'marked' | 'lookout' | 'deferred';
     witnessId?: string;
+    signalerId?: string;
+    seekerId?: string;
+    reunion?: 'searching' | 'met' | 'paired' | 'space' | 'lost' | 'declined' | 'letter';
+    nextMeetingAt?: number;
     replyAt: number;
     phase: 'waiting' | 'answered' | 'welcomed' | 'trail';
     friendId?: string;
@@ -926,6 +966,8 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  campLife?: import('./story/campLife').CampLife;
+  rescueWatch?: { version: 1; pauseAtSpeed?: boolean; pausedForIncident?: boolean; reserveId?: string };
   autonomy?: import("./ai/planTypes").Autonomy;
   version: number;
   colonyId?: string;
@@ -950,6 +992,7 @@ export interface GameState {
   floatingTexts: FloatingText[];
   crashPods?: CrashPodAnim[];
   pendingEvent?: PendingArrivalEvent | null;
+  civicIdea?: import('./ai/council').CivicIdea;
   pendingSuggestion?: ColonistSuggestion | null;
   pendingRaidNegotiation?: RaidNegotiation | null;
   owedLifeArc?: OwedLifeArcState | null;
@@ -983,6 +1026,7 @@ export interface GameState {
   marketMultipliers?: Partial<Record<ResourceType, number>>;
   activeEdict?: EdictId;
   mayorId?: string | null;
+  mayorHistory?: import('./world/leadership').MayorTerm[];
   exiledNames?: Array<{ name: string; day: number; trait: string }>;
   echoColonies?: EchoColonyRecord[];
   timelapseFrames?: TimelapseFrame[];

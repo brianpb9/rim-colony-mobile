@@ -12,6 +12,8 @@ export type Project = {
   id: string;
   version: number;
   goal: Goal;
+  /** Old dorm quotes remain the original 5×4 footprint. */
+  housing?: 'bed' | 'cabin';
   proposerId: string;
   ownerId: string;
   beneficiaryIds: string[];
@@ -42,6 +44,14 @@ export type Project = {
   total: number;
   retryAt: number;
 };
+export function projectLabel(p: Project, compact = false) {
+  if (p.goal === 'wood') return 'Timber';
+  if (p.goal === 'desk') return 'Research desk';
+  if (p.housing === 'bed') return 'Extra bed';
+  if (p.housing === 'cabin') return 'Cabin';
+  return compact ? 'Dorm' : 'Crew dorm';
+}
+
 export type Autonomy = {
   schema: 1;
   policy: Policy;
@@ -82,6 +92,7 @@ export function restoreAutonomy(value: Autonomy | undefined): Autonomy | undefin
     if (
       !p ||
       !['dorm', 'desk', 'wood'].includes(p.goal) ||
+      (p.housing !== undefined && (p.goal !== 'dorm' || !['bed','cabin'].includes(p.housing))) ||
       goals.has(p.goal) ||
       !p.cost ||
       !Array.isArray(p.beneficiaryIds) ||

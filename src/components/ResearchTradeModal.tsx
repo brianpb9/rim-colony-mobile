@@ -1,3 +1,4 @@
+import { residents } from '../game/world/leadership';
 import { restJobLabel } from '../game/character/rest';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -45,7 +46,7 @@ import {
   triggerStorytellerEvent,
 } from '../game/engine';
 import { GameState, TechId } from '../game/types';
-import { getOfferEffectivePrice } from '../game/world/livingWorld';
+import { getOfferEffectivePrice, bluntTrade } from '../game/world/livingWorld';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
@@ -85,10 +86,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     setTab(initialTab);
   }, [initialTab]);
 
-  const livingColonists = useMemo(
-    () => state.pawns.filter((p) => p.faction === 'colony' && !p.dead),
-    [state.pawns]
-  );
+  const livingColonists = residents(state);
 
   const hasDesk = hasBuiltStructure(state, 'research_bench');
   const power = getColonyPower(state);
@@ -593,12 +591,12 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                 </div>
               )}
 
-              {/* All Trade Offers Grid */}
+              {bluntTrade(state) && <p className="text-sm text-[#FFCB75]">Blunt trader · Pay 10% more and earn 10% less. Bring a negotiator home for better terms.</p>}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {TRADE_OFFERS.map((offer) => {
                   const { giveAmount, receiveAmount, unitPrice } = getOfferEffectivePrice(
                     offer,
-                    state.marketMultipliers
+                    state.marketMultipliers, state
                   );
                   const colonyHasEnough = (state.resources[offer.give.type] ?? 0) >= giveAmount;
                   const stockRemaining =

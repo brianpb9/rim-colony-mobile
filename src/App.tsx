@@ -1,3 +1,6 @@
+import { CampDecisions, hasCampCard } from './components/CampDecisions';
+import { RescueBanner, RescueControls } from './components/RescueBanner';
+import { rescueLabel } from './game/ai/rescue';
 import { activeMilestone, getActiveObjective } from './game/activeObjective';
 import type { PlanTarget } from './components/planTarget';
 import { availableForAssignment } from './game/character/journey';
@@ -73,7 +76,6 @@ import {
   useFieldMedkit,
   commandDraftedAutoCover,
   commandDraftedRetreat,
-  commandRescuePawn,
   computeActiveAlerts,
   getAmbientTemperature,
   getColonyFoodAnalytics,
@@ -401,6 +403,12 @@ export function App() {
   const menuOpen = Boolean(plansOpen || profileModal || researchTradeTab || worldTab ||
     guideOpen || moreOpen || settingsOpen || storyCardOpen);
   const anyFullModalOpen = menuOpen || hasBlockingDecision;
+  const offeredSignaler = useRef<string | undefined>(undefined);
+  const supper = stateRef.current.campLife?.arc;
+  const mealDecision = supper?.stage === 'decide' && !supper.hidden && dockTab==='select' &&
+    !selectedPawnIds.length && !inspectedStructureTile && !resourcePopover && !movingStructureFrom &&
+    !stateRef.current.pawns.some(p=>!p.dead && (p.faction==='colony' ? p.downed :
+      (p.faction==='animal' || p.faction==='raider') && !p.fleeing && !p.downed));
 
   // A whole menu session (including tab switches) owns one same-document entry.
   // Browser Back dismisses the menu without leaving the running game. Never
@@ -435,7 +443,7 @@ export function App() {
   useEffect(() => {
     if (!started) return;
     const st = stateRef.current;
-    if (anyFullModalOpen) {
+    if (anyFullModalOpen || mealDecision) {
       if (st.speed !== 0 && modalPausedSpeedRef.current === null) {
         modalPausedSpeedRef.current = st.speed;
         st.lastActiveSpeed = st.speed;
@@ -445,7 +453,7 @@ export function App() {
           ? 'Raid demand — decide now'
           : st.pendingEvent
             ? 'Arrival decision required'
-            : 'Paused while viewing menu';
+            : mealDecision ? 'One meal left' : 'Paused while viewing menu';
         forceUiSync();
       }
     } else if (modalPausedSpeedRef.current !== null) {
@@ -472,7 +480,7 @@ export function App() {
       st.pauseDetail = undefined;
       forceUiSync();
     }
-  }, [anyFullModalOpen, hasBlockingDecision, started, forceUiSync]);
+  }, [anyFullModalOpen, hasBlockingDecision, mealDecision, started, forceUiSync]);
 
   // Save helper with honest error feedback (P0-01)
   const performSave = useCallback(
@@ -548,6 +556,7 @@ export function App() {
       const st = stateRef.current;
       if (!document.hidden && st.speed !== 0 && !st.gameOver && !st.victory) {
         const revision = st.autonomy?.serial;
+        const campRevision = st.campLife?.serial;
         stepSimulation(st, rawDt);
         uiAccum += rawDt;
         saveAccum += rawDt;
@@ -588,12 +597,12 @@ export function App() {
           archiveColonyLegacy(st, st.victory ? 'escaped' : 'fallen');
           performSave(true);
           setUiTick((t) => t + 1);
-        } else if (uiAccum >= 0.18) {
+        } else if (uiAccum >= 0.18 || postStepSpeed === 0) {
           uiAccum = 0;
           setUiTick((t) => t + 1);
         }
 
-        if (saveAccum >= 25 || revision !== st.autonomy?.serial) {
+        if (saveAccum >= 25 || revision !== st.autonomy?.serial || campRevision !== st.campLife?.serial) {
           saveAccum = 0;
           performSave(true);
         }
@@ -698,7 +707,7 @@ export function App() {
     };
     archivedEndRef.current = null;
     modalPausedSpeedRef.current = null;
-    setWelcomeBackMsg(loaded.autonomy?.projects.some(p => p.status === 'building' || p.status === 'gathering')
+    setWelcomeBackMsg(hasCampCard(loaded) || loaded.autonomy?.projects.some(p => p.status === 'building' || p.status === 'gathering')
       ? null : buildWelcomeBackDelta(loaded));
     setSelectedPawnIds([]);
     setInspectedStructureTile(null);
@@ -730,7 +739,8 @@ export function App() {
         echos,
         config.firstLightPrototype ?? false,
         config.earlyStoryPrototypes ?? false,
-        config.firstRoof
+        config.firstRoof,
+        config.lastMeal
       );
       fresh.hudPrefs = {
         reducedMotion: settings.reducedMotion,
@@ -874,7 +884,7 @@ export function App() {
   }, [buildCat]);
 
   useEffect(() => {
-    if (!started || selectedPawnIds.length || state.gameOver || state.victory ||
+    if (!started || mealDecision || selectedPawnIds.length || state.gameOver || state.victory ||
         state.pendingEvent || state.pendingRaidNegotiation || state.pauseReason === 'raid' ||
         state.pawns.some(p => !p.dead && !p.awayOnExpeditionId &&
           ((p.faction === 'colony' && (p.downed || criticalBloodLoss(p))) ||
@@ -1107,7 +1117,9 @@ export function App() {
   const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !resourcePopover &&
     !movingStructureFrom && !criticalTriage && !critical && !isTacticalMode && !state.victory && !state.gameOver &&
     dockTab === 'select' && activeTool.category === 'select';
-  const showPlan = freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer &&
+  const showCamp = freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer && !activePostRaidProposal &&
+    !firstLightChipMode && !watch && state.owedLifeArc?.stage!=='quest_offered' && hasCampCard(state);
+  const showPlan = !showCamp && freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer &&
     !activePostRaidProposal && (!firstLightChipMode || storyChipCollapsed) &&
     state.owedLifeArc?.stage !== 'quest_offered' && shouldShowPlanCard(state);
   const pauseLabel =
@@ -1116,13 +1128,13 @@ export function App() {
       : state.pauseReason === 'event'
         ? `PAUSED · ${state.pauseDetail ?? 'Decision Required'}`
         : state.pauseReason === 'modal'
-          ? 'PAUSED · Menu Open'
+          ? mealDecision ? 'PAUSED · One meal left' : 'PAUSED · Menu Open'
           : state.pauseReason === 'background'
             ? 'PAUSED · Returned from Background'
             : 'PAUSED';
 
   const inlineTools = !isLandscape && viewport.h < 755 && freeHUD;
-  const compactMap = (showPlan && isLandscape) || inlineTools;
+  const compactMap = ((showPlan || showCamp) && isLandscape) || inlineTools;
   const planTools = freeHUD && (
     <div className="pointer-events-auto flex gap-1.5 text-[12px] font-bold">
           <button type="button" data-plan-source="plans" onClick={() => openPlans()}
@@ -1425,7 +1437,7 @@ export function App() {
 
         {/* ROW 2: PRIORITY-5 RESOURCE STRIP + NON-DARKENING PAUSE PILL */}
         <div
-          style={showPlan && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
+          style={(showPlan || showCamp) && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
           className={`flex flex-wrap items-center gap-1.5 ${
             isInspectorOpenInLandscape ? 'justify-start pr-[344px]' : 'justify-between'
           }`}
@@ -1727,7 +1739,7 @@ export function App() {
 
         {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges) */}
         <div
-          style={showPlan && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
+          style={(showPlan || showCamp) && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
           className={`pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
             isInspectorOpenInLandscape ? 'pr-[344px]' : ''
           }`}
@@ -1778,41 +1790,8 @@ export function App() {
                   jumpToTile(p.x, p.y);
                   const isCriticalPawn = p.downed || p.bleeding > 0.05 || p.hp < p.maxHp * 0.3;
                   if (isCriticalPawn) {
-                    const activeHelper = state.pawns.find(
-                      (other) =>
-                        other.id !== p.id &&
-                        other.faction === 'colony' &&
-                        !other.dead &&
-                        !other.downed &&
-                        isAtCamp(other) &&
-                        (other.job.type === 'rescue' || other.job.type === 'tend') &&
-                        other.job.targetId === p.id
-                    );
-                    if (activeHelper) {
-                      showToast(`${activeHelper.name} is en route to help ${p.name}.`, true);
-                    } else {
-                      const bestHelper = state.pawns
-                        .filter(
-                          (other) =>
-                            other.id !== p.id &&
-                            other.faction === 'colony' &&
-                            !other.dead &&
-                            !other.downed &&
-                            isAtCamp(other) &&
-                            other.mentalBreakUntil <= state.gameTime
-                        )
-                        .sort(
-                          (a, b) =>
-                            (b.roles.doctor ? 20 : 0) +
-                            b.skills.medical * 2 -
-                            ((a.roles.doctor ? 20 : 0) + a.skills.medical * 2)
-                        )[0];
-                      if (bestHelper) {
-                        showToast(`${bestHelper.name} (Med ${bestHelper.skills.medical}) can help ${p.name}.`, true);
-                      } else {
-                        showToast(`No conscious rescuer available at camp for ${p.name}.`, false);
-                      }
-                    }
+                    const rescue = rescueLabel(state, p);
+                    showToast(rescue.text, !!rescue.helper && !rescue.helper.drafted);
                   }
                 }}
                 onDoubleClick={() => setProfileModal({ pawnId: p.id })}
@@ -1960,7 +1939,7 @@ export function App() {
           shortLandscape ? 'top-[116px]' : isLandscape ? 'top-[136px]' : 'top-[228px]'
         }`}
       >
-        {welcomeBackMsg && (
+        {welcomeBackMsg && !criticalTriage && !isTacticalMode && (
           <div className="pointer-events-auto rim-panel-warm rounded-xl pl-3 pr-1.5 py-1.5 flex items-center gap-2 text-xs shadow-xl max-w-md">
             <Compass className="w-4 h-4 text-[#E8AD55] shrink-0" />
             <span className="text-[#F1EDE2]">{welcomeBackMsg}</span>
@@ -1975,7 +1954,7 @@ export function App() {
           </div>
         )}
 
-        {saveToast && (
+        {saveToast && !(criticalTriage && isLandscape) && (
           <div
             data-testid="save-toast"
             className={`pointer-events-auto rounded-xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xl border ${
@@ -2061,6 +2040,11 @@ export function App() {
           shortLandscape ? 'gap-1 pb-1.5' : 'gap-1.5 pb-2'
         }`}
       >
+        {showCamp && (
+          <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
+            <CampDecisions state={state} change={persistPlan} message={showToast} onMap={()=>setWorldTab('map')}/>
+          </div>
+        )}
         {showPlan && (
           <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
             <PlanCard {...planProps} />
@@ -2696,9 +2680,14 @@ export function App() {
                     <button
                       type="button"
                       data-testid="first-light-river-watch" disabled={!watcher}
+                      onPointerDown={()=>{offeredSignaler.current=watcher?.id}}
+                      onPointerCancel={()=>{offeredSignaler.current=undefined}}
                       onClick={() => {
                         sound.unlock();
-                        actOnRiverLead(state, 'lookout');
+                        if (!actOnRiverLead(state, 'lookout', offeredSignaler.current ?? watcher?.id))
+                          showToast('The lookout changed. Review who can send the flare.',false);
+                        else performSave(true);
+                        offeredSignaler.current=undefined;
                         forceUiSync();
                       }}
                       className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex-1 min-w-[100px]"
@@ -3028,136 +3017,12 @@ export function App() {
           })()}
 
         {/* HIGH-PRIORITY CRITICAL TRIAGE BANNER (Always wins screen priority over routine banners) */}
-        {criticalTriage && !anyFullModalOpen && (() => {
-          const patient = state.pawns.find((p) => p.id === criticalTriage.patientId) ?? null;
-          const rescuer = criticalTriage.rescuerId
-            ? state.pawns.find((p) => p.id === criticalTriage.rescuerId) ?? null
-            : criticalTriage.rescuerName
-              ? state.pawns.find((p) => p.name === criticalTriage.rescuerName) ?? null
-              : null;
-          const canMedkit = Boolean(
-            patient && canApplyAidNow(state, patient) && state.resources.medicine >= 1
-          );
-          const hasAbleRescuer = colonists.some(
-            (c) =>
-              c.id !== criticalTriage.patientId &&
-              !c.downed &&
-              !c.awayOnExpeditionId &&
-              c.mentalBreakUntil <= state.gameTime
-          );
-
-          return (
-            <div
-              role="alert"
-              data-testid="critical-triage-banner"
-              className={`pointer-events-auto w-full rounded-2xl bg-[#4A141A]/95 border-2 border-[#F08076] text-white px-3 py-2 shadow-2xl space-y-1.5 ${
-                isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-xl'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[#FFE2DF] rf-nums">
-                    <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
-                    <span className="truncate">
-                      {criticalTriage.patientName} · {criticalTriage.threatLabel} · HP{' '}
-                      {Math.ceil(criticalTriage.hp)}/{criticalTriage.maxHp}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[#FFD0CC] mt-0.5 leading-snug">
-                    {criticalTriage.rescuerName
-                      ? `${criticalTriage.rescuerName} en route (~${criticalTriage.etaSec ?? 0}s)`
-                      : criticalTriage.noSafeRescuerReason
-                        ? criticalTriage.noSafeRescuerReason
-                        : 'Immediate medical triage needed'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {criticalTriage.rescuerName ? (
-                  <button
-                    type="button"
-                    data-testid="critical-triage-follow-rescuer"
-                    onClick={() => {
-                      sound.unlock();
-                      sound.play('click');
-                      if (rescuer) {
-                        jumpToTile(rescuer.x, rescuer.y);
-                        setSelectedPawnIds([rescuer.id]);
-                      } else if (patient) {
-                        jumpToTile(patient.x, patient.y);
-                        setSelectedPawnIds([patient.id]);
-                      }
-                    }}
-                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5"
-                  >
-                    <MapPin className="w-3.5 h-3.5 shrink-0" />
-                    <span>Follow {criticalTriage.rescuerName}</span>
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="critical-triage-locate-patient"
-                      onClick={() => {
-                        sound.unlock();
-                        sound.play('click');
-                        if (patient) {
-                          jumpToTile(patient.x, patient.y);
-                          setSelectedPawnIds([patient.id]);
-                        }
-                      }}
-                      className="min-h-[44px] px-3 rounded-xl bg-white/15 border border-[#F08076]/70 text-white text-xs font-bold flex items-center gap-1.5 hover:bg-white/25"
-                    >
-                      <MapPin className="w-3.5 h-3.5 shrink-0" />
-                      <span>Locate Patient</span>
-                    </button>
-                    {hasAbleRescuer && (
-                      <button
-                        type="button"
-                        data-testid="critical-triage-rescue"
-                        onClick={() => {
-                          sound.unlock();
-                          if (commandRescuePawn(state, criticalTriage.patientId)) {
-                            showToast(`Rescue dispatched for ${criticalTriage.patientName}.`, true);
-                          } else {
-                            showToast(`No safe rescuer able to reach ${criticalTriage.patientName}.`, false);
-                          }
-                          if (patient) jumpToTile(patient.x, patient.y);
-                          forceUiSync();
-                        }}
-                        className="min-h-[44px] px-3 rounded-xl bg-[#B9382F] border border-[#F08076] text-white text-xs font-bold flex items-center gap-1.5"
-                      >
-                        <HeartPulse className="w-3.5 h-3.5 shrink-0" />
-                        <span>Rescue</span>
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {patient && (
-                  <button
-                    type="button"
-                    disabled={!canMedkit}
-                    onClick={() => {
-                      sound.unlock();
-                      if (useFieldMedkit(state, patient.id)) {
-                        forceUiSync();
-                      }
-                    }}
-                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-55"
-                  >
-                    {state.resources.medicine < 1
-                      ? 'No Meds'
-                      : canApplyAidNow(state, patient)
-                        ? 'Medkit · 1'
-                        : 'Resume for Aid'}
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })()}
+        {criticalTriage && !anyFullModalOpen && (
+          <RescueBanner state={state} info={criticalTriage} refresh={forceUiSync} toast={showToast}
+            narrow={isInspectorOpenInLandscape}
+            others={downedColonists.filter(p => p.id !== criticalTriage.patientId)}
+            locate={p => { jumpToTile(p.x, p.y); setSelectedPawnIds([p.id]); }} />
+        )}
 
         {/* Fallback critical blood loss alert only if criticalTriage did not fire */}
         {!criticalTriage && critical && !anyFullModalOpen && (
@@ -3178,37 +3043,6 @@ export function App() {
             </button>
           </div>
         )}
-
-        {/* DOWNED RESCUE BAR (Only for additional downed colonists not already covered by Critical Triage Banner) */}
-        {(() => {
-          const extraDowned = criticalTriage
-            ? downedColonists.filter((d) => d.id !== criticalTriage.patientId)
-            : downedColonists;
-          if (extraDowned.length === 0) return null;
-          return (
-            <div
-              className={`pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl overflow-x-auto ${
-                isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-full'
-              }`}
-            >
-              <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
-              {extraDowned.map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  onClick={() => {
-                    commandRescuePawn(state, d.id);
-                    jumpToTile(d.x, d.y);
-                    forceUiSync();
-                  }}
-                  className="min-h-[44px] px-3 rounded-lg bg-[#B9382F] text-white text-xs font-bold shrink-0"
-                >
-                  Rescue {d.name}
-                </button>
-              ))}
-            </div>
-          );
-        })()}
 
         {/* POST-RAID AFTERMATH PROPOSAL CHIP (Suppressed while criticalTriage is active) */}
         {activePostRaidProposal && !criticalTriage && !anyFullModalOpen && (
@@ -3541,9 +3375,13 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (!anyDrafted) setAllDrafted(state, true);
-                commandDraftedAutoCover(state);
+              onClick={e => {
+                const controls = e.currentTarget.parentElement;
+                if (!anyDrafted) setAllDrafted(state, true, true);
+                // Reveal the new reserve and critical pause choices on narrow screens.
+                requestAnimationFrame(() => { if (controls) controls.scrollLeft = controls.scrollWidth; });
+                const covered = commandDraftedAutoCover(state);
+                if (!covered) showToast('No reachable cover. Defenders hold their positions.', false);
                 forceUiSync();
               }}
               className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold flex items-center gap-1.5 shrink-0"
@@ -3563,6 +3401,7 @@ export function App() {
             >
               Retreat
             </button>
+            <RescueControls state={state} refresh={forceUiSync} toast={showToast} showReserve={!criticalTriage?.release} />
           </div>
         )}
 

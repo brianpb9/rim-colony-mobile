@@ -9,7 +9,8 @@ import {
   findReachableEdgeSpawn,
   isTileWalkable,
 } from '../pathfinding';
-import { addPawnMemory, adjustRelation, setSpeechBubble } from '../social/social';
+import { remember } from './campLife';
+import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from '../social/social';
 import { sound } from '../sound';
 import {
   BodyPartSlot,
@@ -1372,16 +1373,20 @@ function makeWatch(state: GameState, method: RiverMethod, witness?: Pawn): NonNu
   return { method, witnessId: witness?.id, phase: 'waiting', replyAt: state.gameTime + delay };
 }
 
-export function actOnRiverLead(state: GameState, action: RiverMethod): boolean {
+export function actOnRiverLead(state: GameState, action: RiverMethod, offeredId?: string): boolean {
   const fl = state.firstLight;
   if (!fl?.enabled || fl.stage !== 'aftermath_open' || fl.riverLeadAction || fl.riverWatch) return false;
   const col = riverWitness(state, action === 'lookout');
-  if (action !== 'deferred' && !col) return false;
+  if (action !== 'deferred' && (!col || (offeredId && offeredId !== col.id))) return false;
   fl.riverLeadPos ??= computeRiverLeadPos(state, fl);
   fl.riverWatch = makeWatch(state, action, col);
   fl.riverLeadAction = action;
   const friend = fl.missingFriendName ?? 'Talin';
-  if (action === 'lookout' && col) col.rest -= 12;
+  if (action === 'lookout' && col) {
+    fl.riverWatch.signalerId = col.id;
+    col.rest -= 12;
+  }
+  if (fl.choiceMade === 'camp_beacon') fl.riverWatch.seekerId = fl.strangerId;
   fl.riverLeadSummary = action === 'lookout'
     ? `${col?.name} sent a flare for ${friend} (−12 rest).`
     : action === 'marked' ? `${col?.name} marked a path for ${friend}.`
@@ -1454,6 +1459,7 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
     state.pawns.push(ally);
     watch.friendId = ally.id;
     watch.welcome = 'pending';
+    if (watch.seekerId) watch.reunion = 'searching';
     summary = `${witness.name} set aside two meals. ${friend}, a medic, is walking to ${camp}.`;
   } else {
     // Keep the existing scout shortcut. A map identifies a new site without
@@ -1550,6 +1556,10 @@ function checkRiverWelcome(state: GameState, fl: FirstLightState): void {
     return;
   }
 
+  if (host.id === watch.seekerId && refusesMeeting(state,host,medic)) {
+    watch.welcome='missed';
+    return;
+  }
   watch.welcome = 'met';
   delete watch.nextApproachAt;
   if (walkingIn) {
@@ -1561,7 +1571,7 @@ function checkRiverWelcome(state: GameState, fl: FirstLightState): void {
   const rex = getRex(state);
   const joins = rex && readyForWelcome(state, rex) && canGreet(state, rex, medic);
   const sign = watch.method === 'marked' ? 'ribbon' : watch.method === 'lookout' ? 'flare' : 'lantern';
-  const eventId = uid('evt_welcome');
+  const eventId = 'river-welcome-'+medic.id;
   const shared = { kind: 'river_light' as const, eventId, place: camp, opinionDelta: 25, durationSec: 12 * SECONDS_PER_DAY };
   addPawnMemory(state, medic, { ...shared, otherId: host.id, otherName: host.name, moodDelta: 6,
     summary: `I followed the ${sign} to ${camp}. ${host.name} saved me a seat.` });
@@ -1809,6 +1819,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
     }
     checkRiverReply(state, fl);
     checkRiverWelcome(state, fl);
+    checkReunion(state, fl);
     checkUpriverFollowUp(state, fl);
     if (fl.riverLeadAction === 'found') return;
     if (Math.random() < dt * 0.45 && state.particles.length < 70) {
@@ -1824,6 +1835,80 @@ export function stepFirstLight(state: GameState, dt: number): void {
       });
     }
   }
+}
+
+function refusesMeeting(s: GameState, a: Pawn, b: Pawn) {
+  return getRelation(s,a.id,b.id).opinion <= -30 || getRelation(s,b.id,a.id).opinion <= -30;
+}
+
+// The person who found the signal may not be the person who came looking.
+function checkReunion(s: GameState, fl: FirstLightState) {
+  const w = fl.riverWatch;
+  if (!w || (w.reunion !== 'searching' && w.reunion !== 'met' && w.reunion !== 'letter')) return;
+  const seeker = s.pawns.find(p=>p.id===w.seekerId && p.faction==='colony');
+  if (!seeker) return;
+  if (w.reunion === 'letter') {
+    if (fl.upriverReport && readyForWelcome(s,seeker) &&
+        !seeker.memories?.some(m=>m.eventId==='river-letter-'+seeker.id)) {
+      addPawnMemory(s,seeker,{kind:'river_light',eventId:'river-letter-'+seeker.id,
+        otherName:fl.missingFriendName, moodDelta:4,summary:'News from upriver. '+fl.upriverReport.summary,
+        durationSec:12*SECONDS_PER_DAY});
+    }
+    return;
+  }
+  const medic = s.pawns.find(p=>p.id===w.friendId && p.faction==='colony');
+  if (!medic || medic===seeker) return;
+  const event = 'river-reunion-'+medic.id;
+  if (seeker.dead || medic.dead) {
+    const [left,gone] = seeker.dead ? [medic,seeker] : [seeker,medic];
+    if (!left.dead && (gone.awayOnExpeditionId || !readyForWelcome(s,left) || !nearCamp(s,left))) return;
+    w.reunion='lost';
+    if (!left.dead) addPawnMemory(s,left,{kind:'river_light',eventId:event+'-lost',otherId:gone.id,
+      otherName:gone.name,summary:'I heard at camp that '+gone.name+' was gone.',moodDelta:-5,durationSec:12*SECONDS_PER_DAY});
+    return;
+  }
+  if (w.reunion==='met' || (w.nextMeetingAt??0)>s.gameTime || !readyForWelcome(s,seeker) || !readyForWelcome(s,medic)) return;
+  if (!nearCamp(s,medic) || s.pawns.some(p=>(p.faction==='raider'||p.faction==='animal') &&
+    !p.dead && !p.downed && !p.fleeing) || getColonyIndex(s).fireTiles.length) return;
+  if (!canGreet(s,seeker,medic)) {
+    if (seeker.job.type!=='idle' || seeker.food<20 || seeker.rest<15) return;
+    w.nextMeetingAt=s.gameTime+1;
+    const x=Math.floor(medic.x), y=Math.floor(medic.y);
+    const path=findPath(s,seeker.x,seeker.y,x,y,{faction:'colony',adjacentOk:true});
+    if (path.length) {
+      seeker.path=path;
+      seeker.job={type:'move',targetId:medic.id,targetX:x,targetY:y,label:'Looking for '+medic.name};
+    }
+    return;
+  }
+  const refused=refusesMeeting(s,seeker,medic);
+  if (!refused && w.witnessId===seeker.id && w.welcome==='pending') return;
+  w.reunion=refused ? 'declined' : 'met';
+  const change=refused || (w.welcome==='met' && w.witnessId===seeker.id) ? 0 : 25;
+  remember(s,seeker,medic,event,refused ? 'I saw '+medic.name+' but we kept our distance.' :
+    'I found '+medic.name+' after searching along the river.',change);
+  remember(s,medic,seeker,event,refused ? 'We need time apart, '+seeker.name+'.' :
+    seeker.name+' came all this way looking for me.',change);
+  setSpeechBubble(seeker,'🏮',s.gameTime,5,refused?'I need time.':'I found you!');
+  setSpeechBubble(medic,'💚',s.gameTime,5,refused?'I understand.':'You came for me!');
+  const note=refused ? 'They decided to keep their distance.' : 'They found each other at camp.';
+  pushStoryAlert(s,seeker.name+' & '+medic.name,note,'info',seeker.x,seeker.y);
+}
+
+export function answerReunion(s:GameState, rounds:boolean) {
+  const w=s.firstLight?.riverWatch;
+  if (w?.reunion!=='met') return false;
+  const seeker=s.pawns.find(p=>p.id===w.seekerId), medic=s.pawns.find(p=>p.id===w.friendId);
+  if (!seeker || !medic || seeker.dead || medic.dead || (rounds && (!readyForWelcome(s,seeker) ||
+      !readyForWelcome(s,medic) || refusesMeeting(s,seeker,medic)))) return false;
+  w.reunion=rounds?'paired':'space';
+  if (rounds) for (const p of [seeker,medic]) {
+    p.roles.doctor=true;
+    if (p.priorities) p.priorities.doctor=1;
+  }
+  for (const [a,b] of [[seeker,medic],[medic,seeker]]) remember(s,a,b,'river-rounds-'+medic.id,
+    rounds?'I agreed to help '+b.name+' on medical rounds.':'I gave '+b.name+' some space.',rounds?3:0);
+  return true;
 }
 
 function checkUpriverFollowUp(state: GameState, fl: FirstLightState): void {
@@ -1887,13 +1972,14 @@ function checkUpriverFollowUp(state: GameState, fl: FirstLightState): void {
   }
 
   fl.riverLeadSummary = fl.upriverReport.summary;
+  if (watch.seekerId) watch.reunion = 'letter';
 
-  const witness = riverWitness(state);
+  const witness = state.pawns.find(p => p.id===watch.seekerId && readyForWelcome(state,p)) ?? riverWitness(state);
   if (witness) {
     setSpeechBubble(witness, '✉️', state.gameTime, 5.5, `Word from ${friendName}!`);
     addPawnMemory(state, witness, {
       kind: 'river_light',
-      eventId: uid('evt_upriver'),
+      eventId: 'river-letter-'+witness.id,
       place: fl.upriverReport.echoName,
       otherName: friendName,
       moodDelta: 4,

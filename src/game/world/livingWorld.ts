@@ -1,3 +1,5 @@
+import { councilBusy, needsWarmShelter } from '../ai/council';
+import { electMayor } from './leadership';
 import { availableForAssignment } from '../character/journey';
 import {
   BiomeType,
@@ -55,7 +57,7 @@ type WorldNodeWithClaims = WorldNode & {
   claimedIds?: string[];
 };
 
-export function getExpeditionTravelEstimate(distanceDays: number): {
+export function getExpeditionTravelEstimate(distanceDays: number, watchBonus = false): {
   outboundSec: number;
   returnSec: number;
   roundTripSec: number;
@@ -63,7 +65,7 @@ export function getExpeditionTravelEstimate(distanceDays: number): {
   returnHours: number;
   roundTripHours: number;
 } {
-  const outboundSec = Math.max(22, distanceDays * 28);
+  const outboundSec = Math.max(22, distanceDays * 28) * (watchBonus ? 0.8 : 1);
   const returnSec = EXPEDITION_RETURN_SEC;
   const roundTripSec = outboundSec + returnSec;
   const secPerHour = SECONDS_PER_DAY / 24;
@@ -122,7 +124,8 @@ export function getExpeditionBriefingSummary(
   selectedPawnIds: string[]
 ): ExpeditionBriefingSummary {
   const node = state.worldNodes?.find((n) => n.id === nodeId);
-  const travel = getExpeditionTravelEstimate(node?.distanceDays ?? 1);
+  const arc = state.campLife?.arc;
+  const travel = getExpeditionTravelEstimate(node?.distanceDays ?? 1, arc?.watchBonus && selectedPawnIds.includes(arc.guard));
   const selectedSet = new Set(selectedPawnIds);
 
   const squad = state.pawns.filter(
@@ -890,25 +893,8 @@ export function stepLivingWorldDay(
   const colonists = state.pawns.filter(
     (p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
   );
-  const currentMayor = colonists.find((c) => c.id === state.mayorId);
-  if (colonists.length >= 4 && !currentMayor) {
-    let best = colonists[0];
-    let bestScore = -999;
-    for (const c of colonists) {
-      let avgOp = 0;
-      for (const other of colonists) {
-        if (other.id === c.id) continue;
-        avgOp += state.relationships?.[other.id]?.[c.id]?.opinion ?? 0;
-      }
-      const score = avgOp + c.skills.intellectual * 2 + (c.trait === 'Kind' || c.trait === 'Socialite' ? 12 : 0);
-      if (score > bestScore) {
-        bestScore = score;
-        best = c;
-      }
-    }
-    for (const c of state.pawns) c.isMayor = false;
-    best.isMayor = true;
-    state.mayorId = best.id;
+  const best = electMayor(state, colonists);
+  if (best) {
     pushAlertFn(
       state,
       `Colony Mayor Elected: ${best.name}!`,
@@ -920,13 +906,13 @@ export function stepLivingWorldDay(
   }
 
   // Proactive Colonist Suggestion ("Boss, I have an idea!")
-  if (!state.pendingSuggestion && colonists.length >= 2) {
+  if (!state.pendingSuggestion && !councilBusy(state) && colonists.length >= 2) {
     const thinker = [...colonists].sort((a, b) => b.skills.intellectual - a.skills.intellectual)[0];
     const hasHeater = state.tiles.some((r) => r.some((t) => t.structure?.type === 'heater'));
     const hasCooler = state.tiles.some((r) => r.some((t) => t.structure?.type === 'cooler'));
     const hasDesk = state.autonomy?.projects.some(p => p.goal === 'desk') ||
       state.tiles.some((r) => r.some((t) => t.structure?.type === 'research_bench' || t.blueprint?.structure === 'research_bench'));
-    if (!hasDesk && state.day >= 2) {
+    if (!hasDesk && state.day >= 2 && !needsWarmShelter(state)) {
       state.pendingSuggestion = {
         id: uid('sug'),
         pawnId: thinker.id,
@@ -949,7 +935,7 @@ export function stepLivingWorldDay(
         id: uid('sug'),
         pawnId: thinker.id,
         pawnName: thinker.name,
-        text: `"Summer heat is spoiling our food! Let's build a Freezer Cooler?"`,
+        text: `"Could we keep food fresh through the summer with a Freezer Cooler?"`,
         actionKind: 'build_cooler',
         createdAt: state.gameTime,
       };
@@ -1276,7 +1262,10 @@ export function launchExpedition(
   if (validPawns.length !== pawnIds.length) return false;
 
   const expId = uid('exp');
-  const travel = getExpeditionTravelEstimate(node.distanceDays);
+  const arc = state.campLife?.arc;
+  const watch = arc?.watchBonus && validPawns.some(p => p.id === arc.guard);
+  const travel = getExpeditionTravelEstimate(node.distanceDays, watch);
+  if (watch) arc.watchBonus = false;
   for (const p of validPawns) {
     p.awayOnExpeditionId = expId;
     p.drafted = false;
@@ -1744,17 +1733,19 @@ export function stepExpeditions(
           const kin = createRescuedKinPawn(state, savedName, spawnX, spawnY);
           state.pawns.push(kin);
           if (saved) {
+            (kin.familyIds ??= []).push(saved.id);
+            (saved.familyIds ??= []).push(kin.id);
             adjustRelation(state, kin.id, saved.id, 45, true);
           }
           if (rescuer) {
-            adjustRelation(state, kin.id, rescuer.id, 30, true);
+            adjustRelation(state, rescuer.id, kin.id, 27);
           }
           addPawnMemory(state, kin, {
             kind: 'owed_life',
             otherId: rescuer?.id ?? saved?.id,
             otherName: rescuer?.name ?? savedName,
             moodDelta: 20,
-            opinionDelta: 25,
+            opinionDelta: rescuer ? 25 : 0,
             durationSec: 960,
             summary: `Rescued from the relay canyon and reunited with ${savedName}!`,
           });
@@ -2485,9 +2476,15 @@ export function buildEchoRecordFromState(
  *   buyUnitPrice  >= 1.25 * base * mult
  * Guaranteeing buyUnitPrice >= 1.42 * sellUnitPrice (> 1.35x) — ZERO arbitrage possible.
  */
+export function bluntTrade(state: GameState) {
+  const traders = state.pawns.filter(p => availableForAssignment(state, p));
+  return traders.length > 0 && traders.every(p => p.origin?.socialSkill === 0);
+}
+
 export function getOfferEffectivePrice(
   offer: TradeOffer,
-  marketMultipliers?: Partial<Record<ResourceType, number>>
+  marketMultipliers?: Partial<Record<ResourceType, number>>,
+  state?: GameState
 ): { giveAmount: number; receiveAmount: number; unitPrice: number } {
   const mult = clampMarketMult(marketMultipliers?.[offer.resource]);
   const baseUnit = BASE_UNIT_PRICES[offer.resource];
@@ -2497,7 +2494,7 @@ export function getOfferEffectivePrice(
     const giveAmount = offer.give.amount; // Item quantity is NEVER scaled
     const scaledSilver = Math.max(1, Math.round(offer.receive.amount * mult));
     const maxAllowedSilver = Math.max(1, Math.floor(giveAmount * fairUnit * 0.88));
-    const receiveAmount = Math.min(scaledSilver, maxAllowedSilver);
+    const receiveAmount = Math.max(1,Math.floor(Math.min(scaledSilver, maxAllowedSilver) * (state && bluntTrade(state) ? .9 : 1)));
     const unitPrice = Number((receiveAmount / Math.max(1, giveAmount)).toFixed(2));
     return { giveAmount, receiveAmount, unitPrice };
   }
@@ -2506,7 +2503,7 @@ export function getOfferEffectivePrice(
   const receiveAmount = offer.receive.amount; // Item quantity is NEVER scaled
   const scaledSilver = Math.max(1, Math.round(offer.give.amount * mult));
   const minAllowedSilver = Math.max(1, Math.ceil(receiveAmount * fairUnit * 1.25));
-  const giveAmount = Math.max(scaledSilver, minAllowedSilver);
+  const giveAmount = Math.ceil(Math.max(scaledSilver, minAllowedSilver) * (state && bluntTrade(state) ? 1.1 : 1));
   const unitPrice = Number((giveAmount / Math.max(1, receiveAmount)).toFixed(2));
   return { giveAmount, receiveAmount, unitPrice };
 }

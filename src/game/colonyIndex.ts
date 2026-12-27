@@ -1,3 +1,4 @@
+import { computeReachableTiles, isTileWalkable } from './pathfinding';
 import { GameState, StructureType, Tile } from './types';
 
 export type RoomKind =
@@ -33,6 +34,14 @@ export interface HeatTile {
   x: number;
   y: number;
   radius: number;
+}
+
+// Keep construction mandates and usable bed counts tied to the same camp.
+export function campAnchor(s: GameState, fires: Tile[] | undefined, stock: Tile[]) {
+  const center = { x: Math.floor(s.width / 2), y: Math.floor(s.height / 2) };
+  const choices = fires ?? stock.filter(t => isTileWalkable(t));
+  const d = (p: Tile) => (p.x - center.x) ** 2 + (p.y - center.y) ** 2;
+  return choices.length ? choices.reduce((a,b) => d(b) < d(a) ? b : a) : center;
 }
 
 export interface ColonyIndex {
@@ -368,11 +377,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     }
   }
 
+  const anchor = campAnchor(state, structureTiles.campfire, stockpileTiles);
+  const accessible = colonistBedCoords.length ? computeReachableTiles(state, anchor.x, anchor.y) : null;
   let shelteredBeds = 0;
   const exposedBedCoords: Array<{ x: number; y: number }> = [];
   for (let i = 0; i < colonistBedCoords.length; i++) {
     const flat = colonistBedCoords[i];
-    if (roomGrid[flat] > 0) {
+    if (roomGrid[flat] > 0 && accessible?.[flat] && !(state.tiles[(flat / w) | 0][flat % w].fire)) {
       shelteredBeds++;
     } else {
       exposedBedCoords.push({ x: flat % w, y: (flat / w) | 0 });

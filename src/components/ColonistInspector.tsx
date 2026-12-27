@@ -1,7 +1,9 @@
+import { professionOf, limitationOf } from '../game/crew';
+import { recovering, rescueLabel } from '../game/ai/rescue';
 import { explainWhyNotWorking } from '../game/ai/utility';
 import { focusProject } from '../game/ai/projects';
 import { isProjectJob, watchActivity } from './WatchBar';
-import { projectNames } from './planTarget';
+import { projectLabel } from '../game/ai/planTypes';
 import { buildCoalescedTimelineMemories } from '../game/story/profileTimeline';
 import { readyToHarvest } from '../game/harvest';
 import React, { useMemo } from 'react';
@@ -153,7 +155,7 @@ function workContext(state: GameState, pawn: Pawn) {
   const interrupted = pawn.downed || pawn.drafted || pawn.mentalBreakUntil > state.gameTime;
   const why = (!interrupted && choice?.reason) ||
     (interrupted || pawn.job.type === 'idle' ? explainWhyNotWorking(state, pawn)[0] : 'Following current orders');
-  const title = assigned && projectNames[assigned.goal];
+  const title = assigned && projectLabel(assigned, true);
   let next = 'Recheck needs and priorities';
   if (interrupted) next = pawn.drafted ? 'Await orders' : 'Recover';
   else if (pawn.path.length && pawn.job.type === 'sleep') next = 'Rest on arrival';
@@ -201,7 +203,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
   const isRally = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
   const expression = resolveExpression(pawn, hasHostiles, isRally);
-  const expressionLabel = EXPRESSION_LABELS[expression];
+  const expressionLabel = expression === 'sad' && (pawn.mourning?.until ?? 0) > state.gameTime
+    ? 'Grieving' : EXPRESSION_LABELS[expression];
   const journey = getPawnJourney(state, pawn);
   const isAway = !isAtCamp(pawn) || Boolean(journey);
   const concern = getMostUrgentConcern(state, pawn);
@@ -217,47 +220,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
     !isAway &&
     (pawn.downed || pawn.bleeding > 0.05 || pawn.hp / Math.max(1, pawn.maxHp) < 0.3);
 
-  const criticalHelperInfo = useMemo(() => {
-    if (!isCriticalDanger) return null;
-    const activeHelper = state.pawns.find(
-      (other) =>
-        other.id !== pawn.id &&
-        other.faction === 'colony' &&
-        !other.dead &&
-        !other.downed &&
-        isAtCamp(other) &&
-        (other.job.type === 'rescue' || other.job.type === 'tend') &&
-        other.job.targetId === pawn.id
-    );
-    if (activeHelper) {
-      return { kind: 'en_route' as const, helper: activeHelper };
-    }
-    const candidates = state.pawns
-      .filter(
-        (other) =>
-          other.id !== pawn.id &&
-          other.faction === 'colony' &&
-          !other.dead &&
-          !other.downed &&
-          isAtCamp(other) &&
-          other.mentalBreakUntil <= state.gameTime
-      )
-      .sort((a, b) => {
-        const scoreA =
-          (a.roles.doctor ? 20 : 0) +
-          a.skills.medical * 2 -
-          Math.hypot(a.x - pawn.x, a.y - pawn.y) * 0.4;
-        const scoreB =
-          (b.roles.doctor ? 20 : 0) +
-          b.skills.medical * 2 -
-          Math.hypot(b.x - pawn.x, b.y - pawn.y) * 0.4;
-        return scoreB - scoreA;
-      });
-    if (candidates[0]) {
-      return { kind: 'available' as const, helper: candidates[0] };
-    }
-    return { kind: 'none' as const, helper: null };
-  }, [isCriticalDanger, state.pawns, state.gameTime, pawn.id, pawn.x, pawn.y]);
+  const criticalHelperInfo = isCriticalDanger ? rescueLabel(state, pawn) : null;
 
   const traitDef = useMemo(
     () => TRAIT_POOL.find((t) => t.name === pawn.trait),
@@ -279,20 +242,24 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
     pawn.medicalRecoveryUntil && pawn.medicalRecoveryUntil > state.gameTime
       ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
       : 0;
+  const stabilized = recovering(state, pawn);
+  const recoveryLabel = pawn.downed && pawn.stabilizedWhileDown
+    ? 'Stabilized · needs rescue'
+    : `Ready in ${medkitCooldownLeft}s`;
   const medkitDisabled =
     Boolean(pawn.awayOnExpeditionId) ||
     !needsMedical ||
     isHardPaused ||
     state.resources.medicine < 1 ||
-    (medkitCooldownLeft > 0 && pawn.bleeding <= 0);
+    stabilized;
   const medkitTooltip = !needsMedical
     ? `${pawn.name} has no active injuries or illness`
     : isHardPaused
       ? 'Simulation is paused — unpause to apply Field Medkit'
       : state.resources.medicine < 1
         ? 'No Medicine available in stockpile'
-        : medkitCooldownLeft > 0 && pawn.bleeding <= 0
-          ? `Stabilized — next medkit ready in ${medkitCooldownLeft}s`
+        : stabilized
+          ? recoveryLabel
           : 'Use 1 Medicine to stop bleeding & restore +18 HP';
 
   const recruitCost = getPrisonerRecruitCost(state);
@@ -332,7 +299,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   };
 
   const handleRescue = () => {
-    if (commandRescuePawn(state, pawn.id)) {
+    if (criticalHelperInfo?.button && commandRescuePawn(state, pawn.id, criticalHelperInfo.button === 'Release one medic')) {
       onMutate();
     }
   };
@@ -574,12 +541,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         >
           <span className="flex items-center gap-1.5 min-w-0 text-[#F1EDE2] font-semibold">
             <HeartPulse className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
-            <span className="truncate">
-              {criticalHelperInfo.kind === 'en_route' && criticalHelperInfo.helper
-                ? `${criticalHelperInfo.helper.name} en route to help`
-                : criticalHelperInfo.kind === 'available' && criticalHelperInfo.helper
-                  ? `${criticalHelperInfo.helper.name} can help (Med ${criticalHelperInfo.helper.skills.medical})`
-                  : 'No conscious rescuer available at camp'}
+            <span>
+              {criticalHelperInfo.text}
             </span>
           </span>
           {criticalHelperInfo.helper && (
@@ -588,7 +551,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               onClick={() => onLocate(criticalHelperInfo.helper!.x, criticalHelperInfo.helper!.y)}
               className="min-h-[44px] px-2.5 rounded-lg bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] font-bold shrink-0 transition hover:bg-[#71BD88]/30"
             >
-              {criticalHelperInfo.kind === 'en_route' ? 'Follow' : 'Locate'}
+              {criticalHelperInfo.button ? 'Locate' : 'Follow'}
             </button>
           )}
         </div>
@@ -607,10 +570,16 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               <dt className="text-[#AEC0C1]">Trust</dt>
               <dd className="text-[#71BD88]">+{work.trust} from colony plans</dd>
             </>}
+            {pawn.origin && <>
+              <dt className="text-[#AEC0C1]">{professionOf(pawn).name}</dt><dd>{pawn.origin.ambition} · Social {pawn.origin.socialSkill}</dd>
+              <dt className="text-[#AEC0C1]">Motive</dt><dd>{pawn.origin.reason}</dd>
+              <dt className="text-[#AEC0C1]">{limitationOf(pawn).name}</dt><dd>{limitationOf(pawn).hint}</dd>
+              {pawn.origin.mentorId && <><dt className="text-[#AEC0C1]">Mentor</dt><dd>{state.pawns.find(c=>c.id===pawn.origin?.mentorId)?.name ?? 'Away'}</dd></>}
+            </>}
           </dl>
           {day != null && <button type="button" className="rp-moment" onClick={() => onOpenFullProfile(pawn.id, 'story')}>
             <span>Life Story · {moment?.daySpan ?? `Day ${day}`}</span>
-            {moment?.summary ?? `Arrived at ${state.colonyName}.`}
+            {pawn.memories?.find(m=>m.eventId?.startsWith('life-') || m.eventId?.startsWith('river-'))?.summary ?? moment?.summary ?? `Arrived at ${state.colonyName}.`}
           </button>}
           <div className="rp-quick-actions flex flex-wrap gap-1 mt-2 font-bold">
             {onFollow && <button type="button" className="flex-1 min-h-[44px] rounded-xl rim-btn-steel"
@@ -790,11 +759,12 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               {pawn.downed && (
                 <button
                   type="button"
+                  disabled={!criticalHelperInfo?.button}
                   onClick={handleRescue}
                   className="min-h-[44px] px-2.5 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
                 >
                   <HeartPulse className="w-4 h-4 shrink-0" />
-                  <span>Rescue</span>
+                  <span>{criticalHelperInfo?.button ?? 'Check rescue'}</span>
                 </button>
               )}
               <button
@@ -813,9 +783,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                     Unpause to use
                   </span>
                 )}
-                {!isHardPaused && medkitCooldownLeft > 0 && pawn.bleeding <= 0 && (
+                {!isHardPaused && stabilized && (
                   <span className="text-[11px] font-medium text-[#AEC0C1] rf-nums">
-                    Ready in {medkitCooldownLeft}s
+                    {recoveryLabel}
                   </span>
                 )}
               </button>

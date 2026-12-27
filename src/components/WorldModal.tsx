@@ -1,3 +1,5 @@
+import { appliance } from '../game/ai/council';
+import { leadership, residents } from '../game/world/leadership';
 import { availableForAssignment } from '../game/character/journey';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -347,10 +349,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   // Launching mutates the pawns in place while the map stays open.
   const availableColonists = state.pawns.filter((pawn) => availableForAssignment(state, pawn));
 
-  const livingColonists = useMemo(
-    () => state.pawns.filter((p) => p.faction === 'colony' && !p.dead),
-    [state.pawns]
-  );
+  const livingColonists = residents(state);
 
   // Keep selected squad pruned to currently available colonists
   const validSquadIds = useMemo(
@@ -373,10 +372,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     [selectedNode, state]
   );
 
-  const selectedTravelEst = useMemo(
-    () => (selectedNode ? getExpeditionTravelEstimate(selectedNode.distanceDays) : null),
-    [selectedNode]
-  );
+  const watchGuard = state.campLife?.arc?.watchBonus ? state.campLife.arc.guard : undefined;
+  const watchTrip = !!watchGuard && validSquadIds.includes(watchGuard);
+  const selectedTravelEst = selectedNode ? getExpeditionTravelEstimate(selectedNode.distanceDays, watchTrip) : null;
 
   const dispatchBriefing = useMemo(
     () =>
@@ -434,18 +432,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     ? activeExpeditions.find((e) => e.nodeId === selectedNode.id)
     : undefined;
 
-  const mayorPawn = useMemo(
-    () => state.pawns.find((p) => p.id === state.mayorId && !p.dead) ?? null,
-    [state.pawns, state.mayorId]
-  );
-
-  const suggestionPawn = useMemo(
-    () =>
-      state.pendingSuggestion
-        ? state.pawns.find((p) => p.id === state.pendingSuggestion?.pawnId) ?? null
-        : null,
-    [state.pawns, state.pendingSuggestion]
-  );
+  const { mayor:mayorPawn, steward, history, last } = leadership(state);
+  const suggestionPawn = livingColonists.find(p => p.id === state.pendingSuggestion?.pawnId);
 
   // Time-lapse frames (include live preview frame if none captured yet)
   const timelapseFrames = useMemo(() => {
@@ -1161,6 +1149,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   ~{selectedTravelEst?.roundTripHours ?? 8.8}h sim
                                 </div>
                                 <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                                  {watchGuard && <span className="block text-[#82DDA9]">{watchTrip ? 'Night watch · 20% shorter outbound trip' : 'Take ' + state.pawns.find(p=>p.id===watchGuard)?.name + ' for a 20% shorter outbound trip'}</span>}
                                   {selectedTravelEst?.outboundHours ?? 5.6}h out ({selectedTravelEst?.outboundSec ?? 28}s) ·{' '}
                                   {selectedTravelEst?.returnHours ?? 3.2}h back ({selectedTravelEst?.returnSec ?? 16}s)
                                 </div>
@@ -1789,12 +1778,34 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="rounded-xl bg-[#26363B] border border-[#AEC0C1]/20 p-3 text-xs text-[#AEC0C1]">
-                      <strong className="text-[#F1EDE2]">No Mayor Elected Yet.</strong> Once your
-                      settlement reaches <strong className="text-[#E8AD55]">4 living colonists</strong>,
-                      citizens automatically elect their most respected leader as Mayor. You can
-                      still enact Colony Edicts at any time.
+                    <div className="rounded-xl bg-[#26363B] p-3 text-sm text-[#BEC9CD]">
+                      <strong className="text-[#FFF9F0]">
+                        {last?.ended === 'death' ? `Vacant since ${last.name}’s death`
+                          : last ? 'The mayor’s seat is vacant' : 'No mayor elected yet'}
+                      </strong>
+                      <p className="mt-1">With four residents at camp, the colony can elect a mayor at midnight.</p>
                     </div>
+                  )}
+                  {steward && (
+                    <p className="text-sm text-[#BEC9CD]">
+                      {mayorPawn?.awayOnExpeditionId && <>{mayorPawn.name} is away. </>}
+                      <strong className="text-[#FFCB75]">{steward.name}</strong> handles daily decisions as steward.
+                    </p>
+                  )}
+                  {history.length > 0 && (
+                    <details className="text-sm text-[#BEC9CD]">
+                      <summary className="flex items-center min-h-[44px] cursor-pointer text-[#FFCB75]">
+                        Mayor history
+                      </summary>
+                      {history.slice().reverse().map((term,index) => (
+                        <div key={index} className="py-2 border-t border-[#334047]">
+                          <strong>{term.name}</strong>
+                          {term.electedDay != null && <> · Elected Day {term.electedDay}</>}
+                          {term.ended === 'death' ? <> · Died{term.diedDay != null && <> Day {term.diedDay}</>}</>
+                            : term.ended === 'left' ? ' · Left office' : ' · In office'}
+                        </div>
+                      ))}
+                    </details>
                   )}
                 </div>
 
@@ -1831,14 +1842,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               else setProposalFeedback(result);
                               return;
                             }
+                            const opensPlan=appliance(state.pendingSuggestion?.actionKind);
                             resolveColonistSuggestion(state, true);
                             onMutate();
+                            if (opensPlan) onPlans();
                           }}
                           className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold"
                         >
                           {state.pendingSuggestion.actionKind === 'build_desk'
                             ? 'Review Desk Plan'
-                            : 'Approve Proposal (+6 Mood)'}
+                            : appliance(state.pendingSuggestion.actionKind) ? 'Support idea' : 'Approve Proposal (+6 Mood)'}
                         </button>
                         <button
                           type="button"
@@ -1854,7 +1867,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     </div>
                   ) : (
                     <div className="rounded-xl bg-[#26363B] border border-[#AEC0C1]/20 p-3 text-xs text-[#AEC0C1]">
-                      {project ? projectLine(project) :
+                      {state.civicIdea?.stage==='supported' ? 'Idea supported. Check power and staffing in Plans.' : project ? projectLine(project) :
                         'No proposals right now. Check colony plans to request a project or change who makes decisions.'}
                     </div>
                   )}

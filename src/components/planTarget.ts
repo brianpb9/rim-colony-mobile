@@ -1,3 +1,4 @@
+import { projectLabel } from '../game/ai/planTypes';
 import type { GameState } from '../game/types';
 import type { Project } from '../game/ai/planTypes';
 
@@ -18,7 +19,7 @@ export function resultLabel(state: GameState, p: Project) {
   const name = state.pawns.find(c => c.id === p.proposerId)?.name;
   const trust = name && p.trust ? ` · ${name}’s trust +${p.trust}` : '';
   if (p.goal === 'wood') return 'Timber target reached';
-  return `${projectNames[p.goal]} ready${trust}`;
+  return `${projectLabel(p, true)} ready${trust}`;
 }
 
 export function planTarget(state: GameState, p: Project, source: PlanTarget['source']): PlanTarget {

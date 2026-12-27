@@ -1,3 +1,5 @@
+import { mealHeld, wallReserved } from '../story/campLife';
+import { dispatch, recovering } from './rescue';
 import { projectOnHold } from './projectWork';
 import { readyToHarvest } from '../harvest';
 import { planRest, restJobLabel } from '../character/rest';
@@ -6,6 +8,7 @@ import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
 import { findPath } from '../pathfinding';
 import { getRelation } from '../social/social';
+import { findCompanion } from '../social/bonds';
 import {
   BodyPartSlot,
   DecisionTraceEntry,
@@ -273,11 +276,12 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
     }
   }
   // Interrupt non-critical work if starving!
-  if (pawn.food <= 14 && (state.resources.meal > 0 || state.resources.raw_food > 0)) {
+  if (pawn.food <= 14 && (state.resources.meal > mealHeld(state) || state.resources.raw_food > 0)) {
     return true;
   }
   // Interrupt non-sleep work if critically exhausted
-  if (j !== 'sleep' && pawn.rest <= 10) {
+  if (j !== 'sleep' && (pawn.rest <= 10 ||
+      (pawn.rest < 42 && (pawn.mourning?.until ?? 0) > state.gameTime && j !== 'warm_up'))) {
     return true;
   }
   return false;
@@ -350,7 +354,9 @@ export function chooseUtilityJob(
   const candidates: CandidateAction[] = [];
   const limbInfo = getLimbImpairment(pawn);
   const griefMem = getActiveGriefMemory(state, pawn);
-  const griefName = griefMem?.otherName ?? 'a fallen ally';
+  const mourning = pawn.mourning && pawn.mourning.until > state.gameTime ? pawn.mourning : undefined;
+  const griefName = (mourning && state.pawns.find(c => c.id === mourning.otherId)?.name) ??
+    griefMem?.otherName ?? 'a fallen ally';
   const protestingPromise = isBrokenPromiseActive(state, pawn);
   const protestLaborPenalty = protestingPromise ? -22 : 0;
 
@@ -399,7 +405,7 @@ export function chooseUtilityJob(
         !p.dead &&
         p.id !== pawn.id &&
         isAtCamp(p) &&
-        (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
+        !recovering(state, p) && (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
         !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
     );
     patients.sort((a, b) => {
@@ -443,30 +449,13 @@ export function chooseUtilityJob(
         label: downedAlly.downed ? `Rescue ${downedAlly.name}` : `Tend ${downedAlly.name}`,
         score: urgent + bondBonus + mentorMed.bonus + (4 - docPrio) * 3,
         reason: medParts.join(' — '),
-        apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, downedAlly.x, downedAlly.y, {
-            adjacentOk: true,
-            faction: 'colony',
-          });
-          if (path.length === 0 && dist(pawn.x, pawn.y, downedAlly.x, downedAlly.y) > 2.2) return false;
-          pawn.path = path;
-          pawn.job = {
-            type: jobType,
-            targetId: downedAlly.id,
-            targetX: Math.floor(downedAlly.x),
-            targetY: Math.floor(downedAlly.y),
-            progress: 0,
-            progressMax: downedAlly.illness ? 2.4 : 2.0,
-            label: downedAlly.downed ? `Rescuing ${downedAlly.name}` : `Tending ${downedAlly.name}`,
-          };
-          return true;
-        },
+        apply: () => dispatch(state, downedAlly, true, pawn),
       });
     }
   }
 
   // 3. EAT (Urgent hunger OR shared dinner window)
-  const hasFood = state.resources.meal > 0 || state.resources.raw_food > 0;
+  const hasFood = state.resources.meal > mealHeld(state) || state.resources.raw_food > 0;
   const isMealWindow =
     (state.hour >= 7 && state.hour <= 8.8) || (state.hour >= 18 && state.hour <= 19.6);
   if (hasFood && (pawn.food < 36 || (isMealWindow && pawn.food < 62))) {
@@ -520,14 +509,15 @@ export function chooseUtilityJob(
     limbInfo.anySevere ||
     Boolean(pawn.illness && pawn.illness.severity > 0.25);
   if (
-    pawn.rest < 26 ||
+    pawn.rest < 26 || (mourning && pawn.rest < 50) ||
     (sleepHour && pawn.rest < 86) ||
     (needsMedicalRest && pawn.rest < 84)
   ) {
     const baseSleepScore =
       pawn.rest < 14 ? 95 : pawn.rest < 26 ? 82 : sleepHour ? 68 : 60;
-    const sleepScore = baseSleepScore + limbInfo.restBoost;
+    const sleepScore = Math.max(baseSleepScore, mourning ? 80 : 0) + limbInfo.restBoost;
     const restParts: string[] = [];
+    if (mourning) restParts.push(`recovering after losing ${griefName}`);
     if (pawn.rest < 30) restParts.push(`low energy (${Math.round(pawn.rest)}%)`);
     else if (sleepHour) restParts.push('scheduled sleep hours');
     if (limbInfo.injuredLabels.length > 0) {
@@ -553,7 +543,7 @@ export function chooseUtilityJob(
 
   // 5. SELF-PRESERVATION: WARM UP IN COLD (O(H) heat check via idx.heatTiles!)
   const indoors = isTileEnclosed(state, pawn.x, pawn.y);
-  if (ambientTemp <= 3 && !indoors && idx.heatTiles.length > 0) {
+  if (ambientTemp <= (pawn.origin?.limitation === 'frost_sensitive' ? 7 : 3) && !indoors && idx.heatTiles.length > 0) {
     let nearHeat = false;
     let closestHeat = idx.heatTiles[0];
     let closestHeatDist = Infinity;
@@ -655,12 +645,13 @@ export function chooseUtilityJob(
   // 7a. BUILD / DECONSTRUCT / REPAIR
   const buildPrio = getRolePriority(pawn, 'builder');
   if (buildPrio > 0) {
-    const bp = nearestFromList(
-      idx.blueprints,
-      pawn.x,
-      pawn.y,
-      (t) => !projectOnHold(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-    );
+    const available = (t: Tile) => !projectOnHold(state, t) &&
+      !isTileClaimedByOther(state, pawn.id, t.x, t.y);
+    const work = mourning?.work;
+    const remembered = work && pawn.rest >= 55 && idx.blueprints.find(t =>
+      t.x === work.x && t.y === work.y && t.blueprint?.structure === work.structure &&
+      t.blueprint.projectId === work.projectId && available(t));
+    const bp = remembered || nearestFromList(idx.blueprints, pawn.x, pawn.y, available);
     if (bp && bp.blueprint) {
       const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);
       const bpName = STRUCTURES[bp.blueprint.structure].shortName;
@@ -670,11 +661,12 @@ export function chooseUtilityJob(
         score:
           priorityScore(buildPrio) +
           pawn.skills.construction * 1.1 +
-          mentorBuild.bonus +
+          mentorBuild.bonus + (remembered ? 9 : 0) +
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(`${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note),
+        reason: joinReason(remembered ? `finishing ${griefName}’s ${bpName}` :
+          `${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, bp.x, bp.y, {
             adjacentOk: true,
@@ -737,7 +729,7 @@ export function chooseUtilityJob(
       idx.damagedStructures,
       pawn.x,
       pawn.y,
-      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      (t) => !wallReserved(state,t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
     if (damaged && damaged.structure) {
       const d = dist(pawn.x, pawn.y, damaged.x + 0.5, damaged.y + 0.5);
@@ -1181,17 +1173,9 @@ export function chooseUtilityJob(
   const protestNote = protestingPromise ? 'Protesting broken promise' : '';
 
   // 8a. Seek a friend / colonist to socialize with!
-  const otherCol = state.pawns.find(
-    (p) =>
-      p.faction === 'colony' &&
-      !p.dead &&
-      !p.downed &&
-      isAtCamp(p) &&
-      p.id !== pawn.id &&
-      p.job.type !== 'sleep' &&
-      dist(pawn.x, pawn.y, p.x, p.y) < 16
-  );
-  if (otherCol && (socialNeed > 28 || hearthTime || Boolean(griefMem))) {
+  const wantsCompany = socialNeed > 28 || hearthTime || Boolean(griefMem);
+  const otherCol = wantsCompany && findCompanion(state, pawn, 16, !!griefMem);
+  if (otherCol) {
     const rel = getRelation(state, pawn.id, otherCol.id);
     const socScore =
       34 +
@@ -1215,6 +1199,7 @@ export function chooseUtilityJob(
           adjacentOk: true,
           faction: 'colony',
         });
+        if (!path.length && dist(pawn.x, pawn.y, otherCol.x, otherCol.y) > 2.2) return false;
         pawn.path = path;
         pawn.job = {
           type: 'socialize',
@@ -1451,7 +1436,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
   const limbInfo = getLimbImpairment(pawn);
 
   // Survival & medical blockers
-  const hasFood = state.resources.meal > 0 || state.resources.raw_food > 0;
+  const hasFood = state.resources.meal > mealHeld(state) || state.resources.raw_food > 0;
   if (pawn.food < 30) {
     reasons.push(
       hasFood

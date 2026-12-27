@@ -1364,7 +1364,10 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
   className = '',
 }) => {
   const uid = useId().replace(/:/g, '');
-  const appearance = useMemo(() => resolveAppearance(pawn), [pawn]);
+  const appearance = useMemo(() => resolveAppearance(pawn), [
+    pawn, pawn.appearanceSeed, pawn.heroKey, pawn.origin?.profession, pawn.coatTint, pawn.age, pawn.isYouth,
+    pawn.hasBionic, pawn.scars?.length, pawn.hairColor, pawn.shirtColor, pawn.skinColor, pawn.hatColor,
+  ]);
   // Simulation ticks mutate the pawn in place, including sleep and travel status.
   const expression = expressionProp ?? resolveExpression(pawn, hasHostiles, isRally);
 

@@ -8,15 +8,15 @@ import { DIRECTORS, SCENARIOS, WEAPONS, type ScenarioDef } from '../game/constan
 import { generateStartingCrew, getStartingResources } from '../game/mapGen';
 import { getAmbientTemperature } from '../game/engine';
 import type {
-  BiomeType, DifficultyType, Pawn, ResourceType, ScenarioType, SkillKey,
+  BiomeType, DifficultyType, Pawn, ResourceType, ScenarioType,
 } from '../game/types';
 import type { ColonyConfig } from './TitleDashboard';
 import { CrewPortraits, EntrySheet } from './EntryUI';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
+import { CrewEditor, type Roster } from './CrewEditor';
 import './ColonyWizard.css';
 
 type Step = 0 | 1 | 2;
-type Roster = { heroes: Pawn[]; reroll?: Pawn[] };
 type Draft = Pick<ColonyConfig, 'colonyName' | 'scenario' | 'biome' | 'difficulty'> & {
   rosters: Partial<Record<ScenarioType, Roster>>;
   firstLight: boolean;
@@ -56,11 +56,6 @@ const paces: Record<DifficultyType, [LucideIcon, string, string]> = {
   classic: [Waves, 'Rising pressure', 'Threats grow'],
   merciless: [Zap, 'Unpredictable', 'Sudden twists'],
 };
-const skills: Record<SkillKey, string> = {
-  shooting: 'Shooting', melee: 'Melee', construction: 'Building', mining: 'Mining',
-  growing: 'Growing', cooking: 'Cooking', medical: 'Medicine', intellectual: 'Research',
-};
-
 function initialDraft(): Draft {
   return {
     colonyName: names[0], scenario: 'crashlanded', biome: 'temperate', difficulty: 'classic',
@@ -92,46 +87,6 @@ function Choice({icon: Icon, title, hint, selected, onSelect, testId}: {
       <span className="cw-copy"><strong>{title}</strong><small>{hint}</small></span>
       <span className="cw-tick" aria-hidden>{selected && <Check />}</span>
     </button>
-  );
-}
-
-function CrewSheet({scenario, roster: initial, onSave, onClose}: {
-  scenario: ScenarioDef; roster: Roster; onSave: (roster: Roster) => void; onClose: () => void;
-}) {
-  const [roster, setRoster] = useState(initial);
-  const crew = roster.reroll ?? roster.heroes;
-  return (
-    <EntrySheet title={scenario.name} onClose={onClose}>
-      <div className="cw-detail">
-        <div className="cw-crew-actions">
-          <button type="button" aria-pressed={!roster.reroll} onClick={() => setRoster({heroes: roster.heroes})}>
-            {!roster.reroll && <Check size={18} aria-hidden />} Hero Crew
-          </button>
-          <button type="button" onClick={() => setRoster({...roster, reroll: generateStartingCrew(scenario.id, false)})}>
-            <Dices size={18} aria-hidden /> Reroll Crew
-          </button>
-        </div>
-        <ul className="entry-surface cw-people" aria-live="polite">
-          {crew.map(pawn => {
-            const strongest = (Object.keys(pawn.skills) as SkillKey[])
-              .sort((a, b) => pawn.skills[b] - pawn.skills[a]).slice(0, 2);
-            return (
-              <li key={pawn.id}>
-                <CrewPortraits crew={[pawn]} size={48} />
-                <div className="cw-copy">
-                  <strong>{pawn.name}{pawn.age != null && `, ${pawn.age}`} · <b>{pawn.trait}</b></strong>
-                  <small>{pawn.backstory} · {WEAPONS[pawn.weapon].name}{pawn.hasArmor && ' · Composite Vest'}</small>
-                  <small>{pawn.traitDesc}</small>
-                  <small>{strongest.map(key => `${skills[key]} ${pawn.skills[key]}`).join(' · ')}</small>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-        {scenario.hasPet && <p>Rex, the colony dog, comes along.</p>}
-        <button type="button" className="entry-primary" onClick={() => onSave(roster)}>Done</button>
-      </div>
-    </EntrySheet>
   );
 }
 
@@ -179,7 +134,8 @@ function AdvancedSheet({draft, crew, onSave, onClose}: {
 }) {
   const [firstLight, setFirstLight] = useState(draft.firstLight);
   const [experiments, setExperiments] = useState(draft.experiments);
-  const cargo = getStartingResources(draft.scenario, draft.biome, draft.difficulty);
+  const lastMeal = draft.scenario === 'crashlanded' && draft.rosters.crashlanded?.lastMeal;
+  const cargo = getStartingResources(draft.scenario, draft.biome, draft.difficulty, lastMeal);
   const resources = Object.keys(cargo) as ResourceType[];
   const director = DIRECTORS.find(item => item.difficulty === draft.difficulty)!;
   const gear = new Map<string, number>();
@@ -191,7 +147,8 @@ function AdvancedSheet({draft, crew, onSave, onClose}: {
   return (
     <EntrySheet title="Advanced" onClose={onClose}>
       <div className="cw-detail">
-        {draft.scenario === 'crashlanded' && (
+        {lastMeal && <p><strong>The Last Meal</strong> · No prepared meals. To switch openings or try experiments, turn off The Last Meal in Meet the crew.</p>}
+        {draft.scenario === 'crashlanded' && !lastMeal && (
           <div className="entry-surface" role="group" aria-label="Opening" data-testid="opening-style-ab-toggle">
             <Choice title="First Light" icon={Sunrise} hint="Follow Rex and a mysterious light across the river."
               selected={firstLight} onSelect={() => setFirstLight(true)} testId="opening-style-first-light" />
@@ -209,14 +166,14 @@ function AdvancedSheet({draft, crew, onSave, onClose}: {
           </ul>
         ) : <p>No supplies on arrival.</p>}
         <p><strong>Gear</strong> · {[...gear].map(([item, n]) => n > 1 ? `${n}× ${item}` : item).join(', ')}</p>
-        <details className="entry-surface cw-experiments" data-testid="early-story-prototypes-section">
+        {!lastMeal && <details className="entry-surface cw-experiments" data-testid="early-story-prototypes-section">
           <summary>Experiments{experiments && ' · On'}</summary>
           <button type="button" role="switch" aria-checked={experiments} aria-label="Early Story Prototypes"
             onClick={() => setExperiments(!experiments)} data-testid="early-story-prototypes-toggle">
             Early Story Prototypes <b>{experiments ? 'On' : 'Off'}</b>
           </button>
           <p>Try Jacket on Empty Bed. Off-Beat River Reply also needs the First Light lantern.</p>
-        </details>
+        </details>}
         <button type="button" className="entry-primary" onClick={() => onSave({firstLight, experiments})}>Done</button>
       </div>
     </EntrySheet>
@@ -299,7 +256,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
     if (draft.scenario === id) return;
     const next = draft.rosters[id] ?? {heroes: generateStartingCrew(id, true)};
     // Keep the player's preferred opening if they return to the compatible scenario.
-    setOpeningNote(draft.scenario === 'crashlanded' && draft.firstLight);
+    setOpeningNote(draft.scenario === 'crashlanded' && draft.firstLight && !roster.lastMeal);
     setDraft({...draft, scenario: id, rosters: {...draft.rosters, [id]: next}});
   };
   const closeSheet = () => setSheet(null);
@@ -315,8 +272,9 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
       onStart({
         colonyName: draft.colonyName, biome: draft.biome, difficulty: draft.difficulty,
         scenario: draft.scenario, crew: structuredClone(crew),
-        firstLightPrototype: draft.scenario === 'crashlanded' && draft.firstLight,
-        earlyStoryPrototypes: draft.experiments,
+        lastMeal: !!roster.lastMeal,
+        firstLightPrototype: !roster.lastMeal && draft.scenario === 'crashlanded' && draft.firstLight,
+        earlyStoryPrototypes: !roster.lastMeal && draft.experiments,
       });
     } catch {
       setFailed(true);
@@ -368,6 +326,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
               <button type="button" className="cw-meet" onClick={() => setSheet('crew')}>
                 Meet the crew <ChevronRight size={19} aria-hidden />
               </button>
+              {roster.lastMeal && <p role="status">Opening · The Last Meal</p>}
               {openingNote && <p role="status">This crew skips First Light.</p>}
             </div>
           )}
@@ -383,7 +342,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
                 <CrewPortraits crew={crew} size={crew.length > 3 ? 34 : 38} />
                 <span className="cw-copy">
                   <strong>{draft.colonyName}</strong>
-                  <small>{crewCount(scenario)} · {biomes[draft.biome][1]}</small>
+                  <small>{crewCount(scenario)} · {biomes[draft.biome][1]}{roster.lastMeal && ' · The Last Meal'}</small>
                 </span>
                 <Pencil size={18} aria-label="Edit colony" />
               </button>
@@ -403,7 +362,7 @@ export function ColonyWizard({open, busy, error, onClose, onStart, onLibrary}: W
           {step === 2 ? busy ? 'Starting…' : 'Start colony' : <>Next <ArrowRight size={22} aria-hidden /></>}
         </button>
       </footer>
-      {sheet === 'crew' && <CrewSheet scenario={scenario} roster={roster} onClose={closeSheet}
+      {sheet === 'crew' && <CrewEditor scenario={scenario} roster={roster} onClose={closeSheet}
         onSave={change => {
           setDraft({...draft, rosters: {...draft.rosters, [scenario.id]: change}});
           closeSheet();

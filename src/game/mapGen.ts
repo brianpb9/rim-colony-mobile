@@ -1,3 +1,5 @@
+import { appearanceSeed, freezeAppearance, type HeroKey } from './character/appearance';
+import { mealCast, professions, trainCandidate } from './crew';
 import { newAutonomy } from './ai/planTypes';
 import {
   COLONIST_BACKSTORIES,
@@ -33,8 +35,11 @@ import {
   WeaponType,
 } from './types';
 import { createInitialFactions, createWorldNodes } from './world/livingWorld';
+import { prepareLastMeal } from './story/campLife';
 import { initFirstLightState } from './story/firstLight';
 import { initStoryPrototypes } from './story/earlyPrototypes';
+
+const heroKeys: HeroKey[] = ['lina','bram','dax','raya'];
 
 const BODY_PART_WEIGHTS: Record<BodyPartSlot, number> = {
   head: 0.25,
@@ -163,8 +168,11 @@ export function createColonist(
       ? { ...SECRET_TRAITS[Math.floor(Math.random() * SECRET_TRAITS.length)], revealed: false }
       : undefined;
 
+  const id = uid('col');
   return {
-    id: uid('col'),
+    id,
+    appearanceSeed: appearanceSeed(id),
+    heroKey: preset ? heroKeys[HERO_CREW_PRESETS.indexOf(preset)] : undefined,
     name,
     faction: 'colony',
     x,
@@ -278,11 +286,48 @@ export function createDeer(x: number, y: number): Pawn {
   };
 }
 
+export function generateCandidates(scenario: ScenarioType, count: number, avoid: Pawn[] = []) {
+  const def = SCENARIOS.find(s => s.id === scenario)!;
+  const used = new Set(avoid.map(p => p.name.trim().toLowerCase()));
+  const names = new Set(COLONIST_FIRST_NAMES.filter(n => used.has(n.toLowerCase())));
+  const half = Math.floor((def.pawnsCount-1)/2);
+  return Array.from({length:count}, (_,i) => {
+    const x = Math.floor(MAP_WIDTH/2) + i - half + 0.5;
+    const y = Math.floor(MAP_HEIGHT/2) + 2.5;
+    const pawn = createColonist(x, y, i, def.weapons[i%def.weapons.length], names);
+    pawn.appearanceSeed = Math.floor(Math.random()*0x100000000);
+    pawn.skinColor = SKIN_TONES[Math.floor(Math.random()*SKIN_TONES.length)];
+    pawn.hairColor = HAIR_COLORS[Math.floor(Math.random()*HAIR_COLORS.length)];
+    pawn.hasArmor = !!def.startArmor;
+    return trainCandidate(pawn, def.pawnsCount === 1, undefined, true);
+  });
+}
+
+export function suggestedMealCrew() {
+  const crew = generateStartingCrew('crashlanded').map((p,i) =>
+    trainCandidate(p, false, professions.find(job => job.id === ['chef','builder','scout'][i])));
+  const [chef,mentor,guard] = crew;
+  chef.name = 'Nara';
+  chef.origin!.mentorId = mentor.id;
+  chef.backstory = 'Galley apprentice';
+  chef.heroKey = undefined;
+  chef.appearanceSeed = 3;
+  chef.hairColor = '#984023';
+  chef.coatTint = '#4e6245';
+  // Give the knife to the poor shot and the rifle to the lookout. Bram can
+  // actually teach Cooking (10+) without exceeding the same 16-point cap.
+  [chef.weapon,guard.weapon] = [guard.weapon,chef.weapon];
+  mentor.skills.melee = 5;
+  mentor.skills.cooking = 10;
+  return crew;
+}
+
 export function generateStartingCrew(
   scenario: ScenarioType = 'crashlanded',
   useHeroPresets = true
 ): Pawn[] {
   const def = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
+  if (!useHeroPresets) return generateCandidates(scenario, def.pawnsCount);
   const cx = Math.floor(MAP_WIDTH / 2);
   const cy = Math.floor(MAP_HEIGHT / 2);
   const usedNames = new Set<string>();
@@ -292,15 +337,9 @@ export function generateStartingCrew(
   for (let i = 0; i < def.pawnsCount; i++) {
     const weapon = def.weapons[i % def.weapons.length];
     let preset: HeroCrewPreset | undefined;
-    if (useHeroPresets) {
-      if (scenario === 'rich_explorer') {
-        preset = HERO_CREW_PRESETS[2]; // Dax
-      } else if (scenario === 'naked_brutality') {
-        preset = HERO_CREW_PRESETS[0]; // Lina
-      } else {
-        preset = HERO_CREW_PRESETS[i];
-      }
-    }
+    if (scenario === 'rich_explorer') preset = HERO_CREW_PRESETS[2];
+    else if (scenario === 'naked_brutality') preset = HERO_CREW_PRESETS[0];
+    else preset = HERO_CREW_PRESETS[i];
     const col = createColonist(cx + (i - half) + 0.5, cy + 2 + 0.5, i, weapon, usedNames, preset);
     if (def.startArmor) col.hasArmor = true;
     if (scenario === 'rich_explorer') {
@@ -344,7 +383,7 @@ export function generateStartingCrew(
   return crew;
 }
 
-export function getStartingResources(scenario: ScenarioType, biome: GameState['biome'], difficulty: GameState['difficulty']) {
+export function getStartingResources(scenario: ScenarioType, biome: GameState['biome'], difficulty: GameState['difficulty'], lastMeal = false) {
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   // Scenario-based starting resources + biome/difficulty balance
   const res = { ...scenDef.startResources };
@@ -355,6 +394,10 @@ export function getStartingResources(scenario: ScenarioType, biome: GameState['b
       res.meal += 4;
       res.medicine += 2;
     }
+  }
+  if (lastMeal && scenario === 'crashlanded') {
+    res.raw_food = 2;
+    res.meal = 0;
   }
   return res;
 }
@@ -368,8 +411,14 @@ export function createInitialGameState(
   echoColonies?: EchoColonyRecord[],
   firstLightPrototype = false,
   earlyStoryPrototypes = false,
-  firstRoof = false
+  firstRoof = false,
+  lastMeal = false
 ): GameState {
+  lastMeal = lastMeal && scenario === 'crashlanded' && !!mealCast(presetCrew ?? []);
+  if (lastMeal) {
+    firstLightPrototype = false;
+    earlyStoryPrototypes = false;
+  }
   const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   const seed = Math.floor(Math.random() * 999999);
@@ -550,6 +599,10 @@ export function createInitialGameState(
   const starterColonists =
     presetCrew && presetCrew.length > 0
       ? presetCrew.map((p, idx) => {
+          // Supplied pawns also include Echo migrants. Never re-train a veteran
+          // or reassign a person by slot when launching a customized party.
+          p = structuredClone(p);
+          freezeAppearance(p);
           const half = Math.floor((presetCrew.length - 1) / 2);
           return {
             ...p,
@@ -563,10 +616,6 @@ export function createInitialGameState(
             repathCooldown: Math.min(0, p.repathCooldown ?? 0),
             mentalBreakUntil: Math.min(0, p.mentalBreakUntil ?? 0),
             medicalRecoveryUntil: Math.min(0, p.medicalRecoveryUntil ?? 0),
-            thoughts: p.thoughts.map((t) => ({ ...t })),
-            memories: p.memories ? p.memories.map((m) => ({ ...m })) : undefined,
-            skills: { ...p.skills },
-            roles: { ...p.roles },
             path: [],
           };
         })
@@ -642,7 +691,12 @@ export function createInitialGameState(
     }
   }
 
-  const res = getStartingResources(scenario, biome, difficulty);
+  const res = getStartingResources(scenario, biome, difficulty, lastMeal);
+  if (lastMeal) {
+    for (let i = groundItems.length - 1; i >= 0; i--) {
+      if (groundItems[i].type === 'meal' || groundItems[i].type === 'raw_food') groundItems.splice(i,1);
+    }
+  }
 
   // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Zero-Manifest gets pure survival weather/briefing;
   // First Light opt-in prototype opens calmly with Rex & the swiped wrench)
@@ -693,7 +747,9 @@ export function createInitialGameState(
     });
   };
 
-  if (openingRoll === 98) {
+  if (lastMeal) {
+    openingEventTitle = 'The Last Meal';
+  } else if (openingRoll === 98) {
     openingEventTitle = 'First Light Touchdown';
     recordInitEvent(
       'info',
@@ -731,7 +787,7 @@ export function createInitialGameState(
     recordInitEvent(
       'good',
       `Opening: Escape Pod (${survivor.name})!`,
-      'Another survivor crashed nearby! Your doctor will rescue them automatically or tap to prioritize.',
+      'Another survivor crashed nearby. Check the rescue route or use a field medkit.',
       podX,
       podY
     );
@@ -947,7 +1003,7 @@ export function createInitialGameState(
       nextWaveAt: 0,
       wavesSpawned: 0,
     },
-    nextEventAt: firstRoof ? 210 : useFirstLight ? 180 : 70,
+    nextEventAt: lastMeal || firstRoof ? 210 : useFirstLight ? 180 : 70,
     raidsDefeated: 0,
     gameOver: false,
     victory: false,
@@ -965,6 +1021,7 @@ export function createInitialGameState(
     initFirstLightState(state);
   }
   initStoryPrototypes(state, earlyStoryPrototypes, seed);
+  if (lastMeal) prepareLastMeal(state);
 
   return state;
 }
