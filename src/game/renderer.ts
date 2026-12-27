@@ -1,3 +1,4 @@
+import { zoneTargets, type ZonePreview } from './zones';
 import { pawnAnchor } from './character/rest';
 import { readyToHarvest } from './harvest';
 import { drawWildlife } from './character/wildlife';
@@ -49,6 +50,8 @@ interface LightCanvasCache {
 let lightCanvasCache: LightCanvasCache | null = null;
 
 interface PawnAppearanceCacheEntry {
+  look: Pawn['look'];
+  worn: Pawn['worn'];
   sig: string;
   app: CharacterAppearance;
 }
@@ -58,11 +61,11 @@ const pawnAppearanceCache = new WeakMap<Pawn, PawnAppearanceCacheEntry>();
 function getPawnAppearance(pawn: Pawn): CharacterAppearance {
   const sig = `${pawn.id}|${pawn.appearanceSeed ?? pawn.name}|${pawn.heroKey}|${pawn.origin?.profession}|${pawn.coatTint}|${pawn.faction}|${pawn.skinColor}|${pawn.shirtColor}|${pawn.hairColor}|${pawn.hatColor ?? ''}|${pawn.hasBionic ? 1 : 0}|${pawn.age ?? ''}|${pawn.isYouth ? 1 : 0}|${pawn.scars?.length ?? 0}`;
   const cached = pawnAppearanceCache.get(pawn);
-  if (cached && cached.sig === sig) {
+  if (cached && cached.sig === sig && cached.look===pawn.look && cached.worn===pawn.worn) {
     return cached.app;
   }
   const app = resolveAppearance(pawn);
-  pawnAppearanceCache.set(pawn, { sig, app });
+  pawnAppearanceCache.set(pawn, { sig, app, look:pawn.look, worn:pawn.worn });
   return app;
 }
 
@@ -2701,7 +2704,15 @@ function drawHairStyle(
     ctx.beginPath();
     ctx.arc(0, -10.5 + bob, 8.2, Math.PI * 0.92, Math.PI * 2.08);
     ctx.fill();
-    ctx.fillRect(-9.2, -10.5 + bob, 18.4, 2.4);
+    if (app.hatStyle==='field') {
+      ctx.beginPath();
+      ctx.ellipse(0,-10+bob,12.2,2.6,0,0,Math.PI*2);
+      ctx.fill();
+      ctx.strokeStyle='#271f1b';
+      ctx.stroke();
+      ctx.fillStyle=app.trimColor;
+      ctx.fillRect(-7.5,-13+bob,15,1.7);
+    } else ctx.fillRect(-9.2, -10.5 + bob, 18.4, 2.4);
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 1.2;
     ctx.stroke();
@@ -3732,6 +3743,17 @@ function drawPawnBody(
     // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn)
     const app = getPawnAppearance(pawn);
 
+    if (app.pants && !sleepingBedType) {
+      ctx.fillStyle=app.pants;
+      ctx.strokeStyle='#1b1c23';
+      ctx.lineWidth=1;
+      for (const x of [-6.7,.6]) {
+        ctx.beginPath();
+        ctx.roundRect(x,7+bob,6.2,7.3,1.8);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
     // Coat / Tunic body
     ctx.fillStyle = app.coatColor;
     ctx.beginPath();
@@ -3774,6 +3796,28 @@ function drawPawnBody(
     ctx.roundRect(-8.5, -2.5 + bob, 17, 14, 7);
     ctx.stroke();
 
+    if (app.patched) {
+      ctx.fillStyle=app.trimColor;
+      ctx.fillRect(-6,1+bob,5,5);
+      ctx.strokeStyle='#6b4734';
+      ctx.lineWidth=.8;
+      ctx.strokeRect(-6,1+bob,5,5);
+      ctx.fillRect(2,3+bob,4,1.5);
+      ctx.fillRect(2,6+bob,4,1.5);
+    } else if(app.outfitStyle==='work_apron') {
+      ctx.fillStyle=app.trimColor;
+      ctx.fillRect(-5,1+bob,10,8);
+      ctx.fillStyle=app.coatColor;
+      ctx.fillRect(-3,5+bob,6,3);
+    } else if(app.outfitStyle==='timber_vest') {
+      ctx.fillStyle='rgba(34,22,12,.48)';
+      ctx.fillRect(-7,.6+bob,4,8);ctx.fillRect(3,.6+bob,4,8);
+    }
+    if(app.accessories.includes('bandana')) {
+      ctx.fillStyle='#b84c36';
+      ctx.beginPath();ctx.moveTo(-6,bob-1);ctx.lineTo(6,bob-1);ctx.lineTo(1,bob+5);
+      ctx.closePath();ctx.fill();
+    }
     // Composite Armor Plate overlay
     if (pawn.hasArmor) {
       ctx.fillStyle = '#334155';
@@ -3785,6 +3829,30 @@ function drawPawnBody(
       ctx.strokeStyle = '#fbbf24';
       ctx.lineWidth = 1.25;
       ctx.stroke();
+    }
+
+    if (pawn.workGear?.kind==='belt') {
+      ctx.fillStyle='#5c3523';
+      ctx.fillRect(-8,5+bob,16,3);
+      ctx.fillStyle='#edb764';
+      ctx.fillRect(-2,5+bob,4,3);
+      ctx.fillStyle='#b16c36';
+      ctx.fillRect(-9,5+bob,5,5);
+      ctx.fillStyle='#d8dfe2';
+      ctx.fillRect(-8,2+bob,2,4);
+      ctx.fillRect(-9,2+bob,4,1.5);
+    } else if(pawn.workGear?.kind==='mitts') {
+      for(const sign of [-1,1]) {
+        ctx.fillStyle='#c35038';
+        ctx.strokeStyle='#542f22';
+        ctx.lineWidth=.8;
+        ctx.beginPath();
+        ctx.roundRect(sign*8-2.6,3+bob,5.2,6,2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle='#f2c582';
+        ctx.fillRect(sign*8-2.6,3+bob,5.2,1.5);
+      }
     }
 
     // Cozy tucked-in quilt blanket drape when sleeping in a bed!
@@ -4302,13 +4370,15 @@ function drawScreenPawnLabels(
   ctx.font = '600 11px Inter, sans-serif';
   ctx.textAlign='center';
   for (const e of entries) {
-    const speech=e.pawn.speechBubble;
-    if(!speech || speech.until<=state.gameTime)continue;
+    const hello=e.pawn.welcome?.greeting;
+    const speech=hello && hello.from<=state.gameTime && hello.until>state.gameTime && !e.pawn.downed
+      ? hello : e.pawn.speechBubble;
+    if(!speech || (speech.from??0)>state.gameTime || speech.until<=state.gameTime)continue;
     const raw=((speech.icon??'')+' '+(speech.text??'')).trim();
     if(!raw)continue;
     const words=raw.length>22?raw.slice(0,21)+'…':raw;
     const nearby=entries.some(n=>n!==e && Math.abs(n.sx-e.sx)<60 && Math.abs(n.sy-e.sy)<46);
-    const text=nearby ? e.pawn.name+' · '+words : words;
+    const text=nearby && speech!==hello ? e.pawn.name+' · '+words : words;
     const w=ctx.measureText(text).width+12;
     const x=Math.max(w/2+4,Math.min(width-4-w/2,e.sx));
     const y=fit(x,e.sy-24*zoom-19,w,19,-1);
@@ -4417,6 +4487,33 @@ function isTileValidForTool(
   return true;
 }
 
+function drawZonePreview(ctx:CanvasRenderingContext2D,state:GameState,preview:ZonePreview) {
+  ctx.save();
+  const size=TILE_SIZE;
+  for (const p of preview.cells) {
+    const x=p.x*size;
+    const y=p.y*size;
+    const structure=preview.structures;
+    const stock=state.tiles[p.y]?.[p.x]?.zone==='stockpile';
+    const ink=structure?'#ff9b66':stock?'#76d9ff':'#88ffc5';
+    ctx.fillStyle=structure?'rgba(255,134,86,.27)':stock?'rgba(74,188,255,.19)':'rgba(64,227,166,.17)';
+    ctx.fillRect(x+2,y+2,size-4,size-4);
+    ctx.strokeStyle=ink;
+    ctx.lineWidth=2.5;
+    ctx.setLineDash(structure?[]:[6,3]);
+    ctx.strokeRect(x+2,y+2,size-4,size-4);
+    ctx.fillStyle=ink;
+    ctx.fillRect(x+5,y+size-9,size-10,3);
+    if (structure) {
+      ctx.beginPath();
+      ctx.moveTo(x+8,y+8);ctx.lineTo(x+size-8,y+size-12);
+      ctx.moveTo(x+size-8,y+8);ctx.lineTo(x+8,y+size-12);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 function renderDragPreview(
   ctx: CanvasRenderingContext2D,
   state: GameState,
@@ -4462,7 +4559,10 @@ function renderDragPreview(
       activeTool
     );
     const buildDef = activeTool.category === 'build' ? STRUCTURES[activeTool.structure] : null;
-    for (const pt of coords) {
+    const targets=activeTool.category==='zones'?zoneTargets(state,coords,activeTool):
+      activeTool.category==='orders' && activeTool.action==='deconstruct'?
+        coords.filter(p=>{const t=state.tiles[p.y]?.[p.x];return t?.structure && t.designation!=='deconstruct';}):coords;
+    for (const pt of targets) {
       const valid = isTileValidForTool(state, pt.x, pt.y, activeTool);
       cells.push({ x: pt.x, y: pt.y, valid });
       if (valid && buildDef) {
@@ -4491,6 +4591,9 @@ function renderDragPreview(
   let maxPx = -Infinity;
   let minPy = Infinity;
 
+  const zone=activeTool.category==='zones';
+  const dismantle=activeTool.category==='orders' && activeTool.action==='deconstruct';
+  if (zone||dismantle) drawZonePreview(ctx,state,{cells,structures:dismantle});
   for (const c of cells) {
     const txPx = c.x * TILE_SIZE;
     const tyPx = c.y * TILE_SIZE;
@@ -4500,6 +4603,7 @@ function renderDragPreview(
 
     const ok = c.valid && canPay;
     if (c.valid) validCount++;
+    if (zone||dismantle) continue;
 
     ctx.fillStyle = ok ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.3)';
     ctx.fillRect(txPx + 1, tyPx + 1, TILE_SIZE - 2, TILE_SIZE - 2);
@@ -4522,7 +4626,7 @@ function renderDragPreview(
 
   // Crisp floating tile-count pill above selection
   const tileWord = cells.length === 1 ? 'tile' : 'tiles';
-  const countLabel = `${cells.length} ${tileWord}`;
+  const countLabel = (zone?'Zone · ':dismantle?'Structures · ':'')+`${cells.length} ${tileWord}`;
   const pillText =
     costParts.length > 0 ? `${countLabel} · ${costParts.join(' ')}` : countLabel;
   const allGood = validCount > 0 && canPay;
@@ -6648,7 +6752,8 @@ export function renderGame(
   dragRect: DragRect | null,
   showOverlay = false,
   showMinimap = true,
-  watching = false
+  watching = false,
+  zonePreview?:ZonePreview
 ) {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#0f1419';
@@ -7108,6 +7213,17 @@ export function renderGame(
       ctx.fillRect(2, -3, 5, 6);
       ctx.restore();
     }
+  }
+
+  if (zonePreview) drawZonePreview(ctx,state,zonePreview);
+  if (!watching) for (let y=minY;y<=maxY;y++) for (let x=minX;x<=maxX;x++) {
+    const t=state.tiles[y]?.[x];
+    if (t?.zonePolicy!=='paused' && t?.zonePolicy!=='lastHarvest') continue;
+    ctx.fillStyle='#10242c';
+    ctx.fillRect(x*TILE_SIZE+2,y*TILE_SIZE+2,13,13);
+    ctx.fillStyle=t.zonePolicy==='lastHarvest'?'#ffc769':'#f3f6ed';
+    ctx.fillRect(x*TILE_SIZE+5,y*TILE_SIZE+5,2,7);
+    ctx.fillRect(x*TILE_SIZE+10,y*TILE_SIZE+5,2,7);
   }
 
   // Layer 7: Hollow-Wall Drag Preview & Portable Lamp Ghost Light-Radius Preview

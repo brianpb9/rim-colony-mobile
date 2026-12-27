@@ -157,7 +157,7 @@ function workContext(state: GameState, pawn: Pawn) {
     (interrupted || pawn.job.type === 'idle' ? explainWhyNotWorking(state, pawn)[0] : 'Following current orders');
   const title = assigned && projectLabel(assigned, true);
   let next = 'Recheck needs and priorities';
-  if (interrupted) next = pawn.drafted ? 'Await orders' : 'Recover';
+  if (interrupted) next = pawn.drafted ? 'Tap an enemy or a destination' : 'Recover';
   else if (pawn.path.length && pawn.job.type === 'sleep') next = 'Rest on arrival';
   else if (pawn.job.type==='warm_up') next = 'Warm up before going outside';
   else if (pawn.job.type==='eat') next = pawn.path.length?'Eat on arrival':'Finish this meal';
@@ -715,7 +715,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 }`}
               >
                 <Crosshair className="w-3.5 h-3.5 shrink-0" />
-                <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
+                <span>{pawn.drafted ? 'Back to Work' : 'Hold Here'}</span>
               </button>
               <button
                 type="button"
@@ -746,7 +746,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 }`}
               >
                 <Crosshair className="w-3.5 h-3.5 shrink-0" />
-                <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
+                <span>{pawn.drafted ? 'Back to Work' : 'Hold Here'}</span>
               </button>
               <button
                 type="button"

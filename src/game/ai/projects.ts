@@ -1,5 +1,6 @@
+import { releaseQuarry } from './quarry';
 import { reviewMiningPermission } from './readiness';
-import { checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
+import { kitchenOpportunity, checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
 import { handsFreeActive, endHandsFree, stopProjectTrips } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
@@ -28,6 +29,7 @@ const projectReasons = {
   solar_panel: 'Can we power the camp during daylight?',
   battery: 'Can we save solar power for the night?',
   heater: 'Could we warm a sheltered room?',
+  stove: 'A powered stove cooks faster. Can we spare 140 W?',
   sandbag: 'Can we set up cover near camp?',
   farm: 'Can we plant four more patches of rice?',
 };
@@ -237,7 +239,7 @@ function priorityBlock(s:GameState, goal:Goal) {
   if (goal==='farm') return s.season==='winter' ? 'Wait for spring to sow rice.' : undefined;
   const tech=STRUCTURES[structure(goal)].requiresTech;
   if (tech && !s.research.unlocked[tech]) return 'Research Electricity first.';
-  if ((goal==='heater'||goal==='battery') && !idx.structureCounts.solar_panel) return 'Build a solar panel first.';
+  if ((goal==='heater'||goal==='battery'||goal==='stove') && !idx.structureCounts.solar_panel) return 'Build a solar panel first.';
   if (goal==='heater' && s.civicIdea?.goal==='heater' && s.civicIdea.stage==='supported') return 'Review the heater with the council first.';
 }
 
@@ -283,10 +285,13 @@ function quote(s: GameState, p: Project) {
   p.ownerId = p.crew[0] ?? p.proposerId;
   p.reason =
     goal === 'wood'
-      ? `Let's bring our timber supply up to ${p.target} wood.`
+      ? restocking && p.trees.length && p.target<woodTarget(s)
+        ? p.trees.length+' safe '+(p.trees.length===1?'tree':'trees')+'. Let’s start there.'
+        : `Let's bring our timber supply up to ${p.target} wood.`
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
         : goal==='table' && !getColonyIndex(s).structureCounts.campfire ? 'Could we have a place to eat together?' :
+          goal==='stove' && kitchenOpportunity(s) ? 'We have '+Math.floor(s.resources.raw_food)+' raw food. Use 140 W to cook faster?' :
           goal==='battery' && extendStorage(s) ? 'Power ran out overnight. Add storage for the next shift?' :
           goal !== 'dorm' ? projectReasons[goal]
         : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
@@ -299,6 +304,8 @@ function quote(s: GameState, p: Project) {
             : 'Can we build a dorm?');
   p.blocked =
     projectDanger(s,p,danger(s)) || priorityBlock(s,goal) ||
+    (goal==='stove' && handsFreeActive(s) && mode(policyFor(s),goal)==='delegate' && !kitchenOpportunity(s)
+      ? 'Keep power and supplies for essentials. Review the kitchen when reserves recover.' : undefined) ||
     (goal==='battery' && extendStorage(s) && s.resources.steel < p.cost.steel+30 ?
       'Keep 30 steel in reserve before expanding the battery bank.' : undefined) ||
     (goal !== 'wood' && !p.site
@@ -307,7 +314,8 @@ function quote(s: GameState, p: Project) {
       : goal !== 'wood' && !builder
         ? goal==='farm' ? 'Enable Grow for an available settler.' : 'Enable Build for an available settler.'
         : s.resources.stone < (p.cost.stone??0)
-          ? 'Mine '+Math.ceil(p.cost.stone!-s.resources.stone)+' more stone for cover.'
+          ? handsFreeActive(s) && goal==='sandbag' && s.living?.readiness?.stoneBlock ?
+              s.living.readiness.stoneBlock : 'Mine '+Math.ceil(p.cost.stone!-s.resources.stone)+' more stone for cover.'
         : s.resources.steel < p.cost.steel
           ? handsFreeActive(s) && (goal==='solar_panel' || goal==='battery') && s.living?.readiness?.oreBlock ?
               s.living.readiness.oreBlock : `Need ${Math.ceil(p.cost.steel - s.resources.steel)} more steel. Mine or trade first.`
@@ -332,7 +340,7 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget, rest
       : undefined;
   const lead =
     suggested ??
-    (goal === 'table' ? team.filter(c=>availableForAssignment(s,c) && !c.drafted)
+    (goal === 'table' || goal==='stove' ? team.filter(c=>availableForAssignment(s,c) && !c.drafted)
       .sort((a,b)=>Number(b.roles.cook)-Number(a.roles.cook)||b.skills.cooking-a.skills.cooking||(handsFreeActive(s)?a.id.localeCompare(b.id):0))[0] : undefined) ??
     candidates(s, goal === 'desk' ? 'researcher' : goal === 'wood'||goal==='farm' ? 'grower' : 'builder')[0] ??
     team[0];
@@ -367,6 +375,7 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget, rest
 
 export function requestPlan(s: GameState, goal: Goal): string {
   const a = data(s);
+  if (a.withdrawn) delete a.withdrawn[goal];
   const existing = a.projects.find((p) => p.goal === goal && !['cancelled', 'used'].includes(p.status));
   if (existing) {
     if (goal === 'desk' && s.pendingSuggestion?.actionKind === 'build_desk') s.pendingSuggestion = null;
@@ -534,7 +543,7 @@ function advance(s: GameState, p: Project) {
   p.ownerId = crew[0].id;
   if (p.goal==='farm') {
     // The site survey validates all four growable, unclaimed cells before zoning.
-    const result=applyToolBatch(s,farmTiles(p.site),{category:'zones',zone:'grow'});
+    const result=applyToolBatch(s,farmTiles(p.site),{category:'zones',zone:'grow',source:'project'});
     if (result.placed!==4) return invalidate(s,p,'Check all four planting spots.');
     p.status='operational';
     p.completed=p.total=4;
@@ -589,6 +598,8 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
   const p = data(s).projects.find((item) => item.id === id);
   if (!p || p.version !== version || ['used', 'operational', 'cancelled'].includes(p.status))
     return 'That plan is no longer current.';
+  if ((action==='later'||action==='cancel'||action==='takeover') && p.id===s.living?.readiness?.quarry?.project)
+    releaseQuarry(s);
   if (action === 'cancel' || action === 'takeover') {
     stopProjectTrips(s, p, 'takeover');
     if (p.goal === 'wood' && handsFreeActive(s)) p.supplySession = s.living?.sessions;
@@ -838,11 +849,18 @@ export function stepProjects(s: GameState) {
   const crisis = danger(s);
   observeCamp(s);
   observeBlackout(s);
-  if (handsFreeActive(s) && a.projects.some(p=>p.lostSiteSession!=null))
+  // A storm or attack can remove a newly paid appliance before its
+  // first powered shift. Requote after the hazard clears, without ever
+  // reusing its prior payment or undoing a deliberate removal.
+  if (!crisis && handsFreeActive(s) && a.projects.some(p=>p.lostSiteSession!=null))
     a.projects=a.projects.filter(p=>p.status!=='cancelled' || p.lostSiteSession==null ||
-      p.lostSiteSession===s.living?.sessions || (p.goal!=='solar_panel' && p.goal!=='battery'));
+      p.siteWithdrawn || (p.goal!=='solar_panel' && p.goal!=='battery'));
   for (const p of a.projects) {
     if (p.status === 'cancelled') continue;
+    if (p.siteWithdrawn && p.paid && (p.goal==='solar_panel'||p.goal==='battery'||p.goal==='stove') &&
+        p.site && !get(s,p.site)?.structure && !get(s,p.site)?.blueprint) {
+      stop(s,p,'Power project withdrawn by player.'); continue;
+    }
     if (p.goal === 'wood' && handsFreeActive(s) && mode(policyFor(s), 'wood') === 'delegate' &&
         !p.paid && (p.status === 'blocked' || p.status === 'proposed')) {
       // An old unapproved quote with no outstanding delivery has no job site.
@@ -931,6 +949,11 @@ export function stepProjects(s: GameState) {
   const pol = policyFor(s);
   const active = (goal: Goal) => a.projects.find((p) => p.goal === goal);
   const delegated = (goal: Goal) => mode(pol, goal) === 'delegate';
+  // A request for a separate resource can be scoped while a timber
+  // delivery is in progress. No new build or wood reservation here.
+  if (handsFreeActive(s) && !crisis && s.research.unlocked.electricity &&
+      s.resources.stone<(STRUCTURES.sandbag.cost.stone??0) && !active('sandbag') &&
+      delegated('sandbag') && need(s,'sandbag') && !missingBeds(s)) create(s,'sandbag');
   // Keep a single unpaid reservation. A second project can only draw from
   // inventory after the first has converted its claim into paid blueprints.
   if (a.projects.some((p) => p.status === 'gathering')) return;
@@ -951,7 +974,7 @@ export function stepProjects(s: GameState) {
   const shelterFirst = getAmbientTemperature(s) <= 5 && (missingBeds(s) > 0 || dormBuilding);
   const sheltered=getColonyIndex(s).shelteredBeds>=s.pawns.filter(alive).length;
   const propose=(goal:Goal)=>{
-    if (active(goal) || mode(pol,goal)==='manual' || !need(s,goal)) return false;
+    if (a.withdrawn?.[goal] || active(goal) || mode(pol,goal)==='manual' || !need(s,goal)) return false;
     return !!create(s,goal);
   };
   const promise=s.campLife?.arc;
@@ -985,6 +1008,7 @@ export function stepProjects(s: GameState) {
       order.push('solar_panel');
       if (heating) order.push('heater');
       order.push('battery','sandbag');
+      if (!active('stove') && kitchenOpportunity(s)) order.push('stove');
     }
     order.some(propose);
   }
@@ -1001,7 +1025,7 @@ export function stepProjects(s: GameState) {
   // Newly opened cards are at the front of the presentation list. During
   // delegation their display order must not award the last free timber.
   if (handsFreeActive(s) && pending.length > 1) {
-    const order:Goal[]=['campfire','dorm','heater','farm','table','desk','solar_panel','battery','sandbag','wood'];
+    const order:Goal[]=['campfire','dorm','heater','farm','table','desk','solar_panel','battery','sandbag','wood','stove'];
     pending.sort((l,r)=>order.indexOf(l.goal)-order.indexOf(r.goal));
   }
   if (pending.length) begin(s, pending[0], 'delegate');

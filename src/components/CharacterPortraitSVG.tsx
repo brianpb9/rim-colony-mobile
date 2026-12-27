@@ -20,6 +20,7 @@ import {
 export interface CharacterPortraitSVGProps {
   pawn: Pawn;
   size?: number;
+  fullBody?: boolean;
   expression?: CharacterExpression;
   memorial?: boolean;
   animate?: boolean;
@@ -1053,6 +1054,10 @@ function renderOutfit(
         </g>
       )}
 
+      {appearance.patched && <g transform="translate(23 101) rotate(-11)">
+        <rect width="15" height="14" rx="2" fill="#d49b62" stroke={INK} strokeWidth="1.5"/>
+        <rect x="2" y="2" width="11" height="10" rx="1" fill="none" stroke="#74452c" strokeWidth="1.4" strokeDasharray="2 2"/>
+      </g>}
       {/* Articulated bionic left arm overlay */}
       {appearance.hasBionicArm && renderBionicLeftArm()}
 
@@ -1171,7 +1176,9 @@ function renderAccessoriesOverHead(
             strokeWidth="2"
           />
           <path
-            d="M 34 37 C 46 33 74 33 86 37 C 74 40 46 40 34 37 Z"
+            d={appearance.hatStyle==='field' ?
+              'M 23 37 Q 27 32 59 31 Q 93 32 97 37 Q 84 44 60 40 Q 35 44 23 37Z' :
+              'M 34 37 C 46 33 74 33 86 37 C 74 40 46 40 34 37 Z'}
             fill={adjustHex(appearance.hatColor, 0.78)}
             stroke={INK}
             strokeWidth="1.8"
@@ -1356,6 +1363,7 @@ function renderPetPortrait(
 export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
   pawn,
   size = 64,
+  fullBody = false,
   expression: expressionProp,
   memorial = false,
   animate = true,
@@ -1365,7 +1373,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
 }) => {
   const uid = useId().replace(/:/g, '');
   const appearance = useMemo(() => resolveAppearance(pawn), [
-    pawn, pawn.appearanceSeed, pawn.heroKey, pawn.origin?.profession, pawn.coatTint, pawn.age, pawn.isYouth,
+    pawn, pawn.look, pawn.worn, pawn.appearanceSeed, pawn.heroKey, pawn.origin?.profession, pawn.coatTint, pawn.age, pawn.isYouth,
     pawn.hasBionic, pawn.scars?.length, pawn.hairColor, pawn.shirtColor, pawn.skinColor, pawn.hatColor,
   ]);
   // Simulation ticks mutate the pawn in place, including sleep and travel status.
@@ -1407,8 +1415,8 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
   return (
     <svg
       width={size}
-      height={size}
-      viewBox="0 0 120 120"
+      height={fullBody ? size*1.65 : size}
+      viewBox={fullBody ? "0 0 120 198" : "0 0 120 120"}
       role="img"
       aria-label={label}
       className={`select-none shrink-0 ${className}`.trim()}
@@ -1454,7 +1462,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
         </linearGradient>
 
         <clipPath id={`clip-${uid}`}>
-          <rect x="4" y="4" width="112" height="112" rx="14" />
+          <rect x="4" y="4" width="112" height={fullBody?190:112} rx="14" />
         </clipPath>
 
         {memorial && (
@@ -1475,7 +1483,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
       {/* Main clipped portrait viewport */}
       <g clipPath={`url(#clip-${uid})`} filter={memorial ? `url(#sepia-${uid})` : undefined}>
         {/* Warm atmospheric backdrop */}
-        <rect x="0" y="0" width="120" height="120" fill={`url(#bg-${uid})`} />
+        <rect x="0" y="0" width="120" height={fullBody?198:120} fill={`url(#bg-${uid})`} />
 
         {/* Subtle frontier sun-rim halo behind head */}
         <circle
@@ -1511,6 +1519,18 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
             {/* Back hair layer (behind ears/head) */}
             {!isRaider && renderBackHair(appearance.hairStyle, appearance.hairColor, hairShade)}
 
+            {fullBody && <g stroke={INK} strokeWidth="2.2" strokeLinejoin="round">
+              <ellipse cx="60" cy="181" rx="43" ry="7" fill="#080c0d" opacity=".65" stroke="none"/>
+              <path d="M32 115H88L86 164H63L60 139L57 164H34Z" fill={appearance.pants??'#4a504c'}/>
+              <path d="M33 128L37 158H46L42 128ZM69 128L72 158H80L79 128Z" stroke="none" fill="#fff" opacity=".10"/>
+              <path d="M32 155H57V179H24Q23 170 32 166ZM63 155H88V166Q97 168 97 179H63Z" fill="#563b2d"/>
+              <path d="M31 161H57M63 161H89M24 176H57M63 176H97" stroke="#b5845c" strokeWidth="3"/>
+              <path d="M25 110Q13 124 22 136Q32 143 34 129L33 120ZM95 110Q107 124 98 136Q88 143 86 129L87 120Z" fill={appearance.skinHex}/>
+              <path d="M29 112H91V130H29Z" fill={appearance.coatColor}/>
+              <path d="M32 119H88V126H32Z" fill="#513525"/>
+              <rect x="54" y="118" width="12" height="9" rx="2" fill="#c39349"/>
+            </g>}
+
             {/* Torso / Coat / Armor / Bionic Arm / Mayor Pin */}
             {renderOutfit(
               appearance,
@@ -1518,6 +1538,23 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
               Boolean(pawn.isMayor),
               isRaider
             )}
+
+            {pawn.workGear?.kind==='belt' && <g stroke={INK} strokeWidth="1.8" strokeLinejoin="round">
+              <path d="M26 107Q60 113 94 107V116Q60 121 26 116Z" fill="#68422b"/>
+              <rect x="53" y="109" width="14" height="10" rx="1.5" fill="#e7b464"/>
+              <rect x="57" y="112" width="6" height="4" fill="#68422b" stroke="none"/>
+              <path d="M33 105L36 95L40 96L37 107Z" fill="#936342"/>
+              <path d="M31 92L46 95L45 100L30 97Z" fill="#adc4c8"/>
+              <rect x="24" y="103" width="19" height="18" rx="3" fill="#a26239"/>
+              <path d="M25 107L34 111L42 107" fill="none"/>
+            </g>}
+            {pawn.workGear?.kind==='mitts' && <g stroke={INK} strokeWidth="2">
+              {[1,-1].map(sign=><g key={sign} transform={sign===1?'':'translate(120 0) scale(-1 1)'}>
+                <path d="M15 105L29 107L29 112Q37 106 37 114L31 123Q21 131 15 122Z" fill="#c35038"/>
+                <path d="M14 101H30V108H14Z" fill="#f2c582"/>
+                <path d="M18 113L26 122M25 113L18 122" stroke="#f2c582" strokeWidth="1.6"/>
+              </g>)}
+            </g>}
 
             {/* Neck with warm chin shadow */}
             <path
@@ -1670,7 +1707,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
         {/* Subtle warm bottom vignette */}
         <rect
           x="0"
-          y="96"
+          y={fullBody?174:96}
           width="120"
           height="24"
           fill={bgBottom}
@@ -1721,7 +1758,7 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
           x="3.5"
           y="3.5"
           width="113"
-          height="113"
+          height={fullBody?191:113}
           rx="14"
           fill="none"
           stroke={pawn.drafted ? '#E5AE56' : isRaider ? '#B8443E' : 'rgba(217, 175, 110, 0.38)'}

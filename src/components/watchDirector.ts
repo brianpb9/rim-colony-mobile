@@ -59,7 +59,7 @@ export function watchObservation(state: GameState, pawn: Pawn) {
     const {projects,policy}=state.autonomy;
     const fallen = state.pawns.find(c => c.dead && c.faction==='colony' && isAtCamp(c) && !c.buried &&
       !state.pawns.some(worker=>crewHere(worker) && worker.job.type==='bury' && worker.job.targetId===c.id));
-    if (fallen) {
+    if (fallen && pawn.hp>=pawn.maxHp*.82) {
       if (visibleThreat(state) || state.pawns.some(c=>crewHere(c) && c.downed)) return 'Rescue and safety come before burial';
       if (!handsFreeActive(state)) return fallen.name+' · Check for an empty grave or start Hands-free';
       if (policy.radius<7) return 'Burial · Build a grave or expand the work radius';
@@ -111,6 +111,7 @@ export function watchCost(s:GameState,event?:LivingEvent) {
 
 export function watchTopic(e:LivingEvent) {
   if (e.kind==='effect') return 'Result';
+  if (e.plan.startsWith('tailor-')) return 'Tailoring';
   if (e.plan.startsWith('burial-')) return 'Farewell';
   if (e.plan.startsWith('forage-')) return 'Wild berries';
   if (e.plan.startsWith('harvest-')) return 'Field harvest';
@@ -165,7 +166,7 @@ const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','pro
 const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('burial-') ? 16 : e.plan.startsWith('kin-') ? 15 :
   e.plan.startsWith('recovery-') ? 14 : e.plan.startsWith('favor-') ? 13 :
   e.plan.startsWith('outfit-') ? 12 :
-  /^(gathering|studyvisit|cleanup|forage|harvest|cook)-/.test(e.plan) ? 11 :
+  /^(gathering|studyvisit|cleanup|forage|harvest|cook|tailor)-/.test(e.plan) ? 11 :
   e.plan.startsWith('research-') && (e.debate || e.kind==='effect') ? 12 :
   e.action==='power' || e.action==='deliver' ? 10 :
   e.memory ? 8 : e.debate ? 7 :
@@ -174,7 +175,7 @@ const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('buria
 const score = (p: Pawn) => {
   if (p.downed || ['rescue','firefight','tend','attack'].includes(p.job.type)) return 6;
   if (['socialize','play_pet','bury','visit_grave','social_fight'].includes(p.job.type)) return 5;
-  if (['build','repair','chop','mine','harvest','cook','eat','research'].includes(p.job.type)) return 4;
+  if (['build','repair','chop','mine','harvest','tailor','cook','eat','research'].includes(p.job.type)) return 4;
   if (p.job.type === 'sleep') return 0;
   return p.job.type === 'idle' ? 1 : 2;
 };

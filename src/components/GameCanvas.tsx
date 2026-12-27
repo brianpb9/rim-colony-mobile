@@ -1,3 +1,4 @@
+import { reviewedCells, zoneTargets, type ZoneReview } from '../game/zones';
 import { pawnAnchor } from '../game/character/rest';
 import { housingShape } from '../game/ai/projectSites';
 import React, { useEffect, useRef } from 'react';
@@ -34,6 +35,9 @@ export interface GameCanvasProps {
   showOverlay?: boolean;
   showMinimap?: boolean;
   onStateMutated: () => void;
+  zoneReview?: ZoneReview|null;
+  onZoneReview?: (review:ZoneReview)=>void;
+  onZoneNotice?: (message:string)=>void;
   onTileTap?: (tx: number, ty: number) => void;
   onStructureTap?: (tx: number, ty: number) => void;
   movingStructureFrom?: { x: number; y: number } | null;
@@ -253,6 +257,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   showOverlay = false,
   showMinimap = true,
   onStateMutated,
+  zoneReview,
+  onZoneReview,
+  onZoneNotice,
   onTileTap,
   onStructureTap,
   movingStructureFrom = null,
@@ -269,6 +276,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   previewId,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pressStart = useRef(0);
+  const zoneReviewRef = useRef(zoneReview);
+  zoneReviewRef.current=zoneReview;
   const dragRectRef = useRef<DragRect | null>(null);
   const selectedIdsRef = useRef(selectedPawnIds);
   const activeToolRef = useRef(activeTool);
@@ -518,7 +528,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           dragRectRef.current,
           showOverlayRef.current,
           showMinimapRef.current,
-          view.watching
+          view.watching,
+          zoneReviewRef.current ? reviewedCells(state,zoneReviewRef.current) : undefined
         );
         if (ghost && plan) {
           drawProposal(ctx, state, cam, plan, canvas.clientWidth, canvas.clientHeight, showMinimapRef.current);
@@ -659,6 +670,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const tool = activeToolRef.current;
     g.primaryPointerId = e.pointerId;
+    pressStart.current = performance.now();
     g.startX = e.clientX;
     g.startY = e.clientY;
     g.camStartX = cameraRef.current.x;
@@ -818,6 +830,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         !p.downed
     );
 
+    const zone = state.tiles[ty]?.[tx]?.zone;
+    if (zone && zone!=='none' && !draftedSelected.length && onZoneReview &&
+        (!tappedPawn || performance.now()-pressStart.current>=450)) {
+      setSelectedPawnIds([]);
+      onZoneReview({mode:'inspect',points:[{x:tx,y:ty}]});
+      return;
+    }
     const fl = state.firstLight;
     const findNearestLivingColonist = () => {
       let nearest: Pawn | undefined;
@@ -841,10 +860,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           tappedPawn.faction === 'animal' ||
           (tappedPawn.faction === 'wildlife' && Boolean(tappedPawn.markedForHunt)));
 
-      if (isValidHostileTarget && draftedSelected.length > 0) {
+      const attackTeam=draftedSelected.length ? draftedSelected :
+        state.pawns.filter(p=>p.assault && p.drafted && p.faction==='colony' && !p.downed && !p.dead && isAtCamp(p));
+      if (isValidHostileTarget && attackTeam.length > 0) {
         commandDraftedAttack(
           state,
-          draftedSelected.map((p) => p.id),
+          attackTeam.map((p) => p.id),
           tappedPawn.id
         );
         onStateMutated();
@@ -967,13 +988,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             onLampTap?.();
           }
         } else {
-          const coords = getDragTiles(r.x0, r.y0, r.x1, r.y1, activeToolRef.current);
-          const res = applyToolBatch(stateRef.current, coords, activeToolRef.current);
-          if (res.missingResource) {
-            onMissingResource?.(res.missingResource);
-          }
-          if (res.placed > 0) {
-            onStateMutated();
+          const tool=activeToolRef.current;
+          const coords = getDragTiles(r.x0, r.y0, r.x1, r.y1, tool);
+          const state=stateRef.current;
+          if (tool.category==='zones' && tool.zone==='clear') {
+            const cells=zoneTargets(state,coords,tool);
+            if (!cells.length) onZoneNotice?.(tool.resize?'Drag across this zone to trim it.':'No zones here. Nothing changed.');
+            else onZoneReview?.({mode:'clear',points:cells,resize:tool.resize});
+          } else if (tool.category==='orders' && tool.action==='deconstruct') {
+            const hasZones=coords.some(p=>{const t=state.tiles[p.y]?.[p.x];return t && t.zone!=='none';});
+            const hasBuildings=coords.some(p=>{
+              const t=state.tiles[p.y]?.[p.x];return t?.structure && t.designation!=='deconstruct';
+            });
+            if (!hasZones && !hasBuildings) onZoneNotice?.('No structures to mark here.');
+            else onZoneReview?.({mode:hasZones?hasBuildings?'choose':'clear':'structures',points:coords});
+          } else {
+            const res = applyToolBatch(state,coords,tool);
+            if (res.missingResource) onMissingResource?.(res.missingResource);
+            if (res.placed>0) onStateMutated();
+            else if (tool.category==='zones') {
+              if (coords.length===1 && zoneTargets(state,coords,{category:'zones',zone:'clear'}).length) {
+                onZoneReview?.({mode:'inspect',points:coords});
+              } else onZoneNotice?.(tool.resize?'Start beside the selected zone.':'Choose empty, suitable tiles.');
+            }
           }
         }
       }

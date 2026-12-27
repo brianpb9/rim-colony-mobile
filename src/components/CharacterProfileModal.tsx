@@ -1,3 +1,4 @@
+import { deskStatus, researchOnly } from '../game/ai/scholar';
 import { hasArrived } from '../game/character/journey';
 import { professionOf, limitationOf } from '../game/crew';
 import { residents } from '../game/world/leadership';
@@ -85,6 +86,8 @@ import type {
   SkillKey,
   WeaponType,
 } from '../game/types';
+import { PersonalGoal } from './PersonalGoal';
+import { WardrobePanel } from './WardrobePanel';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import {
   BODY_PART_NAMES,
@@ -663,6 +666,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
         onClose();
         return;
       }
+      if(e.target instanceof HTMLElement && e.target.closest('input, textarea, select, [contenteditable]')) return;
       if (livingColonists.length > 1 && pawn && !pawn.dead && pawn.faction === 'colony') {
         const idx = livingColonists.findIndex((c) => c.id === pawn.id);
         if (idx >= 0 && e.key === 'ArrowLeft') {
@@ -1117,10 +1121,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
         </nav>
 
         {/* Tab Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
+        <div key={pawn.id+activeTab} className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
           {/* ======================== TAB 1: OVERVIEW ======================== */}
           {activeTab === 'overview' && (
             <>
+              <PersonalGoal state={state} pawn={pawn}/>
               {/* Needs Bars */}
               <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5">
                 <div className="flex items-center justify-between mb-2.5">
@@ -1269,6 +1274,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] mb-2.5">
                   Quick Actions
                 </h3>
+                {isAliveColony && pawn.drafted && <p className="text-xs text-[#C0D2D4] mb-3">
+                  Tap an enemy to attack, or use Attack to advance.
+                </p>}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
@@ -1299,7 +1307,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                       }`}
                     >
                       <Crosshair className="w-4 h-4" />
-                      <span>{pawn.drafted ? 'Undraft' : 'Draft for Combat'}</span>
+                      <span>{pawn.drafted ? 'Back to work' : 'Hold position'}</span>
                     </button>
                   )}
 
@@ -1713,10 +1721,17 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                       Work Priorities
                     </h3>
                     <span className="text-[11px] text-[#AEC0C1]">
-                      1 = Top Priority &middot; 4 = Low &middot; Off = Disabled
+                      1 is highest · A single active role takes priority
                     </span>
                   </div>
                   <div className="space-y-2">
+                    <div className="rounded-xl border border-[#65B5CE]/50 p-2 space-y-1 text-xs">
+                      <button type="button" className="w-full min-h-[44px] rounded-lg rim-btn-brass font-bold"
+                        onClick={()=>{for(const role of ALL_ROLES) setPawnPriority(state,pawn.id,role,role==='researcher'?1:0);onMutate()}}>
+                        {researchOnly(pawn)?'Research only · Active':'Research only'}
+                      </button>
+                      <p>{researchOnly(pawn)?deskStatus(state,pawn):'Sets Research to Top and switches other jobs off.'}</p>
+                    </div>
                     {ALL_ROLES.map((role) => {
                       const meta = ROLE_LABELS[role];
                       const currentPrio = getRolePriority(pawn, role) as 0 | 1 | 2 | 3 | 4;
@@ -1770,7 +1785,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                       : 'bg-[#26363B]/70 text-[#AEC0C1] border-white/10 hover:text-[#F1EDE2]'
                                   }`}
                                 >
-                                  {prio === 0 ? 'Off' : prio}
+                                  {['Off','1 Top','2 High','3 Mid','4 Low'][prio]}
                                 </button>
                               );
                             })}
@@ -1846,6 +1861,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           {/* ======================== TAB 4: GEAR ======================== */}
           {activeTab === 'gear' && (
             <>
+              {isAliveColony && <WardrobePanel key={pawn.id} state={state} pawn={pawn} onMutate={onMutate}/>}
               {/* Current Loadout Summary */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {/* Primary Weapon */}

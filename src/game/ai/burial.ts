@@ -1,7 +1,7 @@
 import type { GameState, Pawn, Tile } from '../types';
 import { availableForAssignment, isAtCamp } from '../character/journey';
-import { campAnchor, getColonyIndex, isTileEnclosed, markGridDirty } from '../colonyIndex';
-import { addAlert, addThought, movePawnAlongPath } from '../engine';
+import { campAnchor, getColonyIndex, getRoomAt, isTileEnclosed, markGridDirty } from '../colonyIndex';
+import { addAlert, addThought, hasLineOfSight, movePawnAlongPath } from '../engine';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { setSpeechBubble } from '../social/social';
 import { emitLiving, handsFreeActive } from './living';
@@ -42,8 +42,9 @@ function available(s: GameState,p: Pawn,body: Pawn) {
 function validSite(s: GameState, p: Pawn, t: Tile, earth: boolean) {
   if (t.blueprint || t.fire || t.designation!=='none' || s.pawns.some(c=>otherWorker(p,c) &&
       c.job.type!=='idle' && c.job.targetX===t.x && c.job.targetY===t.y)) return false;
-  if (!earth) return t.structure?.type==='grave' && !t.structure.buriedName && !t.structure.claimedBy;
-  if (!handsFreeActive(s) || t.structure || t.zone!=='none' || t.natural!=='none' ||
+  if (!earth) return t.structure?.type==='grave' && !t.structure.buriedName &&
+    !s.pawns.some(c=>c.id===t.structure?.claimedBy && otherWorker(p,c));
+  if (!handsFreeActive(s) || t.structure || t.zone!=='none' || t.zonePolicy || t.natural!=='none' ||
       !['grass','dirt','sand','snow'].includes(t.terrain) || isTileEnclosed(s,t.x,t.y)) return false;
   const d=distance(anchor(s),t);
   if (d<7 || d>(s.autonomy?.policy.radius??0)) return false;
@@ -142,6 +143,8 @@ export function stepBurial(s: GameState,p: Pawn,dt: number,workMult=1) {
   if (earth) t.structure={type:'grave',earthGrave:true,hp:40,maxHp:40};
   if (!t.structure) return stopBurial(p);
   body.buried=true;
+  delete body.unburiedSince;
+  updateOdor(s,s.pawns.filter(unburiedResident));
   t.structure.buriedName=body.name;
   t.structure.buriedEpitaph='Here lies '+body.name+' ('+(body.backstory??'Pioneer')+'), remembered forever.';
   markGridDirty(s);
@@ -155,4 +158,51 @@ export function stepBurial(s: GameState,p: Pawn,dt: number,workMult=1) {
     action:'bury',target:body.id,x:t.x,y:t.y,text,plan:j.burialPlan,decision:j.burialDecision,
     before:'Unburied',after:earth?'Earthen grave':'Stone Grave'});
   stopBurial(p);
+}
+
+
+const smell='unburied_smell';
+// A single local thought follows the physical remains, even in transit.
+// A wall, separate room, or a distant death is never sensed by the crew.
+function updateOdor(s:GameState,bodies:Pawn[]) {
+  const sources=bodies.filter(body=>s.gameTime-(body.unburiedSince??s.gameTime)>=8);
+  for(const p of s.pawns){
+    if(p.faction!=='colony' || p.dead)continue;
+    const prev=p.thoughts.findIndex(t=>t.id===smell);
+    const room=sources.length?getRoomAt(s,p.x,p.y):null;
+    const exposed=isAtCamp(p) && sources.some(b=>distance(b,p)<=(room?5:3.5) &&
+      getRoomAt(s,b.x,b.y)===room && hasLineOfSight(s,p.x,p.y,b.x,b.y));
+    if(exposed) addThought(p,smell,room?'Smell of decay indoors':'Smell of decay nearby',room?-6:-3,2,s.gameTime);
+    else if(prev>=0)p.thoughts.splice(prev,1);
+  }
+}
+
+// Once per simulated second. Long research jobs have no ordinary breaks
+// until a technology completes. Leave earned points in the shared ledger.
+// Never replace meals, rest, a visit, care, a player order or moving work.
+export function updateBurials(s:GameState) {
+  const bodies=s.pawns.filter(c=>unburiedResident(c) && tileAt(s,c) &&
+    !s.activeExpeditions?.some(e=>e.pawnIds.includes(c.id)));
+  for(const b of bodies)if(!Number.isFinite(b.unburiedSince)||b.unburiedSince!>s.gameTime)
+    b.unburiedSince=s.gameTime;
+  updateOdor(s,bodies);
+  if(!bodies.length || s.gameOver || s.victory || s.defense || s.pendingRaidNegotiation)return;
+  const stone=getColonyIndex(s).structureTiles.grave?.some(t=>!t.structure?.buriedName);
+  if(!stone && !handsFreeActive(s))return;
+  const free=bodies.filter(b=>!s.pawns.some(c=>!c.dead&&!c.downed&&!c.drafted&&isAtCamp(c)&&
+    c.job.type==='bury'&&c.job.targetId===b.id));
+  if(!free.length)return;
+  const waited=Math.max(...free.map(b=>s.gameTime-b.unburiedSince!));
+  if(waited<3)return;
+  const nearby=(p:Pawn)=>Math.min(...free.map(b=>distance(b,p)));
+  const workers=s.pawns.filter(p=>(p.job.type==='idle'||(p.job.type==='research'&&waited>=6)) &&
+    p.rest>=26 && p.food>=30 && !(p.rest<42 && (p.mourning?.until??0)>s.gameTime) &&
+    safeShift(s,p)).sort((a,b)=>Number(a.job.type==='research')-Number(b.job.type==='research')||
+      nearby(a)-nearby(b) || a.id.localeCompare(b.id));
+  for(const p of workers.slice(0,6)){
+    const previous=p.job;
+    if(previous.type==='research')p.job={type:'idle',label:'Idle'};
+    if(startBurial(s,p))break;
+    p.job=previous;
+  }
 }

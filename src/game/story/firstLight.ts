@@ -1,3 +1,4 @@
+import { introduce } from '../ai/arrivals';
 import { simulationRandom, simulationId } from '../simulation';
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
@@ -1266,6 +1267,7 @@ export function chooseFirstLightPath(
 
     if (stranger) {
       stranger.faction = 'colony';
+      introduce(state,stranger);
       stranger.leavesAt = undefined;
       stranger.lifeStats = stranger.lifeStats
         ? { ...stranger.lifeStats, joinedDay: state.day }
@@ -1448,6 +1450,7 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
     if (!path.length && Math.hypot(pos.x + 0.5 - dest.x, pos.y + 0.5 - dest.y) > 1) return false;
     const ally = createWayfarerPawn(state, pos.x + 0.5, pos.y + 0.5, friend);
     ally.faction = 'colony';
+    introduce(state,ally);
     ally.weapon = 'fists';
     ally.backstory = 'River Medic';
     ally.skills.medical = 9;

@@ -1,3 +1,4 @@
+import { canWelcome } from './arrivals';
 import { bedOfferState } from '../social/social';
 import { resolveArrivalEvent, resolveRaidNegotiation } from '../engine';
 import type { GameState } from '../types';
@@ -19,14 +20,14 @@ export interface InboxItem {
 }
 
 export function arrivalBlocks(s: GameState) {
-  return !!s.pendingEvent && (!handsFreeActive(s) || s.pendingEvent.kind === 'traveler_offer');
+  return !!s.pendingEvent && !handsFreeActive(s);
 }
 
 export function decisionBlocks(s: GameState) {
   return arrivalBlocks(s) || (!!s.pendingRaidNegotiation && !handsFreeActive(s));
 }
 
-// A profile deliberately opened by the player has no deadline. Never take
+// A visitor profile has the same deadline as any other offer. Never take
 // ownership of a manual pause, background pause or another open menu.
 export function requestIncidentPause(s: GameState, reason: 'raid' | 'event', detail: string) {
   if (handsFreeActive(s)) {
@@ -45,7 +46,7 @@ function registerOffers(s: GameState) {
   const demand = s.pendingRaidNegotiation;
   if (!pending && !demand && !s.eventWait) return;
   const timers = s.eventWait ??= {};
-  if (pending && pending.kind !== 'traveler_offer') {
+  if (pending) {
     if (timers.arrival?.id !== pending.id || !Number.isFinite(timers.arrival.until))
       timers.arrival = {id:pending.id, until:s.gameTime + 18};
   } else delete timers.arrival;
@@ -84,7 +85,9 @@ export function stepOffers(s: GameState) {
   registerOffers(s);
   tryTribute(s);
   if ((s.eventWait?.demand?.until ?? Infinity) <= s.gameTime) resolveRaidNegotiation(s, 'expired');
-  if ((s.eventWait?.arrival?.until ?? Infinity) <= s.gameTime) resolveArrivalEvent(s, 'expired');
+  if ((s.eventWait?.arrival?.until ?? Infinity) <= s.gameTime) {
+    resolveArrivalEvent(s,canWelcome(s)?'accept':'expired');
+  }
 }
 
 // Read-only projection. Order by danger, expiring choices and then personal

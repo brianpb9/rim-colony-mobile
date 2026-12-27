@@ -13,6 +13,7 @@ import {
 } from '../game/crew';
 import { CrewPortraits, EntrySheet } from './EntryUI';
 import './CrewEditor.css';
+import { StyleEditor, CrewStyles, coatColors as coats } from './WardrobePanel';
 
 export type Roster = {
   heroes: Pawn[];
@@ -29,9 +30,6 @@ const countLabel = (n: number) => ['zero','one','two','three','four','five'][n];
 // Stable preview seeds for eight distinct silhouettes. The first choice
 // always restores the incoming portrait, even after trying other faces.
 const portraitSeeds = [15, 5, 38, 3, 17, 105, 28, 3122];
-const coats = [['#4e6245','Forest'],['#46586b','Slate'],['#7a4c2b','Leather'],
-  ['#984023','Russet'],['#d9d2c4','Linen'],['#5a4d69','Plum']];
-
 function Candidate({pawn}: {pawn: Pawn}) {
   const key = pawn.origin ? professionOf(pawn).skill : strongest(pawn);
   return <>
@@ -182,6 +180,7 @@ function CharacterEditor({crew, slot, initial, locked, reroll, onSave}: {
           </select>
         </label>
       </div>
+      <StyleEditor pawn={pawn} change={change}/>
       {origin && <label>Why I came
         <textarea rows={2} maxLength={120} value={origin.reason} placeholder="Discover in play"
           onChange={e=>updateOrigin({reason:e.target.value})}/>
@@ -288,7 +287,9 @@ export function CrewEditor({scenario,roster:initial,onSave,onClose}: Props) {
         <button type="button" disabled={!slots} onClick={shuffle}>
           <UsersRound/> Pick {countLabel(slots || crew.length)}</button>
       </div>
-      <button type="button" className="ce-create" disabled={!slots} onClick={()=>{
+      <CrewStyles crew={crew.filter(c=>!kept.includes(c))} onStyle={styled=>apply({...roster,
+        reroll:crew.map(c=>styled.find(x=>x.id===c.id)??c)})}/>
+      <button type="button" className="ce-create"  disabled={!slots} onClick={()=>{
         const slot = crew.findIndex(p=>!kept.includes(p));
         setEdit({slot,pawn:reroll(slot,crew[slot])});
       }}><Pencil/> Create your own</button>

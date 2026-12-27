@@ -100,6 +100,8 @@ export type ResourceType =
   | 'silver';
 
 export type ZoneType = 'none' | 'stockpile' | 'grow';
+export type ZonePolicy = 'paused' | 'lastHarvest' | 'cleared';
+export type ZoneSnapshot = [index: number, zone: ZoneType, policy?: ZonePolicy];
 
 export type DesignationType = 'none' | 'chop' | 'mine' | 'harvest' | 'deconstruct';
 
@@ -146,10 +148,11 @@ export type FactionId =
 
 export type ActiveTool =
   | { category: 'select' }
-  | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct' }
+  | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct'; confirmedStructure?: boolean }
   | { category: 'build'; structure: StructureType }
   | { category: 'prefab'; prefab: PrefabId }
-  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear' }
+  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear'; source?: 'project';
+      resize?: { x: number; y: number; kind: 'grow' | 'stockpile' } }
   | { category: 'lamp' };
 
 export interface Blueprint {
@@ -203,6 +206,7 @@ export interface Tile {
   naturalHp: number;
   cropGrowth: number;
   zone: ZoneType;
+  zonePolicy?: ZonePolicy;
   designation: DesignationType;
   structure: Structure | null;
   blueprint: Blueprint | null;
@@ -293,6 +297,8 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  weaponOrder?: number;
+  tailoring?: import('./character/wardrobe').Tailoring;
   burialPhase?: 'fetch' | 'carry' | 'inter';
   earthGrave?: boolean;
   burialPlan?: string;
@@ -330,6 +336,8 @@ export interface PawnJob {
     | 'socialize'
     | 'hearth'
     | 'clean'
+    | 'tailor'
+    | 'craft_weapon'
     | 'bury'
     | 'warm_up'
     | 'shelter'
@@ -347,11 +355,20 @@ export interface PawnJob {
 export type PawnFaction = 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' | 'visitor' | 'trader';
 
 export interface Pawn {
+  aim?: { skill:SkillKey; guided:boolean; level:number; until:number };
+  welcome?: { joinedAt:number; skill:SkillKey; seen?:boolean; greeting?: {from:number;until:number;text:string;icon:string} };
   play?: {day:number; friend?:string};
   id: string;
   appearanceSeed?: number;
   heroKey?: import('./character/appearance').HeroKey;
   coatTint?: string;
+  look?: import('./character/appearance').StyleChoices;
+  savedLook?: { look?: import('./character/appearance').StyleChoices; coatTint?: string };
+  worn?: import('./character/wardrobe').Coat;
+  layerLocked?: boolean;
+  sewingRequest?: import('./character/wardrobe').Pattern;
+  workGear?: import('./character/wardrobe').WorkGear;
+  gearLocked?: boolean;
   origin?: {
     version: 1;
     profession: string;
@@ -373,6 +390,7 @@ export interface Pawn {
   downed: boolean;
   dead: boolean;
   buried?: boolean;
+  unburiedSince?: number;
   fleeing?: boolean;
   leftUndefended?: boolean;
   markedForHunt?: boolean;
@@ -435,7 +453,7 @@ export interface Pawn {
   mentalBreakType?: MentalBreakType | null;
   illness?: { name: string; severity: number; immunity: number } | null;
   scars?: string[];
-  speechBubble?: { icon: string; text?: string; until: number } | null;
+  speechBubble?: { from?:number; icon: string; text?: string; until: number } | null;
 
   // Traits, Secrets, Politics & Skills
   trait: string;
@@ -460,6 +478,8 @@ export interface Pawn {
   draftTargetX?: number;
   draftTargetY?: number;
   draftAttackId?: string;
+  assault?: boolean;
+  approachAt?: number;
   inCover: boolean;
 
   // Movement & AI
@@ -981,6 +1001,9 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  autopilot?: import('./ai/autopilot').Autopilot;
+  nextGreeting?: number;
+  wardrobe?: import('./character/wardrobe').Wardrobe;
   care?: import('./ai/care').Care;
   pantry?: import('./ai/provisions').Pantry;
   workshop?: import('./ai/apprentice').Workshop;
@@ -1040,6 +1063,7 @@ export interface GameState {
   postRaidProposal?: PostRaidProposal | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
+  weaponOrders?: import('./ai/weaponOrders').WeaponOrders;
   weaponStash?: Partial<Record<WeaponType, number>>;
   batteryCharge?: number;
   relationships?: Record<string, Record<string, RelationEdge>>;
@@ -1073,6 +1097,7 @@ export interface GameState {
   memorials?: ColonyMemorial[];
   discoveryFlags?: Partial<Record<TechId, string>>;
   undoStack?: UndoBuildBatch[];
+  zoneUndo?: ZoneSnapshot[][];
   hudPrefs?: HudPreferences;
   activeQuest?: ActiveQuest | null;
   rallyUntil?: number;

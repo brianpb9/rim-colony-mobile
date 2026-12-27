@@ -51,9 +51,11 @@ function wants(s:GameState, w:Workshop, p:Pawn, teacher:Pawn):Offer|undefined {
     const practice=match?.student===p.id && match.winner===teacher.id && match.skill===skill &&
       match.day+3>=s.day && p.skills[skill]<=match.level;
     const memory=notes?study.effect:practice?match.effect:undefined;
-    const value = (memory?5:0) + gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
+    const guided=p.aim?.guided && p.aim.skill===skill;
+    if (p.aim?.skill===skill && p.aim.until>s.gameTime) continue;
+    const value = (guided?6:0) + (memory?5:0) + gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
       - (tired ? last.success ? 2 : 5 : 0);
-    if (value>0) ranked.push({student:p.id,skill,value,memory,reason:notes?'I want to understand the notes I took at the desk.':
+    if (value>0) ranked.push({student:p.id,skill,value,memory,reason:guided?'I’m working toward a new role. Can we practice '+action[skill]+'?':notes?'I want to understand the notes I took at the desk.':
       practice?'I lost our game. Teach me before the rematch.':need ? 'We need a backup for '+action[skill]+'.' :
       relevant ? job.reason : 'I could learn '+action[skill]+' from '+teacher.name+'.'});
   }
@@ -129,7 +131,8 @@ export function stepWorkshop(s:GameState) {
   if (urgent || s.gameTime<15 || s.hour<6 || s.hour>22 || index.blueprints.length ||
       index.designations.chop.length || getAmbientTemperature(s)<3 ||
       (s.campLife?.arc && ['decide','deliver','recover'].includes(s.campLife.arc.stage))) return;
-  const ready = s.pawns.filter(p=>!p.job.care && canAttend(s,p) && !p.path.length &&
+  const q=s.living?.readiness?.quarry;
+  const ready = s.pawns.filter(p=>p.id!==q?.worker && p.id!==q?.wood && p.id!==q?.food && !p.job.care && canAttend(s,p) && !p.path.length &&
     (p.job.type==='idle' || (p.job.type==='socialize' && !p.job.progress)) && w!.last[p.id]!==s.day)
     .sort((a,b)=>(w!.last[a.id]??0)-(w!.last[b.id]??0)||a.id.localeCompare(b.id));
   for (const a of ready) for (const b of ready) {

@@ -1,0 +1,182 @@
+import { WEAPONS } from '../constants';
+import { availableForAssignment, isAtCamp } from '../character/journey';
+import { getColonyIndex } from '../colonyIndex';
+import { addFloatingText, craftWeapon, movePawnAlongPath } from '../engine';
+import { findPath, isTileWalkable } from '../pathfinding';
+import type { GameState, Pawn, ResourceType, Tile, WeaponType } from '../types';
+import { emitLiving } from './living';
+
+export const ORDER_LIMIT = 5;
+export const recipes = Object.values(WEAPONS).filter(w => w.craftCost);
+export type WeaponOrder = { id: number; weapon: WeaponType; work: number; decision?: string };
+export type WeaponOrders = { serial: number; items: WeaponOrder[] };
+
+export function benchSeconds(weapon: WeaponType) {
+  const cost = WEAPONS[weapon].craftCost;
+  return 3 + Math.ceil(((cost?.wood ?? 0) + (cost?.steel ?? 0)) / 6);
+}
+
+export function price(weapon: WeaponType) {
+  return Object.entries(WEAPONS[weapon].craftCost ?? {}).map(([k, n]) => n + ' ' + k).join(' · ');
+}
+
+// An older save has no queue. Never infer permission from a saved worker's job alone.
+export function weaponQueue(s: GameState) {
+  const q = s.weaponOrders;
+  if (!q || !Number.isSafeInteger(q.serial) || q.serial < 0 || !Array.isArray(q.items) ||
+      q.items.length > ORDER_LIMIT || !q.items.every((o, i) => o && Number.isSafeInteger(o.id) &&
+        o.id > (i ? q.items[i-1].id : 0) && o.id <= q.serial && recipes.some(r => r.id === o.weapon) &&
+        Number.isFinite(o.work) && o.work >= 0 && o.work < benchSeconds(o.weapon))) return [];
+  return q.items;
+}
+
+function shortage(s: GameState, items: WeaponType[]) {
+  const need: Partial<Record<ResourceType, number>> = {};
+  for (const weapon of items) {
+    const def = recipes.find(r => r.id === weapon);
+    if (!def?.craftCost) return 'Select a weapon first.';
+    if (def.requiresTech && !s.research.unlocked[def.requiresTech]) return 'Research Composite Armory first.';
+    for (const k of Object.keys(def.craftCost) as ResourceType[]) {
+      need[k] = (need[k] ?? 0) + def.craftCost[k]!;
+    }
+  }
+  const missing: string[] = [];
+  for (const key of Object.keys(need) as ResourceType[]) {
+    const stock = s.resources[key];
+    const gap = need[key]! - (Number.isFinite(stock) ? Math.floor(stock) : 0);
+    if (gap > 0) missing.push(gap + ' ' + key);
+  }
+  return missing.length ? 'Need ' + missing.join(' and ') + ' more.' : '';
+}
+
+function usable(t: Tile) {
+  return t.structure?.type === 'table' && t.structure.hp > 0 && !t.fire && !t.blueprint &&
+    t.designation !== 'deconstruct';
+}
+
+function free(s: GameState, t: Tile, worker?: Pawn) {
+  return !s.pawns.some(p => p !== worker && !p.dead && isAtCamp(p) && p.job.type !== 'idle' &&
+    p.job.targetX === t.x && p.job.targetY === t.y);
+}
+
+const tables = (s: GameState) => (getColonyIndex(s).structureTiles.table ?? []).filter(usable);
+const stop = (p: Pawn) => { p.job = { type: 'idle', label: 'Idle' }; p.path = []; };
+
+export function orderBlock(s: GameState, weapon: WeaponType) {
+  const queue = weaponQueue(s);
+  if (queue.length >= ORDER_LIMIT) return 'Finish or cancel an order first.';
+  const problem = shortage(s, [...queue.map(q => q.weapon), weapon]);
+  if (problem) return problem;
+  return tables(s).length ? '' : 'Build a Dining Table under Furniture first.';
+}
+
+export function queueWeapon(s: GameState, weapon: WeaponType) {
+  if (orderBlock(s, weapon)) return false;
+  const items = weaponQueue(s);
+  const serial = (items === s.weaponOrders?.items ? s.weaponOrders.serial : 0) + 1;
+  if (!Number.isSafeInteger(serial)) return false;
+  s.weaponOrders = { serial, items: [...items, { id: serial, weapon, work: 0 }] };
+  for (const p of s.pawns) if (p.job.type === 'idle' && p.roles.builder && availableForAssignment(s,p)) {
+    p.idleWaitUntil = 0;
+  }
+  return true;
+}
+
+export function cancelWeaponOrder(s: GameState, id: number) {
+  const queue = weaponQueue(s);
+  const index = queue.findIndex(q => q.id === id);
+  if (index < 0) return false;
+  queue.splice(index, 1);
+  for (const p of s.pawns) if (p.job.type === 'craft_weapon' && p.job.weaponOrder === id) stop(p);
+  return true;
+}
+
+function builder(s: GameState, p: Pawn) {
+  return availableForAssignment(s,p) && !p.drafted && p.roles.builder && p.priorities?.builder !== 0;
+}
+
+function safe(s: GameState, p: Pawn) {
+  return builder(s,p) && !p.carrying && !p.bleeding && p.hp >= p.maxHp * .35 &&
+    p.food > 24 && p.rest > 22 && p.mentalBreakUntil <= s.gameTime &&
+    !s.pendingRaidNegotiation && !s.defense && !getColonyIndex(s).fireTiles.length &&
+    !s.pawns.some(q => !q.dead && isAtCamp(q) && (q.faction === 'colony' ? q.downed || q.bleeding > 0 :
+      (q.faction === 'raider' || q.faction === 'animal') && !q.downed && !q.fleeing));
+}
+
+export function benchWorker(s: GameState, id: number) {
+  return s.pawns.find(p => p.job.type === 'craft_weapon' && p.job.weaponOrder === id && builder(s,p));
+}
+
+export function benchStatus(s: GameState, order: WeaponOrder) {
+  const problem = shortage(s, [order.weapon]);
+  if (problem) return problem;
+  const sites = tables(s);
+  if (!sites.length) return 'Waiting for a Dining Table.';
+  const p = benchWorker(s, order.id);
+  if (p) return p.name + (p.path.length ? ' is walking to the table.' : ' is crafting.');
+  if (!s.pawns.some(q => builder(s,q))) return 'Enable Building for a colonist.';
+  if (!s.pawns.some(q => safe(s,q))) return 'Waiting for a safe shift.';
+  if (!sites.some(t => free(s,t))) return 'Waiting for a free table.';
+  return 'Waiting for a builder with a route to the table.';
+}
+
+export function availableWeaponOrder(s: GameState, p: Pawn) {
+  const first = weaponQueue(s)[0];
+  if (first && p.job.type === 'idle' && safe(s,p) && !benchWorker(s,first.id) &&
+      !shortage(s, [first.weapon]) && tables(s).some(t => free(s,t))) return first;
+}
+
+const near = (p: Pawn, t: Tile) => Math.hypot(p.x - t.x - .5, p.y - t.y - .5) <= 1.55;
+const orderPlan = (o: WeaponOrder) => 'bench-' + o.id;
+
+export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
+  const o = availableWeaponOrder(s,p);
+  if (!o || o.id !== id) return false;
+  const distance = (t: Tile) => Math.hypot(t.x + .5 - p.x, t.y + .5 - p.y);
+  for (const t of tables(s).sort((a,b) => distance(a) - distance(b))) {
+    if (!free(s,t)) continue;
+    const path = findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true, faction:'colony'});
+    if (!path.length && !near(p,t)) continue;
+    p.path = path;
+    p.job = { type:'craft_weapon', weaponOrder:id, label:'Making ' + WEAPONS[o.weapon].name,
+      targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon) };
+    o.decision = emitLiving(s,{kind:'decision',plan:orderPlan(o),actor:p.id,x:t.x,y:t.y,
+      text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the table.', why:'The player ordered it.',
+      next:'Use ' + price(o.weapon) + ' and store it in the Armory.'});
+    return true;
+  }
+  return false;
+}
+
+export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number) {
+  const j = p.job;
+  if (j.type !== 'craft_weapon') return;
+  const queue = weaponQueue(s);
+  const o = queue[0];
+  const t = s.tiles[j.targetY ?? -1]?.[j.targetX ?? -1];
+  if (!o || j.weaponOrder !== o.id || !safe(s,p) || benchWorker(s,o.id) !== p ||
+      !t || !usable(t) || !free(s,t,p) || shortage(s, [o.weapon])) return stop(p);
+  if (!near(p,t)) {
+    const next = p.path[0];
+    const step = next && s.tiles[Math.floor(next.y)]?.[Math.floor(next.x)];
+    if (!step || !isTileWalkable(step) || step.fire) return stop(p);
+    movePawnAlongPath(s,p,dt);
+    return;
+  }
+  p.path = [];
+  const work = o.work + dt * rate * (1 + .035 * p.skills.construction);
+  if (work < benchSeconds(o.weapon)) {
+    o.work = j.progress = work;
+    return;
+  }
+  // Orders never hold escrow. An instant craft, sale or emergency can consume stock
+  // while the worker travels. Reuse the legacy atomic debit and stash transaction.
+  const before = s.weaponStash?.[o.weapon] ?? 0;
+  if (!craftWeapon(s, o.weapon)) return stop(p);
+  queue.shift();
+  stop(p);
+  const name = WEAPONS[o.weapon].name;
+  addFloatingText(s,p.x,p.y-.5,'+1 ' + name,'#fbbf24');
+  emitLiving(s,{kind:'effect',plan:orderPlan(o),decision:o.decision,actor:p.id,x:t.x,y:t.y,
+    text:p.name + ' stored a ' + name + ' in the Armory.',before:String(before),after:String(before + 1)});
+}

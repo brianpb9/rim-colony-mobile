@@ -16,6 +16,7 @@ import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { ResourceIcon } from './ResourceIcon';
 
 export interface EventDecisionModalProps {
+  onAuto?:()=>void;
   event?: PendingArrivalEvent | null;
   raidNegotiation?: RaidNegotiation | null;
   colonySilver?: number;
@@ -39,8 +40,12 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
   raidNegotiation,
   colonySilver,
   onDecision,
-  onRaidDecision,
+  onRaidDecision,onAuto,
 }) => {
+  const auto=onAuto&&<button type="button" data-testid="crisis-autopilot" onClick={onAuto}
+    className="w-full min-h-[46px] rounded-xl bg-[#23463f] text-[#ccf3dc] font-bold border border-[#70b099] text-sm">
+    ▶ Autopilot · Continue safely
+  </button>;
   // -------------------------------------------------------------------------
   // MODE A: Arrival / Visitor / Chased Refugee / Exile Return Decision Modal
   // -------------------------------------------------------------------------
@@ -73,6 +78,7 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
     return (
       <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
         <div className="w-full max-w-lg max-h-full overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2]">
+          {auto}
           {/* Header */}
           <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
             <div>
@@ -242,6 +248,7 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
     return (
       <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
         <div className="w-full max-w-md max-h-full overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2] border-[#E56358]/65">
+          {auto}
           <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
             <div>
               <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#F08076] flex items-center gap-1.5">
@@ -253,7 +260,7 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
               </h2>
             </div>
             <span className="px-2.5 py-1 rounded-lg bg-[#B9382F]/30 border border-[#E56358]/65 text-xs font-bold text-[#F08076] rf-nums shrink-0">
-              {raidNegotiation.raiderCount} Raiders
+              {raidNegotiation.raiderCount} {raidNegotiation.raiderCount===1?'Raider':'Raiders'}
             </span>
           </div>
 

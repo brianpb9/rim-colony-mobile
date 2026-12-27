@@ -50,7 +50,14 @@ export type AgingStage = 'youth' | 'adult' | 'seasoned' | 'elder';
 
 export type HeroKey = 'lina' | 'bram' | 'dax' | 'raya';
 
+export type StyleChoices={
+  face?:FaceShape; hair?:HairStyle; hairColor?:string; skin?:string; top?:OutfitStyle;
+  pants?:string; hat?:'none'|'cap'|'field'; accessory?:AccessoryType|'none';
+};
 export interface CharacterAppearance {
+  hatStyle?: 'cap'|'field';
+  pants?:string;
+  patched?:boolean;
   faceShape: FaceShape;
   eyeShape: EyeShape;
   eyeColor: string;
@@ -376,7 +383,7 @@ const workClothes: Record<string, OutfitStyle> = {
   scout:'scout_tunic', scholar:'engineer_jacket', miner:'work_apron', guard:'frontier_duster',
 };
 
-export function resolveAppearance(pawn: Pawn): CharacterAppearance {
+function baseAppearance(pawn: Pawn): CharacterAppearance {
   const safeId = typeof pawn.id === 'string' ? pawn.id : 'pawn';
   const safeName = typeof pawn.name === 'string' ? pawn.name : 'Settler';
   const seeded = Number.isFinite(pawn.appearanceSeed);
@@ -525,4 +532,40 @@ export function resolveAppearance(pawn: Pawn): CharacterAppearance {
     scars,
     hatColor: pawn.hatColor,
   };
+}
+
+export function resolveAppearance(pawn: Pawn): CharacterAppearance {
+  const a=baseAppearance(pawn);
+  const look=pawn.look;
+  if(!look && !pawn.worn) return a;
+  if(look?.face) a.faceShape=look.face;
+  if(look?.hair) a.hairStyle=look.hair;
+  if(look?.hairColor) {
+    a.hairColor=look.hairColor;
+    a.hairHighlight=adjustHex(a.hairColor,1.24);
+  }
+  if(look?.skin) {
+    a.skinHex=look.skin;
+    a.skinShade=adjustHex(look.skin,.81,.35);
+  }
+  if(look?.top) {
+    a.outfitStyle=look.top;
+    if(look.top!=='parka') a.accessories=a.accessories.filter(x=>x!=='collar_fur');
+    if(look.top!=='medic_coat') a.accessories=a.accessories.filter(x=>x!=='medic_brassard');
+  }
+  a.pants=look?.pants;
+  if(look?.accessory) a.accessories=look.accessory==='none'?[]:[look.accessory];
+  if(look?.hat) {
+    a.hatStyle=look.hat==='none'?undefined:look.hat;
+    a.hatColor=a.hatStyle ? adjustHex(a.coatColor,.80) : undefined;
+    if(a.hatStyle) a.accessories=a.accessories.filter(x=>x!=='goggles');
+  }
+  if(pawn.worn) {
+    a.patched=true;
+    a.coatColor=pawn.worn.tint;
+    a.outfitStyle='parka';
+    a.trimColor='#dfbe88';
+    if(!a.accessories.includes('collar_fur')) a.accessories.push('collar_fur');
+  }
+  return a;
 }

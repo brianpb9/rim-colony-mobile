@@ -62,6 +62,8 @@ export interface ColonyIndex {
   fireTiles: Tile[];
   filthTiles: Tile[];
   growTiles: Tile[];
+  riceTiles: Tile[];
+  harvestTiles: Tile[];
   stockpileTiles: Tile[];
   berryTiles: Tile[];
   warmTiles: Tile[];
@@ -130,6 +132,8 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   const fireTiles: Tile[] = [];
   const filthTiles: Tile[] = [];
   const growTiles: Tile[] = [];
+  const riceTiles: Tile[] = [];
+  const harvestTiles: Tile[] = [];
   const stockpileTiles: Tile[] = [];
   const berryTiles: Tile[] = [];
   const warmTiles: Tile[] = [];
@@ -189,9 +193,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
       }
       if ((t.fire ?? 0) > 0.05) fireTiles.push(t);
       if ((t.filth ?? 0) >= 0.35) filthTiles.push(t);
-      if (t.zone === 'grow') growTiles.push(t);
+      if (t.zone === 'grow' && !t.zonePolicy) growTiles.push(t);
+      if (t.natural === 'crop_rice') {
+        riceTiles.push(t); // Plants still mature after the zone is removed.
+        if (t.zone === 'grow' && t.zonePolicy !== 'paused') harvestTiles.push(t);
+      }
       if (t.zone === 'stockpile') {
-        stockpileTiles.push(t);
+        if (!t.zonePolicy && isTileWalkable(t) && t.terrain !== 'water') stockpileTiles.push(t);
         if (centerCount < 4) {
           sumX += x + 0.5;
           sumY += y + 0.5;
@@ -403,6 +411,8 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     fireTiles,
     filthTiles,
     growTiles,
+    riceTiles,
+    harvestTiles,
     stockpileTiles,
     berryTiles,
     warmTiles,

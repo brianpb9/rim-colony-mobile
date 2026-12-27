@@ -1,0 +1,57 @@
+.zone-sheet {
+  color:#f1ede2; background:#17262b; border:1px solid #4d646a;
+  margin:auto auto calc(12px + env(safe-area-inset-bottom));
+  width:min(408px,calc(100vw - 24px)); max-height:calc(100dvh - 28px - env(safe-area-inset-bottom));
+  padding:0; border-radius:20px; box-shadow:0 16px 48px #07131673; overflow:auto;
+  overscroll-behavior:contain; touch-action:pan-y;
+}
+.zone-sheet::backdrop { background:#040b102e }
+.zone-sheet section { display:grid; gap:10px; padding:14px 16px 16px }
+.zone-sheet header,.zone-row,.zone-sheet button,.zone-orders button { display:flex; align-items:center; gap:8px }
+.zone-sheet header { color:#93e4c7 }
+.zone-sheet h2 { flex:1; font-size:18px; color:#f1ede2; font-weight:720; outline:none }
+.zone-sheet p { font-size:14px; line-height:1.42; color:#c8d7d9 }
+.zone-sheet strong { color:#f1ede2 }
+.zone-sheet button,.zone-orders button {
+  justify-content:center; flex:1; min-height:44px; font-size:14px;
+  border-radius:12px; background:#25383e; color:#f1ede2; border:1px solid #41575e; font-weight:620;
+}
+.zone-sheet button:focus-visible,.zone-orders button:focus-visible { outline:2px solid #f6ca80; outline-offset:-2px }
+.zone-sheet button:active,.zone-orders button:active { filter:brightness(1.2) }
+.zone-sheet header button { flex:0 0 44px; border-radius:50% }
+.zone-sheet button svg { width:18px; height:18px }
+.zone-sheet button.zone-clear,.zone-sheet button[aria-pressed=true] { background:#99dec8; color:#102a27; border-color:#bcf6e4 }
+.zone-sheet button.zone-danger { background:#f8b997; color:#431f17 }
+.zone-sheet button.zone-cancel { background:transparent; border-color:transparent }
+.zone-orders {
+  display:grid; grid-template-columns:.98fr .97fr 1.03fr 1.2fr 1fr;
+  width:100%; max-width:672px; padding:6px; gap:4px; border-radius:14px;
+}
+.zone-orders button {
+  flex-direction:column; gap:2px; font-size:clamp(10px,2.8vw,12px);
+  border-radius:9px; line-height:1.2; min-width:0;
+}
+
+.zone-orders button svg { width:17px; height:17px; color:#99dec8 }
+.zone-orders button:nth-child(-n+5) svg { color:#c8d7d9 }
+.zone-orders button[aria-pressed=true] { background:#e8ad55; border-color:#f6ca80; color:#11191c }
+.zone-orders button[aria-pressed=true] svg { color:#11191c }
+.zone-orders button:disabled { opacity:.55 }
+.zone-orders button:disabled svg { color:inherit }
+@media (max-width:365px) {
+  .zone-orders button { font-size:10px; letter-spacing:-.35px }
+}
+@media (orientation:landscape) and (max-height:540px) {
+  .zone-sheet { width:min(365px,60vw); margin:auto max(10px,env(safe-area-inset-right)) auto auto }
+  .zone-sheet section { padding:8px 12px; gap:6px }
+  .zone-orders { max-width:830px; display:flex; gap:3px; overflow-x:auto }
+  .zone-orders button { min-width:73px; font-size:11px; }
+  .zone-orders button:nth-child(-n+4) { min-width:52px }
+}
+/* On a short portrait screen the two Orders rows otherwise leave the center
+   of the map underneath the roster. Restore portraits as soon as Orders closes. */
+@media (orientation:portrait) and (max-height:640px) {
+  body:has(.zone-orders) .rf-play-hud > div:has(> [data-testid^="portrait-card-"]) { display:none; }
+  .zone-sheet section { gap:6px; padding:8px 12px; }
+  .zone-sheet p { font-size:13px; line-height:1.3; }
+}

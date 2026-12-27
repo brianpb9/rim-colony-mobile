@@ -108,6 +108,7 @@ function standDown(s: GameState, d: Defense) {
   for (const p of s.pawns) {
     if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
     p.drafted = false;
+    p.assault = p.approachAt = undefined;
     p.draftTargetX = p.draftTargetY = undefined;
     p.path = [];
     if (resident(p) && !p.downed) {

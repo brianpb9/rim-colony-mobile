@@ -21,7 +21,7 @@ export function RescueControls({state, refresh, toast, showReserve}: Props & {sh
       <button className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold shrink-0"
         type="button" onClick={() => {
           const held = releaseMedic(state);
-          if (held) toast(held.name + ' on standby. Draft again to cancel.');
+          if (held) toast(held.name + ' on standby. Use Hold Here on their card to cancel.');
           refresh();
         }}>
         Release one medic · {medic.name}

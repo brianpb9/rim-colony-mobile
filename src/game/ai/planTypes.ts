@@ -1,7 +1,7 @@
 export const projectNames = {
   dorm: 'Crew dorm', table: 'Shared table', desk: 'Research desk', wood: 'Wood supply',
   campfire: 'Campfire', farm: 'Rice plot', solar_panel: 'Solar panel', battery: 'Battery',
-  heater: 'Heater', sandbag: 'Sandbags',
+  heater: 'Heater', sandbag: 'Sandbags', stove: 'Electric stove',
 };
 export type Goal = keyof typeof projectNames;
 export type Mode = 'manual' | 'ask' | 'delegate';
@@ -39,9 +39,10 @@ export type Project = {
   sessionHeld?: boolean;
   /** Identifies a routine restock or its dismissal, never spending authority. */
   supplySession?: number;
-  // A damaged site can be proposed again on a fresh grant. Explicit
+  // A damaged site can be proposed again after the danger passes. Explicit
   // cancellations and manual takeovers stay cancelled.
   lostSiteSession?: number;
+  stoveMeals?: number;
   siteWithdrawn?: boolean;
   paid: boolean;
   approvedAt?: number;
@@ -68,6 +69,8 @@ export function projectLabel(p: Project, compact = false) {
 
 export type Autonomy = {
   outage?: number;
+  // Player-directed removal of an appliance, including an untagged one.
+  withdrawn?: Partial<Record<Goal,boolean>>;
   schema: 1;
   policy: Policy;
   projects: Project[];

@@ -34,7 +34,7 @@ interface PlanProps {
 }
 
 const icons = { dorm: BedDouble, desk: FlaskConical, wood: Trees, table:Utensils, farm:Sprout,
-  solar_panel:Sun,battery:Battery,sandbag:Shield,campfire:Flame,heater:Thermometer };
+  solar_panel:Sun,battery:Battery,sandbag:Shield,stove:Utensils,campfire:Flame,heater:Thermometer };
 const price = (p:Project) => Object.entries(p.cost).filter(([,amount])=>amount).map(([kind,amount])=>amount+' '+kind).join(' · ');
 const modes = { manual: 'Manual', ask: 'Ask Me', delegate: 'Delegate' };
 const stages: Record<Project['status'], string> = {
@@ -72,7 +72,7 @@ function benefit(p: Project, facts: Facts) {
 function Proposal({state, project: p, facts}: {state: GameState; project: Project; facts: Facts}) {
   const speaker = state.pawns.find(person => person.id === p.proposerId && !person.dead);
   const Icon = icons[p.goal];
-  const request = p.goal === 'wood' ? 'Can we restock the woodpile?'
+  const request = p.goal === 'wood' ? p.reason
     : p.goal === 'desk' ? 'Can we build a desk for research?'
     : p.goal !== 'dorm' ? p.reason
     : p.housing === 'bed' ? 'Can we fit another bed indoors?'
@@ -325,6 +325,8 @@ function Result({state, project:p, target}: {state: GameState; project?: Project
         {p.goal === 'dorm' && <p className="rp-note"><strong>
           {facts.stillNeeded ? benefit(p, facts) : facts.beds === 1 ? '1 sheltered bed' : facts.beds + ' sheltered beds'}
         </strong></p>}
+        {p.goal==='stove' && <p className="rp-note">{p.stoveMeals
+          ? p.stoveMeals+(p.stoveMeals===1?' meal':' meals')+' cooked with electricity.' : 'Waiting for the first powered meal.'}</p>}
         {facts.users.length > 0 && <p className="rp-note">
           Used by {facts.users.map(c => c.name).join(', ')}
         </p>}
@@ -558,7 +560,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
               </div>}
               <details>
                 <summary className="min-h-[44px] py-3 font-bold cursor-pointer">Request another plan</summary>
-              {(['dorm', 'table', 'desk','campfire','farm','solar_panel','battery','heater','sandbag'] as const).map(kind => !projects.some(item => item.goal === kind) &&
+              {(['dorm', 'table', 'desk','campfire','farm','solar_panel','battery','heater','sandbag','stove'] as const).map(kind => !projects.some(item => item.goal === kind) &&
                 <button type="button" key={kind} className="rp-request" onClick={() => request(kind)}>
                   <Plus size={16} /> Request {kind === 'dorm' ? 'Dorm' : kind==='desk'?'Desk':goals[kind]} Plan
                 </button>)}

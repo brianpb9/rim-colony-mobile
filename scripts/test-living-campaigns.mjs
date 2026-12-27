@@ -40,9 +40,13 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
   const citizens=()=>s.pawns.filter(p=>p.faction==='colony'&&!p.dead);
   const init=citizens().length;
   s.speed=speed;
-  if(!X.startHandsFree(s,{tribute:!!tribute}))throw Error('Permission');
+  const autopilot=process.env.AUTOPILOT==='1' && !tribute;
+  if(!(autopilot?X.activateAutopilot(s):X.startHandsFree(s,{tribute:!!tribute})))throw Error('Permission');
   const events=[],first={},flags=new Set(),names=Object.fromEntries(citizens().map(c=>[c.id,c.name]));
   let serial=0,next=0,peak=0,h7=false,contact,hostiles=0;
+  // Sample, never issue work. Idle samples are not proof of an avoidable stall.
+  const activity={};
+  let nextSample=.5;
   const records=[];
   function observe(){
     const idx=X.getColonyIndex(s), living=citizens();
@@ -66,6 +70,18 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
     const left=horizon===7 ? 24076/30-s.gameTime-s.simulation.remainder : Infinity;
     if(left<=0)break;
     X.stepSimulation(s,Math.min(1/hz,left/(speed===3?3.2:1)));frame++;
+    if (s.gameTime>=nextSample && horizon!==7) {
+      nextSample+=1;
+      for(const p of citizens()) {
+        const row=activity[p.id]??={name:p.name,counts:{},jobs:{}};
+        const j=p.job.type;
+        const key=p.awayOnExpeditionId?'away':p.downed?'down':p.drafted?'defend':p.path.length?'travel':
+          p.job.lesson?'lesson':['sleep','eat','warm_up','shelter'].includes(j)?'needs':
+          ['play_pet','socialize','hearth','visit_grave','recreation'].includes(j)?'social':j==='idle'?'idle':j==='research'?'study':'work';
+        row.counts[key]=(row.counts[key]??0)+1;
+        row.jobs[j]=(row.jobs[j]??0)+1;
+      }
+    }
     if(s.gameTime>=next || s.day>=8&&!h7)observe();
     if(s.defense&&s.defense!==contact){
       contact=s.defense;hostiles=s.pawns.filter(p=>['raider','animal'].includes(p.faction)&&!p.dead&&!p.downed&&!p.fleeing).length;
@@ -93,7 +109,7 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
   const domain=[s.day,s.gameTime,s.resources,s.simulation.rng,s.simulation.sequence,s.autonomy.projects,s.memorials,
     s.pawns.map(p=>[p.id,p.x,p.y,p.hp,p.food,p.rest,p.dead,p.job,p.skills]),s.research,s.relationships,events];
   const status=s.gameOver?'lost':s.victory?'win':flags.has('pause')?'pause':'full';
-  const out={group,seed,speed,hz,horizon,tribute,initial,domain:hash(domain),rng:s.simulation.rng,day:s.day,sim:short(s.gameTime),
+  const out={group,seed,speed,hz,horizon,tribute,autopilot,activity,initial,domain:hash(domain),rng:s.simulation.rng,day:s.day,sim:short(s.gameTime),
     h7,status,init,peak,alive:citizens().length,first,tableUse:impacts.find(a=>a.action==='share'&&/table/i.test(a.text))?.sim,
     fallen:s.pawns.filter(p=>p.faction==='colony' && p.dead).map(p=>({
       name:p.name,buried:!!p.buried,away:!!p.awayOnExpeditionId,
@@ -107,7 +123,7 @@ function run([group,seed,speed,hz,horizon,tribute=0]) {
 if(mode==='build'){
   fs.mkdirSync(root,{recursive:true});
   fs.mkdirSync(snapshots,{recursive:true});
-  const modules=['engine','mapGen','colonyIndex','ai/living','ai/projects','ai/handsFree','social/social'];
+  const modules=['engine','mapGen','colonyIndex','ai/living','ai/projects','ai/handsFree','ai/autopilot','social/social'];
   await build({stdin:{contents:modules.map(f=>"export * from './src/game/"+f+"';").join('\n'),resolveDir:resolve(game)},bundle:true,platform:'node',format:'esm',outfile:engine});
 } else if(mode==='one'||mode==='reuse'){
   X=await import(pathToFileURL(engine).href);

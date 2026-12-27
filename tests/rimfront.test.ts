@@ -1,3 +1,9 @@
+import { runResearchOnlyTests } from './researchOnly.test';
+import { runZoneCareTests } from './zoneCare.test';
+import { runWardrobeTests } from './wardrobe.test';
+import { runInitiativeTests } from './initiative.test';
+import { runCombatOrderTests } from './combatOrders.test';
+import { runAutopilotTests } from './autopilot.test';
 import { runPowerPlanTests } from './powerPlan.test';
 import { runBurialTests } from './burial.test';
 import { runFoodRunTests } from './foodRun.test';
@@ -5489,6 +5495,36 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 70 (Burial and remembrance)', fn: () => withSeededRandom(7000, () => {
     const r = runBurialTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 71 (Autopilot)', fn: () => withSeededRandom(7100, () => {
+    const r = runAutopilotTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 72 (Combat orders)', fn: () => withSeededRandom(7200, () => {
+    const r = runCombatOrderTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 73 (Initiatives)', fn: () => withSeededRandom(7300, () => {
+    const r = runInitiativeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 74 (Wardrobe)', fn: () => withSeededRandom(7400, () => {
+    const r = runWardrobeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 75 (Zone controls)', fn: () => withSeededRandom(7500, () => {
+    const r = runZoneCareTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 76 (Research only)', fn: () => withSeededRandom(7600, () => {
+    const r = runResearchOnlyTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

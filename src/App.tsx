@@ -1,9 +1,16 @@
+import { CombatOrders } from './components/CombatOrders';
+import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
+import { newcomer } from './game/ai/arrivals';
+import { PilotControls } from './components/PilotControls';
+import { ZoneSheet, ZoneUndo } from './components/ZoneSheet';
+import type { ZoneReview, ZoneTool } from './game/zones';
+import { Eraser, Warehouse } from 'lucide-react';
 import { decisionBlocks } from './game/ai/handsFree';
 import { handsFreeActive, startHandsFree, endHandsFree } from './game/ai/living';
 import { SaveConflict } from './components/SaveConflict';
-import { DefenseCard, DefenseStatus } from './components/DefenseCard';
+import { DefenseCard } from './components/DefenseCard';
 import { CampDecisions, hasCampCard } from './components/CampDecisions';
-import { RescueBanner, RescueControls } from './components/RescueBanner';
+import { RescueBanner } from './components/RescueBanner';
 import { rescueLabel } from './game/ai/rescue';
 import { activeMilestone, getActiveObjective } from './game/activeObjective';
 import type { PlanTarget } from './components/planTarget';
@@ -78,8 +85,6 @@ import {
   isWithdrawingUnderTruce,
   prefabCost,
   useFieldMedkit,
-  commandDraftedAutoCover,
-  commandDraftedRetreat,
   computeActiveAlerts,
   getAmbientTemperature,
   getColonyFoodAnalytics,
@@ -94,7 +99,6 @@ import {
   resolveOwedLifeOffer,
   resolvePostRaidProposal,
   resolveRaidNegotiation,
-  setAllDrafted,
   startShipLaunch,
   stepSimulation,
   triggerStorytellerEvent,
@@ -271,6 +275,7 @@ export function App() {
   // Active tools & dock state
   const [dockTab, setDockTab] = useState<DockTab>('select');
   const [buildCat, setBuildCat] = useState<BuildCategory>('structure');
+  const [zoneReview,setZoneReview] = useState<ZoneReview|null>(null);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [buildInfoDismissed, setBuildInfoDismissed] = useState(false);
   const [lockedPreview, setLockedPreview] = useState<StructureType | null>(null);
@@ -393,6 +398,12 @@ export function App() {
   }, [selectedPawnIds]);
 
   const delegatedSession = handsFreeActive(stateRef.current);
+  const [dismissedProfile,setDismissedProfile]=useState<string>();
+  useEffect(()=>{
+    if(!profileModal)return;
+    const p=stateRef.current.pawns.find(q=>q.id===profileModal.pawnId);
+    if(p?.welcome)p.welcome.seen=true;
+  },[profileModal]);
   const hasBlockingDecision = decisionBlocks(stateRef.current);
   const closePlans = useCallback(() => {
     const previous = prePlanCamera.current;
@@ -405,7 +416,7 @@ export function App() {
     setPlanTarget(undefined);
   }, []);
 
-  const menuOpen = Boolean(plansOpen || profileModal || researchTradeTab || worldTab ||
+  const menuOpen = Boolean(zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
     guideOpen || moreOpen || settingsOpen || storyCardOpen);
   const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
@@ -427,6 +438,7 @@ export function App() {
       return; // Some embedded browsers disallow history changes.
     }
     const backToColony = () => {
+      setZoneReview(null);
       if (prePlanCamera.current) closePlans();
       setWorldTab(null);
       setResearchTradeTab(null);
@@ -449,6 +461,7 @@ export function App() {
     if (!started) return;
     const st = stateRef.current;
     if (anyFullModalOpen || mealDecision) {
+      if (delegatedSession && !saveConflict && !hasBlockingDecision) return;
       if (st.speed !== 0 && modalPausedSpeedRef.current === null) {
         modalPausedSpeedRef.current = st.speed;
         st.lastActiveSpeed = st.speed;
@@ -485,7 +498,7 @@ export function App() {
       st.pauseDetail = undefined;
       forceUiSync();
     }
-  }, [anyFullModalOpen, hasBlockingDecision, mealDecision, started, forceUiSync]);
+  }, [anyFullModalOpen, hasBlockingDecision, mealDecision, started, forceUiSync, delegatedSession, saveConflict]);
 
   const blockStaleSave = useCallback((snapshot: GameState) => {
     if (stateRef.current !== snapshot || conflicted.current === snapshot) return;
@@ -536,6 +549,11 @@ export function App() {
       if (conflicted.current === st) return;
       accessSaves(()=>currentSaveMatches(st)).then(current=>{
         if (live && !current) blockStaleSave(st);
+        else if (live && current && !document.hidden && st===stateRef.current && st.pauseReason==='background') {
+          returnToCamp(st);
+          if(st.speed)sound.unlock();
+          forceUiSync();
+        }
       }).catch(()=>{if (live) showToast('Cannot verify this save. Check browser storage.',false);});
     };
     let live=true;
@@ -677,7 +695,7 @@ export function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
           e.target instanceof HTMLSelectElement || (e.code === 'Space' && e.target instanceof HTMLButtonElement)) return;
       const st = stateRef.current;
-      if ((anyFullModalOpen || mealDecision) && e.key !== 'Escape') return;
+      if (zoneReview || ((anyFullModalOpen || mealDecision) && e.key !== 'Escape')) return;
       if (e.code === 'Space') {
         e.preventDefault();
         if (st.speed === 0) {
@@ -726,7 +744,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started, anyFullModalOpen, mealDecision, plansOpen, closePlans, watch,
+    started, anyFullModalOpen, mealDecision, plansOpen, closePlans, watch, zoneReview,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -752,6 +770,7 @@ export function App() {
       noHaptics: settings.noHaptics,
       lowPerf: settings.lowPerf,
     };
+    restoreAutopilot(loaded);
     stateRef.current = loaded;
     cameraRef.current = {
       x: loaded.lastCameraX ?? (loaded.width * TILE_SIZE) / 2,
@@ -896,6 +915,14 @@ export function App() {
     }
     sound.play('click');
   }, []);
+
+  function finishZoneEdit(message:string,tool?:ZoneTool) {
+    setZoneReview(null);
+    handleSelectTool(tool??{category:'select'},'orders');
+    if (!tool) void performSave(true);
+    forceUiSync();
+    showToast(message,true);
+  }
 
   const migrating = useRef(false);
   const handleMigrateEcho = useCallback(
@@ -1149,6 +1176,29 @@ export function App() {
     setPlansOpen(true);
   };
   const persistPlan = () => { performSave(true); forceUiSync(); };
+  const runPilot = () => {
+    if (state.gameOver || state.victory || saveConflict || document.hidden) return;
+    sound.unlock();
+    if(!activateAutopilot(state)) {showToast('Autopilot unavailable for this colony.',false);return;}
+    setDismissedProfile(state.pendingEvent?.id);
+    setWelcomeBackMsg(null);
+    modalPausedSpeedRef.current=null;
+    setRaidConfirmOpen(false);
+    setProfileModal(null);
+    setResearchTradeTab(null);
+    setWorldTab(null);
+    setGuideOpen(false);
+    setSettingsOpen(false);
+    setMoreOpen(false);
+    setStoryCardOpen(false);
+    if(plansOpen)closePlans();
+    persistPlan();
+  };
+  const takeColony = () => {
+    stopAutopilot(state);
+    handleSetSpeed(0);
+    persistPlan();
+  };
   const enterWatch = (id: string) => {
     setSelectedPawnIds([]);
     setInspectedStructureTile(null);
@@ -1257,6 +1307,12 @@ export function App() {
       {saveConflict && <SaveConflict id={state.colonyId!} name={state.colonyName} snapshot={state}
         onOpen={handleContinueSlot}
         onExit={()=>{conflicted.current=null; setSaveConflict(false);setStarted(false);}}/>}
+      {zoneReview && <ZoneSheet state={state} review={zoneReview} change={setZoneReview}
+        complete={finishZoneEdit} inspect={point=>{
+          setZoneReview(null);
+          handleSelectTool({category:'select'},'select');
+          setInspectedStructureTile(point);
+        }}/>}
       {/* FULL-BLEED GAME WORLD CANVAS */}
       <GameCanvas
         inputBlocked={anyFullModalOpen}
@@ -1271,6 +1327,9 @@ export function App() {
         showMinimap={!showPlan && !plansOpen && settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
         active={started}
         onStateMutated={forceUiSync}
+        zoneReview={zoneReview}
+        onZoneReview={review=>{setInspectedStructureTile(null);setZoneReview(review);}}
+        onZoneNotice={text=>showToast(text,false)}
         onTileTap={(tx, ty) => {
           const tile = stateRef.current.tiles[ty]?.[tx];
           if (tile?.structure) {
@@ -1459,8 +1518,9 @@ export function App() {
             )}
           </div>
 
-          {/* RIGHT: >=44x44px Time Controls + Audio + Save */}
+          {/* The speed menu also contains Autopilot preferences and the session report. */}
           <div className={`flex items-center shrink-0 ${isNarrow ? 'gap-0.5' : 'gap-1'}`}>
+            {!state.gameOver && !state.victory && <PilotControls s={state} begin={runPilot} stop={takeColony} speed={handleSetSpeed} save={persistPlan}/>}
             <button
               type="button"
               onClick={() => handleSetSpeed(state.speed === 0 ? (state.lastActiveSpeed ?? 1) : 0)}
@@ -1474,24 +1534,6 @@ export function App() {
             >
               {state.speed === 0 ? <Play className="w-4 h-4 fill-current" /> : <Pause className="w-4 h-4" />}
             </button>
-
-            {([1, 2, 3] as const).map((spd) => (
-              <button
-                key={spd}
-                type="button"
-                onClick={() => handleSetSpeed(spd)}
-                aria-label={`Set speed ${spd}x`}
-                className={`min-h-[44px] min-w-[44px] rounded-lg text-xs font-bold rf-nums border transition ${
-                  isNarrow ? 'px-1' : 'px-2'
-                } ${
-                  state.speed === spd
-                    ? 'bg-[#E8AD55]/25 text-[#E8AD55] border-[#E8AD55]'
-                    : 'bg-[#26363B] text-[#AEC0C1] border-[#3E5056]/70 hover:text-[#F1EDE2]'
-                }`}
-              >
-                {spd}×
-              </button>
-            ))}
 
             <button
               type="button"
@@ -1820,7 +1862,7 @@ export function App() {
         {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges) */}
         <div
           style={(showPlan || showCamp) && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
-          className={`pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
+          className={`w-fit max-w-full self-start pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
             isInspectorOpenInLandscape ? 'pr-[344px]' : ''
           }`}
         >
@@ -1911,6 +1953,7 @@ export function App() {
                     </span>
                   ) : null}
                 </div>
+                {newcomer(state,p) && <span className="absolute top-0 left-0 px-1 bg-[#ffcd78] text-[#1c282b] text-[9px] leading-4 font-bold rounded-md" aria-label="New resident">✦ NEW</span>}
                 <span className="text-[11px] font-semibold leading-tight truncate w-full text-center mt-0.5 text-[#F1EDE2]">
                   {p.name}
                 </span>
@@ -2044,7 +2087,7 @@ export function App() {
         {saveToast && !(criticalTriage && isLandscape) && (
           <div
             data-testid="save-toast"
-            className={`pointer-events-auto rounded-xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xl border ${
+            className={`pointer-events-none rounded-xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xl border ${
               saveToast.ok
                 ? 'bg-[#1C282D]/95 border-[#71BD88] text-[#71BD88]'
                 : 'bg-[#B9382F] border-[#F08076] text-white'
@@ -2828,7 +2871,7 @@ export function App() {
 
         {/* LEVEL 1 QUICK INSPECTOR ON PORTRAIT (Stacked cleanly below Story Chip & above Tactical/Dock!) */}
         {!isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
-          <div className="pointer-events-auto w-full max-w-[420px]">
+          <div className={'pointer-events-auto w-full max-w-[420px]'+(isTacticalMode?' rf-battle-person':'')}>
             <ColonistInspector {...inspectorActions}
               onOpenWorld={() => setWorldTab('map')}
               state={state}
@@ -3444,64 +3487,9 @@ export function App() {
           <DefenseCard state={state} refresh={forceUiSync} narrow={isInspectorOpenInLandscape} />
         )}
         {/* TACTICAL RAID MODE BAR */}
-        {isTacticalMode && canMobilize && (
-          <div
-            data-testid="tactical-raid-bar"
-            className={`pointer-events-auto flex items-center gap-1.5 rim-panel rounded-xl px-2 py-1.5 border border-[#E56358]/80 shadow-xl overflow-x-auto ${
-              isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-full'
-            }`}
-          >
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 text-xs font-bold text-[#F08076] rim-display uppercase tracking-wider shrink-0">
-              <ShieldAlert className="w-4 h-4" />
-              {hostiles.length > 0 ? `Combat (${hostiles.length})` : 'Drafted'}
-            </span>
-            <DefenseStatus state={state} refresh={forceUiSync} />
-            <button
-              type="button"
-              onClick={() => {
-                setAllDrafted(state, !anyDrafted);
-                if (!anyDrafted) {
-                  setSelectedPawnIds(colonists.filter((c) => !c.downed && !c.awayOnExpeditionId).map((c) => c.id));
-                }
-                forceUiSync();
-              }}
-              className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 shrink-0 ${
-                anyDrafted ? 'rim-btn-steel' : 'rim-btn-danger'
-              }`}
-            >
-              <Swords className="w-4 h-4" />
-              <span>{anyDrafted ? 'Undraft All' : 'Draft All'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={e => {
-                const controls = e.currentTarget.parentElement;
-                if (!anyDrafted) setAllDrafted(state, true, true);
-                // Reveal the new reserve and critical pause choices on narrow screens.
-                requestAnimationFrame(() => { if (controls) controls.scrollLeft = controls.scrollWidth; });
-                const covered = commandDraftedAutoCover(state);
-                if (!covered) showToast('No reachable cover. Defenders hold their positions.', false);
-                forceUiSync();
-              }}
-              className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold flex items-center gap-1.5 shrink-0"
-            >
-              <Shield className="w-4 h-4" />
-              <span>Auto-Cover</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (anyDrafted) {
-                  commandDraftedRetreat(state);
-                  forceUiSync();
-                }
-              }}
-              className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-semibold shrink-0"
-            >
-              Retreat
-            </button>
-            <RescueControls state={state} refresh={forceUiSync} toast={showToast} showReserve={!criticalTriage?.release} />
-          </div>
+        {isTacticalMode && canMobilize && !anyFullModalOpen && (
+          <CombatOrders state={state} refresh={forceUiSync} toast={showToast} reserve={!criticalTriage?.release}
+            narrow={isInspectorOpenInLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
         )}
 
         {/* FLOATING TOP-LEFT ACTION PILLS (Undo + Quick Pan/Select) & BUILD STRUCTURE INFO CARD */}
@@ -3660,37 +3648,27 @@ export function App() {
 
         {/* CONTEXTUAL SUB-BAR: ORDERS */}
         {dockTab === 'orders' && (
-          <div className="pointer-events-auto w-full max-w-2xl rim-panel rounded-xl p-2 shadow-xl flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {(
-              [
-                { label: 'Chop', icon: Axe, tool: { category: 'orders', action: 'chop' } as ActiveTool },
-                { label: 'Mine', icon: Pickaxe, tool: { category: 'orders', action: 'mine' } as ActiveTool },
-                { label: 'Harvest', icon: Sprout, tool: { category: 'orders', action: 'harvest' } as ActiveTool },
-                { label: 'Hunt', icon: Crosshair, tool: { category: 'orders', action: 'hunt' } as ActiveTool },
-                { label: 'Grow Zone', icon: Layers, tool: { category: 'zones', zone: 'grow' } as ActiveTool },
-                { label: 'Stockpile', icon: Layers, tool: { category: 'zones', zone: 'stockpile' } as ActiveTool },
-                { label: 'Deconstruct', icon: Trash2, tool: { category: 'orders', action: 'deconstruct' } as ActiveTool },
-                { label: 'Cancel', icon: RotateCcw, tool: { category: 'orders', action: 'cancel' } as ActiveTool },
-              ] as const
-            ).map((btn) => {
-              const Icon = btn.icon;
-              const isAct = JSON.stringify(activeTool) === JSON.stringify(btn.tool);
-              return (
-                <button
-                  key={btn.label}
-                  type="button"
-                  onClick={() => handleSelectTool(btn.tool, 'orders')}
-                  className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 border transition ${
-                    isAct
-                      ? 'bg-[#E8AD55] text-[#11191C] border-[#F6CA80]'
-                      : 'bg-[#26363B] text-[#F1EDE2] border-[#3E5056]/70 hover:border-[#AEC0C1]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{btn.label}</span>
-                </button>
-              );
+          <div className="zone-orders rim-panel shadow-xl pointer-events-auto" role="group" aria-label="Orders and zones">
+            {([
+              { label:'Chop', icon:Axe, tool:{category:'orders',action:'chop'} },
+              { label:'Mine', icon:Pickaxe, tool:{category:'orders',action:'mine'} },
+              { label:'Harvest', icon:Sprout, tool:{category:'orders',action:'harvest'} },
+              { label:'Hunt', icon:Crosshair, tool:{category:'orders',action:'hunt'} },
+              { label:'Cancel', icon:RotateCcw, tool:{category:'orders',action:'cancel'} },
+              { label:'Grow Zone', icon:Layers, tool:{category:'zones',zone:'grow'} },
+              { label:'Stockpile', icon:Warehouse, tool:{category:'zones',zone:'stockpile'} },
+              { label:'Clear Zone', icon:Eraser, tool:{category:'zones',zone:'clear'} },
+              { label:'Deconstruct', icon:Trash2, tool:{category:'orders',action:'deconstruct'} },
+            ] as const).map(({label,icon:Icon,tool})=>{
+              const selected=activeTool.category==='zones' && tool.category==='zones'
+                ? activeTool.zone===tool.zone : JSON.stringify(activeTool)===JSON.stringify(tool);
+              const resizing=selected && activeTool.category==='zones' && activeTool.resize;
+              return <button key={label} type="button" aria-pressed={selected}
+                onClick={()=>handleSelectTool(tool,'orders')}>
+                <Icon aria-hidden/><span>{resizing ? activeTool.zone==='clear'?'Trim':'Expand' : label}</span>
+              </button>;
             })}
+            <ZoneUndo state={state} complete={finishZoneEdit}/>
           </div>
         )}
 
@@ -4254,8 +4232,10 @@ export function App() {
       )}
 
       {/* ARRIVAL / VISITOR & RAID NEGOTIATION MODALS */}
-      {hasBlockingDecision && (
+      {(hasBlockingDecision || (delegatedSession && state.pendingEvent?.kind==='traveler_offer' &&
+        state.pendingEvent.id!==dismissedProfile)) && (
         <EventDecisionModal
+          onAuto={runPilot}
           event={state.pendingEvent}
           raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
           colonySilver={state.resources.silver}

@@ -1,3 +1,4 @@
+import { reviewQuarry, releaseQuarry, type Quarry } from './quarry';
 import { campAnchor, getColonyIndex, markGridDirty } from '../colonyIndex';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
@@ -16,6 +17,7 @@ type FieldReport = {
   weapon:Pawn['weapon']; x:number; y:number; reachedBase:boolean; informed?:string;
 };
 export type Readiness = {
+  quarry?:Quarry; stoneCheck?:number; previousMiner?:string; stopStone?:string; stoneBlock?:string;
   next:number; session:number; steel:number; wood:number; report?:FieldReport;
   order?: {builder:string; plan:string; decision:string; target?:string; item:string; due:number; knownBy:string[]};
   mine?: {power?:'battery'|'solar_panel'; x:number; y:number; decision:string; plan:string};
@@ -29,6 +31,8 @@ function ledger(s:GameState) {
   const log=s.living!;
   const book=log.readiness ??= {next:0,session:log.sessions,steel:0,wood:0};
   if(book.session!==log.sessions){
+    releaseQuarry(s,book);
+    delete book.stoneBlock; delete book.stopStone; delete book.previousMiner; book.stoneCheck=0;
     delete book.order; delete book.mine; delete book.stopMining; delete book.oreBlock; book.marked=0;
     book.next=0; book.session=log.sessions; book.steel=0; book.wood=0;
   }
@@ -79,10 +83,12 @@ export function releaseOutfit(s:GameState) {
   delete book.order;
   delete book.oreBlock;
   releaseMiningTrip(s,book);
+  releaseQuarry(s,book);
 }
 
 export function reviewMiningPermission(s:GameState) {
   const book=s.living?.readiness, at=book?.mine;
+  if(book && handsFreeActive(s))reviewQuarry(s,book,true);
   if(!book || !at || !s.autonomy || !handsFreeActive(s))return;
   const c=base(s), policy=s.autonomy.policy;
   if(Math.hypot(at.x-c.x,at.y-c.y)>Math.min(policy.radius,outfitLimits.radius) ||
@@ -96,9 +102,11 @@ function releaseMiningTrip(s:GameState,book:Readiness) {
   const at=book.mine;
   if(!at)return;
   const tile=s.tiles[at.y]?.[at.x];
-  if(tile?.designation==='mine' && tile.natural==='steel_ore'){
-    tile.designation='none';
-    markGridDirty(s);
+  if(tile?.natural!=='rock'){
+    if(tile?.designation==='mine'){
+      tile.designation='none';
+      markGridDirty(s);
+    }
     for(const p of s.pawns)if(p.job.type==='mine' && !p.drafted &&
       p.job.targetX===at.x && p.job.targetY===at.y){
       p.path=[];p.job={type:'idle',label:'Orders ended'};
@@ -141,14 +149,14 @@ function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number, p
   }
   // Give reachable manual orders first use of the miner. A buried, sealed
   // order stays untouched, but must not suppress every other ore run.
-  if(getColonyIndex(s).designations.mine.some(t=>canColonyReach(s,miner.x,miner.y,t.x,t.y,true)))return;
+  if(getColonyIndex(s).designations.mine.some(t=>t.natural==='steel_ore'&&canColonyReach(s,miner.x,miner.y,t.x,t.y,true)))return;
   const c=base(s), veins:Tile[]=[];
   const dist=(t:Tile)=>Math.hypot(c.x-t.x,c.y-t.y);
   for(let y=Math.max(0,c.y-radius);y<=Math.min(s.height-1,c.y+radius);y++)
     for(let x=Math.max(0,c.x-radius);x<=Math.min(s.width-1,c.x+radius);x++){
       const t=s.tiles[y][x];
       if(t.natural==='steel_ore'&&!t.structure&&!t.blueprint&&!t.fire&&t.designation==='none'&&
-        t.zone==='none'&&dist(t)<=radius)veins.push(t);
+        t.zone==='none'&&!t.zonePolicy&&dist(t)<=radius&&canColonyReach(s,miner.x,miner.y,t.x,t.y,true))veins.push(t);
     }
   for(const t of veins.sort((a,b)=>dist(a)-dist(b)).slice(0,6)){
     const route=findPath(s,miner.x,miner.y,t.x,t.y,{adjacentOk:true,maxIterations:420});
@@ -176,11 +184,21 @@ function seekOre(s:GameState, book:Readiness, residents:Pawn[], radius:number, p
 // Nothing is equipped here. Guards sign equipment out for an incident.
 export function reviewReadiness(s:GameState){
   if(!handsFreeActive(s)||!s.autonomy)return;
+  const book=ledger(s);
+  reviewQuarry(s,book);
+  if(book.mine){
+    const job=book.mine,t=s.tiles[job.y]?.[job.x];
+    if(!t || t.designation!=='mine' || t.natural!=='steel_ore' || t.fire || t.structure ||
+      t.blueprint || t.zone!=='none' || t.zonePolicy || (job.power && !s.autonomy.projects.some(
+        p=>p.goal===job.power && !p.paid && p.status==='blocked' && !p.deferred))) {
+      releaseMiningTrip(s,book);
+      book.next=0;
+    }
+  }
   if(s.defense||s.pendingRaidNegotiation){
     if(s.living?.readiness?.order)delete s.living.readiness.order;
     return;
   }
-  const book=ledger(s);
   if(s.gameTime<book.next)return;
   const order=book.order;
   if(order && s.gameTime<order.due)return;

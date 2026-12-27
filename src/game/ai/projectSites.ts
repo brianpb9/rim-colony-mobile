@@ -14,7 +14,7 @@ const bed = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'bed' as c
 export const housingShape = (housing?: 'cabin' | 'bed') =>
   housing === 'bed' ? bed : housing === 'cabin' ? cabin : dorm;
 const desk = { width: 1, height: 1, cells: [{ dx: 0, dy: 0, structure: 'research_bench' as const }] };
-const shapes = { dorm, cabin, bed, desk, cooler:desk, heater:bed, table:desk, campfire:bed,
+const shapes = { dorm, cabin, bed, desk, cooler:desk, stove:desk, heater:bed, table:desk, campfire:bed,
   farm: { width:2, height:2, cells:[] }, solar_panel:desk, battery:desk, sandbag:bed };
 type PointOffset = {dx:number;dy:number};
 const doors: Partial<Record<Goal, PointOffset>> = {
@@ -150,7 +150,7 @@ function vacant(q: Survey, goal: Goal, x: number, y: number) {
   for (let row = y; row < y + shape.height; row++) {
     for (let col = x; col < x + shape.width; col++) {
       const t = q.s.tiles[row][col];
-      if (goal === 'farm' && t.terrain === 'sand') return false;
+      if (goal === 'farm' && (t.terrain === 'sand' || t.zonePolicy === 'cleared')) return false;
       if (goal !== 'table' && [[0,1],[0,-1],[1,0],[-1,0]].some(([dx,dy])=>{
         const n=q.s.tiles[row+dy]?.[col+dx];
         return n?.structure?.type==='table' || n?.blueprint?.structure==='table';

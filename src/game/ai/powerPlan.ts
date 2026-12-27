@@ -1,9 +1,9 @@
 import { isTileWalkable } from '../pathfinding';
 import { withinArea } from './projectSites';
-import { SECONDS_PER_DAY } from '../constants';
+import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getColonyIndex } from '../colonyIndex';
 import { getColonyPower } from '../engine';
-import type { GameState } from '../types';
+import type { GameState, Pawn, Tile } from '../types';
 import { effect } from './deliberation';
 import { handsFreeActive } from './living';
 import type { Project } from './planTypes';
@@ -51,7 +51,7 @@ export function checkGridUse(s: GameState, p: Project) {
 // progress, placing a structure on a person, or taking over a manual job.
 export function makeRoomForPower(s: GameState, p: Project) {
   if (p.status !== 'building' || !p.site || !p.paid || p.decision !== 'delegate' ||
-      (p.goal !== 'battery' && p.goal !== 'solar_panel') ||
+      (p.goal !== 'battery' && p.goal !== 'solar_panel' && p.goal!=='stove') ||
       !handsFreeActive(s) || s.gameTime - (p.approvedAt ?? s.gameTime) < 8) return;
   const {x,y} = p.site;
   const worker = s.pawns.find(c => c.faction==='colony' && !c.dead && !c.downed && !c.drafted &&
@@ -69,4 +69,48 @@ export function makeRoomForPower(s: GameState, p: Project) {
     worker.job={type:'move',label:'Making room for construction',targetX:nx,targetY:ny};
     return;
   }
+}
+
+// New throughput is useful after repeated cooking and a raw surplus.
+// Protect the same steel cushion as gear and the whole timber target.
+// Keep enough discharge capacity for the existing loads and one stove.
+export function kitchenOpportunity(s:GameState) {
+  const policy=s.autonomy?.policy;
+  if(!policy || !handsFreeActive(s) || !s.research.unlocked.electricity || s.defense ||
+     s.pendingRaidNegotiation || s.weather.type==='solar_flare' || s.stats.mealsCooked<4)return false;
+  const stove=STRUCTURES.stove;
+  if(s.resources.steel-(stove.cost.steel??0)<30 ||
+     s.resources.wood-(stove.cost.wood??0)<Math.max(policy.woodTarget,policy.reserve))return false;
+  const crew=s.pawns.filter(p=>p.faction==='colony'&&!p.dead&&!p.awayOnExpeditionId);
+  if(!crew.some(p=>!p.downed && p.roles.cook && p.priorities?.cook!==0) ||
+    s.resources.meal<crew.length*2 || s.resources.raw_food<crew.length*2)return false;
+  const idx=getColonyIndex(s),n=idx.structureCounts;
+  if(!n.battery || !n.solar_panel || n.stove || idx.blueprints.some(t=>t.blueprint?.structure==='stove'))return false;
+  const power=getColonyPower(s);
+  return power.powered && power.demand+(stove.powerUse??0)<=Math.min(420*n.solar_panel,320*n.battery);
+}
+
+// A completed blueprint is not a meal. Credit the kitchen only after
+// the cook has actually converted ingredients while power was available.
+export function recordStoveMeal(s:GameState,pawn:Pawn,t:Tile) {
+  if(t.structure?.type!=='stove')return;
+  const project=s.autonomy?.projects.find(p=>p.goal==='stove' && p.paid &&
+    p.site?.x===t.x && p.site.y===t.y && (p.status==='operational' || p.status==='used'));
+  if(!project)return;
+  project.stoveMeals=(project.stoveMeals??0)+1;
+  if(project.usedBy.includes(pawn.id))return;
+  project.usedBy.push(pawn.id);
+  project.status='used';
+  effect(s,project,pawn,'stove',pawn.name+' used the electric stove. One meal ready.',
+    (s.resources.meal-1)+' meals',s.resources.meal+' meals',t);
+}
+
+// Undo, explicit blueprint cancellation and completed deconstruction are
+// player decisions. Damage to an appliance never goes through this path.
+export function withdrawAppliance(s:GameState,t:Tile) {
+  const a=s.autonomy, goal=t.blueprint?.structure??t.structure?.type;
+  if (!a || (goal!=='solar_panel' && goal!=='battery' && goal!=='stove'))return;
+  (a.withdrawn??={})[goal]=true;
+  const project=a.projects.find(p=>p.goal===goal && p.site?.x===t.x && p.site.y===t.y);
+  if(project)project.siteWithdrawn=true;
 }

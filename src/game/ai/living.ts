@@ -72,7 +72,7 @@ export function handsFreeActive(s: GameState): boolean {
   return grants.has(s) && handsFreeAvailable(s);
 }
 export function startHandsFree(s: GameState, options?: {tribute?:boolean}): boolean {
-  if (!handsFreeAvailable(s) || !s.autonomy || s.pendingEvent?.kind==='traveler_offer') return false;
+  if (!handsFreeAvailable(s) || !s.autonomy) return false;
   if (grants.has(s)) return true;
   const log = journal(s);
   grants.set(s, 'mandate-' + (++log.sessions));
@@ -120,7 +120,8 @@ export function releaseSessionWork(s:GameState) {
   for (const p of s.pawns) {
     const digging=p.job.type==='bury' && p.job.earthGrave;
     const foraging=p.job.type==='harvest' && p.job.shiftPlan?.startsWith('forage-');
-    if (!digging && !foraging) continue;
+    const sewing=p.job.type==='tailor' && p.job.tailoring?.automatic;
+    if (!digging && !foraging && !sewing) continue;
     p.path=[];
     p.job={type:'idle',label:'Idle'};
     p.idleWaitUntil=0;
@@ -150,6 +151,7 @@ export function releaseSessionWork(s:GameState) {
   a.nextCheck=0;
 }
 export function endHandsFree(s: GameState) {
+  if (s.autopilot) s.autopilot.enabled=false;
   revokeTribute(s);
   if (grants.delete(s)) {
     endEmergencyOrders(s);

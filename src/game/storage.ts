@@ -120,6 +120,7 @@ export type CompactTile = [
   blueprint?: Blueprint | 0,
   fire?: number,
   filth?: number,
+  zonePolicy?: Tile['zonePolicy'],
 ];
 
 export type LegacyEndingType = 'escaped' | 'fallen' | 'abandoned' | 'active';
@@ -349,6 +350,7 @@ export function encodeTiles(tiles: Tile[][]): CompactTile[][] {
       const filth = tile.filth && tile.filth > 0 ? tile.filth : 0;
 
       const tuple: CompactTile = [t, n, nhp, cg, z, d, s, b, fire, filth];
+      if (tile.zonePolicy) tuple[10] = tile.zonePolicy;
       // Strip trailing default/empty slots so plain tiles serialize as `[0]`
       while (tuple.length > 1 && tuple[tuple.length - 1] === 0) {
         tuple.pop();
@@ -398,6 +400,8 @@ export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
           structure: cell.structure ? { ...cell.structure } : null,
           blueprint: cell.blueprint ? { ...cell.blueprint } : null,
         };
+        if (cell.zonePolicy === 'paused' || cell.zonePolicy === 'cleared' ||
+            cell.zonePolicy === 'lastHarvest') tile.zonePolicy = cell.zonePolicy;
         if (typeof cell.fire === 'number' && cell.fire > 0) tile.fire = cell.fire;
         if (typeof cell.filth === 'number' && cell.filth > 0) tile.filth = cell.filth;
         outRow[x] = tile;
@@ -459,6 +463,8 @@ export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
         blueprint,
       };
 
+      const policy = tuple[10];
+      if (policy === 'paused' || policy === 'cleared' || policy === 'lastHarvest') tile.zonePolicy = policy;
       const rawFire = tuple[8];
       if (typeof rawFire === 'number' && rawFire > 0) {
         tile.fire = rawFire;
@@ -646,6 +652,14 @@ export function migrateGameState(parsed: GameState): GameState {
   if (!parsed.memorials) parsed.memorials = [];
   if (!parsed.discoveryFlags) parsed.discoveryFlags = {};
   if (!parsed.undoStack) parsed.undoStack = [];
+  // Zone history is independent of construction refunds. Ignore a malformed
+  // optional history rather than rejecting an otherwise playable old colony.
+  if (parsed.zoneUndo!==undefined && (!Array.isArray(parsed.zoneUndo) || parsed.zoneUndo.length>8 ||
+      parsed.zoneUndo.some(batch=>!Array.isArray(batch) || !batch.length || batch.length>parsed.width*parsed.height ||
+        batch.some(entry=>!Array.isArray(entry) || !Number.isSafeInteger(entry[0]) || entry[0]<0 ||
+          entry[0]>=parsed.width*parsed.height || !['none','grow','stockpile'].includes(entry[1]) ||
+          (entry[2]!==undefined && !(entry[1]==='none' ? entry[2]==='cleared' :
+            entry[2]==='paused' || entry[1]==='grow' && entry[2]==='lastHarvest')))))) delete parsed.zoneUndo;
   if (parsed.saveRevision === undefined) parsed.saveRevision = 1;
 
   if (!parsed.research.progress) {

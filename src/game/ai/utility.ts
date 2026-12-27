@@ -1,3 +1,7 @@
+import { deskStatus, researchOnly, scholarsDesk } from './scholar';
+import { quarryRoute } from './quarry';
+import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
+import { sewingLabel, startTailoring, tailoringOrder, warmth } from '../character/wardrobe';
 import { unburiedResident, startBurial } from './burial';
 import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
@@ -10,6 +14,7 @@ import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
 import { dispatch, rankCare, recovering, urgentPatient } from './rescue';
 import { projectOnHold } from './projectWork';
+import { hasStorage } from '../zones';
 import { readyToHarvest } from '../harvest';
 import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
@@ -567,7 +572,7 @@ export function chooseUtilityJob(
 
   // 5. SELF-PRESERVATION: WARM UP IN COLD (O(H) heat check via idx.heatTiles!)
   const indoors = isTileEnclosed(state, pawn.x, pawn.y);
-  if (ambientTemp <= (pawn.origin?.limitation === 'frost_sensitive' ? 7 : 3) && !indoors && idx.heatTiles.length > 0) {
+  if (ambientTemp + warmth(pawn) <= (pawn.origin?.limitation === 'frost_sensitive' ? 7 : 3) && !indoors && idx.heatTiles.length > 0) {
     let nearHeat = false;
     let closestHeat = idx.heatTiles[0];
     let closestHeatDist = Infinity;
@@ -616,7 +621,9 @@ export function chooseUtilityJob(
     candidates.push({
       jobType: 'bury',
       label: 'Burial',
-      score: 70,
+      // A prepared marker and the physical burden of decay outweigh
+      // routine work. Emergency food, treatment and safety still win.
+      score: pawn.rest<26 || pawn.food<36 ? 70 : 88,
       reason: 'laying a fallen colonist to rest',
       apply: () => startBurial(state, pawn),
     });
@@ -762,18 +769,30 @@ export function chooseUtilityJob(
     }
   }
 
+  const sewing = tailoringOrder(state,pawn,ambientTemp);
+  if (sewing) {
+    candidates.push({
+      jobType:'tailor',
+      label:sewingLabel(sewing),
+      score:sewing.automatic ? (ambientTemp<=9?70:57) : 75,
+      reason:!sewing.automatic?'player sewing order':sewing.pattern==='store'?'too warm for a coat':
+        sewing.pattern==='mend'?'repair worn clothing':'a warmer layer for cold weather',
+      apply:()=>startTailoring(state,pawn,sewing),
+    });
+  }
+
   // 7b. COOK (Only powered stoves or campfires!)
   const cookPrio = getRolePriority(pawn, 'cook');
   const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
   if (cookPrio > 0 && state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < Math.max(8, colonistCount * 5)) {
     const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
     const campfires = idx.structureTiles.campfire ?? [];
-    const kitchen = nearestFromList(
-      [...poweredStoves, ...campfires],
-      pawn.x,
-      pawn.y,
-      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-    );
+    // Up to three extra walking steps can pay for themselves during
+    // stove cooking. If the stove is occupied or offline, keep the fire.
+    const kitchens=[...poweredStoves,...campfires].filter(t=>!t.fire && t.designation!=='deconstruct' &&
+      !isTileClaimedByOther(state,pawn.id,t.x,t.y));
+    const cost=(t:Tile)=>dist(pawn.x,pawn.y,t.x+.5,t.y+.5)-(t.structure?.type==='stove'?3:0);
+    const kitchen = kitchens.sort((a,b)=>cost(a)-cost(b)).find(t=>canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true));
     if (kitchen && kitchen.structure) {
       const lowFood = state.resources.meal < colonistCount * 2;
       const lowFoodBoost = lowFood ? 14 : 0;
@@ -816,14 +835,28 @@ export function chooseUtilityJob(
     }
   }
 
+  if (state.weaponOrders?.items?.length && buildPrio > 0) {
+    const order = availableWeaponOrder(state, pawn);
+    if (order) candidates.push({
+      jobType: 'craft_weapon',
+      label: 'Crafting at the table',
+      score: 82 - buildPrio,
+      reason: 'player armory order',
+      apply: () => startWeaponOrder(state, pawn, order.id),
+    });
+  }
+
   // 7c. MINE & CHOP
+  const quarry=handsFreeActive(state)?state.living?.readiness?.quarry:undefined;
   const minePrio = getRolePriority(pawn, 'miner');
   if (minePrio > 0) {
+    const assigned = quarry?.worker===pawn.id ? state.tiles[quarry.y]?.[quarry.x] : undefined;
     const mineT = nearestFromList(
-      idx.designations.mine,
+      assigned ? [assigned] : idx.designations.mine,
       pawn.x,
       pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
+        (assigned || !quarry || t.x!==quarry.x || t.y!==quarry.y) &&
         (idx.designations.mine.length<2 || !handsFreeActive(state) ||
           canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true))
     );
@@ -832,7 +865,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'mine',
         label: 'Mining',
-        score:
+        score: assigned ? 87 :
           priorityScore(minePrio) +
           pawn.skills.mining * 1.0 +
           mentorMine.bonus +
@@ -840,20 +873,20 @@ export function chooseUtilityJob(
           heavyPenalty -
           d * 0.25 +
           workSchedMod,
-        reason: joinReason(
+        reason: assigned ? 'the sandbag crew needs stone for cover' : joinReason(
           `mining order marked and Mine priority is ${minePrio}`,
           mentorMine.note,
           protestingPromise ? 'Protesting broken promise (-22)' : ''
         ),
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, mineT.x, mineT.y, {
+          const path = assigned ? quarryRoute(state,pawn,mineT) : findPath(state, pawn.x, pawn.y, mineT.x, mineT.y, {
             adjacentOk: true,
             faction: 'colony',
           });
-          if (path.length === 0 && d > 1.8) return false;
+          if (!path || (path.length === 0 && d > 1.8)) return false;
           pawn.path = path;
           pawn.job = {
-            type: 'mine',
+            type: 'mine', shiftPlan:assigned?quarry?.plan:undefined,
             targetX: mineT.x,
             targetY: mineT.y,
             label: mineT.natural === 'steel_ore' ? 'Mining Steel' : 'Mining Stone',
@@ -919,7 +952,7 @@ export function chooseUtilityJob(
     const emptyPantry = handsFreeActive(state) && state.resources.raw_food < 2 &&
       state.resources.meal <= mealHeld(state);
     const harvT = nearestFromList(
-      [...idx.designations.harvest.filter(readyToHarvest), ...idx.growTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
+      [...idx.designations.harvest.filter(readyToHarvest), ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
       pawn.x,
       pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
@@ -1073,34 +1106,28 @@ export function chooseUtilityJob(
   if (resPrio > 0 && desks.length > 0) {
     chooseStudy(state,pawn);
     if (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
-      const desk = nearestFromList(
-        desks,
-        pawn.x,
-        pawn.y,
-        (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-      );
-      if (desk) {
+      const claim = scholarsDesk(state,pawn);
+      if (claim) {
+        const {desk,path,owner}=claim;
+        const focused=researchOnly(pawn);
         const techName =
           TECH_TREE.find((t) => t.id === state.research.activeTech)?.name ?? 'Tech';
         candidates.push({
           jobType: 'research',
           label: 'Research',
-          score:
-            priorityScore(resPrio) +
-            pawn.skills.intellectual * 1.3 +
-            mentorResearch.bonus +
-            workSchedMod,
+          score: Math.max(focused ? 81 : 0, priorityScore(resPrio) +
+            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod),
           reason: joinReason(
+            focused ? 'Research is my only assigned work. Studying '+techName :
             `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
             mentorResearch.note
           ),
           apply: () => {
-            const path = findPath(state, pawn.x, pawn.y, desk.x, desk.y, {
-              adjacentOk: true,
-              faction: 'colony',
-            });
-            const d = dist(pawn.x, pawn.y, desk.x + 0.5, desk.y + 0.5);
-            if (path.length === 0 && d > 1.8) return false;
+            if(owner) {
+              owner.path=[];
+              owner.job={type:'idle',label:'Handing over the desk'};
+              owner.idleWaitUntil=0;
+            }
             pawn.path = path;
             pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching' };
             return true;
@@ -1117,7 +1144,7 @@ export function chooseUtilityJob(
       idx.stockpileTiles.length > 0
         ? nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
             const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
-            return Boolean(t && t.zone !== 'stockpile' && !isItemClaimedByOther(state, gi.id, pawn.id));
+            return Boolean(t && t.zone !== 'stockpile' && !isItemClaimedByOther(state, gi.id, pawn.id) && hasStorage(state,gi));
           })
         : null;
     if (looseItem) {
@@ -1424,6 +1451,15 @@ export function chooseUtilityJob(
     }
   }
 
+  // During a simultaneous shortage protect the first food run, and
+  // leave the next two capable workers to recover building materials.
+  if(quarry && quarry.food && state.resources.meal===0 && state.resources.raw_food<2) {
+    const food=state.pawns.find(c=>c.id===quarry.food && !c.dead && !c.downed && !c.drafted);
+    if(food && (food.job.type==='idle' || food.job.type==='harvest')){
+      for(const c of candidates)if(c.jobType==='harvest' && pawn!==food &&
+        (quarry.worker===pawn.id || quarry.wood===pawn.id))c.score=Math.min(c.score,80);
+    }
+  }
   // Keep emergency care and fire response eligible. The decision trace
   // should also exclude work that cannot run until the colonist recovers.
   for (let i = candidates.length - 1; i >= 0; i--) {
@@ -1450,7 +1486,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
   if (pawn.downed) return ['Incapacitated — needs rescue and tending by a colony doctor.'];
   if (!isAtCamp(pawn)) return ['Currently away on a World Map expedition.'];
   if (pawn.drafted) {
-    reasons.push('Drafted for manual combat orders — undraft to resume autonomous colony work.');
+    reasons.push('Under combat orders. Choose Back to Work to release this fighter.');
   }
   if (pawn.mentalBreakUntil > state.gameTime) {
     reasons.push(`Experiencing a mental break (${(pawn.mentalBreakType ?? 'stress').replace('_', ' ')}).`);
@@ -1511,6 +1547,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
 
   // Role & material checks
   const allRoles: RoleType[] = ['builder', 'miner', 'grower', 'cook', 'doctor', 'hauler', 'researcher'];
+  if(researchOnly(pawn)) reasons.push(deskStatus(state,pawn));
   const enabledRoles = allRoles.filter((r) => getRolePriority(pawn, r) > 0);
   if (enabledRoles.length === 0) {
     reasons.push('All work roles are turned off in Work Priorities.');
@@ -1552,7 +1589,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
     (idx.designations.chop.length > 0 ||
       idx.designations.harvest.some(readyToHarvest) ||
       (state.season !== 'winter' && idx.growTiles.some((t) => t.natural === 'none' && !t.structure && !t.blueprint)) ||
-      idx.growTiles.some((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1));
+      idx.harvestTiles.some((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1));
   const hasHaulOrders =
     getRolePriority(pawn, 'hauler') > 0 &&
     ((idx.stockpileTiles.length > 0 &&

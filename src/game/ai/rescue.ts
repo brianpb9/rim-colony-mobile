@@ -209,7 +209,7 @@ export function releaseMedic(s: GameState) {
   if (!medic) return;
   takePlayerControl(s, medic);
   medic.drafted = false;
-  medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
+  medic.assault = medic.approachAt = medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
   medic.job = {type: 'idle', label: 'Rescue standby'};
   medic.path = [];
   rescueWatch(s).reserveId = medic.id;
@@ -278,7 +278,7 @@ export function assessRescue(s: GameState, patient: Pawn, automatic = false, onl
 function assign(s: GameState, patient: Pawn, {medic, path}: Dispatch, reason: string, manual: boolean) {
   if (medic.drafted) {
     medic.drafted = false;
-    medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
+    medic.assault = medic.approachAt = medic.draftTargetX = medic.draftTargetY = medic.draftAttackId = undefined;
     rescueWatch(s).reserveId = medic.id;
   }
   medic.path = path;

@@ -1,3 +1,5 @@
+import { getPawnImpairment } from '../game/engine';
+import { getRoomAt } from '../game/colonyIndex';
 import { residents } from '../game/world/leadership';
 import { restJobLabel } from '../game/character/rest';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -112,20 +114,19 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
         p.roles.researcher &&
         (p.priorities?.researcher ?? 2) > 0
     );
-    const activelyResearching = researchers.filter((p) => p.job.type === 'research');
+    const activelyResearching = researchers.filter(p => {
+      if(p.job.type!=='research' || !state.research.activeTech || state.research.unlocked[state.research.activeTech]) return false;
+      const {targetX:x,targetY:y}=p.job;
+      return x!=null && y!=null && state.tiles[y]?.[x]?.structure?.type==='research_bench' &&
+        Math.hypot(p.x-x-.5,p.y-y-.5)<=1.55;
+    });
     const deskCount = countBuiltStructure(state, 'research_bench');
-    const edictMult = state.activeEdict === 'overtime' ? 1.25 : 1.0;
-    const powerMult = power.powered ? 1.35 : 1.0;
-
-    // Matches engine research work pacing (~0.8 + intellect*0.14 per active bench scholar)
-    const activeSlots = activelyResearching.length > 0 ? activelyResearching : researchers.slice(0, deskCount);
-    const perSecond =
-      deskCount === 0
-        ? 0
-        : activeSlots.reduce((sum, p) => {
-            const traitMult = p.trait === 'Industrious' ? 1.3 : p.trait === 'Lazy' ? 0.8 : 1.0;
-            return sum + (0.85 + p.skills.intellectual * 0.14) * traitMult * edictMult * powerMult;
-          }, 0);
+    const perSecond=activelyResearching.reduce((sum,p)=>{
+      const trait=p.trait==='Industrious'?1.3:p.trait==='Lazy'?0.8:1;
+      const work=trait*(state.activeEdict==='overtime'?1.25:1)*(p.hasBionic?1.3:1)*getPawnImpairment(p).workMult;
+      const lab=getRoomAt(state,p.job.targetX!,p.job.targetY!)?.kind==='lab'?1.18:1;
+      return sum+(0.26+p.skills.intellectual*0.032)*work*(power.powered?1.25:0.85)*lab;
+    },0);
 
     return {
       assignedCount: researchers.length,
@@ -295,7 +296,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     </div>
                     <div className="text-[11px] text-[#AEC0C1] rf-nums">
                       {hasDesk
-                        ? `${scholarMetrics.deskCount} Research Desk${scholarMetrics.deskCount > 1 ? 's' : ''} · ${scholarMetrics.workingCount} researching (${scholarMetrics.assignedCount} assigned)${scholarMetrics.poweredBonus ? ' · +35% Grid Power Bonus' : ''}`
+                        ? `${scholarMetrics.deskCount} Research Desk${scholarMetrics.deskCount > 1 ? 's' : ''} · ${scholarMetrics.workingCount} researching (${scholarMetrics.assignedCount} assigned)${scholarMetrics.poweredBonus ? ' · Grid powered' : ' · Slower without power'}`
                         : 'Build a Research Desk (Build → Tech → Desk) to begin generating Research Points.'}
                     </div>
                   </div>

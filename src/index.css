@@ -354,3 +354,47 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
   }
   .rf-play-hud > :first-child button > svg:only-child { width:18px; height:18px; }
 }
+
+/* The time controls share a single row even at 320 px. */
+.rf-auto-button,.rf-auto-clock {
+  border:1px solid #536565; border-radius:10px; min-height:44px; font-size:12px;
+  font-weight:700; display:flex; align-items:center; justify-content:center;
+}
+.rf-auto-button {
+  width:94px; flex-direction:column; color:#302213;
+  background:linear-gradient(#ffd38a,#e6a142); border-color:#ffd585;
+}
+.rf-auto-button strong { display:flex; align-items:center; gap:4px; }
+.rf-auto-button span {font-size:10px}
+.rf-auto-on {background:#193d39;color:#b0ecce;border-color:#5baf97}
+.rf-auto-clock {width:44px; color:#f1ede2; background:#26363b}
+.rf-auto-sheet {
+  position:absolute;z-index:55;right:max(.5rem,var(--sar));top:calc(var(--sat) + 62px);
+  width:min(326px,calc(100vw - 16px)); max-height:calc(100dvh - var(--sat) - var(--sab) - 84px);
+  overflow:auto;overscroll-behavior:contain; padding:12px 14px; border-radius:16px;
+  border:1px solid #69726a; box-shadow:0 12px 40px #0009;
+  color:#d9e8e5; background:#1b292efc; font-size:13px; line-height:1.4;
+}
+.rf-auto-sheet header {display:flex;align-items:center;justify-content:space-between}
+.rf-auto-sheet header button {max-width:44px}
+.rf-auto-sheet p,.rf-auto-sheet label {margin-block:8px}
+.rf-auto-sheet h3 {font-weight:700;color:#f7c36e;margin-top:12px}
+.rf-auto-sheet button {
+  min-height:44px;width:100%;border-radius:9px;display:grid;place-items:center;
+  background:#283b41;border:1px solid #44565a;font-weight:bold;
+}
+.rf-auto-sheet button[aria-pressed=true]{background:#efb45b;color:#152329}
+@media(max-width:359px) {
+  .rf-auto-button {width:79px;font-size:11px}
+  .rf-auto-button span {font-size:9px}
+}
+.rf-fight {position:relative;width:min(100%,560px);padding:6px 6px 4px;border:1px solid #c46153;border-radius:15px;box-shadow:0 5px 18px #0005}
+.rf-fight-side {align-self:start;max-width:calc(100% - 344px)}
+.rf-fight-main {display:grid;grid-template-columns:1.08fr 1.08fr 1fr 1.1fr 44px;gap:4px}
+.rf-fight-main button, .rf-fight-extra button {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:46px;min-width:0;padding:3px 1px;border-radius:9px;font-size:clamp(10px,2.9vw,12px);font-weight:750;line-height:1.12}
+.rf-fight-main button:disabled {opacity:.55}
+.rf-fight-line {font-size:11px;line-height:1.25;text-align:center;margin:4px 0 1px;color:#e5dac8}
+.rf-fight-extra {position:absolute;right:0;bottom:calc(100% + 5px);width:100%;max-height:min(220px,40vh);overflow:auto;background:#172529;border:1px solid #6f7c78;border-radius:14px;padding:10px;font-size:12px;color:#e4e2d5}
+.rf-fight-extra p {margin-bottom:8px}
+.rf-fight-extra button {flex:1;min-width:100px;padding:4px 8px}
+.rf-battle-person > :first-child {max-height:min(44dvh,calc(100dvh - 300px - var(--sat) - var(--sab)));overflow-y:auto}

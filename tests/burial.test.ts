@@ -1,4 +1,4 @@
-import { startBurial, stepBurial } from '../src/game/ai/burial';
+import { startBurial, stepBurial, updateBurials } from '../src/game/ai/burial';
 import { endHandsFree, startHandsFree } from '../src/game/ai/living';
 import { chooseUtilityJob } from '../src/game/ai/utility';
 import { getColonyIndex, isTileEnclosed, markGridDirty } from '../src/game/colonyIndex';
@@ -285,6 +285,70 @@ export function runBurialTests() {
       check(body.buried && graves(s).length===1 && graves(s)[0].structure?.buriedName===body.name,
         'full simulation schedules, carries, digs and finishes once without commands');
     }
-    return {assertions,detail:'Physical carry, graves and interrupted funerals'};
+    {
+      const {s,porter,body,other}=camp(false,false);
+      const odor=(p:Pawn)=>p.thoughts.filter(t=>t.id==='unburied_smell');
+      body.x=porter.x+1;
+      s.gameTime+=7.9;updateBurials(s);
+      check(odor(porter).length===0,'fresh loss has no instant smell');
+      s.gameTime+=.2;updateBurials(s);
+      check(odor(porter).length===1 && odor(porter)[0].moodDelta===-3,'exposed to nearby remains');
+      const second={...body,id:'another',name:'Kay'};
+      s.pawns.push(second);updateBurials(s);updateBurials(s);
+      check(odor(porter).length===1&&odor(porter)[0].moodDelta===-3,'nearby deaths do not stack');
+      second.buried=true;
+      for(let y=16;y<=20;y++)for(let x=21;x<=25;x++)if(x===21||x===25||y===16||y===20)
+        s.tiles[y][x].structure={type:'wood_wall',hp:90,maxHp:90};
+      markGridDirty(s);updateBurials(s);
+      check(isTileEnclosed(s,porter.x,porter.y)&&odor(porter)[0]?.moodDelta===-6,'confined room intensifies odor');
+      check(!odor(other).length,'separate room keeps the smell local');
+      body.x=45.5;updateBurials(s);
+      check(!odor(porter).length,'odor follows physical remains');
+      body.x=porter.x+1;
+      const snap=reload(s);updateBurials(snap);
+      check(odor(snap.pawns[0]).length===1,'physical age survives a reload');
+      body.buried=true;updateBurials(s);
+      check(!odor(porter).length,'no residual smell after burial');
+      body.buried=false;body.faction='raider';
+      updateBurials(s);check(!odor(porter).length,'unrelated hostiles do not add resident odor');
+      body.faction='colony';delete body.unburiedSince;
+      updateBurials(s);
+      check(body.unburiedSince===s.gameTime&&!odor(porter).length,'legacy death starts a local clock');
+    }
+    {
+      const {s,porter,other,body,marker}=camp(true,true);
+      applyDamageToPawn(s,other,500,false);s.speed=1;
+      s.resources.meal=2;s.resources.wood=0;
+      porter.job={type:'research',targetX:22,targetY:17,label:'Studying'};
+      s.tiles[17][22].structure={type:'research_bench',hp:90,maxHp:90};markGridDirty(s);
+      s.research.progress.electricity=11;
+      s.gameTime+=9;updateBurials(s);
+      check(String(porter.job.type)==='bury' && !porter.job.earthGrave,'last worker leaves a long study for the first grave');
+      check(s.research.progress.electricity===11,'research progress preserved');
+      run(s,40);
+      check(body.buried && other.buried && graves(s).length===2 && !!marker.structure?.buriedName,
+        'one survivor carries both, using the player marker before digging');
+      check(s.living?.events.filter(e=>e.action==='bury').length===2,'one receipt per inhabitant');
+      check(!porter.thoughts.some(t=>t.id==='unburied_smell'),'all remains buried clears the thought');
+    }
+    {
+      const {s,porter,other,body}=camp(false,true);
+      other.drafted=true;
+      porter.idleWaitUntil=s.gameTime+999;
+      porter.job={type:'idle',label:'Idle'};
+      const hostile={...other,id:'attacker',faction:'raider' as const};
+      s.pawns.push(hostile);s.gameTime+=9;
+      updateBurials(s);
+      check(porter.job.type==='idle','threat blocks idle dispatch');
+      s.pawns.pop();
+      other.downed=true;other.hp=8;other.bleeding=1;other.drafted=false;
+      updateBurials(s);check(porter.job.type==='idle','living critical patient blocks idle dispatch');
+      other.downed=false;other.bleeding=0;other.hp=other.maxHp;other.drafted=true;
+      updateBurials(s);
+      check(String(porter.job.type)==='bury','previous threat or idle cooldown did not strand a free grave');
+      run(s,24);
+      check(body.buried && graves(s).length===1,'safe work resumes after emergency');
+    }
+    return {assertions,detail:'Physical carry, graves, interrupted funerals, local odor and sole survivor'};
   } finally { Math.random=saved; }
 }
