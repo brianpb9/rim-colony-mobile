@@ -1,16 +1,14 @@
-import { ReleaseNotes } from './components/ReleaseNotes';
-import { Production, type Station } from './components/Production';
+import type { Station } from './components/Production';
 import { neighborhoodStatus } from './game/ai/neighborhood';
 import { newsOf } from './game/world/campNews';
 import { BookOpen as StoryBook } from 'lucide-react';
-import { ColonyBrain, councilTick, stopCouncil } from './components/ColonyBrain';
+import { clearAdvice } from './game/ai/adviser';
+import { stopMobilePlan, tickMobilePlan } from './game/ai/mobilePlan';
 import { KitchenOrders } from './components/KitchenOrders';
 import { CombatOrders } from './components/CombatOrders';
 import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
 import { newcomer } from './game/ai/arrivals';
-import { PilotControls } from './components/PilotControls';
 import { crops } from './game/fieldCrops';
-import { ZoneSheet, ZoneUndo } from './components/ZoneSheet';
 import type { ZoneReview, ZoneTool } from './game/zones';
 import { Eraser, Warehouse } from 'lucide-react';
 import { decisionBlocks } from './game/ai/handsFree';
@@ -21,15 +19,13 @@ import { CampDecisions, hasCampCard } from './components/CampDecisions';
 import { RescueBanner } from './components/RescueBanner';
 import { rescueLabel } from './game/ai/rescue';
 import { activeMilestone, getActiveObjective } from './game/activeObjective';
-import type { PlanTarget } from './components/planTarget';
+import { finished, type PlanTarget } from './components/planTarget';
 import { availableForAssignment } from './game/character/journey';
-import { PlanCard, PlanSheet, shouldShowPlanCard } from './components/ColonyPlans';
-import { WatchBar } from './components/WatchBar';
-import { gatherWood, planAction, policyFor } from './game/ai/projects';
+import { focusProject, gatherWood, planAction, policyFor } from './game/ai/projects';
 import { Eye, ClipboardList } from 'lucide-react';
 import { MixSettings } from './components/MixSettings';
 import { isResting } from './game/character/rest';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Axe,
@@ -115,7 +111,7 @@ import {
 import { pendingFavor, respondToReciprocityOffer } from './game/social/social';
 import { createInitialGameState } from './game/mapGen';
 import { getPawnJourney, isAtCamp } from './game/character/journey';
-import { Camera } from './game/renderer';
+import type { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import {
   FIRST_LIGHT_BANNER_COLORS,
@@ -154,19 +150,99 @@ import {
   Structure,
   StructureType,
 } from './game/types';
-import { GameCanvas, MissingResourceInfo } from './components/GameCanvas';
-import { ColonistInspector } from './components/ColonistInspector';
-import { CharacterProfileModal, ProfileTab } from './components/CharacterProfileModal';
-import { ResearchTradeModal } from './components/ResearchTradeModal';
+import type { MissingResourceInfo } from './components/GameCanvas';
+import type { ProfileTab } from './components/CharacterProfileModal';
 import { TitleDashboard, type ColonyConfig } from './components/TitleDashboard';
-import { SocietyModal } from './components/SocietyModal';
-import { WorldModal } from './components/WorldModal';
 import { BuildIcon } from './components/BuildIcon';
-import { EventDecisionModal } from './components/EventDecisionModal';
-import { EarlyGameGuide } from './components/EarlyGameGuide';
 import { CharacterPortraitSVG } from './components/CharacterPortraitSVG';
 import { RESOURCE_META, ResourceCostPills, ResourceIcon } from './components/ResourceIcon';
-import { StoryCardModal } from './components/StoryCardModal';
+
+// RF-051: Lazy-loaded heavy non-initial modals, sheets, and panels to keep the initial entry bundle lean.
+let loadedCouncil: { councilTick: (s: GameState) => void; stopCouncil: (s: GameState) => void } | null = null;
+function councilTick(s: GameState): void {
+  if (loadedCouncil) loadedCouncil.councilTick(s);
+  else tickMobilePlan(s);
+}
+function stopCouncil(s: GameState): void {
+  if (loadedCouncil) loadedCouncil.stopCouncil(s);
+  else {
+    stopMobilePlan(s);
+    clearAdvice(s);
+  }
+}
+
+function shouldShowPlanCard(state: GameState): boolean {
+  const p = focusProject(state);
+  return Boolean(
+    p &&
+      (p.status === 'proposed' ||
+        p.status === 'blocked' ||
+        p.status === 'building' ||
+        p.status === 'gathering' ||
+        (p.status === 'paused' && p.deferred) ||
+        (finished(p) &&
+          state.alerts.some((a) => a.projectId === p.id && state.gameTime - a.createdAt < 12)))
+  );
+}
+
+const GameCanvas = lazy(() => import('./components/GameCanvas').then((m) => ({ default: m.GameCanvas })));
+const ColonistInspector = lazy(() => import('./components/ColonistInspector').then((m) => ({ default: m.ColonistInspector })));
+const CharacterProfileModal = lazy(() =>
+  import('./components/CharacterProfileModal').then((m) => ({ default: m.CharacterProfileModal }))
+);
+const ResearchTradeModal = lazy(() =>
+  import('./components/ResearchTradeModal').then((m) => ({ default: m.ResearchTradeModal }))
+);
+const SocietyModal = lazy(() => import('./components/SocietyModal').then((m) => ({ default: m.SocietyModal })));
+const WorldModal = lazy(() => import('./components/WorldModal').then((m) => ({ default: m.WorldModal })));
+const EventDecisionModal = lazy(() =>
+  import('./components/EventDecisionModal').then((m) => ({ default: m.EventDecisionModal }))
+);
+const EarlyGameGuide = lazy(() =>
+  import('./components/EarlyGameGuide').then((m) => ({ default: m.EarlyGameGuide }))
+);
+const StoryCardModal = lazy(() =>
+  import('./components/StoryCardModal').then((m) => ({ default: m.StoryCardModal }))
+);
+const Production = lazy(() => import('./components/Production').then((m) => ({ default: m.Production })));
+const ReleaseNotes = lazy(() => import('./components/ReleaseNotes').then((m) => ({ default: m.ReleaseNotes })));
+const PlanCard = lazy(() => import('./components/ColonyPlans').then((m) => ({ default: m.PlanCard })));
+const PlanSheet = lazy(() => import('./components/ColonyPlans').then((m) => ({ default: m.PlanSheet })));
+const WatchBar = lazy(() => import('./components/WatchBar').then((m) => ({ default: m.WatchBar })));
+const ZoneSheet = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneSheet })));
+const ZoneUndo = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneUndo })));
+const ColonyBrain = lazy(() =>
+  import('./components/ColonyBrain').then((m) => {
+    loadedCouncil = { councilTick: m.councilTick, stopCouncil: m.stopCouncil };
+    return { default: m.ColonyBrain };
+  })
+);
+const PilotControls = lazy(async () => {
+  const [pilotMod, brainMod] = await Promise.all([
+    import('./components/PilotControls'),
+    import('./components/ColonyBrain'),
+  ]);
+  loadedCouncil = { councilTick: brainMod.councilTick, stopCouncil: brainMod.stopCouncil };
+  return { default: pilotMod.PilotControls };
+});
+
+const MODAL_LOADING_FALLBACK = (
+  <div
+    role="status"
+    aria-live="polite"
+    className="fixed inset-0 z-50 bg-[#0A1012]/55 flex items-center justify-center pointer-events-none"
+  >
+    <div className="rim-panel-warm rounded-full px-4 py-2 text-xs font-semibold text-[#E8AD55] shadow-xl">
+      Loading…
+    </div>
+  </div>
+);
+
+const INLINE_PANEL_FALLBACK = (
+  <div role="status" aria-live="polite" className="py-3 text-center text-xs text-[#AEC0C1]">
+    Loading…
+  </div>
+);
 
 type DockTab = 'select' | 'orders' | 'build' | 'colony' | 'more';
 type BuildCategory = 'production' | 'structure' | 'furniture' | 'defense' | 'power' | 'prefab';
@@ -1339,13 +1415,18 @@ export function App() {
       {saveConflict && <SaveConflict id={state.colonyId!} name={state.colonyName} snapshot={state}
         onOpen={handleContinueSlot}
         onExit={()=>{conflicted.current=null; setSaveConflict(false);setStarted(false);}}/>}
-      {zoneReview && <ZoneSheet state={state} review={zoneReview} change={setZoneReview}
-        complete={finishZoneEdit} inspect={point=>{
-          setZoneReview(null);
-          handleSelectTool({category:'select'},'select');
-          setInspectedStructureTile(point);
-        }}/>}
+      {zoneReview && (
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <ZoneSheet state={state} review={zoneReview} change={setZoneReview}
+            complete={finishZoneEdit} inspect={point=>{
+              setZoneReview(null);
+              handleSelectTool({category:'select'},'select');
+              setInspectedStructureTile(point);
+            }}/>
+        </Suspense>
+      )}
       {/* FULL-BLEED GAME WORLD CANVAS */}
+      <Suspense fallback={null}>
       <GameCanvas
         inputBlocked={anyFullModalOpen}
         watching={watch} follow={follow} onFollow={setFollow}
@@ -1424,26 +1505,35 @@ export function App() {
           }, 5500);
         }}
       />
+      </Suspense>
 
-      {plansOpen && <PlanSheet {...planProps} />}
-      {watch && !plansOpen && <WatchBar onStories={()=>setWorldTab('stories')} state={state} follow={follow} onFollow={setFollow}
-        onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
-        onBeginHandsFree={(keepAwake,tribute) => {
-          if ((handsFreeActive(state) || startHandsFree(state,{tribute})) && state.living) {
-            state.living.keepAwake = keepAwake;
-            persistPlan();
-          }
-        }}
-        onTakeOver={(scope,id) => {
-          if (scope === 'task') {
-            const task = state.autonomy?.projects.find(p => p.id === id);
-            if (task) planAction(state,task.id,task.version,'takeover');
-          } else {
-            endHandsFree(state);
-          }
-          setWatch(false);
-          persistPlan();
-        }} />}
+      {plansOpen && (
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <PlanSheet {...planProps} />
+        </Suspense>
+      )}
+      {watch && !plansOpen && (
+        <Suspense fallback={null}>
+          <WatchBar onStories={()=>setWorldTab('stories')} state={state} follow={follow} onFollow={setFollow}
+            onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
+            onBeginHandsFree={(keepAwake,tribute) => {
+              if ((handsFreeActive(state) || startHandsFree(state,{tribute})) && state.living) {
+                state.living.keepAwake = keepAwake;
+                persistPlan();
+              }
+            }}
+            onTakeOver={(scope,id) => {
+              if (scope === 'task') {
+                const task = state.autonomy?.projects.find(p => p.id === id);
+                if (task) planAction(state,task.id,task.version,'takeover');
+              } else {
+                endHandsFree(state);
+              }
+              setWatch(false);
+              persistPlan();
+            }} />
+        </Suspense>
+      )}
       {!watch && !plansOpen && <>
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div
@@ -1557,7 +1647,11 @@ export function App() {
 
           {/* The speed menu also contains Autopilot preferences and the session report. */}
           <div className={`flex items-center shrink-0 ${isNarrow ? 'gap-0.5' : 'gap-1'}`}>
-            {!state.gameOver && !state.victory && <PilotControls s={state} begin={()=>runPilot()} stop={takeColony} speed={handleSetSpeed} save={persistPlan}/>}
+            {!state.gameOver && !state.victory && (
+              <Suspense fallback={null}>
+                <PilotControls s={state} begin={()=>runPilot()} stop={takeColony} speed={handleSetSpeed} save={persistPlan}/>
+              </Suspense>
+            )}
             <button
               type="button"
               onClick={() => handleSetSpeed(state.speed === 0 ? (state.lastActiveSpeed ?? 1) : 0)}
@@ -2195,16 +2289,18 @@ export function App() {
               : 'pointer-events-auto absolute z-30 right-16 top-28'
           }
         >
-          <ColonistInspector {...inspectorActions}
-            onOpenWorld={() => setWorldTab('map')}
-            state={state}
-            pawn={selectedPawn}
-            isLandscape={isWide}
-            onClose={() => setSelectedPawnIds([])}
-            onLocate={jumpToTile}
-            onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
-            onMutate={forceUiSync}
-          />
+          <Suspense fallback={null}>
+            <ColonistInspector {...inspectorActions}
+              onOpenWorld={() => setWorldTab('map')}
+              state={state}
+              pawn={selectedPawn}
+              isLandscape={isWide}
+              onClose={() => setSelectedPawnIds([])}
+              onLocate={jumpToTile}
+              onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
+              onMutate={forceUiSync}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -2222,7 +2318,9 @@ export function App() {
         )}
         {showPlan && (
           <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
-            <PlanCard {...planProps} />
+            <Suspense fallback={null}>
+              <PlanCard {...planProps} />
+            </Suspense>
           </div>
         )}
         {!delegatedSession && flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
@@ -2916,6 +3014,7 @@ export function App() {
         {/* LEVEL 1 QUICK INSPECTOR ON PORTRAIT (Stacked cleanly below Story Chip & above Tactical/Dock!) */}
         {!isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
           <div className={'pointer-events-auto w-full max-w-[420px]'+(isTacticalMode?' rf-battle-person':'')}>
+          <Suspense fallback={null}>
             <ColonistInspector {...inspectorActions}
               onOpenWorld={() => setWorldTab('map')}
               state={state}
@@ -2926,6 +3025,7 @@ export function App() {
               onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
               onMutate={forceUiSync}
             />
+          </Suspense>
           </div>
         )}
 
@@ -3720,7 +3820,9 @@ export function App() {
                 <Icon aria-hidden/><span>{resizing ? activeTool.zone==='clear'?'Trim':'Expand' : crop?crops[crop].name+' ▾':label}</span>
               </button>;
             })}
-            <ZoneUndo state={state} complete={finishZoneEdit}/>
+            <Suspense fallback={null}>
+              <ZoneUndo state={state} complete={finishZoneEdit}/>
+            </Suspense>
           </div>
         )}
 
@@ -4172,7 +4274,9 @@ export function App() {
               </button>
             </div>
 
-            {settingsOpen==='production'?<Production key={station} initial={station} s={state} save={persistPlan}/>:settingsOpen==='release'?<ReleaseNotes/>:<ColonyBrain key={state.colonyId} s={state} settings startPilot={()=>runPilot(true)}/>}
+            <Suspense fallback={INLINE_PANEL_FALLBACK}>
+              {settingsOpen==='production'?<Production key={station} initial={station} s={state} save={persistPlan}/>:settingsOpen==='release'?<ReleaseNotes/>:<ColonyBrain key={state.colonyId} s={state} settings startPilot={()=>runPilot(true)}/>}
+            </Suspense>
             {settingsOpen===true&&<>
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
@@ -4232,103 +4336,117 @@ export function App() {
 
       {/* LEVEL 2 FULL 7-TAB CHARACTER PROFILE MODAL */}
       {profileModal && (
-        <CharacterProfileModal
-          onOpenWorld={() => setWorldTab('map')}
-          state={state}
-          pawnId={profileModal.pawnId}
-          initialTab={profileModal.tab}
-          onSelectPawn={(id) => {
-            setProfileModal((curr) => ({ pawnId: id, tab: curr?.tab }));
-            setSelectedPawnIds([id]);
-          }}
-          onLocate={(x, y) => {
-            setProfileModal(null);
-            jumpToTile(x, y);
-          }}
-          onClose={() => setProfileModal(null)}
-          onMutate={forceUiSync}
-        />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <CharacterProfileModal
+            onOpenWorld={() => setWorldTab('map')}
+            state={state}
+            pawnId={profileModal.pawnId}
+            initialTab={profileModal.tab}
+            onSelectPawn={(id) => {
+              setProfileModal((curr) => ({ pawnId: id, tab: curr?.tab }));
+              setSelectedPawnIds([id]);
+            }}
+            onLocate={(x, y) => {
+              setProfileModal(null);
+              jumpToTile(x, y);
+            }}
+            onClose={() => setProfileModal(null)}
+            onMutate={forceUiSync}
+          />
+        </Suspense>
       )}
 
       {/* RESEARCH, TRADE & COLONY OVERVIEW MODAL */}
       {researchTradeTab && (
-        <ResearchTradeModal
-          state={state}
-          initialTab={researchTradeTab}
-          onClose={() => setResearchTradeTab(null)}
-          onMutate={forceUiSync}
-          onOpenProfile={(pid) => {
-            setResearchTradeTab(null);
-            setProfileModal({ pawnId: pid });
-          }}
-          onJumpTo={(x, y) => {
-            setResearchTradeTab(null);
-            jumpToTile(x, y);
-          }}
-        />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <ResearchTradeModal
+            state={state}
+            initialTab={researchTradeTab}
+            onClose={() => setResearchTradeTab(null)}
+            onMutate={forceUiSync}
+            onOpenProfile={(pid) => {
+              setResearchTradeTab(null);
+              setProfileModal({ pawnId: pid });
+            }}
+            onJumpTo={(x, y) => {
+              setResearchTradeTab(null);
+              jumpToTile(x, y);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* WORLD MAP, FACTIONS, POLITICS, TIME-LAPSE & ECHO MIGRATION MODAL */}
       {worldTab==='society'||worldTab==='stories' ? (
-        <SocietyModal stories={worldTab==='stories'} s={state} focus={(x,y)=>{setWorldTab(null);jumpToTile(Math.floor(x),Math.floor(y))}} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <SocietyModal stories={worldTab==='stories'} s={state} focus={(x,y)=>{setWorldTab(null);jumpToTile(Math.floor(x),Math.floor(y))}} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
+        </Suspense>
       ) : worldTab && (
-        <WorldModal
-          onPlans={() => {setWorldTab(null); openPlans();}}
-          state={state}
-          initialTab={worldTab}
-          onClose={() => setWorldTab(null)}
-          onMutate={() => { performSave(true); forceUiSync(); }}
-          onMigrateEcho={handleMigrateEcho}
-        />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <WorldModal
+            onPlans={() => {setWorldTab(null); openPlans();}}
+            state={state}
+            initialTab={worldTab}
+            onClose={() => setWorldTab(null)}
+            onMutate={() => { performSave(true); forceUiSync(); }}
+            onMigrateEcho={handleMigrateEcho}
+          />
+        </Suspense>
       )}
 
       {/* ADAPTIVE EARLY GAME GUIDE */}
       {guideOpen && (
-        <EarlyGameGuide
-          state={state}
-          onSelectBuild={(structure) => {
-            setGuideOpen(false);
-            setBuildCat(STRUCTURES[structure].category === 'production'?'production':STRUCTURES[structure].category === 'special' ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
-            handleSelectTool({ category: 'build', structure }, 'build');
-          }}
-          onSelectZone={(zone) => {
-            setGuideOpen(false);
-            handleSelectTool({ category: 'zones', zone }, 'orders');
-          }}
-          onOpenTech={() => {
-            setGuideOpen(false);
-            setResearchTradeTab('research');
-          }}
-          onLocate={(x, y) => {
-            setGuideOpen(false);
-            jumpToTile(x, y);
-          }}
-          onClose={() => setGuideOpen(false)}
-        />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <EarlyGameGuide
+            state={state}
+            onSelectBuild={(structure) => {
+              setGuideOpen(false);
+              setBuildCat(STRUCTURES[structure].category === 'production'?'production':STRUCTURES[structure].category === 'special' ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
+              handleSelectTool({ category: 'build', structure }, 'build');
+            }}
+            onSelectZone={(zone) => {
+              setGuideOpen(false);
+              handleSelectTool({ category: 'zones', zone }, 'orders');
+            }}
+            onOpenTech={() => {
+              setGuideOpen(false);
+              setResearchTradeTab('research');
+            }}
+            onLocate={(x, y) => {
+              setGuideOpen(false);
+              jumpToTile(x, y);
+            }}
+            onClose={() => setGuideOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* ARRIVAL / VISITOR & RAID NEGOTIATION MODALS */}
       {(hasBlockingDecision || (delegatedSession && state.pendingEvent?.kind==='traveler_offer' &&
         state.pendingEvent.id!==dismissedProfile)) && (
-        <EventDecisionModal
-          onAuto={()=>runPilot()}
-          event={state.pendingEvent}
-          raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
-          colonySilver={state.resources.silver}
-          onDecision={(decision) => {
-            resolveArrivalEvent(state, decision);
-            forceUiSync();
-          }}
-          onRaidDecision={(pay) => {
-            resolveRaidNegotiation(state, pay);
-            forceUiSync();
-          }}
-        />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <EventDecisionModal
+            onAuto={()=>runPilot()}
+            event={state.pendingEvent}
+            raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
+            colonySilver={state.resources.silver}
+            onDecision={(decision) => {
+              resolveArrivalEvent(state, decision);
+              forceUiSync();
+            }}
+            onRaidDecision={(pay) => {
+              resolveRaidNegotiation(state, pay);
+              forceUiSync();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* OPTIONAL STORY CARD MODAL */}
       {storyCardOpen && (
-        <StoryCardModal state={state} onClose={() => setStoryCardOpen(false)} />
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <StoryCardModal state={state} onClose={() => setStoryCardOpen(false)} />
+        </Suspense>
       )}
 
       {/* OWED LIFE PERSONAL PLEA QUICK PROMPT (when offered and no other modal open; suppressed during critical triage) */}

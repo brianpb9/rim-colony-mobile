@@ -66,6 +66,12 @@ import { runLivingStories16Tests } from './livingStories16.test';
 import { runWorldDiplomacy17Tests } from './worldDiplomacy17.test';
 import { runCivicGrowth14Tests } from './civicGrowth14.test';
 import { runUxControls18Tests } from './uxControls18.test';
+import { runSignatureStories16Tests } from './signatureStories16.test';
+import { runMaterialChains15Tests } from './materialChains15.test';
+import { runSupplyLogistics15Tests } from './supplyLogistics15.test';
+import { runTransportOrbit17Tests } from './transportOrbit17.test';
+import { runCivicPolitics16Tests } from './civicPolitics16.test';
+import { runPerfPlatform18Tests } from './perfPlatform18.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5712,6 +5718,12 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 114 (World & Diplomacy 1.7.0 — world calendar, expeditions & 3-branch endings)',fn:async()=>{const r=await runWorldDiplomacy17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 115 (Civic growth 1.4.0 — tiers, utilities, wet wardrobe, husbandry & roof support)',fn:async()=>{const r=await runCivicGrowth14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 116 (UX & Explainability 1.8.0 — challenge codes & foreman/inspector transparency)',fn:async()=>{const r=await runUxControls18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 117 (Signature Stories 1.6.0 — Stopped Watch, Deer Bush Soup, Rejected Traveler & Rex)',fn:async()=>{const r=await runSignatureStories16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 118 (Material Chains 1.5.0 — wood/stone/steel, reservations, quality, ore/tanning/armor/carry/bills)',fn:async()=>{const r=await runMaterialChains15Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 119 (Supply & Logistics 1.5.0 — time-to-food, haul depots, upkeep, manuals, style & festive/medical menu)',fn:async()=>{const r=await runSupplyLogistics15Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 120 (Transport & Orbit 1.7.0 — shipyards, airlift, orbital launch gate, site archetypes & causal ledger)',fn:async()=>{const r=await runTransportOrbit17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 121 (Civic Politics 1.6.0 — delegated commitments, kinship grief, HVAC feasibility, tavern & life stages)',fn:async()=>{const r=await runCivicPolitics16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 122 (Performance & Platform 1.8.0 — code-splitting, audio/SW/server contract, PWA & touch targets)',fn:async()=>{const r=await runPerfPlatform18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

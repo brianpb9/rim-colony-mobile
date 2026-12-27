@@ -17,6 +17,41 @@ export default defineConfig({
       this.emitFile({type:'asset', fileName:'sw.js', source});
     },
   }],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('/react-dom/') || id.includes('/react/') || id.includes('/scheduler/')) {
+              return 'react-vendor';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'lucide-icons';
+            }
+            if (
+              id.includes('/jsqr/') ||
+              id.includes('/qrcode/') ||
+              id.includes('/dijkstrajs/') ||
+              id.includes('/encode-utf8/') ||
+              id.includes('/pngjs/')
+            ) {
+              return 'qr-vendor';
+            }
+          }
+          if (id.includes('/src/game/story/starts/')) {
+            return 'story-starts';
+          }
+          if (
+            id.includes('/src/game/') &&
+            !id.includes('/src/game/renderer.ts') &&
+            !id.includes('/src/game/world/')
+          ) {
+            return 'game-sim';
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     host: true,
