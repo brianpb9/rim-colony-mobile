@@ -1,4 +1,7 @@
+import { fieldMandate, fieldOutlook } from './fieldExpansion';
+import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
+import { neighborhoodDemand, preferPlotTimber } from './neighborhood';
 import { reviewMiningPermission } from './readiness';
 import { kitchenOpportunity, checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
@@ -82,7 +85,11 @@ function need(s: GameState, goal: Goal) {
   const i = getColonyIndex(s);
   if (goal === 'dorm') return missingBeds(s) > 0;
   if (goal === 'wood') return true;
-  if (goal === 'farm') return i.growTiles.length < Math.max(16,home(s).length*3);
+  if (goal==='farm' && fieldMandate(s)) {
+    const {beds,target}=fieldOutlook(s);
+    return beds<target;
+  }
+  if (goal === 'farm') return i.growTiles.filter(foodPlot).length < Math.max(16,home(s).length*3);
   const type = structure(goal);
   const count = (i.structureCounts[type] ?? 0) + i.blueprints.filter(t=>t.blueprint?.structure===type).length;
   if (goal === 'battery' && count === 1 && extendStorage(s)) return true;
@@ -247,7 +254,7 @@ function woodTarget(s: GameState) {
   const policy = policyFor(s);
   // A zero target explicitly disables routine restocking.
   return handsFreeActive(s) && policy.woodTarget > 0 ?
-    Math.max(policy.woodTarget, policy.reserve) : policy.woodTarget;
+    Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s)) : policy.woodTarget;
 }
 
 function quote(s: GameState, p: Project) {
@@ -269,7 +276,8 @@ function quote(s: GameState, p: Project) {
     mode(policyFor(s), 'wood') === 'delegate';
   if (restocking) p.target = woodTarget(s);
   let count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
-  p.trees = count ? woodRoutes(s, radius).slice(0, count) : [];
+  const routes = count ? woodRoutes(s,radius) : [];
+  p.trees = (restocking ? preferPlotTimber(s,routes) : routes).slice(0,count);
   // A policy target is a goal, not a minimum shipment. If only one safe
   // tree remains, use it. Explicit and construction quotes stay all-or-none.
   if (restocking && p.trees.length && p.trees.length < count) {
@@ -293,6 +301,7 @@ function quote(s: GameState, p: Project) {
         : goal==='table' && !getColonyIndex(s).structureCounts.campfire ? 'Could we have a place to eat together?' :
           goal==='stove' && kitchenOpportunity(s) ? 'We have '+Math.floor(s.resources.raw_food)+' raw food. Use 140 W to cook faster?' :
           goal==='battery' && extendStorage(s) ? 'Power ran out overnight. Add storage for the next shift?' :
+          goal==='farm' && fieldMandate(s) ? fieldOutlook(s).reason+' Add a 2 × 2 rice plot?' :
           goal !== 'dorm' ? projectReasons[goal]
         : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
         : p.housing === 'cabin' ? 'We need one sheltered bed. Can we build a cabin?'
@@ -883,7 +892,8 @@ export function stepProjects(s: GameState) {
       if (plot.some(t=>t?.zone!=='grow')) stop(s,p,'Plot changed. Remaining crops kept.');
       else if (p.status!=='used' && plot.some(t=>t.natural==='crop_rice')) {
         p.status='used';
-        note(s,p,'Rice planted');
+        const plant=plot.find(t=>t.natural==='crop_rice')!;
+        note(s,p,crops[cropOf(plant)].name+' planted');
       }
       continue;
     }
@@ -966,8 +976,19 @@ export function stepProjects(s: GameState) {
     return;
   }
 
-  // A reported wall defect holds the thin furniture budget until verified.
-  // Do not let a lower-priority workshop quietly spend it during repairs.
+  // Food plots use neither supplies nor builder time. Even while waiting
+  // for more beds, a grower can start the next block within the same permit.
+  // Never replace a cancelled, pending, paused or unplanted plan.
+  if(fieldMandate(s) && s.season!=='winter' && getAmbientTemperature(s)>0 && need(s,'farm')) {
+    const previous=active('farm');
+    const planted=previous?.site && previous.status==='used' && farmTiles(previous.site)
+      .filter(pt=>{const t=get(s,pt);return t.zone==='grow' && !t.zonePolicy && t.natural==='crop_rice';}).length>=3;
+    if((!previous || planted) && candidates(s,'grower').length) {
+      const farm=create(s,'farm');
+      if(farm?.status==='proposed' && !farm.blocked)begin(s,farm,'delegate');
+    }
+  }
+  // A reported wall defect holds the furniture budget until verified.
   const waiting=active('table');
   if(handsFreeActive(s) && waiting?.status==='blocked' && waiting.pledge?.repair)return;
   const dormBuilding = active('dorm')?.status === 'building';
@@ -997,7 +1018,7 @@ export function stepProjects(s: GameState) {
     create(s, 'desk');
   if (!queued && sheltered && !shelterFirst && !a.projects.some(pendingPlan)) {
     const idx=getColonyIndex(s);
-    const foodShort=idx.growTiles.length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
+    const foodShort=idx.growTiles.filter(foodPlot).length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
     const power=!!s.research.unlocked.electricity;
     const heating=getAmbientTemperature(s)<=5 && !s.civicIdea && !!idx.structureCounts.solar_panel;
     const order:Goal[]=[];

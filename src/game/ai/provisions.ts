@@ -1,3 +1,4 @@
+import { cropOf, crops, ediblePlant, fieldGrowth, irrigationBoost } from '../fieldCrops';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY } from '../constants';
 import { availableForAssignment } from '../character/journey';
@@ -27,19 +28,18 @@ const shift = 12;
 
 // The same dry growth rate is used for the crop tick and for estimates.
 // Observers know daylight hours but cannot see the next weather roll.
-export function riceGrowth(tile:Tile,seconds:number) {
-  return seconds * .011 * (tile.terrain==='rich_soil' ? 1.45 : 1);
-}
+export const riceGrowth=fieldGrowth;
 export function harvestWindow(s:GameState,p:Pawn) {
   const daylight = Math.max(0,Math.min(shift,(20-s.hour)*SECONDS_PER_DAY/24) -
     Math.max(0,(6-s.hour)*SECONDS_PER_DAY/24));
   let required = Infinity;
   // A nearby grower can report a field. An unseen or burning crop is not
   // reliable stock. Never promise a yield or book a path to an unripe plant.
-  for (const t of getColonyIndex(s).growTiles.slice(0,32)) {
-    if (t.natural!=='crop_rice' || t.fire || Math.hypot(p.x-t.x-.5,p.y-t.y-.5)>6 ||
+  const idx=getColonyIndex(s);
+  for (const t of idx.growTiles.slice(0,32)) {
+    if (t.natural!=='crop_rice' || !ediblePlant(t) || t.fire || Math.hypot(p.x-t.x-.5,p.y-t.y-.5)>6 ||
         !hasLineOfSight(s,p.x,p.y,t.x+.5,t.y+.5)) continue;
-    required=Math.min(required,Math.max(0,1-t.cropGrowth)/riceGrowth(t,1));
+    required=Math.min(required,Math.max(0,1-t.cropGrowth)/fieldGrowth(t,1,irrigationBoost(s,t,idx.structureTiles.irrigator)));
   }
   return required===0 ? 'ripe' : !Number.isFinite(required) ? 'unknown' :
     required<=daylight ? 'soon' : required<=daylight*1.4 ? 'weather' : 'later';
@@ -111,15 +111,16 @@ export function beginProvision(s:GameState,p:Pawn,task:Task,t:Tile) {
   const actor=p.id;
   const at={x:t.x,y:t.y};
   const gather=task!=='cook';
+  if(gather && !ediblePlant(t))return;
   const hasReport=gather && Math.hypot(p.x-t.x-.5,p.y-t.y-.5)<=10 && hasLineOfSight(s,p.x,p.y,t.x+.5,t.y+.5);
   const fact=emitLiving(s,{kind:'fact',actor,plan,...at,
-    text:hasReport ? (t.natural==='crop_rice'?'The rice is ready.':'The berries are ripe.') :
+    text:hasReport ? (t.natural==='crop_rice'?cropOf(t)==='rice'?'The rice is ready.':crops[cropOf(t)].name+' ready for harvest.':'The berries are ripe.') :
       n.prepared>=n.target ? n.prepared+' meals stored. The next shift is covered.' :
       n.prepared+' meals ready. We aim for '+n.target+'.'});
   const choice=gather ? 'harvest' : 'cook';
   const why=task==='forage' ? s.resources.raw_food+' of '+n.target*2+' raw food in reserve. Pick ripe berries nearby.' :
     gather && n.cookIn<=shift && !n.cooks.length ? 'A cook is due back. Collect ingredients while we wait.' :
-    !gather && n.reserve && harvestWindow(s,p)==='later' ? 'The rice nearby needs more daylight. Use our stores now.' :
+    !gather && n.reserve && harvestWindow(s,p)==='later' ? 'The field nearby needs more daylight. Use our stores now.' :
     n.returning && !gather ? 'Prepare for the crew due back from the field.' :
     gather ? n.cooks.length===0?'No cook free. Gather food we can eat raw.':'Harvest before another round of planting.' :
     n.short?'Fewer meals than people. Cook from stock first.':data.extra?'We ran closer to the limit than expected.':'Keep a second serving for each of us.';

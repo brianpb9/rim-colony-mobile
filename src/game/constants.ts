@@ -22,7 +22,7 @@ export interface StructureDef {
   id: StructureType;
   name: string;
   shortName: string;
-  category: 'structure' | 'furniture' | 'defense' | 'floor' | 'special';
+  category: 'structure' | 'furniture' | 'defense' | 'floor' | 'special' | 'production';
   cost: Partial<Record<ResourceType, number>>;
   maxHp: number;
   work: number;
@@ -339,6 +339,36 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     color: '#64748b',
     requiresTech: 'electricity',
   },
+  sewing_table: {
+    id:'sewing_table', name:'Sewing table', shortName:'Sewing', category:'production',
+    cost:{wood:18,steel:5}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#79bdb0', description:'Order coats and work gear for individual residents. Uses cloth from harvested fibers.',
+  },
+  loom: {
+    id:'loom', name:'Weaving loom', shortName:'Loom', category:'production',
+    cost:{wood:22,steel:3}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#d09974', description:'Weave harvested fiber into cloth for clothing orders.',
+  },
+  mill: {
+    id:'mill', name:'Grain mill', shortName:'Mill', category:'production',
+    cost:{wood:18,steel:4}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#edbd72', description:'Mill raw food into flour and bake travel bread. A miller works here.',
+  },
+  forge: {
+    id:'forge', name:'Charcoal forge', shortName:'Forge', category:'production',
+    cost:{wood:12,steel:12}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#e98752', description:'Work steel into tools and fittings. Uses wood as fuel.',
+  },
+  herb_bench: {
+    id:'herb_bench', name:'Herbalist bench', shortName:'Herbalist', category:'production',
+    cost:{wood:16,steel:4}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#92c37c', description:'Turn plant fiber and food into bandages for the infirmary.',
+  },
+  irrigator: {
+    id:'irrigator', name:'Irrigation tank', shortName:'Irrigation', category:'production',
+    cost:{wood:16,steel:12}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
+    lightRadius:0, color:'#73c8e7', description:'Gravity-fed water. Crops within five tiles grow 35% faster in total. No power needed.', requiresTech:'irrigation',
+  },
   research_bench: {
     id: 'research_bench',
     name: 'Research Desk',
@@ -542,6 +572,30 @@ export const TECH_TREE: TechDef[] = [
     description: 'Design an orbital escape reactor requiring 200W sustained launch power.',
     effectSummary: 'Unlocks Ship Reactor to launch & win (or migrate via Echo Network)!',
     color: '#22d3ee',
+  },
+  {
+    id:'weaving', name:'Pattern cutting', cost:105, requires:[], color:'#79bdb0',
+    description:'Cut durable patterns for specialist work gear.', effectSummary:'Unlock advanced garments at the sewing table.',
+  },
+  {
+    id:'horticulture', name:'Horticulture', cost:100, requires:[], color:'#d09974',
+    description:'Select high-yield seeds and improve field care.', effectSummary:'+1 yield for food crops and yarrow.',
+  },
+  {
+    id:'irrigation', name:'Gravity irrigation', cost:130, requires:['horticulture'], color:'#edbd72',
+    description:'Water the fields with raised storage tanks.', effectSummary:'+15% growth everywhere. Tanks raise this to +35% nearby.',
+  },
+  {
+    id:'milling', name:'Stone milling', cost:115, requires:['horticulture'], color:'#e98752',
+    description:'Improve stone grinding and preserve extra flour.', effectSummary:'Mill 3 flour per batch instead of 2.',
+  },
+  {
+    id:'metallurgy', name:'Tool steel', cost:150, requires:['stonecutting'], color:'#92c37c',
+    description:'Shape hardened edges for work in the quarry.', effectSummary:'Forge durable picks for faster mining.',
+  },
+  {
+    id:'herbalism', name:'Herbal remedies', cost:130, requires:['horticulture'], color:'#73c8e7',
+    description:'Prepare medicinal compounds from harvested plants.', effectSummary:'Unlock concentrated medicine at the herbalist bench.',
   },
 ];
 
@@ -789,6 +843,7 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'solar_panel',
   'battery',
   'research_bench',
+  'sewing_table', 'loom', 'mill', 'forge', 'herb_bench', 'irrigator',
   'turret',
   'mortar',
   'ship_reactor',
@@ -806,12 +861,25 @@ export interface PrefabDef {
   cells: Array<{ dx: number; dy: number; structure: StructureType }>;
 }
 
+// One order per tile. Workstations face the open aisle, with a door to the south.
+function furnishedRoom(back: StructureType[], front: StructureType[]): PrefabDef['cells'] {
+  const cells: PrefabDef['cells'] = [];
+  const width = back.length + 2;
+  for (let y=0; y<4; y++) for (let x=0; x<width; x++) {
+    const frame = !x || x===width-1 || !y || y===3;
+    const door = y===3 && x===Math.floor((width-1)/2);
+    const structure = door?'door':frame?'wood_wall':(y===1?back:front)[x-1];
+    cells.push({dx:x,dy:y,structure});
+  }
+  return cells;
+}
+
 export const ROOM_PREFABS: PrefabDef[] = [
   {
     id: 'cabin_4x4',
     name: '4x4 Wood Cabin',
     shortName: '4x4 Cabin',
-    desc: 'Enclosed room with door, floor, bed & torch.',
+    desc: 'Enclosed room with a door, bed and torch.',
     width: 4,
     height: 4,
     cells: [
@@ -858,6 +926,24 @@ export const ROOM_PREFABS: PrefabDef[] = [
       { dx: 3, dy: 1, structure: 'bed' },
       { dx: 1, dy: 2, structure: 'torch' },
     ],
+  },
+  {
+    id: 'lantern_annex', name: 'Lantern Annex', shortName: 'Lantern Annex',
+    desc: 'A spare bedroom with a torch and a plank entry.',
+    width: 4, height: 4,
+    cells: furnishedRoom(['bed','torch'],['wood_floor','wood_floor']),
+  },
+  {
+    id: 'weavers_hall', name: 'Weaver’s Hall', shortName: 'Weaver’s Hall',
+    desc: 'A loom and sewing table across a lit work aisle.',
+    width: 5, height: 4,
+    cells: furnishedRoom(['loom','torch','sewing_table'],['wood_floor','wood_floor','wood_floor']),
+  },
+  {
+    id: 'mill_house', name: 'Mill House', shortName: 'Mill House',
+    desc: 'A grain mill, storage shelf and hearth light beside a plank aisle.',
+    width: 5, height: 4,
+    cells: furnishedRoom(['mill','shelf','torch'],['wood_floor','wood_floor','wood_floor']),
   },
   {
     id: 'dining_hearth',

@@ -1,3 +1,4 @@
+import type { Crop } from './fieldCrops';
 export type TerrainType =
   | 'grass'
   | 'rich_soil'
@@ -84,11 +85,18 @@ export type StructureType =
   | 'turret'
   | 'mortar'
   | 'research_bench'
+  | 'sewing_table'
+  | 'loom'
+  | 'mill'
+  | 'forge'
+  | 'herb_bench'
+  | 'irrigator'
   | 'ship_reactor'
   | 'wood_floor'
   | 'stone_floor';
 
-export type PrefabId = 'cabin_4x4' | 'dorm_3bed' | 'dining_hearth' | 'pillbox_def';
+export type PrefabId = 'cabin_4x4' | 'dorm_3bed' | 'dining_hearth' | 'pillbox_def'
+  | 'lantern_annex' | 'weavers_hall' | 'mill_house';
 
 export type ResourceType =
   | 'wood'
@@ -101,7 +109,7 @@ export type ResourceType =
 
 export type ZoneType = 'none' | 'stockpile' | 'grow';
 export type ZonePolicy = 'paused' | 'lastHarvest' | 'cleared';
-export type ZoneSnapshot = [index: number, zone: ZoneType, policy?: ZonePolicy];
+export type ZoneSnapshot = [index: number, zone: ZoneType, policy?: ZonePolicy|null, cropPlan?: Crop];
 
 export type DesignationType = 'none' | 'chop' | 'mine' | 'harvest' | 'deconstruct';
 
@@ -130,6 +138,12 @@ export type TechId =
   | 'armory'
   | 'medicine_craft'
   | 'precision_turrets'
+  | 'weaving'
+  | 'horticulture'
+  | 'irrigation'
+  | 'milling'
+  | 'metallurgy'
+  | 'herbalism'
   | 'starship';
 
 export type EdictId =
@@ -151,7 +165,7 @@ export type ActiveTool =
   | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct'; confirmedStructure?: boolean }
   | { category: 'build'; structure: StructureType }
   | { category: 'prefab'; prefab: PrefabId }
-  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear'; source?: 'project';
+  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear'; source?: 'project'; crop?: Crop;
       resize?: { x: number; y: number; kind: 'grow' | 'stockpile' } }
   | { category: 'lamp' };
 
@@ -205,6 +219,8 @@ export interface Tile {
   natural: NaturalObjectType;
   naturalHp: number;
   cropGrowth: number;
+  crop?: Crop;
+  cropPlan?: Crop;
   zone: ZoneType;
   zonePolicy?: ZonePolicy;
   designation: DesignationType;
@@ -298,6 +314,7 @@ export type MentalBreakType =
 
 export interface PawnJob {
   dish?: import('./recipes').Dish;
+  batch?: number;
   weaponOrder?: number;
   tailoring?: import('./character/wardrobe').Tailoring;
   burialPhase?: 'fetch' | 'carry' | 'inter';
@@ -338,6 +355,7 @@ export interface PawnJob {
     | 'hearth'
     | 'clean'
     | 'tailor'
+    | 'workshop'
     | 'craft_weapon'
     | 'bury'
     | 'warm_up'
@@ -1014,6 +1032,7 @@ export interface GameState {
   infirmary?: import('./world/infirmary').InfirmaryState;
   kitchen?: import('./recipes').Kitchen;
   autopilot?: import('./ai/autopilot').Autopilot;
+  neighborhood?: import('./ai/neighborhood').Neighborhood;
   nextGreeting?: number;
   wardrobe?: import('./character/wardrobe').Wardrobe;
   care?: import('./ai/care').Care;
@@ -1076,6 +1095,7 @@ export interface GameState {
   postRaidProposal?: PostRaidProposal | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
+  productionQueue?: import('./ai/workshop').Workshop;
   weaponOrders?: import('./ai/weaponOrders').WeaponOrders;
   weaponStash?: Partial<Record<WeaponType, number>>;
   batteryCharge?: number;

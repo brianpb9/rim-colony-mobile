@@ -1,3 +1,6 @@
+import { ReleaseNotes } from './components/ReleaseNotes';
+import { Production, type Station } from './components/Production';
+import { neighborhoodStatus } from './game/ai/neighborhood';
 import { newsOf } from './game/world/campNews';
 import { BookOpen as StoryBook } from 'lucide-react';
 import { ColonyBrain, councilTick, stopCouncil } from './components/ColonyBrain';
@@ -6,6 +9,7 @@ import { CombatOrders } from './components/CombatOrders';
 import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
 import { newcomer } from './game/ai/arrivals';
 import { PilotControls } from './components/PilotControls';
+import { crops } from './game/fieldCrops';
 import { ZoneSheet, ZoneUndo } from './components/ZoneSheet';
 import type { ZoneReview, ZoneTool } from './game/zones';
 import { Eraser, Warehouse } from 'lucide-react';
@@ -165,7 +169,7 @@ import { RESOURCE_META, ResourceCostPills, ResourceIcon } from './components/Res
 import { StoryCardModal } from './components/StoryCardModal';
 
 type DockTab = 'select' | 'orders' | 'build' | 'colony' | 'more';
-type BuildCategory = 'structure' | 'furniture' | 'defense' | 'power' | 'prefab';
+type BuildCategory = 'production' | 'structure' | 'furniture' | 'defense' | 'power' | 'prefab';
 type RosterFilter = 'all' | 'injured' | 'drafted' | 'pinned';
 
 const MOVABLE_STRUCTURE_TYPES: ReadonlySet<Structure['type']> = new Set([
@@ -299,7 +303,9 @@ export function App() {
   const [follow, setFollow] = useState<string|null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState<boolean|'ai'>(false);
+  const [station, setStation] = useState<Station>('sewing_table');
+  const [settingsOpen, setSettingsOpen] = useState<boolean|'ai'|'production'|'release'>(false);
+  const openStation=(name:Station)=>{setStation(name);setSettingsOpen('production')};
   const [storyCardOpen, setStoryCardOpen] = useState(false);
   const [raidConfirmOpen, setRaidConfirmOpen] = useState(false);
   const [resourcePopover, setResourcePopover] = useState<'meal' | 'medicine' | 'wood' | 'steel' | 'power' | 'all' | null>(null);
@@ -985,6 +991,7 @@ export function App() {
       if (buildCat === 'structure') return def.category === 'structure' || def.category === 'floor';
       if (buildCat === 'furniture') return def.category === 'furniture';
       if (buildCat === 'defense') return def.category === 'defense';
+      if (buildCat === 'production') return def.category === 'production';
       if (buildCat === 'power') return def.category === 'special';
       return false;
     });
@@ -2997,6 +3004,9 @@ export function App() {
                       )}
                     </div>
 
+                    {STRUCTURES[inspectedStructure.type]?.category==='production'&&
+                      (inspectedStructure.type==='irrigator'?<p className="text-sm text-[#97d9b8]">+35% total growth within five tiles. Does not stack.</p>:
+                      <button className="min-h-11 px-4 rim-btn-brass rounded-lg font-bold" onClick={()=>openStation(inspectedStructure.type==='loom'?'sewing_table':inspectedStructure.type as Station)}>Work orders</button>)}
                     {(inspectedStructure.type==='stove'||inspectedStructure.type==='campfire') &&
                       <KitchenOrders state={state} onChange={persistPlan}/>}
                     {inspectedStructure.type === 'grave' && (
@@ -3687,9 +3697,11 @@ export function App() {
               const selected=activeTool.category==='zones' && tool.category==='zones'
                 ? activeTool.zone===tool.zone : JSON.stringify(activeTool)===JSON.stringify(tool);
               const resizing=selected && activeTool.category==='zones' && activeTool.resize;
+              const crop=selected && !resizing && activeTool.category==='zones' && activeTool.zone==='grow' ? activeTool.crop??'rice' : null;
               return <button key={label} type="button" aria-pressed={selected}
-                onClick={()=>handleSelectTool(tool,'orders')}>
-                <Icon aria-hidden/><span>{resizing ? activeTool.zone==='clear'?'Trim':'Expand' : label}</span>
+                aria-label={crop?'Choose a crop · '+crops[crop].name:undefined}
+                onClick={()=>crop?setZoneReview({mode:'crop',points:[],crop}):handleSelectTool(tool,'orders')}>
+                <Icon aria-hidden/><span>{resizing ? activeTool.zone==='clear'?'Trim':'Expand' : crop?crops[crop].name+' ▾':label}</span>
               </button>;
             })}
             <ZoneUndo state={state} complete={finishZoneEdit}/>
@@ -3703,6 +3715,7 @@ export function App() {
               {(
                 [
                   { id: 'structure', label: 'Walls & Floors' },
+                  { id: 'production', label: 'Production' },
                   { id: 'furniture', label: 'Shelter & Living' },
                   { id: 'defense', label: 'Defense' },
                   { id: 'power', label: 'Power & Tech' },
@@ -3712,7 +3725,7 @@ export function App() {
                 <button
                   key={cat.id}
                   type="button"
-                  onClick={() => { setBuildCat(cat.id); setLockedPreview(null); }}
+                  onClick={() => { setBuildCat(cat.id); setLockedPreview(null); setBuildInfoDismissed(true); }}
                   className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 border transition ${
                     buildCat === cat.id
                       ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
@@ -3725,6 +3738,7 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {buildCat==='production'&&<button className="shrink-0 min-h-[56px] px-3 text-sm font-bold rounded-xl rim-btn-brass" onClick={()=>openStation('sewing_table')}>Work orders</button>}
               {buildCat === 'prefab'
                 ? ROOM_PREFABS.map((pf) => {
                     const isAct = activeTool.category === 'prefab' && activeTool.prefab === pf.id;
@@ -3790,6 +3804,7 @@ export function App() {
                     );
                   })}
             </div>
+            {buildCat==='prefab'&&<p className="px-2 text-xs text-[#eec380]">{neighborhoodStatus(state)}</p>}
           </div>
         )}
 
@@ -3950,6 +3965,8 @@ export function App() {
                 <SlidersHorizontal className="w-4 h-4 text-[#71BD88]" />
                 <span>Colony AI</span>
               </button>
+              <button type="button" onClick={()=>{setMoreOpen(false);openStation('sewing_table')}} className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold">Work orders</button>
+              <button type="button" onClick={()=>{setMoreOpen(false);setSettingsOpen('release')}} className="min-h-[48px] px-3 rounded-xl rim-btn-steel text-xs font-bold">What's new · 1.2</button>
               <button
                 type="button"
                 onClick={() => {
@@ -4128,7 +4145,7 @@ export function App() {
         <div className="rf-modal-frame fixed inset-0 z-40 bg-black/65 flex items-center justify-center">
           <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
             <div className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 py-2 bg-[#1C282D] flex items-center justify-between gap-2 border-b border-white/10">
-              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">{settingsOpen==='ai'?'COLONY AI':'SETTINGS & ACCESSIBILITY'}</h2>
+              <h2 className="rim-display text-lg font-bold text-[#E8AD55]">{settingsOpen==='ai'?'COLONY AI':settingsOpen==='production'?'PRODUCTION':settingsOpen==='release'?'RIMFRONT · 1.2':'SETTINGS & ACCESSIBILITY'}</h2>
               <button
                 type="button"
                 aria-label="Close settings"
@@ -4139,8 +4156,8 @@ export function App() {
               </button>
             </div>
 
-            <ColonyBrain key={state.colonyId} s={state} settings/>
-            {settingsOpen!=='ai'&&<>
+            {settingsOpen==='production'?<Production key={station} initial={station} s={state} save={persistPlan}/>:settingsOpen==='release'?<ReleaseNotes/>:<ColonyBrain key={state.colonyId} s={state} settings/>}
+            {settingsOpen===true&&<>
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
                 <span className="font-semibold">Master audio</span>
@@ -4255,7 +4272,7 @@ export function App() {
           state={state}
           onSelectBuild={(structure) => {
             setGuideOpen(false);
-            setBuildCat(STRUCTURES[structure].category === 'special' ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
+            setBuildCat(STRUCTURES[structure].category === 'production'?'production':STRUCTURES[structure].category === 'special' ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
             handleSelectTool({ category: 'build', structure }, 'build');
           }}
           onSelectZone={(zone) => {

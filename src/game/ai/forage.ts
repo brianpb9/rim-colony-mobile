@@ -1,3 +1,4 @@
+import { foodYield } from '../fieldCrops';
 import { campAnchor, getColonyIndex } from '../colonyIndex';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { hasLineOfSight } from '../engine';
@@ -49,7 +50,7 @@ export function planForage(s:GameState,p:Pawn) {
   for (const q of s.pawns) {
     if (q===p || q.job.type!=='harvest' || !availableForAssignment(s,q)) continue;
     const t=s.tiles[q.job.targetY??-1]?.[q.job.targetX??-1];
-    if (t && readyToHarvest(t)) expected+=t.natural==='crop_rice'?6:5;
+    if (t && readyToHarvest(t)) expected+=foodYield(s,t);
     if (expected>=n.target*2) return;
   }
   // Prefer a ripe field over sending the crew farther afield. Defer to the

@@ -36,3 +36,11 @@
 }
 .rf-cloth .rf-kit {margin-top:9px;padding:10px;border:1px solid #3e5256;background:#142126;border-radius:11px;}
 .rf-cloth .rf-kit p {margin:3px 0;}
+.rf-tailor h4 {margin:18px 0 4px; padding-top:12px; border-top:1px solid #ffffff24; color:#f8dbab; font-size:1rem}
+.rf-tailor .rf-layer {padding-bottom:8px}
+.rf-tailor-stations {display:flex; flex-wrap:wrap; gap:6px; margin-bottom:5px}
+.rf-tailor-stations span {font-size:.8rem; padding:4px 8px; border-radius:7px; background:#131f22; color:#becece}
+.rf-tailor-stations span[data-active=true] {background:#1c413b; color:#a7e6cf}
+.rf-cloth.rf-tailor button.rf-tailor-submit {width:100%; color:#29221a; background:#edbd76; border-color:#fad69c}
+.rf-cloth.rf-tailor button.rf-tailor-submit:enabled:hover {background:#ffd798}
+.rf-tailor progress {display:block; width:100%; accent-color:#8bcdb0; height:7px; margin:6px 0}

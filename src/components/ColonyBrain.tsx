@@ -1,3 +1,4 @@
+import { PhoneBrain,phoneLink,tickPhone,stopPhone } from './PhoneBrain';
 import { useSyncExternalStore } from 'react';
 import { isCompanion, linkView, paired, requestCouncil, subscribeLink } from './councilLink';
 import { PairPanel } from './PairCouncils';
@@ -29,6 +30,7 @@ const running=new WeakMap<GameState,Session>();
 const redraw=new WeakMap<GameState,()=>void>();
 const companion=()=>isCompanion()||paired();
 export function stopCouncil(s:GameState){
+  stopPhone(s);
   running.get(s)?.request?.abort();
   running.delete(s);
   stopMobilePlan(s);
@@ -45,6 +47,7 @@ function activeSession(s:GameState){
 
 // Poll the local scheduler only while connected. Network latency never holds a frame.
 export function councilTick(s:GameState){
+  if(tickPhone(s))return;
   const link=activeSession(s);
   if(!link||(!link.request&&(link.count>=6||!Number.isFinite(link.next))))return tickMobilePlan(s);
   if(link.request||link.count>=6||document.hidden||performance.now()<link.next)return;
@@ -152,6 +155,7 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
   };
   const live=adviceLabel(s);
   const active=handsFreeActive(s);
+  const phone=phoneLink(s);
   const on=!!session&&Number.isFinite(session.next)&&(session.count<6||!!session.request);
   const mayor=s.pawns.find(p=>!p.dead&&s.mayorId===p.id);
   const mayorName=mayor?'Mayor · '+mayor.name:'Colony leader';
@@ -160,14 +164,15 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
   return <section aria-label="Colony brain" className={settings?'text-sm bg-[#11191C]/80 rounded-xl p-3 space-y-2':'text-[13px] border-t border-white/20 mt-3'}>
     <div className="flex items-center justify-between gap-1 mt-1">
       <strong className="text-[15px] text-[#f7c36e]">Colony brain</strong>
-      <span className="text-[#aae5c7] font-bold">{on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
+      <span className="text-[#aae5c7] font-bold">{phone&&(Number.isFinite(phone.next)&&phone.used<6||phone.pending)?phone.kind+' on':on?'Codex on':mobilePlanActive(s)?'Plan active':'Local AI'}</span>
     </div>
-    {settings&&allowPair&&<div className="grid grid-cols-2 gap-1.5">
+    {settings&&!mac&&!on&&location.hostname!=='appassets.androidplatform.net'&&<PhoneBrain s={s} reset={()=>stopCouncil(s)} update={draw}/>}
+    {settings&&allowPair&&!phone&&<div className="grid grid-cols-2 gap-1.5">
       {(['apps','live'] as const).map(id=><button key={id} type="button" aria-pressed={mode===id}
         onClick={()=>setMode(id)} className={'min-h-11 rounded-xl px-2 font-bold text-sm '+(id===mode?'rim-btn-brass':'rim-btn-steel')}>
         {id==='apps'?'AI apps':'Live · Mac'}</button>)}
     </div>}
-    {showLive&&local?<><div className="grid gap-2 mt-2 mb-2">
+    {!phone&&showLive&&local?<><div className="grid gap-2 mt-2 mb-2">
       <label className="block"><b>{mayorName}</b> · chooses the job
         <select aria-label="Leader model" className={style} disabled={on} value={roles.leader} onChange={e=>change({...roles,leader:e.target.value as Model})}>
           {choices}
@@ -198,8 +203,8 @@ export function ColonyBrain({s,settings=false}:{s:GameState;settings?:boolean}){
     </>:null}
     {live&&<p className="text-[#aae5c7]">{session?.report?live.split(' · '+session.report)[0]:live}</p>}
     {settings&&!showLive&&on&&<p>Use local AI under Live · Mac before applying an app plan.</p>}
-    {(!showLive||!settings)&&!on&&<MobilePlan s={s} settings={settings} onChange={draw}/>}
-    {settings&&showLive&&(mac?<a href="/#pair" target="_blank" rel="noopener noreferrer" className="rim-btn-steel rounded-xl flex items-center justify-center min-h-11 px-3 font-bold text-sm">Pair a phone</a>:<PairPanel/>)}
-    {active&&(!showLive||!settings)&&!on&&!mobilePlanActive(s)&&<CopyAdvice s={s}/>}
+    {!phone&&(!showLive||!settings)&&!on&&<MobilePlan s={s} settings={settings} onChange={draw}/>}
+    {settings&&!phone&&showLive&&(mac?<a href="/#pair" target="_blank" rel="noopener noreferrer" className="rim-btn-steel rounded-xl flex items-center justify-center min-h-11 px-3 font-bold text-sm">Pair a phone</a>:<PairPanel/>)}
+    {active&&!phone&&(!showLive||!settings)&&!on&&!mobilePlanActive(s)&&<CopyAdvice s={s}/>}
   </section>
 }

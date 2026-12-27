@@ -1,0 +1,15 @@
+export function ReleaseNotes(){
+ return <div className="space-y-4 text-sm">
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.2 beta · Room to grow</h3>
+  {[
+    ['A second roof','Autopilot can plan a lit annex with a path after the first dorm. Check Build → Room Prefabs for progress, or place a room yourself.'],
+    ['Field planning','Choose a seed under Orders → Grow Zone or change the next planting on an existing field. Food, fiber and medicine compete for space.'],
+    ['From cotton to coats','Build → Production has a loom and a sewing table. Order clothing for a resident in More → Work orders.'],
+    ['Village industry','Mill grain and bake bread, boil dressings or forge tools. Workers walk to the station. Each batch uses materials when it finishes.'],
+    ['Six new studies','Research crops, irrigation, specialist clothing, remedies, grinding and tool steel.'],
+    ['Optional advice','More → Colony AI can consult an OpenAI API account. A ChatGPT plan requires the on-device edition. Local AI remains the default.'],
+  ].map(([title,body])=><section key={title}><h4 className="font-bold text-[#9ddabe]">{title}</h4><p>{body}</p></section>)}
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.1.1 · One beta address</h3>
+  <p>The beta opens without a Vercel account. To move a colony from an older address, choose All colonies → Export save there and Import save here.</p>
+ </div>
+}

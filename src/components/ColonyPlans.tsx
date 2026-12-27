@@ -1,3 +1,4 @@
+import { fieldMandate, fieldOutlook } from '../game/ai/fieldExpansion';
 import { handsFreeActive, endHandsFree, setLivingEnabled } from '../game/ai/living';
 import { eventInbox } from '../game/ai/handsFree';
 import { CouncilAgenda } from './CouncilAgenda';
@@ -281,6 +282,11 @@ function PolicyControls({state, onChange}: Pick<PlanProps, 'state' | 'onChange'>
   );
 }
 
+function FieldForecast({state}:{state:GameState}) {
+  const report=fieldOutlook(state);
+  return <p className="rp-note"><b>Field forecast</b> · {report.reason} {report.status}</p>;
+}
+
 function Ledger({project:p, facts}: {project:Project; facts:Facts}) {
   if (p.goal==='farm') return <p className="rp-note">A grower plants the plot when the ground is warm.</p>;
   return (
@@ -513,6 +519,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
                 onClose();
               }}>End session</button>
             </div>
+            {fieldMandate(state) && <FieldForecast state={state}/>}
             {eventInbox(state).map(event => <p key={event.id} className="rp-note"><b>{event.title}</b> · {event.detail}</p>)}
           </section>}
           {historical && target ? <Result target={target} state={state} project={p && finished(p) ? p : undefined}/> :

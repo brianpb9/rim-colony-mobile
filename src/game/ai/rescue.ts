@@ -1,3 +1,4 @@
+import { kitPatterns } from '../character/wardrobe';
 import { paceMultiplier } from '../simulation';
 import { handsFreeActive } from './living';
 import { allowTreatmentSupply, takePlayerControl } from './defense';
@@ -127,7 +128,8 @@ function duration(s: GameState, p: Pawn, path: Point[], progress = 0, start: Poi
 }
 
 export function treatmentRate(s: GameState, p: Pawn) {
-  return (0.75 + p.skills.medical * 0.055) * (s.research.unlocked.medicine_craft ? 1.35 : 1);
+  return (0.75 + p.skills.medical * 0.055) * (s.research.unlocked.medicine_craft ? 1.35 : 1) *
+    (p.workGear?.kind==='satchel'?kitPatterns.satchel.rate:1);
 }
 
 const binding = 'Binding own wounds';

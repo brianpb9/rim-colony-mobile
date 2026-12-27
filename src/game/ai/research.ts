@@ -5,6 +5,8 @@ import { availableForAssignment } from '../character/journey';
 import { hasLineOfSight } from '../engine';
 
 const purpose:Record<TechId,string> = {
+  weaving:'sew specialist gear', horticulture:'grow more food', irrigation:'water our fields',
+  milling:'stretch grain supplies', metallurgy:'forge hardened picks', herbalism:'prepare remedies',
   electricity:'power the camp', medicine_craft:'treat wounds faster', stonecutting:'get more from each vein',
   armory:'make armor',precision_turrets:'build automated defenses',starship:'design a ship reactor'
 };

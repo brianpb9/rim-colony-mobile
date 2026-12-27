@@ -1,3 +1,4 @@
+import { Scissors, Grid2x2, Wheat, Anvil, Leaf, Droplets } from 'lucide-react';
 import React from 'react';
 import { StructureType } from '../game/types';
 
@@ -8,6 +9,13 @@ interface BuildIconProps {
 
 export const BuildIcon: React.FC<BuildIconProps> = ({ type, className = 'w-4 h-4 shrink-0' }) => {
   switch (type) {
+    case 'sewing_table': return <Scissors className={className} color="#79bdb0"/>;
+    case 'loom': return <Grid2x2 className={className} color="#d09974"/>;
+    case 'mill': return <Wheat className={className} color="#edbd72"/>;
+    case 'forge': return <Anvil className={className} color="#e98752"/>;
+    case 'herb_bench': return <Leaf className={className} color="#92c37c"/>;
+    case 'irrigator': return <Droplets className={className} color="#73c8e7"/>;
+
     case 'wood_wall':
       return (
         <svg viewBox="0 0 20 20" className={className} fill="none">

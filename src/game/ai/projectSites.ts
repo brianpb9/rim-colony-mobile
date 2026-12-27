@@ -1,3 +1,4 @@
+import { fieldMandate } from './fieldExpansion';
 import { reportedSide } from './readiness';
 import { handsFreeActive } from './living';
 import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
@@ -98,6 +99,7 @@ function survey(s: GameState, radius: number) {
     if (fl.secondLampX != null && fl.secondLampY != null) reserve({ x: fl.secondLampX, y: fl.secondLampY });
   }
   const { steps, count } = routes(open, w, start);
+  const expansion=fieldMandate(s);
   const available = (t: Tile, allowFloor = false) => {
     const k = t.y * w + t.x;
     return (
@@ -109,7 +111,7 @@ function survey(s: GameState, radius: number) {
       (allowFloor || (t.terrain !== 'wood_floor' && t.terrain !== 'stone_floor'))
     );
   };
-  return { s, w, home, start, open, steps, count, available };
+  return { expansion, s, w, home, start, open, steps, count, available };
 }
 
 export function safeTrees(s: GameState, radius: number): Point[] {
@@ -144,7 +146,65 @@ export function tableFacts(s:GameState, p:Point) {
   return { seats:diningSpots(s,p).length, distance:Math.round(Math.sqrt(dist2(h,p))) };
 }
 
-function vacant(q: Survey, goal: Goal, x: number, y: number) {
+// Keep a clear camp core for housing, the cross through the hearth for
+// travel, one tile around doors and staged work, and complete field edges.
+// Joining two tiles of a matching row is allowed. A crooked one-tile join,
+// felled player zone or non-rice strip does not become part of this project.
+function fieldMargin(q:Survey,x:number,y:number) {
+  if(x<=q.home.x && x+1>=q.home.x || y<=q.home.y && y+1>=q.home.y)return 0;
+  for(let row=y;row<=y+1;row++)for(let col=x;col<=x+1;col++){
+    if(dist2(q.home,{x:col,y:row})<25 || q.s.tiles[row][col].zonePolicy)return 0;
+  }
+  for(const p of q.s.autonomy?.projects??[]){
+    if(!p.site||p.goal==='farm'||p.goal==='wood'||p.status==='cancelled')continue;
+    const shape=shapes[p.housing??p.goal];
+    if(x+2>=p.site.x && x<=p.site.x+shape.width && y+2>=p.site.y && y<=p.site.y+shape.height)return 0;
+  }
+  let edges=0;
+  for(const [sx,sy,dx,dy] of [[x,y-1,1,0],[x,y+2,1,0],[x-1,y,0,1],[x+2,y,0,1]]){
+    let rice=0;
+    for(let k=0;k<=1;k++){
+      const t=q.s.tiles[sy+k*dy][sx+k*dx];
+      if(t.structure||t.blueprint||t.zonePolicy||t.zone==='stockpile'||t.designation!=='none')return 0;
+      if(t.zone==='grow') {
+        if(t.cropPlan && t.cropPlan!=='rice')return 0;
+        rice++;
+      }
+    }
+    if(rice===1)return 0;
+    if(rice===2) {
+      // Extend only the short edge of a complete two-tile-wide strip.
+      // A row may have at most eight tiles before a walking lane is due.
+      const rx=sx===x-1?-1:sx===x+2?1:0, ry=sy===y-1?-1:sy===y+2?1:0;
+      for(let n=0;n<=6;n++){
+        const row=q.s.tiles[sy+ry*n];
+        const col=sx+rx*n;
+        const a=row?.[col], b=q.s.tiles[sy+ry*n+dy]?.[col+dx];
+        if(a?.zone!=='grow' && b?.zone!=='grow')break;
+        if(n===6 || !a || !b || a.zone!=='grow' || b.zone!=='grow' || a.zonePolicy || b.zonePolicy ||
+            a.cropPlan || b.cropPlan || q.s.tiles[sy+ry*n-dy]?.[col-dx]?.zone==='grow' ||
+            q.s.tiles[sy+ry*n+dy*2]?.[col+dx*2]?.zone==='grow')return 0;
+      }
+      edges++;
+    }
+  }
+  return edges>1?0:1+edges;
+}
+
+function fieldRank(q:Survey,x:number,y:number) {
+  const edge=fieldMargin(q,x,y);
+  // Prefer closing a strip. If we start a new one, leave room to extend
+  // either end instead of scattering small plots around the hearth.
+  let score=(1-edge)*20;
+  if(edge===1)for(const [dx,dy] of [[0,-2],[0,2],[-2,0],[2,0]]) {
+    if(vacant(q,'farm',x+dx,y+dy))score-=4;
+  }
+  for(const t of [q.s.tiles[y][x],q.s.tiles[y][x+1],q.s.tiles[y+1][x],q.s.tiles[y+1][x+1]])
+    if(t.terrain==='rich_soil')score-=.4;
+  return score;
+}
+
+function vacant(q: Survey, goal: Goal, x: number, y: number, futureCabin=false) {
   const shape = shapes[goal];
   if (x < 1 || y < 1 || x + shape.width >= q.w || y + shape.height >= q.s.height) return false;
   for (let row = y; row < y + shape.height; row++) {
@@ -155,9 +215,11 @@ function vacant(q: Survey, goal: Goal, x: number, y: number) {
         const n=q.s.tiles[row+dy]?.[col+dx];
         return n?.structure?.type==='table' || n?.blueprint?.structure==='table';
       })) return false;
-      if (t.natural !== 'none' || t.designation !== 'none' || !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
+      const futureTree = futureCabin && goal==='cabin' && t.natural==='tree';
+      if ((!futureTree && t.natural !== 'none') || t.designation !== 'none' || !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
     }
   }
+  if (goal==='farm' && q.expansion && !fieldMargin(q,x,y))return false;
   if (goal === 'table') return diningSpots(q.s,{x,y}).filter(t=>q.steps[t.y*q.w+t.x]).length >= 2;
   if (goal === 'bed' || goal==='heater' || goal==='cooler') return isTileEnclosed(q.s, x, y);
   const door = doors[goal];
@@ -196,6 +258,12 @@ export function validSite(s: GameState, goal: Goal, p: Point, radius: number): b
   return vacant(q, goal, p.x, p.y) && preservesAccess(q, goal, p.x, p.y);
 }
 
+// A survey only. Normal placement still requires an empty, fully valid plot.
+export function cabinSurvey(s:GameState,radius:number) {
+  const q=survey(s,radius);
+  return ({x,y}:Point)=>vacant(q,'cabin',x,y,true)&&preservesAccess(q,'cabin',x,y);
+}
+
 export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
   const q = survey(s, radius);
   // The public after-action report is a past observation. Never query the
@@ -211,7 +279,9 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
       // Leave space around the hearth for meals and paths, prefer a short approach.
       const doorway = goal === 'bed' && [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy]) =>
         s.tiles[y+dy][x+dx].structure?.type === 'door');
-      const spacing=goal==='table' ? (4 - diningSpots(s,{x,y}).length)*2 :
+      const spacing=goal==='farm' && q.expansion ?
+        fieldRank(q,x,y) :
+        goal==='table' ? (4 - diningSpots(s,{x,y}).length)*2 :
         goal==='sandbag' ? Math.abs(steps-6)*3 + (edge ?
           -(edge==='N'?q.home.y-y:edge==='S'?y-q.home.y:edge==='E'?x-q.home.x:q.home.x-x)
           : q.home.y>=y ? 4 : 0) :

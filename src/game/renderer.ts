@@ -1,3 +1,5 @@
+import {drawWorkshop} from './workshopArt';
+import { cropOf, cropPlan, crops, fieldSoil } from './fieldCrops';
 import { zoneTargets, type ZonePreview } from './zones';
 import { pawnAnchor } from './character/rest';
 import { readyToHarvest } from './harvest';
@@ -653,6 +655,12 @@ function drawZone(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: num
   } else if (tile.zone === 'grow') {
     ctx.fillStyle = 'rgba(74, 222, 128, 0.12)';
     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+    if(tile.cropPlan){
+      ctx.fillStyle='#473525';
+      ctx.fillRect(px+3,py+3,8,8);
+      ctx.fillStyle=crops[cropPlan(tile)].color;
+      ctx.fillRect(px+4,py+4,6,6);
+    }
     // Subtle plowed furrow guides inside grow zones
     ctx.fillStyle = 'rgba(52, 34, 18, 0.2)';
     ctx.fillRect(px + 4, py + 10, TILE_SIZE - 8, 2);
@@ -1103,6 +1111,42 @@ function drawNatural(
     const stalkH = 5 + g * 12;
     const sway = reducedMotion || lowPerf ? 0 : Math.sin(animTime * 2.2 + tile.x * 0.8 + tile.y) * 1.4;
     const ripe = readyToHarvest(tile);
+    if (tile.crop) {
+      const id=cropOf(tile);
+      for (let i=0;i<3;i++) {
+        const x=px+9+i*11, y=py+33-(i%2)*5;
+        const tip=y-Math.round(stalkH*(id==='maize'?1.43:id==='potato'||id==='sweetpotato'||id==='squash'||id==='berries'?.61:1));
+        ctx.fillStyle='#563c2e';
+        ctx.fillRect(x-5,y-3,11,4);
+        ctx.fillStyle=id==='berries'?'#245639':'#386538';
+        ctx.fillRect(x-1,tip,3,y-tip);
+        const w=id==='beans'||id==='yarrow'?4:6;
+        ctx.fillRect(x-w,tip+2,w,5);
+        ctx.fillRect(x+1,tip-1,w,6);
+        ctx.fillStyle=id==='maize'?'#a7c954':'#75b850';
+        ctx.fillRect(x-w,tip+1,w-1,3);
+        ctx.fillRect(x+1,tip-1,w,3);
+        if (g<.48) continue;
+        ctx.fillStyle=ripe?crops[id].color:'#9db774';
+        if (id==='potato'||id==='sweetpotato'||id==='squash') {
+          ctx.fillRect(x-5,y-2,5,3);
+          ctx.fillRect(x+2,y-4,4,4);
+        } else if (id==='berries'||id==='tomato') {
+          ctx.fillRect(x-5,tip+2,3,3);
+          ctx.fillRect(x+1,tip-3,3,3);
+          ctx.fillRect(x+4,tip+3,3,3);
+        } else if (id==='cotton'||id==='yarrow'||id==='flax') {
+          ctx.fillRect(x-4,tip-3,8,5);
+          ctx.fillRect(x-2,tip-5,4,8);
+          if(ripe){ctx.fillStyle='#fff';ctx.fillRect(x-2,tip-3,3,2);}
+        } else {
+          ctx.fillRect(x-4,tip+2,3,id==='beans'?7:9);
+          ctx.fillRect(x+2,tip,3,6);
+          if(ripe){ctx.fillStyle='#fcf6a4';ctx.fillRect(x-4,tip+3,1,4);}
+        }
+      }
+      return;
+    }
     ctx.strokeStyle = ripe ? '#eab308' : g > 0.5 ? '#4ade80' : '#86efac';
     ctx.lineWidth = 2;
     for (let i = 0; i < 4; i++) {
@@ -2232,6 +2276,8 @@ function drawStructure(
       }
       break;
     }
+    case 'mill': case 'sewing_table': case 'loom': case 'irrigator': case 'herb_bench': case 'forge':
+      drawWorkshop(ctx,s.type,px,py);break;
     case 'research_bench': {
       // Handcrafted Frontier Research Workbench + Glowing Blueprint Parchment + Warm Brass Desk Lamp
       drawBuildingShadow(ctx, px + 3, py + 5, TILE_SIZE - 6, TILE_SIZE - 9, 4.5);
@@ -3795,6 +3841,15 @@ function drawPawnBody(
       ctx.stroke();
     }
 
+    if (pawn.worn?.pattern==='wrap' || pawn.workGear?.kind==='satchel') {
+      ctx.lineWidth=2.4;
+      ctx.strokeStyle=pawn.workGear?.kind==='satchel'?'#563820':'#fff0cd';
+      ctx.beginPath();ctx.moveTo(-7,bob);ctx.lineTo(6,7+bob);ctx.stroke();
+    } else if(pawn.worn?.pattern==='parka') {
+      ctx.fillStyle='#d9ece9';
+      ctx.fillRect(-6,1+bob,12,2);
+      ctx.fillRect(-6,8+bob,12,1);
+    }
     if (pawn.workGear?.kind==='belt') {
       ctx.fillStyle='#5c3523';
       ctx.fillRect(-8,5+bob,16,3);
@@ -3805,13 +3860,27 @@ function drawPawnBody(
       ctx.fillStyle='#d8dfe2';
       ctx.fillRect(-8,2+bob,2,4);
       ctx.fillRect(-9,2+bob,4,1.5);
-    } else if(pawn.workGear?.kind==='mitts') {
+    } else if(pawn.workGear?.kind==='satchel') {
+      ctx.fillStyle='#ab4337';ctx.fillRect(1,4+bob,8,6);
+      ctx.fillStyle='#fff2d8';ctx.fillRect(4,5+bob,2,4);ctx.fillRect(3,6+bob,4,2);
+    } else if(pawn.workGear?.kind==='cape') {
+      ctx.fillStyle='#ae4227';
+      ctx.beginPath();ctx.moveTo(-8,bob);ctx.lineTo(8,bob);ctx.lineTo(11,bob+9);
+      ctx.lineTo(5,bob+5);ctx.lineTo(-5,bob+5);ctx.lineTo(-11,bob+9);ctx.fill();
+      ctx.fillStyle='#fbc672'; ctx.fillRect(-2,bob+2,4,2);
+    } else if(pawn.workGear?.kind==='apron'||pawn.workGear?.kind==='vest') {
+      const apron=pawn.workGear.kind==='apron';
+      ctx.fillStyle=apron?'#367365':'#353e57';ctx.fillRect(-6,1+bob,12,10);
+      ctx.fillStyle=apron?'#98cead':'#7989a0';
+      if(apron)ctx.fillRect(-4,6+bob,8,3);
+      else for(let y=2;y<=8;y+=3)ctx.fillRect(-5,bob+y,10,1);
+    } else if(pawn.workGear) {
       for(const sign of [-1,1]) {
-        ctx.fillStyle='#c35038';
+        ctx.fillStyle=pawn.workGear.kind==='gloves'?'#598640':pawn.workGear.kind==='cuffs'?'#40779b':'#c35038';
         ctx.strokeStyle='#542f22';
         ctx.lineWidth=.8;
         ctx.beginPath();
-        ctx.roundRect(sign*8-2.6,3+bob,5.2,6,2);
+        ctx.roundRect(sign*8-2.6,3+bob,5.2,pawn.workGear.kind==='cuffs'?3.5:6,2);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle='#f2c582';
@@ -4422,7 +4491,7 @@ function isTileValidForTool(
     }
     if (
       tool.zone === 'grow' &&
-      (tile.terrain === 'wood_floor' || tile.terrain === 'stone_floor' || tile.terrain === 'sand')
+      !fieldSoil(tile.terrain,tool.crop)
     ) {
       return false;
     }

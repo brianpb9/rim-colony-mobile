@@ -1539,6 +1539,29 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
               isRaider
             )}
 
+            {pawn.worn?.pattern==='wrap' && <path d="M36 81Q58 105 91 111L87 121Q54 110 28 86Z" fill="#f7edd0" stroke="#9c753e" strokeWidth="2"/>}
+            {pawn.worn?.pattern==='parka' && <path d="M32 99Q60 108 88 99M32 110Q60 119 88 110" fill="none" stroke="#bbd8de" strokeWidth="2"/>}
+            {pawn.workGear?.kind==='satchel' && <g stroke={INK} strokeLinejoin="round" strokeWidth="2">
+              <path d="M31 82L83 112L78 119L26 88Z" fill="#845737"/>
+              <rect x="66" y="101" width="28" height="23" rx="4" fill="#ac4033"/>
+              <path d="M73 112H87M80 105V119" stroke="#fff2d8" strokeWidth="5"/>
+            </g>}
+            {pawn.workGear?.kind==='cape' && <g stroke={INK} strokeWidth="2">
+              <path d="M41 80Q60 94 79 80Q104 83 109 117L84 99Q59 108 36 99L11 117Q16 83 41 80Z" fill="#ae4227"/>
+              <circle cx="60" cy="94" r="4" fill="#fbc672"/>
+            </g>}
+            {pawn.workGear?.kind==='apron' && <g stroke={INK} strokeWidth="2">
+              <path d="M39 81L45 81L47 91H73L75 81L81 81L80 101L86 131H34L40 101Z" fill="#367365"/>
+              <path d="M44 108H76V118Q60 126 44 118Z" fill="#98cead"/>
+            </g>}
+            {pawn.workGear?.kind==='vest' && !pawn.hasArmor && <g stroke={INK} strokeWidth="2">
+              <path d="M33 84L46 80L60 96L74 80L87 84L84 119H36Z" fill="#353e57"/>
+              <path d="M36 99H84M36 106H84M36 113H84" stroke="#7989a0"/>
+            </g>}
+            {pawn.workGear?.kind==='cuffs' && <g stroke={INK} strokeWidth="2">
+              <rect x="13" y="99" width="18" height="12" rx="2" fill="#40779b"/>
+              <rect x="89" y="99" width="18" height="12" rx="2" fill="#40779b"/>
+            </g>}
             {pawn.workGear?.kind==='belt' && <g stroke={INK} strokeWidth="1.8" strokeLinejoin="round">
               <path d="M26 107Q60 113 94 107V116Q60 121 26 116Z" fill="#68422b"/>
               <rect x="53" y="109" width="14" height="10" rx="1.5" fill="#e7b464"/>
@@ -1548,9 +1571,9 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
               <rect x="24" y="103" width="19" height="18" rx="3" fill="#a26239"/>
               <path d="M25 107L34 111L42 107" fill="none"/>
             </g>}
-            {pawn.workGear?.kind==='mitts' && <g stroke={INK} strokeWidth="2">
+            {(pawn.workGear?.kind==='mitts' || pawn.workGear?.kind==='gloves') && <g stroke={INK} strokeWidth="2">
               {[1,-1].map(sign=><g key={sign} transform={sign===1?'':'translate(120 0) scale(-1 1)'}>
-                <path d="M15 105L29 107L29 112Q37 106 37 114L31 123Q21 131 15 122Z" fill="#c35038"/>
+                <path d="M15 105L29 107L29 112Q37 106 37 114L31 123Q21 131 15 122Z" fill={pawn.workGear?.kind==='gloves'?'#598640':'#c35038'}/>
                 <path d="M14 101H30V108H14Z" fill="#f2c582"/>
                 <path d="M18 113L26 122M25 113L18 122" stroke="#f2c582" strokeWidth="1.6"/>
               </g>)}

@@ -1,3 +1,5 @@
+import { workshopChoice } from './workshop';
+import { cropOf, cropPlan, crops, ediblePlant, fieldSoil } from '../fieldCrops';
 import { canWorkHere, routeToWork, workSite } from './fieldSense';
 import { weighShiftPlan } from './mobilePlan';
 import { weighVacancy } from './succession';
@@ -829,6 +831,8 @@ export function chooseUtilityJob(
     }
   }
 
+  const batch=workshopChoice(state,pawn);
+  if(batch)candidates.push(batch);
   if (state.weaponOrders?.items?.length && buildPrio > 0) {
     const order = availableWeaponOrder(state, pawn);
     if (order) candidates.push({
@@ -933,18 +937,21 @@ export function chooseUtilityJob(
     // empty. Keep a reachable backup if the best crop is behind a wall.
     const emptyPantry = handsFreeActive(state) && state.resources.raw_food < 2 &&
       state.resources.meal <= mealHeld(state);
-    const {tile:harvT,reason:harvTAccess} = workSite(state,pawn,
-      [...idx.designations.harvest.filter(readyToHarvest), ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
-      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-    );
+    const ripe=[...idx.designations.harvest.filter(readyToHarvest),
+      ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)];
+    const available=(t:Tile)=>!isTileClaimedByOther(state,pawn.id,t.x,t.y);
+    const hungry=emptyPantry?workSite(state,pawn,ripe,t=>ediblePlant(t)&&available(t)):undefined;
+    const {tile:harvT,reason:harvTAccess}=hungry?.tile?hungry:workSite(state,pawn,ripe,available);
     if (harvT) {
+      const edible=ediblePlant(harvT);
+      const harvestLabel=harvT.crop?'Harvesting '+crops[cropOf(harvT)].name:'Harvesting';
       const d = dist(pawn.x, pawn.y, harvT.x + 0.5, harvT.y + 0.5);
       candidates.push({
         jobType: 'harvest', adviserSite: harvT,
-        label: 'Harvesting',
-        score: emptyPantry ? 93 :
+        label: harvestLabel,
+        score: emptyPantry && edible ? 93 :
           priorityScore(growPrio) +
-          3 + provisionPriority(state,pawn,'harvest') +
+          3 + (edible?provisionPriority(state,pawn,'harvest'):0) +
           pawn.skills.growing * 1.1 +
           mentorGrow.bonus -
           d * 0.25 +
@@ -954,8 +961,8 @@ export function chooseUtilityJob(
           const path = routeToWork(state,pawn,harvT);
           if (!path) return false;
           pawn.path = path;
-          pawn.job = { type: 'harvest', targetX: harvT.x, targetY: harvT.y, label: 'Harvesting' };
-          beginProvision(state,pawn,'harvest',harvT);
+          pawn.job = { type: 'harvest', targetX: harvT.x, targetY: harvT.y, label: harvestLabel };
+          if(edible)beginProvision(state,pawn,'harvest',harvT);
           return true;
         },
       });
@@ -965,7 +972,7 @@ export function chooseUtilityJob(
     if (state.season !== 'winter' && ambientTemp > 0) {
       const {tile:sowT,reason:sowTAccess} = workSite(state,pawn,
         idx.growTiles,
-        (t) => t.natural === 'none' && !t.structure && !t.blueprint && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        (t) => t.natural === 'none' && !t.structure && !t.blueprint && fieldSoil(t.terrain,cropPlan(t)) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
       );
       if (sowT) {
         const d = dist(pawn.x, pawn.y, sowT.x + 0.5, sowT.y + 0.5);
@@ -979,7 +986,7 @@ export function chooseUtilityJob(
             mentorGrow.bonus -
             d * 0.25 +
             workSchedMod,
-          reason: routeReason(joinReason(`open farm zone ready for rice (Grow priority ${growPrio})`, mentorGrow.note), sowTAccess),
+          reason: routeReason(joinReason(`open farm zone ready for ${crops[cropPlan(sowT)].name.toLowerCase()} (Grow priority ${growPrio})`, mentorGrow.note), sowTAccess),
           apply: () => {
             const path = routeToWork(state,pawn,sowT);
             if (!path) return false;
@@ -990,7 +997,7 @@ export function chooseUtilityJob(
               targetY: sowT.y,
               progress: 0,
               progressMax: 1.5,
-              label: 'Sowing Rice',
+              label: 'Sowing '+crops[cropPlan(sowT)].name,
             };
             return true;
           },

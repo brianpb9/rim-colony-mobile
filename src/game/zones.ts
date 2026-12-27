@@ -1,3 +1,4 @@
+import { cropPlan, crops, fieldSoil, isCrop, type Crop } from './fieldCrops';
 import { getColonyIndex, markGridDirty } from './colonyIndex';
 import { canColonyReach, findPath, isTileWalkable } from './pathfinding';
 import type { ActiveTool, GameState, Pawn, Tile, ZonePolicy, ZoneSnapshot, ZoneType } from './types';
@@ -19,7 +20,8 @@ export function zoneArea(s:GameState, start:Cell): Tile[] {
   const seen = new Set([seed]);
   for (const t of result) for (const p of neighbours(t)) {
     const n = at(s,p);
-    if (n && !seen.has(n) && n.zone===seed.zone && n.zonePolicy===seed.zonePolicy) {
+    if (n && !seen.has(n) && n.zone===seed.zone && n.zonePolicy===seed.zonePolicy &&
+        (seed.zone!=='grow' || cropPlan(n)===cropPlan(seed))) {
       seen.add(n);
       result.push(n);
     }
@@ -31,6 +33,8 @@ export function zoneTargets(s:GameState, points:Cell[], tool:ZoneTool, filter:Zo
   const candidates = new Set<Tile>();
   const anchor = tool.resize;
   if (anchor && at(s,anchor)?.zone!==anchor.kind) return [];
+  const plan=anchor?cropPlan(at(s,anchor)!):tool.crop;
+  if(plan!==undefined && !isCrop(plan))return [];
   for (const p of points) {
     const t = at(s,p);
     if (!t) continue;
@@ -38,7 +42,7 @@ export function zoneTargets(s:GameState, points:Cell[], tool:ZoneTool, filter:Zo
       if (t.zone!=='none' && (filter==='both' || filter===t.zone)) candidates.add(t);
     } else if (t.zone==='none' && t.terrain!=='water' && t.natural!=='rock' && t.natural!=='steel_ore' &&
         !(tool.source==='project' && t.zonePolicy==='cleared') &&
-        !(tool.zone==='grow' && (t.terrain==='wood_floor' || t.terrain==='stone_floor' || t.terrain==='sand'))) {
+        (tool.zone!=='grow' || fieldSoil(t.terrain,plan))) {
       candidates.add(t);
     }
   }
@@ -135,27 +139,34 @@ function refresh(s:GameState) {
     } else if (x!==undefined && y!==undefined && (type==='sow' || type==='harvest')) {
       const t=s.tiles[y]?.[x];
       if (!t || (type==='sow' ? t.zone!=='grow' || t.zonePolicy : !mayHarvest(t))) release(p);
+      else if(type==='sow')p.job.label='Sowing '+crops[cropPlan(t)].name;
     }
   }
 }
 
-function write(t:Tile,zone:ZoneType,policy?:ZonePolicy) {
+function write(t:Tile,zone:ZoneType,policy?:ZonePolicy|null,plan?:Crop) {
   t.zone=zone;
+  if(zone==='grow' && plan && plan!=='rice')t.cropPlan=plan;
+  else delete t.cropPlan;
   if (policy) t.zonePolicy=policy;
   else delete t.zonePolicy;
 }
 
-function edit(s:GameState, cells:Tile[], action:ZoneAction|'grow'|'stockpile', tool?:ZoneTool) {
+function edit(s:GameState, cells:Tile[], action:ZoneAction|'grow'|'stockpile'|'crop', tool?:ZoneTool) {
   const changes:ZoneSnapshot[]=[];
   for (const t of cells) {
     if ((action==='pause'||action==='lastHarvest'||action==='activate') && t.zone==='none') continue;
     if (action==='lastHarvest' && t.zone!=='grow') continue;
     const zone=action==='clear'?'none': action==='grow'||action==='stockpile' ? action : t.zone;
-    const policy=action==='clear'?'cleared':action==='pause'?'paused':action==='lastHarvest'?'lastHarvest':
+    const policy=action==='crop'?t.zonePolicy:action==='clear'?'cleared':action==='pause'?'paused':action==='lastHarvest'?'lastHarvest':
       tool?.resize?at(s,tool.resize)?.zonePolicy:undefined;
-    if (zone===t.zone && policy===t.zonePolicy) continue;
-    changes.push(t.zonePolicy ? [key(s,t),t.zone,t.zonePolicy] : [key(s,t),t.zone]);
-    write(t,zone,policy);
+    const plan=action==='grow'||action==='crop' ?
+      tool?.resize?cropPlan(at(s,tool.resize)!):tool?.crop??'rice' : cropPlan(t);
+    if (zone===t.zone && policy===t.zonePolicy && plan===cropPlan(t)) continue;
+    const before:ZoneSnapshot=t.zonePolicy ? [key(s,t),t.zone,t.zonePolicy] : [key(s,t),t.zone];
+    if(t.zone==='grow' && t.cropPlan)before[3]=t.cropPlan;
+    changes.push(before);
+    write(t,zone,policy,plan);
   }
   if (changes.length) {
     if (tool?.source!=='project') {
@@ -178,14 +189,22 @@ export function changeZone(s:GameState,start:Cell,action:ZoneAction) {
   return edit(s,zoneArea(s,start),action);
 }
 
+export function planCrop(s:GameState,start:Cell,crop:Crop) {
+  if(!isCrop(crop) || at(s,start)?.zone!=='grow')return 0;
+  const area=zoneArea(s,start);
+  if(area.some(t=>t.terrain==='sand' && !fieldSoil(t.terrain,crop)))return 0;
+  // No existing plant, designation, harvest job or maturity value changes.
+  return edit(s,area,'crop',{category:'zones',zone:'grow',crop});
+}
+
 export function undoZone(s:GameState) {
   const changes=s.zoneUndo?.pop();
   if (!changes?.length) return 0;
   let count=0;
-  for (const [id,zone,policy] of changes) {
+  for (const [id,zone,policy,plan] of changes) {
     const t=s.tiles[Math.floor(id/s.width)]?.[id%s.width];
     if (!t) continue;
-    write(t,zone,policy);
+    write(t,zone,policy,plan);
     count++;
   }
   if (count) refresh(s);
@@ -194,14 +213,15 @@ export function undoZone(s:GameState) {
 
 /** Transient UI state. Only committed changes belong to a colony save. */
 export interface ZoneReview {
-  mode: 'inspect' | 'resize' | 'choose' | 'clear' | 'structures';
+  mode: 'inspect' | 'resize' | 'choose' | 'clear' | 'structures' | 'crop';
+  crop?:Crop;
   points: Cell[];
   filter?: ZoneFilter;
   resize?: ZoneTool['resize'];
 }
 export function reviewedCells(s:GameState, review:ZoneReview):ZonePreview {
-  if (review.mode==='inspect' || review.mode==='resize')
-    return {cells:zoneArea(s,review.points[0]),structures:false};
+  if (review.mode==='inspect' || review.mode==='resize' || review.mode==='crop')
+    return {cells:review.points.length?zoneArea(s,review.points[0]):[],structures:false};
   if (review.mode==='structures') return {cells:review.points.filter(p=>{
     const t=at(s,p);
     return t?.structure && t.designation!=='deconstruct';

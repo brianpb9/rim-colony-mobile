@@ -821,6 +821,7 @@ export function createInitialGameState(
         medicine_craft: 0,
         precision_turrets: 0,
         starship: 0,
+        weaving: 0, horticulture: 0, irrigation: 0, milling: 0, metallurgy: 0, herbalism: 0,
       },
       unlocked: {
         electricity: false,
@@ -829,6 +830,7 @@ export function createInitialGameState(
         medicine_craft: false,
         precision_turrets: false,
         starship: false,
+        weaving: false, horticulture: false, irrigation: false, milling: false, metallurgy: false, herbalism: false,
       },
     },
     trader,

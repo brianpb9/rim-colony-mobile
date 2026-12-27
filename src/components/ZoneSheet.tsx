@@ -1,10 +1,12 @@
 import { useLayoutEffect, useRef } from 'react';
 import { Eraser, Layers, MoveDiagonal, Pause, Play, Sprout, Trash2, Undo2, Warehouse, X } from 'lucide-react';
-import { STRUCTURES } from '../game/constants';
+import { cropKeys, cropOf, cropPlan, crops, cropYield, fieldSoil, irrigationBoost, soilFactor } from '../game/fieldCrops';
+import { getColonyIndex } from '../game/colonyIndex';
+import { SECONDS_PER_DAY, STRUCTURES } from '../game/constants';
 import { applyToolBatch } from '../game/engine';
 import type { GameState } from '../game/types';
 import {
-  applyZones, changeZone, reviewedCells, undoZone, zoneTargets, type Cell,
+  applyZones, changeZone, planCrop, reviewedCells, undoZone, zoneTargets, type Cell,
   type ZoneAction, type ZoneFilter, type ZoneReview, type ZoneTool,
 } from '../game/zones';
 import './ZoneSheet.css';
@@ -33,13 +35,18 @@ export function ZoneSheet({state,review,change,inspect,complete}:Props) {
   const grow=zones.filter(t=>t.zone==='grow').length;
   const stock=zones.length-grow;
   const start=points[0];
-  const seed=state.tiles[start.y]?.[start.x];
+  const seed=start && state.tiles[start.y]?.[start.x];
   const kind=seed?.zone==='grow'?'grow':'stockpile';
   const paused=Boolean(seed?.zonePolicy);
   const area=mode==='inspect'||mode==='resize';
   const rice=area && kind==='grow' && reviewedCells(state,review).cells.some(p=>
     state.tiles[p.y][p.x].natural==='crop_rice');
-  const title=area ? label(kind) : mode==='structures'?'Deconstruct structures':
+  const variety=review.crop??'rice';
+  const picked=crops[variety];
+  const sand=mode==='crop' && reviewedCells(state,review).cells.some(t=>state.tiles[t.y][t.x].terrain==='sand');
+  const boost=mode==='crop' && seed ? irrigationBoost(state,seed,getColonyIndex(state).structureTiles.irrigator) : state.research.unlocked.irrigation?1.15:1;
+  const days=.95 / (picked.rate*boost*(seed?soilFactor(seed,variety):1)*SECONDS_PER_DAY*14/24);
+  const title=mode==='crop'?'Choose a crop':area ? label(kind) : mode==='structures'?'Deconstruct structures':
     mode==='choose'?'Choose a layer':'Clear Zone';
   const close=()=>change(null);
   useLayoutEffect(()=>{
@@ -81,11 +88,38 @@ export function ZoneSheet({state,review,change,inspect,complete}:Props) {
         <h2 id="zone-heading" tabIndex={-1}>{title}</h2>
         <button type="button" aria-label="Close zone controls" onClick={close}><X/></button>
       </header>
+      {mode==='crop' && <>
+        <p>{seed?'Next sowing on '+tiles(count)+'. Standing crops keep their harvest.':'Pick a crop, then drag on open ground to plant a field.'}</p>
+        <p><strong>{cropKeys.length} crops</strong> · Yield per tile<span className="crop-scroll"> · Scroll ↕</span></p>
+        <div role="group" aria-label="Crop varieties" className="crop-picker">
+          {cropKeys.map(id=><button key={id} type="button" aria-pressed={variety===id}
+            disabled={sand && !fieldSoil('sand',id)} onClick={()=>change({...review,crop:id})}>
+            <i style={{background:crops[id].color}}/>
+            <span>{crops[id].name}<small>{cropYield(state,id)} {crops[id].product}</small></span>
+          </button>)}
+        </div>
+        {sand && <p>Sandy plots can grow potatoes, sweet potato or aloe.</p>}
+        <p aria-live="polite"><strong>{picked.name} · ~{days.toFixed(1)} days</strong> {seed?'on this tile':'on normal soil'} in dry weather{boost>1?' · irrigated +'+Math.round((boost-1)*100)+'%':''}. {picked.description}</p>
+        <button type="button" className="zone-clear" disabled={sand && !fieldSoil('sand',variety)} onClick={()=>{
+          if(!seed)complete('Drag to grow '+picked.name+'.',{category:'zones',zone:'grow',crop:variety});
+          else {
+            const n=planCrop(state,start,variety);
+            if(n)complete('Next crop · '+picked.name+' on '+tiles(n)+'.');
+            else close();
+          }
+        }}><Sprout/>{seed?'Next crop · ':'Draw field · '}{picked.name}</button>
+      </>}
       {mode==='inspect' && <>
         <p><strong>{tiles(count)} · {paused ? 'Paused' : 'Active'}</strong>
-          {seed?.zonePolicy==='lastHarvest' && rice && ' · Harvest remaining rice once'}</p>
-        <p>{kind==='grow' ? 'Pause to stop sowing. Rice keeps growing.' :
+          {seed?.zonePolicy==='lastHarvest' && rice && ' · One last harvest'}</p>
+        <p>{kind==='grow' ? 'Pause to stop sowing. Crops keep growing.' :
           'Pause to stop deliveries. Stored supplies stay available.'}</p>
+        {kind==='grow' && <>
+          {seed.natural==='crop_rice' && <p>On this tile · {crops[cropOf(seed)].name} at {Math.floor(seed.cropGrowth*100)}% growth</p>}
+          <button type="button" onClick={()=>change({...review,mode:'crop',crop:cropPlan(seed)})}>
+            <Sprout/>Next crop · {crops[cropPlan(seed)].name} ▾
+          </button>
+        </>}
         <div className="zone-row">
           <button type="button" onClick={()=>update(paused?'activate':'pause')}>
             {paused?<Play/>:<Pause/>}{paused?'Activate':'Pause'}
@@ -93,7 +127,7 @@ export function ZoneSheet({state,review,change,inspect,complete}:Props) {
           <button type="button" onClick={()=>change({...review,mode:'resize'})}><MoveDiagonal/>Resize</button>
         </div>
         {rice && seed.zonePolicy!=='lastHarvest' && <button type="button" onClick={()=>update('lastHarvest')}>
-          <Sprout/>{paused?'Harvest remaining rice':'Pause after final harvest'}
+          <Sprout/>{paused?'Harvest remaining crops':'Pause after final harvest'}
         </button>}
         {seed?.structure && <button type="button" onClick={()=>inspect(start)}>
           Inspect {STRUCTURES[seed.structure.type].shortName}

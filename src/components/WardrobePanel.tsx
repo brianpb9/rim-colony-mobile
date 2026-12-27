@@ -7,7 +7,7 @@ import { HAIR_COLORS, SKIN_TONES } from '../game/constants';
 import type { StyleChoices } from '../game/character/appearance';
 import {
   changeLayer, clothStock, lockLayer, renameResident, requestLayer, sewingSpots, warmth,
-  changeWorkGear, isKit, kitPatterns, type KitKind,
+  changeWorkGear, isKit, kitPatterns, type KitKind, coatType, layers, patterns, orderBlock, stationIssue, sunProtection, fiberShort,
 } from '../game/character/wardrobe';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import './WardrobePanel.css';
@@ -85,7 +85,7 @@ export function WardrobePanel({state:s,pawn:p,onMutate}:{state:GameState;pawn:Pa
   const unavailable=!availableForAssignment(s,p) || p.drafted || !!p.bleeding || p.mentalBreakUntil>s.gameTime;
   const sewing=s.pawns.find(q=>q.job.type==='tailor' && q.job.tailoring?.person===p.id && !q.dead);
   const repair=!!p.worn;
-  const short=Math.max(0,2*((repair?1:2)-w.cloth)-w.fiber);
+  const short=fiberShort(s,p.sewingRequest??(repair?'mend':'coat'));
   const update=(ok:boolean,text:string)=>{
     setInfo(ok?text:'This order is no longer available.');
     if(ok) onMutate();
@@ -109,9 +109,9 @@ export function WardrobePanel({state:s,pawn:p,onMutate}:{state:GameState;pawn:Pa
     <div className="rf-layer">
       <CharacterPortraitSVG pawn={p} fullBody size={68} animate={false}/>
       <div>
-        <strong>{p.worn?'Patch coat · '+Math.ceil(p.worn.condition)+'%':'Base clothes'}</strong>
+        <strong>{p.worn?layers[coatType(p.worn)].name+' · '+Math.ceil(p.worn.condition)+'%':'Base clothes'}</strong>
         <p>Warmth +{warmth(p)}°C · {air}°C outside</p>
-        <p>{warmth(p) && air>=29?'Too warm outside. ':''}No armor or speed change.</p>
+        <p>{sunProtection(p)?layers.wrap.benefit:warmth(p)>0 && air+warmth(p)>=36?'Too warm outside.':p.worn?.condition===0?'Worn out. Mend for protection.':'One protective layer and one work item.'}</p>
         {p.worn && <p>Sewn by {nameFor(p.worn.maker)}</p>}
         <button type="button" aria-pressed={!!p.layerLocked} onClick={()=>{
           lockLayer(s,p,!p.layerLocked);
@@ -156,29 +156,30 @@ export function WardrobePanel({state:s,pawn:p,onMutate}:{state:GameState;pawn:Pa
         <button type="button" disabled={unavailable || p.gearLocked} onClick={()=>
           update(changeWorkGear(s,p),'Returned to storage.')}>Store gear</button>
       </div>}
-      <p><b>{w.fiber} straw · {w.cloth} cloth</b> in camp</p>
-      <p>Harvest rice for straw. Two straw make one cloth at a table or campfire. No research required.</p>
-      {!sewingSpots(s).length && <p>Build a table or campfire first.</p>}
+      <p><b>{w.fiber} fiber · {w.cloth} cloth</b> in camp</p>
+      <p>Rice yields 1 fiber, cotton yields 4. Two fiber make one cloth. Research Pattern cutting and build a sewing table for specialist gear.</p>
+      {!sewingSpots(s).length && <p>Build a sewing table, dining table or campfire first.</p>}
       {unavailable && <p>Wait for a healthy, undrafted resident at camp.</p>}
       {(Object.keys(kitPatterns) as KitKind[]).map(kind=>{
         const item=kitPatterns[kind];
-        const missing=Math.max(0,2*(item.cloth-w.cloth)-w.fiber);
+        const missing=fiberShort(s,kind);
         const stored=w.tools?.find(c=>c.kind===kind);
         const number=w.tools?.filter(c=>c.kind===kind).length??0;
         return <section className="rf-kit" key={kind}>
           <strong>{item.name}</strong>
           <p>{item.benefit} · {item.cloth} cloth</p>
           <p>{number} stored{stored?' · Sewn by '+nameFor(stored.maker):''}
-            {missing>0?' · Need '+missing+' more straw to sew':''}</p>
+            {missing>0?' · Need '+missing+' more fiber to sew':''}</p>
+          {stationIssue(s,kind) && <p>{stationIssue(s,kind)}</p>}
           {activePattern===kind && <p role="status">{sewing?sewing.name+' · '+sewing.job.label:'Order queued'}</p>}
           <div className="rf-cloth-actions">
             {activePattern===kind?
               <button type="button" onClick={()=>update(requestLayer(s,p),'Order cancelled. Finished cloth stays in storage.')}>
                 Cancel order
               </button> :
-              <button type="button" disabled={unavailable || !!p.sewingRequest || !!sewing}
+              <button type="button" disabled={!!orderBlock(s,p,kind) || !!sewing}
                 onClick={()=>update(requestLayer(s,p,kind),item.name+' queued.')}>
-                <Scissors size={15}/>{kind==='belt'?'Sew belt':'Sew mitts'}
+                <Scissors size={15}/>{kind==='belt'?'Sew belt':kind==='mitts'?'Sew mitts':'Sew '+item.name.toLowerCase()}
               </button>}
             {stored && <button type="button" disabled={unavailable || p.gearLocked}
               aria-label={'Equip '+item.name} onClick={()=>update(changeWorkGear(s,p,stored.id),item.name+' equipped.')}>
@@ -191,26 +192,34 @@ export function WardrobePanel({state:s,pawn:p,onMutate}:{state:GameState;pawn:Pa
     </details>
     <details>
       <summary>Tailoring &amp; storage · {w.shelf.length} spare</summary>
-      <p><b>{w.fiber} straw · {w.cloth} cloth</b> in camp</p>
-      <p>Each rice harvest yields 1 straw. Weave 2 straw into 1 cloth at a table or campfire. No research required.</p>
+      <p><b>{w.fiber} fiber · {w.cloth} cloth</b> in camp</p>
+      <p>Rice yields 1 fiber, cotton yields 4. Two fiber make one cloth. A loom doubles weaving speed. A sewing table cuts stitch time by 25%.</p>
       <p>Patch coat · +7°C · 2 cloth. Mend · 1 cloth.</p>
       <p>Builders, growers and haulers sew when safe. A helper leaves the finished coat in storage. Mend your own coat when worn.</p>
       {sewing && <p role="status">{sewing.name} · {sewing.job.label} · {Math.floor((sewing.job.progress??0)/(sewing.job.progressMax??1)*100)}%</p>}
       {unavailable ? <p>Wait for a healthy, undrafted resident at camp.</p> :
-        !sewingSpots(s).length ? <p>Build a table or campfire to sew.</p> :
-        short>0 && (!repair || p.worn!.condition<99) ? <p>Need {short} more straw. A queued order waits for the harvest.</p>:null}
+        !sewingSpots(s).length ? <p>Build a sewing table, dining table or campfire to sew.</p> :
+        short>0 && (!repair || p.worn!.condition<99) ? <p>Need {short} more fiber. A queued order waits for the harvest.</p>:null}
       <div className="rf-cloth-actions">
         {activePattern ? <p>{kitPatterns[activePattern].name} ordered. Manage it under Work gear.</p> : p.sewingRequest ? <button type="button" onClick={()=>update(requestLayer(s,p),'Order cancelled. Finished cloth stays in storage.')}>
-          Cancel {repair?'repair':'coat'} order
+          Cancel {p.sewingRequest==='mend'?'repair':p.sewingRequest==='coat'?'coat':patterns[p.sewingRequest].name} order
         </button> : <button type="button" disabled={unavailable || !!sewing || !!p.worn && p.worn.condition>=99}
           onClick={()=>update(requestLayer(s,p,repair?'mend':'coat'),repair?'Repair queued.':'Patch coat queued.')}>
           <Scissors size={15}/>{repair?'Mend coat':'Sew coat'}
         </button>}
-        {p.worn && <button type="button" disabled={unavailable} onClick={()=>update(changeLayer(s,p),'Coat stored. Outfit locked.')}>Take off</button>}
+        {p.worn && <button type="button" disabled={unavailable} onClick={()=>update(changeLayer(s,p),'Layer stored. Outfit locked.')}>Take off</button>}
       </div>
+      {!repair && !p.sewingRequest && !sewing && <>
+        <p>Quilted parka · +13°C · 4 cloth. Sun wrap · heat protection · 2 cloth.</p>
+        {stationIssue(s,'parka') && <p>{stationIssue(s,'parka')}</p>}
+        <div className="rf-cloth-actions">
+          {(['parka','wrap'] as const).map(kind=><button type="button" key={kind} disabled={!!orderBlock(s,p,kind)}
+            onClick={()=>update(requestLayer(s,p,kind),layers[kind].name+' queued.')}>{layers[kind].name}</button>)}
+        </div>
+      </>}
       {w.shelf.map(item=><div key={item.id} className="rf-naming">
-        <p><span className="rf-thread" style={{background:item.tint}}/> Patch coat · {Math.ceil(item.condition)}% · +{item.condition>0?7:0}°C<br/>Made for {nameFor(item.madeFor)}</p>
-        <button type="button" disabled={unavailable} onClick={()=>update(changeLayer(s,p,item.id),'Coat equipped. Outfit locked.')}>
+        <p><span className="rf-thread" style={{background:item.tint}}/>{layers[coatType(item)].name} · {Math.ceil(item.condition)}% · {item.condition>0?layers[coatType(item)].benefit:"Worn out"}<br/>Made for {nameFor(item.madeFor)}</p>
+        <button type="button" disabled={unavailable} onClick={()=>update(changeLayer(s,p,item.id),'Layer equipped. Outfit locked.')}>
           {p.worn?'Swap':'Wear'}
         </button>
       </div>)}

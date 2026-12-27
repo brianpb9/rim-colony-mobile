@@ -126,7 +126,7 @@ export function MobilePlan({s,settings=false,onChange}:{s:GameState;settings?:bo
         {plan.result&&<p className="text-[#AAE5C7]">{plan.result}</p>}
         <button type="button" className={button} onClick={revoke}>Revoke plan</button>
       </div>:<>
-        <p>Copy the brief. Sign in to your AI app, send the brief and paste its reply here. You can also type your own plan.</p>
+        <p>Manual copy and paste. Opening an app does not connect your account. Copy a brief, ask your app and paste its reply here.</p>
         <details className="text-xs text-[#B5C7CA]">
           <summary className="cursor-pointer min-h-11 flex items-center font-bold text-[#9bd6e7]">What leaves this device?</summary>
           <p>Only stock totals, work options and anonymous crew scores go in the briefs. Opening an app sends no colony data. Only you send the brief. App choices are saved locally. No API key or sign-in details are stored here.</p>

@@ -1,3 +1,6 @@
+import { stepBatch,useTools } from './ai/workshop';
+import { stepNeighborhood } from "./ai/neighborhood";
+import { cropOf, cropPlan, crops, cropYield, foodYield, fieldGrowth, fieldSoil, irrigationBoost, foodPlot } from './fieldCrops';
 import { stepProtection, privateWorkRate } from './world/protection';
 import { stepPantryCare } from './world/pantryCare';
 import { stepInfirmary } from './world/infirmary';
@@ -11,7 +14,7 @@ import { deskStatus, researchOnly } from './ai/scholar';
 import { advanceAttack, closestThreat, combatReady, targetable } from './ai/attack';
 import { recordStoveMeal, stoveDemand, withdrawAppliance } from './ai/powerPlan';
 import { cancelQuarry, stoneDelivered } from './ai/quarry';
-import { saveStraw, stepTailoring, warmth, wearLayer, workGearRate } from './character/wardrobe';
+import { saveStraw, stepTailoring, warmth, sunProtection, wearLayer, workGearRate } from './character/wardrobe';
 import { introduce } from './ai/arrivals';
 import { fitBonus, onWeaponSwap, stepWeaponOrder } from './ai/weaponOrders';
 import { stepBurial, stopBurial, updateBurials } from './ai/burial';
@@ -20,7 +23,7 @@ import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
 import { handsFreeActive as underMandate } from './ai/living';
 import { continueForage } from './ai/forage';
-import { notePortion, finishProvision, riceGrowth } from './ai/provisions';
+import { notePortion, finishProvision } from './ai/provisions';
 import { advanceCareJob, stepCare } from './ai/care';
 import { stepWorkshop } from './ai/apprentice';
 import { arrivalBlocks, decisionBlocks, requestIncidentPause, stepOffers } from './ai/handsFree';
@@ -1000,7 +1003,7 @@ export function getColonyFoodAnalytics(state: GameState): {
   const activeCooks = colonists.filter(
     (c) => !c.downed && c.roles.cook && (c.priorities?.cook ?? 2) > 0
   ).length;
-  const growTiles = idx.growTiles.length;
+  const growTiles = idx.growTiles.filter(foodPlot).length;
   const hasKitchen = countBuiltStructure(state, 'campfire') + countBuiltStructure(state, 'stove') > 0;
 
   // Estimated daily meal output based on live grow zone & available farmers/cooks
@@ -1522,7 +1525,8 @@ export function applyToolAtTile(
       const t = state.tiles[y]?.[x];
       const def = STRUCTURES[cell.structure];
       if (!t || t.terrain === 'water' || t.natural === 'rock' || t.natural === 'steel_ore' ||
-          t.structure || t.blueprint || (def.requiresTech && !state.research.unlocked[def.requiresTech])) {
+          t.structure || t.blueprint || t.terrain === cell.structure ||
+          (def.requiresTech && !state.research.unlocked[def.requiresTech])) {
         if (!silentError) addFloatingText(state, tx + 0.5, ty, 'Find a clear plot for the entire room', '#f87171');
         return false;
       }
@@ -2252,7 +2256,8 @@ export function applyDamageToPawn(
   sourceId?: string
 ) {
   if (target.dead || !isAtCamp(target) || isWithdrawingUnderTruce(target)) return;
-  const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) : rawDamage;
+  const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) :
+    target.workGear?.kind==='vest' && causeBleed ? Math.round(rawDamage*88)/100 : rawDamage;
   target.hp -= damage;
   witnessHit(state,target,sourceId);
   applyLimbDamage(target, damage, causeBleed, injuryLabel);
@@ -3689,6 +3694,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (job.type === 'workshop') { stepBatch(state,pawn,dt,workMult);return; }
   if (job.type === 'craft_weapon') {
     stepWeaponOrder(state, pawn, dt, workMult);
     return;
@@ -4131,7 +4137,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.path = [];
       return;
     }
-    const rate = (1 + pawn.skills.construction * 0.09) * workMult;
+    const rate = (1 + pawn.skills.construction * 0.09) * workMult * useTools(state,'tools',dt);
     tile.blueprint.progress += dt * rate;
     job.progress = tile.blueprint.progress;
     job.progressMax = tile.blueprint.workRequired;
@@ -4345,7 +4351,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
-    const rate = (30 + pawn.skills.mining * 3.5) * workMult;
+    const rate = (30 + pawn.skills.mining * 3.5) * workMult * useTools(state,'picks',dt);
     tile.naturalHp -= dt * rate;
     job.progress = 100 - tile.naturalHp;
     job.progressMax = 100;
@@ -4385,13 +4391,17 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'sow') {
-    if (tile.zone !== 'grow' || tile.zonePolicy || tile.natural !== 'none' || tile.structure || tile.blueprint) {
+    if (tile.zone !== 'grow' || tile.zonePolicy || tile.natural !== 'none' || tile.structure || tile.blueprint ||
+        !fieldSoil(tile.terrain,cropPlan(tile))) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
     job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.growing * 0.09) * workMult;
     if (job.progress >= 1.1) {
       tile.natural = 'crop_rice';
+      const seed=cropPlan(tile);
+      if(seed==='rice')delete tile.crop;
+      else tile.crop=seed;
       tile.naturalHp = 30;
       tile.cropGrowth = 0.05;
       markGridDirty(state);
@@ -4408,16 +4418,31 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.growing * 0.09) * workMult;
     if (job.progress >= 1.2) {
-      const yieldAmt = tile.natural === 'crop_rice' ? 6 : 5;
-      gatherIngredient(state,tile.natural==='crop_rice'?'rice':'berries',yieldAmt);
-      if (tile.natural==='crop_rice') saveStraw(state);
-      finishProvision(state,pawn,'harvest',yieldAmt);
+      const plant=tile.natural==='berry_bush'?'berries':cropOf(tile);
+      const product=crops[plant].product;
+      const yieldAmt=product==='food'?foodYield(state,tile):cropYield(state,plant);
+      if(product==='fiber')saveStraw(state,yieldAmt);
+      else if(product==='medicine')state.resources.medicine+=yieldAmt;
+      else {
+        if(plant==='rice' || plant==='berries')gatherIngredient(state,plant,yieldAmt);
+        else {
+          // Settle any intervening withdrawals before adding ordinary produce.
+          // Potatoes, beans and maize never confer a specialty recipe label.
+          settleKitchen(state);
+          state.resources.raw_food+=yieldAmt;
+          if(state.kitchen)state.kitchen.raw=state.resources.raw_food;
+        }
+        if(crops[plant].straw)saveStraw(state,crops[plant].straw);
+        finishProvision(state,pawn,'harvest',yieldAmt);
+      }
       if (pawn.lifeStats) pawn.lifeStats.cropsHarvested += 1;
       finishVacancy(state,pawn,'harvest');
       finishAdvice(state,pawn,'harvest');
       maybeLevelSkill(state, pawn, 'growing', 0.22, tile.natural + '-' + state.season);
-      addFloatingText(state, tx + 0.5, ty + 0.4, `+${yieldAmt} Food`, '#4ade80');
+      const payout=product==='fiber'?'Fiber':product==='medicine'?'Medicine':'Food';
+      addFloatingText(state,tx+.5,ty+.4,'+'+yieldAmt+' '+payout,product==='food'?'#4ade80':crops[plant].color);
       if (tile.natural === 'crop_rice') {
+        delete tile.crop;
         tile.natural = 'none';
         tile.cropGrowth = 0;
       } else {
@@ -4978,7 +5003,7 @@ function validatePendingSuggestion(state: GameState): boolean {
     fulfilled = true;
   } else if (sug.actionKind === 'build_cooler' && (idx.structureCounts.cooler ?? 0) > 0) {
     fulfilled = true;
-  } else if (sug.actionKind === 'expand_farm' && idx.growTiles.length >= 16) {
+  } else if (sug.actionKind === 'expand_farm' && idx.growTiles.filter(foodPlot).length >= 16) {
     fulfilled = true;
   } else if (
     sug.actionKind === 'recruit_ally' &&
@@ -5071,6 +5096,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepCampLife(state);
   reviewCouncil(state);
   stepProjects(state);
+  stepNeighborhood(state);
   reviewBedOffers(state);
   reviewReadiness(state);
   stepCare(state);
@@ -5250,7 +5276,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Fast indexed updates for crops, fires, embers, turrets & mortars
   for (const tile of idx.riceTiles) {
     if (tile.natural === 'crop_rice' && tile.cropGrowth < 1 && isDaylight) {
-      tile.cropGrowth = Math.min(1, tile.cropGrowth + riceGrowth(tile,dt) * rainMult);
+      tile.cropGrowth = Math.min(1, tile.cropGrowth + fieldGrowth(tile,dt,irrigationBoost(state,tile,idx.structureTiles.irrigator)) * rainMult);
     }
   }
   for (const tile of idx.berryTiles) {
@@ -5283,6 +5309,11 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
       if (tile.natural === 'tree' || tile.natural === 'crop_rice') {
         tile.naturalHp -= dt * 14;
         if (tile.naturalHp <= 0) {
+          if(tile.natural==='crop_rice') {
+            delete tile.crop;
+            tile.cropGrowth=0;
+            if(tile.designation==='harvest')tile.designation='none';
+          }
           tile.natural = 'none';
           fireGridChanged = true;
         }
@@ -5554,7 +5585,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
             (ht) => Math.hypot(ht.x + 0.5 - pawn.x, ht.y + 0.5 - pawn.y) <= ht.radius
           );
         moodTarget += nearWarmth ? 4 : ambientTemp + warmth(pawn) > coldThreshold ? 0 : -5;
-      } else if (ambientTemp + warmth(pawn) >= 36) {
+      } else if (ambientTemp + warmth(pawn) >= 36 + sunProtection(pawn)) {
         const indoors = isTileIndoors(state, ptx, pty);
         moodTarget += indoors ? 2 : -4;
       }

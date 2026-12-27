@@ -1,3 +1,8 @@
+import {runProductionTests} from './production.test';
+import {runFieldCropsTests} from './fieldCrops.test';
+import {runNeighborhoodTests} from './neighborhood.test';
+import {runGarmentTests} from './garments.test';
+import {runPhoneOpenAITests} from './phoneOpenAI.test';
 import { runOrdinaryHouseTests } from './ordinaryHouse.test';
 import { runPrivateDebtTests } from './privateDebts.test';
 import { runOrdinaryMarketTests } from './ordinaryMarket.test';
@@ -5640,6 +5645,31 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },
+  { name: 'Suite 95 (PhoneOpenAI)', fn: async () => {
+    const r = await runPhoneOpenAITests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 96 (Garment)', fn: async () => {
+    const r = await runGarmentTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 97 (Neighborhood)', fn: async () => {
+    const r = await runNeighborhoodTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 98 (FieldCrops)', fn: async () => {
+    const r = await runFieldCropsTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 99 (Production)', fn: async () => {
+    const r = await runProductionTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
 ];
 
 export async function runAllTests() {

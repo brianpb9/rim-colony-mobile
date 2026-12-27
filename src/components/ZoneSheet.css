@@ -55,3 +55,14 @@
   .zone-sheet section { gap:6px; padding:8px 12px; }
   .zone-sheet p { font-size:13px; line-height:1.3; }
 }
+.crop-picker { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px }
+.crop-picker button { justify-content:flex-start; padding:4px 8px; text-align:left; line-height:1.25 }
+.crop-picker button:disabled,.zone-sheet button:disabled { opacity:.52 }
+.crop-picker i { width:11px; height:11px; border-radius:60% 20% 60% 20%; box-shadow:0 0 0 1px #1236 }
+.crop-picker small { display:block; font-size:12px; font-weight:450 }
+.crop-picker { grid-auto-rows:44px; max-height:344px; overflow-y:auto; touch-action:pan-y; overscroll-behavior:contain; scrollbar-color:#678e87 transparent }
+.crop-scroll { display:none }
+@media (max-height:740px) { .crop-picker { max-height:244px } .crop-scroll { display:inline; color:#99dec8 } }
+@media (max-height:650px) { .crop-picker { max-height:194px } }
+@media (max-height:480px) { .crop-picker { max-height:144px } }
+@media (max-width:365px) { .crop-picker button { padding:2px 6px; font-size:13px; gap:6px } }

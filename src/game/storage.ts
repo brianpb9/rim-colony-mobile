@@ -1,3 +1,4 @@
+import { isCrop, packField, restoreField } from './fieldCrops';
 import { restoreKitchen } from './recipes';
 import { endEmergencyOrders } from './ai/defense';
 import { releaseSessionWork } from './ai/living';
@@ -122,6 +123,7 @@ export type CompactTile = [
   fire?: number,
   filth?: number,
   zonePolicy?: Tile['zonePolicy'],
+  field?: number,
 ];
 
 export type LegacyEndingType = 'escaped' | 'fallen' | 'abandoned' | 'active';
@@ -241,6 +243,7 @@ const ALL_TECH_IDS: readonly TechId[] = [
   'medicine_craft',
   'precision_turrets',
   'starship',
+  'weaving', 'horticulture', 'irrigation', 'milling', 'metallurgy', 'herbalism',
 ];
 
 // Monotonic clock guard so rapid back-to-back saves stay strictly ordered
@@ -352,6 +355,10 @@ export function encodeTiles(tiles: Tile[][]): CompactTile[][] {
 
       const tuple: CompactTile = [t, n, nhp, cg, z, d, s, b, fire, filth];
       if (tile.zonePolicy) tuple[10] = tile.zonePolicy;
+      if (tile.crop || tile.cropPlan) {
+        const field=packField(tile);
+        if(field)tuple[11]=field;
+      }
       // Strip trailing default/empty slots so plain tiles serialize as `[0]`
       while (tuple.length > 1 && tuple[tuple.length - 1] === 0) {
         tuple.pop();
@@ -401,6 +408,7 @@ export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
           structure: cell.structure ? { ...cell.structure } : null,
           blueprint: cell.blueprint ? { ...cell.blueprint } : null,
         };
+        if(cell.crop || cell.cropPlan)restoreField(tile,packField(cell));
         if (cell.zonePolicy === 'paused' || cell.zonePolicy === 'cleared' ||
             cell.zonePolicy === 'lastHarvest') tile.zonePolicy = cell.zonePolicy;
         if (typeof cell.fire === 'number' && cell.fire > 0) tile.fire = cell.fire;
@@ -464,6 +472,7 @@ export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
         blueprint,
       };
 
+      if(tuple[11])restoreField(tile,tuple[11]);
       const policy = tuple[10];
       if (policy === 'paused' || policy === 'cleared' || policy === 'lastHarvest') tile.zonePolicy = policy;
       const rawFire = tuple[8];
@@ -660,7 +669,8 @@ export function migrateGameState(parsed: GameState): GameState {
       parsed.zoneUndo.some(batch=>!Array.isArray(batch) || !batch.length || batch.length>parsed.width*parsed.height ||
         batch.some(entry=>!Array.isArray(entry) || !Number.isSafeInteger(entry[0]) || entry[0]<0 ||
           entry[0]>=parsed.width*parsed.height || !['none','grow','stockpile'].includes(entry[1]) ||
-          (entry[2]!==undefined && !(entry[1]==='none' ? entry[2]==='cleared' :
+          (entry[3]!==undefined && (entry[1]!=='grow' || !isCrop(entry[3]))) ||
+          (entry[2]!=null && !(entry[1]==='none' ? entry[2]==='cleared' :
             entry[2]==='paused' || entry[1]==='grow' && entry[2]==='lastHarvest')))))) delete parsed.zoneUndo;
   if (parsed.saveRevision === undefined) parsed.saveRevision = 1;
 
@@ -672,6 +682,7 @@ export function migrateGameState(parsed: GameState): GameState {
       medicine_craft: 0,
       precision_turrets: 0,
       starship: 0,
+        weaving: 0, horticulture: 0, irrigation: 0, milling: 0, metallurgy: 0, herbalism: 0,
     };
   }
   if (!parsed.research.unlocked) {
@@ -682,6 +693,7 @@ export function migrateGameState(parsed: GameState): GameState {
       medicine_craft: false,
       precision_turrets: false,
       starship: false,
+        weaving: false, horticulture: false, irrigation: false, milling: false, metallurgy: false, herbalism: false,
     };
   }
   for (const techId of ALL_TECH_IDS) {
