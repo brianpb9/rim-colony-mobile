@@ -1,3 +1,5 @@
+import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
+import { handsFreeActive, endHandsFree } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
 // At most one job can reserve future timber. Once paid, the blueprint is the receipt.
 import { getColonyIndex, markGridDirty, isTileEnclosed } from '../colonyIndex';
@@ -30,7 +32,10 @@ const projectReasons = {
 const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y;
 const get = (s: GameState, p: Point) => s.tiles[p.y]?.[p.x];
 const data = (s: GameState) => (s.autonomy ??= newAutonomy('manual'));
-export const policyFor = (s: GameState) => s.autonomy?.policy ?? newAutonomy('manual').policy;
+export function policyFor(s: GameState): Policy {
+  const saved = s.autonomy?.policy ?? newAutonomy('manual').policy;
+  return handsFreeActive(s) ? { ...saved, mode: 'delegate' } : saved;
+}
 const mode = (pol: Policy, goal: Goal) => pol.overrides[goal] ?? pol.mode;
 const alive = (p: Pawn) => p.faction === 'colony' && !p.dead;
 function home(s: GameState) {
@@ -104,7 +109,15 @@ function exposedResident(s: GameState) {
 
 export function recordTimber(s: GameState, tile: Point) {
   const p = s.autonomy?.projects.find(p => p.status === 'gathering' && p.trees.some(t => same(t, tile)));
-  if (p) p.deliveredWood = (p.deliveredWood ?? 0) + TREE_WOOD;
+  if (!p) return;
+  p.deliveredWood = (p.deliveredWood ?? 0) + TREE_WOOD;
+  if (p.pledge && !p.pledge.delivered && handsFreeActive(s)) {
+    const worker=s.pawns.find(c=>c.job.type==='chop'&&c.job.targetX===tile.x&&c.job.targetY===tile.y);
+    if(!worker)return;
+    p.pledge.delivered=true;
+    effect(s,p,worker,'deliver',worker.name+' brought in '+TREE_WOOD+' wood.',
+      (s.resources.wood-TREE_WOOD)+' wood',s.resources.wood+' wood',tile);
+  }
 }
 
 // Current schedule presets overlap at midnight or noon. This is capacity,
@@ -174,7 +187,8 @@ function candidates(s: GameState, task: 'builder' | 'grower' | 'researcher') {
         p.mentalBreakUntil <= s.gameTime &&
         getRolePriority(p, task) > 0
     )
-    .sort((a, b) => b.skills[skill] - a.skills[skill] || getRolePriority(a, task) - getRolePriority(b, task));
+    .sort((a, b) => b.skills[skill] - a.skills[skill] || getRolePriority(a, task) - getRolePriority(b, task)
+        || (handsFreeActive(s) ? a.id.localeCompare(b.id) : 0));
 }
 
 function projectCost(p: Project) {
@@ -271,7 +285,7 @@ function create(s: GameState, goal: Goal, target = policyFor(s).woodTarget) {
   const lead =
     suggested ??
     (goal === 'table' ? team.filter(c=>availableForAssignment(s,c) && !c.drafted)
-      .sort((a,b)=>Number(b.roles.cook)-Number(a.roles.cook)||b.skills.cooking-a.skills.cooking)[0] : undefined) ??
+      .sort((a,b)=>Number(b.roles.cook)-Number(a.roles.cook)||b.skills.cooking-a.skills.cooking||(handsFreeActive(s)?a.id.localeCompare(b.id):0))[0] : undefined) ??
     candidates(s, goal === 'desk' ? 'researcher' : goal === 'wood'||goal==='farm' ? 'grower' : 'builder')[0] ??
     team[0];
   if (!lead) return;
@@ -359,6 +373,12 @@ function begin(s: GameState, p: Project, authority: 'player' | 'delegate') {
     note(s, p, 'Quote changed');
     return 'Conditions changed. Review the updated plan.';
   }
+  if (authority==='delegate' && handsFreeActive(s)) {
+    const builders=candidates(s,'builder');
+    const shift=p.trees.length||p.goal==='farm'?candidates(s,'grower'):builders;
+    if (!considerProject(s,p,shift,builders)) return p.blocked??'Waiting for an available shift.';
+  }
+  if (authority==='player') p.pledge=undefined;
   p.permissionId = p.id + '-' + p.version;
   p.decision = authority;
   p.approvedAt = s.gameTime;
@@ -416,11 +436,22 @@ function advance(s: GameState, p: Project) {
       get(s, pt)?.natural === 'tree' &&
       (get(s, pt).designation === 'chop' || p.suspended?.some((x) => same(x, pt)))
   );
+  if(count && p.suspended && p.lastCutter && p.trees.length===1 && remaining.length===1 &&
+      candidates(s,'grower').some(c=>c.id===p.lastCutter) && handsFreeActive(s)){
+    const next=learnedTimberRoute(s,p,woodRoutes(s,pol.radius));
+    if(next){
+      announceNewRoute(s,p,remaining[0],next);
+      remaining[0]=next;
+      p.version++;
+    }
+  }
   p.suspended = undefined;
   p.blocked = undefined;
   if (count > (p.treeLimit ?? 0) || count > remaining.length || s.resources.steel < p.cost.steel || s.resources.stone < (p.cost.stone??0))
     return invalidate(s, p, 'Stock changed. Review the new cost.');
   const crew = candidates(s, count || p.goal==='farm' ? 'grower' : 'builder');
+  if (handsFreeActive(s) && p.pledge?.task===(count?'chop':p.goal==='farm'?'sow':'build'))
+    crew.sort((a,b)=>Number(b.id===p.pledge!.assigned)-Number(a.id===p.pledge!.assigned));
   if (p.goal !== 'wood' && (!p.site || !validSite(s, p.housing ?? p.goal, p.site, pol.radius)))
     return invalidate(s, p, 'Site changed. Review the new location.');
   if (count) {
@@ -513,6 +544,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
   if (action === 'takeover') return stop(s, p, 'Manual control. Existing blueprints kept.');
   if (action === 'resume' && p.status === 'paused') {
     p.deferred = false;
+    delete p.sessionHeld;
     if (p.paid) {
       p.decision = 'player';
       p.status = 'building';
@@ -529,6 +561,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
     p.sites = sites;
     p.site = next;
     p.decision = 'player';
+    p.pledge = undefined;
     p.permissionId = p.id + '-' + p.version;
     note(s, p, 'Site moved while gathering');
     return 'Site moved.';
@@ -573,8 +606,10 @@ export function gatherWood(s: GameState, target?: number) {
 
 export function setPolicy(s: GameState, patch: Partial<Policy>) {
   const a = data(s);
-  const prev = a.policy;
-  const pol = (a.policy = { ...prev, ...patch });
+  const prev = policyFor(s);
+  if (patch.mode) endHandsFree(s);
+  a.policy = { ...a.policy, ...patch };
+  const pol = policyFor(s);
   a.serial++;
   a.nextCheck = 0;
   for (const p of a.projects) {
@@ -614,6 +649,11 @@ function finish(s: GameState, p: Project) {
   const team = home(s);
   const lead = team.find((c) => c.id === p.proposerId);
   const builders = footprint(s, p).map(({ tile }) => tile.structure?.history?.builtById);
+  if (p.pledge && p.site && handsFreeActive(s)) {
+    const worker=team.find(c=>builders.includes(c.id)&&c.id===p.pledge!.assigned)??team.find(c=>builders.includes(c.id));
+    if(worker)effect(s,p,worker,'build',projectLabel(p)+(p.goal==='sandbag'?' are':' is')+' ready to use.',
+      '0 of '+p.total+' parts built',p.total+' of '+p.total+' parts built',p.site);
+  }
   const helper = team.find((c) => c !== lead && builders.includes(c.id));
   const memory = helper
     ? `${helper.name} helped me finish the ${projectLabel(p).toLowerCase()}.`
@@ -680,6 +720,8 @@ function inspect(s: GameState, p: Project) {
         )
       ) {
         p.usedBy.push(c.id);
+        if(p.usedBy.length===1)effect(s,p,c,'care',c.name+' is asleep under a roof.',
+          'No sleepers','First bed occupied',p.site);
         note(s, p, `${c.name} settled in`);
       }
     }
@@ -714,6 +756,8 @@ export function recordDeskUse(s: GameState, researcher: Pawn, x: number, y: numb
   if (p.status !== 'operational') return;
   p.status = 'used';
   p.usedBy.push(researcher.id);
+  effect(s,p,researcher,'learn',researcher.name+' started research at our desk.',
+    'Unused desk','Research credited',{x,y});
   note(s, p, `${researcher.name} started researching`);
 }
 
@@ -733,8 +777,13 @@ export function stepProjects(s: GameState) {
   if (!a || s.gameTime < a.nextCheck || s.gameOver || s.victory) return;
   a.nextCheck = s.gameTime + 0.55;
   const crisis = danger(s);
+  observeCamp(s);
   for (const p of a.projects) {
     if (p.status === 'cancelled') continue;
+    if (handsFreeActive(s) && p.goal==='table' && p.paid && p.site && get(s,p.site)?.designation==='deconstruct') {
+      stop(s,p,'The table is marked for removal. Request a new one when ready.');
+      continue;
+    }
     if (p.goal==='farm' && p.site && (p.status==='operational'||p.status==='used')) {
       const plot=farmTiles(p.site).map(pt=>get(s,pt));
       if (plot.some(t=>t?.zone!=='grow')) stop(s,p,'Plot changed. Remaining crops kept.');
@@ -763,6 +812,7 @@ export function stepProjects(s: GameState) {
       continue;
     }
     if (p.status === 'paused' && (!p.deferred || p.retryAt > s.gameTime)) continue;
+    if (pledgeHeld(s,p)) continue;
     if (p.status !== 'operational' && !home(s).some(c => c.id === p.ownerId)) {
       const role = p.status === 'gathering' || p.goal === 'wood' ? 'grower' : 'builder';
       const successor = candidates(s, role)[0];
@@ -777,7 +827,19 @@ export function stepProjects(s: GameState) {
     if (p.status === 'operational' && !hold) p.blocked = undefined;
     if (hold) {
       if (p.status === 'gathering' && !p.suspended) {
+        if (hold===warmth||hold===coldTrees) rememberColdTrip(s,p);
         p.suspended = p.marked.slice();
+        if (handsFreeActive(s) && p.decision==='delegate') {
+          // Stop the actual outbound trip before clearing the automatic
+          // mark. Never cancel an unrelated player-marked chop order.
+          for (const c of home(s)) {
+            if (c.drafted || c.downed || c.job.type!=='chop' ||
+                !p.marked.some(t=>t.x===c.job.targetX && t.y===c.job.targetY)) continue;
+            c.job={type:'idle',label:'Waiting for a safe route'};
+            c.path=[];
+            c.idleWaitUntil=0;
+          }
+        }
         release(s, p);
       }
       if (p.blocked !== hold) {
@@ -794,7 +856,7 @@ export function stepProjects(s: GameState) {
     }
   }
   if ((crisis && crisis !== warmth) || !home(s).length) return;
-  const pol = a.policy;
+  const pol = policyFor(s);
   const active = (goal: Goal) => a.projects.find((p) => p.goal === goal);
   const delegated = (goal: Goal) => mode(pol, goal) === 'delegate';
   // Keep a single unpaid reservation. A second project can only draw from
@@ -809,6 +871,10 @@ export function stepProjects(s: GameState) {
     return;
   }
 
+  // A reported wall defect holds the thin furniture budget until verified.
+  // Do not let a lower-priority workshop quietly spend it during repairs.
+  const waiting=active('table');
+  if(handsFreeActive(s) && waiting?.status==='blocked' && waiting.pledge?.repair)return;
   const dormBuilding = active('dorm')?.status === 'building';
   const shelterFirst = getAmbientTemperature(s) <= 5 && (missingBeds(s) > 0 || dormBuilding);
   const sheltered=getColonyIndex(s).shelteredBeds>=s.pawns.filter(alive).length;
@@ -850,9 +916,15 @@ export function stepProjects(s: GameState) {
   const old = active('wood');
   if (delegated('wood') && s.resources.wood < pol.woodTarget && (!old || old.status === 'used') &&
     !a.projects.some(p=>p.status==='proposed'&&delegated(p.goal))) create(s, 'wood');
-  const next = a.projects.find(p => p.status === 'proposed' && delegated(p.goal) && !p.blocked &&
+  const pending = a.projects.filter(p => p.status === 'proposed' && delegated(p.goal) && !p.blocked &&
     (!shelterFirst || p.goal !== 'desk'));
-  if (next) begin(s, next, 'delegate');
+  // Newly opened cards are at the front of the presentation list. During
+  // delegation their display order must not award the last free timber.
+  if (handsFreeActive(s) && pending.length > 1) {
+    const order:Goal[]=['campfire','dorm','heater','farm','table','desk','solar_panel','battery','sandbag','wood'];
+    pending.sort((l,r)=>order.indexOf(l.goal)-order.indexOf(r.goal));
+  }
+  if (pending.length) begin(s, pending[0], 'delegate');
 }
 
 // Called after real food consumption, before the eat job is cleared.
@@ -871,6 +943,8 @@ export function recordMeal(s: GameState, pawn: Pawn, nearTable: boolean) {
     if (p && (p.status==='operational'||p.status==='used') && !p.usedBy.includes(pawn.id)) {
       p.status='used';
       p.usedBy.push(pawn.id);
+      if (p.usedBy.length===1) effect(s,p,pawn,'share',pawn.name+' ate at our new table.',
+        'No diners',pawn.name+' ate here',table);
       note(s,p,pawn.name+' ate at the shared table.');
     }
   }

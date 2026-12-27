@@ -1,8 +1,10 @@
+import { pawnAnchor } from '../game/character/rest';
 import { housingShape } from '../game/ai/projectSites';
 import React, { useEffect, useRef } from 'react';
 import { focusProject } from '../game/ai/projects';
 import type { Project } from '../game/ai/planTypes';
 import { isProjectJob, watchProject, watchSubject } from './WatchBar';
+import { composeShot, present, visibleScenes, visibleThreat, type Scene } from './watchDirector';
 import { TILE_SIZE } from '../game/constants';
 import { isAtCamp } from '../game/character/journey';
 import {
@@ -89,6 +91,59 @@ const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 2.2;
 
 const SELECT: ActiveTool = { category: 'select' };
+
+// Keep cues in map space. Never paint the face or the work itself.
+function drawWatchCue(ctx: CanvasRenderingContext2D, state: GameState, cam: Camera,
+  width: number, height: number, scene?: Scene) {
+  const size = TILE_SIZE * cam.zoom;
+  const site = scene?.site;
+  const threat = visibleThreat(state);
+  if (!site && !threat) return;
+  ctx.save();
+  if (site) {
+    const x = width/2 + (site.x*TILE_SIZE-cam.x)*cam.zoom;
+    const y = height/2 + (site.y*TILE_SIZE-cam.y)*cam.zoom;
+    ctx.save();
+    ctx.translate(x,y);
+    const h = size*.52;
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#ffda8a';
+    ctx.shadowColor = '#171408';
+    ctx.shadowBlur = 3;
+    for (let n=0;n<4;n++) {
+      ctx.beginPath();
+      ctx.moveTo(-h*.57,-h);
+      ctx.lineTo(-h,-h);
+      ctx.lineTo(-h,-h*.57);
+      ctx.stroke();
+      ctx.rotate(Math.PI/2);
+    }
+    ctx.restore();
+  }
+  if (threat) {
+    const dx = (threat.x*TILE_SIZE-cam.x)*cam.zoom;
+    const dy = (threat.y*TILE_SIZE-cam.y)*cam.zoom;
+    if (Math.abs(dx) > width/2-15 || dy < -height/2+76 || dy > height/2-139) {
+      const h = Math.max(34,height/2-112);
+      const ratio = Math.min((width/2-65)/Math.abs(dx), h/Math.abs(dy+30));
+      ctx.translate(width/2+dx*ratio,height/2-30+(dy+30)*ratio);
+      ctx.fillStyle = '#331d18';
+      ctx.beginPath();
+      ctx.roundRect(-59,-14,118,28,12);
+      ctx.fill();
+      ctx.font = 'bold 13px system-ui';
+      ctx.fillStyle = '#ffb5a8';
+      ctx.fillText(threat.name || 'Danger',-30,5,82);
+      ctx.translate(-44,0);
+      ctx.rotate(Math.atan2(dy,dx));
+      ctx.beginPath();
+      ctx.moveTo(7,0); ctx.lineTo(-6,6); ctx.lineTo(-3,0); ctx.lineTo(-6,-6);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
 
 // This ink layer has no footprint in the simulation. The same prefab as the
 // build command defines all cells, including the entrance and the three beds.
@@ -307,6 +362,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let lastGridVersion = -1;
     let lastCanvasW = 0;
     let lastCanvasH = 0;
+    let shot = '';
+    let lens = 1;
+    const prefersStill = window.matchMedia('(prefers-reduced-motion: reduce)');
     forceRedrawRef.current = true;
 
     const handleWindowResize = () => {
@@ -357,20 +415,37 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         : view.watching ? watchProject(state) : preview ? focusProject(state) : undefined;
       const ghost = (preview || (view.watching && view.follow === 'project')) && plan &&
         ['proposed', 'blocked', 'gathering'].includes(plan.status);
-      const subject = view.watching ? watchSubject(state, view.follow, plan) : undefined;
+      const director = view.watching && view.follow === 'director' && !view.inputBlocked;
+      const scene = director ? visibleScenes.get(state) : undefined;
+      const framing = composeShot(state,scene,canvas.clientWidth,canvas.clientHeight,TILE_SIZE);
+      const subject = framing ?? (view.watching ? watchSubject(state, view.follow, plan) : undefined);
+      const reduced = state.hudPrefs?.reducedMotion || prefersStill.matches;
+      if (!director) shot = '';
       if (subject && !view.inputBlocked && !document.hidden && gestureRef.current.mode === 'idle') {
         cam.targetX = cam.targetY = undefined;
+        if (framing && !reduced) {
+          const group = scene!.group + ':' + canvas.clientWidth + ':' + canvas.clientHeight;
+          // Lock the lens for a shot. Reframe outwards only if the action
+          // spreads. Repeatedly zooming in on each new waypoint is distracting.
+          lens = group === shot ? Math.min(lens,framing.zoom) : framing.zoom;
+          shot = group;
+          const dz = lens-cam.zoom;
+          if (Math.abs(dz) > .002) {
+            cam.zoom += dz*(1-Math.exp(-dt*7));
+            camLerping = true;
+          }
+        }
         const dx = subject.x * TILE_SIZE - cam.x;
         const dy = subject.y * TILE_SIZE - cam.y;
         const distance = Math.hypot(dx, dy);
         // Follow without touching zoom. A dead zone in reduced-motion mode
         // keeps the viewport still until its subject approaches the edge.
-        const reduced = state.hudPrefs?.reducedMotion;
         const move = reduced
           ? Math.abs(dx) * cam.zoom > canvas.clientWidth * .26 || Math.abs(dy) * cam.zoom > canvas.clientHeight * .22
           : distance > .25;
         if (move) {
-          const amount = reduced ? 1 : Math.min(1 - Math.exp(-dt * 6), 620 * dt / (distance * cam.zoom));
+          const amount = reduced ? 1 : director ? 1-Math.exp(-dt*7) :
+            Math.min(1-Math.exp(-dt*6),620*dt/(distance*cam.zoom));
           cam.x += dx * amount;
           cam.y += dy * amount;
           camLerping = true;
@@ -424,7 +499,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         // Visual focus is separate from the player's actual selection.
         let highlight = selectedIdsRef.current;
-        if (view.watching && subject && 'id' in subject && typeof subject.id === 'string') {
+        if (director && scene?.focus && present(state,scene.focus)) {
+          highlight = [scene.focus];
+        } else if (view.watching && subject && 'id' in subject && typeof subject.id === 'string') {
           highlight = [subject.id];
         } else if (plan && (ghost || (view.watching && view.follow === 'project' && plan.status === 'building'))) {
           const workers = state.pawns.filter(p => isProjectJob(p, plan));
@@ -444,6 +521,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         );
         if (ghost && plan) {
           drawProposal(ctx, state, cam, plan, canvas.clientWidth, canvas.clientHeight, showMinimapRef.current);
+        }
+        if (view.watching && !view.inputBlocked) {
+          drawWatchCue(ctx,state,cam,canvas.clientWidth,canvas.clientHeight,scene);
         }
       }
 
@@ -694,9 +774,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     for (const p of state.pawns) {
       if (p.dead || !isAtCamp(p)) continue;
+      const anchor = pawnAnchor(state,p);
       const distPx = Math.hypot(
-        (p.x - wx) * TILE_SIZE * cam.zoom,
-        (p.y - wy) * TILE_SIZE * cam.zoom
+        (anchor.x - wx) * TILE_SIZE * cam.zoom,
+        (anchor.y - wy) * TILE_SIZE * cam.zoom
       );
       if (distPx <= hitRadiusPx) {
         candidates.push({ pawn: p, distPx });
@@ -721,7 +802,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     }
 
     if (watching) {
-      setSelectedPawnIds(tappedPawn ? [tappedPawn.id] : []);
+      if (tappedPawn?.faction === 'colony') onFollow?.('inspect:'+tappedPawn.id);
+      else if (tappedPawn) setSelectedPawnIds([tappedPawn.id]);
       return;
     }
 

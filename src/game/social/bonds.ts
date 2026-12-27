@@ -1,3 +1,4 @@
+import { friendBonus } from '../ai/company';
 import { simulationRandom } from '../simulation';
 import { SECONDS_PER_DAY } from '../constants';
 import { isAtCamp } from '../character/journey';
@@ -37,7 +38,7 @@ export function findCompanion(s: GameState, pawn: Pawn, radius: number, grieving
     const rel = s.relationships?.[pawn.id]?.[other.id];
     if (grieving && (rel?.opinion ?? 0) < -10) continue;
     const recent = rel && s.gameTime - rel.lastInteractAt < 8;
-    const value = (rel?.opinion ?? 0) * (grieving ? .24 : .013) - distance * .42 -
+    const value = friendBonus(s,pawn,other) + (rel?.opinion ?? 0) * (grieving ? .24 : .013) - distance * .42 -
       (recent ? 9 : 0) + tieBreak(pawn.id, other.id, s.gameTime) * 4;
     if (value > score || (value === score && best && other.id < best.id)) {
       best = other;

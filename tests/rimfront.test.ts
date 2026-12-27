@@ -1,3 +1,6 @@
+import { runWatchDirectorTests } from './watchDirector.test';
+import { runDeliberationTests } from './deliberation.test';
+import { runHandsFreeTests } from './handsFree.test';
 import { runContinuityTests } from './continuity.test';
 import { runDiningTests } from './dining.test';
 import { runDefenseTests } from './defense.test';
@@ -5393,6 +5396,21 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 54 (Replay and history)', fn: () => withSeededRandom(5400, () => {
     const r = runContinuityTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 55 (handsFree)', fn: () => withSeededRandom(5500, () => {
+    const r = runHandsFreeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 56 (deliberation)', fn: () => withSeededRandom(5600, () => {
+    const r = runDeliberationTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 57 (watchDirector)', fn: () => withSeededRandom(5700, () => {
+    const r = runWatchDirectorTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

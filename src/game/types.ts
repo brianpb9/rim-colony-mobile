@@ -292,6 +292,10 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  provision?: string;
+  shiftPlan?: string;
+  lesson?: string;
+  play?: string;
   rescuePhase?: 'assigned' | 'departed' | 'treating' | 'evacuating';
   type:
     | 'idle'
@@ -335,6 +339,7 @@ export interface PawnJob {
 export type PawnFaction = 'colony' | 'raider' | 'animal' | 'wildlife' | 'pet' | 'visitor' | 'trader';
 
 export interface Pawn {
+  play?: {day:number; friend?:string};
   id: string;
   appearanceSeed?: number;
   heroKey?: import('./character/appearance').HeroKey;
@@ -967,6 +972,12 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  pantry?: import('./ai/provisions').Pantry;
+  workshop?: import('./ai/apprentice').Workshop;
+  living?: import('./ai/living').Living;
+  eventWait?: import('./ai/handsFree').EventWait;
+  deliberation?: import('./ai/deliberation').Deliberation;
+  mapSeed?: number;
   simulation?: import('./simulation').SimulationClock;
   defense?: import('./ai/defense').Defense;
   campLife?: import('./story/campLife').CampLife;

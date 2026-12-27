@@ -1,6 +1,8 @@
+import { emitLiving, handsFreeActive } from './living';
+import { decisionBlocks } from './handsFree';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
-import { addAlert, computeCoverBonus, hasLineOfSight, useFieldMedkit } from '../engine';
+import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, useFieldMedkit } from '../engine';
 import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
 import { activeMedic, byUrgency, dispatch, isMedical, recovering } from './rescue';
@@ -19,6 +21,8 @@ export type Defense = {
   reconsider: Record<string, number>;
   reserve?: string;
   result?: string;
+  alarm?: string;
+  loan?: {id:string; previous:Pawn['weapon']};
 };
 
 const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
@@ -53,7 +57,20 @@ export function takePlayerControl(s: GameState, p: Pawn) {
   if (!d.controlled.length && !s.pawns.some(other => eligible(s, other))) d.order = 'manual';
 }
 
+function returnPistol(s: GameState, d: Defense) {
+  const loan = d.loan;
+  if (!loan) return;
+  const p = s.pawns.find(c => c.id === loan.id);
+  if (p && resident(p) && d.controlled.includes(p.id) && p.weapon === 'pistol' && WEAPONS[loan.previous]?.melee) {
+    if (!equipColonistWeapon(s,p.id,loan.previous)) {
+      addAlert(s,'Loadout changed',p.name + ' kept the pistol. Their old weapon is no longer in storage.', 'info');
+    }
+  }
+  delete d.loan;
+}
+
 function standDown(s: GameState, d: Defense) {
+  returnPistol(s,d);
   for (const p of s.pawns) {
     if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
     p.drafted = false;
@@ -68,6 +85,18 @@ function standDown(s: GameState, d: Defense) {
   }
   d.controlled.length = 0;
   d.reserve = undefined;
+}
+
+// Releasing a temporary mandate must not undo the player's orders or
+// interrupt treatment already in progress. Keep the same incident budget.
+export function endEmergencyOrders(s: GameState) {
+  const d = s.defense;
+  const prior = s.autonomy?.policy.mode ?? 'manual';
+  if (!d || !Array.isArray(d.controlled)) return;
+  returnPistol(s,d);
+  if (d.order !== 'delegate' || prior === 'delegate') return;
+  standDown(s,d);
+  d.order = prior === 'ask' && s.gameTime < d.until ? 'ask' : 'manual';
 }
 
 export function answerDefense(s: GameState, approve: boolean) {
@@ -86,6 +115,7 @@ export function answerDefense(s: GameState, approve: boolean) {
 // Only emergency orders consume the approved budget. Existing manually
 // requested treatments and ordinary medical jobs retain their own rules.
 export function allowTreatmentSupply(s: GameState, p: Pawn) {
+  if (handsFreeActive(s) && s.resources.medicine < 2) return false;
   const d = s.defense;
   if (!d || !active(d) || !d.controlled.includes(p.id)) return true;
   if (s.resources.medicine < 2 || d.spent >= d.limit) return false;
@@ -96,9 +126,29 @@ export function allowTreatmentSupply(s: GameState, p: Pawn) {
 type Point = Pawn['path'][number];
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
+// The player may focus a target manually. Automated defenders concentrate
+// fire only on opponents they can actually engage from their current tile.
+export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
+  const d = s.defense;
+  if (!d || !active(d) || !d.controlled.includes(p.id)) return undefined;
+  let best:Pawn|null=null;
+  let priority = -Infinity;
+  const weapon = WEAPONS[p.weapon];
+  for (const h of s.pawns) {
+    if (!threat(h)) continue;
+    const range = distance(p,h);
+    if (range > weapon.range || !hasLineOfSight(s,p.x,p.y,h.x,h.y)) continue;
+    const w = WEAPONS[h.weapon];
+    const score = (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
+      w.damage/w.cooldown*.1 + (range<2 ? 5:0) - (w.melee && range>4 ? 2:0) - range*.04;
+    if (score > priority) {best=h;priority=score;}
+  }
+  return best;
+}
+
 // A short walk to cover is useful only if the approach is safe and the
 // defender can still fire. Use the exact cover and sight rules from combat.
-function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, protect: boolean) {
+function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, protect: boolean, pinned: boolean) {
   const weapon = WEAPONS[p.weapon];
   const tileId = (pos: Point) => Math.floor(pos.y) * s.width + Math.floor(pos.x);
   const risk = (pos: Point) => {
@@ -112,22 +162,28 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       if (range <= weapon.range) shot = true;
       const shield = w.melee ? 0 : computeCoverBonus(s, pos, h.x, h.y);
       if (range <= enemyRange) exposed += 1 - shield;
-      cover += shield;
+      if (range <= enemyRange + 2) cover = Math.max(cover, shield);
     }
     return {exposed, shot, near, cover};
   };
   const origin = risk(p);
+  // Enemy rifles can outrange an isolated guard. When a teammate is already
+  // taking fire, look for a short supporting lane instead of abandoning them.
+  // A healthy guard can cross one covered line, never a crossfire.
+  const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .42;
+  const evacuate = (s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.fire ?? 0) > 0;
+  const maxExposure = evacuate ? Infinity : support ? Math.max(1,origin.exposed) : origin.exposed;
   const score = (r: typeof origin, length: number) =>
-    (r.shot && !weapon.melee ? 5 : 0) + r.cover * 2 -
+    (r.shot && !weapon.melee ? (support ? 12 : protect ? 6 : 8) : 0) + r.cover * 2 -
     r.exposed * (protect ? 6 : 2.5) - length * .56 +
     (protect ? Math.min(10, r.near) * .25 : 0);
-  let best = score(origin, 0);
+  let best = evacuate ? -Infinity : score(origin, 0);
   let path: Point[] = [];
   const visited = new Set<number>([tileId(p)]);
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
   for (let i = 0; i < queue.length; i++) {
     const {at, steps} = queue[i];
-    if (steps.length >= 4) continue;
+    if (steps.length >= (support ? 7 : 4)) continue;
     for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const x = Math.floor(at.x) + dx, y = Math.floor(at.y) + dy;
       const t = s.tiles[y]?.[x], key = y * s.width + x;
@@ -135,9 +191,10 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       visited.add(key);
       const next = {x:x+.5, y:y+.5};
       const r = risk(next);
-      if (r.exposed > origin.exposed + .01 || r.near < 2 && r.near < origin.near) continue;
+      if (r.exposed > maxExposure + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});
+      if (!evacuate && r.exposed > origin.exposed && !r.shot) continue;
       const value = score(r, trail.length);
       if (claimed.has(key) || value <= best) continue;
       best = value;
@@ -189,7 +246,7 @@ function aid(s: GameState, d: Defense, team: Pawn[]) {
 }
 
 export function stepDefense(s: GameState) {
-  if (s.pendingEvent || s.pendingRaidNegotiation || s.gameOver || s.victory) return;
+  if (decisionBlocks(s) || s.gameOver || s.victory) return;
   let d = s.defense;
   if (d && (d.version !== 1 || !Array.isArray(d.controlled) || !Array.isArray(d.excluded) ||
       !d.reconsider || !Number.isSafeInteger(d.limit) || d.limit < 0 || d.limit > 2 ||
@@ -205,7 +262,7 @@ export function stepDefense(s: GameState) {
     }
     return;
   }
-  const policy = s.autonomy?.policy.mode ?? 'manual';
+  const policy = handsFreeActive(s) ? 'delegate' : s.autonomy?.policy.mode ?? 'manual';
   if (!d) {
     if (policy === 'manual' || !s.pawns.some(p => eligible(s,p))) return;
     d = startDefense(s, policy);
@@ -218,11 +275,21 @@ export function stepDefense(s: GameState) {
     if (policy === 'delegate') d.order = 'delegate';
     else if (s.gameTime >= d.until || policy === 'manual') d.order = 'manual';
   }
-  if (!active(d) || d.next > s.gameTime) return;
+  if (!active(d)) return;
+  const burning = (pt: Point) => (s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire ?? 0) > 0;
+  // A guard can enter a new fire between tactical checks. Interrupt the
+  // current route before movement, even on the fastest simulation setting.
+  if (d.next > s.gameTime && !s.pawns.some(p => p.drafted && d.controlled.includes(p.id) &&
+    (p.path.length ? burning(p.path[0]) : burning(p)))) return;
   d.next = s.gameTime + .32;
   const defenders: Pawn[] = [];
   const fresh: Pawn[] = [];
   for (const p of s.pawns) {
+    // A dispatched guard returns to defense after reaching a casualty or
+    // aborting an unsafe route. A player's explicit reserve stays excluded.
+    if (s.rescueWatch?.reserveId === p.id && d.controlled.includes(p.id) && !isMedical(p)) {
+      delete s.rescueWatch.reserveId;
+    }
     if (eligible(s,p)) {
       if (!d.controlled.includes(p.id)) d.controlled.push(p.id);
       p.drafted = true;
@@ -232,6 +299,16 @@ export function stepDefense(s: GameState) {
     }
     if (d.controlled.includes(p.id) && resident(p) && !p.downed) defenders.push(p);
   }
+  // One existing sidearm can extend a guard's reach. Use the same stock
+  // exchange as the armory. Never create a weapon or replace a manual loadout.
+  if (!d.loan && handsFreeActive(s) && (s.weaponStash?.pistol ?? 0) >= 1) {
+    const guard = fresh.filter(p => WEAPONS[p.weapon].melee && (p.age ?? 0) >= 18)
+      .sort((a,b) => b.skills.shooting - a.skills.shooting || a.id.localeCompare(b.id))[0];
+    if (guard) {
+      const previous = guard.weapon;
+      if (equipColonistWeapon(s,guard.id,'pistol')) d.loan = {id:guard.id, previous};
+    }
+  }
   const candidates = defenders.filter(p => p.roles.doctor && p.priorities?.doctor !== 0 &&
     p.hp > p.maxHp * .32 && p.bleeding < 1.5 && !p.carrying);
   if (!candidates.some(p => p.id === d.reserve)) {
@@ -240,6 +317,9 @@ export function stepDefense(s: GameState) {
   }
   const enemies = s.pawns.filter(threat);
   const claimed = new Set<number>();
+  const pinned = enemies.some(h => !WEAPONS[h.weapon].melee && defenders.some(p =>
+    distance(h,p) <= WEAPONS[h.weapon].range + (h.raiderRole==='sniper'?1.5:0) &&
+    hasLineOfSight(s,p.x,p.y,h.x,h.y)));
   // Allow the current shot or short move to complete before changing cover.
   // Reassess immediately if a new fire or wall closes the approach.
   for (const p of defenders) {
@@ -249,9 +329,27 @@ export function stepDefense(s: GameState) {
       return !t || t.fire || !isTileWalkable(t);
     });
     if (blocked) p.path = [];
-    if (!blocked && (p.path.length || !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
+    if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
     d.reconsider[p.id] = s.gameTime + 2.6;
-    position(s, p, enemies, claimed, p.id === d.reserve || p.hp < p.maxHp * .6 || WEAPONS[p.weapon].melee);
+    position(s, p, enemies, claimed, p.id === d.reserve || p.hp < p.maxHp * .6 || WEAPONS[p.weapon].melee,pinned);
+  }
+  if (fresh.length && !d.alarm && handsFreeActive(s)) {
+    const borrower = fresh.find(p => p.id === d.loan?.id);
+    const lead = fresh.find(p => p.isMayor) ?? fresh[0];
+    const backup = defenders.find(p => p.id === d.reserve);
+    const actor = lead.id, plan = 'guard-' + d.started;
+    const at = {actor, plan, x:lead.x, y:lead.y, knownBy:fresh.map(p => p.id)};
+    const fact = emitLiving(s,{...at, kind:'fact',text: enemies.length === 1
+      ? 'One hostile has entered the valley.' : enemies.length + ' hostiles have entered the valley.'});
+    d.alarm = emitLiving(s,{...at,kind:'decision',causes:[fact],choice:'defend',alternative:'continue work',
+      why:'An immediate threat to the camp.',next:'Stand down when the threat passes.',
+      text:lead.name + ' calls for cover.' + (backup ? ' ' + backup.name + ' is on rescue duty.' : '')});
+    const moved = fresh.filter(p => p.path.length > 0).length;
+    emitLiving(s,{...at,kind:'effect',action:'assign',decision:d.alarm,target:'guard-duty',
+      before:'0 newly drafted',after:fresh.length + ' newly drafted',
+      text:fresh.length + (fresh.length === 1 ? ' defender on duty.' : ' defenders on duty.') +
+        (borrower ? ' ' + borrower.name + ' borrowed a pistol.' :
+          moved ? ' ' + moved + ' moving to cover.' : ' Holding position.')});
   }
   aid(s,d,defenders);
 }

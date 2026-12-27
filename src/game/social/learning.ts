@@ -5,7 +5,7 @@ import type { GameState, Pawn, SkillKey } from '../types';
 
 // Repeating a routine teaches the basics. Above level 12, only distinct
 // completed challenges qualify. A lesson budget is shared by all skills.
-export function learnFromWork(s: GameState, pawn: Pawn, skill: SkillKey, chance: number, challenge?: string) {
+export function learnFromWork(s: GameState, pawn: Pawn, skill: SkillKey, chance: number, challenge?: string, instructor?: Pawn) {
   const level = pawn.skills[skill];
   if (pawn.faction !== 'colony' || pawn.dead || pawn.downed || !isAtCamp(pawn) || level >= 18) return;
   const practice = pawn.practice ??= {skills:{}, mentorUntil:{}};
@@ -21,7 +21,7 @@ export function learnFromWork(s: GameState, pawn: Pawn, skill: SkillKey, chance:
   const river = s.firstLight?.riverWatch;
   const tutor = skill==='medical' && river?.seekerId===pawn.id && river.reunion==='paired' ? river.friendId : undefined;
   const preferred = tutor ?? pawn.origin?.mentorId ?? pawn.mentorId;
-  const mentors = s.pawns.filter(other => other.id !== pawn.id && other.faction === 'colony' &&
+  const mentors = s.pawns.filter(other => (!instructor || instructor===other) && other.id !== pawn.id && other.faction === 'colony' &&
     !other.dead && !other.downed && !other.drafted && isAtCamp(other) && other.job.type !== 'sleep' &&
     !other.mentalBreakType && other.skills[skill] >= (tutor === other.id ? 9 : 10) && other.skills[skill] > level &&
     (practice.mentorUntil[other.id] ?? 0) <= s.gameTime &&

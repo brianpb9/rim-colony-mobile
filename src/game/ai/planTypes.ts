@@ -14,6 +14,8 @@ export type Policy = {
   woodTarget: number;
 };
 export type Project = {
+  lastCutter?: string;
+  pledge?: import("./deliberation").Pledge;
   id: string;
   version: number;
   goal: Goal;
@@ -34,6 +36,7 @@ export type Project = {
   deliveredWood?: number;
   approvedReserve?: number;
   target: number;
+  sessionHeld?: boolean;
   paid: boolean;
   approvedAt?: number;
   deferred?: boolean;

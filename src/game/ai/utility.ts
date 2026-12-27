@@ -1,3 +1,7 @@
+import { petBreak, startGame } from './company';
+import { provisionPriority, beginProvision } from './provisions';
+import { handsFreeActive } from './living';
+import { shiftBonus } from './deliberation';
 import { simulationRandom } from '../simulation';
 import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
@@ -677,7 +681,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'build',
         label: 'Build',
-        score:
+        score: shiftBonus(state,pawn,bp,'build') +
           priorityScore(buildPrio) +
           pawn.skills.construction * 1.1 +
           mentorBuild.bonus + (remembered ? 9 : 0) +
@@ -756,7 +760,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'repair',
         label: 'Repair',
-        score:
+        score: shiftBonus(state,pawn,damaged,'repair') +
           priorityScore(buildPrio) -
           5 +
           pawn.skills.construction * 0.6 +
@@ -789,7 +793,7 @@ export function chooseUtilityJob(
   // 7b. COOK (Only powered stoves or campfires!)
   const cookPrio = getRolePriority(pawn, 'cook');
   const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
-  if (cookPrio > 0 && state.resources.raw_food >= 3 && state.resources.meal < Math.max(8, colonistCount * 5)) {
+  if (cookPrio > 0 && state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < Math.max(8, colonistCount * 5)) {
     const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
     const campfires = idx.structureTiles.campfire ?? [];
     const kitchen = nearestFromList(
@@ -808,7 +812,7 @@ export function chooseUtilityJob(
           priorityScore(cookPrio) +
           pawn.skills.cooking * 1.2 +
           mentorCook.bonus +
-          lowFoodBoost +
+          lowFoodBoost + provisionPriority(state,pawn,'cook') +
           workSchedMod,
         reason: joinReason(
           lowFood
@@ -833,6 +837,7 @@ export function chooseUtilityJob(
             progressMax: isStove ? 1.8 : 3.2,
             label: isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
           };
+          beginProvision(state,pawn,'cook',kitchen);
           return true;
         },
       });
@@ -899,7 +904,7 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'chop',
         label: 'Chopping',
-        score:
+        score: shiftBonus(state,pawn,chopT,'chop') +
           priorityScore(growPrio) +
           pawn.skills.growing * 0.9 +
           mentorGrow.bonus +
@@ -939,7 +944,7 @@ export function chooseUtilityJob(
         label: 'Harvesting',
         score:
           priorityScore(growPrio) +
-          3 +
+          3 + provisionPriority(state,pawn,'harvest') +
           pawn.skills.growing * 1.1 +
           mentorGrow.bonus -
           d * 0.25 +
@@ -953,6 +958,7 @@ export function chooseUtilityJob(
           if (path.length === 0 && d > 1.8) return false;
           pawn.path = path;
           pawn.job = { type: 'harvest', targetX: harvT.x, targetY: harvT.y, label: 'Harvesting' };
+          beginProvision(state,pawn,'harvest',harvT);
           return true;
         },
       });
@@ -971,7 +977,7 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'sow',
           label: 'Sowing',
-          score:
+          score: shiftBonus(state,pawn,sowT,'sow') +
             priorityScore(growPrio) -
             1 +
             pawn.skills.growing * 1.0 +
@@ -1023,6 +1029,7 @@ export function chooseUtilityJob(
             if (path.length === 0 && d > 1.8) return false;
             pawn.path = path;
             pawn.job = { type: 'harvest', targetX: berry.x, targetY: berry.y, label: 'Foraging Berries' };
+            beginProvision(state,pawn,'harvest',berry);
             return true;
           },
         });
@@ -1327,11 +1334,12 @@ export function chooseUtilityJob(
 
   // 8d. Play with Pet (Rex)
   const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
-  if (pet && (joyNeed > 20 || simulationRandom() < 0.25)) {
+  const opportunity=pet && petBreak(state,pawn,pet);
+  if (pet && (joyNeed > 20 || simulationRandom() < 0.25 || (opportunity?.busy && joyNeed>4))) {
     candidates.push({
       jobType: 'play_pet',
       label: `Play with ${pet.name}`,
-      score: 32 + joyNeed * 0.32,
+      score: 32 + joyNeed * 0.32 + (opportunity?.busy?16:0) + (opportunity?.preferred?5:0),
       reason: `lifting spirits with colony pet ${pet.name}`,
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, pet.x, pet.y, {
@@ -1346,6 +1354,7 @@ export function chooseUtilityJob(
           progressMax: 2.5,
           label: `Playing with ${pet.name}`,
         };
+        startGame(state,pawn,pet,opportunity);
         return true;
       },
     });

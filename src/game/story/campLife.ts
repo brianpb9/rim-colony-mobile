@@ -1,3 +1,4 @@
+import { handsFreeActive, emitLiving } from '../ai/living';
 import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getColonyIndex, markGridDirty } from '../colonyIndex';
 import { findPath, isTileWalkable } from '../pathfinding';
@@ -5,7 +6,7 @@ import { addPawnMemory, getRelation, setSpeechBubble } from '../social/social';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { planRest } from '../character/rest';
 import { applyToolBatch, addAlert, hasLineOfSight } from '../engine';
-import { findSites, validSite } from '../ai/projectSites';
+import { diningSpots, findSites, validSite } from '../ai/projectSites';
 import type { GameState, Pawn, Tile } from '../types';
 
 export type Point = { x: number; y: number };
@@ -19,6 +20,7 @@ export type MealArc = {
   wall?: Point;
   stage: 'cooking' | 'decide' | 'deliver' | 'recover' | 'promise' | 'work' | 'complete' | 'released';
   choice?: Serving;
+  servingDecision?: string;
   started: number;
   asked?: number;
   served?: number;
@@ -29,6 +31,8 @@ export type MealArc = {
   hidden?: boolean;
   reason?: string;
   site?: Point;
+  // A table ordered by another plan keeps its existing invoice and builder.
+  tableReceipt?: string;
   work?: 'table' | 'wall' | 'shift' | 'scout' | 'meal';
   relieved?: string[];
   completed?: number;
@@ -444,6 +448,27 @@ export function chooseServing(s: GameState, choice: Serving) {
   return true;
 }
 
+// A cook may allocate one existing serving to people nearby. The same
+// delivery and refusal conditions as a player order still apply. An offer the
+// player deliberately put away is left alone until its ordinary release.
+function offerSupper(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Pawn) {
+  if (a.hidden || s.gameTime < a.started + 3 || !handsFreeActive(s) ||
+      ![cook,patient,guard].every(p => canMeet(s,p) &&
+        Math.hypot(p.x-cook.x,p.y-cook.y) <= 7 && hasLineOfSight(s,cook.x,cook.y,p.x,p.y))) return;
+  const sharing = patient.food < 55 && guard.food < 55;
+  if (!sharing && Math.min(patient.food,guard.food) > 45) return;
+  const recipient = patient.food <= guard.food ? patient : guard;
+  const choice = sharing ? 'split' : recipient === guard ? 'watch' : 'give';
+  if (!chooseServing(s,choice)) return;
+  const at = {actor:cook.id,plan:a.id,x:cook.x,y:cook.y};
+  const fact = emitLiving(s,{...at,kind:'fact',text:cook.name + ' has one serving ready.'});
+  a.servingDecision = emitLiving(s,{...at,kind:'decision',choice,causes:[fact],
+    why:sharing ? 'Both are hungry.' : recipient.name + ' needs food first.',
+    alternative:sharing ? 'feed one' : 'split',next:'Meet and serve the meal.',
+    text:sharing ? cook.name + ' will split it between ' + patient.name + ' and ' + guard.name + '.' :
+      cook.name + ' will bring it to ' + recipient.name + '.'});
+}
+
 function approach(s: GameState, a: Pawn, b: Pawn) {
   if (close(s, a, b)) return true;
   if (a.job.type !== 'idle') return false;
@@ -467,6 +492,10 @@ function deliver(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Paw
   const e = fact(s, id, cook, recipients, a.choice!, { meal: -1 }, meal.id);
   if (!e) return;
   s.resources.meal--;
+  if (a.servingDecision) emitLiving(s,{actor:cook.id,plan:a.id,kind:'effect',action:'share',
+    decision:a.servingDecision,target:meal.id,knownBy:[cook.id,...e.recipients,...e.witnesses],
+    x:cook.x,y:cook.y,before:'1 reserved serving',after:'0 reserved servings',
+    text:cook.name + ' served ' + recipients.map(p => p.name).join(' and ') + '.'});
   life.meals.splice(life.meals.indexOf(meal), 1);
   a.served = s.gameTime;
   a.owner = a.choice === 'watch' ? guard.id : patient.id;
@@ -528,7 +557,19 @@ export function answerPromise(s: GameState, action: 'approve' | 'later' | 'defen
     danger(s)
   )
     return 'Wait for the crew to be safe and available.';
-  if (action === 'defend') {
+  const dining=a.choice==='give' && action==='approve';
+  const existing=dining && [...(getColonyIndex(s).structureTiles.table??[]),
+    ...getColonyIndex(s).blueprints.filter(t=>t.blueprint?.structure==='table')].find(t=>
+      !t.fire && t.designation!=='deconstruct' && diningSpots(s,t).length>=2);
+  if (existing) {
+    a.site=point(existing);
+    a.tableReceipt=existing.blueprint?.projectId??existing.structure?.history?.id??'manual';
+    // A finished table already meets the need. Keep the original offer to
+    // cover a kitchen shift. A paid blueprint still needs its building done.
+    a.work=existing.structure?'meal':'table';
+    if (a.work==='meal') a.relieved=[];
+    fact(s,a.id+'-linked',owner,[],'shared table already paid for',undefined,a.id+'-promise',a.site);
+  } else if (action === 'defend') {
     const t = brokenWall(s, a);
     if (!t) return 'The wall is no longer damaged.';
     if (!s.pawns.some((p) => canMeet(s, p) && p.roles.builder && p.priorities?.builder !== 0))
@@ -574,7 +615,8 @@ function stepWork(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Pa
   const owner = person(s, a.owner);
   if (!owner) return;
   if (job === 'table') {
-    if (site?.blueprint?.projectId === a.id) return;
+    if (site?.blueprint?.projectId === a.id || (a.tableReceipt &&
+        site?.blueprint?.structure==='table' && (site.blueprint.projectId??'manual')===a.tableReceipt)) return;
     if (site?.structure?.type !== 'table') {
       a.stage = 'released';
       camp(s).serial++;
@@ -659,7 +701,8 @@ export function stepCampLife(s: GameState) {
       Math.min(patient.food, guard.food) <= 12
     )
       return release('The serving is no longer reserved. Check food and health in Colony.');
-    if (a.stage === 'deliver') deliver(s, a, cook, patient, guard);
+    if (a.stage === 'decide') offerSupper(s, a, cook, patient, guard);
+    else deliver(s, a, cook, patient, guard);
     return;
   }
   if (a.stage === 'work') {
@@ -679,6 +722,7 @@ export function stepCampLife(s: GameState) {
         c.id !== a.owner &&
         !c.dead &&
         c.faction === 'colony' &&
+        canMeet(s,c) &&
         a.witnessIds?.includes(c.id) &&
         owner &&
         (getRelation(s, c.id, owner.id).opinion >= 30 || c.familyIds?.includes(owner.id))

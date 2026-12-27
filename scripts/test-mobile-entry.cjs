@@ -52,7 +52,12 @@ async function run() {
     await button(/^Follow /).waitFor();
     await tap(/^Follow /);
     const watch = page.getByRole('region', {name:'Watch mode'});
-    assert.equal(await watch.getByRole('button').count(), 6);
+    for (const name of ['Exit Watch','Pause simulation','Set speed 1x','Set speed 2x','Set speed 3x',
+      'Hands-free','Transcript','Why?','Plans']) {
+      assert.equal(await watch.getByRole('button',{name,exact:true}).count(),1,'Missing '+name);
+    }
+    assert.equal(await watch.getByRole('combobox',{name:'Follow'}).count(),1);
+    assert.equal(await watch.locator('[data-plan-source=watch]').count(),1);
     await tap('Set speed 3x');
     await button(/Project result.*Dorm ready/).waitFor({timeout:55000});
     await tap(/Project result.*Dorm ready/);

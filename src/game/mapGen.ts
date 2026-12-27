@@ -1006,6 +1006,7 @@ export function createInitialGameState(
       nextWaveAt: 0,
       wavesSpawned: 0,
     },
+    mapSeed: seed,
     simulation: firstRoof ? { rng: seed, sequence: 0, remainder: 0 } : undefined,
     nextEventAt: lastMeal || firstRoof ? 210 : useFirstLight ? 180 : 70,
     raidsDefeated: 0,

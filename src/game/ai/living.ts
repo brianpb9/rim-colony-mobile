@@ -1,0 +1,115 @@
+import { markGridDirty } from '../colonyIndex';
+import { endEmergencyOrders } from './defense';
+import type { GameState } from '../types';
+
+export interface LivingEvent {
+  id: string;
+  sim: number;
+  kind: 'fact' | 'decision' | 'effect';
+  actor: string;
+  plan: string;
+  text: string;
+  x?: number;
+  y?: number;
+  other?: string;
+  knownBy?: string[];
+  choice?: string;
+  why?: string;
+  alternative?: string;
+  next?: string;
+  causes?: string[];
+  debate?: { speakers: string[]; reporter: string; before: string; evidence: string; exchange: string; revision: string };
+  memory?: string;
+  offers?: import('./apprentice').ChoiceInput;
+  decision?: string;
+  action?: string;
+  target?: string;
+  before?: string;
+  after?: string;
+  authority?: string;
+}
+
+export interface Living {
+  version: 1;
+  serial: number;
+  sessions: number;
+  events: LivingEvent[];
+  disabled?: boolean;
+}
+
+// Authority is deliberately out of the save. A copy, a restored backup, and a
+// cold start all require a new explicit grant. Camera state never grants one.
+const grants = new WeakMap<GameState, string>();
+function journal(s: GameState): Living {
+  if (s.living?.version !== 1 || !Array.isArray(s.living.events))
+    s.living = {version:1, serial:0, sessions:0, events:[]};
+  return s.living;
+}
+export function handsFreeAvailable(s: GameState): boolean {
+  return !!s.autonomy && !s.living?.disabled && !s.gameOver && !s.victory;
+}
+export function handsFreeActive(s: GameState): boolean {
+  return grants.has(s) && handsFreeAvailable(s);
+}
+export function startHandsFree(s: GameState): boolean {
+  if (!handsFreeAvailable(s) || !s.autonomy || s.pendingEvent?.kind==='traveler_offer') return false;
+  if (grants.has(s)) return true;
+  const log = journal(s);
+  grants.set(s, 'mandate-' + (++log.sessions));
+  s.simulation ??= {rng:(s.mapSeed ?? s.storyPrototypes?.seed ?? Math.trunc(1000*s.gameTime)) >>> 0, sequence:0, remainder:0};
+  for (const p of s.autonomy.projects) {
+    if (p.status==='paused' && p.sessionHeld && (s.autonomy.policy.overrides[p.goal]??'delegate')==='delegate') {
+      p.status=p.paid?'building':'blocked';
+      p.blocked=undefined;
+      p.retryAt=0;
+      delete p.sessionHeld;
+      p.version++;
+    }
+  }
+  s.autonomy.nextCheck = 0;
+  return true;
+}
+// An unpaid wood order belongs to the temporary grant. Release only its
+// own marks. Paid construction retains its tile progress and its receipt.
+export function releaseSessionWork(s:GameState) {
+  const a=s.autonomy;
+  if (!a || !s.living?.sessions) return;
+  for (const p of a.projects) {
+    if (p.decision!=='delegate' || (a.policy.overrides[p.goal]??a.policy.mode)==='delegate' ||
+        (p.status!=='building' && p.status!=='gathering')) continue;
+    for (const at of p.marked) {
+      const t=s.tiles[at.y]?.[at.x];
+      if (t?.designation==='chop') {
+        t.designation='none';
+        markGridDirty(s);
+      }
+    }
+    p.marked=[];
+    p.suspended=undefined;
+    if (!p.paid) { p.permissionId=undefined; p.decision=undefined; }
+    p.sessionHeld=true;
+    p.status='paused';
+    p.blocked='Hands-free ended. Resume or take over.';
+    a.serial++; p.version++;
+  }
+  a.nextCheck=0;
+}
+export function endHandsFree(s: GameState) {
+  if (grants.delete(s)) {
+    endEmergencyOrders(s);
+    releaseSessionWork(s);
+  }
+}
+export function setLivingEnabled(s:GameState, enabled:boolean) {
+  if (!enabled) endHandsFree(s);
+  journal(s).disabled = !enabled;
+}
+export function emitLiving(s:GameState, event: Omit<LivingEvent,'id'|'sim'>): string {
+  if (!handsFreeActive(s)) return '';
+  const log = journal(s);
+  const id = 'life-' + (++log.serial);
+  const knownBy = [...new Set(event.knownBy ?? [event.actor])];
+  log.events.push({...event,id,sim:s.gameTime,knownBy,authority:grants.get(s)});
+  if (log.events.length > 100) log.events.splice(0,log.events.length - 100);
+  return id;
+}

@@ -1,3 +1,5 @@
+import { decisionBlocks } from './game/ai/handsFree';
+import { handsFreeActive, startHandsFree, endHandsFree } from './game/ai/living';
 import { SaveConflict } from './components/SaveConflict';
 import { DefenseCard, DefenseStatus } from './components/DefenseCard';
 import { CampDecisions, hasCampCard } from './components/CampDecisions';
@@ -390,9 +392,8 @@ export function App() {
     }
   }, [selectedPawnIds]);
 
-  const hasBlockingDecision = Boolean(
-    stateRef.current.pendingEvent || stateRef.current.pendingRaidNegotiation
-  );
+  const delegatedSession = handsFreeActive(stateRef.current);
+  const hasBlockingDecision = decisionBlocks(stateRef.current);
   const closePlans = useCallback(() => {
     const previous = prePlanCamera.current;
     prePlanCamera.current = null;
@@ -409,7 +410,7 @@ export function App() {
   const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
   const supper = stateRef.current.campLife?.arc;
-  const mealDecision = supper?.stage === 'decide' && !supper.hidden && dockTab==='select' &&
+  const mealDecision = !delegatedSession && supper?.stage === 'decide' && !supper.hidden && dockTab==='select' &&
     !selectedPawnIds.length && !inspectedStructureTile && !resourcePopover && !movingStructureFrom &&
     !stateRef.current.pawns.some(p=>!p.dead && (p.faction==='colony' ? p.downed :
       (p.faction==='animal' || p.faction==='raider') && !p.fleeing && !p.downed));
@@ -464,7 +465,7 @@ export function App() {
       const resumeSpd = modalPausedSpeedRef.current;
       modalPausedSpeedRef.current = null;
       const hasBlockingEvent = Boolean(
-        st.pendingEvent || st.pendingRaidNegotiation || st.gameOver || st.victory
+        decisionBlocks(st) || st.gameOver || st.victory
       );
       const hasActiveHostiles = st.pawns.some(
         (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p) && !p.fleeing
@@ -489,6 +490,7 @@ export function App() {
   const blockStaleSave = useCallback((snapshot: GameState) => {
     if (stateRef.current !== snapshot || conflicted.current === snapshot) return;
     conflicted.current = snapshot;
+    endHandsFree(snapshot);
     setSaveConflict(true);
     setMoreOpen(false);
     setRaidConfirmOpen(false);
@@ -605,7 +607,7 @@ export function App() {
 
         // Immediately auto-pause on the exact frame an arrival/negotiation decision appears
         const postStepSpeed = st.speed as 0 | 1 | 2 | 3;
-        if ((st.pendingEvent || st.pendingRaidNegotiation) && postStepSpeed !== 0) {
+        if (decisionBlocks(st) && postStepSpeed !== 0) {
           if (modalPausedSpeedRef.current === null) {
             modalPausedSpeedRef.current = postStepSpeed;
           }
@@ -663,7 +665,7 @@ export function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
           e.target instanceof HTMLSelectElement || (e.code === 'Space' && e.target instanceof HTMLButtonElement)) return;
       const st = stateRef.current;
-      if (anyFullModalOpen && e.key !== 'Escape') return;
+      if ((anyFullModalOpen || mealDecision) && e.key !== 'Escape') return;
       if (e.code === 'Space') {
         e.preventDefault();
         if (st.speed === 0) {
@@ -712,7 +714,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started, anyFullModalOpen, plansOpen, closePlans, watch,
+    started, anyFullModalOpen, mealDecision, plansOpen, closePlans, watch,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -938,15 +940,15 @@ export function App() {
 
   useEffect(() => {
     if (!started || mealDecision || selectedPawnIds.length || state.gameOver || state.victory ||
-        state.pendingEvent || state.pendingRaidNegotiation || state.pauseReason === 'raid' ||
+        (!delegatedSession && (state.pendingEvent || state.pendingRaidNegotiation || state.pauseReason === 'raid' ||
         state.pawns.some(p => !p.dead && !p.awayOnExpeditionId &&
           ((p.faction === 'colony' && (p.downed || criticalBloodLoss(p))) ||
-            (p.faction === 'raider' && !p.fleeing && !p.downed)))) setWatch(false);
+            (p.faction === 'raider' && !p.fleeing && !p.downed)))))) setWatch(false);
   });
   useEffect(() => {
-    if (import.meta.env.DEV) {
-      Object.assign(window, { rimfrontQA: () => stateRef.current });
-      return () => { Reflect.deleteProperty(window,'rimfrontQA'); };
+    if (import.meta.env.DEV || import.meta.env.VITE_WATCH_QA === '1') {
+      Object.assign(window, { rimfrontQA: () => stateRef.current, rimfrontFrame: () => ({...cameraRef.current, tile:TILE_SIZE}) });
+      return () => { Reflect.deleteProperty(window,'rimfrontQA'); Reflect.deleteProperty(window,'rimfrontFrame'); };
     }
   }, [stateRef]);
 
@@ -1002,10 +1004,10 @@ export function App() {
         (al) => al.severity === 'danger' && al.id !== `live_downed_${criticalTriage.patientId}`
       )
     : activeAlerts;
-  const pendingReciprocityOffer =
+  const pendingReciprocityOffer = delegatedSession ? null :
     state.reciprocityOffers?.find((o) => o.status === 'pending') ?? null;
   const activePostRaidProposal =
-    state.postRaidProposal && !state.postRaidProposal.resolvedChoice
+    !delegatedSession && state.postRaidProposal && !state.postRaidProposal.resolvedChoice
       ? state.postRaidProposal
       : null;
   const bedJacketPrompt =
@@ -1016,7 +1018,7 @@ export function App() {
     state.storyPrototypes?.offBeatSignal?.stage === 'heard'
       ? state.storyPrototypes.offBeatSignal
       : null;
-  const canShowStoryPrototypeCard =
+  const canShowStoryPrototypeCard = !delegatedSession &&
     !hasUrgentColonyCrisis(state) &&
     riverPhase !== 'answered' && // Keep the other signal queued until the invitation is answered.
     !state.pendingEvent &&
@@ -1074,7 +1076,7 @@ export function App() {
     | 'river_reply';
 
   let firstLightChipMode: FirstLightChipMode = null;
-  if (flActive && fl && !criticalTriage && !critical && !hostiles.length && !downedColonists.length) {
+  if (!delegatedSession && flActive && fl && !criticalTriage && !critical && !hostiles.length && !downedColonists.length) {
     if (fl.stage === 'rex_wrench' && fl.rexHasWrench) {
       firstLightChipMode = 'rex_wrench';
     } else if (activeTool.category === 'lamp') {
@@ -1170,7 +1172,7 @@ export function App() {
   const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !resourcePopover &&
     !movingStructureFrom && !criticalTriage && !critical && !isTacticalMode && !state.victory && !state.gameOver &&
     dockTab === 'select' && activeTool.category === 'select';
-  const showCamp = freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer && !activePostRaidProposal &&
+  const showCamp = !delegatedSession && freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer && !activePostRaidProposal &&
     !firstLightChipMode && !watch && state.owedLifeArc?.stage!=='quest_offered' && hasCampCard(state);
   const showPlan = !showCamp && freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer &&
     !activePostRaidProposal && (!firstLightChipMode || storyChipCollapsed) &&
@@ -1194,9 +1196,9 @@ export function App() {
             className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
             <ClipboardList size={17} className="text-[#E8AD55]" />Plans
           </button>
-          <button type="button" onClick={() => enterWatch('project')}
+          <button type="button" onClick={() => enterWatch('director')}
             className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
-            <Eye size={17} className="text-[#E8AD55]" />Watch
+            <Eye size={17} className="text-[#E8AD55]" />{delegatedSession ? 'Hands-free' : 'Watch'}
           </button>
     </div>
   );
@@ -1284,7 +1286,7 @@ export function App() {
           forceUiSync();
         }}
         onVisitorTap={(vid) => {
-          openVisitorProfile(stateRef.current, vid);
+          if (openVisitorProfile(stateRef.current, vid)) endHandsFree(stateRef.current);
           forceUiSync();
         }}
         onLampTap={() => {
@@ -1322,7 +1324,20 @@ export function App() {
 
       {plansOpen && <PlanSheet {...planProps} />}
       {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
-        onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans} />}
+        onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
+        onBeginHandsFree={() => {
+          if (startHandsFree(state)) persistPlan();
+        }}
+        onTakeOver={(scope,id) => {
+          if (scope === 'task') {
+            const task = state.autonomy?.projects.find(p => p.id === id);
+            if (task) planAction(state,task.id,task.version,'takeover');
+          } else {
+            endHandsFree(state);
+          }
+          setWatch(false);
+          persistPlan();
+        }} />}
       {!watch && !plansOpen && <>
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
       <div
@@ -2108,7 +2123,7 @@ export function App() {
             <PlanCard {...planProps} />
           </div>
         )}
-        {flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
+        {!delegatedSession && flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
          !isTacticalMode && !criticalTriage && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
           <button type="button" onClick={() => {
               if (fl.riverLeadPos) jumpToTile(fl.riverLeadPos.x, fl.riverLeadPos.y);
@@ -4217,7 +4232,7 @@ export function App() {
       )}
 
       {/* ARRIVAL / VISITOR & RAID NEGOTIATION MODALS */}
-      {(state.pendingEvent || state.pendingRaidNegotiation) && (
+      {hasBlockingDecision && (
         <EventDecisionModal
           event={state.pendingEvent}
           raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
@@ -4239,7 +4254,7 @@ export function App() {
       )}
 
       {/* OWED LIFE PERSONAL PLEA QUICK PROMPT (when offered and no other modal open; suppressed during critical triage) */}
-      {state.owedLifeArc?.stage === 'quest_offered' && !criticalTriage && !anyFullModalOpen && !state.pendingEvent && (
+      {!delegatedSession && state.owedLifeArc?.stage === 'quest_offered' && !criticalTriage && !anyFullModalOpen && !state.pendingEvent && (
         <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-24px)] max-w-md rim-panel-warm rounded-2xl p-3.5 shadow-2xl border border-[#E8AD55]">
           <div className="text-xs font-bold text-[#E8AD55] rim-display uppercase tracking-wide">
             Owed Life · Personal Plea

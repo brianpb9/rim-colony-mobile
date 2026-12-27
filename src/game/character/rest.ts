@@ -3,6 +3,14 @@ import { findPath, isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn, Tile } from '../types';
 import { isAtCamp } from './journey';
 
+// Both pawns share one path during an evacuation. Offset only the drawing
+// and tap target, leaving collision, cover and the moment of arrival alone.
+export function pawnAnchor(s:GameState,p:Pawn) {
+  if (p.job.rescuePhase==='evacuating') return {x:p.x-.23,y:p.y+.06};
+  if (p.job.type==='sleep' && s.pawns.some(c=>!c.dead && !c.downed &&
+    c.job.rescuePhase==='evacuating' && c.job.targetId===p.id)) return {x:p.x+.28,y:p.y-.23};
+  return p;
+}
 function atCenter(p: Pawn, x: number, y: number): boolean {
   // movePawnAlongPath snaps to waypoints. Entering the tile alone is too early.
   return p.x === x + 0.5 && p.y === y + 0.5;

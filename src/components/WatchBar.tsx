@@ -1,12 +1,16 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
-import React, { useRef } from 'react';
-import { ArrowLeft, ChevronRight, Focus, Pause, Play } from 'lucide-react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, Captions, Focus, History, Pause, Play, Radio, ScanEye } from 'lucide-react';
+import { handsFreeActive, handsFreeAvailable } from '../game/ai/living';
+import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import { WatchPanels, type Panel } from './WatchPanels';
+import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, type Scene } from './watchDirector';
+import './WatchBar.css';
 import type { GameState, Pawn } from '../game/types';
 import type { Point, Project } from '../game/ai/planTypes';
 import { focusProject } from '../game/ai/projects';
 import { isAtCamp, getPawnJourney } from '../game/character/journey';
-import { restJobLabel } from '../game/character/rest';
 import { planTarget, type PlanTarget } from './planTarget';
 
 
@@ -42,15 +46,15 @@ export function watchProject(state: GameState) {
     ?? focusProject(state);
 }
 
-export function watchActivity(pawn: Pawn) {
-  if (pawn.path.length && pawn.job.type==='eat') return 'Walking to eat';
-  if (pawn.path.length && pawn.job.type === 'chop') return 'Walking to the tree';
-  if (pawn.path.length && pawn.job.type === 'build') return 'Walking to the site';
-  return restJobLabel(pawn);
-}
+export { watchActivity } from './watchDirector';
 
 export function watchSubject(state: GameState, follow: string | null, plan?: Project): Pawn | Point | undefined {
-  if (!follow) return undefined;
+  if (!follow || follow === 'director') return undefined;
+  if (follow.startsWith('place:')) {
+    const [x,y] = follow.slice(6).split(',').map(Number);
+    if (Number.isFinite(x) && Number.isFinite(y)) return {x,y};
+    return;
+  }
   if (follow !== 'project') {
     return state.pawns.find(p => p.id === follow && !p.dead && isAtCamp(p));
   }
@@ -119,71 +123,192 @@ interface WatchBarProps {
   onExit: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3) => void;
   onPlans: (target?: PlanTarget) => void;
+  onBeginHandsFree: () => void;
+  onTakeOver: (scope:'task'|'colony',projectId?:string) => void;
 }
 
-export const WatchBar: React.FC<WatchBarProps> = ({ state, follow, onFollow, onExit, onSpeed, onPlans }) => {
+const silentCaptions = new WeakSet<GameState>();
+
+function useScene(state: GameState) {
+  const [scene,setScene] = useState<Scene>({group:''});
+  useLayoutEffect(()=>{
+    const director = new WatchDirector(state);
+    let last = performance.now();
+    function sample() {
+      const now = performance.now();
+      const elapsed = Math.min(.5,(now-last)/1000);
+      last = now;
+      if (document.hidden || !state.speed && visibleScenes.has(state)) return;
+      const frame = director.tick(state,elapsed,watchProject(state));
+      if (visibleScenes.get(state) !== frame) {
+        visibleScenes.set(state,frame);
+        setScene(frame);
+      }
+    }
+    sample();
+    const loop = window.setInterval(sample,165);
+    return () => {
+      clearInterval(loop);
+      visibleScenes.delete(state);
+    };
+  },[state]);
+  return scene;
+}
+
+export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
   const plan = watchProject(state);
+  const scene = useScene(state);
+  const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
+  const [panel,setPanel] = useState<Panel>();
+  const resume = useRef<GameState['speed']>(0);
+  const active = handsFreeActive(state);
+  const crew = state.pawns.filter(crewHere);
+  const projectView = follow === 'project';
+  const pinned = follow?.startsWith('place:');
+  const paused = state.speed === 0;
+  const background = paused && state.pauseReason === 'background';
   const hour = Math.floor(state.hour);
   const minute = Math.floor((state.hour - hour) * 60);
-  const message = watchMessage(state, follow, plan);
-  const pressed = useRef<typeof message | null>(null);
-  const openMessage = () => {
-    const event = pressed.current ?? message;
-    pressed.current = null;
-    if (event.urgent || message.urgent) onExit();
-    else onPlans(event.target);
-  };
-  const paused = state.speed === 0;
-  const crew = state.pawns.filter(p => p.faction === 'colony' && !p.dead && isAtCamp(p));
-  const unavailable = follow && follow !== 'project' && !crew.some(p => p.id === follow);
+  const followed = crew.find(p => p.id === follow);
+  const worker = plan && crew.find(p => isProjectJob(p,plan));
+  const moderator = present(state,scene.focus);
+  const actor = followed ?? (projectView && plan ? worker ?? present(state,plan.proposerId) : moderator);
+  const event = active && !projectView && !pinned && (!followed || scene.event?.actor===follow) && !background ?
+    scene.event : undefined;
+  const actionable = state.autonomy?.projects.filter(p=>['proposed','blocked','gathering','building'].includes(p.status));
+  const task = actionable?.find(p=>p.id===event?.plan) ??
+    actionable?.find(p=>actor && isProjectJob(actor,p)) ?? actionable?.[0];
+  const unavailable = follow && !followed && !projectView && !pinned && follow !== 'director';
+  const current = watchMessage(state,followed?.id ?? (projectView ? 'project' : null),plan);
+  const routine = active && !projectView || followed && !current.target || !plan;
+  const observation = !followed && !projectView && active ? scene.observation : undefined;
+  const activity = actor?.downed ? 'Downed' : observation?.label || actor && watchActivity(actor);
+  const line = event?.text || (background ? 'Paused while away. Tap play to resume.' :
+    !active && current.urgent ? current.text :
+    routine && activity ? activity : current.text);
+  const target = !event && !routine && !background ? current.target : undefined;
+  const heading = actor?.name ?? 'Colony';
+  const subject = actor?.id ?? '';
+  const prompt: Panel = {kind:'why',actor,event};
+  const read = {target,prompt};
+  const pressed = useRef<typeof read|null>(null);
 
-  return (
-    <section aria-label="Watch mode"
-      className="rp-watch pointer-events-none absolute inset-0 z-30 safe-pad safe-bottom flex flex-col justify-between items-center">
-      <div className="rp-watch-nav pointer-events-auto flex items-center gap-0.5 rounded-2xl p-1">
-        <button type="button" onClick={onExit} aria-label="Exit Watch"
-          className="flex items-center gap-1 rounded-xl px-2 min-h-[44px] min-w-[44px] font-bold hover:bg-white/10">
-          <ArrowLeft size={16} className="text-[#E8AD55]" /> Exit
-        </button>
-        <div className="px-1 text-center leading-tight tabular-nums">
-          <div className="text-xs text-[#BEC9CD]">Day {state.day}</div>
-          <div className="font-bold">{String(hour % 24).padStart(2,'0')}:{String(minute).padStart(2,'0')}</div>
-        </div>
-        <button type="button" onClick={() => onSpeed(paused ? state.lastActiveSpeed ?? 1 : 0)}
-          aria-label={paused ? 'Play simulation' : 'Pause simulation'}
-          className={`w-11 h-11 rounded-xl flex items-center justify-center ${paused ? 'rim-btn-brass' : 'rim-btn-steel'}`}>
-          {paused ? <Play size={16} fill="currentColor"/> : <Pause size={16} fill="currentColor"/>}
-        </button>
-        {([1, 2, 3] as const).map(speed => (
-          <button type="button" key={speed} onClick={() => onSpeed(speed)}
-            aria-pressed={state.speed === speed} aria-label={`Set speed ${speed}x`}
-            className={`w-11 h-11 rounded-xl font-bold ${state.speed === speed ? 'bg-[#E8AD55]/15 text-[#F7C476]' : 'text-[#AEC0C1] hover:bg-white/10'}`}>
-            {speed}×
+  // Only release a pause that this sheet acquired. Hiding the tab transfers
+  // that responsibility to the player, even with a permission prompt open.
+  const openPanel = (next: Panel) => {
+    if (!panel && state.speed) {
+      resume.current = state.speed;
+      onSpeed(0);
+    }
+    setPanel(next);
+  };
+  const close = () => {
+    setPanel(undefined);
+    if (resume.current && state.speed===0 && state.pauseReason==='manual' && !document.hidden &&
+        !state.gameOver && !state.victory) onSpeed(resume.current);
+    resume.current = 0;
+  };
+  useEffect(()=>{
+    const hidden = () => {if (document.hidden) resume.current = 0;};
+    document.addEventListener('visibilitychange',hidden);
+    return ()=>document.removeEventListener('visibilitychange',hidden);
+  },[]);
+  useLayoutEffect(()=>{
+    if (!follow?.startsWith('inspect:')) return;
+    const pawn = present(state,follow.slice(8));
+    onFollow(pawn?.id ?? null);
+    if (pawn) openPanel({kind:'why',actor:pawn,event:event?.actor===pawn.id ? event : undefined});
+  },[follow]);
+  const openMessage = () => {
+    const message = pressed.current ?? read;
+    pressed.current = null;
+    if (message.target) onPlans(message.target);
+    else openPanel(message.prompt.actor ? message.prompt : {kind:'transcript'});
+  };
+  const activate = () => {
+    close();
+    if (handsFreeAvailable(state)) onBeginHandsFree();
+  };
+  const take = (scope:'task'|'colony',id?:string) => {
+    resume.current = 0;
+    setPanel(undefined);
+    onTakeOver(scope,id);
+  };
+  const resumeLabel = pinned || !follow || unavailable;
+  const followLabel = follow === 'director' ? 'Camera' : followed?.name ?? (projectView ? 'Project' : 'Free');
+  const limit = state.resources.meal < 1 && state.resources.raw_food < 1;
+  return <section aria-label="Watch mode" data-testid="watch-mode"
+    data-event-id={captions && !panel ? event?.id ?? '' : ''} data-focus={subject} data-camera={follow || 'fixed'}
+    data-mandate={active ? 'hands-free' : state.autonomy?.policy.mode ?? 'manual'}
+    className="rp-watch rw-watch">
+    <div className="rw-bar rw-nav">
+      <button onClick={onExit} aria-label="Exit Watch" title="Exit Watch"><ArrowLeft size={20}/></button>
+      <div className="rw-clock"><span>Day {state.day}</span>
+        <b>{String(hour%24).padStart(2,'0')}:{String(minute).padStart(2,'0')}</b></div>
+      {handsFreeAvailable(state) && <button aria-label="Hands-free" aria-pressed={active}
+        className="rw-mandate" data-testid="watch-mandate" onClick={()=>openPanel({kind:'mandate'})}>
+        <span>Hands-<wbr/>free</span>{active && <small><Radio size={13}/> On</small>}
+      </button>}
+      <button onClick={()=>onSpeed(paused ? state.lastActiveSpeed ?? 1 : 0)}
+        aria-label={paused ? 'Play simulation' : 'Pause simulation'}
+        className={paused ? 'rim-btn-brass' : 'rim-btn-steel'}>
+        {paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}
+      </button>
+      {([1,2,3] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
+        onClick={()=>onSpeed(speed)} aria-label={'Set speed '+speed+'x'}>{speed}×</button>)}
+    </div>
+    {(limit || scene.threat) && <div className="rw-risk" role="status">{scene.threat ? 'Threat at camp' : 'No food in stock'}</div>}
+    <div className="rw-lower">
+      {resumeLabel && <button className="rw-bar rw-resume" onClick={()=>onFollow('director')}>
+        <ScanEye size={17}/> Resume camera
+      </button>}
+      <div className="rw-bar rw-feed">
+        {(captions || background) && <div className="rw-speaking">
+          <button className="rw-face" onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}
+            aria-label={actor ? 'About '+actor.name : 'View transcript'}>
+            {actor ? <CharacterPortraitSVG pawn={actor} size={46} animate={false}/> : <History size={20}/>}
           </button>
-        ))}
+          <button data-plan-source="watch" className="rw-words" onClick={openMessage}
+            onPointerDown={()=>{pressed.current=read;}}
+            onPointerCancel={()=>{pressed.current=null;}}
+            onKeyDown={()=>{pressed.current=null;}}
+            aria-label={(target?.result ? 'Project result' : target ? 'Colony plans' : heading) + ' · ' + line}>
+            <span className="rw-byline"><strong>{heading}</strong>
+              {event && <small>{event.kind==='effect' ? 'Result' : event.kind==='decision' ? 'Decision' : 'Report'}
+                {' · '}{eventClock(state,event).slice(-5)}</small>}
+              {observation && !event && !background && <small>{eventClock(state,observation).slice(-5)}</small>}
+              {background && <small>Paused</small>}
+            </span>
+            <span className="rw-line" data-testid="watch-caption" key={event?.id}>{line}</span>
+          </button>
+        </div>}
+        <div className="rw-tools">
+          <label className="rw-follow">
+            <Focus size={16}/><span aria-hidden>{followLabel}</span>
+            <select aria-label="Follow" value={follow ?? ''} onChange={e=>onFollow(e.target.value || null)}>
+              <option value="director">Automatic camera</option>
+              <option value="">Fixed camera</option>
+              <option value="project">Project</option>
+              {pinned && <option value={follow!}>Location</option>}
+              {unavailable && <option value={follow!} disabled>Away</option>}
+              {crew.map(p=><option key={p.id} value={p.id}>Follow {p.name}</option>)}
+            </select>
+          </label>
+          <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions">
+            {captions ? <History size={18}/> : <Captions size={18}/>}
+          </button>
+          <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}>Why?</button>
+          <button onClick={()=>onPlans()}>Plans</button>
+          {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take">Take over</button>}
+        </div>
       </div>
-      <div className="rp-watch-feed pointer-events-auto rounded-2xl w-full max-w-lg flex items-center p-1">
-        <label className="relative flex shrink-0 items-center">
-          <Focus size={15} className="pointer-events-none absolute left-2 text-[#E8AD55]" />
-          <span aria-hidden className="pointer-events-none absolute left-7 top-1 text-[11px] text-[#BEC9CD] uppercase tracking-wider">Follow</span>
-          <select aria-label="Follow" className="min-h-[44px] w-[7.25rem] rounded-xl appearance-none bg-white/5 pl-7 pr-1 pt-3 text-sm font-bold truncate"
-            value={follow ?? ''} onChange={event => onFollow(event.target.value || null)} style={{ colorScheme: 'dark' }}>
-            <option value="">Free camera</option>
-            <option value="project">Project</option>
-            {unavailable && <option disabled value={follow!}>Away</option>}
-            {crew.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        </label>
-        <button type="button" data-plan-source="watch" onClick={openMessage}
-          onPointerDown={() => { pressed.current = message; }}
-          onPointerCancel={() => { pressed.current = null; }}
-          onKeyDown={() => { pressed.current = null; }}
-          aria-label={`${message.urgent ? 'Exit Watch' : message.target?.result ? 'Project result' : 'Colony plans'} · ${message.text}`} title={message.text}
-          className="flex items-center gap-1 text-left min-w-0 flex-1 min-h-[44px] pl-3 pr-1 hover:text-[#F7C476]">
-          <span className="flex-1" data-urgent={message.urgent} role={message.urgent ? 'alert' : undefined}>{message.text}</span>
-          <ChevronRight size={16} className="text-[#E8AD55] shrink-0" />
-        </button>
-      </div>
-    </section>
-  );
-};
+    </div>
+    {panel && <WatchPanels state={state} panel={panel} project={task} captions={captions}
+      toggleCaptions={()=>{
+        if (captions) silentCaptions.add(state); else silentCaptions.delete(state);
+        setCaptions(!captions);
+      }}
+      onClose={close} onPanel={setPanel} onActivate={activate} onTakeOver={take}
+      onLocate={id=>{close();onFollow(id);}}/>}
+  </section>;
+}

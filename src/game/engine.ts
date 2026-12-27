@@ -1,5 +1,11 @@
+import { finishGame } from './ai/company';
+import { handsFreeActive as underMandate } from './ai/living';
+import { notePortion,finishProvision } from './ai/provisions';
+import { stepWorkshop } from './ai/apprentice';
+import { arrivalBlocks, decisionBlocks, requestIncidentPause, stepOffers } from './ai/handsFree';
+import { handsFreeActive } from './ai/living';
 import { simulationRandom, runWithClock } from './simulation';
-import { stepDefense, takePlayerControl, allowTreatmentSupply } from './ai/defense';
+import { stepDefense, takePlayerControl, allowTreatmentSupply, defenseTarget } from './ai/defense';
 import { appliance, reviewCouncil, recordIdea } from './ai/council';
 import { reconcileLeadership } from './world/leadership';
 import { stepCampLife, awaitingSupper, mealHeld, cookedMeal, ateMeal } from './story/campLife';
@@ -488,6 +494,7 @@ export function ransomPrisoner(state: GameState, raiderId: string): boolean {
 }
 
 export function openVisitorProfile(state: GameState, visitorId: string): boolean {
+  if (state.pendingEvent) return false;
   const v = state.pawns.find(
     (p) => p.id === visitorId && (p.faction === 'visitor' || p.faction === 'trader') && !p.dead
   );
@@ -506,17 +513,14 @@ export function openVisitorProfile(state: GameState, visitorId: string): boolean
     giftSilver: v.faction === 'trader' ? 35 : 0,
     candidate: v,
   };
-  if (state.speed !== 0) state.lastActiveSpeed = state.speed;
-  state.speed = 0;
-  state.pauseReason = 'event';
-  state.pauseDetail = `Reviewing visitor ${v.name}`;
+  requestIncidentPause(state, 'event', `Reviewing visitor ${v.name}`);
   sound.play('click');
   return true;
 }
 
 export function resolveArrivalEvent(
   state: GameState,
-  decision: 'accept' | 'decline' | 'arrest'
+  decision: 'accept' | 'decline' | 'arrest' | 'expired'
 ): boolean {
   const ev = state.pendingEvent;
   if (!ev) return false;
@@ -524,7 +528,12 @@ export function resolveArrivalEvent(
   const center = getColonyCenter(state);
   const existingIdx = state.pawns.findIndex((p) => p.id === cand.id);
 
-  if (decision === 'accept') {
+  if (decision === 'expired') {
+    const timer = state.eventWait?.arrival;
+    if (!handsFreeActive(state) || ev.kind === 'traveler_offer' ||
+        timer?.id !== ev.id || timer.until > state.gameTime) return false;
+    addAlert(state, 'Arrival offer expired', cand.name + ' moved on without joining. No gifts were accepted.', 'info');
+  } else if (decision === 'accept') {
     const spot =
       existingIdx >= 0
         ? { x: state.pawns[existingIdx].x, y: state.pawns[existingIdx].y }
@@ -647,12 +656,13 @@ export function resolveArrivalEvent(
   }
 
   state.pendingEvent = null;
-  if (state.speed === 0 && state.pauseReason === 'event' && !(ev.pursuersCount && decision === 'accept')) {
+  if (state.eventWait?.arrival?.id === ev.id) delete state.eventWait.arrival;
+  if (decision !== 'expired' && !state.pendingRaidNegotiation && state.speed === 0 && state.pauseReason === 'event' && !(ev.pursuersCount && decision === 'accept')) {
     state.speed = state.lastActiveSpeed ?? 1;
     state.pauseReason = null;
     state.pauseDetail = undefined;
   }
-  haptic(25, state);
+  if (decision !== 'expired') haptic(25, state);
   return true;
 }
 
@@ -671,8 +681,7 @@ export function criticalBloodLoss(pawn: Pawn): boolean {
 // Only a critical bleed permits emergency aid on manual pause. Never resume
 // the simulation, spend automatically, or bypass a blocking raid decision.
 export function canApplyAidNow(state: GameState, pawn: Pawn): boolean {
-  return !state.gameOver && !state.victory && !state.pendingEvent &&
-    !state.pendingRaidNegotiation && isCampColonist(pawn) &&
+  return !state.gameOver && !state.victory && !decisionBlocks(state) && isCampColonist(pawn) &&
     (state.speed !== 0 || state.pauseReason === 'modal' ||
      (state.pauseReason === 'manual' && criticalBloodLoss(pawn)));
 }
@@ -1077,7 +1086,7 @@ export function computeActiveAlerts(state: GameState): LiveActiveAlert[] {
       focusY: idx.fireTiles[0].y,
     });
   }
-  if (state.pendingEvent) {
+  if (state.pendingEvent && arrivalBlocks(state)) {
     live.push({
       id: 'live_pending_event',
       severity: 'warn',
@@ -2853,10 +2862,7 @@ export function triggerStorytellerEvent(
       };
     }
 
-    if (state.speed !== 0) state.lastActiveSpeed = state.speed;
-    state.speed = 0;
-    state.pauseReason = 'raid';
-    state.pauseDetail = `Raid detected from ${entryName.toUpperCase()}`;
+    requestIncidentPause(state, 'raid', `Raid detected from ${entryName.toUpperCase()}`);
     addAlert(
       state,
       returningExile
@@ -2866,7 +2872,7 @@ export function triggerStorytellerEvent(
           : `Raider Assault from ${entryName.toUpperCase()}! (${spawnedWaveCount})`,
       returningExile
         ? `${returningExile.name} remembers being turned away on Day ${returningExile.day}! ${tacticNote}`
-        : `${tacticNote} Draft colonists behind cover or negotiate tribute.`,
+        : handsFreeActive(state) ? `${tacticNote} The crew will defend without paying tribute.` : `${tacticNote} Draft colonists behind cover or negotiate tribute.`,
       'danger',
       pos.x,
       pos.y
@@ -2979,14 +2985,11 @@ export function triggerStorytellerEvent(
     sound.play('droppod');
     if (!state.hudPrefs?.noShake) state.screenShake = 7;
     haptic(50, state);
-    if (state.speed !== 0) state.lastActiveSpeed = state.speed;
-    state.speed = 0;
-    state.pauseReason = 'raid';
-    state.pauseDetail = 'Drop Pod Raid landed near camp';
+    requestIncidentPause(state, 'raid', 'Drop Pod Raid landed near camp');
     addAlert(
       state,
       'Drop Pod Raid!',
-      'Auto-paused! Enemy drop pods crashed near your colony! Draft & take cover!',
+      handsFreeActive(state) ? 'Enemy drop pods landed near camp.' : 'Auto-paused! Enemy drop pods crashed near your colony! Draft & take cover!',
       'danger',
       dropX,
       dropY
@@ -3103,14 +3106,11 @@ export function triggerStorytellerEvent(
         bobPhase: simulationRandom() * Math.PI * 2,
       });
     }
-    if (state.speed !== 0) state.lastActiveSpeed = state.speed;
-    state.speed = 0;
-    state.pauseReason = 'raid';
-    state.pauseDetail = `Manhunter pack (${count}) approaching from ${EDGE_DISPLAY[pos.edge]}`;
+    requestIncidentPause(state, 'raid', `Manhunter pack (${count}) approaching from ${EDGE_DISPLAY[pos.edge]}`);
     addAlert(
       state,
       `Manhunter Pack! (${count})`,
-      `Auto-paused! Maddened wolves are charging from the ${EDGE_DISPLAY[pos.edge]}!`,
+      `${handsFreeActive(state) ? '' : 'Auto-paused! '}Maddened wolves are charging from the ${EDGE_DISPLAY[pos.edge]}!`,
       'danger',
       pos.x,
       pos.y
@@ -3148,6 +3148,7 @@ export function triggerStorytellerEvent(
       spot.y
     );
   } else if (kind === 'wanderer' || kind === 'refugee') {
+    if (state.pendingEvent) return; // The first offer still owns its deadline and decision.
     const pos = pickEdgeSpawn();
     const spot = findGroupSpawnSpot(state, pos.x, pos.y, 0, pos.reachable, 'colony');
     const { pawn, backstory, age, giftSilver, giftMed } = createProfiledStranger(state, spot.x, spot.y, 'colony');
@@ -3171,14 +3172,12 @@ export function triggerStorytellerEvent(
       pursuersCount: isChased ? 2 : 0,
       candidate: pawn,
     };
-    if (state.speed !== 0) state.lastActiveSpeed = state.speed;
-    state.speed = 0;
-    state.pauseReason = 'event';
-    state.pauseDetail = `${pawn.name} awaits decision at the perimeter`;
+    requestIncidentPause(state, 'event', `${pawn.name} awaits decision at the perimeter`);
     addAlert(
       state,
       isChased ? `Chased Refugee: ${pawn.name}!` : `Wanderer at Gate: ${pawn.name}`,
-      `Inspect ${pawn.name}'s skills (${backstory}) — Accept, Turn Away, or Arrest!`,
+      handsFreeActive(state) ? 'The offer expires in 18 game seconds. No invitation or gifts without your approval.'
+        : `Inspect ${pawn.name}'s skills (${backstory}) — Accept, Turn Away, or Arrest!`,
       isChased ? 'warn' : 'good',
       spot.x,
       spot.y
@@ -3512,6 +3511,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (job.type === 'socialize' && job.lesson) {
+    if (state.workshop?.lesson?.id !== job.lesson) pawn.job = { type:'idle',label:'Idle' };
+    return;
+  }
   if (job.type === 'socialize') {
     const buddy = state.pawns.find((p) => p.id === job.targetId && !p.dead && !p.downed && isAtCamp(p));
     if (!buddy) {
@@ -3555,7 +3558,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     }
     job.progress = (job.progress ?? 0) + dt;
     if (job.progress >= 2.2) {
-      pawn.joy = Math.min(100, (pawn.joy ?? 75) + 18);
+      const beforeJoy = pawn.joy ?? 75;
+      pawn.joy = Math.min(100, beforeJoy + 18);
+      finishGame(state,pawn,pet,beforeJoy);
       pawn.bondedPetId = pet.id;
       setSpeechBubble(pawn, '🐾', state.gameTime, 4, `Good ${pet.name}!`);
       setSpeechBubble(pet, '❤️', state.gameTime, 4);
@@ -3682,6 +3687,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       }
       if (state.resources.meal > mealHeld(state)) {
         state.resources.meal -= 1;
+        notePortion(state);
         ateMeal(state,pawn);
         pawn.food = Math.min(100, pawn.food + 74);
         addThought(pawn, 'ate_meal', 'Ate warm meal', 6, 110, state.gameTime);
@@ -3689,6 +3695,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         addFloatingText(state, pawn.x, pawn.y - 0.5, 'Yum! +Meal', '#4ade80');
       } else if (state.resources.raw_food > 0) {
         state.resources.raw_food -= 1;
+        notePortion(state);
         pawn.food = Math.min(100, pawn.food + 45);
         addThought(pawn, 'ate_raw', 'Ate raw food', -4, 80, state.gameTime);
       }
@@ -4313,6 +4320,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (job.progress >= 1.2) {
       const yieldAmt = tile.natural === 'crop_rice' ? 6 : 5;
       state.resources.raw_food += yieldAmt;
+      finishProvision(state,pawn,'harvest',yieldAmt);
       if (pawn.lifeStats) pawn.lifeStats.cropsHarvested += 1;
       maybeLevelSkill(state, pawn, 'growing', 0.22, tile.natural + '-' + state.season);
       addFloatingText(state, tx + 0.5, ty + 0.4, `+${yieldAmt} Food`, '#4ade80');
@@ -4349,6 +4357,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       state.resources.raw_food -= 2;
       state.resources.meal += 1;
       state.stats.mealsCooked += 1;
+      finishProvision(state,pawn,'cook',1);
       cookedMeal(state,pawn,tile);
       if (pawn.lifeStats) pawn.lifeStats.mealsCooked += 1;
       maybeLevelSkill(state, pawn, 'cooking', 0.25, tile.structure.type + '-' + state.season);
@@ -4372,7 +4381,9 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
     target = state.pawns.find((p) => p.id === pawn.draftAttackId && !p.dead && !p.downed && isAtCamp(p) && !isWithdrawingUnderTruce(p));
     if (!target) pawn.draftAttackId = undefined;
   }
-  if (!target) {
+  const chosen = target ? undefined : defenseTarget(state,pawn);
+  if (chosen) target = chosen;
+  if (!target && chosen !== null) {
     let bestLosDist = Infinity;
     let bestLosTarget: Pawn | undefined;
     let bestBlockedDist = Infinity;
@@ -4481,6 +4492,12 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (underMandate(state) && pawn.job.type!=='move' && state.pawns.some(p=>
+      p.job.play && p.job.targetId===pawn.id && !p.dead && !p.downed && Math.hypot(p.x-pawn.x,p.y-pawn.y)<=2)) {
+    pawn.path=[];
+    pawn.job={type:'idle',label:'Playing'};
+    return;
+  }
   if (pawn.path.length === 0) {
     if (simulationRandom() < dt * 0.55) {
       const center = getColonyCenter(state);
@@ -4905,16 +4922,13 @@ export function stepSimulation(state: GameState, rawDt: number) {
   if (state.speed === 0 || state.gameOver || state.victory) return;
 
   // Auto-pause if a blocking arrival/decision event is open so time doesn't tick while reading
-  if (state.pendingEvent) {
-    state.lastActiveSpeed = state.speed;
-    state.speed = 0;
-    state.pauseReason = 'event';
-    state.pauseDetail = state.pendingEvent.title;
+  if (state.pendingEvent && arrivalBlocks(state)) {
+    requestIncidentPause(state, 'event', state.pendingEvent.title);
     return;
   }
 
   // A restored 3× session may already be less than a frame from losing someone.
-  if (state.speed === 3 && state.rescueWatch?.pauseAtSpeed && !state.rescueWatch.pausedForIncident &&
+  if (!handsFreeActive(state) && state.speed === 3 && state.rescueWatch?.pauseAtSpeed && !state.rescueWatch.pausedForIncident &&
       !state.pendingRaidNegotiation && state.pawns.some(criticalBloodLoss)) {
     coordinateAid(state);
     return;
@@ -4932,7 +4946,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
     while (clock.remainder + 1e-10 >= interval) {
       clock.remainder = Math.max(0, clock.remainder - interval);
       advanceSimulation(state, interval, interval / (state.speed === 3 ? 3.2 : state.speed === 2 ? 1.9 : 1));
-      if (!state.speed || state.gameOver || state.victory || state.pendingEvent) {
+      if (!state.speed || state.gameOver || state.victory || arrivalBlocks(state)) {
         clock.remainder = 0;
         break;
       }
@@ -4942,10 +4956,12 @@ export function stepSimulation(state: GameState, rawDt: number) {
 
 function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   state.gameTime += dt;
+  stepOffers(state);
   stepDefense(state);
   stepCampLife(state);
   reviewCouncil(state);
   stepProjects(state);
+  stepWorkshop(state);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
   if (state.pendingSuggestion) {
@@ -5810,10 +5826,14 @@ export function togglePawnPinned(state: GameState, pawnId: string): boolean {
   return true;
 }
 
-export function resolveRaidNegotiation(state: GameState, payTribute: boolean): boolean {
+export function resolveRaidNegotiation(state: GameState, payTribute: boolean | 'expired'): boolean {
   const neg = state.pendingRaidNegotiation;
   if (!neg) return false;
-  if (payTribute) {
+  if (payTribute === 'expired') {
+    const timer = state.eventWait?.demand;
+    if (!handsFreeActive(state) || timer?.id !== neg.id || timer.until > state.gameTime) return false;
+    addAlert(state, 'Demand expired', 'The raiders stopped waiting for tribute. No silver spent.', 'warn');
+  } else if (payTribute) {
     if (state.resources.silver < neg.demandSilver) return false;
     state.resources.silver -= neg.demandSilver;
     for (const p of state.pawns) {
@@ -5841,6 +5861,7 @@ export function resolveRaidNegotiation(state: GameState, payTribute: boolean): b
     );
     sound.play('draft');
   }
+  if (state.eventWait?.demand?.id === neg.id) delete state.eventWait.demand;
   state.pendingRaidNegotiation = null;
   return true;
 }

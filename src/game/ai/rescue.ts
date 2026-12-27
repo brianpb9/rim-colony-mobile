@@ -1,3 +1,4 @@
+import { handsFreeActive } from './living';
 import { takePlayerControl } from './defense';
 import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
@@ -264,7 +265,7 @@ export function coordinateAid(s: GameState) {
   }
   const critical = casualties.find(criticalBloodLoss);
   if (watch?.pausedForIncident && !critical && !s.pawns.some(armed)) watch.pausedForIncident = false;
-  if (critical && watch?.pauseAtSpeed && !watch.pausedForIncident && s.speed === 3 &&
+  if (critical && !handsFreeActive(s) && watch?.pauseAtSpeed && !watch.pausedForIncident && s.speed === 3 &&
       !s.pendingRaidNegotiation && !s.pendingEvent && !s.gameOver && !s.victory) {
     watch.pausedForIncident = true;
     s.lastActiveSpeed = 3;

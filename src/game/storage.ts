@@ -1,3 +1,4 @@
+import { releaseSessionWork } from './ai/living';
 import { matchesCommittedToken, mayWriteSlots, recordCommit, withSaveLock } from './saveLock';
 import { reconcileLeadership } from './world/leadership';
 import { normalizeBonds } from './social/bonds';
@@ -606,6 +607,12 @@ function parseAndValidateRaw(raw: string | null): GameState | null {
 
 export function migrateGameState(parsed: GameState): GameState {
   parsed.autonomy = restoreAutonomy(parsed.autonomy);
+  if (parsed.living && (parsed.living.version!==1 || !Array.isArray(parsed.living.events) ||
+      !Number.isSafeInteger(parsed.living.sessions) || !Number.isSafeInteger(parsed.living.serial) ||
+      parsed.living.events.some(e=>!e || typeof e.id!=='string' || typeof e.text!=='string' || !Number.isFinite(e.sim))))
+    delete parsed.living;
+  if (parsed.living) parsed.living.events=parsed.living.events.slice(-100);
+  releaseSessionWork(parsed);
   if (!parsed.version) parsed.version = 2;
   if (!parsed.colonyName) parsed.colonyName = 'New Horizon';
   if (!parsed.biome) parsed.biome = 'temperate';

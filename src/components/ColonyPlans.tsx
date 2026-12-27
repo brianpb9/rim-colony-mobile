@@ -1,3 +1,5 @@
+import { handsFreeActive, endHandsFree, setLivingEnabled } from '../game/ai/living';
+import { eventInbox } from '../game/ai/handsFree';
 import { CouncilAgenda } from './CouncilAgenda';
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel, projectNames as goals } from '../game/ai/planTypes';
@@ -218,7 +220,16 @@ function PolicyControls({state, onChange}: Pick<PlanProps, 'state' | 'onChange'>
   ] as const;
   return (
     <>
-      <div role="group" aria-label="Default colony policy" className="rp-modes">
+      <div className="rp-row">
+        <span className="grow">{handsFreeActive(state) ? 'Hands-free · temporary' : 'Hands-free in Watch'}</span>
+        <button type="button" className="rp-secondary" onClick={() => {
+          if (handsFreeActive(state)) endHandsFree(state);
+          else setLivingEnabled(state,!!state.living?.disabled);
+          onChange();
+        }}>{handsFreeActive(state) ? 'End session' : state.living?.disabled ? 'Enable' : 'Disable'}</button>
+      </div>
+      {handsFreeActive(state) && <p className="rp-note">Choosing a default ends this session. Your saved policy is {modes[state.autonomy!.policy.mode]}.</p>}
+      <div role="group" aria-label="Default colony policy"  className="rp-modes">
         {(Object.keys(modes) as Mode[]).map(mode =>
           <button type="button" key={mode} aria-pressed={mode === policy.mode}
             onClick={() => update({mode})}>{mode === policy.mode && <Check size={16}/>}{modes[mode]}</button>)}
@@ -492,6 +503,16 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
           </button>
         </header>
         <div ref={content} className="rp-scroll">
+          {!settings && !historical && handsFreeActive(state) && <section aria-label="Waiting for you">
+            <div className="rp-row"><strong className="grow">Hands-free</strong>
+              <button className="rp-secondary" onClick={() => {
+                endHandsFree(state);
+                onChange();
+                onClose();
+              }}>End session</button>
+            </div>
+            {eventInbox(state).map(event => <p key={event.id} className="rp-note"><b>{event.title}</b> · {event.detail}</p>)}
+          </section>}
           {historical && target ? <Result target={target} state={state} project={p && finished(p) ? p : undefined}/> :
           settings ? <PolicyControls state={state} onChange={onChange} /> : (
             <>

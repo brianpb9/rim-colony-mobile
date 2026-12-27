@@ -1,3 +1,4 @@
+import { pawnAnchor } from './character/rest';
 import { readyToHarvest } from './harvest';
 import { drawWildlife } from './character/wildlife';
 import { isResting, restJobLabel } from './character/rest';
@@ -3397,8 +3398,9 @@ function drawPawnBody(
   zoom: number,
   lowPerf: boolean
 ) {
-  const px = pawn.x * TILE_SIZE;
-  const py = pawn.y * TILE_SIZE;
+  const anchor = pawnAnchor(state,pawn);
+  const px = anchor.x * TILE_SIZE;
+  const py = anchor.y * TILE_SIZE;
   const isSleeping = isResting(pawn);
   const isWorking =
     !pawn.downed &&
@@ -4120,8 +4122,9 @@ function drawScreenPawnLabels(
     const isSelected = selectedPawnIds.includes(pawn.id);
     if (pawn.faction === 'wildlife' && !isSelected && !pawn.markedForHunt) continue;
 
-    const sx = (pawn.x * TILE_SIZE - camera.x) * zoom + width / 2 + shakeX;
-    const sy = (pawn.y * TILE_SIZE - camera.y) * zoom + height / 2 + shakeY;
+    const anchor = pawnAnchor(state,pawn);
+    const sx = (anchor.x * TILE_SIZE - camera.x) * zoom + width / 2 + shakeX;
+    const sy = (anchor.y * TILE_SIZE - camera.y) * zoom + height / 2 + shakeY;
     if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
 
     const showHpBar =
