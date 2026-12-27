@@ -90,3 +90,28 @@
   font: inherit;
   user-select: text;
 }
+
+.library-stories summary, .library-stories button {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  cursor:pointer;
+  padding:14px 16px;
+  color:var(--tint);
+  font-weight:650;
+  min-height:48px;
+}
+.library-stories summary::-webkit-details-marker { display:none }
+.library-stories summary > svg:last-child { margin-left:auto }
+.library-stories[open] summary > svg:last-child { transform:rotate(90deg) }
+.library-stories > p { padding:0 16px 12px }
+.library-stories button {
+  width:100%;
+  text-align:left;
+  border-top:1px solid var(--rule, #49616a);
+  line-height:1.35;
+}
+.library-stories button:hover { background:#65869320 }
+.library-stories button strong { color:var(--ink) }
+.library-stories button small { display:block; margin-top:3px; font-size:.875rem }
+.library-stories button small:last-child { color:var(--tint);font-size:.8125rem;font-weight:620 }

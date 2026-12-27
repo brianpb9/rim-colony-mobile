@@ -1,16 +1,27 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
-  Archive, ChevronRight, Download, Ellipsis, FileWarning, Pencil, Pin, PinOff,
+  Archive, BookOpen, Coins, Crown, CupSoda, ChevronRight, Download, Ellipsis, FileWarning, Pencil, Pin, PinOff,
   Rocket, TentTree, Trash2, Upload, UserRound, Warehouse, Share2,
 } from 'lucide-react';
 import { DIRECTORS, SCENARIOS, TECH_TREE } from '../game/constants';
 import {
-  accessSaves, deleteSaveSlot, exportDamagedSlot, exportSaveJson, importColonyFile, listColonyLibrary,
+  accessSaves, deleteSaveSlot, exportDamagedSlot, exportSaveJson, generateColonyId, importColonyFile, listColonyLibrary,
   loadPlayerLegacy, MAX_SAVE_SLOTS, togglePinSaveSlot, updatePlayerProfile,
   type ColonyLegacyArchive, type LibrarySlot,
 } from '../game/storage';
 import { EntrySheet } from './EntryUI';
 import './ColonyLibrary.css';
+
+import lastPay from '../game/story/starts/Last-Pay.json?raw';
+import supper from '../game/story/starts/Cost-of-Supper.json?raw';
+import dividedHouse from '../game/story/starts/A-Divided-House.json?raw';
+
+// These are ordinary, paused saves. No story script runs after loading.
+const starts = [
+  {name:'Last Pay', icon:Coins, file:lastPay, summary:'Elena left three silver. Will the gravedigger deliver it?', path:'Society → Households'},
+  {name:'A Divided House', icon:Crown, file:dividedHouse, summary:'Bram lost his place as heir. Whose account will Dax trust?', path:'Society → Households'},
+  {name:'Cost of Supper', icon:CupSoda, file:supper, summary:'Two workers cannot afford a drink. The stall opens at 18:00.', path:'Society → Economy → Craft'},
+];
 
 interface LibraryProps {
   view: 'colonies' | 'legacy';
@@ -94,7 +105,7 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
     else show({ kind: view });
   }
 
-  async function importData(file: string, copy = false) {
+  async function importData(file: string, copy = false, play = false) {
     const token=pending.current;
     setReading(true);
     const result = await accessSaves(()=>token===pending.current ? importColonyFile(file,copy) : null)
@@ -107,9 +118,24 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
       return;
     }
     onRefresh();
+    if (play && result.ok) {
+      const slot = listColonyLibrary().find(c=>c.colonyId===result.colonyId);
+      if (slot && slot.status==='active') {
+        onContinue(slot);
+        return;
+      }
+    }
     show({ kind: 'colonies' }, result.ok
       ? copy ? 'Imported a separate copy.' : 'Colony imported.'
       : result.error || 'Import failed. Choose a different save.');
+  }
+
+  function startStory(file:string) {
+    if (reading || full) return;
+    pending.current++;
+    const story=JSON.parse(file);
+    story.colonyId=generateColonyId();
+    void importData(JSON.stringify(story),false,true);
   }
 
   async function readFile(e: ChangeEvent<HTMLInputElement>) {
@@ -218,6 +244,14 @@ export function ColonyLibrary({ view, slots, onClose, onRefresh, onContinue, err
             </button>
           </div>
           {full && !error && <p>All slots are full. Export a colony and delete its slot before starting or importing another.</p>}
+          {!full && <details className="entry-surface library-stories">
+            <summary><BookOpen aria-hidden/>Try a story<ChevronRight aria-hidden/></summary>
+            <p>Each story starts paused in a new slot. Press play or change a decision first. Find the outcome under More.</p>
+            {starts.map(({name,file,summary,icon:Icon,path})=>
+              <button type="button" key={name} aria-label={'Start '+name} disabled={reading} onClick={()=>startStory(file)}>
+                <Icon aria-hidden/><span><strong>{name}</strong><small>{summary}</small><small>{path}</small></span>
+              </button>)}
+          </details>}
           {!slots.length ? <p>Your colonies will appear here.</p> :
             <ul className="entry-surface library-list">
               {slots.map(slot => {
