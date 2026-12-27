@@ -1,3 +1,7 @@
+import {stepMilestones} from './ai/milestones';
+import {stepSupplyJobs,cancelSupplyJob} from './ai/supplyJobs';
+import {markStoredWeapon} from './autoEquip';
+import {stepForeman} from './ai/jobForeman';
 import {stepAutoIndustry} from './autoIndustry';
 import {reconcileDeliveries,stepStockDelivery} from './ai/stockDelivery';
 import { stepBatch,useTools } from './ai/workshop';
@@ -1522,7 +1526,8 @@ function prefabShortage(state: GameState, prefab: (typeof ROOM_PREFABS)[number])
 export function applyToolBatch(
   state: GameState,
   coords: Array<{ x: number; y: number }>,
-  tool: ActiveTool
+  tool: ActiveTool,
+  playerOrder = false
 ): { placed: number; missingResource?: { type: ResourceType; missing: number; required: number; available: number } } {
   if (tool.category==='zones') return { placed: applyZones(state,coords,tool) };
   const undoActions: UndoBuildAction[] = [];
@@ -1542,7 +1547,7 @@ export function applyToolBatch(
           }
         }
       }
-      const ok = applyToolAtTile(state, pt.x, pt.y, tool, coords.length > 1);
+      const ok = applyToolAtTile(state, pt.x, pt.y, tool, coords.length > 1, playerOrder);
       if (ok) {
         placed++;
         undoActions.push({ x: pt.x, y: pt.y, structure: tool.structure, refund: { ...def.cost } });
@@ -1552,7 +1557,7 @@ export function applyToolBatch(
         const prefab = ROOM_PREFABS.find(p => p.id === tool.prefab);
         if (prefab) missingResource ??= prefabShortage(state, prefab);
       }
-      if (applyToolAtTile(state, pt.x, pt.y, tool, coords.length > 1)) {
+      if (applyToolAtTile(state, pt.x, pt.y, tool, coords.length > 1, playerOrder)) {
         placed++;
       }
     }
@@ -1569,7 +1574,8 @@ export function applyToolAtTile(
   tx: number,
   ty: number,
   tool: ActiveTool,
-  silentError = false
+  silentError = false,
+  playerOrder = false
 ): boolean {
   if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) return false;
   const tile = state.tiles[ty][tx];
@@ -1599,7 +1605,7 @@ export function applyToolAtTile(
       undoActions.push({ x, y, structure: cell.structure, refund: { ...def.cost } });
     }
     for (const a of undoActions) {
-      applyToolAtTile(state, a.x, a.y, { category: 'build', structure: a.structure }, true);
+      applyToolAtTile(state, a.x, a.y, { category: 'build', structure: a.structure }, true, playerOrder);
     }
     pushUndoBatch(state, prefab.shortName, undoActions);
     markGridDirty(state);
@@ -1611,10 +1617,11 @@ export function applyToolAtTile(
 
   if (tool.category === 'orders') {
     if (tool.action === 'cancel') {
-      const hadMine=tile.designation==='mine';
+      const hadOrder=tile.designation!=='none';
       cancelOutfitMine(state,tile);
       cancelQuarry(state,tile);
-      let changed = hadMine || tile.designation !== 'none';
+      cancelSupplyJob(state,tile);
+      let changed = hadOrder;
       if (tile.designation==='chop') cancelTimberTrip(state,tile);
       if (tile.designation !== 'none') {
         tile.designation = 'none';
@@ -1733,6 +1740,7 @@ export function applyToolAtTile(
 
     spendResources(state, def.cost);
     tile.blueprint = {
+      ...(playerOrder?{playerOrder:true}:{}),
       structure: structType,
       progress: 0,
       workRequired: def.work,
@@ -3637,6 +3645,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       const cIdx = getColonyIndex(state);
       const hasUrgentWork =
         cIdx.burningTiles.length > 0 ||
+        (handsFreeActive(state)&&!!(state.weaponOrders?.items?.length||state.stockDelivery?.items?.length||pawn.sewingRequest)) ||
         cIdx.blueprints.length > 0 ||
         cIdx.designations.chop.length > 0 ||
         cIdx.designations.mine.length > 0 ||
@@ -3782,7 +3791,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (!arrived) return;
     job.progress = (job.progress ?? 0) + dt;
     if (job.progress >= 3.0) {
-      setSpeechBubble(pawn, '🕯️', state.gameTime, 4.5, 'Remembering...');
+      const grave=state.tiles[job.targetY??-1]?.[job.targetX??-1];
+      if(!grave?.structure?.buriedName || Math.hypot(pawn.x-grave.x-.5,pawn.y-grave.y-.5)>1.6){
+        pawn.job={type:'idle',label:'Idle'};return;
+      }
+      setSpeechBubble(pawn, '🕯️', state.gameTime, 2.5, 'For '+grave.structure.buriedName+'.');
       pawn.joy = Math.min(100, (pawn.joy ?? 75) + 10);
       addThought(pawn, 'paid_respects', 'Paid respects at grave', 4, 140, state.gameTime);
       pawn.job = { type: 'idle', label: 'Idle' };
@@ -4193,7 +4206,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     const bpDef = STRUCTURES[tile.blueprint.structure];
     if (!bpDef.walkable && Math.floor(pawn.x) === tx && Math.floor(pawn.y) === ty) {
       const exit = findBestExitTile(state, tx, ty, 'colony');
-      if (tile.blueprint.projectId) {
+      if (tile.blueprint.projectId || tile.blueprint.playerOrder) {
         pawn.path = [exit];
         movePawnAlongPath(state,pawn,dt);
         return;
@@ -4202,7 +4215,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       pawn.y = exit.y;
       pawn.path = [];
     }
-    if (tile.blueprint.projectId && !bpDef.walkable && state.pawns.some(other =>
+    if ((tile.blueprint.projectId || tile.blueprint.playerOrder) && !bpDef.walkable && state.pawns.some(other =>
         !other.dead && isAtCamp(other) && Math.floor(other.x) === tx && Math.floor(other.y) === ty)) {
       // Give passers-by room to walk clear. Never build over a sleeping or downed resident.
       pawn.job = { type:'idle', label:'Waiting for a clear site' };
@@ -5164,8 +5177,11 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepProjects(state);
   stepNeighborhood(state);
   stepAutoIndustry(state);
+  stepForeman(state);
+  stepMilestones(state);
   reviewBedOffers(state);
   reviewReadiness(state);
+  stepSupplyJobs(state);
   stepCare(state);
   if (Math.floor(state.gameTime)!==Math.floor(state.gameTime-dt)) updateBurials(state);
   stepWorkshop(state);
@@ -5950,6 +5966,8 @@ export function equipColonistWeapon(state: GameState, pawnId: string, weapon: We
   }
   pawn.weapon = weapon;
   if (!silent) {
+    if(weapon==='fists')markStoredWeapon(pawn);
+    else delete pawn.storedWeapon;
     sound.play('click');
     haptic(12, state);
   }

@@ -1,4 +1,6 @@
+import { releaseMilestones } from './milestones';
 import { releaseIndustry } from '../autoIndustry';
+import { releaseSupplyJobs } from './supplyJobs';
 import { releaseOutfit } from './readiness';
 import { markGridDirty } from '../colonyIndex';
 import { releaseCare } from './care';
@@ -118,8 +120,10 @@ export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' 
 // An unpaid wood order belongs to the temporary grant. Release only its
 // own marks. Paid construction retains its tile progress and its receipt.
 export function releaseSessionWork(s:GameState) {
+  releaseSupplyJobs(s);
   pauseNeighborhood(s);
   releaseIndustry(s);
+  releaseMilestones(s);
   releaseCare(s);
   for (const p of s.pawns) {
     const digging=p.job.type==='bury' && p.job.earthGrave;

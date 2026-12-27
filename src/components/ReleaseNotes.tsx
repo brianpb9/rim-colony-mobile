@@ -1,5 +1,8 @@
 export function ReleaseNotes(){
  return <div className="space-y-4 text-sm">
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.3 beta 3 · A crew with a goal</h3>
+  <p>Open Plans → Colony goal for the route to launch. Check Supply &amp; construction to see what the crew needs. Autopilot can clear a site for a missing bed, collect materials and work toward the reactor. You decide when to launch.</p>
+  <p>Check More → Work orders → Team &amp; deliveries for assignments. In Colony AI, a connected leader can set the next work priority even when the crew is busy. Switch models for the next decision without losing the session count.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.3 beta 2 · A working crew</h3>
   <p>Autopilot can build a sewing table and order useful gear. Open Plans or More → Work orders → Team &amp; deliveries to see assignments, pause automation and check the stockpile. Haulers now bring finished workshop goods to a reachable Stockpile Zone. Without a first zone, the workshop keeps goods locally.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">Your colony adviser</h3>

@@ -1,6 +1,6 @@
 import type { Brief, crewFor } from './adviser';
 
-export type PhoneBrief = Brief & {model:string;members?:string;crewOptions?:ReturnType<typeof crewFor>};
+export type PhoneBrief = Brief & {planning?:boolean;model:string;members?:string;crewOptions?:ReturnType<typeof crewFor>};
 export type PhoneAdvice = {
   choice:number;reason:string;worker?:number;workerReason?:string;memberFailed?:boolean;used:1|2;
 };
@@ -51,7 +51,7 @@ const invalid=()=>new PhoneError('Review the selected models and refresh the ava
 // Copy only typed scalars before either asynchronous call. Never pass through
 // a save object, untrusted extra field, name, pawn ID or model-generated prompt.
 function snapshot(input:PhoneBrief):PhoneBrief {
-  if (!only(input,['model','members','crewOptions','options','day','crew','meals','raw','wood','steel'])) throw invalid();
+  if (!only(input,['planning','model','members','crewOptions','options','day','crew','meals','raw','wood','steel'])) throw invalid();
   const {model,members,day,crew,meals,raw,wood,steel,options,crewOptions}=input;
   if (!validPhoneModel(model)||![day,crew,meals,raw,wood,steel].every(n=>integer(n))||!crew||
       !list(options,2,jobs.length)) throw invalid();
@@ -63,7 +63,8 @@ function snapshot(input:PhoneBrief):PhoneBrief {
         safe.some(x=>x.job===job)) throw invalid();
     safe.push({job,skill,priority,count});
   }
-  const copy:PhoneBrief={model,day,crew,meals,raw,wood,steel,options:safe};
+  if(input.planning!==undefined&&input.planning!==true)throw invalid();
+  const copy:PhoneBrief={model,day,crew,meals,raw,wood,steel,options:safe,...(input.planning?{planning:true}:{})};
   if (members===undefined || members==='local') {
     if (crewOptions!==undefined) throw invalid();
     return copy;
@@ -95,6 +96,7 @@ function parseVote(raw:string,count:number) {
 async function vote(role:PhoneInference['role'],model:string,data:object,count:number,infer:Infer,
     signal?:AbortSignal,reserve?:Reserve) {
   const instructions=(role==='leader'?
+    object(data)&&data.planning===true?'Set a standing colony work priority for the next shifts. Count is relative demand, 1 is maintenance only. Protect food, shelter and scarce materials.':
     'Choose one routine job for a survival colony. Protect two meals per person. Two raw food make a meal. Priority 1 is highest. Count means available work.':
     'Choose one eligible worker for this job. Prefer skill (0–20), rest and food (0–100, higher is better).')+
     ' Return JSON only, {"choice":0,"reason":"short English reason"}. Use a zero-based '+

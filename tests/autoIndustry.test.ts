@@ -1,11 +1,12 @@
+import { markStoredWeapon } from '../src/game/autoEquip';
 import { industryPaused, industryStatus, setIndustryPaused, stepAutoIndustry } from '../src/game/autoIndustry';
 import { activateAutopilot, restoreAutopilot, stopAutopilot } from '../src/game/ai/autopilot';
 import { projectOnHold } from '../src/game/ai/projectWork';
 import { withinArea } from '../src/game/ai/projectSites';
-import { requestLayer, saveStraw } from '../src/game/character/wardrobe';
+import { changeWorkGear, requestLayer, saveStraw } from '../src/game/character/wardrobe';
 import { getColonyIndex, markGridDirty } from '../src/game/colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../src/game/constants';
-import { applyToolAtTile, stepSimulation } from '../src/game/engine';
+import { applyToolAtTile, stepSimulation, getAmbientTemperature, equipColonistWeapon } from '../src/game/engine';
 import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { runWithClock } from '../src/game/simulation';
 import { decodeTiles, exportCurrentProgress, migrateGameState } from '../src/game/storage';
@@ -121,5 +122,74 @@ export function runAutoIndustryTests() {
     const loaded=roundTrip(s);
     check(loaded.pawns[1].workGear?.kind==='gloves' && loaded.autoIndustry?.site?.ready,'completed order reload');
   }
-  return {assertions,detail:'Autopilot budgets, claims, stale orders, player veto, takeover, real sewing table, fiber, stockpile and fitted work gear'};
+  function kitFixture(){
+    const s=setup();
+    s.wardrobe!.fiber=0;
+    for(const p of s.pawns)p.weapon='knife';
+    s.pawns[1].weapon='fists';
+    s.weaponStash={rifle:1};
+    return s;
+  }
+  {
+    const s=kitFixture(),p=s.pawns[1],t=getColonyIndex(s).stockpileTiles[0];
+    stepAutoIndustry(s);
+    check(p.job.pickup?.id==='rifle' && p.path.length && p.weapon==='fists' && s.weaponStash?.rifle===1,'premature weapon debit');
+    const copy=roundTrip(s);
+    stepAutoIndustry(copy);
+    check(copy.weaponStash?.rifle===1 && !copy.pawns.some(c=>c.job.pickup),'unauthorized reload');
+    tick(s,8,()=>p.weapon==='rifle');
+    check(p.weapon==='rifle' && !s.weaponStash?.rifle && Math.floor(p.x)===t.x && Math.floor(p.y)===t.y,'rifle did not travel');
+    check(s.pawns[0].weapon==='knife' && s.pawns[2].weapon==='knife','swapped a manual weapon');
+    check(s.living?.events.some(e=>e.action==='equip' && e.actor===p.id && e.decision),'missing outfit receipt');
+  }
+  {
+    const s=kitFixture(),p=s.pawns[0];
+    check(equipColonistWeapon(s,p.id,'fists') && p.storedWeapon,'player put weapon away');
+    const loaded=roundTrip(s);restoreAutopilot(loaded);
+    stepAutoIndustry(loaded);
+    check(!loaded.pawns[0].job.pickup && loaded.pawns[0].weapon==='fists' && loaded.pawns[0].storedWeapon,
+      'forgot manual choice after reload');
+    check(equipColonistWeapon(loaded,p.id,'knife') && !loaded.pawns[0].storedWeapon,'manual loadout did not resume');
+  }
+  for(const hold of ['danger','lock','cancel','taken','paused','takeover','manual','minor']){
+    const s=kitFixture(),p=s.pawns[1],t=getColonyIndex(s).stockpileTiles[0];
+    stepAutoIndustry(s);
+    if(hold==='lock')p.gearLocked=true;
+    if(hold==='danger')s.pawns[2].bleeding=2;
+    if(hold==='cancel')setIndustryPaused(s,true);
+    if(hold==='taken')s.weaponStash!.rifle=0;
+    if(hold==='paused')t.zonePolicy='paused';
+    if(hold==='takeover')stopAutopilot(s);
+    if(hold==='manual')markStoredWeapon(p);
+    if(hold==='minor')p.age=12;
+    stepAutoIndustry(s);
+    check(!p.job.pickup && p.weapon==='fists' && s.weaponStash?.rifle===(hold==='taken'?0:1),'stale pickup '+hold);
+  }
+  for(const kind of ['vest','mining','coat','gloves'] as const){
+    const s=kitFixture(),p=s.pawns[1],w=s.wardrobe!;
+    s.weaponStash={};
+    const id='kit-'+kind,item={id,madeFor:p.id,maker:'test'};
+    if(kind==='coat') w.shelf=[{...item,tint:'#bb8844',condition:94}];
+    else w.tools=[{...item,kind}];
+    if(kind==='mining'){p.roles.miner=true;p.priorities!.miner=2;}
+    stepAutoIndustry(s);
+    check(p.job.pickup?.id===id && !p.worn && !p.workGear,'did not plan '+kind+' at '+getAmbientTemperature(s));
+    tick(s,8,()=>!!(p.workGear||p.worn));
+    const fitted=s.pawns[1];
+    check((kind==='coat'?fitted.worn?.id:fitted.workGear?.id)===id && !w.shelf.length && !w.tools?.length,'missing '+kind);
+    if(kind==='gloves')check(changeWorkGear(s,p) && p.gearLocked,'manual storage was not honored');
+  }
+  {
+    const s=kitFixture(),p=s.pawns[1];
+    s.weaponStash={};
+    const gear={id:'in-transit',maker:p.id,madeFor:p.id,kind:'gloves' as const};
+    s.stockDelivery={items:[{id:'parcel-1',name:'Field gloves',gear,x:1,y:1}],serial:1};
+    stepAutoIndustry(s);
+    check(!p.workGear && !p.job.pickup,'collected goods not yet delivered');
+    s.wardrobe!.tools=[{...gear,id:'held',madeFor:s.pawns[0].id}];
+    s.stockDelivery.items=[];
+    s.gameTime+=2;stepAutoIndustry(s);
+    check(!p.job.pickup&&!p.workGear,'took a named item from another resident');
+  }
+  return {assertions,detail:'Autopilot budgets, claims, stale orders, player veto, takeover, real sewing table, fiber, stockpile pickups, clothing, armor and weapons'};
 }

@@ -21,6 +21,8 @@ export type Project = {
   goal: Goal;
   /** Old dorm quotes remain the original 5×4 footprint. */
   housing?: 'bed' | 'cabin';
+  /** Delegated plot preparation. No construction payment until the site is surveyed again. */
+  clearance?: {session:number; plots:Point[]};
   proposerId: string;
   ownerId: string;
   beneficiaryIds: string[];
@@ -115,7 +117,9 @@ export function restoreAutonomy(value: Autonomy | undefined): Autonomy | undefin
       !p.cost ||
       !Array.isArray(p.beneficiaryIds) ||
       !Array.isArray(p.usedBy) ||
-      ![p.trees, p.marked, p.sites, p.suspended ?? [], p.site ? [p.site] : []].every(
+      (p.clearance && (p.goal!=='dorm' || !Number.isSafeInteger(p.clearance.session) ||
+        !Array.isArray(p.clearance.plots) || p.clearance.plots.length>4)) ||
+      ![p.trees, p.marked, p.sites, p.suspended ?? [], p.site ? [p.site] : [], p.clearance?.plots??[]].every(
         (list) => Array.isArray(list) && list.every((pt) => pt && Number.isInteger(pt.x) && Number.isInteger(pt.y))
       )
     )

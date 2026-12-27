@@ -1,3 +1,7 @@
+import {runSupplyJobTests} from './supplyJobs.test';
+import {runMilestoneTests} from './milestones.test';
+import {runHousingRecoveryTests} from './housingRecovery.test';
+import {runJobForemanTests} from './jobForeman.test';
 import {runAutoIndustryTests} from './autoIndustry.test';
 import {runStockDeliveryTests} from './stockDelivery.test';
 import {runFoodchainTests} from './foodchain.test';
@@ -5686,6 +5690,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name:'Suite 103 (Stockpile deliveries)', fn:async()=>{
     const r=await runStockDeliveryTests();currentSuiteAssertions+=r.assertions;return r.detail;
   }},
+  {name:'Suite 104 (Assigned orders)',fn:async()=>{const r=await runJobForemanTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 105 (Housing recovery)',fn:async()=>{const r=await runHousingRecoveryTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 106 (milestones)',fn:async()=>{const r=await runMilestoneTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 107 (supplyJobs)',fn:async()=>{const r=await runSupplyJobTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

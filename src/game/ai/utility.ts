@@ -1,4 +1,5 @@
 import { stockDeliveryChoice } from './stockDelivery';
+import { takePlayerOrder } from './jobForeman';
 import { workshopChoice } from './workshop';
 import { cropOf, cropPlan, crops, ediblePlant, fieldSoil } from '../fieldCrops';
 import { canWorkHere, routeToWork, workSite } from './fieldSense';
@@ -376,6 +377,7 @@ export function chooseUtilityJob(
   isPowered: boolean
 ): boolean {
   if (!isAtCamp(pawn)) return false;
+  if (takePlayerOrder(state,pawn)) return true;
   const idx = getColonyIndex(state);
   const candidates: CandidateAction[] = [];
   const limbInfo = getLimbImpairment(pawn);
@@ -496,6 +498,8 @@ export function chooseUtilityJob(
         const distance=(t:Tile)=>dist(pawn.x,pawn.y,t.x+.5,t.y+.5);
         const tables=(idx.structureTiles.table??[]).slice().sort((a,b)=>distance(a)-distance(b));
         for (const table of tables) {
+          if(state.pawns.some(p=>!p.dead&&isAtCamp(p)&&(p.job.type==='craft_weapon'||p.job.type==='tailor')&&
+            p.job.targetX===table.x&&p.job.targetY===table.y))continue;
           const seats=diningSpots(state,table).sort((a,b)=>distance(a)-distance(b));
           for (const seat of seats) {
             if (claimed.has(seat.y*state.width+seat.x)) continue;
@@ -650,7 +654,7 @@ export function chooseUtilityJob(
   // 7a. BUILD / DECONSTRUCT / REPAIR
   const buildPrio = getRolePriority(pawn, 'builder');
   if (buildPrio > 0) {
-    const available = (t: Tile) => !projectOnHold(state, t) &&
+    const available = (t: Tile) => !(t.blueprint?.playerOrder && handsFreeActive(state)) && !projectOnHold(state, t) &&
       !isTileClaimedByOther(state, pawn.id, t.x, t.y);
     const work = mourning?.work;
     const remembered = work && pawn.rest >= 55 && idx.blueprints.find(t =>
@@ -760,7 +764,7 @@ export function chooseUtilityJob(
   }
 
   const sewing = tailoringOrder(state,pawn,ambientTemp);
-  if (sewing) {
+  if (sewing && (sewing.automatic || !handsFreeActive(state))) {
     candidates.push({
       jobType:'tailor',
       label:sewingLabel(sewing),
@@ -834,7 +838,7 @@ export function chooseUtilityJob(
 
   const batch=workshopChoice(state,pawn);
   if(batch)candidates.push(batch);
-  if (state.weaponOrders?.items?.length && buildPrio > 0) {
+  if (state.weaponOrders?.items?.length && buildPrio > 0 && !handsFreeActive(state)) {
     const order = availableWeaponOrder(state, pawn);
     if (order) candidates.push({
       jobType: 'craft_weapon',
@@ -1121,7 +1125,8 @@ export function chooseUtilityJob(
   const haulPrio = getRolePriority(pawn, 'hauler');
   if (haulPrio > 0) {
     const delivery=stockDeliveryChoice(state,pawn);
-    if (delivery) candidates.push({...delivery,score:priorityScore(haulPrio)+6+protestLaborPenalty+heavyPenalty+workSchedMod});
+    if (delivery) candidates.push({...delivery,score:(delivery.orderedWeapon?88-haulPrio:priorityScore(haulPrio)+6)+
+      protestLaborPenalty+heavyPenalty+workSchedMod});
     const looseItem =
       idx.stockpileTiles.length > 0
         ? nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
@@ -1368,7 +1373,9 @@ export function chooseUtilityJob(
     pawn.y,
     (t) => Boolean(t.structure?.buriedName)
   );
-  if (filledGrave && (Boolean(griefMem) || simulationRandom() < 0.22)) {
+  const recentVisit = pawn.thoughts.some(t=>t.id==='paid_respects'&&t.expiresAt>state.gameTime);
+  if (filledGrave && !recentVisit && (Boolean(griefMem) || simulationRandom() < 0.22) &&
+      canColonyReach(state,pawn.x,pawn.y,filledGrave.x,filledGrave.y,true)) {
     candidates.push({
       jobType: 'visit_grave',
       label: 'Visit Grave',
@@ -1379,6 +1386,7 @@ export function chooseUtilityJob(
           adjacentOk: true,
           faction: 'colony',
         });
+        if(!path.length&&Math.hypot(pawn.x-filledGrave.x-.5,pawn.y-filledGrave.y-.5)>1.6)return false;
         pawn.path = path;
         pawn.job = {
           type: 'visit_grave',

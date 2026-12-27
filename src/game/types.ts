@@ -170,6 +170,7 @@ export type ActiveTool =
   | { category: 'lamp' };
 
 export interface Blueprint {
+  playerOrder?: boolean;
   projectId?: string;
   structure: StructureType;
   progress: number;
@@ -1025,6 +1026,7 @@ export interface StoryPrototypesState {
 
 export interface GameState {
   stockDelivery?: import('./ai/stockDelivery').StockDelivery;
+  supplyJobs?: import('./ai/supplyJobs').SupplyJobs;
   protection?: import('./world/protection').Protection;
   campNews?: import('./world/campNews').CampNews;
   foodWatch?: import('./world/pantryCare').FoodWatch;
@@ -1035,6 +1037,7 @@ export interface GameState {
   kitchen?: import('./recipes').Kitchen;
   autopilot?: import('./ai/autopilot').Autopilot;
   neighborhood?: import('./ai/neighborhood').Neighborhood;
+  lanternLane?: import('./ai/neighborhood').LanternLane;
   nextGreeting?: number;
   wardrobe?: import('./character/wardrobe').Wardrobe;
   care?: import('./ai/care').Care;

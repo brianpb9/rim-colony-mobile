@@ -148,6 +148,7 @@ export function changeWorkGear(s:GameState,p:Pawn,id?:string) {
   if(id!==undefined && (index<0 || s.pawns.some(q=>q.workGear?.id===id))) return false;
   const next=index<0?undefined:store!.splice(index,1)[0];
   if (p.workGear) (ledger(s).tools??=[]).push(p.workGear);
+  if (!next && s.autopilot?.enabled && handsFreeActive(s)) p.gearLocked=true;
   p.workGear=next;
   return true;
 }
@@ -217,8 +218,8 @@ export function tailoringOrder(s:GameState,p:Pawn,air:number):Tailoring|undefine
   if(p.worn && p.worn.condition>25) return;
   if(!safe(s,p)) return;
   const ready=w.shelf.find(c=>c.madeFor===p.id && c.condition>25 && c.pattern!=='wrap') ?? w.shelf.find(c=>
-    c.condition>25 && c.pattern!=='wrap' && !s.pawns.some(owner=>owner.id===c.madeFor && !owner.dead && owner.layerLocked));
-  if(!p.worn && ready) return {automatic,person,pattern:'fit',item:ready.id};
+    c.condition>25 && c.pattern!=='wrap' && !s.pawns.some(owner=>owner.id===c.madeFor && !owner.dead && (s.autopilot?.enabled || owner.layerLocked)));
+  if(!p.worn && ready) return s.autopilot?.enabled?undefined:{automatic,person,pattern:'fit',item:ready.id};
   const pattern=p.worn?'mend':'coat';
   if(!canSew(p) || !funded(s,pattern) || pendingSewing(s).some(q=>!stationIssue(s,q.sewingRequest!)) || s.resources.meal<s.pawns.filter(q=>availableForAssignment(s,q)).length) return;
   return {automatic,person,pattern,item:p.worn?.id};

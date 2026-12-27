@@ -1,7 +1,9 @@
 import { WEAPONS } from '../constants';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
-import { addFloatingText, addThought, craftWeapon, getPawnImpairment, movePawnAlongPath } from '../engine';
+import { addFloatingText, addThought, canAfford, getPawnImpairment, haptic, movePawnAlongPath, spendResources } from '../engine';
+import { sound } from '../sound';
+import { sendStock } from './stockDelivery';
 import { findPath, isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn, ResourceType, Tile, WeaponType } from '../types';
 import { learnFromWork } from '../social/learning';
@@ -161,7 +163,7 @@ export function benchStatus(s: GameState, order: WeaponOrder) {
   const problem = shortage(s, [order.weapon]);
   if (problem) return problem;
   const sites = tables(s);
-  if (!sites.length) return 'Waiting for a Dining Table.';
+  if (!sites.length) return 'Waiting for a forge or dining table.';
   const p = benchWorker(s, order.id);
   if (p) return p.name + (p.path.length ? ' is walking to the table.' : ' is crafting.') +
     (order.fitted ? ' Expected finish: ' + fitLabel(fitPoints(p)) + '.' : '');
@@ -193,7 +195,7 @@ export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
       targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon, o.fitted) };
     o.decision = emitLiving(s,{kind:'decision',plan:orderPlan(o),actor:p.id,x:t.x,y:t.y,
       text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the '+(t.structure?.type==='forge'?'forge.':'table.'), why:'The player ordered it.',
-      next:'Use ' + price(o.weapon) + ' and store it in the Armory.'});
+      next:'Use ' + price(o.weapon) + ' and prepare it for storage.'});
     return true;
   }
   return false;
@@ -220,24 +222,26 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
     o.work = j.progress = work;
     return;
   }
-  // Orders never hold escrow. An instant craft, sale or emergency can consume stock
-  // while the worker travels. Reuse the legacy atomic debit and stash transaction.
+  // Pay only at completion. Legacy instant crafting also credits the armory,
+  // so use the common resource debit here and give the parcel sole custody.
   const before = s.weaponStash?.[o.weapon] ?? 0;
-  if (!craftWeapon(s, o.weapon)) return stop(p);
+  const price = WEAPONS[o.weapon].craftCost;
+  if (!price || !canAfford(s,price)) return stop(p);
+  spendResources(s,price);
   queue.shift();
   stop(p);
   const name = WEAPONS[o.weapon].name;
-  let finish = '';
-  if (o.fitted) {
-    const points = fitPoints(p);
-    const q = s.weaponOrders!;
-    if (!Array.isArray(q.fits)) q.fits = [];
-    q.fits.push({id:o.id, weapon:o.weapon, maker:p.name, points});
-    finish = ' ' + fitLabel(points) + '.';
+  const points = o.fitted ? fitPoints(p) : undefined;
+  const label = points ? name + ' · ' + fitLabel(points) : name;
+  const shipping = sendStock(s,p,label,{weapon:{id:o.id, weapon:o.weapon, maker:p.name, points}});
+  if (points) {
     learnFromWork(s,p,'construction',.30,'fit-' + o.weapon);
     addThought(p,'bench_pride','Proud of my ' + name,points / 2,120,s.gameTime);
   }
-  addFloatingText(s,p.x,p.y-.5,'+1 ' + name,'#fbbf24');
+  sound.play('build');
+  haptic(18,s);
+  addFloatingText(s,p.x,p.y-.5,shipping ? name+' ready' : '+1 ' + name,'#fbbf24');
   emitLiving(s,{kind:'effect',plan:orderPlan(o),decision:o.decision,actor:p.id,x:t.x,y:t.y,
-    text:p.name + ' stored a ' + name + ' in the Armory.' + finish,before:String(before),after:String(before + 1)});
+    text:p.name + (shipping ? ' finished a ' + label + '. Awaiting pickup.' : ' stored a ' + label + ' in the Armory.'),
+    before:String(before),after:shipping?'Awaiting pickup':String(before + 1)});
 }

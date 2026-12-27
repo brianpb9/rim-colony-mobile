@@ -187,6 +187,8 @@ def briefing(data):
     obj = json.loads(data['prompt'])
     require(isinstance(obj, dict))
     if 'options' in obj:
+        planning = obj.pop('planning', False)
+        require(type(planning) is bool)
         require(set(obj) == {'day', 'crew', 'meals', 'raw', 'wood', 'steel', 'options'})
         require(all(integer(v) for k, v in obj.items() if k != 'options') and obj['crew'])
         choices = obj['options']
@@ -195,6 +197,8 @@ def briefing(data):
         for o in choices:
             require(set(o) == {'job', 'skill', 'priority', 'count'} and o['job'] in JOBS and integer(o['count'], 1))
         instruction = 'Choose a routine job. Protect two meals per person. Two raw food make a meal.'
+        if planning:
+            instruction = 'Set a colony work priority for the next shifts. Count is demand, 1 is maintenance. Protect food and shelter.'
     else:
         require(set(obj) == {'job', 'candidates'} and obj['job'] in JOBS)
         choices = obj['candidates']

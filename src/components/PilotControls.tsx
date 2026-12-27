@@ -1,3 +1,4 @@
+import {ColonyTarget} from './ColonyTarget';
 import { permitRecovery, remoteRecovery, unburiedResident, outsideRecoveryArea } from '../game/ai/burial';
 import { ColonyBrain } from './ColonyBrain';
 import { ChevronDown, Compass, Play, X } from 'lucide-react';
@@ -40,6 +41,7 @@ export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>v
         <p>Gather supplies, build, defend camp and tend wounds. No tribute by default. Your work limits still apply.</p>
         <p>Check Watch for permissions and Plans for individual jobs. Autopilot resumes on this colony. Manual pauses stay paused.</p>
         {active && <>
+          <ColonyTarget s={s}/>
           <ColonyBrain s={s}/>
           {distant.length>0&&<p className="text-[#f7c36e]">Outside the work area · {distant.map(p=>p.name).join(', ')}. Allow recovery trips or provide a grave.</p>}
           <label className="flex min-h-11 items-center gap-2">

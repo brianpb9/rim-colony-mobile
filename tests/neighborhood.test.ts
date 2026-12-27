@@ -127,5 +127,58 @@ export function runNeighborhoodTests(){
     check(applyToolAtTile(s,origin,y,tool,true)&&s.resources.wood===wood-cost.wood!&&s.resources.steel===steel-(cost.steel??0),'manual prefab cost · '+id);
     check(undoLastBuildBatch(s)===room.cells.length&&s.resources.wood===wood&&s.resources.steel===steel,'exact undo · '+id);
   }
-  return {assertions,detail:'Delegated homes, safe wood demand, connected boardwalk, real work, handover, reload, cancellation and furnished room costs.'};
+  const district=()=>{
+    const s=fresh(),{x,y}=s.landing!;
+    s.day=5;s.resources.wood=480;s.resources.meal=60;
+    for(const [i,p] of s.pawns.slice(0,2).entries())s.pawns.push({...structuredClone(p),id:'new-'+i,name:'New '+i});
+    for(const c of ROOM_PREFABS.find(p=>p.id==='dorm_3bed')!.cells){
+      const hp=STRUCTURES[c.structure].maxHp;
+      s.tiles[y-5+c.dy][x-10+c.dx].structure={type:c.structure as Structure['type'],hp,maxHp:hp};
+    }
+    markGridDirty(s);
+    return s;
+  };
+  for(const reason of ['stopped','radius','food','injury','stock','policy','pending']){
+    const s=district();
+    if(reason==='stopped')stopAutopilot(s);
+    if(reason==='radius')s.autonomy!.policy.radius=4;
+    if(reason==='food')s.resources.meal=6;
+    if(reason==='injury')s.pawns[1].bleeding=1;
+    if(reason==='stock')s.autonomy!.policy.reserve=479;
+    if(reason==='policy')s.autonomy!.policy.overrides.dorm='manual';
+    if(reason==='pending')s.pawns[0].sewingRequest='coat';
+    stepNeighborhood(s);
+    check(!s.lanternLane&&s.resources.wood===480,'no discretionary purchase · '+reason);
+  }
+  {
+    const s=district(),{x,y}=s.landing!;
+    s.tiles[y-1][x-3].terrain='stone_floor';
+    stepNeighborhood(s);
+    const lane=s.lanternLane!;
+    check(lane?.orders.some(t=>t.structure==='torch')&&lane.orders.some(t=>t.structure==='wood_floor')&&
+      s.resources.wood===480-lane.paid&&!s.neighborhood,'two preexisting dorms without Annex');
+    check(lane.orders.every(c=>withinArea(s,c,s.autonomy!.policy.radius)&&s.tiles[c.y][c.x].zone==='none')&&
+      !s.tiles[y-1][x-3].blueprint,'protect existing paving and crops');
+    const t=s.tiles[lane.orders[0].y][lane.orders[0].x];
+    stopAutopilot(s);
+    check(projectOnHold(s,t),'suspend new lane after takeover');
+    activateAutopilot(s);
+    applyToolAtTile(s,t.x,t.y,{category:'orders',action:'cancel'},true);
+    const paid=s.resources.wood;
+    s.gameTime+=25;stepNeighborhood(s);
+    check(neighborhoodStatus(s).includes('changed')&&s.resources.wood===paid&&!t.blueprint,'cancel is final');
+  }
+  {
+    const s=district();
+    for(let i=0;i<4500&&!s.lanternLane?.hall?.completed;i++)stepSimulation(s,1/30);
+    const lane=s.lanternLane!;
+    check(lane?.completed&&lane.hall?.completed&&lane.hall.completed-lane.completed>=20,'paid walk then games hall');
+    check(getColonyIndex(s).structureCounts.horseshoe_pin===1&&getColonyIndex(s).growTiles.length===12&&
+      lane.hall?.orders.every(c=>s.tiles[c.y][c.x].terrain==='wood_floor'||!!s.tiles[c.y][c.x].structure?.history?.builtById),
+      'real indoor recreation and named building work');
+    const final=s.resources.wood;
+    s.gameTime+=40;stepNeighborhood(s);
+    check(s.resources.wood===final&&!getColonyIndex(s).blueprints.length,'one hall only');
+  }
+  return {assertions,detail:'Delegated homes, two lit paths, games hall, real work, takeover, cancellation and exact costs.'};
 }

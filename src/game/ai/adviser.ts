@@ -163,7 +163,98 @@ export function crewFor(s:GameState,brief:Brief):Profile[][] {
   return proposal.profiles.map(row=>row.map(profile=>({...profile})));
 }
 
+// A standing priority can outlive the jobs on screen. It is local to one
+// Autopilot grant, never a permission to create new work or spend resources.
+type Focus={job:Job;worker:Pawn;grant:number;until:number;reason:string;plan:string;decision:string;changes:number};
+const focuses=new WeakMap<GameState,Focus>();
+const future=new WeakMap<Brief,{s:GameState;at:number;grant:number;roster:Pawn[][];snapshot:string}>();
+export function planningBrief(s:GameState){
+  const index=getColonyIndex(s);
+  const residents=s.pawns.filter(p=>availableForAssignment(s,p)&&!p.drafted);
+  const count=residents.length;
+  const r=s.resources;
+  const brief:Brief={day:bounded(s.day),crew:bounded(count),meals:bounded(r.meal),raw:bounded(r.raw_food),
+    wood:bounded(r.wood),steel:bounded(r.steel),options:[]};
+  const roster:Pawn[][]=[],profiles:Profile[][]=[];
+  if(calm(s)&&count){
+    const gap=Math.max(0,count-index.shelteredBeds);
+    const needs:Record<Job,number>={
+      build:index.blueprints.length+gap*4+index.damagedStructures.length+
+        (s.weaponOrders?.items?.length??0)+residents.filter(p=>p.sewingRequest).length,
+      cook:Math.max(0,count*5-r.meal),
+      harvest:index.growTiles.length+index.harvestTiles.length+Math.max(0,count*3-r.raw_food),
+      mine:index.designations.mine.length+Math.ceil(Math.max(0,40-r.steel)/8),
+      research:s.research.activeTech&&!s.research.unlocked[s.research.activeTech]?3:0,
+      chop:index.designations.chop.length+Math.ceil(Math.max(0,Math.max(80,s.autonomy?.policy.reserve??0)-r.wood)/TREE_WOOD)
+    };
+    for(const job of Object.keys(jobs) as Job[]){
+      const [role,skill]=jobs[job];
+      const rank=(p:Pawn)=>p.priorities?.[role]??2;
+      const all=residents.filter(p=>p.roles[role]&&rank(p)>0&&!p.aim?.guided)
+        .sort((a,b)=>rank(a)-rank(b)||b.skills[skill]-a.skills[skill]);
+      if(!all.length)continue;
+      const peers=all.filter(p=>rank(p)===rank(all[0])).slice(0,6);
+      const priority=rank(peers[0]);
+      const stats=peers.map(p=>({priority,skill:bounded(p.skills[skill]),food:bounded(p.food),rest:bounded(p.rest)}));
+      roster.push(peers);profiles.push(stats);
+      brief.options.push({job,priority,skill:stats[0].skill,count:Math.max(1,bounded(needs[job]+1))});
+    }
+    future.set(brief,{s,at:s.gameTime,grant:s.living!.sessions,roster,snapshot:JSON.stringify(brief)});
+  }
+  return {brief,profiles};
+}
+export function adoptFocus(s:GameState,brief:Brief,choice:number,reason:string,worker=0){
+  const f=future.get(brief);future.delete(brief);
+  if(!f||f.s!==s||f.grant!==s.living?.sessions||s.gameTime<f.at||s.gameTime-f.at>SECONDS_PER_DAY*2||
+      !Number.isInteger(choice)||!Number.isInteger(worker)||!calm(s)||f.snapshot!==JSON.stringify(brief))return;
+  const o=brief.options[choice],p=f.roster[choice]?.[worker];
+  if(!p||!o||!s.pawns.includes(p)||!availableForAssignment(s,p)||p.drafted||p.aim?.guided)return;
+  const role=jobs[o.job][0];
+  if(!p.roles[role]||(p.priorities?.[role]??2)!==o.priority)return;
+  const plan='priority-'+f.grant+'-'+s.living!.serial;
+  const why=reason.trim().slice(0,150);
+  const decision=emitLiving(s,{kind:'decision',actor:p.id,action:'adviser',plan,choice:o.job,why:'Standing priority approved for this session.',
+    text:p.name+' will lead '+jobs[o.job][2].toLowerCase()+' as work opens up.'});
+  sessions.delete(s);
+  focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
+  return p.name;
+}
+function focus(s:GameState){
+  const f=focuses.get(s);
+  if(!f)return;
+  if(!handsFreeActive(s)||s.gameTime>=f.until||f.grant!==s.living?.sessions||
+    f.worker.dead||!s.pawns.includes(f.worker)||!f.worker.roles[jobs[f.job][0]]||
+    f.worker.priorities?.[jobs[f.job][0]]===0){focuses.delete(s);return}
+  return f;
+}
+export function focusLabel(s:GameState){
+  const f=focus(s);
+  return f?jobs[f.job][2]+' · '+f.worker.name+' · '+(f.changes?f.changes+' assignments changed':'Standing priority'):'';
+}
+function weighFocus(s:GameState,p:Pawn,options:Action[]){
+  const f=focus(s);
+  if(!f||!calm(s)||!available(s,p)||options.length<2||s.kitchen?.order||s.weaponOrders?.items?.length)return;
+  const best=options.reduce((a,b)=>a.score>b.score?a:b);
+  if(!routine(best.jobType)||best.score>=78)return;
+  const offer=options.find(a=>a.jobType===f.job||(f.job==='harvest'&&a.jobType==='sow'));
+  const role=jobs[f.job][0];
+  if(!offer||offer===best||!p.roles[role]||p.priorities?.[role]===0||
+    (p.priorities?.[role]??2)>(p.priorities?.[jobs[best.jobType][0]]??2))return;
+  const bonus=f.worker===p?14:5;
+  if(offer.score+bonus<=best.score)return;
+  offer.score=Math.min(78,offer.score+bonus);
+  return (chosen:Action)=>{
+    if(chosen!==offer)return;
+    f.changes++;
+    offer.reason+=' · colony priority led by '+f.worker.name;
+    emitLiving(s,{kind:'effect',actor:p.id,decision:f.decision,plan:f.plan,action:'adviser',
+      text:p.name+' took '+offer.label+' for the crew.',before:best.label,after:offer.label,target:f.job,
+      x:p.job.targetX,y:p.job.targetY});
+  };
+}
+
 export function clearAdvice(s:GameState) {
+  focuses.delete(s);
   sessions.delete(s);
 }
 
@@ -215,6 +306,7 @@ function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean
   }
   const note=reason.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,160);
   if(!note)return false;
+  focuses.delete(s);
   // Rotate the session object so outstanding replies cannot supersede this choice.
   sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
@@ -277,7 +369,8 @@ export function planOpportunity(s:GameState,p:Pawn,options:Action[],order:Job[],
 // no designation or permission changes, and no bonus to an emergency task.
 export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
   const a=currentAdvice(s);
-  if(!a||a.worker!==p||a.started||a.done||!calm(s)||!available(s,p)||s.kitchen?.order||
+  if(!a)return weighFocus(s,p,options);
+  if(a.worker!==p||a.started||a.done||!calm(s)||!available(s,p)||s.kitchen?.order||
      s.weaponOrders?.items?.length||options.length<2)return;
   const best=options.reduce((x,y)=>y.score>x.score?y:x);
   const offer=options.find(o=>o.jobType===a.job);

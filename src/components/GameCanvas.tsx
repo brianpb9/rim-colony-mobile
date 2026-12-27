@@ -1003,7 +1003,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             if (!hasZones && !hasBuildings) onZoneNotice?.('No structures to mark here.');
             else onZoneReview?.({mode:hasZones?hasBuildings?'choose':'clear':'structures',points:coords});
           } else {
-            const res = applyToolBatch(state,coords,tool);
+            const res = applyToolBatch(state,coords,tool,true);
             if (res.missingResource) onMissingResource?.(res.missingResource);
             if (res.placed>0) onStateMutated();
             else if (tool.category==='zones') {

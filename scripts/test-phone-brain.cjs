@@ -14,6 +14,7 @@ if (process.env.SHOTS) fs.mkdirSync(process.env.SHOTS, {recursive:true});
 // Controlled tie from adviser.test.ts. A local worker harvests the rice. A safe
 // cooking suggestion can instead spend two ingredients to produce one meal.
 // Save before the first tick, import through the public file picker, then only UI.
+const nextShift=process.env.STANDING==='1';
 function fixture(team) {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rf-phone-'));
   const outfile = path.join(dir, 'fixture.cjs');
@@ -48,6 +49,7 @@ function fixture(team) {
       peer.skills.cooking=7;
       s.pawns.push(peer);
     }
+    if(nextShift)for(const q of s.pawns)q.job={type:'move',label:'Returning to camp'};
     assert(game.activateAutopilot(s));
     s.autonomy.nextCheck = 1e6;
     s.speed = 0;
@@ -162,8 +164,13 @@ async function network(context, mode, calls, errors, team, sessions) {
         answer.reason='Give the second worker a turn.';
         calls.push('crew');
       } else {
+        if(nextShift){
+          assert.equal(brief.planning,true);
+          assert(payload.instructions.includes('standing colony'));
+          delete brief.planning;
+        }
         assert.deepEqual(Object.keys(brief).sort(),['crew','day','meals','options','raw','steel','wood']);
-        assert.deepEqual(brief.options.map(o=>o.job),['cook','harvest']);
+        assert.deepEqual(brief.options.map(o=>o.job),nextShift?['cook','harvest','chop']:['cook','harvest']);
         assert(brief.options.every(o=>Object.keys(o).sort().join(',')==='count,job,priority,skill'));
         assert.equal(payload.model,models[0]);
         calls.push('api');
@@ -364,10 +371,11 @@ async function run(browser, width, mode) {
       assert.equal(receipt.events.length,2,'Expected exactly one decision and linked effect');
       assert.equal(decision.choice,'cook');
       assert.match(decision.text,/Quiet Finch/);
-      assert.equal(decision.alternative,'Harvesting');
+      if(!nextShift)assert.equal(decision.alternative,'Harvesting');
       assert.equal(effect.decision,decision.id);
       assert.equal(effect.actor,decision.actor);
       assert.equal(effect.target,'cook');
+      if(nextShift)assert.equal(effect.before,'Harvesting');
       assert.deepEqual([receipt.first.target,receipt.first.before,receipt.first.after],['meal','6','7']);
     } else {
       assert.deepEqual(receipt.events,[]);

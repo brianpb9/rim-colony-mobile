@@ -1,4 +1,5 @@
-import type {GameState,Pawn,Tile} from '../types';
+import type {GameState,Pawn,Tile,WeaponType} from '../types';
+import {WEAPONS} from '../constants';
 import type {Coat,WorkGear} from '../character/wardrobe';
 import {availableForAssignment,isAtCamp} from '../character/journey';
 import {getColonyIndex} from '../colonyIndex';
@@ -8,7 +9,8 @@ import {settleKitchen} from '../recipes';
 import {emitLiving,handsFreeActive} from './living';
 
 export type DeliveryGoods='cloth'|'flour'|'tools'|'picks'|'medicine'|'meal';
-type Product={gear?:WorkGear;coat?:Coat;goods?:DeliveryGoods;amount?:number;autoEquip?:boolean};
+type BenchPiece={id:number;weapon:WeaponType;maker:string;points?:2|4|6};
+type Product={gear?:WorkGear;coat?:Coat;goods?:DeliveryGoods;amount?:number;autoEquip?:boolean;weapon?:BenchPiece};
 export type Parcel=Product&{
   id:string;name:string;x:number;y:number;targetX?:number;targetY?:number;
   carrier?:string;session?:number;decision?:string;
@@ -29,7 +31,25 @@ const canCarry=(s:GameState,p:Pawn)=>availableForAssignment(s,p) && !p.drafted &
   !s.pawns.some(q=>!q.dead && !q.downed && !q.fleeing && isAtCamp(q) &&
     (q.faction==='animal'||q.faction==='raider'));
 
+function validPiece(s:GameState,o:Parcel) {
+  if(!o.weapon)return true;
+  const {id,weapon,maker,points}=o.weapon,q=s.weaponOrders;
+  return !!q && Number.isSafeInteger(q.serial) && Number.isSafeInteger(id) && id>0 && id<=q.serial &&
+    !!WEAPONS[weapon]?.craftCost && typeof maker==='string' && (points===undefined || [2,4,6].includes(points)) &&
+    Array.isArray(q.items) && !q.items.some(a=>a?.id===id) &&
+    (q.fits===undefined || Array.isArray(q.fits) && !q.fits.some(f=>f?.id===id));
+}
 function putAway(s:GameState,o:Parcel) {
+  if(o.weapon){
+    // Neither the inventory nor its quality ledger has a copy while in transit.
+    // The order id, rather than the carrier's identity, follows the finished item.
+    const {id,weapon,maker,points}=o.weapon,q=s.weaponOrders;
+    if(!q || !validPiece(s,o))return;
+    const stock=s.weaponStash??={};
+    stock[weapon]=(stock[weapon]??0)+1;
+    if(points)(q.fits??=[]).push({id,weapon,maker,points});
+    return;
+  }
   const g=o.gear,c=o.coat;
   if(g||c) {
     const w=s.wardrobe??={version:1,fiber:0,cloth:0,serial:0,shelf:[]};
@@ -106,13 +126,16 @@ function dropSite(s:GameState,x:number,y:number){
 }
 export function stockDeliveryChoice(s:GameState,p:Pawn){
   if(!items(s).length || p.job.type!=='idle' || !canCarry(s,p))return;
-  for(const o of items(s)){
-    if(o.carrier || owner(s,o))continue;
+  const waiting=items(s);
+  // A requested weapon shouldn't wait behind a rolling supply of routine batches.
+  const ordered=waiting.some(o=>o.weapon)?[...waiting].sort((a,b)=>Number(!!b.weapon)-Number(!!a.weapon)):waiting;
+  for(const o of ordered){
+    if(o.carrier || owner(s,o) || !validPiece(s,o))continue;
     const t=s.tiles[o.y]?.[o.x];
     if(!t || !dropSite(s,o.x,o.y))continue;
     const path=pathTo(s,p,t);
     if(!path)continue;
-    return {jobType:'haul' as const,label:'Collecting '+o.name,reason:'Finished work awaiting storage',
+    return {jobType:'haul' as const,label:'Collecting '+o.name,reason:'Finished work awaiting storage',orderedWeapon:!!o.weapon,
       apply:()=>{
         if(!items(s).includes(o)||owner(s,o)||o.carrier||p.job.type!=='idle'||!canCarry(s,p))return false;
         p.path=path;
@@ -124,7 +147,7 @@ export function stockDeliveryChoice(s:GameState,p:Pawn){
 export function stepStockDelivery(s:GameState,p:Pawn,dt:number){
   const o=items(s).find(a=>a.id===p.job.parcel);
   if(!o || owner(s,o)!==p || (o.carrier && o.carrier!==p.id))return release(p);
-  if(!canCarry(s,p))return release(p,o);
+  if(!canCarry(s,p)||!validPiece(s,o))return release(p,o);
   const source=s.tiles[o.y]?.[o.x];
   if(!source||source.fire)return release(p,o);
   if(!o.carrier && at(p,o)){
@@ -155,6 +178,7 @@ export function stepStockDelivery(s:GameState,p:Pawn,dt:number){
   if(!carried || !active(t))return release(p,o);
   const b=s.stockDelivery!;
   b.items.splice(b.items.indexOf(o),1);
+  if(o.weapon)b.items=b.items.filter(other=>other.weapon?.id!==o.weapon!.id);
   putAway(s,o);
   b.last=p.name+' delivered '+o.name+' to stockpile '+t.x+', '+t.y+'.';
   emitLiving(s,{kind:'effect',actor:p.id,plan:o.id,decision:o.decision,action:'haul',text:b.last,
@@ -167,7 +191,7 @@ export function deliveryStatus(s:GameState):string[]{
   const b=s.stockDelivery;
   const lines=items(s).map(o=>{
     const p=owner(s,o);
-    const route=p ? (o.carrier?p.name+' → stockpile '+o.targetX+', '+o.targetY:p.name+' collecting'):
+    const route=!validPiece(s,o)?'Weapon record mismatch. Check the save.':p ? (o.carrier?p.name+' → stockpile '+o.targetX+', '+o.targetY:p.name+' collecting'):
       !dropSite(s,o.x,o.y)?'Create or resume a reachable Stockpile Zone.':'Waiting for a hauler.';
     return o.name+' · '+o.x+', '+o.y+' · '+route;
   });

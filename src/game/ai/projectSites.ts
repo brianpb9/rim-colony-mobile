@@ -204,7 +204,7 @@ function fieldRank(q:Survey,x:number,y:number) {
   return score;
 }
 
-function vacant(q: Survey, goal: Goal, x: number, y: number, futureCabin=false) {
+function vacant(q: Survey, goal: Goal, x: number, y: number, futureCabin:boolean|'prepare'=false) {
   const shape = shapes[goal];
   if (x < 1 || y < 1 || x + shape.width >= q.w || y + shape.height >= q.s.height) return false;
   for (let row = y; row < y + shape.height; row++) {
@@ -215,8 +215,15 @@ function vacant(q: Survey, goal: Goal, x: number, y: number, futureCabin=false) 
         const n=q.s.tiles[row+dy]?.[col+dx];
         return n?.structure?.type==='table' || n?.blueprint?.structure==='table';
       })) return false;
-      const futureTree = futureCabin && goal==='cabin' && t.natural==='tree';
-      if ((!futureTree && t.natural !== 'none') || t.designation !== 'none' || !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
+      const preparing=futureCabin==='prepare';
+      if(preparing && (t.zonePolicy || t.cropPlan || t.crop))return false;
+      const futureTree = (preparing || futureCabin && goal==='cabin') && t.natural==='tree';
+      // Only a real build job can uproot a bush. Never leave one in a bedroom's
+      // empty floor space. The engine harvests ripe fruit on construction.
+      const bush=preparing && t.natural==='berry_bush' && shape.cells.some(c=>c.dx===col-x && c.dy===row-y);
+      if ((!futureTree && !bush && t.natural !== 'none') ||
+          (t.designation !== 'none' && !(preparing && futureTree && t.designation==='chop')) ||
+          !q.available(t, goal === 'bed' || goal==='heater' || goal==='cooler')) return false;
     }
   }
   if (goal==='farm' && q.expansion && !fieldMargin(q,x,y))return false;
@@ -262,6 +269,33 @@ export function validSite(s: GameState, goal: Goal, p: Point, radius: number): b
 export function cabinSurvey(s:GameState,radius:number) {
   const q=survey(s,radius);
   return ({x,y}:Point)=>vacant(q,'cabin',x,y,true)&&preservesAccess(q,'cabin',x,y);
+}
+
+// A last resort for a crowded camp. Reuse the exact same routes, doors and
+// post-build walkability test as a clear plot. Never edit a tile to survey it.
+export function housingPlot(s:GameState,goal:'dorm'|'cabin',radius:number,allowed:Point[],at?:Point){
+  const q=survey(s,radius),shape=shapes[goal],door=doors[goal]!;
+  const safe=new Set(allowed.map(t=>t.y*q.w+t.x));
+  const options:{site:Point;plots:Point[];trees:Point[];score:number}[]=[];
+  const visit=(x:number,y:number)=>{
+    if(!Number.isInteger(x)||!Number.isInteger(y)||!vacant(q,goal,x,y,'prepare'))return;
+    const inside=(p:Point)=>p.x>=x&&p.y>=y&&p.x<x+shape.width&&p.y<y+shape.height;
+    if(s.stockDelivery?.items?.some(inside) || s.pawns.some(p=>p.dead&&!p.buried&&inside(p)))return;
+    const plots:Point[]=[],trees:Point[]=[];
+    for(let j=y;j<y+shape.height;j++)for(let i=x;i<x+shape.width;i++){
+      const t=s.tiles[j][i];
+      if(t.natural==='none')continue;
+      if(plots.length===4 || (t.natural==='tree'&&!safe.has(t.y*q.w+t.x)))return;
+      const pt={x:i,y:j};
+      plots.push(pt);
+      if(t.natural==='tree')trees.push(pt);
+    }
+    const steps=q.steps[(y+door.dy+1)*q.w+x+door.dx];
+    options.push({site:{x,y},plots,trees,score:plots.length*100+steps+dist2(q.home,{x,y})*.001});
+  };
+  if(at)visit(at.x,at.y);
+  else for(let y=1;y<s.height-1;y++)for(let x=1;x<s.width-1;x++)visit(x,y);
+  return options.sort((a,b)=>a.score-b.score).find(o=>preservesAccess(q,goal,o.site.x,o.site.y));
 }
 
 export function findSites(s: GameState, goal: Goal, radius: number): Point[] {

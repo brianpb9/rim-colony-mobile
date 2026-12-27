@@ -1,3 +1,4 @@
+import { releasePickups, stepAutoEquip } from './autoEquip';
 import {canDispatch} from './ai/stockDelivery';
 import { emitLiving, handsFreeActive } from './ai/living';
 import { neighborhoodDemand } from './ai/neighborhood';
@@ -52,6 +53,7 @@ export function industryOnHold(s:GameState,t:Tile) {
     t.blueprint?.structure!=='sewing_table' || !withinArea(s,t,s.autonomy!.policy.radius) || !!unsafe(s);
 }
 export function releaseIndustry(s:GameState) {
+  releasePickups(s);
   reviews.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -149,6 +151,7 @@ function assign(s:GameState,r:Review) {
 }
 
 export function stepAutoIndustry(s:GameState) {
+  stepAutoEquip(s,unsafe);
   if(!permitted(s))return;
   const old=reviews.get(s);
   if(old && old.next>s.gameTime) {

@@ -21,7 +21,7 @@ export function WeaponOrders({ state, onChange }: {state: GameState; onChange: (
         <h3 className="rim-display text-sm uppercase font-bold text-[#E8AD55]">Weapons workshop</h3>
         <span className="ml-auto rf-nums text-[#F1EDE2]">{orders.length} / {ORDER_LIMIT}</span>
       </div>
-      <p className="leading-relaxed">A builder uses a free dining table or charcoal forge (+25% speed). Materials stay available until each weapon is finished and stored. Shortages pause work.</p>
+      <p className="leading-relaxed">A builder uses a free dining table or charcoal forge (+25% speed). Materials are consumed on completion. A hauler brings the weapon to your stockpile before anyone can equip it. Colonies without a first zone store it locally.</p>
       <select aria-label="Weapon to make" value={weapon} onChange={event=>setWeapon(event.target.value as WeaponType)}
         className="w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#11191C] px-2 text-base text-[#F1EDE2]">
         {recipes.map(r=><option key={r.id} value={r.id}>{r.name}{r.requiresTech && !state.research.unlocked[r.requiresTech]?' · Locked':''}</option>)}

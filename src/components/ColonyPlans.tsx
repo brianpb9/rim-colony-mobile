@@ -1,3 +1,4 @@
+import {ColonyTarget} from './ColonyTarget';
 import {WorkshopReport} from './WorkshopReport';
 import { fieldMandate, fieldOutlook } from '../game/ai/fieldExpansion';
 import { handsFreeActive, endHandsFree, setLivingEnabled } from '../game/ai/living';
@@ -520,6 +521,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
                 onClose();
               }}>End session</button>
             </div>
+            <ColonyTarget s={state}/>
             {state.autopilot?.enabled && <WorkshopReport s={state} save={onChange}/>}
             {fieldMandate(state) && <FieldForecast state={state}/>}
             {eventInbox(state).map(event => <p key={event.id} className="rp-note"><b>{event.title}</b> · {event.detail}</p>)}

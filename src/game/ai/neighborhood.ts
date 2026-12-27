@@ -2,6 +2,7 @@ import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../constants';
 import { applyToolAtTile, getAmbientTemperature, prefabCost } from '../engine';
 import { availableForAssignment, isAtCamp } from '../character/journey';
+import { canColonyReach } from '../pathfinding';
 import type { GameState, StructureType, Tile } from '../types';
 import type { Point } from './planTypes';
 import { accessibleDorm, cabinSurvey, withinArea } from './projectSites';
@@ -38,10 +39,12 @@ export function neighborhoodOnHold(s:GameState) {
 }
 export function pauseNeighborhood(s:GameState) {
   survey.delete(s);
-  if (!s.neighborhood || permitted(s)) return;
+  if (!s.neighborhood && !s.lanternLane) return;
   for(const p of s.pawns) {
     const {type,targetX:x,targetY:y}=p.job;
-    if(type==='build'&& x!=null && y!=null && s.tiles[y]?.[x]?.blueprint?.projectId===tag) {
+    if(type!=='build'||x==null||y==null)continue;
+    const id=s.tiles[y]?.[x]?.blueprint?.projectId;
+    if(id===tag&&!permitted(s)||id===laneTag&&laneOnHold(s)) {
       p.job={type:'idle',label:'Idle'};
       p.path=[];
       p.idleWaitUntil=0;
@@ -131,6 +134,7 @@ function progress(s:GameState,n:Neighborhood) {
     isTileEnclosed(s,n.x+1,n.y+1)};
 }
 export function neighborhoodStatus(s:GameState):string {
+  if(s.lanternLane)return laneStatus(s,s.lanternLane);
   const n=s.neighborhood;
   if(!n) return !permitted(s)?'Lantern Annex · Delegate housing or place a room yourself.':
     survey.get(s)?.note ?? 'Lantern Annex · Shelter and food come first.';
@@ -152,6 +156,8 @@ export function preferPlotTimber(s:GameState,trees:Point[]) {
   return trees.sort((a,b)=>rank(b)-rank(a));
 }
 export function stepNeighborhood(s:GameState) {
+  if(s.autonomy && (s.lanternLane || s.day>=3&&s.pawns.length>=5))stepLane(s);
+  if(s.lanternLane)return;
   if(!s.autonomy || s.neighborhood?.completed!=null || (survey.get(s)?.next??0)>s.gameTime)return;
   if(!permitted(s))return;
   const review:Review={next:s.gameTime+(s.neighborhood?1:4),demand:0,note:'Lantern Annex · Shelter and food come first.'};
@@ -215,4 +221,145 @@ export function stepNeighborhood(s:GameState) {
     choice:'Lantern Annex',alternative:'Keep sharing the dorm',why:'Every sheltered bed is taken.',
     next:'Build the room and connect both doors.',x:site.x+1,y:site.y+1});
   s.neighborhood={x:site.x,y:site.y,walk:site.walk,paid:cost,decision};
+}
+
+// Two finite improvements for established settlements, including those founded
+// before Lantern Annex. No extra logging quota, clearing or replacement orders.
+const laneTag='lantern-lane';
+type PaidAddition={orders:Cell[];decision:string;paid:number;completed?:number};
+export type LanternLane=PaidAddition&{hall?:PaidAddition};
+const laneChecks=new WeakMap<GameState,number>();
+const asCell=(t:Point,structure:StructureType):Cell=>({x:t.x,y:t.y,structure});
+const laneGrant=(s:GameState)=>handsFreeActive(s)&&!!s.autopilot?.enabled&&permitted(s);
+export function laneOnHold(s:GameState){
+  return !laneGrant(s)||unsafe(s);
+}
+function laneProgress(s:GameState,q:PaidAddition){
+  if(!Array.isArray(q.orders)||!q.orders.length||q.orders.length>32)return;
+  let done=0;
+  for(const cell of q.orders){
+    if(!cell||!Number.isInteger(cell.x)||!Number.isInteger(cell.y))return;
+    const t=s.tiles[cell.y]?.[cell.x];
+    if(!t)return;
+    if(cell.structure==='wood_floor'?paved(t):t.structure?.type===cell.structure)done++;
+    else if(t.blueprint?.projectId!==laneTag||t.blueprint.structure!==cell.structure)return;
+  }
+  return {done,total:q.orders.length};
+}
+function laneStatus(s:GameState,lane:LanternLane){
+  const q=lane.hall??lane,p=laneProgress(s,q);
+  const name=lane.hall?'Games hall':'Lantern Lane';
+  if(!p)return name+' · Layout changed. No automatic replacement.';
+  if(p.done===p.total)return lane.hall?'Lantern Lane · Games hall open beside the lit path.':
+    'Lantern Lane · Homes connected by a lighted walk.';
+  return name+' · '+p.done+'/'+p.total+' built · '+(laneOnHold(s)?'On hold':'Building');
+}
+function laneRoute(s:GameState,doors:Tile[],radius:number){
+  const clear=(t?:Tile):t is Tile=>!!t&&free(t)&&t.terrain!=='rich_soil'&&!isTileEnclosed(s,t.x,t.y)&&
+    withinArea(s,t,radius)&&!s.groundItems.some(g=>Math.floor(g.x)===t.x&&Math.floor(g.y)===t.y);
+  // Leave an existing shade tree intact at a threshold. The original tile
+  // stays walkable, so the boardwalk can meet it from the side.
+  const starts=doors.map(d=>s.tiles[d.y+1]?.[d.x]).filter(t=>t&&(
+    t.natural==='tree'&&free(t,true)&&withinArea(s,t,radius)&&!isTileEnclosed(s,t.x,t.y)&&t.terrain!=='rich_soil'||clear(t)));
+  if(starts.length<2)return;
+  const walkways:Tile[][]=[];
+  for(let i=0;i<starts.length-1;i++){
+    const start=starts[i],queue=[[start]],seen=new Set([start]);
+    for(const path of queue){
+      const last=path[path.length-1];
+      if(starts.slice(i+1).includes(last))walkways.push(path);
+      if(path.length>=20)continue;
+      const previous=path[path.length-2];
+      // Continue straight when equally short routes exist.
+      const steps=previous?[[last.x-previous.x,last.y-previous.y],...offsets]:offsets;
+      const neighbors=steps.map(([dx,dy])=>s.tiles[last.y+dy]?.[last.x+dx]).filter(Boolean);
+      for(const next of neighbors.sort((a,b)=>Number(paved(b))-Number(paved(a)))){
+        if(next&&!seen.has(next)&&(clear(next)||starts.includes(next))){queue.push([...path,next]);seen.add(next)}
+      }
+    }
+  }
+  // Extend a route before adding lighting to an already paved pair.
+  const cost=(w:Tile[])=>w.length+(w.every(paved)?20:0);
+  for(const path of walkways.sort((a,b)=>cost(a)-cost(b))){
+    const lamps:Tile[]=[];
+    const count=path.length>=7?2:1;
+    for(const fraction of count===1?[.5]:[.2,.8]){
+      const prefer=fraction*(path.length-1);
+      const nearby=path.map((t,i)=>({t,d:Math.abs(i-prefer)})).sort((a,b)=>a.d-b.d);
+      const spot=nearby.flatMap(({t})=>offsets.map(([x,y])=>s.tiles[t.y+y]?.[t.x+x])).find(t=>
+        clear(t)&&!paved(t)&&!path.includes(t)&&!starts.includes(t)&&
+        lamps.every(l=>Math.hypot(l.x-t.x,l.y-t.y)>=4)&&
+        !offsets.some(([x,y])=>s.tiles[t.y+y]?.[t.x+x]?.structure?.type==='door'));
+      if(spot)lamps.push(spot);
+    }
+    if(lamps.length)return [...path.filter(t=>!paved(t)&&clear(t)).map(t=>asCell(t,'wood_floor')),
+      ...lamps.map(t=>asCell(t,'torch'))];
+  }
+}
+function stepLane(s:GameState){
+  const lane=s.lanternLane;
+  if(!laneGrant(s)||lane?.hall?.completed!=null||(laneChecks.get(s)??0)>s.gameTime)return;
+  const pending=lane?.hall??lane;
+  laneChecks.set(s,s.gameTime+(pending&&pending.completed==null?1:6));
+  if(pending){
+    const q=laneProgress(s,pending);
+    if(!q||q.done<q.total)return;
+    if(pending.completed==null){
+      const anchor=pending.orders.find(c=>c.structure===(lane?.hall?'horseshoe_pin':'torch'))!;
+      if(!anchor||lane?.hall&&!isTileEnclosed(s,anchor.x,anchor.y))return;
+      pending.completed=s.gameTime;
+      const actor=s.tiles[anchor.y][anchor.x].structure?.history?.builtById;
+      if(actor)emitLiving(s,{kind:'effect',actor,plan:laneTag,decision:pending.decision,action:'build',
+        text:lane?.hall?'The games hall is open for evening matches.':'Torches now light the walk between homes.',
+        x:anchor.x,y:anchor.y,before:'Paid orders',after:lane?.hall?'Games hall':'Lit boardwalk'});
+      return;
+    }
+    if(s.gameTime-pending.completed<20||!Number.isFinite(pending.completed))return;
+  }
+  if(s.neighborhood&&(!s.neighborhood.completed||!progress(s,s.neighborhood)?.ready))return;
+  const a=s.autonomy!,idx=getColonyIndex(s),residents=s.pawns.filter(p=>p.faction==='colony'&&!p.dead);
+  if(residents.length<5||idx.shelteredBeds<residents.length||!idx.structureCounts.table||
+    s.resources.meal<residents.length*2||idx.blueprints.length||unsafe(s)||s.weaponOrders?.items?.length||
+    s.productionQueue?.orders?.length||s.pawns.some(p=>p.sewingRequest)||
+    idx.damagedStructures.some(t=>t.structure&&t.structure.hp<t.structure.maxHp*.5)||
+    a.projects.some(p=>p.status==='building'||p.status==='gathering'||p.status==='proposed'||p.pledge?.repair||
+      p.status==='blocked'&&['dorm','campfire','farm'].includes(p.goal)))return;
+  const radius=a.policy.radius,surplus=s.resources.wood-Math.max(60,a.policy.reserve,a.policy.woodTarget);
+  if(surplus<(lane?90:8))return;
+  const doors=(idx.structureTiles.door??[]).filter(d=>s.tiles[d.y-2]?.[d.x]?.structure?.type==='bed'&&
+    isTileEnclosed(s,d.x,d.y-2)&&withinArea(s,d,radius)).slice(0,8);
+  if(doors.length<2)return;
+  let orders:Cell[]|undefined;
+  if(!lane)orders=laneRoute(s,doors,radius);
+  else if(!idx.structureCounts.horseshoe_pin){
+    for(const d of doors){
+      const site=findPlot(s,d,radius);
+      if(!site||site.trees.length)continue;
+      const layout=cells(site,site.walk.filter(t=>!paved(s.tiles[t.y][t.x])));
+      if(layout.some(t=>s.tiles[t.y][t.x].terrain==='rich_soil'||!withinArea(s,t,radius)))continue;
+      // Reuse the vetted cabin footprint with accessible recreation instead
+      // of another bed. The pin and torch are both walkable.
+      orders=layout.map(c=>c.structure==='bed'?asCell(c,'horseshoe_pin'):c);
+      break;
+    }
+  }
+  if(!orders?.length||orders.length>32)return;
+  const cost=orders.reduce((sum,c)=>sum+(STRUCTURES[c.structure].cost.wood??0),0);
+  if(!(surplus>=cost))return;
+  const worker=residents.find(p=>availableForAssignment(s,p)&&!p.drafted&&p.roles.builder&&p.priorities?.builder!==0&&
+    p.mentalBreakUntil<=s.gameTime&&canColonyReach(s,p.x,p.y,orders![0].x,orders![0].y));
+  if(!worker)return;
+  const placed:Cell[]=[];
+  for(const c of orders){
+    if(!applyToolAtTile(s,c.x,c.y,{category:'build',structure:c.structure},true)){
+      for(const t of placed)applyToolAtTile(s,t.x,t.y,{category:'orders',action:'cancel'},true);
+      return;
+    }
+    s.tiles[c.y][c.x].blueprint!.projectId=laneTag;placed.push(c);
+  }
+  const decision=emitLiving(s,{kind:'decision',actor:worker.id,plan:laneTag,action:'build',
+    x:orders[0].x,y:orders[0].y,text:'Set aside '+cost+' wood for '+(lane?'a shared games hall.':'a lit walk between homes.'),
+    choice:lane?'Games hall':'Lantern Lane',why:'Everyone has shelter and meals are stocked.'});
+  const receipt={orders,decision,paid:cost};
+  if(lane)lane.hall=receipt;else s.lanternLane=receipt;
 }

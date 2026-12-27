@@ -2,6 +2,7 @@ import { fieldMandate, fieldOutlook } from './fieldExpansion';
 import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
 import { neighborhoodDemand, preferPlotTimber } from './neighborhood';
+import { housingPlot } from './projectSites';
 import { reviewMiningPermission } from './readiness';
 import { kitchenOpportunity, checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
@@ -257,27 +258,49 @@ function woodTarget(s: GameState) {
     Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s)) : policy.woodTarget;
 }
 
+function mayPrepare(s:GameState) {
+  const pol=policyFor(s);
+  return s.autopilot?.enabled && handsFreeActive(s) && !s.autonomy?.withdrawn?.dorm &&
+    !s.autonomy?.withdrawn?.wood && mode(pol,'dorm')==='delegate' && mode(pol,'wood')==='delegate';
+}
+
 function quote(s: GameState, p: Project) {
   const { radius, reserve } = policyFor(s);
   const { goal } = p;
+  let prep:ReturnType<typeof housingPlot>;
+  delete p.clearance;
   if (goal === 'dorm') {
     const missing = missingBeds(s);
     p.housing = missing <= 2 && findSites(s, 'bed', radius).length ? 'bed' : missing === 1 ? 'cabin' : undefined;
+    if(p.housing!=='bed' && mayPrepare(s) && !findSites(s,p.housing??'dorm',radius).length){
+      const trees=woodRoutes(s,radius);
+      prep=housingPlot(s,p.housing??'dorm',radius,trees);
+      // A single cabin still gets someone off the ground if the larger
+      // dorm would sever the only route into or out of camp.
+      if(!prep && !p.housing){
+        prep=housingPlot(s,'cabin',radius,trees);
+        if(prep)p.housing='cabin';
+      }
+      if(prep?.plots.length)p.clearance={session:s.living!.sessions,plots:prep.plots};
+    }
   }
   p.total = cells(p).length;
   p.cost = projectCost(p);
   if (goal !== 'wood') {
     p.target = p.cost.wood ? p.cost.wood + reserve : 0;
-    p.sites = findSites(s, p.housing ?? goal, radius);
-    if (!p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
+    p.sites = prep?[prep.site]:findSites(s, p.housing ?? goal, radius);
+    if (prep || !p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
     else if (!p.sites.some((pt) => same(pt, p.site!))) p.sites.unshift(p.site);
   }
   const restocking = goal === 'wood' && handsFreeActive(s) && p.supplySession === s.living?.sessions &&
     mode(policyFor(s), 'wood') === 'delegate';
   if (restocking) p.target = woodTarget(s);
   let count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
+  if(prep)count=Math.max(count,prep.trees.length);
   const routes = count ? woodRoutes(s,radius) : [];
-  p.trees = (restocking ? preferPlotTimber(s,routes) : routes).slice(0,count);
+  const preferred=prep ? [...prep.trees,...routes.filter(t=>!prep!.trees.some(o=>same(t,o)))] :
+    restocking ? preferPlotTimber(s,routes) : routes;
+  p.trees = preferred.slice(0,count);
   // A policy target is a goal, not a minimum shipment. If only one safe
   // tree remains, use it. Explicit and construction quotes stay all-or-none.
   if (restocking && p.trees.length && p.trees.length < count) {
@@ -311,6 +334,9 @@ function quote(s: GameState, p: Project) {
           (count === 1 && p.trees.length && getColonyIndex(s).structureCounts.campfire
             ? 'One tree gets us a dorm by the fire.'
             : 'Can we build a dorm?');
+  if(prep?.plots.length) p.reason='No clear plot. '+(prep.trees.length?'Cut '+prep.trees.length+
+    (prep.trees.length===1?' tree':' trees')+' for the '+projectLabel(p,true).toLowerCase()+'. ':'')+
+    (prep.plots.length>prep.trees.length?'Pick ripe berries as we build.':'Check the site again before building.');
   p.blocked =
     projectDanger(s,p,danger(s)) || priorityBlock(s,goal) ||
     (goal==='stove' && handsFreeActive(s) && mode(policyFor(s),goal)==='delegate' && !kitchenOpportunity(s)
@@ -413,6 +439,7 @@ function release(s: GameState, p: Project, keep: Point[] = []) {
 }
 
 function invalidate(s: GameState, p: Project, reason: string) {
+  if(p.clearance)stopProjectTrips(s,p,'takeover');
   release(s, p);
   p.decision = undefined;
   p.permissionId = undefined;
@@ -495,7 +522,18 @@ function advance(s: GameState, p: Project) {
     (p.decision === 'delegate' && mode(pol, p.goal) !== 'delegate')
   )
     return invalidate(s, p, 'Permission changed. Review the plan.');
-  const count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
+  const plot=p.clearance;
+  let count = Math.max(0, Math.ceil((p.target - s.resources.wood) / TREE_WOOD));
+  if(plot){
+    const reviewed=p.site && mayPrepare(s) && plot.session===s.living?.sessions &&
+      housingPlot(s,p.housing==='cabin'?'cabin':'dorm',pol.radius,woodRoutes(s,pol.radius),p.site);
+    if(!reviewed || reviewed.plots.some(t=>!plot.plots.some(o=>same(t,o))) ||
+        reviewed.trees.some(t=>!p.trees.some(o=>same(t,o))))
+      return invalidate(s,p,'Plot or permission changed. Checking the work area.');
+    if(reviewed.plots.length<plot.plots.length && !reviewed.trees.length)
+      return invalidate(s,p,'Trees cleared. Checking the site and new timber balance.');
+    count=Math.max(count,reviewed.trees.length);
+  }
   // A crisis suspends only this plan's own marks. Re-open the same safe trees,
   // never an unapproved replacement, once the danger has passed.
   const remaining = p.trees.filter(
@@ -503,7 +541,7 @@ function advance(s: GameState, p: Project) {
       get(s, pt)?.natural === 'tree' &&
       (get(s, pt).designation === 'chop' || p.suspended?.some((x) => same(x, pt)))
   );
-  if(count && p.suspended && p.lastCutter && p.trees.length===1 && remaining.length===1 &&
+  if(!plot && count && p.suspended && p.lastCutter && p.trees.length===1 && remaining.length===1 &&
       candidates(s,'grower').some(c=>c.id===p.lastCutter) && handsFreeActive(s)){
     const next=learnedTimberRoute(s,p,woodRoutes(s,pol.radius));
     if(next){
@@ -519,7 +557,7 @@ function advance(s: GameState, p: Project) {
   const crew = candidates(s, count || p.goal==='farm' ? 'grower' : 'builder');
   if (handsFreeActive(s) && p.pledge?.task===(count?'chop':p.goal==='farm'?'sow':'build'))
     crew.sort((a,b)=>Number(b.id===p.pledge!.assigned)-Number(a.id===p.pledge!.assigned));
-  if (p.goal !== 'wood' && (!p.site || !validSite(s, p.housing ?? p.goal, p.site, pol.radius)))
+  if (p.goal !== 'wood' && (!p.site || (!plot && !validSite(s, p.housing ?? p.goal, p.site, pol.radius))))
     return invalidate(s, p, 'Site changed. Review the new location.');
   if (count) {
     if (!crew.length) return invalidate(s, p, 'Waiting for a woodcutter.');
@@ -574,6 +612,7 @@ function advance(s: GameState, p: Project) {
     bp.projectId = p.id;
   }
   p.paid = true;
+  delete p.clearance;
   for (const other of data(s).projects) if (other !== p) other.retryAt = other.deferred ? other.retryAt : 0;
   p.status = 'building';
   p.woodLeft = Math.floor(s.resources.wood);
@@ -628,6 +667,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
     return p.blocked ?? (p.paid ? 'Construction resumed.' : 'Review the plan.');
   }
   if (action === 'move' && p.status === 'gathering' && p.goal !== 'wood' && p.site) {
+    if(p.clearance)return 'Cancel plot clearing before choosing another site.';
     const { radius } = policyFor(s);
     const sites = findSites(s, p.housing ?? p.goal, radius);
     const next = sites[(sites.findIndex((pt) => same(pt, p.site!)) + 1) % sites.length];
@@ -690,11 +730,12 @@ export function setPolicy(s: GameState, patch: Partial<Policy>) {
   for (const p of a.projects) {
     if (['used', 'operational', 'cancelled'].includes(p.status)) continue;
     const next = mode(pol, p.goal);
-    const changed = mode(prev, p.goal) !== next;
+    const changed = mode(prev, p.goal) !== next || !!p.clearance && mode(prev,'wood')!==mode(pol,'wood');
     const limits =
       prev.radius !== pol.radius ||
       (p.goal === 'wood' ? prev.woodTarget !== pol.woodTarget : prev.reserve !== pol.reserve);
     if (!changed && !limits) continue;
+    if(p.clearance)stopProjectTrips(s,p,'takeover');
     if (p.goal === 'wood' && prev.woodTarget !== pol.woodTarget) p.target = pol.woodTarget;
     const outside =
       p.paid &&

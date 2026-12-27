@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdvice,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel } from '../game/ai/adviser';
+import { acceptLiveAdvice,planningBrief,adoptFocus,focusLabel,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
@@ -41,30 +41,31 @@ export function tickPhone(s:GameState){
   x.next=performance.now()+2400;
   const wait=adviceHold(s);
   if(wait){x.message=wait;return true}
-  const brief=briefFor(s);
-  if(brief.meals<brief.crew*2||brief.wood<(s.autonomy?.policy.reserve??0)){
-    x.message='Local AI is protecting food and wood reserves.';return true;
-  }
+  const direct=briefFor(s);
+  const strategy=direct.options.length<2||direct.meals<direct.crew*2||
+      direct.wood<(s.autonomy?.policy.reserve??0)?planningBrief(s):undefined;
+  const brief=strategy?.brief??direct;
   if(brief.options.length<2){
-    x.message=brief.options.length?'Only one job is open ('+brief.options[0].job+'). The leader needs a second option.':
-      'No open jobs to compare. Local AI continues until two safe jobs are available.';return true
+    x.message='No choice between work roles. Check who is on duty and which roles are enabled.';return true
   }
   const req=x.pending=new AbortController();
-  const body={...brief,model:x.leader,...(x.crew==='local'?{}:{members:x.crew,crewOptions:crewFor(s,brief)})};
+  const body={...brief,model:x.leader,...(strategy?{planning:true}:{}),
+    ...(x.crew==='local'?{}:{members:x.crew,crewOptions:strategy?.profiles??crewFor(s,brief)})};
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
     !s.gameOver&&!s.victory&&!document.hidden;
   const reserve=()=>{if(!active()||x.used>=limit)return false;x.used++;return true};
-  x.message='Comparing '+brief.options.map(o=>o.job).join(', ')+'…';
+  x.message=(strategy?'Planning the next shifts · ':'Comparing ')+brief.options.map(o=>o.job).join(', ')+'…';
   x.next=performance.now()+x.interval;
   const timer=setTimeout(()=>req.abort(),60000);
   const request=x.kind==='API'?requestPhoneOpenAI(x.key,body,req.signal,reserve):
     requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
-    const accepted=active()&&acceptLiveAdvice(s,brief,a.choice,a.reason,a.worker);
+    const assignee=strategy&&active()?adoptFocus(s,brief,a.choice,a.reason,a.worker):undefined;
+    const accepted=strategy?!!assignee:active()&&acceptLiveAdvice(s,brief,a.choice,a.reason,a.worker);
     const crewModel=a.worker!==undefined?body.members:'Local AI';
     x.result=accepted?'Leader · '+body.model+' chose '+brief.options[a.choice].job+
-      '. Crew · '+crewModel+' · '+(adviceLabel(s)?.split(' · ')[0]??'resident')+'.':undefined;
+      '. Crew · '+crewModel+' · '+(assignee??adviceLabel(s)?.split(' · ')[0]??'resident')+'.':undefined;
     x.message=accepted?a.reason+(a.workerReason?' '+a.workerReason:
       a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':''):'Conditions changed. Local AI kept control.';
   }).catch((e:unknown)=>{
@@ -238,7 +239,8 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       <div className="border-t border-white/15 pt-2 space-y-1">
         <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
         <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
-        {link.result&&<p className="break-words" data-testid="shift-result">{link.result}</p>}
+        {link.result&&<p className="break-words" data-testid="shift-result"><strong>Last decision</strong><br/>{link.result}</p>}
+        {focusLabel(s)&&<p className="text-[#b6e9d6]">{focusLabel(s)}</p>}
         {link.pending?<p>Asking your models…</p>:link.used>0&&link.used<limit&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
       </div>
       <button className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
@@ -250,7 +252,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
         </select>
       </label>
-      <p className="text-[#bfcdcd]">The leader compares safe jobs. Crew picks between eligible workers. Local AI handles emergencies and carries out the work.</p>
+      <p className="text-[#bfcdcd]">The leader compares safe jobs or sets a work priority for up to three game days. Crew chooses a qualified resident when there is a choice. Local AI handles emergencies and carries out the work.</p>
       <p className="text-xs">Up to 6 calls per session. One for the leader and one if crew has a choice. Sends stock totals, job options and anonymous worker scores.</p>
       <p>{kind==='API'?'Uses your paid OpenAI API balance.':'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}

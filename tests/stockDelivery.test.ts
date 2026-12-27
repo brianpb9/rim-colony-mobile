@@ -1,7 +1,8 @@
 import {changeWorkGear, clothStock, requestLayer, saveStraw, startTailoring, stepTailoring, tailoringOrder, type Pattern} from '../src/game/character/wardrobe';
 import {canDispatch,deliveryStatus,reconcileDeliveries,stockDeliveryChoice,stepStockDelivery} from '../src/game/ai/stockDelivery';
 import {placeBatch,workshop,workshopChoice,stepBatch} from '../src/game/ai/workshop';
-import {stepSimulation} from '../src/game/engine';
+import {equipColonistWeapon,stepSimulation} from '../src/game/engine';
+import {cancelWeaponOrder,fitBonus,fitsFor,queueWeapon,startWeaponOrder,stepWeaponOrder,weaponQueue} from '../src/game/ai/weaponOrders';
 import {createInitialGameState,generateStartingCrew} from '../src/game/mapGen';
 import {markGridDirty} from '../src/game/colonyIndex';
 import {applyZones,changeZone,undoZone} from '../src/game/zones';
@@ -131,6 +132,50 @@ export function runStockDeliveryTests(){
       run(s,600);
       check(clothStock(s).cloth===1 && !clothStock(s).fiber && !s.stockDelivery!.items.length,'one woven cloth after physical delivery');
     }
-    return {assertions,detail:'Physical sewing and forge deliveries, worker claims, stockpile changes, interruption, reload and local fallback'};
+    {
+      const s=camp(),[smith,porter]=s.pawns;
+      s.weaponStash={knife:1};
+      smith.weapon=porter.weapon='fists';
+      smith.mood=98;smith.skills.construction=12;
+      check(queueWeapon(s,'knife',true) && startWeaponOrder(s,smith,1),'fitted blade claimed at forge');
+      for(let n=0;n<700 && smith.job.type==='craft_weapon';n++)stepWeaponOrder(s,smith,1/30,1);
+      const pack=s.stockDelivery!.items[0];
+      check(!weaponQueue(s).length && pack.weapon?.points===6 && pack.weapon.maker===smith.name &&
+        s.resources.steel===13 && s.weaponStash.knife===1 && !fitsFor(s,'knife').length,'paid precision finish held exclusively in parcel');
+      check(!cancelWeaponOrder(s,1) && queueWeapon(s,'knife') && cancelWeaponOrder(s,2) &&
+        s.stockDelivery!.items[0]===pack && s.resources.steel===13,'another cancelled instruction cannot take the completed piece');
+      const damaged=reload(s);
+      damaged.weaponOrders!.serial=0;
+      check(!stockDeliveryChoice(damaged,damaged.pawns[1]) && deliveryStatus(damaged)[0].includes('mismatch') &&
+        damaged.weaponStash?.knife===1,'unmatched parcel in a damaged save cannot create a weapon');
+      check(equipColonistWeapon(s,smith.id,'knife',true) && !fitBonus(s,smith) &&
+        !equipColonistWeapon(s,porter.id,'knife',true),'older stock can be worn without stealing the grade');
+      for(let n=0;n<400&&!pack.carrier;n++)run(s,1);
+      check(pack.carrier===porter.id && pack.targetX===site.x && !fitsFor(s,'knife').length,'hauler physically picks up the fitted blade');
+      const fresh=reload(s),[owner,courier]=fresh.pawns;
+      fresh.stockDelivery!.items.push({...structuredClone(pack),id:'duplicate',carrier:undefined});
+      courier.drafted=true;
+      reconcileDeliveries(fresh);
+      check(!fresh.stockDelivery!.items[0]?.carrier && !fresh.weaponStash?.knife && !fitBonus(fresh,owner),'draft drops saved weapon without credit');
+      courier.drafted=false;
+      run(fresh,620);
+      check(!fresh.stockDelivery!.items.length && fresh.weaponStash?.knife===1 && fitsFor(fresh,'knife')[0]?.maker===owner.name &&
+        fitsFor(fresh,'knife')[0].points===6 && !fitBonus(fresh,owner),'one physical weapon and its original mark arrive together');
+      check(equipColonistWeapon(fresh,courier.id,'knife',true) && fitBonus(fresh,courier)===.06 &&
+        !fitBonus(fresh,owner) && !fresh.weaponStash?.knife,'only the wearer receives the precision grade');
+      run(fresh,45);
+      check(!fresh.weaponStash?.knife && fitsFor(fresh,'knife').length===1 && fresh.resources.steel===13,'stale job cannot duplicate a fitted item');
+    }
+    {
+      const s=camp();
+      s.weaponStash={};
+      s.tiles[15][15].structure={type:'table',hp:100,maxHp:100};
+      markGridDirty(s);
+      check(queueWeapon(s,'knife') && queueWeapon(s,'knife'),'two routine table orders');
+      run(s,1350);
+      check(!weaponQueue(s).length && !s.stockDelivery?.items.length && s.weaponStash?.knife===2 &&
+        !fitsFor(s,'knife').length && s.resources.steel===1,'ordinary AI completes two standard orders and deliveries');
+    }
+    return {assertions,detail:'Physical sewing and forge deliveries, fitted armory custody, stockpile changes, interruption, reload and local fallback'};
   }finally{Math.random=prev}
 }
