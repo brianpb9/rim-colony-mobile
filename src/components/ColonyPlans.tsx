@@ -1,5 +1,12 @@
 import {ColonyTarget} from './ColonyTarget';
-import {WorkshopReport} from './WorkshopReport';
+import {
+  WorkshopReport,
+  summarizeColonyIdle,
+  summarizeForemanRow,
+  summarizePowerGrid,
+  summarizeWarehouseStorage,
+} from './WorkshopReport';
+import { foremanReport } from '../game/ai/jobForeman';
 import { fieldMandate, fieldOutlook } from '../game/ai/fieldExpansion';
 import { handsFreeActive, endHandsFree, setLivingEnabled } from '../game/ai/living';
 import { eventInbox } from '../game/ai/handsFree';
@@ -390,10 +397,151 @@ function ProjectDetails({state, project: p, onMove, treeIndex, onInspect, ...act
         {' '}{facts.shiftNote ?? 'Settlers choose free beds at bedtime.'}
       </p>}
       {p.goal==='table' && <p className="rp-note">Each diner gets a separate place and +4 mood. Urgent repairs come first.</p>}
+      {(p.goal === 'solar_panel' || p.goal === 'battery' || p.goal === 'stove' || p.goal === 'heater') && (() => {
+        const power = summarizePowerGrid(state);
+        return (
+          <p className="rp-note" data-testid="plan-power-status">
+            <strong>Power grid · {power.stageLabel}</strong> · {power.benefitLine}.
+            {power.blocker ? ` Blocker: ${power.blocker}` : ''}
+          </p>
+        );
+      })()}
       {p.decision && <p className="rp-note">
         {p.decision === 'delegate' ? 'Authorized by colony policy.' : 'Approved by you.'}
       </p>}
     </>
+  );
+}
+
+function OperationsBrief({
+  state,
+  onFollow,
+  onLocate,
+}: {
+  state: GameState;
+  onFollow: (id: string) => void;
+  onLocate: (x: number, y: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const power = summarizePowerGrid(state);
+  const storage = summarizeWarehouseStorage(state);
+  const idle = open ? summarizeColonyIdle(state) : null;
+  const orders = open ? foremanReport(state).map((row) => summarizeForemanRow(state, row)) : [];
+
+  return (
+    <details
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+      data-testid="colony-ops-brief"
+      className="mt-2 rounded-xl border border-white/10 bg-[#10181d]/70 px-3"
+    >
+      <summary className="min-h-[44px] py-3 font-bold cursor-pointer text-[#ffcb75]">
+        Operations &amp; Foreman · {power.stageLabel} · {storage.badge}
+      </summary>
+      {open && idle && (
+        <div className="pb-3 space-y-2 text-xs leading-snug">
+          <div className="rounded-lg bg-black/25 p-2 break-words" data-testid="plans-power-brief">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-[#ffcb75]">Power Grid</strong>
+              <span className="font-semibold text-[#bec9cd]">{power.stageLabel}</span>
+            </div>
+            <p className="mt-0.5 rf-nums text-[#fff9f0]">{power.metricsLine}</p>
+            <p className="text-[#b0e3d4]">{power.benefitLine}</p>
+            {power.blocker && <p className="text-[#ffcb75] mt-0.5">Blocker: {power.blocker}</p>}
+            {power.recovery && power.blocker && <p className="text-[#bec9cd]">Next step: {power.recovery}</p>}
+          </div>
+
+          <div className="rounded-lg bg-black/25 p-2 break-words" data-testid="plans-storage-brief">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-[#ffcb75]">Warehouse Storage</strong>
+              <span className={`font-semibold rf-nums ${storage.tone === 'warn' ? 'text-[#ffcb75]' : 'text-[#86d9a8]'}`}>
+                {storage.badge}
+              </span>
+            </div>
+            <p className="mt-0.5 rf-nums text-[#fff9f0]">{storage.headline}</p>
+            <p className="text-[#bec9cd]">{storage.detailLine}</p>
+          </div>
+
+          <div className="rounded-lg bg-black/25 p-2 break-words" data-testid="plans-idle-brief">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-[#ffcb75]">Crew Idle Watch</strong>
+              <span className={`font-semibold ${idle.tone === 'warn' ? 'text-[#ffcb75]' : 'text-[#86d9a8]'}`}>
+                {idle.tone === 'warn' ? 'Attention' : 'Healthy'}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[#fff9f0]">{idle.headline}</p>
+            {idle.flaggedRows.length > 0 && (
+              <div className="mt-1.5 space-y-1.5">
+                {idle.flaggedRows.map((row) => (
+                  <div key={row.pawnId} className="flex items-center justify-between gap-2 border-t border-white/10 pt-1.5">
+                    <span className="min-w-0 text-[#ffcb75]">
+                      <strong>{row.name}</strong> · {row.reason} · Next {row.nextReviewLabel}
+                    </span>
+                    <button
+                      type="button"
+                      className="rp-secondary shrink-0 min-h-[44px] min-w-[44px]"
+                      onClick={() => onFollow(row.pawnId)}
+                    >
+                      Follow
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-lg bg-black/25 p-2 break-words space-y-1.5" data-testid="plans-foreman-brief">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-[#ffcb75]">Foreman Queue</strong>
+              <span className="rf-nums text-[#bec9cd]">
+                {orders.length} {orders.length === 1 ? 'order' : 'orders'}
+              </span>
+            </div>
+            {orders.length === 0 ? (
+              <p className="text-[#bec9cd]">No manual build or bench orders queued.</p>
+            ) : (
+              orders.map((order, idx) => (
+                <div key={idx} className="border-t border-white/10 pt-1.5 space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <strong className="text-[#fff9f0]">
+                      {order.workerLabel} · {order.title}
+                    </strong>
+                    <span className="text-[#b0e3d4] shrink-0">{order.statusLabel}</span>
+                  </div>
+                  <p className="rf-nums text-[#b0e3d4]">
+                    {order.progressPct}%{!order.blockerReason || order.blockerReason !== order.reason ? ` · ${order.reason}` : ''}
+                  </p>
+                  {order.blockerReason && <p className="text-[#ffcb75]">Blocker: {order.blockerReason}</p>}
+                  <p className="text-[#bec9cd]">Backup: {order.backupLabel ?? 'None available'}</p>
+                  <p className="text-[#94aeb5] rf-nums">Next review: {order.nextReviewLabel}</p>
+                  {(order.workerId || (order.x != null && order.y != null)) && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {order.workerId && (
+                        <button
+                          type="button"
+                          className="rp-secondary min-h-[44px] min-w-[44px]"
+                          onClick={() => onFollow(order.workerId!)}
+                        >
+                          Follow {order.workerLabel}
+                        </button>
+                      )}
+                      {order.x != null && order.y != null && (
+                        <button
+                          type="button"
+                          className="rp-secondary min-h-[44px] min-w-[44px]"
+                          onClick={() => onLocate(order.x!, order.y!)}
+                        >
+                          Locate
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -569,6 +717,7 @@ export function PlanSheet({state, onChange, onClose, onFocus, onPreview, onLocat
                   <button type="button" className="rp-link" onClick={() => act('takeover')}>Take Over</button>}
                 <button type="button" className="rp-subtle" onClick={() => act('cancel')}>Cancel Plan</button>
               </div>}
+              <OperationsBrief state={state} onFollow={onFollow} onLocate={onLocate} />
               <details>
                 <summary className="min-h-[44px] py-3 font-bold cursor-pointer">Request another plan</summary>
               {(['dorm', 'table', 'desk','campfire','farm','solar_panel','battery','heater','sandbag','stove'] as const).map(kind => !projects.some(item => item.goal === kind) &&

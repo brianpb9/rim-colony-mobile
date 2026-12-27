@@ -1,6 +1,7 @@
 import { professionOf, limitationOf } from '../game/crew';
 import { recovering, rescueLabel, urgentPatient } from '../game/ai/rescue';
-import { explainWhyNotWorking } from '../game/ai/utility';
+import { summarizeColonistExplainability } from './WorkshopReport';
+export { summarizeColonistExplainability } from './WorkshopReport';
 import { focusProject } from '../game/ai/projects';
 import { isProjectJob, watchActivity } from './WatchBar';
 import { projectLabel } from '../game/ai/planTypes';
@@ -151,10 +152,10 @@ function workContext(state: GameState, pawn: Pawn) {
   const project = state.autonomy?.projects.find(p=>isProjectJob(pawn,p)) ?? focusProject(state);
   const assigned = project && (isProjectJob(pawn, project) || project.ownerId === pawn.id ||
     project.crew?.includes(pawn.id)) ? project : undefined;
-  const choice = pawn.lastDecisionTrace?.find(t => t.chosen && t.jobType === pawn.job.type);
-  const interrupted = pawn.downed || pawn.drafted || pawn.mentalBreakUntil > state.gameTime;
-  const why = (!interrupted && choice?.reason) ||
-    (interrupted || pawn.job.type === 'idle' ? explainWhyNotWorking(state, pawn)[0] : 'Following current orders');
+  const projectBlocked = assigned?.blocked || (assigned?.status === 'paused' ? 'Project on hold' : undefined);
+  const explain = summarizeColonistExplainability(state, pawn, projectBlocked);
+  const interrupted = explain.isInterrupted;
+  const why = explain.currentReason;
   const title = assigned && projectLabel(assigned, true);
   let next = 'Recheck needs and priorities';
   if (interrupted) next = pawn.drafted ? 'Tap an enemy or a destination' : 'Recover';
@@ -169,11 +170,10 @@ function workContext(state: GameState, pawn: Pawn) {
   else if (assigned?.status === 'operational') next = assigned.goal === 'dorm' ? 'Rest when tired' :
     assigned.goal==='table' ? 'Eat when hungry' : assigned.goal==='desk'?'Research when scheduled':'Recheck needs and priorities';
   else if (pawn.path.length) next = 'Reach the destination';
-  const blocked = interrupted ? 'Routine work on hold' : assigned?.blocked ||
-    (assigned?.status === 'paused' ? 'Project on hold' : undefined);
+  const blocked = explain.blocker ?? (interrupted ? 'Routine work on hold' : undefined);
   const trust = state.autonomy?.projects.reduce((total, p) =>
     p.proposerId === pawn.id ? total + (p.trust ?? 0) : total, 0);
-  return { why, next, blocked, trust, assigned };
+  return { why, next, blocked, trust, assigned, explain };
 }
 
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
@@ -362,7 +362,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           <button
             type="button"
             onClick={() => onOpenFullProfile(pawn.id)}
-            className="shrink-0 rounded-xl overflow-hidden cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#E8AD55]"
+            className="shrink-0 min-h-[44px] min-w-[44px] rounded-xl overflow-hidden cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#E8AD55]"
             aria-label={`Open ${pawn.name}’s full profile`}
           >
             {portrait}
@@ -564,13 +564,32 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       )}
 
       {work && (
-        <section className="mt-2 text-sm leading-snug">
+        <section className="mt-2 text-sm leading-snug" data-testid="inspector-work-context">
           <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 px-1">
+            <dt className="text-[#AEC0C1]">Task</dt>
+            <dd data-testid="inspector-current-task" className="font-medium text-[#FFF9F0]">
+              {work.explain.currentTaskLabel}
+            </dd>
             <dt className="text-[#AEC0C1]">Why?</dt><dd className="first-letter:uppercase">{work.why}</dd>
             <dt className="text-[#AEC0C1]">Next</dt><dd>{work.next}</dd>
             {work.blocked && <>
               <dt className="text-[#BEC9CD]">Blocked by</dt>
-              <dd className="text-[#FFCB75]">{work.blocked}</dd>
+              <dd data-testid="inspector-blocker" className="text-[#FFCB75]">{work.blocked}</dd>
+            </>}
+            {work.explain.backupLabel && <>
+              <dt className="text-[#AEC0C1]">Backup</dt>
+              <dd data-testid="inspector-backup-worker" className="text-[#D4E4E7]">{work.explain.backupLabel}</dd>
+            </>}
+            <dt className="text-[#AEC0C1]">Review</dt>
+            <dd data-testid="inspector-next-review" className="rf-nums text-[#AEC0C1]">
+              {work.explain.nextReviewLabel}
+              {work.explain.avoidableIdleNote ? ` · ${work.explain.avoidableIdleNote}` : ''}
+            </dd>
+            {work.explain.previousDecision && <>
+              <dt className="text-[#8FA3A8]">Previous</dt>
+              <dd data-testid="inspector-previous-decision" className="text-[#8FA3A8] text-xs">
+                {work.explain.previousDecision}
+              </dd>
             </>}
             {!!work.trust && <>
               <dt className="text-[#AEC0C1]">Trust</dt>

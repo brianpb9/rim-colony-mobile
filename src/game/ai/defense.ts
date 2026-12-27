@@ -270,10 +270,11 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
     return value;
   };
   const trapPenalty = (r: typeof origin, pos: Point) => {
-    if (r.near >= 8) return 0;
+    if (r.near >= 16) return 0;
+    const close = r.near < 8;
     let pen = 0;
-    if (isTileEnclosed(s, pos.x, pos.y)) pen -= 4.5;
-    if (openExits(s, Math.floor(pos.x), Math.floor(pos.y)) <= 1) pen -= 3.5;
+    if (isTileEnclosed(s, pos.x, pos.y)) pen -= close ? 4.5 : 2.2;
+    if (openExits(s, Math.floor(pos.x), Math.floor(pos.y)) <= 1) pen -= close ? 3.5 : 1.6;
     return pen;
   };
   const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .32;
@@ -303,7 +304,9 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       visited.add(key);
       const next = {x:x+.5, y:y+.5};
       const r = risk(next);
-      const allowedExposure = support && (!r.shot || r.cover <= 0) ? Math.max(1, origin.exposed) : maxExposure;
+      // Allow support defenders to step briefly around a wall corner during BFS transit
+      // while still requiring a covered firing position (line 310) as the final destination.
+      const allowedExposure = support && (!r.shot || r.cover <= 0) ? Math.max(2.0, origin.exposed) : maxExposure;
       if (r.exposed > allowedExposure + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});

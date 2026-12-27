@@ -38,6 +38,21 @@ import {
   setSpeechBubble,
 } from '../social/social';
 import { sound } from '../sound';
+import {
+  EchoColonyRecordWithCalendar,
+  evaluateEchoAidRequest,
+  getEchoAidCooldownStatus,
+  getWorldDay,
+  stampEchoWorldCalendar,
+  syncWorldDay,
+} from './worldCalendar';
+import {
+  applyExpeditionReturnLogistics,
+  debitExpeditionProvisions,
+  ExpeditionProvisionOptions,
+  recordExpeditionSiteAction,
+  stepWorldSiteEvolution,
+} from './expeditionLogistics';
 
 const MIN_MARKET_MULT = 0.82;
 const MAX_MARKET_MULT = 1.25;
@@ -785,6 +800,9 @@ export function stepLivingWorldDay(
   if (!state.worldNews) state.worldNews = [];
   if (!state.marketMultipliers) state.marketMultipliers = {};
 
+  // Synchronize persistent World Day calendar (RF-026)
+  syncWorldDay(state);
+
   // Update Season & Year
   const prevSeason = state.season ?? 'spring';
   const { season, year } = getSeasonForDay(state.day);
@@ -847,6 +865,9 @@ export function stepLivingWorldDay(
   // Advance autonomous Echo Colonies once per day (idempotent per day)
   tickEchoColonies(state);
 
+  // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
+  stepWorldSiteEvolution(state);
+
   // Echo Colony friendly supply drop ONLY from thriving, living, allied Echo Colonies with real surplus!
   if (state.day % 3 === 0 && state.echoColonies && state.echoColonies.length > 0) {
     const donor = state.echoColonies.find((ec) => {
@@ -854,7 +875,7 @@ export function stepLivingWorldDay(
       if (ec.goodwill < 35) return false;
       const edicts = (ec.edicts ?? []) as string[];
       if (edicts.includes('martial_law') && ec.goodwill < 50) return false;
-      if (ec.lastAidDay !== undefined && state.day - ec.lastAidDay < 4) return false;
+      if (getEchoAidCooldownStatus(state, ec).onCooldown) return false;
       const sp = ensureEchoStockpile(ec);
       return sp.silver >= 50 || (sp.meal >= ec.population * 3 + 3 && sp.steel >= 15);
     });
@@ -869,6 +890,7 @@ export function stepLivingWorldDay(
         sp.silver -= sendSilver;
         sp.meal -= sendMeal;
         donor.lastAidDay = state.day;
+        (donor as EchoColonyRecordWithCalendar).lastAidWorldDay = getWorldDay(state);
         state.resources.silver += sendSilver;
         state.resources.meal += sendMeal;
         const sentParts: string[] = [];
@@ -1202,7 +1224,8 @@ export function launchExpedition(
     title: string,
     detail: string,
     sev: 'info' | 'good' | 'warn' | 'danger'
-  ) => void
+  ) => void,
+  logisticsOptions?: ExpeditionProvisionOptions & { enforceRations?: boolean }
 ): boolean {
   if (!state.worldNodes) state.worldNodes = createWorldNodes(state.echoColonies);
   if (!state.activeExpeditions) state.activeExpeditions = [];
@@ -1270,6 +1293,27 @@ export function launchExpedition(
   if (validPawns.length !== pawnIds.length) return false;
 
   const expId = uid('exp');
+  let provisionNote = '';
+  if (
+    logisticsOptions &&
+    (logisticsOptions.enforceRations ||
+      logisticsOptions.allowUnprovisioned !== undefined ||
+      logisticsOptions.packMedkit !== undefined)
+  ) {
+    const prov = debitExpeditionProvisions(
+      state,
+      expId,
+      node.id,
+      validPawns.map((p) => p.id),
+      logisticsOptions
+    );
+    if (!prov.ok) {
+      pushAlertFn(state, 'Expedition Rations Required', prov.summary, 'warn');
+      return false;
+    }
+    provisionNote = ` ${prov.summary}`;
+  }
+
   const arc = state.campLife?.arc;
   const watch = arc?.watchBonus && validPawns.some(p => p.id === arc.guard);
   const travel = getExpeditionTravelEstimate(node.distanceDays, watch);
@@ -1296,7 +1340,7 @@ export function launchExpedition(
   pushAlertFn(
     state,
     `Expedition Departed: ${node.name}`,
-    `${validPawns.map((p) => p.name).join(', ')} headed out (~${travel.outboundHours}h outbound · ~${travel.roundTripHours}h round-trip).`,
+    `${validPawns.map((p) => p.name).join(', ')} headed out (~${travel.outboundHours}h outbound · ~${travel.roundTripHours}h round-trip).${provisionNote}`,
     'info'
   );
   return true;
@@ -1666,6 +1710,7 @@ export function stepExpeditions(
     } else if (exp.status === 'returning' && state.gameTime >= exp.returnsAt) {
       // Deliver physical cargo ONLY now that surviving scouts are back home!
       const cargoSummary = deliverPendingExpeditionCargo(state, exp);
+      const returnLogistics = applyExpeditionReturnLogistics(state, exp.id);
 
       // Return pawns to colony center!
       const cx = state.landing?.x ?? Math.floor(state.width / 2);
@@ -1769,9 +1814,12 @@ export function stepExpeditions(
         pushAlertFn(state, `Owed Life Fulfilled: ${savedName}'s Kin Rescued!`, reunionDetail, 'good');
       } else {
         sound.play('research');
-        const returnDetail = cargoSummary
+        const baseDetail = cargoSummary
           ? `${cargoSummary} ${exp.lootLog ?? ''}`.trim()
           : exp.lootLog || 'Your explorers arrived home safely!';
+        const returnDetail = returnLogistics.note
+          ? `${baseDetail} ${returnLogistics.note}`.trim()
+          : baseDetail;
         pushAlertFn(state, `Expedition Returned: ${exp.nodeName}!`, returnDetail, 'good');
       }
     } else {
@@ -2023,6 +2071,7 @@ export function resolveExpeditionChoice(
         team.forEach((p) => (p.hp = Math.max(30, p.hp - 14)));
         lootMsg = 'Skirmished with Bloodclaw guards and withdrew with +80 Silver packed for return.';
       }
+      recordExpeditionSiteAction(state, node.id, 'raid', passed, true, lootMsg);
     } else if (choiceId === 'sabotage') {
       addCargoRes('silver', passed ? 120 : 70);
       addCargoRes('steel', passed ? 40 : 25);
@@ -2030,10 +2079,12 @@ export function resolveExpeditionChoice(
       lootMsg = passed
         ? 'Sabotaged raider fuel depot! +18 Guild Goodwill; +120 Silver & +40 Steel packed for return.'
         : 'Damaged raider supplies: +10 Guild Goodwill; +70 Silver & +25 Steel packed for return.';
+      recordExpeditionSiteAction(state, node.id, 'sabotage', passed, !passed, lootMsg);
     } else {
       addCargoRes('silver', 95);
       addCargoRes('medicine', 3);
       lootMsg = 'Clean stealth heist! +95 Silver & +3 Medicine packed for return without a scratch.';
+      recordExpeditionSiteAction(state, node.id, 'stealth_steal', true, false, lootMsg);
     }
   } else if (node?.kind === 'smuggler') {
     if (choiceId === 'hack') {
@@ -2149,62 +2200,40 @@ export function resolveExpeditionChoice(
       // Living autonomous Echo Colony — ZERO conjured resources!
       const sp = ensureEchoStockpile(echo);
       const leader = echo.leaderName ?? 'the settlement council';
-      const edicts = (echo.edicts ?? []) as string[];
 
       if (choiceId === 'aid') {
-        if (echo.lastAidDay !== undefined && state.day - echo.lastAidDay < 4) {
-          lootMsg = `${leader} declined: "We just sent aid on Day ${echo.lastAidDay} — give our storerooms time to recover."`;
+        const aidEval = evaluateEchoAidRequest(state, echo);
+        const worldDay = getWorldDay(state);
+        if (!aidEval.approved) {
+          lootMsg = aidEval.message;
           pushEchoChronicle(
             echo,
-            `Day ${state.day}: ${leader} declined early aid request from ${state.colonyName} (cooldown active).`
-          );
-        } else if (echo.goodwill < 20 || (edicts.includes('martial_law') && echo.goodwill < 40)) {
-          const policyReason = edicts.includes('martial_law')
-            ? 'Frontier Militia lockdown policy'
-            : 'insufficient diplomatic trust';
-          lootMsg = `${leader} refused aid citing ${policyReason} (Goodwill ${echo.goodwill}). Strengthen relations first.`;
-          pushEchoChronicle(
-            echo,
-            `Day ${state.day}: ${leader} refused an aid request from ${state.colonyName} (${policyReason}).`
-          );
-        } else if (
-          echo.status === 'struggling' ||
-          (sp.steel < 15 && sp.meal < 4 && sp.silver < 25)
-        ) {
-          lootMsg = `${leader} apologized: "Our own people are rationing — we have only ${sp.meal} Meals and ${sp.steel} Steel left!"`;
-          pushEchoChronicle(
-            echo,
-            `Day ${state.day}: ${leader} could not spare aid for ${state.colonyName} (${sp.meal} Meals, ${sp.steel} Steel left).`
+            `World Day ${worldDay} (Day ${state.day}): ${leader} declined aid request from ${state.colonyName} (${aidEval.refusalReason ?? 'refused'}).`
           );
         } else {
-          const giveSteel = Math.min(35, Math.floor(sp.steel * 0.3));
-          const giveMeal = Math.min(6, Math.floor(sp.meal * 0.25));
-          const giveSilver = Math.min(60, Math.floor(sp.silver * 0.3));
-          if (giveSteel + giveMeal + giveSilver <= 0) {
-            lootMsg = `${leader} checked the depot — no surplus could be spared right now.`;
-          } else {
-            sp.steel -= giveSteel;
-            sp.meal -= giveMeal;
-            sp.silver -= giveSilver;
-            addCargoRes('steel', giveSteel);
-            addCargoRes('meal', giveMeal);
-            addCargoRes('silver', giveSilver);
-            echo.lastAidDay = state.day;
+          const { steel: giveSteel, meal: giveMeal, silver: giveSilver } = aidEval.grant;
+          sp.steel -= giveSteel;
+          sp.meal -= giveMeal;
+          sp.silver -= giveSilver;
+          addCargoRes('steel', giveSteel);
+          addCargoRes('meal', giveMeal);
+          addCargoRes('silver', giveSilver);
+          echo.lastAidDay = state.day;
+          (echo as EchoColonyRecordWithCalendar).lastAidWorldDay = worldDay;
 
-            const parts: string[] = [];
-            if (giveSteel > 0) parts.push(`+${giveSteel} Steel`);
-            if (giveMeal > 0) parts.push(`+${giveMeal} Meals`);
-            if (giveSilver > 0) parts.push(`+${giveSilver} Silver`);
+          const parts: string[] = [];
+          if (giveSteel > 0) parts.push(`+${giveSteel} Steel`);
+          if (giveMeal > 0) parts.push(`+${giveMeal} Meals`);
+          if (giveSilver > 0) parts.push(`+${giveSilver} Silver`);
 
-            if (sp.meal < echo.population * 2) {
-              echo.status = 'struggling';
-            }
-            lootMsg = `${leader} transferred real surplus aid from ${echo.name}'s storeroom (${parts.join(', ')}) — packed for return!`;
-            pushEchoChronicle(
-              echo,
-              `Day ${state.day}: ${leader} transferred surplus aid (${parts.join(', ')}) to ${state.colonyName}.`
-            );
+          if (sp.meal < echo.population * 2) {
+            echo.status = 'struggling';
           }
+          lootMsg = aidEval.message;
+          pushEchoChronicle(
+            echo,
+            `World Day ${worldDay} (Day ${state.day}): ${leader} transferred surplus aid (${parts.join(', ')}) to ${state.colonyName}.`
+          );
         }
       } else if (choiceId === 'exchange') {
         if (state.resources.silver >= 35) {
@@ -2387,7 +2416,7 @@ export function buildEchoRecordFromState(
   const edicts: EdictId[] = state.activeEdict ? [state.activeEdict] : [];
 
   if (remainingPop === 0) {
-    return {
+    return stampEchoWorldCalendar(state, {
       id: uid('echo'),
       name: state.colonyName,
       biome: state.biome,
@@ -2409,7 +2438,7 @@ export function buildEchoRecordFromState(
       chronicle: [
         `Day ${state.day}: All residents departed during Echo Migration. Settlement stands silent.`,
       ],
-    };
+    });
   }
 
   // Pick REAL leader among remainingPawns: keep mayor if staying, else highest intellectual + social
@@ -2448,7 +2477,7 @@ export function buildEchoRecordFromState(
     Math.min(100, baseGoodwill - (edicts.includes('martial_law') ? 10 : 0))
   );
 
-  return {
+  return stampEchoWorldCalendar(state, {
     id: uid('echo'),
     name: state.colonyName,
     biome: state.biome,
@@ -2473,7 +2502,7 @@ export function buildEchoRecordFromState(
     chronicle: [
       `Day ${state.day}: ${leader.name} assumed leadership of ${remainingPop} remaining settler${remainingPop > 1 ? 's' : ''} after Echo Migration.`,
     ],
-  };
+  });
 }
 
 /**

@@ -61,6 +61,11 @@ import { runPhoneBrainTests } from './phoneBrain.test';
 import { runIdleAndForemanTests } from './idleAndForeman.test';
 import { runEconomyChainTests } from './economyChain.test';
 import { runLivingGrowth14Tests } from './livingGrowth14.test';
+import { runProduction15Tests } from './production15.test';
+import { runLivingStories16Tests } from './livingStories16.test';
+import { runWorldDiplomacy17Tests } from './worldDiplomacy17.test';
+import { runCivicGrowth14Tests } from './civicGrowth14.test';
+import { runUxControls18Tests } from './uxControls18.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5702,6 +5707,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 109 (Idle telemetry, foreman & forecast RF-208/077/166/167)',fn:async()=>{const r=await runIdleAndForemanTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 110 (Economy, weapon, armor, storage & power chains)',fn:async()=>{const r=await runEconomyChainTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 111 (Living growth 1.4.0 — rooms, thermal, crops & load shedding)',fn:async()=>{const r=await runLivingGrowth14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 112 (Production 1.5.0 — nutrition, item lineage & modular craft)',fn:async()=>{const r=await runProduction15Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 113 (Living stories 1.6.0 — Remembering dedup, family & costly choices)',fn:async()=>{const r=await runLivingStories16Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 114 (World & Diplomacy 1.7.0 — world calendar, expeditions & 3-branch endings)',fn:async()=>{const r=await runWorldDiplomacy17Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 115 (Civic growth 1.4.0 — tiers, utilities, wet wardrobe, husbandry & roof support)',fn:async()=>{const r=await runCivicGrowth14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 116 (UX & Explainability 1.8.0 — challenge codes & foreman/inspector transparency)',fn:async()=>{const r=await runUxControls18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

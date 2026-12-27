@@ -1,10 +1,11 @@
 import { packMeal, exposedToMeal, type Batch } from '../world/pantryCare';
+import { announce, type NewsCategory } from '../world/campNews';
 import { recipes, servingIndex, type Dish } from '../recipes';
 import { handsFreeActive, emitLiving } from '../ai/living';
 import { SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getColonyIndex, markGridDirty } from '../colonyIndex';
 import { findPath, isTileWalkable } from '../pathfinding';
-import { addPawnMemory, getRelation, setSpeechBubble } from '../social/social';
+import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from '../social/social';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { planRest } from '../character/rest';
 import { applyToolBatch, addAlert, hasLineOfSight } from '../engine';
@@ -13,6 +14,56 @@ import type { GameState, Pawn, Tile } from '../types';
 
 export type Point = { x: number; y: number };
 export type Serving = 'give' | 'split' | 'watch';
+export type SocialBeatTopic =
+  | 'remembering'
+  | 'ambition_friction'
+  | 'mentorship_milestone'
+  | 'gratitude_debt'
+  | 'rivalry_debate'
+  | 'leadership_succession'
+  | 'craft_pride'
+  | 'shared_meal'
+  | 'early_bond_action';
+
+export interface SocialBeatRecord {
+  id: string;
+  topic: SocialBeatTopic;
+  newsCategory: NewsCategory;
+  sim: number;
+  day: number;
+  hour: number;
+  actorId: string;
+  otherId?: string;
+  title: string;
+  text: string;
+  evidence: string;
+  actionEffect?: string;
+  dedupeKey: string;
+}
+
+export interface EarlyBondOutcome {
+  factId: string;
+  sim: number;
+  day: number;
+  actorId: string;
+  beneficiaryId: string;
+  bondBasis: string;
+  actionChanged: string;
+  restTransferred: number;
+  opinionDelta: number;
+}
+
+export interface SocialFeedState {
+  nextCheck: number;
+  lastTopic?: SocialBeatTopic;
+  lastTopicAt: Partial<Record<SocialBeatTopic, number>>;
+  lastRememberingAt?: number;
+  rememberingSubjects: Record<string, number>;
+  supperMemoryAt?: Record<string, number>;
+  earlyBond?: EarlyBondOutcome;
+  recentBeats: SocialBeatRecord[];
+}
+
 export type MealArc = {
   id: string;
   cook: string;
@@ -65,6 +116,9 @@ export type CampLife = {
   // Persistent receipts outlive the rolling feed of routine cooking and eating.
   favors?: Partial<Record<'hearth' | 'table' | 'return', LifeFact>>;
   arc?: MealArc;
+  socialFeed?: SocialFeedState;
+  familyLedger?: import('../social/familyGenerations').FamilyLedger;
+  stories16?: import('../social/livingStories16').LivingStoriesState;
 };
 
 const person = (s: GameState, id?: string) => s.pawns.find((c) => c.id === id);
@@ -122,7 +176,7 @@ function fact(
         close(s, actor, p)
     )
     .map((p) => p.id);
-  const event = {
+  const event: LifeFact = {
     id,
     cause,
     when: s.gameTime,
@@ -146,6 +200,13 @@ function fact(
 
 export function remember(s: GameState, actor: Pawn, other: Pawn, id: string, text: string, opinion: number) {
   if (actor.id === other.id || actor.memories?.some((m) => m.eventId === id)) return;
+  if (id.startsWith('life-cook-') && id.endsWith('-ate') && text.endsWith('made my supper.')) {
+    const feed = ensureSocialFeed(s);
+    const key = `${actor.id}:${other.id}`;
+    const last = feed.supperMemoryAt?.[key];
+    if (last !== undefined && s.gameTime - last < SECONDS_PER_DAY) return;
+    (feed.supperMemoryAt ??= {})[key] = s.gameTime;
+  }
   addPawnMemory(s, actor, {
     eventId: id,
     kind: 'reciprocity',
@@ -671,10 +732,672 @@ function stepWork(s: GameState, a: MealArc, cook: Pawn, patient: Pawn, guard: Pa
   camp(s).serial++;
 }
 
+function ensureSocialFeed(s: GameState): SocialFeedState {
+  const life = camp(s);
+  const existing = life.socialFeed;
+  if (
+    existing &&
+    Number.isFinite(existing.nextCheck) &&
+    existing.lastTopicAt &&
+    existing.rememberingSubjects &&
+    Array.isArray(existing.recentBeats)
+  ) {
+    return existing;
+  }
+  const fresh: SocialFeedState = {
+    nextCheck: 0,
+    lastTopicAt: {},
+    rememberingSubjects: {},
+    recentBeats: [],
+  };
+  life.socialFeed = fresh;
+  return fresh;
+}
+
+const REMEMBERING_PATTERN = /\bremember(?:ing|ed)?\b|\bpaid respects\b|\bmemorial\b|\bin memory of\b/i;
+
+export function isRememberingBeatText(text: string): boolean {
+  return REMEMBERING_PATTERN.test(text);
+}
+
+/**
+ * Prevents repetitive "Remembering" spam by enforcing both a per-subject cooldown,
+ * a global colony-wide remembering cooldown, and an anti-consecutive guard.
+ */
+export function canEmitRememberingBeat(
+  s: GameState,
+  actorId: string,
+  subjectId: string,
+  cooldownSec = 240
+): boolean {
+  const feed = s.campLife?.socialFeed;
+  if (!feed) return true;
+  if (feed.lastTopic === 'remembering' && s.gameTime - (feed.lastRememberingAt ?? -Infinity) < 360) {
+    return false;
+  }
+  if (feed.lastRememberingAt !== undefined && s.gameTime - feed.lastRememberingAt < 120) {
+    return false;
+  }
+  const subjectKey = `${actorId}:${subjectId}`;
+  const lastForSubject = feed.rememberingSubjects[subjectKey];
+  if (lastForSubject !== undefined && s.gameTime - lastForSubject < cooldownSec) {
+    return false;
+  }
+  return true;
+}
+
+export function recordSocialBeat(
+  s: GameState,
+  input: {
+    topic: SocialBeatTopic;
+    newsCategory: NewsCategory;
+    actor: Pawn;
+    other?: Pawn;
+    subjectId?: string;
+    title: string;
+    text: string;
+    evidence: string;
+    actionEffect?: string;
+    dedupeKey: string;
+    plan?: string;
+    emitWatch?: boolean;
+  }
+): SocialBeatRecord | null {
+  const feed = ensureSocialFeed(s);
+  if (feed.recentBeats.some((b) => b.dedupeKey === input.dedupeKey)) {
+    return null;
+  }
+
+  const isRemembering =
+    input.topic === 'remembering' || isRememberingBeatText(`${input.title} ${input.text}`);
+  const subject = input.subjectId ?? input.other?.id ?? 'colony';
+  if (isRemembering && !canEmitRememberingBeat(s, input.actor.id, subject)) {
+    return null;
+  }
+
+  const lastSameTopic = feed.lastTopicAt[input.topic];
+  if (lastSameTopic !== undefined && s.gameTime - lastSameTopic < 90) {
+    return null;
+  }
+
+  const life = camp(s);
+  const id = `social-${++life.serial}`;
+  const record: SocialBeatRecord = {
+    id,
+    topic: input.topic,
+    newsCategory: input.newsCategory,
+    sim: s.gameTime,
+    day: s.day,
+    hour: s.hour,
+    actorId: input.actor.id,
+    otherId: input.other?.id,
+    title: input.title,
+    text: input.text,
+    evidence: input.evidence,
+    actionEffect: input.actionEffect,
+    dedupeKey: input.dedupeKey,
+  };
+
+  feed.recentBeats.unshift(record);
+  if (feed.recentBeats.length > 12) feed.recentBeats.length = 12;
+  feed.lastTopic = input.topic;
+  feed.lastTopicAt[input.topic] = s.gameTime;
+  if (isRemembering) {
+    feed.lastRememberingAt = s.gameTime;
+    feed.rememberingSubjects[`${input.actor.id}:${subject}`] = s.gameTime;
+  }
+  for (const k of Object.keys(feed.rememberingSubjects)) {
+    if (s.gameTime - feed.rememberingSubjects[k] > 600) delete feed.rememberingSubjects[k];
+  }
+
+  const plan = input.plan ?? `${input.newsCategory}-${id}`;
+  announce(s, {
+    actor: input.actor,
+    other: input.other,
+    category: input.newsCategory,
+    title: input.title,
+    text: input.text,
+    plan,
+  });
+
+  if (input.emitWatch !== false && handsFreeActive(s)) {
+    emitLiving(s, {
+      kind: 'fact',
+      actor: input.actor.id,
+      other: input.other?.id,
+      plan,
+      action: input.topic,
+      text: input.text,
+      x: input.actor.x,
+      y: input.actor.y,
+    });
+  }
+
+  return record;
+}
+
+/**
+ * RF-106: Introduces one grounded early bond beat in minutes 3-5 (180..300s)
+ * without selecting any special scenario, visibly altering an action and
+ * transferring real effort/relief between two colonists.
+ */
+export function evaluateEarlyBondAction(s: GameState): EarlyBondOutcome | null {
+  if (s.gameOver || s.victory || danger(s)) return null;
+  if (s.campLife?.arc && s.campLife.arc.stage !== 'complete' && s.campLife.arc.stage !== 'released') {
+    return null;
+  }
+  if (s.gameTime < 180 || s.gameTime > 300) return null;
+  if (s.campLife?.socialFeed?.earlyBond) return null;
+
+  const awake = s.pawns
+    .filter(
+      (p) =>
+        p.faction === 'colony' &&
+        !p.dead &&
+        !p.downed &&
+        isAtCamp(p) &&
+        !p.drafted &&
+        p.bleeding <= 0 &&
+        p.mentalBreakUntil <= s.gameTime
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  if (awake.length < 2) return null;
+
+  // Choose the best grounded helper -> beneficiary pair based on real bond & fatigue gap
+  let bestPair: { helper: Pawn; beneficiary: Pawn; basis: string; score: number } | undefined;
+  for (const helper of awake) {
+    if (helper.rest < 40) continue;
+    for (const beneficiary of awake) {
+      if (helper.id === beneficiary.id) continue;
+      const rel = getRelation(s, helper.id, beneficiary.id);
+      if (rel.status === 'rival' || rel.opinion < -15) continue;
+      const isMentor =
+        helper.origin?.mentorId === beneficiary.id || beneficiary.origin?.mentorId === helper.id;
+      const owes = helper.owedLifeTo === beneficiary.id;
+      const fatigueGap = helper.rest - beneficiary.rest;
+      const needGap = Math.max(0, 85 - beneficiary.rest) + Math.max(0, 75 - beneficiary.food) * 0.5;
+      const score =
+        (owes ? 40 : 0) +
+        (isMentor ? 22 : 0) +
+        rel.opinion * 0.6 +
+        (helper.trait === 'Kind' ? 12 : 0) +
+        fatigueGap * 0.8 +
+        needGap * 0.4;
+      const basis = owes
+        ? 'life debt'
+        : isMentor
+          ? 'mentorship bond'
+          : rel.opinion >= 15
+            ? `mutual trust (${rel.opinion})`
+            : helper.trait === 'Kind'
+              ? 'steady camp camaraderie'
+              : 'early survival partnership';
+      if (!bestPair || score > bestPair.score) {
+        bestPair = { helper, beneficiary, basis, score };
+      }
+    }
+  }
+
+  if (!bestPair) return null;
+  const { helper, beneficiary, basis } = bestPair;
+  const restTransferred = Math.min(6, Math.max(3, Math.floor(Math.max(12, 100 - beneficiary.rest) * 0.2)));
+  helper.rest = Math.max(18, helper.rest - restTransferred);
+  beneficiary.rest = Math.min(100, beneficiary.rest + restTransferred);
+  beneficiary.joy = Math.min(100, (beneficiary.joy ?? 70) + 5);
+
+  let actionChanged: string;
+  if (beneficiary.job.type === 'idle') {
+    beneficiary.job = {
+      ...beneficiary.job,
+      label: `Taking a breather (${helper.name} covered)`,
+    };
+    beneficiary.idleWaitUntil = Math.max(beneficiary.idleWaitUntil ?? 0, s.gameTime + 2.5);
+    actionChanged = `${helper.name} took on chores (-${restTransferred} rest) so ${beneficiary.name} paused to catch a breather (+${restTransferred} rest).`;
+  } else if (helper.job.type === 'idle') {
+    helper.job = {
+      ...helper.job,
+      label: `Covering chores for ${beneficiary.name}`,
+    };
+    helper.idleWaitUntil = Math.max(helper.idleWaitUntil ?? 0, s.gameTime + 2.5);
+    actionChanged = `${helper.name} stepped in to cover camp chores (-${restTransferred} rest) so ${beneficiary.name} stayed steady on ${beneficiary.job.label.toLowerCase()} (+${restTransferred} rest).`;
+  } else {
+    actionChanged = `${helper.name} traded effort (-${restTransferred} rest) to relieve ${beneficiary.name} during ${beneficiary.job.label.toLowerCase()} (+${restTransferred} rest).`;
+  }
+
+  const factId = 'life-early-bond';
+  const ev = fact(s, factId, helper, [beneficiary], 'early_bond_relief', undefined, basis, point(helper));
+  if (ev) ev.restTransfer = restTransferred;
+
+  adjustRelation(s, helper.id, beneficiary.id, 4, true);
+  remember(
+    s,
+    beneficiary,
+    helper,
+    factId,
+    `${helper.name} stepped in early (${basis}) so I could recover ${restTransferred} rest.`,
+    4
+  );
+  remember(
+    s,
+    helper,
+    beneficiary,
+    factId,
+    `I covered extra chores for ${beneficiary.name} during our first days.`,
+    2
+  );
+  setSpeechBubble(helper, '🤝', s.gameTime, 4.5, `Take five, ${beneficiary.name}.`);
+  setSpeechBubble(beneficiary, '♥', s.gameTime, 4.5, `Owe you one, ${helper.name}.`);
+
+  const outcome: EarlyBondOutcome = {
+    factId,
+    sim: s.gameTime,
+    day: s.day,
+    actorId: helper.id,
+    beneficiaryId: beneficiary.id,
+    bondBasis: basis,
+    actionChanged,
+    restTransferred,
+    opinionDelta: 4,
+  };
+  const feed = ensureSocialFeed(s);
+  feed.earlyBond = outcome;
+
+  recordSocialBeat(s, {
+    topic: 'early_bond_action',
+    newsCategory: 'house',
+    actor: helper,
+    other: beneficiary,
+    title: 'An early helping hand',
+    text: actionChanged,
+    evidence: `Real ${basis}: ${helper.name} spent ${restTransferred} rest for ${beneficiary.name}.`,
+    actionEffect: actionChanged,
+    dedupeKey: `${factId}:${helper.id}:${beneficiary.id}`,
+    plan: 'house-early-bond',
+  });
+
+  return outcome;
+}
+
+interface CandidateBeat {
+  topic: SocialBeatTopic;
+  newsCategory: NewsCategory;
+  actor: Pawn;
+  other?: Pawn;
+  subjectId?: string;
+  title: string;
+  text: string;
+  evidence: string;
+  actionEffect?: string;
+  dedupeKey: string;
+  priorityBoost: number;
+  onEmit?: () => void;
+}
+
+function collectGroundedSocialCandidates(s: GameState, windowIndex: number): CandidateBeat[] {
+  const crew = s.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && !p.drafted)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (crew.length < 2) return [];
+
+  const idx = getColonyIndex(s);
+  const candidates: CandidateBeat[] = [];
+  const [first, second] = crew;
+
+  // 1. Ambition friction (grounded in real lifeStats, origin ambition, rest/overtime)
+  const busiest = [...crew].sort(
+    (a, b) =>
+      (b.lifeStats?.structuresBuilt ?? 0) +
+        (b.lifeStats?.mealsCooked ?? 0) +
+        (b.lifeStats?.cropsHarvested ?? 0) +
+        (b.lifeStats?.tilesMined ?? 0) -
+      ((a.lifeStats?.structuresBuilt ?? 0) +
+        (a.lifeStats?.mealsCooked ?? 0) +
+        (a.lifeStats?.cropsHarvested ?? 0) +
+        (a.lifeStats?.tilesMined ?? 0)) || a.id.localeCompare(b.id)
+  )[0];
+  const counterpart = crew.find((p) => p.id !== busiest.id) ?? second;
+  const totalWork =
+    (busiest.lifeStats?.structuresBuilt ?? 0) +
+    (busiest.lifeStats?.mealsCooked ?? 0) +
+    (busiest.lifeStats?.cropsHarvested ?? 0) +
+    (busiest.lifeStats?.tilesMined ?? 0);
+  if (totalWork > 0 || busiest.origin?.ambition || s.activeEdict === 'overtime') {
+    const goalHint = busiest.origin?.ambition ?? 'pushing camp output';
+    candidates.push({
+      topic: 'ambition_friction',
+      newsCategory: 'house',
+      actor: busiest,
+      other: counterpart,
+      title: 'Ambition and pacing',
+      text:
+        s.activeEdict === 'overtime'
+          ? `${busiest.name} pushed through overtime toward ${goalHint} (${totalWork} tasks logged), while ${counterpart.name} warned the pace is draining rest (${Math.round(counterpart.rest)}%).`
+          : `${busiest.name} pressed to advance ${goalHint} (${totalWork} completed works), while ${counterpart.name} urged keeping reserves and rest steady.`,
+      evidence: `lifeStats=${totalWork}, rest=${Math.round(counterpart.rest)}, edict=${s.activeEdict ?? 'balanced'}`,
+      dedupeKey: `ambition:${windowIndex}:${busiest.id}:${counterpart.id}`,
+      priorityBoost: s.activeEdict === 'overtime' || busiest.rest < 45 ? 10 : 6,
+    });
+  }
+
+  // 2. Mentorship milestone (grounded in real skill gap >= 2 or mentorId)
+  const skillKeys: Array<keyof Pawn['skills']> = [
+    'construction',
+    'cooking',
+    'growing',
+    'medical',
+    'mining',
+    'intellectual',
+    'shooting',
+  ];
+  let bestMentorPair: { mentor: Pawn; pupil: Pawn; skill: keyof Pawn['skills']; gap: number } | undefined;
+  for (const m of crew) {
+    for (const p of crew) {
+      if (m.id === p.id) continue;
+      for (const sk of skillKeys) {
+        const gap = m.skills[sk] - p.skills[sk];
+        if (gap >= 2 && (!bestMentorPair || gap > bestMentorPair.gap)) {
+          bestMentorPair = { mentor: m, pupil: p, skill: sk, gap };
+        }
+      }
+    }
+  }
+  if (bestMentorPair) {
+    const { mentor, pupil, skill } = bestMentorPair;
+    candidates.push({
+      topic: 'mentorship_milestone',
+      newsCategory: 'house',
+      actor: mentor,
+      other: pupil,
+      title: 'Workshop mentorship',
+      text: `${mentor.name} (Lv ${mentor.skills[skill]} ${skill}) walked ${pupil.name} (Lv ${pupil.skills[skill]}) through practical ${skill} technique between shifts.`,
+      evidence: `skill=${skill}, mentorLv=${mentor.skills[skill]}, pupilLv=${pupil.skills[skill]}`,
+      dedupeKey: `mentor:${windowIndex}:${mentor.id}:${pupil.id}:${skill}`,
+      priorityBoost: 7,
+      onEmit: () => {
+        adjustRelation(s, pupil.id, mentor.id, 2, true);
+      },
+    });
+  }
+
+  // 3. Gratitude / open debt (grounded in owedLifeTo, campLife.favors, or strongest positive bond)
+  const debtor = crew.find((p) => p.owedLifeTo && crew.some((c) => c.id === p.owedLifeTo));
+  const favoredActor = debtor
+    ? { from: debtor, to: crew.find((c) => c.id === debtor.owedLifeTo)!, basis: 'a life debt' }
+    : (() => {
+        let top: { from: Pawn; to: Pawn; op: number } | undefined;
+        for (const a of crew) {
+          for (const b of crew) {
+            if (a.id === b.id) continue;
+            const op = getRelation(s, a.id, b.id).opinion;
+            if (!top || op > top.op) top = { from: a, to: b, op };
+          }
+        }
+        return top && top.op >= 5
+          ? { from: top.from, to: top.to, basis: `standing trust (${top.op})` }
+          : { from: first, to: second, basis: 'shared camp duties' };
+      })();
+  candidates.push({
+    topic: 'gratitude_debt',
+    newsCategory: 'ring',
+    actor: favoredActor.from,
+    other: favoredActor.to,
+    title: 'Gratitude and open debts',
+    text: `${favoredActor.from.name} acknowledged ${favoredActor.basis} with ${favoredActor.to.name} and offered to pick up the next awkward chore.`,
+    evidence: `basis=${favoredActor.basis}`,
+    dedupeKey: `debt:${windowIndex}:${favoredActor.from.id}:${favoredActor.to.id}`,
+    priorityBoost: debtor ? 11 : 6,
+  });
+
+  // 4. Rivalry / priority debate (grounded in real opinion tension, traits, or beliefs)
+  let tensePair: { a: Pawn; b: Pawn; op: number; reason: string } | undefined;
+  for (const a of crew) {
+    for (const b of crew) {
+      if (a.id >= b.id) continue;
+      const op = Math.min(getRelation(s, a.id, b.id).opinion, getRelation(s, b.id, a.id).opinion);
+      const creedA = s.beliefs?.people[a.id]?.creed;
+      const creedB = s.beliefs?.people[b.id]?.creed;
+      const diffCreed = creedA && creedB && creedA !== creedB;
+      const traitClash =
+        (a.trait === 'Abrasive' || b.trait === 'Abrasive') ||
+        (a.trait === 'Industrious' && b.trait === 'Lazy') ||
+        (a.trait === 'Lazy' && b.trait === 'Industrious');
+      if (op <= -5 || diffCreed || traitClash) {
+        const reason =
+          op <= -5
+            ? `strained opinion (${op})`
+            : diffCreed
+              ? `differing camp creeds (${creedA} vs ${creedB})`
+              : `clashing habits (${a.trait} vs ${b.trait})`;
+        if (!tensePair || op < tensePair.op) tensePair = { a, b, op, reason };
+      }
+    }
+  }
+  const debaterA = tensePair?.a ?? first;
+  const debaterB = tensePair?.b ?? second;
+  const debateBasis =
+    tensePair?.reason ??
+    `competing shift priorities (${debaterA.job.label.toLowerCase()} vs ${debaterB.job.label.toLowerCase()})`;
+  candidates.push({
+    topic: 'rivalry_debate',
+    newsCategory: 'belief',
+    actor: debaterA,
+    other: debaterB,
+    title: 'Camp priorities debate',
+    text: `${debaterA.name} and ${debaterB.name} debated camp priorities over ${debateBasis}, agreeing to judge by tomorrow's results.`,
+    evidence: debateBasis,
+    dedupeKey: `debate:${windowIndex}:${debaterA.id}:${debaterB.id}`,
+    priorityBoost: tensePair ? 10 : 5,
+  });
+
+  // 5. Leadership succession concern (grounded in real mayorId, absence, vacancy, or civic heir)
+  const mayor = s.mayorId ? s.pawns.find((p) => p.id === s.mayorId) : undefined;
+  const speaker = crew.find((p) => p.id !== mayor?.id) ?? first;
+  const listener = crew.find((p) => p.id !== speaker.id) ?? second;
+  const succText = !mayor
+    ? `${speaker.name} asked ${listener.name} who should carry camp leadership once ${s.colonyName} grows past ${crew.length} settlers.`
+    : mayor.dead
+      ? `${speaker.name} and ${listener.name} weighed who should succeed the late ${mayor.name} at the next council.`
+      : !isAtCamp(mayor)
+        ? `${speaker.name} checked with ${listener.name} on keeping camp decisions steady while ${mayor.name} is away.`
+        : `${speaker.name} and ${listener.name} discussed whether ${mayor.name} has a clear backup if winter strains leadership.`;
+  candidates.push({
+    topic: 'leadership_succession',
+    newsCategory: 'inheritance',
+    actor: speaker,
+    other: listener,
+    title: 'Succession talk',
+    text: succText,
+    evidence: `mayor=${mayor?.name ?? 'vacant'}, crew=${crew.length}`,
+    dedupeKey: `succession:${windowIndex}:${speaker.id}:${mayor?.id ?? 'none'}`,
+    priorityBoost: !mayor || mayor.dead || !isAtCamp(mayor) ? 9 : 5,
+  });
+
+  // 6. Craft pride (grounded in real built structures or lifeStats production)
+  const totalStructures = Object.values(idx.structureCounts).reduce((sum, n) => sum + (n ?? 0), 0);
+  const crafter = [...crew].sort(
+    (a, b) =>
+      (b.lifeStats?.structuresBuilt ?? 0) * 3 +
+        (b.lifeStats?.mealsCooked ?? 0) * 2 +
+        (b.lifeStats?.researchPoints ?? 0) * 0.2 -
+      ((a.lifeStats?.structuresBuilt ?? 0) * 3 +
+        (a.lifeStats?.mealsCooked ?? 0) * 2 +
+        (a.lifeStats?.researchPoints ?? 0) * 0.2) || a.id.localeCompare(b.id)
+  )[0];
+  const admirer = crew.find((p) => p.id !== crafter.id) ?? second;
+  if (totalStructures > 0 || s.stats.structuresBuilt > 0 || s.stats.mealsCooked > 0) {
+    candidates.push({
+      topic: 'craft_pride',
+      newsCategory: 'market',
+      actor: crafter,
+      other: admirer,
+      title: 'Craft pride in camp',
+      text: `${crafter.name} inspected ${s.colonyName}'s workshop progress (${totalStructures} built structures, ${Math.floor(s.resources.wood)} wood, ${Math.floor(s.resources.steel)} steel); ${admirer.name} credited the steady handiwork.`,
+      evidence: `structures=${totalStructures}, mealsCooked=${s.stats.mealsCooked}`,
+      dedupeKey: `craft:${windowIndex}:${crafter.id}:${totalStructures}`,
+      priorityBoost: 7,
+    });
+  }
+
+  // 7. Shared meal (grounded in real meals stocked / hearth / table)
+  const mealStock = Math.floor(s.resources.meal);
+  if (mealStock > 0 || s.stats.mealsCooked > 0) {
+    const hasTable = (idx.structureCounts.table ?? 0) > 0;
+    candidates.push({
+      topic: 'shared_meal',
+      newsCategory: 'house',
+      actor: first,
+      other: second,
+      title: hasTable ? 'Supper at the table' : 'Rations by the fire',
+      text: `${first.name} and ${second.name} shared a quiet meal ${hasTable ? 'at the camp table' : 'by the hearth'} (${mealStock} meals in pantry) and compared notes on tomorrow's tasks.`,
+      evidence: `meals=${mealStock}, cooked=${s.stats.mealsCooked}, table=${hasTable}`,
+      dedupeKey: `meal:${windowIndex}:${first.id}:${second.id}`,
+      priorityBoost: hasTable ? 6 : 4,
+    });
+  }
+
+  // 8. Remembering (ONLY if a real fallen settler exists, strictly rate-limited & lowest priority!)
+  const fallen = s.pawns.find((p) => p.faction === 'colony' && p.dead);
+  if (fallen && canEmitRememberingBeat(s, first.id, fallen.id)) {
+    candidates.push({
+      topic: 'remembering',
+      newsCategory: 'belief',
+      actor: first,
+      other: second,
+      subjectId: fallen.id,
+      title: `Remembering ${fallen.name}`,
+      text: `${first.name} paused with ${second.name} to remember ${fallen.name} before returning to camp duties.`,
+      evidence: `deceased=${fallen.id}`,
+      dedupeKey: `remember:${windowIndex}:${first.id}:${fallen.id}`,
+      priorityBoost: -20, // Never crowd out fresh non-remembering topics!
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * Diversifies organic social beats strictly grounded in real simulation facts,
+ * ensuring minutes 20-30 (1200..1800s) produce >= 2 distinct non-repetitive topics
+ * while throttling "Remembering".
+ */
+export function evaluateOrganicSocialBeats(s: GameState): SocialBeatRecord | null {
+  if (s.gameOver || s.victory || danger(s)) return null;
+  if (s.campLife?.arc && s.campLife.arc.stage !== 'complete' && s.campLife.arc.stage !== 'released') {
+    return null;
+  }
+
+  const feed = ensureSocialFeed(s);
+  const windowIndex = Math.floor(s.gameTime / 600);
+  const windowStart = windowIndex * 600;
+  const windowEnd = windowStart + 600;
+  const windowMetrics = getSocialWindowMetrics(s, windowStart, windowEnd);
+  const seenTopicsInWindow = new Set<SocialBeatTopic>(windowMetrics.topics);
+  const seenNewsCatsInWindow = new Set<NewsCategory>(windowMetrics.newsCategories);
+
+  const candidates = collectGroundedSocialCandidates(s, windowIndex).filter((c) => {
+    if (feed.recentBeats.some((b) => b.dedupeKey === c.dedupeKey)) return false;
+    const lastAt = feed.lastTopicAt[c.topic];
+    if (lastAt !== undefined && s.gameTime - lastAt < 90) return false;
+    if (c.topic === 'remembering' && !canEmitRememberingBeat(s, c.actor.id, c.subjectId ?? 'colony')) {
+      return false;
+    }
+    return true;
+  });
+
+  if (candidates.length === 0) return null;
+
+  // Prefer fresh topics & fresh campNews categories in the current 10-minute window,
+  // avoid back-to-back repeats, and always prefer non-remembering topics first.
+  const nonRemembering = candidates.filter((c) => c.topic !== 'remembering');
+  const pool = nonRemembering.length > 0 ? nonRemembering : candidates;
+
+  const scoreCandidate = (c: CandidateBeat): number => {
+    let score = c.priorityBoost;
+    if (!seenTopicsInWindow.has(c.topic)) score += 30;
+    if (!seenNewsCatsInWindow.has(c.newsCategory)) score += 24;
+    if (feed.lastTopic === c.topic) score -= 25;
+    const age = feed.lastTopicAt[c.topic] === undefined ? 600 : s.gameTime - feed.lastTopicAt[c.topic]!;
+    score += Math.min(20, age / 20);
+    return score;
+  };
+
+  pool.sort((a, b) => scoreCandidate(b) - scoreCandidate(a) || a.topic.localeCompare(b.topic));
+  const chosen = pool[0];
+  const emitted = recordSocialBeat(s, {
+    topic: chosen.topic,
+    newsCategory: chosen.newsCategory,
+    actor: chosen.actor,
+    other: chosen.other,
+    subjectId: chosen.subjectId,
+    title: chosen.title,
+    text: chosen.text,
+    evidence: chosen.evidence,
+    actionEffect: chosen.actionEffect,
+    dedupeKey: chosen.dedupeKey,
+  });
+  if (emitted && chosen.onEmit) chosen.onEmit();
+  return emitted;
+}
+
+/**
+ * Inspectable telemetry for any simulation time window (e.g. minutes 20-30 = 1200..1800s).
+ */
+export function getSocialWindowMetrics(
+  s: GameState,
+  fromSec: number,
+  toSec: number
+): {
+  totalBeats: number;
+  distinctTopics: number;
+  topics: SocialBeatTopic[];
+  rememberingCount: number;
+  newsCategories: NewsCategory[];
+} {
+  const beats = (s.campLife?.socialFeed?.recentBeats ?? []).filter(
+    (b) => b.sim >= fromSec && b.sim <= toSec
+  );
+  const topics = [...new Set(beats.map((b) => b.topic))];
+  const rememberingCount = beats.filter(
+    (b) => b.topic === 'remembering' || isRememberingBeatText(`${b.title} ${b.text}`)
+  ).length;
+  const newsEntries = (s.campNews?.entries ?? []).filter(
+    (n) => n.sim >= fromSec && n.sim <= toSec
+  );
+  const newsCategories = [...new Set(newsEntries.map((n) => n.category))];
+  return {
+    totalBeats: beats.length,
+    distinctTopics: topics.length,
+    topics,
+    rememberingCount,
+    newsCategories,
+  };
+}
+
 export function stepCampLife(s: GameState) {
   const life = s.campLife,
     a = life?.arc;
-  if (!life || !a || a.stage === 'released' || a.stage === 'complete' || (a.next ?? 0) > s.gameTime) return;
+  if (!life || !a || a.stage === 'released' || a.stage === 'complete') {
+    // Ordinary living play (no active Last Meal tutorial arc):
+    // Keep cold starts and < 3 min runs untouched; trigger RF-106 early bond in 3-5 min
+    // and diversified grounded social news across the 30-minute Watch arc.
+    if (s.gameTime >= 180 && !s.gameOver && !s.victory) {
+      const feed = ensureSocialFeed(s);
+      if (s.gameTime <= 300 && !feed.earlyBond) {
+        evaluateEarlyBondAction(s);
+      }
+      if (s.gameTime >= feed.nextCheck) {
+        const inLateWatch = s.gameTime >= 1200 && s.gameTime <= 1800;
+        const lateMetrics = inLateWatch ? getSocialWindowMetrics(s, 1200, 1800) : null;
+        const needDiversity = Boolean(inLateWatch && lateMetrics && lateMetrics.distinctTopics < 2);
+        const cadence = s.gameTime > 2400 ? 1200 : needDiversity ? 95 : 155;
+        feed.nextCheck = s.gameTime + cadence;
+        evaluateOrganicSocialBeats(s);
+      }
+    }
+    return;
+  }
+  if ((a.next ?? 0) > s.gameTime) return;
   a.next = s.gameTime + 0.32;
   const cook = person(s, a.cook),
     patient = person(s, a.patient),

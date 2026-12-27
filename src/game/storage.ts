@@ -514,14 +514,39 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     floatingTexts: [],
     crashPods: [],
     decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-24) : [],
-    timelapseFrames: aggressivePrune ? [] : state.timelapseFrames ?? [],
+    timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-24),
     resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
+    ...(Array.isArray(state.eventLog) && state.eventLog.length > 24
+      ? { eventLog: state.eventLog.slice(-24) }
+      : {}),
+    ...(Array.isArray(state.worldNews) && state.worldNews.length > 16
+      ? { worldNews: state.worldNews.slice(-16) }
+      : {}),
     undoStack: [],
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > 40
+      ? { eventHistory: state.eventHistory.slice(0, 40) }
+      : {}),
+    ...(state.campLife
+      ? {
+          campLife: {
+            ...state.campLife,
+            facts: state.campLife.facts.slice(0, 24),
+            ...(state.campLife.socialFeed
+              ? {
+                  socialFeed: {
+                    ...state.campLife.socialFeed,
+                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, 6),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
     pawns: state.pawns.map((p) => ({
       ...p,
       path: [],
       speechBubble: null,
-      ...(aggressivePrune ? { lastDecisionTrace: undefined } : {}),
+      lastDecisionTrace: undefined,
     })),
   };
 }
