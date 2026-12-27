@@ -1,0 +1,34 @@
+import { SECONDS_PER_DAY } from '../constants';
+import type { GameState, Pawn } from '../types';
+
+// Both kinds of expedition leave the pawn's last coordinates in the save.
+// Never use those coordinates for local rendering, targeting or navigation.
+export function isAtCamp(pawn: Pawn): boolean {
+  return !pawn.awayOnExpeditionId;
+}
+
+export function getPawnJourney(state: GameState, pawn: Pawn) {
+  if (isAtCamp(pawn)) return null;
+  const isScout = pawn.awayOnExpeditionId === 'first_light_scout';
+  const expedition = state.activeExpeditions?.find((e) => e.id === pawn.awayOnExpeditionId);
+  const destination = isScout
+    ? state.firstLight?.strangerName
+      ? `Scouting with ${state.firstLight.strangerName}`
+      : 'Scouting the trail'
+    : expedition?.nodeName ?? 'World expedition';
+
+  // A decision can wait indefinitely. Only predict the current leg in game hours.
+  const returning = isScout || expedition?.status === 'returning';
+  const deadline = isScout
+    ? state.firstLight?.scoutReturnsAt
+    : returning ? expedition?.returnsAt : expedition?.arrivesAt;
+  let label = 'Away';
+  if (expedition?.status === 'dilemma') {
+    label = 'Needs orders';
+  } else if (deadline != null && Number.isFinite(deadline)) {
+    const hours = (deadline - state.gameTime) * 24 / SECONDS_PER_DAY;
+    const eta = hours < 0.1 ? '<0.1h' : `~${hours.toFixed(1)}h`;
+    label = `${returning ? 'Home in' : 'Arrives in'} ${eta}`;
+  }
+  return { isScout, label, summary: `${destination} · ${label}` };
+}

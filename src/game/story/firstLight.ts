@@ -1,5 +1,5 @@
 import { getColonyIndex } from '../colonyIndex';
-import { HAIR_COLORS, SHIRT_COLORS, SKIN_TONES, TRAIT_POOL } from '../constants';
+import { SECONDS_PER_DAY, HAIR_COLORS, SHIRT_COLORS, SKIN_TONES, TRAIT_POOL } from '../constants';
 import {
   canColonyReach,
   CardinalEdge,
@@ -63,7 +63,7 @@ function uid(prefix: string): string {
 }
 
 function getLivingColonists(state: GameState): Pawn[] {
-  return state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  return state.pawns.filter((p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId);
 }
 
 function getAvailableColonists(state: GameState): Pawn[] {
@@ -1191,6 +1191,7 @@ export function chooseFirstLightPath(
     return 'Trail direction already noted for tomorrow.';
   }
 
+  if (fl.stage !== 'stranger_choice') return 'The trail is not open yet.';
   // Ensure stranger exists if invoked right at stranger_choice transition
   if (fl.stage === 'stranger_choice' && !fl.strangerId) {
     enterStrangerChoiceStage(state, fl);
@@ -1204,8 +1205,7 @@ export function chooseFirstLightPath(
 
   if (choice === 'send_scout') {
     const available = getAvailableColonists(state);
-    const scout =
-      (scoutPawnId ? available.find((p) => p.id === scoutPawnId) : undefined) ?? available[0];
+    const scout = scoutPawnId ? available.find(p => p.id === scoutPawnId) : available[0];
 
     if (!scout) {
       return 'No able colonist is available to scout right now.';
@@ -1343,49 +1343,135 @@ export function chooseFirstLightPath(
   return summary;
 }
 
-export function actOnRiverLead(
-  state: GameState,
-  action: 'marked' | 'lookout' | 'deferred'
-): boolean {
-  const fl = state.firstLight;
-  if (!fl?.enabled || fl.stage === 'skipped') return false;
+type RiverMethod = NonNullable<FirstLightState['riverWatch']>['method'];
 
-  fl.riverLeadPos = fl.riverLeadPos ?? computeRiverLeadPos(state, fl);
+export function riverWitness(state: GameState, forWatch = false): Pawn | undefined {
+  const fl = state.firstLight;
+  const crew = getAvailableColonists(state).filter(p =>
+    !p.drafted && p.mentalBreakUntil <= state.gameTime &&
+    (!forWatch || (p.rest >= 32 && p.bleeding <= 0 && p.job.type !== 'sleep'))
+  );
+  for (const id of [fl?.riverWatch?.witnessId, fl?.strangerId, fl?.scoutPawnId, fl?.rexGreetedById]) {
+    const person = crew.find(p => p.id === id);
+    if (person) return person;
+  }
+  return crew[0];
+}
+
+function makeWatch(state: GameState, method: RiverMethod, witness?: Pawn): NonNullable<FirstLightState['riverWatch']> {
+  const delay = method === 'lookout' ? 14 : method === 'marked' ? 42 :
+    (30 - state.hour) * SECONDS_PER_DAY / 24; // next day, 06:00
+  return { method, witnessId: witness?.id, phase: 'waiting', replyAt: state.gameTime + delay };
+}
+
+export function actOnRiverLead(state: GameState, action: RiverMethod): boolean {
+  const fl = state.firstLight;
+  if (!fl?.enabled || fl.stage !== 'aftermath_open' || fl.riverLeadAction || fl.riverWatch) return false;
+  const col = riverWitness(state, action === 'lookout');
+  if (action !== 'deferred' && !col) return false;
+  fl.riverLeadPos ??= computeRiverLeadPos(state, fl);
+  fl.riverWatch = makeWatch(state, action, col);
   fl.riverLeadAction = action;
   const friend = fl.missingFriendName ?? 'Talin';
-
-  if (action === 'marked') {
-    fl.riverLeadSummary = `River crossing marked for ${friend} — crew keeping watch.`;
-  } else if (action === 'lookout') {
-    fl.riverLeadSummary = `Lookout posted toward the river bend for ${friend}'s lantern.`;
-  } else {
-    fl.riverLeadSummary = `River lantern noted for later — camp priorities come first.`;
-  }
-
-  const col = getAvailableColonists(state)[0] ?? getLivingColonists(state)[0];
+  if (action === 'lookout' && col) col.rest -= 12;
+  fl.riverLeadSummary = action === 'lookout'
+    ? `${col?.name} sent a flare for ${friend} (−12 rest).`
+    : action === 'marked' ? `${col?.name} marked a path for ${friend}.`
+      : `Look for ${friend} again tomorrow at 06:00.`;
   if (col && action !== 'deferred') {
-    setSpeechBubble(
-      col,
-      '🔦',
-      state.gameTime,
-      4.8,
-      action === 'marked' ? 'Marked the river crossing.' : 'Watching the river bend.'
-    );
+    setSpeechBubble(col, '🔦', state.gameTime, 4.8, action === 'marked' ? 'I tied a ribbon.' : 'Look up!');
+    addPawnMemory(state, col, { kind: 'river_light', otherName: friend, moodDelta: 0,
+      summary: fl.riverLeadSummary, durationSec: 12 * SECONDS_PER_DAY });
   }
-
   sound.play('click');
-  pushStoryAlert(
-    state,
-    action === 'marked'
-      ? 'River Crossing Marked'
-      : action === 'lookout'
-        ? 'River Lookout Posted'
-        : 'River Lead Noted',
-    fl.riverLeadSummary,
-    'info',
-    fl.riverLeadPos.x,
-    fl.riverLeadPos.y
-  );
+  pushStoryAlert(state, 'By the river', fl.riverLeadSummary, 'info', fl.riverLeadPos.x, fl.riverLeadPos.y);
+  return true;
+}
+
+function checkRiverReply(state: GameState, fl: FirstLightState): void {
+  const method = fl.riverLeadAction;
+  if (!method || method === 'found') return;
+  // Older saves have already made the decision. Never charge them retroactively.
+  const watch = fl.riverWatch ??= makeWatch(state, method);
+  if (watch.phase !== 'waiting' || state.gameTime < watch.replyAt) return;
+  const witness = riverWitness(state);
+  if (!witness) return;
+  watch.phase = 'answered';
+  watch.witnessId = witness.id;
+  const friend = fl.missingFriendName ?? 'Talin';
+  const clue = method === 'lookout' ? 'A flare in reply' : method === 'marked' ? 'A ribbon on the bank' : 'A lantern at dawn';
+  fl.riverLeadSummary = `${clue}. ${witness.name} spotted ${friend} near ${fl.campLabel || state.colonyName}.`;
+  setSpeechBubble(witness, '🏮', state.gameTime, 6, `It’s ${friend}!`);
+  pushStoryAlert(state, `${friend} answered`, fl.riverLeadSummary, 'good', fl.riverLeadPos?.x, fl.riverLeadPos?.y);
+  sound.play('good');
+}
+
+// A real path in the current map is required. New walls or a moved lamp may have
+// closed the route since the first sighting. No spending on an invalid request.
+export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail'): boolean {
+  const fl = state.firstLight;
+  const watch = fl?.riverWatch;
+  if (!fl?.enabled || fl.stage !== 'aftermath_open' || watch?.phase !== 'answered' || !fl.riverLeadPos) return false;
+  const witness = riverWitness(state);
+  if (!witness || (ending === 'welcomed' && !(state.resources.meal >= 2))) return false;
+  const friend = fl.missingFriendName ?? 'Talin';
+  const camp = fl.campLabel || state.colonyName;
+  const pos = fl.riverLeadPos;
+  const tile = state.tiles[pos.y]?.[pos.x];
+  const dest = findNearestWalkable(state, witness.x, witness.y, 'colony');
+  let summary: string;
+  let ally: Pawn | undefined;
+  if (ending === 'welcomed') {
+    if (!tile || !isTileWalkable(tile, 'colony') || tile.terrain === 'water') return false;
+    const path = findPath(state, pos.x + 0.5, pos.y + 0.5, dest.x, dest.y, {
+      faction: 'colony', maxIterations: state.width * state.height,
+    });
+    if (!path.length && Math.hypot(pos.x + 0.5 - dest.x, pos.y + 0.5 - dest.y) > 1) return false;
+    ally = createWayfarerPawn(state, pos.x + 0.5, pos.y + 0.5, friend);
+    ally.faction = 'colony';
+    ally.weapon = 'fists';
+    ally.backstory = 'River Medic';
+    ally.skills.medical = 9;
+    ally.priorities!.doctor = 1;
+    ally.shirtColor = fl.campBannerColor || '#65B5CE';
+    ally.path = path;
+    ally.job = { type: 'move', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: `Walking to ${witness.name}` };
+    ally.memories = [];
+    ally.thoughts = [];
+    state.resources.meal -= 2;
+    state.pawns.push(ally);
+    watch.friendId = ally.id;
+    summary = `${witness.name} shared two meals. ${friend} joined ${camp} as a medic.`;
+    addPawnMemory(state, ally, { kind: 'river_light', otherId: witness.id, otherName: witness.name,
+      moodDelta: 6, opinionDelta: 25, durationSec: 12 * SECONDS_PER_DAY,
+      summary: `${witness.name} saved me a place at ${camp}. I still wear the camp colors.` });
+    upsertThought(ally, 'river_home', 'Someone kept a place for me', 6, 240, state.gameTime);
+    setSpeechBubble(ally, '🏮', state.gameTime, 5, `${camp}!`);
+  } else {
+    // Keep the existing scout shortcut. A map identifies a new site without
+    // paying its loot, resolving its dilemma or skipping a trip.
+    const site = state.worldNodes?.find(n => !n.discovered && !n.resolved && n.kind !== 'echo_city');
+    if (site) site.discovered = true;
+    const anchor = getCampAnchor(state);
+    const route = buildShortcutTiles(state, anchor.x, anchor.y, pos.x, pos.y);
+    const existing = new Set((fl.shortcutTiles ?? []).map(t => `${t.x},${t.y}`));
+    const added = route.filter(t => !existing.has(`${t.x},${t.y}`));
+    fl.shortcutTiles = [...(fl.shortcutTiles ?? []), ...added];
+    summary = `${friend} carried news of ${camp} upriver.` +
+      (site ? ` Mapped ${site.name}.` : '') +
+      (added.length ? ` Trail extended by ${added.length} tiles.` : '');
+  }
+  watch.witnessId = witness.id;
+  watch.phase = ending;
+  fl.riverLeadAction = 'found';
+  fl.riverLeadSummary = summary;
+  addPawnMemory(state, witness, { kind: 'river_light', otherName: friend, otherId: ally?.id,
+    moodDelta: 5, opinionDelta: ally ? 25 : 0, durationSec: 12 * SECONDS_PER_DAY, summary });
+  upsertThought(witness, 'river_reply', `${friend} made it`, 5, 240, state.gameTime);
+  setSpeechBubble(witness, '🏮', state.gameTime, 5, ally ? `Welcome, ${friend}.` : `Safe travels, ${friend}.`);
+  pushStoryAlert(state, `${friend} • ${camp}`, summary, 'good', witness.x, witness.y);
+  spawnWarmSparks(state, witness.x, witness.y, fl.campBannerColor || '#fde68a');
+  sound.play('good');
   return true;
 }
 
@@ -1430,7 +1516,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
 
       const rex = getRex(state);
       const owner =
-        (fl.wrenchOwnerId ? state.pawns.find((p) => p.id === fl.wrenchOwnerId && !p.dead) : undefined) ??
+        (fl.wrenchOwnerId ? state.pawns.find((p) => p.id === fl.wrenchOwnerId && !p.dead && !p.awayOnExpeditionId) : undefined) ??
         getLivingColonists(state)[0];
 
       if (rex && owner) {
@@ -1614,6 +1700,8 @@ export function stepFirstLight(state: GameState, dt: number): void {
     if (!fl.riverLeadPos) {
       fl.riverLeadPos = computeRiverLeadPos(state, fl);
     }
+    checkRiverReply(state, fl);
+    if (fl.riverLeadAction === 'found') return;
     if (Math.random() < dt * 0.45 && state.particles.length < 70) {
       state.particles.push({
         x: fl.riverLeadPos.x + 0.5 + (Math.random() - 0.5) * 0.6,

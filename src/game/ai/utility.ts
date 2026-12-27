@@ -1,3 +1,4 @@
+import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
 import { findPath } from '../pathfinding';
@@ -120,7 +121,7 @@ function priorityScore(prio: number): number {
 
 function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: number): boolean {
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
     if (p.job.targetX === tx && p.job.targetY === ty && p.job.type !== 'idle') return true;
   }
   return false;
@@ -128,7 +129,7 @@ function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: 
 
 export function isItemClaimedByOther(state: GameState, itemId: string, pawnId: string): boolean {
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
     if (p.job.type === 'haul' && p.job.targetId === itemId) return true;
   }
   return false;
@@ -141,7 +142,7 @@ export function isTargetPawnClaimedByOther(
   jobTypes: PawnJob['type'][]
 ): boolean {
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony') continue;
+    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
     if (p.job.targetId === targetPawnId && jobTypes.includes(p.job.type)) return true;
   }
   return false;
@@ -341,6 +342,7 @@ export function chooseUtilityJob(
   ambientTemp: number,
   isPowered: boolean
 ): boolean {
+  if (!isAtCamp(pawn)) return false;
   const idx = getColonyIndex(state);
   const candidates: CandidateAction[] = [];
   const limbInfo = getLimbImpairment(pawn);
@@ -393,7 +395,7 @@ export function chooseUtilityJob(
         p.faction === 'colony' &&
         !p.dead &&
         p.id !== pawn.id &&
-        !p.awayOnExpeditionId &&
+        isAtCamp(p) &&
         (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
         !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
     );
@@ -1201,7 +1203,7 @@ export function chooseUtilityJob(
       p.faction === 'colony' &&
       !p.dead &&
       !p.downed &&
-      !p.awayOnExpeditionId &&
+      isAtCamp(p) &&
       p.id !== pawn.id &&
       p.job.type !== 'sleep' &&
       dist(pawn.x, pawn.y, p.x, p.y) < 16
@@ -1447,7 +1449,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
 
   if (pawn.dead) return ['Colonist has fallen.'];
   if (pawn.downed) return ['Incapacitated — needs rescue and tending by a colony doctor.'];
-  if (pawn.awayOnExpeditionId) return ['Currently away on a World Map expedition.'];
+  if (!isAtCamp(pawn)) return ['Currently away on a World Map expedition.'];
   if (pawn.drafted) {
     reasons.push('Drafted for manual combat orders — undraft to resume autonomous colony work.');
   }
@@ -1501,7 +1503,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
       p.faction === 'colony' &&
       !p.dead &&
       p.id !== pawn.id &&
-      !p.awayOnExpeditionId &&
+      isAtCamp(p) &&
       (p.downed || p.bleeding > 0.05)
   );
   if (downedFriend && getRolePriority(pawn, 'doctor') > 0) {

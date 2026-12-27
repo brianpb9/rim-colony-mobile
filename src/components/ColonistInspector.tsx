@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { ROLE_LABELS, TRAIT_POOL, WEAPONS } from '../game/constants';
+import { getPawnJourney } from '../game/character/journey';
 import {
   EXPRESSION_LABELS,
   resolveExpression,
@@ -27,6 +28,7 @@ import {
   recruitDownedRaider,
   toggleDraft,
   togglePawnPinned,
+  canApplyAidNow,
   useFieldMedkit,
 } from '../game/engine';
 import type { BodyPartSlot, GameState, Pawn } from '../game/types';
@@ -40,6 +42,7 @@ export interface ColonistInspectorProps {
   isLandscape?: boolean;
   onClose: () => void;
   onLocate: (x: number, y: number) => void;
+  onOpenWorld?: () => void;
   onOpenFullProfile: (pawnId: string, tab?: ProfileTab) => void;
   onMutate: () => void;
 }
@@ -137,13 +140,14 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   isLandscape = false,
   onClose,
   onLocate,
+  onOpenWorld,
   onOpenFullProfile,
   onMutate,
 }) => {
   const isColony = pawn.faction === 'colony';
   const isRaiderPrisoner = pawn.faction === 'raider' && pawn.downed && !pawn.dead;
   const isVisitorOrTrader = (pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead;
-  const isHardPaused = state.speed === 0 && state.pauseReason !== 'modal';
+  const isHardPaused = state.speed === 0 && !canApplyAidNow(state, pawn);
 
   const hasHostiles = useMemo(
     () =>
@@ -156,6 +160,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const isRally = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
   const expression = resolveExpression(pawn, hasHostiles, isRally);
   const expressionLabel = EXPRESSION_LABELS[expression];
+  const journey = getPawnJourney(state, pawn);
   const concern = getMostUrgentConcern(state, pawn);
 
   const traitDef = useMemo(
@@ -179,6 +184,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       ? Math.ceil(pawn.medicalRecoveryUntil - state.gameTime)
       : 0;
   const medkitDisabled =
+    Boolean(pawn.awayOnExpeditionId) ||
     !needsMedical ||
     isHardPaused ||
     state.resources.medicine < 1 ||
@@ -237,18 +243,6 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
   const handleMedkit = () => {
     if (medkitDisabled) return;
-    if (state.speed === 0 && state.pauseReason === 'modal') {
-      const prevSpeed = state.speed;
-      state.speed = state.lastActiveSpeed ?? 1;
-      try {
-        if (useFieldMedkit(state, pawn.id)) {
-          onMutate();
-        }
-      } finally {
-        state.speed = prevSpeed;
-      }
-      return;
-    }
     if (useFieldMedkit(state, pawn.id)) {
       onMutate();
     }
@@ -396,8 +390,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         <span className="text-[11px] font-semibold text-[#65B5CE] shrink-0">
           {expressionLabel}
         </span>
-        <span className="text-[11px] text-[#F1EDE2] truncate font-medium">
-          {pawn.awayOnExpeditionId ? 'On World Expedition' : pawn.job.label}
+        <span className={`text-[11px] text-[#F1EDE2] font-medium ${journey ? 'text-right' : 'truncate'}`}>
+          {journey?.summary ?? pawn.job.label}
         </span>
       </div>
 
@@ -515,16 +509,24 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onLocate(pawn.x, pawn.y)}
-              aria-label={`Locate ${pawn.name}`}
-              className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+              disabled={Boolean(journey && (journey.isScout || !onOpenWorld))}
+              onClick={() => journey ? onOpenWorld?.() : onLocate(pawn.x, pawn.y)}
+              aria-label={journey ? journey.isScout ? journey.summary : 'Open World Map' : `Locate ${pawn.name}`}
+              title={journey?.summary}
+              className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition disabled:opacity-40"
             >
-              <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-              {!isLandscape && <span>Locate</span>}
+              {journey ? (
+                <span>{journey.isScout ? 'Away' : 'World'}</span>
+              ) : (
+                <>
+                  <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                  {!isLandscape && <span>Locate</span>}
+                </>
+              )}
             </button>
           </div>
 
-          {needsMedical && (
+          {needsMedical && !journey && (
             <div className={`grid ${pawn.downed ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
               {pawn.downed && (
                 <button

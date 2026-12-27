@@ -1,3 +1,9 @@
+import { runRiverTests, runRescueTests, runContinuousTests } from './river.test';
+import { runJourneyTests } from './journey.test';
+import { runAwayTests } from './away.test';
+import { runBattleMemoryTests } from './battle-memory.test';
+import { applyToolBatch, prefabCost, undoLastBuildBatch } from '../src/game/engine';
+import { ROOM_PREFABS } from '../src/game/constants';
 import {
   BASE_UNIT_PRICES,
   DEFAULT_TRADER_SILVER,
@@ -2839,6 +2845,37 @@ function suite17FirstLightPrototype(): string {
 // Runner Export
 // ---------------------------------------------------------------------------
 
+function suiteStarterDorm(): string {
+  const s = createInitialGameState('Dorm');
+  const dorm = ROOM_PREFABS.find(p => p.id === 'dorm_3bed')!;
+  const place = () => applyToolBatch(s, [{ x: 10, y: 10 }], { category: 'prefab', prefab: dorm.id });
+  const plots = dorm.cells.map(c => s.tiles[c.dy + 10][c.dx + 10]);
+  for (const t of plots) {
+    t.terrain = 'dirt';
+    t.structure = null;
+    t.natural = 'none';
+    t.blueprint = null;
+  }
+  s.resources.wood = 130;
+  const wood = prefabCost(dorm).wood!;
+  const failure = place();
+  assert(failure.placed === 0 && failure.missingResource?.missing === wood - 130, 'Shortfall not reported');
+  assert(s.resources.wood === 130 && plots.every(t => !t.blueprint), 'Partial charge or blueprint');
+  s.resources.wood = wood;
+  plots[plots.length - 1].natural = 'rock';
+  assert(place().placed === 0 && s.resources.wood === wood && plots.every(t => !t.blueprint), 'Partial plan on rock');
+  plots[plots.length - 1].natural = 'none';
+  plots[0].natural = 'tree';
+  assertEqual(place().placed, 1, 'Full dorm');
+  assertEqual(plots.filter(t => t.blueprint?.structure === 'bed').length, 3, 'All beds planned');
+  assertEqual(s.resources.wood, 0, 'Exact price');
+  assertEqual(undoLastBuildBatch(s), plots.length, 'Full undo');
+  assertEqual(s.resources.wood, wood, 'Refund');
+  assertEqual(plots[0].natural, 'tree', 'No instant harvest on placement or undo');
+  assertEqual(undoLastBuildBatch(s), 0, 'No repeat refund');
+  return `130 wood cannot buy the ${wood}-wood dorm. Three beds and full refund verified.`;
+}
+
 const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
@@ -2857,6 +2894,37 @@ const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 15 (Research Off Stop, Stale Suggestion, Recruited joinedDay, Modal Medkit & Broken-Promise AI)', fn: suite15ResearchOffSuggestionJoinedDayMedkitAndPromiseAI },
   { name: 'Suite 16 (Priority 7 — Long-Horizon Headless Balancing: Day 10, 30, 100, 300)', fn: suite16LongHorizonBalancingBenchmark },
   { name: 'Suite 17 (First Light 30m Opening Prototype — A/B Isolation, 2 Divergent Choices from Identical Save, Ignore Path, 1x/3x & Save/Reload)', fn: suite17FirstLightPrototype },
+  { name: 'Suite 18 (River lantern)', fn: () => {
+    const r = runRiverTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 19 (Rescue and critical bleeding)', fn: () => {
+    const r = runRescueTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 20 (Battle memories)', fn: () => {
+    const r = runBattleMemoryTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 21 (Traveler isolation)', fn: () => {
+    const r = runAwayTests();
+    currentSuiteAssertions += r.assertions;
+    return 'No jobs, local hits or drafting while away';
+  } },
+  { name: 'Suite 22 (Journey rendering)', fn: () => withSeededRandom(183, () => {
+    const result = runJourneyTests();
+    assert(result.length > 0, 'Traveler renderer checks did not complete');
+    return result;
+  }) },
+  { name: 'Suite 23 (Prefab cost and placement)', fn: suiteStarterDorm },
+  { name: 'Suite 24 (From Rex to river medic and reload)', fn: () => {
+    const r = runContinuousTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
 ];
 
 export async function runAllTests() {

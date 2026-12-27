@@ -1,5 +1,6 @@
 import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
+import { isAtCamp } from './character/journey';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
 import { getColonyPower, getDragTiles } from './engine';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
@@ -3421,7 +3422,7 @@ function drawPawnBody(
     const flGreetId = fl?.rexGreetedById;
     for (let i = 0; i < state.pawns.length; i++) {
       const other = state.pawns[i];
-      if (other.faction !== 'colony' || other.dead) continue;
+      if (other.faction !== 'colony' || other.dead || !isAtCamp(other)) continue;
       if (other.bondedPetId === pawn.id || pawn.bondedPetId === other.id) {
         if (Math.hypot(other.x - pawn.x, other.y - pawn.y) < 3.5) {
           petNearOwner = true;
@@ -4139,7 +4140,7 @@ function drawScreenPawnLabels(
   ctx.save();
 
   for (const pawn of state.pawns) {
-    if (pawn.dead) continue;
+    if (pawn.dead || !isAtCamp(pawn)) continue;
     const isSelected = selectedPawnIds.includes(pawn.id);
     if (pawn.faction === 'wildlife' && !isSelected && !pawn.markedForHunt) continue;
 
@@ -4647,7 +4648,7 @@ function collectWorldLights(
         haloAlpha: 0.25,
       });
     }
-    if (fl.stage === 'aftermath_open' && fl.riverLeadPos) {
+    if (fl.stage === 'aftermath_open' && fl.riverLeadAction !== 'found' && fl.riverLeadPos) {
       lights.push({
         wx: (fl.riverLeadPos.x + 0.5) * TILE_SIZE,
         wy: (fl.riverLeadPos.y + 0.5) * TILE_SIZE,
@@ -4915,7 +4916,7 @@ function drawMinimap(
       );
       ctx.fill();
     }
-    if (fl.stage === 'aftermath_open' && fl.riverLeadPos) {
+    if (fl.stage === 'aftermath_open' && fl.riverLeadAction !== 'found' && fl.riverLeadPos) {
       ctx.fillStyle = '#fcd34d';
       ctx.beginPath();
       ctx.arc(
@@ -4931,7 +4932,7 @@ function drawMinimap(
 
   // Live pawn dots
   for (const p of state.pawns) {
-    if (p.dead) continue;
+    if (p.dead || !isAtCamp(p)) continue;
     ctx.fillStyle =
       p.faction === 'colony'
         ? '#4ade80'
@@ -5802,7 +5803,7 @@ function drawFirstLightWorldProps(
 
   // Beat 5: Drifting River Signal Lantern (aftermath_open) + optional Marked Pennant
   if (
-    fl.stage === 'aftermath_open' &&
+    fl.stage === 'aftermath_open' && fl.riverLeadAction !== 'found' &&
     fl.riverLeadPos &&
     fl.riverLeadPos.x >= minX - 2 &&
     fl.riverLeadPos.x <= maxX + 2 &&
@@ -6478,7 +6479,7 @@ export function renderGame(
 
   // Layer 4: Selected/Drafted Movement Paths
   for (const pawn of state.pawns) {
-    if (pawn.dead || pawn.path.length === 0) continue;
+    if (pawn.dead || !isAtCamp(pawn) || pawn.path.length === 0) continue;
     if (!selectedPawnIds.includes(pawn.id) && !pawn.drafted) continue;
     ctx.strokeStyle = pawn.drafted ? 'rgba(56, 189, 248, 0.55)' : 'rgba(253, 224, 71, 0.4)';
     ctx.lineWidth = 2;
@@ -6507,11 +6508,11 @@ export function renderGame(
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
     state.pawns
-      .filter((p) => p.faction === 'colony' && p.drafted && p.draftAttackId)
+      .filter((p) => p.faction === 'colony' && isAtCamp(p) && p.drafted && p.draftAttackId)
       .map((p) => p.draftAttackId!)
   );
 
-  const sortedPawns = [...state.pawns].sort((a, b) => a.y - b.y);
+  const sortedPawns = state.pawns.filter(isAtCamp).sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
     if (pawn.dead && pawn.faction !== 'colony') continue;
     drawPawnBody(

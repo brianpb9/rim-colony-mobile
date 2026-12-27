@@ -1,4 +1,5 @@
 import type { Pawn } from '../types';
+import { isAtCamp } from './journey';
 
 export type CharacterExpression =
   | 'sleeping'
@@ -52,7 +53,10 @@ export function resolveExpression(
   const mood = typeof pawn.mood === 'number' ? pawn.mood : 60;
   const rest = typeof pawn.rest === 'number' ? pawn.rest : 80;
   const food = typeof pawn.food === 'number' ? pawn.food : 80;
-  const jobType = pawn.job?.type ?? 'idle';
+  // A previous local job or a threat back home shouldn't change a scout's face.
+  const local = isAtCamp(pawn);
+  const jobType = local ? pawn.job?.type ?? 'idle' : 'idle';
+  const localThreat = local && hasHostiles;
   const mentalBreakType = pawn.mentalBreakType ?? null;
   const illnessSeverity = pawn.illness?.severity ?? 0;
 
@@ -77,9 +81,9 @@ export function resolveExpression(
 
   // Fear when fleeing, sheltering, hiding, or under active threat
   if (
-    pawn.fleeing ||
+    (local && pawn.fleeing) ||
     mentalBreakType === 'hide_in_room' ||
-    (hasHostiles &&
+    (localThreat &&
       pawn.faction !== 'raider' &&
       !pawn.drafted &&
       (pawn.trait === 'Wimp' || jobType === 'shelter' || hpRatio < 0.6))
@@ -118,7 +122,7 @@ export function resolveExpression(
   }
 
   // Rally cry, drafted combat readiness, or active engagement
-  if (isRally || pawn.drafted || jobType === 'attack' || (hasHostiles && pawn.trait === 'Tough')) {
+  if (local && (isRally || pawn.drafted || jobType === 'attack' || (hasHostiles && pawn.trait === 'Tough'))) {
     return 'confident';
   }
 

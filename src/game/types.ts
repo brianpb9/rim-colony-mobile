@@ -218,6 +218,8 @@ export interface PawnMemory {
   id: string;
   kind:
     | 'saved_life'
+    | 'raid_survived'
+    | 'river_light'
     | 'fought_together'
     | 'chat'
     | 'insult'
@@ -797,6 +799,13 @@ export interface FirstLightState {
   riverLeadPos?: { x: number; y: number };
   riverLeadAction?: 'marked' | 'lookout' | 'deferred' | 'found';
   riverLeadSummary?: string;
+  riverWatch?: {
+    method: 'marked' | 'lookout' | 'deferred';
+    witnessId?: string;
+    replyAt: number;
+    phase: 'waiting' | 'answered' | 'welcomed' | 'trail';
+    friendId?: string;
+  };
 }
 
 export interface GameState {

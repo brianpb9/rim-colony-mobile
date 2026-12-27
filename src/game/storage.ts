@@ -634,7 +634,13 @@ export function migrateGameState(parsed: GameState): GameState {
     if (p.joy === undefined) p.joy = 78;
     if (p.social === undefined) p.social = 75;
     if (p.comfort === undefined) p.comfort = 72;
-    if (!p.memories) p.memories = [];
+    if (!Array.isArray(p.memories)) p.memories = [];
+    // Old saves tagged the landing as a feast. Preserve the original text and date.
+    for (const memory of p.memories) {
+      if (memory?.kind === 'feast' && memory.summary?.startsWith('Landed on Drift-7 as ')) {
+        memory.kind = 'recruited';
+      }
+    }
     if (!p.scars) p.scars = [];
     if (!p.schedule) p.schedule = 'standard';
     if (!Array.isArray(p.path)) p.path = [];

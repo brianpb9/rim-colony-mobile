@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { TILE_SIZE } from '../game/constants';
+import { isAtCamp } from '../game/character/journey';
 import {
   applyToolBatch,
   commandDraftedAttack,
@@ -491,7 +492,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const candidates: Array<{ pawn: Pawn; distPx: number }> = [];
 
     for (const p of state.pawns) {
-      if (p.dead || p.awayOnExpeditionId) continue;
+      if (p.dead || !isAtCamp(p)) continue;
       const distPx = Math.hypot(
         (p.x - wx) * TILE_SIZE * cam.zoom,
         (p.y - wy) * TILE_SIZE * cam.zoom
@@ -522,6 +523,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       (p) =>
         selectedIdsRef.current.includes(p.id) &&
         p.faction === 'colony' &&
+        isAtCamp(p) &&
         p.drafted &&
         !p.dead &&
         !p.downed
@@ -532,7 +534,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       let nearest: Pawn | undefined;
       let nearestDist = Infinity;
       for (const p of state.pawns) {
-        if (p.faction !== 'colony' || p.dead || p.awayOnExpeditionId) continue;
+        if (p.faction !== 'colony' || p.dead || !isAtCamp(p)) continue;
         const d = Math.hypot(p.x - wx, p.y - wy);
         if (d < nearestDist) {
           nearestDist = d;

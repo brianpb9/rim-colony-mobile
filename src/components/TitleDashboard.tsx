@@ -1315,7 +1315,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                 <div className="space-y-1.5" data-testid="opening-style-ab-toggle">
                   <div className="flex items-center justify-between gap-2">
                     <span className="rim-display text-xs uppercase tracking-[0.12em] text-[#E8AD55] font-bold">
-                      5. Opening Style (A/B)
+                      5. How will you land?
                     </span>
                     <span className="text-[11px] text-[#AEC0C1]">
                       Drop-Pod Survivors only
@@ -1339,7 +1339,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <span className="text-xs font-bold text-[#F1EDE2]">
-                          First Light (30m Prototype)
+                          First Light
                         </span>
                         <span
                           className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
@@ -1348,11 +1348,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                               : 'bg-[#26363B] text-[#AEC0C1]'
                           }`}
                         >
-                          A
+                          Story
                         </span>
                       </div>
                       <p className="text-[11px] text-[#AEC0C1] mt-1 leading-snug">
-                        Interactive opening with Rex, portable camp lamp, distant signal &amp; personal choices.
+                        Rex stole a wrench. Across the river, someone is answering your light.
                       </p>
                     </button>
 
@@ -1382,11 +1382,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                               : 'bg-[#26363B] text-[#AEC0C1]'
                           }`}
                         >
-                          B
+                          Sandbox
                         </span>
                       </div>
                       <p className="text-[11px] text-[#AEC0C1] mt-1 leading-snug">
-                        Original sandbox touchdown for direct A/B comparison.
+                        Land with your crew and build freely, without the lantern story.
                       </p>
                     </button>
                   </div>

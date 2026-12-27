@@ -49,8 +49,13 @@ import {
   Radio,
   Sparkles,
 } from 'lucide-react';
-import { BUILD_MENU_ORDER, ROOM_PREFABS, STRUCTURES, TILE_SIZE } from './game/constants';
+import { BUILD_MENU_ORDER, SECONDS_PER_DAY, ROOM_PREFABS, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
+  canApplyAidNow,
+  criticalBloodLoss,
+  isWithdrawingUnderTruce,
+  prefabCost,
+  useFieldMedkit,
   commandDraftedAutoCover,
   commandDraftedRetreat,
   commandRescuePawn,
@@ -73,6 +78,7 @@ import {
   undoLastBuildBatch,
 } from './game/engine';
 import { createInitialGameState } from './game/mapGen';
+import { getPawnJourney } from './game/character/journey';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
 import {
@@ -82,6 +88,8 @@ import {
   chooseFirstLightPath,
   customizeFirstLightCamp,
   getScoutChoreImpact,
+  riverWitness,
+  settleRiverLight,
   placePortableLamp,
   skipFirstLightStory,
   triggerLampBlink,
@@ -193,7 +201,10 @@ export function App() {
   const [storyChipCollapsed, setStoryChipCollapsed] = useState(false);
 
   // Core mutable simulation & camera refs
-  const stateRef = useRef<GameState>(createInitialGameState('Emberfall', 'temperate', 'classic', 'crashlanded'));
+  // The simulation is mutable. Construct it once, never on each HUD refresh.
+  const [stateRef] = useState(() => ({
+    current: createInitialGameState('Emberfall', 'temperate', 'classic', 'crashlanded'),
+  }));
   const cameraRef = useRef<Camera>({
     x: (stateRef.current.width * TILE_SIZE) / 2,
     y: (stateRef.current.height * TILE_SIZE) / 2,
@@ -237,13 +248,14 @@ export function App() {
   }, [welcomeBackMsg]);
 
   // Expand story chip cleanly when First Light advances to a new beat
+  const riverPhase = stateRef.current.firstLight?.riverWatch?.phase;
   const currentFirstLightStage = stateRef.current.firstLight?.stage;
   useEffect(() => {
     if (currentFirstLightStage) {
       setStoryChipCollapsed(false);
       setLampCustomizeMode(false);
     }
-  }, [currentFirstLightStage]);
+  }, [currentFirstLightStage, riverPhase]);
 
   // Sync accessibility prefs to DOM & GameState
   useEffect(() => {
@@ -299,7 +311,7 @@ export function App() {
         st.pendingEvent || st.pendingRaidNegotiation || st.gameOver || st.victory
       );
       const hasActiveHostiles = st.pawns.some(
-        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !p.fleeing
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p) && !p.fleeing
       );
       if (
         st.speed === 0 &&
@@ -415,7 +427,7 @@ export function App() {
 
         // Update music mode dynamically
         const hasHostiles = st.pawns.some(
-          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p)
         );
         const hasCrisis = st.pawns.some(
           (p) => p.faction === 'colony' && !p.dead && (p.downed || p.mentalBreakUntil > st.gameTime)
@@ -692,15 +704,17 @@ export function App() {
 
   const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
   const hostiles = state.pawns.filter(
-    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p)
   );
-  const downedColonists = colonists.filter((p) => p.downed);
-  const anyDrafted = colonists.some((p) => p.drafted);
+  const downedColonists = colonists.filter((p) => !p.awayOnExpeditionId && p.downed);
+  const critical = colonists.filter(criticalBloodLoss)
+    .sort((a, b) => a.hp / a.bleeding - b.hp / b.bleeding)[0];
+  const anyDrafted = colonists.some((p) => p.drafted && !p.awayOnExpeditionId);
   const isTacticalMode = hostiles.length > 0 || anyDrafted;
 
   const displayedColonists = colonists.filter((p) => {
     if (rosterFilter === 'injured') return p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.85;
-    if (rosterFilter === 'drafted') return p.drafted;
+    if (rosterFilter === 'drafted') return p.drafted && !p.awayOnExpeditionId;
     if (rosterFilter === 'pinned') return Boolean(p.pinned);
     return true;
   });
@@ -737,10 +751,11 @@ export function App() {
     | 'signal_reply'
     | 'lamp_controls'
     | 'stranger_choice'
-    | 'aftermath_lead';
+    | 'aftermath_lead'
+    | 'river_reply';
 
   let firstLightChipMode: FirstLightChipMode = null;
-  if (flActive && fl) {
+  if (flActive && fl && !critical && !hostiles.length && !downedColonists.length) {
     if (fl.stage === 'rex_wrench' && fl.rexHasWrench) {
       firstLightChipMode = 'rex_wrench';
     } else if (activeTool.category === 'lamp') {
@@ -757,9 +772,23 @@ export function App() {
       firstLightChipMode = 'stranger_choice';
     } else if (fl.stage === 'aftermath_open' && !fl.riverLeadAction) {
       firstLightChipMode = 'aftermath_lead';
+    } else if (fl.stage === 'aftermath_open' && riverPhase === 'answered') {
+      firstLightChipMode = 'river_reply';
     }
   }
 
+  const watcher = firstLightChipMode === 'aftermath_lead' ? riverWitness(state, true) : undefined;
+  const endRiver = (ending: 'welcomed' | 'trail') => {
+    sound.unlock();
+    if (!settleRiverLight(state, ending)) {
+      showToast('Check food, available crew and an open path from the river.', false);
+      return;
+    }
+    const medic = state.pawns.find(p => p.id === fl?.riverWatch?.friendId);
+    if (medic) jumpToTile(Math.floor(medic.x), Math.floor(medic.y));
+    showToast(fl?.riverLeadSummary || 'The river is quiet.');
+    forceUiSync();
+  };
   const eligibleScouts = colonists.filter((p) => !p.downed && !p.awayOnExpeditionId);
   const effectiveScout =
     eligibleScouts.find((p) => p.id === selectedScoutId) ?? eligibleScouts[0] ?? null;
@@ -886,7 +915,8 @@ export function App() {
             </div>
 
             {/* Adaptive Milestone Pill (Primary Objective synced with Guide & Home) */}
-            {!isLandscape && (
+            {!isLandscape && !critical && !hostiles.length && !downedColonists.length &&
+             (!firstLightChipMode || storyChipCollapsed) && (
               <button
                 type="button"
                 onClick={() => setGuideOpen(true)}
@@ -1276,6 +1306,7 @@ export function App() {
           )}
 
           {displayedColonists.map((p) => {
+            const journey = getPawnJourney(state, p);
             const isSelected = selectedPawnIds.includes(p.id);
             const hpPct = Math.max(0, Math.min(100, (p.hp / Math.max(1, p.maxHp)) * 100));
             const moodPct = Math.max(0, Math.min(100, p.mood));
@@ -1286,13 +1317,14 @@ export function App() {
               <button
                 key={p.id}
                 type="button"
+                title={journey?.summary}
                 data-testid={`portrait-card-${p.name.toLowerCase()}`}
                 onClick={() => {
                   sound.unlock();
                   setSelectedPawnIds([p.id]);
                   setActiveTool({ category: 'select' });
                   setDockTab('select');
-                  jumpToTile(p.x, p.y);
+                  if (!journey) jumpToTile(p.x, p.y);
                 }}
                 onDoubleClick={() => setProfileModal({ pawnId: p.id })}
                 className={`relative shrink-0 w-[62px] rounded-xl px-1.5 pt-1 pb-1.5 flex flex-col items-center transition border ${
@@ -1313,7 +1345,11 @@ export function App() {
                     isRally={Boolean(state.rallyUntil && state.rallyUntil > state.gameTime)}
                   />
                   {/* Crisis-only corner badge */}
-                  {p.downed ? (
+                  {journey ? (
+                    <span className="absolute -top-1 -right-1 p-0.5 rounded-full bg-[#65B5CE] text-[#11191C]">
+                      <Compass className="w-3.5 h-3.5" />
+                    </span>
+                  ) : p.downed ? (
                     <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#B9382F] text-white text-[10px] font-bold flex items-center justify-center border border-[#11191C]">
                       +
                     </span>
@@ -1330,6 +1366,7 @@ export function App() {
                 <span className="text-[11px] font-semibold leading-tight truncate w-full text-center mt-0.5 text-[#F1EDE2]">
                   {p.name}
                 </span>
+                {journey && <span className="text-[10px] leading-tight text-center text-[#98DBEC]">{journey.label}</span>}
                 <div className="w-full flex flex-col gap-0.5 mt-0.5">
                   <div className="w-full h-1 rounded-full bg-[#11191C] overflow-hidden">
                     <div
@@ -1510,7 +1547,7 @@ export function App() {
         <button
           type="button"
           onClick={() => {
-            const c = colonists[0];
+            const c = colonists.find(p => !p.awayOnExpeditionId);
             if (c) jumpToTile(c.x, c.y);
           }}
           aria-label="Center on colony"
@@ -1525,6 +1562,7 @@ export function App() {
       {isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
         <div className="pointer-events-auto absolute z-20 right-16 top-28">
           <ColonistInspector
+            onOpenWorld={() => setWorldTab('map')}
             state={state}
             pawn={selectedPawn}
             isLandscape={isWide}
@@ -1538,6 +1576,15 @@ export function App() {
 
       {/* BOTTOM CONTEXTUAL DOCK & SUB-BARS */}
       <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col items-center gap-1.5 px-2 pb-2 safe-bottom safe-x">
+        {flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
+         !isTacticalMode && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
+          <button type="button" onClick={() => {
+              if (fl.riverLeadPos) jumpToTile(fl.riverLeadPos.x, fl.riverLeadPos.y);
+            }}
+            className="pointer-events-auto min-h-[44px] rounded-xl rim-panel-warm px-3 text-xs text-[#E8AD55]">
+            {fl.missingFriendName} · River watch · {Math.max(0, (fl.riverWatch.replyAt - state.gameTime) * 24 / SECONDS_PER_DAY).toFixed(1)}h
+          </button>
+        )}
         {/* FIRST LIGHT COMPACT NON-BLOCKING STORY CHIP (Lifts smoothly above Inspector/Tactical/Dock) */}
         {firstLightChipMode && fl && (
           storyChipCollapsed &&
@@ -1554,7 +1601,7 @@ export function App() {
               className="pointer-events-auto min-h-[44px] px-3.5 rounded-xl rim-panel-warm border border-[#E8AD55]/85 text-xs font-bold text-[#E8AD55] shadow-xl flex items-center gap-2"
             >
               <Sparkles className="w-4 h-4 shrink-0" />
-              <span>First Light · Show Prompt</span>
+              <span>{firstLightChipMode === 'river_reply' ? `${fl.missingFriendName} is waiting` : 'First Light · Show Prompt'}</span>
             </button>
           ) : (
             <section
@@ -1580,7 +1627,7 @@ export function App() {
                         <span>First Light · Camp Hound</span>
                       </div>
                       <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
-                        Rex swiped a wrench — tap near any colonist to call him back.
+                        Rex stole a wrench. Who should call him back?
                       </p>
                     </div>
                     <button
@@ -1593,18 +1640,21 @@ export function App() {
                     </button>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      data-testid="first-light-call-rex"
-                      onClick={() => {
-                        sound.unlock();
-                        callRexToPawn(state);
-                        forceUiSync();
-                      }}
-                      className="min-h-[44px] px-3.5 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[120px]"
-                    >
-                      Call Rex
-                    </button>
+                    {eligibleScouts.map((person, i) => (
+                      <button type="button" key={person.id}
+                        data-testid={i === 0 ? 'first-light-call-rex' : `first-light-greet-${person.id}`}
+                        onClick={() => {
+                          sound.unlock();
+                          if (callRexToPawn(state, person.id)) {
+                            jumpToTile(Math.floor(person.x), Math.floor(person.y));
+                            showToast(`${person.name} • ${fl.rexGreetingStyle === 'warm' ? 'Good boy, Rex.' : 'Tools stay in the kit, Rex.'}`);
+                          }
+                          forceUiSync();
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1">
+                        {person.name}
+                      </button>
+                    ))}
                     <button
                       type="button"
                       data-testid="first-light-play-free"
@@ -1855,7 +1905,7 @@ export function App() {
                       </div>
                       <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
                         {firstLightChipMode === 'signal_reply'
-                          ? 'A distant light answered twice across the trees.'
+                          ? (fl.replyEchoedCount ? 'Someone is copying your signal.' : 'Two flashes beyond the trees.')
                           : 'Test your lantern shutter, reposition the lamp, or update your camp cloth mark.'}
                       </p>
                       {fl.playerBlinkPattern && (
@@ -2112,8 +2162,8 @@ export function App() {
                         <span>First Light · River Lantern Sighting</span>
                       </div>
                       <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
-                        Faint lantern moving along the river ({fl.missingFriendName ?? 'missing friend'}?) —
-                        what&apos;s your plan?
+                        {fl.missingFriendName} might see our ribbon in 8.4h. A flare takes 2.8h.
+                        {' '}{watcher ? `${watcher.name} can signal for 12 rest.` : 'No rested signaler.'}
                       </p>
                     </div>
                     <button
@@ -2128,7 +2178,7 @@ export function App() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      data-testid="first-light-river-mark"
+                      data-testid="first-light-river-mark" disabled={!riverWitness(state)}
                       onClick={() => {
                         sound.unlock();
                         actOnRiverLead(state, 'marked');
@@ -2143,7 +2193,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      data-testid="first-light-river-watch"
+                      data-testid="first-light-river-watch" disabled={!watcher}
                       onClick={() => {
                         sound.unlock();
                         actOnRiverLead(state, 'lookout');
@@ -2151,7 +2201,7 @@ export function App() {
                       }}
                       className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex-1 min-w-[100px]"
                     >
-                      Keep Watch
+                      Send flare
                     </button>
                     <button
                       type="button"
@@ -2163,7 +2213,31 @@ export function App() {
                       }}
                       className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
                     >
-                      Focus on Camp
+                      Tomorrow 06:00
+                    </button>
+                  </div>
+                </>
+              )}
+              {firstLightChipMode === 'river_reply' && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 text-xs leading-snug text-[#F1EDE2]">
+                      <strong className="text-[#E8AD55]">{fl.riverLeadSummary}</strong>
+                      <p>“I can tend wounds here, or mark the way upriver.”</p>
+                    </div>
+                    <button type="button" aria-label="Decide later" onClick={() => setStoryChipCollapsed(true)}
+                      className="min-w-[44px] min-h-[44px] grid place-items-center text-[#AEC0C1]"><X className="w-4 h-4"/></button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button type="button" data-testid="river-welcome" disabled={state.resources.meal < 2 || !riverWitness(state)}
+                      onClick={() => endRiver('welcomed')}
+                      className="flex-1 min-h-[44px] rounded-xl rim-btn-brass text-xs font-bold px-2 disabled:opacity-50">
+                      Invite {fl.missingFriendName} · 2 meals · needs a bed
+                    </button>
+                    <button type="button" data-testid="river-trail" disabled={!riverWitness(state)}
+                      onClick={() => endRiver('trail')}
+                      className="flex-1 min-h-[44px] rounded-xl rim-btn-steel text-xs px-2">
+                      Send upriver · map the trail
                     </button>
                   </div>
                 </>
@@ -2176,6 +2250,7 @@ export function App() {
         {!isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
           <div className="pointer-events-auto w-full max-w-[420px]">
             <ColonistInspector
+              onOpenWorld={() => setWorldTab('map')}
               state={state}
               pawn={selectedPawn}
               isLandscape={false}
@@ -2184,6 +2259,20 @@ export function App() {
               onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
               onMutate={forceUiSync}
             />
+          </div>
+        )}
+
+        {critical && !anyFullModalOpen && (
+          <div role="alert" className="pointer-events-auto flex gap-2 items-center max-w-full rounded-xl bg-[#421C22] border border-[#F08076] text-white text-xs px-2 py-1">
+            <button type="button" className="min-h-[44px] px-2 text-left font-bold"
+              onClick={() => { jumpToTile(critical.x, critical.y); setProfileModal({ pawnId: critical.id, tab: 'health' }); }}>
+              {critical.name} · {Math.ceil(critical.hp)} HP · Bleeding
+            </button>
+            <button type="button" className="min-h-[44px] px-3 rounded-lg rim-btn-brass font-bold disabled:opacity-70"
+              disabled={!canApplyAidNow(state, critical) || state.resources.medicine < 1}
+              onClick={() => { if (useFieldMedkit(state, critical.id)) forceUiSync(); }}>
+              {state.resources.medicine < 1 ? 'No medicine' : canApplyAidNow(state, critical) ? 'Medkit · 1' : 'Resume for aid'}
+            </button>
           </div>
         )}
 
@@ -2223,7 +2312,7 @@ export function App() {
               onClick={() => {
                 setAllDrafted(state, !anyDrafted);
                 if (!anyDrafted) {
-                  setSelectedPawnIds(colonists.filter((c) => !c.downed).map((c) => c.id));
+                  setSelectedPawnIds(colonists.filter((c) => !c.downed && !c.awayOnExpeditionId).map((c) => c.id));
                 }
                 forceUiSync();
               }}
@@ -2360,8 +2449,9 @@ export function App() {
                       >
                         <div className="text-xs font-bold">{pf.shortName}</div>
                         <div className="text-[11px] text-[#AEC0C1]">
-                          {pf.width}×{pf.height} Blueprint
+                          {pf.width}×{pf.height}
                         </div>
+                        <ResourceCostPills cost={prefabCost(pf)} available={state.resources} compact />
                       </button>
                     );
                   })
@@ -2735,6 +2825,7 @@ export function App() {
       {/* LEVEL 2 FULL 7-TAB CHARACTER PROFILE MODAL */}
       {profileModal && (
         <CharacterProfileModal
+          onOpenWorld={() => setWorldTab('map')}
           state={state}
           pawnId={profileModal.pawnId}
           initialTab={profileModal.tab}

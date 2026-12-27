@@ -196,17 +196,8 @@ export function createColonist(
         expiresAt: 240,
       },
     ],
-    memories: [
-      {
-        id: uid('mem'),
-        kind: 'feast',
-        day: 1,
-        moodDelta: 5,
-        opinionDelta: 0,
-        expiresAt: 600,
-        summary: `Landed on Drift-7 as ${/^[aeiou]/i.test(backstory) ? 'an' : 'a'} ${backstory}.`,
-      },
-    ],
+    // The profile already renders arrival from joinedDay and backstory.
+    memories: [],
     scars: [],
     mentalBreakUntil: 0,
     trait: traitObj.name,

@@ -7,9 +7,14 @@ import {
   RelationEdge,
   WorldNode,
 } from '../types';
+import { isAtCamp } from '../character/journey';
 import { sound } from '../sound';
 
 const MAX_MEMORIES = 16;
+const MILESTONES = new Set<PawnMemory['kind']>([
+  'river_light', 'raid_survived', 'saved_life', 'owed_life', 'witnessed_death', 'wedding',
+  'kept_promise', 'broken_promise',
+]);
 
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
@@ -81,6 +86,15 @@ export function addPawnMemory(
   };
   pawn.memories.unshift(mem);
   if (pawn.memories.length > MAX_MEMORIES) {
+    // Keep the newest entry. Prefer evicting an older routine interaction over
+    // a recent turning point, still bounding storage if every entry is important.
+    for (let i = pawn.memories.length - 1; i > 0; i--) {
+      const older = pawn.memories[i];
+      if (!MILESTONES.has(older.kind) || older.expiresAt <= state.gameTime) {
+        pawn.memories.splice(i, 1);
+        break;
+      }
+    }
     pawn.memories.length = MAX_MEMORIES;
   }
   if (entry.otherId && opDelta !== 0) {
@@ -172,6 +186,7 @@ export function performSocialInteraction(
     fy?: number
   ) => void
 ) {
+  if (!isAtCamp(a) || !isAtCamp(b)) return;
   const edgeAB = getRelation(state, a.id, b.id);
   const edgeBA = getRelation(state, b.id, a.id);
 
@@ -352,7 +367,7 @@ export function performSocialInteraction(
     setSpeechBubble(a, '💍', state.gameTime, 7, 'Married!');
     setSpeechBubble(b, '💍', state.gameTime, 7, 'Married!');
     for (const col of state.pawns) {
-      if (col.faction === 'colony' && !col.dead) {
+      if (col.faction === 'colony' && !col.dead && isAtCamp(col)) {
         addThoughtFn(col, 'wedding_party', `Attended ${a.name} & ${b.name}'s wedding!`, 15, 260, state.gameTime);
         col.joy = 100;
         col.social = 100;
@@ -408,6 +423,7 @@ export function triggerRichMentalBreak(
     fy?: number
   ) => void
 ) {
+  if (!isAtCamp(pawn)) return;
   let kind: MentalBreakType = 'daze';
   if (pawn.trait === 'Gourmand' && state.resources.meal > 0) {
     kind = 'food_binge';
@@ -447,7 +463,7 @@ export function triggerRichMentalBreak(
     pawn.job = { type: 'wander_break', label: 'Mental Break: Insulting Spree' };
     setSpeechBubble(pawn, '🤬', state.gameTime, 7, 'Ranting!');
     const nearby = state.pawns.find(
-      (o) => o.faction === 'colony' && !o.dead && o.id !== pawn.id
+      (o) => o.faction === 'colony' && !o.dead && isAtCamp(o) && o.id !== pawn.id
     );
     if (nearby) {
       adjustRelation(state, pawn.id, nearby.id, -16, true);
@@ -553,7 +569,7 @@ export function recordRescueBond(
   if (!rescuer || !saved || rescuer.id === saved.id || rescuer.dead || saved.dead) {
     return false;
   }
-  if (rescuer.faction !== 'colony' || saved.faction !== 'colony') {
+  if (rescuer.faction !== 'colony' || saved.faction !== 'colony' || !isAtCamp(rescuer) || !isAtCamp(saved)) {
     return false;
   }
 
@@ -569,7 +585,16 @@ export function recordRescueBond(
   upsertThought(saved, `saved_life_${rescuer.id}`, `Rescued by ${rescuer.name}`, 18, 420, state.gameTime);
 
   // Rescuer also feels closer to the comrade they saved
-  adjustRelation(state, rescuer.id, saved.id, 14, false);
+  // Record the same event on both timelines. addPawnMemory applies the existing
+  // +14 once, so there is no second opinion reward for opening a profile.
+  const returnedFavor = rescuer.owedLifeTo === saved.id;
+  addPawnMemory(state, rescuer, {
+    kind: 'saved_life', otherId: saved.id, otherName: saved.name,
+    moodDelta: 8, opinionDelta: 14, durationSec: 720,
+    summary: returnedFavor
+      ? `${saved.name} once carried me to safety. Today I carried ${saved.name} home.`
+      : `I carried ${saved.name} to safety on Day ${state.day}.`,
+  });
   upsertThought(rescuer, `rescued_ally_${saved.id}`, `Saved ${saved.name}'s life`, 8, 260, state.gameTime);
 
   if (!rescuer.lifeStats) {
@@ -579,7 +604,7 @@ export function recordRescueBond(
   saved.owedLifeTo = rescuer.id;
 
   setSpeechBubble(saved, '💛', state.gameTime, 5.5, 'Owe you!');
-  setSpeechBubble(rescuer, '🤝', state.gameTime, 5.5, 'Got you!');
+  setSpeechBubble(rescuer, '🤝', state.gameTime, 5.5, returnedFavor ? 'My turn.' : 'Got you!');
 
   if (!state.owedLifeArc) {
     state.owedLifeArc = {

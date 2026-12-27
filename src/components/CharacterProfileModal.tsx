@@ -36,6 +36,7 @@ import {
   X,
 } from 'lucide-react';
 import { explainWhyNotWorking, getRolePriority } from '../game/ai/utility';
+import { getPawnJourney } from '../game/character/journey';
 import {
   EXPRESSION_LABELS,
   resolveExpression,
@@ -61,6 +62,7 @@ import {
   setPawnSchedule,
   toggleDraft,
   togglePawnPinned,
+  canApplyAidNow,
   useFieldMedkit,
 } from '../game/engine';
 import { getColonistBonds, getRelation } from '../game/social/social';
@@ -102,6 +104,7 @@ export interface CharacterProfileModalProps {
   initialTab?: ProfileTab;
   onSelectPawn: (pawnId: string) => void;
   onLocate: (x: number, y: number) => void;
+  onOpenWorld?: () => void;
   onClose: () => void;
   onMutate: () => void;
 }
@@ -309,6 +312,10 @@ function formatMemoryKind(kind: PawnMemory['kind']): string {
       return 'Mentored';
     case 'betrayal':
       return 'Betrayal';
+    case 'raid_survived':
+      return 'Colony Defense';
+    case 'river_light':
+      return 'The River Lantern';
     case 'feast':
       return 'Colony Feast';
     case 'recruited':
@@ -418,9 +425,12 @@ function buildHumanMindSummary(
   let firstSentence: string;
   let headline: string;
 
-  if (pawn.awayOnExpeditionId) {
-    headline = 'Away on Expedition';
-    firstSentence = `${name} is out on a frontier expedition across Drift-7 right now, away from base duties.`;
+  const journey = getPawnJourney(state, pawn);
+  if (journey) {
+    headline = journey.summary;
+    firstSentence = journey.isScout
+      ? `${name} is searching the trail for ${state.firstLight?.missingFriendName ?? 'the missing traveler'}.`
+      : `${name} is away from camp on a frontier expedition.`;
   } else if (pawn.downed) {
     headline = 'Needs Urgent Rescue';
     firstSentence = `${name} is incapacitated and unable to move on their own — a teammate needs to carry them to a bed and tend their wounds.`;
@@ -542,6 +552,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   initialTab,
   onSelectPawn,
   onLocate,
+  onOpenWorld,
   onClose,
   onMutate,
 }) => {
@@ -604,7 +615,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
   const isColony = pawn.faction === 'colony';
   const isAliveColony = isColony && !pawn.dead;
-  const isHardPaused = state.speed === 0 && state.pauseReason !== 'modal';
+  const isHardPaused = state.speed === 0 && !canApplyAidNow(state, pawn);
   const isMayor = Boolean(pawn.isMayor || state.mayorId === pawn.id);
 
   const hasHostiles = state.pawns.some(
@@ -613,6 +624,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   const isRally = Boolean(state.rallyUntil && state.rallyUntil > state.gameTime);
   const expression = resolveExpression(pawn, hasHostiles, isRally);
   const expressionLabel = EXPRESSION_LABELS[expression];
+  const journey = getPawnJourney(state, pawn);
 
   const traitDef = TRAIT_POOL.find((t) => t.name === pawn.trait);
   const currentIdx = livingColonists.findIndex((c) => c.id === pawn.id);
@@ -654,6 +666,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     isAliveColony &&
     (pawn.downed || pawn.bleeding > 0 || pawn.hp < pawn.maxHp || Boolean(pawn.illness));
   const medkitDisabled =
+    Boolean(pawn.awayOnExpeditionId) ||
     !needsMedical ||
     isHardPaused ||
     state.resources.medicine < 1 ||
@@ -672,18 +685,6 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
   const handleApplyMedkit = () => {
     if (medkitDisabled) return;
-    if (state.speed === 0 && state.pauseReason === 'modal') {
-      const prevSpeed = state.speed;
-      state.speed = state.lastActiveSpeed ?? 1;
-      try {
-        if (useFieldMedkit(state, pawn.id)) {
-          onMutate();
-        }
-      } finally {
-        state.speed = prevSpeed;
-      }
-      return;
-    }
     if (useFieldMedkit(state, pawn.id)) {
       onMutate();
     }
@@ -747,7 +748,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   );
 
   const specialization = getSpecializationTitle(pawn);
-  const whyDiagnostics = explainWhyNotWorking(state, pawn);
+  const whyDiagnostics = journey ? [journey.summary] : explainWhyNotWorking(state, pawn);
   const sortedThoughts = [...pawn.thoughts].sort(
     (a, b) => Math.abs(b.moodDelta) - Math.abs(a.moodDelta)
   );
@@ -973,8 +974,8 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               )}
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#11191C] border border-white/10 text-[#65B5CE]">
                 {expressionLabel} &middot;{' '}
-                <span className="text-[#F1EDE2] max-w-[160px] truncate">
-                  {pawn.awayOnExpeditionId ? 'On Expedition' : pawn.job.label}
+                <span className={`text-[#F1EDE2] max-w-[160px] ${journey ? '' : 'truncate'}`}>
+                  {journey?.summary ?? pawn.job.label}
                 </span>
               </span>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#26363B] border border-white/10 text-[#F1EDE2]">
@@ -1131,14 +1132,16 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
+                    disabled={Boolean(journey && (journey.isScout || !onOpenWorld))}
                     onClick={() => {
-                      onLocate(pawn.x, pawn.y);
+                      if (journey) onOpenWorld?.();
+                      else onLocate(pawn.x, pawn.y);
                       onClose();
                     }}
-                    className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-40"
                   >
                     <MapPin className="w-4 h-4 text-[#E8AD55]" />
-                    <span>Locate on Map</span>
+                    <span>{journey ? journey.isScout ? 'Scouting' : 'World Map' : 'Locate on Map'}</span>
                   </button>
 
                   {isAliveColony && (
@@ -1160,7 +1163,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </button>
                   )}
 
-                  {isAliveColony && pawn.downed && (
+                  {isAliveColony && pawn.downed && !journey && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1173,7 +1176,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </button>
                   )}
 
-                  {needsMedical && (
+                  {needsMedical && !journey && (
                     <button
                       type="button"
                       onClick={handleApplyMedkit}
@@ -1425,7 +1428,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               </div>
 
               {/* Medical Action Buttons */}
-              {isAliveColony && (
+              {isAliveColony && !journey && (
                 <div className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-2">
                   <div className="flex flex-wrap gap-2">
                     {pawn.downed && (
@@ -2429,7 +2432,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         <div className="text-[11px] uppercase tracking-wider text-[#E8AD55] font-bold mb-1">
                           Latest Decision Trace
                         </div>
-                        {pawn.lastWorkReason ||
+                        {journey?.summary || pawn.lastWorkReason ||
                           `${pawn.name} is currently performing "${pawn.job.label}". Decision trace updates on the next AI evaluation tick.`}
                       </div>
 
