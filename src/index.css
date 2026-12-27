@@ -264,3 +264,52 @@
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
 }
+
+/* Keep modal controls inside the visible viewport and out of the status bar,
+   Dynamic Island, landscape cutout and home indicator. Only the body scrolls. */
+.rf-modal-frame {
+  height: 100%;
+  height: 100dvh;
+  padding: max(8px, var(--sat) + 4px) max(8px, var(--sar) + 4px)
+           max(8px, var(--sab) + 4px) max(8px, var(--sal) + 4px);
+}
+.rf-modal-frame > .overflow-y-auto {
+  max-height: min(100%, 90dvh);
+}
+.rf-modal-panel {
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
+  max-height: min(100%, 94dvh);
+  /* Focus changes after launching an expedition must not scroll the frame. */
+  overflow: clip;
+}
+.rf-modal-frame .overflow-y-auto {
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+}
+.rf-modal-panel > .overflow-y-auto {
+  overflow-x: hidden;
+  overflow-wrap: break-word;
+}
+.rf-modal-panel button:focus-visible {
+  outline: 2px solid var(--rf-gold);
+  outline-offset: -3px;
+}
+@media (max-height: 500px) {
+  .rf-modal-panel { max-height: 100%; }
+  .rf-world-tabs {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    padding: 4px 8px;
+  }
+  .rf-world-footer { padding-block: 4px; }
+  .rf-modal-panel > section { max-height: 25dvh; overflow-y: auto; }
+}
+
+/* Use the width available alongside a landscape cutout for the briefing. */
+@media (min-width: 760px) and (max-height: 500px) {
+  .rf-sector-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 359px), (max-height: 500px) and (max-width: 740px) {
+  .rf-world-tabs button > svg { display: none; }
+}

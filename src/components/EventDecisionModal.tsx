@@ -71,8 +71,8 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
             : 'Frontier Arrival';
 
     return (
-      <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
-        <div className="w-full max-w-lg max-h-[92vh] overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2]">
+      <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
+        <div className="w-full max-w-lg max-h-full overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2]">
           {/* Header */}
           <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
             <div>
@@ -240,8 +240,8 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
       colonySilver === undefined ? true : colonySilver >= raidNegotiation.demandSilver;
 
     return (
-      <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
-        <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2] border-[#E56358]/65">
+      <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
+        <div className="w-full max-w-md max-h-full overflow-y-auto rim-panel-warm rounded-2xl p-4 sm:p-5 shadow-2xl space-y-3.5 text-[#F1EDE2] border-[#E56358]/65">
           <div className="flex items-start justify-between gap-2 border-b border-[#AEC0C1]/20 pb-2.5">
             <div>
               <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#F08076] flex items-center gap-1.5">

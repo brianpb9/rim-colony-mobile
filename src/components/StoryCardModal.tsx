@@ -838,7 +838,7 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0B1114]/84 flex items-center justify-center p-2 sm:p-4 safe-pad pointer-events-auto"
+      className="rf-modal-frame fixed inset-0 z-50 bg-[#0B1114]/84 flex items-center justify-center pointer-events-auto"
       role="dialog"
       aria-modal="true"
       aria-label="Frontier Story Card"
@@ -846,7 +846,7 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[920px] max-h-[92dvh] flex flex-col rounded-2xl rim-panel-warm overflow-hidden text-[#F1EDE2]">
+      <div className="w-full max-w-[920px] rf-modal-panel flex flex-col rounded-2xl rim-panel-warm overflow-hidden text-[#F1EDE2]">
         {/* Modal Header */}
         <header className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-[#141E22] border-b border-white/10 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -872,7 +872,7 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
         </header>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
           {/* ======================== LIVE VISUAL PREVIEW ======================== */}
           <section
             aria-label="Story card live preview"

@@ -199,8 +199,8 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-      <div className="w-full max-w-4xl max-h-[92vh] flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
+    <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
+      <div className="w-full max-w-4xl rf-modal-panel flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
         {/* Header Bar */}
         <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2.5 bg-[#11191C] border-b border-[#AEC0C1]/20 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -274,7 +274,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#11191C]/65">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#11191C]/65">
           {/* ============================================================== */}
           {/* TAB 1: RESEARCH                                                */}
           {/* ============================================================== */}
@@ -1026,7 +1026,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                       key={pawn.id}
                       className="rounded-xl bg-[#26363B]/80 border border-[#AEC0C1]/18 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-[1_1_185px]">
                         <CharacterPortraitSVG pawn={pawn} size={34} />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -1047,7 +1047,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                         {onOpenProfile && (
                           <button
                             type="button"

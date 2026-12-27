@@ -2,6 +2,7 @@ import { availableForAssignment } from '../game/character/journey';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Clock,
   Compass,
   Cpu,
@@ -288,6 +289,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   onPlans,
   onMigrateEcho,
 }) => {
+  const scrollBody = useRef<HTMLDivElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const [tab, setTab] = useState<WorldTab>(initialTab);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => {
     const nodes = state.worldNodes ?? [];
@@ -320,6 +323,14 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     setTab(initialTab);
   }, [initialTab]);
 
+  useEffect(() => {
+    closeButton.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (scrollBody.current) scrollBody.current.scrollTop = 0;
+  }, [tab]);
+
   const worldNodes: WorldNode[] = useMemo(
     () => (state.worldNodes && state.worldNodes.length > 0 ? state.worldNodes : createWorldNodes(state.echoColonies)),
     [state.worldNodes, state.echoColonies]
@@ -333,13 +344,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const activeExpeditions: Expedition[] = state.activeExpeditions ?? [];
   const dilemmaExpeditions = activeExpeditions.filter((e) => e.status === 'dilemma');
 
-  const availableColonists = useMemo(
-    () =>
-      state.pawns.filter(
-        (p) => availableForAssignment(state,p)
-      ),
-    [state.pawns]
-  );
+  // Launching mutates the pawns in place while the map stays open.
+  const availableColonists = state.pawns.filter((pawn) => availableForAssignment(state, pawn));
 
   const livingColonists = useMemo(
     () => state.pawns.filter((p) => p.faction === 'colony' && !p.dead),
@@ -535,6 +541,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if (ok) {
       setSelectedSquadIds([]);
       setDilemmaFeedback(null);
+      if (scrollBody.current) scrollBody.current.scrollTop = 0;
       onMutate();
     }
   };
@@ -579,19 +586,21 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-      <div className="w-full max-w-4xl max-h-[92vh] flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
+    <div role="dialog" aria-modal="true" aria-label="Drift-7 Living World"
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+      className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
+      <div className="w-full max-w-4xl rf-modal-panel flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
         {/* Modal Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 bg-[#11191C] border-b border-[#AEC0C1]/20 shrink-0">
-          <div className="flex items-center gap-2.5">
+        <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 bg-[#11191C] border-b border-[#AEC0C1]/20 shrink-0">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div className="w-9 h-9 rounded-lg rim-btn-brass flex items-center justify-center shrink-0">
               <Globe2 className="w-5 h-5 text-[#11191C]" />
             </div>
-            <div>
-              <div className="text-[11px] uppercase tracking-[0.14em] text-[#E8AD55] font-bold leading-none">
+            <div className="min-w-0">
+              <div className="truncate text-[11px] uppercase tracking-[0.14em] text-[#E8AD55] font-bold leading-none">
                 Drift-7 Living World
               </div>
-              <h2 className="rim-display text-lg sm:text-xl font-bold text-[#F1EDE2] leading-tight">
+              <h2 className="rim-display truncate text-lg sm:text-xl font-bold text-[#F1EDE2] leading-tight">
                 {state.colonyName} · Day <span className="rf-nums">{state.day}</span>
               </h2>
             </div>
@@ -599,8 +608,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
           <button
             type="button"
+            ref={closeButton}
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] rounded-xl rim-btn-steel flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2]"
+            className="shrink-0 min-w-[44px] min-h-[44px] rounded-xl rim-btn-steel flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2]"
             aria-label="Close World Map"
           >
             <X className="w-5 h-5" />
@@ -608,7 +618,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         </div>
 
         {/* 4 Crisp Tabs (>=44px buttons) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 px-3 py-2 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
+        <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-4 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
           {tabItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -616,13 +626,14 @@ export const WorldModal: React.FC<WorldModalProps> = ({
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setTab(item.id)}
-                className={`min-h-[44px] px-2.5 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition relative ${
+                className={`min-w-0 min-h-[44px] px-1.5 py-1 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition relative ${
                   active ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="leading-tight text-balance">{item.label}</span>
                 {typeof item.badge === 'number' && item.badge > 0 && (
                   <span className="px-1.5 py-0.5 rounded-full text-[11px] font-extrabold bg-[#E56358] text-[#F1EDE2] rf-nums leading-none">
                     {item.badge}
@@ -637,7 +648,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         </div>
 
         {/* Tab Body */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#11191C]/65">
+        <div ref={scrollBody} className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#11191C]/65">
           {/* ============================================================== */}
           {/* TAB 1: SECTOR MAP                                              */}
           {/* ============================================================== */}
@@ -801,9 +812,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
               })}
 
               {/* Main 2-Column Sector Map + Briefing */}
-              <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-3">
+              <div className="rf-sector-layout grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-3">
                 {/* Interactive Stylized Drift-7 Sector Map */}
-                <div className="rim-panel rounded-2xl p-3 flex flex-col gap-2.5">
+                <div className="rim-panel min-w-0 rounded-2xl p-3 flex flex-col gap-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Radio className="w-4 h-4 text-[#65B5CE]" />
@@ -817,7 +828,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   </div>
 
                   {/* Positioned Interactive Map Surface */}
-                  <div className="relative w-full aspect-[16/10] rounded-xl overflow-hidden border border-[#AEC0C1]/25 bg-[#0E1619]">
+                  <div className="relative w-full shrink-0 min-h-[208px] aspect-[16/10] rounded-xl overflow-hidden border border-[#AEC0C1]/25 bg-[#0E1619]">
                     {/* Stylized Topographic + Radar SVG Layer */}
                     <svg
                       viewBox="0 0 100 100"
@@ -916,15 +927,13 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                     {/* Home Colony Marker */}
                     <div
-                      className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center pointer-events-none"
+                      title={state.colonyName}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none"
                       style={{ left: `${HOME_POS.x}%`, top: `${HOME_POS.y}%` }}
                     >
                       <div className="w-7 h-7 rounded-full bg-[#E8AD55] text-[#11191C] border-2 border-[#F1EDE2] shadow-lg flex items-center justify-center">
                         <Flag className="w-3.5 h-3.5" />
                       </div>
-                      <span className="mt-0.5 px-1.5 py-0.5 rounded bg-[#11191C]/90 border border-[#E8AD55]/50 text-[11px] font-bold text-[#E8AD55] whitespace-nowrap">
-                        {state.colonyName}
-                      </span>
                     </div>
 
                     {/* Plotted World Nodes */}
@@ -941,7 +950,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           type="button"
                           onClick={() => setSelectedNodeId(node.id)}
                           style={{ left: `${node.x}%`, top: `${node.y}%` }}
-                          className="absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center focus:outline-none"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-[44px] h-[44px] grid place-items-center rounded-full"
+                          aria-pressed={isSelected}
+                          title={node.discovered ? node.name : 'Uncharted Signal'}
                           aria-label={node.discovered ? node.name : 'Uncharted Sector Signal'}
                         >
                           <span
@@ -962,32 +973,27 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           >
                             {!node.discovered ? '?' : isOwedKin ? 'SOS' : depleted ? '✓' : kindMeta.short}
                           </span>
-                          <span
-                            className={`mt-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold whitespace-nowrap max-w-[172px] truncate border ${
-                              isSelected
-                                ? 'bg-[#E8AD55] text-[#11191C] border-[#F1EDE2]'
-                                : isOwedKin
-                                  ? 'bg-[#B9382F]/95 text-[#F1EDE2] border-[#F08076]'
-                                  : depleted
-                                    ? 'bg-[#11191C]/80 text-[#94A3B8] border-[#94A3B8]/30'
-                                    : 'bg-[#11191C]/90 text-[#F1EDE2] border-[#AEC0C1]/25'
-                            }`}
-                          >
-                            {node.discovered ? node.name.split(' (')[0] : 'Uncharted'}
-                          </span>
                           {activeExp && (
-                            <span className="mt-0.5 px-1.5 rounded bg-[#65B5CE] text-[#11191C] text-[11px] font-extrabold">
-                              {activeExp.status === 'dilemma'
-                                ? 'Act Now!'
-                                : activeExp.status === 'returning'
-                                  ? 'Returning'
-                                  : 'En Route'}
-                            </span>
+                            <span className="absolute top-0.5 right-0.5 h-3 w-3 rounded-full bg-[#65B5CE] border-2 border-[#11191C]" />
                           )}
                         </button>
                       );
                     })}
                   </div>
+
+                  {/* Keep the full name out of the radar so it never obscures a neighboring target. */}
+                  {selectedNode && (
+                    <div className="flex gap-2 items-center text-[13px] text-[#E8AD55] font-bold" aria-live="polite">
+                      <MapPin size={16} className="shrink-0" />
+                      <span>{selectedNode.discovered ? selectedNode.name : 'Uncharted Signal'}</span>
+                      {nodeActiveExpedition && (
+                        <span className="ml-auto shrink-0 text-[11px] text-[#98DBEC]">
+                          {nodeActiveExpedition.status === 'dilemma' ? 'Act Now!' :
+                            nodeActiveExpedition.status === 'returning' ? 'Returning' : 'En Route'}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {/* Active Expeditions Live Status Strip */}
                   {activeExpeditions.length > 0 && (
@@ -1045,7 +1051,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   )}
 
                   {/* Quick Site Selector Chips (for effortless thumb selection) */}
-                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#AEC0C1]/15">
+                  <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-[#AEC0C1]/15">
                     {worldNodes.map((node) => {
                       const active = selectedNode?.id === node.id;
                       const depleted = isNodeDepleted(node, state);
@@ -1054,7 +1060,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           key={`chip_${node.id}`}
                           type="button"
                           onClick={() => setSelectedNodeId(node.id)}
-                          className={`min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold border transition flex items-center gap-1.5 ${
+                          aria-pressed={active}
+                          className={`min-h-[44px] px-2 py-1 rounded-lg text-[11px] font-bold text-left border transition flex items-center gap-1.5 ${
                             active
                               ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
                               : node.id === 'owed_life_kin'
@@ -1064,7 +1071,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   : 'bg-[#26363B]/75 border-[#AEC0C1]/20 text-[#AEC0C1] hover:text-[#F1EDE2]'
                           }`}
                         >
-                          <MapPin className="w-3.5 h-3.5 shrink-0" />
+                          <span aria-hidden="true" className="w-6 shrink-0 text-center text-[10px] font-extrabold"
+                            style={{ color: !node.discovered ? '#AEC0C1' : node.id === 'owed_life_kin' ? '#F08076' : NODE_KIND_META[node.kind]?.color }}>
+                            {!node.discovered ? '?' : node.id === 'owed_life_kin' ? 'SOS' : depleted ? '✓' : NODE_KIND_META[node.kind]?.short}
+                          </span>
                           <span>
                             {node.discovered ? node.name : 'Uncharted Signal'}
                             {depleted ? ' (Depleted)' : ''}
@@ -1076,7 +1086,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                 </div>
 
                 {/* Right Column: Mission Briefing & Squad Selector */}
-                <div className="rim-panel rounded-2xl p-3.5 flex flex-col justify-between gap-3">
+                <div className="rim-panel min-w-0 rounded-2xl p-3.5 flex flex-col justify-between gap-3">
                   {selectedNode ? (
                     <>
                       <div className="space-y-2.5">
@@ -2580,6 +2590,17 @@ export const WorldModal: React.FC<WorldModalProps> = ({
             </div>
           )}
         </div>
+        <footer className="rf-world-footer shrink-0 flex items-center gap-3 bg-[#11191C] border-t border-white/10 px-3 py-2">
+          {state.speed === 0 && (
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-[#AEC0C1]">
+              <Pause size={14} aria-hidden="true" /> Paused
+            </span>
+          )}
+          <button type="button" onClick={onClose}
+            className="rim-btn-brass ml-auto flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[46px] px-3 text-sm font-bold">
+            <ArrowLeft size={18} aria-hidden="true" /> Back to Colony
+          </button>
+        </footer>
       </div>
     </div>
   );

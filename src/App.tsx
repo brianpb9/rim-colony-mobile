@@ -384,17 +384,48 @@ export function App() {
   const hasBlockingDecision = Boolean(
     stateRef.current.pendingEvent || stateRef.current.pendingRaidNegotiation
   );
-  const anyFullModalOpen = Boolean(
-    plansOpen ||
-    profileModal ||
-      researchTradeTab ||
-      worldTab ||
-      guideOpen ||
-      moreOpen ||
-      settingsOpen ||
-      storyCardOpen ||
-      hasBlockingDecision
-  );
+  const closePlans = useCallback(() => {
+    const previous = prePlanCamera.current;
+    prePlanCamera.current = null;
+    if (previous) {
+      cameraRef.current.targetX = previous.targetX ?? previous.x;
+      cameraRef.current.targetY = previous.targetY ?? previous.y;
+    }
+    setPlansOpen(false);
+  }, []);
+
+  const menuOpen = Boolean(plansOpen || profileModal || researchTradeTab || worldTab ||
+    guideOpen || moreOpen || settingsOpen || storyCardOpen);
+  const anyFullModalOpen = menuOpen || hasBlockingDecision;
+
+  // A whole menu session (including tab switches) owns one same-document entry.
+  // Browser Back dismisses the menu without leaving the running game. Never
+  // navigate away on cleanup if another entry has already replaced ours.
+  useEffect(() => {
+    if (!started || !menuOpen) return;
+    const marker = performance.now();
+    try {
+      window.history.pushState({ ...window.history.state, rimfrontMenu: marker }, '');
+    } catch {
+      return; // Some embedded browsers disallow history changes.
+    }
+    const backToColony = () => {
+      if (prePlanCamera.current) closePlans();
+      setWorldTab(null);
+      setResearchTradeTab(null);
+      setProfileModal(null);
+      setStoryCardOpen(false);
+      setGuideOpen(false);
+      setSettingsOpen(false);
+      setMoreOpen(false);
+      setRaidConfirmOpen(false);
+    };
+    window.addEventListener('popstate', backToColony);
+    return () => {
+      window.removeEventListener('popstate', backToColony);
+      if (window.history.state?.rimfrontMenu === marker) window.history.back();
+    };
+  }, [started, menuOpen, closePlans]);
 
   // Modal Auto-Pause Stack (P1-03): auto-pause behind full modals & arrival/negotiation cards, then restore speed cleanly
   useEffect(() => {
@@ -601,15 +632,15 @@ export function App() {
         setWelcomeBackMsg(null);
         forceUiSync();
       } else if (e.key === 'Escape') {
-        if (plansOpen) setPlansOpen(false);
-        else if (watch) setWatch(false);
+        if (plansOpen) closePlans();
+        else if (worldTab) setWorldTab(null);
         else if (profileModal) setProfileModal(null);
         else if (researchTradeTab) setResearchTradeTab(null);
-        else if (worldTab) setWorldTab(null);
         else if (guideOpen) setGuideOpen(false);
         else if (moreOpen) setMoreOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
         else if (storyCardOpen) setStoryCardOpen(false);
+        else if (watch) setWatch(false);
         else if (resourcePopover) setResourcePopover(null);
         else if (movingStructureFrom) setMovingStructureFrom(null);
         else if (inspectedStructureTile) setInspectedStructureTile(null);
@@ -626,7 +657,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started, anyFullModalOpen, plansOpen, watch,
+    started, anyFullModalOpen, plansOpen, closePlans, watch,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -1039,14 +1070,6 @@ export function App() {
     prePlanCamera.current = { ...cameraRef.current };
     setResourcePopover(null);
     setPlansOpen(true);
-  };
-  const closePlans = () => {
-    const previous = prePlanCamera.current;
-    if (previous) {
-      cameraRef.current.targetX = previous.targetX ?? previous.x;
-      cameraRef.current.targetY = previous.targetY ?? previous.y;
-    }
-    setPlansOpen(false);
   };
   const persistPlan = () => { performSave(true); forceUiSync(); };
   const enterWatch = (id: string) => {
@@ -3891,9 +3914,9 @@ export function App() {
       </>}
       {/* MORE DRAWER (Tech, Trade, World Map, Politics, Guide, Settings, Debug Raid with Confirm) */}
       {moreOpen && (
-        <div className="fixed inset-0 z-40 bg-black/60 flex items-end sm:items-center justify-center p-3">
+        <div className="rf-modal-frame fixed inset-0 z-40 bg-black/60 flex items-end sm:items-center justify-center">
           <div className="w-full max-w-md rim-panel rounded-2xl p-4 shadow-2xl space-y-3 max-h-[88dvh] overflow-y-auto">
-            <div className="flex items-center justify-between">
+            <div className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 py-2 bg-[#1C282D] flex items-center justify-between gap-2 border-b border-white/10">
               <h2 className="rim-display text-lg font-bold text-[#E8AD55] tracking-wide">
                 COMMAND DECK
               </h2>
@@ -4128,12 +4151,13 @@ export function App() {
 
       {/* SETTINGS & ACCESSIBILITY MODAL */}
       {settingsOpen && (
-        <div className="fixed inset-0 z-40 bg-black/65 flex items-center justify-center p-3">
+        <div className="rf-modal-frame fixed inset-0 z-40 bg-black/65 flex items-center justify-center">
           <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="sticky -top-4 z-10 -mx-4 -mt-4 px-4 py-2 bg-[#1C282D] flex items-center justify-between gap-2 border-b border-white/10">
               <h2 className="rim-display text-lg font-bold text-[#E8AD55]">SETTINGS & ACCESSIBILITY</h2>
               <button
                 type="button"
+                aria-label="Close settings"
                 onClick={() => setSettingsOpen(false)}
                 className="min-h-[44px] min-w-[44px] rounded-xl bg-[#26363B] flex items-center justify-center text-[#AEC0C1]"
               >
@@ -4241,7 +4265,7 @@ export function App() {
           state={state}
           initialTab={worldTab}
           onClose={() => setWorldTab(null)}
-          onMutate={forceUiSync}
+          onMutate={() => { performSave(true); forceUiSync(); }}
           onMigrateEcho={handleMigrateEcho}
         />
       )}
@@ -4342,8 +4366,8 @@ export function App() {
 
       {/* VICTORY / GAME OVER OVERLAY */}
       {(state.victory || state.gameOver) && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rim-panel-warm rounded-2xl p-6 text-center space-y-4 shadow-2xl">
+        <div className="rf-modal-frame fixed inset-0 z-50 bg-black/75 flex items-center justify-center">
+          <div className="w-full max-w-md rim-panel-warm rounded-2xl p-6 text-center space-y-4 shadow-2xl overflow-y-auto">
             <div className="inline-flex w-14 h-14 rounded-2xl bg-[#E8AD55]/20 border border-[#E8AD55] items-center justify-center mx-auto">
               {state.victory ? (
                 <Trophy className="w-8 h-8 text-[#E8AD55]" />

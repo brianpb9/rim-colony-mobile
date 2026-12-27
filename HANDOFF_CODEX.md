@@ -1,5 +1,13 @@
 # RimFront Mobile — Engineering Handoff for Codex
 
+## 2026-12-27 · Mobile navigation fix
+
+The current game is served at https://rimfront-playtest.vercel.app/ on Vercel. Keep this origin stable because saves are local. The preview and previous Cloud Run origins have separate storage. No Cloud Run, domain, IAM or main changes were made. The earlier preview notes below describe the pre-release deployment.
+
+Sector Map has a pinned Back to Colony footer and a safe-area-aware close control. Use one same-document history entry per dismissible menu session. The game clock is paused while reading a menu and the previous speed is restored on exit. Never resolve an event, recall a squad or start the clock from a manual pause when leaving a menu. World actions now save immediately. Preserve the scrolling body separately from the frame and its fixed controls. The orbital chart uses compact markers with the full names in a separate selector.
+
+Run the optional browser regression with playwright-core available to Node and Chrome or Playwright WebKit installed. Example command `node scripts/test-mobile-navigation.cjs webkit http://127.0.0.1:8080/`. This exercises two scouts traveling to Signal 404, both exits, browser Back, the other three tabs, orientation, manual pause and save reload. Simulated insets on WebKit and Chrome are not a physical iPhone check.
+
 ## 2026-12-27 · The First Roof (Phase A playtest)
 
 Branch `codex/rimfront-first-roof` starts at `origin/main` `3ce549dca1cf4b2dc2d9a2f1167dc0504d8686d7`. The rest of this document records the inherited baseline. Its test counts, cache version, release instructions and priority order are historical. Do not deploy, merge, change Cloud Run or publish source without a separate release decision. The existing Cloud Run revision was not independently checked in this session.

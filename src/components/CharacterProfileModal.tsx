@@ -929,7 +929,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0B1114]/82 flex items-center justify-center p-2 sm:p-4 safe-pad pointer-events-auto"
+      className="rf-modal-frame fixed inset-0 z-50 bg-[#0B1114]/82 flex items-center justify-center pointer-events-auto"
       role="dialog"
       aria-modal="true"
       aria-label={`Character profile for ${pawn.name}`}
@@ -937,7 +937,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[900px] max-h-[92dvh] flex flex-col rounded-2xl rim-panel-warm overflow-hidden text-[#F1EDE2]">
+      <div className="w-full max-w-[900px] rf-modal-panel flex flex-col rounded-2xl rim-panel-warm overflow-hidden text-[#F1EDE2]">
         {/* Modal Header: Colonist Switcher, Pin Star & Close */}
         <header className="flex items-center justify-between gap-2 px-3 py-2 bg-[#141E22] border-b border-white/10 shrink-0">
           <div className="flex items-center gap-1.5">
@@ -1129,7 +1129,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
         </nav>
 
         {/* Tab Body */}
-        <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
           {/* ======================== TAB 1: OVERVIEW ======================== */}
           {activeTab === 'overview' && (
             <>
