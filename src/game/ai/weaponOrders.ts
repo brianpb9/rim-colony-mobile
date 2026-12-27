@@ -185,11 +185,11 @@ const orderPlan = (o: WeaponOrder) => 'bench-' + o.id;
 export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
   const o = availableWeaponOrder(s,p);
   if (!o || o.id !== id) return false;
-  const distance = (t: Tile) => Math.hypot(t.x + .5 - p.x, t.y + .5 - p.y);
-  for (const t of tables(s).sort((a,b) => distance(a) - distance(b))) {
+  const rankSite = (t: Tile) => Math.hypot(t.x + .5 - p.x, t.y + .5 - p.y) - (t.structure?.type === 'forge' ? 6 : 0);
+  for (const t of tables(s).sort((a,b) => rankSite(a) - rankSite(b))) {
     if (!free(s,t)) continue;
     const path = findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true, faction:'colony'});
-    if (!path.length && !near(p,t)) continue;
+    if ((!path.length && !near(p,t)) || path.some(pt => s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire)) continue;
     p.path = path;
     p.job = { type:'craft_weapon', weaponOrder:id, label:'Making ' + WEAPONS[o.weapon].name,
       targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon, o.fitted) };
@@ -212,7 +212,11 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
   if (!near(p,t)) {
     const next = p.path[0];
     const step = next && s.tiles[Math.floor(next.y)]?.[Math.floor(next.x)];
-    if (!step || !isTileWalkable(step) || step.fire) return stop(p);
+    if (!step || !isTileWalkable(step) || step.fire) {
+      const reroute = findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true, faction:'colony'});
+      if (!reroute.length || reroute.some(pt => s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire)) return stop(p);
+      p.path = reroute;
+    }
     movePawnAlongPath(s,p,dt);
     return;
   }

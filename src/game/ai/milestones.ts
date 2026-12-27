@@ -7,7 +7,8 @@ import { canColonyReach } from '../pathfinding';
 import { mealHeld } from '../story/campLife';
 import { industryPaused } from '../autoIndustry';
 import { emitLiving, handsFreeActive } from './living';
-import { scholarsDesk } from './scholar';
+import { powerPlanStatus } from './powerPlan';
+import { researchOnly, scholarsDesk } from './scholar';
 import { isScheduleSleepHour } from './utility';
 import { chooseStudy } from './research';
 import { findSites, validSite, withinArea } from './projectSites';
@@ -68,8 +69,9 @@ export function releaseMilestones(s:GameState) {
 function heads(s:GameState){return s.pawns.filter(local).length;}
 function rations(s:GameState){return s.resources.meal-mealHeld(s);}
 function researchGoal(s:GameState){
-  const current=TECH_TREE.find(t=>t.id===s.research.activeTech && !s.research.unlocked[t.id]);
-  return current??TECH_TREE.find(t=>!s.research.unlocked[t.id] && !t.requires?.some(k=>!s.research.unlocked[k]));
+  const eligible=(t:typeof TECH_TREE[number])=>!s.research.unlocked[t.id] && !t.requires?.some(k=>!s.research.unlocked[k]);
+  const current=TECH_TREE.find(t=>t.id===s.research.activeTech && eligible(t));
+  return current??TECH_TREE.find(eligible);
 }
 function grid(s:GameState) {
   const n=getColonyIndex(s).structureCounts,power=getColonyPower(s);
@@ -89,11 +91,24 @@ function occupied(s:GameState,k:Works|'solar_panel'|'battery') {
   return !!i.structureCounts[k] || i.blueprints.some(t=>t.blueprint?.structure===k);
 }
 function advanceStudy(s:GameState,r:Survey){
-  if(!delegated(s,'desk')||s.gameTime-r.lastStudy<8||!researchGoal(s))return;
+  if(!delegated(s,'desk')||s.gameTime-r.lastStudy<3||!researchGoal(s))return;
   const i=getColonyIndex(s);
   if(!i.structureCounts.research_bench||s.pawns.some(p=>local(p)&&p.job.type==='research'))return;
-  const scholars=s.pawns.filter(p=>p.job.type==='idle' && ready(s,p) && p.roles.researcher &&
-    p.priorities?.researcher!==0 && !p.sewingRequest).sort((a,b)=>b.skills.intellectual-a.skills.intellectual);
+  const freeForStudy=(p:Pawn)=>p.job.type==='idle' ||
+    (!p.job.shiftPlan && (p.joy??75)>55 && ['hearth','clean','recreation'].includes(p.job.type));
+  const scholars=s.pawns.filter(p=>freeForStudy(p) && ready(s,p) && p.roles.researcher &&
+    p.priorities?.researcher!==0 && !p.sewingRequest)
+    .sort((a,b)=>Number(researchOnly(b))-Number(researchOnly(a)) ||
+      (a.priorities?.researcher??2)-(b.priorities?.researcher??2) ||
+      b.skills.intellectual-a.skills.intellectual);
+  if(!scholars.length)return;
+  // Clear stale activeTech whose prerequisites are unmet so chooseStudy can select a valid tech.
+  if(s.research.activeTech){
+    const cur=TECH_TREE.find(t=>t.id===s.research.activeTech);
+    if(!cur || s.research.unlocked[cur.id] || cur.requires?.some(k=>!s.research.unlocked[k])){
+      s.research.activeTech=null;
+    }
+  }
   for(const p of scholars){
     const desk=scholarsDesk(s,p);
     if(!desk || desk.owner || !withinArea(s,desk.desk,s.autonomy!.policy.radius))continue;
@@ -102,9 +117,11 @@ function advanceStudy(s:GameState,r:Survey){
     if(!goal || s.research.activeTech!==goal.id || goal.requires?.some(k=>!s.research.unlocked[k]))return;
     p.path=desk.path;
     p.job={type:'research',label:'Studying '+goal.name,targetX:desk.desk.x,targetY:desk.desk.y,shiftPlan:'milestone-study'};
+    p.idleWaitUntil=0;
     r.lastStudy=s.gameTime;
     return;
   }
+  r.note='Research desk is unreachable or outside the work area.';
 }
 
 function siteFor(s:GameState,k:Works,b:Pawn) {
@@ -171,8 +188,9 @@ export function stepMilestones(s:GameState) {
     for(const p of s.pawns)if(p.job.type==='research'&&p.job.shiftPlan==='milestone-study')stop(p);
     return;
   }
-  if(i.blueprints.length || s.weaponOrders?.items?.length || s.productionQueue?.orders?.length || s.pawns.some(p=>p.sewingRequest))return;
+  // Idle scholars can advance research even while builders/crafters work on orders.
   advanceStudy(s,r);
+  if(i.blueprints.length || s.weaponOrders?.items?.length || s.productionQueue?.orders?.length || s.pawns.some(p=>p.sewingRequest))return;
   const power=grid(s);
   if(!n.solar_panel || !n.battery || !power.powered || !s.research.unlocked.electricity ||
     rations(s)<2*count || s.autonomy!.projects.some(p=>p.status==='building'||p.status==='proposed'||p.status==='gathering'))return;
@@ -193,20 +211,29 @@ export function nextMilestone(s:GameState):Milestone{
     progress:i.shelteredBeds+'/'+head+' beds'};
   const tech=researchGoal(s);
   if(!n.research_bench&&tech)return {title:'Research desk',detail:'Build a reachable desk and enable Research on a resident.'};
-  const study=():Milestone=>({
-    title:tech?.name??'Technology complete',
-    detail:!s.pawns.some(p=>local(p)&&p.roles.researcher&&p.priorities?.researcher!==0)?
-      'Enable Research in a resident’s work priorities.':tech?.effectSummary??'Check remaining building orders.',
-    progress:tech?Math.floor(s.research.progress[tech.id]??0)+'/'+tech.cost+' RP':undefined});
+  const study=():Milestone=>{
+    const researchers=s.pawns.filter(p=>local(p)&&p.roles.researcher&&p.priorities?.researcher!==0);
+    const deskBlocked=researchers.length>0 && !researchers.some(p=>!!scholarsDesk(s,p));
+    return {
+      title:tech?.name??'Technology complete',
+      detail:!researchers.length ? 'Enable Research in a resident’s work priorities.' :
+        deskBlocked ? 'Open a safe path to the research desk.' :
+        timers.get(s)?.note || tech?.effectSummary || 'Check remaining building orders.',
+      progress:tech?Math.floor(s.research.progress[tech.id]??0)+'/'+tech.cost+' RP':undefined};
+  };
   if(!s.research.unlocked.electricity)return study();
   if(!n.solar_panel || !n.battery){
     const k=n.solar_panel?'battery':'solar_panel';
     const plan=s.autonomy?.projects.find(p=>p.goal===k);
+    const pStatus=powerPlanStatus(s);
     return {title:STRUCTURES[k].name,detail:!delegated(s,k)?'Check the project policy or build manually.':
-      plan?.blocked||STRUCTURES[k].description,progress:occupied(s,k)?'Building':undefined};
+      plan?.blocked || pStatus.blocker || STRUCTURES[k].description,progress:occupied(s,k)?'Building':undefined};
   }
-  if(!power.powered)return {title:'Restore power',detail:s.weather.type==='solar_flare'?'Wait for the flare to pass.':
-    'Wait for sunlight or increase solar output and storage.',progress:Math.round(power.storedWh)+' Wh stored'};
+  if(!power.powered){
+    const pStatus=powerPlanStatus(s);
+    return {title:'Restore power',detail:pStatus.blocker ?? (s.weather.type==='solar_flare'?'Wait for the flare to pass.':
+      'Wait for sunlight or increase solar output and storage.'),progress:Math.round(power.storedWh)+' Wh stored'};
+  }
   if(!n.ship_reactor){
     const k:Works=s.research.unlocked.irrigation && i.growTiles.length>=4 &&
       !n.irrigator && (!s.milestones?.irrigator || occupied(s,'irrigator')) && !occupied(s,'ship_reactor')?'irrigator':'ship_reactor';

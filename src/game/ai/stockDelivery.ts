@@ -2,7 +2,7 @@ import type {GameState,Pawn,Tile,WeaponType} from '../types';
 import {WEAPONS} from '../constants';
 import type {Coat,WorkGear} from '../character/wardrobe';
 import {availableForAssignment,isAtCamp} from '../character/journey';
-import {getColonyIndex} from '../colonyIndex';
+import {getColonyIndex,isTileEnclosed} from '../colonyIndex';
 import {movePawnAlongPath,addFloatingText} from '../engine';
 import {findPath,isTileWalkable,canColonyReach} from '../pathfinding';
 import {settleKitchen} from '../recipes';
@@ -16,12 +16,54 @@ export type Parcel=Product&{
   carrier?:string;session?:number;decision?:string;
 };
 export type StockDelivery={items:Parcel[];serial:number;hasZone?:boolean;last?:string};
-const active=(t?:Tile):t is Tile=>!!t && t.zone==='stockpile' && !t.zonePolicy && !t.fire &&
-  t.terrain!=='water' && !t.blueprint && isTileWalkable(t);
+export interface StorageSummary{
+  tiles:number;warehouseTiles:number;shelfTiles:number;usedSlots:number;totalCapacity:number;freeSlots:number;full:boolean;
+}
+const activeShelf=(t?:Tile):t is Tile=>!!t && t.structure?.type==='shelf' && t.structure.hp>0 &&
+  t.designation!=='deconstruct' && t.zonePolicy!=='paused' && !t.fire && t.terrain!=='water' &&
+  !t.blueprint && isTileWalkable(t);
+const active=(t?:Tile):t is Tile=>!!t && !t.fire && t.terrain!=='water' && !t.blueprint && isTileWalkable(t) &&
+  ((t.zone==='stockpile' && !t.zonePolicy) || activeShelf(t));
 const position=(p:Pawn)=>({x:Math.floor(p.x),y:Math.floor(p.y)});
 const at=(p:Pawn,t:{x:number;y:number})=>Math.floor(p.x)===t.x && Math.floor(p.y)===t.y;
 const items=(s:GameState):Parcel[]=>Array.isArray(s.stockDelivery?.items)?s.stockDelivery.items:[];
-const usedZone=(s:GameState)=>!!s.stockDelivery?.hasZone || !!getColonyIndex(s).stockpileTiles.length ||
+export function storageTiles(s:GameState):Tile[]{
+  const idx=getColonyIndex(s);
+  const shelves=(idx.structureTiles.shelf??[]).filter(activeShelf);
+  if(!shelves.length)return idx.stockpileTiles.filter(active);
+  const seen=new Set<Tile>();
+  const out:Tile[]=[];
+  for(const t of idx.stockpileTiles)if(active(t)&&!seen.has(t)){seen.add(t);out.push(t);}
+  for(const t of shelves)if(!seen.has(t)){seen.add(t);out.push(t);}
+  return out;
+}
+export function tileStorageCapacity(s:GameState,t?:Tile):number{
+  if(!active(t))return 0;
+  const indoor=isTileEnclosed(s,t.x,t.y);
+  if(t.structure?.type==='shelf')return indoor?8:6;
+  return indoor?5:3;
+}
+export function tileStorageLoad(s:GameState,t:Tile,ignoreParcelId?:string):number{
+  let load=0;
+  for(const g of s.groundItems)if(Math.floor(g.x)===t.x && Math.floor(g.y)===t.y)load++;
+  for(const o of items(s))if(o.id!==ignoreParcelId && o.carrier && o.targetX===t.x && o.targetY===t.y)load++;
+  return load;
+}
+export function storageSummary(s:GameState):StorageSummary{
+  const tiles=storageTiles(s);
+  let warehouseTiles=0,shelfTiles=0,usedSlots=0,totalCapacity=0;
+  for(const t of tiles){
+    if(isTileEnclosed(s,t.x,t.y))warehouseTiles++;
+    if(t.structure?.type==='shelf')shelfTiles++;
+    const cap=tileStorageCapacity(s,t);
+    const load=tileStorageLoad(s,t);
+    totalCapacity+=cap;
+    usedSlots+=Math.min(cap,load);
+  }
+  const freeSlots=Math.max(0,totalCapacity-usedSlots);
+  return {tiles:tiles.length,warehouseTiles,shelfTiles,usedSlots,totalCapacity,freeSlots,full:tiles.length>0&&freeSlots===0};
+}
+const usedZone=(s:GameState)=>!!s.stockDelivery?.hasZone || !!storageTiles(s).length ||
   s.tiles.some(r=>r.some(t=>t.zone==='stockpile'));
 const owner=(s:GameState,o:Parcel)=>s.pawns.find(p=>!p.dead && !p.downed && !p.drafted &&
   p.job.type==='haul' && p.job.parcel===o.id && isAtCamp(p));
@@ -73,8 +115,11 @@ function putAway(s:GameState,o:Parcel) {
   if(!Number.isSafeInteger(n)||n<=0||n>100)return;
   if(o.goods==='meal'||o.goods==='medicine'){
     s.resources[o.goods]+=n;settleKitchen(s);
-  }else if(o.goods==='cloth' && s.wardrobe)s.wardrobe.cloth+=n;
-  else if(s.productionQueue && (o.goods==='flour'||o.goods==='tools'||o.goods==='picks'))s.productionQueue[o.goods]+=n;
+  }else if(o.goods==='cloth'){
+    (s.wardrobe??={version:1,fiber:0,cloth:0,serial:0,shelf:[]}).cloth+=n;
+  }else if(o.goods==='flour'||o.goods==='tools'||o.goods==='picks'){
+    (s.productionQueue??={serial:0,flour:0,picks:0,tools:0,orders:[]})[o.goods]+=n;
+  }
 }
 
 // A parcel owns its payload exclusively until it reaches an active stockpile.
@@ -119,10 +164,21 @@ function pathTo(s:GameState,p:Pawn,t:Tile){
   if(!path.length&&!at(p,t) || path.some(a=>s.tiles[Math.floor(a.y)][Math.floor(a.x)].fire))return;
   return path;
 }
-function dropSite(s:GameState,x:number,y:number){
-  const distance=(t:Tile)=>(x-t.x)**2+(y-t.y)**2;
-  return getColonyIndex(s).stockpileTiles.filter(t=>active(t) && canColonyReach(s,x,y,t.x,t.y))
-    .sort((a,b)=>distance(a)-distance(b))[0];
+function reachableStorage(s:GameState,x:number,y:number){
+  return storageTiles(s).filter(t=>canColonyReach(s,x,y,t.x,t.y));
+}
+function dropSite(s:GameState,x:number,y:number,ignoreParcelId?:string){
+  const candidates=reachableStorage(s,x,y).map(t=>({
+    t,
+    load:tileStorageLoad(s,t,ignoreParcelId),
+    cap:tileStorageCapacity(s,t),
+    indoor:isTileEnclosed(s,t.x,t.y),
+    shelf:t.structure?.type==='shelf',
+  })).filter(c=>c.load<c.cap);
+  if(!candidates.length)return undefined;
+  const score=(c:typeof candidates[number])=>
+    (x-c.t.x)**2+(y-c.t.y)**2 + c.load*9 - (c.shelf?25:0) - (c.indoor?16:0);
+  return candidates.sort((a,b)=>score(a)-score(b))[0]?.t;
 }
 export function stockDeliveryChoice(s:GameState,p:Pawn){
   if(!items(s).length || p.job.type!=='idle' || !canCarry(s,p))return;
@@ -132,7 +188,7 @@ export function stockDeliveryChoice(s:GameState,p:Pawn){
   for(const o of ordered){
     if(o.carrier || owner(s,o) || !validPiece(s,o))continue;
     const t=s.tiles[o.y]?.[o.x];
-    if(!t || !dropSite(s,o.x,o.y))continue;
+    if(!t || !dropSite(s,o.x,o.y,o.id))continue;
     const path=pathTo(s,p,t);
     if(!path)continue;
     return {jobType:'haul' as const,label:'Collecting '+o.name,reason:'Finished work awaiting storage',orderedWeapon:!!o.weapon,
@@ -156,14 +212,14 @@ export function stepStockDelivery(s:GameState,p:Pawn,dt:number){
       x:o.x,y:o.y,why:'Finished work is awaiting delivery.'});
   }
   const carried=!!o.carrier;
-  let t=carried?s.tiles[o.targetY??-1]?.[o.targetX??-1]:source;
-  if(carried && !active(t)){
-    t=dropSite(s,o.x,o.y);
+  let t:Tile|undefined=carried?s.tiles[o.targetY??-1]?.[o.targetX??-1]:source;
+  if(carried && (!active(t) || tileStorageLoad(s,t,o.id)>=tileStorageCapacity(s,t))){
+    t=dropSite(s,o.x,o.y,o.id);
     if(!t)return release(p,o);
     o.targetX=t.x;o.targetY=t.y;
     p.path=[];p.job.targetX=t.x;p.job.targetY=t.y;p.job.label='Storing '+o.name;
   }
-  if(!carried && !dropSite(s,o.x,o.y))return release(p,o);
+  if(!carried && !dropSite(s,o.x,o.y,o.id))return release(p,o);
   if(!at(p,t)){
     const n=p.path[0],tile=n&&s.tiles[Math.floor(n.y)]?.[Math.floor(n.x)];
     if(!n||!tile||!isTileWalkable(tile)||tile.fire){
@@ -175,7 +231,7 @@ export function stepStockDelivery(s:GameState,p:Pawn,dt:number){
     if(carried)Object.assign(o,position(p));
     return;
   }
-  if(!carried || !active(t))return release(p,o);
+  if(!carried || !active(t) || tileStorageLoad(s,t,o.id)>=tileStorageCapacity(s,t))return release(p,o);
   const b=s.stockDelivery!;
   b.items.splice(b.items.indexOf(o),1);
   if(o.weapon)b.items=b.items.filter(other=>other.weapon?.id!==o.weapon!.id);
@@ -191,17 +247,20 @@ export function deliveryStatus(s:GameState):string[]{
   const b=s.stockDelivery;
   const lines=items(s).map(o=>{
     const p=owner(s,o);
+    const hasReachable=reachableStorage(s,o.x,o.y).length>0;
+    const hasSlot=!!dropSite(s,o.x,o.y,o.id);
     const route=!validPiece(s,o)?'Weapon record mismatch. Check the save.':p ? (o.carrier?p.name+' → stockpile '+o.targetX+', '+o.targetY:p.name+' collecting'):
-      !dropSite(s,o.x,o.y)?'Create or resume a reachable Stockpile Zone.':'Waiting for a hauler.';
+      !hasReachable?'Create or resume a reachable Stockpile Zone.':
+      !hasSlot?'Storage full. Expand Stockpile Zone or build shelves.':'Waiting for a hauler.';
     return o.name+' · '+o.x+', '+o.y+' · '+route;
   });
   if(b?.last) lines.push(b.last);
-  if(!b?.hasZone&&!getColonyIndex(s).stockpileTiles.length)lines.push('Local storage. Mark a Stockpile Zone for hauler deliveries.');
+  if(!b?.hasZone&&!storageTiles(s).length)lines.push('Local storage. Mark a Stockpile Zone for hauler deliveries.');
   return lines;
 }
 
 export function canDispatch(s:GameState,p:{x:number;y:number}){
   if(!usedZone(s))return true;
   if(!s.pawns.some(q=>canCarry(s,q)))return false;
-  return getColonyIndex(s).stockpileTiles.some(t=>active(t)&&canColonyReach(s,t.x,t.y,p.x,p.y,true));
+  return storageTiles(s).some(t=>tileStorageLoad(s,t)<tileStorageCapacity(s,t) && canColonyReach(s,t.x,t.y,p.x,p.y,true));
 }

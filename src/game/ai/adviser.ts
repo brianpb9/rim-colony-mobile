@@ -28,10 +28,13 @@ type Entry={worker:Pawn;sites:Tile[]};
 type PlanOwner={completed:number;result?:string;until:number};
 type Advice=Candidate & {
   owner?:PlanOwner;
-  job:Job; until:number; note:string;
+  job:Job; until:number; note:string; plan:string;
   started?:{assignment:PawnJob;decision:string;plan:string};
   done?:string;
 };
+export type AdviceOutcome=
+  | {ok:true;actor:string;actorId:string;job:Job;plan:string}
+  | {ok:false;blocker:string};
 type Proposal={session:Session;time:number;fingerprint:string;request:string;candidates:Candidate[][];profiles:Profile[][]};
 const target=(t:Tile)=>JSON.stringify([t.x,t.y,t.blueprint?.projectId,t.blueprint?.structure,t.structure?.type,t.natural]);
 function permissions(s:GameState,p:Pawn,job:Job) {
@@ -44,9 +47,21 @@ function permissions(s:GameState,p:Pawn,job:Job) {
 // stored on GameState or sent as part of an option.
 const sessions=new WeakMap<GameState,Session>();
 const proposals=new WeakMap<Brief,Proposal>();
-const bounded=(v:number)=>Number.isFinite(v)?Math.max(0,Math.min(9999,Math.floor(v))):0;
+const bounded=(v:number,max=9999,min=0)=>Number.isFinite(v)?Math.max(min,Math.min(max,Math.floor(v))):min;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
 const routine=(type:string):type is Job=>Object.hasOwn(jobs,type);
+function routineRole(type:PawnJob['type']):keyof Pawn['roles']|undefined {
+  if(routine(type))return jobs[type][0];
+  if(type==='sow')return 'grower';
+  if(type==='repair')return 'builder';
+  if(type==='haul'||type==='clean')return 'hauler';
+  return undefined;
+}
+function scoreCeiling(s:GameState,p:Pawn,bestRole:keyof Pawn['roles']) {
+  if((p.priorities?.[bestRole]??2)!==1)return 78;
+  const mouths=s.pawns.filter(local).length;
+  return s.resources.meal>=mouths*2&&s.resources.wood>(s.autonomy?.policy.reserve??0)?85:78;
+}
 
 /** Explain the same safety gate used to generate and accept a shift. */
 export function adviceHold(s:GameState) {
@@ -122,7 +137,7 @@ function inspect(s:GameState) {
     if(!peers.length)continue;
     const {worker,sites}=peers[0];
     const count=job==='cook'?Math.min(sites.length,Math.floor(raw_food/2)):sites.length;
-    brief.options.push({job,skill:bounded(worker.skills[skill]),priority:bounded(rank(worker)),count:bounded(count)});
+    brief.options.push({job,skill:bounded(worker.skills[skill],20),priority:bounded(rank(worker),4,1),count:bounded(count,9999,1)});
     choices.push(peers);
   }
   // Keep worker identity and exact locations entirely local. Even a changed
@@ -145,8 +160,8 @@ export function briefFor(s:GameState):Brief {
       worker,sites:new Set(sites.map(target)),policy:permissions(s,worker,brief.options[i].job),
     })));
     const profiles=choices.map((peers,i)=>peers.map(({worker})=>({
-      skill:bounded(worker.skills[jobs[brief.options[i].job][1]]),
-      priority:brief.options[i].priority,rest:bounded(worker.rest),food:bounded(worker.food),
+      skill:bounded(worker.skills[jobs[brief.options[i].job][1]],20),
+      priority:brief.options[i].priority,rest:bounded(worker.rest,100),food:bounded(worker.food,100),
     })));
     proposals.set(brief,{session,time:s.gameTime,fingerprint,request:JSON.stringify(brief),candidates,profiles});
   }
@@ -194,8 +209,8 @@ export function planningBrief(s:GameState){
         .sort((a,b)=>rank(a)-rank(b)||b.skills[skill]-a.skills[skill]);
       if(!all.length)continue;
       const peers=all.filter(p=>rank(p)===rank(all[0])).slice(0,6);
-      const priority=rank(peers[0]);
-      const stats=peers.map(p=>({priority,skill:bounded(p.skills[skill]),food:bounded(p.food),rest:bounded(p.rest)}));
+      const priority=bounded(rank(peers[0]),4,1);
+      const stats=peers.map(p=>({priority,skill:bounded(p.skills[skill],20),food:bounded(p.food,100),rest:bounded(p.rest,100)}));
       roster.push(peers);profiles.push(stats);
       brief.options.push({job,priority,skill:stats[0].skill,count:Math.max(1,bounded(needs[job]+1))});
     }
@@ -203,21 +218,31 @@ export function planningBrief(s:GameState){
   }
   return {brief,profiles};
 }
-export function adoptFocus(s:GameState,brief:Brief,choice:number,reason:string,worker=0){
+export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0):AdviceOutcome{
   const f=future.get(brief);future.delete(brief);
-  if(!f||f.s!==s||f.grant!==s.living?.sessions||s.gameTime<f.at||s.gameTime-f.at>SECONDS_PER_DAY*2||
-      !Number.isInteger(choice)||!Number.isInteger(worker)||!calm(s)||f.snapshot!==JSON.stringify(brief))return;
+  const hold=adviceHold(s);
+  if(hold)return {ok:false,blocker:hold};
+  if(!f||f.s!==s||f.grant!==s.living?.sessions)return {ok:false,blocker:'Autopilot session changed. Local AI kept control.'};
+  if(s.gameTime<f.at||s.gameTime-f.at>SECONDS_PER_DAY*2)return {ok:false,blocker:'Priority suggestion expired before arrival. Local AI kept control.'};
+  if(!Number.isInteger(choice)||!Number.isInteger(worker)||f.snapshot!==JSON.stringify(brief))
+    return {ok:false,blocker:'Brief changed before reply arrived. Local AI kept control.'};
   const o=brief.options[choice],p=f.roster[choice]?.[worker];
-  if(!p||!o||!s.pawns.includes(p)||!availableForAssignment(s,p)||p.drafted||p.aim?.guided)return;
+  if(!p||!o||!s.pawns.includes(p)||!availableForAssignment(s,p)||p.drafted||p.aim?.guided)
+    return {ok:false,blocker:'Chosen worker is no longer available. Local AI kept control.'};
   const role=jobs[o.job][0];
-  if(!p.roles[role]||(p.priorities?.[role]??2)!==o.priority)return;
+  if(!p.roles[role]||(p.priorities?.[role]??2)!==o.priority)
+    return {ok:false,blocker:'Worker role or priority changed. Local AI kept control.'};
   const plan='priority-'+f.grant+'-'+s.living!.serial;
   const why=reason.trim().slice(0,150);
   const decision=emitLiving(s,{kind:'decision',actor:p.id,action:'adviser',plan,choice:o.job,why:'Standing priority approved for this session.',
     text:p.name+' will lead '+jobs[o.job][2].toLowerCase()+' as work opens up.'});
   sessions.delete(s);
   focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
-  return p.name;
+  return {ok:true,actor:p.name,actorId:p.id,job:o.job,plan};
+}
+export function adoptFocus(s:GameState,brief:Brief,choice:number,reason:string,worker=0){
+  const res=adoptFocusResult(s,brief,choice,reason,worker);
+  return res.ok?res.actor:undefined;
 }
 function focus(s:GameState){
   const f=focuses.get(s);
@@ -235,14 +260,18 @@ function weighFocus(s:GameState,p:Pawn,options:Action[]){
   const f=focus(s);
   if(!f||!calm(s)||!available(s,p)||options.length<2||s.kitchen?.order||s.weaponOrders?.items?.length)return;
   const best=options.reduce((a,b)=>a.score>b.score?a:b);
-  if(!routine(best.jobType)||best.score>=78)return;
+  const bestRole=routineRole(best.jobType);
+  if(!bestRole)return;
+  const ceiling=scoreCeiling(s,p,bestRole);
+  if(best.score>=ceiling)return;
   const offer=options.find(a=>a.jobType===f.job||(f.job==='harvest'&&a.jobType==='sow'));
   const role=jobs[f.job][0];
   if(!offer||offer===best||!p.roles[role]||p.priorities?.[role]===0||
-    (p.priorities?.[role]??2)>(p.priorities?.[jobs[best.jobType][0]]??2))return;
+    (p.priorities?.[role]??2)>(p.priorities?.[bestRole]??2))return;
   const bonus=f.worker===p?14:5;
-  if(offer.score+bonus<=best.score)return;
-  offer.score=Math.min(78,offer.score+bonus);
+  const nextScore=Math.min(ceiling,offer.score+bonus);
+  if(nextScore<=best.score)return;
+  offer.score=nextScore;
   return (chosen:Action)=>{
     if(chosen!==offer)return;
     f.changes++;
@@ -259,13 +288,17 @@ export function clearAdvice(s:GameState) {
 }
 
 export function acceptAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
-  return accept(s,brief,choice,reason,false,0);
+  return acceptOutcome(s,brief,choice,reason,false,0).ok;
 }
 
 // A live reply may arrive after unrelated work changed the stock ledger or
 // reordered the menu. The index always denotes the original job.
 export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:string,worker=0):boolean {
-  return accept(s,brief,choice,reason,true,worker);
+  return acceptOutcome(s,brief,choice,reason,true,worker).ok;
+}
+
+export function acceptLiveAdviceResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0):AdviceOutcome {
+  return acceptOutcome(s,brief,choice,reason,true,worker);
 }
 
 // Ownership is session-local. A plan can neither clear a subsequent one-off
@@ -282,35 +315,44 @@ export function planAdviceStatus(s:GameState,owner:PlanOwner){
   if(a)return {ours:a.owner===owner,worker:a.worker,job:a.job,started:!!a.started,done:!!a.done};
 }
 
-function accept(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number) {
+function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number):AdviceOutcome {
   const proposal=proposals.get(brief);
   proposals.delete(brief);
-  if(!proposal || proposal.session!==sessions.get(s) || proposal.session.grant!==s.living?.sessions ||
-      !calm(s) || !(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=(live?50:30)) ||
-      !Number.isSafeInteger(choice) || choice<0 || !Number.isSafeInteger(worker) || worker<0 ||
-      typeof reason!=='string' || !reason.trim())return false;
-  if(JSON.stringify(brief)!==proposal.request)return false;
+  const hold=adviceHold(s);
+  if(hold)return {ok:false,blocker:hold};
+  if(!proposal || proposal.session!==sessions.get(s) || proposal.session.grant!==s.living?.sessions)
+    return {ok:false,blocker:'Autopilot session changed or another decision took precedence. Local AI kept control.'};
+  if(!(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=(live?50:30)))
+    return {ok:false,blocker:'Suggestion expired before reply arrived. Local AI kept control.'};
+  if(!Number.isSafeInteger(choice) || choice<0 || !Number.isSafeInteger(worker) || worker<0 ||
+      typeof reason!=='string' || !reason.trim() || JSON.stringify(brief)!==proposal.request)
+    return {ok:false,blocker:'Invalid or modified suggestion rejected. Local AI kept control.'};
   const option=brief.options[choice];
   const candidate=proposal.candidates[choice]?.[worker];
-  if(!option||!candidate||candidate.policy!==permissions(s,candidate.worker,option.job))return false;
+  if(!option||!candidate||candidate.policy!==permissions(s,candidate.worker,option.job))
+    return {ok:false,blocker:'Work roles or colony policy changed. Local AI kept control.'};
   const current=inspect(s);
   const index=current.brief.options.findIndex(o=>o.job===option.job);
   const entry=current.choices[index]?.find(c=>c.worker===candidate.worker);
-  if(!entry||!entry.sites.some(t=>candidate.sites.has(target(t))))return false;
-  if(!live&&proposal.fingerprint!==current.fingerprint)return false;
+  if(!entry||!entry.sites.some(t=>candidate.sites.has(target(t))))
+    return {ok:false,blocker:'Target work was already claimed or worker became busy. Local AI kept control.'};
+  if(!live&&proposal.fingerprint!==current.fingerprint)
+    return {ok:false,blocker:'Colony conditions changed since brief was prepared. Local AI kept control.'};
   if(live) {
     const now=current.brief;
     const reserve=s.autonomy?.policy.reserve??0;
     if(now.meals<now.crew*2 || now.wood<reserve ||
-      (brief.steel>=30&&now.steel<30) || (brief.raw>=2&&now.raw<2))return false;
+      (brief.steel>=30&&now.steel<30) || (brief.raw>=2&&now.raw<2))
+      return {ok:false,blocker:'Colony reserves dropped while waiting. Local AI protected essentials.'};
   }
   const note=reason.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,160);
-  if(!note)return false;
+  if(!note)return {ok:false,blocker:'Suggestion reason was empty. Local AI kept control.'};
+  const plan='adviser-'+proposal.session.grant+'-'+(s.living?.serial??0);
   focuses.delete(s);
   // Rotate the session object so outstanding replies cannot supersede this choice.
-  sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,
+  sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,plan,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
-  return true;
+  return {ok:true,actor:candidate.worker.name,actorId:candidate.worker.id,job:option.job,plan};
 }
 
 function currentAdvice(s:GameState) {
@@ -338,7 +380,9 @@ export function adviceLabel(s:GameState) {
 export function planOpportunity(s:GameState,p:Pawn,options:Action[],order:Job[],pick:(row:Profile[])=>number){
   if(options.length<2||!calm(s)||!available(s,p)||s.kitchen?.order||s.weaponOrders?.items?.length)return;
   const best=options.reduce((x,y)=>y.score>x.score?y:x);
-  if(!routine(best.jobType)||best.score>=78)return;
+  if(!routine(best.jobType))return;
+  const ceiling=scoreCeiling(s,p,jobs[best.jobType][0]);
+  if(best.score>=ceiling)return;
   const priority=(j:Job)=>p.priorities?.[jobs[j][0]]??2;
   const rank=priority(best.jobType);
   // If the locally winning job already has precedence, leave the choice
@@ -346,7 +390,7 @@ export function planOpportunity(s:GameState,p:Pawn,options:Action[],order:Job[],
   const limit=order.indexOf(best.jobType);
   const candidates=order.slice(0,limit<0?order.length:limit).filter(j=>{
     const offer=options.find(o=>o.jobType===j);
-    return offer?.adviserSite&&offer.score+10>best.score&&priority(j)>0&&priority(j)<=rank;
+    return offer?.adviserSite&&Math.min(ceiling,offer.score+10)>best.score&&priority(j)>0&&priority(j)<=rank;
   });
   if(!candidates.length)return;
   const brief=briefFor(s),proposal=proposals.get(brief);
@@ -373,21 +417,24 @@ export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
   if(a.worker!==p||a.started||a.done||!calm(s)||!available(s,p)||s.kitchen?.order||
      s.weaponOrders?.items?.length||options.length<2)return;
   const best=options.reduce((x,y)=>y.score>x.score?y:x);
-  const offer=options.find(o=>o.jobType===a.job);
-  if(!offer||offer===best||!routine(best.jobType)||best.score>=78||offer.score+10<=best.score)return;
+  const offer=options.find(o=>o.jobType===a.job&&(!o.adviserSite||a.sites.has(target(o.adviserSite))));
+  if(!offer||offer===best||!routine(best.jobType))return;
   const [role]=jobs[a.job];
   const [competing]=jobs[best.jobType];
+  const ceiling=scoreCeiling(s,p,competing);
+  const nextScore=Math.min(ceiling,offer.score+10);
+  if(best.score>=ceiling||nextScore<=best.score)return;
   if(!p.roles[role]||p.priorities?.[role]===0||
      (p.priorities?.[role]??2)>(p.priorities?.[competing]??2))return;
   const {brief,choices}=inspect(s);
   const peers=choices[brief.options.findIndex(o=>o.job===a.job)];
   const entry=peers?.find(c=>c.worker===p);
   if(!entry || a.policy!==permissions(s,p,a.job) ||
-    !entry.sites.every(t=>a.sites.has(target(t))))return;
-  offer.score=Math.min(78,offer.score+10);
+    !(offer.adviserSite?a.sites.has(target(offer.adviserSite)):entry.sites.some(t=>a.sites.has(target(t)))))return;
+  offer.score=nextScore;
   return (winner:Action)=>{
-    if(winner!==offer||!entry.sites.some(t=>p.job.targetX===t.x&&p.job.targetY===t.y))return;
-    const plan='adviser-'+s.living!.sessions+'-'+s.living!.serial;
+    if(winner!==offer||!entry.sites.some(t=>p.job.targetX===t.x&&p.job.targetY===t.y&&a.sites.has(target(t))))return;
+    const plan=a.plan||'adviser-'+s.living!.sessions+'-'+s.living!.serial;
     const decision=emitLiving(s,{kind:'decision',actor:p.id,plan,action:'adviser',choice:a.job,
       alternative:best.label,why:a.owner?'The player’s shift plan favored this close choice.':'The player accepted a suggestion for one routine job.',
       text:p.name+' chose '+jobs[a.job][2].toLowerCase()+' over '+(best.jobType==='build'?'building':best.label.toLowerCase())+'.',

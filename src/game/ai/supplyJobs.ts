@@ -117,7 +117,7 @@ export function stepSupplyJobs(s:GameState){
   const r=log.readiness??={session:log.sessions,next:0,steel:0,wood:0};
   if(old){
     const t=s.tiles[old.y]?.[old.x],p=s.pawns.find(c=>c.id===old.worker),k=old.kind;
-    if(t?.natural==='none'&&p&&p.job.type==='idle'&&s.resources[k]>old.before){
+    if(t?.natural==='none'&&p&&!p.dead&&!p.downed&&s.resources[k]>old.before){
       b.notice=p.name+' delivered '+k+' for the colony.';
       emitLiving(s,{actor:p.id,plan:old.plan,decision:old.decision,kind:'effect',text:b.notice,
         x:old.x,y:old.y,before:String(old.before),after:String(s.resources[k]),action:action(k)});
@@ -128,6 +128,12 @@ export function stepSupplyJobs(s:GameState){
       t.designation!==action(k)||p.job.shiftPlan!==old.plan||p.job.type!==action(k)||
       (p.path[0]&&!withinArea(s,{x:Math.floor(p.path[0].x),y:Math.floor(p.path[0].y)},s.autonomy!.policy.radius))){
       release(s);return;
+    }
+    // Recover dropped transient path after save/reload mid-walk.
+    if(!p.path.length && Math.hypot(t.x+.5-p.x,t.y+.5-p.y)>1.6){
+      const route=quarryRoute(s,p,t);
+      if(!route){release(s);return;}
+      p.path=route;
     }
     if((checkAt.get(s)??0)>s.gameTime)return;
     checkAt.set(s,s.gameTime+.5);
@@ -157,9 +163,12 @@ export function stepSupplyJobs(s:GameState){
     const short=gap(s,k,needs[k]);
     if(!short || !allowed(s,k))continue;
     if(k==='steel'&&(r.marked??0)>=outfitLimits.veins){issue='Steel mining limit reached. Trade or mark a vein.';continue;}
+    const role=k==='wood'?'grower':'miner';
+    const skill=(p:Pawn)=>k==='wood'?p.skills.growing:p.skills.mining;
     const workers=s.pawns.filter(p=>able(s,p,k) && !p.job.shiftPlan &&
       (p.job.type==='idle'||(p.joy??75)>45&&['hearth','clean','recreation'].includes(p.job.type)) &&
-      !isScheduleSleepHour(p,s.hour));
+      !isScheduleSleepHour(p,s.hour))
+      .sort((a,b)=>(a.priorities?.[role]??2)-(b.priorities?.[role]??2)||skill(b)-skill(a));
     if(!workers.length){issue='Waiting for a rested '+(k!=='wood'?'miner. Check Mine priority.':'woodcutter. Check Grow priority.');continue;}
     const sites=s.tiles.flat().filter(t=>t.designation==='none'&&clear(s,t,k)).sort((a,b)=>dist(a)-dist(b));
     for(const t of sites.slice(0,48))for(const p of workers){

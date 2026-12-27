@@ -2,9 +2,9 @@ import { fieldMandate } from './fieldExpansion';
 import { reportedSide } from './readiness';
 import { handsFreeActive } from './living';
 import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
-import { ROOM_PREFABS, STRUCTURES } from '../constants';
+import { ROOM_PREFABS, STRUCTURES, TREE_WOOD } from '../constants';
 import { computeReachableTiles, isTileWalkable } from '../pathfinding';
-import type { GameState, Tile } from '../types';
+import type { GameState, StructureType, Tile } from '../types';
 import type { Point, Goal as PlanGoal } from './planTypes';
 
 type Goal = Exclude<PlanGoal, 'wood'> | 'cooler' | 'cabin' | 'bed';
@@ -366,3 +366,350 @@ export function accessibleDesk(s: GameState, p: Point, expected: NonNullable<Til
     (p.x + 1 < s.width && open[k + 1])
   );
 }
+
+// ============================================================================
+// Multi-Wave Expansion Room Shapes & Timber Shortage Alternatives (RF-172, RF-187, RF-269)
+// ============================================================================
+
+export type ExpansionRoomKind = 'couple_room' | 'clinic' | 'storage_cellar' | 'private_quarter';
+
+export interface ExpansionRoomShape {
+  kind: ExpansionRoomKind;
+  label: string;
+  width: number;
+  height: number;
+  door: PointOffset;
+  cells: Array<{ dx: number; dy: number; structure: StructureType }>;
+}
+
+function build4x4Room(
+  kind: ExpansionRoomKind,
+  label: string,
+  wall: 'wood_wall' | 'stone_wall',
+  backLeft: StructureType,
+  backRight: StructureType,
+  frontLeft: StructureType,
+  frontRight: StructureType
+): ExpansionRoomShape {
+  const cells: Array<{ dx: number; dy: number; structure: StructureType }> = [];
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 4; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === 3 || dy === 3;
+      const isDoor = dy === 3 && dx === 1;
+      const structure: StructureType = isDoor
+        ? 'door'
+        : frame
+          ? wall
+          : dy === 1
+            ? dx === 1
+              ? backLeft
+              : backRight
+            : dx === 1
+              ? frontLeft
+              : frontRight;
+      cells.push({ dx, dy, structure });
+    }
+  }
+  return { kind, label, width: 4, height: 4, door: { dx: 1, dy: 3 }, cells };
+}
+
+export const EXPANSION_SHAPES: Record<ExpansionRoomKind, ExpansionRoomShape> = {
+  couple_room: build4x4Room('couple_room', 'Couple Bedroom', 'wood_wall', 'bed', 'bed', 'wood_floor', 'torch'),
+  clinic: build4x4Room('clinic', 'Infirmary Clinic', 'wood_wall', 'med_bed', 'torch', 'wood_floor', 'wood_floor'),
+  storage_cellar: build4x4Room('storage_cellar', 'Stone Cellar', 'stone_wall', 'shelf', 'shelf', 'stone_floor', 'stone_floor'),
+  private_quarter: build4x4Room('private_quarter', 'Private Cabin', 'wood_wall', 'bed', 'torch', 'wood_floor', 'wood_floor'),
+};
+
+export function expansionShape(kind: ExpansionRoomKind): ExpansionRoomShape {
+  return EXPANSION_SHAPES[kind];
+}
+
+export function expansionRoomCost(kind: ExpansionRoomKind): { wood: number; steel: number; stone: number } {
+  const cost = { wood: 0, steel: 0, stone: 0 };
+  for (const c of EXPANSION_SHAPES[kind].cells) {
+    const def = STRUCTURES[c.structure]?.cost;
+    if (!def) continue;
+    cost.wood += def.wood ?? 0;
+    cost.steel += def.steel ?? 0;
+    cost.stone += def.stone ?? 0;
+  }
+  return cost;
+}
+
+export interface ExpansionPlotCandidate {
+  site: Point;
+  kind: ExpansionRoomKind;
+  plots: Point[];
+  trees: Point[];
+  needsClearance: boolean;
+  steps: number;
+  score: number;
+}
+
+/**
+ * Finds the best clear or tree-covered (fallback) plot for a multi-wave expansion room.
+ * Never edits tiles; respects work radius, path preservation, and all player-protected zones.
+ */
+export function findExpansionPlot(
+  s: GameState,
+  kind: ExpansionRoomKind,
+  radius: number,
+  allowedTrees: Point[] = []
+): ExpansionPlotCandidate | null {
+  const shape = EXPANSION_SHAPES[kind];
+  const q = survey(s, radius);
+  const safeSet = new Set(allowedTrees.map((t) => t.y * q.w + t.x));
+  const clearOptions: ExpansionPlotCandidate[] = [];
+  const prepOptions: ExpansionPlotCandidate[] = [];
+
+  for (let y = 1; y < s.height - shape.height; y++) {
+    for (let x = 1; x < q.w - shape.width; x++) {
+      // Reuse cabin footprint checks (same 4×4 size & south door at dx=1, dy=3).
+      const clear = vacant(q, 'cabin', x, y, false);
+      const canPrep = !clear && allowedTrees.length > 0 && vacant(q, 'cabin', x, y, 'prepare');
+      if (!clear && !canPrep) continue;
+
+      const inside = (p: Point) => p.x >= x && p.y >= y && p.x < x + shape.width && p.y < y + shape.height;
+      if (
+        s.stockDelivery?.items?.some(inside) ||
+        s.pawns.some((p) => (p.dead && !p.buried && inside(p)) || (!p.dead && !p.awayOnExpeditionId && inside(p)))
+      ) {
+        continue;
+      }
+
+      // Preserve rich soil for farming when possible, and keep 1-tile spacing from existing walls/doors.
+      let richCount = 0;
+      let wallAdjacent = false;
+      const plots: Point[] = [];
+      const trees: Point[] = [];
+      let invalidNatural = false;
+      for (let j = y; j < y + shape.height; j++) {
+        for (let i = x; i < x + shape.width; i++) {
+          const t = s.tiles[j][i];
+          if (t.terrain === 'rich_soil') richCount++;
+          if (t.natural !== 'none') {
+            if (plots.length >= 4 || (t.natural === 'tree' && !safeSet.has(j * q.w + i))) {
+              invalidNatural = true;
+              break;
+            }
+            const pt = { x: i, y: j };
+            plots.push(pt);
+            if (t.natural === 'tree') trees.push(pt);
+          }
+          for (const [ox, oy] of [
+            [1, 0],
+            [-1, 0],
+            [0, 1],
+            [0, -1],
+          ]) {
+            const adj = s.tiles[j + oy]?.[i + ox];
+            if (
+              adj?.structure &&
+              (adj.structure.type === 'wood_wall' ||
+                adj.structure.type === 'stone_wall' ||
+                adj.structure.type === 'door')
+            ) {
+              wallAdjacent = true;
+            }
+          }
+        }
+        if (invalidNatural) break;
+      }
+      if (invalidNatural) continue;
+
+      const entryFlat = (y + shape.door.dy + 1) * q.w + (x + shape.door.dx);
+      const steps = q.steps[entryFlat] - 1;
+      if (steps < 0) continue;
+
+      const score =
+        plots.length * 100 +
+        steps +
+        richCount * 6 +
+        (wallAdjacent ? 12 : 0) +
+        dist2(q.home, { x, y }) * 0.01;
+      const candidate: ExpansionPlotCandidate = {
+        site: { x, y },
+        kind,
+        plots,
+        trees,
+        needsClearance: plots.length > 0,
+        steps,
+        score,
+      };
+      if (clear) clearOptions.push(candidate);
+      else prepOptions.push(candidate);
+    }
+  }
+
+  for (const list of [clearOptions, prepOptions]) {
+    list.sort((a, b) => a.score - b.score);
+    for (const candidate of list) {
+      if (preservesAccess(q, 'cabin', candidate.site.x, candidate.site.y)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+export function accessibleExpansionRoom(s: GameState, p: Point, kind: ExpansionRoomKind): boolean {
+  const shape = EXPANSION_SHAPES[kind];
+  const home = camp(s);
+  const open = computeReachableTiles(s, home.x, home.y);
+  const dx = p.x + shape.door.dx;
+  const dy = p.y + shape.door.dy;
+  if (s.tiles[dy]?.[dx]?.structure?.type !== 'door') return false;
+  if (!open[(dy + 1) * s.width + dx]) return false;
+  const interior = shape.cells.filter(
+    (c) => c.structure !== 'wood_wall' && c.structure !== 'stone_wall' && c.structure !== 'door'
+  );
+  return interior.every(
+    (c) =>
+      isTileEnclosed(s, p.x + c.dx, p.y + c.dy) &&
+      !!open[(p.y + c.dy) * s.width + p.x + c.dx]
+  );
+}
+
+export interface TimberAlternativesReport {
+  neededWood: number;
+  woodOnHand: number;
+  reserve: number;
+  shortfallWood: number;
+  radius: number;
+  safeTreesInRadius: number;
+  woodFromSafeTrees: number;
+  plotClearanceTrees: Point[];
+  salvageableStructures: number;
+  estimatedSalvageWood: number;
+  tradeOption: {
+    available: boolean;
+    availableWood: number;
+    silverOnHand: number;
+    canAfford: boolean;
+  };
+  reforestationOpenTiles: number;
+  radiusExpansionProposal?: {
+    currentRadius: number;
+    proposedRadius: number;
+    extraTrees: number;
+    totalTreesAtProposed: number;
+  };
+  recommendedAction: string;
+}
+
+/**
+ * RF-172: Evaluates all non-cheating timber alternatives when wood or clear plots are scarce,
+ * without ever auto-violating player radius boundaries, reserves, or vetoes.
+ */
+export function assessTimberAlternatives(
+  s: GameState,
+  neededWood: number,
+  radius: number
+): TimberAlternativesReport {
+  const reserve = s.autonomy?.policy.reserve ?? 10;
+  const woodOnHand = Math.floor(s.resources.wood);
+  const safeNow = safeTrees(s, radius);
+  const woodFromSafeTrees = safeNow.length * TREE_WOOD;
+  const shortfallWood = Math.max(0, neededWood - (woodOnHand + woodFromSafeTrees));
+
+  // 1. Trees standing on candidate build plots inside the current radius.
+  const prepPlot = housingPlot(s, 'dorm', radius, safeNow) ?? housingPlot(s, 'cabin', radius, safeNow);
+  const plotClearanceTrees = prepPlot?.trees ?? [];
+
+  // 2. Salvageable damaged / excess wooden structures (report only — never auto-deconstruct).
+  const idx = getColonyIndex(s);
+  let salvageableStructures = 0;
+  let estimatedSalvageWood = 0;
+  for (const t of idx.damagedStructures) {
+    if (!t.structure) continue;
+    const woodCost = STRUCTURES[t.structure.type]?.cost.wood ?? 0;
+    if (woodCost > 0 && t.structure.hp < t.structure.maxHp * 0.5) {
+      salvageableStructures++;
+      estimatedSalvageWood += Math.floor(woodCost * 0.5);
+    }
+  }
+
+  // 3. Trade option (visiting trader or frontier depot).
+  const traderWood = s.trader?.available ? (s.trader.stock?.wood ?? 40) : 0;
+  const depotWood = (s.economy?.depots ?? []).reduce((sum, d) => sum + (d.stock?.wood ?? 0), 0);
+  const availableWood = Math.max(traderWood, depotWood);
+  const silverOnHand = Math.floor(s.resources.silver);
+  const canAfford = availableWood > 0 && silverOnHand >= 20;
+
+  // 4. Open arable tiles inside radius suitable for reforestation/regrowth.
+  const center = camp(s);
+  let reforestationOpenTiles = 0;
+  for (let y = 1; y < s.height - 1; y++) {
+    for (let x = 1; x < s.width - 1; x++) {
+      if (dist2(center, { x, y }) > radius ** 2) continue;
+      const t = s.tiles[y][x];
+      if (
+        (t.terrain === 'grass' || t.terrain === 'dirt' || t.terrain === 'rich_soil') &&
+        t.natural === 'none' &&
+        !t.structure &&
+        !t.blueprint &&
+        t.zone === 'none' &&
+        !t.zonePolicy
+      ) {
+        reforestationOpenTiles++;
+      }
+    }
+  }
+
+  // 5. Radius expansion proposal (capped at policy max 24; purely advisory, never mutates policy!).
+  let radiusExpansionProposal: TimberAlternativesReport['radiusExpansionProposal'];
+  if (shortfallWood > 0 && radius < 24) {
+    const neededTrees = Math.ceil((neededWood - woodOnHand) / TREE_WOOD);
+    for (let r = Math.min(24, radius + 2); r <= 24; r += 2) {
+      const expanded = safeTrees(s, r);
+      if (expanded.length > safeNow.length) {
+        radiusExpansionProposal = {
+          currentRadius: radius,
+          proposedRadius: r,
+          extraTrees: expanded.length - safeNow.length,
+          totalTreesAtProposed: expanded.length,
+        };
+        if (expanded.length >= neededTrees) break;
+      }
+    }
+  }
+
+  let recommendedAction: string;
+  if (shortfallWood <= 0) {
+    recommendedAction =
+      plotClearanceTrees.length > 0
+        ? `Clear ${plotClearanceTrees.length} plot tree(s) within radius ${radius} to open build space and supply timber.`
+        : `Enough safe timber (${safeNow.length} trees) inside radius ${radius}.`;
+  } else if (canAfford && traderWood > 0) {
+    recommendedAction = `Buy wood from ${s.trader.name} (${availableWood} available, ${silverOnHand} silver on hand).`;
+  } else if (radiusExpansionProposal) {
+    recommendedAction = `Propose widening work radius from ${radius} to ${radiusExpansionProposal.proposedRadius} (+${radiusExpansionProposal.extraTrees} safe trees) in Policies.`;
+  } else if (estimatedSalvageWood >= shortfallWood) {
+    recommendedAction = `Salvage ${salvageableStructures} damaged wood structure(s) (~${estimatedSalvageWood} wood) or trade.`;
+  } else {
+    recommendedAction = `Wait for regrowth (${reforestationOpenTiles} open soil tiles) or trade for ${shortfallWood} wood.`;
+  }
+
+  return {
+    neededWood,
+    woodOnHand,
+    reserve,
+    shortfallWood,
+    radius,
+    safeTreesInRadius: safeNow.length,
+    woodFromSafeTrees,
+    plotClearanceTrees,
+    salvageableStructures,
+    estimatedSalvageWood,
+    tradeOption: {
+      available: availableWood > 0,
+      availableWood,
+      silverOnHand,
+      canAfford,
+    },
+    reforestationOpenTiles,
+    radiusExpansionProposal,
+    recommendedAction,
+  };
+}
+

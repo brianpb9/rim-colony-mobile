@@ -1,11 +1,13 @@
 import { emitLiving, handsFreeActive } from './living';
 import { decisionBlocks } from './handsFree';
 import { isAtCamp } from '../character/journey';
+import { isTileEnclosed } from '../colonyIndex';
 import { WEAPONS } from '../constants';
 import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, useFieldMedkit } from '../engine';
 import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
-import { activeMedic, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
+import type {} from '../autoEquip';
+import { activeMedic, bloodSeconds, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
 
 export type Defense = {
   version: 1;
@@ -23,7 +25,7 @@ export type Defense = {
   result?: string;
   alarm?: string;
   loan?: {id:string; previous:Pawn['weapon']};
-  rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'}[];
+  rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'|'smg'|'bow'}[];
 };
 
 const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
@@ -31,7 +33,7 @@ const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &
 const resident = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
 const active = (d: Defense) => d.order === 'player' || d.order === 'delegate';
 const eligible = (s: GameState, p: Pawn) => resident(p) && !p.downed &&
-  !p.drafted && !p.carrying && !isMedical(p) && p.job.type !== 'move' &&
+  !p.drafted && !p.carrying && !isMedical(p) && (p.job.type !== 'move' || Boolean(p.job.pickup)) &&
   p.id !== s.rescueWatch?.reserveId && p.mentalBreakUntil <= s.gameTime &&
   !s.defense?.excluded.includes(p.id);
 
@@ -60,6 +62,18 @@ export function takePlayerControl(s: GameState, p: Pawn) {
   if (!d.controlled.length && !s.pawns.some(other => eligible(s, other))) d.order = 'manual';
 }
 
+function recoverFallenLoan(s: GameState, c: Pawn, issued: Pawn['weapon']) {
+  if (c.weapon !== issued || issued === 'fists') return;
+  if (!s.weaponStash) s.weaponStash = {};
+  s.weaponStash[issued] = (s.weaponStash[issued] ?? 0) + 1;
+  if (s.weaponOrders?.fits?.length) {
+    for (const f of s.weaponOrders.fits) {
+      if (f.holder === c.id && f.weapon === issued) delete f.holder;
+    }
+  }
+  c.weapon = 'fists';
+}
+
 // Do not borrow a pawn's old weapon a second time while it is in the
 // armory. Any subsequent manual change of loadout takes precedence.
 function returnRifles(s:GameState,d:Defense,only?:string) {
@@ -67,9 +81,13 @@ function returnRifles(s:GameState,d:Defense,only?:string) {
   d.rifles=d.rifles.filter(loan=>{
     if(only && loan.id!==only)return true;
     const c=s.pawns.find(p=>p.id===loan.id);
+    if(c && c.faction==='colony' && c.dead && c.weapon===loan.issued){
+      recoverFallenLoan(s, c, loan.issued);
+      return false;
+    }
     if(c && resident(c) && d.controlled.includes(c.id) && c.weapon===loan.issued &&
        WEAPONS[loan.previous] && !equipColonistWeapon(s,c.id,loan.previous,true))
-      addAlert(s,'Loadout changed',c.name+' kept the rifle. The old weapon is no longer in storage.','info');
+      addAlert(s,'Loadout changed',c.name+' kept the '+WEAPONS[loan.issued].name.toLowerCase()+'. The old weapon is no longer in storage.','info');
     return false;
   });
   if(!d.rifles.length)delete d.rifles;
@@ -77,10 +95,12 @@ function returnRifles(s:GameState,d:Defense,only?:string) {
 
 function issueRifles(s:GameState,d:Defense,fresh:Pawn[]) {
   if(!handsFreeActive(s) || !fresh.length)return;
-  for(const issued of ['charge_rifle','rifle'] as const){
+  for(const issued of ['charge_rifle','rifle','smg','bow'] as const){
     const available=(s.weaponStash?.[issued]??0)-(d.rifles??[]).filter(r=>r.previous===issued).length;
     if(available<1)continue;
-    const team=fresh.filter(p=>(p.age??18)>=18 && (WEAPONS[p.weapon].range<12 || (issued==='charge_rifle'&&p.weapon==='rifle')) &&
+    const meleeOnly = issued==='smg' || issued==='bow';
+    const team=fresh.filter(p=>(p.age??18)>=18 &&
+      (meleeOnly ? WEAPONS[p.weapon].melee : (WEAPONS[p.weapon].range<12 || (issued==='charge_rifle'&&p.weapon==='rifle'))) &&
       d.loan?.id!==p.id && !d.rifles?.some(l=>l.id===p.id))
       .sort((a,b)=>b.skills.shooting-a.skills.shooting || a.id.localeCompare(b.id));
     for(const c of team.slice(0,available)){
@@ -94,7 +114,9 @@ function returnPistol(s: GameState, d: Defense) {
   const loan = d.loan;
   if (!loan) return;
   const p = s.pawns.find(c => c.id === loan.id);
-  if (p && resident(p) && d.controlled.includes(p.id) && p.weapon === 'pistol' && WEAPONS[loan.previous]?.melee) {
+  if (p && p.faction === 'colony' && p.dead && p.weapon === 'pistol') {
+    recoverFallenLoan(s, p, 'pistol');
+  } else if (p && resident(p) && d.controlled.includes(p.id) && p.weapon === 'pistol' && WEAPONS[loan.previous]?.melee) {
     if (!equipColonistWeapon(s,p.id,loan.previous,true)) {
       addAlert(s,'Loadout changed',p.name + ' kept the pistol. Their old weapon is no longer in storage.', 'info');
     }
@@ -105,7 +127,12 @@ function returnPistol(s: GameState, d: Defense) {
 function standDown(s: GameState, d: Defense) {
   returnPistol(s,d);
   returnRifles(s,d);
+  const reserveId = s.rescueWatch?.reserveId;
+  const anyUrgent = s.pawns.some(urgentPatient);
   for (const p of s.pawns) {
+    if (reserveId && p.id === reserveId && d.controlled.includes(p.id) && !anyUrgent && !isMedical(p)) {
+      delete s.rescueWatch!.reserveId;
+    }
     if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
     p.drafted = false;
     p.assault = p.approachAt = undefined;
@@ -116,6 +143,7 @@ function standDown(s: GameState, d: Defense) {
       // meal, etc. Replaying an obsolete target could pay twice or destroy work.
       p.job = {type:'idle', label:'Returning to work'};
       p.lastAiEval = 0;
+      p.idleWaitUntil = 0;
     }
   }
   d.controlled.length = 0;
@@ -186,6 +214,15 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
   return best;
 }
 
+function openExits(s: GameState, x: number, y: number): number {
+  let n = 0;
+  for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+    const t = s.tiles[y + dy]?.[x + dx];
+    if (t && !t.fire && t.terrain !== 'water' && isTileWalkable(t)) n++;
+  }
+  return n;
+}
+
 // A short walk to cover is useful only if the approach is safe and the
 // defender can still fire. Use the exact cover and sight rules from combat.
 function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, protect: boolean, pinned: boolean) {
@@ -211,23 +248,42 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   // taking fire, look for a short supporting lane instead of abandoning them.
   // A healthy guard can cross one covered line, never a crossfire.
   const squad = handsFreeActive(s) && enemies.length>=2 && !weapon.melee;
-  const allies=squad?s.pawns.filter(a=>a!==p && resident(a)&& a.drafted && !a.downed && s.defense?.controlled.includes(a.id)):[];
+  const allies = s.pawns.filter(a=>a!==p && resident(a) && a.drafted && !a.downed && s.defense?.controlled.includes(a.id));
+  const downedAllies = s.pawns.filter(a=>a!==p && resident(a) && a.downed);
   const spacing = (pos:Point) => {
     let value=0;
+    const px = Math.floor(pos.x), py = Math.floor(pos.y);
     for(const a of allies){
       const d=distance(a,pos);
-      value+=d<1.4?-1.5: -Math.max(0,d-3)*.52;
+      if (Math.floor(a.x)===px && Math.floor(a.y)===py) value -= 8;
+      else if (d<1.4) value -= 1.8;
+      else if (squad) {
+        value -= Math.max(0,d-3)*.52 + Math.max(0,d-6)*.65;
+      }
+    }
+    for(const da of downedAllies){
+      const d=distance(da,pos);
+      if (Math.floor(da.x)===px && Math.floor(da.y)===py) value -= 14;
+      else if (d<1.2) value -= 5;
+      else if (squad && d>5) value -= Math.min(6,(d-5)*.35);
     }
     return value;
   };
+  const trapPenalty = (r: typeof origin, pos: Point) => {
+    if (r.near >= 8) return 0;
+    let pen = 0;
+    if (isTileEnclosed(s, pos.x, pos.y)) pen -= 4.5;
+    if (openExits(s, Math.floor(pos.x), Math.floor(pos.y)) <= 1) pen -= 3.5;
+    return pen;
+  };
   const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .32;
   const evacuate = (s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.fire ?? 0) > 0;
-  // A disciplined watch can yield ground during a reload. Use a visible
-  // threat's effective range, avoid bottlenecks and keep a firing lane.
+  // A disciplined watch yields ground during reload only when genuinely exposed
+  // or lacking cover, keeping movement bounded so the squad stays cohesive.
   const falling = handsFreeActive(s) && !evacuate && !weapon.melee && weapon.range >= 8 &&
-    p.attackCooldown > .12 && (origin.exposed>0 || origin.shot && origin.near<weapon.range);
-  const maxExposure = evacuate ? Infinity : support ? Math.max(1,origin.exposed) : origin.exposed;
-  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + (falling ?
+    p.attackCooldown > .12 && origin.exposed > .45 && (origin.near < 7 || origin.cover < .35);
+  const maxExposure = evacuate ? Infinity : support ? Math.max(2.4,origin.exposed) : origin.exposed;
+  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + trapPenalty(r, pos) + (falling ?
     Math.min(weapon.range,r.near)*1.7 + r.cover*2 + (r.shot?2:0) -
       r.exposed*5 - length*.09 :
     (r.shot && !weapon.melee ? (support ? 12 : protect ? 6 : 8) : 0) + r.cover * 2 -
@@ -239,7 +295,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
   for (let i = 0; i < queue.length; i++) {
     const {at, steps} = queue[i];
-    if (steps.length >= (falling ? Math.min(5,Math.ceil(4*p.attackCooldown)) : support ? 7 : 4)) continue;
+    if (steps.length >= (falling ? Math.min(3,Math.ceil(3*p.attackCooldown)) : support ? 7 : 4)) continue;
     for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
       const x = Math.floor(at.x) + dx, y = Math.floor(at.y) + dy;
       const t = s.tiles[y]?.[x], key = y * s.width + x;
@@ -247,7 +303,8 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       visited.add(key);
       const next = {x:x+.5, y:y+.5};
       const r = risk(next);
-      if (r.exposed > maxExposure + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
+      const allowedExposure = support && (!r.shot || r.cover <= 0) ? Math.max(1, origin.exposed) : maxExposure;
+      if (r.exposed > allowedExposure + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});
       if (!evacuate && r.exposed > origin.exposed && !r.shot) continue;
@@ -344,7 +401,10 @@ function aid(s: GameState, d: Defense, team: Pawn[]) {
   if (d.nextKit <= s.gameTime) d.result = undefined;
   const patients = s.pawns.filter(p => resident(p) && !d.excluded.includes(p.id) && (p.downed || p.bleeding > .12 || p.hp < p.maxHp * .4));
   const medics = team.filter(p => p.drafted && p.roles.doctor && p.priorities?.doctor !== 0);
-  for (const {patient, candidate, reason} of rankCare(s, patients, medics, true)) {
+  const ordered = rankCare(s, patients, medics, true)
+    .slice()
+    .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
+  for (const {patient, candidate, reason} of ordered) {
     const assigned = activeMedic(s, patient);
     if (assigned) {
       d.result = assigned.name + ' → ' + patient.name;
@@ -356,8 +416,12 @@ function aid(s: GameState, d: Defense, team: Pawn[]) {
       d.result = candidate.medic.name + ' → ' + patient.name;
       return;
     }
-    if (recovering(s, patient) || d.nextKit > s.gameTime ||
-        (!patient.downed && patient.hp > patient.maxHp * .64 && patient.bleeding < 1)) continue;
+    if (recovering(s, patient) || d.nextKit > s.gameTime) continue;
+    const bleedSec = bloodSeconds(patient);
+    const criticalForFinalKit = patient.downed || patient.hp <= patient.maxHp * .25 || bleedSec <= 12;
+    const eligibleForKit = patient.downed || patient.hp <= patient.maxHp * .38 || bleedSec <= 22;
+    const isFinalKit = d.spent + 1 >= d.limit;
+    if (!eligibleForKit || (isFinalKit && !criticalForFinalKit)) continue;
     if (s.resources.medicine < 2 || d.spent >= d.limit) {
       d.result = s.resources.medicine < 2 ? 'No spare medicine' : 'Medicine limit reached';
       return;
@@ -422,6 +486,14 @@ export function stepDefense(s: GameState) {
   const defenders: Pawn[] = [];
   const fresh: Pawn[] = [];
   for (const p of s.pawns) {
+    // Release a stale medical claim immediately if a rescuer was downed so
+    // backup handoff proceeds without waiting for the end-of-tick pass.
+    if (resident(p) && p.downed && isMedical(p)) {
+      p.path = [];
+      p.job = {type:'idle', label:'Downed'};
+      if (s.rescueWatch?.reserveId === p.id) delete s.rescueWatch.reserveId;
+      if (d.reserve === p.id) d.reserve = undefined;
+    }
     // A dispatched guard returns to defense after reaching a casualty or
     // aborting an unsafe route. A player's explicit reserve stays excluded.
     if (s.rescueWatch?.reserveId === p.id && d.controlled.includes(p.id) && !isMedical(p)) {
@@ -455,7 +527,18 @@ export function stepDefense(s: GameState) {
     d.reserve = defenders.length > 1 ? candidates.sort((a,b) => rank(b) - rank(a))[0]?.id : undefined;
   }
   const enemies = s.pawns.filter(threat);
+  const tileKey = (pt: Point) => Math.floor(pt.y) * s.width + Math.floor(pt.x);
   const claimed = new Set<number>();
+  for (const dp of s.pawns) {
+    if (resident(dp) && dp.downed) claimed.add(tileKey(dp));
+  }
+  const defenderTiles = new Map<string, number>();
+  for (const a of defenders) {
+    if (!a.drafted) continue;
+    const k = tileKey(a.path.at(-1) ?? a);
+    defenderTiles.set(a.id, k);
+    claimed.add(k);
+  }
   const pinned = enemies.some(h => !WEAPONS[h.weapon].melee && defenders.some(p =>
     distance(h,p) <= WEAPONS[h.weapon].range + (h.raiderRole==='sniper'?1.5:0) &&
     hasLineOfSight(s,p.x,p.y,h.x,h.y)));
@@ -496,7 +579,14 @@ export function stepDefense(s: GameState) {
     const armed=handsFreeActive(s) && !WEAPONS[p.weapon].melee;
     d.reconsider[p.id] = s.gameTime + (armed ? .15 : 2.6);
     if (armed && !fresh.includes(p) && !burning(p) && p.attackCooldown<=0 && defenseTarget(s,p)) continue;
+    const prevKey = defenderTiles.get(p.id);
+    const sharedByOther = prevKey !== undefined && (
+      s.pawns.some(dp => resident(dp) && dp.downed && tileKey(dp) === prevKey) ||
+      Array.from(defenderTiles.entries()).some(([id, k]) => id !== p.id && k === prevKey)
+    );
+    if (prevKey !== undefined && !sharedByOther) claimed.delete(prevKey);
     position(s, p, enemies, claimed, p.id === d.reserve || p.hp < p.maxHp * .6 || WEAPONS[p.weapon].melee,pinned);
+    defenderTiles.set(p.id, tileKey(p.path.at(-1) ?? p));
   }
   if (fresh.length && !d.alarm && handsFreeActive(s)) {
     const borrower = fresh.find(p => p.id === d.loan?.id);

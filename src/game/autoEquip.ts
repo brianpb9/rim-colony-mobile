@@ -1,9 +1,10 @@
 import { emitLiving, handsFreeActive } from './ai/living';
 import { withinArea } from './ai/projectSites';
+import { storageTiles } from './ai/stockDelivery';
 import { isScheduleSleepHour } from './ai/utility';
+import { fitsFor } from './ai/weaponOrders';
 import { availableForAssignment } from './character/journey';
 import { changeWorkGear, coatType, isKit, kitPatterns, layers, type KitKind } from './character/wardrobe';
-import { getColonyIndex } from './colonyIndex';
 import { WEAPONS } from './constants';
 import { equipColonistWeapon, getAmbientTemperature } from './engine';
 import { canColonyReach, findPath, isTileWalkable } from './pathfinding';
@@ -22,8 +23,10 @@ const free=(s:GameState,p:Pawn)=>availableForAssignment(s,p) && !p.drafted && !p
   !p.bleeding && p.hp>=p.maxHp*.5 && p.rest>=35 && p.food>=35 && p.mentalBreakUntil<=s.gameTime &&
   !isScheduleSleepHour(p,s.hour);
 const at=(p:Pawn,t:Tile)=>Math.floor(p.x)===t.x && Math.floor(p.y)===t.y;
-const active=(s:GameState,t:Tile)=>t.zone==='stockpile'&&!t.zonePolicy&&!t.fire&&!t.blueprint &&
-  isTileWalkable(t) && withinArea(s,t,s.autonomy!.policy.radius);
+const active=(s:GameState,t:Tile)=>!t.fire && !t.blueprint && isTileWalkable(t) &&
+  withinArea(s,t,s.autonomy!.policy.radius) &&
+  ((t.zone==='stockpile' && !t.zonePolicy) ||
+    (t.structure?.type==='shelf' && t.structure.hp>0 && t.designation!=='deconstruct' && t.zonePolicy!=='paused'));
 
 function affinity(p:Pawn,k:KitKind){
   const can=(r:RoleType)=>p.roles[r] && p.priorities?.[r]!==0;
@@ -42,13 +45,18 @@ function affinity(p:Pawn,k:KitKind){
 
 function options(s:GameState,p:Pawn,air:number) {
   const choices:Pickup[]=[];
-  if(!p.gearLocked && !p.storedWeapon && p.weapon==='fists' && (p.age??18)>=18) {
+  const unarmed=p.weapon==='fists';
+  const meleeHeld=!unarmed && !!WEAPONS[p.weapon]?.melee;
+  if(!p.gearLocked && !p.storedWeapon && (unarmed || meleeHeld) && (p.age??18)>=18) {
     for(const id of Object.keys(WEAPONS) as WeaponType[]){
       const count=s.weaponStash?.[id]??0;
       if(id==='fists'||!Number.isSafeInteger(count)||count<1)continue;
       const w=WEAPONS[id];
+      if(meleeHeld && (w.melee || (w.requiresTech && !s.research.unlocked[w.requiresTech])))continue;
+      const fitPts=fitsFor(s,id).find(f=>f.holder===undefined)?.points??0;
+      const base=unarmed?65:40;
       choices.push({kind:'weapon',id,name:w.name,
-        score:65+(w.melee?p.skills.melee:p.skills.shooting)+w.range+w.damage/5});
+        score:base+(w.melee?p.skills.melee:p.skills.shooting)+w.range+w.damage/5+fitPts});
     }
   }
   // Named goods stay available for their intended owner, including while away.
@@ -63,12 +71,19 @@ function options(s:GameState,p:Pawn,air:number) {
       if(score)choices.push({kind:'tool',id:g.id,name:kitPatterns[g.kind].name,score});
     }
   }
-  if(!p.layerLocked && !p.worn && !items.some(o=>o.coat?.madeFor===p.id)){
-    for(const c of s.wardrobe?.shelf??[]){
-      if(!fits(c)||!(c.condition>25)||items.some(o=>o.coat?.id===c.id))continue;
-      const pattern=coatType(c);
-      if(pattern==='wrap'?air<27:air>=24)continue;
-      choices.push({kind:'coat',id:c.id,name:layers[pattern].name,score:air<=9?110+layers[pattern].warmth:30});
+  if(!p.layerLocked && !items.some(o=>o.coat?.madeFor===p.id)){
+    const cur=p.worn;
+    const curType=cur?coatType(cur):undefined;
+    const needsLayer=!cur || cur.condition<=25 || (curType==='wrap' && air<=9) || (curType!=='wrap' && air>=27);
+    if(needsLayer){
+      for(const c of s.wardrobe?.shelf??[]){
+        if(!fits(c)||!(c.condition>25)||items.some(o=>o.coat?.id===c.id))continue;
+        const pattern=coatType(c);
+        if(pattern==='wrap'?air<27:air>=24)continue;
+        if(cur && cur.condition>25 && pattern===curType)continue;
+        const score=pattern==='wrap'?(air>=32?95:40):(air<=9?110+layers[pattern].warmth:30+layers[pattern].warmth);
+        choices.push({kind:'coat',id:c.id,name:layers[pattern].name,score});
+      }
     }
   }
   return choices;
@@ -97,7 +112,9 @@ function collect(s:GameState,p:Pawn,o:Trip) {
     const shelf=s.wardrobe!.shelf;
     const i=shelf.findIndex(c=>c.id===o.id);
     if(i<0)return;
-    p.worn=shelf.splice(i,1)[0];
+    const nextCoat=shelf.splice(i,1)[0];
+    if(p.worn)shelf.push(p.worn);
+    p.worn=nextCoat;
   }
   emitLiving(s,{kind:'effect',actor:p.id,plan:o.plan,decision:o.decision,action:'equip',
     before:'Available',after:'Equipped',target:o.id,text:p.name+' equipped '+choice.name+'.',x:p.x,y:p.y});
@@ -116,7 +133,7 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
         !options(s,p,getAmbientTemperature(s)).some(a=>same(a,o)))return leave(p);
     if(at(p,t))return collect(s,p,o);
     const n=p.path[0],next=n && s.tiles[Math.floor(n.y)]?.[Math.floor(n.x)];
-    if(!next || !isTileWalkable(next))leave(p);
+    if(!next || !isTileWalkable(next) || next.fire)leave(p);
     return;
   }
   if((reviews.get(s)??0)>s.gameTime)return;
@@ -125,7 +142,7 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
   const air=getAmbientTemperature(s),candidates=s.pawns.filter(p=>p.job.type==='idle'&&free(s,p))
     .flatMap(p=>options(s,p,air).map(o=>({p,o}))).sort((a,b)=>b.o.score-a.o.score);
   if(!candidates.length)return;
-  const zones=getColonyIndex(s).stockpileTiles;
+  const zones=storageTiles(s);
   const local=!zones.length && !s.stockDelivery?.hasZone && !s.tiles.some(row=>row.some(t=>t.zone==='stockpile'));
   for(const {p,o} of candidates){
     const dist=(t:Tile)=>(t.x+.5-p.x)**2+(t.y+.5-p.y)**2;
@@ -133,11 +150,11 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
       .sort((a,b)=>dist(a)-dist(b))[0];
     if(!t&&!local)continue;
     const path=t?findPath(s,p.x,p.y,t.x,t.y,{faction:'colony'}):[];
-    if(t&&!at(p,t)&&!path.length)continue;
+    if(t&&!at(p,t)&&(!path.length||path.some(pt=>s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire)))continue;
     const plan='collect-'+s.living!.serial;
     const decision=emitLiving(s,{kind:'decision',actor:p.id,plan,choice:o.name,x:t?.x,y:t?.y,
       text:'I’ll collect '+o.name+' from '+(local?'local storage.':'the stockpile.'),
-      why:o.kind==='weapon'?'I have no weapon.':o.kind==='coat'?'I need a layer for this weather.':'This matches my work.'});
+      why:o.kind==='weapon'?(p.weapon==='fists'?'I have no weapon.':'An idle ranged weapon is available.'):o.kind==='coat'?'I need a layer for this weather.':'This matches my work.'});
     const pickup={...o,decision,plan,session:s.living!.sessions};
     if(!t||at(p,t))return collect(s,p,pickup);
     p.job={type:'move',label:'Collecting '+o.name,targetX:t.x,targetY:t.y,pickup};

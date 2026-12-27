@@ -57,6 +57,10 @@ import { runDefenseTests } from './defense.test';
 import { runSaveSafetyTests } from './saveSafety.test';
 import { runRaidExitTests } from './raidExit.test';
 import { runRiverReunionTests } from './riverReunion.test';
+import { runPhoneBrainTests } from './phoneBrain.test';
+import { runIdleAndForemanTests } from './idleAndForeman.test';
+import { runEconomyChainTests } from './economyChain.test';
+import { runLivingGrowth14Tests } from './livingGrowth14.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5694,6 +5698,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 105 (Housing recovery)',fn:async()=>{const r=await runHousingRecoveryTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 106 (milestones)',fn:async()=>{const r=await runMilestoneTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 107 (supplyJobs)',fn:async()=>{const r=await runSupplyJobTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 108 (PhoneBrain & API adviser RF-320)',fn:async()=>{const r=await runPhoneBrainTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 109 (Idle telemetry, foreman & forecast RF-208/077/166/167)',fn:async()=>{const r=await runIdleAndForemanTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 110 (Economy, weapon, armor, storage & power chains)',fn:async()=>{const r=await runEconomyChainTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 111 (Living growth 1.4.0 — rooms, thermal, crops & load shedding)',fn:async()=>{const r=await runLivingGrowth14Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

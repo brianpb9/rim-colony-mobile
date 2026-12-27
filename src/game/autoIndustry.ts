@@ -5,8 +5,8 @@ import { neighborhoodDemand } from './ai/neighborhood';
 import { findSites, withinArea } from './ai/projectSites';
 import { isScheduleSleepHour } from './ai/utility';
 import { availableForAssignment, isAtCamp } from './character/journey';
-import { clothStock, fiberShort, kitPatterns, pendingSewing, sewingSpots, startTailoring,
-  type Tailoring } from './character/wardrobe';
+import { clothStock, fiberShort, isKit, kitPatterns, pendingSewing, sewingSpots, startTailoring,
+  type KitKind, type Tailoring } from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
 import { STRUCTURES } from './constants';
 import { applyToolAtTile, getAmbientTemperature } from './engine';
@@ -14,7 +14,7 @@ import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import type { GameState, Pawn, Tile, RoleType } from './types';
 
-type Tool='gloves'|'mitts'|'belt';
+type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
 type Industry={version:1;paused?:boolean;site?:Site};
 declare module './types' {
@@ -27,7 +27,7 @@ const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
 const knowsSewing=(p:Pawn)=>role(p,'grower')||role(p,'builder')||role(p,'hauler');
-const equipment=(o:Tailoring|undefined)=>o?.automatic && (o.pattern==='gloves'||o.pattern==='mitts'||o.pattern==='belt');
+const equipment=(o:Tailoring|undefined)=>!!o?.automatic && isKit(o.pattern);
 
 export function industryPaused(s:GameState) {
   const a=s.autoIndustry;
@@ -77,21 +77,29 @@ export function industryStatus(s:GameState) {
     reviews.get(s)?.note??'Checking supplies.';
   return 'Workshop · '+reason;
 }
-function possible(s:GameState,p:Pawn) {
+function ablePawn(s:GameState,p:Pawn) {
   return availableForAssignment(s,p) && !p.drafted && !p.bleeding && p.hp>=p.maxHp*.5 &&
-    p.mentalBreakUntil<=s.gameTime && !p.gearLocked && !p.layerLocked && !p.sewingRequest;
+    p.mentalBreakUntil<=s.gameTime && !p.sewingRequest;
 }
 function missing(s:GameState,p:Pawn) {
-  if(!possible(s,p) || p.workGear || s.wardrobe?.tools?.some(g=>g.madeFor===p.id))return false;
+  if(!ablePawn(s,p) || p.gearLocked || p.workGear || s.wardrobe?.tools?.some(g=>g.madeFor===p.id))return false;
   return !s.stockDelivery?.items?.some(o=>o.gear?.madeFor===p.id);
 }
 function needTool(s:GameState,p:Pawn,kind:Tool) {
-  const i=getColonyIndex(s);
+  const i=getColonyIndex(s), woven=!!s.research.unlocked.weaving;
   if(kind==='gloves')return role(p,'grower') && i.growTiles.length>=4;
   if(kind==='mitts')return role(p,'cook') && (i.structureCounts.campfire || i.structureCounts.stove) &&
     (s.resources.raw_food>=4 || (p.lifeStats?.mealsCooked??0)>0);
-  return role(p,'builder')&&(p.lifeStats?.structuresBuilt??0)>0 ||
+  if(kind==='belt')return role(p,'builder')&&(p.lifeStats?.structuresBuilt??0)>0 ||
     role(p,'miner') && (i.designations.mine.length>0 || (p.lifeStats?.tilesMined??0)>0);
+  if(!woven)return false;
+  if(kind==='mining')return role(p,'miner') && (i.designations.mine.length>0 || (p.lifeStats?.tilesMined??0)>0);
+  if(kind==='satchel')return role(p,'doctor');
+  if(kind==='cuffs')return role(p,'researcher') && !!i.structureCounts.research_bench;
+  if(kind==='vest')return !p.hasArmor && (p.age??18)>=18;
+  if(kind==='apron')return knowsSewing(p) && !!i.structureCounts.sewing_table &&
+    (clothStock(s).fiber+clothStock(s).cloth*2>=8);
+  return false;
 }
 function choose(s:GameState) {
   const offers:Proposal[]=[];
@@ -100,12 +108,17 @@ function choose(s:GameState) {
     const add=(kind:Tool,score:number,why:string)=>{
       if(needTool(s,p,kind) && !fiberShort(s,kind))offers.push({person:p,kind,score,why});
     };
+    add('mining',p.skills.mining+8,'Miner’s armor boosts mining speed and cushions impacts.');
     add('gloves',p.skills.growing+Math.min(6,(p.lifeStats?.cropsHarvested??0)/2),
       getColonyIndex(s).growTiles.length+' growing tiles need planting or harvest.');
     add('mitts',p.skills.cooking+Math.min(6,(p.lifeStats?.mealsCooked??0)/2),
       'Oven mitts save time on each batch of meals.');
+    add('satchel',p.skills.medical+5,'A medic satchel speeds up treatment shifts.');
+    add('cuffs',p.skills.intellectual+4,'Drafting cuffs speed up research at the desk.');
     add('belt',Math.max(p.skills.mining,p.skills.construction),
       'A belt saves time on building and mining shifts.');
+    add('apron',p.skills.construction+2,'A tailor’s apron speeds weaving and sewing.');
+    add('vest',3+Math.max(p.skills.melee,p.skills.shooting)*0.5,'A padded vest protects unarmored settlers.');
   }
   return offers.sort((a,b)=>b.score-a.score||a.person.id.localeCompare(b.person.id))[0];
 }
@@ -113,16 +126,18 @@ function materials(s:GameState) {
   const heads=s.pawns.filter(local).length;
   const w=clothStock(s);
   const air=getAmbientTemperature(s);
-  // Keep straw for the next winter coat. The normal wardrobe planner
-  // decides who actually needs it and whether to reuse one on the shelf.
+  const coldSeason=air<=9 || s.season==='winter' || s.season==='autumn';
+  // Keep straw for winter coats while any unlocked resident still lacks a healthy warm layer.
+  const needsWarmCoat=coldSeason && s.pawns.some(p=>local(p) && !p.layerLocked &&
+    (!p.worn || p.worn.pattern==='wrap' || p.worn.condition<=25));
   return heads>0 && s.resources.meal-mealHeld(s)>=heads && Number.isSafeInteger(w.fiber) && w.fiber>=0 &&
     Number.isSafeInteger(w.cloth) && w.cloth>=0 && !pendingSewing(s).length &&
-    !(air<=9 || s.season==='winter' || s.season==='autumn') && !s.weaponOrders?.items?.length;
+    !needsWarmCoat && !s.weaponOrders?.items?.length;
 }
 const bench=(s:GameState)=>sewingSpots(s,'gloves').find(t=>t.structure?.type==='sewing_table' &&
   withinArea(s,t,s.autonomy!.policy.radius));
 export function autoKitAllowed(s:GameState,p:Pawn,o:Tailoring):boolean {
-  if(!permitted(s) || !equipment(o) || !possible(s,p) || !knowsSewing(p) || !materials(s) || unsafe(s))return false;
+  if(!permitted(s) || !equipment(o) || !ablePawn(s,p) || !knowsSewing(p) || !materials(s) || unsafe(s))return false;
   const q=s.pawns.find(c=>c.id===o.person);
   if(!q || !missing(s,q) || !needTool(s,q,o.pattern as Tool))return false;
   const t=bench(s);
@@ -140,7 +155,7 @@ function assign(s:GameState,r:Review) {
   const offer=r.candidate;
   if(!offer || !s.pawns.some(p=>p.job.type==='idle' && local(p)))return;
   const {person,kind}=offer;
-  const makers=s.pawns.filter(p=>p.job.type==='idle' && possible(s,p) && knowsSewing(p) &&
+  const makers=s.pawns.filter(p=>p.job.type==='idle' && ablePawn(s,p) && knowsSewing(p) &&
     !p.carrying && !isScheduleSleepHour(p,s.hour) && p.food>=35 && p.rest>=38)
     .sort((a,b)=>b.skills.construction-a.skills.construction||a.id.localeCompare(b.id));
   for(const p of makers) {
@@ -200,7 +215,7 @@ export function stepAutoIndustry(s:GameState) {
   if(!(s.resources.wood>=wood && s.resources.steel>=steel)){
     r.note='Need '+wood+' wood and '+steel+' steel including reserves.';return;
   }
-  const builder=s.pawns.filter(p=>possible(s,p) && role(p,'builder') && p.rest>35 && p.food>35)
+  const builder=s.pawns.filter(p=>ablePawn(s,p) && role(p,'builder') && p.rest>35 && p.food>35)
     .sort((a,b)=>b.skills.construction-a.skills.construction)[0];
   if(!builder){r.note='Waiting for a builder.';return;}
   // The same size and collision rules as a research bench. Reuse the

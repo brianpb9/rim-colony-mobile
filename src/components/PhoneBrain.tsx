@@ -1,14 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdvice,planningBrief,adoptFocus,focusLabel,adviceHold,briefFor,crewFor,clearAdvice,adviceLabel } from '../game/ai/adviser';
+import { acceptLiveAdviceResult,planningBrief,adoptFocusResult,focusLabel,adviceHold,briefFor,crewFor,clearAdvice,type AdviceOutcome } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
-type Link={kind:Kind;interval:number;result?:string;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+export type PhoneDecisionTrace={
+  mode:'direct'|'priority';
+  job:string;
+  leaderModel:string;
+  crewModel:string;
+  accepted:boolean;
+  actor?:string;
+  actorId?:string;
+  plan?:string;
+  blocker?:string;
+};
+type Link={kind:Kind;interval:number;result?:string;trace?:PhoneDecisionTrace;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
 const links=new WeakMap<GameState,Link>();
-const device=()=>location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
-const limit=6;
+const device=()=>typeof location!=='undefined'&&typeof document!=='undefined'&&location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
+const hidden=()=>typeof document!=='undefined'&&document.hidden;
+export const PHONE_SESSION_LIMIT=6;
+const limit=PHONE_SESSION_LIMIT;
 // Fresh per authorization, private to this document. Never use sessionStorage:
 // browsers can copy it into a duplicated tab.
 let tab='';
@@ -31,13 +44,34 @@ export function stopPhone(s:GameState){
   if(x){links.delete(s);x.pending?.abort();x.key='';clearAdvice(s)}
 }
 export const phoneLink=(s:GameState)=>links.get(s);
+export function startPhoneAPI(s:GameState,config:{key:string;models:Model[];leader:string;crew:string;interval?:number;reset?:()=>void}):boolean{
+  const models=config.models.filter(m=>validPhoneModel(m.slug)&&typeof m.display_name==='string');
+  const trimmed=config.key.trim();
+  const interval=config.interval===60000?60000:300000;
+  if(!handsFreeActive(s)||!s.living||!trimmed||!models.some(m=>m.slug===config.leader)||
+      config.crew!=='local'&&!models.some(m=>m.slug===config.crew))return false;
+  config.reset?.();
+  stopPhone(s);
+  links.set(s,{kind:'API',interval,models,key:trimmed,leader:config.leader,crew:config.crew,
+    grant:s.living.sessions,used:0,next:0,message:'Waiting for safe work.'});
+  tickPhone(s);
+  return true;
+}
+export function setPhoneModel(s:GameState,role:'leader'|'crew',slug:string):boolean{
+  const link=links.get(s);
+  if(!link||!Number.isFinite(link.next)||link.used>=limit)return false;
+  if(!(role==='crew'&&slug==='local')&&!link.models.some(m=>m.slug===slug))return false;
+  // The request in flight already has a snapshot. Retain budget, grant and cooldown.
+  link[role]=slug;
+  return true;
+}
 export function tickPhone(s:GameState){
   const x=links.get(s);
   if(!x)return false;
   if(!handsFreeActive(s)||x.grant!==s.living?.sessions||s.gameOver||s.victory){
     stopPhone(s);return false;
   }
-  if(x.pending||x.used>=limit||performance.now()<x.next||document.hidden)return true;
+  if(x.pending||x.used>=limit||performance.now()<x.next||hidden())return true;
   x.next=performance.now()+2400;
   const wait=adviceHold(s);
   if(wait){x.message=wait;return true}
@@ -52,7 +86,7 @@ export function tickPhone(s:GameState){
   const body={...brief,model:x.leader,...(strategy?{planning:true}:{}),
     ...(x.crew==='local'?{}:{members:x.crew,crewOptions:strategy?.profiles??crewFor(s,brief)})};
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
-    !s.gameOver&&!s.victory&&!document.hidden;
+    !s.gameOver&&!s.victory&&!hidden();
   const reserve=()=>{if(!active()||x.used>=limit)return false;x.used++;return true};
   x.message=(strategy?'Planning the next shifts · ':'Comparing ')+brief.options.map(o=>o.job).join(', ')+'…';
   x.next=performance.now()+x.interval;
@@ -61,18 +95,34 @@ export function tickPhone(s:GameState){
     requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
-    const assignee=strategy&&active()?adoptFocus(s,brief,a.choice,a.reason,a.worker):undefined;
-    const accepted=strategy?!!assignee:active()&&acceptLiveAdvice(s,brief,a.choice,a.reason,a.worker);
-    const crewModel=a.worker!==undefined?body.members:'Local AI';
-    x.result=accepted?'Leader · '+body.model+' chose '+brief.options[a.choice].job+
-      '. Crew · '+crewModel+' · '+(assignee??adviceLabel(s)?.split(' · ')[0]??'resident')+'.':undefined;
-    x.message=accepted?a.reason+(a.workerReason?' '+a.workerReason:
-      a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':''):'Conditions changed. Local AI kept control.';
+    const mode:'direct'|'priority'=strategy?'priority':'direct';
+    const job=brief.options[a.choice].job;
+    const crewModel=a.worker!==undefined?body.members!:'Local AI';
+    const outcome:AdviceOutcome=!active()
+      ? {ok:false,blocker:hidden()?'Tab moved to the background. Local AI kept control.':
+          req.signal.aborted?'Request was cancelled. Local AI kept control.':
+          s.gameOver||s.victory?'Colony session ended.':'Autopilot session changed. Local AI kept control.'}
+      : strategy
+        ? adoptFocusResult(s,brief,a.choice,a.reason,a.worker)
+        : acceptLiveAdviceResult(s,brief,a.choice,a.reason,a.worker);
+    if(outcome.ok){
+      x.result='Leader · '+body.model+' chose '+job+'. Crew · '+crewModel+' · '+outcome.actor+'.';
+      x.trace={mode,job:outcome.job,leaderModel:body.model,crewModel,accepted:true,
+        actor:outcome.actor,actorId:outcome.actorId,plan:outcome.plan};
+      x.message=a.reason+(a.workerReason?' '+a.workerReason:
+        a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':'');
+    }else{
+      x.result=undefined;
+      x.trace={mode,job,leaderModel:body.model,crewModel,accepted:false,blocker:outcome.blocker};
+      x.message=outcome.blocker;
+    }
   }).catch((e:unknown)=>{
     if(links.get(s)!==x)return;
     x.key='';x.next=Infinity;
     x.message=req.signal.aborted?'Request timed out. Local AI continues.':
       x.kind==='API'&&e instanceof Error?e.message:'Check your ChatGPT plan and sign in again. Local AI continues.';
+    x.trace={mode:strategy?'priority':'direct',job:brief.options.map(o=>o.job).join('/'),
+      leaderModel:body.model,crewModel:body.members??'Local AI',accepted:false,blocker:x.message};
   }).finally(()=>{
     clearTimeout(timer);delete x.pending;
     if(x.used>=limit)x.key='';
@@ -208,17 +258,19 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     if(owner)void endSession(owner);
   }
   function start(){
+    if(kind==='API'){
+      if(!startPhoneAPI(s,{key,models:list,leader,crew,interval,reset}))return;
+      cancel();update();
+      return;
+    }
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
-    if(kind==='ChatGPT'&&(!account||account.owner!==tab||account.used>=limit))return;
+    if(!account||account.owner!==tab||account.used>=limit)return;
     reset();
-    links.set(s,{kind,interval,models:list,key:kind==='API'?key.trim():'',...account,leader,crew,grant:s.living!.sessions,used:account?.used??0,next:0,message:'Waiting for safe work.'});
+    links.set(s,{kind,interval,models:list,key:'',...account,leader,crew,grant:s.living!.sessions,used:account.used,next:0,message:'Waiting for safe work.'});
     cancel();tickPhone(s);update();
   }
   function changeModel(role:'leader'|'crew',slug:string){
-    if(!link||links.get(s)!==link||!Number.isFinite(link.next)||link.used>=limit)return;
-    if(!(role==='crew'&&slug==='local')&&!link.models.some(m=>m.slug===slug))return;
-    // The request in flight already has a snapshot. Retain budget, grant and cooldown.
-    link[role]=slug;
+    if(!link||links.get(s)!==link||!setPhoneModel(s,role,slug))return;
     update();
   }
   const seconds=link&&Number.isFinite(link.next)?Math.max(0,Math.ceil((link.next-performance.now())/1000)):0;
@@ -280,7 +332,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
         <p>Connect on this phone or tablet. No Mac required. API billing is separate from ChatGPT.</p>
         {show?<>
           <p className="text-xs text-[#f4cd9a]">Use a restricted personal key on a trusted device. Page scripts and extensions could read it. Sent only to OpenAI and kept only in this tab until disconnected or reloaded. Grant Models read and Responses write access only.</p>
-          <p className="text-xs">Check key only lists models. Paid requests start after you enable advice and two safe jobs are available.</p>
+          <p className="text-xs">Check key only lists models. Once you enable advice, a paid call can set the next work priority even if the crew is busy.</p>
           <label className="block">OpenAI API key
             <input className={field} type="password" aria-label="OpenAI API key" value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
           </label>

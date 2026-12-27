@@ -1,8 +1,8 @@
 import { fieldMandate, fieldOutlook } from './fieldExpansion';
 import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
-import { neighborhoodDemand, preferPlotTimber } from './neighborhood';
-import { housingPlot } from './projectSites';
+import { neighborhoodDemand, preferPlotTimber, stepSettlementExpansion, analyzeSettlementGrowth } from './neighborhood';
+import { assessTimberAlternatives, housingPlot, type TimberAlternativesReport } from './projectSites';
 import { reviewMiningPermission } from './readiness';
 import { kitchenOpportunity, checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
@@ -10,8 +10,8 @@ import { handsFreeActive, endHandsFree, stopProjectTrips } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
 // At most one job can reserve future timber. Once paid, the blueprint is the receipt.
 import { getColonyIndex, markGridDirty, isTileEnclosed } from '../colonyIndex';
-import { ROOM_PREFABS, STRUCTURES, TREE_WOOD, SECONDS_PER_DAY } from '../constants';
-import { addAlert, addThought, applyToolBatch, canAfford, getAmbientTemperature, prefabCost } from '../engine';
+import { ROOM_PREFABS, STRUCTURES, TECH_TREE, TREE_WOOD, SECONDS_PER_DAY } from '../constants';
+import { addAlert, addThought, applyToolBatch, canAfford, getAmbientTemperature, getColonyPower, prefabCost } from '../engine';
 import { addPawnMemory, setSpeechBubble } from '../social/social';
 import { isResting } from '../character/rest';
 import { isAtCamp, availableForAssignment } from '../character/journey';
@@ -19,7 +19,22 @@ import { getRolePriority, isScheduleSleepHour } from './utility';
 import { newAutonomy, projectLabel, type Goal, type Point, type Policy, type Project } from './planTypes';
 import { accessibleDesk, accessibleDorm, findSites, housingShape, safeTrees, validSite, withinArea, tableFacts } from './projectSites';
 import { shareAPlace, wallReserved } from '../story/campLife';
-import type { GameState, Pawn } from '../types';
+import type { GameState, Pawn, StructureType, TechId } from '../types';
+import {
+  applyRecommendedCropPlan,
+  calculateSeasonalReserveBudget,
+  planColonyCropRotation,
+  selectCropForPlot,
+  type ColonyCropGoal,
+} from './cropPlanner';
+import {
+  evaluateLoadShedding,
+  getPowerPriorityPolicy,
+  isApplianceShed,
+  setPowerPriorityPolicy,
+  simulateGridImpact,
+  stepLoadShedding,
+} from './roomDynamics';
 
 const cabin = ROOM_PREFABS.find(p => p.id === 'cabin_4x4')!;
 const dorm = ROOM_PREFABS.find(p => p.id === 'dorm_3bed')!;
@@ -1116,3 +1131,335 @@ export function recordMeal(s: GameState, pawn: Pawn, nearTable: boolean) {
   }
   shareAPlace(s,pawn,table);
 }
+
+// ============================================================================
+// Post-Research Infrastructure Review (RF-177) & Timber Shortage Inspector (RF-172)
+// ============================================================================
+
+export interface TechAdoptionReview {
+  tech: TechId;
+  techName: string;
+  adopted: boolean;
+  proposedGoal?: Goal;
+  proposedStructure?: StructureType;
+  benefitMeasured: string;
+  blocker?: string;
+  priority: number;
+}
+
+export interface PostResearchReport {
+  unlockedCount: number;
+  adoptedCount: number;
+  pendingProposals: TechAdoptionReview[];
+  reviews: TechAdoptionReview[];
+  summary: string;
+}
+
+/**
+ * RF-177: Reviews every unlocked technology, proposes unmet unlocked infrastructure
+ * (respecting player policy & vetoes), and reports real measured benefits once adopted.
+ */
+export function reviewPostResearchInfrastructure(s: GameState): PostResearchReport {
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const pol = policyFor(s);
+  const power = getColonyPower(s);
+  const temp = getAmbientTemperature(s);
+  const crew = home(s);
+  const reviews: TechAdoptionReview[] = [];
+
+  for (const def of TECH_TREE) {
+    const tech = def.id;
+    if (!s.research.unlocked[tech]) continue;
+
+    let adopted = false;
+    let proposedGoal: Goal | undefined;
+    let proposedStructure: StructureType | undefined;
+    let benefitMeasured = '';
+    let blocker: string | undefined;
+    let priority = 50;
+
+    if (tech === 'electricity') {
+      const solars = c.solar_panel ?? 0;
+      const batteries = c.battery ?? 0;
+      const coldNeed = temp <= 5 && !(c.heater ?? 0);
+      const hotNeed = temp >= 32 && !(c.cooler ?? 0);
+      adopted = solars > 0 && batteries > 0 && !coldNeed;
+      if (!solars) {
+        proposedGoal = 'solar_panel';
+        proposedStructure = 'solar_panel';
+        priority = 95;
+        if (s.resources.steel < (STRUCTURES.solar_panel.cost.steel ?? 0)) {
+          blocker = `Need ${Math.ceil((STRUCTURES.solar_panel.cost.steel ?? 0) - s.resources.steel)} steel for Solar Panel.`;
+        } else if (mode(pol, 'solar_panel') === 'manual') {
+          blocker = 'Solar panel policy is set to manual.';
+        }
+      } else if (!batteries) {
+        proposedGoal = 'battery';
+        proposedStructure = 'battery';
+        priority = 90;
+        if (s.resources.steel < (STRUCTURES.battery.cost.steel ?? 0)) {
+          blocker = `Need ${Math.ceil((STRUCTURES.battery.cost.steel ?? 0) - s.resources.steel)} steel for Battery.`;
+        }
+      } else if (coldNeed) {
+        proposedGoal = 'heater';
+        proposedStructure = 'heater';
+        priority = 88;
+      } else if (hotNeed) {
+        proposedStructure = 'cooler';
+        priority = 82;
+      }
+      benefitMeasured =
+        solars > 0
+          ? `${solars} solar panel(s) (${power.generated}W), ${batteries} battery bank(s) (${power.storedWh}/${power.maxWh}Wh).`
+          : 'Electricity unlocked but no solar generation built yet.';
+    } else if (tech === 'medicine_craft') {
+      const medBeds = c.med_bed ?? 0;
+      adopted = medBeds > 0;
+      if (!adopted) {
+        proposedStructure = 'med_bed';
+        priority = 86;
+        const steelNeed = STRUCTURES.med_bed.cost.steel ?? 0;
+        if (s.resources.steel < steelNeed) {
+          blocker = `Need ${Math.ceil(steelNeed - s.resources.steel)} steel for clinic Med Bed.`;
+        } else if (s.autonomy?.withdrawn?.dorm || mode(pol, 'dorm') === 'manual') {
+          blocker = 'Housing/clinic expansion is manual or vetoed.';
+        }
+      }
+      benefitMeasured = adopted
+        ? `${medBeds} Med Bed(s) active (2x healing & immunity recovery).`
+        : 'Field Medicine unlocked; propose a dedicated clinic room with a Med Bed.';
+    } else if (tech === 'irrigation') {
+      const tanks = c.irrigator ?? 0;
+      const irrigatedCount = idx.growTiles.filter((t) =>
+        (idx.structureTiles.irrigator ?? []).some((src) => (t.x - src.x) ** 2 + (t.y - src.y) ** 2 <= 25)
+      ).length;
+      adopted = tanks > 0;
+      if (!adopted) {
+        proposedStructure = 'irrigator';
+        priority = 76;
+        if (s.resources.steel < (STRUCTURES.irrigator.cost.steel ?? 0)) {
+          blocker = `Need ${Math.ceil((STRUCTURES.irrigator.cost.steel ?? 0) - s.resources.steel)} steel for Irrigation Tank.`;
+        }
+      }
+      benefitMeasured = adopted
+        ? `${tanks} Irrigation Tank(s) boosting ${irrigatedCount} crop tiles (+35% growth).`
+        : 'Passive +15% irrigation active; build an Irrigation Tank beside fields for +35%.';
+    } else if (tech === 'horticulture') {
+      const foodTiles = idx.growTiles.filter(foodPlot).length;
+      adopted = foodTiles >= Math.max(4, crew.length * 2);
+      if (!adopted) {
+        proposedGoal = 'farm';
+        priority = 74;
+      }
+      benefitMeasured = `+1 harvest yield active across ${foodTiles} food tile(s).`;
+    } else if (tech === 'weaving') {
+      const looms = c.loom ?? 0;
+      const sewing = c.sewing_table ?? 0;
+      adopted = looms > 0 && sewing > 0;
+      if (!adopted) {
+        proposedStructure = looms === 0 ? 'loom' : 'sewing_table';
+        priority = 70;
+      }
+      benefitMeasured = `${looms} loom(s), ${sewing} sewing table(s); ${s.wardrobe?.cloth ?? 0} cloth stored.`;
+    } else if (tech === 'milling') {
+      const mills = c.mill ?? 0;
+      adopted = mills > 0;
+      if (!adopted) {
+        proposedStructure = 'mill';
+        priority = 66;
+      }
+      benefitMeasured = adopted
+        ? `${mills} Grain Mill(s) producing +50% flour per batch.`
+        : 'Stone Milling unlocked; build a Grain Mill to stretch grain reserves.';
+    } else if (tech === 'metallurgy') {
+      const forges = c.forge ?? 0;
+      adopted = forges > 0;
+      if (!adopted) {
+        proposedStructure = 'forge';
+        priority = 68;
+      }
+      benefitMeasured = adopted
+        ? `${forges} Charcoal Forge(s) operational for tool steel.`
+        : 'Tool Steel unlocked; build a Charcoal Forge to craft hardened tools.';
+    } else if (tech === 'herbalism') {
+      const benches = c.herb_bench ?? 0;
+      adopted = benches > 0;
+      if (!adopted) {
+        proposedStructure = 'herb_bench';
+        priority = 72;
+      }
+      benefitMeasured = adopted
+        ? `${benches} Herbalist Bench(es) ready (${s.resources.medicine} medicine in stock).`
+        : 'Herbalism unlocked; build an Herbalist Bench for concentrated remedies.';
+    } else if (tech === 'stonecutting') {
+      const stoneWalls = c.stone_wall ?? 0;
+      adopted = stoneWalls > 0 || s.resources.stone >= 30;
+      if (!adopted) {
+        proposedGoal = 'sandbag';
+        proposedStructure = 'stone_wall';
+        priority = 64;
+      }
+      benefitMeasured = `+50% mining yield active; ${stoneWalls} stone wall(s), ${Math.floor(s.resources.stone)} stone stored.`;
+    } else if (tech === 'armory') {
+      const armored = crew.filter((p) => p.hasArmor).length;
+      const advancedWeapons = crew.filter((p) => p.weapon === 'smg' || p.weapon === 'charge_rifle').length;
+      adopted = armored > 0 || advancedWeapons > 0;
+      priority = 80;
+      if (!adopted && s.resources.steel < 36) {
+        blocker = 'Mine or trade steel to craft Composite Armory gear.';
+      }
+      benefitMeasured = `${armored}/${crew.length} armored, ${advancedWeapons} advanced firearm(s) equipped.`;
+    } else if (tech === 'precision_turrets') {
+      const turrets = (c.turret ?? 0) + (c.mortar ?? 0);
+      adopted = turrets > 0;
+      if (!adopted) {
+        proposedStructure = 'turret';
+        priority = 84;
+        const impact = simulateGridImpact(s, 'turret');
+        if (s.resources.steel < (STRUCTURES.turret.cost.steel ?? 0)) {
+          blocker = `Need ${Math.ceil((STRUCTURES.turret.cost.steel ?? 0) - s.resources.steel)} steel for Auto-Turret.`;
+        } else if (impact.needsMoreSolar) {
+          blocker = impact.summary;
+        }
+      }
+      benefitMeasured = adopted
+        ? `${c.turret ?? 0} Auto-Turret(s), ${c.mortar ?? 0} Mortar(s) online.`
+        : 'Turrets & Mortars unlocked; verify 150W grid headroom before deploying.';
+    } else if (tech === 'starship') {
+      const reactors = c.ship_reactor ?? 0;
+      adopted = reactors > 0;
+      if (!adopted) {
+        proposedStructure = 'ship_reactor';
+        priority = 78;
+        const impact = simulateGridImpact(s, 'ship_reactor');
+        if (impact.needsMoreSolar || impact.needsMoreBattery) {
+          blocker = impact.summary;
+        }
+      }
+      benefitMeasured = adopted
+        ? `Ship Reactor built (launch ${s.shipLaunch.active ? `${Math.round(s.shipLaunch.progress)}%` : 'standby'}).`
+        : 'Orbital Launch Drive unlocked; prepare 200W sustained grid & 90 steel.';
+    }
+
+    reviews.push({
+      tech,
+      techName: def.name,
+      adopted,
+      proposedGoal,
+      proposedStructure,
+      benefitMeasured,
+      blocker,
+      priority,
+    });
+  }
+
+  reviews.sort((a, b) => Number(a.adopted) - Number(b.adopted) || b.priority - a.priority);
+  const pendingProposals = reviews.filter((r) => !r.adopted);
+  const adoptedCount = reviews.length - pendingProposals.length;
+  const summary =
+    reviews.length === 0
+      ? 'No technologies unlocked yet.'
+      : `${adoptedCount}/${reviews.length} unlocked tech(s) adopted` +
+        (pendingProposals.length > 0
+          ? `; next: ${pendingProposals[0].techName} (${pendingProposals[0].proposedStructure ?? pendingProposals[0].proposedGoal ?? 'upgrade'}).`
+          : '; all unlocked infrastructure in use.');
+
+  return {
+    unlockedCount: reviews.length,
+    adoptedCount,
+    pendingProposals,
+    reviews,
+    summary,
+  };
+}
+
+/**
+ * RF-177: Triggers post-research infrastructure proposals for unmet unlocked tech
+ * (creating quotes for supported Goals and advancing clinic expansion for medicine_craft),
+ * strictly honoring manual policy, player vetoes, crisis holds, and reserves.
+ */
+export function applyPostResearchProposals(s: GameState): {
+  report: PostResearchReport;
+  proposed: string[];
+  skipped: Array<{ tech: TechId; reason: string }>;
+} {
+  const report = reviewPostResearchInfrastructure(s);
+  const proposed: string[] = [];
+  const skipped: Array<{ tech: TechId; reason: string }> = [];
+  const crisis = danger(s);
+  if (crisis || !home(s).length) {
+    for (const item of report.pendingProposals) {
+      skipped.push({ tech: item.tech, reason: crisis ?? 'No colonists at camp.' });
+    }
+    return { report, proposed, skipped };
+  }
+
+  const pol = policyFor(s);
+  const a = data(s);
+  for (const item of report.pendingProposals) {
+    if (item.tech === 'medicine_craft') {
+      const wave = stepSettlementExpansion(s);
+      if (wave && wave.kind === 'clinic' && wave.status !== 'cancelled') {
+        proposed.push('clinic');
+      } else {
+        const growth = analyzeSettlementGrowth(s);
+        skipped.push({ tech: item.tech, reason: growth.blocker ?? item.blocker ?? 'Clinic waiting for basics.' });
+      }
+      continue;
+    }
+    if (!item.proposedGoal) continue;
+    const goal = item.proposedGoal;
+    if (a.withdrawn?.[goal]) {
+      skipped.push({ tech: item.tech, reason: `${goal} was vetoed by player.` });
+      continue;
+    }
+    if (mode(pol, goal) === 'manual') {
+      skipped.push({ tech: item.tech, reason: `${goal} is under manual policy.` });
+      continue;
+    }
+    if (a.projects.some((p) => p.goal === goal && !['cancelled', 'used'].includes(p.status))) {
+      skipped.push({ tech: item.tech, reason: `${goal} already has an active plan.` });
+      continue;
+    }
+    if (!need(s, goal)) continue;
+    const created = create(s, goal);
+    if (created) proposed.push(goal);
+  }
+  return { report, proposed, skipped };
+}
+
+/**
+ * RF-172: Returns concrete non-destructive timber alternatives for a blocked/active project
+ * or the colony's wood target, without ever violating player radius or reserve boundaries.
+ */
+export function inspectTimberShortage(s: GameState, p?: Project): TimberAlternativesReport {
+  const pol = policyFor(s);
+  const targetProject = p ?? focusProject(s);
+  const neededWood = targetProject?.target ?? Math.max(pol.woodTarget, pol.reserve + 20);
+  return assessTimberAlternatives(s, neededWood, pol.radius);
+}
+
+/**
+ * RF-240: Applies weather/soil/labor-aware crop selection onto a 2×2 farm plot site
+ * (essential in desert sand where rice cannot grow, or when rotating for herbs/fiber).
+ */
+export function proposeAdaptiveFarmCrop(s: GameState, site: Point, goal?: ColonyCropGoal) {
+  const tiles = farmTiles(site)
+    .map((pt) => get(s, pt))
+    .filter((t): t is NonNullable<typeof t> => !!t);
+  return applyRecommendedCropPlan(s, tiles, { goal });
+}
+
+export {
+  evaluateLoadShedding,
+  stepLoadShedding,
+  getPowerPriorityPolicy,
+  setPowerPriorityPolicy,
+  isApplianceShed,
+  simulateGridImpact,
+  calculateSeasonalReserveBudget,
+  planColonyCropRotation,
+  selectCropForPlot,
+};
+

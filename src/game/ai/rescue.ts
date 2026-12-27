@@ -404,7 +404,7 @@ export function rankCare(s: GameState, patients: Pawn[], team = s.pawns, release
     }
     const emergency = urgentPatient(patient);
     const deadline = emergency ? bloodSeconds(patient) : Infinity;
-    const tier = emergency && patient.bleeding > 0 ? 0 : patient.downed ? 1 : 2;
+    const tier = emergency && patient.bleeding > 0 ? 0 : (patient.downed || emergency) ? 1 : 2;
     return {patient, choices, incumbent, deadline, tier};
   });
   const ranked = rows.map(row => {
@@ -438,10 +438,38 @@ export function rankCare(s: GameState, patients: Pawn[], team = s.pawns, release
     const reason = same.some(o => o.losses > r.losses) ? 'More lives within reach' :
       r.bond && same.some(o => o.deadline === r.deadline && o.losses === r.losses) ? 'Safe tie · close bond' :
       r.tier === 0 ? (same.some(o => o.deadline > r.deadline) ? 'Less time left' : 'Urgent bleeding') :
-      r.tier === 1 ? 'Needs help up' : 'Needs care';
+      r.tier === 1 ? (r.patient.downed ? 'Needs help up' : 'Critical condition') : 'Needs care';
     r.reason = r.incumbent?.job.triageReason ?? (reason + (r.supply ? '' : ' · bandage only'));
   }
   return ranked;
+}
+
+/**
+ * Pure read-only lookup for the best safe backup medic for a patient,
+ * excluding the current/primary rescuer (e.g. if primary is downed, busy, or away).
+ */
+export function findBackupMedic(
+  s: GameState,
+  patient: Pawn,
+  excludeId?: string,
+  allowDrafted = false
+): { medic: Pawn; etaSec: number } | null {
+  if (!local(patient) || (!patient.downed && recovering(s, patient))) return null;
+  const primaryId = excludeId ?? activeMedic(s, patient)?.id;
+  const threats = s.pawns.filter(armed);
+  if (patientUnsafe(s, patient, threats)) return null;
+  let best: Dispatch | undefined;
+  for (const p of s.pawns) {
+    if (p.id === primaryId || !eligible(s, patient, p, allowDrafted)) continue;
+    if (danger(s, p, threats)) continue;
+    const path = route(s, p, patient, threats, false);
+    if (!path) continue;
+    const seconds = duration(s, p, path);
+    if (bloodCost(s, patient, p, seconds) >= bloodSeconds(patient)) continue;
+    const candidate = { medic: p, path, seconds };
+    if (!best || compare(candidate, best) < 0) best = candidate;
+  }
+  return best ? { medic: best.medic, etaSec: Number(best.seconds.toFixed(1)) } : null;
 }
 
 // Switch only if another casualty would otherwise miss a reachable deadline.

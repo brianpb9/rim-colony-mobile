@@ -68,7 +68,8 @@ import {
 } from './constants';
 import { getColonyIndex, getRoomAt, isTileIndoors, markGridDirty } from './colonyIndex';
 import { isAtCamp } from './character/journey';
-import { chooseUtilityJob, shouldPreemptJob } from './ai/utility';
+import { chooseUtilityJob, sampleColonyActivity, shouldPreemptJob } from './ai/utility';
+import { stepLoadShedding } from './ai/roomDynamics';
 import {
   addPawnMemory,
   adjustRelation,
@@ -2020,8 +2021,8 @@ export function computeCoverBonus(state: GameState, defender: Pick<Pawn, 'x' | '
   const dx = attackerX - defender.x;
   const dy = attackerY - defender.y;
   const len = Math.hypot(dx, dy) || 1;
-  const nx = Math.round(defender.x + (dx / len) * 0.9);
-  const ny = Math.round(defender.y + (dy / len) * 0.9);
+  const nx = Math.floor(defender.x + (dx / len) * 0.9);
+  const ny = Math.floor(defender.y + (dy / len) * 0.9);
 
   let bestCover = 0;
   const checkTiles = [
@@ -2429,6 +2430,19 @@ export function applyDamageToPawn(
       if (target.faction === 'colony') {
         sound.play('downed');
         target.unburiedSince=state.gameTime;
+        const trackedLoan =
+          state.defense?.loan?.id === target.id ||
+          Boolean(state.defense?.rifles?.some((l) => l.id === target.id));
+        if (target.weapon !== 'fists' && !trackedLoan) {
+          if (!state.weaponStash) state.weaponStash = {};
+          state.weaponStash[target.weapon] = (state.weaponStash[target.weapon] ?? 0) + 1;
+          if (state.weaponOrders?.fits?.length) {
+            for (const f of state.weaponOrders.fits) {
+              if (f.holder === target.id && f.weapon === target.weapon) delete f.holder;
+            }
+          }
+          target.weapon = 'fists';
+        }
         if (!state.memorials) state.memorials = [];
         state.memorials.unshift({
           id: target.id,
@@ -5185,6 +5199,8 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepCare(state);
   if (Math.floor(state.gameTime)!==Math.floor(state.gameTime-dt)) updateBurials(state);
   stepWorkshop(state);
+  stepLoadShedding(state);
+  sampleColonyActivity(state, dt);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
   if (state.pendingSuggestion) {

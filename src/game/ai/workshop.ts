@@ -84,33 +84,50 @@ function available(s:GameState,p:Pawn,q:Workshop,o:Order){
   const r=jobInfo(o.product);
   return !owner(s,o)&&canWork(s,p,r.role)&&!issue(s,o.product,q);
 }
+function benchFree(s:GameState,t:Tile,worker?:Pawn){
+  return !s.pawns.some(a=>a!==worker && !a.dead && isAtCamp(a) && a.job.type!=='idle' &&
+    a.job.targetX===t.x && a.job.targetY===t.y);
+}
+function findBench(s:GameState,p:Pawn,station:Bench){
+  const dist=(t:Tile)=>Math.hypot(t.x+.5-p.x,t.y+.5-p.y);
+  for(const t of benches(s,station).sort((a,b)=>dist(a)-dist(b))){
+    if(!benchFree(s,t,p))continue;
+    const path=findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true,faction:'colony'});
+    if((!path.length&&!near(p,t))||path.some(pt=>s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire))continue;
+    return {t,path};
+  }
+}
 export function workshopChoice(s:GameState,p:Pawn){
   if(!s.productionQueue?.orders?.length||p.job.type!=='idle')return;
-  const q=workshop(s),o=q.orders.find(o=>available(s,p,q,o));
-  if(!o)return;
-  const r=jobInfo(o.product);
-  return {jobType:'workshop' as const,label:r.name,reason:'Workshop order',score:81-(p.priorities?.[r.role]??2),
-    apply:()=>{
-      if(!q.orders.includes(o)||!available(s,p,q,o))return false;
-      for(const t of benches(s,r.bench)){
-        if(s.pawns.some(a=>a.job.type==='workshop'&&a.job.targetX===t.x&&a.job.targetY===t.y))continue;
-        const path=findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true,faction:'colony'});
-        if(!path.length&&!near(p,t))continue;
+  const q=workshop(s);
+  for(const o of q.orders){
+    if(!available(s,p,q,o))continue;
+    const r=jobInfo(o.product);
+    if(!findBench(s,p,r.bench))continue;
+    return {jobType:'workshop' as const,label:r.name,reason:'Workshop order',score:81-(p.priorities?.[r.role]??2),
+      apply:()=>{
+        if(!q.orders.includes(o)||!available(s,p,q,o))return false;
+        const found=findBench(s,p,r.bench);
+        if(!found)return false;
+        const {t,path}=found;
         p.path=path;p.job={type:'workshop',batch:o.id,label:r.name,targetX:t.x,targetY:t.y,progress:o.work,progressMax:r.time};
         o.decision=emitLiving(s,{kind:'decision',plan:'workshop-'+o.id,actor:p.id,text:r.name+' · '+p.name+' took the order.',x:t.x,y:t.y});
         return true;
-      }
-      return false;
-    }};
+      }};
+  }
 }
 export function stepBatch(s:GameState,p:Pawn,dt:number,rate:number){
   const j=p.job,q=workshop(s),o=q.orders.find(x=>x.id===j.batch);
   if(j.type!=='workshop'||!o||owner(s,o)!==p)return idle(p);
   const r=jobInfo(o.product),t=s.tiles[j.targetY??-1]?.[j.targetX??-1];
-  if(!t||!canWork(s,p,r.role)||issue(s,o.product,q)||!benches(s,r.bench).includes(t))return idle(p);
+  if(!t||!canWork(s,p,r.role)||issue(s,o.product,q)||!benches(s,r.bench).includes(t)||!benchFree(s,t,p))return idle(p);
   if(!near(p,t)){
     const n=p.path[0],step=n&&s.tiles[Math.floor(n.y)]?.[Math.floor(n.x)];
-    if(!step||!isTileWalkable(step)||step.fire)return idle(p);
+    if(!step||!isTileWalkable(step)||step.fire){
+      const reroute=findPath(s,p.x,p.y,t.x,t.y,{adjacentOk:true,faction:'colony'});
+      if(!reroute.length||reroute.some(pt=>s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire))return idle(p);
+      p.path=reroute;
+    }
     movePawnAlongPath(s,p,dt);return;
   }
   p.path=[];o.work+=dt*rate;j.progress=o.work;

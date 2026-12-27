@@ -1,5 +1,5 @@
 import { stockDeliveryChoice } from './stockDelivery';
-import { takePlayerOrder } from './jobForeman';
+import { nextForemanReviewAt, takePlayerOrder } from './jobForeman';
 import { workshopChoice } from './workshop';
 import { cropOf, cropPlan, crops, ediblePlant, fieldSoil } from '../fieldCrops';
 import { canWorkHere, routeToWork, workSite } from './fieldSense';
@@ -21,7 +21,7 @@ import { shiftBonus } from './deliberation';
 import { simulationRandom } from '../simulation';
 import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
-import { dispatch, rankCare, recovering, urgentPatient } from './rescue';
+import { dispatch, findBackupMedic, rankCare, recovering, urgentPatient } from './rescue';
 import { projectOnHold } from './projectWork';
 import { hasStorage } from '../zones';
 import { readyToHarvest } from '../harvest';
@@ -29,6 +29,7 @@ import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
+import { getAmbientTemperature } from '../engine';
 import { canColonyReach, findPath } from '../pathfinding';
 import { getRelation } from '../social/social';
 import { findCompanion } from '../social/bonds';
@@ -150,7 +151,14 @@ function priorityScore(prio: number): number {
 
 function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: number): boolean {
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
+    if (
+      p.id === pawnId ||
+      p.dead ||
+      p.downed ||
+      p.mentalBreakUntil > state.gameTime ||
+      p.faction !== 'colony' ||
+      !isAtCamp(p)
+    ) continue;
     if (p.job.targetX === tx && p.job.targetY === ty && p.job.type !== 'idle') return true;
   }
   return false;
@@ -158,7 +166,14 @@ function isTileClaimedByOther(state: GameState, pawnId: string, tx: number, ty: 
 
 export function isItemClaimedByOther(state: GameState, itemId: string, pawnId: string): boolean {
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
+    if (
+      p.id === pawnId ||
+      p.dead ||
+      p.downed ||
+      p.mentalBreakUntil > state.gameTime ||
+      p.faction !== 'colony' ||
+      !isAtCamp(p)
+    ) continue;
     if (p.job.type === 'haul' && p.job.targetId === itemId) return true;
   }
   return false;
@@ -170,8 +185,17 @@ export function isTargetPawnClaimedByOther(
   pawnId: string,
   jobTypes: PawnJob['type'][]
 ): boolean {
+  const medicalCheck = jobTypes.includes('rescue') || jobTypes.includes('tend');
   for (const p of state.pawns) {
-    if (p.id === pawnId || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
+    if (
+      p.id === pawnId ||
+      p.dead ||
+      p.downed ||
+      p.mentalBreakUntil > state.gameTime ||
+      (medicalCheck && p.drafted) ||
+      p.faction !== 'colony' ||
+      !isAtCamp(p)
+    ) continue;
     if (p.job.targetId === targetPawnId && jobTypes.includes(p.job.type)) return true;
   }
   return false;
@@ -377,7 +401,10 @@ export function chooseUtilityJob(
   isPowered: boolean
 ): boolean {
   if (!isAtCamp(pawn)) return false;
-  if (takePlayerOrder(state,pawn)) return true;
+  if (takePlayerOrder(state,pawn)) {
+    recordIdleEvaluation(state, pawn, true, ambientTemp, isPowered);
+    return true;
+  }
   const idx = getColonyIndex(state);
   const candidates: CandidateAction[] = [];
   const limbInfo = getLimbImpairment(pawn);
@@ -449,7 +476,12 @@ export function chooseUtilityJob(
               ? 12
               : 0;
       const mentorMed = getMentoredBonus(state, pawn, 'medical');
-      const urgent = downedAlly.downed || downedAlly.bleeding > 0.15 ? 96 : 78;
+      const isUrgent = urgentPatient(downedAlly);
+      const urgent = isUrgent
+        ? (downedAlly.downed || downedAlly.bleeding >= 1.5 || downedAlly.hp <= downedAlly.maxHp * 0.25 ? 132 : 122)
+        : downedAlly.bleeding > 0.15
+          ? 96
+          : 78;
       const jobType: PawnJob['type'] = downedAlly.downed ? 'rescue' : 'tend';
       const baseMedReason = downedAlly.downed
         ? `${downedAlly.name} is downed (Doctor priority ${docPrio})`
@@ -1030,10 +1062,10 @@ export function chooseUtilityJob(
         });
       }
     } else if (state.resources.raw_food + state.resources.meal * 2 < 14 && idx.berryTiles.length > 0) {
-      const berry = nearestFromList(
+      const { tile: berry, reason: berryAccess } = workSite(
+        state,
+        pawn,
         idx.berryTiles,
-        pawn.x,
-        pawn.y,
         (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
       );
       if (berry) {
@@ -1042,13 +1074,13 @@ export function chooseUtilityJob(
           jobType: 'harvest',
           label: 'Foraging',
           score: priorityScore(growPrio) + 8 + mentorGrow.bonus - d * 0.25,
-          reason: joinReason('colony food reserves are low — foraging wild berries', mentorGrow.note),
+          reason: routeReason(
+            joinReason('colony food reserves are low — foraging wild berries', mentorGrow.note),
+            berryAccess
+          ),
           apply: () => {
-            const path = findPath(state, pawn.x, pawn.y, berry.x, berry.y, {
-              adjacentOk: true,
-              faction: 'colony',
-            });
-            if (path.length === 0 && d > 1.8) return false;
+            const path = routeToWork(state, pawn, berry);
+            if (!path) return false;
             pawn.path = path;
             pawn.job = { type: 'harvest', targetX: berry.x, targetY: berry.y, label: 'Foraging Berries' };
             beginProvision(state,pawn,'harvest',berry);
@@ -1059,13 +1091,14 @@ export function chooseUtilityJob(
     }
   }
 
-  // 7d. HUNT MARKED WILDLIFE (Target-reserved!)
+  // 7d. HUNT MARKED WILDLIFE (Target-reserved & reachability checked!)
   const huntTarget = state.pawns.find(
     (p) =>
       p.faction === 'wildlife' &&
       !p.dead &&
       p.markedForHunt &&
-      !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['hunt'])
+      !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['hunt']) &&
+      canColonyReach(state, pawn.x, pawn.y, p.x, p.y, true)
   );
   if (huntTarget && pawn.skills.shooting >= 3) {
     candidates.push({
@@ -1074,10 +1107,12 @@ export function chooseUtilityJob(
       score: 64 + pawn.skills.shooting * 1.2 + mentorShoot.bonus + workSchedMod,
       reason: joinReason(`marked ${huntTarget.name} nearby (Shooting ${pawn.skills.shooting})`, mentorShoot.note),
       apply: () => {
-        pawn.path = findPath(state, pawn.x, pawn.y, huntTarget.x, huntTarget.y, {
+        const path = findPath(state, pawn.x, pawn.y, huntTarget.x, huntTarget.y, {
           adjacentOk: true,
           faction: 'colony',
         });
+        if (path.length === 0 && dist(pawn.x, pawn.y, huntTarget.x, huntTarget.y) > 1.8) return false;
+        pawn.path = path;
         pawn.job = { type: 'hunt', targetId: huntTarget.id, label: `Hunting ${huntTarget.name}` };
         return true;
       },
@@ -1121,7 +1156,7 @@ export function chooseUtilityJob(
     }
   }
 
-  // 7f. HAULING (Ground-item reserved!) & CLEANING FILTH
+  // 7f. HAULING (Ground-item reserved & reachability checked!) & CLEANING FILTH
   const haulPrio = getRolePriority(pawn, 'hauler');
   if (haulPrio > 0) {
     const delivery=stockDeliveryChoice(state,pawn);
@@ -1131,7 +1166,13 @@ export function chooseUtilityJob(
       idx.stockpileTiles.length > 0
         ? nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
             const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
-            return Boolean(t && t.zone !== 'stockpile' && !isItemClaimedByOther(state, gi.id, pawn.id) && hasStorage(state,gi));
+            return Boolean(
+              t &&
+                t.zone !== 'stockpile' &&
+                !isItemClaimedByOther(state, gi.id, pawn.id) &&
+                hasStorage(state, gi) &&
+                canColonyReach(state, pawn.x, pawn.y, gi.x, gi.y, true)
+            );
           })
         : null;
     if (looseItem) {
@@ -1203,19 +1244,21 @@ export function chooseUtilityJob(
   const griefNote = griefMem ? `Grieving loss of ${griefName}` : '';
   const protestLeisureBoost = protestingPromise ? 22 : 0;
   const protestNote = protestingPromise ? 'Protesting broken promise' : '';
+  const calmWorkday = !hearthTime && !griefMem && !protestingPromise;
 
   // 8a. Seek a friend / colonist to socialize with!
   const wantsCompany = socialNeed > 28 || hearthTime || Boolean(griefMem);
   const otherCol = wantsCompany && findCompanion(state, pawn, 16, !!griefMem);
   if (otherCol) {
     const rel = getRelation(state, pawn.id, otherCol.id);
-    const socScore =
+    const rawSocScore =
       34 +
       socialNeed * 0.45 +
       (hearthTime ? 16 : 0) +
       (rel.opinion > 15 ? 8 : 0) +
       griefBoost +
       (pawn.trait === 'Socialite' ? 10 : pawn.trait === 'Loner' ? -15 : 0);
+    const socScore = calmWorkday && (pawn.social ?? 75) >= 60 ? Math.min(rawSocScore, 34) : rawSocScore;
     candidates.push({
       jobType: 'socialize',
       label: 'Socializing',
@@ -1254,10 +1297,12 @@ export function chooseUtilityJob(
     pawn.y
   );
   if (hearthSpot && (hearthTime || joyNeed > 30 || Boolean(griefMem) || protestingPromise)) {
+    const rawHearthScore = 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost;
+    const hearthScore = calmWorkday && (pawn.joy ?? 75) >= 60 ? Math.min(rawHearthScore, 34) : rawHearthScore;
     candidates.push({
       jobType: 'hearth',
       label: protestingPromise ? 'Hearthside Protest' : 'Hearthside',
-      score: 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost,
+      score: hearthScore,
       reason: joinReason(
         protestingPromise
           ? 'Protesting broken promise'
@@ -1289,10 +1334,12 @@ export function chooseUtilityJob(
   // 8c. Horseshoes Recreation
   const pin = nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
   if (pin && (joyNeed > 24 || hearthTime || protestingPromise)) {
+    const rawRecScore = 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0) + protestLeisureBoost;
+    const recScore = calmWorkday && (pawn.joy ?? 75) >= 60 ? Math.min(rawRecScore, 34) : rawRecScore;
     candidates.push({
       jobType: 'recreation',
       label: 'Recreation',
-      score: 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0) + protestLeisureBoost,
+      score: recScore,
       reason: joinReason(
         protestingPromise
           ? 'Protesting broken promise'
@@ -1342,10 +1389,12 @@ export function chooseUtilityJob(
   const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
   const opportunity=pet && petBreak(state,pawn,pet);
   if (pet && (joyNeed > 20 || simulationRandom() < 0.25 || (opportunity?.busy && joyNeed>4))) {
+    const rawPetScore = 32 + joyNeed * 0.32 + (opportunity?.busy?16:0) + (opportunity?.preferred?5:0);
+    const petScore = calmWorkday && !opportunity?.busy && (pawn.joy ?? 75) >= 60 ? Math.min(rawPetScore, 33) : rawPetScore;
     candidates.push({
       jobType: 'play_pet',
       label: `Play with ${pet.name}`,
-      score: 32 + joyNeed * 0.32 + (opportunity?.busy?16:0) + (opportunity?.preferred?5:0),
+      score: petScore,
       reason: `lifting spirits with colony pet ${pet.name}`,
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, pet.x, pet.y, {
@@ -1457,11 +1506,13 @@ export function chooseUtilityJob(
       confirmShift?.(candidates[i]);
       confirmAdvice?.(candidates[i]);
       recordDecisionTrace(state, pawn, candidates, i);
+      recordIdleEvaluation(state, pawn, true, ambientTemp, isPowered);
       return true;
     }
   }
 
   recordDecisionTrace(state, pawn, candidates, -1);
+  recordIdleEvaluation(state, pawn, false, ambientTemp, isPowered);
   return false;
 }
 
@@ -1615,6 +1666,903 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
     }
   }
 
+  const nextReviewAt = computeNextReviewAt(state, pawn);
+  const backup = findBackupWorker(state, pawn);
+  const needsCover =
+    pawn.downed ||
+    !isAtCamp(pawn) ||
+    pawn.drafted ||
+    pawn.mentalBreakUntil > state.gameTime ||
+    pawn.rest < 26 ||
+    pawn.hp < pawn.maxHp * 0.65 ||
+    Boolean(pawn.illness && pawn.illness.severity > 0.25);
+  if (needsCover && backup) {
+    reasons.push(
+      `Backup available: ${backup.name} (${ROLE_LABELS[backup.role].short} skill ${backup.skill}). Next review at ${nextReviewAt.toFixed(1)}s.`
+    );
+  } else {
+    reasons.push(`Next review at ${nextReviewAt.toFixed(1)}s.`);
+  }
+
   return reasons;
 }
+
+// ============================================================================
+// RF-208: Per-Colonist Activity & Two-Cycle Avoidable Idle Telemetry
+// RF-077 / RF-247: Explainable Decision, Backup Worker & Next Review Time
+// ============================================================================
+
+export type ActivityBucket =
+  | 'work'
+  | 'travel'
+  | 'recovery'
+  | 'learn'
+  | 'social'
+  | 'goal'
+  | 'idle';
+
+export interface SafeJobOpportunity {
+  jobType: PawnJob['type'];
+  role: RoleType;
+  label: string;
+  targetX?: number;
+  targetY?: number;
+  reason: string;
+}
+
+export interface ColonistIdleMetrics {
+  pawnId: string;
+  name: string;
+  healthy: boolean;
+  currentBucket: ActivityBucket;
+  currentJob: PawnJob['type'];
+  workSec: number;
+  travelSec: number;
+  recoverySec: number;
+  learnSec: number;
+  socialSec: number;
+  goalSec: number;
+  idleSec: number;
+  avoidableIdleSec: number;
+  consecutiveMissedEvalCount: number;
+  avoidableIdleFlagged: boolean;
+  availableSafeJobCount: number;
+  availableSafeJobs: string[];
+  blockerReason: string;
+  nextReviewAt: number;
+}
+
+export interface ColonyIdleReport {
+  measuredAt: number;
+  colonists: ColonistIdleMetrics[];
+  totalAvoidableIdleSec: number;
+  flaggedColonistIds: string[];
+  healthyIdleWithWorkCount: number;
+}
+
+export interface ColonistBackupSummary {
+  pawnId: string;
+  name: string;
+  role: RoleType;
+  skill: number;
+  reason: string;
+}
+
+export interface ColonistDecisionReport {
+  pawnId: string;
+  pawnName: string;
+  chosenTask: {
+    jobType: PawnJob['type'];
+    label: string;
+    score: number;
+    reason: string;
+  } | null;
+  alternatives: Array<{
+    jobType: PawnJob['type'];
+    label: string;
+    score: number;
+    reason: string;
+  }>;
+  blockerReason: string | null;
+  allBlockers: string[];
+  backupWorker: ColonistBackupSummary | null;
+  nextReviewAt: number;
+  healthy: boolean;
+  consecutiveMissedEvalCount: number;
+  avoidableIdleSec: number;
+}
+
+interface PawnTelemetryRecord {
+  workSec: number;
+  travelSec: number;
+  recoverySec: number;
+  learnSec: number;
+  socialSec: number;
+  goalSec: number;
+  idleSec: number;
+  avoidableIdleSec: number;
+  consecutiveMissedEvalCount: number;
+  idleSinceMissedEvalSec: number;
+  lastEvalAt: number;
+  lastMissedJobs: string[];
+}
+
+const EVAL_CYCLE_SEC = 0.55;
+const PREEMPT_CYCLE_SEC = 0.6;
+const ROLE_SKILL_MAP: Record<RoleType, SkillKey> = {
+  builder: 'construction',
+  miner: 'mining',
+  grower: 'growing',
+  cook: 'cooking',
+  doctor: 'medical',
+  hauler: 'construction',
+  researcher: 'intellectual',
+};
+
+const JOB_ROLE_MAP: Partial<Record<PawnJob['type'], RoleType>> = {
+  build: 'builder',
+  repair: 'builder',
+  deconstruct: 'builder',
+  craft_weapon: 'builder',
+  workshop: 'builder',
+  mine: 'miner',
+  chop: 'grower',
+  harvest: 'grower',
+  sow: 'grower',
+  cook: 'cook',
+  rescue: 'doctor',
+  tend: 'doctor',
+  haul: 'hauler',
+  clean: 'hauler',
+  research: 'researcher',
+  tailor: 'builder',
+};
+
+const idleTelemetryStore = new WeakMap<GameState, Map<string, PawnTelemetryRecord>>();
+
+function getPawnTelemetry(
+  state: GameState,
+  pawnId: string,
+  create: boolean
+): PawnTelemetryRecord | undefined {
+  let map = idleTelemetryStore.get(state);
+  if (!map) {
+    if (!create) return undefined;
+    map = new Map<string, PawnTelemetryRecord>();
+    idleTelemetryStore.set(state, map);
+  }
+  let rec = map.get(pawnId);
+  if (!rec && create) {
+    rec = {
+      workSec: 0,
+      travelSec: 0,
+      recoverySec: 0,
+      learnSec: 0,
+      socialSec: 0,
+      goalSec: 0,
+      idleSec: 0,
+      avoidableIdleSec: 0,
+      consecutiveMissedEvalCount: 0,
+      idleSinceMissedEvalSec: 0,
+      lastEvalAt: -1,
+      lastMissedJobs: [],
+    };
+    map.set(pawnId, rec);
+  }
+  return rec;
+}
+
+export function resetColonyIdleTelemetry(state: GameState): void {
+  idleTelemetryStore.delete(state);
+}
+
+export function classifyPawnActivity(pawn: Pawn): ActivityBucket {
+  const j = pawn.job;
+  if (j.type === 'idle' || j.type === 'wander_break') return 'idle';
+  if (j.type === 'eat' || j.type === 'sleep' || j.type === 'warm_up' || j.type === 'shelter') {
+    return 'recovery';
+  }
+  if (j.type === 'move') return 'travel';
+  if (j.type === 'research' || (j.type === 'socialize' && Boolean(j.lesson))) {
+    return 'learn';
+  }
+  if (
+    j.type === 'socialize' ||
+    j.type === 'hearth' ||
+    j.type === 'recreation' ||
+    j.type === 'play_pet' ||
+    j.type === 'visit_grave' ||
+    j.type === 'social_fight'
+  ) {
+    return 'social';
+  }
+  if (j.shiftPlan || j.provision || j.burialPlan || Boolean(pawn.aim?.guided)) {
+    return 'goal';
+  }
+  if (pawn.path.length > 0) return 'travel';
+  return 'work';
+}
+
+export function isHealthyForWork(state: GameState, pawn: Pawn): boolean {
+  if (
+    pawn.faction !== 'colony' ||
+    pawn.dead ||
+    pawn.downed ||
+    !isAtCamp(pawn) ||
+    pawn.drafted ||
+    pawn.mentalBreakUntil > state.gameTime ||
+    recovering(state, pawn)
+  ) {
+    return false;
+  }
+  if (pawn.bleeding > 0.05 || pawn.hp < pawn.maxHp * 0.65) return false;
+  if (pawn.food < 30 || pawn.rest < 26) return false;
+  if (pawn.illness && pawn.illness.severity > 0.25) return false;
+  if (isScheduleSleepHour(pawn, state.hour) && pawn.rest < 86) return false;
+  if (pawn.mourning && pawn.mourning.until > state.gameTime && pawn.rest < 50) return false;
+  return true;
+}
+
+function campHasActiveThreat(state: GameState): boolean {
+  return Boolean(
+    state.defense ||
+      state.pendingRaidNegotiation ||
+      state.pawns.some(
+        (p) =>
+          (p.faction === 'raider' || p.faction === 'animal') &&
+          !p.dead &&
+          !p.downed &&
+          !p.fleeing &&
+          isAtCamp(p)
+      )
+  );
+}
+
+/**
+ * Pure diagnostic check: lists valid, safe, affordable, unclaimed jobs available
+ * for a healthy colonist right now without mutating GameState.
+ */
+export function findAvailableSafeJobs(
+  state: GameState,
+  pawn: Pawn,
+  ambientTemp = getAmbientTemperature(state),
+  isPowered = true
+): SafeJobOpportunity[] {
+  if (!isAtCamp(pawn) || pawn.dead || pawn.downed || pawn.drafted) return [];
+  const idx = getColonyIndex(state);
+  const jobs: SafeJobOpportunity[] = [];
+  const threatened = campHasActiveThreat(state);
+
+  // Reachable unclaimed fire is always a valid urgent job
+  if (idx.fireTiles.length > 0) {
+    const fire = workSite(
+      state,
+      pawn,
+      idx.fireTiles,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (fire) {
+      jobs.push({
+        jobType: 'firefight',
+        role: 'builder',
+        label: 'Firefighting',
+        targetX: fire.x,
+        targetY: fire.y,
+        reason: 'Active reachable fire',
+      });
+    }
+  }
+
+  // Doctor: reachable unclaimed patient
+  if (getRolePriority(pawn, 'doctor') > 0) {
+    const patients = state.pawns.filter(
+      (p) =>
+        p.faction === 'colony' &&
+        !p.dead &&
+        p.id !== pawn.id &&
+        isAtCamp(p) &&
+        !recovering(state, p) &&
+        (p.downed || p.bleeding > 0.05 || (p.illness && p.illness.severity > 0.15)) &&
+        !isTargetPawnClaimedByOther(state, p.id, pawn.id, ['rescue', 'tend'])
+    );
+    const topCare = rankCare(state, patients, [pawn])[0];
+    if (topCare?.candidate?.medic === pawn) {
+      jobs.push({
+        jobType: topCare.patient.downed ? 'rescue' : 'tend',
+        role: 'doctor',
+        label: topCare.patient.downed ? `Rescue ${topCare.patient.name}` : `Tend ${topCare.patient.name}`,
+        targetX: Math.floor(topCare.patient.x),
+        targetY: Math.floor(topCare.patient.y),
+        reason: topCare.reason || 'Patient needs medical care',
+      });
+    }
+  }
+
+  if (threatened) return jobs;
+
+  // Builder: blueprints, deconstruct, repair, weapon orders
+  if (getRolePriority(pawn, 'builder') > 0) {
+    const bp = workSite(
+      state,
+      pawn,
+      idx.blueprints,
+      (t) => !projectOnHold(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (bp?.blueprint) {
+      jobs.push({
+        jobType: 'build',
+        role: 'builder',
+        label: `Build ${STRUCTURES[bp.blueprint.structure].shortName}`,
+        targetX: bp.x,
+        targetY: bp.y,
+        reason: 'Reachable unclaimed blueprint',
+      });
+    }
+
+    const decon = workSite(
+      state,
+      pawn,
+      idx.designations.deconstruct,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (decon) {
+      jobs.push({
+        jobType: 'deconstruct',
+        role: 'builder',
+        label: 'Deconstruct',
+        targetX: decon.x,
+        targetY: decon.y,
+        reason: 'Reachable deconstruct order',
+      });
+    }
+
+    const damaged = workSite(
+      state,
+      pawn,
+      idx.damagedStructures,
+      (t) => !wallReserved(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (damaged?.structure) {
+      jobs.push({
+        jobType: 'repair',
+        role: 'builder',
+        label: `Repair ${STRUCTURES[damaged.structure.type].shortName}`,
+        targetX: damaged.x,
+        targetY: damaged.y,
+        reason: 'Reachable damaged structure',
+      });
+    }
+
+    if (state.weaponOrders?.items?.length) {
+      const probePawn: Pawn = pawn.job.type === 'idle' ? pawn : { ...pawn, job: { type: 'idle', label: 'Idle' } };
+      const order = availableWeaponOrder(state, probePawn);
+      if (order) {
+        jobs.push({
+          jobType: 'craft_weapon',
+          role: 'builder',
+          label: `Craft ${order.weapon}`,
+          reason: 'Affordable queued weapon order',
+        });
+      }
+    }
+  }
+
+  // Cook
+  if (getRolePriority(pawn, 'cook') > 0) {
+    const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    const rawThreshold = handsFreeActive(state) ? 2 : 3;
+    const ordered = state.kitchen?.order && !storyCook(state, pawn) ? kitchenPlan(state) : null;
+    if (
+      ordered?.dish ||
+      (state.resources.raw_food >= rawThreshold &&
+        state.resources.meal < Math.max(8, colonistCount * 5))
+    ) {
+      const freeKitchen = (t: Tile) =>
+        !t.fire &&
+        t.designation !== 'deconstruct' &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
+        canColonyReach(state, pawn.x, pawn.y, t.x, t.y, true);
+      const kitchens = [
+        ...(isPowered ? (idx.structureTiles.stove ?? []) : []),
+        ...(idx.structureTiles.campfire ?? []),
+      ].filter(freeKitchen);
+      if (kitchens.length > 0) {
+        jobs.push({
+          jobType: 'cook',
+          role: 'cook',
+          label: 'Cooking',
+          targetX: kitchens[0].x,
+          targetY: kitchens[0].y,
+          reason: 'Reachable kitchen and available raw food',
+        });
+      }
+    }
+  }
+
+  // Miner
+  if (getRolePriority(pawn, 'miner') > 0) {
+    const mineT = workSite(
+      state,
+      pawn,
+      idx.designations.mine,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (mineT) {
+      jobs.push({
+        jobType: 'mine',
+        role: 'miner',
+        label: mineT.natural === 'steel_ore' ? 'Mining Steel' : 'Mining Stone',
+        targetX: mineT.x,
+        targetY: mineT.y,
+        reason: 'Reachable mining designation',
+      });
+    }
+  }
+
+  // Grower
+  if (getRolePriority(pawn, 'grower') > 0) {
+    const chopT = workSite(
+      state,
+      pawn,
+      idx.designations.chop,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (chopT) {
+      jobs.push({
+        jobType: 'chop',
+        role: 'grower',
+        label: 'Chopping',
+        targetX: chopT.x,
+        targetY: chopT.y,
+        reason: 'Reachable chop designation',
+      });
+    }
+
+    const ripe = [
+      ...idx.designations.harvest.filter(readyToHarvest),
+      ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1),
+    ];
+    const harvT = workSite(
+      state,
+      pawn,
+      ripe,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (harvT) {
+      jobs.push({
+        jobType: 'harvest',
+        role: 'grower',
+        label: 'Harvesting',
+        targetX: harvT.x,
+        targetY: harvT.y,
+        reason: 'Reachable ripe crop',
+      });
+    }
+
+    if (state.season !== 'winter' && ambientTemp > 0) {
+      const sowT = workSite(
+        state,
+        pawn,
+        idx.growTiles,
+        (t) =>
+          t.natural === 'none' &&
+          !t.structure &&
+          !t.blueprint &&
+          fieldSoil(t.terrain, cropPlan(t)) &&
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      ).tile;
+      if (sowT) {
+        jobs.push({
+          jobType: 'sow',
+          role: 'grower',
+          label: 'Sowing',
+          targetX: sowT.x,
+          targetY: sowT.y,
+          reason: 'Reachable open farm plot',
+        });
+      }
+    }
+  }
+
+  // Researcher
+  if (getRolePriority(pawn, 'researcher') > 0 && (idx.structureTiles.research_bench?.length ?? 0) > 0) {
+    const hasOpenTech = Boolean(
+      (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) ||
+        TECH_TREE.some(
+          (t) =>
+            !state.research.unlocked[t.id] &&
+            (t.requires ?? []).every((pre) => Boolean(state.research.unlocked[pre]))
+        )
+    );
+    if (hasOpenTech) {
+      const claim = scholarsDesk(state, pawn);
+      if (claim) {
+        jobs.push({
+          jobType: 'research',
+          role: 'researcher',
+          label: 'Research',
+          targetX: claim.desk.x,
+          targetY: claim.desk.y,
+          reason: 'Reachable research desk and available tech',
+        });
+      }
+    }
+  }
+
+  // Hauler
+  if (getRolePriority(pawn, 'hauler') > 0) {
+    if (idx.stockpileTiles.length > 0) {
+      const loose = nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
+        const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
+        return Boolean(
+          t &&
+            t.zone !== 'stockpile' &&
+            !isItemClaimedByOther(state, gi.id, pawn.id) &&
+            hasStorage(state, gi) &&
+            canColonyReach(state, pawn.x, pawn.y, gi.x, gi.y, true)
+        );
+      });
+      if (loose) {
+        jobs.push({
+          jobType: 'haul',
+          role: 'hauler',
+          label: `Haul ${loose.type.replace(/_/g, ' ')}`,
+          targetX: Math.floor(loose.x),
+          targetY: Math.floor(loose.y),
+          reason: 'Reachable loose item with stockpile storage',
+        });
+      }
+    }
+    const filth = workSite(
+      state,
+      pawn,
+      idx.filthTiles,
+      (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    ).tile;
+    if (filth) {
+      jobs.push({
+        jobType: 'clean',
+        role: 'hauler',
+        label: 'Cleaning',
+        targetX: filth.x,
+        targetY: filth.y,
+        reason: 'Reachable filth tile',
+      });
+    }
+  }
+
+  return jobs;
+}
+
+function recordIdleEvaluation(
+  state: GameState,
+  pawn: Pawn,
+  assigned: boolean,
+  ambientTemp: number,
+  isPowered: boolean
+): void {
+  if (pawn.faction !== 'colony' || pawn.dead) return;
+  const rec = getPawnTelemetry(state, pawn.id, true)!;
+  const prevEval = rec.lastEvalAt;
+  rec.lastEvalAt = state.gameTime;
+
+  if (assigned) {
+    rec.consecutiveMissedEvalCount = 0;
+    rec.idleSinceMissedEvalSec = 0;
+    rec.lastMissedJobs = [];
+    return;
+  }
+
+  if (!isHealthyForWork(state, pawn)) {
+    rec.consecutiveMissedEvalCount = 0;
+    rec.idleSinceMissedEvalSec = 0;
+    rec.lastMissedJobs = [];
+    return;
+  }
+
+  const safeJobs = findAvailableSafeJobs(state, pawn, ambientTemp, isPowered);
+  if (safeJobs.length === 0) {
+    rec.consecutiveMissedEvalCount = 0;
+    rec.idleSinceMissedEvalSec = 0;
+    rec.lastMissedJobs = [];
+    return;
+  }
+
+  rec.consecutiveMissedEvalCount += 1;
+  rec.lastMissedJobs = safeJobs.slice(0, 3).map((j) => j.label);
+  if (rec.consecutiveMissedEvalCount >= 2) {
+    const dt =
+      prevEval >= 0 && state.gameTime > prevEval
+        ? Math.min(10, state.gameTime - prevEval)
+        : EVAL_CYCLE_SEC;
+    rec.avoidableIdleSec = Number((rec.avoidableIdleSec + dt).toFixed(3));
+  }
+}
+
+/**
+ * Samples per-colonist activity time (work, travel, recovery, learn, social,
+ * goal, idle) and two-cycle avoidable idle seconds over a simulation step `dt`.
+ */
+export function sampleColonyActivity(state: GameState, dt: number): void {
+  if (!(dt > 0)) return;
+  const ambientTemp = getAmbientTemperature(state);
+  for (const pawn of state.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
+    const rec = getPawnTelemetry(state, pawn.id, true)!;
+    const bucket = classifyPawnActivity(pawn);
+    switch (bucket) {
+      case 'work':
+        rec.workSec += dt;
+        break;
+      case 'travel':
+        rec.travelSec += dt;
+        break;
+      case 'recovery':
+        rec.recoverySec += dt;
+        break;
+      case 'learn':
+        rec.learnSec += dt;
+        break;
+      case 'social':
+        rec.socialSec += dt;
+        break;
+      case 'goal':
+        rec.goalSec += dt;
+        break;
+      case 'idle':
+        rec.idleSec += dt;
+        break;
+    }
+
+    if (bucket === 'idle' && isHealthyForWork(state, pawn)) {
+      const safeJobs = findAvailableSafeJobs(state, pawn, ambientTemp, true);
+      if (safeJobs.length > 0) {
+        rec.lastMissedJobs = safeJobs.slice(0, 3).map((j) => j.label);
+        rec.idleSinceMissedEvalSec += dt;
+        while (rec.idleSinceMissedEvalSec >= EVAL_CYCLE_SEC) {
+          rec.idleSinceMissedEvalSec -= EVAL_CYCLE_SEC;
+          rec.consecutiveMissedEvalCount += 1;
+        }
+        if (rec.consecutiveMissedEvalCount >= 2) {
+          rec.avoidableIdleSec = Number((rec.avoidableIdleSec + dt).toFixed(3));
+        }
+      } else {
+        rec.consecutiveMissedEvalCount = 0;
+        rec.idleSinceMissedEvalSec = 0;
+        rec.lastMissedJobs = [];
+      }
+    } else {
+      rec.consecutiveMissedEvalCount = 0;
+      rec.idleSinceMissedEvalSec = 0;
+      rec.lastMissedJobs = [];
+    }
+  }
+}
+
+export function computeNextReviewAt(state: GameState, pawn: Pawn): number {
+  if (pawn.dead) return state.gameTime;
+  if (pawn.mentalBreakUntil > state.gameTime) {
+    return Number(pawn.mentalBreakUntil.toFixed(3));
+  }
+  const lastEval = pawn.lastAiEval ?? state.gameTime;
+  if (pawn.job.type === 'idle') {
+    const idx = getColonyIndex(state);
+    const hasUrgent =
+      idx.burningTiles.length > 0 ||
+      idx.blueprints.length > 0 ||
+      idx.designations.chop.length > 0 ||
+      idx.designations.mine.length > 0 ||
+      idx.designations.harvest.some(readyToHarvest) ||
+      idx.designations.deconstruct.length > 0 ||
+      Boolean(
+        handsFreeActive(state) &&
+          (state.weaponOrders?.items?.length ||
+            state.stockDelivery?.items?.length ||
+            pawn.sewingRequest)
+      );
+    const evalReadyAt = Math.max(state.gameTime, lastEval + EVAL_CYCLE_SEC);
+    const waitAt = Math.max(state.gameTime, pawn.idleWaitUntil ?? evalReadyAt);
+    const baseNext = hasUrgent ? evalReadyAt : Math.min(waitAt, Math.max(evalReadyAt, waitAt));
+    if (handsFreeActive(state) && (state.weaponOrders?.items?.length || idx.blueprints.some((t) => t.blueprint?.playerOrder))) {
+      return Number(Math.min(baseNext, nextForemanReviewAt(state)).toFixed(3));
+    }
+    return Number(baseNext.toFixed(3));
+  }
+  return Number(Math.max(state.gameTime, lastEval + PREEMPT_CYCLE_SEC).toFixed(3));
+}
+
+export function findBackupWorker(
+  state: GameState,
+  pawn: Pawn,
+  roleOverride?: RoleType
+): ColonistBackupSummary | null {
+  const allRoles: RoleType[] = [
+    'builder',
+    'miner',
+    'grower',
+    'cook',
+    'doctor',
+    'hauler',
+    'researcher',
+  ];
+  const role: RoleType | undefined =
+    roleOverride ??
+    JOB_ROLE_MAP[pawn.job.type] ??
+    allRoles
+      .filter((r) => getRolePriority(pawn, r) > 0)
+      .sort(
+        (a, b) =>
+          getRolePriority(pawn, a) - getRolePriority(pawn, b) ||
+          pawn.skills[ROLE_SKILL_MAP[b]] - pawn.skills[ROLE_SKILL_MAP[a]]
+      )[0];
+
+  if (!role) return null;
+
+  if (role === 'doctor' && (pawn.job.type === 'rescue' || pawn.job.type === 'tend') && pawn.job.targetId) {
+    const patient = state.pawns.find((p) => p.id === pawn.job.targetId);
+    if (patient) {
+      const backupMed = findBackupMedic(state, patient, pawn.id);
+      if (backupMed) {
+        return {
+          pawnId: backupMed.medic.id,
+          name: backupMed.medic.name,
+          role: 'doctor',
+          skill: backupMed.medic.skills.medical,
+          reason: `Safe backup medic (~${backupMed.etaSec}s)`,
+        };
+      }
+    }
+  }
+
+  const skillKey = ROLE_SKILL_MAP[role];
+  const candidates = state.pawns
+    .filter(
+      (other) =>
+        other.id !== pawn.id &&
+        isHealthyForWork(state, other) &&
+        getRolePriority(other, role) > 0
+    )
+    .sort(
+      (a, b) =>
+        Number(a.job.type !== 'idle') - Number(b.job.type !== 'idle') ||
+        b.skills[skillKey] - a.skills[skillKey] ||
+        getRolePriority(a, role) - getRolePriority(b, role) ||
+        b.rest - a.rest ||
+        a.id.localeCompare(b.id)
+    );
+
+  const pick = candidates[0];
+  if (!pick) return null;
+  return {
+    pawnId: pick.id,
+    name: pick.name,
+    role,
+    skill: pick.skills[skillKey],
+    reason:
+      pick.job.type === 'idle'
+        ? `Ready ${ROLE_LABELS[role].short} backup (skill ${pick.skills[skillKey]})`
+        : `Standby ${ROLE_LABELS[role].short} backup (skill ${pick.skills[skillKey]}, currently ${pick.job.label})`,
+  };
+}
+
+/**
+ * RF-077 & RF-247: Pure structured explanation for a colonist exposing chosen
+ * task, top alternatives, blocker reason, valid backup worker, and nextReviewAt.
+ */
+export function explainColonistDecision(state: GameState, pawn: Pawn): ColonistDecisionReport {
+  const trace = pawn.lastDecisionTrace ?? [];
+  const chosenEntry = trace.find((e) => e.chosen) ?? null;
+  const chosenTask = chosenEntry
+    ? {
+        jobType: chosenEntry.jobType,
+        label: chosenEntry.label,
+        score: chosenEntry.score,
+        reason: chosenEntry.reason,
+      }
+    : pawn.job.type !== 'idle'
+      ? {
+          jobType: pawn.job.type,
+          label: pawn.job.label,
+          score: 0,
+          reason: pawn.lastWorkReason ?? pawn.job.label,
+        }
+      : null;
+
+  const alternatives = trace
+    .filter((e) => !e.chosen)
+    .slice(0, 3)
+    .map((e) => ({
+      jobType: e.jobType,
+      label: e.label,
+      score: e.score,
+      reason: e.reason,
+    }));
+
+  const allBlockers = explainWhyNotWorking(state, pawn);
+  const blockerReason =
+    pawn.job.type === 'idle' || pawn.downed || pawn.drafted || pawn.mentalBreakUntil > state.gameTime
+      ? allBlockers[0] ?? null
+      : null;
+  const rec = getPawnTelemetry(state, pawn.id, false);
+
+  return {
+    pawnId: pawn.id,
+    pawnName: pawn.name,
+    chosenTask,
+    alternatives,
+    blockerReason,
+    allBlockers,
+    backupWorker: findBackupWorker(state, pawn),
+    nextReviewAt: computeNextReviewAt(state, pawn),
+    healthy: isHealthyForWork(state, pawn),
+    consecutiveMissedEvalCount: rec?.consecutiveMissedEvalCount ?? 0,
+    avoidableIdleSec: Number((rec?.avoidableIdleSec ?? 0).toFixed(3)),
+  };
+}
+
+/**
+ * RF-208: Pure diagnostic helper returning per-colonist activity breakdown,
+ * two-cycle avoidable idle counters, available safe jobs, blocker reasons,
+ * and next review timestamps. Never mutates GameState.
+ */
+export function measureColonyIdleReport(state: GameState): ColonyIdleReport {
+  const ambientTemp = getAmbientTemperature(state);
+  const colonists: ColonistIdleMetrics[] = [];
+  const flaggedColonistIds: string[] = [];
+  let totalAvoidableIdleSec = 0;
+  let healthyIdleWithWorkCount = 0;
+
+  for (const pawn of state.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
+    const rec = getPawnTelemetry(state, pawn.id, false);
+    const healthy = isHealthyForWork(state, pawn);
+    const currentBucket = classifyPawnActivity(pawn);
+    const safeJobs = findAvailableSafeJobs(state, pawn, ambientTemp, true);
+    const consecutiveMissedEvalCount = rec?.consecutiveMissedEvalCount ?? 0;
+    const avoidableIdleSec = Number((rec?.avoidableIdleSec ?? 0).toFixed(3));
+    const avoidableIdleFlagged = consecutiveMissedEvalCount >= 2 || avoidableIdleSec > 0;
+
+    if (avoidableIdleFlagged) flaggedColonistIds.push(pawn.id);
+    if (healthy && currentBucket === 'idle' && safeJobs.length > 0) {
+      healthyIdleWithWorkCount++;
+    }
+    totalAvoidableIdleSec += avoidableIdleSec;
+
+    const blockerReason =
+      currentBucket === 'idle'
+        ? explainWhyNotWorking(state, pawn)[0] ?? 'Idle'
+        : pawn.job.label || pawn.job.type;
+
+    colonists.push({
+      pawnId: pawn.id,
+      name: pawn.name,
+      healthy,
+      currentBucket,
+      currentJob: pawn.job.type,
+      workSec: Number((rec?.workSec ?? 0).toFixed(3)),
+      travelSec: Number((rec?.travelSec ?? 0).toFixed(3)),
+      recoverySec: Number((rec?.recoverySec ?? 0).toFixed(3)),
+      learnSec: Number((rec?.learnSec ?? 0).toFixed(3)),
+      socialSec: Number((rec?.socialSec ?? 0).toFixed(3)),
+      goalSec: Number((rec?.goalSec ?? 0).toFixed(3)),
+      idleSec: Number((rec?.idleSec ?? 0).toFixed(3)),
+      avoidableIdleSec,
+      consecutiveMissedEvalCount,
+      avoidableIdleFlagged,
+      availableSafeJobCount: safeJobs.length,
+      availableSafeJobs: safeJobs.slice(0, 5).map((j) => j.label),
+      blockerReason,
+      nextReviewAt: computeNextReviewAt(state, pawn),
+    });
+  }
+
+  return {
+    measuredAt: state.gameTime,
+    colonists,
+    totalAvoidableIdleSec: Number(totalAvoidableIdleSec.toFixed(3)),
+    flaggedColonistIds,
+    healthyIdleWithWorkCount,
+  };
+}
+
 

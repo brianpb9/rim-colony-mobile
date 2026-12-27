@@ -37,7 +37,8 @@ export function checkGridUse(s: GameState, p: Project) {
   const {generated, storedWh, maxWh} = getColonyPower(s);
   const panel = p.goal === 'solar_panel';
   if (panel ? s.hour < 6 || s.hour > 19 || generated <= 0 : storedWh <= maxWh - 600) return;
-  const actor = s.pawns.find(c => c.id === p.ownerId && !c.dead && !c.awayOnExpeditionId);
+  const actor = s.pawns.find(c => c.id === p.ownerId && !c.dead && !c.awayOnExpeditionId) ??
+    s.pawns.find(c => c.faction === 'colony' && !c.dead && !c.awayOnExpeditionId);
   if (!actor) return;
   const label = panel ? 'Solar online · ' + generated + ' W across camp.' :
     'Battery bank · ' + storedWh + ' of ' + maxWh + ' Wh stored.';
@@ -51,7 +52,7 @@ export function checkGridUse(s: GameState, p: Project) {
 // progress, placing a structure on a person, or taking over a manual job.
 export function makeRoomForPower(s: GameState, p: Project) {
   if (p.status !== 'building' || !p.site || !p.paid || p.decision !== 'delegate' ||
-      (p.goal !== 'battery' && p.goal !== 'solar_panel' && p.goal!=='stove') ||
+      (p.goal !== 'battery' && p.goal !== 'solar_panel' && p.goal !== 'stove' && p.goal !== 'heater') ||
       !handsFreeActive(s) || s.gameTime - (p.approvedAt ?? s.gameTime) < 8) return;
   const {x,y} = p.site;
   const worker = s.pawns.find(c => c.faction==='colony' && !c.dead && !c.downed && !c.drafted &&
@@ -153,4 +154,130 @@ export function withdrawAppliance(s:GameState,t:Tile) {
   (a.withdrawn??={})[goal]=true;
   const project=a.projects.find(p=>p.goal===goal && p.site?.x===t.x && p.site.y===t.y);
   if(project)project.siteWithdrawn=true;
+}
+
+export type PowerPlanStage =
+  | 'locked'
+  | 'need_solar'
+  | 'need_battery'
+  | 'outage'
+  | 'online_no_consumer'
+  | 'online';
+
+export interface PowerPlanReport {
+  stage: PowerPlanStage;
+  powered: boolean;
+  generatedW: number;
+  demandW: number;
+  storedWh: number;
+  maxWh: number;
+  marginW: number;
+  hasBenefit: boolean;
+  consumers: {
+    stove: number;
+    heater: number;
+    cooler: number;
+    lamp: number;
+    turret: number;
+    researchBench: number;
+    total: number;
+  };
+  blocker?: string;
+  recovery?: string;
+}
+
+export function powerBenefitActive(s: GameState): boolean {
+  const power = getColonyPower(s);
+  if (!power.powered) return false;
+  const c = getColonyIndex(s).structureCounts;
+  const consumers = (c.stove ?? 0) + (c.heater ?? 0) + (c.cooler ?? 0) +
+    (c.lamp ?? 0) + (c.turret ?? 0) + (c.research_bench ?? 0);
+  return consumers > 0 && (power.generated > 0 || power.storedWh > 2);
+}
+
+export function powerPlanStatus(s: GameState): PowerPlanReport {
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const power = getColonyPower(s);
+  const sun = (s.hour >= 6 && s.hour <= 19) ? 420 * (c.solar_panel ?? 0) : 0;
+  const batt = power.storedWh >= 60 ? 320 * (c.battery ?? 0) : 0;
+  const marginW = s.weather.type === 'solar_flare' ? 0 : sun + batt - power.demand;
+  const consumers = {
+    stove: c.stove ?? 0,
+    heater: c.heater ?? 0,
+    cooler: c.cooler ?? 0,
+    lamp: c.lamp ?? 0,
+    turret: c.turret ?? 0,
+    researchBench: c.research_bench ?? 0,
+    total: (c.stove ?? 0) + (c.heater ?? 0) + (c.cooler ?? 0) +
+      (c.lamp ?? 0) + (c.turret ?? 0) + (c.research_bench ?? 0),
+  };
+  const hasBenefit = powerBenefitActive(s);
+  const base = {
+    powered: power.powered,
+    generatedW: power.generated,
+    demandW: power.demand,
+    storedWh: power.storedWh,
+    maxWh: power.maxWh,
+    marginW,
+    hasBenefit,
+    consumers,
+  };
+  if (!s.research.unlocked.electricity) {
+    return { ...base, stage: 'locked', blocker: 'Research Electricity first.', recovery: 'Assign a colonist to Research at a desk.' };
+  }
+  const a = s.autonomy;
+  const checkGoal = (goal: 'solar_panel' | 'battery') => {
+    const plan = a?.projects.find(p => p.goal === goal);
+    const mode = a?.policy.overrides[goal] ?? 'delegate';
+    if (a?.withdrawn?.[goal] || mode !== 'delegate') {
+      return {
+        blocker: STRUCTURES[goal].name + ' is under manual control.',
+        recovery: 'Delegate ' + goal + ' in Policies or place it manually.',
+      };
+    }
+    if (plan?.blocked) {
+      return { blocker: plan.blocked, recovery: s.living?.readiness?.oreBlock || 'Supply missing materials or open a build site.' };
+    }
+    const needSteel = Math.max(0, (STRUCTURES[goal].cost.steel ?? 0) - Math.floor(s.resources.steel));
+    const needWood = Math.max(0, (STRUCTURES[goal].cost.wood ?? 0) - Math.floor(s.resources.wood));
+    if (needSteel > 0 || needWood > 0) {
+      const parts = [...(needSteel ? [needSteel + ' steel'] : []), ...(needWood ? [needWood + ' wood'] : [])];
+      return {
+        blocker: 'Need ' + parts.join(' and ') + ' for ' + STRUCTURES[goal].name + '.',
+        recovery: s.living?.readiness?.oreBlock || 'Mine nearby steel veins or chop timber.',
+      };
+    }
+    if (!s.pawns.some(p => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId && p.roles.builder && p.priorities?.builder !== 0)) {
+      return { blocker: 'No builder enabled for ' + STRUCTURES[goal].name + '.', recovery: 'Enable Building priority on a colonist.' };
+    }
+    return { blocker: undefined, recovery: undefined };
+  };
+  if (!c.solar_panel) {
+    const info = checkGoal('solar_panel');
+    return { ...base, stage: 'need_solar', ...info };
+  }
+  if (!c.battery) {
+    const info = checkGoal('battery');
+    return { ...base, stage: 'need_battery', ...info };
+  }
+  if (!power.powered) {
+    const flare = s.weather.type === 'solar_flare';
+    return {
+      ...base,
+      stage: 'outage',
+      blocker: flare ? 'Solar flare disrupted the power grid.' : 'Grid offline — battery depleted overnight.',
+      recovery: flare ? 'Wait for the solar flare to pass.' :
+        extendStorage(s) ? 'Add a second battery once steel reserves recover.' : 'Wait for daylight or add solar generation.',
+    };
+  }
+  if (consumers.total === 0) {
+    return {
+      ...base,
+      stage: 'online_no_consumer',
+      blocker: 'Grid is online but no powered consumers are built yet.',
+      recovery: 'Build an Electric Stove, Heater, Lamp, or Research Bench to benefit from power.',
+    };
+  }
+  return { ...base, stage: 'online' };
 }
