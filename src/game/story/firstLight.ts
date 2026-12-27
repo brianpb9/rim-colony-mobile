@@ -835,7 +835,7 @@ function enterStrangerChoiceStage(state: GameState, fl: FirstLightState): void {
 function performStrangerHelpfulDeed(state: GameState, fl: FirstLightState, stranger: Pawn): void {
   if (fl.strangerHelpfulDeedDone) return;
   fl.strangerHelpfulDeedDone = true;
-  fl.strangerHelpfulDeedLabel = 'Returned a dropped pod crate (+15 Wood, +2 Meals)';
+  fl.strangerHelpfulDeedLabel = 'Returned a dropped pod crate: +15 Wood, +2 Meals';
   state.resources.wood = (state.resources.wood ?? 0) + 15;
   state.resources.meal = (state.resources.meal ?? 0) + 2;
 

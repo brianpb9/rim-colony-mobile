@@ -63,7 +63,7 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
         ? 'Wayfarer Clan start: you begin with 5 settlers and 0 Steel — build a 5-bed dorm and mine Steel Ore early for your Research Desk.'
         : state.scenario === 'rich_explorer'
           ? 'Charter Envoy start: your elite pioneer has an Arc-Rail Carbine & Armor — rush a small enclosed cabin, Campfire, and Research Desk.'
-          : 'Drop-Pod Survivors start: enclose 3 Sheltered Beds first, pair a Campfire with a Dining Table, then build a Research Desk to unlock Solar Grids.';
+          : `Drop-Pod Survivors start: enclose ${state.firstLight?.enabled && state.firstLight.stage !== 'skipped' ? 2 : 3} Sheltered Beds first, pair a Campfire with a Dining Table, then build a Research Desk to unlock Solar Grids.`;
 
   const steps = [
     {

@@ -112,6 +112,20 @@ function isCampColonist(pawn: Pawn): boolean {
   return pawn.faction === 'colony' && !pawn.dead && isAtCamp(pawn);
 }
 
+function isPawnAway(state: GameState, pawn: Pawn): boolean {
+  if (Boolean(pawn.awayOnExpeditionId) || !isAtCamp(pawn)) return true;
+  if (state.activeExpeditions?.some((e) => e.pawnIds?.includes(pawn.id))) return true;
+  if (
+    state.firstLight?.enabled &&
+    state.firstLight.choiceMade === 'send_scout' &&
+    !state.firstLight.scoutReturned &&
+    state.firstLight.scoutPawnId === pawn.id
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isWithdrawingUnderTruce(p: Pawn): boolean {
   return p.faction === 'raider' && !!p.fleeing && p.job.label === 'Leaving with tribute';
 }
@@ -2106,7 +2120,7 @@ function finishDefense(
   );
 
   for (const c of state.pawns) {
-    if (!isCampColonist(c)) continue;
+    if (!isCampColonist(c) || isPawnAway(state, c)) continue;
     // Only the actual source of the final hit earns personal credit.
     // A turret, trap, visitor or a fleeing enemy can also end a battle.
     const account = c.id === sourceId
@@ -2576,11 +2590,25 @@ export function triggerStorytellerEvent(
     const traps = countBuiltStructure(state, 'spike_trap');
     dir.playerDefenseScore = turrets * 2 + traps;
 
+    const campColonists = state.pawns.filter((p) => isCampColonist(p) && !isPawnAway(state, p));
     const wealthBonus = Math.min(2, Math.floor(getColonyWealth(state) / 1400));
-    const count = Math.min(
+    const rawCount = Math.min(
       7,
       Math.max(1, Math.round((1 + state.day * 0.55 + wealthBonus) * dirDef.threatScaleMult))
     );
+    let count = rawCount;
+    if (state.day <= 6 && !state.shipLaunch.active) {
+      const campCount = campColonists.length;
+      let earlyCap = Math.max(1, campCount + 1);
+      if (turrets === 0) {
+        if (campCount <= 2) {
+          earlyCap = Math.min(earlyCap, 3);
+        } else if (campCount <= 3) {
+          earlyCap = Math.min(earlyCap, 4);
+        }
+      }
+      count = Math.max(1, Math.min(earlyCap, rawCount));
+    }
     const weapons: WeaponType[] = ['club', 'knife', 'bow', 'pistol', 'smg'];
 
     const returningExile =
@@ -2715,7 +2743,14 @@ export function triggerStorytellerEvent(
       });
     }
 
-    if (state.day >= 4 || state.shipLaunch.active) {
+    const hasHighMilitaryTech =
+      turrets >= 2 &&
+      (Boolean(state.research.unlocked.precision_turrets) ||
+        Boolean(state.research.unlocked.armory));
+    const spawnAutomaton =
+      state.day >= 8 || state.shipLaunch.active || hasHighMilitaryTech;
+
+    if (spawnAutomaton) {
       const spot = findGroupSpawnSpot(state, pos.x, pos.y, count, pos.reachable, 'raider');
       state.pawns.push({
         id: uid('mech'),
@@ -2761,6 +2796,15 @@ export function triggerStorytellerEvent(
       });
     }
 
+    const spawnedWaveCount = count + (spawnAutomaton ? 1 : 0);
+    const activeHostileCount = state.pawns.filter(
+      (p) =>
+        (p.faction === 'raider' || p.faction === 'animal') &&
+        !p.dead &&
+        !p.downed &&
+        !isWithdrawingUnderTruce(p)
+    ).length;
+
     if (!state.shipLaunch.active && state.resources.silver >= 45 && !state.pendingRaidNegotiation) {
       const tribute = Math.min(state.resources.silver, 45 + state.day * 15);
       state.pendingRaidNegotiation = {
@@ -2769,7 +2813,7 @@ export function triggerStorytellerEvent(
         factionName: returningExile ? `${returningExile.name}'s Vengeful Crew` : 'Bloodclaw Raiders',
         leaderName,
         demandSilver: tribute,
-        raiderCount: count,
+        raiderCount: activeHostileCount,
         tacticHint: tacticNote,
       };
     }
@@ -2781,10 +2825,10 @@ export function triggerStorytellerEvent(
     addAlert(
       state,
       returningExile
-        ? `Exile Returns: ${returningExile.name}! (${count})`
-        : state.day >= 4 || state.shipLaunch.active
-          ? `Automaton & Raider Assault! (${count + 1})`
-          : `Raider Assault from ${entryName.toUpperCase()}! (${count})`,
+        ? `Exile Returns: ${returningExile.name}! (${spawnedWaveCount})`
+        : spawnAutomaton
+          ? `Automaton & Raider Assault! (${spawnedWaveCount})`
+          : `Raider Assault from ${entryName.toUpperCase()}! (${spawnedWaveCount})`,
       returningExile
         ? `${returningExile.name} remembers being turned away on Day ${returningExile.day}! ${tacticNote}`
         : `${tacticNote} Draft colonists behind cover or negotiate tribute.`,
@@ -6164,7 +6208,7 @@ const EDGE_NAMES: Record<'N' | 'S' | 'E' | 'W', string> = {
 function maybeCreatePostRaidProposal(state: GameState, lastHostile: Pawn): void {
   if (state.postRaidProposal) return;
 
-  const proposer = state.pawns.find((p) => isCampColonist(p) && !p.downed);
+  const proposer = state.pawns.find((p) => isCampColonist(p) && !isPawnAway(state, p) && !p.downed);
   if (!proposer) return;
 
   const edge: 'N' | 'S' | 'E' | 'W' =
@@ -6199,7 +6243,7 @@ function maybeCreatePostRaidProposal(state: GameState, lastHostile: Pawn): void 
   const damagedTile = damagedPerimeter ?? damagedOther;
 
   const injuredCandidates = state.pawns
-    .filter((p) => isCampColonist(p) && (p.hp < p.maxHp * 0.85 || p.bleeding > 0 || p.downed))
+    .filter((p) => isCampColonist(p) && !isPawnAway(state, p) && (p.hp < p.maxHp * 0.85 || p.bleeding > 0 || p.downed))
     .sort((a, b) => {
       const aDoc = a.roles.doctor ? 1 : 0;
       const bDoc = b.roles.doctor ? 1 : 0;
@@ -6221,7 +6265,7 @@ function maybeCreatePostRaidProposal(state: GameState, lastHostile: Pawn): void 
     focusY = damagedTile.y;
   } else if (injured) {
     issueKind = 'injured_medic';
-    const roleHint = injured.roles.doctor ? 'our medic ' : '';
+    const roleHint = injured.roles.doctor ? 'Our medic ' : '';
     issueSummary = `${proposer.name}: "${roleHint}${injured.name} is wounded (${Math.round(injured.hp)}/${injured.maxHp} HP) after the ${edgeWord} attack. Prioritize triage or reinforce that flank?"`;
     focusX = Math.floor(injured.x);
     focusY = Math.floor(injured.y);
@@ -6374,7 +6418,7 @@ export function resolvePostRaidProposal(
 
   let treatedCount = 0;
   for (const col of state.pawns) {
-    if (!isCampColonist(col)) continue;
+    if (!isCampColonist(col) || isPawnAway(state, col)) continue;
     if (col.hp < col.maxHp || col.bleeding > 0 || col.downed) {
       col.hp = Math.min(col.maxHp, col.hp + 22);
       col.bleeding = 0;

@@ -127,16 +127,16 @@ const EMBERS = [
 ];
 
 const STARS = [
-  { x: 8, y: 11, r: 0.9, o: 0.7 },
-  { x: 17, y: 7, r: 1.1, o: 0.85 },
-  { x: 26, y: 16, r: 0.7, o: 0.6 },
-  { x: 35, y: 9, r: 1.0, o: 0.75 },
-  { x: 46, y: 13, r: 0.8, o: 0.65 },
-  { x: 58, y: 6, r: 1.2, o: 0.9 },
-  { x: 67, y: 14, r: 0.8, o: 0.6 },
-  { x: 76, y: 8, r: 1.0, o: 0.8 },
-  { x: 84, y: 18, r: 0.9, o: 0.7 },
-  { x: 93, y: 10, r: 1.1, o: 0.85 },
+  { x: 8, y: 30, r: 0.85, o: 0.45 },
+  { x: 17, y: 26, r: 0.95, o: 0.5 },
+  { x: 26, y: 36, r: 0.7, o: 0.4 },
+  { x: 35, y: 29, r: 0.9, o: 0.45 },
+  { x: 46, y: 34, r: 0.8, o: 0.4 },
+  { x: 58, y: 27, r: 1.0, o: 0.5 },
+  { x: 67, y: 35, r: 0.8, o: 0.4 },
+  { x: 76, y: 28, r: 0.9, o: 0.45 },
+  { x: 84, y: 38, r: 0.85, o: 0.45 },
+  { x: 93, y: 31, r: 0.95, o: 0.5 },
 ];
 
 function previewToPortraitPawn(preview: SaveSlotPreviewPawn): Pawn {
@@ -210,6 +210,18 @@ function formatDirectorName(directorId: string): string {
 
 function formatScenarioName(scenario: ScenarioType): string {
   return SCENARIOS.find((s) => s.id === scenario)?.name ?? 'Drop-Pod Survivors';
+}
+
+function formatBiomeName(biome: BiomeType): string {
+  return BIOME_CARDS.find((b) => b.id === biome)?.label ?? (biome.charAt(0).toUpperCase() + biome.slice(1));
+}
+
+function formatSeasonName(season: string): string {
+  return season ? season.charAt(0).toUpperCase() + season.slice(1) : 'Spring';
+}
+
+function isSlotFallen(slot: SaveSlotMeta): boolean {
+  return slot.survivorsCount <= 0 || slot.nextChallenge === 'Colony Fallen';
 }
 
 export const TitleDashboard: React.FC<TitleDashboardProps> = ({
@@ -565,17 +577,17 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
           </div>
 
           {/* Primary Navigation + Audio Controls */}
-          <div className="flex flex-wrap items-center gap-2">
-            <nav className="flex items-center gap-1.5 bg-[#1C282D]/90 border border-[#AEC0C1]/25 rounded-xl p-1">
+          <div className="flex flex-wrap items-center gap-2 max-w-full">
+            <nav className="flex items-center gap-1 sm:gap-1.5 bg-[#1C282D]/90 border border-[#AEC0C1]/25 rounded-xl p-1 max-w-full overflow-x-auto no-scrollbar">
               {slots.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setView('colonies')}
-                  className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition rf-nums ${
+                  className={`min-h-[44px] px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 sm:gap-1.5 transition rf-nums ${
                     view === 'colonies' ? 'rim-btn-brass' : 'text-[#AEC0C1] hover:text-[#F1EDE2]'
                   }`}
                 >
-                  <Play className="w-3.5 h-3.5" />
+                  <Play className="w-3.5 h-3.5 shrink-0" />
                   <span>
                     Colonies ({slots.length} / {MAX_SAVE_SLOTS})
                   </span>
@@ -584,11 +596,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setView('new')}
-                className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                className={`min-h-[44px] px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 sm:gap-1.5 transition ${
                   view === 'new' ? 'rim-btn-brass' : 'text-[#AEC0C1] hover:text-[#F1EDE2]'
                 }`}
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>New Colony</span>
               </button>
               <button
@@ -597,11 +609,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                   setLegacy(loadPlayerLegacy());
                   setView('legacy');
                 }}
-                className={`min-h-[44px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                className={`min-h-[44px] px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 sm:gap-1.5 transition ${
                   view === 'legacy' ? 'rim-btn-brass' : 'text-[#AEC0C1] hover:text-[#F1EDE2]'
                 }`}
               >
-                <Trophy className="w-3.5 h-3.5" />
+                <Trophy className="w-3.5 h-3.5 shrink-0" />
                 <span>Legacy</span>
               </button>
             </nav>
@@ -609,7 +621,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
             <button
               type="button"
               onClick={handleToggleMusic}
-              className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+              className={`min-h-[44px] px-3 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1.5 border transition ${
                 !muted && !musicMuted
                   ? 'bg-[#2C281E] border-[#E8AD55]/70 text-[#E8AD55]'
                   : 'rim-btn-steel text-[#AEC0C1]'
@@ -639,7 +651,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         {statusToast && (
           <div
             role="status"
-            className={`rounded-xl px-3.5 py-2.5 text-xs font-bold flex items-center justify-between gap-2 border ${
+            className={`rounded-xl px-3.5 py-1.5 text-xs font-bold flex items-center justify-between gap-2 border ${
               statusToast.kind === 'good'
                 ? 'bg-[#172B22] border-[#71BD88]/65 text-[#71BD88]'
                 : 'bg-[#33221C] border-[#F1A543]/65 text-[#F1A543]'
@@ -649,7 +661,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
             <button
               type="button"
               onClick={() => setStatusToast(null)}
-              className="text-[#F1EDE2] opacity-80 hover:opacity-100"
+              className="min-h-[44px] px-2.5 text-[#F1EDE2] opacity-80 hover:opacity-100 shrink-0"
             >
               Dismiss
             </button>
@@ -659,7 +671,9 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
         {/* ================================================================ */}
         {/* VIEW 1: MULTI-SLOT CONTINUE COLONY CARDS                         */}
         {/* ================================================================ */}
-        {view === 'colonies' && primarySlot && (
+        {view === 'colonies' && primarySlot && (() => {
+          const primaryFallen = isSlotFallen(primarySlot);
+          return (
           <main className="grid grid-cols-1 lg:grid-cols-[1.35fr_0.95fr] gap-4 flex-1 items-start">
             {/* Left: Primary Hero Continue Card + Secondary Slots */}
             <div className="space-y-3.5">
@@ -668,8 +682,12 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#E8AD55]">
-                        Active Frontier Save
+                      <span
+                        className={`text-[11px] font-bold uppercase tracking-[0.14em] ${
+                          primaryFallen ? 'text-[#F08076]' : 'text-[#E8AD55]'
+                        }`}
+                      >
+                        {primaryFallen ? 'Fallen Colony Record' : 'Active Frontier Save'}
                       </span>
                       {primarySlot.pinned && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8AD55]/20 border border-[#E8AD55]/60 text-[#E8AD55]">
@@ -702,8 +720,9 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-[#AEC0C1] mt-0.5 capitalize rf-nums">
-                      Day {primarySlot.day} · {primarySlot.season} · {primarySlot.biome} ·{' '}
+                    <div className="text-xs text-[#AEC0C1] mt-0.5 rf-nums">
+                      Day {primarySlot.day} · {formatSeasonName(primarySlot.season)} ·{' '}
+                      {formatBiomeName(primarySlot.biome)} ·{' '}
                       {formatDirectorName(primarySlot.directorId)}
                     </div>
                   </div>
@@ -717,11 +736,15 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                   <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 p-2.5">
                     <div className="text-[11px] text-[#AEC0C1] font-semibold">Survivors</div>
                     <div className="text-sm font-bold text-[#F1EDE2] rf-nums flex items-center gap-1.5 mt-0.5">
-                      <Users className="w-4 h-4 text-[#71BD88]" />
+                      <Users className={`w-4 h-4 shrink-0 ${primaryFallen ? 'text-[#F08076]' : 'text-[#71BD88]'}`} />
                       <span>{primarySlot.survivorsCount} Living</span>
                       {primarySlot.injuredCount > 0 && (
-                        <span className="text-xs text-[#F08076] inline-flex items-center gap-0.5">
-                          · <HeartPulse className="w-3.5 h-3.5" /> {primarySlot.injuredCount}
+                        <span className="text-xs text-[#F08076] inline-flex items-center gap-1.5">
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <HeartPulse className="w-3.5 h-3.5 shrink-0" />
+                            <span>{primarySlot.injuredCount}</span>
+                          </span>
                         </span>
                       )}
                     </div>
@@ -733,8 +756,14 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 p-2.5 col-span-2 sm:col-span-1">
-                    <div className="text-[11px] text-[#AEC0C1] font-semibold">Next Objective</div>
-                    <div className="text-xs font-bold text-[#E8AD55] truncate mt-1">
+                    <div className="text-[11px] text-[#AEC0C1] font-semibold">
+                      {primaryFallen ? 'Status' : 'Next Objective'}
+                    </div>
+                    <div
+                      className={`text-xs font-bold truncate mt-1 ${
+                        primaryFallen ? 'text-[#F08076]' : 'text-[#E8AD55]'
+                      }`}
+                    >
                       {primarySlot.nextChallenge}
                     </div>
                   </div>
@@ -790,17 +819,45 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
 
                 {/* Primary Hero CTA + Pin / Export / Delete */}
                 <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sound.unlock();
-                      onContinueSlot(primarySlot.colonyId);
-                    }}
-                    className="flex-1 min-w-[148px] min-h-[48px] px-2.5 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-xs sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
-                  >
-                    <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current shrink-0" />
-                    <span>CONTINUE COLONY</span>
-                  </button>
+                  {primaryFallen ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          setView('new');
+                        }}
+                        className="flex-1 min-w-[152px] min-h-[48px] px-3 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-xs sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
+                      >
+                        <Rocket className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+                        <span>Start New Colony</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.unlock();
+                          onContinueSlot(primarySlot.colonyId);
+                        }}
+                        className="min-h-[48px] px-3.5 rounded-xl rim-btn-steel text-xs font-bold text-[#AEC0C1] hover:text-[#F1EDE2] whitespace-nowrap flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        <Compass className="w-4 h-4 shrink-0" />
+                        <span>Inspect Ruins</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.unlock();
+                        onContinueSlot(primarySlot.colonyId);
+                      }}
+                      className="flex-1 min-w-[148px] min-h-[48px] px-2.5 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-xs sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
+                    >
+                      <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current shrink-0" />
+                      <span>CONTINUE COLONY</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -878,7 +935,9 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                   </div>
 
                   <div className="space-y-2">
-                    {secondarySlots.map((slot) => (
+                    {secondarySlots.map((slot) => {
+                      const slotFallen = isSlotFallen(slot);
+                      return (
                       <div
                         key={slot.colonyId}
                         className="rounded-xl bg-[#26363B]/80 border border-[#AEC0C1]/20 p-3 flex flex-wrap items-center justify-between gap-2.5"
@@ -888,6 +947,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             <span className="text-sm font-bold text-[#F1EDE2] truncate">
                               {slot.colonyName}
                             </span>
+                            {slotFallen && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E56358]/20 border border-[#E56358]/50 text-[#F08076]">
+                                Fallen
+                              </span>
+                            )}
                             {slot.campLabel && (
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#162024] border border-[#AEC0C1]/30 text-[#F1EDE2]">
                                 <span
@@ -910,9 +974,11 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                               </span>
                             )}
                           </div>
-                          <div className="text-xs text-[#AEC0C1] capitalize rf-nums">
-                            Day {slot.day} · {slot.season} · {slot.biome} · {slot.survivorsCount}{' '}
-                            survivors · {formatSavedTime(slot.savedAt)}
+                          <div className="text-xs text-[#AEC0C1] rf-nums">
+                            Day {slot.day} · {formatSeasonName(slot.season)} ·{' '}
+                            {formatBiomeName(slot.biome)} · {slot.survivorsCount}{' '}
+                            {slot.survivorsCount === 1 ? 'survivor' : 'survivors'} ·{' '}
+                            {formatSavedTime(slot.savedAt)}
                           </div>
                           {slot.firstLightLead && (
                             <div className="mt-1 inline-flex items-center gap-1 max-w-full rounded-md bg-[#2B281E]/90 border border-[#E8AD55]/45 px-2 py-0.5 text-[11px] text-[#F1EDE2]">
@@ -930,10 +996,21 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                               sound.unlock();
                               onContinueSlot(slot.colonyId);
                             }}
-                            className="min-h-[44px] px-3.5 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1"
+                            className={`min-h-[44px] px-3.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1 ${
+                              slotFallen ? 'rim-btn-steel text-[#AEC0C1] hover:text-[#F1EDE2]' : 'rim-btn-brass'
+                            }`}
                           >
-                            <Play className="w-3.5 h-3.5 fill-current" />
-                            Load
+                            {slotFallen ? (
+                              <>
+                                <Compass className="w-3.5 h-3.5 shrink-0" />
+                                Inspect Ruins
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                Load
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -990,7 +1067,8 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                           )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               )}
@@ -1058,10 +1136,10 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
 
               {/* Local Commander Career Snapshot */}
               <div className="rim-panel rounded-2xl p-4 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <User className="w-4 h-4 text-[#E8AD55]" />
-                    <span className="rim-display text-base font-bold text-[#F1EDE2]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <User className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <span className="rim-display text-base font-bold text-[#F1EDE2] truncate">
                       {legacy.playerName}
                     </span>
                   </div>
@@ -1071,7 +1149,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       setLegacy(loadPlayerLegacy());
                       setView('legacy');
                     }}
-                    className="text-xs font-bold text-[#E8AD55] hover:underline"
+                    className="min-h-[44px] px-2.5 -mr-2 rounded-lg text-xs font-bold text-[#E8AD55] hover:underline inline-flex items-center shrink-0 whitespace-nowrap"
                   >
                     Full Legacy →
                   </button>
@@ -1099,7 +1177,8 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
               </div>
             </aside>
           </main>
-        )}
+          );
+        })()}
 
         {/* ================================================================ */}
         {/* VIEW 2: NEW COLONY SETUP                                         */}
@@ -1479,7 +1558,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     <button
                       type="button"
                       onClick={handleUseHeroCrew}
-                      className={`min-h-[38px] px-2.5 rounded-lg text-[11px] font-bold border transition ${
+                      className={`min-h-[44px] px-3 rounded-lg text-xs font-bold border transition ${
                         crewMode === 'hero'
                           ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
                           : 'rim-btn-steel text-[#AEC0C1]'
@@ -1490,7 +1569,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     <button
                       type="button"
                       onClick={handleRerollCrew}
-                      className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-bold flex items-center gap-1 text-[#F1EDE2]"
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold flex items-center gap-1.5 text-[#F1EDE2]"
                     >
                       <Dices className="w-3.5 h-3.5 text-[#E8AD55]" />
                       Reroll Crew
@@ -1563,8 +1642,8 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                     Director:{' '}
                     <strong style={{ color: directorDef.color }}>{directorDef.name}</strong>
                   </span>
-                  <span className="capitalize">
-                    Biome: <strong className="text-[#F1EDE2]">{selectedBiome}</strong>
+                  <span>
+                    Biome: <strong className="text-[#F1EDE2]">{formatBiomeName(selectedBiome)}</strong>
                   </span>
                 </div>
 
@@ -1631,13 +1710,13 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                           maxLength={24}
                           value={commanderNameDraft}
                           onChange={(e) => setCommanderNameDraft(e.target.value)}
-                          className="min-h-[38px] rounded-lg bg-[#11191C] border border-[#E8AD55] px-2.5 text-sm font-bold text-[#F1EDE2] outline-none"
+                          className="min-h-[44px] rounded-lg bg-[#11191C] border border-[#E8AD55] px-2.5 text-sm font-bold text-[#F1EDE2] outline-none"
                           aria-label="Commander Name"
                         />
                         <button
                           type="button"
                           onClick={handleSaveCommanderName}
-                          className="min-h-[38px] px-3 rounded-lg rim-btn-brass text-xs font-bold inline-flex items-center gap-1"
+                          className="min-h-[44px] px-3.5 rounded-lg rim-btn-brass text-xs font-bold inline-flex items-center gap-1"
                         >
                           <Check className="w-3.5 h-3.5" /> Save
                         </button>
@@ -1653,7 +1732,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             setCommanderNameDraft(legacy.playerName);
                             setEditingName(true);
                           }}
-                          className="text-xs font-bold text-[#65B5CE] hover:underline"
+                          className="min-h-[44px] px-2.5 rounded-lg text-xs font-bold text-[#65B5CE] hover:underline inline-flex items-center"
                         >
                           Rename
                         </button>
@@ -1744,8 +1823,8 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             <h4 className="rim-display text-base font-bold text-[#F1EDE2]">
                               {arch.colonyName}
                             </h4>
-                            <div className="text-[11px] text-[#AEC0C1] capitalize">
-                              {arch.biome} · {formatScenarioName(arch.scenario)} ·{' '}
+                            <div className="text-[11px] text-[#AEC0C1]">
+                              {formatBiomeName(arch.biome)} · {formatScenarioName(arch.scenario)} ·{' '}
                               {formatDirectorName(arch.directorId)}
                             </div>
                           </div>
@@ -1761,7 +1840,9 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                           <span className="text-[#AEC0C1]">·</span>
                           <span>Peak {arch.peakPopulation} Pop</span>
                           <span className="text-[#AEC0C1]">·</span>
-                          <span>{arch.raidsDefeated} Raids</span>
+                          <span>
+                            {arch.raidsDefeated} {arch.raidsDefeated === 1 ? 'Raid' : 'Raids'}
+                          </span>
                           <span className="text-[#AEC0C1]">·</span>
                           <span>{arch.techsUnlocked.length}/6 Techs</span>
                         </div>

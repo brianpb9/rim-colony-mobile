@@ -96,6 +96,14 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const shelter = getShelterStatus(state);
   const wealth = getColonyWealth(state);
   const ambientTemp = getAmbientTemperature(state);
+  const currentActiveTechId: TechId | null = (() => {
+    const candidate = state.research.activeTech;
+    if (!candidate || state.research.unlocked[candidate]) return null;
+    const def = TECH_TREE.find((t) => t.id === candidate);
+    if (!def) return null;
+    if (def.requires && !def.requires.every((req) => state.research.unlocked[req])) return null;
+    return candidate;
+  })();
 
   // Live Scholar RP/s Estimate
   const scholarMetrics = useMemo(() => {
@@ -282,7 +290,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     <div className="text-xs font-bold text-[#F1EDE2]">
                       Active Project:{' '}
                       <span className="text-[#A799D6]">
-                        {state.research.activeTech ? getTechName(state.research.activeTech) : 'None Selected'}
+                        {currentActiveTechId ? getTechName(currentActiveTechId) : 'None Selected'}
                       </span>
                     </div>
                     <div className="text-[11px] text-[#AEC0C1] rf-nums">
@@ -315,7 +323,6 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {TECH_TREE.map((tech) => {
                   const unlocked = Boolean(state.research.unlocked[tech.id]);
-                  const active = state.research.activeTech === tech.id;
                   const prog = Math.min(tech.cost, Math.round(state.research.progress[tech.id] ?? 0));
                   const pct = unlocked ? 100 : Math.min(100, Math.round((prog / tech.cost) * 100));
 
@@ -323,6 +330,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     (reqId) => !state.research.unlocked[reqId]
                   );
                   const locked = !unlocked && missingReqs.length > 0;
+                  const active = !unlocked && !locked && currentActiveTechId === tech.id;
                   const discoveryNote = state.discoveryFlags?.[tech.id];
 
                   return (
@@ -332,7 +340,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                         unlocked
                           ? 'bg-[#172821] border-[#71BD88]/55'
                           : active
-                            ? 'bg-[#221F30] border-[#A799D6] shadow-md'
+                            ? 'bg-[#221F30] border-[#A799D6] ring-1 ring-[#A799D6]/60 shadow-md'
                             : locked
                               ? 'bg-[#182125] border-[#AEC0C1]/18 opacity-90'
                               : 'rim-panel border-[#AEC0C1]/25'
@@ -355,8 +363,11 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                               <CheckCircle2 className="w-3.5 h-3.5" /> Unlocked
                             </span>
                           ) : active ? (
-                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#A799D6]/25 text-[#A799D6] border border-[#A799D6]/50 shrink-0">
-                              Active
+                            <span
+                              data-testid="tech-active-badge"
+                              className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#A799D6]/25 text-[#A799D6] border border-[#A799D6]/50 shrink-0"
+                            >
+                              Researching Now
                             </span>
                           ) : locked ? (
                             <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#26363B] text-[#F1A543] border border-[#F1A543]/40 shrink-0">
@@ -440,7 +451,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                             }`}
                           >
                             {active
-                              ? 'Currently Researching'
+                              ? 'Researching Now'
                               : locked
                                 ? `Requires ${missingReqs.map(getTechName).join(' & ')}`
                                 : 'Select Project'}
@@ -972,7 +983,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                       <Shield className="w-4 h-4" /> Defense
                     </span>
                     <span className="text-xs font-bold text-[#E8AD55] rf-nums">
-                      {state.raidsDefeated} Raids Repelled
+                      {state.raidsDefeated} {state.raidsDefeated === 1 ? 'Raid' : 'Raids'} Repelled
                     </span>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 text-xs rf-nums">
@@ -1041,7 +1052,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                           <button
                             type="button"
                             onClick={() => onOpenProfile(pawn.id)}
-                            className="min-h-[38px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-bold"
+                            className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold"
                           >
                             Profile
                           </button>
@@ -1053,7 +1064,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                               onJumpTo(pawn.x, pawn.y);
                               onClose();
                             }}
-                            className="min-h-[38px] px-2.5 rounded-lg rim-btn-brass text-[11px] font-bold inline-flex items-center gap-1"
+                            className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold inline-flex items-center gap-1"
                           >
                             <Crosshair className="w-3.5 h-3.5" />
                             Focus
@@ -1124,7 +1135,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                                   onJumpTo(entry.focusX!, entry.focusY!);
                                   onClose();
                                 }}
-                                className="min-h-[36px] px-2.5 rounded-lg rim-btn-steel text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                                className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold inline-flex items-center gap-1 shrink-0"
                               >
                                 <MapPin className="w-3.5 h-3.5 text-[#E8AD55]" />
                                 Jump

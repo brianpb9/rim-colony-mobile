@@ -301,6 +301,7 @@ export function App() {
   const archivedEndRef = useRef<string | null>(null);
 
   const isLandscape = viewport.w > viewport.h && viewport.h < 540;
+  const shortLandscape = viewport.w > viewport.h && viewport.h <= 460;
   const isWide = viewport.w >= 768 || isLandscape;
   const isNarrow = viewport.w < 420;
 
@@ -848,6 +849,9 @@ export function App() {
     selectedPawnIds.length > 0
       ? state.pawns.find((p) => p.id === selectedPawnIds[0] && !p.dead) ?? null
       : null;
+  const isInspectorOpenInLandscape = Boolean(
+    isLandscape && selectedPawn && dockTab === 'select' && !anyFullModalOpen
+  );
 
   const power = getColonyPower(state);
   const ambientTemp = getAmbientTemperature(state);
@@ -1049,6 +1053,15 @@ export function App() {
           forceUiSync();
         }}
         onMissingResource={(info) => {
+          if (activeTool.category === 'prefab') {
+            const pf = ROOM_PREFABS.find((p) => p.id === activeTool.prefab);
+            const label = RESOURCE_META[info.type]?.label ?? info.type;
+            showToast(
+              `Need ${info.required} ${label} (have ${info.available}) for ${pf?.shortName ?? 'Room Prefab'}.`,
+              false
+            );
+            return;
+          }
           setMissingResBanner(info);
           window.setTimeout(() => {
             setMissingResBanner((curr) => (curr?.type === info.type ? null : curr));
@@ -1057,12 +1070,18 @@ export function App() {
       />
 
       {/* TOP HUD STACK: Status Bar + Priority-5 Resource Strip + Living Portrait Bar */}
-      <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col gap-1.5 px-2 pt-2 safe-top safe-x">
+      <div
+        className={`pointer-events-none absolute top-0 inset-x-0 ${
+          resourcePopover ? 'z-30' : 'z-20'
+        } flex flex-col px-2 safe-top safe-x ${
+          shortLandscape ? 'gap-1 pt-1' : 'gap-1.5 pt-2'
+        }`}
+      >
         {/* ROW 1: UNIFIED TOP STATUS BAR */}
         <div
-          className={`pointer-events-auto flex items-center justify-between rim-panel rounded-xl py-1.5 shadow-lg ${
-            isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'
-          }`}
+          className={`pointer-events-auto flex items-center justify-between rim-panel rounded-xl shadow-lg ${
+            shortLandscape ? 'py-0.5' : 'py-1.5'
+          } ${isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'}`}
         >
           {/* Colony + Day/Clock + Weather */}
           <div className={`flex items-center min-w-0 ${isNarrow ? 'gap-1' : 'gap-2'}`}>
@@ -1212,8 +1231,12 @@ export function App() {
         </div>
 
         {/* ROW 2: PRIORITY-5 RESOURCE STRIP + NON-DARKENING PAUSE PILL */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto no-scrollbar rim-panel rounded-xl px-1.5 py-1 shadow">
+        <div
+          className={`flex flex-wrap items-center gap-1.5 ${
+            isInspectorOpenInLandscape ? 'justify-start pr-[344px]' : 'justify-between'
+          }`}
+        >
+          <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto no-scrollbar rim-panel rounded-xl px-1.5 py-1 shadow max-w-full">
             {(
               [
                 { key: 'meal', val: Math.round(state.resources.meal), warn: foodStats.daysLeft !== null && foodStats.daysLeft < 2 },
@@ -1227,7 +1250,9 @@ export function App() {
                 type="button"
                 onClick={() => setResourcePopover((prev) => (prev === item.key ? null : item.key))}
                 data-testid={`res-pill-${item.key}`}
-                className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
+                className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] ${
+                  shortLandscape ? 'px-1.5' : 'px-2'
+                } rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
                   resourcePopover === item.key
                     ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
                     : item.warn
@@ -1243,7 +1268,9 @@ export function App() {
             <button
               type="button"
               onClick={() => setResourcePopover((prev) => (prev === 'power' ? null : 'power'))}
-              className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] px-2 rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
+              className={`flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] ${
+                shortLandscape ? 'px-1.5' : 'px-2'
+              } rounded-lg text-xs font-semibold rf-nums transition border shrink-0 ${
                 resourcePopover === 'power'
                   ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
                   : state.weather.type === 'solar_flare' || (!power.powered && power.demand > 0)
@@ -1259,7 +1286,9 @@ export function App() {
             <button
               type="button"
               onClick={() => setResourcePopover((prev) => (prev === 'all' ? null : 'all'))}
-              className={`min-h-[44px] min-w-[44px] px-2.5 rounded-lg text-[11px] font-semibold border transition shrink-0 ${
+              className={`min-h-[44px] min-w-[44px] ${
+                shortLandscape ? 'px-1.5' : 'px-2.5'
+              } rounded-lg text-[11px] font-semibold border transition shrink-0 ${
                 resourcePopover === 'all'
                   ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
                   : 'bg-[#26363B]/60 border-transparent text-[#AEC0C1] hover:text-[#F1EDE2]'
@@ -1273,15 +1302,29 @@ export function App() {
           {state.speed === 0 && (
             <div
               data-testid="paused-banner"
-              className="pointer-events-auto flex items-center gap-2 rounded-xl pl-3 pr-1.5 py-1 bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg"
+              className={`pointer-events-auto flex items-center rounded-xl bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg max-w-full ${
+                isInspectorOpenInLandscape
+                  ? 'gap-1.5 pl-2 pr-1 py-0.5'
+                  : 'gap-2 pl-3 pr-1.5 py-1'
+              }`}
             >
               <span className="w-2 h-2 rounded-full bg-[#E8AD55] animate-pulse shrink-0" />
-              <span className="text-xs font-bold tracking-wide text-[#E8AD55]">{pauseLabel}</span>
+              <span
+                className={`font-bold tracking-wide text-[#E8AD55] ${
+                  isInspectorOpenInLandscape
+                    ? 'text-[11px] truncate max-w-[130px]'
+                    : 'text-xs'
+                }`}
+              >
+                {isInspectorOpenInLandscape && state.pauseReason === 'raid'
+                  ? 'PAUSED · Raid'
+                  : pauseLabel}
+              </span>
               {!anyFullModalOpen && !state.pendingEvent && !state.gameOver && !state.victory && (
                 <button
                   type="button"
                   onClick={() => handleSetSpeed(state.lastActiveSpeed ?? 1)}
-                  className="min-h-[44px] min-w-[44px] px-3 rounded-lg bg-[#E8AD55] text-[#11191C] text-xs font-bold flex items-center justify-center"
+                  className="min-h-[44px] min-w-[44px] px-3 rounded-lg bg-[#E8AD55] text-[#11191C] text-xs font-bold flex items-center justify-center shrink-0"
                 >
                   Resume
                 </button>
@@ -1483,7 +1526,11 @@ export function App() {
         )}
 
         {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges) */}
-        <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+        <div
+          className={`pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
+            isInspectorOpenInLandscape ? 'pr-[344px]' : ''
+          }`}
+        >
           {colonists.length > 6 && (
             <div className="flex items-center gap-1 shrink-0 rim-panel rounded-lg p-1">
               {(['all', 'injured', 'drafted', 'pinned'] as RosterFilter[]).map((f) => (
@@ -1634,8 +1681,18 @@ export function App() {
         </div>
 
         {/* REACTIVE LIVE ALERTS + EXPEDITION DILEMMA ACTION PILL (>=44px touch targets; routine alerts suppressed during critical triage) */}
-        {((!criticalTriage && readyExpedition) || visibleAlerts.length > 0) && (
-          <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 max-w-xl">
+        {(() => {
+          const displayedAlerts =
+            shortLandscape && hostiles.length > 0
+              ? visibleAlerts.filter((al) => !al.title.startsWith('Hostiles Active'))
+              : visibleAlerts;
+          if (!((!criticalTriage && readyExpedition) || displayedAlerts.length > 0)) return null;
+          return (
+          <div
+            className={`pointer-events-auto flex flex-wrap items-center gap-1.5 ${
+              isInspectorOpenInLandscape ? 'max-w-[calc(100%-344px)]' : 'max-w-xl'
+            }`}
+          >
             {!criticalTriage && readyExpedition && (
               <button
                 type="button"
@@ -1654,7 +1711,7 @@ export function App() {
                 </span>
               </button>
             )}
-            {visibleAlerts.slice(0, 2).map((al) => (
+            {displayedAlerts.slice(0, 2).map((al) => (
               <button
                 key={al.id}
                 type="button"
@@ -1677,23 +1734,24 @@ export function App() {
                 <span className="truncate max-w-[230px]">{al.title}</span>
               </button>
             ))}
-            {visibleAlerts.length > 2 && (
+            {displayedAlerts.length > 2 && (
               <button
                 type="button"
                 onClick={() => setResearchTradeTab('overview')}
                 className="min-h-[44px] min-w-[44px] rounded-xl px-3 py-1.5 text-xs font-bold bg-[#1C282D]/90 border border-[#3E5056] text-[#AEC0C1]"
               >
-                +{visibleAlerts.length - 2} more
+                +{displayedAlerts.length - 2} more
               </button>
             )}
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* WELCOME BACK / SAVE / MISSING RESOURCE TOASTS (positioned clear of portrait bar) */}
       <div
         className={`pointer-events-none absolute inset-x-0 z-30 flex flex-col items-center gap-2 px-3 ${
-          isLandscape ? 'top-[136px]' : 'top-[228px]'
+          shortLandscape ? 'top-[116px]' : isLandscape ? 'top-[136px]' : 'top-[228px]'
         }`}
       >
         {welcomeBackMsg && (
@@ -1799,9 +1857,15 @@ export function App() {
         </button>
       </div>
 
-      {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape) */}
+      {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape — clean z-40 drawer in mobile landscape) */}
       {isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
-        <div className="pointer-events-auto absolute z-20 right-16 top-28">
+        <div
+          className={
+            isLandscape
+              ? 'pointer-events-none fixed z-40 right-16 top-[52px] bottom-[66px] max-h-[calc(100dvh-118px)] flex flex-col justify-start'
+              : 'pointer-events-auto absolute z-30 right-16 top-28'
+          }
+        >
           <ColonistInspector
             onOpenWorld={() => setWorldTab('map')}
             state={state}
@@ -1816,7 +1880,11 @@ export function App() {
       )}
 
       {/* BOTTOM CONTEXTUAL DOCK & SUB-BARS */}
-      <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col items-center gap-1.5 px-2 pb-2 safe-bottom safe-x">
+      <div
+        className={`pointer-events-none absolute bottom-0 inset-x-0 z-[25] flex flex-col items-center px-2 safe-bottom safe-x ${
+          shortLandscape ? 'gap-1 pb-1.5' : 'gap-1.5 pb-2'
+        }`}
+      >
         {flActive && fl?.riverWatch?.phase === 'waiting' && !firstLightChipMode &&
          !isTacticalMode && !criticalTriage && !critical && !downedColonists.length && !selectedPawn && dockTab === 'select' && (
           <button type="button" onClick={() => {
@@ -1848,13 +1916,17 @@ export function App() {
             <section
               data-testid={`first-light-chip-${firstLightChipMode}`}
               aria-label="First Light Story Prompt"
-              className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/85 px-3 py-2.5 shadow-2xl space-y-2 ${
+              className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/85 shadow-2xl ${
+                isLandscape
+                  ? 'max-w-[min(42rem,calc(100vw-112px))] px-3 pt-2 pb-3.5 space-y-1.5'
+                  : 'max-w-xl px-3 py-2.5 space-y-2'
+              } ${
                 firstLightChipMode === 'stranger_choice'
                   ? isLandscape
-                    ? 'max-h-[124px] overflow-y-auto'
-                    : 'max-h-[42dvh] overflow-y-auto'
+                    ? 'max-h-[215px] overflow-y-auto'
+                    : 'max-h-[46dvh] overflow-y-auto pb-3.5'
                   : isLandscape
-                    ? 'max-h-[116px] overflow-y-auto'
+                    ? 'max-h-[195px] overflow-y-auto'
                     : ''
               }`}
             >
@@ -2289,46 +2361,54 @@ export function App() {
                     </button>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div
+                    className={
+                      isLandscape
+                        ? 'grid grid-cols-[1.35fr_1fr_1fr] gap-1.5 items-stretch'
+                        : 'space-y-1.5'
+                    }
+                  >
                     {/* Option 1: Send Scout */}
-                    <div className="rounded-xl bg-[#162024]/90 border border-[#E8AD55]/45 p-2 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="text-xs font-bold text-[#F1EDE2]">1. Send Scout</span>
-                        {eligibleScouts.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1">
-                            {eligibleScouts.map((sc) => {
-                              const picked = effectiveScout?.id === sc.id;
-                              return (
-                                <button
-                                  key={sc.id}
-                                  type="button"
-                                  data-testid={`scout-pick-${sc.name.toLowerCase()}`}
-                                  onClick={() => {
-                                    sound.unlock();
-                                    sound.play('click');
-                                    setSelectedScoutId(sc.id);
-                                  }}
-                                  className={`min-h-[44px] px-3 rounded-lg text-[11px] font-bold border transition ${
-                                    picked
-                                      ? 'bg-[#E8AD55] text-[#11191C] border-[#F6CA80]'
-                                      : 'bg-[#26363B] text-[#AEC0C1] border-[#3E5056] hover:text-[#F1EDE2]'
-                                  }`}
-                                >
-                                  {sc.name}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
+                    <div className="rounded-xl bg-[#162024]/90 border border-[#E8AD55]/45 p-2 flex flex-col justify-between gap-1.5">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="text-xs font-bold text-[#F1EDE2]">1. Send Scout</span>
+                          {eligibleScouts.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {eligibleScouts.map((sc) => {
+                                const picked = effectiveScout?.id === sc.id;
+                                return (
+                                  <button
+                                    key={sc.id}
+                                    type="button"
+                                    data-testid={`scout-pick-${sc.name.toLowerCase()}`}
+                                    onClick={() => {
+                                      sound.unlock();
+                                      sound.play('click');
+                                      setSelectedScoutId(sc.id);
+                                    }}
+                                    className={`min-h-[44px] px-2.5 rounded-lg text-[11px] font-bold border transition ${
+                                      picked
+                                        ? 'bg-[#E8AD55] text-[#11191C] border-[#F6CA80]'
+                                        : 'bg-[#26363B] text-[#AEC0C1] border-[#3E5056] hover:text-[#F1EDE2]'
+                                    }`}
+                                  >
+                                    {sc.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                          Paused chore:{' '}
+                          <strong className="text-[#F1A543]">
+                            {scoutImpact?.pausedChore ?? 'Camp chores'}
+                          </strong>{' '}
+                          · Reward: Shortcut trail ({scoutImpact?.speedGain ?? '+22% trail speed'}) +
+                          track {fl.missingFriendName ?? 'missing friend'}.
+                        </p>
                       </div>
-                      <p className="text-[11px] text-[#AEC0C1] leading-snug">
-                        Paused chore:{' '}
-                        <strong className="text-[#F1A543]">
-                          {scoutImpact?.pausedChore ?? 'Camp chores'}
-                        </strong>{' '}
-                        · Reward: Shortcut trail ({scoutImpact?.speedGain ?? '+22% trail speed'}) +
-                        track {fl.missingFriendName ?? 'missing friend'}.
-                      </p>
                       <button
                         type="button"
                         disabled={!effectiveScout}
@@ -2356,12 +2436,12 @@ export function App() {
                         showToast(msg, true);
                         forceUiSync();
                       }}
-                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#65B5CE]/50 hover:border-[#65B5CE] p-2.5 transition"
+                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#65B5CE]/50 hover:border-[#65B5CE] p-2.5 flex flex-col justify-between transition"
                     >
                       <div className="text-xs font-bold text-[#F1EDE2]">
                         2. Make Camp a Beacon
                       </div>
-                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-0.5">
+                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-1">
                         +1 bed &amp; +1.8 meals/day upkeep · Reward:{' '}
                         <strong className="text-[#71BD88]">
                           {fl.strangerName ?? 'Traveler'} joins &amp; lights crossroads lamp
@@ -2379,12 +2459,12 @@ export function App() {
                         showToast(msg, true);
                         forceUiSync();
                       }}
-                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#AEC0C1]/30 hover:border-[#E8AD55] p-2.5 transition"
+                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#AEC0C1]/30 hover:border-[#E8AD55] p-2.5 flex flex-col justify-between transition"
                     >
                       <div className="text-xs font-bold text-[#F1EDE2]">
                         3. Mark for Tomorrow
                       </div>
-                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-0.5">
+                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-1">
                         Crew stays home to finish shelter · {fl.strangerName ?? 'Traveler'} searches
                         river solo
                       </div>
@@ -2717,7 +2797,9 @@ export function App() {
             <div
               role="alert"
               data-testid="critical-triage-banner"
-              className="pointer-events-auto w-full max-w-xl rounded-2xl bg-[#4A141A]/95 border-2 border-[#F08076] text-white px-3 py-2 shadow-2xl space-y-1.5"
+              className={`pointer-events-auto w-full rounded-2xl bg-[#4A141A]/95 border-2 border-[#F08076] text-white px-3 py-2 shadow-2xl space-y-1.5 ${
+                isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-xl'
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -2826,7 +2908,12 @@ export function App() {
 
         {/* Fallback critical blood loss alert only if criticalTriage did not fire */}
         {!criticalTriage && critical && !anyFullModalOpen && (
-          <div role="alert" className="pointer-events-auto flex gap-2 items-center max-w-full rounded-xl bg-[#421C22] border border-[#F08076] text-white text-xs px-2 py-1">
+          <div
+            role="alert"
+            className={`pointer-events-auto flex gap-2 items-center rounded-xl bg-[#421C22] border border-[#F08076] text-white text-xs px-2 py-1 ${
+              isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-full'
+            }`}
+          >
             <button type="button" className="min-h-[44px] px-2 text-left font-bold"
               onClick={() => { jumpToTile(critical.x, critical.y); setProfileModal({ pawnId: critical.id, tab: 'health' }); }}>
               {critical.name} · {Math.ceil(critical.hp)} HP · Bleeding
@@ -2846,7 +2933,11 @@ export function App() {
             : downedColonists;
           if (extraDowned.length === 0) return null;
           return (
-            <div className="pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl max-w-full overflow-x-auto">
+            <div
+              className={`pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl overflow-x-auto ${
+                isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-full'
+              }`}
+            >
               <HeartPulse className="w-4 h-4 text-[#F08076] shrink-0 animate-pulse" />
               {extraDowned.map((d) => (
                 <button
@@ -2871,7 +2962,9 @@ export function App() {
           <section
             data-testid="post-raid-proposal-chip"
             aria-label="Post-raid proposal"
-            className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55] px-3 py-2.5 shadow-2xl space-y-2 text-xs"
+            className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55] px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+              isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-xl'
+            }`}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
@@ -2946,8 +3039,10 @@ export function App() {
           <section
             data-testid="story-prototype-bed-jacket-card"
             aria-label="Jacket on Empty Bed"
-            className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/85 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
-              isLandscape ? 'max-h-[124px] overflow-y-auto' : ''
+            className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/85 shadow-2xl space-y-2 text-xs ${
+              isLandscape
+                ? 'max-w-[min(42rem,calc(100vw-112px))] px-3 pt-2 pb-3.5 max-h-[195px] overflow-y-auto'
+                : 'max-w-xl px-3 py-2.5'
             }`}
           >
             <div className="flex items-start justify-between gap-2">
@@ -3019,8 +3114,10 @@ export function App() {
           <section
             data-testid="story-prototype-offbeat-signal-card"
             aria-label="Off-Beat River Signal"
-            className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#65B5CE]/85 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
-              isLandscape ? 'max-h-[124px] overflow-y-auto' : ''
+            className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#65B5CE]/85 shadow-2xl space-y-2 text-xs ${
+              isLandscape
+                ? 'max-w-[min(42rem,calc(100vw-112px))] px-3 pt-2 pb-3.5 max-h-[195px] overflow-y-auto'
+                : 'max-w-xl px-3 py-2.5'
             }`}
           >
             <div className="flex items-start justify-between gap-2">
@@ -3112,7 +3209,9 @@ export function App() {
         {pendingReciprocityOffer && !criticalTriage && !anyFullModalOpen && (
           <div
             data-testid="reciprocity-offer-chip"
-            className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-1.5 shadow-xl flex flex-wrap items-center justify-between gap-2 text-xs"
+            className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-1.5 shadow-xl flex flex-wrap items-center justify-between gap-2 text-xs ${
+              isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-xl'
+            }`}
           >
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <Heart className="w-4 h-4 text-[#E8AD55] shrink-0" />
@@ -3163,9 +3262,11 @@ export function App() {
         {isTacticalMode && (
           <div
             data-testid="tactical-raid-bar"
-            className="pointer-events-auto flex items-center gap-1.5 rim-panel rounded-xl px-2 py-1.5 border border-[#E56358]/80 shadow-xl max-w-full overflow-x-auto"
+            className={`pointer-events-auto flex items-center gap-1.5 rim-panel rounded-xl px-2 py-1.5 border border-[#E56358]/80 shadow-xl overflow-x-auto ${
+              isInspectorOpenInLandscape ? 'self-start max-w-[calc(100%-344px)]' : 'max-w-full'
+            }`}
           >
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 text-xs font-bold text-[#F08076] rim-display uppercase tracking-wider">
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 text-xs font-bold text-[#F08076] rim-display uppercase tracking-wider shrink-0">
               <ShieldAlert className="w-4 h-4" />
               {hostiles.length > 0 ? `Combat (${hostiles.length})` : 'Drafted'}
             </span>
@@ -3298,11 +3399,25 @@ export function App() {
               {buildCat === 'prefab'
                 ? ROOM_PREFABS.map((pf) => {
                     const isAct = activeTool.category === 'prefab' && activeTool.prefab === pf.id;
+                    const cost = prefabCost(pf);
                     return (
                       <button
                         key={pf.id}
                         type="button"
-                        onClick={() => handleSelectTool({ category: 'prefab', prefab: pf.id }, 'build')}
+                        onClick={() => {
+                          handleSelectTool({ category: 'prefab', prefab: pf.id }, 'build');
+                          const shortage = (Object.entries(cost) as Array<[ResourceType, number]>).find(
+                            ([res, req]) => Math.floor(state.resources[res] ?? 0) < (req ?? 0)
+                          );
+                          if (shortage) {
+                            const [res, req] = shortage;
+                            const have = Math.floor(state.resources[res] ?? 0);
+                            showToast(
+                              `Need ${req} ${RESOURCE_META[res]?.label ?? res} (have ${have}) for ${pf.shortName}.`,
+                              false
+                            );
+                          }
+                        }}
                         className={`min-h-[54px] px-3 py-1.5 rounded-xl border text-left shrink-0 transition ${
                           isAct
                             ? 'bg-[#E8AD55]/25 border-[#E8AD55] text-[#F1EDE2]'
@@ -3313,7 +3428,7 @@ export function App() {
                         <div className="text-[11px] text-[#AEC0C1]">
                           {pf.width}×{pf.height}
                         </div>
-                        <ResourceCostPills cost={prefabCost(pf)} available={state.resources} compact />
+                        <ResourceCostPills cost={cost} available={state.resources} compact />
                       </button>
                     );
                   })
@@ -3854,8 +3969,8 @@ export function App() {
             </h2>
             <p className="text-xs text-[#AEC0C1]">
               {state.victory
-                ? `Survived ${state.day} days across Drift-7, repelled ${state.raidsDefeated} assaults, and ignited the Orbital Launch Drive. Your colony legacy has been archived!`
-                : `Your settlers fought bravely for ${state.day} days and defeated ${state.raidsDefeated} raids. Their chronicle has been preserved in your Colony Legacy archive.`}
+                ? `Survived ${state.day} ${state.day === 1 ? 'day' : 'days'} across Drift-7, repelled ${state.raidsDefeated} ${state.raidsDefeated === 1 ? 'assault' : 'assaults'}, and ignited the Orbital Launch Drive. Your colony legacy has been archived!`
+                : `Your settlers fought bravely for ${state.day} ${state.day === 1 ? 'day' : 'days'} and defeated ${state.raidsDefeated} ${state.raidsDefeated === 1 ? 'raid' : 'raids'}. Their chronicle has been preserved in your Colony Legacy archive.`}
             </p>
             <div className="flex flex-col sm:flex-row gap-2 pt-2">
               {state.victory && (

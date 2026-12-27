@@ -326,7 +326,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const portrait = (
     <CharacterPortraitSVG
       pawn={pawn}
-      size={56}
+      size={isLandscape ? 40 : 56}
       hasHostiles={hasHostiles}
       isRally={isRally}
       memorial={pawn.dead}
@@ -336,13 +336,15 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   return (
     <div
       className={`${
-        isLandscape ? 'w-[272px] p-2.5' : 'w-full max-w-[420px] p-3'
-      } max-h-[calc(100vh-140px)] overflow-y-auto no-scrollbar rim-panel rounded-2xl text-[#F1EDE2] pointer-events-auto`}
+        isLandscape
+          ? 'w-[272px] p-2 max-h-[calc(100dvh-118px)]'
+          : 'w-full max-w-[420px] p-3 max-h-[calc(100dvh-140px)]'
+      } overflow-y-auto no-scrollbar rim-panel rounded-2xl text-[#F1EDE2] pointer-events-auto`}
       role="region"
       aria-label={`Quick inspector for ${pawn.name}`}
     >
       {/* Top Row: Portrait, Identity, Pin & Close */}
-      <div className="flex items-start gap-2.5">
+      <div className="flex items-start gap-2">
         {isColony ? (
           <button
             type="button"
@@ -358,12 +360,12 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
         <div className="min-w-0 flex-1 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <h3 className="rim-display text-base font-bold text-[#F1EDE2] leading-tight truncate">
+            <h3 className={`rim-display ${isLandscape ? 'text-sm' : 'text-base'} font-bold text-[#F1EDE2] leading-tight truncate`}>
               {pawn.name}
             </h3>
             {isMayor && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/50 text-[#E8AD55] text-[11px] font-bold leading-none"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/50 text-[#E8AD55] text-[10px] font-bold leading-none"
                 title="Elected Colony Mayor"
               >
                 <Crown className="w-3 h-3" />
@@ -371,30 +373,29 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               </span>
             )}
             {pawn.age !== undefined && (
-              <span className="text-[11px] text-[#AEC0C1] rf-nums font-medium">
+              <span className="text-[10px] text-[#AEC0C1] rf-nums font-medium">
                 Age {pawn.age}
               </span>
             )}
           </div>
 
-          <div className="text-[11px] text-[#AEC0C1] truncate mt-0.5">
-            {wildlifeIdentity(pawn) || pawn.backstory ||
-              (pawn.faction === 'raider'
-                ? 'Hostile Raider'
-                : pawn.faction === 'trader'
-                  ? 'Caravan Merchant'
-                  : pawn.faction === 'visitor'
-                    ? 'Frontier Traveler'
-                    : pawn.faction === 'pet'
-                      ? 'Colony Companion'
-                      : 'Frontier Settler')}
-          </div>
-
-          <div className="flex items-center gap-1.5 flex-wrap mt-1">
-            {pawn.trait && (
+          <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+            <span className="text-[11px] text-[#AEC0C1] truncate">
+              {wildlifeIdentity(pawn) || pawn.backstory ||
+                (pawn.faction === 'raider'
+                  ? 'Hostile Raider'
+                  : pawn.faction === 'trader'
+                    ? 'Caravan Merchant'
+                    : pawn.faction === 'visitor'
+                      ? 'Frontier Traveler'
+                      : pawn.faction === 'pet'
+                        ? 'Colony Companion'
+                        : 'Frontier Settler')}
+            </span>
+            {isLandscape && pawn.trait && (
               <span
                 title={pawn.traitDesc}
-                className={`text-[11px] px-1.5 py-0.5 rounded font-semibold leading-none border ${
+                className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded font-semibold leading-none border ${
                   traitDef?.flaw
                     ? 'bg-[#F1A543]/15 text-[#F1A543] border-[#F1A543]/40'
                     : 'bg-[#26363B] text-[#E8AD55] border-[#E8AD55]/35'
@@ -403,20 +404,37 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 {pawn.trait}
               </span>
             )}
-            {primaryRoleLabel && !isLandscape && (
-              <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#26363B] text-[#AEC0C1] border border-white/10 font-medium leading-none">
-                {primaryRoleLabel}
-              </span>
-            )}
-            {pawn.drafted && pawn.inCover && (
-              <span
-                className="text-[11px] px-1.5 py-0.5 rounded bg-[#65B5CE]/20 text-[#65B5CE] border border-[#65B5CE]/45 font-semibold leading-none"
-                title="In Ballistic Cover"
-              >
-                In Cover
-              </span>
-            )}
           </div>
+
+          {!isLandscape && (
+            <div className="flex items-center gap-1.5 flex-wrap mt-1">
+              {pawn.trait && (
+                <span
+                  title={pawn.traitDesc}
+                  className={`text-[11px] px-1.5 py-0.5 rounded font-semibold leading-none border ${
+                    traitDef?.flaw
+                      ? 'bg-[#F1A543]/15 text-[#F1A543] border-[#F1A543]/40'
+                      : 'bg-[#26363B] text-[#E8AD55] border-[#E8AD55]/35'
+                  }`}
+                >
+                  {pawn.trait}
+                </span>
+              )}
+              {primaryRoleLabel && (
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#26363B] text-[#AEC0C1] border border-white/10 font-medium leading-none">
+                  {primaryRoleLabel}
+                </span>
+              )}
+              {pawn.drafted && pawn.inCover && (
+                <span
+                  className="text-[11px] px-1.5 py-0.5 rounded bg-[#65B5CE]/20 text-[#65B5CE] border border-[#65B5CE]/45 font-semibold leading-none"
+                  title="In Ballistic Cover"
+                >
+                  In Cover
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0 -mr-1 -mt-1">
@@ -448,12 +466,18 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       </div>
 
       {/* Live Expression & Current Activity */}
-      <div className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#11191C]/80 border border-white/10 flex items-center justify-between gap-2">
+      <div className="mt-1.5 px-2.5 py-1.5 rounded-xl bg-[#11191C]/80 border border-white/10 flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold text-[#65B5CE] shrink-0">
           {expressionLabel}
         </span>
-        <span className={`text-[11px] text-[#F1EDE2] font-medium ${journey ? 'text-right' : 'truncate'}`}>
-          {journey?.summary ?? (pawn.faction === 'wildlife' && pawn.job.label === 'Grazing' && pawn.path.length ? 'Roaming' : restJobLabel(pawn))}
+        <span className="text-[11px] text-[#F1EDE2] font-medium truncate">
+          {isAway
+            ? journey?.isScout
+              ? 'Scouting Trail'
+              : 'On Expedition'
+            : pawn.faction === 'wildlife' && pawn.job.label === 'Grazing' && pawn.path.length
+              ? 'Roaming'
+              : restJobLabel(pawn)}
         </span>
       </div>
 
@@ -470,11 +494,11 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         </button>
       )}
 
-      {/* Away Expedition / Scouting Destination & ETA Pill */}
+      {/* Away Expedition / Scouting Destination & ETA Pill (shown cleanly once) */}
       {isAway && (
         <div
           data-testid="inspector-away-status"
-          className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#65B5CE]/15 border border-[#65B5CE]/45 flex items-center justify-between gap-2 text-[11px]"
+          className="mt-1.5 px-2.5 py-1.5 rounded-xl bg-[#65B5CE]/15 border border-[#65B5CE]/45 flex items-center justify-between gap-2 text-[11px]"
           role="status"
         >
           <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC] min-w-0">
@@ -488,7 +512,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       {/* Single Most Urgent Concern Pill */}
       {concern && (
         <div
-          className={`mt-2 px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 text-[11px] font-semibold ${
+          className={`mt-1.5 px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 text-[11px] font-semibold ${
             concern.severity === 'danger'
               ? 'bg-[#B9382F]/25 border-[#E56358]/60 text-[#F08076]'
               : 'bg-[#F1A543]/15 border-[#F1A543]/50 text-[#F1A543]'
@@ -504,7 +528,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       {criticalHelperInfo && (
         <div
           data-testid="inspector-helper-highlight"
-          className="mt-2 px-2.5 py-1.5 rounded-xl bg-[#162624]/90 border border-[#71BD88]/50 flex items-center justify-between gap-2 text-[11px]"
+          className="mt-1.5 px-2.5 py-1.5 rounded-xl bg-[#162624]/90 border border-[#71BD88]/50 flex items-center justify-between gap-2 text-[11px]"
           role="status"
         >
           <span className="flex items-center gap-1.5 min-w-0 text-[#F1EDE2] font-semibold">
@@ -530,7 +554,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
       )}
 
       {/* Compact HP & Mood Bars */}
-      <div className={`mt-2 grid ${isColony ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
+      <div className={`mt-1.5 grid ${isColony ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
         <div className="bg-[#11191C]/65 rounded-xl px-2 py-1.5 border border-white/5">
           <div className="flex items-center justify-between text-[11px] mb-1">
             <span className="flex items-center gap-1 text-[#AEC0C1] font-medium">
@@ -570,7 +594,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Equipped Weapon Badge (P0-03: NO free weapon dropdown — links to Full Profile -> Gear) */}
       {(isColony || pawn.faction === 'raider' || isVisitorOrTrader) && (
-        <div className="mt-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#26363B]/75 border border-white/10">
+        <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-0.5 min-h-[44px] rounded-xl bg-[#26363B]/75 border border-white/10">
           <div className="flex items-center gap-1.5 min-w-0">
             <Swords className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
             <span className="text-[11px] font-semibold text-[#F1EDE2] truncate">
@@ -589,7 +613,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             <button
               type="button"
               onClick={() => onOpenFullProfile(pawn.id, 'gear')}
-              className="text-[11px] font-semibold text-[#E8AD55] hover:underline shrink-0 py-0.5"
+              className="min-h-[44px] px-2 -mr-1.5 rounded-lg inline-flex items-center text-[11px] font-semibold text-[#E8AD55] hover:underline shrink-0"
               title="Equip owned armory stock or craft weapons in Full Profile → Gear"
             >
               Armory &rarr;
@@ -600,7 +624,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Colony Pawn Actions (>=44px touch targets; Locate ONLY shown when pawn is on the map) */}
       {isColony && !pawn.dead && (
-        <div className="mt-2.5 space-y-1.5">
+        <div className="mt-2 space-y-1.5">
           {isAway ? (
             <div className={`grid ${journey && !journey.isScout && onOpenWorld ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
               <button
@@ -623,14 +647,12 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 </button>
               )}
             </div>
-          ) : (
-            <div className={`grid ${isLandscape ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5`}>
+          ) : isLandscape ? (
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onOpenFullProfile(pawn.id)}
-                className={`${
-                  isLandscape ? 'col-span-3' : 'col-span-2'
-                } min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition`}
+                className="flex-1 min-w-0 min-h-[44px] px-2 rounded-xl rim-btn-brass rim-display text-[11px] font-bold uppercase tracking-wide whitespace-nowrap flex items-center justify-center transition"
               >
                 Full Profile
               </button>
@@ -638,9 +660,38 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 type="button"
                 onClick={handleToggleDraft}
                 disabled={pawn.downed}
-                className={`${
-                  isLandscape ? 'col-span-2' : 'col-span-1'
-                } min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                className={`shrink-0 min-h-[44px] px-2.5 rounded-xl text-[11px] font-bold whitespace-nowrap flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                  pawn.drafted
+                    ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
+                    : 'rim-btn-steel'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                <span>{pawn.drafted ? 'Undraft' : 'Draft'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onLocate(pawn.x, pawn.y)}
+                aria-label={`Locate ${pawn.name}`}
+                className="shrink-0 min-h-[44px] min-w-[44px] rounded-xl rim-btn-steel flex items-center justify-center transition"
+              >
+                <MapPin className="w-4 h-4 text-[#E8AD55] shrink-0" />
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onOpenFullProfile(pawn.id)}
+                className="col-span-2 min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
+              >
+                Full Profile
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleDraft}
+                disabled={pawn.downed}
+                className={`col-span-1 min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
                   pawn.drafted
                     ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
                     : 'rim-btn-steel'
@@ -656,7 +707,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 className="col-span-1 min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
               >
                 <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-                {!isLandscape && <span>Locate</span>}
+                <span>Locate</span>
               </button>
             </div>
           )}

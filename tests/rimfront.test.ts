@@ -96,6 +96,7 @@ import {
   resolveOffBeatSignalChoice,
   stepEarlyPrototypes,
 } from '../src/game/story/earlyPrototypes';
+import { extractRealStoryMoments } from '../src/game/story/chronicle';
 import {
   actOnRiverLead,
   callRexToPawn,
@@ -104,6 +105,7 @@ import {
   getScoutChoreImpact,
   placePortableLamp,
   settleRiverLight,
+  stepFirstLight,
   triggerLampBlink,
 } from '../src/game/story/firstLight';
 import { GameState, Pawn, ResourceType, TechId } from '../src/game/types';
@@ -4640,6 +4642,311 @@ function suite35EarlyStoryPrototypes(): string {
   });
 }
 
+// ===========================================================================
+// SUITE 36: Raid Balance, Off-Map Attribution, Parley Count Sync & Copy Polish
+// ===========================================================================
+function suite36RaidBalanceOffMapAttributionAndCopyPolish(): string {
+  return withSeededRandom(3601, () => {
+    // -----------------------------------------------------------------------
+    // 1. Off-map colonist does NOT receive "survived the attack" / Colony Defense
+    //    credit when a raid at camp finishes, while at-camp defenders DO.
+    // -----------------------------------------------------------------------
+    const sAttr = createCleanState('Attr Watch', 'temperate', 'classic', 'crashlanded');
+    sAttr.nextEventAt = 99999;
+    clearTileArea(sAttr, 0, 0, sAttr.width - 1, sAttr.height - 1);
+    const colsAttr = sAttr.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    assert(colsAttr.length >= 3, 'Suite 36 requires at least 3 starting colonists');
+
+    const [defenderA, defenderB, awayScout] = colsAttr;
+    defenderA.x = 12.5;
+    defenderA.y = 14.5;
+    defenderA.drafted = true;
+    defenderA.attackCooldown = 100;
+    defenderA.memories = [];
+
+    defenderB.x = 13.5;
+    defenderB.y = 15.5;
+    defenderB.drafted = true;
+    defenderB.attackCooldown = 100;
+    defenderB.memories = [];
+
+    awayScout.awayOnExpeditionId = 'first_light_scout';
+    awayScout.drafted = false;
+    awayScout.memories = [];
+    awayScout.thoughts = [];
+
+    const loneRaider: Pawn = {
+      ...createColonist(20.5, 14.5, 1, 'fists', new Set()),
+      name: 'Rask',
+      faction: 'raider',
+      attackCooldown: 100,
+      hasArmor: false,
+    };
+    sAttr.pawns.push(loneRaider);
+
+    sAttr.projectiles.push({
+      id: 'shot_suite36_attr',
+      x: loneRaider.x - 0.5,
+      prevX: loneRaider.x - 0.5,
+      y: loneRaider.y,
+      prevY: loneRaider.y,
+      vx: 24,
+      vy: 0,
+      life: 1,
+      targetX: loneRaider.x,
+      targetY: loneRaider.y,
+      sourceFaction: 'colony',
+      sourceId: defenderA.id,
+      color: '#fff',
+      damage: 180,
+    });
+    withRandomSequence([0.85], () => {
+      stepSimulation(sAttr, 0.04);
+    });
+
+    assertEqual(loneRaider.dead, true, 'Camp raider must be defeated to trigger finishDefense');
+    assert(
+      (defenderA.memories ?? []).some((m) => m.kind === 'raid_survived'),
+      'At-camp shooter defender must receive raid_survived memory'
+    );
+    assert(
+      (defenderB.memories ?? []).some(
+        (m) => m.kind === 'raid_survived' && m.summary.includes('survived the attack')
+      ),
+      'At-camp fellow defender must receive "survived the attack" memory'
+    );
+    assert(
+      !(awayScout.memories ?? []).some(
+        (m) => m.kind === 'raid_survived' || m.summary.includes('survived the attack')
+      ),
+      'Off-map colonist (awayOnExpeditionId set) must NOT receive raid_survived or "survived the attack" memory'
+    );
+    assert(
+      !(awayScout.thoughts ?? []).some((t) => t.id === 'raid_won'),
+      'Off-map colonist must NOT receive raid_won thought'
+    );
+    const momentsAttr = extractRealStoryMoments(sAttr);
+    const defenseMomentsForAway = momentsAttr.filter(
+      (m) =>
+        m.tags.includes('raid_survived') &&
+        (m.actorIds.includes(awayScout.id) || m.detail.includes(`${awayScout.name} survived the attack`))
+    );
+    assertEqual(
+      defenseMomentsForAway.length,
+      0,
+      'Off-map colonist must NOT appear in Chronicle raid_survived / defense moments'
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. Day 5 starter camp raid balance & Parley raiderCount exact sync
+    // -----------------------------------------------------------------------
+    const sDay5 = createCleanState('Day5 Starter', 'temperate', 'classic', 'crashlanded');
+    sDay5.day = 5;
+    sDay5.nextEventAt = 99999;
+    sDay5.shipLaunch.active = false;
+    sDay5.resources.silver = 250;
+    sDay5.pendingRaidNegotiation = null;
+    clearTileArea(sDay5, 0, 0, sDay5.width - 1, sDay5.height - 1);
+
+    // 2 colonists at camp + 1 away scouting -> 2 living camp colonists, 0 turrets
+    const day5Cols = sDay5.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    day5Cols[0].x = 18.5;
+    day5Cols[0].y = 18.5;
+    day5Cols[1].x = 19.5;
+    day5Cols[1].y = 18.5;
+    for (let i = 2; i < day5Cols.length; i++) {
+      day5Cols[i].awayOnExpeditionId = 'first_light_scout';
+    }
+
+    triggerStorytellerEvent(sDay5, 'raid');
+    const day5Hostiles = sDay5.pawns.filter(
+      (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+    );
+    assert(
+      day5Hostiles.length >= 1 && day5Hostiles.length <= 3,
+      `Day 5 starter camp (2 camp colonists, 0 turrets) must spawn <= 3 raiders (got ${day5Hostiles.length})`
+    );
+    const day5Automatons = day5Hostiles.filter(
+      (p) =>
+        p.trait === 'Automaton' ||
+        p.name === 'Drift Strider' ||
+        p.factionId === 'mechanoid_hive'
+    );
+    assertEqual(
+      day5Automatons.length,
+      0,
+      'Day 5 starter camp must spawn 0 Automatons'
+    );
+    assert(
+      !(sDay5.alerts[0]?.title ?? '').includes('Automaton'),
+      'Day 5 starter raid alert must NOT say Automaton'
+    );
+    assert(
+      sDay5.pendingRaidNegotiation != null,
+      'Day 5 raid with >= 45 silver must create pendingRaidNegotiation'
+    );
+    assertEqual(
+      sDay5.pendingRaidNegotiation!.raiderCount,
+      day5Hostiles.length,
+      'Day 5 pendingRaidNegotiation.raiderCount must equal exact living hostiles count'
+    );
+
+    // Day 8+ late-game check: Automaton spawns AND Parley raiderCount matches total living hostiles (incl. Automaton)
+    const sDay8 = createCleanState('Day8 Late', 'temperate', 'classic', 'crashlanded');
+    sDay8.day = 8;
+    sDay8.nextEventAt = 99999;
+    sDay8.shipLaunch.active = false;
+    sDay8.resources.silver = 300;
+    sDay8.pendingRaidNegotiation = null;
+    clearTileArea(sDay8, 0, 0, sDay8.width - 1, sDay8.height - 1);
+    for (const c of sDay8.pawns) {
+      if (c.faction === 'colony') {
+        c.x = 18.5;
+        c.y = 18.5;
+      }
+    }
+    triggerStorytellerEvent(sDay8, 'raid');
+    const day8Hostiles = sDay8.pawns.filter(
+      (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed
+    );
+    const day8Automatons = day8Hostiles.filter(
+      (p) => p.trait === 'Automaton' || p.name === 'Drift Strider'
+    );
+    assertEqual(day8Automatons.length, 1, 'Day 8 raid must include 1 Automaton (Drift Strider)');
+    assert(sDay8.pendingRaidNegotiation != null, 'Day 8 raid with >= 45 silver must create pendingRaidNegotiation');
+    assertEqual(
+      sDay8.pendingRaidNegotiation!.raiderCount,
+      day8Hostiles.length,
+      'Day 8 pendingRaidNegotiation.raiderCount must include Automaton and match exact living hostiles count'
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. Post-Raid Proposal quote starts with an uppercase letter ("Our medic...")
+    // -----------------------------------------------------------------------
+    const sProp = createCleanState('Medic Quote', 'temperate', 'classic', 'crashlanded');
+    sProp.nextEventAt = 99999;
+    sProp.postRaidProposal = null;
+    clearTileArea(sProp, 0, 0, sProp.width - 1, sProp.height - 1);
+    const propCols = sProp.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    const propShooter = propCols[0];
+    const propMedic = propCols[1];
+    propShooter.x = 12.5;
+    propShooter.y = 16.5;
+    propShooter.hp = propShooter.maxHp;
+    propShooter.bleeding = 0;
+    propShooter.roles.doctor = false;
+    propShooter.drafted = true;
+    propShooter.attackCooldown = 100;
+
+    propMedic.x = 13.5;
+    propMedic.y = 17.5;
+    propMedic.roles.doctor = true;
+    propMedic.hp = 45;
+    propMedic.maxHp = 100;
+    propMedic.bleeding = 1.2;
+    propMedic.drafted = true;
+    propMedic.attackCooldown = 100;
+
+    for (let i = 2; i < propCols.length; i++) {
+      propCols[i].hp = propCols[i].maxHp;
+      propCols[i].bleeding = 0;
+      propCols[i].roles.doctor = false;
+    }
+
+    const propRaider: Pawn = {
+      ...createColonist(21.5, 16.5, 1, 'fists', new Set()),
+      name: 'Korr',
+      faction: 'raider',
+      attackCooldown: 100,
+      hasArmor: false,
+    };
+    sProp.pawns.push(propRaider);
+    sProp.projectiles.push({
+      id: 'shot_suite36_prop',
+      x: propRaider.x - 0.5,
+      prevX: propRaider.x - 0.5,
+      y: propRaider.y,
+      prevY: propRaider.y,
+      vx: 24,
+      vy: 0,
+      life: 1,
+      targetX: propRaider.x,
+      targetY: propRaider.y,
+      sourceFaction: 'colony',
+      sourceId: propShooter.id,
+      color: '#fff',
+      damage: 180,
+    });
+    withRandomSequence([0.85], () => {
+      stepSimulation(sProp, 0.04);
+    });
+
+    assert(sProp.postRaidProposal != null, 'Defeating raid with wounded medic must create postRaidProposal');
+    assertEqual(
+      sProp.postRaidProposal!.issueKind,
+      'injured_medic',
+      'Post-raid proposal with no damaged structures and wounded medic must be injured_medic'
+    );
+    const quoteMatch = sProp.postRaidProposal!.issueSummary.match(/:\s*"(.+)"$/);
+    assert(quoteMatch != null && quoteMatch[1].length > 0, 'Post-raid issueSummary must contain quoted speech');
+    const quoteText = quoteMatch![1];
+    assert(
+      /^[A-Z]/.test(quoteText),
+      `Post-raid proposal quote must start with an uppercase letter (got "${quoteText}")`
+    );
+    assert(
+      quoteText.startsWith('Our medic '),
+      `Wounded medic post-raid proposal quote must start with "Our medic " (got "${quoteText}")`
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. First Light Sora Beat 4 text has no "))" or " ." typo
+    // -----------------------------------------------------------------------
+    const sFL = createInitialGameState(
+      'First Light Copy',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    sFL.nextEventAt = 99999;
+    const fl = sFL.firstLight!;
+    assert(fl && fl.enabled, 'First Light state must be enabled');
+    // Advance cleanly into Beat 4 (stranger_choice) and trigger Sora's helpful deed
+    fl.stage = 'signal_reply';
+    fl.signalTriggeredAt = sFL.gameTime - 30;
+    stepFirstLight(sFL, 0.5);
+    assertEqual(fl.stage, 'stranger_choice', 'First Light must enter stranger_choice stage');
+    // Let Sora arrive / time-complete the helpful deed
+    sFL.gameTime += 50;
+    stepFirstLight(sFL, 0.5);
+    assertEqual(fl.strangerHelpfulDeedDone, true, 'Sora must perform helpful deed in Beat 4');
+    const deedLabel = fl.strangerHelpfulDeedLabel ?? '';
+    assert(deedLabel.length > 0, 'strangerHelpfulDeedLabel must be populated');
+    assert(
+      !deedLabel.includes('(') && !deedLabel.includes(')'),
+      `strangerHelpfulDeedLabel must not contain nested parentheses (got "${deedLabel}")`
+    );
+    const renderedBeat4 = `${fl.strangerName ?? 'Sora'} (${deedLabel.toLowerCase()}) — searching for ${fl.missingFriendName ?? 'Talin'}.`;
+    assert(
+      !renderedBeat4.includes('))'),
+      `First Light Beat 4 text must not contain double closing paren "))" (got "${renderedBeat4}")`
+    );
+    assert(
+      !renderedBeat4.includes(' .'),
+      `First Light Beat 4 text must not contain stray space before period " ." (got "${renderedBeat4}")`
+    );
+
+    return (
+      `offMapAttr=clean | day5(raiders=${day5Hostiles.length}, mechs=0, parley=${sDay5.pendingRaidNegotiation!.raiderCount}) | ` +
+      `day8(raiders=${day8Hostiles.length}, mechs=${day8Automatons.length}, parley=${sDay8.pendingRaidNegotiation!.raiderCount}) | ` +
+      `quote="${quoteText.slice(0, 24)}..." | beat4=clean`
+    );
+  });
+}
+
 const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
@@ -4724,6 +5031,7 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   } },
   { name: 'Suite 34 (P0 Echo Migration Unfrozen Crew, P1 Drafted LOS & P1 Reciprocity Parity)', fn: suite34EchoMigrationDraftedLosAndReciprocityParity },
   { name: 'Suite 35 (Section 4 Early Story Prototypes — Jacket on Empty Bed & Off-Beat River Reply)', fn: suite35EarlyStoryPrototypes },
+  { name: 'Suite 36 (Raid Balance, Off-Map Attribution, Parley Count Sync & Copy Polish)', fn: suite36RaidBalanceOffMapAttributionAndCopyPolish },
 ];
 
 export async function runAllTests() {
