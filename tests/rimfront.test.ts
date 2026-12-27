@@ -63,6 +63,15 @@ import {
   saveGame,
   togglePinSaveSlot,
 } from '../src/game/storage';
+import {
+  actOnRiverLead,
+  callRexToPawn,
+  chooseFirstLightPath,
+  customizeFirstLightCamp,
+  getScoutChoreImpact,
+  placePortableLamp,
+  triggerLampBlink,
+} from '../src/game/story/firstLight';
 import { GameState, Pawn, ResourceType, TechId } from '../src/game/types';
 import {
   buildEchoRecordFromState,
@@ -2333,6 +2342,500 @@ function suite16LongHorizonBalancingBenchmark(): string {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 17: First Light 30m Opening Prototype — A/B Isolation, 2 Divergent
+//           Choices from Identical Save, Ignore Path, 1x/3x & Save/Reload
+// ---------------------------------------------------------------------------
+function suite17FirstLightPrototype(): string {
+  resetStorage();
+
+  return withSeededRandom(17071, () => {
+    // =========================================================================
+    // 1. A/B & Scenario Isolation
+    // =========================================================================
+    const classicDefault = createInitialGameState(
+      'Classic Default',
+      'temperate',
+      'classic',
+      'crashlanded'
+    );
+    const classicExplicitOff = createInitialGameState(
+      'Classic Off',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      false
+    );
+    assert(classicDefault.firstLight == null, 'Classic default opening must keep state.firstLight == null');
+    assert(classicExplicitOff.firstLight == null, 'Classic explicit false opening must keep state.firstLight == null');
+    assertEqual(classicExplicitOff.nextEventAt, 70, 'Classic opening preserves original nextEventAt=70');
+    const classicDiscoveredCount = (classicExplicitOff.worldNodes ?? []).filter((n) => n.discovered).length;
+    assert(
+      classicDiscoveredCount >= 4,
+      `Classic opening preserves original multi-node discovery (got ${classicDiscoveredCount})`
+    );
+    for (let i = 0; i < 10; i++) {
+      stepSimulation(classicExplicitOff, 0.1);
+    }
+    assert(
+      classicExplicitOff.firstLight == null,
+      'Classic opening must never initialize firstLight during simulation ticks'
+    );
+
+    // Solo scenarios must NEVER initialize firstLight and NEVER spawn Rex even when firstLightPrototype=true
+    for (const soloScenario of ['naked_brutality', 'rich_explorer'] as const) {
+      const soloState = createInitialGameState(
+        `Solo ${soloScenario}`,
+        'temperate',
+        'classic',
+        soloScenario,
+        undefined,
+        undefined,
+        true
+      );
+      assert(
+        soloState.firstLight == null,
+        `Solo scenario '${soloScenario}' must NEVER initialize firstLight even if firstLightPrototype=true`
+      );
+      const soloPets = soloState.pawns.filter((p) => p.faction === 'pet');
+      assertEqual(
+        soloPets.length,
+        0,
+        `Solo scenario '${soloScenario}' must NEVER spawn Rex (got ${soloPets.length} pets)`
+      );
+    }
+
+    // Drop-Pod Survivors (crashlanded) with firstLightPrototype=true
+    const flState = createInitialGameState(
+      'Drift Haven',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    invalidateColonyIndex();
+    assert(flState.firstLight != null && flState.firstLight.enabled === true, 'crashlanded + firstLightPrototype=true must enable firstLight');
+    assertEqual(flState.firstLight.stage, 'rex_wrench', 'First Light must start in stage rex_wrench');
+    assertEqual(flState.firstLight.rexHasWrench, true, 'First Light must start with rexHasWrench=true');
+    const flRex = flState.pawns.find((p) => p.faction === 'pet' && !p.dead);
+    assert(Boolean(flRex), 'First Light crashlanded colony must spawn Rex');
+
+    const totalNodes = (flState.worldNodes ?? []).length;
+    const flDiscoveredNodes = (flState.worldNodes ?? []).filter((n) => n.discovered);
+    assert(totalNodes >= 7, `Expected full worldNodes graph (>=7 nodes, got ${totalNodes})`);
+    assertEqual(
+      flDiscoveredNodes.length,
+      1,
+      `First Light must keep distant worldNodes fogged (only 1 nearby signal node discovered, not all ${totalNodes})`
+    );
+    assertEqual(
+      flDiscoveredNodes[0].kind,
+      'signal',
+      'The single initially discovered First Light world node must be the nearby signal node'
+    );
+
+    // =========================================================================
+    // 2. Beat 1 Interactive Call vs Full Ignore Path (1x and 3x)
+    // =========================================================================
+    const wrenchOwner =
+      flState.pawns.find((p) => p.id === flState.firstLight!.wrenchOwnerId && !p.dead) ??
+      flState.pawns.find((p) => p.faction === 'colony' && !p.dead)!;
+    assert(Boolean(wrenchOwner), 'Wrench owner colonist must exist');
+    const prevMemories = wrenchOwner.memories?.length ?? 0;
+
+    const callOk = callRexToPawn(flState, wrenchOwner.id);
+    assertEqual(callOk, true, 'callRexToPawn must return true during rex_wrench');
+    assertEqual(flState.firstLight!.rexHasWrench, false, 'callRexToPawn must clear rexHasWrench');
+    assertEqual(flState.firstLight!.rexGreetedById, wrenchOwner.id, 'callRexToPawn must record rexGreetedById');
+    assert(
+      flState.firstLight!.rexGreetingStyle === 'warm' || flState.firstLight!.rexGreetingStyle === 'strict',
+      `callRexToPawn must record rexGreetingStyle (got ${flState.firstLight!.rexGreetingStyle})`
+    );
+    assertEqual(flState.firstLight!.rexOutcome, 'called', 'Calling Rex to wrench owner records rexOutcome=called');
+    const updatedMemories = wrenchOwner.memories ?? [];
+    assert(
+      updatedMemories.length > prevMemories &&
+        updatedMemories.some((m) => /rex/i.test(m.summary) && /wrench/i.test(m.summary)),
+      'callRexToPawn must record a real PawnMemory about Rex returning the wrench'
+    );
+    assertEqual(flState.firstLight!.stage, 'lamp_setup', 'callRexToPawn must advance stage to lamp_setup');
+    const spots = flState.firstLight!.suggestedSpots ?? [];
+    assert(spots.length >= 1, 'lamp_setup must compute real measured suggestedSpots');
+    for (const sp of spots) {
+      const tile = flState.tiles[sp.y]?.[sp.x];
+      assert(Boolean(tile) && tile.terrain !== 'water', `Suggested spot (${sp.x},${sp.y}) must be on dry land`);
+      assert(
+        typeof sp.coverScore === 'number' &&
+          Number.isFinite(sp.coverScore) &&
+          sp.coverScore >= 0 &&
+          typeof sp.sightScore === 'number' &&
+          Number.isFinite(sp.sightScore) &&
+          sp.sightScore >= 0 &&
+          sp.reason.length > 0,
+        `Suggested spot ${sp.id} must carry real measured coverScore/sightScore & reason`
+      );
+    }
+
+    // Separate Full Ignore Colony: never tap Rex, never place lamp, simulate across 1x & 3x
+    const ignoreState = createInitialGameState(
+      'Quiet Drift',
+      'temperate',
+      'classic',
+      'crashlanded',
+      undefined,
+      undefined,
+      true
+    );
+    invalidateColonyIndex();
+    assertEqual(ignoreState.firstLight?.stage, 'rex_wrench', 'Ignore colony starts in rex_wrench');
+
+    // Run 1x simulation ticks past Beat 1 self-return window (32s)
+    ignoreState.speed = 1;
+    for (let i = 0; i < 340 && ignoreState.firstLight!.stage === 'rex_wrench'; i++) {
+      stepSimulation(ignoreState, 0.1);
+    }
+    assertEqual(
+      ignoreState.firstLight!.rexOutcome,
+      'self_returned',
+      'Ignoring Rex must trigger graceful self_returned outcome'
+    );
+    assertEqual(ignoreState.firstLight!.rexHasWrench, false, 'Self-returned Rex must clear rexHasWrench');
+    assertEqual(ignoreState.firstLight!.stage, 'lamp_setup', 'Ignore path advances smoothly to lamp_setup');
+    assertEqual(ignoreState.speed, 1, 'Ignore path must never block/freeze speed controls at 1x');
+    assert(ignoreState.pauseReason == null && !ignoreState.gameOver, 'Ignore path must never lock or penalize player');
+
+    // Verify zero negative First Light penalties on any colonist
+    for (const col of ignoreState.pawns.filter((p) => p.faction === 'colony' && !p.dead)) {
+      const negativeFlThought = col.thoughts.find(
+        (t) => t.id.startsWith('first_light') && t.moodDelta < 0
+      );
+      assert(
+        !negativeFlThought,
+        `Ignore path must apply zero negative First Light mood penalties (found ${negativeFlThought?.id})`
+      );
+    }
+
+    // Switch to 3x speed (still never placing a lamp!) and advance to signal_reply
+    ignoreState.speed = 3;
+    for (let i = 0; i < 360 && ignoreState.firstLight!.stage === 'lamp_setup'; i++) {
+      stepSimulation(ignoreState, 0.1);
+    }
+    assertEqual(
+      ignoreState.firstLight!.stage,
+      'signal_reply',
+      'Full ignore path must gracefully reach signal_reply across 1x/3x without placing a lamp'
+    );
+    assertEqual(ignoreState.firstLight!.lampPlaced, false, 'Ignore path reached signal_reply with lamp still unplaced');
+    assertEqual(ignoreState.speed, 3, 'Ignore path must keep 3x controls unblocked');
+    assert(ignoreState.pauseReason == null, 'Ignore path must have zero forced pauses');
+    for (const p of ignoreState.pawns) {
+      assert(Number.isFinite(p.x) && Number.isFinite(p.y), `Ignore path pawn ${p.id} coords must stay finite`);
+    }
+
+    // =========================================================================
+    // 3. Beat 2 & 3 (Lamp Placement, Relocation, Pennant/Nickname & 1x/3x Blink Mirror)
+    // =========================================================================
+    invalidateColonyIndex();
+    const spot0 = spots[0];
+    const placed1 = placePortableLamp(flState, spot0.x, spot0.y);
+    assertEqual(placed1, true, 'Initial placePortableLamp on suggested spot must succeed');
+    assertEqual(flState.firstLight!.lampPlaced, true, 'lampPlaced must become true');
+    assertEqual(flState.firstLight!.lampX, spot0.x, 'lampX must match first placement');
+    assertEqual(flState.firstLight!.lampY, spot0.y, 'lampY must match first placement');
+    assert(
+      flState.pawns
+        .filter((p) => p.faction === 'colony' && !p.dead)
+        .every((p) => p.thoughts.some((t) => t.id === 'first_light_lamp' && t.moodDelta > 0)),
+      'First lamp placement must grant warm camp lamp mood buff to living colonists'
+    );
+
+    // Relocate Portable Lamp to a second valid tile
+    let secondSpot = spots.find((s) => s.x !== spot0.x || s.y !== spot0.y);
+    if (!secondSpot) {
+      const alt = findNearestWalkable(flState, spot0.x + 2.5, spot0.y + 1.5, 'colony');
+      secondSpot = {
+        id: 'lookout',
+        label: 'Relocated Spot',
+        reason: 'Alternate dry tile',
+        x: Math.floor(alt.x),
+        y: Math.floor(alt.y),
+        coverScore: 0,
+        sightScore: 0,
+      };
+    }
+    const relocated = placePortableLamp(flState, secondSpot.x, secondSpot.y);
+    assertEqual(relocated, true, 'Relocating Portable Lamp to second valid tile must succeed');
+    assertEqual(flState.firstLight!.lampX, secondSpot.x, 'Relocated lampX must update');
+    assertEqual(flState.firstLight!.lampY, secondSpot.y, 'Relocated lampY must update');
+
+    // Customize camp label & banner color
+    const customOk = customizeFirstLightCamp(flState, 'Lantern Rest', '#65B5CE');
+    assertEqual(customOk, true, 'customizeFirstLightCamp must succeed');
+    assertEqual(flState.firstLight!.campLabel, 'Lantern Rest', 'campLabel must be updated to Lantern Rest');
+    assertEqual(flState.firstLight!.campBannerColor, '#65B5CE', 'campBannerColor must be updated to #65B5CE');
+    assertEqual(flState.firstLight!.campCustomized, true, 'campCustomized must become true');
+
+    // Advance from lamp_setup into signal_reply across 1x & 3x ticks
+    flState.speed = 1;
+    for (let i = 0; i < 60 && flState.firstLight!.stage === 'lamp_setup'; i++) {
+      flState.pendingEvent = null;
+      stepSimulation(flState, 0.1);
+    }
+    flState.speed = 3;
+    for (let i = 0; i < 120 && flState.firstLight!.stage === 'lamp_setup'; i++) {
+      flState.pendingEvent = null;
+      stepSimulation(flState, 0.1);
+    }
+    assertEqual(flState.firstLight!.stage, 'signal_reply', 'Placed lamp must advance cleanly into signal_reply');
+    assertEqual(
+      (flState.worldNodes ?? []).filter((n) => n.discovered).length,
+      1,
+      'Entering signal_reply must still keep distant worldNodes fogged (1 discovered)'
+    );
+
+    // Verify 1x and 3x blink exact mirror
+    flState.speed = 1;
+    const blink1Ok = triggerLampBlink(flState, 1);
+    assertEqual(blink1Ok, true, 'triggerLampBlink(state, 1) must succeed in signal_reply');
+    assertEqual(flState.firstLight!.playerBlinkPattern, 1, '1x blink sets playerBlinkPattern=1');
+    assertEqual(flState.firstLight!.replyBlinkPattern, 1, '1x blink mirrors replyBlinkPattern=1');
+    stepSimulation(flState, 0.1);
+
+    flState.speed = 3;
+    const blink3Ok = triggerLampBlink(flState, 3);
+    assertEqual(blink3Ok, true, 'triggerLampBlink(state, 3) must succeed in signal_reply');
+    assertEqual(flState.firstLight!.playerBlinkPattern, 3, '3x blink sets playerBlinkPattern=3');
+    assertEqual(flState.firstLight!.replyBlinkPattern, 3, '3x blink mirrors replyBlinkPattern=3 exactly');
+
+    // =========================================================================
+    // 4. Identical Save -> Two Divergent Choices (send_scout vs camp_beacon)
+    //    + Shortcut +22% Speed + Idempotency + Save/Reload Metadata
+    // =========================================================================
+    // Step smoothly from signal_reply -> stranger_choice -> strangerHelpfulDeedDone
+    for (
+      let i = 0;
+      i < 220 &&
+      (flState.firstLight!.stage !== 'stranger_choice' || !flState.firstLight!.strangerHelpfulDeedDone);
+      i++
+    ) {
+      flState.pendingEvent = null;
+      flState.pendingRaidNegotiation = null;
+      stepSimulation(flState, 0.1);
+    }
+    assertEqual(flState.firstLight!.stage, 'stranger_choice', 'Must advance cleanly to stranger_choice');
+    assertEqual(
+      flState.firstLight!.strangerHelpfulDeedDone,
+      true,
+      'Stranger must complete helpful crate deed before choice snapshot'
+    );
+    assert(
+      Boolean(flState.firstLight!.strangerId) &&
+        flState.pawns.some((p) => p.id === flState.firstLight!.strangerId && p.faction === 'visitor' && !p.dead),
+      'Visiting wayfarer pawn must be present at stranger_choice'
+    );
+
+    // Save exact snapshot to storage and load TWO independent clones
+    const baseSave = saveGame(flState);
+    assertEqual(baseSave.ok, true, 'Saving stranger_choice snapshot must succeed');
+    assert(Boolean(flState.colonyId), 'Saved colony must have colonyId');
+    const sharedColonyId = flState.colonyId!;
+
+    const cloneA = loadSaveSlot(sharedColonyId);
+    const cloneB = loadSaveSlot(sharedColonyId);
+    assert(cloneA !== null && cloneB !== null, 'Both clones must load cleanly from identical saved slot');
+    assert(cloneA !== cloneB, 'Loaded clones must be independent object graphs');
+    assertEqual(cloneA.firstLight?.stage, 'stranger_choice', 'Clone A restored at stranger_choice');
+    assertEqual(cloneB.firstLight?.stage, 'stranger_choice', 'Clone B restored at stranger_choice');
+    assertEqual(cloneA.firstLight?.strangerHelpfulDeedDone, true, 'Clone A preserved strangerHelpfulDeedDone');
+    assertEqual(cloneB.firstLight?.strangerHelpfulDeedDone, true, 'Clone B preserved strangerHelpfulDeedDone');
+
+    // --- Branch A: send_scout ---
+    const scoutA = cloneA.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.downed)!;
+    assert(Boolean(scoutA), 'Clone A must have an available scout');
+    const choreImpact = getScoutChoreImpact(cloneA, scoutA.id);
+    assert(
+      choreImpact.pausedChore.length > 0 && choreImpact.speedGain.includes('+22%'),
+      'getScoutChoreImpact must report paused chore and +22% speed gain'
+    );
+    const popBeforeA = cloneA.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    chooseFirstLightPath(cloneA, 'send_scout', scoutA.id);
+    assertEqual(cloneA.firstLight!.choiceMade, 'send_scout', 'Branch A records choiceMade=send_scout');
+    assertEqual(scoutA.awayOnExpeditionId, 'first_light_scout', 'Branch A dispatches chosen scout');
+    assert(
+      typeof cloneA.firstLight!.scoutReturnsAt === 'number',
+      'Branch A sets scoutReturnsAt timestamp'
+    );
+
+    // Idempotency check on Branch A: repeated calls must NOT duplicate pawns or lamps or flip choice
+    chooseFirstLightPath(cloneA, 'send_scout', scoutA.id);
+    chooseFirstLightPath(cloneA, 'camp_beacon');
+    assertEqual(cloneA.firstLight!.choiceMade, 'send_scout', 'Idempotency: Branch A choice must stay send_scout');
+    assertEqual(cloneA.firstLight!.secondLampX, undefined, 'Idempotency: Branch A must NOT plant a second lamp');
+    assertEqual(
+      cloneA.pawns.filter((p) => p.faction === 'colony' && !p.dead).length,
+      popBeforeA,
+      'Idempotency: repeated chooseFirstLightPath must NOT duplicate colonists in Branch A'
+    );
+
+    // Advance Branch A to scoutReturnsAt
+    cloneA.speed = 3;
+    const targetReturnTime = cloneA.firstLight!.scoutReturnsAt! + 0.5;
+    for (let i = 0; i < 120 && (cloneA.gameTime < targetReturnTime || !cloneA.firstLight!.scoutReturned); i++) {
+      cloneA.pendingEvent = null;
+      cloneA.pendingRaidNegotiation = null;
+      stepSimulation(cloneA, 0.1);
+    }
+    assertEqual(cloneA.firstLight!.scoutReturned, true, 'Branch A scout must return after scoutReturnsAt');
+    const shortcutTiles = cloneA.firstLight!.shortcutTiles ?? [];
+    assert(
+      shortcutTiles.length >= 6,
+      `Branch A must create persistent shortcutTiles >= 6 (got ${shortcutTiles.length})`
+    );
+    assertEqual(cloneA.firstLight!.stage, 'aftermath_open', 'Branch A must transition to aftermath_open on return');
+    assertEqual(scoutA.awayOnExpeditionId, null, 'Returned scout must be back on-map (awayOnExpeditionId=null)');
+    assertEqual(
+      cloneA.pawns.filter((p) => p.faction === 'colony' && !p.dead).length,
+      popBeforeA,
+      'Branch A colony population stays unchanged (no duplicate scout)'
+    );
+
+    // --- Branch B: camp_beacon ---
+    const popBeforeB = cloneB.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    const strangerIdB = cloneB.firstLight!.strangerId!;
+    chooseFirstLightPath(cloneB, 'camp_beacon');
+    const popAfterB = cloneB.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    assertEqual(cloneB.firstLight!.choiceMade, 'camp_beacon', 'Branch B records choiceMade=camp_beacon');
+    assertEqual(popAfterB, popBeforeB + 1, 'Branch B must recruit the wayfarer (+1 colony population)');
+    const recruitedStranger = cloneB.pawns.find((p) => p.id === strangerIdB && p.faction === 'colony');
+    assert(Boolean(recruitedStranger), 'Wayfarer must join colony faction in Branch B');
+    assertEqual(
+      recruitedStranger!.lifeStats?.joinedDay,
+      cloneB.day,
+      'Recruited wayfarer must record joinedDay === cloneB.day'
+    );
+    assert(
+      typeof cloneB.firstLight!.secondLampX === 'number' &&
+        typeof cloneB.firstLight!.secondLampY === 'number',
+      'Branch B must plant second crossroads lamp (secondLampX/Y)'
+    );
+    assert(
+      !cloneB.firstLight!.shortcutTiles || cloneB.firstLight!.shortcutTiles.length === 0,
+      'Branch B must NOT create shortcutTiles (genuinely divergent world state from Branch A)'
+    );
+    assertEqual(cloneB.firstLight!.stage, 'aftermath_open', 'Branch B transitions directly to aftermath_open');
+
+    // Idempotency check on Branch B: repeated calls must NOT duplicate pawns or lamps
+    const lampXBeforeRepeat = cloneB.firstLight!.secondLampX;
+    const lampYBeforeRepeat = cloneB.firstLight!.secondLampY;
+    chooseFirstLightPath(cloneB, 'camp_beacon');
+    chooseFirstLightPath(cloneB, 'send_scout');
+    assertEqual(
+      cloneB.pawns.filter((p) => p.faction === 'colony' && !p.dead).length,
+      popBeforeB + 1,
+      'Idempotency: calling chooseFirstLightPath again on Branch B must NOT duplicate recruited pawn'
+    );
+    assertEqual(cloneB.firstLight!.secondLampX, lampXBeforeRepeat, 'Idempotency: secondLampX unchanged');
+    assertEqual(cloneB.firstLight!.secondLampY, lampYBeforeRepeat, 'Idempotency: secondLampY unchanged');
+
+    // --- Verify +22% movement speed boost on shortcut tile (Branch A vs identical tile in Branch B) ---
+    const testShortcutTile = shortcutTiles[0];
+    const walkerA = cloneA.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.downed && p.id !== scoutA.id) ?? scoutA;
+    const walkerB = cloneB.pawns.find((p) => p.id === walkerA.id)!;
+    assert(Boolean(walkerA) && Boolean(walkerB), 'Matching colonist must exist in both clones for speed comparison');
+
+    // Normalize both walkers on the exact same tile coordinates so ONLY shortcutTiles differs
+    for (const [st, w] of [
+      [cloneA, walkerA],
+      [cloneB, walkerB],
+    ] as const) {
+      st.speed = 1;
+      st.rallyUntil = 0;
+      st.pendingEvent = null;
+      st.pendingRaidNegotiation = null;
+      w.hp = w.maxHp;
+      w.downed = false;
+      w.bleeding = 0;
+      for (const slot of ['head', 'torso', 'left_arm', 'right_arm', 'left_leg', 'right_leg'] as const) {
+        if (w.bodyParts?.[slot]) {
+          w.bodyParts[slot].hp = w.bodyParts[slot].maxHp;
+          w.bodyParts[slot].bleeding = 0;
+          w.bodyParts[slot].status = 'healthy';
+        }
+      }
+      w.drafted = true;
+      w.x = testShortcutTile.x + 0.15;
+      w.y = testShortcutTile.y + 0.5;
+      w.path = [{ x: testShortcutTile.x + 0.95, y: testShortcutTile.y + 0.5 }];
+    }
+    invalidateColonyIndex();
+    stepSimulation(cloneA, 0.1);
+    const distShortcut = walkerA.x - (testShortcutTile.x + 0.15);
+
+    invalidateColonyIndex();
+    stepSimulation(cloneB, 0.1);
+    const distNormal = walkerB.x - (testShortcutTile.x + 0.15);
+
+    const speedRatio = distShortcut / distNormal;
+    assert(
+      distNormal > 0 && Math.abs(speedRatio - 1.22) < 0.01,
+      `Colonist walking on shortcut tile must get +22% speed (expected ~1.22x, got ${speedRatio.toFixed(4)}x)`
+    );
+    walkerA.drafted = false;
+    walkerB.drafted = false;
+
+    // --- River Lead Action + Save/Reload Metadata Verification ---
+    const leadOk = actOnRiverLead(cloneA, 'marked');
+    assertEqual(leadOk, true, 'actOnRiverLead(cloneA, "marked") must succeed');
+    assertEqual(cloneA.firstLight!.riverLeadAction, 'marked', 'riverLeadAction must be set to marked');
+    assert(
+      typeof cloneA.firstLight!.riverLeadSummary === 'string' &&
+        cloneA.firstLight!.riverLeadSummary.length > 0,
+      'actOnRiverLead must populate non-empty riverLeadSummary'
+    );
+
+    const finalSave = saveGame(cloneA);
+    assertEqual(finalSave.ok, true, 'Final saveGame(cloneA) must succeed');
+
+    const slots = listSaveSlots();
+    const meta = slots.find((s) => s.colonyId === cloneA.colonyId);
+    assert(Boolean(meta), 'Saved First Light colony must appear in listSaveSlots()');
+    assertEqual(meta!.campLabel, 'Lantern Rest', 'listSaveSlots() must preserve campLabel="Lantern Rest"');
+    assertEqual(meta!.campBannerColor, '#65B5CE', 'listSaveSlots() must preserve campBannerColor="#65B5CE"');
+    assert(
+      typeof meta!.firstLightLead === 'string' && meta!.firstLightLead.trim().length > 0,
+      'listSaveSlots() must preserve non-empty firstLightLead'
+    );
+
+    const reloaded = loadSaveSlot(cloneA.colonyId!);
+    assert(reloaded !== null && reloaded.firstLight != null, 'loadSaveSlot must restore full firstLight state');
+    assertEqual(reloaded.firstLight!.stage, 'aftermath_open', 'Reloaded stage must remain aftermath_open');
+    assertEqual(reloaded.firstLight!.choiceMade, 'send_scout', 'Reloaded choiceMade must remain send_scout');
+    assertEqual(reloaded.firstLight!.scoutReturned, true, 'Reloaded scoutReturned must remain true');
+    assertEqual(reloaded.firstLight!.campLabel, 'Lantern Rest', 'Reloaded campLabel must remain Lantern Rest');
+    assertEqual(reloaded.firstLight!.campBannerColor, '#65B5CE', 'Reloaded campBannerColor must remain #65B5CE');
+    assertEqual(reloaded.firstLight!.riverLeadAction, 'marked', 'Reloaded riverLeadAction must remain marked');
+    assertEqual(
+      reloaded.firstLight!.shortcutTiles?.length,
+      shortcutTiles.length,
+      'Reloaded shortcutTiles must match saved count'
+    );
+    assertEqual(reloaded.firstLight!.lampX, secondSpot.x, 'Reloaded lampX must preserve relocated lamp');
+    assertEqual(reloaded.firstLight!.lampY, secondSpot.y, 'Reloaded lampY must preserve relocated lamp');
+
+    return (
+      `A/B isolated (classic=null, solos=0 Rex, FL=1/${totalNodes} nodes) | ` +
+      `ignore=self_returned->signal_reply | blink=3x mirror | ` +
+      `branchA(shortcut=${shortcutTiles.length}t, speed=${speedRatio.toFixed(2)}x) vs ` +
+      `branchB(pop=${popBeforeB}->${popAfterB}, lamp2=${cloneB.firstLight!.secondLampX},${cloneB.firstLight!.secondLampY}) | ` +
+      `slot="${meta!.campLabel}"(${meta!.campBannerColor})`
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Runner Export
 // ---------------------------------------------------------------------------
 
@@ -2353,6 +2856,7 @@ const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 14 (15-Slot Save Protection, Pin Immunity, Auto-Legacy Archiving & Orphan Recovery)', fn: suite14SaveSlotsPinLegacyAndOrphanRecovery },
   { name: 'Suite 15 (Research Off Stop, Stale Suggestion, Recruited joinedDay, Modal Medkit & Broken-Promise AI)', fn: suite15ResearchOffSuggestionJoinedDayMedkitAndPromiseAI },
   { name: 'Suite 16 (Priority 7 — Long-Horizon Headless Balancing: Day 10, 30, 100, 300)', fn: suite16LongHorizonBalancingBenchmark },
+  { name: 'Suite 17 (First Light 30m Opening Prototype — A/B Isolation, 2 Divergent Choices from Identical Save, Ignore Path, 1x/3x & Save/Reload)', fn: suite17FirstLightPrototype },
 ];
 
 export async function runAllTests() {

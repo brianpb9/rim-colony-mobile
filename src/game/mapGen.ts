@@ -32,6 +32,7 @@ import {
   WeaponType,
 } from './types';
 import { createInitialFactions, createWorldNodes } from './world/livingWorld';
+import { initFirstLightState } from './story/firstLight';
 
 const BODY_PART_WEIGHTS: Record<BodyPartSlot, number> = {
   head: 0.25,
@@ -356,8 +357,10 @@ export function createInitialGameState(
   difficulty: GameState['difficulty'] = 'classic',
   scenario: ScenarioType = 'crashlanded',
   presetCrew?: Pawn[],
-  echoColonies?: EchoColonyRecord[]
+  echoColonies?: EchoColonyRecord[],
+  firstLightPrototype = false
 ): GameState {
+  const useFirstLight = firstLightPrototype === true && scenario === 'crashlanded';
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   const seed = Math.floor(Math.random() * 999999);
   const w = MAP_WIDTH;
@@ -634,8 +637,14 @@ export function createInitialGameState(
     }
   }
 
-  // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Zero-Manifest gets pure survival weather/briefing)
-  const openingRoll = scenario === 'naked_brutality' ? 99 : Math.floor(Math.random() * 6);
+  // 6 DISTINCT RANDOMIZED DAY-1 OPENING ARRIVAL EVENTS (Zero-Manifest gets pure survival weather/briefing;
+  // First Light opt-in prototype opens calmly with Rex & the swiped wrench)
+  const openingRoll =
+    scenario === 'naked_brutality'
+      ? 99
+      : useFirstLight
+        ? 98
+        : Math.floor(Math.random() * 6);
   const alerts: GameAlert[] = [];
   const eventLog: string[] = [];
   const eventHistory: NonNullable<GameState['eventHistory']> = [];
@@ -677,7 +686,15 @@ export function createInitialGameState(
     });
   };
 
-  if (openingRoll === 99) {
+  if (openingRoll === 98) {
+    openingEventTitle = 'First Light Touchdown';
+    recordInitEvent(
+      'info',
+      'First Light on Drift-7',
+      'The drop-pods cooled in a quiet clearing. Rex already slipped into the grass with a wrench.'
+    );
+    eventLog.push(`D1 07:30 — First Light: ${starterColonists.length} survivors and Rex touched down in ${colonyName}.`);
+  } else if (openingRoll === 99) {
     openingEventTitle = 'Zero-Manifest Drop';
     recordInitEvent(
       'warn',
@@ -804,7 +821,24 @@ export function createInitialGameState(
   const directorId: DirectorId = matchedDirector.id;
   const colonyId = `col_${Date.now().toString(36)}_${seed.toString(36)}`;
 
-  return {
+  const worldNodes = createWorldNodes(echoColonies);
+  if (useFirstLight && worldNodes.length > 0) {
+    let revealedOne = false;
+    for (const node of worldNodes) {
+      if (node.id === 'node_signal_404') {
+        node.discovered = true;
+        revealedOne = true;
+      } else {
+        node.discovered = false;
+      }
+    }
+    if (!revealedOne) {
+      const closestSignal = worldNodes.find((n) => n.kind === 'signal') ?? worldNodes[0];
+      if (closestSignal) closestSignal.discovered = true;
+    }
+  }
+
+  const state: GameState = {
     version: 3,
     colonyId,
     saveRevision: 1,
@@ -833,11 +867,11 @@ export function createInitialGameState(
     batteryCharge: 0,
     relationships: {},
     factions: createInitialFactions(echoColonies),
-    worldNodes: createWorldNodes(echoColonies),
+    worldNodes,
     activeExpeditions: [],
-    worldNews: [
-      `Day 1: Frontier radio online. Signal 404 detected in the north-west sector!`,
-    ],
+    worldNews: useFirstLight
+      ? ['Day 1: Touchdown on Drift-7. Short-range receiver picks up a faint pulse beyond the treeline.']
+      : [`Day 1: Frontier radio online. Signal 404 detected in the north-west sector!`],
     marketMultipliers: { wood: 1, stone: 1, meal: 1, steel: 1, medicine: 1 },
     activeEdict: 'balanced',
     mayorId: null,
@@ -869,6 +903,7 @@ export function createInitialGameState(
     discoveryFlags: {},
     undoStack: [],
     owedLifeArc: null,
+    firstLight: null,
     hudPrefs: { reducedMotion: false, noShake: false, noHaptics: false, lowPerf: false },
     pendingEvent: null,
     pendingSuggestion: null,
@@ -904,7 +939,7 @@ export function createInitialGameState(
       nextWaveAt: 0,
       wavesSpawned: 0,
     },
-    nextEventAt: 70,
+    nextEventAt: useFirstLight ? 180 : 70,
     raidsDefeated: 0,
     gameOver: false,
     victory: false,
@@ -917,4 +952,10 @@ export function createInitialGameState(
       weddingsHeld: 0,
     },
   };
+
+  if (useFirstLight) {
+    initFirstLightState(state);
+  }
+
+  return state;
 }

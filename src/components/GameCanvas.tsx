@@ -7,6 +7,7 @@ import {
   getDragTiles,
 } from '../game/engine';
 import { Camera, DragRect, getMinimapRect, renderGame } from '../game/renderer';
+import { callRexToPawn, placePortableLamp } from '../game/story/firstLight';
 import { ActiveTool, GameState, Pawn, ResourceType } from '../game/types';
 
 export interface MissingResourceInfo {
@@ -27,6 +28,7 @@ export interface GameCanvasProps {
   onStateMutated: () => void;
   onTileTap?: (tx: number, ty: number) => void;
   onVisitorTap?: (visitorId: string) => void;
+  onLampTap?: () => void;
   onMissingResource?: (info: MissingResourceInfo) => void;
   active?: boolean;
 }
@@ -82,6 +84,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onStateMutated,
   onTileTap,
   onVisitorTap,
+  onLampTap,
   onMissingResource,
   active = true,
 }) => {
@@ -470,7 +473,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       clampCamera();
     } else if (g.mode === 'paint' && dragRectRef.current) {
       const { tx, ty } = screenToTile(e.clientX, e.clientY);
-      if (activeToolRef.current.category === 'prefab') {
+      if (activeToolRef.current.category === 'prefab' || activeToolRef.current.category === 'lamp') {
         dragRectRef.current = { x0: tx, y0: ty, x1: tx, y1: ty };
       } else {
         dragRectRef.current = { ...dragRectRef.current, x1: tx, y1: ty };
@@ -524,6 +527,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         !p.downed
     );
 
+    const fl = state.firstLight;
+    const findNearestLivingColonist = () => {
+      let nearest: Pawn | undefined;
+      let nearestDist = Infinity;
+      for (const p of state.pawns) {
+        if (p.faction !== 'colony' || p.dead || p.awayOnExpeditionId) continue;
+        const d = Math.hypot(p.x - wx, p.y - wy);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearest = p;
+        }
+      }
+      return { nearest, nearestDist };
+    };
+
     if (tappedPawn) {
       // P0-04 Fix: Drafted colonists ONLY attack raiders, hostile animals, or wildlife marked for hunt
       const isValidHostileTarget =
@@ -538,6 +556,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           draftedSelected.map((p) => p.id),
           tappedPawn.id
         );
+        onStateMutated();
+      } else if (
+        tappedPawn.faction === 'pet' &&
+        fl?.enabled &&
+        fl.stage === 'rex_wrench' &&
+        fl.rexHasWrench
+      ) {
+        const { nearest } = findNearestLivingColonist();
+        callRexToPawn(state, nearest?.id, tx, ty);
         onStateMutated();
       } else if (tappedPawn.faction === 'trader' || tappedPawn.faction === 'visitor') {
         if (onVisitorTap) {
@@ -557,6 +584,33 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       );
       onStateMutated();
     } else {
+      // First Light Beat 1: tap near Rex or within 2.8 tiles of any living colonist to call Rex back
+      if (fl?.enabled && fl.stage === 'rex_wrench' && fl.rexHasWrench) {
+        const rex = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
+        const nearRex = rex ? Math.hypot(rex.x - wx, rex.y - wy) <= 1.8 : false;
+        const { nearest, nearestDist } = findNearestLivingColonist();
+        if (nearRex || nearestDist <= 2.8) {
+          callRexToPawn(state, nearest?.id, tx, ty);
+          onStateMutated();
+          return;
+        }
+      }
+
+      // First Light Portable Lamp: tap within 1.1 tiles of placed lamp to open inline Lamp Control chip
+      if (
+        fl?.enabled &&
+        fl.lampPlaced &&
+        fl.lampX !== undefined &&
+        fl.lampY !== undefined
+      ) {
+        const distCenter = Math.hypot(wx - (fl.lampX + 0.5), wy - (fl.lampY + 0.5));
+        const distTile = Math.hypot(tx - fl.lampX, ty - fl.lampY);
+        if (distCenter <= 1.1 || distTile <= 1.1) {
+          onLampTap?.();
+          return;
+        }
+      }
+
       setSelectedPawnIds([]);
       onTileTap?.(tx, ty);
     }
@@ -604,13 +658,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const r = dragRectRef.current;
       dragRectRef.current = null;
       if (r && performance.now() >= pinchCooldownUntilRef.current) {
-        const coords = getDragTiles(r.x0, r.y0, r.x1, r.y1, activeToolRef.current);
-        const res = applyToolBatch(stateRef.current, coords, activeToolRef.current);
-        if (res.missingResource) {
-          onMissingResource?.(res.missingResource);
-        }
-        if (res.placed > 0) {
-          onStateMutated();
+        if (activeToolRef.current.category === 'lamp') {
+          const placed = placePortableLamp(stateRef.current, r.x1, r.y1);
+          if (placed) {
+            onStateMutated();
+            onLampTap?.();
+          }
+        } else {
+          const coords = getDragTiles(r.x0, r.y0, r.x1, r.y1, activeToolRef.current);
+          const res = applyToolBatch(stateRef.current, coords, activeToolRef.current);
+          if (res.missingResource) {
+            onMissingResource?.(res.missingResource);
+          }
+          if (res.placed > 0) {
+            onStateMutated();
+          }
         }
       }
     } else if (

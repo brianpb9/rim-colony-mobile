@@ -73,6 +73,9 @@ export interface SaveSlotMeta {
   hasBackup: boolean;
   pinned?: boolean;
   previewPawns: SaveSlotPreviewPawn[];
+  campLabel?: string;
+  campBannerColor?: string;
+  firstLightLead?: string;
 }
 
 export interface SaveResult {
@@ -772,6 +775,8 @@ function buildSlotMeta(
     downed: Boolean(p.downed),
   }));
 
+  const fl = state.firstLight;
+
   return {
     colonyId,
     colonyName: state.colonyName || 'New Horizon',
@@ -791,6 +796,9 @@ function buildSlotMeta(
     hasBackup,
     pinned: Boolean(pinned),
     previewPawns,
+    ...(fl?.campLabel ? { campLabel: fl.campLabel } : {}),
+    ...(fl?.campBannerColor ? { campBannerColor: fl.campBannerColor } : {}),
+    ...(fl?.riverLeadSummary ? { firstLightLead: fl.riverLeadSummary } : {}),
   };
 }
 

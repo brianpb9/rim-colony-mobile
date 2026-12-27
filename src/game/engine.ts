@@ -56,6 +56,7 @@ import {
   isTileWalkable,
 } from './pathfinding';
 import { sound } from './sound';
+import { stepFirstLight } from './story/firstLight';
 import {
   ActiveTool,
   BiomeType,
@@ -3023,14 +3024,28 @@ function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boolean {
   const dy = next.y - pawn.y;
   const dist = Math.hypot(dx, dy);
 
-  const curTile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
+  const curTx = Math.floor(pawn.x);
+  const curTy = Math.floor(pawn.y);
+  const curTile = state.tiles[curTy]?.[curTx];
   const safeCost = curTile ? Math.min(2.4, Math.max(0.75, getTileMoveCost(curTile))) : 1;
   const terrainSpeed = 1 / safeCost;
+  const shortcutTiles = state.firstLight?.shortcutTiles;
+  const shortcutMult =
+    pawn.faction === 'colony' &&
+    shortcutTiles &&
+    shortcutTiles.length > 0 &&
+    shortcutTiles.some((st) => st.x === curTx && st.y === curTy)
+      ? 1.22
+      : 1;
   const rallyMult =
     pawn.faction === 'colony' && state.rallyUntil && state.rallyUntil > state.gameTime ? 1.25 : 1;
   const impair = getPawnImpairment(pawn);
   const traitMult =
-    (pawn.trait === 'Fast Walker' ? 1.22 : 1) * (pawn.hasBionic ? 1.3 : 1) * rallyMult * impair.moveMult;
+    (pawn.trait === 'Fast Walker' ? 1.22 : 1) *
+    (pawn.hasBionic ? 1.3 : 1) *
+    rallyMult *
+    shortcutMult *
+    impair.moveMult;
   const animalMult = pawn.faction === 'animal' ? 1.28 : pawn.faction === 'wildlife' ? 0.65 : 1;
   const baseSpeed = 3.1 * terrainSpeed * traitMult * animalMult;
   const step = baseSpeed * dt;
@@ -4114,6 +4129,15 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
     }
   }
 
+  const fl = state.firstLight;
+  if (fl?.enabled && fl.stage === 'rex_wrench' && fl.rexHasWrench) {
+    if (pawn.path.length > 0) {
+      movePawnAlongPath(state, pawn, dt * 0.9);
+    }
+    pawn.job = { type: 'idle', label: 'Holding a swiped wrench' };
+    return;
+  }
+
   if (pawn.path.length === 0) {
     if (Math.random() < dt * 0.55) {
       const center = getColonyCenter(state);
@@ -4125,10 +4149,14 @@ function updatePetAI(state: GameState, pawn: Pawn, dt: number) {
       );
       pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'pet', maxIterations: 250 });
     }
+    pawn.job = { type: 'idle', label: 'Guarding colony' };
   } else {
-    movePawnAlongPath(state, pawn, dt * 0.85);
+    const isStorySprint = pawn.job.type === 'move';
+    const arrived = movePawnAlongPath(state, pawn, dt * (isStorySprint ? 1.15 : 0.85));
+    if (arrived || !isStorySprint) {
+      pawn.job = { type: 'idle', label: 'Guarding colony' };
+    }
   }
-  pawn.job = { type: 'idle', label: 'Guarding colony' };
 }
 
 function inferNearestEdge(state: GameState, x: number, y: number): CardinalEdge {
@@ -4642,6 +4670,11 @@ export function stepSimulation(state: GameState, rawDt: number) {
     tickPromisesAndConsequences(state, addAlert);
   }
 
+  // Advance opt-in First Light 30-Minute Opening Prototype (no-op when disabled/absent)
+  if (state.firstLight?.enabled) {
+    stepFirstLight(state, dt);
+  }
+
   // Real Battery Wh Charging & Discharging
   const idx = getColonyIndex(state);
   const solarCount = idx.structureCounts.solar_panel ?? 0;
@@ -4787,6 +4820,35 @@ export function stepSimulation(state: GameState, rawDt: number) {
         maxLife: 0.65,
         size: 1.8 + Math.random() * 1.4,
         color: Math.random() < 0.5 ? '#fb923c' : '#fde047',
+      });
+    }
+  }
+
+  // First Light portable emergency lamp & crossroads lantern ambient warm motes
+  const flLamps = state.firstLight;
+  if (flLamps?.enabled && state.particles.length < 75) {
+    if (flLamps.lampPlaced && flLamps.lampX !== undefined && flLamps.lampY !== undefined && Math.random() < dt * 0.65) {
+      state.particles.push({
+        x: flLamps.lampX + 0.5 + (Math.random() - 0.5) * 0.22,
+        y: flLamps.lampY + 0.35,
+        vx: (Math.random() - 0.5) * 0.2,
+        vy: -0.55 - Math.random() * 0.35,
+        life: 0.6,
+        maxLife: 0.6,
+        size: 1.6 + Math.random() * 1.1,
+        color: '#fde68a',
+      });
+    }
+    if (flLamps.secondLampX !== undefined && flLamps.secondLampY !== undefined && Math.random() < dt * 0.65) {
+      state.particles.push({
+        x: flLamps.secondLampX + 0.5 + (Math.random() - 0.5) * 0.22,
+        y: flLamps.secondLampY + 0.35,
+        vx: (Math.random() - 0.5) * 0.2,
+        vy: -0.55 - Math.random() * 0.35,
+        life: 0.6,
+        maxLife: 0.6,
+        size: 1.6 + Math.random() * 1.1,
+        color: '#fde68a',
       });
     }
   }
@@ -4949,9 +5011,22 @@ export function stepSimulation(state: GameState, rawDt: number) {
 
       if (ambientTemp <= 5) {
         // O(H) cached heatTiles check instead of O(W*H) full grid scan!
-        const nearWarmth = idx.heatTiles.some(
-          (ht) => Math.hypot(ht.x + 0.5 - pawn.x, ht.y + 0.5 - pawn.y) <= ht.radius
+        const fl = state.firstLight;
+        const nearFirstLightLamp = Boolean(
+          fl?.enabled &&
+            ((fl.lampPlaced &&
+              fl.lampX !== undefined &&
+              fl.lampY !== undefined &&
+              Math.hypot(fl.lampX + 0.5 - pawn.x, fl.lampY + 0.5 - pawn.y) <= 5.5) ||
+              (fl.secondLampX !== undefined &&
+                fl.secondLampY !== undefined &&
+                Math.hypot(fl.secondLampX + 0.5 - pawn.x, fl.secondLampY + 0.5 - pawn.y) <= 5.5))
         );
+        const nearWarmth =
+          nearFirstLightLamp ||
+          idx.heatTiles.some(
+            (ht) => Math.hypot(ht.x + 0.5 - pawn.x, ht.y + 0.5 - pawn.y) <= ht.radius
+          );
         moodTarget += nearWarmth ? 4 : -5;
       } else if (ambientTemp >= 36) {
         const indoors = isTileIndoors(state, ptx, pty);

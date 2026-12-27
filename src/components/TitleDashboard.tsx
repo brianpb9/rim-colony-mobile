@@ -57,6 +57,7 @@ export interface TitleDashboardProps {
     difficulty: DifficultyType;
     scenario: ScenarioType;
     crew: Pawn[];
+    firstLightPrototype?: boolean;
   }) => void;
   onQuickStart?: () => void;
   muted?: boolean;
@@ -235,6 +236,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
   const [selectedBiome, setSelectedBiome] = useState<BiomeType>('temperate');
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyType>('classic');
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>('crashlanded');
+  const [firstLightPrototype, setFirstLightPrototype] = useState(true);
   const [crewMode, setCrewMode] = useState<'hero' | 'random'>('hero');
   const [crew, setCrew] = useState<Pawn[]>(() => generateStartingCrew('crashlanded', true));
 
@@ -680,9 +682,24 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                         </span>
                       )}
                     </div>
-                    <h2 className="rim-display text-2xl sm:text-3xl font-bold text-[#F1EDE2] mt-0.5">
-                      {primarySlot.colonyName}
-                    </h2>
+                    <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                      <h2 className="rim-display text-2xl sm:text-3xl font-bold text-[#F1EDE2]">
+                        {primarySlot.colonyName}
+                      </h2>
+                      {primarySlot.campLabel && (
+                        <span
+                          data-testid="hero-camp-badge"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg bg-[#162024] border border-[#AEC0C1]/35 text-[#F1EDE2]"
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm shrink-0 border border-black/35 shadow-sm"
+                            style={{ backgroundColor: primarySlot.campBannerColor || '#E8AD55' }}
+                            aria-hidden="true"
+                          />
+                          <span>{primarySlot.campLabel}</span>
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-[#AEC0C1] mt-0.5 capitalize rf-nums">
                       Day {primarySlot.day} · {primarySlot.season} · {primarySlot.biome} ·{' '}
                       {formatDirectorName(primarySlot.directorId)}
@@ -758,6 +775,17 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                   <span className="text-[#F1EDE2]">{primarySlot.lastEvent}</span>
                 </div>
 
+                {primarySlot.firstLightLead && (
+                  <div
+                    data-testid="hero-active-lead"
+                    className="rounded-xl bg-[#2B281E]/90 border border-[#E8AD55]/55 px-3 py-1.5 text-xs text-[#F1EDE2] flex items-center gap-1.5 min-w-0"
+                  >
+                    <Compass className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                    <span className="text-[#E8AD55] font-bold shrink-0">Active Lead:</span>
+                    <span className="truncate">{primarySlot.firstLightLead}</span>
+                  </div>
+                )}
+
                 {/* Primary Hero CTA + Pin / Export / Delete */}
                 <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
                   <button
@@ -766,7 +794,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       sound.unlock();
                       onContinueSlot(primarySlot.colonyId);
                     }}
-                    className="flex-1 min-w-[168px] min-h-[48px] px-3 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-sm sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
+                    className="flex-1 min-w-[148px] min-h-[48px] px-2.5 sm:px-5 py-3 rounded-xl rim-btn-brass rim-display text-xs sm:text-base font-bold uppercase tracking-[0.04em] sm:tracking-[0.08em] whitespace-nowrap flex items-center justify-center gap-1.5 sm:gap-2"
                   >
                     <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current shrink-0" />
                     <span>CONTINUE COLONY</span>
@@ -858,6 +886,16 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             <span className="text-sm font-bold text-[#F1EDE2] truncate">
                               {slot.colonyName}
                             </span>
+                            {slot.campLabel && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#162024] border border-[#AEC0C1]/30 text-[#F1EDE2]">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/35"
+                                  style={{ backgroundColor: slot.campBannerColor || '#E8AD55' }}
+                                  aria-hidden="true"
+                                />
+                                <span className="truncate max-w-[130px]">{slot.campLabel}</span>
+                              </span>
+                            )}
                             {slot.pinned && (
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8AD55]/20 border border-[#E8AD55]/60 text-[#E8AD55]">
                                 <Pin className="w-3 h-3 fill-current" />
@@ -874,6 +912,13 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                             Day {slot.day} · {slot.season} · {slot.biome} · {slot.survivorsCount}{' '}
                             survivors · {formatSavedTime(slot.savedAt)}
                           </div>
+                          {slot.firstLightLead && (
+                            <div className="mt-1 inline-flex items-center gap-1 max-w-full rounded-md bg-[#2B281E]/90 border border-[#E8AD55]/45 px-2 py-0.5 text-[11px] text-[#F1EDE2]">
+                              <Compass className="w-3 h-3 text-[#E8AD55] shrink-0" />
+                              <span className="text-[#E8AD55] font-bold shrink-0">Active Lead:</span>
+                              <span className="truncate">{slot.firstLightLead}</span>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -1265,6 +1310,89 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                 </div>
               </div>
 
+              {/* Opening Style (A/B) — Drop-Pod Survivors only */}
+              {selectedScenario === 'crashlanded' && (
+                <div className="space-y-1.5" data-testid="opening-style-ab-toggle">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rim-display text-xs uppercase tracking-[0.12em] text-[#E8AD55] font-bold">
+                      5. Opening Style (A/B)
+                    </span>
+                    <span className="text-[11px] text-[#AEC0C1]">
+                      Drop-Pod Survivors only
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      data-testid="opening-style-first-light"
+                      aria-pressed={firstLightPrototype}
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setFirstLightPrototype(true);
+                      }}
+                      className={`min-h-[44px] text-left rounded-xl p-2.5 border transition ${
+                        firstLightPrototype
+                          ? 'bg-[#2B281E] border-[#E8AD55] shadow-md'
+                          : 'bg-[#162024] border-[#AEC0C1]/20 hover:border-[#AEC0C1]/45'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-[#F1EDE2]">
+                          First Light (30m Prototype)
+                        </span>
+                        <span
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                            firstLightPrototype
+                              ? 'bg-[#E8AD55] text-[#11191C]'
+                              : 'bg-[#26363B] text-[#AEC0C1]'
+                          }`}
+                        >
+                          A
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#AEC0C1] mt-1 leading-snug">
+                        Interactive opening with Rex, portable camp lamp, distant signal &amp; personal choices.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="opening-style-classic"
+                      aria-pressed={!firstLightPrototype}
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setFirstLightPrototype(false);
+                      }}
+                      className={`min-h-[44px] text-left rounded-xl p-2.5 border transition ${
+                        !firstLightPrototype
+                          ? 'bg-[#2B281E] border-[#E8AD55] shadow-md'
+                          : 'bg-[#162024] border-[#AEC0C1]/20 hover:border-[#AEC0C1]/45'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-[#F1EDE2]">
+                          Classic Opening
+                        </span>
+                        <span
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                            !firstLightPrototype
+                              ? 'bg-[#E8AD55] text-[#11191C]'
+                              : 'bg-[#26363B] text-[#AEC0C1]'
+                          }`}
+                        >
+                          B
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#AEC0C1] mt-1 leading-snug">
+                        Original sandbox touchdown for direct A/B comparison.
+                      </p>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Starting Cargo Manifest Strip */}
               <div className="rounded-xl bg-[#11191C]/85 border border-[#AEC0C1]/20 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-[0.1em] text-[#AEC0C1]">
@@ -1403,6 +1531,7 @@ export const TitleDashboard: React.FC<TitleDashboardProps> = ({
                       difficulty: selectedDifficulty,
                       scenario: selectedScenario,
                       crew,
+                      firstLightPrototype: selectedScenario === 'crashlanded' ? firstLightPrototype : false,
                     });
                   }}
                   className="w-full min-h-[48px] px-4 py-3 rounded-xl rim-btn-brass rim-display text-base font-bold uppercase tracking-[0.1em] flex items-center justify-center gap-2"

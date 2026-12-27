@@ -2,7 +2,7 @@ import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
 import { getColonyPower, getDragTiles } from './engine';
-import { ActiveTool, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
+import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
   x: number;
@@ -3409,9 +3409,16 @@ function drawPawnBody(
       pawn.job.type === 'tend' ||
       pawn.job.type === 'rescue');
 
-  // Check if pet is near bonded owner for playful bounce & heart glint
+  const fl = state.firstLight?.enabled ? state.firstLight : null;
+  const rexHasWrench = Boolean(
+    fl && pawn.faction === 'pet' && fl.rexHasWrench && !pawn.downed && !pawn.dead
+  );
+
+  // Check if pet is near bonded owner (or First Light greeter) for playful bounce & heart glint
   let petNearOwner = false;
+  let petNearGreeter = false;
   if (pawn.faction === 'pet' && !pawn.downed && !pawn.dead) {
+    const flGreetId = fl?.rexGreetedById;
     for (let i = 0; i < state.pawns.length; i++) {
       const other = state.pawns[i];
       if (other.faction !== 'colony' || other.dead) continue;
@@ -3419,7 +3426,11 @@ function drawPawnBody(
         if (Math.hypot(other.x - pawn.x, other.y - pawn.y) < 3.5) {
           petNearOwner = true;
         }
-        break;
+      }
+      if (flGreetId && other.id === flGreetId) {
+        if (Math.hypot(other.x - pawn.x, other.y - pawn.y) < 4.0) {
+          petNearGreeter = true;
+        }
       }
     }
   }
@@ -3433,8 +3444,8 @@ function drawPawnBody(
       ? Math.sin(pawn.bobPhase) * 2.2
       : 0;
   const petBounce =
-    !reducedMotion && petNearOwner
-      ? -Math.abs(Math.sin(animTime * 6.5)) * 2.6
+    !reducedMotion && (petNearOwner || rexHasWrench)
+      ? -Math.abs(Math.sin(animTime * (rexHasWrench ? 8.2 : 6.5))) * (rexHasWrench ? 2.4 : 2.6)
       : 0;
   const workSwing = !reducedMotion && isWorking ? Math.sin(animTime * 11 + px * 0.1) : 0;
   const kneelOffset = isKneelingJob ? 2.2 + Math.abs(workSwing) * 1.1 : 0;
@@ -3514,10 +3525,13 @@ function drawPawnBody(
 
   if (pawn.faction === 'pet') {
     // Expressive Frontier Hound (Rex): perked twitching ears, wagging tail, animated paws & playful bounce
-    const wagSpeed = petNearOwner ? 20 : 13;
-    const wag = reducedMotion ? 0 : Math.sin(animTime * wagSpeed) * (petNearOwner ? 4.2 : 3);
+    const wagSpeed = petNearOwner || rexHasWrench ? 20 : 13;
+    const wag = reducedMotion ? 0 : Math.sin(animTime * wagSpeed) * (petNearOwner || rexHasWrench ? 4.4 : 3);
     const earTwitch = reducedMotion ? 0 : Math.sin(animTime * 5.2) * 0.8;
-    const trot = !reducedMotion && pawn.path.length > 0 ? Math.sin(pawn.bobPhase * 1.4) * 2.2 : 0;
+    const trot =
+      !reducedMotion && (pawn.path.length > 0 || rexHasWrench)
+        ? Math.sin(pawn.path.length > 0 ? pawn.bobPhase * 1.4 : animTime * 8.2) * 2.2
+        : 0;
 
     // Wagging feathered tail
     ctx.strokeStyle = '#b45309';
@@ -3603,6 +3617,75 @@ function drawPawnBody(
     ctx.fill();
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(8.1, -3.7 + bob, 0.55, 0.55);
+
+    // First Light Beat 1: Gleaming silver crescent wrench gripped proudly across Rex's muzzle
+    if (rexHasWrench) {
+      const wrenchTilt = -0.32 + (reducedMotion ? 0 : Math.sin(animTime * 8.2) * 0.1);
+      ctx.save();
+      ctx.translate(11.1, 0.2 + bob);
+      ctx.rotate(wrenchTilt);
+
+      // Subtle jaw-grip dark shadow under wrench bar
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+      ctx.fillRect(-5.6, -0.4, 11.4, 2.4);
+
+      // Brushed silver wrench shaft
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.roundRect(-6.2, -1.2, 12.2, 2.4, 1);
+      ctx.fill();
+      ctx.stroke();
+
+      // Open crescent C-jaw on the right tip
+      ctx.fillStyle = '#f1f5f9';
+      ctx.beginPath();
+      ctx.arc(6.6, 0, 2.9, 0.45, Math.PI * 2 - 0.45);
+      ctx.lineTo(5.6, -1.0);
+      ctx.lineTo(5.6, 1.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Box-end ring jaw on the left tip
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(-6.4, 0, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.arc(-6.4, 0, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Specular metallic highlight streak along shaft
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-4.2, -0.75, 8.2, 0.85);
+
+      // Tiny crisp 4-point silver sparkle glint at the crescent head
+      const glintScale = reducedMotion
+        ? 0.85
+        : 0.45 + Math.pow(Math.sin(animTime * 5.4) * 0.5 + 0.5, 2) * 0.85;
+      if (!lowPerf || reducedMotion) {
+        const gx = 7.4;
+        const gy = -3.1;
+        const gr = 3.2 * glintScale;
+        ctx.fillStyle = '#f8fafc';
+        ctx.beginPath();
+        ctx.moveTo(gx, gy - gr);
+        ctx.lineTo(gx + gr * 0.28, gy - gr * 0.28);
+        ctx.lineTo(gx + gr, gy);
+        ctx.lineTo(gx + gr * 0.28, gy + gr * 0.28);
+        ctx.lineTo(gx, gy + gr);
+        ctx.lineTo(gx - gr * 0.28, gy + gr * 0.28);
+        ctx.lineTo(gx - gr, gy);
+        ctx.lineTo(gx - gr * 0.28, gy - gr * 0.28);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   } else if (pawn.faction === 'animal') {
     ctx.fillStyle = pawn.shirtColor;
     ctx.beginPath();
@@ -3783,6 +3866,30 @@ function drawPawnBody(
       const weaponAngle = combatStance ? pawn.facing : 0.45;
       drawHeldWeapon(ctx, pawn, bob, weaponAngle);
     }
+
+    // First Light Beat 1: Subtle pocket-pat motion arcs on the wrench owner searching pockets
+    if (
+      fl &&
+      fl.stage === 'rex_wrench' &&
+      fl.rexHasWrench &&
+      fl.wrenchOwnerId === pawn.id &&
+      !isSleeping &&
+      !pawn.downed &&
+      !pawn.dead &&
+      zoom >= 0.85 &&
+      !lowPerf
+    ) {
+      const patPhase = reducedMotion ? 0.5 : (animTime * 2.6) % 1;
+      const patOffset = reducedMotion ? 0 : Math.sin(patPhase * Math.PI * 2) * 1.4;
+      ctx.strokeStyle = 'rgba(254, 243, 199, 0.78)';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(8.5 + patOffset, 5.2 + bob, 3.2, -0.65, 0.75);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(10.8 + patOffset, 5.2 + bob, 4.6, -0.5, 0.6);
+      ctx.stroke();
+    }
   }
 
   ctx.restore();
@@ -3827,6 +3934,43 @@ function drawPawnBody(
 
   // Warm social chat / heart / playful pet micro-indicators (when no full speech bubble is active)
   const hasSpeech = Boolean(pawn.speechBubble && pawn.speechBubble.until > state.gameTime);
+
+  // First Light Beat 1: Subtle whistle musical note + amber alert chevron on wrench owner when zoomed in
+  if (
+    fl &&
+    fl.stage === 'rex_wrench' &&
+    fl.rexHasWrench &&
+    fl.wrenchOwnerId === pawn.id &&
+    !pawn.downed &&
+    !isSleeping &&
+    zoom >= 0.85
+  ) {
+    const bobNote = reducedMotion ? 0 : Math.sin(animTime * 4.2) * 2.1;
+    const nx = px + (hasSpeech ? 15 : 11);
+    const ny = py - 21 + bobNote;
+    ctx.save();
+    // Tiny warm whistle musical note with dark readability halo
+    ctx.font = 'bold 11px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(12, 23, 38, 0.88)';
+    ctx.strokeText('♪', nx, ny);
+    ctx.fillStyle = '#fde047';
+    ctx.fillText('♪', nx, ny);
+
+    // Subtle tiny amber chevron right beside the note
+    const cx = nx + 7;
+    const cy = ny - 3.5;
+    ctx.strokeStyle = '#f5a642';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.2, cy + 1.4);
+    ctx.lineTo(cx, cy - 1.4);
+    ctx.lineTo(cx + 2.2, cy + 1.4);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   if (!hasSpeech && !pawn.downed && !isSleeping && !lowPerf) {
     const isSocial =
       pawn.job.type === 'socialize' ||
@@ -3862,6 +4006,31 @@ function drawPawnBody(
         ctx.arc(ix, iy - 0.5, 0.9, 0, Math.PI * 2);
         ctx.arc(ix + 2.6, iy - 0.5, 0.9, 0, Math.PI * 2);
         ctx.fill();
+      }
+    } else if (petNearGreeter) {
+      // First Light Beat 1: Occasional warm floating heart glint when Rex is close to the greeter
+      const heartCycle = reducedMotion ? 0.28 : (animTime * 0.38 + 0.15) % 1;
+      if (heartCycle < 0.52) {
+        const p = heartCycle / 0.52;
+        const alpha = reducedMotion ? 0.85 : Math.sin(p * Math.PI) * 0.92;
+        const rise = reducedMotion ? 0 : p * 7.5;
+        const ix = px + 9.5;
+        const iy = py - 20 - rise;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = '#fb7185';
+        ctx.beginPath();
+        ctx.arc(ix - 1.7, iy - 1, 2.0, 0, Math.PI * 2);
+        ctx.arc(ix + 1.7, iy - 1, 2.0, 0, Math.PI * 2);
+        ctx.moveTo(ix - 3.5, iy - 0.2);
+        ctx.lineTo(ix, iy + 3.6);
+        ctx.lineTo(ix + 3.5, iy - 0.2);
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.arc(ix - 1.9, iy - 1.5, 0.65, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
     }
   }
@@ -4213,6 +4382,14 @@ function isTileValidForTool(
     return true;
   }
 
+  if (tool.category === 'lamp') {
+    if (tile.terrain === 'water' || tile.natural === 'rock' || tile.natural === 'steel_ore') {
+      return false;
+    }
+    if (tile.structure || tile.blueprint) return false;
+    return true;
+  }
+
   return true;
 }
 
@@ -4222,7 +4399,7 @@ function renderDragPreview(
   dragRect: DragRect,
   activeTool: ActiveTool
 ) {
-  if (activeTool.category === 'select') return;
+  if (activeTool.category === 'select' || activeTool.category === 'lamp') return;
 
   interface PreviewCell {
     x: number;
@@ -4422,6 +4599,63 @@ function collectWorldLights(
       haloColor: '249, 115, 22',
       haloAlpha: 0.26,
     });
+  }
+
+  // First Light 30-Minute Prototype: Portable Emergency Lamp, Crossroads Lantern & Signal Glows
+  const fl = state.firstLight?.enabled ? state.firstLight : null;
+  if (fl) {
+    if (fl.lampPlaced && fl.lampX !== undefined && fl.lampY !== undefined) {
+      const lampFlick = reducedMotion ? 0 : Math.sin(animTime * 6.5 + fl.lampX) * 3.5;
+      const blinkAge = fl.playerBlinkAt !== undefined ? state.gameTime - fl.playerBlinkAt : -1;
+      const blinkBoost =
+        !reducedMotion && blinkAge >= 0 && blinkAge <= 2.4
+          ? Math.max(0, Math.sin(blinkAge * 7.5)) * 0.45 * TILE_SIZE
+          : 0;
+      lights.push({
+        wx: (fl.lampX + 0.5) * TILE_SIZE,
+        wy: (fl.lampY + 0.5) * TILE_SIZE,
+        r: 4.8 * TILE_SIZE + lampFlick + blinkBoost,
+        haloColor: '245, 166, 66',
+        haloAlpha: blinkBoost > 0 ? 0.32 : 0.26,
+      });
+    }
+    if (fl.secondLampX !== undefined && fl.secondLampY !== undefined) {
+      const crossFlick = reducedMotion ? 0 : Math.sin(animTime * 8.2 + fl.secondLampY) * 4;
+      lights.push({
+        wx: (fl.secondLampX + 0.5) * TILE_SIZE,
+        wy: (fl.secondLampY + 0.5) * TILE_SIZE,
+        r: 4.2 * TILE_SIZE + crossFlick,
+        haloColor: '245, 166, 66',
+        haloAlpha: 0.23,
+      });
+    }
+    if (
+      fl.signalEdgeX !== undefined &&
+      fl.signalEdgeY !== undefined &&
+      (fl.stage === 'signal_reply' || fl.stage === 'stranger_choice')
+    ) {
+      const replyAge = fl.replyBlinkAt !== undefined ? state.gameTime - fl.replyBlinkAt : -1;
+      const replyBoost =
+        !reducedMotion && replyAge >= 0 && replyAge <= 3.2
+          ? Math.max(0, Math.sin(replyAge * 6.8)) * 0.5 * TILE_SIZE
+          : 0;
+      lights.push({
+        wx: (fl.signalEdgeX + 0.5) * TILE_SIZE,
+        wy: (fl.signalEdgeY + 0.5) * TILE_SIZE,
+        r: 2.1 * TILE_SIZE + replyBoost,
+        haloColor: '251, 191, 36',
+        haloAlpha: 0.25,
+      });
+    }
+    if (fl.stage === 'aftermath_open' && fl.riverLeadPos) {
+      lights.push({
+        wx: (fl.riverLeadPos.x + 0.5) * TILE_SIZE,
+        wy: (fl.riverLeadPos.y + 0.5) * TILE_SIZE,
+        r: 1.8 * TILE_SIZE,
+        haloColor: '251, 191, 36',
+        haloAlpha: 0.2,
+      });
+    }
   }
 
   return lights;
@@ -4634,6 +4868,67 @@ function drawMinimap(
     }
   }
 
+  // First Light home camp diamond marker, shortcut trail & landmarks on minimap
+  const fl = state.firstLight?.enabled ? state.firstLight : null;
+  if (fl) {
+    if (fl.shortcutTiles && fl.shortcutTiles.length > 0) {
+      ctx.fillStyle = 'rgba(232, 173, 85, 0.55)';
+      for (let i = 0; i < fl.shortcutTiles.length; i++) {
+        const st = fl.shortcutTiles[i];
+        ctx.fillRect(mx + st.x * sx, my + st.y * sy, Math.max(1.5, sx), Math.max(1.5, sy));
+      }
+    }
+    if (fl.lampPlaced && fl.lampX !== undefined && fl.lampY !== undefined) {
+      const lx = mx + (fl.lampX + 0.5) * sx;
+      const ly = my + (fl.lampY + 0.5) * sy;
+      ctx.fillStyle = fl.campBannerColor || '#E8AD55';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly - 3.6);
+      ctx.lineTo(lx + 3.4, ly);
+      ctx.lineTo(lx, ly + 3.6);
+      ctx.lineTo(lx - 3.4, ly);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    if (fl.secondLampX !== undefined && fl.secondLampY !== undefined) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(mx + (fl.secondLampX + 0.5) * sx, my + (fl.secondLampY + 0.5) * sy, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (
+      fl.signalEdgeX !== undefined &&
+      fl.signalEdgeY !== undefined &&
+      (fl.stage === 'signal_reply' || fl.stage === 'stranger_choice')
+    ) {
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(
+        mx + (fl.signalEdgeX + 0.5) * sx,
+        my + (fl.signalEdgeY + 0.5) * sy,
+        2.3,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    }
+    if (fl.stage === 'aftermath_open' && fl.riverLeadPos) {
+      ctx.fillStyle = '#fcd34d';
+      ctx.beginPath();
+      ctx.arc(
+        mx + (fl.riverLeadPos.x + 0.5) * sx,
+        my + (fl.riverLeadPos.y + 0.5) * sy,
+        2,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    }
+  }
+
   // Live pawn dots
   for (const p of state.pawns) {
     if (p.dead) continue;
@@ -4820,6 +5115,1051 @@ const SILVER_COIN_OFFSETS: ReadonlyArray<readonly [number, number]> = [
 ];
 
 // ============================================================================
+// First Light 30-Minute Prototype — 2.5D World Storytelling Visuals (Beats 2-5)
+// ============================================================================
+
+function drawPortableEmergencyLampBody(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  animTime: number,
+  reducedMotion: boolean,
+  isGhost: boolean,
+  validGhost = true
+) {
+  const glowPulse = reducedMotion ? 1 : 0.92 + Math.sin(animTime * 4.5) * 0.08;
+  const blocked = isGhost && !validGhost;
+
+  ctx.save();
+  if (isGhost) {
+    ctx.globalAlpha = 0.84;
+  }
+
+  // Grounded soft tripod shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.5, cy + 12.5, 11, 4.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Three splayed forged-iron tripod legs with brass foot caps
+  ctx.strokeStyle = blocked ? '#7f1d1d' : '#1e293b';
+  ctx.lineWidth = 2.4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 1);
+  ctx.lineTo(cx - 8.5, cy + 11.5);
+  ctx.moveTo(cx, cy + 1);
+  ctx.lineTo(cx + 8.5, cy + 11.5);
+  ctx.moveTo(cx, cy + 1);
+  ctx.lineTo(cx, cy + 13);
+  ctx.stroke();
+
+  ctx.strokeStyle = blocked ? '#ef4444' : '#64748b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 1);
+  ctx.lineTo(cx - 8.2, cy + 11);
+  ctx.moveTo(cx, cy + 1);
+  ctx.lineTo(cx + 8.2, cy + 11);
+  ctx.stroke();
+  ctx.lineCap = 'butt';
+
+  // Brass tripod collar & central lantern stanchion
+  ctx.fillStyle = blocked ? '#dc2626' : '#b48a46';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(cx - 2.6, cy - 3.5, 5.2, 6, 1.5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Soft warm glow behind the amber glass globe
+  const globeY = cy - 9.5;
+  const haloR = (isGhost ? 14 : 18) * glowPulse;
+  const halo = ctx.createRadialGradient(cx, globeY, 1.5, cx, globeY, haloR);
+  if (blocked) {
+    halo.addColorStop(0, 'rgba(248, 113, 113, 0.55)');
+    halo.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  } else {
+    halo.addColorStop(0, 'rgba(254, 240, 138, 0.72)');
+    halo.addColorStop(0.5, 'rgba(245, 166, 66, 0.28)');
+    halo.addColorStop(1, 'rgba(245, 166, 66, 0)');
+  }
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(cx, globeY, haloR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm amber beacon glass globe
+  ctx.fillStyle = blocked ? '#fca5a5' : '#f59e0b';
+  ctx.strokeStyle = blocked ? '#991b1b' : '#451a03';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(cx - 5.2, globeY - 5.2, 10.4, 10.4, 4.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Bright warm filament core + specular glass highlight
+  ctx.fillStyle = blocked ? '#fee2e2' : '#fef08a';
+  ctx.beginPath();
+  ctx.arc(cx, globeY, 3.1 * glowPulse, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(cx - 1.5, globeY - 1.6, 1.35, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Protective vertical iron cage bars & vented frontier hood
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - 4.8, globeY - 4.5);
+  ctx.lineTo(cx - 4.8, globeY + 4.8);
+  ctx.moveTo(cx + 4.8, globeY - 4.5);
+  ctx.lineTo(cx + 4.8, globeY + 4.8);
+  ctx.stroke();
+
+  // Top vented weather cap + brass carry bail ring
+  ctx.fillStyle = blocked ? '#991b1b' : '#1e293b';
+  ctx.beginPath();
+  ctx.moveTo(cx - 7.5, globeY - 4.6);
+  ctx.lineTo(cx, globeY - 9.2);
+  ctx.lineTo(cx + 7.5, globeY - 4.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = blocked ? '#f87171' : '#d4a353';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  ctx.strokeStyle = blocked ? '#fca5a5' : '#e8ad55';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.arc(cx, globeY - 10.5, 2.3, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function renderLampGhostPreview(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tx: number,
+  ty: number,
+  animTime: number,
+  reducedMotion: boolean
+) {
+  const clampedX = Math.max(0, Math.min(state.width - 1, tx));
+  const clampedY = Math.max(0, Math.min(state.height - 1, ty));
+  const valid = isTileValidForTool(state, clampedX, clampedY, { category: 'lamp' });
+  const px = clampedX * TILE_SIZE;
+  const py = clampedY * TILE_SIZE;
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+  const radiusPx = 4.5 * TILE_SIZE;
+
+  ctx.save();
+
+  // Soft golden translucent light-radius preview circle (~4.5 tiles)
+  const radGrad = ctx.createRadialGradient(cx, cy, TILE_SIZE * 0.3, cx, cy, radiusPx);
+  if (valid) {
+    radGrad.addColorStop(0, 'rgba(253, 224, 71, 0.22)');
+    radGrad.addColorStop(0.55, 'rgba(245, 166, 66, 0.11)');
+    radGrad.addColorStop(0.88, 'rgba(245, 166, 66, 0.05)');
+    radGrad.addColorStop(1, 'rgba(245, 166, 66, 0)');
+  } else {
+    radGrad.addColorStop(0, 'rgba(239, 68, 68, 0.18)');
+    radGrad.addColorStop(0.7, 'rgba(239, 68, 68, 0.07)');
+    radGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  }
+  ctx.fillStyle = radGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crisp perimeter light-radius ring
+  ctx.strokeStyle = valid ? 'rgba(253, 224, 71, 0.72)' : 'rgba(248, 113, 113, 0.72)';
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([7, 5]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Tile footprint frame
+  ctx.fillStyle = valid ? 'rgba(245, 166, 66, 0.2)' : 'rgba(239, 68, 68, 0.26)';
+  ctx.strokeStyle = valid ? '#fde047' : '#ef4444';
+  ctx.lineWidth = 1.7;
+  ctx.beginPath();
+  ctx.roundRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4, 5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Portable Emergency Lamp ghost silhouette
+  drawPortableEmergencyLampBody(ctx, cx, cy, animTime, reducedMotion, true, valid);
+
+  // Compact floating placement pill above tile
+  const label = valid ? 'Lamp · 4.5t light' : 'Blocked';
+  ctx.font = 'bold 10px Inter, sans-serif';
+  const tw = ctx.measureText(label).width + 14;
+  const bx = cx - tw / 2;
+  const by = py - 24;
+  ctx.fillStyle = 'rgba(12, 23, 38, 0.92)';
+  ctx.strokeStyle = valid ? '#f5a642' : '#ef4444';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, tw, 16.5, 6);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = valid ? '#fef3c7' : '#fca5a5';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, cx, by + 11.5);
+
+  ctx.restore();
+}
+
+function drawFirstLightGroundOverlays(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  fl: FirstLightState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+) {
+  // Beat 5: Lantern-Marked Shortcut Trail (compacted amber-gravel path stones + occasional trail cairn stakes)
+  const shortcut = fl.shortcutTiles;
+  if (shortcut && shortcut.length > 0) {
+    ctx.save();
+    for (let i = 0; i < shortcut.length; i++) {
+      const pt = shortcut[i];
+      if (pt.x < minX - 1 || pt.x > maxX + 1 || pt.y < minY - 1 || pt.y > maxY + 1) {
+        continue;
+      }
+      if (pt.y < 0 || pt.y >= state.height || pt.x < 0 || pt.x >= state.width) continue;
+      const tile = state.tiles[pt.y][pt.x];
+      const px = pt.x * TILE_SIZE;
+      const py = pt.y * TILE_SIZE;
+      const cx = px + TILE_SIZE * 0.5;
+      const cy = py + TILE_SIZE * 0.5;
+      const h = tileHash(pt.x * 3 + 5, pt.y * 5 + 11);
+      const h2 = tileHash(pt.x * 7 + 19, pt.y * 3 + 23);
+
+      // Smooth gravel bridge connector toward next adjacent tile on the trail
+      if (i + 1 < shortcut.length) {
+        const nxt = shortcut[i + 1];
+        const dx = nxt.x - pt.x;
+        const dy = nxt.y - pt.y;
+        if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1 && (dx !== 0 || dy !== 0)) {
+          ctx.fillStyle = 'rgba(182, 138, 78, 0.34)';
+          ctx.beginPath();
+          ctx.ellipse(
+            cx + dx * TILE_SIZE * 0.5,
+            cy + dy * TILE_SIZE * 0.5,
+            dx !== 0 ? 15 : 11,
+            dy !== 0 ? 15 : 11,
+            0,
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+        }
+      }
+
+      if (tile.terrain === 'water') {
+        // Wooden stepping-stone ford markers on shallow water
+        ctx.fillStyle = '#92623a';
+        ctx.strokeStyle = '#452610';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(cx - 10, cy - 4.5, 20, 9, 3);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        // Outer trodden earth lip
+        ctx.fillStyle = 'rgba(128, 92, 48, 0.34)';
+        ctx.beginPath();
+        ctx.ellipse(
+          cx + (h - 0.5) * 3,
+          cy + (h2 - 0.5) * 3,
+          15.5,
+          12.5,
+          h * Math.PI,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+
+        // Warm compacted amber-gravel path core
+        ctx.fillStyle = 'rgba(214, 172, 108, 0.52)';
+        ctx.beginPath();
+        ctx.ellipse(
+          cx + (h2 - 0.5) * 2.5,
+          cy + (h - 0.5) * 2.5,
+          12.2,
+          9.4,
+          h2 * Math.PI,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+
+        // Crisp scattered amber-ochre gravel stones
+        if (!lowPerf) {
+          ctx.fillStyle = '#e7cfa0';
+          ctx.beginPath();
+          ctx.ellipse(cx - 5.5 + h * 4, cy - 2.5 + h2 * 3, 2.4, 1.5, h, 0, Math.PI * 2);
+          ctx.ellipse(cx + 5.2 - h2 * 3, cy + 3.2 - h * 2, 2.1, 1.4, -h2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#a87d48';
+          ctx.beginPath();
+          ctx.arc(cx + 1.5, cy - 4.2 + h * 3, 1.4, 0, Math.PI * 2);
+          ctx.arc(cx - 2.2, cy + 4.8 - h2 * 2, 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Occasional tiny frontier trail cairn stake along the path edge
+      if (i % 3 === 1 && !tile.structure && tile.terrain !== 'water') {
+        const side = i % 2 === 0 ? 1 : -1;
+        const sx = cx + side * 12.5;
+        const sy = cy - 4;
+        // Tiny stacked pebble cairn base
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+        ctx.beginPath();
+        ctx.ellipse(sx + 0.8, sy + 4.2, 4.2, 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#94897d';
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + 3.4, 3.4, 1.9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#b5aaa0';
+        ctx.beginPath();
+        ctx.ellipse(sx - 0.3, sy + 1.6, 2.2, 1.3, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Slender wooden trail stake + warm amber cloth ribbon
+        ctx.strokeStyle = '#5c3415';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sx + 1.2, sy + 3);
+        ctx.lineTo(sx + 1.6, sy - 6.5);
+        ctx.stroke();
+        ctx.fillStyle = '#f5a642';
+        ctx.beginPath();
+        ctx.moveTo(sx + 1.8, sy - 5.8);
+        ctx.lineTo(sx + 6.4, sy - 4.6);
+        ctx.lineTo(sx + 1.8, sy - 3.2);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // Beat 2: Subtle pulsing amber terrain-suggestion rings before the lamp is placed
+  if (fl.stage === 'lamp_setup' && !fl.lampPlaced && fl.suggestedSpots && fl.suggestedSpots.length > 0) {
+    const pulse = reducedMotion ? 0.5 : Math.sin(animTime * 3.1) * 0.5 + 0.5;
+    ctx.save();
+    for (let i = 0; i < fl.suggestedSpots.length; i++) {
+      const spot = fl.suggestedSpots[i];
+      if (spot.x < minX - 2 || spot.x > maxX + 2 || spot.y < minY - 2 || spot.y > maxY + 2) {
+        continue;
+      }
+      const cx = (spot.x + 0.5) * TILE_SIZE;
+      const cy = (spot.y + 0.5) * TILE_SIZE;
+      const outerR = 17.5 + pulse * 4.2;
+
+      // Soft warm amber ground pool
+      ctx.fillStyle = `rgba(245, 166, 66, ${(0.12 + pulse * 0.08).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pulsing outer golden ring
+      ctx.strokeStyle = `rgba(253, 224, 71, ${(0.52 + pulse * 0.34).toFixed(3)})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Inner dashed guide circle
+      ctx.strokeStyle = 'rgba(245, 166, 66, 0.78)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, 12.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Tiny warm center marker pip
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawFirstLightWorldProps(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  fl: FirstLightState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  darkness: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+) {
+  // Beat 1 fallback: Gleaming silver wrench on ground if not yet held by Rex & unresolved
+  if (
+    fl.stage === 'rex_wrench' &&
+    !fl.rexHasWrench &&
+    !fl.rexResolvedAt &&
+    fl.wrenchX !== undefined &&
+    fl.wrenchY !== undefined &&
+    fl.wrenchX >= minX - 1 &&
+    fl.wrenchX <= maxX + 1 &&
+    fl.wrenchY >= minY - 1 &&
+    fl.wrenchY <= maxY + 1
+  ) {
+    const wx = (fl.wrenchX + 0.5) * TILE_SIZE;
+    const wy = (fl.wrenchY + 0.5) * TILE_SIZE;
+    ctx.save();
+    ctx.translate(wx, wy);
+    ctx.rotate(-0.4);
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.3)';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 9, 3.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(-6.5, -1.4, 13, 2.8, 1);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(6.8, 0, 3, 0.45, Math.PI * 2 - 0.45);
+    ctx.lineTo(5.6, -1.1);
+    ctx.lineTo(5.6, 1.1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Beat 2: Placed Portable Emergency Lamp + Warm Halo + Waving Camp Pennant + Brass Nameplate
+  if (
+    fl.lampPlaced &&
+    fl.lampX !== undefined &&
+    fl.lampY !== undefined &&
+    fl.lampX >= minX - 3 &&
+    fl.lampX <= maxX + 3 &&
+    fl.lampY >= minY - 3 &&
+    fl.lampY <= maxY + 3
+  ) {
+    const cx = (fl.lampX + 0.5) * TILE_SIZE;
+    const cy = (fl.lampY + 0.5) * TILE_SIZE;
+
+    // Warm radial ground halo right beneath the emergency lamp
+    const groundR = 34 + darkness * 24;
+    const groundGrad = ctx.createRadialGradient(cx, cy + 4, 3, cx, cy + 4, groundR);
+    groundGrad.addColorStop(0, `rgba(253, 224, 71, ${(0.24 + darkness * 0.16).toFixed(3)})`);
+    groundGrad.addColorStop(0.52, `rgba(245, 166, 66, ${(0.12 + darkness * 0.1).toFixed(3)})`);
+    groundGrad.addColorStop(1, 'rgba(245, 166, 66, 0)');
+    ctx.fillStyle = groundGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy + 4, groundR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Handcrafted 2.5D frontier tripod Emergency Beacon Lamp
+    drawPortableEmergencyLampBody(ctx, cx, cy, animTime, reducedMotion, false, true);
+
+    // Camp Pennant Flag planted cleanly beside the lamp post
+    const bannerColor = fl.campBannerColor || '#E8AD55';
+    const poleX = cx + 12.5;
+    const poleBaseY = cy + 10.5;
+    const poleTopY = cy - 15.5;
+
+    ctx.save();
+    // Pennant ground shadow
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(poleX + 2.5, poleBaseY + 1.5, 4.5, 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Timber & iron pennant staff + brass finial
+    ctx.strokeStyle = '#3b1f0b';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(poleX, poleBaseY);
+    ctx.lineTo(poleX, poleTopY);
+    ctx.stroke();
+    ctx.strokeStyle = '#925e32';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(poleX - 0.3, poleBaseY);
+    ctx.lineTo(poleX - 0.3, poleTopY);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e8ad55';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(poleX, poleTopY - 1.2, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Gently waving triangular cloth pennant (static graceful drape when reducedMotion)
+    const wave1 = reducedMotion ? 0.6 : Math.sin(animTime * 3.3) * 2.2;
+    const wave2 = reducedMotion ? -0.4 : Math.cos(animTime * 3.3 + 1.1) * 2.6;
+    ctx.fillStyle = bannerColor;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(poleX + 0.8, poleTopY + 1);
+    ctx.quadraticCurveTo(poleX + 8.5, poleTopY + 0.5 + wave1, poleX + 16.5, poleTopY + 4.8 + wave2);
+    ctx.quadraticCurveTo(poleX + 8.5, poleTopY + 9.2 + wave1 * 0.75, poleX + 0.8, poleTopY + 10.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle frontier pale-gold trim stitch along the pennant center
+    ctx.strokeStyle = 'rgba(255, 248, 232, 0.52)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(poleX + 2.5, poleTopY + 5.5);
+    ctx.quadraticCurveTo(poleX + 8.5, poleTopY + 4.8 + wave1 * 0.85, poleX + 13.5, poleTopY + 5.1 + wave2 * 0.8);
+    ctx.stroke();
+    ctx.restore();
+
+    // Clean subtle brass nameplate tag beneath the lamp when campLabel is set
+    if (fl.campLabel && fl.campLabel.trim().length > 0) {
+      const rawName = fl.campLabel.trim();
+      const label = rawName.length > 20 ? rawName.slice(0, 19) + '…' : rawName;
+      ctx.save();
+      ctx.font = 'bold 8.5px Inter, sans-serif';
+      const nw = Math.max(30, ctx.measureText(label).width + 12);
+      const nh = 13;
+      const nx = cx - nw / 2;
+      const ny = cy + 16.5;
+
+      ctx.fillStyle = 'rgba(12, 23, 38, 0.88)';
+      ctx.strokeStyle = '#d4a353';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(nx, ny, nw, nh, 3.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // Tiny corner brass rivets
+      ctx.fillStyle = '#e8ad55';
+      ctx.fillRect(nx + 2, ny + nh / 2 - 0.7, 1.4, 1.4);
+      ctx.fillRect(nx + nw - 3.4, ny + nh / 2 - 0.7, 1.4, 1.4);
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, cx, ny + 9.4);
+      ctx.restore();
+    }
+  }
+
+  // Beat 5: Second Crossroads Lantern (handcrafted wooden-post frontier lantern with warm flame)
+  if (
+    fl.secondLampX !== undefined &&
+    fl.secondLampY !== undefined &&
+    fl.secondLampX >= minX - 2 &&
+    fl.secondLampX <= maxX + 2 &&
+    fl.secondLampY >= minY - 2 &&
+    fl.secondLampY <= maxY + 2
+  ) {
+    const cx = (fl.secondLampX + 0.5) * TILE_SIZE;
+    const cy = (fl.secondLampY + 0.5) * TILE_SIZE;
+    const flick = reducedMotion ? 0 : Math.sin(animTime * 9.5 + fl.secondLampX) * 0.9;
+    const sway = reducedMotion ? 0 : Math.sin(animTime * 2.4) * 0.7;
+
+    ctx.save();
+    // Warm radial amber ground pool
+    const groundR = 28 + darkness * 18;
+    const grad = ctx.createRadialGradient(cx + 3, cy + 4, 2, cx + 3, cy + 4, groundR);
+    grad.addColorStop(0, `rgba(253, 224, 71, ${(0.22 + darkness * 0.14).toFixed(3)})`);
+    grad.addColorStop(0.55, `rgba(245, 166, 66, ${(0.1 + darkness * 0.08).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 166, 66, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx + 3, cy + 4, groundR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Grounded post shadow
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.3)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 12, 8.5, 3.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sturdy carved timber crossroads post + top iron-bracket arm
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#3b1f0b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(cx - 5.2, cy - 13, 4.4, 25, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Angled wooden cross-arm + brace
+    ctx.fillStyle = '#92400e';
+    ctx.beginPath();
+    ctx.roundRect(cx - 5.5, cy - 14.2, 14.5, 3.2, 1.2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#5c2d0c';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 1.2, cy - 7);
+    ctx.lineTo(cx + 4.2, cy - 11.2);
+    ctx.stroke();
+
+    // Hanging iron frontier lantern box & warm dancing flame
+    const lx = cx + 6.5 + sway;
+    const ly = cy - 5.5;
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + 6.5, cy - 11);
+    ctx.lineTo(lx, ly - 4.5);
+    ctx.stroke();
+
+    // Lantern glow
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
+    ctx.beginPath();
+    ctx.arc(lx, ly, 10.5 + flick * 0.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Iron frame & amber glass housing
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(lx - 3.6, ly - 4, 7.2, 8, 2);
+    ctx.fill();
+    ctx.stroke();
+    // Lantern roof cap
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(lx - 4.8, ly - 3.8);
+    ctx.lineTo(lx, ly - 6.8);
+    ctx.lineTo(lx + 4.8, ly - 3.8);
+    ctx.closePath();
+    ctx.fill();
+    // Inner golden flame
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.ellipse(lx + flick * 0.25, ly + 0.3, 1.8, 2.7 + Math.abs(flick) * 0.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Beat 3: Distant Answering Lantern nestled at the tree edge
+  if (
+    fl.signalEdgeX !== undefined &&
+    fl.signalEdgeY !== undefined &&
+    (fl.stage === 'signal_reply' || fl.stage === 'stranger_choice') &&
+    fl.signalEdgeX >= minX - 2 &&
+    fl.signalEdgeX <= maxX + 2 &&
+    fl.signalEdgeY >= minY - 2 &&
+    fl.signalEdgeY <= maxY + 2
+  ) {
+    const sx = (fl.signalEdgeX + 0.5) * TILE_SIZE;
+    const sy = (fl.signalEdgeY + 0.5) * TILE_SIZE;
+    const breathe = reducedMotion ? 1 : 0.9 + Math.sin(animTime * 3.8) * 0.1;
+
+    ctx.save();
+    const glow = ctx.createRadialGradient(sx, sy, 2, sx, sy, 24 * breathe);
+    glow.addColorStop(0, 'rgba(254, 240, 138, 0.52)');
+    glow.addColorStop(0.45, 'rgba(245, 166, 66, 0.22)');
+    glow.addColorStop(1, 'rgba(245, 166, 66, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 24 * breathe, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Small nestled hand-lantern housing in the treeline
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.roundRect(sx - 3.6, sy - 4.6, 7.2, 8.8, 2.2);
+    ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(sx, sy - 0.2, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Beat 5: Drifting River Signal Lantern (aftermath_open) + optional Marked Pennant
+  if (
+    fl.stage === 'aftermath_open' &&
+    fl.riverLeadPos &&
+    fl.riverLeadPos.x >= minX - 2 &&
+    fl.riverLeadPos.x <= maxX + 2 &&
+    fl.riverLeadPos.y >= minY - 2 &&
+    fl.riverLeadPos.y <= maxY + 2
+  ) {
+    const baseX = (fl.riverLeadPos.x + 0.5) * TILE_SIZE;
+    const baseY = (fl.riverLeadPos.y + 0.5) * TILE_SIZE;
+    const bobY = reducedMotion ? 0 : Math.sin(animTime * 1.9) * 2.4;
+    const driftX = reducedMotion ? 0 : Math.cos(animTime * 1.1) * 1.8;
+    const rx = baseX + driftX;
+    const ry = baseY + bobY;
+
+    ctx.save();
+    // Soft water reflection shimmer & concentric water ripples
+    const ripple = reducedMotion ? 0.5 : (animTime * 0.45) % 1;
+    if (!lowPerf) {
+      ctx.strokeStyle = `rgba(224, 242, 254, ${(0.38 * (1 - ripple)).toFixed(2)})`;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry + 4.5, 8 + ripple * 11, 3.8 + ripple * 5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    const waterGlow = ctx.createRadialGradient(rx, ry + 2, 1.5, rx, ry + 2, 22);
+    waterGlow.addColorStop(0, 'rgba(253, 224, 71, 0.36)');
+    waterGlow.addColorStop(0.55, 'rgba(245, 166, 66, 0.14)');
+    waterGlow.addColorStop(1, 'rgba(245, 166, 66, 0)');
+    ctx.fillStyle = waterGlow;
+    ctx.beginPath();
+    ctx.arc(rx, ry + 2, 22, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Miniature floating cedar raft base
+    ctx.fillStyle = '#6b3e1f';
+    ctx.strokeStyle = '#291508';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(rx, ry + 3.8, 6.8, 3.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Glowing floating warm paper/amber lantern
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(rx - 3.6, ry - 4.4, 7.2, 7.8, 2.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(rx, ry - 0.6, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tiny pennant marker stake if player marked the river lead
+    if (fl.riverLeadAction === 'marked') {
+      const mx = baseX + 14;
+      const my = baseY - 2;
+      const bannerColor = fl.campBannerColor || '#E8AD55';
+      const wave = reducedMotion ? 0 : Math.sin(animTime * 3.5) * 1.4;
+      ctx.strokeStyle = '#3b1f0b';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(mx, my + 7);
+      ctx.lineTo(mx, my - 11);
+      ctx.stroke();
+      ctx.fillStyle = bannerColor;
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(mx + 0.6, my - 10.5);
+      ctx.lineTo(mx + 10.5, my - 7.5 + wave);
+      ctx.lineTo(mx + 0.6, my - 4.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawSignalPulseRings(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  age: number,
+  totalWindow: number,
+  patternCount: 1 | 2 | 3,
+  zoom: number,
+  reducedMotion: boolean
+) {
+  ctx.save();
+  if (reducedMotion) {
+    // Calm, non-flashing steady concentric golden rings so reduced-motion players read the exact count safely
+    const progress = Math.max(0, Math.min(1, age / totalWindow));
+    const fade = Math.sin(progress * Math.PI);
+    for (let i = 0; i < patternCount; i++) {
+      const ringR = (16 + i * 15 + progress * 24) * Math.max(0.75, zoom);
+      ctx.strokeStyle = `rgba(253, 224, 71, ${(0.78 * fade).toFixed(3)})`;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Crisp count pip badge above the signal source
+    const badge = `✦ ×${patternCount}`;
+    ctx.font = 'bold 10px Inter, sans-serif';
+    const bw = ctx.measureText(badge).width + 10;
+    const by = sy - (26 + patternCount * 5) * Math.max(0.8, zoom);
+    ctx.globalAlpha = Math.min(1, fade * 1.4);
+    ctx.fillStyle = 'rgba(12, 23, 38, 0.9)';
+    ctx.strokeStyle = '#f5a642';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(sx - bw / 2, by - 8, bw, 15, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fde047';
+    ctx.textAlign = 'center';
+    ctx.fillText(badge, sx, by + 3);
+  } else {
+    // Crisp rhythmic staggered golden signal rings matching exact count (1, 2, or 3)
+    const spacing = totalWindow >= 3 ? 0.62 : 0.48;
+    const pulseDur = totalWindow >= 3 ? 1.35 : 1.18;
+    for (let i = 0; i < patternCount; i++) {
+      const localAge = age - i * spacing;
+      if (localAge < 0 || localAge > pulseDur) continue;
+      const p = localAge / pulseDur;
+      const easeOut = 1 - Math.pow(1 - p, 2.2);
+      const alpha = (1 - p) * (p < 0.12 ? p / 0.12 : 1);
+      const r = (10 + easeOut * 74) * Math.max(0.7, zoom);
+
+      // Soft warm outer glow ring
+      ctx.strokeStyle = `rgba(245, 166, 66, ${(alpha * 0.45).toFixed(3)})`;
+      ctx.lineWidth = 5.2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Crisp golden signal wave
+      ctx.strokeStyle = `rgba(253, 224, 71, ${(alpha * 0.94).toFixed(3)})`;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Warm onset flare right at the lantern core
+      if (p < 0.28) {
+        const coreAlpha = (1 - p / 0.28) * 0.85;
+        const coreR = (10 + (1 - p / 0.28) * 9) * Math.max(0.75, zoom);
+        const flare = ctx.createRadialGradient(sx, sy, 1, sx, sy, coreR);
+        flare.addColorStop(0, `rgba(255, 251, 235, ${coreAlpha.toFixed(3)})`);
+        flare.addColorStop(0.55, `rgba(253, 224, 71, ${(coreAlpha * 0.55).toFixed(3)})`);
+        flare.addColorStop(1, 'rgba(245, 166, 66, 0)');
+        ctx.fillStyle = flare;
+        ctx.beginPath();
+        ctx.arc(sx, sy, coreR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function drawFirstLightPostLightSignals(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  fl: FirstLightState,
+  camera: Camera,
+  showMinimap: boolean,
+  animTime: number,
+  reducedMotion: boolean,
+  lowPerf: boolean,
+  shakeX: number,
+  shakeY: number
+) {
+  const zoom = camera.zoom;
+  const cxView = width / 2;
+  const cyView = height / 2;
+
+  // Beat 2: Crisp terrain-suggestion labels (Sheltered / Lookout) projected cleanly above dusk/night
+  if (fl.stage === 'lamp_setup' && !fl.lampPlaced && fl.suggestedSpots && fl.suggestedSpots.length > 0) {
+    ctx.save();
+    ctx.font = 'bold 9.5px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    for (let i = 0; i < fl.suggestedSpots.length; i++) {
+      const spot = fl.suggestedSpots[i];
+      const sx = ((spot.x + 0.5) * TILE_SIZE - camera.x) * zoom + cxView + shakeX;
+      const sy = ((spot.y + 0.5) * TILE_SIZE - camera.y) * zoom + cyView + shakeY;
+      if (sx < -60 || sx > width + 60 || sy < -40 || sy > height + 40) continue;
+
+      const text = spot.label || (spot.id === 'sheltered' ? 'Sheltered' : 'Lookout');
+      const bw = ctx.measureText(text).width + 12;
+      const bh = 15;
+      const by = sy - 22 * Math.max(0.85, zoom) - bh;
+
+      ctx.fillStyle = 'rgba(12, 23, 38, 0.9)';
+      ctx.strokeStyle = '#f5a642';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.roundRect(sx - bw / 2, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillText(text, sx, by + 10.6);
+    }
+    ctx.restore();
+  }
+
+  // Beat 2: Interactive Player Lamp Blink Ripples (within 2.4s of playerBlinkAt)
+  if (
+    fl.lampPlaced &&
+    fl.lampX !== undefined &&
+    fl.lampY !== undefined &&
+    fl.playerBlinkAt !== undefined
+  ) {
+    const blinkAge = state.gameTime - fl.playerBlinkAt;
+    if (blinkAge >= 0 && blinkAge <= 2.4) {
+      const sx = ((fl.lampX + 0.5) * TILE_SIZE - camera.x) * zoom + cxView + shakeX;
+      const sy = ((fl.lampY + 0.5) * TILE_SIZE - camera.y - 8) * zoom + cyView + shakeY;
+      if (sx > -120 && sx < width + 120 && sy > -120 && sy < height + 120) {
+        drawSignalPulseRings(
+          ctx,
+          sx,
+          sy,
+          blinkAge,
+          2.4,
+          fl.playerBlinkPattern ?? 1,
+          zoom,
+          reducedMotion
+        );
+      }
+    }
+  }
+
+  // Beat 3: Distant Answering Light Across the Trees + Mirrored Blink + Off-Screen Golden Chevron
+  if (
+    fl.signalEdgeX !== undefined &&
+    fl.signalEdgeY !== undefined &&
+    (fl.stage === 'signal_reply' || fl.stage === 'stranger_choice')
+  ) {
+    const sx = ((fl.signalEdgeX + 0.5) * TILE_SIZE - camera.x) * zoom + cxView + shakeX;
+    const sy = ((fl.signalEdgeY + 0.5) * TILE_SIZE - camera.y) * zoom + cyView + shakeY;
+    const onScreen = sx >= 22 && sx <= width - 22 && sy >= 46 && sy <= height - 62;
+
+    const replyAge = fl.replyBlinkAt !== undefined ? state.gameTime - fl.replyBlinkAt : -1;
+    const replyActive = replyAge >= 0 && replyAge <= 3.2;
+    const replyCount = fl.replyBlinkPattern ?? fl.playerBlinkPattern ?? 1;
+
+    if (onScreen) {
+      // Crisp luminous distant lantern glint piercing twilight trees
+      const twinkle = reducedMotion ? 1 : 0.78 + Math.sin(animTime * 4.6) * 0.22;
+      const starR = (replyActive ? 10.5 : 7.5) * twinkle * Math.max(0.85, Math.min(1.4, zoom));
+      ctx.save();
+      const glint = ctx.createRadialGradient(sx, sy, 1, sx, sy, starR * 2.4);
+      glint.addColorStop(0, 'rgba(255, 251, 235, 0.95)');
+      glint.addColorStop(0.35, 'rgba(253, 224, 71, 0.65)');
+      glint.addColorStop(1, 'rgba(245, 166, 66, 0)');
+      ctx.fillStyle = glint;
+      ctx.beginPath();
+      ctx.arc(sx, sy, starR * 2.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (!lowPerf || replyActive) {
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - starR);
+        ctx.lineTo(sx + starR * 0.22, sy - starR * 0.22);
+        ctx.lineTo(sx + starR, sy);
+        ctx.lineTo(sx + starR * 0.22, sy + starR * 0.22);
+        ctx.lineTo(sx, sy + starR);
+        ctx.lineTo(sx - starR * 0.22, sy + starR * 0.22);
+        ctx.lineTo(sx - starR, sy);
+        ctx.lineTo(sx - starR * 0.22, sy - starR * 0.22);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      if (replyActive) {
+        drawSignalPulseRings(ctx, sx, sy, replyAge, 3.2, replyCount, zoom, reducedMotion);
+      }
+    } else if (replyAge >= 0 && replyAge <= 5.5) {
+      // Subtle off-screen directional golden chevron "Signal ×N" on the viewport edge
+      const padL = 44;
+      const padR = 44;
+      const padT = 68;
+      const padB = 84;
+      const halfSafeW = Math.max(20, width / 2 - padR);
+      const halfSafeH = Math.max(20, (height - padT - padB) / 2);
+      const centerY = padT + halfSafeH;
+
+      const dx = sx - cxView;
+      const dy = sy - centerY;
+      const scaleX = dx !== 0 ? halfSafeW / Math.abs(dx) : Infinity;
+      const scaleY = dy !== 0 ? halfSafeH / Math.abs(dy) : Infinity;
+      const t = Math.min(scaleX, scaleY, 1);
+
+      let ex = Math.max(padL, Math.min(width - padR, cxView + dx * t));
+      let ey = Math.max(padT, Math.min(height - padB, centerY + dy * t));
+
+      const minimap = showMinimap ? getMinimapRect(width, height) : null;
+      if (minimap && ex > minimap.mx - 36 && ey > minimap.my - 26) {
+        ey = Math.max(padT, minimap.my - 28);
+      }
+
+      const angle = Math.atan2(sy - ey, sx - ex);
+      const label = `Signal ×${replyCount}`;
+      const fadeOut = replyAge <= 3.2 ? 1 : Math.max(0, 1 - (replyAge - 3.2) / 2.3);
+      const pulse = reducedMotion ? 1 : 0.88 + Math.sin(animTime * 5.2) * 0.12;
+
+      ctx.save();
+      ctx.globalAlpha = fadeOut * pulse;
+      ctx.font = 'bold 10.5px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      const pillW = Math.max(66, ctx.measureText(label).width + 18);
+      const pillH = 22;
+
+      // Outward golden directional chevron pointer
+      const tipX = ex + Math.cos(angle) * (pillW / 2 + 8);
+      const tipY = ey + Math.sin(angle) * (pillH / 2 + 8);
+      ctx.save();
+      ctx.translate(tipX, tipY);
+      ctx.rotate(angle);
+      ctx.fillStyle = '#fde047';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(6.5, 0);
+      ctx.lineTo(-4.5, -5.2);
+      ctx.lineTo(-2.4, 0);
+      ctx.lineTo(-4.5, 5.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Warm twilight-navy pill with brass/gold rim
+      ctx.fillStyle = 'rgba(15, 25, 40, 0.94)';
+      ctx.strokeStyle = '#f5a642';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(ex - pillW / 2, ey - pillH / 2, pillW, pillH, 11);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef08a';
+      ctx.fillText(label, ex, ey + 3.8);
+      ctx.restore();
+    }
+  }
+}
+
+// ============================================================================
 // Main Render Entry Point (Preserves Exact Public Signature)
 // ============================================================================
 
@@ -4852,6 +6192,7 @@ export function renderGame(
 
   const colonyPowered = getColonyPower(state).powered;
   const colonyIdx = getColonyIndex(state);
+  const fl = state.firstLight?.enabled ? state.firstLight : null;
 
   // Compute day/night darkness upfront so enclosed cabin walls glow warmly at dusk/night
   const hour = state.hour;
@@ -4894,6 +6235,22 @@ export function renderGame(
         drawFilth(ctx, tile, px, py);
       }
     }
+  }
+
+  // Layer 1b: First Light Ground Overlays (Shortcut Gravel Trail & Camp Spot Suggestions)
+  if (fl) {
+    drawFirstLightGroundOverlays(
+      ctx,
+      state,
+      fl,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      animTime,
+      lowPerf,
+      reducedMotion
+    );
   }
 
   // Layer 2: Natural Objects, Structures, 4-Stage Blueprints, Designations, Tactical Overlays & Fires
@@ -4964,6 +6321,23 @@ export function renderGame(
         ctx.fill();
       }
     }
+  }
+
+  // Layer 2b: First Light 2.5D Props (Portable Lamp + Pennant, Crossroads Lamp, Treeline & River Signals)
+  if (fl) {
+    drawFirstLightWorldProps(
+      ctx,
+      state,
+      fl,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      darkness,
+      animTime,
+      lowPerf,
+      reducedMotion
+    );
   }
 
   // Layer 3: Ground Resource Stacks
@@ -5246,8 +6620,12 @@ export function renderGame(
     }
   }
 
-  // Layer 7: Hollow-Wall Drag Preview
-  if (dragRect && activeTool.category !== 'select') {
+  // Layer 7: Hollow-Wall Drag Preview & Portable Lamp Ghost Light-Radius Preview
+  if (activeTool.category === 'lamp') {
+    const previewTx = dragRect ? dragRect.x1 : Math.floor(camera.x / TILE_SIZE);
+    const previewTy = dragRect ? dragRect.y1 : Math.floor(camera.y / TILE_SIZE);
+    renderLampGhostPreview(ctx, state, previewTx, previewTy, animTime, reducedMotion);
+  } else if (dragRect && activeTool.category !== 'select') {
     renderDragPreview(ctx, state, dragRect, activeTool);
   }
 
@@ -5328,6 +6706,24 @@ export function renderGame(
   }
 
   // --- SCREEN-SPACE READABILITY PASS (Crisp above Night Lighting) ---
+  // First Light Luminous Signal Ripples, Suggested Spot Labels & Off-Screen Reply Chevron
+  if (fl) {
+    drawFirstLightPostLightSignals(
+      ctx,
+      width,
+      height,
+      state,
+      fl,
+      camera,
+      showMinimap,
+      animTime,
+      reducedMotion,
+      lowPerf,
+      shakeX,
+      shakeY
+    );
+  }
+
   // Pass 2: 2-Pass Anti-Overlapping Crowd Pawn Labels + Zoom LOD
   drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY);
 

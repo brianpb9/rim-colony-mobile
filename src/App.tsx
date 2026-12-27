@@ -45,6 +45,9 @@ import {
   ZoomOut,
   Coins,
   Check,
+  Flag,
+  Radio,
+  Sparkles,
 } from 'lucide-react';
 import { BUILD_MENU_ORDER, ROOM_PREFABS, STRUCTURES, TILE_SIZE } from './game/constants';
 import {
@@ -72,6 +75,17 @@ import {
 import { createInitialGameState } from './game/mapGen';
 import { Camera } from './game/renderer';
 import { sound } from './game/sound';
+import {
+  FIRST_LIGHT_BANNER_COLORS,
+  actOnRiverLead,
+  callRexToPawn,
+  chooseFirstLightPath,
+  customizeFirstLightCamp,
+  getScoutChoreImpact,
+  placePortableLamp,
+  skipFirstLightStory,
+  triggerLampBlink,
+} from './game/story/firstLight';
 import {
   archiveColonyLegacy,
   loadEchoColonies,
@@ -170,6 +184,14 @@ export function App() {
   const [saveToast, setSaveToast] = useState<{ text: string; ok: boolean } | null>(null);
   const [welcomeBackMsg, setWelcomeBackMsg] = useState<string | null>(null);
 
+  // First Light non-blocking Story Chip & Lamp Control state
+  const [lampPanelOpen, setLampPanelOpen] = useState(false);
+  const [lampCustomizeMode, setLampCustomizeMode] = useState(false);
+  const [campNameDraft, setCampNameDraft] = useState('Lantern Rest');
+  const [campColorDraft, setCampColorDraft] = useState('#E8AD55');
+  const [selectedScoutId, setSelectedScoutId] = useState<string>('');
+  const [storyChipCollapsed, setStoryChipCollapsed] = useState(false);
+
   // Core mutable simulation & camera refs
   const stateRef = useRef<GameState>(createInitialGameState('Emberfall', 'temperate', 'classic', 'crashlanded'));
   const cameraRef = useRef<Camera>({
@@ -213,6 +235,15 @@ export function App() {
     }, 10000);
     return () => window.clearTimeout(timer);
   }, [welcomeBackMsg]);
+
+  // Expand story chip cleanly when First Light advances to a new beat
+  const currentFirstLightStage = stateRef.current.firstLight?.stage;
+  useEffect(() => {
+    if (currentFirstLightStage) {
+      setStoryChipCollapsed(false);
+      setLampCustomizeMode(false);
+    }
+  }, [currentFirstLightStage]);
 
   // Sync accessibility prefs to DOM & GameState
   useEffect(() => {
@@ -452,7 +483,10 @@ export function App() {
         else if (moreOpen) setMoreOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
         else if (resourcePopover) setResourcePopover(null);
-        else {
+        else if (lampPanelOpen) {
+          setLampPanelOpen(false);
+          setLampCustomizeMode(false);
+        } else {
           setActiveTool({ category: 'select' });
           setDockTab('select');
           setSelectedPawnIds([]);
@@ -461,7 +495,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [started, profileModal, researchTradeTab, worldTab, guideOpen, moreOpen, settingsOpen, resourcePopover, forceUiSync]);
+  }, [started, profileModal, researchTradeTab, worldTab, guideOpen, moreOpen, settingsOpen, resourcePopover, lampPanelOpen, forceUiSync]);
 
   // Title Dashboard handlers
   const handleContinueSlot = useCallback((colonyId: string) => {
@@ -489,6 +523,12 @@ export function App() {
     setSelectedPawnIds([]);
     setActiveTool({ category: 'select' });
     setDockTab('select');
+    setLampPanelOpen(false);
+    setLampCustomizeMode(false);
+    setStoryChipCollapsed(false);
+    setCampNameDraft(loaded.firstLight?.campLabel || 'Lantern Rest');
+    setCampColorDraft(loaded.firstLight?.campBannerColor || '#E8AD55');
+    setSelectedScoutId('');
     setStarted(true);
     forceUiSync();
   }, [settings, showToast, forceUiSync]);
@@ -500,6 +540,7 @@ export function App() {
       difficulty: DifficultyType;
       scenario: ScenarioType;
       crew: Pawn[];
+      firstLightPrototype?: boolean;
     }) => {
       sound.unlock();
       // NEVER call clearSaveGame() here — Colony A stays preserved in its own slot (P0-01)!
@@ -510,7 +551,8 @@ export function App() {
         config.difficulty,
         config.scenario,
         config.crew,
-        echos
+        echos,
+        config.firstLightPrototype
       );
       fresh.hudPrefs = {
         reducedMotion: settings.reducedMotion,
@@ -530,6 +572,12 @@ export function App() {
       setSelectedPawnIds([]);
       setActiveTool({ category: 'select' });
       setDockTab('select');
+      setLampPanelOpen(false);
+      setLampCustomizeMode(false);
+      setStoryChipCollapsed(false);
+      setCampNameDraft(fresh.firstLight?.campLabel || 'Lantern Rest');
+      setCampColorDraft(fresh.firstLight?.campBannerColor || '#E8AD55');
+      setSelectedScoutId('');
       setStarted(true);
       forceUiSync();
     },
@@ -672,6 +720,54 @@ export function App() {
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const undoCount = state.undoStack?.length ?? 0;
 
+  const fl = state.firstLight;
+  const flActive = Boolean(
+    fl?.enabled &&
+      fl.stage !== 'skipped' &&
+      !anyFullModalOpen &&
+      !state.gameOver &&
+      !state.victory
+  );
+
+  type FirstLightChipMode =
+    | null
+    | 'rex_wrench'
+    | 'lamp_place'
+    | 'camp_touch'
+    | 'signal_reply'
+    | 'lamp_controls'
+    | 'stranger_choice'
+    | 'aftermath_lead';
+
+  let firstLightChipMode: FirstLightChipMode = null;
+  if (flActive && fl) {
+    if (fl.stage === 'rex_wrench' && fl.rexHasWrench) {
+      firstLightChipMode = 'rex_wrench';
+    } else if (activeTool.category === 'lamp') {
+      firstLightChipMode = 'lamp_place';
+    } else if (fl.stage === 'lamp_setup' && !fl.lampPlaced) {
+      firstLightChipMode = 'lamp_place';
+    } else if (fl.stage === 'lamp_setup' && fl.lampPlaced && (!fl.campCustomized || lampPanelOpen)) {
+      firstLightChipMode = 'camp_touch';
+    } else if (lampPanelOpen && fl.lampPlaced) {
+      firstLightChipMode = lampCustomizeMode ? 'camp_touch' : 'lamp_controls';
+    } else if (fl.stage === 'signal_reply') {
+      firstLightChipMode = 'signal_reply';
+    } else if (fl.stage === 'stranger_choice' && !fl.choiceMade) {
+      firstLightChipMode = 'stranger_choice';
+    } else if (fl.stage === 'aftermath_open' && !fl.riverLeadAction) {
+      firstLightChipMode = 'aftermath_lead';
+    }
+  }
+
+  const eligibleScouts = colonists.filter((p) => !p.downed && !p.awayOnExpeditionId);
+  const effectiveScout =
+    eligibleScouts.find((p) => p.id === selectedScoutId) ?? eligibleScouts[0] ?? null;
+  const scoutImpact =
+    firstLightChipMode === 'stranger_choice' && effectiveScout
+      ? getScoutChoreImpact(state, effectiveScout.id)
+      : null;
+
   const WeatherIcon =
     state.weather.type === 'rain'
       ? CloudRain
@@ -709,6 +805,22 @@ export function App() {
         onStateMutated={forceUiSync}
         onVisitorTap={(vid) => {
           openVisitorProfile(stateRef.current, vid);
+          forceUiSync();
+        }}
+        onLampTap={() => {
+          const curFl = stateRef.current.firstLight;
+          setCampNameDraft(curFl?.campLabel || 'Lantern Rest');
+          setCampColorDraft(curFl?.campBannerColor || FIRST_LIGHT_BANNER_COLORS[0].hex);
+          setStoryChipCollapsed(false);
+          if (activeTool.category === 'lamp') {
+            setActiveTool({ category: 'select' });
+            setDockTab('select');
+            setLampCustomizeMode(!curFl?.campCustomized);
+            setLampPanelOpen(true);
+          } else {
+            setLampCustomizeMode(false);
+            setLampPanelOpen((v) => !v);
+          }
           forceUiSync();
         }}
         onMissingResource={(info) => {
@@ -1409,19 +1521,9 @@ export function App() {
         </button>
       </div>
 
-      {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape; lifted cleanly above Combat Bar on Portrait) */}
-      {selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
-        <div
-          className={`pointer-events-auto absolute z-20 ${
-            isWide
-              ? 'right-16 top-28'
-              : downedColonists.length > 0 && isTacticalMode
-                ? 'left-1/2 -translate-x-1/2 bottom-[206px] w-[calc(100%-16px)] max-w-[420px]'
-                : isTacticalMode || downedColonists.length > 0
-                  ? 'left-1/2 -translate-x-1/2 bottom-[148px] w-[calc(100%-16px)] max-w-[420px]'
-                  : 'left-1/2 -translate-x-1/2 bottom-[84px] w-[calc(100%-16px)] max-w-[420px]'
-          }`}
-        >
+      {/* LEVEL 1 QUICK INSPECTOR (Side-docked on Desktop/Landscape) */}
+      {isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
+        <div className="pointer-events-auto absolute z-20 right-16 top-28">
           <ColonistInspector
             state={state}
             pawn={selectedPawn}
@@ -1436,6 +1538,655 @@ export function App() {
 
       {/* BOTTOM CONTEXTUAL DOCK & SUB-BARS */}
       <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col items-center gap-1.5 px-2 pb-2 safe-bottom safe-x">
+        {/* FIRST LIGHT COMPACT NON-BLOCKING STORY CHIP (Lifts smoothly above Inspector/Tactical/Dock) */}
+        {firstLightChipMode && fl && (
+          storyChipCollapsed &&
+          firstLightChipMode !== 'lamp_controls' &&
+          activeTool.category !== 'lamp' ? (
+            <button
+              type="button"
+              data-testid="first-light-chip-reopen"
+              onClick={() => {
+                sound.unlock();
+                sound.play('click');
+                setStoryChipCollapsed(false);
+              }}
+              className="pointer-events-auto min-h-[44px] px-3.5 rounded-xl rim-panel-warm border border-[#E8AD55]/85 text-xs font-bold text-[#E8AD55] shadow-xl flex items-center gap-2"
+            >
+              <Sparkles className="w-4 h-4 shrink-0" />
+              <span>First Light · Show Prompt</span>
+            </button>
+          ) : (
+            <section
+              data-testid={`first-light-chip-${firstLightChipMode}`}
+              aria-label="First Light Story Prompt"
+              className={`pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/85 px-3 py-2.5 shadow-2xl space-y-2 ${
+                firstLightChipMode === 'stranger_choice'
+                  ? isLandscape
+                    ? 'max-h-[124px] overflow-y-auto'
+                    : 'max-h-[42dvh] overflow-y-auto'
+                  : isLandscape
+                    ? 'max-h-[116px] overflow-y-auto'
+                    : ''
+              }`}
+            >
+              {/* BEAT 1: REX & WRENCH */}
+              {firstLightChipMode === 'rex_wrench' && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                        <Sparkles className="w-3 h-3 shrink-0" />
+                        <span>First Light · Camp Hound</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                        Rex swiped a wrench — tap near any colonist to call him back.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setStoryChipCollapsed(true)}
+                      aria-label="Minimize story prompt"
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="first-light-call-rex"
+                      onClick={() => {
+                        sound.unlock();
+                        callRexToPawn(state);
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[120px]"
+                    >
+                      Call Rex
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-play-free"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        skipFirstLightStory(state);
+                        setLampPanelOpen(false);
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1] hover:text-[#F1EDE2]"
+                    >
+                      Play Free
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* BEAT 2A: PLACE PORTABLE EMERGENCY LAMP */}
+              {firstLightChipMode === 'lamp_place' && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                        <Flame className="w-3 h-3 shrink-0" />
+                        <span>First Light · Portable Emergency Lamp</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                        {activeTool.category === 'lamp'
+                          ? 'Tap any clear ground tile on the map to set down your lamp.'
+                          : 'Place your Portable Emergency Lamp anywhere valid.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeTool.category === 'lamp') {
+                          setActiveTool({ category: 'select' });
+                        } else {
+                          setStoryChipCollapsed(true);
+                        }
+                      }}
+                      aria-label={activeTool.category === 'lamp' ? 'Cancel lamp placement' : 'Minimize story prompt'}
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="first-light-place-lamp-btn"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        if (activeTool.category === 'lamp') {
+                          setActiveTool({ category: 'select' });
+                        } else {
+                          setSelectedPawnIds([]);
+                          setDockTab('select');
+                          setActiveTool({ category: 'lamp' });
+                        }
+                      }}
+                      className={`min-h-[44px] px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 ${
+                        activeTool.category === 'lamp'
+                          ? 'bg-[#E8AD55] text-[#11191C] border border-[#F6CA80]'
+                          : 'rim-btn-brass'
+                      }`}
+                    >
+                      <Flame className="w-3.5 h-3.5 shrink-0" />
+                      <span>{activeTool.category === 'lamp' ? 'Tap Map to Place…' : 'Place Lamp'}</span>
+                    </button>
+                    {!fl.lampPlaced &&
+                      (fl.suggestedSpots ?? []).slice(0, 2).map((spot) => (
+                        <button
+                          key={spot.id}
+                          type="button"
+                          data-testid={`first-light-spot-${spot.id}`}
+                          onClick={() => {
+                            sound.unlock();
+                            jumpToTile(spot.x, spot.y);
+                            const placed = placePortableLamp(state, spot.x, spot.y);
+                            if (placed) {
+                              setActiveTool({ category: 'select' });
+                              setDockTab('select');
+                              setCampNameDraft(fl.campLabel || 'Lantern Rest');
+                              setCampColorDraft(fl.campBannerColor || FIRST_LIGHT_BANNER_COLORS[0].hex);
+                              setLampPanelOpen(true);
+                              setLampCustomizeMode(true);
+                            } else {
+                              setActiveTool({ category: 'lamp' });
+                            }
+                            forceUiSync();
+                          }}
+                          title={spot.reason}
+                          className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#F1EDE2] flex items-center gap-1"
+                        >
+                          <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                          <span>{spot.id === 'sheltered' ? 'Sheltered' : 'Lookout'}</span>
+                        </button>
+                      ))}
+                    {!fl.lampPlaced && (
+                      <button
+                        type="button"
+                        data-testid="first-light-skip"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          setActiveTool({ category: 'select' });
+                          skipFirstLightStory(state);
+                          setLampPanelOpen(false);
+                          forceUiSync();
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+                      >
+                        Skip
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* BEAT 2B: CAMP TOUCH (CLOTH SWATCHES + NICKNAME) */}
+              {firstLightChipMode === 'camp_touch' && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                        <Flag className="w-3 h-3 shrink-0" />
+                        <span>Camp Touch · Mark Your Lantern</span>
+                      </div>
+                      <p className="text-xs text-[#AEC0C1] mt-0.5 leading-snug">
+                        Tie a cloth pennant to the lamp post and name your clearing.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLampPanelOpen(false);
+                        setLampCustomizeMode(false);
+                        if (!fl.campCustomized) setStoryChipCollapsed(true);
+                      }}
+                      aria-label="Close camp mark panel"
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5" role="radiogroup" aria-label="Camp cloth color">
+                      {FIRST_LIGHT_BANNER_COLORS.map((swatch) => {
+                        const selected =
+                          campColorDraft.toLowerCase() === swatch.hex.toLowerCase();
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            aria-label={swatch.name}
+                            title={swatch.name}
+                            data-testid={`camp-swatch-${swatch.id}`}
+                            onClick={() => {
+                              sound.unlock();
+                              sound.play('click');
+                              setCampColorDraft(swatch.hex);
+                            }}
+                            className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center border transition ${
+                              selected
+                                ? 'bg-[#2B281E] border-[#E8AD55] ring-1 ring-[#E8AD55]/70'
+                                : 'bg-[#162024] border-[#3E5056]/80 hover:border-[#AEC0C1]'
+                            }`}
+                          >
+                            <span
+                              className="w-5 h-5 rounded-md border border-black/40 shadow-sm"
+                              style={{ backgroundColor: swatch.hex }}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <input
+                      type="text"
+                      maxLength={24}
+                      value={campNameDraft}
+                      onChange={(e) => setCampNameDraft(e.target.value)}
+                      placeholder="Lantern Rest"
+                      aria-label="Camp nickname"
+                      data-testid="camp-name-input"
+                      className="flex-1 min-w-[140px] min-h-[44px] rounded-xl bg-[#11191C] border border-[#AEC0C1]/35 px-3 text-xs font-bold text-[#F1EDE2] focus:border-[#E8AD55] outline-none"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="first-light-save-camp"
+                      onClick={() => {
+                        sound.unlock();
+                        customizeFirstLightCamp(
+                          state,
+                          campNameDraft.trim() || 'Lantern Rest',
+                          campColorDraft
+                        );
+                        setLampPanelOpen(false);
+                        setLampCustomizeMode(false);
+                        showToast(`Camp marked as ${fl.campLabel || 'Lantern Rest'}`, true);
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[140px]"
+                    >
+                      Save Camp Mark
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-move-lamp"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setLampPanelOpen(false);
+                        setLampCustomizeMode(false);
+                        setDockTab('select');
+                        setActiveTool({ category: 'lamp' });
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl rim-btn-steel text-xs font-semibold"
+                    >
+                      Move Lamp
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* BEAT 3: SIGNAL REPLY OR INLINE LAMP CONTROLS */}
+              {(firstLightChipMode === 'signal_reply' ||
+                firstLightChipMode === 'lamp_controls') && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1.5">
+                        <Radio className="w-3 h-3 shrink-0" />
+                        <span>
+                          {firstLightChipMode === 'signal_reply'
+                            ? 'First Light · Distant Signal'
+                            : `${fl.campLabel || 'Portable Lamp'} · Lamp Controls`}
+                        </span>
+                      </div>
+                      <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                        {firstLightChipMode === 'signal_reply'
+                          ? 'A distant light answered twice across the trees.'
+                          : 'Test your lantern shutter, reposition the lamp, or update your camp cloth mark.'}
+                      </p>
+                      {fl.playerBlinkPattern && (
+                        <div
+                          data-testid="first-light-echo-status"
+                          className="text-[11px] font-bold text-[#65B5CE] mt-0.5"
+                        >
+                          {fl.replyBlinkPattern &&
+                          fl.replyBlinkAt !== undefined &&
+                          state.gameTime >= fl.replyBlinkAt
+                            ? `Echo confirmed: the distant light answered ${fl.replyBlinkPattern}× back!`
+                            : fl.stage === 'signal_reply'
+                              ? `Flashed ${fl.playerBlinkPattern}× — watching the treeline for an echo...`
+                              : `Flashed ${fl.playerBlinkPattern}× from camp lantern.`}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (lampPanelOpen) {
+                          setLampPanelOpen(false);
+                          setLampCustomizeMode(false);
+                        } else {
+                          setStoryChipCollapsed(true);
+                        }
+                      }}
+                      aria-label="Close lamp controls"
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="first-light-blink-1"
+                      onClick={() => {
+                        sound.unlock();
+                        triggerLampBlink(state, 1);
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold"
+                    >
+                      Blink 1×
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-blink-3"
+                      onClick={() => {
+                        sound.unlock();
+                        triggerLampBlink(state, 3);
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold"
+                    >
+                      Blink 3×
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-move-lamp"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setLampPanelOpen(false);
+                        setLampCustomizeMode(false);
+                        setDockTab('select');
+                        setActiveTool({ category: 'lamp' });
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold"
+                    >
+                      Move Lamp
+                    </button>
+                    {fl.signalEdgeX !== undefined && fl.signalEdgeY !== undefined && (
+                      <button
+                        type="button"
+                        data-testid="first-light-locate-signal"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          jumpToTile(fl.signalEdgeX!, fl.signalEdgeY!);
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#65B5CE] flex items-center gap-1"
+                      >
+                        <Compass className="w-3.5 h-3.5 shrink-0" />
+                        <span>Locate Signal</span>
+                      </button>
+                    )}
+                    {firstLightChipMode === 'lamp_controls' && (
+                      <button
+                        type="button"
+                        data-testid="first-light-customize-camp"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          setCampNameDraft(fl.campLabel || 'Lantern Rest');
+                          setCampColorDraft(
+                            fl.campBannerColor || FIRST_LIGHT_BANNER_COLORS[0].hex
+                          );
+                          setLampCustomizeMode(true);
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#E8AD55]"
+                      >
+                        Customize Camp
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* BEAT 4: STRANGER ARRIVES — 3 BALANCED CHOICES */}
+              {firstLightChipMode === 'stranger_choice' && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                        <Users className="w-3 h-3 shrink-0" />
+                        <span>First Light · {fl.strangerName ?? 'Traveler'} at Camp</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                        <strong>{fl.strangerName ?? 'Traveler'}</strong>{' '}
+                        {fl.strangerHelpfulDeedLabel
+                          ? `(${fl.strangerHelpfulDeedLabel.toLowerCase()})`
+                          : 'stepped into the lamp light'}{' '}
+                        — searching for{' '}
+                        <strong className="text-[#E8AD55]">
+                          {fl.missingFriendName ?? 'their friend'}
+                        </strong>
+                        .
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setStoryChipCollapsed(true)}
+                      aria-label="Minimize decision card"
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {/* Option 1: Send Scout */}
+                    <div className="rounded-xl bg-[#162024]/90 border border-[#E8AD55]/45 p-2 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-[#F1EDE2]">1. Send Scout</span>
+                        {eligibleScouts.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {eligibleScouts.map((sc) => {
+                              const picked = effectiveScout?.id === sc.id;
+                              return (
+                                <button
+                                  key={sc.id}
+                                  type="button"
+                                  data-testid={`scout-pick-${sc.name.toLowerCase()}`}
+                                  onClick={() => {
+                                    sound.unlock();
+                                    sound.play('click');
+                                    setSelectedScoutId(sc.id);
+                                  }}
+                                  className={`min-h-[44px] px-3 rounded-lg text-[11px] font-bold border transition ${
+                                    picked
+                                      ? 'bg-[#E8AD55] text-[#11191C] border-[#F6CA80]'
+                                      : 'bg-[#26363B] text-[#AEC0C1] border-[#3E5056] hover:text-[#F1EDE2]'
+                                  }`}
+                                >
+                                  {sc.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                        Paused chore:{' '}
+                        <strong className="text-[#F1A543]">
+                          {scoutImpact?.pausedChore ?? 'Camp chores'}
+                        </strong>{' '}
+                        · Reward: Shortcut trail ({scoutImpact?.speedGain ?? '+22% trail speed'}) +
+                        track {fl.missingFriendName ?? 'missing friend'}.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={!effectiveScout}
+                        data-testid="first-light-choice-scout"
+                        onClick={() => {
+                          if (!effectiveScout) return;
+                          sound.unlock();
+                          const msg = chooseFirstLightPath(state, 'send_scout', effectiveScout.id);
+                          showToast(msg, true);
+                          forceUiSync();
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                      >
+                        {effectiveScout ? `Send ${effectiveScout.name} to Scout` : 'No Able Scout Available'}
+                      </button>
+                    </div>
+
+                    {/* Option 2: Make Camp a Beacon */}
+                    <button
+                      type="button"
+                      data-testid="first-light-choice-beacon"
+                      onClick={() => {
+                        sound.unlock();
+                        const msg = chooseFirstLightPath(state, 'camp_beacon');
+                        showToast(msg, true);
+                        forceUiSync();
+                      }}
+                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#65B5CE]/50 hover:border-[#65B5CE] p-2.5 transition"
+                    >
+                      <div className="text-xs font-bold text-[#F1EDE2]">
+                        2. Make Camp a Beacon
+                      </div>
+                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-0.5">
+                        +1 bed &amp; +1.8 meals/day upkeep · Reward:{' '}
+                        <strong className="text-[#71BD88]">
+                          {fl.strangerName ?? 'Traveler'} joins &amp; lights crossroads lamp
+                        </strong>
+                      </div>
+                    </button>
+
+                    {/* Option 3: Mark for Tomorrow */}
+                    <button
+                      type="button"
+                      data-testid="first-light-choice-tomorrow"
+                      onClick={() => {
+                        sound.unlock();
+                        const msg = chooseFirstLightPath(state, 'mark_tomorrow');
+                        showToast(msg, true);
+                        forceUiSync();
+                      }}
+                      className="w-full min-h-[44px] text-left rounded-xl bg-[#162024]/90 border border-[#AEC0C1]/30 hover:border-[#E8AD55] p-2.5 transition"
+                    >
+                      <div className="text-xs font-bold text-[#F1EDE2]">
+                        3. Mark for Tomorrow
+                      </div>
+                      <div className="text-[11px] text-[#AEC0C1] leading-snug mt-0.5">
+                        Crew stays home to finish shelter · {fl.strangerName ?? 'Traveler'} searches
+                        river solo
+                      </div>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* BEAT 5: RIVER LANTERN LEAD */}
+              {firstLightChipMode === 'aftermath_lead' && (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55] flex items-center gap-1">
+                        <Compass className="w-3 h-3 shrink-0" />
+                        <span>First Light · River Lantern Sighting</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[#F1EDE2] mt-0.5 leading-snug">
+                        Faint lantern moving along the river ({fl.missingFriendName ?? 'missing friend'}?) —
+                        what&apos;s your plan?
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setStoryChipCollapsed(true)}
+                      aria-label="Minimize river lead prompt"
+                      className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="first-light-river-mark"
+                      onClick={() => {
+                        sound.unlock();
+                        actOnRiverLead(state, 'marked');
+                        if (fl.riverLeadPos) {
+                          jumpToTile(fl.riverLeadPos.x, fl.riverLeadPos.y);
+                        }
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex-1 min-w-[100px]"
+                    >
+                      Mark River
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-river-watch"
+                      onClick={() => {
+                        sound.unlock();
+                        actOnRiverLead(state, 'lookout');
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex-1 min-w-[100px]"
+                    >
+                      Keep Watch
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="first-light-river-focus"
+                      onClick={() => {
+                        sound.unlock();
+                        actOnRiverLead(state, 'deferred');
+                        forceUiSync();
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+                    >
+                      Focus on Camp
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+          )
+        )}
+
+        {/* LEVEL 1 QUICK INSPECTOR ON PORTRAIT (Stacked cleanly below Story Chip & above Tactical/Dock!) */}
+        {!isWide && selectedPawn && dockTab === 'select' && !anyFullModalOpen && (
+          <div className="pointer-events-auto w-full max-w-[420px]">
+            <ColonistInspector
+              state={state}
+              pawn={selectedPawn}
+              isLandscape={false}
+              onClose={() => setSelectedPawnIds([])}
+              onLocate={jumpToTile}
+              onOpenFullProfile={(id, tab) => setProfileModal({ pawnId: id, tab })}
+              onMutate={forceUiSync}
+            />
+          </div>
+        )}
+
         {/* DOWNED RESCUE BAR (Instant triage during combat or emergencies) */}
         {downedColonists.length > 0 && (
           <div className="pointer-events-auto flex items-center gap-2 rim-panel rounded-xl px-3 py-1.5 border border-[#E56358] bg-[#2B1619]/95 shadow-xl max-w-full overflow-x-auto">

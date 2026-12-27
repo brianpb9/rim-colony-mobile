@@ -149,7 +149,8 @@ export type ActiveTool =
   | { category: 'orders'; action: 'chop' | 'mine' | 'harvest' | 'hunt' | 'cancel' | 'deconstruct' }
   | { category: 'build'; structure: StructureType }
   | { category: 'prefab'; prefab: PrefabId }
-  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear' };
+  | { category: 'zones'; zone: 'stockpile' | 'grow' | 'clear' }
+  | { category: 'lamp' };
 
 export interface Blueprint {
   structure: StructureType;
@@ -723,6 +724,81 @@ export interface HudPreferences {
   lowPerf?: boolean;
 }
 
+export type FirstLightStage =
+  | 'rex_wrench'
+  | 'lamp_setup'
+  | 'signal_reply'
+  | 'stranger_choice'
+  | 'aftermath_open'
+  | 'skipped';
+
+export type FirstLightChoice = 'send_scout' | 'camp_beacon' | 'mark_tomorrow';
+
+export interface FirstLightCampSpot {
+  id: 'sheltered' | 'lookout';
+  label: string;
+  reason: string;
+  x: number;
+  y: number;
+  coverScore: number;
+  sightScore: number;
+}
+
+export interface FirstLightState {
+  enabled: boolean;
+  stage: FirstLightStage;
+  startedAt: number;
+  // Beat 1: Rex & Wrench
+  wrenchOwnerId?: string;
+  wrenchX?: number;
+  wrenchY?: number;
+  rexHasWrench?: boolean;
+  rexGreetedById?: string;
+  rexGreetingStyle?: 'warm' | 'strict';
+  rexResolvedAt?: number;
+  rexOutcome?: 'called' | 'greeted' | 'self_returned';
+  // Beat 2: Portable Emergency Lamp & Home Touch
+  lampPlaced: boolean;
+  lampX?: number;
+  lampY?: number;
+  lampLitAt?: number;
+  suggestedSpots?: FirstLightCampSpot[];
+  campLabel?: string;
+  campBannerColor?: string;
+  campCustomized?: boolean;
+  rainMovedRationsAt?: number;
+  // Beat 3: Signal Exchange Across the Trees
+  signalTriggeredAt?: number;
+  signalDirection?: 'N' | 'S' | 'E' | 'W';
+  signalEdgeX?: number;
+  signalEdgeY?: number;
+  signalNodeId?: string;
+  playerBlinkPattern?: 1 | 2 | 3;
+  playerBlinkAt?: number;
+  replyBlinkPattern?: 1 | 2 | 3;
+  replyBlinkAt?: number;
+  replyEchoedCount?: number;
+  // Beat 4: Stranger & Balanced 3-Way Choice
+  strangerId?: string;
+  strangerName?: string;
+  missingFriendName?: string;
+  strangerHelpfulDeedDone?: boolean;
+  strangerHelpfulDeedLabel?: string;
+  choiceMade?: FirstLightChoice;
+  choiceDay?: number;
+  scoutPawnId?: string;
+  scoutReturnsAt?: number;
+  scoutReturned?: boolean;
+  // Beat 5: Persistent World Changes & Playable Open Lead
+  shortcutTiles?: Array<{ x: number; y: number }>;
+  secondLampX?: number;
+  secondLampY?: number;
+  homecomingCelebrated?: boolean;
+  riverLeadPos?: { x: number; y: number };
+  riverLeadAction?: 'marked' | 'lookout' | 'deferred' | 'found';
+  riverLeadSummary?: string;
+}
+
 export interface GameState {
   version: number;
   colonyId?: string;
@@ -751,6 +827,7 @@ export interface GameState {
   pendingRaidNegotiation?: RaidNegotiation | null;
   owedLifeArc?: OwedLifeArcState | null;
   activePromises?: ColonyPromise[];
+  firstLight?: FirstLightState | null;
   screenShake: number;
   resources: Record<ResourceType, number>;
   weaponStash?: Partial<Record<WeaponType, number>>;
