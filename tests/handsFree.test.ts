@@ -1,6 +1,6 @@
 import { eventInbox, decisionBlocks } from '../src/game/ai/handsFree';
 import { startHandsFree, endHandsFree, handsFreeActive } from '../src/game/ai/living';
-import { stepDefense } from '../src/game/ai/defense';
+import { stepDefense, takePlayerControl } from '../src/game/ai/defense';
 import { activeMedic } from '../src/game/ai/rescue';
 import { markGridDirty } from '../src/game/colonyIndex';
 import {
@@ -184,6 +184,61 @@ export function runHandsFreeTests() {
       endHandsFree(s);
       check(!s.pawns.some(p=>p.drafted) && s.autonomy?.policy.mode==='ask' && s.defense?.order==='ask',
         'Take over left emergency guards or changed saved policy');
+    }
+    {
+      const s=raid();
+      const original=s.pawns[2].weapon;
+      const stock=s.weaponStash?.pistol;
+      startHandsFree(s);
+      triggerStorytellerEvent(s,'raid');
+      stepDefense(s);
+      const loaded=reload(s);
+      check(!!loaded.pendingRaidNegotiation && loaded.defense?.order==='ask' &&
+        !loaded.defense.controlled.length && !loaded.pawns.some(p=>p.faction==='colony' && p.drafted),
+        'RF-15 reload retained temporary guard authority during negotiation');
+      check(loaded.pawns[2].weapon===original && loaded.weaponStash?.pistol===stock && !loaded.defense?.loan,
+        'RF-18 reload did not return pistol');
+      takePlayerControl(s,s.pawns[2]);
+      endHandsFree(s);
+      check(s.pawns[2].drafted && s.pawns[2].weapon===original && s.weaponStash?.pistol===stock,
+        'RF-18 lost a manual order or the borrowed weapon');
+    }
+    for (const spent of [2,1]) {
+      // Treatment was already in progress before the raid. This medic never
+      // joined the draft, but the incident limit still applies at handoff.
+      const s=raid();
+      s.speed=1;
+      const [patient,medic]=s.pawns;
+      s.pawns[3].x=42.5;
+      Object.assign(patient,{hp:63,bleeding:.2});
+      Object.assign(medic,{x:patient.x+.4,y:patient.y,path:[],job:{type:'tend',targetId:patient.id,
+        progress:3.599,progressMax:3.6,label:'Treating a wound',rescuePhase:'treating'}});
+      startHandsFree(s);
+      stepDefense(s);
+      const d=s.defense!;
+      check(!d.controlled.includes(medic.id),'RF-16 took an active medic away from a patient');
+      d.spent=spent;
+      s.resources.medicine-=spent;
+      const stock=s.resources.medicine;
+      stepSimulation(s,1/30);
+      check(patient.bleeding===0 && patient.hp>70 && s.resources.medicine===stock-(2-spent) && d.spent===2,
+        'RF-16 treatment outside the guard team ignored the shared budget');
+    }
+    for (const shotReady of [false,true]) {
+      const s=raid();
+      startHandsFree(s);
+      stepDefense(s);
+      const p=s.pawns[0];
+      p.weapon='rifle';
+      p.job={type:'move',label:'Taking cover!'};
+      p.path=[{x:19.5,y:15.5},{x:20.5,y:15.5}];
+      p.draftTargetX=20.5;
+      p.draftTargetY=15.5;
+      p.attackCooldown=shotReady?0:1;
+      s.gameTime+=.4;
+      stepDefense(s);
+      check(shotReady?!p.path.length && p.draftTargetX==null:p.path.length===2,
+        'RF-15 kept walking into fire past a clean shot, or halted during cooldown');
     }
     // RF-16 and 17. Last medicine, relief, manual orders and an impassable route.
     {

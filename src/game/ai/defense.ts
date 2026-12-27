@@ -51,6 +51,7 @@ export function takePlayerControl(s: GameState, p: Pawn) {
   }
   const d = s.defense;
   if (!d) return;
+  if (d.loan?.id===p.id) returnPistol(s,d);
   if (!d.excluded.includes(p.id)) d.excluded.push(p.id);
   d.controlled = d.controlled.filter(id => id !== p.id);
   if (d.reserve === p.id) d.reserve = undefined;
@@ -62,7 +63,7 @@ function returnPistol(s: GameState, d: Defense) {
   if (!loan) return;
   const p = s.pawns.find(c => c.id === loan.id);
   if (p && resident(p) && d.controlled.includes(p.id) && p.weapon === 'pistol' && WEAPONS[loan.previous]?.melee) {
-    if (!equipColonistWeapon(s,p.id,loan.previous)) {
+    if (!equipColonistWeapon(s,p.id,loan.previous,true)) {
       addAlert(s,'Loadout changed',p.name + ' kept the pistol. Their old weapon is no longer in storage.', 'info');
     }
   }
@@ -112,12 +113,15 @@ export function answerDefense(s: GameState, approve: boolean) {
   stepDefense(s);
 }
 
-// Only emergency orders consume the approved budget. Existing manually
-// requested treatments and ordinary medical jobs retain their own rules.
+// An existing care job can finish after the alarm. Charge the same incident
+// even if this medic was busy and never joined the guard team. Without a
+// budget under fire they can still apply pressure and stabilize the patient.
 export function allowTreatmentSupply(s: GameState, p: Pawn) {
-  if (handsFreeActive(s) && s.resources.medicine < 2) return false;
   const d = s.defense;
-  if (!d || !active(d) || !d.controlled.includes(p.id)) return true;
+  if (handsFreeActive(s)) {
+    if (s.resources.medicine < 2) return false;
+    if (!d) return !s.pawns.some(threat);
+  } else if (!d || !active(d) || !d.controlled.includes(p.id)) return true;
   if (s.resources.medicine < 2 || d.spent >= d.limit) return false;
   d.spent++;
   return true;
@@ -306,7 +310,7 @@ export function stepDefense(s: GameState) {
       .sort((a,b) => b.skills.shooting - a.skills.shooting || a.id.localeCompare(b.id))[0];
     if (guard) {
       const previous = guard.weapon;
-      if (equipColonistWeapon(s,guard.id,'pistol')) d.loan = {id:guard.id, previous};
+      if (equipColonistWeapon(s,guard.id,'pistol',true)) d.loan = {id:guard.id, previous};
     }
   }
   const candidates = defenders.filter(p => p.roles.doctor && p.priorities?.doctor !== 0 &&
@@ -328,6 +332,29 @@ export function stepDefense(s: GameState) {
       const t = s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)];
       return !t || t.fire || !isTileWalkable(t);
     });
+    // If an ally's approach becomes exposed, do not march past a clear
+    // shot. Continue moving while reloading or if cover is actually better.
+    if (!blocked && p.path.length && !burning(p) && handsFreeActive(s) &&
+        !WEAPONS[p.weapon].melee && p.job.type === 'move' && p.attackCooldown <= 0 && defenseTarget(s,p)) {
+      const exposure = (pt: Point) => {
+        let total = 0;
+        for (const h of enemies) {
+          const w = WEAPONS[h.weapon];
+          if (w.melee || distance(h,pt) > w.range + (h.raiderRole === 'sniper' ? 1.5 : 0)) continue;
+          if (hasLineOfSight(s,pt.x,pt.y,h.x,h.y)) total += 1 - computeCoverBonus(s,pt,h.x,h.y);
+        }
+        return total;
+      };
+      const destination = p.path[p.path.length - 1];
+      const now = exposure(p);
+      const atEnd = exposure(destination);
+      if (atEnd > 0 && atEnd + .01 >= now && enemies.some(h => !WEAPONS[h.weapon].melee &&
+          distance(h,destination) < distance(h,p))) {
+        p.path = [];
+        p.draftTargetX = p.draftTargetY = undefined;
+        continue;
+      }
+    }
     if (blocked) p.path = [];
     if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
     d.reconsider[p.id] = s.gameTime + 2.6;

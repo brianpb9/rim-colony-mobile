@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { GameState, Pawn } from '../game/types';
 import { projectNames, projectLabel, type Goal, type Project } from '../game/ai/planTypes';
 import { policyFor } from '../game/ai/projects';
@@ -7,7 +8,7 @@ import { restJobLabel } from '../game/character/rest';
 import { Captions, ChevronRight, Crosshair, History, MapPin, Shield, Trees, Users } from 'lucide-react';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { EntrySheet } from './EntryUI';
-import { eventClock, eventSite, present } from './watchDirector';
+import { eventClock, eventSite, present, watchObservation } from './watchDirector';
 
 export type Panel = {kind:'why'|'transcript'|'mandate'|'takeover'; actor?:Pawn; event?:LivingEvent};
 interface PanelProps {
@@ -18,14 +19,17 @@ interface PanelProps {
   toggleCaptions: () => void;
   onPanel: (p: Panel) => void;
   onClose: () => void;
-  onActivate: () => void;
+  wakeUnavailable:boolean;
+  onActivate: (requested:boolean) => void;
   onTakeOver: (scope: 'task'|'colony', id?:string) => void;
   onLocate: (id:string) => void;
 }
 
 const modeName = {manual:'Manual',ask:'Ask Me',delegate:'Delegate'};
 
-function Mandate({state, onActivate, onClose, onPanel}: PanelProps) {
+function Mandate({state, onActivate, onClose, onPanel, wakeUnavailable}: PanelProps) {
+  const [awake,setAwake]=useState(state.living?.keepAwake ?? true);
+  const supported=!!navigator.wakeLock;
   const active = handsFreeActive(state);
   const policy = state.autonomy?.policy ?? policyFor(state);
   const exceptions = (Object.keys(policy.overrides) as Goal[])
@@ -43,11 +47,16 @@ function Mandate({state, onActivate, onClose, onPanel}: PanelProps) {
       <div><Users size={20}/><p><strong>Major decisions stay yours</strong>Arrivals move on after 18 seconds. Invitations, promises and expeditions wait for you.</p></div>
     </div>
     <p className="rw-footnote">Leaving Watch keeps Hands-free on. Take over the whole colony to restore {modeName[policy.mode]}. Reloading also ends this session.</p>
+    {supported ? <label className="rw-keep">
+      <input type="checkbox" checked={awake} onChange={e=>setAwake(e.target.checked)}/>
+      Keep screen awake during Watch
+    </label> : <p className="rw-footnote">Your browser controls screen sleep.</p>}
+    {supported && awake && wakeUnavailable && <p className="rw-footnote">Screen lock unavailable. Your display may sleep.</p>}
     {active ? <>
       <button className="entry-primary" onClick={()=>onPanel({kind:'takeover'})}>Take over</button>
-      <button className="entry-secondary" onClick={onClose}>Keep watching</button>
+      <button className="entry-secondary" onClick={()=>onActivate(supported && awake)}>Keep watching</button>
     </> : <>
-      <button className="entry-primary" data-testid="watch-start" onClick={onActivate}>Start hands-free</button>
+      <button className="entry-primary" data-testid="watch-start" onClick={()=>onActivate(supported && awake)}>Start hands-free</button>
       <button className="entry-secondary" onClick={onClose}>Keep current settings</button>
     </>}
   </>;
@@ -103,8 +112,13 @@ function Reason({state,panel,onLocate,onPanel}:PanelProps) {
   const history = state.living?.events ?? [];
   const cause = event?.kind === 'fact' ? history.find(e => e.causes?.includes(event.id) && e.kind==='decision') :
     event?.decision && history.find(e => e.id === event.decision);
-  const choice = cause || event;
-  const memory = choice?.memory && history.find(e => e.id === choice.memory);
+  const study = !event && here?.job.type==='research' && state.research.study;
+  const choice = cause || event || (study && study.tech===state.research.activeTech ?
+    history.find(e => e.id===study.decision) : undefined);
+  const debt = here && state.workshop?.favors[here.id];
+  const teacher = debt && present(state,debt.teacher);
+  const reference = choice?.memory ?? (teacher && !event ? debt?.effect : undefined);
+  const memory = reference && history.find(e => e.id===reference);
   const reason = choice?.why || thought?.why || here?.lastWorkReason;
   const alternative = choice?.alternative || thought?.alternative;
   const next = event?.next || choice?.next || thought?.next;
@@ -117,12 +131,16 @@ function Reason({state,panel,onLocate,onPanel}:PanelProps) {
     </div>}
     {event && <p className="rw-event">{event.text}</p>}
     <dl className="rw-reasons">
-      {here && <><dt>Now</dt><dd>{here.downed ? 'Downed' : restJobLabel(here)}</dd></>}
+      {here && <><dt>Now</dt><dd>{here.downed ? 'Downed' : watchObservation(state,here)}</dd></>}
       {evidence && evidence.id!==event?.id && <><dt>{witness?.name ?? 'Report'}</dt><dd>{evidence.text}</dd></>}
       {reason && <><dt>Why</dt><dd>{reason}</dd></>}
       {alternative && alternative!==next && <><dt>Set aside</dt><dd>{alternative}</dd></>}
       {next && <><dt>Next</dt><dd>{next}</dd></>}
       {thought?.trust && <><dt>Trust</dt><dd>{thought.trust}</dd></>}
+      {teacher && here && !event && <><dt>Promise</dt><dd>
+        I owe {teacher.name} a lesson.{(here.hp < here.maxHp*.82 || teacher.hp < teacher.maxHp*.82) &&
+          ' We need to recover before we can practice.'}
+      </dd></>}
       {memory && <><dt>Memory</dt><dd>{memory.text}</dd></>}
     </dl>
     {here && <button className="entry-primary" onClick={()=>onLocate(here.id)}>

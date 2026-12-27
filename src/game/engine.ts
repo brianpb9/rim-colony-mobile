@@ -1,7 +1,7 @@
 import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
 import { handsFreeActive as underMandate } from './ai/living';
-import { notePortion,finishProvision } from './ai/provisions';
+import { notePortion, finishProvision, riceGrowth } from './ai/provisions';
 import { stepWorkshop } from './ai/apprentice';
 import { arrivalBlocks, decisionBlocks, requestIncidentPause, stepOffers } from './ai/handsFree';
 import { handsFreeActive } from './ai/living';
@@ -5127,8 +5127,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Fast indexed updates for crops, fires, embers, turrets & mortars
   for (const tile of idx.growTiles) {
     if (tile.natural === 'crop_rice' && tile.cropGrowth < 1 && isDaylight) {
-      const soilMult = tile.terrain === 'rich_soil' ? 1.45 : 1.0;
-      tile.cropGrowth = Math.min(1, tile.cropGrowth + dt * 0.011 * soilMult * rainMult);
+      tile.cropGrowth = Math.min(1, tile.cropGrowth + riceGrowth(tile,dt) * rainMult);
     }
   }
   for (const tile of idx.berryTiles) {
@@ -5706,7 +5705,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
  * - Any other weapon MUST be present in state.weaponStash with count >= 1!
  * - Swapping returns the colonist's previous non-fists weapon back to weaponStash (zero duplication!).
  */
-export function equipColonistWeapon(state: GameState, pawnId: string, weapon: WeaponType): boolean {
+export function equipColonistWeapon(state: GameState, pawnId: string, weapon: WeaponType, silent=false): boolean {
   const pawn = state.pawns.find((p) => p.id === pawnId && isCampColonist(p));
   if (!pawn) return false;
   if (pawn.weapon === weapon) return true;
@@ -5721,8 +5720,10 @@ export function equipColonistWeapon(state: GameState, pawnId: string, weapon: We
     state.weaponStash[pawn.weapon] = (state.weaponStash[pawn.weapon] ?? 0) + 1;
   }
   pawn.weapon = weapon;
-  sound.play('click');
-  haptic(12, state);
+  if (!silent) {
+    sound.play('click');
+    haptic(12, state);
+  }
   return true;
 }
 

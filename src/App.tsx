@@ -1325,8 +1325,11 @@ export function App() {
       {plansOpen && <PlanSheet {...planProps} />}
       {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
         onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
-        onBeginHandsFree={() => {
-          if (startHandsFree(state)) persistPlan();
+        onBeginHandsFree={keepAwake => {
+          if (startHandsFree(state) && state.living) {
+            state.living.keepAwake = keepAwake;
+            persistPlan();
+          }
         }}
         onTakeOver={(scope,id) => {
           if (scope === 'task') {

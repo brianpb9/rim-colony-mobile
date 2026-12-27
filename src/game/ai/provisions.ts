@@ -1,3 +1,5 @@
+import { getColonyIndex } from '../colonyIndex';
+import { SECONDS_PER_DAY } from '../constants';
 import { availableForAssignment } from '../character/journey';
 import { hasLineOfSight } from '../engine';
 import { mealHeld } from '../story/campLife';
@@ -21,16 +23,50 @@ function cook(p:Pawn) {
   return p.roles.cook && p.priorities?.cook!==0;
 }
 
+const shift = 12;
+
+// The same dry growth rate is used for the crop tick and for estimates.
+// Observers know daylight hours but cannot see the next weather roll.
+export function riceGrowth(tile:Tile,seconds:number) {
+  return seconds * .011 * (tile.terrain==='rich_soil' ? 1.45 : 1);
+}
+export function harvestWindow(s:GameState,p:Pawn) {
+  const daylight = Math.max(0,Math.min(shift,(20-s.hour)*SECONDS_PER_DAY/24) -
+    Math.max(0,(6-s.hour)*SECONDS_PER_DAY/24));
+  let required = Infinity;
+  // A nearby grower can report a field. An unseen or burning crop is not
+  // reliable stock. Never promise a yield or book a path to an unripe plant.
+  for (const t of getColonyIndex(s).growTiles.slice(0,32)) {
+    if (t.natural!=='crop_rice' || t.fire || Math.hypot(p.x-t.x-.5,p.y-t.y-.5)>6 ||
+        !hasLineOfSight(s,p.x,p.y,t.x+.5,t.y+.5)) continue;
+    required=Math.min(required,Math.max(0,1-t.cropGrowth)/riceGrowth(t,1));
+  }
+  return required===0 ? 'ripe' : !Number.isFinite(required) ? 'unknown' :
+    required<=daylight ? 'soon' : required<=daylight*1.4 ? 'weather' : 'later';
+}
+
 // Meal count is from the ledger, not unharvested plants. Count only unlocked
 // servings, with a conservative *separate* ceiling if someone can cook today.
 export function foodOutlook(s:GameState) {
   const crew=s.pawns.filter(p=>availableForAssignment(s,p));
   const cooks=crew.filter(p=>cook(p)&&able(s,p));
-  const capacity=cooks.reduce((n,p)=>n+Math.floor((1+p.skills.cooking*.08)*12/3.2),0);
+  const capacity=cooks.reduce((n,p)=>n+Math.floor((1+p.skills.cooking*.08)*shift/3.2),0);
   const prepared=Math.max(0,s.resources.meal-mealHeld(s));
-  const mouths=crew.length;
+  const returning=new Set<string>();
+  let cookIn=Infinity;
+  for (const trip of s.activeExpeditions??[]) {
+    if(trip.status!=='returning') continue;
+    const eta=Math.max(0,trip.returnsAt-s.gameTime);
+    for (const id of trip.pawnIds) {
+      const p=s.pawns.find(a=>a.id===id && !a.dead && a.faction==='colony');
+      if (!p) continue;
+      if (eta<=shift) returning.add(p.id);
+      if (cook(p) && !p.downed && !p.bleeding) cookIn=Math.min(cookIn,eta);
+    }
+  }
+  const mouths=crew.length+returning.size;
   const target=mouths*2+(s.pantry?.extra??0);
-  return {prepared,target,cooks,capacity,
+  return {prepared,target,cooks,capacity,cookIn,returning:returning.size,
     possible:prepared+Math.min(capacity,Math.floor(s.resources.raw_food/2)),
     reserve:prepared<target,short:prepared<mouths};
 }
@@ -51,7 +87,13 @@ export function notePortion(s:GameState) {
 export function provisionPriority(s:GameState,p:Pawn,task:Task) {
   if(!handsFreeActive(s) || !able(s,p))return 0;
   const n=foodOutlook(s);
-  if (task==='cook') return n.short ? 13 : n.reserve ? 6 : 0;
+  if (task==='cook') {
+    // With a gap before the next crop, turn ingredients already in storage
+    // into a buffer now. The evaluator still checks fire, travel and orders.
+    if (n.reserve && s.resources.raw_food>=2 && harvestWindow(s,p)==='later') return n.short ? 16 : 9;
+    return n.short ? 13 : n.reserve ? 6 : 0;
+  }
+  if (!n.cooks.length && n.cookIn<=shift && n.reserve) return 20;
   if (!n.cooks.length || s.resources.raw_food<2 || n.possible<n.target) return 17;
   if (n.reserve && n.cooks.length===1 && n.cooks[0]===p) return -13;
   return 0;
@@ -75,7 +117,10 @@ export function beginProvision(s:GameState,p:Pawn,task:Task,t:Tile) {
     text:hasReport ? (t.natural==='crop_rice'?'The rice is ready.':'The berries are ripe.') :
       n.prepared+' meals ready. We aim for '+n.target+'.'});
   const choice=gather ? 'harvest' : 'cook';
-  const why=gather ? n.cooks.length===0?'No cook free. Gather food we can eat raw.':'Harvest before another round of planting.' :
+  const why=gather && n.cookIn<=shift && !n.cooks.length ? 'A cook is due back. Collect ingredients while we wait.' :
+    !gather && n.reserve && harvestWindow(s,p)==='later' ? 'The rice nearby needs more daylight. Use our stores now.' :
+    n.returning && !gather ? 'Prepare for the crew due back from the field.' :
+    gather ? n.cooks.length===0?'No cook free. Gather food we can eat raw.':'Harvest before another round of planting.' :
     n.short?'Fewer meals than people. Cook from stock first.':data.extra?'We ran closer to the limit than expected.':'Keep a second serving for each of us.';
   p.job.provision=emitLiving(s,{kind:'decision',actor,plan,choice,why,causes:[fact],...at,
     text:gather ? s.resources.raw_food<2?'I’ll gather food before we cook.':'I’ll bring in the harvest.' :

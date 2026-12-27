@@ -119,6 +119,8 @@
 .rw-layer .entry-primary { font-weight:720; margin-top:10px }
 .rw-layer .entry-menu button { justify-content:flex-start; gap:10px; font-size:.95rem }
 .rw-summary { margin:4px 0 16px; line-height:1.45 }
+.rw-keep { display:flex; align-items:center; gap:10px; min-height:44px; font-size:.93rem; cursor:pointer }
+.rw-keep input { width:20px; height:20px; accent-color:#ffc76a; flex-shrink:0 }
 .rw-footnote { margin:14px 0 6px; font-size:.875rem; color:var(--muted) }
 .rw-limits { background:#1f2d35; padding-inline:14px; border-radius:20px }
 .rw-limits > div {

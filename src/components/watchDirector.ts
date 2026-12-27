@@ -3,13 +3,41 @@ import type { GameState, Pawn } from '../game/types';
 import type { LivingEvent } from '../game/ai/living';
 import type { Point, Project } from '../game/ai/planTypes';
 import { isAtCamp } from '../game/character/journey';
-import { SECONDS_PER_DAY } from '../game/constants';
+import { SECONDS_PER_DAY, TECH_TREE } from '../game/constants';
 
 export function watchActivity(pawn: Pawn) {
   if (pawn.path.length && pawn.job.type==='eat') return 'Walking to eat';
   if (pawn.path.length && pawn.job.type === 'chop') return 'Walking to the tree';
   if (pawn.path.length && pawn.job.type === 'build') return 'Walking to the site';
   return restJobLabel(pawn);
+}
+
+// Observe actual unfinished work between conversations. This is a HUD
+// snapshot, never an event, an extra promise, or a call into the scheduler.
+export function watchObservation(state: GameState, pawn: Pawn) {
+  const job = pawn.job;
+  const topic = state.research.activeTech;
+  if (job.type==='research' && topic && !state.research.unlocked[topic]) {
+    const tech = TECH_TREE.find(t=>t.id===topic);
+    const progress = state.research.progress[topic];
+    if (tech && Number.isFinite(progress)) {
+      const prefix = pawn.path.length ? 'To the desk' : 'Studying';
+      return prefix+' · '+tech.name+' '+Math.floor(100*progress/tech.cost)+'%';
+    }
+  }
+  if (job.type==='socialize' && job.targetId && !job.lesson && !pawn.path.length) {
+    const peer = present(state,job.targetId);
+    const favor = state.workshop?.favors[pawn.id];
+    if (peer && !peer.downed && favor?.teacher===peer.id && Math.hypot(peer.x-pawn.x,peer.y-pawn.y)<=2.9) {
+      return 'Chatting with '+peer.name+' · Lesson still owed';
+    }
+  }
+  const label = job.label==='Idle' ? 'Between tasks' : watchActivity(pawn);
+  if (pawn.hp<pawn.maxHp*.82 && !pawn.drafted && !pawn.downed && !job.lesson &&
+      ['idle','recreation','sleep','socialize','eat'].includes(job.type)) {
+    return label+' · '+Math.ceil(pawn.hp)+'/'+pawn.maxHp+' HP';
+  }
+  return label;
 }
 
 export interface Scene {
@@ -144,7 +172,7 @@ export class WatchDirector {
       if (focus) this.recent = [focus.id,...this.recent.filter(id => id !== focus.id)].slice(0,3);
     }
     const observation = !event && focus ? {sim:s.gameTime,
-      label:focus.job.label==='Idle' ? 'Between tasks' : watchActivity(focus)} : undefined;
+      label:watchObservation(s,focus)} : undefined;
     // Quick successive utility jobs can change in just a few frames at 3×.
     // Keep a timestamped observation readable instead of flashing labels.
     if (!event) this.readUntil = this.clock;

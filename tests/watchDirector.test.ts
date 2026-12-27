@@ -1,4 +1,4 @@
-import { WatchDirector, composeShot, eventClock } from '../src/components/watchDirector';
+import { WatchDirector, composeShot, eventClock, watchObservation } from '../src/components/watchDirector';
 import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { emitLiving, startHandsFree } from '../src/game/ai/living';
 import { TILE_SIZE } from '../src/game/constants';
@@ -70,6 +70,25 @@ export function runWatchDirectorTests() {
 
     // Two identical live sessions receive the exact same inputs. Only one
     // has a director running. Compare the whole world, including RNG state.
+    const context = make();
+    const [worker, other] = context.pawns.filter(p=>p.faction==='colony');
+    worker.path=[];
+    worker.job={type:'research',label:'Researching'};
+    context.research.activeTech='electricity';
+    context.research.progress.electricity=0;
+    check(watchObservation(context,worker)==='Studying · Solar & Batteries 0%','Hid the active study');
+    context.research.unlocked.electricity=true;
+    check(watchObservation(context,worker)==='Researching','Announced a stale study');
+    worker.job={type:'socialize',label:'Talking',targetId:other.id};
+    worker.x=other.x;
+    worker.y=other.y;
+    context.workshop={last:{},next:0,results:{},favors:{[worker.id]:{teacher:other.id,effect:'past'}}};
+    check(watchObservation(context,worker).includes('Lesson still owed'),'Missing first-hand promise');
+    other.dead=true;
+    check(!watchObservation(context,worker).includes('owed'),'Prompted a lesson with someone who died');
+    worker.job={type:'idle',label:'Idle'};
+    worker.hp=35;
+    check(watchObservation(context,worker).includes('35/'),'No sign of a wounded worker');
     const bare = make();
     const watched = structuredClone(bare);
     function run(state: typeof bare, visible: boolean) {

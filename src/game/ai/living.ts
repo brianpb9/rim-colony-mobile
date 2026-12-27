@@ -33,6 +33,7 @@ export interface Living {
   version: 1;
   serial: number;
   sessions: number;
+  keepAwake?: boolean;
   events: LivingEvent[];
   disabled?: boolean;
 }

@@ -5,7 +5,7 @@ import { ArrowLeft, Captions, Focus, History, Pause, Play, Radio, ScanEye } from
 import { handsFreeActive, handsFreeAvailable } from '../game/ai/living';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { WatchPanels, type Panel } from './WatchPanels';
-import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, type Scene } from './watchDirector';
+import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, type Scene } from './watchDirector';
 import './WatchBar.css';
 import type { GameState, Pawn } from '../game/types';
 import type { Point, Project } from '../game/ai/planTypes';
@@ -123,7 +123,7 @@ interface WatchBarProps {
   onExit: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3) => void;
   onPlans: (target?: PlanTarget) => void;
-  onBeginHandsFree: () => void;
+  onBeginHandsFree: (keepAwake:boolean) => void;
   onTakeOver: (scope:'task'|'colony',projectId?:string) => void;
 }
 
@@ -166,6 +166,34 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   const projectView = follow === 'project';
   const pinned = follow?.startsWith('place:');
   const paused = state.speed === 0;
+  // This is a display preference only. Releasing a lock never starts the
+  // clock, renews authority or changes the device's sleep settings.
+  const [wakeUnavailable,setWakeUnavailable]=useState(false);
+  const keepAwake=active && !paused && !!state.living?.keepAwake;
+  useEffect(()=>{
+    if (!keepAwake || document.hidden || !navigator.wakeLock) return;
+    let live=true;
+    let lock:WakeLockSentinel|undefined;
+    const lost=()=>{if(live && !document.hidden)setWakeUnavailable(true)};
+    navigator.wakeLock.request('screen').then(token=>{
+      if(!live || document.hidden) { void token.release().catch(()=>{}); return; }
+      lock=token;
+      setWakeUnavailable(token.released);
+      token.addEventListener('release',lost);
+    }).catch(lost);
+    const stop=()=>{
+      if (!live) return;
+      live=false;
+      lock?.removeEventListener('release',lost);
+      if(lock && !lock.released)void lock.release().catch(()=>{});
+    };
+    const hide=()=>{if(document.hidden)stop()};
+    document.addEventListener('visibilitychange',hide);
+    return ()=>{
+      document.removeEventListener('visibilitychange',hide);
+      stop();
+    };
+  },[keepAwake,state]);
   const background = paused && state.pauseReason === 'background';
   const hour = Math.floor(state.hour);
   const minute = Math.floor((state.hour - hour) * 60);
@@ -182,7 +210,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   const current = watchMessage(state,followed?.id ?? (projectView ? 'project' : null),plan);
   const routine = active && !projectView || followed && !current.target || !plan;
   const observation = !followed && !projectView && active ? scene.observation : undefined;
-  const activity = actor?.downed ? 'Downed' : observation?.label || actor && watchActivity(actor);
+  const activity = actor?.downed ? 'Downed' : observation?.label || actor && watchObservation(state,actor);
   const line = event?.text || (background ? 'Paused while away. Tap play to resume.' :
     !active && current.urgent ? current.text :
     routine && activity ? activity : current.text);
@@ -225,9 +253,9 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
     if (message.target) onPlans(message.target);
     else openPanel(message.prompt.actor ? message.prompt : {kind:'transcript'});
   };
-  const activate = () => {
+  const activate = (requested:boolean) => {
     close();
-    if (handsFreeAvailable(state)) onBeginHandsFree();
+    if (handsFreeAvailable(state)) onBeginHandsFree(requested);
   };
   const take = (scope:'task'|'colony',id?:string) => {
     resume.current = 0;
@@ -303,7 +331,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
         </div>
       </div>
     </div>
-    {panel && <WatchPanels state={state} panel={panel} project={task} captions={captions}
+    {panel && <WatchPanels wakeUnavailable={wakeUnavailable} state={state} panel={panel} project={task} captions={captions}
       toggleCaptions={()=>{
         if (captions) silentCaptions.add(state); else silentCaptions.delete(state);
         setCaptions(!captions);

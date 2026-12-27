@@ -116,9 +116,9 @@ export function electMayor(s: GameState, voters: Pawn[]) {
     return {p, score, work, reason:reason+(terms ? ' · prior terms '+terms : ''), backers:[] as string[]};
   });
   if (!candidates.length) return;
-  for (const voter of voters.filter(v=>eligible(s,v))) {
+  for (const voter of voters.filter(v=>eligible(s,v)).sort((a,b)=>a.id.localeCompare(b.id))) {
     const rank = (c:typeof candidates[number])=>c.score + (s.relationships?.[voter.id]?.[c.p.id]?.opinion ?? 0);
-    const choice = candidates.filter(c=>c.p!==voter).sort((a,b)=>rank(b)-rank(a))[0];
+    const choice = candidates.filter(c=>c.p!==voter).sort((a,b)=>rank(b)-rank(a) || a.p.id.localeCompare(b.p.id))[0];
     choice?.backers.push(voter.id);
   }
   const [winner, second] = candidates.sort((a,b)=>b.backers.length-a.backers.length || b.score-a.score ||

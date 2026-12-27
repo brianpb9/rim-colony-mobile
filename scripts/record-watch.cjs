@@ -108,6 +108,7 @@ function attach({length}) {
         await btn('More').tap();
         await btn('Main Menu').tap();
         await btn('Continue').tap();
+        await btn('Watch').waitFor();
         if (await p.evaluate(()=>!window.rimfrontQA().speed)) await btn('Play simulation').tap();
       }
       await btn('Watch').tap();

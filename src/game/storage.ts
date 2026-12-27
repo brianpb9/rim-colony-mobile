@@ -1,3 +1,4 @@
+import { endEmergencyOrders } from './ai/defense';
 import { releaseSessionWork } from './ai/living';
 import { matchesCommittedToken, mayWriteSlots, recordCommit, withSaveLock } from './saveLock';
 import { reconcileLeadership } from './world/leadership';
@@ -737,6 +738,10 @@ export function migrateGameState(parsed: GameState): GameState {
   if (parsed.campLife?.version !== 1 || !Array.isArray(parsed.campLife.meals) ||
     !Array.isArray(parsed.campLife.facts)) parsed.campLife = undefined;
   if (parsed.civicIdea && !['cooler','heater'].includes(parsed.civicIdea.goal)) parsed.civicIdea=undefined;
+  // The mandate itself is never persisted. Release any borrowed equipment
+  // and guard orders here because a pending parley can block the next tick.
+  if (parsed.living?.sessions && (parsed.defense?.alarm || parsed.defense?.loan))
+    endEmergencyOrders(parsed);
   refreshMemoryNames(parsed);
   return parsed;
 }
