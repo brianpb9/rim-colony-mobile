@@ -129,7 +129,7 @@ export function runDeliberationTests() {
       c.name = ['Kite', 'Opal', 'Reed'][i];
       c.roles.builder = true;
       c.roles.cook = i === 0;
-      c.priorities = { ...c.priorities, builder: 1 };
+      if (c.priorities) c.priorities.builder = 1;
       c.skills.cooking = i === 0 ? 10 : 1;
       c.x = 19.5 + [0, 3, -1][i];
       c.y = 17.5;
@@ -141,8 +141,8 @@ export function runDeliberationTests() {
       t.natural = 'none';
       t.zone = 'none';
       t.designation = 'none';
-      delete t.structure;
-      delete t.blueprint;
+      t.structure = null;
+      t.blueprint = null;
     }
     fork.tiles[17][23].structure = { type: 'wood_wall', hp: 84, maxHp: 140 };
     fork.resources.wood = 27;
@@ -252,6 +252,29 @@ export function runDeliberationTests() {
     check(
       count(manual) === 1 && manual.resources.wood === 12,
       'RF-10 renamed residents reuse the manual table'
+    );
+    const renamed = structuredClone(live);
+    close(renamed, []);
+    const originalTable = project(renamed).id;
+    for (const [i, c] of clan(renamed).entries()) {
+      c.name = ['Bay', 'Sage', 'Vale'][i];
+      c.thoughts = [];
+      c.path = [];
+      c.job = { type: 'idle', label: 'Idle' };
+      c.food = 20;
+      c.rest = 85;
+      c.idleWaitUntil = 0;
+    }
+    renamed.resources.meal = 6;
+    open(renamed);
+    requestPlan(renamed, 'table');
+    run(renamed, 16);
+    check(
+      getColonyIndex(renamed).shelteredBeds >= 3 &&
+        count(renamed) === 1 &&
+        project(renamed).id === originalTable &&
+        clan(renamed).some((c) => c.thoughts.some((t) => t.id === 'ate_table')),
+      'RF-10 residents eat at the same table after all founders change names'
     );
     const reverse = structuredClone(fork);
     reverse.pawns.reverse();
@@ -407,7 +430,7 @@ export function runDeliberationTests() {
         limitation: 'none',
         version: 1,
       };
-      c.passions = {};
+      delete c.passions;
       c.skills = {
         construction: 6,
         growing: 6,
@@ -503,6 +526,39 @@ export function runDeliberationTests() {
     check(
       !night.grid.generated && night.problems.some((p) => p.includes('charge the batteries')),
       'RF-34 verify the actual night deficit'
+    );
+
+    // Same worksite, shift eligibility, public priorities, skill and stamina.
+    // Change a local goal only. The best two real offers must differ.
+    const aims = new Set<string>(),
+      starters = new Set<string>();
+    for (const role of ['chef', 'builder', 'scout', 'miner', 'guard', 'scholar']) {
+      const goals = structuredClone(fork);
+      goals.tiles[17][23].structure!.hp = 140;
+      const [lead, peer, by] = clan(goals);
+      by.roles.builder = false;
+      for (const c of [lead, peer]) {
+        c.origin = {
+          profession: c === lead ? role : 'guard',
+          ambition: 'Work here',
+          socialSkill: 4,
+          reason: 'Build a home',
+          limitation: 'none',
+          version: 1,
+        };
+        c.skills.construction = 6;
+        c.food = 90;
+        c.rest = 90;
+      }
+      goals.relationships = {};
+      open(goals);
+      aims.add(deliberationFor(goals, lead)!.aim);
+      starters.add(project(goals).pledge!.assigned);
+      check(project(goals).pledge!.choices.length === 2, 'Two available workers submitted valid offers');
+    }
+    check(
+      aims.size === 6 && starters.size === 2,
+      'Six local ambitions. Different first shifts at the same site.'
     );
 
     const quiet = structuredClone(fork);
@@ -602,6 +658,6 @@ export function runDeliberationTests() {
   return {
     assertions,
     detail:
-      'Delegation, evidence, local reports, wall vs table, one payment, witness succession and cold-route replay',
+      'RF-04–10, 27–30, 34–35, 41–42 · budgets, wall debate, local reports, cold routes, favors, power, compact saves and bed travel',
   };
 }

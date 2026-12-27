@@ -1,3 +1,4 @@
+import { finishStudy } from './ai/research';
 import { finishGame } from './ai/company';
 import { handsFreeActive as underMandate } from './ai/living';
 import { notePortion,finishProvision } from './ai/provisions';
@@ -4009,6 +4010,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if (techId === 'medicine_craft') {
         state.resources.medicine += 4;
       }
+      finishStudy(state,pawn,techId);
       maybeLevelSkill(state, pawn, 'intellectual', 0.65, techId);
       sound.play('research');
       addAlert(
@@ -5761,6 +5763,7 @@ export function selectResearchTech(state: GameState, techId: TechId): boolean {
   if (def.requires && !def.requires.every((req) => state.research.unlocked[req])) {
     return false;
   }
+  delete state.research.study;
   state.research.activeTech = techId;
   sound.play('click');
   return true;

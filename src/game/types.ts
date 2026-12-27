@@ -518,6 +518,7 @@ export interface WeatherState {
 }
 
 export interface ResearchState {
+  study?: {tech:TechId;decision:string};
   activeTech: TechId | null;
   progress: Record<TechId, number>;
   unlocked: Record<TechId, boolean>;

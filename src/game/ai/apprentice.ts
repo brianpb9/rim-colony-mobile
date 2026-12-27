@@ -72,12 +72,13 @@ function finish(s:GameState,w:Workshop,lesson:Lesson,p:Pawn,q:Pawn) {
   p.social=Math.min(100,(p.social??75)+8);
   q.social=Math.min(100,(q.social??75)+5);
   const reverse = q.origin?.mentorId===p.id;
+  const due=!w.favors[p.id] && !reverse ? 'I owe '+q.name+' a lesson.' : undefined;
   const effect=emitLiving(s,{kind:'effect',action:'train',plan,decision,actor:p.id,other:q.id,
     knownBy:[p.id,q.id],x:p.x,y:p.y,target:p.id+'-'+skill,
-    text:improved ? skillNames[skill]+' '+before+' → '+p.skills[skill]+' · '+(reverse?'My pupil taught me.':'Thanks, '+q.name+'.') :
-      'Finished '+action[skill]+' with '+q.name+'. Still tricky.',
+    text:improved ? skillNames[skill]+' '+before+' → '+p.skills[skill]+' · '+(reverse?'My pupil taught me.':due??'Thanks, '+q.name+'.') :
+      due ? skillNames[skill]+' is hard. '+due : 'Finished '+action[skill]+' with '+q.name+'. Still tricky.',
     before:JSON.stringify({skill:before,tutorRest:beforeRest}),after:JSON.stringify({skill:p.skills[skill],tutorRest:q.rest}),
-    next:improved?'Try '+action[skill]+' on my own.':'Try another skill before repeating this drill.'});
+    next:due??(improved?'Try '+action[skill]+' on my own.':'Consider a different drill next time.')});
   if (w.favors[q.id]?.teacher===p.id) delete w.favors[q.id];
   if (!w.favors[p.id]) w.favors[p.id]={teacher:q.id,effect};
   w.last[q.id]=w.last[p.id]=s.day;

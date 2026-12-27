@@ -1,3 +1,4 @@
+import { handsFreeActive } from './living';
 import { campAnchor, getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES } from '../constants';
 import { computeReachableTiles, isTileWalkable } from '../pathfinding';
@@ -196,6 +197,9 @@ export function validSite(s: GameState, goal: Goal, p: Point, radius: number): b
 
 export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
   const q = survey(s, radius);
+  // The public after-action report is a past observation. Never query the
+  // storyteller for a future spawn. A different approach can still surprise us.
+  const edge=goal==='sandbag' && handsFreeActive(s) ? s.postRaidProposal?.edge : undefined;
   const ranked: (Point & { score: number })[] = [];
   for (let y = 1; y < s.height - 1; y++)
     for (let x = 1; x < q.w - 1; x++) {
@@ -207,7 +211,9 @@ export function findSites(s: GameState, goal: Goal, radius: number): Point[] {
       const doorway = goal === 'bed' && [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy]) =>
         s.tiles[y+dy][x+dx].structure?.type === 'door');
       const spacing=goal==='table' ? (4 - diningSpots(s,{x,y}).length)*2 :
-        goal==='sandbag' ? Math.abs(steps-6)*3 + (q.home.y>=y ? 4 : 0) :
+        goal==='sandbag' ? Math.abs(steps-6)*3 + (edge ?
+          -(edge==='N'?q.home.y-y:edge==='S'?y-q.home.y:edge==='E'?x-q.home.x:q.home.x-x)
+          : q.home.y>=y ? 4 : 0) :
         goal==='solar_panel' || goal==='battery' || goal==='farm' ? Math.max(0,4-steps)*2 : 0;
       const score = spacing + steps + (doorway ? 8 : 0) + (goal === 'desk' && steps < 3 ? 8 : 0) + dist2(q.home, { x, y }) * 0.01;
       ranked.push({ x, y, score });

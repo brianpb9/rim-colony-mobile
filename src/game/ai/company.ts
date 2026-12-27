@@ -35,7 +35,7 @@ export function finishGame(s:GameState,p:Pawn,pet:Pawn,joy:number) {
   pet.play.friend=p.id;
   emitLiving(s,{kind:'effect',actor:p.id,plan:'play-'+pet.id+'-'+pet.play.day,
     decision:p.job.play,action:'care',target:p.id+'-joy',before:String(joy),after:String(p.joy),
-    x:pet.x,y:pet.y,text:'Played with '+pet.name+'. Joy +'+Math.round(p.joy!-joy)+'.'});
+    x:pet.x,y:pet.y,text:p.joy!-joy<1?'A short game with '+pet.name+'.':'Played with '+pet.name+'. Joy +'+Math.round(p.joy!-joy)+'.'});
 }
 export function friendBonus(s:GameState,p:Pawn,other:Pawn) {
   if (!handsFreeActive(s))return 0;

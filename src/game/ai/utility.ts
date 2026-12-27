@@ -1,3 +1,4 @@
+import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
 import { provisionPriority, beginProvision } from './provisions';
 import { handsFreeActive } from './living';
@@ -1066,14 +1067,7 @@ export function chooseUtilityJob(
   const resPrio = getRolePriority(pawn, 'researcher');
   const desks = idx.structureTiles.research_bench ?? [];
   if (resPrio > 0 && desks.length > 0) {
-    if (!state.research.activeTech || state.research.unlocked[state.research.activeTech]) {
-      const nextTech = TECH_TREE.find(
-        (t) =>
-          !state.research.unlocked[t.id] &&
-          (!t.requires || t.requires.every((req) => state.research.unlocked[req]))
-      );
-      if (nextTech) state.research.activeTech = nextTech.id;
-    }
+    chooseStudy(state,pawn);
     if (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
       const desk = nearestFromList(
         desks,

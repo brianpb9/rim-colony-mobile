@@ -906,6 +906,8 @@ export function stepProjects(s: GameState) {
     const heating=getAmbientTemperature(s)<=5 && !s.civicIdea && !!idx.structureCounts.solar_panel;
     const order:Goal[]=[];
     if (foodShort) order.push('farm');
+    // After a reported breach, cover need not wait for the electrical grid.
+    if (handsFreeActive(s) && s.postRaidProposal && s.resources.stone>=3) order.push('sandbag');
     if (power) {
       order.push('solar_panel');
       if (heating) order.push('heater');

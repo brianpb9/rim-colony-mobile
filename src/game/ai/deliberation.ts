@@ -350,7 +350,9 @@ export function considerProject(s: GameState, p: Project, roster: Pawn[], builde
           ? 'We have no shared table.'
           : p.goal === 'desk'
             ? 'There is no desk for research.'
-            : p.reason;
+            : p.goal==='sandbag' && s.postRaidProposal?.edge
+              ? 'Cover the ' + ({N:'north',S:'south',W:'west',E:'east'}[s.postRaidProposal.edge]) + ' side after the attack.'
+              : p.reason;
   const choice = repair
     ? 'Fix the wall before the table'
     : worker === a

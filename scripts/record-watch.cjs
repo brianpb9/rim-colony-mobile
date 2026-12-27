@@ -103,6 +103,13 @@ function attach({length}) {
       const btn=name=>p.getByRole('button',{name,exact:true}).first();
       await p.goto(url);
       await btn('Play now').tap();
+      if(e.RESUME) {
+        await btn('Save colony').tap();
+        await btn('More').tap();
+        await btn('Main Menu').tap();
+        await btn('Continue').tap();
+        if (await p.evaluate(()=>!window.rimfrontQA().speed)) await btn('Play simulation').tap();
+      }
       await btn('Watch').tap();
       if(speed!=='1')await btn('Set speed '+speed+'x').tap();
       await btn('Hands-free').tap();
@@ -121,7 +128,7 @@ function attach({length}) {
       }
       const meta={seed,mapSeed:before.mapSeed,build:e.BUILD,version:browser.version(),viewport,speed:+speed,
         ua:await p.evaluate(()=>navigator.userAgent),device:require('node:os').type()+' '+require('node:os').release(),
-        clock:new Date().toISOString(),preflight:!!e.SCREEN};
+        clock:new Date().toISOString(),preflight:!!e.SCREEN,resumed:!!e.RESUME};
       save('meta.json',meta);
       await p.evaluate(attach,{length:+length});
       console.log('Activating',meta);
