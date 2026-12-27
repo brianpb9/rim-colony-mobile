@@ -1,3 +1,4 @@
+import { matchingRequest, pendingRequest, type TeachingRequest } from './knowledge';
 import { skillKeys, skillNames, professionOf } from '../crew';
 import type { GameState, Pawn, SkillKey } from '../types';
 import { availableForAssignment } from '../character/journey';
@@ -18,6 +19,7 @@ interface Lesson {
   id:string; plan:string; decision:string; start:number; teacher:string; student:string; skill:SkillKey;
 }
 export interface Workshop {
+  request?: TeachingRequest;
   next:number;
   lesson?: Lesson;
   last:Record<string,number>;
@@ -53,9 +55,13 @@ function wants(s:GameState, w:Workshop, p:Pawn, teacher:Pawn):Offer|undefined {
     const memory=notes?study.effect:practice?match.effect:undefined;
     const guided=p.aim?.guided && p.aim.skill===skill;
     if (p.aim?.skill===skill && p.aim.until>s.gameTime) continue;
-    const value = (guided?6:0) + (memory?5:0) + gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
+    const nominated=w.request?.skill===skill && w.request.teacher===teacher.id && w.request.student===p.id &&
+      pendingRequest(s);
+    const request=nominated&&matchingRequest(s);
+    if(nominated&&!request)continue;
+    const value = (request?12:0) + (guided?6:0) + (memory?5:0) + gap + (p.passions?.[skill]??0)*1.5 + (relevant ? 2 : 0) + (need ? 4 : 0)
       - (tired ? last.success ? 2 : 5 : 0);
-    if (value>0) ranked.push({student:p.id,skill,value,memory,reason:guided?'I’m working toward a new role. Can we practice '+action[skill]+'?':notes?'I want to understand the notes I took at the desk.':
+    if (value>0) ranked.push({student:p.id,skill,value,memory,reason:request?request.sponsor.name+' wants a backup for '+action[skill]+'.':guided?'I’m working toward a new role. Can we practice '+action[skill]+'?':notes?'I want to understand the notes I took at the desk.':
       practice?'I lost our game. Teach me before the rematch.':need ? 'We need a backup for '+action[skill]+'.' :
       relevant ? job.reason : 'I could learn '+action[skill]+' from '+teacher.name+'.'});
   }
@@ -93,6 +99,9 @@ function finish(s:GameState,w:Workshop,lesson:Lesson,p:Pawn,q:Pawn) {
   if (skill==='intellectual' && personal?.study?.student===p.id && personal.study.teacher===q.id) delete personal.study;
   w.last[q.id]=w.last[p.id]=s.day;
   w.results[p.id]={skill,day:s.day,success:improved};
+  const r=pendingRequest(s);
+  if(r&&r.skill===skill&&r.teacher===q.id&&r.student===p.id)
+    r.result={day:s.day,before,after:p.skills[skill]};
   remember(s,p,q,effect,q.name+' taught me '+action[skill]+'.'+(reverse?' I used to teach them.':''),improved?2:1);
   release(s,w);
 }
@@ -135,6 +144,12 @@ export function stepWorkshop(s:GameState) {
   const ready = s.pawns.filter(p=>p.id!==q?.worker && p.id!==q?.wood && p.id!==q?.food && !p.job.care && canAttend(s,p) && !p.path.length &&
     (p.job.type==='idle' || (p.job.type==='socialize' && !p.job.progress)) && w!.last[p.id]!==s.day)
     .sort((a,b)=>(w!.last[a.id]??0)-(w!.last[b.id]??0)||a.id.localeCompare(b.id));
+  const pairRequest=matchingRequest(s);
+  if(pairRequest && ready.includes(pairRequest.student) && ready.includes(pairRequest.teacher) &&
+      together(s,pairRequest.teacher,pairRequest.student)){
+    const rank=(p:Pawn)=>p===pairRequest.student?0:p===pairRequest.teacher?1:2;
+    ready.sort((a,b)=>rank(a)-rank(b));
+  }
   for (const a of ready) for (const b of ready) {
     if (a===b || !together(s,a,b) || (a.job.type==='socialize' && a.job.targetId!==b.id) ||
         (b.job.type==='socialize' && b.job.targetId!==a.id)) continue;

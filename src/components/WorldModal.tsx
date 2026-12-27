@@ -1,3 +1,4 @@
+import { TeachingRequest } from './TeachingRequest';
 import { appliance } from '../game/ai/council';
 import { leadership, residents } from '../game/world/leadership';
 import { availableForAssignment } from '../game/character/journey';
@@ -1828,6 +1829,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       ))}
                     </details>
                   )}
+                  <TeachingRequest s={state} save={onMutate}/>
                 </div>
 
                 {/* Pending Colonist Suggestion */}

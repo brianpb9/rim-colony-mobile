@@ -1,3 +1,4 @@
+import { pendingRequest, requestTeaching, teachingOptions, teachingStatus } from '../src/game/ai/knowledge';
 import { createInitialGameState, generateStartingCrew } from '../src/game/mapGen';
 import { getColonyIndex, markGridDirty } from '../src/game/colonyIndex';
 import { applyToolBatch, stepSimulation } from '../src/game/engine';
@@ -443,6 +444,41 @@ export function runDeliberationTests() {
       };
     }
     startHandsFree(classRoom);
+    {
+      const lesson=structuredClone(classRoom);
+      startHandsFree(lesson);
+      const [expert,backup]=lesson.pawns;
+      check(teachingOptions(lesson).some(o=>o.skill==='mining'&&o.teacher===expert&&o.student===backup),
+        'only expert can sponsor a succession lesson');
+      check(!requestTeaching(lesson,'cooking') && requestTeaching(lesson,'mining') &&
+        !requestTeaching(lesson,'shooting'),'one request only for a genuinely vulnerable skill');
+      check(!lesson.workshop?.lesson&&backup.skills.mining===3,'no credit for a request');
+      const unsafe=structuredClone(lesson);
+      startHandsFree(unsafe);
+      unsafe.pawns[1].bleeding=.2;
+      stepWorkshop(unsafe);
+      check(!unsafe.workshop?.lesson&&!!pendingRequest(unsafe),'aid takes priority');
+      const refusal=structuredClone(lesson);
+      refusal.relationships={[expert.id]:{[backup.id]:{opinion:-55,status:'rival',sharedEvents:3,lastInteractAt:0}}};
+      check(teachingStatus(refusal).includes('On hold'),'rival will not accept a directed request');
+      const lapse=structuredClone(lesson);
+      lapse.day+=3;
+      check(!pendingRequest(lapse)&&teachingStatus(lapse).includes('expired'),'expiry restores normal priorities');
+      const remote=structuredClone(lesson);
+      startHandsFree(remote);
+      remote.pawns[1].x+=7;
+      stepWorkshop(remote);
+      check(!remote.workshop?.lesson,'no remote teaching');
+      stepWorkshop(lesson);
+      check(lesson.workshop?.lesson?.student===backup.id&&lesson.workshop.lesson.skill==='mining',
+        'the requested backup goes first instead of the original shooting lesson');
+      lesson.gameTime+=6.1;
+      stepWorkshop(lesson);
+      check(!pendingRequest(lesson)&&!!lesson.workshop?.request?.result&&expert.rest===91&&
+        lesson.workshop?.results[backup.id]?.skill==='mining','real lesson costs time and teacher rest');
+      check(teachingStatus(lesson).includes(backup.name)&&!!lesson.workshop?.favors[backup.id],
+        'the request preserves the reciprocal favor and reports the outcome');
+    }
     stepWorkshop(classRoom);
     check(
       classRoom.workshop?.lesson?.student === learner.id && !classRoom.workshop?.favors[learner.id],
