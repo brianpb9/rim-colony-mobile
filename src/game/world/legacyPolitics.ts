@@ -15,6 +15,7 @@ import type { GameState, Pawn, SkillKey } from '../types';
 import { dissentAgainst } from './beliefs';
 import { electMayor, residents } from './leadership';
 import { livelihoodOf } from './economy';
+import { announce } from './campNews';
 
 // A household keeps a record of service. It does not own the elected office,
 // replace the work scheduler or grant authority over colony property.
@@ -38,9 +39,17 @@ export const evidence = {
 } as const;
 export interface Aspiration {
   id: string; skill: SkillKey; start: number; rank: number; birthday: number;
+  joinedWith?:Partial<Record<SkillKey,number>>;
 }
 interface Keeper { id:string; name:string; from:number; until?:number; reason?:string }
-interface Heir { id:string; name:string; from:number; skill:SkillKey; start:number; recorded?:number }
+interface Heir {
+  id:string; name:string; from:number; skill:SkillKey; start:number; recorded?:number;
+  endorsement?:{reason:string; plan:string; decision?:string; rival?:{id:string; skill:SkillKey; start:number}};
+}
+interface FamilyLetter {
+  key:string; writer:string; author:string; accused:string; name:string; day:number; account:string;
+  recipient?:string; reader?:string; skill?:SkillKey; readerStart?:number; accusedStart?:number; reconciled?:boolean;
+}
 interface Journal { from:string; to:string; skill:SkillKey; level:number; start:number }
 interface Ward {
   serial:number; name:string; parent:string; family:string[]; skill:SkillKey;
@@ -58,14 +67,17 @@ interface Challenge {
   office:'house'|'mayor'; state:'canvassing'|'split'; decision?:string;
   accounts?:Account[];
   appeal?:{mediator:string; readyAt:number; impact?:number};
+  contest?:string;
 }
 interface Pledge { patron:string; member:string; due:number; rank:number }
 export interface CivicLife {
   version:1; hour:number; serial:number; people:Aspiration[]; keepers:Keeper[]; heir?:Heir;
   ward?:Ward; children:Lineage[]; journals:Journal[]; plot?:Challenge; calmUntil:number; pledge?:Pledge;
   history:Array<{day:number;text:string}>;
+  nominations?:'keeper'|'player'; letters?:FamilyLetter[];
 }
 export type CivicAction =
+  | {type:'nominations'; keeper:string; mode:'keeper'|'player'}
   | {type:'name'|'pledge'; id:string; keeper:string}
   | {type:'pass'; id:string; keeper:string}
   | {type:'appeal'; serial:number; mediator:string}
@@ -76,9 +88,10 @@ export type CivicAction =
 function work(p:Pawn, skill:SkillKey) {
   return Math.max(0,Math.floor(p.lifeStats?.[evidence[skill][0]] ?? 0));
 }
+const initialWork=(p:Pawn)=>Object.fromEntries(skillKeys.map(skill=>[skill,work(p,skill)]));
 function enrolled(s:GameState,p:Pawn):Aspiration {
   const skill = professionOf(p).skill;
-  return {id:p.id,skill,start:work(p,skill),rank:0,birthday:s.day+year};
+  return {id:p.id,skill,start:work(p,skill),rank:0,birthday:s.day+year,joinedWith:initialWork(p)};
 }
 function person(s:GameState, id?:string|null) {
   return s.pawns.find(p=>p.id===id && !p.dead && p.faction==='colony');
@@ -129,14 +142,19 @@ function prepare(s:GameState):CivicLife {
   const c=s.civicLife;
   if (c?.version===1 && Array.isArray(c.people) && Array.isArray(c.keepers) &&
       Array.isArray(c.children) && Array.isArray(c.history) && Array.isArray(c.journals)) return c;
-  return {version:1,hour:-1,serial:0,people:[],keepers:[],children:[],journals:[],calmUntil:0,history:[]};
+  return {version:1,hour:-1,serial:0,people:[],keepers:[],children:[],journals:[],calmUntil:0,history:[],
+    nominations:c?'player':'keeper'};
 }
 // Render an unsaved opening without advancing the clock or inventing credits.
 export function household(s:GameState):CivicLife {
   const old=prepare(s);
   const living=residents(s);
-  const c={...old,keepers:old.keepers.slice(),people:living.map(p=>
-    old.people.find(m=>m.id===p.id && skillKeys.includes(m.skill)) ?? enrolled(s,p))};
+  // Legacy saves did not track withdrawn nominations. Leave those decisions with the player.
+  const c:CivicLife={...old,nominations:old.nominations==='keeper'?'keeper':'player',
+    letters:Array.isArray(old.letters)?old.letters.slice(0,8):[],keepers:old.keepers.slice(),people:living.map(p=>{
+      const prev=old.people.find(m=>m.id===p.id && skillKeys.includes(m.skill));
+      return !prev?enrolled(s,p):prev.joinedWith?prev:{...prev,joinedWith:initialWork(p)};
+    })};
   if (!keeperOf(c)) {
     const best=living.filter(p=>adult(s,p)).sort((a,b)=>
       Number(b.id===s.mayorId)-Number(a.id===s.mayorId) || rank(c,b)-rank(c,a) ||
@@ -158,11 +176,12 @@ export function standing(s:GameState,c:CivicLife,p:Pawn,target:Pawn) {
     ? m.mandate.outcome : undefined;
   const trust=opinion(s,p.id,target.id);
   const strain=dissentAgainst(s,p.id);
+  const resentment=grudge(c,p.id,target.id);
   const poor=livelihoodOf(s,p).poor;
   const value=Math.round(51 + (p.mood-50)*.34 + trust*.52 + (kin(s,p,target)?12:0)
     + (c.heir?.id===p.id ? 8:0) + (pledge==='kept'?8:pledge==='missed'?-16:0)
-    - (poor?6:0) - (strain>=15?12:0) - civicFracture(s,p.id));
-  return {value:Math.max(0,Math.min(100,value)),trust,pledge,strain,poor};
+    - (poor?6:0) - (strain>=15?12:0) - civicFracture(s,p.id) - resentment);
+  return {value:Math.max(0,Math.min(100,value)),trust,pledge,strain,poor,resentment};
 }
 function ambitions(s:GameState,c:CivicLife) {
   for (const m of c.people) {
@@ -182,6 +201,141 @@ function ambitions(s:GameState,c:CivicLife) {
   }
 }
 
+// Compare a builder's houses with a scholar's research, not their raw counters.
+// Imported totals are the starting line and never count as new service.
+function service(c:CivicLife,p:Pawn) {
+  const baseline=c.people.find(m=>m.id===p.id)?.joinedWith;
+  return skillKeys.map(skill=>{
+    const [,label,target]=evidence[skill];
+    const count=Math.max(0,work(p,skill)-(baseline?.[skill]??work(p,skill)));
+    return {skill,count,label,credit:count/target};
+  }).sort((a,b)=>b.credit-a.credit || p.skills[b.skill]-p.skills[a.skill])[0];
+}
+function claim(s:GameState,c:CivicLife,k:Pawn,p:Pawn) {
+  const task=service(c,p);
+  const mentor=p.origin?.mentorId===k.id || s.workshop?.favors[p.id]?.teacher===k.id ||
+    p.memories?.some(m=>m.kind==='mentored' && m.otherId===k.id);
+  const debt=k.owedLifeTo===p.id;
+  const family=kin(s,k,p);
+  const trust=opinion(s,k.id,p.id);
+  const link=debt?'a life debt':family?'family ties':mentor?'an apprenticeship':trust>=12?'earned trust':'';
+  const merit=Math.min(5,Math.floor(task.credit))*3+rank(c,p)*2+Math.floor(p.skills[task.skill]/3);
+  const score=merit-grudge(c,k.id,p.id)+(debt?10:family?5:mentor?4:0)+Math.max(-6,Math.min(5,Math.trunc(trust/6)));
+  return {p,task,link,merit,score,trust};
+}
+function nominate(s:GameState,c:CivicLife,k:Pawn) {
+  if (c.nominations!=='keeper' || c.pledge || c.plot || c.calmUntil>s.gameTime || !adult(s,k) || k.job.type==='sleep') return;
+  const h=c.heir;
+  if (h) {
+    const request=h.endorsement?.rival;
+    if (!request) return;
+    const rival=person(s,request.id), heir=person(s,h.id);
+    if (!rival || !heir || !adult(s,rival) || !adult(s,heir) || rival.job.type==='sleep' || heir.job.type==='sleep') return;
+    // Their case rests on a further contribution after being passed over.
+    if (work(rival,request.skill)<=request.start || !company(s,rival,k) || !canSpeak(k) || !canSpeak(rival)) return;
+    delete h.endorsement!.rival;
+    if (opinion(s,rival.id,k.id)>=35 || rival.owedLifeTo===k.id) return;
+    const cause=k.name+' passed over '+rival.name+' for '+h.name+'. '+rival.name+' cited new work in '+skillNames[request.skill]+'.';
+    beginPlot(s,c,rival,k,'house',cause);
+    const plot=c.plot as Challenge|undefined;
+    if (plot) plot.contest=h.id;
+    return;
+  }
+  const craft=service(c,k);
+  if (craft.credit<1) return;
+  const roster=residents(s).filter(p=>p!==k && adult(s,p) && !c.keepers.some(old=>old.id===p.id && !!old.reason));
+  const candidates=roster.map(p=>claim(s,c,k,p)).filter(a=>a.task.credit>=1 && a.trust>-25)
+    .sort((a,b)=>b.score-a.score || b.merit-a.merit || a.p.id.localeCompare(b.p.id));
+  const [first,second]=candidates;
+  if (!first || first.p.job.type==='sleep' || (!second && !first.link && (roster.length>1 || first.task.credit<2))) return;
+  const {p,task,link}=first;
+  const reason=task.count+' '+task.label+(link?' and '+link:'');
+  const plan='heir-'+(++c.serial);
+  const rival=second && (second.merit>=first.merit-4 || second.link || second.task.credit>=2) ? second : undefined;
+  const text=k.name+' chose '+p.name+' as heir for '+reason+'.';
+  const decision=emitLiving(s,{kind:'decision',actor:k.id,other:p.id,plan,text,choice:p.name,
+    why:reason,alternative:second?.p.name??'Leave the succession open',next:'Record a '+skillNames[craft.skill]+' lesson.',
+    x:k.x,y:k.y});
+  c.heir={id:p.id,name:p.name,skill:craft.skill,start:work(k,craft.skill),from:s.gameTime,
+    endorsement:{reason,plan,decision,rival:rival&&{id:rival.p.id,skill:rival.task.skill,start:work(rival.p,rival.task.skill)}}};
+  record(s,c,text);
+  announce(s,{category:'house',actor:k,other:p,title:'A new heir',plan,text});
+}
+export function contestedHeir(c:CivicLife) {
+  const q=c.plot;
+  return c.nominations==='keeper' && !!c.heir?.endorsement && !!q?.contest && q.contest===c.heir.id &&
+    q.state==='split' && q.witness===c.heir.id;
+}
+function concede(s:GameState,c:CivicLife,h:Hearing) {
+  if (!contestedHeir(c) || !h.ally || !h.ready) return false;
+  const skill=service(c,h.t).skill;
+  const reason='support from '+h.ally.name+' at the hearing';
+  const text=h.ally.name+' yielded the succession to '+h.a.name+'. '+h.t.name+' remains keeper.';
+  const plan='challenge-'+h.q.id;
+  c.heir={id:h.a.id,name:h.a.name,from:s.gameTime,skill,start:work(h.t,skill),endorsement:{reason,plan}};
+  announce(s,{category:'house',actor:h.ally,other:h.a,title:'The heir stepped aside',plan,text});
+  record(s,c,text);
+  emitLiving(s,{kind:'effect',actor:h.ally.id,other:h.a.id,plan,text,before:h.ally.name,after:h.a.name,
+    decision:h.q.decision,x:h.ally.x,y:h.ally.y});
+  return true;
+}
+
+// Only a participant can leave an account. No unreported theft or hearsay
+// enters a relative's opinion. Keep the letter distinct from public news.
+function sealLetter(s:GameState,c:CivicLife,writer:Pawn,accused:Pawn,key:string,account:string) {
+  const letters=c.letters??=[];
+  if (letters.some(l=>l.key===key || (!l.reconciled && l.writer===writer.id && l.accused===accused.id))) return;
+  letters.unshift({key,writer:writer.id,author:writer.name,accused:accused.id,name:accused.name,day:s.day,account});
+  if (letters.length>8) letters.pop();
+}
+function grudge(c:CivicLife,reader:string,accused:string) {
+  return c.letters?.some(l=>l.reader===reader && l.accused===accused && !l.reconciled)?8:0;
+}
+function familyLetters(s:GameState,c:CivicLife) {
+  for (const p of residents(s)) {
+    const memory=p.memories?.find(m=>m.kind==='betrayal' && m.otherId && m.eventId?.startsWith('seen-pay-'));
+    const culprit=person(s,memory?.otherId);
+    if (culprit && memory?.eventId && s.pawns.some(body=>body.lastPay?.state==='reported' &&
+        body.lastPay.heir===p.id && body.lastPay.porter===culprit.id && memory.eventId==='seen-pay-'+body.id))
+      sealLetter(s,c,p,culprit,memory.eventId,'The last wages owed to me were taken by '+culprit.name+'.');
+  }
+  for (const l of c.letters??[]) {
+    if (l.reconciled) continue;
+    const writer=person(s,l.writer), accused=person(s,l.accused);
+    if (!accused) continue;
+    const plan='letter-'+l.key;
+    if (l.reader && l.skill) {
+      const reader=person(s,l.reader);
+      if (!reader || work(reader,l.skill)<=(l.readerStart??Infinity) || work(accused,l.skill)<=(l.accusedStart??Infinity) ||
+          !company(s,reader,accused)) continue;
+      l.reconciled=true;
+      adjustRelation(s,reader.id,accused.id,8);
+      const text=reader.name+' and '+accused.name+' made peace after both contributed to '+skillNames[l.skill]+'.';
+      record(s,c,text);
+      announce(s,{category:'house',actor:reader,other:accused,title:'An old rift healed',plan,text});
+      emitLiving(s,{kind:'effect',actor:reader.id,other:accused.id,plan,text,before:'Resentment',after:'Peace',x:reader.x,y:reader.y});
+      return;
+    }
+    // A child can hear it privately. Otherwise only the actual successor
+    // receives the sealed account, on coming home after the transfer.
+    const child=writer && c.children.filter(x=>x.parent===writer.id).map(x=>person(s,x.id))
+      .find(p=>p && p!==accused && company(s,writer,p) && freeToTalk(p) && freeToTalk(writer));
+    const reader=child ?? person(s,l.recipient);
+    if (!reader || reader===accused || reader===writer || !adult(s,reader) || reader.job.type==='sleep') continue;
+    if (grudge(c,reader.id,accused.id)) {l.reconciled=true;continue;}
+    const skill=service(c,accused).skill;
+    l.reader=reader.id;l.skill=skill;
+    l.readerStart=work(reader,skill);l.accusedStart=work(accused,skill);
+    adjustRelation(s,reader.id,accused.id,-8);
+    thought(s,reader,'family_letter','A family betrayal',-2);
+    const text=reader.name+' learned from '+l.author+'’s letter why they distrusted '+accused.name+'. Trust −8.';
+    record(s,c,text);
+    announce(s,{category:'house',actor:reader,other:accused,title:'A private letter',plan,text});
+    emitLiving(s,{kind:'fact',actor:reader.id,knownBy:[reader.id,l.writer],plan,text,memory:l.account,x:reader.x,y:reader.y});
+    return;
+  }
+}
+
 function transfer(s:GameState,c:CivicLife,reason:string) {
   const last=keeperOf(c)!;
   last.until=s.gameTime;
@@ -196,6 +350,8 @@ function transfer(s:GameState,c:CivicLife,reason:string) {
     return;
   }
   admit(s,c,next);
+  for (const l of c.letters??[]) if (l.writer===last.id && !l.reader && !l.recipient && l.accused!==next.id)
+    l.recipient=next.id;
   const journal=heir.recorded;
   if (journal && next.skills[heir.skill]<Math.min(12,journal)) {
     c.journals.push({from:last.name,to:next.id,skill:heir.skill,level:journal,start:work(next,heir.skill)});
@@ -203,6 +359,7 @@ function transfer(s:GameState,c:CivicLife,reason:string) {
   const text=next.name+' inherited the house from '+last.name+' ('+reason+'). '+
     (journal ? skillNames[heir.skill]+' notes passed on.' : 'No completed journal.');
   record(s,c,text);
+  announce(s,{category:'house',actor:next,title:'A new keeper',plan:'house-'+c.serial,text});
   if (availableForAssignment(s,next)) {
     thought(s,next,'keeper','Trusted with the family record',2);
     emitLiving(s,{actor:next.id,other:last.id,kind:'fact',plan:'house-'+c.serial,text,x:next.x,y:next.y});
@@ -217,7 +374,10 @@ function journals(s:GameState,c:CivicLife) {
     delete c.heir;
   } else if (keeper && h && !h.recorded && adult(s,keeper) && work(keeper,h.skill)>h.start) {
     h.recorded=keeper.skills[h.skill];
-    record(s,c,keeper.name+' recorded a '+skillNames[h.skill]+' lesson for '+h.name+'.');
+    const text=keeper.name+' recorded a '+skillNames[h.skill]+' lesson for '+h.name+'.';
+    record(s,c,text);
+    if (h.endorsement) emitLiving(s,{kind:'effect',actor:keeper.id,other:h.id,plan:h.endorsement.plan,text,
+      decision:h.endorsement.decision,before:'Empty notebook',after:'Lesson recorded',x:keeper.x,y:keeper.y});
   }
   if (old && !keeper) {
     const died=s.pawns.some(p=>p.id===old.id && p.dead) || s.memorials?.some(m=>m.id===old.id);
@@ -260,18 +420,54 @@ function influence(report?:Account) {
   const weight=report.claim==='hearing'?4:report.claim==='resignation'?10:-10;
   return Math.round(weight*report.credibility/100);
 }
+// A brief warning can be called out in passing. Treatment, fighting, burial
+// and lessons are private. This never changes a job or reserves a worker.
+function canSpeak(p:Pawn) {
+  return !p.carrying && !p.job.care && !p.job.lesson &&
+    !['sleep','attack','rescue','tend','bury','firefight','hunt','shelter'].includes(p.job.type);
+}
 function exchange(s:GameState,c:CivicLife,q:Challenge) {
   const source=person(s,q.actor), target=person(s,q.target), voter=person(s,q.witness);
   if (!source || !target || !voter || q.state!=='canvassing' || s.gameTime>=q.due) return;
   // Old challenges have no eyewitness list. Only the speaker knows their words.
   if (!Array.isArray(q.accounts)) q.accounts=[firsthand(source.id)];
   const reports=q.accounts;
+  const speak=q.contest?canSpeak:freeToTalk;
   const heard=reports.find(r=>r.listener===voter.id);
+  // A voter who heard the request can recognize a later misrepresentation.
+  // Preserve the first-hand account and give the second telling no vote weight.
+  if (q.contest && heard?.hops===0 && reports.length<maxAccounts &&
+      reports.some(r=>r.listener===target.id && r.hops===0) && !reports.some(r=>r.via===target.id && r.listener===voter.id) &&
+      speak(voter) && speak(target) && company(s,target,voter) && !company(s,source,voter)) {
+    const biased=opinion(s,target.id,voter.id)>opinion(s,target.id,source.id) || opinion(s,target.id,source.id)<0;
+    const claim=biased?'takeover':'hearing';
+    reports.push({listener:voter.id,via:target.id,hops:1,claim,credibility:biased?0:100,check:biased?'refuted':'confirmed'});
+    const text=biased ? target.name+' claimed '+source.name+' demanded office. '+voter.name+' had heard the original and objected. Trust −6.' :
+      target.name+' retold the request to '+voter.name+', who confirmed hearing '+source.name+' ask for a vote.';
+    if (biased) {
+      adjustRelation(s,voter.id,target.id,-6);
+      sealLetter(s,c,voter,target,'lie-'+q.id,target.name+' twisted '+source.name+'’s request to sway my vote.');
+    }
+    record(s,c,text);
+    announce(s,{category:'house',actor:voter,other:target,title:biased?'A false account exposed':'Two accounts agree',plan:'challenge-'+q.id,text});
+    emitLiving(s,{kind:'fact',actor:voter.id,other:target.id,knownBy:[voter.id,target.id],plan:'challenge-'+q.id,text,x:voter.x,y:voter.y});
+    return;
+  }
   if (heard) {
-    if (heard.check!=='requested' || !company(s,source,voter) || !freeToTalk(source) || !freeToTalk(voter)) return;
+    if (q.contest && heard.hops && !heard.check && (heard.claim!=='hearing' || heard.credibility<70))
+      heard.check='requested';
+    if (heard.check!=='requested' || !company(s,source,voter) || !speak(source) || !speak(voter)) return;
     heard.check=heard.claim==='hearing'?'confirmed':'refuted';
     heard.credibility=heard.check==='confirmed'?100:0;
-    const text=source.name+' told '+voter.name+' “I only asked for a hearing.” Account '+heard.check+'.';
+    const teller=person(s,heard.via);
+    const exposed=q.contest && heard.check==='refuted' && teller && teller!==source;
+    let text=source.name+' told '+voter.name+' “I only asked for a hearing.” Account '+heard.check+'.';
+    if (exposed && teller) {
+      adjustRelation(s,voter.id,teller.id,-6);
+      text+=' '+voter.name+' lost 6 trust in '+teller.name+'.';
+      announce(s,{category:'house',actor:voter,other:teller,title:'A false account exposed',plan:'challenge-'+q.id,text});
+      sealLetter(s,c,voter,teller,'lie-'+q.id,teller.name+' twisted '+source.name+'’s request to sway my vote.');
+    }
     record(s,c,text);
     emitLiving(s,{kind:'fact',actor:source.id,other:voter.id,knownBy:[source.id,voter.id],
       plan:'challenge-'+q.id,text,x:source.x,y:source.y});
@@ -280,26 +476,30 @@ function exchange(s:GameState,c:CivicLife,q:Challenge) {
   if (reports.length>=maxAccounts) return;
   // One conversation per simulated hour. Prefer reaching the voter to
   // relaying a story and prefer the original speaker to any intermediary.
-  const peers=residents(s).filter(p=>freeToTalk(p) && adult(s,p) && !reports.some(r=>r.listener===p.id))
+  const peers=residents(s).filter(p=>speak(p) && adult(s,p) && !reports.some(r=>r.listener===p.id))
     .sort((a,b)=>Number(b===voter)-Number(a===voter) || a.id.localeCompare(b.id));
   for (const to of peers) {
     if (to!==voter && reports.length===maxAccounts-1) continue;
     for (const prior of reports) {
       const from=person(s,prior.listener);
-      if (!from || prior.hops>=2 || prior.credibility<30 || !freeToTalk(from) || !company(s,from,to)) continue;
+      if (!from || prior.hops>=2 || prior.credibility<30 || !speak(from) || !company(s,from,to)) continue;
       const trust=opinion(s,to.id,from.id);
       const direct=from===source;
       const credibility=direct?100:trust<=-30?0:Math.round(prior.credibility*Math.max(.35,Math.min(.85,.65+trust/200)));
       let claim=prior.claim;
       // A hostile teller can embellish, but an embellishment never becomes a fact.
       if (!direct && claim==='hearing') {
-        if (opinion(s,from.id,source.id)<=-30) claim='takeover';
+        const invested=q.contest===to.id && from===target && opinion(s,target.id,to.id)>opinion(s,target.id,source.id);
+        if (invested || opinion(s,from.id,source.id)<=-30) claim='takeover';
         else if (opinion(s,from.id,target.id)<=-30) claim='resignation';
       }
       const report:Account={listener:to.id,via:from.id,hops:direct?0:prior.hops+1,claim,credibility};
       reports.push(report);
-      const text=from.name+' told '+to.name+' “'+testimony(source,target,claim)+'”';
-      if (to===voter) record(s,c,text+' Credibility '+credibility+'%.');
+      const text=from.name+' told '+to.name+' “'+(direct?'I asked for a hearing.':testimony(source,target,claim))+'”';
+      if (to===voter) {
+        record(s,c,text+' Credibility '+credibility+'%.');
+        if (!direct) announce(s,{category:'house',actor:from,other:to,title:'A second-hand account',plan:'challenge-'+q.id,text});
+      }
       emitLiving(s,{kind:'fact',actor:from.id,other:to.id,knownBy:[from.id,to.id],plan:'challenge-'+q.id,
         text,why:direct?'Direct account':'Hearsay · '+credibility+'% credibility',x:from.x,y:from.y});
       return;
@@ -321,6 +521,7 @@ function beginPlot(s:GameState,c:CivicLife,actor:Pawn,target:Pawn,office:Challen
   c.plot=q;
   const text=actor.name+' challenged '+target.name+(witness?' and sought '+witness.name+'’s support.':'.');
   record(s,c,text+' '+cause);
+  announce(s,{category:'house',actor,other:target,title:'A challenge',plan:'challenge-'+q.id,text:cause+' '+text});
   q.decision=emitLiving(s,{actor:actor.id,knownBy:q.accounts.map(r=>r.listener),kind:'decision',plan:'challenge-'+q.id,
     text,why:cause,choice:'Challenge '+target.name,alternative:'Stand by the keeper',next:'A hearing in one day.'});
 }
@@ -337,9 +538,19 @@ export function hearing(s:GameState,c:CivicLife) {
   const panel=residents(s).filter(p=>adult(s,p));
   const ready=adult(s,a) && adult(s,t) && (!ally || adult(s,ally));
   const account=Array.isArray(q.accounts)?q.accounts.find(r=>r.listener===q.witness):undefined;
+  const counter=q.accounts?.find(r=>r.listener===q.witness && r!==account && r.check);
   const report=influence(account);
   const appeal=q.appeal?.impact ?? 0;
-  return {q,a,t,ally,service,voice,trust,broken,report,account,appeal,score:trust+service+voice+broken+report+appeal,ready,panel};
+  const letter=ally?grudge(c,ally.id,t.id)-grudge(c,ally.id,a.id):0;
+  // A voter asked to surrender a nomination weighs their own record too.
+  // A close ally can still overcome that stake. No cost for bystanders.
+  let stake=0;
+  if (ally && q.contest===ally.id && c.heir?.id===ally.id && c.heir.endorsement) {
+    const own=claim(s,c,t,ally).merit, rival=claim(s,c,t,a).merit;
+    stake=-Math.min(60,18+own+Math.max(0,own-rival)*2+(c.heir.recorded?6:0));
+  }
+  return {q,a,t,ally,service,voice,trust,broken,report,account,counter,appeal,letter,stake,
+    score:trust+service+voice+broken+report+appeal+letter+stake,ready,panel};
 }
 type Hearing=NonNullable<ReturnType<typeof hearing>>;
 export function intermediaries(s:GameState,c:CivicLife,h:Hearing) {
@@ -380,7 +591,11 @@ function settle(s:GameState,c:CivicLife,mediate:boolean) {
     if (!(s.resources.silver>=HEARING_COST)) return false;
     s.resources.silver-=HEARING_COST;
     adjustRelation(s,a.id,t.id,6,true);
-    if (ally && q.state==='split') adjustRelation(s,ally.id,t.id,5);
+    if (ally && q.state==='split') {
+      adjustRelation(s,ally.id,t.id,5);
+      const note=c.letters?.find(l=>l.key==='vote-'+q.id);
+      if (note && !note.reader) note.reconciled=true;
+    }
     text=t.name+' heard '+a.name+' out. Mediation cost '+HEARING_COST+' Silver and restored some trust.';
     delete c.plot;
   } else if (ally && score>=0) {
@@ -393,6 +608,8 @@ function settle(s:GameState,c:CivicLife,mediate:boolean) {
     addPawnMemory(s,t,{kind:'betrayal',otherId:ally.id,otherName:ally.name,summary:text,
       opinionDelta:-10,moodDelta:-4,eventId:'house-'+q.id});
     thought(s,t,'house_divide','Betrayed by '+ally.name,-4);
+    sealLetter(s,c,t,ally,'vote-'+q.id,ally.name+' backed '+a.name+' against me at the hearing.');
+    announce(s,{category:'house',actor:ally,other:t,title:'A broken alliance',plan:'challenge-'+q.id,text});
     q.state='split';
     q.due=s.gameTime+day*2;
   } else {
@@ -418,7 +635,7 @@ function politics(s:GameState,c:CivicLife) {
       c.calmUntil=s.gameTime+day;
     } else if (s.gameTime>=q.due) {
       if (q.state==='split') {
-        record(s,c,'The recall window closed. Earlier votes stand. Lost trust remains.');
+        if (!concede(s,c,h)) record(s,c,'The recall window closed. Earlier votes stand. Lost trust remains.');
         delete c.plot;
       } else if (h.ready) settle(s,c,false);
     } else {
@@ -560,12 +777,23 @@ export function stepLegacyPolitics(s:GameState) {
   journals(s,c);
   lessons(s,c);
   if (!keeperOf(c)) s.civicLife=household(s);
-  if (safe(s)) politics(s,s.civicLife);
+  if (safe(s)) {
+    const current=s.civicLife;
+    familyLetters(s,current);
+    politics(s,current);
+    const leader=person(s,keeperOf(current)?.id);
+    if (leader) nominate(s,current,leader);
+  }
 }
 export function civicBlock(s:GameState,c:CivicLife,action:CivicAction):string {
   if (!safe(s)) return 'Secure camp and treat casualties first.';
   const k=keeperOf(c);
   const keeper=person(s,k?.id);
+  if (action.type==='nominations') {
+    if (!keeper || keeper.id!==action.keeper || !adult(s,keeper)) return 'The keeper must be at camp.';
+    if (action.mode!=='player' && action.mode!=='keeper') return 'Unknown nomination rule.';
+    return action.mode===c.nominations?'Already selected.':'';
+  }
   if (action.type==='bed') {
     const spot=graduateBed(s,c);
     if (action.serial!==c.ward?.serial || spot?.x!==action.x || spot?.y!==action.y) return 'The dorm has changed.';
@@ -609,7 +837,7 @@ export function civicBlock(s:GameState,c:CivicLife,action:CivicAction):string {
   if (action.type==='pledge') return rank(c,p)>=3 ? 'Highest rank reached.' : '';
   if (action.type==='name') {
     if (c.heir?.id===p.id) return 'Already named.';
-    if (c.heir && s.gameTime<c.heir.from+day/2) return 'Wait 12 hours after a nomination.';
+    if (c.heir && !c.heir.endorsement && s.gameTime<c.heir.from+day/2) return 'Wait 12 hours after a nomination.';
     return '';
   }
   if (c.heir?.id!==p.id) return 'Name this person as heir first.';
@@ -619,6 +847,12 @@ export function civicAction(s:GameState,action:CivicAction):boolean {
   const c=household(s);
   if (civicBlock(s,c,action)) return false;
   s.civicLife=c;
+  if (action.type==='nominations') {
+    c.nominations=action.mode;
+    if (action.mode==='player' && c.heir) delete c.heir.endorsement;
+    record(s,c,action.mode==='player'?'Future nominations reserved for you.':'The keeper may fill a vacancy after proven service.');
+    return true;
+  }
   if (action.type==='school') return school(s,c,person(s,action.id)!,action.skill);
   if (action.type==='bed') {
     if (!applyToolBatch(s,[action],{category:'build',structure:'bed'}).placed) return false;

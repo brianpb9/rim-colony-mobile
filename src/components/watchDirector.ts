@@ -1,3 +1,4 @@
+import {newsOf,newsTopics} from '../game/world/campNews';
 import { remoteRecovery, outsideRecoveryArea } from '../game/ai/burial';
 import { restJobLabel } from '../game/character/rest';
 import type { GameState, Pawn } from '../game/types';
@@ -112,6 +113,7 @@ export function watchCost(s:GameState,event?:LivingEvent) {
 }
 
 export function watchTopic(e:LivingEvent) {
+  if (e.id.startsWith('news-'))return e.action??'Camp stories';
   if (e.kind==='effect') return 'Result';
   if (e.plan.startsWith('tailor-')) return 'Tailoring';
   if (e.plan.startsWith('burial-')) return 'Farewell';
@@ -166,7 +168,7 @@ export function eventClock(state: GameState, event: Pick<LivingEvent,'sim'>) {
 
 export const crewHere = (p: Pawn) => p.faction === 'colony' && !p.dead && isAtCamp(p);
 const urgent = (e: LivingEvent) => e.plan.startsWith('guard-') || ['rescue','protect','tribute'].includes(e.action ?? '');
-const importance = (e: LivingEvent) => urgent(e) ? 20 : e.plan.startsWith('burial-') ? 16 : e.action==='succession' ? 15 : e.plan.startsWith('kin-') ? 15 :
+const importance = (e: LivingEvent) => urgent(e) ? 20 : e.id.startsWith('news-') ? 17 : e.plan.startsWith('burial-') ? 16 : e.action==='succession' ? 15 : e.plan.startsWith('kin-') ? 15 :
   e.plan.startsWith('recovery-') ? 14 : e.plan.startsWith('favor-') ? 13 :
   e.plan.startsWith('outfit-') ? 12 :
   /^(gathering|studyvisit|cleanup|forage|harvest|cook|tailor)-/.test(e.plan) ? 11 :
@@ -200,6 +202,7 @@ export class WatchDirector {
   private cut = -Infinity;
   private readUntil = 0;
   private latest?: string;
+  private news=0;
   private queue: Beat[] = [];
   private seen = new Map<string,number>();
   private recent: string[] = [];
@@ -209,9 +212,20 @@ export class WatchDirector {
   // reciting an old conversation whose participants may have left.
   constructor(s: GameState) {
     this.latest = s.living?.events.at(-1)?.id;
+    this.news=newsOf(s)?.serial??0;
   }
 
   private collect(s: GameState) {
+    if(this.news!==s.campNews?.serial && s.campNews){
+      const book=newsOf(s);
+      for(const n of book?.entries.slice().reverse()??[]){
+        if(n.id<=this.news||s.gameTime-n.sim>25)continue;
+        const event:LivingEvent={id:'news-'+n.id,kind:'fact',actor:n.actor,other:n.other,plan:n.plan,
+          text:n.text,sim:n.sim,action:newsTopics[n.category]};
+        this.queue.push({event,received:this.clock});
+      }
+      this.news=book?.serial??0;
+    }
     const events = s.living?.events ?? [];
     if (this.latest === events.at(-1)?.id) return;
     const start = this.latest ? events.findIndex(e => e.id === this.latest) : -1;

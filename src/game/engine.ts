@@ -1,3 +1,4 @@
+import { stepProtection, privateWorkRate } from './world/protection';
 import { stepPantryCare } from './world/pantryCare';
 import { stepInfirmary } from './world/infirmary';
 import { stepLegacyPolitics } from './world/legacyPolitics';
@@ -3448,7 +3449,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const edictWork = state.activeEdict === 'overtime' ? 1.25 : 1.0;
   const bionicWork = pawn.hasBionic ? 1.3 : 1.0;
   const impair = getPawnImpairment(pawn);
-  const workMult = traitWork * edictWork * bionicWork * impair.workMult * workGearRate(pawn) * solidarityRate(state,pawn);
+  const workMult = traitWork * edictWork * bionicWork * impair.workMult * workGearRate(pawn) * solidarityRate(state,pawn) * privateWorkRate(state,pawn);
 
   if (pawn.mentalBreakUntil > state.gameTime) {
     if (pawn.job.type === 'bury') stopBurial(pawn);
@@ -5156,6 +5157,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     stepPantryCare(state);
     stepBeliefs(state);
     stepLegacyPolitics(state);
+    stepProtection(state);
   }
 
   if (state.weather.type !== 'clear' && state.gameTime >= state.weather.endsAt) {

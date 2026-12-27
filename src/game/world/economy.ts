@@ -1,3 +1,7 @@
+import {
+  freshMarket, validMarket, licenseWork, visitMarket, marketMode,
+  type IndependentMarket, type MarketMode
+} from './ordinaryMarket';
 import { sealPay, spendMarkedPay, stepPay } from './lastPay';
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
@@ -15,7 +19,7 @@ type Material = typeof materials[number];
 type Product = 'flask' | 'cordial';
 type Account = {
   id:string; seen:number[]; silver:number; earned:number; short:number;
-  lastDrink?:number; lastAid?:number;
+  lastDrink?:number; lastAid?:number; missedPrice?:number; workedDay?:number;
 };
 type Depot = {
   id:string; product:Material; stock:Record<Material,number>; silver:number; short:number;
@@ -27,6 +31,7 @@ type Freight = {
   paid:number; departed:number; arrival:number; delay:number;
 }
 export type FrontierLedger = {
+  independent?:IndependentMarket;
   standing?:Standing;
   freight?:Freight[];
   version:1; hour:number; day:number; accounts:Account[];
@@ -47,7 +52,7 @@ export function livelihoodOf(s:GameState,p:Pawn) {
   const counts=workCount(p), best=Math.max(...counts);
   const silver=a?.silver??0, earned=a?.earned??0;
   const poor=(!p.awayOnExpeditionId && p.food<30 && s.resources.meal<1 && s.resources.raw_food<1) ||
-    ((a?.short??0)>=2 && silver<(e?.price||1));
+    ((a?.short??0)>=2 && silver<(e?.price||a?.missedPrice||1));
   const className=poor?'Hardship':silver>=6?'Independent':earned?'Wage earner':'Commons';
   return {className,poor,silver,earned,trade:best?work[counts.indexOf(best)][1]:'Settler'};
 }
@@ -65,7 +70,12 @@ function start(s:GameState):FrontierLedger {
   const roads:Road[]=[];
   for(const [i,a] of depots.entries()) for(const b of depots.slice(i+1))
     roads.push({a:a.id,b:b.id,trust:b.product==='stone'?-1:1,closedUntil:0,loads:0});
+  // Keep a first landing live even when restored from an uninitialized snapshot.
+  // Existing ledgers have no way to distinguish an untouched stall from a
+  // deliberate closure, so their independent market requires a new choice.
+  const fresh=!s.economy && s.day===1 && s.gameTime<5;
   return {version:1,hour:hour(s),day:s.day,accounts:residents(s).map(account),
+    independent:freshMarket(fresh?'open':'off'),
     budget:0,wage:1,price:0,flask:0,cordial:0,depots,roads,news:[],receipts:[]};
 }
 
@@ -96,8 +106,9 @@ function validLedger(e:FrontierLedger|undefined):e is FrontierLedger {
       whole(r.closedUntil) && whole(r.loads) && Number.isSafeInteger(r.trust));
 }
 export function economyView(s:GameState):FrontierLedger {
-  const e=s.economy;
+  let e=s.economy;
   if(!validLedger(e))return start(s);
+  if(!validMarket(e.independent))e={...e,independent:freshMarket('off')};
   // Malformed optional terms never invalidate a paid shipment or purse.
   if(e.standing!==undefined && !validOrder(e.standing)){
     const {standing,...safe}=e;
@@ -117,18 +128,29 @@ function thought(s:GameState,p:Pawn,id:string,label:string,moodDelta:number) {
   else p.thoughts.push(t);
 }
 
-function shifts(s:GameState,e:FrontierLedger) {
+function shifts(s:GameState,e:FrontierLedger,ordinary=false) {
   for(const p of s.pawns)if(p.dead)sealPay(s,e,p);
   const crew=residents(s);
   const next=crew.map(p=>e.accounts.find(a=>a.id===p.id)??account(p));
   e.accounts=next;
   const queue:{p:Pawn;a:Account;due:number}[]=[];
+  const offers:Parameters<typeof licenseWork>[2]=[];
+  // A workday already claimed by the colony cannot be sold a second time.
+  // Cancelling a batch or withdrawing wages does not create a new shift.
+  const m=e.independent;
+  if(m && (e.budget || e.batch || (e.standing && permits.has(e.standing))))m.booked=s.day;
   for (const [i,p] of crew.entries()) {
     const a=next[i], now=workCount(p);
-    const due=now.reduce((n,v,j)=>n+Math.max(0,v-(a.seen[j]??v)),0);
+    const changes=now.map((v,j)=>Math.max(0,v-(a.seen[j]??v)));
+    const due=changes.reduce((n,v)=>n+v,0);
+    if(due && ordinary && m && m.mode!=='off' && m.booked!==s.day){
+      const best=Math.max(...changes);
+      offers.push({p,a,units:best,trade:work[changes.indexOf(best)][1]});
+    }
     a.seen=now;
     if(due && e.budget>=e.wage) queue.push({p,a,due});
   }
+  if(offers.length)licenseWork(s,e,offers);
   // Pay the lowest balance first, one piece per turn until this envelope runs out.
   while (queue.length && e.budget>=e.wage) {
     queue.sort((a,b)=>a.a.silver-b.a.silver);
@@ -174,6 +196,7 @@ function serve(s:GameState,p:Pawn,a:Account,e:FrontierLedger) {
   e.cordial--;
   a.lastDrink=s.day;
   a.short=0;
+  delete a.missedPrice;
   p.thoughts=p.thoughts.filter(t=>t.id!=='priced_out');
   thought(s,p,'cordial','Berry cordial at dusk',6);
 }
@@ -197,6 +220,7 @@ function market(s:GameState,e:FrontierLedger) {
     a.lastDrink=s.day;
     if (a.silver<e.price) {
       a.short=Math.min(5,a.short+1);
+      a.missedPrice=e.price;
       if (a.short>=2) thought(s,p,'priced_out','Priced out at the stall',-3);
       note(s,p.name+' could not afford cordial ('+a.silver+' of '+e.price+').');
       continue;
@@ -442,16 +466,22 @@ export function stepEconomy(s:GameState) {
   e.hour=hour(s);
   receive(e);
   if(s.day>e.day) {e.day=s.day;abroad(s,e);}
-  shifts(s,e);
+  shifts(s,e,true);
   stepPay(s);
   workshop(s,e);
-  if(prev<(s.day-1)*24+18 && s.hour>=18) market(s,e);
+  if(prev<(s.day-1)*24+18 && s.hour>=18){
+    const reserved=heldCordial(s,e);
+    market(s,e);
+    if(!reserved && !e.price)visitMarket(s,e,thought);
+  }
 }
 
 type Deal='buy'|'flask'|'cordial'|'relief';
 export type EconomyAction =
   | {type:'fund';wage:1|3} | {type:'withdraw'} | {type:'grant';id:string}
   | {type:'price';price:0|1|3}
+  | {type:'independent';mode:MarketMode}
+  | {type:'invite'}
   | {type:'sponsor';count:1|2|3} | {type:'releaseSponsor'}
   | {type:'batch';kind:Product} | {type:'cancel'}
   | ({type:'standing'} & Terms) | {type:'hold'|'renew'|'endStanding'}
@@ -558,8 +588,22 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
       sponsorship.delete(e);
       note(s,'Released tonight’s cordial reservation.');
       break;
+    case 'independent': {
+      const m=e.independent!;
+      if(!marketMode(x.mode)||m.mode===x.mode)return false;
+      if(m.mode==='off' && !e.budget)shifts(s,e);
+      m.mode=x.mode;
+      note(s,x.mode==='off'?'Independent trade stopped.':x.mode==='fair'?'Only licensed merchants may trade.':'Independent trade open, including the black market.');
+      break;
+    }
+    case 'invite':
+      if(e.price || !e.independent?.manual || e.independent.mode==='off')return false;
+      delete e.independent.manual;
+      note(s,'Visiting sellers welcome again.');
+      break;
     case 'price':
-      if (![0,1,3].includes(x.price) || e.price===x.price) return false;
+      if (![0,1,3].includes(x.price) || (e.price===x.price && (x.price || e.independent!.manual))) return false;
+      e.independent!.manual=true;
       e.price=x.price;
       note(s,x.price?'Cordial posted at '+x.price+' silver per drink.':'Stall closed.');
       break;
@@ -601,5 +645,6 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
     case 'deal':return deal(s,e,x);
     default:return false;
   }
+  if(e.independent && ['fund','batch','standing','renew'].includes(x.type))e.independent.booked=s.day;
   return true;
 }

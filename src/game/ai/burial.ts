@@ -1,3 +1,4 @@
+import { vowAtBurial } from '../world/protection';
 import { collectPay } from '../world/lastPay';
 import { rememberVacancy } from './succession';
 import type { GameState, Pawn, Tile } from '../types';
@@ -177,6 +178,7 @@ export function stepBurial(s: GameState,p: Pawn,dt: number,workMult=1) {
     action:'bury',target:body.id,x:t.x,y:t.y,text,plan:j.burialPlan,decision:j.burialDecision,
     before:'Unburied',after:earth?'Earthen grave':'Stone Grave'});
   collectPay(s,body,p);
+  vowAtBurial(s,p,body);
   rememberVacancy(s,p,body);
   stopBurial(p);
 }

@@ -2,6 +2,7 @@ import { FreightChart } from './FreightChart';
 import { useState } from 'react';
 import { FlaskConical, Landmark, Route } from 'lucide-react';
 import { pantry } from '../game/recipes';
+import { visitorQuote } from '../game/world/ordinaryMarket';
 import { payCases } from '../game/world/lastPay';
 import type { GameState } from '../game/types';
 import {
@@ -78,6 +79,59 @@ function StandingOrders({s,e,act}:{s:GameState;e:FrontierLedger;act:(x:EconomyAc
   </section>;
 }
 
+function PrivateTrade({s,e,act}:{s:GameState;e:FrontierLedger;act:(x:EconomyAction)=>void}){
+  const m=e.independent!;
+  const tonight=s.hour<18 && !heldCordial(s,e)?visitorQuote(s,e):undefined;
+  let seats=tonight?.stock??0;
+  const misses=tonight?.line.filter(({a})=>{
+    if(!seats)return false;
+    if(a.silver<tonight.price)return true;
+    seats--;
+    return false;
+  });
+  const modes=[['open','Open'],['fair','Fair only'],['off','Off']] as const;
+  return <section className={card}>
+    <div className={row}>
+      <h4 className={title}>Independent trade</h4>
+      <span className="text-xs font-semibold text-[#9edac4]">Private purses</span>
+    </div>
+    <div className="grid grid-cols-3 gap-1" role="group" aria-label="Independent trade">
+      {modes.map(([mode,label])=><button key={mode} type="button" aria-pressed={m.mode===mode}
+        className={(m.mode===mode?active:action)+' !px-1'} onClick={()=>act({type:'independent',mode})}>{label}</button>)}
+    </div>
+    <p className={hint}>{m.mode==='off'?'Outside work and visiting sellers are paused. Residents keep their earnings.':
+      m.mode==='fair'?'Only licensed suppliers can hire or sell. No black market.':
+      'Merchants pay for work demonstrations. A local contact can bring smugglers when a worker is priced out. They pay more and sell cheaper tea.'}</p>
+    {m.mode!=='off' && <div className="space-y-1.5 border-t border-[#33484f] pt-2">
+      {tonight?<div>
+        <p className={tonight.black?'text-amber-200':'text-[#9edac4]'}>{tonight.name} · {tonight.black?'Black market':'Fair trade'}</p>
+        <p>18:00 · {tonight.stock} cups of {tonight.drink} · {tonight.price} silver each</p>
+        <p className={hint}>{routeName(s,tonight.road.a)} ↔ {routeName(s,tonight.road.b)} · Trust {tonight.road.trust} → {Math.max(-5,Math.min(6,tonight.road.trust+(tonight.black?-2:1)))} on first sale.</p>
+        {!!misses?.length && <p className="mt-1 text-xs text-amber-200">Short on silver now · {misses.map(x=>x.p.name).join(', ')}. Give relief below.</p>}
+      </div>:<p className={hint}>{
+        e.price || m.manual?'Your stall setting keeps visiting sellers out.':
+        s.hour>=18?'Tonight’s market has ended.':heldCordial(s,e)?'Sponsored cordial takes priority tonight.':
+        m.hired===s.day?'No visiting seller available right now.':
+        m.booked===s.day?'Colony orders claimed today’s shift.':'Waiting for paid work and an open route.'
+      }</p>}
+      {m.manual && !e.price && <button type="button" className={action+' w-full'} onClick={()=>act({type:'invite'})}>Allow visiting sellers again</button>}
+    </div>}
+    <p className={hint}>{m.paid} silver earned · {m.sales} cups sold · {m.missed} missed on price · {m.black} black market deals</p>
+    {m.events[0] && <p className="text-xs text-[#f5c779]">D{m.events[0].day} · {m.events[0].text}</p>}
+    <details>
+      <summary className="font-semibold min-h-10 py-2 cursor-pointer">Terms and recent trades</summary>
+      <div className={hint+' space-y-2'}>
+        <p>6:00–18:00 · One adult can earn 3–5 silver after completing work. Your payroll and workshop have first claim. The depot pays from its own chest and uses 1 wood and 1 stone to make a tool flask.</p>
+        <p>Merchants use their own wood to brew tea. Adults who worked or need a break can buy one cup for +3 mood. Two misses on price cost 3 mood. A nearby buyer may draw resentment.</p>
+        <p>Fair tea costs 2 silver and builds road trust. Smoked tea costs 1 and hurts trust. A road can close for three days. Switch to Fair only before dusk to turn away smugglers.</p>
+        {m.events.map((event,i)=><p className="border-t border-[#33484f] pt-1" key={i}>
+          D{event.day} · {event.hour}:00 · {event.black?'Black market':'Fair'} · {event.text}
+        </p>)}
+      </div>
+    </details>
+  </section>;
+}
+
 export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
   const [tab,select]=useState(0);
   const [message,setMessage]=useState('');
@@ -104,23 +158,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
     {message && <p className="text-xs text-[#9edac4]" role="status">{message}</p>}
 
     {tab===0 && <>
-      <section className={card}>
-        <div className={row}>
-          <h4 className={title}>Piecework</h4>
-          <span className="text-[#f5c779]">{e.budget?e.budget+' silver left':'Off'}</span>
-        </div>
-        {e.budget>0?<>
-          <p>Pay {e.wage} silver per piece until the fund runs out. No automatic refill.</p>
-          <button type="button" className={action+' w-full'} onClick={()=>act({type:'withdraw'})}>Stop and return unspent silver</button>
-        </>:<>
-          <p>Reserve 12 silver for the next completed jobs. Lowest balance gets paid first.</p>
-          <div className={row}>
-            {([1,3] as const).map(wage=><button key={wage} type="button" className={action} disabled={r.silver<12}
-              onClick={()=>act({type:'fund',wage})}>Fund {12/wage} × {wage} silver</button>)}
-          </div>
-        </>}
-        <p className={hint}>One piece per build, mining tile, meal cooked, harvest, rescue, treatment, expedition return, raider downed or 10 research points. Settles hourly.</p>
-      </section>
+      <PrivateTrade s={s} e={e} act={act}/>
       <section className={card}>
         <div className={row}><h4 className={title}>Household purses</h4>
           {!!poor && <span className="text-amber-300">{poor} in hardship</span>}</div>
@@ -139,6 +177,23 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
               {a?.lastAid===s.day?'Paid today':p.awayOnExpeditionId?'Away':'Give 3 silver'}</button>
           </div>;
         })}
+      </section>
+      <section className={card}>
+        <div className={row}>
+          <h4 className={title}>Piecework</h4>
+          <span className="text-[#f5c779]">{e.budget?e.budget+' silver left':'Off'}</span>
+        </div>
+        {e.budget>0?<>
+          <p>Pay {e.wage} silver per piece until the fund runs out. No automatic refill.</p>
+          <button type="button" className={action+' w-full'} onClick={()=>act({type:'withdraw'})}>Stop and return unspent silver</button>
+        </>:<>
+          <p>Reserve 12 silver for the next completed jobs. Lowest balance gets paid first.</p>
+          <div className={row}>
+            {([1,3] as const).map(wage=><button key={wage} type="button" className={action} disabled={r.silver<12}
+              onClick={()=>act({type:'fund',wage})}>Fund {12/wage} × {wage} silver</button>)}
+          </div>
+        </>}
+        <p className={hint}>One piece per build, mining tile, meal cooked, harvest, rescue, treatment, expedition return, raider downed or 10 research points. Settles hourly.</p>
       </section>
     </>}
     {tab===1 && <>
@@ -163,7 +218,7 @@ export function FrontierEconomy({s,save}:{s:GameState;save:()=>void}) {
         <p>At 18:00, awake, stable residents below 75 mood can buy one bottle each. Drafted residents skip the stall. Lowest mood first.</p>
         <div className={row}>{([0,1,3] as const).map(price=><button type="button" key={price} aria-pressed={e.price===price}
           onClick={()=>act({type:'price',price})} className={e.price===price?active:action}>{price?price+' silver':'Closed'}</button>)}</div>
-        <p className={hint}>Sales return silver to the colony. Drinking gives +6 mood for 18 hours. Being priced out twice costs 3 mood. Closing the stall keeps bottles for export.</p>
+        <p className={hint}>Sales return silver to the colony. Drinking gives +6 mood for 18 hours. Being priced out twice costs 3 mood. Choosing any setting here, including Closed, stops visiting sellers. Invite them again under Wages.</p>
         <div className="pt-2 border-t border-[#33484f] space-y-2">
           <h4 className={title}>Sponsor tonight</h4>
           {s.hour>=18?<p className={hint}>Tonight’s stall has closed. Reserve again tomorrow.</p>:<>

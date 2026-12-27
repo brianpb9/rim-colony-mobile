@@ -1,3 +1,5 @@
+import { newsOf } from './game/world/campNews';
+import { BookOpen as StoryBook } from 'lucide-react';
 import { ColonyBrain, councilTick, stopCouncil } from './components/ColonyBrain';
 import { KitchenOrders } from './components/KitchenOrders';
 import { CombatOrders } from './components/CombatOrders';
@@ -288,7 +290,7 @@ export function App() {
   // Modals & Popovers
   const [profileModal, setProfileModal] = useState<{ pawnId: string; tab?: ProfileTab } | null>(null);
   const [researchTradeTab, setResearchTradeTab] = useState<'research' | 'trade' | 'overview' | null>(null);
-  const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | 'society' | null>(null);
+  const [worldTab, setWorldTab] = useState<'map' | 'factions' | 'politics' | 'legacy' | 'society' | 'stories' | null>(null);
   const prePlanCamera = useRef<Camera|null>(null);
   const [planTarget, setPlanTarget] = useState<PlanTarget>();
   const [plansOpen, setPlansOpen] = useState(false);
@@ -1021,7 +1023,7 @@ export function App() {
   );
   const downedColonists = colonists.filter((p) => !p.awayOnExpeditionId && p.downed);
   const critical = colonists.filter(criticalBloodLoss)
-    .sort((a, b) => a.hp / a.bleeding - b.hp / b.bleeding)[0];
+    .sort((a, b) => a.hp / a.bleeding - b.hp / b.bleeding).at(0);
   const anyDrafted = colonists.some((p) => p.drafted && !p.awayOnExpeditionId);
   const isTacticalMode = hostiles.length > 0 || anyDrafted;
   const canMobilize = colonists.some(p => !p.downed && isAtCamp(p));
@@ -1406,7 +1408,7 @@ export function App() {
       />
 
       {plansOpen && <PlanSheet {...planProps} />}
-      {watch && !plansOpen && <WatchBar state={state} follow={follow} onFollow={setFollow}
+      {watch && !plansOpen && <WatchBar onStories={()=>setWorldTab('stories')} state={state} follow={follow} onFollow={setFollow}
         onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
         onBeginHandsFree={(keepAwake,tribute) => {
           if ((handsFreeActive(state) || startHandsFree(state,{tribute})) && state.living) {
@@ -2006,7 +2008,14 @@ export function App() {
             canMobilize && hostiles.length > 0
               ? visibleAlerts.filter((al) => !al.title.startsWith('Hostiles Active'))
               : visibleAlerts;
-          if (!((!criticalTriage && readyExpedition) || displayedAlerts.length > 0)) return null;
+          if (!((!criticalTriage && readyExpedition) || displayedAlerts.length > 0)) {
+            const last=freeHUD&&!showCamp&&!showPlan&&!isLandscape&&viewport.h>=680&&newsOf(state)?.entries[0];
+            if(!last||state.gameTime-last.sim>10)return null;
+            return <button className="pointer-events-auto min-h-11 max-w-[74vw] rounded-xl rim-panel px-3 flex items-center gap-2 text-xs font-bold text-[#f9bf74]"
+              onClick={()=>setWorldTab('stories')} aria-label={'Camp stories · '+last.title}>
+              <StoryBook size={16} className="shrink-0"/><span className="truncate">{last.title} ›</span>
+            </button>;
+          }
           return (
           <div
             className={`flex min-w-0 items-center gap-1.5 [&>button]:pointer-events-auto [&>button]:min-w-[44px] ${isLandscape ? 'flex-nowrap' : 'flex-wrap'} ${!freeHUD && !isLandscape ? 'rf-side-alerts' : ''} ${
@@ -3932,6 +3941,10 @@ export function App() {
                 <Users className="w-4 h-4 text-[#E8AD55]" />
                 <span>Society</span>
               </button>
+              <button type="button" onClick={()=>{setMoreOpen(false);setWorldTab('stories')}}
+                className="min-h-[48px] px-3 rounded-xl rim-btn-steel flex items-center gap-2 text-xs font-bold">
+                <StoryBook className="w-4 h-4 text-[#E8AD55]"/><span>Camp stories</span>
+              </button>
               <button type="button" onClick={()=>{setMoreOpen(false);setSettingsOpen('ai')}}
                 className="min-h-[48px] px-3 rounded-xl rim-btn-steel flex items-center gap-2 text-xs font-bold">
                 <SlidersHorizontal className="w-4 h-4 text-[#71BD88]" />
@@ -4223,8 +4236,8 @@ export function App() {
       )}
 
       {/* WORLD MAP, FACTIONS, POLITICS, TIME-LAPSE & ECHO MIGRATION MODAL */}
-      {worldTab==='society' ? (
-        <SocietyModal s={state} focus={(x,y)=>{setWorldTab(null);jumpToTile(Math.floor(x),Math.floor(y))}} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
+      {worldTab==='society'||worldTab==='stories' ? (
+        <SocietyModal stories={worldTab==='stories'} s={state} focus={(x,y)=>{setWorldTab(null);jumpToTile(Math.floor(x),Math.floor(y))}} close={()=>setWorldTab(null)} save={()=>{performSave(true);forceUiSync()}}/>
       ) : worldTab && (
         <WorldModal
           onPlans={() => {setWorldTab(null); openPlans();}}

@@ -1,3 +1,4 @@
+import { announce } from './campNews';
 import { availableForAssignment, hasArrived } from '../character/journey';
 import type { GameState, Pawn } from '../types';
 import { addAlert, hasLineOfSight } from '../engine';
@@ -48,6 +49,7 @@ export function sealPay(s:GameState,e:FrontierLedger,body:Pawn) {
 }
 function tell(s:GameState,body:Pawn,x:LastPay,actor:Pawn,text:string,decision=false){
   x.text=text;
+  announce(s,{actor,other:s.pawns.find(p=>p.id===x.heir),category:'inheritance',title:body.name+'’s last pay',text,plan:'last-pay-'+body.id});
   addAlert(s,body.name+'’s last pay',text+' · Society → Households','info',actor.x,actor.y);
   const id=emitLiving(s,{kind:decision?'decision':'effect',actor:actor.id,other:x.heir,
     plan:'last-pay-'+body.id,action:'lastPay',text,x:actor.x,y:actor.y,
@@ -92,9 +94,17 @@ export function collectPay(s:GameState,body:Pawn,p:Pawn){
   x.porter=p.id;
   x.state='carried';
   if(q===p){receive(s,body,x,p,q);return;}
-  // A trusted friend or a bearer who can afford tonight's drink has no
-  // incentive to risk it. Two missed evenings alone are insufficient.
-  if(a&&a.short>=2&&a.silver<(s.economy.price||1)&&opinion(s,p,q)<0&&p.owedLifeTo!==q.id&&
+  // A fresh betrayal can turn the burial into revenge. Only the bearer's
+  // own memories count, never the heir's distant purse or a private letter.
+  const recent=p.memories?.filter(m=>m.expiresAt>s.gameTime&&m.opinionDelta<0)??[];
+  const betrayed=recent.some(m=>m.kind==='betrayal'&&m.otherId===body.id);
+  const implicated=recent.some(m=>m.otherId===q.id&&m.opinionDelta<=-5);
+  const status=s.relationships?.[p.id]?.[q.id]?.status;
+  const protectedHeir=p.owedLifeTo===q.id||p.familyIds?.includes(q.id)||q.familyIds?.includes(p.id)||
+    ['friend','lover','spouse'].includes(status??'');
+  const revenge=betrayed&&implicated&&opinion(s,p,q)<30&&p.owedLifeTo!==body.id&&p.trait!=='Kind';
+  const excluded=a&&a.short>=2&&a.silver<(s.economy.price||a.missedPrice||1)&&opinion(s,p,q)<0;
+  if(a&&(excluded||revenge)&&!protectedHeir&&
       Number.isSafeInteger(a.silver+x.amount)){
     a.silver+=x.amount;
     x.left=x.amount;
@@ -103,7 +113,8 @@ export function collectPay(s:GameState,body:Pawn,p:Pawn){
       hasLineOfSight(s,c.x,c.y,p.x,p.y)).sort((a,b)=>Number(b===q)-Number(a===q)||
         Math.hypot(a.x-p.x,a.y-p.y)-Math.hypot(b.x-p.x,b.y-p.y))[0];
     x.witness=w?.id;
-    tell(s,body,x,p,p.name+' pocketed '+x.amount+' silver after being priced out. '+
+    tell(s,body,x,p,p.name+' pocketed '+x.amount+' silver '+(revenge?
+      'after '+body.name+'’s betrayal and a rift with '+q.name+'. ':'after being priced out. ')+
       (w?w.name+' saw it.':'Nobody saw.'),true);
     if(w===q)report(s,body,x,p,q,q);
   }else{
@@ -153,6 +164,15 @@ export function stepPay(s:GameState){
     const w=resident(s,x.witness);
     if(x.state==='hidden'&&w&&!s.defense&&!s.pendingRaidNegotiation&&nearby(s,q,w))
       report(s,body,x,p,q,w);
+    else if(x.state==='hidden'&&p.owedLifeTo===q.id&&!s.defense&&!s.pendingRaidNegotiation&&nearby(s,p,q)){
+      // A future rescue can bring an unwitnessed theft to light. The heir
+      // still has to hear the confession and can recover only unspent money.
+      x.state='reported';
+      const text='After '+q.name+' saved their life, '+p.name+' confessed to taking '+body.name+'’s pay. Trust −8.';
+      addPawnMemory(s,q,{kind:'betrayal',eventId:'seen-pay-'+body.id,otherId:p.id,otherName:p.name,
+        moodDelta:-2,opinionDelta:-8,summary:text});
+      tell(s,body,x,p,text);
+    }
   }
 }
 function available(s:GameState,x:LastPay){

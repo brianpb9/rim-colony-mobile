@@ -1,3 +1,6 @@
+import { runOrdinaryHouseTests } from './ordinaryHouse.test';
+import { runPrivateDebtTests } from './privateDebts.test';
+import { runOrdinaryMarketTests } from './ordinaryMarket.test';
 import { runLastPayTests } from './lastPay.test';
 import { runPantryCareTests } from './pantryCare.test';
 import { runFieldSenseTests } from './fieldSense.test';
@@ -5619,6 +5622,21 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }) },
   { name: 'Suite 91 (Last pay)', fn: () => withSeededRandom(9100, () => {
     const r = runLastPayTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 92 (Independent merchants)', fn: () => withSeededRandom(9200, () => {
+    const r = runOrdinaryMarketTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 93 (Loans, grief and witnesses)', fn: () => withSeededRandom(9300, () => {
+    const r = runPrivateDebtTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  }) },
+  { name: 'Suite 94 (Household rivalries)', fn: () => withSeededRandom(9400, () => {
+    const r = runOrdinaryHouseTests();
     currentSuiteAssertions += r.assertions;
     return r.detail;
   }) },

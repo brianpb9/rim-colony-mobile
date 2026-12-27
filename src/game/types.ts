@@ -1005,6 +1005,8 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  protection?: import('./world/protection').Protection;
+  campNews?: import('./world/campNews').CampNews;
   foodWatch?: import('./world/pantryCare').FoodWatch;
   civicLife?: import('./world/legacyPolitics').CivicLife;
   economy?: import('./world/economy').FrontierLedger;

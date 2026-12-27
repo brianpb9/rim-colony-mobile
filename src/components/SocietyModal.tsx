@@ -1,3 +1,5 @@
+import { newsOf } from '../game/world/campNews';
+import { CampStories } from './CampStories';
 import { CampBriefing } from './CampBriefing';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Crown, HeartPulse, Scale, HandCoins } from 'lucide-react';
@@ -14,8 +16,8 @@ const sections = [
   ['Infirmary', HeartPulse, Infirmary],
 ] as const;
 
-export function SocietyModal({s,save,close,focus}:{s:GameState;save:()=>void;close:()=>void;focus:(x:number,y:number)=>void}){
-  const [section,select] = useState(0);
+export function SocietyModal({s,save,close,focus,stories}:{stories?:boolean;s:GameState;save:()=>void;close:()=>void;focus:(x:number,y:number)=>void}){
+  const [section,select] = useState(stories?5:0);
   const back = useRef<HTMLButtonElement>(null);
   useEffect(()=>{back.current?.focus({preventScroll:true})},[]);
   const nav=useRef<HTMLElement>(null);
@@ -44,7 +46,11 @@ export function SocietyModal({s,save,close,focus}:{s:GameState;save:()=>void;clo
           <Icon size={15}/>{name}</button>)}
       </nav>
       <div key={section} data-testid="society-body" className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-pan-y p-3 sm:p-4 text-sm text-[#dae4e5] leading-relaxed [overflow-wrap:anywhere]">
-        {section===4?<CampBriefing s={s} open={open} focus={focus}/>:<Panel s={s} save={save}/>}
+        {section!==5&&(newsOf(s)?.entries?.length??0)>0&&<button type="button" onClick={()=>select(5)}
+          className="w-full rim-btn-steel text-sm font-semibold flex items-center justify-between px-3 min-h-11 rounded-xl mb-3 gap-2">
+          <span>Camp stories</span><span className="text-xs text-[#f4c477] truncate">{newsOf(s)?.entries?.[0]?.title} ›</span>
+        </button>}
+        {section===5?<CampStories s={s} save={save} open={open}/>:section===4?<CampBriefing s={s} open={open} focus={focus}/>:<Panel s={s} save={save}/>}
       </div>
     </section>
   </div>

@@ -6,7 +6,7 @@ import type { GameState, Pawn, SkillKey } from '../game/types';
 import { residents } from '../game/world/leadership';
 import { payCases, settlePay } from '../game/world/lastPay';
 import { adult, APPEAL_COST, intermediaries, aspirationProgress, BED_COST, civicAction, civicBlock, evidence, graduateBed, hearing, HEARING_COST, household,
-  keeperOf, ranks, SCHOOL_COST, standing, testimony, type CivicAction } from '../game/world/legacyPolitics';
+  contestedHeir, keeperOf, ranks, SCHOOL_COST, standing, testimony, type CivicAction } from '../game/world/legacyPolitics';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 
 const panel='rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
@@ -72,6 +72,9 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
   const keeper=get(current?.id), heir=get(c.heir?.id);
   const hours=(deadline:number)=>Math.max(0,Math.ceil((deadline-s.gameTime)*24/SECONDS_PER_DAY));
   const h=hearing(s,c);
+  const offer=c.heir?.endorsement;
+  const letters=c.letters??[];
+  const auto=c.nominations==='keeper';
   const choices=h && !h.q.appeal?intermediaries(s,c,h):[];
   const pick=choices.find(x=>x.p.id===delegate) ?? choices[0];
   const member=get(focus) ?? heir ?? crew.find(p=>p!==keeper && adult(s,p)) ?? keeper ?? crew[0];
@@ -119,6 +122,8 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
             h.account.hops?'Hearsay':'First-hand'} · {h.account.credibility}% credibility · {signed(h.report)} support
         </p>
         <p>{name(h.account.via??h.a.id)} to {h.ally.name} · “{testimony(h.a,h.t,h.account.claim)}”</p>
+        {h.counter && <p className={hint}>{name(h.counter.via)} repeated the story. {h.counter.check==='refuted'?
+          h.ally.name+' challenged the false version. Trust −6.':'Their accounts matched.'}</p>}
         {h.account.check==='refuted' && <p className={hint}>{h.a.name} denied this. Only a hearing was requested.</p>}
         {h.q.state==='canvassing' && h.account.hops>0 && !h.account.check && <>
           {act({type:'verify',serial:h.q.id},'Check with '+h.a.name)}
@@ -131,7 +136,7 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
         <p>{h.ally ? h.ally.name+(h.score>=0?' leans toward ':' is resisting ')+h.a.name+'.' : 'No other adult is available to back this challenge.'}</p>
         {h.ally && <div className="rounded-xl p-2.5 bg-[#11191C] space-y-1">
           <strong className="text-[#FFCA80]">Support {signed(h.score)}</strong>
-          <p className={hint}>Trust {signed(h.trust)} · Rank {signed(h.service)} · Persuasion {signed(h.voice)} · Missed pledge {signed(h.broken)} · Testimony {signed(h.report)}{h.appeal!==0?' · Go-between '+signed(h.appeal):''}</p>
+          <p className={hint}>Trust {signed(h.trust)} · Rank {signed(h.service)} · Persuasion {signed(h.voice)} · Missed pledge {signed(h.broken)} · Testimony {signed(h.report)}{h.appeal!==0?' · Go-between '+signed(h.appeal):''}{h.letter?' · Family letter '+signed(h.letter):''}{h.stake?' · Keeping the succession '+signed(h.stake):''}</p>
           {!h.account && <p className={hint}>{h.ally.name} has not heard the account yet.</p>}
           <p className={hint}>At zero or higher, {h.ally.name} will switch sides. A split costs trust and opens a recall.</p>
         </div>}
@@ -156,7 +161,9 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
         <p className={hint}>Hearing in {hours(h.q.due)}h. Mediation restores trust and prevents a split.</p>
       </>:<p>{h.ally?.name} backed {h.a.name}. {h.q.office==='house'?
         'A recall hands the house to the challenger and voids the current succession.' :
-        'A new ballot can replace the mayor.'} The decision stays with you for {hours(h.q.due)}h.</p>}
+        'A new ballot can replace the mayor.'} You have {hours(h.q.due)}h to act.</p>}
+      {contestedHeir(c) && <p className="text-[#FFCA80]">{heir?.name} plans to give up the succession to {h.a.name} when the vote closes.
+        Keep the current heir by reserving nominations below.</p>}
       <div className="flex flex-wrap gap-2">
         {h.q.state==='canvassing'?act({type:'hear',serial:h.q.id},'Hear both sides now'):
           act({type:'recall',serial:h.q.id},h.q.office==='house'?'Replace keeper':'Call a new election')}
@@ -169,7 +176,17 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
       <div className="grid grid-cols-2 gap-2 p-2 bg-[#11191C] rounded-xl">
         {portrait(keeper,'Keeper')}{portrait(heir,'Heir')}
       </div>
-      <p className={hint}>The keeper passes on knowledge and backs personal ambitions. Residents elect their mayor separately.</p>
+      <p className={hint}>The keeper passes on knowledge. Residents elect their mayor separately.</p>
+      {offer && <div className="space-y-1 border-l-2 border-[#65B5CE] pl-2.5">
+        <p>{heir?.name} won the nomination through {offer.reason}.</p>
+        {offer.rival && get(offer.rival.id) && <p className={hint}>{name(offer.rival.id)} was passed over and may challenge after more work in {skillNames[offer.rival.skill]}.</p>}
+      </div>}
+      {keeper && <>
+        <p className={hint}>{auto?'The keeper weighs work, trust and family ties when choosing an heir. Your nominations always stand.':
+          'Only you may name an heir. Let the keeper choose if a vacancy opens.'}</p>
+        {act({type:'nominations',keeper:keeper.id,mode:auto?'player':'keeper'},auto?
+          (offer?'Keep heir & reserve nominations':'Reserve nominations'):'Let keeper fill vacancies')}
+      </>}
       {c.heir && <div className="space-y-2">
         <p className="text-[#A1DCEB]">{c.heir.recorded ? skillNames[c.heir.skill]+' notes sealed at level '+c.heir.recorded+'.' :
           'To leave notes, '+current?.name+' must '+task[c.heir.skill]+'.'}</p>
@@ -180,6 +197,15 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
       {c.history[0] && <p className={hint+' border-t border-white/10 pt-2'}>Day {c.history[0].day} · {c.history[0].text}</p>}
       <span className="sr-only" aria-live="polite">{message}</span>
     </section>
+    {letters.length>0 && <section className={panel} data-testid="family-letters">
+      <h3 className={title}><ScrollText size={17}/> Family letters</h3>
+      {letters.map(l=><div key={l.key} className="space-y-1.5 border-t border-white/10 pt-2">
+        <p className={hint}>Day {l.day} · {l.author} · {l.reconciled?'Settled':l.reader?'Read by '+name(l.reader):'Sealed'}</p>
+        {l.reader?<p>“{l.account}”</p>:!l.reconciled && <p className={hint}>A child can hear this in private. A successor can read it after inheriting the house.</p>}
+        {l.reader && !l.reconciled && l.skill && <p className={hint}>{name(l.reader)} lost 8 trust in {l.name} and weighs their claim 8 points lower.
+          They can reconcile by both doing new work in {skillNames[l.skill]} and meeting.</p>}
+      </div>)}
+    </section>}
     <section className={panel}>
       <h3 className={title}><Users size={18}/> Personal ambitions</h3>
       <div className="relative"><select aria-label="Household member" className={select} value={member.id}
@@ -208,7 +234,7 @@ export function LegacyPolitics({s,save}:{s:GameState;save:()=>void}) {
         <p className="text-[#FFCA80]">This role is off. Open Skills &amp; Work to enable it.</p>}
       {journal && <p className="text-[#A1DCEB]">To use {journal.from}’s journal, {task[journal.skill]}. One skill gain per day.</p>}
       {loyalty && <p className={hint}>Loyalty to {leader?.name} · {loyalty.value}/100. Trust {signed(loyalty.trust)} · Mood {Math.round(member.mood)}
-        {loyalty.pledge?' · Pledge '+loyalty.pledge:''}{loyalty.poor?' · Hardship':''}{loyalty.strain>=15?' · Dissent':''}</p>}
+        {loyalty.pledge?' · Pledge '+loyalty.pledge:''}{loyalty.poor?' · Hardship':''}{loyalty.strain>=15?' · Dissent':''}{loyalty.resentment?' · Family rift −8':''}</p>}
       {keeper && member!==keeper && !h && <>
         {!c.pledge && <p className={hint}>A public pledge gives {member.name} two days to earn the next rank. Success builds trust. Failure can trigger a challenge. Work orders stay unchanged.</p>}
         {c.heir && member!==heir && <p className="text-[#FFCA80]">Replacing {c.heir.name} costs 10 trust, discards their notes and risks a challenge.</p>}

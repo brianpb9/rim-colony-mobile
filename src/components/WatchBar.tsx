@@ -121,6 +121,7 @@ interface WatchBarProps {
   follow: string | null;
   onFollow: (id: string | null) => void;
   onExit: () => void;
+  onStories?: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3 | 5) => void;
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
@@ -155,7 +156,7 @@ function useScene(state: GameState) {
   return scene;
 }
 
-export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
+export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
   const plan = watchProject(state);
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
@@ -201,7 +202,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   const worker = plan && crew.find(p => isProjectJob(p,plan));
   const moderator = present(state,scene.focus);
   const actor = followed ?? (projectView && plan ? worker ?? present(state,plan.proposerId) : moderator);
-  const event = active && !projectView && !pinned && (!followed || scene.event?.actor===follow) && !background ?
+  const event = (active||scene.event?.id.startsWith('news-')) && !projectView && !pinned && (!followed || scene.event?.actor===follow) && !background ?
     scene.event : undefined;
   const actionable = state.autonomy?.projects.filter(p=>['proposed','blocked','gathering','building'].includes(p.status));
   const task = actionable?.find(p=>p.id===event?.plan) ??
@@ -222,7 +223,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   const heading = actor?.name ?? 'Colony';
   const subject = actor?.id ?? '';
   const prompt: Panel = {kind:'why',actor,event};
-  const read = {target,prompt};
+  const read = {target,prompt,story:event?.id.startsWith('news-')};
   const pressed = useRef<typeof read|null>(null);
 
   // Only release a pause that this sheet acquired. Hiding the tab transfers
@@ -254,7 +255,8 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
   const openMessage = () => {
     const message = pressed.current ?? read;
     pressed.current = null;
-    if (message.target) onPlans(message.target);
+    if(message.story&&onStories)onStories();
+    else if (message.target) onPlans(message.target);
     else openPanel(message.prompt.actor ? message.prompt : {kind:'transcript'});
   };
   const activate = (requested:boolean, tribute:boolean) => {
@@ -309,7 +311,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onSpeed, onPlans, on
             onKeyDown={()=>{pressed.current=null;}}
             aria-label={(target?.result ? 'Project result' : target ? 'Colony plans' : heading) + ' · ' + line}>
             <span className="rw-byline"><strong>{heading}</strong>
-              {event && <small>{watchTopic(event)}
+              {event && <small>{watchTopic(event)}{read.story?' ›':''}
                 {' · '}{eventClock(state,event).slice(-5)}</small>}
               {observation && !event && !background && <small>{eventClock(state,observation).slice(-5)}</small>}
               {background && <small>Paused</small>}

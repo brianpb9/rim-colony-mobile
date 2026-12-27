@@ -1,3 +1,4 @@
+import { announce } from './campNews';
 import { SECONDS_PER_DAY } from '../constants';
 import { availableForAssignment, hasArrived, isAtCamp } from '../character/journey';
 import { emitLiving, handsFreeActive } from '../ai/living';
@@ -100,6 +101,8 @@ function note(s:GameState,p:Pawn,text:string,notice=false){
   b.history.unshift('Day '+s.day+' · '+text);
   b.history.length=Math.min(8,b.history.length);
   emitLiving(s,{kind:'fact',actor:p.id,plan:'beliefs',text,x:p.x,y:p.y});
+  if(notice||text.includes('settled after'))announce(s,{actor:p,category:'belief',
+    title:b.movement?causes[b.movement.cause].name:'Camp voices',text,plan:'belief-'+(b.movement?.started??s.gameTime)});
   if(notice)addAlert(s,'Camp voices',text+' See Society → Beliefs.','warn',p.x,p.y,{actorId:p.id});
 }
 function mourning(s:GameState,p:Pawn) {
