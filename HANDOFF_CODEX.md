@@ -1,0 +1,132 @@
+# RimFront Mobile — Engineering Handoff for Codex
+
+**Handover Date:** 2026-12-27  
+**Project:** RimFront Mobile (Original stylized 2.5D frontier colony survival game designed for one-handed mobile portrait & landscape play)  
+**Repository:** `https://github.com/brianpb9/rim-colony-mobile`  
+**Active Production Branch:** `main` @ `bf7b2d84a1e8fc93ddde1316f9acc38e79240db9` (plus this handoff doc commit)  
+**Live Production URLs (Cloud Run `rimfront-mobile`, region `asia-southeast1`, GCP project `upbeat-renderer-t4flp`, revision `rimfront-mobile-00020-rnq`):**
+- Custom Domain: `https://rimfront-colony.cloud.run`
+- Default Cloud Run URL: `https://rimfront-mobile-816019241839.asia-southeast1.run.app`
+
+> **Important Note on Player Saves Across Domains:** Browser `localStorage` is scoped per origin. The user's existing `Iron Mesa` colony save lives on `rimfront-mobile-816019241839.asia-southeast1.run.app` (both URLs serve the exact same Cloud Run service/revision). JSON Export/Import in the `Colonies` menu transfers saves across domains or devices.
+
+---
+
+## 1. Tech Stack & Local Setup
+
+- **Frontend:** React 19, TypeScript 5.7, Vite 6.4, Tailwind CSS v4, Lucide icons, HTML5 2D Canvas renderer (`src/game/renderer.ts`).
+- **Production Server:** Zero-dependency Node.js HTTP server (`server.mjs`, Node 22 LTS) serving `dist/` with:
+  - Full MIME types including `.wav` (`audio/wav`), `.mp3` (`audio/mpeg`), `.ogg`, `.m4a`
+  - `HEAD` + HTTP `206 Partial Content` byte-range streaming (`Accept-Ranges: bytes`, required for iOS Safari/Chrome audio)
+  - Strict `404 Not Found` for missing `/audio/*` and `/assets/*` (NEVER falls back to SPA `index.html`)
+  - Gzip compression for text assets (`.html`, `.js`, `.css`, `.json`, `.svg`, `.webmanifest`)
+- **Offline / PWA:** `public/sw.js` (`CACHE_NAME = 'rimfront-cache-v3'`, refuses to cache `text/html` under non-navigation asset/audio routes) + `public/manifest.json`.
+- **Commands:**
+  ```bash
+  npm install                  # Installs devDependencies (tsc, vite, esbuild, tailwind)
+  npx tsc --noEmit             # Typecheck (currently 0 errors)
+  npm test                     # Runs all 37 automated test suites via esbuild + Node (~4.5s)
+  npm run build                # Runs tsc -b && vite build -> dist/ (copies public/audio/*)
+  PORT=8080 npm start          # Serves production dist/ via server.mjs
+  npm run dev                  # Local Vite dev server
+  ```
+- **Node 22 Caveat:** Never assign `globalThis.navigator = ...` directly in tests (read-only getter in Node 22); use `Object.defineProperty(globalThis, 'navigator', { configurable: true, ... })` and restore in `finally`.
+
+---
+
+## 2. Hard Product & Design Constraints (Must Preserve)
+
+1. **100% Full English in-game UI** (all HUD, buttons, tooltips, chronicles, tutorials, story cards). Communicate with the user in **concise, brutally honest Indonesian** (unless they ask otherwise).
+2. **Original RimFront Identity ("Stylized Frontier Survival"):** Zero third-party IP, names, assets, or copy.
+3. **Preserve Save Compatibility & Existing Modes:** Never break existing `localStorage` saves (`rimfront_save_*`, 15-slot save manager + Legacy archive + orphan recovery), Classic Opening, or First Light mode.
+4. **Mobile-First Ergonomics:**
+   - Primary touch targets `>= 44 × 44 CSS px`.
+   - Must work cleanly on **both** mobile Portrait (`390×844`) and mobile Landscape (`844×390`) as well as Desktop (`1366×768`).
+   - Auto-pause cleanly when opening full modals/guides or backgrounding; preserve manual pause & never jump simulation time on resume.
+5. **No Fake Data or Inflated Claims:** Never fabricate test results, defense scores, or device-speaker claims. Separate what is installed, auto-tested, browser-tested, and physical-phone-verified.
+
+---
+
+## 3. Codebase Architecture Map
+
+### Core Simulation (`src/game/`)
+- `types.ts` — Full `GameState`, `Pawn`, `Tile`, `Structure`, `FirstLightState`, `StoryPrototypesState`, `EchoColonyRecord`, `WorldNode`, `Expedition`, `ReciprocityOffer`, `PostRaidProposal`, `ColonyMemorial`.
+- `constants.ts` — `STRUCTURES` (with `helpTip` & `gridNote` for auto-linked power grid + building tooltips), `TECH_TREE`, `WEAPONS`, `SCENARIOS`, `TRAIT_POOL`, `ROOM_PREFABS`.
+- `engine.ts` — Master simulation tick (`stepSimulation`), combat & swept raycast, `updateDraftedColonist` (LOS-prioritized targeting), raid director & Day 1–6 starter balance + Automaton Day 8+ gating + Parley count sync, `getColonyPower` (colony-wide auto-linked power grid: Solar `+420W` daytime `06:00–19:00`, Battery `600 Wh` / `320W` night discharge), `getShelterStatus`, `getCurrentMilestone`, `startEchoWorldMigration`, `isPawnAway` off-map guard.
+- `colonyIndex.ts` — Cached spatial index & flood-fill room detector (`isWallOrDoor` includes `wood_wall`, `stone_wall`, `door`, plus natural `rock` & `steel_ore`; room size `1..400` tiles; computes `shelteredBeds`, `totalBeds`, `blueprintBeds`, `exposedBedCoords`).
+- `mapGen.ts` — Procedural map generation (`createInitialGameState` with `firstLightPrototype` & `earlyStoryPrototypes` toggles).
+- `pathfinding.ts` — A* grid pathfinding + stuck recovery.
+- `harvest.ts` — Crop/berry maturity gating (berry 90%, rice 100%, prevents infinite immature harvest exploit).
+- `storage.ts` — 15-slot save manager, pin immunity, auto-legacy archiving, orphan recovery, JSON export/import.
+- `renderer.ts` — 2.5D top-down Canvas renderer (dynamic day/night lighting, campfire/lamp glow, weather, deer/wolf species sprites, upright walking vs sleeping pose, folded jacket markers, off-beat river signal pulse with `reducedMotion` parity).
+
+### Audio (`src/game/` + `public/audio/`)
+- `sound.ts` — `SoundManager`: Web Audio synthesizer + `FrontierAudio` sample bank, 4-mode crossfaded music (`title`, `peace`, `tension`, `combat`), mobile lifecycle (`visibilitychange`, `pagehide`, `pageshow`, `focus`, `interrupted`, `suspended`, `closed`, frozen-clock probe, `needsTap` banner, `repairAudio(testCue)`). Includes iOS 17+ `navigator.audioSession.type = 'playback'`, iOS 15–16 `<audio playsinline>` silent unlock, `'click'` gesture listener, `playDirectTestChime()`, and `getDiagnosticStatus()`.
+- `frontierAudio.ts` — Async `BASE_URL`-aware loader & voice-limited player for 11 real audio clips in `public/audio/` (`answer.wav`, `bark.wav`, `embers.wav`, `hammer.wav`, `home.mp3`, `latch.wav`, `rex.wav`, `stone.wav`, `wood.wav`, `wrap.wav`, `wrench.wav`) with HTML-response guard and synth fallback offline.
+
+### Character, AI, Social, Story & World (`src/game/*/`)
+- `ai/utility.ts` — Explainable Utility AI with `WHY?` decision trace candidates.
+- `character/appearance.ts`, `expressions.ts`, `journey.ts`, `rest.ts` (upright walk-to-bed; blanket/Z/sleep/recovery only on arrival), `wildlife.ts` (distinct deer vs wolf sprites, portraits, & inspector labels — never human titles or dog portraits for wildlife).
+- `social/social.ts` — Relationships, mentorship, weddings, promises, reciprocity offers (`build_bed` aligned to `18W` & `st === 'bed'`).
+- `story/firstLight.ts` — 30-minute First Light guided opening (Rex wrench, camp lantern & pennant, river signal blink, Sora/Talin branch).
+- `story/earlyPrototypes.ts` — Section 4 opt-in prototypes behind `Early Story Prototypes` toggle + Story Director safety priority (`hasUrgentColonyCrisis` defers casual prompts during raid/fire/critical bleeding):
+  1. **Jacket on Empty Bed** (`bedJacket`): visual-only cloth marker, never locks last bed, `yield_to_victim` (moves jacket to chair/post) vs `keep_reserved`, honest return reaction with persistent `eventId`.
+  2. **Off-Beat River Reply** (`offBeatSignal`): requires `lampPlaced`, deterministic persisted `source` (`lost_traveler` / `metal_wreckage`) immutable across reload, Talin cadence recognition, 3 choices (`send_scout`, `watch_dawn`, `shutter_lantern`).
+- `story/deerShelter.ts`, `story/chronicle.ts`, `story/profileTimeline.ts` — Rain deer shelter event, chronological Story Card builder, and character timeline builder.
+- `world/livingWorld.ts` — Sector map nodes, autonomous factions, expeditions (non-farmable depletion + physical cargo return), Echo Colony daily simulation & refusal logic.
+
+### UI Components (`src/components/` & `src/App.tsx`)
+- `App.tsx` — Main HUD, contextual bottom dock, floating top-left `Undo (N)` + `Pan / Select` pills, dismissible `Build Structure Info Card` (with live auto-linked power grid stats), Tile/Object History Inspector (with live power & bed `Sheltered`/`Outdoors` status), landscape `844×390` non-overlapping Raid/Inspector layout, Story Director decision card.
+- `TitleDashboard.tsx` — Multi-slot Colonies (`N/15`), New Colony setup (Classic vs First Light + `Early Story Prototypes` opt-in toggle), Fallen Colony CTA (`Start New Colony` + `Inspect Ruins`), Colony Legacy archive.
+- `ColonistInspector.tsx`, `CharacterProfileModal.tsx`, `CharacterPortraitSVG.tsx`, `HealthBodyMapSVG.tsx` — Level 1 Quick Inspector & Level 2 Full 7-tab Character Profile.
+- `MixSettings.tsx` — 3-channel volume mix (`Effects`, `Music`, `Ambience`), live audio status pill, `Restore & Test Audio`.
+- `EarlyGameGuide.tsx`, `ResearchTradeModal.tsx`, `WorldModal.tsx`, `StoryCardModal.tsx`, `EventDecisionModal.tsx`, `GameCanvas.tsx`.
+
+---
+
+## 4. Automated Test Coverage (`npm test`)
+
+**Current Baseline:** **37/37 suites PASS | 2,483/2,483 assertions PASS | ~4.4s | 0 TS errors.**
+- `tests/rimfront.test.ts` (Suites 1–17, 25–27, 34–37): Save slots & recovery, trade anti-arbitrage, owned armory, combat/raycast, shelter milestones, research pacing, per-limb health, power consistency, Utility AI `WHY?`, 50-pawn perf benchmark, expedition anti-farming, Echo Colony real roster & ghost outpost, sapper raids & tribute, 300-day headless balance, First Light A/B & branches, reciprocity & object history, 30-seed Vault tactics, Echo Migration unfrozen crew, Drafted LOS, Section 4 prototypes, Day 1–6 raid balance & off-map attribution, iPhone audioSession/repairAudio & 400-tile/rock room shelter detection.
+- Modular Deep-QC test files (Suites 18–24, 28–33): `river.test.ts`, `away.test.ts`, `battle-memory.test.ts`, `journey.test.ts`, `rest.test.ts`, `wildlife.test.ts`, `chronicle.test.ts`, `audio.test.ts`, `deerShelter.test.ts`, `audioBank.test.ts`.
+
+---
+
+## 5. Deployment Procedure (Google Cloud Run)
+
+- **Project:** `upbeat-renderer-t4flp` (Starter Tier, canonical region `asia-southeast1`)
+- **Service:** `rimfront-mobile` (mapped to `rimfront-colony.cloud.run` + default `.run.app`)
+- **Pre-deploy steps:**
+  ```bash
+  npx tsc --noEmit && npm test && npm run build
+  npm prune --omit=dev
+  CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy rimfront-mobile \
+    --project="upbeat-renderer-t4flp" \
+    --source . --no-build --base-image=nodejs22 --run-upload \
+    --region=asia-southeast1 --allow-unauthenticated \
+    --max=1 --no-cpu-boost --labels=managed-by=antigravity --quiet
+  ```
+  *(Note: Re-run `npm install` afterward if continuing local development/testing.)*
+
+---
+
+## 6. Pending Verification & Next Roadmap Items for Codex
+
+### A. Real Physical Device Verification (Not Possible in Headless Sandbox)
+1. **Physical iPhone (Safari & Chrome iOS) + Android Chrome speaker test:**
+   - Verify `v2.3.1` (`rimfront-mobile-00020-rnq`) actually outputs sound through the iPhone speaker with the physical Silent switch ON and after tapping **`Restore & Test Audio`**.
+   - Test switching to WhatsApp / backgrounding for 10–60s and returning without reload (no stacked audio loops, respects mute & 3 volume sliders, does not unpause manually paused simulation).
+   - If iPhone Chrome (`WKWebView`) still silences Web Audio when the physical Silent switch is ON, consider a lightweight HTML5 `<audio>` fallback pool for core SFX/BGM or documenting the iOS hardware ringer switch behavior clearly in `MixSettings`.
+2. **Verify `Iron Mesa` (user's live save on `.run.app`):** Confirm all 8 beds now register accurately (or that `Locate Exposed Bed` pinpoints any remaining wall/door gap), verify floating `Undo` + `Pan / Select`, and verify `Solar` / `Battery` Build Info popup.
+
+### B. Documented Section 4 Story Candidates (Backlog — Do Not Implement Blindly Without Player Testing)
+Two prototypes (*Jacket on Empty Bed* & *Off-Beat River Reply*) are already live behind the opt-in `Early Story Prototypes` toggle. Four remaining candidates are documented for future evaluation:
+1. **Stopped Watch (`Jam tangan berhenti`)** — Crash-site watch timestamp matched against weather history across 2 search sites (preserving uncertainty when data is incomplete).
+2. **Soup from the Same Bush (`Sup dari semak yang sama`)** — Track berry provenance from deer trail -> shared recipe named when cooked & eaten together, recalled on reunion.
+3. **House That Turned Us Away (`Rumah yang pernah menolak kita`)** — Previously rejected travelers reappear in later settlements; prices/relations reflect prior aid (never resurrect dead characters).
+4. **Rex Waits for the Wrong Person (`Rex menunggu orang yang salah`)** — Dual-bond dynamics when owner is away long-term without erasing the original bond.
+
+### C. Small Known UX Polish Backlog
+- **Locked Build Items Info:** Currently tapping a locked item (e.g., `Solar · Locked` before Electricity is researched) does not open the Structure Info Card because the button is `disabled`. Allowing a tap on locked items to preview their `helpTip` + required Tech (while keeping placement blocked) would help new players understand Solar/Battery even before unlocking them.
+- **Bundle Code Splitting:** Vite warns `index-*.js` is ~1.22 MB raw (~346 kB gzip). Lazy-loading heavy modals (`WorldModal`, `CharacterProfileModal`, `StoryCardModal`, `ResearchTradeModal`) would speed up mobile first load.
+- **Human Playtest Metrics:** Run 10-minute & 30-minute blind new-player sessions comparing Classic vs First Light + Early Story Prototypes (recall 1 colonist name without opening profile, 1 consequence of a choice, next desired goal, boredom timestamp).
