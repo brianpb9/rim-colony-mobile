@@ -1,3 +1,4 @@
+import { releaseIndustry } from '../autoIndustry';
 import { releaseOutfit } from './readiness';
 import { markGridDirty } from '../colonyIndex';
 import { releaseCare } from './care';
@@ -118,6 +119,7 @@ export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' 
 // own marks. Paid construction retains its tile progress and its receipt.
 export function releaseSessionWork(s:GameState) {
   pauseNeighborhood(s);
+  releaseIndustry(s);
   releaseCare(s);
   for (const p of s.pawns) {
     const digging=p.job.type==='bury' && p.job.earthGrave;

@@ -1,3 +1,5 @@
+import {runAutoIndustryTests} from './autoIndustry.test';
+import {runStockDeliveryTests} from './stockDelivery.test';
 import {runFoodchainTests} from './foodchain.test';
 import {runEndgameTests} from './endgame.test';
 import {runProductionTests} from './production.test';
@@ -5677,6 +5679,12 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   }},
   { name:'Suite 101 (Farm to table and forge)', fn:()=>{
     const r=runFoodchainTests();currentSuiteAssertions+=r.assertions;return r.detail;
+  }},
+  { name:'Suite 102 (Workshop initiative)', fn:async()=>{
+    const r=await runAutoIndustryTests();currentSuiteAssertions+=r.assertions;return r.detail;
+  }},
+  { name:'Suite 103 (Stockpile deliveries)', fn:async()=>{
+    const r=await runStockDeliveryTests();currentSuiteAssertions+=r.assertions;return r.detail;
   }},
 ];
 

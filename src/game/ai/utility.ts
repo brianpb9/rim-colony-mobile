@@ -1,3 +1,4 @@
+import { stockDeliveryChoice } from './stockDelivery';
 import { workshopChoice } from './workshop';
 import { cropOf, cropPlan, crops, ediblePlant, fieldSoil } from '../fieldCrops';
 import { canWorkHere, routeToWork, workSite } from './fieldSense';
@@ -1119,6 +1120,8 @@ export function chooseUtilityJob(
   // 7f. HAULING (Ground-item reserved!) & CLEANING FILTH
   const haulPrio = getRolePriority(pawn, 'hauler');
   if (haulPrio > 0) {
+    const delivery=stockDeliveryChoice(state,pawn);
+    if (delivery) candidates.push({...delivery,score:priorityScore(haulPrio)+6+protestLaborPenalty+heavyPenalty+workSchedMod});
     const looseItem =
       idx.stockpileTiles.length > 0
         ? nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {

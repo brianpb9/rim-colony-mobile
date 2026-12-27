@@ -1,3 +1,4 @@
+import {WorkshopReport} from './WorkshopReport';
 import {KitchenOrders} from './KitchenOrders';
 import {WeaponOrders} from './WeaponOrders';
 import {isAtCamp} from '../game/character/journey';
@@ -24,6 +25,7 @@ export function Production({s,save,initial}:{s:GameState;save:()=>void;initial:S
        aria-pressed={station===k} onClick={()=>{select(k);set('')}}>{STRUCTURES[k].shortName}</button>)}
      {(['Food','Hunt','Weapons','Armor'] as const).map(k=><button key={k} className={button+(station===k?'rim-btn-brass':'rim-btn-steel')} aria-pressed={station===k} onClick={()=>{select(k);set('')}}>{k}</button>)}
    </div>
+   <WorkshopReport s={s} save={save}/>
    {station==='Food'?<KitchenOrders state={s} onChange={save} expanded/>:station==='Weapons'?<WeaponOrders state={s} onChange={save}/>:station==='Hunt'?<>
     <p className="text-[#f4c683]">{wildlife.length} animals · {crew.filter(p=>p.skills.shooting>=3).length} trained hunters</p>
     <p>Choose an animal. A free resident with Shooting 3 or higher can take the hunt. You can also mark wildlife directly on the map with Orders → Hunt.</p>

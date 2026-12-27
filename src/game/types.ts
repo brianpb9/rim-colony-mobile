@@ -313,6 +313,7 @@ export type MentalBreakType =
   | 'berserk';
 
 export interface PawnJob {
+  parcel?: string;
   dish?: import('./recipes').Dish;
   batch?: number;
   weaponOrder?: number;
@@ -1023,6 +1024,7 @@ export interface StoryPrototypesState {
 }
 
 export interface GameState {
+  stockDelivery?: import('./ai/stockDelivery').StockDelivery;
   protection?: import('./world/protection').Protection;
   campNews?: import('./world/campNews').CampNews;
   foodWatch?: import('./world/pantryCare').FoodWatch;

@@ -130,6 +130,7 @@ function refresh(s:GameState) {
     if (p.dead || p.awayOnExpeditionId || p.faction!=='colony') continue;
     const {type,targetX:x,targetY:y,targetId} = p.job;
     if (type==='haul') {
+      if (p.job.parcel) continue; // Delivery rechecks both ends on its next step.
       if (p.carrying) routeDelivery(s,p);
       else {
         const item=s.groundItems.find(i=>i.id===targetId);
@@ -166,6 +167,10 @@ function edit(s:GameState, cells:Tile[], action:ZoneAction|'grow'|'stockpile'|'c
     const before:ZoneSnapshot=t.zonePolicy ? [key(s,t),t.zone,t.zonePolicy] : [key(s,t),t.zone];
     if(t.zone==='grow' && t.cropPlan)before[3]=t.cropPlan;
     changes.push(before);
+    if (t.zone==='stockpile' || zone==='stockpile') {
+      const deliveries=s.stockDelivery??={items:[],serial:0};
+      deliveries.hasZone=true;
+    }
     write(t,zone,policy,plan);
   }
   if (changes.length) {

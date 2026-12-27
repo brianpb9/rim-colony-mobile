@@ -1,6 +1,8 @@
 export function ReleaseNotes(){
  return <div className="space-y-4 text-sm">
-  <h3 className="text-lg font-semibold text-[#ffd18d]">1.3 beta · Your colony adviser</h3>
+  <h3 className="text-lg font-semibold text-[#ffd18d]">1.3 beta 2 · A working crew</h3>
+  <p>Autopilot can build a sewing table and order useful gear. Open Plans or More → Work orders → Team &amp; deliveries to see assignments, pause automation and check the stockpile. Haulers now bring finished workshop goods to a reachable Stockpile Zone. Without a first zone, the workshop keeps goods locally.</p>
+  <h3 className="text-lg font-semibold text-[#ffd18d]">Your colony adviser</h3>
   <p>Open More → Colony AI. Choose Connect API for a personal OpenAI API key. In the personal edition, Sign in with ChatGPT uses a local service. Opening an AI app is a manual exchange only.</p>
   <p>Enable Autopilot and select a leader and crew model. The leader picks a job and the crew can pick the worker. Check the decision in Colony AI. Use Disconnect to stop.</p>
   <h3 className="text-lg font-semibold text-[#ffd18d]">1.2.1 · From field to table</h3>

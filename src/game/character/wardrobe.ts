@@ -1,3 +1,5 @@
+import {sendStock} from '../ai/stockDelivery';
+import {autoKitAllowed} from '../autoIndustry';
 import type { GameState, Pawn, Tile } from '../types';
 import { getColonyIndex } from '../colonyIndex';
 import { findPath, isTileWalkable } from '../pathfinding';
@@ -166,6 +168,7 @@ export function orderBlock(s:GameState,p:Pawn,pattern:Pattern) {
   if(!present(s,p)) return 'Wait for the resident to be fit and at camp.';
   if(p.sewingRequest) return 'Finish or cancel this resident’s order first.';
   if(pattern==='mend' && (!p.worn || p.worn.condition>=99)) return 'Wear a damaged garment to mend it.';
+  if(isLayer(pattern) && s.stockDelivery?.items?.some(a=>a.coat?.madeFor===p.id)) return 'A layer is awaiting delivery.';
   if(isLayer(pattern) && p.worn) return 'Store the current layer before ordering another.';
   if(advancedPattern(pattern) && !s.research.unlocked.weaving) return 'Research Pattern cutting first.';
   return '';
@@ -207,7 +210,7 @@ export function tailoringOrder(s:GameState,p:Pawn,air:number):Tailoring|undefine
   if(order && canSew(p) && safe(s,p)) {
     return {pattern:order.sewingRequest!,automatic:false,person:order.id,item:order.worn?.id};
   }
-  if(!handsFreeActive(s) || p.layerLocked || p.sewingRequest) return;
+  if(!handsFreeActive(s) || p.layerLocked || p.sewingRequest || s.stockDelivery?.items?.some(a=>a.coat?.madeFor===p.id)) return;
   const automatic=true,person=p.id;
   if(air>=28 && p.worn && p.worn.pattern!=='wrap' && safe(s,p)) return {automatic,person,pattern:'store',item:p.worn.id};
   if(air>9 && s.season!=='autumn' && s.season!=='winter' || air>=24) return;
@@ -248,8 +251,9 @@ function approach(s:GameState,p:Pawn,tiles:Tile[]) {
     return {t,path};
   }
 }
-function destination(s:GameState,p:Pawn,pattern:Tailoring['pattern']) {
-  const station=approach(s,p,sewingSpots(s,recognized(pattern)?pattern:undefined));
+function destination(s:GameState,p:Pawn,pattern:Tailoring['pattern'],automatic=false) {
+  const benches=sewingSpots(s,recognized(pattern)?pattern:undefined);
+  const station=approach(s,p,automatic && isKit(pattern)?benches.filter(t=>t.structure?.type==='sewing_table'):benches);
   if(!station) return;
   if (yards(pattern)>clothStock(s).cloth) return approach(s,p,sewingSpots(s,'weave'))??station;
   return station;
@@ -265,14 +269,19 @@ function setStage(s:GameState,p:Pawn,o:Tailoring,station:NonNullable<ReturnType<
   p.job.progressMax=spin?(t.structure?.type==='loom'?1.25:2.5):
     recognized(o.pattern)?patterns[o.pattern].work*(t.structure?.type==='sewing_table'?.75:1):1;
 }
+function authorized(s:GameState,p:Pawn,wearer:Pawn,o:Tailoring){
+  if(!o.automatic)return wearer.sewingRequest===o.pattern;
+  if(!handsFreeActive(s))return false;
+  if(isKit(o.pattern))return autoKitAllowed(s,p,o);
+  return !wearer.layerLocked && p===wearer && ['fit','store','mend','coat'].includes(o.pattern);
+}
 export function startTailoring(s:GameState,p:Pawn,o:Tailoring) {
   const wearer=s.pawns.find(q=>q.id===o.person);
   if(!wearer || !present(s,wearer) || !safe(s,p) || p.job.type!=='idle' || !funded(s,o.pattern) ||
-    (o.automatic ? !handsFreeActive(s) || wearer.layerLocked || p!==wearer || !['fit','store','mend','coat'].includes(o.pattern)
-      : wearer.sewingRequest!==o.pattern) || (o.pattern==='mend' && wearer!==p) ||
+    !authorized(s,p,wearer,o) || (o.pattern==='mend' && wearer!==p) ||
     (recognized(o.pattern) && (!canSew(p) || stationIssue(s,o.pattern))) ||
     s.pawns.some(q=>q.job.type==='tailor' && availableForAssignment(s,q))) return false;
-  const station=destination(s,p,o.pattern);
+  const station=destination(s,p,o.pattern,o.automatic);
   if (!station) return false;
   const plan='tailor-'+p.id+'-'+(s.living?.serial??0);
   const decision=emitLiving(s,{kind:'decision',plan,actor:p.id,choice:o.pattern,x:station.t.x,y:station.t.y,
@@ -280,6 +289,7 @@ export function startTailoring(s:GameState,p:Pawn,o:Tailoring) {
       o.pattern==='store'?'I’ll put this coat away.':o.pattern==='mend'?'I’ll mend my coat.':
       patterns[o.pattern].name+' for '+wearer.name+'.',
     why:!o.automatic?'The player placed a sewing order.':
+      isKit(o.pattern)?'A regular worker still lacks gear for the next shift.':
       o.pattern==='store'?'It is too warm for this coat.':o.pattern==='mend'?'My coat is fraying.':'A warm layer will help in the cold.',
     next:o.pattern==='weave'?'Deliver one cloth to storage.':yards(o.pattern)?'Use '+yards(o.pattern)+' cloth.':'Check the weather.'});
   const tailoring={...o,plan,decision};
@@ -296,7 +306,8 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
   if(!o || !w || !wearer || !present(s,wearer) || !safe(s,p) || !t || !t.structure ||
       !(o.spinning && t.structure.type==='loom'?sewingSpots(s,'weave'):sewingSpots(s,recognized(o.pattern)?o.pattern:undefined)).includes(t) ||
       (recognized(o.pattern) && (!canSew(p) || stationIssue(s,o.pattern))) ||
-      (o.automatic ? !handsFreeActive(s) || wearer.layerLocked || wearer!==p || !['coat','mend','fit','store'].includes(o.pattern) : wearer.sewingRequest!==o.pattern) ||
+      !authorized(s,p,wearer,o) ||
+      (o.automatic && isKit(o.pattern) && t.structure.type!=='sewing_table' && t.structure.type!=='loom') ||
       !funded(s,o.pattern) ||
       (isLayer(o.pattern) && wearer.worn) || (o.pattern==='fit' && !w.shelf.some(c=>c.id===o.item)) ||
       ((o.pattern==='mend'||o.pattern==='store') && (!wearer.worn || wearer.worn.id!==o.item))) return suspend(p);
@@ -316,7 +327,7 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
     if(w.fiber<2) return suspend(p);
     w.fiber-=2; w.cloth++;
     if(o.pattern!=='weave') {
-      const next=destination(s,p,o.pattern);
+      const next=destination(s,p,o.pattern,o.automatic);
       if(!next) return suspend(p);
       return setStage(s,p,o,next);
     }
@@ -324,21 +335,23 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
   const before=o.pattern==='weave'?(w.cloth-1)+' cloth':isKit(o.pattern)?w.cloth+' cloth':wearer.worn ? Math.floor(wearer.worn.condition)+'% coat' : 'Base clothes';
   let after='Patch coat',text='';
   if(o.pattern==='weave'){
-    after=w.cloth+' cloth';
+    w.cloth--;
+    const shipping=sendStock(s,p,'Woven cloth',{goods:'cloth',amount:1});
+    after=shipping?'1 cloth awaiting pickup':w.cloth+' cloth';
     text=p.name+' wove 2 fiber into 1 cloth.';
   } else if(isKit(o.pattern)) {
     w.cloth-=cost;
     const item={id:'gear-'+(++w.serial),kind:o.pattern,maker:p.id,madeFor:wearer.id};
-    (w.tools??=[]).push(item);
-    after=kitPatterns[o.pattern].name+' in storage';
+    const shipping=sendStock(s,p,kitPatterns[o.pattern].name,{gear:item,autoEquip:o.automatic},o.automatic);
+    after=kitPatterns[o.pattern].name+(shipping?' awaiting pickup':wearer.workGear?.id===item.id?' equipped':' in storage');
     text=p.name+' used '+cost+' cloth. '+after+'.';
   } else if(isLayer(o.pattern)) {
     w.cloth-=cost;
     const tint=o.pattern==='parka'?'#3e6777':o.pattern==='wrap'?'#d9bd85':resolveAppearance(wearer).coatColor;
     const item:Coat={id:'coat-'+(++w.serial),maker:p.id,madeFor:wearer.id,tint,condition:100,pattern:o.pattern};
-    w.shelf.push(item);
-    if (!wearer.layerLocked && wearer===p) exchange(s,p,item.id);
-    after=layers[o.pattern].name+(wearer.worn?'':' in storage');
+    if (!o.automatic) clearOrder(s,wearer);
+    const shipping=sendStock(s,p,layers[o.pattern].name,{coat:item,autoEquip:!wearer.layerLocked && wearer===p},o.automatic);
+    after=layers[o.pattern].name+(shipping?' awaiting pickup':wearer.worn?'':' in storage');
     text=p.name+' used '+cost+' cloth. '+after+' for '+wearer.name+'.';
   } else if(o.pattern==='mend') {
     w.cloth-=cost;

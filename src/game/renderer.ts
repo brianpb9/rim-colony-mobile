@@ -7169,6 +7169,27 @@ export function renderGame(
     }
   }
 
+  // A sealed parcel waits on the floor, then follows its actual hauler.
+  if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
+    ctx.save();
+    for (const box of state.stockDelivery.items) {
+      const carrier = box.carrier ? sortedPawns.find(p=>p.id===box.carrier) : undefined;
+      const px = carrier ? carrier.x*TILE_SIZE+8 : (box.x+.5)*TILE_SIZE;
+      const py = carrier ? carrier.y*TILE_SIZE-4 : (box.y+.5)*TILE_SIZE;
+      ctx.fillStyle='#221e19';
+      ctx.fillRect(px-7,py-6,14,12);
+      ctx.fillStyle='#c27b3e';
+      ctx.fillRect(px-6,py-5,12,9);
+      ctx.fillStyle='#e7a967';
+      ctx.fillRect(px-6,py-5,12,3);
+      ctx.fillStyle='#ffe2ac';
+      ctx.fillRect(px-1,py-5,2,9);
+      ctx.fillStyle='#91ead8';
+      ctx.fillRect(px+2,py-1,3,2);
+    }
+    ctx.restore();
+  }
+
   // Layer 6: Projectiles & Combat Particles
   for (const proj of state.projectiles) {
     if (proj.explosiveRadius) {

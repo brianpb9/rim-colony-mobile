@@ -1,3 +1,4 @@
+import {sendStock,type DeliveryGoods} from './stockDelivery';
 import {settleKitchen} from '../recipes';
 import type { GameState,Pawn,ResourceType,RoleType,TechId,Tile } from '../types';
 import { getColonyIndex } from '../colonyIndex';
@@ -115,11 +116,14 @@ export function stepBatch(s:GameState,p:Pawn,dt:number,rate:number){
   p.path=[];o.work+=dt*rate;j.progress=o.work;
   if(o.work<r.time)return;
   for(const [key,n] of entries(r.cost))change(s,q,key,-n);
-  for(const [key,n] of entries(output(s,o.product)))change(s,q,key,n);
+  let waiting=false;
+  for(const [key,n] of entries(output(s,o.product))) {
+    waiting=sendStock(s,p,r.name,{goods:key as DeliveryGoods,amount:n})||waiting;
+  }
   settleKitchen(s);
   q.orders.splice(q.orders.indexOf(o),1);
   q.receipt=p.name+' finished '+r.name.toLowerCase()+'.';
-  emitLiving(s,{kind:'effect',plan:'workshop-'+o.id,decision:o.decision,actor:p.id,text:q.receipt,before:'Ordered',after:'Delivered',x:t.x,y:t.y});
+  emitLiving(s,{kind:'effect',plan:'workshop-'+o.id,decision:o.decision,actor:p.id,text:q.receipt,before:'Ordered',after:waiting?'Awaiting pickup':'Stored locally',x:t.x,y:t.y});
   addFloatingText(s,t.x+.5,t.y,r.name,'#f8d189');idle(p);
 }
 export function useTools(s:GameState,kind:'tools'|'picks',dt:number){

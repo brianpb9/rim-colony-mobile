@@ -1,3 +1,5 @@
+import {stepAutoIndustry} from './autoIndustry';
+import {reconcileDeliveries,stepStockDelivery} from './ai/stockDelivery';
 import { stepBatch,useTools } from './ai/workshop';
 import { stepNeighborhood } from "./ai/neighborhood";
 import { cropOf, cropPlan, crops, cropYield, foodYield, fieldGrowth, fieldSoil, irrigationBoost, foodPlot } from './fieldCrops';
@@ -3594,6 +3596,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     return;
   }
 
+  if (pawn.job.type==='haul' && pawn.job.parcel) {
+    stepStockDelivery(state,pawn,dt);
+    return;
+  }
+
   if (pawn.carrying) {
     if (!routeDelivery(state,pawn)) return;
     const arrived = movePawnAlongPath(state, pawn, dt);
@@ -5149,12 +5156,14 @@ export function stepSimulation(state: GameState, rawDt: number) {
 
 function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   state.gameTime += dt;
+  reconcileDeliveries(state);
   stepOffers(state);
   stepDefense(state);
   stepCampLife(state);
   reviewCouncil(state);
   stepProjects(state);
   stepNeighborhood(state);
+  stepAutoIndustry(state);
   reviewBedOffers(state);
   reviewReadiness(state);
   stepCare(state);
