@@ -10,6 +10,7 @@ import {
   FlaskConical,
   Globe,
   Hammer,
+  Hand,
   Heart,
   HeartPulse,
   HelpCircle,
@@ -56,6 +57,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { BUILD_MENU_ORDER, SECONDS_PER_DAY, ROOM_PREFABS, STRUCTURES, TILE_SIZE } from './game/constants';
+import { isTileIndoors } from './game/colonyIndex';
 import {
   canApplyAidNow,
   criticalBloodLoss,
@@ -255,6 +257,7 @@ export function App() {
   const [dockTab, setDockTab] = useState<DockTab>('select');
   const [buildCat, setBuildCat] = useState<BuildCategory>('structure');
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
+  const [buildInfoDismissed, setBuildInfoDismissed] = useState(false);
   const [selectedPawnIds, setSelectedPawnIds] = useState<string[]>([]);
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
 
@@ -767,6 +770,9 @@ export function App() {
     sound.unlock();
     setActiveTool(tool);
     if (tab) setDockTab(tab);
+    if (tool.category === 'build') {
+      setBuildInfoDismissed(false);
+    }
     setResourcePopover(null);
     setMovingStructureFrom(null);
     if (tool.category !== 'select') {
@@ -857,6 +863,7 @@ export function App() {
   const ambientTemp = getAmbientTemperature(state);
   const milestone = getCurrentMilestone(state);
   const shelter = getShelterStatus(state);
+  const { exposedBeds, blueprintBeds, exposedBedCoords } = shelter;
   const foodStats = getColonyFoodAnalytics(state);
   const activeAlerts = computeActiveAlerts(state);
   const criticalTriage = getCriticalTriageStatus(state);
@@ -899,7 +906,7 @@ export function App() {
   const inspectedTile = inspectedStructureTile
     ? state.tiles[inspectedStructureTile.y]?.[inspectedStructureTile.x] ?? null
     : null;
-  const inspectedStructure = inspectedTile?.structure?.history ? inspectedTile.structure : null;
+  const inspectedStructure = inspectedTile?.structure ?? null;
   const movingTile = movingStructureFrom
     ? state.tiles[movingStructureFrom.y]?.[movingStructureFrom.x] ?? null
     : null;
@@ -909,6 +916,11 @@ export function App() {
   const readyExpedition = (state.activeExpeditions ?? []).find((e) => e.status === 'dilemma') ?? null;
   const hasReactor = hasBuiltStructure(state, 'ship_reactor');
   const undoCount = state.undoStack?.length ?? 0;
+  const isPlacementOrOrderTool =
+    activeTool.category === 'build' ||
+    activeTool.category === 'prefab' ||
+    activeTool.category === 'orders' ||
+    activeTool.category === 'zones';
 
   const fl = state.firstLight;
   const flActive = Boolean(
@@ -1015,7 +1027,16 @@ export function App() {
         showMinimap={settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
         active={started}
         onStateMutated={forceUiSync}
-        onTileTap={() => setInspectedStructureTile(null)}
+        onTileTap={(tx, ty) => {
+          const tile = stateRef.current.tiles[ty]?.[tx];
+          if (tile?.structure) {
+            sound.unlock();
+            sound.play('click');
+            setInspectedStructureTile({ x: tx, y: ty });
+          } else {
+            setInspectedStructureTile(null);
+          }
+        }}
         onStructureTap={(tx, ty) => {
           sound.unlock();
           sound.play('click');
@@ -1440,6 +1461,9 @@ export function App() {
                       {power.storedWh}/{power.maxWh}Wh
                     </div>
                   </div>
+                </div>
+                <div className="rounded-lg bg-[#11191C]/65 border border-[#65B5CE]/35 px-2.5 py-1.5 text-[11px] text-[#AEC0C1] leading-snug">
+                  <strong className="text-[#65B5CE]">Colony Grid:</strong> Auto-linked across the entire map — Solar Panels, Batteries &amp; machines connect automatically with no cables or distance limit.
                 </div>
                 {state.weather.type === 'solar_flare' && (
                   <div className="rounded-lg bg-[#B9382F]/25 border border-[#E56358]/60 px-2.5 py-1.5 text-[#F08076] text-[11px]">
@@ -2606,10 +2630,9 @@ export function App() {
           </div>
         )}
 
-        {/* 1-TAP OBJECT HISTORY CARD (Non-blocking, above dock) */}
+        {/* 1-TAP OBJECT HISTORY & STRUCTURE INSPECTOR CARD (Non-blocking, above dock) */}
         {inspectedStructure &&
           inspectedStructureTile &&
-          inspectedStructure.history &&
           !movingStructureFrom &&
           !anyFullModalOpen &&
           dockTab === 'select' && (() => {
@@ -2618,13 +2641,32 @@ export function App() {
             const structName = structDef?.name ?? inspectedStructure.type.replace(/_/g, ' ');
             const isDamaged = inspectedStructure.hp < inspectedStructure.maxHp;
             const isMovable = MOVABLE_STRUCTURE_TYPES.has(inspectedStructure.type);
-            const builderPawn = state.pawns.find(
-              (p) =>
-                (history.builtById && p.id === history.builtById) ||
-                (history.builtByName && p.name === history.builtByName)
-            );
-            const builderLabel = history.builtByName ?? builderPawn?.name;
-            const recentNotes = (history.notes ?? []).slice(-2);
+            const isPowerStruct =
+              inspectedStructure.type === 'solar_panel' ||
+              inspectedStructure.type === 'battery' ||
+              Boolean(structDef?.powerUse);
+            const isBedStruct =
+              inspectedStructure.type === 'bed' || inspectedStructure.type === 'med_bed';
+            const bedIndoors = isBedStruct
+              ? isTileIndoors(state, inspectedStructureTile.x, inspectedStructureTile.y)
+              : false;
+            const builderPawn = history
+              ? state.pawns.find(
+                  (p) =>
+                    (history.builtById && p.id === history.builtById) ||
+                    (history.builtByName && p.name === history.builtByName)
+                )
+              : undefined;
+            const builderLabel = history?.builtByName ?? builderPawn?.name;
+            const recentNotes = (history?.notes ?? []).slice(-2);
+            const powerTag =
+              inspectedStructure.type === 'solar_panel'
+                ? '+420W Day'
+                : inspectedStructure.type === 'battery'
+                  ? '600 Wh / 320W Night'
+                  : structDef?.powerUse
+                    ? `-${structDef.powerUse}W Auto-Grid`
+                    : null;
 
             return (
               <section
@@ -2633,12 +2675,18 @@ export function App() {
                 className="pointer-events-auto w-full max-w-xl rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-2.5 shadow-2xl space-y-2 text-xs"
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
+                      <BuildIcon type={inspectedStructure.type} className="w-4 h-4 shrink-0" />
                       <span className="rim-display text-sm font-bold text-[#F1EDE2] leading-tight">
                         {structName}
                       </span>
-                      {history.customLabel && (
+                      {powerTag && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/20 border border-[#65B5CE]/50 text-[#98DBEC] text-[11px] font-bold rf-nums leading-none">
+                          {powerTag}
+                        </span>
+                      )}
+                      {history?.customLabel && (
                         <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/20 border border-[#E8AD55]/45 text-[#E8AD55] text-[11px] font-semibold leading-none">
                           {history.customLabel}
                         </span>
@@ -2649,29 +2697,75 @@ export function App() {
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-[#F1EDE2]/90 mt-0.5">
-                      {builderLabel
-                        ? `Built by ${builderLabel} on Day ${history.builtDay}`
-                        : `Built on Day ${history.builtDay}`}
-                    </div>
-                    {history.firstUserName && (
-                      <div className="text-[11px] text-[#AEC0C1]">
-                        First used by <span className="text-[#F1EDE2] font-semibold">{history.firstUserName}</span>
+
+                    {isBedStruct && (
+                      <div
+                        data-testid="inspected-bed-shelter-status"
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                          bedIndoors
+                            ? 'bg-[#172821] border-[#71BD88]/60 text-[#71BD88]'
+                            : 'bg-[#2B2016] border-[#F1A543]/70 text-[#F1A543]'
+                        }`}
+                      >
+                        <Home className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {bedIndoors
+                            ? 'Sheltered (Enclosed Room)'
+                            : 'Outdoors / Unenclosed (Check walls & door!)'}
+                        </span>
                       </div>
                     )}
-                    {history.reciprocalForName && (
-                      <div className="text-[11px] text-[#E8AD55] flex items-center gap-1 mt-0.5">
-                        <Heart className="w-3 h-3 shrink-0" />
-                        <span>Built in gratitude for {history.reciprocalForName}</span>
+
+                    {isPowerStruct && (
+                      <div
+                        data-testid="inspected-power-grid-info"
+                        className="rounded-xl bg-[#11191C]/80 border border-[#65B5CE]/45 px-2.5 py-1.5 space-y-1"
+                      >
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#98DBEC] rf-nums leading-snug">
+                          <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                          <span>
+                            Colony Grid: Auto-linked (no distance limit) · Now {power.generated}W / -
+                            {power.demand}W · Battery {power.storedWh}/{power.maxWh} Wh
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                          {structDef?.helpTip ?? structDef?.description}
+                        </p>
                       </div>
                     )}
-                    {recentNotes.length > 0 && (
-                      <div className="mt-1 space-y-0.5">
-                        {recentNotes.map((note, idx) => (
-                          <div key={idx} className="text-[11px] text-[#AEC0C1] italic leading-snug">
-                            “{note}”
+
+                    {history && (
+                      <>
+                        <div className="text-[11px] text-[#F1EDE2]/90">
+                          {builderLabel
+                            ? `Built by ${builderLabel} on Day ${history.builtDay}`
+                            : `Built on Day ${history.builtDay}`}
+                        </div>
+                        {history.firstUserName && (
+                          <div className="text-[11px] text-[#AEC0C1]">
+                            First used by <span className="text-[#F1EDE2] font-semibold">{history.firstUserName}</span>
                           </div>
-                        ))}
+                        )}
+                        {history.reciprocalForName && (
+                          <div className="text-[11px] text-[#E8AD55] flex items-center gap-1">
+                            <Heart className="w-3 h-3 shrink-0" />
+                            <span>Built in gratitude for {history.reciprocalForName}</span>
+                          </div>
+                        )}
+                        {recentNotes.length > 0 && (
+                          <div className="space-y-0.5">
+                            {recentNotes.map((note, idx) => (
+                              <div key={idx} className="text-[11px] text-[#AEC0C1] italic leading-snug">
+                                “{note}”
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {!history && !isPowerStruct && structDef && (
+                      <div className="text-[11px] text-[#AEC0C1] leading-snug">
+                        {structDef.helpTip ?? structDef.description}
                       </div>
                     )}
                   </div>
@@ -2685,91 +2779,93 @@ export function App() {
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {builderLabel && (
-                    <button
-                      type="button"
-                      data-testid="object-history-locate-builder"
-                      onClick={() => {
-                        sound.unlock();
-                        sound.play('click');
-                        setInspectedStructureTile(null);
-                        if (builderPawn && !builderPawn.dead) {
-                          setSelectedPawnIds([builderPawn.id]);
+                {(builderLabel || isDamaged || isMovable) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {builderLabel && (
+                      <button
+                        type="button"
+                        data-testid="object-history-locate-builder"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          setInspectedStructureTile(null);
+                          if (builderPawn && !builderPawn.dead) {
+                            setSelectedPawnIds([builderPawn.id]);
+                            setActiveTool({ category: 'select' });
+                            setDockTab('select');
+                            if (!isPawnAway(state, builderPawn)) {
+                              jumpToTile(builderPawn.x, builderPawn.y);
+                            }
+                          } else if (builderPawn && builderPawn.dead) {
+                            setProfileModal({ pawnId: builderPawn.id });
+                          } else {
+                            setWorldTab('legacy');
+                          }
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                        <span>Locate {builderLabel}</span>
+                      </button>
+                    )}
+
+                    {isDamaged && (
+                      <button
+                        type="button"
+                        data-testid="object-history-repair"
+                        onClick={() => {
+                          sound.unlock();
+                          const ok = repairStructureAt(
+                            state,
+                            inspectedStructureTile.x,
+                            inspectedStructureTile.y
+                          );
+                          if (ok) {
+                            showToast(`Repaired ${structName}.`, true);
+                          } else {
+                            showToast(`Need materials or a builder to repair ${structName}.`, false);
+                          }
+                          forceUiSync();
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Wrench className="w-3.5 h-3.5 shrink-0" />
+                        <span>Repair</span>
+                      </button>
+                    )}
+
+                    {isMovable && (
+                      <button
+                        type="button"
+                        data-testid="object-history-move"
+                        onClick={() => {
+                          sound.unlock();
+                          sound.play('click');
+                          setMovingStructureFrom(inspectedStructureTile);
+                          setInspectedStructureTile(null);
+                          setSelectedPawnIds([]);
                           setActiveTool({ category: 'select' });
                           setDockTab('select');
-                          if (!isPawnAway(state, builderPawn)) {
-                            jumpToTile(builderPawn.x, builderPawn.y);
-                          }
-                        } else if (builderPawn && builderPawn.dead) {
-                          setProfileModal({ pawnId: builderPawn.id });
-                        } else {
-                          setWorldTab('legacy');
-                        }
-                      }}
-                      className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <MapPin className="w-3.5 h-3.5 shrink-0" />
-                      <span>Locate {builderLabel}</span>
-                    </button>
-                  )}
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Move className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                        <span>Move</span>
+                      </button>
+                    )}
 
-                  {isDamaged && (
-                    <button
-                      type="button"
-                      data-testid="object-history-repair"
-                      onClick={() => {
-                        sound.unlock();
-                        const ok = repairStructureAt(
-                          state,
-                          inspectedStructureTile.x,
-                          inspectedStructureTile.y
-                        );
-                        if (ok) {
-                          showToast(`Repaired ${structName}.`, true);
-                        } else {
-                          showToast(`Need materials or a builder to repair ${structName}.`, false);
-                        }
-                        forceUiSync();
-                      }}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#71BD88] hover:bg-[#71BD88]/30 text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <Wrench className="w-3.5 h-3.5 shrink-0" />
-                      <span>Repair</span>
-                    </button>
-                  )}
-
-                  {isMovable && (
-                    <button
-                      type="button"
-                      data-testid="object-history-move"
-                      onClick={() => {
-                        sound.unlock();
-                        sound.play('click');
-                        setMovingStructureFrom(inspectedStructureTile);
-                        setInspectedStructureTile(null);
-                        setSelectedPawnIds([]);
-                        setActiveTool({ category: 'select' });
-                        setDockTab('select');
-                      }}
-                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold flex items-center gap-1.5"
-                    >
-                      <Move className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-                      <span>Move</span>
-                    </button>
-                  )}
-
-                  {isDamaged && (
-                    <button
-                      type="button"
-                      data-testid="object-history-leave"
-                      onClick={() => setInspectedStructureTile(null)}
-                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
-                    >
-                      Leave
-                    </button>
-                  )}
-                </div>
+                    {isDamaged && (
+                      <button
+                        type="button"
+                        data-testid="object-history-leave"
+                        onClick={() => setInspectedStructureTile(null)}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold text-[#AEC0C1]"
+                      >
+                        Leave
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
             );
           })()}
@@ -3313,6 +3409,156 @@ export function App() {
           </div>
         )}
 
+        {/* FLOATING TOP-LEFT ACTION PILLS (Undo + Quick Pan/Select) & BUILD STRUCTURE INFO CARD */}
+        {(() => {
+          const activeBuildDef =
+            dockTab === 'build' && activeTool.category === 'build'
+              ? STRUCTURES[activeTool.structure]
+              : null;
+          const showBuildInfo = Boolean(activeBuildDef && !buildInfoDismissed && !anyFullModalOpen);
+          const showFloatingPills = (undoCount > 0 || isPlacementOrOrderTool) && !anyFullModalOpen;
+          if (!showFloatingPills && !showBuildInfo) return null;
+
+          const isPowerItem = Boolean(
+            activeBuildDef &&
+              (activeBuildDef.id === 'solar_panel' ||
+                activeBuildDef.id === 'battery' ||
+                activeBuildDef.powerUse)
+          );
+          const isBedItem = Boolean(
+            activeBuildDef && (activeBuildDef.id === 'bed' || activeBuildDef.id === 'med_bed')
+          );
+          const powerTag = activeBuildDef
+            ? activeBuildDef.id === 'solar_panel'
+              ? '+420W Day'
+              : activeBuildDef.id === 'battery'
+                ? '600 Wh / 320W Night'
+                : activeBuildDef.powerUse
+                  ? `-${activeBuildDef.powerUse}W Auto-Grid`
+                  : null
+            : null;
+
+          return (
+            <div
+              className={`w-full max-w-3xl flex ${
+                shortLandscape ? 'flex-row items-end gap-2' : 'flex-col gap-1.5'
+              }`}
+            >
+              {showFloatingPills && (
+                <div
+                  data-testid="floating-action-pills"
+                  className="pointer-events-auto self-start flex items-center gap-1.5 flex-wrap shrink-0 max-w-full"
+                >
+                  {undoCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="floating-undo-btn"
+                      onClick={() => {
+                        sound.unlock();
+                        const n = undoLastBuildBatch(state);
+                        if (n > 0) {
+                          sound.play('click');
+                          showToast(`Undid ${n} blueprint${n > 1 ? 's' : ''} (100% refunded)`, true);
+                          forceUiSync();
+                        }
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border-2 border-[#E8AD55] text-[#F1EDE2] text-xs font-extrabold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0"
+                      title="Undo last build batch with 100% resource refund"
+                    >
+                      <Undo2 className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                      <span className="rf-nums">Undo ({undoCount})</span>
+                    </button>
+                  )}
+                  {isPlacementOrOrderTool && (
+                    <button
+                      type="button"
+                      data-testid="quick-pan-select-btn"
+                      onClick={() => handleSelectTool({ category: 'select' }, 'select')}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border border-[#65B5CE]/85 text-[#F1EDE2] text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0"
+                      title="Return to Pan / Select mode"
+                    >
+                      <Hand className="w-4 h-4 text-[#65B5CE] shrink-0" />
+                      <span>Pan / Select</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {showBuildInfo && activeBuildDef && (
+                <div
+                  data-testid="build-structure-info"
+                  className={`pointer-events-auto rim-panel-warm rounded-xl border border-[#E8AD55]/75 shadow-2xl text-xs ${
+                    shortLandscape
+                      ? 'flex-1 min-w-0 px-2.5 py-1.5 space-y-0.5'
+                      : 'w-full px-3 py-2 space-y-1.5'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <BuildIcon type={activeBuildDef.id} className="w-4 h-4 shrink-0" />
+                        <span className="rim-display text-[13px] font-bold text-[#F1EDE2] leading-tight">
+                          {activeBuildDef.name}
+                        </span>
+                        {powerTag && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/20 border border-[#65B5CE]/50 text-[#98DBEC] text-[10px] font-bold rf-nums leading-none">
+                            {powerTag}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`text-[11px] text-[#F1EDE2]/90 leading-snug ${
+                          shortLandscape ? 'line-clamp-1' : ''
+                        }`}
+                      >
+                        {activeBuildDef.helpTip ?? activeBuildDef.description}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setBuildInfoDismissed(true)}
+                      aria-label="Hide structure info"
+                      data-testid="dismiss-build-info-btn"
+                      className="min-h-[44px] min-w-[44px] -mr-1.5 -mt-1.5 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {isPowerItem && (
+                    <div
+                      data-testid="build-power-grid-badge"
+                      className="rounded-lg bg-[#11191C]/80 border border-[#65B5CE]/40 px-2 py-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#98DBEC] rf-nums leading-snug"
+                    >
+                      <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                      <span className={shortLandscape ? 'truncate' : ''}>
+                        Colony Grid: Auto-linked (no distance limit) · Now {power.generated}W / -
+                        {power.demand}W · Battery {power.storedWh}/{power.maxWh} Wh
+                      </span>
+                    </div>
+                  )}
+
+                  {isBedItem && exposedBeds > 0 && exposedBedCoords[0] && (
+                    <div className="rounded-lg bg-[#2B2016]/90 border border-[#F1A543]/55 px-2.5 py-1 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-[#F1A543] font-semibold leading-snug">
+                        {exposedBeds} bed{exposedBeds > 1 ? 's' : ''} outdoors — enclose with walls &amp; door
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => jumpToTile(exposedBedCoords[0].x, exposedBedCoords[0].y)}
+                        className="min-h-[44px] px-2.5 rounded-lg rim-btn-brass text-xs font-bold flex items-center gap-1 shrink-0"
+                      >
+                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                        <span>Locate</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* CONTEXTUAL SUB-BAR: ORDERS */}
         {dockTab === 'orders' && (
           <div className="pointer-events-auto w-full max-w-2xl rim-panel rounded-xl p-2 shadow-xl flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -3349,50 +3595,32 @@ export function App() {
           </div>
         )}
 
-        {/* CONTEXTUAL SUB-BAR: BUILD (Categorized, Unambiguous Cost Icons, Prefabs & Undo!) */}
+        {/* CONTEXTUAL SUB-BAR: BUILD (Categorized, Unambiguous Cost Icons & Prefabs) */}
         {dockTab === 'build' && (
           <div className="pointer-events-auto w-full max-w-3xl rim-panel rounded-xl p-2 shadow-xl space-y-1.5">
-            <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    { id: 'structure', label: 'Walls & Floors' },
-                    { id: 'furniture', label: 'Shelter & Living' },
-                    { id: 'defense', label: 'Defense' },
-                    { id: 'power', label: 'Power & Tech' },
-                    { id: 'prefab', label: 'Room Prefabs' },
-                  ] as const
-                ).map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setBuildCat(cat.id)}
-                    className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold shrink-0 border transition ${
-                      buildCat === cat.id
-                        ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
-                        : 'bg-[#26363B]/70 text-[#AEC0C1] border-transparent hover:text-[#F1EDE2]'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-              {undoCount > 0 && (
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+              {(
+                [
+                  { id: 'structure', label: 'Walls & Floors' },
+                  { id: 'furniture', label: 'Shelter & Living' },
+                  { id: 'defense', label: 'Defense' },
+                  { id: 'power', label: 'Power & Tech' },
+                  { id: 'prefab', label: 'Room Prefabs' },
+                ] as const
+              ).map((cat) => (
                 <button
+                  key={cat.id}
                   type="button"
-                  onClick={() => {
-                    const n = undoLastBuildBatch(state);
-                    if (n > 0) {
-                      showToast(`Undid ${n} blueprint${n > 1 ? 's' : ''} (100% refunded)`, true);
-                      forceUiSync();
-                    }
-                  }}
-                  className="min-h-[36px] px-2.5 rounded-lg rim-btn-steel text-xs font-semibold flex items-center gap-1 shrink-0"
+                  onClick={() => setBuildCat(cat.id)}
+                  className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 border transition ${
+                    buildCat === cat.id
+                      ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
+                      : 'bg-[#26363B]/70 text-[#AEC0C1] border-transparent hover:text-[#F1EDE2]'
+                  }`}
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span>Undo ({undoCount})</span>
+                  {cat.label}
                 </button>
-              )}
+              ))}
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
@@ -3667,11 +3895,44 @@ export function App() {
             </button>
 
             {/* Active Shelter Status Summary */}
-            <div className="rounded-xl bg-[#11191C]/70 border border-[#3E5056]/60 p-2.5 text-xs flex items-center justify-between">
-              <span className="text-[#AEC0C1]">Shelter Status</span>
-              <span className="rf-nums font-semibold text-[#F1EDE2]">
-                {shelter.shelteredBeds}/{shelter.neededBeds} Sheltered Beds · {shelter.enclosedRooms} Rooms
-              </span>
+            <div
+              data-testid="shelter-status-summary"
+              className="rounded-xl bg-[#11191C]/70 border border-[#3E5056]/60 p-2.5 text-xs space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#AEC0C1]">Shelter Status</span>
+                <span className="rf-nums font-semibold text-[#F1EDE2] text-right">
+                  {shelter.shelteredBeds}/{shelter.neededBeds} Sheltered · {shelter.beds} Built ·{' '}
+                  {shelter.enclosedRooms} Rooms
+                  {blueprintBeds > 0 ? ` · ${blueprintBeds} Building` : ''}
+                </span>
+              </div>
+              {exposedBeds > 0 && (
+                <div
+                  data-testid="exposed-beds-hint"
+                  className="rounded-lg bg-[#2B2016] border border-[#F1A543]/60 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="text-[11px] font-semibold text-[#F1A543] leading-snug">
+                    {exposedBeds} bed{exposedBeds > 1 ? 's' : ''} outdoors — enclose with walls &amp; door
+                  </span>
+                  {exposedBedCoords[0] && (
+                    <button
+                      type="button"
+                      data-testid="locate-exposed-bed-btn"
+                      onClick={() => {
+                        sound.unlock();
+                        sound.play('click');
+                        setMoreOpen(false);
+                        jumpToTile(exposedBedCoords[0].x, exposedBedCoords[0].y);
+                      }}
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-brass text-xs font-bold flex items-center gap-1.5 shrink-0"
+                    >
+                      <MapPin className="w-3.5 h-3.5 shrink-0" />
+                      <span>Locate Exposed Bed</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Challenge / Debug Raid with explicit 2-step confirmation (P1-05 fixed!) */}
@@ -3879,6 +4140,10 @@ export function App() {
           onOpenTech={() => {
             setGuideOpen(false);
             setResearchTradeTab('research');
+          }}
+          onLocate={(x, y) => {
+            setGuideOpen(false);
+            jumpToTile(x, y);
           }}
           onClose={() => setGuideOpen(false)}
         />

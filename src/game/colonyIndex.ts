@@ -59,6 +59,8 @@ export interface ColonyIndex {
   heatTiles: HeatTile[];
   shelteredBeds: number;
   totalBeds: number;
+  blueprintBeds: number;
+  exposedBedCoords: Array<{ x: number; y: number }>;
   roomGrid: Int16Array; // 0 / -1 = outdoors, >0 = roomId
   rooms: Map<number, RoomInfo>;
   colonyCenterX: number;
@@ -78,6 +80,7 @@ export function invalidateColonyIndex(): void {
 }
 
 function isWallOrDoor(tile: Tile): boolean {
+  if (tile.natural === 'rock' || tile.natural === 'steel_ore') return true;
   if (!tile.structure) return false;
   const t = tile.structure.type;
   return t === 'wood_wall' || t === 'stone_wall' || t === 'door';
@@ -123,6 +126,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   const warmTiles: Tile[] = [];
   const heatTiles: HeatTile[] = [];
   const colonistBedCoords: number[] = [];
+  let blueprintBeds = 0;
 
   let sumX = 0;
   let sumY = 0;
@@ -165,7 +169,12 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           centerCount++;
         }
       }
-      if (t.blueprint) blueprints.push(t);
+      if (t.blueprint) {
+        blueprints.push(t);
+        if (t.blueprint.structure === 'bed' || t.blueprint.structure === 'med_bed') {
+          blueprintBeds++;
+        }
+      }
       if (t.designation !== 'none') {
         designations[t.designation].push(t);
       }
@@ -184,7 +193,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     }
   }
 
-  // Lightweight flood-fill Room Detection (enclosed spaces 2 <= size <= 140 tiles)
+  // Lightweight flood-fill Room Detection (enclosed spaces 1 <= size <= 400 tiles)
   const roomGrid = new Int16Array(w * h); // 0 = unassigned, -1 = outdoors, >0 = roomId
   const rooms = new Map<number, RoomInfo>();
   const queue = new Int32Array(w * h);
@@ -302,7 +311,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         }
       }
 
-      if (touchesEdge || tail > 140 || tail < 2) {
+      if (touchesEdge || tail > 400 || tail < 1) {
         for (let i = 0; i < tail; i++) roomGrid[queue[i]] = -1;
       } else {
         const rid = nextRoomId++;
@@ -360,9 +369,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   }
 
   let shelteredBeds = 0;
+  const exposedBedCoords: Array<{ x: number; y: number }> = [];
   for (let i = 0; i < colonistBedCoords.length; i++) {
-    if (roomGrid[colonistBedCoords[i]] > 0) {
+    const flat = colonistBedCoords[i];
+    if (roomGrid[flat] > 0) {
       shelteredBeds++;
+    } else {
+      exposedBedCoords.push({ x: flat % w, y: (flat / w) | 0 });
     }
   }
 
@@ -385,6 +398,8 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     heatTiles,
     shelteredBeds,
     totalBeds: colonistBedCoords.length,
+    blueprintBeds,
+    exposedBedCoords,
     roomGrid,
     rooms,
     colonyCenterX: centerCount > 0 ? sumX / centerCount : w / 2,

@@ -8,6 +8,7 @@ import { runRiverTests, runRescueTests, runContinuousTests } from './river.test'
 import { runJourneyTests } from './journey.test';
 import { runAwayTests } from './away.test';
 import { runBattleMemoryTests } from './battle-memory.test';
+import { SoundManager } from '../src/game/sound';
 import { applyToolBatch, prefabCost, undoLastBuildBatch } from '../src/game/engine';
 import { ROOM_PREFABS } from '../src/game/constants';
 import {
@@ -4947,6 +4948,268 @@ function suite36RaidBalanceOffMapAttributionAndCopyPolish(): string {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Suite 37: iPhone AudioSession / Click Unlock / Repair Chime & Large-Room / Rock Shelter Detection
+// ---------------------------------------------------------------------------
+async function suite37IphoneAudioAndLargeRoomShelterDetection(): Promise<string> {
+  // 1. Natural rock & steel_ore walls enclose a mountain-base room
+  const sRock = createCleanState('Mountain Base', 'temperate', 'classic', 'crashlanded');
+  clearTileArea(sRock, 6, 6, 15, 15);
+  for (let x = 8; x <= 12; x++) {
+    sRock.tiles[8][x].natural = x % 2 === 0 ? 'rock' : 'steel_ore';
+    sRock.tiles[8][x].naturalHp = 220;
+    sRock.tiles[12][x].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  }
+  for (let y = 9; y <= 11; y++) {
+    sRock.tiles[y][8].natural = 'rock';
+    sRock.tiles[y][8].naturalHp = 220;
+    sRock.tiles[y][12].natural = 'steel_ore';
+    sRock.tiles[y][12].naturalHp = 220;
+  }
+  sRock.tiles[12][10].structure = { type: 'door', hp: 110, maxHp: 110 };
+  sRock.tiles[10][10].structure = { type: 'bed', hp: 90, maxHp: 90 };
+  markGridDirty(sRock);
+  const rockStatus = getShelterStatus(sRock);
+  assertEqual(rockStatus.beds, 1, 'Mountain base should have 1 built bed');
+  assertEqual(rockStatus.shelteredBeds, 1, 'Natural rock and steel_ore perimeter must enclose room');
+  assertEqual(rockStatus.exposedBeds, 0, 'Rock-enclosed bed must not be reported as exposed');
+
+  // 2. Large compound (>140 tiles: 14x14 = 196 interior tiles) + tight 1x1 bed alcove both count as sheltered
+  const sCompound = createCleanState('Iron Mesa', 'temperate', 'classic', 'crashlanded');
+  clearTileArea(sCompound, 3, 3, 28, 24);
+  // 14x14 interior (x=6..19, y=6..19 = 196 tiles), perimeter at x=5..20, y=5..20
+  for (let x = 5; x <= 20; x++) {
+    sCompound.tiles[5][x].structure = { type: 'stone_wall', hp: 220, maxHp: 220 };
+    sCompound.tiles[20][x].structure = { type: 'stone_wall', hp: 220, maxHp: 220 };
+  }
+  for (let y = 6; y <= 19; y++) {
+    sCompound.tiles[y][5].structure = { type: 'stone_wall', hp: 220, maxHp: 220 };
+    sCompound.tiles[y][20].structure = { type: 'stone_wall', hp: 220, maxHp: 220 };
+  }
+  sCompound.tiles[20][12].structure = { type: 'door', hp: 110, maxHp: 110 };
+  for (let i = 0; i < 7; i++) {
+    sCompound.tiles[8][7 + i * 2].structure = { type: 'bed', hp: 90, maxHp: 90 };
+  }
+  // Tight 1-tile alcove at (24, 10) enclosed by 3 walls + 1 door
+  sCompound.tiles[9][24].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  sCompound.tiles[10][23].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  sCompound.tiles[10][25].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  sCompound.tiles[11][24].structure = { type: 'door', hp: 110, maxHp: 110 };
+  sCompound.tiles[10][24].structure = { type: 'bed', hp: 90, maxHp: 90 };
+  markGridDirty(sCompound);
+  const compoundStatus = getShelterStatus(sCompound);
+  assertEqual(compoundStatus.beds, 8, 'Iron Mesa compound should have 8 built beds');
+  assertEqual(
+    compoundStatus.shelteredBeds,
+    8,
+    'All 8 beds (7 in 196-tile compound + 1 in 1x1 alcove) must count as sheltered'
+  );
+  assertEqual(compoundStatus.exposedBeds, 0, 'No beds should be exposed in enclosed compound + alcove');
+  assertEqual(compoundStatus.exposedBedCoords.length, 0, 'exposedBedCoords should be empty');
+
+  // 3. Exact reporting: 6 indoor beds, 2 outdoor beds, 1 bed blueprint
+  const sMixed = createCleanState('Mixed Shelter', 'temperate', 'classic', 'crashlanded');
+  const usedMixedNames = new Set(sMixed.pawns.map((p) => p.name));
+  while (sMixed.pawns.filter((p) => p.faction === 'colony' && !p.dead).length < 8) {
+    const idx = sMixed.pawns.length;
+    sMixed.pawns.push(createColonist(12.5, 12.5, idx, 'fists', usedMixedNames));
+  }
+  clearTileArea(sMixed, 4, 4, 24, 20);
+  // Enclosed 8x4 interior room (x=7..14, y=7..10)
+  for (let x = 6; x <= 15; x++) {
+    sMixed.tiles[6][x].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+    sMixed.tiles[11][x].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  }
+  for (let y = 7; y <= 10; y++) {
+    sMixed.tiles[y][6].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+    sMixed.tiles[y][15].structure = { type: 'wood_wall', hp: 140, maxHp: 140 };
+  }
+  sMixed.tiles[11][10].structure = { type: 'door', hp: 110, maxHp: 110 };
+  for (let i = 0; i < 6; i++) {
+    sMixed.tiles[8][7 + i].structure = { type: 'bed', hp: 90, maxHp: 90 };
+  }
+  // 2 outdoor beds + 1 bed blueprint
+  sMixed.tiles[15][8].structure = { type: 'bed', hp: 90, maxHp: 90 };
+  sMixed.tiles[15][10].structure = { type: 'med_bed', hp: 100, maxHp: 100 };
+  sMixed.tiles[15][12].blueprint = { structure: 'bed', progress: 0, workRequired: 3.5 };
+  markGridDirty(sMixed);
+
+  const mixedStatus = getShelterStatus(sMixed);
+  assertEqual(mixedStatus.beds, 8, 'Mixed shelter should report 8 total built beds');
+  assertEqual(mixedStatus.shelteredBeds, 6, 'Mixed shelter should report 6 sheltered beds');
+  assertEqual(mixedStatus.exposedBeds, 2, 'Mixed shelter should report 2 exposed beds');
+  assertEqual(mixedStatus.exposedBedCoords.length, 2, 'exposedBedCoords should contain 2 coordinates');
+  assertEqual(mixedStatus.blueprintBeds, 1, 'Mixed shelter should report 1 bed blueprint');
+  const exposedSet = new Set(mixedStatus.exposedBedCoords.map((c) => `${c.x},${c.y}`));
+  assert(exposedSet.has('8,15') && exposedSet.has('10,15'), 'exposedBedCoords must match exact outdoor beds');
+
+  const mixedMilestone = getCurrentMilestone(sMixed);
+  assertEqual(mixedMilestone.step, 1, 'Milestone stays at Step 1 while only 6/8 beds are sheltered');
+  assertEqual(mixedMilestone.done, 6, 'Milestone done should be 6 sheltered beds');
+  assertEqual(mixedMilestone.total, 8, 'Milestone total should be 8 needed beds');
+  assert(
+    mixedMilestone.tip.includes('2 built beds are still outdoors'),
+    `Milestone tip should explain exposed beds (got "${mixedMilestone.tip}")`
+  );
+  assert(
+    (mixedMilestone.subStatus ?? '').includes('Built 8 (6/8 sheltered, 2 exposed, +1 building)'),
+    `Milestone subStatus should summarize built/sheltered/exposed/building (got "${mixedMilestone.subStatus}")`
+  );
+
+  // 4. SoundManager iOS AudioSession, click unlock listener, and deferred repairAudio('signal') chime
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+  const mockAudioSession = { type: 'ambient' };
+  const contexts: MockAudioCtx[] = [];
+  const timers = new Map<number, ReturnType<typeof setTimeout>>();
+  let nextTimerId = 1;
+
+  class MockParam {
+    value = 1;
+    cancelScheduledValues() {}
+    setValueAtTime(v: number) { this.value = v; }
+    setTargetAtTime(v: number) { this.value = v; }
+    linearRampToValueAtTime(v: number) { this.value = v; }
+    exponentialRampToValueAtTime(v: number) { this.value = v; }
+  }
+  class MockNode {
+    gain = new MockParam();
+    frequency = new MockParam();
+    Q = new MockParam();
+    playbackRate = new MockParam();
+    threshold = new MockParam();
+    knee = new MockParam();
+    ratio = new MockParam();
+    attack = new MockParam();
+    release = new MockParam();
+    started = false;
+    loop = false;
+    connect(dest: MockNode) { return dest; }
+    disconnect() {}
+    start() { this.started = true; }
+    stop() {}
+  }
+  class MockAudioCtx {
+    state: 'suspended' | 'running' | 'closed' = 'suspended';
+    currentTime = 0;
+    sampleRate = 8000;
+    destination = new MockNode();
+    tones: MockNode[] = [];
+    deferResume = false;
+    releaseResume: Array<() => void> = [];
+    onstatechange?: () => void;
+    constructor() { contexts.push(this); }
+    createGain() { return new MockNode(); }
+    createDynamicsCompressor() { return new MockNode(); }
+    createBiquadFilter() { return new MockNode(); }
+    createBuffer(_ch: number, n: number) { return { getChannelData: () => new Float32Array(n) }; }
+    createBufferSource() { return new MockNode(); }
+    createOscillator() { const o = new MockNode(); this.tones.push(o); return o; }
+    async close() { this.state = 'closed'; }
+    async suspend() { this.state = 'suspended'; }
+    async resume() {
+      if (this.deferResume) {
+        await new Promise<void>((resolve) => this.releaseResume.push(resolve));
+      }
+      this.state = 'running';
+      this.onstatechange?.();
+    }
+  }
+
+  let deferNextCtx = false;
+  class ControlledAudioCtx extends MockAudioCtx {
+    constructor() {
+      super();
+      this.deferResume = deferNextCtx;
+    }
+  }
+
+  const storage = new Map<string, string>();
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  const win = Object.assign(new EventTarget(), {
+    AudioContext: ControlledAudioCtx,
+    localStorage: {
+      setItem: (k: string, v: string) => storage.set(k, v),
+      getItem: (k: string) => storage.get(k) ?? null,
+    },
+    setTimeout: (_fn: () => void, _ms?: number) => {
+      const id = nextTimerId++;
+      timers.set(id, id as unknown as ReturnType<typeof setTimeout>);
+      return id;
+    },
+    clearTimeout: (id: number) => { timers.delete(id); },
+    setInterval: (_fn: () => void, _ms?: number) => {
+      const id = nextTimerId++;
+      timers.set(id, id as unknown as ReturnType<typeof setTimeout>);
+      return id;
+    },
+    clearInterval: (id: number) => { timers.delete(id); },
+  });
+
+  const overrides: Record<string, unknown> = {
+    window: win,
+    document: doc,
+    AudioContext: ControlledAudioCtx,
+    localStorage: win.localStorage,
+    navigator: { audioSession: mockAudioSession },
+  };
+
+  try {
+    for (const [key, val] of Object.entries(overrides)) {
+      savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+      Object.defineProperty(globalThis, key, { value: val, configurable: true, writable: true });
+    }
+
+    const mgr = new SoundManager();
+    mgr.setMusicMuted(true); // Keep music silent so oscillators created are strictly from SFX chime
+    assertEqual(contexts.length, 0, 'SoundManager must not create AudioContext before user gesture');
+    assertEqual(mockAudioSession.type, 'ambient', 'audioSession should remain untouched before gesture');
+
+    // Click unlock listener must unlock audio and set iOS playback session
+    win.dispatchEvent(new Event('click'));
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assertEqual(contexts.length, 1, 'Click event must unlock and create AudioContext');
+    assertEqual(
+      mockAudioSession.type,
+      'playback',
+      'Unlock must set navigator.audioSession.type to playback'
+    );
+    const diagAfterClick = mgr.getDiagnosticStatus();
+    assertEqual(diagAfterClick.state, 'running', 'Diagnostic status should report running after click unlock');
+    assertEqual(diagAfterClick.playbackSession, 'playback', 'Diagnostic status should report playback session');
+    assertEqual(diagAfterClick.muted, false, 'Diagnostic status should report unmuted');
+
+    // repairAudio('signal') while ctx.resume() is suspended/pending must queue chime and play once resumed
+    deferNextCtx = true;
+    mgr.repairAudio('signal');
+    assertEqual(contexts.length, 2, 'repairAudio should rebuild AudioContext');
+    const repairedCtx = contexts[1];
+    assertEqual(repairedCtx.state, 'suspended', 'Repaired AudioContext starts suspended while resume is pending');
+    assertEqual(
+      repairedCtx.tones.length,
+      0,
+      'Queued signal chime must wait until AudioContext enters running state'
+    );
+    assert(repairedCtx.releaseResume.length === 1, 'repairAudio must have initiated resume() on rebuilt context');
+
+    // Resolve resume() -> active(ctx) must consume pendingTestCue and synthesize the signal chime
+    repairedCtx.releaseResume.shift()!();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    assertEqual(repairedCtx.state, 'running', 'Repaired context should transition to running after resume');
+    assert(
+      repairedCtx.tones.length >= 4 && repairedCtx.tones.every((t) => t.started),
+      `repairAudio("signal") must play confirmation chime once running (tones=${repairedCtx.tones.length})`
+    );
+    mgr.setMuted(true);
+  } finally {
+    for (const [key, desc] of savedGlobals) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+
+  return 'rockEnclosure=1/1 | compound196+alcove1x1=8/8 | mixed(6/8,2exp,+1bp) | iOSAudioSession+click+repairChime=PASS';
+}
+
 const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
@@ -5032,6 +5295,7 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 34 (P0 Echo Migration Unfrozen Crew, P1 Drafted LOS & P1 Reciprocity Parity)', fn: suite34EchoMigrationDraftedLosAndReciprocityParity },
   { name: 'Suite 35 (Section 4 Early Story Prototypes — Jacket on Empty Bed & Off-Beat River Reply)', fn: suite35EarlyStoryPrototypes },
   { name: 'Suite 36 (Raid Balance, Off-Map Attribution, Parley Count Sync & Copy Polish)', fn: suite36RaidBalanceOffMapAttributionAndCopyPolish },
+  { name: 'Suite 37 (iPhone AudioSession, Click Unlock, Repair Chime & Large-Room/Rock Shelter Detection)', fn: suite37IphoneAudioAndLargeRoomShelterDetection },
 ];
 
 export async function runAllTests() {

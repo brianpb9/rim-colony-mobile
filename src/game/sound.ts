@@ -120,6 +120,8 @@ export class SoundManager {
   private lastPlayedMs: Partial<Record<SfxType, number>> = {};
   private unlockHandler: (() => void) | null = null;
   private unlockListenersAttached = false;
+  private unlockAudioEl: HTMLAudioElement | null = null;
+  private pendingTestCue: SfxType | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -148,6 +150,39 @@ export class SoundManager {
     }
   }
 
+  private enablePlaybackSession() {
+    if (typeof navigator === 'undefined') return;
+    try {
+      const nav = navigator as unknown as { audioSession?: { type?: string } };
+      if (nav.audioSession) {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // Ignore WebKit/browser versions where audioSession is read-only or unavailable
+    }
+  }
+
+  private kickHtmlAudioPlayback() {
+    if (typeof document === 'undefined' || typeof Audio === 'undefined') return;
+    try {
+      if (!this.unlockAudioEl) {
+        const el = new Audio(
+          'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+        );
+        (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        el.setAttribute?.('playsinline', 'true');
+        el.setAttribute?.('webkit-playsinline', 'true');
+        el.muted = false;
+        el.volume = 0.01;
+        this.unlockAudioEl = el;
+      }
+      this.unlockAudioEl.currentTime = 0;
+      void this.unlockAudioEl.play()?.catch(() => {});
+    } catch {
+      // Ignore environments without HTMLAudioElement playback support
+    }
+  }
+
   private attachUnlockListeners() {
     if (typeof window === 'undefined' || this.unlockListenersAttached || !this.unlockHandler) {
       return;
@@ -155,6 +190,7 @@ export class SoundManager {
     window.addEventListener('pointerdown', this.unlockHandler, { passive: true, capture: true });
     window.addEventListener('touchstart', this.unlockHandler, { passive: true, capture: true });
     window.addEventListener('touchend', this.unlockHandler, { passive: true, capture: true });
+    window.addEventListener('click', this.unlockHandler, { passive: true, capture: true });
     window.addEventListener('keydown', this.unlockHandler, { passive: true, capture: true });
     this.unlockListenersAttached = true;
   }
@@ -166,6 +202,7 @@ export class SoundManager {
     window.removeEventListener('pointerdown', this.unlockHandler, { capture: true });
     window.removeEventListener('touchstart', this.unlockHandler, { capture: true });
     window.removeEventListener('touchend', this.unlockHandler, { capture: true });
+    window.removeEventListener('click', this.unlockHandler, { capture: true });
     window.removeEventListener('keydown', this.unlockHandler, { capture: true });
     this.unlockListenersAttached = false;
   }
@@ -285,6 +322,12 @@ export class SoundManager {
     this.ensureRainLoop();
     this.syncScene();
     this.ensureMusicLoop();
+    if (this.pendingTestCue) {
+      const cue = this.pendingTestCue;
+      this.pendingTestCue = null;
+      delete this.lastPlayedMs[cue];
+      this.play(cue);
+    }
     // A browser may report running with a frozen audio clock after an app switch.
     // Keep listeners armed until the audio clock actually advances.
     this.probe(ctx);
@@ -351,6 +394,7 @@ export class SoundManager {
     this.isBackgrounded = true;
     this.foregroundEpoch++;
     this.requestPending = false;
+    this.pendingTestCue = null;
     this.clearProbe();
     this.stopMusicLoop();
     this.bank?.clearEffects();
@@ -377,11 +421,23 @@ export class SoundManager {
 
   private lastRepair = -Infinity;
 
-  public repairAudio(): boolean {
+  public repairAudio(testCue?: SfxType): boolean {
     if (this.muted || this.isBackgrounded) return false;
+    if (testCue) this.pendingTestCue = testCue;
+    this.enablePlaybackSession();
+    this.kickHtmlAudioPlayback();
     // Pointer capture and the settings button may receive the same tap.
     const now = performance.now();
-    if (!this.stalled && this.ctx && now - this.lastRepair < 300) return this.unlock();
+    if (!this.stalled && this.ctx && now - this.lastRepair < 300) {
+      const running = this.unlock();
+      if (running && this.pendingTestCue) {
+        const cue = this.pendingTestCue;
+        this.pendingTestCue = null;
+        delete this.lastPlayedMs[cue];
+        this.play(cue);
+      }
+      return running;
+    }
     this.lastRepair = now;
     const previous = this.ctx;
     if (previous) {
@@ -392,6 +448,55 @@ export class SoundManager {
     }
     this.setStalled(false);
     return this.unlock();
+  }
+
+  public playDirectTestChime(): void {
+    if (this.muted || this.isBackgrounded) return;
+    this.repairAudio('signal');
+    if (typeof Audio !== 'undefined' && !this.muted && this.levels.effects > 0) {
+      try {
+        const rawBase =
+          (typeof import.meta !== 'undefined' &&
+            (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
+          '/';
+        const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+        const el = new Audio(`${base}audio/latch.wav`);
+        (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        el.setAttribute?.('playsinline', 'true');
+        el.setAttribute?.('webkit-playsinline', 'true');
+        el.muted = false;
+        el.volume = Math.min(1, Math.max(0.25, this.levels.effects * 0.6));
+        void el.play()?.catch(() => {});
+      } catch {
+        // Ignore HTMLAudioElement playback errors in restricted environments
+      }
+    }
+  }
+
+  public getDiagnosticStatus(): { state: string; playbackSession: string; muted: boolean } {
+    let playbackSession = 'unavailable';
+    if (typeof navigator !== 'undefined') {
+      try {
+        const nav = navigator as unknown as { audioSession?: { type?: string } };
+        if (nav.audioSession && typeof nav.audioSession.type === 'string') {
+          playbackSession = nav.audioSession.type;
+        }
+      } catch {
+        playbackSession = 'unavailable';
+      }
+    }
+    const state = this.muted
+      ? 'muted'
+      : this.stalled
+        ? 'stalled'
+        : this.ctx
+          ? (this.ctx.state as string)
+          : 'uninitialized';
+    return {
+      state,
+      playbackSession,
+      muted: this.muted,
+    };
   }
 
   private resetGraphRefs() {
@@ -503,8 +608,10 @@ export class SoundManager {
 
   public unlock(): boolean {
     if (this.muted || this.isBackgrounded) return false;
+    this.enablePlaybackSession();
     if (this.stalled) return this.repairAudio();
     if (this.unlocked && this.ctx?.state === 'running' && this.unlockedOnce) return true;
+    this.kickHtmlAudioPlayback();
     let ctx: AudioContext | null;
     try { ctx = this.initGraph(); }
     catch {
@@ -545,6 +652,7 @@ export class SoundManager {
     if (m) {
       this.foregroundEpoch++;
       this.requestPending = false;
+      this.pendingTestCue = null;
       this.clearProbe();
       this.setStalled(false);
       this.stopMusicLoop();

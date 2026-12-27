@@ -9,6 +9,7 @@ import {
   Hand,
   Home,
   Layers,
+  MapPin,
   RotateCcw,
   Shield,
   Sparkles,
@@ -29,6 +30,7 @@ export interface EarlyGameGuideProps {
   onSelectBuild: (structure: Extract<ActiveTool, { category: 'build' }>['structure']) => void;
   onSelectZone: (zone: 'grow' | 'stockpile') => void;
   onOpenTech: () => void;
+  onLocate?: (x: number, y: number) => void;
   onTriggerSampleEvent?: () => void;
   onClose: () => void;
 }
@@ -38,11 +40,13 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
   onSelectBuild,
   onSelectZone,
   onOpenTech,
+  onLocate,
   onTriggerSampleEvent,
   onClose,
 }) => {
   const milestone = getCurrentMilestone(state);
   const shelter = getShelterStatus(state);
+  const { exposedBeds, blueprintBeds, exposedBedCoords } = shelter;
   const ambientTemp = getAmbientTemperature(state);
   const scenarioDef = SCENARIOS.find((s) => s.id === (state.scenario ?? 'crashlanded')) ?? SCENARIOS[0];
   const elecDef = TECH_TREE.find((t) => t.id === 'electricity')!;
@@ -65,13 +69,32 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
           ? 'Charter Envoy start: your elite pioneer has an Arc-Rail Carbine & Armor — rush a small enclosed cabin, Campfire, and Research Desk.'
           : `Drop-Pod Survivors start: enclose ${state.firstLight?.enabled && state.firstLight.stage !== 'skipped' ? 2 : 3} Sheltered Beds first, pair a Campfire with a Dining Table, then build a Research Desk to unlock Solar Grids.`;
 
+  const step1Progress = [
+    `Beds Built ${shelter.beds}/${shelter.neededBeds}`,
+    `Sheltered ${shelter.shelteredBeds}/${shelter.neededBeds}`,
+    ...(exposedBeds > 0 ? [`Exposed ${exposedBeds}`] : []),
+    ...(blueprintBeds > 0 ? [`Building ${blueprintBeds}`] : []),
+    `Rooms ${shelter.enclosedRooms}`,
+  ].join(' · ');
+
+  const step1Desc =
+    exposedBeds > 0
+      ? `${exposedBeds} built bed${exposedBeds > 1 ? 's are' : ' is'} outdoors or unenclosed${
+          blueprintBeds > 0
+            ? `, and ${blueprintBeds} bed blueprint${blueprintBeds > 1 ? 's are' : ' is'} still waiting to be built`
+            : ''
+        }. Enclose beds inside walls/rock + a Door so they count as Sheltered!`
+      : blueprintBeds > 0
+        ? `${blueprintBeds} bed blueprint${blueprintBeds > 1 ? 's are' : ' is'} still waiting to be built. Open-air beds do not count as shelter — enclose with walls + a Door.`
+        : 'Open-air beds do not count as shelter! Drag a 3x3+ Wood Wall rectangle for an automatic hollow room, tap a wall to swap in a Door, and place Beds inside.';
+
   const steps = [
     {
       num: 1,
       title: `Enclosed Shelter (${shelter.neededBeds} Sheltered Bed${shelter.neededBeds > 1 ? 's' : ''})`,
-      desc: 'Open-air beds do not count as shelter! Drag a 3x3+ Wood Wall rectangle for an automatic hollow room, tap a wall to swap in a Door, and place Beds inside.',
+      desc: step1Desc,
       done: shelter.shelteredBeds >= shelter.neededBeds,
-      progress: `Beds ${shelter.beds}/${shelter.neededBeds} · Rooms ${shelter.enclosedRooms} · Sheltered ${shelter.shelteredBeds}/${shelter.neededBeds}`,
+      progress: step1Progress,
       ctaLabel: shelter.beds < shelter.neededBeds ? 'Build Bed' : 'Build Wall',
       ctaIcon: shelter.beds < shelter.neededBeds ? Hammer : Home,
       action: () => {
@@ -123,7 +146,7 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
     {
       num: 5,
       title: 'Power Grid & Perimeter Defenses',
-      desc: 'Pair 1 Solar Panel with 1 Battery for night power, lay Sandbags & Spike Traps before raiders escalate, and dispatch scouts on the Sector Map.',
+      desc: 'Solar Panels & Batteries auto-connect colony-wide with no wire distance limit! Pair 1 Solar Panel with 1 Battery for night power, lay Sandbags & Spike Traps before raiders escalate, and dispatch scouts on the Sector Map.',
       done: solar >= 1 && battery >= 1 && cover >= 2,
       progress: `Solar ${Math.min(1, solar)}/1 · Battery ${Math.min(1, battery)}/1 · Cover ${Math.min(2, cover)}/2`,
       ctaLabel: hasElec && solar < 1 ? 'Build Solar' : hasElec && battery < 1 ? 'Build Battery' : 'Build Sandbags',
@@ -227,21 +250,20 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
             </div>
 
             {/* Real Adaptive Shelter Counters */}
-            <div className="grid grid-cols-3 gap-2 pt-1">
+            <div className="grid grid-cols-3 gap-2 pt-1" data-testid="guide-shelter-breakdown">
               <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 px-2.5 py-1.5 text-center">
-                <div className="text-[11px] text-[#AEC0C1]">Beds Placed</div>
+                <div className="text-[11px] text-[#AEC0C1]">Beds Built</div>
                 <div className="text-xs font-extrabold text-[#F1EDE2] rf-nums">
                   {shelter.beds}/{shelter.neededBeds}
                 </div>
+                {(exposedBeds > 0 || blueprintBeds > 0) && (
+                  <div className="text-[10px] text-[#65B5CE] rf-nums leading-tight mt-0.5">
+                    {shelter.enclosedRooms} room{shelter.enclosedRooms === 1 ? '' : 's'}
+                  </div>
+                )}
               </div>
               <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 px-2.5 py-1.5 text-center">
-                <div className="text-[11px] text-[#AEC0C1]">Enclosed Rooms</div>
-                <div className="text-xs font-extrabold text-[#65B5CE] rf-nums">
-                  {shelter.enclosedRooms}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 px-2.5 py-1.5 text-center">
-                <div className="text-[11px] text-[#AEC0C1]">Sheltered Beds</div>
+                <div className="text-[11px] text-[#AEC0C1]">Sheltered</div>
                 <div
                   className={`text-xs font-extrabold rf-nums ${
                     shelter.shelteredBeds >= shelter.neededBeds ? 'text-[#71BD88]' : 'text-[#F1A543]'
@@ -250,7 +272,51 @@ export const EarlyGameGuide: React.FC<EarlyGameGuideProps> = ({
                   {shelter.shelteredBeds}/{shelter.neededBeds}
                 </div>
               </div>
+              {exposedBeds > 0 || blueprintBeds > 0 ? (
+                <div className="rounded-xl bg-[#11191C]/80 border border-[#F1A543]/45 px-2.5 py-1.5 text-center">
+                  <div className="text-[11px] text-[#AEC0C1]">Exposed / Building</div>
+                  <div className="text-xs font-extrabold text-[#F1A543] rf-nums leading-tight">
+                    {exposedBeds > 0 && blueprintBeds > 0
+                      ? `${exposedBeds} out · ${blueprintBeds} plan`
+                      : exposedBeds > 0
+                        ? `${exposedBeds} outdoors`
+                        : `${blueprintBeds} building`}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#11191C]/80 border border-[#AEC0C1]/20 px-2.5 py-1.5 text-center">
+                  <div className="text-[11px] text-[#AEC0C1]">Enclosed Rooms</div>
+                  <div className="text-xs font-extrabold text-[#65B5CE] rf-nums">
+                    {shelter.enclosedRooms}
+                  </div>
+                </div>
+              )}
             </div>
+
+            {exposedBeds > 0 && (
+              <div
+                data-testid="guide-exposed-beds-banner"
+                className="rounded-xl bg-[#2B2418] border border-[#F1A543]/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-[#F1A543] font-semibold leading-snug">
+                  {exposedBeds} bed{exposedBeds > 1 ? 's' : ''} outdoors — enclose with walls &amp; door
+                </span>
+                {onLocate && exposedBedCoords[0] && (
+                  <button
+                    type="button"
+                    data-testid="guide-locate-exposed-bed-btn"
+                    onClick={() => {
+                      onLocate(exposedBedCoords[0].x, exposedBedCoords[0].y);
+                      onClose();
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center gap-1.5 shrink-0"
+                  >
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>Locate Exposed Bed</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 2. Recommended Research (Clearly separated from Primary Objective) */}

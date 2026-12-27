@@ -892,6 +892,9 @@ export function getShelterStatus(state: GameState): {
   neededBeds: number;
   enclosedRooms: number;
   roomSummary: Record<string, number>;
+  blueprintBeds: number;
+  exposedBeds: number;
+  exposedBedCoords: Array<{ x: number; y: number }>;
 } {
   const idx = getColonyIndex(state);
   const aliveCols = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
@@ -910,6 +913,9 @@ export function getShelterStatus(state: GameState): {
     neededBeds,
     enclosedRooms,
     roomSummary,
+    blueprintBeds: idx.blueprintBeds,
+    exposedBeds: idx.exposedBedCoords.length,
+    exposedBedCoords: idx.exposedBedCoords,
   };
 }
 
@@ -1206,16 +1212,19 @@ export function getCurrentMilestone(state: GameState): {
   // Enclosed shelter validation: requires BOTH beds AND walls/door enclosing them!
   if (shelter.shelteredBeds < shelter.neededBeds) {
     const need = shelter.neededBeds;
+    const tip =
+      shelter.exposedBeds > 0
+        ? `${shelter.exposedBeds} built bed${shelter.exposedBeds > 1 ? 's are' : ' is'} still outdoors or in an unenclosed room (check for missing walls/doors).`
+        : shelter.blueprintBeds > 0
+          ? `${shelter.blueprintBeds} bed blueprint${shelter.blueprintBeds > 1 ? 's' : ''} still under construction.`
+          : `Place ${need} Bed${need > 1 ? 's' : ''} inside an enclosed Wood Wall room with a Door (or use a Cabin Prefab).`;
     return {
       step: 1,
       label: `Step 1: Build ${need} Sheltered Bed${need > 1 ? 's' : ''}`,
-      tip:
-        shelter.beds >= need && shelter.enclosedRooms === 0
-          ? 'Your beds are outdoors! Drag a 4x4+ Wood Wall rectangle around them and add 1 Door.'
-          : `Place ${need} Bed${need > 1 ? 's' : ''} inside an enclosed Wood Wall room with a Door (or use a Cabin Prefab).`,
+      tip,
       done: shelter.shelteredBeds,
       total: need,
-      subStatus: `Beds ${shelter.beds}/${need} · Enclosed Rooms ${shelter.enclosedRooms} · Sheltered ${shelter.shelteredBeds}/${need}`,
+      subStatus: `Built ${shelter.beds} (${shelter.shelteredBeds}/${need} sheltered${shelter.exposedBeds > 0 ? `, ${shelter.exposedBeds} exposed` : ''}${shelter.blueprintBeds > 0 ? `, +${shelter.blueprintBeds} building` : ''})`,
     };
   }
 

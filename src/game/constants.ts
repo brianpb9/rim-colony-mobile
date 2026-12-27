@@ -31,6 +31,8 @@ export interface StructureDef {
   lightRadius: number;
   powerUse?: number;
   description: string;
+  helpTip?: string;
+  gridNote?: string;
   color: string;
   requiresTech?: TechId;
 }
@@ -49,6 +51,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.72,
     lightRadius: 0,
     description: 'Blocks enemies and encloses warm rooms. Drag 3x3+ for hollow walls.',
+    helpTip: 'Drag to draw a hollow room automatically. Enclose walls + 1 Door to shelter beds inside.',
     color: '#8b5a2b',
   },
   stone_wall: {
@@ -64,6 +67,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.82,
     lightRadius: 0,
     description: 'Fireproof fortified wall with high HP.',
+    helpTip: 'Drag to draw a hollow room automatically. Enclose walls + 1 Door to shelter beds inside.',
     color: '#7c8594',
   },
   door: {
@@ -79,6 +83,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.3,
     lightRadius: 0,
     description: 'Tap any wall to swap directly into a door. Colonists pass freely.',
+    helpTip: 'Tap any wall to swap in a Door so colonists can enter and the room stays enclosed.',
     color: '#b07b42',
   },
   bed: {
@@ -94,6 +99,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.15,
     lightRadius: 0,
     description: 'Fast rest & +5 Mood. Put in an enclosed room for Bedroom bonus.',
+    helpTip: 'Gives colonists restful sleep. Must be inside an enclosed room (walls/rock + door) to count as a Sheltered Bed.',
     color: '#3b82f6',
   },
   med_bed: {
@@ -109,6 +115,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.15,
     lightRadius: 0,
     description: 'Heals injuries & boosts illness immunity 2x faster. Requires Field Medicine.',
+    helpTip: 'Speeds up injury healing & counts as a Sheltered Bed when placed inside an enclosed room.',
     color: '#e2e8f0',
     requiresTech: 'medicine_craft',
   },
@@ -201,6 +208,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 7.5,
     powerUse: 40,
     description: 'Bright electric indoor/outdoor lamp (40W). Requires Electricity.',
+    helpTip: 'Lights a wide radius and prevents dark-room mood penalties. Draws -40W (auto-linked to colony grid, no cables needed).',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#fde047',
     requiresTech: 'electricity',
   },
@@ -218,6 +227,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 2.2,
     powerUse: 90,
     description: 'Warms enclosed rooms through Winter & Cold Snaps (90W). Requires Electricity.',
+    helpTip: 'Warms rooms in freezing weather. Draws -90W (auto-linked colony-wide, no wires needed).',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#fb7185',
     requiresTech: 'electricity',
   },
@@ -235,6 +246,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 0,
     powerUse: 110,
     description: 'Cools rooms in Heatwaves & stops food spoilage (110W). Requires Electricity.',
+    helpTip: 'Cools rooms & preserves food in heatwaves. Draws -110W (auto-linked colony-wide, no wires needed).',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#38bdf8',
     requiresTech: 'electricity',
   },
@@ -251,6 +264,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.3,
     lightRadius: 0,
     description: 'Generates +420W during daytime (06:00–19:00). Pair with Batteries!',
+    helpTip: 'Generates +420W in daylight (06:00–19:00). Auto-connects colony-wide to ALL Batteries & machines — no cables or distance limit! Pair with a Battery for night power.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#0284c7',
     requiresTech: 'electricity',
   },
@@ -267,6 +282,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.25,
     lightRadius: 0,
     description: 'Stores 600 Wh from Solar Panels to power turrets & stoves overnight.',
+    helpTip: 'Stores 600 Wh (supplies up to 320W overnight). Auto-connects to Solar Panels at ANY distance across the map — no wires needed! Place indoors to keep safe from raiders.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#10b981',
     requiresTech: 'electricity',
   },
@@ -283,6 +300,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0,
     lightRadius: 0,
     description: 'Snaps on raiders for 42 dmg + heavy bleed!',
+    helpTip: 'Hidden spike trap that damages & slows raiders crossing it.',
     color: '#dc2626',
   },
   campfire: {
@@ -298,6 +316,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0,
     lightRadius: 6.2,
     description: 'Cooks Simple Meals, warms colonists & anchors evening hearth gatherings.',
+    helpTip: 'Cooks raw food and radiates warmth (6-tile radius) with zero electricity needed.',
     color: '#f97316',
   },
   stove: {
@@ -314,6 +333,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 2.8,
     powerUse: 140,
     description: 'Cooks Fine Meals 2x faster when powered (140W). Requires Electricity.',
+    helpTip: 'Cooks meals faster than a Campfire. Draws -140W (auto-linked colony-wide, no wires needed).',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#64748b',
     requiresTech: 'electricity',
   },
@@ -331,6 +352,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 2.4,
     powerUse: 80,
     description: 'Unlocks Electricity, Armory, Medicine, Turrets & Starship (+35% faster when powered).',
+    helpTip: 'Unlocks tech tree projects. Works unpowered, or draws -80W on the auto-linked grid for faster research.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#a855f7',
   },
   torch: {
@@ -361,6 +384,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.6,
     lightRadius: 0,
     description: '60% ballistic cover for drafted shooters.',
+    helpTip: 'Gives drafted colonists strong ballistic cover during raids.',
     color: '#c2a679',
   },
   turret: {
@@ -377,6 +401,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 2.5,
     powerUse: 150,
     description: 'Automated defense gun (requires 150W power; offline during blackouts/flares).',
+    helpTip: 'Auto-fires at hostiles. Draws -150W from the colony grid (auto-linked, no wires needed). Pair Solar + Battery so turrets stay online at night.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#38bdf8',
     requiresTech: 'precision_turrets',
   },
@@ -410,6 +436,8 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     lightRadius: 7.5,
     powerUse: 200,
     description: 'Endgame! Requires 200W stable grid power during launch waves to lift off from Drift-7.',
+    helpTip: 'Endgame escape drive. Needs +200W colony power (auto-linked from Solar + Batteries) to survive 3 launch waves.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#22d3ee',
     requiresTech: 'starship',
   },
