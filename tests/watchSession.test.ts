@@ -85,6 +85,17 @@ export function runWatchSessionTests() {
   ticks(ask,90);
   check(project.status==='cancelled'&&!ask.autonomy?.projects.some(p=>p.goal===project.goal&&p!==project),'RF-03 automatic recapture');
   startHandsFree(fork);
+  for (let i=0; i<300 && !getColonyIndex(fork).blueprints.some(t=>t.blueprint?.projectId); i++) ticks(fork,1);
+  const paidTrip=structuredClone(fork);
+  startHandsFree(paidTrip);
+  const target=getColonyIndex(paidTrip).blueprints.find(t=>t.blueprint?.projectId)!;
+  const builder=paidTrip.pawns.find(p=>p.faction==='colony')!;
+  builder.job={type:'build',label:'Building',targetX:target.x,targetY:target.y};
+  builder.path=[{x:target.x,y:target.y}];
+  const receipt=target.blueprint;
+  endHandsFree(paidTrip);
+  check(paidTrip.pawns.find(p=>p.id===builder.id)?.job.type==='idle' && !builder.path.length &&
+    target.blueprint===receipt && !!target.blueprint?.projectId,'RF-03 builder must stop without losing the blueprint');
   ticks(fork,300);
   const paid=fork.autonomy!.projects.find(p=>p.goal==='dorm');
   check(paid?.paid,'RF-23 dormant grant did not resume');

@@ -1,5 +1,5 @@
 import { announceNewRoute, learnedTimberRoute, rememberColdTrip, considerProject, effect, observeCamp, pledgeHeld } from './deliberation';
-import { handsFreeActive, endHandsFree, stopTimberTrips } from './living';
+import { handsFreeActive, endHandsFree, stopProjectTrips } from './living';
 // Shared by Council, HUD and the simulation. Proposals are quotes, never resources.
 // At most one job can reserve future timber. Once paid, the blueprint is the receipt.
 import { getColonyIndex, markGridDirty, isTileEnclosed } from '../colonyIndex';
@@ -541,7 +541,7 @@ export function planAction(s: GameState, id: string, version: number, action: Ac
   if (!p || p.version !== version || ['used', 'operational', 'cancelled'].includes(p.status))
     return 'That plan is no longer current.';
   if (action === 'cancel' || action === 'takeover') {
-    stopTimberTrips(s, p);
+    stopProjectTrips(s, p, 'takeover');
     if (!p.paid) p.permissionId = undefined;
   }
   if (action === 'cancel') return stop(s, p, 'Cancelled. Only unfinished work was refunded.', true);
@@ -834,7 +834,7 @@ export function stepProjects(s: GameState) {
         if (hold===warmth||hold===coldTrees) rememberColdTrip(s,p);
         p.suspended = p.marked.slice();
         if (handsFreeActive(s) && p.decision==='delegate') {
-          stopTimberTrips(s, p, 'Waiting for a safe route');
+          stopProjectTrips(s, p, 'unsafe');
         }
         release(s, p);
       }

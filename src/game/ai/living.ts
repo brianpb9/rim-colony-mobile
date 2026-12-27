@@ -74,14 +74,22 @@ export function startHandsFree(s: GameState): boolean {
 }
 // Only project-owned marks belong to this trip. A tree on the quote may
 // already carry a player's order and therefore not be in marked.
-export function stopTimberTrips(s: GameState, project: Project, label = 'Idle') {
-  if (!project.marked.length) return;
+// A paid blueprint only goes on hold when the entire grant expires. Taking
+// over just that project leaves the blueprint in the player's work queue.
+export function stopProjectTrips(s: GameState, project: Project, reason: 'hold' | 'unsafe' | 'takeover') {
+  const holdBuilding = reason === 'hold' && project.paid;
+  if (!project.marked.length && !holdBuilding) return;
   for (const pawn of s.pawns) {
     if (pawn.faction !== 'colony' || pawn.dead || pawn.drafted || pawn.downed ||
-        pawn.job.type !== 'chop' || !isAtCamp(pawn) ||
+        !isAtCamp(pawn) ||
         s.activeExpeditions?.some(e => e.pawnIds.includes(pawn.id))) continue;
-    if (!project.marked.some(t => t.x === pawn.job.targetX && t.y === pawn.job.targetY)) continue;
-    pawn.job = { type: 'idle', label };
+    const { type, targetX, targetY } = pawn.job;
+    if (targetX == null || targetY == null) continue;
+    const chopping = type === 'chop' && project.marked.some(t => t.x === targetX && t.y === targetY);
+    const building = holdBuilding && type === 'build' &&
+      s.tiles[targetY]?.[targetX]?.blueprint?.projectId === project.id;
+    if (!chopping && !building) continue;
+    pawn.job = { type: 'idle', label: reason === 'unsafe' ? 'Waiting for a safe route' : 'Idle' };
     pawn.path = [];
     pawn.idleWaitUntil = 0;
   }
@@ -95,7 +103,7 @@ export function releaseSessionWork(s:GameState) {
   for (const p of a.projects) {
     if (p.decision!=='delegate' || (a.policy.overrides[p.goal]??a.policy.mode)==='delegate' ||
         (p.status!=='building' && p.status!=='gathering')) continue;
-    stopTimberTrips(s, p);
+    stopProjectTrips(s, p, 'hold');
     for (const at of p.marked) {
       const t=s.tiles[at.y]?.[at.x];
       if (t?.designation==='chop') {
