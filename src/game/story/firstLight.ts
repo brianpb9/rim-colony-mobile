@@ -123,9 +123,9 @@ function pushStoryAlert(
   detail: string,
   severity: GameAlert['severity'],
   focusX?: number,
-  focusY?: number
+  focusY?: number,
+  id = uid('fl_alert')
 ): void {
-  const id = uid('fl_alert');
   state.alerts.unshift({
     id,
     title,
@@ -136,7 +136,14 @@ function pushStoryAlert(
     focusY,
   });
   if (state.alerts.length > 10) state.alerts.length = 10;
+  recordStoryEntry(state, id, title, detail, severity, focusX, focusY);
+}
 
+// In-world moments can be remembered in the chronicle without opening an alert.
+function recordStoryEntry(
+  state: GameState, id: string, title: string, detail: string,
+  severity: GameAlert['severity'], focusX?: number, focusY?: number
+): void {
   if (!state.eventLog) state.eventLog = [];
   const hh = String(Math.floor(state.hour) % 24).padStart(2, '0');
   const mm = String(Math.floor((state.hour % 1) * 60)).padStart(2, '0');
@@ -976,7 +983,7 @@ export function callRexToPawn(
     rex.bondedPetId = greeter.id;
     greeter.bondedPetId = rex.id;
     adjustRelation(state, greeter.id, rex.id, 14, true);
-    sound.play('nuzzle');
+    sound.play('wrench');
   }
 
   const isWarm = WARM_REX_TRAITS.has(greeter.trait);
@@ -1124,7 +1131,7 @@ export function triggerLampBlink(state: GameState, pattern: 1 | 3): boolean {
 
   const anchor = getCampAnchor(state);
   spawnWarmSparks(state, anchor.x, anchor.y, '#fef08a', pattern === 3 ? 7 : 4);
-  sound.play(pattern === 3 ? 'alert' : 'click');
+  sound.play(pattern === 3 ? 'signal' : 'click');
   return true;
 }
 
@@ -1348,8 +1355,8 @@ type RiverMethod = NonNullable<FirstLightState['riverWatch']>['method'];
 export function riverWitness(state: GameState, forWatch = false): Pawn | undefined {
   const fl = state.firstLight;
   const crew = getAvailableColonists(state).filter(p =>
-    !p.drafted && p.mentalBreakUntil <= state.gameTime &&
-    (!forWatch || (p.rest >= 32 && p.bleeding <= 0 && p.job.type !== 'sleep'))
+    !p.drafted && p.mentalBreakUntil <= state.gameTime && p.job.type !== 'sleep' &&
+    (!forWatch || (p.rest >= 32 && p.bleeding <= 0))
   );
   for (const id of [fl?.riverWatch?.witnessId, fl?.strangerId, fl?.scoutPawnId, fl?.rexGreetedById]) {
     const person = crew.find(p => p.id === id);
@@ -1403,7 +1410,7 @@ function checkRiverReply(state: GameState, fl: FirstLightState): void {
   fl.riverLeadSummary = `${clue}. ${witness.name} spotted ${friend} near ${fl.campLabel || state.colonyName}.`;
   setSpeechBubble(witness, '🏮', state.gameTime, 6, `It’s ${friend}!`);
   pushStoryAlert(state, `${friend} answered`, fl.riverLeadSummary, 'good', fl.riverLeadPos?.x, fl.riverLeadPos?.y);
-  sound.play('good');
+  sound.play('signal');
 }
 
 // A real path in the current map is required. New walls or a moved lamp may have
@@ -1418,16 +1425,19 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
   const camp = fl.campLabel || state.colonyName;
   const pos = fl.riverLeadPos;
   const tile = state.tiles[pos.y]?.[pos.x];
-  const dest = findNearestWalkable(state, witness.x, witness.y, 'colony');
   let summary: string;
-  let ally: Pawn | undefined;
   if (ending === 'welcomed') {
-    if (!tile || !isTileWalkable(tile, 'colony') || tile.terrain === 'water') return false;
+    if (!tile || !isTileWalkable(tile, 'colony') || tile.terrain === 'water' || (tile.fire ?? 0) > 0) return false;
+    // A witness may be out chopping wood. Always enter camp first.
+    const anchor = getCampAnchor(state);
+    const target = nearCamp(state, witness) ? witness : anchor;
+    const dest = findNearestWalkable(state, target.x, target.y, 'colony');
+    if (!canColonyReach(state, witness.x, witness.y, dest.x, dest.y)) return false;
     const path = findPath(state, pos.x + 0.5, pos.y + 0.5, dest.x, dest.y, {
       faction: 'colony', maxIterations: state.width * state.height,
     });
     if (!path.length && Math.hypot(pos.x + 0.5 - dest.x, pos.y + 0.5 - dest.y) > 1) return false;
-    ally = createWayfarerPawn(state, pos.x + 0.5, pos.y + 0.5, friend);
+    const ally = createWayfarerPawn(state, pos.x + 0.5, pos.y + 0.5, friend);
     ally.faction = 'colony';
     ally.weapon = 'fists';
     ally.backstory = 'River Medic';
@@ -1435,18 +1445,15 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
     ally.priorities!.doctor = 1;
     ally.shirtColor = fl.campBannerColor || '#65B5CE';
     ally.path = path;
-    ally.job = { type: 'move', targetX: Math.floor(dest.x), targetY: Math.floor(dest.y), label: `Walking to ${witness.name}` };
+    ally.job = { type: 'move', targetId: witness.id, targetX: Math.floor(dest.x), targetY: Math.floor(dest.y),
+      label: `Walking to ${camp}` };
     ally.memories = [];
     ally.thoughts = [];
     state.resources.meal -= 2;
     state.pawns.push(ally);
     watch.friendId = ally.id;
-    summary = `${witness.name} shared two meals. ${friend} joined ${camp} as a medic.`;
-    addPawnMemory(state, ally, { kind: 'river_light', otherId: witness.id, otherName: witness.name,
-      moodDelta: 6, opinionDelta: 25, durationSec: 12 * SECONDS_PER_DAY,
-      summary: `${witness.name} saved me a place at ${camp}. I still wear the camp colors.` });
-    upsertThought(ally, 'river_home', 'Someone kept a place for me', 6, 240, state.gameTime);
-    setSpeechBubble(ally, '🏮', state.gameTime, 5, `${camp}!`);
+    watch.welcome = 'pending';
+    summary = `${witness.name} set aside two meals. ${friend}, a medic, is walking to ${camp}.`;
   } else {
     // Keep the existing scout shortcut. A map identifies a new site without
     // paying its loot, resolving its dilemma or skipping a trip.
@@ -1465,14 +1472,110 @@ export function settleRiverLight(state: GameState, ending: 'welcomed' | 'trail')
   watch.phase = ending;
   fl.riverLeadAction = 'found';
   fl.riverLeadSummary = summary;
-  addPawnMemory(state, witness, { kind: 'river_light', otherName: friend, otherId: ally?.id,
-    moodDelta: 5, opinionDelta: ally ? 25 : 0, durationSec: 12 * SECONDS_PER_DAY, summary });
+  if (ending === 'welcomed') {
+    recordStoryEntry(state, uid('evt_invite'), `${friend} is on the way`, summary, 'info', pos.x, pos.y);
+    sound.play('click');
+    return true;
+  }
+  addPawnMemory(state, witness, { kind: 'river_light', otherName: friend,
+    moodDelta: 5, durationSec: 12 * SECONDS_PER_DAY, summary });
   upsertThought(witness, 'river_reply', `${friend} made it`, 5, 240, state.gameTime);
-  setSpeechBubble(witness, '🏮', state.gameTime, 5, ally ? `Welcome, ${friend}.` : `Safe travels, ${friend}.`);
+  setSpeechBubble(witness, '🏮', state.gameTime, 5, `Safe travels, ${friend}.`);
   pushStoryAlert(state, `${friend} • ${camp}`, summary, 'good', witness.x, witness.y);
   spawnWarmSparks(state, witness.x, witness.y, fl.campBannerColor || '#fde68a');
   sound.play('good');
   return true;
+}
+
+function nearCamp(state: GameState, pawn: Pawn): boolean {
+  // Suggested lamp sites can be fourteen tiles from the original clearing.
+  // Use either real landmark, never a moving average of the two travelers.
+  const fl = state.firstLight;
+  return Math.hypot(pawn.x - state.width / 2, pawn.y - state.height / 2) <= 9 ||
+    (!!fl?.lampPlaced && fl.lampX !== undefined && fl.lampY !== undefined &&
+      Math.hypot(pawn.x - fl.lampX - 0.5, pawn.y - fl.lampY - 0.5) <= 7);
+}
+
+function readyForWelcome(state: GameState, p: Pawn): boolean {
+  if (p.dead || p.downed || p.hp <= 0 || p.bleeding > 0 || p.drafted || p.awayOnExpeditionId ||
+      p.mentalBreakUntil > state.gameTime || p.carrying || p.fleeing ||
+      ['sleep', 'attack', 'rescue', 'tend', 'firefight', 'social_fight', 'shelter'].includes(p.job.type)) return false;
+  const t = state.tiles[Math.floor(p.y)]?.[Math.floor(p.x)];
+  return !!t && t.terrain !== 'water' && (t.fire ?? 0) <= 0 && isTileWalkable(t);
+}
+
+// Close on the screen is insufficient if two pawns are separated by a wall
+// or the diagonal corner of a room.
+function canGreet(state: GameState, a: Pawn, b: Pawn): boolean {
+  if (Math.hypot(a.x - b.x, a.y - b.y) > 1.65) return false;
+  const ax = Math.floor(a.x), ay = Math.floor(a.y), bx = Math.floor(b.x), by = Math.floor(b.y);
+  if (Math.abs(ax - bx) > 1 || Math.abs(ay - by) > 1) return false;
+  return ax === bx || ay === by ||
+    (isTileWalkable(state.tiles[ay][bx]) && isTileWalkable(state.tiles[by][ax]));
+}
+
+function checkRiverWelcome(state: GameState, fl: FirstLightState): void {
+  const watch = fl.riverWatch;
+  if (watch?.phase !== 'welcomed' || watch.welcome !== 'pending') return;
+  const host = state.pawns.find(p => p.id === watch.witnessId);
+  const medic = state.pawns.find(p => p.id === watch.friendId);
+  if (!host || !medic || host === medic || host.dead || medic.dead ||
+      host.faction !== 'colony' || medic.faction !== 'colony') {
+    watch.welcome = 'missed';
+    delete watch.nextApproachAt;
+    fl.riverLeadSummary = 'Two meals were set aside, but the welcome never took place.';
+    return;
+  }
+  if (!readyForWelcome(state, host) || !readyForWelcome(state, medic)) return;
+  if (!nearCamp(state, host)) return;
+  if (state.pawns.some(p => (p.faction === 'raider' || p.faction === 'animal') &&
+      !p.dead && !p.downed && !p.fleeing && !p.awayOnExpeditionId &&
+      Math.hypot(p.x - host.x, p.y - host.y) < 9)) return;
+  if (getColonyIndex(state).fireTiles.some(t => Math.hypot(t.x + 0.5 - host.x, t.y + 0.5 - host.y) < 6)) return;
+
+  const walkingIn = medic.job.type === 'move' && medic.job.targetId === host.id;
+  if (!nearCamp(state, medic) || !canGreet(state, host, medic)) {
+    // The host can move during the walk. Only redirect our arrival job or
+    // use idle time, never cancel treatment, player orders, sleep or a haul.
+    if ((!walkingIn && medic.job.type !== 'idle') || medic.food <= 14 || medic.rest <= 10 ||
+        state.gameTime < (watch.nextApproachAt ?? 0)) return;
+    watch.nextApproachAt = state.gameTime + 1.5;
+    const x = Math.floor(host.x), y = Math.floor(host.y);
+    if (walkingIn && medic.path.length && medic.job.targetX === x && medic.job.targetY === y) return;
+    const path = findPath(state, medic.x, medic.y, x, y, { faction: 'colony' });
+    if (!path.length) return;
+    medic.path = path;
+    medic.job = { type: 'move', targetId: host.id, targetX: x, targetY: y, label: `Meeting ${host.name}` };
+    return;
+  }
+
+  watch.welcome = 'met';
+  delete watch.nextApproachAt;
+  if (walkingIn) {
+    medic.path = [];
+    medic.job = { type: 'idle', label: `Greeting ${host.name}` };
+    medic.idleWaitUntil = state.gameTime + 2;
+  }
+  const camp = fl.campLabel || state.colonyName;
+  const rex = getRex(state);
+  const joins = rex && readyForWelcome(state, rex) && canGreet(state, rex, medic);
+  const sign = watch.method === 'marked' ? 'ribbon' : watch.method === 'lookout' ? 'flare' : 'lantern';
+  const eventId = uid('evt_welcome');
+  const shared = { kind: 'river_light' as const, eventId, place: camp, opinionDelta: 25, durationSec: 12 * SECONDS_PER_DAY };
+  addPawnMemory(state, medic, { ...shared, otherId: host.id, otherName: host.name, moodDelta: 6,
+    summary: `I followed the ${sign} to ${camp}. ${host.name} saved me a seat.` });
+  addPawnMemory(state, host, { ...shared, otherId: medic.id, otherName: medic.name, moodDelta: 5,
+    summary: `I shared a meal with ${medic.name} at ${camp}.${joins ? ' ' + rex.name + ' sniffed the medical bag.' : ''}` });
+  upsertThought(medic, 'river_home', 'Someone kept a place for me', 6, 240, state.gameTime);
+  upsertThought(host, 'river_reply', `${medic.name} made it`, 5, 240, state.gameTime);
+  setSpeechBubble(host, '🏮', state.gameTime, 5, `Welcome, ${medic.name}. Sit here.`);
+  setSpeechBubble(medic, '💚', state.gameTime, 5, joins ? `Just bandages, ${rex.name}!` : `I saw your ${sign}!`);
+  if (joins) setSpeechBubble(rex, '🐾', state.gameTime, 4, 'Sniff, sniff…');
+  fl.riverLeadSummary = `${host.name} and ${medic.name} shared their first meal at ${camp}.` +
+    (joins ? ` ${rex.name} sniffed the medical bag.` : '');
+  recordStoryEntry(state, eventId, `A seat for ${medic.name}`, fl.riverLeadSummary, 'good', medic.x, medic.y);
+  spawnWarmSparks(state, medic.x, medic.y, fl.campBannerColor || '#fde68a');
+  sound.play('signal');
 }
 
 export function skipFirstLightStory(state: GameState): void {
@@ -1612,6 +1715,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
         ? state.pawns.find((p) => p.id === fl.scoutPawnId)
         : undefined;
 
+      const homecomingId = uid('fl_alert');
       fl.shortcutTiles = buildShortcutTiles(state, anchor.x, anchor.y, edgeX, edgeY);
 
       if (scout && !scout.dead) {
@@ -1642,6 +1746,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
           'Blazed a faster trail back — saw a glint near the river.'
         );
         addPawnMemory(state, scout, {
+          eventId: homecomingId,
           kind: 'expedition',
           otherName: fl.strangerName ?? 'Wayfarer',
           moodDelta: 8,
@@ -1666,7 +1771,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
           };
           setSpeechBubble(rex, '🐾', state.gameTime, 5.0, 'Welcome back!');
           adjustRelation(state, scout.id, rex.id, 12, true);
-          sound.play('nuzzle');
+          sound.play('bark');
         } else {
           const greeter = getLivingColonists(state).find((p) => p.id !== scout.id);
           if (greeter) {
@@ -1689,7 +1794,8 @@ export function stepFirstLight(state: GameState, dt: number): void {
         fl.riverLeadSummary,
         'good',
         returnSpawn.x,
-        returnSpawn.y
+        returnSpawn.y,
+        homecomingId
       );
     }
     return;
@@ -1701,6 +1807,7 @@ export function stepFirstLight(state: GameState, dt: number): void {
       fl.riverLeadPos = computeRiverLeadPos(state, fl);
     }
     checkRiverReply(state, fl);
+    checkRiverWelcome(state, fl);
     checkUpriverFollowUp(state, fl);
     if (fl.riverLeadAction === 'found') return;
     if (Math.random() < dt * 0.45 && state.particles.length < 70) {
@@ -1817,6 +1924,7 @@ export function maybeRecordRiverMedicTreatmentMemory(
 ): boolean {
   const fl = state.firstLight;
   if (!fl?.enabled || fl.riverWatch?.phase !== 'welcomed') return false;
+  if (fl.riverWatch.welcome && fl.riverWatch.welcome !== 'met') return false;
   if (!fl.riverWatch.friendId || doctor.id !== fl.riverWatch.friendId) return false;
 
   const isWelcomer =

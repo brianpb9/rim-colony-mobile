@@ -230,9 +230,12 @@ export type SkillKey = keyof Skills;
 
 export interface PawnMemory {
   id: string;
+  /** In-game hour. Absent in older saves. */
+  hour?: number;
   eventId?: string;
   place?: string;
   kind:
+    | 'wildlife_trail'
     | 'saved_life'
     | 'raid_survived'
     | 'river_light'
@@ -826,6 +829,9 @@ export interface FirstLightState {
     replyAt: number;
     phase: 'waiting' | 'answered' | 'welcomed' | 'trail';
     friendId?: string;
+    // Absence on legacy 'welcomed' saves means the bond was already awarded.
+    welcome?: 'pending' | 'met' | 'missed';
+    nextApproachAt?: number;
   };
   upriverReport?: {
     day: number;
@@ -896,6 +902,18 @@ export interface GameState {
   pendingRaidNegotiation?: RaidNegotiation | null;
   owedLifeArc?: OwedLifeArcState | null;
   activePromises?: ColonyPromise[];
+  /** One deer can shelter per colony. Coordinates survive save-time path pruning. */
+  deerShelter?: {
+    stage: 'approach' | 'waiting' | 'trail' | 'found' | 'fled' | 'lost';
+    deerId: string;
+    petId: string;
+    ownerId: string;
+    fireX: number;
+    fireY: number;
+    targetX: number;
+    targetY: number;
+    deadline: number;
+  };
   firstLight?: FirstLightState | null;
   reciprocityOffers?: ReciprocityOffer[];
   classicMomentTriggered?: boolean;

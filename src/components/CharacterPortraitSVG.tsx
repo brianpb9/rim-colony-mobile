@@ -1,5 +1,6 @@
 import React, { useId, useMemo } from 'react';
 import type { Pawn } from '../game/types';
+import { wildlifePortrait } from '../game/character/wildlife';
 import {
   adjustHex,
   resolveAppearance,
@@ -1367,7 +1368,8 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
   // Simulation ticks mutate the pawn in place, including sleep and travel status.
   const expression = expressionProp ?? resolveExpression(pawn, hasHostiles, isRally);
 
-  const isPet = pawn.faction === 'pet' || pawn.faction === 'animal' || pawn.faction === 'wildlife';
+  const isPet = pawn.faction === 'pet';
+  const wildPortrait = pawn.faction === 'animal' || pawn.faction === 'wildlife' ? wildlifePortrait(pawn) : null;
   const isRaider = pawn.faction === 'raider';
   const shouldAnimate = animate && !memorial && !pawn.dead;
   const animDelay = useMemo(() => getDelayFromId(pawn.id), [pawn.id]);
@@ -1481,7 +1483,11 @@ export const CharacterPortraitSVG: React.FC<CharacterPortraitSVGProps> = ({
           opacity={memorial ? 0.1 : 0.13}
         />
 
-        {isPet ? (
+        {wildPortrait ? (
+          <g transform="translate(0 6) scale(3.3333)" shapeRendering="crispEdges">
+            {wildPortrait.map(({ fill, d }) => <path key={fill} fill={fill} d={d} />)}
+          </g>
+        ) : isPet ? (
           renderPetPortrait(pawn, expression, shouldAnimate, animDelay)
         ) : (
           <g

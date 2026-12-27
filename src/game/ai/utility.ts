@@ -1,3 +1,5 @@
+import { readyToHarvest } from '../harvest';
+import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
@@ -541,28 +543,8 @@ export function chooseUtilityJob(
       score: sleepScore,
       reason: sleepReason,
       apply: () => {
-        const medBeds = idx.structureTiles.med_bed ?? [];
-        const beds = idx.structureTiles.bed ?? [];
         const needMed = pawn.hp < pawn.maxHp * 0.85 || limbInfo.anySevere || Boolean(pawn.illness);
-        const pool = needMed && medBeds.length > 0 ? [...medBeds, ...beds] : [...beds, ...medBeds];
-        const bed = nearestFromList(
-          pool,
-          pawn.x,
-          pawn.y,
-          (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-        );
-        if (bed) {
-          pawn.path = findPath(state, pawn.x, pawn.y, bed.x, bed.y, { faction: 'colony' });
-          pawn.job = {
-            type: 'sleep',
-            targetX: bed.x,
-            targetY: bed.y,
-            label: bed.structure?.type === 'med_bed' ? 'Resting in Med Bed' : 'Sleeping in Bed',
-          };
-        } else {
-          pawn.path = [];
-          pawn.job = { type: 'sleep', label: 'Sleeping on ground' };
-        }
+        planRest(state, pawn, needMed);
         return true;
       },
     });
@@ -933,7 +915,7 @@ export function chooseUtilityJob(
 
     // Harvest designated berries OR mature rice
     const harvT = nearestFromList(
-      [...idx.designations.harvest, ...idx.growTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
+      [...idx.designations.harvest.filter(readyToHarvest), ...idx.growTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)],
       pawn.x,
       pawn.y,
       (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
@@ -1551,7 +1533,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
   const hasGrowOrders =
     getRolePriority(pawn, 'grower') > 0 &&
     (idx.designations.chop.length > 0 ||
-      idx.designations.harvest.length > 0 ||
+      idx.designations.harvest.some(readyToHarvest) ||
       (state.season !== 'winter' && idx.growTiles.some((t) => t.natural === 'none' && !t.structure && !t.blueprint)) ||
       idx.growTiles.some((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1));
   const hasHaulOrders =
@@ -1573,7 +1555,7 @@ export function explainWhyNotWorking(state: GameState, pawn: Pawn): string[] {
     if (pawn.lastWorkReason) {
       reasons.push(pawn.lastWorkReason);
     } else if (pawn.job.type !== 'idle') {
-      reasons.push(`Actively working: ${pawn.job.label}.`);
+      reasons.push(pawn.job.type === 'sleep' ? `${restJobLabel(pawn)}.` : `Actively working: ${pawn.job.label}.`);
     } else {
       reasons.push('Between tasks — evaluating next colony priority.');
     }

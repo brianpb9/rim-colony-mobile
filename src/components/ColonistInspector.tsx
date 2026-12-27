@@ -1,4 +1,7 @@
+import { readyToHarvest } from '../game/harvest';
+import { restJobLabel } from '../game/character/rest';
 import React, { useMemo } from 'react';
+import { wildlifeIdentity } from '../game/character/wildlife';
 import {
   AlertTriangle,
   Compass,
@@ -55,7 +58,7 @@ interface UrgentConcern {
 
 function getMostUrgentConcern(state: GameState, pawn: Pawn): UrgentConcern | null {
   if (pawn.dead) {
-    return { label: 'Fallen Colonist', severity: 'danger' };
+    return { label: wildlifeIdentity(pawn) ? 'Dead' : 'Fallen Colonist', severity: 'danger' };
   }
 
   if (pawn.mentalBreakUntil > state.gameTime) {
@@ -145,6 +148,9 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   onOpenFullProfile,
   onMutate,
 }) => {
+  const visit = state.deerShelter;
+  const trail = visit && !pawn.dead && (visit.deerId === pawn.id || visit.petId === pawn.id) ? visit : null;
+  const berries = trail?.stage === 'found' ? state.tiles[trail.targetY]?.[trail.targetX] : null;
   const isColony = pawn.faction === 'colony';
   const isRaiderPrisoner = pawn.faction === 'raider' && pawn.downed && !pawn.dead;
   const isVisitorOrTrader = (pawn.faction === 'visitor' || pawn.faction === 'trader') && !pawn.dead;
@@ -317,6 +323,16 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
     }
   };
 
+  const portrait = (
+    <CharacterPortraitSVG
+      pawn={pawn}
+      size={56}
+      hasHostiles={hasHostiles}
+      isRally={isRally}
+      memorial={pawn.dead}
+    />
+  );
+
   return (
     <div
       className={`${
@@ -327,22 +343,18 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
     >
       {/* Top Row: Portrait, Identity, Pin & Close */}
       <div className="flex items-start gap-2.5">
-        <button
-          type="button"
-          onClick={() => isColony && onOpenFullProfile(pawn.id)}
-          className={`shrink-0 rounded-xl overflow-hidden focus:outline-none focus:ring-2 focus:ring-[#E8AD55] ${
-            isColony ? 'cursor-pointer' : 'cursor-default'
-          }`}
-          title={isColony ? 'Open Full Profile' : pawn.name}
-        >
-          <CharacterPortraitSVG
-            pawn={pawn}
-            size={56}
-            hasHostiles={hasHostiles}
-            isRally={isRally}
-            memorial={pawn.dead}
-          />
-        </button>
+        {isColony ? (
+          <button
+            type="button"
+            onClick={() => onOpenFullProfile(pawn.id)}
+            className="shrink-0 rounded-xl overflow-hidden cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#E8AD55]"
+            title="Open Full Profile"
+          >
+            {portrait}
+          </button>
+        ) : (
+          <div className="shrink-0 rounded-xl overflow-hidden">{portrait}</div>
+        )}
 
         <div className="min-w-0 flex-1 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -366,7 +378,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           </div>
 
           <div className="text-[11px] text-[#AEC0C1] truncate mt-0.5">
-            {pawn.backstory ||
+            {wildlifeIdentity(pawn) || pawn.backstory ||
               (pawn.faction === 'raider'
                 ? 'Hostile Raider'
                 : pawn.faction === 'trader'
@@ -441,9 +453,22 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           {expressionLabel}
         </span>
         <span className={`text-[11px] text-[#F1EDE2] font-medium ${journey ? 'text-right' : 'truncate'}`}>
-          {journey?.summary ?? pawn.job.label}
+          {journey?.summary ?? (pawn.faction === 'wildlife' && pawn.job.label === 'Grazing' && pawn.path.length ? 'Roaming' : restJobLabel(pawn))}
         </span>
       </div>
+
+      {trail?.stage === 'waiting' && (
+        <p className="mt-2 text-xs text-[#E8AD55]">The deer is sheltering. Watch where it goes when the rain stops.</p>
+      )}
+      {trail?.stage === 'trail' && (
+        <p className="mt-2 text-xs text-[#E8AD55]">The deer is moving again. Follow its tracks.</p>
+      )}
+      {berries?.natural === 'berry_bush' && readyToHarvest(berries) && !berries.fire && !berries.blueprint && !berries.structure && (
+        <button type="button" onClick={() => onLocate(berries.x + .5, berries.y + .5)}
+          className="w-full mt-2 rounded-xl min-h-[44px] text-xs font-semibold rim-btn-steel">
+          Show the berries the deer found
+        </button>
+      )}
 
       {/* Away Expedition / Scouting Destination & ETA Pill */}
       {isAway && (

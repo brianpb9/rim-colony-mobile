@@ -1,3 +1,9 @@
+import { runAudioBankTests } from './audioBank.test';
+import { runDeerShelterTests } from './deerShelter.test';
+import { runAudioTests } from './audio.test';
+import { runChronicleTests } from './chronicle.test';
+import { runWildlifeTests } from './wildlife.test';
+import { runRestTests } from './rest.test';
 import { runRiverTests, runRescueTests, runContinuousTests } from './river.test';
 import { runJourneyTests } from './journey.test';
 import { runAwayTests } from './away.test';
@@ -3668,7 +3674,7 @@ function suite27TriageVault30SeedAndPostRaid(): string {
   });
 }
 
-const SUITES: Array<{ name: string; fn: () => string }> = [
+const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   { name: 'Suite 1 (P0-01 Save Integrity)', fn: suite1SaveIntegrity },
   { name: 'Suite 2 (P0-02 Zero-Arbitrage Economy)', fn: suite2ZeroArbitrageEconomy },
   { name: 'Suite 3 (P0-03 Owned Armory & Crafting)', fn: suite3OwnedArmoryAndCrafting },
@@ -3720,6 +3726,36 @@ const SUITES: Array<{ name: string; fn: () => string }> = [
   { name: 'Suite 25 (Tahap 1 — Classic Early Moment & Reciprocity 3-Way Proof from Identical Save)', fn: suite25ClassicMomentAndReciprocity },
   { name: 'Suite 26 (Tahap 2 — Persistent Object History Across Move/Repair & Named Pennant Echo Migration + Sora Upriver Report)', fn: suite26ObjectHistoryAndEchoMigration },
   { name: 'Suite 27 (Tahap 3 — Critical Triage Status, 30-Seed Vault Tactical Comparison & Post-Raid Proposal)', fn: suite27TriageVault30SeedAndPostRaid },
+  { name: 'Suite 28 (Walk, lie down and recover)', fn: async () => {
+    const r = await runRestTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 29 (Species and motion)', fn: async () => {
+    const r = await runWildlifeTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 30 (Story chronology and physical welcome)', fn: async () => {
+    const r = await runChronicleTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 31 (Mobile audio lifecycle and mix)', fn: async () => {
+    const r = await runAudioTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 32 (A deer in the rain)', fn: async () => {
+    const r = await runDeerShelterTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
+  { name: 'Suite 33 (Foley and adaptive soundtrack)', fn: async () => {
+    const r = await runAudioBankTests();
+    currentSuiteAssertions += r.assertions;
+    return r.detail;
+  } },
 ];
 
 export async function runAllTests() {
@@ -3733,7 +3769,7 @@ export async function runAllTests() {
     currentSuiteAssertions = 0;
     const t0 = performance.now();
     try {
-      const detail = suite.fn();
+      const detail = await suite.fn();
       const durationMs = performance.now() - t0;
       assertionsPassed += currentSuiteAssertions;
       results.push({

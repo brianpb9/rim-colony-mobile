@@ -1,3 +1,6 @@
+import { readyToHarvest } from './harvest';
+import { stepDeerShelter } from './story/deerShelter';
+import { isResting, planRest, prepareRestRoute, restJobLabel } from './character/rest';
 import {
   COLONY_EDICTS,
   DEFAULT_TRADER_SILVER,
@@ -677,7 +680,7 @@ export function useFieldMedkit(state: GameState, pawnId: string): boolean {
   addThought(pawn, 'tended', 'Stabilized with Field Medkit', 5, 120, state.gameTime);
   spawnParticles(state, pawn.x, pawn.y, '#4ade80', 10, 2.2);
   addFloatingText(state, pawn.x, pawn.y - 0.6, pawn.downed ? 'Stabilized (+18 HP)' : '+18 HP Bandaged!', '#4ade80');
-  sound.play('good');
+  sound.play('bandage');
   haptic(20, state);
   return true;
 }
@@ -751,7 +754,7 @@ function maybeLevelSkill(
         summary: `${mentor.name} mentored me in ${label} (Lv.${pawn.skills[skill]}).`,
       });
     }
-    sound.play('nuzzle');
+    sound.play('good');
   }
 }
 
@@ -1501,6 +1504,10 @@ export function applyToolAtTile(
       (tile.natural === 'berry_bush' || tile.natural === 'crop_rice') &&
       tile.designation !== 'harvest'
     ) {
+      if (!readyToHarvest(tile)) {
+        if (!silentError) addFloatingText(state, tx + 0.5, ty, 'Still growing', '#E8AD55');
+        return false;
+      }
       tile.designation = 'harvest';
       markGridDirty(state);
       return true;
@@ -1608,7 +1615,7 @@ export function quickMarkNearbyResource(
         (resource === 'wood' && t.natural === 'tree') ||
         (resource === 'steel' && t.natural === 'steel_ore') ||
         (resource === 'stone' && t.natural === 'rock') ||
-        (resource === 'raw_food' && t.natural === 'berry_bush');
+        (resource === 'raw_food' && t.natural === 'berry_bush' && readyToHarvest(t));
       if (match) {
         candidates.push({ tile: t, dist: Math.hypot(x - center.x, y - center.y) });
       }
@@ -3297,6 +3304,10 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   const workMult = traitWork * edictWork * bionicWork * impair.workMult;
 
   if (pawn.mentalBreakUntil > state.gameTime) {
+    if (pawn.job.type === 'sleep') {
+      pawn.path = [];
+      pawn.job = { type: 'idle', label: 'Distraught' };
+    }
     if (pawn.path.length === 0) {
       const dest = findNearestWalkable(
         state,
@@ -3321,6 +3332,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         Math.hypot(h.x - pawn.x, h.y - pawn.y) <= Math.min(7.5, WEAPONS[pawn.weapon].range)
     );
     if (nearbyHostile) {
+      if (pawn.job.type === 'sleep') pawn.path = [];
       if (pawn.trait === 'Wimp' && pawn.hp < pawn.maxHp * 0.65) {
         const awayX = pawn.x + (pawn.x - nearbyHostile.x) * 2;
         const awayY = pawn.y + (pawn.y - nearbyHostile.y) * 2;
@@ -3398,7 +3410,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         cIdx.blueprints.length > 0 ||
         cIdx.designations.chop.length > 0 ||
         cIdx.designations.mine.length > 0 ||
-        cIdx.designations.harvest.length > 0 ||
+        cIdx.designations.harvest.some(readyToHarvest) ||
         cIdx.designations.deconstruct.length > 0;
       const evalReady = !pawn.lastAiEval || state.gameTime - pawn.lastAiEval >= 0.55;
       if ((hasUrgentWork && evalReady) || !pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil) {
@@ -3608,11 +3620,21 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'sleep') {
-    const arrived = movePawnAlongPath(state, pawn, dt);
-    if (!arrived) return;
+    if (!prepareRestRoute(state, pawn)) {
+      planRest(state, pawn, pawn.hp < pawn.maxHp * 0.85 || !!pawn.illness || impair.woundedParts.length > 0);
+      return;
+    }
+    movePawnAlongPath(state, pawn, dt);
+    if (!isResting(pawn)) {
+      job.label = restJobLabel(pawn);
+      return;
+    }
     const tile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
-    const inBed = tile?.structure?.type === 'bed' || tile?.structure?.type === 'med_bed';
-    const isMedBed = tile?.structure?.type === 'med_bed';
+    const inBed = job.targetX !== undefined; // Validated above, ground rest earns no bed bonus.
+    const isMedBed = inBed && tile?.structure?.type === 'med_bed';
+    if (job.label !== 'Recovering in bed') {
+      job.label = isMedBed ? 'Resting in Med Bed' : inBed ? 'Sleeping in Bed' : 'Sleeping on ground';
+    }
     const room = getRoomAt(state, pawn.x, pawn.y);
     const inHospital = room?.kind === 'hospital';
     const medTechBonus = state.research.unlocked.medicine_craft ? 1.45 : 1.0;
@@ -3706,20 +3728,15 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       }
       // If patient was downed, stabilize and relocate to nearest bed if available so they rest!
       if (wasDowned) {
-        const bed = findNearestTile(
-          state,
-          patient.x,
-          patient.y,
-          (t) => t.structure?.type === 'med_bed' || t.structure?.type === 'bed'
-        );
+        patient.downed = false;
+        const bed = planRest(state, patient, true);
         if (bed) {
           patient.x = bed.x + 0.5;
           patient.y = bed.y + 0.5;
-          patient.downed = false;
+          patient.path = [];
           patient.rest = Math.min(patient.rest, 55);
-          patient.job = { type: 'sleep', targetX: bed.x, targetY: bed.y, label: 'Recovering in bed' };
+          patient.job.label = 'Recovering in bed';
         } else {
-          patient.downed = false;
           patient.job = { type: 'idle', label: 'Recovering (injured)' };
         }
         recordRescueBond(state, pawn, patient, addAlert);
@@ -3818,7 +3835,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       setSpeechBubble(pawn, '🎯', state.gameTime, 3.8, 'Nice throw!');
       addThought(pawn, 'had_fun', 'Played horseshoes', 6, 150, state.gameTime);
       addFloatingText(state, pawn.x, pawn.y - 0.5, '+6 Fun!', '#facc15');
-      sound.play('nuzzle');
+      sound.play('good');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -3899,7 +3916,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       // A canceled plan must neither remove a tree nor create timber out of thin air.
       if (tile.natural === 'tree' || tile.natural === 'berry_bush') {
         if (tile.natural === 'tree') state.resources.wood += 10;
-        else state.resources.raw_food += 3;
+        else if (readyToHarvest(tile)) state.resources.raw_food += 3;
         tile.natural = 'none';
         if (tile.designation === 'chop' || tile.designation === 'harvest') tile.designation = 'none';
       }
@@ -4149,7 +4166,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'harvest') {
-    if (tile.natural !== 'berry_bush' && tile.natural !== 'crop_rice') {
+    if (!readyToHarvest(tile)) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
@@ -4244,6 +4261,7 @@ function updateDraftedColonist(state: GameState, pawn: Pawn, dt: number) {
 }
 
 function updateWildlifeAI(state: GameState, pawn: Pawn, dt: number) {
+  if (state.deerShelter?.stage === 'waiting' && state.deerShelter.deerId === pawn.id) return;
   if (pawn.path.length === 0) {
     if (Math.random() < dt * 0.4) {
       const dest = findNearestWalkable(
@@ -5109,6 +5127,8 @@ export function stepSimulation(state: GameState, rawDt: number) {
     );
   }
 
+  stepDeerShelter(state, dt, hostiles.length > 0 || burningCount > 0, addAlert);
+
   // Update Pawns
   const ambientTemp = getAmbientTemperature(state);
   const shelfBonus = (idx.structureCounts.shelf ?? 0) > 0 ? 3 : 0;
@@ -5152,7 +5172,7 @@ export function stepSimulation(state: GameState, rawDt: number) {
     if (pawn.faction === 'colony') {
       const foodRate = (pawn.trait === 'Iron Stomach' ? 0.32 : 0.44) * edictFoodMult;
       pawn.food = Math.max(0, pawn.food - dt * foodRate);
-      if (pawn.job.type !== 'sleep') {
+      if (!isResting(pawn)) {
         pawn.rest = Math.max(0, pawn.rest - dt * 0.36 * edictRestMult);
       }
       pawn.joy = Math.max(0, (pawn.joy ?? 75) - dt * 0.14);

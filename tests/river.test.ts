@@ -69,12 +69,22 @@ export function runRiverTests() {
             check(run.resources.meal === (stays ? 2 : 4), 'Invalid meal charge');
             check(alive().length === oldCount + Number(stays), 'Wrong population');
             check(hidden() === unseen - Number(!stays && unseen > 0), 'Wrong discovery');
-            check(alive().some(p => p.memories?.some(m => m.kind === 'river_light' && m.summary.includes('Rumah Rex'))), 'No personal place memory');
             if (stays) {
               const medic = alive().find(p => p.id === run.firstLight!.riverWatch!.friendId);
               check(medic && medic.skills.medical === 9 && medic.weapon === 'fists' && medic.lifeStats?.joinedDay === run.day, 'Bad recruit');
-              check(medic.memories?.some(m => m.otherId === run.firstLight!.riverWatch!.witnessId), 'Missing bond');
+              const host = alive().find(p => p.id === run.firstLight!.riverWatch!.witnessId)!;
+              check(run.firstLight!.riverWatch!.welcome === 'pending' &&
+                !medic.memories?.some(m => m.otherId === host.id), 'Remote bond before arrival');
+              // A scout or a new wayfarer may still be at the edge in this
+              // clock-only test. The continuous suite exercises the actual walk.
+              const spot = alive().find(p => p.id !== medic.id && p.id !== host.id &&
+                Math.hypot(p.x - run.width / 2, p.y - run.height / 2) <= 8)!;
+              medic.x = host.x = spot.x;
+              medic.y = host.y = spot.y;
+              stepFirstLight(run, 0.1);
+              check(medic.memories?.some(m => m.otherId === host.id), 'Missing bond after arrival');
             }
+            check(alive().some(p => p.memories?.some(m => m.kind === 'river_light' && m.summary.includes('Rumah Rex'))), 'No personal place memory');
             const final = reload(run);
             check(final.firstLight!.riverWatch?.phase === ending && !settleRiverLight(final, ending), 'Claim replay on reload');
             branches++;
@@ -195,6 +205,8 @@ export function runContinuousTests() {
         check(medic.job.type !== 'move' && scout.job.type !== 'move', 'Stuck move job after reload');
         check(Math.hypot(startX - medic.x, startY - medic.y) > 2, 'No movement after reload');
         check(s.firstLight!.riverWatch!.phase === 'welcomed' && !scout.awayOnExpeditionId, 'Roster mismatch');
+        check(s.firstLight!.riverWatch!.welcome === 'met', 'No in-person greeting after walking ' + biome + speed +
+          JSON.stringify([s.hour, medic.x, medic.y, medic.job, scout.x, scout.y, scout.job, s.firstLight!.lampX, s.firstLight!.lampY]));
         n++;
       }
     }

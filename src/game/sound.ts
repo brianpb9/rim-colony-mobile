@@ -1,3 +1,4 @@
+import { FrontierAudio } from './frontierAudio';
 // RimFront Audio Engine — Mobile-Safe Web Audio Synthesizer
 // Features:
 // 1. iOS Safari & Android Chrome first-touch AudioContext unlock (silent buffer + resume + listener cleanup)
@@ -8,6 +9,7 @@
 export type MusicMode = 'title' | 'peace' | 'tension' | 'combat';
 
 export type SfxType =
+  | 'wrench' | 'bark' | 'bandage' | 'signal'
   | 'click'
   | 'build'
   | 'chop'
@@ -35,7 +37,8 @@ const ALL_MUSIC_MODES: readonly MusicMode[] = ['title', 'peace', 'tension', 'com
 
 // Per-SFX polyphony cooldowns (ms) to keep 20+ pawns at 3x speed crisp and clip-free
 const SFX_COOLDOWN_MS: Record<SfxType, number> = {
-  click: 40,
+  click: 75,
+  wrench: 800, bark: 2000, bandage: 650, signal: 3400,
   build: 80,
   chop: 95,
   mine: 95,
@@ -48,7 +51,7 @@ const SFX_COOLDOWN_MS: Record<SfxType, number> = {
   draft: 70,
   trade: 65,
   trap: 100,
-  nuzzle: 120,
+  nuzzle: 3000,
   alert: 180,
   good: 110,
   droppod: 150,
@@ -92,7 +95,7 @@ const TENSION_CHORDS: number[][] = [
 
 const COMBAT_BASS_NOTES = [73.42, 73.42, 87.31, 73.42, 98.0, 87.31, 65.41, 73.42]; // D2, F2, G2, C2
 
-class SoundManager {
+export class SoundManager {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
@@ -117,12 +120,21 @@ class SoundManager {
   private lastPlayedMs: Partial<Record<SfxType, number>> = {};
   private unlockHandler: (() => void) | null = null;
   private unlockListenersAttached = false;
-  private lastRampTime = -1;
 
   constructor() {
     if (typeof window !== 'undefined') {
+      try {
+        const mix = JSON.parse(window.localStorage.getItem('rimfront.mix.v1') || '{}');
+        for (const name of ['effects','music','ambience'] as const) {
+          if (Number.isFinite(mix[name])) this.levels[name] = Math.max(0, Math.min(1, mix[name]));
+        }
+        this.muted = mix.muted === true;
+        this.musicMuted = mix.musicMuted === true;
+      } catch { /* Defaults also work without storage. */ }
       this.unlockHandler = () => {
-        this.unlock();
+        if (this.muted || this.isBackgrounded) return;
+        if (this.stalled) this.repairAudio();
+        else this.unlock();
       };
       this.attachUnlockListeners();
 
@@ -142,6 +154,7 @@ class SoundManager {
     }
     window.addEventListener('pointerdown', this.unlockHandler, { passive: true, capture: true });
     window.addEventListener('touchstart', this.unlockHandler, { passive: true, capture: true });
+    window.addEventListener('touchend', this.unlockHandler, { passive: true, capture: true });
     window.addEventListener('keydown', this.unlockHandler, { passive: true, capture: true });
     this.unlockListenersAttached = true;
   }
@@ -152,6 +165,7 @@ class SoundManager {
     }
     window.removeEventListener('pointerdown', this.unlockHandler, { capture: true });
     window.removeEventListener('touchstart', this.unlockHandler, { capture: true });
+    window.removeEventListener('touchend', this.unlockHandler, { capture: true });
     window.removeEventListener('keydown', this.unlockHandler, { capture: true });
     this.unlockListenersAttached = false;
   }
@@ -207,47 +221,187 @@ class SoundManager {
     }
   };
 
-  private suspendForBackground() {
-    this.isBackgrounded = true;
-    this.stopMusicLoop();
-    // Always re-arm gesture unlock so the very next tap after waking recovers audio on iOS/Android
+  private restoreTimer: number | null = null;
+  private foregroundEpoch = 0;
+  private requestPending = false;
+  private unlockedOnce = false;
+  private stalled = false;
+  private notify = new Set<() => void>();
+  private bank: FrontierAudio | null = null;
+  private atmosphere: GainNode | null = null;
+  private nearFire = false;
+  private playedWelcome = false;
+  public levels = { effects: .85, music: .65, ambience: .7 };
+
+  public needsTap = () => this.stalled && !this.muted;
+  public subscribe = (onChange: () => void) => {
+    this.notify.add(onChange);
+    return () => { this.notify.delete(onChange); };
+  };
+
+  private setStalled(next: boolean) {
+    if (this.stalled === next) return;
+    this.stalled = next;
+    for (const cb of this.notify) cb();
+  }
+
+  private storeMix() {
+    try {
+      window.localStorage.setItem('rimfront.mix.v1', JSON.stringify({
+        ...this.levels, muted: this.muted, musicMuted: this.musicMuted,
+      }));
+    } catch { /* Local storage can be unavailable in private mode. */ }
+  }
+
+  public volume(channel: keyof SoundManager['levels'], value: number) {
+    if (!Number.isFinite(value)) return;
+    this.levels[channel] = Math.max(0, Math.min(1, value));
+    this.storeMix();
+    this.syncGains();
+  }
+
+  public setCampfire(active: boolean) {
+    if (this.nearFire === active) return;
+    this.nearFire = active;
+    this.syncScene();
+  }
+
+  private syncScene() {
+    if (!this.bank || this.isBackgrounded || !this.ctx || this.ctx.state !== 'running') return;
+    this.bank.setScene(this.nearFire && this.musicMode === 'peace' && !this.muted,
+      this.musicMode === 'peace' && !this.musicMuted && !this.muted);
+  }
+
+  private clearProbe() {
+    if (this.restoreTimer !== null) window.clearTimeout(this.restoreTimer);
+    this.restoreTimer = null;
+  }
+
+  private active(ctx: AudioContext) {
+    if (ctx !== this.ctx || this.isBackgrounded || this.muted || ctx.state !== 'running') return;
+    this.requestPending = false;
+    this.unlockedOnce = true;
+    this.syncGains();
+    this.ensureRainLoop();
+    this.syncScene();
+    this.ensureMusicLoop();
+    // A browser may report running with a frozen audio clock after an app switch.
+    // Keep listeners armed until the audio clock actually advances.
+    this.probe(ctx);
+  }
+
+  private probe(ctx: AudioContext, second = false) {
+    if (this.restoreTimer !== null || this.isBackgrounded || this.muted) return;
+    const epoch = this.foregroundEpoch;
+    const start = ctx.currentTime;
+    this.restoreTimer = window.setTimeout(() => {
+      this.restoreTimer = null;
+      if (epoch !== this.foregroundEpoch || this.ctx !== ctx || this.isBackgrounded || this.muted) return;
+      if (ctx.state === 'running' && ctx.currentTime > start + .005) {
+        this.requestPending = false;
+        this.detachUnlockListeners();
+        this.setStalled(false);
+        return;
+      }
+      this.attachUnlockListeners();
+      this.requestPending = false;
+      if (second) {
+        this.setStalled(true);
+        this.stopMusicLoop();
+        return;
+      }
+      this.probe(ctx, true);
+      if (ctx.state === 'running') {
+        // One bounded soft reset for a stalled clock. Never create a second
+        // graph without user activation. A suspended promise can hang indefinitely.
+        void ctx.suspend().then(() => {
+          if (epoch === this.foregroundEpoch && ctx === this.ctx && !this.isBackgrounded && !this.muted)
+            this.requestResume(ctx);
+        }).catch(() => {});
+      } else if (this.isCtxPaused(ctx)) {
+        this.requestResume(ctx);
+      }
+    }, second ? 850 : 520);
+  }
+
+  private requestResume(ctx: AudioContext, gesture = false) {
+    if (ctx !== this.ctx || this.isBackgrounded || this.muted) return;
+    if (ctx.state === 'running') { this.active(ctx); return; }
+    if (!this.isCtxPaused(ctx)) return;
     this.attachUnlockListeners();
-    if (this.ctx && this.ctx.state === 'running') {
-      this.ctx.suspend().catch(() => {});
+    this.probe(ctx);
+    if (this.requestPending && !gesture) return;
+    const epoch = this.foregroundEpoch;
+    this.requestPending = true;
+    // Invoke synchronously in the activation event, even after an earlier
+    // attempt without activation is still pending.
+    void ctx.resume().then(() => {
+      if (epoch !== this.foregroundEpoch || ctx !== this.ctx) return;
+      this.requestPending = false;
+      this.active(ctx);
+    }).catch(() => {
+      if (epoch !== this.foregroundEpoch || ctx !== this.ctx) return;
+      this.requestPending = false;
+      if (ctx.state !== 'running') this.attachUnlockListeners();
+    });
+  }
+
+  private suspendForBackground() {
+    if (this.isBackgrounded) return;
+    this.isBackgrounded = true;
+    this.foregroundEpoch++;
+    this.requestPending = false;
+    this.clearProbe();
+    this.stopMusicLoop();
+    this.bank?.clearEffects();
+    this.unlocked = false;
+    this.attachUnlockListeners();
+    if (this.masterGain) {
+      this.masterGain.gain.cancelScheduledValues(this.ctx?.currentTime ?? 0);
+      this.masterGain.gain.value = 0;
     }
+    if (this.ctx?.state === 'running') void this.ctx.suspend().catch(() => {});
   }
 
   private resumeFromBackground() {
     this.isBackgrounded = false;
     if (this.muted) return;
-    if (!this.ctx || (this.ctx.state as string) === 'closed') {
+    const ctx = this.ctx;
+    if (!ctx || (ctx.state as string) === 'closed') {
       this.attachUnlockListeners();
+      if (this.unlockedOnce) this.setStalled(true);
       return;
     }
-    if (this.isCtxPaused(this.ctx)) {
-      // Keep gesture listeners armed until resume actually reaches 'running'
-      this.attachUnlockListeners();
-      this.ctx
-        .resume()
-        .then(() => {
-          if (!this.isBackgrounded && !this.muted && this.ctx && this.ctx.state === 'running') {
-            this.detachUnlockListeners();
-            this.ensureMusicLoop();
-            this.ensureRainLoop();
-            this.syncGains();
-          }
-        })
-        .catch(() => {
-          this.attachUnlockListeners();
-        });
-    } else if (this.ctx.state === 'running') {
-      this.ensureMusicLoop();
-      this.ensureRainLoop();
-      this.syncGains();
+    this.requestResume(ctx);
+  }
+
+  private lastRepair = -Infinity;
+
+  public repairAudio(): boolean {
+    if (this.muted || this.isBackgrounded) return false;
+    // Pointer capture and the settings button may receive the same tap.
+    const now = performance.now();
+    if (!this.stalled && this.ctx && now - this.lastRepair < 300) return this.unlock();
+    this.lastRepair = now;
+    const previous = this.ctx;
+    if (previous) {
+      previous.onstatechange = null;
+      this.masterGain?.disconnect();
+      this.resetGraphRefs();
+      if ((previous.state as string) !== 'closed') void previous.close().catch(() => {});
     }
+    this.setStalled(false);
+    return this.unlock();
   }
 
   private resetGraphRefs() {
+    this.foregroundEpoch++;
+    this.requestPending = false;
+    this.clearProbe();
+    this.playedWelcome ||= this.bank?.playedTheme ?? false;
+    this.bank?.dispose();
+    this.bank = null;
+    this.atmosphere = null;
     this.stopMusicLoop();
     this.ctx = null;
     this.masterGain = null;
@@ -258,7 +412,6 @@ class SoundManager {
     this.rainSource = null;
     this.noiseBuffer = null;
     this.unlocked = false;
-    this.lastRampTime = -1;
   }
 
   private initGraph(): AudioContext | null {
@@ -281,14 +434,17 @@ class SoundManager {
         if (st === 'closed') {
           this.resetGraphRefs();
           this.attachUnlockListeners();
+          if (this.unlockedOnce && !this.muted && !this.isBackgrounded) this.setStalled(true);
         } else if (st !== 'running') {
-          // Immediately re-arm tap/key unlock so the user's next tap silently revives sound
+          this.stopMusicLoop();
           this.attachUnlockListeners();
-        } else if (!this.isBackgrounded && !this.muted) {
-          this.detachUnlockListeners();
-          this.ensureMusicLoop();
-          this.ensureRainLoop();
-          this.syncGains();
+          if (!this.isBackgrounded && !this.muted && this.unlockedOnce && !this.stalled)
+            this.requestResume(ctx);
+        } else if (this.isBackgrounded) {
+          // A pending resume may complete after pagehide.
+          void ctx.suspend().catch(() => {});
+        } else {
+          this.active(ctx);
         }
       };
 
@@ -303,10 +459,10 @@ class SoundManager {
       this.masterGain.gain.value = this.muted ? 0 : 0.85;
 
       this.sfxGain = ctx.createGain();
-      this.sfxGain.gain.value = 0.92;
+      this.sfxGain.gain.value = this.levels.effects;
 
       this.musicGain = ctx.createGain();
-      this.musicGain.gain.value = this.musicMuted ? 0 : 0.42;
+      this.musicGain.gain.value = this.musicMuted ? 0 : .65 * this.levels.music;
 
       // Dedicated per-mode sub-buses allow click-free crossfades between soundtrack states
       this.modeGains = {
@@ -325,7 +481,12 @@ class SoundManager {
 
       this.sfxGain.connect(compressor);
       this.musicGain.connect(compressor);
-      this.rainGain.connect(compressor);
+      this.atmosphere = ctx.createGain();
+      this.atmosphere.gain.value = this.levels.ambience;
+      this.rainGain.connect(this.atmosphere);
+      this.atmosphere.connect(compressor);
+      this.bank = new FrontierAudio(ctx, this.sfxGain, this.musicGain, this.atmosphere);
+      this.bank.playedTheme = this.playedWelcome;
       compressor.connect(this.masterGain);
       this.masterGain.connect(ctx.destination);
 
@@ -341,7 +502,19 @@ class SoundManager {
   }
 
   public unlock(): boolean {
-    const ctx = this.initGraph();
+    if (this.muted || this.isBackgrounded) return false;
+    if (this.stalled) return this.repairAudio();
+    if (this.unlocked && this.ctx?.state === 'running' && this.unlockedOnce) return true;
+    let ctx: AudioContext | null;
+    try { ctx = this.initGraph(); }
+    catch {
+      const partial = this.ctx;
+      this.resetGraphRefs();
+      if (partial) void partial.close().catch(() => {});
+      this.attachUnlockListeners();
+      this.setStalled(true);
+      return false;
+    }
     if (!ctx) return false;
 
     if (!this.unlocked) {
@@ -358,56 +531,42 @@ class SoundManager {
       }
     }
 
-    if (this.isCtxPaused(ctx) && !this.isBackgrounded) {
-      ctx
-        .resume()
-        .then(() => {
-          if (this.ctx && this.ctx.state === 'running' && this.unlocked) {
-            this.detachUnlockListeners();
-          }
-          if (!this.isBackgrounded && !this.muted) {
-            this.ensureMusicLoop();
-            this.ensureRainLoop();
-            this.syncGains();
-          }
-        })
-        .catch(() => {
-          this.attachUnlockListeners();
-        });
-    }
-
-    if (ctx.state === 'running' && this.unlocked) {
-      this.detachUnlockListeners();
-    } else {
-      this.attachUnlockListeners();
-    }
-
-    if (!this.isBackgrounded) {
-      this.ensureMusicLoop();
-      this.ensureRainLoop();
-    }
-    this.syncGains();
-    return ctx.state === 'running' || this.unlocked;
+    this.requestResume(ctx, true);
+    return ctx.state === 'running';
   }
 
   public isAudioRunning(): boolean {
-    return Boolean(this.ctx && this.ctx.state === 'running');
+    return Boolean(this.ctx && this.ctx.state === 'running' && !this.stalled && !this.muted && !this.isBackgrounded);
   }
 
   public setMuted(m: boolean) {
     this.muted = m;
-    if (!m && !this.isBackgrounded) {
+    this.storeMix();
+    if (m) {
+      this.foregroundEpoch++;
+      this.requestPending = false;
+      this.clearProbe();
+      this.setStalled(false);
+      this.stopMusicLoop();
+      this.bank?.clearEffects();
+      this.unlocked = false;
+    } else {
       this.unlock();
     }
     this.syncGains();
+    this.syncScene();
   }
 
   public setMusicMuted(m: boolean) {
     this.musicMuted = m;
-    if (!m && !this.muted && !this.isBackgrounded) {
+    this.storeMix();
+    if (m) this.stopMusicLoop();
+    else if (!this.muted && !this.isBackgrounded) {
       this.unlock();
+      if (this.isAudioRunning()) this.ensureMusicLoop();
     }
     this.syncGains();
+    this.syncScene();
   }
 
   public setMusicMode(mode: MusicMode) {
@@ -415,6 +574,7 @@ class SoundManager {
     this.musicMode = mode;
     this.stepIdx = 0;
     this.syncMusicModeGains();
+    this.syncScene();
   }
 
   public setRaining(raining: boolean) {
@@ -422,7 +582,7 @@ class SoundManager {
     if (this.isRaining === raining) return;
     this.isRaining = raining;
     if (this.ctx && this.rainGain) {
-      const target = !this.muted && !this.musicMuted && raining ? 0.14 : 0;
+      const target = raining ? 0.14 : 0;
       this.rampParam(this.rainGain.gain, target, 0.45);
     }
   }
@@ -438,16 +598,11 @@ class SoundManager {
 
   private syncGains() {
     if (!this.ctx || !this.masterGain || !this.musicGain || !this.rainGain) return;
-    const now = this.ctx.currentTime;
-    if (Math.abs(now - this.lastRampTime) < 0.015) return;
-    this.lastRampTime = now;
-    this.rampParam(this.masterGain.gain, this.muted ? 0 : 0.85, 0.04);
-    this.rampParam(this.musicGain.gain, this.musicMuted ? 0 : 0.42, 0.08);
-    this.rampParam(
-      this.rainGain.gain,
-      !this.muted && !this.musicMuted && this.isRaining ? 0.14 : 0,
-      0.35
-    );
+    this.rampParam(this.masterGain.gain, this.muted || this.isBackgrounded ? 0 : 0.85, 0.04);
+    this.rampParam(this.musicGain.gain, this.musicMuted ? 0 : .65 * this.levels.music, 0.08);
+    if (this.sfxGain) this.rampParam(this.sfxGain.gain, this.levels.effects, 0.04);
+    if (this.atmosphere) this.rampParam(this.atmosphere.gain, this.levels.ambience, 0.08);
+    this.rampParam(this.rainGain.gain, this.isRaining ? .14 : 0, .35);
     this.syncMusicModeGains();
   }
 
@@ -478,7 +633,7 @@ class SoundManager {
   }
 
   private ensureMusicLoop() {
-    if (this.musicTimer !== null || this.isBackgrounded || typeof window === 'undefined') return;
+    if (this.muted || this.musicMuted || this.musicTimer !== null || this.isBackgrounded || typeof window === 'undefined') return;
     // Play an immediate gentle opening note shortly after unlock
     this.tickMusic();
     this.musicTimer = window.setInterval(() => {
@@ -637,6 +792,7 @@ class SoundManager {
   }
 
   private tickMusic() {
+    if (this.bank?.playingWelcome || this.stalled) return;
     if (this.muted || this.musicMuted || this.isBackgrounded || !this.ctx) {
       return;
     }
@@ -806,35 +962,24 @@ class SoundManager {
     if (cooldown > 0 && nowMs - lastMs < cooldown) {
       return;
     }
-    this.lastPlayedMs[type] = nowMs;
-
-    const ctx = this.initGraph();
-    if (!ctx) return;
-    if (this.isCtxPaused(ctx)) {
+    const ctx = this.ctx;
+    if (!ctx || this.stalled || ctx.state !== 'running') {
       this.attachUnlockListeners();
-      ctx
-        .resume()
-        .then(() => {
-          if (this.ctx && this.ctx.state === 'running') {
-            if (this.unlocked) this.detachUnlockListeners();
-            if (!this.isBackgrounded && !this.muted) {
-              this.ensureMusicLoop();
-              this.ensureRainLoop();
-              this.syncGains();
-            }
-          }
-        })
-        .catch(() => {
-          this.attachUnlockListeners();
-        });
-    } else if (ctx.state === 'running' && !this.musicMuted && this.musicTimer === null) {
-      this.ensureMusicLoop();
-      this.ensureRainLoop();
+      return;
     }
+    this.lastPlayedMs[type] = nowMs;
     const now = ctx.currentTime;
     const p = PITCH_RANDOMIZED_SFX.has(type) ? 1 + (Math.random() * 2 - 1) * 0.07 : 1;
     try {
-
+    // The reply motif or a distress call gets a brief gap in the music.
+    // Volume changes cancel this automation in syncGains.
+    if ((type === 'signal' || type === 'downed' || type === 'alert') &&
+        this.musicGain && !this.musicMuted && this.levels.effects > 0) {
+      const base = this.levels.music * .65;
+      this.rampParam(this.musicGain.gain, base * .42, .035);
+      this.musicGain.gain.setTargetAtTime(base, now + (type === 'signal' ? 1.5 : .55), .36);
+    }
+    if (this.bank?.play(type, p)) return;
     switch (type) {
       case 'click':
         this.playTone(now, 'triangle', 680, 340, 0.045, 0.22);
@@ -855,6 +1000,7 @@ class SoundManager {
         this.playNoiseBurst(now, 0.06, 'bandpass', 720 * p, 0.26, 1.4);
         break;
 
+      case 'wrench':
       case 'mine':
         // Metallic pickaxe clang + stone chip
         this.playTone(now, 'triangle', 1420 * p, 980 * p, 0.09, 0.18);
@@ -921,6 +1067,7 @@ class SoundManager {
         this.playTone(now, 'sawtooth', 440, 415, 0.24, 0.3, 0.3);
         break;
 
+      case 'bandage':
       case 'good':
         // Warm frontier major strum
         this.playTone(now, 'triangle', 440, 440, 0.22, 0.22);
@@ -938,6 +1085,7 @@ class SoundManager {
         this.playNoiseBurst(now + 0.165, 0.04, 'highpass', 3600, 0.05);
         break;
 
+      case 'signal':
       case 'milestone':
         // Warm celebratory colony achievement flourish
         this.playTone(now, 'triangle', 293.66, 293.66, 0.42, 0.22);
@@ -969,6 +1117,7 @@ class SoundManager {
         this.playTone(now, 'sawtooth', 480, 62, 0.16, 0.32);
         break;
 
+      case 'bark':
       case 'nuzzle':
         this.playTone(now, 'sine', 440, 660, 0.11, 0.2);
         this.playTone(now, 'sine', 660, 784, 0.1, 0.16, 0.08);

@@ -1,3 +1,4 @@
+import { isResting } from './rest';
 import type { Pawn } from '../types';
 import { isAtCamp } from './journey';
 
@@ -66,7 +67,7 @@ export function resolveExpression(
   }
 
   // Sleeping takes precedence over mild discomfort
-  if (jobType === 'sleep') {
+  if (isResting(pawn)) {
     return 'sleeping';
   }
 

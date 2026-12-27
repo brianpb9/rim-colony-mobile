@@ -1,3 +1,4 @@
+import { restJobLabel } from '../game/character/rest';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -1030,7 +1031,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                           </div>
                           <div className="text-[11px] text-[#AEC0C1] rf-nums truncate">
                             {WEAPONS[pawn.weapon].name} · HP {Math.ceil(pawn.hp)}/{pawn.maxHp} ·
-                            Mood {Math.round(pawn.mood)}% · {pawn.job.label}
+                            Mood {Math.round(pawn.mood)}% · {restJobLabel(pawn)}
                           </div>
                         </div>
                       </div>

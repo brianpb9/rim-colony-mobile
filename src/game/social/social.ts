@@ -71,7 +71,7 @@ export function setSpeechBubble(
 export function addPawnMemory(
   state: GameState,
   pawn: Pawn,
-  entry: Omit<PawnMemory, 'id' | 'day' | 'expiresAt' | 'opinionDelta'> & {
+  entry: Omit<PawnMemory, 'id' | 'day' | 'hour' | 'expiresAt' | 'opinionDelta'> & {
     opinionDelta?: number;
     durationSec?: number;
   }
@@ -84,6 +84,7 @@ export function addPawnMemory(
     ...(entry.place ? { place: entry.place } : {}),
     kind: entry.kind,
     day: state.day,
+    hour: state.hour,
     otherId: entry.otherId,
     otherName: entry.otherName,
     moodDelta: entry.moodDelta,

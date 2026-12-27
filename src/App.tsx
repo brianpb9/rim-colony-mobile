@@ -1,3 +1,5 @@
+import { MixSettings } from './components/MixSettings';
+import { isResting } from './game/character/rest';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -210,7 +212,9 @@ function buildWelcomeBackDelta(st: GameState): string {
   } else if (activeExp) {
     leadPart = ` Active expedition: ${activeExp.nodeName}.`;
   } else if (fl?.enabled && fl.stage !== 'skipped') {
-    if (fl.riverWatch?.phase === 'answered') {
+    if (fl.riverWatch?.welcome === 'pending') {
+      leadPart = ` Two meals are set aside for ${fl.missingFriendName ?? 'the new medic'}. The crew is waiting to meet at camp.`;
+    } else if (fl.riverWatch?.phase === 'answered') {
       leadPart = ` Open lead: ${fl.missingFriendName ?? 'Traveler'} answered at the river.`;
     } else if (fl.stage === 'aftermath_open' && !fl.riverLeadAction) {
       leadPart = ' Open lead: River lantern sighting awaits your call.';
@@ -233,8 +237,9 @@ function buildWelcomeBackDelta(st: GameState): string {
 export function App() {
   const [started, setStarted] = useState(false);
   const [, setUiTick] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [musicMuted, setMusicMuted] = useState(false);
+  const [muted, setMuted] = useState(sound.muted);
+  const [musicMuted, setMusicMuted] = useState(sound.musicMuted);
+  const audioStalled = React.useSyncExternalStore(sound.subscribe, sound.needsTap, sound.needsTap);
   const [settings, setSettings] = useState<UiSettings>(loadUiSettings);
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1024,
@@ -478,6 +483,7 @@ export function App() {
     let lastTime = performance.now();
     let uiAccum = 0;
     let saveAccum = 0;
+    let nextFireCheck = 0;
 
     const tick = (now: number) => {
       const rawDt = Math.min(0.08, Math.max(0.001, (now - lastTime) / 1000));
@@ -514,6 +520,10 @@ export function App() {
         );
         sound.setMusicMode(hasHostiles ? 'combat' : hasCrisis || st.weather.type === 'solar_flare' ? 'tension' : 'peace');
         sound.setRaining(st.weather.type === 'rain');
+        if (now >= nextFireCheck) {
+          nextFireCheck = now + 1000;
+          sound.setCampfire((st.hour >= 18 || st.hour < 6) && hasBuiltStructure(st, 'campfire'));
+        }
 
         // Archive legacy once on Victory / Game Over
         if ((st.victory || st.gameOver) && archivedEndRef.current !== st.colonyId) {
@@ -951,6 +961,13 @@ export function App() {
 
   return (
     <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#11191C] text-[#F1EDE2] select-none">
+      {audioStalled && !muted && !settingsOpen && (
+        <button type="button" aria-live="polite"
+          onClick={() => { if (sound.needsTap()) sound.repairAudio(); }}
+          className="fixed z-30 top-[30%] left-1/2 -translate-x-1/2 min-h-[44px] whitespace-nowrap rim-btn-brass rounded-xl px-4 text-sm font-bold shadow-lg">
+          Tap to restore sound
+        </button>
+      )}
       {/* FULL-BLEED GAME WORLD CANVAS */}
       <GameCanvas
         stateRef={stateRef}
@@ -1549,7 +1566,7 @@ export function App() {
                     <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#E8AD55] text-[#11191C] flex items-center justify-center border border-[#11191C]">
                       <Swords className="w-2.5 h-2.5" />
                     </span>
-                  ) : p.job.type === 'sleep' ? (
+                  ) : isResting(p) ? (
                     <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#65B5CE] text-[#11191C] text-[10px] font-bold flex items-center justify-center border border-[#11191C]">
                       z
                     </span>
@@ -1774,7 +1791,7 @@ export function App() {
               if (fl.riverLeadPos) jumpToTile(fl.riverLeadPos.x, fl.riverLeadPos.y);
             }}
             className="pointer-events-auto min-h-[44px] rounded-xl rim-panel-warm px-3 text-xs text-[#E8AD55]">
-            {fl.missingFriendName} · River watch · {Math.max(0, (fl.riverWatch.replyAt - state.gameTime) * 24 / SECONDS_PER_DAY).toFixed(1)}h
+            {fl.missingFriendName} · River watch · {fl.riverWatch.replyAt <= state.gameTime ? 'Waiting for a lookout' : ((fl.riverWatch.replyAt - state.gameTime) * 24 / SECONDS_PER_DAY).toFixed(1) + 'h'}
           </button>
         )}
         {/* FIRST LIGHT COMPACT NON-BLOCKING STORY CHIP (Lifts smoothly above Inspector/Tactical/Dock) */}
@@ -2416,6 +2433,7 @@ export function App() {
                     <div className="flex-1 text-xs leading-snug text-[#F1EDE2]">
                       <strong className="text-[#E8AD55]">{fl.riverLeadSummary}</strong>
                       <p>“I can tend wounds here, or mark the way upriver.”</p>
+                      {!riverWitness(state) && <p className="text-[#E8AD55]">Waiting for an awake crew member at camp.</p>}
                     </div>
                     <button type="button" aria-label="Decide later" onClick={() => setStoryChipCollapsed(true)}
                       className="min-w-[44px] min-h-[44px] grid place-items-center text-[#AEC0C1]"><X className="w-4 h-4"/></button>
@@ -2424,7 +2442,7 @@ export function App() {
                     <button type="button" data-testid="river-welcome" disabled={state.resources.meal < 2 || !riverWitness(state)}
                       onClick={() => endRiver('welcomed')}
                       className="flex-1 min-h-[44px] rounded-xl rim-btn-brass text-xs font-bold px-2 disabled:opacity-50">
-                      Invite {fl.missingFriendName} · 2 meals · needs a bed
+                      Invite {fl.missingFriendName} · Set aside 2 meals · needs a bed
                     </button>
                     <button type="button" data-testid="river-trail" disabled={!riverWitness(state)}
                       onClick={() => endRiver('trail')}
@@ -3415,7 +3433,7 @@ export function App() {
       {/* SETTINGS & ACCESSIBILITY MODAL */}
       {settingsOpen && (
         <div className="fixed inset-0 z-40 bg-black/65 flex items-center justify-center p-3">
-          <div className="w-full max-w-md rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rim-panel rounded-2xl p-4 shadow-2xl space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="rim-display text-lg font-bold text-[#E8AD55]">SETTINGS & ACCESSIBILITY</h2>
               <button
@@ -3429,7 +3447,7 @@ export function App() {
 
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between bg-[#11191C]/70 rounded-xl px-3 py-2.5">
-                <span className="font-semibold">Sound Effects</span>
+                <span className="font-semibold">Master audio</span>
                 <button
                   type="button"
                   onClick={handleToggleMute}
@@ -3450,6 +3468,7 @@ export function App() {
                   <span>{musicMuted ? 'Off' : 'On'}</span>
                 </button>
               </div>
+              <MixSettings muted={muted} />
               {(
                 [
                   { key: 'showMinimap', label: 'Show Tactical Minimap' },

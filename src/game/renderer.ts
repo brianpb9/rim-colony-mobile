@@ -1,3 +1,6 @@
+import { readyToHarvest } from './harvest';
+import { drawWildlife } from './character/wildlife';
+import { isResting, restJobLabel } from './character/rest';
 import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
@@ -1131,7 +1134,7 @@ function drawNatural(
     ctx.fill();
 
     // Plump ruby berry clusters with specular shine dots
-    if (tile.cropGrowth > 0.5) {
+    if (readyToHarvest(tile)) {
       ctx.fillStyle = '#b91c1c';
       ctx.beginPath();
       ctx.arc(cx - 4.8 + sway, cy - 0.5, 2.5, 0, Math.PI * 2);
@@ -1159,7 +1162,7 @@ function drawNatural(
     const g = tile.cropGrowth;
     const stalkH = 5 + g * 12;
     const sway = reducedMotion || lowPerf ? 0 : Math.sin(animTime * 2.2 + tile.x * 0.8 + tile.y) * 1.4;
-    const ripe = g >= 0.94;
+    const ripe = readyToHarvest(tile);
     ctx.strokeStyle = ripe ? '#eab308' : g > 0.5 ? '#4ade80' : '#86efac';
     ctx.lineWidth = 2;
     for (let i = 0; i < 4; i++) {
@@ -3396,7 +3399,7 @@ function drawPawnBody(
 ) {
   const px = pawn.x * TILE_SIZE;
   const py = pawn.y * TILE_SIZE;
-  const isSleeping = pawn.job.type === 'sleep' && !pawn.downed && !pawn.dead;
+  const isSleeping = isResting(pawn);
   const isWorking =
     !pawn.downed &&
     !pawn.dead &&
@@ -3458,7 +3461,7 @@ function drawPawnBody(
   const underTile =
     ty >= 0 && ty < state.height && tx >= 0 && tx < state.width ? state.tiles[ty][tx] : null;
   const sleepingBedType =
-    isSleeping &&
+    isSleeping && pawn.job.targetX !== undefined &&
     underTile?.structure &&
     (underTile.structure.type === 'bed' ||
       underTile.structure.type === 'med_bed' ||
@@ -3687,35 +3690,8 @@ function drawPawnBody(
       }
       ctx.restore();
     }
-  } else if (pawn.faction === 'animal') {
-    ctx.fillStyle = pawn.shirtColor;
-    ctx.beginPath();
-    ctx.ellipse(0, bob, 11, 7, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#1e293b';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-    ctx.fillStyle = '#ef4444';
-    ctx.beginPath();
-    ctx.arc(7, -2 + bob, 2, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (pawn.faction === 'wildlife') {
-    ctx.fillStyle = '#b47b48';
-    ctx.beginPath();
-    ctx.ellipse(0, 1 + bob, 11, 6.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#925e32';
-    ctx.beginPath();
-    ctx.arc(8, -4 + bob, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#fde68a';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(8, -8 + bob);
-    ctx.lineTo(12, -13 + bob);
-    ctx.moveTo(7, -8 + bob);
-    ctx.lineTo(4, -13 + bob);
-    ctx.stroke();
+  } else if (pawn.faction === 'animal' || pawn.faction === 'wildlife') {
+    drawWildlife(ctx, pawn, animTime, reducedMotion || lowPerf);
   } else {
     // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn)
     const app = getPawnAppearance(pawn);
@@ -4173,10 +4149,10 @@ function drawScreenPawnLabels(
       pawn.faction === 'colony' &&
       !pawn.downed &&
       !pawn.drafted &&
-      pawn.job.type !== 'idle' &&
-      pawn.job.label
+      pawn.job.type !== 'idle'
     ) {
-      jobText = pawn.job.label.length > 16 ? pawn.job.label.slice(0, 15) + '…' : pawn.job.label;
+      const label = restJobLabel(pawn);
+      jobText = label.length > 16 ? label.slice(0, 15) + '…' : label;
     }
 
     ctx.font = '600 10px Inter, sans-serif';
@@ -4376,7 +4352,7 @@ function isTileValidForTool(
     if (tool.action === 'chop') return tile.natural === 'tree';
     if (tool.action === 'mine') return tile.natural === 'rock' || tile.natural === 'steel_ore';
     if (tool.action === 'harvest') {
-      return tile.natural === 'berry_bush' || tile.natural === 'crop_rice';
+      return readyToHarvest(tile);
     }
     if (tool.action === 'deconstruct') return Boolean(tile.structure);
     if (tool.action === 'cancel') return tile.designation !== 'none' || Boolean(tile.blueprint);
