@@ -127,6 +127,44 @@ import {
   type MechanizedAgriUnit,
   type MechanizedFarmingOutput,
 } from '../game/systems/architecturalEvolution';
+import {
+  ALLIED_CALL_GOODWILL_COST,
+  ALLIED_CALL_SILVER_FEE,
+  ALLIED_FACTION_MIN_GOODWILL,
+  CHEMFUEL_PER_TILE,
+  COMMS_CONSOLE_POWER_W,
+  ORBITAL_ITEM_CATALOG,
+  ORBITAL_ITEM_IDS,
+  ORBITAL_SHIP_ARCHETYPE_SPECS,
+  ORBITAL_TRADE_BEACON_POWER_W,
+  ORBITAL_TRADE_BEACON_RADIUS,
+  POD_LAUNCHER_MAX_FUEL,
+  POD_LAUNCHER_MAX_RANGE_TILES,
+  TRANSPORT_POD_MAX_MASS_KG,
+  calculateCargoSilverValue,
+  calculatePodFuelCost,
+  calculatePodPayloadMassKg,
+  callAlliedFaction,
+  createInitialCommsOrbitalPodsState,
+  executeOrbitalTrade,
+  getOrbitalItemPrices,
+  getPoweredBeacons,
+  getTotalCommsPowerDrawW,
+  hailOrbitalShip,
+  hasPoweredCommsConsole,
+  isShipInOrbit,
+  launchTransportPod,
+  type AlliedCallPurpose,
+  type AlliedPaymentMethod,
+  type ColonyResourceMap,
+  type CommsChronicleCategory,
+  type CommsOrbitalPodsState,
+  type OrbitalItemId,
+  type OrbitalShipArchetype,
+  type PodColonistPassenger,
+  type PodMissionKind,
+  type StockpileTile,
+} from '../game/systems/commsOrbitalPods';
 import { FrontierSculpture, GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
@@ -2618,6 +2656,10 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
+  const [orbitalFeedback, setOrbitalFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -2631,6 +2673,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const machineVm = buildMachineMaintenanceUiViewModel(state);
   const powerGridVm = buildPowerGridUiViewModel(state);
   const wave32Vm = buildWave32TechBooksLabViewModel(state);
+  const wave37Vm = buildWave37OrbitalPodsViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -3659,6 +3702,44 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Wave 37 Track 2: Orbital Trade Ships, Comms Console & Chemfuel Transport Pods */}
+              <Wave37OrbitalPodsSection
+                vm={wave37Vm}
+                feedback={orbitalFeedback}
+                onHailShip={() => {
+                  const res = hailWave37OrbitalShipAction(state);
+                  setOrbitalFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+                onOrbitalTrade={(side, itemId) => {
+                  const res = executeWave37OrbitalTradeAction(state, side, itemId, 1);
+                  setOrbitalFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+                onCallAlliedFaction={(factionId, purpose, paymentMethod) => {
+                  const res = callWave37AlliedFactionAction(state, factionId, purpose, paymentMethod);
+                  setOrbitalFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+                onLaunchTransportPod={(kind) => {
+                  const res = launchWave37TransportPodAction(state, kind);
+                  setOrbitalFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+              />
             </div>
           )}
 
@@ -5078,6 +5159,1268 @@ export const Wave32TechBooksLabSection: React.FC<Wave32TechBooksLabSectionProps>
             ))}
           </div>
         </div>
+      </section>
+    </div>
+  );
+};
+
+// ============================================================================
+// WAVE 37 TRACK 2: ORBITAL TRADE SHIPS, COMMS CONSOLE & TRANSPORT PODS UI
+// ============================================================================
+
+export interface Wave37OrbitalShipView {
+  id: string;
+  name: string;
+  archetype: OrbitalShipArchetype;
+  archetypeLabel: string;
+  arrivalDay: number;
+  departureDay: number;
+  daysRemaining: number;
+  daysRemainingLabel: string;
+  silverReserve: number;
+  hailed: boolean;
+  canHail: boolean;
+  hailDisabledReason: string | null;
+}
+
+export interface Wave37OrbitalOfferView {
+  itemId: OrbitalItemId;
+  label: string;
+  shipStock: number;
+  colonyOwned: number;
+  buyPrice: number;
+  sellPrice: number;
+  spreadSilver: number;
+  zeroArbitrageValid: boolean;
+  canBuy: boolean;
+  buyDisabledReason: string | null;
+  canSell: boolean;
+  sellDisabledReason: string | null;
+}
+
+export interface Wave37AlliedFactionView {
+  id: string;
+  name: string;
+  goodwill: number;
+  isAllied: boolean;
+  cooldownDaysLeft: number;
+  statusLabel: string;
+  canCallGoodwill: boolean;
+  goodwillDisabledReason: string | null;
+  canCallSilver: boolean;
+  silverDisabledReason: string | null;
+}
+
+export interface Wave37PodMissionPresetView {
+  kind: PodMissionKind;
+  label: string;
+  badge: string;
+  summary: string;
+  targetId: string;
+  targetName: string;
+  distanceTiles: number;
+  fuelCost: number;
+  payloadMassKg: number;
+  cargoSummary: string;
+  canLaunch: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave37OrbitalPodsViewModel {
+  day: number;
+  campaignLocked: boolean;
+  fromLiveExpansion: boolean;
+  gridPowered: boolean;
+  commsConsole: {
+    count: number;
+    powered: boolean;
+    powerW: number;
+    statusLabel: string;
+  };
+  orbitalBeacon: {
+    count: number;
+    powered: boolean;
+    powerW: number;
+    radius: number;
+    statusLabel: string;
+  };
+  totalCommsPowerDrawW: number;
+  negotiatorName: string;
+  negotiatorSocial: number;
+  colonySilver: number;
+  colonyChemfuel: number;
+  ship: Wave37OrbitalShipView | null;
+  nextShipArrivalDay: number;
+  daysUntilNextShip: number;
+  shipHeadline: string;
+  shipSubtext: string;
+  offers: Wave37OrbitalOfferView[];
+  alliedCall: {
+    goodwillCost: number;
+    silverFee: number;
+    minGoodwill: number;
+    factions: Wave37AlliedFactionView[];
+  };
+  transportPods: {
+    chemfuelPerTile: number;
+    maxFuel: number;
+    maxRangeTiles: number;
+    maxMassKg: number;
+    launcherCount: number;
+    readyLauncherCount: number;
+    primaryLauncherUid: string | null;
+    primaryLauncherFuel: number;
+    maxReachableTiles: number;
+    missions: Wave37PodMissionPresetView[];
+  };
+  recentChronicle: Array<{
+    day: number;
+    categoryLabel: string;
+    text: string;
+  }>;
+}
+
+export interface Wave37OrbitalActionResult {
+  ok: boolean;
+  message: string;
+}
+
+const WAVE37_CHRONICLE_CATEGORY_LABELS: Record<CommsChronicleCategory, string> = {
+  comms: 'Comms',
+  orbital_trade: 'Orbital Trade',
+  diplomacy: 'Diplomacy',
+  transport_pod: 'Transport Pod',
+  infrastructure: 'Infrastructure',
+};
+
+const WAVE37_COLONY_RESOURCE_KEYS: readonly OrbitalItemId[] = [
+  'wood',
+  'stone',
+  'steel',
+  'raw_food',
+  'meal',
+  'chemfuel',
+  'component',
+  'medicine',
+];
+
+function readWave37CommsOrbitalReadOnly(state: GameState): {
+  comms: CommsOrbitalPodsState;
+  fromLiveExpansion: boolean;
+} {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const living = (
+    state as { livingExpansion?: { commsOrbital?: CommsOrbitalPodsState } } | null | undefined
+  )?.livingExpansion;
+  const candidate = living?.commsOrbital;
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    Array.isArray(candidate.structures) &&
+    Array.isArray(candidate.factions)
+  ) {
+    return { comms: candidate, fromLiveExpansion: true };
+  }
+  const seed = Math.max(
+    1,
+    Math.floor((state as { seed?: number } | null | undefined)?.seed ?? 1337)
+  );
+  return {
+    comms: createInitialCommsOrbitalPodsState({ day, seed }),
+    fromLiveExpansion: false,
+  };
+}
+
+function isWave37GridPoweredReadOnly(state: GameState): boolean {
+  const hasFullGrid = Boolean(
+    Array.isArray(state?.tiles) &&
+      state.tiles.length > 0 &&
+      (state.width ?? 0) > 0 &&
+      (state.height ?? 0) > 0 &&
+      state?.resources &&
+      state?.weather
+  );
+  if (hasFullGrid) {
+    return getColonyPower(state).powered;
+  }
+  return Boolean((state?.batteryCharge ?? 0) > 0);
+}
+
+function readWave37ResourceQty(state: GameState, itemId: OrbitalItemId): number {
+  const bag = state?.resources as Record<string, number | undefined> | undefined;
+  if (!bag) return 0;
+  const val = bag[itemId];
+  return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+}
+
+function readWave37ColonySilver(state: GameState): number {
+  const val = state?.resources?.silver;
+  return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+}
+
+function getWave37NegotiatorReadOnly(state: GameState): { name: string; social: number } {
+  const pawns = Array.isArray(state?.pawns)
+    ? state.pawns.filter(
+        (p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+      )
+    : [];
+  if (pawns.length === 0) return { name: 'Colony Steward', social: 5 };
+  const readScore = (p: (typeof pawns)[number]): number => {
+    const raw =
+      (p.skills as { social?: number; intellectual?: number } | undefined)?.social ??
+      p.skills?.intellectual ??
+      5;
+    return Math.max(0, Math.min(20, Math.floor(raw)));
+  };
+  let best = pawns[0];
+  let bestSocial = readScore(best);
+  for (let i = 1; i < pawns.length; i += 1) {
+    const social = readScore(pawns[i]);
+    if (social > bestSocial) {
+      best = pawns[i];
+      bestSocial = social;
+    }
+  }
+  return { name: best.name || 'Colony Steward', social: bestSocial };
+}
+
+function getWave37AssaultColonistReadOnly(state: GameState): PodColonistPassenger | null {
+  const pawns = Array.isArray(state?.pawns)
+    ? state.pawns.filter(
+        (p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+      )
+    : [];
+  if (pawns.length === 0) return null;
+  let best = pawns[0];
+  let bestCombat = Math.max(
+    Math.floor(best.skills?.shooting ?? 0),
+    Math.floor(best.skills?.melee ?? 0)
+  );
+  for (let i = 1; i < pawns.length; i += 1) {
+    const score = Math.max(
+      Math.floor(pawns[i].skills?.shooting ?? 0),
+      Math.floor(pawns[i].skills?.melee ?? 0)
+    );
+    if (score > bestCombat) {
+      best = pawns[i];
+      bestCombat = score;
+    }
+  }
+  return {
+    colonistId: best.id,
+    colonistName: best.name || 'Frontier Trooper',
+    gearMassKg: 12,
+    weaponId: best.weapon,
+    combatRating: bestCombat,
+  };
+}
+
+function buildWave37ColonyResourceMap(state: GameState): ColonyResourceMap {
+  const bag: ColonyResourceMap = {
+    silver: readWave37ColonySilver(state),
+  };
+  for (const key of WAVE37_COLONY_RESOURCE_KEYS) {
+    const qty = readWave37ResourceQty(state, key);
+    if (qty > 0) bag[key] = qty;
+  }
+  return bag;
+}
+
+function resolveWave37PodMissionSpec(
+  state: GameState,
+  comms: CommsOrbitalPodsState,
+  kind: PodMissionKind
+): {
+  targetId: string;
+  targetName: string;
+  distanceTiles: number;
+  cargo?: Partial<Record<OrbitalItemId, number>>;
+  silver?: number;
+  colonist?: PodColonistPassenger | null;
+  cargoSummary: string;
+  payloadReady: boolean;
+  payloadMissingReason: string | null;
+} {
+  if (kind === 'gift_pod') {
+    const target =
+      comms.factions.find((f) => f.goodwill < ALLIED_FACTION_MIN_GOODWILL) ??
+      comms.factions[0] ?? { id: 'outlander_union', name: 'Outlander Union', goodwill: 50 };
+    const steelQty = readWave37ResourceQty(state, 'steel');
+    const silverQty = readWave37ColonySilver(state);
+    if (steelQty >= 10) {
+      return {
+        targetId: target.id,
+        targetName: target.name,
+        distanceTiles: 12,
+        cargo: { steel: 10 },
+        cargoSummary: '10 Steel (50 Silver value)',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    if (silverQty >= 25) {
+      return {
+        targetId: target.id,
+        targetName: target.name,
+        distanceTiles: 12,
+        silver: 25,
+        cargoSummary: '25 Silver gift parcel',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    return {
+      targetId: target.id,
+      targetName: target.name,
+      distanceTiles: 12,
+      cargo: { steel: 10 },
+      cargoSummary: '10 Steel or 25 Silver gift',
+      payloadReady: false,
+      payloadMissingReason: 'Need 10 Steel or 25 Silver for Gift Pod',
+    };
+  }
+
+  if (kind === 'emergency_supply_drop') {
+    const meals = readWave37ResourceQty(state, 'meal');
+    const meds = readWave37ResourceQty(state, 'medicine');
+    const rawFood = readWave37ResourceQty(state, 'raw_food');
+    if (meals >= 4 && meds >= 2) {
+      return {
+        targetId: 'echo_sister_city',
+        targetName: 'Echo Sister City',
+        distanceTiles: 16,
+        cargo: { meal: 4, medicine: 2 },
+        cargoSummary: '4 Packaged Meals & 2 Industrial Medicine',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    if (meals >= 2) {
+      return {
+        targetId: 'echo_sister_city',
+        targetName: 'Echo Sister City',
+        distanceTiles: 16,
+        cargo: { meal: 2 },
+        cargoSummary: '2 Packaged Meals',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    if (meds >= 1) {
+      return {
+        targetId: 'echo_sister_city',
+        targetName: 'Echo Sister City',
+        distanceTiles: 16,
+        cargo: { medicine: 1 },
+        cargoSummary: '1 Industrial Medicine',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    if (rawFood >= 6) {
+      return {
+        targetId: 'echo_sister_city',
+        targetName: 'Echo Sister City',
+        distanceTiles: 16,
+        cargo: { raw_food: 6 },
+        cargoSummary: '6 Raw Food',
+        payloadReady: true,
+        payloadMissingReason: null,
+      };
+    }
+    return {
+      targetId: 'echo_sister_city',
+      targetName: 'Echo Sister City',
+      distanceTiles: 16,
+      cargo: { meal: 2 },
+      cargoSummary: 'Relief Meals or Medicine',
+      payloadReady: false,
+      payloadMissingReason: 'Need Meals, Medicine, or 6 Raw Food for supply drop',
+    };
+  }
+
+  const trooper = getWave37AssaultColonistReadOnly(state);
+  return {
+    targetId: 'frontier_raider_camp',
+    targetName: 'Frontier Raider Outpost',
+    distanceTiles: 20,
+    colonist: trooper,
+    cargoSummary: trooper ? `${trooper.colonistName} + 12 kg combat gear` : '1 Ready Colonist + gear',
+    payloadReady: Boolean(trooper),
+    payloadMissingReason: trooper ? null : 'No ready colonist available for Rapid Assault',
+  };
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Trade tab's
+ * Orbital Trade Ships, Comms Console & Chemfuel Transport Pods panel.
+ * Reads `(state as any)?.livingExpansion?.commsOrbital` safely with zero-mutation fallback.
+ */
+export function buildWave37OrbitalPodsViewModel(state: GameState): Wave37OrbitalPodsViewModel {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const { comms, fromLiveExpansion } = readWave37CommsOrbitalReadOnly(state);
+  const gridPowered = isWave37GridPoweredReadOnly(state);
+  const negotiator = getWave37NegotiatorReadOnly(state);
+  const colonySilver = readWave37ColonySilver(state);
+  const colonyChemfuel = readWave37ResourceQty(state, 'chemfuel');
+
+  const intactConsoles = comms.structures.filter((s) => s.id === 'comms_console' && s.hp > 0);
+  const intactBeacons = comms.structures.filter((s) => s.id === 'orbital_trade_beacon' && s.hp > 0);
+  const consolePowered = hasPoweredCommsConsole(comms, gridPowered);
+  const poweredBeacons = getPoweredBeacons(comms, gridPowered);
+  const beaconPowered = poweredBeacons.length > 0;
+  const totalCommsPowerDrawW = getTotalCommsPowerDrawW(comms, gridPowered);
+
+  const consoleStatusLabel =
+    intactConsoles.length === 0
+      ? `Not Built · ${COMMS_CONSOLE_POWER_W}W`
+      : consolePowered
+        ? `Online · ${COMMS_CONSOLE_POWER_W}W`
+        : `Unpowered · ${COMMS_CONSOLE_POWER_W}W`;
+
+  const beaconStatusLabel =
+    intactBeacons.length === 0
+      ? `Not Built · ${ORBITAL_TRADE_BEACON_POWER_W}W`
+      : beaconPowered
+        ? `Online · ${ORBITAL_TRADE_BEACON_POWER_W}W (R${ORBITAL_TRADE_BEACON_RADIUS})`
+        : `Unpowered · ${ORBITAL_TRADE_BEACON_POWER_W}W`;
+
+  const currentCommsDay = Math.max(day, Math.floor(comms.currentDay ?? day));
+  const activeShipRaw =
+    comms.activeShip && isShipInOrbit(comms.activeShip, currentCommsDay) ? comms.activeShip : null;
+
+  let ship: Wave37OrbitalShipView | null = null;
+  const offers: Wave37OrbitalOfferView[] = [];
+
+  if (activeShipRaw) {
+    const spec = ORBITAL_SHIP_ARCHETYPE_SPECS[activeShipRaw.archetype];
+    const daysRemaining = Math.max(0, activeShipRaw.departureDay - currentCommsDay);
+    const daysRemainingLabel =
+      daysRemaining === 0 ? 'Departing today' : `${daysRemaining}d remaining`;
+    const hailDisabledReason = campaignLocked
+      ? 'Campaign ended'
+      : !consolePowered
+        ? `Requires powered Comms Console (${COMMS_CONSOLE_POWER_W}W)`
+        : activeShipRaw.hailed
+          ? 'Comms link already open'
+          : null;
+
+    ship = {
+      id: activeShipRaw.id,
+      name: activeShipRaw.name,
+      archetype: activeShipRaw.archetype,
+      archetypeLabel: spec.label,
+      arrivalDay: activeShipRaw.arrivalDay,
+      departureDay: activeShipRaw.departureDay,
+      daysRemaining,
+      daysRemainingLabel,
+      silverReserve: Math.max(0, Math.floor(activeShipRaw.silverReserve)),
+      hailed: Boolean(activeShipRaw.hailed),
+      canHail: hailDisabledReason === null,
+      hailDisabledReason,
+    };
+
+    for (const itemId of ORBITAL_ITEM_IDS) {
+      const itemSpec = ORBITAL_ITEM_CATALOG[itemId];
+      if (!itemSpec.archetypes.includes(activeShipRaw.archetype)) continue;
+      const { buyPrice, sellPrice } = getOrbitalItemPrices(
+        itemId,
+        activeShipRaw.archetype,
+        negotiator.social
+      );
+      const shipStock = Math.max(0, Math.floor(activeShipRaw.stock[itemId] ?? 0));
+      const colonyOwned = readWave37ResourceQty(state, itemId);
+
+      const baseTradeBlocker = campaignLocked
+        ? 'Campaign ended'
+        : !consolePowered
+          ? `Requires powered Comms Console (${COMMS_CONSOLE_POWER_W}W)`
+          : !beaconPowered
+            ? `Requires powered Orbital Beacon (${ORBITAL_TRADE_BEACON_POWER_W}W)`
+            : null;
+
+      const buyDisabledReason =
+        baseTradeBlocker ??
+        (shipStock < 1
+          ? 'Ship out of stock'
+          : colonySilver < buyPrice
+            ? `Need ${buyPrice} Silver`
+            : null);
+
+      const sellDisabledReason =
+        baseTradeBlocker ??
+        (colonyOwned < 1
+          ? `No ${itemSpec.label} in stockpile`
+          : ship.silverReserve < sellPrice
+            ? 'Ship low on Silver reserve'
+            : null);
+
+      offers.push({
+        itemId,
+        label: itemSpec.label,
+        shipStock,
+        colonyOwned,
+        buyPrice,
+        sellPrice,
+        spreadSilver: buyPrice - sellPrice,
+        zeroArbitrageValid: buyPrice > sellPrice,
+        canBuy: buyDisabledReason === null,
+        buyDisabledReason,
+        canSell: sellDisabledReason === null,
+        sellDisabledReason,
+      });
+    }
+
+    offers.sort(
+      (a, b) =>
+        Number(b.canBuy || b.canSell) - Number(a.canBuy || a.canSell) ||
+        b.colonyOwned - a.colonyOwned ||
+        b.shipStock - a.shipStock ||
+        a.label.localeCompare(b.label)
+    );
+  }
+
+  const nextShipArrivalDay = Math.max(currentCommsDay, Math.floor(comms.nextShipArrivalDay ?? currentCommsDay + 6));
+  const daysUntilNextShip = Math.max(0, nextShipArrivalDay - currentCommsDay);
+
+  const shipHeadline = ship ? `${ship.name} in Orbit` : 'No Orbital Trade Ship in Range';
+  const shipSubtext = ship
+    ? `${ship.archetypeLabel} · ${ship.daysRemainingLabel} · ${ship.silverReserve} Silver reserve`
+    : `Next passing orbital trader expected on Day ${nextShipArrivalDay} (${daysUntilNextShip}d away).`;
+
+  const factions: Wave37AlliedFactionView[] = comms.factions.map((f) => {
+    const isAllied = f.goodwill >= ALLIED_FACTION_MIN_GOODWILL;
+    const cooldownDaysLeft = Math.max(0, f.cooldownUntilDay - currentCommsDay);
+    const statusLabel = !isAllied
+      ? `Goodwill ${f.goodwill}/${ALLIED_FACTION_MIN_GOODWILL}`
+      : cooldownDaysLeft > 0
+        ? `Cooldown ${cooldownDaysLeft}d`
+        : 'Allied · Ready';
+
+    const baseReason = campaignLocked
+      ? 'Campaign ended'
+      : !consolePowered
+        ? `Requires powered Comms Console (${COMMS_CONSOLE_POWER_W}W)`
+        : !isAllied
+          ? `Requires ${ALLIED_FACTION_MIN_GOODWILL}+ Goodwill`
+          : cooldownDaysLeft > 0
+            ? `Channel on cooldown (${cooldownDaysLeft}d)`
+            : null;
+
+    const goodwillDisabledReason = baseReason;
+    const silverDisabledReason =
+      baseReason ??
+      (colonySilver < ALLIED_CALL_SILVER_FEE ? `Need ${ALLIED_CALL_SILVER_FEE} Silver` : null);
+
+    return {
+      id: f.id,
+      name: f.name,
+      goodwill: f.goodwill,
+      isAllied,
+      cooldownDaysLeft,
+      statusLabel,
+      canCallGoodwill: goodwillDisabledReason === null,
+      goodwillDisabledReason,
+      canCallSilver: silverDisabledReason === null,
+      silverDisabledReason,
+    };
+  });
+
+  const launchers = comms.structures.filter((s) => s.id === 'pod_launcher' && s.hp > 0);
+  const readyLaunchers = launchers
+    .filter((s) => s.hasPod)
+    .sort((a, b) => b.fuelChemfuel - a.fuelChemfuel || a.uid.localeCompare(b.uid));
+  const primaryLauncher = readyLaunchers[0] ?? launchers[0] ?? null;
+  const primaryLauncherFuel = primaryLauncher ? Math.round(primaryLauncher.fuelChemfuel * 100) / 100 : 0;
+  const maxReachableTiles = Math.floor(primaryLauncherFuel / CHEMFUEL_PER_TILE);
+
+  const missionMeta: Array<{ kind: PodMissionKind; label: string; badge: string; summary: string }> = [
+    {
+      kind: 'gift_pod',
+      label: 'Gift Pod',
+      badge: 'Diplomacy',
+      summary: 'Send real colony goods to build faction goodwill.',
+    },
+    {
+      kind: 'emergency_supply_drop',
+      label: 'Emergency Supply Drop',
+      badge: 'Relief',
+      summary: 'Drop packaged food and medicine to an allied sister city.',
+    },
+    {
+      kind: 'rapid_assault_pod',
+      label: 'Rapid Assault',
+      badge: 'Strike',
+      summary: 'Deploy 1 combat-ready colonist directly into a raid zone.',
+    },
+  ];
+
+  const missions: Wave37PodMissionPresetView[] = missionMeta.map((meta) => {
+    const spec = resolveWave37PodMissionSpec(state, comms, meta.kind);
+    const fuelCost = calculatePodFuelCost(spec.distanceTiles);
+    const payloadMassKg = calculatePodPayloadMassKg({
+      cargo: spec.cargo,
+      silver: spec.silver,
+      colonist: spec.colonist ?? null,
+    });
+
+    const disabledReason = campaignLocked
+      ? 'Campaign ended'
+      : readyLaunchers.length === 0
+        ? 'Requires intact Pod Launcher with mounted Transport Pod'
+        : primaryLauncherFuel < fuelCost
+          ? `Need ${fuelCost} Chemfuel in launcher (loaded ${primaryLauncherFuel})`
+          : payloadMassKg > TRANSPORT_POD_MAX_MASS_KG
+            ? `Payload ${payloadMassKg} kg exceeds ${TRANSPORT_POD_MAX_MASS_KG} kg max`
+            : !spec.payloadReady
+              ? spec.payloadMissingReason
+              : null;
+
+    return {
+      kind: meta.kind,
+      label: meta.label,
+      badge: meta.badge,
+      summary: meta.summary,
+      targetId: spec.targetId,
+      targetName: spec.targetName,
+      distanceTiles: spec.distanceTiles,
+      fuelCost,
+      payloadMassKg,
+      cargoSummary: spec.cargoSummary,
+      canLaunch: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const recentChronicle = (comms.chronicle ?? []).slice(-4).reverse().map((entry) => ({
+    day: entry.day,
+    categoryLabel: WAVE37_CHRONICLE_CATEGORY_LABELS[entry.category] ?? 'Comms',
+    text: entry.text,
+  }));
+
+  return {
+    day: currentCommsDay,
+    campaignLocked,
+    fromLiveExpansion,
+    gridPowered,
+    commsConsole: {
+      count: intactConsoles.length,
+      powered: consolePowered,
+      powerW: COMMS_CONSOLE_POWER_W,
+      statusLabel: consoleStatusLabel,
+    },
+    orbitalBeacon: {
+      count: intactBeacons.length,
+      powered: beaconPowered,
+      powerW: ORBITAL_TRADE_BEACON_POWER_W,
+      radius: ORBITAL_TRADE_BEACON_RADIUS,
+      statusLabel: beaconStatusLabel,
+    },
+    totalCommsPowerDrawW,
+    negotiatorName: negotiator.name,
+    negotiatorSocial: negotiator.social,
+    colonySilver,
+    colonyChemfuel,
+    ship,
+    nextShipArrivalDay,
+    daysUntilNextShip,
+    shipHeadline,
+    shipSubtext,
+    offers,
+    alliedCall: {
+      goodwillCost: ALLIED_CALL_GOODWILL_COST,
+      silverFee: ALLIED_CALL_SILVER_FEE,
+      minGoodwill: ALLIED_FACTION_MIN_GOODWILL,
+      factions,
+    },
+    transportPods: {
+      chemfuelPerTile: CHEMFUEL_PER_TILE,
+      maxFuel: POD_LAUNCHER_MAX_FUEL,
+      maxRangeTiles: POD_LAUNCHER_MAX_RANGE_TILES,
+      maxMassKg: TRANSPORT_POD_MAX_MASS_KG,
+      launcherCount: launchers.length,
+      readyLauncherCount: readyLaunchers.length,
+      primaryLauncherUid: primaryLauncher?.uid ?? null,
+      primaryLauncherFuel,
+      maxReachableTiles,
+      missions,
+    },
+    recentChronicle,
+  };
+}
+
+function writeWave37CommsOrbitalState(state: GameState, nextComms: CommsOrbitalPodsState): void {
+  const host = state as { livingExpansion?: Record<string, unknown> };
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.commsOrbital = nextComms;
+}
+
+export function hailWave37OrbitalShipAction(state: GameState): Wave37OrbitalActionResult {
+  const { comms } = readWave37CommsOrbitalReadOnly(state);
+  const gridPowered = isWave37GridPoweredReadOnly(state);
+  const negotiator = getWave37NegotiatorReadOnly(state);
+  const res = hailOrbitalShip(comms, {
+    gridPowered,
+    negotiatorName: negotiator.name,
+    negotiatorSocial: negotiator.social,
+  });
+  if (!res.ok) {
+    return { ok: false, message: res.reason ?? 'Unable to hail orbital ship.' };
+  }
+  writeWave37CommsOrbitalState(state, res.state);
+  return {
+    ok: true,
+    message: `Opened orbital comms channel with ${res.ship?.name ?? 'passing trade ship'}.`,
+  };
+}
+
+export function executeWave37OrbitalTradeAction(
+  state: GameState,
+  side: 'buy' | 'sell',
+  itemId: OrbitalItemId,
+  qty = 1
+): Wave37OrbitalActionResult {
+  const { comms } = readWave37CommsOrbitalReadOnly(state);
+  const gridPowered = isWave37GridPoweredReadOnly(state);
+  const negotiator = getWave37NegotiatorReadOnly(state);
+  const beacons = getPoweredBeacons(comms, gridPowered);
+  const anchor = beacons[0];
+  const tiles: StockpileTile[] = anchor
+    ? [
+        {
+          id: 'beacon_depot',
+          x: anchor.x,
+          y: anchor.y,
+          silver: readWave37ColonySilver(state),
+          items: { [itemId]: readWave37ResourceQty(state, itemId) },
+        },
+      ]
+    : [];
+
+  const res = executeOrbitalTrade(comms, {
+    side,
+    itemId,
+    qty,
+    tiles,
+    gridPowered,
+    negotiatorSocial: negotiator.social,
+  });
+
+  if (!res.ok) {
+    return { ok: false, message: res.reason ?? 'Orbital trade could not be completed.' };
+  }
+
+  writeWave37CommsOrbitalState(state, res.state);
+  const updatedTile = res.tiles[0];
+  if (updatedTile && state.resources) {
+    state.resources.silver = updatedTile.silver;
+    if (WAVE37_COLONY_RESOURCE_KEYS.includes(itemId)) {
+      (state.resources as Record<string, number>)[itemId] = Math.max(
+        0,
+        Math.floor(updatedTile.items[itemId] ?? 0)
+      );
+    }
+  }
+  const itemLabel = ORBITAL_ITEM_CATALOG[itemId].label;
+  const totalSilver = res.receipt?.totalSilver ?? 0;
+  return {
+    ok: true,
+    message:
+      side === 'buy'
+        ? `Purchased ${qty} ${itemLabel} for ${totalSilver} Silver via orbital drop-pod.`
+        : `Sold ${qty} ${itemLabel} for ${totalSilver} Silver via orbital drop-pod.`,
+  };
+}
+
+export function callWave37AlliedFactionAction(
+  state: GameState,
+  factionId: string,
+  purpose: AlliedCallPurpose,
+  paymentMethod: AlliedPaymentMethod
+): Wave37OrbitalActionResult {
+  const { comms } = readWave37CommsOrbitalReadOnly(state);
+  const gridPowered = isWave37GridPoweredReadOnly(state);
+  const negotiator = getWave37NegotiatorReadOnly(state);
+  const res = callAlliedFaction(comms, {
+    factionId,
+    purpose,
+    paymentMethod,
+    gridPowered,
+    colonySilver: readWave37ColonySilver(state),
+    negotiatorName: negotiator.name,
+  });
+
+  if (!res.ok) {
+    return { ok: false, message: res.reason ?? 'Unable to contact allied faction.' };
+  }
+
+  writeWave37CommsOrbitalState(state, res.state);
+  if (state.resources) {
+    state.resources.silver = res.colonySilver;
+  }
+  const factionName = comms.factions.find((f) => f.id === factionId)?.name ?? 'Allied Faction';
+  const feeLabel =
+    paymentMethod === 'goodwill'
+      ? `${ALLIED_CALL_GOODWILL_COST} Goodwill`
+      : `${ALLIED_CALL_SILVER_FEE} Silver`;
+  return {
+    ok: true,
+    message: `Called ${factionName} (${feeLabel}, ETA Day ${res.receipt?.etaDay ?? comms.currentDay + 2}).`,
+  };
+}
+
+export function launchWave37TransportPodAction(
+  state: GameState,
+  kind: PodMissionKind
+): Wave37OrbitalActionResult {
+  const { comms } = readWave37CommsOrbitalReadOnly(state);
+  const readyLaunchers = comms.structures
+    .filter((s) => s.id === 'pod_launcher' && s.hp > 0 && s.hasPod)
+    .sort((a, b) => b.fuelChemfuel - a.fuelChemfuel || a.uid.localeCompare(b.uid));
+  const launcher = readyLaunchers[0];
+  if (!launcher) {
+    return {
+      ok: false,
+      message: 'Requires an intact Pod Launcher with a mounted Transport Pod.',
+    };
+  }
+
+  const spec = resolveWave37PodMissionSpec(state, comms, kind);
+  if (!spec.payloadReady) {
+    return {
+      ok: false,
+      message: spec.payloadMissingReason ?? 'Payload requirements are not met.',
+    };
+  }
+
+  const res = launchTransportPod(comms, {
+    launcherUid: launcher.uid,
+    kind,
+    distanceTiles: spec.distanceTiles,
+    targetId: spec.targetId,
+    targetName: spec.targetName,
+    resources: buildWave37ColonyResourceMap(state),
+    cargo: spec.cargo,
+    silver: spec.silver,
+    colonist: spec.colonist ?? null,
+  });
+
+  if (!res.ok) {
+    return { ok: false, message: res.reason ?? 'Transport Pod launch failed.' };
+  }
+
+  writeWave37CommsOrbitalState(state, res.state);
+  if (state.resources) {
+    state.resources.silver = Math.max(0, Math.floor(res.resources.silver ?? 0));
+    for (const key of WAVE37_COLONY_RESOURCE_KEYS) {
+      if (key in state.resources || (res.resources[key] ?? 0) > 0) {
+        (state.resources as Record<string, number>)[key] = Math.max(
+          0,
+          Math.floor(res.resources[key] ?? 0)
+        );
+      }
+    }
+  }
+
+  const fuelSpent = res.receipt?.chemfuelSpent ?? calculatePodFuelCost(spec.distanceTiles);
+  const missionTitle =
+    kind === 'gift_pod'
+      ? 'Gift Pod'
+      : kind === 'emergency_supply_drop'
+        ? 'Emergency Supply Drop'
+        : 'Rapid Assault Pod';
+  return {
+    ok: true,
+    message: `Launched ${missionTitle} to ${spec.targetName} (${fuelSpent} Chemfuel, ${calculateCargoSilverValue(spec.cargo, spec.silver ?? 0)} Silver cargo).`,
+  };
+}
+
+export interface Wave37OrbitalPodsSectionProps {
+  vm: Wave37OrbitalPodsViewModel;
+  feedback: { ok: boolean; text: string } | null;
+  onHailShip: () => void;
+  onOrbitalTrade: (side: 'buy' | 'sell', itemId: OrbitalItemId) => void;
+  onCallAlliedFaction: (
+    factionId: string,
+    purpose: AlliedCallPurpose,
+    paymentMethod: AlliedPaymentMethod
+  ) => void;
+  onLaunchTransportPod: (kind: PodMissionKind) => void;
+}
+
+export const Wave37OrbitalPodsSection: React.FC<Wave37OrbitalPodsSectionProps> = ({
+  vm,
+  feedback,
+  onHailShip,
+  onOrbitalTrade,
+  onCallAlliedFaction,
+  onLaunchTransportPod,
+}) => {
+  const visibleOffers = vm.offers.slice(0, 6);
+
+  return (
+    <div data-testid="wave37-orbital-pods-section" className="space-y-3 pt-1">
+      {feedback && (
+        <div
+          data-testid="wave37-orbital-feedback"
+          className={`rounded-xl px-3 py-2 text-xs font-semibold border ${
+            feedback.ok
+              ? 'bg-[#182923] border-[#71BD88]/50 text-[#9BE3B2]'
+              : 'bg-[#2A1E20] border-[#E56358]/50 text-[#F08076]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* CARD 1: COMMS CONSOLE (200W) & ORBITAL BEACON (40W) POWER STATUS */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave37-comms-power-card"
+        className="rim-panel rounded-2xl border border-[#65B5CE]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#192A2D] border border-[#65B5CE]/45 flex items-center justify-center text-[#65B5CE] shrink-0">
+              <Radio className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                Orbital Trade, Comms Console &amp; Transport Pods
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                Negotiator: {vm.negotiatorName} (Social {vm.negotiatorSocial}) · Comms Draw: {vm.totalCommsPowerDrawW}W
+              </p>
+            </div>
+          </div>
+          <span
+            data-testid="wave37-grid-power-badge"
+            className={`inline-flex items-center gap-1 self-start sm:self-auto px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 border ${
+              vm.gridPowered
+                ? 'bg-[#182923] border-[#71BD88]/45 text-[#9BE3B2]'
+                : 'bg-[#2A1E20] border-[#E56358]/45 text-[#F08076]'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" aria-hidden />
+            {vm.gridPowered ? 'Grid Powered' : 'Grid Offline'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div
+            data-testid="wave37-comms-console-status"
+            className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[#F1EDE2]">
+                Comms Console ({vm.commsConsole.powerW}W)
+              </div>
+              <div className="text-[11px] text-[#AEC0C1]">
+                Orbital hailing &amp; allied faction relay
+              </div>
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded-md text-[11px] font-bold self-start sm:self-auto shrink-0 ${
+                vm.commsConsole.powered
+                  ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                  : 'bg-[#26363B] text-[#AEC0C1]'
+              }`}
+            >
+              {vm.commsConsole.statusLabel}
+            </span>
+          </div>
+
+          <div
+            data-testid="wave37-orbital-beacon-status"
+            className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[#F1EDE2]">
+                Orbital Trade Beacon ({vm.orbitalBeacon.powerW}W)
+              </div>
+              <div className="text-[11px] text-[#AEC0C1]">
+                Radius {vm.orbitalBeacon.radius} stockpile drop-pod coverage
+              </div>
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded-md text-[11px] font-bold self-start sm:self-auto shrink-0 ${
+                vm.orbitalBeacon.powered
+                  ? 'bg-[#65B5CE]/20 text-[#8EE1FA]'
+                  : 'bg-[#26363B] text-[#AEC0C1]'
+              }`}
+            >
+              {vm.orbitalBeacon.statusLabel}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 2: PASSING ORBITAL TRADE SHIP & ZERO-ARBITRAGE OFFERS       */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave37-orbital-ship-card"
+        className="rim-panel rounded-2xl border border-[#E8AD55]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="rim-display text-sm font-bold text-[#F1EDE2] break-words">
+                {vm.shipHeadline}
+              </h4>
+              {vm.ship && (
+                <span className="px-2 py-0.5 rounded-md bg-[#26363B] border border-[#E8AD55]/40 text-[11px] font-bold text-[#E8AD55] rf-nums">
+                  {vm.ship.daysRemainingLabel}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[#AEC0C1] rf-nums break-words">{vm.shipSubtext}</p>
+          </div>
+
+          {vm.ship && (
+            <button
+              type="button"
+              data-testid="wave37-hail-orbital-btn"
+              disabled={!vm.ship.canHail}
+              onClick={onHailShip}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 disabled:text-slate-400"
+            >
+              <Radio className="w-4 h-4" aria-hidden />
+              {vm.ship.hailed ? 'Channel Open' : 'Hail Ship'}
+            </button>
+          )}
+        </div>
+
+        {vm.ship && visibleOffers.length > 0 ? (
+          <div className="space-y-2">
+            <div className="text-[11px] text-[#AEC0C1] flex flex-wrap items-center justify-between gap-1">
+              <span>Zero-arbitrage drop-pod exchange (Buy price always exceeds Sell price)</span>
+              <span className="rf-nums font-semibold text-[#E8AD55]">
+                Colony Silver: {vm.colonySilver}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {visibleOffers.map((offer) => (
+                <div
+                  key={offer.itemId}
+                  data-testid={`wave37-orbital-offer-${offer.itemId}`}
+                  className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 space-y-2 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                    <div className="text-xs font-bold text-[#F1EDE2] break-words">
+                      {offer.label}
+                    </div>
+                    <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                      Ship: {offer.shipStock} · Owned: {offer.colonyOwned}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] rf-nums">
+                    <span className="text-[#E8AD55] font-semibold">
+                      Buy {offer.buyPrice} Ag
+                    </span>
+                    <span className="text-[#71BD88] font-semibold">
+                      Sell {offer.sellPrice} Ag
+                    </span>
+                    <span className="text-[#9EB4B5]">Spread {offer.spreadSilver} Ag</span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid={`wave37-buy-${offer.itemId}`}
+                      disabled={!offer.canBuy}
+                      title={offer.buyDisabledReason ?? `Buy 1 ${offer.label}`}
+                      onClick={() => onOrbitalTrade('buy', offer.itemId)}
+                      className="min-h-[44px] px-2.5 py-2 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-45 disabled:text-slate-400"
+                    >
+                      Buy 1 ({offer.buyPrice} Ag)
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`wave37-sell-${offer.itemId}`}
+                      disabled={!offer.canSell}
+                      title={offer.sellDisabledReason ?? `Sell 1 ${offer.label}`}
+                      onClick={() => onOrbitalTrade('sell', offer.itemId)}
+                      className="min-h-[44px] px-2.5 py-2 rounded-xl rim-btn-steel text-xs font-bold text-[#F1EDE2] transition disabled:opacity-45 disabled:text-slate-400"
+                    >
+                      Sell 1 (+{offer.sellPrice} Ag)
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl bg-[#151E22] border border-white/10 px-3 py-2.5 text-xs text-[#AEC0C1]">
+            Power a Comms Console ({vm.commsConsole.powerW}W) and Orbital Trade Beacon (
+            {vm.orbitalBeacon.powerW}W) to receive orbital drop-pod trade offers when a ship enters
+            range.
+          </div>
+        )}
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 3: CALL ALLIED FACTION (15 GOODWILL OR 60 SILVER)           */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave37-allied-comms-card"
+        className="rim-panel rounded-2xl border border-[#71BD88]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Users className="w-4 h-4 text-[#71BD88] shrink-0" aria-hidden />
+            <div className="min-w-0">
+              <h4 className="rim-display text-sm font-bold text-[#F1EDE2] break-words">
+                Call Allied Factions
+              </h4>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                Summon a Trade Caravan or Military Aid ({vm.alliedCall.goodwillCost} Goodwill or{' '}
+                {vm.alliedCall.silverFee} Silver escort fee · Allied at {vm.alliedCall.minGoodwill}+)
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          {vm.alliedCall.factions.map((faction) => (
+            <div
+              key={faction.id}
+              data-testid={`wave37-faction-row-${faction.id}`}
+              className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-[#F1EDE2]">{faction.name}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      faction.isAllied
+                        ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                        : 'bg-[#26363B] text-[#AEC0C1]'
+                    }`}
+                  >
+                    {faction.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                  Standing: {faction.goodwill} Goodwill
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid={`wave37-call-goodwill-${faction.id}`}
+                  disabled={!faction.canCallGoodwill}
+                  title={faction.goodwillDisabledReason ?? `Call ${faction.name} for ${vm.alliedCall.goodwillCost} Goodwill`}
+                  onClick={() => onCallAlliedFaction(faction.id, 'request_trade_caravan', 'goodwill')}
+                  className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold text-[#F1EDE2] transition disabled:opacity-45 disabled:text-slate-400"
+                >
+                  Call (-{vm.alliedCall.goodwillCost} Goodwill)
+                </button>
+                <button
+                  type="button"
+                  data-testid={`wave37-call-silver-${faction.id}`}
+                  disabled={!faction.canCallSilver}
+                  title={faction.silverDisabledReason ?? `Call ${faction.name} for ${vm.alliedCall.silverFee} Silver`}
+                  onClick={() => onCallAlliedFaction(faction.id, 'request_military_aid', 'silver')}
+                  className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-45 disabled:text-slate-400"
+                >
+                  Call ({vm.alliedCall.silverFee} Silver)
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 4: CHEMFUEL TRANSPORT POD LAUNCH (2.25/TILE)                */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave37-transport-pods-card"
+        className="rim-panel rounded-2xl border border-[#F08076]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Flame className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+            <div className="min-w-0">
+              <h4 className="rim-display text-sm font-bold text-[#F1EDE2] break-words">
+                Chemfuel Transport Pod Launch
+              </h4>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                {vm.transportPods.chemfuelPerTile} Chemfuel/tile · Max {vm.transportPods.maxMassKg} kg or 1 Colonist · Ready Pods: {vm.transportPods.readyLauncherCount}/{vm.transportPods.launcherCount}
+              </p>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center self-start sm:self-auto px-2.5 py-1 rounded-lg bg-[#192A2D] border border-[#E8AD55]/40 text-[11px] font-bold text-[#E8AD55] rf-nums shrink-0">
+            Tank: {vm.transportPods.primaryLauncherFuel}/{vm.transportPods.maxFuel} ({vm.transportPods.maxReachableTiles} tiles)
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {vm.transportPods.missions.map((mission) => (
+            <div
+              key={mission.kind}
+              data-testid={`wave37-pod-mission-${mission.kind}`}
+              className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-bold text-[#F1EDE2]">{mission.label}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#26363B] text-[10px] font-bold text-[#8EE1FA]">
+                    {mission.badge}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#AEC0C1] leading-snug">{mission.summary}</p>
+                <div className="text-[11px] text-[#9EB4B5] rf-nums space-y-0.5">
+                  <div>
+                    Target: <strong className="text-[#F1EDE2]">{mission.targetName}</strong> ({mission.distanceTiles} tiles)
+                  </div>
+                  <div>
+                    Fuel: <strong className="text-[#E8AD55]">{mission.fuelCost} Chemfuel</strong> · Mass: {mission.payloadMassKg} kg
+                  </div>
+                  <div className="break-words">Payload: {mission.cargoSummary}</div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-testid={`wave37-launch-${mission.kind}`}
+                disabled={!mission.canLaunch}
+                title={mission.disabledReason ?? `Launch ${mission.label}`}
+                onClick={() => onLaunchTransportPod(mission.kind)}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-45 disabled:text-slate-400"
+              >
+                {mission.canLaunch ? `Launch ${mission.label}` : `Launch Locked`}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {vm.recentChronicle.length > 0 && (
+          <div
+            data-testid="wave37-orbital-chronicle"
+            className="rounded-xl bg-[#11191C] border border-white/10 p-2.5 space-y-1"
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wide text-[#AEC0C1]">
+              Recent Comms &amp; Pod Log
+            </div>
+            {vm.recentChronicle.map((entry, idx) => (
+              <div key={`${entry.day}-${idx}`} className="text-[11px] text-[#D7E0DF] leading-snug">
+                <span className="text-[#65B5CE] font-semibold rf-nums">Day {entry.day}</span> ·{' '}
+                <span className="text-[#E8AD55] font-semibold">{entry.categoryLabel}:</span>{' '}
+                {entry.text}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

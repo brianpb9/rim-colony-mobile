@@ -233,6 +233,10 @@ import { runWave36LiveStructTempBridgeTests } from './wave36LiveStructTempBridge
 import { runWave36StructTemp25dTests } from './wave36StructTemp25d.test';
 import { runWave36TileComfortUiTests } from './wave36TileComfortUi.test';
 import { runWave36CommsOrbitalPodsTests } from './wave36CommsOrbitalPods.test';
+import { runWave37LiveCommsPodsBridgeTests } from './wave37LiveCommsPodsBridge.test';
+import { runWave37OrbitalPodsUiTests } from './wave37OrbitalPodsUi.test';
+import { runWave37OrbitalPods25dTests } from './wave37OrbitalPods25d.test';
+import { runWave37AnomalyOdysseyTests } from './wave37AnomalyOdyssey.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6054,6 +6058,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 281 (Wave 36 2.5D RimWorld Structures, Furniture, Temperature & Recreation Visuals in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave36StructTemp25dTests();if(r.failed>0)throw new Error(`Wave 36 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 36 2.5D Structures/Furniture/Temp/Recreation verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 282 (Wave 36 1-Tap Room Comfort, Cold-Chain Freezer & Autodoor/Cooler Controls in TileContextCard — >=44px, Zero Mutation & Suites 211/224/266 Clean)',fn:async()=>{const r=await runWave36TileComfortUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 283 (Wave 36 RimWorld Comms Console, Orbital Trade Beacon & Chemfuel Transport Pods — Zero Arbitrage & <4KB Save)',fn:async()=>{const r=await runWave36CommsOrbitalPodsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 284 (Wave 37 Live Comms Console, Orbital Trade Beacon & Chemfuel Transport Pods Bridge — Day 10+ Rotation, <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave37LiveCommsPodsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 285 (Wave 37 Orbital Trade Ships, Comms Console & Transport Pods UI in ResearchTradeModal — >=44px, Zero Arbitrage & Suite 232 Clean)',fn:async()=>{const r=runWave37OrbitalPodsUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 286 (Wave 37 2.5D Comms Console Dish, Orbital Trade Beacon Radius-7 & Pod Launcher Launch Streak in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave37OrbitalPods25dTests();if(r.failed>0)throw new Error(`Wave 37 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 37 2.5D Comms Console, Orbital Beacon & Pod Launcher verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 287 (Wave 37 RimWorld Anomaly Void Monolith/Containment & Odyssey Modular Gravship 5 Landmarks — Zero Freebies & <4KB Save)',fn:async()=>{const r=await runWave37AnomalyOdysseyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

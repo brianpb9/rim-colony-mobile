@@ -1763,6 +1763,38 @@ function drawStructure(
       tileX: tile.x,
       tileY: tile.y,
     });
+  } else if (isWave37OrbitalPodType(rawStructType)) {
+    const meta = s as unknown as {
+      powered?: boolean;
+      hasActiveShip?: boolean;
+      shipHailed?: boolean;
+      fuelChemfuel?: number;
+      maxFuelChemfuel?: number;
+      hasPod?: boolean;
+      showTradeRing?: boolean;
+      launching?: boolean;
+      launchProgress?: number;
+      landing?: boolean;
+      dropPodLanding?: boolean;
+    };
+    drawWave37OrbitalPodSprite(ctx, rawStructType, px, py, {
+      powered: typeof meta.powered === 'boolean' ? meta.powered : powered,
+      hasActiveShip: typeof meta.hasActiveShip === 'boolean' ? meta.hasActiveShip : undefined,
+      shipHailed: typeof meta.shipHailed === 'boolean' ? meta.shipHailed : undefined,
+      fuelChemfuel: typeof meta.fuelChemfuel === 'number' ? meta.fuelChemfuel : undefined,
+      maxFuelChemfuel: typeof meta.maxFuelChemfuel === 'number' ? meta.maxFuelChemfuel : undefined,
+      hasPod: typeof meta.hasPod === 'boolean' ? meta.hasPod : undefined,
+      showTradeRing: typeof meta.showTradeRing === 'boolean' ? meta.showTradeRing : undefined,
+      launching: typeof meta.launching === 'boolean' ? meta.launching : undefined,
+      launchProgress: typeof meta.launchProgress === 'number' ? meta.launchProgress : undefined,
+      landing: typeof meta.landing === 'boolean' ? meta.landing : undefined,
+      dropPodLanding: typeof meta.dropPodLanding === 'boolean' ? meta.dropPodLanding : undefined,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tile.x,
+      tileY: tile.y,
+    });
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -9710,6 +9742,8 @@ export function renderGame(
   drawLiveMountsAndVessels(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
   // Wave 36: Passive 2.5D Structures, Furniture, Temperature & Recreation hook (draws nothing on empty state)
   drawLiveStructuresTemp(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
+  // Wave 37: Passive 2.5D Comms Console, Orbital Trade Beacon & Transport Pods hook (draws nothing on empty state)
+  drawLiveCommsOrbitalPods(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -24607,6 +24641,793 @@ export function drawLiveStructuresTemp(
     });
   }
 }
+
+// ============================================================================
+// WAVE 37 TRACK 3: 2.5D RimWorld Comms Console, Orbital Trade Beacon & Transport Pods
+// (100% deterministic, zero PRNG calls, NaN-safe, lowPerf-culled, Suite-203-safe)
+// ============================================================================
+
+export const WAVE37_ORBITAL_POD_IDS = [
+  'comms_console',
+  'orbital_trade_beacon',
+  'pod_launcher',
+  'transport_pod',
+] as const;
+
+export type Wave37OrbitalPodId = (typeof WAVE37_ORBITAL_POD_IDS)[number];
+
+const WAVE37_ORBITAL_POD_SET: ReadonlySet<string> = new Set(WAVE37_ORBITAL_POD_IDS);
+
+export function isWave37OrbitalPodType(type: string | null | undefined): type is Wave37OrbitalPodId {
+  return typeof type === 'string' && WAVE37_ORBITAL_POD_SET.has(type);
+}
+
+export interface Wave37OrbitalPodDrawOptions {
+  powered?: boolean;
+  hasActiveShip?: boolean;
+  shipHailed?: boolean;
+  fuelChemfuel?: number;
+  maxFuelChemfuel?: number;
+  hasPod?: boolean;
+  showTradeRing?: boolean;
+  tradeRadiusTiles?: number;
+  launching?: boolean;
+  launchProgress?: number;
+  landing?: boolean;
+  dropPodLanding?: boolean;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  tileX?: number;
+  tileY?: number;
+}
+
+/**
+ * Helper to draw a compact 2.5D metallic rocket pod body centered at `(rx, ry)`
+ * with optional scale factor and fuel indicator stripe.
+ */
+function drawRocketPodBody25d(
+  ctx: CanvasRenderingContext2D,
+  rx: number,
+  ry: number,
+  scale: number,
+  fueled: boolean,
+  launching: boolean
+): void {
+  const s = finiteOr(scale, 1);
+  ctx.save();
+  ctx.translate(rx, ry);
+  ctx.scale(s, s);
+
+  // Stabilizer fins
+  ctx.fillStyle = '#475569';
+  ctx.beginPath();
+  ctx.moveTo(-6.5, 4.5);
+  ctx.lineTo(-10.2, 10.5);
+  ctx.lineTo(-4.8, 9.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(6.5, 4.5);
+  ctx.lineTo(10.2, 10.5);
+  ctx.lineTo(4.8, 9.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Thruster nozzle bell
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.moveTo(-4.4, 8.2);
+  ctx.lineTo(4.4, 8.2);
+  ctx.lineTo(5.6, 12.2);
+  ctx.lineTo(-5.6, 12.2);
+  ctx.closePath();
+  ctx.fill();
+
+  if (fueled || launching) {
+    ctx.fillStyle = launching ? '#fef08a' : '#f59e0b';
+    ctx.beginPath();
+    ctx.ellipse(0, 11.6, 3.6, 1.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Cylindrical fuselage shadow + metallic sheen
+  ctx.fillStyle = '#64748b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(-6.8, -5.5, 13.6, 14.5, 2.5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Right-side lit metallic panel
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(-4.6, -5.0, 7.6, 13.4);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(-3.4, -4.6, 2.2, 12.6);
+
+  // Mission fuel/status stripe
+  ctx.fillStyle = launching ? '#f97316' : fueled ? '#f59e0b' : '#475569';
+  ctx.fillRect(-6.4, 2.8, 12.8, 2.4);
+
+  // Aerodynamic ogive nosecone
+  ctx.fillStyle = '#cbd5e1';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.moveTo(-6.8, -5.2);
+  ctx.quadraticCurveTo(-5.5, -13.5, 0, -16.8);
+  ctx.quadraticCurveTo(5.5, -13.5, 6.8, -5.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Nosecone tip glint
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.moveTo(-2.4, -6.2);
+  ctx.quadraticCurveTo(-1.8, -11.8, 0, -14.8);
+  ctx.quadraticCurveTo(0.8, -11.0, 0.2, -6.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Viewport porthole
+  ctx.fillStyle = '#082f49';
+  ctx.beginPath();
+  ctx.arc(0, -1.2, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = fueled ? '#38bdf8' : '#64748b';
+  ctx.beginPath();
+  ctx.arc(-0.5, -1.7, 1.15, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Helper to draw a fiery transport-pod launch streak and pad scorch glow
+ * centered at `(cx, baseY)`. Strictly deterministic.
+ */
+function drawFieryLaunchStreak25d(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  baseY: number,
+  streakHeight: number,
+  animT: number,
+  seed: number,
+  lowPerf: boolean
+): void {
+  const h = Math.max(10, finiteOr(streakHeight, 24));
+  const flicker = 0.85 + 0.15 * Math.sin(animT * 18.0 + seed * 12.566);
+
+  ctx.save();
+
+  // Ground scorch / pad heat bloom
+  if (!lowPerf) {
+    const glow = ctx.createRadialGradient(cx, baseY + 2, 2, cx, baseY + 2, 18 * flicker);
+    glow.addColorStop(0, 'rgba(251, 191, 36, 0.50)');
+    glow.addColorStop(0.55, 'rgba(249, 115, 22, 0.28)');
+    glow.addColorStop(1, 'rgba(249, 115, 22, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, baseY + 2, 18 * flicker, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Outer fiery orange exhaust plume
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.moveTo(cx - 5.5, baseY - h);
+  ctx.quadraticCurveTo(cx - 9.5 * flicker, baseY - h * 0.35, cx, baseY + 5.5);
+  ctx.quadraticCurveTo(cx + 9.5 * flicker, baseY - h * 0.35, cx + 5.5, baseY - h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Mid amber flame streak
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.moveTo(cx - 3.6, baseY - h);
+  ctx.quadraticCurveTo(cx - 5.8 * flicker, baseY - h * 0.42, cx, baseY + 2.0);
+  ctx.quadraticCurveTo(cx + 5.8 * flicker, baseY - h * 0.42, cx + 3.6, baseY - h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Inner white-hot core
+  ctx.fillStyle = '#fef9c3';
+  ctx.beginPath();
+  ctx.moveTo(cx - 1.8, baseY - h);
+  ctx.lineTo(cx, baseY - h * 0.15);
+  ctx.lineTo(cx + 1.8, baseY - h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Deterministic exhaust embers & smoke puffs (culled in lowPerf)
+  if (!lowPerf) {
+    for (let i = 0; i < 4; i++) {
+      const phase = (animT * 2.4 + seed + i * 0.27) % 1;
+      const side = i % 2 === 0 ? -1 : 1;
+      const sx = cx + side * (4 + phase * 10);
+      const sy = baseY + 3 - phase * 10;
+      const r = 1.6 + phase * 2.6;
+      ctx.fillStyle = `rgba(226, 232, 240, ${(0.42 * (1 - phase)).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Helper to draw an orbital drop-pod landing glow & concentric reticle centered at `(cx, cy)`.
+ */
+function drawOrbitalDropLandingGlow25d(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  animT: number,
+  seed: number,
+  lowPerf: boolean
+): void {
+  const pulse = 0.5 + 0.5 * Math.sin(animT * 5.2 + seed * Math.PI * 2);
+  ctx.save();
+
+  if (!lowPerf) {
+    const grad = ctx.createRadialGradient(cx, cy, 3, cx, cy, 22 + pulse * 5);
+    grad.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
+    grad.addColorStop(0.5, 'rgba(251, 146, 60, 0.26)');
+    grad.addColorStop(0.82, 'rgba(56, 189, 248, 0.16)');
+    grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 22 + pulse * 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Concentric landing reticle ring
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 4, 14 + pulse * 2.5, 8.5 + pulse * 1.4, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 4, 9.5 + pulse * 1.2, 5.8 + pulse * 0.8, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D RimWorld Comms Console, Orbital Trade Beacon, Pod Launcher
+ * or Transport Pod sprite at top-left pixel coordinates `(px, py)` for a `TILE_SIZE` tile.
+ * Strictly deterministic (time + tileHash), NaN-safe, lowPerf-culled, and Suite-203 color-safe.
+ */
+export function drawWave37OrbitalPodSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave37OrbitalPodId,
+  px: number,
+  py: number,
+  opts?: Wave37OrbitalPodDrawOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const powered = opts?.powered ?? true;
+  const hasActiveShip = Boolean(opts?.hasActiveShip);
+  const shipHailed = Boolean(opts?.shipHailed);
+  const maxFuel = Math.max(1, finiteOr(opts?.maxFuelChemfuel ?? 150, 150));
+  const fuelChemfuel = Math.max(0, finiteOr(opts?.fuelChemfuel ?? (kind === 'transport_pod' ? 75 : 0), 0));
+  const fuelRatio = Math.max(0, Math.min(1, fuelChemfuel / maxFuel));
+  const hasPod = opts?.hasPod ?? false;
+  const showTradeRing = opts?.showTradeRing ?? true;
+  const tradeRadiusTiles = Math.max(1, finiteOr(opts?.tradeRadiusTiles ?? 7, 7));
+  const rawLaunchProg = finiteOr(opts?.launchProgress ?? 0, 0);
+  const launching = Boolean(opts?.launching) || rawLaunchProg > 0;
+  const launchProgress = launching
+    ? rawLaunchProg > 0
+      ? Math.max(0.05, Math.min(1, rawLaunchProg))
+      : reducedMotion
+        ? 0.35
+        : 0.2 + 0.65 * ((animT * 0.65) % 1)
+    : 0;
+  const landing = Boolean(opts?.landing) || Boolean(opts?.dropPodLanding);
+  const tx = finiteOr(opts?.tileX ?? Math.round(px / TILE_SIZE), 0);
+  const ty = finiteOr(opts?.tileY ?? Math.round(py / TILE_SIZE), 0);
+  const seed = tileHash(tx, ty);
+
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  switch (kind) {
+    case 'comms_console': {
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5, py + TILE_SIZE - 6.5, TILE_SIZE - 5, 5.2, 2.2);
+      ctx.fill();
+
+      // Heavy brushed-steel console base & angled desk body
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.roundRect(px + 3.5, py + 14, TILE_SIZE - 7, TILE_SIZE - 19, 2.4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Upper steel bevel & workstation deck
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.roundRect(px + 4.5, py + 11.5, TILE_SIZE - 9, 11.5, 2.0);
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(px + 5.5, py + 12.2, TILE_SIZE - 11, 2.0);
+
+      // Left-side recessed tactical comms screen
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(px + 6.5, py + 15.0, 14.5, 9.2);
+      ctx.fillStyle = powered ? '#082f49' : '#1e293b';
+      ctx.fillRect(px + 7.5, py + 16.0, 12.5, 7.2);
+
+      if (powered) {
+        // Animated cyan radio waveform across console screen
+        ctx.strokeStyle = hasActiveShip ? '#38bdf8' : '#22d3ee';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let i = 0; i <= 5; i++) {
+          const wx = px + 8.2 + i * 2.2;
+          const amp = hasActiveShip ? 2.1 : 1.4;
+          const wy = py + 19.6 + Math.sin(animT * 6.0 + i * 1.3 + seed * 6.28) * amp;
+          if (i === 0) ctx.moveTo(wx, wy);
+          else ctx.lineTo(wx, wy);
+        }
+        ctx.stroke();
+
+        // Status power LED (cyan, or amber-gold lock if hailed orbital ship)
+        ctx.fillStyle = shipHailed ? '#fbbf24' : '#22d3ee';
+        ctx.beginPath();
+        ctx.arc(px + 18.6, py + 26.2, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Unpowered blackout standby amber LED
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(px + 18.6, py + 26.2, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Keyboard / toggle bank along console lip
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(px + 7.0, py + 25.4, 9.5, 2.2);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(px + 8.0, py + 26.0, 2.2, 1.0);
+      ctx.fillRect(px + 11.2, py + 26.0, 2.2, 1.0);
+      ctx.fillRect(px + 14.2, py + 26.0, 1.8, 1.0);
+
+      // Right-rear steel antenna mast pedestal
+      const dishX = px + TILE_SIZE - 10.5;
+      const dishY = py + 11.5;
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(dishX - 2.0, dishY + 1.5, 4.0, 12.5);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(dishX - 0.8, dishY + 2.0, 1.6, 11.5);
+
+      // Rotating parabolic dish (deterministic with animT + tileHash; halts when unpowered or reducedMotion)
+      const dishAngle = powered
+        ? -Math.PI * 0.35 + Math.sin(animT * 1.15 + seed * Math.PI * 2) * 0.72
+        : -Math.PI * 0.35 + (seed - 0.5) * 0.4;
+
+      ctx.save();
+      ctx.translate(dishX, dishY);
+      ctx.rotate(dishAngle);
+
+      // Parabolic reflector outer bowl
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(0, 0, 7.6, Math.PI * 0.58, Math.PI * 1.42, false);
+      ctx.quadraticCurveTo(-2.0, 0, -1.9, 7.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner concave dish face highlight
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(-0.8, 0, 5.4, Math.PI * 0.64, Math.PI * 1.36, false);
+      ctx.fill();
+
+      // Feed horn strut + transmitter tip
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(-2.5, 0);
+      ctx.lineTo(4.6, 0);
+      ctx.stroke();
+
+      ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(4.8, 0, 1.65, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pulsing cyan radio arcs radiating from dish focal point when powered (culled in lowPerf)
+      if (powered && !lowPerf) {
+        for (let i = 0; i < 3; i++) {
+          const wavePhase = (animT * 1.2 + seed + i / 3) % 1;
+          const arcR = 5.5 + wavePhase * 11.5;
+          const alpha = Math.max(0.08, (1 - wavePhase) * 0.78);
+          ctx.strokeStyle = hasActiveShip ? '#38bdf8' : '#22d3ee';
+          ctx.globalAlpha = alpha;
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          ctx.arc(4.8, 0, arcR, -0.58, 0.58);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      ctx.restore();
+      break;
+    }
+
+    case 'orbital_trade_beacon': {
+      // Subtle radius-7 trade coverage ring (when powered & showTradeRing & !lowPerf)
+      if (powered && showTradeRing && !lowPerf) {
+        const ringR = tradeRadiusTiles * TILE_SIZE;
+        ctx.save();
+        ctx.fillStyle = hasActiveShip
+          ? 'rgba(251, 191, 36, 0.045)'
+          : 'rgba(34, 211, 238, 0.035)';
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = hasActiveShip ? '#fbbf24' : '#22d3ee';
+        ctx.globalAlpha = hasActiveShip ? 0.34 : 0.24;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 5.5, 11.5, 5.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Heavy 2.5D steel tripod stabilizer legs
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      for (const [lx, ly] of [
+        [px + 6.5, py + TILE_SIZE - 7.0],
+        [px + TILE_SIZE - 6.5, py + TILE_SIZE - 7.0],
+        [cx, py + 7.5],
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + 1);
+        ctx.lineTo(lx, ly);
+        ctx.stroke();
+        ctx.fillStyle = '#94a3b8';
+        ctx.beginPath();
+        ctx.arc(lx, ly, 2.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Octagonal steel collar housing
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 8.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7.2, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Pulsing cyan/amber beacon dome
+      const pulse = 0.5 + 0.5 * Math.sin(animT * 3.4 + seed * Math.PI * 2);
+      if (powered) {
+        if (!lowPerf) {
+          const haloR = 11 + pulse * 5.5;
+          const halo = ctx.createRadialGradient(cx, cy - 1, 2, cx, cy - 1, haloR);
+          if (hasActiveShip) {
+            halo.addColorStop(0, `rgba(251, 191, 36, ${(0.36 + pulse * 0.24).toFixed(3)})`);
+            halo.addColorStop(0.55, 'rgba(34, 211, 238, 0.22)');
+            halo.addColorStop(1, 'rgba(34, 211, 238, 0)');
+          } else {
+            halo.addColorStop(0, `rgba(34, 211, 238, ${(0.34 + pulse * 0.24).toFixed(3)})`);
+            halo.addColorStop(1, 'rgba(34, 211, 238, 0)');
+          }
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(cx, cy - 1, haloR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Translucent cyan beacon dome
+        ctx.fillStyle = '#0284c7';
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1, 5.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = hasActiveShip && pulse > 0.5 ? '#fbbf24' : '#22d3ee';
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1.4, 4.1 + pulse * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Top glass specular glint
+        ctx.fillStyle = '#bae6fd';
+        ctx.beginPath();
+        ctx.arc(cx - 1.6, cy - 3.0, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Blackout / unpowered amber standby dome
+        ctx.fillStyle = '#78350f';
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1, 5.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1.2, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Orbital drop-pod landing glow when orbital goods are dropping in
+      if (landing) {
+        drawOrbitalDropLandingGlow25d(ctx, cx, cy, animT, seed, lowPerf);
+      }
+      break;
+    }
+
+    case 'pod_launcher': {
+      // Ground shadow & blast trench
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+      ctx.beginPath();
+      ctx.roundRect(px + 2, py + TILE_SIZE - 6.5, TILE_SIZE - 4, 5.5, 2.0);
+      ctx.fill();
+
+      // Heavy steel launch pad base plate
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 4, TILE_SIZE - 6, TILE_SIZE - 8, 2.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner recessed blast grating
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 7.5, py + 8.5, TILE_SIZE - 15, TILE_SIZE - 17);
+
+      // Caution chevron stripes along lower apron
+      ctx.fillStyle = '#f59e0b';
+      for (let i = 0; i < 4; i++) {
+        ctx.fillRect(px + 5.5 + i * 6.5, py + TILE_SIZE - 7.5, 3.6, 2.4);
+      }
+
+      // 4 corner steel anchor bolts
+      ctx.fillStyle = '#94a3b8';
+      for (const [bx, by] of [
+        [px + 5.8, py + 6.8],
+        [px + TILE_SIZE - 5.8, py + 6.8],
+        [px + 5.8, py + TILE_SIZE - 10.5],
+        [px + TILE_SIZE - 5.8, py + TILE_SIZE - 10.5],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(bx, by, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Curved steel cradle clamp arms
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 8.6, Math.PI * 0.22, Math.PI * 0.78);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 8.6, Math.PI * 1.22, Math.PI * 1.78);
+      ctx.stroke();
+
+      // Left-side Chemfuel tank & proportional fuel gauge bar
+      ctx.fillStyle = '#78350f';
+      ctx.fillRect(px + 4.5, py + 10.5, 3.4, 13.0);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(px + 5.2, py + 11.2, 2.0, 11.6);
+      if (fuelRatio > 0) {
+        const fillH = Math.max(1.5, fuelRatio * 11.6);
+        ctx.fillStyle = fuelRatio >= 0.99 ? '#38bdf8' : '#fb923c';
+        ctx.fillRect(px + 5.2, py + 11.2 + (11.6 - fillH), 2.0, fillH);
+      }
+
+      // Seated or launching rocket pod on cradle
+      if (launching) {
+        const lift = 6 + launchProgress * 22;
+        drawFieryLaunchStreak25d(ctx, cx, cy + 4, lift + 8, animT, seed, lowPerf);
+        drawRocketPodBody25d(ctx, cx, cy - lift, 0.88, true, true);
+      } else if (hasPod) {
+        drawRocketPodBody25d(ctx, cx, cy - 2.0, 0.85, fuelChemfuel > 0, false);
+      }
+      break;
+    }
+
+    case 'transport_pod': {
+      if (launching) {
+        // Ascending rocket pod with fiery launch streak
+        const lift = 8 + launchProgress * 24;
+        drawFieryLaunchStreak25d(ctx, cx, cy + 6, lift + 10, animT, seed, lowPerf);
+        drawRocketPodBody25d(ctx, cx, cy - lift, 0.95, true, true);
+      } else if (landing) {
+        // Orbital drop-pod landing glow + atmospheric reentry heat-shield arc + descending pod
+        const descent = reducedMotion ? 6 : 3 + (1 - ((animT * 0.8 + seed) % 1)) * 14;
+        drawOrbitalDropLandingGlow25d(ctx, cx, cy + 2, animT, seed, lowPerf);
+
+        // Reentry heat-shield flare under descending pod
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy - descent + 9, 8.5, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy - descent + 9.5, 6.2, Math.PI * 0.18, Math.PI * 0.82);
+        ctx.stroke();
+
+        drawRocketPodBody25d(ctx, cx, cy - descent, 0.95, true, false);
+      } else {
+        // Ground shadow + fueled rocket pod resting on landing struts
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+        ctx.beginPath();
+        ctx.ellipse(cx, py + TILE_SIZE - 5.0, 9.5, 4.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        drawRocketPodBody25d(ctx, cx, cy - 1.5, 0.96, fuelChemfuel > 0, false);
+      }
+      break;
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive live rendering hook for Wave 36/37 `livingExpansion.commsOrbital` structures.
+ * Reads `state.livingExpansion?.commsOrbital` (or fallback `state.commsOrbital`)
+ * directly from GameState. Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveCommsOrbitalPods(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const rec = state as unknown as {
+    commsOrbital?: Record<string, unknown>;
+    livingExpansion?: {
+      commsOrbital?: Record<string, unknown>;
+      commsOrbitalPods?: Record<string, unknown>;
+    };
+  };
+  const co =
+    rec.livingExpansion?.commsOrbital ??
+    rec.livingExpansion?.commsOrbitalPods ??
+    rec.commsOrbital;
+  if (!co || typeof co !== 'object') return;
+
+  const structures = co.structures as Array<Record<string, unknown>> | undefined;
+  if (!Array.isArray(structures) || structures.length === 0) return;
+
+  const gridPowered = typeof co.gridPowered === 'boolean' ? co.gridPowered : colonyPowered;
+  const activeShip = co.activeShip as { hailed?: boolean } | null | undefined;
+  const hasActiveShip = Boolean(activeShip && typeof activeShip === 'object');
+  const shipHailed = Boolean(activeShip?.hailed);
+  const currentDay = typeof co.currentDay === 'number' && Number.isFinite(co.currentDay)
+    ? co.currentDay
+    : state.day;
+
+  // Identify launchers with a recent pod mission on currentDay for fiery launch streak feedback
+  const recentLauncherUids = new Set<string>();
+  const podMissions = co.podMissions as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(podMissions)) {
+    for (let i = 0; i < podMissions.length; i++) {
+      const m = podMissions[i];
+      if (!m || typeof m.launcherUid !== 'string') continue;
+      const mDay = typeof m.day === 'number' && Number.isFinite(m.day) ? m.day : -1;
+      if (mDay === currentDay) {
+        recentLauncherUids.add(m.launcherUid);
+      }
+    }
+  }
+
+  // Check if an orbital drop-pod trade occurred on currentDay for beacon landing glow
+  let recentOrbitalDrop = false;
+  const tradeReceipts = co.tradeReceipts as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(tradeReceipts)) {
+    for (let i = 0; i < tradeReceipts.length; i++) {
+      const r = tradeReceipts[i];
+      if (!r) continue;
+      const rDay = typeof r.day === 'number' && Number.isFinite(r.day) ? r.day : -1;
+      if (rDay === currentDay && r.side === 'buy') {
+        recentOrbitalDrop = true;
+        break;
+      }
+    }
+  }
+
+  for (let i = 0; i < structures.length; i++) {
+    const s = structures[i];
+    if (!s) continue;
+    const kind = s.id;
+    if (typeof kind !== 'string' || !isWave37OrbitalPodType(kind)) continue;
+    const tx = typeof s.x === 'number' && Number.isFinite(s.x) ? s.x : NaN;
+    const ty = typeof s.y === 'number' && Number.isFinite(s.y) ? s.y : NaN;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+
+    // Generous culling margin for orbital_trade_beacon so its radius-7 ring remains visible
+    const margin = kind === 'orbital_trade_beacon' ? 8 : 2;
+    if (tx < minX - margin || tx > maxX + margin || ty < minY - margin || ty > maxY + margin) {
+      continue;
+    }
+
+    // Avoid double-drawing if the tile already carries the same placed structure
+    const tileStructType = state.tiles[Math.floor(ty)]?.[Math.floor(tx)]?.structure?.type as string | undefined;
+    if (tileStructType === kind) continue;
+
+    const uid = typeof s.uid === 'string' ? s.uid : '';
+    const isLaunching =
+      Boolean(s.launching) ||
+      (typeof s.launchProgress === 'number' && Number.isFinite(s.launchProgress) && s.launchProgress > 0) ||
+      (kind === 'pod_launcher' && uid.length > 0 && recentLauncherUids.has(uid));
+    const isLanding =
+      Boolean(s.landing) ||
+      Boolean(s.dropPodLanding) ||
+      (kind === 'orbital_trade_beacon' && recentOrbitalDrop);
+
+    drawWave37OrbitalPodSprite(ctx, kind, tx * TILE_SIZE, ty * TILE_SIZE, {
+      powered: typeof s.powered === 'boolean' ? s.powered : gridPowered,
+      hasActiveShip,
+      shipHailed,
+      fuelChemfuel: typeof s.fuelChemfuel === 'number' ? s.fuelChemfuel : undefined,
+      hasPod: typeof s.hasPod === 'boolean' ? s.hasPod : undefined,
+      showTradeRing: typeof s.showTradeRing === 'boolean' ? s.showTradeRing : true,
+      launching: isLaunching,
+      launchProgress: typeof s.launchProgress === 'number' ? s.launchProgress : undefined,
+      landing: isLanding,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tx,
+      tileY: ty,
+    });
+  }
+}
+
 
 
 

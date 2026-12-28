@@ -801,6 +801,9 @@ function compactRuntimeBridgeMetadata(
     if (le.structuresTemp && typeof le.structuresTemp === 'object') {
       compactedLe.structuresTemp = le.structuresTemp;
     }
+    if (le.commsOrbital && typeof le.commsOrbital === 'object') {
+      compactedLe.commsOrbital = le.commsOrbital;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -810,6 +813,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.emergentSandbox) out.wave33EmergentSandbox = undefined;
     if (compactedLe.federation) out.wave35Federation = undefined;
     if (compactedLe.structuresTemp) out.wave36StructuresTemp = undefined;
+    if (compactedLe.commsOrbital) out.wave37CommsOrbital = undefined;
   }
 
   return out;

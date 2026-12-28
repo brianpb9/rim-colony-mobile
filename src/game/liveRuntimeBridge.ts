@@ -385,6 +385,66 @@ import {
   type TerrainKind,
   type TileCoord,
 } from './systems/rimworldStructuresTemp';
+import {
+  ALLIED_CALL_GOODWILL_COST,
+  ALLIED_CALL_SILVER_FEE,
+  ALLIED_FACTION_MIN_GOODWILL,
+  CHEMFUEL_PER_TILE,
+  COMMS_CONSOLE_POWER_W,
+  COMMS_ORBITAL_PODS_SAVE_VERSION,
+  COMMS_STRUCTURE_CATALOG,
+  DEFAULT_ORBITAL_FACTIONS,
+  ORBITAL_ITEM_CATALOG,
+  ORBITAL_ITEM_IDS,
+  ORBITAL_SHIP_ARCHETYPE_SPECS,
+  ORBITAL_TRADE_BEACON_POWER_W,
+  ORBITAL_TRADE_BEACON_RADIUS,
+  POD_LAUNCHER_MAX_FUEL,
+  TRANSPORT_POD_MAX_MASS_KG,
+  buildCommsOrbitalAiMindDigest,
+  buildCommsStructure,
+  calculatePodFuelCost,
+  callAlliedFaction,
+  createInitialCommsOrbitalPodsState,
+  deserializeCommsOrbitalPodsState,
+  executeOrbitalTrade,
+  formatCommsOrbitalChronicleDigest,
+  getOrbitalItemPrices,
+  getPoweredBeacons,
+  getTotalCommsPowerDrawW,
+  hailOrbitalShip,
+  hasPoweredCommsConsole,
+  isShipInOrbit,
+  launchTransportPod,
+  measureCommsOrbitalPodsSaveBytes,
+  refuelPodLauncher,
+  serializeCommsOrbitalPodsState,
+  tickCommsOrbitalPods,
+  verifyOrbitalZeroArbitrage,
+  type AlliedCallPurpose,
+  type AlliedFactionCallReceipt,
+  type AlliedPaymentMethod,
+  type BuildCommsStructureResult,
+  type CallAlliedFactionResult,
+  type ColonyResourceMap,
+  type CommsOrbitalAiMindDigest,
+  type CommsOrbitalPodsState,
+  type CommsStructureId,
+  type CompactCommsOrbitalPodsSave,
+  type HailOrbitalShipResult,
+  type LaunchTransportPodResult,
+  type OrbitalFactionStanding,
+  type OrbitalItemId,
+  type OrbitalShipArchetype,
+  type OrbitalTradeQuote,
+  type OrbitalTradeReceipt,
+  type OrbitalTradeResult,
+  type PlacedCommsStructure,
+  type PodColonistPassenger,
+  type PodMissionKind,
+  type PodMissionReceipt,
+  type StockpileTile,
+} from './systems/commsOrbitalPods';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -514,6 +574,8 @@ export interface LivingExpansionStorage {
   federation?: CompactFederationSave;
   /** Compact Structures, Furniture, Temperature & Recreation save (strictly Day 8+ or explicitly activated). */
   structuresTemp?: CompactStructuresTempSave;
+  /** Compact Comms Console, Orbital Trade & Transport Pods save (strictly Day 10+ or explicitly activated). */
+  commsOrbital?: CompactCommsOrbitalPodsSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -746,6 +808,7 @@ type BridgeAugmentedState = GameState & {
   wave33Emergent?: CompactWave33EmergentSave;
   wave35Federation?: CompactFederationSave;
   wave36StructuresTemp?: CompactStructuresTempSave;
+  wave37CommsOrbital?: CompactCommsOrbitalPodsSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3314,6 +3377,8 @@ interface LivingExpansionRuntimeCache {
   federationSourceRef?: CompactFederationSave;
   structuresTemp?: StructuresTempState;
   structuresTempSourceRef?: CompactStructuresTempSave;
+  commsOrbital?: CommsOrbitalPodsState;
+  commsOrbitalSourceRef?: CompactCommsOrbitalPodsSave;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3811,6 +3876,18 @@ export function compactLivingExpansionMetadata(
   }
   if (exp.federation) {
     out.federation = encodeCompactFederationForSave(getLiveFederationState(s), aggressivePrune);
+  }
+  if (exp.structuresTemp) {
+    out.structuresTemp = encodeCompactStructuresTempForSave(
+      getLiveStructuresTempState(s),
+      aggressivePrune
+    );
+  }
+  if (exp.commsOrbital) {
+    out.commsOrbital = encodeCompactCommsOrbitalForSave(
+      getLiveCommsOrbitalState(s),
+      aggressivePrune
+    );
   }
 
   return out;
@@ -7506,6 +7583,929 @@ function stepLiveWave36StructuresTempDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 37 Track 1 Live Wiring: Comms Console, Orbital Trade Beacon & Transport Pods
+// ============================================================================
+
+const COMMS_ORBITAL_START_DAY = 10;
+const COMMS_ORBITAL_COMPACT_MAX_BYTES = 2000;
+
+export interface HailLiveOrbitalShipOptions {
+  negotiatorName?: string;
+  negotiatorSocial?: number;
+  gridPowered?: boolean;
+}
+
+export interface TradeLiveOrbitalItemInput {
+  side: 'buy' | 'sell';
+  itemId: OrbitalItemId;
+  qty: number;
+  negotiatorSocial?: number;
+  gridPowered?: boolean;
+  tiles?: readonly StockpileTile[];
+}
+
+export interface CallLiveAlliedFactionInput {
+  factionId: string;
+  purpose: AlliedCallPurpose;
+  paymentMethod: AlliedPaymentMethod;
+  negotiatorName?: string;
+  gridPowered?: boolean;
+}
+
+export interface LaunchLiveTransportPodInput {
+  launcherUid: string;
+  kind: PodMissionKind;
+  distanceTiles: number;
+  targetId: string;
+  targetName: string;
+  cargo?: Partial<Record<OrbitalItemId, number>>;
+  silver?: number;
+  colonist?: PodColonistPassenger | null;
+  extraColonists?: readonly PodColonistPassenger[];
+  dropZoneX?: number;
+  dropZoneY?: number;
+  autoRefuelFromStockpile?: boolean;
+}
+
+export interface BuildLiveCommsStructureInput {
+  id: CommsStructureId;
+  x: number;
+  y: number;
+  launcherUid?: string;
+  unlockedTechs?: UnlockedTechInput;
+}
+
+export interface LiveCommsOrbitalSummary {
+  day: number;
+  gridPowered: boolean;
+  totalPowerDrawW: number;
+  hasCommsConsole: boolean;
+  poweredBeaconCount: number;
+  launcherCount: number;
+  readyPodCount: number;
+  alliedFactionCount: number;
+  activeShip: CommsOrbitalPodsState['activeShip'];
+  nextShipArrivalDay: number;
+  zeroArbitrageValid: boolean;
+  digest: CommsOrbitalAiMindDigest;
+  headline: string;
+}
+
+function roundComms2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function readLiveCommsResourceBag(s: GameState): ColonyResourceMap {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const bag: ColonyResourceMap = {};
+  const silver = ext.silver;
+  if (typeof silver === 'number' && Number.isFinite(silver) && silver > 0) {
+    bag.silver = Math.floor(silver);
+  }
+  for (const itemId of ORBITAL_ITEM_IDS) {
+    const raw = ext[itemId];
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) continue;
+    bag[itemId] = itemId === 'chemfuel' ? roundComms2(raw) : Math.floor(raw);
+  }
+  return bag;
+}
+
+function applyCommsResourceBagDeltaToLiveState(
+  s: GameState,
+  before: ColonyResourceMap,
+  after: ColonyResourceMap
+): ColonyResourceMap {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const deltaMap: ColonyResourceMap = {};
+
+  const silverDelta = Math.floor(after.silver ?? 0) - Math.floor(before.silver ?? 0);
+  if (silverDelta !== 0) {
+    ext.silver = Math.max(0, Math.floor((ext.silver ?? 0) + silverDelta));
+    deltaMap.silver = silverDelta;
+  }
+
+  for (const itemId of ORBITAL_ITEM_IDS) {
+    const bVal = before[itemId] ?? 0;
+    const aVal = after[itemId] ?? 0;
+    const rawDelta = itemId === 'chemfuel' ? roundComms2(aVal - bVal) : Math.floor(aVal) - Math.floor(bVal);
+    if (rawDelta === 0) continue;
+    const current = ext[itemId] ?? 0;
+    const nextVal =
+      itemId === 'chemfuel'
+        ? Math.max(0, roundComms2(current + rawDelta))
+        : Math.max(0, Math.floor(current + rawDelta));
+    ext[itemId] = nextVal;
+    deltaMap[itemId] = rawDelta;
+  }
+
+  return deltaMap;
+}
+
+function resolvePawnCommsSocialLevel(pawn: Pawn | null | undefined): number {
+  if (!pawn) return 5;
+  const rawSkills = pawn.skills as unknown as Record<string, number | undefined> | undefined;
+  if (typeof rawSkills?.social === 'number' && Number.isFinite(rawSkills.social)) {
+    return Math.max(0, Math.min(20, Math.floor(rawSkills.social)));
+  }
+  const intel = typeof pawn.skills?.intellectual === 'number' ? pawn.skills.intellectual : 5;
+  const moraleBonus = typeof pawn.social === 'number' ? Math.floor(pawn.social / 25) : 2;
+  return Math.max(0, Math.min(20, Math.floor(intel + moraleBonus)));
+}
+
+function resolveLiveCommsNegotiator(
+  s: GameState,
+  overrideName?: string,
+  overrideSocial?: number
+): { name: string; social: number } {
+  const campCrew = getLivingAtCampColonists(s);
+  let best = campCrew.find((p) => p.id === s.mayorId || p.isMayor) ?? campCrew[0] ?? null;
+  for (const pawn of campCrew) {
+    if (resolvePawnCommsSocialLevel(pawn) > resolvePawnCommsSocialLevel(best)) {
+      best = pawn;
+    }
+  }
+  const name =
+    typeof overrideName === 'string' && overrideName.trim().length > 0
+      ? overrideName.trim()
+      : best?.name ?? resolveCurrentMayor(s).name ?? 'Colony Negotiator';
+  const rawSocial =
+    typeof overrideSocial === 'number' && Number.isFinite(overrideSocial)
+      ? overrideSocial
+      : resolvePawnCommsSocialLevel(best);
+  const social = Math.max(0, Math.min(20, Math.floor(rawSocial)));
+  return { name, social };
+}
+
+function resolveLiveCommsGridPowered(s: GameState, override?: boolean): boolean {
+  return typeof override === 'boolean' ? override : getColonyPower(s).powered;
+}
+
+function encodeCompactCommsOrbitalForSave(
+  state: CommsOrbitalPodsState,
+  aggressivePrune = false
+): CompactCommsOrbitalPodsSave {
+  let maxChronicle = aggressivePrune ? 2 : 4;
+  let maxReceipts = aggressivePrune ? 2 : 4;
+  let maxCalls = aggressivePrune ? 2 : 4;
+  let maxPods = aggressivePrune ? 2 : 4;
+
+  let compact = serializeCommsOrbitalPodsState({
+    ...state,
+    tradeReceipts: state.tradeReceipts.slice(-maxReceipts),
+    factionCalls: state.factionCalls.slice(-maxCalls),
+    podMissions: state.podMissions.slice(-maxPods),
+    chronicle: state.chronicle.slice(-maxChronicle),
+  });
+
+  // Strictly enforce < 2 KB payload cap in saves while preserving structures, ship & factions
+  const encoder = new TextEncoder();
+  while (
+    encoder.encode(JSON.stringify(compact)).length > COMMS_ORBITAL_COMPACT_MAX_BYTES &&
+    (maxChronicle > 0 || maxReceipts > 0 || maxCalls > 0 || maxPods > 0)
+  ) {
+    if (maxChronicle > 0) maxChronicle = Math.max(0, maxChronicle - 1);
+    else if (maxPods > 0) maxPods = Math.max(0, maxPods - 1);
+    else if (maxReceipts > 0) maxReceipts = Math.max(0, maxReceipts - 1);
+    else if (maxCalls > 0) maxCalls = Math.max(0, maxCalls - 1);
+
+    compact = serializeCommsOrbitalPodsState({
+      ...state,
+      tradeReceipts: state.tradeReceipts.slice(-maxReceipts),
+      factionCalls: state.factionCalls.slice(-maxCalls),
+      podMissions: state.podMissions.slice(-maxPods),
+      chronicle: state.chronicle.slice(-maxChronicle),
+    });
+  }
+
+  return compact;
+}
+
+function buildInitialLiveCommsOrbitalState(s: GameState): CommsOrbitalPodsState {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const seed = deriveWorldSeed(s);
+  const factions: OrbitalFactionStanding[] = DEFAULT_ORBITAL_FACTIONS.map((f) => ({ ...f }));
+  if (Array.isArray(s.factions)) {
+    for (const fac of s.factions) {
+      if (!fac || fac.kind === 'pirate' || fac.kind === 'mech' || fac.isEchoColony) continue;
+      const existing = factions.find((f) => f.id === fac.id);
+      if (existing) {
+        existing.goodwill = Math.max(-100, Math.min(100, Math.floor(fac.goodwill)));
+      } else if (factions.length < 5) {
+        factions.push({
+          id: fac.id,
+          name: fac.name,
+          goodwill: Math.max(-100, Math.min(100, Math.floor(fac.goodwill))),
+          cooldownUntilDay: 1,
+        });
+      }
+    }
+  }
+  return createInitialCommsOrbitalPodsState({ seed, day, factions });
+}
+
+function recordCommsOrbitalThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 88, chosen: true },
+      {
+        label: 'Hold orbital comms channel silent',
+        score: 39,
+        rejectedReason: 'Active orbital trade windows and transport pods strengthen colony logistics',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  const mayor = resolveCurrentMayor(s);
+  const peerId = mayor.id && mayor.id !== opts.actorId ? mayor.id : 'colony_quartermaster';
+  const peerName = mayor.name && mayor.name !== opts.actorName ? mayor.name : 'Colony Quartermaster';
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: 'Orbital Steward',
+    targetName: peerName,
+    intent: 'report',
+    message: opts.headline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: peerId,
+    speakerName: peerName,
+    speakerRole: 'Leader AI',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: opts.outcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 37 Live Comms Console, Orbital Trade Beacon & Transport Pods state.
+ * Lazy-hydrates from compact `livingExpansion.commsOrbital` (or `wave37CommsOrbital` mirror)
+ * or synthesizes a deterministic initial state without mutating `s`.
+ */
+export function getLiveCommsOrbitalState(s: GameState): CommsOrbitalPodsState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.commsOrbital ?? aug.wave37CommsOrbital;
+
+  if (cache.commsOrbital && cache.commsOrbitalSourceRef === persisted) {
+    return cache.commsOrbital;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && persisted.v === COMMS_ORBITAL_PODS_SAVE_VERSION
+      ? deserializeCommsOrbitalPodsState(persisted)
+      : buildInitialLiveCommsOrbitalState(s);
+
+  cache.commsOrbital = hydrated;
+  cache.commsOrbitalSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists a `CommsOrbitalPodsState` compactly (< 2 KB) into `livingExpansion.commsOrbital`
+ * (and the `wave37CommsOrbital` save mirror for lossless `storage.ts` round-trips).
+ */
+export function setLiveCommsOrbitalState(
+  s: GameState,
+  next: CommsOrbitalPodsState
+): CommsOrbitalPodsState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactCommsOrbitalForSave(next, false);
+  exp.commsOrbital = compact;
+  aug.wave37CommsOrbital = compact;
+  cache.commsOrbital = next;
+  cache.commsOrbitalSourceRef = compact;
+  return next;
+}
+
+/**
+ * Live action: build a Comms Console, Orbital Trade Beacon, Pod Launcher, or Transport Pod
+ * with strict real resource debits from `s.resources` and tech gating.
+ */
+export function buildLiveCommsStructure(
+  s: GameState,
+  input: BuildLiveCommsStructureInput
+): BuildCommsStructureResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const bagBefore = readLiveCommsResourceBag(s);
+  const unlockedTechs = collectLiveUnlockedTechs(s, input.unlockedTechs);
+  const res = buildCommsStructure(st, {
+    id: input.id,
+    x: input.x,
+    y: input.y,
+    launcherUid: input.launcherUid,
+    resources: bagBefore,
+    unlockedTechs,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyCommsResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveCommsOrbitalState(s, res.state);
+
+  const spec = COMMS_STRUCTURE_CATALOG[input.id];
+  recordCommsOrbitalThoughtAndChronicle(s, {
+    title: `Built ${spec.label}`,
+    headline: `Constructed ${spec.label} (${res.uid ?? input.id}) at (${Math.floor(input.x)}, ${Math.floor(input.y)}).`,
+    newsCategory: 'house',
+    plan: `comms_build_${res.uid ?? input.id}_d${day}`,
+    aiCategory: 'building',
+    actorId: 'comms_orbital_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Colony expanded orbital comms and pod launch infrastructure.`,
+    decision: `Construct ${spec.label} using stockpile steel and components`,
+    outcome: `${spec.label} operational (${spec.powerW > 0 ? `${spec.powerW}W draw` : 'unpowered'}).`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: refuel an intact Pod Launcher from real colony `s.resources.chemfuel`.
+ */
+export function refuelLivePodLauncher(
+  s: GameState,
+  launcherUid: string,
+  chemfuelAmount: number
+): {
+  ok: boolean;
+  reason?: string;
+  addedChemfuel: number;
+  state: CommsOrbitalPodsState;
+  resources: ColonyResourceMap;
+} {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const bagBefore = readLiveCommsResourceBag(s);
+  const res = refuelPodLauncher(st, {
+    launcherUid,
+    chemfuelAmount,
+    resources: bagBefore,
+  });
+  if (!res.ok || res.addedChemfuel <= 0) {
+    return res;
+  }
+
+  applyCommsResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveCommsOrbitalState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: hail the currently orbiting Orbital Trade Ship via a powered Comms Console (200W).
+ */
+export function hailLiveOrbitalShip(
+  s: GameState,
+  options?: HailLiveOrbitalShipOptions
+): HailOrbitalShipResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const gridPowered = resolveLiveCommsGridPowered(s, options?.gridPowered);
+  const negotiator = resolveLiveCommsNegotiator(
+    s,
+    options?.negotiatorName,
+    options?.negotiatorSocial
+  );
+
+  const res = hailOrbitalShip(st, {
+    gridPowered,
+    negotiatorName: negotiator.name,
+    negotiatorSocial: negotiator.social,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  setLiveCommsOrbitalState(s, res.state);
+
+  if (res.ship) {
+    const archLabel = ORBITAL_SHIP_ARCHETYPE_SPECS[res.ship.archetype].label;
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: `Hailed ${res.ship.name}`,
+      headline: `${negotiator.name} hailed ${res.ship.name} (${archLabel}, ${res.ship.silverReserve} Silver reserve, ${res.remainingOrbitDays}d left in orbit).`,
+      newsCategory: 'market',
+      plan: `comms_hail_${res.ship.id}_d${day}`,
+      aiCategory: 'diplomacy',
+      actorId: 'comms_orbital_steward',
+      actorName: negotiator.name,
+      situation: `${res.ship.name} is passing overhead within Comms Console range.`,
+      decision: `Open orbital trade channel with ${res.ship.name}`,
+      outcome: `Received ${res.quotes.length} zero-arbitrage orbital trade quotes.`,
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Live action: buy or sell an item with the orbiting Orbital Trade Ship via powered Orbital Trade Beacon.
+ * Enforces real `s.resources` & Silver conservation and mathematical zero-arbitrage (`buyPrice > sellPrice`).
+ */
+export function tradeLiveOrbitalItem(
+  s: GameState,
+  input: TradeLiveOrbitalItemInput
+): OrbitalTradeResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const gridPowered = resolveLiveCommsGridPowered(s, input.gridPowered);
+  const negotiator = resolveLiveCommsNegotiator(s, undefined, input.negotiatorSocial);
+  const bagBefore = readLiveCommsResourceBag(s);
+
+  let tiles: StockpileTile[];
+  if (input.tiles) {
+    tiles = input.tiles.map((t) => ({
+      id: t.id,
+      x: t.x,
+      y: t.y,
+      silver: Math.max(0, Math.floor(t.silver)),
+      items: { ...t.items },
+    }));
+  } else {
+    const beacons = getPoweredBeacons(st, gridPowered);
+    const anchor = beacons[0];
+    const items: Partial<Record<OrbitalItemId, number>> = {};
+    for (const itemId of ORBITAL_ITEM_IDS) {
+      const qty = Math.floor(bagBefore[itemId] ?? 0);
+      if (qty > 0) items[itemId] = qty;
+    }
+    tiles = anchor
+      ? [
+          {
+            id: `live_beacon_pad_${anchor.uid}`,
+            x: anchor.x,
+            y: anchor.y,
+            silver: Math.floor(bagBefore.silver ?? 0),
+            items,
+          },
+        ]
+      : [];
+  }
+
+  const res = executeOrbitalTrade(st, {
+    side: input.side,
+    itemId: input.itemId,
+    qty: input.qty,
+    tiles,
+    gridPowered,
+    negotiatorSocial: negotiator.social,
+  });
+
+  if (!res.ok || !res.receipt || !res.conservation) {
+    return res;
+  }
+
+  // Apply exact conserved Silver & item deltas to live s.resources
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const silverDelta = res.conservation.colonySilverAfter - res.conservation.colonySilverBefore;
+  const itemDelta = res.conservation.colonyItemAfter - res.conservation.colonyItemBefore;
+  ext.silver = Math.max(0, Math.floor((ext.silver ?? 0) + silverDelta));
+  ext[input.itemId] = Math.max(
+    0,
+    input.itemId === 'chemfuel'
+      ? roundComms2((ext[input.itemId] ?? 0) + itemDelta)
+      : Math.floor((ext[input.itemId] ?? 0) + itemDelta)
+  );
+
+  setLiveCommsOrbitalState(s, res.state);
+
+  const itemLabel = ORBITAL_ITEM_CATALOG[input.itemId].label;
+  const verb = input.side === 'buy' ? 'Bought' : 'Sold';
+  const prep = input.side === 'buy' ? 'from' : 'to';
+  const shipName = res.state.activeShip?.name ?? res.receipt.shipId;
+  recordCommsOrbitalThoughtAndChronicle(s, {
+    title: `Orbital Trade: ${verb} ${res.receipt.qty}x ${itemLabel}`,
+    headline: `${verb} ${res.receipt.qty}x ${itemLabel} ${prep} ${shipName} for ${res.receipt.totalSilver} Silver (${res.receipt.unitPrice} each) via orbital drop-pod.`,
+    newsCategory: 'market',
+    plan: `comms_trade_${res.receipt.id}`,
+    aiCategory: 'economy',
+    actorId: 'comms_orbital_steward',
+    actorName: negotiator.name,
+    situation: `Orbital Trade Beacon covered stockpile exchange with ${shipName}.`,
+    decision: `${verb} ${res.receipt.qty}x ${itemLabel} at ${res.receipt.unitPrice} Silver/unit`,
+    outcome: `Conserved ${res.receipt.totalSilver} Silver and ${res.receipt.qty} ${itemLabel} between colony and ship.`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: call an Allied Faction via powered Comms Console (real 15 goodwill or 60 Silver escort fee, zero freebies).
+ */
+export function callLiveAlliedFaction(
+  s: GameState,
+  input: CallLiveAlliedFactionInput
+): CallAlliedFactionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const gridPowered = resolveLiveCommsGridPowered(s, input.gridPowered);
+  const negotiator = resolveLiveCommsNegotiator(s, input.negotiatorName);
+  const silverBefore = Math.max(0, Math.floor(s.resources?.silver ?? 0));
+
+  const res = callAlliedFaction(st, {
+    factionId: input.factionId,
+    purpose: input.purpose,
+    paymentMethod: input.paymentMethod,
+    gridPowered,
+    colonySilver: silverBefore,
+    negotiatorName: negotiator.name,
+  });
+
+  if (!res.ok || !res.receipt) {
+    return res;
+  }
+
+  // Apply real Silver fee or goodwill cost to live colony state
+  const silverDelta = res.colonySilver - silverBefore;
+  if (silverDelta !== 0) {
+    s.resources.silver = Math.max(0, Math.floor((s.resources.silver ?? 0) + silverDelta));
+  }
+  if (input.paymentMethod === 'goodwill' && Array.isArray(s.factions)) {
+    const liveFaction = s.factions.find((f) => f.id === input.factionId);
+    if (liveFaction) {
+      liveFaction.goodwill = Math.max(
+        -100,
+        Math.min(100, liveFaction.goodwill - ALLIED_CALL_GOODWILL_COST)
+      );
+    }
+  }
+
+  setLiveCommsOrbitalState(s, res.state);
+
+  const facName =
+    res.state.factions.find((f) => f.id === input.factionId)?.name ?? input.factionId;
+  const feeText =
+    input.paymentMethod === 'goodwill'
+      ? `-${ALLIED_CALL_GOODWILL_COST} goodwill`
+      : `${ALLIED_CALL_SILVER_FEE} Silver escort fee`;
+  recordCommsOrbitalThoughtAndChronicle(s, {
+    title: `Allied Comms: ${facName}`,
+    headline: `${negotiator.name} contacted ${facName} for ${input.purpose.replace(/_/g, ' ')} (${feeText}, ETA Day ${res.receipt.etaDay}).`,
+    newsCategory: 'market',
+    plan: `comms_call_${res.receipt.id}`,
+    aiCategory: 'diplomacy',
+    actorId: 'comms_orbital_steward',
+    actorName: negotiator.name,
+    situation: `Allied faction ${facName} reachable on Comms Console channel.`,
+    decision: `Dispatch ${input.purpose.replace(/_/g, ' ')} request paying ${feeText}`,
+    outcome: `${facName} confirmed dispatch arriving Day ${res.receipt.etaDay}.`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: launch a Transport Pod (Gift Pod, Emergency Supply Drop, or Rapid Assault Drop-Pod).
+ * Enforces real Chemfuel (2.25/tile), 150 kg mass cap, 1 colonist max, and atomic cargo debits from `s.resources`.
+ */
+export function launchLiveTransportPod(
+  s: GameState,
+  input: LaunchLiveTransportPodInput
+): LaunchTransportPodResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveCommsOrbitalState(s);
+  if (day > st.currentDay) {
+    st = tickCommsOrbitalPods(st, day);
+  }
+
+  const bagBefore = readLiveCommsResourceBag(s);
+  let workingState = st;
+  let workingBag: ColonyResourceMap = { ...bagBefore };
+
+  // Optional atomic top-up from real s.resources.chemfuel if launcher tank is short for this distance
+  if (input.autoRefuelFromStockpile !== false) {
+    const launcher = workingState.structures.find(
+      (x) => x.uid === input.launcherUid && x.id === 'pod_launcher' && x.hp > 0
+    );
+    const requiredFuel = calculatePodFuelCost(input.distanceTiles);
+    if (
+      launcher &&
+      launcher.hasPod &&
+      requiredFuel > 0 &&
+      requiredFuel <= POD_LAUNCHER_MAX_FUEL &&
+      launcher.fuelChemfuel < requiredFuel
+    ) {
+      const shortfall = roundComms2(requiredFuel - launcher.fuelChemfuel);
+      const refuelRes = refuelPodLauncher(workingState, {
+        launcherUid: launcher.uid,
+        chemfuelAmount: shortfall,
+        resources: workingBag,
+      });
+      if (refuelRes.ok) {
+        workingState = refuelRes.state;
+        workingBag = refuelRes.resources;
+      }
+    }
+  }
+
+  const res = launchTransportPod(workingState, {
+    launcherUid: input.launcherUid,
+    kind: input.kind,
+    distanceTiles: input.distanceTiles,
+    targetId: input.targetId,
+    targetName: input.targetName,
+    resources: workingBag,
+    cargo: input.cargo,
+    silver: input.silver,
+    colonist: input.colonist,
+    extraColonists: input.extraColonists,
+    dropZoneX: input.dropZoneX,
+    dropZoneY: input.dropZoneY,
+  });
+
+  if (!res.ok || !res.receipt) {
+    // Atomic rollback: do NOT debit Chemfuel or cargo if launch failed
+    return {
+      ...res,
+      state: st,
+      resources: bagBefore,
+    };
+  }
+
+  applyCommsResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+
+  // Mirror gift_pod goodwill gain to live s.factions if matching faction exists
+  if (input.kind === 'gift_pod' && res.giftGoodwillGain && Array.isArray(s.factions)) {
+    const liveFaction = s.factions.find((f) => f.id === input.targetId);
+    if (liveFaction) {
+      liveFaction.goodwill = Math.max(
+        -100,
+        Math.min(100, liveFaction.goodwill + res.giftGoodwillGain)
+      );
+    }
+  }
+
+  setLiveCommsOrbitalState(s, res.state);
+
+  const kindLabel =
+    input.kind === 'gift_pod'
+      ? 'Gift Pod'
+      : input.kind === 'emergency_supply_drop'
+        ? 'Emergency Supply Drop'
+        : 'Rapid Assault Drop-Pod';
+  recordCommsOrbitalThoughtAndChronicle(s, {
+    title: `Launched ${kindLabel}`,
+    headline: `Launched ${kindLabel} to ${input.targetName} (${res.receipt.distanceTiles} tiles, ${res.receipt.chemfuelSpent} Chemfuel, ${res.receipt.totalMassKg} kg payload).`,
+    newsCategory: input.kind === 'rapid_assault_pod' ? 'ring' : 'market',
+    plan: `comms_pod_${res.receipt.id}`,
+    aiCategory: input.kind === 'rapid_assault_pod' ? 'defense' : 'economy',
+    actorId: 'comms_orbital_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Pod launcher ${input.launcherUid} cleared for ballistic trajectory to ${input.targetName}.`,
+    decision: `Burn ${res.receipt.chemfuelSpent} Chemfuel (${CHEMFUEL_PER_TILE}/tile) to launch ${kindLabel}`,
+    outcome: `Payload (${res.receipt.totalMassKg}/${TRANSPORT_POD_MAX_MASS_KG} kg) launched; touchdown settles on Day ${day + 1}.`,
+  });
+
+  return res;
+}
+
+/**
+ * Pure read-only summary of Wave 37 Comms Console, Orbital Trade & Transport Pods state.
+ */
+export function getLiveCommsOrbitalSummary(s: GameState): LiveCommsOrbitalSummary {
+  const st = getLiveCommsOrbitalState(s);
+  const gridPowered = resolveLiveCommsGridPowered(s);
+  const intact = st.structures.filter((x) => x.hp > 0);
+  const launchers = intact.filter((x) => x.id === 'pod_launcher');
+  const readyPods = launchers.filter((x) => x.hasPod && x.fuelChemfuel >= CHEMFUEL_PER_TILE);
+  const alliedFactionCount = st.factions.filter(
+    (f) => f.goodwill >= ALLIED_FACTION_MIN_GOODWILL
+  ).length;
+  const digest = buildCommsOrbitalAiMindDigest(st, { gridPowered });
+  const activeShip =
+    st.activeShip && isShipInOrbit(st.activeShip, st.currentDay) ? st.activeShip : null;
+
+  return {
+    day: st.currentDay,
+    gridPowered,
+    totalPowerDrawW: getTotalCommsPowerDrawW(st, gridPowered),
+    hasCommsConsole: hasPoweredCommsConsole(st, gridPowered),
+    poweredBeaconCount: getPoweredBeacons(st, gridPowered).length,
+    launcherCount: launchers.length,
+    readyPodCount: readyPods.length,
+    alliedFactionCount,
+    activeShip,
+    nextShipArrivalDay: st.nextShipArrivalDay,
+    zeroArbitrageValid: verifyOrbitalZeroArbitrage().valid,
+    digest,
+    headline: digest.headline,
+  };
+}
+
+function stepLiveWave37CommsOrbitalDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.commsOrbital || aug.wave37CommsOrbital);
+
+  // Strictly lazy-init on Day 10+ (or when explicitly activated via exported wrappers),
+  // leaving Day 1-9 saves & tests 100% untouched.
+  if (day < COMMS_ORBITAL_START_DAY && !isPersisted) {
+    return;
+  }
+
+  const gridPowered = resolveLiveCommsGridPowered(s);
+  let st = getLiveCommsOrbitalState(s);
+
+  // First-time lazy initialization on Day 10+
+  if (!isPersisted) {
+    st = { ...st, currentDay: day };
+    setLiveCommsOrbitalState(s, st);
+    const digest = buildCommsOrbitalAiMindDigest(st, { gridPowered });
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: 'Orbital Comms & Pod Network Ready',
+      headline: `${digest.headline} ${digest.orbitalTradeSummary}`,
+      newsCategory: 'market',
+      plan: 'comms_orbital_init',
+      aiCategory: 'economy',
+      actorId: 'comms_orbital_steward',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+      situation: digest.commsStatus,
+      decision: 'Activate orbital trade ship tracking and transport pod telemetry',
+      outcome: digest.transportPodSummary,
+    });
+    return;
+  }
+
+  if (day <= st.currentDay) {
+    return;
+  }
+
+  const prevDay = st.currentDay;
+  const prevShip = st.activeShip;
+  const nextState = tickCommsOrbitalPods(st, day);
+  setLiveCommsOrbitalState(s, nextState);
+
+  const shipArrived =
+    nextState.activeShip !== null && nextState.activeShip.id !== prevShip?.id;
+  const shipDeparted =
+    prevShip !== null && (nextState.activeShip === null || nextState.activeShip.id !== prevShip.id);
+
+  // Settle arriving Transport Pods (launched on m.day, touchdown settles on m.day + 1)
+  const settledPods = nextState.podMissions.filter(
+    (m) => m.day + 1 > prevDay && m.day + 1 <= day
+  );
+  // Settle arriving Allied Faction Calls whose ETA fell in (prevDay, day]
+  const settledCalls = nextState.factionCalls.filter(
+    (c) => c.etaDay > prevDay && c.etaDay <= day
+  );
+
+  const digest = buildCommsOrbitalAiMindDigest(nextState, { gridPowered });
+  const stewardName = resolveCurrentMayor(s).name ?? 'Colony Quartermaster';
+
+  if (shipArrived && nextState.activeShip) {
+    const sh = nextState.activeShip;
+    const archLabel = ORBITAL_SHIP_ARCHETYPE_SPECS[sh.archetype].label;
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: `Orbital Ship Overhead: ${sh.name}`,
+      headline: `${sh.name} (${archLabel}) entered orbit on Day ${day} with ${sh.silverReserve} Silver reserve (departs Day ${sh.departureDay}).`,
+      newsCategory: 'market',
+      plan: `comms_ship_arrive_${sh.id}`,
+      aiCategory: 'economy',
+      actorId: 'comms_orbital_steward',
+      actorName: stewardName,
+      situation: digest.orbitalTradeSummary,
+      decision: hasPoweredCommsConsole(nextState, gridPowered)
+        ? `Ready Comms Console (${COMMS_CONSOLE_POWER_W}W) to hail ${sh.name}`
+        : `Note ${sh.name} passing overhead; Comms Console (${COMMS_CONSOLE_POWER_W}W) & Beacon (${ORBITAL_TRADE_BEACON_POWER_W}W, r=${ORBITAL_TRADE_BEACON_RADIUS}) needed for trade`,
+      outcome: formatCommsOrbitalChronicleDigest(nextState, 1)[0] ?? digest.headline,
+    });
+  } else if (shipDeparted && prevShip) {
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: `Orbital Ship Departed: ${prevShip.name}`,
+      headline: `${prevShip.name} left orbit on Day ${day}; next orbital trader expected Day ${nextState.nextShipArrivalDay}.`,
+      newsCategory: 'market',
+      plan: `comms_ship_depart_${prevShip.id}`,
+      aiCategory: 'economy',
+      actorId: 'comms_orbital_steward',
+      actorName: stewardName,
+      situation: digest.orbitalTradeSummary,
+      decision: 'Log orbital window closure and prepare stockpile for next trader',
+      outcome: `Next orbital trade window opens Day ${nextState.nextShipArrivalDay}.`,
+    });
+  }
+
+  for (const pod of settledPods) {
+    const summaryText =
+      pod.kind === 'gift_pod'
+        ? `Gift Pod (${pod.id}) touched down at ${pod.targetName}: +${pod.outcomeValue} goodwill confirmed.`
+        : pod.kind === 'emergency_supply_drop'
+          ? `Emergency Supply Drop (${pod.id}) reached Echo Sister City ${pod.targetName}: +${pod.outcomeValue} loyalty relief delivered.`
+          : `Rapid Assault Drop-Pod (${pod.id}) landed at ${pod.targetName} with combat rating ${pod.outcomeValue}.`;
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: `Transport Pod Settled: ${pod.targetName}`,
+      headline: summaryText,
+      newsCategory: pod.kind === 'rapid_assault_pod' ? 'ring' : 'market',
+      plan: `comms_pod_settle_${pod.id}`,
+      aiCategory: pod.kind === 'rapid_assault_pod' ? 'defense' : 'diplomacy',
+      actorId: 'comms_orbital_steward',
+      actorName: stewardName,
+      situation: `Ballistic pod ${pod.id} completed ${pod.distanceTiles}-tile flight (${pod.chemfuelSpent} Chemfuel).`,
+      decision: `Confirm touchdown and settle ${pod.kind.replace(/_/g, ' ')} outcome`,
+      outcome: summaryText,
+    });
+  }
+
+  for (const call of settledCalls) {
+    const facName =
+      nextState.factions.find((f) => f.id === call.factionId)?.name ?? call.factionId;
+    const arrivalText = `${facName} ${call.purpose.replace(/_/g, ' ')} arrived on Day ${day} (called Day ${call.day}).`;
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: `Allied Dispatch Arrived: ${facName}`,
+      headline: arrivalText,
+      newsCategory: call.purpose === 'request_military_aid' ? 'ring' : 'market',
+      plan: `comms_call_arrive_${call.id}`,
+      aiCategory: call.purpose === 'request_military_aid' ? 'defense' : 'diplomacy',
+      actorId: 'comms_orbital_steward',
+      actorName: stewardName,
+      situation: `Allied comms dispatch ${call.id} reached ETA Day ${call.etaDay}.`,
+      decision: `Receive ${facName} dispatch`,
+      outcome: arrivalText,
+    });
+  }
+
+  if (
+    !shipArrived &&
+    !shipDeparted &&
+    settledPods.length === 0 &&
+    settledCalls.length === 0 &&
+    day % 6 === 0
+  ) {
+    recordCommsOrbitalThoughtAndChronicle(s, {
+      title: 'Orbital & Pod Operations Digest',
+      headline: `Day ${day} Comms & Pods: ${digest.orbitalTradeSummary} ${digest.transportPodSummary}`,
+      newsCategory: 'market',
+      plan: `comms_orbital_digest_d${day}`,
+      aiCategory: 'economy',
+      actorId: 'comms_orbital_steward',
+      actorName: stewardName,
+      situation: digest.commsStatus,
+      decision: 'Publish periodic orbital traffic and transport pod readiness digest',
+      outcome: digest.headline,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -7620,6 +8620,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5i. Wave 36 Track 1: Day-8+ Live Structures, Furniture, Temperature & Recreation
   //     (Passive Cooler wood fuel draw, Cold-Chain Freezer state, Room Comfort & Recreation digests)
   stepLiveWave36StructuresTempDaily(s);
+
+  // 5j. Wave 37 Track 1: Day-10+ Live Comms Console, Orbital Trade Beacon & Transport Pods
+  //     (Orbital Trade Ship rotation, arriving Transport Pod settlement, Chronicle & AI Mind digests)
+  stepLiveWave37CommsOrbitalDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
