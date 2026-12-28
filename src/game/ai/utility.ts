@@ -39,7 +39,7 @@ import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
 import { getAmbientTemperature, getStationRoomWorkModifiers } from '../engine';
-import { canColonyReach, findPath } from '../pathfinding';
+import { canColonyReach, findPath, isTileWalkable } from '../pathfinding';
 import { getRelation } from '../social/social';
 import { findCompanion } from '../social/bonds';
 import { getActiveEdictModifiers } from '../social/societyLegacy16';
@@ -657,6 +657,206 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
   return needsInterrupt(state, pawn, j);
 }
 
+export type SevereWeatherKind = 'storm' | 'cold_snap' | 'heat_wave';
+
+function classifySevereWeather(state: GameState): SevereWeatherKind | null {
+  const wt = String(state.weather?.type ?? 'clear');
+  if (wt === 'storm') return 'storm';
+  if (wt === 'cold_snap') return 'cold_snap';
+  if (wt === 'heat_wave' || wt === 'heatwave') return 'heat_wave';
+  return null;
+}
+
+/**
+ * Pure read-only deterministic check: returns true when severe weather
+ * (`storm`, `cold_snap`, `heat_wave`/`heatwave`) makes seeking indoor shelter
+ * recommended for an undrafted outdoor colonist, while NEVER overriding
+ * life-saving emergencies (fire, triage/rescue, self-bleeding, starvation, drafted combat).
+ */
+export function isSevereWeatherShelterRecommended(state: GameState, pawn: Pawn): boolean {
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.downed || pawn.drafted) {
+    return false;
+  }
+  if (!isAtCamp(pawn) || pawn.mentalBreakUntil > state.gameTime) {
+    return false;
+  }
+  const severe = classifySevereWeather(state);
+  if (!severe) return false;
+  if (isTileEnclosed(state, pawn.x, pawn.y)) return false;
+
+  const idx = getColonyIndex(state);
+  if (idx.fireTiles.length > 0) return false;
+  if (pawn.food <= 18) return false;
+  if (pawn.bleeding > 0.15 || isSelfTending(pawn) || hasActiveSelfTend(state, pawn)) return false;
+  if (getRolePriority(pawn, 'doctor') > 0) {
+    const hasMedicalEmergency = state.pawns.some(
+      (p) =>
+        p.faction === 'colony' &&
+        !p.dead &&
+        p.id !== pawn.id &&
+        isAtCamp(p) &&
+        !recovering(state, p) &&
+        (p.downed || p.bleeding > 0.15)
+    );
+    if (hasMedicalEmergency) return false;
+  }
+  return true;
+}
+
+/**
+ * Pure read-only deterministic urgency bonus for harvesting mature crops in autumn
+ * before winter frost arrives (0 outside autumn or when no mature crops stand in field).
+ * Scales authentically with winter pantry readiness and standing field size so
+ * lean-pantry or multi-tile autumn harvests lift decisively (+6..+10) while a
+ * well-stocked colony with only 1-3 stray ripe tiles gets a gentle nudge (+2)
+ * that never overrides explicit council district_focus directives.
+ */
+export function getAutumnHarvestUrgencyBonus(state: GameState): number {
+  if (state.season !== 'autumn') return 0;
+  const idx = getColonyIndex(state);
+  let matureCount = 0;
+  for (let i = 0; i < idx.harvestTiles.length; i++) {
+    const t = idx.harvestTiles[i];
+    if (t.natural === 'crop_rice' && t.cropGrowth >= 1) matureCount++;
+  }
+  for (let i = 0; i < idx.designations.harvest.length; i++) {
+    if (readyToHarvest(idx.designations.harvest[i])) matureCount++;
+  }
+  if (matureCount <= 0) return 0;
+
+  const colonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p)).length;
+  const winterPantryTarget = Math.max(10, colonists * 5);
+  const mealEquiv = state.resources.meal + Math.floor(state.resources.raw_food / 2);
+  if (mealEquiv >= winterPantryTarget && matureCount < 4) {
+    return 2;
+  }
+  return Math.min(10, 6 + Math.floor(matureCount / 4));
+}
+
+interface ShelterSpotResult {
+  tile: Tile;
+  hasClimateFixture: boolean;
+  fixtureName: string | null;
+}
+
+function findSevereWeatherShelterSpot(
+  state: GameState,
+  pawn: Pawn,
+  severe: SevereWeatherKind,
+  isPowered: boolean
+): ShelterSpotResult | null {
+  const idx = getColonyIndex(state);
+  if (idx.rooms.size === 0) return null;
+
+  const isOperationalIndoor = (t: Tile): boolean =>
+    Boolean(
+      t.structure &&
+        t.structure.hp > 0 &&
+        !t.fire &&
+        t.designation !== 'deconstruct' &&
+        isTileEnclosed(state, t.x, t.y) &&
+        canColonyReach(state, pawn.x, pawn.y, t.x, t.y, true)
+    );
+
+  // Tier 1: Climate-matched indoor fixture (warm hearth/heater for cold_snap/storm; powered cooler for heat_wave)
+  if (severe === 'cold_snap' || severe === 'storm') {
+    const warmPool = isPowered
+      ? [
+          ...(idx.structureTiles.heater ?? []),
+          ...(idx.structureTiles.hearth_cafe ?? []),
+          ...(idx.structureTiles.campfire ?? []),
+        ]
+      : [...(idx.structureTiles.hearth_cafe ?? []), ...(idx.structureTiles.campfire ?? [])];
+    const warmTile = nearestFromList(warmPool, pawn.x, pawn.y, isOperationalIndoor);
+    if (warmTile && warmTile.structure) {
+      const st = warmTile.structure.type;
+      const fixtureName =
+        st === 'heater' ? 'heater' : st === 'hearth_cafe' ? 'hearth' : 'campfire';
+      return { tile: warmTile, hasClimateFixture: true, fixtureName };
+    }
+  } else if (severe === 'heat_wave') {
+    const coolPool = isPowered ? (idx.structureTiles.cooler ?? []) : [];
+    const coolTile = nearestFromList(coolPool, pawn.x, pawn.y, isOperationalIndoor);
+    if (coolTile) {
+      return { tile: coolTile, hasClimateFixture: true, fixtureName: 'cooler' };
+    }
+  }
+
+  // Tier 2: Indoor comfort furniture inside any enclosed room
+  const indoorComfortPool = [
+    ...(idx.structureTiles.table ?? []),
+    ...(idx.structureTiles.bed ?? []),
+    ...(idx.structureTiles.tavern_bar ?? []),
+    ...(idx.structureTiles.hearth_cafe ?? []),
+    ...(idx.structureTiles.game_hall ?? []),
+    ...(idx.structureTiles.campfire ?? []),
+    ...(idx.structureTiles.heater ?? []),
+    ...(idx.structureTiles.cooler ?? []),
+    ...(idx.structureTiles.shelf ?? []),
+  ];
+  const comfortTile = nearestFromList(indoorComfortPool, pawn.x, pawn.y, isOperationalIndoor);
+  if (comfortTile) {
+    return { tile: comfortTile, hasClimateFixture: false, fixtureName: null };
+  }
+
+  // Tier 3: Any reachable walkable floor tile inside an enclosed room
+  let bestTile: Tile | null = null;
+  let bestDist = Infinity;
+  const w = idx.width;
+  const h = idx.height;
+  for (let y = 1; y < h - 1; y++) {
+    const row = state.tiles[y];
+    const rowOff = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      if (idx.roomGrid[rowOff + x] <= 0) continue;
+      const t = row[x];
+      if (t.fire || !isTileWalkable(t, 'colony')) continue;
+      const d = dist(pawn.x, pawn.y, x + 0.5, y + 0.5);
+      if (d >= bestDist) continue;
+      if (!canColonyReach(state, pawn.x, pawn.y, x, y, false)) continue;
+      bestDist = d;
+      bestTile = t;
+    }
+  }
+  if (bestTile) {
+    return { tile: bestTile, hasClimateFixture: false, fixtureName: null };
+  }
+  return null;
+}
+
+function pickIndoorLandingTile(
+  state: GameState,
+  pawn: Pawn,
+  target: Tile
+): { x: number; y: number; adjacentOk: boolean } {
+  if (isTileWalkable(target, 'colony') && isTileEnclosed(state, target.x, target.y)) {
+    return { x: target.x, y: target.y, adjacentOk: false };
+  }
+  const dirs: ReadonlyArray<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  let best: { x: number; y: number } | null = null;
+  let bestD = Infinity;
+  for (const [dx, dy] of dirs) {
+    const nx = target.x + dx;
+    const ny = target.y + dy;
+    if (nx < 0 || ny < 0 || nx >= state.width || ny >= state.height) continue;
+    const nt = state.tiles[ny][nx];
+    if (!nt || nt.fire || !isTileWalkable(nt, 'colony') || !isTileEnclosed(state, nx, ny)) continue;
+    if (!canColonyReach(state, pawn.x, pawn.y, nx, ny, false)) continue;
+    const d = dist(pawn.x, pawn.y, nx + 0.5, ny + 0.5);
+    if (d < bestD) {
+      bestD = d;
+      best = { x: nx, y: ny };
+    }
+  }
+  if (best) return { x: best.x, y: best.y, adjacentOk: false };
+  return { x: target.x, y: target.y, adjacentOk: true };
+}
+
 interface CandidateAction {
   adviserSite?: Tile;
   jobType: PawnJob['type'];
@@ -961,6 +1161,8 @@ export function chooseUtilityJob(
     let nearHeat = false;
     let closestHeat = idx.heatTiles[0];
     let closestHeatDist = Infinity;
+    let closestIndoorHeat: (typeof idx.heatTiles)[number] | null = null;
+    let closestIndoorHeatDist = Infinity;
     for (let i = 0; i < idx.heatTiles.length; i++) {
       const ht = idx.heatTiles[i];
       const d = dist(pawn.x, pawn.y, ht.x + 0.5, ht.y + 0.5);
@@ -972,15 +1174,27 @@ export function chooseUtilityJob(
         closestHeatDist = d;
         closestHeat = ht;
       }
+      if (
+        isTileEnclosed(state, ht.x, ht.y) &&
+        d < closestIndoorHeatDist &&
+        canColonyReach(state, pawn.x, pawn.y, ht.x, ht.y, true)
+      ) {
+        closestIndoorHeatDist = d;
+        closestIndoorHeat = ht;
+      }
     }
-    if (!nearHeat && closestHeat && closestHeatDist > 2.8) {
+    const chosenHeat = closestIndoorHeat ?? closestHeat;
+    const chosenHeatDist = closestIndoorHeat ? closestIndoorHeatDist : closestHeatDist;
+    if (!nearHeat && chosenHeat && chosenHeatDist > 2.8) {
       candidates.push({
         jobType: 'warm_up',
         label: 'Warming Up',
         score: 72,
-        reason: `freezing outdoors (${Math.round(ambientTemp)}°C)`,
+        reason: closestIndoorHeat
+          ? `freezing outdoors (${Math.round(ambientTemp)}°C) — seeking warm indoor shelter`
+          : `freezing outdoors (${Math.round(ambientTemp)}°C)`,
         apply: () => {
-          const path = findPath(state, pawn.x, pawn.y, closestHeat.x, closestHeat.y, {
+          const path = findPath(state, pawn.x, pawn.y, chosenHeat.x, chosenHeat.y, {
             adjacentOk: true,
             faction: 'colony',
           });
@@ -988,11 +1202,11 @@ export function chooseUtilityJob(
           pawn.path = path;
           pawn.job = {
             type: 'warm_up',
-            targetX: closestHeat.x,
-            targetY: closestHeat.y,
+            targetX: chosenHeat.x,
+            targetY: chosenHeat.y,
             progress: 0,
             progressMax: 3.5,
-            label: 'Warming by fire',
+            label: closestIndoorHeat ? 'Warming indoors' : 'Warming by fire',
           };
           return true;
         },
@@ -1605,6 +1819,7 @@ export function chooseUtilityJob(
       state.resources.meal <= mealHeld(state);
     const ripe=[...idx.designations.harvest.filter(readyToHarvest),
       ...idx.harvestTiles.filter((t) => t.natural === 'crop_rice' && t.cropGrowth >= 1)];
+    const autumnHarvestBonus = getAutumnHarvestUrgencyBonus(state);
     const available=(t:Tile)=>!isTileClaimedByOther(state,pawn.id,t.x,t.y);
     const hungry=emptyPantry?workSite(state,pawn,ripe,t=>ediblePlant(t)&&available(t)):undefined;
     const {tile:harvT,reason:harvTAccess}=hungry?.tile?hungry:workSite(state,pawn,ripe,available);
@@ -1612,17 +1827,34 @@ export function chooseUtilityJob(
       const edible=ediblePlant(harvT);
       const harvestLabel=harvT.crop?'Harvesting '+crops[cropOf(harvT)].name:'Harvesting';
       const d = dist(pawn.x, pawn.y, harvT.x + 0.5, harvT.y + 0.5);
+      const baseHarvestScore =
+        priorityScore(growPrio) +
+        3 +
+        (edible ? provisionPriority(state, pawn, 'harvest') : 0) +
+        pawn.skills.growing * 1.1 +
+        mentorGrow.bonus -
+        d * 0.25 +
+        workSchedMod;
+      const harvestScore =
+        emptyPantry && edible
+          ? 93
+          : autumnHarvestBonus > 0
+            ? Math.max(baseHarvestScore, Math.min(92, baseHarvestScore + autumnHarvestBonus))
+            : baseHarvestScore;
       candidates.push({
         jobType: 'harvest', adviserSite: harvT,
         label: harvestLabel,
-        score: emptyPantry && edible ? 93 :
-          priorityScore(growPrio) +
-          3 + (edible?provisionPriority(state,pawn,'harvest'):0) +
-          pawn.skills.growing * 1.1 +
-          mentorGrow.bonus -
-          d * 0.25 +
-          workSchedMod,
-        reason: routeReason(joinReason(`ripe crops or berries ready (Grow priority ${growPrio})`, mentorGrow.note), harvTAccess),
+        score: harvestScore,
+        reason: routeReason(
+          joinReason(
+            `ripe crops or berries ready (Grow priority ${growPrio})`,
+            autumnHarvestBonus > 0
+              ? `autumn harvest urgency before winter frost (+${autumnHarvestBonus})`
+              : '',
+            mentorGrow.note
+          ),
+          harvTAccess
+        ),
         apply: () => {
           const path = routeToWork(state,pawn,harvT);
           if (!path) return false;
@@ -1672,16 +1904,28 @@ export function chooseUtilityJob(
       }
     }
 
+    const autumnForageBonus = state.season === 'autumn' ? 4 : 0;
     if (handsFreeActive(state)) {
       const trip = (!harvT || emptyPantry) && idx.berryTiles.length ? planForage(state,pawn) : undefined;
       if (trip) {
         const {tile,path,urgent,target}=trip;
+        const baseForageScore =
+          priorityScore(growPrio) + 8 + mentorGrow.bonus - path.length * 0.25 + workSchedMod;
         candidates.push({
           jobType:'harvest',
           label:'Picking wild berries',
-          score:urgent ? 92 : priorityScore(growPrio) + 8 + mentorGrow.bonus - path.length * .25 + workSchedMod,
-          reason:joinReason(urgent ? 'too few meals for the crew' :
-            `ripe berries in sight · ${state.resources.raw_food}/${target} raw food in reserve`,mentorGrow.note),
+          score: urgent
+            ? 92
+            : autumnForageBonus > 0
+              ? Math.max(baseForageScore, Math.min(90, baseForageScore + autumnForageBonus))
+              : baseForageScore,
+          reason: joinReason(
+            urgent
+              ? 'too few meals for the crew'
+              : `ripe berries in sight · ${state.resources.raw_food}/${target} raw food in reserve`,
+            !urgent && autumnForageBonus > 0 ? 'autumn gathering before winter frost (+4)' : '',
+            mentorGrow.note
+          ),
           apply:()=>{
             pawn.path=path;
             pawn.job={type:'harvest',targetX:tile.x,targetY:tile.y,label:'Picking wild berries',
@@ -1700,12 +1944,20 @@ export function chooseUtilityJob(
       );
       if (berry) {
         const d = dist(pawn.x, pawn.y, berry.x + 0.5, berry.y + 0.5);
+        const baseForageScore = priorityScore(growPrio) + 8 + mentorGrow.bonus - d * 0.25;
         candidates.push({
           jobType: 'harvest',
           label: 'Foraging',
-          score: priorityScore(growPrio) + 8 + mentorGrow.bonus - d * 0.25,
+          score:
+            autumnForageBonus > 0
+              ? Math.max(baseForageScore, Math.min(90, baseForageScore + autumnForageBonus))
+              : baseForageScore,
           reason: routeReason(
-            joinReason('colony food reserves are low — foraging wild berries', mentorGrow.note),
+            joinReason(
+              'colony food reserves are low — foraging wild berries',
+              autumnForageBonus > 0 ? 'autumn gathering before winter frost (+4)' : '',
+              mentorGrow.note
+            ),
             berryAccess
           ),
           apply: () => {
@@ -2076,6 +2328,7 @@ export function chooseUtilityJob(
   }
 
   // 8b. Evening Hearthside Gathering around Campfire / Dining Table!
+  const severeWeather = classifySevereWeather(state);
   const hearthSpot = nearestFromList(
     [...(idx.structureTiles.campfire ?? []), ...(idx.structureTiles.table ?? [])],
     pawn.x,
@@ -2089,8 +2342,22 @@ export function chooseUtilityJob(
       protestingPromise ||
       festivalCelebrationActive)
   ) {
+    const outdoorSeverePenalty =
+      severeWeather &&
+      !isTileEnclosed(state, hearthSpot.x, hearthSpot.y) &&
+      !griefMem &&
+      !protestingPromise &&
+      !festivalCelebrationActive
+        ? -16
+        : 0;
     const rawHearthScore =
-      36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost + civicSocialBoost;
+      36 +
+      joyNeed * 0.35 +
+      (hearthTime ? 18 : 0) +
+      griefBoost +
+      protestLeisureBoost +
+      civicSocialBoost +
+      outdoorSeverePenalty;
     const hearthScore = festivalCelebrationActive
       ? Math.min(sleepHour ? 60 : 66, Math.max(sleepHour ? 50 : 58, rawHearthScore))
       : calmWorkday && (pawn.joy ?? 75) >= 60
@@ -2284,6 +2551,15 @@ export function chooseUtilityJob(
           : rawRecScore;
     }
 
+    if (
+      severeWeather &&
+      !isTileEnclosed(state, recTile.x, recTile.y) &&
+      !protestingPromise &&
+      !festivalCelebrationActive
+    ) {
+      recScore = Math.max(12, recScore - 16);
+    }
+
     pushVenueCandidate(recTile, recKind, recScore);
 
     // Expose alternate built social venues at -4 so council morale directives & fallback routing can target any built hall
@@ -2342,7 +2618,11 @@ export function chooseUtilityJob(
       (opportunity?.busy && joyNeed > 4))
   ) {
     const rawPetScore = 32 + joyNeed * 0.32 + (opportunity?.busy ? 16 : 0) + (opportunity?.preferred ? 5 : 0);
-    const petScore = calmWorkday && !opportunity?.busy && (pawn.joy ?? 75) >= 60 ? Math.min(rawPetScore, 33) : rawPetScore;
+    const outdoorPetPenalty = severeWeather && !isTileEnclosed(state, pet.x, pet.y) ? -10 : 0;
+    const petScore =
+      (calmWorkday && !opportunity?.busy && (pawn.joy ?? 75) >= 60
+        ? Math.min(rawPetScore, 33)
+        : rawPetScore) + outdoorPetPenalty;
     candidates.push({
       jobType: 'play_pet',
       label: `Play with ${pet.name}`,
@@ -2402,8 +2682,52 @@ export function chooseUtilityJob(
     });
   }
 
-  // 8f. Shelter indoors during heavy rain if idle!
-  if (state.weather.type === 'rain' && !indoors && idx.rooms.size > 0) {
+  // 8f. Shelter indoors during severe weather (storm / cold_snap / heat_wave) or heavy rain!
+  if (severeWeather && isSevereWeatherShelterRecommended(state, pawn) && idx.rooms.size > 0) {
+    const shelterSpot = findSevereWeatherShelterSpot(state, pawn, severeWeather, isPowered);
+    if (shelterSpot) {
+      const d = dist(pawn.x, pawn.y, shelterSpot.tile.x + 0.5, shelterSpot.tile.y + 0.5);
+      const shelterScore = (shelterSpot.hasClimateFixture ? 62 : 56) - Math.min(4, d * 0.15);
+      const weatherLabel =
+        severeWeather === 'cold_snap'
+          ? 'cold snap'
+          : severeWeather === 'heat_wave'
+            ? 'heat wave'
+            : 'storm';
+      const climateDetail =
+        shelterSpot.hasClimateFixture && shelterSpot.fixtureName
+          ? severeWeather === 'heat_wave'
+            ? `seeking cool indoor shelter near ${shelterSpot.fixtureName}`
+            : `seeking warm indoor shelter near ${shelterSpot.fixtureName}`
+          : 'taking shelter inside an enclosed room';
+      candidates.push({
+        jobType: 'shelter',
+        label: 'Indoor Shelter',
+        score: shelterScore,
+        reason: `severe ${weatherLabel} outside — ${climateDetail}`,
+        apply: () => {
+          const landing = pickIndoorLandingTile(state, pawn, shelterSpot.tile);
+          const path = findPath(state, pawn.x, pawn.y, landing.x, landing.y, {
+            adjacentOk: landing.adjacentOk,
+            faction: 'colony',
+          });
+          if (!path.length && dist(pawn.x, pawn.y, landing.x + 0.5, landing.y + 0.5) > 1.8) {
+            return false;
+          }
+          pawn.path = path;
+          pawn.job = {
+            type: 'shelter',
+            targetX: landing.x,
+            targetY: landing.y,
+            progress: 0,
+            progressMax: 4.5,
+            label: `Sheltering from ${weatherLabel}`,
+          };
+          return true;
+        },
+      });
+    }
+  } else if (state.weather.type === 'rain' && !indoors && idx.rooms.size > 0) {
     const indoorBedOrTable = nearestFromList(
       [...(idx.structureTiles.table ?? []), ...(idx.structureTiles.bed ?? [])],
       pawn.x,

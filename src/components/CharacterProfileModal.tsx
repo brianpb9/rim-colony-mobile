@@ -65,7 +65,20 @@ import {
   TRAIT_POOL,
   WEAPONS,
 } from '../game/constants';
-import { coatType } from '../game/character/wardrobe';
+import {
+  APPAREL_MEND_CLOTH_COST,
+  APPAREL_MEND_THRESHOLD,
+  APPAREL_MEND_WOOD_FALLBACK_COST,
+  coatType,
+  findApparelMendingStation,
+  mendColonistApparel,
+} from '../game/character/wardrobe';
+import {
+  findForgeOrWorkbenchStation,
+  HELMET_REFURBISH_COSTS,
+  HELMET_REFURBISH_THRESHOLD,
+  refurbishColonistHelmet,
+} from '../game/ai/weaponOrders';
 import {
   canAfford,
   commandRescuePawn,
@@ -1816,6 +1829,213 @@ export function buildColonistArmorUiViewModel(
   };
 }
 
+export interface GearMaintenanceUiViewModel {
+  hasWornCoat: boolean;
+  coatName: string | null;
+  coatNeedsMend: boolean;
+  coatConditionPct: number | null;
+  coatMendCostLabel: '2 Cloth' | '4 Wood';
+  coatHasBench: boolean;
+  coatBenchLabel: string | null;
+  canMendCoat: boolean;
+  coatDisabledReason: string | null;
+  hasWornHelmet: boolean;
+  helmetName: string | null;
+  helmetNeedsRefurbish: boolean;
+  helmetConditionPct: number | null;
+  helmetRefurbishCostLabel: '2 Cloth' | '4 Steel' | '6 Steel' | null;
+  helmetHasBench: boolean;
+  helmetBenchLabel: string | null;
+  canRefurbishHelmet: boolean;
+  helmetDisabledReason: string | null;
+  allGearMaintained: boolean;
+}
+
+function findOperationalStationReadOnly(
+  state: GameState,
+  kind: 'apparel' | 'forge'
+): { type: string } | null {
+  const hasFullGrid = Boolean(
+    Array.isArray(state?.tiles) &&
+      state.tiles.length > 0 &&
+      (state.width ?? 0) > 0 &&
+      (state.height ?? 0) > 0
+  );
+  if (hasFullGrid) {
+    const tile =
+      kind === 'apparel'
+        ? findApparelMendingStation(state)
+        : findForgeOrWorkbenchStation(state);
+    return tile?.structure ? { type: tile.structure.type } : null;
+  }
+  if (!Array.isArray(state?.tiles)) return null;
+  const allowed =
+    kind === 'apparel'
+      ? ['sewing_table', 'loom', 'table', 'workbench']
+      : ['forge', 'table', 'workbench'];
+  for (const row of state.tiles) {
+    if (!Array.isArray(row)) continue;
+    for (const t of row) {
+      if (!t || !t.structure || t.fire || t.blueprint || t.designation === 'deconstruct') continue;
+      if (!(t.structure.hp > 0)) continue;
+      if (allowed.includes(t.structure.type as string)) {
+        return { type: t.structure.type };
+      }
+    }
+  }
+  return null;
+}
+
+function formatMaintenanceBenchLabel(type: string | null | undefined): string | null {
+  if (!type) return null;
+  if (type === 'sewing_table') return 'Sewing Table';
+  if (type === 'loom') return 'Weaving Loom';
+  if (type === 'forge') return 'Forge';
+  return 'Workbench';
+}
+
+/**
+ * Pure zero-mutation view-model builder for 1-tap Coat Mending and Helmet Refurbishing.
+ * Backed by Wave 24's mendColonistApparel & refurbishColonistHelmet rules.
+ * Safely handles fresh, worn, tattered, and sparse/legacy saves without mutating state.
+ */
+export function buildGearMaintenanceUiViewModel(
+  state: GameState,
+  pawn: Pawn
+): GearMaintenanceUiViewModel {
+  const worn = pawn?.worn ?? null;
+  const hasWornCoat = Boolean(worn);
+  const coatName = worn
+    ? (() => {
+        const k = coatType(worn);
+        return k === 'parka' ? 'Quilted Parka' : k === 'wrap' ? 'Sun Wrap' : 'Patch Coat';
+      })()
+    : null;
+  const coatConditionPct =
+    worn && Number.isFinite(worn.condition)
+      ? Math.max(0, Math.min(100, Math.floor(worn.condition)))
+      : null;
+  const coatNeedsMend = Boolean(
+    worn && Number.isFinite(worn.condition) && worn.condition < APPAREL_MEND_THRESHOLD
+  );
+
+  const wornHelmet = pawn?.helmet && HELMETS[pawn.helmet.kind] ? pawn.helmet : null;
+  const hasWornHelmet = Boolean(wornHelmet);
+  const helmetName = wornHelmet ? HELMETS[wornHelmet.kind].name : null;
+  const helmetConditionPct =
+    wornHelmet && Number.isFinite(wornHelmet.condition)
+      ? Math.max(0, Math.min(100, Math.floor(wornHelmet.condition)))
+      : null;
+  const helmetNeedsRefurbish = Boolean(
+    wornHelmet &&
+      Number.isFinite(wornHelmet.condition) &&
+      wornHelmet.condition < HELMET_REFURBISH_THRESHOLD
+  );
+
+  const availableCloth =
+    state?.wardrobe && Number.isFinite(state.wardrobe.cloth) ? state.wardrobe.cloth : 0;
+  const availableWood = Number.isFinite(state?.resources?.wood) ? state.resources.wood : 0;
+  const availableSteel = Number.isFinite(state?.resources?.steel) ? state.resources.steel : 0;
+
+  const coatMendCostLabel: '2 Cloth' | '4 Wood' =
+    availableCloth >= APPAREL_MEND_CLOTH_COST
+      ? '2 Cloth'
+      : availableWood >= APPAREL_MEND_WOOD_FALLBACK_COST
+        ? '4 Wood'
+        : '2 Cloth';
+  const hasCoatMaterials =
+    availableCloth >= APPAREL_MEND_CLOTH_COST ||
+    availableWood >= APPAREL_MEND_WOOD_FALLBACK_COST;
+
+  const helmetCost = wornHelmet ? HELMET_REFURBISH_COSTS[wornHelmet.kind] : null;
+  const helmetRefurbishCostLabel: '2 Cloth' | '4 Steel' | '6 Steel' | null = helmetCost
+    ? helmetCost.cloth > 0
+      ? '2 Cloth'
+      : helmetCost.steel === 6
+        ? '6 Steel'
+        : '4 Steel'
+    : null;
+  const hasHelmetMaterials = Boolean(
+    helmetCost && availableCloth >= helmetCost.cloth && availableSteel >= helmetCost.steel
+  );
+
+  const coatStation = findOperationalStationReadOnly(state, 'apparel');
+  const coatHasBench = Boolean(coatStation);
+  const helmetStation = findOperationalStationReadOnly(state, 'forge');
+  const helmetHasBench = Boolean(helmetStation);
+
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const isColonyAliveAtCamp = Boolean(
+    pawn && pawn.faction === 'colony' && !pawn.dead && !pawn.awayOnExpeditionId
+  );
+  const pawnsList = Array.isArray(state?.pawns) ? state.pawns : [];
+  const pawnInState = Boolean(
+    isColonyAliveAtCamp &&
+      pawnsList.some(
+        (p) => p && p.id === pawn.id && p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
+      )
+  );
+  const hasAbleActor = Boolean(
+    pawnInState &&
+      (!pawn.downed ||
+        pawnsList.some(
+          (p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId
+        ))
+  );
+
+  let coatDisabledReason: string | null = null;
+  if (coatNeedsMend) {
+    if (campaignLocked) coatDisabledReason = 'Campaign ended';
+    else if (!isColonyAliveAtCamp)
+      coatDisabledReason = pawn?.awayOnExpeditionId
+        ? 'Colonist is away on expedition'
+        : 'Colonist unavailable at camp';
+    else if (!coatHasBench) coatDisabledReason = 'Build a sewing table, loom, or workbench';
+    else if (!hasCoatMaterials) coatDisabledReason = 'Need 2 Cloth or 4 Wood';
+    else if (!hasAbleActor) coatDisabledReason = 'No able colonist available at camp';
+  }
+  const canMendCoat = coatNeedsMend && coatDisabledReason === null;
+
+  let helmetDisabledReason: string | null = null;
+  if (helmetNeedsRefurbish) {
+    if (campaignLocked) helmetDisabledReason = 'Campaign ended';
+    else if (!isColonyAliveAtCamp)
+      helmetDisabledReason = pawn?.awayOnExpeditionId
+        ? 'Colonist is away on expedition'
+        : 'Colonist unavailable at camp';
+    else if (!helmetHasBench) helmetDisabledReason = 'Build a forge or workbench';
+    else if (!hasHelmetMaterials)
+      helmetDisabledReason = `Need ${helmetRefurbishCostLabel ?? 'materials'}`;
+    else if (!hasAbleActor) helmetDisabledReason = 'No able colonist available at camp';
+  }
+  const canRefurbishHelmet = helmetNeedsRefurbish && helmetDisabledReason === null;
+
+  const allGearMaintained =
+    (hasWornCoat || hasWornHelmet) && !coatNeedsMend && !helmetNeedsRefurbish;
+
+  return {
+    hasWornCoat,
+    coatName,
+    coatNeedsMend,
+    coatConditionPct,
+    coatMendCostLabel,
+    coatHasBench,
+    coatBenchLabel: formatMaintenanceBenchLabel(coatStation?.type),
+    canMendCoat,
+    coatDisabledReason,
+    hasWornHelmet,
+    helmetName,
+    helmetNeedsRefurbish,
+    helmetConditionPct,
+    helmetRefurbishCostLabel,
+    helmetHasBench,
+    helmetBenchLabel: formatMaintenanceBenchLabel(helmetStation?.type),
+    canRefurbishHelmet,
+    helmetDisabledReason,
+    allGearMaintained,
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
@@ -1935,6 +2155,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   const soulModel = buildCharacterProfileSoulModel(state, pawn);
   const familyLineage = buildPawnFamilyLineageViewModel(state, pawn);
   const armorVm = buildColonistArmorUiViewModel(state, pawn);
+  const gearMaintVm = buildGearMaintenanceUiViewModel(state, pawn);
   const hasMindAlert =
     isAliveColony &&
     (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime || soulModel.mind.stress >= 100);
@@ -3419,6 +3640,14 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         +{armorVm.accuracyBonusPct}% Aim
                       </span>
                     )}
+                    {gearMaintVm.allGearMaintained && (
+                      <span
+                        data-testid="profile-gear-maintained-badge"
+                        className="px-2 py-1 rounded-lg text-xs font-bold bg-[#71BD88]/18 border border-[#71BD88]/45 text-[#9CE3B2]"
+                      >
+                        Gear Maintained
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -3440,24 +3669,70 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
                 {/* 3-Layer Breakdown: Coat, Torso Vest, Helmet */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1 min-w-0">
-                    <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
-                      <span>Coat Layer</span>
-                      <span className="rf-nums text-[#F1EDE2]">+{armorVm.coatArmorPct}%</span>
-                    </div>
-                    <div className="font-bold text-[#F1EDE2] truncate">{armorVm.coatLabel}</div>
-                    {armorVm.coatConditionPct !== null && (
-                      <div className="text-[11px] text-[#AEC0C1] rf-nums">
-                        Condition {armorVm.coatConditionPct}%
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center justify-between gap-1 text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                        <span>Coat Layer</span>
+                        <span className="rf-nums text-[#F1EDE2]">+{armorVm.coatArmorPct}%</span>
                       </div>
-                    )}
-                    {armorVm.coatTattered && (
-                      <div
-                        data-testid="profile-tattered-coat-warning"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F1A543]/20 border border-[#F1A543]/50 text-[#FFD08A] text-[10px] font-bold"
-                      >
-                        <AlertTriangle className="w-3 h-3 shrink-0" />
-                        <span>Tattered Coat (&lt;50% — half armor)</span>
+                      <div className="font-bold text-[#F1EDE2] truncate">{armorVm.coatLabel}</div>
+                      {armorVm.coatConditionPct !== null && (
+                        <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                          Condition {armorVm.coatConditionPct}%
+                        </div>
+                      )}
+                      {armorVm.coatTattered && (
+                        <div
+                          data-testid="profile-tattered-coat-warning"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F1A543]/20 border border-[#F1A543]/50 text-[#FFD08A] text-[10px] font-bold"
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span>Tattered Coat (&lt;50% — half armor)</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {isAliveColony && gearMaintVm.coatNeedsMend && (
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          data-testid="profile-mend-coat-btn"
+                          disabled={!gearMaintVm.canMendCoat}
+                          title={
+                            gearMaintVm.coatDisabledReason ??
+                            `Mend coat for ${gearMaintVm.coatMendCostLabel}`
+                          }
+                          onClick={() => {
+                            const res = mendColonistApparel(state, pawn.id);
+                            if (res.ok) {
+                              const paid = res.costPaid?.cloth
+                                ? `${res.costPaid.cloth} Cloth`
+                                : `${res.costPaid?.wood ?? 4} Wood`;
+                              setHelmetFeedback({
+                                ok: true,
+                                text: `Mended ${gearMaintVm.coatName ?? 'coat'} to 100% using ${paid}.`,
+                              });
+                              onMutate();
+                            } else {
+                              setHelmetFeedback({
+                                ok: false,
+                                text:
+                                  res.reason ??
+                                  gearMaintVm.coatDisabledReason ??
+                                  'Cannot mend coat right now.',
+                              });
+                            }
+                          }}
+                          className="min-h-[44px] w-full px-2.5 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold transition flex items-center justify-center gap-1.5"
+                        >
+                          <Wrench className="w-3.5 h-3.5 shrink-0" />
+                          <span>Mend Coat ({gearMaintVm.coatMendCostLabel})</span>
+                        </button>
+                        {gearMaintVm.coatDisabledReason && (
+                          <div className="text-[10px] text-[#BEC9CD] leading-snug">
+                            {gearMaintVm.coatDisabledReason}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3506,23 +3781,70 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </div>
 
                     {isAliveColony && armorVm.helmetId && (
-                      <button
-                        type="button"
-                        data-testid="helmet-unequip-btn"
-                        disabled={Boolean(pawn.awayOnExpeditionId || state.gameOver || state.victory)}
-                        onClick={() => {
-                          if (equipColonistHelmet(state, pawn.id)) {
-                            setHelmetFeedback({
-                              ok: true,
-                              text: `Stored ${armorVm.helmetLabel} on the armory helmet rack.`,
-                            });
-                            onMutate();
-                          }
-                        }}
-                        className="min-h-[44px] w-full px-2.5 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-semibold transition"
-                      >
-                        Unequip to Rack
-                      </button>
+                      <div className="space-y-1.5">
+                        {gearMaintVm.helmetNeedsRefurbish && (
+                          <div className="space-y-1">
+                            <button
+                              type="button"
+                              data-testid="profile-refurbish-helmet-btn"
+                              disabled={!gearMaintVm.canRefurbishHelmet}
+                              title={
+                                gearMaintVm.helmetDisabledReason ??
+                                `Refurbish helmet for ${gearMaintVm.helmetRefurbishCostLabel ?? ''}`
+                              }
+                              onClick={() => {
+                                const res = refurbishColonistHelmet(state, pawn.id);
+                                if (res.ok) {
+                                  const paid = res.costPaid?.cloth
+                                    ? `${res.costPaid.cloth} Cloth`
+                                    : `${res.costPaid?.steel ?? 4} Steel`;
+                                  setHelmetFeedback({
+                                    ok: true,
+                                    text: `Refurbished ${gearMaintVm.helmetName ?? 'helmet'} to 100% using ${paid}.`,
+                                  });
+                                  onMutate();
+                                } else {
+                                  setHelmetFeedback({
+                                    ok: false,
+                                    text:
+                                      res.reason ??
+                                      gearMaintVm.helmetDisabledReason ??
+                                      'Cannot refurbish helmet right now.',
+                                  });
+                                }
+                              }}
+                              className="min-h-[44px] w-full px-2.5 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold transition flex items-center justify-center gap-1.5"
+                            >
+                              <Wrench className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Refurbish Helmet ({gearMaintVm.helmetRefurbishCostLabel})
+                              </span>
+                            </button>
+                            {gearMaintVm.helmetDisabledReason && (
+                              <div className="text-[10px] text-[#BEC9CD] leading-snug">
+                                {gearMaintVm.helmetDisabledReason}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="helmet-unequip-btn"
+                          disabled={Boolean(pawn.awayOnExpeditionId || state.gameOver || state.victory)}
+                          onClick={() => {
+                            if (equipColonistHelmet(state, pawn.id)) {
+                              setHelmetFeedback({
+                                ok: true,
+                                text: `Stored ${armorVm.helmetLabel} on the armory helmet rack.`,
+                              });
+                              onMutate();
+                            }
+                          }}
+                          className="min-h-[44px] w-full px-2.5 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-semibold transition"
+                        >
+                          Unequip to Rack
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>

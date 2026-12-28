@@ -45,7 +45,7 @@ import {
   type ColonyTraditionId,
 } from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
-import type { GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
+import type { FactionId, GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
 import {
@@ -65,6 +65,16 @@ import {
   type ArtisanContractItemKey,
   type FrontierRelicId,
 } from '../world/livingWorld';
+import {
+  ALLIED_AID_COOLDOWN_DAYS,
+  ALLIED_AID_MIN_GOODWILL,
+  DIPLOMATIC_GIFT_RESOURCES,
+  dispatchDiplomaticGift,
+  getActiveRaidAttackers,
+  requestAlliedAid,
+  type DiplomaticGiftResource,
+  type WorldDiplomacyState,
+} from '../world/world';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
@@ -859,7 +869,7 @@ const RAW_INTERNAL_ID_RE =
   /\b(?:col|pawn|practice|proj|project|plan|life|story|storylet|st|hl|off|echo|cf|ord|order|task|job|item|adviser|priority|mandate|council|ent|mem|rel|quest|node|exp|artisan|w\d+)[-_][a-zA-Z0-9._-]+\b/gi;
 
 const RAW_SLUG_ID_RE =
-  /\b(?:open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter|harvest_feast|victory_toast|winter_hearth|founding_day|production_hall|hearth_cafe|tavern_bar|game_hall|mutual_trade_pact|federation_charter|request_emergency_aid|frontier_hospitality|iron_guild_oath|hearth_storytellers|vigilant_militia|forgive_and_reconcile|fine_and_restitution|public_censure|archon_solar_lens|orbital_star_compass|cryo_seed_vault)\b/gi;
+  /\b(?:open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter|harvest_feast|victory_toast|winter_hearth|founding_day|production_hall|hearth_cafe|tavern_bar|game_hall|mutual_trade_pact|federation_charter|request_emergency_aid|frontier_hospitality|iron_guild_oath|hearth_storytellers|vigilant_militia|forgive_and_reconcile|fine_and_restitution|public_censure|archon_solar_lens|orbital_star_compass|cryo_seed_vault|outlander_union|starfarer_guild|bloodclaw_pirates|mechanoid_hive)\b/gi;
 
 function stripInternalIds(raw: string, s?: GameState): string {
   if (typeof raw !== 'string') return '';
@@ -1586,6 +1596,39 @@ export const VALID_FRONTIER_RELIC_IDS: readonly FrontierRelicId[] = FRONTIER_REL
 
 export const VALID_TECH_IDS: readonly TechId[] = TECH_TREE.map(t => t.id);
 
+export const VALID_DIPLOMATIC_GIFT_RESOURCES: readonly DiplomaticGiftResource[] = DIPLOMATIC_GIFT_RESOURCES;
+
+export const LEADER_GIFT_MAX_QTY: Readonly<Record<DiplomaticGiftResource, number>> = {
+  silver: 40,
+  meal: 12,
+  medicine: 4,
+  steel: 20,
+  wood: 25,
+};
+
+export const LEADER_GIFT_MIN_RESERVES: Readonly<Record<DiplomaticGiftResource, number>> = {
+  silver: 80,
+  meal: 15,
+  medicine: 3,
+  steel: 35,
+  wood: 40,
+};
+
+const FACTION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
+const BLOCKED_HOSTILE_FACTION_IDS: ReadonlySet<string> = new Set([
+  'bloodclaw_pirates',
+  'mechanoid_hive',
+]);
+const GIFT_RESOURCE_DISPLAY: Record<DiplomaticGiftResource, { singular: string; plural: string }> = {
+  silver: { singular: 'Silver', plural: 'Silver' },
+  meal: { singular: 'Meal', plural: 'Meals' },
+  medicine: { singular: 'Medicine', plural: 'Medicine' },
+  steel: { singular: 'Steel', plural: 'Steel' },
+  wood: { singular: 'Wood', plural: 'Wood' },
+};
+const TATTERED_COAT_THRESHOLD_PCT = 50;
+const TATTERED_HELMET_THRESHOLD_PCT = 55;
+
 const HEARING_RULING_TITLES: Record<PublicHearingRuling, string> = {
   forgive_and_reconcile: 'Forgive & Reconcile',
   fine_and_restitution: 'Fine & Restitution',
@@ -1600,6 +1643,18 @@ export interface ColonyEdictDirective {
 export interface EchoTreatyDirective {
   cityId: string;
   proposal: EchoCityProposalKind;
+}
+
+export interface SendGiftDirective {
+  kind: 'send_gift';
+  factionId: FactionId;
+  resource: DiplomaticGiftResource;
+  qty: number;
+}
+
+export interface CallAlliesDirective {
+  kind: 'call_allies';
+  factionId: FactionId;
 }
 
 export interface LeaderCivDirectives {
@@ -1617,6 +1672,8 @@ export interface LeaderCivDirectives {
   convene_hearing?: PublicHearingRuling;
   install_relic?: FrontierRelicId;
   research_focus?: TechId;
+  send_gift?: SendGiftDirective;
+  call_allies?: CallAlliesDirective;
 }
 
 export interface ProductionStationCounts {
@@ -1796,6 +1853,8 @@ export interface CivilizationContext {
   tech: CivTechSnapshot;
   depot: CivDepotSnapshot;
   shipHull?: CivShipHullSnapshot;
+  tatteredGear?: number;
+  alliedAidFactions?: FactionId[];
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1823,6 +1882,8 @@ export interface ActiveCivDirectivesView {
   lastHearingOutcome?: string;
   lastRelicOutcome?: string;
   researchFocus?: TechId;
+  lastGiftOutcome?: string;
+  lastAlliesOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1845,6 +1906,8 @@ type StoredCivDirector = {
   lastHearingOutcome?: string;
   lastRelicOutcome?: string;
   researchFocus?: TechId;
+  lastGiftOutcome?: string;
+  lastAlliesOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1916,6 +1979,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastHearingOutcome ? { lastHearingOutcome: d.lastHearingOutcome } : {}),
     ...(d.lastRelicOutcome ? { lastRelicOutcome: d.lastRelicOutcome } : {}),
     ...(d.researchFocus ? { researchFocus: d.researchFocus } : {}),
+    ...(d.lastGiftOutcome ? { lastGiftOutcome: d.lastGiftOutcome } : {}),
+    ...(d.lastAlliesOutcome ? { lastAlliesOutcome: d.lastAlliesOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1974,6 +2039,128 @@ export interface CivDirectiveOutcome {
   hearingConvened?: PublicHearingRuling;
   relicInstalled?: FrontierRelicId;
   researchFocused?: TechId;
+  giftSent?: string;
+  alliesCalled?: string;
+}
+
+function applyCallAlliesDirective(
+  s: GameState,
+  rawDirective: unknown,
+  next: StoredCivDirector,
+  grant: number,
+  leaderSpeech: string | undefined,
+  applied: string[],
+  rejected: string[],
+  meta?: { secrets?: string[] },
+): { changed: boolean; alliesCalled?: string } {
+  if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+    rejected.push('Cannot call allied aid while an event or raid negotiation is pending.');
+    return { changed: false };
+  }
+  if (!isPlainObject(rawDirective)) {
+    rejected.push('Invalid call_allies directive rejected.');
+    return { changed: false };
+  }
+  const caKeys = Object.keys(rawDirective);
+  const validKeys = caKeys.every(k => k === 'kind' || k === 'factionId');
+  const validKind = rawDirective.kind === undefined || rawDirective.kind === 'call_allies';
+  const rawFid = rawDirective.factionId;
+  const trimmedFid = typeof rawFid === 'string' ? rawFid.trim() : '';
+  const containsSecret = Boolean(
+    meta?.secrets?.some(sec => typeof sec === 'string' && sec.trim().length >= 6 && trimmedFid.includes(sec.trim())),
+  );
+  const validFid =
+    isSafeCouncilString(rawFid, 1, 64) &&
+    !containsSecret &&
+    FACTION_ID_RE.test(trimmedFid) &&
+    !trimmedFid.includes('..');
+
+  if (!validKeys || !validKind || !validFid) {
+    rejected.push('Invalid call_allies directive rejected.');
+    return { changed: false };
+  }
+
+  const faction = (s.factions ?? []).find(f => f.id === trimmedFid);
+  if (
+    BLOCKED_HOSTILE_FACTION_IDS.has(trimmedFid.toLowerCase()) ||
+    (faction && (faction.kind === 'pirate' || faction.kind === 'mech' || (faction.isEchoColony && faction.strength <= 0)))
+  ) {
+    rejected.push('Hostile or pirate factions cannot be called for allied aid.');
+    return { changed: false };
+  }
+  if (!faction) {
+    rejected.push(`Unknown faction "${sanitizeCouncilText(trimmedFid, 48, meta?.secrets) || 'faction'}" rejected.`);
+    return { changed: false };
+  }
+  if (getActiveRaidAttackers(s).length === 0) {
+    rejected.push('Allied military aid can only be called during an active non-withdrawing raid.');
+    return { changed: false };
+  }
+  if (!Number.isFinite(faction.goodwill) || faction.goodwill < ALLIED_AID_MIN_GOODWILL) {
+    const safeName = sanitizeCouncilText(faction.name || 'Neighbor Faction', 40, meta?.secrets) || 'Neighbor Faction';
+    rejected.push(`${safeName} requires at least +${ALLIED_AID_MIN_GOODWILL} Goodwill to dispatch Allied Rangers.`);
+    return { changed: false };
+  }
+
+  const res = requestAlliedAid(s, faction.id);
+  if (!res.ok) {
+    const safeReason = sanitizeCouncilText(res.reason || 'rejected', 48, meta?.secrets) || 'rejected';
+    const safeRef = sanitizeCouncilText(res.factionName || trimmedFid, 48, meta?.secrets) || 'faction';
+    rejected.push(`Unable to call allies from "${safeRef}" (${safeReason}).`);
+    return { changed: false };
+  }
+
+  const safeFactionName =
+    sanitizeCouncilText(res.factionName || faction.name || 'Allied Faction', 40, meta?.secrets) || 'Allied Faction';
+  next.lastAlliesOutcome = sanitizeCouncilText(
+    `${safeFactionName} Rangers (-${res.goodwillSpent} Goodwill)`,
+    96,
+    meta?.secrets,
+  );
+  applied.push(`call_allies:${res.factionId}`);
+
+  const leaderPawn = findColonyLeaderPawn(s);
+  if (leaderPawn && s.living) {
+    const aidBubble = sanitizeSpeechBubbleText(
+      stripInternalIds(`Called ${safeFactionName} Rangers to defend camp!`, s),
+      72,
+      meta?.secrets,
+    );
+    if (aidBubble && !leaderSpeech) {
+      leaderPawn.speechBubble = {
+        from: s.gameTime,
+        icon: '👑',
+        text: aidBubble,
+        until: s.gameTime + 5.5,
+      };
+    }
+    emitLiving(s, {
+      kind: 'fact',
+      actor: leaderPawn.id,
+      action: 'council_speech',
+      plan: `council-allies-${res.factionId}-${grant}-${s.living.serial}`,
+      text: sanitizeCouncilText(
+        `${leaderPawn.name} called ${safeFactionName} Allied Rangers (-${res.goodwillSpent} Goodwill).`,
+        160,
+        meta?.secrets,
+      ),
+      x: Math.floor(leaderPawn.x),
+      y: Math.floor(leaderPawn.y),
+    });
+    announce(s, {
+      actor: leaderPawn,
+      category: 'house',
+      title: sanitizeCouncilText(`Leader Aid Call: ${safeFactionName}`, 72, meta?.secrets),
+      text: sanitizeCouncilText(
+        `${leaderPawn.name} summoned ${safeFactionName} Frontier Rangers (-${res.goodwillSpent} Goodwill).`,
+        160,
+        meta?.secrets,
+      ),
+      plan: `leader_call_allies_${res.factionId}_${s.day}_${s.living.serial}`,
+    });
+  }
+
+  return { changed: true, alliesCalled: res.factionId };
 }
 
 /**
@@ -1988,12 +2175,20 @@ export function applyCivDirectives(
   if (!directives || typeof directives !== 'object' || Array.isArray(directives)) {
     return { ok: true, applied: [], rejected: [], summary: '' };
   }
-  const hold = adviceHold(s);
-  if (hold || !s.living) {
+  if (!handsFreeActive(s) || !s.living) {
     return {
       ok: false,
       applied: [],
-      rejected: [hold || 'Autopilot session inactive.'],
+      rejected: [adviceHold(s) || 'Autopilot session inactive.'],
+      summary: '',
+    };
+  }
+  const hold = adviceHold(s);
+  if (hold && directives.call_allies === undefined) {
+    return {
+      ok: false,
+      applied: [],
+      rejected: [hold],
       summary: '',
     };
   }
@@ -2017,6 +2212,35 @@ export function applyCivDirectives(
   const applied: string[] = [];
   const rejected: string[] = [];
   let changed = false;
+
+  if (hold) {
+    const hasOtherDirectives = Object.entries(directives).some(
+      ([k, v]) => k !== 'call_allies' && v !== undefined,
+    );
+    if (hasOtherDirectives) {
+      rejected.push(hold);
+    }
+    const alliesResult = applyCallAlliesDirective(
+      s,
+      directives.call_allies,
+      next,
+      grant,
+      undefined,
+      applied,
+      rejected,
+      meta,
+    );
+    if (alliesResult.changed) {
+      civDirectors.set(s, next);
+    }
+    return {
+      ok: applied.length > 0 || rejected.length === 0,
+      applied,
+      rejected,
+      summary: applied.join(' · '),
+      ...(alliesResult.alliesCalled ? { alliesCalled: alliesResult.alliesCalled } : {}),
+    };
+  }
 
   if (directives.district_focus !== undefined) {
     if ((VALID_DISTRICT_FOCUSES as readonly string[]).includes(directives.district_focus)) {
@@ -2781,6 +3005,146 @@ export function applyCivDirectives(
     }
   }
 
+  let giftSent: string | undefined;
+  if (directives.send_gift !== undefined) {
+    const sg = directives.send_gift as unknown;
+    if (!isPlainObject(sg)) {
+      rejected.push('Invalid send_gift directive rejected.');
+    } else {
+      const sgKeys = Object.keys(sg);
+      const validKeys = sgKeys.every(k => k === 'kind' || k === 'factionId' || k === 'resource' || k === 'qty');
+      const validKind = sg.kind === undefined || sg.kind === 'send_gift';
+      const rawFid = sg.factionId;
+      const trimmedFid = typeof rawFid === 'string' ? rawFid.trim() : '';
+      const containsSecret = Boolean(
+        meta?.secrets?.some(sec => typeof sec === 'string' && sec.trim().length >= 6 && trimmedFid.includes(sec.trim())),
+      );
+      const validFid =
+        isSafeCouncilString(rawFid, 1, 64) &&
+        !containsSecret &&
+        FACTION_ID_RE.test(trimmedFid) &&
+        !trimmedFid.includes('..');
+      const validResource =
+        typeof sg.resource === 'string' &&
+        (VALID_DIPLOMATIC_GIFT_RESOURCES as readonly string[]).includes(sg.resource);
+      const qty = sg.qty;
+      const validQtyInt = typeof qty === 'number' && Number.isSafeInteger(qty) && qty >= 1;
+
+      if (!validKeys || !validKind || !validFid || !validResource || !validQtyInt) {
+        rejected.push('Invalid send_gift directive rejected.');
+      } else {
+        const resource = sg.resource as DiplomaticGiftResource;
+        const maxQty = LEADER_GIFT_MAX_QTY[resource];
+        const faction = (s.factions ?? []).find(f => f.id === trimmedFid);
+        if (qty > maxQty) {
+          rejected.push(`Gift quantity ${qty} ${resource} exceeds Leader cap (${maxQty}).`);
+        } else if (
+          BLOCKED_HOSTILE_FACTION_IDS.has(trimmedFid.toLowerCase()) ||
+          (faction && (faction.kind === 'pirate' || faction.kind === 'mech' || (faction.isEchoColony && faction.strength <= 0)))
+        ) {
+          rejected.push('Diplomatic gifts to hostile or pirate factions are strictly forbidden.');
+        } else if (!faction) {
+          rejected.push(`Unknown faction "${sanitizeCouncilText(trimmedFid, 48, meta?.secrets) || 'faction'}" rejected.`);
+        } else {
+          const currentStock = s.resources[resource] ?? 0;
+          const minReserve =
+            resource === 'meal'
+              ? Math.max(LEADER_GIFT_MIN_RESERVES.meal, crewCount * 2)
+              : resource === 'wood'
+                ? Math.max(LEADER_GIFT_MIN_RESERVES.wood, reserveWood)
+                : LEADER_GIFT_MIN_RESERVES[resource];
+          if (!Number.isFinite(currentStock) || currentStock - qty < minReserve) {
+            rejected.push(
+              `Unsafe post-gift ${resource} reserve (${Math.floor(currentStock) - qty} < ${minReserve}) rejected.`,
+            );
+          } else {
+            const res = dispatchDiplomaticGift(s, faction.id, resource, qty);
+            if (res.ok) {
+              const safeFactionName =
+                sanitizeCouncilText(res.factionName || faction.name || 'Neighbor Faction', 40, meta?.secrets) ||
+                'Neighbor Faction';
+              const resLabel =
+                res.quantitySent === 1
+                  ? GIFT_RESOURCE_DISPLAY[resource].singular
+                  : GIFT_RESOURCE_DISPLAY[resource].plural;
+              giftSent = `${res.factionId}:${resource}:${res.quantitySent}`;
+              next.lastGiftOutcome = sanitizeCouncilText(
+                `${safeFactionName}: ${res.quantitySent} ${resLabel} (+${res.goodwillGain} Goodwill)`,
+                96,
+                meta?.secrets,
+              );
+              applied.push(`send_gift:${res.factionId}:${resource}:${res.quantitySent}`);
+              changed = true;
+
+              const leaderPawn = findColonyLeaderPawn(s);
+              if (leaderPawn) {
+                const giftBubble = sanitizeSpeechBubbleText(
+                  stripInternalIds(`Sent ${res.quantitySent} ${resLabel} to ${safeFactionName}!`, s),
+                  72,
+                  meta?.secrets,
+                );
+                if (giftBubble && !leaderSpeech) {
+                  leaderPawn.speechBubble = {
+                    from: s.gameTime,
+                    icon: '👑',
+                    text: giftBubble,
+                    until: s.gameTime + 5.5,
+                  };
+                }
+                emitLiving(s, {
+                  kind: 'fact',
+                  actor: leaderPawn.id,
+                  action: 'council_speech',
+                  plan: `council-gift-${res.factionId}-${resource}-${grant}-${s.living.serial}`,
+                  text: sanitizeCouncilText(
+                    `${leaderPawn.name} dispatched ${res.quantitySent} ${resLabel} to ${safeFactionName} (+${res.goodwillGain} Goodwill).`,
+                    160,
+                    meta?.secrets,
+                  ),
+                  x: Math.floor(leaderPawn.x),
+                  y: Math.floor(leaderPawn.y),
+                });
+                announce(s, {
+                  actor: leaderPawn,
+                  category: 'house',
+                  title: sanitizeCouncilText(`Leader Gift: ${safeFactionName}`, 72, meta?.secrets),
+                  text: sanitizeCouncilText(
+                    `${leaderPawn.name} sent ${res.quantitySent} ${resLabel} to ${safeFactionName} (+${res.goodwillGain} Goodwill).`,
+                    160,
+                    meta?.secrets,
+                  ),
+                  plan: `leader_gift_${res.factionId}_${resource}_${s.day}_${s.living.serial}`,
+                });
+              }
+            } else {
+              const safeReason = sanitizeCouncilText(res.reason || 'rejected', 48, meta?.secrets) || 'rejected';
+              const safeRef = sanitizeCouncilText(res.factionName || trimmedFid, 48, meta?.secrets) || 'faction';
+              rejected.push(`Unable to send gift to "${safeRef}" (${safeReason}).`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let alliesCalled: string | undefined;
+  if (directives.call_allies !== undefined) {
+    const alliesResult = applyCallAlliesDirective(
+      s,
+      directives.call_allies,
+      next,
+      grant,
+      leaderSpeech,
+      applied,
+      rejected,
+      meta,
+    );
+    if (alliesResult.changed) {
+      changed = true;
+      alliesCalled = alliesResult.alliesCalled;
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -2801,6 +3165,8 @@ export function applyCivDirectives(
     ...(hearingConvened ? { hearingConvened } : {}),
     ...(relicInstalled ? { relicInstalled } : {}),
     ...(researchFocused ? { researchFocused } : {}),
+    ...(giftSent ? { giftSent } : {}),
+    ...(alliesCalled ? { alliesCalled } : {}),
   };
 }
 
@@ -3300,6 +3666,49 @@ export function adviserContext(s: GameState): CivilizationContext {
     };
   }
 
+  // 9. Gear Maintenance & Allied Military Aid Telemetry (strictly read-only, zero PII, zero mutations)
+  const tatteredGear = bounded(
+    crew.filter(p => {
+      const tatteredCoat = Boolean(
+        p.worn && Number.isFinite(p.worn.condition) && p.worn.condition < TATTERED_COAT_THRESHOLD_PCT,
+      );
+      const tatteredHelmet = Boolean(
+        p.helmet && Number.isFinite(p.helmet.condition) && p.helmet.condition < TATTERED_HELMET_THRESHOLD_PCT,
+      );
+      return tatteredCoat || tatteredHelmet;
+    }).length,
+    99,
+    0,
+  );
+
+  const worldDip = (s as GameState & { worldDiplomacy?: WorldDiplomacyState }).worldDiplomacy;
+  const alliedAidFactions: FactionId[] = (s.factions ?? [])
+    .filter(f => {
+      if (!f || typeof f.id !== 'string') return false;
+      if (f.kind === 'pirate' || f.kind === 'mech') return false;
+      if (f.isEchoColony && f.strength <= 0) return false;
+      const trimmedId = f.id.trim();
+      if (
+        !trimmedId ||
+        !FACTION_ID_RE.test(trimmedId) ||
+        trimmedId.includes('..') ||
+        BLOCKED_HOSTILE_FACTION_IDS.has(trimmedId.toLowerCase())
+      ) {
+        return false;
+      }
+      if (!Number.isFinite(f.goodwill) || f.goodwill < ALLIED_AID_MIN_GOODWILL) return false;
+      const lastDay = worldDip?.lastAidDayByFaction?.[f.id];
+      const lastTime = worldDip?.lastAidTimeByFaction?.[f.id];
+      if (lastDay !== undefined && lastTime !== undefined) {
+        const elapsed = Math.max(s.day - lastDay, (s.gameTime - lastTime) / SECONDS_PER_DAY);
+        if (elapsed < ALLIED_AID_COOLDOWN_DAYS) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.goodwill - a.goodwill || a.id.localeCompare(b.id))
+    .slice(0, 4)
+    .map(f => f.id);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -3345,6 +3754,8 @@ export function adviserContext(s: GameState): CivilizationContext {
     tech,
     depot,
     ...(shipHull ? { shipHull } : {}),
+    ...(tatteredGear > 0 ? { tatteredGear } : {}),
+    ...(alliedAidFactions.length > 0 ? { alliedAidFactions } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -3706,6 +4117,30 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         headline: '',
       };
     }
+    if (JSON.stringify(brief).length > budget) {
+      const compactNulls = <T extends object>(obj: T): T => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (v === null || v === '') continue;
+          if (Array.isArray(v) && v.length === 0) continue;
+          out[k] = v;
+        }
+        return out as T;
+      };
+      brief.civ.tech = compactNulls(brief.civ.tech);
+      brief.civ.culture = compactNulls(brief.civ.culture);
+      brief.civ.relics = compactNulls(brief.civ.relics);
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.alliedAidFactions && brief.civ.alliedAidFactions.length > 2) {
+      brief.civ.alliedAidFactions = brief.civ.alliedAidFactions.slice(0, 2);
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.alliedAidFactions && brief.civ.alliedAidFactions.length > 1) {
+      brief.civ.alliedAidFactions = brief.civ.alliedAidFactions.slice(0, 1);
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.headline === '' && brief.civ.market.hotGoods.length === 0) {
+      const { headline: _h, hotGoods: _hg, ...restMarket } = brief.civ.market;
+      brief.civ.market = restMarket as CivMarketSnapshot;
+    }
   }
 
   return brief;
@@ -3905,6 +4340,28 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
       }
     : undefined;
 
+  const safeTatteredGear =
+    typeof civ.tatteredGear === 'number' && Number.isFinite(civ.tatteredGear)
+      ? bounded(civ.tatteredGear, 99, 0)
+      : 0;
+
+  const safeAlliedAidFactions: FactionId[] = [];
+  for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
+    if (safeAlliedAidFactions.length >= 4) break;
+    if (!isSafeCouncilString(rawFid, 1, 64, secretToBlock)) continue;
+    const trimmedFid = rawFid.trim();
+    if (
+      !FACTION_ID_RE.test(trimmedFid) ||
+      trimmedFid.includes('..') ||
+      BLOCKED_HOSTILE_FACTION_IDS.has(trimmedFid.toLowerCase())
+    ) {
+      continue;
+    }
+    if (!safeAlliedAidFactions.includes(trimmedFid)) {
+      safeAlliedAidFactions.push(trimmedFid);
+    }
+  }
+
   return {
     districts: {
       productionStations: {
@@ -3987,6 +4444,8 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     tech: safeTech,
     depot: safeDepot,
     ...(safeShipHull ? { shipHull: safeShipHull } : {}),
+    ...(safeTatteredGear > 0 ? { tatteredGear: safeTatteredGear } : {}),
+    ...(safeAlliedAidFactions.length > 0 ? { alliedAidFactions: safeAlliedAidFactions } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -4070,6 +4529,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'convene_hearing',
   'install_relic',
   'research_focus',
+  'send_gift',
+  'call_allies',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -4302,6 +4763,64 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Strictly validate send_gift; reject pirates, invalid resources, over-cap/non-positive qty, secrets, or extra fields safely without throwing.
+  if (parsed.send_gift !== undefined && parsed.send_gift !== null) {
+    const sg = parsed.send_gift;
+    if (isPlainObject(sg)) {
+      const sgKeys = Object.keys(sg);
+      const validKeysOnly = sgKeys.every(k => k === 'kind' || k === 'factionId' || k === 'resource' || k === 'qty');
+      const validKind = sg.kind === undefined || sg.kind === 'send_gift';
+      const trimmedFid = typeof sg.factionId === 'string' ? sg.factionId.trim() : '';
+      const validFid =
+        isSafeCouncilString(sg.factionId, 1, 64, secretToBlock) &&
+        FACTION_ID_RE.test(trimmedFid) &&
+        !trimmedFid.includes('..') &&
+        !BLOCKED_HOSTILE_FACTION_IDS.has(trimmedFid.toLowerCase());
+      const validResource =
+        typeof sg.resource === 'string' &&
+        (VALID_DIPLOMATIC_GIFT_RESOURCES as readonly string[]).includes(sg.resource);
+      const resource = validResource ? (sg.resource as DiplomaticGiftResource) : undefined;
+      const validQty =
+        resource !== undefined &&
+        typeof sg.qty === 'number' &&
+        Number.isSafeInteger(sg.qty) &&
+        sg.qty >= 1 &&
+        sg.qty <= LEADER_GIFT_MAX_QTY[resource];
+      if (validKeysOnly && validKind && validFid && resource && validQty) {
+        directives.send_gift = {
+          kind: 'send_gift',
+          factionId: trimmedFid,
+          resource,
+          qty: sg.qty as number,
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  // Strictly validate call_allies; reject pirates, malformed/secret factionIds, or extra fields safely without throwing.
+  if (parsed.call_allies !== undefined && parsed.call_allies !== null) {
+    const ca = parsed.call_allies;
+    if (isPlainObject(ca)) {
+      const caKeys = Object.keys(ca);
+      const validKeysOnly = caKeys.every(k => k === 'kind' || k === 'factionId');
+      const validKind = ca.kind === undefined || ca.kind === 'call_allies';
+      const trimmedFid = typeof ca.factionId === 'string' ? ca.factionId.trim() : '';
+      const validFid =
+        isSafeCouncilString(ca.factionId, 1, 64, secretToBlock) &&
+        FACTION_ID_RE.test(trimmedFid) &&
+        !trimmedFid.includes('..') &&
+        !BLOCKED_HOSTILE_FACTION_IDS.has(trimmedFid.toLowerCase());
+      if (validKeysOnly && validKind && validFid) {
+        directives.call_allies = {
+          kind: 'call_allies',
+          factionId: trimmedFid,
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -4451,6 +4970,8 @@ export async function requestCouncilAdvice(
     '"convene_hearing":"forgive_and_reconcile|fine_and_restitution|public_censure" (only when civ.culture.hearingReady is true; zero-sum restitution & 4d cooldown), ' +
     '"install_relic":"archon_solar_lens|orbital_star_compass|cryo_seed_vault" (only when civ.relics.readyToInstall is set; deducts real 10 Steel & 8 Stone), ' +
     '"research_focus":"<techId from civ.tech.nextOptions>" (switch colony research only to an unlockable tech whose prerequisites are met), ' +
+    '"send_gift":{"kind":"send_gift","factionId":"<non-pirate factionId>","resource":"silver|meal|medicine|steel|wood","qty":20} (only with safe post-gift reserves; never pirates; capped qty), ' +
+    '"call_allies":{"kind":"call_allies","factionId":"<id from civ.alliedAidFactions>"} (only during an active non-withdrawing raid with goodwill>=65), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

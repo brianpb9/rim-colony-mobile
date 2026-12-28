@@ -164,6 +164,10 @@ import { runWave24TileInspectorAndQaPolishTests } from './wave24TileInspectorAnd
 import { runWave24GearMaintenanceSalvageTests } from './wave24GearMaintenanceSalvage.test';
 import { runWave24DiplomacyCaravanAlliesTests } from './wave24DiplomacyCaravanAllies.test';
 import { runWave24LaunchAlliesVisualsTests } from './wave24LaunchAlliesVisuals.test';
+import { runWave25DiplomacyAlliesUiTests } from './wave25DiplomacyAlliesUi.test';
+import { runWave25MendSalvageUiTests } from './wave25MendSalvageUi.test';
+import { runWave25LlmDiplomacyMaintenanceTests } from './wave25LlmDiplomacyMaintenance.test';
+import { runWave25SeasonalWeatherLifeTests } from './wave25SeasonalWeatherLife.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5916,6 +5920,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 212 (Wave 24 Paid Apparel Mending, Helmet Refurbishing, Surplus Weapon Salvage & Autonomous Workshop Maintenance — Zero Arbitrage & <120KB)',fn:async()=>{const r=await runWave24GearMaintenanceSalvageTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 213 (Wave 24 RimWorld/Norland World Diplomacy — Paid Diplomatic Gifts, Allied Frontier Rangers & Safe Autopilot Diplomacy)',fn:async()=>{const r=await runWave24DiplomacyCaravanAlliesTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 214 (Wave 24 2.5D Multi-Stage Starship Launch Spectacle, Allied Ranger Badges & Mending/Forge Sparks — Zero Math.random, lowPerf & Parity)',fn:async()=>{const r=await runWave24LaunchAlliesVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 215 (Wave 25 Frontier Diplomacy, Gift Caravan & Call Allied Rangers UI in WorldModal — Real Debits, >=44px, 390px Fit & <=285 kB)',fn:async()=>{const r=await runWave25DiplomacyAlliesUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 216 (Wave 25 1-Tap Mend Apparel, Refurbish Helmet & Armory Surplus Weapon Salvage UI — Zero Freebies, Zero Arbitrage & >=44px)',fn:async()=>{const r=await runWave25MendSalvageUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 217 (Wave 25 Leader LLM Diplomacy Directives send_gift/call_allies & Gear Maintenance Telemetry — Safe Reserves, Crew Isolation & <=1650 Brief)',fn:async()=>{const r=await runWave25LlmDiplomacyMaintenanceTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 218 (Wave 25 Seasonal Weather Life — Storm/Cold-Snap/Heat-Wave Indoor Shelter, Autumn Harvest Urgency & Cold-Chain Meal Preservation)',fn:async()=>{const r=await runWave25SeasonalWeatherLifeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

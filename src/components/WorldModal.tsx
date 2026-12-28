@@ -43,7 +43,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
+import { BASE_UNIT_PRICES, COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
 import { focusProject, requestPlan } from '../game/ai/projects';
 import { handsFreeActive } from '../game/ai/living';
 import {
@@ -143,6 +143,19 @@ import {
   type CampaignEndingKind,
   type SettlementEndingsState,
 } from '../game/world/settlementEndings';
+import {
+  ALLIED_AID_COOLDOWN_DAYS,
+  ALLIED_AID_GOODWILL_COST,
+  ALLIED_AID_MIN_GOODWILL,
+  DIPLOMATIC_GIFT_COOLDOWN_DAYS,
+  dispatchDiplomaticGift,
+  getActiveRaidAttackers,
+  isAlliedRanger,
+  MAX_DIPLOMATIC_GIFT_GOODWILL_GAIN,
+  requestAlliedAid,
+  type DiplomaticGiftResource,
+  type WorldDiplomacyState,
+} from '../game/world/world';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
@@ -2855,6 +2868,284 @@ export function buildFrontlineWireUiViewModel(state: GameState): FrontlineWireUi
   };
 }
 
+// ============================================================================
+// Wave 25 Track 1 — Frontier Diplomacy, Gift Caravan & Allied Rangers UI Model
+// ============================================================================
+
+export interface FactionDiplomacyGiftOptionView {
+  resource: DiplomaticGiftResource;
+  qty: number;
+  label: string;
+  available: number;
+  estimatedGoodwillGain: number;
+  canAfford: boolean;
+  onCooldown: boolean;
+  cooldownDaysLeft: number;
+  canSend: boolean;
+  disabledReason: string | null;
+}
+
+export interface FactionAlliedAidStatusView {
+  isAlly: boolean;
+  minGoodwill: number;
+  goodwillCost: number;
+  hasActiveRaid: boolean;
+  onCooldown: boolean;
+  cooldownDaysLeft: number;
+  squadActive: boolean;
+  canCallAid: boolean;
+  statusLabel: string;
+  disabledReason: string | null;
+}
+
+export interface FactionDiplomacyActionCardView {
+  factionId: FactionId;
+  factionName: string;
+  color: string;
+  goodwill: number;
+  signedGoodwill: string;
+  stanceLabel: string;
+  stanceColor: string;
+  isAlly: boolean;
+  atMaxGoodwill: boolean;
+  giftOnCooldown: boolean;
+  giftCooldownDaysLeft: number;
+  giftOptions: FactionDiplomacyGiftOptionView[];
+  alliedAid: FactionAlliedAidStatusView;
+}
+
+export interface FactionDiplomacyActionsViewModel {
+  hasActiveRaid: boolean;
+  activeRaiderCount: number;
+  squadActive: boolean;
+  activeRangerCount: number;
+  allyCount: number;
+  readyAidCount: number;
+  campaignEnded: boolean;
+  factions: FactionDiplomacyActionCardView[];
+}
+
+type StateWithWorldDiplomacy = GameState & {
+  worldDiplomacy?: WorldDiplomacyState;
+};
+
+type FactionWithHostilityFlag = FactionState & {
+  permanentlyHostile?: boolean;
+};
+
+const DIPLOMATIC_GIFT_PRESETS: ReadonlyArray<{
+  resource: DiplomaticGiftResource;
+  qty: number;
+  label: string;
+  resourceName: string;
+}> = [
+  { resource: 'silver', qty: 25, label: '25 Silver', resourceName: 'Silver' },
+  { resource: 'meal', qty: 8, label: '8 Meals', resourceName: 'Meals' },
+  { resource: 'medicine', qty: 3, label: '3 Medicine', resourceName: 'Medicine' },
+  { resource: 'steel', qty: 15, label: '15 Steel', resourceName: 'Steel' },
+];
+
+function isEligibleDiplomacyFaction(
+  faction: FactionState | null | undefined
+): faction is FactionState {
+  if (!faction || typeof faction !== 'object') return false;
+  const extended = faction as FactionWithHostilityFlag;
+  if (extended.permanentlyHostile) return false;
+  if (faction.id === 'pirate_raiders') return false;
+  if (faction.kind === 'pirate' || faction.kind === 'mech') return false;
+  if (faction.isEchoColony && faction.strength <= 0) return false;
+  return true;
+}
+
+function computeDiplomacyCooldownDaysLeft(
+  day: number,
+  gameTime: number,
+  lastDay: number | undefined,
+  lastTime: number | undefined,
+  cooldownDays: number
+): number {
+  if (lastDay === undefined || lastTime === undefined) return 0;
+  const daysByCalendar = day - lastDay;
+  const daysByClock = (gameTime - lastTime) / SECONDS_PER_DAY;
+  const elapsed = Math.max(daysByCalendar, daysByClock);
+  if (elapsed >= cooldownDays) return 0;
+  return Math.max(0.1, Math.ceil((cooldownDays - elapsed) * 10) / 10);
+}
+
+/**
+ * Pure zero-mutation view-model builder for Frontier Diplomacy gift caravans
+ * and Allied Frontier Ranger military aid controls inside WorldModal.
+ * Reads `state.factions`, `state.worldDiplomacy`, real `state.resources`, and
+ * active non-withdrawing raid state safely across fresh, active, and legacy saves.
+ */
+export function buildFactionDiplomacyActionsViewModel(
+  state: GameState
+): FactionDiplomacyActionsViewModel {
+  const s = (state ?? {}) as StateWithWorldDiplomacy;
+  const day = typeof s.day === 'number' && Number.isFinite(s.day) ? s.day : 1;
+  const gameTime = typeof s.gameTime === 'number' && Number.isFinite(s.gameTime) ? s.gameTime : 0;
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const safeResources =
+    s.resources && typeof s.resources === 'object'
+      ? s.resources
+      : {
+          wood: 0,
+          steel: 0,
+          stone: 0,
+          raw_food: 0,
+          meal: 0,
+          medicine: 0,
+          silver: 0,
+        };
+  const safePawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const safeFactions = Array.isArray(s.factions) ? s.factions : [];
+  const dip = s.worldDiplomacy && typeof s.worldDiplomacy === 'object' ? s.worldDiplomacy : undefined;
+
+  const activeRaiders = Array.isArray(s.pawns) ? getActiveRaidAttackers(s) : [];
+  const hasActiveRaid = activeRaiders.length > 0;
+  const liveRangers = safePawns.filter((p) => p && isAlliedRanger(p) && !p.dead);
+  const sameRaidAlreadyAided =
+    Array.isArray(dip?.lastAidRaidIds) &&
+    dip.lastAidRaidIds.length > 0 &&
+    activeRaiders.some((r) => dip.lastAidRaidIds!.includes(r.id));
+  const squadActive = liveRangers.length > 0 || sameRaidAlreadyAided;
+
+  const factions: FactionDiplomacyActionCardView[] = safeFactions
+    .filter(isEligibleDiplomacyFaction)
+    .map((f) => {
+      const goodwill = typeof f.goodwill === 'number' && Number.isFinite(f.goodwill) ? f.goodwill : 0;
+      const signedGoodwill = `${goodwill > 0 ? '+' : ''}${Math.round(goodwill)}`;
+      const stance = getFactionStance(goodwill);
+      const factionName =
+        typeof f.name === 'string' && f.name.trim().length > 0
+          ? f.name.trim()
+          : 'Frontier Faction';
+      const atMaxGoodwill = goodwill >= 100;
+      const isAlly = goodwill >= ALLIED_AID_MIN_GOODWILL;
+
+      const giftCooldownDaysLeft = computeDiplomacyCooldownDaysLeft(
+        day,
+        gameTime,
+        dip?.lastGiftDayByFaction?.[f.id],
+        dip?.lastGiftTimeByFaction?.[f.id],
+        DIPLOMATIC_GIFT_COOLDOWN_DAYS
+      );
+      const giftOnCooldown = giftCooldownDaysLeft > 0;
+
+      const giftOptions: FactionDiplomacyGiftOptionView[] = DIPLOMATIC_GIFT_PRESETS.map((preset) => {
+        const rawAvailable =
+          typeof safeResources[preset.resource] === 'number' &&
+          Number.isFinite(safeResources[preset.resource])
+            ? safeResources[preset.resource]
+            : 0;
+        const available = Math.max(0, Math.floor(rawAvailable));
+        const canAfford = rawAvailable >= preset.qty;
+        const unitValue = preset.resource === 'silver' ? 1 : BASE_UNIT_PRICES[preset.resource];
+        const rawGain = Math.max(
+          1,
+          Math.min(MAX_DIPLOMATIC_GIFT_GOODWILL_GAIN, Math.round((preset.qty * unitValue) / 5))
+        );
+        const estimatedGoodwillGain = Math.max(0, Math.min(100 - Math.round(goodwill), rawGain));
+        const canSend = !campaignEnded && !atMaxGoodwill && !giftOnCooldown && canAfford;
+
+        let disabledReason: string | null = null;
+        if (campaignEnded) {
+          disabledReason = 'Colony story has ended.';
+        } else if (atMaxGoodwill) {
+          disabledReason = 'Already at maximum goodwill (+100).';
+        } else if (giftOnCooldown) {
+          disabledReason = `Courier cooldown (${giftCooldownDaysLeft}d remaining).`;
+        } else if (!canAfford) {
+          disabledReason = `Need ${preset.qty} ${preset.resourceName} (have ${available}).`;
+        }
+
+        return {
+          resource: preset.resource,
+          qty: preset.qty,
+          label: preset.label,
+          available,
+          estimatedGoodwillGain,
+          canAfford,
+          onCooldown: giftOnCooldown,
+          cooldownDaysLeft: giftCooldownDaysLeft,
+          canSend,
+          disabledReason,
+        };
+      });
+
+      const aidCooldownDaysLeft = computeDiplomacyCooldownDaysLeft(
+        day,
+        gameTime,
+        dip?.lastAidDayByFaction?.[f.id],
+        dip?.lastAidTimeByFaction?.[f.id],
+        ALLIED_AID_COOLDOWN_DAYS
+      );
+      const aidOnCooldown = aidCooldownDaysLeft > 0;
+      const canCallAid =
+        !campaignEnded && isAlly && hasActiveRaid && !squadActive && !aidOnCooldown;
+
+      let statusLabel: string;
+      let aidDisabledReason: string | null = null;
+      if (campaignEnded) {
+        statusLabel = 'Campaign Ended';
+        aidDisabledReason = 'Cannot call allied rangers after the colony story has ended.';
+      } else if (squadActive) {
+        statusLabel = 'Allied Rangers On Field';
+        aidDisabledReason = 'An Allied Frontier Ranger squad has already responded to this raid.';
+      } else if (!isAlly) {
+        statusLabel = `Ally Required (+${ALLIED_AID_MIN_GOODWILL} Goodwill)`;
+        aidDisabledReason = `Requires +${ALLIED_AID_MIN_GOODWILL} Goodwill to summon Allied Rangers (currently ${signedGoodwill}).`;
+      } else if (aidOnCooldown) {
+        statusLabel = `Rangers Regrouping (${aidCooldownDaysLeft}d)`;
+        aidDisabledReason = `Rangers are regrouping (${aidCooldownDaysLeft}d cooldown remaining).`;
+      } else if (!hasActiveRaid) {
+        statusLabel = 'Ready During Raid';
+        aidDisabledReason = 'Allied Rangers can only be called during an active raid.';
+      } else {
+        statusLabel = 'Ready to Deploy';
+        aidDisabledReason = null;
+      }
+
+      return {
+        factionId: f.id,
+        factionName,
+        color: f.color || '#65B5CE',
+        goodwill: Math.round(goodwill),
+        signedGoodwill,
+        stanceLabel: stance.label,
+        stanceColor: stance.color,
+        isAlly,
+        atMaxGoodwill,
+        giftOnCooldown,
+        giftCooldownDaysLeft,
+        giftOptions,
+        alliedAid: {
+          isAlly,
+          minGoodwill: ALLIED_AID_MIN_GOODWILL,
+          goodwillCost: ALLIED_AID_GOODWILL_COST,
+          hasActiveRaid,
+          onCooldown: aidOnCooldown,
+          cooldownDaysLeft: aidCooldownDaysLeft,
+          squadActive,
+          canCallAid,
+          statusLabel,
+          disabledReason: aidDisabledReason,
+        },
+      };
+    });
+
+  return {
+    hasActiveRaid,
+    activeRaiderCount: activeRaiders.length,
+    squadActive,
+    activeRangerCount: liveRangers.length,
+    allyCount: factions.filter((f) => f.isAlly).length,
+    readyAidCount: factions.filter((f) => f.alliedAid.canCallAid).length,
+    campaignEnded,
+    factions,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'map',
@@ -3181,6 +3472,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const geopoliticsVm = useMemo(() => buildWorldGeopoliticsViewModel(state), [state, diplomacyTick]);
   const diplomacyVm = useMemo(() => buildInteractiveDiplomacyViewModel(state), [state, diplomacyTick]);
   const echoDynastyVm = useMemo(() => buildEchoDynastySummary(state), [state, diplomacyTick]);
+  const factionDiplomacyVm = useMemo(
+    () => buildFactionDiplomacyActionsViewModel(state),
+    [state, diplomacyTick]
+  );
 
   const handleEchoDynastyProposal = (
     cityId: string,
@@ -3221,6 +3516,24 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     );
     setDiplomacyTick((t) => t + 1);
     onMutate();
+  };
+
+  const handleSendDiplomaticGift = (
+    factionId: FactionId,
+    resource: DiplomaticGiftResource,
+    qty: number
+  ) => {
+    const res = dispatchDiplomaticGift(state, factionId, resource, qty);
+    setFactionFeedback(res.message);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleRequestAlliedAid = (factionId: FactionId) => {
+    const res = requestAlliedAid(state, factionId);
+    setFactionFeedback(res.message);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
   };
 
   const handleRequestFavor = (factionId: FactionId, favorKind: FactionFavorKind) => {
@@ -4973,6 +5286,173 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   </button>
                 </div>
               )}
+
+              {/* Wave 25 Track 1: Frontier Diplomacy Gift Caravans & Call Allied Rangers */}
+              <section
+                data-testid="faction-diplomacy-actions"
+                className="rim-panel rounded-2xl p-3.5 space-y-3 border border-[#65B5CE]/35"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <Send className="w-4 h-4 text-[#65B5CE] shrink-0" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2] break-words">
+                      Frontier Diplomacy &amp; Allied Rangers
+                    </h3>
+                  </div>
+                  <span
+                    data-testid="faction-diplomacy-raid-pill"
+                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md border shrink-0 rf-nums ${
+                      factionDiplomacyVm.squadActive
+                        ? 'bg-[#172B22] border-[#71BD88]/55 text-[#9BDFAC]'
+                        : factionDiplomacyVm.hasActiveRaid
+                          ? 'bg-[#361D1B] border-[#E56358]/55 text-[#F08076]'
+                          : 'bg-[#11191C] border-[#AEC0C1]/25 text-[#AEC0C1]'
+                    }`}
+                  >
+                    {factionDiplomacyVm.squadActive
+                      ? `Allied Rangers Active (${factionDiplomacyVm.activeRangerCount || 2})`
+                      : factionDiplomacyVm.hasActiveRaid
+                        ? `Active Raid (${factionDiplomacyVm.activeRaiderCount} ${factionDiplomacyVm.activeRaiderCount === 1 ? 'Raider' : 'Raiders'})`
+                        : `${factionDiplomacyVm.allyCount} Allied ${factionDiplomacyVm.allyCount === 1 ? 'Faction' : 'Factions'}`}
+                  </span>
+                </div>
+
+                <p className="text-xs text-[#AEC0C1] leading-snug break-words">
+                  Dispatch colony supplies as diplomatic gift caravans to build neighbor goodwill. Allies (+65 Goodwill) can deploy 2 armed Frontier Rangers during active raids.
+                </p>
+
+                {factionDiplomacyVm.factions.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {factionDiplomacyVm.factions.map((fac) => (
+                      <article
+                        key={fac.factionId}
+                        data-testid={`faction-diplomacy-card-${fac.factionId}`}
+                        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-3 min-w-0"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-3 h-3 rounded-full shrink-0"
+                              style={{ backgroundColor: fac.color }}
+                            />
+                            <strong className="text-sm text-[#F1EDE2] break-words min-w-0">
+                              {fac.factionName}
+                            </strong>
+                          </div>
+                          <span
+                            className="text-[11px] font-bold px-2 py-0.5 rounded-md border shrink-0 rf-nums"
+                            style={{
+                              color: fac.stanceColor,
+                              borderColor: `${fac.stanceColor}66`,
+                              backgroundColor: `${fac.stanceColor}1F`,
+                            }}
+                          >
+                            {fac.stanceLabel} ({fac.signedGoodwill})
+                          </span>
+                        </div>
+
+                        {/* 1-Tap Gift Caravan Controls */}
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-[#A1DCEB]">
+                              Send Gift Caravan
+                            </span>
+                            <span className="text-[11px] font-semibold text-[#AEC0C1] rf-nums shrink-0">
+                              {fac.atMaxGoodwill
+                                ? 'Max Goodwill (+100)'
+                                : fac.giftOnCooldown
+                                  ? `Cooldown ${fac.giftCooldownDaysLeft}d`
+                                  : 'Courier Ready'}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            {fac.giftOptions.map((gift) => (
+                              <button
+                                key={gift.resource}
+                                type="button"
+                                data-testid={`send-gift-${fac.factionId}-${gift.resource}`}
+                                disabled={!gift.canSend}
+                                title={
+                                  gift.disabledReason ??
+                                  `Send Gift: ${gift.label} (+${gift.estimatedGoodwillGain} Goodwill)`
+                                }
+                                onClick={() =>
+                                  handleSendDiplomaticGift(fac.factionId, gift.resource, gift.qty)
+                                }
+                                className="w-full min-h-[44px] px-2.5 py-2 rounded-xl text-left border transition flex flex-col justify-center gap-0.5 min-w-0 bg-[#1C2B30] border-[#65B5CE]/45 text-[#F1EDE2] hover:bg-[#24373D] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                              >
+                                <span className="inline-flex items-center gap-1.5 text-xs font-bold leading-tight break-words min-w-0">
+                                  <ResourceIcon type={gift.resource} className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="break-words">Send Gift · {gift.label}</span>
+                                </span>
+                                <span className="text-[10px] font-semibold rf-nums leading-tight break-words opacity-90">
+                                  {gift.canSend
+                                    ? `+${gift.estimatedGoodwillGain} Goodwill · Have ${gift.available}`
+                                    : gift.onCooldown
+                                      ? `Cooldown ${gift.cooldownDaysLeft}d`
+                                      : fac.atMaxGoodwill
+                                        ? 'Max Goodwill'
+                                        : `Have ${gift.available}/${gift.qty}`}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Allied Military Aid Callout */}
+                        <div className="rounded-xl bg-[#162125] border border-white/10 p-2.5 space-y-2 min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#9BDFAC]">
+                              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                              <span>Allied Military Aid</span>
+                            </span>
+                            <span
+                              data-testid={`allied-aid-status-${fac.factionId}`}
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded-md border shrink-0 rf-nums ${
+                                fac.alliedAid.canCallAid
+                                  ? 'bg-[#172B22] border-[#71BD88]/55 text-[#9BDFAC]'
+                                  : fac.alliedAid.squadActive
+                                    ? 'bg-[#162730] border-[#65B5CE]/55 text-[#A1DCEB]'
+                                    : 'bg-[#11191C] border-[#AEC0C1]/25 text-[#AEC0C1]'
+                              }`}
+                            >
+                              {fac.alliedAid.statusLabel}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            data-testid={`call-allied-rangers-${fac.factionId}`}
+                            disabled={!fac.alliedAid.canCallAid}
+                            title={
+                              fac.alliedAid.disabledReason ??
+                              `Call Allied Rangers (-${fac.alliedAid.goodwillCost} Goodwill)`
+                            }
+                            onClick={() => handleRequestAlliedAid(fac.factionId)}
+                            className="w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold border transition flex items-center justify-center gap-1.5 bg-[#71BD88]/20 border-[#71BD88]/70 text-[#B8F2C9] hover:bg-[#71BD88]/30 disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                          >
+                            <ShieldCheck className="w-4 h-4 shrink-0" />
+                            <span className="break-words">
+                              Call Allied Rangers (-{fac.alliedAid.goodwillCost} Goodwill)
+                            </span>
+                          </button>
+
+                          <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                            {fac.alliedAid.canCallAid
+                              ? 'Dispatches 2 armed Frontier Rangers from the map edge to engage active raiders.'
+                              : fac.alliedAid.disabledReason}
+                          </p>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#AEC0C1] leading-snug break-words">
+                    No diplomatic frontier factions are currently reachable for gift caravans or allied military aid.
+                  </p>
+                )}
+              </section>
 
               {/* Going Medieval Favors-vs-Demands Reciprocal Diplomacy */}
               <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="world-favors-demands">

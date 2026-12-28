@@ -1256,9 +1256,11 @@ export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' 
           : 0;
   const diurnal = Math.sin(((state.hour - 8) / 24) * Math.PI * 2) * (state.biome === 'desert' ? 9 : 6);
   let weatherDelta = 0;
-  if (state.weather.type === 'heatwave') weatherDelta = 14;
-  else if (state.weather.type === 'cold_snap') weatherDelta = -16;
-  else if (state.weather.type === 'rain') weatherDelta = -3;
+  const weatherKind = String(state.weather?.type ?? 'clear');
+  if (weatherKind === 'heatwave' || weatherKind === 'heat_wave') weatherDelta = 14;
+  else if (weatherKind === 'cold_snap') weatherDelta = -16;
+  else if (weatherKind === 'storm') weatherDelta = -5;
+  else if (weatherKind === 'rain') weatherDelta = -3;
   return Math.round(base + seasonDelta + diurnal + weatherDelta);
 }
 
@@ -1625,6 +1627,59 @@ export function getShelterStatus(state: GameState): {
   };
 }
 
+/**
+ * Pure read-only cold-chain food preservation factor (spoilage rate multiplier):
+ * - 1.0 baseline (ambient / outdoor storage, unpowered cooler, or bare non-storage room)
+ * - 0.55 (~1.82x shelf life) when the colony has an operational powered `cooler`,
+ *   an operational indoor `shelf` inside an enclosed room, or an enclosed cold/stone cellar storage room.
+ * Strictly deterministic, zero state mutation, and zero free food creation.
+ */
+export function getColonyFoodPreservationFactor(state: GameState): number {
+  const idx = getColonyIndex(state);
+  const hasOperationalCooler = (idx.structureTiles.cooler ?? []).some(
+    (t) => !t.fire && t.designation !== 'deconstruct' && (t.structure?.hp ?? 0) > 0
+  );
+  if (
+    hasOperationalCooler &&
+    state.weather.type !== 'solar_flare' &&
+    getColonyPower(state).powered
+  ) {
+    return 0.55;
+  }
+
+  const hasIndoorShelfStockroom = (idx.structureTiles.shelf ?? []).some((t) => {
+    if (t.fire || t.designation === 'deconstruct' || (t.structure?.hp ?? 0) <= 0) return false;
+    const rid = idx.roomGrid[t.y * idx.width + t.x] ?? 0;
+    return rid > 0 && Boolean(idx.rooms.get(rid)?.enclosed);
+  });
+  if (hasIndoorShelfStockroom) {
+    return 0.55;
+  }
+
+  if (idx.rooms.size > 0) {
+    const thermalMap = getCachedRoomThermalMap(state);
+    const storageRoomIds = new Set<number>();
+    for (const [rid, room] of idx.rooms.entries()) {
+      if (room.enclosed && room.kind === 'storage') storageRoomIds.add(rid);
+    }
+    for (let i = 0; i < idx.stockpileTiles.length; i++) {
+      const t = idx.stockpileTiles[i];
+      const rid = idx.roomGrid[t.y * idx.width + t.x] ?? 0;
+      if (rid > 0 && idx.rooms.get(rid)?.enclosed) storageRoomIds.add(rid);
+    }
+    for (const rid of storageRoomIds) {
+      const room = idx.rooms.get(rid);
+      const thermal = thermalMap.get(rid);
+      if (!room || !thermal) continue;
+      if (thermal.roomTemp < 5 || (thermal.insulation >= 0.8 && !room.hasHeat)) {
+        return 0.55;
+      }
+    }
+  }
+
+  return 1.0;
+}
+
 export function getColonyFoodAnalytics(state: GameState): {
   meals: number;
   rawFood: number;
@@ -1636,6 +1691,8 @@ export function getColonyFoodAnalytics(state: GameState): {
   injuredFarmers: number;
   activeCooks: number;
   growTiles: number;
+  preservationFactor: number;
+  shelfLifeMultiplier: number;
   problemSummary: string | null;
 } {
   const idx = getColonyIndex(state);
@@ -1661,6 +1718,8 @@ export function getColonyFoodAnalytics(state: GameState): {
   ).length;
   const growTiles = idx.growTiles.filter(foodPlot).length;
   const hasKitchen = countBuiltStructure(state, 'campfire') + countBuiltStructure(state, 'stove') > 0;
+  const preservationFactor = getColonyFoodPreservationFactor(state);
+  const shelfLifeMultiplier = Number((1 / preservationFactor).toFixed(2));
 
   // Estimated daily meal output based on live grow zone & available farmers/cooks
   const rawPerDay = activeFarmers > 0 ? growTiles * 0.65 : 0;
@@ -1693,6 +1752,8 @@ export function getColonyFoodAnalytics(state: GameState): {
     injuredFarmers,
     activeCooks,
     growTiles,
+    preservationFactor,
+    shelfLifeMultiplier,
     problemSummary,
   };
 }

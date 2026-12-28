@@ -25,6 +25,7 @@ import {
   TrendingUp,
   Users,
   Utensils,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
@@ -39,6 +40,11 @@ import {
 } from '../game/constants';
 import { getIndoorDepotInventory } from '../game/ai/stockDelivery';
 import { computeKitchenScalingOutlook } from '../game/ai/fieldExpansion';
+import {
+  computeWeaponSalvageRefund,
+  findForgeOrWorkbenchStation,
+  salvageSurplusWeapon,
+} from '../game/ai/weaponOrders';
 import {
   completeActiveQuest,
   countBuiltStructure,
@@ -619,6 +625,131 @@ export function buildIndoorDepotUiViewModel(state: GameState): IndoorDepotUiView
   };
 }
 
+export interface WeaponSalvageItemView {
+  weaponId: WeaponType;
+  name: string;
+  count: number;
+  refundSteel: number;
+  refundWood: number;
+  yieldLabel: string;
+  canSalvage: boolean;
+  disabledReason: string | null;
+}
+
+export interface WeaponSalvageUiViewModel {
+  hasBench: boolean;
+  stationKind: 'forge' | 'table' | 'workbench' | null;
+  stationLabel: string;
+  canSalvageAny: boolean;
+  totalSurplusCount: number;
+  items: WeaponSalvageItemView[];
+  disabledReason: string | null;
+}
+
+function findSalvageStationReadOnly(
+  state: GameState
+): { type: 'forge' | 'table' | 'workbench' } | null {
+  const hasFullGrid = Boolean(
+    Array.isArray(state?.tiles) &&
+      state.tiles.length > 0 &&
+      (state.width ?? 0) > 0 &&
+      (state.height ?? 0) > 0
+  );
+  if (hasFullGrid) {
+    const station = findForgeOrWorkbenchStation(state);
+    const kind = station?.structure?.type as string | undefined;
+    if (kind === 'forge' || kind === 'table' || kind === 'workbench') {
+      return { type: kind };
+    }
+    return null;
+  }
+  if (!Array.isArray(state?.tiles)) return null;
+  let fallback: { type: 'table' | 'workbench' } | null = null;
+  for (const row of state.tiles) {
+    if (!Array.isArray(row)) continue;
+    for (const t of row) {
+      if (!t || !t.structure || t.fire || t.blueprint || t.designation === 'deconstruct') continue;
+      if (!(t.structure.hp > 0)) continue;
+      const kind = t.structure.type as string;
+      if (kind === 'forge') return { type: 'forge' };
+      if ((kind === 'table' || kind === 'workbench') && !fallback) {
+        fallback = { type: kind };
+      }
+    }
+  }
+  return fallback;
+}
+
+function formatSalvageYieldLabel(steel: number, wood: number): string {
+  if (steel > 0 && wood > 0) return `+${steel} Steel / +${wood} Wood`;
+  if (steel > 0) return `+${steel} Steel`;
+  return `+${wood} Wood`;
+}
+
+/**
+ * Pure zero-mutation view-model builder for 1-tap Surplus Weapon Salvage inside the Armory ledger.
+ * Backed by Wave 24's computeWeaponSalvageRefund & salvageSurplusWeapon.
+ * Lists stored non-fists weapons (count >= 1) with exact scrap yields and operational bench status.
+ */
+export function buildWeaponSalvageUiViewModel(state: GameState): WeaponSalvageUiViewModel {
+  const station = findSalvageStationReadOnly(state);
+  const hasBench = Boolean(station);
+  const stationKind = station?.type ?? null;
+  const stationLabel =
+    stationKind === 'forge'
+      ? 'Forge Ready'
+      : hasBench
+        ? 'Workbench Ready'
+        : 'Requires Forge or Workbench';
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const baseDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasBench
+      ? 'Build a forge or workbench first'
+      : null;
+
+  const stash = state?.weaponStash;
+  const items: WeaponSalvageItemView[] = [];
+  if (stash && typeof stash === 'object') {
+    for (const [rawKey, rawCount] of Object.entries(stash)) {
+      if (rawKey === 'fists') continue;
+      const count = typeof rawCount === 'number' && Number.isSafeInteger(rawCount) ? rawCount : 0;
+      if (count < 1) continue;
+      const weaponId = rawKey as WeaponType;
+      const def = WEAPONS[weaponId];
+      if (!def) continue;
+      const refund = computeWeaponSalvageRefund(weaponId);
+      if (!refund) continue;
+      items.push({
+        weaponId,
+        name: def.name,
+        count,
+        refundSteel: refund.steel,
+        refundWood: refund.wood,
+        yieldLabel: formatSalvageYieldLabel(refund.steel, refund.wood),
+        canSalvage: baseDisabledReason === null,
+        disabledReason: baseDisabledReason,
+      });
+    }
+  }
+
+  items.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const totalSurplusCount = items.reduce((sum, item) => sum + item.count, 0);
+  const canSalvageAny = items.some((item) => item.canSalvage);
+  const disabledReason =
+    baseDisabledReason ?? (items.length === 0 ? 'No spare weapons in armory' : null);
+
+  return {
+    hasBench,
+    stationKind,
+    stationLabel,
+    canSalvageAny,
+    totalSurplusCount,
+    items,
+    disabledReason,
+  };
+}
+
 type ModalTab = 'research' | 'trade' | 'overview';
 
 function formatTimer(seconds: number): string {
@@ -643,15 +774,17 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const [tab, setTab] = useState<ModalTab>(initialTab);
   const [contractTick, setContractTick] = useState(0);
   const [contractFeedback, setContractFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [salvageFeedback, setSalvageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
-  // Triggered whenever local contract actions run; view-model is strictly read-only on `state`.
+  // Triggered whenever local contract or salvage actions run; view-models are strictly read-only on `state`.
   void contractTick;
   const tradeMarketVm = buildTradeMarketContractsViewModel(state);
   const depotVm = buildIndoorDepotUiViewModel(state);
+  const salvageVm = buildWeaponSalvageUiViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -784,6 +917,25 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
             ? 'This contract has expired.'
             : 'Contract is no longer available.';
     setContractFeedback({ ok: false, text: reasonText });
+    setContractTick((t) => t + 1);
+  };
+
+  const handleSalvageWeapon = (item: WeaponSalvageItemView) => {
+    const res = salvageSurplusWeapon(state, item.weaponId);
+    if (res.ok && res.refunded) {
+      const yieldText = formatSalvageYieldLabel(res.refunded.steel, res.refunded.wood);
+      setSalvageFeedback({
+        ok: true,
+        text: `Salvaged 1 ${item.name} into ${yieldText}.`,
+      });
+      setContractTick((t) => t + 1);
+      onMutate();
+      return;
+    }
+    setSalvageFeedback({
+      ok: false,
+      text: res.reason ?? item.disabledReason ?? `Could not salvage ${item.name}.`,
+    });
     setContractTick((t) => t + 1);
   };
 
@@ -2001,6 +2153,92 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Armory Salvage (1-Tap Surplus Weapon Dismantle) */}
+                {salvageVm.items.length > 0 ? (
+                  <div
+                    data-testid="armory-salvage-section"
+                    className="rounded-xl bg-[#162024] border border-[#E8AD55]/35 p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="rim-display text-xs sm:text-sm font-bold uppercase tracking-[0.06em] text-[#E8AD55] flex items-center gap-1.5">
+                        <Wrench className="w-3.5 h-3.5 shrink-0" />
+                        <span>Armory Salvage</span>
+                      </span>
+                      <span
+                        data-testid="armory-salvage-bench-status"
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                          salvageVm.hasBench
+                            ? 'bg-[#71BD88]/18 border-[#71BD88]/45 text-[#9CE3B2]'
+                            : 'bg-[#F1A543]/18 border-[#F1A543]/45 text-[#FFD08A]'
+                        }`}
+                      >
+                        {salvageVm.stationLabel}
+                      </span>
+                    </div>
+
+                    {salvageFeedback && (
+                      <div
+                        role="status"
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold border ${
+                          salvageFeedback.ok
+                            ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                            : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+                        }`}
+                      >
+                        {salvageFeedback.text}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      {salvageVm.items.map((item) => (
+                        <div
+                          key={item.weaponId}
+                          data-testid={`armory-salvage-row-${item.weaponId}`}
+                          className="rounded-lg bg-[#11191C]/85 border border-white/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                              <span className="font-bold text-[#F1EDE2]">{item.name}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-[#26363B] text-[#AEC0C1] text-[10px] font-bold rf-nums">
+                                &times;{item.count}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#E8AD55] rf-nums font-semibold mt-0.5">
+                              Scrap Yield: {item.yieldLabel}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`armory-salvage-btn-${item.weaponId}`}
+                            disabled={!item.canSalvage}
+                            title={
+                              item.disabledReason ??
+                              `Salvage 1 ${item.name} for ${item.yieldLabel}`
+                            }
+                            onClick={() => handleSalvageWeapon(item)}
+                            className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold shrink-0 transition"
+                          >
+                            Salvage 1
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  salvageFeedback && (
+                    <div
+                      role="status"
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold border ${
+                        salvageFeedback.ok
+                          ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                          : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+                      }`}
+                    >
+                      {salvageFeedback.text}
+                    </div>
+                  )
+                )}
 
                 {/* Conditional Modular Starship Support Checklist */}
                 {depotVm.starship.visible && (
