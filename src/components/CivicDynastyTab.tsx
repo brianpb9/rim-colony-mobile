@@ -48,8 +48,16 @@ import {
   type SignatureStories16State,
 } from '../game/story/signatureStories16';
 import {
+  getFamilyTreeSummary,
+  resolveFamilyLifeStage,
   SARI_STAGE_ORDER,
+  setFamilyGrowthOptIn,
   type EverydayBonds16State,
+  type FamilyLifeStage,
+  type FamilyLineageMilestone,
+  type FamilyTreeSummary,
+  type MentorshipPairRecord,
+  type NamedFamilyHeirloom,
   type SariArcStage,
 } from '../game/social/everydayBonds16';
 import {
@@ -2443,6 +2451,273 @@ export function buildPrivateCitizenVenuesViewModel(state: GameState): PrivateCit
   };
 }
 
+export const FAMILY_DYNASTY_EMPTY_STATE =
+  'No bonded frontier couples, children, or named heirlooms yet. As colonists share meals and shelter around the hearth, bonded couples pledge kinship oaths, mentor kin, and inscribe named family heirlooms.';
+
+export const FAMILY_GROWTH_EXPLANATION =
+  'When Open, sheltered bonded couples with spare sheltered beds and surplus meals can raise Generation-2 children. Zero free resources or gear are granted.';
+
+const FAMILY_LIFE_STAGE_LABELS: Record<FamilyLifeStage, string> = {
+  child: 'Child',
+  youth: 'Youth',
+  adult: 'Adult',
+  elder: 'Elder',
+};
+
+const FAMILY_SKILL_LABELS: Record<SkillKey, string> = {
+  shooting: 'Shooting',
+  melee: 'Melee',
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+};
+
+export interface FamilyDynastyCoupleView {
+  id: string;
+  houseName: string;
+  spouseIds: string[];
+  spouseNames: string[];
+  childIds: string[];
+  childNames: string[];
+  heirName: string | null;
+  heirloomNames: string[];
+  highestGeneration: number;
+  isCouple: boolean;
+}
+
+export interface FamilyDynastyLineageLinkView {
+  childId: string;
+  childName: string;
+  generation: number;
+  lifeStage: FamilyLifeStage;
+  lifeStageLabel: string;
+  parentIds: string[];
+  parentNames: string[];
+  alive: boolean;
+}
+
+export interface FamilyDynastyMentorshipView {
+  mentorId: string;
+  mentorName: string;
+  learnerId: string;
+  learnerName: string;
+  skill: SkillKey;
+  skillLabel: string;
+  sessions: number;
+  totalXpShared: number;
+  lastSessionDay: number;
+}
+
+export interface FamilyDynastyHeirloomView {
+  id: string;
+  day: number;
+  houseName: string;
+  itemName: string;
+  baseItem: string;
+  ownerId: string;
+  ownerName: string;
+  partnerId: string;
+  partnerName: string;
+  affinityAtNaming: number;
+}
+
+export interface FamilyDynastyUiViewModel {
+  summary: FamilyTreeSummary;
+  headline: string;
+  highestGeneration: number;
+  gen1FoundersCount: number;
+  gen2FrontierBornCount: number;
+  gen2PlusCount: number;
+  totalLivingColonists: number;
+  lifeStageCounts: Record<FamilyLifeStage, number>;
+  couples: FamilyDynastyCoupleView[];
+  activeCouplesCount: number;
+  parentChildLinks: FamilyDynastyLineageLinkView[];
+  mentorshipPairs: FamilyDynastyMentorshipView[];
+  heirlooms: FamilyDynastyHeirloomView[];
+  recentMilestones: FamilyLineageMilestone[];
+  familyGrowthOptIn: boolean;
+  gatesInviteOpen: boolean;
+  familyGrowthStatusLabel: 'Open' | 'Closed';
+  familyGrowthToggleLabel: 'Family Growth: Open' | 'Family Growth: Closed';
+  familyGrowthExplanation: string;
+  canToggleFamilyGrowth: boolean;
+  isEmpty: boolean;
+  emptyStateMessage: string;
+}
+
+function buildSafeFamilySummary(state: StateWithOptionalDepth): FamilyTreeSummary {
+  const safeState: StateWithOptionalDepth = {
+    ...state,
+    pawns: Array.isArray(state.pawns) ? state.pawns : [],
+  };
+  return getFamilyTreeSummary(safeState);
+}
+
+/**
+ * Pure read-only view-model builder for the Wave 16 Frontier Family Tree & Generations panel.
+ * Reads live Wave 15 family legacy state via `getFamilyTreeSummary` without mutating `state`.
+ */
+export function buildFamilyDynastyUiViewModel(state: GameState): FamilyDynastyUiViewModel {
+  const s = state as StateWithOptionalDepth;
+  const pawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const pawnById = new Map<string, Pawn>(pawns.map((p) => [p.id, p]));
+  const fl = s.everydayBonds16?.version === 1 ? s.everydayBonds16.familyLegacy : undefined;
+
+  const summary = buildSafeFamilySummary(s);
+  const gen1FoundersCount = summary.generationCounts[1] ?? 0;
+  let gen2PlusCount = 0;
+  for (const [genKey, count] of Object.entries(summary.generationCounts)) {
+    const genNum = Number(genKey);
+    if (Number.isFinite(genNum) && genNum >= 2) {
+      gen2PlusCount += count;
+    }
+  }
+  const gen2FrontierBornCount = summary.generationCounts[2] ?? 0;
+  const totalLivingColonists = Object.values(summary.generationCounts).reduce(
+    (sum, n) => sum + (Number.isFinite(n) ? n : 0),
+    0
+  );
+
+  const couples: FamilyDynastyCoupleView[] = summary.families.map((fam) => ({
+    id: fam.id,
+    houseName: fam.houseName,
+    spouseIds: [...fam.spouseIds],
+    spouseNames: [...fam.spouseNames],
+    childIds: [...fam.childIds],
+    childNames: [...fam.childNames],
+    heirName: fam.heirName ?? null,
+    heirloomNames: [...fam.heirloomNames],
+    highestGeneration: fam.highestGeneration,
+    isCouple: fam.spouseIds.length >= 2,
+  }));
+
+  const resolveLineageName = (id: string): string => {
+    const p = pawnById.get(id);
+    if (p?.name) return p.name;
+    const stored = fl?.members?.[id]?.name;
+    if (stored) return stored;
+    return resolvePawnName(s, id);
+  };
+
+  const parentChildLinks: FamilyDynastyLineageLinkView[] = [];
+  for (const bucket of summary.generations) {
+    for (const member of bucket.members) {
+      if (!Array.isArray(member.parentIds) || member.parentIds.length === 0) continue;
+      const livePawn = pawnById.get(member.pawnId);
+      const stage = livePawn ? resolveFamilyLifeStage(livePawn) : member.lifeStage;
+      parentChildLinks.push({
+        childId: member.pawnId,
+        childName: member.name,
+        generation: bucket.generation,
+        lifeStage: stage,
+        lifeStageLabel: FAMILY_LIFE_STAGE_LABELS[stage] ?? 'Adult',
+        parentIds: [...member.parentIds],
+        parentNames: member.parentIds.map(resolveLineageName),
+        alive: member.alive,
+      });
+    }
+  }
+  parentChildLinks.sort(
+    (a, b) => b.generation - a.generation || a.childName.localeCompare(b.childName)
+  );
+
+  const mentorshipPairs: FamilyDynastyMentorshipView[] = summary.mentorshipPairs.map(
+    (pair: MentorshipPairRecord) => ({
+      mentorId: pair.mentorId,
+      mentorName: pair.mentorName || resolveLineageName(pair.mentorId),
+      learnerId: pair.learnerId,
+      learnerName: pair.learnerName || resolveLineageName(pair.learnerId),
+      skill: pair.skill,
+      skillLabel: FAMILY_SKILL_LABELS[pair.skill] ?? pair.skill,
+      sessions: Math.max(1, Math.round(pair.sessions || 1)),
+      totalXpShared: Math.max(0, Math.round(pair.totalXpShared || 0)),
+      lastSessionDay: Math.max(1, Math.floor(pair.lastSessionDay || 1)),
+    })
+  );
+
+  const heirlooms: FamilyDynastyHeirloomView[] = summary.heirlooms.map(
+    (item: NamedFamilyHeirloom) => ({
+      id: item.id,
+      day: Math.max(1, Math.floor(item.day || 1)),
+      houseName: item.houseName,
+      itemName: item.itemName,
+      baseItem: item.baseItem,
+      ownerId: item.ownerId,
+      ownerName: item.ownerName || resolveLineageName(item.ownerId),
+      partnerId: item.partnerId,
+      partnerName: item.partnerName || resolveLineageName(item.partnerId),
+      affinityAtNaming: Math.round(item.affinityAtNaming || 0),
+    })
+  );
+
+  const familyGrowthOptIn = Boolean(fl?.familyGrowthOptIn);
+  const gatesInviteOpen = Boolean(s.autopilot?.invite);
+  const familyGrowthStatusLabel: 'Open' | 'Closed' = familyGrowthOptIn ? 'Open' : 'Closed';
+  const familyGrowthToggleLabel: 'Family Growth: Open' | 'Family Growth: Closed' = familyGrowthOptIn
+    ? 'Family Growth: Open'
+    : 'Family Growth: Closed';
+
+  const activeCouplesCount = couples.filter((c) => c.isCouple).length;
+  const isEmpty =
+    couples.length === 0 &&
+    parentChildLinks.length === 0 &&
+    mentorshipPairs.length === 0 &&
+    heirlooms.length === 0;
+
+  return {
+    summary,
+    headline: summary.headline,
+    highestGeneration: summary.highestGeneration,
+    gen1FoundersCount,
+    gen2FrontierBornCount,
+    gen2PlusCount,
+    totalLivingColonists,
+    lifeStageCounts: { ...summary.lifeStageCounts },
+    couples,
+    activeCouplesCount,
+    parentChildLinks,
+    mentorshipPairs,
+    heirlooms,
+    recentMilestones: summary.recentMilestones,
+    familyGrowthOptIn,
+    gatesInviteOpen,
+    familyGrowthStatusLabel,
+    familyGrowthToggleLabel,
+    familyGrowthExplanation: FAMILY_GROWTH_EXPLANATION,
+    canToggleFamilyGrowth: !Boolean(s.gameOver || s.victory),
+    isEmpty,
+    emptyStateMessage: FAMILY_DYNASTY_EMPTY_STATE,
+  };
+}
+
+export function toggleFamilyGrowthAction(state: GameState): {
+  ok: boolean;
+  enabled: boolean;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  const current = Boolean(s.everydayBonds16?.version === 1 && s.everydayBonds16.familyLegacy?.familyGrowthOptIn);
+  if (s.gameOver || s.victory) {
+    return {
+      ok: false,
+      enabled: current,
+      message: 'Cannot change Family Growth after the campaign ends.',
+    };
+  }
+  const enabled = setFamilyGrowthOptIn(state, !current);
+  return {
+    ok: true,
+    enabled,
+    message: enabled
+      ? 'Family Growth is now Open. Sheltered bonded couples with spare beds and surplus meals can raise Generation-2 children.'
+      : 'Family Growth is now Closed. Frontier births are paused while kinship oaths, mentorship, and heirlooms continue.',
+  };
+}
+
 type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
@@ -2682,6 +2957,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [charterFeedback, setCharterFeedback] = useState<string | null>(null);
   const [festivalFeedback, setFestivalFeedback] = useState<string | null>(null);
   const [politicsFeedback, setPoliticsFeedback] = useState<string | null>(null);
+  const [familyFeedback, setFamilyFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
@@ -2689,6 +2965,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
   const venuesVm = useMemo(() => buildPrivateCitizenVenuesViewModel(s), [s, panelTick]);
   const politicsVm = useMemo(() => buildPoliticsHooksViewModel(s), [s, panelTick]);
+  const familyVm = useMemo(() => buildFamilyDynastyUiViewModel(s), [s, panelTick]);
 
   const showInn = filter === 'all' || filter === 'inn';
   const showPolitics = filter === 'all' || filter === 'politics';
@@ -2721,6 +2998,12 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const notifyPolitics = (message: string, ok: boolean) => {
     setPoliticsFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyFamily = (message: string, ok: boolean) => {
+    setFamilyFeedback(message);
     setPanelTick((t) => t + 1);
     if (ok) save?.();
   };
@@ -3761,10 +4044,272 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
       )}
 
       {/* ================================================================= */}
-      {/* CARD 3: DELEGATED COMMITMENTS, TAVERN/ENTERPRISE & GENERATIONS    */}
+      {/* CARD 3: FRONTIER FAMILY TREE, COMMITMENTS, ENTERPRISE & LEGACY    */}
       {/* ================================================================= */}
       {showDynasty && (
         <>
+          <section className={cardCls} data-testid="family-dynasty-panel">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className={headingCls}>
+                <TreePine size={18} aria-hidden="true" /> Frontier Family Tree &amp; Generations
+              </h3>
+              <span className={`${pillCls} whitespace-nowrap shrink-0`}>
+                Gen {familyVm.highestGeneration} · {familyVm.activeCouplesCount}{' '}
+                {familyVm.activeCouplesCount === 1 ? 'couple' : 'couples'}
+              </span>
+            </div>
+
+            {familyFeedback && (
+              <div
+                role="status"
+                className="rounded-xl bg-[#18282C] border border-[#71BD88]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+              >
+                <span className="min-w-0 break-words">{familyFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setFamilyFeedback(null)}
+                  className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Generation & Dynasty KPIs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs rf-nums">
+              <div className={subCardCls}>
+                <div className="text-[11px] text-[#AEC0C1]">Gen 1 Founders</div>
+                <div className="font-bold text-[#F1EDE2]" data-testid="family-gen1-count">
+                  {familyVm.gen1FoundersCount}
+                </div>
+              </div>
+              <div className={subCardCls}>
+                <div className="text-[11px] text-[#AEC0C1]">Gen 2 Frontier-Born</div>
+                <div className="font-bold text-[#9BDFAC]" data-testid="family-gen2-count">
+                  {familyVm.gen2PlusCount}
+                </div>
+              </div>
+              <div className={subCardCls}>
+                <div className="text-[11px] text-[#AEC0C1]">Bonded Couples</div>
+                <div className="font-bold text-[#FFCA80]">{familyVm.activeCouplesCount}</div>
+              </div>
+              <div className={subCardCls}>
+                <div className="text-[11px] text-[#AEC0C1]">Named Heirlooms</div>
+                <div className="font-bold text-[#A1DCEB]">{familyVm.heirlooms.length}</div>
+              </div>
+            </div>
+
+            {/* 1-Tap Family Growth Opt-In Toggle */}
+            <div className={`${subCardCls} flex flex-col sm:flex-row sm:items-center justify-between gap-2.5`}>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-bold text-[#F5EFE5]">Family Growth Opt-In</span>
+                  <span
+                    className={
+                      'px-2 py-0.5 rounded-md text-[10px] font-bold whitespace-nowrap shrink-0 ' +
+                      (familyVm.familyGrowthOptIn
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : 'bg-[#2B373B] text-[#C2D1D1]')
+                    }
+                  >
+                    {familyVm.familyGrowthStatusLabel}
+                  </span>
+                </div>
+                <p className={hintCls}>{familyVm.familyGrowthExplanation}</p>
+                {familyVm.gatesInviteOpen && !familyVm.familyGrowthOptIn && (
+                  <p className="text-[11px] text-[#A1DCEB]">
+                    Open Colony Gates also permit sheltered family growth.
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="family-growth-toggle"
+                aria-pressed={familyVm.familyGrowthOptIn}
+                disabled={!familyVm.canToggleFamilyGrowth}
+                onClick={() => {
+                  const res = toggleFamilyGrowthAction(s);
+                  notifyFamily(res.message, res.ok);
+                }}
+                className={
+                  'min-h-[44px] px-3.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition disabled:opacity-45 ' +
+                  (familyVm.familyGrowthOptIn
+                    ? 'bg-[#71BD88]/20 border border-[#71BD88]/60 text-[#9BDFAC]'
+                    : 'rim-btn-steel text-[#F1EDE2]')
+                }
+              >
+                {familyVm.familyGrowthToggleLabel}
+              </button>
+            </div>
+
+            {familyVm.isEmpty ? (
+              <div className={subCardCls} data-testid="family-dynasty-empty">
+                <p className={hintCls}>{familyVm.emptyStateMessage}</p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {/* Active Married / Bonded Couples & Houses */}
+                {familyVm.couples.length > 0 && (
+                  <div className={subCardCls} data-testid="family-dynasty-couples">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                      <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                        <HeartHandshake size={14} className="text-[#F49766]" aria-hidden="true" />
+                        Bonded Couples &amp; Frontier Houses
+                      </span>
+                      <span className="text-[11px] rf-nums text-[#A1DCEB] whitespace-nowrap shrink-0">
+                        {familyVm.couples.length}{' '}
+                        {familyVm.couples.length === 1 ? 'house' : 'houses'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {familyVm.couples.map((fam) => (
+                        <article
+                          key={fam.id}
+                          className="rounded-lg bg-[#162125] border border-white/10 p-2 space-y-1 text-[11px] min-w-0"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <strong className="text-[#FFCA80] truncate">{fam.houseName}</strong>
+                            <span className="px-1.5 py-0.5 rounded bg-[#26363B] text-[#A1DCEB] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0">
+                              Gen {fam.highestGeneration}
+                            </span>
+                          </div>
+                          <div className="text-[#F1EDE2] break-words">
+                            {fam.isCouple ? 'Spouses: ' : 'Parent: '}
+                            <span className="font-semibold">{fam.spouseNames.join(' & ')}</span>
+                          </div>
+                          {fam.childNames.length > 0 && (
+                            <div className="text-[#9BDFAC] break-words">
+                              Children: {fam.childNames.join(', ')}
+                            </div>
+                          )}
+                          {fam.heirName && (
+                            <div className="text-[#B3C7C8]">
+                              Hearth Heir: <strong className="text-[#F1EDE2]">{fam.heirName}</strong>
+                            </div>
+                          )}
+                          {fam.heirloomNames.length > 0 && (
+                            <div className="text-[#E8AD55] break-words">
+                              Heirloom: {fam.heirloomNames.join(', ')}
+                            </div>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Parent -> Child Lineage Links */}
+                {familyVm.parentChildLinks.length > 0 && (
+                  <div className={subCardCls} data-testid="family-dynasty-lineage">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                      <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                        <Users size={14} className="text-[#71BD88]" aria-hidden="true" />
+                        Parent to Child Lineage
+                      </span>
+                      <span className="text-[11px] rf-nums text-[#9BDFAC] whitespace-nowrap shrink-0">
+                        {familyVm.parentChildLinks.length}{' '}
+                        {familyVm.parentChildLinks.length === 1 ? 'link' : 'links'}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {familyVm.parentChildLinks.map((link) => (
+                        <div
+                          key={link.childId}
+                          className="rounded-lg bg-[#162125] border border-white/10 px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-1.5"
+                        >
+                          <div className="min-w-0 text-[#F1EDE2] break-words">
+                            <span className="text-[#B3C7C8]">{link.parentNames.join(' & ')}</span>
+                            <span className="mx-1.5 text-[#E8AD55]" aria-hidden="true">
+                              &rarr;
+                            </span>
+                            <strong className="text-[#F1EDE2]">{link.childName}</strong>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-[#71BD88]/18 text-[#9BDFAC] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0">
+                            Gen {link.generation} · {link.lifeStageLabel}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Hearth Mentorship Pairs & Named Family Heirlooms */}
+                {(familyVm.mentorshipPairs.length > 0 || familyVm.heirlooms.length > 0) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {familyVm.mentorshipPairs.length > 0 && (
+                      <div className={subCardCls} data-testid="family-dynasty-mentorship">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                          <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                            <Sparkles size={14} className="text-[#A1DCEB]" aria-hidden="true" />
+                            Hearth Mentorship
+                          </span>
+                          <span className="text-[11px] rf-nums text-[#A1DCEB] whitespace-nowrap shrink-0">
+                            {familyVm.mentorshipPairs.length}{' '}
+                            {familyVm.mentorshipPairs.length === 1 ? 'pair' : 'pairs'}
+                          </span>
+                        </div>
+                        <ul className="space-y-1">
+                          {familyVm.mentorshipPairs.map((pair) => (
+                            <li
+                              key={`${pair.mentorId}_${pair.learnerId}`}
+                              className="rounded-lg bg-[#162125] px-2 py-1.5 text-[11px] text-[#DAE4E5] flex flex-wrap items-center justify-between gap-1"
+                            >
+                              <span className="min-w-0 break-words">
+                                <strong className="text-[#F1EDE2]">{pair.mentorName}</strong>
+                                <span className="mx-1 text-[#A1DCEB]" aria-hidden="true">
+                                  &rarr;
+                                </span>
+                                <strong className="text-[#F1EDE2]">{pair.learnerName}</strong>
+                              </span>
+                              <span className="text-[10px] text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0">
+                                {pair.skillLabel} · {pair.sessions}x (+{pair.totalXpShared} XP)
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {familyVm.heirlooms.length > 0 && (
+                      <div className={subCardCls} data-testid="family-dynasty-heirlooms">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                          <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                            <Award size={14} className="text-[#E8AD55]" aria-hidden="true" />
+                            Named Family Heirlooms
+                          </span>
+                          <span className="text-[11px] rf-nums text-[#FFCA80] whitespace-nowrap shrink-0">
+                            {familyVm.heirlooms.length}{' '}
+                            {familyVm.heirlooms.length === 1 ? 'item' : 'items'}
+                          </span>
+                        </div>
+                        <ul className="space-y-1">
+                          {familyVm.heirlooms.map((item) => (
+                            <li
+                              key={item.id}
+                              className="rounded-lg bg-[#162125] px-2 py-1.5 text-[11px] space-y-0.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <strong className="text-[#FFCA80] break-words">{item.itemName}</strong>
+                                <span className="text-[10px] text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
+                                  Day {item.day}
+                                </span>
+                              </div>
+                              <div className="text-[#B3C7C8] break-words">
+                                Held by <strong className="text-[#F1EDE2]">{item.ownerName}</strong>
+                                {item.partnerName ? ` · Honoring ${item.partnerName}` : ''} ·{' '}
+                                {item.houseName}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
           <section className={cardCls} data-testid="commitments-enterprise-card">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className={headingCls}>

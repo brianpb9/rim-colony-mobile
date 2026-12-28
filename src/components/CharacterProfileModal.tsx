@@ -110,6 +110,13 @@ import {
   type SecretHook,
 } from '../game/social/societyLegacy16';
 import {
+  getFamilyTreeSummary,
+  resolveFamilyLifeStage,
+  type EverydayBonds16State,
+  type FamilyLifeStage,
+  type PawnWithFamilyMeta,
+} from '../game/social/everydayBonds16';
+import {
   RIM_QUALITY_LABELS,
   getKinMasterworkMoodBonus,
   getPawnHeirloomBonus,
@@ -1242,6 +1249,298 @@ export function buildCharacterProfileSoulModel(
   };
 }
 
+export interface ProfileLineagePersonLink {
+  id: string;
+  name: string;
+  alive: boolean;
+  selectable: boolean;
+  skillLabel?: string;
+  sessions?: number;
+}
+
+export interface ProfileNamedFamilyHeirloom {
+  id: string;
+  itemName: string;
+  baseItem: string;
+  houseName: string;
+  ownerId: string;
+  ownerName: string;
+  partnerId: string;
+  partnerName: string;
+  day: number;
+  role: 'holder' | 'honoree';
+}
+
+export interface ProfileFamilyLineageViewModel {
+  generation: number;
+  lifeStage: FamilyLifeStage;
+  lifeStageLabel: 'Child' | 'Youth' | 'Adult' | 'Elder';
+  badgeText: string;
+  houseName: string | null;
+  parents: ProfileLineagePersonLink[];
+  children: ProfileLineagePersonLink[];
+  mentor: ProfileLineagePersonLink | null;
+  wards: ProfileLineagePersonLink[];
+  namedHeirlooms: ProfileNamedFamilyHeirloom[];
+  hasLineageDetails: boolean;
+}
+
+const PROFILE_LIFE_STAGE_LABELS: Record<FamilyLifeStage, 'Child' | 'Youth' | 'Adult' | 'Elder'> = {
+  child: 'Child',
+  youth: 'Youth',
+  adult: 'Adult',
+  elder: 'Elder',
+};
+
+const PROFILE_SKILL_LABELS: Record<SkillKey, string> = {
+  shooting: 'Shooting',
+  melee: 'Melee',
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+};
+
+function profileLifeStageBadgeClasses(stage: FamilyLifeStage): string {
+  switch (stage) {
+    case 'child':
+      return 'bg-[#71BD88]/18 border-[#71BD88]/50 text-[#9CE3B2]';
+    case 'youth':
+      return 'bg-[#65B5CE]/18 border-[#65B5CE]/50 text-[#98DBEC]';
+    case 'elder':
+      return 'bg-[#E8AD55]/18 border-[#E8AD55]/55 text-[#FFE0A3]';
+    case 'adult':
+    default:
+      return 'bg-[#26363B] border-white/15 text-[#DAE4E5]';
+  }
+}
+
+/**
+ * Pure read-only family lineage & life-stage view-model for CharacterProfileModal.
+ * Uses Wave 15 `resolveFamilyLifeStage(pawn)` + `(pawn.generation ?? 1)` and surfaces
+ * parent/child/mentor links plus named family heirlooms with zero mutation on legacy saves.
+ */
+export function buildPawnFamilyLineageViewModel(
+  state: GameState,
+  pawn: Pawn
+): ProfileFamilyLineageViewModel {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const memorials = Array.isArray(state?.memorials) ? state.memorials : [];
+  const pawnById = new Map<string, Pawn>(pawns.map((p) => [p.id, p]));
+  const memorialById = new Map<string, ColonyMemorial>(memorials.map((m) => [m.id, m]));
+
+  const eb = (state as GameState & { everydayBonds16?: EverydayBonds16State })?.everydayBonds16;
+  const fl = eb?.version === 1 ? eb.familyLegacy : undefined;
+  const safeState: GameState = {
+    ...state,
+    pawns,
+  };
+  const summary = getFamilyTreeSummary(safeState);
+
+  const meta = pawn as PawnWithFamilyMeta;
+  const memberRec = fl?.members?.[pawn.id];
+  const civicChild = state?.civicLife?.children?.find((c) => c.id === pawn.id);
+  const rawGen =
+    typeof meta.generation === 'number' && Number.isFinite(meta.generation) && meta.generation >= 1
+      ? Math.floor(meta.generation)
+      : typeof memberRec?.generation === 'number' &&
+          Number.isFinite(memberRec.generation) &&
+          memberRec.generation >= 1
+        ? Math.floor(memberRec.generation)
+        : civicChild && Number.isFinite(civicChild.generation) && civicChild.generation >= 1
+          ? Math.floor(civicChild.generation)
+          : 1;
+
+  const lifeStage = resolveFamilyLifeStage(pawn);
+  const lifeStageLabel = PROFILE_LIFE_STAGE_LABELS[lifeStage] ?? 'Adult';
+  const badgeText = `Gen ${rawGen} · ${lifeStageLabel}`;
+
+  const resolveLink = (
+    id: string,
+    extra?: { skillLabel?: string; sessions?: number }
+  ): ProfileLineagePersonLink | null => {
+    if (!id || id === pawn.id) return null;
+    const foundPawn = pawnById.get(id);
+    if (foundPawn) {
+      return {
+        id,
+        name: foundPawn.name,
+        alive: !foundPawn.dead,
+        selectable: true,
+        ...extra,
+      };
+    }
+    const foundMemorial = memorialById.get(id);
+    if (foundMemorial) {
+      return {
+        id,
+        name: foundMemorial.name,
+        alive: false,
+        selectable: false,
+        ...extra,
+      };
+    }
+    const stored = fl?.members?.[id];
+    if (stored?.name) {
+      return {
+        id,
+        name: stored.name,
+        alive: false,
+        selectable: false,
+        ...extra,
+      };
+    }
+    return null;
+  };
+
+  // Parents (deduped)
+  const rawParentIds: string[] = [];
+  if (Array.isArray(meta.parentIds)) rawParentIds.push(...meta.parentIds);
+  if (Array.isArray(memberRec?.parentIds)) rawParentIds.push(...memberRec.parentIds);
+  if (civicChild?.parent) rawParentIds.push(civicChild.parent);
+  const parents: ProfileLineagePersonLink[] = [];
+  const parentSeen = new Set<string>();
+  for (const pid of rawParentIds) {
+    if (!pid || parentSeen.has(pid)) continue;
+    const link = resolveLink(pid);
+    if (link) {
+      parentSeen.add(pid);
+      parents.push(link);
+    }
+  }
+
+  // Children (from live pawns, familyLegacy members, or family groups)
+  const childSeen = new Set<string>();
+  const children: ProfileLineagePersonLink[] = [];
+  const pushChild = (cid: string) => {
+    if (!cid || cid === pawn.id || childSeen.has(cid)) return;
+    const link = resolveLink(cid);
+    if (link) {
+      childSeen.add(cid);
+      children.push(link);
+    }
+  };
+  for (const candidate of pawns) {
+    if (candidate.id === pawn.id) continue;
+    const cMeta = candidate as PawnWithFamilyMeta;
+    const cParents = Array.isArray(cMeta.parentIds)
+      ? cMeta.parentIds
+      : fl?.members?.[candidate.id]?.parentIds ?? [];
+    if (cParents.includes(pawn.id)) {
+      pushChild(candidate.id);
+    }
+  }
+  for (const fam of summary.families) {
+    if (fam.spouseIds.includes(pawn.id)) {
+      for (const cid of fam.childIds) pushChild(cid);
+    }
+  }
+
+  // Mentor & Wards (combining pawn.mentorId, pawn.origin.mentorId, familyLegacy & mentorshipPairs)
+  const mentorshipPairs = summary.mentorshipPairs ?? [];
+  const mentorPairForPawn = mentorshipPairs.find((mp) => mp.learnerId === pawn.id);
+  const mentorId =
+    pawn.mentorId ?? pawn.origin?.mentorId ?? memberRec?.mentorId ?? mentorPairForPawn?.mentorId;
+  const mentor = mentorId
+    ? resolveLink(mentorId, mentorPairForPawn
+        ? {
+            skillLabel: PROFILE_SKILL_LABELS[mentorPairForPawn.skill] ?? mentorPairForPawn.skill,
+            sessions: mentorPairForPawn.sessions,
+          }
+        : undefined)
+    : null;
+
+  const wardSeen = new Set<string>();
+  const wards: ProfileLineagePersonLink[] = [];
+  const pushWard = (wid: string, extra?: { skillLabel?: string; sessions?: number }) => {
+    if (!wid || wid === pawn.id || wardSeen.has(wid)) return;
+    const link = resolveLink(wid, extra);
+    if (link) {
+      wardSeen.add(wid);
+      wards.push(link);
+    }
+  };
+  for (const mp of mentorshipPairs) {
+    if (mp.mentorId === pawn.id) {
+      pushWard(mp.learnerId, {
+        skillLabel: PROFILE_SKILL_LABELS[mp.skill] ?? mp.skill,
+        sessions: mp.sessions,
+      });
+    }
+  }
+  for (const wid of memberRec?.wardIds ?? []) {
+    pushWard(wid);
+  }
+  for (const candidate of pawns) {
+    if (candidate.id !== pawn.id && (candidate.mentorId === pawn.id || candidate.origin?.mentorId === pawn.id)) {
+      pushWard(candidate.id);
+    }
+  }
+
+  // House Name
+  const matchingFamily = summary.families.find(
+    (fam) => fam.spouseIds.includes(pawn.id) || fam.childIds.includes(pawn.id)
+  );
+  const houseName = matchingFamily?.houseName ?? memberRec?.houseName ?? null;
+
+  // Named Family Heirlooms held by or honoring this colonist
+  const namedHeirlooms: ProfileNamedFamilyHeirloom[] = [];
+  const heirloomNameSeen = new Set<string>();
+  for (const h of summary.heirlooms) {
+    if (h.ownerId !== pawn.id && h.partnerId !== pawn.id) continue;
+    heirloomNameSeen.add(h.itemName);
+    namedHeirlooms.push({
+      id: h.id,
+      itemName: h.itemName,
+      baseItem: h.baseItem,
+      houseName: h.houseName,
+      ownerId: h.ownerId,
+      ownerName: h.ownerName || pawnById.get(h.ownerId)?.name || 'Colonist',
+      partnerId: h.partnerId,
+      partnerName: h.partnerName || pawnById.get(h.partnerId)?.name || '',
+      day: Math.max(1, Math.floor(h.day || 1)),
+      role: h.ownerId === pawn.id ? 'holder' : 'honoree',
+    });
+  }
+  if (meta.heirloomWeaponName && !heirloomNameSeen.has(meta.heirloomWeaponName)) {
+    namedHeirlooms.push({
+      id: `pawn_heirloom_${pawn.id}`,
+      itemName: meta.heirloomWeaponName,
+      baseItem: pawn.weapon || 'weapon',
+      houseName: houseName ?? `House of ${pawn.name}`,
+      ownerId: pawn.id,
+      ownerName: pawn.name,
+      partnerId: '',
+      partnerName: '',
+      day: Math.max(1, Math.floor(state?.day || 1)),
+      role: 'holder',
+    });
+  }
+
+  const hasLineageDetails =
+    parents.length > 0 ||
+    children.length > 0 ||
+    Boolean(mentor) ||
+    wards.length > 0 ||
+    namedHeirlooms.length > 0;
+
+  return {
+    generation: rawGen,
+    lifeStage,
+    lifeStageLabel,
+    badgeText,
+    houseName,
+    parents,
+    children,
+    mentor,
+    wards,
+    namedHeirlooms,
+    hasLineageDetails,
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
@@ -1357,6 +1656,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
       Boolean(pawn.illness) ||
       impairment.woundedParts.length > 0);
   const soulModel = buildCharacterProfileSoulModel(state, pawn);
+  const familyLineage = buildPawnFamilyLineageViewModel(state, pawn);
   const hasMindAlert =
     isAliveColony &&
     (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime || soulModel.mind.stress >= 100);
@@ -1632,6 +1932,14 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               <h2 className="rim-display text-xl sm:text-2xl font-bold text-[#F1EDE2] leading-tight">
                 {pawn.name}
               </h2>
+              <span
+                data-testid="profile-generation-stage-badge"
+                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 ${profileLifeStageBadgeClasses(
+                  familyLineage.lifeStage
+                )}`}
+              >
+                {familyLineage.badgeText}
+              </span>
               {isMayor && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8AD55]/20 border border-[#E8AD55]/60 text-[#E8AD55] text-[11px] font-bold">
                   <Crown className="w-3.5 h-3.5" />
@@ -1892,6 +2200,160 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                       <BookOpen className="w-3.5 h-3.5 text-[#E8AD55]" />
                       <span>Life Story</span>
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Family Lineage, Mentorship & Named Family Heirlooms */}
+              {familyLineage.hasLineageDetails && (
+                <div
+                  data-testid="profile-overview-lineage"
+                  className="rounded-2xl bg-[#1C282D] border border-[#71BD88]/35 p-3.5 space-y-2.5 overflow-x-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                      <Users className="w-4 h-4 shrink-0 text-[#71BD88]" />
+                      Family Lineage &amp; Heirlooms
+                    </h3>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 ${profileLifeStageBadgeClasses(
+                        familyLineage.lifeStage
+                      )}`}
+                    >
+                      {familyLineage.badgeText}
+                    </span>
+                  </div>
+
+                  {familyLineage.houseName && (
+                    <div className="text-xs text-[#AEC0C1] break-words">
+                      Frontier House:{' '}
+                      <strong className="text-[#FFCA80]">{familyLineage.houseName}</strong>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 text-xs">
+                    {familyLineage.parents.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Parents:</span>
+                        {familyLineage.parents.map((parent) =>
+                          parent.selectable ? (
+                            <button
+                              key={parent.id}
+                              type="button"
+                              onClick={() => onSelectPawn(parent.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {parent.name}
+                            </button>
+                          ) : (
+                            <span
+                              key={parent.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {parent.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.children.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Children:</span>
+                        {familyLineage.children.map((child) =>
+                          child.selectable ? (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => onSelectPawn(child.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {child.name}
+                            </button>
+                          ) : (
+                            <span
+                              key={child.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#9CE3B2] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {child.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.mentor && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Mentor:</span>
+                        {familyLineage.mentor.selectable ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPawn(familyLineage.mentor!.id)}
+                            className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {familyLineage.mentor.name}
+                            {familyLineage.mentor.skillLabel
+                              ? ` · ${familyLineage.mentor.skillLabel}`
+                              : ''}
+                          </button>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#98DBEC] font-semibold whitespace-nowrap shrink-0">
+                            {familyLineage.mentor.name}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.wards.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Mentoring:</span>
+                        {familyLineage.wards.map((ward) =>
+                          ward.selectable ? (
+                            <button
+                              key={ward.id}
+                              type="button"
+                              onClick={() => onSelectPawn(ward.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {ward.name}
+                              {ward.skillLabel ? ` · ${ward.skillLabel}` : ''}
+                            </button>
+                          ) : (
+                            <span
+                              key={ward.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#98DBEC] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {ward.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.namedHeirlooms.length > 0 && (
+                      <div className="space-y-1 pt-1 border-t border-white/10">
+                        {familyLineage.namedHeirlooms.map((item) => (
+                          <div
+                            key={item.id}
+                            className="rounded-xl bg-[#11191C]/80 border border-[#E8AD55]/35 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px]"
+                          >
+                            <div className="min-w-0 break-words">
+                              <span className="inline-flex items-center gap-1 font-bold text-[#FFCA80]">
+                                <Award className="w-3.5 h-3.5 shrink-0 text-[#E8AD55]" />
+                                {item.itemName}
+                              </span>
+                              <span className="text-[#AEC0C1]">
+                                {' '}
+                                · {item.role === 'holder' ? 'Held heirloom' : `Held by ${item.ownerName}`}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
+                              Day {item.day}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -3155,6 +3617,172 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+
+              {/* Family Lineage, Mentorship & Named Family Heirlooms */}
+              <div
+                data-testid="profile-social-lineage"
+                className="rounded-2xl bg-[#1C282D] border border-[#71BD88]/35 p-3.5 space-y-2.5 overflow-x-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                    <Users className="w-4 h-4 shrink-0 text-[#71BD88]" />
+                    Family Lineage &amp; Mentorship
+                  </h3>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 ${profileLifeStageBadgeClasses(
+                      familyLineage.lifeStage
+                    )}`}
+                  >
+                    {familyLineage.badgeText}
+                  </span>
+                </div>
+
+                {familyLineage.houseName && (
+                  <div className="text-xs text-[#AEC0C1] break-words">
+                    House: <strong className="text-[#FFCA80]">{familyLineage.houseName}</strong>
+                  </div>
+                )}
+
+                {familyLineage.hasLineageDetails ? (
+                  <div className="space-y-2 text-xs">
+                    {familyLineage.parents.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Parents:</span>
+                        {familyLineage.parents.map((parent) =>
+                          parent.selectable ? (
+                            <button
+                              key={parent.id}
+                              type="button"
+                              onClick={() => onSelectPawn(parent.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {parent.name}
+                            </button>
+                          ) : (
+                            <span
+                              key={parent.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#F1EDE2] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {parent.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.children.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Children:</span>
+                        {familyLineage.children.map((child) =>
+                          child.selectable ? (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => onSelectPawn(child.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {child.name}
+                            </button>
+                          ) : (
+                            <span
+                              key={child.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#9CE3B2] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {child.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.mentor && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Mentor:</span>
+                        {familyLineage.mentor.selectable ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPawn(familyLineage.mentor!.id)}
+                            className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {familyLineage.mentor.name}
+                            {familyLineage.mentor.skillLabel
+                              ? ` · ${familyLineage.mentor.skillLabel}`
+                              : ''}
+                          </button>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#98DBEC] font-semibold whitespace-nowrap shrink-0">
+                            {familyLineage.mentor.name}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.wards.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[#AEC0C1] font-semibold">Apprentices:</span>
+                        {familyLineage.wards.map((ward) =>
+                          ward.selectable ? (
+                            <button
+                              key={ward.id}
+                              type="button"
+                              onClick={() => onSelectPawn(ward.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {ward.name}
+                              {ward.skillLabel ? ` · ${ward.skillLabel}` : ''}
+                            </button>
+                          ) : (
+                            <span
+                              key={ward.id}
+                              className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#98DBEC] font-semibold whitespace-nowrap shrink-0"
+                            >
+                              {ward.name}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {familyLineage.namedHeirlooms.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-white/10">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-[#E8AD55]">
+                          Named Family Heirlooms
+                        </div>
+                        {familyLineage.namedHeirlooms.map((item) => (
+                          <div
+                            key={item.id}
+                            className="rounded-xl bg-[#11191C]/80 border border-[#E8AD55]/35 px-2.5 py-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px]"
+                          >
+                            <div className="min-w-0 break-words">
+                              <span className="inline-flex items-center gap-1 font-bold text-[#FFCA80]">
+                                <Award className="w-3.5 h-3.5 shrink-0 text-[#E8AD55]" />
+                                {item.itemName}
+                              </span>
+                              <span className="text-[#AEC0C1]">
+                                {' '}
+                                · {item.houseName}
+                                {item.role === 'holder'
+                                  ? item.partnerName
+                                    ? ` · Honoring ${item.partnerName}`
+                                    : ''
+                                  : ` · Held by ${item.ownerName}`}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
+                              Day {item.day}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-[#11191C]/75 border border-white/10 p-3 text-xs text-[#AEC0C1]">
+                    No parent, child, mentorship, or named family heirloom links recorded yet.
+                    Hearth life and kinship oaths build multi-generation ties here.
                   </div>
                 )}
               </div>

@@ -2,6 +2,11 @@ import { boostOrderPriority, getAutoSupplyQuotas, setQuotaTarget } from '../auto
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY, TECH_TREE, TREE_WOOD } from '../constants';
+import {
+  getRaiderCommanderSummary,
+  type CardinalFlank,
+  type RaiderCommanderTactic,
+} from '../combat/tacticalMedicine17';
 import { getAmbientTemperature, getColonyPower } from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
@@ -14,6 +19,7 @@ import {
   type CivicPolitics16State,
   type ColonyFestivalKind,
 } from '../social/civicPolitics16';
+import { getFamilyTreeSummary } from '../social/everydayBonds16';
 import { peekPawnPsychology } from '../social/social';
 import {
   COLONY_EDICT_CATALOG,
@@ -28,6 +34,13 @@ import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/story
 import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
+import {
+  buildEchoDynastySummary,
+  negotiateEchoCityTreaty,
+  type EchoCityProposalKind,
+  type EchoCityStance,
+  type EchoCityTreatyId,
+} from '../world/geopoliticsLegacy17';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
@@ -1130,9 +1143,43 @@ export const VALID_FESTIVAL_KINDS: readonly ColonyFestivalKind[] = [
   'founding_day',
 ];
 
+export const VALID_ECHO_TREATY_PROPOSALS: readonly EchoCityProposalKind[] = [
+  'mutual_trade_pact',
+  'federation_charter',
+  'request_emergency_aid',
+];
+
+const VALID_ECHO_CITY_STANCES: readonly EchoCityStance[] = [
+  'ally',
+  'trade_partner',
+  'rival',
+  'estranged',
+];
+
+const VALID_ECHO_CITY_TREATIES: readonly EchoCityTreatyId[] = [
+  'mutual_trade_pact',
+  'federation_charter',
+];
+
+const VALID_RAIDER_TACTICS: readonly RaiderCommanderTactic[] = [
+  'probe_weak_flank',
+  'feint_and_flank',
+  'rally_and_recover_wounded',
+  'parley_demand',
+];
+
+const VALID_CARDINAL_FLANKS: readonly CardinalFlank[] = ['N', 'S', 'E', 'W'];
+
+const ECHO_CITY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
+
 export interface ColonyEdictDirective {
   id: ColonyEdictId;
   action: 'enact' | 'repeal';
+}
+
+export interface EchoTreatyDirective {
+  cityId: string;
+  proposal: EchoCityProposalKind;
 }
 
 export interface LeaderCivDirectives {
@@ -1144,6 +1191,7 @@ export interface LeaderCivDirectives {
   storylet_option?: number;
   colony_edict?: ColonyEdictDirective;
   hold_festival?: ColonyFestivalKind;
+  echo_treaty?: EchoTreatyDirective;
 }
 
 export interface ProductionStationCounts {
@@ -1201,9 +1249,9 @@ export interface CivQuotaSnapshot {
   id: LeaderQuotaId;
   stock: number;
   target: number;
-  seeking: boolean;
-  boosted: boolean;
-  paused: boolean;
+  seeking?: boolean;
+  boosted?: boolean;
+  paused?: boolean;
 }
 
 export interface CivEconomySnapshot {
@@ -1230,6 +1278,27 @@ export interface CivFestivalsSnapshot {
   eligible: ColonyFestivalKind[];
 }
 
+export interface CivEchoCitySnapshot {
+  id: string;
+  name: string;
+  pop: number;
+  stance: EchoCityStance;
+  meals: number;
+  steel: number;
+  treaties: EchoCityTreatyId[];
+}
+
+export interface CivFamilySnapshot {
+  gen2: number;
+  couples: number;
+  heirlooms: number;
+}
+
+export interface CivRaiderIntelSnapshot {
+  lastTactic?: RaiderCommanderTactic;
+  weakFlank?: CardinalFlank;
+}
+
 export interface CivilizationContext {
   districts: {
     productionStations: ProductionStationCounts;
@@ -1241,6 +1310,9 @@ export interface CivilizationContext {
   charter_edicts: CivCharterEdictsSnapshot;
   festivals: CivFestivalsSnapshot;
   private_venues: number;
+  echo_cities: CivEchoCitySnapshot[];
+  family: CivFamilySnapshot;
+  raider_intel?: CivRaiderIntelSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1261,6 +1333,7 @@ export interface ActiveCivDirectivesView {
   lastStoryletOutcome?: string;
   lastEdictOutcome?: string;
   lastFestivalOutcome?: string;
+  lastEchoTreatyOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1277,6 +1350,7 @@ type StoredCivDirector = {
   lastStoryletOutcome?: string;
   lastEdictOutcome?: string;
   lastFestivalOutcome?: string;
+  lastEchoTreatyOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1342,6 +1416,7 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastStoryletOutcome ? { lastStoryletOutcome: d.lastStoryletOutcome } : {}),
     ...(d.lastEdictOutcome ? { lastEdictOutcome: d.lastEdictOutcome } : {}),
     ...(d.lastFestivalOutcome ? { lastFestivalOutcome: d.lastFestivalOutcome } : {}),
+    ...(d.lastEchoTreatyOutcome ? { lastEchoTreatyOutcome: d.lastEchoTreatyOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1394,6 +1469,7 @@ export interface CivDirectiveOutcome {
   storyletResolved?: string;
   edictOutcome?: string;
   festivalHeld?: ColonyFestivalKind;
+  echoTreatyOutcome?: string;
 }
 
 /**
@@ -1689,6 +1765,145 @@ export function applyCivDirectives(
     }
   }
 
+  let echoTreatyOutcome: string | undefined;
+  if (directives.echo_treaty !== undefined) {
+    const et = directives.echo_treaty;
+    const rawCityId = isPlainObject(et) ? et.cityId : undefined;
+    const trimmedCityId = typeof rawCityId === 'string' ? rawCityId.trim() : '';
+    const containsSecret =
+      Boolean(meta?.secrets?.some(sec => typeof sec === 'string' && sec.trim().length >= 6 && trimmedCityId.includes(sec.trim())));
+    const validCityId =
+      isSafeCouncilString(rawCityId, 1, 64) &&
+      !containsSecret &&
+      ECHO_CITY_ID_RE.test(trimmedCityId) &&
+      !trimmedCityId.includes('..');
+    const validProposal =
+      isPlainObject(et) &&
+      typeof et.proposal === 'string' &&
+      (VALID_ECHO_TREATY_PROPOSALS as readonly string[]).includes(et.proposal);
+
+    if (!validCityId || !validProposal) {
+      rejected.push('Invalid echo_treaty directive rejected.');
+    } else {
+      const proposal = et.proposal as EchoCityProposalKind;
+      const res = negotiateEchoCityTreaty(s, trimmedCityId, proposal);
+      const safeCityName = sanitizeCouncilText(res.cityName || trimmedCityId, 40, meta?.secrets) || 'Sister City';
+      const safeMsg = sanitizeCouncilText(res.message || '', 160, meta?.secrets);
+      const leaderPawn = findColonyLeaderPawn(s);
+
+      if (res.ok) {
+        echoTreatyOutcome = `${proposal}:${res.cityId}`;
+        applied.push(`echo_treaty:${proposal}:${res.cityId}`);
+        changed = true;
+
+        let bubbleRaw: string;
+        let beatText: string;
+        let newsTitle: string;
+        let outcomeSummary: string;
+
+        if (proposal === 'mutual_trade_pact') {
+          const silverPaid = bounded(res.colonySilverCost ?? 0, 9999, 0);
+          bubbleRaw = `Trade Pact sealed with ${safeCityName}! (-${silverPaid} Silver)`;
+          beatText = `${leaderPawn?.name ?? 'Leader'} ratified a Mutual Trade Pact with ${safeCityName} (-${silverPaid} Silver).`;
+          newsTitle = `Leader Treaty: ${safeCityName} Trade Pact`;
+          outcomeSummary = `Trade Pact with ${safeCityName} (-${silverPaid} Silver)`;
+        } else if (proposal === 'federation_charter') {
+          const silverPaid = bounded(res.colonySilverCost ?? 0, 9999, 0);
+          bubbleRaw = `Frontier Federation united with ${safeCityName}!`;
+          beatText = `${leaderPawn?.name ?? 'Leader'} ratified a Frontier Federation Charter with ${safeCityName} (-${silverPaid} Silver).`;
+          newsTitle = `Leader Federation: ${safeCityName}`;
+          outcomeSummary = `Federation Charter with ${safeCityName} (-${silverPaid} Silver)`;
+        } else {
+          const mealsSent = bounded(res.transferred?.meals ?? 0, 9999, 0);
+          const steelSent = bounded(res.transferred?.steel ?? 0, 9999, 0);
+          const aidParts: string[] = [];
+          if (mealsSent > 0) aidParts.push(`+${mealsSent} Meals`);
+          if (steelSent > 0) aidParts.push(`+${steelSent} Steel`);
+          const aidLabel = aidParts.join(', ') || 'supplies';
+          bubbleRaw = `${safeCityName} dispatched emergency aid (${aidLabel})!`;
+          beatText = `${leaderPawn?.name ?? 'Leader'} secured emergency aid from ${safeCityName} (${aidLabel}).`;
+          newsTitle = `Leader Aid Convoy: ${safeCityName}`;
+          outcomeSummary = `Emergency Aid from ${safeCityName} (${aidLabel})`;
+        }
+
+        next.lastEchoTreatyOutcome = sanitizeCouncilText(outcomeSummary, 96, meta?.secrets);
+        if (leaderPawn) {
+          const treatyBubble = sanitizeSpeechBubbleText(bubbleRaw, 72, meta?.secrets);
+          if (treatyBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: treatyBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-echo-treaty-${proposal}-${res.cityId}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(beatText, 160, meta?.secrets),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(newsTitle, 72, meta?.secrets),
+            text: safeMsg || sanitizeCouncilText(beatText, 160, meta?.secrets),
+            plan: `leader_echo_treaty_${proposal}_${res.cityId}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(res.reason || 'refused', 48, meta?.secrets) || 'refused';
+        rejected.push(`Unable to negotiate ${proposal} with "${trimmedCityId}" (${safeReason}).`);
+        if (leaderPawn) {
+          const proposalLabel =
+            proposal === 'mutual_trade_pact'
+              ? 'trade pact'
+              : proposal === 'federation_charter'
+                ? 'federation charter'
+                : 'emergency aid';
+          const refusalBubble = sanitizeSpeechBubbleText(
+            res.reason === 'uninhabited_outpost'
+              ? `${safeCityName} stands empty (0 pop) — no council to answer.`
+              : `${safeCityName} declined our ${proposalLabel}.`,
+            72,
+            meta?.secrets,
+          );
+          if (refusalBubble && !leaderSpeech && !edictOutcome && !festivalHeld) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: refusalBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-echo-refused-${proposal}-${res.cityId}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} reported ${safeCityName} refused ${proposalLabel} (${safeReason}).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(`Echo Diplomacy Refused: ${safeCityName}`, 72, meta?.secrets),
+            text: safeMsg || sanitizeCouncilText(`${safeCityName} declined ${proposalLabel} (${safeReason}).`, 160, meta?.secrets),
+            plan: `leader_echo_refused_${proposal}_${res.cityId}_${s.day}_${s.living.serial}`,
+          });
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -1703,6 +1918,7 @@ export function applyCivDirectives(
     ...(storyletResolved ? { storyletResolved } : {}),
     ...(edictOutcome ? { edictOutcome } : {}),
     ...(festivalHeld ? { festivalHeld } : {}),
+    ...(echoTreatyOutcome ? { echoTreatyOutcome } : {}),
   };
 }
 
@@ -1931,9 +2147,9 @@ export function adviserContext(s: GameState): CivilizationContext {
       id,
       stock: bounded(found?.currentStock ?? 0, 999),
       target: bounded(found?.target ?? 1, 500, 1),
-      seeking: Boolean(found?.seeking),
-      boosted: Boolean(found?.boosted),
-      paused: Boolean(found?.paused),
+      ...(found?.seeking ? { seeking: true } : {}),
+      ...(found?.boosted ? { boosted: true } : {}),
+      ...(found?.paused ? { paused: true } : {}),
     };
   });
 
@@ -1993,6 +2209,63 @@ export function adviserContext(s: GameState): CivilizationContext {
     99,
   );
 
+  // 5. Echo Sister Cities, Frontier Family Legacy & Raider Commander Intel (strictly read-only peek, zero store allocation)
+  const echoSummary = buildEchoDynastySummary(s);
+  const echo_cities: CivEchoCitySnapshot[] = [];
+  for (const c of echoSummary.cities) {
+    if (echo_cities.length >= 3) break;
+    const safeId = sanitizeCouncilText(c.cityId, 64);
+    if (!safeId || !ECHO_CITY_ID_RE.test(safeId) || safeId.includes('..')) continue;
+    const safeName = sanitizeCouncilText(scrubPii(c.cityName), 20) || 'Echo City';
+    const stance: EchoCityStance = (VALID_ECHO_CITY_STANCES as readonly string[]).includes(c.stance)
+      ? c.stance
+      : 'estranged';
+    const treaties = (c.treaties ?? [])
+      .filter((t): t is EchoCityTreatyId => (VALID_ECHO_CITY_TREATIES as readonly string[]).includes(t))
+      .slice(0, 2);
+    echo_cities.push({
+      id: safeId,
+      name: safeName,
+      pop: bounded(c.population, 999, 0),
+      stance,
+      meals: bounded(c.reserves.meals, 9999, 0),
+      steel: bounded(c.reserves.steel, 9999, 0),
+      treaties,
+    });
+  }
+
+  const familySummary = getFamilyTreeSummary(s);
+  let gen2Count = 0;
+  for (const [genKey, count] of Object.entries(familySummary.generationCounts)) {
+    const genNum = Number(genKey);
+    if (Number.isFinite(genNum) && genNum >= 2 && typeof count === 'number' && Number.isFinite(count)) {
+      gen2Count += Math.max(0, Math.floor(count));
+    }
+  }
+  const couplesCount = familySummary.families.filter(f => f.spouseIds.length >= 2).length;
+  const family: CivFamilySnapshot = {
+    gen2: bounded(gen2Count, 99, 0),
+    couples: bounded(couplesCount, 99, 0),
+    heirlooms: bounded(familySummary.heirlooms.length, 99, 0),
+  };
+
+  const raiderSummary = getRaiderCommanderSummary(s);
+  const validTactic =
+    raiderSummary.lastTactic && (VALID_RAIDER_TACTICS as readonly string[]).includes(raiderSummary.lastTactic)
+      ? raiderSummary.lastTactic
+      : undefined;
+  const validFlank =
+    raiderSummary.lastPrimaryFlank && (VALID_CARDINAL_FLANKS as readonly string[]).includes(raiderSummary.lastPrimaryFlank)
+      ? raiderSummary.lastPrimaryFlank
+      : undefined;
+  const raider_intel: CivRaiderIntelSnapshot | undefined =
+    validTactic || validFlank
+      ? {
+          ...(validTactic ? { lastTactic: validTactic } : {}),
+          ...(validFlank ? { weakFlank: validFlank } : {}),
+        }
+      : undefined;
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -2029,6 +2302,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     charter_edicts,
     festivals,
     private_venues,
+    echo_cities,
+    family,
+    ...(raider_intel ? { raider_intel } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan)
       ? {
           activeDirective: {
@@ -2042,11 +2318,11 @@ export function adviserContext(s: GameState): CivilizationContext {
 
 /**
  * Pure read-only rich colony brief combining survival job options with civilizational telemetry.
- * Strictly anonymous (zero colonist names, zero IDs, zero API keys) and bounded token size.
+ * Strictly anonymous (zero colonist names, zero IDs, zero API keys) and bounded token size (<= 1650 chars).
  */
 export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): ColonyBrief {
   const base = opts?.planning ? planningBrief(s).brief : inspect(s).brief;
-  return {
+  const brief: ColonyBrief = {
     day: bounded(base.day),
     crew: bounded(base.crew),
     meals: bounded(base.meals),
@@ -2062,6 +2338,37 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     })),
     civ: adviserContext(s),
   };
+
+  if (JSON.stringify(brief).length > 1650) {
+    brief.civ.economy.quotas = brief.civ.economy.quotas.map(q => ({
+      id: q.id,
+      stock: q.stock,
+      target: q.target,
+      ...(q.boosted ? { boosted: true } : {}),
+      ...(q.paused ? { paused: true } : {}),
+    }));
+    if (JSON.stringify(brief).length > 1650 && brief.civ.charter_edicts.available.length > 0) {
+      brief.civ.charter_edicts = {
+        active: brief.civ.charter_edicts.active,
+        max: brief.civ.charter_edicts.max,
+        available: [],
+      };
+    }
+    if (JSON.stringify(brief).length > 1650 && brief.civ.festivals.eligible.length > 1) {
+      brief.civ.festivals = {
+        ...brief.civ.festivals,
+        eligible: brief.civ.festivals.eligible.slice(0, 1),
+      };
+    }
+    if (JSON.stringify(brief).length > 1650 && brief.civ.echo_cities.length > 0) {
+      brief.civ.echo_cities = brief.civ.echo_cities.map(c => ({
+        ...c,
+        name: c.name.slice(0, 14),
+      }));
+    }
+  }
+
+  return brief;
 }
 
 function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationContext {
@@ -2097,6 +2404,52 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
   const eligibleFests = (rawFest?.eligible ?? [])
     .filter((k): k is ColonyFestivalKind => (VALID_FESTIVAL_KINDS as readonly string[]).includes(k))
     .slice(0, VALID_FESTIVAL_KINDS.length);
+  const safeEchoCities: CivEchoCitySnapshot[] = [];
+  for (const c of Array.isArray(civ.echo_cities) ? civ.echo_cities : []) {
+    if (safeEchoCities.length >= 3) break;
+    if (!c || typeof c !== 'object') continue;
+    const safeId = sanitizeCouncilText(c.id || '', 64);
+    if (!safeId || !ECHO_CITY_ID_RE.test(safeId) || safeId.includes('..')) continue;
+    const safeName = sanitizeCouncilText(c.name || 'Echo City', 20) || 'Echo City';
+    const stance: EchoCityStance = (VALID_ECHO_CITY_STANCES as readonly string[]).includes(c.stance)
+      ? c.stance
+      : 'estranged';
+    const treaties = (Array.isArray(c.treaties) ? c.treaties : [])
+      .filter((t): t is EchoCityTreatyId => (VALID_ECHO_CITY_TREATIES as readonly string[]).includes(t))
+      .slice(0, 2);
+    safeEchoCities.push({
+      id: safeId,
+      name: safeName,
+      pop: bounded(c.pop, 999, 0),
+      stance,
+      meals: bounded(c.meals, 9999, 0),
+      steel: bounded(c.steel, 9999, 0),
+      treaties,
+    });
+  }
+  const rawFamily = civ.family;
+  const safeFamily: CivFamilySnapshot = {
+    gen2: bounded(rawFamily?.gen2 ?? 0, 99, 0),
+    couples: bounded(rawFamily?.couples ?? 0, 99, 0),
+    heirlooms: bounded(rawFamily?.heirlooms ?? 0, 99, 0),
+  };
+  const rawRaider = civ.raider_intel;
+  const safeRaiderTactic =
+    rawRaider?.lastTactic && (VALID_RAIDER_TACTICS as readonly string[]).includes(rawRaider.lastTactic)
+      ? rawRaider.lastTactic
+      : undefined;
+  const safeRaiderFlank =
+    rawRaider?.weakFlank && (VALID_CARDINAL_FLANKS as readonly string[]).includes(rawRaider.weakFlank)
+      ? rawRaider.weakFlank
+      : undefined;
+  const safeRaiderIntel: CivRaiderIntelSnapshot | undefined =
+    safeRaiderTactic || safeRaiderFlank
+      ? {
+          ...(safeRaiderTactic ? { lastTactic: safeRaiderTactic } : {}),
+          ...(safeRaiderFlank ? { weakFlank: safeRaiderFlank } : {}),
+        }
+      : undefined;
+
   return {
     districts: {
       productionStations: {
@@ -2144,9 +2497,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
           id: q.id,
           stock: bounded(q.stock, 999),
           target: bounded(q.target, 500, 1),
-          seeking: Boolean(q.seeking),
-          boosted: Boolean(q.boosted),
-          paused: Boolean(q.paused),
+          ...(q.seeking ? { seeking: true } : {}),
+          ...(q.boosted ? { boosted: true } : {}),
+          ...(q.paused ? { paused: true } : {}),
         })),
       forgedHeirlooms: bounded(civ.economy.forgedHeirlooms, 999),
       foodBalance: {
@@ -2170,6 +2523,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
       eligible: eligibleFests,
     },
     private_venues: bounded(civ.private_venues ?? 0, 99, 0),
+    echo_cities: safeEchoCities,
+    family: safeFamily,
+    ...(safeRaiderIntel ? { raider_intel: safeRaiderIntel } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -2243,6 +2599,7 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'storylet_option',
   'colony_edict',
   'hold_festival',
+  'echo_treaty',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -2391,6 +2748,30 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Strictly validate echo_treaty; reject malformed cityId, unknown proposals, secrets, or extra fields safely without throwing.
+  if (parsed.echo_treaty !== undefined && parsed.echo_treaty !== null) {
+    const et = parsed.echo_treaty;
+    if (isPlainObject(et)) {
+      const etKeys = Object.keys(et);
+      const validKeysOnly = etKeys.every(k => k === 'cityId' || k === 'proposal');
+      const validProposal =
+        typeof et.proposal === 'string' &&
+        (VALID_ECHO_TREATY_PROPOSALS as readonly string[]).includes(et.proposal);
+      const trimmedCityId = typeof et.cityId === 'string' ? et.cityId.trim() : '';
+      const validCityId =
+        isSafeCouncilString(et.cityId, 1, 64, secretToBlock) &&
+        ECHO_CITY_ID_RE.test(trimmedCityId) &&
+        !trimmedCityId.includes('..');
+      if (validKeysOnly && validProposal && validCityId) {
+        directives.echo_treaty = {
+          cityId: trimmedCityId,
+          proposal: et.proposal as EchoCityProposalKind,
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -2520,9 +2901,9 @@ export async function requestCouncilAdvice(
 
   const leaderInstructions =
     (config.strategicReview
-      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, charter edicts, colony festivals, private venues, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
+      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, charter edicts, colony festivals, private venues, Echo sister cities, frontier family legacy, raider intel, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
       : config.planning
-        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, heirlooms, charter edicts, festivals, and private venues.'
+        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, heirlooms, charter edicts, festivals, private venues, Echo sister cities, family legacy, and raider intel.'
         : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
     ' Return JSON only: {"choice":0,"reason":"short English reason"} plus optional safe fields: ' +
     '"district_focus":"production_hall|tavern|hearth_cafe|entertainment|fortify|balanced", ' +
@@ -2530,6 +2911,7 @@ export async function requestCouncilAdvice(
     '"crew_morale_plan":{"venue":"tavern|hearth_cafe|entertainment|auto"}, ' +
     '"colony_edict":{"id":"open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter","action":"enact|repeal"} (max 2 active; obey real tradeoffs), ' +
     '"hold_festival":"harvest_feast|victory_toast|winter_hearth|founding_day" (only when civ.festivals.eligible is non-empty; spends real surplus meals), ' +
+    '"echo_treaty":{"cityId":"<id from civ.echo_cities>","proposal":"mutual_trade_pact|federation_charter|request_emergency_aid"} (only for living pop>0 sister cities; uses real silver deposits & conserved sister reserves), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

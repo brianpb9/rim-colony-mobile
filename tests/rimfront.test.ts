@@ -126,6 +126,10 @@ import { runWave15CombatTacticsTests } from './wave15CombatTactics.test';
 import { runWave15FamilyGenerationsTests } from './wave15FamilyGenerations.test';
 import { runWave15EchoDynastyTests } from './wave15EchoDynasty.test';
 import { runWave15LandscapeHudPolishTests } from './wave15LandscapeHudPolish.test';
+import { runWave16LiveFamilyRaiderTests } from './wave16LiveFamilyRaider.test';
+import { runWave16FamilyDynastyUiTests } from './wave16FamilyDynastyUi.test';
+import { runWave16LlmDynastyDiplomatTests } from './wave16LlmDynastyDiplomat.test';
+import { runWave16AtmosphereAudioTests } from './wave16AtmosphereAudio.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5832,6 +5836,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 174 (Wave 15 Multi-Generation Family Legacy & 2.5D Life Stages — Kinship Oaths, Open-Gate Gen-2 Births, Child/Elder Silhouettes & Hearth Sparks)',fn:async()=>{const r=await runWave15FamilyGenerationsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 175 (Wave 15 Echo Dynasty & Autonomous Sister Cities — Truthful Reserves, Ghost Outposts, Trade Pact/Federation Treaties & WorldModal UI)',fn:async()=>{const r=await runWave15EchoDynastyTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 176 (Wave 15 Landscape 844x390 Overlap Fix, 390px Colony Name Fit & Day-1 WatchBar Leader Pill — Zero Occlusion & >=44px Mobile UX)',fn:async()=>{const r=await runWave15LandscapeHudPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 177 (Wave 16 Live Family Legacy & Raider Commander Wiring — Daily Gen-2/Heirloom Stepping, Deduped Raid Tactics & <120KB Save)',fn:async()=>{const r=await runWave16LiveFamilyRaiderTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 178 (Wave 16 Frontier Family Tree UI, Family Growth Toggle & Profile Lineage Badges — Gen-2/Heirloom Cards, >=44px & 390px Fit)',fn:async()=>{const r=await runWave16FamilyDynastyUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 179 (Wave 16 Leader LLM Echo Diplomacy & Tactical Intel — Compact Context, Strict echo_treaty Parser, 1-for-1 Conservation & Zero Leaks)',fn:async()=>{const r=await runWave16LlmDynastyDiplomatTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 180 (Wave 16 Living Frontier Soundscape, Festival Garlands, Seasonal Motes & Raider Banners — Mobile WebAudio Recovery & 2.5D Parity)',fn:async()=>{const r=await runWave16AtmosphereAudioTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

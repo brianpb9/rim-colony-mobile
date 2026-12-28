@@ -1988,7 +1988,7 @@ export function chooseUtilityJob(
   if (
     pet &&
     (joyNeed > 20 ||
-      (allowCasualPetRoll && simulationRandom() < 0.25) ||
+      (allowCasualPetRoll && simulationRandom() < 0.18) ||
       (opportunity?.busy && joyNeed > 4))
   ) {
     const rawPetScore = 32 + joyNeed * 0.32 + (opportunity?.busy ? 16 : 0) + (opportunity?.preferred ? 5 : 0);

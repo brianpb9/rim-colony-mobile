@@ -11,6 +11,7 @@ import { isAtCamp } from './character/journey';
 import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } from './ai/roomDynamics';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
 import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
+import { isColonyFestivalDay } from './social/civicPolitics16';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -4592,7 +4593,8 @@ function drawPawnBody(
   lowPerf: boolean,
   ambientTemp = 18,
   electedLeaderId: string | null = null,
-  darkness = 0
+  darkness = 0,
+  raiderCommanderId: string | null = null
 ) {
   const anchor = pawnAnchor(state, pawn);
   const px = anchor.x * TILE_SIZE;
@@ -5654,6 +5656,88 @@ function drawPawnBody(
     ctx.restore();
   }
 
+  // Wave 16: Raider Commander sharp crimson frontier pennant & tactical chevron accent
+  if (
+    raiderCommanderId !== null &&
+    pawn.id === raiderCommanderId &&
+    pawn.faction === 'raider' &&
+    !pawn.dead &&
+    !pawn.downed
+  ) {
+    const seed = pawnIdHash(pawn.id);
+    const wave = reducedMotion ? 0 : Math.sin(animTime * 6.4 + seed * 6.283) * 2.1;
+    const poleX = px + 8.5;
+    const poleBottomY = py - 3.5;
+    const poleTopY = py - 28.5;
+    ctx.save();
+
+    // Wrought-iron war banner pole & steel spear tip
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(poleX, poleBottomY);
+    ctx.lineTo(poleX, poleTopY);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(poleX, poleTopY - 3.2);
+    ctx.lineTo(poleX + 2.0, poleTopY + 0.4);
+    ctx.lineTo(poleX - 2.0, poleTopY + 0.4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Fluttering swallowtail crimson frontier pennant
+    ctx.fillStyle = '#dc2626';
+    ctx.strokeStyle = '#450a0a';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(poleX + 0.6, poleTopY + 1.2);
+    ctx.quadraticCurveTo(poleX + 7.5, poleTopY + 0.2 + wave * 0.45, poleX + 14.2, poleTopY + 2.1 + wave);
+    ctx.lineTo(poleX + 10.6, poleTopY + 5.6 + wave * 0.65);
+    ctx.lineTo(poleX + 14.0, poleTopY + 9.2 + wave * 0.85);
+    ctx.quadraticCurveTo(poleX + 7.2, poleTopY + 8.6 + wave * 0.35, poleX + 0.6, poleTopY + 9.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Gold frontier command stripe inside pennant
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(poleX + 2.4, poleTopY + 5.4);
+    ctx.lineTo(poleX + 8.6, poleTopY + 5.4 + wave * 0.5);
+    ctx.stroke();
+
+    // Crisp tactical crimson-and-gold commander chevron hovering above head
+    const chevBob = reducedMotion ? 0 : Math.sin(animTime * 4.2 + seed * 4.1) * 0.9;
+    const chevX = px;
+    const chevY = py - 22.5 + chevBob;
+    ctx.fillStyle = '#ef4444';
+    ctx.strokeStyle = '#450a0a';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(chevX - 5.2, chevY + 1.8);
+    ctx.lineTo(chevX, chevY - 3.6);
+    ctx.lineTo(chevX + 5.2, chevY + 1.8);
+    ctx.lineTo(chevX + 3.2, chevY + 3.4);
+    ctx.lineTo(chevX, chevY + 0.1);
+    ctx.lineTo(chevX - 3.2, chevY + 3.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(chevX - 2.6, chevY + 1.2);
+    ctx.lineTo(chevX, chevY - 1.5);
+    ctx.lineTo(chevX + 2.6, chevY + 1.2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Wave 13: Tavern / Cafe / Game Hall rising deterministic amber musical notes or steam curls (zoom >= 0.90)
   if (
     zoom >= MIN_ZOOM_IN_LIFE_ZOOM &&
@@ -6603,6 +6687,27 @@ function collectWorldLights(
       haloAlpha: 0.22,
       warm: true,
     });
+  }
+
+  // Wave 16: Active colony festival overhead lantern garlands cast warm amber light across the hearth/tavern square
+  if (isColonyFestivalDay(state)) {
+    const spans = computeFestivalGarlandSpans(state);
+    for (let i = 0; i < spans.length; i++) {
+      const span = spans[i];
+      const midX = (span.x0 + span.x1) * 0.5 * TILE_SIZE;
+      const midY = (span.y0 + span.y1) * 0.5 * TILE_SIZE;
+      const flick = reducedMotion
+        ? 0
+        : Math.sin(safeTime * 4.1 + i * 2.3) * 3.0;
+      lights.push({
+        wx: midX,
+        wy: midY,
+        r: 2.35 * TILE_SIZE + flick,
+        haloColor: '251, 191, 36',
+        haloAlpha: 0.24,
+        warm: true,
+      });
+    }
   }
 
   return lights;
@@ -8952,6 +9057,7 @@ export function renderGame(
   );
 
   const electedLeaderId = resolveElectedLeaderId(state);
+  const raiderCommanderId = resolveRaiderCommanderId(state);
   const sortedPawns = state.pawns.filter(isAtCamp).sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
     if (pawn.dead && (pawn.faction !== 'colony' || pawn.buried)) continue;
@@ -8966,7 +9072,8 @@ export function renderGame(
       lowPerf,
       ambientTemp,
       electedLeaderId,
-      darkness
+      darkness,
+      raiderCommanderId
     );
     if (focusIds.has(pawn.id) && !pawn.dead) {
       const rx = pawn.x * TILE_SIZE;
@@ -8982,6 +9089,22 @@ export function renderGame(
 
   // Wave 15: Subtle warm amber heart / lantern ember sparks between bonded spouses/family near a hearth, table, or Tavern/Cafe
   drawBondedFamilyHearthSparks(ctx, state, animTime, camera.zoom, reducedMotion, lowPerf);
+
+  // Wave 16: Active Colony Festival overhead bunting flags & warm glowing amber lantern garlands
+  if (isColonyFestivalDay(state)) {
+    drawFestivalGarlands(
+      ctx,
+      state,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      animTime,
+      darkness,
+      lowPerf,
+      reducedMotion
+    );
+  }
 
   // A sealed parcel waits on the floor, then follows its actual hauler.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -9196,6 +9319,18 @@ export function renderGame(
       ctx.fill();
     }
   }
+
+  // Wave 16: Subtle deterministic seasonal atmosphere motes (Spring pollen, Summer twilight fireflies, Autumn leaves, Winter snow)
+  drawSeasonalAtmosphereMotes(
+    ctx,
+    state,
+    width,
+    height,
+    darkness,
+    animTime,
+    reducedMotion,
+    lowPerf
+  );
 
   // --- SCREEN-SPACE READABILITY PASS (Crisp above Night Lighting) ---
   // First Light Luminous Signal Ripples, Suggested Spot Labels & Off-Screen Reply Chevron
@@ -10785,5 +10920,563 @@ function drawDoorSignboardsAndPorchLanterns(
   }
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 16: Festival Bunting & Lantern Garlands, Seasonal Motes & Raider Commander
+// ============================================================================
+
+export const MAX_SEASONAL_ATMOSPHERE_MOTES = 18;
+
+export type SeasonalMoteKind =
+  | 'spring_pollen'
+  | 'summer_firefly'
+  | 'autumn_leaf'
+  | 'winter_snow';
+
+export interface SeasonalAtmosphereMote {
+  kind: SeasonalMoteKind;
+  x: number;
+  y: number;
+  size: number;
+  alpha: number;
+  rotation: number;
+  color: string;
+  glow: boolean;
+}
+
+export interface FestivalGarlandSpan {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  flagCount: number;
+  lanternCount: number;
+}
+
+const FESTIVAL_HUB_PRIORITY: readonly StructureType[] = [
+  'tavern_bar',
+  'hearth_cafe',
+  'game_hall',
+  'campfire',
+  'table',
+  'stove',
+];
+
+const FESTIVAL_BUNTING_COLORS: readonly string[] = [
+  '#f59e0b', // Frontier Amber
+  '#dc2626', // Hearth Crimson
+  '#fef3c7', // Warm Cream
+  '#0d9488', // Oasis Teal
+  '#fbbf24', // Marigold Gold
+];
+
+const SPRING_POLLEN_COLORS: readonly string[] = [
+  '#fde68a',
+  '#fbbf24',
+  '#fef3c7',
+  '#fbcfe8',
+];
+
+const AUTUMN_LEAF_COLORS: readonly string[] = [
+  '#d97706',
+  '#ea580c',
+  '#b45309',
+  '#dc2626',
+];
+
+const WINTER_SNOW_COLORS: readonly string[] = [
+  '#f8fafc',
+  '#e0f2fe',
+  '#f1f5f9',
+];
+
+function positiveMod(value: number, span: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(span) || span <= 0) return 0;
+  return ((value % span) + span) % span;
+}
+
+/**
+ * Pure read-only resolver for the active Raider Commander leading an active raid wave:
+ * selects the highest-HP standing hostile raider at camp (tie-breaking by maxHp, then first in roster).
+ */
+export function resolveRaiderCommanderId(state: GameState): string | null {
+  let best: Pawn | null = null;
+  let bestHp = -1;
+  let bestMaxHp = -1;
+
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.faction !== 'raider' || p.dead || p.downed || !isAtCamp(p)) continue;
+    const hp = Number.isFinite(p.hp) ? p.hp : 0;
+    const maxHp = Number.isFinite(p.maxHp) ? p.maxHp : hp;
+    if (
+      best === null ||
+      hp > bestHp ||
+      (hp === bestHp && maxHp > bestMaxHp)
+    ) {
+      best = p;
+      bestHp = hp;
+      bestMaxHp = maxHp;
+    }
+  }
+  return best ? best.id : null;
+}
+
+/**
+ * Pure read-only planner for overhead colony festival bunting & warm lantern garland spans
+ * strung across the central hearth/tavern square on active festival days (`isColonyFestivalDay(state)`).
+ */
+export function computeFestivalGarlandSpans(state: GameState): FestivalGarlandSpan[] {
+  if (!isColonyFestivalDay(state)) return [];
+
+  const idx = getColonyIndex(state);
+  const anchors: Array<{ x: number; y: number; priority: number }> = [];
+  for (let pIdx = 0; pIdx < FESTIVAL_HUB_PRIORITY.length; pIdx++) {
+    const st = FESTIVAL_HUB_PRIORITY[pIdx];
+    const tiles = idx.structureTiles[st];
+    if (!tiles || tiles.length === 0) continue;
+    for (let j = 0; j < tiles.length; j++) {
+      const t = tiles[j];
+      if (!t.structure || t.structure.hp <= 0 || t.designation === 'deconstruct') continue;
+      anchors.push({ x: t.x + 0.5, y: t.y + 0.5, priority: pIdx });
+      if (anchors.length >= 12) break;
+    }
+    if (anchors.length >= 12) break;
+  }
+
+  const maxW = Math.max(2, state.width - 0.5);
+  const maxH = Math.max(2, state.height - 0.5);
+  const clampX = (v: number) => Math.max(0.5, Math.min(maxW, v));
+  const clampY = (v: number) => Math.max(0.5, Math.min(maxH, v));
+
+  const spans: FestivalGarlandSpan[] = [];
+  if (anchors.length >= 2) {
+    const usedPairs = new Set<string>();
+    for (let i = 0; i < anchors.length && spans.length < 3; i++) {
+      const a = anchors[i];
+      let bestJ = -1;
+      let bestDist = Infinity;
+      for (let j = i + 1; j < anchors.length; j++) {
+        const b = anchors[j];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (d < 1.4 || d > 7.5) continue;
+        const key = `${i}:${j}`;
+        if (usedPairs.has(key)) continue;
+        if (d < bestDist) {
+          bestDist = d;
+          bestJ = j;
+        }
+      }
+      if (bestJ !== -1) {
+        usedPairs.add(`${i}:${bestJ}`);
+        const b = anchors[bestJ];
+        const flagCount = Math.max(5, Math.min(7, Math.round(bestDist * 1.35)));
+        const lanternCount = bestDist >= 3.2 ? 3 : 2;
+        spans.push({
+          x0: clampX(a.x),
+          y0: clampY(a.y - 0.55),
+          x1: clampX(b.x),
+          y1: clampY(b.y - 0.55),
+          flagCount,
+          lanternCount,
+        });
+      }
+    }
+  }
+
+  if (spans.length === 0) {
+    let cx = state.width * 0.5;
+    let cy = state.height * 0.5;
+    if (anchors.length >= 1) {
+      cx = anchors[0].x;
+      cy = anchors[0].y;
+    } else {
+      let sumX = 0;
+      let sumY = 0;
+      let count = 0;
+      for (let i = 0; i < state.pawns.length; i++) {
+        const p = state.pawns[i];
+        if (p.faction === 'colony' && !p.dead && isAtCamp(p) && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          sumX += p.x;
+          sumY += p.y;
+          count++;
+        }
+      }
+      if (count > 0) {
+        cx = sumX / count;
+        cy = sumY / count;
+      }
+    }
+    spans.push({
+      x0: clampX(cx - 2.1),
+      y0: clampY(cy - 1.15),
+      x1: clampX(cx + 2.1),
+      y1: clampY(cy - 0.85),
+      flagCount: 6,
+      lanternCount: 3,
+    });
+    spans.push({
+      x0: clampX(cx - 1.75),
+      y0: clampY(cy + 0.95),
+      x1: clampX(cx + 1.85),
+      y1: clampY(cy - 1.25),
+      flagCount: 5,
+      lanternCount: 2,
+    });
+  }
+
+  return spans;
+}
+
+function drawFestivalGarlands(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const spans = computeFestivalGarlandSpans(state);
+  if (spans.length === 0) return;
+
+  const safeT = Number.isFinite(animTime) ? animTime : 0;
+  const nightBoost = Math.max(0, Math.min(1, darkness / 0.45));
+
+  ctx.save();
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i];
+    const spanMinX = Math.min(span.x0, span.x1);
+    const spanMaxX = Math.max(span.x0, span.x1);
+    const spanMinY = Math.min(span.y0, span.y1);
+    const spanMaxY = Math.max(span.y0, span.y1);
+    if (
+      spanMaxX < minX - 2 ||
+      spanMinX > maxX + 2 ||
+      spanMaxY < minY - 2 ||
+      spanMinY > maxY + 2
+    ) {
+      continue;
+    }
+
+    const x0 = span.x0 * TILE_SIZE;
+    const y0 = span.y0 * TILE_SIZE;
+    const x1 = span.x1 * TILE_SIZE;
+    const y1 = span.y1 * TILE_SIZE;
+    const distPx = Math.hypot(x1 - x0, y1 - y0);
+    if (!Number.isFinite(distPx) || distPx < 8) continue;
+
+    const breeze = reducedMotion ? 0 : Math.sin(safeT * 2.1 + i * 1.7) * 1.6;
+    const sag = Math.min(22, distPx * 0.14) + breeze;
+    const ctrlX = (x0 + x1) * 0.5;
+    const ctrlY = (y0 + y1) * 0.5 + sag;
+
+    // 1. Overhead hemp garland cord + timber anchor pins
+    ctx.strokeStyle = 'rgba(69, 26, 3, 0.85)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, x1, y1);
+    ctx.stroke();
+
+    ctx.fillStyle = '#5c381b';
+    ctx.beginPath();
+    ctx.arc(x0, y0, 2.4, 0, Math.PI * 2);
+    ctx.arc(x1, y1, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Helper to evaluate point along quadratic Bezier
+    const pointAt = (t: number) => {
+      const u = 1 - t;
+      return {
+        x: u * u * x0 + 2 * u * t * ctrlX + t * t * x1,
+        y: u * u * y0 + 2 * u * t * ctrlY + t * t * y1,
+      };
+    };
+
+    // 2. Triangular warm frontier festival bunting flags strung along the cord
+    const flags = span.flagCount;
+    for (let f = 0; f < flags; f++) {
+      const t0 = (f + 0.35) / (flags + 0.7);
+      const t1 = (f + 1.05) / (flags + 0.7);
+      const pA = pointAt(t0);
+      const pB = pointAt(t1);
+      const midX = (pA.x + pB.x) * 0.5;
+      const midY = (pA.y + pB.y) * 0.5;
+      const flutter = reducedMotion ? 0 : Math.sin(safeT * 3.6 + i * 2.1 + f * 1.1) * 1.3;
+      const tipX = midX + flutter;
+      const tipY = midY + 8.2;
+
+      ctx.fillStyle = FESTIVAL_BUNTING_COLORS[(i * 3 + f) % FESTIVAL_BUNTING_COLORS.length];
+      ctx.strokeStyle = 'rgba(41, 23, 9, 0.75)';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(pA.x, pA.y);
+      ctx.lineTo(pB.x, pB.y);
+      ctx.lineTo(tipX, tipY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 3. Glowing warm amber hanging lanterns along the garland
+    const lanterns = span.lanternCount;
+    for (let l = 0; l < lanterns; l++) {
+      const tl = (l + 1) / (lanterns + 1);
+      const pt = pointAt(tl);
+      const swayX = reducedMotion ? 0 : Math.sin(safeT * 2.8 + i * 1.9 + l * 2.4) * 0.9;
+      const lx = pt.x + swayX;
+      const ly = pt.y + 6.5;
+      const flick = reducedMotion
+        ? 0.94
+        : 0.88 + Math.sin(safeT * 4.5 + i * 2.7 + l * 1.8) * 0.09;
+      const haloR = 13.5 + nightBoost * 8.5;
+      const haloAlpha = (0.18 + nightBoost * 0.24) * flick;
+
+      if (lowPerf) {
+        ctx.fillStyle = `rgba(251, 191, 36, ${(haloAlpha * 0.65).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, haloR * 0.7, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const grad = ctx.createRadialGradient(lx, ly, 1.2, lx, ly, haloR);
+        grad.addColorStop(0, `rgba(254, 240, 138, ${(haloAlpha * 1.2).toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(245, 158, 11, ${(haloAlpha * 0.62).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(lx, ly, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Hanging cord & brass lantern cap
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(lx, ly - 3.2);
+      ctx.stroke();
+
+      ctx.fillStyle = '#78350f';
+      ctx.fillRect(lx - 2.4, ly - 3.6, 4.8, 1.5);
+
+      // Warm amber glowing lantern globe
+      ctx.fillStyle = '#fbbf24';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 3.1, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.ellipse(lx - 0.5, ly - 0.5, 1.3, 1.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure deterministic seasonal atmosphere mote planner (`<= 18` subtle particles, sin/cos phase from `gameTime`).
+ * - Spring: gentle drifting golden pollen & blossom petals
+ * - Summer: warm twilight fireflies (only at dusk/night)
+ * - Autumn: drifting tumbling autumn leaves
+ * - Winter: crisp drifting snow motes
+ */
+export function computeSeasonalAtmosphereMotes(
+  state: Pick<GameState, 'season' | 'hour' | 'mapSeed'>,
+  width: number,
+  height: number,
+  darkness: number,
+  animTime: number,
+  reducedMotion: boolean,
+  lowPerf: boolean
+): SeasonalAtmosphereMote[] {
+  if (
+    lowPerf ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return [];
+  }
+
+  const season = state.season ?? 'spring';
+  const hour = Number.isFinite(state.hour) ? ((state.hour % 24) + 24) % 24 : 12;
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const seed = Number.isFinite(state.mapSeed) ? (state.mapSeed as number) % 997 : 0;
+
+  let kind: SeasonalMoteKind;
+  let count: number;
+  if (season === 'spring') {
+    kind = 'spring_pollen';
+    count = 12;
+  } else if (season === 'summer') {
+    const isTwilightOrNight = darkness > 0.08 || hour >= 18 || hour < 6;
+    if (!isTwilightOrNight) return [];
+    kind = 'summer_firefly';
+    count = 14;
+  } else if (season === 'autumn') {
+    kind = 'autumn_leaf';
+    count = 14;
+  } else {
+    kind = 'winter_snow';
+    count = 16;
+  }
+
+  const capped = Math.min(MAX_SEASONAL_ATMOSPHERE_MOTES, count);
+  const spanX = width + 48;
+  const spanY = height + 48;
+  const motes: SeasonalAtmosphereMote[] = [];
+
+  for (let i = 0; i < capped; i++) {
+    const phase = i * 1.6180339 + seed * 0.137;
+    const baseX = positiveMod(i * 107.3 + seed * 19.7, spanX);
+    const baseY = positiveMod(i * 71.9 + seed * 13.1, spanY);
+
+    let x: number;
+    let y: number;
+    let size: number;
+    let alpha: number;
+    let rotation: number;
+    let color: string;
+    let glow = false;
+
+    if (kind === 'spring_pollen') {
+      const driftX = safeT * (9.5 + (i % 4) * 2.1) + Math.sin(safeT * 0.75 + phase) * 18;
+      const driftY = safeT * (4.2 + (i % 3) * 1.4) + Math.cos(safeT * 0.9 + phase * 1.3) * 12;
+      x = positiveMod(baseX + driftX, spanX) - 24;
+      y = positiveMod(baseY + driftY, spanY) - 24;
+      size = 1.6 + (i % 3) * 0.55;
+      alpha = 0.34 + 0.22 * (Math.sin(safeT * 1.4 + phase) * 0.5 + 0.5);
+      rotation = safeT * 0.5 + phase;
+      color = SPRING_POLLEN_COLORS[i % SPRING_POLLEN_COLORS.length];
+    } else if (kind === 'summer_firefly') {
+      const driftX = Math.sin(safeT * 0.52 + phase) * 34 + Math.cos(safeT * 0.28 + phase * 0.7) * 16;
+      const driftY = Math.cos(safeT * 0.44 + phase * 1.1) * 24 + Math.sin(safeT * 0.22 + phase) * 10;
+      x = positiveMod(baseX + driftX, Math.max(16, width - 32)) + 16;
+      y = positiveMod(baseY + driftY, Math.max(16, height - 48)) + 24;
+      size = 1.9 + (i % 2) * 0.55;
+      const pulse = Math.sin(safeT * 2.1 + phase * 1.9) * 0.5 + 0.5;
+      alpha = 0.28 + 0.56 * pulse;
+      rotation = 0;
+      color = i % 3 === 0 ? '#fde047' : '#fbbf24';
+      glow = true;
+    } else if (kind === 'autumn_leaf') {
+      const driftX = safeT * (14.0 + (i % 4) * 3.0) + Math.sin(safeT * 1.15 + phase) * 24;
+      const driftY = safeT * (16.5 + (i % 3) * 3.8) + Math.cos(safeT * 0.95 + phase) * 9;
+      x = positiveMod(baseX + driftX, spanX) - 24;
+      y = positiveMod(baseY + driftY, spanY) - 24;
+      size = 2.8 + (i % 3) * 0.65;
+      alpha = 0.48 + 0.2 * (Math.cos(safeT * 1.2 + phase) * 0.5 + 0.5);
+      rotation = safeT * (1.1 + (i % 3) * 0.35) + phase;
+      color = AUTUMN_LEAF_COLORS[i % AUTUMN_LEAF_COLORS.length];
+    } else {
+      const driftX = safeT * (6.5 + (i % 3) * 2.2) + Math.sin(safeT * 0.85 + phase) * 16;
+      const driftY = safeT * (19.0 + (i % 4) * 4.0);
+      x = positiveMod(baseX + driftX, spanX) - 24;
+      y = positiveMod(baseY + driftY, spanY) - 24;
+      size = 1.5 + (i % 3) * 0.55;
+      alpha = 0.44 + 0.26 * (Math.sin(safeT * 1.3 + phase) * 0.5 + 0.5);
+      rotation = 0;
+      color = WINTER_SNOW_COLORS[i % WINTER_SNOW_COLORS.length];
+    }
+
+    motes.push({
+      kind,
+      x,
+      y,
+      size,
+      alpha: Math.max(0.1, Math.min(0.9, alpha)),
+      rotation,
+      color,
+      glow,
+    });
+  }
+
+  return motes;
+}
+
+function drawSeasonalAtmosphereMotes(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  width: number,
+  height: number,
+  darkness: number,
+  animTime: number,
+  reducedMotion: boolean,
+  lowPerf: boolean
+): void {
+  const motes = computeSeasonalAtmosphereMotes(
+    state,
+    width,
+    height,
+    darkness,
+    animTime,
+    reducedMotion,
+    lowPerf
+  );
+  if (motes.length === 0) return;
+
+  ctx.save();
+  for (let i = 0; i < motes.length; i++) {
+    const m = motes[i];
+    if (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(m.size)) continue;
+
+    if (m.kind === 'autumn_leaf') {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.rotate(m.rotation);
+      ctx.globalAlpha = m.alpha;
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, m.size * 1.35, m.size * 0.68, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(69, 26, 3, 0.45)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(-m.size * 1.1, 0);
+      ctx.lineTo(m.size * 1.1, 0);
+      ctx.stroke();
+      ctx.restore();
+    } else if (m.kind === 'summer_firefly') {
+      ctx.globalAlpha = m.alpha * 0.34;
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.size * 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.globalAlpha = Math.min(0.95, m.alpha + 0.14);
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.size * 0.85, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (m.kind === 'spring_pollen') {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.rotate(m.rotation);
+      ctx.globalAlpha = m.alpha;
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, m.size * 1.15, m.size * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.globalAlpha = m.alpha;
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
 
 

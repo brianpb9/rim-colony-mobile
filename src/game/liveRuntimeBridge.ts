@@ -9,10 +9,14 @@ import { emitLiving } from './ai/living';
 import { isAtCamp } from './character/journey';
 import { getColonyIndex, isTileEnclosed } from './colonyIndex';
 import {
+  evaluateRaiderMoraleAndRetreat,
+  getRaiderCommanderSummary,
   getTacticalMedicine17State,
+  planRaiderCommanderTactic,
   recordFlankRaidExperience,
   tickCrisisDeadlines,
   type CardinalFlank,
+  type RaiderCommanderTactic,
   type TacticalMedicine17State,
 } from './combat/tacticalMedicine17';
 import { getCachedRoomThermalMap, getColonyPower, syncPhysicalInnGuests } from './engine';
@@ -42,9 +46,11 @@ import {
   advanceSariStage,
   evaluateBedExpansionFulfillment,
   getEverydayBonds16State,
+  getFamilyTreeSummary,
   initOpeningHumanArc,
   resolveBedContention,
   startSariStoryArc,
+  stepFamilyLegacyAndMentorship,
   triggerRexToolMoment,
   type EverydayBonds16State,
 } from './social/everydayBonds16';
@@ -148,6 +154,25 @@ export interface LiveThermalSummary {
   enclosedRoomsTracked: number;
 }
 
+export interface LiveFamilySummary {
+  totalFamilies: number;
+  highestGeneration: number;
+  gen2Count: number;
+  mentorshipCount: number;
+  heirloomCount: number;
+  latestHeirloomName: string | null;
+  headline: string;
+}
+
+export interface LiveRaiderCommanderSummary {
+  lastTactic: RaiderCommanderTactic | null;
+  lastPrimaryFlank: CardinalFlank | null;
+  lastFeintFlank: CardinalFlank | null;
+  woundedRecoveredTotal: number;
+  parleysIssued: number;
+  historyCount: number;
+}
+
 export interface LiveColonyRuntimeSnapshot {
   day: number;
   gameTime: number;
@@ -168,6 +193,8 @@ export interface LiveColonyRuntimeSnapshot {
   endingReadiness: LiveEndingReadinessSummary;
   thermalSummary: LiveThermalSummary;
   storyletSummary: StoryletDirectorSummary;
+  familySummary: LiveFamilySummary;
+  raiderCommanderSummary: LiveRaiderCommanderSummary;
 }
 
 // ============================================================================
@@ -197,6 +224,9 @@ interface BridgeRuntimeClock {
   seenExiledKeys: Set<string>;
   seenDeadPawnIds: Set<string>;
   seenRaiderFlankKeys: Set<string>;
+  lastPlannedRaidKey: string;
+  lastMoraleRetreatKey: string;
+  activeRaidMemberIds: Set<string>;
   lastBedContentionDay: number;
   lastRexCareDay: number;
   lastSariStepDay: number;
@@ -245,6 +275,9 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     seenExiledKeys: seenExiled,
     seenDeadPawnIds: seenDead,
     seenRaiderFlankKeys: seenFlanks,
+    lastPlannedRaidKey: '',
+    lastMoraleRetreatKey: '',
+    activeRaidMemberIds: new Set<string>(),
     lastBedContentionDay: 0,
     lastRexCareDay: 0,
     lastSariStepDay: 0,
@@ -385,6 +418,20 @@ function detectCardinalFlank(
   return dy >= 0 ? 'S' : 'N';
 }
 
+function formatCommanderTacticTitle(tactic: RaiderCommanderTactic): string {
+  switch (tactic) {
+    case 'feint_and_flank':
+      return 'Raider Feint & Flank';
+    case 'rally_and_recover_wounded':
+      return 'Raider Wounded Rally';
+    case 'parley_demand':
+      return 'Raider Parley Warning';
+    case 'probe_weak_flank':
+    default:
+      return 'Raider Flank Probe';
+  }
+}
+
 // ============================================================================
 // Subsystem Observers & Drivers
 // ============================================================================
@@ -397,8 +444,8 @@ function stepSignatureStoriesLive(s: GameState, clock: BridgeRuntimeClock): void
   if (weatherKey !== clock.lastObservedWeatherKey) {
     clock.lastObservedWeatherKey = weatherKey;
     recordWeatherObservation(s);
-    if (stories.weatherHistory.length > 8) {
-      stories.weatherHistory.splice(0, stories.weatherHistory.length - 8);
+    if (stories.weatherHistory.length > 4) {
+      stories.weatherHistory.splice(0, stories.weatherHistory.length - 4);
     }
   }
 
@@ -719,6 +766,8 @@ function stepEverydayBondsAndPoliticsLive(
           });
         }
       }
+    } else if (arc && arc.rexInteraction && arc.safeSpotOptions.length > 0 && s.gameTime >= 60) {
+      arc.safeSpotOptions = [];
     }
   }
 
@@ -955,7 +1004,7 @@ function stepEverydayBondsAndPoliticsLive(
     }
   }
 
-  // 6. Calendar life-stage sync, organic enterprises, festivals & daily edict tradeoffs (civicPolitics16)
+  // 6. Calendar life-stage sync, organic enterprises, festivals, daily edict tradeoffs & family legacy
   if (dailyDue) {
     advanceCalendarLifeStages(s);
     enforceLifeStageGuardrails(s);
@@ -963,11 +1012,81 @@ function stepEverydayBondsAndPoliticsLive(
     // (both are strictly day-guarded, ensuring Days 1..3 edicts apply once per day and
     // Day 4+ enterprises/festivals never double-apply).
     stepOrganicEnterprisesAndFestivals(s);
+    // Wave 16: Live Multi-Generation Family Legacy & Hearth Mentorship (once per day;
+    // preserves closed-gate zero-spawn safety automatically when invite/opt-in is off).
+    if ((bonds.familyLegacy?.lastStepDay ?? 0) < s.day) {
+      const famRes = stepFamilyLegacyAndMentorship(s);
+      if (famRes.heirloomsNamed > 0 && campCrew.length > 0) {
+        const latestHeirloom =
+          famRes.summary.heirlooms[famRes.summary.heirlooms.length - 1];
+        if (latestHeirloom) {
+          const owner =
+            campCrew.find((p) => p.id === latestHeirloom.ownerId) ?? campCrew[0];
+          const partner = campCrew.find((p) => p.id === latestHeirloom.partnerId);
+          announce(s, {
+            actor: owner,
+            other: partner,
+            category: 'house',
+            title: 'Family Heirloom Named',
+            text: `${latestHeirloom.ownerName} named "${latestHeirloom.itemName}" for ${latestHeirloom.houseName}.`,
+            plan: `eb_heirloom_${latestHeirloom.id}`,
+          });
+          if (s.campNews && s.campNews.entries.length > 6) {
+            s.campNews.entries.length = 6;
+          }
+        }
+      }
+    }
   }
 
   // Keep long-horizon arrays strictly bounded in live state too
   if (bonds.bedContentions.length > 6) {
     bonds.bedContentions.splice(0, bonds.bedContentions.length - 6);
+  }
+  for (const arc of bonds.sariArcs) {
+    if (arc.chronicle.length > 2) {
+      arc.chronicle.splice(0, arc.chronicle.length - 2);
+    }
+  }
+  if (bonds.familyLegacy) {
+    // Prune redundant default-only Gen-1 member records (getFamilyTreeSummary derives
+    // baseline Gen-1 info directly from s.pawns; keep all Gen-2+, parents, heirs & spouse houses).
+    for (const [pid, rec] of Object.entries(bonds.familyLegacy.members)) {
+      if (
+        rec.generation === 1 &&
+        rec.parentIds.length === 0 &&
+        !rec.heirId &&
+        rec.houseName === `House of ${rec.name}`
+      ) {
+        delete bonds.familyLegacy.members[pid];
+      }
+    }
+    if (bonds.familyLegacy.familyLineage.length > 1) {
+      const major = bonds.familyLegacy.familyLineage
+        .filter((m) => m.kind !== 'hearth_mentorship')
+        .slice(-4);
+      const recentMentors = bonds.familyLegacy.familyLineage
+        .filter((m) => m.kind === 'hearth_mentorship')
+        .slice(-1);
+      bonds.familyLegacy.familyLineage = [...major, ...recentMentors]
+        .sort((a, b) => a.day - b.day || a.id.localeCompare(b.id))
+        .slice(-5);
+    }
+    if (bonds.familyLegacy.mentorshipPairs.length > 2) {
+      bonds.familyLegacy.mentorshipPairs.sort(
+        (a, b) => a.lastSessionDay - b.lastSessionDay || a.sessions - b.sessions
+      );
+      bonds.familyLegacy.mentorshipPairs.splice(
+        0,
+        bonds.familyLegacy.mentorshipPairs.length - 2
+      );
+    }
+    if (bonds.familyLegacy.heirlooms.length > 6) {
+      bonds.familyLegacy.heirlooms.splice(
+        0,
+        bonds.familyLegacy.heirlooms.length - 6
+      );
+    }
   }
   if (politics.griefRecords.length > 6) {
     politics.griefRecords.splice(0, politics.griefRecords.length - 6);
@@ -1041,16 +1160,7 @@ function stepGeopoliticsTacticalAndEndingsLive(
           approval: 64,
           tenureDays: 40,
         },
-        council: [
-          {
-            id: 'off_out_2',
-            name: 'Councilor Bram',
-            title: 'magistrate',
-            trait: 'mercantile',
-            approval: 58,
-            tenureDays: 18,
-          },
-        ],
+        council: [],
         policy: 'open_trade',
         prosperity: 62,
         unrest: 18,
@@ -1075,10 +1185,9 @@ function stepGeopoliticsTacticalAndEndingsLive(
     }
   }
 
-  // 2. Eyewitness flank raid memory (RF-186, tacticalMedicine17)
-  const activeRaiders = s.pawns.filter(
-    (p) => p.faction === 'raider' && !p.dead && !p.downed && isAtCamp(p)
-  );
+  // 2. Eyewitness flank raid memory (RF-186) & Live Raider Commander Tactical Intel (Wave 16)
+  const campRaiders = s.pawns.filter((p) => p.faction === 'raider' && isAtCamp(p));
+  const activeRaiders = campRaiders.filter((p) => !p.dead && !p.downed);
   if (activeRaiders.length > 0) {
     const campCrew = getLivingAtCampColonists(s);
     if (campCrew.length > 0) {
@@ -1090,16 +1199,53 @@ function stepGeopoliticsTacticalAndEndingsLive(
         idx.colonyCenterX,
         idx.colonyCenterY
       );
+      const witness = campCrew
+        .slice()
+        .sort(
+          (a, b) =>
+            Math.hypot(a.x - leaderRaider.x, a.y - leaderRaider.y) -
+            Math.hypot(b.x - leaderRaider.x, b.y - leaderRaider.y)
+        )[0];
+
+      // 2a. Plan Raider Commander tactic ONCE per new raid wave (before recording current
+      //     wave flank memory so Wave 1 probes open camps and Wave 2+ adapts to prior intel).
+      const continuesCurrentWave = activeRaiders.some((r) =>
+        clock.activeRaidMemberIds.has(r.id)
+      );
+      if (!continuesCurrentWave) {
+        clock.activeRaidMemberIds.clear();
+        for (const r of campRaiders) {
+          clock.activeRaidMemberIds.add(r.id);
+        }
+        const leadWaveId = activeRaiders
+          .map((r) => r.id)
+          .sort()[0];
+        const plannedRaidKey = `${s.day}:${s.raidsDefeated}:${flank}:${leadWaveId}`;
+        if (clock.lastPlannedRaidKey !== plannedRaidKey) {
+          clock.lastPlannedRaidKey = plannedRaidKey;
+          const raidStrength = Math.max(15, activeRaiders.length * 15);
+          const plan = planRaiderCommanderTactic(s, raidStrength);
+          announce(s, {
+            actor: witness,
+            category: 'house',
+            title: formatCommanderTacticTitle(plan.tactic),
+            text: plan.tacticalCallout,
+            plan: `tm17_cmd_${plannedRaidKey}`,
+          });
+          if (s.campNews && s.campNews.entries.length > 6) {
+            s.campNews.entries.length = 6;
+          }
+        }
+      } else {
+        for (const r of campRaiders) {
+          clock.activeRaidMemberIds.add(r.id);
+        }
+      }
+
+      // 2b. Eyewitness flank raid memory (RF-186, tacticalMedicine17)
       const waveKey = `${s.day}:${flank}`;
       if (!clock.seenRaiderFlankKeys.has(waveKey)) {
         clock.seenRaiderFlankKeys.add(waveKey);
-        const witness = campCrew
-          .slice()
-          .sort(
-            (a, b) =>
-              Math.hypot(a.x - leaderRaider.x, a.y - leaderRaider.y) -
-              Math.hypot(b.x - leaderRaider.x, b.y - leaderRaider.y)
-          )[0];
         const casualtiesOnFlank = campCrew.filter(
           (p) => p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.75
         ).length;
@@ -1122,7 +1268,38 @@ function stepGeopoliticsTacticalAndEndingsLive(
           });
         }
       }
+
+      // 2c. Live Raider Morale & Buddy-Carry Retreat Evaluator when raiders suffer attrition or combat retreat
+      // Never override raiders who are peacefully leaving with paid tribute.
+      const currentWaveKey = clock.lastPlannedRaidKey || waveKey;
+      const isTributeWithdrawal = campRaiders.some(
+        (p) => p.job?.label === 'Leaving with tribute'
+      );
+      const hasRaiderAttritionOrRetreat =
+        !isTributeWithdrawal &&
+        campRaiders.some(
+          (p) => p.dead || p.downed || p.fleeing || p.hp < p.maxHp * 0.45 || p.bleeding > 0.4
+        );
+      if (hasRaiderAttritionOrRetreat && clock.lastMoraleRetreatKey !== currentWaveKey) {
+        const moraleRes = evaluateRaiderMoraleAndRetreat(s);
+        if (moraleRes.retreatTriggered) {
+          clock.lastMoraleRetreatKey = currentWaveKey;
+          const hasCarry = moraleRes.buddyOrders.some((o) => o.role === 'carry_wounded');
+          announce(s, {
+            actor: witness,
+            category: 'house',
+            title: hasCarry ? 'Raider Wounded Extraction' : 'Raider Retreat Called',
+            text: moraleRes.callout,
+            plan: `tm17_retreat_${currentWaveKey}`,
+          });
+          if (s.campNews && s.campNews.entries.length > 6) {
+            s.campNews.entries.length = 6;
+          }
+        }
+      }
     }
+  } else if (clock.activeRaidMemberIds.size > 0) {
+    clock.activeRaidMemberIds.clear();
   }
   const aug = s as BridgeAugmentedState;
   if (aug.tacticalMedicine17 && aug.tacticalMedicine17.crises.length > 0) {
@@ -1150,8 +1327,8 @@ function stepGeopoliticsTacticalAndEndingsLive(
           raidPressure: raidWave,
           tradeBoom,
         });
-        if (city.leadershipHistory.length > 4) {
-          city.leadershipHistory.splice(0, city.leadershipHistory.length - 4);
+        if (city.leadershipHistory.length > 1) {
+          city.leadershipHistory.splice(0, city.leadershipHistory.length - 1);
         }
       }
       if (geo.lodgingGuests.length > 10) {
@@ -1228,6 +1405,11 @@ export function stepLiveRuntimeBridge(s: GameState): void {
   // 5. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
   stepStoryletDirector18(s);
+
+  // Keep campNews compact across long Autopilot runs (< 120 KB save budget)
+  if (s.campNews && s.campNews.entries.length > 4) {
+    s.campNews.entries.length = 4;
+  }
 
   if (dailyDue) {
     clock.lastDailyBoundaryDay = s.day;
@@ -1331,7 +1513,7 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
     summaryLine: `Food ${daysOfFoodLeft}d (${effectiveMeals} meals) · Wood ${Math.floor(forecast.effectiveStock.wood)} · Power ${powerNetW >= 0 ? '+' : ''}${powerNetW}W`,
   };
 
-  // 4. Active stories count across wired Wave 2-4 modules
+  // 4. Active stories count & pure read-only Family Legacy / Raider Commander summaries
   const ss = aug.signatureStories16;
   const eb = aug.everydayBonds16;
   const cp = aug.civicPolitics16;
@@ -1342,6 +1524,31 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
         0
       )
     : 0;
+  const tree = getFamilyTreeSummary(s);
+  const gen2Count = Object.entries(tree.generationCounts).reduce(
+    (sum, [genStr, count]) => (Number(genStr) >= 2 ? sum + count : sum),
+    0
+  );
+  const latestHeirloom =
+    tree.heirlooms.length > 0 ? tree.heirlooms[tree.heirlooms.length - 1] : null;
+  const familySummary: LiveFamilySummary = {
+    totalFamilies: tree.totalFamilies,
+    highestGeneration: tree.highestGeneration,
+    gen2Count,
+    mentorshipCount: tree.mentorshipPairs.length,
+    heirloomCount: tree.heirlooms.length,
+    latestHeirloomName: latestHeirloom ? latestHeirloom.itemName : null,
+    headline: tree.headline,
+  };
+  const cmdSummary = getRaiderCommanderSummary(s);
+  const raiderCommanderSummary: LiveRaiderCommanderSummary = {
+    lastTactic: cmdSummary.lastTactic,
+    lastPrimaryFlank: cmdSummary.lastPrimaryFlank,
+    lastFeintFlank: cmdSummary.lastFeintFlank,
+    woundedRecoveredTotal: cmdSummary.woundedRecoveredTotal,
+    parleysIssued: cmdSummary.parleysIssued,
+    historyCount: cmdSummary.historyCount,
+  };
   const activeStoriesCount =
     (ss?.weatherHistory.length ? 1 : 0) +
     (ss?.berryProvenance.namedRecipes.length ?? 0) +
@@ -1350,9 +1557,11 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
     (eb?.openingArcs.length ?? 0) +
     (eb?.sariArcs.length ?? 0) +
     (eb?.bedContentions.length ?? 0) +
+    (eb?.familyLegacy?.heirlooms.length ?? 0) +
     (cp?.griefRecords.length ?? 0) +
     (cp?.commitments.filter((c) => c.status === 'active').length ?? 0) +
-    (flankEncounters > 0 ? 1 : 0);
+    (flankEncounters > 0 ? 1 : 0) +
+    (cmdSummary.historyCount > 0 ? 1 : 0);
 
   // 5. Recent concise English civic highlights (pure read-only, capped at 6)
   const highlights: string[] = [];
@@ -1388,6 +1597,17 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
       .join(', ');
     highlights.push(
       `Citizen Taverns/Cafes (${activeCitizenVenues.length}): ${venueNames}.`
+    );
+  }
+  if (gen2Count > 0 && highlights.length < 6) {
+    const houseCount = Math.max(1, tree.totalFamilies);
+    highlights.push(
+      `Family Legacy: ${gen2Count} Gen-2${tree.highestGeneration > 2 ? '+' : ''} ${gen2Count === 1 ? 'child' : 'children'} across ${houseCount} ${houseCount === 1 ? 'house' : 'houses'}.`
+    );
+  }
+  if (latestHeirloom && highlights.length < 6) {
+    highlights.push(
+      `Family Heirloom: "${latestHeirloom.itemName}" (${latestHeirloom.houseName}).`
     );
   }
   const newsBudget = Math.max(1, 4 - highlights.length);
@@ -1508,5 +1728,7 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
       enclosedRoomsTracked: idx.rooms.size,
     },
     storyletSummary,
+    familySummary,
+    raiderCommanderSummary,
   };
 }
