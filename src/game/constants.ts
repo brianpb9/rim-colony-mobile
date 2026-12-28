@@ -516,10 +516,78 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.5,
     lightRadius: 7.5,
     powerUse: 200,
-    description: 'Endgame! Requires 200W stable grid power during launch waves to lift off from Drift-7.',
-    helpTip: 'Endgame escape drive. Needs +200W colony power (auto-linked from Solar + Batteries) to survive 3 launch waves.',
+    description: 'Endgame! Connect Structural Beams, Thrusters, AI Core & Caskets + 200W grid power to lift off from Drift-7.',
+    helpTip: 'Core of your Modular Starship. Link 2+ Structural Beams, 2+ Thruster Engines, 1+ AI Core & Cryptosleep Caskets orthogonally, with +200W colony power.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#22d3ee',
+    requiresTech: 'starship',
+  },
+  ship_beam: {
+    id: 'ship_beam',
+    name: 'Ship Structural Beam',
+    shortName: 'Beam',
+    category: 'special',
+    cost: { steel: 18, wood: 6 },
+    maxHp: 320,
+    work: 4.0,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.55,
+    lightRadius: 0,
+    description: 'Reinforced titanium hull spine connecting modular starship components orthogonally.',
+    helpTip: 'Connect Ship Reactor, Thruster Engines, AI Computer Core & Cryptosleep Caskets orthogonally (2+ Beams required).',
+    color: '#94a3b8',
+    requiresTech: 'starship',
+  },
+  ship_engine: {
+    id: 'ship_engine',
+    name: 'Ship Thruster Engine',
+    shortName: 'Thruster',
+    category: 'special',
+    cost: { steel: 36, wood: 12, stone: 8 },
+    maxHp: 360,
+    work: 6.0,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.45,
+    lightRadius: 3.0,
+    description: 'Orbital thruster nacelle providing escape propulsion. Connect 2+ to the ship hull.',
+    helpTip: 'Attach orthogonally to the Ship Reactor or Structural Beams. At least 2 connected Thruster Engines are required for launch.',
+    color: '#f97316',
+    requiresTech: 'starship',
+  },
+  ship_ai_core: {
+    id: 'ship_ai_core',
+    name: 'Ship Computer & Sensor Core',
+    shortName: 'AI Core',
+    category: 'special',
+    cost: { steel: 45, wood: 16, stone: 12 },
+    maxHp: 300,
+    work: 6.5,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.4,
+    lightRadius: 4.5,
+    description: 'Orbital flight computer & sensor cluster for ascent navigation. Connect 1+ to the ship hull.',
+    helpTip: 'Attach orthogonally to the Ship Reactor or Structural Beams. Required for launch telemetry & orbital guidance.',
+    color: '#38bdf8',
+    requiresTech: 'starship',
+  },
+  ship_casket: {
+    id: 'ship_casket',
+    name: 'Ship Cryptosleep Casket',
+    shortName: 'Casket',
+    category: 'special',
+    cost: { steel: 22, wood: 8 },
+    maxHp: 280,
+    work: 4.5,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.4,
+    lightRadius: 2.0,
+    description: 'Pressurized stasis pod protecting escaping colonists. Connect 1 per settler (up to 6).',
+    helpTip: 'Attach orthogonally to the Ship Reactor or Structural Beams. Build 1 connected Casket per camp colonist (capped at 6).',
+    color: '#34d399',
     requiresTech: 'starship',
   },
   wood_floor: {
@@ -619,8 +687,8 @@ export const TECH_TREE: TechDef[] = [
     cost: 420,
     requires: ['electricity', 'precision_turrets'],
     discoveryHint: 'Investigate a Drift-7 Signal or Bunker node (+15% discovery boost).',
-    description: 'Design an orbital escape reactor requiring 200W sustained launch power.',
-    effectSummary: 'Unlocks Ship Reactor to launch & win (or migrate via Echo Network)!',
+    description: 'Design a modular orbital starship with reactor, structural beams, thruster engines, AI sensor core & cryptosleep caskets.',
+    effectSummary: 'Unlocks Ship Reactor, Structural Beams, Thruster Engines, AI Core & Cryptosleep Caskets to launch & win!',
     color: '#22d3ee',
   },
   {
@@ -960,9 +1028,31 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'turret',
   'mortar',
   'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
   'wood_floor',
   'stone_floor',
 ];
+
+export const SHIP_MODULE_TYPES = [
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
+] as const;
+
+export function isShipModuleType(type: StructureType | string | undefined | null): boolean {
+  return (
+    type === 'ship_reactor' ||
+    type === 'ship_beam' ||
+    type === 'ship_engine' ||
+    type === 'ship_ai_core' ||
+    type === 'ship_casket'
+  );
+}
 
 export interface PrefabDef {
   id: PrefabId;

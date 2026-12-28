@@ -32,10 +32,13 @@ import {
   DEFAULT_TRADER_SILVER,
   DEFAULT_TRADER_STOCK,
   DIRECTORS,
+  HELMETS,
   TECH_TREE,
   TRADE_OFFERS,
   WEAPONS,
 } from '../game/constants';
+import { getIndoorDepotInventory } from '../game/ai/stockDelivery';
+import { computeKitchenScalingOutlook } from '../game/ai/fieldExpansion';
 import {
   completeActiveQuest,
   countBuiltStructure,
@@ -54,7 +57,7 @@ import {
   evaluateMarketOpportunitySummary,
   type MarketCommoditySignal,
 } from '../game/production/supplyLogistics15';
-import { GameState, TechId } from '../game/types';
+import { GameState, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
   fulfillArtisanContract,
@@ -347,6 +350,275 @@ export function buildTradeMarketContractsViewModel(state: GameState): TradeMarke
   };
 }
 
+export interface StarshipChecklistItemView {
+  key: 'reactor' | 'beams' | 'engines' | 'ai_core' | 'caskets';
+  label: string;
+  built: number;
+  required: number;
+  met: boolean;
+  progressText: string;
+}
+
+export interface IndoorDepotShipReadinessView {
+  visible: boolean;
+  starshipTechUnlocked: boolean;
+  anyModuleBuilt: boolean;
+  allReady: boolean;
+  launchActive: boolean;
+  counts: {
+    reactor: number;
+    beams: number;
+    engines: number;
+    aiCores: number;
+    caskets: number;
+  };
+  requiredCaskets: number;
+  items: StarshipChecklistItemView[];
+  summaryText: string;
+}
+
+export interface IndoorDepotUiViewModel {
+  indoorShelfCount: number;
+  indoorStockpileCount: number;
+  totalIndoorStorageTiles: number;
+  coatsCount: number;
+  workGearCount: number;
+  storedHelmetsCount: number;
+  armoryWeaponsCount: number;
+  weaponBreakdown: Array<{ kind: string; label: string; count: number }>;
+  manualsCount: number;
+  sculpturesCount: number;
+  medicineCount: number;
+  toolsCount: number;
+  picksCount: number;
+  clothCount: number;
+  fiberCount: number;
+  flourCount: number;
+  mealsCount: number;
+  totalDistinctGoods: number;
+  kitchen: {
+    mouths: number;
+    foodTiles: number;
+    targetFoodTiles: number;
+    fiberTiles: number;
+    medTiles: number;
+    stoves: number;
+    targetStoves: number;
+    mealTarget: number;
+    bulkCookReady: boolean;
+    foodScalingLabel: string;
+    stoveScalingLabel: string;
+    bulkCookLabel: string;
+  };
+  starship: IndoorDepotShipReadinessView;
+}
+
+function formatDepotWeaponLabel(kind: string): string {
+  const known = WEAPONS[kind as WeaponType];
+  if (known) return known.name;
+  return kind
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Indoor Armory, Wardrobe & Kitchen Ledger
+ * plus conditional Modular Starship Support Checklist.
+ * Backed by Wave 22's getIndoorDepotInventory(state) & computeKitchenScalingOutlook(state).
+ * Safely handles fresh, sparse, and legacy saves without mutating state.
+ */
+export function buildIndoorDepotUiViewModel(state: GameState): IndoorDepotUiViewModel {
+  const inv = getIndoorDepotInventory(state);
+
+  const hasFullGrid = Boolean(
+    Array.isArray(state?.tiles) &&
+      state.tiles.length > 0 &&
+      (state.width ?? 0) > 0 &&
+      (state.height ?? 0) > 0
+  );
+  const livingCount = Array.isArray(state?.pawns)
+    ? state.pawns.filter((p) => p && p.faction === 'colony' && !p.dead).length
+    : 0;
+
+  let kitchenOutlook: {
+    mouths: number;
+    foodTiles: number;
+    targetFoodTiles: number;
+    fiberTiles: number;
+    medTiles: number;
+    stoves: number;
+    targetStoves: number;
+    mealTarget: number;
+    bulkCookReady: boolean;
+  };
+
+  if (hasFullGrid && Array.isArray(state?.pawns) && state?.resources && state?.shipLaunch && state?.weather) {
+    kitchenOutlook = computeKitchenScalingOutlook(state);
+  } else {
+    const mouths = Math.max(1, livingCount);
+    const targetStoves = mouths >= 11 ? 3 : mouths >= 6 ? 2 : 1;
+    kitchenOutlook = {
+      mouths,
+      foodTiles: 0,
+      targetFoodTiles: mouths * 6,
+      fiberTiles: 0,
+      medTiles: 0,
+      stoves: 0,
+      targetStoves,
+      mealTarget: Math.max(8, mouths * 4),
+      bulkCookReady: false,
+    };
+  }
+
+  const storedHelmetsCount = Array.isArray(state?.helmetStash)
+    ? state.helmetStash.filter((h) => Boolean(h && typeof h.id === 'string' && HELMETS[h.kind])).length
+    : 0;
+
+  const weaponBreakdown = Object.entries(inv.weapons)
+    .filter(([, qty]) => qty > 0)
+    .map(([kind, count]) => ({
+      kind,
+      label: formatDepotWeaponLabel(kind),
+      count,
+    }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+
+  const armoryWeaponsCount = weaponBreakdown.reduce((sum, item) => sum + item.count, 0);
+
+  // Safe read-only scan of modular starship support tiles (compatible before/after Track 1)
+  const shipCounts = {
+    reactor: 0,
+    beams: 0,
+    engines: 0,
+    aiCores: 0,
+    caskets: 0,
+  };
+  if (hasFullGrid) {
+    for (const row of state.tiles) {
+      if (!Array.isArray(row)) continue;
+      for (const tile of row) {
+        const st = tile?.structure;
+        if (!st || (st.hp ?? 1) <= 0) continue;
+        const t = st.type as string;
+        if (t === 'ship_reactor') shipCounts.reactor += 1;
+        else if (t === 'ship_beam') shipCounts.beams += 1;
+        else if (t === 'ship_engine') shipCounts.engines += 1;
+        else if (t === 'ship_ai_core') shipCounts.aiCores += 1;
+        else if (t === 'ship_casket') shipCounts.caskets += 1;
+      }
+    }
+  }
+
+  const starshipTechUnlocked = Boolean(state?.research?.unlocked?.starship);
+  const anyModuleBuilt =
+    shipCounts.reactor +
+      shipCounts.beams +
+      shipCounts.engines +
+      shipCounts.aiCores +
+      shipCounts.caskets >
+    0;
+  const requiredCaskets = Math.max(1, Math.min(6, livingCount > 0 ? livingCount : kitchenOutlook.mouths));
+
+  const shipItems: StarshipChecklistItemView[] = [
+    {
+      key: 'reactor',
+      label: 'Reactor',
+      built: shipCounts.reactor,
+      required: 1,
+      met: shipCounts.reactor >= 1,
+      progressText: `${shipCounts.reactor}/1`,
+    },
+    {
+      key: 'beams',
+      label: 'Structural Beams 2+',
+      built: shipCounts.beams,
+      required: 2,
+      met: shipCounts.beams >= 2,
+      progressText: `${shipCounts.beams}/2`,
+    },
+    {
+      key: 'engines',
+      label: 'Thruster Engines 2+',
+      built: shipCounts.engines,
+      required: 2,
+      met: shipCounts.engines >= 2,
+      progressText: `${shipCounts.engines}/2`,
+    },
+    {
+      key: 'ai_core',
+      label: 'AI Computer Core 1+',
+      built: shipCounts.aiCores,
+      required: 1,
+      met: shipCounts.aiCores >= 1,
+      progressText: `${shipCounts.aiCores}/1`,
+    },
+    {
+      key: 'caskets',
+      label: 'Cryptosleep Caskets',
+      built: shipCounts.caskets,
+      required: requiredCaskets,
+      met: shipCounts.caskets >= requiredCaskets,
+      progressText: `${shipCounts.caskets}/${requiredCaskets}`,
+    },
+  ];
+
+  const metSystems = shipItems.filter((item) => item.met).length;
+  const allReady = metSystems === shipItems.length;
+  const launchActive = Boolean(state?.shipLaunch?.active);
+
+  return {
+    indoorShelfCount: inv.indoorShelfCount,
+    indoorStockpileCount: inv.indoorStockpileCount,
+    totalIndoorStorageTiles: inv.indoorShelfCount + inv.indoorStockpileCount,
+    coatsCount: inv.coats.length,
+    workGearCount: inv.workGear.length,
+    storedHelmetsCount,
+    armoryWeaponsCount,
+    weaponBreakdown,
+    manualsCount: inv.manuals.length,
+    sculpturesCount: inv.sculptures.length,
+    medicineCount: inv.medicine,
+    toolsCount: inv.tools,
+    picksCount: inv.picks,
+    clothCount: inv.cloth,
+    fiberCount: inv.fiber,
+    flourCount: inv.flour,
+    mealsCount: inv.meals,
+    totalDistinctGoods: inv.totalDistinctGoods + (storedHelmetsCount > 0 ? 1 : 0),
+    kitchen: {
+      mouths: kitchenOutlook.mouths,
+      foodTiles: kitchenOutlook.foodTiles,
+      targetFoodTiles: kitchenOutlook.targetFoodTiles,
+      fiberTiles: kitchenOutlook.fiberTiles,
+      medTiles: kitchenOutlook.medTiles,
+      stoves: kitchenOutlook.stoves,
+      targetStoves: kitchenOutlook.targetStoves,
+      mealTarget: kitchenOutlook.mealTarget,
+      bulkCookReady: kitchenOutlook.bulkCookReady,
+      foodScalingLabel: `${kitchenOutlook.foodTiles}/${kitchenOutlook.targetFoodTiles} tiles`,
+      stoveScalingLabel: `${kitchenOutlook.stoves}/${kitchenOutlook.targetStoves} stoves`,
+      bulkCookLabel: kitchenOutlook.bulkCookReady ? 'Bulk Cook ×4 Ready' : 'Standard Cook',
+    },
+    starship: {
+      visible: starshipTechUnlocked || anyModuleBuilt,
+      starshipTechUnlocked,
+      anyModuleBuilt,
+      allReady,
+      launchActive,
+      counts: shipCounts,
+      requiredCaskets,
+      items: shipItems,
+      summaryText: launchActive
+        ? 'Launch Sequence Active'
+        : allReady
+          ? 'All Modular Hull Systems Ready'
+          : `${metSystems}/${shipItems.length} Support Systems Ready`,
+    },
+  };
+}
+
 type ModalTab = 'research' | 'trade' | 'overview';
 
 function formatTimer(seconds: number): string {
@@ -379,6 +651,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   // Triggered whenever local contract actions run; view-model is strictly read-only on `state`.
   void contractTick;
   const tradeMarketVm = buildTradeMarketContractsViewModel(state);
+  const depotVm = buildIndoorDepotUiViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -1574,6 +1847,214 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              {/* Indoor Armory, Wardrobe & Kitchen Ledger + Modular Starship Checklist */}
+              <div
+                data-testid="indoor-depot-ledger-card"
+                className="rim-panel rounded-2xl p-3.5 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <h4 className="rim-display text-base font-bold text-[#F1EDE2] flex items-center gap-1.5">
+                      <Package className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                      <span>Indoor Armory, Wardrobe &amp; Kitchen Ledger</span>
+                    </h4>
+                    <p className="text-[11px] text-[#AEC0C1] rf-nums mt-0.5">
+                      Indoor Storage:{' '}
+                      <strong className="text-[#F1EDE2]">{depotVm.indoorShelfCount}</strong>{' '}
+                      {depotVm.indoorShelfCount === 1 ? 'Shelf' : 'Shelves'} &middot;{' '}
+                      <strong className="text-[#F1EDE2]">{depotVm.indoorStockpileCount}</strong>{' '}
+                      {depotVm.indoorStockpileCount === 1 ? 'Stockpile' : 'Stockpiles'}
+                    </p>
+                  </div>
+                  <span
+                    data-testid="depot-bulk-cook-badge"
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${
+                      depotVm.kitchen.bulkCookReady
+                        ? 'bg-[#71BD88]/20 border-[#71BD88]/50 text-[#9CE3B2]'
+                        : 'bg-[#26363B] border-white/10 text-[#AEC0C1]'
+                    }`}
+                  >
+                    {depotVm.kitchen.bulkCookLabel}
+                  </span>
+                </div>
+
+                {/* Indoor Depot Goods Grid (390px zero-overflow responsive grid) */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 text-xs rf-nums">
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Folded Coats
+                    </div>
+                    <div className="text-sm font-extrabold text-[#F1EDE2] mt-0.5">
+                      {depotVm.coatsCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Work Gear
+                    </div>
+                    <div className="text-sm font-extrabold text-[#F1EDE2] mt-0.5">
+                      {depotVm.workGearCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Stored Helmets
+                    </div>
+                    <div className="text-sm font-extrabold text-[#65B5CE] mt-0.5">
+                      {depotVm.storedHelmetsCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Armory Weapons
+                    </div>
+                    <div className="text-sm font-extrabold text-[#E8AD55] mt-0.5">
+                      {depotVm.armoryWeaponsCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Frontier Manuals
+                    </div>
+                    <div className="text-sm font-extrabold text-[#A799D6] mt-0.5">
+                      {depotVm.manualsCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Carved Sculptures
+                    </div>
+                    <div className="text-sm font-extrabold text-[#F1EDE2] mt-0.5">
+                      {depotVm.sculpturesCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Medicine
+                    </div>
+                    <div className="text-sm font-extrabold text-[#71BD88] mt-0.5">
+                      {depotVm.medicineCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#26363B]/80 border border-white/10 px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold">
+                      Tools / Picks
+                    </div>
+                    <div className="text-sm font-extrabold text-[#F1EDE2] mt-0.5">
+                      {depotVm.toolsCount} / {depotVm.picksCount}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Farm & Stove Scaling Outlook */}
+                <div
+                  data-testid="depot-kitchen-scaling"
+                  className="rounded-xl bg-[#162024] border border-white/10 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs rf-nums"
+                >
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <span className="inline-flex items-center gap-1 font-bold text-[#71BD88]">
+                      <Utensils className="w-3.5 h-3.5 shrink-0" />
+                      Farm &amp; Kitchen Scaling
+                    </span>
+                    <span className="text-[#AEC0C1]">
+                      Food Plots:{' '}
+                      <strong
+                        className={
+                          depotVm.kitchen.foodTiles >= depotVm.kitchen.targetFoodTiles
+                            ? 'text-[#71BD88]'
+                            : 'text-[#F1A543]'
+                        }
+                      >
+                        {depotVm.kitchen.foodTiles}/{depotVm.kitchen.targetFoodTiles}
+                      </strong>
+                    </span>
+                    <span className="text-[#AEC0C1]">
+                      Stoves:{' '}
+                      <strong
+                        className={
+                          depotVm.kitchen.stoves >= depotVm.kitchen.targetStoves
+                            ? 'text-[#71BD88]'
+                            : 'text-[#F1A543]'
+                        }
+                      >
+                        {depotVm.kitchen.stoves}/{depotVm.kitchen.targetStoves}
+                      </strong>
+                    </span>
+                    {(depotVm.kitchen.fiberTiles > 0 || depotVm.kitchen.medTiles > 0) && (
+                      <span className="text-[#AEC0C1]">
+                        Specialty: {depotVm.kitchen.fiberTiles} fiber &middot; {depotVm.kitchen.medTiles} herb
+                      </span>
+                    )}
+                  </div>
+                  {depotVm.weaponBreakdown.length > 0 && (
+                    <div className="flex items-center gap-1 flex-wrap text-[11px] text-[#BEC9CD]">
+                      {depotVm.weaponBreakdown.slice(0, 3).map((w) => (
+                        <span
+                          key={w.kind}
+                          className="px-1.5 py-0.5 rounded bg-[#26363B] border border-white/10 text-[#F1EDE2]"
+                        >
+                          {w.label} &times;{w.count}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Conditional Modular Starship Support Checklist */}
+                {depotVm.starship.visible && (
+                  <div
+                    data-testid="modular-starship-checklist"
+                    className="rounded-xl bg-[#132229] border border-[#65B5CE]/45 p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="rim-display text-sm font-bold uppercase tracking-[0.06em] text-[#65B5CE] flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 shrink-0" />
+                        Modular Starship Support Checklist
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          depotVm.starship.allReady || depotVm.starship.launchActive
+                            ? 'bg-[#71BD88]/20 text-[#9CE3B2]'
+                            : 'bg-[#F1A543]/20 text-[#FFD08A]'
+                        }`}
+                      >
+                        {depotVm.starship.summaryText}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 text-xs rf-nums">
+                      {depotVm.starship.items.map((item) => (
+                        <div
+                          key={item.key}
+                          data-testid={`starship-check-${item.key}`}
+                          className={`rounded-lg px-2.5 py-1.5 border flex items-center justify-between gap-2 min-w-0 ${
+                            item.met
+                              ? 'bg-[#172821] border-[#71BD88]/45 text-[#F1EDE2]'
+                              : 'bg-[#11191C]/80 border-white/10 text-[#AEC0C1]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 truncate font-semibold">
+                            {item.met ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5 text-[#F1A543] shrink-0" />
+                            )}
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          <span
+                            className={`font-bold shrink-0 ${
+                              item.met ? 'text-[#71BD88]' : 'text-[#F1A543]'
+                            }`}
+                          >
+                            {item.progressText}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Colonist Roster Quick List */}

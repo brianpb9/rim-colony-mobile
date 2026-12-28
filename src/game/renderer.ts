@@ -12,7 +12,7 @@ import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } fr
 import { ColonyIndex, getColonyIndex, isTileEnclosed } from './colonyIndex';
 import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
-import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
+import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
   x: number;
@@ -1668,7 +1668,20 @@ function drawStructure(
   const cx = px + TILE_SIZE / 2;
   const cy = py + TILE_SIZE / 2;
 
-  switch (s.type) {
+  const rawStructType = s.type as string;
+  if (isShipModuleType(rawStructType)) {
+    drawShipModuleStructure(
+      ctx,
+      state,
+      tile,
+      rawStructType,
+      px,
+      py,
+      animTime,
+      lowPerf,
+      reducedMotion
+    );
+  } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
       break;
@@ -2786,54 +2799,8 @@ function drawStructure(
       ctx.fill();
       break;
     }
-    case 'ship_reactor': {
-      // Hero Centerpiece: Armored Containment Core + Copper Fins + Pulsing Concentric Plasma Coils
-      const freq = state.shipLaunch.active ? 13 : 4;
-      const pulse = reducedMotion ? 0.82 : 0.65 + Math.sin(animTime * freq) * 0.35;
-      drawBuildingShadow(ctx, px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 3, 8);
-      // Armored steel base plate
-      ctx.fillStyle = '#0f172a';
-      ctx.beginPath();
-      ctx.roundRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4, 8);
-      ctx.fill();
-      // Copper thermal radiator fins at 4 corners
-      ctx.fillStyle = '#b45309';
-      ctx.fillRect(px + 4, py + 4, 5, 5);
-      ctx.fillRect(px + TILE_SIZE - 9, py + 4, 5, 5);
-      ctx.fillRect(px + 4, py + TILE_SIZE - 9, 5, 5);
-      ctx.fillRect(px + TILE_SIZE - 9, py + TILE_SIZE - 9, 5, 5);
-      // Containment cyan energy rim
-      ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.roundRect(px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 4, 8);
-      ctx.stroke();
-      // Outer plasma halo
-      ctx.fillStyle = `rgba(34, 211, 238, ${(pulse * 0.45).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 13.5, 0, Math.PI * 2);
-      ctx.fill();
-      // Rotating reactor coil arcs
-      const rot = reducedMotion ? 0 : animTime * (state.shipLaunch.active ? 5 : 1.6);
-      ctx.strokeStyle = '#67e8f9';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 10, rot, rot + Math.PI * 0.65);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(cx, cy, 10, rot + Math.PI, rot + Math.PI * 1.65);
-      ctx.stroke();
-      // Bright radiant core
-      ctx.fillStyle = `rgba(34, 211, 238, ${pulse.toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 7.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#ecfeff';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
-      ctx.fill();
+    case 'ship_reactor':
       break;
-    }
     case 'torch': {
       const flick = reducedMotion ? 0 : Math.sin(animTime * 13 + tile.y * 1.9 + tile.x) * 1.6;
       ctx.fillStyle = 'rgba(11, 17, 20, 0.24)';
@@ -5444,7 +5411,7 @@ function drawPawnBody(
         ctx.fillStyle = '#cbd5e1';
         ctx.fillRect(-7.7, -10.5 + bob, 1.9, 3.6);
         ctx.fillRect(5.8, -10.5 + bob, 1.9, 3.6);
-      } else if ((visualLifeStage === 'child' || visualLifeStage === 'youth') && !app.hatColor) {
+      } else if ((visualLifeStage === 'child' || visualLifeStage === 'youth') && !app.hatColor && !pawn.helmet) {
         // Warm frontier peaked cap accent
         ctx.fillStyle = visualLifeStage === 'child' ? '#d97706' : '#b45309';
         ctx.strokeStyle = '#451a03';
@@ -5489,6 +5456,11 @@ function drawPawnBody(
 
     // Expressive Face synced with mood, fatigue, injury, combat & blinking
     drawPawnFace(ctx, state, pawn, app, bob, isSleeping, animTime, zoom, reducedMotion);
+
+    // Wave 23: Visible craftable colonist helmets (cloth_hood, steel_helmet, flak_helmet + masterwork glint)
+    if (pawn.helmet && !pawn.dead) {
+      drawColonistHelmet(ctx, pawn.helmet, bob, animTime, lowPerf, reducedMotion);
+    }
 
     // Subtle cold frost breath puff when shivering in freezing air
     if (visual.isColdShivering && !reducedMotion && !lowPerf && zoom >= 0.85) {
@@ -6670,11 +6642,25 @@ function collectWorldLights(
   pushStructLights(
     'ship_reactor',
     state.shipLaunch.active ? 8.5 : 7.0,
-    '56, 189, 248',
+    state.shipLaunch.active ? '251, 191, 36' : '56, 189, 248',
     state.shipLaunch.active ? 0.28 : 0.18,
     false,
-    false
+    state.shipLaunch.active
   );
+  const structTilesMap = idx.structureTiles as Record<string, Tile[] | undefined>;
+  const pushShipKeyLights = (key: string, r: number, col: string, alpha: number, warm: boolean) => {
+    const list = structTilesMap[key];
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      lights.push({ wx: (t.x + 0.5) * TILE_SIZE, wy: (t.y + 0.5) * TILE_SIZE, r: r * TILE_SIZE, haloColor: col, haloAlpha: alpha, warm });
+    }
+  };
+  if (state.shipLaunch.active) {
+    pushShipKeyLights('ship_engine', 5.2, '249, 115, 22', 0.26, true);
+  }
+  pushShipKeyLights('ship_ai_core', 3.4, '34, 211, 238', 0.16, false);
+  pushShipKeyLights('ship_casket', 2.4, '16, 185, 129', 0.12, false);
   pushStructLights(
     'research_bench',
     powered ? 3.2 : 2.0,
@@ -7035,7 +7021,7 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
       const t = row[x];
       if (t.structure) {
         const st = t.structure.type;
-        if (st === 'ship_reactor') mctx.fillStyle = '#22d3ee';
+        if (isShipModuleType(st as string)) mctx.fillStyle = '#22d3ee';
         else if (st === 'turret' || st === 'mortar') mctx.fillStyle = '#38bdf8';
         else if (st === 'campfire' || st === 'torch' || st === 'lamp') mctx.fillStyle = '#f5a642';
         else mctx.fillStyle = '#e2e8f0';
@@ -13999,7 +13985,10 @@ export type StockpileItemKind =
   | 'tools'
   | 'picks'
   | 'manual'
-  | 'sculpture';
+  | 'sculpture'
+  | 'helmet_cloth'
+  | 'helmet_steel'
+  | 'helmet_flak';
 
 export interface StockpileVisualItem {
   kind: StockpileItemKind;
@@ -14290,6 +14279,29 @@ export function computeStockpileVisualSlots(
   }
   if (distinctWeapons.length > 0) primaryQueues.push(distinctWeapons);
   if (extraWeapons.length > 0) overflowQueues.push(extraWeapons);
+
+  // (b2) Forged Helmets from state.helmetStash on indoor armory shelves
+  const helmetItems: StockpileVisualItem[] = [];
+  const helmetStash = state.helmetStash;
+  if (Array.isArray(helmetStash) && helmetStash.length > 0) {
+    const limit = Math.min(helmetStash.length, 8);
+    for (let i = 0; i < limit; i++) {
+      const h = helmetStash[i];
+      if (!h || (typeof h.condition === 'number' && h.condition <= 0)) continue;
+      const hKind: StockpileItemKind =
+        h.kind === 'flak_helmet'
+          ? 'helmet_flak'
+          : h.kind === 'steel_helmet'
+            ? 'helmet_steel'
+            : 'helmet_cloth';
+      helmetItems.push({
+        kind: hKind,
+        tint: h.quality === 'masterwork' ? '#facc15' : undefined,
+        subkind: `${h.kind}:${h.quality}`,
+      });
+    }
+  }
+  if (helmetItems.length > 0) primaryQueues.push(helmetItems);
 
   // (c) Work Gear & Padded Vests / Miner's Armor from state.wardrobe?.tools
   const gearItems: StockpileVisualItem[] = [];
@@ -14821,6 +14833,74 @@ export function drawStockpileItemSprite(
     // Chisel specular gleam
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(px - 0.6, py - 3.3, 1.1, 2.8);
+  } else if (kind === 'helmet_cloth' || kind === 'helmet_steel' || kind === 'helmet_flak') {
+    // Forged Helmet sitting on an indoor armory shelf or carried by a hauler
+    if (kind === 'helmet_cloth') {
+      // Warm woven frontier hood
+      ctx.fillStyle = '#92633e';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.arc(px, py - 0.4, 4.6, Math.PI * 0.86, Math.PI * 2.14);
+      ctx.lineTo(px + 4.8, py + 3.2);
+      ctx.lineTo(px + 2.4, py + 3.2);
+      ctx.lineTo(px + 2.4, py + 0.4);
+      ctx.lineTo(px - 2.4, py + 0.4);
+      ctx.lineTo(px - 2.4, py + 3.2);
+      ctx.lineTo(px - 4.8, py + 3.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#b07d4f';
+      ctx.beginPath();
+      ctx.arc(px - 1.0, py - 2.2, 1.9, Math.PI, Math.PI * 2);
+      ctx.fill();
+    } else if (kind === 'helmet_steel') {
+      // Brushed-steel domed frontier helmet with riveted brow rim
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.arc(px, py + 0.6, 4.7, Math.PI, Math.PI * 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(px - 1.1, py - 1.5, 2.0, Math.PI * 1.08, Math.PI * 1.92);
+      ctx.fill();
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(px - 5.2, py + 0.3, 10.4, 1.8);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(px - 3.6, py + 0.8, 1.0, 0.9);
+      ctx.fillRect(px - 0.5, py + 0.8, 1.0, 0.9);
+      ctx.fillRect(px + 2.6, py + 0.8, 1.0, 0.9);
+    } else {
+      // Tactical charcoal-slate ballistic flak helmet with amber goggle visor
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.arc(px, py + 0.4, 4.9, Math.PI * 0.94, Math.PI * 2.06);
+      ctx.lineTo(px + 5.0, py + 2.8);
+      ctx.lineTo(px - 5.0, py + 2.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px - 4.7, py - 0.8, 9.4, 2.3);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(px - 3.8, py - 0.4, 7.6, 1.5);
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(px - 3.0, py - 0.3, 2.5, 0.6);
+    }
+    if (tint === '#facc15') {
+      // Masterwork stored helmet golden glint pip
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.arc(px + 3.2, py - 3.2, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   ctx.restore();
@@ -14875,6 +14955,9 @@ function classifyStockDeliveryParcel(box: {
     if (box.goods === 'meal') return { kind: 'meal' };
   }
   const n = (box.name ?? '').toLowerCase();
+  if (/\bflak\s*helmet\b/.test(n)) return { kind: 'helmet_flak' };
+  if (/\b(steel\s*helmet|helmet)\b/.test(n)) return { kind: 'helmet_steel' };
+  if (/\bhood\b/.test(n)) return { kind: 'helmet_cloth' };
   if (/\bparka\b/.test(n)) return { kind: 'parka', tint: '#2563eb' };
   if (/\bwrap\b/.test(n)) return { kind: 'wrap', tint: '#f59e0b' };
   if (/\b(coat|jacket|cloak|garment|apparel|clothes)\b/.test(n)) return { kind: 'coat', tint: '#3b82f6' };
@@ -14930,6 +15013,9 @@ export function resolveHaulerCarryVisual(
   // 3. Active haul job without explicit carrying/parcel record (infer recognizable item from label)
   if (pawn.job?.type === 'haul') {
     const label = (pawn.job.label ?? '').toLowerCase();
+    if (/\bflak\s*helmet\b/.test(label)) return { kind: 'helmet_flak', source: 'haul_job' };
+    if (/\b(steel\s*helmet|helmet)\b/.test(label)) return { kind: 'helmet_steel', source: 'haul_job' };
+    if (/\bhood\b/.test(label)) return { kind: 'helmet_cloth', source: 'haul_job' };
     if (/\bparka\b/.test(label)) {
       return { kind: 'parka', tint: sanitizeSpriteTint(pawn.worn?.tint, '#2563eb'), source: 'haul_job' };
     }
@@ -14966,7 +15052,7 @@ export function resolveHaulerCarryVisual(
 
 /**
  * Renders the miniature recognizable carried item gripped in a hauler's hands
- * (resource bundle or folded garment / weapon / medkit / book / sculpture / tool).
+ * (resource bundle or folded garment / weapon / medkit / book / sculpture / tool / helmet).
  */
 export function drawHaulerCarryItem(
   ctx: CanvasRenderingContext2D,
@@ -14995,6 +15081,701 @@ export function drawHaulerCarryItem(
   ctx.stroke();
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 23: 2.5D Modular Starship Hull/Thrusters/Cryopods & Colonist Helmets
+// ============================================================================
+
+export type ShipModuleKind =
+  | 'ship_reactor'
+  | 'ship_beam'
+  | 'ship_engine'
+  | 'ship_ai_core'
+  | 'ship_casket';
+
+export const SHIP_MODULE_KINDS: ReadonlyArray<ShipModuleKind> = [
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
+];
+
+const SHIP_MODULE_KIND_SET = new Set<string>(SHIP_MODULE_KINDS);
+
+export function isShipModuleType(st: string | undefined | null): st is ShipModuleKind {
+  return typeof st === 'string' && SHIP_MODULE_KIND_SET.has(st);
+}
+
+function hasAdjacentShipTile(state: GameState, x: number, y: number): boolean {
+  const t = state.tiles[y]?.[x];
+  return Boolean(t?.structure && isShipModuleType(t.structure.type as string));
+}
+
+function traceRegularPolygon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  sides: number,
+  rotOffset = 0
+): void {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rotOffset + (i * Math.PI * 2) / sides;
+    const vx = cx + Math.cos(a) * radius;
+    const vy = cy + Math.sin(a) * radius;
+    if (i === 0) ctx.moveTo(vx, vy);
+    else ctx.lineTo(vx, vy);
+  }
+  ctx.closePath();
+}
+
+/**
+ * Renders any of the 5 RimWorld-inspired 2.5D Modular Starship structures:
+ * `ship_beam`, `ship_reactor`, `ship_engine`, `ship_ai_core`, `ship_casket`.
+ * Strictly deterministic (zero RNG calls, zero NaN) with graceful `lowPerf` culling.
+ */
+export function drawShipModuleStructure(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tile: Tile,
+  kind: ShipModuleKind,
+  px: number,
+  py: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const launchActive = Boolean(state.shipLaunch?.active);
+  const connN = hasAdjacentShipTile(state, tile.x, tile.y - 1);
+  const connS = hasAdjacentShipTile(state, tile.x, tile.y + 1);
+  const connW = hasAdjacentShipTile(state, tile.x - 1, tile.y);
+  const connE = hasAdjacentShipTile(state, tile.x + 1, tile.y);
+
+  ctx.save();
+
+  if (kind === 'ship_beam') {
+    // Riveted titanium structural spine truss with auto-connecting orthogonal bridge struts
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+    ctx.fillRect(px + 10, py + 11.5, 20, 20);
+    if (connN) ctx.fillRect(cx - 6, py + 1.5, 12, 16);
+    if (connS) ctx.fillRect(cx - 6, cy + 5.5, 12, 15);
+    if (connW) ctx.fillRect(px + 1, cy - 4.5, 16, 12);
+    if (connE) ctx.fillRect(cx + 4, cy - 4.5, 16, 12);
+
+    const drawStrut = (sx: number, sy: number, sw: number, sh: number, horiz: boolean) => {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.fillStyle = '#94a3b8';
+      if (horiz) {
+        ctx.fillRect(sx, sy, sw, 2.4);
+        ctx.fillRect(sx, sy + sh - 2.4, sw, 2.4);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillRect(sx, sy + 0.4, sw, 0.9);
+      } else {
+        ctx.fillRect(sx, sy, 2.4, sh);
+        ctx.fillRect(sx + sw - 2.4, sy, 2.4, sh);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillRect(sx + 0.4, sy, 0.9, sh);
+      }
+      // Diagonal truss cross-bracing
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(sx + 2, sy + 2);
+      ctx.lineTo(sx + sw - 2, sy + sh - 2);
+      ctx.moveTo(sx + sw - 2, sy + 2);
+      ctx.lineTo(sx + 2, sy + sh - 2);
+      ctx.stroke();
+      // Power conduit centerline
+      ctx.fillStyle = launchActive ? '#67e8f9' : '#0ea5e9';
+      if (horiz) ctx.fillRect(sx, sy + sh / 2 - 0.8, sw, 1.6);
+      else ctx.fillRect(sx + sw / 2 - 0.8, sy, 1.6, sh);
+    };
+
+    if (connN) drawStrut(cx - 6, py, 12, 15, false);
+    if (connS) drawStrut(cx - 6, cy + 5, 12, 15, false);
+    if (connW) drawStrut(px, cy - 6, 15, 12, true);
+    if (connE) drawStrut(cx + 5, cy - 6, 15, 12, true);
+
+    // Central riveted titanium hub node
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 10, py + 10, 20, 20, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 13, py + 13, 14, 14);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(px + 13.5, py + 13.5);
+    ctx.lineTo(px + 26.5, py + 26.5);
+    ctx.moveTo(px + 26.5, py + 13.5);
+    ctx.lineTo(px + 13.5, py + 26.5);
+    ctx.stroke();
+
+    // Titanium rivets & conduit hub node
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(px + 11.2, py + 11.2, 1.6, 1.6);
+    ctx.fillRect(px + 27.2, py + 11.2, 1.6, 1.6);
+    ctx.fillRect(px + 11.2, py + 27.2, 1.6, 1.6);
+    ctx.fillRect(px + 27.2, py + 27.2, 1.6, 1.6);
+    ctx.fillStyle = launchActive ? '#fbbf24' : '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'ship_reactor') {
+    // Central fusion core turbine with radial golden fins, metallic octagonal housing & pulsing cyan/amber plasma ring
+    drawBuildingShadow(ctx, px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 3, 8);
+    // Orthogonal docking collar stubs
+    ctx.fillStyle = '#64748b';
+    if (connN) ctx.fillRect(cx - 5, py, 10, 4);
+    if (connS) ctx.fillRect(cx - 5, py + TILE_SIZE - 4, 10, 4);
+    if (connW) ctx.fillRect(px, cy - 5, 4, 10);
+    if (connE) ctx.fillRect(px + TILE_SIZE - 4, cy - 5, 4, 10);
+
+    // Metallic octagonal containment housing
+    traceRegularPolygon(ctx, cx, cy, 18.2, 8, Math.PI / 8);
+    ctx.fillStyle = '#334155';
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    traceRegularPolygon(ctx, cx, cy, 15.6, 8, Math.PI / 8);
+    ctx.fillStyle = '#1e293b';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // 8 Radial golden cooling turbine fins
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4;
+      const cos = Math.cos(a);
+      const sin = Math.sin(a);
+      ctx.strokeStyle = i % 2 === 0 ? '#f59e0b' : '#d97706';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(cx + cos * 8.2, cy + sin * 8.2);
+      ctx.lineTo(cx + cos * 14.8, cy + sin * 14.8);
+      ctx.stroke();
+      ctx.fillStyle = '#fde68a';
+      ctx.beginPath();
+      ctx.arc(cx + cos * 14.2, cy + sin * 14.2, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Inner fusion turbine chamber
+    ctx.fillStyle = '#0c1929';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 10.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    const freq = launchActive ? 12 : 3.8;
+    const pulse = reducedMotion || lowPerf ? 0.84 : 0.65 + Math.sin(safeTime * freq + tile.x * 0.5) * 0.35;
+
+    if (!lowPerf) {
+      // Outer plasma halo + pulsing cyan/amber launch ring (culled in lowPerf)
+      ctx.fillStyle = launchActive
+        ? `rgba(251, 191, 36, ${(pulse * 0.34).toFixed(2)})`
+        : `rgba(34, 211, 238, ${(pulse * 0.32).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, launchActive ? 14.6 : 12.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      const rot = reducedMotion ? 0 : safeTime * (launchActive ? 5.2 : 1.6);
+      ctx.strokeStyle = launchActive ? '#fbbf24' : '#67e8f9';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 9.8, rot, rot + Math.PI * 0.65);
+      ctx.stroke();
+      ctx.strokeStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 9.8, rot + Math.PI, rot + Math.PI * 1.65);
+      ctx.stroke();
+    } else if (launchActive) {
+      // Compact static high-contrast amber+cyan launch ring in lowPerf
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 10.4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Containment cyan rim + radiant fusion core
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 7.6, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = `rgba(34, 211, 238, ${pulse.toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 6.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = launchActive ? '#fef08a' : '#ecfeff';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'ship_engine') {
+    // Twin brushed-steel thruster nacelles with golden heat baffles + animated deterministic plasma exhaust
+    let angle = 0; // Exhaust faces South by default (+y)
+    if (connN && !connS) angle = 0;
+    else if (connS && !connN) angle = Math.PI;
+    else if (connW && !connE) angle = -Math.PI / 2;
+    else if (connE && !connW) angle = Math.PI / 2;
+
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+
+    // Grounded thruster shadow
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+    ctx.beginPath();
+    ctx.roundRect(-15.5, -15.5, 31, 32, 4);
+    ctx.fill();
+
+    // Forward titanium bulkhead yoke
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(-16, -18, 32, 8.5, 2.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(-14.5, -16.8, 29, 2.0);
+
+    // Center hydraulic tie-bar
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-2.6, -10, 5.2, 17);
+
+    // Twin brushed-steel nacelles at x = -8.5 and x = +8.5
+    for (let i = 0; i < 2; i++) {
+      const nx = i === 0 ? -8.5 : 8.5;
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.roundRect(nx - 5.4, -12.5, 10.8, 22, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      // Brushed-steel vertical sheen + shadowed right edge
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(nx - 3.9, -11.4, 2.5, 19.6);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(nx + 2.5, -11.4, 2.2, 19.6);
+
+      // Golden thermal heat baffles
+      for (let b = 0; b < 3; b++) {
+        const by = -8.2 + b * 5.4;
+        ctx.fillStyle = '#d97706';
+        ctx.fillRect(nx - 5.2, by, 10.4, 2.3);
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(nx - 4.2, by + 0.3, 6.2, 0.9);
+      }
+
+      // Flared dark exhaust nozzle bell
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(nx - 4.2, 9.2);
+      ctx.lineTo(nx + 4.2, 9.2);
+      ctx.lineTo(nx + 5.6, 15.8);
+      ctx.lineTo(nx - 5.6, 15.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Brass nozzle collar rim
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(nx - 4.8, 8.8, 9.6, 1.8);
+
+      // Launch plasma exhaust flames
+      if (launchActive) {
+        if (!lowPerf) {
+          const flick = reducedMotion
+            ? 0.85
+            : 0.72 + Math.sin(safeTime * 18 + tile.x * 2.1 + tile.y * 1.3 + i * 1.9) * 0.28;
+          const sway = reducedMotion
+            ? 0
+            : Math.sin(safeTime * 23 + tile.x + i * 2.4) * 1.1;
+          const flameLen = 10.5 + flick * 9.0;
+
+          // Outer orange-amber thermal plume
+          ctx.fillStyle = `rgba(249, 115, 22, ${(0.76 + flick * 0.2).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.moveTo(nx - 4.9, 15.6);
+          ctx.quadraticCurveTo(nx - 4.4, 15.6 + flameLen * 0.55, nx + sway, 15.6 + flameLen);
+          ctx.quadraticCurveTo(nx + 4.4, 15.6 + flameLen * 0.55, nx + 4.9, 15.6);
+          ctx.closePath();
+          ctx.fill();
+
+          // Electric blue-cyan inner plasma jet
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.moveTo(nx - 3.2, 15.6);
+          ctx.quadraticCurveTo(nx - 2.6, 15.6 + flameLen * 0.42, nx + sway * 0.6, 15.6 + flameLen * 0.72);
+          ctx.quadraticCurveTo(nx + 2.6, 15.6 + flameLen * 0.42, nx + 3.2, 15.6);
+          ctx.closePath();
+          ctx.fill();
+
+          // White-hot core spear
+          ctx.fillStyle = '#e0f2fe';
+          ctx.beginPath();
+          ctx.ellipse(nx, 17.8, 1.9, Math.max(2.0, flameLen * 0.22), 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          // Graceful lowPerf culling: compact static nozzle ignition glow only
+          ctx.fillStyle = '#fb923c';
+          ctx.beginPath();
+          ctx.arc(nx, 15.4, 3.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(nx, 15.0, 1.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  } else if (kind === 'ship_ai_core') {
+    // Sleek hexagonal flight computer core with glowing cyan orbital sensor dish & deterministic rotating radar sweep
+    drawBuildingShadow(ctx, px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 5, 9);
+    ctx.fillStyle = '#64748b';
+    if (connN) ctx.fillRect(cx - 4.5, py, 9, 4);
+    if (connS) ctx.fillRect(cx - 4.5, py + TILE_SIZE - 4, 9, 4);
+    if (connW) ctx.fillRect(px, cy - 4.5, 4, 9);
+    if (connE) ctx.fillRect(px + TILE_SIZE - 4, cy - 4.5, 4, 9);
+
+    // Sleek hexagonal titanium computer chassis
+    traceRegularPolygon(ctx, cx, cy, 17.6, 6, 0);
+    ctx.fillStyle = '#1e293b';
+    ctx.fill();
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    traceRegularPolygon(ctx, cx, cy, 14.4, 6, 0);
+    ctx.fillStyle = '#334155';
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // Golden data-bus corner nodes at the 6 hex vertices
+    ctx.fillStyle = '#f59e0b';
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3;
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * 14.8, cy + Math.sin(a) * 14.8, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Glowing cyan orbital sensor dish
+    ctx.fillStyle = '#083344';
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 10.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(103, 232, 249, 0.42)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 6.8, 0, Math.PI * 2);
+    ctx.moveTo(cx - 10, cy);
+    ctx.lineTo(cx + 10, cy);
+    ctx.moveTo(cx, cy - 10);
+    ctx.lineTo(cx, cy + 10);
+    ctx.stroke();
+
+    // Deterministic rotating radar sweep (culled cleanly in lowPerf)
+    if (!lowPerf) {
+      const sweep = reducedMotion
+        ? -Math.PI * 0.35
+        : (safeTime * (launchActive ? 3.4 : 1.65) + tile.x * 0.7 + tile.y * 1.1) % (Math.PI * 2);
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, 10.5, sweep - 0.72, sweep);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(sweep) * 10.4, cy + Math.sin(sweep) * 10.4);
+      ctx.stroke();
+
+      // Telemetry contact blip inside sweep wake
+      ctx.fillStyle = '#a5f3fc';
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(sweep - 0.28) * 6.8, cy + Math.sin(sweep - 0.28) * 6.8, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Central orbital transceiver core
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ecfeff';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'ship_casket') {
+    // Pressurized white-titanium oval cryptosleep stasis pod with frosted glass visor & steady emerald/cyan life-support LEDs
+    drawBuildingShadow(ctx, px + 6.5, py + 3.5, TILE_SIZE - 13, TILE_SIZE - 5, 10);
+
+    // Titanium mounting cradle & docking clamps
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 9, py + 1.5, TILE_SIZE - 18, 4.5);
+    ctx.fillRect(px + 9, py + TILE_SIZE - 6, TILE_SIZE - 18, 4.5);
+    if (connW) ctx.fillRect(px, cy - 4, 8, 8);
+    if (connE) ctx.fillRect(px + TILE_SIZE - 8, cy - 4, 8, 8);
+
+    // White-titanium pressurized oval capsule shell
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(px + 7.5, py + 3.5, TILE_SIZE - 15, TILE_SIZE - 7, 11);
+    ctx.fill();
+    ctx.stroke();
+
+    // Upper white-titanium bevel highlight & pressure rib bands
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.roundRect(px + 9.2, py + 5.0, TILE_SIZE - 20.5, TILE_SIZE - 11, 8.5);
+    ctx.fill();
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(px + 8.5, py + 27.5);
+    ctx.lineTo(px + TILE_SIZE - 8.5, py + 27.5);
+    ctx.stroke();
+
+    // Frosted cyan-ice glass visor dome
+    ctx.fillStyle = '#0c4a6e';
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 15.2, 7.2, 8.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(125, 211, 252, 0.78)';
+    ctx.strokeStyle = '#bae6fd';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 15.2, 6.4, 7.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Frosted glass diagonal specular gleam
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.lineWidth = 1.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.2, py + 11.2);
+    ctx.lineTo(cx + 1.8, py + 16.0);
+    ctx.moveTo(cx - 1.4, py + 9.8);
+    ctx.lineTo(cx + 2.8, py + 13.8);
+    ctx.stroke();
+
+    // Steady emerald & cyan life-support LED status bar
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(px + 12.2, py + 29.4, 15.6, 3.6);
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(px + 13.4, py + 30.2, 3.4, 2.0);
+    ctx.fillRect(px + 18.2, py + 30.2, 3.4, 2.0);
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(px + 23.0, py + 30.2, 3.4, 2.0);
+
+    if (launchActive && !lowPerf) {
+      const cryoPulse = reducedMotion ? 0.24 : 0.16 + Math.sin(safeTime * 5 + tile.x) * 0.10;
+      ctx.fillStyle = `rgba(34, 211, 238, ${Math.max(0.05, cryoPulse).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.ellipse(cx, py + 15.2, 8.6, 10.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders a colonist's equipped Wave 22 craftable helmet cleanly on top of the head
+ * (`cloth_hood`, `steel_helmet`, `flak_helmet`) plus a deterministic golden star glint
+ * for `quality === 'masterwork'` (culled cleanly in `lowPerf`).
+ */
+export function drawColonistHelmet(
+  ctx: CanvasRenderingContext2D,
+  helmet: HelmetItem,
+  bob: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!helmet || !Number.isFinite(bob)) return;
+  if (typeof helmet.condition === 'number' && helmet.condition <= 0) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+
+  ctx.save();
+
+  if (helmet.kind === 'cloth_hood') {
+    // Warm woven frontier hood wrapping the crown and draping softly along both cheeks
+    ctx.fillStyle = '#92633e';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(0, -10.0 + bob, 9.1, Math.PI * 0.84, Math.PI * 2.16);
+    ctx.lineTo(9.0, -2.6 + bob);
+    ctx.lineTo(6.3, -2.6 + bob);
+    ctx.lineTo(6.5, -8.8 + bob);
+    ctx.arc(0, -9.8 + bob, 6.7, Math.PI * 1.94, Math.PI * 1.06, true);
+    ctx.lineTo(-6.3, -2.6 + bob);
+    ctx.lineTo(-9.0, -2.6 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Woven wool crown highlight & stitched seam
+    ctx.fillStyle = '#b07d4f';
+    ctx.beginPath();
+    ctx.arc(-1.2, -12.6 + bob, 4.6, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.fill();
+    ctx.strokeStyle = '#5c3a1e';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(0, -10.2 + bob, 7.6, Math.PI * 1.12, Math.PI * 1.88);
+    ctx.stroke();
+  } else if (helmet.kind === 'steel_helmet') {
+    // Brushed-steel domed frontier helmet with riveted brow rim
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(0, -10.4 + bob, 9.0, Math.PI * 0.94, Math.PI * 2.06);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Side temple flanges
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(-9.0, -10.6 + bob, 2.2, 3.6);
+    ctx.fillRect(6.8, -10.6 + bob, 2.2, 3.6);
+
+    // Brushed-steel dome specular sheen
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.arc(-1.8, -13.2 + bob, 4.2, Math.PI * 1.06, Math.PI * 1.94);
+    ctx.fill();
+
+    // Riveted brow rim
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(-9.5, -11.9 + bob, 19.0, 2.6, 1.1);
+    ctx.fill();
+    ctx.stroke();
+
+    // Three steel rivets across the brow band
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(-6.2, -11.1 + bob, 1.3, 1.2);
+    ctx.fillRect(-0.65, -11.1 + bob, 1.3, 1.2);
+    ctx.fillRect(4.9, -11.1 + bob, 1.3, 1.2);
+  } else if (helmet.kind === 'flak_helmet') {
+    // Tactical charcoal-slate ballistic helmet with amber goggle visor
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.arc(0, -10.4 + bob, 9.3, Math.PI * 0.90, Math.PI * 2.10);
+    ctx.lineTo(9.2, -5.8 + bob);
+    ctx.lineTo(6.9, -5.8 + bob);
+    ctx.lineTo(6.9, -9.8 + bob);
+    ctx.lineTo(-6.9, -9.8 + bob);
+    ctx.lineTo(-6.9, -5.8 + bob);
+    ctx.lineTo(-9.2, -5.8 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Sloped ballistic crown armor plate
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.arc(0, -12.6 + bob, 6.2, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.fill();
+
+    // Tactical goggle visor housing & glowing amber lens
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(-7.8, -12.3 + bob, 15.6, 3.4, 1.3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.roundRect(-6.6, -11.7 + bob, 13.2, 2.2, 0.9);
+    ctx.fill();
+
+    // Amber visor specular glare streak & side strap clips
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(-5.2, -11.4 + bob, 4.4, 0.85);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(-8.3, -11.4 + bob, 1.3, 1.6);
+    ctx.fillRect(7.0, -11.4 + bob, 1.3, 1.6);
+  }
+
+  // Subtle golden masterwork star glint when quality === 'masterwork' (animated glint culled in lowPerf)
+  if (helmet.quality === 'masterwork') {
+    if (!lowPerf) {
+      const glintScale = reducedMotion ? 1.0 : 0.78 + Math.sin(safeTime * 4.2 + bob) * 0.22;
+      const gx = 5.4;
+      const gy = -15.8 + bob;
+      const rOuter = 3.2 * glintScale;
+      const rInner = 1.1 * glintScale;
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        const r = i % 2 === 0 ? rOuter : rInner;
+        const sx = gx + Math.cos(a) * r;
+        const sy = gy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.arc(gx, gy, Math.max(0.6, 1.0 * glintScale), 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Static minimal gold crest pip in lowPerf
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(-1.4, -17.2 + bob, 2.8, 1.3);
+    }
+  }
+
+  ctx.restore();
+}
+
 
 
 

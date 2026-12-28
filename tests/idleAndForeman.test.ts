@@ -701,9 +701,9 @@ export async function runIdleAndForemanTests(): Promise<{ assertions: number; de
 
     // RC-5 & RC-6: autoEquip pickup walk drafted immediately + smg lent + dead borrower weapon recovered
     const s2 = makeFlatCamp(4212, true);
-    const [g1, g2] = s2.pawns;
+    const [g1, ...otherGuards] = s2.pawns;
     g1.weapon = 'club';
-    g2.weapon = 'pistol';
+    for (const og of otherGuards) og.weapon = 'pistol';
     g1.job = {
       type: 'move',
       targetX: 12,

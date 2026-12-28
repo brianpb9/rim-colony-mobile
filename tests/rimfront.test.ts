@@ -156,6 +156,10 @@ import { runWave22VisibleStockpileVisualsTests } from './wave22VisibleStockpileV
 import { runWave22SmartTechSocialAiTests } from './wave22SmartTechSocialAi.test';
 import { runWave22LeaderHandsFreeTests } from './wave22LeaderHandsFree.test';
 import { runWave22ApparelHelmetArmorTests } from './wave22ApparelHelmetArmor.test';
+import { runWave23ModularStarshipTests } from './wave23ModularStarship.test';
+import { runWave23StarshipHelmetVisualsTests } from './wave23StarshipHelmetVisuals.test';
+import { runWave23DepotArmorShipUiTests } from './wave23DepotArmorShipUi.test';
+import { runWave23ShipAutopilotLlmTests } from './wave23ShipAutopilotLlm.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -1138,8 +1142,16 @@ function suite8PowerReactorFlareTurrets(): string {
     }
   }
 
-  // Place Ship Reactor with 0W grid -> startShipLaunch must fail
+  // Place Ship Reactor + connected support hull with 0W grid -> startShipLaunch must fail
   s.tiles[16][24].structure = { type: 'ship_reactor', hp: 450, maxHp: 450 };
+  s.tiles[16][25].structure = { type: 'ship_beam', hp: 220, maxHp: 220 };
+  s.tiles[16][26].structure = { type: 'ship_beam', hp: 220, maxHp: 220 };
+  s.tiles[15][25].structure = { type: 'ship_engine', hp: 300, maxHp: 300 };
+  s.tiles[17][25].structure = { type: 'ship_engine', hp: 300, maxHp: 300 };
+  s.tiles[16][27].structure = { type: 'ship_ai_core', hp: 280, maxHp: 280 };
+  s.tiles[15][26].structure = { type: 'ship_casket', hp: 200, maxHp: 200 };
+  s.tiles[17][26].structure = { type: 'ship_casket', hp: 200, maxHp: 200 };
+  s.tiles[15][27].structure = { type: 'ship_casket', hp: 200, maxHp: 200 };
   s.batteryCharge = 0;
   s.weather = { type: 'clear', endsAt: 99999 };
   s.gameTime = 22.5; // 12:00 noon
@@ -5892,6 +5904,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 204 (Wave 22 Goal-Driven Civilization Tech AI, Socialization -> Eureka Breakthroughs & RimWorld Inspirations, and Leader LLM research_focus)',fn:async()=>{const r=await runWave22SmartTechSocialAiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 205 (Wave 22 True Hands-Free Autopilot — Leader Auto-Recruits Newcomers, Auto-Trades Caravans via executeTrade & Zero Blocking Chores)',fn:async()=>{const r=await runWave22LeaderHandsFreeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 206 (Wave 22 Apparel & 3-Tier Craftable Helmet Combat Armor — Quality Scaling, Headshot Mitigation, Combat Wear & Single-Custody Equip)',fn:async()=>{const r=await runWave22ApparelHelmetArmorTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 207 (Wave 23 Modular Starship & Support Systems — Structural Beams, Twin Thrusters, AI Core, Cryptosleep Caskets & Connected Hull BFS)',fn:async()=>{const r=await runWave23ModularStarshipTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 208 (Wave 23 2.5D Modular Starship Hull/Thrusters/Cryopods & Visible Colonist/Shelf Helmets — Zero Math.random, lowPerf Culling & Parity)',fn:async()=>{const r=await runWave23StarshipHelmetVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 209 (Wave 23 Colonist Combat Armor & Helmet Rack UI + Indoor Wardrobe/Armory Depot Ledger & Modular Ship Readiness Checklist)',fn:async()=>{const r=await runWave23DepotArmorShipUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 210 (Wave 23 Late-Game Autopilot Modular Starship Assembly & Leader LLM Ship/Armor/Depot Telemetry — Real Paid Hull & <=1650 Brief)',fn:async()=>{const r=await runWave23ShipAutopilotLlmTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

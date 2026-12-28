@@ -95,8 +95,38 @@ export type StructureType =
   | 'herb_bench'
   | 'irrigator'
   | 'ship_reactor'
+  | 'ship_beam'
+  | 'ship_engine'
+  | 'ship_ai_core'
+  | 'ship_casket'
   | 'wood_floor'
   | 'stone_floor';
+
+export type ShipModuleType =
+  | 'ship_reactor'
+  | 'ship_beam'
+  | 'ship_engine'
+  | 'ship_ai_core'
+  | 'ship_casket';
+
+export interface ModularShipChecklist {
+  hasReactor: boolean;
+  connectedReactors: number;
+  connectedBeams: number;
+  requiredBeams: number;
+  connectedEngines: number;
+  requiredEngines: number;
+  connectedAiCores: number;
+  requiredAiCores: number;
+  connectedCaskets: number;
+  requiredCaskets: number;
+  totalBuiltModules: number;
+  connectedModules: number;
+  detachedModules: number;
+  hullComplete: boolean;
+  missingReasons: string[];
+  reactorTile: { x: number; y: number } | null;
+}
 
 export type PrefabId = 'cabin_4x4' | 'dorm_3bed' | 'dining_hearth' | 'pillbox_def'
   | 'lantern_annex' | 'weavers_hall' | 'mill_house';

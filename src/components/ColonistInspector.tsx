@@ -37,7 +37,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { ROLE_LABELS, TRAIT_POOL, WEAPONS } from '../game/constants';
+import {
+  HELMETS,
+  HELMET_QUALITY_ARMOR_BONUS,
+  ROLE_LABELS,
+  TECH_TREE,
+  TRAIT_POOL,
+  WEAPONS,
+} from '../game/constants';
+import { coatType } from '../game/character/wardrobe';
 import { getPawnJourney, isAtCamp, hasArrived } from '../game/character/journey';
 import {
   EXPRESSION_LABELS,
@@ -45,6 +53,7 @@ import {
 } from '../game/character/expressions';
 import {
   commandRescuePawn,
+  computePawnCombatArmor,
   getPrisonerRecruitCost,
   openVisitorProfile,
   ransomPrisoner,
@@ -85,7 +94,14 @@ import {
   type RimQualityTier,
   type TrackedItem,
 } from '../game/production/itemLineage';
-import type { BodyPartSlot, GameState, Pawn } from '../game/types';
+import type {
+  BodyPartSlot,
+  GameState,
+  HelmetKind,
+  HelmetQuality,
+  Pawn,
+  ResourceType,
+} from '../game/types';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import type { ProfileTab } from './CharacterProfileModal';
 import { BODY_PART_NAMES } from './HealthBodyMapSVG';
@@ -872,6 +888,271 @@ export function buildColonistSoulSummary(state: GameState, pawn: Pawn): Colonist
   };
 }
 
+export interface ColonistArmorStashHelmetItem {
+  id: string;
+  kind: HelmetKind;
+  name: string;
+  quality: HelmetQuality;
+  qualityLabel: string;
+  conditionPct: number;
+  damaged: boolean;
+  armorPct: number;
+  headshotMitigationPct: number;
+  accuracyBonusPct: number;
+  maker: string | null;
+  craftedDay: number | null;
+  canEquip: boolean;
+}
+
+export interface ColonistHelmetCraftOption {
+  kind: HelmetKind;
+  name: string;
+  description: string;
+  armorPct: number;
+  headshotMitigationPct: number;
+  accuracyBonusPct: number;
+  cost: Partial<Record<ResourceType, number>>;
+  clothCost: number | null;
+  usingCloth: boolean;
+  costSummary: string;
+  unlocked: boolean;
+  lockedReason: string | null;
+  affordable: boolean;
+  canCraft: boolean;
+  disabledReason: string | null;
+  stashCount: number;
+}
+
+export interface ColonistArmorUiViewModel {
+  totalArmorPct: number;
+  coatLabel: string;
+  coatArmorPct: number;
+  coatConditionPct: number | null;
+  coatTattered: boolean;
+  vestLabel: string;
+  vestArmorPct: number;
+  helmetId: string | null;
+  helmetKind: HelmetKind | null;
+  helmetLabel: string;
+  helmetQuality: HelmetQuality | null;
+  helmetQualityLabel: string | null;
+  helmetConditionPct: number | null;
+  helmetDamaged: boolean;
+  helmetArmorPct: number;
+  headshotMitigationPct: number;
+  accuracyBonusPct: number;
+  stashHelmets: ColonistArmorStashHelmetItem[];
+  craftOptions: ColonistHelmetCraftOption[];
+}
+
+const HELMET_CRAFT_ORDER: readonly HelmetKind[] = ['cloth_hood', 'steel_helmet', 'flak_helmet'];
+
+function formatHelmetQualityLabel(quality: HelmetQuality): string {
+  if (quality === 'masterwork') return 'Masterwork';
+  if (quality === 'good') return 'Good';
+  return 'Normal';
+}
+
+function resolveTechDisplayName(id: string): string {
+  return TECH_TREE.find((t) => t.id === id)?.name ?? id.replace(/_/g, ' ');
+}
+
+function formatHelmetResourceLabel(res: ResourceType): string {
+  switch (res) {
+    case 'wood':
+      return 'Wood';
+    case 'steel':
+      return 'Steel';
+    case 'stone':
+      return 'Stone';
+    case 'raw_food':
+      return 'Raw Food';
+    case 'meal':
+      return 'Meals';
+    case 'medicine':
+      return 'Medicine';
+    case 'silver':
+      return 'Silver';
+  }
+}
+
+/**
+ * Pure zero-mutation view-model builder for colonist combat armor & craftable helmets.
+ * Backed by Wave 22's computePawnCombatArmor, HELMETS, and state.helmetStash.
+ * Safely handles fresh, sparse, and legacy saves without touching or mutating state.
+ */
+export function buildColonistArmorUiViewModel(
+  state: GameState,
+  pawn: Pawn
+): ColonistArmorUiViewModel {
+  const armor = computePawnCombatArmor(state, pawn);
+
+  const worn = pawn?.worn;
+  const coatConditionPct = worn ? Math.max(0, Math.min(100, Math.round(worn.condition))) : null;
+  const coatTattered = Boolean(worn && worn.condition < 50);
+  let coatLabel = 'No Coat';
+  if (worn) {
+    if (worn.condition <= 0) {
+      coatLabel = 'Worn-Out Coat';
+    } else {
+      const kind = coatType(worn);
+      coatLabel =
+        kind === 'parka' ? 'Quilted Parka' : kind === 'wrap' ? 'Sun Wrap' : 'Patch Coat';
+    }
+  }
+
+  let vestLabel = 'Unarmored';
+  if (pawn?.hasArmor) {
+    vestLabel = 'Composite Flak Vest';
+  } else if (pawn?.workGear?.kind === 'mining') {
+    vestLabel = pawn.job?.type === 'mine' ? "Miner's Armor (Mining)" : "Miner's Armor";
+  } else if (pawn?.workGear?.kind === 'vest') {
+    vestLabel = 'Padded Vest';
+  }
+
+  const wornHelmet = pawn?.helmet && HELMETS[pawn.helmet.kind] ? pawn.helmet : null;
+  const wornHelmetDef = wornHelmet ? HELMETS[wornHelmet.kind] : null;
+  const helmetConditionPct = wornHelmet
+    ? Math.max(0, Math.min(100, Math.round(wornHelmet.condition)))
+    : null;
+  const helmetDamaged = Boolean(wornHelmet && wornHelmet.condition < 50);
+
+  const isAliveColony = pawn?.faction === 'colony' && !pawn?.dead && !pawn?.awayOnExpeditionId;
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const wornByAnyPawn = new Set<string>();
+  if (Array.isArray(state?.pawns)) {
+    for (const p of state.pawns) {
+      if (p?.helmet?.id) wornByAnyPawn.add(p.helmet.id);
+    }
+  }
+
+  const rawStash = Array.isArray(state?.helmetStash) ? state.helmetStash : [];
+  const stashHelmets: ColonistArmorStashHelmetItem[] = rawStash
+    .filter((item) => Boolean(item && typeof item.id === 'string' && HELMETS[item.kind] && !wornByAnyPawn.has(item.id)))
+    .map((item) => {
+      const def = HELMETS[item.kind];
+      const condPct = Math.max(0, Math.min(100, Math.round(item.condition ?? 100)));
+      const damaged = condPct < 50;
+      const condMult = condPct <= 0 ? 0 : damaged ? 0.5 : 1;
+      const qBonus = HELMET_QUALITY_ARMOR_BONUS[item.quality] ?? 0;
+      return {
+        id: item.id,
+        kind: item.kind,
+        name: def.name,
+        quality: item.quality,
+        qualityLabel: formatHelmetQualityLabel(item.quality),
+        conditionPct: condPct,
+        damaged,
+        armorPct: Math.round((def.armorPct + qBonus) * condMult * 100) / 100,
+        headshotMitigationPct: Math.round(def.headshotMitigationPct * condMult * 100) / 100,
+        accuracyBonusPct: Math.round(def.accuracyBonus * condMult * 100),
+        maker: item.maker ?? null,
+        craftedDay: typeof item.craftedDay === 'number' ? item.craftedDay : null,
+        canEquip: isAliveColony && !campaignLocked,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.armorPct - a.armorPct ||
+        b.conditionPct - a.conditionPct ||
+        a.id.localeCompare(b.id)
+    );
+
+  const unlockedMap = state?.research?.unlocked ?? ({} as Record<string, boolean>);
+  const resources = state?.resources ?? ({} as Partial<Record<ResourceType, number>>);
+  const clothAvail = Math.floor(state?.wardrobe?.cloth ?? 0);
+
+  const craftOptions: ColonistHelmetCraftOption[] = HELMET_CRAFT_ORDER.map((kind) => {
+    const def = HELMETS[kind];
+    let unlocked = true;
+    let lockedReason: string | null = null;
+    if (def.requiresTech && !unlockedMap[def.requiresTech]) {
+      unlocked = false;
+      lockedReason = `Requires ${resolveTechDisplayName(def.requiresTech)}`;
+    } else if (
+      def.requiresAnyTech &&
+      !def.requiresAnyTech.some((techId) => Boolean(unlockedMap[techId]))
+    ) {
+      unlocked = false;
+      lockedReason = `Requires ${def.requiresAnyTech.map(resolveTechDisplayName).join(' or ')}`;
+    }
+
+    const usingCloth = Boolean(def.clothCost && clothAvail >= def.clothCost);
+    const missingEntries: string[] = [];
+    let resourcesAffordable = true;
+    for (const [resKey, qty] of Object.entries(def.cost) as Array<[ResourceType, number]>) {
+      const have = Math.floor(resources[resKey] ?? 0);
+      if (have < qty) {
+        resourcesAffordable = false;
+        missingEntries.push(`${qty} ${formatHelmetResourceLabel(resKey)}`);
+      }
+    }
+    const affordable = usingCloth || resourcesAffordable;
+    const baseCostText = (Object.entries(def.cost) as Array<[ResourceType, number]>)
+      .map(([resKey, qty]) => `${qty} ${formatHelmetResourceLabel(resKey)}`)
+      .join(' · ');
+    const costSummary = def.clothCost
+      ? usingCloth
+        ? `${def.clothCost} Cloth`
+        : `${baseCostText} or ${def.clothCost} Cloth`
+      : baseCostText;
+
+    const canCraft = !campaignLocked && unlocked && affordable;
+    const disabledReason = campaignLocked
+      ? 'Campaign ended'
+      : !unlocked
+        ? lockedReason
+        : !affordable
+          ? def.clothCost
+            ? `Need ${def.clothCost} Cloth or ${missingEntries.join(', ')}`
+            : `Need ${missingEntries.join(', ')}`
+          : null;
+
+    const stashCount = stashHelmets.filter((h) => h.kind === kind).length;
+
+    return {
+      kind,
+      name: def.name,
+      description: def.description,
+      armorPct: def.armorPct,
+      headshotMitigationPct: def.headshotMitigationPct,
+      accuracyBonusPct: Math.round(def.accuracyBonus * 100),
+      cost: { ...def.cost },
+      clothCost: def.clothCost ?? null,
+      usingCloth,
+      costSummary,
+      unlocked,
+      lockedReason,
+      affordable,
+      canCraft,
+      disabledReason,
+      stashCount,
+    };
+  });
+
+  return {
+    totalArmorPct: armor.totalArmorPct,
+    coatLabel,
+    coatArmorPct: armor.coatArmorPct,
+    coatConditionPct,
+    coatTattered,
+    vestLabel,
+    vestArmorPct: armor.vestArmorPct,
+    helmetId: wornHelmet?.id ?? null,
+    helmetKind: wornHelmet?.kind ?? null,
+    helmetLabel: wornHelmetDef ? wornHelmetDef.name : 'No Helmet',
+    helmetQuality: wornHelmet ? wornHelmet.quality : null,
+    helmetQualityLabel: wornHelmet ? formatHelmetQualityLabel(wornHelmet.quality) : null,
+    helmetConditionPct,
+    helmetDamaged,
+    helmetArmorPct: armor.helmetArmorPct,
+    headshotMitigationPct: armor.headshotMitigationPct,
+    accuracyBonusPct: Math.round(armor.combatAccuracyBonus * 100),
+    stashHelmets,
+    craftOptions,
+  };
+}
+
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   state,
   pawn,
@@ -918,6 +1199,8 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const work = isColony && !pawn.dead && !isAway ? workContext(state, pawn) : null;
   const inspectorSummary = isColony && !pawn.dead ? buildInspectorMoodAndWhySummary(state, pawn) : null;
   const soulSummary = isColony && !pawn.dead ? buildColonistSoulSummary(state, pawn) : null;
+  const armorVm =
+    isColony || pawn.faction === 'raider' ? buildColonistArmorUiViewModel(state, pawn) : null;
   const memories = isColony ? buildCoalescedTimelineMemories(pawn.memories ?? []) : [];
   const moment = memories.find(item => item.summary && item.memory.kind !== 'chat') ??
     memories.find(item => item.summary);
@@ -1746,6 +2029,111 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {/* Compact Combat Armor & Helmet Readiness Card */}
+      {armorVm && (isColony || armorVm.totalArmorPct > 0 || armorVm.helmetKind !== null) && (
+        isColony && !pawn.dead ? (
+          <button
+            type="button"
+            data-testid="inspector-armor-helmet-card"
+            onClick={() => onOpenFullProfile(pawn.id, 'gear')}
+            className="mt-1.5 w-full min-h-[44px] px-2.5 py-2 rounded-xl bg-[#182429]/90 border border-[#65B5CE]/35 hover:border-[#65B5CE]/70 text-left transition space-y-1"
+            aria-label={`Inspect ${pawn.name}'s combat armor and helmet gear`}
+          >
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span className="flex items-center gap-1.5 text-[11px] font-bold text-[#F1EDE2] min-w-0">
+                <Shield className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+                <span className="truncate">Armor &amp; Helmet</span>
+              </span>
+              <div className="flex items-center gap-1 shrink-0 rf-nums">
+                <span
+                  data-testid="inspector-armor-total"
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold leading-none ${
+                    armorVm.totalArmorPct >= 30
+                      ? 'bg-[#71BD88]/20 text-[#9CE3B2]'
+                      : armorVm.totalArmorPct > 0
+                        ? 'bg-[#65B5CE]/20 text-[#98DBEC]'
+                        : 'bg-white/10 text-[#AEC0C1]'
+                  }`}
+                >
+                  {armorVm.totalArmorPct}% Armor
+                </span>
+                {armorVm.headshotMitigationPct > 0 && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold leading-none bg-[#E8AD55]/20 text-[#FFE0A3]">
+                    -{armorVm.headshotMitigationPct}% Headshot
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[#BEC9CD] rf-nums">
+              <span className="truncate">
+                Helmet:{' '}
+                <strong className="text-[#F1EDE2]">
+                  {armorVm.helmetLabel}
+                  {armorVm.helmetQualityLabel && armorVm.helmetQuality !== 'normal'
+                    ? ` (${armorVm.helmetQualityLabel})`
+                    : ''}
+                </strong>
+                {armorVm.helmetArmorPct > 0 ? ` +${armorVm.helmetArmorPct}%` : ''}
+              </span>
+              <span className="truncate">
+                Coat: <strong className="text-[#F1EDE2]">{armorVm.coatLabel}</strong>
+                {armorVm.coatArmorPct > 0 ? ` +${armorVm.coatArmorPct}%` : ''}
+              </span>
+              {armorVm.vestArmorPct > 0 && (
+                <span className="truncate">
+                  Vest: <strong className="text-[#71BD88]">{armorVm.vestLabel}</strong> +{armorVm.vestArmorPct}%
+                </span>
+              )}
+              {armorVm.accuracyBonusPct > 0 && (
+                <span className="text-[#98DBEC] font-semibold">+{armorVm.accuracyBonusPct}% Aim</span>
+              )}
+            </div>
+
+            {(armorVm.coatTattered || (!armorVm.helmetKind && armorVm.stashHelmets.length > 0)) && (
+              <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
+                {armorVm.coatTattered && (
+                  <span
+                    data-testid="inspector-tattered-coat-warning"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F1A543]/20 border border-[#F1A543]/50 text-[#FFD08A] text-[10px] font-bold"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    Tattered Coat (&lt;50%)
+                  </span>
+                )}
+                {!armorVm.helmetKind && armorVm.stashHelmets.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/18 border border-[#65B5CE]/40 text-[#98DBEC] text-[10px] font-semibold rf-nums">
+                    {armorVm.stashHelmets.length} {armorVm.stashHelmets.length === 1 ? 'helmet' : 'helmets'} in rack
+                  </span>
+                )}
+              </div>
+            )}
+          </button>
+        ) : (
+          <div
+            data-testid="inspector-armor-helmet-card"
+            className="mt-1.5 px-2.5 py-2 rounded-xl bg-[#182429]/80 border border-white/10 space-y-1"
+          >
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span className="flex items-center gap-1.5 text-[11px] font-bold text-[#F1EDE2] min-w-0">
+                <Shield className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+                <span className="truncate">Armor &amp; Helmet</span>
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold leading-none bg-[#65B5CE]/20 text-[#98DBEC] rf-nums shrink-0">
+                {armorVm.totalArmorPct}% Armor
+              </span>
+            </div>
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[#BEC9CD] rf-nums">
+              <span>Helmet: {armorVm.helmetLabel}</span>
+              {armorVm.headshotMitigationPct > 0 && (
+                <span>-{armorVm.headshotMitigationPct}% Headshot</span>
+              )}
+              <span>Coat: {armorVm.coatLabel}</span>
+            </div>
+          </div>
+        )
       )}
 
       {/* Equipped Weapon Badge (P0-03: NO free weapon dropdown — links to Full Profile -> Gear) */}

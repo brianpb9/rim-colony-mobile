@@ -7,7 +7,12 @@ import {
   type CardinalFlank,
   type RaiderCommanderTactic,
 } from '../combat/tacticalMedicine17';
-import { getAmbientTemperature, getColonyPower } from '../engine';
+import {
+  computePawnCombatArmor,
+  getAmbientTemperature,
+  getColonyPower,
+  getModularShipChecklist,
+} from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
 import { listTrackedItems } from '../production/itemLineage';
@@ -1758,6 +1763,17 @@ export interface CivDepotSnapshot {
   weapons: number;
   growTiles: number;
   stoves: number;
+  armorAvgPct: number;
+  helmetsCount: number;
+}
+
+export interface CivShipHullSnapshot {
+  reactor: number;
+  beams: number;
+  engines: number;
+  aiCores: number;
+  caskets: number;
+  ready: boolean;
 }
 
 export interface CivilizationContext {
@@ -1779,6 +1795,7 @@ export interface CivilizationContext {
   relics: CivRelicsSnapshot;
   tech: CivTechSnapshot;
   depot: CivDepotSnapshot;
+  shipHull?: CivShipHullSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -3245,12 +3262,43 @@ export function adviserContext(s: GameState): CivilizationContext {
     (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0),
     0,
   );
+  let armorSum = 0;
+  for (const p of crew) {
+    const armor = computePawnCombatArmor(s, p);
+    armorSum += Number.isFinite(armor.totalArmorPct) ? armor.totalArmorPct : 0;
+  }
+  const armorAvgPct = crew.length > 0 ? bounded(Math.round(armorSum / crew.length), 100, 0) : 0;
+  const helmetsCount = bounded(
+    Array.isArray(s.helmetStash)
+      ? s.helmetStash.filter(h => h && typeof h.kind === 'string' && (h.condition ?? 0) > 0).length
+      : 0,
+    999,
+    0,
+  );
   const depot: CivDepotSnapshot = {
     coats: bounded(s.wardrobe?.shelf?.length ?? 0, 999, 0),
     weapons: bounded(storedWeapons, 999, 0),
     growTiles: bounded(idx.growTiles.length, 999, 0),
     stoves: bounded(counts.stove ?? 0, 99, 0),
+    armorAvgPct,
+    helmetsCount,
   };
+
+  let shipHull: CivShipHullSnapshot | undefined;
+  const anyShipTile = idx.shipModuleTiles.some(
+    t => t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct',
+  );
+  if (s.research?.unlocked?.starship || anyShipTile) {
+    const checklist = getModularShipChecklist(s);
+    shipHull = {
+      reactor: bounded(checklist.connectedReactors, 9, 0),
+      beams: bounded(checklist.connectedBeams, 99, 0),
+      engines: bounded(checklist.connectedEngines, 99, 0),
+      aiCores: bounded(checklist.connectedAiCores, 9, 0),
+      caskets: bounded(checklist.connectedCaskets, 99, 0),
+      ready: Boolean(checklist.hullComplete),
+    };
+  }
 
   const activeDir = activeCivDirector(s);
   return {
@@ -3296,6 +3344,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     relics,
     tech,
     depot,
+    ...(shipHull ? { shipHull } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -3332,7 +3381,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
   };
 
   const budget =
-    brief.civ.echo_cities.length > 0 || brief.civ.market.readyContracts.length > 0
+    brief.civ.echo_cities.length > 0 ||
+    brief.civ.market.readyContracts.length > 0 ||
+    Boolean(brief.civ.shipHull)
       ? 1650
       : 1600;
 
@@ -3560,12 +3611,6 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         topBottleneck: null,
       };
     }
-    if (JSON.stringify(brief).length > budget && brief.civ.market.headline.length > 0) {
-      brief.civ.market = {
-        ...brief.civ.market,
-        headline: '',
-      };
-    }
     if (JSON.stringify(brief).length > budget && brief.civ.culture.pendingHearing && brief.civ.culture.pendingHearing.length > 10) {
       brief.civ.culture = {
         ...brief.civ.culture,
@@ -3604,6 +3649,42 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         brief.civ.charter_edicts = restEdicts as CivCharterEdictsSnapshot;
       }
     }
+    if (JSON.stringify(brief).length > budget) {
+      const compactDepot: Record<string, number> = {};
+      for (const [k, v] of Object.entries(brief.civ.depot)) {
+        if (typeof v === 'number' && v !== 0) compactDepot[k] = v;
+      }
+      brief.civ.depot = compactDepot as unknown as CivDepotSnapshot;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.private_venues === 0) {
+      delete (brief.civ as unknown as Record<string, unknown>).private_venues;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.economy.forgedHeirlooms === 0) {
+      delete (brief.civ.economy as unknown as Record<string, unknown>).forgedHeirlooms;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.culture.activeTraditions.length === 0) {
+      delete (brief.civ.culture as unknown as Record<string, unknown>).activeTraditions;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.relics.installedIds.length === 0) {
+      delete (brief.civ.relics as unknown as Record<string, unknown>).installedIds;
+    }
+    if (
+      JSON.stringify(brief).length > budget &&
+      !brief.civ.festivals.active &&
+      brief.civ.festivals.eligible.length === 0
+    ) {
+      brief.civ.festivals = { eligible: [] } as unknown as CivFestivalsSnapshot;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.shipHull) {
+      const sh = brief.civ.shipHull;
+      const compactShip: Record<string, number | boolean> = { ready: sh.ready };
+      if (sh.reactor > 0) compactShip.reactor = sh.reactor;
+      if (sh.beams > 0) compactShip.beams = sh.beams;
+      if (sh.engines > 0) compactShip.engines = sh.engines;
+      if (sh.aiCores > 0) compactShip.aiCores = sh.aiCores;
+      if (sh.caskets > 0) compactShip.caskets = sh.caskets;
+      brief.civ.shipHull = compactShip as unknown as CivShipHullSnapshot;
+    }
     if (JSON.stringify(brief).length > budget && brief.civ.market.readyContracts.length > 0) {
       brief.civ.market = {
         ...brief.civ.market,
@@ -3611,6 +3692,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
           ...c,
           id: c.id.slice(0, 16),
         })),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.tech.nextOptions.length > 0) {
+      brief.civ.tech = {
+        ...brief.civ.tech,
+        nextOptions: [],
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.headline.length > 0) {
+      brief.civ.market = {
+        ...brief.civ.market,
+        headline: '',
       };
     }
   }
@@ -3796,7 +3889,21 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     weapons: bounded(rawDepot?.weapons ?? 0, 999, 0),
     growTiles: bounded(rawDepot?.growTiles ?? 0, 999, 0),
     stoves: bounded(rawDepot?.stoves ?? 0, 99, 0),
+    armorAvgPct: bounded(rawDepot?.armorAvgPct ?? 0, 100, 0),
+    helmetsCount: bounded(rawDepot?.helmetsCount ?? 0, 999, 0),
   };
+
+  const rawShipHull = civ.shipHull;
+  const safeShipHull: CivShipHullSnapshot | undefined = rawShipHull
+    ? {
+        reactor: bounded(rawShipHull.reactor ?? 0, 9, 0),
+        beams: bounded(rawShipHull.beams ?? 0, 99, 0),
+        engines: bounded(rawShipHull.engines ?? 0, 99, 0),
+        aiCores: bounded(rawShipHull.aiCores ?? 0, 9, 0),
+        caskets: bounded(rawShipHull.caskets ?? 0, 99, 0),
+        ready: Boolean(rawShipHull.ready),
+      }
+    : undefined;
 
   return {
     districts: {
@@ -3879,6 +3986,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     relics: safeRelics,
     tech: safeTech,
     depot: safeDepot,
+    ...(safeShipHull ? { shipHull: safeShipHull } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {

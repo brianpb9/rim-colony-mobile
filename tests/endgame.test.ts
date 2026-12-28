@@ -16,6 +16,14 @@ function launchFixture() {
   for(const t of s.tiles.flat())Object.assign(t,{natural:'none',zone:'none',designation:'none',
     structure:null,blueprint:null,terrain:'grass',fire:0});
   s.tiles[16][24].structure={type:'ship_reactor',hp:450,maxHp:450};
+  s.tiles[16][25].structure={type:'ship_beam',hp:320,maxHp:320};
+  s.tiles[16][26].structure={type:'ship_beam',hp:320,maxHp:320};
+  s.tiles[16][27].structure={type:'ship_ai_core',hp:300,maxHp:300};
+  s.tiles[15][25].structure={type:'ship_engine',hp:360,maxHp:360};
+  s.tiles[17][25].structure={type:'ship_engine',hp:360,maxHp:360};
+  s.tiles[15][26].structure={type:'ship_casket',hp:280,maxHp:280};
+  s.tiles[17][26].structure={type:'ship_casket',hp:280,maxHp:280};
+  s.tiles[15][27].structure={type:'ship_casket',hp:280,maxHp:280};
   s.tiles[16][20].structure={type:'solar_panel',hp:130,maxHp:130};
   for(const [i,p] of s.pawns.entries())Object.assign(p,{x:23.5-i,y:16.5,drafted:true,path:[],
     job:{type:'idle',label:'Idle'},bleeding:0,hp:p.maxHp,downed:false,dead:false,mentalBreakUntil:0});

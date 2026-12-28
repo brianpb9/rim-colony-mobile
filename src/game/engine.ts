@@ -69,6 +69,7 @@ import {
   TECH_TREE,
   TRADE_OFFERS,
   WEAPONS,
+  isShipModuleType,
 } from './constants';
 import { getColonyIndex, getRoomAt, isTileEnclosed, isTileIndoors, markGridDirty, type RoomKind } from './colonyIndex';
 import type { GeopoliticsLegacy17State, LodgingGuest } from './world/geopoliticsLegacy17';
@@ -140,6 +141,7 @@ import {
   HelmetItem,
   HelmetKind,
   HelmetQuality,
+  ModularShipChecklist,
   Pawn,
   PawnFaction,
   PawnJob,
@@ -849,12 +851,235 @@ function canWalkOut(s:GameState,p:Pawn) {
   return isCampColonist(p) && !isPawnAway(s,p) && !p.downed && p.hp>p.maxHp*.2 &&
     !(p.bodyParts && p.bodyParts.left_leg.hp<=0 && p.bodyParts.right_leg.hp<=0);
 }
+export const MODULAR_SHIP_REQUIREMENTS = {
+  beams: 2,
+  engines: 2,
+  aiCores: 1,
+  maxRequiredCaskets: 6,
+} as const;
+
+function isOperationalShipTile(tile: Tile | undefined): tile is Tile {
+  if (!tile || !tile.structure) return false;
+  return (
+    tile.structure.hp > 0 &&
+    tile.designation !== 'deconstruct' &&
+    !tile.fire &&
+    isShipModuleType(tile.structure.type)
+  );
+}
+
+interface HullComponentSummary {
+  reactor: Tile;
+  tiles: Tile[];
+  connectedReactors: number;
+  connectedBeams: number;
+  connectedEngines: number;
+  connectedAiCores: number;
+  connectedCaskets: number;
+  hullComplete: boolean;
+  score: number;
+}
+
+function getRequiredShipCaskets(state: GameState): number {
+  const aliveAtCampColonists = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !isPawnAway(state, p)
+  ).length;
+  return Math.max(1, Math.min(aliveAtCampColonists, MODULAR_SHIP_REQUIREMENTS.maxRequiredCaskets));
+}
+
+function scanShipHullComponent(
+  state: GameState,
+  seedReactor: Tile,
+  requiredCaskets: number,
+  visited: Set<number>
+): HullComponentSummary {
+  const w = state.width;
+  const h = state.height;
+  const tiles: Tile[] = [];
+  const queue: Tile[] = [seedReactor];
+  visited.add(seedReactor.y * w + seedReactor.x);
+
+  let connectedReactors = 0;
+  let connectedBeams = 0;
+  let connectedEngines = 0;
+  let connectedAiCores = 0;
+  let connectedCaskets = 0;
+
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    tiles.push(cur);
+    const st = cur.structure!.type;
+    if (st === 'ship_reactor') connectedReactors++;
+    else if (st === 'ship_beam') connectedBeams++;
+    else if (st === 'ship_engine') connectedEngines++;
+    else if (st === 'ship_ai_core') connectedAiCores++;
+    else if (st === 'ship_casket') connectedCaskets++;
+
+    const cx = cur.x;
+    const cy = cur.y;
+    const dirs = [
+      [cx + 1, cy],
+      [cx - 1, cy],
+      [cx, cy + 1],
+      [cx, cy - 1],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const nx = dirs[i][0];
+      const ny = dirs[i][1];
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const key = ny * w + nx;
+      if (visited.has(key)) continue;
+      const nt = state.tiles[ny]?.[nx];
+      if (!isOperationalShipTile(nt)) continue;
+      visited.add(key);
+      queue.push(nt);
+    }
+  }
+
+  const hullComplete =
+    connectedReactors >= 1 &&
+    connectedBeams >= MODULAR_SHIP_REQUIREMENTS.beams &&
+    connectedEngines >= MODULAR_SHIP_REQUIREMENTS.engines &&
+    connectedAiCores >= MODULAR_SHIP_REQUIREMENTS.aiCores &&
+    connectedCaskets >= requiredCaskets;
+
+  const score =
+    (hullComplete ? 1000 : 0) +
+    Math.min(connectedBeams, MODULAR_SHIP_REQUIREMENTS.beams) * 20 +
+    Math.min(connectedEngines, MODULAR_SHIP_REQUIREMENTS.engines) * 25 +
+    Math.min(connectedAiCores, MODULAR_SHIP_REQUIREMENTS.aiCores) * 30 +
+    Math.min(connectedCaskets, requiredCaskets) * 20 +
+    tiles.length;
+
+  return {
+    reactor: seedReactor,
+    tiles,
+    connectedReactors,
+    connectedBeams,
+    connectedEngines,
+    connectedAiCores,
+    connectedCaskets,
+    hullComplete,
+    score,
+  };
+}
+
 function crewAtHatch(s:GameState,reactor:Tile,p:Pawn) {
   const x=Math.floor(p.x),y=Math.floor(p.y), t=s.tiles[y]?.[x];
   return t && !t.fire && isTileWalkable(t) && Math.abs(x-reactor.x)+Math.abs(y-reactor.y)===1 &&
     canWalkOut(s,p) && !isResting(p) && !(p.mentalBreakUntil>s.gameTime);
 }
+
+function crewAtShipHull(s: GameState, reactor: Tile, hullTiles: Tile[], p: Pawn): boolean {
+  const x = Math.floor(p.x);
+  const y = Math.floor(p.y);
+  const t = s.tiles[y]?.[x];
+  if (!t || t.fire || !isTileWalkable(t) || !canWalkOut(s, p) || isResting(p) || p.mentalBreakUntil > s.gameTime) {
+    return false;
+  }
+  if (Math.abs(x - reactor.x) + Math.abs(y - reactor.y) === 1) return true;
+  for (let i = 0; i < hullTiles.length; i++) {
+    const ht = hullTiles[i];
+    if (ht.structure?.type === 'ship_casket' && Math.abs(x - ht.x) + Math.abs(y - ht.y) === 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findBestShipHullComponent(state: GameState): HullComponentSummary | null {
+  const idx = getColonyIndex(state);
+  const reactors = (idx.structureTiles.ship_reactor ?? []).filter(isOperationalShipTile);
+  if (!reactors.length) return null;
+  const requiredCaskets = getRequiredShipCaskets(state);
+  const visited = new Set<number>();
+  let best: HullComponentSummary | null = null;
+  for (let i = 0; i < reactors.length; i++) {
+    const r = reactors[i];
+    const key = r.y * state.width + r.x;
+    if (visited.has(key)) continue;
+    const comp = scanShipHullComponent(state, r, requiredCaskets, visited);
+    if (!best) {
+      best = comp;
+    } else if (comp.score > best.score) {
+      best = comp;
+    } else if (comp.score === best.score) {
+      const compHasCrew = state.pawns.some((p) => crewAtShipHull(state, comp.reactor, comp.tiles, p));
+      const bestHasCrew = state.pawns.some((p) => crewAtShipHull(state, best!.reactor, best!.tiles, p));
+      if (compHasCrew && !bestHasCrew) best = comp;
+    }
+  }
+  return best;
+}
+
+export function getModularShipChecklist(state: GameState): ModularShipChecklist {
+  const idx = getColonyIndex(state);
+  const operationalModules = idx.shipModuleTiles.filter(isOperationalShipTile);
+  const totalBuiltModules = operationalModules.length;
+  const requiredBeams = MODULAR_SHIP_REQUIREMENTS.beams;
+  const requiredEngines = MODULAR_SHIP_REQUIREMENTS.engines;
+  const requiredAiCores = MODULAR_SHIP_REQUIREMENTS.aiCores;
+  const requiredCaskets = getRequiredShipCaskets(state);
+  const best = findBestShipHullComponent(state);
+
+  const hasReactor = Boolean(best && best.connectedReactors >= 1);
+  const connectedReactors = best?.connectedReactors ?? 0;
+  const connectedBeams = best?.connectedBeams ?? 0;
+  const connectedEngines = best?.connectedEngines ?? 0;
+  const connectedAiCores = best?.connectedAiCores ?? 0;
+  const connectedCaskets = best?.connectedCaskets ?? 0;
+  const connectedModules = best?.tiles.length ?? 0;
+  const detachedModules = Math.max(0, totalBuiltModules - connectedModules);
+  const hullComplete = Boolean(best?.hullComplete);
+
+  const missingReasons: string[] = [];
+  if (!hasReactor) {
+    missingReasons.push('Build a Ship Reactor core (0/1)');
+  }
+  if (connectedBeams < requiredBeams) {
+    missingReasons.push(`Connect ${requiredBeams} Ship Structural Beams to the ship hull (${connectedBeams}/${requiredBeams})`);
+  }
+  if (connectedEngines < requiredEngines) {
+    missingReasons.push(`Connect ${requiredEngines} Ship Thruster Engines to the ship hull (${connectedEngines}/${requiredEngines})`);
+  }
+  if (connectedAiCores < requiredAiCores) {
+    missingReasons.push(`Connect ${requiredAiCores} Ship Computer & Sensor Core to the ship hull (${connectedAiCores}/${requiredAiCores})`);
+  }
+  if (connectedCaskets < requiredCaskets) {
+    missingReasons.push(
+      `Connect ${requiredCaskets} Ship Cryptosleep Casket${requiredCaskets === 1 ? '' : 's'} to the ship hull (${connectedCaskets}/${requiredCaskets})`
+    );
+  }
+  if (!hullComplete && detachedModules > 0) {
+    missingReasons.push(
+      `Link ${detachedModules} detached ship module${detachedModules === 1 ? '' : 's'} to the reactor hull with Structural Beams`
+    );
+  }
+
+  return {
+    hasReactor,
+    connectedReactors,
+    connectedBeams,
+    requiredBeams,
+    connectedEngines,
+    requiredEngines,
+    connectedAiCores,
+    requiredAiCores,
+    connectedCaskets,
+    requiredCaskets,
+    totalBuiltModules,
+    connectedModules,
+    detachedModules,
+    hullComplete,
+    missingReasons,
+    reactorTile: best ? { x: best.reactor.x, y: best.reactor.y } : null,
+  };
+}
+
 function launchPad(s:GameState) {
+  const best = findBestShipHullComponent(s);
+  if (best) return best.reactor;
   const pads=getColonyIndex(s).structureTiles.ship_reactor?.filter(t=>
     t.structure && t.structure.hp>0 && t.designation!=='deconstruct' && !t.fire)??[];
   return pads.find(t=>s.pawns.some(p=>crewAtHatch(s,t,p)))??pads[0];
@@ -887,17 +1112,22 @@ function landingThreat(s:GameState,pad:Tile,crew:Pawn[]) {
   return false;
 }
 export function launchStatus(s:GameState) {
-  const reactor=launchPad(s), crew=reactor?s.pawns.filter(p=>crewAtHatch(s,reactor,p)):[];
-  const waiting=s.pawns.filter(p=>p.faction==='colony'&&!p.dead&&!crew.includes(p));
-  const reason=!reactor?'Repair or extinguish the reactor.':
-    s.weather.type==='solar_flare'?'Wait for the solar flare to pass.':
-    !getColonyPower(s).powered?'Restore 200 W for the reactor.':
-    s.shipLaunch.progress<100?'Charge the reactor and defend the boarding area.':
-    s.shipLaunch.wavesSpawned<3?'Hold the reactor through three assault waves.':
-    tripsOut(s)?'Wait for the expedition and its cargo to return.':
-    !crew.length?'Draft a mobile settler and move them beside the reactor.':
-    s.pendingRaidNegotiation||landingThreat(s,reactor,crew)?'Clear the boarding area of attackers.':'';
-  return {reactor,crew,waiting,reason};
+  const checklist = getModularShipChecklist(s);
+  const hull = findBestShipHullComponent(s);
+  const reactor = hull?.reactor ?? launchPad(s);
+  const hullTiles = hull?.tiles ?? (reactor ? [reactor] : []);
+  const crew = reactor ? s.pawns.filter(p => crewAtShipHull(s, reactor, hullTiles, p)) : [];
+  const waiting = s.pawns.filter(p => p.faction === 'colony' && !p.dead && !crew.includes(p));
+  const reason = !reactor ? 'Repair or extinguish the reactor.' :
+    !checklist.hullComplete ? (checklist.missingReasons[0] ?? 'Connect all Modular Starship support systems to the reactor.') :
+    s.weather.type === 'solar_flare' ? 'Wait for the solar flare to pass.' :
+    !getColonyPower(s).powered ? 'Restore 200 W for the reactor.' :
+    s.shipLaunch.progress < 100 ? 'Charge the reactor and defend the boarding area.' :
+    s.shipLaunch.wavesSpawned < 3 ? 'Hold the reactor through three assault waves.' :
+    tripsOut(s) ? 'Wait for the expedition and its cargo to return.' :
+    !crew.length ? 'Draft a mobile settler and move them beside the reactor or a cryptosleep casket.' :
+    s.pendingRaidNegotiation || landingThreat(s, reactor, crew) ? 'Clear the boarding area of attackers.' : '';
+  return { reactor, crew, waiting, reason, checklist };
 }
 export function cancelShipLaunch(s:GameState) {
   if(!s.shipLaunch.active || s.victory || s.gameOver)return false;
@@ -908,6 +1138,16 @@ export function cancelShipLaunch(s:GameState) {
 
 export function startShipLaunch(state: GameState): boolean {
   if (state.shipLaunch.active || state.victory || state.gameOver || !launchPad(state)) return false;
+  const checklist = getModularShipChecklist(state);
+  if (!checklist.hullComplete) {
+    addAlert(
+      state,
+      'Starship Support Systems Incomplete!',
+      checklist.missingReasons[0] ?? 'Connect Structural Beams, Thruster Engines, AI Core & Cryptosleep Caskets to the Ship Reactor.',
+      'warn'
+    );
+    return false;
+  }
   if (!state.pawns.some(p=>canWalkOut(state,p))) {
     addAlert(state,'No boarding crew','At least one settler must be at camp and able to walk.','warn');
     return false;
@@ -943,7 +1183,7 @@ export function startShipLaunch(state: GameState): boolean {
   addAlert(
     state,
     'Ship Reactor Charging!',
-    'Maintain 200 W through 3 waves. Move a settler beside the reactor before boarding.',
+    'Maintain 200 W and protect your modular starship hull through 3 waves. Move a settler beside the reactor or a casket before boarding.',
     'danger'
   );
   sound.play('milestone');
@@ -1765,19 +2005,43 @@ export function getCurrentMilestone(state: GameState): {
       total: TECH_TREE.length,
     };
   }
-  if (!hasBuiltStructure(state, 'ship_reactor')) {
+  const shipChecklist = getModularShipChecklist(state);
+  if (!shipChecklist.hasReactor) {
     return {
       step: 6,
       label: 'Final: Build Ship Reactor',
-      tip: 'Build the Ship Reactor (needs 200W stable grid power) and fortify your perimeter!',
+      tip: 'Build the Ship Reactor core, then connect Structural Beams, Thrusters, AI Core & Cryptosleep Caskets!',
       done: 0,
       total: 1,
+    };
+  }
+  if (!shipChecklist.hullComplete && !state.shipLaunch.active) {
+    const totalParts =
+      1 +
+      shipChecklist.requiredBeams +
+      shipChecklist.requiredEngines +
+      shipChecklist.requiredAiCores +
+      shipChecklist.requiredCaskets;
+    const doneParts =
+      1 +
+      Math.min(shipChecklist.connectedBeams, shipChecklist.requiredBeams) +
+      Math.min(shipChecklist.connectedEngines, shipChecklist.requiredEngines) +
+      Math.min(shipChecklist.connectedAiCores, shipChecklist.requiredAiCores) +
+      Math.min(shipChecklist.connectedCaskets, shipChecklist.requiredCaskets);
+    return {
+      step: 6,
+      label: 'Final: Assemble Modular Starship',
+      tip:
+        shipChecklist.missingReasons[0] ??
+        'Connect Ship Structural Beams, Thrusters, AI Core & Cryptosleep Caskets to the Reactor.',
+      done: doneParts,
+      total: totalParts,
     };
   }
   return {
     step: 6,
     label: state.shipLaunch.active ? 'Defend Ship Launch!' : 'Activate Ship Launch!',
-    tip: 'Keep 200W grid power online and hold off 3 assault waves to escape Drift-7!',
+    tip: 'Keep 200W grid power online and defend your modular starship hull through 3 assault waves to escape Drift-7!',
     done: Math.round(state.shipLaunch.progress),
     total: 100,
   };
@@ -4916,14 +5180,29 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       );
       maybeLevelSkill(state, pawn, 'construction', 0.25, st);
       if (st === 'ship_reactor') {
+        const chk = getModularShipChecklist(state);
         addAlert(
           state,
           'Ship Reactor Built!',
-          'Ensure 200W stable grid power, then tap "Launch" when ready to defend & escape Drift-7!',
+          chk.hullComplete
+            ? 'Modular Starship hull complete! Ensure 200W stable grid power, then tap "Launch" to defend & escape Drift-7!'
+            : `Reactor online! Next: ${chk.missingReasons[0] ?? 'Connect Structural Beams, Thrusters, AI Core & Cryptosleep Caskets.'}`,
           'good',
           tx,
           ty
         );
+      } else if (isShipModuleType(st)) {
+        const chk = getModularShipChecklist(state);
+        if (chk.hullComplete) {
+          addAlert(
+            state,
+            'Modular Starship Hull Complete!',
+            'All ship support systems linked! Ensure 200W stable grid power, then tap "Launch" to escape Drift-7!',
+            'good',
+            tx,
+            ty
+          );
+        }
       }
       pawn.job = { type: 'idle', label: 'Idle' };
     }
@@ -5891,12 +6170,17 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     state.batteryCharge = 0;
   }
 
-  // Ship Launch Endgame Sequence (Requires live 200W power & pauses during Solar Flares!)
+  // Ship Launch Endgame Sequence (Requires live 200W power, complete connected ship hull & pauses during Solar Flares!)
   if (state.shipLaunch.active) {
     if (!getColonyIndex(state).structureTiles.ship_reactor?.some(t=>t.structure && t.structure.hp>0)) {
       state.shipLaunch={active:false,progress:0,nextWaveAt:0,wavesSpawned:0};
       addAlert(state, 'Ship Reactor Destroyed!', 'Rebuild the Ship Reactor to attempt launch again.', 'danger');
-    } else if (state.weather.type !== 'solar_flare' && powerState.powered && launchPad(state)) {
+    } else if (
+      state.weather.type !== 'solar_flare' &&
+      powerState.powered &&
+      launchPad(state) &&
+      getModularShipChecklist(state).hullComplete
+    ) {
       state.shipLaunch.progress = Math.min(100, state.shipLaunch.progress + dt * 1.65);
       if (state.gameTime >= state.shipLaunch.nextWaveAt && state.shipLaunch.wavesSpawned < 3) {
         state.shipLaunch.wavesSpawned += 1;

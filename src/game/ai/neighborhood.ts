@@ -1798,6 +1798,297 @@ function findIndoorShelfSite(
   return null;
 }
 
+// ============================================================================
+// Late-Game Modular Starship Assembly Helpers (Wave 23 Track 4)
+// ============================================================================
+
+export type ModularShipPart =
+  | 'ship_reactor'
+  | 'ship_beam'
+  | 'ship_engine'
+  | 'ship_ai_core'
+  | 'ship_casket';
+
+const MODULAR_SHIP_PART_SET = new Set<string>([
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
+]);
+
+export interface AutopilotShipHullProgress {
+  anchor: Point | null;
+  reactor: number;
+  beams: number;
+  engines: number;
+  aiCores: number;
+  caskets: number;
+  requiredCaskets: number;
+  connectedKeys: Set<string>;
+  connectedTiles: Array<{ x: number; y: number; type: ModularShipPart }>;
+  ready: boolean;
+}
+
+function getModularShipDef(part: ModularShipPart): (typeof STRUCTURES)[StructureType] | undefined {
+  return (STRUCTURES as Record<string, (typeof STRUCTURES)[StructureType] | undefined>)[part];
+}
+
+function isBuiltShipPartTile(t: Tile | undefined): t is Tile & { structure: { type: ModularShipPart; hp: number } } {
+  return Boolean(
+    t &&
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.fire &&
+      t.designation !== 'deconstruct' &&
+      MODULAR_SHIP_PART_SET.has(t.structure.type as string)
+  );
+}
+
+/** Pure read-only orthogonal BFS inspection of the connected Modular Starship hull anchored at built ship_reactor(s). */
+export function inspectAutopilotShipHull(s: GameState): AutopilotShipHullProgress {
+  const idx = getColonyIndex(s);
+  const campColonists = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p)).length;
+  const requiredCaskets = Math.max(1, Math.min(Math.max(1, campColonists), 6));
+  const reactors = (idx.structureTiles.ship_reactor ?? []).filter((t) => isBuiltShipPartTile(t));
+  const connectedKeys = new Set<string>();
+  const connectedTiles: Array<{ x: number; y: number; type: ModularShipPart }> = [];
+
+  let reactor = 0;
+  let beams = 0;
+  let engines = 0;
+  let aiCores = 0;
+  let caskets = 0;
+
+  if (reactors.length > 0) {
+    const queue: Tile[] = [];
+    for (const r of reactors) {
+      const k = `${r.x},${r.y}`;
+      if (!connectedKeys.has(k)) {
+        connectedKeys.add(k);
+        queue.push(r);
+      }
+    }
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      const st = cur.structure?.type as ModularShipPart;
+      connectedTiles.push({ x: cur.x, y: cur.y, type: st });
+      if (st === 'ship_reactor') reactor++;
+      else if (st === 'ship_beam') beams++;
+      else if (st === 'ship_engine') engines++;
+      else if (st === 'ship_ai_core') aiCores++;
+      else if (st === 'ship_casket') caskets++;
+
+      for (const [dx, dy] of offsets) {
+        const nx = cur.x + dx;
+        const ny = cur.y + dy;
+        const nk = `${nx},${ny}`;
+        if (connectedKeys.has(nk)) continue;
+        const nt = s.tiles[ny]?.[nx];
+        if (isBuiltShipPartTile(nt)) {
+          connectedKeys.add(nk);
+          queue.push(nt);
+        }
+      }
+    }
+  }
+
+  return {
+    anchor: reactors[0] ? { x: reactors[0].x, y: reactors[0].y } : null,
+    reactor,
+    beams,
+    engines,
+    aiCores,
+    caskets,
+    requiredCaskets,
+    connectedKeys,
+    connectedTiles,
+    ready: reactor >= 1 && beams >= 2 && engines >= 2 && aiCores >= 1 && caskets >= requiredCaskets,
+  };
+}
+
+function isOpenFlatShipGround(s: GameState, x: number, y: number, radius: number): boolean {
+  if (x < 2 || y < 2 || x >= s.width - 2 || y >= s.height - 2) return false;
+  const t = s.tiles[y]?.[x];
+  if (
+    !t ||
+    !free(t) ||
+    t.terrain === 'rich_soil' ||
+    isTileEnclosed(s, x, y) ||
+    !withinArea(s, t, radius)
+  ) {
+    return false;
+  }
+  if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) return false;
+  if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) return false;
+  if (
+    offsets.some(([dx, dy]) => {
+      const n = s.tiles[y + dy]?.[x + dx];
+      return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+    })
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function wouldSealReactorHatch(s: GameState, reactor: Point, candidate: Point): boolean {
+  if (Math.abs(candidate.x - reactor.x) + Math.abs(candidate.y - reactor.y) !== 1) return false;
+  let openHatches = 0;
+  for (const [dx, dy] of offsets) {
+    const nx = reactor.x + dx;
+    const ny = reactor.y + dy;
+    if (nx === candidate.x && ny === candidate.y) continue;
+    const nt = s.tiles[ny]?.[nx];
+    if (
+      nt &&
+      nt.terrain !== 'water' &&
+      !nt.fire &&
+      !nt.structure &&
+      !nt.blueprint &&
+      nt.natural !== 'rock' &&
+      nt.natural !== 'steel_ore'
+    ) {
+      openHatches++;
+    }
+  }
+  return openHatches < 1;
+}
+
+function findModularShipReactorSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const maxR = Math.min(radius, 20);
+
+  const searchWithPad = (minDx: number, maxDx: number, minDy: number, maxDy: number): Point | null => {
+    const candidates: Array<{ x: number; y: number; score: number }> = [];
+    for (let y = Math.max(4, home.y - maxR); y <= Math.min(s.height - 4, home.y + maxR); y++) {
+      for (let x = Math.max(4, home.x - maxR); x <= Math.min(s.width - 4, home.x + maxR); x++) {
+        const dist = Math.hypot(x - home.x, y - home.y);
+        if (dist < 4.0 || dist > maxR) continue;
+        let ok = true;
+        for (let dy = minDy; dy <= maxDy && ok; dy++) {
+          for (let dx = minDx; dx <= maxDx; dx++) {
+            if (!isOpenFlatShipGround(s, x + dx, y + dy, radius)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok) continue;
+        candidates.push({ x, y, score: Math.abs(dist - 8.5) + dist * 0.15 });
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score);
+    for (const c of candidates.slice(0, 14)) {
+      if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+        return { x: c.x, y: c.y };
+      }
+    }
+    return null;
+  };
+
+  // Prefer a full 5x7 open flat pad (3x5 modular ship silhouette + 1-tile walk clearance all around),
+  // then a 3x5 core pad, then a compact site with open orthogonal neighbors.
+  return (
+    searchWithPad(-2, 2, -4, 2) ??
+    searchWithPad(-1, 1, -3, 1) ??
+    searchWithPad(-1, 1, -1, 1)
+  );
+}
+
+const MODULAR_SHIP_PREFERRED_OFFSETS: Record<Exclude<ModularShipPart, 'ship_reactor'>, ReadonlyArray<readonly [number, number]>> = {
+  // Spine north & south of central reactor, keeping (-1,0) and (+1,0) open as walkable boarding hatches.
+  ship_beam: [
+    [0, -1],
+    [0, 1],
+    [0, -2],
+    [0, 2],
+  ],
+  // Twin thrusters flanking the aft spine beam.
+  ship_engine: [
+    [-1, 1],
+    [1, 1],
+    [-1, 2],
+    [1, 2],
+    [0, 2],
+  ],
+  // Forward nose flight computer & sensor dish connected to the forward beam.
+  ship_ai_core: [
+    [0, -2],
+    [0, -3],
+    [0, 2],
+  ],
+  // Up to 6 cryptosleep stasis pods flanking the forward spine & AI core (leaving reactor E/W hatches open).
+  ship_casket: [
+    [-1, -1],
+    [1, -1],
+    [-1, -2],
+    [1, -2],
+    [-1, -3],
+    [1, -3],
+    [-2, -1],
+    [2, -1],
+  ],
+};
+
+function findConnectedShipModuleSite(
+  s: GameState,
+  hull: AutopilotShipHullProgress,
+  part: Exclude<ModularShipPart, 'ship_reactor'>,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  if (!hull.anchor) return null;
+  const reactor = hull.anchor;
+  const isAdjacentToHull = (x: number, y: number): boolean =>
+    offsets.some(([dx, dy]) => hull.connectedKeys.has(`${x + dx},${y + dy}`));
+
+  const isEligible = (x: number, y: number): boolean =>
+    isOpenFlatShipGround(s, x, y, radius) &&
+    isAdjacentToHull(x, y) &&
+    !wouldSealReactorHatch(s, reactor, { x, y }) &&
+    canColonyReach(s, builder.x, builder.y, x, y, true);
+
+  // 1. Try symmetric RimWorld-style hull silhouette offsets first.
+  for (const [dx, dy] of MODULAR_SHIP_PREFERRED_OFFSETS[part]) {
+    const x = reactor.x + dx;
+    const y = reactor.y + dy;
+    if (isEligible(x, y)) return { x, y };
+  }
+
+  // 2. Fallback: any valid flat outdoor tile orthogonally adjacent to the already-built connected hull.
+  const seen = new Set<string>();
+  const fallback: Array<{ x: number; y: number; score: number }> = [];
+  for (const tile of hull.connectedTiles) {
+    for (const [dx, dy] of offsets) {
+      const nx = tile.x + dx;
+      const ny = tile.y + dy;
+      const key = `${nx},${ny}`;
+      if (seen.has(key) || hull.connectedKeys.has(key)) continue;
+      seen.add(key);
+      if (!isOpenFlatShipGround(s, nx, ny, radius) || wouldSealReactorHatch(s, reactor, { x: nx, y: ny })) {
+        continue;
+      }
+      const prefersBeam = part !== 'ship_beam' && tile.type === 'ship_beam' ? 0 : 1.5;
+      const prefersReactor = part === 'ship_beam' && tile.type === 'ship_reactor' ? 0 : 1.5;
+      const dist = Math.hypot(nx - reactor.x, ny - reactor.y);
+      fallback.push({ x: nx, y: ny, score: prefersBeam + prefersReactor + dist * 0.5 });
+    }
+  }
+  fallback.sort((a, b) => a.score - b.score);
+  for (const c of fallback.slice(0, 16)) {
+    if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
 /**
  * District 3 — Stone Fortification: finds a 2-tile fireproof stone_wall defensive barricade
  * along an outer camp approach (leaving wide walking aisles on all sides).
@@ -2480,8 +2771,6 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   ) {
     return false;
   }
-  if (milestoneYieldActive(s)) return false;
-
   const builder = residents
     .filter(
       (p) =>
@@ -2493,6 +2782,130 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     )
     .sort((a, b) => b.skills.construction - a.skills.construction)[0];
   if (!builder) return false;
+
+  // Late-Game Autopilot Modular Starship Assembly (Wave 23 Track 4):
+  // Runs ONLY after `starship` tech is unlocked, core production/social/indoor depot halls exist,
+  // and the colony holds strong reserves (steel >= 80, wood >= 60, stone >= 40, no active raid).
+  // Never interferes with Day 1-14 districts or early-colony milestone yield!
+  if (
+    s.research.unlocked.starship &&
+    !s.shipLaunch?.active &&
+    !s.victory &&
+    !s.gameOver &&
+    goalDelegated(s, 'dorm') &&
+    goalDelegated(s, 'table') &&
+    s.resources.steel >= 80 &&
+    s.resources.wood >= 60 &&
+    s.resources.stone >= 40
+  ) {
+    const irrigatorBlocking =
+      Boolean(s.milestones?.irrigator && !s.milestones.irrigator.done) ||
+      (Boolean(s.research.unlocked.irrigation) &&
+        !(c.irrigator ?? 0) &&
+        Boolean(s.autopilot?.enabled) &&
+        (c.solar_panel ?? 0) > 0 &&
+        (c.battery ?? 0) > 0 &&
+        idx.growTiles.length >= 4);
+    const milestoneReactorPending = Boolean(s.milestones?.ship_reactor && !s.milestones.ship_reactor.done);
+    if (!irrigatorBlocking && !milestoneReactorPending) {
+      const shipRooms = analyzeAllRooms(s);
+      const hasCoreProd =
+        idx.productionStationCount >= 2 ||
+        shipRooms.some(
+          (r) =>
+            r.area >= 9 &&
+            (r.dynamicFunction === 'production_hall' ||
+              r.baseKind === 'workshop' ||
+              r.dynamicFunction === 'workshop')
+        );
+      const hasSocialVenue =
+        (c.tavern_bar ?? 0) > 0 || (c.hearth_cafe ?? 0) > 0 || (c.game_hall ?? 0) > 0;
+      if (hasCoreProd && hasSocialVenue && hasIndoorSupplyDepot(s)) {
+        const hull = inspectAutopilotShipHull(s);
+        if (!hull.ready) {
+          let nextPart: ModularShipPart | null = null;
+          let stepKey = '';
+          let label = '';
+          let why = '';
+          if (hull.reactor < 1) {
+            nextPart = 'ship_reactor';
+            stepKey = 'ship_reactor';
+            label = 'Ship Reactor Core';
+            why = 'Endgame Modular Starship: anchor the central fusion reactor on open flat ground.';
+          } else if (hull.beams < 2) {
+            nextPart = 'ship_beam';
+            stepKey = `ship_beam_${hull.beams + 1}`;
+            label = 'Ship Structural Beam';
+            why = 'Endgame Modular Starship: extend the orthogonal structural spine from the reactor.';
+          } else if (hull.engines < 2) {
+            nextPart = 'ship_engine';
+            stepKey = `ship_engine_${hull.engines + 1}`;
+            label = 'Ship Thruster Engine';
+            why = 'Endgame Modular Starship: attach an orbital thruster nacelle to the connected hull.';
+          } else if (hull.aiCores < 1) {
+            nextPart = 'ship_ai_core';
+            stepKey = 'ship_ai_core_1';
+            label = 'Ship Computer & Sensor Core';
+            why = 'Endgame Modular Starship: install the orbital flight computer and sensor core on the hull.';
+          } else if (hull.caskets < hull.requiredCaskets) {
+            nextPart = 'ship_casket';
+            stepKey = `ship_casket_${hull.caskets + 1}`;
+            label = 'Ship Cryptosleep Casket';
+            why = 'Endgame Modular Starship: connect a pressurized cryptosleep stasis pod to the hull.';
+          }
+
+          if (nextPart && !ledger.vetoedKeys.has(stepKey)) {
+            const def = getModularShipDef(nextPart);
+            if (def) {
+              const needWood = Math.max(60, (def.cost.wood ?? 0) + pol.reserve);
+              const needSteel = Math.max(80, def.cost.steel ?? 0);
+              const needStone = Math.max(40, def.cost.stone ?? 0);
+              if (
+                s.resources.wood >= needWood &&
+                s.resources.steel >= needSteel &&
+                s.resources.stone >= needStone
+              ) {
+                const site =
+                  nextPart === 'ship_reactor'
+                    ? findModularShipReactorSite(s, pol.radius, builder)
+                    : findConnectedShipModuleSite(s, hull, nextPart, pol.radius, builder);
+                if (
+                  site &&
+                  applyToolAtTile(s, site.x, site.y, { category: 'build', structure: nextPart as StructureType }, true)
+                ) {
+                  const orderId = `civ-${stepKey}-${++ledger.serial}`;
+                  s.tiles[site.y][site.x].blueprint!.projectId = orderId;
+                  civDemandCache.delete(s);
+                  const decision = emitLiving(s, {
+                    kind: 'decision',
+                    actor: builder.id,
+                    plan: orderId,
+                    action: 'build',
+                    choice: label,
+                    text: `Assembling ${label.toLowerCase()} for the modular starship.`,
+                    why,
+                    x: site.x,
+                    y: site.y,
+                  });
+                  ledger.active = {
+                    id: orderId,
+                    key: stepKey,
+                    label,
+                    orders: [{ x: site.x, y: site.y, structure: nextPart as StructureType }],
+                    decision,
+                    createdAt: s.gameTime,
+                  };
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (milestoneYieldActive(s)) return false;
 
   const power = getColonyPower(s);
   const woodReserve = Math.max(pol.reserve, 25);

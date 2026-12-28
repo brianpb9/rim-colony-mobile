@@ -53,6 +53,7 @@ export interface ColonyIndex {
   height: number;
   structureCounts: Partial<Record<StructureType, number>>;
   structureTiles: Partial<Record<StructureType, Tile[]>>;
+  shipModuleTiles: Tile[];
   workshopCount: number;
   productionStationCount: number;
   workshopTiles: Tile[];
@@ -131,6 +132,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   const h = state.height;
   const structureCounts: Partial<Record<StructureType, number>> = {};
   const structureTiles: Partial<Record<StructureType, Tile[]>> = {};
+  const shipModuleTiles: Tile[] = [];
   const workshopTiles: Tile[] = [];
   const entertainmentTiles: Tile[] = [];
   const socialVenueTiles: Tile[] = [];
@@ -172,6 +174,15 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           structureTiles[st] = arr;
         }
         arr.push(t);
+        if (
+          st === 'ship_reactor' ||
+          st === 'ship_beam' ||
+          st === 'ship_engine' ||
+          st === 'ship_ai_core' ||
+          st === 'ship_casket'
+        ) {
+          shipModuleTiles.push(t);
+        }
         if (
           st === 'forge' ||
           st === 'mill' ||
@@ -347,9 +358,19 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             hasHeat = true;
           } else if (st === 'cooler') {
             hasCooler = true;
-          } else if (st === 'battery' || st === 'solar_panel' || st === 'ship_reactor') {
+          } else if (
+            st === 'battery' ||
+            st === 'solar_panel' ||
+            st === 'ship_reactor' ||
+            st === 'ship_beam' ||
+            st === 'ship_engine' ||
+            st === 'ship_ai_core' ||
+            st === 'ship_casket'
+          ) {
             powerUtility++;
-            if (st === 'ship_reactor') hasLight = true;
+            if (st === 'ship_reactor' || st === 'ship_engine' || st === 'ship_ai_core' || st === 'ship_casket') {
+              hasLight = true;
+            }
           }
           if (tile.structure.quality === 'masterwork') masterworks++;
         }
@@ -469,6 +490,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     height: h,
     structureCounts,
     structureTiles,
+    shipModuleTiles,
     workshopCount: workshopTiles.length,
     productionStationCount,
     workshopTiles,

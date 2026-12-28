@@ -341,6 +341,14 @@ export function runWave20LiveCultureRelicsTests(): { assertions: number; detail:
       put(5, 0, 'turret');
       put(6, 0, 'heater');
       put(7, 0, 'ship_reactor');
+      put(8, 0, 'ship_beam');
+      put(9, 0, 'ship_beam');
+      put(10, 0, 'ship_ai_core');
+      put(8, -1, 'ship_engine');
+      put(8, 1, 'ship_engine');
+      put(9, -1, 'ship_casket');
+      put(9, 1, 'ship_casket');
+      put(10, -1, 'ship_casket');
       target.research.unlocked.starship = true;
       markGridDirty(target);
     }
