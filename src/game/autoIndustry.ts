@@ -24,6 +24,9 @@ import {
   getColonyPower,
   isElectricMachineStructure,
   repairBrokenMachine,
+  sculptArtAtBench,
+  smeltSlagAtSmelter,
+  synthesizeMedicineAtDrugLab,
 } from './engine';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
@@ -106,6 +109,9 @@ const reviews=new WeakMap<GameState,Review>();
 const gearMaintenanceCooldown=new WeakMap<GameState,number>();
 const machineFabricateCooldown=new WeakMap<GameState,number>();
 const machineRefineCooldown=new WeakMap<GameState,number>();
+const machineDrugLabCooldown=new WeakMap<GameState,number>();
+const machineSmelterCooldown=new WeakMap<GameState,number>();
+const machineArtBenchCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -142,6 +148,9 @@ export function releaseIndustry(s:GameState) {
   gearMaintenanceCooldown.delete(s);
   machineFabricateCooldown.delete(s);
   machineRefineCooldown.delete(s);
+  machineDrugLabCooldown.delete(s);
+  machineSmelterCooldown.delete(s);
+  machineArtBenchCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -1046,9 +1055,25 @@ export const AUTO_FABRICATE_STEEL_MIN = 85;
 export const AUTO_REFINE_CHEMFUEL_TARGET = 12;
 export const AUTO_REFINE_WOOD_MIN = 95;
 
+export const AUTO_SYNTH_MED_COOLDOWN_SEC = 30;
+export const AUTO_SYNTH_MED_TARGET = 6;
+export const AUTO_SYNTH_MED_RAW_FOOD_MIN = 28;
+export const AUTO_SYNTH_MED_WOOD_MIN = 45;
+export const AUTO_SYNTH_MED_SILVER_MIN = 30;
+
+export const AUTO_SMELT_SLAG_COOLDOWN_SEC = 25;
+export const AUTO_SMELT_SLAG_STEEL_TARGET = 45;
+export const AUTO_SMELT_SLAG_STONE_MIN = 34;
+export const AUTO_SMELT_SLAG_WOOD_MIN = 35;
+
+export const AUTO_SCULPT_ART_COOLDOWN_SEC = 45;
+export const AUTO_SCULPT_ART_MAX_SCULPTURES = 4;
+export const AUTO_SCULPT_ART_STONE_MIN = 85;
+export const AUTO_SCULPT_ART_WOOD_MIN = 75;
+
 export interface AutoMachineMaintenanceResult {
   acted: boolean;
-  kind?: 'repair' | 'fabricate' | 'refine';
+  kind?: 'repair' | 'fabricate' | 'refine' | 'synthesize_medicine' | 'smelt_slag' | 'sculpt_art';
   x?: number;
   y?: number;
   structure?: StructureType;
@@ -1057,18 +1082,28 @@ export interface AutoMachineMaintenanceResult {
 }
 
 /**
- * Wave 27 Track 3 — Autonomous Electric Machine Maintenance & Industrial Crafting:
+ * Wave 27/28 Track 3 — Autonomous Machine Maintenance & Late-Game Industrial Crafting:
  * Runs ONLY when Hands-Free Autopilot is active (`handsFreeActive(s)` and `s.autopilot?.enabled === true`)
- * under safe camp conditions. Spends 100% real costs (ZERO freebies):
+ * and no trader care session is active (`s.care?.active?.kind !== 'trader'`) under safe camp conditions.
+ * Spends 100% real costs (ZERO freebies):
  * 1. Repairs a broken-down electric machine using 1 real Component via `repairBrokenMachine`.
  * 2. Fabricates 1 Component at an operational powered `fabrication_bench` when `component < 4`,
- *    `steel >= 85`, and `weaponQueue(s).length === 0` (preserving Suite 110 steel shield) on bounded cooldown.
+ *    `steel >= 85`, and `weaponQueue(s).length === 0` (preserving Suite 110 steel shield) on bounded 20s cooldown.
  * 3. Refines Chemfuel from wood at an operational powered `biofuel_refinery` when `chemfuel < 12`
- *    and `wood >= 95` on bounded cooldown.
+ *    and `wood >= 95` on bounded 20s cooldown.
+ * 4. Synthesizes Medicine at an operational non-electric `drug_lab` when `medicine < 6`,
+ *    `raw_food >= 28`, `wood >= 45`, `silver >= 30` on bounded 30s cooldown.
+ * 5. Smelts slag into Steel at an operational powered `!brokenDown` `electric_smelter` when `steel < 45`,
+ *    `stone >= 34`, `wood >= 35` on bounded 25s cooldown.
+ * 6. Sculpts Frontier Art at an operational non-electric `art_bench` when `(sculptures?.length ?? 0) < 4`,
+ *    `stone >= 85`, `wood >= 75`, and `weaponQueue(s).length === 0` (Suite 110 shield) on bounded 45s cooldown.
  */
 export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaintenanceResult {
   if (s.gameOver || s.victory) {
     return { acted: false, reason: 'game_ended' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
   }
   if (!permitted(s) || unsafe(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
@@ -1081,6 +1116,14 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   }
 
   const idx = getColonyIndex(s);
+  const isOperationalTile = (t: Tile): boolean =>
+    Boolean(
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+    );
 
   // 1. Autonomous Electric Machine Breakdown Repair (1 real Component debit, zero freebies)
   if ((s.resources.component ?? 0) >= 1 && idx.brokenMachineTiles.length > 0) {
@@ -1111,19 +1154,10 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   }
 
   const gridPowered = s.weather.type !== 'solar_flare' && getColonyPower(s).powered;
-  if (!gridPowered) {
-    return { acted: false, reason: 'unpowered' };
-  }
 
   // 2. Autonomous Component Fabrication at operational powered fabrication_bench
-  const hasOperationalFabBench = (idx.structureTiles.fabrication_bench ?? []).some(
-    (t) =>
-      t.structure &&
-      t.structure.hp > 0 &&
-      !t.structure.brokenDown &&
-      !t.fire &&
-      t.designation !== 'deconstruct'
-  );
+  const hasOperationalFabBench =
+    gridPowered && (idx.structureTiles.fabrication_bench ?? []).some(isOperationalTile);
   if (
     hasOperationalFabBench &&
     s.gameTime >= (machineFabricateCooldown.get(s) ?? -Infinity) &&
@@ -1144,14 +1178,8 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   }
 
   // 3. Autonomous Chemfuel Refining at operational powered biofuel_refinery
-  const hasOperationalRefinery = (idx.structureTiles.biofuel_refinery ?? []).some(
-    (t) =>
-      t.structure &&
-      t.structure.hp > 0 &&
-      !t.structure.brokenDown &&
-      !t.fire &&
-      t.designation !== 'deconstruct'
-  );
+  const hasOperationalRefinery =
+    gridPowered && (idx.structureTiles.biofuel_refinery ?? []).some(isOperationalTile);
   if (
     hasOperationalRefinery &&
     s.gameTime >= (machineRefineCooldown.get(s) ?? -Infinity) &&
@@ -1170,7 +1198,73 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
     }
   }
 
-  return { acted: false, reason: 'nothing_needed_or_buffered' };
+  // 4. Autonomous Medicine Synthesis at operational non-electric drug_lab (30s bounded cooldown)
+  const hasOperationalDrugLab = (idx.structureTiles.drug_lab ?? []).some(isOperationalTile);
+  if (
+    hasOperationalDrugLab &&
+    s.gameTime >= (machineDrugLabCooldown.get(s) ?? -Infinity) &&
+    s.resources.medicine < AUTO_SYNTH_MED_TARGET &&
+    s.resources.raw_food >= AUTO_SYNTH_MED_RAW_FOOD_MIN &&
+    s.resources.wood >= AUTO_SYNTH_MED_WOOD_MIN &&
+    s.resources.silver >= AUTO_SYNTH_MED_SILVER_MIN
+  ) {
+    const medRes = synthesizeMedicineAtDrugLab(s);
+    if (medRes.ok) {
+      machineDrugLabCooldown.set(s, s.gameTime + AUTO_SYNTH_MED_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'synthesize_medicine',
+        structure: 'drug_lab',
+        produced: medRes.medicineProduced,
+      };
+    }
+  }
+
+  // 5. Autonomous Slag Smelting at operational powered !brokenDown electric_smelter (25s bounded cooldown)
+  const hasOperationalSmelter =
+    gridPowered && (idx.structureTiles.electric_smelter ?? []).some(isOperationalTile);
+  if (
+    hasOperationalSmelter &&
+    s.gameTime >= (machineSmelterCooldown.get(s) ?? -Infinity) &&
+    s.resources.steel < AUTO_SMELT_SLAG_STEEL_TARGET &&
+    s.resources.stone >= AUTO_SMELT_SLAG_STONE_MIN &&
+    s.resources.wood >= AUTO_SMELT_SLAG_WOOD_MIN
+  ) {
+    const smeltRes = smeltSlagAtSmelter(s);
+    if (smeltRes.ok) {
+      machineSmelterCooldown.set(s, s.gameTime + AUTO_SMELT_SLAG_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'smelt_slag',
+        structure: 'electric_smelter',
+        produced: smeltRes.steelGained,
+      };
+    }
+  }
+
+  // 6. Autonomous Frontier Sculpting at operational non-electric art_bench (45s bounded cooldown, Suite 110 shield)
+  const hasOperationalArtBench = (idx.structureTiles.art_bench ?? []).some(isOperationalTile);
+  if (
+    hasOperationalArtBench &&
+    s.gameTime >= (machineArtBenchCooldown.get(s) ?? -Infinity) &&
+    (s.sculptures?.length ?? 0) < AUTO_SCULPT_ART_MAX_SCULPTURES &&
+    s.resources.stone >= AUTO_SCULPT_ART_STONE_MIN &&
+    s.resources.wood >= AUTO_SCULPT_ART_WOOD_MIN &&
+    weaponQueue(s).length === 0
+  ) {
+    const artRes = sculptArtAtBench(s);
+    if (artRes.ok) {
+      machineArtBenchCooldown.set(s, s.gameTime + AUTO_SCULPT_ART_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'sculpt_art',
+        structure: 'art_bench',
+        produced: 1,
+      };
+    }
+  }
+
+  return { acted: false, reason: gridPowered ? 'nothing_needed_or_buffered' : 'unpowered' };
 }
 
 export function stepAutoIndustry(s:GameState) {
@@ -1210,7 +1304,13 @@ export function stepAutoIndustry(s:GameState) {
       ? 'Repaired broken electric machine using 1 Component.'
       : machineMaint.kind==='fabricate'
         ? 'Fabricated 1 Component at the Fabrication Bench.'
-        : 'Refined Chemfuel from surplus timber at the Biofuel Refinery.';
+        : machineMaint.kind==='refine'
+          ? 'Refined Chemfuel from surplus timber at the Biofuel Refinery.'
+          : machineMaint.kind==='synthesize_medicine'
+            ? 'Synthesized field Medicine at the Drug Lab.'
+            : machineMaint.kind==='smelt_slag'
+              ? 'Smelted slag into Steel at the Electric Smelter.'
+              : 'Carved a Frontier Sculpture at the Art Bench.';
   }
   const gearMaint=stepAutonomousGearMaintenance(s);
   if(gearMaint.acted){

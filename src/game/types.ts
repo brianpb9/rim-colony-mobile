@@ -104,6 +104,11 @@ export type StructureType =
   | 'hydroponics_basin'
   | 'biofuel_refinery'
   | 'fabrication_bench'
+  | 'electric_smelter'
+  | 'deep_drill'
+  | 'drug_lab'
+  | 'art_bench'
+  | 'sun_lamp'
   | 'ship_reactor'
   | 'ship_beam'
   | 'ship_engine'
@@ -181,6 +186,18 @@ export type WeaponType =
   | 'rifle'
   | 'smg'
   | 'charge_rifle';
+
+export type WeaponId = WeaponType;
+
+export interface FrontierSculpture {
+  id: string;
+  title: string;
+  artist: string;
+  quality: 'normal' | 'good' | 'excellent' | 'masterwork';
+  beauty: number;
+  silverValue: number;
+  createdDay: number;
+}
 
 export type HelmetKind = 'cloth_hood' | 'steel_helmet' | 'flak_helmet';
 export type HelmetQuality = 'normal' | 'good' | 'masterwork';
@@ -1219,6 +1236,12 @@ export interface GameState {
   lastBreakdownAt?: number;
   lastAleBrewAt?: number;
   hydroponicsProgress?: number;
+  sculptures?: FrontierSculpture[];
+  deepDrillAccumulator?: number;
+  smelterCooldownUntil?: number;
+  drugLabCooldownUntil?: number;
+  artBenchCooldownUntil?: number;
+  deepDrillManualCooldownUntil?: number;
   gameTime: number;
   day: number;
   hour: number;

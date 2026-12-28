@@ -52,6 +52,7 @@ import { readyToHarvest } from './harvest';
 import { stepDeerShelter } from './story/deerShelter';
 import { isResting, planRest, prepareRestRoute, restJobLabel, tryRestAt } from './character/rest';
 import {
+  BASE_UNIT_PRICES,
   COAT_ARMOR_PCT,
   COLONY_EDICTS,
   DEFAULT_TRADER_SILVER,
@@ -137,6 +138,7 @@ import {
   CombatArmorBreakdown,
   EdictId,
   ExtendedResourceType,
+  FrontierSculpture,
   GameAlert,
   GameState,
   HelmetItem,
@@ -157,6 +159,7 @@ import {
   TechId,
   Tile,
   UndoBuildAction,
+  WeaponId,
   WeaponType,
 } from './types';
 
@@ -1203,6 +1206,15 @@ export function countBuiltStructure(state: GameState, type: string): number {
   return idx.structureCounts[type as StructureType] ?? 0;
 }
 
+/**
+ * Authentic RimWorld Sun Lamp schedule:
+ * Active ONLY during daytime growing hours [06:00, 20:00); sleeps at 0W overnight.
+ */
+export function isSunLampActiveHour(state: Pick<GameState, 'hour'>): boolean {
+  const h = state.hour;
+  return typeof h === 'number' && Number.isFinite(h) && h >= 6 && h < 20;
+}
+
 export function getColonyPower(state: GameState, startingStove?: Tile): {
   generated: number;
   demand: number;
@@ -1223,6 +1235,9 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
   const hydroponicsCount = operationalCount('hydroponics_basin');
   const biofuelRefineryCount = operationalCount('biofuel_refinery');
   const fabricationBenchCount = operationalCount('fabrication_bench');
+  const electricSmelterCount = operationalCount('electric_smelter');
+  const deepDrillCount = operationalCount('deep_drill');
+  const activeSunLampCount = isSunLampActiveHour(state) ? operationalCount('sun_lamp') : 0;
   const demand =
     stoveDemand(state, idx.structureTiles.stove, startingStove) +
     (c.turret ?? 0) * 150 +
@@ -1236,6 +1251,9 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
     hydroponicsCount * 70 +
     biofuelRefineryCount * 170 +
     fabricationBenchCount * 250 +
+    electricSmelterCount * 175 +
+    deepDrillCount * 200 +
+    activeSunLampCount * 350 +
     reactorDemand;
   const batteries = c.battery ?? 0;
   const maxWh = batteries * 600;
@@ -1502,15 +1520,20 @@ export function stepElectricBreakdowns(state: GameState, dt: number): boolean {
 export const ALE_BREW_COOLDOWN_SEC = SECONDS_PER_DAY * 0.5;
 export const HYDROPONICS_RAW_FOOD_PER_BASIN_DAY = 4;
 export const MAX_HYDROPONICS_YIELD_PER_DAY = 48;
+export const SUN_LAMP_RADIUS = 4;
+export const SUN_LAMP_HYDROPONICS_BOOST = 0.35;
 
 function findOperationalMachineTile(
   state: GameState,
-  type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>
+  type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>,
+  preferLinked = false
 ): { tile: Tile | null; hasAny: boolean; allBroken: boolean } {
   const idx = getColonyIndex(state);
   const list = idx.structureTiles[type] ?? [];
   let hasAny = false;
   let hasBroken = false;
+  let bestTile: Tile | null = null;
+  let bestMult = -1;
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
     if (!t.structure || t.structure.hp <= 0) continue;
@@ -1520,7 +1543,17 @@ function findOperationalMachineTile(
       hasBroken = true;
       continue;
     }
-    return { tile: t, hasAny: true, allBroken: false };
+    if (!preferLinked) {
+      return { tile: t, hasAny: true, allBroken: false };
+    }
+    const mult = getWorkshopLinkBonus(state, t.x, t.y).workSpeedMultiplier;
+    if (mult > bestMult) {
+      bestMult = mult;
+      bestTile = t;
+    }
+  }
+  if (bestTile) {
+    return { tile: bestTile, hasAny: true, allBroken: false };
   }
   return { tile: null, hasAny, allBroken: hasAny && hasBroken };
 }
@@ -1545,24 +1578,67 @@ export function getButcherWildlifeYield(state: GameState, baseYield = 10): numbe
 }
 
 /**
+ * Pure read-only check: returns true if an operational, powered, non-broken `sun_lamp`
+ * is within Euclidean distance <= 4 tiles of `(tx, ty)` during active daytime hours [06:00, 20:00).
+ */
+export function hasSunLampNear(state: GameState, tx: number, ty: number): boolean {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return false;
+  if (!isSunLampActiveHour(state)) return false;
+  if (state.weather.type === 'solar_flare') return false;
+  if (!getColonyPower(state).powered) return false;
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const lamps = getColonyIndex(state).structureTiles.sun_lamp ?? [];
+  for (let i = 0; i < lamps.length; i++) {
+    const l = lamps[i];
+    if (!l.structure || l.structure.hp <= 0 || l.structure.brokenDown) continue;
+    if (l.fire || l.designation === 'deconstruct') continue;
+    if (Math.hypot(l.x - ix, l.y - iy) <= SUN_LAMP_RADIUS + 1e-6) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Pure read-only daily Raw Food yield from all operational powered non-broken
  * Hydroponics Basins. Works indoors/year-round even during Winter, Tundra frost,
- * or Desert heat whenever grid power is online.
+ * or Desert heat whenever grid power is online. Each basin within <= 4 tiles of an
+ * active powered Sun Lamp during [06:00, 20:00) gains +35% yield (capped at 1 lamp/basin).
  */
 export function getHydroponicsYieldPerDay(state: GameState): number {
   if (!getColonyPower(state).powered) return 0;
   const idx = getColonyIndex(state);
   const basins = idx.structureTiles.hydroponics_basin ?? [];
   if (basins.length === 0) return 0;
-  let activeBasins = 0;
+  const sunLampActive = isSunLampActiveHour(state) && state.weather.type !== 'solar_flare';
+  const activeSunLamps = sunLampActive
+    ? (idx.structureTiles.sun_lamp ?? []).filter(
+        (l) =>
+          l.structure &&
+          l.structure.hp > 0 &&
+          !l.structure.brokenDown &&
+          !l.fire &&
+          l.designation !== 'deconstruct'
+      )
+    : [];
+  let totalYield = 0;
   for (let i = 0; i < basins.length; i++) {
     const t = basins[i];
     if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown) continue;
     if (t.fire || t.designation === 'deconstruct') continue;
-    activeBasins += 1;
+    let boosted = false;
+    for (let j = 0; j < activeSunLamps.length; j++) {
+      const l = activeSunLamps[j];
+      if (Math.hypot(l.x - t.x, l.y - t.y) <= SUN_LAMP_RADIUS + 1e-6) {
+        boosted = true;
+        break;
+      }
+    }
+    totalYield += HYDROPONICS_RAW_FOOD_PER_BASIN_DAY * (boosted ? 1 + SUN_LAMP_HYDROPONICS_BOOST : 1);
   }
-  if (activeBasins <= 0) return 0;
-  return Math.min(MAX_HYDROPONICS_YIELD_PER_DAY, activeBasins * HYDROPONICS_RAW_FOOD_PER_BASIN_DAY);
+  if (totalYield <= 0) return 0;
+  return Math.min(MAX_HYDROPONICS_YIELD_PER_DAY, Number(totalYield.toFixed(2)));
 }
 
 /**
@@ -1808,6 +1884,616 @@ export function fabricateComponentAtBench(state: GameState): {
   };
 }
 
+export const SMELTER_SLAG_COOLDOWN_SEC = 25;
+export const DEEP_DRILL_MANUAL_COOLDOWN_SEC = 45;
+export const DRUG_LAB_COOLDOWN_SEC = 30;
+export const ART_BENCH_COOLDOWN_SEC = 40;
+export const MAX_COUNTING_DEEP_DRILLS = 3;
+export const DEEP_DRILL_STEEL_PER_DAY = 8;
+export const DEEP_DRILL_STONE_PER_DAY = 6;
+export const MAX_COLONY_SCULPTURES = 12;
+export const MAX_SCULPTURE_BEAUTY_BONUS = 12;
+
+const FRONTIER_SCULPTURE_TITLES: readonly string[] = [
+  'Frontier Dawn',
+  'Drift-7 Spire',
+  'Starfarer Relief',
+  'Basalt Sentinel',
+  'Hearthside Echo',
+  'Ironwood Arch',
+  'Aurora Monolith',
+  'Colony Crest',
+  'Pioneer Bust',
+  'Solar Compass',
+  'Ridgeway Totem',
+  'Granite Vigil',
+  'Orbit Carving',
+  'Harvest Pillar',
+  'Canyon Lantern',
+  'Settler Emblem',
+];
+
+/**
+ * Paid atomic Electric Smelter slag-smelting action:
+ * Requires operational powered non-broken `electric_smelter`, off 25s cooldown
+ * (accelerated by nearby Tool Cabinets +12%/+24%), and `stone >= 14 && wood >= 4`.
+ * Deducts 14 Stone + 4 Wood -> adds +8 Steel (strict zero craft-sell arbitrage).
+ */
+export function smeltSlagAtSmelter(state: GameState): {
+  ok: boolean;
+  steelGained: number;
+  reason: string;
+} {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'electric_smelter', true);
+  if (!hasAny) {
+    return { ok: false, steelGained: 0, reason: 'No Electric Smelter built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      steelGained: 0,
+      reason: 'Electric Smelter is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (!getColonyPower(state).powered) {
+    return { ok: false, steelGained: 0, reason: 'Electric Smelter requires grid power.' };
+  }
+  if (
+    state.smelterCooldownUntil !== undefined &&
+    Number.isFinite(state.smelterCooldownUntil) &&
+    state.gameTime < state.smelterCooldownUntil
+  ) {
+    const remaining = Math.max(1, Math.ceil(state.smelterCooldownUntil - state.gameTime));
+    return {
+      ok: false,
+      steelGained: 0,
+      reason: `Electric Smelter cooling down (${remaining}s remaining).`,
+    };
+  }
+  const stoneAvail = state.resources.stone ?? 0;
+  const woodAvail = state.resources.wood ?? 0;
+  if (stoneAvail < 14 || woodAvail < 4) {
+    return {
+      ok: false,
+      steelGained: 0,
+      reason: 'Need 14 Stone and 4 Wood to smelt slag into Steel.',
+    };
+  }
+
+  state.resources.stone = Math.max(0, stoneAvail - 14);
+  state.resources.wood = Math.max(0, woodAvail - 4);
+  state.resources.steel = (state.resources.steel ?? 0) + 8;
+
+  const link = getWorkshopLinkBonus(state, tile.x, tile.y);
+  const cooldownSec = Number((SMELTER_SLAG_COOLDOWN_SEC / link.workSpeedMultiplier).toFixed(2));
+  state.smelterCooldownUntil = state.gameTime + cooldownSec;
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+8 Steel (Slag)', '#ea580c');
+  sound.play('build');
+  return {
+    ok: true,
+    steelGained: 8,
+    reason: 'Smelted 14 Stone and 4 Wood into +8 Steel.',
+  };
+}
+
+/**
+ * Pure deterministic Steel yield for smelting 1 unequipped surplus weapon at an Electric Smelter.
+ * Grants slightly more Steel than bench salvage (`salvageSteel + 2`) while staying strictly below
+ * weapon craft/buy value so ZERO craft-smelt or buy-smelt arbitrage exists.
+ */
+export function getSmelterWeaponSteelYield(weaponId: WeaponId): number {
+  if (!weaponId || weaponId === 'fists') return 0;
+  const def = WEAPONS[weaponId];
+  const cost = def?.craftCost;
+  if (!def || !cost) return 0;
+  const baseSteel = Number.isFinite(cost.steel) && (cost.steel ?? 0) > 0 ? cost.steel! : 0;
+  const baseWood = Number.isFinite(cost.wood) && (cost.wood ?? 0) > 0 ? cost.wood! : 0;
+  if (baseSteel > 0) {
+    const benchSteel = Math.min(baseSteel - 1, Math.max(1, Math.floor(baseSteel * 0.45)));
+    return Math.min(baseSteel - 1, benchSteel + 2);
+  }
+  if (baseWood > 0) {
+    // Wooden weapons yield minor metal fittings strictly below 35% of base wood value
+    const maxFromWood = Math.max(
+      1,
+      Math.floor((baseWood * BASE_UNIT_PRICES.wood * 0.35) / BASE_UNIT_PRICES.steel)
+    );
+    return Math.min(2, maxFromWood);
+  }
+  return 0;
+}
+
+/**
+ * Paid atomic Electric Smelter weapon-smelting action:
+ * Requires operational powered non-broken `electric_smelter` and at least 1 unequipped
+ * surplus copy of `weaponId` in `state.weaponStash` (never smelts `fists` or equipped weapons).
+ */
+export function smeltSurplusWeaponAtSmelter(
+  state: GameState,
+  weaponId: WeaponId
+): {
+  ok: boolean;
+  steelGained: number;
+  weaponId: WeaponId;
+  remainingStock: number;
+  reason: string;
+} {
+  if (!weaponId || weaponId === 'fists') {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId: weaponId ?? 'fists',
+      remainingStock: 0,
+      reason: 'Cannot smelt fists.',
+    };
+  }
+  const def = WEAPONS[weaponId];
+  const steelYield = getSmelterWeaponSteelYield(weaponId);
+  const currentAvail = state.weaponStash?.[weaponId] ?? 0;
+  const safeAvail = Number.isSafeInteger(currentAvail) && currentAvail > 0 ? currentAvail : 0;
+  if (!def || steelYield <= 0) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: safeAvail,
+      reason: 'Weapon cannot be smelted.',
+    };
+  }
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'electric_smelter', true);
+  if (!hasAny) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: safeAvail,
+      reason: 'No Electric Smelter built.',
+    };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: safeAvail,
+      reason: 'Electric Smelter is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (!getColonyPower(state).powered) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: safeAvail,
+      reason: 'Electric Smelter requires grid power.',
+    };
+  }
+  if (safeAvail < 1) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: 0,
+      reason: `No unequipped surplus ${def.name} in armory stock.`,
+    };
+  }
+
+  const remainingStock = safeAvail - 1;
+  state.weaponStash![weaponId] = remainingStock;
+  state.resources.steel = (state.resources.steel ?? 0) + steelYield;
+
+  if (Array.isArray(state.weaponOrders?.fits)) {
+    const unheld = state.weaponOrders.fits
+      .filter((f) => f.weapon === weaponId && f.holder === undefined)
+      .sort((a, b) => a.points - b.points || a.id - b.id);
+    if (unheld.length > remainingStock) {
+      const dropIdx = state.weaponOrders.fits.indexOf(unheld[0]);
+      if (dropIdx >= 0) state.weaponOrders.fits.splice(dropIdx, 1);
+    }
+  }
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, `Smelted ${def.name} (+${steelYield} Steel)`, '#f59e0b');
+  sound.play('build');
+  return {
+    ok: true,
+    steelGained: steelYield,
+    weaponId,
+    remainingStock,
+    reason: `Smelted 1 surplus ${def.name} into +${steelYield} Steel.`,
+  };
+}
+
+/**
+ * Pure read-only daily Steel & Stone output from operational powered non-broken Deep Drills.
+ * Capped at max 3 counting drills (up to 24 Steel + 18 Stone per game day).
+ */
+export function getDeepDrillYieldPerDay(state: GameState): {
+  steelPerDay: number;
+  stonePerDay: number;
+  activeCount: number;
+} {
+  if (!getColonyPower(state).powered) {
+    return { steelPerDay: 0, stonePerDay: 0, activeCount: 0 };
+  }
+  const drills = getColonyIndex(state).structureTiles.deep_drill ?? [];
+  let operational = 0;
+  for (let i = 0; i < drills.length; i++) {
+    const t = drills[i];
+    if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown) continue;
+    if (t.fire || t.designation === 'deconstruct') continue;
+    operational += 1;
+  }
+  const activeCount = Math.min(MAX_COUNTING_DEEP_DRILLS, operational);
+  return {
+    steelPerDay: activeCount * DEEP_DRILL_STEEL_PER_DAY,
+    stonePerDay: activeCount * DEEP_DRILL_STONE_PER_DAY,
+    activeCount,
+  };
+}
+
+/**
+ * Deterministic accumulator step for powered non-broken Deep Drills.
+ * ZERO simulationRandom() calls! Emits integer Steel & Stone chunks (>= 1) matching
+ * exact 8 Steel + 6 Stone per drill per full game day (max 3 counting drills).
+ */
+export function stepDeepDrills(state: GameState, dt: number): { steel: number; stone: number } {
+  if (!Number.isFinite(dt) || dt <= 0) return { steel: 0, stone: 0 };
+  const { activeCount } = getDeepDrillYieldPerDay(state);
+  if (activeCount <= 0) return { steel: 0, stone: 0 };
+
+  const prevRaw = state.deepDrillAccumulator;
+  const prevAcc = typeof prevRaw === 'number' && Number.isFinite(prevRaw) && prevRaw >= 0 ? prevRaw : 0;
+  const nextAcc = Number((prevAcc + (activeCount * dt) / SECONDS_PER_DAY).toFixed(8));
+
+  const rawSteel =
+    Math.floor(nextAcc * DEEP_DRILL_STEEL_PER_DAY + 1e-9) -
+    Math.floor(prevAcc * DEEP_DRILL_STEEL_PER_DAY + 1e-9);
+  const rawStone =
+    Math.floor(nextAcc * DEEP_DRILL_STONE_PER_DAY + 1e-9) -
+    Math.floor(prevAcc * DEEP_DRILL_STONE_PER_DAY + 1e-9);
+
+  const wholeDays = Math.floor(nextAcc + 1e-9);
+  state.deepDrillAccumulator = Math.max(0, Number((nextAcc - wholeDays).toFixed(8)));
+
+  const steelRoom = Math.max(0, 5000 - Math.floor(state.resources.steel ?? 0));
+  const stoneRoom = Math.max(0, 5000 - Math.floor(state.resources.stone ?? 0));
+  const steel = Math.min(Math.max(0, rawSteel), steelRoom);
+  const stone = Math.min(Math.max(0, rawStone), stoneRoom);
+
+  if (steel > 0) {
+    state.resources.steel = (state.resources.steel ?? 0) + steel;
+  }
+  if (stone > 0) {
+    state.resources.stone = (state.resources.stone ?? 0) + stone;
+  }
+  if (steel > 0 || stone > 0) {
+    const drillTile = findOperationalMachineTile(state, 'deep_drill').tile;
+    if (drillTile) {
+      const parts: string[] = [];
+      if (steel > 0) parts.push(`+${steel} Steel`);
+      if (stone > 0) parts.push(`+${stone} Stone`);
+      addFloatingText(state, drillTile.x + 0.5, drillTile.y + 0.3, `Drill ${parts.join(', ')}`, '#f59e0b');
+    }
+  }
+  return { steel, stone };
+}
+
+/**
+ * On-demand manual deep-core extraction at an operational powered non-broken Deep Drill.
+ * Strictly gated by 45s cooldown (`deepDrillManualCooldownUntil`). Yields +4 Steel, +3 Stone.
+ */
+export function extractDeepDrillVein(
+  state: GameState,
+  tx?: number,
+  ty?: number
+): {
+  ok: boolean;
+  steelGained: number;
+  stoneGained: number;
+  reason: string;
+} {
+  let tile: Tile | null = null;
+  if (tx !== undefined && ty !== undefined) {
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+      return { ok: false, steelGained: 0, stoneGained: 0, reason: 'Invalid Deep Drill coordinates.' };
+    }
+    const t = state.tiles[Math.floor(ty)]?.[Math.floor(tx)];
+    if (!t?.structure || t.structure.type !== 'deep_drill' || t.structure.hp <= 0 || t.fire || t.designation === 'deconstruct') {
+      return { ok: false, steelGained: 0, stoneGained: 0, reason: 'No operational Deep Drill on that tile.' };
+    }
+    if (t.structure.brokenDown) {
+      return {
+        ok: false,
+        steelGained: 0,
+        stoneGained: 0,
+        reason: 'Deep Drill is broken down (needs 1 Component to repair).',
+      };
+    }
+    tile = t;
+  } else {
+    const found = findOperationalMachineTile(state, 'deep_drill');
+    if (!found.hasAny) {
+      return { ok: false, steelGained: 0, stoneGained: 0, reason: 'No Deep Drill built.' };
+    }
+    if (!found.tile || found.allBroken) {
+      return {
+        ok: false,
+        steelGained: 0,
+        stoneGained: 0,
+        reason: 'Deep Drill is broken down (needs 1 Component to repair).',
+      };
+    }
+    tile = found.tile;
+  }
+
+  if (!getColonyPower(state).powered) {
+    return { ok: false, steelGained: 0, stoneGained: 0, reason: 'Deep Drill requires grid power.' };
+  }
+  if (
+    state.deepDrillManualCooldownUntil !== undefined &&
+    Number.isFinite(state.deepDrillManualCooldownUntil) &&
+    state.gameTime < state.deepDrillManualCooldownUntil
+  ) {
+    const remaining = Math.max(1, Math.ceil(state.deepDrillManualCooldownUntil - state.gameTime));
+    return {
+      ok: false,
+      steelGained: 0,
+      stoneGained: 0,
+      reason: `Deep Drill core bit cooling (${remaining}s remaining).`,
+    };
+  }
+
+  state.resources.steel = (state.resources.steel ?? 0) + 4;
+  state.resources.stone = (state.resources.stone ?? 0) + 3;
+  state.deepDrillManualCooldownUntil = state.gameTime + DEEP_DRILL_MANUAL_COOLDOWN_SEC;
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+4 Steel, +3 Stone', '#f59e0b');
+  sound.play('build');
+  return {
+    ok: true,
+    steelGained: 4,
+    stoneGained: 3,
+    reason: 'Extracted deep ore vein (+4 Steel, +3 Stone).',
+  };
+}
+
+/**
+ * Paid atomic Drug Lab medicine-synthesis action:
+ * Non-electric (0W) — requires operational `drug_lab`, off 30s cooldown (accelerated by
+ * nearby Tool Cabinets +12%/+24%), and `raw_food >= 12 && wood >= 12 && silver >= 10`.
+ * Deducts inputs -> adds +2 Medicine (strict zero craft-sell arbitrage).
+ */
+export function synthesizeMedicineAtDrugLab(state: GameState): {
+  ok: boolean;
+  medicineProduced: number;
+  reason: string;
+} {
+  const { tile, hasAny } = findOperationalMachineTile(state, 'drug_lab', true);
+  if (!hasAny || !tile) {
+    return { ok: false, medicineProduced: 0, reason: 'No Drug Lab built.' };
+  }
+  if (
+    state.drugLabCooldownUntil !== undefined &&
+    Number.isFinite(state.drugLabCooldownUntil) &&
+    state.gameTime < state.drugLabCooldownUntil
+  ) {
+    const remaining = Math.max(1, Math.ceil(state.drugLabCooldownUntil - state.gameTime));
+    return {
+      ok: false,
+      medicineProduced: 0,
+      reason: `Drug Lab batch synthesizing (${remaining}s remaining).`,
+    };
+  }
+  const rawAvail = state.resources.raw_food ?? 0;
+  const woodAvail = state.resources.wood ?? 0;
+  const silverAvail = state.resources.silver ?? 0;
+  if (rawAvail < 12 || woodAvail < 12 || silverAvail < 10) {
+    return {
+      ok: false,
+      medicineProduced: 0,
+      reason: 'Need 12 Raw Food, 12 Wood, and 10 Silver to synthesize Medicine.',
+    };
+  }
+
+  state.resources.raw_food = Math.max(0, rawAvail - 12);
+  state.resources.wood = Math.max(0, woodAvail - 12);
+  state.resources.silver = Math.max(0, silverAvail - 10);
+  settleKitchen(state, 12, 0);
+  state.resources.medicine = (state.resources.medicine ?? 0) + 2;
+
+  const link = getWorkshopLinkBonus(state, tile.x, tile.y);
+  const cooldownSec = Number((DRUG_LAB_COOLDOWN_SEC / link.workSpeedMultiplier).toFixed(2));
+  state.drugLabCooldownUntil = state.gameTime + cooldownSec;
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+2 Medicine', '#10b981');
+  sound.play('build');
+  return {
+    ok: true,
+    medicineProduced: 2,
+    reason: 'Synthesized +2 Medicine from 12 Raw Food, 12 Wood, and 10 Silver.',
+  };
+}
+
+/**
+ * Pure read-only colony morale beauty bonus from displayed Frontier Sculptures.
+ * Sums sculpture beauties capped at +12; safe on legacy saves with undefined `sculptures`.
+ */
+export function getColonySculptureBeautyBonus(state: GameState): number {
+  const list = state.sculptures;
+  if (!Array.isArray(list) || list.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i]?.beauty;
+    if (typeof b === 'number' && Number.isFinite(b) && b > 0) {
+      total += b;
+    }
+  }
+  return Math.min(MAX_SCULPTURE_BEAUTY_BONUS, Math.round(total));
+}
+
+/**
+ * Paid atomic Art Bench sculpting action:
+ * Non-electric (0W) — requires operational `art_bench`, off 40s cooldown (accelerated by
+ * nearby Tool Cabinets +12%/+24%), `sculptures.length < 12`, and `stone >= 24 && wood >= 16`.
+ * Deterministically picks best crafter/artist & quality (ZERO simulationRandom() calls!).
+ * Sculpture `silverValue` is strictly <= half of input buy cost (zero arbitrage).
+ */
+export function sculptArtAtBench(state: GameState): {
+  ok: boolean;
+  sculpture: FrontierSculpture | null;
+  reason: string;
+} {
+  const { tile, hasAny } = findOperationalMachineTile(state, 'art_bench', true);
+  if (!hasAny || !tile) {
+    return { ok: false, sculpture: null, reason: 'No Art Bench built.' };
+  }
+  if (
+    state.artBenchCooldownUntil !== undefined &&
+    Number.isFinite(state.artBenchCooldownUntil) &&
+    state.gameTime < state.artBenchCooldownUntil
+  ) {
+    const remaining = Math.max(1, Math.ceil(state.artBenchCooldownUntil - state.gameTime));
+    return {
+      ok: false,
+      sculpture: null,
+      reason: `Art Bench carving in progress (${remaining}s remaining).`,
+    };
+  }
+  const existing = Array.isArray(state.sculptures) ? state.sculptures : [];
+  if (existing.length >= MAX_COLONY_SCULPTURES) {
+    return {
+      ok: false,
+      sculpture: null,
+      reason: `Colony gallery full (${MAX_COLONY_SCULPTURES} sculptures max). Sell a sculpture first.`,
+    };
+  }
+  const stoneAvail = state.resources.stone ?? 0;
+  const woodAvail = state.resources.wood ?? 0;
+  if (stoneAvail < 24 || woodAvail < 16) {
+    return {
+      ok: false,
+      sculpture: null,
+      reason: 'Need 24 Stone and 16 Wood to sculpt Frontier Art.',
+    };
+  }
+
+  // Deterministic artist selection (camp colonists first, fallback to living colony pawns)
+  const campColonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  const pool =
+    campColonists.length > 0
+      ? campColonists
+      : state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const sortedArtists = [...pool].sort(
+    (a, b) =>
+      (b.skills.construction ?? 0) - (a.skills.construction ?? 0) ||
+      (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) ||
+      a.id.localeCompare(b.id)
+  );
+  const artistPawn = sortedArtists[0];
+  const artist = artistPawn?.name ?? 'Colony Artisan';
+
+  const link = getWorkshopLinkBonus(state, tile.x, tile.y);
+  const baseSkill = artistPawn ? (artistPawn.skills.construction ?? 0) : 4;
+  const inspired = Boolean(
+    artistPawn && getActiveInspiration(state, artistPawn)?.kind === 'creative_craft'
+  );
+  const detOffset =
+    Math.abs((state.mapSeed ?? 1) + existing.length * 7 + state.day * 3 + tile.x + tile.y) % 3;
+  const score = baseSkill + (inspired ? 6 : 0) + link.toolCabinetCount + detOffset;
+
+  let quality: FrontierSculpture['quality'];
+  let beauty: number;
+  let silverValue: number;
+  if (score >= 13) {
+    quality = 'masterwork';
+    beauty = 6;
+    silverValue = 30;
+  } else if (score >= 9) {
+    quality = 'excellent';
+    beauty = 4;
+    silverValue = 26;
+  } else if (score >= 5) {
+    quality = 'good';
+    beauty = 3;
+    silverValue = 22;
+  } else {
+    quality = 'normal';
+    beauty = 2;
+    silverValue = 16;
+  }
+
+  let seq = existing.length + 1;
+  let id = `sculpt_d${state.day}_${Math.floor(Math.max(0, state.gameTime))}_${seq}`;
+  while (existing.some((sc) => sc.id === id)) {
+    seq += 1;
+    id = `sculpt_d${state.day}_${Math.floor(Math.max(0, state.gameTime))}_${seq}`;
+  }
+  const titleIdx =
+    Math.abs((state.mapSeed ?? 1) + state.day * 5 + seq * 13 + existing.length * 3) %
+    FRONTIER_SCULPTURE_TITLES.length;
+  const title = FRONTIER_SCULPTURE_TITLES[titleIdx];
+
+  const sculpture: FrontierSculpture = {
+    id,
+    title,
+    artist,
+    quality,
+    beauty,
+    silverValue,
+    createdDay: state.day,
+  };
+
+  state.resources.stone = Math.max(0, stoneAvail - 24);
+  state.resources.wood = Math.max(0, woodAvail - 16);
+  if (!Array.isArray(state.sculptures)) state.sculptures = [];
+  state.sculptures.push(sculpture);
+
+  const cooldownSec = Number((ART_BENCH_COOLDOWN_SEC / link.workSpeedMultiplier).toFixed(2));
+  state.artBenchCooldownUntil = state.gameTime + cooldownSec;
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, `${title} (+${beauty} Beauty)`, '#a78bfa');
+  sound.play('build');
+  return {
+    ok: true,
+    sculpture,
+    reason: `${artist} carved "${title}" (${quality}, +${beauty} Beauty, ${silverValue} Silver).`,
+  };
+}
+
+/**
+ * Sells a displayed Frontier Sculpture from `state.sculptures` for its bounded Silver value.
+ * Strictly zero arbitrage (silverValue <= 30 < half of input buy cost).
+ */
+export function sellSculptureForSilver(
+  state: GameState,
+  sculptureId: string
+): {
+  ok: boolean;
+  silverGained: number;
+  sculpture: FrontierSculpture | null;
+  reason: string;
+} {
+  if (!sculptureId || !Array.isArray(state.sculptures) || state.sculptures.length === 0) {
+    return { ok: false, silverGained: 0, sculpture: null, reason: 'Sculpture not found in colony gallery.' };
+  }
+  const idx = state.sculptures.findIndex((s) => s.id === sculptureId);
+  if (idx < 0) {
+    return { ok: false, silverGained: 0, sculpture: null, reason: 'Sculpture not found in colony gallery.' };
+  }
+  const [removed] = state.sculptures.splice(idx, 1);
+  const rawVal = Number.isFinite(removed.silverValue) ? removed.silverValue : 16;
+  const silverGained = Math.max(1, Math.min(30, Math.round(rawVal)));
+  state.resources.silver = (state.resources.silver ?? 0) + silverGained;
+  sound.play('trade');
+  return {
+    ok: true,
+    silverGained,
+    sculpture: removed,
+    reason: `Sold "${removed.title}" for +${silverGained} Silver.`,
+  };
+}
+
 export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' | 'hour' | 'weather'>): number {
   const base = state.biome === 'desert' ? 31 : state.biome === 'tundra' ? -5 : 19;
   const seasonDelta =
@@ -1977,6 +2663,10 @@ const ROOM_SYNERGY_STATIONS = new Set<StructureType>([
   'hydroponics_basin',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'deep_drill',
+  'drug_lab',
+  'art_bench',
   'stove',
   'research_bench',
 ]);
@@ -1990,13 +2680,14 @@ function roomHasDedicatedLight(state: GameState, roomId: number): boolean {
     if (needsPower && !powered) return false;
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
-      if (!t.structure || t.structure.hp <= 0 || t.fire || t.designation === 'deconstruct') continue;
+      if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown || t.fire || t.designation === 'deconstruct') continue;
       if (idx.roomGrid[t.y * w + t.x] === roomId) return true;
     }
     return false;
   };
   return (
     checkTiles(idx.structureTiles.lamp, true) ||
+    (isSunLampActiveHour(state) && checkTiles(idx.structureTiles.sun_lamp, true)) ||
     checkTiles(idx.structureTiles.torch, false) ||
     checkTiles(idx.structureTiles.campfire, false) ||
     checkTiles(idx.structureTiles.heater, true)
@@ -2091,7 +2782,7 @@ export function getStationRoomWorkModifiers(
       ? room.kind === 'kitchen' || room.kind === 'dining'
       : st === 'research_bench'
         ? room.kind === 'lab'
-        : st === 'herb_bench'
+        : st === 'herb_bench' || st === 'drug_lab'
           ? room.kind === 'hospital' || room.kind === 'workshop' || room.kind === 'lab'
           : room.kind === 'workshop' || room.kind === 'storage' || room.kind === 'kitchen');
 
@@ -6719,6 +7410,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepLoadShedding(state);
   stepElectricBreakdowns(state, dt);
   stepHydroponicsBasins(state, dt);
+  stepDeepDrills(state, dt);
   sampleColonyActivity(state, dt);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
@@ -7137,6 +7829,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Update Pawns
   const ambientTemp = getAmbientTemperature(state);
   const shelfBonus = (idx.structureCounts.shelf ?? 0) > 0 ? 3 : 0;
+  const sculptureBonus = getColonySculptureBeautyBonus(state);
   const edictFoodMult = state.activeEdict === 'generous_rations' ? 1.2 : 1.0;
   const edictRestMult = state.activeEdict === 'overtime' ? 1.18 : 1.0;
   const edictMoodDelta =
@@ -7209,7 +7902,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
       if (!pawn.downed && pawn.interruptedBuild) delete pawn.interruptedBuild;
       if (pawn.mourning && pawn.mourning.until <= state.gameTime) delete pawn.mourning;
       pawn.thoughts = pawn.thoughts.filter((t) => t.expiresAt > state.gameTime);
-      let moodTarget = 55 + shelfBonus + edictMoodDelta;
+      let moodTarget = 55 + shelfBonus + sculptureBonus + edictMoodDelta;
       if (pawn.trait === 'Optimist') moodTarget += 10;
       else if (pawn.trait === 'Pessimist') moodTarget -= 8;
       if (pawn.trait === 'Night Owl' && (state.hour >= 20 || state.hour <= 5)) moodTarget += 8;

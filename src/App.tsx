@@ -4,8 +4,6 @@ import { newsOf } from './game/world/campNews';
 import { BookOpen as StoryBook } from 'lucide-react';
 import { clearAdvice } from './game/ai/adviser';
 import { stopMobilePlan, tickMobilePlan } from './game/ai/mobilePlan';
-import { KitchenOrders } from './components/KitchenOrders';
-import { CombatOrders } from './components/CombatOrders';
 import { activateAutopilot, returnToCamp, restoreAutopilot, stopAutopilot } from './game/ai/autopilot';
 import { newcomer } from './game/ai/arrivals';
 import { crops } from './game/fieldCrops';
@@ -13,17 +11,12 @@ import type { ZoneReview, ZoneTool } from './game/zones';
 import { Eraser, Warehouse } from 'lucide-react';
 import { decisionBlocks } from './game/ai/handsFree';
 import { handsFreeActive, startHandsFree, endHandsFree } from './game/ai/living';
-import { SaveConflict } from './components/SaveConflict';
-import { DefenseCard } from './components/DefenseCard';
-import { CampDecisions, hasCampCard } from './components/CampDecisions';
-import { RescueBanner } from './components/RescueBanner';
 import { rescueLabel } from './game/ai/rescue';
 import { activeMilestone, getActiveObjective } from './game/activeObjective';
 import { finished, type PlanTarget } from './components/planTarget';
 import { availableForAssignment } from './game/character/journey';
 import { focusProject, gatherWood, planAction, policyFor } from './game/ai/projects';
 import { Eye, ClipboardList } from 'lucide-react';
-import { MixSettings } from './components/MixSettings';
 import { isResting } from './game/character/rest';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -153,7 +146,7 @@ import {
 } from './game/types';
 import type { MissingResourceInfo } from './components/GameCanvas';
 import type { ProfileTab } from './components/CharacterProfileModal';
-import { TitleDashboard, type ColonyConfig } from './components/TitleDashboard';
+import type { ColonyConfig } from './components/TitleDashboard';
 import { BuildIcon } from './components/BuildIcon';
 import { CharacterPortraitSVG } from './components/CharacterPortraitSVG';
 import { RESOURCE_META, ResourceCostPills, ResourceIcon } from './components/ResourceIcon';
@@ -171,6 +164,29 @@ function stopCouncil(s: GameState): void {
     stopMobilePlan(s);
     clearAdvice(s);
   }
+}
+
+function hasRecentCampFavor(s: GameState): boolean {
+  const favorites = s.campLife?.favors;
+  const arc = s.campLife?.arc;
+  if (!favorites || (arc && !['complete', 'released'].includes(arc.stage))) return false;
+  const event = favorites.return ?? favorites.table ?? favorites.hearth;
+  if (!event || s.gameTime - event.when > 14) return false;
+  const helper = s.pawns.find((p) => p.id === event.actor);
+  const guest = s.pawns.find((p) => p.id === event.recipients[0]);
+  return Boolean(helper && guest);
+}
+
+function hasCampCard(s: GameState): boolean {
+  const a = s.campLife?.arc;
+  return (
+    s.firstLight?.riverWatch?.reunion === 'met' ||
+    hasRecentCampFavor(s) ||
+    (!!a &&
+      a.stage !== 'released' &&
+      (!a.hidden || a.stage === 'decide') &&
+      (a.stage !== 'complete' || s.gameTime - (a.completed ?? 0) < 12))
+  );
 }
 
 function shouldShowPlanCard(
@@ -196,6 +212,30 @@ function shouldShowPlanCard(
   return true;
 }
 
+const TitleDashboard = lazy(() =>
+  import('./components/TitleDashboard').then((m) => ({ default: m.TitleDashboard }))
+);
+const KitchenOrders = lazy(() =>
+  import('./components/KitchenOrders').then((m) => ({ default: m.KitchenOrders }))
+);
+const CombatOrders = lazy(() =>
+  import('./components/CombatOrders').then((m) => ({ default: m.CombatOrders }))
+);
+const DefenseCard = lazy(() =>
+  import('./components/DefenseCard').then((m) => ({ default: m.DefenseCard }))
+);
+const SaveConflict = lazy(() =>
+  import('./components/SaveConflict').then((m) => ({ default: m.SaveConflict }))
+);
+const MixSettings = lazy(() =>
+  import('./components/MixSettings').then((m) => ({ default: m.MixSettings }))
+);
+const RescueBanner = lazy(() =>
+  import('./components/RescueBanner').then((m) => ({ default: m.RescueBanner }))
+);
+const CampDecisions = lazy(() =>
+  import('./components/CampDecisions').then((m) => ({ default: m.CampDecisions }))
+);
 const GameCanvas = lazy(() => import('./components/GameCanvas').then((m) => ({ default: m.GameCanvas })));
 const ColonistInspector = lazy(() => import('./components/ColonistInspector').then((m) => ({ default: m.ColonistInspector })));
 const CharacterProfileModal = lazy(() =>
@@ -303,6 +343,11 @@ const TILE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set([
   'hydroponics_basin',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'deep_drill',
+  'drug_lab',
+  'art_bench',
+  'sun_lamp',
 ]);
 
 interface UiSettings {
@@ -1235,14 +1280,16 @@ export function App() {
 
   if (!started) {
     return (
-      <TitleDashboard
-        onContinueSlot={handleContinueSlot}
-        onStartNewColony={handleStartNewColony}
-        muted={muted}
-        musicMuted={musicMuted}
-        onToggleMute={handleToggleMute}
-        onToggleMusic={handleToggleMusic}
-      />
+      <Suspense fallback={<div className="w-screen h-[100dvh] bg-[#11191C]" />}>
+        <TitleDashboard
+          onContinueSlot={handleContinueSlot}
+          onStartNewColony={handleStartNewColony}
+          muted={muted}
+          musicMuted={musicMuted}
+          onToggleMute={handleToggleMute}
+          onToggleMusic={handleToggleMusic}
+        />
+      </Suspense>
     );
   }
 
@@ -1560,9 +1607,13 @@ export function App() {
           Tap to restore sound
         </button>
       )}
-      {saveConflict && <SaveConflict id={state.colonyId!} name={state.colonyName} snapshot={state}
-        onOpen={handleContinueSlot}
-        onExit={()=>{conflicted.current=null; setSaveConflict(false);setStarted(false);}}/>}
+      {saveConflict && (
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <SaveConflict id={state.colonyId!} name={state.colonyName} snapshot={state}
+            onOpen={handleContinueSlot}
+            onExit={()=>{conflicted.current=null; setSaveConflict(false);setStarted(false);}}/>
+        </Suspense>
+      )}
       {zoneReview && (
         <Suspense fallback={MODAL_LOADING_FALLBACK}>
           <ZoneSheet state={state} review={zoneReview} change={setZoneReview}
@@ -2571,8 +2622,10 @@ export function App() {
       >
         {showCamp && (
           <div className={isLandscape ? 'w-[min(334px,44vw)] self-end mr-14' : inlineTools ? 'rf-compact-offer w-full max-w-[390px]' : 'w-full max-w-[390px]'}>
-            <CampDecisions state={state} change={persistPlan} message={showToast} onMap={()=>setWorldTab('map')}
-              onStory={pawnId=>setProfileModal({pawnId,tab:'story'})}/>
+            <Suspense fallback={null}>
+              <CampDecisions state={state} change={persistPlan} message={showToast} onMap={()=>setWorldTab('map')}
+                onStory={pawnId=>setProfileModal({pawnId,tab:'story'})}/>
+            </Suspense>
           </div>
         )}
         {showPlan && (
@@ -3436,8 +3489,11 @@ export function App() {
                     {STRUCTURES[inspectedStructure.type]?.category==='production'&&
                       (inspectedStructure.type==='irrigator'?<p className="text-sm text-[#97d9b8]">+35% total growth within five tiles. Does not stack.</p>:
                       <button className="min-h-11 px-4 rim-btn-brass rounded-lg font-bold" onClick={()=>openStation(inspectedStructure.type==='loom'?'sewing_table':inspectedStructure.type as Station)}>Work orders</button>)}
-                    {(inspectedStructure.type==='stove'||inspectedStructure.type==='campfire') &&
-                      <KitchenOrders state={state} onChange={persistPlan}/>}
+                    {(inspectedStructure.type==='stove'||inspectedStructure.type==='campfire') && (
+                      <Suspense fallback={null}>
+                        <KitchenOrders state={state} onChange={persistPlan}/>
+                      </Suspense>
+                    )}
                     {inspectedStructure.type === 'grave' && (
                       <p className="text-xs leading-snug text-[#EBC88F]">
                         {inspectedStructure.buriedEpitaph ?? (inspectedStructure.buriedName
@@ -3619,10 +3675,12 @@ export function App() {
 
         {/* HIGH-PRIORITY CRITICAL TRIAGE BANNER (Always wins screen priority over routine banners) */}
         {criticalTriage && !anyFullModalOpen && (
-          <RescueBanner state={state} info={criticalTriage} refresh={forceUiSync} toast={showToast}
-            narrow={isInspectorOpenInLandscape}
-            others={downedColonists.filter(p => p.id !== criticalTriage.patientId)}
-            locate={p => { jumpToTile(p.x, p.y); setSelectedPawnIds([p.id]); }} />
+          <Suspense fallback={null}>
+            <RescueBanner state={state} info={criticalTriage} refresh={forceUiSync} toast={showToast}
+              narrow={isInspectorOpenInLandscape}
+              others={downedColonists.filter(p => p.id !== criticalTriage.patientId)}
+              locate={p => { jumpToTile(p.x, p.y); setSelectedPawnIds([p.id]); }} />
+          </Suspense>
         )}
 
         {/* Fallback critical blood loss alert only if criticalTriage did not fire */}
@@ -3947,12 +4005,16 @@ export function App() {
         )}
 
         {isTacticalMode && !anyFullModalOpen && !criticalTriage && !critical && (
-          <DefenseCard state={state} refresh={forceUiSync} narrow={isInspectorOpenInLandscape} />
+          <Suspense fallback={null}>
+            <DefenseCard state={state} refresh={forceUiSync} narrow={isInspectorOpenInLandscape} />
+          </Suspense>
         )}
         {/* TACTICAL RAID MODE BAR */}
         {isTacticalMode && canMobilize && !anyFullModalOpen && (
-          <CombatOrders state={state} refresh={forceUiSync} toast={showToast} reserve={!criticalTriage?.release}
-            narrow={isInspectorOpenInLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
+          <Suspense fallback={null}>
+            <CombatOrders state={state} refresh={forceUiSync} toast={showToast} reserve={!criticalTriage?.release}
+              narrow={isInspectorOpenInLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
+          </Suspense>
         )}
 
         {/* LIVE AI MIND & COLONY DRAMA RIBBON (lazy-loaded, non-blocking, zero-nag) */}
@@ -4693,7 +4755,9 @@ export function App() {
                   <span>{musicMuted ? 'Off' : 'On'}</span>
                 </button>
               </div>
-              <MixSettings muted={muted} />
+              <Suspense fallback={null}>
+                <MixSettings muted={muted} />
+              </Suspense>
               {(
                 [
                   { key: 'showMinimap', label: 'Show Tactical Minimap' },

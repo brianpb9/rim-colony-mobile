@@ -1493,6 +1493,9 @@ const TOOL_CABINET_LINK_WORKSTATIONS: ReadonlyArray<StructureType> = [
   'brewery',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'drug_lab',
+  'art_bench',
 ];
 
 /**
@@ -4105,6 +4108,114 @@ export function stepCivilizationArchitect(s: GameState): boolean {
             site,
             'Fabrication Bench',
             'Mature industrial upgrade: install a Fabrication Bench to manufacture precision Components from Steel.',
+            coreReadinessSteelShield,
+            20
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // WAVE 28 — Late-Game Ore/Medicine/Art Autonomy (Day 10+: Drug Lab & Art Bench;
+  // Day 14+: Electric Smelter & Deep Drill). Strictly after core Production Hall +
+  // Social Venues + Indoor Supply Depot, no active raid, healthy reserves,
+  // 100% real costs, ZERO freebies, Day 1-9 districts 100% untouched.
+  // =========================================================================
+  if (
+    s.day >= 10 &&
+    goalDelegated(s, 'table') &&
+    !hostilesPresent &&
+    hasCoreProduction &&
+    (hasFirstSocialVenue || (c.game_hall ?? 0) > 0) &&
+    hasIndoorSupplyDepot(s)
+  ) {
+    // 1. Day 10+ Non-Electric Apothecary & Culture Benches (Drug Lab + Art Bench)
+    if (s.resources.wood >= 70 && s.resources.stone >= 45 && s.resources.steel >= 75) {
+      if (s.research.unlocked.medicine_craft && !(c.drug_lab ?? 0)) {
+        const site =
+          findIndoorDistrictSite(s, 'drug_lab', ['workshop'], pol.radius, builder) ??
+          findToolCabinetLinkSite(s, pol.radius, builder) ??
+          findCivicBuildSite(s, 'drug_lab', pol.radius, builder);
+        if (
+          placeSingle(
+            'drug_lab',
+            'drug_lab',
+            site,
+            'Drug Lab',
+            'Late-game medical autonomy: install a non-electric Drug Lab near the Production Hall to synthesize Medicine.',
+            coreReadinessSteelShield
+          )
+        ) {
+          return true;
+        }
+      }
+
+      if (!(c.art_bench ?? 0)) {
+        const site =
+          findIndoorDistrictSite(s, 'art_bench', ['workshop'], pol.radius, builder) ??
+          findToolCabinetLinkSite(s, pol.radius, builder) ??
+          findCivicBuildSite(s, 'art_bench', pol.radius, builder);
+        if (
+          placeSingle(
+            'art_bench',
+            'art_bench',
+            site,
+            'Art Bench',
+            'Late-game frontier culture: install a non-electric Art Bench near the Production Hall for Frontier Sculptures.',
+            coreReadinessSteelShield
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // 2. Day 14+ Powered Ore Extraction & Smelting (Electric Smelter + Deep Drill)
+    const hasPowerGrid = (c.solar_panel ?? 0) >= 1 && (c.battery ?? 0) >= 1;
+    const solarCapW = 420 * (c.solar_panel ?? 0);
+    const gridHeadroomW = solarCapW - power.demand;
+    if (
+      s.day >= 14 &&
+      s.research.unlocked.electricity &&
+      hasPowerGrid &&
+      s.weather.type !== 'solar_flare' &&
+      gridHeadroomW >= 220 &&
+      (s.resources.component ?? 0) >= 4 &&
+      s.resources.steel >= 95 &&
+      s.resources.stone >= 50
+    ) {
+      if (!(c.electric_smelter ?? 0)) {
+        const site =
+          findIndoorDistrictSite(s, 'electric_smelter', ['workshop'], pol.radius, builder) ??
+          findToolCabinetLinkSite(s, pol.radius, builder) ??
+          findCivicBuildSite(s, 'electric_smelter', pol.radius, builder);
+        if (
+          placeSingle(
+            'electric_smelter',
+            'electric_smelter',
+            site,
+            'Electric Smelter',
+            'Late-game metal recovery: install an Electric Smelter to refine slag and surplus weapons into Steel.',
+            coreReadinessSteelShield,
+            20
+          )
+        ) {
+          return true;
+        }
+      }
+
+      if (s.research.unlocked.stonecutting && !(c.deep_drill ?? 0)) {
+        const site = findCivicBuildSite(s, 'deep_drill', pol.radius, builder);
+        if (
+          placeSingle(
+            'deep_drill',
+            'deep_drill',
+            site,
+            'Deep Drill',
+            'Late-game ore autonomy: deploy a powered Deep Drill to extract underground Steel and Stone.',
             coreReadinessSteelShield,
             20
           )

@@ -176,6 +176,10 @@ import { runWave27ProductionMachinesIITests } from './wave27ProductionMachinesII
 import { runWave27MachineRepairUiTests } from './wave27MachineRepairUi.test';
 import { runWave27AutopilotIndustryLlmTests } from './wave27AutopilotIndustryLlm.test';
 import { runWave27MachinesIIVisualsTests } from './wave27MachinesIIVisuals.test';
+import { runWave28ProductionMachinesIIITests } from './wave28ProductionMachinesIII.test';
+import { runWave28BundleDietAndMachineUiTests } from './wave28BundleDietAndMachineUi.test';
+import { runWave28AutopilotProdIIILlmTests } from './wave28AutopilotProdIIILlm.test';
+import { runWave28MachinesIIIVisualsTests } from './wave28MachinesIIIVisuals.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5940,6 +5944,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 224 (Wave 27 1-Tap Machine Breakdown Repair & Workshop Control UI — TileContextCard, Industrial Machines Ledger, >=44px & <=285 kB)',fn:async()=>{const r=await runWave27MachineRepairUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 225 (Wave 27 Autonomous Component Repair, Workshop Link & Refinery/Fabrication Autopilot + Leader LLM Industrial Directives — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave27AutopilotIndustryLlmTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 226 (Wave 27 2.5D RimWorld Production Machines II Visuals — Butcher, Paste, Brewery, Hydroponics, Refinery, Fabrication, Zero Math.random & Parity)',fn:async()=>{const r=await runWave27MachinesIIVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 227 (Wave 28 RimWorld Production Machines III — Electric Smelter, Deep Drill, Drug Lab, Art Bench, Sun Lamp 350W Daytime & Zero Arbitrage)',fn:async()=>{const r=await runWave28ProductionMachinesIIITests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 228 (Wave 28 Entry Bundle Diet <=260 kB + 1-Tap Machine & Frontier Sculpture UI — TileContextCard, ResearchTradeModal & >=44px)',fn:async()=>{const r=await runWave28BundleDietAndMachineUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 229 (Wave 28 Autopilot Late-Game Drug Lab/Smelter/Art Bench & Leader LLM Industrial Directives — Day 10+/14+ Scaling & Crew Isolation)',fn:async()=>{const r=await runWave28AutopilotProdIIILlmTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 230 (Wave 28 2.5D RimWorld Production Machines III Visuals — Smelter, Deep Drill, Drug Lab, Art Bench, Sun Lamp & Parity)',fn:async()=>{const r=await runWave28MachinesIIIVisualsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

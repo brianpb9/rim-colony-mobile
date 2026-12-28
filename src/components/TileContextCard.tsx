@@ -6,8 +6,10 @@ import {
   Cog,
   Home,
   Link2,
+  Moon,
   Package,
   Rocket,
+  Sparkles,
   Sun,
   Trash2,
   Unlink2,
@@ -26,14 +28,22 @@ import {
   countBuiltStructure,
   craftChemfuelAtRefinery,
   dispenseNutrientPasteMeal,
+  extractDeepDrillVein,
   fabricateComponentAtBench,
   getColonyPower,
+  getColonySculptureBeautyBonus,
+  getDeepDrillYieldPerDay,
   getHydroponicsYieldPerDay,
   getModularShipChecklist,
   getWorkshopLinkBonus,
+  hasSunLampNear,
   isElectricMachineStructure,
+  isSunLampActiveHour,
   launchStatus,
   repairBrokenMachine,
+  sculptArtAtBench,
+  smeltSlagAtSmelter,
+  synthesizeMedicineAtDrugLab,
 } from '../game/engine';
 import type { GameState, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
@@ -58,6 +68,11 @@ const MACHINE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<StructureType>([
   'hydroponics_basin',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'deep_drill',
+  'drug_lab',
+  'art_bench',
+  'sun_lamp',
 ]);
 
 const WORKSHOP_LINK_RECEIVERS: ReadonlySet<string> = new Set<StructureType>([
@@ -72,6 +87,9 @@ const WORKSHOP_LINK_RECEIVERS: ReadonlySet<string> = new Set<StructureType>([
   'brewery',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'drug_lab',
+  'art_bench',
   'stove',
 ]);
 
@@ -163,7 +181,11 @@ export type MachineActionKind =
   | 'dispense_paste'
   | 'brew_ale'
   | 'refine_chemfuel'
-  | 'fabricate_component';
+  | 'fabricate_component'
+  | 'smelt_slag'
+  | 'extract_deep_vein'
+  | 'synthesize_medicine'
+  | 'sculpt_art';
 
 export interface MachineActionView {
   kind: MachineActionKind;
@@ -191,7 +213,14 @@ export interface MachineTileContextViewModel {
   gridPowered: boolean;
   solarFlare: boolean;
   operational: boolean;
-  statusBadge: 'Broken Down' | 'Powered' | 'Unpowered' | 'Operational' | 'Deconstructing';
+  statusBadge:
+    | 'Broken Down'
+    | 'Powered'
+    | 'Unpowered'
+    | 'Operational'
+    | 'Deconstructing'
+    | 'Daytime Active'
+    | 'Night Standby';
   componentsAvailable: number;
   canRepair: boolean;
   repairLabel: string;
@@ -203,6 +232,12 @@ export interface MachineTileContextViewModel {
   researchSpeedMultiplier: number;
   linkBonusLabel: string | null;
   hydroponicsYieldPerDay: number | null;
+  sunLampDaytimeActive: boolean | null;
+  sunLampBoostActive: boolean;
+  sunLampBoostLabel: string | null;
+  deepDrillYieldPerDay: { steelPerDay: number; stonePerDay: number; activeCount: number } | null;
+  sculpturesCount: number | null;
+  sculptureBeautyBonus: number | null;
   machineAction: MachineActionView | null;
   markedForDeconstruct: boolean;
   canDeconstruct: boolean;
@@ -507,7 +542,7 @@ export function buildTileContextViewModel(
     };
   }
 
-  // 3. Wave 26/27 Production & Link Machines OR ANY broken electric machine
+  // 3. Wave 26/27/28 Production & Link Machines OR ANY broken electric machine
   if (st && stType && (MACHINE_CONTEXT_STRUCTURES.has(stType) || st.brokenDown === true)) {
     const structureType = stType as StructureType;
     const structDef = STRUCTURES[structureType];
@@ -518,7 +553,14 @@ export function buildTileContextViewModel(
     const isDamaged = hp < maxHp;
     const electric = isElectricMachineStructure(structureType);
     const powerDrawW = Math.max(0, Math.round(structDef?.powerDraw ?? 0));
-    const powerTag = electric ? `Electric (${powerDrawW}W)` : 'Non-Electric (0W)';
+    const powerTag =
+      structureType === 'sun_lamp'
+        ? 'Electric (350W Daytime)'
+        : structureType === 'drug_lab' || structureType === 'art_bench'
+          ? '0W Non-Electric'
+          : electric
+            ? `Electric (${powerDrawW}W)`
+            : 'Non-Electric (0W)';
     const brokenDown = st.brokenDown === true;
     const markedForDeconstruct = tile.designation === 'deconstruct';
     const burning = (tile.fire ?? 0) > 0;
@@ -527,18 +569,36 @@ export function buildTileContextViewModel(
 
     const canQueryEngine = Boolean(state.weather && state.shipLaunch);
     const gridPowered = canQueryEngine ? getColonyPower(state).powered : false;
+    const sunLampDaytimeActive =
+      structureType === 'sun_lamp'
+        ? isSunLampActiveHour({ hour: typeof state.hour === 'number' ? state.hour : 12 })
+        : null;
     const operational =
-      hp > 0 && !brokenDown && !markedForDeconstruct && !burning && (!electric || gridPowered);
+      structureType === 'sun_lamp'
+        ? hp > 0 &&
+          !brokenDown &&
+          !markedForDeconstruct &&
+          !burning &&
+          Boolean(sunLampDaytimeActive) &&
+          gridPowered &&
+          !solarFlare
+        : hp > 0 && !brokenDown && !markedForDeconstruct && !burning && (!electric || gridPowered);
 
     const statusBadge: MachineTileContextViewModel['statusBadge'] = brokenDown
       ? 'Broken Down'
       : markedForDeconstruct
         ? 'Deconstructing'
-        : electric
-          ? gridPowered
-            ? 'Powered'
-            : 'Unpowered'
-          : 'Operational';
+        : structureType === 'sun_lamp'
+          ? !sunLampDaytimeActive
+            ? 'Night Standby'
+            : gridPowered && !solarFlare
+              ? 'Daytime Active'
+              : 'Unpowered'
+          : electric
+            ? gridPowered
+              ? 'Powered'
+              : 'Unpowered'
+            : 'Operational';
 
     const componentsAvailable = Math.max(0, Math.floor(state.resources?.component ?? 0));
     const repairLabel = 'Repair Machine (1 Component)';
@@ -627,6 +687,8 @@ export function buildTileContextViewModel(
         linkedWorkshops > 0
           ? `Tool Cabinets: ${Math.min(2, toolCabinetCount + 1)}/2 (+${Math.min(24, (toolCabinetCount + 1) * 12)}% Work · ${linkedWorkshops} ${linkedWorkshops === 1 ? 'Workshop' : 'Workshops'})`
           : `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
+    } else if (structureType === 'sun_lamp' || structureType === 'deep_drill') {
+      linkBonusLabel = null;
     } else {
       linkBonusLabel = `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
     }
@@ -638,12 +700,51 @@ export function buildTileContextViewModel(
           : 0
         : null;
 
+    let sunLampBoostActive = false;
+    let sunLampBoostLabel: string | null = null;
+    if (structureType === 'hydroponics_basin') {
+      sunLampBoostActive = Boolean(
+        operational && !solarFlare && canQueryEngine && hasSunLampNear(state, tx, ty)
+      );
+      sunLampBoostLabel = sunLampBoostActive ? 'Sun Lamp +35% Growth Boost' : null;
+    } else if (structureType === 'sun_lamp') {
+      sunLampBoostActive = Boolean(operational);
+      sunLampBoostLabel = brokenDown
+        ? 'Grow Lamp Offline (Broken Down)'
+        : !sunLampDaytimeActive
+          ? 'Daytime Sleep (0W Night · resumes 06:00)'
+          : solarFlare
+            ? 'Offline during Solar Flare'
+            : !gridPowered
+              ? 'Requires grid power (350W Daytime)'
+              : 'Active 06:00-20:00 (+35% Hydroponics within 4 tiles)';
+    }
+
+    const deepDrillYieldPerDay =
+      structureType === 'deep_drill'
+        ? canQueryEngine
+          ? getDeepDrillYieldPerDay(state)
+          : { steelPerDay: 0, stonePerDay: 0, activeCount: 0 }
+        : null;
+
+    const sculpturesCount =
+      structureType === 'art_bench'
+        ? Array.isArray(state.sculptures)
+          ? state.sculptures.length
+          : 0
+        : null;
+    const sculptureBeautyBonus =
+      structureType === 'art_bench' ? getColonySculptureBeautyBonus(state) : null;
+
     // Machine-specific 1-tap paid action when not broken down
     let machineAction: MachineActionView | null = null;
     if (!brokenDown) {
       const rawFood = Math.max(0, Math.floor(state.resources?.raw_food ?? 0));
       const wood = Math.max(0, Math.floor(state.resources?.wood ?? 0));
       const steel = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+      const stone = Math.max(0, Math.floor(state.resources?.stone ?? 0));
+      const silver = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+      const nowSec = typeof state.gameTime === 'number' && Number.isFinite(state.gameTime) ? state.gameTime : 0;
       const baseBlockReason = campaignLocked
         ? 'Campaign ended'
         : markedForDeconstruct
@@ -724,6 +825,93 @@ export function buildTileContextViewModel(
           canRun: disabledReason === null,
           disabledReason,
         };
+      } else if (structureType === 'electric_smelter') {
+        const cdRem =
+          state.smelterCooldownUntil !== undefined &&
+          Number.isFinite(state.smelterCooldownUntil) &&
+          nowSec < state.smelterCooldownUntil
+            ? Math.max(1, Math.ceil(state.smelterCooldownUntil - nowSec))
+            : 0;
+        const cooldownReason = cdRem > 0 ? `Cooling down (${cdRem}s)` : null;
+        const materialReason =
+          stone < 14 && wood < 4
+            ? 'Need 14 Stone & 4 Wood'
+            : stone < 14
+              ? 'Need 14 Stone'
+              : wood < 4
+                ? 'Need 4 Wood'
+                : null;
+        const disabledReason = baseBlockReason ?? cooldownReason ?? materialReason;
+        machineAction = {
+          kind: 'smelt_slag',
+          label: 'Smelt Slag (+8 Steel)',
+          costLabel: '14 Stone, 4 Wood',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'deep_drill') {
+        const cdRem =
+          state.deepDrillManualCooldownUntil !== undefined &&
+          Number.isFinite(state.deepDrillManualCooldownUntil) &&
+          nowSec < state.deepDrillManualCooldownUntil
+            ? Math.max(1, Math.ceil(state.deepDrillManualCooldownUntil - nowSec))
+            : 0;
+        const cooldownReason = cdRem > 0 ? `Core bit cooling (${cdRem}s)` : null;
+        const disabledReason = baseBlockReason ?? cooldownReason;
+        machineAction = {
+          kind: 'extract_deep_vein',
+          label: 'Extract Deep Vein (+4 Steel, +3 Stone)',
+          costLabel: 'Powered Deep Core (45s cooldown)',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'drug_lab') {
+        const cdRem =
+          state.drugLabCooldownUntil !== undefined &&
+          Number.isFinite(state.drugLabCooldownUntil) &&
+          nowSec < state.drugLabCooldownUntil
+            ? Math.max(1, Math.ceil(state.drugLabCooldownUntil - nowSec))
+            : 0;
+        const cooldownReason = cdRem > 0 ? `Synthesizing (${cdRem}s)` : null;
+        const missing: string[] = [];
+        if (rawFood < 12) missing.push('12 Raw Food');
+        if (wood < 12) missing.push('12 Wood');
+        if (silver < 10) missing.push('10 Silver');
+        const materialReason = missing.length > 0 ? `Need ${missing.join(', ')}` : null;
+        const disabledReason = baseBlockReason ?? cooldownReason ?? materialReason;
+        machineAction = {
+          kind: 'synthesize_medicine',
+          label: 'Synthesize Medicine (+2 Med)',
+          costLabel: '12 Raw Food, 12 Wood, 10 Silver',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'art_bench') {
+        const cdRem =
+          state.artBenchCooldownUntil !== undefined &&
+          Number.isFinite(state.artBenchCooldownUntil) &&
+          nowSec < state.artBenchCooldownUntil
+            ? Math.max(1, Math.ceil(state.artBenchCooldownUntil - nowSec))
+            : 0;
+        const cooldownReason = cdRem > 0 ? `Carving (${cdRem}s)` : null;
+        const galleryFullReason =
+          (sculpturesCount ?? 0) >= 12 ? 'Gallery full (12/12 sculptures)' : null;
+        const materialReason =
+          stone < 24 && wood < 16
+            ? 'Need 24 Stone & 16 Wood'
+            : stone < 24
+              ? 'Need 24 Stone'
+              : wood < 16
+                ? 'Need 16 Wood'
+                : null;
+        const disabledReason = baseBlockReason ?? cooldownReason ?? galleryFullReason ?? materialReason;
+        machineAction = {
+          kind: 'sculpt_art',
+          label: 'Sculpt Frontier Art',
+          costLabel: '24 Stone, 16 Wood',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
       }
     }
 
@@ -756,6 +944,12 @@ export function buildTileContextViewModel(
       researchSpeedMultiplier,
       linkBonusLabel,
       hydroponicsYieldPerDay,
+      sunLampDaytimeActive,
+      sunLampBoostActive,
+      sunLampBoostLabel,
+      deepDrillYieldPerDay,
+      sculpturesCount,
+      sculptureBeautyBonus,
       machineAction,
       markedForDeconstruct,
       canDeconstruct: isManual && !markedForDeconstruct,
@@ -805,6 +999,7 @@ export function TileContextCard({
     state.gridVersion,
     state.resources.wood,
     state.resources.steel,
+    state.resources.stone,
     state.resources.raw_food,
     state.resources.meal,
     state.resources.medicine,
@@ -813,7 +1008,13 @@ export function TileContextCard({
     state.resources.chemfuel,
     state.batteryCharge,
     state.hour,
+    state.gameTime,
     state.lastAleBrewAt,
+    state.smelterCooldownUntil,
+    state.deepDrillManualCooldownUntil,
+    state.drugLabCooldownUntil,
+    state.artBenchCooldownUntil,
+    state.sculptures?.length,
     state.shipLaunch.active,
     state.shipLaunch.progress,
     state.shipLaunch.wavesSpawned,
@@ -858,6 +1059,22 @@ export function TileContextCard({
       reason = res.reason;
     } else if (action.kind === 'fabricate_component') {
       const res = fabricateComponentAtBench(state);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'smelt_slag') {
+      const res = smeltSlagAtSmelter(state);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'extract_deep_vein') {
+      const res = extractDeepDrillVein(state, vm.tx, vm.ty);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'synthesize_medicine') {
+      const res = synthesizeMedicineAtDrugLab(state);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'sculpt_art') {
+      const res = sculptArtAtBench(state);
       ok = res.ok;
       reason = res.reason;
     }
@@ -936,13 +1153,19 @@ export function TileContextCard({
                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
                     vm.brokenDown
                       ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
-                      : vm.operational
-                        ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
-                        : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                      : vm.statusBadge === 'Night Standby'
+                        ? 'bg-[#1A2433] border-[#8FA8C9]/55 text-[#C7D9F0]'
+                        : vm.operational
+                          ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                          : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
                   }`}
                 >
                   {vm.brokenDown ? (
                     <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.statusBadge === 'Night Standby' ? (
+                    <Moon className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.statusBadge === 'Daytime Active' ? (
+                    <Sun className="w-3 h-3 shrink-0" aria-hidden />
                   ) : vm.electric ? (
                     <Zap className="w-3 h-3 shrink-0" aria-hidden />
                   ) : (
@@ -1100,10 +1323,70 @@ export function TileContextCard({
           )}
 
           {vm.hydroponicsYieldPerDay !== null && (
-            <div className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-[#98DBEC] font-semibold">Colony Hydroponics Output</span>
+            <div className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[#98DBEC] font-semibold">Colony Hydroponics Output</span>
+                {vm.sunLampBoostActive && (
+                  <span
+                    data-testid="tile-context-sun-lamp-boost"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#2B2413] border border-[#FACC15]/60 text-[#FDE047] text-[10px] font-bold leading-none shrink-0"
+                  >
+                    <Sun className="w-3 h-3 shrink-0" aria-hidden />
+                    <span>Sun Lamp +35%</span>
+                  </span>
+                )}
+              </span>
               <span className="font-bold text-[#F1EDE2] rf-nums">
                 +{vm.hydroponicsYieldPerDay} Raw Food/day
+              </span>
+            </div>
+          )}
+
+          {vm.structureType === 'sun_lamp' && vm.sunLampBoostLabel && (
+            <div
+              data-testid="tile-context-sun-lamp-status"
+              className={`rounded-lg border px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold ${
+                vm.sunLampBoostActive
+                  ? 'bg-[#2B2413]/85 border-[#FACC15]/55 text-[#FEF08A]'
+                  : vm.statusBadge === 'Night Standby'
+                    ? 'bg-[#1A2433]/85 border-[#8FA8C9]/50 text-[#C7D9F0]'
+                    : 'bg-[#2B2016]/85 border-[#F1A543]/55 text-[#FFD08A]'
+              }`}
+            >
+              {vm.statusBadge === 'Night Standby' ? (
+                <Moon className="w-3.5 h-3.5 text-[#9BB7DB] shrink-0" aria-hidden />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-[#FACC15] shrink-0" aria-hidden />
+              )}
+              <span className="min-w-0 leading-snug">{vm.sunLampBoostLabel}</span>
+            </div>
+          )}
+
+          {vm.deepDrillYieldPerDay !== null && (
+            <div
+              data-testid="tile-context-deep-drill-yield"
+              className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+            >
+              <span className="text-[#98DBEC] font-semibold">
+                Passive Drill Output ({vm.deepDrillYieldPerDay.activeCount}/3 online)
+              </span>
+              <span className="font-bold text-[#F1EDE2] rf-nums">
+                +{vm.deepDrillYieldPerDay.steelPerDay} Steel, +{vm.deepDrillYieldPerDay.stonePerDay} Stone/day
+              </span>
+            </div>
+          )}
+
+          {vm.sculpturesCount !== null && (
+            <div
+              data-testid="tile-context-art-gallery"
+              className="rounded-lg bg-[#1D1B2E]/85 border border-[#A78BFA]/45 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+            >
+              <span className="flex items-center gap-1.5 text-[#D8CCF8] font-semibold">
+                <Sparkles className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden />
+                <span>Frontier Gallery: {vm.sculpturesCount}/12</span>
+              </span>
+              <span className="font-bold text-[#F1EDE2] rf-nums">
+                +{vm.sculptureBeautyBonus ?? 0} Colony Beauty
               </span>
             </div>
           )}

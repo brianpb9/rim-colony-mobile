@@ -38,6 +38,12 @@ export default defineConfig({
               return 'qr-vendor';
             }
           }
+          if (id.includes('/src/components/CharacterPortraitSVG.tsx')) {
+            return 'ui-portraits';
+          }
+          if (id.includes('/src/components/BuildIcon.tsx')) {
+            return 'ui-icons';
+          }
           if (id.includes('/src/game/story/starts/')) {
             return 'story-starts';
           }

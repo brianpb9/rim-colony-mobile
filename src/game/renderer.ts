@@ -10,7 +10,13 @@ import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
 import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } from './ai/roomDynamics';
 import { ColonyIndex, getColonyIndex, isTileEnclosed } from './colonyIndex';
-import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
+import {
+  getAmbientTemperature,
+  getColonyPower,
+  getDragTiles,
+  getLiveRoomTemperatureAt,
+  isSunLampActiveHour,
+} from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
 import type { AnimalPen, AnimalRecord, AnimalSpecies } from './ai/animalHusbandry';
 import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
@@ -1697,6 +1703,19 @@ function drawStructure(
     );
   } else if (isWave27ProductionStructure(rawStructType)) {
     drawWave27ProductionStructure(
+      ctx,
+      state,
+      tile,
+      rawStructType,
+      px,
+      py,
+      animTime,
+      powered,
+      lowPerf,
+      reducedMotion
+    );
+  } else if (isWave28ProductionStructure(rawStructType)) {
+    drawWave28ProductionStructure(
       ctx,
       state,
       tile,
@@ -6772,6 +6791,21 @@ function collectWorldLights(
       });
     }
   }
+  const drugLabTiles = structTilesMap['drug_lab'];
+  if (drugLabTiles) {
+    for (let i = 0; i < drugLabTiles.length; i++) {
+      const t = drugLabTiles[i];
+      if (isStructureBrokenDown(t.structure)) continue;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 2.1 * TILE_SIZE,
+        haloColor: '251, 191, 36',
+        haloAlpha: 0.15,
+        warm: true,
+      });
+    }
+  }
   if (powered) {
     const pushOperationalMachineLights = (
       key: string,
@@ -6801,6 +6835,10 @@ function collectWorldLights(
     pushOperationalMachineLights('hydroponics_basin', 3.0, '103, 232, 249', 0.21);
     pushOperationalMachineLights('biofuel_refinery', 2.6, '245, 158, 11', 0.17, true);
     pushOperationalMachineLights('fabrication_bench', 3.2, '56, 189, 248', 0.19);
+    pushOperationalMachineLights('electric_smelter', 3.0, '234, 88, 12', 0.21, true);
+    if (isSunLampActiveHour(state)) {
+      pushOperationalMachineLights('sun_lamp', 4.4, '254, 243, 199', 0.28, true);
+    }
   }
 
   for (let i = 0; i < idx.fireTiles.length; i++) {
@@ -7179,6 +7217,17 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
                     : stStr === 'biofuel_refinery'
                       ? '#f59e0b'
                       : '#38bdf8';
+        } else if (isWave28ProductionStructure(stStr)) {
+          mctx.fillStyle =
+            stStr === 'electric_smelter'
+              ? '#ea580c'
+              : stStr === 'deep_drill'
+                ? '#eab308'
+                : stStr === 'drug_lab'
+                  ? '#10b981'
+                  : stStr === 'art_bench'
+                    ? '#e2e8f0'
+                    : '#fde047';
         }
         else if (st === 'turret' || st === 'mortar') mctx.fillStyle = '#38bdf8';
         else if (st === 'campfire' || st === 'torch' || st === 'lamp') mctx.fillStyle = '#f5a642';
@@ -13070,6 +13119,9 @@ const CRAFT_FORGE_TYPES = new Set<string>([
   'machining_table',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'drug_lab',
+  'art_bench',
 ]);
 
 const CRAFT_COOK_TYPES = new Set<string>(['stove', 'campfire', 'butcher_table', 'brewery']);
@@ -16575,6 +16627,9 @@ const TOOL_CABINET_LINK_WORKSHOP_SET = new Set<string>([
   'brewery',
   'biofuel_refinery',
   'fabrication_bench',
+  'electric_smelter',
+  'drug_lab',
+  'art_bench',
   'forge',
   'stove',
   'mill',
@@ -18570,8 +18625,842 @@ export function drawWave27ProductionStructure(
   ctx.restore();
 }
 
+// ============================================================================
+// Wave 28: 2.5D RimWorld Production Machines III Visuals
+// (Electric Smelter, Deep Drill, Drug Lab, Art Bench, Sun Lamp —
+//  strict zero RNG calls, 0 NaN, read-only, lowPerf safe)
+// ============================================================================
 
+export type Wave28ProductionStructureKind =
+  | 'electric_smelter'
+  | 'deep_drill'
+  | 'drug_lab'
+  | 'art_bench'
+  | 'sun_lamp';
 
+export const WAVE28_PRODUCTION_STRUCTURE_KINDS: readonly Wave28ProductionStructureKind[] = [
+  'electric_smelter',
+  'deep_drill',
+  'drug_lab',
+  'art_bench',
+  'sun_lamp',
+] as const;
 
+const WAVE28_PRODUCTION_STRUCTURE_SET = new Set<string>(WAVE28_PRODUCTION_STRUCTURE_KINDS);
 
+export function isWave28ProductionStructure(
+  st: string | undefined | null
+): st is Wave28ProductionStructureKind {
+  return typeof st === 'string' && WAVE28_PRODUCTION_STRUCTURE_SET.has(st);
+}
 
+/**
+ * Renders the 5 Wave 28 RimWorld Production Machines III stylized 2.5D sprites:
+ * - `electric_smelter`: heavy riveted cast-iron smelter housing, recessed molten orange-amber
+ *   crucible glow (`#f59e0b`/`#ea580c`) with deterministic gentle heat shimmer/ember motes
+ *   when powered & `!brokenDown`, stacked steel ingots on side shelf (`lowPerf` culls shimmer/embers).
+ * - `deep_drill`: rugged industrial steel tripod gantry with yellow-amber hazard chevrons,
+ *   vertical helical drill auger shaft with deterministic rotation lines & subtle rock-dust puffs
+ *   when powered & `!brokenDown`, bore collar on ground (`lowPerf` culls dust/spin highlights).
+ * - `drug_lab`: timber-and-steel apothecary bench with emerald (`#10b981`) & amber glass vials,
+ *   copper alembic condenser coil, ceramic mortar & pestle, warm tabletop oil lamp.
+ * - `art_bench`: oak sculptor's workbench with pale marble/alabaster bust on carved plinth,
+ *   brass chisel & wooden mallet, subtle stone dust curls (`lowPerf` culls dust curls).
+ * - `sun_lamp`: brushed-steel tripod dome reflector with glowing warm-white/golden photosynthetic
+ *   light cone & gentle radial grow-aura during daytime (`isSunLampActiveHour(state)`) when powered
+ *   & `!brokenDown`; visibly dimmed/standby at night (`20:00–06:00`); radial aura culled in `lowPerf`.
+ */
+export function drawWave28ProductionStructure(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tile: Tile,
+  kind: Wave28ProductionStructureKind,
+  px: number,
+  py: number,
+  animTime: number,
+  powered: boolean,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const safeTx = Number.isFinite(tile?.x) ? tile.x : 0;
+  const safeTy = Number.isFinite(tile?.y) ? tile.y : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const seed = tileHash(safeTx + 29, safeTy + 53);
+  const broken = isStructureBrokenDown(tile.structure);
+  const operational = powered && !broken;
+
+  ctx.save();
+
+  if (kind === 'electric_smelter') {
+    // Heavy riveted cast-iron smelter housing, recessed molten orange-amber crucible glow,
+    // deterministic heat shimmer/ember motes (culled in lowPerf), and stacked steel ingots on side shelf
+    drawBuildingShadow(ctx, px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 7.5, 4);
+
+    // Outer heavy cast-iron furnace base
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 8, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Main riveted cast-iron furnace body & beveled top hood
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 4.2, py + 6.4, 20.6, TILE_SIZE - 11.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 4.2, py + 6.4, 20.6, 4.4);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 4.6, py + 6.4, 19.8, 1.5);
+
+    // Rear flue chimney stack
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 6.8, py + 4.8, 8.2, 3.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 6.2, py + 4.4, 9.4, 1.4);
+
+    // Cast-iron perimeter rivets along upper hood and lower apron
+    ctx.fillStyle = '#94a3b8';
+    const rivetXs = lowPerf ? [px + 6.4, px + 22.6] : [px + 6.4, px + 11.8, px + 17.2, px + 22.6];
+    for (let i = 0; i < rivetXs.length; i++) {
+      ctx.beginPath();
+      ctx.arc(rivetXs[i], py + 9.4, 0.85, 0, Math.PI * 2);
+      ctx.arc(rivetXs[i], py + 31.2, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Recessed molten crucible chamber
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(px + 5.8, py + 11.8, 17.4, 17.6, 3.0);
+    ctx.fill();
+    ctx.fillStyle = '#431407';
+    ctx.beginPath();
+    ctx.roundRect(px + 6.8, py + 12.8, 15.4, 15.6, 2.4);
+    ctx.fill();
+
+    if (operational) {
+      // Molten orange-amber crucible bath (#ea580c -> #f59e0b -> #fbbf24)
+      ctx.fillStyle = '#ea580c';
+      ctx.beginPath();
+      ctx.roundRect(px + 7.4, py + 14.0, 14.2, 13.6, 2.2);
+      ctx.fill();
+
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.roundRect(px + 8.6, py + 15.6, 11.8, 10.6, 2.0);
+      ctx.fill();
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(px + 9.6, py + 17.4, 9.8, 6.2);
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(px + 10.8, py + 18.8, 7.4, 2.8);
+
+      // Heavy cast-iron furnace grate bars across crucible opening
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 11.2, py + 12.6, 1.5, 16.0);
+      ctx.fillRect(px + 16.4, py + 12.6, 1.5, 16.0);
+
+      // Deterministic radial heat bloom, heat shimmer curves & rising ember motes (culled in lowPerf)
+      if (!lowPerf) {
+        const glowPulse = reducedMotion ? 0.36 : 0.28 + Math.sin(safeTime * 4.6 + seed * 6.28) * 0.1;
+        const crucibleX = px + 14.5;
+        const crucibleY = py + 20.6;
+        const heatGrad = ctx.createRadialGradient(crucibleX, crucibleY, 1.8, crucibleX, crucibleY, 13.5);
+        heatGrad.addColorStop(0, `rgba(254, 240, 138, ${(glowPulse * 1.15).toFixed(2)})`);
+        heatGrad.addColorStop(0.5, `rgba(245, 158, 11, ${(glowPulse * 0.72).toFixed(2)})`);
+        heatGrad.addColorStop(1, 'rgba(234, 88, 12, 0)');
+        ctx.fillStyle = heatGrad;
+        ctx.beginPath();
+        ctx.arc(crucibleX, crucibleY, 13.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Gentle wavy heat-shimmer curves rising above crucible mouth
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.52)';
+        ctx.lineWidth = 1.05;
+        ctx.lineCap = 'round';
+        for (let sIdx = 0; sIdx < 2; sIdx++) {
+          const sway = reducedMotion
+            ? (sIdx === 0 ? -1.4 : 1.4)
+            : Math.sin(safeTime * 3.8 + seed * 5.2 + sIdx * 2.4) * 1.8;
+          const baseX = px + 11.5 + sIdx * 6.0;
+          ctx.beginPath();
+          ctx.moveTo(baseX, py + 14.8);
+          ctx.quadraticCurveTo(baseX + sway, py + 11.2, baseX - sway * 0.6, py + 7.6);
+          ctx.stroke();
+        }
+
+        // 3 deterministic rising molten ember motes
+        for (let e = 0; e < 3; e++) {
+          const phase = reducedMotion
+            ? (0.2 + e * 0.31) % 1
+            : (safeTime * 0.68 + seed * 4.7 + e * 0.33) % 1;
+          const drift = Math.sin(phase * Math.PI * 2 + seed * 6.28 + e * 2.1) * 2.2;
+          const ex = px + 10.6 + e * 3.8 + drift;
+          const ey = py + 18.6 - phase * 12.2;
+          const er = Math.max(0.7, 1.35 - phase * 0.55);
+          ctx.fillStyle = e % 2 === 0 ? '#fde047' : '#fb923c';
+          ctx.beginPath();
+          ctx.arc(ex, ey, er, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else {
+      // Cooled dark slag bed when unpowered or brokenDown
+      ctx.fillStyle = '#3f3f46';
+      ctx.beginPath();
+      ctx.roundRect(px + 7.6, py + 14.2, 13.8, 13.2, 2.0);
+      ctx.fill();
+      ctx.fillStyle = '#52525b';
+      ctx.fillRect(px + 9.2, py + 16.4, 10.4, 7.6);
+      if (!broken) {
+        ctx.fillStyle = '#7c2d12';
+        ctx.fillRect(px + 10.6, py + 19.2, 7.6, 2.4);
+      }
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 11.2, py + 12.6, 1.5, 16.0);
+      ctx.fillRect(px + 16.4, py + 12.6, 1.5, 16.0);
+    }
+
+    // Right side steel ingot shelf & stacked beveled steel ingots
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 25.4, py + 11.4, 10.2, 20.6);
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 26.2, py + 12.2, 8.6, 19.0);
+    // Shelf horizontal steel tier divider
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 26.2, py + 21.4, 8.6, 1.6);
+
+    // Lower pair of stacked steel ingots + upper central ingot
+    const drawSteelIngot = (ix: number, iy: number, iw: number, ih: number) => {
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 0.85;
+      ctx.fillRect(ix, iy, iw, ih);
+      ctx.strokeRect(ix, iy, iw, ih);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(ix + 0.6, iy + 0.6, iw - 1.2, ih * 0.48);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(ix + 0.8, iy + 0.7, iw - 1.6, 1.0);
+    };
+    drawSteelIngot(px + 26.9, py + 26.8, 3.4, 3.8);
+    drawSteelIngot(px + 30.7, py + 26.8, 3.4, 3.8);
+    drawSteelIngot(px + 28.6, py + 23.2, 3.8, 3.6);
+    drawSteelIngot(px + 27.2, py + 16.8, 6.4, 3.8);
+    drawSteelIngot(px + 28.0, py + 13.2, 4.8, 3.4);
+
+    // Upper-right status indicator lamp
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(px + 26.2, py + 6.4, 8.6, 3.8);
+    ctx.fillStyle = operational ? '#f59e0b' : broken ? '#f97316' : '#64748b';
+    ctx.beginPath();
+    ctx.arc(px + 30.5, py + 8.3, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'deep_drill') {
+    // Rugged industrial steel tripod gantry with yellow-amber hazard chevrons,
+    // vertical helical drill auger shaft with deterministic rotation lines & subtle rock-dust puffs,
+    // and ground bore collar (lowPerf culls dust/spin highlights)
+    drawBuildingShadow(ctx, px + 3.5, py + 5.5, TILE_SIZE - 7, TILE_SIZE - 8, 5);
+
+    // Ground bore collar & drilled shaft opening
+    const boreY = py + 29.8;
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.ellipse(cx, boreY, 10.6, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.ellipse(cx, boreY - 0.5, 7.9, 3.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.ellipse(cx, boreY - 0.3, 4.8, 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Collar anchor bolts
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath();
+    ctx.arc(cx - 8.4, boreY, 0.9, 0, Math.PI * 2);
+    ctx.arc(cx + 8.4, boreY, 0.9, 0, Math.PI * 2);
+    ctx.arc(cx, boreY + 3.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rugged steel tripod gantry legs & bolted footpads
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, py + 8.4);
+    ctx.lineTo(px + 6.4, py + 32.8);
+    ctx.moveTo(cx, py + 8.4);
+    ctx.lineTo(px + 33.6, py + 32.8);
+    ctx.moveTo(cx, py + 8.4);
+    ctx.lineTo(cx, py + 4.4);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 1.2, py + 9.2);
+    ctx.lineTo(px + 6.0, py + 32.2);
+    ctx.moveTo(cx + 1.2, py + 9.2);
+    ctx.lineTo(px + 33.2, py + 32.2);
+    ctx.stroke();
+
+    // Heavy tripod footpads
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 3.8, py + 31.2, 5.4, 3.6);
+    ctx.fillRect(px + 30.8, py + 31.2, 5.4, 3.6);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 4.4, py + 31.6, 4.2, 1.2);
+    ctx.fillRect(px + 31.4, py + 31.6, 4.2, 1.2);
+
+    // Mid-gantry cross-brace beam with yellow-amber hazard chevrons
+    ctx.fillStyle = '#eab308';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    ctx.fillRect(px + 9.4, py + 14.4, 21.2, 4.5);
+    ctx.strokeRect(px + 9.4, py + 14.4, 21.2, 4.5);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(px + 9.9, py + 17.1, 20.2, 1.3);
+
+    // Diagonal charcoal hazard chevrons across the yellow-amber beam
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let c = 0; c < 4; c++) {
+      const chx = px + 11.2 + c * 4.8;
+      ctx.moveTo(chx, py + 18.6);
+      ctx.lineTo(chx + 2.6, py + 14.7);
+    }
+    ctx.stroke();
+
+    // Vertical helical drill auger shaft descending into bore collar
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.05;
+    ctx.fillRect(cx - 2.8, py + 11.4, 5.6, 18.2);
+    ctx.strokeRect(cx - 2.8, py + 11.4, 5.6, 18.2);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(cx - 2.1, py + 11.8, 1.8, 17.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(cx + 1.0, py + 11.8, 1.2, 17.4);
+
+    // Deterministic helical rotation lines along drill auger shaft
+    const spinPhase =
+      operational && !reducedMotion ? (safeTime * 3.8 + seed * 6.28) % 1 : 0.25;
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    for (let f = 0; f < 4; f++) {
+      const fy = py + 12.6 + ((f + spinPhase) % 4) * 4.1;
+      ctx.moveTo(cx - 2.9, fy);
+      ctx.lineTo(cx + 2.9, fy + 1.9);
+    }
+    ctx.stroke();
+
+    // Active spin highlight streaks & subtle deterministic rock-dust puffs (culled in lowPerf)
+    if (operational && !lowPerf) {
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      for (let f = 0; f < 3; f++) {
+        const fy = py + 13.0 + ((f + spinPhase + 0.5) % 3) * 5.0;
+        ctx.moveTo(cx - 2.0, fy);
+        ctx.lineTo(cx + 1.4, fy + 1.2);
+      }
+      ctx.stroke();
+
+      // Subtle deterministic rock-dust puffs erupting gently from bore collar
+      for (let d = 0; d < 3; d++) {
+        const dPhase = reducedMotion
+          ? (0.25 + d * 0.28) % 1
+          : (safeTime * 1.15 + seed * 5.3 + d * 0.33) % 1;
+        const side = d === 0 ? -1 : d === 1 ? 1 : 0;
+        const dx = cx + side * (3.2 + dPhase * 5.8) + Math.sin(dPhase * 6.28 + d) * 1.0;
+        const dy = boreY - 0.8 - dPhase * 4.8;
+        const dr = 1.5 + dPhase * 2.1;
+        const alpha = Math.max(0.08, (1 - dPhase) * 0.55);
+        ctx.fillStyle = `rgba(214, 211, 209, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Upper hydraulic rotary motor crown
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(cx - 7.0, py + 4.8, 14.0, 7.6, 2.4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(cx - 5.4, py + 5.7, 10.8, 1.8);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(cx - 5.6, py + 9.2, 7.0, 1.8);
+
+    // Rotary motor power status LED
+    ctx.fillStyle = operational ? '#22c55e' : broken ? '#f97316' : '#64748b';
+    ctx.beginPath();
+    ctx.arc(cx + 4.0, py + 10.0, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'drug_lab') {
+    // Non-electric timber-and-steel apothecary bench with emerald (#10b981) & amber glass vials,
+    // copper alembic condenser coil, ceramic mortar & pestle, and warm tabletop oil lamp
+    drawBuildingShadow(ctx, px + 2.5, py + 5.2, TILE_SIZE - 5, TILE_SIZE - 8.2, 4);
+
+    // Steel-framed apothecary workbench base
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 9, 3.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed-steel rear splash rail
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 4.2, py + 6.8, TILE_SIZE - 8.4, 3.2);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 4.6, py + 6.8, TILE_SIZE - 9.2, 1.1);
+
+    // Warm varnished oak tabletop + front bevel
+    ctx.fillStyle = '#92592c';
+    ctx.fillRect(px + 4.2, py + 29.0, TILE_SIZE - 8.4, 4.0);
+    ctx.fillStyle = '#b47439';
+    ctx.fillRect(px + 4.2, py + 10.0, TILE_SIZE - 8.4, 19.2);
+    ctx.fillStyle = '#d69b5c';
+    ctx.fillRect(px + 4.6, py + 10.0, TILE_SIZE - 9.2, 1.8);
+
+    // Left vial rack with emerald (#10b981) & amber (#f59e0b) glass vials
+    ctx.fillStyle = '#4a2c17';
+    ctx.fillRect(px + 5.2, py + 18.8, 9.6, 2.2);
+    const vials: Array<{ vx: number; body: string; glint: string }> = [
+      { vx: px + 6.0, body: '#10b981', glint: '#34d399' },
+      { vx: px + 9.0, body: '#f59e0b', glint: '#fde047' },
+      { vx: px + 12.0, body: '#10b981', glint: '#a7f3d0' },
+    ];
+    for (let v = 0; v < vials.length; v++) {
+      const vl = vials[v];
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(vl.vx + 0.5, py + 11.4, 1.4, 1.8);
+      ctx.fillStyle = vl.body;
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.roundRect(vl.vx, py + 13.0, 2.4, 6.2, 0.9);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = vl.glint;
+      ctx.fillRect(vl.vx + 0.4, py + 13.8, 0.8, 3.8);
+    }
+
+    // Center-back copper alembic bulb & coiled condenser pipe
+    const ax = px + 19.4;
+    const ay = py + 14.6;
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.arc(ax, ay, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.arc(ax - 0.8, ay - 0.8, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Coiled copper condenser tube
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.9;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(ax + 2.4, ay - 2.4);
+    ctx.quadraticCurveTo(px + 27.6, py + 10.6, px + 24.4, py + 14.0);
+    ctx.quadraticCurveTo(px + 21.8, py + 16.2, px + 27.2, py + 17.2);
+    ctx.stroke();
+    if (!lowPerf) {
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(ax + 2.4, ay - 2.8);
+      ctx.quadraticCurveTo(px + 27.2, py + 10.2, px + 24.2, py + 13.6);
+      ctx.stroke();
+    }
+
+    // Emerald distillate catch flask beneath condenser tip
+    ctx.fillStyle = '#10b981';
+    ctx.beginPath();
+    ctx.arc(px + 27.2, py + 18.8, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#a7f3d0';
+    ctx.beginPath();
+    ctx.arc(px + 26.6, py + 18.2, 0.75, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Front-center ceramic mortar & pestle with crushed medicinal herbs
+    const mx = px + 18.0;
+    const my = py + 25.8;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.ellipse(mx, my + 0.6, 4.6, 3.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.ellipse(mx, my - 0.4, 4.0, 2.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Crushed green herbal medicine paste inside mortar
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.ellipse(mx, my - 0.3, 2.5, 1.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Angled ceramic pestle
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mx + 0.6, my - 0.6);
+    ctx.lineTo(mx + 4.4, my - 4.4);
+    ctx.stroke();
+
+    // Right-side warm tabletop oil lamp
+    const lx = px + 30.8;
+    const ly = py + 24.4;
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.ellipse(lx, ly + 2.2, 3.4, 2.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(lx - 1.8, ly + 0.2, 3.6, 2.0);
+    // Glass chimney
+    ctx.fillStyle = 'rgba(254, 249, 195, 0.42)';
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.roundRect(lx - 2.1, ly - 5.4, 4.2, 5.8, 1.4);
+    ctx.fill();
+    ctx.stroke();
+
+    if (!broken) {
+      const flicker = reducedMotion ? 0 : Math.sin(safeTime * 6.0 + seed * 6.28) * 0.45;
+      if (!lowPerf) {
+        const lampPulse = reducedMotion ? 0.36 : 0.28 + Math.sin(safeTime * 5.2 + seed * 6.28) * 0.09;
+        const lampGrad = ctx.createRadialGradient(lx, ly - 2.4, 1.0, lx, ly - 2.4, 8.8);
+        lampGrad.addColorStop(0, `rgba(254, 240, 138, ${(lampPulse * 1.15).toFixed(2)})`);
+        lampGrad.addColorStop(0.55, `rgba(245, 158, 11, ${(lampPulse * 0.6).toFixed(2)})`);
+        lampGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = lampGrad;
+        ctx.beginPath();
+        ctx.arc(lx, ly - 2.4, 8.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.ellipse(lx, ly - 2.2 + flicker * 0.3, 1.25, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(lx, ly - 2.1, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(lx - 0.5, ly - 2.0, 1.0, 1.8);
+    }
+  } else if (kind === 'art_bench') {
+    // Non-electric oak sculptor's workbench with pale marble/alabaster bust on carved plinth,
+    // brass chisel & wooden mallet, and subtle stone dust curls (culled in lowPerf)
+    drawBuildingShadow(ctx, px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+
+    // Heavy oak sculptor's workbench base
+    ctx.fillStyle = '#4a2c17';
+    ctx.strokeStyle = '#1e120a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 9.2, 3.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm honey-oak plank tabletop & lower apron
+    ctx.fillStyle = '#9a5d28';
+    ctx.fillRect(px + 4.4, py + 28.6, TILE_SIZE - 8.8, 4.2);
+    ctx.fillStyle = '#b8763b';
+    ctx.fillRect(px + 4.4, py + 8.6, TILE_SIZE - 8.8, 20.2);
+    ctx.fillStyle = '#d9a066';
+    ctx.fillRect(px + 4.6, py + 8.6, TILE_SIZE - 9.2, 2.0);
+    // Subtle oak plank seams
+    ctx.fillStyle = 'rgba(74, 44, 23, 0.3)';
+    ctx.fillRect(px + 4.4, py + 15.2, TILE_SIZE - 8.8, 0.9);
+    ctx.fillRect(px + 4.4, py + 22.0, TILE_SIZE - 8.8, 0.9);
+
+    // Front iron bench clamping vise
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 7.4, py + 31.4, 7.4, 2.6);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 6.0, py + 32.1, 10.2, 1.1);
+
+    // Center-left carved stone plinth + pale marble/alabaster bust
+    const bx = px + 14.4;
+    // Stepped carved plinth
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(bx - 6.0, py + 23.4, 12.0, 4.4);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(bx - 5.2, py + 21.0, 10.4, 4.6);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(bx - 4.4, py + 19.6, 8.8, 2.2);
+
+    // Pale marble/alabaster bust shoulders & classical head
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.ellipse(bx, py + 17.6, 5.2, 3.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.ellipse(bx - 0.3, py + 16.9, 4.2, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sculpted neck & alabaster head
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 0.9;
+    ctx.fillRect(bx - 1.5, py + 13.4, 3.0, 3.0);
+    ctx.beginPath();
+    ctx.ellipse(bx, py + 11.4, 3.2, 3.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Subtle carved alabaster brow & cheek contour
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.arc(bx + 1.0, py + 11.8, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Right side: brass chisel & wooden carving mallet
+    // Brass chisel (angled)
+    ctx.save();
+    ctx.translate(px + 28.0, py + 15.6);
+    ctx.rotate(-0.55);
+    ctx.fillStyle = '#5c3317';
+    ctx.fillRect(-6.2, -1.4, 4.6, 2.8);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(-1.6, -1.2, 5.6, 2.4);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(-1.2, -1.0, 4.8, 0.8);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(4.0, -1.0, 2.4, 2.0);
+    ctx.restore();
+
+    // Wooden sculptor's mallet
+    ctx.save();
+    ctx.translate(px + 29.0, py + 24.2);
+    ctx.rotate(0.42);
+    ctx.fillStyle = '#c08448';
+    ctx.fillRect(-5.8, -1.0, 7.6, 2.0);
+    ctx.fillStyle = '#7c4a21';
+    ctx.strokeStyle = '#2d190b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(1.2, -3.5, 4.6, 7.0, 1.4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#9a5d28';
+    ctx.fillRect(2.0, -2.7, 2.2, 5.4);
+    ctx.restore();
+
+    // Subtle stone dust curls & fine alabaster chips around plinth (culled in lowPerf)
+    if (!lowPerf && !broken) {
+      const curlShift = reducedMotion ? 0 : Math.sin(safeTime * 2.2 + seed * 6.28) * 1.1;
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.72)';
+      ctx.lineWidth = 1.05;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx + 4.4, py + 16.4);
+      ctx.quadraticCurveTo(bx + 7.6 + curlShift, py + 13.8, bx + 5.8 + curlShift * 0.6, py + 10.6);
+      ctx.moveTo(bx - 5.2, py + 18.8);
+      ctx.quadraticCurveTo(bx - 7.8 - curlShift, py + 16.0, bx - 6.0, py + 13.2);
+      ctx.stroke();
+
+      // Fine marble dust chips on oak tabletop
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(bx + 6.8, py + 24.6, 0.9, 0, Math.PI * 2);
+      ctx.arc(bx + 8.4, py + 26.2, 0.75, 0, Math.PI * 2);
+      ctx.arc(bx - 6.4, py + 25.4, 0.85, 0, Math.PI * 2);
+      ctx.arc(bx - 4.2, py + 27.6, 0.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `sun_lamp`: brushed-steel tripod dome reflector with glowing warm-white/golden
+    // photosynthetic light cone & gentle radial grow-aura during daytime (isSunLampActiveHour)
+    // when powered & !brokenDown; visibly dimmed/standby at night (20:00-06:00); aura culled in lowPerf
+    const sunActive = operational && isSunLampActiveHour(state);
+    drawBuildingShadow(ctx, px + 4.5, py + 5.5, TILE_SIZE - 9, TILE_SIZE - 8.5, 8);
+
+    // Gentle radial photosynthetic grow-aura during daytime when powered & !brokenDown (culled in lowPerf)
+    if (sunActive && !lowPerf) {
+      const auraPulse = reducedMotion ? 0.38 : 0.32 + Math.sin(safeTime * 2.8 + seed * 6.28) * 0.08;
+      const auraGrad = ctx.createRadialGradient(cx, cy + 1.0, 2.2, cx, cy + 1.0, 19.5);
+      auraGrad.addColorStop(0, `rgba(255, 251, 235, ${(auraPulse * 1.25).toFixed(2)})`);
+      auraGrad.addColorStop(0.5, `rgba(253, 224, 71, ${(auraPulse * 0.72).toFixed(2)})`);
+      auraGrad.addColorStop(1, 'rgba(250, 204, 21, 0)');
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy + 1.0, 19.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Glowing warm-white/golden photosynthetic light cone beneath reflector dome when sunActive
+    if (sunActive) {
+      ctx.fillStyle = 'rgba(254, 249, 195, 0.38)';
+      ctx.beginPath();
+      ctx.moveTo(cx - 8.5, cy + 0.5);
+      ctx.lineTo(cx + 8.5, cy + 0.5);
+      ctx.lineTo(cx + 15.6, py + 35.4);
+      ctx.lineTo(cx - 15.6, py + 35.4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 251, 235, 0.28)';
+      ctx.beginPath();
+      ctx.moveTo(cx - 4.8, cy + 0.8);
+      ctx.lineTo(cx + 4.8, cy + 0.8);
+      ctx.lineTo(cx + 9.4, py + 34.4);
+      ctx.lineTo(cx - 9.4, py + 34.4);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Brushed-steel tripod legs & stabilizer feet
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + 1.4);
+    ctx.lineTo(px + 7.6, py + 33.4);
+    ctx.moveTo(cx, cy + 1.4);
+    ctx.lineTo(px + 32.4, py + 33.4);
+    ctx.moveTo(cx, cy + 1.4);
+    ctx.lineTo(cx, py + 34.8);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(cx - 0.8, cy + 2.0);
+    ctx.lineTo(px + 7.3, py + 32.8);
+    ctx.moveTo(cx + 0.8, cy + 2.0);
+    ctx.lineTo(px + 32.1, py + 32.8);
+    ctx.stroke();
+
+    // Rubberized tripod footpads
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 5.6, py + 32.2, 4.0, 2.6);
+    ctx.fillRect(px + 30.4, py + 32.2, 4.0, 2.6);
+    ctx.fillRect(cx - 2.0, py + 33.6, 4.0, 2.4);
+
+    // Central brushed-steel stanchion pole
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(cx - 2.0, cy - 1.0, 4.0, 12.2);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(cx - 1.2, cy - 0.8, 1.3, 11.6);
+
+    // Wide parabolic brushed-steel dome reflector hood
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 4.2, 13.0, 8.6, 0, Math.PI, 0, false);
+    ctx.lineTo(cx + 13.0, cy - 1.6);
+    ctx.ellipse(cx, cy - 1.6, 13.0, 4.8, 0, 0, Math.PI, false);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed-steel dome crown highlight & metallic upper bevel
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.ellipse(cx - 1.2, cy - 6.6, 9.2, 4.4, 0, Math.PI, 0, false);
+    ctx.fill();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.ellipse(cx - 2.4, cy - 7.8, 5.2, 2.0, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Secondary ventilation louvers on reflector crown (culled in lowPerf)
+    if (!lowPerf) {
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(cx - 5.2, cy - 8.2);
+      ctx.lineTo(cx + 5.2, cy - 8.2);
+      ctx.moveTo(cx - 6.8, cy - 6.0);
+      ctx.lineTo(cx + 6.8, cy - 6.0);
+      ctx.stroke();
+    }
+
+    // Underside parabolic reflector dish & HID photosynthetic emitter bulb
+    if (sunActive) {
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.2, 10.6, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.1, 7.8, 2.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.0, 4.2, 1.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Visibly dimmed / standby reflector dish at night (20:00-06:00), unpowered, or brokenDown
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.2, 10.6, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.1, 5.6, 2.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Top power/standby telemetry indicator dot on dome apex
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 11.4, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = sunActive
+      ? '#fde047'
+      : broken
+        ? '#f97316'
+        : powered
+          ? '#38bdf8'
+          : '#475569';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 11.4, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}

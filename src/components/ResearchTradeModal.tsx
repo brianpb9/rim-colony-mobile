@@ -55,11 +55,17 @@ import {
   getAmbientTemperature,
   getColonyFoodAnalytics,
   getColonyPower,
+  getColonySculptureBeautyBonus,
   getColonyWealth,
+  getDeepDrillYieldPerDay,
   getShelterStatus,
   hasBuiltStructure,
   repairBrokenMachine,
+  sculptArtAtBench,
   selectResearchTech,
+  sellSculptureForSilver,
+  smeltSlagAtSmelter,
+  synthesizeMedicineAtDrugLab,
   triggerColonyRally,
   triggerStorytellerEvent,
 } from '../game/engine';
@@ -67,7 +73,7 @@ import {
   evaluateMarketOpportunitySummary,
   type MarketCommoditySignal,
 } from '../game/production/supplyLogistics15';
-import { GameState, StructureType, TechId, WeaponType } from '../game/types';
+import { FrontierSculpture, GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
   fulfillArtisanContract,
@@ -763,6 +769,19 @@ export interface BrokenMachineMaintenanceRow {
   disabledReason: string | null;
 }
 
+export interface SculptureGalleryRow {
+  id: string;
+  title: string;
+  artist: string;
+  quality: FrontierSculpture['quality'];
+  qualityLabel: string;
+  beauty: number;
+  silverValue: number;
+  createdDay: number;
+  canSell: boolean;
+  disabledReason: string | null;
+}
+
 export interface MachineMaintenanceUiViewModel {
   components: number;
   chemfuel: number;
@@ -780,6 +799,41 @@ export interface MachineMaintenanceUiViewModel {
   canFabricateComponent: boolean;
   fabricateCostLabel: string;
   fabricateDisabledReason: string | null;
+  // Wave 28 Production Machines III & Frontier Sculptures
+  deepDrillsOnline: number;
+  deepDrillSteelPerDay: number;
+  deepDrillStonePerDay: number;
+  hasSmelter: boolean;
+  hasOperationalSmelter: boolean;
+  canSmeltSlag: boolean;
+  smeltSlagCostLabel: string;
+  smeltSlagDisabledReason: string | null;
+  hasDrugLab: boolean;
+  hasOperationalDrugLab: boolean;
+  canSynthesizeMedicine: boolean;
+  synthesizeMedCostLabel: string;
+  synthesizeMedDisabledReason: string | null;
+  hasArtBench: boolean;
+  hasOperationalArtBench: boolean;
+  canSculptArt: boolean;
+  sculptArtCostLabel: string;
+  sculptArtDisabledReason: string | null;
+  sculpturesCount: number;
+  sculptureBeautyBonus: number;
+  sculptures: SculptureGalleryRow[];
+}
+
+function formatSculptureQualityLabel(quality: FrontierSculpture['quality'] | string | undefined): string {
+  switch (quality) {
+    case 'masterwork':
+      return 'Masterwork';
+    case 'excellent':
+      return 'Excellent';
+    case 'good':
+      return 'Good';
+    default:
+      return 'Normal';
+  }
 }
 
 /**
@@ -795,8 +849,11 @@ export function buildMachineMaintenanceUiViewModel(
   const wood = Math.max(0, Math.floor(state?.resources?.wood ?? 0));
   const rawFood = Math.max(0, Math.floor(state?.resources?.raw_food ?? 0));
   const steel = Math.max(0, Math.floor(state?.resources?.steel ?? 0));
+  const stone = Math.max(0, Math.floor(state?.resources?.stone ?? 0));
+  const silver = Math.max(0, Math.floor(state?.resources?.silver ?? 0));
   const campaignLocked = Boolean(state?.gameOver || state?.victory);
   const solarFlare = state?.weather?.type === 'solar_flare';
+  const nowSec = typeof state?.gameTime === 'number' && Number.isFinite(state.gameTime) ? state.gameTime : 0;
 
   const hasValidGrid = Boolean(
     state &&
@@ -807,16 +864,20 @@ export function buildMachineMaintenanceUiViewModel(
       typeof state.height === 'number' &&
       state.height > 0
   );
-  const gridPowered =
-    hasValidGrid && Boolean(state.weather) && Boolean(state.shipLaunch)
-      ? getColonyPower(state).powered
-      : false;
+  const canQueryEngine = hasValidGrid && Boolean(state.weather) && Boolean(state.shipLaunch);
+  const gridPowered = canQueryEngine ? getColonyPower(state).powered : false;
 
   const brokenMachines: BrokenMachineMaintenanceRow[] = [];
   let hasRefinery = false;
   let hasOperationalRefinery = false;
   let hasFabrication = false;
   let hasOperationalFabrication = false;
+  let hasSmelter = false;
+  let hasOperationalSmelter = false;
+  let hasDrugLab = false;
+  let hasOperationalDrugLab = false;
+  let hasArtBench = false;
+  let hasOperationalArtBench = false;
 
   if (hasValidGrid) {
     const canRepairNow = !campaignLocked && components >= 1;
@@ -855,6 +916,15 @@ export function buildMachineMaintenanceUiViewModel(
         } else if (stType === 'fabrication_bench' && !isDeconstructing) {
           hasFabrication = true;
           if (!isBroken && !isBurning) hasOperationalFabrication = true;
+        } else if (stType === 'electric_smelter' && !isDeconstructing) {
+          hasSmelter = true;
+          if (!isBroken && !isBurning) hasOperationalSmelter = true;
+        } else if (stType === 'drug_lab' && !isDeconstructing) {
+          hasDrugLab = true;
+          if (!isBurning) hasOperationalDrugLab = true;
+        } else if (stType === 'art_bench' && !isDeconstructing) {
+          hasArtBench = true;
+          if (!isBurning) hasOperationalArtBench = true;
         }
       }
     }
@@ -901,6 +971,115 @@ export function buildMachineMaintenanceUiViewModel(
               : null;
   const canFabricateComponent = fabricateDisabledReason === null;
 
+  const drillYield = canQueryEngine
+    ? getDeepDrillYieldPerDay(state)
+    : { steelPerDay: 0, stonePerDay: 0, activeCount: 0 };
+  const deepDrillsOnline = drillYield.activeCount;
+  const deepDrillSteelPerDay = drillYield.steelPerDay;
+  const deepDrillStonePerDay = drillYield.stonePerDay;
+
+  const rawSculptures = Array.isArray(state?.sculptures) ? state.sculptures : [];
+  const sculptures: SculptureGalleryRow[] = [];
+  for (let i = 0; i < rawSculptures.length; i++) {
+    const sc = rawSculptures[i];
+    if (!sc || typeof sc.id !== 'string' || !sc.id) continue;
+    sculptures.push({
+      id: sc.id,
+      title: typeof sc.title === 'string' && sc.title.trim() ? sc.title : 'Frontier Sculpture',
+      artist: typeof sc.artist === 'string' && sc.artist.trim() ? sc.artist : 'Colony Artisan',
+      quality: sc.quality ?? 'normal',
+      qualityLabel: formatSculptureQualityLabel(sc.quality),
+      beauty: typeof sc.beauty === 'number' && Number.isFinite(sc.beauty) ? Math.max(0, Math.round(sc.beauty)) : 2,
+      silverValue:
+        typeof sc.silverValue === 'number' && Number.isFinite(sc.silverValue)
+          ? Math.max(1, Math.min(30, Math.round(sc.silverValue)))
+          : 16,
+      createdDay: typeof sc.createdDay === 'number' && Number.isFinite(sc.createdDay) ? Math.max(1, Math.floor(sc.createdDay)) : 1,
+      canSell: !campaignLocked,
+      disabledReason: campaignLocked ? 'Campaign ended' : null,
+    });
+  }
+  const sculpturesCount = sculptures.length;
+  const sculptureBeautyBonus = state ? getColonySculptureBeautyBonus(state) : 0;
+
+  const smelterCdRem =
+    state?.smelterCooldownUntil !== undefined &&
+    Number.isFinite(state.smelterCooldownUntil) &&
+    nowSec < state.smelterCooldownUntil
+      ? Math.max(1, Math.ceil(state.smelterCooldownUntil - nowSec))
+      : 0;
+  const smeltSlagCostLabel = '14 Stone, 4 Wood';
+  const smeltSlagDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasSmelter
+      ? 'Build an Electric Smelter first'
+      : !hasOperationalSmelter
+        ? 'Repair Electric Smelter first'
+        : solarFlare
+          ? 'Offline during Solar Flare'
+          : !gridPowered
+            ? 'Requires grid power (175W)'
+            : smelterCdRem > 0
+              ? `Cooling down (${smelterCdRem}s)`
+              : stone < 14 && wood < 4
+                ? 'Need 14 Stone & 4 Wood'
+                : stone < 14
+                  ? 'Need 14 Stone'
+                  : wood < 4
+                    ? 'Need 4 Wood'
+                    : null;
+  const canSmeltSlag = smeltSlagDisabledReason === null;
+
+  const drugLabCdRem =
+    state?.drugLabCooldownUntil !== undefined &&
+    Number.isFinite(state.drugLabCooldownUntil) &&
+    nowSec < state.drugLabCooldownUntil
+      ? Math.max(1, Math.ceil(state.drugLabCooldownUntil - nowSec))
+      : 0;
+  const synthesizeMedCostLabel = '12 Raw Food, 12 Wood, 10 Silver';
+  const missingDrugLabInputs: string[] = [];
+  if (rawFood < 12) missingDrugLabInputs.push('12 Raw Food');
+  if (wood < 12) missingDrugLabInputs.push('12 Wood');
+  if (silver < 10) missingDrugLabInputs.push('10 Silver');
+  const synthesizeMedDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasDrugLab
+      ? 'Build a Drug Lab first'
+      : !hasOperationalDrugLab
+        ? 'Drug Lab unavailable'
+        : drugLabCdRem > 0
+          ? `Synthesizing (${drugLabCdRem}s)`
+          : missingDrugLabInputs.length > 0
+            ? `Need ${missingDrugLabInputs.join(', ')}`
+            : null;
+  const canSynthesizeMedicine = synthesizeMedDisabledReason === null;
+
+  const artBenchCdRem =
+    state?.artBenchCooldownUntil !== undefined &&
+    Number.isFinite(state.artBenchCooldownUntil) &&
+    nowSec < state.artBenchCooldownUntil
+      ? Math.max(1, Math.ceil(state.artBenchCooldownUntil - nowSec))
+      : 0;
+  const sculptArtCostLabel = '24 Stone, 16 Wood';
+  const sculptArtDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasArtBench
+      ? 'Build an Art Bench first'
+      : !hasOperationalArtBench
+        ? 'Art Bench unavailable'
+        : artBenchCdRem > 0
+          ? `Carving (${artBenchCdRem}s)`
+          : sculpturesCount >= 12
+            ? 'Gallery full (12/12 sculptures)'
+            : stone < 24 && wood < 16
+              ? 'Need 24 Stone & 16 Wood'
+              : stone < 24
+                ? 'Need 24 Stone'
+                : wood < 16
+                  ? 'Need 16 Wood'
+                  : null;
+  const canSculptArt = sculptArtDisabledReason === null;
+
   return {
     components,
     chemfuel,
@@ -918,8 +1097,192 @@ export function buildMachineMaintenanceUiViewModel(
     canFabricateComponent,
     fabricateCostLabel,
     fabricateDisabledReason,
+    deepDrillsOnline,
+    deepDrillSteelPerDay,
+    deepDrillStonePerDay,
+    hasSmelter,
+    hasOperationalSmelter,
+    canSmeltSlag,
+    smeltSlagCostLabel,
+    smeltSlagDisabledReason,
+    hasDrugLab,
+    hasOperationalDrugLab,
+    canSynthesizeMedicine,
+    synthesizeMedCostLabel,
+    synthesizeMedDisabledReason,
+    hasArtBench,
+    hasOperationalArtBench,
+    canSculptArt,
+    sculptArtCostLabel,
+    sculptArtDisabledReason,
+    sculpturesCount,
+    sculptureBeautyBonus,
+    sculptures,
   };
 }
+
+interface Wave28MachineProductionSectionProps {
+  vm: MachineMaintenanceUiViewModel;
+  onSmeltSlag: () => void;
+  onSynthesizeMed: () => void;
+  onSculptArt: () => void;
+  onSellSculpture: (sc: SculptureGalleryRow) => void;
+}
+
+const Wave28MachineProductionSection: React.FC<Wave28MachineProductionSectionProps> = ({
+  vm,
+  onSmeltSlag,
+  onSynthesizeMed,
+  onSculptArt,
+  onSellSculpture,
+}) => {
+  const showDeepDrillOrGallerySummary =
+    vm.deepDrillsOnline > 0 || vm.hasArtBench || vm.sculpturesCount > 0;
+  const showQuickActions = vm.hasSmelter || vm.hasDrugLab || vm.hasArtBench;
+  if (!showDeepDrillOrGallerySummary && !showQuickActions) return null;
+
+  return (
+    <div data-testid="machine-wave28-section" className="space-y-2">
+      {showDeepDrillOrGallerySummary && (
+        <div className="grid grid-cols-2 gap-2 text-xs rf-nums">
+          <div
+            data-testid="machine-deep-drills-summary"
+            className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex flex-col gap-0.5"
+          >
+            <span className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold truncate">
+              Deep Drills Online
+            </span>
+            <div className="flex items-baseline justify-between gap-1.5 flex-wrap">
+              <strong className="text-sm font-extrabold text-[#F1EDE2]">
+                {vm.deepDrillsOnline}/3
+              </strong>
+              <span className="text-[11px] font-semibold text-[#E8AD55]">
+                +{vm.deepDrillSteelPerDay} Steel/day
+              </span>
+            </div>
+          </div>
+          <div
+            data-testid="machine-sculptures-summary"
+            className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex flex-col gap-0.5"
+          >
+            <span className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold truncate">
+              Frontier Sculptures
+            </span>
+            <div className="flex items-baseline justify-between gap-1.5 flex-wrap">
+              <strong className="text-sm font-extrabold text-[#F1EDE2]">
+                {vm.sculpturesCount}/12
+              </strong>
+              <span className="text-[11px] font-semibold text-[#C4B5FD]">
+                +{vm.sculptureBeautyBonus} Beauty
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showQuickActions && (
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {vm.hasSmelter && (
+              <button
+                type="button"
+                data-testid="machine-smelt-slag-btn"
+                disabled={!vm.canSmeltSlag}
+                title={vm.smeltSlagDisabledReason ?? `Smelt Slag (+8 Steel) · ${vm.smeltSlagCostLabel}`}
+                onClick={onSmeltSlag}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+              >
+                <ResourceIcon type="steel" className="w-3.5 h-3.5 shrink-0" />
+                <span>Smelt Slag</span>
+                <span className="text-[10px] opacity-80 rf-nums">({vm.smeltSlagCostLabel})</span>
+              </button>
+            )}
+            {vm.hasDrugLab && (
+              <button
+                type="button"
+                data-testid="machine-synthesize-med-btn"
+                disabled={!vm.canSynthesizeMedicine}
+                title={
+                  vm.synthesizeMedDisabledReason ??
+                  `Synthesize Medicine (+2 Med) · ${vm.synthesizeMedCostLabel}`
+                }
+                onClick={onSynthesizeMed}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+              >
+                <ResourceIcon type="medicine" className="w-3.5 h-3.5 shrink-0" />
+                <span>Synthesize Med</span>
+                <span className="text-[10px] opacity-80 rf-nums">(+2 Med)</span>
+              </button>
+            )}
+            {vm.hasArtBench && (
+              <button
+                type="button"
+                data-testid="machine-sculpt-art-btn"
+                disabled={!vm.canSculptArt}
+                title={vm.sculptArtDisabledReason ?? `Sculpt Frontier Art · ${vm.sculptArtCostLabel}`}
+                onClick={onSculptArt}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#C4B5FD] shrink-0" aria-hidden />
+                <span>Sculpt Art</span>
+                <span className="text-[10px] opacity-80 rf-nums">({vm.sculptArtCostLabel})</span>
+              </button>
+            )}
+          </div>
+          {((vm.hasSmelter && vm.smeltSlagDisabledReason) ||
+            (vm.hasDrugLab && vm.synthesizeMedDisabledReason) ||
+            (vm.hasArtBench && vm.sculptArtDisabledReason)) && (
+            <div className="text-[11px] text-[#FFD08A] leading-snug space-y-0.5">
+              {vm.hasSmelter && vm.smeltSlagDisabledReason && (
+                <div>Electric Smelter: {vm.smeltSlagDisabledReason}</div>
+              )}
+              {vm.hasDrugLab && vm.synthesizeMedDisabledReason && (
+                <div>Drug Lab: {vm.synthesizeMedDisabledReason}</div>
+              )}
+              {vm.hasArtBench && vm.sculptArtDisabledReason && (
+                <div>Art Bench: {vm.sculptArtDisabledReason}</div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {vm.sculptures.length > 0 && (
+        <div data-testid="machine-sculptures-list" className="space-y-1.5">
+          {vm.sculptures.map((sc) => (
+            <div
+              key={sc.id}
+              data-testid={`machine-sculpture-row-${sc.id}`}
+              className="rounded-xl bg-[#162024] border border-[#A78BFA]/35 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                  <span className="font-bold text-[#F1EDE2] truncate">{sc.title}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#2A2240] border border-[#A78BFA]/45 text-[#DDD6FE] text-[10px] font-bold">
+                    {sc.qualityLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums mt-0.5">
+                  By {sc.artist} &middot; +{sc.beauty} Beauty &middot; {sc.silverValue} Silver
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid={`machine-sell-sculpture-btn-${sc.id}`}
+                disabled={!sc.canSell}
+                title={sc.disabledReason ?? `Sell "${sc.title}" for +${sc.silverValue} Silver`}
+                onClick={() => onSellSculpture(sc)}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold shrink-0 transition"
+              >
+                Sell (+{sc.silverValue} Silver)
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 type ModalTab = 'research' | 'trade' | 'overview';
 
@@ -1132,6 +1495,34 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
 
   const handleFabricateComponent = () => {
     const res = fabricateComponentAtBench(state);
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleSmeltSlag = () => {
+    const res = smeltSlagAtSmelter(state);
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleSynthesizeMed = () => {
+    const res = synthesizeMedicineAtDrugLab(state);
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleSculptArt = () => {
+    const res = sculptArtAtBench(state);
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleSellSculpture = (sc: SculptureGalleryRow) => {
+    const res = sellSculptureForSilver(state, sc.id);
     setMachineFeedback({ ok: res.ok, text: res.reason });
     setContractTick((t) => t + 1);
     if (res.ok) onMutate();
@@ -2375,11 +2766,24 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   </div>
                 )}
 
+                <Wave28MachineProductionSection
+                  vm={machineVm}
+                  onSmeltSlag={handleSmeltSlag}
+                  onSynthesizeMed={handleSynthesizeMed}
+                  onSculptArt={handleSculptArt}
+                  onSellSculpture={handleSellSculpture}
+                />
+
                 {machineVm.brokenMachines.length === 0 &&
                   !machineVm.hasRefinery &&
-                  !machineVm.hasFabrication && (
+                  !machineVm.hasFabrication &&
+                  !machineVm.hasSmelter &&
+                  !machineVm.hasDrugLab &&
+                  !machineVm.hasArtBench &&
+                  machineVm.deepDrillsOnline === 0 &&
+                  machineVm.sculpturesCount === 0 && (
                     <p className="text-[11px] text-[#AEC0C1] leading-snug">
-                      All electric machines are operational. Build a Biofuel Refinery or Fabrication Bench to craft Chemfuel and Components.
+                      All electric machines are operational. Build a Biofuel Refinery, Fabrication Bench, Electric Smelter, Drug Lab, or Art Bench to expand colony industry.
                     </p>
                   )}
               </div>

@@ -12,9 +12,12 @@ import {
   fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
+  getDeepDrillYieldPerDay,
   getModularShipChecklist,
   isElectricMachineStructure,
   repairBrokenMachine,
+  smeltSlagAtSmelter,
+  synthesizeMedicineAtDrugLab,
 } from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
@@ -1663,6 +1666,18 @@ export interface CallAlliesDirective {
 export const LEADER_FABRICATE_POST_STEEL_FLOOR = 60;
 export const LEADER_FABRICATE_STEEL_COST = 10;
 
+export const LEADER_SYNTH_MED_RAW_FOOD_COST = 12;
+export const LEADER_SYNTH_MED_WOOD_COST = 12;
+export const LEADER_SYNTH_MED_SILVER_COST = 10;
+export const LEADER_SYNTH_MED_POST_RAW_FOOD_FLOOR = 16;
+export const LEADER_SYNTH_MED_POST_WOOD_FLOOR = 33;
+export const LEADER_SYNTH_MED_POST_SILVER_FLOOR = 20;
+
+export const LEADER_SMELT_SLAG_STONE_COST = 14;
+export const LEADER_SMELT_SLAG_WOOD_COST = 4;
+export const LEADER_SMELT_SLAG_POST_STONE_FLOOR = 20;
+export const LEADER_SMELT_SLAG_POST_WOOD_FLOOR = 31;
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1682,6 +1697,8 @@ export interface LeaderCivDirectives {
   call_allies?: CallAlliesDirective;
   repair_machines?: boolean;
   fabricate_component?: boolean;
+  synthesize_medicine?: boolean;
+  smelt_slag?: boolean;
 }
 
 export interface ProductionStationCounts {
@@ -1866,6 +1883,8 @@ export interface CivilizationContext {
   components?: number;
   chemfuel?: number;
   brokenMachines?: number;
+  deepDrills?: number;
+  sculptures?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1897,6 +1916,8 @@ export interface ActiveCivDirectivesView {
   lastAlliesOutcome?: string;
   lastRepairOutcome?: string;
   lastFabricateOutcome?: string;
+  lastSynthMedicineOutcome?: string;
+  lastSmeltSlagOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1923,6 +1944,8 @@ type StoredCivDirector = {
   lastAlliesOutcome?: string;
   lastRepairOutcome?: string;
   lastFabricateOutcome?: string;
+  lastSynthMedicineOutcome?: string;
+  lastSmeltSlagOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1947,6 +1970,11 @@ const DISTRICT_STRUCTURES: Record<Exclude<DistrictFocus, 'balanced'>, ReadonlySe
     'brewery',
     'biofuel_refinery',
     'fabrication_bench',
+    'electric_smelter',
+    'deep_drill',
+    'drug_lab',
+    'art_bench',
+    'sun_lamp',
   ]),
   tavern: new Set<StructureType>(['tavern_bar', 'table', 'campfire', 'stove', 'lamp', 'torch']),
   hearth_cafe: new Set<StructureType>(['hearth_cafe', 'table', 'heater', 'lamp', 'campfire']),
@@ -2012,6 +2040,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastAlliesOutcome ? { lastAlliesOutcome: d.lastAlliesOutcome } : {}),
     ...(d.lastRepairOutcome ? { lastRepairOutcome: d.lastRepairOutcome } : {}),
     ...(d.lastFabricateOutcome ? { lastFabricateOutcome: d.lastFabricateOutcome } : {}),
+    ...(d.lastSynthMedicineOutcome ? { lastSynthMedicineOutcome: d.lastSynthMedicineOutcome } : {}),
+    ...(d.lastSmeltSlagOutcome ? { lastSmeltSlagOutcome: d.lastSmeltSlagOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2074,6 +2104,8 @@ export interface CivDirectiveOutcome {
   alliesCalled?: string;
   machineRepaired?: string;
   componentFabricated?: number;
+  medicineSynthesized?: number;
+  slagSmelted?: number;
 }
 
 function applyCallAlliesDirective(
@@ -3327,6 +3359,159 @@ export function applyCivDirectives(
     }
   }
 
+  let medicineSynthesized: number | undefined;
+  if (directives.synthesize_medicine !== undefined) {
+    const rawAvail = s.resources.raw_food;
+    const woodAvail = s.resources.wood;
+    const silverAvail = s.resources.silver;
+    const woodFloor = Math.max(LEADER_SYNTH_MED_POST_WOOD_FLOOR, reserveWood);
+    if (directives.synthesize_medicine !== true) {
+      rejected.push('Invalid synthesize_medicine directive rejected.');
+    } else if (
+      !Number.isFinite(rawAvail) ||
+      !Number.isFinite(woodAvail) ||
+      !Number.isFinite(silverAvail) ||
+      rawAvail - LEADER_SYNTH_MED_RAW_FOOD_COST < LEADER_SYNTH_MED_POST_RAW_FOOD_FLOOR ||
+      woodAvail - LEADER_SYNTH_MED_WOOD_COST < woodFloor ||
+      silverAvail - LEADER_SYNTH_MED_SILVER_COST < LEADER_SYNTH_MED_POST_SILVER_FLOOR
+    ) {
+      rejected.push(
+        `Unsafe post-synthesis reserves (require raw_food>=${LEADER_SYNTH_MED_RAW_FOOD_COST + LEADER_SYNTH_MED_POST_RAW_FOOD_FLOOR}, wood>=${LEADER_SYNTH_MED_WOOD_COST + woodFloor}, silver>=${LEADER_SYNTH_MED_SILVER_COST + LEADER_SYNTH_MED_POST_SILVER_FLOOR}) rejected.`,
+      );
+    } else {
+      const medRes = synthesizeMedicineAtDrugLab(s);
+      if (medRes.ok) {
+        medicineSynthesized = medRes.medicineProduced;
+        next.lastSynthMedicineOutcome = sanitizeCouncilText(
+          `Synthesized +${medRes.medicineProduced} Medicine (-12 Raw Food, -12 Wood, -10 Silver)`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`synthesize_medicine:${medRes.medicineProduced}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const medBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(`Synthesized +${medRes.medicineProduced} Medicine at the Drug Lab!`, s),
+            72,
+            meta?.secrets,
+          );
+          if (medBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: medBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-synth-med-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} commissioned +${medRes.medicineProduced} Medicine at the Drug Lab (-12 Raw Food, -12 Wood, -10 Silver).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: 'Leader Apothecary Order',
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} synthesized +${medRes.medicineProduced} Medicine at the Drug Lab (-12 Raw Food, -12 Wood, -10 Silver).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_synth_med_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(medRes.reason || 'rejected', 64, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to synthesize medicine (${safeReason}).`);
+      }
+    }
+  }
+
+  let slagSmelted: number | undefined;
+  if (directives.smelt_slag !== undefined) {
+    const stoneAvail = s.resources.stone;
+    const woodAvail = s.resources.wood;
+    const woodFloor = Math.max(LEADER_SMELT_SLAG_POST_WOOD_FLOOR, reserveWood);
+    if (directives.smelt_slag !== true) {
+      rejected.push('Invalid smelt_slag directive rejected.');
+    } else if (
+      !Number.isFinite(stoneAvail) ||
+      !Number.isFinite(woodAvail) ||
+      stoneAvail - LEADER_SMELT_SLAG_STONE_COST < LEADER_SMELT_SLAG_POST_STONE_FLOOR ||
+      woodAvail - LEADER_SMELT_SLAG_WOOD_COST < woodFloor
+    ) {
+      rejected.push(
+        `Unsafe post-smelt reserves (require stone>=${LEADER_SMELT_SLAG_STONE_COST + LEADER_SMELT_SLAG_POST_STONE_FLOOR}, wood>=${LEADER_SMELT_SLAG_WOOD_COST + woodFloor}) rejected.`,
+      );
+    } else {
+      const smeltRes = smeltSlagAtSmelter(s);
+      if (smeltRes.ok) {
+        slagSmelted = smeltRes.steelGained;
+        next.lastSmeltSlagOutcome = sanitizeCouncilText(
+          `Smelted +${smeltRes.steelGained} Steel (-14 Stone, -4 Wood)`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`smelt_slag:${smeltRes.steelGained}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const smeltBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(`Smelted slag into +${smeltRes.steelGained} Steel at the smelter!`, s),
+            72,
+            meta?.secrets,
+          );
+          if (smeltBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: smeltBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-smelt-slag-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} ordered slag smelting at the Electric Smelter (+${smeltRes.steelGained} Steel, -14 Stone, -4 Wood).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: 'Leader Smelter Order',
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} smelted slag into +${smeltRes.steelGained} Steel at the Electric Smelter (-14 Stone, -4 Wood).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_smelt_slag_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(smeltRes.reason || 'rejected', 64, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to smelt slag (${safeReason}).`);
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -3351,6 +3536,8 @@ export function applyCivDirectives(
     ...(alliesCalled ? { alliesCalled } : {}),
     ...(machineRepaired ? { machineRepaired } : {}),
     ...(componentFabricated ? { componentFabricated } : {}),
+    ...(medicineSynthesized ? { medicineSynthesized } : {}),
+    ...(slagSmelted ? { slagSmelted } : {}),
   };
 }
 
@@ -3918,9 +4105,14 @@ export function adviserContext(s: GameState): CivilizationContext {
     (counts.fabrication_bench ?? 0) > 0 ||
     (counts.nutrient_paste ?? 0) > 0 ||
     (counts.hydroponics_basin ?? 0) > 0 ||
+    (counts.electric_smelter ?? 0) > 0 ||
+    (counts.deep_drill ?? 0) > 0 ||
+    (counts.sun_lamp ?? 0) > 0 ||
     brokenMachines > 0;
   const components = hasMatureOrElectricCamp ? bounded(s.resources.component ?? 0, 999, 0) : undefined;
   const chemfuel = bounded(s.resources.chemfuel ?? 0, 999, 0);
+  const deepDrills = bounded(getDeepDrillYieldPerDay(s).activeCount, 99, 0);
+  const sculptures = bounded(Array.isArray(s.sculptures) ? s.sculptures.length : 0, 99, 0);
 
   const activeDir = activeCivDirector(s);
   return {
@@ -3972,6 +4164,8 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(components !== undefined ? { components } : {}),
     ...(chemfuel > 0 ? { chemfuel } : {}),
     ...(brokenMachines > 0 ? { brokenMachines } : {}),
+    ...(deepDrills > 0 ? { deepDrills } : {}),
+    ...(sculptures > 0 ? { sculptures } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -4377,6 +4571,21 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 2) {
       brief.civ.echo_cities = brief.civ.echo_cities.slice(0, 2);
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 1) {
+      brief.civ.echo_cities = brief.civ.echo_cities.slice(0, 1);
+    }
+    if (JSON.stringify(brief).length > budget && Object.keys(brief.civ.districts.socialVenues).length > 0) {
+      brief.civ.districts = {
+        ...brief.civ.districts,
+        socialVenues: {} as SocialVenueCounts,
+      };
+    }
+    if (JSON.stringify(brief).length > budget && Object.keys(brief.civ.districts.productionStations).length > 0) {
+      brief.civ.districts = {
+        ...brief.civ.districts,
+        productionStations: {} as ProductionStationCounts,
+      };
+    }
   }
 
   return brief;
@@ -4593,6 +4802,14 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.brokenMachines === 'number' && Number.isFinite(civ.brokenMachines)
       ? bounded(civ.brokenMachines, 99, 0)
       : 0;
+  const safeDeepDrills =
+    typeof civ.deepDrills === 'number' && Number.isFinite(civ.deepDrills)
+      ? bounded(civ.deepDrills, 99, 0)
+      : 0;
+  const safeSculptures =
+    typeof civ.sculptures === 'number' && Number.isFinite(civ.sculptures)
+      ? bounded(civ.sculptures, 99, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -4698,6 +4915,8 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeComponents !== undefined ? { components: safeComponents } : {}),
     ...(safeChemfuel > 0 ? { chemfuel: safeChemfuel } : {}),
     ...(safeBrokenMachines > 0 ? { brokenMachines: safeBrokenMachines } : {}),
+    ...(safeDeepDrills > 0 ? { deepDrills: safeDeepDrills } : {}),
+    ...(safeSculptures > 0 ? { sculptures: safeSculptures } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -4785,6 +5004,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'call_allies',
   'repair_machines',
   'fabricate_component',
+  'synthesize_medicine',
+  'smelt_slag',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -5075,13 +5296,22 @@ export function parseLeaderDirectives(
     }
   }
 
-  // Strictly validate repair_machines & fabricate_component (boolean true only; ignore false/malformed safely without throwing).
+  // Strictly validate repair_machines, fabricate_component, synthesize_medicine & smelt_slag
+  // (boolean true only; ignore false/malformed safely without throwing).
   if (parsed.repair_machines === true) {
     directives.repair_machines = true;
     hasAny = true;
   }
   if (parsed.fabricate_component === true) {
     directives.fabricate_component = true;
+    hasAny = true;
+  }
+  if (parsed.synthesize_medicine === true) {
+    directives.synthesize_medicine = true;
+    hasAny = true;
+  }
+  if (parsed.smelt_slag === true) {
+    directives.smelt_slag = true;
     hasAny = true;
   }
 
@@ -5238,6 +5468,8 @@ export async function requestCouncilAdvice(
     '"call_allies":{"kind":"call_allies","factionId":"<id from civ.alliedAidFactions>"} (only during an active non-withdrawing raid with goodwill>=65), ' +
     '"repair_machines":true (only when civ.brokenMachines>0 and civ.components>=1; repairs 1 broken electric machine for 1 real Component), ' +
     '"fabricate_component":true (only with powered Fabrication Bench and steel>=70 so >=60 Steel remains post-craft; spends 10 real Steel for 1 Component), ' +
+    '"synthesize_medicine":true (only with Drug Lab and raw_food>=28, wood>=45, silver>=30; spends 12 Raw Food, 12 Wood, 10 Silver for +2 Medicine), ' +
+    '"smelt_slag":true (only with powered Electric Smelter and stone>=34, wood>=35; spends 14 Stone, 4 Wood for +8 Steel), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';
