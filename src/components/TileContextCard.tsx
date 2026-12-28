@@ -1,18 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Anchor,
+  ArrowUpCircle,
   BatteryCharging,
   BookOpen,
   CheckCircle2,
   Cog,
   Droplets,
   Flame,
+  HeartPulse,
   Home,
   Link2,
   Moon,
   Package,
   Power,
   Rocket,
+  Shield,
   Sparkles,
   Sun,
   Trash2,
@@ -44,6 +48,7 @@ import {
   getWatermillOutput,
   getWindTurbineOutput,
   getWorkshopLinkBonus,
+  hasNearbyVitalsMonitor,
   hasSunLampNear,
   isColonyLoadShedActive,
   isElectricMachineStructure,
@@ -56,7 +61,40 @@ import {
   synthesizeMedicineAtDrugLab,
   togglePowerSwitch,
 } from '../game/engine';
-import type { GameState, ShipModuleType, StructureType, Tile } from '../game/types';
+import {
+  ARCHITECTURE_EPOCHS,
+  UPGRADE_COSTS,
+  computeWallUpgradeBatch,
+  type MaterialCost,
+} from '../game/systems/architecturalEvolution';
+import {
+  FISHING_PIER_BUILD_COST,
+  FISHING_PIER_CATCH_BONUS,
+  FISHING_SEASON_MULTIPLIERS,
+  TRANSPORT_CATALOG,
+  stepFishingCatch,
+} from '../game/systems/frontierTransport';
+import {
+  COVER_LOW_BARRICADE_PCT,
+  COVER_WALL_CORNER_PEEK_PCT,
+  DEFENSE_TRAP_CATALOG,
+  DEFENSE_TURRET_CATALOG,
+  TURRET_CHAIN_RISK_DISTANCE,
+  computeDirectionalCoverPct,
+  isBlastWallType,
+  isDefenseWallType,
+  isLowCoverType,
+  isSeparatedByBlastWall,
+} from '../game/systems/layeredDefense';
+import {
+  BED_REST_RATE_HOSPITAL_BED,
+  BED_REST_RATE_NORMAL_BED,
+  BED_REST_RATE_OFF_BED,
+  BED_REST_VITALS_MONITOR_BONUS,
+  createInitialMedicalRecoveryState,
+  stepBedRestRecovery,
+} from '../game/systems/prostheticsBionics';
+import type { GameState, SeasonType, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
 import { BuildIcon } from './BuildIcon';
 
@@ -388,11 +426,831 @@ export interface PowerTileContextViewModel {
   canDeconstruct: boolean;
 }
 
+export interface Wave32LayeredDefenseReadout {
+  roleLabel: string;
+  sandbagCoverPct: number;
+  wallCornerPeekCoverPct: number;
+  tileCoverPct: number;
+  hasCornerPeekLane: boolean;
+  isBlastWall: boolean;
+  coverComparisonLabel: string;
+  coverDetail: string;
+  turretCount: number;
+  unsafeTurretPairCount: number;
+  shieldedTurretPairCount: number;
+  blastSpacingSafe: boolean;
+  blastSpacingBadge: 'Blast-Spacing Safe' | 'Chain-Blast Risk' | 'No Turrets Built';
+  blastSpacingDetail: string;
+  mortarCount: number;
+  trapAndIedCount: number;
+  mortarReady: boolean;
+  iedReady: boolean;
+  mortarReadinessLabel: string;
+  iedReadinessLabel: string;
+}
+
+export interface Wave32WallTierUpReadout {
+  currentTier: 1 | 2 | 3;
+  currentTierName: string;
+  targetTier: 2 | 3 | null;
+  targetTierName: string | null;
+  isMaxTier: boolean;
+  actionLabel: string | null;
+  cost: MaterialCost;
+  costLabel: string;
+  hpGain: number;
+  shortfall: MaterialCost;
+  canUpgrade: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave32MedicalBedRestReadout {
+  bedLabel: string;
+  isHospitalGrade: boolean;
+  hasVitalsMonitorLink: boolean;
+  linkedDeviceLabel: string;
+  baseBedMultiplier: number;
+  offBedMultiplier: number;
+  vitalsBonusPct: number;
+  untendedMultiplier: number;
+  tendedMultiplier: number;
+  bestDoctorSkill: number;
+  bedRestRateLabel: string;
+  vitalsMonitorHint: string | null;
+}
+
+export interface Wave32RiverbankFrontierReadout {
+  isRiverbank: boolean;
+  seasonLabel: string;
+  fishingPierBonusPct: number;
+  baseCatchPerDay: number;
+  pierCatchPerDay: number;
+  pierCostLabel: string;
+  canAffordPier: boolean;
+  pierReadinessLabel: string;
+  riverSkiffName: string;
+  riverSkiffSpeedMult: number;
+  riverSkiffCargoKg: number;
+  riverSkiffCostLabel: string;
+  canAffordRiverSkiff: boolean;
+  riverSkiffReady: boolean;
+  riverSkiffReadinessLabel: string;
+}
+
+export interface Wave32TileFrontierSummary {
+  tx: number;
+  ty: number;
+  hasFrontierContext: boolean;
+  primaryCategory: 'wall' | 'defense' | 'medical' | 'riverbank' | null;
+  layeredDefense: Wave32LayeredDefenseReadout | null;
+  wallTierUp: Wave32WallTierUpReadout | null;
+  medicalBedRest: Wave32MedicalBedRestReadout | null;
+  riverbankFrontier: Wave32RiverbankFrontierReadout | null;
+}
+
+export interface Wave32WallTierUpExecutionResult {
+  ok: boolean;
+  from: 'wood_wall' | 'stone_wall' | null;
+  to: 'stone_wall' | 'steel_citadel' | null;
+  label: string;
+  costPaid: MaterialCost;
+  shortfall: MaterialCost;
+  message: string;
+}
+
+export interface FrontierTileContextViewModel {
+  kind: 'frontier';
+  tx: number;
+  ty: number;
+  structureType: StructureType | null;
+  title: string;
+  description: string;
+  statusBadge: string;
+  hp: number | null;
+  maxHp: number | null;
+  isDamaged: boolean;
+  markedForDeconstruct: boolean;
+  canDeconstruct: boolean;
+  frontier: Wave32TileFrontierSummary;
+}
+
 export type TileContextViewModel =
   | DepotTileContextViewModel
   | StarshipTileContextViewModel
   | MachineTileContextViewModel
-  | PowerTileContextViewModel;
+  | PowerTileContextViewModel
+  | FrontierTileContextViewModel;
+
+const WAVE32_EXPLOSIVE_TURRET_TYPES: ReadonlySet<string> = new Set([
+  'turret',
+  'mini_turret',
+  'autocannon_turret',
+  'uranium_slug_turret',
+  'rocketswarm_launcher',
+]);
+
+const WAVE32_ALL_DEFENSE_EMPLACEMENT_TYPES: ReadonlySet<string> = new Set([
+  'sandbag',
+  'barricade',
+  'turret',
+  'mortar',
+  'spike_trap',
+  'mini_turret',
+  'autocannon_turret',
+  'uranium_slug_turret',
+  'firefoam_turret',
+  'rocketswarm_launcher',
+  'mortar_battery',
+  'ied_he',
+  'ied_emp',
+  'ied_firefoam',
+  'ied_incendiary',
+  'ied_smoke',
+]);
+
+const WAVE32_MORTAR_TYPES: ReadonlySet<string> = new Set(['mortar', 'mortar_battery']);
+
+const WAVE32_TRAP_AND_IED_TYPES: ReadonlySet<string> = new Set([
+  'spike_trap',
+  'ied_he',
+  'ied_emp',
+  'ied_firefoam',
+  'ied_incendiary',
+  'ied_smoke',
+]);
+
+const WAVE32_MEDICAL_BED_TYPES: ReadonlySet<string> = new Set(['hospital_bed', 'med_bed']);
+
+const REINFORCED_CITADEL_TITLE = 'Reinforced Steel Citadel';
+
+function isReinforcedSteelCitadelWall(
+  st: { type?: string; qualityTitle?: string } | null | undefined
+): boolean {
+  if (!st) return false;
+  const rawType = st.type as string | undefined;
+  if (rawType === 'steel_wall' || rawType === 'plasteel_wall') return true;
+  return rawType === 'stone_wall' && st.qualityTitle === REINFORCED_CITADEL_TITLE;
+}
+
+function formatMaterialCostList(cost: Partial<MaterialCost>): string {
+  const parts: string[] = [];
+  if ((cost.stone ?? 0) > 0) parts.push(`${cost.stone} Stone`);
+  if ((cost.steel ?? 0) > 0) parts.push(`${cost.steel} Steel`);
+  if ((cost.component ?? 0) > 0) {
+    parts.push(`${cost.component} ${(cost.component ?? 0) === 1 ? 'Component' : 'Components'}`);
+  }
+  if ((cost.wood ?? 0) > 0) parts.push(`${cost.wood} Wood`);
+  return parts.length > 0 ? parts.join(', ') : 'None';
+}
+
+function formatSeasonDisplay(season: SeasonType | undefined): string {
+  switch (season) {
+    case 'summer':
+      return 'Summer';
+    case 'autumn':
+      return 'Autumn';
+    case 'winter':
+      return 'Winter';
+    case 'spring':
+    default:
+      return 'Spring';
+  }
+}
+
+function isRiverbankTile(state: GameState, tx: number, ty: number): boolean {
+  const tile = state.tiles[ty]?.[tx];
+  if (!tile) return false;
+  const stType = tile.structure?.type as string | undefined;
+  if (stType === 'fishing_pier' || stType === 'watermill_generator') return true;
+  const isWater = tile.terrain === 'water';
+  const cardinals: ReadonlyArray<readonly [number, number]> = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+  ];
+  for (const [dx, dy] of cardinals) {
+    const nt = state.tiles[ty + dy]?.[tx + dx];
+    if (!nt) continue;
+    if (!isWater && nt.terrain === 'water') return true;
+    if (isWater && nt.terrain !== 'water') return true;
+  }
+  return false;
+}
+
+function detectNearbyVitalsDevice(
+  state: GameState,
+  tx: number,
+  ty: number
+): 'Vitals Monitor' | 'Multi-Analyzer' | null {
+  let foundMultiAnalyzer = false;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const t = state.tiles[ty + dy]?.[tx + dx];
+      if (!t?.structure || (t.structure.hp ?? 0) <= 0 || t.fire || t.designation === 'deconstruct') {
+        continue;
+      }
+      const stType = t.structure.type as string;
+      if (stType === 'vitals_monitor' || Boolean((t.structure as { vitalsMonitor?: boolean }).vitalsMonitor)) {
+        return 'Vitals Monitor';
+      }
+      if (stType === 'multi_analyzer') {
+        foundMultiAnalyzer = true;
+      }
+    }
+  }
+  return foundMultiAnalyzer ? 'Multi-Analyzer' : null;
+}
+
+/**
+ * Pure zero-mutation Wave 32 Frontier Tile inspector summary builder.
+ * Evaluates Layered Defense cover/blast-spacing/IED & Mortar readiness,
+ * Architectural Wall Tier-Up (Wood -> Stone Masonry -> Reinforced Steel Citadel),
+ * Hospital/Med Bed mandatory Bed Rest multipliers, and Riverbank Fishing Pier &
+ * River Skiff launch readiness without mutating `state`.
+ */
+export function buildWave32TileFrontierSummary(
+  state: GameState,
+  tileX: number,
+  tileY: number
+): Wave32TileFrontierSummary | null {
+  if (!isValidGrid(state)) return null;
+  if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
+  if (tileX < 0 || tileY < 0 || tileX >= state.width || tileY >= state.height) return null;
+
+  const tile = state.tiles[tileY]?.[tileX];
+  if (!tile) return null;
+
+  const st = tile.structure;
+  const stType = st?.type as string | undefined;
+  const isWall = isDefenseWallType(stType);
+  const isLowCover = isLowCoverType(stType);
+  const isDefenseEmplacement = Boolean(stType && WAVE32_ALL_DEFENSE_EMPLACEMENT_TYPES.has(stType));
+  const isMedicalBed = Boolean(stType && (WAVE32_MEDICAL_BED_TYPES.has(stType) || stType === 'bed'));
+  const riverbank = isRiverbankTile(state, tileX, tileY);
+
+  let layeredDefense: Wave32LayeredDefenseReadout | null = null;
+  let wallTierUp: Wave32WallTierUpReadout | null = null;
+  let medicalBedRest: Wave32MedicalBedRestReadout | null = null;
+  let riverbankFrontier: Wave32RiverbankFrontierReadout | null = null;
+
+  // 1. Layered Defense Readout (55% Sandbag vs 75% Wall Corner-Peek, Turret Blast-Spacing, IED/Mortar)
+  if (st && (isWall || isLowCover || isDefenseEmplacement)) {
+    const grid = { width: state.width, height: state.height, tiles: state.tiles };
+    const explosiveTurrets: Array<{ x: number; y: number; type: string }> = [];
+    let mortarCount = 0;
+    let trapAndIedCount = 0;
+
+    for (let y = 0; y < state.height; y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < state.width; x++) {
+        const t = row[x];
+        const tType = t?.structure?.type as string | undefined;
+        if (!tType || (t.structure?.hp ?? 0) <= 0 || t.designation === 'deconstruct') continue;
+        if (WAVE32_EXPLOSIVE_TURRET_TYPES.has(tType)) {
+          explosiveTurrets.push({ x, y, type: tType });
+        }
+        if (WAVE32_MORTAR_TYPES.has(tType)) {
+          mortarCount += 1;
+        }
+        if (WAVE32_TRAP_AND_IED_TYPES.has(tType)) {
+          trapAndIedCount += 1;
+        }
+      }
+    }
+
+    const blastRiskRadius = Math.max(
+      TURRET_CHAIN_RISK_DISTANCE,
+      DEFENSE_TURRET_CATALOG.mini_turret.explosionRadius
+    );
+    let unsafeTurretPairCount = 0;
+    let shieldedTurretPairCount = 0;
+    const inspectedIsExplosiveTurret = Boolean(stType && WAVE32_EXPLOSIVE_TURRET_TYPES.has(stType));
+
+    for (let i = 0; i < explosiveTurrets.length; i++) {
+      for (let j = i + 1; j < explosiveTurrets.length; j++) {
+        const a = explosiveTurrets[i];
+        const b = explosiveTurrets[j];
+        if (
+          inspectedIsExplosiveTurret &&
+          !(a.x === tileX && a.y === tileY) &&
+          !(b.x === tileX && b.y === tileY)
+        ) {
+          continue;
+        }
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist <= blastRiskRadius + 1e-6) {
+          if (isSeparatedByBlastWall(grid, a, b)) {
+            shieldedTurretPairCount += 1;
+          } else {
+            unsafeTurretPairCount += 1;
+          }
+        }
+      }
+    }
+
+    let hasCornerPeekLane = false;
+    let tileCoverPct = 0;
+    let coverDetail = `Sandbags grant ${COVER_LOW_BARRICADE_PCT}% cover with clear line of sight; wall corner-peek grants ${COVER_WALL_CORNER_PEEK_PCT}%.`;
+
+    if (isWall) {
+      const cardinals: ReadonlyArray<readonly [number, number]> = [
+        [0, -1],
+        [0, 1],
+        [-1, 0],
+        [1, 0],
+      ];
+      for (const [dx, dy] of cardinals) {
+        const defPos = { x: tileX - dx, y: tileY - dy };
+        const atkPos = { x: tileX + dx * 4, y: tileY + dy * 4 };
+        const res = computeDirectionalCoverPct(grid, defPos, atkPos);
+        if (res.category === 'wall_corner_peek' && res.coverPct >= COVER_WALL_CORNER_PEEK_PCT) {
+          hasCornerPeekLane = true;
+          break;
+        }
+      }
+      tileCoverPct = hasCornerPeekLane ? COVER_WALL_CORNER_PEEK_PCT : 0;
+      const blastShieldNote = isBlastWallType(stType)
+        ? 'Blocks turret chain-blast explosions.'
+        : 'Timber wall — upgrade to Stone or Steel to shield adjacent turrets.';
+      coverDetail = hasCornerPeekLane
+        ? `${COVER_WALL_CORNER_PEEK_PCT}% wall corner-peek active vs ${COVER_LOW_BARRICADE_PCT}% sandbag cover. ${blastShieldNote}`
+        : `Unbroken wall (add an adjacent open or sandbag tile for ${COVER_WALL_CORNER_PEEK_PCT}% corner-peek vs ${COVER_LOW_BARRICADE_PCT}% sandbags). ${blastShieldNote}`;
+    } else if (isLowCover) {
+      tileCoverPct = COVER_LOW_BARRICADE_PCT;
+      coverDetail = `${COVER_LOW_BARRICADE_PCT}% directional cover with clear friendly line of sight (pair beside a wall for ${COVER_WALL_CORNER_PEEK_PCT}% corner-peek).`;
+    } else if (stType && WAVE32_MORTAR_TYPES.has(stType)) {
+      const mortarSpec = DEFENSE_TURRET_CATALOG.mortar_battery;
+      coverDetail = `${mortarSpec.name}: 0W non-electric indirect artillery (Solar-Flare safe). Pair perimeter firing lines with ${COVER_LOW_BARRICADE_PCT}% sandbags and ${COVER_WALL_CORNER_PEEK_PCT}% wall corners.`;
+    } else if (stType && WAVE32_TRAP_AND_IED_TYPES.has(stType)) {
+      const iedCountKinds = Object.keys(DEFENSE_TRAP_CATALOG).length;
+      coverDetail = `Chokepoint trap (${iedCountKinds} trap and IED doctrines supported). Funnel raiders past ${COVER_LOW_BARRICADE_PCT}% sandbags and ${COVER_WALL_CORNER_PEEK_PCT}% wall corners.`;
+    }
+
+    const blastSpacingSafe = explosiveTurrets.length === 0 || unsafeTurretPairCount === 0;
+    const blastSpacingBadge: Wave32LayeredDefenseReadout['blastSpacingBadge'] =
+      explosiveTurrets.length === 0
+        ? 'No Turrets Built'
+        : unsafeTurretPairCount > 0
+          ? 'Chain-Blast Risk'
+          : 'Blast-Spacing Safe';
+    const blastSpacingDetail =
+      explosiveTurrets.length === 0
+        ? 'Build turrets spaced >2 tiles apart or separated by Stone/Steel blast walls.'
+        : unsafeTurretPairCount > 0
+          ? `${unsafeTurretPairCount} unshielded turret ${unsafeTurretPairCount === 1 ? 'pair' : 'pairs'} within ${TURRET_CHAIN_RISK_DISTANCE} tiles — insert a Stone/Steel blast wall or increase spacing.`
+          : shieldedTurretPairCount > 0
+            ? `Safe: ${explosiveTurrets.length} ${explosiveTurrets.length === 1 ? 'turret' : 'turrets'} protected (${shieldedTurretPairCount} blast-wall ${shieldedTurretPairCount === 1 ? 'shield' : 'shields'} active).`
+            : `Safe: ${explosiveTurrets.length} ${explosiveTurrets.length === 1 ? 'turret' : 'turrets'} cleanly spaced >${TURRET_CHAIN_RISK_DISTANCE} tiles apart.`;
+
+    const roleLabel = isWall
+      ? isReinforcedSteelCitadelWall(st)
+        ? 'Citadel Blast Wall'
+        : isBlastWallType(stType)
+          ? 'Masonry Blast Wall'
+          : 'Timber Perimeter Wall'
+      : isLowCover
+        ? 'Low Directional Cover'
+        : stType && WAVE32_MORTAR_TYPES.has(stType)
+          ? 'Indirect Artillery (0W)'
+          : stType && WAVE32_TRAP_AND_IED_TYPES.has(stType)
+            ? 'Chokepoint Trap / IED'
+            : 'Automated Defense Turret';
+
+    layeredDefense = {
+      roleLabel,
+      sandbagCoverPct: COVER_LOW_BARRICADE_PCT,
+      wallCornerPeekCoverPct: COVER_WALL_CORNER_PEEK_PCT,
+      tileCoverPct,
+      hasCornerPeekLane,
+      isBlastWall: isBlastWallType(stType),
+      coverComparisonLabel: `${COVER_LOW_BARRICADE_PCT}% Sandbag vs ${COVER_WALL_CORNER_PEEK_PCT}% Wall Corner-Peek`,
+      coverDetail,
+      turretCount: explosiveTurrets.length,
+      unsafeTurretPairCount,
+      shieldedTurretPairCount,
+      blastSpacingSafe,
+      blastSpacingBadge,
+      blastSpacingDetail,
+      mortarCount,
+      trapAndIedCount,
+      mortarReady: mortarCount > 0,
+      iedReady: trapAndIedCount > 0,
+      mortarReadinessLabel:
+        mortarCount > 0
+          ? `${mortarCount} Mortar ${mortarCount === 1 ? 'Battery' : 'Batteries'} Ready (0W · Solar-Flare Safe)`
+          : 'No Mortar Battery (0W indirect artillery)',
+      iedReadinessLabel:
+        trapAndIedCount > 0
+          ? `${trapAndIedCount} Choke Trap & IED ${trapAndIedCount === 1 ? 'Emplacement' : 'Emplacements'} Armed`
+          : 'No IEDs or Spike Traps Armed',
+    };
+  }
+
+  // 2. 1-Tap Architectural Wall Tier-Up (Wood -> Stone Masonry -> Reinforced Steel Citadel)
+  if (st && isWall) {
+    const campaignLocked = Boolean(state.gameOver || state.victory);
+    const markedForDeconstruct = tile.designation === 'deconstruct';
+    const burning = (tile.fire ?? 0) > 0;
+    const pool = {
+      wood: Math.max(0, Math.floor(state.resources?.wood ?? 0)),
+      stone: Math.max(0, Math.floor(state.resources?.stone ?? 0)),
+      steel: Math.max(0, Math.floor(state.resources?.steel ?? 0)),
+      component: Math.max(0, Math.floor(state.resources?.component ?? 0)),
+    };
+
+    if (isReinforcedSteelCitadelWall(st)) {
+      wallTierUp = {
+        currentTier: 3,
+        currentTierName: ARCHITECTURE_EPOCHS[3].name,
+        targetTier: null,
+        targetTierName: null,
+        isMaxTier: true,
+        actionLabel: null,
+        cost: { wood: 0, stone: 0, steel: 0, component: 0 },
+        costLabel: 'Max Architectural Tier',
+        hpGain: 0,
+        shortfall: { wood: 0, stone: 0, steel: 0, component: 0 },
+        canUpgrade: false,
+        disabledReason: null,
+      };
+    } else if (stType === 'wood_wall') {
+      const batch = computeWallUpgradeBatch(
+        [{ x: tileX, y: tileY, kind: 'wood_wall', role: 'perimeter' }],
+        2,
+        pool,
+        1
+      );
+      const cost: MaterialCost = { ...UPGRADE_COSTS.woodWallToStone };
+      const shortfall: MaterialCost =
+        batch.upgrades.length > 0
+          ? { wood: 0, stone: 0, steel: 0, component: 0 }
+          : { ...batch.shortfall };
+      const costLabel = formatMaterialCostList(cost);
+      const disabledReason = campaignLocked
+        ? 'Campaign ended'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : batch.upgrades.length === 0
+              ? `Short ${formatMaterialCostList(shortfall)}`
+              : null;
+
+      wallTierUp = {
+        currentTier: 1,
+        currentTierName: ARCHITECTURE_EPOCHS[1].name,
+        targetTier: 2,
+        targetTierName: 'Stone Masonry',
+        isMaxTier: false,
+        actionLabel: 'Wood → Stone Masonry',
+        cost,
+        costLabel,
+        hpGain: batch.upgrades[0]?.hpGain ?? 200,
+        shortfall,
+        canUpgrade: disabledReason === null,
+        disabledReason,
+      };
+    } else if (stType === 'stone_wall') {
+      const batch = computeWallUpgradeBatch(
+        [{ x: tileX, y: tileY, kind: 'stone_wall', role: 'perimeter' }],
+        3,
+        pool,
+        1
+      );
+      const cost: MaterialCost = { ...UPGRADE_COSTS.wallToSteelCitadel };
+      const shortfall: MaterialCost =
+        batch.upgrades.length > 0
+          ? { wood: 0, stone: 0, steel: 0, component: 0 }
+          : { ...batch.shortfall };
+      const costLabel = formatMaterialCostList(cost);
+      const disabledReason = campaignLocked
+        ? 'Campaign ended'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : batch.upgrades.length === 0
+              ? `Short ${formatMaterialCostList(shortfall)}`
+              : null;
+
+      wallTierUp = {
+        currentTier: 2,
+        currentTierName: ARCHITECTURE_EPOCHS[2].name,
+        targetTier: 3,
+        targetTierName: REINFORCED_CITADEL_TITLE,
+        isMaxTier: false,
+        actionLabel: 'Stone → Reinforced Steel Citadel',
+        cost,
+        costLabel,
+        hpGain: batch.upgrades[0]?.hpGain ?? 200,
+        shortfall,
+        canUpgrade: disabledReason === null,
+        disabledReason,
+      };
+    }
+  }
+
+  // 3. Hospital Bed / Med Bed Mandatory Bed Rest Readout
+  if (st && isMedicalBed) {
+    const isHospitalGrade = Boolean(stType && WAVE32_MEDICAL_BED_TYPES.has(stType));
+    const hasVitalsLink = hasNearbyVitalsMonitor(state, tileX, tileY);
+    const linkedDevice = hasVitalsLink ? detectNearbyVitalsDevice(state, tileX, tileY) ?? 'Vitals Monitor' : null;
+    let bestDoctorSkill = 0;
+    if (Array.isArray(state.pawns)) {
+      for (const p of state.pawns) {
+        if (p && p.faction === 'colony' && !p.dead && !p.downed) {
+          const med = Number.isFinite(p.skills?.medical) ? Math.floor(p.skills.medical) : 0;
+          if (med > bestDoctorSkill) bestDoctorSkill = med;
+        }
+      }
+    }
+
+    const baseRecovery = createInitialMedicalRecoveryState();
+    const untendedStep = stepBedRestRecovery(baseRecovery, 0, {
+      inBed: true,
+      inHospitalBed: isHospitalGrade,
+      hasVitalsMonitor: hasVitalsLink,
+      tended: false,
+    });
+    const tendedStep = stepBedRestRecovery(baseRecovery, 0, {
+      inBed: true,
+      inHospitalBed: isHospitalGrade,
+      hasVitalsMonitor: hasVitalsLink,
+      tended: true,
+      doctorSkill: bestDoctorSkill,
+    });
+
+    const vitalsBonusPct = Math.round(BED_REST_VITALS_MONITOR_BONUS * 100);
+    const bedLabel =
+      stType === 'hospital_bed'
+        ? 'Hospital Bed'
+        : stType === 'med_bed'
+          ? 'Medical Bed'
+          : 'Colony Bed';
+
+    medicalBedRest = {
+      bedLabel,
+      isHospitalGrade,
+      hasVitalsMonitorLink: hasVitalsLink,
+      linkedDeviceLabel: linkedDevice ? `${linkedDevice} Linked (+${vitalsBonusPct}%)` : 'No Vitals Monitor within 2 tiles',
+      baseBedMultiplier: isHospitalGrade ? BED_REST_RATE_HOSPITAL_BED : BED_REST_RATE_NORMAL_BED,
+      offBedMultiplier: BED_REST_RATE_OFF_BED,
+      vitalsBonusPct,
+      untendedMultiplier: untendedStep.recoveryRate,
+      tendedMultiplier: tendedStep.recoveryRate,
+      bestDoctorSkill,
+      bedRestRateLabel: `${untendedStep.recoveryRate.toFixed(2)}x Bed Rest (${tendedStep.recoveryRate.toFixed(2)}x Doctor-tended)`,
+      vitalsMonitorHint: hasVitalsLink
+        ? null
+        : `Place a Vitals Monitor or Multi-Analyzer within 2 tiles for +${vitalsBonusPct}% Bed Rest speed.`,
+    };
+  }
+
+  // 4. Riverbank Fishing Pier (+40% catch) & River Skiff Launch Readiness
+  if (riverbank) {
+    const season: SeasonType =
+      state.season && state.season in FISHING_SEASON_MULTIPLIERS ? state.season : 'spring';
+    const seasonLabel = formatSeasonDisplay(season);
+    let bestAnglerSkill = 4;
+    if (Array.isArray(state.pawns)) {
+      let maxFound = 0;
+      for (const p of state.pawns) {
+        if (p && p.faction === 'colony' && !p.dead && !p.downed) {
+          const sk = Math.max(
+            Number.isFinite(p.skills?.growing) ? Math.floor(p.skills.growing) : 0,
+            Number.isFinite(p.skills?.shooting) ? Math.floor(p.skills.shooting) : 0
+          );
+          if (sk > maxFound) maxFound = sk;
+        }
+      }
+      if (maxFound > 0) bestAnglerSkill = Math.max(1, Math.min(20, maxFound));
+    }
+
+    const baseCatch = stepFishingCatch(bestAnglerSkill, season, false, 1, 0);
+    const pierCatch = stepFishingCatch(bestAnglerSkill, season, true, 1, 0);
+    const woodStock = Math.max(0, Math.floor(state.resources?.wood ?? 0));
+    const steelStock = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+
+    const pierWood = FISHING_PIER_BUILD_COST.wood ?? 30;
+    const pierSteel = FISHING_PIER_BUILD_COST.steel ?? 6;
+    const canAffordPier = woodStock >= pierWood && steelStock >= pierSteel;
+    const fishingPierBonusPct = Math.round(FISHING_PIER_CATCH_BONUS * 100);
+    const pierCostLabel = `${pierWood} Wood, ${pierSteel} Steel`;
+
+    const skiff = TRANSPORT_CATALOG.river_skiff;
+    const skiffWood = skiff.buildCost.wood ?? 45;
+    const skiffSteel = skiff.buildCost.steel ?? 8;
+    const canAffordRiverSkiff = woodStock >= skiffWood && steelStock >= skiffSteel;
+    const riverSkiffCostLabel = `${skiffWood} Wood, ${skiffSteel} Steel`;
+
+    riverbankFrontier = {
+      isRiverbank: true,
+      seasonLabel,
+      fishingPierBonusPct,
+      baseCatchPerDay: baseCatch.effectiveRatePerDay,
+      pierCatchPerDay: pierCatch.effectiveRatePerDay,
+      pierCostLabel,
+      canAffordPier,
+      pierReadinessLabel: canAffordPier
+        ? `Fishing Pier Ready (+${fishingPierBonusPct}% catch · ${pierCostLabel})`
+        : `Fishing Pier (+${fishingPierBonusPct}% catch · need ${pierCostLabel})`,
+      riverSkiffName: skiff.name,
+      riverSkiffSpeedMult: skiff.speedMultiplier,
+      riverSkiffCargoKg: skiff.cargoCapacityKg,
+      riverSkiffCostLabel,
+      canAffordRiverSkiff,
+      riverSkiffReady: canAffordRiverSkiff,
+      riverSkiffReadinessLabel: canAffordRiverSkiff
+        ? `${skiff.name} Launch Ready (${skiff.speedMultiplier}x speed · ${skiff.cargoCapacityKg} kg · 0 fuel)`
+        : `${skiff.name} Dock Site (need ${riverSkiffCostLabel} · 0 fuel)`,
+    };
+  }
+
+  const hasFrontierContext = Boolean(
+    layeredDefense || wallTierUp || medicalBedRest || riverbankFrontier
+  );
+  const primaryCategory: Wave32TileFrontierSummary['primaryCategory'] = wallTierUp
+    ? 'wall'
+    : layeredDefense
+      ? 'defense'
+      : medicalBedRest
+        ? 'medical'
+        : riverbankFrontier
+          ? 'riverbank'
+          : null;
+
+  return {
+    tx: tileX,
+    ty: tileY,
+    hasFrontierContext,
+    primaryCategory,
+    layeredDefense,
+    wallTierUp,
+    medicalBedRest,
+    riverbankFrontier,
+  };
+}
+
+/**
+ * Paid 1-tap Architectural Wall Tier-Up executor (`Wood -> Stone Masonry` or
+ * `Stone -> Reinforced Steel Citadel`). Uses `computeWallUpgradeBatch` with exact
+ * real resource debits and atomic shortfall guards (zero freebies).
+ */
+export function executeWave32WallTierUp(
+  state: GameState,
+  tx: number,
+  ty: number
+): Wave32WallTierUpExecutionResult {
+  const zero: MaterialCost = { wood: 0, stone: 0, steel: 0, component: 0 };
+  if (!isValidGrid(state) || tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) {
+    return {
+      ok: false,
+      from: null,
+      to: null,
+      label: 'Wall Tier-Up',
+      costPaid: zero,
+      shortfall: zero,
+      message: 'Selected tile is out of bounds.',
+    };
+  }
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      from: null,
+      to: null,
+      label: 'Wall Tier-Up',
+      costPaid: zero,
+      shortfall: zero,
+      message: 'Campaign has ended.',
+    };
+  }
+
+  const tile = state.tiles[ty]?.[tx];
+  const st = tile?.structure;
+  if (!tile || !st) {
+    return {
+      ok: false,
+      from: null,
+      to: null,
+      label: 'Wall Tier-Up',
+      costPaid: zero,
+      shortfall: zero,
+      message: 'No upgradeable wall on this tile.',
+    };
+  }
+  if (tile.designation === 'deconstruct') {
+    return {
+      ok: false,
+      from: null,
+      to: null,
+      label: 'Wall Tier-Up',
+      costPaid: zero,
+      shortfall: zero,
+      message: 'Cancel deconstruction before upgrading this wall.',
+    };
+  }
+  if ((tile.fire ?? 0) > 0) {
+    return {
+      ok: false,
+      from: null,
+      to: null,
+      label: 'Wall Tier-Up',
+      costPaid: zero,
+      shortfall: zero,
+      message: 'Extinguish fire before upgrading this wall.',
+    };
+  }
+
+  const stType = st.type as string;
+  if (stType === 'wood_wall') {
+    const batch = computeWallUpgradeBatch(
+      [{ x: tx, y: ty, kind: 'wood_wall', role: 'perimeter' }],
+      2,
+      state.resources,
+      1
+    );
+    if (batch.upgrades.length === 0) {
+      return {
+        ok: false,
+        from: 'wood_wall',
+        to: 'stone_wall',
+        label: 'Wood → Stone Masonry',
+        costPaid: zero,
+        shortfall: { ...batch.shortfall },
+        message: `Insufficient resources (short ${formatMaterialCostList(batch.shortfall)}).`,
+      };
+    }
+    const upg = batch.upgrades[0];
+    state.resources.stone = Math.max(0, Math.floor(state.resources.stone ?? 0) - upg.cost.stone);
+    st.type = 'stone_wall';
+    const nextMaxHp = Math.max(STRUCTURES.stone_wall?.maxHp ?? 340, (st.maxHp ?? 140) + upg.hpGain);
+    st.maxHp = nextMaxHp;
+    st.hp = Math.min(nextMaxHp, Math.max(1, Math.ceil(st.hp ?? 140)) + upg.hpGain);
+    state.gridVersion = (state.gridVersion ?? 0) + 1;
+    return {
+      ok: true,
+      from: 'wood_wall',
+      to: 'stone_wall',
+      label: 'Wood → Stone Masonry',
+      costPaid: { ...upg.cost },
+      shortfall: zero,
+      message: `Upgraded Wood Wall to Stone Masonry (-${formatMaterialCostList(upg.cost)}).`,
+    };
+  }
+
+  if (stType === 'stone_wall' && !isReinforcedSteelCitadelWall(st)) {
+    const batch = computeWallUpgradeBatch(
+      [{ x: tx, y: ty, kind: 'stone_wall', role: 'perimeter' }],
+      3,
+      state.resources,
+      1
+    );
+    if (batch.upgrades.length === 0) {
+      return {
+        ok: false,
+        from: 'stone_wall',
+        to: 'steel_citadel',
+        label: 'Stone → Reinforced Steel Citadel',
+        costPaid: zero,
+        shortfall: { ...batch.shortfall },
+        message: `Insufficient resources (short ${formatMaterialCostList(batch.shortfall)}).`,
+      };
+    }
+    const upg = batch.upgrades[0];
+    state.resources.steel = Math.max(0, Math.floor(state.resources.steel ?? 0) - upg.cost.steel);
+    state.resources.component = Math.max(
+      0,
+      Math.floor(state.resources.component ?? 0) - upg.cost.component
+    );
+    st.quality = 'masterwork';
+    st.qualityTitle = REINFORCED_CITADEL_TITLE;
+    const nextMaxHp = Math.max(540, (st.maxHp ?? 340) + upg.hpGain);
+    st.maxHp = nextMaxHp;
+    st.hp = Math.min(nextMaxHp, Math.max(1, Math.ceil(st.hp ?? 340)) + upg.hpGain);
+    state.gridVersion = (state.gridVersion ?? 0) + 1;
+    return {
+      ok: true,
+      from: 'stone_wall',
+      to: 'steel_citadel',
+      label: 'Stone → Reinforced Steel Citadel',
+      costPaid: { ...upg.cost },
+      shortfall: zero,
+      message: `Reinforced Stone Wall to Steel Citadel (-${formatMaterialCostList(upg.cost)}).`,
+    };
+  }
+
+  return {
+    ok: false,
+    from: null,
+    to: null,
+    label: 'Wall Tier-Up',
+    costPaid: zero,
+    shortfall: zero,
+    message: 'Wall is already at maximum Reinforced Steel Citadel tier.',
+  };
+}
 
 function formatWattsInt(watts: number): string {
   const rounded = Math.round(Math.abs(watts));
@@ -1433,6 +2291,63 @@ export function buildTileContextViewModel(
     };
   }
 
+  // 4. Wave 32 Layered Defense, Wall Tier-Up, Hospital/Med Bed & Riverbank Frontier Tiles
+  const isLegacyPlainBed = stType === 'bed';
+  const isDay1PlainWoodWall = stType === 'wood_wall' && Math.floor(state.day ?? 1) < 2;
+  const frontier =
+    !isLegacyPlainBed && !isDay1PlainWoodWall
+      ? buildWave32TileFrontierSummary(state, tx, ty)
+      : null;
+  if (frontier && frontier.hasFrontierContext) {
+    const structDef = stType && stType in STRUCTURES ? STRUCTURES[stType as StructureType] : null;
+    const isReinforcedWall = isReinforcedSteelCitadelWall(st);
+    const title = isReinforcedWall
+      ? REINFORCED_CITADEL_TITLE
+      : structDef?.name ??
+        (frontier.medicalBedRest?.bedLabel ??
+          (frontier.layeredDefense?.roleLabel ??
+            (frontier.riverbankFrontier ? 'Riverbank Frontier Shore' : 'Frontier Tile')));
+    const description = isReinforcedWall
+      ? 'Tier 3 reinforced citadel wall shielding colonists and turrets against heavy raids and chain blasts.'
+      : structDef?.description ??
+        (frontier.medicalBedRest
+          ? 'Clinical recovery bed supporting mandatory multi-day bed rest and doctor tending.'
+          : frontier.riverbankFrontier
+            ? 'Navigable riverbank frontage suited for a Fishing Pier (+40% catch) and zero-fuel River Skiff launches.'
+            : 'Fortified frontier tile.');
+    const hp = st ? Math.max(0, Math.ceil(st.hp ?? 0)) : null;
+    const maxHp = st ? Math.max(1, Math.round(st.maxHp ?? structDef?.maxHp ?? 140)) : null;
+    const isDamaged = hp !== null && maxHp !== null && hp < maxHp;
+    const markedForDeconstruct = Boolean(st && tile.designation === 'deconstruct');
+    const statusBadge = markedForDeconstruct
+      ? 'Deconstructing'
+      : frontier.wallTierUp
+        ? `Tier ${frontier.wallTierUp.currentTier} · ${frontier.wallTierUp.currentTierName}`
+        : frontier.layeredDefense
+          ? frontier.layeredDefense.blastSpacingBadge
+          : frontier.medicalBedRest
+            ? frontier.medicalBedRest.hasVitalsMonitorLink
+              ? 'Vitals Linked'
+              : 'Bed Rest Ready'
+            : 'Riverbank Ready';
+
+    return {
+      kind: 'frontier',
+      tx,
+      ty,
+      structureType: structDef ? (stType as StructureType) : null,
+      title,
+      description,
+      statusBadge,
+      hp,
+      maxHp,
+      isDamaged,
+      markedForDeconstruct,
+      canDeconstruct: Boolean(st && isManual && !markedForDeconstruct),
+      frontier,
+    };
+  }
+
   return null;
 }
 
@@ -1476,6 +2391,8 @@ export function TileContextCard({
     ty,
     actionTick,
     state.gridVersion,
+    inspectedStruct?.type,
+    inspectedStruct?.qualityTitle,
     inspectedStruct?.hp,
     inspectedStruct?.brokenDown,
     inspectedStruct?.fuelLevel,
@@ -1491,6 +2408,7 @@ export function TileContextCard({
     state.resources.chemfuel,
     state.batteryCharge,
     state.hour,
+    state.season,
     state.gameTime,
     state.lastAleBrewAt,
     state.smelterCooldownUntil,
@@ -1510,6 +2428,14 @@ export function TileContextCard({
   ]);
 
   if (!vm) return null;
+
+  const handleWallTierUp = () => {
+    if (vm.kind !== 'frontier' || !vm.frontier.wallTierUp) return;
+    const res = executeWave32WallTierUp(state, vm.tx, vm.ty);
+    setMachineFeedback({ ok: res.ok, text: res.message });
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
 
   const handleRepairMachine = () => {
     if (vm.kind !== 'machine' && vm.kind !== 'power') return;
@@ -1628,6 +2554,12 @@ export function TileContextCard({
               <BuildIcon type={vm.moduleType} className="w-4 h-4 shrink-0" />
             ) : vm.structureType ? (
               <BuildIcon type={vm.structureType} className="w-4 h-4 shrink-0" />
+            ) : vm.kind === 'frontier' && vm.frontier.medicalBedRest ? (
+              <HeartPulse className="w-4 h-4 text-[#9CE3B2] shrink-0" aria-hidden />
+            ) : vm.kind === 'frontier' && vm.frontier.layeredDefense ? (
+              <Shield className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+            ) : vm.kind === 'frontier' && vm.frontier.riverbankFrontier ? (
+              <Anchor className="w-4 h-4 text-[#65B5CE] shrink-0" aria-hidden />
             ) : (
               <Package className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
             )}
@@ -1708,6 +2640,28 @@ export function TileContextCard({
                   {vm.wattageLabel}
                 </span>
               </>
+            ) : vm.kind === 'frontier' ? (
+              <span
+                data-testid="tile-context-frontier-status-badge"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
+                  vm.markedForDeconstruct || vm.statusBadge === 'Chain-Blast Risk'
+                    ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                    : vm.frontier.riverbankFrontier && !vm.frontier.layeredDefense && !vm.frontier.medicalBedRest
+                      ? 'bg-[#13262E] border-[#65B5CE]/60 text-[#98DBEC]'
+                      : 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                }`}
+              >
+                {vm.statusBadge === 'Chain-Blast Risk' ? (
+                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden />
+                ) : vm.frontier.medicalBedRest ? (
+                  <HeartPulse className="w-3 h-3 shrink-0" aria-hidden />
+                ) : vm.frontier.layeredDefense ? (
+                  <Shield className="w-3 h-3 shrink-0" aria-hidden />
+                ) : (
+                  <Anchor className="w-3 h-3 shrink-0" aria-hidden />
+                )}
+                <span>{vm.statusBadge}</span>
+              </span>
             ) : (
               <>
                 <span
@@ -1761,7 +2715,10 @@ export function TileContextCard({
               </span>
             )}
 
-            {vm.markedForDeconstruct && vm.kind !== 'machine' && vm.kind !== 'power' && (
+            {vm.markedForDeconstruct &&
+              vm.kind !== 'machine' &&
+              vm.kind !== 'power' &&
+              vm.kind !== 'frontier' && (
               <span className="px-1.5 py-0.5 rounded-md bg-[#B9382F]/25 border border-[#E56358]/55 text-[#FFB4AC] text-[10px] font-bold leading-none">
                 Deconstructing
               </span>
@@ -1771,7 +2728,7 @@ export function TileContextCard({
           {vm.kind === 'depot' && (
             <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.enclosureNote}</p>
           )}
-          {(vm.kind === 'machine' || vm.kind === 'power') && vm.description && (
+          {(vm.kind === 'machine' || vm.kind === 'power' || vm.kind === 'frontier') && vm.description && (
             <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.description}</p>
           )}
         </div>
@@ -2203,6 +3160,183 @@ export function TileContextCard({
         </div>
       )}
 
+      {/* Body: Wave 32 Frontier Tile (Layered Defense, Wall Tier-Up, Bed Rest & Riverbank) */}
+      {vm.kind === 'frontier' && (
+        <div data-testid="tile-context-frontier-details" className="space-y-1.5">
+          {vm.frontier.layeredDefense && (
+            <div
+              data-testid="tile-context-layered-defense"
+              className="rounded-lg bg-[#11191C]/85 border border-[#3E5056]/70 px-2.5 py-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2]">
+                  <Shield className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span>Layered Defense Readout</span>
+                </span>
+                <span
+                  data-testid="tile-context-defense-cover-comparison"
+                  className="font-bold rf-nums text-[#98DBEC]"
+                >
+                  {vm.frontier.layeredDefense.coverComparisonLabel}
+                </span>
+              </div>
+              <p className="text-[#AEC0C1] leading-snug">
+                {vm.frontier.layeredDefense.coverDetail}
+              </p>
+              <div
+                data-testid="tile-context-turret-blast-spacing"
+                className={`rounded-md border px-2 py-1 leading-snug font-semibold ${
+                  vm.frontier.layeredDefense.blastSpacingSafe
+                    ? 'bg-[#172821]/80 border-[#71BD88]/45 text-[#9CE3B2]'
+                    : 'bg-[#351E19]/90 border-[#E56358]/60 text-[#FFB4AC]'
+                }`}
+              >
+                <span>{vm.frontier.layeredDefense.blastSpacingBadge}: </span>
+                <span className="font-normal text-[#F1EDE2]">
+                  {vm.frontier.layeredDefense.blastSpacingDetail}
+                </span>
+              </div>
+              <div
+                data-testid="tile-context-ied-mortar-readiness"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+              >
+                <div className="min-w-0 rounded-md bg-[#13262E]/75 border border-[#65B5CE]/40 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  {vm.frontier.layeredDefense.mortarReadinessLabel}
+                </div>
+                <div className="min-w-0 rounded-md bg-[#13262E]/75 border border-[#65B5CE]/40 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  {vm.frontier.layeredDefense.iedReadinessLabel}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {vm.frontier.wallTierUp && (
+            <div
+              data-testid="tile-context-wall-tier-up"
+              className="rounded-lg bg-[#11191C]/85 border border-[#E8AD55]/45 px-2.5 py-2 space-y-1 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2]">
+                  <ArrowUpCircle className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span>Architectural Wall Tier-Up</span>
+                </span>
+                <span className="font-bold rf-nums text-[#E8AD55]">
+                  Tier {vm.frontier.wallTierUp.currentTier}/3
+                </span>
+              </div>
+              {vm.frontier.wallTierUp.isMaxTier ? (
+                <div className="text-[#9CE3B2] font-semibold leading-snug">
+                  Reinforced Steel Citadel active (maximum fortification tier).
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[#AEC0C1]">
+                  <span>
+                    Upgrade Cost:{' '}
+                    <strong className="text-[#F1EDE2]">{vm.frontier.wallTierUp.costLabel}</strong>
+                    {vm.frontier.wallTierUp.hpGain > 0 && (
+                      <span className="rf-nums text-[#9CE3B2]">
+                        {' '}
+                        (+{vm.frontier.wallTierUp.hpGain} HP)
+                      </span>
+                    )}
+                  </span>
+                  {vm.frontier.wallTierUp.disabledReason && (
+                    <span
+                      data-testid="tile-context-wall-tier-up-reason"
+                      className="font-semibold text-[#FFD08A]"
+                    >
+                      {vm.frontier.wallTierUp.disabledReason}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {vm.frontier.medicalBedRest && (
+            <div
+              data-testid="tile-context-medical-bed-rest"
+              className="rounded-lg bg-[#13262E]/85 border border-[#71BD88]/50 px-2.5 py-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-[#9CE3B2]">
+                  <HeartPulse className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>Mandatory Bed Rest Recovery</span>
+                </span>
+                <span
+                  data-testid="tile-context-bed-rest-multiplier"
+                  className="font-bold rf-nums text-[#F1EDE2]"
+                >
+                  {vm.frontier.medicalBedRest.bedRestRateLabel}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[#C9D6D9]">
+                <span>{vm.frontier.medicalBedRest.linkedDeviceLabel}</span>
+                <span className="rf-nums text-[#AEC0C1]">
+                  Off-bed penalty: {vm.frontier.medicalBedRest.offBedMultiplier.toFixed(2)}x
+                </span>
+              </div>
+              {vm.frontier.medicalBedRest.vitalsMonitorHint && (
+                <p className="text-[#FFD08A] leading-snug">
+                  {vm.frontier.medicalBedRest.vitalsMonitorHint}
+                </p>
+              )}
+            </div>
+          )}
+
+          {vm.frontier.riverbankFrontier && (
+            <div
+              data-testid="tile-context-riverbank-frontier"
+              className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/55 px-2.5 py-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC]">
+                  <Anchor className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>Riverbank Fishing Pier &amp; Transport</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2]">
+                  +{vm.frontier.riverbankFrontier.fishingPierBonusPct}% Pier Catch (
+                  {vm.frontier.riverbankFrontier.seasonLabel})
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <div className="min-w-0 rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  <div className="font-semibold text-[#F1EDE2]">
+                    {vm.frontier.riverbankFrontier.pierReadinessLabel}
+                  </div>
+                  <div className="rf-nums text-[#AEC0C1]">
+                    Est. {vm.frontier.riverbankFrontier.baseCatchPerDay.toFixed(1)} →{' '}
+                    {vm.frontier.riverbankFrontier.pierCatchPerDay.toFixed(1)} Raw Food/day
+                  </div>
+                </div>
+                <div className="min-w-0 rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  <div className="font-semibold text-[#F1EDE2]">
+                    {vm.frontier.riverbankFrontier.riverSkiffReadinessLabel}
+                  </div>
+                  <div className="rf-nums text-[#AEC0C1]">
+                    Build Cost: {vm.frontier.riverbankFrontier.riverSkiffCostLabel}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {machineFeedback && (
+            <div
+              role="status"
+              data-testid="tile-context-frontier-feedback"
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border ${
+                machineFeedback.ok
+                  ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                  : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+              }`}
+            >
+              {machineFeedback.text}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1-Tap Action Row (>= 44px tap targets) */}
       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
         {vm.kind === 'depot' && (
@@ -2300,6 +3434,25 @@ export function TileContextCard({
           >
             <Cog className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span>{vm.machineAction.label}</span>
+          </button>
+        )}
+
+        {vm.kind === 'frontier' && vm.frontier.wallTierUp && !vm.frontier.wallTierUp.isMaxTier && (
+          <button
+            type="button"
+            data-testid="tile-context-wall-tier-up-btn"
+            disabled={!vm.frontier.wallTierUp.canUpgrade}
+            title={
+              vm.frontier.wallTierUp.disabledReason ??
+              `${vm.frontier.wallTierUp.actionLabel} (${vm.frontier.wallTierUp.costLabel})`
+            }
+            onClick={handleWallTierUp}
+            className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>
+              {vm.frontier.wallTierUp.actionLabel} ({vm.frontier.wallTierUp.costLabel})
+            </span>
           </button>
         )}
 

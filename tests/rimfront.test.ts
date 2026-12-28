@@ -212,6 +212,11 @@ import { runWave31LiveThreatsDefenseTests } from './wave31LiveThreatsDefense.tes
 import { runWave31LiveEstatesCivicTests } from './wave31LiveEstatesCivic.test';
 import { runWave31LiveTransportCourtLlmTests } from './wave31LiveTransportCourtLlm.test';
 import { runWave31FrontierLife25dTests } from './wave31FrontierLife25d.test';
+import { runWave32LiveBridgeLifeTests } from './wave32LiveBridgeLife.test';
+import { runWave32SocietyRegimesPetsUiTests } from './wave32SocietyRegimesPetsUi.test';
+import { runWave32TechBooksLabUiTests } from './wave32TechBooksLabUi.test';
+import { runWave32TileFrontierUiTests } from './wave32TileFrontierUi.test';
+import { runWave32EmergentSandboxEventsTests } from './wave32EmergentSandboxEvents.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6012,6 +6017,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 260 (Wave 31 Live Architectural Tier-Up Wood->Stone->Steel, Grand Estates, Master Architect Roads, Prison/Burial & Mayor Landmarks in neighborhood.ts)',fn:async()=>{const r=await runWave31LiveEstatesCivicTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 261 (Wave 31 Live Transport, Norland Court/Books, Regimes/Civil War, Pets & Proactive Civ Drive Leader LLM Directives in adviser.ts)',fn:async()=>{const r=await runWave31LiveTransportCourtLlmTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 262 (Wave 31 2.5D Frontier Life Visuals — Prosthetics/Bionics, Companion Pets, Horses/Boats/Longships & Civic Landmarks in renderer.ts)',fn:async()=>{const r=runWave31FrontierLife25dTests();if(r.failed>0)throw new Error(r.errors.join('; '));currentSuiteAssertions+=r.passed;return `Wave 31 2.5D Frontier Life visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 263 (Wave 32 Live Bridge Nightlife, Post-Raid Cleaner, Regimes & Civil Wars, Companion Pets & Frontier Transport — <120KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave32LiveBridgeLifeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 264 (Wave 32 Society UI — Government/Regimes/Civil War & Companion Pets/Horse Stable/Civic Landmarks in CivicDynastyTab)',fn:async()=>{const r=runWave32SocietyRegimesPetsUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
+  {name:'Suite 265 (Wave 32 Research UI — 6-Era 22-Node Deep Tech Tree, Norland Physical Knowledge Books & AI Innovation Lab / Mechs in ResearchTradeModal)',fn:async()=>{runWave32TechBooksLabUiTests();currentSuiteAssertions+=6;return 'Wave 32 Track 3 ResearchTradeModal Deep Tech Tree, Physical Books & AI Innovation Lab / Mechs UI verified'}},
+  {name:'Suite 266 (Wave 32 1-Tap TileContextCard — Layered Defense Cover/Turrets/IEDs, Paid Wall Tier-Up Wood->Stone->Steel, Hospital Bed Rest & Riverbank Pier)',fn:async()=>{const r=await runWave32TileFrontierUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 267 (Wave 32 Out-of-the-Box Emergent Sandbox — AI Schism/Machine Awakening, 6 Forbidden Lab Accidental Inventions, Exiled Nemesis Rivals & Underground Black Market)',fn:async()=>{const r=await runWave32EmergentSandboxEventsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

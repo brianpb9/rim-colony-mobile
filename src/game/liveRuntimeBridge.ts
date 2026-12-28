@@ -211,6 +211,71 @@ import {
   stepProactiveColonySteward,
   type ProactiveStewardStepResult,
 } from './systems/proactiveColonySteward';
+import {
+  assignColonyCleaner,
+  computeColonyCivicPride,
+  createArchitectCleanerNightlifeState,
+  deserializeArchitectCleanerNightlifeState,
+  evaluateColonySanitationHealth,
+  getPawnNightlifeModifiers,
+  hasActiveColonyRaid,
+  isEveningLeisureHour,
+  isMorningHangoverHour,
+  registerColonyFilthEvent,
+  scanFilthyColonyZones,
+  serializeArchitectCleanerNightlifeState,
+  stepColonyCleaningShift,
+  stepEveningTavernRevelry,
+  type ArchitectCleanerNightlifeState,
+  type CleanerAssignmentMode,
+  type CleaningShiftResult,
+  type EveningTavernRevelryResult,
+} from './systems/architectCleanerNightlife';
+import {
+  COLONY_CREED_LABELS,
+  GOVERNMENT_REGIMES,
+  createInitialGovernmentCivilWarState,
+  deserializeGovernmentCivilWarState,
+  resolveCivilWar,
+  serializeGovernmentCivilWarState,
+  stepPoliticalRegime,
+  stepReligiousAndPoliticalConflict,
+  type CivilWarResolution,
+  type ColonyCreedId,
+  type ConflictStageId,
+  type GovernmentCivilWarState,
+  type GovernmentRegimeId,
+  type InternalFaction,
+  type PoliticianSnapshot,
+  type ResolveCivilWarResult,
+} from './systems/governmentCivilWar';
+import {
+  computeColonyPetBonuses,
+  createMayorPetsCivState,
+  deserializeMayorPetsCivState,
+  getPetPrimarySkillValue,
+  serializeMayorPetsCivState,
+  stepDaughterColonies,
+  stepPetCareAndTraining,
+  type CivicLandmarkId,
+  type ColonyPetBonuses,
+  type MayorPetsCivState,
+  type PetSpeciesId,
+  type PetTrainerInput,
+} from './systems/mayorPetsAndCivDrive';
+import {
+  MOUNTED_CARAVAN_SPEED_MULTIPLIER,
+  MOUNTED_MAP_SPEED_MULTIPLIER,
+  countTamedHorses,
+  createInitialFrontierTransportState,
+  deserializeFrontierTransportState,
+  getMountedSpeedMultiplier,
+  serializeFrontierTransportState,
+  stepHorseHerd,
+  stepTransportFleet,
+  type FrontierTransportState,
+  type TransportModeId,
+} from './systems/frontierTransport';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -338,6 +403,146 @@ export interface LivingExpansionStorage {
   offensiveAssault?: SerializedTacticalAssault;
 }
 
+export interface CompactWave32LifeSave {
+  v: 1;
+  /** Last integer day on which Wave 32 daily life systems stepped. */
+  d: number;
+  /** Last quantized hour key (day * 24 + floor(hour)) on which evening nightlife / hangover stepped. */
+  nh: number;
+  /** Last quantized hour key on which post-raid cleaner sweep stepped. */
+  ch: number;
+  /** Compact serialized ArchitectCleanerNightlifeState (pruned strictly < 1 KB). */
+  acn?: string;
+  /** Compact serialized GovernmentCivilWarState (pruned strictly < 1 KB). */
+  gov?: string;
+  /** Compact serialized MayorPetsCivState (pruned strictly < 1 KB). */
+  mp?: string;
+  /** Compact serialized FrontierTransportState (pruned strictly < 1 KB). */
+  ft?: string;
+}
+
+export interface LiveRegimeAndCivilWarSummary {
+  regimeId: GovernmentRegimeId;
+  regimeName: string;
+  rulerPawnId: string | null;
+  rulerName: string | null;
+  rulerTitle: string;
+  dictatorshipDrift: number;
+  publicLegitimacy: number;
+  emergencyPowersActive: boolean;
+  taxOrRationPolicy: string;
+  officialCreedId: ColonyCreedId;
+  officialCreedLabel: string;
+  activeDecreesCount: number;
+  undergroundOppositionStrength: number;
+  factionsCount: number;
+  sectarianClashActive: boolean;
+  conflictStage: ConflictStageId;
+  conflictTension: number;
+  civilWarActive: boolean;
+  civilWar: {
+    id: string;
+    cause: 'religious_schism' | 'anti_dictatorship_revolt' | 'combined_crisis';
+    stage: ConflictStageId;
+    tension: number;
+    rebelLeaderName: string;
+    incumbentFactionId: string;
+    rebelFactionId: string;
+    resolved: boolean;
+    resolution: CivilWarResolution | null;
+    summary: string;
+  } | null;
+  exiledLeadersCount: number;
+  availableResolutions: readonly CivilWarResolution[];
+  headline: string;
+}
+
+export interface LivePetsAndMayorSummary {
+  mayorId: string | null;
+  mayorName: string | null;
+  legitimacy: number;
+  coupDrift: number;
+  councilSessionsHeld: number;
+  builtLandmarks: CivicLandmarkId[];
+  weddingsCount: number;
+  daughterColoniesCount: number;
+  activeDispatchesCount: number;
+  livingPetCount: number;
+  totalPetsCount: number;
+  activeGriefCount: number;
+  bonuses: ColonyPetBonuses;
+  pets: Array<{
+    id: string;
+    name: string;
+    species: PetSpeciesId;
+    bondedMasterId: string | null;
+    bondedMasterName: string | null;
+    alive: boolean;
+    fedToday: boolean;
+    hp: number;
+    maxHp: number;
+    primarySkill: number;
+  }>;
+  headline: string;
+}
+
+export interface LiveFrontierTransportSummary {
+  fishingPierBuilt: boolean;
+  fishingPierCondition: number;
+  totalFreshFish: number;
+  totalPearlTrinkets: number;
+  totalPearlSilver: number;
+  totalHorses: number;
+  tamedHorses: number;
+  wildHorses: number;
+  mountedRidersCount: number;
+  mountedMapSpeedMultiplier: number;
+  mountedCaravanSpeedMultiplier: number;
+  fleetSize: number;
+  inTransitCount: number;
+  completedExpeditions: number;
+  totalCargoDeliveredKg: number;
+  vehicles: Array<{
+    id: string;
+    modeId: TransportModeId;
+    name: string;
+    durability: number;
+    inTransit: boolean;
+    destinationLabel: string | null;
+    daysRemaining: number;
+  }>;
+  headline: string;
+}
+
+export interface LiveNightlifeAndCleanerSummary {
+  architectName: string | null;
+  cleanerName: string | null;
+  cleanerMode: CleanerAssignmentMode;
+  isEveningWindow: boolean;
+  isMorningHangoverWindow: boolean;
+  aleServings: number;
+  totalAleConsumed: number;
+  totalMealsConsumed: number;
+  activeNightlifeCount: number;
+  tipsyCount: number;
+  hungoverCount: number;
+  activeParticipantNames: string[];
+  totalTilesScrubbed: number;
+  totalFilthRemoved: number;
+  hotspotCount: number;
+  cleanlinessScore: number;
+  isSpotless: boolean;
+  infectionRiskPct: number;
+  foodPoisonRiskPct: number;
+  civicPrideScore: number;
+  civicPrideMoodBonus: number;
+  pavedWoodTiles: number;
+  pavedStoneTiles: number;
+  recentChronicleLines: string[];
+  recentBanterLines: string[];
+  headline: string;
+}
+
 type BridgeAugmentedState = GameState & {
   signatureStories16?: SignatureStories16State;
   everydayBonds16?: EverydayBonds16State;
@@ -348,6 +553,7 @@ type BridgeAugmentedState = GameState & {
   geopoliticsLegacy17?: GeopoliticsLegacy17State;
   transportOrbit17?: TransportAndOrbit17State;
   livingExpansion?: LivingExpansionStorage;
+  wave32Life?: CompactWave32LifeSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -508,6 +714,8 @@ interface BridgeRuntimeClock {
   lastCouncilSim: number;
   lastCouncilSig: string;
   lastCouncilRaidSignal: boolean;
+  lastRaidsDefeatedObserved: number;
+  wasRaidActiveForCleaner: boolean;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -574,6 +782,8 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastCouncilSim: -Infinity,
     lastCouncilSig: '',
     lastCouncilRaidSignal: false,
+    lastRaidsDefeatedObserved: Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
+    wasRaidActiveForCleaner: hasActiveColonyRaid(s),
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -2898,6 +3108,14 @@ interface LivingExpansionRuntimeCache {
   ideoligionFallback?: IdeoligionFaithState;
   offensiveAssault?: TacticalAssaultState | null;
   offensiveAssaultSourceRef?: SerializedTacticalAssault;
+  acn?: ArchitectCleanerNightlifeState;
+  acnSourceRef?: string;
+  gov?: GovernmentCivilWarState;
+  govSourceRef?: string;
+  mayorPets?: MayorPetsCivState;
+  mayorPetsSourceRef?: string;
+  frontierTransport?: FrontierTransportState;
+  frontierTransportSourceRef?: string;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3817,6 +4035,1121 @@ function stepLiveExpansionDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 32 Track 1 Live Wiring: Evening Tavern Nightlife, Post-Raid Cleaner,
+// Regimes & Religious Civil Wars, Companion Pets & Frontier Transport
+// ============================================================================
+
+const ALL_CIVIL_WAR_RESOLUTIONS: readonly CivilWarResolution[] = Object.freeze([
+  'charter_of_tolerance',
+  'exile_rebel_leader',
+  'regime_overthrow',
+  'armed_suppression',
+]);
+
+const VALID_CREED_IDS = new Set<ColonyCreedId>([
+  'church_of_dawn',
+  'wilderness_pact',
+  'iron_vanguard',
+  'church_of_singularity',
+  'archon_logic_creed',
+]);
+
+function toColonyCreedId(raw: string | undefined): ColonyCreedId {
+  if (raw && VALID_CREED_IDS.has(raw as ColonyCreedId)) {
+    return raw as ColonyCreedId;
+  }
+  return 'church_of_dawn';
+}
+
+function ensureWave32LifeSave(s: GameState): CompactWave32LifeSave {
+  const aug = s as BridgeAugmentedState;
+  if (!aug.wave32Life || typeof aug.wave32Life !== 'object') {
+    aug.wave32Life = {
+      v: 1,
+      d: 0,
+      nh: -1,
+      ch: -1,
+    };
+  }
+  return aug.wave32Life;
+}
+
+function encodeCompactAcnForSave(state: ArchitectCleanerNightlifeState): string {
+  const pruned: ArchitectCleanerNightlifeState = {
+    ...state,
+    innovationProposals: state.innovationProposals.slice(-1),
+    filthTags: state.filthTags.slice(-4),
+    chronicle: state.chronicle.slice(-2),
+    banter: state.banter.slice(-2),
+  };
+  return serializeArchitectCleanerNightlifeState(pruned);
+}
+
+function encodeCompactGovForSave(state: GovernmentCivilWarState): string {
+  const pruned: GovernmentCivilWarState = {
+    ...state,
+    exiledLeaders: state.exiledLeaders.slice(-3),
+    chronicle: state.chronicle.slice(-2),
+    mindFeed: state.mindFeed.slice(-2),
+  };
+  return serializeGovernmentCivilWarState(pruned);
+}
+
+function encodeCompactMayorPetsForSave(state: MayorPetsCivState): string {
+  const pruned: MayorPetsCivState = {
+    ...state,
+    weddings: state.weddings.slice(-3),
+    activeDispatches: state.activeDispatches.slice(-3),
+    chronicle: state.chronicle.slice(-2),
+  };
+  return serializeMayorPetsCivState(pruned);
+}
+
+function encodeCompactFrontierTransportForSave(state: FrontierTransportState): string {
+  return serializeFrontierTransportState(state);
+}
+
+function announceWave32Chronicle(
+  s: GameState,
+  title: string,
+  text: string,
+  category: NewsCategory = 'house',
+  plan = 'wave32_life',
+  actorPawn?: Pawn | null
+): void {
+  const actor =
+    actorPawn ??
+    (s.pawns ?? []).find((p) => p.faction === 'colony' && !p.dead && (p.id === s.mayorId || p.isMayor)) ??
+    (s.pawns ?? []).find((p) => p.faction === 'colony' && !p.dead);
+  if (!actor) return;
+  announce(s, {
+    actor,
+    category,
+    title,
+    text,
+    plan,
+  });
+}
+
+function resolveCurrentMayor(s: GameState): { id: string | null; name: string | null } {
+  const living = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const mayor =
+    living.find((p) => p.id === s.mayorId || p.isMayor) ?? living[0] ?? null;
+  return mayor ? { id: mayor.id, name: mayor.name } : { id: null, name: null };
+}
+
+/**
+ * Pure typed accessor for Wave 43 Architect, Post-Raid Cleaner & Evening Tavern Nightlife state.
+ * Never mutates `s` when uninitialized.
+ */
+export function getLiveArchitectCleanerNightlifeState(
+  s: GameState
+): ArchitectCleanerNightlifeState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.wave32Life?.acn;
+
+  if (cache.acn && cache.acnSourceRef === persisted) {
+    return cache.acn;
+  }
+
+  const hydrated =
+    typeof persisted === 'string' && persisted.length > 0
+      ? deserializeArchitectCleanerNightlifeState(persisted)
+      : createArchitectCleanerNightlifeState(deriveWorldSeed(s));
+  cache.acn = hydrated;
+  cache.acnSourceRef = persisted;
+  return hydrated;
+}
+
+export function setLiveArchitectCleanerNightlifeState(
+  s: GameState,
+  next: ArchitectCleanerNightlifeState
+): ArchitectCleanerNightlifeState {
+  const save = ensureWave32LifeSave(s);
+  const cache = getExpansionCache(s);
+  const encoded = encodeCompactAcnForSave(next);
+  save.acn = encoded;
+  cache.acn = next;
+  cache.acnSourceRef = encoded;
+  return next;
+}
+
+/**
+ * Pure typed accessor for Wave 44 Political Regimes & Religious/Political Civil War state.
+ * Never mutates `s` when uninitialized.
+ */
+export function getLiveGovernmentCivilWarState(s: GameState): GovernmentCivilWarState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.wave32Life?.gov;
+
+  if (cache.gov && cache.govSourceRef === persisted) {
+    return cache.gov;
+  }
+
+  let hydrated: GovernmentCivilWarState;
+  if (typeof persisted === 'string' && persisted.length > 0) {
+    hydrated = deserializeGovernmentCivilWarState(persisted);
+  } else {
+    const mayor = resolveCurrentMayor(s);
+    const faith = getLiveIdeoligion(s);
+    hydrated = createInitialGovernmentCivilWarState({
+      regime: 'communal_collective',
+      rulerPawnId: mayor.id,
+      rulerName: mayor.name,
+      officialCreedId: toColonyCreedId(faith.colonyCreed),
+      day: Math.max(1, Math.floor(s.day ?? 1)),
+    });
+  }
+  cache.gov = hydrated;
+  cache.govSourceRef = persisted;
+  return hydrated;
+}
+
+export function setLiveGovernmentCivilWarState(
+  s: GameState,
+  next: GovernmentCivilWarState
+): GovernmentCivilWarState {
+  const save = ensureWave32LifeSave(s);
+  const cache = getExpansionCache(s);
+  const encoded = encodeCompactGovForSave(next);
+  save.gov = encoded;
+  cache.gov = next;
+  cache.govSourceRef = encoded;
+  return next;
+}
+
+/**
+ * Pure typed accessor for Wave 45 Mayor Landmarks, Companion Pets & Civ Drive state.
+ * Never mutates `s` when uninitialized.
+ */
+export function getLiveMayorPetsState(s: GameState): MayorPetsCivState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.wave32Life?.mp;
+
+  if (cache.mayorPets && cache.mayorPetsSourceRef === persisted) {
+    return cache.mayorPets;
+  }
+
+  let hydrated: MayorPetsCivState;
+  if (typeof persisted === 'string' && persisted.length > 0) {
+    hydrated = deserializeMayorPetsCivState(persisted);
+  } else {
+    const mayor = resolveCurrentMayor(s);
+    hydrated = createMayorPetsCivState({
+      mayorId: mayor.id,
+      mayorName: mayor.name,
+      legitimacy: 72,
+      coupDrift: 0,
+    });
+  }
+  cache.mayorPets = hydrated;
+  cache.mayorPetsSourceRef = persisted;
+  return hydrated;
+}
+
+export function setLiveMayorPetsState(
+  s: GameState,
+  next: MayorPetsCivState
+): MayorPetsCivState {
+  const save = ensureWave32LifeSave(s);
+  const cache = getExpansionCache(s);
+  const encoded = encodeCompactMayorPetsForSave(next);
+  save.mp = encoded;
+  cache.mayorPets = next;
+  cache.mayorPetsSourceRef = encoded;
+  return next;
+}
+
+/**
+ * Pure typed accessor for Wave 34 Frontier Fishing Piers, Wild Horses & Transport Fleet state.
+ * Never mutates `s` when uninitialized.
+ */
+export function getLiveFrontierTransportState(s: GameState): FrontierTransportState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.wave32Life?.ft;
+
+  if (cache.frontierTransport && cache.frontierTransportSourceRef === persisted) {
+    return cache.frontierTransport;
+  }
+
+  const hydrated =
+    typeof persisted === 'string' && persisted.length > 0
+      ? deserializeFrontierTransportState(persisted)
+      : createInitialFrontierTransportState(Math.max(1, Math.floor(s.day ?? 1)));
+  cache.frontierTransport = hydrated;
+  cache.frontierTransportSourceRef = persisted;
+  return hydrated;
+}
+
+export function setLiveFrontierTransportState(
+  s: GameState,
+  next: FrontierTransportState
+): FrontierTransportState {
+  const save = ensureWave32LifeSave(s);
+  const cache = getExpansionCache(s);
+  const encoded = encodeCompactFrontierTransportForSave(next);
+  save.ft = encoded;
+  cache.frontierTransport = next;
+  cache.frontierTransportSourceRef = encoded;
+  return next;
+}
+
+/**
+ * Resolves an active sectarian clash or colony civil war using one of the 4 official resolutions:
+ * `'charter_of_tolerance'`, `'exile_rebel_leader'`, `'regime_overthrow'`, or `'armed_suppression'`.
+ */
+export function resolveLiveCivilWar(
+  s: GameState,
+  resolution: CivilWarResolution
+): ResolveCivilWarResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 14;
+  const govState = getLiveGovernmentCivilWarState(s);
+  const pawnDirectory: Record<string, { name: string; x: number; y: number; trait?: string; age?: number }> = {};
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony') continue;
+    pawnDirectory[p.id] = {
+      name: p.name,
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+      trait: p.trait,
+      age: p.age,
+    };
+  }
+
+  const res = resolveCivilWar({
+    government: govState.government,
+    factions: govState.factions,
+    resolution,
+    day,
+    hour,
+    colonyName: s.colonyName || 'RimFront Colony',
+    defenseCorps: govState.defenseCorps,
+    pawnDirectory,
+    seed: deriveWorldSeed(s) ^ (day * 37),
+  });
+
+  const nextGovState: GovernmentCivilWarState = {
+    ...govState,
+    government: res.government,
+    factions: res.factions,
+    exiledLeaders: res.exiledLeaderProfile
+      ? [...govState.exiledLeaders, res.exiledLeaderProfile].slice(-6)
+      : govState.exiledLeaders,
+    chronicle: [...govState.chronicle, ...res.chronicle].slice(-6),
+    mindFeed: [...govState.mindFeed, ...res.mindFeed].slice(-6),
+  };
+  setLiveGovernmentCivilWarState(s, nextGovState);
+
+  // Sync Mayor & Civ state legitimacy/coupDrift
+  const mpState = getLiveMayorPetsState(s);
+  mpState.legitimacy = res.government.publicLegitimacy;
+  mpState.coupDrift = res.government.dictatorshipDrift;
+  setLiveMayorPetsState(s, mpState);
+
+  // Record grounded resolution headline into AiMindStream & Chronicle
+  const leadHeadline = res.chronicle[0];
+  if (leadHeadline) {
+    let stream = getLiveAiMindStream(s);
+    const mf = res.mindFeed[0];
+    stream = recordAiThought(stream, {
+      day,
+      hour,
+      actorId: mf?.actorId ?? res.newRulerPawnId ?? 'leader',
+      actorName: mf?.actorName ?? res.government.rulerName ?? 'Colony Council',
+      actorRole: mf?.actorRole ?? 'leader_ai',
+      brainSource: 'tactical_brain',
+      category: 'diplomacy',
+      situation: mf?.situation ?? `Colony crisis resolved via ${resolution.replace(/_/g, ' ')}.`,
+      optionsConsidered: mf?.optionsConsidered?.length
+        ? mf.optionsConsidered
+        : [{ label: `Enact ${resolution.replace(/_/g, ' ')}`, score: 92, chosen: true }],
+      decision: mf?.decision ?? leadHeadline.headline,
+      actionTaken: mf?.actionTaken ?? leadHeadline.detail,
+      outcome: mf?.outcome ?? `Active regime is now ${GOVERNMENT_REGIMES[res.newRegime].name}.`,
+    });
+    setLiveAiMindStream(s, stream);
+    announceWave32Chronicle(s, leadHeadline.headline, leadHeadline.detail, 'belief', `civil_war_${resolution}`);
+  }
+
+  return res;
+}
+
+// ----------------------------------------------------------------------------
+// Read-Only Wave 32 Getters (Guaranteed Pure — Never Mutates `s`)
+// ----------------------------------------------------------------------------
+
+export function getLiveRegimeAndCivilWar(s: GameState): LiveRegimeAndCivilWarSummary {
+  const govState = getLiveGovernmentCivilWarState(s);
+  const g = govState.government;
+  const def = GOVERNMENT_REGIMES[g.regime] ?? GOVERNMENT_REGIMES.communal_collective;
+  const cw = g.civilWar;
+  const conflictStage: ConflictStageId = cw && !cw.resolved ? cw.stage : 'calm';
+  const conflictTension = cw && !cw.resolved ? cw.tension : 0;
+  const civilWarActive = Boolean(cw && !cw.resolved && cw.stageNumber >= 3);
+  const sectarianClashActive = Boolean(cw && !cw.resolved && cw.stageNumber >= 2);
+  const officialCreedLabel = COLONY_CREED_LABELS[g.officialCreedId] ?? 'Church of Dawn';
+
+  const headline = civilWarActive
+    ? `CIVIL WAR: ${cw!.summary}`
+    : sectarianClashActive
+      ? `Sectarian Clash (${conflictTension}/100): ${cw!.summary}`
+      : g.dictatorshipDrift >= 50
+        ? `${def.name} — Dictator drift rising (${g.dictatorshipDrift}/100), legitimacy ${g.publicLegitimacy}/100.`
+        : `${def.name} (${def.rulerTitle}: ${g.rulerName ?? 'Council'}) · Legitimacy ${g.publicLegitimacy}/100 · Creed: ${officialCreedLabel}.`;
+
+  return {
+    regimeId: g.regime,
+    regimeName: def.name,
+    rulerPawnId: g.rulerPawnId,
+    rulerName: g.rulerName,
+    rulerTitle: def.rulerTitle,
+    dictatorshipDrift: g.dictatorshipDrift,
+    publicLegitimacy: g.publicLegitimacy,
+    emergencyPowersActive: g.emergencyPowersActive,
+    taxOrRationPolicy: g.taxOrRationPolicy,
+    officialCreedId: g.officialCreedId,
+    officialCreedLabel,
+    activeDecreesCount: g.activeDecrees.length,
+    undergroundOppositionStrength: g.undergroundOppositionStrength,
+    factionsCount: govState.factions.length,
+    sectarianClashActive,
+    conflictStage,
+    conflictTension,
+    civilWarActive,
+    civilWar: cw
+      ? {
+          id: cw.id,
+          cause: cw.cause,
+          stage: cw.stage,
+          tension: cw.tension,
+          rebelLeaderName: cw.rebelLeaderName,
+          incumbentFactionId: cw.incumbentFactionId,
+          rebelFactionId: cw.rebelFactionId,
+          resolved: cw.resolved,
+          resolution: cw.resolution,
+          summary: cw.summary,
+        }
+      : null,
+    exiledLeadersCount: govState.exiledLeaders.length,
+    availableResolutions: ALL_CIVIL_WAR_RESOLUTIONS,
+    headline,
+  };
+}
+
+export function getLivePetsAndMayorSummary(s: GameState): LivePetsAndMayorSummary {
+  const mp = getLiveMayorPetsState(s);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const bonuses = computeColonyPetBonuses(mp.pets, mp.petGrief, day);
+  const activeGriefCount = mp.petGrief.filter((g) => day <= g.expiresDay).length;
+  const mayor = mp.mayorName ? { id: mp.mayorId, name: mp.mayorName } : resolveCurrentMayor(s);
+
+  const pets = mp.pets.map((p) => ({
+    id: p.id,
+    name: p.name,
+    species: p.species,
+    bondedMasterId: p.bondedMasterId,
+    bondedMasterName: p.bondedMasterName,
+    alive: p.alive,
+    fedToday: p.fedToday,
+    hp: p.hp,
+    maxHp: p.maxHp,
+    primarySkill: getPetPrimarySkillValue(p),
+  }));
+
+  const headline =
+    bonuses.livingPetCount > 0
+      ? `Mayor ${mayor.name ?? 'Council'} · ${bonuses.livingPetCount} companion ${bonuses.livingPetCount === 1 ? 'pet' : 'pets'} (+${bonuses.earlyWarningDetectionBonusPct}% recon, ${bonuses.dailyHaulBatchesToIndoorDepot} haul batches/d, ${bonuses.pantrySpoilageReductionPct}% less spoilage).`
+      : `Mayor ${mayor.name ?? 'Council'} (Legitimacy ${mp.legitimacy}/100) · ${mp.builtLandmarks.length} civic landmarks · No companion pets yet.`;
+
+  return {
+    mayorId: mayor.id,
+    mayorName: mayor.name,
+    legitimacy: mp.legitimacy,
+    coupDrift: mp.coupDrift,
+    councilSessionsHeld: mp.councilSessionsHeld,
+    builtLandmarks: [...mp.builtLandmarks],
+    weddingsCount: mp.weddings.length,
+    daughterColoniesCount: mp.daughterColonies.length,
+    activeDispatchesCount: mp.activeDispatches.length,
+    livingPetCount: bonuses.livingPetCount,
+    totalPetsCount: mp.pets.length,
+    activeGriefCount,
+    bonuses,
+    pets,
+    headline,
+  };
+}
+
+export function getLiveFrontierTransport(s: GameState): LiveFrontierTransportSummary {
+  const ft = getLiveFrontierTransportState(s);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const tamedHorses = countTamedHorses(ft.horses);
+  const wildHorses = ft.horses.filter((h) => !h.tamed).length;
+  const mountedRidersCount = ft.horses.filter((h) => h.tamed && Boolean(h.riderPawnId)).length;
+  const hasRideableHorse = ft.horses.some((h) => h.tamed && h.health >= 40);
+  const mountedMapSpeedMultiplier = ft.horses.reduce(
+    (best, h) =>
+      h.riderPawnId
+        ? Math.max(best, getMountedSpeedMultiplier(ft.horses, h.riderPawnId).mapSpeedMultiplier)
+        : best,
+    hasRideableHorse ? MOUNTED_MAP_SPEED_MULTIPLIER : 1.0
+  );
+  const mountedCaravanSpeedMultiplier = ft.horses.reduce(
+    (best, h) =>
+      h.riderPawnId
+        ? Math.max(best, getMountedSpeedMultiplier(ft.horses, h.riderPawnId).caravanSpeedMultiplier)
+        : best,
+    hasRideableHorse ? MOUNTED_CARAVAN_SPEED_MULTIPLIER : 1.0
+  );
+
+  const vehicles = ft.fleet.vehicles.map((v) => ({
+    id: v.id,
+    modeId: v.modeId,
+    name: v.name,
+    durability: v.durability,
+    inTransit: v.inTransit,
+    destinationLabel: v.transit?.destinationLabel ?? null,
+    daysRemaining: v.inTransit && v.transit ? Math.max(0, Math.ceil(v.transit.returnDay - day)) : 0,
+  }));
+  const inTransitCount = vehicles.filter((v) => v.inTransit).length;
+
+  const headline =
+    ft.fleet.vehicles.length > 0 || tamedHorses > 0 || ft.fishingPier?.built
+      ? `Transport: ${tamedHorses} tamed ${tamedHorses === 1 ? 'horse' : 'horses'} (${mountedMapSpeedMultiplier.toFixed(2)}x speed) · ${ft.fleet.vehicles.length} fleet ${ft.fleet.vehicles.length === 1 ? 'craft' : 'craft'} (${inTransitCount} in transit) · ${ft.fishingPier?.built ? 'Fishing Pier active' : 'No pier'}.`
+      : `Frontier Transport: On foot (${wildHorses} wild ${wildHorses === 1 ? 'horse' : 'horses'} spotted, 0 fleet craft).`;
+
+  return {
+    fishingPierBuilt: Boolean(ft.fishingPier?.built),
+    fishingPierCondition: ft.fishingPier?.condition ?? 0,
+    totalFreshFish: ft.fishingStats.totalFreshFish,
+    totalPearlTrinkets: ft.fishingStats.totalPearlTrinkets,
+    totalPearlSilver: ft.fishingStats.totalPearlSilver,
+    totalHorses: ft.horses.length,
+    tamedHorses,
+    wildHorses,
+    mountedRidersCount,
+    mountedMapSpeedMultiplier,
+    mountedCaravanSpeedMultiplier,
+    fleetSize: ft.fleet.vehicles.length,
+    inTransitCount,
+    completedExpeditions: ft.fleet.totalTripsCompleted,
+    totalCargoDeliveredKg: ft.fleet.totalCargoMovedKg,
+    vehicles,
+    headline,
+  };
+}
+
+export function getLiveNightlifeAndCleanerSummary(s: GameState): LiveNightlifeAndCleanerSummary {
+  const acn = getLiveArchitectCleanerNightlifeState(s);
+  const hour = Number.isFinite(s.hour) ? s.hour : 12;
+  const civicPride = computeColonyCivicPride(s, acn);
+  const sanitation = evaluateColonySanitationHealth(s, acn, false);
+
+  let activeNightlifeCount = 0;
+  let tipsyCount = 0;
+  let hungoverCount = 0;
+  const activeParticipantNames: string[] = [];
+
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony' || p.dead) continue;
+    const mod = getPawnNightlifeModifiers(acn, p.id, s);
+    if (mod.activeState !== null) {
+      activeNightlifeCount += 1;
+      activeParticipantNames.push(p.name);
+      if (mod.isTipsy) tipsyCount += 1;
+      if (mod.isHungover) hungoverCount += 1;
+    }
+  }
+
+  const recentChronicleLines = acn.chronicle.slice(-4).map((e) => e.text);
+  const recentBanterLines = acn.banter.slice(-4).map((b) => `${b.speakerName}: "${b.line}"`);
+  const isEveningWindow = isEveningLeisureHour(hour);
+  const isMorningHangoverWindow = isMorningHangoverHour(hour);
+
+  const headline =
+    activeNightlifeCount > 0
+      ? `Tavern Nightlife: ${activeNightlifeCount} ${activeNightlifeCount === 1 ? 'colonist' : 'colonists'} unwinding (${acn.tavernCellar.aleServings} Ale left) · Cleanliness ${sanitation.cleanlinessScore}/100 · Civic Pride ${civicPride.civicPrideScore}/100.`
+      : sanitation.hotspotCount > 0
+        ? `Post-Raid Sanitation: ${sanitation.hotspotCount} filthy ${sanitation.hotspotCount === 1 ? 'zone' : 'zones'} awaiting ${acn.cleanerName ?? 'cleaner'} (${acn.totalTilesScrubbed} scrubbed) · Civic Pride ${civicPride.civicPrideScore}/100.`
+        : `Colony Spotless (${sanitation.cleanlinessScore}/100) · Civic Pride ${civicPride.civicPrideScore}/100 · Cellar ${acn.tavernCellar.aleServings} Frontier Ale.`;
+
+  return {
+    architectName: acn.architectName,
+    cleanerName: acn.cleanerName,
+    cleanerMode: acn.cleanerMode,
+    isEveningWindow,
+    isMorningHangoverWindow,
+    aleServings: acn.tavernCellar.aleServings,
+    totalAleConsumed: acn.tavernCellar.totalAleConsumed,
+    totalMealsConsumed: acn.tavernCellar.totalMealsConsumed,
+    activeNightlifeCount,
+    tipsyCount,
+    hungoverCount,
+    activeParticipantNames,
+    totalTilesScrubbed: acn.totalTilesScrubbed,
+    totalFilthRemoved: acn.totalFilthRemoved,
+    hotspotCount: sanitation.hotspotCount,
+    cleanlinessScore: sanitation.cleanlinessScore,
+    isSpotless: sanitation.isSpotless,
+    infectionRiskPct: sanitation.infectionRiskPct,
+    foodPoisonRiskPct: sanitation.foodPoisonRiskPct,
+    civicPrideScore: civicPride.civicPrideScore,
+    civicPrideMoodBonus: civicPride.moodBonus,
+    pavedWoodTiles: civicPride.pavedTimberTiles,
+    pavedStoneTiles: civicPride.pavedStoneTiles,
+    recentChronicleLines,
+    recentBanterLines,
+    headline,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Live Hourly/Daily Wave 32 Steppers (Strictly Day 8+, 30Hz === 60Hz Parity)
+// ----------------------------------------------------------------------------
+
+function recordNightlifeToAiMindAndChronicle(
+  s: GameState,
+  res: EveningTavernRevelryResult
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? s.hour : 20;
+  const firstEntry = res.chronicleEntries[0];
+  const firstBanter = res.banterLines[0];
+  const firstPart = res.participants[0];
+
+  if (!firstEntry && !firstBanter && res.hangoverTriggeredIds.length === 0) {
+    return;
+  }
+
+  let stream = getLiveAiMindStream(s);
+  const actorId = firstBanter?.speakerId ?? firstPart?.pawnId ?? 'tavern_host';
+  const actorName = firstBanter?.speakerName ?? firstPart?.pawnName ?? 'Colony Tavern';
+  const venueLabel = res.venue?.label ?? 'Colony Hearth';
+
+  if (res.phase === 'morning_hangover' && res.hangoverTriggeredIds.length > 0) {
+    const hungoverNames = (s.pawns ?? [])
+      .filter((p) => res.hangoverTriggeredIds.includes(p.id))
+      .map((p) => p.name);
+    const namesStr = hungoverNames.join(', ') || 'Revellers';
+    stream = recordAiThought(stream, {
+      day,
+      hour,
+      actorId,
+      actorName,
+      actorRole: 'crew_ai',
+      brainSource: 'tactical_brain',
+      category: 'diplomacy',
+      situation: `Morning after lively Frontier Ale toasts at ${venueLabel}; ${namesStr} woke with a mild hangover.`,
+      optionsConsidered: [
+        { label: 'Hydrate with water and take steady morning duties', score: 86, chosen: true },
+        { label: 'Push full sprint speed despite headache', score: 30, rejectedReason: 'Mild hangover slows movement by 10% until 09:00' },
+      ],
+      decision: `${namesStr} nurses a mild morning hangover until 09:00.`,
+      actionTaken: `Applied mild morning hangover (-10% move speed) until 09:00 recovery.`,
+      outcome: `Colony morale remains elevated from last night's camaraderie.`,
+    });
+    setLiveAiMindStream(s, stream);
+    announceWave32Chronicle(
+      s,
+      'Morning After at the Tavern',
+      `${namesStr} woke with a mild hangover after last night's Frontier Ale toasts.`,
+      'house',
+      'nightlife_hangover'
+    );
+    return;
+  }
+
+  const chronicleText =
+    firstEntry?.text ??
+    res.summaryLine ??
+    `${actorName} raised a mug of Frontier Ale at ${venueLabel}.`;
+
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId,
+    actorName,
+    actorRole: 'crew_ai',
+    brainSource: 'tactical_brain',
+    category: 'diplomacy',
+    situation: `Evening leisure (${Math.floor(hour)}:00) at ${venueLabel} with ${res.participants.length} ${res.participants.length === 1 ? 'colonist' : 'colonists'}.`,
+    optionsConsidered: [
+      { label: `Gather at ${venueLabel} for Frontier Ale toasts & tavern games`, score: 91, chosen: true },
+      { label: 'Skip evening leisure and sit alone in quarters', score: 38, rejectedReason: 'Shared revelry restores joy and deepens bonds' },
+    ],
+    decision: chronicleText,
+    actionTaken: res.summaryLine || chronicleText,
+    outcome: `${res.participants.length} revellers boosted morale (${res.aleServingsConsumed} Ale poured, ${res.socialBondsDeepened} bonds deepened).`,
+  });
+
+  const linkedId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  if (firstBanter) {
+    const partner = res.participants.find((p) => p.pawnId !== firstBanter.speakerId);
+    stream = recordInterAiDialogue(stream, {
+      day,
+      hour,
+      speakerId: firstBanter.speakerId,
+      speakerName: firstBanter.speakerName,
+      speakerRole: 'Colonist',
+      targetName: partner?.pawnName ?? 'Tavern Crowd',
+      intent: 'proposal',
+      message: firstBanter.line,
+      linkedDecisionId: linkedId,
+    });
+  }
+  setLiveAiMindStream(s, stream);
+
+  if (firstEntry) {
+    announceWave32Chronicle(s, `Evening at ${venueLabel}`, firstEntry.text, 'house', 'nightlife_evening');
+  }
+}
+
+function recordCleanerSweepToAiMindAndChronicle(
+  s: GameState,
+  cleaning: CleaningShiftResult
+): void {
+  if (!cleaning.ran || cleaning.tilesCleaned <= 0) return;
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? s.hour : 11;
+  const cleanerId = cleaning.cleanerPawnId ?? 'cleaner';
+  const cleanerName = cleaning.cleanerName ?? 'Colony Cleaner';
+  const line =
+    cleaning.chronicleLine ??
+    `${cleanerName} scrubbed ${cleaning.tilesCleaned} filthy ${cleaning.tilesCleaned === 1 ? 'tile' : 'tiles'} (cleanliness ${cleaning.sanitationReport.cleanlinessScore}/100).`;
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: cleanerId,
+    actorName: cleanerName,
+    actorRole: 'specialist',
+    brainSource: 'tactical_brain',
+    category: 'medical',
+    situation: `Sanitation sweep removed ${cleaning.filthRemoved.toFixed(1)} filth across ${cleaning.tilesCleaned} ${cleaning.tilesCleaned === 1 ? 'tile' : 'tiles'}.`,
+    optionsConsidered: [
+      { label: 'Scrub hospital, kitchen, and post-raid blood/rubble hotspots', score: 93, chosen: true },
+      { label: 'Leave debris uncleaned', score: 22, rejectedReason: 'Filthy floors elevate infection and food-poisoning risk' },
+    ],
+    decision: line,
+    actionTaken: line,
+    outcome: `Infection risk ${cleaning.infectionRiskBeforePct}% -> ${cleaning.infectionRiskAfterPct}%; cleanliness ${cleaning.sanitationReport.cleanlinessScore}/100.`,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, 'Post-Raid Sanitation Sweep', line, 'house', 'post_raid_cleaner');
+}
+
+function stepLiveWave32NightlifeAndCleaner(s: GameState, clock: BridgeRuntimeClock): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  // Keep Days 1-7 and Suites 61/64/138/238 100% untouched
+  if (day < 8) {
+    clock.wasRaidActiveForCleaner = hasActiveColonyRaid(s);
+    clock.lastRaidsDefeatedObserved = Math.max(0, Math.floor(s.raidsDefeated ?? 0));
+    return;
+  }
+
+  const hour = Number.isFinite(s.hour) ? s.hour : 12;
+  const hourInt = Math.max(0, Math.min(23, Math.floor(hour)));
+  const hourKey = day * 24 + hourInt;
+  const raidActiveNow = hasActiveColonyRaid(s);
+  const raidsDefeatedNow = Math.max(0, Math.floor(s.raidsDefeated ?? 0));
+  const raidJustEnded =
+    (clock.wasRaidActiveForCleaner && !raidActiveNow) ||
+    raidsDefeatedNow > clock.lastRaidsDefeatedObserved;
+
+  clock.wasRaidActiveForCleaner = raidActiveNow;
+  clock.lastRaidsDefeatedObserved = raidsDefeatedNow;
+
+  const save = ensureWave32LifeSave(s);
+  const acn = getLiveArchitectCleanerNightlifeState(s);
+  let acnDirty = false;
+
+  // 1. Post-Raid Filth Registration (when a raid finishes)
+  if (raidJustEnded && !raidActiveNow) {
+    const cx = Math.floor(s.landing?.x ?? s.width / 2);
+    const cy = Math.floor(s.landing?.y ?? s.height / 2);
+    const existingHotspots = scanFilthyColonyZones(s, acn);
+    if (existingHotspots.length > 0) {
+      const top = existingHotspots[0];
+      registerColonyFilthEvent(acn, s, top.x, top.y, 0.35, 'raid_blood');
+      acnDirty = true;
+    } else if (cx >= 0 && cy >= 0 && cy < s.height && cx < s.width) {
+      registerColonyFilthEvent(acn, s, cx, cy, 0.45, 'raid_blood');
+      acnDirty = true;
+    }
+  }
+
+  // 2. Post-Raid Cleaner Sweeps (quantized once per integer hour when hotspots exist)
+  if (!raidActiveNow && hourKey > save.ch) {
+    save.ch = hourKey;
+    const hotspots = scanFilthyColonyZones(s, acn);
+    if (hotspots.length > 0 && (acn.filthTags.length > 0 || hotspots.length >= 2 || (s.raidsDefeated ?? 0) > 0)) {
+      const assignment = assignColonyCleaner(s, acn);
+      const cleanerPawn = assignment.cleanerPawnId
+        ? (s.pawns ?? []).find((p) => p.id === assignment.cleanerPawnId) ?? null
+        : null;
+      // Fixed deterministic 5s shift budget per quantized hour for 30Hz === 60Hz parity
+      const cleaning = stepColonyCleaningShift(s, cleanerPawn, 5, acn);
+      acnDirty = true;
+      if (cleaning.ran && cleaning.tilesCleaned > 0) {
+        recordCleanerSweepToAiMindAndChronicle(s, cleaning);
+      }
+    }
+  }
+
+  // 3. Evening Tavern Nightlife (19:00-23:30), Morning Hangover (06:00-09:00) & 10:00 recovery
+  const hasPendingHangover = Object.values(acn.pawnNightlife).some(
+    (rec) => rec.hangoverActive || (rec.hangoverForDay !== null && day >= rec.hangoverForDay)
+  );
+  const eveningWindow = isEveningLeisureHour(hour);
+  const morningWindow = isMorningHangoverHour(hour);
+  const recoveryWindow = hourInt === 10 && hasPendingHangover;
+
+  if (hourKey > save.nh && (eveningWindow || morningWindow || recoveryWindow)) {
+    const foodBufferOk =
+      acn.tavernCellar.aleServings > 0 ||
+      Math.floor(s.resources?.meal ?? 0) + Math.floor(s.resources?.raw_food ?? 0) >= 6;
+    if (!eveningWindow || (!raidActiveNow && foodBufferOk)) {
+      save.nh = hourKey;
+      const nightlife = stepEveningTavernRevelry(s, acn, { rounds: 1 });
+      if (nightlife.ran || nightlife.hangoverTriggeredIds.length > 0 || nightlife.hangoverRecoveredIds.length > 0) {
+        acnDirty = true;
+        recordNightlifeToAiMindAndChronicle(s, nightlife);
+      }
+    }
+  }
+
+  if (acnDirty) {
+    setLiveArchitectCleanerNightlifeState(s, acn);
+  }
+}
+
+function buildPoliticianSnapshotsForLive(
+  s: GameState,
+  faith: IdeoligionFaithState,
+  govState: GovernmentCivilWarState
+): PoliticianSnapshot[] {
+  const list: PoliticianSnapshot[] = [];
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony') continue;
+    const cf = faith.colonists[p.id];
+    const traitBonus =
+      p.trait === 'Brave' || p.trait === 'Greedy' || p.trait === 'Hardworking' ? 14 : 0;
+    const isRuler = p.id === govState.government.rulerPawnId || p.id === s.mayorId || Boolean(p.isMayor);
+    const leadershipScore = Math.max(p.skills?.intellectual ?? 3, p.skills?.shooting ?? 3);
+    const ambition = Math.min(
+      95,
+      Math.max(
+        15,
+        Math.round(30 + leadershipScore * 3 + traitBonus + (isRuler ? 12 : 0))
+      )
+    );
+    list.push({
+      id: p.id,
+      name: p.name,
+      ambition,
+      loyalty: Math.round(p.mood ?? 65),
+      charisma: Math.round(p.skills?.intellectual ?? 4),
+      trait: p.trait,
+      age: p.age,
+      isRuler,
+      creedId: toColonyCreedId(cf?.creedId ?? faith.colonyCreed),
+      dead: p.dead,
+    });
+  }
+  return list;
+}
+
+function syncReligiousSectFactions(
+  s: GameState,
+  faith: IdeoligionFaithState,
+  govState: GovernmentCivilWarState
+): InternalFaction[] {
+  const existing = govState.factions.map((f) => ({ ...f, memberPawnIds: [...f.memberPawnIds] }));
+  const byCreed = new Map<ColonyCreedId, Pawn[]>();
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony' || p.dead) continue;
+    const cid = toColonyCreedId(faith.colonists[p.id]?.creedId ?? faith.colonyCreed);
+    const arr = byCreed.get(cid) ?? [];
+    arr.push(p);
+    byCreed.set(cid, arr);
+  }
+
+  if (byCreed.size >= 2) {
+    const sortedCreeds = Array.from(byCreed.keys()).sort();
+    for (const cid of sortedCreeds) {
+      const members = byCreed.get(cid)!;
+      const leader = members[0];
+      const existingSect = existing.find((f) => f.kind === 'religious_sect' && f.creedId === cid);
+      if (existingSect) {
+        existingSect.memberPawnIds = members.map((m) => m.id);
+        if (!members.some((m) => m.id === existingSect.leaderPawnId)) {
+          existingSect.leaderPawnId = leader.id;
+          existingSect.leaderName = leader.name;
+        }
+      } else {
+        const label = COLONY_CREED_LABELS[cid];
+        const isOfficial = cid === govState.government.officialCreedId;
+        existing.push({
+          id: `sect_${cid}`,
+          name: label,
+          kind: 'religious_sect',
+          creedId: cid,
+          leaderPawnId: leader.id,
+          leaderName: leader.name,
+          leaderTrait: leader.trait,
+          leaderAge: leader.age,
+          memberPawnIds: members.map((m) => m.id),
+          grievance: isOfficial ? 24 : 58,
+          radicalization: isOfficial ? 22 : 52,
+          demand: isOfficial
+            ? `Uphold ${label} as the colony's guiding creed`
+            : `Grant shrine autonomy or primacy to ${label}`,
+          demandKind: isOfficial ? 'creed_primacy' : 'shrine',
+          armedBarricadesBuilt: false,
+        });
+      }
+    }
+  }
+  return existing;
+}
+
+function stepLiveWave32LifeDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  // Keep Days 1-7 and Suites 61/64/138/238 100% untouched
+  if (day < 8) {
+    return;
+  }
+
+  const save = ensureWave32LifeSave(s);
+  if (day <= save.d) {
+    return;
+  }
+
+  const daysElapsed = save.d > 0 ? Math.max(1, day - save.d) : 1;
+  save.d = day;
+
+  const seed = deriveWorldSeed(s);
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 9;
+  const campCrew = getLivingAtCampColonists(s);
+  const avgMood =
+    campCrew.length > 0
+      ? campCrew.reduce((sum, p) => sum + (p.mood ?? 65), 0) / campCrew.length
+      : 65;
+
+  // 1. Regimes & Religious Civil Wars
+  const faith = getLiveIdeoligion(s);
+  const govState = getLiveGovernmentCivilWarState(s);
+  const mayor = resolveCurrentMayor(s);
+  if (!govState.government.rulerPawnId && mayor.id) {
+    govState.government.rulerPawnId = mayor.id;
+    govState.government.rulerName = mayor.name;
+  }
+  if (!govState.government.civilWar || govState.government.civilWar.resolved) {
+    govState.government.officialCreedId = toColonyCreedId(faith.colonyCreed);
+  }
+
+  const politicians = buildPoliticianSnapshotsForLive(s, faith, govState);
+  const crisisActive =
+    hasActiveColonyRaid(s) ||
+    Boolean(s.defense || s.pendingRaidNegotiation) ||
+    avgMood < 42;
+
+  const regimeRes = stepPoliticalRegime({
+    government: govState.government,
+    politicians,
+    day,
+    hour,
+    crisisActive,
+    averageMood: avgMood,
+    autopilotEnabled: s.autopilot?.enabled === true,
+    seed: seed ^ (day * 17),
+  });
+
+  let nextGov = regimeRes.government;
+  let nextFactions = syncReligiousSectFactions(s, faith, {
+    ...govState,
+    government: nextGov,
+  });
+
+  if (
+    regimeRes.spawnedOppositionFaction &&
+    !nextFactions.some((f) => f.id === regimeRes.spawnedOppositionFaction!.id)
+  ) {
+    nextFactions.push(regimeRes.spawnedOppositionFaction);
+  }
+
+  const newChronicle = [...regimeRes.chronicle];
+  const newMindFeed = [...regimeRes.mindFeed];
+
+  if (
+    nextFactions.length >= 2 ||
+    (nextGov.civilWar && !nextGov.civilWar.resolved) ||
+    nextGov.undergroundOppositionStrength >= 40
+  ) {
+    const conflictRes = stepReligiousAndPoliticalConflict({
+      government: nextGov,
+      factions: nextFactions,
+      defenseCorps: govState.defenseCorps,
+      day,
+      hour,
+      hasToleranceCharter: nextGov.regime === 'frontier_republic',
+      averageMood: avgMood,
+      seed: seed ^ (day * 29),
+    });
+    nextGov = conflictRes.government;
+    nextFactions = conflictRes.factions;
+    newChronicle.push(...conflictRes.chronicle);
+    newMindFeed.push(...conflictRes.mindFeed);
+  }
+
+  const updatedGovState: GovernmentCivilWarState = {
+    ...govState,
+    government: nextGov,
+    factions: nextFactions,
+    chronicle: [...govState.chronicle, ...newChronicle].slice(-6),
+    mindFeed: [...govState.mindFeed, ...newMindFeed].slice(-6),
+  };
+  setLiveGovernmentCivilWarState(s, updatedGovState);
+
+  if (newChronicle.length > 0) {
+    const top = newChronicle[newChronicle.length - 1];
+    const mf = newMindFeed[newMindFeed.length - 1];
+    let stream = getLiveAiMindStream(s);
+    stream = recordAiThought(stream, {
+      day,
+      hour,
+      actorId: mf?.actorId ?? nextGov.rulerPawnId ?? 'council',
+      actorName: mf?.actorName ?? nextGov.rulerName ?? 'Colony Council',
+      actorRole: mf?.actorRole ?? 'leader_ai',
+      brainSource: 'tactical_brain',
+      category: 'diplomacy',
+      situation: mf?.situation ?? top.detail,
+      optionsConsidered: mf?.optionsConsidered?.length
+        ? mf.optionsConsidered
+        : [{ label: top.headline, score: 85, chosen: true }],
+      decision: mf?.decision ?? top.headline,
+      actionTaken: mf?.actionTaken ?? top.detail,
+      outcome: mf?.outcome ?? `Regime: ${GOVERNMENT_REGIMES[nextGov.regime].name} (Legitimacy ${nextGov.publicLegitimacy}/100).`,
+    });
+    setLiveAiMindStream(s, stream);
+    announceWave32Chronicle(s, top.headline, top.detail, 'belief', 'regime_politics');
+  }
+
+  // 2. Companion Pets & Mayor Summary (real upkeep, zero freebies)
+  const mpState = getLiveMayorPetsState(s);
+  if (mayor.id) {
+    mpState.mayorId = mayor.id;
+    mpState.mayorName = mayor.name;
+  }
+  mpState.legitimacy = nextGov.publicLegitimacy;
+  mpState.coupDrift = nextGov.dictatorshipDrift;
+
+  if (mpState.pets.length > 0) {
+    const trainers: PetTrainerInput[] = campCrew.map((p) => ({
+      id: p.id,
+      name: p.name,
+      handlingSkill: Math.round(p.skills?.growing ?? 5),
+      alive: !p.dead,
+    }));
+    const petStep = stepPetCareAndTraining(
+      mpState.pets,
+      { raw_food: Math.max(0, s.resources?.raw_food ?? 0) },
+      trainers,
+      day,
+      { seed: seed ^ (day * 43), existingGrief: mpState.petGrief, trainEachDay: true }
+    );
+    if (petStep.rawFoodConsumed > 0 && s.resources) {
+      s.resources.raw_food = Math.max(
+        0,
+        Math.round(((s.resources.raw_food ?? 0) - petStep.rawFoodConsumed) * 100) / 100
+      );
+    }
+    mpState.pets = petStep.pets;
+    mpState.petGrief = petStep.activeGriefRecords;
+    if (petStep.chronicleLines.length > 0) {
+      const note = petStep.chronicleLines[0];
+      mpState.chronicle = [...mpState.chronicle, { day, category: 'pet' as const, text: note }].slice(-6);
+      let stream = getLiveAiMindStream(s);
+      stream = recordAiThought(stream, {
+        day,
+        hour,
+        actorId: trainers[0]?.id ?? 'handler',
+        actorName: trainers[0]?.name ?? 'Pet Handler',
+        actorRole: 'specialist',
+        brainSource: 'tactical_brain',
+        category: 'diplomacy',
+        situation: `Daily companion pet care (${petStep.fedCount} fed, ${petStep.rawFoodConsumed} raw food).`,
+        optionsConsidered: [
+          { label: 'Feed and train bonded companion pets', score: 88, chosen: true },
+          { label: 'Skip training drills today', score: 42, rejectedReason: 'Trained pets boost recon, hauling, and camp security' },
+        ],
+        decision: note,
+        actionTaken: note,
+        outcome: `Living pets: ${petStep.bonuses.livingPetCount}; recon +${petStep.bonuses.earlyWarningDetectionBonusPct}%, hauls ${petStep.bonuses.dailyHaulBatchesToIndoorDepot}/d.`,
+      });
+      setLiveAiMindStream(s, stream);
+    }
+  }
+
+  if (mpState.daughterColonies.length > 0) {
+    const dcRes = stepDaughterColonies(mpState.daughterColonies, day, seed ^ (day * 53));
+    mpState.daughterColonies = dcRes.daughterColonies;
+    if (dcRes.deliveries.length > 0 && s.resources) {
+      s.resources.silver = (s.resources.silver ?? 0) + dcRes.totalSilverDelivered;
+      const line = dcRes.deliveries[0].chronicleLine;
+      mpState.chronicle = [...mpState.chronicle, { day, category: 'director' as const, text: line }].slice(-6);
+      announceWave32Chronicle(s, 'Daughter Colony Convoy', line, 'market', 'daughter_colony_convoy');
+    }
+  }
+  setLiveMayorPetsState(s, mpState);
+
+  // 3. Frontier Transport (Horses & Fleet Transit)
+  const ftState = getLiveFrontierTransportState(s);
+  let ftDirty = false;
+  if (ftState.horses.length > 0) {
+    stepHorseHerd(ftState.horses, daysElapsed);
+    ftDirty = true;
+  }
+  if (ftState.fleet.vehicles.length > 0) {
+    const fleetRes = stepTransportFleet(ftState.fleet, day);
+    ftDirty = true;
+    if (fleetRes.completedExpeditions.length > 0) {
+      const done = fleetRes.completedExpeditions[0];
+      const line = `${done.vehicleName} returned from ${done.destinationLabel ?? 'frontier route'} (${done.cargoWeightKg} kg cargo delivered).`;
+      let stream = getLiveAiMindStream(s);
+      stream = recordAiThought(stream, {
+        day,
+        hour,
+        actorId: mayor.id ?? 'transport',
+        actorName: mayor.name ?? 'Transport Quartermaster',
+        actorRole: 'steward',
+        brainSource: 'tactical_brain',
+        category: 'economy',
+        situation: `Frontier transport vehicle ${done.vehicleName} completed its ${done.distanceTiles}-tile expedition.`,
+        optionsConsidered: [
+          { label: 'Log cargo delivery and inspect vehicle durability', score: 90, chosen: true },
+          { label: 'Leave vessel unlogged at depot', score: 25, rejectedReason: 'Fleet readiness requires inspection after transit' },
+        ],
+        decision: line,
+        actionTaken: line,
+        outcome: `Total fleet trips completed: ${ftState.fleet.totalTripsCompleted}.`,
+      });
+      setLiveAiMindStream(s, stream);
+      announceWave32Chronicle(s, 'Frontier Transport Returned', line, 'market', 'frontier_transport_return');
+    }
+  }
+  if (ftDirty) {
+    setLiveFrontierTransportState(s, ftState);
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -3857,6 +5190,15 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
     if (clock.lastCouncilSim !== -Infinity && raidSignalNow !== clock.lastCouncilRaidSignal) {
       clock.lastCouncilRaidSignal = raidSignalNow;
       stepLiveGroundedCouncilStream(s, clock, false);
+    }
+    // O(1) quantized integer-hour trigger for Day 8+ evening nightlife, morning hangover & post-raid cleaner
+    if (s.day >= 8) {
+      const hourInt = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+      const hourKey = Math.floor(s.day) * 24 + hourInt;
+      const w32 = (s as BridgeAugmentedState).wave32Life;
+      if (!w32 || hourKey > w32.ch || (hourKey > w32.nh && (hourInt >= 19 || (hourInt >= 6 && hourInt <= 10)))) {
+        stepLiveWave32NightlifeAndCleaner(s, clock);
+      }
     }
     return;
   }
@@ -3905,6 +5247,11 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   stepLiveExpansionDaily(s);
   stepLiveProactiveSteward(s, clock, dailyDue);
   stepLiveGroundedCouncilStream(s, clock, dailyDue);
+
+  // 5f. Wave 32 Track 1: Day-8+ Live Evening Tavern Nightlife, Post-Raid Cleaner,
+  //     Regimes & Religious Civil Wars, Companion Pets & Frontier Transport
+  stepLiveWave32NightlifeAndCleaner(s, clock);
+  stepLiveWave32LifeDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

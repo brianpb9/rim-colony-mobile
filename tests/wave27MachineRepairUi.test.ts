@@ -190,11 +190,11 @@ export function runWave27MachineRepairUiTests(): { assertions: number; detail: s
     placeStructure(s, 6, 4, 'solar_panel');
     placeStructure(s, 7, 4, 'solar_panel');
 
-    // Non-machine non-broken structures still return null
+    // Non-machine non-frontier structures still return null
     placeStructure(s, 4, 8, 'bed');
-    placeStructure(s, 5, 8, 'wood_wall');
+    placeStructure(s, 5, 8, 'table');
     check(buildTileContextViewModel(s, 4, 8) === null, 'Bed tile continues returning null');
-    check(buildTileContextViewModel(s, 5, 8) === null, 'Wood wall continues returning null');
+    check(buildTileContextViewModel(s, 5, 8) === null, 'Table tile continues returning null');
     check(buildTileContextViewModel(s, 3, 3) === null, 'Empty grass continues returning null');
 
     const machines: Array<{

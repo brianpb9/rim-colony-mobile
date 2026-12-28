@@ -7,8 +7,12 @@ import {
   AlertTriangle,
   Award,
   BatteryCharging,
+  BookOpen,
+  Bot,
   CheckCircle2,
   Coins,
+  Copy,
+  Cpu,
   Crosshair,
   Flame,
   FlaskConical,
@@ -80,6 +84,49 @@ import {
   evaluateMarketOpportunitySummary,
   type MarketCommoditySignal,
 } from '../game/production/supplyLogistics15';
+import {
+  DEEP_TECH_BY_ID,
+  DEEP_TECH_TREE,
+  TECH_ERAS,
+  TECH_ERA_META,
+  canResearchTech,
+  getAvailableNextTechs,
+  getEraProgressSummary,
+  getMissingPrerequisites,
+  normalizeUnlockedTechs,
+  recommendNextCivilizationTech,
+  type DeepTechId,
+  type TechEra,
+} from '../game/systems/deepTechTree';
+import {
+  MIN_SCHOLAR_INTELLECT,
+  getInnovationEpochForDay,
+  hasOperationalDoctrineAccess,
+  isDoctrineLost,
+  proposeCreativeColonyExperiment,
+  transcribeKnowledgeBook,
+  type ColonyExperiment,
+  type ColonyExperimentCost,
+  type InnovationDomain,
+  type InnovationEpoch,
+  type KnowledgeBook,
+  type KnowledgeBookSource,
+  type NorlandCourtCombatState,
+} from '../game/systems/norlandCourtCombat';
+import {
+  BIOTECH_MECH_SPECS,
+  MAX_COLONY_HELPER_MECHS,
+  MECHANIZED_AGRI_SPECS,
+  MECH_GESTATOR_POWER_DRAW_W,
+  getMechanizedFarmingOutput,
+  type ActiveHelperMech,
+  type ArchitecturalEvolutionState,
+  type BiotechHelperMech,
+  type MechGestationJob,
+  type MechanizedAgriInstance,
+  type MechanizedAgriUnit,
+  type MechanizedFarmingOutput,
+} from '../game/systems/architecturalEvolution';
 import { FrontierSculpture, GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
@@ -1751,15 +1798,806 @@ const PowerGridBreakdownCard: React.FC<PowerGridBreakdownCardProps> = ({
   );
 };
 
+// ============================================================================
+// Wave 32 Track 3: Deep 22-Node 6-Era Tech Tree, Norland Physical Knowledge
+// Books & Mortal Lineage, AI Innovation Lab & Mechanized Farming / Biotech Mechs
+// ============================================================================
+
+export const WAVE32_BOOK_TRANSCRIBE_WOOD_COST = 18;
+export const WAVE32_BOOK_TRANSCRIBE_SILVER_COST = 12;
+
+export type Wave32AugmentedGameState = GameState & {
+  deepTechUnlocked?: DeepTechId[];
+  norlandCourt?: NorlandCourtCombatState;
+  grandWorldAtlas?: {
+    norlandCourt?: NorlandCourtCombatState;
+    books?: KnowledgeBook[];
+  };
+  architecturalEvolution?: ArchitecturalEvolutionState;
+};
+
+export interface Wave32DeepTechNodeView {
+  id: DeepTechId;
+  name: string;
+  era: TechEra;
+  eraLabel: string;
+  cost: number;
+  researchHours: number;
+  researchHoursLabel: string;
+  status: 'unlocked' | 'available' | 'locked';
+  statusLabel: 'Unlocked' | 'Ready to Research' | 'Locked';
+  prerequisiteNames: string[];
+  missingPrerequisiteNames: string[];
+  unlocks: string[];
+  description: string;
+  color: string;
+}
+
+export interface Wave32DeepTechEraView {
+  era: TechEra;
+  label: string;
+  shortLabel: string;
+  color: string;
+  summary: string;
+  unlockedCount: number;
+  totalCount: number;
+  completionPct: number;
+  completed: boolean;
+  nodes: Wave32DeepTechNodeView[];
+}
+
+export interface Wave32KnowledgeBookView {
+  id: string;
+  doctrineId: string;
+  doctrineLabel: string;
+  title: string;
+  copies: number;
+  source: KnowledgeBookSource;
+  sourceLabel: string;
+  livingMasterCount: number;
+  livingMasterNames: string[];
+  operational: boolean;
+  doctrineLost: boolean;
+  soleMasterRisk: boolean;
+  riskLevel: 'lost' | 'critical' | 'fragile' | 'safe';
+  riskBadgeLabel: string;
+  transcribeWoodCost: number;
+  transcribeSilverCost: number;
+  canTranscribe: boolean;
+  transcribeDisabledReason: string | null;
+  transcribeActionLabel: string;
+}
+
+export interface Wave32InnovationExperimentView {
+  id: string;
+  title: string;
+  proposerName: string;
+  domainLabel: string;
+  epochLabel: string;
+  progressDays: number;
+  requiredDays: number;
+  progressPct: number;
+  costSummary: string;
+  outcomeSummary: string;
+  rationale: string;
+  completed: boolean;
+}
+
+export interface Wave32AgriUnitReadinessView {
+  id: MechanizedAgriUnit;
+  name: string;
+  operationalCount: number;
+  assemblingCount: number;
+  techUnlocked: boolean;
+  canAfford: boolean;
+  powered: boolean;
+  ready: boolean;
+  statusLabel: string;
+  powerDrawW: number;
+  chemfuelPerDay: number;
+  assemblyDays: number;
+  costSummary: string;
+  effectSummary: string;
+}
+
+export interface Wave32HelperMechReadinessView {
+  kind: BiotechHelperMech;
+  name: string;
+  shortName: 'Agrihand' | 'Lifter' | 'Constructoid';
+  activeCount: number;
+  gestatingCount: number;
+  techUnlocked: boolean;
+  canAfford: boolean;
+  ready: boolean;
+  statusLabel: string;
+  gestationDays: number;
+  rechargePowerW: number;
+  costSummary: string;
+  roleSummary: string;
+}
+
+export interface Wave32TechBooksLabViewModel {
+  day: number;
+  deepTech: {
+    totalNodes: number;
+    totalUnlocked: number;
+    overallCompletionPct: number;
+    currentEra: TechEra;
+    currentEraLabel: string;
+    nextEraLabel: string | null;
+    eraProgressionLabels: string[];
+    eras: Wave32DeepTechEraView[];
+    availableCount: number;
+    recommendedNext: {
+      id: DeepTechId;
+      name: string;
+      eraLabel: string;
+      researchHours: number;
+      reason: string;
+    } | null;
+  };
+  knowledgeBooks: {
+    books: Wave32KnowledgeBookView[];
+    totalVolumes: number;
+    distinctTitles: number;
+    soleMasterAtRiskCount: number;
+    lostDoctrinesCount: number;
+    minScholarIntellect: number;
+    eligibleScholarsCount: number;
+    transcribeWoodCost: number;
+    transcribeSilverCost: number;
+    woodAvailable: number;
+    silverAvailable: number;
+  };
+  innovationLab: {
+    epoch: InnovationEpoch;
+    epochLabel: string;
+    activeExperiments: Wave32InnovationExperimentView[];
+    proposedBreakthrough: Wave32InnovationExperimentView;
+    completedCount: number;
+  };
+  mechanizedFarming: {
+    techUnlocked: boolean;
+    gridPowered: boolean;
+    chemfuelAvailable: number;
+    hasMechGestator: boolean;
+    gestatorPowerDrawW: number;
+    activeMechsCount: number;
+    gestatingMechsCount: number;
+    maxMechsCap: number;
+    output: MechanizedFarmingOutput;
+    agriUnits: Wave32AgriUnitReadinessView[];
+    mechs: Wave32HelperMechReadinessView[];
+  };
+}
+
+const WAVE32_ERA_DISPLAY: Record<TechEra, { label: string; shortLabel: string }> = {
+  frontier: { label: 'Frontier', shortLabel: 'Frontier' },
+  masonry: { label: 'Masonry & Estates', shortLabel: 'Masonry' },
+  industrial: { label: 'Industrial Power', shortLabel: 'Industrial' },
+  mechanized: { label: 'Mechanized Agriculture', shortLabel: 'Mechanized' },
+  cybernetic: { label: 'Transport & Biotech', shortLabel: 'Biotech' },
+  orbital: { label: 'Biotech & Orbital', shortLabel: 'Orbital' },
+};
+
+const WAVE32_ERA_PROGRESSION_LABELS: readonly string[] = [
+  'Frontier',
+  'Masonry & Estates',
+  'Industrial Power',
+  'Mechanized Agriculture',
+  'Transport & Sailing',
+  'Biotech & Orbital',
+] as const;
+
+const WAVE32_BOOK_SOURCE_LABELS: Record<KnowledgeBookSource, string> = {
+  caravan: 'Caravan Tome',
+  vault: 'Ancient Vault',
+  heist: 'Treasury Heist',
+  transcribed: 'Transcribed Copy',
+};
+
+const WAVE32_INNOVATION_DOMAIN_LABELS: Record<InnovationDomain, string> = {
+  agriculture: 'Agriculture',
+  architecture: 'Architecture',
+  cybernetics: 'Cybernetics',
+  transport: 'Transport',
+  faith: 'Culture & Faith',
+  defense: 'Defense',
+};
+
+const WAVE32_INNOVATION_EPOCH_LABELS: Record<InnovationEpoch, string> = {
+  frontier: 'Frontier Epoch',
+  civic: 'Civic Epoch',
+  industrial: 'Industrial Epoch',
+  ascendant: 'Ascendant Epoch',
+};
+
+const WAVE32_MECH_SHORT_NAMES: Record<BiotechHelperMech, 'Agrihand' | 'Lifter' | 'Constructoid'> = {
+  agrihand: 'Agrihand',
+  lifter: 'Lifter',
+  constructoid: 'Constructoid',
+};
+
+function humanizeWave32Label(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return 'Frontier Doctrine';
+  return cleaned
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .map((word) => (word.length > 0 ? word.charAt(0).toUpperCase() + word.slice(1) : ''))
+    .join(' ');
+}
+
+function formatWave32ExperimentCost(cost: ColonyExperimentCost): string {
+  const parts: string[] = [];
+  if ((cost.wood ?? 0) > 0) parts.push(`${cost.wood} Wood`);
+  if ((cost.steel ?? 0) > 0) parts.push(`${cost.steel} Steel`);
+  if ((cost.silver ?? 0) > 0) parts.push(`${cost.silver} Silver`);
+  if ((cost.component ?? 0) > 0) parts.push(`${cost.component} Components`);
+  return parts.length > 0 ? parts.join(' · ') : 'No material cost';
+}
+
+function formatWave32MaterialCost(cost: {
+  wood: number;
+  stone: number;
+  steel: number;
+  component: number;
+}): string {
+  const parts: string[] = [];
+  if (cost.wood > 0) parts.push(`${cost.wood} Wood`);
+  if (cost.stone > 0) parts.push(`${cost.stone} Stone`);
+  if (cost.steel > 0) parts.push(`${cost.steel} Steel`);
+  if (cost.component > 0) parts.push(`${cost.component} Components`);
+  return parts.length > 0 ? parts.join(' · ') : 'No material cost';
+}
+
+function computeDeepTechResearchHours(cost: number): number {
+  return Math.max(2, Math.round(cost / 25));
+}
+
+function resolveWave32UnlockedDeepTechs(state: Wave32AugmentedGameState): Set<DeepTechId> {
+  const set = normalizeUnlockedTechs(
+    state?.research?.unlocked as Record<string, boolean | undefined> | undefined
+  );
+  if (Array.isArray(state?.deepTechUnlocked)) {
+    for (const id of normalizeUnlockedTechs(state.deepTechUnlocked)) {
+      set.add(id);
+    }
+  }
+  const base = state?.research?.unlocked;
+  if (base) {
+    if (base.herbalism || base.medicine_craft || base.metallurgy) {
+      set.add('primitive_smithing');
+      set.add('wood_prosthetics');
+    }
+    if ((base.medicine_craft && base.electricity) || (base.medicine_craft && base.metallurgy)) {
+      set.add('steel_prosthetics');
+    }
+    if (base.irrigation && base.electricity) {
+      set.add('mechanized_farming');
+    }
+    if ((base.precision_turrets && base.medicine_craft && base.electricity) || base.starship) {
+      set.add('fabrication');
+      set.add('bionic_surgery');
+    }
+    if (base.starship) {
+      set.add('neural_ai_chips');
+      set.add('transport_pods');
+    }
+  }
+  return set;
+}
+
+function getWave32NorlandBooksReadOnly(state: Wave32AugmentedGameState): KnowledgeBook[] {
+  if (Array.isArray(state?.norlandCourt?.books) && state.norlandCourt.books.length > 0) {
+    return state.norlandCourt.books;
+  }
+  if (
+    Array.isArray(state?.grandWorldAtlas?.norlandCourt?.books) &&
+    state.grandWorldAtlas.norlandCourt.books.length > 0
+  ) {
+    return state.grandWorldAtlas.norlandCourt.books;
+  }
+  if (Array.isArray(state?.grandWorldAtlas?.books) && state.grandWorldAtlas.books.length > 0) {
+    return state.grandWorldAtlas.books;
+  }
+  return [];
+}
+
+function resolveLivingBookMasters(
+  state: Wave32AugmentedGameState,
+  book: KnowledgeBook
+): Array<{ id: string; name: string }> {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const pawnById = new Map(pawns.map((p) => [p.id, p]));
+  const result: Array<{ id: string; name: string }> = [];
+  const seen = new Set<string>();
+
+  for (const masterId of book.masteredByPawnIds ?? []) {
+    if (!masterId || seen.has(masterId)) continue;
+    seen.add(masterId);
+    const pawn = pawnById.get(masterId);
+    if (pawn) {
+      if (pawn.dead) continue;
+      result.push({ id: pawn.id, name: pawn.name || 'Colony Scholar' });
+    } else {
+      result.push({ id: masterId, name: 'Colony Scholar' });
+    }
+  }
+  return result;
+}
+
+function formatWave32ExperimentView(exp: ColonyExperiment): Wave32InnovationExperimentView {
+  const req = Math.max(1, exp.requiredDays);
+  const prog = Math.max(0, Math.min(req, exp.progressDays));
+  const pct = exp.completed ? 100 : Math.min(100, Math.round((prog / req) * 100));
+  return {
+    id: exp.id,
+    title: exp.title,
+    proposerName: exp.proposerName,
+    domainLabel: WAVE32_INNOVATION_DOMAIN_LABELS[exp.domain] ?? 'Frontier',
+    epochLabel: WAVE32_INNOVATION_EPOCH_LABELS[exp.epoch] ?? 'Frontier Epoch',
+    progressDays: Number(prog.toFixed(1)),
+    requiredDays: req,
+    progressPct: pct,
+    costSummary: formatWave32ExperimentCost(exp.cost),
+    outcomeSummary: exp.outcomeEffect.summary,
+    rationale: exp.rationale,
+    completed: Boolean(exp.completed),
+  };
+}
+
+/**
+ * Pure zero-mutation view-model builder for Wave 32 Track 3:
+ * 6-Era 22-Node Deep Tech Tree, Norland Physical Knowledge Books & Mortal Lineage,
+ * AI Innovation Lab, and Mechanized Farming / Biotech Helper Mechs readiness.
+ * Safely handles fresh, sparse, and legacy saves without mutating `state`.
+ */
+export function buildWave32TechBooksLabViewModel(
+  rawState: GameState
+): Wave32TechBooksLabViewModel {
+  const state = (rawState ?? {}) as Wave32AugmentedGameState;
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const campaignLocked = Boolean(state.gameOver || state.victory);
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+  const livingColonyPawns = pawns.filter((p) => p && p.faction === 'colony' && !p.dead);
+  const woodAvailable = Math.max(0, Math.floor(state.resources?.wood ?? 0));
+  const steelAvailable = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+  const silverAvailable = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+  const componentAvailable = Math.max(0, Math.floor(state.resources?.component ?? 0));
+  const chemfuelAvailable = Math.max(0, Math.floor(state.resources?.chemfuel ?? 0));
+
+  // 1. 6-Era 22-Node Deep Tech Tree Overview
+  const unlockedSet = resolveWave32UnlockedDeepTechs(state);
+  const eraSummary = getEraProgressSummary(unlockedSet);
+  const availableNodes = getAvailableNextTechs(unlockedSet);
+  const hasFullGrid = Boolean(
+    Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      (state.width ?? 0) > 0 &&
+      (state.height ?? 0) > 0
+  );
+  const powerState = hasFullGrid ? getColonyPower(state) : { powered: false, net: 0 };
+  const gridPowered = Boolean(powerState.powered);
+  const injuredCount = livingColonyPawns.filter(
+    (p) => p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.85 || Boolean(p.illness)
+  ).length;
+  const foodDaysReserve =
+    livingColonyPawns.length > 0
+      ? Math.round(((state.resources?.meal ?? 0) * 1.5 + (state.resources?.raw_food ?? 0) * 0.25) / livingColonyPawns.length)
+      : 6;
+
+  const recommendation = recommendNextCivilizationTech(unlockedSet, {
+    day,
+    population: Math.max(1, livingColonyPawns.length),
+    injuredCount,
+    powerDeficitW: gridPowered ? 0 : 120,
+    foodDaysReserve,
+    steelStock: steelAvailable,
+    silverStock: silverAvailable,
+  });
+
+  const eras: Wave32DeepTechEraView[] = TECH_ERAS.map((era) => {
+    const meta = TECH_ERA_META[era];
+    const progress = eraSummary.byEra[era];
+    const display = WAVE32_ERA_DISPLAY[era];
+    const eraNodes: Wave32DeepTechNodeView[] = DEEP_TECH_TREE.filter((n) => n.era === era).map(
+      (node) => {
+        const isUnlocked = unlockedSet.has(node.id);
+        const isAvailable = !isUnlocked && canResearchTech(node.id, unlockedSet);
+        const status: 'unlocked' | 'available' | 'locked' = isUnlocked
+          ? 'unlocked'
+          : isAvailable
+            ? 'available'
+            : 'locked';
+        const missingIds = isUnlocked ? [] : getMissingPrerequisites(node.id, unlockedSet);
+        const researchHours = computeDeepTechResearchHours(node.cost);
+        return {
+          id: node.id,
+          name: node.name,
+          era: node.era,
+          eraLabel: display.label,
+          cost: node.cost,
+          researchHours,
+          researchHoursLabel: `${researchHours}h`,
+          status,
+          statusLabel:
+            status === 'unlocked'
+              ? 'Unlocked'
+              : status === 'available'
+                ? 'Ready to Research'
+                : 'Locked',
+          prerequisiteNames: node.prerequisites.map((pid) => DEEP_TECH_BY_ID[pid].name),
+          missingPrerequisiteNames: missingIds.map((pid) => DEEP_TECH_BY_ID[pid].name),
+          unlocks: [...node.unlocks],
+          description: node.description,
+          color: node.color,
+        };
+      }
+    );
+
+    return {
+      era,
+      label: display.label,
+      shortLabel: display.shortLabel,
+      color: meta.color,
+      summary: meta.summary,
+      unlockedCount: progress.unlockedCount,
+      totalCount: progress.totalCount,
+      completionPct: Math.round(progress.completionRatio * 100),
+      completed: progress.completed,
+      nodes: eraNodes,
+    };
+  });
+
+  // 2. Norland Physical Knowledge Books & Mortal Lineage
+  const rawBooks = getWave32NorlandBooksReadOnly(state);
+  const effectiveBooksForAccess: KnowledgeBook[] = rawBooks.map((book) => ({
+    ...book,
+    copies: Math.max(0, Math.floor(book.copies ?? 0)),
+    masteredByPawnIds: resolveLivingBookMasters(state, book).map((m) => m.id),
+  }));
+
+  const books: Wave32KnowledgeBookView[] = rawBooks.map((book) => {
+    const copies = Math.max(0, Math.floor(book.copies ?? 0));
+    const livingMasters = resolveLivingBookMasters(state, book);
+    const livingMasterCount = livingMasters.length;
+    const operational = hasOperationalDoctrineAccess(effectiveBooksForAccess, book.doctrineId);
+    const doctrineLost = isDoctrineLost(effectiveBooksForAccess, book.doctrineId);
+    const soleMasterRisk = livingMasterCount === 1 && copies === 0;
+    const riskLevel: 'lost' | 'critical' | 'fragile' | 'safe' = doctrineLost
+      ? 'lost'
+      : soleMasterRisk
+        ? 'critical'
+        : livingMasterCount <= 1 && copies <= 1
+          ? 'fragile'
+          : 'safe';
+    const riskBadgeLabel =
+      riskLevel === 'lost'
+        ? 'Mortal Knowledge Lost'
+        : riskLevel === 'critical'
+          ? 'Sole-Master Mortal Loss Risk'
+          : riskLevel === 'fragile'
+            ? 'Fragile Lineage (1 Copy)'
+            : 'Lineage Preserved';
+
+    const hasLivingMaster = livingMasterCount > 0;
+    const canAffordTranscribe =
+      woodAvailable >= WAVE32_BOOK_TRANSCRIBE_WOOD_COST &&
+      silverAvailable >= WAVE32_BOOK_TRANSCRIBE_SILVER_COST;
+    const transcribeDisabledReason = campaignLocked
+      ? 'Campaign has ended'
+      : !hasLivingMaster
+        ? 'Requires a living master scholar'
+        : !canAffordTranscribe
+          ? `Need ${WAVE32_BOOK_TRANSCRIBE_WOOD_COST} Wood & ${WAVE32_BOOK_TRANSCRIBE_SILVER_COST} Silver`
+          : null;
+
+    return {
+      id: book.id,
+      doctrineId: book.doctrineId,
+      doctrineLabel: humanizeWave32Label(book.doctrineId),
+      title: book.title,
+      copies,
+      source: book.source,
+      sourceLabel: WAVE32_BOOK_SOURCE_LABELS[book.source] ?? 'Colony Tome',
+      livingMasterCount,
+      livingMasterNames: livingMasters.map((m) => m.name),
+      operational,
+      doctrineLost,
+      soleMasterRisk,
+      riskLevel,
+      riskBadgeLabel,
+      transcribeWoodCost: WAVE32_BOOK_TRANSCRIBE_WOOD_COST,
+      transcribeSilverCost: WAVE32_BOOK_TRANSCRIBE_SILVER_COST,
+      canTranscribe: transcribeDisabledReason === null,
+      transcribeDisabledReason,
+      transcribeActionLabel: `Transcribe Copy (${WAVE32_BOOK_TRANSCRIBE_WOOD_COST} Wood · ${WAVE32_BOOK_TRANSCRIBE_SILVER_COST} Silver)`,
+    };
+  });
+
+  const totalVolumes = books.reduce((sum, b) => sum + b.copies, 0);
+  const soleMasterAtRiskCount = books.filter(
+    (b) => b.riskLevel === 'critical' || b.riskLevel === 'fragile'
+  ).length;
+  const lostDoctrinesCount = books.filter((b) => b.doctrineLost).length;
+  const eligibleScholarsCount = livingColonyPawns.filter(
+    (p) => (p.skills?.intellectual ?? 0) >= MIN_SCHOLAR_INTELLECT
+  ).length;
+
+  // 3. AI Innovation Lab
+  const norlandSlice = state.norlandCourt ?? state.grandWorldAtlas?.norlandCourt;
+  const rawActiveExps = Array.isArray(norlandSlice?.activeExperiments)
+    ? norlandSlice.activeExperiments
+    : [];
+  const completedIds = Array.isArray(norlandSlice?.completedExperimentIds)
+    ? norlandSlice.completedExperimentIds
+    : [];
+  const epoch = getInnovationEpochForDay(day);
+  const seed = Math.max(
+    1,
+    Math.trunc(
+      (state as Wave32AugmentedGameState & { seed?: number }).seed ??
+        day * 137 + livingColonyPawns.length * 19 + 32
+    )
+  );
+  const proposedRaw = proposeCreativeColonyExperiment(
+    {
+      day,
+      biome: state.biome,
+      season: state.season,
+      colonistNames: livingColonyPawns.map((p) => p.name).filter(Boolean),
+      population: Math.max(1, livingColonyPawns.length),
+      hasBionics: livingColonyPawns.some((p) => Boolean(p.hasBionic)),
+      foodReserveDays: foodDaysReserve,
+      steel: steelAvailable,
+      wood: woodAvailable,
+      silver: silverAvailable,
+      component: componentAvailable,
+      completedExperimentIds: completedIds,
+      activeExperimentIds: rawActiveExps.map((e) => e.id),
+    },
+    seed
+  );
+
+  // 4. Mechanized Farming & Biotech Helper Mechs Readiness
+  const archEvo = state.architecturalEvolution;
+  const agriInstances: readonly MechanizedAgriInstance[] = Array.isArray(archEvo?.agriUnits)
+    ? archEvo.agriUnits
+    : [];
+  const helperMechs: readonly ActiveHelperMech[] = Array.isArray(archEvo?.helperMechs)
+    ? archEvo.helperMechs
+    : [];
+  const gestationJobs: readonly MechGestationJob[] = Array.isArray(archEvo?.gestationJobs)
+    ? archEvo.gestationJobs
+    : [];
+
+  const output = getMechanizedFarmingOutput(
+    agriInstances,
+    helperMechs,
+    gridPowered,
+    chemfuelAvailable
+  );
+  const mechFarmingUnlocked = unlockedSet.has('mechanized_farming');
+  const electricityUnlocked = unlockedSet.has('electricity');
+  const hasMechGestator =
+    gestationJobs.length > 0 ||
+    helperMechs.length > 0 ||
+    (mechFarmingUnlocked && electricityUnlocked && gridPowered);
+
+  const agriUnits: Wave32AgriUnitReadinessView[] = (
+    ['auto_irrigator', 'agri_harvester'] as const
+  ).map((unitId) => {
+    const spec = MECHANIZED_AGRI_SPECS[unitId];
+    const operationalCount =
+      unitId === 'auto_irrigator' ? output.operationalIrrigators : output.operationalHarvesters;
+    const assemblingCount = agriInstances.filter(
+      (u) => u.kind === unitId && !(u.operational && u.assemblyDaysCompleted + 1e-9 >= spec.assemblyDays)
+    ).length;
+    const techUnlocked = unlockedSet.has(spec.requiredTech);
+    const canAfford =
+      steelAvailable >= spec.cost.steel && componentAvailable >= spec.cost.component;
+    const ready = techUnlocked && canAfford && gridPowered;
+    const statusLabel =
+      operationalCount > 0
+        ? gridPowered
+          ? `${operationalCount} Operational`
+          : `${operationalCount} Halted (No Power)`
+        : assemblingCount > 0
+          ? `${assemblingCount} Assembling`
+          : !techUnlocked
+            ? 'Requires Mechanized Farming'
+            : !gridPowered
+              ? 'Needs Grid Power'
+              : !canAfford
+                ? 'Needs Materials'
+                : 'Ready to Deploy';
+
+    return {
+      id: unitId,
+      name: spec.name,
+      operationalCount,
+      assemblingCount,
+      techUnlocked,
+      canAfford,
+      powered: gridPowered,
+      ready,
+      statusLabel,
+      powerDrawW: spec.powerDrawW,
+      chemfuelPerDay: spec.chemfuelPerDay,
+      assemblyDays: spec.assemblyDays,
+      costSummary: formatWave32MaterialCost(spec.cost),
+      effectSummary:
+        unitId === 'auto_irrigator'
+          ? `+${Math.round(spec.cropGrowthSpeedBonus * 100)}% crop growth across ${spec.effectRadiusTiles}-tile radius (${spec.powerDrawW}W)`
+          : `${spec.autoHarvestsPerDay} auto-harvests/day (${spec.powerDrawW}W · ${spec.chemfuelPerDay} Chemfuel/day)`,
+    };
+  });
+
+  const activeMechsCount = helperMechs.filter((m) => m.active).length;
+  const gestatingMechsCount = gestationJobs.length;
+
+  const mechs: Wave32HelperMechReadinessView[] = (
+    ['agrihand', 'lifter', 'constructoid'] as const
+  ).map((kind) => {
+    const spec = BIOTECH_MECH_SPECS[kind];
+    const activeCount = helperMechs.filter((m) => m.kind === kind && m.active).length;
+    const gestatingCount = gestationJobs.filter((j) => j.mechKind === kind).length;
+    const techUnlocked = spec.requiredTech.every((req) =>
+      unlockedSet.has(req as DeepTechId)
+    );
+    const canAfford =
+      steelAvailable >= spec.cost.steel && componentAvailable >= spec.cost.component;
+    const underCap = activeMechsCount + gestatingMechsCount < MAX_COLONY_HELPER_MECHS;
+    const ready = techUnlocked && canAfford && gridPowered && underCap;
+    const statusLabel =
+      activeCount > 0
+        ? `${activeCount} Active`
+        : gestatingCount > 0
+          ? `${gestatingCount} Gestating`
+          : !techUnlocked
+            ? 'Requires Electricity & Mechanized Farming'
+            : !underCap
+              ? 'Mech Cap Reached'
+              : !gridPowered
+                ? 'Needs 200W Gestator Power'
+                : !canAfford
+                  ? 'Needs Materials'
+                  : 'Ready to Gestate';
+
+    return {
+      kind,
+      name: spec.name,
+      shortName: WAVE32_MECH_SHORT_NAMES[kind],
+      activeCount,
+      gestatingCount,
+      techUnlocked,
+      canAfford,
+      ready,
+      statusLabel,
+      gestationDays: spec.gestationDays,
+      rechargePowerW: spec.activeRechargePowerW,
+      costSummary: formatWave32MaterialCost(spec.cost),
+      roleSummary: spec.role,
+    };
+  });
+
+  return {
+    day,
+    deepTech: {
+      totalNodes: DEEP_TECH_TREE.length,
+      totalUnlocked: eraSummary.totalUnlocked,
+      overallCompletionPct: Math.round(eraSummary.overallCompletionRatio * 100),
+      currentEra: eraSummary.currentEra,
+      currentEraLabel: WAVE32_ERA_DISPLAY[eraSummary.currentEra].label,
+      nextEraLabel: eraSummary.nextEra ? WAVE32_ERA_DISPLAY[eraSummary.nextEra].label : null,
+      eraProgressionLabels: [...WAVE32_ERA_PROGRESSION_LABELS],
+      eras,
+      availableCount: availableNodes.length,
+      recommendedNext: recommendation
+        ? {
+            id: recommendation.tech.id,
+            name: recommendation.tech.name,
+            eraLabel: WAVE32_ERA_DISPLAY[recommendation.tech.era].label,
+            researchHours: computeDeepTechResearchHours(recommendation.tech.cost),
+            reason: recommendation.reason,
+          }
+        : null,
+    },
+    knowledgeBooks: {
+      books,
+      totalVolumes,
+      distinctTitles: books.length,
+      soleMasterAtRiskCount,
+      lostDoctrinesCount,
+      minScholarIntellect: MIN_SCHOLAR_INTELLECT,
+      eligibleScholarsCount,
+      transcribeWoodCost: WAVE32_BOOK_TRANSCRIBE_WOOD_COST,
+      transcribeSilverCost: WAVE32_BOOK_TRANSCRIBE_SILVER_COST,
+      woodAvailable,
+      silverAvailable,
+    },
+    innovationLab: {
+      epoch,
+      epochLabel: WAVE32_INNOVATION_EPOCH_LABELS[epoch],
+      activeExperiments: rawActiveExps.map(formatWave32ExperimentView),
+      proposedBreakthrough: formatWave32ExperimentView(proposedRaw),
+      completedCount: completedIds.length,
+    },
+    mechanizedFarming: {
+      techUnlocked: mechFarmingUnlocked,
+      gridPowered,
+      chemfuelAvailable,
+      hasMechGestator,
+      gestatorPowerDrawW: MECH_GESTATOR_POWER_DRAW_W,
+      activeMechsCount,
+      gestatingMechsCount,
+      maxMechsCap: MAX_COLONY_HELPER_MECHS,
+      output,
+      agriUnits,
+      mechs,
+    },
+  };
+}
+
+/**
+ * 1-tap paid Norland Knowledge Book transcription action.
+ * Spends real Wood & Silver via `transcribeKnowledgeBook` (zero freebies) and
+ * increments physical copies by +1 when a living master scholar is available.
+ */
+export function transcribeWave32KnowledgeBookAction(
+  rawState: GameState,
+  bookId: string
+): { ok: boolean; message: string; woodSpent: number; silverSpent: number; copies: number } {
+  const state = rawState as Wave32AugmentedGameState;
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Campaign has ended.', woodSpent: 0, silverSpent: 0, copies: 0 };
+  }
+  const books = getWave32NorlandBooksReadOnly(state);
+  const book = books.find((b) => b.id === bookId);
+  if (!book) {
+    return { ok: false, message: 'Knowledge book not found.', woodSpent: 0, silverSpent: 0, copies: 0 };
+  }
+  const livingMasters = resolveLivingBookMasters(state, book);
+  if (livingMasters.length === 0) {
+    return {
+      ok: false,
+      message: `No living master scholar holds "${book.title}" to transcribe a backup copy.`,
+      woodSpent: 0,
+      silverSpent: 0,
+      copies: book.copies,
+    };
+  }
+  const master = livingMasters[0];
+  const res = transcribeKnowledgeBook(
+    book,
+    master.id,
+    WAVE32_BOOK_TRANSCRIBE_WOOD_COST,
+    state.resources,
+    WAVE32_BOOK_TRANSCRIBE_SILVER_COST
+  );
+  if (!res.ok) {
+    const msg =
+      res.reason === 'insufficient_resources'
+        ? `Need ${WAVE32_BOOK_TRANSCRIBE_WOOD_COST} Wood and ${WAVE32_BOOK_TRANSCRIBE_SILVER_COST} Silver to transcribe "${book.title}".`
+        : `A living master scholar is required to transcribe "${book.title}".`;
+    return { ok: false, message: msg, woodSpent: 0, silverSpent: 0, copies: res.copies };
+  }
+  return {
+    ok: true,
+    message: `${master.name} transcribed a backup copy of "${book.title}" (-${res.woodSpent} Wood, -${res.silverSpent} Silver · ${res.copies} ${res.copies === 1 ? 'copy' : 'copies'}).`,
+    woodSpent: res.woodSpent,
+    silverSpent: res.silverSpent,
+    copies: res.copies,
+  };
+}
+
 function formatTimer(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return m > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
-}
-
-function getTechName(id: TechId): string {
-  return TECH_TREE.find((t) => t.id === id)?.name ?? id;
 }
 
 export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
@@ -1776,6 +2614,10 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const [salvageFeedback, setSalvageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [powerFeedback, setPowerFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [bookTranscribeFeedback, setBookTranscribeFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -1788,6 +2630,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const salvageVm = buildWeaponSalvageUiViewModel(state);
   const machineVm = buildMachineMaintenanceUiViewModel(state);
   const powerGridVm = buildPowerGridUiViewModel(state);
+  const wave32Vm = buildWave32TechBooksLabViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -2301,6 +3144,20 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Wave 32 Track 3: 6-Era Deep Tech Tree, Norland Books, AI Innovation Lab & Mechanized Farming / Mechs */}
+              <Wave32TechBooksLabSection
+                vm={wave32Vm}
+                transcribeFeedback={bookTranscribeFeedback}
+                onTranscribeBook={(bookId) => {
+                  const res = transcribeWave32KnowledgeBookAction(state, bookId);
+                  setBookTranscribeFeedback({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+              />
             </div>
           )}
 
@@ -3750,3 +4607,483 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     </div>
   );
 };
+
+export interface Wave32TechBooksLabSectionProps {
+  vm: Wave32TechBooksLabViewModel;
+  onTranscribeBook: (bookId: string) => void;
+  transcribeFeedback: { ok: boolean; text: string } | null;
+}
+
+export const Wave32TechBooksLabSection: React.FC<Wave32TechBooksLabSectionProps> = ({
+  vm,
+  onTranscribeBook,
+  transcribeFeedback,
+}) => {
+  const [selectedEra, setSelectedEra] = useState<'all' | TechEra>('all');
+  const visibleEras =
+    selectedEra === 'all' ? vm.deepTech.eras : vm.deepTech.eras.filter((e) => e.era === selectedEra);
+
+  return (
+    <div data-testid="wave32-tech-books-lab-section" className="space-y-3 pt-1">
+      {/* ================================================================ */}
+      {/* CARD 1: 6-ERA DEEP TECH TREE OVERVIEW (22 NODES)                 */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave32-deep-tech-tree-card"
+        className="rim-panel rounded-2xl border border-[#65B5CE]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#192A2D] border border-[#65B5CE]/45 flex items-center justify-center text-[#65B5CE] shrink-0">
+              <Cpu className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                6-Era Deep Tech Tree Overview
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                {vm.deepTech.totalUnlocked}/{vm.deepTech.totalNodes} Nodes Unlocked ({vm.deepTech.overallCompletionPct}%) · Current Era: {vm.deepTech.currentEraLabel}
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center self-start sm:self-auto px-2.5 py-1 rounded-lg bg-[#192A2D] border border-[#65B5CE]/40 text-[11px] font-bold text-[#8EE1FA] rf-nums shrink-0">
+            {vm.deepTech.availableCount} Ready Now
+          </span>
+        </div>
+
+        {/* 6-Era Progression Strip */}
+        <div
+          data-testid="wave32-era-progression-strip"
+          className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#AEC0C1]"
+        >
+          {vm.deepTech.eraProgressionLabels.map((eraLabel, idx) => (
+            <React.Fragment key={eraLabel}>
+              <span className="px-2 py-0.5 rounded-md bg-[#162024] border border-white/10 text-[#F1EDE2] font-semibold">
+                {eraLabel}
+              </span>
+              {idx < vm.deepTech.eraProgressionLabels.length - 1 && (
+                <span className="text-[#65B5CE]/70" aria-hidden>
+                  →
+                </span>
+              )}
+            </React.Fragment>
+          ))}
+        </div>
+
+        {/* Recommended Next Civilization Tech */}
+        {vm.deepTech.recommendedNext && (
+          <div className="rounded-xl bg-[#19242A] border border-[#A799D6]/40 px-3 py-2 text-xs text-[#F1EDE2] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <div className="min-w-0">
+              <span className="text-[11px] uppercase font-bold text-[#A799D6] mr-1.5">
+                Next Focus:
+              </span>
+              <strong className="text-[#F1EDE2]">{vm.deepTech.recommendedNext.name}</strong>
+              <span className="text-[#AEC0C1]">
+                {' '}
+                ({vm.deepTech.recommendedNext.eraLabel} · {vm.deepTech.recommendedNext.researchHours}h) — {vm.deepTech.recommendedNext.reason}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Mobile-Friendly Era Filter Buttons (>= 44px tap target) */}
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            data-testid="wave32-era-filter-all"
+            onClick={() => setSelectedEra('all')}
+            className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold transition disabled:text-slate-400 ${
+              selectedEra === 'all' ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
+            }`}
+          >
+            All 6 Eras ({vm.deepTech.totalNodes})
+          </button>
+          {vm.deepTech.eras.map((era) => (
+            <button
+              key={era.era}
+              type="button"
+              data-testid={`wave32-era-filter-${era.era}`}
+              onClick={() => setSelectedEra(era.era)}
+              className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold transition rf-nums disabled:text-slate-400 ${
+                selectedEra === era.era ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
+              }`}
+            >
+              {era.shortLabel} ({era.unlockedCount}/{era.totalCount})
+            </button>
+          ))}
+        </div>
+
+        {/* Era Groups & 22 Nodes */}
+        <div className="space-y-2.5">
+          {visibleEras.map((era) => (
+            <div
+              key={era.era}
+              data-testid={`wave32-era-group-${era.era}`}
+              className="rounded-xl bg-[#131C20] border border-white/10 p-3 space-y-2 min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: era.color }}
+                  />
+                  <h4 className="text-xs sm:text-sm font-bold text-[#F1EDE2] break-words">
+                    {era.label}
+                  </h4>
+                </div>
+                <span className="text-[11px] font-bold text-[#AEC0C1] rf-nums shrink-0">
+                  {era.unlockedCount}/{era.totalCount} Unlocked ({era.completionPct}%)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {era.nodes.map((node) => (
+                  <div
+                    key={node.id}
+                    data-testid={`wave32-tech-node-${node.id}`}
+                    className={`rounded-xl border px-2.5 py-2 space-y-1 min-w-0 ${
+                      node.status === 'unlocked'
+                        ? 'bg-[#172821]/85 border-[#71BD88]/45'
+                        : node.status === 'available'
+                          ? 'bg-[#1C2530] border-[#65B5CE]/45'
+                          : 'bg-[#161E22] border-white/10'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <span className="text-xs font-bold text-[#F1EDE2] break-words min-w-0">
+                        {node.name}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 rf-nums ${
+                          node.status === 'unlocked'
+                            ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                            : node.status === 'available'
+                              ? 'bg-[#65B5CE]/20 text-[#8EE1FA]'
+                              : 'bg-[#26363B] text-[#AEC0C1]'
+                        }`}
+                      >
+                        {node.status === 'unlocked'
+                          ? 'Unlocked'
+                          : `${node.researchHoursLabel} · ${node.cost} RP`}
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-[#AEC0C1] break-words">
+                      {node.prerequisiteNames.length > 0
+                        ? `Requires: ${node.prerequisiteNames.join(' + ')}`
+                        : 'Foundation Tech (No Prerequisites)'}
+                    </div>
+
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {node.unlocks.slice(0, 3).map((unlock) => (
+                        <span
+                          key={unlock}
+                          className="px-1.5 py-0.5 rounded bg-[#11191C] border border-white/10 text-[10px] text-[#C7D7D8]"
+                        >
+                          {unlock}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 2: NORLAND PHYSICAL KNOWLEDGE BOOKS & MORTAL LINEAGE        */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave32-knowledge-books-card"
+        className="rim-panel rounded-2xl border border-[#E8AD55]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#2A2218] border border-[#E8AD55]/45 flex items-center justify-center text-[#E8AD55] shrink-0">
+              <BookOpen className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                Norland Physical Knowledge Books & Mortal Lineage
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                {vm.knowledgeBooks.totalVolumes} Physical Volumes · {vm.knowledgeBooks.distinctTitles} Doctrines · {vm.knowledgeBooks.eligibleScholarsCount} Scholars (Intellect {vm.knowledgeBooks.minScholarIntellect}+)
+              </p>
+            </div>
+          </div>
+
+          {vm.knowledgeBooks.soleMasterAtRiskCount > 0 ? (
+            <span
+              data-testid="wave32-sole-master-summary-risk"
+              className="inline-flex items-center gap-1 self-start sm:self-auto px-2.5 py-1 rounded-lg bg-[#3A1E1E] border border-[#F26A6A]/55 text-[11px] font-bold text-[#FCA5A5] shrink-0"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+              {vm.knowledgeBooks.soleMasterAtRiskCount} Lineage At Risk
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 self-start sm:self-auto px-2.5 py-1 rounded-lg bg-[#172821] border border-[#71BD88]/45 text-[11px] font-bold text-[#9BE3B2] shrink-0">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden />
+              Archive Stable
+            </span>
+          )}
+        </div>
+
+        {transcribeFeedback && (
+          <div
+            data-testid="wave32-transcribe-feedback"
+            className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+              transcribeFeedback.ok
+                ? 'bg-[#172821] border-[#71BD88]/50 text-[#9BE3B2]'
+                : 'bg-[#332020] border-[#F26A6A]/50 text-[#FCA5A5]'
+            }`}
+          >
+            {transcribeFeedback.text}
+          </div>
+        )}
+
+        {vm.knowledgeBooks.books.length === 0 ? (
+          <div
+            data-testid="wave32-knowledge-books-empty"
+            className="rounded-xl bg-[#162024] border border-white/10 p-3 text-xs text-[#AEC0C1] leading-relaxed"
+          >
+            No physical Knowledge Books held yet. Acquire rare doctrine tomes from trade caravans,
+            ancient vaults, or treasury heists. Assign a scholar (Intellect {vm.knowledgeBooks.minScholarIntellect}+) to master and transcribe backup volumes before mortal loss erases the lineage.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {vm.knowledgeBooks.books.map((book) => (
+              <div
+                key={book.id}
+                data-testid={`wave32-book-row-${book.id}`}
+                className="rounded-xl bg-[#151E22] border border-white/10 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0"
+              >
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs sm:text-sm font-bold text-[#F1EDE2] break-words">
+                      {book.title}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#26363B] text-[10px] font-bold text-[#C7D7D8]">
+                      {book.sourceLabel}
+                    </span>
+                    <span
+                      data-testid={`wave32-book-risk-badge-${book.id}`}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        book.riskLevel === 'lost' || book.riskLevel === 'critical'
+                          ? 'bg-[#3A1E1E] border border-[#F26A6A]/55 text-[#FCA5A5]'
+                          : book.riskLevel === 'fragile'
+                            ? 'bg-[#352817] border border-[#F1A543]/55 text-[#FFD08A]'
+                            : 'bg-[#172821] border border-[#71BD88]/45 text-[#9BE3B2]'
+                      }`}
+                    >
+                      {book.riskBadgeLabel}
+                    </span>
+                  </div>
+
+                  <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                    Copies: <strong className="text-[#F1EDE2]">{book.copies}</strong> · Living Masters:{' '}
+                    <strong className="text-[#F1EDE2]">
+                      {book.livingMasterCount > 0 ? book.livingMasterNames.join(', ') : 'None'}
+                    </strong>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid={`wave32-transcribe-book-btn-${book.id}`}
+                  disabled={!book.canTranscribe}
+                  title={book.transcribeDisabledReason ?? book.transcribeActionLabel}
+                  onClick={() => onTranscribeBook(book.id)}
+                  className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition"
+                >
+                  <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>{book.transcribeActionLabel}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 3: AI INNOVATION LAB & MECHANIZED FARMING / BIOTECH MECHS   */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave32-innovation-mech-card"
+        className="rim-panel rounded-2xl border border-[#A799D6]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#272238] border border-[#A799D6]/50 flex items-center justify-center text-[#A799D6] shrink-0">
+              <Bot className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                AI Innovation Lab & Mechanized Farming / Biotech Mechs
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                {vm.innovationLab.epochLabel} · {vm.innovationLab.completedCount} Breakthroughs Completed · Mechs {vm.mechanizedFarming.activeMechsCount}/{vm.mechanizedFarming.maxMechsCap}
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`inline-flex items-center self-start sm:self-auto px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${
+              vm.mechanizedFarming.gridPowered
+                ? 'bg-[#172821] border border-[#71BD88]/45 text-[#9BE3B2]'
+                : 'bg-[#352817] border border-[#F1A543]/50 text-[#FFD08A]'
+            }`}
+          >
+            {vm.mechanizedFarming.gridPowered ? 'Grid Powered' : 'Grid Unpowered'}
+          </span>
+        </div>
+
+        {/* AI Innovation Lab Breakthroughs */}
+        <div
+          data-testid="wave32-innovation-lab-panel"
+          className="rounded-xl bg-[#161D24] border border-[#A799D6]/30 p-3 space-y-2 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#F1EDE2]">
+              <Sparkles className="w-3.5 h-3.5 text-[#A799D6] shrink-0" aria-hidden />
+              <span>Experimental AI Breakthroughs</span>
+            </div>
+            <span className="text-[11px] text-[#AEC0C1] rf-nums">
+              {vm.innovationLab.activeExperiments.length} Active · {vm.innovationLab.completedCount} Completed
+            </span>
+          </div>
+
+          {vm.innovationLab.activeExperiments.map((exp) => (
+            <div
+              key={exp.id}
+              data-testid={`wave32-active-exp-${exp.id}`}
+              className="rounded-lg bg-[#1F1C2D] border border-[#A799D6]/40 px-2.5 py-2 space-y-1"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="text-xs font-bold text-[#F1EDE2]">{exp.title}</span>
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#A799D6]/20 text-[#D4C9F5] rf-nums">
+                  {exp.progressDays}/{exp.requiredDays}d ({exp.progressPct}%)
+                </span>
+              </div>
+              <div className="text-[11px] text-[#AEC0C1]">
+                Led by <strong className="text-[#F1EDE2]">{exp.proposerName}</strong> ({exp.domainLabel}) · {exp.outcomeSummary}
+              </div>
+            </div>
+          ))}
+
+          {/* Proposed Next Experimental AI Breakthrough */}
+          <div
+            data-testid="wave32-proposed-breakthrough"
+            className="rounded-lg bg-[#13191E] border border-white/10 px-2.5 py-2 space-y-1"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-[#F1EDE2]">
+                Proposed: {vm.innovationLab.proposedBreakthrough.title}
+              </span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#26363B] text-[#8EE1FA]">
+                {vm.innovationLab.proposedBreakthrough.domainLabel} · {vm.innovationLab.proposedBreakthrough.requiredDays}d
+              </span>
+            </div>
+            <p className="text-[11px] text-[#AEC0C1] leading-snug">
+              {vm.innovationLab.proposedBreakthrough.proposerName}: {vm.innovationLab.proposedBreakthrough.rationale}
+            </p>
+            <div className="text-[11px] text-[#9BE3B2] font-semibold">
+              Yield: {vm.innovationLab.proposedBreakthrough.outcomeSummary} · Cost: {vm.innovationLab.proposedBreakthrough.costSummary}
+            </div>
+          </div>
+        </div>
+
+        {/* Mechanized Farming: Auto-Irrigator & Agri-Harvester */}
+        <div className="space-y-2">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs">
+            <span className="font-bold text-[#F1EDE2]">
+              Mechanized Farming Rigs
+            </span>
+            <span className="text-[11px] text-[#AEC0C1] rf-nums">
+              Growth ×{vm.mechanizedFarming.output.cropGrowthSpeedMultiplier.toFixed(2)} · Auto-Harvest {vm.mechanizedFarming.output.totalAutoHarvestsPerDay}/day · Draw {vm.mechanizedFarming.output.totalPowerDrawW}W
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {vm.mechanizedFarming.agriUnits.map((unit) => (
+              <div
+                key={unit.id}
+                data-testid={`wave32-agri-unit-${unit.id}`}
+                className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 space-y-1 min-w-0"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-xs font-bold text-[#F1EDE2] break-words">{unit.name}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                      unit.operationalCount > 0 && unit.powered
+                        ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                        : unit.ready
+                          ? 'bg-[#65B5CE]/20 text-[#8EE1FA]'
+                          : 'bg-[#26363B] text-[#FFD08A]'
+                    }`}
+                  >
+                    {unit.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1]">{unit.effectSummary}</div>
+                <div className="text-[10px] text-[#9EB4B5] rf-nums">
+                  Assembly: {unit.assemblyDays.toFixed(1)}d · Cost: {unit.costSummary}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Biotech Mech Gestator: Agrihand / Lifter / Constructoid */}
+        <div
+          data-testid="wave32-mech-gestator-panel"
+          className="space-y-2"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs">
+            <span className="font-bold text-[#F1EDE2]">
+              Mech Gestator ({vm.mechanizedFarming.gestatorPowerDrawW}W) — Biotech Helper Mechs
+            </span>
+            <span className="text-[11px] text-[#AEC0C1] rf-nums">
+              {vm.mechanizedFarming.activeMechsCount} Active · {vm.mechanizedFarming.gestatingMechsCount} Gestating · Cap {vm.mechanizedFarming.maxMechsCap}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {vm.mechanizedFarming.mechs.map((mech) => (
+              <div
+                key={mech.kind}
+                data-testid={`wave32-mech-${mech.kind}`}
+                className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 space-y-1 min-w-0"
+              >
+                <div className="flex items-start justify-between gap-1.5">
+                  <span className="text-xs font-bold text-[#F1EDE2]">{mech.shortName}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                      mech.activeCount > 0
+                        ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                        : mech.ready
+                          ? 'bg-[#65B5CE]/20 text-[#8EE1FA]'
+                          : 'bg-[#26363B] text-[#AEC0C1]'
+                    }`}
+                  >
+                    {mech.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] leading-snug">{mech.roleSummary}</div>
+                <div className="text-[10px] text-[#9EB4B5] rf-nums">
+                  Gestation: {mech.gestationDays.toFixed(1)}d · {mech.rechargePowerW}W · {mech.costSummary}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+};
+
+
+function getTechName(id: TechId): string {
+  return TECH_TREE.find((t) => t.id === id)?.name ?? id;
+}

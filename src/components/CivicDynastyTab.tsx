@@ -239,6 +239,60 @@ import {
   type DeepTechId,
   type TechEra,
 } from '../game/systems/deepTechTree';
+import {
+  assignMilitaryDefenseCorps,
+  COLONY_CREED_LABELS,
+  createInitialGovernmentCivilWarState,
+  DICTATORSHIP_LOW_LEGITIMACY_THRESHOLD,
+  DICTATORSHIP_SEIZURE_DRIFT,
+  getCreedFriction,
+  GOVERNMENT_REGIMES,
+  MILITARY_GUARD_POP_RATIO,
+  resolveCivilWar,
+  type CivilWarResolution,
+  type ColonyCreedId,
+  type ConflictStageId,
+  type DefenseAlertMode,
+  type DefenseCorpsCandidate,
+  type GovernmentCivilWarState,
+  type GovernmentRegimeId,
+  type InternalFaction,
+  type TaxOrRationPolicy,
+} from '../game/systems/governmentCivilWar';
+import {
+  adoptCompanionPet,
+  CIVIC_LANDMARK_BLUEPRINTS,
+  computeColonyPetBonuses,
+  createMayorPetsCivState,
+  fundCivicLandmarkOrder,
+  getCivicLandmarkBlueprint,
+  getPetPrimarySkillValue,
+  getPetSkillTierLabel,
+  MAX_COMPANION_PETS,
+  PET_ADOPTION_RAW_FOOD_COST,
+  PET_SPECIES_SPECS,
+  planMayorAndCivicLandmarks,
+  type CivicLandmarkId,
+  type CivicMaterialCost,
+  type ColonyPetBonuses,
+  type CompanionPet,
+  type EngagedCoupleSnapshot,
+  type MayorPetsCivState,
+  type PetSpeciesId,
+} from '../game/systems/mayorPetsAndCivDrive';
+import {
+  assignHorseMount,
+  attemptTameHorseFromResources,
+  countTamedHorses,
+  dismountHorse,
+  HORSE_MIN_RIDEABLE_HEALTH,
+  HORSE_TAME_RAW_FOOD_COST,
+  MAX_HORSE_HERD_CAP,
+  MOUNTED_CARAVAN_SPEED_MULTIPLIER,
+  MOUNTED_MAP_SPEED_MULTIPLIER,
+  type HorseCoat,
+  type HorseRecord,
+} from '../game/systems/frontierTransport';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -480,6 +534,10 @@ export interface ColonyBionicsRuntimeState {
   surgeryCount: number;
 }
 
+export interface FrontierTransportUiSlice {
+  horses?: HorseRecord[];
+}
+
 type StateWithOptionalDepth = GameState & {
   civicSystems14?: CivicSystems14State;
   signatureStories16?: SignatureStories16State;
@@ -490,6 +548,14 @@ type StateWithOptionalDepth = GameState & {
   domesticEconomy?: DomesticEconomyState;
   colonyBionics?: ColonyBionicsRuntimeState;
   deepTechUnlocked?: DeepTechId[];
+  governmentCivilWar?: GovernmentCivilWarState;
+  mayorPetsCiv?: MayorPetsCivState;
+  frontierTransport?: FrontierTransportUiSlice;
+  livingExpansion?: {
+    governmentCivilWar?: GovernmentCivilWarState;
+    mayorPetsCiv?: MayorPetsCivState;
+    frontierTransport?: FrontierTransportUiSlice;
+  };
 };
 
 const DYNASTY_PHASE_ORDER: ReadonlyArray<{ id: DynastyPhaseId; label: string }> = [
@@ -5858,6 +5924,1149 @@ export function installImplantSurgeryAction(
   };
 }
 
+// ============================================================================
+// WAVE 32: GOVERNMENT / REGIMES / CIVIL WAR & COMPANION PETS / STABLE / LANDMARKS
+// ============================================================================
+
+const WAVE32_TAX_POLICY_LABELS: Readonly<Record<TaxOrRationPolicy, string>> = {
+  balanced_tithe: 'Balanced Tithe',
+  generous_commons: 'Generous Commons',
+  war_rationing: 'War Rationing',
+  heavy_extraction: 'Heavy Extraction',
+  sacred_tithe: 'Sacred Tithe',
+  algorithmic_quota: 'Algorithmic Quota',
+};
+
+const WAVE32_CONFLICT_STAGE_LABELS: Readonly<Record<ConflictStageId, string>> = {
+  calm: 'Calm',
+  heated_debates: 'Heated Debates',
+  sectarian_clash: 'Sectarian Clash',
+  civil_war: 'Open Civil War',
+};
+
+const WAVE32_DEFENSE_ALERT_LABELS: Readonly<Record<DefenseAlertMode, string>> = {
+  peacetime_patrol: 'Peacetime Patrol',
+  raid_first_response: 'Raid First Response',
+  civil_war_response: 'Civil War Response',
+  captive_escort: 'Captive Escort',
+};
+
+const WAVE32_HORSE_COAT_LABELS: Readonly<Record<HorseCoat, string>> = {
+  bay: 'Bay',
+  chestnut: 'Chestnut',
+  dapple_grey: 'Dapple Grey',
+  black_stallion: 'Black Stallion',
+  palomino: 'Palomino',
+};
+
+const WAVE32_PET_SPECIES_ORDER: readonly PetSpeciesId[] = [
+  'tracker_dog',
+  'hauling_husky',
+  'guard_mastiff',
+  'hearth_cat',
+];
+
+const WAVE32_PET_BENEFIT_BADGES: Readonly<Record<PetSpeciesId, string>> = {
+  tracker_dog: '+25% raid warning · +15% relics',
+  hauling_husky: 'Up to 12 depot hauls/day',
+  guard_mastiff: 'Bonded melee guard (11-24 dmg)',
+  hearth_cat: '-15% pantry spoilage · +5 mood',
+};
+
+const WAVE32_PET_NAME_POOLS: Readonly<Record<PetSpeciesId, readonly string[]>> = {
+  tracker_dog: ['Scout', 'Bramble', 'Kestrel', 'Flint', 'Rye', 'Beacon'],
+  hauling_husky: ['Tundra', 'Boreal', 'Sled', 'Frost', 'Drift', 'Glacier'],
+  guard_mastiff: ['Bastion', 'Ironjaw', 'Warden', 'Bulwark', 'Vanguard', 'Aegis'],
+  hearth_cat: ['Ember', 'Cinder', 'Mittens', 'Hearth', 'Clover', 'Saffron'],
+};
+
+const WAVE32_CIVIC_LANDMARK_ORDER: readonly CivicLandmarkId[] = [
+  'mayor_manor',
+  'council_hall',
+  'wedding_pavilion',
+];
+
+export interface Wave32RegimeCardViewModel {
+  regimeId: GovernmentRegimeId;
+  regimeName: string;
+  rulerTitle: string;
+  rulerName: string;
+  policyLabel: string;
+  regimeSummary: string;
+  publicLegitimacy: number;
+  dictatorshipDrift: number;
+  dictatorRiskLabel: 'Low' | 'Elevated' | 'Critical' | 'Seized';
+  emergencyPowersActive: boolean;
+  activeDecreesCount: number;
+  workSpeedPct: number;
+  researchSpeedPct: number;
+  militaryReadinessBonus: number;
+  defenseCaptainName: string;
+  guardCount: number;
+  targetGuardCount: number;
+  totalPopulation: number;
+  guardRatioLabel: string;
+  alertModeLabel: string;
+  readinessScore: number;
+  officialCreedId: ColonyCreedId;
+  officialCreedName: string;
+  rivalCultName: string;
+  creedFrictionScore: number;
+  creedTensionPct: number;
+  conflictStage: ConflictStageId;
+  conflictStageLabel: string;
+  civilWarActive: boolean;
+  rebelLeaderName: string | null;
+  activeDemands: string[];
+  factionCount: number;
+  factions: Array<{
+    id: string;
+    name: string;
+    leaderName: string;
+    memberCount: number;
+    grievance: number;
+    radicalization: number;
+    demand: string;
+  }>;
+  exiledLeadersCount: number;
+  canEnactToleranceCharter: boolean;
+  toleranceCharterHint: string;
+  canExileRebelLeader: boolean;
+  exileRebelHint: string;
+  canArmedSuppression: boolean;
+  armedSuppressionHint: string;
+  canReorganizeDefenseCorps: boolean;
+  campaignEnded: boolean;
+}
+
+export interface Wave32PetSpeciesOptionViewModel {
+  species: PetSpeciesId;
+  name: string;
+  roleTitle: string;
+  benefitBadge: string;
+  description: string;
+  dailyUpkeepLabel: string;
+  adoptCostRawFood: number;
+  ownedCount: number;
+  canAdopt: boolean;
+  blockedReason: string | null;
+}
+
+export interface Wave32OwnedPetViewModel {
+  id: string;
+  name: string;
+  species: PetSpeciesId;
+  speciesName: string;
+  bondedMasterName: string | null;
+  primarySkillTier: string;
+  primarySkillValue: number;
+  hp: number;
+  maxHp: number;
+  fedToday: boolean;
+}
+
+export interface Wave32HorseItemViewModel {
+  id: string;
+  name: string;
+  coatLabel: string;
+  tamed: boolean;
+  tameProgress: number;
+  health: number;
+  riderName: string | null;
+  stabled: boolean;
+  canTame: boolean;
+  tameBlockedReason: string | null;
+  canMount: boolean;
+  canDismount: boolean;
+}
+
+export interface Wave32CivicLandmarkViewModel {
+  id: CivicLandmarkId;
+  name: string;
+  shortName: string;
+  dimensionsLabel: string;
+  status: 'built' | 'queued' | 'planned' | 'locked';
+  statusLabel: string;
+  prestigeBonus: number;
+  beautyBonus: number;
+  costLabel: string;
+  canFund: boolean;
+  fundBlockedReason: string | null;
+  reason: string;
+}
+
+export interface Wave32PetsStableLandmarksViewModel {
+  livingPetCount: number;
+  maxPetCap: number;
+  rawFoodStock: number;
+  dailyPetUpkeepRawFood: number;
+  bonuses: ColonyPetBonuses;
+  speciesOptions: Wave32PetSpeciesOptionViewModel[];
+  ownedPets: Wave32OwnedPetViewModel[];
+  totalHorseCount: number;
+  maxHorseCap: number;
+  wildHorseCount: number;
+  tamedHorseCount: number;
+  mountedRiderCount: number;
+  mountedMapSpeedLabel: string;
+  mountedCaravanSpeedLabel: string;
+  horseTameCostRawFood: number;
+  horses: Wave32HorseItemViewModel[];
+  nextWildHorseId: string | null;
+  canTameNextWildHorse: boolean;
+  tameNextWildHorseBlockedReason: string | null;
+  builtLandmarkCount: number;
+  totalLandmarkCount: number;
+  landmarks: Wave32CivicLandmarkViewModel[];
+  landmarksSummary: string;
+  campaignEnded: boolean;
+}
+
+export interface Wave32RegimesAndPetsViewModel {
+  government: Wave32RegimeCardViewModel;
+  petsAndLandmarks: Wave32PetsStableLandmarksViewModel;
+}
+
+function formatWave32MaterialCost(cost: CivicMaterialCost): string {
+  const parts: string[] = [];
+  if (cost.wood > 0) parts.push(`${cost.wood} Wood`);
+  if (cost.stone > 0) parts.push(`${cost.stone} Stone`);
+  if (cost.steel > 0) parts.push(`${cost.steel} Steel`);
+  if (cost.component > 0) parts.push(`${cost.component} Components`);
+  if (cost.silver > 0) parts.push(`${cost.silver} Silver`);
+  return parts.length > 0 ? parts.join(' · ') : 'No materials required';
+}
+
+function resolveWave32OfficialCreed(s: StateWithOptionalDepth): ColonyCreedId {
+  const creed = s.ideoligionFaith?.colonyCreed;
+  if (
+    creed === 'church_of_dawn' ||
+    creed === 'wilderness_pact' ||
+    creed === 'iron_vanguard' ||
+    creed === 'church_of_singularity' ||
+    creed === 'archon_logic_creed'
+  ) {
+    return creed;
+  }
+  return 'church_of_dawn';
+}
+
+function buildDefenseCandidatesFromState(
+  s: StateWithOptionalDepth,
+  rulerPawnId: string | null
+): DefenseCorpsCandidate[] {
+  const living = getLivingColonyPawns(s);
+  return living.map((p) => {
+    const weaponTier =
+      p.weapon === 'charge_rifle'
+        ? 4
+        : p.weapon === 'rifle'
+          ? 3
+          : p.weapon === 'smg' || p.weapon === 'pistol'
+            ? 2
+            : 1;
+    return {
+      id: p.id,
+      name: sanitizeDepthUiText(p.name, 'Colonist'),
+      shooting: Number.isFinite(p.skills?.shooting) ? p.skills.shooting : 4,
+      melee: Number.isFinite(p.skills?.melee) ? p.skills.melee : 4,
+      leadership: Number.isFinite(p.skills?.intellectual) ? p.skills.intellectual : 4,
+      weaponTier,
+      hasArmor: Boolean(p.hasArmor),
+      healthy: !p.dead && !p.downed && p.hp >= Math.max(25, p.maxHp * 0.45),
+      downed: Boolean(p.downed),
+      dead: Boolean(p.dead),
+      isYouth: Boolean(p.isYouth),
+      isRuler: rulerPawnId !== null && p.id === rulerPawnId,
+      loyalty: Number.isFinite(p.mood) ? Math.max(0, Math.min(100, Math.round(p.mood))) : 65,
+    };
+  });
+}
+
+function readReadOnlyGovernmentState(s: StateWithOptionalDepth): GovernmentCivilWarState {
+  const existing = s.livingExpansion?.governmentCivilWar ?? s.governmentCivilWar;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  if (existing && existing.version === 1 && existing.government) {
+    return existing;
+  }
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined, steward: undefined };
+  const ruler = office.mayor ?? office.steward ?? null;
+  const initial = createInitialGovernmentCivilWarState({
+    regime: 'communal_collective',
+    rulerPawnId: ruler?.id ?? null,
+    rulerName: ruler ? sanitizeDepthUiText(ruler.name, 'Acting Steward') : null,
+    officialCreedId: resolveWave32OfficialCreed(s),
+    day: safeDay,
+  });
+  const candidates = buildDefenseCandidatesFromState(s, initial.government.rulerPawnId);
+  const corpsRes = assignMilitaryDefenseCorps({
+    colonists: candidates,
+    day: safeDay,
+    regime: initial.government.regime,
+  });
+  return {
+    ...initial,
+    defenseCorps: corpsRes.corps,
+  };
+}
+
+function ensureMutableGovernmentState(s: StateWithOptionalDepth): GovernmentCivilWarState {
+  if (s.livingExpansion?.governmentCivilWar && s.livingExpansion.governmentCivilWar.version === 1) {
+    return s.livingExpansion.governmentCivilWar;
+  }
+  if (!s.governmentCivilWar || s.governmentCivilWar.version !== 1) {
+    const base = readReadOnlyGovernmentState(s);
+    s.governmentCivilWar = {
+      ...base,
+      government: {
+        ...base.government,
+        activeDecrees: base.government.activeDecrees.map((d) => ({ ...d })),
+        civilWar: base.government.civilWar ? { ...base.government.civilWar } : null,
+      },
+      factions: base.factions.map((f) => ({ ...f, memberPawnIds: [...f.memberPawnIds] })),
+      defenseCorps: {
+        ...base.defenseCorps,
+        guards: base.defenseCorps.guards.map((g) => ({ ...g })),
+      },
+      exiledLeaders: base.exiledLeaders.map((e) => ({ ...e })),
+      chronicle: base.chronicle.map((c) => ({ ...c })),
+      mindFeed: base.mindFeed.map((m) => ({ ...m })),
+    };
+  }
+  return s.governmentCivilWar;
+}
+
+function readReadOnlyMayorPetsState(s: StateWithOptionalDepth): MayorPetsCivState {
+  const existing = s.livingExpansion?.mayorPetsCiv ?? s.mayorPetsCiv;
+  if (existing && existing.version === 1) {
+    return existing;
+  }
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined, steward: undefined };
+  return createMayorPetsCivState({
+    mayorId: office.mayor?.id ?? null,
+    mayorName: office.mayor ? sanitizeDepthUiText(office.mayor.name, 'Elected Mayor') : null,
+  });
+}
+
+function ensureMutableMayorPetsState(s: StateWithOptionalDepth): MayorPetsCivState {
+  if (s.livingExpansion?.mayorPetsCiv && s.livingExpansion.mayorPetsCiv.version === 1) {
+    return s.livingExpansion.mayorPetsCiv;
+  }
+  if (!s.mayorPetsCiv || s.mayorPetsCiv.version !== 1) {
+    const base = readReadOnlyMayorPetsState(s);
+    s.mayorPetsCiv = {
+      ...base,
+      builtLandmarks: [...base.builtLandmarks],
+      pendingLandmarks: [...base.pendingLandmarks],
+      weddings: base.weddings.map((w) => ({ ...w })),
+      pets: base.pets.map((p) => ({ ...p })),
+      petGrief: base.petGrief.map((g) => ({ ...g })),
+      daughterColonies: base.daughterColonies.map((d) => ({ ...d })),
+      activeDispatches: base.activeDispatches.map((a) => ({ ...a })),
+      chronicle: base.chronicle.map((c) => ({ ...c })),
+    };
+  }
+  return s.mayorPetsCiv;
+}
+
+function readReadOnlyHorses(s: StateWithOptionalDepth): readonly HorseRecord[] {
+  const raw = s.livingExpansion?.frontierTransport?.horses ?? s.frontierTransport?.horses;
+  return Array.isArray(raw) ? raw : [];
+}
+
+function ensureMutableHorses(s: StateWithOptionalDepth): HorseRecord[] {
+  if (Array.isArray(s.livingExpansion?.frontierTransport?.horses)) {
+    return s.livingExpansion!.frontierTransport!.horses!;
+  }
+  if (!s.frontierTransport) {
+    s.frontierTransport = { horses: [] };
+  }
+  if (!Array.isArray(s.frontierTransport.horses)) {
+    s.frontierTransport.horses = [];
+  }
+  return s.frontierTransport.horses;
+}
+
+function extractEngagedCouplesReadOnly(s: StateWithOptionalDepth): EngagedCoupleSnapshot[] {
+  const couples: EngagedCoupleSnapshot[] = [];
+  const seen = new Set<string>();
+  const living = getLivingColonyPawns(s);
+  const relMatrix = s.relationships ?? {};
+  for (const pawn of living) {
+    const edges = relMatrix[pawn.id] ?? {};
+    for (const [otherId, edge] of Object.entries(edges)) {
+      if (!edge || otherId === pawn.id) continue;
+      const isEngagedOrLover = edge.status === 'lover' || (edge.status !== 'spouse' && edge.opinion >= 75);
+      if (!isEngagedOrLover) continue;
+      const partner = living.find((p) => p.id === otherId);
+      if (!partner) continue;
+      const pairKey = [pawn.id, partner.id].sort().join('::');
+      if (seen.has(pairKey)) continue;
+      seen.add(pairKey);
+      couples.push({
+        partnerAId: pawn.id,
+        partnerAName: sanitizeDepthUiText(pawn.name, 'Colonist'),
+        partnerBId: partner.id,
+        partnerBName: sanitizeDepthUiText(partner.name, 'Colonist'),
+        alreadyMarried: edge.status === 'spouse',
+      });
+    }
+  }
+  return couples;
+}
+
+/**
+ * Pure zero-mutation Wave 32 view model for:
+ * 1) Government, Regimes, Military Defense Corps & Religious Civil War
+ * 2) Companion Pets (4 species), Wild Horse Stable & Civic Landmarks
+ */
+export function buildWave32RegimesAndPetsViewModel(state: GameState): Wave32RegimesAndPetsViewModel {
+  const s = (state ?? {}) as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const livingPawns = getLivingColonyPawns(s);
+
+  const rawFoodStock =
+    s.resources && Number.isFinite(s.resources.raw_food) ? Math.max(0, Math.floor(s.resources.raw_food)) : 0;
+  const resourcePool = {
+    wood: s.resources && Number.isFinite(s.resources.wood) ? Math.max(0, Math.floor(s.resources.wood)) : 0,
+    stone: s.resources && Number.isFinite(s.resources.stone) ? Math.max(0, Math.floor(s.resources.stone)) : 0,
+    steel: s.resources && Number.isFinite(s.resources.steel) ? Math.max(0, Math.floor(s.resources.steel)) : 0,
+    component:
+      s.resources && Number.isFinite(s.resources.component) ? Math.max(0, Math.floor(s.resources.component ?? 0)) : 0,
+    silver: s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0,
+    raw_food: rawFoodStock,
+    meal: s.resources && Number.isFinite(s.resources.meal) ? Math.max(0, Math.floor(s.resources.meal)) : 0,
+  };
+
+  // -------------------------------------------------------------------------
+  // 1. Government, Regimes, Military Defense Corps & Religious Civil War
+  // -------------------------------------------------------------------------
+  const govState = readReadOnlyGovernmentState(s);
+  const gov = govState.government;
+  const regimeDef = GOVERNMENT_REGIMES[gov.regime] ?? GOVERNMENT_REGIMES.communal_collective;
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined, steward: undefined };
+  const rulerName =
+    gov.rulerName?.trim()
+      ? sanitizeDepthUiText(gov.rulerName, 'Unassigned')
+      : office.mayor
+        ? sanitizeDepthUiText(office.mayor.name, 'Elected Mayor')
+        : office.steward
+          ? sanitizeDepthUiText(office.steward.name, 'Acting Steward')
+          : 'Council Assembly';
+
+  const dictatorshipDrift = Math.max(0, Math.min(DICTATORSHIP_SEIZURE_DRIFT, Math.round(gov.dictatorshipDrift)));
+  const publicLegitimacy = Math.max(0, Math.min(100, Math.round(gov.publicLegitimacy)));
+  const dictatorRiskLabel: Wave32RegimeCardViewModel['dictatorRiskLabel'] =
+    gov.regime === 'authoritarian_dictatorship'
+      ? 'Seized'
+      : dictatorshipDrift >= 75 || (gov.emergencyPowersActive && publicLegitimacy < DICTATORSHIP_LOW_LEGITIMACY_THRESHOLD)
+        ? 'Critical'
+        : dictatorshipDrift >= 35 || gov.emergencyPowersActive
+          ? 'Elevated'
+          : 'Low';
+
+  // Pure Defense Corps readout (if saved corps is empty while colonists exist, compute ephemeral preview)
+  const effectiveCorps =
+    govState.defenseCorps.totalPopulation > 0 || livingPawns.length === 0
+      ? govState.defenseCorps
+      : assignMilitaryDefenseCorps({
+          colonists: buildDefenseCandidatesFromState(s, gov.rulerPawnId),
+          day: safeDay,
+          regime: gov.regime,
+          civilWarActive: Boolean(gov.civilWar && !gov.civilWar.resolved && gov.civilWar.stage === 'civil_war'),
+        }).corps;
+
+  const totalPop = effectiveCorps.totalPopulation || livingPawns.length;
+  const guardCount = effectiveCorps.guards.length;
+  const targetGuardCount = effectiveCorps.targetGuardCount;
+  const defenseCaptainName = effectiveCorps.captainName
+    ? sanitizeDepthUiText(effectiveCorps.captainName, 'Unassigned')
+    : 'Unassigned';
+
+  const officialCreedId: ColonyCreedId = gov.officialCreedId ?? resolveWave32OfficialCreed(s);
+  const officialCreedName = COLONY_CREED_LABELS[officialCreedId] ?? 'Church of Dawn';
+  const rivalCreedId: ColonyCreedId =
+    officialCreedId === 'church_of_singularity' ? 'church_of_dawn' : 'church_of_singularity';
+  const rivalCultName = COLONY_CREED_LABELS[rivalCreedId] ?? 'Church of the Singularity AI Cult';
+  const creedFrictionScore = getCreedFriction(officialCreedId, rivalCreedId);
+
+  const activeCivilWar = gov.civilWar && !gov.civilWar.resolved ? gov.civilWar : null;
+  const conflictStage: ConflictStageId = activeCivilWar?.stage ?? 'calm';
+  const factionsList = govState.factions ?? [];
+  const maxFactionGrievance = factionsList.reduce(
+    (mx, f) => Math.max(mx, Math.round(f.grievance ?? 0), Math.round(f.radicalization ?? 0)),
+    0
+  );
+  const creedTensionPct = activeCivilWar
+    ? Math.max(0, Math.min(100, Math.round(activeCivilWar.tension)))
+    : Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(Math.max(maxFactionGrievance, Math.round((creedFrictionScore - 0.5) * 18)))
+        )
+      );
+
+  const hasCrisisOrDrift =
+    Boolean(activeCivilWar) ||
+    factionsList.some((f) => f.grievance >= 20 || f.radicalization >= 20) ||
+    dictatorshipDrift > 0 ||
+    gov.emergencyPowersActive ||
+    gov.regime !== 'frontier_republic';
+
+  const canEnactToleranceCharter = !campaignEnded && hasCrisisOrDrift;
+  const toleranceCharterHint = campaignEnded
+    ? 'Campaign has ended.'
+    : activeCivilWar
+      ? 'Ends the conflict peacefully and establishes a Frontier Republic.'
+      : hasCrisisOrDrift
+        ? 'Reduces dictator drift, lifts legitimacy, and affirms civic tolerance.'
+        : 'Colony is already a stable Frontier Republic with zero drift.';
+
+  const hasRebelTarget = Boolean(activeCivilWar || factionsList.length > 0);
+  const canExileRebelLeader = !campaignEnded && hasRebelTarget;
+  const exileRebelHint = campaignEnded
+    ? 'Campaign has ended.'
+    : hasRebelTarget
+      ? 'Banishes the faction leader from the colony (may return as a frontier rival).'
+      : 'No active dissident faction leader to exile.';
+
+  const canArmedSuppression =
+    !campaignEnded && Boolean(activeCivilWar && (activeCivilWar.stage === 'sectarian_clash' || activeCivilWar.stage === 'civil_war'));
+  const armedSuppressionHint = campaignEnded
+    ? 'Campaign has ended.'
+    : canArmedSuppression
+      ? 'Deploys the Defense Corps to crush barricades (risks casualties & legitimacy).'
+      : 'Only available during an active Sectarian Clash or Open Civil War.';
+
+  const governmentVm: Wave32RegimeCardViewModel = {
+    regimeId: gov.regime,
+    regimeName: regimeDef.name,
+    rulerTitle: regimeDef.rulerTitle,
+    rulerName,
+    policyLabel: WAVE32_TAX_POLICY_LABELS[gov.taxOrRationPolicy] ?? 'Balanced Tithe',
+    regimeSummary: regimeDef.summary,
+    publicLegitimacy,
+    dictatorshipDrift,
+    dictatorRiskLabel,
+    emergencyPowersActive: Boolean(gov.emergencyPowersActive),
+    activeDecreesCount: gov.activeDecrees.length,
+    workSpeedPct: Math.round(regimeDef.workSpeedMult * 100),
+    researchSpeedPct: Math.round(regimeDef.researchMult * 100),
+    militaryReadinessBonus: regimeDef.militaryReadinessBonus,
+    defenseCaptainName,
+    guardCount,
+    targetGuardCount,
+    totalPopulation: totalPop,
+    guardRatioLabel: `${guardCount}/${targetGuardCount} guards (1:${MILITARY_GUARD_POP_RATIO} ratio)`,
+    alertModeLabel: WAVE32_DEFENSE_ALERT_LABELS[effectiveCorps.alertMode] ?? 'Peacetime Patrol',
+    readinessScore: Math.round(effectiveCorps.readinessScore),
+    officialCreedId,
+    officialCreedName,
+    rivalCultName,
+    creedFrictionScore,
+    creedTensionPct,
+    conflictStage,
+    conflictStageLabel: WAVE32_CONFLICT_STAGE_LABELS[conflictStage] ?? 'Calm',
+    civilWarActive: Boolean(activeCivilWar && activeCivilWar.stage === 'civil_war'),
+    rebelLeaderName: activeCivilWar?.rebelLeaderName
+      ? sanitizeDepthUiText(activeCivilWar.rebelLeaderName, 'Dissident Leader')
+      : factionsList[0]?.leaderName
+        ? sanitizeDepthUiText(factionsList[0].leaderName, 'Dissident Leader')
+        : null,
+    activeDemands: (activeCivilWar?.activeDemands ?? []).map((d) => sanitizeDepthUiText(d, 'Civic reform')).slice(0, 3),
+    factionCount: factionsList.length,
+    factions: factionsList.slice(0, 4).map((f) => ({
+      id: f.id,
+      name: sanitizeDepthUiText(f.name, 'Internal Faction'),
+      leaderName: sanitizeDepthUiText(f.leaderName, 'Leader'),
+      memberCount: f.memberPawnIds.length,
+      grievance: Math.round(f.grievance),
+      radicalization: Math.round(f.radicalization),
+      demand: sanitizeDepthUiText(f.demand, 'Civic concession'),
+    })),
+    exiledLeadersCount: govState.exiledLeaders.length,
+    canEnactToleranceCharter,
+    toleranceCharterHint,
+    canExileRebelLeader,
+    exileRebelHint,
+    canArmedSuppression,
+    armedSuppressionHint,
+    canReorganizeDefenseCorps: !campaignEnded && livingPawns.length > 0,
+    campaignEnded,
+  };
+
+  // -------------------------------------------------------------------------
+  // 2. Companion Pets, Horse Stable & Civic Landmarks
+  // -------------------------------------------------------------------------
+  const mayorPets = readReadOnlyMayorPetsState(s);
+  const livingPets = mayorPets.pets.filter((p) => p.alive);
+  const bonuses = computeColonyPetBonuses(mayorPets.pets, mayorPets.petGrief, safeDay);
+
+  const speciesOptions: Wave32PetSpeciesOptionViewModel[] = WAVE32_PET_SPECIES_ORDER.map((species) => {
+    const spec = PET_SPECIES_SPECS[species];
+    const ownedCount = livingPets.filter((p) => p.species === species).length;
+    let blockedReason: string | null = null;
+    if (campaignEnded) {
+      blockedReason = 'Campaign ended';
+    } else if (livingPets.length >= MAX_COMPANION_PETS) {
+      blockedReason = `Pet cap reached (${MAX_COMPANION_PETS}/${MAX_COMPANION_PETS})`;
+    } else if (rawFoodStock < PET_ADOPTION_RAW_FOOD_COST) {
+      blockedReason = `Need ${PET_ADOPTION_RAW_FOOD_COST} Raw Food`;
+    }
+    return {
+      species,
+      name: spec.name,
+      roleTitle: spec.roleTitle,
+      benefitBadge: WAVE32_PET_BENEFIT_BADGES[species],
+      description: spec.description,
+      dailyUpkeepLabel: `${spec.dailyRawFoodUpkeep} Raw Food/day`,
+      adoptCostRawFood: PET_ADOPTION_RAW_FOOD_COST,
+      ownedCount,
+      canAdopt: blockedReason === null,
+      blockedReason,
+    };
+  });
+
+  const ownedPets: Wave32OwnedPetViewModel[] = livingPets.slice(0, MAX_COMPANION_PETS).map((pet) => {
+    const spec = PET_SPECIES_SPECS[pet.species];
+    const skillVal = getPetPrimarySkillValue(pet);
+    return {
+      id: pet.id,
+      name: sanitizeDepthUiText(pet.name, spec.name),
+      species: pet.species,
+      speciesName: spec.name,
+      bondedMasterName: pet.bondedMasterName ? sanitizeDepthUiText(pet.bondedMasterName, 'Colonist') : null,
+      primarySkillTier: getPetSkillTierLabel(skillVal),
+      primarySkillValue: Math.round(skillVal),
+      hp: Math.round(pet.hp),
+      maxHp: Math.round(pet.maxHp),
+      fedToday: Boolean(pet.fedToday),
+    };
+  });
+
+  // Wild Horses & Mounted Riders
+  const herd = readReadOnlyHorses(s);
+  const tamedHorseCount = countTamedHorses(herd);
+  const wildHorses = herd.filter((h) => !h.tamed && h.health > 0);
+  const mountedRiderCount = herd.filter((h) => h.tamed && h.riderPawnId !== null).length;
+  const adultRiders = livingPawns.filter((p) => !p.isYouth && !p.downed);
+  const mountedPawnIds = new Set(herd.filter((h) => h.tamed && h.riderPawnId).map((h) => h.riderPawnId!));
+  const hasFreeRider = adultRiders.some((p) => !mountedPawnIds.has(p.id));
+
+  const horseItems: Wave32HorseItemViewModel[] = herd.slice(0, MAX_HORSE_HERD_CAP).map((h) => {
+    const riderName = h.riderPawnId ? sanitizeDepthUiText(resolvePawnName(s, h.riderPawnId), 'Rider') : null;
+    let tameBlockedReason: string | null = null;
+    if (campaignEnded) {
+      tameBlockedReason = 'Campaign ended';
+    } else if (h.tamed) {
+      tameBlockedReason = 'Already tamed';
+    } else if (h.health <= 0) {
+      tameBlockedReason = 'Incapacitated';
+    } else if (rawFoodStock < HORSE_TAME_RAW_FOOD_COST) {
+      tameBlockedReason = `Need ${HORSE_TAME_RAW_FOOD_COST} Raw Food`;
+    }
+    return {
+      id: h.id,
+      name: sanitizeDepthUiText(h.name, 'Frontier Horse'),
+      coatLabel: WAVE32_HORSE_COAT_LABELS[h.coat] ?? 'Bay',
+      tamed: Boolean(h.tamed),
+      tameProgress: Math.max(0, Math.min(100, Math.round(h.tameProgress))),
+      health: Math.max(0, Math.min(100, Math.round(h.health))),
+      riderName,
+      stabled: Boolean(h.stabled),
+      canTame: !h.tamed && tameBlockedReason === null,
+      tameBlockedReason,
+      canMount: !campaignEnded && h.tamed && h.health >= HORSE_MIN_RIDEABLE_HEALTH && !h.riderPawnId && hasFreeRider,
+      canDismount: !campaignEnded && h.tamed && Boolean(h.riderPawnId),
+    };
+  });
+
+  const nextWildHorse = wildHorses[0] ?? null;
+  const tameNextWildHorseBlockedReason = campaignEnded
+    ? 'Campaign ended'
+    : !nextWildHorse
+      ? 'No wild horses sighted'
+      : rawFoodStock < HORSE_TAME_RAW_FOOD_COST
+        ? `Need ${HORSE_TAME_RAW_FOOD_COST} Raw Food`
+        : null;
+
+  // Civic Landmarks (Mayor's Manor, Town Council Hall, Wedding Pavilion)
+  const mayorId = mayorPets.mayorId ?? office.mayor?.id ?? null;
+  const mayorName = mayorPets.mayorName ?? (office.mayor ? sanitizeDepthUiText(office.mayor.name, 'Mayor') : null);
+  const engagedCouples = extractEngagedCouplesReadOnly(s);
+  const landmarkPlan = planMayorAndCivicLandmarks({
+    day: safeDay,
+    population: livingPawns.length,
+    architectureTier: 2,
+    mayorId,
+    mayorName,
+    existingLandmarks: mayorPets.builtLandmarks,
+    pendingLandmarks: mayorPets.pendingLandmarks,
+    engagedCouples,
+    resources: resourcePool,
+  });
+
+  const orderById = new Map(landmarkPlan.orders.map((o) => [o.landmarkId, o]));
+  const builtSet = new Set<CivicLandmarkId>(mayorPets.builtLandmarks);
+  const pendingSet = new Set<CivicLandmarkId>(mayorPets.pendingLandmarks);
+
+  const landmarks: Wave32CivicLandmarkViewModel[] = WAVE32_CIVIC_LANDMARK_ORDER.map((id) => {
+    const order = orderById.get(id);
+    const bp = order?.blueprint ?? getCivicLandmarkBlueprint(id, 2) ?? CIVIC_LANDMARK_BLUEPRINTS[id];
+    const isBuilt = builtSet.has(id);
+    const isQueued = !isBuilt && pendingSet.has(id);
+    const isPlanned = !isBuilt && !isQueued && Boolean(order);
+
+    let status: Wave32CivicLandmarkViewModel['status'] = 'locked';
+    let statusLabel = 'Milestone Locked';
+    let reason =
+      id === 'mayor_manor'
+        ? 'Unlocks once a Mayor is elected.'
+        : id === 'council_hall'
+          ? 'Unlocks at 5+ colonists.'
+          : 'Unlocks when a bonded couple becomes engaged.';
+
+    if (isBuilt) {
+      status = 'built';
+      statusLabel = 'Built';
+      reason = bp.purpose;
+    } else if (isQueued) {
+      status = 'queued';
+      statusLabel = 'Funded & Queued';
+      reason = 'Materials funded; builders will raise this landmark.';
+    } else if (isPlanned && order) {
+      status = 'planned';
+      statusLabel = order.affordable ? 'Ready to Fund' : 'Awaiting Materials';
+      reason = sanitizeDepthUiText(order.reason, bp.purpose);
+    }
+
+    const canFund = !campaignEnded && isPlanned && Boolean(order?.affordable);
+    const fundBlockedReason = campaignEnded
+      ? 'Campaign ended'
+      : isBuilt
+        ? 'Already built'
+        : isQueued
+          ? 'Already funded'
+          : !order
+            ? 'Milestone not yet met'
+            : !order.affordable
+              ? 'Insufficient materials'
+              : null;
+
+    return {
+      id,
+      name: bp.name,
+      shortName: bp.shortName,
+      dimensionsLabel: `${bp.width}x${bp.height}`,
+      status,
+      statusLabel,
+      prestigeBonus: bp.prestigeBonus,
+      beautyBonus: bp.beautyBonus,
+      costLabel: formatWave32MaterialCost(order?.materialCost ?? bp.materialCost),
+      canFund,
+      fundBlockedReason,
+      reason,
+    };
+  });
+
+  const petsAndLandmarksVm: Wave32PetsStableLandmarksViewModel = {
+    livingPetCount: livingPets.length,
+    maxPetCap: MAX_COMPANION_PETS,
+    rawFoodStock,
+    dailyPetUpkeepRawFood: bonuses.dailyRawFoodUpkeep,
+    bonuses,
+    speciesOptions,
+    ownedPets,
+    totalHorseCount: herd.length,
+    maxHorseCap: MAX_HORSE_HERD_CAP,
+    wildHorseCount: wildHorses.length,
+    tamedHorseCount,
+    mountedRiderCount,
+    mountedMapSpeedLabel: `${MOUNTED_MAP_SPEED_MULTIPLIER.toFixed(2)}x map`,
+    mountedCaravanSpeedLabel: `${MOUNTED_CARAVAN_SPEED_MULTIPLIER.toFixed(2)}x caravan`,
+    horseTameCostRawFood: HORSE_TAME_RAW_FOOD_COST,
+    horses: horseItems,
+    nextWildHorseId: nextWildHorse?.id ?? null,
+    canTameNextWildHorse: tameNextWildHorseBlockedReason === null,
+    tameNextWildHorseBlockedReason,
+    builtLandmarkCount: mayorPets.builtLandmarks.length,
+    totalLandmarkCount: WAVE32_CIVIC_LANDMARK_ORDER.length,
+    landmarks,
+    landmarksSummary: sanitizeDepthUiText(landmarkPlan.summary, 'Civic landmarks evaluated.'),
+    campaignEnded,
+  };
+
+  return {
+    government: governmentVm,
+    petsAndLandmarks: petsAndLandmarksVm,
+  };
+}
+
+/**
+ * 1-tap Charter of Tolerance / Civil War resolution action.
+ * Uses pure `resolveCivilWar` when a conflict/faction exists, or affirms civic charter in peacetime.
+ */
+export function resolveColonyCivilWarAction(
+  state: GameState,
+  resolution: CivilWarResolution
+): {
+  ok: boolean;
+  newRegime?: GovernmentRegimeId;
+  exiledLeaderName?: string | null;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot alter colony governance after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const govState = ensureMutableGovernmentState(s);
+  const activeCivilWar = govState.government.civilWar && !govState.government.civilWar.resolved
+    ? govState.government.civilWar
+    : null;
+
+  if (resolution === 'armed_suppression') {
+    if (!activeCivilWar || (activeCivilWar.stage !== 'sectarian_clash' && activeCivilWar.stage !== 'civil_war')) {
+      return { ok: false, message: 'Armed suppression is only available during an active clash or civil war.' };
+    }
+  }
+  if (resolution === 'exile_rebel_leader' && !activeCivilWar && govState.factions.length === 0) {
+    return { ok: false, message: 'No active dissident leader to exile.' };
+  }
+
+  if (activeCivilWar || govState.factions.length > 0) {
+    const res = resolveCivilWar({
+      government: govState.government,
+      factions: govState.factions,
+      resolution,
+      day: safeDay,
+      hour: Math.floor(s.hour || 12),
+      colonyName: s.colonyName || 'RimFront Colony',
+      defenseCorps: govState.defenseCorps,
+      seed: (s.mapSeed ?? 1337) + safeDay * 71,
+    });
+    govState.government = res.government;
+    govState.factions = res.factions;
+    if (res.exiledLeaderProfile) {
+      govState.exiledLeaders = [...govState.exiledLeaders, res.exiledLeaderProfile].slice(-6);
+    }
+    const headline = res.chronicle[0]?.headline;
+    return {
+      ok: true,
+      newRegime: res.newRegime,
+      exiledLeaderName: res.exiledLeaderProfile?.name ?? null,
+      message: sanitizeDepthUiText(
+        headline,
+        `Resolved crisis via ${resolution === 'charter_of_tolerance' ? 'Charter of Tolerance' : resolution === 'exile_rebel_leader' ? 'Exile of Rebel Leader' : resolution === 'armed_suppression' ? 'Armed Suppression' : 'Regime Transition'}.`
+      ),
+    };
+  }
+
+  // Peacetime Charter of Tolerance affirmation: lowers Dictator drift and affirms Frontier Republic
+  if (resolution === 'charter_of_tolerance') {
+    const gov = govState.government;
+    const changed =
+      gov.regime !== 'frontier_republic' ||
+      gov.dictatorshipDrift > 0 ||
+      gov.emergencyPowersActive;
+    if (!changed) {
+      return {
+        ok: false,
+        newRegime: gov.regime,
+        message: 'Frontier Republic already operates under a stable Charter of Tolerance.',
+      };
+    }
+    gov.formerRegime = gov.regime !== 'frontier_republic' ? gov.regime : gov.formerRegime;
+    gov.regime = 'frontier_republic';
+    gov.emergencyPowersActive = false;
+    gov.dictatorshipDrift = Math.max(0, gov.dictatorshipDrift - 25);
+    gov.publicLegitimacy = Math.min(96, gov.publicLegitimacy + 10);
+    gov.taxOrRationPolicy = 'balanced_tithe';
+    gov.activeDecrees = [];
+    return {
+      ok: true,
+      newRegime: gov.regime,
+      message: `Enacted Charter of Tolerance: Frontier Republic affirmed (Legitimacy ${gov.publicLegitimacy}%, Dictator drift ${gov.dictatorshipDrift}%).`,
+    };
+  }
+
+  return { ok: false, message: 'No active civil conflict requires this resolution.' };
+}
+
+/**
+ * 1-tap Military Defense Corps muster using pure `assignMilitaryDefenseCorps`.
+ */
+export function reorganizeDefenseCorpsAction(state: GameState): {
+  ok: boolean;
+  captainName?: string | null;
+  guardCount?: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot reorganize the Defense Corps after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const living = getLivingColonyPawns(s);
+  if (living.length === 0) {
+    return { ok: false, message: 'No healthy colonists available for the Military Defense Corps.' };
+  }
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const govState = ensureMutableGovernmentState(s);
+  const candidates = buildDefenseCandidatesFromState(s, govState.government.rulerPawnId);
+  const res = assignMilitaryDefenseCorps({
+    colonists: candidates,
+    day: safeDay,
+    hour: Math.floor(s.hour || 8),
+    regime: govState.government.regime,
+    civilWarActive: Boolean(
+      govState.government.civilWar &&
+        !govState.government.civilWar.resolved &&
+        govState.government.civilWar.stage === 'civil_war'
+    ),
+    previousCaptainId: govState.defenseCorps.captainPawnId,
+  });
+  govState.defenseCorps = res.corps;
+  const cap = res.corps.captainName ? sanitizeDepthUiText(res.corps.captainName, 'Captain') : 'Unassigned';
+  return {
+    ok: true,
+    captainName: res.corps.captainName,
+    guardCount: res.corps.guards.length,
+    message: `Defense Corps mustered: ${res.corps.guards.length}/${res.corps.targetGuardCount} guards under Captain ${cap}.`,
+  };
+}
+
+/**
+ * Paid 1-tap companion pet adoption using pure `adoptCompanionPet`.
+ * Atomically debits real `PET_ADOPTION_RAW_FOOD_COST` (2 Raw Food) — zero freebies.
+ */
+export function adoptColonyPetAction(
+  state: GameState,
+  species: PetSpeciesId
+): {
+  ok: boolean;
+  petName?: string;
+  rawFoodSpent: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, rawFoodSpent: 0, message: 'Cannot adopt companion pets after the campaign ends.' };
+  }
+  const spec = PET_SPECIES_SPECS[species];
+  if (!spec) {
+    return { ok: false, rawFoodSpent: 0, message: 'Selected pet species is not recognized.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const mayorPets = ensureMutableMayorPetsState(s);
+  const pool = WAVE32_PET_NAME_POOLS[species];
+  const petName = pool[mayorPets.pets.length % pool.length] ?? spec.name;
+
+  const bondedIds = new Set(
+    mayorPets.pets.filter((p) => p.alive && p.bondedMasterId).map((p) => p.bondedMasterId!)
+  );
+  const living = getLivingColonyPawns(s);
+  const master = living.find((p) => !bondedIds.has(p.id)) ?? living[0] ?? null;
+
+  const res = adoptCompanionPet(
+    mayorPets.pets,
+    {
+      name: petName,
+      species,
+      bondedMasterId: master?.id ?? null,
+      bondedMasterName: master ? sanitizeDepthUiText(master.name, 'Colonist') : null,
+      day: safeDay,
+      seed: (s.mapSeed ?? 1337) + safeDay * 37 + mayorPets.pets.length * 17,
+    },
+    s.resources
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      rawFoodSpent: 0,
+      message: sanitizeDepthUiText(res.reason, `Unable to adopt ${spec.name}.`),
+    };
+  }
+
+  mayorPets.pets = res.pets;
+  if (res.remainingResources && typeof res.remainingResources.raw_food === 'number' && s.resources) {
+    s.resources.raw_food = res.remainingResources.raw_food;
+  }
+
+  return {
+    ok: true,
+    petName: res.pet?.name ?? petName,
+    rawFoodSpent: res.rawFoodSpent,
+    message: sanitizeDepthUiText(
+      res.reason,
+      `Adopted ${petName} (${spec.name}) for ${res.rawFoodSpent} Raw Food.`
+    ),
+  };
+}
+
+/**
+ * Paid 1-tap wild horse taming using pure `attemptTameHorseFromResources`.
+ * Debits real `HORSE_TAME_RAW_FOOD_COST` (4 Raw Food) — zero freebies.
+ */
+export function tameWildHorseAction(
+  state: GameState,
+  horseId?: string
+): {
+  ok: boolean;
+  horseName?: string;
+  tameProgress?: number;
+  newlyTamed?: boolean;
+  rawFoodSpent: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, rawFoodSpent: 0, message: 'Cannot tame horses after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const horses = ensureMutableHorses(s);
+  const target = horseId
+    ? horses.find((h) => h.id === horseId)
+    : horses.find((h) => !h.tamed && h.health > 0);
+
+  if (!target) {
+    return { ok: false, rawFoodSpent: 0, message: 'No wild horse available to tame right now.' };
+  }
+
+  const living = getLivingColonyPawns(s);
+  const bestHandlerSkill = living.reduce(
+    (best, p) => Math.max(best, Math.round(p.skills?.growing ?? 4), Math.round(p.skills?.medical ?? 4)),
+    5
+  );
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const seed = (s.mapSeed ?? 1337) + safeDay * 59 + Math.round(target.tameProgress);
+  const res = attemptTameHorseFromResources(target, bestHandlerSkill, s.resources, seed);
+
+  return {
+    ok: res.ok,
+    horseName: target.name,
+    tameProgress: res.tameProgress,
+    newlyTamed: res.newlyTamed,
+    rawFoodSpent: res.rawFoodSpent,
+    message: sanitizeDepthUiText(res.chronicleLine, res.ok ? `Taming ${target.name} progressed.` : 'Horse taming blocked.'),
+  };
+}
+
+/**
+ * 1-tap Mount / Dismount toggle using pure `assignHorseMount` / `dismountHorse`.
+ */
+export function toggleHorseMountAction(
+  state: GameState,
+  horseId: string,
+  pawnId?: string
+): {
+  ok: boolean;
+  mounted: boolean;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, mounted: false, message: 'Cannot change mounted riders after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const horses = ensureMutableHorses(s);
+  const target = horses.find((h) => h.id === horseId);
+  if (!target) {
+    return { ok: false, mounted: false, message: 'Horse not found in the colony stable.' };
+  }
+
+  if (target.riderPawnId) {
+    const prevName = sanitizeDepthUiText(resolvePawnName(s, target.riderPawnId), 'Rider');
+    const dis = dismountHorse(horses, target.riderPawnId, true);
+    return {
+      ok: dis.ok,
+      mounted: false,
+      message: dis.ok ? `${prevName} dismounted and stabled ${target.name}.` : 'Unable to dismount horse.',
+    };
+  }
+
+  const living = getLivingColonyPawns(s).filter((p) => !p.isYouth && !p.downed);
+  const mountedSet = new Set(horses.filter((h) => h.tamed && h.riderPawnId).map((h) => h.riderPawnId!));
+  const rider =
+    (pawnId ? living.find((p) => p.id === pawnId) : null) ??
+    living.find((p) => !mountedSet.has(p.id)) ??
+    null;
+
+  if (!rider) {
+    return { ok: false, mounted: false, message: 'No unmounted adult colonist is available to ride.' };
+  }
+
+  const res = assignHorseMount(horses, target.id, rider.id);
+  const riderName = sanitizeDepthUiText(rider.name, 'Rider');
+  return {
+    ok: res.ok,
+    mounted: res.ok,
+    message: res.ok
+      ? `${riderName} mounted ${target.name} (${MOUNTED_MAP_SPEED_MULTIPLIER.toFixed(2)}x map / ${MOUNTED_CARAVAN_SPEED_MULTIPLIER.toFixed(2)}x caravan).`
+      : sanitizeDepthUiText(res.chronicleLine, 'Unable to assign mount.'),
+  };
+}
+
+/**
+ * Paid 1-tap Civic Landmark blueprint funding using pure `planMayorAndCivicLandmarks` + `fundCivicLandmarkOrder`.
+ * Atomically debits real Wood/Stone/Steel/Components/Silver — zero freebies.
+ */
+export function fundCivicLandmarkAction(
+  state: GameState,
+  landmarkId: CivicLandmarkId
+): {
+  ok: boolean;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot fund civic landmarks after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const mayorPets = ensureMutableMayorPetsState(s);
+  const living = getLivingColonyPawns(s);
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined };
+
+  const plan = planMayorAndCivicLandmarks({
+    day: safeDay,
+    population: living.length,
+    architectureTier: 2,
+    mayorId: mayorPets.mayorId ?? office.mayor?.id ?? null,
+    mayorName: mayorPets.mayorName ?? office.mayor?.name ?? null,
+    existingLandmarks: mayorPets.builtLandmarks,
+    pendingLandmarks: mayorPets.pendingLandmarks,
+    engagedCouples: extractEngagedCouplesReadOnly(s),
+    resources: s.resources,
+  });
+
+  const order = plan.orders.find((o) => o.landmarkId === landmarkId);
+  if (!order) {
+    return { ok: false, message: 'This civic landmark is already funded, built, or not yet unlocked.' };
+  }
+
+  const funded = fundCivicLandmarkOrder(order, s.resources);
+  if (!funded.ok) {
+    return { ok: false, message: sanitizeDepthUiText(funded.reason, 'Insufficient materials to fund landmark.') };
+  }
+
+  if (typeof funded.remainingResources.wood === 'number') s.resources.wood = funded.remainingResources.wood;
+  if (typeof funded.remainingResources.stone === 'number') s.resources.stone = funded.remainingResources.stone;
+  if (typeof funded.remainingResources.steel === 'number') s.resources.steel = funded.remainingResources.steel;
+  if (typeof funded.remainingResources.component === 'number') {
+    s.resources.component = funded.remainingResources.component;
+  }
+  if (typeof funded.remainingResources.silver === 'number') s.resources.silver = funded.remainingResources.silver;
+
+  if (!mayorPets.pendingLandmarks.includes(landmarkId)) {
+    mayorPets.pendingLandmarks.push(landmarkId);
+  }
+
+  return {
+    ok: true,
+    message: sanitizeDepthUiText(funded.reason, `Funded ${order.blueprint.name}.`),
+  };
+}
+
 type DynastySubFilter =
   | 'all'
   | 'faith'
@@ -6118,9 +7327,14 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [familyFeedback, setFamilyFeedback] = useState<string | null>(null);
   const [ranchFeedback, setRanchFeedback] = useState<string | null>(null);
   const [captiveFeedback, setCaptiveFeedback] = useState<string | null>(null);
+  const [regimesOpen, setRegimesOpen] = useState(true);
+  const [petsLandmarksOpen, setPetsLandmarksOpen] = useState(true);
+  const [regimeFeedback, setRegimeFeedback] = useState<string | null>(null);
+  const [petsStableFeedback, setPetsStableFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
+  const regimesPetsVm = useMemo(() => buildWave32RegimesAndPetsViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -6139,6 +7353,9 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     depthVm.clinic.patients.find((p) => p.pawnId === activePatientId) ?? null;
 
   const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
+  const showRegimes = filter === 'all' || filter === 'politics' || filter === 'faith';
+  const showPetsAndLandmarks =
+    filter === 'all' || filter === 'civic' || filter === 'stories' || filter === 'dynasty';
   const showMarket = filter === 'all' || filter === 'market' || filter === 'civic' || filter === 'dynasty';
   const showClinic = filter === 'all' || filter === 'clinic' || filter === 'civic';
   const showInn = filter === 'all' || filter === 'inn';
@@ -6229,6 +7446,18 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyRegime = (message: string, ok: boolean) => {
+    setRegimeFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyPetsStable = (message: string, ok: boolean) => {
+    setPetsStableFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -6252,6 +7481,573 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* WAVE 32 CARD 1: GOVERNMENT, REGIMES & RELIGIOUS CIVIL WAR         */}
+      {/* ================================================================= */}
+      {showRegimes && (
+        <section className={cardCls} data-testid="government-regimes-civil-war-card">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <Scale size={18} className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">Government, Regimes &amp; Religious Civil War</span>
+            </h3>
+            <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="active-regime-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {regimesPetsVm.government.regimeName}
+              </span>
+              <button
+                type="button"
+                aria-expanded={regimesOpen}
+                aria-label={regimesOpen ? 'Collapse Government card' : 'Expand Government card'}
+                onClick={() => setRegimesOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0 disabled:text-slate-400"
+              >
+                {regimesOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+
+          {regimeFeedback && (
+            <div
+              role="status"
+              data-testid="regime-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{regimeFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setRegimeFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 disabled:text-slate-400"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {regimesOpen && (
+            <div className="space-y-2.5">
+              {/* Current Regime & Dictator Drift Risk */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className={subCardCls} data-testid="regime-overview-box">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <span className="text-xs font-bold text-[#F5EFE5] min-w-0 break-words">
+                      {regimesPetsVm.government.rulerTitle}: {regimesPetsVm.government.rulerName}
+                    </span>
+                    <span className="text-[11px] font-bold text-[#9BDFAC] rf-nums whitespace-nowrap shrink-0">
+                      Legitimacy {regimesPetsVm.government.publicLegitimacy}%
+                    </span>
+                  </div>
+                  <p className={hintCls}>{regimesPetsVm.government.regimeSummary}</p>
+                  <div className="flex flex-wrap gap-1.5 text-[11px] rf-nums">
+                    <span className="px-2 py-0.5 rounded bg-[#1A262B] text-[#DAE4E5]">
+                      Policy: {regimesPetsVm.government.policyLabel}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#1A262B] text-[#A1DCEB]">
+                      Work {regimesPetsVm.government.workSpeedPct}% · Research {regimesPetsVm.government.researchSpeedPct}%
+                    </span>
+                  </div>
+                </div>
+
+                <div className={subCardCls} data-testid="dictator-drift-box">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <span className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                      <AlertTriangle size={14} className="text-[#F49766] shrink-0" aria-hidden="true" />
+                      <span>Dictator Drift Risk</span>
+                    </span>
+                    <span
+                      data-testid="dictator-risk-badge"
+                      className={
+                        'px-2 py-0.5 rounded text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                        (regimesPetsVm.government.dictatorRiskLabel === 'Seized' ||
+                        regimesPetsVm.government.dictatorRiskLabel === 'Critical'
+                          ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                          : regimesPetsVm.government.dictatorRiskLabel === 'Elevated'
+                            ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                            : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                      }
+                    >
+                      {regimesPetsVm.government.dictatorRiskLabel} · {regimesPetsVm.government.dictatorshipDrift}%
+                    </span>
+                  </div>
+                  <div
+                    className="h-2 w-full rounded-full bg-[#1C2A2F] overflow-hidden"
+                    role="progressbar"
+                    aria-label="Dictator drift risk"
+                    aria-valuenow={regimesPetsVm.government.dictatorshipDrift}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className={
+                        'h-full transition-all ' +
+                        (regimesPetsVm.government.dictatorshipDrift >= 75
+                          ? 'bg-[#E06A60]'
+                          : regimesPetsVm.government.dictatorshipDrift >= 35
+                            ? 'bg-[#E8AD55]'
+                            : 'bg-[#71BD88]')
+                      }
+                      style={{ width: `${regimesPetsVm.government.dictatorshipDrift}%` }}
+                    />
+                  </div>
+                  <p className={hintCls}>
+                    Emergency Powers:{' '}
+                    <strong className="text-[#F1EDE2]">
+                      {regimesPetsVm.government.emergencyPowersActive ? 'Active' : 'Inactive'}
+                    </strong>{' '}
+                    · Active Decrees:{' '}
+                    <strong className="text-[#F1EDE2] rf-nums">{regimesPetsVm.government.activeDecreesCount}</strong>
+                  </p>
+                </div>
+              </div>
+
+              {/* Military Defense Corps Captain & 1:4 Ratio */}
+              <div className={subCardCls} data-testid="defense-corps-box">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                      <Shield size={14} className="text-[#65B5CE] shrink-0" aria-hidden="true" />
+                      <span>Military Defense Corps</span>
+                    </div>
+                    <p className="text-xs text-[#DAE4E5] break-words" data-testid="defense-corps-readout">
+                      Captain of the Guard:{' '}
+                      <strong className="text-[#FFCA80]">{regimesPetsVm.government.defenseCaptainName}</strong> ·{' '}
+                      <span className="rf-nums">{regimesPetsVm.government.guardRatioLabel}</span>
+                    </p>
+                    <p className={hintCls}>
+                      Alert: <strong className="text-[#F1EDE2]">{regimesPetsVm.government.alertModeLabel}</strong> ·
+                      Readiness <strong className="text-[#A1DCEB] rf-nums">{regimesPetsVm.government.readinessScore}/100</strong>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="reorganize-defense-corps-btn"
+                    disabled={!regimesPetsVm.government.canReorganizeDefenseCorps}
+                    onClick={() => {
+                      const res = reorganizeDefenseCorpsAction(s);
+                      notifyRegime(res.message, res.ok);
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50 disabled:text-slate-400"
+                  >
+                    Muster Defense Corps
+                  </button>
+                </div>
+              </div>
+
+              {/* Church of Dawn vs Singularity AI Cult Tension & Civil War */}
+              <div className={subCardCls} data-testid="sectarian-tension-box">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <span className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0 break-words">
+                    <Flame size={14} className="text-[#F49766] shrink-0" aria-hidden="true" />
+                    <span>
+                      {regimesPetsVm.government.officialCreedName} vs {regimesPetsVm.government.rivalCultName}
+                    </span>
+                  </span>
+                  <span
+                    data-testid="conflict-stage-badge"
+                    className={
+                      'px-2 py-0.5 rounded text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                      (regimesPetsVm.government.conflictStage === 'civil_war'
+                        ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                        : regimesPetsVm.government.conflictStage === 'sectarian_clash'
+                          ? 'bg-[#E8AD55]/25 text-[#FFCA80]'
+                          : regimesPetsVm.government.conflictStage === 'heated_debates'
+                            ? 'bg-[#65B5CE]/20 text-[#A1DCEB]'
+                            : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                    }
+                  >
+                    {regimesPetsVm.government.conflictStageLabel} · Tension {regimesPetsVm.government.creedTensionPct}%
+                  </span>
+                </div>
+                <p className={hintCls}>
+                  Doctrinal friction{' '}
+                  <strong className="text-[#F1EDE2] rf-nums">
+                    {regimesPetsVm.government.creedFrictionScore.toFixed(1)}x
+                  </strong>
+                  {regimesPetsVm.government.rebelLeaderName
+                    ? ` · Dissident leader: ${regimesPetsVm.government.rebelLeaderName}`
+                    : ' · No active sectarian uprising'}
+                  {regimesPetsVm.government.exiledLeadersCount > 0
+                    ? ` · Exiled rivals: ${regimesPetsVm.government.exiledLeadersCount}`
+                    : ''}
+                </p>
+
+                {regimesPetsVm.government.factions.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="internal-factions-list">
+                    {regimesPetsVm.government.factions.map((fac) => (
+                      <div
+                        key={fac.id}
+                        className="rounded-lg bg-[#162125] border border-white/10 px-2.5 py-1.5 text-[11px] space-y-0.5 min-w-0"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <strong className="text-[#FFCA80] truncate">{fac.name}</strong>
+                          <span className="text-[#F59B94] rf-nums whitespace-nowrap shrink-0">
+                            Grievance {fac.grievance}%
+                          </span>
+                        </div>
+                        <div className="text-[#DAE4E5] break-words">
+                          Leader: {fac.leaderName} ({fac.memberCount}{' '}
+                          {fac.memberCount === 1 ? 'member' : 'members'})
+                        </div>
+                        <div className="text-[#B3C7C8] break-words">Demand: {fac.demand}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* 1-Tap Charter & Civil War Resolution Controls */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1" data-testid="civil-war-resolution-controls">
+                  <button
+                    type="button"
+                    data-testid="enact-tolerance-charter-btn"
+                    disabled={!regimesPetsVm.government.canEnactToleranceCharter}
+                    onClick={() => {
+                      const res = resolveColonyCivilWarAction(s, 'charter_of_tolerance');
+                      notifyRegime(res.message, res.ok);
+                    }}
+                    title={regimesPetsVm.government.toleranceCharterHint}
+                    className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold leading-snug text-center transition disabled:opacity-50 disabled:text-slate-400"
+                  >
+                    Charter of Tolerance
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="exile-rebel-leader-btn"
+                    disabled={!regimesPetsVm.government.canExileRebelLeader}
+                    onClick={() => {
+                      const res = resolveColonyCivilWarAction(s, 'exile_rebel_leader');
+                      notifyRegime(res.message, res.ok);
+                    }}
+                    title={regimesPetsVm.government.exileRebelHint}
+                    className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold leading-snug text-center text-[#F1EDE2] transition disabled:opacity-50 disabled:text-slate-400"
+                  >
+                    Exile Rebel Leader
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="armed-suppression-btn"
+                    disabled={!regimesPetsVm.government.canArmedSuppression}
+                    onClick={() => {
+                      const res = resolveColonyCivilWarAction(s, 'armed_suppression');
+                      notifyRegime(res.message, res.ok);
+                    }}
+                    title={regimesPetsVm.government.armedSuppressionHint}
+                    className="min-h-[44px] px-3 py-2 rounded-xl bg-[#4A2224] border border-[#E06A60]/45 text-xs font-bold leading-snug text-center text-[#FFD3CE] transition disabled:opacity-50 disabled:text-slate-400"
+                  >
+                    Armed Suppression
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* WAVE 32 CARD 2: COMPANION PETS, HORSE STABLE & CIVIC LANDMARKS    */}
+      {/* ================================================================= */}
+      {showPetsAndLandmarks && (
+        <section className={cardCls} data-testid="pets-stable-landmarks-card">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <PawPrint size={18} className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">Companion Pets, Horse Stable &amp; Civic Landmarks</span>
+            </h3>
+            <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="companion-pets-counter"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {regimesPetsVm.petsAndLandmarks.livingPetCount}/{regimesPetsVm.petsAndLandmarks.maxPetCap} Pets
+              </span>
+              <button
+                type="button"
+                aria-expanded={petsLandmarksOpen}
+                aria-label={petsLandmarksOpen ? 'Collapse Pets and Landmarks card' : 'Expand Pets and Landmarks card'}
+                onClick={() => setPetsLandmarksOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0 disabled:text-slate-400"
+              >
+                {petsLandmarksOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+
+          {petsStableFeedback && (
+            <div
+              role="status"
+              data-testid="pets-stable-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#71BD88]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{petsStableFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setPetsStableFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 disabled:text-slate-400"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {petsLandmarksOpen && (
+            <div className="space-y-2.5">
+              {/* 4 Companion Pet Species + Paid 1-Tap Adopt Controls */}
+              <div className={subCardCls} data-testid="companion-pets-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-[#F5EFE5]">
+                    Companion Kennel (4 Frontier Species)
+                  </span>
+                  <span className="text-[11px] text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0">
+                    Raw Food: {regimesPetsVm.petsAndLandmarks.rawFoodStock} · Upkeep{' '}
+                    {regimesPetsVm.petsAndLandmarks.dailyPetUpkeepRawFood.toFixed(1)}/day
+                  </span>
+                </div>
+
+                {regimesPetsVm.petsAndLandmarks.livingPetCount > 0 && (
+                  <div className="flex flex-wrap gap-1.5 text-[11px] rf-nums" data-testid="companion-pet-bonuses">
+                    {regimesPetsVm.petsAndLandmarks.bonuses.earlyWarningDetectionBonusPct > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#71BD88]/18 text-[#9BDFAC]">
+                        +{regimesPetsVm.petsAndLandmarks.bonuses.earlyWarningDetectionBonusPct}% raid warning
+                      </span>
+                    )}
+                    {regimesPetsVm.petsAndLandmarks.bonuses.dailyHaulBatchesToIndoorDepot > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#65B5CE]/18 text-[#A1DCEB]">
+                        {regimesPetsVm.petsAndLandmarks.bonuses.dailyHaulBatchesToIndoorDepot} depot hauls/day
+                      </span>
+                    )}
+                    {regimesPetsVm.petsAndLandmarks.bonuses.activeGuardMastiffs > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#E8AD55]/18 text-[#FFCA80]">
+                        {regimesPetsVm.petsAndLandmarks.bonuses.activeGuardMastiffs} guard mastiff(s)
+                      </span>
+                    )}
+                    {regimesPetsVm.petsAndLandmarks.bonuses.pantrySpoilageReductionPct > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#71BD88]/18 text-[#9BDFAC]">
+                        -{regimesPetsVm.petsAndLandmarks.bonuses.pantrySpoilageReductionPct}% spoilage · +
+                        {regimesPetsVm.petsAndLandmarks.bonuses.childAndPatientComfortMood} mood
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="pet-species-grid">
+                  {regimesPetsVm.petsAndLandmarks.speciesOptions.map((opt) => (
+                    <article
+                      key={opt.species}
+                      data-testid={`pet-species-card-${opt.species}`}
+                      className="rounded-lg bg-[#162125] border border-white/10 p-2 flex flex-col justify-between gap-2 min-w-0"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <strong className="text-xs text-[#F5EFE5] truncate">{opt.name}</strong>
+                          <span className="px-1.5 py-0.5 rounded bg-[#24343A] text-[#FFCA80] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0">
+                            Owned {opt.ownedCount}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-semibold text-[#9BDFAC] break-words">
+                          {opt.benefitBadge}
+                        </div>
+                        <div className="text-[11px] text-[#B3C7C8] break-words">
+                          {opt.roleTitle} · {opt.dailyUpkeepLabel}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`adopt-pet-btn-${opt.species}`}
+                        disabled={!opt.canAdopt}
+                        onClick={() => {
+                          const res = adoptColonyPetAction(s, opt.species);
+                          notifyPetsStable(res.message, res.ok);
+                        }}
+                        className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-50 disabled:text-slate-400"
+                      >
+                        {opt.canAdopt
+                          ? `Adopt ${opt.name} (${opt.adoptCostRawFood} Raw Food)`
+                          : opt.blockedReason ?? `Adopt ${opt.name}`}
+                      </button>
+                    </article>
+                  ))}
+                </div>
+
+                {regimesPetsVm.petsAndLandmarks.ownedPets.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1" data-testid="owned-pets-roster">
+                    {regimesPetsVm.petsAndLandmarks.ownedPets.map((pet) => (
+                      <span
+                        key={pet.id}
+                        className="px-2 py-1 rounded-lg bg-[#1A262B] border border-white/10 text-[11px] text-[#F1EDE2]"
+                      >
+                        <strong>{pet.name}</strong> ({pet.speciesName} · {pet.primarySkillTier}
+                        {pet.bondedMasterName ? ` · Bonded: ${pet.bondedMasterName}` : ''})
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Wild Horse Taming & Mounted Rider Stable */}
+              <div className={subCardCls} data-testid="horse-stable-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-xs font-bold text-[#F5EFE5]">
+                      Frontier Horse Stable &amp; Mounted Riders
+                    </div>
+                    <p className="text-xs text-[#DAE4E5] rf-nums" data-testid="horse-stable-counts">
+                      Tamed: <strong className="text-[#9BDFAC]">{regimesPetsVm.petsAndLandmarks.tamedHorseCount}</strong> ·
+                      Wild: <strong className="text-[#FFCA80]">{regimesPetsVm.petsAndLandmarks.wildHorseCount}</strong> ·
+                      Mounted Riders:{' '}
+                      <strong className="text-[#A1DCEB]" data-testid="mounted-rider-count">
+                        {regimesPetsVm.petsAndLandmarks.mountedRiderCount}
+                      </strong>
+                    </p>
+                    <p className={hintCls}>
+                      Mounted speed bonus: {regimesPetsVm.petsAndLandmarks.mountedMapSpeedLabel} /{' '}
+                      {regimesPetsVm.petsAndLandmarks.mountedCaravanSpeedLabel}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="tame-wild-horse-btn"
+                    disabled={!regimesPetsVm.petsAndLandmarks.canTameNextWildHorse}
+                    onClick={() => {
+                      const res = tameWildHorseAction(s, regimesPetsVm.petsAndLandmarks.nextWildHorseId ?? undefined);
+                      notifyPetsStable(res.message, res.ok);
+                    }}
+                    className="min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 self-start sm:self-auto text-[#F1EDE2] disabled:opacity-50 disabled:text-slate-400"
+                  >
+                    {regimesPetsVm.petsAndLandmarks.canTameNextWildHorse
+                      ? `Tame Wild Horse (${regimesPetsVm.petsAndLandmarks.horseTameCostRawFood} Raw Food)`
+                      : regimesPetsVm.petsAndLandmarks.tameNextWildHorseBlockedReason ?? 'Tame Wild Horse'}
+                  </button>
+                </div>
+
+                {regimesPetsVm.petsAndLandmarks.horses.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="horse-roster-grid">
+                    {regimesPetsVm.petsAndLandmarks.horses.map((horse) => (
+                      <div
+                        key={horse.id}
+                        className="rounded-lg bg-[#162125] border border-white/10 p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
+                      >
+                        <div className="min-w-0 text-[11px] space-y-0.5">
+                          <div className="font-bold text-[#F5EFE5] truncate">
+                            {horse.name} <span className="text-[#AEC0C1] font-normal">({horse.coatLabel})</span>
+                          </div>
+                          <div className="text-[#B3C7C8] rf-nums">
+                            {horse.tamed
+                              ? horse.riderName
+                                ? `Mounted by ${horse.riderName}`
+                                : horse.stabled
+                                  ? 'Tamed · Stabled'
+                                  : 'Tamed · Ready to ride'
+                              : `Wild · Taming ${horse.tameProgress}%`}{' '}
+                            · HP {horse.health}%
+                          </div>
+                        </div>
+                        {horse.tamed ? (
+                          <button
+                            type="button"
+                            data-testid={`horse-mount-btn-${horse.id}`}
+                            disabled={!horse.canMount && !horse.canDismount}
+                            onClick={() => {
+                              const res = toggleHorseMountAction(s, horse.id);
+                              notifyPetsStable(res.message, res.ok);
+                            }}
+                            className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50 disabled:text-slate-400"
+                          >
+                            {horse.riderName ? 'Dismount' : 'Assign Rider'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`horse-tame-btn-${horse.id}`}
+                            disabled={!horse.canTame}
+                            onClick={() => {
+                              const res = tameWildHorseAction(s, horse.id);
+                              notifyPetsStable(res.message, res.ok);
+                            }}
+                            className="min-h-[44px] px-2.5 rounded-lg rim-btn-brass text-xs font-bold whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-50 disabled:text-slate-400"
+                          >
+                            Tame ({regimesPetsVm.petsAndLandmarks.horseTameCostRawFood} Food)
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls} data-testid="horse-stable-empty">
+                    No wild horses sighted near the colony perimeter yet. Sighted mustangs can be tamed with Raw Food and assigned to riders.
+                  </p>
+                )}
+              </div>
+
+              {/* Civic Landmarks: Mayor's Manor, Town Council Hall & Wedding Pavilion */}
+              <div className={subCardCls} data-testid="civic-landmarks-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Landmark size={14} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <span>Civic Landmarks</span>
+                  </span>
+                  <span className="text-[11px] font-bold text-[#FFCA80] rf-nums whitespace-nowrap shrink-0">
+                    {regimesPetsVm.petsAndLandmarks.builtLandmarkCount}/
+                    {regimesPetsVm.petsAndLandmarks.totalLandmarkCount} Built
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5" data-testid="civic-landmarks-grid">
+                  {regimesPetsVm.petsAndLandmarks.landmarks.map((lm) => (
+                    <article
+                      key={lm.id}
+                      data-testid={`civic-landmark-card-${lm.id}`}
+                      className="rounded-lg bg-[#162125] border border-white/10 p-2 flex flex-col justify-between gap-2 min-w-0"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-col gap-1">
+                          <strong className="text-xs text-[#F5EFE5] break-words">{lm.name}</strong>
+                          <span
+                            className={
+                              'px-1.5 py-0.5 rounded text-[10px] font-bold self-start whitespace-nowrap ' +
+                              (lm.status === 'built'
+                                ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                                : lm.status === 'queued'
+                                  ? 'bg-[#65B5CE]/20 text-[#A1DCEB]'
+                                  : lm.status === 'planned'
+                                    ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                                    : 'bg-[#2B373B] text-[#C2D1D1]')
+                            }
+                          >
+                            {lm.statusLabel} · {lm.dimensionsLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] break-words">{lm.reason}</p>
+                        <p className="text-[10px] text-[#A1DCEB] rf-nums break-words">
+                          Prestige +{lm.prestigeBonus} · Beauty +{lm.beautyBonus} · Cost: {lm.costLabel}
+                        </p>
+                      </div>
+                      {lm.status !== 'built' && (
+                        <button
+                          type="button"
+                          data-testid={`fund-landmark-btn-${lm.id}`}
+                          disabled={!lm.canFund}
+                          onClick={() => {
+                            const res = fundCivicLandmarkAction(s, lm.id);
+                            notifyPetsStable(res.message, res.ok);
+                          }}
+                          className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl rim-btn-steel text-xs font-bold text-[#F1EDE2] transition disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          {lm.canFund
+                            ? `Fund ${lm.shortName}`
+                            : lm.fundBlockedReason ?? 'Milestone Locked'}
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* CARD A: FAITH, AI IDEOLIGION & MATRIARCH 5-8 DAY PROPHECIES       */}
