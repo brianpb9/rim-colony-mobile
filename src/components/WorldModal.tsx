@@ -57,6 +57,7 @@ import {
   BiomeType,
   EchoColonyRecord,
   Expedition,
+  FactionId,
   FactionState,
   GameState,
   Pawn,
@@ -84,10 +85,26 @@ import {
   type WorldEraRecord,
 } from '../game/world/worldCalendar';
 import {
+  ensureDynamicHistfigsAndCorridors,
   generatePreLandingWorldHistory,
+  loadMetaLegacyVault,
+  requestFactionFavor,
+  respondToFactionDemand,
   type CityPolicyId,
+  type FactionDemandResponseResult,
+  type FactionDemandSpec,
+  type FactionFavorKind,
+  type FactionFavorRequestResult,
   type GeopoliticsLegacy17State,
+  type HistfigStatus,
+  type MetaLegacyVaultV1,
 } from '../game/world/geopoliticsLegacy17';
+import {
+  fulfillFactionCommission,
+  generateFactionCommission,
+  getActiveFactionCommissions,
+  type FactionCommissionOrder,
+} from '../game/world/economy';
 import {
   authorizeOrbitalLaunch,
   evaluateFlightWeatherWindow,
@@ -877,6 +894,687 @@ export function buildWorldGeopoliticsViewModel(state: GameState): WorldGeopoliti
   };
 }
 
+// ============================================================================
+// Wave 10 Track 4: Interactive Kenshi Histfigs, Favors-vs-Demands,
+// Bannerlord Faction Commissions & Cross-Run Meta-Legacy Vault View-Model
+// ============================================================================
+
+export type HistfigDisplayStatus = 'active' | 'allied' | 'captured' | 'slain' | 'exiled';
+
+export interface InteractiveHistfigView {
+  id: string;
+  name: string;
+  title: string;
+  roleLabel: string;
+  factionId: FactionId;
+  factionName: string;
+  ageYears: number;
+  status: HistfigDisplayStatus;
+  rawStatus: HistfigStatus;
+  homeCorridorId: string;
+  homeCorridorName: string;
+  notoriety: number;
+  recentActions: string[];
+  lastSimulatedWorldDay: number;
+}
+
+export interface CorridorWorldStateFlipView {
+  corridorId: string;
+  name: string;
+  controllingFactionId: FactionId;
+  controllingFactionName: string;
+  safetyScore: number;
+  crimeIndex: number;
+  priceIndexMultiplier: number;
+  priceLabel: string;
+  activeFlagLabels: string[];
+  recentUpheavals: string[];
+}
+
+export interface WorldStateFlagView {
+  flagId: string;
+  label: string;
+  triggerHistfigName: string;
+  triggerStatus: HistfigDisplayStatus;
+  activatedWorldDay: number;
+  banditryDelta: number;
+  summary: string;
+  affectedCorridorIds: string[];
+}
+
+export interface FactionFavorActionView {
+  kind: Exclude<FactionFavorKind, 'raid_relief'>;
+  label: string;
+  costFavors: number;
+  effectHint: string;
+  canRequest: boolean;
+  blockerReason: string | null;
+}
+
+export interface FactionFavorSummaryView {
+  factionId: FactionId;
+  factionName: string;
+  kind: FactionState['kind'];
+  color: string;
+  goodwill: number;
+  favorBalance: number;
+  aidGrantedCount: number;
+  demandsFulfilledCount: number;
+  demandsRefusedCount: number;
+  favorsRedeemedCount: number;
+  recentHistory: Array<{
+    worldDay: number;
+    kind: string;
+    delta: number;
+    summary: string;
+  }>;
+  favorActions: FactionFavorActionView[];
+}
+
+export interface PendingFactionDemandView {
+  id: string;
+  factionId: FactionId;
+  factionName: string;
+  demand: FactionDemandSpec;
+  haveAmount: number;
+  canFulfill: boolean;
+  fulfillBlocker: string | null;
+  refusePenaltyHint: string;
+}
+
+export interface FactionCommissionView {
+  id: string;
+  factionId: FactionId;
+  factionName: string;
+  title: string;
+  deliverable: FactionCommissionOrder['deliverable'];
+  deliverableLabel: string;
+  amountRequired: number;
+  haveAmount: number;
+  canFulfill: boolean;
+  fulfillBlocker: string | null;
+  rewardSilver: number;
+  goodwillReward: number;
+  favorReward: number;
+  daysLeft: number;
+  expiresDay: number;
+}
+
+export interface MetaLegacyVaultSummaryView {
+  updatedAtWorldDay: number;
+  heroesCount: number;
+  heirloomsCount: number;
+  lockedBondsCount: number;
+  campaignsCount: number;
+  heroes: Array<{
+    canonicalId: string;
+    name: string;
+    originColonyName: string;
+    role: string;
+    topSkill: SkillKey;
+    scars: string[];
+    deeds: string[];
+    fate: string;
+    archivedDay: number;
+  }>;
+  heirlooms: Array<{
+    heirloomId: string;
+    label: string;
+    kindLabel: string;
+    makerName: string;
+    originColonyName: string;
+    deedInscription: string;
+    claimedCount: number;
+  }>;
+  lockedBonds: Array<{
+    bondId: string;
+    personAName: string;
+    personBName: string;
+    kindLabel: string;
+    storyLine: string;
+    originColonyName: string;
+  }>;
+  campaignsRecorded: Array<{
+    runId: string;
+    colonyName: string;
+    challengeCode: string;
+    daysSurvived: number;
+    endingKind: string;
+  }>;
+}
+
+export interface InteractiveDiplomacyViewModel {
+  worldDay: number;
+  localDay: number;
+  histfigs: {
+    seeded: boolean;
+    figures: InteractiveHistfigView[];
+    activeWorldStateFlags: WorldStateFlagView[];
+    corridorFlips: CorridorWorldStateFlipView[];
+  };
+  favorsAndDemands: {
+    factions: FactionFavorSummaryView[];
+    pendingDemands: PendingFactionDemandView[];
+  };
+  commissions: {
+    active: FactionCommissionView[];
+    completedCount: number;
+    expiredCount: number;
+    canRequestNewCommission: boolean;
+    requestCommissionBlocker: string | null;
+  };
+  metaLegacyVault: MetaLegacyVaultSummaryView;
+}
+
+export interface ExplicitPendingFactionDemand {
+  id: string;
+  factionId: FactionId;
+  demand: FactionDemandSpec;
+  resolved?: boolean;
+}
+
+type StateWithDiplomacyExtras = StateWithWorldDepth & {
+  pendingFactionDemands?: ExplicitPendingFactionDemand[];
+};
+
+const INTERACTIVE_FAVOR_SPECS: ReadonlyArray<{
+  kind: Exclude<FactionFavorKind, 'raid_relief'>;
+  label: string;
+  costFavors: number;
+  effectHint: string;
+}> = [
+  {
+    kind: 'suppress_bandits',
+    label: 'Suppress Bandits',
+    costFavors: 14,
+    effectHint: 'Dispatches patrol riders to cut crime on the worst trade corridor.',
+  },
+  {
+    kind: 'trade_rebate',
+    label: 'Trade Rebate',
+    costFavors: 10,
+    effectHint: 'Locks a -10% preferred caravan treaty rate with this faction.',
+  },
+  {
+    kind: 'send_apprentice',
+    label: 'Send Apprentice',
+    costFavors: 16,
+    effectHint: 'Sends a skilled seasonal apprentice to lodge and help build.',
+  },
+  {
+    kind: 'rare_blueprint',
+    label: 'Rare Blueprint',
+    costFavors: 24,
+    effectHint: 'Unlocks a regional artisan blueprint schema.',
+  },
+];
+
+const STANDING_DEMAND_TEMPLATES: ReadonlyArray<FactionDemandSpec> = [
+  { resource: 'wood', amount: 12, label: 'Timber Road Bridge Beams' },
+  { resource: 'steel', amount: 8, label: 'Caravan Axle & Rim Fittings' },
+  { resource: 'meal', amount: 6, label: 'Outpost Winter Relief Rations' },
+  { resource: 'stone', amount: 12, label: 'Watchtower Mortar Blocks' },
+  { resource: 'medicine', amount: 3, label: 'Border Clinic Tincture Stock' },
+];
+
+function mapHistfigStatus(status: HistfigStatus): HistfigDisplayStatus {
+  if (status === 'alive') return 'active';
+  if (status === 'imprisoned') return 'captured';
+  if (status === 'dead') return 'slain';
+  if (status === 'allied') return 'allied';
+  return 'exiled';
+}
+
+function stableTextHash(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * Pure read-only view-model for Wave 10 interactive diplomacy:
+ * - Living Kenshi histfigs & corridor world state flips
+ * - Going Medieval Favors-vs-Demands & pending faction requests
+ * - Bannerlord Faction Commissions
+ * - Cross-Run Meta-Legacy Vault summary
+ * Guarantees zero mutations on fresh, active, or sparse legacy saves.
+ */
+export function buildInteractiveDiplomacyViewModel(
+  state: GameState,
+  vaultOverride?: MetaLegacyVaultV1
+): InteractiveDiplomacyViewModel {
+  const s = state as StateWithDiplomacyExtras;
+  const cal = safeResolveWorldCalendar(s);
+  const worldDay = cal.worldDay;
+  const localDay = cal.localColonyDay;
+  const safeResources = s.resources ?? {
+    wood: 0,
+    steel: 0,
+    stone: 0,
+    raw_food: 0,
+    meal: 0,
+    medicine: 0,
+    silver: 0,
+  };
+  const safeFactions: FactionState[] = Array.isArray(s.factions) ? s.factions : [];
+  const geo = s.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const factionNameOf = (fid: string) =>
+    safeFactions.find((f) => f.id === fid)?.name ??
+    fid.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+
+  // 1. Living Historical Figures (histfigs) & Corridor World State Flips
+  const rawCorridors = Array.isArray(geo?.corridors) ? geo!.corridors : [];
+  const rawHistfigs = Array.isArray(geo?.histfigs) ? geo!.histfigs : [];
+  const rawFlags = geo?.worldStateFlags ? Object.values(geo.worldStateFlags) : [];
+
+  const activeFlags: WorldStateFlagView[] = rawFlags
+    .filter((fl) => Boolean(fl?.active))
+    .map((fl) => ({
+      flagId: fl.flagId,
+      label: fl.label,
+      triggerHistfigName: fl.triggerHistfigName,
+      triggerStatus: mapHistfigStatus(fl.triggerStatus),
+      activatedWorldDay: fl.activatedWorldDay,
+      banditryDelta: Math.round(fl.banditryDelta),
+      summary: fl.summary,
+      affectedCorridorIds: [...(fl.affectedCorridorIds ?? [])],
+    }));
+
+  const figures: InteractiveHistfigView[] = rawHistfigs.map((fig) => {
+    const corName =
+      rawCorridors.find((c) => c.corridorId === fig.homeCorridorId)?.name ??
+      fig.homeCorridorId.replace(/^cor_/, '').replace(/_/g, ' ');
+    return {
+      id: fig.id,
+      name: fig.name,
+      title: fig.title,
+      roleLabel: fig.role.replace(/_/g, ' '),
+      factionId: fig.factionId,
+      factionName: factionNameOf(fig.factionId),
+      ageYears: Math.round(fig.ageYears * 10) / 10,
+      status: mapHistfigStatus(fig.status),
+      rawStatus: fig.status,
+      homeCorridorId: fig.homeCorridorId,
+      homeCorridorName: corName,
+      notoriety: Math.round(fig.notoriety),
+      recentActions: [...(fig.deeds ?? [])].slice(-3).reverse(),
+      lastSimulatedWorldDay: fig.lastSimulatedWorldDay,
+    };
+  });
+
+  const corridorFlips: CorridorWorldStateFlipView[] = rawCorridors.map((cor) => {
+    const mult = Number.isFinite(cor.priceIndexMultiplier) ? cor.priceIndexMultiplier : 1;
+    const matchingFlags = activeFlags
+      .filter((fl) => fl.affectedCorridorIds.includes(cor.corridorId))
+      .map((fl) => fl.label);
+    return {
+      corridorId: cor.corridorId,
+      name: cor.name,
+      controllingFactionId: cor.controllingFactionId,
+      controllingFactionName: factionNameOf(cor.controllingFactionId),
+      safetyScore: Math.round(cor.safetyScore),
+      crimeIndex: Math.round(cor.crimeIndex),
+      priceIndexMultiplier: Number(mult.toFixed(2)),
+      priceLabel: `${mult.toFixed(2)}x`,
+      activeFlagLabels: matchingFlags,
+      recentUpheavals: [...(cor.recentUpheavals ?? [])]
+        .slice(-2)
+        .reverse()
+        .map((u) => `Day ${u.worldDay}: ${u.summary}`),
+    };
+  });
+
+  // 2. Going Medieval Favors-vs-Demands
+  const nonPirateFactions = safeFactions.filter((f) => f.kind !== 'pirate');
+  const diplomacyFactions = nonPirateFactions.length > 0 ? nonPirateFactions : safeFactions;
+  const factionFavors: FactionFavorSummaryView[] = diplomacyFactions.map((fac) => {
+    const ledger = geo?.factionFavors?.[fac.id];
+    const balance = Math.round(ledger?.favorBalance ?? 0);
+    const favorActions: FactionFavorActionView[] = INTERACTIVE_FAVOR_SPECS.map((spec) => {
+      let blockerReason: string | null = null;
+      if (s.gameOver) blockerReason = 'Colony has fallen';
+      else if (s.victory) blockerReason = 'Campaign already concluded';
+      else if (balance < spec.costFavors) {
+        blockerReason = `Need ${spec.costFavors} favor (have ${balance})`;
+      }
+      return {
+        kind: spec.kind,
+        label: spec.label,
+        costFavors: spec.costFavors,
+        effectHint: spec.effectHint,
+        canRequest: blockerReason === null,
+        blockerReason,
+      };
+    });
+
+    return {
+      factionId: fac.id,
+      factionName: fac.name,
+      kind: fac.kind,
+      color: fac.color,
+      goodwill: Math.round(fac.goodwill),
+      favorBalance: balance,
+      aidGrantedCount: ledger?.aidGrantedCount ?? 0,
+      demandsFulfilledCount: ledger?.demandsFulfilledCount ?? 0,
+      demandsRefusedCount: ledger?.demandsRefusedCount ?? 0,
+      favorsRedeemedCount: ledger?.favorsRedeemedCount ?? 0,
+      recentHistory: [...(ledger?.history ?? [])].slice(-3).reverse().map((h) => ({
+        worldDay: h.worldDay,
+        kind: h.kind.replace(/_/g, ' '),
+        delta: h.delta,
+        summary: h.summary,
+      })),
+      favorActions,
+    };
+  });
+
+  // Pending Faction Demands: explicit queue first, then standing cycle demand per non-pirate faction
+  const pendingDemands: PendingFactionDemandView[] = [];
+  const explicitDemands = Array.isArray(s.pendingFactionDemands)
+    ? s.pendingFactionDemands.filter((d) => !d.resolved)
+    : [];
+  const factionsWithExplicit = new Set<string>();
+
+  for (const item of explicitDemands) {
+    factionsWithExplicit.add(item.factionId);
+    const have = Math.floor(safeResources[item.demand.resource] ?? 0);
+    const amt = Math.max(1, Math.floor(item.demand.amount));
+    const canFulfill = !s.gameOver && !s.victory && have >= amt;
+    pendingDemands.push({
+      id: item.id,
+      factionId: item.factionId,
+      factionName: factionNameOf(item.factionId),
+      demand: item.demand,
+      haveAmount: have,
+      canFulfill,
+      fulfillBlocker: canFulfill
+        ? null
+        : s.gameOver || s.victory
+          ? 'Campaign inactive'
+          : `Need ${amt} ${item.demand.resource.replace(/_/g, ' ')} (have ${have})`,
+      refusePenaltyHint: `Refusing lowers favor & goodwill without spending stock`,
+    });
+  }
+
+  const cycleBucket = Math.floor(worldDay / 3);
+  for (const fac of nonPirateFactions) {
+    if (factionsWithExplicit.has(fac.id)) continue;
+    const ledger = geo?.factionFavors?.[fac.id];
+    const respondedRecently = (ledger?.history ?? []).some(
+      (h) =>
+        (h.kind === 'demand_fulfilled' || h.kind === 'demand_refused') &&
+        Math.floor(h.worldDay / 3) === cycleBucket
+    );
+    if (respondedRecently) continue;
+
+    const idx = stableTextHash(`demand:${fac.id}:${cycleBucket}:${s.mapSeed ?? 1}`) % STANDING_DEMAND_TEMPLATES.length;
+    const tpl = STANDING_DEMAND_TEMPLATES[idx];
+    const have = Math.floor(safeResources[tpl.resource] ?? 0);
+    const canFulfill = !s.gameOver && !s.victory && have >= tpl.amount;
+    pendingDemands.push({
+      id: `standing_${fac.id}_${cycleBucket}`,
+      factionId: fac.id,
+      factionName: fac.name,
+      demand: { ...tpl },
+      haveAmount: have,
+      canFulfill,
+      fulfillBlocker: canFulfill
+        ? null
+        : s.gameOver || s.victory
+          ? 'Campaign inactive'
+          : `Need ${tpl.amount} ${tpl.resource.replace(/_/g, ' ')} (have ${have})`,
+      refusePenaltyHint: 'Refusing lowers favor & goodwill without spending stock',
+    });
+  }
+
+  // 3. Bannerlord Faction Commissions (read purely without mutating state.factionCommissions!)
+  const rawCommissions: FactionCommissionOrder[] = Array.isArray(s.factionCommissions)
+    ? s.factionCommissions
+    : [];
+  let completedCount = 0;
+  let expiredCount = 0;
+  const activeCommissions: FactionCommissionView[] = [];
+  const openCountByFaction = new Map<string, number>();
+
+  for (const c of rawCommissions) {
+    if (c.status === 'fulfilled') {
+      completedCount += 1;
+      continue;
+    }
+    if (c.status === 'expired' || localDay > c.expiresDay) {
+      expiredCount += 1;
+      continue;
+    }
+    openCountByFaction.set(c.factionId, (openCountByFaction.get(c.factionId) ?? 0) + 1);
+    const have = Math.floor(safeResources[c.deliverable] ?? 0);
+    const canFulfill = !s.gameOver && !s.victory && have >= c.amountRequired;
+    const deliverableLabel = RESOURCE_META[c.deliverable]?.label ?? c.deliverable.replace(/_/g, ' ');
+    activeCommissions.push({
+      id: c.id,
+      factionId: c.factionId,
+      factionName: c.factionName || factionNameOf(c.factionId),
+      title: c.title,
+      deliverable: c.deliverable,
+      deliverableLabel,
+      amountRequired: c.amountRequired,
+      haveAmount: have,
+      canFulfill,
+      fulfillBlocker: canFulfill
+        ? null
+        : s.gameOver || s.victory
+          ? 'Campaign inactive'
+          : `Need ${c.amountRequired} ${deliverableLabel} (have ${have})`,
+      rewardSilver: c.rewardSilver,
+      goodwillReward: c.goodwillReward,
+      favorReward: c.favorReward,
+      daysLeft: Math.max(0, c.expiresDay - localDay),
+      expiresDay: c.expiresDay,
+    });
+  }
+
+  const eligibleCommissionFactions = safeFactions.filter(
+    (f) => f.kind !== 'pirate' && f.goodwill >= -10 && (openCountByFaction.get(f.id) ?? 0) < 2
+  );
+  let requestCommissionBlocker: string | null = null;
+  if (s.gameOver) requestCommissionBlocker = 'Colony has fallen';
+  else if (s.victory) requestCommissionBlocker = 'Campaign already concluded';
+  else if (eligibleCommissionFactions.length === 0) {
+    requestCommissionBlocker =
+      safeFactions.filter((f) => f.kind !== 'pirate' && f.goodwill >= -10).length === 0
+        ? 'No friendly or neutral factions available'
+        : 'All friendly factions already have 2 open commissions';
+  }
+
+  // 4. Cross-Run Meta-Legacy Vault
+  const vault = vaultOverride ?? loadMetaLegacyVault();
+  const metaLegacyVault: MetaLegacyVaultSummaryView = {
+    updatedAtWorldDay: vault.updatedAtWorldDay,
+    heroesCount: vault.heroes.length,
+    heirloomsCount: vault.heirlooms.length,
+    lockedBondsCount: vault.lockedBonds.length,
+    campaignsCount: vault.campaignsRecorded.length,
+    heroes: vault.heroes.slice(-6).reverse().map((h) => ({
+      canonicalId: h.canonicalId,
+      name: h.name,
+      originColonyName: h.originColonyName,
+      role: h.role.replace(/_/g, ' '),
+      topSkill: h.topSkill,
+      scars: [...(h.scars ?? [])],
+      deeds: [...(h.deeds ?? [])],
+      fate: h.fate.replace(/_/g, ' '),
+      archivedDay: h.archivedDay,
+    })),
+    heirlooms: vault.heirlooms.slice(-6).reverse().map((hr) => ({
+      heirloomId: hr.heirloomId,
+      label: hr.label,
+      kindLabel: hr.kind.replace(/_/g, ' '),
+      makerName: hr.makerName,
+      originColonyName: hr.originColonyName,
+      deedInscription: hr.deedInscription,
+      claimedCount: hr.claimedInRunIds?.length ?? 0,
+    })),
+    lockedBonds: vault.lockedBonds.slice(-6).reverse().map((b) => ({
+      bondId: b.bondId,
+      personAName: b.personAName,
+      personBName: b.personBName,
+      kindLabel: b.kind.replace(/_/g, ' '),
+      storyLine: b.storyLine,
+      originColonyName: b.originColonyName,
+    })),
+    campaignsRecorded: vault.campaignsRecorded.slice(-4).reverse().map((c) => ({
+      runId: c.runId,
+      colonyName: c.colonyName,
+      challengeCode: c.challengeCode,
+      daysSurvived: c.daysSurvived,
+      endingKind: c.endingKind.replace(/_/g, ' '),
+    })),
+  };
+
+  return {
+    worldDay,
+    localDay,
+    histfigs: {
+      seeded: figures.length > 0,
+      figures,
+      activeWorldStateFlags: activeFlags,
+      corridorFlips,
+    },
+    favorsAndDemands: {
+      factions: factionFavors,
+      pendingDemands,
+    },
+    commissions: {
+      active: activeCommissions,
+      completedCount,
+      expiredCount,
+      canRequestNewCommission: requestCommissionBlocker === null,
+      requestCommissionBlocker,
+    },
+    metaLegacyVault,
+  };
+}
+
+/**
+ * Interactive action: Redeem accumulated faction favor for a regional benefit.
+ */
+export function requestFactionFavorAction(
+  state: GameState,
+  factionId: FactionId,
+  favorKind: FactionFavorKind
+): FactionFavorRequestResult {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      favorKind,
+      costFavors: 0,
+      remainingBalance: 0,
+      effectSummary: 'Cannot redeem faction favors after the campaign ends.',
+    };
+  }
+  return requestFactionFavor(state, factionId, favorKind);
+}
+
+/**
+ * Interactive action: Respond to a pending faction resource demand (accept or refuse).
+ */
+export function respondFactionDemandAction(
+  state: GameState,
+  factionId: FactionId,
+  demand: FactionDemandSpec,
+  accept: boolean,
+  explicitDemandId?: string
+): FactionDemandResponseResult {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      accepted: false,
+      favorDelta: 0,
+      goodwillDelta: 0,
+      favorBalance: 0,
+      summary: 'Cannot respond to faction demands after the campaign ends.',
+    };
+  }
+  const res = respondToFactionDemand(state, factionId, demand, accept);
+  if (res.ok && explicitDemandId) {
+    const ext = state as StateWithDiplomacyExtras;
+    const match = ext.pendingFactionDemands?.find((d) => d.id === explicitDemandId);
+    if (match) match.resolved = true;
+  }
+  return res;
+}
+
+/**
+ * Interactive action: Solicit a new Bannerlord-style Faction Commission from regional boards.
+ */
+export function generateCommissionAction(
+  state: GameState,
+  preferredFactionId?: string
+): { ok: boolean; order: FactionCommissionOrder | null; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, order: null, message: 'Cannot request new commissions after the campaign ends.' };
+  }
+  // Ensure expired commissions are reconciled before checking open slots
+  getActiveFactionCommissions(state);
+  const order = generateFactionCommission(state, preferredFactionId);
+  if (!order) {
+    return {
+      ok: false,
+      order: null,
+      message: 'No additional commission slots available from friendly factions right now.',
+    };
+  }
+  return {
+    ok: true,
+    order,
+    message: `New commission posted by ${order.factionName}: ${order.title} (${order.amountRequired} ${order.deliverable} → ${order.rewardSilver}s, +${order.goodwillReward} goodwill).`,
+  };
+}
+
+/**
+ * Interactive action: Fulfill an open Bannerlord Faction Commission with honest colony stock.
+ */
+export function fulfillCommissionAction(
+  state: GameState,
+  commissionId: string
+): {
+  ok: boolean;
+  reason?: string;
+  silverPaid: number;
+  goodwillDelta: number;
+  favorDelta: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      silverPaid: 0,
+      goodwillDelta: 0,
+      favorDelta: 0,
+      message: 'Cannot fulfill commissions after the campaign ends.',
+    };
+  }
+  const res = fulfillFactionCommission(state, commissionId);
+  if (!res.ok) {
+    return {
+      ...res,
+      message:
+        res.reason === 'insufficient_deliverable'
+          ? 'Not enough stockpile to fulfill this commission.'
+          : `Commission could not be fulfilled (${(res.reason ?? 'unavailable').replace(/_/g, ' ')}).`,
+    };
+  }
+  return {
+    ...res,
+    message: `Commission delivered! Earned ${res.silverPaid} silver and +${res.goodwillDelta} faction goodwill.`,
+  };
+}
+
 const HOME_POS = { x: 50, y: 48 };
 
 const SKILL_LABELS: Record<SkillKey, string> = {
@@ -1374,14 +2072,60 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
   const [orbitalConfirmArmed, setOrbitalConfirmArmed] = useState(false);
   const [geoFeedback, setGeoFeedback] = useState<string | null>(null);
-  const geopoliticsVm = useMemo(() => buildWorldGeopoliticsViewModel(state), [state]);
+  const [factionFeedback, setFactionFeedback] = useState<string | null>(null);
+  const [diplomacyTick, setDiplomacyTick] = useState(0);
+  const geopoliticsVm = useMemo(() => buildWorldGeopoliticsViewModel(state), [state, diplomacyTick]);
+  const diplomacyVm = useMemo(() => buildInteractiveDiplomacyViewModel(state), [state, diplomacyTick]);
 
   const handleSurveyPreLandingHistory = () => {
     const history = generatePreLandingWorldHistory(state, state.mapSeed ?? 7001);
     setGeoFeedback(
       `Regional chronicle surveyed (${history.eraSpanYears}-year span, ${history.figures.length} historical figures).`
     );
+    setDiplomacyTick((t) => t + 1);
     onMutate();
+  };
+
+  const handleSurveyHistfigs = () => {
+    const { histfigs, corridors } = ensureDynamicHistfigsAndCorridors(state);
+    setGeoFeedback(
+      `Regional intelligence updated: tracking ${histfigs.length} living historical figures across ${corridors.length} corridors.`
+    );
+    setDiplomacyTick((t) => t + 1);
+    onMutate();
+  };
+
+  const handleRequestFavor = (factionId: FactionId, favorKind: FactionFavorKind) => {
+    const res = requestFactionFavorAction(state, factionId, favorKind);
+    setFactionFeedback(res.effectSummary);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleRespondDemand = (
+    factionId: FactionId,
+    demand: FactionDemandSpec,
+    accept: boolean,
+    demandId?: string
+  ) => {
+    const res = respondFactionDemandAction(state, factionId, demand, accept, demandId);
+    setFactionFeedback(res.summary);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleGenerateCommission = (preferredFactionId?: string) => {
+    const res = generateCommissionAction(state, preferredFactionId);
+    setFactionFeedback(res.message);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleFulfillCommission = (commissionId: string) => {
+    const res = fulfillCommissionAction(state, commissionId);
+    setFactionFeedback(res.message);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
   };
 
   const handleOrbitalGateDecision = (action: 'launch_now' | 'hold_launch' | 'scrub_and_stay') => {
@@ -1399,6 +2143,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     });
     setGeoFeedback(res.summary);
     setOrbitalConfirmArmed(false);
+    setDiplomacyTick((t) => t + 1);
     onMutate();
   };
 
@@ -1409,6 +2154,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         ? 'Stay & Prosper charter initiated. Resolve the three frontier charter dilemmas to lock in your permanent home.'
         : `Stay & Prosper charter could not start (${res.reason ?? 'requirements pending'}).`
     );
+    setDiplomacyTick((t) => t + 1);
     onMutate();
   };
 
@@ -2571,6 +3317,246 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   );
                 })}
               </div>
+
+              {factionFeedback && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-[#1C282D] border border-[#71BD88]/60 p-3 flex items-start justify-between gap-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <Sparkles className="w-4 h-4 text-[#71BD88] shrink-0 mt-0.5" />
+                    <p className="text-xs font-semibold text-[#F1EDE2]">{factionFeedback}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFactionFeedback(null)}
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {/* Going Medieval Favors-vs-Demands Reciprocal Diplomacy */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="world-favors-demands">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <HeartHandshake className="w-4 h-4 text-[#E8AD55]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Faction Favors &amp; Regional Demands
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                    {diplomacyVm.favorsAndDemands.pendingDemands.length} pending demand
+                    {diplomacyVm.favorsAndDemands.pendingDemands.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                {/* Pending Faction Demands */}
+                {diplomacyVm.favorsAndDemands.pendingDemands.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-[#FFCA80]">Pending Faction Demands</div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {diplomacyVm.favorsAndDemands.pendingDemands.map((req) => (
+                        <article
+                          key={req.id}
+                          className="rounded-xl bg-[#11191C]/85 border border-[#E8AD55]/35 p-3 space-y-2"
+                          data-testid={`faction-demand-${req.factionId}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <strong className="text-xs text-[#F1EDE2]">{req.factionName}</strong>
+                            <span className="text-[11px] font-bold text-[#FFCA80] rf-nums">
+                              {req.demand.amount} {req.demand.resource.replace(/_/g, ' ')}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#DAE4E5]">{req.demand.label}</p>
+                          <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                            Stockpile: <strong className={req.canFulfill ? 'text-[#9BDFAC]' : 'text-[#F08076]'}>{req.haveAmount}</strong> / {req.demand.amount} · {req.refusePenaltyHint}
+                          </p>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!req.canFulfill}
+                              onClick={() =>
+                                handleRespondDemand(req.factionId, req.demand, true, req.id)
+                              }
+                              className="min-h-[44px] px-2.5 py-1.5 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                            >
+                              Fulfill Demand
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(state.gameOver || state.victory)}
+                              onClick={() =>
+                                handleRespondDemand(req.factionId, req.demand, false, req.id)
+                              }
+                              className="min-h-[44px] px-2.5 py-1.5 rounded-xl rim-btn-steel text-xs font-bold text-[#F49766] disabled:opacity-50"
+                            >
+                              Refuse Demand
+                            </button>
+                          </div>
+                          {req.fulfillBlocker && (
+                            <p className="text-[11px] text-[#F49766]">{req.fulfillBlocker}</p>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Faction Favor Ledger & Request Favor Buttons */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {diplomacyVm.favorsAndDemands.factions.map((fac) => (
+                    <article
+                      key={fac.factionId}
+                      className="rounded-xl bg-[#11191C]/80 border border-white/10 p-3 space-y-2.5"
+                      data-testid={`faction-favor-card-${fac.factionId}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0"
+                            style={{ backgroundColor: fac.color }}
+                          />
+                          <strong className="text-sm text-[#F1EDE2] truncate">{fac.factionName}</strong>
+                        </div>
+                        <span
+                          className={`text-xs font-extrabold px-2 py-0.5 rounded rf-nums ${
+                            fac.favorBalance > 0
+                              ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                              : fac.favorBalance < 0
+                                ? 'bg-[#E56358]/20 text-[#F08076]'
+                                : 'bg-[#1D2A2F] text-[#AEC0C1]'
+                          }`}
+                        >
+                          Favor {fac.favorBalance > 0 ? `+${fac.favorBalance}` : fac.favorBalance}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                        Demands met {fac.demandsFulfilledCount} · Refused {fac.demandsRefusedCount} · Favors redeemed {fac.favorsRedeemedCount}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {fac.favorActions.map((act) => (
+                          <div key={act.kind} className="space-y-0.5">
+                            <button
+                              type="button"
+                              disabled={!act.canRequest}
+                              onClick={() => handleRequestFavor(fac.factionId, act.kind)}
+                              className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-between gap-1.5 disabled:opacity-50"
+                            >
+                              <span className="truncate">{act.label}</span>
+                              <span className="text-[11px] text-[#FFCA80] rf-nums shrink-0">
+                                {act.costFavors}f
+                              </span>
+                            </button>
+                            <p className="text-[10px] text-[#AEC0C1] leading-snug">
+                              {act.blockerReason ?? act.effectHint}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+
+                      {fac.recentHistory.length > 0 && (
+                        <div className="rounded-lg bg-[#162125] px-2.5 py-1.5 space-y-0.5">
+                          <div className="text-[10px] uppercase tracking-wider font-bold text-[#65B5CE]">
+                            Recent Favor Ledger
+                          </div>
+                          {fac.recentHistory.map((h, i) => (
+                            <p key={i} className="text-[11px] text-[#DAE4E5] rf-nums">
+                              Day {h.worldDay} ({h.delta >= 0 ? `+${h.delta}` : h.delta}): {h.summary}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              </section>
+
+              {/* Bannerlord Faction Commissions */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="world-faction-commissions">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ScrollText className="w-4 h-4 text-[#71BD88]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Faction Supply &amp; Craft Commissions
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                    {diplomacyVm.commissions.active.length} open · {diplomacyVm.commissions.completedCount} delivered
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-[#AEC0C1]">
+                    Deliver genuine colony goods to friendly factions for fair silver, goodwill, and regional standing.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={!diplomacyVm.commissions.canRequestNewCommission}
+                    onClick={() => handleGenerateCommission()}
+                    className="min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold shrink-0 disabled:opacity-50"
+                  >
+                    Solicit Regional Commission
+                  </button>
+                </div>
+                {diplomacyVm.commissions.requestCommissionBlocker && (
+                  <p className="text-[11px] text-[#AEC0C1]">
+                    {diplomacyVm.commissions.requestCommissionBlocker}
+                  </p>
+                )}
+
+                {diplomacyVm.commissions.active.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {diplomacyVm.commissions.active.map((comm) => (
+                      <article
+                        key={comm.id}
+                        className="rounded-xl bg-[#11191C]/85 border border-white/12 p-3 flex flex-col justify-between gap-2"
+                        data-testid={`faction-commission-${comm.id}`}
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <strong className="text-xs text-[#F1EDE2]">{comm.title}</strong>
+                            <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums shrink-0">
+                              {comm.daysLeft}d left
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1]">{comm.factionName}</div>
+                          <div className="text-xs text-[#DAE4E5] rf-nums">
+                            Deliver:{' '}
+                            <strong className={comm.canFulfill ? 'text-[#9BDFAC]' : 'text-[#F08076]'}>
+                              {comm.haveAmount}/{comm.amountRequired} {comm.deliverableLabel}
+                            </strong>
+                          </div>
+                          <div className="text-[11px] text-[#FFCA80] rf-nums">
+                            Reward: {comm.rewardSilver} Silver · +{comm.goodwillReward} Goodwill
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            disabled={!comm.canFulfill}
+                            onClick={() => handleFulfillCommission(comm.id)}
+                            className="w-full min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                          >
+                            Deliver Commission ({comm.amountRequired} {comm.deliverableLabel})
+                          </button>
+                          {comm.fulfillBlocker && (
+                            <p className="text-[11px] text-[#F49766]">{comm.fulfillBlocker}</p>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#AEC0C1]">
+                    No active commissions on the board yet. Solicit a regional commission to accept a supply contract.
+                  </p>
+                )}
+              </section>
 
               {/* Regional Drift-7 World News Ticker */}
               <div className="rim-panel rounded-2xl p-3.5 space-y-2">
@@ -3992,6 +4978,239 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     </article>
                   ))}
                 </div>
+              </section>
+
+              {/* 5. Living Historical Figures (histfigs) & Corridor World State Flips */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-living-histfigs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#E8AD55]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Living Historical Figures &amp; World State Flips
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                    {diplomacyVm.histfigs.figures.length} tracked · {diplomacyVm.histfigs.activeWorldStateFlags.length} active state flip
+                    {diplomacyVm.histfigs.activeWorldStateFlags.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                {!diplomacyVm.histfigs.seeded ? (
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-[#AEC0C1]">
+                      Regional scouts have not catalogued active corridor leaders yet. Survey living historical figures to track world-state shifts.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleSurveyHistfigs}
+                      className="min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold shrink-0"
+                    >
+                      Survey Regional Figures
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {/* Active World State Flags */}
+                    {diplomacyVm.histfigs.activeWorldStateFlags.length > 0 && (
+                      <div className="rounded-xl bg-[#18282C] border border-[#E8AD55]/45 p-2.5 space-y-1.5">
+                        <div className="text-[11px] uppercase tracking-wider font-bold text-[#FFCA80]">
+                          Active Corridor World State Flips
+                        </div>
+                        {diplomacyVm.histfigs.activeWorldStateFlags.map((fl) => (
+                          <div key={fl.flagId} className="text-xs text-[#F1EDE2] flex flex-wrap items-center justify-between gap-1.5">
+                            <span>
+                              <strong>{fl.label}</strong> ({fl.triggerHistfigName} · {fl.triggerStatus}) — {fl.summary}
+                            </span>
+                            <span
+                              className={`text-[11px] font-bold rf-nums ${
+                                fl.banditryDelta < 0 ? 'text-[#9BDFAC]' : 'text-[#F08076]'
+                              }`}
+                            >
+                              Banditry {fl.banditryDelta > 0 ? `+${fl.banditryDelta}` : fl.banditryDelta}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Living Historical Figures Grid */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {diplomacyVm.histfigs.figures.map((fig) => (
+                        <article
+                          key={fig.id}
+                          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-2.5 space-y-1.5"
+                          data-testid={`histfig-${fig.id}`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <strong className="text-xs text-[#F1EDE2] block truncate">
+                                {fig.name}
+                              </strong>
+                              <span className="text-[11px] text-[#FFCA80]">
+                                {fig.title} · {fig.factionName}
+                              </span>
+                            </div>
+                            <span
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded shrink-0 ${
+                                fig.status === 'allied'
+                                  ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                                  : fig.status === 'captured'
+                                    ? 'bg-[#65B5CE]/20 text-[#A1DCEB]'
+                                    : fig.status === 'slain'
+                                      ? 'bg-[#E56358]/20 text-[#F08076]'
+                                      : fig.status === 'exiled'
+                                        ? 'bg-[#A799D6]/20 text-[#D0C5F0]'
+                                        : 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                              }`}
+                            >
+                              {fig.status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                            Age {fig.ageYears} · Home Corridor: <strong className="text-[#DAE4E5]">{fig.homeCorridorName}</strong> · Notoriety {fig.notoriety}
+                          </div>
+                          {fig.recentActions.length > 0 && (
+                            <ul className="space-y-0.5 pt-0.5 border-t border-white/10">
+                              {fig.recentActions.map((act, i) => (
+                                <li key={i} className="text-[11px] text-[#C8D6D7]">
+                                  • {act}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+
+                    {/* Corridor World State Impact Summary */}
+                    {diplomacyVm.histfigs.corridorFlips.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {diplomacyVm.histfigs.corridorFlips.map((cor) => (
+                          <div key={cor.corridorId} className="rounded-xl bg-[#162125] border border-white/10 p-2.5 text-[11px] space-y-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <strong className="text-[#F1EDE2]">{cor.name}</strong>
+                              <span className="font-bold text-[#FFCA80] rf-nums">{cor.priceLabel}</span>
+                            </div>
+                            <div className="text-[#AEC0C1] rf-nums">
+                              Control: {cor.controllingFactionName} · Safety {cor.safetyScore} · Crime {cor.crimeIndex}
+                            </div>
+                            {cor.activeFlagLabels.length > 0 && (
+                              <div className="text-[#9BDFAC]">
+                                Flips: {cor.activeFlagLabels.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* 6. Cross-Run Meta-Legacy Vault Summary Card */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-meta-legacy-vault">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Crown className="w-4 h-4 text-[#FFCA80]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Cross-Run Meta-Legacy Vault
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                    {diplomacyVm.metaLegacyVault.heroesCount} heroes · {diplomacyVm.metaLegacyVault.heirloomsCount} heirlooms ·{' '}
+                    {diplomacyVm.metaLegacyVault.lockedBondsCount} eternal bonds
+                  </span>
+                </div>
+
+                {diplomacyVm.metaLegacyVault.heroesCount === 0 &&
+                diplomacyVm.metaLegacyVault.heirloomsCount === 0 &&
+                diplomacyVm.metaLegacyVault.lockedBondsCount === 0 ? (
+                  <p className="text-xs text-[#AEC0C1]">
+                    No past runs archived in the Meta-Legacy Vault yet. Completed or migrated colonies preserve legendary heroes, single-custody heirlooms, and eternal bonds across future campaigns.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-2">
+                    {/* Archived Past Heroes */}
+                    <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                      <div className="text-xs font-bold text-[#FFCA80]">
+                        Archived Past Heroes ({diplomacyVm.metaLegacyVault.heroesCount})
+                      </div>
+                      {diplomacyVm.metaLegacyVault.heroes.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {diplomacyVm.metaLegacyVault.heroes.map((hero) => (
+                            <div key={hero.canonicalId} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                              <div className="flex items-center justify-between gap-1">
+                                <strong className="text-[#F1EDE2]">{hero.name}</strong>
+                                <span className="text-[#A1DCEB] capitalize">{hero.fate}</span>
+                              </div>
+                              <div className="text-[#AEC0C1]">
+                                {hero.originColonyName} · {hero.role} (Day {hero.archivedDay})
+                              </div>
+                              {hero.deeds[0] && <div className="text-[#DAE4E5]">{hero.deeds[0]}</div>}
+                              {hero.scars.length > 0 && (
+                                <div className="text-[#F49766]">Scars: {hero.scars.join(', ')}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#AEC0C1]">No heroes archived yet.</p>
+                      )}
+                    </div>
+
+                    {/* Single-Custody Heirlooms */}
+                    <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                      <div className="text-xs font-bold text-[#65B5CE]">
+                        Single-Custody Heirlooms ({diplomacyVm.metaLegacyVault.heirloomsCount})
+                      </div>
+                      {diplomacyVm.metaLegacyVault.heirlooms.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {diplomacyVm.metaLegacyVault.heirlooms.map((hr) => (
+                            <div key={hr.heirloomId} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                              <div className="flex items-center justify-between gap-1">
+                                <strong className="text-[#F1EDE2]">{hr.label}</strong>
+                                <span className="text-[10px] font-bold text-[#9BDFAC]">Single Custody</span>
+                              </div>
+                              <div className="text-[#AEC0C1] capitalize">
+                                {hr.kindLabel} · Maker {hr.makerName} ({hr.originColonyName})
+                              </div>
+                              {hr.deedInscription && (
+                                <div className="text-[#DAE4E5] italic">“{hr.deedInscription}”</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#AEC0C1]">No heirlooms archived yet.</p>
+                      )}
+                    </div>
+
+                    {/* Eternal Bonds */}
+                    <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                      <div className="text-xs font-bold text-[#71BD88]">
+                        Eternal Bonds ({diplomacyVm.metaLegacyVault.lockedBondsCount})
+                      </div>
+                      {diplomacyVm.metaLegacyVault.lockedBonds.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {diplomacyVm.metaLegacyVault.lockedBonds.map((b) => (
+                            <div key={b.bondId} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                              <div className="flex items-center justify-between gap-1">
+                                <strong className="text-[#F1EDE2]">
+                                  {b.personAName} &amp; {b.personBName}
+                                </strong>
+                                <span className="text-[#FFCA80] capitalize">{b.kindLabel}</span>
+                              </div>
+                              <div className="text-[#AEC0C1]">{b.originColonyName}</div>
+                              {b.storyLine && <div className="text-[#DAE4E5]">{b.storyLine}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#AEC0C1]">No eternal bonds recorded yet.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </section>
             </div>
           )}

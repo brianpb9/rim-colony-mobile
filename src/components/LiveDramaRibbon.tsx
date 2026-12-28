@@ -1,0 +1,1322 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
+  Flame,
+  Globe,
+  HeartHandshake,
+  Radio,
+  Sparkles,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  getCivDirectives,
+  getCouncilFeed,
+  sanitizeCouncilText,
+  type ActiveCivDirectivesView,
+  type CouncilFeedEntry,
+  type CrewMoraleVenue,
+  type DistrictFocus,
+} from '../game/ai/adviser';
+import { handsFreeActive, type LivingEvent } from '../game/ai/living';
+import { analyzeAllRooms } from '../game/ai/roomDynamics';
+import { isAtCamp } from '../game/character/journey';
+import { getColonyIndex } from '../game/colonyIndex';
+import { SECONDS_PER_DAY } from '../game/constants';
+import type { MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
+import { listTrackedItems, type TrackedItem } from '../game/production/itemLineage';
+import { peekPawnPsychology } from '../game/social/social';
+import type { SocietyLegacy16State } from '../game/social/societyLegacy16';
+import type { EventHistoryEntry, GameState, Pawn, StructureType } from '../game/types';
+import { newsOf, newsTopics } from '../game/world/campNews';
+import type {
+  DynamicHistfig,
+  GeopoliticsLegacy17State,
+  LodgingGuest,
+  WorldStateFlagRecord,
+} from '../game/world/geopoliticsLegacy17';
+
+export type LiveDramaCategory = 'ai' | 'drama' | 'world';
+export type LiveDramaFilter = 'all' | LiveDramaCategory;
+export type LiveDramaTone = 'info' | 'good' | 'warn' | 'danger';
+
+export const MAX_LIVE_DRAMA_ENTRIES = 18;
+
+export const LIVE_DRAMA_FILTERS: readonly { id: LiveDramaFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'ai', label: 'AI Mind' },
+  { id: 'drama', label: 'Drama & Bonds' },
+  { id: 'world', label: 'World & Civ' },
+] as const;
+
+export interface LiveDramaEntry {
+  id: string;
+  category: LiveDramaCategory;
+  badge: string;
+  headline: string;
+  detail: string;
+  tone: LiveDramaTone;
+  day: number;
+  simTime: number;
+  actorId?: string;
+  focusX?: number;
+  focusY?: number;
+  followTarget: string | null;
+  source: string;
+}
+
+export interface LiveDramaSummary {
+  entries: LiveDramaEntry[];
+  latest: LiveDramaEntry | null;
+  counts: {
+    all: number;
+    ai: number;
+    drama: number;
+    world: number;
+  };
+  autopilotActive: boolean;
+}
+
+interface OptionalRuntimeCouncilEntry {
+  id?: string;
+  at?: number;
+  role?: 'leader' | 'crew';
+  provider?: string;
+  model?: string;
+  proposal?: string;
+  status?: 'applied' | 'rejected' | 'fallback';
+  reason?: string;
+  actor?: string;
+  actorId?: string;
+  strategicNote?: string;
+  directiveSummary?: string;
+}
+
+type StateWithOptionalSubsystems = GameState & {
+  societyLegacy16?: Partial<SocietyLegacy16State>;
+  geopoliticsLegacy17?: Partial<GeopoliticsLegacy17State>;
+  councilFeed?: OptionalRuntimeCouncilEntry[];
+  phoneBrain?: {
+    councilFeed?: OptionalRuntimeCouncilEntry[];
+  };
+};
+
+const DISTRICT_FOCUS_LABELS: Record<DistrictFocus, string> = {
+  production_hall: 'Workshop Hall',
+  tavern: 'Frontier Tavern',
+  hearth_cafe: 'Hearth Cafe',
+  entertainment: 'Entertainment Hall',
+  fortify: 'Fortify Perimeter',
+  balanced: 'Balanced Growth',
+};
+
+const MORALE_VENUE_LABELS: Record<CrewMoraleVenue, string> = {
+  tavern: 'Frontier Tavern',
+  hearth_cafe: 'Hearth Cafe',
+  entertainment: 'Entertainment Hall',
+  auto: 'Social Venue',
+};
+
+const COPING_LABELS: Record<string, string> = {
+  comfort_eating: 'Comfort Eating',
+  confiding: 'Confiding in Friends',
+  journaling: 'Private Journaling',
+  athletic_sparring: 'Sparring Drills',
+  solitude_retreat: 'Solitude Retreat',
+  revelry: 'Tavern Revelry',
+  flagellant_grit: 'Stoic Endurance',
+  hide_in_room: 'Withdrawn in Quarters',
+  daze: 'Dazed Wander',
+  food_binge: 'Pantry Binge',
+  tantrum: 'Outburst',
+};
+
+const SECRET_KIND_LABELS: Record<string, string> = {
+  theft: 'Skimmed Supplies',
+  affair: 'Hidden Affair',
+  sabotage: 'Quiet Sabotage',
+  cowardice: 'Deserted Post',
+  forged_ledger: 'Forged Ledger',
+  forbidden_rite: 'Forbidden Rite',
+  hidden_debt: 'Hidden Debt',
+  smuggling: 'Smuggled Goods',
+};
+
+const SKILL_LABELS: Record<string, string> = {
+  construction: 'Builder',
+  cooking: 'Cook',
+  growing: 'Grower',
+  mining: 'Miner',
+  medical: 'Medic',
+  intellectual: 'Scholar',
+  social: 'Envoy',
+  shooting: 'Marksman',
+  melee: 'Guard',
+  crafting: 'Artisan',
+};
+
+const PRODUCTION_STATION_TYPES: readonly StructureType[] = [
+  'forge',
+  'mill',
+  'sewing_table',
+  'herb_bench',
+  'loom',
+];
+
+const DRAMA_EVENT_REGEX =
+  /\b(romance|lover|lovers|rival|rivalry|gossip|rumor|secret|hook|blackmail|coping|stress|break|breakdown|mortal|sacrifice|maimed|bond|bonded|feud|affair|marri|wedding|divorce|grief|memorial|quarrel|argument|duel|betray|owed|favor|dilemma|trial|strike|dispute|storylet|friend|jealous|reconcil|insult|confid|heart)\b/i;
+
+const WORLD_EVENT_REGEX =
+  /\b(tavern|cafe|workshop|entertainment|rec hall|heirloom|masterwork|legendary|frontier inn|inn guest|traveller|traveler|caravan|histfig|world state|world shift|corridor|faction|treaty|expedition|district|settlement|warlord|warden|market|trade|guild|coalition|envoy)\b/i;
+
+const TONE_RANK: Record<LiveDramaTone, number> = {
+  danger: 4,
+  warn: 3,
+  good: 2,
+  info: 1,
+};
+
+/** Scrub control characters, API keys, auth tokens, emails, and phone numbers from display strings. */
+export function sanitizeLiveDramaText(raw: string | undefined | null, maxLen = 140): string {
+  if (typeof raw !== 'string' || !raw) return '';
+  let text = sanitizeCouncilText(raw, Math.max(maxLen * 2, 220));
+  text = text
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|glpat|ya29)[_-][A-Za-z0-9._-]{8,}\b/gi, '[redacted-key]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g, '[redacted-token]')
+    .replace(/([?&](?:api[_-]?key|apikey|key|token|access_token|secret)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
+    .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3,4}[\s.-])\d{3,4}[\s.-]\d{3,4}\b/g, '[redacted-phone]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (text.length <= maxLen) return text;
+  return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
+}
+
+function clampDay(day: unknown, fallback: number): number {
+  return typeof day === 'number' && Number.isFinite(day) ? Math.max(1, Math.floor(day)) : Math.max(1, Math.floor(fallback));
+}
+
+function dayToSimTime(state: GameState, day: number, hour = 12): number {
+  const safeDay = clampDay(day, state.day);
+  const safeHour = Number.isFinite(hour) ? Math.max(0, Math.min(24, hour)) : 12;
+  const currentHour = Number.isFinite(state.hour) ? Math.max(0, Math.min(24, state.hour)) : 12;
+  const currentDayStart = state.gameTime - (currentHour / 24) * SECONDS_PER_DAY;
+  return Math.max(0, currentDayStart + (safeDay - state.day) * SECONDS_PER_DAY + (safeHour / 24) * SECONDS_PER_DAY);
+}
+
+function simTimeToDay(state: GameState, simTime: number): number {
+  if (!Number.isFinite(simTime)) return clampDay(state.day, 1);
+  const currentHour = Number.isFinite(state.hour) ? Math.max(0, Math.min(24, state.hour)) : 12;
+  const currentDayStart = state.gameTime - (currentHour / 24) * SECONDS_PER_DAY;
+  const deltaDays = Math.floor((simTime - currentDayStart) / SECONDS_PER_DAY);
+  return Math.max(1, state.day + deltaDays);
+}
+
+function pawnNameMap(state: GameState): Map<string, Pawn> {
+  const map = new Map<string, Pawn>();
+  for (const p of state.pawns ?? []) {
+    if (p?.id) map.set(p.id, p);
+  }
+  return map;
+}
+
+function resolveName(map: Map<string, Pawn>, id?: string, fallback = 'Colonist'): string {
+  if (!id) return fallback;
+  const found = map.get(id);
+  return found?.name ? sanitizeLiveDramaText(found.name, 28) : fallback;
+}
+
+function resolveTarget(
+  state: GameState,
+  map: Map<string, Pawn>,
+  actorId?: string,
+  focusX?: number,
+  focusY?: number
+): { actorId?: string; focusX?: number; focusY?: number; followTarget: string | null } {
+  const pawn = actorId ? map.get(actorId) : undefined;
+  if (pawn && !pawn.dead && isAtCamp(pawn)) {
+    return {
+      actorId: pawn.id,
+      focusX: typeof focusX === 'number' && Number.isFinite(focusX) ? focusX : pawn.x,
+      focusY: typeof focusY === 'number' && Number.isFinite(focusY) ? focusY : pawn.y,
+      followTarget: pawn.id,
+    };
+  }
+  if (typeof focusX === 'number' && Number.isFinite(focusX) && typeof focusY === 'number' && Number.isFinite(focusY)) {
+    return {
+      actorId,
+      focusX,
+      focusY,
+      followTarget: `place:${Number(focusX.toFixed(1))},${Number(focusY.toFixed(1))}`,
+    };
+  }
+  return { actorId, followTarget: null };
+}
+
+function humanizeToken(raw: string | undefined, map?: Record<string, string>, fallback = 'Update'): string {
+  if (!raw || !raw.trim()) return fallback;
+  const key = raw.trim().toLowerCase();
+  if (map && map[key]) return map[key];
+  const spaced = raw.trim().replace(/[_-]+/g, ' ');
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function humanizeProposalText(raw: string): string {
+  const clean = sanitizeLiveDramaText(raw, 80);
+  if (!clean) return 'Colony task';
+  const stripped = clean.replace(/^priority:/i, 'Priority ');
+  const parts = stripped.split('->').map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const job = humanizeToken(parts[0]);
+    return `${job} · ${parts[1]}`;
+  }
+  return humanizeToken(stripped);
+}
+
+function findPawnByName(state: GameState, nameCandidate: string): Pawn | undefined {
+  const target = nameCandidate.trim().toLowerCase();
+  if (!target) return undefined;
+  return (state.pawns ?? []).find((p) => p.faction === 'colony' && !p.dead && p.name.toLowerCase() === target);
+}
+
+function collectAiMindEntries(
+  state: GameState,
+  map: Map<string, Pawn>,
+  out: LiveDramaEntry[]
+): void {
+  // 1. Live Leader Civilizational Directives (getCivDirectives)
+  const directives: ActiveCivDirectivesView | null = getCivDirectives(state);
+  if (directives) {
+    let headline = 'Leader · Strategy: Colony directive active';
+    if (directives.districtFocus) {
+      headline = `Leader · Strategy: Focus ${DISTRICT_FOCUS_LABELS[directives.districtFocus]}`;
+    } else if (directives.lastQuota) {
+      headline =
+        directives.lastQuota.action === 'tune' && directives.lastQuota.target !== undefined
+          ? `Leader · Quota: Keep ${directives.lastQuota.id} at ${directives.lastQuota.target}`
+          : `Leader · Quota: Boost ${directives.lastQuota.id}`;
+    } else if (directives.moralePlan) {
+      headline = `Leader · Morale: Send crew to ${MORALE_VENUE_LABELS[directives.moralePlan.venue]}`;
+    }
+
+    const detailParts: string[] = [];
+    if (directives.strategicNote) detailParts.push(directives.strategicNote);
+    if (directives.lastQuota && directives.districtFocus) {
+      detailParts.push(
+        directives.lastQuota.action === 'tune' && directives.lastQuota.target !== undefined
+          ? `Quota ${directives.lastQuota.id} -> ${directives.lastQuota.target}`
+          : `Boost ${directives.lastQuota.id}`
+      );
+    }
+    if (directives.moralePlan && (directives.districtFocus || directives.lastQuota)) {
+      detailParts.push(`Morale via ${MORALE_VENUE_LABELS[directives.moralePlan.venue]}`);
+    }
+    if (directives.districtApplied > 0) {
+      detailParts.push(`${directives.districtApplied} district boost${directives.districtApplied === 1 ? '' : 's'} applied`);
+    }
+    if (directives.moraleApplied > 0) {
+      detailParts.push(`${directives.moraleApplied} morale shift${directives.moraleApplied === 1 ? '' : 's'} applied`);
+    }
+
+    out.push({
+      id: `ai-civ-directive-${directives.districtFocus ?? 'active'}-${directives.until}`,
+      category: 'ai',
+      badge: 'Leader',
+      headline: sanitizeLiveDramaText(headline, 92),
+      detail: sanitizeLiveDramaText(detailParts.join(' · ') || 'Active civilizational guidance for Autopilot.', 130),
+      tone: 'info',
+      day: clampDay(state.day, 1),
+      simTime: state.gameTime + 0.5,
+      followTarget: null,
+      source: 'civ_directives',
+    });
+  }
+
+  // 2. Live Council Feed (getCouncilFeed + optional test/runtime state fallback)
+  const opt = state as StateWithOptionalSubsystems;
+  const primaryFeed: CouncilFeedEntry[] = getCouncilFeed(state);
+  const feedSource: OptionalRuntimeCouncilEntry[] =
+    primaryFeed.length > 0
+      ? primaryFeed
+      : Array.isArray(opt.councilFeed) && opt.councilFeed.length > 0
+        ? opt.councilFeed
+        : Array.isArray(opt.phoneBrain?.councilFeed)
+          ? opt.phoneBrain.councilFeed
+          : [];
+
+  const recentFeed = feedSource.slice(-8);
+  for (let i = 0; i < recentFeed.length; i++) {
+    const item = recentFeed[i];
+    const role = item.role === 'crew' ? 'crew' : 'leader';
+    const rawProposal = sanitizeLiveDramaText(item.proposal || 'Colony task', 80);
+    const arrowParts = rawProposal.split('->').map((s) => s.trim());
+    const inferredActorName = item.actor || (arrowParts.length >= 2 ? arrowParts[1] : '');
+    const matchedPawn = item.actorId
+      ? map.get(item.actorId)
+      : inferredActorName
+        ? findPawnByName(state, inferredActorName)
+        : undefined;
+
+    let headline: string;
+    if (role === 'crew') {
+      const actorLabel = sanitizeLiveDramaText(matchedPawn?.name || inferredActorName || 'Resident', 24);
+      const taskLabel = arrowParts.length >= 2 ? humanizeToken(arrowParts[0].replace(/^priority:/i, '')) : humanizeProposalText(rawProposal);
+      headline = `Crew · ${actorLabel}: ${taskLabel}`;
+    } else if (item.directiveSummary) {
+      headline = `Leader · Strategy: ${sanitizeLiveDramaText(item.directiveSummary, 72)}`;
+    } else {
+      headline = `Leader · ${humanizeProposalText(rawProposal)}`;
+    }
+
+    const detailBits: string[] = [];
+    if (item.strategicNote) detailBits.push(item.strategicNote);
+    if (item.reason) detailBits.push(item.reason);
+    const safeModel = sanitizeLiveDramaText(item.model, 28);
+    if (safeModel && safeModel.toLowerCase() !== 'unknown') detailBits.push(safeModel);
+
+    const status = item.status === 'rejected' ? 'rejected' : item.status === 'fallback' ? 'fallback' : 'applied';
+    const simTime = typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : state.gameTime - (recentFeed.length - i) * 0.1;
+    const target = resolveTarget(state, map, matchedPawn?.id ?? item.actorId);
+
+    out.push({
+      id: `ai-council-${item.id || `${role}-${i}-${Math.round(simTime)}`}`,
+      category: 'ai',
+      badge: role === 'crew' ? 'Crew' : 'Leader',
+      headline: sanitizeLiveDramaText(headline, 92),
+      detail: sanitizeLiveDramaText(detailBits.join(' · ') || 'Validated by local colony rules.', 130),
+      tone: status === 'rejected' ? 'warn' : status === 'fallback' ? 'info' : 'good',
+      day: simTimeToDay(state, simTime),
+      simTime,
+      ...target,
+      source: 'council_feed',
+    });
+  }
+
+  // 3. Living Autopilot adviser decisions (state.living.events)
+  const livingEvents: LivingEvent[] = state.living?.events ?? [];
+  const adviserDecisions = livingEvents
+    .filter((e) => e.kind === 'decision' && (e.action === 'adviser' || e.plan?.startsWith('priority-')))
+    .slice(-4);
+  for (const ev of adviserDecisions) {
+    const actorName = resolveName(map, ev.actor, 'Crew');
+    const actionLabel = ev.choice ? humanizeToken(ev.choice) : sanitizeLiveDramaText(ev.text, 56);
+    const target = resolveTarget(state, map, ev.actor, ev.x, ev.y);
+    out.push({
+      id: `ai-living-${ev.id}`,
+      category: 'ai',
+      badge: 'AI Mind',
+      headline: sanitizeLiveDramaText(`Crew · ${actorName}: ${actionLabel}`, 92),
+      detail: sanitizeLiveDramaText(ev.why || ev.text || 'Autopilot task priority updated.', 130),
+      tone: 'info',
+      day: simTimeToDay(state, ev.sim),
+      simTime: ev.sim,
+      ...target,
+      source: 'living_ai',
+    });
+  }
+}
+
+function collectDramaEntries(
+  state: GameState,
+  map: Map<string, Pawn>,
+  out: LiveDramaEntry[]
+): void {
+  // 1. Wildermyth Mortal Choices (pending + recent resolved)
+  const mortalChoices: MortalChoiceRecord[] = state.tacticalMedicine17?.mortalChoices ?? [];
+  for (const m of mortalChoices.slice(-4)) {
+    const isPending = m.status === 'pending';
+    const simTime = isPending
+      ? Math.max(m.triggeredAt || 0, dayToSimTime(state, m.day, state.hour))
+      : m.resolvedAt || m.triggeredAt || dayToSimTime(state, m.day, 14);
+    const target = resolveTarget(state, map, m.pawnId);
+    const outcomeLabel =
+      m.chosenOutcome === 'maimed_survivor'
+        ? 'Maimed Survivor'
+        : m.chosenOutcome === 'last_stand_sacrifice'
+          ? 'Last Stand Sacrifice'
+          : m.chosenOutcome === 'narrow_rescue'
+            ? 'Narrow Rescue'
+            : 'Awaiting Fate';
+    out.push({
+      id: `drama-mortal-${m.id}`,
+      category: 'drama',
+      badge: 'Mortal',
+      headline: sanitizeLiveDramaText(
+        isPending
+          ? `Mortal Choice · ${m.pawnName} faces ${m.attackerName}`
+          : `Mortal Fate · ${m.pawnName} (${outcomeLabel})`,
+        92
+      ),
+      detail: sanitizeLiveDramaText(
+        isPending
+          ? `Critical wound to ${humanizeToken(m.lethalSlot)} — permanent destiny choice awaits.`
+          : m.heroicChronicleText || `Survived ${m.attackerName} with a lasting frontier mark.`,
+        130
+      ),
+      tone: isPending || m.chosenOutcome === 'last_stand_sacrifice' ? 'danger' : 'warn',
+      day: clampDay(m.day, state.day),
+      simTime,
+      ...target,
+      source: 'mortal_choice',
+    });
+  }
+
+  // 2. CK3 Stress & Coping Breaks (read-only peekPawnPsychology)
+  const livingColonists = (state.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  let copingCount = 0;
+  for (const pawn of livingColonists) {
+    if (copingCount >= 4) break;
+    const psych = peekPawnPsychology(pawn);
+    const activeBreak = pawn.mentalBreakUntil > state.gameTime;
+    const hasCoping = psych.copingTraits.length > 0;
+    const hasMutation = psych.mutatedTraits.length > 0;
+    if (!activeBreak && !hasCoping && !hasMutation && psych.stressLevel < 2) continue;
+
+    copingCount += 1;
+    const breakDay = clampDay(psych.lastBreakDay ?? state.day, state.day);
+    const simTime = activeBreak
+      ? state.gameTime - 0.25
+      : dayToSimTime(state, breakDay, Math.max(0, (state.hour || 12) - 0.4));
+    const latestCoping = hasCoping ? humanizeToken(psych.copingTraits[psych.copingTraits.length - 1], COPING_LABELS) : '';
+    const latestMutation = hasMutation ? sanitizeLiveDramaText(psych.mutatedTraits[psych.mutatedTraits.length - 1], 28) : '';
+
+    const headline = activeBreak
+      ? `Mental Break · ${pawn.name}: ${humanizeToken(pawn.mentalBreakType ?? undefined, COPING_LABELS, 'Overwhelmed')}`
+      : hasMutation
+        ? `Trait Shift · ${pawn.name} became ${latestMutation}`
+        : hasCoping
+          ? `Coping Break · ${pawn.name}: ${latestCoping}`
+          : `Stress Strain · ${pawn.name} (Level ${psych.stressLevel})`;
+
+    const target = resolveTarget(state, map, pawn.id);
+    out.push({
+      id: `drama-coping-${pawn.id}-${psych.stressLevel}-${psych.copingTraits.length}-${psych.mutatedTraits.length}-${activeBreak ? 'brk' : 'ok'}`,
+      category: 'drama',
+      badge: activeBreak ? 'Break' : 'Stress',
+      headline: sanitizeLiveDramaText(headline, 92),
+      detail: sanitizeLiveDramaText(
+        `Stress ${Math.round(psych.stress)}/400 · Focus ${Math.round(psych.focus)}/100${latestCoping ? ` · ${latestCoping}` : ''}`,
+        130
+      ),
+      tone: activeBreak || psych.stressLevel >= 3 ? 'danger' : 'warn',
+      day: breakDay,
+      simTime,
+      ...target,
+      source: 'coping_break',
+    });
+  }
+
+  // 3. Society Legacy 16: Secrets, Hooks, Gossip/Opinion Claims, Triad Dilemmas, Conversations, Cues (READ-ONLY)
+  const soc = (state as StateWithOptionalSubsystems).societyLegacy16;
+  if (soc) {
+    // Active hooks
+    const hooks = (soc.secretHooks ?? []).filter((h) => h.active).slice(-4);
+    for (const hook of hooks) {
+      const holderName = resolveName(map, hook.holderId, 'Someone');
+      const targetName = resolveName(map, hook.targetId, 'a rival');
+      const target = resolveTarget(state, map, hook.holderId);
+      out.push({
+        id: `drama-hook-${hook.id}`,
+        category: 'drama',
+        badge: 'Hook',
+        headline: sanitizeLiveDramaText(
+          `${hook.strength === 'strong' ? 'Strong Hook' : 'Weak Hook'} · ${holderName} over ${targetName}`,
+          92
+        ),
+        detail: sanitizeLiveDramaText(hook.reason || `${holderName} holds leverage over ${targetName}.`, 130),
+        tone: hook.strength === 'strong' ? 'danger' : 'warn',
+        day: clampDay(hook.formedDay, state.day),
+        simTime: dayToSimTime(state, hook.formedDay, 15.5),
+        ...target,
+        source: 'society_hook',
+      });
+    }
+
+    // Secrets (lore secrets only — sanitized against keys/PII)
+    const secrets = (soc.secrets ?? []).slice(-4);
+    for (const sec of secrets) {
+      const subjectName = resolveName(map, sec.subjectId, 'Resident');
+      const target = resolveTarget(state, map, sec.subjectId);
+      const witnessCount = Math.max(0, (sec.holderIds?.length ?? 1) - 1);
+      out.push({
+        id: `drama-secret-${sec.id}`,
+        category: 'drama',
+        badge: 'Secret',
+        headline: sanitizeLiveDramaText(
+          `${sec.revealedPublicly ? 'Exposed Secret' : 'Whispered Secret'} · ${subjectName}: ${humanizeToken(sec.kind, SECRET_KIND_LABELS)}`,
+          92
+        ),
+        detail: sanitizeLiveDramaText(
+          sec.summary || `${witnessCount} witness${witnessCount === 1 ? '' : 'es'} aware of this secret.`,
+          130
+        ),
+        tone: sec.revealedPublicly ? 'danger' : 'warn',
+        day: clampDay(state.day, 1),
+        simTime: dayToSimTime(state, state.day, Math.max(0, (state.hour || 12) - 0.6)),
+        ...target,
+        source: 'society_secret',
+      });
+    }
+
+    // Gossip / Opinion Claims
+    const claims = (soc.opinionClaims ?? [])
+      .filter((c) => c.status === 'active' || c.status === 'contested' || c.status === 'corroborated')
+      .slice(-4);
+    for (const claim of claims) {
+      const targetName = resolveName(map, claim.targetId, 'Camp');
+      const target = resolveTarget(state, map, claim.targetId);
+      out.push({
+        id: `drama-gossip-${claim.id}`,
+        category: 'drama',
+        badge: 'Gossip',
+        headline: sanitizeLiveDramaText(
+          `Gossip · ${claim.topic ? humanizeToken(claim.topic) : targetName} (${targetName})`,
+          92
+        ),
+        detail: sanitizeLiveDramaText(claim.claimText || `Camp rumors circulating around ${targetName}.`, 130),
+        tone: claim.valence < 0 ? 'warn' : 'good',
+        day: clampDay(claim.originDay, state.day),
+        simTime: dayToSimTime(state, claim.originDay, 14.5),
+        ...target,
+        source: 'society_gossip',
+      });
+    }
+
+    // Triad Dilemmas
+    const dilemmas = (soc.triadDilemmas ?? []).slice(-3);
+    for (const d of dilemmas) {
+      const a = resolveName(map, d.partyAId, 'Ally');
+      const b = resolveName(map, d.partyBId, 'Rival');
+      const c = resolveName(map, d.mediatorCId, 'Mediator');
+      const target = resolveTarget(state, map, d.mediatorCId);
+      out.push({
+        id: `drama-triad-${d.id}`,
+        category: 'drama',
+        badge: 'Dilemma',
+        headline: sanitizeLiveDramaText(`Camp Dilemma · ${d.title}`, 92),
+        detail: sanitizeLiveDramaText(`${a}, ${b}, and ${c} · ${d.resolved ? 'Resolved' : 'Tension unfolding'}`, 130),
+        tone: d.resolved ? 'info' : 'warn',
+        day: clampDay(d.day, state.day),
+        simTime: dayToSimTime(state, d.day, 15),
+        ...target,
+        source: 'society_triad',
+      });
+    }
+
+    // Notable deep conversations
+    const convs = (soc.conversations ?? [])
+      .filter(
+        (c) =>
+          c.outcomeKind === 'conflict_escalated' ||
+          c.outcomeKind === 'disagreement_exposed' ||
+          c.outcomeKind === 'idea_sparked' ||
+          c.outcomeKind === 'bond_deepened' ||
+          Math.abs(c.opinionDeltaAtoB ?? 0) >= 5
+      )
+      .slice(-3);
+    for (const c of convs) {
+      const speaker = resolveName(map, c.speakerId, 'Colonist');
+      const listener = resolveName(map, c.listenerId, 'Colonist');
+      const target = resolveTarget(state, map, c.speakerId);
+      const isConflict =
+        c.outcomeKind === 'conflict_escalated' ||
+        c.outcomeKind === 'disagreement_exposed' ||
+        (c.opinionDeltaAtoB ?? 0) < 0;
+      out.push({
+        id: `drama-conv-${c.id}`,
+        category: 'drama',
+        badge: isConflict ? 'Rivalry' : 'Bond',
+        headline: sanitizeLiveDramaText(
+          `${speaker} & ${listener} · ${c.outcomeKind === 'idea_sparked' ? 'Sparked a shared idea' : isConflict ? 'Heated disagreement' : 'Deepened their bond'}`,
+          92
+        ),
+        detail: sanitizeLiveDramaText(c.longTermEffect || humanizeToken(c.topic), 130),
+        tone: isConflict ? 'warn' : 'good',
+        day: clampDay(c.day, state.day),
+        simTime: dayToSimTime(state, c.day, 13.5),
+        ...target,
+        source: 'society_conversation',
+      });
+    }
+
+    // Observable behavioral cues
+    const cues = (soc.behavioralCues ?? []).slice(-3);
+    for (const cue of cues) {
+      const actor = resolveName(map, cue.actorId, 'Colonist');
+      const other = resolveName(map, cue.targetId, 'Colonist');
+      const target = resolveTarget(state, map, cue.actorId);
+      out.push({
+        id: `drama-cue-${cue.id}`,
+        category: 'drama',
+        badge: cue.category === 'rival' ? 'Rivalry' : 'Bond',
+        headline: sanitizeLiveDramaText(`${actor} & ${other} · ${cue.visibleActionText}`, 92),
+        detail: sanitizeLiveDramaText(cue.outcomeEffect || `Visible ${cue.category} moment in camp.`, 130),
+        tone: cue.category === 'rival' ? 'warn' : 'good',
+        day: clampDay(cue.day, state.day),
+        simTime: dayToSimTime(state, cue.day, 12.5),
+        ...target,
+        source: 'society_cue',
+      });
+    }
+  }
+
+  // 4. Camp News (newsOf)
+  const book = newsOf(state);
+  if (book?.entries?.length) {
+    for (const item of book.entries.slice(0, 6)) {
+      const isWorld = item.category === 'market';
+      const target = resolveTarget(state, map, item.actor);
+      out.push({
+        id: `news-${item.id}`,
+        category: isWorld ? 'world' : 'drama',
+        badge: newsTopics[item.category] ?? 'Camp',
+        headline: sanitizeLiveDramaText(item.title, 92),
+        detail: sanitizeLiveDramaText(item.text, 130),
+        tone: item.category === 'ring' || item.category === 'inheritance' ? 'warn' : 'info',
+        day: clampDay(item.day, state.day),
+        simTime: item.sim,
+        ...target,
+        source: 'camp_news',
+      });
+    }
+  }
+
+  // 5. Living social/drama events
+  const livingEvents: LivingEvent[] = state.living?.events ?? [];
+  const socialLiving = livingEvents
+    .filter((e) => {
+      if (e.kind === 'decision' && (e.action === 'adviser' || e.plan?.startsWith('priority-'))) return false;
+      return Boolean(e.debate || e.memory || DRAMA_EVENT_REGEX.test(`${e.text} ${e.why ?? ''} ${e.plan ?? ''}`));
+    })
+    .slice(-5);
+  for (const ev of socialLiving) {
+    const actor = resolveName(map, ev.actor, 'Colony');
+    const target = resolveTarget(state, map, ev.actor, ev.x, ev.y);
+    out.push({
+      id: `drama-living-${ev.id}`,
+      category: 'drama',
+      badge: ev.debate ? 'Debate' : 'Drama',
+      headline: sanitizeLiveDramaText(
+        ev.debate ? `${actor} · ${ev.debate.revision || ev.text}` : `${actor} · ${ev.text}`,
+        92
+      ),
+      detail: sanitizeLiveDramaText(ev.debate ? ev.debate.exchange : ev.why || ev.after || 'Emergent camp moment.', 130),
+      tone: ev.debate ? 'warn' : 'info',
+      day: simTimeToDay(state, ev.sim),
+      simTime: ev.sim,
+      ...target,
+      source: 'living_drama',
+    });
+  }
+
+  // 6. Grounded Event History entries (drama + world events)
+  const history: EventHistoryEntry[] = (state.eventHistory ?? []).slice(-20);
+  for (const ev of history) {
+    const combined = `${ev.title} ${ev.detail}`;
+    const isDrama = DRAMA_EVENT_REGEX.test(combined);
+    const isWorld = !isDrama && WORLD_EVENT_REGEX.test(combined);
+    if (!isDrama && !isWorld) continue;
+    const actorId = ev.actorId ?? ev.actorIds?.[0];
+    const target = resolveTarget(state, map, actorId, ev.focusX, ev.focusY);
+    out.push({
+      id: `hist-${ev.id}`,
+      category: isDrama ? 'drama' : 'world',
+      badge: isDrama ? 'Drama' : 'World',
+      headline: sanitizeLiveDramaText(ev.title, 92),
+      detail: sanitizeLiveDramaText(ev.detail || ev.title, 130),
+      tone: ev.severity,
+      day: clampDay(ev.day, state.day),
+      simTime: dayToSimTime(state, ev.day, ev.hour),
+      ...target,
+      source: 'event_history',
+    });
+  }
+}
+
+function firstBuiltStructureCoords(
+  state: GameState,
+  types: readonly StructureType[]
+): { count: number; x?: number; y?: number } {
+  const idx = getColonyIndex(state);
+  let count = 0;
+  let x: number | undefined;
+  let y: number | undefined;
+  for (const st of types) {
+    const tiles = idx.structureTiles[st];
+    if (!tiles?.length) continue;
+    for (const tile of tiles) {
+      if (!tile.structure || tile.structure.hp <= 0 || tile.fire || tile.designation === 'deconstruct') continue;
+      count += 1;
+      if (x === undefined) {
+        x = tile.x + 0.5;
+        y = tile.y + 0.5;
+      }
+    }
+  }
+  return { count, x, y };
+}
+
+function collectWorldCivEntries(
+  state: GameState,
+  map: Map<string, Pawn>,
+  out: LiveDramaEntry[]
+): void {
+  // 1. Completed Showcase Districts (Frontier Tavern, Hearth Cafe, Workshop Hall, Entertainment Hall)
+  const rooms = analyzeAllRooms(state);
+  const districtSpecs: Array<{
+    key: string;
+    label: string;
+    roomFn: string;
+    structures: readonly StructureType[];
+    offsetHr: number;
+  }> = [
+    { key: 'tavern', label: 'Frontier Tavern', roomFn: 'tavern', structures: ['tavern_bar'], offsetHr: 0.7 },
+    { key: 'cafe', label: 'Hearth Cafe', roomFn: 'hearth_cafe', structures: ['hearth_cafe'], offsetHr: 0.8 },
+    { key: 'workshop', label: 'Workshop Hall', roomFn: 'production_hall', structures: PRODUCTION_STATION_TYPES, offsetHr: 0.9 },
+    { key: 'rec', label: 'Entertainment Hall', roomFn: 'entertainment_hall', structures: ['game_hall'], offsetHr: 1.0 },
+  ];
+
+  for (const spec of districtSpecs) {
+    const matchedRooms = rooms.filter((r) => r.dynamicFunction === spec.roomFn);
+    const built = firstBuiltStructureCoords(state, spec.structures);
+    if (matchedRooms.length === 0 && built.count === 0) continue;
+    const indoors = matchedRooms.length > 0;
+    const stationCount = Math.max(matchedRooms.length, built.count);
+    const target = resolveTarget(state, map, undefined, built.x, built.y);
+    out.push({
+      id: `world-district-${spec.key}`,
+      category: 'world',
+      badge: 'District',
+      headline: sanitizeLiveDramaText(`District Active · ${spec.label}${indoors ? ' (Indoors)' : ''}`, 92),
+      detail: sanitizeLiveDramaText(
+        `${stationCount} active ${stationCount === 1 ? 'station' : 'stations'} elevating colony life.`,
+        130
+      ),
+      tone: 'good',
+      day: clampDay(state.day, 1),
+      simTime: dayToSimTime(state, state.day, Math.max(0, (state.hour || 12) - spec.offsetHr)),
+      ...target,
+      source: 'district',
+    });
+  }
+
+  // 2. Living Heirloom Masterworks (itemLineage — read-only WeakMap lookup)
+  const trackedItems: TrackedItem[] = listTrackedItems(state);
+  const heirlooms = trackedItems
+    .filter(
+      (item) =>
+        item.quality === 'masterwork' ||
+        item.qualityTier === 'masterwork' ||
+        item.qualityTier === 'legendary' ||
+        item.heirloomTier !== 'ordinary'
+    )
+    .sort((a, b) => b.craftedDay - a.craftedDay || b.renownScore - a.renownScore)
+    .slice(0, 4);
+
+  for (const item of heirlooms) {
+    const tierLabel =
+      item.qualityTier === 'legendary' || item.heirloomTier === 'legendary'
+        ? 'Legendary'
+        : item.qualityTier === 'masterwork' || item.quality === 'masterwork'
+          ? 'Masterwork'
+          : item.heirloomTier === 'heirloom'
+            ? 'Heirloom'
+            : 'Storied';
+    const holderId = item.custody.location === 'equipped' ? item.custody.holderId : item.makerId;
+    const holderNote =
+      item.custody.location === 'equipped' ? ` · Wielded by ${item.custody.holderName}` : '';
+    const markNote = item.makersMark ? ` · "${item.makersMark}"` : '';
+    const target = resolveTarget(state, map, holderId);
+    out.push({
+      id: `world-heirloom-${item.id}`,
+      category: 'world',
+      badge: 'Heirloom',
+      headline: sanitizeLiveDramaText(`Living Heirloom · ${item.name} (${tierLabel})`, 92),
+      detail: sanitizeLiveDramaText(`Forged by ${item.makerName}${markNote}${holderNote}`, 130),
+      tone: 'good',
+      day: clampDay(item.craftedDay, state.day),
+      simTime: dayToSimTime(state, item.craftedDay, 16),
+      ...target,
+      source: 'heirloom',
+    });
+  }
+
+  // 3. Frontier Inn Guest Arrivals & Kenshi Histfig World State Shifts (geopoliticsLegacy17 — READ-ONLY)
+  const geo = (state as StateWithOptionalSubsystems).geopoliticsLegacy17;
+  if (geo) {
+    const guests: LodgingGuest[] = [...(geo.lodgingGuests ?? [])]
+      .sort((a, b) => (b.arrivedWorldDay ?? 0) - (a.arrivedWorldDay ?? 0))
+      .slice(0, 4);
+    for (const guest of guests) {
+      const statusText =
+        guest.status === 'staying'
+          ? 'checked in'
+          : guest.status === 'returned_partner'
+            ? 'returned as partner'
+            : guest.status === 'returned_rival'
+              ? 'returned as rival'
+              : guest.status === 'joined_colony'
+                ? 'joined the colony'
+                : guest.status === 'departed_soured'
+                  ? 'departed soured'
+                  : 'visited camp';
+      const skillText = humanizeToken(guest.skill, SKILL_LABELS, 'Traveller');
+      out.push({
+        id: `world-inn-${guest.id}`,
+        category: 'world',
+        badge: 'Frontier Inn',
+        headline: sanitizeLiveDramaText(`Frontier Inn · ${guest.name} ${statusText}`, 92),
+        detail: sanitizeLiveDramaText(
+          `${skillText} Lv.${guest.skillLevel} · ${guest.silverPaid > 0 ? `${guest.silverPaid}s paid` : `${guest.dailyBedFeeSilver}s/day lodging`}`,
+          130
+        ),
+        tone: guest.status === 'departed_soured' || guest.status === 'returned_rival' ? 'warn' : 'good',
+        day: clampDay(guest.arrivedWorldDay, state.day),
+        simTime: dayToSimTime(state, guest.arrivedWorldDay, 14),
+        followTarget: null,
+        source: 'frontier_inn',
+      });
+    }
+
+    const flags: WorldStateFlagRecord[] = Object.values(geo.worldStateFlags ?? {})
+      .filter((f) => Boolean(f && f.active))
+      .sort((a, b) => (b.activatedWorldDay ?? 0) - (a.activatedWorldDay ?? 0))
+      .slice(0, 4);
+    const flaggedHistfigIds = new Set<string>();
+    for (const flag of flags) {
+      flaggedHistfigIds.add(flag.triggerHistfigId);
+      out.push({
+        id: `world-flag-${flag.flagId}`,
+        category: 'world',
+        badge: 'World Shift',
+        headline: sanitizeLiveDramaText(`World State · ${flag.label}`, 92),
+        detail: sanitizeLiveDramaText(
+          `${flag.triggerHistfigName} (${flag.triggerStatus}) · ${flag.summary}`,
+          130
+        ),
+        tone: flag.banditryDelta > 0 ? 'warn' : 'good',
+        day: clampDay(flag.activatedWorldDay, state.day),
+        simTime: dayToSimTime(state, flag.activatedWorldDay, 17),
+        followTarget: null,
+        source: 'histfig_world_state',
+      });
+    }
+
+    const notableHistfigs: DynamicHistfig[] = (geo.histfigs ?? [])
+      .filter((hf) => !flaggedHistfigIds.has(hf.id) && (hf.status !== 'alive' || (hf.deeds?.length ?? 0) > 0))
+      .sort((a, b) => (b.lastSimulatedWorldDay ?? 0) - (a.lastSimulatedWorldDay ?? 0))
+      .slice(0, 2);
+    for (const hf of notableHistfigs) {
+      const latestDeed = hf.deeds?.length ? ` · ${hf.deeds[hf.deeds.length - 1]}` : '';
+      out.push({
+        id: `world-histfig-${hf.id}-${hf.status}`,
+        category: 'world',
+        badge: 'Histfig',
+        headline: sanitizeLiveDramaText(`World Figure · ${hf.name} (${hf.status})`, 92),
+        detail: sanitizeLiveDramaText(`${hf.title}${latestDeed}`, 130),
+        tone: hf.status === 'allied' ? 'good' : hf.status === 'dead' || hf.status === 'imprisoned' ? 'warn' : 'info',
+        day: clampDay(hf.lastSimulatedWorldDay, state.day),
+        simTime: dayToSimTime(state, hf.lastSimulatedWorldDay, 15),
+        followTarget: null,
+        source: 'histfig',
+      });
+    }
+  }
+}
+
+/**
+ * Pure, read-only aggregator of real grounded simulation events across AI Mind,
+ * Drama & Bonds, and Civilization & World. Strictly newest-first, bounded to 18 items,
+ * with zero API keys and zero PII.
+ */
+export function buildLiveDramaEntries(state: GameState): LiveDramaEntry[] {
+  const raw: LiveDramaEntry[] = [];
+  const map = pawnNameMap(state);
+
+  collectAiMindEntries(state, map, raw);
+  collectDramaEntries(state, map, raw);
+  collectWorldCivEntries(state, map, raw);
+
+  // Deduplicate by (category, normalized headline), preserving the newest entry
+  const deduped = new Map<string, LiveDramaEntry>();
+  for (const entry of raw) {
+    if (!entry.headline.trim()) continue;
+    const key = `${entry.category}::${entry.headline.toLowerCase()}`;
+    const existing = deduped.get(key);
+    if (!existing || entry.simTime > existing.simTime) {
+      deduped.set(key, entry);
+    }
+  }
+
+  return Array.from(deduped.values())
+    .sort((a, b) => {
+      if (b.simTime !== a.simTime) return b.simTime - a.simTime;
+      if (b.day !== a.day) return b.day - a.day;
+      if (TONE_RANK[b.tone] !== TONE_RANK[a.tone]) return TONE_RANK[b.tone] - TONE_RANK[a.tone];
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, MAX_LIVE_DRAMA_ENTRIES);
+}
+
+export function filterLiveDramaEntries(
+  entries: readonly LiveDramaEntry[],
+  filter: LiveDramaFilter
+): LiveDramaEntry[] {
+  if (filter === 'all') return [...entries];
+  return entries.filter((entry) => entry.category === filter);
+}
+
+export function buildLiveDramaSummary(state: GameState): LiveDramaSummary {
+  const entries = buildLiveDramaEntries(state);
+  let ai = 0;
+  let drama = 0;
+  let world = 0;
+  for (const e of entries) {
+    if (e.category === 'ai') ai += 1;
+    else if (e.category === 'drama') drama += 1;
+    else world += 1;
+  }
+  return {
+    entries,
+    latest: entries[0] ?? null,
+    counts: { all: entries.length, ai, drama, world },
+    autopilotActive: handsFreeActive(state) || Boolean(state.autopilot?.enabled),
+  };
+}
+
+function categoryMeta(category: LiveDramaCategory): {
+  shortLabel: 'AI' | 'Drama' | 'World';
+  pillClass: string;
+  badgeClass: string;
+} {
+  if (category === 'ai') {
+    return {
+      shortLabel: 'AI',
+      pillClass: 'bg-[#12232B]/94 border-[#65B5CE]/55 text-[#E5F4F8]',
+      badgeClass: 'bg-[#65B5CE]/20 border-[#65B5CE]/50 text-[#98DBEC]',
+    };
+  }
+  if (category === 'drama') {
+    return {
+      shortLabel: 'Drama',
+      pillClass: 'bg-[#291C1B]/94 border-[#E8AD55]/55 text-[#FCE8CA]',
+      badgeClass: 'bg-[#E8AD55]/20 border-[#E8AD55]/50 text-[#FFD28A]',
+    };
+  }
+  return {
+    shortLabel: 'World',
+    pillClass: 'bg-[#152622]/94 border-[#71BD88]/50 text-[#E5F7EC]',
+    badgeClass: 'bg-[#71BD88]/20 border-[#71BD88]/50 text-[#9CE3B2]',
+  };
+}
+
+function CategoryIcon({ category, size = 13 }: { category: LiveDramaCategory; size?: number }) {
+  if (category === 'ai') return <Bot size={size} className="shrink-0" aria-hidden />;
+  if (category === 'drama') return <Flame size={size} className="shrink-0" aria-hidden />;
+  return <Globe size={size} className="shrink-0" aria-hidden />;
+}
+
+export interface LiveDramaRibbonProps {
+  state: GameState;
+  drawerOpen: boolean;
+  onDrawerOpenChange: (open: boolean) => void;
+  showPill?: boolean;
+  compact?: boolean;
+  isLandscape?: boolean;
+  onFocusEntry?: (entry: LiveDramaEntry) => void;
+  onOpenCouncil?: () => void;
+  onOpenSociety?: () => void;
+}
+
+export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
+  state,
+  drawerOpen,
+  onDrawerOpenChange,
+  showPill = true,
+  compact = false,
+  isLandscape = false,
+  onFocusEntry,
+  onOpenCouncil,
+  onOpenSociety,
+}) => {
+  const [collapsed, setCollapsed] = useState(false);
+  const [filter, setFilter] = useState<LiveDramaFilter>('all');
+
+  const refreshBucket = Math.floor(state.gameTime / 2);
+  const summary = useMemo(
+    () => buildLiveDramaSummary(state),
+    [
+      state,
+      state.day,
+      refreshBucket,
+      state.living?.serial,
+      state.eventHistory?.length,
+      state.campNews?.serial,
+      state.tacticalMedicine17?.mortalChoices?.length,
+    ]
+  );
+
+  const filteredEntries = useMemo(
+    () => filterLiveDramaEntries(summary.entries, filter),
+    [summary.entries, filter]
+  );
+
+  const latest = summary.latest;
+  const shouldRenderPill = showPill && (Boolean(latest) || summary.autopilotActive);
+
+  if (!shouldRenderPill && !drawerOpen) return null;
+
+  const pillCategory: LiveDramaCategory = latest?.category ?? 'ai';
+  const meta = categoryMeta(pillCategory);
+  const pillHeadline = latest
+    ? latest.headline
+    : 'Autopilot Mind · Observing colony priorities';
+
+  return (
+    <>
+      {shouldRenderPill && !drawerOpen && (
+        <div
+          data-testid="live-drama-ribbon"
+          className={`pointer-events-auto flex items-center justify-center max-w-full ${
+            compact ? 'w-full max-w-[304px]' : isLandscape ? 'w-full max-w-[344px]' : 'w-full max-w-[384px]'
+          }`}
+        >
+          {collapsed ? (
+            <button
+              type="button"
+              data-testid="live-drama-restore-btn"
+              onClick={() => setCollapsed(false)}
+              aria-label="Show Live AI Mind and Colony Drama Ribbon"
+              className="min-h-[44px] min-w-[44px] px-3 rounded-full bg-[#132026]/92 border border-[#65B5CE]/45 text-[#DCECF0] text-xs font-bold shadow-lg flex items-center gap-1.5 hover:border-[#E8AD55]/70 transition"
+            >
+              <Sparkles size={14} className="text-[#E8AD55] shrink-0" aria-hidden />
+              <span>Live Feed</span>
+              {summary.counts.all > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] rf-nums">
+                  {summary.counts.all}
+                </span>
+              )}
+            </button>
+          ) : (
+            <div
+              className={`w-full min-h-[44px] rounded-full border shadow-lg flex items-center gap-1 pl-1.5 pr-1 transition ${meta.pillClass}`}
+            >
+              <button
+                type="button"
+                data-testid="live-drama-pill"
+                aria-expanded={drawerOpen}
+                aria-label={`Open Colony Drama and AI Mind Drawer: ${pillHeadline}`}
+                onClick={() => onDrawerOpenChange(true)}
+                className="min-h-[44px] flex-1 min-w-0 flex items-center gap-1.5 px-1.5 text-left"
+              >
+                <span
+                  className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold uppercase tracking-wide ${meta.badgeClass}`}
+                >
+                  <CategoryIcon category={pillCategory} size={11} />
+                  <span>{meta.shortLabel}</span>
+                </span>
+                <span className="min-w-0 flex-1 truncate text-xs font-semibold">
+                  {pillHeadline}
+                </span>
+                <ChevronUp size={15} className="shrink-0 opacity-80" aria-hidden />
+              </button>
+              <button
+                type="button"
+                data-testid="live-drama-collapse-btn"
+                onClick={() => setCollapsed(true)}
+                aria-label="Collapse Live Drama Ribbon"
+                title="Collapse ribbon"
+                className="min-h-[44px] min-w-[44px] shrink-0 rounded-full flex items-center justify-center text-[#AEC0C1] hover:text-white hover:bg-white/10 transition"
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {drawerOpen && (
+        <aside
+          role="region"
+          aria-label="Colony Drama and AI Mind Drawer"
+          data-testid="live-drama-drawer"
+          className={`pointer-events-auto fixed z-[38] flex flex-col rim-panel rounded-2xl border border-[#65B5CE]/50 shadow-2xl overflow-hidden ${
+            isLandscape
+              ? 'right-[max(8px,env(safe-area-inset-right,0px))] top-[max(8px,env(safe-area-inset-top,0px))] bottom-[max(8px,env(safe-area-inset-bottom,0px))] w-[min(348px,calc(100vw-16px))]'
+              : 'inset-x-2 bottom-[calc(env(safe-area-inset-bottom,0px)+8px)] mx-auto max-w-[430px] max-h-[62dvh]'
+          }`}
+        >
+          {/* Drawer Header */}
+          <div className="shrink-0 px-3 py-2 bg-[#162329] border-b border-white/10 flex items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-2">
+              <Sparkles size={16} className="text-[#E8AD55] shrink-0" aria-hidden />
+              <div className="min-w-0">
+                <h2 className="rim-display text-sm font-bold text-[#F1EDE2] truncate leading-tight">
+                  Colony Drama &amp; AI Mind
+                </h2>
+                <div className="flex items-center gap-1.5 text-[10px] text-[#AEC0C1]">
+                  {summary.autopilotActive ? (
+                    <span className="inline-flex items-center gap-1 text-[#9CE3B2] font-semibold">
+                      <Radio size={10} aria-hidden />
+                      Autopilot Live
+                    </span>
+                  ) : (
+                    <span>Live Feed</span>
+                  )}
+                  <span>·</span>
+                  <span className="rf-nums">Day {state.day}</span>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="live-drama-close-btn"
+              onClick={() => onDrawerOpenChange(false)}
+              aria-label="Close Colony Drama and AI Mind Drawer"
+              className="min-h-[44px] min-w-[44px] rounded-xl bg-[#26363B] text-[#DCECF0] hover:bg-[#31454B] flex items-center justify-center shrink-0 transition"
+            >
+              <ChevronDown size={18} aria-hidden />
+            </button>
+          </div>
+
+          {/* 4 Category Filter Pills */}
+          <div
+            data-testid="live-drama-filters"
+            className="shrink-0 px-2.5 py-2 bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto no-scrollbar"
+          >
+            {LIVE_DRAMA_FILTERS.map((tab) => {
+              const count = summary.counts[tab.id];
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`live-drama-filter-${tab.id}`}
+                  aria-pressed={active}
+                  onClick={() => setFilter(tab.id)}
+                  className={`shrink-0 min-h-[44px] px-3 rounded-full border text-xs font-bold flex items-center gap-1.5 transition ${
+                    active
+                      ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#FFD28A]'
+                      : 'bg-[#1B2A31] border-white/10 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] rf-nums">
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Scrollable Live Feed */}
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1.5">
+            {filteredEntries.length === 0 ? (
+              <div
+                data-testid="live-drama-empty"
+                className="rounded-xl bg-[#11191C]/75 border border-white/10 p-4 text-center text-xs text-[#AEC0C1] leading-relaxed"
+              >
+                No events recorded in this channel yet. As the AI Council, colonists, and frontier world act, live moments appear here.
+              </div>
+            ) : (
+              filteredEntries.map((entry) => {
+                const entryMeta = categoryMeta(entry.category);
+                const canFocus = Boolean(onFocusEntry && (entry.followTarget || entry.focusX !== undefined));
+                const cardBody = (
+                  <>
+                    <div className="flex items-center justify-between gap-2 mb-0.5">
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${entryMeta.badgeClass}`}
+                      >
+                        <CategoryIcon category={entry.category} size={10} />
+                        <span>{entry.badge}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[10px] text-[#AEC0C1] rf-nums shrink-0">
+                        <span>Day {entry.day}</span>
+                        {canFocus && <Crosshair size={12} className="text-[#E8AD55]" aria-hidden />}
+                      </span>
+                    </div>
+                    <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
+                      {entry.headline}
+                    </div>
+                    <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
+                      {entry.detail}
+                    </div>
+                  </>
+                );
+
+                const toneBorder =
+                  entry.tone === 'danger'
+                    ? 'border-[#E56358]/55 bg-[#2A1818]/80'
+                    : entry.tone === 'warn'
+                      ? 'border-[#F1A543]/45 bg-[#251E15]/80'
+                      : entry.tone === 'good'
+                        ? 'border-[#71BD88]/35 bg-[#152420]/80'
+                        : 'border-white/10 bg-[#152127]/85';
+
+                if (canFocus) {
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      data-testid="live-drama-entry"
+                      onClick={() => onFocusEntry?.(entry)}
+                      className={`w-full min-h-[44px] rounded-xl border px-2.5 py-2 text-left hover:border-[#E8AD55]/70 transition ${toneBorder}`}
+                    >
+                      {cardBody}
+                    </button>
+                  );
+                }
+
+                return (
+                  <div
+                    key={entry.id}
+                    data-testid="live-drama-entry"
+                    className={`w-full rounded-xl border px-2.5 py-2 text-left ${toneBorder}`}
+                  >
+                    {cardBody}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* One-Tap Quick Jumps: AI Council & Society */}
+          <div className="shrink-0 px-2.5 py-2 bg-[#162329] border-t border-white/10 flex items-center gap-2">
+            {onOpenCouncil && (
+              <button
+                type="button"
+                data-testid="live-drama-jump-council"
+                onClick={onOpenCouncil}
+                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#1F343D] border border-[#65B5CE]/50 text-[#DCECF0] hover:border-[#E8AD55] text-xs font-bold flex items-center justify-center gap-1.5 transition"
+              >
+                <Bot size={15} className="text-[#98DBEC] shrink-0" aria-hidden />
+                <span>AI Council</span>
+              </button>
+            )}
+            {onOpenSociety && (
+              <button
+                type="button"
+                data-testid="live-drama-jump-society"
+                onClick={onOpenSociety}
+                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#2B2219] border border-[#E8AD55]/50 text-[#FCE8CA] hover:border-[#FFD28A] text-xs font-bold flex items-center justify-center gap-1.5 transition"
+              >
+                <HeartHandshake size={15} className="text-[#E8AD55] shrink-0" aria-hidden />
+                <span>Society</span>
+              </button>
+            )}
+            {!onOpenCouncil && !onOpenSociety && (
+              <div className="flex-1 text-center text-[11px] text-[#AEC0C1] flex items-center justify-center gap-1.5">
+                <Users size={13} aria-hidden />
+                <span>Live simulation feed</span>
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+    </>
+  );
+};

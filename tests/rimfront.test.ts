@@ -101,6 +101,11 @@ import { runWave9Day14CivTests } from './wave9Day14Civ.test';
 import { runWave9LlmCivDirectorTests } from './wave9LlmCivDirector.test';
 import { runWave9StoryletBattleUiTests } from './wave9StoryletBattleUi.test';
 import { runWave9HardBiomeDefenseTests } from './wave9HardBiomeDefense.test';
+import { runWave10LivingMapTests } from './wave10LivingMap.test';
+import { runWave10CharacterSoulUiTests } from './wave10CharacterSoulUi.test';
+import { runWave10LiveDramaRibbonTests } from './wave10LiveDramaRibbon.test';
+import { runWave10WorldInnUiTests } from './wave10WorldInnUi.test';
+import { runWave10EraForgeUiTests } from './wave10EraForgeUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5782,6 +5787,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 149 (Wave 9 LLM Civilization Director — rich district/quota/stress telemetry & safe Leader/Crew directives)',fn:async()=>{const r=await runWave9LlmCivDirectorTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 150 (Wave 9 Storylet, Mortal Choice & Battle Scales UI — CK3 stress preview pills, zero-nag & WatchBar districts)',fn:async()=>{const r=await runWave9StoryletBattleUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 151 (Wave 9 Hard-Biome Autonomous Defense — turret-arc rally, Lost Tribe readiness & crossfire-safe triage)',fn:async()=>{const r=await runWave9HardBiomeDefenseTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 152 (Wave 10 Living Map & Zoom-In Life — diegetic room/temp labels, venue sparks/steam & two-way chatter)',fn:async()=>{const r=await runWave10LivingMapTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 153 (Wave 10 Character Soul UI — CK3 8-vectors, Stress 0..400, DF 8+8 memories, Secrets/Hooks & Heirlooms)',fn:async()=>{const r=await runWave10CharacterSoulUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 154 (Wave 10 Live AI Mind & Drama Ribbon — collapsible non-blocking Leader/Crew/Drama/World ticker & drawer)',fn:async()=>{const r=await runWave10LiveDramaRibbonTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 155 (Wave 10 Interactive World, Frontier Inn & Politics UI — guests, Histfigs, Favors/Demands & Leverage Hooks)',fn:async()=>{const r=await runWave10WorldInnUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 156 (Wave 10 Era Roadmap & Heirloom Forge UI — 5-era tracker, CDDA tools, Prosthetics, Tuning & Expert Manuals)',fn:async()=>{const r=await runWave10EraForgeUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

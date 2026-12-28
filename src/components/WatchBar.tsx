@@ -662,6 +662,7 @@ interface WatchBarProps {
   onStories?: () => void;
   onOpenStorylet?: () => void;
   onOpenMortalChoice?: () => void;
+  onOpenLiveDrama?: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3 | 5) => void;
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
@@ -696,7 +697,7 @@ function useScene(state: GameState) {
   return scene;
 }
 
-export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
+export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onOpenLiveDrama, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
   const plan = watchProject(state);
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
@@ -989,6 +990,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             data-council-status={councilTicker.status}
             onClick={() => {
               if (councilTicker.followTarget) onFollow(councilTicker.followTarget);
+              else if (onOpenLiveDrama) onOpenLiveDrama();
               else openPanel({ kind: 'transcript' });
             }}
             aria-label={`AI Council decision: ${councilTicker.line}`}
@@ -1035,6 +1037,19 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
           <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions">
             {captions ? <History size={18}/> : <Captions size={18}/>}
           </button>
+          {onOpenLiveDrama && (
+            <button
+              type="button"
+              data-testid="watch-live-drama-btn"
+              onClick={onOpenLiveDrama}
+              aria-label="Live AI Mind and Colony Drama"
+              title="Live AI Mind & Colony Drama"
+              className="min-h-[44px]"
+            >
+              <Sparkles size={17} aria-hidden />
+              <span>Mind</span>
+            </button>
+          )}
           <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}>Why?</button>
           <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans">
             <ClipboardList size={20}/><span>Plans</span>

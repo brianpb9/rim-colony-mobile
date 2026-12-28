@@ -15,17 +15,22 @@ import {
 } from '../game/platform/uxAndContent18';
 import {
   AlertTriangle,
+  Award,
+  Brain,
   ChevronDown,
   ChevronUp,
   Compass,
   Crosshair,
   Crown,
+  Flame,
   Heart,
   HeartPulse,
+  KeyRound,
   MapPin,
   Pin,
   Shield,
   Sparkles,
+  Star,
   Swords,
   UserCheck,
   UserPlus,
@@ -49,6 +54,37 @@ import {
   canApplyAidNow,
   useFieldMedkit,
 } from '../game/engine';
+import {
+  getMemoryRing,
+  getPawnFocusWorkFactor,
+  getStressLevel,
+  peekPawnPsychology,
+} from '../game/social/social';
+import {
+  BOND_ARCHETYPE_LABELS,
+  PERSONALITY_AXES,
+  axisAdjective,
+  evaluateBondArchetype,
+  getCombatBondModifiers,
+  getPersonalityVectors,
+  getWorkBondModifiers,
+  type BondArchetype,
+  type PersonalityAxis,
+} from '../game/social/bonds';
+import {
+  getActorHooks,
+  getHooksAgainst,
+  type ActorSecret,
+  type SecretHook,
+} from '../game/social/societyLegacy16';
+import {
+  RIM_QUALITY_LABELS,
+  legacyToRimQuality,
+  listTrackedItems,
+  type HeirloomTier,
+  type RimQualityTier,
+  type TrackedItem,
+} from '../game/production/itemLineage';
 import type { BodyPartSlot, GameState, Pawn } from '../game/types';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import type { ProfileTab } from './CharacterProfileModal';
@@ -504,6 +540,338 @@ export function buildInspectorMoodAndWhySummary(state: GameState, pawn: Pawn): I
   };
 }
 
+export type StressTierBadge = 'Calm' | 'Tense' | 'Coping Break' | 'Crisis' | 'Mutation';
+
+export interface SoulVectorChip {
+  axis: PersonalityAxis;
+  value: number; // -100..+100
+  magnitude: number; // 0..100
+  label: string; // e.g. 'Compassionate' or 'Callous'
+  signedText: string; // e.g. '+68' or '-42'
+  chipText: string; // e.g. 'Compassionate +68'
+}
+
+export interface SoulHeirloomChip {
+  itemId: string;
+  name: string;
+  category: TrackedItem['category'];
+  qualityTier: RimQualityTier;
+  qualityLabel: string;
+  heirloomTier: HeirloomTier;
+  makersMark: string | null;
+  makerName: string;
+  craftedDay: number;
+  killCount: number;
+  renownScore: number;
+  conditionPct: number;
+  inspired: boolean;
+}
+
+export interface SoulWildermythBondChip {
+  otherId: string;
+  otherName: string;
+  archetype: Exclude<BondArchetype, 'none'>;
+  archetypeLabel: string;
+  level: number; // 1..5
+  opinion: number;
+  effectName: string;
+  effectDetail: string;
+  activeNow: boolean;
+  isRival: boolean;
+  chipText: string; // e.g. "Lovers · Bram (Lover's Vengeance)"
+}
+
+export interface ColonistSoulSummary {
+  stress: number; // 0..400
+  stressMax: 400;
+  stressPct: number; // 0..100
+  stressLevel: 0 | 1 | 2 | 3 | 4;
+  stressTier: StressTierBadge;
+  stressColor: string;
+  focus: number; // 0..100
+  focusColor: string;
+  focusWorkSpeedMult: number;
+  focusQualityShift: -1 | 0 | 1;
+  copingTraits: string[];
+  mutatedTraits: string[];
+  topVectors: SoulVectorChip[];
+  equippedHeirloom: SoulHeirloomChip | null;
+  topBond: SoulWildermythBondChip | null;
+  secretsKnownCount: number;
+  hooksHeldCount: number;
+  hooksAgainstCount: number;
+  coreMemoryCount: number;
+  shortTermMemoryCount: number;
+}
+
+function resolveStressTierBadge(stress: number): { tier: StressTierBadge; color: string } {
+  if (stress >= 300) return { tier: 'Mutation', color: '#E56358' };
+  if (stress >= 200) return { tier: 'Crisis', color: '#F08076' };
+  if (stress >= 100) return { tier: 'Coping Break', color: '#F1A543' };
+  if (stress >= 50) return { tier: 'Tense', color: '#E8AD55' };
+  return { tier: 'Calm', color: '#71BD88' };
+}
+
+function formatSnakeLabel(raw: string): string {
+  return raw
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function defaultArchetypePayoff(
+  archetype: Exclude<BondArchetype, 'none'>,
+  level: number,
+  otherName: string
+): { effectName: string; detail: string } {
+  switch (archetype) {
+    case 'lovers': {
+      const acc = Math.round((0.04 + level * 0.022) * 100);
+      const veng = Math.round((0.12 + level * 0.046) * 100);
+      return {
+        effectName: "Lover's Vengeance",
+        detail: `+${acc}% accuracy beside ${otherName}; +${veng}% vengeance damage if endangered`,
+      };
+    }
+    case 'sworn_rivals': {
+      const crit = Math.round((0.14 + level * 0.068) * 100);
+      const refusal = Math.round(Math.min(0.65, 0.16 + level * 0.09) * 100);
+      return {
+        effectName: 'Watch This!',
+        detail: `+${crit}% crit burst outdoing ${otherName}, ${refusal}% assist refusal risk`,
+      };
+    }
+    case 'blood_siblings': {
+      const cov = Math.round((0.06 + level * 0.038) * 100);
+      const rescue = Math.round((0.12 + level * 0.06) * 100);
+      return {
+        effectName: 'Got Your Back',
+        detail: `+${cov}% cover & +${rescue}% rescue speed beside ${otherName}`,
+      };
+    }
+    case 'mentor_protege': {
+      const acc = Math.round((0.04 + level * 0.016) * 100);
+      const steady = Math.round((0.08 + level * 0.04) * 100);
+      return {
+        effectName: 'Steady Instruction',
+        detail: `+${acc}% accuracy & -${steady}% combat stress beside ${otherName}`,
+      };
+    }
+    case 'friends':
+    default: {
+      const cov = Math.round((0.04 + level * 0.03) * 100);
+      return {
+        effectName: 'Got Your Back',
+        detail: `+${cov}% cover fighting near friend ${otherName}`,
+      };
+    }
+  }
+}
+
+function archetypeWeight(archetype: Exclude<BondArchetype, 'none'>): number {
+  switch (archetype) {
+    case 'lovers':
+      return 500;
+    case 'blood_siblings':
+      return 420;
+    case 'sworn_rivals':
+      return 390;
+    case 'mentor_protege':
+      return 340;
+    case 'friends':
+      return 260;
+  }
+}
+
+function hasFullSocietyLegacyStore(state: GameState): boolean {
+  const raw = (state as GameState & { societyLegacy16?: { version?: unknown; secrets?: unknown } })
+    .societyLegacy16;
+  return Boolean(raw && raw.version === 1 && Array.isArray(raw.secrets));
+}
+
+function qualityTierAccent(tier: RimQualityTier): string {
+  switch (tier) {
+    case 'legendary':
+      return '#F0BE6A';
+    case 'masterwork':
+      return '#E8AD55';
+    case 'excellent':
+      return '#65B5CE';
+    case 'good':
+      return '#71BD88';
+    case 'normal':
+      return '#BEC9CD';
+    case 'poor':
+      return '#F1A543';
+    case 'awful':
+      return '#E56358';
+  }
+}
+
+/**
+ * Pure view-model builder for ColonistInspector Character Soul summary.
+ * Reads 100% real data from social.ts, bonds.ts, societyLegacy16.ts, and itemLineage.ts
+ * with zero fake/placeholder data and zero mutation to state or pawn.
+ */
+export function buildColonistSoulSummary(state: GameState, pawn: Pawn): ColonistSoulSummary {
+  const psych = peekPawnPsychology(pawn);
+  const stress = Math.round(Math.max(0, Math.min(400, psych.stress)));
+  const stressLevel = getStressLevel(stress);
+  const stressInfo = resolveStressTierBadge(stress);
+  const stressPct = Math.round((stress / 400) * 100);
+
+  const focusInfo = getPawnFocusWorkFactor(pawn);
+  const focus = Math.round(Math.max(0, Math.min(100, focusInfo.focus)));
+  const focusColor = focus >= 65 ? '#65B5CE' : focus >= 35 ? '#E8AD55' : '#E56358';
+
+  // CK3 8-Vector Personality -> top 3 defining vectors by magnitude
+  const vectors = getPersonalityVectors(pawn);
+  const topVectors: SoulVectorChip[] = PERSONALITY_AXES.map((axis) => {
+    const value = vectors[axis];
+    const label = axisAdjective(axis, value);
+    const signedText = value >= 0 ? `+${value}` : `${value}`;
+    return {
+      axis,
+      value,
+      magnitude: Math.abs(value),
+      label,
+      signedText,
+      chipText: `${label} ${signedText}`,
+    };
+  })
+    .sort((a, b) => b.magnitude - a.magnitude || a.axis.localeCompare(b.axis))
+    .slice(0, 3);
+
+  // Equipped Living Heirloom weapon from itemLineage.ts
+  const heldWeapons = listTrackedItems(state, { holderId: pawn.id, category: 'weapon' });
+  heldWeapons.sort((a, b) => {
+    const aMatch = a.baseKind === pawn.weapon ? 1 : 0;
+    const bMatch = b.baseKind === pawn.weapon ? 1 : 0;
+    if (bMatch !== aMatch) return bMatch - aMatch;
+    return (
+      b.renownScore - a.renownScore ||
+      (b.killCount ?? 0) - (a.killCount ?? 0) ||
+      a.id.localeCompare(b.id)
+    );
+  });
+  const trackedWeapon = heldWeapons[0] ?? null;
+  let equippedHeirloom: SoulHeirloomChip | null = null;
+  if (trackedWeapon) {
+    const qualityTier = trackedWeapon.qualityTier ?? legacyToRimQuality(trackedWeapon.quality);
+    equippedHeirloom = {
+      itemId: trackedWeapon.id,
+      name: trackedWeapon.name,
+      category: trackedWeapon.category,
+      qualityTier,
+      qualityLabel: RIM_QUALITY_LABELS[qualityTier],
+      heirloomTier: trackedWeapon.heirloomTier,
+      makersMark: trackedWeapon.makersMark ?? null,
+      makerName: trackedWeapon.makerName,
+      craftedDay: trackedWeapon.craftedDay,
+      killCount: trackedWeapon.killCount ?? 0,
+      renownScore: trackedWeapon.renownScore,
+      conditionPct: Math.round(
+        (trackedWeapon.condition / Math.max(1, trackedWeapon.maxCondition)) * 100
+      ),
+      inspired: Boolean(trackedWeapon.inspired),
+    };
+  }
+
+  // Top Wildermyth Bond & real live Combat/Work Payoffs
+  const combatMods = getCombatBondModifiers(state, pawn);
+  const workMods = getWorkBondModifiers(state, pawn);
+  const candidates: Array<{ chip: SoulWildermythBondChip; score: number }> = [];
+
+  for (const other of state.pawns) {
+    if (other.id === pawn.id || other.faction !== 'colony') continue;
+    const summary = evaluateBondArchetype(state, pawn, other);
+    if (summary.archetype === 'none' || summary.level <= 0) continue;
+
+    const matchingCombatTriggers = combatMods.triggers.filter((t) => t.otherId === other.id);
+    const vengeanceTrigger = matchingCombatTriggers.find(
+      (t) => t.effectName === "Lover's Vengeance"
+    );
+    const liveCombatTrigger = vengeanceTrigger ?? matchingCombatTriggers[0];
+    const liveWorkTrigger = workMods.triggers.find((t) => t.otherId === other.id);
+
+    const activeTrigger = liveCombatTrigger ?? liveWorkTrigger ?? null;
+    const fallback = defaultArchetypePayoff(summary.archetype, summary.level, other.name);
+    const rawEffectName = activeTrigger ? activeTrigger.effectName : fallback.effectName;
+    const shortEffectName = rawEffectName.replace(/\s*\(Rival Friction\)$/i, '');
+    const effectDetail = activeTrigger ? activeTrigger.detail : fallback.detail;
+    const archetypeLabel = BOND_ARCHETYPE_LABELS[summary.archetype];
+
+    const score =
+      (vengeanceTrigger ? 1000 : activeTrigger ? 300 : 0) +
+      archetypeWeight(summary.archetype) +
+      summary.level * 40 +
+      Math.abs(summary.opinion) -
+      (other.dead ? 250 : 0);
+
+    candidates.push({
+      score,
+      chip: {
+        otherId: other.id,
+        otherName: other.name,
+        archetype: summary.archetype,
+        archetypeLabel,
+        level: summary.level,
+        opinion: Math.round(summary.opinion),
+        effectName: shortEffectName,
+        effectDetail,
+        activeNow: Boolean(activeTrigger),
+        isRival: summary.archetype === 'sworn_rivals',
+        chipText: `${archetypeLabel} · ${other.name} (${shortEffectName})`,
+      },
+    });
+  }
+  candidates.sort((a, b) => b.score - a.score || a.chip.otherName.localeCompare(b.chip.otherName));
+  const topBond = candidates[0]?.chip ?? null;
+
+  // Secrets & Leverage Hooks from societyLegacy16 (read-only guard preserves partial states)
+  let secretsKnownCount = 0;
+  let hooksHeldCount = 0;
+  let hooksAgainstCount = 0;
+  if (hasFullSocietyLegacyStore(state)) {
+    const store = (
+      state as GameState & { societyLegacy16: { secrets: ActorSecret[] } }
+    ).societyLegacy16;
+    secretsKnownCount = store.secrets.filter(
+      (s) => s.subjectId === pawn.id || s.holderIds.includes(pawn.id)
+    ).length;
+    const heldHooks: SecretHook[] = getActorHooks(state, pawn.id);
+    const againstHooks: SecretHook[] = getHooksAgainst(state, pawn.id);
+    hooksHeldCount = heldHooks.length;
+    hooksAgainstCount = againstHooks.length;
+  }
+
+  const ring = getMemoryRing(pawn);
+
+  return {
+    stress,
+    stressMax: 400,
+    stressPct,
+    stressLevel,
+    stressTier: stressInfo.tier,
+    stressColor: stressInfo.color,
+    focus,
+    focusColor,
+    focusWorkSpeedMult: focusInfo.workSpeedMultiplier,
+    focusQualityShift: focusInfo.qualityShift,
+    copingTraits: psych.copingTraits.map(formatSnakeLabel),
+    mutatedTraits: [...psych.mutatedTraits],
+    topVectors,
+    equippedHeirloom,
+    topBond,
+    secretsKnownCount,
+    hooksHeldCount,
+    hooksAgainstCount,
+    coreMemoryCount: ring.core.length,
+    shortTermMemoryCount: ring.shortTerm.length,
+  };
+}
+
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   state,
   pawn,
@@ -549,6 +917,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const concern = getMostUrgentConcern(state, pawn);
   const work = isColony && !pawn.dead && !isAway ? workContext(state, pawn) : null;
   const inspectorSummary = isColony && !pawn.dead ? buildInspectorMoodAndWhySummary(state, pawn) : null;
+  const soulSummary = isColony && !pawn.dead ? buildColonistSoulSummary(state, pawn) : null;
   const memories = isColony ? buildCoalescedTimelineMemories(pawn.memories ?? []) : [];
   const moment = memories.find(item => item.summary && item.memory.kind !== 'chat') ??
     memories.find(item => item.summary);
@@ -994,6 +1363,226 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           </div>
         )}
       </div>
+
+      {/* Character Soul Quick View: CK3 Stress 0..400, DF Focus, Top 3 Vectors, Wildermyth Bond & Heirloom */}
+      {soulSummary && (
+        <div data-testid="inspector-character-soul" className="mt-1.5 space-y-1.5">
+          {/* Live CK3 Stress (0..400) & DF Focus (0..100) */}
+          <button
+            type="button"
+            data-testid="inspector-soul-stress-focus"
+            onClick={() => onOpenFullProfile(pawn.id, 'mind')}
+            className="w-full min-h-[44px] text-left rounded-xl bg-[#11191C]/75 border border-white/10 hover:border-[#E8AD55]/45 px-2.5 py-2 transition"
+            aria-label={`Inspect ${pawn.name}'s mind, stress, and memories`}
+          >
+            <div className="grid grid-cols-2 gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center justify-between gap-1 text-[11px] mb-1">
+                  <span className="flex items-center gap-1 text-[#AEC0C1] font-medium truncate">
+                    <Flame className="w-3 h-3 shrink-0" style={{ color: soulSummary.stressColor }} />
+                    <span>Stress</span>
+                  </span>
+                  <span
+                    data-testid="inspector-stress-tier"
+                    className="px-1.5 py-0.5 rounded text-[10px] font-bold leading-none shrink-0"
+                    style={{
+                      color: soulSummary.stressColor,
+                      backgroundColor: `${soulSummary.stressColor}22`,
+                    }}
+                  >
+                    {soulSummary.stressTier}
+                  </span>
+                </div>
+                <div className="relative w-full h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${soulSummary.stressPct}%`,
+                      backgroundColor: soulSummary.stressColor,
+                    }}
+                  />
+                  <span className="absolute top-0 bottom-0 left-1/4 w-px bg-white/25" aria-hidden="true" />
+                  <span className="absolute top-0 bottom-0 left-1/2 w-px bg-white/25" aria-hidden="true" />
+                  <span className="absolute top-0 bottom-0 left-3/4 w-px bg-white/30" aria-hidden="true" />
+                </div>
+                <div className="mt-0.5 text-[10px] text-[#AEC0C1] rf-nums font-semibold">
+                  {soulSummary.stress}/400
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <div className="flex items-center justify-between gap-1 text-[11px] mb-1">
+                  <span className="flex items-center gap-1 text-[#AEC0C1] font-medium truncate">
+                    <Brain className="w-3 h-3 shrink-0" style={{ color: soulSummary.focusColor }} />
+                    <span>Focus</span>
+                  </span>
+                  <span className="rf-nums font-bold text-[#F1EDE2] shrink-0">
+                    {soulSummary.focus}%
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${soulSummary.focus}%`,
+                      backgroundColor: soulSummary.focusColor,
+                    }}
+                  />
+                </div>
+                <div className="mt-0.5 text-[10px] text-[#AEC0C1] rf-nums font-semibold">
+                  Work {soulSummary.focusWorkSpeedMult.toFixed(2)}x
+                  {soulSummary.coreMemoryCount > 0 ? ` · ${soulSummary.coreMemoryCount} Core` : ''}
+                </div>
+              </div>
+            </div>
+          </button>
+
+          {/* Top 3 Defining CK3 Personality Vectors */}
+          {soulSummary.topVectors.length > 0 && (
+            <div
+              data-testid="inspector-personality-vectors"
+              className="flex items-center gap-1 flex-wrap px-0.5"
+            >
+              {soulSummary.topVectors.map((vec) => (
+                <span
+                  key={vec.axis}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-semibold rf-nums border ${
+                    vec.value >= 0
+                      ? 'bg-[#1A2A2E]/90 border-[#65B5CE]/35 text-[#D6EDF3]'
+                      : 'bg-[#2A201E]/85 border-[#F1A543]/35 text-[#FFD29A]'
+                  }`}
+                >
+                  {vec.chipText}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Top Wildermyth Bond Chip */}
+          {soulSummary.topBond && (
+            <button
+              type="button"
+              data-testid="inspector-top-bond-chip"
+              onClick={() => onOpenFullProfile(pawn.id, 'social')}
+              title={soulSummary.topBond.effectDetail}
+              className={`w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border text-left flex items-center justify-between gap-2 transition ${
+                soulSummary.topBond.isRival
+                  ? 'bg-[#2A1B1A]/85 border-[#E56358]/45 hover:bg-[#35201E]/90'
+                  : 'bg-[#182628]/85 border-[#71BD88]/40 hover:bg-[#1E3033]/90'
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                  <Heart
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      soulSummary.topBond.isRival ? 'text-[#F08076]' : 'text-[#E8AD55]'
+                    }`}
+                  />
+                  <span
+                    className={`truncate ${
+                      soulSummary.topBond.isRival ? 'text-[#FFB4AC]' : 'text-[#F1EDE2]'
+                    }`}
+                  >
+                    {soulSummary.topBond.chipText}
+                  </span>
+                </div>
+                <div className="text-[10px] text-[#BEC9CD] truncate mt-0.5">
+                  Lv {soulSummary.topBond.level}
+                  {soulSummary.topBond.activeNow ? ' · Active Nearby' : ' · Bond Payoff'}
+                </div>
+              </div>
+              <span
+                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold rf-nums ${
+                  soulSummary.topBond.isRival
+                    ? 'bg-[#E56358]/20 text-[#FFB4AC]'
+                    : 'bg-[#71BD88]/20 text-[#9CE3B2]'
+                }`}
+              >
+                {soulSummary.topBond.opinion >= 0
+                  ? `+${soulSummary.topBond.opinion}`
+                  : soulSummary.topBond.opinion}
+              </span>
+            </button>
+          )}
+
+          {/* Equipped Living Heirloom Chip */}
+          {soulSummary.equippedHeirloom && (
+            <button
+              type="button"
+              data-testid="inspector-heirloom-chip"
+              onClick={() => onOpenFullProfile(pawn.id, 'gear')}
+              className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-[#242D2E]/95 to-[#182226]/95 border border-[#E8AD55]/45 hover:border-[#E8AD55]/75 text-left flex items-center justify-between gap-2 transition"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Award
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: qualityTierAccent(soulSummary.equippedHeirloom.qualityTier) }}
+                  />
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[10px] font-bold leading-none"
+                    style={{
+                      color: qualityTierAccent(soulSummary.equippedHeirloom.qualityTier),
+                      backgroundColor: `${qualityTierAccent(soulSummary.equippedHeirloom.qualityTier)}22`,
+                    }}
+                  >
+                    {soulSummary.equippedHeirloom.qualityLabel}
+                  </span>
+                  <span className="text-[11px] font-bold text-[#FFF4E0] truncate">
+                    {soulSummary.equippedHeirloom.name}
+                  </span>
+                  {soulSummary.equippedHeirloom.inspired && (
+                    <Star className="w-3 h-3 text-[#F0BE6A] fill-[#F0BE6A] shrink-0" />
+                  )}
+                </div>
+                <div className="text-[10px] text-[#BEC9CD] truncate mt-0.5 rf-nums">
+                  {soulSummary.equippedHeirloom.makersMark
+                    ? `Mark: ${soulSummary.equippedHeirloom.makersMark}`
+                    : `Forged by ${soulSummary.equippedHeirloom.makerName}`}
+                  {' · '}
+                  {soulSummary.equippedHeirloom.killCount}{' '}
+                  {soulSummary.equippedHeirloom.killCount === 1 ? 'kill' : 'kills'}
+                </div>
+              </div>
+              <span className="shrink-0 text-[10px] font-bold text-[#E8AD55] uppercase">
+                Lineage
+              </span>
+            </button>
+          )}
+
+          {/* Compact Secrets & Leverage Hooks Pill (shown only when real secrets/hooks exist) */}
+          {(soulSummary.secretsKnownCount > 0 ||
+            soulSummary.hooksHeldCount > 0 ||
+            soulSummary.hooksAgainstCount > 0) && (
+            <button
+              type="button"
+              data-testid="inspector-secrets-hooks-chip"
+              onClick={() => onOpenFullProfile(pawn.id, 'social')}
+              className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl bg-[#211D2B]/85 border border-[#A799D6]/45 hover:bg-[#2B2438]/90 text-left flex items-center justify-between gap-2 transition"
+            >
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[#DDD6F3] min-w-0">
+                <KeyRound className="w-3.5 h-3.5 text-[#A799D6] shrink-0" />
+                <span className="truncate">
+                  {[
+                    soulSummary.secretsKnownCount > 0
+                      ? `${soulSummary.secretsKnownCount} ${soulSummary.secretsKnownCount === 1 ? 'Secret' : 'Secrets'}`
+                      : null,
+                    soulSummary.hooksHeldCount > 0
+                      ? `${soulSummary.hooksHeldCount} ${soulSummary.hooksHeldCount === 1 ? 'Hook' : 'Hooks'} Held`
+                      : null,
+                    soulSummary.hooksAgainstCount > 0
+                      ? `${soulSummary.hooksAgainstCount} Against`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </span>
+              <span className="shrink-0 text-[10px] font-bold text-[#A799D6]">Social &rarr;</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Tap-to-Expand "Why Mood Dropped" Root-Cause & Recovery Drawer (RF-216) */}
       {inspectorSummary && inspectorSummary.mood.hasNegativeFactors && (

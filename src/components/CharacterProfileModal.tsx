@@ -21,12 +21,15 @@ import {
   Cpu,
   Crosshair,
   Crown,
+  Eye,
   Flame,
   Hammer,
   Heart,
   HeartHandshake,
   HeartPulse,
   HelpCircle,
+  KeyRound,
+  Layers,
   Link2,
   Lock,
   MapPin,
@@ -74,7 +77,52 @@ import {
   canApplyAidNow,
   useFieldMedkit,
 } from '../game/engine';
-import { getColonistBonds, getRelation } from '../game/social/social';
+import {
+  getColonistBonds,
+  getMemoryRing,
+  getPawnFocusWorkFactor,
+  getRelation,
+  getStressLevel,
+  peekPawnPsychology,
+} from '../game/social/social';
+import {
+  BOND_ARCHETYPE_LABELS,
+  PERSONALITY_AXES,
+  axisAdjective,
+  computePairCompatibility,
+  evaluateBondArchetype,
+  getCombatBondModifiers,
+  getPersonalityVectors,
+  getWorkBondModifiers,
+  type BondArchetype,
+  type CombatBondModifiers,
+  type CombatBondTrigger,
+  type MemoryRingCategory,
+  type MemoryRingEntry,
+  type PairCompatibilityReport,
+  type PersonalityAxis,
+  type WorkBondModifiers,
+} from '../game/social/bonds';
+import {
+  getActorHooks,
+  getHooksAgainst,
+  type ActorSecret,
+  type SecretHook,
+} from '../game/social/societyLegacy16';
+import {
+  RIM_QUALITY_LABELS,
+  getKinMasterworkMoodBonus,
+  getPawnHeirloomBonus,
+  legacyToRimQuality,
+  listTrackedItems,
+  traceItemProvenance,
+  type HeirloomTier,
+  type ItemComponentSnapshot,
+  type NotableUseRecord,
+  type OwnerHistoryRecord,
+  type RimQualityTier,
+  type TrackedItemCategory,
+} from '../game/production/itemLineage';
 import type {
   BodyPartSlot,
   ColonyMemorial,
@@ -101,7 +149,7 @@ import {
 } from './HealthBodyMapSVG';
 import { ResourceCostPills } from './ResourceIcon';
 
-const DevAIInspector = import.meta.env.DEV ? React.lazy(() => import('./DevAIInspector')) : null;
+const DevAIInspector = import.meta.env?.DEV ? React.lazy(() => import('./DevAIInspector')) : null;
 
 export { coalesceSkillEntries } from '../game/story/profileTimeline';
 
@@ -626,6 +674,574 @@ function buildHumanMindSummary(
   };
 }
 
+export type ProfileStressTier = 'Calm' | 'Tense' | 'Coping Break' | 'Crisis' | 'Mutation';
+
+export interface ProfilePersonalityVectorBar {
+  axis: PersonalityAxis;
+  axisTitle: string;
+  negLabel: string;
+  posLabel: string;
+  activeLabel: string;
+  value: number; // -100..+100
+  signedText: string;
+  shift: number; // lived vector shift from core memories / mutations
+  barLeftPct: number; // 0..100 for bidirectional bar fill
+  barWidthPct: number; // 0..50 for bidirectional bar fill
+}
+
+export interface ProfileMemoryRingCard extends MemoryRingEntry {
+  categoryLabel: string;
+  isCore: boolean;
+}
+
+export interface ProfileWildermythBondCard {
+  other: Pawn;
+  archetype: Exclude<BondArchetype, 'none'>;
+  archetypeLabel: string;
+  level: number; // 1..5
+  opinion: number;
+  compatibility: number;
+  fascination: number;
+  polarity: PairCompatibilityReport['polarity'];
+  activeCombatTriggers: CombatBondTrigger[];
+  activeWorkTriggers: CombatBondTrigger[];
+  combatPayoffSummary: string;
+  workPayoffSummary: string;
+  isActiveNearby: boolean;
+  isRival: boolean;
+}
+
+export interface ProfileSecretItem {
+  id: string;
+  kind: ActorSecret['kind'];
+  kindLabel: string;
+  summary: string;
+  severity: number;
+  role: 'subject' | 'witness';
+  subjectId: string;
+  subjectName: string;
+  knownByCount: number;
+  revealedPublicly: boolean;
+}
+
+export interface ProfileHookItem {
+  id: string;
+  secretId: string;
+  direction: 'held' | 'against';
+  strength: SecretHook['strength'];
+  counterpartId: string;
+  counterpartName: string;
+  counterpartLiving: boolean;
+  formedDay: number;
+  usedCount: number;
+  maxUses: number;
+  usesRemaining: number;
+  reason: string;
+}
+
+export interface ProfileHeirloomCard {
+  itemId: string;
+  name: string;
+  category: TrackedItemCategory;
+  baseKind: string;
+  qualityTier: RimQualityTier;
+  qualityLabel: string;
+  qualityAccent: string;
+  heirloomTier: HeirloomTier;
+  heirloomTierLabel: string;
+  renownScore: number;
+  makersMark: string | null;
+  makerName: string;
+  craftedDay: number;
+  inspired: boolean;
+  materialOrigin: string | null;
+  materialsSummary: string;
+  condition: number;
+  maxCondition: number;
+  conditionPct: number;
+  repairScars: number;
+  repairsCount: number;
+  killCount: number;
+  killDeeds: NotableUseRecord[];
+  components: ItemComponentSnapshot[];
+  ownerHistory: OwnerHistoryRecord[];
+  bondSummary: string | null;
+  timeline: string[];
+}
+
+export interface CharacterProfileSoulModel {
+  mind: {
+    stress: number; // 0..400
+    stressMax: 400;
+    stressPct: number;
+    stressLevel: 0 | 1 | 2 | 3 | 4;
+    stressTier: ProfileStressTier;
+    stressColor: string;
+    thresholds: readonly [100, 200, 300, 400];
+    focus: number; // 0..100
+    focusColor: string;
+    focusWorkSpeedMult: number;
+    focusQualityShift: -1 | 0 | 1;
+    copingTraits: string[];
+    mutatedTraits: string[];
+    vectors: ProfilePersonalityVectorBar[];
+    coreMemories: ProfileMemoryRingCard[];
+    shortTermMemories: ProfileMemoryRingCard[];
+  };
+  social: {
+    combatModifiers: CombatBondModifiers;
+    workModifiers: WorkBondModifiers;
+    bondCards: ProfileWildermythBondCard[];
+    secrets: ProfileSecretItem[];
+    hooksHeld: ProfileHookItem[];
+    hooksAgainst: ProfileHookItem[];
+  };
+  equipment: {
+    heirlooms: ProfileHeirloomCard[];
+    kinMasterworkBonus: { bonus: number; reason: string; itemId: string } | null;
+    heirloomMoodBonus: { moodBonus: number; bondedItemIds: string[]; storiedItemIds: string[] };
+  };
+}
+
+const PROFILE_AXIS_POLES: Record<PersonalityAxis, { title: string; neg: string; pos: string }> = {
+  compassion: { title: 'Compassion', neg: 'Callous', pos: 'Compassionate' },
+  ambition: { title: 'Ambition', neg: 'Content', pos: 'Ambitious' },
+  honor: { title: 'Honor', neg: 'Deceitful', pos: 'Honorable' },
+  greed: { title: 'Generosity vs Greed', neg: 'Generous', pos: 'Greedy' },
+  courage: { title: 'Courage', neg: 'Cautious', pos: 'Courageous' },
+  zeal: { title: 'Conviction', neg: 'Skeptical', pos: 'Zealous' },
+  sociability: { title: 'Sociability', neg: 'Reclusive', pos: 'Sociable' },
+  curiosity: { title: 'Curiosity', neg: 'Traditional', pos: 'Curious' },
+};
+
+const MEMORY_RING_CATEGORY_LABELS: Record<MemoryRingCategory, string> = {
+  combat_loss: 'Combat Loss',
+  combat_triumph: 'Combat Triumph',
+  craft_triumph: 'Craft Triumph',
+  rescue: 'Rescue',
+  betrayal: 'Betrayal',
+  romance: 'Romance',
+  wedding: 'Wedding',
+  grief: 'Grief',
+  feast: 'Feast',
+  scandal: 'Scandal',
+  mentorship: 'Mentorship',
+  hardship: 'Hardship',
+  trait_mutation: 'Trait Mutation',
+  social: 'Social',
+};
+
+function formatProfileToken(raw: string): string {
+  return raw
+    .split('_')
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(' ');
+}
+
+function resolveProfileStressTier(stress: number): { tier: ProfileStressTier; color: string } {
+  if (stress >= 300) return { tier: 'Mutation', color: '#E56358' };
+  if (stress >= 200) return { tier: 'Crisis', color: '#F08076' };
+  if (stress >= 100) return { tier: 'Coping Break', color: '#F1A543' };
+  if (stress >= 50) return { tier: 'Tense', color: '#E8AD55' };
+  return { tier: 'Calm', color: '#71BD88' };
+}
+
+function profileQualityAccent(tier: RimQualityTier): string {
+  switch (tier) {
+    case 'legendary':
+      return '#F0BE6A';
+    case 'masterwork':
+      return '#E8AD55';
+    case 'excellent':
+      return '#65B5CE';
+    case 'good':
+      return '#71BD88';
+    case 'normal':
+      return '#BEC9CD';
+    case 'poor':
+      return '#F1A543';
+    case 'awful':
+      return '#E56358';
+  }
+}
+
+function profileHeirloomTierLabel(tier: HeirloomTier): string {
+  switch (tier) {
+    case 'legendary':
+      return 'Legendary Heirloom';
+    case 'heirloom':
+      return 'Living Heirloom';
+    case 'storied':
+      return 'Storied Gear';
+    case 'ordinary':
+    default:
+      return 'Tracked Craft';
+  }
+}
+
+function profileArchetypeStyle(archetype: Exclude<BondArchetype, 'none'>): {
+  color: string;
+  bg: string;
+  border: string;
+} {
+  switch (archetype) {
+    case 'lovers':
+      return { color: '#F08076', bg: 'rgba(240, 128, 118, 0.18)', border: 'rgba(240, 128, 118, 0.45)' };
+    case 'blood_siblings':
+      return { color: '#E8AD55', bg: 'rgba(232, 173, 85, 0.18)', border: 'rgba(232, 173, 85, 0.45)' };
+    case 'sworn_rivals':
+      return { color: '#E56358', bg: 'rgba(229, 99, 88, 0.2)', border: 'rgba(229, 99, 88, 0.5)' };
+    case 'mentor_protege':
+      return { color: '#65B5CE', bg: 'rgba(101, 181, 206, 0.18)', border: 'rgba(101, 181, 206, 0.45)' };
+    case 'friends':
+    default:
+      return { color: '#71BD88', bg: 'rgba(113, 189, 136, 0.18)', border: 'rgba(113, 189, 136, 0.42)' };
+  }
+}
+
+function describeArchetypePayoffs(
+  archetype: Exclude<BondArchetype, 'none'>,
+  level: number,
+  otherName: string
+): { combat: string; work: string } {
+  switch (archetype) {
+    case 'lovers': {
+      const acc = Math.round((0.04 + level * 0.022) * 100);
+      const mor = Math.round(4 + level * 2);
+      const veng = Math.round((0.12 + level * 0.046) * 100);
+      const spd = Math.round((0.04 + level * 0.018) * 100);
+      return {
+        combat: `Side by Side (+${acc}% acc, +${mor} morale) · Lover's Vengeance (+${veng}% dmg if ${otherName} is endangered)`,
+        work: `Easy Rhythm (+${spd}% work pace alongside ${otherName})`,
+      };
+    }
+    case 'blood_siblings': {
+      const cov = Math.round((0.06 + level * 0.038) * 100);
+      const res = Math.round((0.12 + level * 0.06) * 100);
+      const spd = Math.round((0.04 + level * 0.018) * 100);
+      return {
+        combat: `Got Your Back (+${cov}% cover & +${res}% rescue speed with shieldmate ${otherName})`,
+        work: `Easy Rhythm (+${spd}% work pace alongside ${otherName})`,
+      };
+    }
+    case 'mentor_protege': {
+      const acc = Math.round((0.04 + level * 0.016) * 100);
+      const steady = Math.round((0.08 + level * 0.04) * 100);
+      const spd = Math.round((0.08 + level * 0.028) * 100);
+      const qual = Math.round((0.05 + level * 0.03) * 100);
+      return {
+        combat: `Steady Instruction (+${acc}% acc & -${steady}% combat stress beside ${otherName})`,
+        work: `Guided Craft (+${spd}% work speed & +${qual}% craft quality chance with ${otherName})`,
+      };
+    }
+    case 'sworn_rivals': {
+      const crit = Math.round((0.14 + level * 0.068) * 100);
+      const ref = Math.round(Math.min(0.65, 0.16 + level * 0.09) * 100);
+      const pen = Math.round((0.07 + level * 0.026) * 100);
+      return {
+        combat: `Watch This! (+${crit}% crit burst outdoing ${otherName}, ${ref}% assist refusal friction)`,
+        work: `Rival Friction (-${pen}% joint work pace when sharing a bench with ${otherName})`,
+      };
+    }
+    case 'friends':
+    default: {
+      const cov = Math.round((0.04 + level * 0.03) * 100);
+      const spd = Math.round((0.04 + level * 0.018) * 100);
+      return {
+        combat: `Got Your Back (+${cov}% cover fighting near friend ${otherName})`,
+        work: `Easy Rhythm (+${spd}% work pace beside ${otherName})`,
+      };
+    }
+  }
+}
+
+function profileHasFullLegacyStore(state: GameState): boolean {
+  const raw = (state as GameState & { societyLegacy16?: { version?: unknown; secrets?: unknown } })
+    .societyLegacy16;
+  return Boolean(raw && raw.version === 1 && Array.isArray(raw.secrets));
+}
+
+function resolveProfileActorName(state: GameState, actorId: string): { name: string; living: boolean } {
+  const found = state.pawns.find((p) => p.id === actorId);
+  if (found) {
+    return { name: found.dead ? `${found.name} (Fallen)` : found.name, living: !found.dead };
+  }
+  const memorial = state.memorials?.find((m) => m.id === actorId);
+  if (memorial) return { name: `${memorial.name} (Fallen)`, living: false };
+  return { name: 'Unknown Settler', living: false };
+}
+
+/**
+ * Pure view-model builder for CharacterProfileModal's Character Soul & Attachment sections:
+ * - Mind & Memories: 8 CK3 Personality Vectors, Stress 0..400, DF Focus, DF 8+8 Memory Ring
+ * - Social: Wildermyth Bond Archetype Cards + Combat/Work Payoffs + Secrets & Leverage Hooks
+ * - Equipment: Living Heirloom Provenance Cards + Kin Masterwork Bonus
+ */
+export function buildCharacterProfileSoulModel(
+  state: GameState,
+  pawn: Pawn
+): CharacterProfileSoulModel {
+  const psych = peekPawnPsychology(pawn);
+  const stress = Math.round(Math.max(0, Math.min(400, psych.stress)));
+  const stressLevel = getStressLevel(stress);
+  const stressInfo = resolveProfileStressTier(stress);
+  const stressPct = Math.round((stress / 400) * 100);
+
+  const focusInfo = getPawnFocusWorkFactor(pawn);
+  const focus = Math.round(Math.max(0, Math.min(100, focusInfo.focus)));
+  const focusColor = focus >= 65 ? '#65B5CE' : focus >= 35 ? '#E8AD55' : '#E56358';
+
+  const rawVectors = getPersonalityVectors(pawn);
+  const vectors: ProfilePersonalityVectorBar[] = PERSONALITY_AXES.map((axis) => {
+    const value = rawVectors[axis];
+    const poles = PROFILE_AXIS_POLES[axis];
+    const activeLabel = axisAdjective(axis, value);
+    const halfWidth = Math.abs(value) / 2;
+    const barLeftPct = value >= 0 ? 50 : 50 - halfWidth;
+    const shift = Math.round(psych.vectorShifts?.[axis] ?? 0);
+    return {
+      axis,
+      axisTitle: poles.title,
+      negLabel: poles.neg,
+      posLabel: poles.pos,
+      activeLabel,
+      value,
+      signedText: value >= 0 ? `+${value}` : `${value}`,
+      shift,
+      barLeftPct,
+      barWidthPct: halfWidth,
+    };
+  });
+
+  const ring = getMemoryRing(pawn);
+  const coreMemories: ProfileMemoryRingCard[] = ring.core.slice(0, 8).map((m) => ({
+    ...m,
+    categoryLabel: MEMORY_RING_CATEGORY_LABELS[m.category] ?? formatProfileToken(m.category),
+    isCore: true,
+  }));
+  const shortTermMemories: ProfileMemoryRingCard[] = ring.shortTerm.slice(0, 8).map((m) => ({
+    ...m,
+    categoryLabel: MEMORY_RING_CATEGORY_LABELS[m.category] ?? formatProfileToken(m.category),
+    isCore: false,
+  }));
+
+  // Social: Wildermyth Bond Archetype Cards + Combat/Work Modifiers
+  const combatModifiers = getCombatBondModifiers(state, pawn);
+  const workModifiers = getWorkBondModifiers(state, pawn);
+  const bondCards: ProfileWildermythBondCard[] = [];
+
+  for (const other of state.pawns) {
+    if (other.id === pawn.id || other.faction !== 'colony') continue;
+    const summary = evaluateBondArchetype(state, pawn, other);
+    if (summary.archetype === 'none' || summary.level <= 0) continue;
+
+    const compat = computePairCompatibility(pawn, other);
+    const activeCombatTriggers = combatModifiers.triggers.filter((t) => t.otherId === other.id);
+    const activeWorkTriggers = workModifiers.triggers.filter((t) => t.otherId === other.id);
+    const payoffs = describeArchetypePayoffs(summary.archetype, summary.level, other.name);
+
+    bondCards.push({
+      other,
+      archetype: summary.archetype,
+      archetypeLabel: BOND_ARCHETYPE_LABELS[summary.archetype],
+      level: summary.level,
+      opinion: Math.round(summary.opinion),
+      compatibility: compat.compatibility,
+      fascination: compat.fascination,
+      polarity: compat.polarity,
+      activeCombatTriggers,
+      activeWorkTriggers,
+      combatPayoffSummary:
+        activeCombatTriggers.length > 0
+          ? activeCombatTriggers.map((t) => `${t.effectName}: ${t.detail}`).join(' · ')
+          : payoffs.combat,
+      workPayoffSummary:
+        activeWorkTriggers.length > 0
+          ? activeWorkTriggers.map((t) => `${t.effectName}: ${t.detail}`).join(' · ')
+          : payoffs.work,
+      isActiveNearby: activeCombatTriggers.length > 0 || activeWorkTriggers.length > 0,
+      isRival: summary.archetype === 'sworn_rivals',
+    });
+  }
+
+  const archetypeOrder: Record<Exclude<BondArchetype, 'none'>, number> = {
+    lovers: 5,
+    blood_siblings: 4,
+    sworn_rivals: 3,
+    mentor_protege: 2,
+    friends: 1,
+  };
+  bondCards.sort(
+    (a, b) =>
+      Number(b.isActiveNearby) - Number(a.isActiveNearby) ||
+      archetypeOrder[b.archetype] - archetypeOrder[a.archetype] ||
+      b.level - a.level ||
+      Math.abs(b.opinion) - Math.abs(a.opinion) ||
+      a.other.name.localeCompare(b.other.name)
+  );
+
+  // Social: Secrets & Leverage Hooks from societyLegacy16 (pure read-only guard)
+  const secrets: ProfileSecretItem[] = [];
+  const hooksHeld: ProfileHookItem[] = [];
+  const hooksAgainst: ProfileHookItem[] = [];
+
+  if (profileHasFullLegacyStore(state)) {
+    const store = (
+      state as GameState & { societyLegacy16: { secrets: ActorSecret[] } }
+    ).societyLegacy16;
+
+    for (const sec of store.secrets) {
+      if (sec.subjectId !== pawn.id && !sec.holderIds.includes(pawn.id)) continue;
+      const subjectInfo = resolveProfileActorName(state, sec.subjectId);
+      secrets.push({
+        id: sec.id,
+        kind: sec.kind,
+        kindLabel: formatProfileToken(sec.kind),
+        summary: sec.summary,
+        severity: sec.severity,
+        role: sec.subjectId === pawn.id ? 'subject' : 'witness',
+        subjectId: sec.subjectId,
+        subjectName: subjectInfo.name,
+        knownByCount: sec.holderIds.length,
+        revealedPublicly: sec.revealedPublicly,
+      });
+    }
+    secrets.sort((a, b) => b.severity - a.severity || a.id.localeCompare(b.id));
+
+    for (const h of getActorHooks(state, pawn.id)) {
+      const targetInfo = resolveProfileActorName(state, h.targetId);
+      hooksHeld.push({
+        id: h.id,
+        secretId: h.secretId,
+        direction: 'held',
+        strength: h.strength,
+        counterpartId: h.targetId,
+        counterpartName: targetInfo.name,
+        counterpartLiving: targetInfo.living,
+        formedDay: h.formedDay,
+        usedCount: h.usedCount,
+        maxUses: h.maxUses,
+        usesRemaining: Math.max(0, h.maxUses - h.usedCount),
+        reason: h.reason,
+      });
+    }
+
+    for (const h of getHooksAgainst(state, pawn.id)) {
+      const holderInfo = resolveProfileActorName(state, h.holderId);
+      hooksAgainst.push({
+        id: h.id,
+        secretId: h.secretId,
+        direction: 'against',
+        strength: h.strength,
+        counterpartId: h.holderId,
+        counterpartName: holderInfo.name,
+        counterpartLiving: holderInfo.living,
+        formedDay: h.formedDay,
+        usedCount: h.usedCount,
+        maxUses: h.maxUses,
+        usesRemaining: Math.max(0, h.maxUses - h.usedCount),
+        reason: h.reason,
+      });
+    }
+  }
+
+  // Equipment: Living Heirloom Provenance Cards from itemLineage.ts
+  const heldItems = listTrackedItems(state, { holderId: pawn.id });
+  const categoryRank: Record<TrackedItemCategory, number> = {
+    weapon: 4,
+    armor: 3,
+    tool: 2,
+    garment: 1,
+  };
+  heldItems.sort(
+    (a, b) =>
+      categoryRank[b.category] - categoryRank[a.category] ||
+      b.renownScore - a.renownScore ||
+      (b.killCount ?? 0) - (a.killCount ?? 0) ||
+      a.id.localeCompare(b.id)
+  );
+
+  const heirlooms: ProfileHeirloomCard[] = heldItems.map((item) => {
+    const qualityTier = item.qualityTier ?? legacyToRimQuality(item.quality);
+    const trace = traceItemProvenance(state, item.id);
+    const materialsSummary =
+      trace?.materialsSummary ??
+      (Object.entries(item.materialsUsed)
+        .map(([k, n]) => `${n} ${k}`)
+        .join(', ') ||
+        'Frontier stock');
+    return {
+      itemId: item.id,
+      name: item.name,
+      category: item.category,
+      baseKind: item.baseKind,
+      qualityTier,
+      qualityLabel: RIM_QUALITY_LABELS[qualityTier],
+      qualityAccent: profileQualityAccent(qualityTier),
+      heirloomTier: item.heirloomTier,
+      heirloomTierLabel: profileHeirloomTierLabel(item.heirloomTier),
+      renownScore: item.renownScore,
+      makersMark: item.makersMark ?? null,
+      makerName: item.makerName,
+      craftedDay: item.craftedDay,
+      inspired: Boolean(item.inspired),
+      materialOrigin: item.materialOrigin ?? null,
+      materialsSummary,
+      condition: Math.round(item.condition),
+      maxCondition: Math.round(item.maxCondition),
+      conditionPct: Math.round((item.condition / Math.max(1, item.maxCondition)) * 100),
+      repairScars: item.repairScars ?? item.repairs.length,
+      repairsCount: item.repairs.length,
+      killCount: item.killCount ?? 0,
+      killDeeds: [...item.notableUses].reverse(),
+      components: item.components ? item.components.map((c) => ({ ...c })) : [],
+      ownerHistory: [...item.ownerHistory],
+      bondSummary: item.recipientBond?.memorySummary ?? null,
+      timeline: trace?.timeline ?? [],
+    };
+  });
+
+  const kinMasterwork = getKinMasterworkMoodBonus(state, pawn);
+  const heirloomMoodBonus = getPawnHeirloomBonus(state, pawn.id);
+
+  return {
+    mind: {
+      stress,
+      stressMax: 400,
+      stressPct,
+      stressLevel,
+      stressTier: stressInfo.tier,
+      stressColor: stressInfo.color,
+      thresholds: [100, 200, 300, 400] as const,
+      focus,
+      focusColor,
+      focusWorkSpeedMult: focusInfo.workSpeedMultiplier,
+      focusQualityShift: focusInfo.qualityShift,
+      copingTraits: psych.copingTraits.map(formatProfileToken),
+      mutatedTraits: [...psych.mutatedTraits],
+      vectors,
+      coreMemories,
+      shortTermMemories,
+    },
+    social: {
+      combatModifiers,
+      workModifiers,
+      bondCards,
+      secrets,
+      hooksHeld,
+      hooksAgainst,
+    },
+    equipment: {
+      heirlooms,
+      kinMasterworkBonus: kinMasterwork
+        ? { bonus: kinMasterwork.bonus, reason: kinMasterwork.reason, itemId: kinMasterwork.item.id }
+        : null,
+      heirloomMoodBonus,
+    },
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
@@ -740,8 +1356,10 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
       pawn.bleeding > 0.05 ||
       Boolean(pawn.illness) ||
       impairment.woundedParts.length > 0);
+  const soulModel = buildCharacterProfileSoulModel(state, pawn);
   const hasMindAlert =
-    isAliveColony && (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime);
+    isAliveColony &&
+    (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime || soulModel.mind.stress >= 100);
 
   const capacityFirst = capacity.link==='quick' || capacity.link==='health' || hasMindAlert ||
     (pawn.mourning?.until??0)>state.gameTime || pawn.food<=14 || pawn.rest<20;
@@ -866,7 +1484,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     { id: 'skills', label: 'Skills & Work', icon: <Wrench className="w-3.5 h-3.5" /> },
     { id: 'gear', label: 'Gear', icon: <Swords className="w-3.5 h-3.5" /> },
     { id: 'social', label: 'Social', icon: <Users className="w-3.5 h-3.5" /> },
-    { id: 'mind', label: 'Mind & Why?', icon: <Brain className="w-3.5 h-3.5" />, alert: hasMindAlert },
+    { id: 'mind', label: 'Mind & Memories', icon: <Brain className="w-3.5 h-3.5" />, alert: hasMindAlert },
     { id: 'story', label: 'Life Story', icon: <BookOpen className="w-3.5 h-3.5" /> },
   ];
 
@@ -2002,6 +2620,194 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 </div>
               </div>
 
+              {/* Living Heirloom Provenance Card(s) */}
+              <div
+                data-testid="profile-heirloom-section"
+                className="rounded-2xl bg-[#1C282D] border border-[#E8AD55]/45 p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                    <Award className="w-4 h-4 shrink-0" />
+                    Living Heirloom Provenance
+                  </h3>
+                  {soulModel.equipment.kinMasterworkBonus && (
+                    <span className="px-2 py-0.5 rounded-md bg-[#71BD88]/18 border border-[#71BD88]/45 text-[#9CE3B2] text-[11px] font-bold">
+                      +{soulModel.equipment.kinMasterworkBonus.bonus} Mood ·{' '}
+                      {soulModel.equipment.kinMasterworkBonus.reason}
+                    </span>
+                  )}
+                </div>
+
+                {soulModel.equipment.heirlooms.length === 0 ? (
+                  <div className="rounded-xl bg-[#11191C]/75 border border-white/10 p-3 text-xs text-[#AEC0C1]">
+                    Standard frontier issue equipped. Forged workshop weapons and modular gear gain
+                    Maker&apos;s Marks, 7-tier quality ratings, kill deeds, and generational lineage
+                    here.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {soulModel.equipment.heirlooms.map((item) => (
+                      <div
+                        key={item.itemId}
+                        data-testid="profile-heirloom-card"
+                        className="rounded-xl bg-gradient-to-br from-[#232F33] via-[#172126] to-[#11191C] border border-[#E8AD55]/40 p-3 space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2 flex-wrap">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="rim-display text-base font-bold text-[#FFF5E2]">
+                                {item.name}
+                              </span>
+                              <span
+                                className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                                style={{
+                                  color: item.qualityAccent,
+                                  backgroundColor: `${item.qualityAccent}20`,
+                                  borderColor: `${item.qualityAccent}55`,
+                                }}
+                              >
+                                {item.qualityLabel}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-md bg-[#26363B] border border-white/10 text-[11px] font-semibold text-[#D6E4E7]">
+                                {item.heirloomTierLabel}
+                              </span>
+                              {item.inspired && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F0BE6A]/20 border border-[#F0BE6A]/55 text-[#F0BE6A] text-[11px] font-bold">
+                                  <Star className="w-3 h-3 fill-[#F0BE6A]" />
+                                  Inspired
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 text-xs text-[#BEC9CD] flex items-center gap-2 flex-wrap rf-nums">
+                              <span>
+                                Maker&apos;s Mark:{' '}
+                                <strong className="text-[#F1EDE2]">
+                                  {item.makersMark ?? item.makerName}
+                                </strong>
+                              </span>
+                              <span>&middot;</span>
+                              <span>Crafted by {item.makerName}</span>
+                              <span>&middot;</span>
+                              <span>Day {item.craftedDay}</span>
+                              {item.materialOrigin && (
+                                <>
+                                  <span>&middot;</span>
+                                  <span>Origin: {item.materialOrigin}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 rf-nums">
+                            <span className="px-2 py-1 rounded-lg bg-[#11191C] border border-[#E8AD55]/35 text-[11px] font-bold text-[#E8AD55]">
+                              {item.killCount} {item.killCount === 1 ? 'Kill' : 'Kills'}
+                            </span>
+                            <span className="px-2 py-1 rounded-lg bg-[#11191C] border border-white/10 text-[11px] font-semibold text-[#AEC0C1]">
+                              Renown {item.renownScore}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Condition & Materials Row */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                          <div className="rounded-lg bg-[#11191C]/75 border border-white/5 px-2.5 py-1.5">
+                            <div className="flex items-center justify-between text-[#AEC0C1] mb-1">
+                              <span>Condition</span>
+                              <span className="rf-nums font-bold text-[#F1EDE2]">
+                                {item.condition}/{item.maxCondition} ({item.conditionPct}%)
+                                {item.repairScars > 0
+                                  ? ` · ${item.repairScars} repair ${item.repairScars === 1 ? 'scar' : 'scars'}`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${item.conditionPct}%`,
+                                  backgroundColor:
+                                    item.conditionPct >= 60
+                                      ? '#71BD88'
+                                      : item.conditionPct >= 30
+                                        ? '#F1A543'
+                                        : '#E56358',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[#11191C]/75 border border-white/5 px-2.5 py-1.5 flex flex-col justify-center">
+                            <span className="text-[#8FA3A8] uppercase tracking-wider text-[10px] font-bold">
+                              Materials
+                            </span>
+                            <span className="text-[#F1EDE2] font-medium truncate">
+                              {item.materialsSummary}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Modular Components */}
+                        {item.components.length > 0 && (
+                          <div data-testid="profile-heirloom-components">
+                            <div className="text-[10px] uppercase tracking-wider text-[#8FA3A8] font-bold mb-1 flex items-center gap-1">
+                              <Layers className="w-3 h-3 text-[#65B5CE]" />
+                              Modular Components
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {item.components.map((comp) => (
+                                <span
+                                  key={`${comp.slot}_${comp.partId}`}
+                                  className="px-2 py-0.5 rounded-lg bg-[#11191C]/90 border border-[#65B5CE]/30 text-[11px] text-[#D6EDF3]"
+                                >
+                                  <span className="text-[#8FA3A8]">
+                                    {formatProfileToken(comp.slot)}:
+                                  </span>{' '}
+                                  <strong className="text-[#F1EDE2]">{comp.label}</strong>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Recipient / Inheritance Bond */}
+                        {item.bondSummary && (
+                          <div className="rounded-lg bg-[#E8AD55]/10 border border-[#E8AD55]/35 px-2.5 py-1.5 text-[11px] text-[#FFE4B5]">
+                            {item.bondSummary}
+                          </div>
+                        )}
+
+                        {/* Kill Deeds & Notable Chronicle */}
+                        {item.killDeeds.length > 0 && (
+                          <div data-testid="profile-heirloom-deeds">
+                            <div className="text-[10px] uppercase tracking-wider text-[#8FA3A8] font-bold mb-1">
+                              Kill Deeds &amp; Chronicle ({item.killDeeds.length})
+                            </div>
+                            <ul className="space-y-1">
+                              {item.killDeeds.slice(0, 4).map((deed, idx) => (
+                                <li
+                                  key={`${deed.day}_${idx}`}
+                                  className="rounded-lg bg-[#11191C]/75 border border-white/5 px-2.5 py-1.5 text-[11px] text-[#F1EDE2] flex items-start justify-between gap-2"
+                                >
+                                  <span>
+                                    <span className="text-[#E8AD55] font-bold rf-nums">
+                                      Day {deed.day}
+                                    </span>{' '}
+                                    &middot; {deed.actorName}: {deed.summary}
+                                  </span>
+                                  <span className="shrink-0 text-[10px] uppercase tracking-wide text-[#AEC0C1]">
+                                    {formatProfileToken(deed.kind)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <WeaponOrders state={state} onChange={onMutate}/>
 
               {/* Colony Armory (Owned Stock ONLY — P0-03 zero free weapon exploit) */}
@@ -2184,6 +2990,173 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           {/* ======================== TAB 5: SOCIAL ======================== */}
           {activeTab === 'social' && (
             <>
+              {/* Wildermyth Bond Archetypes & Real Combat/Work Payoffs */}
+              <div
+                data-testid="profile-wildermyth-bonds"
+                className="rounded-2xl bg-[#1C282D] border border-[#E8AD55]/40 p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                    <HeartHandshake className="w-4 h-4 shrink-0" />
+                    Wildermyth Bonds &amp; Combat Payoffs ({soulModel.social.bondCards.length})
+                  </h3>
+                  {(soulModel.social.combatModifiers.triggers.length > 0 ||
+                    soulModel.social.workModifiers.triggers.length > 0) && (
+                    <span className="px-2 py-0.5 rounded-md bg-[#71BD88]/18 border border-[#71BD88]/45 text-[#9CE3B2] text-[11px] font-bold">
+                      Active Nearby Payoffs
+                    </span>
+                  )}
+                </div>
+
+                {/* Live Aggregate Combat & Work Bond Modifiers Strip */}
+                {(soulModel.social.combatModifiers.triggers.length > 0 ||
+                  soulModel.social.workModifiers.triggers.length > 0) && (
+                  <div
+                    data-testid="profile-bond-modifiers-strip"
+                    className="flex flex-wrap gap-1.5 text-[11px] rf-nums"
+                  >
+                    {soulModel.social.combatModifiers.accuracyBonus !== 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#11191C] border border-[#65B5CE]/40 text-[#98DBEC] font-bold">
+                        {soulModel.social.combatModifiers.accuracyBonus > 0 ? '+' : ''}
+                        {Math.round(soulModel.social.combatModifiers.accuracyBonus * 100)}% Combat Acc
+                      </span>
+                    )}
+                    {soulModel.social.combatModifiers.defenseCoverBonus > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#11191C] border border-[#71BD88]/40 text-[#9CE3B2] font-bold">
+                        +{Math.round(soulModel.social.combatModifiers.defenseCoverBonus * 100)}% Cover
+                      </span>
+                    )}
+                    {soulModel.social.combatModifiers.damageMultiplier > 1 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#B9382F]/25 border border-[#F08076]/55 text-[#FFB4AC] font-bold">
+                        &times;{soulModel.social.combatModifiers.damageMultiplier.toFixed(2)} Vengeance Dmg
+                      </span>
+                    )}
+                    {soulModel.social.combatModifiers.critBurstBonus > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#F1A543]/18 border border-[#F1A543]/50 text-[#FFD08A] font-bold">
+                        +{Math.round(soulModel.social.combatModifiers.critBurstBonus * 100)}% Rival Crit
+                      </span>
+                    )}
+                    {soulModel.social.combatModifiers.stressResistanceBonus > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#11191C] border border-[#65B5CE]/40 text-[#98DBEC] font-bold">
+                        -{Math.round(soulModel.social.combatModifiers.stressResistanceBonus * 100)}% Combat Stress
+                      </span>
+                    )}
+                    {soulModel.social.workModifiers.workSpeedBonus !== 0 && (
+                      <span
+                        className={`px-2 py-0.5 rounded-lg bg-[#11191C] border font-bold ${
+                          soulModel.social.workModifiers.workSpeedBonus > 0
+                            ? 'border-[#71BD88]/40 text-[#9CE3B2]'
+                            : 'border-[#E56358]/45 text-[#FFB4AC]'
+                        }`}
+                      >
+                        {soulModel.social.workModifiers.workSpeedBonus > 0 ? '+' : ''}
+                        {Math.round(soulModel.social.workModifiers.workSpeedBonus * 100)}% Work Speed
+                      </span>
+                    )}
+                    {soulModel.social.workModifiers.qualityShiftChance > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#11191C] border border-[#E8AD55]/45 text-[#FFE0A3] font-bold">
+                        +{Math.round(soulModel.social.workModifiers.qualityShiftChance * 100)}% Craft Quality
+                      </span>
+                    )}
+                    {soulModel.social.combatModifiers.refusalRisk > 0 && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#B9382F]/25 border border-[#E56358]/50 text-[#FFB4AC] font-bold">
+                        {Math.round(soulModel.social.combatModifiers.refusalRisk * 100)}% Rival Refusal Risk
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {soulModel.social.bondCards.length === 0 ? (
+                  <div className="rounded-xl bg-[#11191C]/75 border border-white/10 p-3 text-xs text-[#AEC0C1]">
+                    No forged Wildermyth bond archetypes yet. Shared fights, rescues, mentorship,
+                    romance, and rivalries awaken Lovers, Blood Siblings, Sworn Rivals,
+                    Mentor/Protege, and Friends payoffs here.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {soulModel.social.bondCards.map((card) => {
+                      const style = profileArchetypeStyle(card.archetype);
+                      return (
+                        <div
+                          key={card.other.id}
+                          data-testid={`profile-bond-card-${card.archetype}`}
+                          className="rounded-xl bg-[#11191C]/85 border p-3 space-y-2"
+                          style={{ borderColor: style.border }}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <CharacterPortraitSVG
+                                pawn={card.other}
+                                size={38}
+                                memorial={card.other.dead}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-sm font-bold text-[#F1EDE2] truncate">
+                                    {card.other.name}
+                                  </span>
+                                  <span
+                                    className="px-2 py-0.5 rounded-md text-[11px] font-bold"
+                                    style={{ color: style.color, backgroundColor: style.bg }}
+                                  >
+                                    {card.archetypeLabel} · Lv {card.level}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-[#AEC0C1] rf-nums flex items-center gap-1.5 flex-wrap">
+                                  <span>
+                                    Opinion {card.opinion >= 0 ? `+${card.opinion}` : card.opinion}
+                                  </span>
+                                  <span>&middot;</span>
+                                  <span>
+                                    Compat{' '}
+                                    {card.compatibility >= 0
+                                      ? `+${card.compatibility.toFixed(1)}`
+                                      : card.compatibility.toFixed(1)}
+                                  </span>
+                                  <span>&middot;</span>
+                                  <span>Fascination {card.fascination.toFixed(1)}x</span>
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onSelectPawn(card.other.id)}
+                              className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold shrink-0 transition"
+                            >
+                              View
+                            </button>
+                          </div>
+
+                          <div className="space-y-1 text-[11px] leading-snug pt-1 border-t border-white/10">
+                            <div className="flex items-start gap-1.5">
+                              <Swords
+                                className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                                style={{ color: style.color }}
+                              />
+                              <span className="text-[#F1EDE2]">
+                                <strong className="text-[#BEC9CD]">
+                                  {card.activeCombatTriggers.length > 0 ? 'Combat (Active): ' : 'Combat: '}
+                                </strong>
+                                {card.combatPayoffSummary}
+                              </span>
+                            </div>
+                            <div className="flex items-start gap-1.5">
+                              <Wrench className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#65B5CE]" />
+                              <span className="text-[#D6E4E7]">
+                                <strong className="text-[#BEC9CD]">
+                                  {card.activeWorkTriggers.length > 0 ? 'Work (Active): ' : 'Work: '}
+                                </strong>
+                                {card.workPayoffSummary}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* View Toggle + Special Bonds */}
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55]">
@@ -2548,10 +3521,201 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   </svg>
                 </div>
               )}
+
+              {/* Secrets & Leverage Hooks (societyLegacy16) */}
+              <div
+                data-testid="profile-secrets-hooks"
+                className="rounded-2xl bg-[#1C282D] border border-[#A799D6]/40 p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#C7BCEE] flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 shrink-0 text-[#A799D6]" />
+                    Secrets &amp; Leverage Hooks
+                  </h3>
+                  <div className="flex items-center gap-1.5 text-[11px] rf-nums">
+                    <span className="px-2 py-0.5 rounded-md bg-[#11191C] border border-white/10 text-[#BEC9CD]">
+                      {soulModel.social.secrets.length}{' '}
+                      {soulModel.social.secrets.length === 1 ? 'Secret' : 'Secrets'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-[#71BD88]/15 border border-[#71BD88]/35 text-[#9CE3B2]">
+                      {soulModel.social.hooksHeld.length} Held
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-[#E56358]/15 border border-[#E56358]/35 text-[#FFB4AC]">
+                      {soulModel.social.hooksAgainst.length} Against
+                    </span>
+                  </div>
+                </div>
+
+                {soulModel.social.secrets.length === 0 &&
+                soulModel.social.hooksHeld.length === 0 &&
+                soulModel.social.hooksAgainst.length === 0 ? (
+                  <div className="rounded-xl bg-[#11191C]/75 border border-white/10 p-3 text-xs text-[#AEC0C1]">
+                    No witnessed secrets or leverage hooks involve {pawn.name} yet. Eyewitnessed
+                    misdeeds and whispered gossip create Weak and Strong hooks here.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Witnessed & Known Secrets */}
+                    {soulModel.social.secrets.length > 0 && (
+                      <div data-testid="profile-witnessed-secrets" className="space-y-1.5">
+                        <div className="text-[11px] uppercase tracking-wider text-[#AEC0C1] font-semibold flex items-center gap-1.5">
+                          <Eye className="w-3.5 h-3.5 text-[#A799D6]" />
+                          Witnessed &amp; Known Secrets ({soulModel.social.secrets.length})
+                        </div>
+                        {soulModel.social.secrets.map((sec) => (
+                          <div
+                            key={sec.id}
+                            className="rounded-xl bg-[#11191C]/85 border border-white/10 p-2.5 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-2 py-0.5 rounded-md bg-[#A799D6]/20 border border-[#A799D6]/45 text-[#DDD6F3] text-[11px] font-bold">
+                                  {sec.kindLabel}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    sec.role === 'subject'
+                                      ? 'bg-[#E56358]/20 text-[#FFB4AC]'
+                                      : 'bg-[#65B5CE]/18 text-[#98DBEC]'
+                                  }`}
+                                >
+                                  {sec.role === 'subject'
+                                    ? `About ${pawn.name}`
+                                    : `Witnessed on ${sec.subjectName}`}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                    sec.revealedPublicly
+                                      ? 'bg-[#F1A543]/20 text-[#FFD08A]'
+                                      : 'bg-white/10 text-[#BEC9CD]'
+                                  }`}
+                                >
+                                  {sec.revealedPublicly
+                                    ? 'Publicly Exposed'
+                                    : `Hidden · ${sec.knownByCount} know`}
+                                </span>
+                              </div>
+                              <span className="text-[11px] font-bold text-[#F08076] rf-nums">
+                                Severity {sec.severity}/100
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#F1EDE2] leading-snug">{sec.summary}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Hooks Held By Colonist vs Against Colonist */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div data-testid="profile-hooks-held" className="space-y-1.5">
+                        <div className="text-[11px] uppercase tracking-wider text-[#9CE3B2] font-semibold">
+                          Hooks Held by {pawn.name} ({soulModel.social.hooksHeld.length})
+                        </div>
+                        {soulModel.social.hooksHeld.length === 0 ? (
+                          <div className="rounded-xl bg-[#11191C]/65 border border-white/5 p-2.5 text-[11px] text-[#8FA3A8]">
+                            Holds no active leverage hooks over other colonists.
+                          </div>
+                        ) : (
+                          soulModel.social.hooksHeld.map((hook) => (
+                            <div
+                              key={hook.id}
+                              className="rounded-xl bg-[#11191C]/85 border border-[#71BD88]/35 p-2.5 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                      hook.strength === 'strong'
+                                        ? 'bg-[#E8AD55]/25 border border-[#E8AD55]/60 text-[#FFE0A3]'
+                                        : 'bg-[#65B5CE]/20 border border-[#65B5CE]/45 text-[#98DBEC]'
+                                    }`}
+                                  >
+                                    {hook.strength === 'strong' ? 'Strong Hook' : 'Weak Hook'}
+                                  </span>
+                                  <span className="text-xs font-bold text-[#F1EDE2] truncate">
+                                    on {hook.counterpartName}
+                                  </span>
+                                </div>
+                                {hook.counterpartLiving && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectPawn(hook.counterpartId)}
+                                    className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-[11px] font-semibold shrink-0"
+                                  >
+                                    View
+                                  </button>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#BEC9CD] leading-snug">
+                                {hook.reason}
+                              </p>
+                              <div className="text-[10px] text-[#8FA3A8] rf-nums">
+                                Formed Day {hook.formedDay} &middot; {hook.usesRemaining}/
+                                {hook.maxUses} uses remaining
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      <div data-testid="profile-hooks-against" className="space-y-1.5">
+                        <div className="text-[11px] uppercase tracking-wider text-[#FFB4AC] font-semibold">
+                          Hooks Against {pawn.name} ({soulModel.social.hooksAgainst.length})
+                        </div>
+                        {soulModel.social.hooksAgainst.length === 0 ? (
+                          <div className="rounded-xl bg-[#11191C]/65 border border-white/5 p-2.5 text-[11px] text-[#8FA3A8]">
+                            No active leverage hooks held against {pawn.name}.
+                          </div>
+                        ) : (
+                          soulModel.social.hooksAgainst.map((hook) => (
+                            <div
+                              key={hook.id}
+                              className="rounded-xl bg-[#241717]/85 border border-[#E56358]/40 p-2.5 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                      hook.strength === 'strong'
+                                        ? 'bg-[#B9382F]/35 border border-[#E56358]/65 text-[#FFB4AC]'
+                                        : 'bg-[#F1A543]/20 border border-[#F1A543]/50 text-[#FFD08A]'
+                                    }`}
+                                  >
+                                    {hook.strength === 'strong' ? 'Strong Hook' : 'Weak Hook'}
+                                  </span>
+                                  <span className="text-xs font-bold text-[#F1EDE2] truncate">
+                                    held by {hook.counterpartName}
+                                  </span>
+                                </div>
+                                {hook.counterpartLiving && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectPawn(hook.counterpartId)}
+                                    className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-[11px] font-semibold shrink-0"
+                                  >
+                                    View
+                                  </button>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#E6CBC2] leading-snug">
+                                {hook.reason}
+                              </p>
+                              <div className="text-[10px] text-[#C9A69E] rf-nums">
+                                Formed Day {hook.formedDay} &middot; {hook.usesRemaining}/
+                                {hook.maxUses} uses remaining
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
             </>
           )}
 
-          {/* ======================== TAB 6: MIND & WHY? ======================== */}
+          {/* ======================== TAB 6: MIND & MEMORIES ======================== */}
           {activeTab === 'mind' && (() => {
             const humanSummary = buildHumanMindSummary(state, pawn, impairment);
             return (
@@ -2573,7 +3737,323 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   </p>
                 </div>
 
-                {/* 2. Collapsible Secondary Utility AI Score Breakdown */}
+                {/* 2. CK3 Stress (0..400 with 100/200/300/400 Thresholds) & DF Focus (0..100) */}
+                <div
+                  data-testid="profile-stress-focus-card"
+                  className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                      <Flame className="w-4 h-4 shrink-0" style={{ color: soulModel.mind.stressColor }} />
+                      Stress &amp; Focus
+                    </h3>
+                    <span
+                      data-testid="profile-stress-tier-badge"
+                      className="px-2 py-0.5 rounded-md text-xs font-bold"
+                      style={{
+                        color: soulModel.mind.stressColor,
+                        backgroundColor: `${soulModel.mind.stressColor}22`,
+                      }}
+                    >
+                      {soulModel.mind.stressTier} · {soulModel.mind.stress}/400
+                    </span>
+                  </div>
+
+                  {/* Live Stress 0..400 Meter with Threshold Markers (100 / 200 / 300 / 400) */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1.5">
+                      <span className="font-semibold text-[#F1EDE2]">
+                        CK3 Psychological Stress
+                      </span>
+                      <span className="rf-nums font-bold text-[#F1EDE2]">
+                        {soulModel.mind.stress} / 400 (Level {soulModel.mind.stressLevel})
+                      </span>
+                    </div>
+                    <div
+                      data-testid="profile-stress-meter"
+                      className="relative w-full h-3.5 bg-[#11191C] border border-white/10 rounded-full overflow-hidden"
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-200"
+                        style={{
+                          width: `${soulModel.mind.stressPct}%`,
+                          backgroundColor: soulModel.mind.stressColor,
+                        }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-[#F1A543]/80"
+                        style={{ left: '25%' }}
+                        title="100 — Coping Break"
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-[#F08076]/85"
+                        style={{ left: '50%' }}
+                        title="200 — Severe Crisis"
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-[#E56358]"
+                        style={{ left: '75%' }}
+                        title="300 — Trait Mutation & Rivalry Snap"
+                      />
+                    </div>
+                    <div
+                      data-testid="profile-stress-thresholds"
+                      className="mt-1.5 grid grid-cols-4 gap-1 text-[10px] rf-nums text-[#AEC0C1]"
+                    >
+                      <span className={soulModel.mind.stress >= 100 ? 'text-[#F1A543] font-bold' : ''}>
+                        100 · Coping
+                      </span>
+                      <span className={`text-center ${soulModel.mind.stress >= 200 ? 'text-[#F08076] font-bold' : ''}`}>
+                        200 · Crisis
+                      </span>
+                      <span className={`text-center ${soulModel.mind.stress >= 300 ? 'text-[#E56358] font-bold' : ''}`}>
+                        300 · Mutation
+                      </span>
+                      <span className={`text-right ${soulModel.mind.stress >= 400 ? 'text-[#E56358] font-bold' : ''}`}>
+                        400 · Collapse
+                      </span>
+                    </div>
+
+                    {(soulModel.mind.copingTraits.length > 0 ||
+                      soulModel.mind.mutatedTraits.length > 0) && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {soulModel.mind.copingTraits.map((ct) => (
+                          <span
+                            key={ct}
+                            className="px-2 py-0.5 rounded-md bg-[#F1A543]/15 border border-[#F1A543]/45 text-[#FFD08A] text-[11px] font-semibold"
+                          >
+                            Coping: {ct}
+                          </span>
+                        ))}
+                        {soulModel.mind.mutatedTraits.map((mt) => (
+                          <span
+                            key={mt}
+                            className="px-2 py-0.5 rounded-md bg-[#E56358]/20 border border-[#E56358]/50 text-[#FFB4AC] text-[11px] font-semibold"
+                          >
+                            Stress-Forged: {mt}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* DF Focus (0..100) Bar */}
+                  <div className="pt-2.5 border-t border-white/10">
+                    <div className="flex items-center justify-between gap-2 text-xs mb-1.5 flex-wrap">
+                      <span className="font-semibold text-[#F1EDE2] flex items-center gap-1.5">
+                        <Brain className="w-3.5 h-3.5 text-[#65B5CE]" />
+                        Dwarf Fortress Focus
+                      </span>
+                      <span className="rf-nums text-[#AEC0C1]">
+                        <strong className="text-[#F1EDE2]">{soulModel.mind.focus}%</strong>
+                        {' · '}Work {soulModel.mind.focusWorkSpeedMult.toFixed(2)}x
+                        {soulModel.mind.focusQualityShift !== 0
+                          ? ` · ${soulModel.mind.focusQualityShift > 0 ? '+1' : '-1'} Craft Quality`
+                          : ''}
+                      </span>
+                    </div>
+                    <div
+                      data-testid="profile-focus-meter"
+                      className="w-full h-2.5 bg-[#11191C] border border-white/10 rounded-full overflow-hidden"
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-200"
+                        style={{
+                          width: `${soulModel.mind.focus}%`,
+                          backgroundColor: soulModel.mind.focusColor,
+                        }}
+                      />
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#8FA3A8]">
+                      Daily comfort, joy, rest, and social needs shift Focus first, acting as an
+                      early warning before Stress breaks.
+                    </p>
+                  </div>
+                </div>
+
+                {/* 3. All 8 CK3 Personality Vector Bidirectional Bars (-100..+100) */}
+                <div
+                  data-testid="profile-personality-vectors"
+                  className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 shrink-0" />
+                      Personality Vectors (8 Axes)
+                    </h3>
+                    <span className="text-[11px] text-[#AEC0C1]">
+                      -100 to +100 · Shapes Stress &amp; Compatibility
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {soulModel.mind.vectors.map((vec) => {
+                      const isPositive = vec.value >= 0;
+                      const barColor = isPositive ? '#65B5CE' : '#F1A543';
+                      return (
+                        <div
+                          key={vec.axis}
+                          data-testid={`profile-vector-${vec.axis}`}
+                          className="rounded-xl bg-[#11191C]/80 border border-white/10 px-3 py-2 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span
+                              className={
+                                !isPositive ? 'font-bold text-[#FFD08A]' : 'text-[#8FA3A8]'
+                              }
+                            >
+                              {vec.negLabel}
+                            </span>
+                            <span className="rf-nums font-bold text-[#F1EDE2]">
+                              {vec.activeLabel} {vec.signedText}
+                            </span>
+                            <span
+                              className={
+                                isPositive ? 'font-bold text-[#98DBEC]' : 'text-[#8FA3A8]'
+                              }
+                            >
+                              {vec.posLabel}
+                            </span>
+                          </div>
+
+                          <div className="relative w-full h-2 bg-[#26363B] rounded-full overflow-hidden">
+                            <div
+                              className="absolute top-0 bottom-0 left-1/2 w-px bg-white/40 z-10"
+                              aria-hidden="true"
+                            />
+                            <div
+                              className="absolute top-0 bottom-0 rounded-full transition-all duration-200"
+                              style={{
+                                left: `${vec.barLeftPct}%`,
+                                width: `${Math.max(2, vec.barWidthPct)}%`,
+                                backgroundColor: barColor,
+                              }}
+                            />
+                          </div>
+
+                          {vec.shift !== 0 && (
+                            <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                              Lived shift: {vec.shift > 0 ? `+${vec.shift}` : vec.shift} from
+                              memories &amp; trauma
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4. DF 8+8 Categorized Memory Ring (Permanent Core vs Short-Term) */}
+                <div
+                  data-testid="profile-memory-ring"
+                  className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                      <Star className="w-4 h-4 shrink-0 text-[#E8AD55] fill-[#E8AD55]" />
+                      Categorized Memory Ring (8 + 8)
+                    </h3>
+                    <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                      {soulModel.mind.coreMemories.length}/8 Core &middot;{' '}
+                      {soulModel.mind.shortTermMemories.length}/8 Short-Term
+                    </span>
+                  </div>
+
+                  {/* Permanent Core Memories (Gold Star) */}
+                  <div data-testid="profile-core-memories" className="space-y-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#E8AD55]">
+                      <Star className="w-3.5 h-3.5 text-[#E8AD55] fill-[#E8AD55] shrink-0" />
+                      <span>
+                        Permanent Core Memories ({soulModel.mind.coreMemories.length}/8)
+                      </span>
+                    </div>
+                    {soulModel.mind.coreMemories.length === 0 ? (
+                      <div className="rounded-xl bg-[#11191C]/70 border border-white/5 px-3 py-2.5 text-xs text-[#8FA3A8]">
+                        No permanent core memories formed yet. High-intensity rescues, triumphs,
+                        weddings, betrayals, and crises permanently shape personality here.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {soulModel.mind.coreMemories.map((mem) => (
+                          <div
+                            key={mem.id}
+                            className="rounded-xl bg-gradient-to-br from-[#282B24] via-[#1B2324] to-[#11191C] border border-[#E8AD55]/50 p-2.5 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#F0BE6A]">
+                                <Star className="w-3 h-3 text-[#E8AD55] fill-[#E8AD55] shrink-0" />
+                                <span>{mem.categoryLabel}</span>
+                                {mem.count > 1 && (
+                                  <span className="px-1 py-0.2 rounded bg-[#E8AD55]/20 text-[10px] rf-nums">
+                                    &times;{mem.count}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-[10px] text-[#AEC0C1] rf-nums">
+                                Day {mem.day} · Int {mem.intensity}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#FFF6E6] leading-snug">{mem.summary}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Short-Term Memories */}
+                  <div
+                    data-testid="profile-short-term-memories"
+                    className="pt-2.5 border-t border-white/10 space-y-2"
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#98DBEC]">
+                      <Clock className="w-3.5 h-3.5 text-[#65B5CE] shrink-0" />
+                      <span>
+                        Short-Term Memories ({soulModel.mind.shortTermMemories.length}/8)
+                      </span>
+                    </div>
+                    {soulModel.mind.shortTermMemories.length === 0 ? (
+                      <div className="rounded-xl bg-[#11191C]/70 border border-white/5 px-3 py-2.5 text-xs text-[#8FA3A8]">
+                        No short-term categorized memories recorded yet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {soulModel.mind.shortTermMemories.map((mem) => (
+                          <div
+                            key={mem.id}
+                            className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#98DBEC]">
+                                <span>{mem.categoryLabel}</span>
+                                {mem.count > 1 && (
+                                  <span className="px-1 rounded bg-[#65B5CE]/20 text-[10px] rf-nums">
+                                    &times;{mem.count}
+                                  </span>
+                                )}
+                                {mem.promotedToCore && (
+                                  <Star
+                                    className="w-3 h-3 text-[#E8AD55] fill-[#E8AD55] shrink-0"
+                                    aria-label="Promoted to Core Memory"
+                                  />
+                                )}
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold rf-nums ${
+                                  mem.valence >= 0 ? 'text-[#71BD88]' : 'text-[#F08076]'
+                                }`}
+                              >
+                                Day {mem.day} · {mem.valence >= 0 ? `+${mem.valence}` : mem.valence}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#D6E4E7] leading-snug">{mem.summary}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 5. Collapsible Secondary Utility AI Score Breakdown */}
                 <div className="rounded-2xl bg-[#1C282D] border border-[#65B5CE]/35 overflow-hidden">
                   <button
                     type="button"

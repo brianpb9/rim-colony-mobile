@@ -1,6 +1,12 @@
 import {WorkshopReport} from './WorkshopReport';
 import {KitchenOrders} from './KitchenOrders';
 import {WeaponOrders} from './WeaponOrders';
+import {
+  EraForgeRoadmapModal,
+  EraProgressionHeader,
+  ProstheticsAndManualsPanel,
+  buildCivilizationEraViewModel,
+} from './EraForgeRoadmapModal';
 import {isAtCamp} from '../game/character/journey';
 import { useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
@@ -9,6 +15,8 @@ import {STRUCTURES,TECH_TREE} from '../game/constants';
 import {workshop,workshopRecipes,issue,output,jobInfo,placeBatch,cancelBatch,type Product} from '../game/ai/workshop';
 import {clothStock} from '../game/character/wardrobe';
 import {TailorShop} from './TailorShop';
+
+export { buildCivilizationEraViewModel };
 
 export interface ProductionAutoSupplyState {
   quotas: Partial<Record<Product, number>>;
@@ -155,7 +163,8 @@ export function boostWorkshopOrder(
 const button='min-h-[44px] px-3 rounded-xl font-bold text-sm ';
 const text=(o:object)=>Object.entries(o).map(([k,v])=>v+' '+({raw_food:'raw food',tools:'s building boost',picks:'s mining boost'}[k]??k)).join(' + ');
 export function Production({s,save,initial}:{s:GameState;save:()=>void;initial:Station}){
- const [station,select]=useState<Station|'Food'|'Hunt'|'Weapons'|'Armor'>(initial);
+ const [station,select]=useState<Station|'Food'|'Hunt'|'Weapons'|'Armor'|'Prosthetics'>(initial);
+ const [roadmapOpen,setRoadmapOpen]=useState(false);
  const wildlife=s.pawns.filter(p=>p.faction==='wildlife'&&!p.dead);
  const crew=s.pawns.filter(p=>p.faction==='colony'&&!p.dead&&!p.downed&&isAtCamp(p));
  const [notice,set]=useState('');
@@ -166,13 +175,27 @@ export function Production({s,save,initial}:{s:GameState;save:()=>void;initial:S
    :[];
  const activeBenchQuotas=benchProducts.filter(k=>getWorkshopQuota(s,k)>0).length;
  return <section data-testid="production" className="space-y-3 text-sm">
+   <EraProgressionHeader
+     state={s}
+     onOpenRoadmap={()=>setRoadmapOpen(true)}
+     onOpenProsthetics={()=>{select('Prosthetics');set('')}}
+   />
    <div className="grid grid-cols-2 gap-1">
      {stations.map(k=><button key={k} type="button" className={button+(station===k?'rim-btn-brass':'rim-btn-steel')}
        aria-pressed={station===k} onClick={()=>{select(k);set('')}}>{STRUCTURES[k].shortName}</button>)}
      {(['Food','Hunt','Weapons','Armor'] as const).map(k=><button key={k} type="button" className={button+(station===k?'rim-btn-brass':'rim-btn-steel')} aria-pressed={station===k} onClick={()=>{select(k);set('')}}>{k}</button>)}
+     <button
+       type="button"
+       data-testid="production-prosthetics-tab"
+       className={button+'col-span-2 '+(station==='Prosthetics'?'rim-btn-brass':'rim-btn-steel')}
+       aria-pressed={station==='Prosthetics'}
+       onClick={()=>{select('Prosthetics');set('')}}
+     >
+       Prosthetics &amp; Expert Manuals
+     </button>
    </div>
    <WorkshopReport s={s} save={save}/>
-   {station==='Food'?<KitchenOrders state={s} onChange={save} expanded/>:station==='Weapons'?<WeaponOrders state={s} onChange={save}/>:station==='Hunt'?<>
+   {station==='Prosthetics'?<ProstheticsAndManualsPanel state={s} onChange={save}/>:station==='Food'?<KitchenOrders state={s} onChange={save} expanded/>:station==='Weapons'?<WeaponOrders state={s} onChange={save}/>:station==='Hunt'?<>
     <p className="text-[#f4c683]">{wildlife.length} animals · {crew.filter(p=>p.skills.shooting>=3).length} trained hunters</p>
     <p>Choose an animal. A free resident with Shooting 3 or higher can take the hunt. You can also mark wildlife directly on the map with Orders → Hunt.</p>
     {!wildlife.length&&<p>No wild animals in this sector right now.</p>}
@@ -291,5 +314,11 @@ export function Production({s,save,initial}:{s:GameState;save:()=>void;initial:S
        </div>
      })}
    </>}
+   <EraForgeRoadmapModal
+     state={s}
+     open={roadmapOpen}
+     onClose={()=>setRoadmapOpen(false)}
+     onChange={save}
+   />
  </section>
 }

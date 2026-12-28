@@ -8,7 +8,7 @@ import { newcomer } from '../src/game/ai/arrivals';
 import type { GameState, Pawn } from '../src/game/types';
 
 function camp() {
-  const s=createInitialGameState('Frontier','temperate','chill','crashlanded',generateStartingCrew('crashlanded',true),[],false,false,true);
+  const s=createInitialGameState('Frontier','temperate','chill','crashlanded',generateStartingCrew('crashlanded',true),[],false,false,true,false,71001);
   s.nextEventAt=99999;
   return s;
 }
@@ -64,11 +64,13 @@ export function runAutopilotTests() {
     triggerStorytellerEvent(s,'wanderer');
     const id=s.pendingEvent!.candidate.id;
     if(spare) {
-      Object.assign(s.tiles[3][5],{terrain:'grass',natural:'none',fire:0,structure:null});
-      for(let x=4;x<9;x++)for(let y=4;y<8;y++) {
+      const rx = Math.max(2, Math.min(s.width - 7, Math.floor(s.pawns[0].x) - 2));
+      const ry = Math.max(2, Math.min(s.height - 6, Math.floor(s.pawns[0].y) + 1));
+      Object.assign(s.tiles[ry - 1][rx + 1],{terrain:'grass',natural:'none',fire:0,structure:null});
+      for(let x=rx;x<rx+5;x++)for(let y=ry;y<ry+4;y++) {
         const t=s.tiles[y][x];
-        const wall=x===4||x===8||y===4||y===7;
-        Object.assign(t,{terrain:'grass',natural:'none',fire:0,structure:{type:wall?(x===5&&y===4?'door':'wood_wall'):'bed',hp:100,maxHp:100}});
+        const wall=x===rx||x===rx+4||y===ry||y===ry+3;
+        Object.assign(t,{terrain:'grass',natural:'none',fire:0,structure:{type:wall?(x===rx+1&&y===ry?'door':'wood_wall'):'bed',hp:100,maxHp:100}});
       }
     }
     markGridDirty(s);s.resources.meal=20;

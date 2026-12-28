@@ -228,6 +228,9 @@ const ReleaseNotes = lazy(() => import('./components/ReleaseNotes').then((m) => 
 const PlanCard = lazy(() => import('./components/ColonyPlans').then((m) => ({ default: m.PlanCard })));
 const PlanSheet = lazy(() => import('./components/ColonyPlans').then((m) => ({ default: m.PlanSheet })));
 const WatchBar = lazy(() => import('./components/WatchBar').then((m) => ({ default: m.WatchBar })));
+const LiveDramaRibbon = lazy(() =>
+  import('./components/LiveDramaRibbon').then((m) => ({ default: m.LiveDramaRibbon }))
+);
 const ZoneSheet = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneSheet })));
 const ZoneUndo = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneUndo })));
 const ColonyBrain = lazy(() =>
@@ -396,6 +399,7 @@ export function App() {
   const [previewId, setPreviewId] = useState<string>();
   const [watch, setWatch] = useState(false);
   const [follow, setFollow] = useState<string|null>(null);
+  const [liveDramaOpen, setLiveDramaOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [station, setStation] = useState<Station>('sewing_table');
@@ -930,7 +934,8 @@ export function App() {
           setStoryletModalMode(null);
           if (activeMortalChoice) setDismissedMortalId(activeMortalChoice.id);
           if (activeStorylet) setDismissedStoryletId(activeStorylet.id);
-        } else if (watch) setWatch(false);
+        } else if (liveDramaOpen) setLiveDramaOpen(false);
+        else if (watch) setWatch(false);
         else if (resourcePopover) setResourcePopover(null);
         else if (movingStructureFrom) setMovingStructureFrom(null);
         else if (inspectedStructureTile) setInspectedStructureTile(null);
@@ -947,7 +952,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    started, anyFullModalOpen, launchOpen, mealDecision, plansOpen, closePlans, watch, zoneReview,
+    started, anyFullModalOpen, launchOpen, mealDecision, plansOpen, closePlans, watch, liveDramaOpen, zoneReview,
     profileModal,
     researchTradeTab,
     worldTab,
@@ -1625,6 +1630,7 @@ export function App() {
           <WatchBar onStories={()=>setWorldTab('stories')}
             onOpenStorylet={() => setStoryletModalMode('storylet')}
             onOpenMortalChoice={() => setStoryletModalMode('mortal')}
+            onOpenLiveDrama={() => setLiveDramaOpen((v) => !v)}
             state={state} follow={follow} onFollow={setFollow}
             onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
             onBeginHandsFree={(keepAwake,tribute) => {
@@ -1643,6 +1649,34 @@ export function App() {
               setWatch(false);
               persistPlan();
             }} />
+        </Suspense>
+      )}
+      {watch && !plansOpen && liveDramaOpen && !anyFullModalOpen && !state.gameOver && !state.victory && (
+        <Suspense fallback={null}>
+          <LiveDramaRibbon
+            state={state}
+            drawerOpen={liveDramaOpen}
+            onDrawerOpenChange={setLiveDramaOpen}
+            showPill={false}
+            compact={isExtraNarrow}
+            isLandscape={isLandscape}
+            onFocusEntry={(entry) => {
+              if (entry.followTarget) setFollow(entry.followTarget);
+              else if (entry.focusX !== undefined && entry.focusY !== undefined) {
+                jumpToTile(Math.floor(entry.focusX), Math.floor(entry.focusY));
+              }
+            }}
+            onOpenCouncil={() => {
+              setLiveDramaOpen(false);
+              setWatch(false);
+              setSettingsOpen('ai');
+            }}
+            onOpenSociety={() => {
+              setLiveDramaOpen(false);
+              setWatch(false);
+              setWorldTab('society');
+            }}
+          />
         </Suspense>
       )}
       {!watch && !plansOpen && <>
@@ -3813,6 +3847,50 @@ export function App() {
           <CombatOrders state={state} refresh={forceUiSync} toast={showToast} reserve={!criticalTriage?.release}
             narrow={isInspectorOpenInLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
         )}
+
+        {/* LIVE AI MIND & COLONY DRAMA RIBBON (lazy-loaded, non-blocking, zero-nag) */}
+        {(() => {
+          if (anyFullModalOpen || state.gameOver || state.victory) return null;
+          const canShowRibbonPill =
+            !firstLightChipMode &&
+            !selectedPawn &&
+            !inspectedStructure &&
+            !showCamp &&
+            !showPlan &&
+            !isTacticalMode &&
+            !criticalTriage &&
+            !critical &&
+            dockTab === 'select';
+          if (!liveDramaOpen && !canShowRibbonPill) return null;
+          return (
+            <Suspense fallback={null}>
+              <LiveDramaRibbon
+                state={state}
+                drawerOpen={liveDramaOpen}
+                onDrawerOpenChange={setLiveDramaOpen}
+                showPill={canShowRibbonPill}
+                compact={isExtraNarrow}
+                isLandscape={isLandscape}
+                onFocusEntry={(entry) => {
+                  if (entry.focusX !== undefined && entry.focusY !== undefined) {
+                    jumpToTile(Math.floor(entry.focusX), Math.floor(entry.focusY));
+                  } else if (entry.actorId) {
+                    const p = state.pawns.find((c) => c.id === entry.actorId && !c.dead && isAtCamp(c));
+                    if (p) jumpToTile(Math.floor(p.x), Math.floor(p.y));
+                  }
+                }}
+                onOpenCouncil={() => {
+                  setLiveDramaOpen(false);
+                  setSettingsOpen('ai');
+                }}
+                onOpenSociety={() => {
+                  setLiveDramaOpen(false);
+                  setWorldTab('society');
+                }}
+              />
+            </Suspense>
+          );
+        })()}
 
         {/* FLOATING TOP-LEFT ACTION PILLS (Undo + Quick Pan/Select) & BUILD STRUCTURE INFO CARD */}
         {(() => {

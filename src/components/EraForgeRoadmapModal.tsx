@@ -1,0 +1,1267 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  Circle,
+  Cog,
+  Compass,
+  Flame,
+  Hammer,
+  Shield,
+  Snowflake,
+  Sparkles,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { evaluateCivilizationPhase, type CivilizationPhaseStatus } from '../game/ai/neighborhood';
+import { getBestColonyStorageModifier, type StorageShelfLifeReport } from '../game/ai/roomDynamics';
+import { workshop } from '../game/ai/workshop';
+import { isAtCamp } from '../game/character/journey';
+import { clothStock } from '../game/character/wardrobe';
+import { getColonyIndex } from '../game/colonyIndex';
+import {
+  FORGEABLE_PROSTHETICS,
+  PROSTHETIC_CATALOG,
+  forgeProstheticPart,
+  getAvailableProstheticStock,
+  type ForgeableProstheticKind,
+} from '../game/combat/tacticalMedicine17';
+import { listTrackedItems } from '../game/production/itemLineage';
+import {
+  getColonyToolQuality,
+  type CddaToolQuality,
+  type ColonyToolQualityEval,
+  type ToolQualityTier,
+} from '../game/production/materialChains15';
+import {
+  EXPERT_MANUAL_MIN_SKILL,
+  EXPERT_MANUAL_WOOD_COST,
+  getColonyManualCraftBonus,
+  listExpertManuals,
+  writeExpertManual,
+  type ExpertManual,
+} from '../game/production/supplyLogistics15';
+import type { GameState, Pawn, SkillKey } from '../game/types';
+
+export type CivilizationEraId =
+  | 'camp'
+  | 'homestead'
+  | 'frontier_town'
+  | 'industrial_outpost'
+  | 'sovereign_city';
+
+export type DistrictMilestoneId =
+  | 'enclosed_shelter'
+  | 'production_hall'
+  | 'frontier_tavern'
+  | 'hearth_cafe'
+  | 'cold_cellar'
+  | 'armory'
+  | 'clinic_prosthetics'
+  | 'stone_perimeter';
+
+export interface CivilizationEraStage {
+  id: CivilizationEraId;
+  rank: 1 | 2 | 3 | 4 | 5;
+  label: string;
+  tagline: string;
+  reached: boolean;
+  current: boolean;
+}
+
+export interface DistrictMilestoneItem {
+  id: DistrictMilestoneId;
+  label: string;
+  completed: boolean;
+  detail: string;
+  eraHint: string;
+}
+
+export interface ToolQualityDisplay {
+  quality: CddaToolQuality;
+  label: string;
+  tier: ToolQualityTier;
+  source: string;
+  speedBonusPct: number;
+  qualityBonus: number;
+}
+
+export interface StorageBonusDisplay {
+  roomId: number;
+  kind: StorageShelfLifeReport['kind'];
+  kindLabel: string;
+  roomTempC: number;
+  ambientTempC: number;
+  shelfLifeMultiplier: number;
+  shelfLifeLabel: string;
+  coldCellarActive: boolean;
+  hasActiveCooler: boolean;
+  shelfCount: number;
+  recommendation: string;
+}
+
+export interface ProductionChainStage {
+  id: string;
+  title: string;
+  chain: string;
+  ready: boolean;
+  detail: string;
+}
+
+export interface ProstheticForgeRow {
+  kind: ForgeableProstheticKind;
+  shortName: string;
+  label: string;
+  slotsLabel: string;
+  restoredEfficiencyPct: number;
+  steelCost: number;
+  woodCost: number;
+  minCraftingSkill: number;
+  stockCount: number;
+  hasForge: boolean;
+  crafterId: string | null;
+  crafterName: string | null;
+  crafterSkill: number;
+  canForge: boolean;
+  blockedReason: string | null;
+}
+
+export interface ExpertManualDisplay {
+  id: string;
+  title: string;
+  skill: SkillKey;
+  skillLabel: string;
+  authorName: string;
+  authorSkillLevel: number;
+  authorStatus: ExpertManual['authorStatus'];
+  preservedAfterAuthorLoss: boolean;
+  quality: ExpertManual['quality'];
+  durability: number;
+  maxDurability: number;
+  studyCount: number;
+  learningBonusPct: number;
+  qualityFloorBonus: number;
+  bonusSummary: string;
+}
+
+export interface LostMasteryAlert {
+  skill: SkillKey;
+  skillLabel: string;
+  penaltyPct: number;
+}
+
+export interface ManualAuthorCandidate {
+  pawnId: string;
+  pawnName: string;
+  skill: SkillKey;
+  skillLabel: string;
+  skillLevel: number;
+  woodCost: number;
+  canWrite: boolean;
+  blockedReason: string | null;
+}
+
+export interface CivilizationEraViewModel {
+  eraId: CivilizationEraId;
+  eraRank: 1 | 2 | 3 | 4 | 5;
+  eraLabel: string;
+  eraTagline: string;
+  nextEraLabel: string | null;
+  eraProgressPct: number;
+  phases: CivilizationEraStage[];
+  basePhase: CivilizationPhaseStatus;
+  milestones: DistrictMilestoneItem[];
+  completedMilestones: number;
+  totalMilestones: number;
+  toolQualities: ToolQualityDisplay[];
+  storageBonus: StorageBonusDisplay;
+  productionChains: ProductionChainStage[];
+  prosthetics: ProstheticForgeRow[];
+  totalProstheticStock: number;
+  manuals: ExpertManualDisplay[];
+  lostMasteries: LostMasteryAlert[];
+  authorCandidate: ManualAuthorCandidate | null;
+}
+
+const ERA_CATALOG: ReadonlyArray<{
+  id: CivilizationEraId;
+  rank: 1 | 2 | 3 | 4 | 5;
+  label: string;
+  tagline: string;
+}> = [
+  { id: 'camp', rank: 1, label: 'Camp', tagline: 'Sheltered beds, hearth fire, farm & stockpile' },
+  { id: 'homestead', rank: 2, label: 'Homestead', tagline: 'Dining hall, research desk & first workshops' },
+  { id: 'frontier_town', rank: 3, label: 'Frontier Town', tagline: 'Power grid, perimeter cover, clinic & tavern' },
+  { id: 'industrial_outpost', rank: 4, label: 'Industrial Outpost', tagline: 'Full forge chains, cold cellar & redundant power' },
+  { id: 'sovereign_city', rank: 5, label: 'Sovereign City', tagline: 'Masterwork districts, fortified stone perimeter & starship readiness' },
+];
+
+const CDDA_QUALITIES: readonly CddaToolQuality[] = ['HAMMER', 'CUT', 'SEW', 'FORGE', 'MEDICAL'];
+
+const TOOL_QUALITY_LABELS: Record<CddaToolQuality, string> = {
+  HAMMER: 'HAMMER',
+  CUT: 'CUT',
+  SEW: 'SEW',
+  FORGE: 'FORGE',
+  MEDICAL: 'MEDICAL',
+};
+
+const SKILL_LABELS: Record<SkillKey, string> = {
+  shooting: 'Shooting',
+  melee: 'Melee',
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+};
+
+const PROSTHETIC_SHORT_NAMES: Record<ForgeableProstheticKind, string> = {
+  steel_hook: 'Steel Hook',
+  clockwork_hand: 'Clockwork Hand',
+  spring_leg: 'Spring Leg',
+  field_eye: 'Field Eye',
+};
+
+const PROSTHETIC_SLOT_LABELS: Record<ForgeableProstheticKind, string> = {
+  steel_hook: 'Left / Right Arm',
+  clockwork_hand: 'Left / Right Arm',
+  spring_leg: 'Left / Right Leg',
+  field_eye: 'Head / Optic',
+};
+
+const STORAGE_KIND_LABELS: Record<StorageShelfLifeReport['kind'], string> = {
+  active_freezer: 'Active Freezer',
+  stone_cellar: 'Cold Stone Cellar',
+  sheltered_pantry: 'Sheltered Pantry',
+  warm_room: 'Warm Room',
+  outdoor_stockpile: 'Outdoor Stockpile',
+};
+
+const ALL_SKILLS: readonly SkillKey[] = [
+  'construction',
+  'cooking',
+  'medical',
+  'mining',
+  'growing',
+  'shooting',
+  'melee',
+  'intellectual',
+];
+
+function isAbleAdultAtCamp(p: Pawn): boolean {
+  return (
+    p.faction === 'colony' &&
+    !p.dead &&
+    !p.downed &&
+    isAtCamp(p) &&
+    !p.isYouth &&
+    (p.age ?? 25) >= 18
+  );
+}
+
+function hasOperationalForge(state: GameState): boolean {
+  return state.tiles.some((row) =>
+    row.some((t) => t.structure?.type === 'forge' && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct')
+  );
+}
+
+function bestProstheticCrafter(state: GameState): { pawn: Pawn | null; skill: number } {
+  let best: Pawn | null = null;
+  let bestSkill = -1;
+  for (const p of state.pawns) {
+    if (!isAbleAdultAtCamp(p)) continue;
+    const skill = Math.max(p.skills.construction ?? 0, p.skills.intellectual ?? 0);
+    if (skill > bestSkill) {
+      bestSkill = skill;
+      best = p;
+    }
+  }
+  return { pawn: best, skill: Math.max(0, bestSkill) };
+}
+
+export function evaluateProstheticForgeRow(
+  state: GameState,
+  kind: ForgeableProstheticKind
+): ProstheticForgeRow {
+  const spec = PROSTHETIC_CATALOG[kind];
+  const stock = getAvailableProstheticStock(state);
+  const stockCount = stock[kind] ?? 0;
+  const steelCost = spec.forgeSteelCost ?? spec.steelCost;
+  const woodCost = spec.forgeWoodCost ?? 0;
+  const minCraftingSkill = spec.minCraftingSkill ?? 3;
+  const hasForge = hasOperationalForge(state);
+  const { pawn: crafter, skill: crafterSkill } = bestProstheticCrafter(state);
+
+  let blockedReason: string | null = null;
+  if (!hasForge) {
+    blockedReason = 'Build an operational Forge first.';
+  } else if (!crafter) {
+    blockedReason = 'Needs an able adult crafter at camp.';
+  } else if (crafterSkill < minCraftingSkill) {
+    blockedReason = `Needs Construction or Intellectual ${minCraftingSkill}+ (best: ${crafterSkill}).`;
+  } else if ((state.resources.steel ?? 0) < steelCost || (state.resources.wood ?? 0) < woodCost) {
+    const needParts: string[] = [];
+    if ((state.resources.steel ?? 0) < steelCost) {
+      needParts.push(`${steelCost - Math.floor(state.resources.steel ?? 0)} more steel`);
+    }
+    if ((state.resources.wood ?? 0) < woodCost) {
+      needParts.push(`${woodCost - Math.floor(state.resources.wood ?? 0)} more wood`);
+    }
+    blockedReason = `Needs ${needParts.join(' & ')}.`;
+  }
+
+  return {
+    kind,
+    shortName: PROSTHETIC_SHORT_NAMES[kind],
+    label: spec.label,
+    slotsLabel: PROSTHETIC_SLOT_LABELS[kind],
+    restoredEfficiencyPct: Math.round(spec.restoredEfficiency * 100),
+    steelCost,
+    woodCost,
+    minCraftingSkill,
+    stockCount,
+    hasForge,
+    crafterId: crafter?.id ?? null,
+    crafterName: crafter?.name ?? null,
+    crafterSkill,
+    canForge: blockedReason === null,
+    blockedReason,
+  };
+}
+
+export function triggerForgeProsthetic(
+  state: GameState,
+  kind: ForgeableProstheticKind,
+  crafterId?: string
+): {
+  ok: boolean;
+  reason?: string;
+  prosthetic?: ForgeableProstheticKind;
+  stockCount?: number;
+  costPaid?: { steel: number; wood: number };
+  crafterName?: string;
+} {
+  const row = evaluateProstheticForgeRow(state, kind);
+  const chosenCrafterId = crafterId ?? row.crafterId;
+  if (!chosenCrafterId) {
+    return { ok: false, reason: row.blockedReason ?? 'Needs an able adult crafter at camp.' };
+  }
+  const result = forgeProstheticPart(state, {
+    crafterId: chosenCrafterId,
+    prosthetic: kind,
+    requireForge: true,
+  });
+  const crafter = state.pawns.find((p) => p.id === chosenCrafterId);
+  return {
+    ...result,
+    ...(crafter ? { crafterName: crafter.name } : {}),
+  };
+}
+
+export function triggerAuthorExpertManual(
+  state: GameState,
+  pawnId: string,
+  skill: SkillKey
+): { ok: boolean; reason: string; manual?: ExpertManual } {
+  const author = state.pawns.find((p) => p.id === pawnId);
+  if (!author) {
+    return { ok: false, reason: 'Specialist not found in colony.' };
+  }
+  const result = writeExpertManual(state, author, skill);
+  return {
+    ok: result.ok,
+    reason: result.reason,
+    manual: result.manual,
+  };
+}
+
+function evaluatePeakToolQuality(
+  state: GameState,
+  quality: CddaToolQuality,
+  crewAtCamp: Pawn[]
+): ColonyToolQualityEval {
+  let best = getColonyToolQuality(state, quality);
+  for (const pawn of crewAtCamp) {
+    const candidate = getColonyToolQuality(state, quality, pawn);
+    if (candidate.tier > best.tier) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function formatStorageBonus(storage: StorageShelfLifeReport): StorageBonusDisplay {
+  const isFrozen =
+    !Number.isFinite(storage.shelfLifeMultiplier) || storage.spoilageRateMultiplier === 0;
+  const isChilled = storage.roomId > 0 && storage.roomTemp < 5;
+  const coldCellarActive = storage.roomId > 0 && (storage.roomTemp < 5 || storage.kind === 'active_freezer');
+  const shelfLifeLabel = isFrozen
+    ? 'Frozen · Zero Spoilage'
+    : `${storage.shelfLifeMultiplier.toFixed(1)}× ${isChilled ? 'Chilled' : STORAGE_KIND_LABELS[storage.kind]}`;
+  return {
+    roomId: storage.roomId,
+    kind: storage.kind,
+    kindLabel: STORAGE_KIND_LABELS[storage.kind],
+    roomTempC: Number(storage.roomTemp.toFixed(1)),
+    ambientTempC: Number(storage.ambientTemp.toFixed(1)),
+    shelfLifeMultiplier: storage.shelfLifeMultiplier,
+    shelfLifeLabel,
+    coldCellarActive,
+    hasActiveCooler: storage.hasActiveCooler,
+    shelfCount: storage.shelfCount,
+    recommendation: storage.recommendation,
+  };
+}
+
+function findManualAuthorCandidate(
+  state: GameState,
+  manuals: ExpertManual[]
+): ManualAuthorCandidate | null {
+  const documentedSkills = new Set(manuals.filter((m) => m.durability > 0).map((m) => m.skill));
+  let best: { pawn: Pawn; skill: SkillKey; level: number } | null = null;
+  for (const p of state.pawns) {
+    if (!isAbleAdultAtCamp(p)) continue;
+    for (const skill of ALL_SKILLS) {
+      if (documentedSkills.has(skill)) continue;
+      const lvl = Math.floor(p.skills[skill] ?? 0);
+      if (lvl >= EXPERT_MANUAL_MIN_SKILL && (!best || lvl > best.level)) {
+        best = { pawn: p, skill, level: lvl };
+      }
+    }
+  }
+  if (!best) return null;
+  const hasWood = (state.resources.wood ?? 0) >= EXPERT_MANUAL_WOOD_COST;
+  return {
+    pawnId: best.pawn.id,
+    pawnName: best.pawn.name,
+    skill: best.skill,
+    skillLabel: SKILL_LABELS[best.skill],
+    skillLevel: best.level,
+    woodCost: EXPERT_MANUAL_WOOD_COST,
+    canWrite: hasWood,
+    blockedReason: hasWood ? null : `Needs ${EXPERT_MANUAL_WOOD_COST} wood to bind manual.`,
+  };
+}
+
+/**
+ * Pure Civilization Era & Forge Roadmap view model computed directly from live GameState.
+ */
+export function buildCivilizationEraViewModel(state: GameState): CivilizationEraViewModel {
+  const basePhase = evaluateCivilizationPhase(state);
+  const idx = getColonyIndex(state);
+  const c = idx.structureCounts;
+  const crewAtCamp = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+  );
+  const storageReport = getBestColonyStorageModifier(state);
+  const storageBonus = formatStorageBonus(storageReport);
+
+  const toolQualities: ToolQualityDisplay[] = CDDA_QUALITIES.map((quality) => {
+    const evalRes = evaluatePeakToolQuality(state, quality, crewAtCamp);
+    return {
+      quality,
+      label: TOOL_QUALITY_LABELS[quality],
+      tier: evalRes.tier,
+      source: evalRes.source,
+      speedBonusPct: Math.round((evalRes.speedMult - 1) * 100),
+      qualityBonus: evalRes.qualityBonus,
+    };
+  });
+
+  const prosthetics = FORGEABLE_PROSTHETICS.map((kind) => evaluateProstheticForgeRow(state, kind));
+  const totalProstheticStock = prosthetics.reduce((sum, row) => sum + row.stockCount, 0);
+
+  const trackedWeapons = listTrackedItems(state, { category: 'weapon' }).filter(
+    (item) => item.custody.location === 'colony_storage' || item.custody.location === 'equipped'
+  );
+  const storedWeaponTotal = Object.entries(state.weaponStash ?? {}).reduce(
+    (sum, [k, n]) => (k === 'fists' ? sum : sum + Math.max(0, Math.floor(n ?? 0))),
+    0
+  );
+
+  const enclosedShelterMet =
+    idx.shelteredBeds >= Math.max(1, basePhase.metrics.colonists) && idx.shelteredBeds >= 1;
+  const productionHallMet =
+    basePhase.metrics.hasProductionHall || idx.productionStationCount >= 2;
+  const frontierTavernMet = (c.tavern_bar ?? 0) > 0;
+  const hearthCafeMet = (c.hearth_cafe ?? 0) > 0;
+  const coldCellarMet = storageBonus.coldCellarActive;
+  const armoryMet =
+    (c.forge ?? 0) > 0 &&
+    (Boolean(state.research?.unlocked?.armory) ||
+      trackedWeapons.length > 0 ||
+      storedWeaponTotal >= 2);
+  const clinicProstheticsMet =
+    (c.med_bed ?? 0) > 0 &&
+    ((c.herb_bench ?? 0) > 0 ||
+      totalProstheticStock > 0 ||
+      Boolean(state.research?.unlocked?.medicine_craft));
+  const stonePerimeterMet =
+    (c.stone_wall ?? 0) >= 8 ||
+    ((c.stone_wall ?? 0) >= 4 && ((c.turret ?? 0) >= 1 || (c.sandbag ?? 0) >= 2));
+
+  const milestones: DistrictMilestoneItem[] = [
+    {
+      id: 'enclosed_shelter',
+      label: 'Enclosed Shelter',
+      completed: enclosedShelterMet,
+      detail: `${idx.shelteredBeds}/${Math.max(1, basePhase.metrics.colonists)} sheltered beds`,
+      eraHint: 'Camp',
+    },
+    {
+      id: 'production_hall',
+      label: 'Production Hall',
+      completed: productionHallMet,
+      detail: `${idx.productionStationCount} benches · ${basePhase.metrics.hasProductionHall ? 'Enclosed Hall' : 'Add 2+ benches'}`,
+      eraHint: 'Homestead',
+    },
+    {
+      id: 'frontier_tavern',
+      label: 'Frontier Tavern',
+      completed: frontierTavernMet,
+      detail: frontierTavernMet ? `${c.tavern_bar ?? 0} Tavern Bar active` : 'Build a Tavern Bar',
+      eraHint: 'Frontier Town',
+    },
+    {
+      id: 'hearth_cafe',
+      label: 'Hearth Cafe',
+      completed: hearthCafeMet,
+      detail: hearthCafeMet ? `${c.hearth_cafe ?? 0} Hearth Cafe active` : 'Build a Hearth Cafe',
+      eraHint: 'Frontier Town',
+    },
+    {
+      id: 'cold_cellar',
+      label: 'Cold Cellar (<5°C)',
+      completed: coldCellarMet,
+      detail: `${storageBonus.roomTempC}°C · ${storageBonus.shelfLifeLabel}`,
+      eraHint: 'Industrial Outpost',
+    },
+    {
+      id: 'armory',
+      label: 'Armory',
+      completed: armoryMet,
+      detail: armoryMet
+        ? `${trackedWeapons.length} tracked · ${storedWeaponTotal} stashed`
+        : 'Operational Forge + weapon stock or Armory tech',
+      eraHint: 'Industrial Outpost',
+    },
+    {
+      id: 'clinic_prosthetics',
+      label: 'Clinic & Prosthetics',
+      completed: clinicProstheticsMet,
+      detail: `${c.med_bed ?? 0} med beds · ${totalProstheticStock} forged parts`,
+      eraHint: 'Industrial Outpost',
+    },
+    {
+      id: 'stone_perimeter',
+      label: 'Stone Perimeter',
+      completed: stonePerimeterMet,
+      detail: `${c.stone_wall ?? 0} stone walls · ${c.turret ?? 0} turrets · ${c.sandbag ?? 0} sandbags`,
+      eraHint: 'Sovereign City',
+    },
+  ];
+
+  const completedMilestones = milestones.filter((m) => m.completed).length;
+
+  const hasRedundantPower =
+    (c.solar_panel ?? 0) >= 2 || (c.battery ?? 0) >= 2 || basePhase.metrics.hasShipReactor;
+  const industrialMet =
+    basePhase.phaseNumber >= 4 ||
+    (basePhase.phaseNumber >= 3 &&
+      (c.forge ?? 0) > 0 &&
+      idx.productionStationCount >= 3 &&
+      (hasRedundantPower || coldCellarMet || armoryMet));
+  const sovereignMet =
+    basePhase.phaseNumber >= 4 &&
+    completedMilestones >= 6 &&
+    (basePhase.metrics.hasShipReactor ||
+      Boolean(state.research?.unlocked?.starship) ||
+      (completedMilestones >= 7 && stonePerimeterMet));
+
+  const eraId: CivilizationEraId = sovereignMet
+    ? 'sovereign_city'
+    : industrialMet
+      ? 'industrial_outpost'
+      : basePhase.phaseNumber >= 3
+        ? 'frontier_town'
+        : basePhase.phaseNumber >= 2
+          ? 'homestead'
+          : 'camp';
+
+  const currentStage = ERA_CATALOG.find((e) => e.id === eraId) ?? ERA_CATALOG[0];
+  const nextStage = ERA_CATALOG.find((e) => e.rank === currentStage.rank + 1) ?? null;
+  const phases: CivilizationEraStage[] = ERA_CATALOG.map((e) => ({
+    ...e,
+    reached: e.rank <= currentStage.rank,
+    current: e.id === eraId,
+  }));
+
+  const milestoneFrac = milestones.length > 0 ? completedMilestones / milestones.length : 0;
+  const eraProgressPct =
+    currentStage.rank === 5
+      ? 100
+      : Math.min(99, Math.round(((currentStage.rank - 1) / 4) * 75 + milestoneFrac * 25));
+
+  const q = workshop(state);
+  const cloth = clothStock(state);
+  const productionChains: ProductionChainStage[] = [
+    {
+      id: 'grain_bakery',
+      title: 'Grain & Hearth Bakery',
+      chain: 'Raw Crops → Mill Flour → Hearth Bread',
+      ready: (c.mill ?? 0) > 0 && ((c.stove ?? 0) > 0 || (c.campfire ?? 0) > 0),
+      detail: `${Math.floor(state.resources.raw_food)} raw · ${Math.floor(q.flour)} flour · ${Math.floor(state.resources.meal)} meals`,
+    },
+    {
+      id: 'textile_care',
+      title: 'Fiber & Apothecary',
+      chain: 'Field Fiber → Tailor Cloth & Dressings',
+      ready: (c.sewing_table ?? 0) > 0 || (c.herb_bench ?? 0) > 0,
+      detail: `${cloth.fiber} fiber · ${Math.floor(state.resources.medicine)} medicine`,
+    },
+    {
+      id: 'smithy_heirlooms',
+      title: 'Metallurgy & Heirloom Forge',
+      chain: 'Steel & Wood → T2/T3 Tools → Heirlooms & Prosthetics',
+      ready: (c.forge ?? 0) > 0,
+      detail: `${Math.floor(state.resources.steel)} steel · ${Math.ceil(q.tools)}s tools · ${trackedWeapons.length} heirlooms`,
+    },
+    {
+      id: 'cold_preservation',
+      title: 'Cold Cellar Preservation',
+      chain: 'Stone Walls + Shelves / Cooler → Extended Shelf Life',
+      ready: storageBonus.roomId > 0 && storageBonus.shelfLifeMultiplier > 1.2,
+      detail: `${storageBonus.roomTempC}°C · ${storageBonus.shelfLifeLabel}`,
+    },
+  ];
+
+  const rawManuals = listExpertManuals(state);
+  const manuals: ExpertManualDisplay[] = rawManuals.map((m) => {
+    const usable = m.durability > 0;
+    const learningBonusPct = usable ? 35 : 0;
+    const qualityFloorBonus = usable && (m.quality === 'masterwork' || m.authorSkillLevel >= 10) ? 1 : 0;
+    const bonusSummary = !usable
+      ? 'Worn out — needs repair'
+      : qualityFloorBonus > 0
+        ? '+35% learning · +1 quality floor'
+        : '+35% learning bonus';
+    return {
+      id: m.id,
+      title: m.title,
+      skill: m.skill,
+      skillLabel: SKILL_LABELS[m.skill] ?? m.skill,
+      authorName: m.authorName,
+      authorSkillLevel: m.authorSkillLevel,
+      authorStatus: m.authorStatus,
+      preservedAfterAuthorLoss: m.preservedAfterAuthorLoss,
+      quality: m.quality,
+      durability: Math.round(m.durability),
+      maxDurability: Math.round(m.maxDurability),
+      studyCount: m.studyCount,
+      learningBonusPct,
+      qualityFloorBonus,
+      bonusSummary,
+    };
+  });
+
+  const lostMasteries: LostMasteryAlert[] = [];
+  for (const skill of ALL_SKILLS) {
+    const bonus = getColonyManualCraftBonus(state, skill);
+    if (bonus.lostMasteryPenalty > 0) {
+      lostMasteries.push({
+        skill,
+        skillLabel: SKILL_LABELS[skill],
+        penaltyPct: Math.round(bonus.lostMasteryPenalty * 100),
+      });
+    }
+  }
+
+  const authorCandidate = findManualAuthorCandidate(state, rawManuals);
+
+  return {
+    eraId,
+    eraRank: currentStage.rank,
+    eraLabel: currentStage.label,
+    eraTagline: currentStage.tagline,
+    nextEraLabel: nextStage?.label ?? null,
+    eraProgressPct,
+    phases,
+    basePhase,
+    milestones,
+    completedMilestones,
+    totalMilestones: milestones.length,
+    toolQualities,
+    storageBonus,
+    productionChains,
+    prosthetics,
+    totalProstheticStock,
+    manuals,
+    lostMasteries,
+    authorCandidate,
+  };
+}
+
+function tierBadgeClass(tier: ToolQualityTier): string {
+  if (tier >= 3) return 'bg-[#E8AD55]/25 text-[#FFD584] border-[#E8AD55]/60';
+  if (tier === 2) return 'bg-[#71BD88]/20 text-[#9BE3B2] border-[#71BD88]/50';
+  return 'bg-[#26353A]/85 text-[#BFD0D1] border-white/15';
+}
+
+export function EraProgressionHeader({
+  state,
+  onOpenRoadmap,
+  onOpenProsthetics,
+}: {
+  state: GameState;
+  onOpenRoadmap: () => void;
+  onOpenProsthetics?: () => void;
+}) {
+  const vm = buildCivilizationEraViewModel(state);
+  const nextMilestone = vm.milestones.find((m) => !m.completed);
+
+  return (
+    <div
+      data-testid="civilization-era-header"
+      className="rounded-2xl bg-gradient-to-br from-[#1C2A30] via-[#172328] to-[#131C20] border border-[#E8AD55]/30 p-3 space-y-2.5 text-xs text-[#C7D7D8]"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8AD55]/20 border border-[#E8AD55]/55 text-[#FFD584] text-[10px] font-extrabold uppercase tracking-wider">
+              <Compass size={12} aria-hidden="true" />
+              Era {vm.eraRank}/5 · {vm.eraLabel}
+            </span>
+            <span className="text-[11px] rf-nums text-[#9EC6C9] font-semibold">
+              {vm.completedMilestones}/{vm.totalMilestones} Districts
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] text-[#DCE6E6] leading-snug">
+            {vm.nextEraLabel
+              ? `Next Era: ${vm.nextEraLabel}${nextMilestone ? ` · Target ${nextMilestone.label}` : ''}`
+              : 'Sovereign City achieved · All frontier eras unlocked.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          data-testid="open-era-roadmap-btn"
+          onClick={onOpenRoadmap}
+          className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold shrink-0 inline-flex items-center gap-1.5"
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>Era Roadmap</span>
+        </button>
+      </div>
+
+      <div className="h-1.5 rounded-full bg-black/40 overflow-hidden" aria-label={`Era progression ${vm.eraProgressPct}%`}>
+        <div
+          className="h-full bg-gradient-to-r from-[#D49543] to-[#71BD88] transition-all"
+          style={{ width: `${vm.eraProgressPct}%` }}
+        />
+      </div>
+
+      <div className="flex flex-wrap gap-1.5 items-center" data-testid="cdda-tool-tiers">
+        {vm.toolQualities.map((tq) => (
+          <span
+            key={tq.quality}
+            title={`${tq.label} Tier ${tq.tier}: ${tq.source}`}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold rf-nums ${tierBadgeClass(tq.tier)}`}
+          >
+            <span>{tq.label}</span>
+            <span>T{tq.tier}</span>
+          </span>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
+        <div className="inline-flex items-center gap-1.5 text-[11px] rf-nums" data-testid="cold-cellar-badge">
+          <Snowflake
+            size={13}
+            aria-hidden="true"
+            className={vm.storageBonus.coldCellarActive ? 'text-[#7CD6F2]' : 'text-[#9AB3B5]'}
+          />
+          <span className="font-semibold text-[#F1EDE2]">Cellar:</span>
+          <span className={vm.storageBonus.coldCellarActive ? 'text-[#8EE1FA] font-bold' : 'text-[#C7D7D8]'}>
+            {vm.storageBonus.shelfLifeLabel} ({vm.storageBonus.roomTempC}°C)
+          </span>
+        </div>
+        {onOpenProsthetics && (
+          <button
+            type="button"
+            data-testid="open-prosthetics-shortcut"
+            onClick={onOpenProsthetics}
+            className="min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-[11px] font-bold inline-flex items-center gap-1.5"
+          >
+            <Cog size={13} aria-hidden="true" />
+            <span>
+              Prosthetics ({vm.totalProstheticStock}) · Manuals ({vm.manuals.length})
+            </span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ProstheticsAndManualsPanel({
+  state,
+  onChange,
+}: {
+  state: GameState;
+  onChange: () => void;
+}) {
+  const [notice, setNotice] = useState('');
+  const vm = buildCivilizationEraViewModel(state);
+
+  return (
+    <div className="space-y-3 text-xs text-[#C7D7D8]" data-testid="prosthetics-manuals-panel">
+      {/* Section A: Locally Forgeable Prosthetics */}
+      <div className="rounded-2xl bg-[#182429] border border-white/10 p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Cog size={16} aria-hidden="true" className="text-[#E8AD55]" />
+            <h3 className="rim-display text-sm uppercase font-bold text-[#E8AD55]">
+              Forgeable Prosthetics
+            </h3>
+          </div>
+          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold">
+            {vm.totalProstheticStock} in clinic stock
+          </span>
+        </div>
+        <p className="leading-relaxed text-[#B2C4C6]">
+          Craft mechanical replacements at an operational Forge using real Steel and Wood. Surgeons install stocked prosthetics at the Infirmary.
+        </p>
+
+        <div className="grid grid-cols-1 gap-2">
+          {vm.prosthetics.map((row) => (
+            <div
+              key={row.kind}
+              data-testid={`prosthetic-card-${row.kind}`}
+              className="rounded-xl bg-[#11191C]/90 border border-white/10 p-2.5 space-y-2"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <strong className="text-[#F1EDE2] text-xs">{row.shortName}</strong>
+                    <span className="px-1.5 py-0.5 rounded bg-[#26353A] text-[#A8C8CB] text-[10px] font-semibold">
+                      {row.slotsLabel}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#71BD88]/15 text-[#9BE3B2] text-[10px] font-bold rf-nums">
+                      {row.restoredEfficiencyPct}% eff.
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#9FB5B7]">
+                    {row.label} · Skill {row.minCraftingSkill}+
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[#FFD584] font-bold rf-nums shrink-0">
+                  Stock: {row.stockCount}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-[11px] rf-nums text-[#F4CA86]">
+                  {row.steelCost} steel{row.woodCost > 0 ? ` · ${row.woodCost} wood` : ''}
+                  {row.crafterName ? ` · Smith: ${row.crafterName} (Lv ${row.crafterSkill})` : ''}
+                </div>
+                <button
+                  type="button"
+                  data-testid={`forge-prosthetic-${row.kind}`}
+                  disabled={!row.canForge}
+                  onClick={() => {
+                    const res = triggerForgeProsthetic(state, row.kind, row.crafterId ?? undefined);
+                    if (res.ok) {
+                      onChange();
+                      setNotice(
+                        `Forged ${row.shortName} (${res.costPaid?.steel ?? row.steelCost} steel, ${res.costPaid?.wood ?? row.woodCost} wood). Stock: ${res.stockCount}.`
+                      );
+                    } else {
+                      setNotice(res.reason ?? `Cannot forge ${row.shortName}.`);
+                    }
+                  }}
+                  className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 shrink-0 inline-flex items-center gap-1.5"
+                >
+                  <Hammer size={13} aria-hidden="true" />
+                  <span>Forge {row.shortName}</span>
+                </button>
+              </div>
+              {row.blockedReason && (
+                <p className="text-[11px] text-[#FFCA80]">{row.blockedReason}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Section B: Physical Expert Manuals */}
+      <div className="rounded-2xl bg-[#182429] border border-white/10 p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <BookOpen size={16} aria-hidden="true" className="text-[#8EE1FA]" />
+            <h3 className="rim-display text-sm uppercase font-bold text-[#8EE1FA]">
+              Physical Expert Manuals
+            </h3>
+          </div>
+          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold">
+            {vm.manuals.length} preserved
+          </span>
+        </div>
+        <p className="leading-relaxed text-[#B2C4C6]">
+          Specialists (Skill {EXPERT_MANUAL_MIN_SKILL}+) bind physical reference manuals that survive their death or retirement, granting <strong className="text-[#9BE3B2]">+35% learning</strong> and <strong className="text-[#FFD584]">+1 quality floor</strong> on Masterwork volumes.
+        </p>
+
+        {vm.lostMasteries.length > 0 && (
+          <div className="rounded-xl bg-[#472020]/70 border border-[#F07167]/45 p-2.5 space-y-1">
+            <div className="flex items-center gap-1.5 text-[#FFB4AD] font-bold text-[11px]">
+              <AlertTriangle size={13} aria-hidden="true" />
+              <span>Lost Craft Mastery</span>
+            </div>
+            {vm.lostMasteries.map((lm) => (
+              <p key={lm.skill} className="text-[11px] text-[#FAD1CD]">
+                {lm.skillLabel}: -{lm.penaltyPct}% output until a new specialist documents a manual.
+              </p>
+            ))}
+          </div>
+        )}
+
+        {vm.manuals.length === 0 ? (
+          <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 text-[11px] text-[#9EB2B4]">
+            No physical expert manuals bound yet. Raise a colonist to Skill {EXPERT_MANUAL_MIN_SKILL}+ to preserve their craft lineage.
+          </div>
+        ) : (
+          <ul className="space-y-2" data-testid="expert-manuals-list">
+            {vm.manuals.map((m) => (
+              <li
+                key={m.id}
+                data-testid={`expert-manual-${m.id}`}
+                className="rounded-xl bg-[#11191C]/90 border border-white/10 p-2.5 space-y-1.5"
+              >
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <strong className="text-[#F1EDE2]">{m.title}</strong>
+                      <span className="px-1.5 py-0.5 rounded bg-[#233740] text-[#8EE1FA] text-[10px] font-bold uppercase">
+                        {m.skillLabel}
+                      </span>
+                      {m.quality === 'masterwork' && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#E8AD55]/25 text-[#FFD584] text-[10px] font-bold uppercase">
+                          Masterwork
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#A9BCBE] mt-0.5">
+                      Author: <strong className="text-[#E6EBEB]">{m.authorName}</strong> (Lv {m.authorSkillLevel})
+                      {' · '}
+                      {m.authorStatus === 'active'
+                        ? 'Active'
+                        : m.authorStatus === 'deceased'
+                          ? 'Deceased · Legacy Preserved'
+                          : 'Retired · Legacy Preserved'}
+                    </div>
+                  </div>
+                  <span className="text-[10px] rf-nums px-2 py-0.5 rounded bg-black/35 text-[#C7D7D8]">
+                    {m.durability}/{m.maxDurability} cond · {m.studyCount} studies
+                  </span>
+                </div>
+                <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#71BD88]/15 border border-[#71BD88]/40 text-[#9BE3B2] text-[11px] font-bold">
+                  <Sparkles size={11} aria-hidden="true" />
+                  <span>{m.bonusSummary}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {vm.authorCandidate && (
+          <div className="rounded-xl bg-[#11191C]/90 border border-[#8EE1FA]/25 p-2.5 flex items-center justify-between gap-2 flex-wrap">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold text-[#F1EDE2]">
+                Bind {vm.authorCandidate.skillLabel} Manual
+              </div>
+              <div className="text-[11px] text-[#A9BCBE] rf-nums">
+                {vm.authorCandidate.pawnName} (Lv {vm.authorCandidate.skillLevel}) · Costs {vm.authorCandidate.woodCost} wood
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="author-expert-manual-btn"
+              disabled={!vm.authorCandidate.canWrite}
+              onClick={() => {
+                if (!vm.authorCandidate) return;
+                const res = triggerAuthorExpertManual(
+                  state,
+                  vm.authorCandidate.pawnId,
+                  vm.authorCandidate.skill
+                );
+                if (res.ok) {
+                  onChange();
+                  setNotice(`Bound "${res.manual?.title ?? 'Expert Manual'}" (+35% learning bonus active).`);
+                } else {
+                  setNotice(res.reason);
+                }
+              }}
+              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold disabled:opacity-45 shrink-0"
+            >
+              Write Manual
+            </button>
+          </div>
+        )}
+      </div>
+
+      {notice && (
+        <p role="status" className="text-[#97d9b8] font-medium px-1">
+          {notice}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function EraForgeRoadmapModal({
+  state,
+  open,
+  onClose,
+  onChange,
+  initialTab = 'era',
+}: {
+  state: GameState;
+  open: boolean;
+  onClose: () => void;
+  onChange: () => void;
+  initialTab?: 'era' | 'prosthetics' | 'chains';
+}) {
+  const [tab, setTab] = useState<'era' | 'prosthetics' | 'chains'>(initialTab);
+  if (!open) return null;
+
+  const vm = buildCivilizationEraViewModel(state);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Civilization Era and Forge Roadmap"
+      data-testid="era-forge-roadmap-modal"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4"
+    >
+      <div className="w-full max-w-xl max-h-[90vh] flex flex-col rounded-2xl bg-[#141E22] border border-[#E8AD55]/40 shadow-2xl overflow-hidden text-xs text-[#C7D7D8]">
+        {/* Header */}
+        <div className="flex items-center justify-between gap-2 px-4 py-3 bg-[#1B282E] border-b border-white/10">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Compass size={17} aria-hidden="true" className="text-[#E8AD55]" />
+              <h2 className="rim-display text-sm uppercase font-extrabold text-[#FFD584]">
+                Civilization Era &amp; Forge Roadmap
+              </h2>
+            </div>
+            <p className="text-[11px] text-[#A8BCBE] mt-0.5">
+              Era {vm.eraRank}/5 · {vm.eraLabel} — {vm.eraTagline}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Close Era Roadmap"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] rounded-xl rim-btn-steel flex items-center justify-center shrink-0"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* Navigation tabs */}
+        <div className="grid grid-cols-3 gap-1.5 p-2 bg-[#11191C] border-b border-white/10">
+          {(
+            [
+              { id: 'era', label: 'Era & Districts' },
+              { id: 'prosthetics', label: `Prosthetics (${vm.totalProstheticStock})` },
+              { id: 'chains', label: `Manuals (${vm.manuals.length})` },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              aria-pressed={tab === t.id}
+              onClick={() => setTab(t.id)}
+              className={`min-h-[44px] px-2 rounded-xl text-xs font-bold ${
+                tab === t.id ? 'rim-btn-brass' : 'rim-btn-steel'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+          {tab === 'era' && (
+            <>
+              {/* 5-Era Ladder */}
+              <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold uppercase tracking-wide text-[#E8AD55] text-[11px]">
+                    Civilization Evolution
+                  </span>
+                  <span className="rf-nums text-[#F1EDE2] font-bold">{vm.eraProgressPct}%</span>
+                </div>
+                <ol className="space-y-1.5">
+                  {vm.phases.map((stage) => (
+                    <li
+                      key={stage.id}
+                      className={`rounded-lg px-2.5 py-2 border flex items-center justify-between gap-2 ${
+                        stage.current
+                          ? 'bg-[#E8AD55]/15 border-[#E8AD55]/60 text-[#FFF2D6]'
+                          : stage.reached
+                            ? 'bg-[#71BD88]/10 border-[#71BD88]/35 text-[#CDEFD9]'
+                            : 'bg-[#11191C]/80 border-white/10 text-[#97ABAE]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {stage.reached ? (
+                          <CheckCircle2 size={14} aria-hidden="true" className="text-[#86D9A8] shrink-0" />
+                        ) : (
+                          <Circle size={14} aria-hidden="true" className="text-white/30 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-bold text-xs">
+                            {stage.rank}. {stage.label}
+                            {stage.current ? ' · Current Era' : ''}
+                          </div>
+                          <div className="text-[11px] opacity-85">{stage.tagline}</div>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+
+              {/* 8 District Milestones Checklist */}
+              <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold uppercase tracking-wide text-[#E8AD55] text-[11px]">
+                    <Shield size={13} aria-hidden="true" />
+                    <span>District Milestone Checklist</span>
+                  </div>
+                  <span className="rf-nums font-bold text-[#F1EDE2]">
+                    {vm.completedMilestones}/{vm.totalMilestones}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {vm.milestones.map((m) => (
+                    <div
+                      key={m.id}
+                      data-testid={`era-milestone-${m.id}`}
+                      className={`rounded-lg p-2 border space-y-0.5 ${
+                        m.completed
+                          ? 'bg-[#71BD88]/12 border-[#71BD88]/40'
+                          : 'bg-[#11191C]/80 border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 font-bold text-[#F1EDE2]">
+                          {m.completed ? (
+                            <CheckCircle2 size={13} aria-hidden="true" className="text-[#86D9A8]" />
+                          ) : (
+                            <Circle size={13} aria-hidden="true" className="text-white/30" />
+                          )}
+                          <span>{m.label}</span>
+                        </span>
+                        <span className="text-[10px] text-[#9BB0B2]">{m.eraHint}</span>
+                      </div>
+                      <p className="text-[11px] text-[#B6C8CA] pl-5">{m.detail}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* CDDA Tool Quality Tiers */}
+              <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-2">
+                <div className="flex items-center gap-1.5 font-bold uppercase tracking-wide text-[#E8AD55] text-[11px]">
+                  <Wrench size={13} aria-hidden="true" />
+                  <span>CDDA Tool Quality Tiers (T1–T3)</span>
+                </div>
+                <div className="space-y-1.5">
+                  {vm.toolQualities.map((tq) => (
+                    <div
+                      key={tq.quality}
+                      className="rounded-lg bg-[#11191C]/85 border border-white/10 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold rf-nums ${tierBadgeClass(tq.tier)}`}>
+                            {tq.label} T{tq.tier}
+                          </span>
+                          <span className="text-[11px] text-[#E6ECEC] truncate">{tq.source}</span>
+                        </div>
+                      </div>
+                      <span className="rf-nums text-[11px] text-[#9BE3B2] shrink-0">
+                        {tq.speedBonusPct > 0 ? `+${tq.speedBonusPct}% speed · +${tq.qualityBonus} qual` : 'Baseline'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Cold Cellar Shelf-Life Bonus */}
+              <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold uppercase tracking-wide text-[#8EE1FA] text-[11px]">
+                    <Snowflake size={13} aria-hidden="true" />
+                    <span>Cold Cellar Shelf-Life Bonus</span>
+                  </div>
+                  <span className="rf-nums font-bold text-[#8EE1FA]">
+                    {vm.storageBonus.shelfLifeLabel}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#D7E2E3] rf-nums">
+                  Best Storage: {vm.storageBonus.kindLabel} · {vm.storageBonus.roomTempC}°C (Ambient {vm.storageBonus.ambientTempC}°C) · {vm.storageBonus.shelfCount} shelves
+                </p>
+                <p className="text-[11px] text-[#A2B7B9]">{vm.storageBonus.recommendation}</p>
+              </div>
+            </>
+          )}
+
+          {tab === 'prosthetics' && <ProstheticsAndManualsPanel state={state} onChange={onChange} />}
+
+          {tab === 'chains' && (
+            <div className="space-y-3">
+              <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-2">
+                <div className="flex items-center gap-1.5 font-bold uppercase tracking-wide text-[#E8AD55] text-[11px]">
+                  <Flame size={13} aria-hidden="true" />
+                  <span>Live Colony Production Chains</span>
+                </div>
+                <div className="space-y-1.5">
+                  {vm.productionChains.map((pc) => (
+                    <div
+                      key={pc.id}
+                      className={`rounded-lg p-2.5 border space-y-0.5 ${
+                        pc.ready
+                          ? 'bg-[#71BD88]/10 border-[#71BD88]/35'
+                          : 'bg-[#11191C]/85 border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <strong className="text-[#F1EDE2]">{pc.title}</strong>
+                        <span
+                          className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                            pc.ready ? 'bg-[#71BD88]/20 text-[#9BE3B2]' : 'bg-white/10 text-[#9EB2B4]'
+                          }`}
+                        >
+                          {pc.ready ? 'Online' : 'Not Built'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#E8AD55]">{pc.chain}</div>
+                      <div className="text-[11px] text-[#B7C9CB] rf-nums">{pc.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <ProstheticsAndManualsPanel state={state} onChange={onChange} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

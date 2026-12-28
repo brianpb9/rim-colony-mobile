@@ -5882,6 +5882,9 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     }
   }
 
+  // Deterministic workshop & social venue micro-particles (forge sparks, cafe steam, tavern/game hall motes, mill flour)
+  emitAmbientVenueParticles(state, dt);
+
   // Turrets & Mortars (Auto-Turrets strictly require live power & no Solar Flare!)
   const turretsOnline = powerState.powered && state.weather.type !== 'solar_flare';
   const turretList = idx.structureTiles.turret ?? [];
@@ -6354,7 +6357,10 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     state.pauseReason = 'gameover';
   } else {
     coordinateAid(state);
-    if (dt > 0) stepLiveRuntimeBridge(state);
+    if (dt > 0) {
+      stepLiveRuntimeBridge(state);
+      stepAmbientColonistChatter(state, dt);
+    }
   }
 }
 
@@ -7321,4 +7327,572 @@ export function resolvePostRaidProposal(
   sound.play('good');
   return msg;
 }
+
+// ============================================================================
+// Living Map Ambient Venue Micro-Particles & Two-Way Colonist Chatter (Wave 10)
+// Purely visual / transient: ZERO RNG calls, ZERO gameplay mutation, ZERO save bloat.
+// ============================================================================
+
+function hashLivingDeterministic(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function hashLivingUnit(a: number, b: number, c: number): number {
+  let n = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263) + Math.imul(c | 0, 2147483647)) | 0;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function hasActiveVenueWorker(
+  state: GameState,
+  tx: number,
+  ty: number,
+  jobTypes: readonly string[],
+  maxDist: number
+): boolean {
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.faction !== 'colony' || p.dead || p.downed || !isAtCamp(p)) continue;
+    if (!jobTypes.includes(p.job.type)) continue;
+    if (p.job.targetX === tx && p.job.targetY === ty) return true;
+    if (Math.hypot(p.x - (tx + 0.5), p.y - (ty + 0.5)) <= maxDist) return true;
+  }
+  return false;
+}
+
+/**
+ * Emits subtle, deterministic visual particles for active workshops and social venues
+ * (`forge`, `hearth_cafe`, `tavern_bar`, `game_hall`, `mill`) without touching Math.random
+ * or simulationRandom so deterministic simulation tests remain bit-for-bit identical.
+ */
+export function emitAmbientVenueParticles(state: GameState, dt: number): number {
+  if (dt <= 0 || state.particles.length >= 75) return 0;
+  const prevBucket = Math.floor(Math.max(0, state.gameTime - dt) / 0.85);
+  const curBucket = Math.floor(Math.max(0, state.gameTime) / 0.85);
+  if (curBucket <= prevBucket) return 0;
+
+  const idx = getColonyIndex(state);
+  let emitted = 0;
+  const isEvening = state.hour >= 17 || state.hour <= 2;
+
+  const pushParticle = (
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    life: number,
+    size: number,
+    color: string
+  ) => {
+    if (state.particles.length >= 75) return;
+    state.particles.push({ x, y, vx, vy, life, maxLife: life, size, color });
+    emitted++;
+  };
+
+  // 1. Active Forge: warm amber anvil sparks
+  const forges = idx.structureTiles.forge;
+  if (forges) {
+    for (let i = 0; i < forges.length && state.particles.length < 75; i++) {
+      const t = forges[i];
+      if (!t.structure || t.structure.hp <= 0) continue;
+      const working = hasActiveVenueWorker(state, t.x, t.y, ['workshop', 'craft_weapon', 'craft'], 1.9);
+      if (!working) continue;
+      const u1 = hashLivingUnit(t.x, t.y, curBucket);
+      const u2 = hashLivingUnit(t.x + 17, t.y + 31, curBucket);
+      pushParticle(
+        t.x + 0.36 + u1 * 0.28,
+        t.y + 0.42,
+        (u2 - 0.5) * 1.15,
+        -0.95 - u1 * 0.65,
+        0.52,
+        1.5 + u2 * 0.9,
+        u1 > 0.45 ? '#fbbf24' : '#fb923c'
+      );
+    }
+  }
+
+  // 2. Hearth Cafe: gentle rising warm tea/bread steam wisps
+  const cafes = idx.structureTiles.hearth_cafe;
+  if (cafes) {
+    for (let i = 0; i < cafes.length && state.particles.length < 75; i++) {
+      const t = cafes[i];
+      if (!t.structure || t.structure.hp <= 0) continue;
+      const u1 = hashLivingUnit(t.x + 3, t.y + 7, curBucket);
+      const occupied = hasActiveVenueWorker(state, t.x, t.y, ['recreation', 'eat', 'socialize'], 2.6);
+      if (!occupied && (curBucket + t.x + t.y) % 2 !== 0) continue;
+      pushParticle(
+        t.x + 0.35 + u1 * 0.3,
+        t.y + 0.48,
+        (u1 - 0.5) * 0.18,
+        -0.48 - u1 * 0.25,
+        0.85,
+        2.1 + u1 * 0.9,
+        'rgba(254, 243, 199, 0.72)'
+      );
+    }
+  }
+
+  // 3. Frontier Tavern: flickering warm amber lantern & evening cheer motes
+  const taverns = idx.structureTiles.tavern_bar;
+  if (taverns) {
+    for (let i = 0; i < taverns.length && state.particles.length < 75; i++) {
+      const t = taverns[i];
+      if (!t.structure || t.structure.hp <= 0) continue;
+      const unwinding = hasActiveVenueWorker(state, t.x, t.y, ['recreation', 'socialize'], 2.8);
+      if (!unwinding && !isEvening) continue;
+      if (!unwinding && (curBucket + t.x) % 2 !== 0) continue;
+      const u1 = hashLivingUnit(t.x + 11, t.y + 19, curBucket);
+      pushParticle(
+        t.x + 0.28 + u1 * 0.5,
+        t.y + 0.34,
+        (u1 - 0.5) * 0.26,
+        -0.55 - u1 * 0.35,
+        0.72,
+        1.7 + u1 * 0.8,
+        unwinding ? '#fde047' : '#f59e0b'
+      );
+    }
+  }
+
+  // 4. Game Hall: subtle candlelight shimmer motes
+  const gameHalls = idx.structureTiles.game_hall;
+  if (gameHalls) {
+    for (let i = 0; i < gameHalls.length && state.particles.length < 75; i++) {
+      const t = gameHalls[i];
+      if (!t.structure || t.structure.hp <= 0) continue;
+      const playing = hasActiveVenueWorker(state, t.x, t.y, ['recreation', 'socialize'], 2.6);
+      if (!playing && (curBucket + t.y) % 3 !== 0) continue;
+      const u1 = hashLivingUnit(t.x + 23, t.y + 29, curBucket);
+      pushParticle(
+        t.x + 0.52 + (u1 - 0.5) * 0.22,
+        t.y + 0.42,
+        (u1 - 0.5) * 0.14,
+        -0.4 - u1 * 0.2,
+        0.7,
+        1.4 + u1 * 0.6,
+        '#fef08a'
+      );
+    }
+  }
+
+  // 5. Active Mill: soft flour dust puffs while milling
+  const mills = idx.structureTiles.mill;
+  if (mills) {
+    for (let i = 0; i < mills.length && state.particles.length < 75; i++) {
+      const t = mills[i];
+      if (!t.structure || t.structure.hp <= 0) continue;
+      const milling = hasActiveVenueWorker(state, t.x, t.y, ['workshop', 'cook', 'craft'], 1.9);
+      if (!milling) continue;
+      const u1 = hashLivingUnit(t.x + 41, t.y + 53, curBucket);
+      const u2 = hashLivingUnit(t.x + 59, t.y + 67, curBucket);
+      pushParticle(
+        t.x + 0.35 + u1 * 0.3,
+        t.y + 0.44,
+        (u2 - 0.5) * 0.42,
+        -0.32 - u1 * 0.24,
+        0.78,
+        2.4 + u2 * 1.1,
+        'rgba(248, 243, 233, 0.78)'
+      );
+    }
+  }
+
+  return emitted;
+}
+
+export type AmbientChatterContext =
+  | 'tavern'
+  | 'cafe'
+  | 'game_hall'
+  | 'stress_vent'
+  | 'rivalry'
+  | 'bond'
+  | 'meal'
+  | 'workshop'
+  | 'passing';
+
+export interface AmbientChatterResult {
+  triggered: boolean;
+  reason?: string;
+  context?: AmbientChatterContext;
+  speakerId?: string;
+  listenerId?: string;
+  line?: string;
+  reply?: string;
+}
+
+interface AmbientChatterTracker {
+  lastGlobalAt: number;
+  pawnCooldownUntil: Map<string, number>;
+}
+
+const ambientChatterTrackers = new WeakMap<GameState, AmbientChatterTracker>();
+const AMBIENT_CHATTER_GLOBAL_COOLDOWN = 7.5;
+const AMBIENT_CHATTER_PAWN_COOLDOWN = 18;
+const WORK_CHATTER_JOBS = new Set<string>([
+  'workshop',
+  'craft',
+  'craft_weapon',
+  'tailor',
+  'cook',
+  'research',
+  'build',
+  'haul',
+  'mine',
+  'chop',
+  'farm',
+]);
+
+function firstNameOf(pawn: Pawn): string {
+  const raw = (pawn.name || 'Friend').trim();
+  const space = raw.indexOf(' ');
+  const first = space > 0 ? raw.slice(0, space) : raw;
+  return first.slice(0, 11);
+}
+
+function hasActiveSpeechBubble(state: GameState, pawn: Pawn): boolean {
+  if (pawn.speechBubble && pawn.speechBubble.until > state.gameTime) return true;
+  const g = pawn.welcome?.greeting;
+  if (g && g.from <= state.gameTime && g.until > state.gameTime) return true;
+  return false;
+}
+
+function isPawnNearStructure(
+  idx: ReturnType<typeof getColonyIndex>,
+  pawn: Pawn,
+  st: StructureType,
+  maxDist: number
+): boolean {
+  const tiles = idx.structureTiles[st];
+  if (!tiles || tiles.length === 0) return false;
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    if (!t.structure || t.structure.hp <= 0) continue;
+    if (pawn.job.targetX === t.x && pawn.job.targetY === t.y) return true;
+    if (Math.hypot(pawn.x - (t.x + 0.5), pawn.y - (t.y + 0.5)) <= maxDist) return true;
+  }
+  return false;
+}
+
+function pickAmbientExchange(
+  context: AmbientChatterContext,
+  speaker: Pawn,
+  listener: Pawn,
+  hash: number
+): { icon: string; line: string; replyIcon: string; reply: string } {
+  const sName = firstNameOf(speaker);
+  const lName = firstNameOf(listener);
+  switch (context) {
+    case 'tavern': {
+      const options = [
+        { icon: '🍺', line: 'To another day alive!', replyIcon: '🥂', reply: `Cheers, ${sName}!` },
+        { icon: '🍺', line: `Pour another, ${lName}!`, replyIcon: '😄', reply: 'Best tavern on Drift-7!' },
+        { icon: '🍻', line: 'Warm fire, good company.', replyIcon: '🥂', reply: 'To the frontier!' },
+      ];
+      return options[hash % options.length];
+    }
+    case 'cafe': {
+      const options = [
+        { icon: '☕', line: 'Best bread on Drift-7!', replyIcon: '🥐', reply: 'Save a warm cup for me!' },
+        { icon: '☕', line: 'Fresh brew smells great.', replyIcon: '😊', reply: 'Feels like home in here.' },
+        { icon: '🫖', line: 'Warm tea hits the spot.', replyIcon: '☕', reply: 'Nothing beats Hearth Cafe.' },
+      ];
+      return options[hash % options.length];
+    }
+    case 'game_hall': {
+      const options = [
+        { icon: '♟️', line: `Your move, ${lName}!`, replyIcon: '😄', reply: 'I see your trap!' },
+        { icon: '🎶', line: 'Play that tune again!', replyIcon: '🎵', reply: 'Pull up a stool!' },
+        { icon: '♟️', line: 'Rematch tonight?', replyIcon: '✨', reply: `You're on, ${sName}!` },
+      ];
+      return options[hash % options.length];
+    }
+    case 'stress_vent': {
+      const options = [
+        { icon: '😮‍💨', line: 'Need a break at the Tavern...', replyIcon: '🤝', reply: `Hang in there, ${sName}.` },
+        { icon: '😮‍💨', line: 'Long shift—shoulders ache.', replyIcon: '☕', reply: 'Take five at the Cafe.' },
+        { icon: '😣', line: 'Too much on my plate...', replyIcon: '💛', reply: `I've got your back, ${sName}.` },
+      ];
+      return options[hash % options.length];
+    }
+    case 'rivalry': {
+      const options = [
+        { icon: '😏', line: 'Watch a pro work!', replyIcon: '😤', reply: `Show-off, ${sName}.` },
+        { icon: '😏', line: 'Bet I finish first.', replyIcon: '🤨', reply: 'Keep dreaming!' },
+        { icon: '😒', line: 'Mind my elbow room.', replyIcon: '😏', reply: 'Try keeping up first.' },
+      ];
+      return options[hash % options.length];
+    }
+    case 'bond': {
+      const options = [
+        { icon: '💛', line: `Glad you're here, ${lName}!`, replyIcon: '🙂', reply: `Right beside you, ${sName}.` },
+        { icon: '💛', line: `Good to see you, ${lName}.`, replyIcon: '😊', reply: 'Makes Drift-7 brighter.' },
+        { icon: '🤝', line: `Solid team, ${lName}!`, replyIcon: '💛', reply: 'Always have your back.' },
+      ];
+      return options[hash % options.length];
+    }
+    case 'meal': {
+      const options = [
+        { icon: '🍲', line: 'Hot stew hits the spot!', replyIcon: '😊', reply: `Pass the salt, ${sName}.` },
+        { icon: '🍲', line: 'Way better than rations!', replyIcon: '😋', reply: 'Chef outdid themselves!' },
+      ];
+      return options[hash % options.length];
+    }
+    case 'workshop': {
+      const options = [
+        { icon: '🔨', line: `Steady hands, ${lName}!`, replyIcon: '⚙️', reply: 'Almost dialed in.' },
+        { icon: '⚙️', line: 'Good rhythm in here today.', replyIcon: '🔨', reply: "Camp's coming together!" },
+        { icon: '🔧', line: `Pass that wrench, ${lName}?`, replyIcon: '👍', reply: 'Catch! Nice work.' },
+      ];
+      return options[hash % options.length];
+    }
+    default: {
+      const options = [
+        { icon: '👋', line: `Holding up okay, ${lName}?`, replyIcon: '🙂', reply: `Hanging tough, ${sName}!` },
+        { icon: '💬', line: 'Quiet day on Drift-7.', replyIcon: '🙂', reply: 'Hope it stays calm.' },
+        { icon: '👋', line: `Keep warm, ${lName}.`, replyIcon: '😊', reply: `You too, ${sName}!` },
+      ];
+      return options[hash % options.length];
+    }
+  }
+}
+
+/**
+ * Rate-limited, 100% deterministic two-way ambient colonist chatter for calm non-raid moments.
+ * Uses only simulation time and pawn/state hashes (zero Math.random / simulationRandom calls)
+ * and mutates ONLY transient `speechBubble` fields (stripped on save -> 0 bytes save overhead).
+ */
+export function stepAmbientColonistChatter(
+  state: GameState,
+  dt: number
+): AmbientChatterResult {
+  if (dt <= 0 || state.gameOver || state.victory) {
+    return { triggered: false, reason: 'inactive' };
+  }
+  if (state.gameTime < 12) {
+    return { triggered: false, reason: 'opening_grace' };
+  }
+
+  // Strictly suppress ambient banter during active raids / hostile threats
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (
+      !p.dead &&
+      !p.downed &&
+      isAtCamp(p) &&
+      (p.faction === 'raider' || p.faction === 'animal') &&
+      !isWithdrawingUnderTruce(p)
+    ) {
+      return { triggered: false, reason: 'raid_active' };
+    }
+  }
+
+  let tracker = ambientChatterTrackers.get(state);
+  if (!tracker || state.gameTime < tracker.lastGlobalAt) {
+    tracker = { lastGlobalAt: -999, pawnCooldownUntil: new Map<string, number>() };
+    ambientChatterTrackers.set(state, tracker);
+  }
+
+  if (state.gameTime < tracker.lastGlobalAt + AMBIENT_CHATTER_GLOBAL_COOLDOWN) {
+    return { triggered: false, reason: 'global_cooldown' };
+  }
+
+  const eligible: Pawn[] = [];
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (
+      p.faction !== 'colony' ||
+      p.dead ||
+      p.downed ||
+      p.drafted ||
+      !isAtCamp(p) ||
+      p.job.type === 'sleep' ||
+      p.job.type === 'social_fight' ||
+      p.bleeding > 0.15 ||
+      (p.mentalBreakUntil ?? 0) > state.gameTime ||
+      hasActiveSpeechBubble(state, p)
+    ) {
+      continue;
+    }
+    const cd = tracker.pawnCooldownUntil.get(p.id) ?? -999;
+    if (state.gameTime < cd) continue;
+    eligible.push(p);
+  }
+
+  if (eligible.length < 2) {
+    return { triggered: false, reason: 'insufficient_colonists' };
+  }
+
+  const idx = getColonyIndex(state);
+  const w = idx.width;
+  const h = idx.height;
+  const roomOf = (p: Pawn): number => {
+    const tx = Math.max(0, Math.min(w - 1, Math.floor(p.x)));
+    const ty = Math.max(0, Math.min(h - 1, Math.floor(p.y)));
+    return idx.roomGrid[ty * w + tx] ?? 0;
+  };
+
+  let bestPair: {
+    speaker: Pawn;
+    listener: Pawn;
+    context: AmbientChatterContext;
+    score: number;
+  } | null = null;
+
+  for (let i = 0; i < eligible.length; i++) {
+    const a = eligible[i];
+    const roomA = roomOf(a);
+    for (let j = i + 1; j < eligible.length; j++) {
+      const b = eligible[j];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const roomB = roomOf(b);
+      const sameRoom = roomA > 0 && roomA === roomB;
+      if (dist > (sameRoom ? 5.2 : 3.6)) continue;
+
+      const relAB = state.relationships?.[a.id]?.[b.id];
+      const relBA = state.relationships?.[b.id]?.[a.id];
+      const opinion = Math.round(((relAB?.opinion ?? 0) + (relBA?.opinion ?? 0)) / 2);
+      const status = relAB?.status ?? relBA?.status ?? 'acquaintance';
+
+      const atTavern =
+        isPawnNearStructure(idx, a, 'tavern_bar', 3.4) ||
+        isPawnNearStructure(idx, b, 'tavern_bar', 3.4);
+      const atCafe =
+        isPawnNearStructure(idx, a, 'hearth_cafe', 3.4) ||
+        isPawnNearStructure(idx, b, 'hearth_cafe', 3.4);
+      const atGameHall =
+        isPawnNearStructure(idx, a, 'game_hall', 3.4) ||
+        isPawnNearStructure(idx, b, 'game_hall', 3.4);
+
+      const stressA = a.psych?.stress ?? 0;
+      const stressB = b.psych?.stress ?? 0;
+      const stressedA = stressA >= 85 || a.mood < 42;
+      const stressedB = stressB >= 85 || b.mood < 42;
+      const isRival = status === 'rival' || opinion <= -18;
+      const isBonded =
+        status === 'lover' ||
+        status === 'spouse' ||
+        status === 'friend' ||
+        opinion >= 25 ||
+        a.owedLifeTo === b.id ||
+        b.owedLifeTo === a.id ||
+        Boolean(a.familyIds?.includes(b.id));
+      const sharingMeal = a.job.type === 'eat' || b.job.type === 'eat';
+      const workingTogether =
+        WORK_CHATTER_JOBS.has(a.job.type) &&
+        WORK_CHATTER_JOBS.has(b.job.type) &&
+        (sameRoom || dist <= 3.0);
+
+      let context: AmbientChatterContext = 'passing';
+      let score = 20 - dist * 2;
+      let speaker = a;
+      let listener = b;
+
+      if (atTavern) {
+        context = 'tavern';
+        score = 95 - dist;
+      } else if (atCafe) {
+        context = 'cafe';
+        score = 92 - dist;
+      } else if (atGameHall) {
+        context = 'game_hall';
+        score = 90 - dist;
+      } else if (stressedA || stressedB) {
+        context = 'stress_vent';
+        score = 84 - dist;
+        if (stressedB && (!stressedA || stressB > stressA)) {
+          speaker = b;
+          listener = a;
+        }
+      } else if (isRival) {
+        context = 'rivalry';
+        score = 80 - dist;
+      } else if (sharingMeal) {
+        context = 'meal';
+        score = 76 - dist;
+        if (b.job.type === 'eat' && a.job.type !== 'eat') {
+          speaker = b;
+          listener = a;
+        }
+      } else if (isBonded) {
+        context = 'bond';
+        score = 72 - dist;
+      } else if (workingTogether) {
+        context = 'workshop';
+        score = 64 - dist;
+      }
+
+      // Deterministic tie-breaker so speaker alternates naturally over time
+      const pairHash = hashLivingDeterministic(
+        `${state.day}:${Math.floor(state.gameTime / 8)}:${speaker.id}:${listener.id}:${context}`
+      );
+      if (
+        context !== 'stress_vent' &&
+        context !== 'meal' &&
+        (pairHash & 1) === 1
+      ) {
+        const tmp = speaker;
+        speaker = listener;
+        listener = tmp;
+      }
+
+      if (!bestPair || score > bestPair.score) {
+        bestPair = { speaker, listener, context, score };
+      }
+    }
+  }
+
+  if (!bestPair) {
+    return { triggered: false, reason: 'no_nearby_pair' };
+  }
+
+  const flavorHash = hashLivingDeterministic(
+    `${state.day}:${Math.floor(state.gameTime / 4)}:${bestPair.speaker.id}:${bestPair.listener.id}:${bestPair.context}`
+  );
+  const exchange = pickAmbientExchange(
+    bestPair.context,
+    bestPair.speaker,
+    bestPair.listener,
+    flavorHash
+  );
+
+  // Speaker speaks immediately; listener replies 1.45s later for authentic two-way banter!
+  bestPair.speaker.speechBubble = {
+    from: state.gameTime,
+    icon: exchange.icon,
+    text: exchange.line,
+    until: state.gameTime + 3.6,
+  };
+  bestPair.listener.speechBubble = {
+    from: state.gameTime + 1.45,
+    icon: exchange.replyIcon,
+    text: exchange.reply,
+    until: state.gameTime + 5.05,
+  };
+
+  tracker.lastGlobalAt = state.gameTime;
+  tracker.pawnCooldownUntil.set(
+    bestPair.speaker.id,
+    state.gameTime + AMBIENT_CHATTER_PAWN_COOLDOWN
+  );
+  tracker.pawnCooldownUntil.set(
+    bestPair.listener.id,
+    state.gameTime + AMBIENT_CHATTER_PAWN_COOLDOWN
+  );
+
+  return {
+    triggered: true,
+    context: bestPair.context,
+    speakerId: bestPair.speaker.id,
+    listenerId: bestPair.listener.id,
+    line: exchange.line,
+    reply: exchange.reply,
+  };
+}
+
 

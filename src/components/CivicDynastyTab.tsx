@@ -1,23 +1,34 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
+  BedDouble,
   BookOpen,
   Briefcase,
   Building2,
   CheckCircle2,
   Circle,
   Clock,
+  Crown,
+  Eye,
   HeartHandshake,
+  KeyRound,
   Landmark,
+  MessageSquare,
   PawPrint,
+  Scale,
   ScrollText,
   Soup,
   Sparkles,
   Store,
   TreePine,
+  UserPlus,
   Users,
 } from 'lucide-react';
-import type { GameState } from '../game/types';
+import { COLONY_EDICTS } from '../game/constants';
+import { enactColonyEdict } from '../game/engine';
+import { createColonist } from '../game/mapGen';
+import type { EdictId, GameState, Pawn, SkillKey } from '../game/types';
 import {
   evaluateSettlementProgression,
   SETTLEMENT_TIER_LABELS,
@@ -41,7 +52,29 @@ import {
 } from '../game/social/everydayBonds16';
 import type { CivicPolitics16State, CommitmentKind, EnterpriseKind } from '../game/social/civicPolitics16';
 import { buildFamilyTreeSnapshot, type FamilyTreeNode } from '../game/social/familyGenerations';
-import type { PortraitMarkKind, SocietyLegacy16State } from '../game/social/societyLegacy16';
+import type {
+  HookActionKind,
+  HookStrength,
+  HookUseResult,
+  PortraitMarkKind,
+  SocietyLegacy16State,
+} from '../game/social/societyLegacy16';
+import { addPawnMemory, exerciseSecretHook } from '../game/social/social';
+import { beliefRoster, beliefState, causes } from '../game/world/beliefs';
+import { electMayor, leadership, residents } from '../game/world/leadership';
+import {
+  adjustFactionGoodwill,
+  attractInnTraveller,
+  evaluateColonyInnCapacity,
+  type ColonyInnCapacity,
+} from '../game/world/livingWorld';
+import {
+  ensureDynamicHistfigsAndCorridors,
+  recordEyewitnessIntel,
+  type GeopoliticsLegacy17State,
+  type LodgingGuest,
+} from '../game/world/geopoliticsLegacy17';
+import { getWorldDay } from '../game/world/worldCalendar';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -940,7 +973,936 @@ export function buildCivicDynastyViewModel(state: GameState): CivicDynastyViewMo
   };
 }
 
-type DynastySubFilter = 'all' | 'civic' | 'stories' | 'dynasty';
+// ============================================================================
+// Wave 10 Track 4: Frontier Inn & Seasonal Travellers View-Model & Actions
+// ============================================================================
+
+export const INN_ROAD_INTEL_SILVER_COST = 8;
+export const INN_RECRUIT_SILVER_COST = 35;
+export const INN_RECRUIT_MIN_HOSPITALITY = 75;
+export const INN_RECRUIT_MIN_DAYS_STAYED = 2;
+
+const SKILL_DISPLAY_LABELS: Record<SkillKey, string> = {
+  shooting: 'Shooting',
+  melee: 'Melee',
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+};
+
+const GUEST_STATUS_LABELS: Record<LodgingGuest['status'], string> = {
+  staying: 'Staying',
+  departed_amicable: 'Departed Amicable',
+  departed_soured: 'Departed Soured',
+  returned_partner: 'Returned Partner',
+  returned_rival: 'Returned Rival',
+  joined_colony: 'Joined Colony',
+};
+
+export interface FrontierInnCapacityView extends ColonyInnCapacity {
+  residentMealReserve: number;
+  currentMeals: number;
+  vacancyBlockerReason: string | null;
+}
+
+export interface FrontierInnStayingGuestView {
+  id: string;
+  name: string;
+  originFactionId: string;
+  originFactionName: string;
+  skill: SkillKey;
+  skillLabel: string;
+  skillLevel: number;
+  dailyBedFeeSilver: number;
+  dailyMealFeeSilver: number;
+  silverPerDay: number;
+  silverPaid: number;
+  workHoursContributed: number;
+  hospitalityScore: number;
+  daysStayed: number;
+  seasonLengthDays: number;
+  daysRemaining: number;
+  gossipBrought: string[];
+  latestGossip: string | null;
+  intelAskedToday: boolean;
+  roadIntelCostSilver: number;
+  canAskRoadIntel: boolean;
+  roadIntelBlocker: string | null;
+  recruitCostSilver: number;
+  recruitMinHospitality: number;
+  recruitMinDaysStayed: number;
+  canRecruit: boolean;
+  recruitBlocker: string | null;
+}
+
+export interface FrontierInnPastGuestView {
+  id: string;
+  name: string;
+  originFactionId: string;
+  originFactionName: string;
+  skill: SkillKey;
+  skillLabel: string;
+  skillLevel: number;
+  hospitalityScore: number;
+  silverPaid: number;
+  status: LodgingGuest['status'];
+  statusLabel: string;
+  returnOutcomeNote: string | null;
+  departedWorldDay: number | null;
+}
+
+export interface FrontierInnViewModel {
+  colonyName: string;
+  day: number;
+  worldDay: number;
+  colonySilver: number;
+  capacity: FrontierInnCapacityView;
+  canWelcomeTraveller: boolean;
+  welcomeBlockerReason: string | null;
+  stayingGuests: FrontierInnStayingGuestView[];
+  pastGuests: FrontierInnPastGuestView[];
+  stayingCount: number;
+  pastCount: number;
+  returnedPartnerCount: number;
+  returnedRivalCount: number;
+  joinedColonyCount: number;
+  totalSilverEarned: number;
+  totalWorkHours: number;
+}
+
+type StateWithWorldAndSocial = StateWithOptionalDepth & {
+  geopoliticsLegacy17?: GeopoliticsLegacy17State;
+};
+
+function safeResolveWorldDay(state: GameState): number {
+  const safeDay = Math.max(1, Math.floor(state.day || 1));
+  try {
+    const ext = state as GameState & { worldCalendar?: { worldDay?: number } };
+    if (ext.worldCalendar && typeof ext.worldCalendar.worldDay === 'number' && Number.isFinite(ext.worldCalendar.worldDay)) {
+      return Math.max(1, Math.floor(ext.worldCalendar.worldDay));
+    }
+    return safeDay;
+  } catch {
+    return safeDay;
+  }
+}
+
+function resolveFactionLabel(state: GameState, factionId: string): string {
+  const found = (state.factions ?? []).find((f) => f.id === factionId);
+  if (found?.name) return found.name;
+  return factionId.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatVacancyBlocker(cap: ColonyInnCapacity, state: GameState): string | null {
+  if (state.gameOver) return 'Colony has fallen';
+  if (state.victory) return 'Campaign already concluded';
+  if (cap.hasVacancy) return null;
+  if (cap.spareBeds < 1 && cap.spareMeals < 4) {
+    return 'Need 1 spare bed & 4 surplus meals';
+  }
+  if (cap.spareBeds < 1) {
+    return 'Need 1 spare bed for a guest';
+  }
+  return `Need 4 surplus meals above 3-day safe buffer (${cap.spareMeals}/4)`;
+}
+
+function safeEvaluateInnCapacityPure(state: StateWithWorldAndSocial): ColonyInnCapacity {
+  const safePawns = Array.isArray(state.pawns) ? state.pawns : [];
+  const safeTiles = Array.isArray(state.tiles) ? state.tiles : [];
+  const safeResources = state.resources ?? {
+    wood: 0,
+    steel: 0,
+    stone: 0,
+    raw_food: 0,
+    meal: 0,
+    medicine: 0,
+    silver: 0,
+  };
+  const geo = state.geopoliticsLegacy17?.version === 1 ? state.geopoliticsLegacy17 : undefined;
+  const clonedGeo: GeopoliticsLegacy17State | undefined = geo
+    ? {
+        ...geo,
+        lodgingGuests: Array.isArray(geo.lodgingGuests) ? geo.lodgingGuests.map((g) => ({ ...g })) : [],
+      }
+    : undefined;
+
+  const clone: StateWithWorldAndSocial = {
+    ...state,
+    pawns: safePawns,
+    tiles: safeTiles,
+    resources: { ...safeResources },
+    geopoliticsLegacy17: clonedGeo,
+  };
+  return evaluateColonyInnCapacity(clone);
+}
+
+/**
+ * Pure read-only view-model for the Clanfolk Frontier Inn & Seasonal Travellers section.
+ * Zero state mutations on fresh, active, or legacy sparse saves.
+ */
+export function buildFrontierInnViewModel(state: GameState): FrontierInnViewModel {
+  const s = state as StateWithWorldAndSocial;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const worldDay = safeResolveWorldDay(s);
+  const colonyName = s.colonyName || 'Frontier Camp';
+  const colonySilver = Math.max(0, Math.floor(s.resources?.silver ?? 0));
+  const currentMeals = Math.max(0, Math.floor(s.resources?.meal ?? 0));
+
+  const cap = safeEvaluateInnCapacityPure(s);
+  const residentMealReserve = (cap.residentCount + 1) * 6;
+  const vacancyBlockerReason = formatVacancyBlocker(cap, s);
+
+  const geo = s.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const rawGuests: LodgingGuest[] = Array.isArray(geo?.lodgingGuests) ? geo!.lodgingGuests : [];
+  const rawIntel = Array.isArray(geo?.eyewitnessIntel) ? geo!.eyewitnessIntel : [];
+  const corridors = Array.isArray(geo?.corridors) ? geo!.corridors : [];
+
+  const stayingGuests: FrontierInnStayingGuestView[] = [];
+  const pastGuests: FrontierInnPastGuestView[] = [];
+  let totalSilverEarned = 0;
+  let totalWorkHours = 0;
+
+  for (const g of rawGuests) {
+    totalSilverEarned += Math.max(0, Math.round(g.silverPaid || 0));
+    totalWorkHours += Math.max(0, Math.round(g.workHoursContributed || 0));
+    const originFactionName = resolveFactionLabel(s, g.originFactionId);
+    const skillLabel = SKILL_DISPLAY_LABELS[g.skill] ?? g.skill;
+    const hospitalityScore = Math.round(g.hospitalityScore ?? 0);
+
+    if (g.status === 'staying') {
+      const guestIntel = rawIntel.filter((item) => item.witnessName === g.name);
+      const gossipBrought = guestIntel.slice(-3).map((item) => {
+        const corName =
+          corridors.find((c) => c.corridorId === item.sourceLocationId)?.name ??
+          item.sourceLocationId.replace(/^cor_/, '').replace(/_/g, ' ');
+        const claim = item.claimKind.replace(/_/g, ' ');
+        return `Day ${item.recordedWorldDay} · ${corName}: ${claim} (${item.credibility}% credibility)`;
+      });
+      const intelAskedToday = guestIntel.some((item) => item.recordedWorldDay === worldDay);
+
+      let roadIntelBlocker: string | null = null;
+      if (s.gameOver) roadIntelBlocker = 'Colony has fallen';
+      else if (s.victory) roadIntelBlocker = 'Campaign already concluded';
+      else if (intelAskedToday) roadIntelBlocker = 'Already shared road intel today';
+      else if (colonySilver < INN_ROAD_INTEL_SILVER_COST) {
+        roadIntelBlocker = `Need ${INN_ROAD_INTEL_SILVER_COST} silver for hearth round (have ${colonySilver})`;
+      }
+
+      let recruitBlocker: string | null = null;
+      if (s.gameOver) recruitBlocker = 'Colony has fallen';
+      else if (s.victory) recruitBlocker = 'Campaign already concluded';
+      else if (hospitalityScore < INN_RECRUIT_MIN_HOSPITALITY) {
+        recruitBlocker = `Need hospitality >= ${INN_RECRUIT_MIN_HOSPITALITY} (currently ${hospitalityScore})`;
+      } else if (g.daysStayed < INN_RECRUIT_MIN_DAYS_STAYED) {
+        recruitBlocker = `Must stay at least ${INN_RECRUIT_MIN_DAYS_STAYED} days (${g.daysStayed}/${INN_RECRUIT_MIN_DAYS_STAYED})`;
+      } else if (colonySilver < INN_RECRUIT_SILVER_COST) {
+        recruitBlocker = `Need ${INN_RECRUIT_SILVER_COST} silver signing stipend (have ${colonySilver})`;
+      } else if (cap.spareMeals < 4) {
+        recruitBlocker = `Need 4 surplus meals above 3-day buffer (have ${cap.spareMeals})`;
+      } else if (cap.totalBeds < cap.residentCount + 1) {
+        recruitBlocker = 'Need a permanent colony bed before recruiting';
+      }
+
+      const silverPerDay = Math.round((g.dailyBedFeeSilver || 0) + (g.dailyMealFeeSilver || 0));
+      stayingGuests.push({
+        id: g.id,
+        name: g.name,
+        originFactionId: g.originFactionId,
+        originFactionName,
+        skill: g.skill,
+        skillLabel,
+        skillLevel: Math.round(g.skillLevel || 1),
+        dailyBedFeeSilver: Math.round(g.dailyBedFeeSilver || 0),
+        dailyMealFeeSilver: Math.round(g.dailyMealFeeSilver || 0),
+        silverPerDay,
+        silverPaid: Math.round(g.silverPaid || 0),
+        workHoursContributed: Math.round(g.workHoursContributed || 0),
+        hospitalityScore,
+        daysStayed: Math.max(0, Math.round(g.daysStayed || 0)),
+        seasonLengthDays: Math.max(1, Math.round(g.seasonLengthDays || 1)),
+        daysRemaining: Math.max(0, Math.round((g.seasonLengthDays || 1) - (g.daysStayed || 0))),
+        gossipBrought,
+        latestGossip: gossipBrought.length > 0 ? gossipBrought[gossipBrought.length - 1] : null,
+        intelAskedToday,
+        roadIntelCostSilver: INN_ROAD_INTEL_SILVER_COST,
+        canAskRoadIntel: roadIntelBlocker === null,
+        roadIntelBlocker,
+        recruitCostSilver: INN_RECRUIT_SILVER_COST,
+        recruitMinHospitality: INN_RECRUIT_MIN_HOSPITALITY,
+        recruitMinDaysStayed: INN_RECRUIT_MIN_DAYS_STAYED,
+        canRecruit: recruitBlocker === null,
+        recruitBlocker,
+      });
+    } else {
+      pastGuests.push({
+        id: g.id,
+        name: g.name,
+        originFactionId: g.originFactionId,
+        originFactionName,
+        skill: g.skill,
+        skillLabel,
+        skillLevel: Math.round(g.skillLevel || 1),
+        hospitalityScore,
+        silverPaid: Math.round(g.silverPaid || 0),
+        status: g.status,
+        statusLabel: GUEST_STATUS_LABELS[g.status] ?? g.status.replace(/_/g, ' '),
+        returnOutcomeNote: g.returnOutcomeNote ?? null,
+        departedWorldDay: typeof g.departedWorldDay === 'number' ? g.departedWorldDay : null,
+      });
+    }
+  }
+
+  return {
+    colonyName,
+    day: safeDay,
+    worldDay,
+    colonySilver,
+    capacity: {
+      ...cap,
+      residentMealReserve,
+      currentMeals,
+      vacancyBlockerReason,
+    },
+    canWelcomeTraveller: cap.hasVacancy && !s.gameOver && !s.victory,
+    welcomeBlockerReason: vacancyBlockerReason,
+    stayingGuests,
+    pastGuests: pastGuests.slice(-8).reverse(),
+    stayingCount: stayingGuests.length,
+    pastCount: pastGuests.length,
+    returnedPartnerCount: pastGuests.filter((g) => g.status === 'returned_partner').length,
+    returnedRivalCount: pastGuests.filter((g) => g.status === 'returned_rival').length,
+    joinedColonyCount: pastGuests.filter((g) => g.status === 'joined_colony').length,
+    totalSilverEarned,
+    totalWorkHours,
+  };
+}
+
+/**
+ * Interactive action: Welcome a paying Frontier Inn traveller.
+ * Strictly blocked unless `evaluateColonyInnCapacity(state).hasVacancy` is true.
+ */
+export function welcomeInnTravellerAction(
+  state: GameState,
+  options?: { customName?: string }
+): { ok: boolean; reason?: string; guest?: LodgingGuest; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, reason: 'campaign_inactive', message: 'Cannot admit guests after the campaign ends.' };
+  }
+  const cap = evaluateColonyInnCapacity(state);
+  if (!cap.hasVacancy) {
+    const blocker = formatVacancyBlocker(cap, state) ?? 'Need 1 spare bed & 4 surplus meals';
+    return { ok: false, reason: 'no_vacancy', message: blocker };
+  }
+  const guest = attractInnTraveller(state, options?.customName ? { customName: options.customName } : undefined);
+  if (!guest) {
+    return {
+      ok: false,
+      reason: 'admit_failed',
+      message: 'No traveller could be accommodated right now. Check spare beds and meals.',
+    };
+  }
+  const rate = Math.round(guest.dailyBedFeeSilver + guest.dailyMealFeeSilver);
+  return {
+    ok: true,
+    guest,
+    message: `Welcomed ${guest.name} (${SKILL_DISPLAY_LABELS[guest.skill]} ${guest.skillLevel}) at ${rate} silver/day for ${guest.seasonLengthDays} days.`,
+  };
+}
+
+/**
+ * Interactive action: Buy a staying guest a hearth round (8 silver) for corroborated road intel.
+ * Once per guest per world day — zero free exploits.
+ */
+export function askGuestRoadIntelAction(
+  state: GameState,
+  guestId: string
+): { ok: boolean; reason?: string; summary?: string; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, reason: 'campaign_inactive', message: 'Cannot gather road intel after the campaign ends.' };
+  }
+  const s = state as StateWithWorldAndSocial;
+  const geo = s.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const guest = geo?.lodgingGuests.find((g) => g.id === guestId && g.status === 'staying');
+  if (!guest) {
+    return { ok: false, reason: 'guest_not_staying', message: 'That guest is no longer staying at the inn.' };
+  }
+  const today = getWorldDay(state);
+  const alreadyAskedToday = (geo?.eyewitnessIntel ?? []).some(
+    (item) => item.witnessName === guest.name && item.recordedWorldDay === today
+  );
+  if (alreadyAskedToday) {
+    return { ok: false, reason: 'intel_cooldown', message: `${guest.name} already shared road intel today.` };
+  }
+  const silver = Math.floor(state.resources?.silver ?? 0);
+  if (silver < INN_ROAD_INTEL_SILVER_COST) {
+    return {
+      ok: false,
+      reason: 'insufficient_silver',
+      message: `Need ${INN_ROAD_INTEL_SILVER_COST} silver for a hearth round (have ${silver}).`,
+    };
+  }
+
+  state.resources.silver = silver - INN_ROAD_INTEL_SILVER_COST;
+  const { histfigs, corridors } = ensureDynamicHistfigsAndCorridors(state);
+  const targetCorridor =
+    corridors.find((c) => c.controllingFactionId === guest.originFactionId) ??
+    [...corridors].sort((a, b) => b.crimeIndex - a.crimeIndex)[0];
+  const corId = targetCorridor?.corridorId ?? 'cor_frontier_road';
+  const corName = targetCorridor?.name ?? 'Frontier Road';
+  const claimKind =
+    (targetCorridor?.crimeIndex ?? 30) >= 50
+      ? 'imminent_invasion'
+      : (targetCorridor?.priceIndexMultiplier ?? 1) >= 1.1
+        ? 'smuggling_ring'
+        : 'treaty_breach';
+  const credibility = Math.max(58, Math.min(88, Math.round(56 + guest.hospitalityScore * 0.25)));
+
+  recordEyewitnessIntel(state, {
+    witnessName: guest.name,
+    sourceLocationId: corId,
+    subjectFactionId: guest.originFactionId,
+    claimKind,
+    credibility,
+  });
+  guest.hospitalityScore = Math.min(100, Math.round(guest.hospitalityScore + 2));
+
+  const fig = histfigs.find((h) => h.homeCorridorId === corId) ?? histfigs[0];
+  const figNote = fig ? `${fig.title} ${fig.name} (${fig.status})` : 'regional patrols';
+  const summary = `${guest.name} reported ${claimKind.replace(/_/g, ' ')} near ${corName} (${credibility}% credibility; ${figNote}).`;
+  return { ok: true, summary, message: `${summary} (-${INN_ROAD_INTEL_SILVER_COST} silver, +2 hospitality)` };
+}
+
+/**
+ * Interactive action: Invite a well-hosted staying guest to join the colony permanently.
+ * Requires hospitality >= 75, >= 2 days stayed, 35 silver stipend, surplus meals >= 4, and permanent bed capacity.
+ */
+export function recruitInnGuestAction(
+  state: GameState,
+  guestId: string
+): { ok: boolean; reason?: string; pawn?: Pawn; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, reason: 'campaign_inactive', message: 'Cannot recruit guests after the campaign ends.' };
+  }
+  const s = state as StateWithWorldAndSocial;
+  const geo = s.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const guest = geo?.lodgingGuests.find((g) => g.id === guestId);
+  if (!guest) {
+    return { ok: false, reason: 'guest_not_found', message: 'Lodging guest record not found.' };
+  }
+  if (guest.status === 'joined_colony') {
+    return { ok: false, reason: 'guest_already_joined', message: `${guest.name} already joined the colony.` };
+  }
+  if (guest.status !== 'staying') {
+    return { ok: false, reason: 'guest_not_staying', message: `${guest.name} is not currently staying at the inn.` };
+  }
+  if (guest.hospitalityScore < INN_RECRUIT_MIN_HOSPITALITY) {
+    return {
+      ok: false,
+      reason: 'insufficient_hospitality',
+      message: `Need hospitality >= ${INN_RECRUIT_MIN_HOSPITALITY} before recruiting (currently ${Math.round(guest.hospitalityScore)}).`,
+    };
+  }
+  if (guest.daysStayed < INN_RECRUIT_MIN_DAYS_STAYED) {
+    return {
+      ok: false,
+      reason: 'insufficient_stay_days',
+      message: `${guest.name} must stay at least ${INN_RECRUIT_MIN_DAYS_STAYED} days (${guest.daysStayed}/${INN_RECRUIT_MIN_DAYS_STAYED}).`,
+    };
+  }
+  const silver = Math.floor(state.resources?.silver ?? 0);
+  if (silver < INN_RECRUIT_SILVER_COST) {
+    return {
+      ok: false,
+      reason: 'insufficient_silver',
+      message: `Need ${INN_RECRUIT_SILVER_COST} silver signing stipend (have ${silver}).`,
+    };
+  }
+  const cap = evaluateColonyInnCapacity(state);
+  if (cap.spareMeals < 4) {
+    return {
+      ok: false,
+      reason: 'insufficient_meal_buffer',
+      message: `Need 4 surplus meals above 3-day safe buffer (have ${cap.spareMeals}).`,
+    };
+  }
+  if (cap.totalBeds < cap.residentCount + 1) {
+    return {
+      ok: false,
+      reason: 'insufficient_beds',
+      message: 'Need a permanent colony bed before recruiting.',
+    };
+  }
+
+  state.resources.silver = silver - INN_RECRUIT_SILVER_COST;
+  guest.status = 'joined_colony';
+  guest.departedWorldDay = getWorldDay(state);
+  guest.returnOutcomeNote = `${guest.name} accepted permanent residency after warm hospitality (${Math.round(guest.hospitalityScore)}/100).`;
+
+  const existingAnchor = state.pawns.find((p) => p.faction === 'colony' && !p.dead);
+  const spawnX = existingAnchor?.x ?? Math.max(2, Math.floor((state.width || 24) / 2));
+  const spawnY = existingAnchor?.y ?? Math.max(2, Math.floor((state.height || 18) / 2));
+  const usedNames = new Set(state.pawns.map((p) => p.name));
+  const pawn = createColonist(spawnX, spawnY, state.pawns.length, 'fists', usedNames);
+  pawn.name = guest.name;
+  pawn.skills[guest.skill] = Math.max(pawn.skills[guest.skill], guest.skillLevel);
+  if (pawn.passions) {
+    pawn.passions[guest.skill] = 2;
+  }
+  pawn.backstory = `Former ${resolveFactionLabel(state, guest.originFactionId)} Seasonal Hand`;
+  if (pawn.lifeStats) {
+    pawn.lifeStats.joinedDay = Math.max(1, Math.floor(state.day || 1));
+  }
+  addPawnMemory(state, pawn, {
+    kind: 'recruited',
+    moodDelta: 10,
+    opinionDelta: 0,
+    summary: `Settled permanently from the Frontier Inn (${Math.round(guest.hospitalityScore)} hospitality).`,
+  });
+  state.pawns.push(pawn);
+  adjustFactionGoodwill(state, guest.originFactionId, 4);
+
+  return {
+    ok: true,
+    pawn,
+    message: `${guest.name} joined ${state.colonyName} permanently (-${INN_RECRUIT_SILVER_COST} silver, +4 faction goodwill).`,
+  };
+}
+
+// ============================================================================
+// Wave 10 Track 4: Politics, Laws/Edicts & Norland Leverage Hooks View-Model
+// ============================================================================
+
+export interface HookActionPreview {
+  action: HookActionKind;
+  label: string;
+  targetStressDelta: number;
+  scandalIntensity: number;
+  scandalValence: -65;
+  relationPenalty: number;
+  effectSummary: string;
+  consequenceWarning: string;
+  retiresAllHooksOnSecret: boolean;
+}
+
+export interface SecretHookViewItem {
+  id: string;
+  secretId: string;
+  secretKind: string;
+  secretSummary: string;
+  secretSeverity: number;
+  holderId: string;
+  holderName: string;
+  targetId: string;
+  targetName: string;
+  strength: HookStrength;
+  strengthLabel: string;
+  usedCount: number;
+  maxUses: number;
+  usesRemaining: number;
+  active: boolean;
+  reason: string;
+  canExercise: boolean;
+  exerciseBlocker: string | null;
+  actionPreviews: HookActionPreview[];
+}
+
+export interface WitnessedSecretViewItem {
+  id: string;
+  subjectId: string;
+  subjectName: string;
+  kindLabel: string;
+  summary: string;
+  severity: number;
+  witnessNames: string[];
+  revealedPublicly: boolean;
+  leverageCount: number;
+}
+
+export interface ColonistApprovalBreakdownItem {
+  pawnId: string;
+  pawnName: string;
+  creedLabel: string;
+  stance: 'approving' | 'neutral' | 'protesting';
+  pressure: number;
+  grievance: string | null;
+  edictReaction: string;
+}
+
+export interface PoliticsHooksViewModel {
+  mayor: {
+    active: boolean;
+    pawnId: string | null;
+    name: string | null;
+    trait: string | null;
+    electedDay: number | null;
+    mandatePledge: string | null;
+    mandateDueDay: number | null;
+    mandateOutcome: 'kept' | 'missed' | null;
+    backersCount: number;
+    runnerUp: string | null;
+    stewardName: string | null;
+    termsRecorded: number;
+    eligibleVotersCount: number;
+    canHoldElection: boolean;
+    electionStatusText: string;
+    electionBlocker: string | null;
+  };
+  lawsAndEdicts: {
+    activeEdictId: EdictId;
+    activeEdictName: string;
+    activeEdictEffect: string;
+    activeEdictTradeoff: string;
+    allEdicts: Array<{
+      id: EdictId;
+      name: string;
+      effect: string;
+      tradeoff: string;
+      active: boolean;
+    }>;
+    approvingCount: number;
+    neutralCount: number;
+    protestingCount: number;
+    colonistBreakdown: ColonistApprovalBreakdownItem[];
+    activeMovement: {
+      causeName: string;
+      stage: 'petition' | 'rebellion';
+      speakerName: string;
+      memberCount: number;
+      fixHint: string;
+      accordActive: boolean;
+    } | null;
+    charter: {
+      rightToHearing: boolean;
+      requireCorroboratingWitness: boolean;
+      maxProportionalPenalty: string;
+      lawCasesCount: number;
+      justiceReputation: number;
+    };
+  };
+  secretsAndHooks: {
+    witnessedSecrets: WitnessedSecretViewItem[];
+    hooks: SecretHookViewItem[];
+    activeHooksCount: number;
+    exhaustedHooksCount: number;
+  };
+}
+
+function buildHookActionPreviews(strength: HookStrength, severity: number): HookActionPreview[] {
+  const baseStress = strength === 'strong' ? 36 : 20;
+  const exposeStress = Math.round(severity * 0.75);
+  const scandalIntensity = strength === 'strong' ? 78 : 56;
+  const silverDemand = strength === 'strong' ? 18 : 9;
+  const voteCompliance = strength === 'strong' ? 30 : 18;
+  const favorCompliance = strength === 'strong' ? 24 : 14;
+  const blackmailRel = strength === 'strong' ? -22 : -14;
+
+  return [
+    {
+      action: 'demand_favor',
+      label: 'Demand Favor',
+      targetStressDelta: baseStress,
+      scandalIntensity,
+      scandalValence: -65,
+      relationPenalty: -12,
+      effectSummary: `+${favorCompliance} coerced compliance`,
+      consequenceWarning: `CK3 Stress +${baseStress}, Scandal memory (intensity ${scandalIntensity}, valence -65), Relation -12.`,
+      retiresAllHooksOnSecret: false,
+    },
+    {
+      action: 'block_vote',
+      label: 'Block Council Vote',
+      targetStressDelta: baseStress,
+      scandalIntensity,
+      scandalValence: -65,
+      relationPenalty: -16,
+      effectSummary: `+${voteCompliance} coerced vote compliance`,
+      consequenceWarning: `CK3 Stress +${baseStress}, Scandal memory (intensity ${scandalIntensity}, valence -65), Relation -16.`,
+      retiresAllHooksOnSecret: false,
+    },
+    {
+      action: 'blackmail_silver',
+      label: `Extort Silver (up to ${silverDemand}s)`,
+      targetStressDelta: baseStress,
+      scandalIntensity,
+      scandalValence: -65,
+      relationPenalty: blackmailRel,
+      effectSummary: `Extorts up to ${silverDemand} silver`,
+      consequenceWarning: `CK3 Stress +${baseStress}, Scandal memory (intensity ${scandalIntensity}, valence -65), Relation ${blackmailRel}.`,
+      retiresAllHooksOnSecret: false,
+    },
+    {
+      action: 'expose_secret',
+      label: 'Expose Secret Publicly',
+      targetStressDelta: exposeStress,
+      scandalIntensity,
+      scandalValence: -65,
+      relationPenalty: -25,
+      effectSummary: 'Public scandal; retires all hooks on this secret',
+      consequenceWarning: `CK3 Stress +${exposeStress}, Public Scandal memory (intensity ${scandalIntensity}, valence -65), retires all hooks on secret.`,
+      retiresAllHooksOnSecret: true,
+    },
+  ];
+}
+
+/**
+ * Pure read-only view-model for active Mayor, Election Status, Laws/Edicts with
+ * colonist approval/protest breakdown, and Norland Witnessed Secrets & Leverage Hooks.
+ */
+export function buildPoliticsHooksViewModel(state: GameState): PoliticsHooksViewModel {
+  const s = state as StateWithWorldAndSocial;
+  const safePawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const safeState: GameState = {
+    ...s,
+    pawns: safePawns,
+    resources: s.resources ?? {
+      wood: 0,
+      steel: 0,
+      stone: 0,
+      raw_food: 0,
+      meal: 0,
+      medicine: 0,
+      silver: 0,
+    },
+  };
+
+  // 1. Mayor & Election Status
+  const lead = leadership(safeState);
+  const living = residents(safeState);
+  const eligibleVoters = living.filter(
+    (p) => !p.isYouth && (p.age == null || p.age >= 18) && !p.downed && !p.awayOnExpeditionId && !p.mentalBreakType
+  );
+  const activeMandate =
+    lead.mayor && lead.last?.pawnId === lead.mayor.id ? lead.last.mandate : undefined;
+  let electionBlocker: string | null = null;
+  if (s.gameOver) electionBlocker = 'Colony has fallen';
+  else if (s.victory) electionBlocker = 'Campaign already concluded';
+  else if (lead.mayor) electionBlocker = `${lead.mayor.name} is currently serving as Mayor`;
+  else if (eligibleVoters.length < 4) {
+    electionBlocker = `Need 4 eligible adult colonists to hold election (${eligibleVoters.length}/4)`;
+  }
+
+  const electionStatusText = lead.mayor
+    ? `Incumbent Mayor: ${lead.mayor.name}${lead.last?.electedDay != null ? ` (elected Day ${lead.last.electedDay})` : ''}`
+    : eligibleVoters.length >= 4
+      ? `Seat vacant — ${eligibleVoters.length} eligible voters ready to elect a Mayor`
+      : `Seat vacant — ${eligibleVoters.length}/4 eligible adult voters at camp`;
+
+  // 2. Laws / Edicts & Colonist Approval / Protest Breakdown
+  const activeEdictId: EdictId = s.activeEdict ?? 'balanced';
+  const activeEdictDef = COLONY_EDICTS.find((e) => e.id === activeEdictId) ?? COLONY_EDICTS[0];
+  const bState = beliefState(safeState);
+  const bRoster = safePawns.length > 0 ? beliefRoster(safeState) : [];
+  const movement = bState?.movement;
+
+  const creedNames: Record<string, string> = {
+    lantern: 'Lantern Faith',
+    commons: 'Common Share',
+    free: 'Free Hands',
+  };
+
+  const colonistBreakdown: ColonistApprovalBreakdownItem[] = bRoster.map((row) => {
+    const inMovement = Boolean(movement?.members.includes(row.p.id));
+    const edictGrievance =
+      activeEdictId === 'overtime'
+        ? 'Strained by Emergency Overtime (-6 mood)'
+        : activeEdictId === 'martial_law'
+          ? 'Resents Frontier Militia curfews (-5 mood)'
+          : activeEdictId === 'generous_rations'
+            ? 'Welcomes Generous Rations (+7 mood)'
+            : activeEdictId === 'open_hospitality'
+              ? 'Supports Open Frontier trade'
+              : 'Content with Balanced Charter';
+
+    const isProtesting = inMovement || row.pressure >= 24 || Boolean(row.reason && (row.reason === 'Overtime' || row.reason === 'Martial law'));
+    const isApproving = !isProtesting && (row.p.mood ?? 60) >= 62 && row.pressure < 10;
+    const stance: ColonistApprovalBreakdownItem['stance'] = isProtesting
+      ? 'protesting'
+      : isApproving
+        ? 'approving'
+        : 'neutral';
+
+    return {
+      pawnId: row.p.id,
+      pawnName: row.p.name,
+      creedLabel: creedNames[row.creed] ?? row.creed,
+      stance,
+      pressure: Math.round(row.pressure),
+      grievance: row.reason ?? null,
+      edictReaction: edictGrievance,
+    };
+  });
+
+  const approvingCount = colonistBreakdown.filter((c) => c.stance === 'approving').length;
+  const protestingCount = colonistBreakdown.filter((c) => c.stance === 'protesting').length;
+  const neutralCount = colonistBreakdown.filter((c) => c.stance === 'neutral').length;
+
+  const legacy = s.societyLegacy16?.version === 1 ? s.societyLegacy16 : undefined;
+  const charter = {
+    rightToHearing: legacy?.charter?.rightToHearing ?? true,
+    requireCorroboratingWitness: legacy?.charter?.requireCorroboratingWitness ?? true,
+    maxProportionalPenalty: (legacy?.charter?.maxProportionalPenalty ?? 'detention').replace(/_/g, ' '),
+    lawCasesCount: legacy?.lawCases?.length ?? 0,
+    justiceReputation: Math.round(legacy?.justiceReputation ?? 65),
+  };
+
+  // 3. Witnessed Secrets & Leverage Hooks (Norland / CK3)
+  const rawSecrets = Array.isArray(legacy?.secrets) ? legacy!.secrets : [];
+  const rawHooks = Array.isArray(legacy?.secretHooks) ? legacy!.secretHooks : [];
+
+  const witnessedSecrets: WitnessedSecretViewItem[] = rawSecrets.map((sec) => ({
+    id: sec.id,
+    subjectId: sec.subjectId,
+    subjectName: resolvePawnName(safeState, sec.subjectId),
+    kindLabel: sec.kind.replace(/_/g, ' '),
+    summary: sec.summary,
+    severity: Math.round(sec.severity),
+    witnessNames: (sec.holderIds ?? [])
+      .filter((id) => id !== sec.subjectId)
+      .map((id) => resolvePawnName(safeState, id)),
+    revealedPublicly: Boolean(sec.revealedPublicly),
+    leverageCount: sec.leverageHistory?.length ?? 0,
+  }));
+
+  const hooks: SecretHookViewItem[] = rawHooks.map((h) => {
+    const sec = rawSecrets.find((item) => item.id === h.secretId);
+    const usesRemaining = Math.max(0, h.maxUses - h.usedCount);
+    const holderAlive = safePawns.some((p) => p.id === h.holderId && p.faction === 'colony' && !p.dead);
+    const targetAlive = safePawns.some((p) => p.id === h.targetId && p.faction === 'colony' && !p.dead);
+
+    let exerciseBlocker: string | null = null;
+    if (s.gameOver) exerciseBlocker = 'Colony has fallen';
+    else if (s.victory) exerciseBlocker = 'Campaign already concluded';
+    else if (!h.active || usesRemaining <= 0) exerciseBlocker = 'Hook exhausted';
+    else if (!sec || !sec.holderIds.includes(h.holderId)) exerciseBlocker = 'Holder lacks witness proof of secret';
+    else if (!holderAlive || !targetAlive) exerciseBlocker = 'Participant is no longer an active colonist';
+
+    return {
+      id: h.id,
+      secretId: h.secretId,
+      secretKind: (sec?.kind ?? 'secret').replace(/_/g, ' '),
+      secretSummary: sec?.summary ?? h.reason,
+      secretSeverity: Math.round(sec?.severity ?? 50),
+      holderId: h.holderId,
+      holderName: resolvePawnName(safeState, h.holderId),
+      targetId: h.targetId,
+      targetName: resolvePawnName(safeState, h.targetId),
+      strength: h.strength,
+      strengthLabel: h.strength === 'strong' ? 'Strong Hook (3 uses)' : 'Weak Hook (1 use)',
+      usedCount: h.usedCount,
+      maxUses: h.maxUses,
+      usesRemaining,
+      active: Boolean(h.active && usesRemaining > 0),
+      reason: h.reason,
+      canExercise: exerciseBlocker === null,
+      exerciseBlocker,
+      actionPreviews: buildHookActionPreviews(h.strength, Math.round(sec?.severity ?? 50)),
+    };
+  });
+
+  return {
+    mayor: {
+      active: Boolean(lead.mayor),
+      pawnId: lead.mayor?.id ?? null,
+      name: lead.mayor?.name ?? null,
+      trait: lead.mayor?.trait ?? null,
+      electedDay: lead.mayor && lead.last?.pawnId === lead.mayor.id ? lead.last.electedDay ?? null : null,
+      mandatePledge: activeMandate?.pledge ?? null,
+      mandateDueDay: activeMandate?.due ?? null,
+      mandateOutcome: activeMandate?.outcome ?? null,
+      backersCount: activeMandate?.backers?.length ?? 0,
+      runnerUp: activeMandate?.runnerUp ?? null,
+      stewardName: lead.steward?.name ?? null,
+      termsRecorded: lead.history.length,
+      eligibleVotersCount: eligibleVoters.length,
+      canHoldElection: electionBlocker === null,
+      electionStatusText,
+      electionBlocker,
+    },
+    lawsAndEdicts: {
+      activeEdictId,
+      activeEdictName: activeEdictDef.name,
+      activeEdictEffect: activeEdictDef.effect,
+      activeEdictTradeoff: activeEdictDef.tradeoff,
+      allEdicts: COLONY_EDICTS.map((ed) => ({
+        id: ed.id,
+        name: ed.name,
+        effect: ed.effect,
+        tradeoff: ed.tradeoff,
+        active: ed.id === activeEdictId,
+      })),
+      approvingCount,
+      neutralCount,
+      protestingCount,
+      colonistBreakdown,
+      activeMovement: movement
+        ? {
+            causeName: causes[movement.cause]?.name ?? movement.cause,
+            stage: movement.stage,
+            speakerName: resolvePawnName(safeState, movement.speaker),
+            memberCount: movement.members.length,
+            fixHint: causes[movement.cause]?.fix ?? '',
+            accordActive: Boolean(movement.accord && !movement.accord.broken && movement.accord.until > (s.gameTime ?? 0)),
+          }
+        : null,
+      charter,
+    },
+    secretsAndHooks: {
+      witnessedSecrets,
+      hooks,
+      activeHooksCount: hooks.filter((h) => h.active).length,
+      exhaustedHooksCount: hooks.filter((h) => !h.active).length,
+    },
+  };
+}
+
+/**
+ * Interactive action: Exercise a witnessed Norland/CK3 secret hook with authentic stress & scandal consequences.
+ */
+export function exerciseHookAction(
+  state: GameState,
+  hookId: string,
+  action: HookActionKind,
+  holderId?: string
+): HookUseResult & { message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, reason: 'campaign_inactive', message: 'Cannot exercise leverage hooks after the campaign ends.' };
+  }
+  const res = exerciseSecretHook(state, hookId, action, { holderId });
+  if (!res.ok) {
+    return {
+      ...res,
+      message: `Hook could not be exercised (${(res.reason ?? 'blocked').replace(/_/g, ' ')}).`,
+    };
+  }
+  const stressNote = res.targetStressDelta ? ` · Target CK3 Stress +${res.targetStressDelta}` : '';
+  const silverNote = res.silverTransferred && res.silverTransferred > 0 ? ` · +${res.silverTransferred} silver` : '';
+  return {
+    ...res,
+    message: `${res.outcome ?? 'Secret hook exercised.'}${stressNote}${silverNote}`,
+  };
+}
+
+/**
+ * Interactive action: Hold a colony Mayor election when the seat is vacant and >= 4 adult residents are present.
+ */
+export function holdColonyElectionAction(state: GameState): { ok: boolean; winnerName?: string; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot hold an election after the campaign ends.' };
+  }
+  const winner = electMayor(state, residents(state));
+  if (!winner) {
+    return {
+      ok: false,
+      message: 'Election requirements not met (seat must be vacant with at least 4 eligible adult colonists).',
+    };
+  }
+  return { ok: true, winnerName: winner.name, message: `${winner.name} was elected Mayor of ${state.colonyName}!` };
+}
+
+type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
 const headingCls = 'rim-display flex items-center gap-2 text-[16px] font-bold text-[#FFCA80]';
@@ -948,20 +1910,260 @@ const pillCls = 'bg-[#65B5CE]/15 text-[#A1DCEB] px-2 py-0.5 rounded-md text-xs f
 const subCardCls = 'rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5';
 const hintCls = 'text-[#B3C7C8] text-xs leading-relaxed';
 
-export function CivicDynastyTab({ s }: { s: GameState; save?: () => void }) {
-  const [filter, setFilter] = useState<DynastySubFilter>('all');
-  const vm = useMemo(() => buildCivicDynastyViewModel(s), [s]);
+/**
+ * Reusable interactive Frontier Inn & Seasonal Travellers panel used inside both
+ * SocietyModal (dedicated Frontier Inn section) and CivicDynastyTab.
+ */
+export function FrontierInnSection({ s, save }: { s: GameState; save?: () => void }) {
+  const [innTick, setInnTick] = useState(0);
+  const [innFeedback, setInnFeedback] = useState<string | null>(null);
+  const innVm = useMemo(() => buildFrontierInnViewModel(s), [s, innTick]);
 
+  const mutate = (message: string, ok: boolean) => {
+    setInnFeedback(message);
+    setInnTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  return (
+    <section className={cardCls} data-testid="frontier-inn-card">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className={headingCls}>
+          <BedDouble size={18} aria-hidden="true" /> Frontier Inn &amp; Seasonal Travellers
+        </h3>
+        <span className={pillCls}>
+          {innVm.stayingCount} staying · {innVm.capacity.spareBeds} spare bed{innVm.capacity.spareBeds === 1 ? '' : 's'}
+        </span>
+      </div>
+
+      {innFeedback && (
+        <div
+          role="status"
+          className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+        >
+          <span>{innFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setInnFeedback(null)}
+            className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Inn Capacity Readiness KPIs */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs rf-nums">
+        <div className={subCardCls}>
+          <div className="text-[11px] text-[#AEC0C1]">Spare Beds</div>
+          <div className="font-bold text-[#F1EDE2]">
+            {innVm.capacity.spareBeds} <span className="text-[11px] font-normal text-[#AEC0C1]">({innVm.capacity.totalBeds} total)</span>
+          </div>
+        </div>
+        <div className={subCardCls}>
+          <div className="text-[11px] text-[#AEC0C1]">3-Day Safe Meal Buffer</div>
+          <div className={innVm.capacity.spareMeals >= 4 ? 'font-bold text-[#9BDFAC]' : 'font-bold text-[#F49766]'}>
+            +{innVm.capacity.spareMeals} surplus
+          </div>
+          <div className="text-[10px] text-[#AEC0C1]">
+            {innVm.capacity.currentMeals} meals · reserve {innVm.capacity.residentMealReserve}
+          </div>
+        </div>
+        <div className={subCardCls}>
+          <div className="text-[11px] text-[#AEC0C1]">Comfort Score</div>
+          <div className="font-bold text-[#FFCA80]">{innVm.capacity.bedComfortScore}/100</div>
+        </div>
+        <div className={subCardCls}>
+          <div className="text-[11px] text-[#AEC0C1]">Inn Ledger</div>
+          <div className="font-bold text-[#A1DCEB]">{innVm.totalSilverEarned}s · {innVm.totalWorkHours}h</div>
+        </div>
+      </div>
+
+      {/* Welcome Traveller Action */}
+      <div className="space-y-1">
+        <button
+          type="button"
+          disabled={!innVm.canWelcomeTraveller}
+          onClick={() => {
+            const res = welcomeInnTravellerAction(s);
+            mutate(res.message, res.ok);
+          }}
+          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+        >
+          <UserPlus size={16} aria-hidden="true" /> Welcome Traveller
+        </button>
+        {!innVm.canWelcomeTraveller && innVm.welcomeBlockerReason && (
+          <p className="text-[11px] text-[#F49766] font-medium" data-testid="inn-welcome-blocker">
+            Unavailable: {innVm.welcomeBlockerReason}
+          </p>
+        )}
+      </div>
+
+      {/* Currently Staying Guests */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between text-xs font-bold text-[#F1EDE2]">
+          <span>Currently Staying ({innVm.stayingCount})</span>
+          <span className="text-[#AEC0C1] rf-nums">Colony Silver: {innVm.colonySilver}s</span>
+        </div>
+
+        {innVm.stayingGuests.length > 0 ? (
+          <div className="space-y-2">
+            {innVm.stayingGuests.map((guest) => (
+              <article key={guest.id} className={subCardCls} data-testid={`inn-guest-${guest.id}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <strong className="text-sm text-[#F5EFE5]">{guest.name}</strong>
+                    <span className="text-xs text-[#AEC0C1]"> · {guest.originFactionName}</span>
+                  </div>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-[#193026] text-[#9BDFAC] rf-nums">
+                    {guest.silverPerDay}s/day · {guest.daysRemaining}d left
+                  </span>
+                </div>
+
+                <div className="text-xs text-[#DAE4E5] rf-nums">
+                  Skill: <strong className="text-[#FFCA80]">{guest.skillLabel} {guest.skillLevel}</strong> · Hospitality{' '}
+                  <strong className={guest.hospitalityScore >= 75 ? 'text-[#9BDFAC]' : 'text-[#FFCA80]'}>
+                    {guest.hospitalityScore}/100
+                  </strong>{' '}
+                  · Stayed {guest.daysStayed}/{guest.seasonLengthDays}d · Paid {guest.silverPaid}s
+                </div>
+
+                {guest.gossipBrought.length > 0 ? (
+                  <div className="rounded-lg bg-[#162125] px-2.5 py-1.5 space-y-0.5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-[#65B5CE]">
+                      Road Gossip Brought
+                    </div>
+                    {guest.gossipBrought.map((line, i) => (
+                      <p key={i} className="text-[11px] text-[#DAE4E5]">
+                        {line}
+                      </p>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>No regional road gossip logged from this guest yet.</p>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      disabled={!guest.canAskRoadIntel}
+                      onClick={() => {
+                        const res = askGuestRoadIntelAction(s, guest.id);
+                        mutate(res.message, res.ok);
+                      }}
+                      className="w-full min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <MessageSquare size={14} aria-hidden="true" /> Ask for Road Intel ({guest.roadIntelCostSilver}s)
+                    </button>
+                    {guest.roadIntelBlocker && (
+                      <p className="text-[11px] text-[#AEC0C1]">{guest.roadIntelBlocker}</p>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      disabled={!guest.canRecruit}
+                      onClick={() => {
+                        const res = recruitInnGuestAction(s, guest.id);
+                        mutate(res.message, res.ok);
+                      }}
+                      className="w-full min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <UserPlus size={14} aria-hidden="true" /> Recruit Guest ({guest.recruitCostSilver}s)
+                    </button>
+                    {guest.recruitBlocker && (
+                      <p className="text-[11px] text-[#AEC0C1]">{guest.recruitBlocker}</p>
+                    )}
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className={hintCls}>
+            No seasonal travellers currently lodging. Keep spare beds, warmth, and a 3-day meal cushion to host paying hands.
+          </p>
+        )}
+      </div>
+
+      {/* Past Guests (Returned Partners / Rivals / Joined Colony) */}
+      <div className="space-y-1.5 pt-2 border-t border-white/10">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-[#F1EDE2]">Past Guests &amp; Returning Ties ({innVm.pastCount})</span>
+          <span className="text-[#AEC0C1] rf-nums">
+            Partners {innVm.returnedPartnerCount} · Rivals {innVm.returnedRivalCount} · Recruited {innVm.joinedColonyCount}
+          </span>
+        </div>
+        {innVm.pastGuests.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {innVm.pastGuests.map((pg) => (
+              <div key={pg.id} className={subCardCls}>
+                <div className="flex items-center justify-between gap-1.5">
+                  <strong className="text-xs text-[#F5EFE5] truncate">{pg.name}</strong>
+                  <span
+                    className={
+                      'text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ' +
+                      (pg.status === 'returned_partner'
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : pg.status === 'returned_rival'
+                          ? 'bg-[#E56358]/20 text-[#F08076]'
+                          : pg.status === 'joined_colony'
+                            ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                            : 'bg-[#1D2A2F] text-[#AEC0C1]')
+                    }
+                  >
+                    {pg.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                  {pg.originFactionName} · {pg.skillLabel} {pg.skillLevel} · Hospitality {pg.hospitalityScore}/100 · Paid {pg.silverPaid}s
+                </div>
+                {pg.returnOutcomeNote && (
+                  <p className="text-[11px] text-[#DAE4E5]">{pg.returnOutcomeNote}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className={hintCls}>
+            Past guests who leave happy return later as trusted trade partners; starved or neglected guests return as regional rivals.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }) {
+  const [filter, setFilter] = useState<DynastySubFilter>('all');
+  const [panelTick, setPanelTick] = useState(0);
+  const [politicsFeedback, setPoliticsFeedback] = useState<string | null>(null);
+  const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
+
+  const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
+  const politicsVm = useMemo(() => buildPoliticsHooksViewModel(s), [s, panelTick]);
+
+  const showInn = filter === 'all' || filter === 'inn';
+  const showPolitics = filter === 'all' || filter === 'politics';
   const showCivic = filter === 'all' || filter === 'civic';
   const showStories = filter === 'all' || filter === 'stories';
   const showDynasty = filter === 'all' || filter === 'dynasty';
 
   const filters: ReadonlyArray<{ id: DynastySubFilter; label: string }> = [
     { id: 'all', label: 'All' },
+    { id: 'inn', label: 'Frontier Inn' },
+    { id: 'politics', label: 'Politics & Hooks' },
     { id: 'civic', label: 'Civic Tiers' },
     { id: 'stories', label: 'Stories & Bonds' },
     { id: 'dynasty', label: 'Dynasty & Work' },
   ];
+
+  const notifyPolitics = (message: string, ok: boolean) => {
+    setPoliticsFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
 
   return (
     <div className="space-y-3" data-testid="civic-dynasty-tab">
@@ -969,7 +2171,7 @@ export function CivicDynastyTab({ s }: { s: GameState; save?: () => void }) {
       <div
         role="group"
         aria-label="Filter civic and dynasty sections"
-        className="grid grid-cols-2 sm:grid-cols-4 gap-1.5"
+        className="grid grid-cols-2 sm:grid-cols-3 gap-1.5"
       >
         {filters.map((item) => (
           <button
@@ -986,6 +2188,321 @@ export function CivicDynastyTab({ s }: { s: GameState; save?: () => void }) {
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* CARD 0A: FRONTIER INN & SEASONAL TRAVELLERS                       */}
+      {/* ================================================================= */}
+      {showInn && <FrontierInnSection s={s} save={save} />}
+
+      {/* ================================================================= */}
+      {/* CARD 0B: POLITICS, LAWS & NORLAND LEVERAGE HOOKS                  */}
+      {/* ================================================================= */}
+      {showPolitics && (
+        <section className={cardCls} data-testid="politics-hooks-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Scale size={18} aria-hidden="true" /> Politics, Laws &amp; Leverage Hooks
+            </h3>
+            <span className={pillCls}>
+              {politicsVm.secretsAndHooks.activeHooksCount} active hook
+              {politicsVm.secretsAndHooks.activeHooksCount === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          {politicsFeedback && (
+            <div
+              role="status"
+              className="rounded-xl bg-[#18282C] border border-[#E8AD55]/50 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span>{politicsFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setPoliticsFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Active Mayor & Election Status */}
+          <div className={subCardCls} data-testid="mayor-election-card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-xs text-[#F5EFE5] flex items-center gap-1.5">
+                <Crown size={14} className="text-[#E8AD55]" aria-hidden="true" /> Mayor &amp; Election Status
+              </strong>
+              <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                {politicsVm.mayor.eligibleVotersCount} eligible voters · {politicsVm.mayor.termsRecorded} term(s)
+              </span>
+            </div>
+            <p className="text-xs text-[#F1EDE2] font-semibold">{politicsVm.mayor.electionStatusText}</p>
+            {politicsVm.mayor.active ? (
+              <div className="space-y-0.5 text-[11px] text-[#C8D6D7]">
+                {politicsVm.mayor.trait && <p>Trait: {politicsVm.mayor.trait}</p>}
+                {politicsVm.mayor.mandatePledge && (
+                  <p className="text-[#FFCA80]">
+                    Mandate: “{politicsVm.mayor.mandatePledge}” by Day {politicsVm.mayor.mandateDueDay} ({politicsVm.mayor.backersCount} backers
+                    {politicsVm.mayor.runnerUp ? ` · runner-up ${politicsVm.mayor.runnerUp}` : ''})
+                    {politicsVm.mayor.mandateOutcome ? ` — ${politicsVm.mayor.mandateOutcome}` : ''}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1 pt-1">
+                {politicsVm.mayor.stewardName && (
+                  <p className={hintCls}>Acting Steward: <strong className="text-[#F1EDE2]">{politicsVm.mayor.stewardName}</strong></p>
+                )}
+                <button
+                  type="button"
+                  disabled={!politicsVm.mayor.canHoldElection}
+                  onClick={() => {
+                    const res = holdColonyElectionAction(s);
+                    notifyPolitics(res.message, res.ok);
+                  }}
+                  className="w-full min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                >
+                  Hold Colony Mayor Election
+                </button>
+                {politicsVm.mayor.electionBlocker && (
+                  <p className="text-[11px] text-[#AEC0C1]">{politicsVm.mayor.electionBlocker}</p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Active Laws / Edicts & Colonist Approval / Protest Breakdown */}
+          <div className={subCardCls} data-testid="edicts-approval-card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-xs text-[#F5EFE5] flex items-center gap-1.5">
+                <Landmark size={14} className="text-[#65B5CE]" aria-hidden="true" /> Active Law &amp; Edict Approval
+              </strong>
+              <span className="text-[11px] font-bold rf-nums text-[#FFCA80]">
+                {politicsVm.lawsAndEdicts.activeEdictName}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#9BDFAC]">Effect: {politicsVm.lawsAndEdicts.activeEdictEffect}</p>
+            <p className="text-[11px] text-[#F49766]">Tradeoff: {politicsVm.lawsAndEdicts.activeEdictTradeoff}</p>
+
+            {/* Quick Edict Switcher */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
+              {politicsVm.lawsAndEdicts.allEdicts.map((ed) => (
+                <button
+                  key={ed.id}
+                  type="button"
+                  disabled={ed.active || s.gameOver || s.victory}
+                  onClick={() => {
+                    enactColonyEdict(s, ed.id);
+                    notifyPolitics(`Enacted ${ed.name}.`, true);
+                  }}
+                  className={
+                    'min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold transition ' +
+                    (ed.active
+                      ? 'bg-[#29271E] border border-[#E8AD55] text-[#FFCA80] cursor-default'
+                      : 'rim-btn-steel text-[#DAE4E5] disabled:opacity-50')
+                  }
+                >
+                  {ed.active ? `${ed.name} (Active)` : `Enact ${ed.name}`}
+                </button>
+              ))}
+            </div>
+
+            {/* Colonist Approval vs Protest Summary */}
+            <div className="pt-2 border-t border-white/10 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs rf-nums">
+                <span className="font-bold text-[#F1EDE2]">Colonist Sentiment</span>
+                <span>
+                  <strong className="text-[#9BDFAC]">{politicsVm.lawsAndEdicts.approvingCount} approving</strong> ·{' '}
+                  <strong className="text-[#AEC0C1]">{politicsVm.lawsAndEdicts.neutralCount} neutral</strong> ·{' '}
+                  <strong className="text-[#F08076]">{politicsVm.lawsAndEdicts.protestingCount} protesting</strong>
+                </span>
+              </div>
+
+              {politicsVm.lawsAndEdicts.activeMovement && (
+                <div className="rounded-lg bg-[#2E1E1B] border border-[#F08076]/50 p-2 text-[11px] space-y-0.5">
+                  <div className="font-bold text-[#F08076] uppercase">
+                    Active {politicsVm.lawsAndEdicts.activeMovement.stage}: {politicsVm.lawsAndEdicts.activeMovement.causeName}
+                  </div>
+                  <p className="text-[#F1EDE2]">
+                    Speaker: {politicsVm.lawsAndEdicts.activeMovement.speakerName} ({politicsVm.lawsAndEdicts.activeMovement.memberCount} supporters)
+                    {politicsVm.lawsAndEdicts.activeMovement.accordActive ? ' · Accord truce active' : ''}
+                  </p>
+                  <p className="text-[#C8D6D7]">Fix: {politicsVm.lawsAndEdicts.activeMovement.fixHint}</p>
+                </div>
+              )}
+
+              {politicsVm.lawsAndEdicts.colonistBreakdown.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {politicsVm.lawsAndEdicts.colonistBreakdown.slice(0, 6).map((c) => (
+                    <div key={c.pawnId} className="rounded-lg bg-[#162125] px-2.5 py-1.5 text-[11px] space-y-0.5">
+                      <div className="flex items-center justify-between gap-1">
+                        <strong className="text-[#F1EDE2]">{c.pawnName}</strong>
+                        <span
+                          className={
+                            'font-bold uppercase text-[10px] px-1.5 py-0.5 rounded ' +
+                            (c.stance === 'protesting'
+                              ? 'bg-[#E56358]/20 text-[#F08076]'
+                              : c.stance === 'approving'
+                                ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                                : 'bg-[#1D2A2F] text-[#AEC0C1]')
+                          }
+                        >
+                          {c.stance}
+                        </span>
+                      </div>
+                      <div className="text-[#AEC0C1]">
+                        {c.creedLabel} · {c.grievance ? `Grievance: ${c.grievance} (${c.pressure}/100)` : c.edictReaction}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <p className="text-[11px] text-[#AEC0C1]">
+                Citizen Charter: {politicsVm.lawsAndEdicts.charter.rightToHearing ? 'Right to hearing' : 'Summary ruling'} · Max penalty{' '}
+                <span className="capitalize">{politicsVm.lawsAndEdicts.charter.maxProportionalPenalty}</span> ·{' '}
+                <span className="rf-nums">{politicsVm.lawsAndEdicts.charter.lawCasesCount}</span> cases · Justice Rep{' '}
+                <span className="rf-nums">{politicsVm.lawsAndEdicts.charter.justiceReputation}/100</span>
+              </p>
+            </div>
+          </div>
+
+          {/* Witnessed Secrets & Norland/CK3 Leverage Hooks */}
+          <div className={subCardCls} data-testid="secrets-hooks-card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-xs text-[#F5EFE5] flex items-center gap-1.5">
+                <KeyRound size={14} className="text-[#F49766]" aria-hidden="true" /> Witnessed Secrets &amp; Leverage Hooks
+              </strong>
+              <span className="text-[11px] text-[#A1DCEB] rf-nums">
+                {politicsVm.secretsAndHooks.witnessedSecrets.length} secret(s) · {politicsVm.secretsAndHooks.activeHooksCount} active hook(s)
+              </span>
+            </div>
+
+            {politicsVm.secretsAndHooks.witnessedSecrets.length > 0 ? (
+              <div className="space-y-1.5">
+                {politicsVm.secretsAndHooks.witnessedSecrets.map((sec) => (
+                  <div key={sec.id} className="rounded-lg bg-[#162125] px-2.5 py-2 text-[11px] space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-bold text-[#F5EFE5] flex items-center gap-1">
+                        <Eye size={12} className="text-[#E8AD55]" aria-hidden="true" /> {sec.subjectName} —{' '}
+                        <span className="capitalize">{sec.kindLabel}</span>
+                      </span>
+                      <span
+                        className={
+                          'text-[10px] font-bold px-1.5 py-0.5 rounded rf-nums ' +
+                          (sec.revealedPublicly
+                            ? 'bg-[#E56358]/20 text-[#F08076]'
+                            : 'bg-[#E8AD55]/20 text-[#FFCA80]')
+                        }
+                      >
+                        {sec.revealedPublicly ? 'Exposed' : `Severity ${sec.severity}/100`}
+                      </span>
+                    </div>
+                    <p className="text-[#DAE4E5]">{sec.summary}</p>
+                    <p className="text-[#AEC0C1]">
+                      Witnesses: {sec.witnessNames.length > 0 ? sec.witnessNames.join(', ') : 'None yet'}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className={hintCls}>
+                No witnessed secrets uncovered yet. Eyewitnesses to misconduct gain weak or strong leverage hooks that can be exercised here.
+              </p>
+            )}
+
+            {politicsVm.secretsAndHooks.hooks.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-white/10">
+                <div className="text-xs font-bold text-[#FFCA80]">Leverage Hooks</div>
+                {politicsVm.secretsAndHooks.hooks.map((hook) => {
+                  const chosenAction: HookActionKind = selectedHookActions[hook.id] ?? 'demand_favor';
+                  const activePreview =
+                    hook.actionPreviews.find((p) => p.action === chosenAction) ?? hook.actionPreviews[0];
+                  return (
+                    <article
+                      key={hook.id}
+                      className="rounded-xl bg-[#162125] border border-[#F49766]/35 p-2.5 space-y-2"
+                      data-testid={`secret-hook-${hook.id}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="text-xs font-bold text-[#F5EFE5]">
+                          {hook.holderName} → {hook.targetName}
+                        </div>
+                        <span
+                          className={
+                            'text-[10px] font-bold px-2 py-0.5 rounded rf-nums ' +
+                            (hook.active
+                              ? hook.strength === 'strong'
+                                ? 'bg-[#E56358]/25 text-[#F08076]'
+                                : 'bg-[#E8AD55]/25 text-[#FFCA80]'
+                              : 'bg-[#2B2F33] text-[#AEC0C1]')
+                          }
+                        >
+                          {hook.active
+                            ? `${hook.strengthLabel} · ${hook.usesRemaining}/${hook.maxUses} left`
+                            : 'Exhausted'}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-[#C8D6D7]">{hook.reason}</p>
+
+                      {hook.active && (
+                        <>
+                          {/* Action Selector Buttons (>= 44px) */}
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {hook.actionPreviews.map((prev) => (
+                              <button
+                                key={prev.action}
+                                type="button"
+                                aria-pressed={chosenAction === prev.action}
+                                onClick={() =>
+                                  setSelectedHookActions((curr) => ({ ...curr, [hook.id]: prev.action }))
+                                }
+                                className={
+                                  'min-h-[44px] px-2 py-1.5 rounded-xl text-[11px] font-bold transition ' +
+                                  (chosenAction === prev.action ? 'rim-btn-brass' : 'rim-btn-steel text-[#DAE4E5]')
+                                }
+                              >
+                                {prev.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {/* Explicit CK3 Stress & Scandal Consequence Warning BEFORE Tapping */}
+                          <div
+                            className="rounded-lg bg-[#2E1E1B] border border-[#F08076]/50 px-2.5 py-2 text-[11px] space-y-0.5"
+                            data-testid={`hook-consequence-preview-${hook.id}`}
+                          >
+                            <div className="font-bold text-[#F08076] flex items-center gap-1">
+                              <AlertTriangle size={13} aria-hidden="true" /> Consequences Before Exercise
+                            </div>
+                            <p className="text-[#F1EDE2]">{activePreview.consequenceWarning}</p>
+                            <p className="text-[#FFCA80]">Effect: {activePreview.effectSummary}</p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={!hook.canExercise}
+                            onClick={() => {
+                              const res = exerciseHookAction(s, hook.id, chosenAction, hook.holderId);
+                              notifyPolitics(res.message, res.ok);
+                            }}
+                            className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-danger text-xs font-extrabold disabled:opacity-50"
+                          >
+                            Exercise Hook: {activePreview.label} (+{activePreview.targetStressDelta} CK3 Stress)
+                          </button>
+                        </>
+                      )}
+                      {hook.exerciseBlocker && (
+                        <p className="text-[11px] text-[#AEC0C1]">{hook.exerciseBlocker}</p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* CARD 1: SETTLEMENT TIER & CIVIC INSTITUTIONS                      */}

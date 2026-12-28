@@ -8,8 +8,9 @@ import { isResting, restJobLabel } from './character/rest';
 import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
+import { analyzeAllRooms, type DynamicRoomFunction } from './ai/roomDynamics';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
-import { getAmbientTemperature, getColonyPower, getDragTiles } from './engine';
+import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -5649,7 +5650,8 @@ function drawScreenPawnLabels(
     if(!speech || (speech.from??0)>state.gameTime || speech.until<=state.gameTime)continue;
     const raw=((speech.icon??'')+' '+(speech.text??'')).trim();
     if(!raw)continue;
-    const words=raw.length>22?raw.slice(0,21)+'…':raw;
+    const maxSpeechChars = width < 380 ? 28 : 36;
+    const words=raw.length>maxSpeechChars?raw.slice(0,maxSpeechChars-1)+'…':raw;
     const nearby=entries.some(n=>n!==e && Math.abs(n.sx-e.sx)<60 && Math.abs(n.sy-e.sy)<46);
     const text=nearby && speech!==hello ? e.pawn.name+' · '+words : words;
     const w=ctx.measureText(text).width+12;
@@ -6005,6 +6007,9 @@ function collectWorldLights(
   pushStructLights('campfire', 6.6, '245, 166, 66', 0.26, true, true);
   pushStructLights('torch', 7.0, '245, 166, 66', 0.24, true, true);
   pushStructLights('forge', 4.6, '251, 146, 60', 0.24, true, true);
+  pushStructLights('tavern_bar', 4.8, '245, 166, 66', 0.24, true, true);
+  pushStructLights('hearth_cafe', 4.2, '251, 146, 60', 0.22, true, true);
+  pushStructLights('game_hall', 3.4, '253, 224, 71', 0.17, true, true);
   if (powered) {
     pushStructLights('lamp', 7.8, '245, 166, 66', 0.22, false, true);
     pushStructLights('heater', 3.0, '251, 146, 60', 0.18, false, true);
@@ -8552,6 +8557,19 @@ export function renderGame(
     ctx.stroke();
   }
 
+  // Live deterministic workshop & social venue micro-particles/glows
+  drawVenueAmbientEffects(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
   if (!lowPerf) {
     for (const pt of state.particles) {
       ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
@@ -8735,6 +8753,18 @@ export function renderGame(
     );
   }
 
+  // Wave 10: Diegetic Room & District Labels when zoomed in (zoom >= 0.85)
+  drawCanvasRoomLabels(
+    ctx,
+    width,
+    height,
+    state,
+    camera,
+    shakeX,
+    shakeY,
+    showMinimap
+  );
+
   // RF-309: Observable On-Map Relationship Micro-Cues (capped <= 3, spaced for mobile screens)
   drawOnMapRelationshipCues(
     ctx,
@@ -8758,3 +8788,678 @@ export function renderGame(
     drawMinimap(ctx, width, height, state, camera);
   }
 }
+
+// ============================================================================
+// Wave 10: Diegetic Room & District Labels + Ambient Venue Atmosphere
+// ============================================================================
+
+export const MIN_ROOM_LABEL_ZOOM = 0.85;
+export const MAX_CANVAS_ROOM_LABELS = 10;
+
+export interface CanvasRoomLabel {
+  roomId: number;
+  dynamicFunction: DynamicRoomFunction;
+  title: string;
+  label: string;
+  x: number;
+  y: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  area: number;
+  roomTemp: number;
+  showTemp: boolean;
+  tempBadge: string | null;
+  tone: 'warm' | 'cold' | 'clinic' | 'craft' | 'neutral';
+  priority: number;
+}
+
+interface RoomGeometryEntry {
+  roomId: number;
+  sumX: number;
+  sumY: number;
+  count: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  sampleX: number;
+  sampleY: number;
+}
+
+const roomGeometryCache = new WeakMap<
+  Int16Array,
+  { gridVersion: number; entries: Map<number, RoomGeometryEntry> }
+>();
+
+function getRoomGeometryMap(idx: ColonyIndex): Map<number, RoomGeometryEntry> {
+  const cached = roomGeometryCache.get(idx.roomGrid);
+  if (cached && cached.gridVersion === idx.gridVersion) {
+    return cached.entries;
+  }
+
+  const entries = new Map<number, RoomGeometryEntry>();
+  const w = idx.width;
+  const h = idx.height;
+  const grid = idx.roomGrid;
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const rid = grid[rowOff + x];
+      if (rid <= 0) continue;
+      let g = entries.get(rid);
+      if (!g) {
+        g = {
+          roomId: rid,
+          sumX: x,
+          sumY: y,
+          count: 1,
+          minX: x,
+          maxX: x,
+          minY: y,
+          maxY: y,
+          sampleX: x,
+          sampleY: y,
+        };
+        entries.set(rid, g);
+      } else {
+        g.sumX += x;
+        g.sumY += y;
+        g.count += 1;
+        if (x < g.minX) g.minX = x;
+        if (x > g.maxX) g.maxX = x;
+        if (y < g.minY) g.minY = y;
+        if (y > g.maxY) g.maxY = y;
+      }
+    }
+  }
+
+  roomGeometryCache.set(idx.roomGrid, { gridVersion: idx.gridVersion, entries });
+  return entries;
+}
+
+function resolveCanvasRoomMeta(
+  dynamicFunction: DynamicRoomFunction,
+  hasWorkstations: boolean,
+  hasCooler: boolean,
+  liveTemp: number
+): { title: string; tone: CanvasRoomLabel['tone']; priority: number; isColdCellar: boolean } {
+  const isColdStorageLike =
+    dynamicFunction === 'cold_storage' ||
+    dynamicFunction === 'cellar_storage' ||
+    (dynamicFunction === 'storage' && (hasCooler || liveTemp < 5)) ||
+    (dynamicFunction === 'workshop' && !hasWorkstations && hasCooler);
+
+  if (isColdStorageLike) {
+    return { title: 'Cold Cellar', tone: 'cold', priority: 88, isColdCellar: true };
+  }
+
+  switch (dynamicFunction) {
+    case 'tavern':
+      return { title: 'Frontier Tavern', tone: 'warm', priority: 100, isColdCellar: false };
+    case 'hearth_cafe':
+      return { title: 'Hearth Cafe', tone: 'warm', priority: 98, isColdCellar: false };
+    case 'entertainment_hall':
+    case 'recreation':
+      return { title: 'Entertainment Hall', tone: 'warm', priority: 96, isColdCellar: false };
+    case 'clinic':
+      return { title: 'Clinic', tone: 'clinic', priority: 92, isColdCellar: false };
+    case 'production_hall':
+    case 'workshop':
+      return { title: 'Workshop Hall', tone: 'craft', priority: 90, isColdCellar: false };
+    case 'dining':
+      return { title: 'Dining Hall', tone: 'warm', priority: 82, isColdCellar: false };
+    case 'kitchen':
+      return { title: 'Kitchen', tone: 'warm', priority: 78, isColdCellar: false };
+    case 'lab':
+      return { title: 'Research Lab', tone: 'clinic', priority: 76, isColdCellar: false };
+    case 'barracks':
+      return { title: 'Barracks', tone: 'neutral', priority: 74, isColdCellar: false };
+    case 'couple_bedroom':
+      return { title: 'Couple Quarters', tone: 'neutral', priority: 66, isColdCellar: false };
+    case 'private_bedroom':
+      return { title: 'Private Room', tone: 'neutral', priority: 60, isColdCellar: false };
+    case 'storage':
+      return { title: 'Warehouse', tone: 'neutral', priority: 55, isColdCellar: false };
+    case 'prison':
+      return { title: 'Prison Cell', tone: 'neutral', priority: 50, isColdCellar: false };
+    default:
+      return { title: 'Workshop Hall', tone: 'neutral', priority: 45, isColdCellar: false };
+  }
+}
+
+/**
+ * Pure helper returning bounded, non-overlapping diegetic room & district labels
+ * when zoomed in (`zoom >= 0.85`). Returns `[]` when zoomed out (`zoom < 0.85`) to prevent clutter.
+ */
+export function buildCanvasRoomLabels(
+  s: GameState,
+  zoom: number,
+  maxLabels: number = MAX_CANVAS_ROOM_LABELS
+): CanvasRoomLabel[] {
+  if (!Number.isFinite(zoom) || zoom < MIN_ROOM_LABEL_ZOOM) return [];
+  const cap = Math.max(0, Math.min(MAX_CANVAS_ROOM_LABELS, Math.floor(maxLabels)));
+  if (cap === 0) return [];
+
+  const idx = getColonyIndex(s);
+  if (idx.rooms.size === 0) return [];
+
+  const reports = analyzeAllRooms(s);
+  if (reports.length === 0) return [];
+
+  const geoMap = getRoomGeometryMap(idx);
+  const candidates: CanvasRoomLabel[] = [];
+
+  for (let i = 0; i < reports.length; i++) {
+    const report = reports[i];
+    const roomInfo = idx.rooms.get(report.roomId);
+    if (!roomInfo || !roomInfo.enclosed || report.area < 4) continue;
+    const geo = geoMap.get(report.roomId);
+    if (!geo || geo.count < 4) continue;
+
+    const liveThermal = getLiveRoomTemperatureAt(s, geo.sampleX, geo.sampleY);
+    const rawTemp = Number.isFinite(liveThermal.roomTemp) ? liveThermal.roomTemp : report.roomTemp;
+    const roomTemp = Math.round(rawTemp);
+
+    const meta = resolveCanvasRoomMeta(
+      report.dynamicFunction,
+      report.hasWorkstations,
+      roomInfo.hasCooler,
+      roomTemp
+    );
+
+    const isHeated = liveThermal.heatGainC >= 2 || roomInfo.hasHeater;
+    const isCooledOrColdCellar =
+      meta.isColdCellar && (roomTemp < 5 || liveThermal.coolingGainC >= 2 || roomInfo.hasCooler);
+    const showTemp = isCooledOrColdCellar || isHeated;
+    const tempBadge = showTemp ? `${roomTemp}°C` : null;
+    const label = tempBadge ? `${meta.title} ${tempBadge}` : meta.title;
+
+    const cx = geo.sumX / geo.count + 0.5;
+    const cy = geo.sumY / geo.count + 0.5;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+
+    const priority =
+      meta.priority +
+      Math.min(6, report.occupantCount * 1.5) +
+      Math.min(4, report.area / 12);
+
+    candidates.push({
+      roomId: report.roomId,
+      dynamicFunction: report.dynamicFunction,
+      title: meta.title,
+      label,
+      x: Number(cx.toFixed(2)),
+      y: Number(cy.toFixed(2)),
+      minX: geo.minX,
+      maxX: geo.maxX,
+      minY: geo.minY,
+      maxY: geo.maxY,
+      area: report.area,
+      roomTemp,
+      showTemp,
+      tempBadge,
+      tone: meta.tone,
+      priority,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return a.roomId - b.roomId;
+  });
+
+  // Tile-space non-overlap spacing scaled inversely with zoom so pills never pile up
+  const minDx = Math.max(2.6, 3.8 / Math.max(zoom, MIN_ROOM_LABEL_ZOOM));
+  const minDy = Math.max(1.4, 2.0 / Math.max(zoom, MIN_ROOM_LABEL_ZOOM));
+
+  const selected: CanvasRoomLabel[] = [];
+  for (let i = 0; i < candidates.length && selected.length < cap; i++) {
+    const cand = candidates[i];
+    let overlaps = false;
+    for (let j = 0; j < selected.length; j++) {
+      const other = selected[j];
+      if (Math.abs(other.x - cand.x) < minDx && Math.abs(other.y - cand.y) < minDy) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps) continue;
+    selected.push(cand);
+  }
+
+  return selected;
+}
+
+/**
+ * Draws subtle warm frontier-styled diegetic room pills centered over enclosed rooms
+ * when zoomed in (`zoom >= 0.85`), avoiding colonists and interactive HUD margins.
+ */
+function drawCanvasRoomLabels(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  camera: Camera,
+  shakeX: number,
+  shakeY: number,
+  showMinimap: boolean
+): void {
+  if (!Number.isFinite(camera.zoom) || camera.zoom < MIN_ROOM_LABEL_ZOOM) return;
+  const labels = buildCanvasRoomLabels(state, camera.zoom, MAX_CANVAS_ROOM_LABELS);
+  if (labels.length === 0) return;
+
+  const fadeAlpha = Math.max(0.45, Math.min(0.94, 0.48 + (camera.zoom - MIN_ROOM_LABEL_ZOOM) * 1.8));
+  const topSafe = 54;
+  const bottomSafe = height - 66;
+  const leftSafe = 46;
+  const rightSafe = showMinimap ? width - 132 : width - 46;
+
+  // Collect screen coords of active colonists so room pills gently step clear of colonists' faces
+  const pawnPts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.dead || !isAtCamp(p)) continue;
+    const px = (p.x * TILE_SIZE - camera.x) * camera.zoom + width / 2 + shakeX;
+    const py = (p.y * TILE_SIZE - camera.y) * camera.zoom + height / 2 + shakeY;
+    if (Number.isFinite(px) && Number.isFinite(py)) {
+      pawnPts.push({ x: px, y: py });
+    }
+  }
+
+  const placed: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+
+  ctx.save();
+  ctx.font = '600 10px Inter, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (let i = 0; i < labels.length; i++) {
+    const item = labels[i];
+    const sx = (item.x * TILE_SIZE - camera.x) * camera.zoom + width / 2 + shakeX;
+    // Anchor slightly toward the upper half of the enclosed room for a natural architectural sign feel
+    const roomSpanPx = (item.maxY - item.minY + 1) * TILE_SIZE * camera.zoom;
+    let sy =
+      (item.y * TILE_SIZE - camera.y) * camera.zoom +
+      height / 2 +
+      shakeY -
+      Math.min(18, roomSpanPx * 0.22);
+
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+
+    const textW = ctx.measureText(item.label).width;
+    const pillW = Math.max(46, textW + 18);
+    const pillH = 17;
+
+    if (
+      sx - pillW / 2 < leftSafe ||
+      sx + pillW / 2 > rightSafe ||
+      sy - pillH / 2 < topSafe ||
+      sy + pillH / 2 > bottomSafe
+    ) {
+      continue;
+    }
+
+    // Nudge pill slightly above if a colonist is standing directly beneath it
+    for (let k = 0; k < pawnPts.length; k++) {
+      const pp = pawnPts[k];
+      if (Math.abs(pp.x - sx) < pillW * 0.45 && Math.abs(pp.y - sy) < 18) {
+        const nudgedY = sy - 16;
+        if (nudgedY - pillH / 2 >= topSafe) {
+          sy = nudgedY;
+        }
+        break;
+      }
+    }
+
+    const box = {
+      x0: sx - pillW / 2 - 4,
+      y0: sy - pillH / 2 - 3,
+      x1: sx + pillW / 2 + 4,
+      y1: sy + pillH / 2 + 3,
+    };
+
+    let overlaps = false;
+    for (let j = 0; j < placed.length; j++) {
+      const o = placed[j];
+      if (box.x0 < o.x1 && box.x1 > o.x0 && box.y0 < o.y1 && box.y1 > o.y0) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps) continue;
+    placed.push(box);
+
+    const bg =
+      item.tone === 'cold'
+        ? 'rgba(12, 26, 39, 0.78)'
+        : item.tone === 'clinic'
+          ? 'rgba(13, 30, 32, 0.78)'
+          : item.tone === 'warm'
+            ? 'rgba(32, 20, 12, 0.76)'
+            : 'rgba(20, 18, 16, 0.72)';
+    const border =
+      item.tone === 'cold'
+        ? 'rgba(125, 211, 252, 0.62)'
+        : item.tone === 'clinic'
+          ? 'rgba(45, 212, 191, 0.58)'
+          : item.tone === 'warm'
+            ? 'rgba(245, 166, 66, 0.62)'
+            : item.tone === 'craft'
+              ? 'rgba(217, 154, 78, 0.55)'
+              : 'rgba(214, 198, 170, 0.42)';
+    const dot =
+      item.tone === 'cold'
+        ? '#7dd3fc'
+        : item.tone === 'clinic'
+          ? '#2dd4bf'
+          : item.tone === 'warm'
+            ? '#f5a642'
+            : item.tone === 'craft'
+              ? '#fb923c'
+              : '#d6c6aa';
+
+    ctx.globalAlpha = fadeAlpha;
+    ctx.fillStyle = bg;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(sx - pillW / 2, sy - pillH / 2, pillW, pillH, 8.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle frontier accent dot on left interior of pill
+    ctx.fillStyle = dot;
+    ctx.beginPath();
+    ctx.arc(sx - pillW / 2 + 6.5, sy, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp warm parchment label text
+    ctx.fillStyle = item.tone === 'cold' ? '#e0f2fe' : '#f8efe0';
+    ctx.fillText(item.label, sx + 3, sy + 0.3);
+  }
+
+  ctx.restore();
+}
+
+export type VenueAmbientKind = 'forge' | 'hearth_cafe' | 'tavern_bar' | 'game_hall' | 'mill';
+
+export type VenueAmbientEffectType =
+  | 'anvil_sparks'
+  | 'steam_oven_glow'
+  | 'lantern_cheer'
+  | 'candle_shimmer'
+  | 'flour_dust';
+
+export interface VenueAmbientEffect {
+  id: string;
+  kind: VenueAmbientKind;
+  x: number;
+  y: number;
+  active: boolean;
+  occupantCount: number;
+  effectType: VenueAmbientEffectType;
+  intensity: number;
+  glowRadiusTiles: number;
+  glowColor: string;
+  particleColor: string;
+  particleCount: number;
+  phase: number;
+}
+
+const VENUE_AMBIENT_STRUCTS: readonly VenueAmbientKind[] = [
+  'forge',
+  'hearth_cafe',
+  'tavern_bar',
+  'game_hall',
+  'mill',
+];
+
+function countVenueOccupants(
+  s: GameState,
+  tx: number,
+  ty: number,
+  jobTypes: readonly string[],
+  maxDist: number
+): number {
+  let count = 0;
+  for (let i = 0; i < s.pawns.length; i++) {
+    const p = s.pawns[i];
+    if (p.faction !== 'colony' || p.dead || p.downed || !isAtCamp(p)) continue;
+    if (!jobTypes.includes(p.job.type)) continue;
+    if (
+      (p.job.targetX === tx && p.job.targetY === ty) ||
+      Math.hypot(p.x - (tx + 0.5), p.y - (ty + 0.5)) <= maxDist
+    ) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Pure deterministic helper computing live workshop & social venue visual atmosphere
+ * specs (`forge`, `hearth_cafe`, `tavern_bar`, `game_hall`, `mill`) for canvas rendering.
+ */
+export function computeVenueAmbientEffects(s: GameState): VenueAmbientEffect[] {
+  const idx = getColonyIndex(s);
+  const effects: VenueAmbientEffect[] = [];
+  const isEvening = s.hour >= 17 || s.hour <= 2;
+  const safeGameTime = Number.isFinite(s.gameTime) ? s.gameTime : 0;
+
+  for (let k = 0; k < VENUE_AMBIENT_STRUCTS.length; k++) {
+    const kind = VENUE_AMBIENT_STRUCTS[k];
+    const tiles = idx.structureTiles[kind];
+    if (!tiles || tiles.length === 0) continue;
+
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!t.structure || t.structure.hp <= 0 || t.designation === 'deconstruct') continue;
+
+      const phase = Number(((tileHash(t.x, t.y) * 6.283185 + safeGameTime * 0.35) % 6.283185).toFixed(3));
+
+      if (kind === 'forge') {
+        const occ = countVenueOccupants(s, t.x, t.y, ['workshop', 'craft_weapon', 'craft'], 1.9);
+        const active = occ > 0;
+        effects.push({
+          id: `forge:${t.x},${t.y}`,
+          kind,
+          x: t.x,
+          y: t.y,
+          active,
+          occupantCount: occ,
+          effectType: 'anvil_sparks',
+          intensity: active ? 0.92 : 0.34,
+          glowRadiusTiles: active ? 2.1 : 1.15,
+          glowColor: '251, 146, 60',
+          particleColor: '#fbbf24',
+          particleCount: active ? 5 : 2,
+          phase,
+        });
+      } else if (kind === 'hearth_cafe') {
+        const occ = countVenueOccupants(s, t.x, t.y, ['recreation', 'eat', 'socialize'], 2.6);
+        const active = occ > 0;
+        effects.push({
+          id: `hearth_cafe:${t.x},${t.y}`,
+          kind,
+          x: t.x,
+          y: t.y,
+          active,
+          occupantCount: occ,
+          effectType: 'steam_oven_glow',
+          intensity: active ? 0.9 : 0.62,
+          glowRadiusTiles: active ? 2.0 : 1.45,
+          glowColor: '251, 160, 74',
+          particleColor: '#fef3c7',
+          particleCount: active ? 5 : 3,
+          phase,
+        });
+      } else if (kind === 'tavern_bar') {
+        const occ = countVenueOccupants(s, t.x, t.y, ['recreation', 'socialize'], 2.8);
+        const active = occ > 0 || isEvening;
+        effects.push({
+          id: `tavern_bar:${t.x},${t.y}`,
+          kind,
+          x: t.x,
+          y: t.y,
+          active,
+          occupantCount: occ,
+          effectType: 'lantern_cheer',
+          intensity: occ > 0 ? 0.96 : isEvening ? 0.8 : 0.5,
+          glowRadiusTiles: occ > 0 ? 2.35 : isEvening ? 1.9 : 1.35,
+          glowColor: '245, 166, 66',
+          particleColor: '#fde047',
+          particleCount: occ > 0 ? 5 : isEvening ? 3 : 1,
+          phase,
+        });
+      } else if (kind === 'game_hall') {
+        const occ = countVenueOccupants(s, t.x, t.y, ['recreation', 'socialize'], 2.6);
+        const active = occ > 0;
+        effects.push({
+          id: `game_hall:${t.x},${t.y}`,
+          kind,
+          x: t.x,
+          y: t.y,
+          active,
+          occupantCount: occ,
+          effectType: 'candle_shimmer',
+          intensity: active ? 0.84 : 0.48,
+          glowRadiusTiles: active ? 1.75 : 1.2,
+          glowColor: '253, 224, 71',
+          particleColor: '#fef08a',
+          particleCount: active ? 4 : 2,
+          phase,
+        });
+      } else {
+        const occ = countVenueOccupants(s, t.x, t.y, ['workshop', 'cook', 'craft'], 1.9);
+        const active = occ > 0;
+        effects.push({
+          id: `mill:${t.x},${t.y}`,
+          kind,
+          x: t.x,
+          y: t.y,
+          active,
+          occupantCount: occ,
+          effectType: 'flour_dust',
+          intensity: active ? 0.86 : 0.16,
+          glowRadiusTiles: active ? 1.15 : 0,
+          glowColor: '248, 243, 233',
+          particleColor: '#f8f3e9',
+          particleCount: active ? 5 : 0,
+          phase,
+        });
+      }
+    }
+  }
+
+  return effects;
+}
+
+/**
+ * Renders live deterministic micro-particles and cozy glows for workshops and social venues.
+ */
+function drawVenueAmbientEffects(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const effects = computeVenueAmbientEffects(state);
+  if (effects.length === 0) return;
+  const safeT = Number.isFinite(animTime) ? animTime : 0;
+
+  ctx.save();
+  for (let i = 0; i < effects.length; i++) {
+    const ef = effects[i];
+    if (ef.x < minX - 1 || ef.x > maxX + 1 || ef.y < minY - 1 || ef.y > maxY + 1) continue;
+
+    const cx = (ef.x + 0.5) * TILE_SIZE;
+    const cy = (ef.y + 0.5) * TILE_SIZE;
+    const flicker = reducedMotion
+      ? 0.92
+      : 0.82 + Math.sin(safeT * 5.2 + ef.phase) * 0.14 + Math.cos(safeT * 8.7 + ef.x) * 0.04;
+
+    // 1. Soft atmospheric radial glow
+    if (ef.glowRadiusTiles > 0) {
+      const r = Math.max(8, ef.glowRadiusTiles * TILE_SIZE * 0.55);
+      const alpha = Math.max(0.04, Math.min(0.32, ef.intensity * 0.24 * flicker));
+      const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
+      grad.addColorStop(0, `rgba(${ef.glowColor}, ${alpha.toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${ef.glowColor}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (lowPerf || ef.particleCount <= 0) continue;
+
+    // 2. Live deterministic micro-particles per venue type
+    const count = reducedMotion ? Math.min(2, ef.particleCount) : ef.particleCount;
+    for (let p = 0; p < count; p++) {
+      const seed = tileHash(ef.x + p * 7, ef.y + p * 13);
+      const cycle = reducedMotion ? (seed + p * 0.27) % 1 : (safeT * 0.72 + seed + p * 0.23) % 1;
+      const fade = Math.sin(cycle * Math.PI);
+
+      if (ef.effectType === 'anvil_sparks') {
+        // Ballistic warm amber anvil sparks arcing outward when smithing
+        const dir = (seed - 0.5) * 2.2;
+        const sx = cx - 4 + dir * cycle * 15;
+        const sy = cy - 2 - cycle * 14 + cycle * cycle * 9;
+        const r = Math.max(0.7, (ef.active ? 1.85 : 1.2) * (1 - cycle * 0.4));
+        ctx.fillStyle = `rgba(251, 191, 36, ${(fade * ef.intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (ef.effectType === 'steam_oven_glow') {
+        // Gentle rising curling tea/bread steam wisps
+        const sx = cx - 6 + p * 3.2 + Math.sin(cycle * Math.PI * 2 + seed * 6.28) * 3.2;
+        const sy = cy + 2 - cycle * 19;
+        const r = 1.6 + cycle * 2.4;
+        ctx.fillStyle = `rgba(254, 243, 199, ${(fade * 0.42 * ef.intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (ef.effectType === 'lantern_cheer') {
+        // Flickering warm amber lantern sparks & evening cheer shimmer
+        const angle = ef.phase + p * 1.4 + (reducedMotion ? 0 : safeT * 0.9);
+        const radius = 5 + cycle * (ef.occupantCount > 0 ? 11 : 7);
+        const sx = cx + 6 + Math.cos(angle) * radius * 0.65;
+        const sy = cy - 4 - cycle * 14;
+        const r = Math.max(0.8, (1.65 - cycle * 0.5) * (ef.occupantCount > 0 ? 1.15 : 0.9));
+        ctx.fillStyle = `rgba(253, 224, 71, ${(fade * 0.72 * ef.intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (ef.effectType === 'candle_shimmer') {
+        // Subtle golden candlelight shimmer over strategy/music table
+        const sx = cx + 5 + Math.sin(cycle * Math.PI * 2 + p) * 4.5;
+        const sy = cy - 3 - cycle * 11;
+        const r = Math.max(0.7, 1.35 * (1 - cycle * 0.35));
+        ctx.fillStyle = `rgba(254, 240, 138, ${(fade * 0.65 * ef.intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (ef.effectType === 'flour_dust') {
+        // Soft pale ivory flour dust puffs while milling
+        const drift = (seed - 0.5) * 16;
+        const sx = cx - 2 + drift * cycle;
+        const sy = cy - 1 - cycle * 12;
+        const r = 2.0 + cycle * 3.1;
+        ctx.fillStyle = `rgba(248, 243, 233, ${(fade * 0.5 * ef.intensity).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+}
+
