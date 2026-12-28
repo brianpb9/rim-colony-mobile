@@ -1837,6 +1837,28 @@ function drawStructure(
       tileX: tile.x,
       tileY: tile.y,
     });
+  } else if (isWave39MechsCourtType(rawStructType)) {
+    const meta = s as unknown as {
+      powered?: boolean;
+      gestating?: string | null;
+      progress?: number;
+      active?: boolean;
+      carrying?: boolean;
+      welding?: boolean;
+    };
+    drawWave39MechsCourtSprite(ctx, rawStructType, px, py, {
+      powered: typeof meta.powered === 'boolean' ? meta.powered : powered,
+      gestating: typeof meta.gestating === 'string' || meta.gestating === null ? meta.gestating : undefined,
+      progress: typeof meta.progress === 'number' ? meta.progress : undefined,
+      active: typeof meta.active === 'boolean' ? meta.active : undefined,
+      carrying: typeof meta.carrying === 'boolean' ? meta.carrying : undefined,
+      welding: typeof meta.welding === 'boolean' ? meta.welding : undefined,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tile.x,
+      tileY: tile.y,
+    });
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -5964,6 +5986,11 @@ function drawPawnBody(
     }
   }
 
+  // Wave 39: Passive Norland Noble Steward gold circlet & Schemer intrigue whisper indicator (0 draw calls when inactive)
+  if (!pawn.dead && (pawn.faction === 'colony' || pawn.faction === 'visitor')) {
+    drawPawnNorlandCourtIndicators(ctx, state, pawn, px, py, animTime, lowPerf, reducedMotion);
+  }
+
   // Wave 13: Tavern / Cafe / Game Hall rising deterministic amber musical notes or steam curls (zoom >= 0.90)
   if (
     zoom >= MIN_ZOOM_IN_LIFE_ZOOM &&
@@ -9788,6 +9815,8 @@ export function renderGame(
   drawLiveCommsOrbitalPods(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
   // Wave 38: Passive 2.5D Anomaly & Odyssey Gravship hook (draws nothing on empty state)
   drawLiveAnomalyOdyssey(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
+  // Wave 39: Passive 2.5D Biotech Helper Mechs & Mech Gestator hook (draws nothing on empty state)
+  drawLiveMechsCourt(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -26426,6 +26455,1084 @@ export function drawLiveAnomalyOdyssey(
     }
   }
 }
+
+// ============================================================================
+// Wave 39 — 2.5D Biotech Helper Mechs & Norland Noble Court Sprites
+// (mech_gestator, agrihand, lifter, constructoid, Steward gold circlet,
+//  Schemer intrigue whisper indicator — deterministic, 0 NaN, Suite 203 clean)
+// ============================================================================
+
+export const WAVE39_HELPER_MECH_KINDS = ['agrihand', 'lifter', 'constructoid'] as const;
+export type Wave39HelperMechKind = (typeof WAVE39_HELPER_MECH_KINDS)[number];
+
+export const WAVE39_MECHS_COURT_IDS = [
+  'mech_gestator',
+  'agrihand',
+  'lifter',
+  'constructoid',
+] as const;
+export type Wave39MechsCourtId = (typeof WAVE39_MECHS_COURT_IDS)[number];
+
+const WAVE39_MECHS_COURT_SET: ReadonlySet<string> = new Set(WAVE39_MECHS_COURT_IDS);
+const WAVE39_HELPER_MECH_SET: ReadonlySet<string> = new Set(WAVE39_HELPER_MECH_KINDS);
+
+export function isWave39MechsCourtType(kind: unknown): kind is Wave39MechsCourtId {
+  return typeof kind === 'string' && WAVE39_MECHS_COURT_SET.has(kind);
+}
+
+export function isWave39HelperMechType(kind: unknown): kind is Wave39HelperMechKind {
+  return typeof kind === 'string' && WAVE39_HELPER_MECH_SET.has(kind);
+}
+
+export interface Wave39MechsCourtDrawOptions {
+  powered?: boolean;
+  /** Mech kind currently gestating inside `mech_gestator` (optional). */
+  gestating?: string | null;
+  /** Gestation progress 0..1 (optional). */
+  progress?: number;
+  /** Whether a helper mech is actively working (optional, default true). */
+  active?: boolean;
+  /** Lifter carrying cargo crate toggle (optional, default true when active). */
+  carrying?: boolean;
+  /** Constructoid plasma welding torch active toggle (optional, default true when active). */
+  welding?: boolean;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  tileX?: number;
+  tileY?: number;
+}
+
+export interface Wave39StewardCircletOptions {
+  mandateActive?: boolean;
+  needsRenewal?: boolean;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave39SchemerWhisperOptions {
+  coupPlotProgress?: number;
+  exposed?: boolean;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface PawnNorlandCourtVisualState {
+  isSteward: boolean;
+  mandateActive: boolean;
+  needsRenewal: boolean;
+  isSchemer: boolean;
+  coupPlotProgress: number;
+  exposed: boolean;
+}
+
+/**
+ * Pure read-only helper that resolves whether a pawn wears a Norland Noble Steward
+ * gold circlet and/or displays a Schemer intrigue whisper indicator.
+ * Never mutates state; returns all-false when `norlandCourt` is absent.
+ */
+export function resolvePawnNorlandCourtVisual(
+  state: GameState,
+  pawn: Pawn
+): PawnNorlandCourtVisualState {
+  const empty: PawnNorlandCourtVisualState = {
+    isSteward: false,
+    mandateActive: false,
+    needsRenewal: false,
+    isSchemer: false,
+    coupPlotProgress: 0,
+    exposed: false,
+  };
+  if (!pawn || pawn.dead) return empty;
+
+  const pawnRec = pawn as unknown as {
+    isNobleSteward?: unknown;
+    mandateNeedsRenewal?: unknown;
+    isCourtSchemer?: unknown;
+    coupPlotProgress?: unknown;
+    schemerExposed?: unknown;
+  };
+
+  let isSteward = pawnRec.isNobleSteward === true;
+  let mandateActive = isSteward && pawnRec.mandateNeedsRenewal !== true;
+  let needsRenewal = isSteward && pawnRec.mandateNeedsRenewal === true;
+  let isSchemer = pawnRec.isCourtSchemer === true;
+  let coupPlotProgress =
+    typeof pawnRec.coupPlotProgress === 'number' && Number.isFinite(pawnRec.coupPlotProgress)
+      ? Math.max(0, Math.min(100, pawnRec.coupPlotProgress))
+      : 0;
+  let exposed = pawnRec.schemerExposed === true;
+
+  const stateRec = state as unknown as {
+    norlandCourt?: Record<string, unknown>;
+    livingExpansion?: {
+      norlandCourt?: Record<string, unknown>;
+    };
+  };
+  const court = stateRec.livingExpansion?.norlandCourt ?? stateRec.norlandCourt;
+  if (!court || typeof court !== 'object') {
+    return {
+      isSteward,
+      mandateActive,
+      needsRenewal,
+      isSchemer: isSchemer || coupPlotProgress > 0,
+      coupPlotProgress,
+      exposed,
+    };
+  }
+
+  const currentDay = finiteOr(state.day, 1);
+
+  // Check Steward mandates
+  const mandates = court.mandates as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(mandates)) {
+    for (let i = 0; i < mandates.length; i++) {
+      const m = mandates[i];
+      if (!m || typeof m !== 'object') continue;
+      const stewardId = typeof m.stewardId === 'string' ? m.stewardId : '';
+      if (stewardId !== pawn.id) continue;
+      isSteward = true;
+      const expiresDay =
+        typeof m.expiresDay === 'number' && Number.isFinite(m.expiresDay)
+          ? m.expiresDay
+          : currentDay + 3;
+      const active = currentDay <= expiresDay;
+      mandateActive = active;
+      needsRenewal = !active;
+      break;
+    }
+  }
+
+  // Check Noble psyche entries for Schemers (and optional steward role fallback)
+  const nobles = court.nobles as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(nobles)) {
+    for (let i = 0; i < nobles.length; i++) {
+      const n = nobles[i];
+      if (!n || typeof n !== 'object') continue;
+      const nobleId = typeof n.nobleId === 'string' ? n.nobleId : '';
+      const nobleName = typeof n.name === 'string' ? n.name : '';
+      const matches =
+        (nobleId.length > 0 && nobleId === pawn.id) ||
+        (nobleId.length === 0 && nobleName.length > 0 && nobleName === pawn.name);
+      if (!matches) continue;
+
+      const progress =
+        typeof n.coupPlotProgress === 'number' && Number.isFinite(n.coupPlotProgress)
+          ? Math.max(0, Math.min(100, n.coupPlotProgress))
+          : 0;
+      if (n.isSchemer === true || progress > 0) {
+        isSchemer = true;
+        coupPlotProgress = Math.max(coupPlotProgress, progress);
+      }
+      if (n.exposed === true) {
+        exposed = true;
+      }
+      break;
+    }
+  }
+
+  return {
+    isSteward,
+    mandateActive,
+    needsRenewal,
+    isSchemer,
+    coupPlotProgress,
+    exposed,
+  };
+}
+
+/**
+ * Draws a crisp 2.5D Norland Noble Steward gold circlet above a steward pawn's brow.
+ * Active mandates shine with a sapphire crest jewel (`#38bdf8`) and warm golden shimmer;
+ * expired mandates awaiting renewal display an urgent amber crest (`#f97316`).
+ */
+export function drawNobleStewardCirclet(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  time = 0,
+  opts?: Wave39StewardCircletOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const safeTime = finiteOr(time, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const mandateActive = opts?.mandateActive ?? !(opts?.needsRenewal ?? false);
+  const needsRenewal = Boolean(opts?.needsRenewal) || !mandateActive;
+  const shimmer = 0.5 + 0.5 * Math.sin(animT * 3.4);
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Subtle warm golden aura behind active steward circlet (culled in lowPerf)
+  if (!lowPerf && mandateActive) {
+    const auraR = 9.5 + shimmer * 1.4;
+    const aura = ctx.createRadialGradient(0, -1, 1.5, 0, -1, auraR);
+    aura.addColorStop(0, `rgba(251, 191, 36, ${(0.28 + shimmer * 0.14).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -1, auraR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Circlet shadow under-rim for 2.5D depth
+  ctx.strokeStyle = '#92400e';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.ellipse(0, 1.0, 6.8, 2.2, 0, Math.PI * 0.92, Math.PI * 2.08);
+  ctx.stroke();
+
+  // Main forged gold circlet band
+  ctx.fillStyle = '#f59e0b';
+  ctx.strokeStyle = '#92400e';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-6.8, 1.0);
+  ctx.lineTo(-5.8, -2.4);
+  ctx.lineTo(-3.2, -0.8);
+  ctx.lineTo(0, -4.4);
+  ctx.lineTo(3.2, -0.8);
+  ctx.lineTo(5.8, -2.4);
+  ctx.lineTo(6.8, 1.0);
+  ctx.quadraticCurveTo(0, 2.6, -6.8, 1.0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Specular gold filigree highlight
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(-5.4, -0.6);
+  ctx.lineTo(0, -3.4);
+  ctx.lineTo(5.4, -0.6);
+  ctx.stroke();
+
+  // Side gold rivets
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.arc(-4.2, 0.2, 0.9, 0, Math.PI * 2);
+  ctx.arc(4.2, 0.2, 0.9, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Central crest jewel (sapphire when active, amber when mandate needs renewal)
+  ctx.fillStyle = needsRenewal ? '#f97316' : '#38bdf8';
+  ctx.beginPath();
+  ctx.moveTo(0, -3.1);
+  ctx.lineTo(1.7, -1.1);
+  ctx.lineTo(0, 0.8);
+  ctx.lineTo(-1.7, -1.1);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(-0.4, -1.5, 0.55, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D Norland Court Schemer intrigue whisper indicator beside a plotting pawn.
+ * Renders a velvet-obsidian whisper plume with violet intrigue border, pulsing whisper motes,
+ * and an escalated amber-violet warning trim when coup progress >= 50 or exposed.
+ */
+export function drawSchemerIntrigueWhisper(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  time = 0,
+  opts?: Wave39SchemerWhisperOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const safeTime = finiteOr(time, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const coupPlotProgress = Math.max(0, Math.min(100, finiteOr(opts?.coupPlotProgress ?? 0, 0)));
+  const escalated = Boolean(opts?.exposed) || coupPlotProgress >= 50;
+  const bob = Math.sin(animT * 3.1) * 1.1;
+
+  ctx.save();
+  ctx.translate(x, y + bob);
+
+  // Subtle violet shadow-whisper haze (culled in lowPerf)
+  if (!lowPerf) {
+    const hazeAlpha = escalated ? 0.32 : 0.22;
+    const haze = ctx.createRadialGradient(0, 0, 1.5, 0, 0, 10.5);
+    haze.addColorStop(0, `rgba(168, 85, 247, ${hazeAlpha.toFixed(3)})`);
+    haze.addColorStop(1, 'rgba(30, 27, 75, 0)');
+    ctx.fillStyle = haze;
+    ctx.beginPath();
+    ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Dark obsidian-velvet whisper speech plume with pointed tail
+  ctx.fillStyle = '#1e1b4b';
+  ctx.strokeStyle = escalated ? '#f59e0b' : '#a855f7';
+  ctx.lineWidth = escalated ? 1.3 : 1.05;
+  ctx.beginPath();
+  ctx.moveTo(-6.2, -4.4);
+  ctx.lineTo(6.2, -4.4);
+  ctx.quadraticCurveTo(8.0, -4.4, 8.0, -2.6);
+  ctx.lineTo(8.0, 2.2);
+  ctx.quadraticCurveTo(8.0, 4.0, 6.2, 4.0);
+  ctx.lineTo(-1.2, 4.0);
+  ctx.lineTo(-4.8, 7.0);
+  ctx.lineTo(-4.0, 4.0);
+  ctx.lineTo(-6.2, 4.0);
+  ctx.quadraticCurveTo(-8.0, 4.0, -8.0, 2.2);
+  ctx.lineTo(-8.0, -2.6);
+  ctx.quadraticCurveTo(-8.0, -4.4, -6.2, -4.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner hooded-eye / intrigue slit motif
+  ctx.strokeStyle = '#c084fc';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-4.4, -1.6);
+  ctx.quadraticCurveTo(0, -3.5, 4.4, -1.6);
+  ctx.stroke();
+
+  // 3 deterministic pulsing whisper dots inside plume
+  for (let d = 0; d < 3; d++) {
+    const phase = 0.55 + 0.45 * Math.sin(animT * 4.2 - d * 1.15);
+    const dotX = -3.4 + d * 3.4;
+    const dotY = 1.0 - (reducedMotion ? 0 : Math.sin(animT * 4.2 - d * 1.15) * 0.45);
+    ctx.fillStyle = escalated && d === 1 ? '#f59e0b' : '#d8b4fe';
+    ctx.globalAlpha = Math.max(0.35, Math.min(1, phase));
+    ctx.beginPath();
+    ctx.arc(dotX, dotY, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Rising whisper curl mote above plume when !lowPerf
+  if (!lowPerf) {
+    const cycle = reducedMotion ? 0.35 : (animT * 0.65) % 1;
+    const curlAlpha = Math.max(0.12, Math.sin(cycle * Math.PI) * 0.78);
+    ctx.strokeStyle = `rgba(216, 180, 254, ${curlAlpha.toFixed(3)})`;
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(2.4, -5.2 - cycle * 4.2);
+    ctx.quadraticCurveTo(4.6, -7.0 - cycle * 4.2, 2.0, -8.8 - cycle * 4.2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive drawPawnBody hook for Wave 39 Norland Noble Court indicators.
+ * Draws zero ops when the pawn has no Steward mandate or Schemer intrigue status.
+ */
+function drawPawnNorlandCourtIndicators(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  pawn: Pawn,
+  px: number,
+  py: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const role = resolvePawnNorlandCourtVisual(state, pawn);
+  if (!role.isSteward && !role.isSchemer) return;
+
+  if (role.isSteward) {
+    drawNobleStewardCirclet(ctx, px, py - 15.5, animTime, {
+      mandateActive: role.mandateActive,
+      needsRenewal: role.needsRenewal,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+  if (role.isSchemer) {
+    drawSchemerIntrigueWhisper(ctx, px + 10.5, py - 21.5, animTime, {
+      coupPlotProgress: role.coupPlotProgress,
+      exposed: role.exposed,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+}
+
+/**
+ * Draws a crisp 2.5D Biotech Helper Mech (`agrihand`, `lifter`, or `constructoid`)
+ * or `mech_gestator` gestation vat at top-left tile pixel coordinates `(px, py)`.
+ * Strictly deterministic (zero unseeded PRNG), NaN-safe, lowPerf-culled, and Suite-203 color-safe.
+ */
+export function drawWave39MechsCourtSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave39MechsCourtId,
+  px: number,
+  py: number,
+  opts?: Wave39MechsCourtDrawOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const powered = opts?.powered ?? true;
+  const active = opts?.active ?? true;
+  const progress = Math.max(0, Math.min(1, finiteOr(opts?.progress ?? 0.65, 0.65)));
+  const gestating = typeof opts?.gestating === 'string' && opts.gestating.length > 0 ? opts.gestating : null;
+
+  const tx = finiteOr(opts?.tileX ?? Math.round(px / TILE_SIZE), 0);
+  const ty = finiteOr(opts?.tileY ?? Math.round(py / TILE_SIZE), 0);
+  const seed = tileHash(tx, ty);
+
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  switch (kind) {
+    case 'mech_gestator': {
+      const pulse = 0.5 + 0.5 * Math.sin(animT * 2.8 + seed * Math.PI * 2);
+
+      // Ambient cyan gestation glow aura (culled in lowPerf or unpowered)
+      if (powered && !lowPerf) {
+        const auraR = 15.5 + pulse * 2.4;
+        const aura = ctx.createRadialGradient(cx, cy - 2, 2.5, cx, cy - 2, auraR);
+        aura.addColorStop(0, `rgba(34, 211, 238, ${(0.34 + pulse * 0.16).toFixed(3)})`);
+        aura.addColorStop(0.6, 'rgba(6, 182, 212, 0.14)');
+        aura.addColorStop(1, 'rgba(8, 51, 68, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy - 2, auraR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 3.6, 12.6, 4.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Reinforced steel pedestal plinth (2.5D beveled base)
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.1;
+      ctx.fillRect(px + 4.5, py + 21.5, 23, 7.2);
+      ctx.strokeRect(px + 4.5, py + 21.5, 23, 7.2);
+
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 5.8, py + 19.2, 20.4, 3.2);
+
+      // Left & right coolant manifold pipes
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(px + 6.5, py + 21);
+      ctx.lineTo(px + 5.2, py + 11.5);
+      ctx.lineTo(px + 8.5, py + 8.2);
+      ctx.moveTo(px + 25.5, py + 21);
+      ctx.lineTo(px + 26.8, py + 11.5);
+      ctx.lineTo(px + 23.5, py + 8.2);
+      ctx.stroke();
+
+      // Corner hazard studs
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(px + 5.8, py + 25.6, 2.2, 1.8);
+      ctx.fillRect(px + 24.0, py + 25.6, 2.2, 1.8);
+
+      // Central cylindrical cyan gestation vat chamber
+      const vatX = px + 9.0;
+      const vatY = py + 5.8;
+      const vatW = 14.0;
+      const vatH = 14.2;
+
+      ctx.fillStyle = powered ? '#083344' : '#1e293b';
+      ctx.fillRect(vatX, vatY, vatW, vatH);
+
+      if (powered) {
+        const vatGrad = ctx.createLinearGradient(vatX, vatY, vatX + vatW, vatY + vatH);
+        vatGrad.addColorStop(0, '#0e7490');
+        vatGrad.addColorStop(0.5, '#06b6d4');
+        vatGrad.addColorStop(1, '#22d3ee');
+        ctx.fillStyle = vatGrad;
+        ctx.fillRect(vatX + 1.0, vatY + 1.0, vatW - 2.0, vatH - 2.0);
+      } else {
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(vatX + 1.0, vatY + 1.0, vatW - 2.0, vatH - 2.0);
+      }
+
+      // Suspended mech core silhouette inside the vat
+      ctx.fillStyle = powered ? '#083344' : '#0f172a';
+      ctx.beginPath();
+      ctx.ellipse(cx, vatY + 7.2 + Math.sin(animT * 2.0 + seed * 4) * 0.7, 3.2, 4.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Inner mech optical dot inside gestation vat
+      ctx.fillStyle = gestating === 'agrihand'
+        ? '#10b981'
+        : gestating === 'lifter'
+          ? '#f59e0b'
+          : powered
+            ? '#67e8f9'
+            : '#64748b';
+      ctx.beginPath();
+      ctx.arc(cx, vatY + 6.4, 1.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rising deterministic bubble motes inside the cyan gestation vat
+      if (powered) {
+        const bubbleCount = lowPerf ? 2 : 5;
+        for (let b = 0; b < bubbleCount; b++) {
+          const phase = reducedMotion
+            ? ((b + 0.35) / bubbleCount) % 1
+            : (animT * (0.42 + b * 0.08) + seed * 3.7 + b * 0.23) % 1;
+          const bx = vatX + 2.6 + ((b * 3.1 + seed * 7) % (vatW - 5.2)) + Math.sin(phase * Math.PI * 2 + b) * 0.7;
+          const by = vatY + vatH - 2.0 - phase * (vatH - 3.6);
+          const br = b % 2 === 0 ? 1.05 : 0.75;
+          ctx.fillStyle = b % 2 === 0 ? '#a5f3fc' : '#67e8f9';
+          ctx.beginPath();
+          ctx.arc(bx, by, br, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Glass tube specular highlight & frame
+      ctx.strokeStyle = powered ? '#67e8f9' : '#475569';
+      ctx.lineWidth = 1.0;
+      ctx.strokeRect(vatX, vatY, vatW, vatH);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.38)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(vatX + 2.2, vatY + 2.0);
+      ctx.lineTo(vatX + 2.2, vatY + vatH - 2.0);
+      ctx.stroke();
+
+      // Top armored dome cap & neural status beacon
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(px + 8.0, py + 6.0);
+      ctx.lineTo(px + 10.5, py + 2.6);
+      ctx.lineTo(px + 21.5, py + 2.6);
+      ctx.lineTo(px + 24.0, py + 6.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(cx, py + 3.8, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Front pedestal gestation progress bar
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(px + 10.0, py + 23.2, 12.0, 2.4);
+      if (powered && progress > 0) {
+        ctx.fillStyle = '#22d3ee';
+        ctx.fillRect(px + 10.4, py + 23.6, Math.max(1.2, 11.2 * progress), 1.6);
+      }
+      break;
+    }
+
+    case 'agrihand': {
+      // Emerald Biotech Farming Bot
+      const bob = active ? Math.sin(animT * 3.8 + seed * 6) * 0.9 : 0;
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 5.2, 8.6, 3.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle emerald work aura (culled in lowPerf)
+      if (active && !lowPerf) {
+        const aura = ctx.createRadialGradient(cx, cy + bob, 2, cx, cy + bob, 12.5);
+        aura.addColorStop(0, 'rgba(16, 185, 129, 0.24)');
+        aura.addColorStop(1, 'rgba(6, 78, 59, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy + bob, 12.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.translate(cx, cy + bob);
+
+      // Tracked undercarriage
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.9;
+      ctx.fillRect(-7.2, 5.2, 14.4, 3.8);
+      ctx.strokeRect(-7.2, 5.2, 14.4, 3.8);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(-5.6, 6.2, 3.0, 1.8);
+      ctx.fillRect(2.6, 6.2, 3.0, 1.8);
+
+      // Emerald rounded chassis torso + seed hopper
+      ctx.fillStyle = '#059669';
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(-6.4, 5.2);
+      ctx.lineTo(-5.8, -2.6);
+      ctx.quadraticCurveTo(0, -6.2, 5.8, -2.6);
+      ctx.lineTo(6.4, 5.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Lighter emerald chest armor plate
+      ctx.fillStyle = '#10b981';
+      ctx.fillRect(-4.2, -1.2, 8.4, 4.8);
+
+      // Rounded dome head with bright emerald optical visor
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.arc(0, -4.4, 4.4, Math.PI, Math.PI * 2);
+      ctx.lineTo(4.4, -2.4);
+      ctx.lineTo(-4.4, -2.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(-3.1, -5.1, 6.2, 2.0);
+      ctx.fillStyle = '#6ee7b7';
+      ctx.fillRect(-1.8, -4.7, 3.6, 1.0);
+
+      // Small botanical sensor antenna
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(0, -8.8);
+      ctx.lineTo(0, -11.4);
+      ctx.stroke();
+      ctx.fillStyle = '#6ee7b7';
+      ctx.beginPath();
+      ctx.arc(0, -11.6, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Articulated twin cultivator / pruning claws
+      const clawWave = active ? Math.sin(animT * 5.2 + seed * 5) * 1.1 : 0;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-5.8, 0.2);
+      ctx.lineTo(-9.4, 2.4 + clawWave);
+      ctx.lineTo(-8.2, 4.8 + clawWave);
+      ctx.moveTo(5.8, 0.2);
+      ctx.lineTo(9.4, 2.4 - clawWave);
+      ctx.lineTo(8.2, 4.8 - clawWave);
+      ctx.stroke();
+
+      // Emerald pruning tips
+      ctx.fillStyle = '#10b981';
+      ctx.beginPath();
+      ctx.arc(-8.2, 5.0 + clawWave, 1.25, 0, Math.PI * 2);
+      ctx.arc(8.2, 5.0 - clawWave, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'lifter': {
+      // Amber Biotech Cargo Loader Bot
+      const bob = active ? Math.sin(animT * 3.0 + seed * 5) * 0.7 : 0;
+      const carrying = opts?.carrying ?? active;
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.40)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 4.8, 9.6, 3.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle amber work beacon aura (culled in lowPerf)
+      if (active && !lowPerf) {
+        const aura = ctx.createRadialGradient(cx, cy + bob, 2, cx, cy + bob, 12.2);
+        aura.addColorStop(0, 'rgba(245, 158, 11, 0.24)');
+        aura.addColorStop(1, 'rgba(120, 53, 15, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy + bob, 12.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.translate(cx, cy + bob);
+
+      // Heavy dual-tread wheeled base
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(-8.4, 4.8, 16.8, 4.4);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(-7.2, 5.8, 4.2, 2.4);
+      ctx.fillRect(3.0, 5.8, 4.2, 2.4);
+
+      // Broad industrial amber loader hull
+      ctx.fillStyle = '#d97706';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 1.1;
+      ctx.fillRect(-7.4, -4.0, 14.8, 9.2);
+      ctx.strokeRect(-7.4, -4.0, 14.8, 9.2);
+
+      // Bright amber front cowling & dark slate hazard bar
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(-5.8, -2.6, 11.6, 5.6);
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(-6.4, 3.2, 12.8, 1.6);
+
+      // Armored optical head visor
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.9;
+      ctx.fillRect(-4.6, -7.8, 9.2, 4.0);
+      ctx.strokeRect(-4.6, -7.8, 9.2, 4.0);
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(-3.4, -6.6, 6.8, 1.7);
+      ctx.fillStyle = '#fde68a';
+      ctx.fillRect(-2.0, -6.3, 4.0, 0.9);
+
+      // Top amber warning light
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(0, -9.2, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Front hydraulic cargo-clamp arms
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-7.4, -0.4);
+      ctx.lineTo(-10.2, 1.4);
+      ctx.lineTo(-7.8, 3.6);
+      ctx.moveTo(7.4, -0.4);
+      ctx.lineTo(10.2, 1.4);
+      ctx.lineTo(7.8, 3.6);
+      ctx.stroke();
+
+      // Strapped cargo crate held in front clamps when carrying
+      if (carrying) {
+        ctx.fillStyle = '#b45309';
+        ctx.strokeStyle = '#78350f';
+        ctx.lineWidth = 0.9;
+        ctx.fillRect(-4.2, -0.6, 8.4, 4.8);
+        ctx.strokeRect(-4.2, -0.6, 8.4, 4.8);
+        ctx.fillStyle = '#fde68a';
+        ctx.fillRect(-0.8, -0.6, 1.6, 4.8);
+      }
+      break;
+    }
+
+    case 'constructoid': {
+      // Cyan Biotech Welding & Construction Bot
+      const bob = active ? Math.sin(animT * 4.2 + seed * 7) * 0.85 : 0;
+      const welding = opts?.welding ?? active;
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 5.0, 8.8, 3.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cyan welding glow aura (culled in lowPerf)
+      if (welding && !lowPerf) {
+        const sparkPulse = 0.5 + 0.5 * Math.sin(animT * 9.5 + seed * 11);
+        const aura = ctx.createRadialGradient(cx + 8, cy + 2 + bob, 1.5, cx + 8, cy + 2 + bob, 9.5 + sparkPulse * 2.5);
+        aura.addColorStop(0, `rgba(186, 230, 253, ${(0.42 + sparkPulse * 0.22).toFixed(3)})`);
+        aura.addColorStop(0.55, 'rgba(56, 189, 248, 0.22)');
+        aura.addColorStop(1, 'rgba(12, 74, 110, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx + 8, cy + 2 + bob, 9.5 + sparkPulse * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.translate(cx, cy + bob);
+
+      // Gyro-wheel stabilizer base
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.ellipse(0, 6.8, 6.2, 2.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Sleek cobalt-cyan precision chassis
+      ctx.fillStyle = '#0284c7';
+      ctx.strokeStyle = '#0c4a6e';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(-6.2, 5.2);
+      ctx.lineTo(-6.8, -2.2);
+      ctx.lineTo(-3.8, -5.2);
+      ctx.lineTo(3.8, -5.2);
+      ctx.lineTo(6.8, -2.2);
+      ctx.lineTo(6.2, 5.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Cyan armor chest core
+      ctx.fillStyle = '#0ea5e9';
+      ctx.fillRect(-4.2, -1.8, 8.4, 5.0);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(-2.6, -0.6, 5.2, 2.2);
+
+      // Angular scanner head & glowing cyan visor
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#0c4a6e';
+      ctx.lineWidth = 0.9;
+      ctx.fillRect(-4.4, -8.8, 8.8, 3.8);
+      ctx.strokeRect(-4.4, -8.8, 8.8, 3.8);
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(-3.4, -7.7, 6.8, 1.8);
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillRect(-1.8, -7.3, 3.6, 0.9);
+
+      // Left rivet-clamp arm + right plasma welding torch arm
+      const torchAngle = welding ? Math.sin(animT * 7.5 + seed * 9) * 0.8 : 0;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-6.4, -0.2);
+      ctx.lineTo(-9.6, 1.8);
+      ctx.lineTo(-8.4, 3.8);
+      ctx.moveTo(6.4, -0.4);
+      ctx.lineTo(10.0, 1.2 + torchAngle);
+      ctx.stroke();
+
+      // Cyan plasma welding spark flare at torch tip
+      if (welding) {
+        const sparkR = lowPerf ? 1.8 : 2.3 + Math.abs(Math.sin(animT * 11.0 + seed * 13)) * 1.1;
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(10.4, 1.4 + torchAngle, sparkR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#bae6fd';
+        ctx.beginPath();
+        ctx.arc(10.4, 1.4 + torchAngle, sparkR * 0.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Convenience helper for drawing an active Biotech Helper Mech centered at pixel `(cx, cy)`.
+ */
+export function drawWave39HelperMechSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave39HelperMechKind,
+  cx: number,
+  cy: number,
+  opts?: Wave39MechsCourtDrawOptions
+): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  drawWave39MechsCourtSprite(ctx, kind, cx - TILE_SIZE * 0.5, cy - TILE_SIZE * 0.5, opts);
+}
+
+/**
+ * Passive live rendering hook for Wave 39 `livingExpansion.norlandCourt` Biotech Helper Mechs
+ * and `mech_gestator` gestation vat.
+ * Reads `state.livingExpansion?.norlandCourt` (or fallback `state.norlandCourt`) cleanly
+ * with zero mutation and zero runtime-bridge imports. Draws nothing on empty state.
+ */
+export function drawLiveMechsCourt(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const rec = state as unknown as {
+    norlandCourt?: Record<string, unknown>;
+    livingExpansion?: {
+      norlandCourt?: Record<string, unknown>;
+      helperMechs?: unknown;
+    };
+  };
+  const court = rec.livingExpansion?.norlandCourt ?? rec.norlandCourt;
+  if (!court || typeof court !== 'object') return;
+
+  const mapW = Math.max(8, finiteOr(state.width, 24));
+  const mapH = Math.max(8, finiteOr(state.height, 24));
+  const defaultBaseX = Math.max(2, Math.floor(mapW * 0.5) - 2);
+  const defaultBaseY = Math.max(2, Math.floor(mapH * 0.5) + 2);
+
+  const drawnTileKeys = new Set<string>();
+  const shouldSkipTile = (kind: Wave39MechsCourtId, tx: number, ty: number): boolean => {
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) return true;
+    const margin = 3;
+    if (tx < minX - margin || tx > maxX + margin || ty < minY - margin || ty > maxY + margin) {
+      return true;
+    }
+    const tileStructType = state.tiles[Math.floor(ty)]?.[Math.floor(tx)]?.structure?.type as string | undefined;
+    if (tileStructType === kind) return true;
+    const key = `${kind}:${Math.floor(tx)},${Math.floor(ty)}`;
+    if (drawnTileKeys.has(key)) return true;
+    drawnTileKeys.add(key);
+    return false;
+  };
+
+  // 1. Optional explicit structures array (e.g. mech_gestator)
+  const structures = court.structures as Array<Record<string, unknown>> | undefined;
+  let gestatorDrawn = false;
+  if (Array.isArray(structures)) {
+    for (let i = 0; i < structures.length; i++) {
+      const s = structures[i];
+      if (!s || typeof s !== 'object') continue;
+      const rawKind = s.id ?? s.type;
+      if (!isWave39MechsCourtType(rawKind)) continue;
+      const tx = typeof s.x === 'number' && Number.isFinite(s.x) ? s.x : NaN;
+      const ty = typeof s.y === 'number' && Number.isFinite(s.y) ? s.y : NaN;
+      if (shouldSkipTile(rawKind, tx, ty)) continue;
+      if (rawKind === 'mech_gestator') gestatorDrawn = true;
+      drawWave39MechsCourtSprite(ctx, rawKind, tx * TILE_SIZE, ty * TILE_SIZE, {
+        powered: typeof s.powered === 'boolean' ? s.powered : colonyPowered,
+        gestating: typeof s.gestating === 'string' || s.gestating === null ? s.gestating : undefined,
+        progress: typeof s.progress === 'number' ? s.progress : undefined,
+        active: typeof s.active === 'boolean' ? s.active : true,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tx,
+        tileY: ty,
+      });
+    }
+  }
+
+  // 2. Collect active Biotech Helper Mechs from array or count map
+  interface ResolvedMechEntry {
+    kind: Wave39HelperMechKind;
+    id: string;
+    x?: number;
+    y?: number;
+    active: boolean;
+  }
+  const activeMechs: ResolvedMechEntry[] = [];
+  const rawMechs = court.helperMechs ?? court.mechs ?? rec.livingExpansion?.helperMechs;
+
+  if (Array.isArray(rawMechs)) {
+    for (let i = 0; i < rawMechs.length && activeMechs.length < 6; i++) {
+      const item = rawMechs[i];
+      if (typeof item === 'string' && isWave39HelperMechType(item)) {
+        activeMechs.push({ kind: item, id: `${item}-${i}`, active: true });
+      } else if (item && typeof item === 'object') {
+        const m = item as Record<string, unknown>;
+        const rawKind = m.kind ?? m.type ?? m.mechType;
+        if (!isWave39HelperMechType(rawKind)) continue;
+        if (m.active === false || m.status === 'destroyed' || m.status === 'offline') continue;
+        activeMechs.push({
+          kind: rawKind,
+          id: typeof m.id === 'string' ? m.id : `${rawKind}-${i}`,
+          x: typeof m.x === 'number' && Number.isFinite(m.x) ? m.x : undefined,
+          y: typeof m.y === 'number' && Number.isFinite(m.y) ? m.y : undefined,
+          active: m.working !== false,
+        });
+      }
+    }
+  } else if (rawMechs && typeof rawMechs === 'object') {
+    const countMap = rawMechs as Record<string, unknown>;
+    for (const kind of WAVE39_HELPER_MECH_KINDS) {
+      const rawCount = countMap[kind];
+      const count =
+        typeof rawCount === 'number' && Number.isFinite(rawCount)
+          ? Math.max(0, Math.min(3, Math.floor(rawCount)))
+          : 0;
+      for (let c = 0; c < count && activeMechs.length < 6; c++) {
+        activeMechs.push({ kind, id: `${kind}-${c}`, active: true });
+      }
+    }
+  }
+
+  // 3. Mech Gestator vat (when explicitly configured or when active helper mechs exist)
+  const gestatorRec = (court.mechGestator ?? court.gestator) as Record<string, unknown> | undefined;
+  const hasGestatorObj = Boolean(gestatorRec && typeof gestatorRec === 'object');
+  const gestatorBuilt = hasGestatorObj
+    ? gestatorRec!.built !== false
+    : activeMechs.length > 0;
+
+  let gestatorX = defaultBaseX;
+  let gestatorY = defaultBaseY;
+  if (!gestatorDrawn && gestatorBuilt) {
+    const gx =
+      hasGestatorObj && typeof gestatorRec!.x === 'number' && Number.isFinite(gestatorRec!.x)
+        ? gestatorRec!.x
+        : defaultBaseX;
+    const gy =
+      hasGestatorObj && typeof gestatorRec!.y === 'number' && Number.isFinite(gestatorRec!.y)
+        ? gestatorRec!.y
+        : defaultBaseY;
+    gestatorX = gx;
+    gestatorY = gy;
+    if (!shouldSkipTile('mech_gestator', gx, gy)) {
+      drawWave39MechsCourtSprite(ctx, 'mech_gestator', gx * TILE_SIZE, gy * TILE_SIZE, {
+        powered:
+          hasGestatorObj && typeof gestatorRec!.powered === 'boolean'
+            ? gestatorRec!.powered
+            : colonyPowered,
+        gestating:
+          hasGestatorObj && typeof gestatorRec!.gestating === 'string'
+            ? gestatorRec!.gestating
+            : activeMechs[0]?.kind ?? null,
+        progress:
+          hasGestatorObj && typeof gestatorRec!.progress === 'number'
+            ? gestatorRec!.progress
+            : activeMechs.length > 0
+              ? 1
+              : 0.5,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: gx,
+        tileY: gy,
+      });
+    }
+  }
+
+  // 4. Render active Biotech Helper Mechs with deterministic patrol offsets
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  for (let i = 0; i < activeMechs.length; i++) {
+    const mech = activeMechs[i];
+    const hash = pawnIdHash(mech.id);
+    const orbitAngle = hash * Math.PI * 2 + safeAnimT * 0.22 + i * 2.094;
+    const orbitRadius = 1.45 + (i % 3) * 0.55;
+    const tx = mech.x !== undefined ? mech.x : gestatorX + Math.cos(orbitAngle) * orbitRadius;
+    const ty = mech.y !== undefined ? mech.y : gestatorY + Math.sin(orbitAngle) * orbitRadius;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    const margin = 3;
+    if (tx < minX - margin || tx > maxX + margin || ty < minY - margin || ty > maxY + margin) {
+      continue;
+    }
+    drawWave39MechsCourtSprite(ctx, mech.kind, tx * TILE_SIZE, ty * TILE_SIZE, {
+      powered: colonyPowered,
+      active: mech.active,
+      carrying: mech.kind === 'lifter' && mech.active,
+      welding: mech.kind === 'constructoid' && mech.active,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: Math.round(tx),
+      tileY: Math.round(ty),
+    });
+  }
+}
+
 
 
 

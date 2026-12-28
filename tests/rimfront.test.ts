@@ -241,6 +241,10 @@ import { runWave38LiveAnomOdysBridgeTests } from './wave38LiveAnomOdysBridge.tes
 import { runWave38AnomOdysWorldUiTests } from './wave38AnomOdysWorldUi.test';
 import { runWave38AnomOdys25dTests } from './wave38AnomOdys25d.test';
 import { runWave38LlmOrbitalAnomTests } from './wave38LlmOrbitalAnom.test';
+import { runWave39LiveCourtMechsBridgeTests } from './wave39LiveCourtMechsBridge.test';
+import { runWave39CourtMechsUiTests } from './wave39CourtMechsUi.test';
+import { runWave39MechsCourt25dTests } from './wave39MechsCourt25d.test';
+import { runWave39AutoColdMechsTests } from './wave39AutoColdMechs.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6070,6 +6074,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 289 (Wave 38 Odyssey Gravship Expeditions & Anomaly Containment UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave38AnomOdysWorldUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 290 (Wave 38 2.5D Void Monolith, Containment Cells/Bioferrite Harvester & Modular Gravship Pad in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave38AnomOdys25dTests();if(r.failed>0)throw new Error(`Wave 38 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 38 2.5D Void Monolith, Containment Cells & Modular Gravship verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 291 (Wave 38 Leader LLM Orbital/Pods & Anomaly/Gravship Directives — launch_transport_pod, launch_gravship_expedition & reinforce_containment)',fn:async()=>{const r=await runWave38LlmOrbitalAnomTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 292 (Wave 39 Live Norland Noble Court, 3-Day Steward Mandates, Schemer Intrigue & Biotech Helper Mechs Bridge — <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave39LiveCourtMechsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 293 (Wave 39 Norland Noble Court, 3-Day Mandates, Mortal Knowledge Books & Biotech Helper Mech Bay UI in CivicDynastyTab — >=44px & Zero Mutation)',fn:async()=>{const r=runWave39CourtMechsUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
+  {name:'Suite 294 (Wave 39 2.5D Mech Gestator, Agrihand/Lifter/Constructoid Helper Mechs & Noble Steward/Schemer Auras in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave39MechsCourt25dTests();if(r.failed>0)throw new Error(`Wave 39 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 39 2.5D Mech Gestator, Helper Mechs & Noble Court visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 295 (Wave 39 Autopilot Cold-Chain/Comfort Scaling & Biotech Helper Mech Gestation in autoIndustry.ts — Day 10+ Shields & Zero Freebies)',fn:async()=>{const r=await runWave39AutoColdMechsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

@@ -807,6 +807,9 @@ function compactRuntimeBridgeMetadata(
     if (le.anomalyOdyssey && typeof le.anomalyOdyssey === 'object') {
       compactedLe.anomalyOdyssey = le.anomalyOdyssey;
     }
+    if (le.norlandCourt && typeof le.norlandCourt === 'object') {
+      compactedLe.norlandCourt = le.norlandCourt;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -818,6 +821,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.structuresTemp) out.wave36StructuresTemp = undefined;
     if (compactedLe.commsOrbital) out.wave37CommsOrbital = undefined;
     if (compactedLe.anomalyOdyssey) out.wave38AnomalyOdyssey = undefined;
+    if (compactedLe.norlandCourt) out.wave39NorlandCourt = undefined;
   }
 
   return out;

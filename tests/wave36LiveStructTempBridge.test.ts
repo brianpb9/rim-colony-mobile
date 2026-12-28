@@ -490,6 +490,7 @@ export function runWave36LiveStructTempBridgeTests(): { assertions: number; deta
       `Compact StructuresTemp payload must stay strictly < 4 KB (got ${structBytes} B)`
     );
 
+    const preSavePlacements = getLiveStructuresTempState(autoCol).placements.length;
     const saveRes = saveGame(autoCol);
     check(saveRes.ok, `Day 61 Autopilot saveGame must succeed (${saveRes.error ?? ''})`);
     const saveKb = (saveRes.bytes ?? 0) / 1024;
@@ -505,8 +506,8 @@ export function runWave36LiveStructTempBridgeTests(): { assertions: number; deta
       const rVent = rSt.placements.find((p) => p.uid === autoVent.placed!.uid);
       const rCooler = rSt.placements.find((p) => p.uid === autoCooler.placed!.uid);
       check(
-        rSt.placements.length === 5 && rVent?.isOpen === false && rCooler !== undefined,
-        `Reloaded save must losslessly preserve all 5 placements, vent closed state, and passive cooler (got ${rSt.placements.length} placements)`
+        rSt.placements.length === preSavePlacements && preSavePlacements >= 5 && rVent?.isOpen === false && rCooler !== undefined,
+        `Reloaded save must losslessly preserve all ${preSavePlacements} placements (>= 5), vent closed state, and passive cooler (got ${rSt.placements.length} placements)`
       );
       const rComfort = getLiveRoomComfortSummary(reloaded);
       check(

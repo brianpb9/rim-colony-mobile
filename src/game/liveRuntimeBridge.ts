@@ -491,6 +491,39 @@ import {
   type SerializedAnomalyOdysseyStateV1,
   type StudyResult,
 } from './systems/anomalyOdysseyFrontier';
+import {
+  STEWARD_EFFICIENCY_BONUS,
+  STEWARD_MANDATE_DURATION_DAYS,
+  STEWARD_MAX_BUILDINGS,
+  SCHEMER_BRIBE_SILVER_COST,
+  SCHEMER_MAX_LOYALTY,
+  SCHEMER_MIN_AMBITION,
+  buyOffSchemer,
+  evaluateStewardMandate,
+  exposeSchemerPlot,
+  issueStewardMandate,
+  onScholarDeathCheckKnowledgeLoss,
+  renewStewardMandate,
+  stepNobleCourtIntrigue,
+  transcribeKnowledgeBook,
+  type CoupBribeTarget,
+  type KnowledgeBook,
+  type KnowledgeBookSource,
+  type MortalKnowledgeLossEvent,
+  type NoblePsycheState,
+  type StewardMandate,
+  type StewardMandateEvaluation,
+} from './systems/norlandCourtCombat';
+import {
+  BIOTECH_MECH_SPECS,
+  MAX_COLONY_HELPER_MECHS,
+  getMechanizedFarmingOutput,
+  startMechGestation,
+  stepMechGestation,
+  type ActiveHelperMech,
+  type BiotechHelperMech,
+  type MechGestationJob,
+} from './systems/architecturalEvolution';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -624,6 +657,8 @@ export interface LivingExpansionStorage {
   commsOrbital?: CompactCommsOrbitalPodsSave;
   /** Compact Anomaly (Void Monolith/Containment) & Odyssey (Gravship) save (strictly Day 12+ or explicitly activated). */
   anomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
+  /** Compact Norland Court (Noble Stewards, Schemers, Knowledge Books) & Biotech Helper Mechs save (strictly Day 10+ or explicitly activated, < 2.5 KB). */
+  norlandCourt?: CompactNorlandCourtSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -858,6 +893,7 @@ type BridgeAugmentedState = GameState & {
   wave36StructuresTemp?: CompactStructuresTempSave;
   wave37CommsOrbital?: CompactCommsOrbitalPodsSave;
   wave38AnomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
+  wave39NorlandCourt?: CompactNorlandCourtSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3430,6 +3466,8 @@ interface LivingExpansionRuntimeCache {
   commsOrbitalSourceRef?: CompactCommsOrbitalPodsSave;
   anomalyOdyssey?: AnomalyOdysseyState;
   anomalyOdysseySourceRef?: SerializedAnomalyOdysseyStateV1;
+  norlandCourt?: LiveNorlandCourtState;
+  norlandCourtSourceRef?: CompactNorlandCourtSave;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3943,6 +3981,12 @@ export function compactLivingExpansionMetadata(
   if (exp.anomalyOdyssey) {
     out.anomalyOdyssey = encodeCompactAnomalyOdysseyForSave(
       getLiveAnomalyOdysseyState(s),
+      aggressivePrune
+    );
+  }
+  if (exp.norlandCourt) {
+    out.norlandCourt = encodeCompactNorlandCourtForSave(
+      getLiveNorlandCourtState(s),
       aggressivePrune
     );
   }
@@ -9595,6 +9639,1512 @@ function stepLiveWave38AnomalyOdysseyDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 39 Track 1: Live Norland Court (Noble Stewards, Schemer Coups,
+// Physical Knowledge Books) + Biotech Helper Mechs (Agrihand/Lifter/Constructoid)
+// ============================================================================
+
+export const NORLAND_COURT_START_DAY = 10;
+export const NORLAND_COURT_SAVE_VERSION = 1;
+export const NORLAND_COURT_COMPACT_MAX_BYTES = 2400; // Strictly < 2.5 KB (2560 B)
+export const LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST = 15;
+export const LIVE_COUNTER_PLOT_SILVER_COST = 25;
+export const LIVE_BOOK_TRANSCRIBE_WOOD_COST = 20;
+export const LIVE_BOOK_TRANSCRIBE_SILVER_COST = 10;
+
+export type LiveHelperMechTypeInput =
+  | BiotechHelperMech
+  | 'Agrihand'
+  | 'Lifter'
+  | 'Constructoid';
+
+export interface LiveMechLaborReport {
+  day: number;
+  powered: boolean;
+  activeAgrihands: number;
+  activeLifters: number;
+  activeConstructoids: number;
+  rawFoodHarvested: number;
+  haulTrips: number;
+  groundItemsHauled: number;
+  structuresRepaired: number;
+  buildWorkApplied: number;
+  powerDrawW: number;
+}
+
+export interface LiveNorlandCourtState {
+  version: 1;
+  day: number;
+  seed: number;
+  mandates: StewardMandate[];
+  nobles: NoblePsycheState[];
+  books: KnowledgeBook[];
+  lostDoctrines: string[];
+  processedDeadPawnIds: string[];
+  gestationJobs: MechGestationJob[];
+  helperMechs: ActiveHelperMech[];
+  totalMandatesRenewed: number;
+  totalCoupsCountered: number;
+  totalBooksTranscribed: number;
+  totalMechRawFoodHarvested: number;
+  totalMechHaulTrips: number;
+  totalMechBuildWork: number;
+  chronicle: string[];
+}
+
+export interface CompactNorlandCourtSave {
+  v: 1;
+  d: number;
+  sd: number;
+  m: Array<{ i: string; c: number; s: number; e: number }>;
+  n: Array<{
+    i: string;
+    n?: string;
+    l: number;
+    a: number;
+    j: number;
+    cl: number;
+    ps: number;
+    sc?: 1;
+    hp?: 1;
+    cp?: number;
+    bt?: CoupBribeTarget;
+    ex?: 1;
+  }>;
+  b: Array<{
+    i: string;
+    d: string;
+    t: string;
+    c: number;
+    m: string[];
+    s: KnowledgeBookSource;
+  }>;
+  ld?: string[];
+  dp?: string[];
+  gj?: Array<{
+    i: string;
+    k: BiotechHelperMech;
+    s: number;
+    e: number;
+    r: number;
+    p?: 1;
+  }>;
+  hm?: Array<{
+    i: string;
+    k: BiotechHelperMech;
+    g: number;
+    c: number;
+    a?: 0;
+  }>;
+  st: [number, number, number, number, number, number];
+  ch?: string[];
+}
+
+export interface RenewLiveStewardMandateOptions {
+  assignedBuildingCount?: number;
+}
+
+export interface RenewLiveStewardMandateResult {
+  ok: boolean;
+  reason?: 'steward_not_found' | 'insufficient_silver';
+  stewardId: string;
+  silverSpent: number;
+  mandate: StewardMandate | null;
+  evaluation: StewardMandateEvaluation | null;
+  state: LiveNorlandCourtState;
+}
+
+export interface CounterLiveSchemerPlotOptions {
+  method?: 'expose' | 'buy_off';
+  silverGift?: number;
+}
+
+export interface CounterLiveSchemerPlotResult {
+  ok: boolean;
+  reason?: 'schemer_not_found' | 'not_scheming' | 'insufficient_silver';
+  schemerId: string;
+  method: 'expose' | 'buy_off';
+  silverSpent: number;
+  previousPlotProgress: number;
+  remainingPlotProgress: number;
+  noble: NoblePsycheState | null;
+  state: LiveNorlandCourtState;
+}
+
+export interface TranscribeLiveKnowledgeBookOptions {
+  scholarId?: string;
+  paperWoodCost?: number;
+  silverInkCost?: number;
+}
+
+export interface TranscribeLiveKnowledgeBookResult {
+  ok: boolean;
+  reason?: 'book_not_found' | 'scholar_not_master' | 'insufficient_resources';
+  bookId: string;
+  scholarId: string | null;
+  woodSpent: number;
+  silverSpent: number;
+  copies: number;
+  book: KnowledgeBook | null;
+  state: LiveNorlandCourtState;
+}
+
+export interface GestateLiveHelperMechOptions {
+  unlockedTechs?: UnlockedTechInput;
+  hasMechGestator?: boolean;
+}
+
+export interface GestateLiveHelperMechResult {
+  ok: boolean;
+  reason?:
+    | 'invalid_mech_type'
+    | 'missing_mech_gestator'
+    | 'missing_tech'
+    | 'mech_cap_reached'
+    | 'insufficient_resources';
+  mechKind: BiotechHelperMech | null;
+  steelSpent: number;
+  componentSpent: number;
+  job: MechGestationJob | null;
+  state: LiveNorlandCourtState;
+}
+
+export interface LiveNorlandCourtSummary {
+  day: number;
+  activeMandateCount: number;
+  expiredMandateCount: number;
+  stewardEfficiencyBonusPct: number;
+  nobleCount: number;
+  activeSchemerCount: number;
+  maxCoupPlotProgress: number;
+  bookCount: number;
+  atRiskBookCount: number;
+  lostDoctrinesCount: number;
+  gestatingMechCount: number;
+  activeAgrihands: number;
+  activeLifters: number;
+  activeConstructoids: number;
+  totalActiveMechs: number;
+  mechPowerDrawW: number;
+  gridPowered: boolean;
+  headline: string;
+}
+
+function normalizeLiveHelperMechKind(
+  input: LiveHelperMechTypeInput | string
+): BiotechHelperMech | null {
+  const key = String(input ?? '').trim().toLowerCase();
+  if (key === 'agrihand') return 'agrihand';
+  if (key === 'lifter') return 'lifter';
+  if (key === 'constructoid') return 'constructoid';
+  return null;
+}
+
+function cloneLiveNorlandCourtState(st: LiveNorlandCourtState): LiveNorlandCourtState {
+  return {
+    version: 1,
+    day: st.day,
+    seed: st.seed,
+    mandates: st.mandates.map((m) => ({ ...m })),
+    nobles: st.nobles.map((n) => ({ ...n })),
+    books: st.books.map((b) => ({
+      ...b,
+      masteredByPawnIds: [...b.masteredByPawnIds],
+    })),
+    lostDoctrines: [...st.lostDoctrines],
+    processedDeadPawnIds: [...st.processedDeadPawnIds],
+    gestationJobs: st.gestationJobs.map((j) => ({ ...j })),
+    helperMechs: st.helperMechs.map((h) => ({ ...h })),
+    totalMandatesRenewed: st.totalMandatesRenewed,
+    totalCoupsCountered: st.totalCoupsCountered,
+    totalBooksTranscribed: st.totalBooksTranscribed,
+    totalMechRawFoodHarvested: st.totalMechRawFoodHarvested,
+    totalMechHaulTrips: st.totalMechHaulTrips,
+    totalMechBuildWork: st.totalMechBuildWork,
+    chronicle: [...st.chronicle],
+  };
+}
+
+function encodeCompactNorlandCourtForSave(
+  state: LiveNorlandCourtState,
+  aggressivePrune = false
+): CompactNorlandCourtSave {
+  let maxChronicle = aggressivePrune ? 1 : 3;
+  let maxDeadIds = aggressivePrune ? 4 : 8;
+  let maxBooks = aggressivePrune ? 4 : 6;
+  const byteBudget = aggressivePrune ? 1400 : NORLAND_COURT_COMPACT_MAX_BYTES;
+
+  const buildPayload = (): CompactNorlandCourtSave => {
+    const out: CompactNorlandCourtSave = {
+      v: 1,
+      d: Math.max(1, Math.floor(state.day || 1)),
+      sd: Math.trunc(state.seed || 1),
+      m: state.mandates.slice(-4).map((m) => ({
+        i: String(m.stewardId).slice(0, 24),
+        c: Math.max(0, Math.min(STEWARD_MAX_BUILDINGS, Math.round(m.assignedBuildingCount))),
+        s: Math.max(1, Math.floor(m.issuedDay)),
+        e: Math.max(1, Math.floor(m.expiresDay)),
+      })),
+      n: state.nobles.slice(-4).map((n, idx) => ({
+        i: String(n.nobleId ?? `noble-${idx + 1}`).slice(0, 24),
+        ...(n.name ? { n: String(n.name).slice(0, 22) } : {}),
+        l: Math.max(0, Math.min(100, Math.round(n.loyalty))),
+        a: Math.max(0, Math.min(100, Math.round(n.ambition))),
+        j: Math.max(0, Math.min(100, Math.round(n.jealousy))),
+        cl: Math.max(0, Math.min(14, Math.round(n.companionLongingDays))),
+        ps: Math.max(0, Math.floor(n.personalSilver)),
+        ...(n.isSchemer ? { sc: 1 as const } : {}),
+        ...(n.hasPartner ? { hp: 1 as const } : {}),
+        ...(n.coupPlotProgress ? { cp: Math.max(0, Math.min(100, Math.round(n.coupPlotProgress))) } : {}),
+        ...(n.bribeTarget ? { bt: n.bribeTarget } : {}),
+        ...(n.exposed ? { ex: 1 as const } : {}),
+      })),
+      b: state.books.slice(-maxBooks).map((b) => ({
+        i: String(b.id).slice(0, 30),
+        d: String(b.doctrineId).slice(0, 24),
+        t: String(b.title).slice(0, 36),
+        c: Math.max(0, Math.floor(b.copies)),
+        m: b.masteredByPawnIds.slice(0, 4).map((id) => String(id).slice(0, 20)),
+        s: b.source,
+      })),
+      st: [
+        Math.max(0, Math.floor(state.totalMandatesRenewed)),
+        Math.max(0, Math.floor(state.totalCoupsCountered)),
+        Math.max(0, Math.floor(state.totalBooksTranscribed)),
+        Math.max(0, Math.floor(state.totalMechRawFoodHarvested)),
+        Math.max(0, Math.floor(state.totalMechHaulTrips)),
+        Math.max(0, Math.floor(state.totalMechBuildWork)),
+      ],
+    };
+
+    const lost = Array.from(new Set(state.lostDoctrines)).slice(-6).map((d) => String(d).slice(0, 24));
+    if (lost.length > 0) out.ld = lost;
+
+    const deadIds = Array.from(new Set(state.processedDeadPawnIds))
+      .slice(-maxDeadIds)
+      .map((id) => String(id).slice(0, 24));
+    if (deadIds.length > 0) out.dp = deadIds;
+
+    if (state.gestationJobs.length > 0) {
+      out.gj = state.gestationJobs.slice(-MAX_COLONY_HELPER_MECHS).map((job) => ({
+        i: String(job.id).slice(0, 28),
+        k: job.mechKind,
+        s: Math.round(job.startedDay * 100) / 100,
+        e: Math.round(job.daysElapsed * 100) / 100,
+        r: Math.round(job.daysRequired * 100) / 100,
+        ...(job.pausedNoPower ? { p: 1 as const } : {}),
+      }));
+    }
+
+    if (state.helperMechs.length > 0) {
+      out.hm = state.helperMechs.slice(-MAX_COLONY_HELPER_MECHS).map((m) => ({
+        i: String(m.id).slice(0, 28),
+        k: m.kind,
+        g: Math.round(m.gestatedDay * 100) / 100,
+        c: Math.max(0, Math.min(100, Math.round(m.chargePct))),
+        ...(m.active === false ? { a: 0 as const } : {}),
+      }));
+    }
+
+    if (maxChronicle > 0 && state.chronicle.length > 0) {
+      out.ch = state.chronicle.slice(-maxChronicle).map((line) => String(line).slice(0, 96));
+    }
+
+    return out;
+  };
+
+  const encoder = new TextEncoder();
+  let compact = buildPayload();
+  while (
+    encoder.encode(JSON.stringify(compact)).length > byteBudget &&
+    (maxChronicle > 0 || maxDeadIds > 2 || maxBooks > 2)
+  ) {
+    if (maxChronicle > 0) maxChronicle -= 1;
+    else if (maxDeadIds > 2) maxDeadIds -= 1;
+    else if (maxBooks > 2) maxBooks -= 1;
+    compact = buildPayload();
+  }
+
+  return compact;
+}
+
+function decodeCompactNorlandCourtSave(
+  raw: CompactNorlandCourtSave
+): LiveNorlandCourtState {
+  const st = Array.isArray(raw.st) ? raw.st : [0, 0, 0, 0, 0, 0];
+  return {
+    version: 1,
+    day: Math.max(1, Math.floor(raw.d ?? 1)),
+    seed: Math.trunc(raw.sd ?? 1),
+    mandates: Array.isArray(raw.m)
+      ? raw.m.map((m) => ({
+          stewardId: String(m.i),
+          assignedBuildingCount: Math.max(0, Math.min(STEWARD_MAX_BUILDINGS, Math.round(m.c))),
+          issuedDay: Math.max(1, Math.floor(m.s)),
+          expiresDay: Math.max(1, Math.floor(m.e)),
+        }))
+      : [],
+    nobles: Array.isArray(raw.n)
+      ? raw.n.map((n) => ({
+          nobleId: String(n.i),
+          ...(n.n ? { name: String(n.n) } : {}),
+          loyalty: Math.max(0, Math.min(100, Math.round(n.l))),
+          ambition: Math.max(0, Math.min(100, Math.round(n.a))),
+          jealousy: Math.max(0, Math.min(100, Math.round(n.j))),
+          companionLongingDays: Math.max(0, Math.min(14, Math.round(n.cl))),
+          personalSilver: Math.max(0, Math.floor(n.ps)),
+          isSchemer: n.sc === 1,
+          ...(n.hp === 1 ? { hasPartner: true } : {}),
+          ...(typeof n.cp === 'number' ? { coupPlotProgress: Math.max(0, Math.min(100, Math.round(n.cp))) } : {}),
+          ...(n.bt ? { bribeTarget: n.bt } : {}),
+          ...(n.ex === 1 ? { exposed: true } : {}),
+        }))
+      : [],
+    books: Array.isArray(raw.b)
+      ? raw.b.map((b) => ({
+          id: String(b.i),
+          doctrineId: String(b.d),
+          title: String(b.t),
+          copies: Math.max(0, Math.floor(b.c)),
+          masteredByPawnIds: Array.isArray(b.m) ? b.m.map((id) => String(id)) : [],
+          source: b.s,
+        }))
+      : [],
+    lostDoctrines: Array.isArray(raw.ld) ? raw.ld.map((d) => String(d)) : [],
+    processedDeadPawnIds: Array.isArray(raw.dp) ? raw.dp.map((id) => String(id)) : [],
+    gestationJobs: Array.isArray(raw.gj)
+      ? raw.gj.map((j) => ({
+          id: String(j.i),
+          mechKind: j.k,
+          station: 'mech_gestator' as const,
+          startedDay: Number(j.s) || 1,
+          daysElapsed: Number(j.e) || 0,
+          daysRequired: Number(j.r) || BIOTECH_MECH_SPECS[j.k].gestationDays,
+          powerDrawW: BIOTECH_MECH_SPECS[j.k].gestatorPowerDrawW,
+          pausedNoPower: j.p === 1,
+        }))
+      : [],
+    helperMechs: Array.isArray(raw.hm)
+      ? raw.hm.map((h) => ({
+          id: String(h.i),
+          kind: h.k,
+          gestatedDay: Number(h.g) || 1,
+          chargePct: Math.max(0, Math.min(100, Math.round(h.c ?? 100))),
+          active: h.a !== 0,
+        }))
+      : [],
+    totalMandatesRenewed: Math.max(0, Math.floor(st[0] ?? 0)),
+    totalCoupsCountered: Math.max(0, Math.floor(st[1] ?? 0)),
+    totalBooksTranscribed: Math.max(0, Math.floor(st[2] ?? 0)),
+    totalMechRawFoodHarvested: Math.max(0, Math.floor(st[3] ?? 0)),
+    totalMechHaulTrips: Math.max(0, Math.floor(st[4] ?? 0)),
+    totalMechBuildWork: Math.max(0, Math.floor(st[5] ?? 0)),
+    chronicle: Array.isArray(raw.ch) ? raw.ch.map((line) => String(line)) : [],
+  };
+}
+
+function buildInitialLiveNorlandCourtState(s: GameState): LiveNorlandCourtState {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const seed = deriveWorldSeed(s);
+  const living = s.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .slice()
+    .sort((a, b) => {
+      const aMayor = a.id === s.mayorId || a.isMayor ? 1 : 0;
+      const bMayor = b.id === s.mayorId || b.isMayor ? 1 : 0;
+      if (aMayor !== bMayor) return bMayor - aMayor;
+      const aInt = a.skills?.intellectual ?? 0;
+      const bInt = b.skills?.intellectual ?? 0;
+      if (aInt !== bInt) return bInt - aInt;
+      return a.id.localeCompare(b.id);
+    });
+
+  const idx = getColonyIndex(s);
+  const totalStructures = Object.values(idx.structureCounts ?? {}).reduce(
+    (sum, n) => sum + (typeof n === 'number' ? n : 0),
+    0
+  );
+  const assignedBuildings = Math.max(2, Math.min(STEWARD_MAX_BUILDINGS, totalStructures || 4));
+
+  const stewardPawn = living[0];
+  const stewardId = stewardPawn?.id ?? 'steward-1';
+  const mandates: StewardMandate[] = [
+    issueStewardMandate(stewardId, assignedBuildings, day),
+  ];
+
+  const nobles: NoblePsycheState[] = [];
+  if (living.length > 0) {
+    const presets = [
+      { loyalty: 74, ambition: 46, jealousy: 16, personalSilver: 55 },
+      { loyalty: 56, ambition: 62, jealousy: 32, personalSilver: 50 },
+      { loyalty: 66, ambition: 42, jealousy: 20, personalSilver: 40 },
+    ];
+    for (let i = 0; i < Math.min(3, living.length); i++) {
+      const p = living[i];
+      const preset = presets[i] ?? presets[2];
+      nobles.push({
+        nobleId: p.id,
+        name: p.name,
+        loyalty: preset.loyalty,
+        ambition: preset.ambition,
+        jealousy: preset.jealousy,
+        companionLongingDays: 0,
+        personalSilver: preset.personalSilver,
+        isSchemer: false,
+        hasPartner: Boolean((p as unknown as { spouseId?: string }).spouseId),
+        coupPlotProgress: 0,
+      });
+    }
+  } else {
+    nobles.push({
+      nobleId: 'steward-1',
+      name: 'Colony Steward',
+      loyalty: 74,
+      ambition: 46,
+      jealousy: 16,
+      companionLongingDays: 0,
+      personalSilver: 55,
+      isSchemer: false,
+      coupPlotProgress: 0,
+    });
+  }
+
+  // Pick highest-intellectual living scholar to hold initial Knowledge Book mastery
+  const scholar = living
+    .slice()
+    .sort((a, b) => (b.skills?.intellectual ?? 0) - (a.skills?.intellectual ?? 0) || a.id.localeCompare(b.id))[0];
+  const scholarId = scholar?.id ?? stewardId;
+
+  const books: KnowledgeBook[] = [
+    {
+      id: 'book-frontier-agronomy',
+      doctrineId: 'deep_agronomy',
+      title: 'Almanac of Deep Agronomy',
+      copies: 1,
+      masteredByPawnIds: [scholarId],
+      source: 'caravan',
+    },
+    {
+      id: 'book-bastion-masonry',
+      doctrineId: 'high_masonry',
+      title: 'Treatise on Bastion Masonry',
+      copies: 1,
+      masteredByPawnIds: [scholarId],
+      source: 'vault',
+    },
+  ];
+
+  return {
+    version: 1,
+    day,
+    seed,
+    mandates,
+    nobles,
+    books,
+    lostDoctrines: [],
+    processedDeadPawnIds: [],
+    gestationJobs: [],
+    helperMechs: [],
+    totalMandatesRenewed: 0,
+    totalCoupsCountered: 0,
+    totalBooksTranscribed: 0,
+    totalMechRawFoodHarvested: 0,
+    totalMechHaulTrips: 0,
+    totalMechBuildWork: 0,
+    chronicle: [
+      `Day ${day}: Noble Court convened (${mandates.length} active 3-day Steward mandate, ${books.length} archive books).`,
+    ],
+  };
+}
+
+function recordNorlandCourtThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 88, chosen: true },
+      {
+        label: 'Leave court mandates, archive books, and mech bay unmanaged',
+        score: 34,
+        rejectedReason: 'Expired mandates, uncountered schemers, and unbacked books risk coup or doctrine loss',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  const mayor = resolveCurrentMayor(s);
+  const peerId = mayor.id && mayor.id !== opts.actorId ? mayor.id : 'colony_quartermaster';
+  const peerName = mayor.name && mayor.name !== opts.actorName ? mayor.name : 'Colony Quartermaster';
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: 'Court Chancellor',
+    targetName: peerName,
+    intent: 'report',
+    message: opts.headline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: peerId,
+    speakerName: peerName,
+    speakerRole: 'Leader AI',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: opts.outcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 39 Live Norland Court (Noble Stewards,
+ * Schemer intrigue, Physical Knowledge Books) & Biotech Helper Mechs state.
+ * Never mutates `s` or creates `livingExpansion` on Day 1-9 saves.
+ */
+export function getLiveNorlandCourtState(s: GameState): LiveNorlandCourtState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+
+  if (cache.norlandCourt && cache.norlandCourtSourceRef === persisted) {
+    return cache.norlandCourt;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && persisted.v === NORLAND_COURT_SAVE_VERSION
+      ? decodeCompactNorlandCourtSave(persisted)
+      : buildInitialLiveNorlandCourtState(s);
+
+  cache.norlandCourt = hydrated;
+  cache.norlandCourtSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists `LiveNorlandCourtState` compactly (< 2.5 KB) under
+ * `livingExpansion.norlandCourt` (and `wave39NorlandCourt` save mirror for
+ * lossless `storage.ts` round-trips).
+ */
+export function setLiveNorlandCourtState(
+  s: GameState,
+  next: LiveNorlandCourtState
+): LiveNorlandCourtState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactNorlandCourtForSave(next, false);
+  exp.norlandCourt = compact;
+  aug.wave39NorlandCourt = compact;
+  cache.norlandCourt = next;
+  cache.norlandCourtSourceRef = compact;
+  return next;
+}
+
+/**
+ * Paid zero-freebie wrapper: renews (or issues) a Noble Steward's 3-day mandate
+ * for real colony Silver (`LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST = 15`).
+ */
+export function renewLiveStewardMandate(
+  s: GameState,
+  stewardId: string,
+  options?: RenewLiveStewardMandateOptions
+): RenewLiveStewardMandateResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const st = cloneLiveNorlandCourtState(getLiveNorlandCourtState(s));
+  const existingIdx = st.mandates.findIndex((m) => m.stewardId === stewardId);
+  const matchingPawn = s.pawns.find((p) => p.id === stewardId && p.faction === 'colony' && !p.dead);
+  const matchingNoble = st.nobles.find((n) => n.nobleId === stewardId);
+
+  if (existingIdx < 0 && !matchingPawn && !matchingNoble) {
+    return {
+      ok: false,
+      reason: 'steward_not_found',
+      stewardId,
+      silverSpent: 0,
+      mandate: null,
+      evaluation: null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const silverAvailable = Math.max(0, Math.floor(s.resources.silver ?? 0));
+  if (silverAvailable < LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST) {
+    return {
+      ok: false,
+      reason: 'insufficient_silver',
+      stewardId,
+      silverSpent: 0,
+      mandate: existingIdx >= 0 ? st.mandates[existingIdx] : null,
+      evaluation: existingIdx >= 0 ? evaluateStewardMandate(st.mandates[existingIdx], day) : null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  s.resources.silver = silverAvailable - LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST;
+  const defaultBuildings = Math.max(
+    2,
+    Math.min(
+      STEWARD_MAX_BUILDINGS,
+      options?.assignedBuildingCount ??
+        (existingIdx >= 0 ? st.mandates[existingIdx].assignedBuildingCount : 4)
+    )
+  );
+  const nextMandate =
+    existingIdx >= 0
+      ? renewStewardMandate(st.mandates[existingIdx], day, options?.assignedBuildingCount)
+      : issueStewardMandate(stewardId, defaultBuildings, day);
+
+  if (existingIdx >= 0) {
+    st.mandates[existingIdx] = nextMandate;
+  } else {
+    st.mandates.push(nextMandate);
+  }
+
+  if (matchingNoble) {
+    matchingNoble.loyalty = Math.min(100, matchingNoble.loyalty + 4);
+  }
+  st.totalMandatesRenewed += 1;
+  st.day = Math.max(st.day, day);
+
+  const stewardName = matchingPawn?.name ?? matchingNoble?.name ?? stewardId;
+  const headline = `Renewed ${stewardName}'s ${STEWARD_MANDATE_DURATION_DAYS}-day Steward Mandate (${nextMandate.assignedBuildingCount} buildings, +${Math.round(STEWARD_EFFICIENCY_BONUS * 100)}% output until Day ${nextMandate.expiresDay}) for ${LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST} Silver.`;
+  st.chronicle = [...st.chronicle.slice(-5), headline];
+  setLiveNorlandCourtState(s, st);
+
+  recordNorlandCourtThoughtAndChronicle(s, {
+    title: `Steward Mandate Renewed: ${stewardName}`,
+    headline,
+    newsCategory: 'house',
+    plan: `norland_mandate_${stewardId}_d${day}`,
+    aiCategory: 'economy',
+    actorId: 'norland_court_chancellor',
+    actorName: resolveCurrentMayor(s).name ?? 'Court Chancellor',
+    situation: `${stewardName} required renewed 3-day authority over ${nextMandate.assignedBuildingCount} colony workshops.`,
+    decision: `Pay ${LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST} Silver to renew 3-day Steward Mandate`,
+    outcome: `Workshop efficiency boosted +${Math.round(STEWARD_EFFICIENCY_BONUS * 100)}% through Day ${nextMandate.expiresDay}.`,
+  });
+
+  return {
+    ok: true,
+    stewardId,
+    silverSpent: LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST,
+    mandate: nextMandate,
+    evaluation: evaluateStewardMandate(nextMandate, day),
+    state: st,
+  };
+}
+
+/**
+ * Paid zero-freebie wrapper: counters an active Noble Schemer's coup plot via
+ * paid counter-intelligence exposure (`25 Silver`) or real treasury buy-off (`40 Silver`).
+ */
+export function counterLiveSchemerPlot(
+  s: GameState,
+  schemerId: string,
+  options?: CounterLiveSchemerPlotOptions
+): CounterLiveSchemerPlotResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const method: 'expose' | 'buy_off' = options?.method === 'buy_off' ? 'buy_off' : 'expose';
+  const st = cloneLiveNorlandCourtState(getLiveNorlandCourtState(s));
+  const noble = st.nobles.find((n) => n.nobleId === schemerId);
+
+  if (!noble) {
+    return {
+      ok: false,
+      reason: 'schemer_not_found',
+      schemerId,
+      method,
+      silverSpent: 0,
+      previousPlotProgress: 0,
+      remainingPlotProgress: 0,
+      noble: null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const prevPlot = noble.coupPlotProgress ?? 0;
+  const isActivePlot =
+    noble.isSchemer ||
+    prevPlot > 0 ||
+    (!noble.exposed && noble.loyalty < SCHEMER_MAX_LOYALTY && noble.ambition >= SCHEMER_MIN_AMBITION);
+  if (!isActivePlot) {
+    return {
+      ok: false,
+      reason: 'not_scheming',
+      schemerId,
+      method,
+      silverSpent: 0,
+      previousPlotProgress: prevPlot,
+      remainingPlotProgress: prevPlot,
+      noble,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const silverAvailable = Math.max(0, Math.floor(s.resources.silver ?? 0));
+  const displayName = noble.name ?? schemerId;
+
+  if (method === 'buy_off') {
+    const gift = Math.max(
+      SCHEMER_BRIBE_SILVER_COST,
+      Math.floor(options?.silverGift ?? SCHEMER_BRIBE_SILVER_COST)
+    );
+    const treasury = { silver: silverAvailable };
+    const buyRes = buyOffSchemer(noble, treasury, gift);
+    if (!buyRes.ok) {
+      return {
+        ok: false,
+        reason: 'insufficient_silver',
+        schemerId,
+        method,
+        silverSpent: 0,
+        previousPlotProgress: prevPlot,
+        remainingPlotProgress: prevPlot,
+        noble,
+        state: getLiveNorlandCourtState(s),
+      };
+    }
+    s.resources.silver = treasury.silver;
+    st.totalCoupsCountered += 1;
+    st.day = Math.max(st.day, day);
+    const headline = `Bought off schemer ${displayName} with ${buyRes.silverSpent} Silver (loyalty ${buyRes.loyalty}, coup plot ${prevPlot}% -> ${buyRes.coupPlotProgress}%).`;
+    st.chronicle = [...st.chronicle.slice(-5), headline];
+    setLiveNorlandCourtState(s, st);
+
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: `Court Plot Defused: ${displayName}`,
+      headline,
+      newsCategory: 'house',
+      plan: `norland_counter_${schemerId}_d${day}`,
+      aiCategory: 'diplomacy',
+      actorId: 'norland_court_chancellor',
+      actorName: resolveCurrentMayor(s).name ?? 'Court Chancellor',
+      situation: `${displayName} was bribing court factions (coup plot ${prevPlot}%).`,
+      decision: `Disburse ${buyRes.silverSpent} treasury Silver to pacify ${displayName}`,
+      outcome: `Plot dropped to ${buyRes.coupPlotProgress}% and loyalty rose to ${buyRes.loyalty}.`,
+    });
+
+    return {
+      ok: true,
+      schemerId,
+      method,
+      silverSpent: buyRes.silverSpent,
+      previousPlotProgress: prevPlot,
+      remainingPlotProgress: buyRes.coupPlotProgress,
+      noble,
+      state: st,
+    };
+  }
+
+  // Default: paid counter-intelligence sting to expose the plot cleanly
+  if (silverAvailable < LIVE_COUNTER_PLOT_SILVER_COST) {
+    return {
+      ok: false,
+      reason: 'insufficient_silver',
+      schemerId,
+      method,
+      silverSpent: 0,
+      previousPlotProgress: prevPlot,
+      remainingPlotProgress: prevPlot,
+      noble,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  s.resources.silver = silverAvailable - LIVE_COUNTER_PLOT_SILVER_COST;
+  const exposeRes = exposeSchemerPlot(noble);
+  st.totalCoupsCountered += 1;
+  st.day = Math.max(st.day, day);
+
+  const headline = `Court watch spent ${LIVE_COUNTER_PLOT_SILVER_COST} Silver to expose ${displayName}'s coup plot (${exposeRes.previousPlotProgress}% -> 0%).`;
+  st.chronicle = [...st.chronicle.slice(-5), headline];
+  setLiveNorlandCourtState(s, st);
+
+  recordNorlandCourtThoughtAndChronicle(s, {
+    title: `Schemer Exposed: ${displayName}`,
+    headline,
+    newsCategory: 'ring',
+    plan: `norland_expose_${schemerId}_d${day}`,
+    aiCategory: 'defense',
+    actorId: 'norland_court_chancellor',
+    actorName: resolveCurrentMayor(s).name ?? 'Court Chancellor',
+    situation: `${displayName} was plotting a court coup (progress ${exposeRes.previousPlotProgress}%).`,
+    decision: `Fund ${LIVE_COUNTER_PLOT_SILVER_COST} Silver counter-intelligence sting to expose ${displayName}`,
+    outcome: `Schemer exposed and coup plot neutralized to 0%.`,
+  });
+
+  return {
+    ok: true,
+    schemerId,
+    method,
+    silverSpent: LIVE_COUNTER_PLOT_SILVER_COST,
+    previousPlotProgress: exposeRes.previousPlotProgress,
+    remainingPlotProgress: 0,
+    noble,
+    state: st,
+  };
+}
+
+/**
+ * Paid zero-freebie wrapper: a living master scholar spends real Wood + Silver
+ * to transcribe a physical backup copy of a Knowledge Book (`copies += 1`),
+ * protecting the colony against sole-master mortal knowledge loss.
+ */
+export function transcribeLiveKnowledgeBook(
+  s: GameState,
+  bookId: string,
+  options?: TranscribeLiveKnowledgeBookOptions
+): TranscribeLiveKnowledgeBookResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const st = cloneLiveNorlandCourtState(getLiveNorlandCourtState(s));
+  const book = st.books.find((b) => b.id === bookId);
+
+  if (!book) {
+    return {
+      ok: false,
+      reason: 'book_not_found',
+      bookId,
+      scholarId: null,
+      woodSpent: 0,
+      silverSpent: 0,
+      copies: 0,
+      book: null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const deadSet = new Set(s.pawns.filter((p) => p.dead).map((p) => p.id));
+  let scholarId: string | null = null;
+  if (options?.scholarId) {
+    scholarId = deadSet.has(options.scholarId) ? null : options.scholarId;
+  } else {
+    scholarId = book.masteredByPawnIds.find((id) => !deadSet.has(id)) ?? null;
+  }
+
+  if (!scholarId) {
+    return {
+      ok: false,
+      reason: 'scholar_not_master',
+      bookId,
+      scholarId: null,
+      woodSpent: 0,
+      silverSpent: 0,
+      copies: book.copies,
+      book,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const woodCost = Math.max(1, Math.round(options?.paperWoodCost ?? LIVE_BOOK_TRANSCRIBE_WOOD_COST));
+  const silverCost = Math.max(
+    1,
+    Math.round(options?.silverInkCost ?? LIVE_BOOK_TRANSCRIBE_SILVER_COST)
+  );
+  const pool = {
+    wood: Math.max(0, Math.floor(s.resources.wood ?? 0)),
+    silver: Math.max(0, Math.floor(s.resources.silver ?? 0)),
+  };
+
+  const res = transcribeKnowledgeBook(book, scholarId, woodCost, pool, silverCost);
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason,
+      bookId,
+      scholarId,
+      woodSpent: 0,
+      silverSpent: 0,
+      copies: book.copies,
+      book,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  s.resources.wood = pool.wood;
+  s.resources.silver = pool.silver;
+  st.totalBooksTranscribed += 1;
+  st.day = Math.max(st.day, day);
+
+  const scholarName = s.pawns.find((p) => p.id === scholarId)?.name ?? scholarId;
+  const headline = `${scholarName} transcribed a backup copy of "${book.title}" (${res.woodSpent} Wood, ${res.silverSpent} Silver; copies: ${res.copies}).`;
+  st.chronicle = [...st.chronicle.slice(-5), headline];
+  setLiveNorlandCourtState(s, st);
+
+  recordNorlandCourtThoughtAndChronicle(s, {
+    title: `Knowledge Book Transcribed: ${book.title}`,
+    headline,
+    newsCategory: 'house',
+    plan: `norland_book_${book.id}_d${day}`,
+    aiCategory: 'research',
+    actorId: 'norland_court_chancellor',
+    actorName: scholarName,
+    situation: `"${book.title}" needed a physical backup volume to guard against mortal knowledge loss.`,
+    decision: `Spend ${res.woodSpent} Wood and ${res.silverSpent} Silver to transcribe "${book.title}"`,
+    outcome: `Archive now holds ${res.copies} physical copies of "${book.title}".`,
+  });
+
+  return {
+    ok: true,
+    bookId,
+    scholarId,
+    woodSpent: res.woodSpent,
+    silverSpent: res.silverSpent,
+    copies: res.copies,
+    book,
+    state: st,
+  };
+}
+
+/**
+ * Paid zero-freebie wrapper: starts multi-day gestation of a Biotech Helper Mech
+ * (`Agrihand`, `Lifter`, or `Constructoid`) with real Steel (`55`) and Component (`4`)
+ * debits, deep-tech gating (`biotech_gestation` / `mechanized_farming` + `electricity`),
+ * and the colony-wide hard cap (`6` helper mechs).
+ */
+export function gestateLiveHelperMech(
+  s: GameState,
+  mechType: LiveHelperMechTypeInput,
+  options?: GestateLiveHelperMechOptions
+): GestateLiveHelperMechResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const mechKind = normalizeLiveHelperMechKind(mechType);
+  if (!mechKind) {
+    return {
+      ok: false,
+      reason: 'invalid_mech_type',
+      mechKind: null,
+      steelSpent: 0,
+      componentSpent: 0,
+      job: null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  const st = cloneLiveNorlandCourtState(getLiveNorlandCourtState(s));
+  const unlockedSet = collectLiveUnlockedTechs(s, options?.unlockedTechs);
+  if (unlockedSet.has('biotech_gestation')) {
+    unlockedSet.add('biotech_mechs');
+    unlockedSet.add('electricity');
+  }
+
+  const idx = getColonyIndex(s);
+  const hasGestatorBay =
+    options?.hasMechGestator !== undefined
+      ? options.hasMechGestator
+      : (idx.structureCounts.research_bench ?? 0) > 0 ||
+        (idx.structureCounts.fabrication_bench ?? 0) > 0 ||
+        (idx.structureCounts.machining_table ?? 0) > 0;
+
+  const res = startMechGestation({
+    mechKind,
+    hasMechGestator: hasGestatorBay,
+    resources: {
+      wood: s.resources.wood ?? 0,
+      stone: s.resources.stone ?? 0,
+      steel: s.resources.steel ?? 0,
+      component: s.resources.component ?? 0,
+    },
+    unlockedTech: Array.from(unlockedSet),
+    existingMechs: st.helperMechs,
+    activeJobs: st.gestationJobs,
+    currentDay: day,
+    nextSequenceId: st.helperMechs.length + st.gestationJobs.length + 1,
+  });
+
+  if (!res.ok || !res.job) {
+    return {
+      ok: false,
+      reason: res.reason ?? 'insufficient_resources',
+      mechKind,
+      steelSpent: 0,
+      componentSpent: 0,
+      job: null,
+      state: getLiveNorlandCourtState(s),
+    };
+  }
+
+  s.resources.steel = res.remainingResources.steel;
+  s.resources.component = res.remainingResources.component;
+  st.gestationJobs.push(res.job);
+  st.day = Math.max(st.day, day);
+
+  const spec = BIOTECH_MECH_SPECS[mechKind];
+  const headline = `Started gestating ${spec.name} (${res.debitedCost.steel} Steel, ${res.debitedCost.component} Components; ready in ${spec.gestationDays}d at ${spec.gestatorPowerDrawW}W).`;
+  st.chronicle = [...st.chronicle.slice(-5), headline];
+  setLiveNorlandCourtState(s, st);
+
+  recordNorlandCourtThoughtAndChronicle(s, {
+    title: `Biotech Mech Gestation: ${spec.name}`,
+    headline,
+    newsCategory: 'house',
+    plan: `norland_mech_gestate_${res.job.id}`,
+    aiCategory: 'building',
+    actorId: 'norland_court_chancellor',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Mechanitor',
+    situation: `Colony committed ${res.debitedCost.steel} Steel and ${res.debitedCost.component} Components to expand helper mech labor.`,
+    decision: `Gestate ${spec.name} (${st.helperMechs.length + st.gestationJobs.length}/${MAX_COLONY_HELPER_MECHS} mech cap)`,
+    outcome: spec.role,
+  });
+
+  return {
+    ok: true,
+    mechKind,
+    steelSpent: res.debitedCost.steel,
+    componentSpent: res.debitedCost.component,
+    job: res.job,
+    state: st,
+  };
+}
+
+/**
+ * Pure read-only summary of Wave 39 Live Norland Court & Biotech Helper Mechs.
+ */
+export function getLiveNorlandCourtSummary(s: GameState): LiveNorlandCourtSummary {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const st = getLiveNorlandCourtState(s);
+  const gridPowered = getColonyPower(s).powered;
+
+  let activeMandateCount = 0;
+  let expiredMandateCount = 0;
+  let totalEffBonus = 0;
+  for (const m of st.mandates) {
+    const ev = evaluateStewardMandate(m, day);
+    if (ev.active) {
+      activeMandateCount += 1;
+      totalEffBonus += ev.efficiencyBonus;
+    } else if (ev.expired) {
+      expiredMandateCount += 1;
+    }
+  }
+
+  let activeSchemerCount = 0;
+  let maxCoupPlotProgress = 0;
+  for (const n of st.nobles) {
+    if (n.isSchemer && !n.exposed) activeSchemerCount += 1;
+    if ((n.coupPlotProgress ?? 0) > maxCoupPlotProgress) {
+      maxCoupPlotProgress = n.coupPlotProgress ?? 0;
+    }
+  }
+
+  const atRiskBookCount = st.books.filter(
+    (b) => b.copies <= 0 && b.masteredByPawnIds.length <= 1
+  ).length;
+
+  const mechOut = getMechanizedFarmingOutput(
+    [],
+    st.helperMechs,
+    gridPowered,
+    s.resources.chemfuel ?? 0
+  );
+  const gestatingPowerW = gridPowered
+    ? st.gestationJobs.reduce((sum, j) => sum + j.powerDrawW, 0)
+    : 0;
+  const totalActiveMechs =
+    mechOut.activeAgrihands + mechOut.activeLifters + mechOut.activeConstructoids;
+
+  const headline = `Court: ${activeMandateCount} active mandate${activeMandateCount === 1 ? '' : 's'}, ${activeSchemerCount} schemer${activeSchemerCount === 1 ? '' : 's'} (max plot ${maxCoupPlotProgress}%), ${st.books.length} books (${st.lostDoctrines.length} lost) · Mechs: ${totalActiveMechs} active (${mechOut.activeAgrihands} Agrihand, ${mechOut.activeLifters} Lifter, ${mechOut.activeConstructoids} Constructoid), ${st.gestationJobs.length} gestating.`;
+
+  return {
+    day: st.day,
+    activeMandateCount,
+    expiredMandateCount,
+    stewardEfficiencyBonusPct: Math.round(totalEffBonus * 100),
+    nobleCount: st.nobles.length,
+    activeSchemerCount,
+    maxCoupPlotProgress,
+    bookCount: st.books.length,
+    atRiskBookCount,
+    lostDoctrinesCount: st.lostDoctrines.length,
+    gestatingMechCount: st.gestationJobs.length,
+    activeAgrihands: mechOut.activeAgrihands,
+    activeLifters: mechOut.activeLifters,
+    activeConstructoids: mechOut.activeConstructoids,
+    totalActiveMechs,
+    mechPowerDrawW: mechOut.totalPowerDrawW + gestatingPowerW,
+    gridPowered,
+    headline,
+  };
+}
+
+function applyLiveHelperMechLaborBonuses(
+  s: GameState,
+  mechs: readonly ActiveHelperMech[],
+  stepDays: number,
+  gridPowered: boolean
+): LiveMechLaborReport {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const out = getMechanizedFarmingOutput(
+    [],
+    mechs,
+    gridPowered,
+    s.resources.chemfuel ?? 0
+  );
+
+  if (!gridPowered || stepDays <= 0) {
+    return {
+      day,
+      powered: gridPowered,
+      activeAgrihands: 0,
+      activeLifters: 0,
+      activeConstructoids: 0,
+      rawFoodHarvested: 0,
+      haulTrips: 0,
+      groundItemsHauled: 0,
+      structuresRepaired: 0,
+      buildWorkApplied: 0,
+      powerDrawW: out.totalPowerDrawW,
+    };
+  }
+
+  let rawFoodHarvested = 0;
+  if (out.activeAgrihands > 0) {
+    // Advance growing crops deterministically and credit autonomous Agrihand harvest yield
+    const cropBoost = Math.min(0.35, 0.08 * out.activeAgrihands * stepDays);
+    for (let y = 0; y < s.height; y++) {
+      const row = s.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < s.width; x++) {
+        const t = row[x];
+        if (t?.crop && t.cropGrowth > 0 && t.cropGrowth < 1) {
+          t.cropGrowth = Math.min(1, Math.round((t.cropGrowth + cropBoost) * 1000) / 1000);
+        }
+      }
+    }
+    rawFoodHarvested = Math.min(30, out.activeAgrihands * 3 * stepDays);
+    s.resources.raw_food = (s.resources.raw_food ?? 0) + rawFoodHarvested;
+  }
+
+  let groundItemsHauled = 0;
+  const haulTrips = out.lifterHaulTripsPerDay * stepDays;
+  if (out.activeLifters > 0) {
+    // Sweep loose ground items into stockpiles deterministically
+    const maxItemsToHaul = out.activeLifters * 2 * stepDays;
+    if (Array.isArray(s.groundItems) && s.groundItems.length > 0) {
+      const remaining: typeof s.groundItems = [];
+      for (const item of s.groundItems) {
+        if (
+          groundItemsHauled < maxItemsToHaul &&
+          item &&
+          typeof item.amount === 'number' &&
+          item.amount > 0 &&
+          typeof item.type === 'string' &&
+          item.type in s.resources
+        ) {
+          const resKey = item.type as keyof typeof s.resources;
+          const currentVal = s.resources[resKey];
+          if (typeof currentVal === 'number') {
+            (s.resources as unknown as Record<string, number>)[resKey] =
+              currentVal + item.amount;
+            groundItemsHauled += 1;
+            continue;
+          }
+        }
+        remaining.push(item);
+      }
+      s.groundItems = remaining;
+    }
+  }
+
+  let structuresRepaired = 0;
+  let buildWorkApplied = 0;
+  if (out.activeConstructoids > 0) {
+    let repairBudget = out.constructoidWorkPerDay * stepDays;
+    for (let y = 0; y < s.height && repairBudget > 0; y++) {
+      const row = s.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < s.width && repairBudget > 0; x++) {
+        const stObj = row[x]?.structure;
+        if (stObj && stObj.hp > 0 && stObj.hp < stObj.maxHp) {
+          const heal = Math.min(repairBudget, stObj.maxHp - stObj.hp);
+          stObj.hp = Math.min(stObj.maxHp, stObj.hp + heal);
+          repairBudget -= heal;
+          buildWorkApplied += heal;
+          structuresRepaired += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    day,
+    powered: true,
+    activeAgrihands: out.activeAgrihands,
+    activeLifters: out.activeLifters,
+    activeConstructoids: out.activeConstructoids,
+    rawFoodHarvested,
+    haulTrips,
+    groundItemsHauled,
+    structuresRepaired,
+    buildWorkApplied,
+    powerDrawW: out.totalPowerDrawW,
+  };
+}
+
+function stepLiveWave39NorlandCourtDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.norlandCourt || aug.wave39NorlandCourt);
+
+  // Strictly lazy-initialize on Day 10+ (or when explicitly activated via wrappers);
+  // Day 1-9 saves & tests stay 100% untouched.
+  if (day < NORLAND_COURT_START_DAY && !isPersisted) {
+    return;
+  }
+
+  let st = getLiveNorlandCourtState(s);
+
+  // First-time lazy initialization on Day 10+
+  if (!isPersisted) {
+    st = { ...cloneLiveNorlandCourtState(st), day };
+    setLiveNorlandCourtState(s, st);
+    const summary = getLiveNorlandCourtSummary(s);
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: 'Norland Court & Mech Bay Chartered',
+      headline: `Day ${day}: ${summary.headline}`,
+      newsCategory: 'house',
+      plan: 'norland_court_init',
+      aiCategory: 'diplomacy',
+      actorId: 'norland_court_chancellor',
+      actorName: resolveCurrentMayor(s).name ?? 'Court Chancellor',
+      situation: 'Colony matured into an organized court with 3-day steward mandates, physical knowledge books, and a biotech mech bay.',
+      decision: 'Charter Noble Steward mandates, register archive volumes, and prepare Biotech Mech Gestator',
+      outcome: summary.headline,
+    });
+    return;
+  }
+
+  if (day <= st.day) {
+    return;
+  }
+
+  const prevDay = st.day;
+  const stepDays = day - prevDay;
+  const next = cloneLiveNorlandCourtState(st);
+  const gridPowered = getColonyPower(s).powered;
+  const chancellorName = resolveCurrentMayor(s).name ?? 'Court Chancellor';
+  let emittedEvent = false;
+
+  // 1. Check sole-master mortal Knowledge Book loss on newly deceased colonists
+  const deadProcessed = new Set(next.processedDeadPawnIds);
+  const mortalLossEvents: MortalKnowledgeLossEvent[] = [];
+  for (const pawn of s.pawns) {
+    if (pawn.faction === 'colony' && pawn.dead && !deadProcessed.has(pawn.id)) {
+      deadProcessed.add(pawn.id);
+      next.processedDeadPawnIds.push(pawn.id);
+      const lossRes = onScholarDeathCheckKnowledgeLoss(next.books, pawn.id);
+      for (const docId of lossRes.lostDoctrines) {
+        if (!next.lostDoctrines.includes(docId)) {
+          next.lostDoctrines.push(docId);
+        }
+      }
+      for (const ev of lossRes.events) {
+        mortalLossEvents.push(ev);
+      }
+    }
+  }
+
+  if (mortalLossEvents.length > 0) {
+    emittedEvent = true;
+    const first = mortalLossEvents[0];
+    next.chronicle = [...next.chronicle.slice(-5), first.chronicleLine];
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: `Mortal Knowledge Lost: ${first.title}`,
+      headline: `${first.chronicleLine}${mortalLossEvents.length > 1 ? ` (+${mortalLossEvents.length - 1} more doctrine lost)` : ''}`,
+      newsCategory: 'ring',
+      plan: `norland_mortal_loss_${first.bookId}_d${day}`,
+      aiCategory: 'research',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: `Sole living scholar holding "${first.title}" perished with 0 physical backup copies in the archive.`,
+      decision: 'Record doctrine loss and prioritize transcribing remaining single-copy books',
+      outcome: `Colony lost operational access to ${first.doctrineId.replace(/_/g, ' ')}.`,
+    });
+  }
+
+  // 2. Tick 3-day Steward Mandates and detect newly expired mandates
+  const newlyExpiredMandates: StewardMandateEvaluation[] = [];
+  for (const m of next.mandates) {
+    const prevEval = evaluateStewardMandate(m, prevDay);
+    const curEval = evaluateStewardMandate(m, day);
+    if (curEval.expired && !prevEval.expired) {
+      newlyExpiredMandates.push(curEval);
+    }
+  }
+  if (newlyExpiredMandates.length > 0) {
+    emittedEvent = true;
+    const first = newlyExpiredMandates[0];
+    const stewardName =
+      s.pawns.find((p) => p.id === first.stewardId)?.name ??
+      next.nobles.find((n) => n.nobleId === first.stewardId)?.name ??
+      first.stewardId;
+    const line = `${stewardName}'s 3-day Steward Mandate expired on Day ${day}; workshop +${Math.round(STEWARD_EFFICIENCY_BONUS * 100)}% bonus paused until renewed.`;
+    next.chronicle = [...next.chronicle.slice(-5), line];
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: `Steward Mandate Expired: ${stewardName}`,
+      headline: line,
+      newsCategory: 'house',
+      plan: `norland_mandate_exp_${first.stewardId}_d${day}`,
+      aiCategory: 'economy',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: `${stewardName}'s 3-day mandate overseeing ${first.assignedBuildingCount} buildings lapsed.`,
+      decision: `Flag ${stewardName} for mandate renewal (${LIVE_STEWARD_MANDATE_RENEWAL_SILVER_COST} Silver)`,
+      outcome: 'Steward efficiency bonus awaits renewal.',
+    });
+  }
+
+  // 3. Evaluate Noble Schemer intrigue, real personalSilver bribes & coup challenges
+  let latestBribeLine: string | null = null;
+  let latestCoupLine: string | null = null;
+  let latestNewSchemerLine: string | null = null;
+  for (let d = prevDay + 1; d <= day; d++) {
+    const intrigueRes = stepNobleCourtIntrigue(next.nobles, d, next.seed, { vigilance: 0 });
+    if (intrigueRes.coupChallenges.length > 0) {
+      latestCoupLine = intrigueRes.coupChallenges[0].chronicleLine;
+    } else if (intrigueRes.bribes.length > 0) {
+      latestBribeLine = intrigueRes.bribes[0].chronicleLine;
+    } else if (intrigueRes.newSchemerIds.length > 0) {
+      latestNewSchemerLine =
+        intrigueRes.chronicleLines.find((l) => l.includes('scheming')) ?? null;
+    }
+  }
+
+  if (latestCoupLine) {
+    emittedEvent = true;
+    next.chronicle = [...next.chronicle.slice(-5), latestCoupLine];
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: 'Court Coup Challenge!',
+      headline: latestCoupLine,
+      newsCategory: 'ring',
+      plan: `norland_coup_d${day}`,
+      aiCategory: 'defense',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: 'A scheming noble reached 100% coup plot progress through paid faction bribes.',
+      decision: 'Sound court alarm and mobilize counter-plot action immediately',
+      outcome: latestCoupLine,
+    });
+  } else if (latestBribeLine || latestNewSchemerLine) {
+    emittedEvent = true;
+    const line = latestBribeLine ?? latestNewSchemerLine!;
+    next.chronicle = [...next.chronicle.slice(-5), line];
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: latestBribeLine ? 'Court Bribery Detected' : 'Noble Turned Schemer',
+      headline: line,
+      newsCategory: 'ring',
+      plan: `norland_intrigue_d${day}`,
+      aiCategory: 'diplomacy',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: 'Noble jealousy and ambition are fueling covert court intrigue.',
+      decision: `Monitor schemer plot or counter for ${LIVE_COUNTER_PLOT_SILVER_COST} Silver`,
+      outcome: line,
+    });
+  }
+
+  // 4. Advance Biotech Helper Mech gestation & apply active Helper Mech labor bonuses
+  const gestRes = stepMechGestation(next.gestationJobs, stepDays, gridPowered, day);
+  next.gestationJobs = gestRes.remainingJobs;
+  if (gestRes.completedMechs.length > 0) {
+    for (const mech of gestRes.completedMechs) {
+      if (next.helperMechs.length < MAX_COLONY_HELPER_MECHS) {
+        next.helperMechs.push(mech);
+      }
+    }
+    emittedEvent = true;
+    const first = gestRes.completedMechs[0];
+    const spec = BIOTECH_MECH_SPECS[first.kind];
+    const line = `${spec.name} completed gestation on Day ${day} and entered active colony duty (${next.helperMechs.length}/${MAX_COLONY_HELPER_MECHS} mechs).`;
+    next.chronicle = [...next.chronicle.slice(-5), line];
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: `Helper Mech Online: ${spec.name}`,
+      headline: line,
+      newsCategory: 'house',
+      plan: `norland_mech_ready_${first.id}`,
+      aiCategory: 'building',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: `${spec.name} finished multi-day gestation under grid power.`,
+      decision: `Deploy ${spec.name} to autonomous colony labor`,
+      outcome: spec.role,
+    });
+  }
+
+  const laborReport = applyLiveHelperMechLaborBonuses(s, next.helperMechs, stepDays, gridPowered);
+  next.totalMechRawFoodHarvested += laborReport.rawFoodHarvested;
+  next.totalMechHaulTrips += laborReport.haulTrips;
+  next.totalMechBuildWork += laborReport.buildWorkApplied;
+
+  next.day = day;
+  setLiveNorlandCourtState(s, next);
+
+  if (
+    !emittedEvent &&
+    (laborReport.rawFoodHarvested > 0 ||
+      laborReport.groundItemsHauled > 0 ||
+      laborReport.structuresRepaired > 0)
+  ) {
+    emittedEvent = true;
+    const line = `Day ${day} Helper Mechs: +${laborReport.rawFoodHarvested} raw food (${laborReport.activeAgrihands} Agrihand), ${laborReport.haulTrips} haul trips (${laborReport.activeLifters} Lifter), ${laborReport.buildWorkApplied} repair work across ${laborReport.structuresRepaired} structure${laborReport.structuresRepaired === 1 ? '' : 's'} (${laborReport.activeConstructoids} Constructoid).`;
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: 'Biotech Helper Mech Shift Report',
+      headline: line,
+      newsCategory: 'house',
+      plan: `norland_mech_labor_d${day}`,
+      aiCategory: 'economy',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: `Active helper mechs operated on powered grid (${laborReport.powerDrawW}W).`,
+      decision: 'Apply daily Agrihand, Lifter, and Constructoid colony labor output',
+      outcome: line,
+    });
+  } else if (!emittedEvent && day % 5 === 0) {
+    const summary = getLiveNorlandCourtSummary(s);
+    recordNorlandCourtThoughtAndChronicle(s, {
+      title: 'Norland Court & Mech Bay Digest',
+      headline: `Day ${day}: ${summary.headline}`,
+      newsCategory: 'house',
+      plan: `norland_court_digest_d${day}`,
+      aiCategory: 'diplomacy',
+      actorId: 'norland_court_chancellor',
+      actorName: chancellorName,
+      situation: 'Periodic noble court stability, archive preservation, and mech bay audit.',
+      decision: 'Publish plain-English Norland Court & Helper Mech readiness digest',
+      outcome: summary.headline,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -9717,6 +11267,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5k. Wave 38 Track 1: Day-12+ Live Anomaly (Void Monolith & Containment) + Odyssey (Gravship)
   //     (Bioferrite harvest, Dark Research study, blackout-sensitive Escape Risk, Gravship settlement)
   stepLiveWave38AnomalyOdysseyDaily(s);
+
+  // 5l. Wave 39 Track 1: Day-10+ Live Norland Court (Noble Stewards, Schemer Coups,
+  //     Physical Knowledge Books) & Biotech Helper Mechs (Agrihand, Lifter, Constructoid)
+  stepLiveWave39NorlandCourtDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

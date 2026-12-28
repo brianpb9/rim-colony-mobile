@@ -45,6 +45,26 @@ import {
   type ArmorInstance,
   type ShieldBeltInstance,
 } from './systems/rimworldWeaponsArmor';
+import {
+  buildStructure,
+  checkPlacementClearance,
+  COMFORT_LINK_RADIUS,
+  deserializeStructuresTempState,
+  evaluateBedComfortAndLinks,
+  PASSIVE_COOLER_FUEL_WOOD,
+  refuelPassiveCooler,
+  serializeStructuresTempState,
+  STRUCTURE_CATALOG,
+  STRUCTURES_TEMP_SAVE_VERSION,
+  type CompactStructuresTempSave,
+  type ResourceStockpile,
+  type StructureId,
+  type StructuresTempState,
+} from './systems/rimworldStructuresTemp';
+import {
+  DEEP_TECH_BY_ID,
+  normalizeUnlockedTechs,
+} from './systems/deepTechTree';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import {
@@ -116,7 +136,17 @@ export interface AutoSupplyQuota {
   seeking: boolean;
 }
 
-type Industry={version:1;paused?:boolean;site?:Site;quotas?:Partial<Record<AutoQuotaId,QuotaOverride>>};
+export type AutoBiotechHelperMechKind = 'agrihand' | 'lifter' | 'constructoid';
+
+export interface AutoBiotechHelperMech {
+  id: string;
+  kind: AutoBiotechHelperMechKind;
+  name: string;
+  gestatedDay: number;
+  active: boolean;
+}
+
+type Industry={version:1;paused?:boolean;site?:Site;quotas?:Partial<Record<AutoQuotaId,QuotaOverride>>;helperMechs?:AutoBiotechHelperMech[]};
 declare module './types' {
   interface GameState { autoIndustry?:Industry }
 }
@@ -132,6 +162,8 @@ const machineArtBenchCooldown=new WeakMap<GameState,number>();
 const generatorRefuelCooldown=new WeakMap<GameState,number>();
 const powerLoadShedCooldown=new WeakMap<GameState,number>();
 const powerArmorCooldown=new WeakMap<GameState,number>();
+const structuresColdChainCooldown=new WeakMap<GameState,number>();
+const biotechMechCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -174,6 +206,8 @@ export function releaseIndustry(s:GameState) {
   generatorRefuelCooldown.delete(s);
   powerLoadShedCooldown.delete(s);
   powerArmorCooldown.delete(s);
+  structuresColdChainCooldown.delete(s);
+  biotechMechCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -1743,6 +1777,476 @@ export function stepAutonomousPowerArmor(s: GameState): AutoPowerArmorResult {
   return { acted: false, reason: 'nothing_needed_or_buffered' };
 }
 
+// ── WAVE 39 TRACK 4: AUTOPILOT STRUCTURES/COLD-CHAIN & BIOTECH HELPER MECHS ──
+
+export const AUTO_COLD_MECHS_MIN_DAY = 10;
+export const AUTO_COLD_MECHS_STEEL_RESERVE = 45;
+export const AUTO_COLD_MECHS_WOOD_RESERVE = 60;
+export const AUTO_COLD_MECHS_COMPONENT_RESERVE = 4;
+export const AUTO_PASSIVE_COOLER_REFUEL_THRESHOLD = 15;
+export const AUTO_MAX_AUTODOORS = 2;
+export const AUTO_STRUCTURES_COOLDOWN_SEC = 28;
+export const AUTO_BIOTECH_MECH_COOLDOWN_SEC = 36;
+export const AUTO_BIOTECH_MECH_CAP = 3;
+export const AUTO_BIOTECH_MECH_STEEL_COST = 55;
+export const AUTO_BIOTECH_MECH_COMPONENT_COST = 4;
+
+export const AUTO_BIOTECH_MECH_ORDER: readonly AutoBiotechHelperMechKind[] = [
+  'agrihand',
+  'lifter',
+  'constructoid',
+] as const;
+
+const AUTO_BIOTECH_MECH_LABELS: Readonly<Record<AutoBiotechHelperMechKind, string>> = {
+  agrihand: 'Agrihand Helper Mech',
+  lifter: 'Lifter Helper Mech',
+  constructoid: 'Constructoid Helper Mech',
+};
+
+export interface AutoStructuresColdChainResult {
+  acted: boolean;
+  kind?: 'refuel_passive_cooler' | 'build_comfort_furniture' | 'build_autodoor';
+  structureId?: StructureId;
+  uid?: string;
+  woodSpent?: number;
+  steelSpent?: number;
+  componentSpent?: number;
+  reason?: string;
+}
+
+export interface AutoBiotechMechResult {
+  acted: boolean;
+  kind?: 'gestate_helper_mech';
+  mechKind?: AutoBiotechHelperMechKind;
+  mech?: AutoBiotechHelperMech;
+  steelSpent?: number;
+  componentSpent?: number;
+  totalMechs?: number;
+  reason?: string;
+}
+
+type Wave39StructuresAugmented = GameState & {
+  livingExpansion?: {
+    structuresTemp?: CompactStructuresTempSave;
+    norlandCourt?: { helperMechs?: ReadonlyArray<{ id?: string; kind?: string }> };
+    helperMechs?: ReadonlyArray<{ id?: string; kind?: string }>;
+    [key: string]: unknown;
+  };
+  wave36StructuresTemp?: CompactStructuresTempSave;
+};
+
+/** Pure read-only accessor for compact Structures/Temp state on GameState (direct standalone deserialization). */
+export function getAutoStructuresTempState(s: GameState): StructuresTempState | null {
+  const aug = s as Wave39StructuresAugmented;
+  const persisted = aug.livingExpansion?.structuresTemp ?? aug.wave36StructuresTemp;
+  if (!persisted || typeof persisted !== 'object' || persisted.v !== STRUCTURES_TEMP_SAVE_VERSION) {
+    return null;
+  }
+  return deserializeStructuresTempState(persisted);
+}
+
+/** Persists a StructuresTempState compactly into livingExpansion.structuresTemp (and mirror if present). */
+export function setAutoStructuresTempState(
+  s: GameState,
+  next: StructuresTempState
+): StructuresTempState {
+  const aug = s as Wave39StructuresAugmented;
+  const compact = serializeStructuresTempState(next);
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.structuresTemp = compact;
+  if (aug.wave36StructuresTemp !== undefined) {
+    aug.wave36StructuresTemp = compact;
+  }
+  return next;
+}
+
+/** Pure read-only accessor for Autopilot-gestated Biotech Helper Mechs. */
+export function getAutoBiotechHelperMechs(s: GameState): readonly AutoBiotechHelperMech[] {
+  return s.autoIndustry?.helperMechs ?? [];
+}
+
+function collectAllColonyHelperMechs(s: GameState): Array<{ id: string; kind: AutoBiotechHelperMechKind }> {
+  const seen = new Set<string>();
+  const list: Array<{ id: string; kind: AutoBiotechHelperMechKind }> = [];
+  const pushEntry = (id: unknown, kind: unknown) => {
+    if (
+      typeof id === 'string' &&
+      !seen.has(id) &&
+      (kind === 'agrihand' || kind === 'lifter' || kind === 'constructoid')
+    ) {
+      seen.add(id);
+      list.push({ id, kind });
+    }
+  };
+  for (const m of s.autoIndustry?.helperMechs ?? []) {
+    pushEntry(m.id, m.kind);
+  }
+  const aug = s as Wave39StructuresAugmented;
+  for (const m of aug.livingExpansion?.norlandCourt?.helperMechs ?? []) {
+    pushEntry(m?.id, m?.kind);
+  }
+  for (const m of aug.livingExpansion?.helperMechs ?? []) {
+    pushEntry(m?.id, m?.kind);
+  }
+  return list;
+}
+
+function findDeterministicClearSpotNear(
+  id: StructureId,
+  anchorX: number,
+  anchorY: number,
+  maxRadius: number,
+  st: StructuresTempState
+): { x: number; y: number } | null {
+  const candidates: Array<{ x: number; y: number; distSq: number }> = [];
+  for (let dy = -maxRadius; dy <= maxRadius; dy++) {
+    for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+      const distSq = dx * dx + dy * dy;
+      if (distSq === 0 || distSq > maxRadius * maxRadius) continue;
+      const cx = anchorX + dx;
+      const cy = anchorY + dy;
+      if (cx < 0 || cy < 0) continue;
+      candidates.push({ x: cx, y: cy, distSq });
+    }
+  }
+  candidates.sort((a, b) => a.distSq - b.distSq || a.y - b.y || a.x - b.x);
+  for (const c of candidates) {
+    if (checkPlacementClearance(id, c.x, c.y, st).ok) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
+function findDeterministicClearGridSpot(
+  id: StructureId,
+  originX: number,
+  originY: number,
+  span: number,
+  st: StructuresTempState
+): { x: number; y: number } | null {
+  for (let dy = 0; dy <= span; dy++) {
+    for (let dx = 0; dx <= span; dx++) {
+      const cx = originX + dx;
+      const cy = originY + dy;
+      if (checkPlacementClearance(id, cx, cy, st).ok) {
+        return { x: cx, y: cy };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Wave 39 Track 4 — Autonomous Structures & Cold-Chain Care:
+ * Strictly gated to Day 10+ with conservative shields (`wood >= 60`, `steel >= 45`,
+ * `component >= 4`, `weaponQueue.length === 0`) so Day 1–9, Suite 61, Suite 64,
+ * Suite 110, Suite 229, and Suite 278 stay 100% untouched.
+ * 1. Auto-refuels low `passive_cooler` units (`fuelWood <= 15`) when `wood >= 60`.
+ * 2. Auto-builds bedroom comfort (`end_table` -> `dresser`) when wood surplus keeps `>= 60` reserve.
+ * 3. Auto-builds powered `autodoor` upgrades (capped at 2) when `electricity` is unlocked,
+ *    grid is powered, and real Steel/Component/Wood reserves remain intact after debit.
+ */
+export function stepAutonomousStructuresColdChain(s: GameState): AutoStructuresColdChainResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_COLD_MECHS_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (!permitted(s) || unsafe(s)) {
+    return { acted: false, reason: 'not_permitted_or_unsafe' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+  const hasCapableCrew = s.pawns.some(
+    (p) => local(p) && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (!hasCapableCrew) {
+    return { acted: false, reason: 'no_actor' };
+  }
+  if (s.gameTime < (structuresColdChainCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'cooldown' };
+  }
+
+  const st = getAutoStructuresTempState(s);
+  if (!st) {
+    return { acted: false, reason: 'no_structures_state' };
+  }
+
+  const availWood = Math.floor(s.resources.wood ?? 0);
+  const availSteel = Math.floor(s.resources.steel ?? 0);
+  const availComp = Math.floor(s.resources.component ?? 0);
+  const woodFloor = Math.max(AUTO_COLD_MECHS_WOOD_RESERVE, s.autonomy!.policy.reserve);
+
+  // 1. Auto-refuel low passive_cooler units when wood >= 60 (real wood debit, zero freebies)
+  if (availWood >= AUTO_COLD_MECHS_WOOD_RESERVE) {
+    const lowCoolers = st.placements
+      .filter(
+        (p) =>
+          p.id === 'passive_cooler' &&
+          p.hp > 0 &&
+          p.fuelWood <= AUTO_PASSIVE_COOLER_REFUEL_THRESHOLD &&
+          p.fuelWood < PASSIVE_COOLER_FUEL_WOOD
+      )
+      .sort((a, b) => a.fuelWood - b.fuelWood || a.uid.localeCompare(b.uid));
+
+    if (lowCoolers.length > 0) {
+      const target = lowCoolers[0];
+      const refuelRes = refuelPassiveCooler(st, target.uid, { wood: availWood });
+      if (refuelRes.ok && refuelRes.woodUsed > 0 && availWood >= refuelRes.woodUsed) {
+        s.resources.wood = Math.max(0, s.resources.wood - refuelRes.woodUsed);
+        setAutoStructuresTempState(s, refuelRes.state);
+        structuresColdChainCooldown.set(s, s.gameTime + AUTO_STRUCTURES_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'refuel_passive_cooler',
+          structureId: 'passive_cooler',
+          uid: target.uid,
+          woodSpent: refuelRes.woodUsed,
+        };
+      }
+    }
+  }
+
+  const gridPowered = getColonyPower(s).powered;
+  const buildPool: ResourceStockpile = {
+    wood: availWood,
+    steel: availSteel,
+    stone: Math.floor(s.resources.stone ?? 0),
+    cloth: Math.floor(s.wardrobe?.cloth ?? 0),
+    component: availComp,
+  };
+
+  // 2. Auto-build bedroom comfort furniture (end_table / dresser) when wood surplus keeps >= 60 reserve
+  const intactBeds = st.placements
+    .filter((p) => p.hp > 0 && Boolean(STRUCTURE_CATALOG[p.id].isBed))
+    .sort((a, b) => a.uid.localeCompare(b.uid));
+
+  const tryBuildComfortItem = (
+    itemId: 'end_table' | 'dresser',
+    roomId: string | null,
+    anchor?: { x: number; y: number }
+  ): AutoStructuresColdChainResult | null => {
+    const woodCost = STRUCTURE_CATALOG[itemId].buildCost.wood ?? 0;
+    if (availWood - woodCost < woodFloor) return null;
+    const spot = anchor
+      ? findDeterministicClearSpotNear(itemId, anchor.x, anchor.y, COMFORT_LINK_RADIUS, st)
+      : findDeterministicClearGridSpot(itemId, 4, 4, 8, st);
+    if (!spot) return null;
+    const built = buildStructure(st, buildPool, {
+      id: itemId,
+      x: spot.x,
+      y: spot.y,
+      roomId,
+      unlockedTechs: s.research.unlocked,
+    });
+    if (!built.ok || !built.placed) return null;
+    s.resources.wood = Math.max(0, s.resources.wood - woodCost);
+    setAutoStructuresTempState(s, built.state);
+    structuresColdChainCooldown.set(s, s.gameTime + AUTO_STRUCTURES_COOLDOWN_SEC);
+    return {
+      acted: true,
+      kind: 'build_comfort_furniture',
+      structureId: itemId,
+      uid: built.placed.uid,
+      woodSpent: woodCost,
+    };
+  };
+
+  for (const bed of intactBeds) {
+    const report = evaluateBedComfortAndLinks(bed.uid, st, { gridPowered });
+    if (!report) continue;
+    if (!report.linkedEndTableUid) {
+      const res = tryBuildComfortItem('end_table', bed.roomId, { x: bed.x, y: bed.y });
+      if (res) return res;
+    }
+    if (!report.linkedDresserUid) {
+      const res = tryBuildComfortItem('dresser', bed.roomId, { x: bed.x, y: bed.y });
+      if (res) return res;
+    }
+  }
+
+  // Fallback for a Barracks room with no bed placements yet: add at most 1 end_table and 1 dresser
+  if (intactBeds.length === 0) {
+    const barracks = st.rooms.find((rm) => rm.id === 'barracks') ?? st.rooms[0];
+    if (barracks) {
+      const hasEndTable = st.placements.some(
+        (p) => p.hp > 0 && p.id === 'end_table' && p.roomId === barracks.id
+      );
+      if (!hasEndTable) {
+        const res = tryBuildComfortItem('end_table', barracks.id);
+        if (res) return res;
+      }
+      const hasDresser = st.placements.some(
+        (p) => p.hp > 0 && p.id === 'dresser' && p.roomId === barracks.id
+      );
+      if (!hasDresser) {
+        const res = tryBuildComfortItem('dresser', barracks.id);
+        if (res) return res;
+      }
+    }
+  }
+
+  // 3. Auto-build powered Autodoor upgrades (capped at 2) when electricity unlocked & conservative shields hold
+  const unlocked = normalizeUnlockedTechs(s.research.unlocked);
+  const autodoorCount = st.placements.filter((p) => p.hp > 0 && p.id === 'autodoor').length;
+  const autodoorCost = STRUCTURE_CATALOG.autodoor.buildCost;
+  const autoSteelCost = autodoorCost.steel ?? 40;
+  const autoCompCost = autodoorCost.component ?? 2;
+  const steelFloor = Math.max(
+    AUTO_COLD_MECHS_STEEL_RESERVE,
+    computeWeaponForgeSteelShield(s).baseReserve
+  );
+
+  if (
+    unlocked.has('electricity') &&
+    gridPowered &&
+    autodoorCount < AUTO_MAX_AUTODOORS &&
+    availWood >= woodFloor &&
+    availSteel - autoSteelCost >= steelFloor &&
+    availComp - autoCompCost >= AUTO_COLD_MECHS_COMPONENT_RESERVE
+  ) {
+    const spot = findDeterministicClearGridSpot('autodoor', 10, 10, 8, st);
+    if (spot) {
+      const targetRoomId =
+        st.rooms.find((rm) => rm.id === 'barracks')?.id ??
+        st.rooms.find((rm) => rm.id === 'freezer')?.id ??
+        st.rooms[0]?.id ??
+        null;
+      const built = buildStructure(st, buildPool, {
+        id: 'autodoor',
+        x: spot.x,
+        y: spot.y,
+        roomId: targetRoomId,
+        unlockedTechs: s.research.unlocked,
+      });
+      if (built.ok && built.placed) {
+        s.resources.steel = Math.max(0, s.resources.steel - autoSteelCost);
+        s.resources.component = Math.max(0, (s.resources.component ?? 0) - autoCompCost);
+        setAutoStructuresTempState(s, built.state);
+        structuresColdChainCooldown.set(s, s.gameTime + AUTO_STRUCTURES_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'build_autodoor',
+          structureId: 'autodoor',
+          uid: built.placed.uid,
+          steelSpent: autoSteelCost,
+          componentSpent: autoCompCost,
+        };
+      }
+    }
+  }
+
+  return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
+/**
+ * Wave 39 Track 4 — Autonomous Biotech Helper Mech Gestation:
+ * Strictly gated to Day 10+ with conservative shields (`steel >= 45`, `wood >= 60`,
+ * `component >= 4`, `weaponQueue.length === 0`) and `biotech_gestation` tech from `deepTechTree.ts`.
+ * Gestates helper mechs in strict progression `agrihand` -> `lifter` -> `constructoid`,
+ * capped at 3 total, paying real Steel (55) & Components (4) with zero freebies.
+ */
+export function stepAutonomousBiotechMechs(s: GameState): AutoBiotechMechResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_COLD_MECHS_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (!permitted(s) || unsafe(s)) {
+    return { acted: false, reason: 'not_permitted_or_unsafe' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+  const hasCapableCrew = s.pawns.some(
+    (p) => local(p) && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (!hasCapableCrew) {
+    return { acted: false, reason: 'no_actor' };
+  }
+  if (s.gameTime < (biotechMechCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'cooldown' };
+  }
+
+  const unlocked = normalizeUnlockedTechs(s.research.unlocked);
+  if (!DEEP_TECH_BY_ID.biotech_gestation || !unlocked.has('biotech_gestation')) {
+    return { acted: false, reason: 'missing_tech' };
+  }
+  if (!getColonyPower(s).powered) {
+    return { acted: false, reason: 'unpowered' };
+  }
+
+  const existing = collectAllColonyHelperMechs(s);
+  if (existing.length >= AUTO_BIOTECH_MECH_CAP) {
+    return { acted: false, reason: 'mech_cap_reached' };
+  }
+
+  const availWood = Math.floor(s.resources.wood ?? 0);
+  const availSteel = Math.floor(s.resources.steel ?? 0);
+  const availComp = Math.floor(s.resources.component ?? 0);
+  const woodFloor = Math.max(AUTO_COLD_MECHS_WOOD_RESERVE, s.autonomy!.policy.reserve);
+  const steelFloor = Math.max(
+    AUTO_COLD_MECHS_STEEL_RESERVE,
+    computeWeaponForgeSteelShield(s).baseReserve
+  );
+
+  if (
+    availWood < woodFloor ||
+    availSteel - AUTO_BIOTECH_MECH_STEEL_COST < steelFloor ||
+    availComp - AUTO_BIOTECH_MECH_COMPONENT_COST < AUTO_COLD_MECHS_COMPONENT_RESERVE
+  ) {
+    return { acted: false, reason: 'resource_shield' };
+  }
+
+  // Deterministic progression: agrihand -> lifter -> constructoid
+  const ownedKinds = new Set(existing.map((m) => m.kind));
+  const nextKind: AutoBiotechHelperMechKind =
+    AUTO_BIOTECH_MECH_ORDER.find((k) => !ownedKinds.has(k)) ??
+    AUTO_BIOTECH_MECH_ORDER[existing.length % AUTO_BIOTECH_MECH_ORDER.length];
+
+  // Atomic real resource debit (zero freebies)
+  s.resources.steel = Math.max(0, s.resources.steel - AUTO_BIOTECH_MECH_STEEL_COST);
+  s.resources.component = Math.max(0, (s.resources.component ?? 0) - AUTO_BIOTECH_MECH_COMPONENT_COST);
+
+  const ind = ensureIndustryRecord(s);
+  const nextList = [...(ind.helperMechs ?? [])];
+  const dayInt = Math.max(1, Math.floor(s.day));
+  const seq = existing.length + 1;
+  const mech: AutoBiotechHelperMech = {
+    id: `mech_${nextKind}_d${dayInt}_${seq}`,
+    kind: nextKind,
+    name: AUTO_BIOTECH_MECH_LABELS[nextKind],
+    gestatedDay: dayInt,
+    active: true,
+  };
+  nextList.push(mech);
+  ind.helperMechs = nextList;
+
+  biotechMechCooldown.set(s, s.gameTime + AUTO_BIOTECH_MECH_COOLDOWN_SEC);
+
+  return {
+    acted: true,
+    kind: 'gestate_helper_mech',
+    mechKind: nextKind,
+    mech,
+    steelSpent: AUTO_BIOTECH_MECH_STEEL_COST,
+    componentSpent: AUTO_BIOTECH_MECH_COMPONENT_COST,
+    totalMechs: existing.length + 1,
+  };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -1810,6 +2314,18 @@ export function stepAutoIndustry(s:GameState) {
         : powerArmor.kind==='craft_armor'
           ? `Crafted and fitted ${itemName} for colony defense.`
           : `Fitted stockpiled ${itemName} onto colonist.`;
+  }
+  const coldChain=stepAutonomousStructuresColdChain(s);
+  if(coldChain.acted){
+    r.note=coldChain.kind==='refuel_passive_cooler'
+      ? `Refueled Passive Cooler with ${coldChain.woodSpent ?? 0} wood.`
+      : coldChain.kind==='build_autodoor'
+        ? 'Upgraded colony doorway with a powered Autodoor.'
+        : `Built ${coldChain.structureId==='dresser'?'Dresser':'End Table'} to boost bedroom comfort.`;
+  }
+  const biotechMech=stepAutonomousBiotechMechs(s);
+  if(biotechMech.acted && biotechMech.mech){
+    r.note=`Gestated ${biotechMech.mech.name} (${biotechMech.totalMechs}/${AUTO_BIOTECH_MECH_CAP}).`;
   }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
   // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).
@@ -1883,6 +2399,7 @@ export function stepAutoIndustry(s:GameState) {
     choice:'Sewing table',text:'Set aside '+cost.wood+' wood and '+cost.steel+' steel for a sewing table.',
     why,alternative:'Keep the materials in storage.',next:kitPatterns[kind].name+' for '+person.name+'.',...pt});
   const existingQuotas=s.autoIndustry?.quotas;
-  s.autoIndustry={version:1,site:{...pt,decision},...(existingQuotas?{quotas:existingQuotas}:{})};
+  const existingMechs=s.autoIndustry?.helperMechs;
+  s.autoIndustry={version:1,site:{...pt,decision},...(existingQuotas?{quotas:existingQuotas}:{}),...(existingMechs?{helperMechs:existingMechs}:{})};
   r.note='Paid for a sewing table · '+kitPatterns[kind].name+' for '+person.name+'.';
 }

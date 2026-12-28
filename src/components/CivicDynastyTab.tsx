@@ -293,6 +293,38 @@ import {
   type HorseCoat,
   type HorseRecord,
 } from '../game/systems/frontierTransport';
+import {
+  buyOffSchemer,
+  COMPANION_LONGING_STRESS_DAY,
+  createInitialNorlandCourtCombatState,
+  evaluateStewardMandate,
+  exposeSchemerPlot,
+  issueStewardMandate,
+  renewStewardMandate,
+  SCHEMER_BRIBE_SILVER_COST,
+  SCHEMER_MAX_LOYALTY,
+  SCHEMER_MIN_AMBITION,
+  STEWARD_EFFICIENCY_BONUS,
+  STEWARD_MANDATE_DURATION_DAYS,
+  STEWARD_MAX_BUILDINGS,
+  transcribeKnowledgeBook,
+  type CoupBribeTarget,
+  type KnowledgeBook,
+  type KnowledgeBookSource,
+  type NoblePsycheState,
+  type NorlandCourtCombatState,
+  type StewardMandate,
+} from '../game/systems/norlandCourtCombat';
+import {
+  BIOTECH_MECH_SPECS,
+  createInitialArchitecturalEvolutionState,
+  MAX_COLONY_HELPER_MECHS,
+  startMechGestation,
+  type ActiveHelperMech,
+  type ArchitecturalEvolutionState,
+  type BiotechHelperMech,
+  type MechGestationJob,
+} from '../game/systems/architecturalEvolution';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -551,10 +583,17 @@ type StateWithOptionalDepth = GameState & {
   governmentCivilWar?: GovernmentCivilWarState;
   mayorPetsCiv?: MayorPetsCivState;
   frontierTransport?: FrontierTransportUiSlice;
+  norlandCourt?: NorlandCourtCombatState;
+  architecturalEvolution?: ArchitecturalEvolutionState;
+  grandWorldAtlas?: {
+    norlandCourt?: NorlandCourtCombatState;
+  };
   livingExpansion?: {
     governmentCivilWar?: GovernmentCivilWarState;
     mayorPetsCiv?: MayorPetsCivState;
     frontierTransport?: FrontierTransportUiSlice;
+    norlandCourt?: NorlandCourtCombatState;
+    architecturalEvolution?: ArchitecturalEvolutionState;
   };
 };
 
@@ -7067,6 +7106,845 @@ export function fundCivicLandmarkAction(
   };
 }
 
+// ============================================================================
+// WAVE 39: NORLAND NOBLE COURT, STEWARD MANDATES, KNOWLEDGE BOOKS & MECH BAY
+// ============================================================================
+
+export const WAVE39_COUNTER_PLOT_SILVER_COST = SCHEMER_BRIBE_SILVER_COST;
+export const WAVE39_BOOK_TRANSCRIBE_WOOD_COST = 20;
+export const WAVE39_BOOK_TRANSCRIBE_SILVER_COST = 10;
+
+const WAVE39_BRIBE_TARGET_LABELS: Record<CoupBribeTarget, string> = {
+  guards: 'Palace Guards',
+  clergy: 'Court Clergy',
+  rival_faction: 'Rival Faction',
+};
+
+const WAVE39_BOOK_SOURCE_LABELS: Record<KnowledgeBookSource, string> = {
+  caravan: 'Caravan Trade',
+  vault: 'Ancient Vault',
+  heist: 'Covert Heist',
+  transcribed: 'Transcribed Volume',
+};
+
+const WAVE39_MECH_ORDER: readonly BiotechHelperMech[] = ['agrihand', 'lifter', 'constructoid'] as const;
+
+const WAVE39_MECH_SHORT_NAMES: Record<BiotechHelperMech, 'Agrihand' | 'Lifter' | 'Constructoid'> = {
+  agrihand: 'Agrihand',
+  lifter: 'Lifter',
+  constructoid: 'Constructoid',
+};
+
+export interface Wave39StewardMandateViewModel {
+  stewardId: string;
+  stewardName: string;
+  assignedBuildingCount: number;
+  maxBuildings: number;
+  issuedDay: number;
+  expiresDay: number;
+  daysRemaining: number;
+  active: boolean;
+  expired: boolean;
+  needsRenewal: boolean;
+  efficiencyBonusPct: number;
+  statusLabel: 'Active' | 'Expires Today' | 'Expired';
+  countdownLabel: string;
+  canRenew: boolean;
+  renewBlockedReason: string | null;
+}
+
+export interface Wave39NobleIntrigueViewModel {
+  nobleId: string;
+  name: string;
+  loyalty: number;
+  ambition: number;
+  jealousy: number;
+  personalSilver: number;
+  companionLongingDays: number;
+  longingWarning: boolean;
+  isSchemer: boolean;
+  loyaltyWarning: boolean;
+  exposed: boolean;
+  coupPlotProgress: number;
+  bribeTargetLabel: string | null;
+  statusLabel: 'Coup Plot Active' | 'Active Schemer' | 'Low Loyalty Risk' | 'Plot Exposed' | 'Loyal Noble';
+  counterPlotSilverCost: number;
+  canCounterPlot: boolean;
+  counterPlotBlockedReason: string | null;
+}
+
+export interface Wave39KnowledgeBookViewModel {
+  id: string;
+  doctrineId: string;
+  doctrineLabel: string;
+  title: string;
+  copies: number;
+  livingMastersCount: number;
+  livingMasterNames: string[];
+  sourceLabel: string;
+  mortalLossWarning: boolean;
+  isLost: boolean;
+  riskLabel: 'Sole-Master Mortal-Loss Risk' | 'Knowledge Lost' | 'Fragile (1 Copy)' | 'Preserved';
+  warningMessage: string | null;
+  transcribeWoodCost: number;
+  transcribeSilverCost: number;
+  canTranscribe: boolean;
+  transcribeBlockedReason: string | null;
+}
+
+export interface Wave39BiotechMechItemViewModel {
+  kind: BiotechHelperMech;
+  shortName: 'Agrihand' | 'Lifter' | 'Constructoid';
+  name: string;
+  roleSummary: string;
+  activeCount: number;
+  gestatingCount: number;
+  gestationDays: number;
+  gestatorPowerW: number;
+  rechargePowerW: number;
+  steelCost: number;
+  componentCost: number;
+  costLabel: string;
+  techUnlocked: boolean;
+  canAfford: boolean;
+  underCap: boolean;
+  statusLabel: string;
+  canGestate: boolean;
+  gestateBlockedReason: string | null;
+}
+
+export interface Wave39CourtMechsViewModel {
+  day: number;
+  campaignEnded: boolean;
+  silverStock: number;
+  woodStock: number;
+  steelStock: number;
+  componentStock: number;
+  court: {
+    mandates: Wave39StewardMandateViewModel[];
+    activeMandateCount: number;
+    expiredMandateCount: number;
+    mandateDurationDays: number;
+    stewardEfficiencyBonusPct: number;
+    canIssueFirstMandate: boolean;
+    defaultStewardCandidateName: string | null;
+    nobles: Wave39NobleIntrigueViewModel[];
+    activeSchemerCount: number;
+    loyaltyWarningCount: number;
+    maxCoupPlotProgress: number;
+    counterPlotSilverCost: number;
+    books: Wave39KnowledgeBookViewModel[];
+    mortalLossRiskCount: number;
+    lostDoctrineCount: number;
+    lostDoctrineLabels: string[];
+  };
+  mechBay: {
+    techId: DeepTechId;
+    techName: string;
+    techUnlocked: boolean;
+    activeMechCount: number;
+    gestatingMechCount: number;
+    totalCommittedMechs: number;
+    maxMechCap: number;
+    mechs: Wave39BiotechMechItemViewModel[];
+  };
+}
+
+function formatWave39EnglishLabel(raw: string | undefined | null, fallback: string): string {
+  const cleaned = (raw ?? '').trim();
+  if (!cleaned) return fallback;
+  if (cleaned.includes('_') || cleaned.includes('-')) {
+    const words = cleaned
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .split(' ')
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    if (words.length > 0) {
+      return sanitizeDepthUiText(words.join(' '), fallback);
+    }
+  }
+  return sanitizeDepthUiText(cleaned, fallback);
+}
+
+function readReadOnlyNorlandCourtState(s: StateWithOptionalDepth): NorlandCourtCombatState {
+  const raw =
+    s.livingExpansion?.norlandCourt ?? s.norlandCourt ?? s.grandWorldAtlas?.norlandCourt;
+  if (raw && typeof raw === 'object') {
+    return {
+      version: 1,
+      lastSteppedDay: typeof raw.lastSteppedDay === 'number' ? raw.lastSteppedDay : Math.max(1, Math.floor(s.day || 1)),
+      mandates: Array.isArray(raw.mandates) ? raw.mandates : [],
+      nobles: Array.isArray(raw.nobles) ? raw.nobles : [],
+      books: Array.isArray(raw.books) ? raw.books : [],
+      lostDoctrines: Array.isArray(raw.lostDoctrines) ? raw.lostDoctrines : [],
+      shadowOpLog: Array.isArray(raw.shadowOpLog) ? raw.shadowOpLog : [],
+      activeExperiments: Array.isArray(raw.activeExperiments) ? raw.activeExperiments : [],
+      completedExperimentIds: Array.isArray(raw.completedExperimentIds) ? raw.completedExperimentIds : [],
+    };
+  }
+  return createInitialNorlandCourtCombatState();
+}
+
+function ensureMutableNorlandCourtState(s: StateWithOptionalDepth): NorlandCourtCombatState {
+  if (s.livingExpansion?.norlandCourt && typeof s.livingExpansion.norlandCourt === 'object') {
+    return s.livingExpansion.norlandCourt;
+  }
+  if (s.norlandCourt && typeof s.norlandCourt === 'object') {
+    return s.norlandCourt;
+  }
+  if (s.grandWorldAtlas?.norlandCourt && typeof s.grandWorldAtlas.norlandCourt === 'object') {
+    return s.grandWorldAtlas.norlandCourt;
+  }
+  const created = createInitialNorlandCourtCombatState();
+  created.lastSteppedDay = Math.max(1, Math.floor(s.day || 1));
+  if (!s.livingExpansion || typeof s.livingExpansion !== 'object') {
+    s.livingExpansion = {};
+  }
+  s.livingExpansion.norlandCourt = created;
+  return created;
+}
+
+function readReadOnlyArchEvoState(s: StateWithOptionalDepth): ArchitecturalEvolutionState {
+  const raw = s.livingExpansion?.architecturalEvolution ?? s.architecturalEvolution;
+  if (raw && typeof raw === 'object') {
+    return raw;
+  }
+  return createInitialArchitecturalEvolutionState();
+}
+
+function ensureMutableArchEvoState(s: StateWithOptionalDepth): ArchitecturalEvolutionState {
+  if (s.livingExpansion?.architecturalEvolution && typeof s.livingExpansion.architecturalEvolution === 'object') {
+    return s.livingExpansion.architecturalEvolution;
+  }
+  if (s.architecturalEvolution && typeof s.architecturalEvolution === 'object') {
+    return s.architecturalEvolution;
+  }
+  const created = createInitialArchitecturalEvolutionState();
+  if (!s.livingExpansion || typeof s.livingExpansion !== 'object') {
+    s.livingExpansion = {};
+  }
+  s.livingExpansion.architecturalEvolution = created;
+  return created;
+}
+
+function collectWave39UnlockedTechSet(s: StateWithOptionalDepth): Set<DeepTechId> {
+  const merged = new Set<DeepTechId>();
+  for (const id of normalizeUnlockedTechs(s.deepTechUnlocked)) {
+    merged.add(id);
+  }
+  for (const id of normalizeUnlockedTechs(s.research?.unlocked)) {
+    merged.add(id);
+  }
+  return merged;
+}
+
+function resolveWave39StewardName(
+  s: StateWithOptionalDepth,
+  nobles: readonly NoblePsycheState[],
+  stewardId: string
+): string {
+  const nobleMatch = nobles.find((n) => n.nobleId === stewardId && n.name);
+  if (nobleMatch?.name) {
+    return formatWave39EnglishLabel(nobleMatch.name, 'Noble Steward');
+  }
+  const pawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const pawnMatch = pawns.find((p) => p.id === stewardId && p.name);
+  if (pawnMatch?.name) {
+    return formatWave39EnglishLabel(pawnMatch.name, 'Noble Steward');
+  }
+  const resolved = resolvePawnName(s, stewardId);
+  if (resolved !== 'Former Resident' && resolved !== 'Unassigned') {
+    return formatWave39EnglishLabel(resolved, 'Noble Steward');
+  }
+  return formatWave39EnglishLabel(stewardId, 'Noble Steward');
+}
+
+function resolveWave39LivingBookMasters(
+  s: StateWithOptionalDepth,
+  book: KnowledgeBook
+): string[] {
+  const pawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const memorials = Array.isArray(s.memorials) ? s.memorials : [];
+  const deadIds = new Set<string>([
+    ...pawns.filter((p) => p.dead).map((p) => p.id),
+    ...memorials.map((m) => m.id),
+  ]);
+  const rawMasters = Array.isArray(book.masteredByPawnIds) ? book.masteredByPawnIds : [];
+  return rawMasters.filter((id) => typeof id === 'string' && id.trim().length > 0 && !deadIds.has(id));
+}
+
+/**
+ * Pure zero-mutation Wave 39 view-model for:
+ * 1) Norland Noble Court, 3-Day Steward Mandates, Schemer Intrigue & Physical Knowledge Books
+ * 2) Biotech Helper Mech Bay (Agrihand, Lifter, Constructoid)
+ */
+export function buildWave39CourtMechsViewModel(state: GameState): Wave39CourtMechsViewModel {
+  const s = (state ?? {}) as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const livingPawns = getLivingColonyPawns(s);
+
+  const silverStock =
+    s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0;
+  const woodStock =
+    s.resources && Number.isFinite(s.resources.wood) ? Math.max(0, Math.floor(s.resources.wood)) : 0;
+  const steelStock =
+    s.resources && Number.isFinite(s.resources.steel) ? Math.max(0, Math.floor(s.resources.steel)) : 0;
+  const componentStock =
+    s.resources && Number.isFinite(s.resources.component)
+      ? Math.max(0, Math.floor(s.resources.component ?? 0))
+      : 0;
+
+  // -------------------------------------------------------------------------
+  // 1. Norland Noble Court, 3-Day Steward Mandates & Schemer Intrigue
+  // -------------------------------------------------------------------------
+  const courtState = readReadOnlyNorlandCourtState(s);
+  const noblesRaw = courtState.nobles;
+  const mandatesRaw = courtState.mandates;
+  const booksRaw = courtState.books;
+
+  const mandates: Wave39StewardMandateViewModel[] = mandatesRaw.slice(0, 8).map((m) => {
+    const evalRes = evaluateStewardMandate(m, safeDay);
+    const statusLabel: Wave39StewardMandateViewModel['statusLabel'] = evalRes.expired
+      ? 'Expired'
+      : evalRes.daysRemaining === 0
+        ? 'Expires Today'
+        : 'Active';
+    const countdownLabel = evalRes.expired
+      ? 'Expired'
+      : evalRes.daysRemaining === 0
+        ? 'Due today'
+        : `${evalRes.daysRemaining}d left`;
+
+    return {
+      stewardId: m.stewardId,
+      stewardName: resolveWave39StewardName(s, noblesRaw, m.stewardId),
+      assignedBuildingCount: evalRes.assignedBuildingCount,
+      maxBuildings: STEWARD_MAX_BUILDINGS,
+      issuedDay: Math.max(1, Math.floor(m.issuedDay)),
+      expiresDay: Math.max(1, Math.floor(m.expiresDay)),
+      daysRemaining: evalRes.daysRemaining,
+      active: evalRes.active,
+      expired: evalRes.expired,
+      needsRenewal: evalRes.needsRenewal,
+      efficiencyBonusPct: Math.round(evalRes.efficiencyBonus * 100),
+      statusLabel,
+      countdownLabel,
+      canRenew: !campaignEnded,
+      renewBlockedReason: campaignEnded ? 'Campaign ended' : null,
+    };
+  });
+
+  const activeMandateCount = mandates.filter((m) => m.active).length;
+  const expiredMandateCount = mandates.filter((m) => m.expired).length;
+
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined, steward: undefined };
+  const defaultCandidate = office.steward ?? office.mayor ?? livingPawns[0] ?? null;
+  const defaultStewardCandidateName = defaultCandidate
+    ? formatWave39EnglishLabel(defaultCandidate.name, 'Senior Steward')
+    : null;
+  const canIssueFirstMandate = !campaignEnded && mandates.length === 0 && Boolean(defaultCandidate);
+
+  const nobles: Wave39NobleIntrigueViewModel[] = noblesRaw.slice(0, 8).map((n, idx) => {
+    const nobleId = n.nobleId ?? `noble-${idx + 1}`;
+    const name = formatWave39EnglishLabel(n.name ?? resolvePawnName(s, nobleId), `Noble ${idx + 1}`);
+    const loyalty = Math.max(0, Math.min(100, Math.round(n.loyalty ?? 0)));
+    const ambition = Math.max(0, Math.min(100, Math.round(n.ambition ?? 0)));
+    const jealousy = Math.max(0, Math.min(100, Math.round(n.jealousy ?? 0)));
+    const personalSilver = Math.max(0, Math.floor(n.personalSilver ?? 0));
+    const companionLongingDays = Math.max(0, Math.floor(n.companionLongingDays ?? 0));
+    const longingWarning = !n.hasPartner && companionLongingDays >= COMPANION_LONGING_STRESS_DAY;
+    const exposed = Boolean(n.exposed);
+    const coupPlotProgress = Math.max(0, Math.min(100, Math.round(n.coupPlotProgress ?? 0)));
+    const isSchemer =
+      !exposed &&
+      (Boolean(n.isSchemer) || (loyalty < SCHEMER_MAX_LOYALTY && ambition >= SCHEMER_MIN_AMBITION));
+    const loyaltyWarning = !exposed && (isSchemer || loyalty < SCHEMER_MAX_LOYALTY || coupPlotProgress > 0);
+    const bribeTargetLabel = n.bribeTarget
+      ? WAVE39_BRIBE_TARGET_LABELS[n.bribeTarget] ?? formatWave39EnglishLabel(n.bribeTarget, 'Court Target')
+      : null;
+
+    const statusLabel: Wave39NobleIntrigueViewModel['statusLabel'] = exposed
+      ? 'Plot Exposed'
+      : coupPlotProgress > 0
+        ? 'Coup Plot Active'
+        : isSchemer
+          ? 'Active Schemer'
+          : loyalty < SCHEMER_MAX_LOYALTY
+            ? 'Low Loyalty Risk'
+            : 'Loyal Noble';
+
+    const needsCounterPlot = !exposed && (isSchemer || coupPlotProgress > 0 || loyalty < SCHEMER_MAX_LOYALTY);
+    let counterPlotBlockedReason: string | null = null;
+    if (campaignEnded) {
+      counterPlotBlockedReason = 'Campaign ended';
+    } else if (exposed) {
+      counterPlotBlockedReason = 'Plot already exposed';
+    } else if (!needsCounterPlot) {
+      counterPlotBlockedReason = 'Noble is loyal';
+    } else if (silverStock < WAVE39_COUNTER_PLOT_SILVER_COST) {
+      counterPlotBlockedReason = `Need ${WAVE39_COUNTER_PLOT_SILVER_COST} Silver`;
+    }
+
+    return {
+      nobleId,
+      name,
+      loyalty,
+      ambition,
+      jealousy,
+      personalSilver,
+      companionLongingDays,
+      longingWarning,
+      isSchemer,
+      loyaltyWarning,
+      exposed,
+      coupPlotProgress,
+      bribeTargetLabel,
+      statusLabel,
+      counterPlotSilverCost: WAVE39_COUNTER_PLOT_SILVER_COST,
+      canCounterPlot: counterPlotBlockedReason === null,
+      counterPlotBlockedReason,
+    };
+  });
+
+  const activeSchemerCount = nobles.filter((n) => n.isSchemer).length;
+  const loyaltyWarningCount = nobles.filter((n) => n.loyaltyWarning).length;
+  const maxCoupPlotProgress = nobles.reduce((mx, n) => Math.max(mx, n.coupPlotProgress), 0);
+
+  const books: Wave39KnowledgeBookViewModel[] = booksRaw.slice(0, 12).map((b) => {
+    const copies = Math.max(0, Math.floor(b.copies ?? 0));
+    const livingMasterIds = resolveWave39LivingBookMasters(s, b);
+    const livingMastersCount = livingMasterIds.length;
+    const livingMasterNames = livingMasterIds.map((id) => resolveWave39StewardName(s, noblesRaw, id));
+    const mortalLossWarning = copies <= 0 && livingMastersCount === 1;
+    const isLost = copies <= 0 && livingMastersCount === 0;
+    const doctrineLabel = formatWave39EnglishLabel(b.doctrineId, 'Frontier Doctrine');
+    const title = formatWave39EnglishLabel(b.title, doctrineLabel);
+    const sourceLabel =
+      WAVE39_BOOK_SOURCE_LABELS[b.source] ?? formatWave39EnglishLabel(b.source, 'Colony Archive');
+
+    const riskLabel: Wave39KnowledgeBookViewModel['riskLabel'] = isLost
+      ? 'Knowledge Lost'
+      : mortalLossWarning
+        ? 'Sole-Master Mortal-Loss Risk'
+        : copies <= 1 && livingMastersCount <= 1
+          ? 'Fragile (1 Copy)'
+          : 'Preserved';
+
+    const warningMessage = isLost
+      ? '0 copies and 0 living masters remain — this doctrine is lost.'
+      : mortalLossWarning
+        ? `Sole keeper ${livingMasterNames[0] ?? 'Scholar'} with 0 backup copies — death will erase this doctrine permanently.`
+        : null;
+
+    let transcribeBlockedReason: string | null = null;
+    if (campaignEnded) {
+      transcribeBlockedReason = 'Campaign ended';
+    } else if (livingMastersCount === 0) {
+      transcribeBlockedReason = 'No living master to transcribe';
+    } else if (
+      woodStock < WAVE39_BOOK_TRANSCRIBE_WOOD_COST ||
+      silverStock < WAVE39_BOOK_TRANSCRIBE_SILVER_COST
+    ) {
+      transcribeBlockedReason = `Need ${WAVE39_BOOK_TRANSCRIBE_WOOD_COST} Wood & ${WAVE39_BOOK_TRANSCRIBE_SILVER_COST} Silver`;
+    }
+
+    return {
+      id: b.id,
+      doctrineId: b.doctrineId,
+      doctrineLabel,
+      title,
+      copies,
+      livingMastersCount,
+      livingMasterNames,
+      sourceLabel,
+      mortalLossWarning,
+      isLost,
+      riskLabel,
+      warningMessage,
+      transcribeWoodCost: WAVE39_BOOK_TRANSCRIBE_WOOD_COST,
+      transcribeSilverCost: WAVE39_BOOK_TRANSCRIBE_SILVER_COST,
+      canTranscribe: transcribeBlockedReason === null,
+      transcribeBlockedReason,
+    };
+  });
+
+  const mortalLossRiskCount = books.filter((b) => b.mortalLossWarning).length;
+  const lostDoctrineLabels = Array.from(new Set(courtState.lostDoctrines))
+    .slice(0, 6)
+    .map((d) => formatWave39EnglishLabel(d, 'Lost Doctrine'));
+  const lostDoctrineCount = Math.max(
+    lostDoctrineLabels.length,
+    books.filter((b) => b.isLost).length
+  );
+
+  // -------------------------------------------------------------------------
+  // 2. Biotech Helper Mech Bay (Agrihand, Lifter, Constructoid)
+  // -------------------------------------------------------------------------
+  const unlockedSet = collectWave39UnlockedTechSet(s);
+  const biotechTechNode = DEEP_TECH_BY_ID.biotech_gestation;
+  const techUnlocked =
+    unlockedSet.has('biotech_gestation') ||
+    (unlockedSet.has('electricity') && unlockedSet.has('mechanized_farming'));
+
+  const archEvo = readReadOnlyArchEvoState(s);
+  const helperMechs: readonly ActiveHelperMech[] = Array.isArray(archEvo.helperMechs)
+    ? archEvo.helperMechs
+    : [];
+  const gestationJobs: readonly MechGestationJob[] = Array.isArray(archEvo.gestationJobs)
+    ? archEvo.gestationJobs
+    : [];
+
+  const activeMechCount = helperMechs.filter((m) => m.active).length;
+  const gestatingMechCount = gestationJobs.length;
+  const totalCommittedMechs = helperMechs.length + gestationJobs.length;
+  const underCap = totalCommittedMechs < MAX_COLONY_HELPER_MECHS;
+
+  const mechs: Wave39BiotechMechItemViewModel[] = WAVE39_MECH_ORDER.map((kind) => {
+    const spec = BIOTECH_MECH_SPECS[kind];
+    const activeCount = helperMechs.filter((m) => m.kind === kind && m.active).length;
+    const gestatingCount = gestationJobs.filter((j) => j.mechKind === kind).length;
+    const canAfford = steelStock >= spec.cost.steel && componentStock >= spec.cost.component;
+
+    let gestateBlockedReason: string | null = null;
+    if (campaignEnded) {
+      gestateBlockedReason = 'Campaign ended';
+    } else if (!techUnlocked) {
+      gestateBlockedReason = `Requires ${biotechTechNode.name}`;
+    } else if (!underCap) {
+      gestateBlockedReason = `Mech cap reached (${MAX_COLONY_HELPER_MECHS}/${MAX_COLONY_HELPER_MECHS})`;
+    } else if (!canAfford) {
+      gestateBlockedReason = `Need ${spec.cost.steel} Steel & ${spec.cost.component} Components`;
+    }
+
+    const statusLabel =
+      activeCount > 0
+        ? `${activeCount} Active${gestatingCount > 0 ? ` · ${gestatingCount} Gestating` : ''}`
+        : gestatingCount > 0
+          ? `${gestatingCount} Gestating`
+          : !techUnlocked
+            ? 'Tech Locked'
+            : !underCap
+              ? 'Bay Full'
+              : !canAfford
+                ? 'Needs Materials'
+                : 'Ready to Gestate';
+
+    return {
+      kind,
+      shortName: WAVE39_MECH_SHORT_NAMES[kind],
+      name: spec.name,
+      roleSummary: spec.role,
+      activeCount,
+      gestatingCount,
+      gestationDays: spec.gestationDays,
+      gestatorPowerW: spec.gestatorPowerDrawW,
+      rechargePowerW: spec.activeRechargePowerW,
+      steelCost: spec.cost.steel,
+      componentCost: spec.cost.component,
+      costLabel: `${spec.cost.steel} Steel · ${spec.cost.component} Components`,
+      techUnlocked,
+      canAfford,
+      underCap,
+      statusLabel,
+      canGestate: gestateBlockedReason === null,
+      gestateBlockedReason,
+    };
+  });
+
+  return {
+    day: safeDay,
+    campaignEnded,
+    silverStock,
+    woodStock,
+    steelStock,
+    componentStock,
+    court: {
+      mandates,
+      activeMandateCount,
+      expiredMandateCount,
+      mandateDurationDays: STEWARD_MANDATE_DURATION_DAYS,
+      stewardEfficiencyBonusPct: Math.round(STEWARD_EFFICIENCY_BONUS * 100),
+      canIssueFirstMandate,
+      defaultStewardCandidateName,
+      nobles,
+      activeSchemerCount,
+      loyaltyWarningCount,
+      maxCoupPlotProgress,
+      counterPlotSilverCost: WAVE39_COUNTER_PLOT_SILVER_COST,
+      books,
+      mortalLossRiskCount,
+      lostDoctrineCount,
+      lostDoctrineLabels,
+    },
+    mechBay: {
+      techId: 'biotech_gestation',
+      techName: biotechTechNode.name,
+      techUnlocked,
+      activeMechCount,
+      gestatingMechCount,
+      totalCommittedMechs,
+      maxMechCap: MAX_COLONY_HELPER_MECHS,
+      mechs,
+    },
+  };
+}
+
+/**
+ * 1-tap Renew (or issue first) 3-Day Norland Steward Mandate.
+ */
+export function renewStewardMandateAction(
+  state: GameState,
+  stewardId?: string
+): { ok: boolean; mandate?: StewardMandate; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Campaign has ended.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const court = ensureMutableNorlandCourtState(s);
+
+  const existingIdx = stewardId
+    ? court.mandates.findIndex((m) => m.stewardId === stewardId)
+    : -1;
+
+  if (existingIdx >= 0) {
+    const existing = court.mandates[existingIdx];
+    const renewed = renewStewardMandate(existing, safeDay);
+    court.mandates[existingIdx] = renewed;
+    court.lastSteppedDay = Math.max(court.lastSteppedDay, safeDay);
+    const name = resolveWave39StewardName(s, court.nobles, renewed.stewardId);
+    return {
+      ok: true,
+      mandate: renewed,
+      message: `Renewed 3-day steward mandate for ${name} (expires Day ${renewed.expiresDay}, +${Math.round(STEWARD_EFFICIENCY_BONUS * 100)}% output).`,
+    };
+  }
+
+  const living = getLivingColonyPawns(s);
+  const office = Array.isArray(s.pawns) ? leadership(s) : { mayor: undefined, steward: undefined };
+  const targetId = stewardId ?? office.steward?.id ?? office.mayor?.id ?? living[0]?.id;
+  if (!targetId) {
+    return { ok: false, message: 'No living steward available for a 3-day mandate.' };
+  }
+
+  const buildingCount = Math.min(
+    STEWARD_MAX_BUILDINGS,
+    Math.max(2, Array.isArray(s.tiles) ? Math.min(STEWARD_MAX_BUILDINGS, Math.max(2, living.length)) : 3)
+  );
+  const issued = issueStewardMandate(targetId, buildingCount, safeDay);
+  court.mandates.push(issued);
+  court.lastSteppedDay = Math.max(court.lastSteppedDay, safeDay);
+  const name = resolveWave39StewardName(s, court.nobles, issued.stewardId);
+  return {
+    ok: true,
+    mandate: issued,
+    message: `Issued 3-day steward mandate to ${name} (${issued.assignedBuildingCount} buildings, expires Day ${issued.expiresDay}).`,
+  };
+}
+
+/**
+ * Paid Counter-Plot action against a scheming or low-loyalty noble.
+ * Spends real colony Silver (40 Silver — zero freebies), boosts loyalty,
+ * and neutralizes active coup plot progress.
+ */
+export function executeCourtCounterPlotAction(
+  state: GameState,
+  nobleId: string
+): {
+  ok: boolean;
+  silverSpent: number;
+  loyalty?: number;
+  coupPlotProgress?: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, silverSpent: 0, message: 'Campaign has ended.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const availableSilver =
+    s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0;
+  if (availableSilver < WAVE39_COUNTER_PLOT_SILVER_COST) {
+    return {
+      ok: false,
+      silverSpent: 0,
+      message: `Need ${WAVE39_COUNTER_PLOT_SILVER_COST} Silver to fund a Counter-Plot (have ${availableSilver}).`,
+    };
+  }
+
+  const court = ensureMutableNorlandCourtState(s);
+  const noble = court.nobles.find((n) => n.nobleId === nobleId);
+  if (!noble) {
+    return { ok: false, silverSpent: 0, message: 'Noble not found in the court roster.' };
+  }
+  if (noble.exposed) {
+    return { ok: false, silverSpent: 0, message: 'This plot has already been exposed and neutralized.' };
+  }
+
+  const buyOff = buyOffSchemer(noble, s.resources, WAVE39_COUNTER_PLOT_SILVER_COST);
+  if (!buyOff.ok) {
+    return {
+      ok: false,
+      silverSpent: 0,
+      message: `Need ${WAVE39_COUNTER_PLOT_SILVER_COST} Silver to fund a Counter-Plot.`,
+    };
+  }
+
+  if (noble.isSchemer || (noble.coupPlotProgress ?? 0) > 0) {
+    exposeSchemerPlot(noble);
+  }
+
+  const nobleName = formatWave39EnglishLabel(noble.name ?? noble.nobleId, 'Court Noble');
+  return {
+    ok: true,
+    silverSpent: buyOff.silverSpent,
+    loyalty: noble.loyalty,
+    coupPlotProgress: noble.coupPlotProgress ?? 0,
+    message: `Counter-Plot succeeded (${buyOff.silverSpent} Silver): neutralized ${nobleName}'s intrigue (loyalty ${noble.loyalty}%).`,
+  };
+}
+
+/**
+ * Paid Physical Knowledge Book transcription action (20 Wood + 10 Silver — zero freebies)
+ * to eliminate sole-master mortal-loss risk by creating a physical backup volume.
+ */
+export function transcribeCourtBookAction(
+  state: GameState,
+  bookId: string
+): {
+  ok: boolean;
+  woodSpent: number;
+  silverSpent: number;
+  copies?: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, woodSpent: 0, silverSpent: 0, message: 'Campaign has ended.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const court = ensureMutableNorlandCourtState(s);
+  const book = court.books.find((b) => b.id === bookId);
+  if (!book) {
+    return { ok: false, woodSpent: 0, silverSpent: 0, message: 'Knowledge Book not found.' };
+  }
+
+  const livingMasters = resolveWave39LivingBookMasters(s, book);
+  const masterId = livingMasters[0];
+  if (!masterId) {
+    return {
+      ok: false,
+      woodSpent: 0,
+      silverSpent: 0,
+      message: 'No living master is available to transcribe a backup copy.',
+    };
+  }
+
+  const res = transcribeKnowledgeBook(
+    book,
+    masterId,
+    WAVE39_BOOK_TRANSCRIBE_WOOD_COST,
+    s.resources,
+    WAVE39_BOOK_TRANSCRIBE_SILVER_COST
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      woodSpent: 0,
+      silverSpent: 0,
+      copies: res.copies,
+      message: `Need ${WAVE39_BOOK_TRANSCRIBE_WOOD_COST} Wood & ${WAVE39_BOOK_TRANSCRIBE_SILVER_COST} Silver to transcribe "${formatWave39EnglishLabel(book.title, 'Knowledge Book')}".`,
+    };
+  }
+
+  return {
+    ok: true,
+    woodSpent: res.woodSpent,
+    silverSpent: res.silverSpent,
+    copies: res.copies,
+    message: `Transcribed backup copy of "${formatWave39EnglishLabel(book.title, 'Knowledge Book')}" (${res.woodSpent} Wood, ${res.silverSpent} Silver · ${res.copies} copies).`,
+  };
+}
+
+/**
+ * Paid Biotech Helper Mech gestation action (Agrihand / Lifter / Constructoid).
+ * Spends real Steel (55) and Components (4) — zero freebies — and enforces the 6-mech colony cap.
+ */
+export function gestateBiotechHelperMechAction(
+  state: GameState,
+  kind: BiotechHelperMech
+): {
+  ok: boolean;
+  job?: MechGestationJob;
+  steelSpent: number;
+  componentSpent: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, steelSpent: 0, componentSpent: 0, message: 'Campaign has ended.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const spec = BIOTECH_MECH_SPECS[kind];
+  const unlockedSet = collectWave39UnlockedTechSet(s);
+  const techUnlocked =
+    unlockedSet.has('biotech_gestation') ||
+    (unlockedSet.has('electricity') && unlockedSet.has('mechanized_farming'));
+
+  if (!techUnlocked) {
+    return {
+      ok: false,
+      steelSpent: 0,
+      componentSpent: 0,
+      message: `Requires ${DEEP_TECH_BY_ID.biotech_gestation.name} before gestating ${spec.name}.`,
+    };
+  }
+
+  const archEvo = ensureMutableArchEvoState(s);
+  const effectiveTechs: string[] = Array.from(unlockedSet);
+  if (unlockedSet.has('biotech_gestation')) {
+    effectiveTechs.push('electricity', 'biotech_mechs');
+  }
+
+  const res = startMechGestation({
+    mechKind: kind,
+    currentDay: safeDay,
+    resources: {
+      wood: s.resources?.wood ?? 0,
+      stone: s.resources?.stone ?? 0,
+      steel: s.resources?.steel ?? 0,
+      component: s.resources?.component ?? 0,
+    },
+    unlockedTech: effectiveTechs,
+    hasMechGestator: true,
+    existingMechs: archEvo.helperMechs,
+    activeJobs: archEvo.gestationJobs,
+  });
+
+  if (!res.ok || !res.job) {
+    const reasonText =
+      res.reason === 'mech_cap_reached'
+        ? `Colony mech bay cap reached (${MAX_COLONY_HELPER_MECHS}/${MAX_COLONY_HELPER_MECHS}).`
+        : res.reason === 'insufficient_resources'
+          ? `Need ${spec.cost.steel} Steel & ${spec.cost.component} Components to gestate ${spec.name}.`
+          : `Unable to start ${spec.name} gestation.`;
+    return { ok: false, steelSpent: 0, componentSpent: 0, message: reasonText };
+  }
+
+  s.resources.steel = Math.max(0, Math.floor(s.resources.steel) - res.debitedCost.steel);
+  s.resources.component = Math.max(0, Math.floor(s.resources.component ?? 0) - res.debitedCost.component);
+  archEvo.gestationJobs.push(res.job);
+
+  return {
+    ok: true,
+    job: res.job,
+    steelSpent: res.debitedCost.steel,
+    componentSpent: res.debitedCost.component,
+    message: `Started ${spec.name} gestation (${res.debitedCost.steel} Steel, ${res.debitedCost.component} Components · ${spec.gestationDays}d).`,
+  };
+}
+
 type DynastySubFilter =
   | 'all'
   | 'faith'
@@ -7329,12 +8207,15 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [captiveFeedback, setCaptiveFeedback] = useState<string | null>(null);
   const [regimesOpen, setRegimesOpen] = useState(true);
   const [petsLandmarksOpen, setPetsLandmarksOpen] = useState(true);
+  const [courtMechsOpen, setCourtMechsOpen] = useState(true);
   const [regimeFeedback, setRegimeFeedback] = useState<string | null>(null);
   const [petsStableFeedback, setPetsStableFeedback] = useState<string | null>(null);
+  const [courtMechsFeedback, setCourtMechsFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
   const regimesPetsVm = useMemo(() => buildWave32RegimesAndPetsViewModel(s), [s, panelTick]);
+  const courtMechsVm = useMemo(() => buildWave39CourtMechsViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -7354,6 +8235,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
   const showRegimes = filter === 'all' || filter === 'politics' || filter === 'faith';
+  const showCourtMechs =
+    filter === 'all' || filter === 'politics' || filter === 'civic' || filter === 'dynasty';
   const showPetsAndLandmarks =
     filter === 'all' || filter === 'civic' || filter === 'stories' || filter === 'dynasty';
   const showMarket = filter === 'all' || filter === 'market' || filter === 'civic' || filter === 'dynasty';
@@ -7458,6 +8341,12 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyCourtMechs = (message: string, ok: boolean) => {
+    setCourtMechsFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -7481,6 +8370,408 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* WAVE 39 CARD: NORLAND NOBLE COURT & BIOTECH HELPER MECH BAY       */}
+      {/* ================================================================= */}
+      {showCourtMechs && (
+        <section className={cardCls} data-testid="norland-court-mechs-card">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <Crown size={18} className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">
+                Norland Noble Court &amp; Biotech Helper Mech Bay
+              </span>
+            </h3>
+            <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="wave39-court-summary-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {courtMechsVm.court.activeMandateCount} Mandates · {courtMechsVm.mechBay.totalCommittedMechs}/
+                {courtMechsVm.mechBay.maxMechCap} Mechs
+              </span>
+              <button
+                type="button"
+                aria-expanded={courtMechsOpen}
+                aria-label={
+                  courtMechsOpen
+                    ? 'Collapse Noble Court and Mech Bay card'
+                    : 'Expand Noble Court and Mech Bay card'
+                }
+                onClick={() => setCourtMechsOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0 disabled:opacity-50 disabled:text-slate-400"
+              >
+                {courtMechsOpen ? (
+                  <ChevronUp size={16} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={16} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {courtMechsFeedback && (
+            <div
+              role="status"
+              data-testid="wave39-court-mechs-feedback"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{courtMechsFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setCourtMechsFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 disabled:text-slate-400"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {courtMechsOpen && (
+            <div className="space-y-3">
+              {/* 1. 3-Day Steward Mandates */}
+              <div className={subCardCls} data-testid="wave39-steward-mandates-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <Clock size={14} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      3-Day Steward Mandates (+{courtMechsVm.court.stewardEfficiencyBonusPct}% Output)
+                    </span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    {courtMechsVm.court.activeMandateCount} Active · {courtMechsVm.court.expiredMandateCount} Expired
+                  </span>
+                </div>
+
+                {courtMechsVm.court.mandates.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {courtMechsVm.court.mandates.map((m) => (
+                      <article
+                        key={m.stewardId}
+                        data-testid={`steward-mandate-${m.stewardId}`}
+                        className="rounded-lg bg-[#162125] border border-white/10 p-2.5 space-y-2"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">
+                            {m.stewardName}
+                          </strong>
+                          <span
+                            className={
+                              'px-2 py-0.5 rounded text-[10px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                              (m.expired
+                                ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                                : m.daysRemaining === 0
+                                  ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                                  : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                            }
+                          >
+                            {m.statusLabel} · {m.countdownLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] rf-nums">
+                          Overseeing <strong className="text-[#F1EDE2]">{m.assignedBuildingCount}/{m.maxBuildings}</strong>{' '}
+                          buildings · Bonus{' '}
+                          <strong className={m.efficiencyBonusPct > 0 ? 'text-[#9BDFAC]' : 'text-[#F59B94]'}>
+                            +{m.efficiencyBonusPct}%
+                          </strong>{' '}
+                          · Expires Day {m.expiresDay}
+                        </p>
+                        <button
+                          type="button"
+                          data-testid={`renew-mandate-btn-${m.stewardId}`}
+                          disabled={!m.canRenew}
+                          onClick={() => {
+                            const res = renewStewardMandateAction(s, m.stewardId);
+                            notifyCourtMechs(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold text-center transition disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          Renew Mandate (3d)
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <p className={hintCls}>
+                      No 3-day steward mandates issued yet. Assign a steward to boost up to 10 buildings by +18%.
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="issue-first-mandate-btn"
+                      disabled={!courtMechsVm.court.canIssueFirstMandate}
+                      onClick={() => {
+                        const res = renewStewardMandateAction(s);
+                        notifyCourtMechs(res.message, res.ok);
+                      }}
+                      className="min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold whitespace-nowrap shrink-0 transition disabled:opacity-50 disabled:text-slate-400"
+                    >
+                      Issue 3-Day Mandate
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Noble Court & Schemer Intrigue */}
+              <div className={subCardCls} data-testid="wave39-schemer-intrigue-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <Eye size={14} className="text-[#F49766] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Noble Court &amp; Schemer Intrigue</span>
+                  </h4>
+                  <span
+                    data-testid="wave39-schemer-counter"
+                    className={
+                      'px-2 py-0.5 rounded text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                      (courtMechsVm.court.activeSchemerCount > 0 || courtMechsVm.court.loyaltyWarningCount > 0
+                        ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                        : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                    }
+                  >
+                    {courtMechsVm.court.activeSchemerCount} Schemers · Silver {courtMechsVm.silverStock}s
+                  </span>
+                </div>
+
+                {courtMechsVm.court.nobles.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {courtMechsVm.court.nobles.map((n) => (
+                      <article
+                        key={n.nobleId}
+                        data-testid={`court-noble-${n.nobleId}`}
+                        className={
+                          'rounded-lg bg-[#162125] border p-2.5 space-y-2 ' +
+                          (n.loyaltyWarning ? 'border-[#E06A60]/45' : 'border-white/10')
+                        }
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{n.name}</strong>
+                          <span
+                            data-testid={`noble-status-${n.nobleId}`}
+                            className={
+                              'px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                              (n.isSchemer || n.coupPlotProgress > 0
+                                ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                                : n.loyaltyWarning
+                                  ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                                  : n.exposed
+                                    ? 'bg-[#65B5CE]/20 text-[#A1DCEB]'
+                                    : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                            }
+                          >
+                            {n.statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 text-[11px] rf-nums text-[#DAE4E5]">
+                          <span>
+                            Loyalty{' '}
+                            <strong className={n.loyalty < SCHEMER_MAX_LOYALTY ? 'text-[#F59B94]' : 'text-[#9BDFAC]'}>
+                              {n.loyalty}%
+                            </strong>
+                          </span>
+                          <span>· Ambition {n.ambition}%</span>
+                          <span>· Purse {n.personalSilver}s</span>
+                        </div>
+
+                        {n.loyaltyWarning && (
+                          <div
+                            data-testid={`schemer-warning-${n.nobleId}`}
+                            className="rounded-lg bg-[#3A1C1F]/70 border border-[#E06A60]/40 px-2.5 py-1.5 text-[11px] text-[#FFD3CE] space-y-1"
+                          >
+                            <div className="flex items-center gap-1.5 font-bold">
+                              <AlertTriangle size={13} className="text-[#F49766] shrink-0" aria-hidden="true" />
+                              <span>
+                                {n.coupPlotProgress > 0
+                                  ? `Coup Plot ${n.coupPlotProgress}%${n.bribeTargetLabel ? ` · Bribing ${n.bribeTargetLabel}` : ''}`
+                                  : 'Schemer Loyalty Warning — risk of bribery & coup'}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {n.longingWarning && (
+                          <p className="text-[11px] text-[#FFCA80]">
+                            Companion longing: {n.companionLongingDays}d solitary (loyalty stress risk).
+                          </p>
+                        )}
+
+                        <button
+                          type="button"
+                          data-testid={`counter-plot-btn-${n.nobleId}`}
+                          disabled={!n.canCounterPlot}
+                          title={n.counterPlotBlockedReason ?? 'Neutralize schemer intrigue for 40 Silver'}
+                          onClick={() => {
+                            const res = executeCourtCounterPlotAction(s, n.nobleId);
+                            notifyCourtMechs(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold text-center transition disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          Counter-Plot ({n.counterPlotSilverCost} Silver)
+                        </button>
+                        {n.counterPlotBlockedReason && n.loyaltyWarning && (
+                          <p className="text-[11px] text-[#F49766]">{n.counterPlotBlockedReason}</p>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    Court is calm with no active noble intrigue recorded. Watch loyalty below 35% and high ambition for emerging schemers.
+                  </p>
+                )}
+              </div>
+
+              {/* 3. Physical Knowledge Books & Sole-Master Mortal-Loss Risk */}
+              <div className={subCardCls} data-testid="wave39-knowledge-books-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <BookOpen size={14} className="text-[#A1DCEB] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Physical Knowledge Books &amp; Mortal Loss Risk</span>
+                  </h4>
+                  <span
+                    data-testid="wave39-books-risk-badge"
+                    className={
+                      'px-2 py-0.5 rounded text-[11px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                      (courtMechsVm.court.mortalLossRiskCount > 0 || courtMechsVm.court.lostDoctrineCount > 0
+                        ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                        : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                    }
+                  >
+                    {courtMechsVm.court.books.length} Volumes · {courtMechsVm.court.mortalLossRiskCount} At Mortal Risk
+                  </span>
+                </div>
+
+                {courtMechsVm.court.books.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {courtMechsVm.court.books.map((book) => (
+                      <article
+                        key={book.id}
+                        data-testid={`knowledge-book-${book.id}`}
+                        className={
+                          'rounded-lg bg-[#162125] border p-2.5 space-y-2 ' +
+                          (book.mortalLossWarning || book.isLost ? 'border-[#E06A60]/45' : 'border-white/10')
+                        }
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{book.title}</strong>
+                          <span
+                            className={
+                              'px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                              (book.mortalLossWarning || book.isLost
+                                ? 'bg-[#D65A50]/25 text-[#F59B94]'
+                                : book.copies <= 1
+                                  ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                                  : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                            }
+                          >
+                            {book.riskLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] rf-nums">
+                          {book.doctrineLabel} · {book.sourceLabel} · Copies{' '}
+                          <strong className="text-[#F1EDE2]">{book.copies}</strong> · Living Masters{' '}
+                          <strong className="text-[#F1EDE2]">{book.livingMastersCount}</strong>
+                        </p>
+                        {book.warningMessage && (
+                          <div
+                            data-testid={`mortal-loss-warning-${book.id}`}
+                            className="rounded-lg bg-[#3A1C1F]/70 border border-[#E06A60]/40 px-2.5 py-1.5 text-[11px] text-[#FFD3CE] flex items-start gap-1.5"
+                          >
+                            <AlertTriangle size={13} className="text-[#F49766] shrink-0 mt-0.5" aria-hidden="true" />
+                            <span className="min-w-0 break-words">{book.warningMessage}</span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`transcribe-book-btn-${book.id}`}
+                          disabled={!book.canTranscribe}
+                          title={book.transcribeBlockedReason ?? 'Transcribe a physical backup volume'}
+                          onClick={() => {
+                            const res = transcribeCourtBookAction(s, book.id);
+                            notifyCourtMechs(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold text-center transition disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          Transcribe Copy ({book.transcribeWoodCost} Wood · {book.transcribeSilverCost} Silver)
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    No physical Knowledge Books archived yet. Acquire codices from caravans, ancient vaults, or covert heists, and transcribe backups before sole masters perish.
+                  </p>
+                )}
+              </div>
+
+              {/* 4. Biotech Helper Mech Bay (Agrihand / Lifter / Constructoid) */}
+              <div className={subCardCls} data-testid="wave39-biotech-mech-bay-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <Cpu size={14} className="text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Biotech Helper Mech Bay</span>
+                  </h4>
+                  <span
+                    data-testid="wave39-mech-bay-cap"
+                    className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto"
+                  >
+                    {courtMechsVm.mechBay.activeMechCount} Active · {courtMechsVm.mechBay.gestatingMechCount}{' '}
+                    Gestating ({courtMechsVm.mechBay.totalCommittedMechs}/{courtMechsVm.mechBay.maxMechCap} Cap)
+                  </span>
+                </div>
+
+                <p className={hintCls}>
+                  {courtMechsVm.mechBay.techUnlocked
+                    ? `Gestator online (${courtMechsVm.steelStock} Steel · ${courtMechsVm.componentStock} Components available).`
+                    : `Locked until ${courtMechsVm.mechBay.techName} is researched.`}
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {courtMechsVm.mechBay.mechs.map((mech) => (
+                    <article
+                      key={mech.kind}
+                      data-testid={`biotech-mech-card-${mech.kind}`}
+                      className="rounded-lg bg-[#162125] border border-white/10 p-2.5 flex flex-col justify-between gap-2"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{mech.shortName}</strong>
+                          <span className="px-2 py-0.5 rounded bg-[#26363B] text-[#A1DCEB] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                            {mech.statusLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] leading-snug">{mech.roleSummary}</p>
+                        <div className="text-[11px] text-[#FFCA80] font-semibold rf-nums">
+                          {mech.costLabel} · {mech.gestationDays}d · {mech.rechargePowerW}W
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          data-testid={`gestate-mech-btn-${mech.kind}`}
+                          disabled={!mech.canGestate}
+                          title={mech.gestateBlockedReason ?? `Gestate ${mech.name}`}
+                          onClick={() => {
+                            const res = gestateBiotechHelperMechAction(s, mech.kind);
+                            notifyCourtMechs(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold text-center transition disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          Gestate {mech.shortName}
+                        </button>
+                        {mech.gestateBlockedReason && (
+                          <p className="text-[11px] text-[#AEC0C1]">{mech.gestateBlockedReason}</p>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* WAVE 32 CARD 1: GOVERNMENT, REGIMES & RELIGIOUS CIVIL WAR         */}
