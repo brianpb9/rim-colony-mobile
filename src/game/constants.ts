@@ -1,5 +1,7 @@
 import {
   EdictId,
+  HelmetKind,
+  HelmetQuality,
   PrefabId,
   ResourceType,
   RoleType,
@@ -760,6 +762,66 @@ export const WEAPONS: Record<WeaponType, WeaponDef> = {
     requiresTech: 'armory',
   },
 };
+
+export interface HelmetDef {
+  id: HelmetKind;
+  name: string;
+  armorPct: number;
+  headshotMitigationPct: number;
+  accuracyBonus: number;
+  cost: Partial<Record<ResourceType, number>>;
+  clothCost?: number;
+  requiresTech?: TechId;
+  requiresAnyTech?: TechId[];
+  description: string;
+}
+
+export const HELMETS: Record<HelmetKind, HelmetDef> = {
+  cloth_hood: {
+    id: 'cloth_hood',
+    name: 'Reinforced Hood',
+    armorPct: 6,
+    headshotMitigationPct: 20,
+    accuracyBonus: 0,
+    cost: { wood: 4 },
+    clothCost: 2,
+    description: 'Layered frontier hood (+6% armor, -20% headshot severity). Uses 2 cloth or 4 wood.',
+  },
+  steel_helmet: {
+    id: 'steel_helmet',
+    name: 'Steel Frontier Helmet',
+    armorPct: 16,
+    headshotMitigationPct: 45,
+    accuracyBonus: 0.04,
+    cost: { steel: 12, wood: 4 },
+    requiresAnyTech: ['metallurgy', 'armory'],
+    description: 'Forged steel dome (+16% armor, -45% headshot severity, +4% combat composure).',
+  },
+  flak_helmet: {
+    id: 'flak_helmet',
+    name: 'Tactical Flak Helmet',
+    armorPct: 24,
+    headshotMitigationPct: 65,
+    accuracyBonus: 0.07,
+    cost: { steel: 20, wood: 4 },
+    requiresTech: 'armory',
+    description: 'Composite tactical helmet (+24% armor, -65% headshot severity, +7% combat accuracy).',
+  },
+};
+
+export const HELMET_QUALITY_ARMOR_BONUS: Record<HelmetQuality, number> = {
+  normal: 0,
+  good: 4,
+  masterwork: 8,
+};
+
+export const COAT_ARMOR_PCT = {
+  coat: 6,
+  wrap: 5,
+  parka: 14,
+} as const;
+
+export const MAX_COMBAT_ARMOR_PCT = 62;
 
 export const ROLE_LABELS: Record<RoleType, { label: string; short: string; color: string }> = {
   builder: { label: 'Builder', short: 'Build', color: '#f59e0b' },

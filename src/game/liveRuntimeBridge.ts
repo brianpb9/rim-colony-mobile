@@ -20,7 +20,14 @@ import {
   type RaiderCommanderTactic,
   type TacticalMedicine17State,
 } from './combat/tacticalMedicine17';
-import { getCachedRoomThermalMap, getColonyPower, syncPhysicalInnGuests } from './engine';
+import { TRADE_OFFERS } from './constants';
+import {
+  addAlert,
+  executeTrade,
+  getCachedRoomThermalMap,
+  getColonyPower,
+  syncPhysicalInnGuests,
+} from './engine';
 import {
   collectOnMapSceneCandidates,
   prioritizeSingleMapEvent,
@@ -88,7 +95,8 @@ import {
   stepStoryletDirector18,
   type StoryletDirectorSummary,
 } from './story/storyletDirector18';
-import type { GameState, Pawn, Tile } from './types';
+import { mealHeld } from './story/campLife';
+import type { GameState, Pawn, ResourceType, Tile } from './types';
 import { announce, type NewsCategory } from './world/campNews';
 import {
   ensureGeopoliticsLegacy17,
@@ -309,6 +317,30 @@ export interface AutopilotSeasonalFairResult {
   silverSpent: number;
 }
 
+export interface AutopilotLeaderTradeItem {
+  offerId: string;
+  side: 'buy' | 'sell';
+  resource: ResourceType;
+  quantity: number;
+  silverDelta: number;
+}
+
+export interface AutopilotLeaderTradeResult {
+  traded: boolean;
+  reason:
+    | 'traded'
+    | 'not_hands_free'
+    | 'no_trader'
+    | 'already_traded_visit'
+    | 'emergency'
+    | 'no_eligible_trade'
+    | 'game_ended';
+  visitKey?: string;
+  trades: AutopilotLeaderTradeItem[];
+  netSilverDelta: number;
+  summary?: string;
+}
+
 interface BridgeRuntimeClock {
   lastCoarseSim: number;
   lastDailyBoundaryDay: number;
@@ -316,6 +348,7 @@ interface BridgeRuntimeClock {
   lastAutoTraditionDay: number;
   lastAutoRelicDay: number;
   lastAutoFairDay: number;
+  tradedCaravanVisitKeys: Set<string>;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
   deerBushObservedKey: string;
@@ -371,6 +404,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastAutoTraditionDay: 0,
     lastAutoRelicDay: 0,
     lastAutoFairDay: 0,
+    tradedCaravanVisitKeys: new Set<string>(),
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
     deerBushObservedKey: '',
@@ -2105,6 +2139,180 @@ export function buildColonyChroniclePulse(s: GameState): string[] {
 }
 
 // ============================================================================
+// Wave 22 Track 5: Autonomous Leader Caravan Trading (Hands-Free Autopilot)
+// ============================================================================
+
+const LEADER_TRADE_LABELS: Record<ResourceType, string> = {
+  wood: 'Wood',
+  stone: 'Stone',
+  steel: 'Steel',
+  raw_food: 'Raw Food',
+  meal: 'Meals',
+  medicine: 'Medicine',
+  silver: 'Silver',
+};
+
+/**
+ * Autonomous Leader Caravan Trading (Wave 22 Track 5):
+ * Runs ONLY when hands-free Autopilot is active (`handsFreeActive(s)`), a Frontier
+ * Trader caravan is visiting (`s.trader?.available`), and ZERO active emergencies exist.
+ * Strictly capped at 1 trade pass per trader arrival, protects pending `weaponQueue`
+ * steel/wood spend (Suite 110), uses real colony Silver & real trader stock via atomic
+ * `executeTrade(s, offer.id)` (zero freebies, zero arbitrage), and logs a crisp
+ * Leader trade announcement without pausing or asking the player for clicks.
+ */
+export function stepAutopilotLeaderTrading(s: GameState): AutopilotLeaderTradeResult {
+  if (!s || s.gameOver || s.victory) {
+    return { traded: false, reason: 'game_ended', trades: [], netSilverDelta: 0 };
+  }
+  if (!handsFreeActive(s) || s.autopilot?.enabled !== true) {
+    return { traded: false, reason: 'not_hands_free', trades: [], netSilverDelta: 0 };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { traded: false, reason: 'no_eligible_trade', trades: [], netSilverDelta: 0 };
+  }
+  if (!s.trader?.available || TRADE_OFFERS.length === 0) {
+    return { traded: false, reason: 'no_trader', trades: [], netSilverDelta: 0 };
+  }
+
+  const visitKey =
+    s.trader.visitId ??
+    `${s.trader.name || 'frontier_caravan'}_${Math.floor(s.trader.leavesAt ?? 0)}`;
+  const clock = getOrCreateClock(s);
+  if (clock.tradedCaravanVisitKeys.has(visitKey)) {
+    return {
+      traded: false,
+      reason: 'already_traded_visit',
+      visitKey,
+      trades: [],
+      netSilverDelta: 0,
+    };
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  if (hasActiveColonyEmergency(s, campCrew)) {
+    return {
+      traded: false,
+      reason: 'emergency',
+      visitKey,
+      trades: [],
+      netSilverDelta: 0,
+    };
+  }
+
+  const pop = Math.max(1, campCrew.length);
+  const hasPendingWeaponOrders = weaponQueue(s).length > 0;
+  const trades: AutopilotLeaderTradeItem[] = [];
+  const soldResources = new Set<ResourceType>();
+  let netSilverDelta = 0;
+
+  const tryOffer = (offerId: string): boolean => {
+    const offer = TRADE_OFFERS.find((o) => o.id === offerId);
+    if (!offer) return false;
+    if (offer.side === 'buy' && soldResources.has(offer.resource)) return false;
+    const silverBefore = s.resources.silver ?? 0;
+    const resourceBefore = s.resources[offer.resource] ?? 0;
+    if (!executeTrade(s, offer.id)) return false;
+    const silverDelta = (s.resources.silver ?? 0) - silverBefore;
+    const quantity = Math.abs((s.resources[offer.resource] ?? 0) - resourceBefore);
+    trades.push({
+      offerId: offer.id,
+      side: offer.side,
+      resource: offer.resource,
+      quantity: quantity > 0 ? quantity : offer.quantity,
+      silverDelta,
+    });
+    netSilverDelta += silverDelta;
+    if (offer.side === 'sell') soldResources.add(offer.resource);
+    return true;
+  };
+
+  // 1. Sell genuine surpluses first to grow colony Silver organically
+  if (!hasPendingWeaponOrders && (s.resources.wood ?? 0) > 120) {
+    tryOffer('sell_wood');
+  }
+  if ((s.resources.stone ?? 0) > 90) {
+    tryOffer('sell_stone');
+  }
+  const availableMeals = (s.resources.meal ?? 0) - mealHeld(s);
+  const hasSurplusFood =
+    availableMeals >= Math.max(20, pop * 5) ||
+    ((s.resources.raw_food ?? 0) > 80 && availableMeals >= pop * 3 + 5);
+  if (hasSurplusFood) {
+    tryOffer('sell_meals');
+  }
+
+  // 2. Buy genuinely needed supplies using real Silver & real trader stock
+  const effectiveFood = availableMeals + (s.resources.raw_food ?? 0) * 0.5;
+  if (effectiveFood < pop * 2 && (s.resources.silver ?? 0) >= 60) {
+    tryOffer('buy_meals');
+  }
+  if ((s.resources.medicine ?? 0) < pop + 2) {
+    tryOffer('buy_meds');
+  }
+  if ((s.resources.steel ?? 0) < 25 && (s.resources.silver ?? 0) >= 90) {
+    tryOffer('buy_steel');
+  }
+
+  if (trades.length === 0) {
+    return {
+      traded: false,
+      reason: 'no_eligible_trade',
+      visitKey,
+      trades: [],
+      netSilverDelta: 0,
+    };
+  }
+
+  clock.tradedCaravanVisitKeys.add(visitKey);
+  if (clock.tradedCaravanVisitKeys.size > 16) {
+    const oldest = clock.tradedCaravanVisitKeys.values().next().value;
+    if (oldest !== undefined) clock.tradedCaravanVisitKeys.delete(oldest);
+  }
+
+  const parts = trades.map((t) => {
+    const verb = t.side === 'buy' ? 'bought' : 'sold';
+    const sign = t.silverDelta >= 0 ? '+' : '';
+    return `${verb} ${t.quantity} ${LEADER_TRADE_LABELS[t.resource]} (${sign}${t.silverDelta} Silver)`;
+  });
+  const summary = `👑 Leader traded with visiting caravan: ${parts.join(', ')}.`;
+  const leader =
+    campCrew.find((p) => p.id === s.mayorId) ??
+    campCrew.find((p) => p.isMayor) ??
+    campCrew[0];
+
+  if (leader) {
+    addAlert(s, 'Leader Caravan Trade', summary, 'good', leader.x, leader.y);
+    announce(s, {
+      actor: leader,
+      category: 'market',
+      title: 'Leader Caravan Trade',
+      text: summary,
+      plan: `leader_trade_${visitKey}`,
+    });
+    trimLiveCampNews(s);
+    emitLiving(s, {
+      kind: 'effect',
+      actor: leader.id,
+      action: 'leader_trade',
+      plan: `leader_trade_${visitKey}`,
+      text: summary,
+      x: leader.x,
+      y: leader.y,
+    });
+  }
+
+  return {
+    traded: true,
+    reason: 'traded',
+    visitKey,
+    trades,
+    netSilverDelta,
+    summary,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -2153,6 +2361,11 @@ export function stepLiveRuntimeBridge(s: GameState): void {
     stepAutopilotGuildContracts(s);
     stepAutopilotCultureAndRelics(s);
     stepAutopilotSeasonalFrontierFair(s);
+  }
+
+  // 5b. Wave 22 Track 5: Autonomous Leader Caravan Trading during active hands-free visits
+  if (handsFreeActive(s) && s.trader?.available) {
+    stepAutopilotLeaderTrading(s);
   }
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director

@@ -5,8 +5,12 @@ import { civilizationWoodDemand, findIndoorWorkshopSite, neighborhoodDemand } fr
 import { findSites, safeTrees, withinArea } from './ai/projectSites';
 import { isScheduleSleepHour } from './ai/utility';
 import { availableForAssignment, isAtCamp } from './character/journey';
-import { clothStock, fiberShort, isKit, kitPatterns, pendingSewing, sewingSpots, startTailoring,
-  type KitKind, type Tailoring } from './character/wardrobe';
+import {
+  clothStock, craftCarvedSculpture, craftFrontierManual, fiberShort, isKit, kitPatterns,
+  MAX_CARVED_SCULPTURES, MAX_FRONTIER_MANUALS, pendingSewing, releaseIndoorDepotPickups,
+  sewingSpots, startTailoring, stationIssue, stepIndoorWardrobeAndArmoryPickup,
+  type KitKind, type Pattern, type Tailoring,
+} from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
 import { STRUCTURES, WEAPONS } from './constants';
 import { applyToolAtTile, getAmbientTemperature } from './engine';
@@ -116,13 +120,14 @@ export function industryOnHold(s:GameState,t:Tile) {
 }
 export function releaseIndustry(s:GameState) {
   releasePickups(s);
+  releaseIndoorDepotPickups(s);
   reviews.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
   for(const p of s.pawns) {
     const j=p.job;
-    if((j.type==='tailor' && equipment(j.tailoring)) ||
+    if((j.type==='tailor' && (equipment(j.tailoring) || (j.tailoring?.automatic && j.tailoring?.spare))) ||
        (j.type==='build' && s.tiles[j.targetY??-1]?.[j.targetX??-1]?.blueprint?.projectId===tag)){
       p.job={type:'idle',label:'Idle'};p.path=[];p.idleWaitUntil=0;
     }
@@ -541,10 +546,18 @@ export function ensureAutoSupplyQuotas(
   let spareWood=Math.floor(s.resources.wood)-pendingWorkshopWood-pendingWeaponWood;
   let spareSteel=Math.floor(s.resources.steel)-pendingWorkshopSteel-pendingWeaponSteel;
 
+  const hasDepotShelves=(getColonyIndex(s).structureCounts.shelf??0)>0;
+
   for(const q of ordered){
     if(weaponsOnly && q.id!=='weapons')continue;
     if(q.paused){skipped.push(q.id+':paused');continue;}
-    if(!q.seeking && !q.boosted){
+    const allowIndoorArmorySpare=
+      q.id==='weapons' &&
+      hasDepotShelves &&
+      s.day>=2 &&
+      hasBasicFoodAndShelter(s) &&
+      countColonyWeaponCoverage(s).armedOrPending<countColonyWeaponCoverage(s).adults+2;
+    if(!q.seeking && !q.boosted && !allowIndoorArmorySpare){
       const ov=s.autoIndustry?.quotas?.[q.id];
       if(ov?.seeking)delete ov.seeking;
       continue;
@@ -601,16 +614,24 @@ export function ensureAutoSupplyQuotas(
       const effectiveSteelFloor=q.boosted
         ? Math.min(25,shield.baseReserve)
         : Math.max(steelFloor,shield.totalFloor);
+      const hasDepotShelves=(getColonyIndex(s).structureCounts.shelf??0)>0;
       const surplusReserveArmory=
         stations.hasForge &&
         s.resources.steel>=shield.totalFloor+60 &&
         wCov.upgradedOrPending<wCov.adults+1;
-      if(!needsStarterUpgrade && !needsUnarmed && !surplusReserveArmory && !q.boosted)continue;
+      const surplusIndoorArmory=
+        hasDepotShelves &&
+        s.day>=2 &&
+        hasBasicFoodAndShelter(s) &&
+        wCov.armedOrPending<wCov.adults+2 &&
+        ((stations.hasForge && spareSteel>=effectiveSteelFloor+32 && spareWood>=woodFloor+14) ||
+          spareWood>=woodFloor+36);
+      if(!needsStarterUpgrade && !needsUnarmed && !surplusReserveArmory && !surplusIndoorArmory && !q.boosted)continue;
       let chosen=selectAutoHeirloomWeapon(
         s,
         spareWood-woodFloor,
         spareSteel-effectiveSteelFloor,
-        { allowStarterFallback: needsUnarmed }
+        { allowStarterFallback: needsUnarmed || surplusIndoorArmory }
       );
       // If an adult is still literally unarmed (`fists`) and food/shelter baseline is met,
       // allow real paid bow/knife/pistol/rifle crafting above a modest survival reserve
@@ -735,7 +756,137 @@ export function ensureAutoSupplyQuotas(
     }
   }
 
+  // 5. Wave 22 Track 2: RimWorld 1.5/1.6 Frontier Skill Manuals (2 wood + 1 cloth)
+  //    & Carved Sculptures (8 stone or 8 wood) for indoor shelves & room beauty!
+  if(!weaponsOnly && s.day>=2 && hasBasicFoodAndShelter(s)){
+    const idx=getColonyIndex(s);
+    const crew=s.pawns.filter(local);
+    const heads=crew.length;
+    const w=clothStock(s);
+    const manualCap=Math.min(MAX_FRONTIER_MANUALS,Math.max(2,Math.ceil(heads/2)));
+    const manualsNow=w.manuals?.length??0;
+    if(
+      (idx.structureCounts.research_bench??0)>0 &&
+      manualsNow<manualCap &&
+      w.cloth>=1 &&
+      spareWood>=baseWoodReserve+2 &&
+      !s.autoIndustry?.quotas?.manual?.paused
+    ){
+      const author=crew
+        .filter(p=>ablePawn(s,p) && (p.age??18)>=18)
+        .sort((a,b)=>b.skills.intellectual-a.skills.intellectual || a.id.localeCompare(b.id))[0];
+      if(author){
+        const bound=craftFrontierManual(s,author);
+        if(bound){
+          spareWood-=2;
+          manualsAuthored++;
+          queued.push('frontier_manual:'+bound.skill);
+        }
+      }
+    }
+
+    const sculptureCap=Math.min(MAX_CARVED_SCULPTURES,Math.max(2,Math.floor(heads/2)+1));
+    const sculpturesNow=w.sculptures?.length??0;
+    if((idx.structureCounts.shelf??0)>0 && sculpturesNow<sculptureCap){
+      const useStone=s.resources.stone>=28;
+      const useWood=!useStone && spareWood>=baseWoodReserve+30;
+      if(useStone || useWood){
+        const sculptor=crew
+          .filter(p=>ablePawn(s,p) && (p.age??18)>=18)
+          .sort((a,b)=>b.skills.construction-a.skills.construction || a.id.localeCompare(b.id))[0];
+        if(sculptor){
+          const carved=craftCarvedSculpture(s,sculptor,useStone?'stone':'wood');
+          if(carved){
+            if(!useStone)spareWood-=8;
+            queued.push('sculpture:'+carved.material);
+          }
+        }
+      }
+    }
+  }
+
   return {queued,skipped,manualsAuthored};
+}
+
+/**
+ * Pure planner for proactive spare coats, work gear, and cloth weaving into indoor shelves.
+ * Caps spare clothes at `pop + 2` and always verifies real fiber/cloth funding (ZERO freebies).
+ */
+export function planSpareWardrobeOrder(s:GameState):{pattern:Pattern;reason:string}|null {
+  if(!permitted(s) || unsafe(s) || !materials(s))return null;
+  const idx=getColonyIndex(s);
+  const hasSewingTable=(idx.structureCounts.sewing_table??0)>0;
+  const hasLoom=(idx.structureCounts.loom??0)>0;
+  if(!hasSewingTable && !hasLoom)return null;
+
+  const w=clothStock(s);
+  const pop=Math.max(1,s.pawns.filter(local).length);
+  const transit=s.stockDelivery?.items ?? [];
+  const coatsOnShelf=w.shelf.length+transit.filter(o=>Boolean(o.coat)).length;
+  const gearOnShelf=(w.tools?.length??0)+transit.filter(o=>Boolean(o.gear)).length;
+  const maxSpareCoats=pop+2;
+  const maxSpareGear=Math.max(2,pop);
+
+  if(hasSewingTable && coatsOnShelf<maxSpareCoats){
+    const preferredLayer:Pattern=
+      s.research.unlocked.weaving && (s.biome==='tundra' || s.season==='winter' || s.season==='autumn')
+        ? 'parka'
+        : s.research.unlocked.weaving && (s.biome==='desert' || s.season==='summer')
+          ? 'wrap'
+          : 'coat';
+    const layerOrder:Pattern[]=preferredLayer==='coat'?['coat']:[preferredLayer,'coat'];
+    for(const pat of layerOrder){
+      if(!stationIssue(s,pat) && !fiberShort(s,pat)){
+        return {pattern:pat,reason:`Stocking spare ${pat} (${coatsOnShelf}/${maxSpareCoats}) for indoor wardrobe shelf.`};
+      }
+    }
+  }
+
+  if(hasSewingTable && gearOnShelf<maxSpareGear){
+    const armorPaused=Boolean(s.autoIndustry?.quotas?.armor?.paused);
+    const gearPool:KitKind[]=s.research.unlocked.weaving
+      ? [...(armorPaused?[]:(['vest'] as const)),'gloves','belt','mitts']
+      : ['gloves','belt','mitts'];
+    const existingKinds=new Set([
+      ...(w.tools??[]).map(g=>g.kind),
+      ...transit.map(o=>o.gear?.kind).filter(Boolean),
+    ]);
+    const orderedGear=[
+      ...gearPool.filter(k=>!existingKinds.has(k)),
+      ...gearPool.filter(k=>existingKinds.has(k)),
+    ];
+    for(const kind of orderedGear){
+      if(!stationIssue(s,kind) && !fiberShort(s,kind)){
+        return {pattern:kind,reason:`Stocking spare ${kitPatterns[kind].name.toLowerCase()} for indoor shelves.`};
+      }
+    }
+  }
+
+  if(hasLoom && w.cloth<Math.max(4,pop) && w.fiber>=4 && !stationIssue(s,'weave')){
+    return {pattern:'weave',reason:'Weaving surplus fiber into cloth bolts for indoor storage.'};
+  }
+
+  return null;
+}
+
+function assignSpareWardrobe(s:GameState,r:Review):boolean {
+  const plan=planSpareWardrobeOrder(s);
+  if(!plan)return false;
+  const station=plan.pattern==='weave'
+    ? sewingSpots(s,'weave').find(t=>withinArea(s,t,s.autonomy!.policy.radius))
+    : bench(s);
+  if(!station || !canDispatch(s,station))return false;
+  const makers=s.pawns
+    .filter(p=>p.job.type==='idle' && ablePawn(s,p) && knowsSewing(p) &&
+      !p.carrying && !isScheduleSleepHour(p,s.hour) && p.food>=35 && p.rest>=38)
+    .sort((a,b)=>b.skills.construction-a.skills.construction||a.id.localeCompare(b.id));
+  for(const p of makers){
+    if(startTailoring(s,p,{person:p.id,pattern:plan.pattern,automatic:true,spare:true})){
+      r.note=p.name+' · '+plan.reason;
+      return true;
+    }
+  }
+  return false;
 }
 
 function assign(s:GameState,r:Review) {
@@ -753,6 +904,7 @@ function assign(s:GameState,r:Review) {
 }
 
 export function stepAutoIndustry(s:GameState) {
+  stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
   const prev=reviews.get(s);
   const elapsed=prev?.lastTime!==undefined ? Math.max(0,s.gameTime-prev.lastTime) : 0;
@@ -801,6 +953,7 @@ export function stepAutoIndustry(s:GameState) {
   }
   const proposal=choose(s);
   if(!proposal){
+    if(assignSpareWardrobe(s,r))return;
     r.note=autoRes.queued.length
       ? 'Standing quotas queued '+autoRes.queued.join(', ')+'.'
       : 'No unmet equipment need within available cloth and fiber.';

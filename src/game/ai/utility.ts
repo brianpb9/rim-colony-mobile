@@ -6,7 +6,16 @@ import { canWorkHere, routeToWork, workSite } from './fieldSense';
 import { weighShiftPlan } from './mobilePlan';
 import { weighVacancy } from './succession';
 import { canHeatStove } from './powerPlan';
-import { autoSurplusDish, kitchenPlan, mealTarget, recipes, storyCook } from '../recipes';
+import {
+  activeCookReservations,
+  autoSurplusDish,
+  BULK_COOK_BATCH,
+  canBulkCookAtStove,
+  kitchenPlan,
+  mealTarget,
+  recipes,
+  storyCook,
+} from '../recipes';
 import { deskStatus, researchOnly, scholarsDesk } from './scholar';
 import { quarryRoute } from './quarry';
 import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
@@ -1223,8 +1232,10 @@ export function chooseUtilityJob(
   const cookPrio = getRolePriority(pawn, 'cook');
   const ordered=cookPrio>0 && state.kitchen?.order && !storyCook(state,pawn) ? kitchenPlan(state):null;
   const dynamicMealTarget = mealTarget(state);
+  const cookReservations = cookPrio > 0 && !ordered ? activeCookReservations(state, pawn.id) : { reservedRaw: 0, incomingMeals: 0 };
   if (cookPrio > 0 && (ordered ? ordered.dish :
-      state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < dynamicMealTarget)) {
+      state.resources.raw_food - cookReservations.reservedRaw >= (handsFreeActive(state) ? 2 : 3) &&
+      state.resources.meal + cookReservations.incomingMeals < dynamicMealTarget)) {
     const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
     const campfires = idx.structureTiles.campfire ?? [];
     // Up to three extra walking steps can pay for themselves during
@@ -1246,22 +1257,27 @@ export function chooseUtilityJob(
       const lowFood = state.resources.meal < colonistCount * 2;
       const lowFoodBoost = lowFood ? 14 : 0;
       const kitchenRoomBonus = Math.round(kitchenModScore(kitchen) * 0.5);
-      const chosenDish =
-        ordered?.dish ?? (handsFreeActive(state) && !storyCook(state, pawn) ? autoSurplusDish(state) : undefined);
+      const bulkCook = canBulkCookAtStove(state, kitchen, pawn);
+      const chosenDish = bulkCook
+        ? undefined
+        : ordered?.dish ?? (handsFreeActive(state) && !storyCook(state, pawn) ? autoSurplusDish(state) : undefined);
       candidates.push({
         jobType: 'cook', adviserSite: kitchen,
-        label: 'Cooking',
+        label: bulkCook ? 'Bulk cooking 4 meals' : 'Cooking',
         score:
           priorityScore(cookPrio) +
           pawn.skills.cooking * 1.2 +
           mentorCook.bonus +
           lowFoodBoost + provisionPriority(state,pawn,'cook') +
           kitchenRoomBonus +
+          (bulkCook ? 2 : 0) +
           workSchedMod,
         reason: joinReason(
-          lowFood
-            ? `meals are low (${Math.floor(state.resources.meal)}) and Cook priority is ${cookPrio}`
-            : `stocking meals (${Math.floor(state.resources.meal)}) at Cook priority ${cookPrio}`,
+          bulkCook
+            ? `bulk cooking 4 meals (${Math.floor(state.resources.meal)}/${ordered?.target ?? dynamicMealTarget}) at Cook priority ${cookPrio}`
+            : lowFood
+              ? `meals are low (${Math.floor(state.resources.meal)}) and Cook priority is ${cookPrio}`
+              : `stocking meals (${Math.floor(state.resources.meal)}) at Cook priority ${cookPrio}`,
           mentorCook.note
         ),
         apply: () => {
@@ -1273,15 +1289,25 @@ export function chooseUtilityJob(
           if (path.length === 0 && d > 1.8) return false;
           const isStove = kitchen.structure!.type === 'stove';
           pawn.path = path;
-          pawn.job = {
-            type: 'cook',
-            targetX: kitchen.x,
-            targetY: kitchen.y,
-            progress: 0,
-            progressMax: chosenDish ? recipes[chosenDish].work : isStove ? 1.8 : 3.2,
-            label: chosenDish ? 'Cooking '+recipes[chosenDish].name : isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
-            ...(chosenDish ? {dish:chosenDish} : {}),
-          };
+          pawn.job = bulkCook
+            ? {
+                type: 'cook',
+                targetX: kitchen.x,
+                targetY: kitchen.y,
+                progress: 0,
+                progressMax: recipes.standard.work,
+                batch: BULK_COOK_BATCH,
+                label: 'Bulk cooking 4 meals',
+              }
+            : {
+                type: 'cook',
+                targetX: kitchen.x,
+                targetY: kitchen.y,
+                progress: 0,
+                progressMax: chosenDish ? recipes[chosenDish].work : isStove ? 1.8 : 3.2,
+                label: chosenDish ? 'Cooking '+recipes[chosenDish].name : isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
+                ...(chosenDish ? {dish:chosenDish} : {}),
+              };
           beginProvision(state,pawn,'cook',kitchen);
           return true;
         },

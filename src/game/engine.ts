@@ -20,7 +20,7 @@ import { deskStatus, researchOnly } from './ai/scholar';
 import { advanceAttack, closestThreat, combatReady, targetable } from './ai/attack';
 import { recordStoveMeal, stoveDemand, withdrawAppliance } from './ai/powerPlan';
 import { cancelQuarry, stoneDelivered } from './ai/quarry';
-import { saveStraw, stepTailoring, warmth, sunProtection, wearLayer, workGearRate } from './character/wardrobe';
+import { coatType, saveStraw, stepTailoring, warmth, sunProtection, wearLayer, workGearRate } from './character/wardrobe';
 import { introduce } from './ai/arrivals';
 import { fitBonus, onWeaponSwap, stepWeaponOrder } from './ai/weaponOrders';
 import { stepBurial, stopBurial, updateBurials } from './ai/burial';
@@ -52,10 +52,14 @@ import { readyToHarvest } from './harvest';
 import { stepDeerShelter } from './story/deerShelter';
 import { isResting, planRest, prepareRestRoute, restJobLabel, tryRestAt } from './character/rest';
 import {
+  COAT_ARMOR_PCT,
   COLONY_EDICTS,
   DEFAULT_TRADER_SILVER,
   DEFAULT_TRADER_STOCK,
   DIRECTORS,
+  HELMETS,
+  HELMET_QUALITY_ARMOR_BONUS,
+  MAX_COMBAT_ARMOR_PCT,
   RAIDER_NAMES,
   ROOM_PREFABS,
   SCENARIOS,
@@ -76,6 +80,7 @@ import {
   adjustRelation,
   applyPawnStress,
   evaluateReciprocityForPawn,
+  getActiveInspiration,
   reviewBedOffers,
   getRelation,
   performSocialInteraction,
@@ -128,9 +133,13 @@ import {
   BiomeType,
   BodyPartSlot,
   BodyPartState,
+  CombatArmorBreakdown,
   EdictId,
   GameAlert,
   GameState,
+  HelmetItem,
+  HelmetKind,
+  HelmetQuality,
   Pawn,
   PawnFaction,
   PawnJob,
@@ -2455,6 +2464,94 @@ export function spottingBonus(s:GameState, shooter:Pawn, target:Pawn) {
   return (bond==='friend'||bond==='lover'||bond==='spouse') ? .13 : .085;
 }
 
+/**
+ * Pure unified RimWorld-style combat armor & headgear breakdown for any pawn.
+ * Combines:
+ *  - Worn coat layer (`pawn.worn`: Patch Coat +6%, Sun Wrap +5%, Quilted Parka +14%; halved if tattered < 50% condition)
+ *  - Best non-stacking torso armor (`hasArmor` Composite/Flak Vest +35%, `mining` +25% while mining / +10% otherwise, `vest` Padded Vest +12%)
+ *  - Craftable helmet (`pawn.helmet`: Reinforced Hood +6%, Steel Helmet +16%, Tactical Flak Helmet +24%, +4% good / +8% masterwork; halved if < 50% condition)
+ * Smooth multiplicative diminishing-returns combination capped strictly at 62% max reduction.
+ */
+export function computePawnCombatArmor(
+  _state: GameState | null | undefined,
+  pawn: Pawn
+): CombatArmorBreakdown {
+  const breakdown: string[] = [];
+
+  // 1. Worn Coat Layer (pawn.worn)
+  let coatArmorPct = 0;
+  if (pawn.worn && pawn.worn.condition > 0) {
+    const kind = coatType(pawn.worn);
+    const base = COAT_ARMOR_PCT[kind] ?? 6;
+    const tattered = pawn.worn.condition < 50;
+    coatArmorPct = Math.round((tattered ? base * 0.5 : base) * 100) / 100;
+    const label =
+      kind === 'parka' ? 'Quilted Parka' : kind === 'wrap' ? 'Sun Wrap' : 'Patch Coat';
+    breakdown.push(`${label}${tattered ? ' [tattered]' : ''} (+${coatArmorPct}%)`);
+  }
+
+  // 2. Torso / Work Gear Body Armor (non-stacking: best single torso armor wins)
+  let vestArmorPct = 0;
+  let vestLabel = '';
+  if (pawn.hasArmor) {
+    vestArmorPct = 35;
+    vestLabel = 'Flak Vest (+35%)';
+  }
+  if (pawn.workGear?.kind === 'mining') {
+    const miningPct = pawn.job?.type === 'mine' ? 25 : 10;
+    if (miningPct > vestArmorPct) {
+      vestArmorPct = miningPct;
+      vestLabel =
+        pawn.job?.type === 'mine'
+          ? `Miner's Armor [mining] (+${miningPct}%)`
+          : `Miner's Armor (+${miningPct}%)`;
+    }
+  } else if (pawn.workGear?.kind === 'vest') {
+    if (12 > vestArmorPct) {
+      vestArmorPct = 12;
+      vestLabel = 'Padded Vest (+12%)';
+    }
+  }
+  if (vestLabel) breakdown.push(vestLabel);
+
+  // Combined body armor (coat + best torso armor) via multiplicative layer checks
+  const bodyArmorPct =
+    Math.round((1 - (1 - coatArmorPct / 100) * (1 - vestArmorPct / 100)) * 10000) / 100;
+
+  // 3. Craftable Helmet Layer (pawn.helmet)
+  let helmetArmorPct = 0;
+  let headshotMitigationPct = 0;
+  let combatAccuracyBonus = 0;
+  if (pawn.helmet && HELMETS[pawn.helmet.kind] && pawn.helmet.condition > 0) {
+    const def = HELMETS[pawn.helmet.kind];
+    const qualityBonus = HELMET_QUALITY_ARMOR_BONUS[pawn.helmet.quality] ?? 0;
+    const damaged = pawn.helmet.condition < 50;
+    const condMult = damaged ? 0.5 : 1;
+    helmetArmorPct = Math.round((def.armorPct + qualityBonus) * condMult * 100) / 100;
+    headshotMitigationPct = Math.round(def.headshotMitigationPct * condMult * 100) / 100;
+    combatAccuracyBonus = Math.round(def.accuracyBonus * condMult * 10000) / 10000;
+    const qTag = pawn.helmet.quality !== 'normal' ? `${pawn.helmet.quality}, ` : '';
+    const dTag = damaged ? ' [damaged]' : '';
+    breakdown.push(`${def.name}${dTag} (${qTag}+${helmetArmorPct}%)`);
+  }
+
+  // Smooth RimWorld multiplicative diminishing-returns cap at 62%
+  const rawCombinedPct =
+    (1 - (1 - coatArmorPct / 100) * (1 - vestArmorPct / 100) * (1 - helmetArmorPct / 100)) * 100;
+  const totalArmorPct = Math.min(MAX_COMBAT_ARMOR_PCT, Math.round(rawCombinedPct * 100) / 100);
+
+  return {
+    bodyArmorPct,
+    coatArmorPct,
+    vestArmorPct,
+    helmetArmorPct,
+    totalArmorPct,
+    headshotMitigationPct,
+    combatAccuracyBonus,
+    breakdown,
+  };
+}
+
 function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const w = WEAPONS[attacker.weapon];
   if (!w.melee && !hasLineOfSight(state, attacker.x, attacker.y, target.x, target.y)) {
@@ -2468,9 +2565,13 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   attacker.facing = Math.atan2(target.y - attacker.y, target.x - attacker.x);
 
   const impair = getPawnImpairment(attacker);
+  const attackerArmor = computePawnCombatArmor(state, attacker);
 
   if (w.melee) {
-    const skillBonus = (attacker.skills.melee - 5) * 0.025 + fitBonus(state,attacker);
+    const skillBonus =
+      (attacker.skills.melee - 5) * 0.025 +
+      fitBonus(state, attacker) +
+      attackerArmor.combatAccuracyBonus * 0.5;
     const hitChance = Math.min(0.95, Math.max(0.35, (w.accuracy + skillBonus) * impair.accuracyMult));
     sound.play('hit');
     if (simulationRandom() <= hitChance) {
@@ -2493,7 +2594,10 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   );
   const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
   const cover = computeCoverBonus(state, target, attacker.x, attacker.y);
-  const skillBonus = (attacker.skills.shooting - 5) * 0.025 + fitBonus(state,attacker);
+  const skillBonus =
+    (attacker.skills.shooting - 5) * 0.025 +
+    fitBonus(state, attacker) +
+    attackerArmor.combatAccuracyBonus;
   const assist=spottingBonus(state,attacker,target);
   const base=w.accuracy + skillBonus - cover * 0.55 - dist * 0.015;
   const chance=(bonus:number)=>Math.min(0.94,Math.max(0.18,(base+bonus)*impair.accuracyMult));
@@ -2530,6 +2634,7 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     targetX: aimX,
     targetY: aimY,
     damage: finalDmg,
+    ...(isCrit ? { isCrit: true } : {}),
     sourceFaction: attacker.faction,
     sourceId: attacker.id,
     color: isCrit ? '#facc15' : w.color,
@@ -2541,7 +2646,8 @@ function applyLimbDamage(
   target: Pawn,
   damage: number,
   causeBleed: boolean,
-  injuryLabel: string
+  injuryLabel: string,
+  headshotMitigationPct = 0
 ) {
   if (target.faction !== 'colony' && !target.bodyParts) return;
   if (!target.bodyParts) target.bodyParts = createHealthyBodyParts(target.maxHp);
@@ -2560,14 +2666,16 @@ function applyLimbDamage(
               : 'head';
   const part = target.bodyParts[slot];
   if (!part) return;
-  part.hp = Math.max(0, Math.round(part.hp - damage * 0.65));
+  const headMult = slot === 'head' && headshotMitigationPct > 0 ? Math.max(0.2, 1 - headshotMitigationPct / 100) : 1;
+  part.hp = Math.max(0, Math.round(part.hp - damage * 0.65 * headMult));
   const ratio = part.hp / Math.max(1, part.maxHp);
   part.status = ratio <= 0.25 ? 'critical' : ratio <= 0.6 ? 'wounded' : 'bruised';
   part.injuryLabel = injuryLabel;
   part.treated = false;
   part.treatedBy = undefined;
   if (causeBleed || damage >= 14) {
-    part.bleeding = Math.min(1.2, (part.bleeding ?? 0) + 0.25);
+    const limbBleedAdd = Math.max(0.05, Math.round(0.25 * headMult * 100) / 100);
+    part.bleeding = Math.min(1.2, (part.bleeding ?? 0) + limbBleedAdd);
   }
 }
 
@@ -2664,15 +2772,55 @@ export function applyDamageToPawn(
   rawDamage: number,
   causeBleed: boolean,
   injuryLabel = 'Gunshot wound',
-  sourceId?: string
+  sourceId?: string,
+  options?: { isCrit?: boolean }
 ) {
   if (target.dead || !isAtCamp(target) || isWithdrawingUnderTruce(target)) return;
-  const damage = target.hasArmor ? Math.max(2, Math.round(rawDamage * 0.65)) :
-    target.workGear?.kind==='mining' && causeBleed ? Math.round(rawDamage*(target.job.type==='mine'?75:90))/100 :
-    target.workGear?.kind==='vest' && causeBleed ? Math.round(rawDamage*88)/100 : rawDamage;
+  const isBloodLoss = injuryLabel === 'Blood loss';
+  const isRockImpact = injuryLabel === 'Impact' && !sourceId;
+  const armor = !isBloodLoss ? computePawnCombatArmor(state, target) : null;
+  const effectiveArmorPct = !armor
+    ? 0
+    : isRockImpact
+      ? Math.min(
+          MAX_COMBAT_ARMOR_PCT,
+          Math.round(
+            (1 - (1 - armor.vestArmorPct / 100) * (1 - armor.helmetArmorPct / 100)) * 10000
+          ) / 100
+        )
+      : armor.totalArmorPct;
+  let effectiveRaw = rawDamage;
+  if (armor && options?.isCrit && armor.headshotMitigationPct > 0) {
+    // Critical ranged hits deal 1.6x damage (+37.5% of final raw); helmet headshot mitigation dampens that crit spike
+    effectiveRaw = rawDamage * (1 - 0.375 * (armor.headshotMitigationPct / 100));
+  }
+  let damage = effectiveRaw;
+  if (armor && effectiveArmorPct > 0) {
+    if (
+      !options?.isCrit &&
+      !target.hasArmor &&
+      (!target.worn || isRockImpact) &&
+      !target.helmet &&
+      (target.workGear?.kind === 'vest' || target.workGear?.kind === 'mining')
+    ) {
+      damage = Math.round(effectiveRaw * (100 - effectiveArmorPct)) / 100;
+    } else {
+      const reduced = Math.round(effectiveRaw * (1 - effectiveArmorPct / 100));
+      damage = effectiveRaw >= 2 ? Math.max(2, reduced) : Math.max(1, reduced);
+    }
+  }
+  if (!isBloodLoss && rawDamage > 0) {
+    const hitWear = Math.min(5, Math.max(2, Math.round(rawDamage / 8)));
+    if (target.worn && target.worn.condition > 0) {
+      target.worn.condition = Math.max(0, Math.round((target.worn.condition - hitWear) * 10) / 10);
+    }
+    if (target.helmet && target.helmet.condition > 0) {
+      target.helmet.condition = Math.max(0, Math.round((target.helmet.condition - hitWear) * 10) / 10);
+    }
+  }
   target.hp -= damage;
   witnessHit(state,target,sourceId);
-  applyLimbDamage(target, damage, causeBleed, injuryLabel);
+  applyLimbDamage(target, damage, causeBleed, injuryLabel, armor?.headshotMitigationPct ?? 0);
   spawnParticles(state, target.x, target.y, '#ef4444', 7, 2.4);
   const dmgTile = state.tiles[Math.floor(target.y)]?.[Math.floor(target.x)];
   if (dmgTile) {
@@ -2695,7 +2843,13 @@ export function applyDamageToPawn(
   if (injuryLabel === 'Gunshot wound') sound.play('ranged_hit');
 
   if (causeBleed || damage >= 14) {
-    target.bleeding = Math.min(2.2, target.bleeding + 0.32);
+    const helmetBleedFactor = armor ? 1 - (armor.headshotMitigationPct / 100) * 0.45 : 1;
+    const armorBleedFactor = armor ? 1 - (armor.totalArmorPct / 100) * 0.35 : 1;
+    const bleedAdd = Math.max(
+      0.06,
+      Math.round(0.32 * helmetBleedFactor * armorBleedFactor * 100) / 100
+    );
+    target.bleeding = Math.min(2.2, target.bleeding + bleedAdd);
   }
 
   if (target.faction === 'colony' && damage >= 24 && simulationRandom() < 0.25) {
@@ -2778,6 +2932,13 @@ export function applyDamageToPawn(
             }
           }
           target.weapon = 'fists';
+        }
+        if (target.helmet) {
+          if (!state.helmetStash) state.helmetStash = [];
+          if (!state.helmetStash.some((h) => h.id === target.helmet!.id)) {
+            state.helmetStash.push(target.helmet);
+          }
+          delete target.helmet;
         }
         if (!state.memorials) state.memorials = [];
         state.memorials.unshift({
@@ -6387,7 +6548,9 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
               state.directorState.raidMemory.lastFailedAtTurret = true;
             }
             const threat = !target.downed && (target.faction === 'animal' || target.faction === 'raider');
-            applyDamageToPawn(state, target, p.damage, true, 'Gunshot wound', p.sourceId);
+            applyDamageToPawn(state, target, p.damage, true, 'Gunshot wound', p.sourceId, {
+              isCrit: Boolean(p.isCrit),
+            });
             if (threat && (target.dead || target.downed) && p.sourceId) {
               const shooter = state.pawns.find(c => c.id === p.sourceId);
               if (shooter && shooter.skills.shooting >= 12) {
@@ -6500,6 +6663,176 @@ export function craftWeapon(
 
   if (equipToPawnId) {
     equipColonistWeapon(state, equipToPawnId, weapon);
+  }
+  return true;
+}
+
+/**
+ * Checks whether a craftable helmet tier is unlocked by colony research.
+ */
+export function isHelmetUnlocked(state: GameState, kind: HelmetKind): boolean {
+  const def = HELMETS[kind];
+  if (!def) return false;
+  if (def.requiresTech && !state.research.unlocked[def.requiresTech]) return false;
+  if (def.requiresAnyTech && !def.requiresAnyTech.some((t) => state.research.unlocked[t])) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Checks whether the colony can afford to craft a helmet (cloth-first for cloth_hood, wood/steel otherwise).
+ */
+export function canAffordHelmet(state: GameState, kind: HelmetKind): boolean {
+  const def = HELMETS[kind];
+  if (!def) return false;
+  if (def.clothCost && (state.wardrobe?.cloth ?? 0) >= def.clothCost) {
+    return true;
+  }
+  return canAfford(state, def.cost);
+}
+
+/**
+ * Craft 1 physical HelmetItem into `state.helmetStash`.
+ * Strictly enforces research unlock & real resource debit (ZERO freebies).
+ * Rolls quality (`normal` / `good` / `masterwork`) from crafter's Construction skill & active inspiration.
+ */
+export function craftHelmet(
+  state: GameState,
+  kind: HelmetKind,
+  crafter?: Pawn | string
+): HelmetItem | null {
+  const def = HELMETS[kind];
+  if (!def || !isHelmetUnlocked(state, kind) || !canAffordHelmet(state, kind)) {
+    return null;
+  }
+
+  // Deduct real resources (cloth-first for Reinforced Hood, real wood/steel otherwise)
+  if (def.clothCost && (state.wardrobe?.cloth ?? 0) >= def.clothCost) {
+    state.wardrobe!.cloth -= def.clothCost;
+  } else {
+    spendResources(state, def.cost);
+  }
+
+  const crafterPawn =
+    typeof crafter === 'string'
+      ? state.pawns.find((p) => p.id === crafter && isCampColonist(p))
+      : crafter && !crafter.dead
+        ? crafter
+        : undefined;
+
+  const skill = crafterPawn?.skills.construction ?? 0;
+  const activeInsp = crafterPawn ? getActiveInspiration(state, crafterPawn) : null;
+  const inspired = Boolean(
+    activeInsp?.kind === 'creative_craft' ||
+      crafterPawn?.thoughts?.some(
+        (t) =>
+          t.expiresAt > state.gameTime &&
+          (/inspir/i.test(t.id) || /inspir/i.test(t.label))
+      )
+  );
+
+  let masterworkChance =
+    skill >= 10 ? 0.24 : skill >= 7 ? 0.12 : skill >= 5 ? 0.05 : 0;
+  let goodChance =
+    skill >= 8 ? 0.5 : skill >= 5 ? 0.3 : skill >= 3 ? 0.15 : 0;
+  if (inspired) {
+    masterworkChance = Math.max(masterworkChance, skill >= 7 ? 0.65 : 0.35);
+    goodChance = 1 - masterworkChance;
+  }
+
+  const roll = simulationRandom();
+  const quality: HelmetQuality =
+    roll < masterworkChance
+      ? 'masterwork'
+      : roll < masterworkChance + goodChance
+        ? 'good'
+        : 'normal';
+
+  const item: HelmetItem = {
+    id: uid('hlm'),
+    kind,
+    quality,
+    condition: 100,
+    ...(crafterPawn ? { maker: crafterPawn.name } : {}),
+    craftedDay: state.day,
+  };
+
+  if (!state.helmetStash) state.helmetStash = [];
+  state.helmetStash.push(item);
+
+  sound.play('build');
+  haptic(16, state);
+  if (crafterPawn) {
+    const qLabel =
+      quality === 'masterwork' ? 'Masterwork ' : quality === 'good' ? 'Good ' : '';
+    addFloatingText(
+      state,
+      crafterPawn.x,
+      crafterPawn.y - 0.6,
+      `+${qLabel}${def.name}`,
+      quality === 'masterwork' ? '#facc15' : '#38bdf8'
+    );
+    if (quality === 'masterwork') {
+      addPawnMemory(state, crafterPawn, {
+        kind: 'masterwork',
+        moodDelta: 8,
+        opinionDelta: 0,
+        summary: `Forged a Masterwork ${def.name} on Day ${state.day}!`,
+      });
+      setSpeechBubble(crafterPawn, '✨', state.gameTime, 4.5, 'Masterwork!');
+    }
+  }
+  return item;
+}
+
+/**
+ * Atomic single-custody helmet transfer between `state.helmetStash` and `pawn.helmet`.
+ * - Omit `helmetId` to unequip the colonist's current helmet back into `state.helmetStash`.
+ * - Pass `helmetId` to equip an existing helmet from `state.helmetStash`, returning any prior
+ *   worn helmet back to `state.helmetStash` (ZERO duplication!).
+ */
+export function equipColonistHelmet(
+  state: GameState,
+  pawnId: string,
+  helmetId?: string,
+  silent = false
+): boolean {
+  const pawn = state.pawns.find((p) => p.id === pawnId && isCampColonist(p));
+  if (!pawn) return false;
+
+  if (helmetId === undefined) {
+    if (!pawn.helmet) return false;
+    if (!state.helmetStash) state.helmetStash = [];
+    if (!state.helmetStash.some((h) => h.id === pawn.helmet!.id)) {
+      state.helmetStash.push(pawn.helmet);
+    }
+    delete pawn.helmet;
+    if (!silent) {
+      sound.play('click');
+      haptic(10, state);
+    }
+    return true;
+  }
+
+  if (pawn.helmet?.id === helmetId) return true;
+  // Single custody invariant: never duplicate a helmet worn by another pawn
+  if (state.pawns.some((q) => q.helmet?.id === helmetId)) return false;
+
+  const stash = state.helmetStash;
+  if (!Array.isArray(stash)) return false;
+  const idx = stash.findIndex((h) => h.id === helmetId);
+  if (idx < 0) return false;
+
+  const [next] = stash.splice(idx, 1);
+  if (pawn.helmet && !stash.some((h) => h.id === pawn.helmet!.id)) {
+    stash.push(pawn.helmet);
+  }
+  pawn.helmet = next;
+
+  if (!silent) {
+    sound.play('click');
+    haptic(12, state);
   }
   return true;
 }

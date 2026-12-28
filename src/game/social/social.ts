@@ -8,11 +8,13 @@ import {
   PawnMemory,
   ReciprocityOffer,
   RelationEdge,
+  TechId,
   Tile,
   WorldNode,
 } from '../types';
 import { getColonyIndex, isTileIndoors, markGridDirty } from '../colonyIndex';
-import { STRUCTURES } from '../constants';
+import { SECONDS_PER_DAY, STRUCTURES, TECH_TREE } from '../constants';
+import { emitLiving, handsFreeActive } from '../ai/living';
 import { isAtCamp } from '../character/journey';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { sound } from '../sound';
@@ -308,6 +310,9 @@ export function performSocialInteraction(
 ) {
   if (!canConverse(a,b)) return;
   const edgeAB = getRelation(state, a.id, b.id);
+  const edgeBA = getRelation(state, b.id, a.id);
+  const preOpinionAB = edgeAB.opinion;
+  const preOpinionBA = edgeBA.opinion;
   // Both pawns can finish the same conversation a frame apart.
   if (edgeAB.sharedEvents > 0 && state.gameTime - edgeAB.lastInteractAt < 4) return;
 
@@ -586,6 +591,25 @@ export function performSocialInteraction(
   setSpeechBubble(b, '😄', state.gameTime, 4.0);
   addThoughtFn(a, 'good_chat', `Nice chat with ${b.name}`, 4, 90, state.gameTime);
   addThoughtFn(b, 'good_chat', `Nice chat with ${a.name}`, 4, 90, state.gameTime);
+
+  // Wave 22: Purposeful Socialization -> Eureka Breakthroughs, RimWorld Inspirations & Evening Innovation Pitches (0 extra RNG!)
+  const eurekaWinnerId = maybeTriggerEurekaBreakthrough(state, a, b);
+  const inspiredWinnerId = maybeTriggerColonyInspiration(
+    state,
+    a,
+    b,
+    preOpinionAB,
+    preOpinionBA,
+    addThoughtFn,
+    eurekaWinnerId,
+  );
+  if ((state.hour >= 17 || state.hour < 6) && eurekaWinnerId !== a.id && inspiredWinnerId !== a.id) {
+    const pitch = evaluateColonyInnovationPitch(state, a, b);
+    if (pitch) {
+      const shortPitch = pitch.pitch.length <= 72 ? pitch.pitch : `${pitch.pitch.slice(0, 69).trim()}...`;
+      setSpeechBubble(a, '💬', state.gameTime, 4.8, shortPitch);
+    }
+  }
 }
 
 export function triggerRichMentalBreak(
@@ -3063,6 +3087,478 @@ export function stepSocialDepthTick(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Wave 22 — Purposeful Socialization: Eureka Breakthroughs,
+// RimWorld-Style Colony Inspirations & Organic Innovation Pitches
+// ---------------------------------------------------------------------------
 
+export type ColonyInspirationKind =
+  | 'creative_craft'
+  | 'research_frenzy'
+  | 'master_cook'
+  | 'inspired_trade';
 
+export interface PawnInspiration {
+  kind: ColonyInspirationKind;
+  label: string;
+  detail: string;
+  startedAt: number;
+  expiresAt: number;
+  inspiredById?: string;
+  inspiredByName?: string;
+}
 
+interface PawnSocialInnovationMeta {
+  lastEurekaAt?: number;
+  lastInspirationAt?: number;
+}
+
+type PawnWithSocialInnovation = Pawn & {
+  inspiration?: PawnInspiration;
+  socialInnovation?: PawnSocialInnovationMeta;
+};
+
+export const COLONY_INSPIRATION_CATALOG: Record<
+  ColonyInspirationKind,
+  { label: string; detail: string }
+> = {
+  creative_craft: {
+    label: 'Creative Craft',
+    detail: 'Sharp focus for masterwork carpentry, tailoring, and forging.',
+  },
+  research_frenzy: {
+    label: 'Research Frenzy',
+    detail: 'Breakthrough clarity at the research bench.',
+  },
+  master_cook: {
+    label: 'Master Cook',
+    detail: 'Inspired hearthcraft for hearty, morale-lifting meals.',
+  },
+  inspired_trade: {
+    label: 'Inspired Trade',
+    detail: 'Persuasive frontier charm for caravan and guild negotiations.',
+  },
+};
+
+export const EUREKA_COOLDOWN_SEC = SECONDS_PER_DAY;
+export const INSPIRATION_DURATION_SEC = SECONDS_PER_DAY;
+export const INSPIRATION_COOLDOWN_SEC = SECONDS_PER_DAY * 2;
+
+export function getActiveInspiration(state: GameState, pawn: Pawn): PawnInspiration | null {
+  const insp = (pawn as PawnWithSocialInnovation).inspiration;
+  if (!insp) return null;
+  if (typeof insp.expiresAt !== 'number' || insp.expiresAt <= state.gameTime) return null;
+  return insp;
+}
+
+export function selectInspirationKind(pawn: Pawn): ColonyInspirationKind {
+  const s = pawn.skills;
+  const craftScore = Math.max(s.construction, s.mining) + (pawn.roles.builder || pawn.roles.miner ? 2 : 0);
+  const researchScore = s.intellectual + (pawn.roles.researcher ? 2 : 0);
+  const cookScore = s.cooking + (pawn.roles.cook ? 2 : 0);
+  const tradeScore =
+    (pawn.origin?.socialSkill ?? 2) * 2 +
+    (pawn.trait === 'Socialite' || pawn.trait === 'Kind' ? 4 : 0);
+
+  if (researchScore >= craftScore && researchScore >= cookScore && researchScore >= tradeScore) {
+    return 'research_frenzy';
+  }
+  if (cookScore >= craftScore && cookScore >= tradeScore) {
+    return 'master_cook';
+  }
+  if (craftScore >= tradeScore) {
+    return 'creative_craft';
+  }
+  return 'inspired_trade';
+}
+
+type SpecialistCraft = 'farmer' | 'builder' | 'smith' | 'doctor' | 'cook';
+
+function detectSpecialistCraft(pawn: Pawn): { craft: SpecialistCraft; skill: number } | null {
+  const all: Array<{ craft: SpecialistCraft; skill: number; enabled: boolean }> = [
+    { craft: 'farmer', skill: pawn.skills.growing, enabled: Boolean(pawn.roles.grower) || pawn.skills.growing >= 3 },
+    { craft: 'builder', skill: pawn.skills.construction, enabled: Boolean(pawn.roles.builder) || pawn.skills.construction >= 3 },
+    { craft: 'smith', skill: pawn.skills.mining, enabled: Boolean(pawn.roles.miner) || pawn.skills.mining >= 3 },
+    { craft: 'doctor', skill: pawn.skills.medical, enabled: Boolean(pawn.roles.doctor) || pawn.skills.medical >= 3 },
+    { craft: 'cook', skill: pawn.skills.cooking, enabled: Boolean(pawn.roles.cook) || pawn.skills.cooking >= 3 },
+  ];
+  const candidates = all.filter(c => c.enabled);
+
+  if (!candidates.length) return null;
+  candidates.sort((x, y) => y.skill - x.skill);
+  return { craft: candidates[0].craft, skill: candidates[0].skill };
+}
+
+function isThinkerForEureka(pawn: Pawn): boolean {
+  return pawn.skills.intellectual >= 3 || Boolean(pawn.roles.researcher);
+}
+
+function isOnEurekaCooldown(state: GameState, pawn: Pawn): boolean {
+  const lastAt = (pawn as PawnWithSocialInnovation).socialInnovation?.lastEurekaAt;
+  return typeof lastAt === 'number' && state.gameTime - lastAt < EUREKA_COOLDOWN_SEC;
+}
+
+function buildEurekaLine(craft: SpecialistCraft, techId: TechId, techName: string, gain: number): string {
+  if (techId === 'weaving' || craft === 'builder') {
+    return `Wait — what if we gear the loom with tempered shafts? +${gain} Research!`;
+  }
+  if (craft === 'farmer' || techId === 'horticulture' || techId === 'irrigation') {
+    return `Wait — what if we terrace the seedbeds along the slope? +${gain} Research!`;
+  }
+  if (craft === 'doctor' || techId === 'medicine_craft' || techId === 'herbalism') {
+    return `Wait — what if we distill yarrow over clean steam? +${gain} Research!`;
+  }
+  if (craft === 'cook' || techId === 'milling') {
+    return `Wait — what if we baffle the hearth flue for even heat? +${gain} Research!`;
+  }
+  if (craft === 'smith' || techId === 'metallurgy' || techId === 'armory' || techId === 'stonecutting') {
+    return `Wait — what if we double-quench the alloy frame? +${gain} Research!`;
+  }
+  return `Wait — what if we apply field notes to ${techName}? +${gain} Research!`;
+}
+
+function maybeTriggerEurekaBreakthrough(state: GameState, a: Pawn, b: Pawn): string | undefined {
+  const activeTech = state.research?.activeTech;
+  if (!activeTech || state.research.unlocked[activeTech]) return undefined;
+  const techDef = TECH_TREE.find(t => t.id === activeTech);
+  if (!techDef) return undefined;
+  if (techDef.requires && !techDef.requires.every(req => state.research.unlocked[req])) {
+    return undefined;
+  }
+
+  let thinker: Pawn | undefined;
+  let specialist: Pawn | undefined;
+  let specInfo: { craft: SpecialistCraft; skill: number } | null = null;
+
+  if (isThinkerForEureka(a) && !isOnEurekaCooldown(state, a)) {
+    const partnerSpec = detectSpecialistCraft(b);
+    if (partnerSpec) {
+      thinker = a;
+      specialist = b;
+      specInfo = partnerSpec;
+    }
+  }
+  if (!thinker && isThinkerForEureka(b) && !isOnEurekaCooldown(state, b)) {
+    const partnerSpec = detectSpecialistCraft(a);
+    if (partnerSpec) {
+      thinker = b;
+      specialist = a;
+      specInfo = partnerSpec;
+    }
+  }
+  if (!thinker || !specialist || !specInfo) return undefined;
+
+  const curProgress = state.research.progress[activeTech] ?? 0;
+  if (curProgress >= techDef.cost) return undefined;
+
+  // Deterministic bounded +3..+6 research progress, strictly zero free physical resources
+  const synergy = Math.floor((thinker.skills.intellectual + specInfo.skill) / 5);
+  const rawGain = Math.max(3, Math.min(6, 3 + synergy));
+  const nextProgress = Math.min(techDef.cost, curProgress + rawGain);
+  const actualGain = Math.max(1, Math.round((nextProgress - curProgress) * 10) / 10);
+  state.research.progress[activeTech] = nextProgress;
+  if (thinker.lifeStats) {
+    thinker.lifeStats.researchPoints += actualGain;
+  }
+
+  const holder = thinker as PawnWithSocialInnovation;
+  holder.socialInnovation = {
+    ...(holder.socialInnovation ?? {}),
+    lastEurekaAt: state.gameTime,
+  };
+
+  const bubbleText = buildEurekaLine(specInfo.craft, activeTech, techDef.name, Math.round(actualGain));
+  setSpeechBubble(thinker, '💡', state.gameTime, 5.2, bubbleText);
+  state.floatingTexts.push({
+    x: thinker.x,
+    y: thinker.y - 0.85,
+    text: `💡 +${Math.round(actualGain)} ${techDef.name}`,
+    color: '#fde047',
+    life: 2.2,
+    maxLife: 2.2,
+  });
+
+  if (handsFreeActive(state)) {
+    emitLiving(state, {
+      kind: 'fact',
+      action: 'eureka',
+      plan: 'research-' + activeTech,
+      actor: thinker.id,
+      other: specialist.id,
+      knownBy: [thinker.id, specialist.id],
+      text: `${thinker.name} and ${specialist.name} sparked a ${techDef.name} breakthrough (+${Math.round(actualGain)} Research).`,
+      x: Math.floor(thinker.x),
+      y: Math.floor(thinker.y),
+    });
+  }
+
+  return thinker.id;
+}
+
+function canReceiveInspiration(state: GameState, pawn: Pawn): boolean {
+  if (getActiveInspiration(state, pawn)) return false;
+  const lastAt = (pawn as PawnWithSocialInnovation).socialInnovation?.lastInspirationAt;
+  if (typeof lastAt === 'number' && state.gameTime - lastAt < INSPIRATION_COOLDOWN_SEC) {
+    return false;
+  }
+  return true;
+}
+
+function maybeTriggerColonyInspiration(
+  state: GameState,
+  a: Pawn,
+  b: Pawn,
+  preOpinionAB: number,
+  preOpinionBA: number,
+  addThoughtFn: (p: Pawn, id: string, label: string, delta: number, dur: number, now: number) => void,
+  eurekaWinnerId: string | undefined,
+): string | undefined {
+  if (a.mood < 68 || b.mood < 68) return undefined;
+  const warmOpinion =
+    Math.max(preOpinionAB, preOpinionBA) >= 15 && Math.min(preOpinionAB, preOpinionBA) >= 0;
+  if (!warmOpinion) return undefined;
+
+  let recipient: Pawn | undefined;
+  let partner: Pawn | undefined;
+  if (canReceiveInspiration(state, a)) {
+    recipient = a;
+    partner = b;
+  } else if (canReceiveInspiration(state, b)) {
+    recipient = b;
+    partner = a;
+  }
+  if (!recipient || !partner) return undefined;
+
+  const kind = selectInspirationKind(recipient);
+  const meta = COLONY_INSPIRATION_CATALOG[kind];
+  const inspiration: PawnInspiration = {
+    kind,
+    label: meta.label,
+    detail: meta.detail,
+    startedAt: state.gameTime,
+    expiresAt: state.gameTime + INSPIRATION_DURATION_SEC,
+    inspiredById: partner.id,
+    inspiredByName: partner.name,
+  };
+
+  const holder = recipient as PawnWithSocialInnovation;
+  holder.inspiration = inspiration;
+  holder.socialInnovation = {
+    ...(holder.socialInnovation ?? {}),
+    lastInspirationAt: state.gameTime,
+  };
+
+  addThoughtFn(
+    recipient,
+    `inspired_${kind}`,
+    `Inspired: ${meta.label}`,
+    6,
+    INSPIRATION_DURATION_SEC,
+    state.gameTime,
+  );
+  addPawnMemory(state, recipient, {
+    kind: 'chat',
+    otherId: partner.id,
+    otherName: partner.name,
+    moodDelta: 6,
+    opinionDelta: 0,
+    durationSec: INSPIRATION_DURATION_SEC * 2,
+    summary: `Gained ${meta.label} inspiration chatting with ${partner.name} on Day ${state.day}.`,
+  });
+
+  if (eurekaWinnerId !== recipient.id) {
+    setSpeechBubble(recipient, '✨', state.gameTime, 5.0, `Inspired: ${meta.label}!`);
+  }
+
+  if (handsFreeActive(state)) {
+    emitLiving(state, {
+      kind: 'fact',
+      action: 'inspiration',
+      plan: 'inspiration-' + kind,
+      actor: recipient.id,
+      other: partner.id,
+      knownBy: [recipient.id, partner.id],
+      text: `${recipient.name} gained ${meta.label} inspiration while talking with ${partner.name}.`,
+      x: Math.floor(recipient.x),
+      y: Math.floor(recipient.y),
+    });
+  }
+
+  return recipient.id;
+}
+
+export type InnovationPitchCategory =
+  | 'kitchen'
+  | 'wardrobe'
+  | 'armory'
+  | 'farming'
+  | 'medical'
+  | 'research'
+  | 'shelter';
+
+export interface ColonyInnovationPitch {
+  category: InnovationPitchCategory;
+  bottleneck: string;
+  pitch: string;
+  suggestedTech?: TechId;
+  urgency: number;
+}
+
+/**
+ * Pure, strictly read-only evaluator that surfaces concrete colony bottleneck ideas
+ * for evening hearth talks and Leader LLM telemetry (zero mutations, zero RNG, zero PII).
+ */
+export function evaluateColonyInnovationPitch(
+  state: GameState,
+  speaker: Pawn,
+  listener?: Pawn,
+): ColonyInnovationPitch | null {
+  const crew = state.pawns.filter(p => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  const crewCount = Math.max(1, crew.length);
+  const idx = getColonyIndex(state);
+  const counts = idx.structureCounts;
+
+  const stoves = counts.stove ?? 0;
+  const growTiles = idx.growTiles.length;
+  const shelfCoats = state.wardrobe?.shelf?.length ?? 0;
+  const coatless = crew.filter(p => !p.worn || p.worn.condition <= 0).length;
+  const uncoatedNeed = Math.max(0, coatless - shelfCoats);
+  const coldContext =
+    state.biome === 'tundra' ||
+    state.season === 'winter' ||
+    state.season === 'autumn' ||
+    state.weather?.type === 'cold_snap';
+
+  const unarmed = crew.filter(p => !p.weapon || p.weapon === 'fists').length;
+  const stashWeapons = Object.values(state.weaponStash ?? {}).reduce(
+    (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0),
+    0,
+  );
+  const wounded = crew.filter(p => p.hp < p.maxHp * 0.85 || p.bleeding > 0 || Boolean(p.illness)).length;
+  const medicine = Math.max(0, state.resources.medicine ?? 0);
+  const meals = Math.max(0, state.resources.meal ?? 0);
+  const researchBenches = counts.research_bench ?? 0;
+  const bedGap = Math.max(0, crewCount - idx.shelteredBeds);
+
+  const candidates: ColonyInnovationPitch[] = [];
+
+  // 1. Kitchen / stove bottleneck
+  if (crewCount >= 6 && stoves === 1) {
+    candidates.push({
+      category: 'kitchen',
+      bottleneck: 'kitchen_capacity',
+      pitch: `We need a 2nd stove for ${crewCount} mouths.`,
+      suggestedTech: state.research?.unlocked?.electricity ? undefined : 'electricity',
+      urgency: 82 + (meals < crewCount * 2 ? 12 : 0),
+    });
+  } else if (crewCount >= 5 && stoves === 0) {
+    candidates.push({
+      category: 'kitchen',
+      bottleneck: 'no_stove',
+      pitch: `Let's build a proper stove for ${crewCount} mouths.`,
+      suggestedTech: state.research?.unlocked?.electricity ? undefined : 'electricity',
+      urgency: 80 + (meals < crewCount * 2 ? 12 : 0),
+    });
+  }
+
+  // 2. Winter coats / indoor rack wardrobe bottleneck
+  if (coldContext && uncoatedNeed > 0) {
+    candidates.push({
+      category: 'wardrobe',
+      bottleneck: 'winter_coats',
+      pitch: `Let's sew spare winter coats for the indoor rack.`,
+      suggestedTech: state.research?.unlocked?.weaving ? undefined : 'weaving',
+      urgency: 78 + Math.min(18, uncoatedNeed * 4) + (state.biome === 'tundra' || state.season === 'winter' ? 8 : 0),
+    });
+  }
+
+  // 3. Armory / weapons bottleneck
+  if (unarmed > 0) {
+    candidates.push({
+      category: 'armory',
+      bottleneck: 'armory_weapons',
+      pitch: `Time to forge bows for the armory (${unarmed} unarmed).`,
+      suggestedTech: state.research?.unlocked?.armory ? undefined : 'armory',
+      urgency: 79 + Math.min(16, unarmed * 5),
+    });
+  } else if (stashWeapons === 0 && ((state.raidsDefeated ?? 0) > 0 || (state.resources.steel ?? 0) >= 60)) {
+    candidates.push({
+      category: 'armory',
+      bottleneck: 'armory_reserve',
+      pitch: `Time to forge spare bows for the armory.`,
+      suggestedTech: state.research?.unlocked?.armory ? undefined : 'armory',
+      urgency: 66 + ((state.raidsDefeated ?? 0) > 0 ? 10 : 0),
+    });
+  }
+
+  // 4. Medical / herbalism bottleneck
+  if (wounded > 0 || medicine < crewCount + 2) {
+    candidates.push({
+      category: 'medical',
+      bottleneck: 'low_medicine',
+      pitch: `Medicine is down to ${medicine} — let's prepare herbal remedies.`,
+      suggestedTech: state.research?.unlocked?.medicine_craft
+        ? state.research?.unlocked?.herbalism
+          ? undefined
+          : 'herbalism'
+        : 'medicine_craft',
+      urgency: 76 + (wounded > 0 ? 14 : 0) + (medicine <= 2 ? 8 : 0),
+    });
+  }
+
+  // 5. Farming / food field bottleneck
+  if (growTiles < crewCount * 2 || meals < crewCount * 2) {
+    candidates.push({
+      category: 'farming',
+      bottleneck: 'food_fields',
+      pitch: `Only ${growTiles} grow tiles for ${crewCount} mouths — let's expand our fields.`,
+      suggestedTech: state.research?.unlocked?.horticulture ? 'irrigation' : 'horticulture',
+      urgency: 70 + (meals < crewCount * 2 ? 16 : 0),
+    });
+  }
+
+  // 6. Shelter / beds bottleneck
+  if (bedGap > 0) {
+    candidates.push({
+      category: 'shelter',
+      bottleneck: 'shelter_beds',
+      pitch: `We still need ${bedGap} sheltered beds before the next storm.`,
+      urgency: 68 + Math.min(16, bedGap * 5),
+    });
+  }
+
+  // 7. Research desk bottleneck
+  if (researchBenches === 0) {
+    candidates.push({
+      category: 'research',
+      bottleneck: 'no_research_bench',
+      pitch: `Let's set up a research desk so our ideas turn into real tech.`,
+      suggestedTech: state.research?.unlocked?.electricity ? undefined : 'electricity',
+      urgency: 62,
+    });
+  }
+
+  if (!candidates.length) return null;
+
+  const affinityBonus = (cat: InnovationPitchCategory): number => {
+    const checkPawn = (p?: Pawn) => {
+      if (!p) return 0;
+      if (cat === 'kitchen' && (p.roles.cook || p.skills.cooking >= 5)) return 4;
+      if (cat === 'farming' && (p.roles.grower || p.skills.growing >= 5)) return 4;
+      if (cat === 'medical' && (p.roles.doctor || p.skills.medical >= 5)) return 4;
+      if (cat === 'armory' && (p.roles.miner || p.skills.shooting >= 5 || p.skills.melee >= 5)) return 4;
+      if (cat === 'research' && (p.roles.researcher || p.skills.intellectual >= 5)) return 4;
+      if ((cat === 'wardrobe' || cat === 'shelter') && (p.roles.builder || p.skills.construction >= 5)) return 3;
+      return 0;
+    };
+    return checkPawn(speaker) + Math.floor(checkPawn(listener) / 2);
+  };
+
+  candidates.sort(
+    (x, y) =>
+      y.urgency + affinityBonus(y.category) - (x.urgency + affinityBonus(x.category)) ||
+      y.urgency - x.urgency ||
+      x.bottleneck.localeCompare(y.bottleneck),
+  );
+  return candidates[0];
+}

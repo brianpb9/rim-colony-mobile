@@ -1401,7 +1401,7 @@ export function App() {
   const runPilot = (keepSettings=false) => {
     if (state.gameOver || state.victory || saveConflict || document.hidden) return;
     sound.unlock();
-    if(!activateAutopilot(state)) {showToast('Autopilot unavailable for this colony.',false);return;}
+    if(!activateAutopilot(state, { invite: state.autopilot?.invite ?? true })) {showToast('Autopilot unavailable for this colony.',false);return;}
     setDismissedProfile(state.pendingEvent?.id);
     setWelcomeBackMsg(null);
     modalPausedSpeedRef.current=null;
@@ -4737,8 +4737,7 @@ export function App() {
       )}
 
       {/* ARRIVAL / VISITOR & RAID NEGOTIATION MODALS */}
-      {(hasBlockingDecision || (delegatedSession && state.pendingEvent?.kind==='traveler_offer' &&
-        state.pendingEvent.id!==dismissedProfile)) && (
+      {hasBlockingDecision && !delegatedSession && (
         <Suspense fallback={MODAL_LOADING_FALLBACK}>
           <EventDecisionModal
             onAuto={()=>runPilot()}

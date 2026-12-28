@@ -135,6 +135,29 @@ export type WeaponType =
   | 'smg'
   | 'charge_rifle';
 
+export type HelmetKind = 'cloth_hood' | 'steel_helmet' | 'flak_helmet';
+export type HelmetQuality = 'normal' | 'good' | 'masterwork';
+
+export interface HelmetItem {
+  id: string;
+  kind: HelmetKind;
+  quality: HelmetQuality;
+  condition: number; // 0..100
+  maker?: string;
+  craftedDay?: number;
+}
+
+export interface CombatArmorBreakdown {
+  bodyArmorPct: number;
+  coatArmorPct: number;
+  vestArmorPct: number;
+  helmetArmorPct: number;
+  totalArmorPct: number;
+  headshotMitigationPct: number;
+  combatAccuracyBonus: number;
+  breakdown: string[];
+}
+
 export type TechId =
   | 'electricity'
   | 'stonecutting'
@@ -498,6 +521,7 @@ export interface Pawn {
   // Combat & Gear
   weapon: WeaponType;
   hasArmor: boolean; // Composite Vest (-35% incoming damage)
+  helmet?: HelmetItem; // Craftable headgear (headshot mitigation, armor, accuracy composure)
   hasBionic?: boolean; // Bionic Upgrade (+30% speed/work, +25 Max HP)
   drafted: boolean;
   attackCooldown: number;
@@ -528,6 +552,7 @@ export interface Projectile {
   targetX: number;
   targetY: number;
   damage: number;
+  isCrit?: boolean;
   explosiveRadius?: number;
   sourceFaction: PawnFaction;
   sourceId?: string;
@@ -1106,6 +1131,7 @@ export interface GameState {
   productionQueue?: import('./ai/workshop').Workshop;
   weaponOrders?: import('./ai/weaponOrders').WeaponOrders;
   weaponStash?: Partial<Record<WeaponType, number>>;
+  helmetStash?: HelmetItem[];
   batteryCharge?: number;
   relationships?: Record<string, Record<string, RelationEdge>>;
   factions?: FactionState[];

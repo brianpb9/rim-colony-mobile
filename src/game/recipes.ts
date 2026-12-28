@@ -119,13 +119,65 @@ export function gatherIngredient(s:GameState,type:Ingredient,amount:number) {
   k.raw=stock(s.resources.raw_food);
 }
 
+export const BULK_COOK_BATCH = 4;
+export const BULK_COOK_RAW_COST = 8; // strictly 4 * 2 raw_food -> 4 meals, ZERO free food
+export const BULK_COOK_WORK_MULT = 2.2;
+
+export function isBulkCookJob(p: Pawn): boolean {
+  return p.job.type === 'cook' && p.job.batch === BULK_COOK_BATCH && !p.job.dish;
+}
+
+export function activeCookReservations(s: GameState, excludePawnId?: string): { reservedRaw: number; incomingMeals: number } {
+  let reservedRaw = 0;
+  let incomingMeals = 0;
+  for (const p of s.pawns) {
+    if (p.id === excludePawnId) continue;
+    if (p.job.type !== 'cook' || p.faction !== 'colony' || p.dead || p.downed || p.awayOnExpeditionId) continue;
+    if (isBulkCookJob(p)) {
+      reservedRaw += BULK_COOK_RAW_COST;
+      incomingMeals += BULK_COOK_BATCH;
+    } else {
+      const recipe = validDish(p.job.dish) ? recipes[p.job.dish] : recipes.standard;
+      reservedRaw += recipe.raw;
+      incomingMeals += 1;
+    }
+  }
+  return { reservedRaw, incomingMeals };
+}
+
 export function mealTarget(s:GameState) {
   const colonists=s.pawns.filter(p=>p.faction==='colony'&&!p.dead).length;
-  const base=Math.max(8,colonists*5);
-  if (s.resources.raw_food>=36 && (s.day>=3 || (s.day>=2 && Boolean(s.autopilot?.enabled)))) {
-    return Math.max(base,Math.min(45,colonists*10));
+  // Preserve 3-colonist manual-mode buffer (colonists*5 / colonists*10) while scaling
+  // growing colonies (4+ colonists) and Autopilot colonies smoothly up to 6..12 meals/colonist.
+  const scaled=colonists>=4 || Boolean(s.autopilot?.enabled);
+  if (!scaled) {
+    const base=Math.max(8,colonists*5);
+    if (s.resources.raw_food>=36 && s.day>=3) {
+      return Math.max(base,Math.min(45,colonists*10));
+    }
+    return base;
+  }
+  const base=Math.max(10,colonists*6);
+  if (s.resources.raw_food>=28 && s.day>=2) {
+    return Math.max(base,Math.min(72,colonists*12));
   }
   return base;
+}
+
+export function canBulkCookAtStove(s: GameState, kitchenTile: Tile | undefined, pawn?: Pawn): boolean {
+  if (kitchenTile?.structure?.type !== 'stove') return false;
+  if (pawn && storyCook(s, pawn)) return false;
+  const order = s.kitchen?.order;
+  if (order) {
+    if (order.paused) return false;
+    // Any explicit single-dish kitchen order overrides bulk cooking.
+    if (order.menu !== 'auto' && order.menu !== 'standard') return false;
+  }
+  const target = order?.target ?? mealTarget(s);
+  const { reservedRaw, incomingMeals } = activeCookReservations(s, pawn?.id);
+  const availableRaw = Math.floor(s.resources.raw_food) - reservedRaw;
+  const remainingNeed = target - (s.resources.meal + incomingMeals);
+  return availableRaw >= BULK_COOK_RAW_COST && remainingNeed >= BULK_COOK_BATCH;
 }
 
 export function storyCook(s:GameState,p:Pawn) {
@@ -177,6 +229,12 @@ export function autoSurplusDish(s:GameState):Dish|undefined {
   let waiting=0;
   for (const p of s.pawns) {
     if (p.job.type!=='cook'||p.faction!=='colony'||p.dead||p.downed||p.awayOnExpeditionId) continue;
+    if (isBulkCookJob(p)) {
+      raw=Math.max(0,raw-BULK_COOK_RAW_COST);
+      take(goods,Math.max(0,total(goods)-raw));
+      waiting+=BULK_COOK_BATCH;
+      continue;
+    }
     const recipe=validDish(p.job.dish)?recipes[p.job.dish]:recipes.standard;
     if (p.job.dish && p.job.dish!=='standard') {
       for (const type of ingredients) goods[type]=Math.max(0,goods[type]-(recipe.use[type]??0));
@@ -201,6 +259,12 @@ export function kitchenPlan(s:GameState) {
   // of this same inventory. Interrupted jobs release claims automatically.
   for (const p of s.pawns) {
     if (p.job.type!=='cook'||p.faction!=='colony'||p.dead||p.downed||p.awayOnExpeditionId) continue;
+    if (isBulkCookJob(p)) {
+      raw=Math.max(0,raw-BULK_COOK_RAW_COST);
+      take(goods,Math.max(0,total(goods)-raw));
+      waiting+=BULK_COOK_BATCH;
+      continue;
+    }
     const recipe=validDish(p.job.dish)?recipes[p.job.dish]:recipes.standard;
     if (p.job.dish && p.job.dish!=='standard') {
       for (const type of ingredients) goods[type]=Math.max(0,goods[type]-(recipe.use[type]??0));
@@ -235,7 +299,35 @@ export function kitchenPlan(s:GameState) {
   return {dish,why,waiting,target};
 }
 
+// Track tick progress for Bulk Cook x4 jobs so engine.ts's fixed recipes.standard.work
+// threshold requires ~2.2x real cooking labor without negative progress or modifying engine.ts.
+const bulkCookLastProgress = new WeakMap<object, number>();
+
+function isBulkCookStillValid(s: GameState, p: Pawn): boolean {
+  if (storyCook(s, p)) return false;
+  const order = s.kitchen?.order;
+  if (order && (order.paused || (order.menu !== 'auto' && order.menu !== 'standard'))) return false;
+  const target = order?.target ?? mealTarget(s);
+  return s.resources.raw_food >= BULK_COOK_RAW_COST && s.resources.meal < target;
+}
+
 export function recipeStillValid(s:GameState,p:Pawn) {
+  if (isBulkCookJob(p)) {
+    if (!isBulkCookStillValid(s, p)) return false;
+    const cur = p.job.progress ?? 0;
+    const prev = bulkCookLastProgress.get(p.job);
+    if (prev !== undefined && cur < recipes.standard.work) {
+      const inc = cur - prev;
+      if (inc > 0 && inc < 0.8) {
+        const scaled = prev + inc / BULK_COOK_WORK_MULT;
+        p.job.progress = scaled;
+        bulkCookLastProgress.set(p.job, scaled);
+        return true;
+      }
+    }
+    bulkCookLastProgress.set(p.job, cur);
+    return true;
+  }
   if (!s.kitchen?.order || storyCook(s,p)) {
     if (!p.job.dish) return s.resources.raw_food>=2;
     return !storyCook(s,p) && validDish(p.job.dish) && !recipes[p.job.dish].care &&
@@ -249,7 +341,26 @@ export function recipeStillValid(s:GameState,p:Pawn) {
 
 /** Single transaction at a working fire/stove, after labor and revalidation. */
 export function finishRecipe(s:GameState,p:Pawn) {
-  if (p.job.type!=='cook' || !recipeStillValid(s,p)) return false;
+  if (p.job.type!=='cook') return false;
+  if (isBulkCookJob(p)) {
+    if (!isBulkCookStillValid(s, p)) return false;
+    if ((p.job.progress ?? 0) < recipes.standard.work) return false;
+    if (s.resources.raw_food < BULK_COOK_RAW_COST) return false;
+    settleKitchen(s);
+    s.resources.raw_food -= BULK_COOK_RAW_COST;
+    s.resources.meal += BULK_COOK_BATCH;
+    // engine.ts credits +1 mealsCooked right after finishRecipe; add the remaining 3 here.
+    s.stats.mealsCooked += BULK_COOK_BATCH - 1;
+    if (p.lifeStats) p.lifeStats.mealsCooked += BULK_COOK_BATCH - 1;
+    const k = s.kitchen;
+    if (k) {
+      take(k.goods, Math.max(0, total(k.goods) - stock(s.resources.raw_food)));
+      k.raw = stock(s.resources.raw_food);
+      k.meals = stock(s.resources.meal);
+    }
+    return true;
+  }
+  if (!recipeStillValid(s,p)) return false;
   const id=p.job.dish??'standard',recipe=recipes[id];
   if ((p.job.progress??0)<recipe.work) return false;
   settleKitchen(s);

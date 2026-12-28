@@ -1677,6 +1677,127 @@ function buildClinicRoomCells(site: Point, useStone: boolean): Cell[] {
   }));
 }
 
+/** Target number of indoor storage/armory shelves scaling with colony population. */
+export function targetIndoorShelfCount(pop: number): number {
+  return Math.max(2, Math.ceil(Math.max(1, pop) / 2));
+}
+
+/** True when the colony already has an enclosed Indoor Supply & Armory Depot (enclosed room with shelves + indoor stockpile). */
+export function hasIndoorSupplyDepot(s: GameState): boolean {
+  const idx = getColonyIndex(s);
+  const enclosedShelves = (idx.structureTiles.shelf ?? []).filter(
+    (t) => t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct' && isTileEnclosed(s, t.x, t.y)
+  );
+  if (enclosedShelves.length === 0) return false;
+  const enclosedStockpiles = idx.stockpileTiles.filter(
+    (t) => t.zone === 'stockpile' && !t.zonePolicy && !t.fire && isTileEnclosed(s, t.x, t.y)
+  );
+  return enclosedStockpiles.length >= 1 || enclosedShelves.length >= 2;
+}
+
+/** 5×4 Enclosed Indoor Supply & Armory Depot (walls + door + wood/stone floor + 2 shelf racks; interior floor designated as indoor stockpile on completion). */
+function buildIndoorSupplyDepotCells(site: Point, useStone: boolean): Cell[] {
+  const wall: StructureType = useStone ? 'stone_wall' : 'wood_wall';
+  const floor: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+  const result: Cell[] = [];
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 5; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === 4 || dy === 3;
+      const isDoor = dy === 3 && dx === 2;
+      const structure: StructureType = isDoor
+        ? 'door'
+        : frame
+          ? wall
+          : dy === 1 && (dx === 1 || dx === 2)
+            ? 'shelf'
+            : floor;
+      result.push({ x: site.x + dx, y: site.y + dy, structure });
+    }
+  }
+  return result;
+}
+
+/** Marks interior floor tiles of a completed Indoor Supply & Armory Depot as indoor stockpile zones. */
+function designateIndoorDepotStockpileTiles(s: GameState, orders: Cell[]): void {
+  const door = orders.find((c) => c.structure === 'door');
+  let changed = false;
+  for (const cell of orders) {
+    if (cell.structure !== 'wood_floor' && cell.structure !== 'stone_floor') continue;
+    // Keep the immediate doorway threshold tile clear if there are other floor tiles.
+    if (door && cell.x === door.x && cell.y === door.y - 1) continue;
+    const t = s.tiles[cell.y]?.[cell.x];
+    if (!t || t.structure || t.zone !== 'none' || !isTileEnclosed(s, t.x, t.y)) continue;
+    t.zone = 'stockpile';
+    t.zonePolicy = undefined;
+    changed = true;
+  }
+  if (changed) markGridDirty(s);
+}
+
+/** Finds an accessible indoor floor/stockpile tile inside an enclosed storage/depot/workshop room for a shelf rack. */
+function findIndoorShelfSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+
+  for (let y = 1; y < s.height - 1; y++) {
+    for (let x = 1; x < s.width - 1; x++) {
+      const rid = idx.roomGrid[y * s.width + x];
+      if (rid <= 0) continue;
+      const room = idx.rooms.get(rid);
+      if (!room || room.tileCount < 4) continue;
+      if (
+        room.kind === 'bedroom' ||
+        room.kind === 'barracks' ||
+        room.kind === 'prison' ||
+        room.kind === 'hospital' ||
+        room.kind === 'dining' ||
+        room.kind === 'tavern' ||
+        room.kind === 'cafe' ||
+        room.kind === 'entertainment'
+      ) {
+        continue;
+      }
+      const t = s.tiles[y][x];
+      if (
+        !t ||
+        t.structure ||
+        t.blueprint ||
+        t.fire ||
+        t.natural !== 'none' ||
+        t.designation !== 'none' ||
+        (t.zone !== 'none' && t.zone !== 'stockpile') ||
+        t.zonePolicy ||
+        !withinArea(s, t, radius)
+      ) {
+        continue;
+      }
+      if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+      const nearDoor = offsets.some(([dx, dy]) => {
+        const n = s.tiles[y + dy]?.[x + dx];
+        return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+      });
+      if (nearDoor) continue;
+      // Prefer rooms already serving as storage/depot, then workshops, keeping empty floor tiles ahead of stockpile tiles.
+      const isStorageRoom = room.kind === 'storage';
+      const score = (isStorageRoom ? 0 : 12) + (t.zone === 'stockpile' ? 3 : 0) + Math.hypot(x - home.x, y - home.y) * 0.4;
+      candidates.push({ x, y, score });
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score);
+  for (const c of candidates.slice(0, 12)) {
+    if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
 /**
  * District 3 — Stone Fortification: finds a 2-tile fireproof stone_wall defensive barricade
  * along an outer camp approach (leaving wide walking aisles on all sides).
@@ -2228,6 +2349,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
     if (done === order.orders.length) {
       ledger.completedKeys.add(order.key);
+      if (order.key === 'indoor_supply_depot') {
+        designateIndoorDepotStockpileTiles(s, order.orders);
+      }
       if (order.orders.length >= 12) {
         // Automatically verify roof span on newly completed spacious halls (installs paid pillars ONLY if needed).
         ensureHallRoofSupport(s);
@@ -2584,9 +2708,22 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         { tech: 'weaving', type: 'sewing_table', label: 'Sewing Table', why: 'Equip the Production Hall to stitch coats and work gear.' },
         { tech: 'weaving', type: 'loom', label: 'Weaving Loom', why: 'Equip the Production Hall to weave cloth from harvested fiber.' },
       ];
+  const hasFiberOrColdNeed =
+    (s.wardrobe?.fiber ?? 0) >= 2 ||
+    (s.wardrobe?.cloth ?? 0) >= 1 ||
+    s.season === 'autumn' ||
+    s.season === 'winter' ||
+    s.biome === 'tundra';
+  const wantsBasicForge = !steelTight && (unarmed || adults.some((p) => p.weapon === 'fists' || p.weapon === 'club' || p.weapon === 'knife'));
+  const workshopReadyEarly = (w: (typeof workshopCatalog)[number]): boolean => {
+    if (s.research.unlocked[w.tech]) return true;
+    if ((w.type === 'sewing_table' || w.type === 'loom') && hasFiberOrColdNeed) return true;
+    if (w.type === 'forge' && wantsBasicForge) return true;
+    return false;
+  };
   const basePrioritizedWorkshops = [
-    ...workshopCatalog.filter((w) => s.research.unlocked[w.tech]),
-    ...workshopCatalog.filter((w) => !s.research.unlocked[w.tech]),
+    ...workshopCatalog.filter(workshopReadyEarly),
+    ...workshopCatalog.filter((w) => !workshopReadyEarly(w)),
   ];
   const prioritizedWorkshops =
     s.resources.raw_food >= 40 && !(c.mill ?? 0)
@@ -2605,6 +2742,33 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const venueSteelPolicy = (): { shield: number; reserve: number } => {
     if (coreGridAndRiflesReady) return { shield: 0, reserve: 10 };
     return { shield: coreReadinessSteelShield, reserve: steelReserve };
+  };
+
+  const tryBuildIndoorSupplyDepot = (): boolean => {
+    if (
+      hasIndoorSupplyDepot(s) ||
+      ledger.vetoedKeys.has('indoor_supply_depot') ||
+      ledger.completedKeys.has('indoor_supply_depot') ||
+      !goalDelegated(s, 'dorm') ||
+      !goalDelegated(s, 'table')
+    ) {
+      return false;
+    }
+    const useStone = s.resources.stone >= 85;
+    const depotWoodNeed = (useStone ? 36 : 109) + woodReserve;
+    if (s.resources.wood < depotWoodNeed) return false;
+    const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4);
+    if (!plot) return false;
+    const cells = buildIndoorSupplyDepotCells(plot, useStone);
+    return placeMulti(
+      'indoor_supply_depot',
+      cells,
+      useStone ? 'Stone Supply & Armory Depot' : 'Indoor Supply & Armory Depot',
+      'Build an enclosed indoor wardrobe and armory depot with shelving and indoor stockpiles for clothes, weapons, tools, and books.',
+      0,
+      0,
+      useStone ? 10 : 0
+    );
   };
 
   const tryBuildProductionHall = (focused = false): boolean => {
@@ -3150,6 +3314,13 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // =========================================================================
+  // EARLY INDOOR SUPPLY & ARMORY DEPOT (Day 2 once shelter, hearth & desk exist)
+  // =========================================================================
+  if (s.day === 2 && tryBuildIndoorSupplyDepot()) {
+    return true;
+  }
+
+  // =========================================================================
   // DISTRICT 1 — Spacious Production Hall (6×5) & Real Craft Workshops
   // =========================================================================
   if (tryBuildProductionHall(false)) {
@@ -3181,12 +3352,22 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // =========================================================================
-  // DISTRICT 2B — Era 3-4 Stone Cold Cellar (<5°C) & Infirmary Clinic (med_bed)
-  // Prioritized once shelter, Production Hall, and first Social Venue are established!
+  // DISTRICT 2B — Indoor Supply & Armory Depot (Days 3-5) + Cold Cellar & Clinic
   // =========================================================================
+  if (s.day >= 3 && s.day <= 5 && hasCoreProduction && hasFirstSocialVenue) {
+    if (tryBuildIndoorSupplyDepot()) return true;
+  }
   if (hasCoreProduction && hasFirstSocialVenue) {
     if (tryBuildColdCellar()) return true;
     if (tryBuildClinicDistrict()) return true;
+    if (
+      hasSpaciousProductionHall &&
+      (hasFiberOrColdNeed || wantsBasicForge) &&
+      s.resources.wood >= woodReserve + 30 &&
+      tryBuildWorkshops(3)
+    ) {
+      return true;
+    }
   }
 
   // =========================================================================
@@ -3196,6 +3377,10 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     for (const buildVenue of venueBuilders) {
       if (buildVenue()) return true;
     }
+  }
+
+  if (hasCoreProduction && hasFirstSocialVenue && tryBuildIndoorSupplyDepot()) {
+    return true;
   }
 
   // =========================================================================
@@ -3218,8 +3403,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   // =========================================================================
   // DISTRICT 1B — Expand Full Production Suite (Mill, Loom, Sewing Table, Forge, Herb Bench)
   // =========================================================================
-  if (s.day >= 5 && goalDelegated(s, 'table') && s.resources.wood >= woodReserve + 30) {
-    const fullWorkshopCap = s.day >= 8 || s.resources.wood >= 200 ? 5 : 3;
+  if (
+    (s.day >= 5 || (s.day >= 3 && hasSpaciousProductionHall && hasFirstSocialVenue)) &&
+    goalDelegated(s, 'table') &&
+    s.resources.wood >= woodReserve + 30
+  ) {
+    const fullWorkshopCap = s.day >= 8 || s.resources.wood >= 200 || hasSpaciousProductionHall ? 5 : 3;
     if (tryBuildWorkshops(fullWorkshopCap)) {
       return true;
     }
@@ -3354,25 +3543,32 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
-  // Storage Shelves, Standing Lamps & Horseshoe Pin
+  // Storage Shelves (scales indoors with pop: Math.max(2, Math.ceil(pop / 2))), Standing Lamps & Horseshoe Pin
   const savingTimberForHall = hasSafeHallTimber && civilizationWoodDemand(s) > s.resources.wood;
   const civicWoodFloor = s.autopilot?.enabled ? woodReserve + 40 : Math.max(woodReserve + 55, 110);
-  if (!savingTimberForHall && s.day >= 4 && goalDelegated(s, 'table') && s.resources.wood >= civicWoodFloor) {
-    const targetShelves = s.day >= 8 ? 2 : 1;
-    if ((c.shelf ?? 0) < targetShelves) {
-      const site = findCivicBuildSite(s, 'shelf', pol.radius, builder);
-      if (
-        placeSingle(
-          `shelf_${(c.shelf ?? 0) + 1}`,
-          'shelf',
-          site,
-          'Storage Shelf',
-          'Homestead organization: add tidy warehouse shelving and raise camp beauty.'
-        )
-      ) {
-        return true;
-      }
+  const targetShelves = targetIndoorShelfCount(residents.length);
+  if (!savingTimberForHall && s.day >= 2 && goalDelegated(s, 'table') && (c.shelf ?? 0) < targetShelves) {
+    const indoorShelfSite = findIndoorShelfSite(s, pol.radius, builder);
+    const shelfSite =
+      indoorShelfSite ?? (s.day >= 4 && s.resources.wood >= civicWoodFloor ? findCivicBuildSite(s, 'shelf', pol.radius, builder) : null);
+    if (
+      shelfSite &&
+      (indoorShelfSite ? s.resources.wood >= woodReserve + 24 : s.resources.wood >= civicWoodFloor) &&
+      placeSingle(
+        `shelf_${(c.shelf ?? 0) + 1}`,
+        'shelf',
+        shelfSite,
+        'Storage Shelf',
+        indoorShelfSite
+          ? 'Indoor wardrobe & armory scaling: add an indoor shelf rack for spare clothes, weapons, and manuals.'
+          : 'Homestead organization: add tidy warehouse shelving and raise camp beauty.'
+      )
+    ) {
+      return true;
     }
+  }
+
+  if (!savingTimberForHall && s.day >= 4 && goalDelegated(s, 'table') && s.resources.wood >= civicWoodFloor) {
 
     if (
       s.day >= 7 &&

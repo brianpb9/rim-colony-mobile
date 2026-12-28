@@ -24,7 +24,7 @@ import {
   type PublicHearingRuling,
 } from '../social/civicPolitics16';
 import { getFamilyTreeSummary } from '../social/everydayBonds16';
-import { peekPawnPsychology } from '../social/social';
+import { evaluateColonyInnovationPitch, peekPawnPsychology } from '../social/social';
 import {
   COLONY_EDICT_CATALOG,
   COLONY_EDICT_IDS,
@@ -40,7 +40,7 @@ import {
   type ColonyTraditionId,
 } from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
-import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
+import type { GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
 import {
@@ -63,6 +63,11 @@ import {
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
+import {
+  clearLeaderResearchFocus,
+  scoreTechChoicesForColony,
+  setLeaderResearchFocus,
+} from './research';
 import { evaluatePassiveStorage } from './roomDynamics';
 
 const jobs = {
@@ -419,6 +424,7 @@ export function clearAdvice(s:GameState) {
   focuses.delete(s);
   sessions.delete(s);
   civDirectors.delete(s);
+  clearLeaderResearchFocus(s);
 }
 
 export function acceptAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
@@ -1573,6 +1579,8 @@ export const VALID_PUBLIC_HEARING_RULINGS: readonly PublicHearingRuling[] = [
 
 export const VALID_FRONTIER_RELIC_IDS: readonly FrontierRelicId[] = FRONTIER_RELIC_IDS;
 
+export const VALID_TECH_IDS: readonly TechId[] = TECH_TREE.map(t => t.id);
+
 const HEARING_RULING_TITLES: Record<PublicHearingRuling, string> = {
   forgive_and_reconcile: 'Forgive & Reconcile',
   fine_and_restitution: 'Fine & Restitution',
@@ -1603,6 +1611,7 @@ export interface LeaderCivDirectives {
   adopt_tradition?: ColonyTraditionId;
   convene_hearing?: PublicHearingRuling;
   install_relic?: FrontierRelicId;
+  research_focus?: TechId;
 }
 
 export interface ProductionStationCounts {
@@ -1737,6 +1746,20 @@ export interface CivRelicsSnapshot {
   readyToInstall: FrontierRelicId | null;
 }
 
+export interface CivTechSnapshot {
+  active: TechId | null;
+  unlockedCount: number;
+  nextOptions: TechId[];
+  topBottleneck: string | null;
+}
+
+export interface CivDepotSnapshot {
+  coats: number;
+  weapons: number;
+  growTiles: number;
+  stoves: number;
+}
+
 export interface CivilizationContext {
   districts: {
     productionStations: ProductionStationCounts;
@@ -1754,9 +1777,12 @@ export interface CivilizationContext {
   market: CivMarketSnapshot;
   culture: CivCultureSnapshot;
   relics: CivRelicsSnapshot;
+  tech: CivTechSnapshot;
+  depot: CivDepotSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
+    research_focus?: TechId;
   };
 }
 
@@ -1779,6 +1805,7 @@ export interface ActiveCivDirectivesView {
   lastTraditionOutcome?: string;
   lastHearingOutcome?: string;
   lastRelicOutcome?: string;
+  researchFocus?: TechId;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1800,6 +1827,7 @@ type StoredCivDirector = {
   lastTraditionOutcome?: string;
   lastHearingOutcome?: string;
   lastRelicOutcome?: string;
+  researchFocus?: TechId;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1870,6 +1898,7 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastTraditionOutcome ? { lastTraditionOutcome: d.lastTraditionOutcome } : {}),
     ...(d.lastHearingOutcome ? { lastHearingOutcome: d.lastHearingOutcome } : {}),
     ...(d.lastRelicOutcome ? { lastRelicOutcome: d.lastRelicOutcome } : {}),
+    ...(d.researchFocus ? { researchFocus: d.researchFocus } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1927,6 +1956,7 @@ export interface CivDirectiveOutcome {
   traditionAdopted?: ColonyTraditionId;
   hearingConvened?: PublicHearingRuling;
   relicInstalled?: FrontierRelicId;
+  researchFocused?: TechId;
 }
 
 /**
@@ -2662,6 +2692,78 @@ export function applyCivDirectives(
     }
   }
 
+  let researchFocused: TechId | undefined;
+  if (directives.research_focus !== undefined) {
+    const rawTech = directives.research_focus;
+    if (
+      typeof rawTech !== 'string' ||
+      !(VALID_TECH_IDS as readonly string[]).includes(rawTech)
+    ) {
+      rejected.push('Invalid research_focus directive rejected.');
+    } else {
+      const techId = rawTech as TechId;
+      const techDef = TECH_TREE.find(t => t.id === techId);
+      if (!techDef) {
+        rejected.push(`Unknown research_focus tech "${techId}" rejected.`);
+      } else if (s.research.unlocked[techId]) {
+        rejected.push(`Tech "${techDef.name}" is already unlocked.`);
+      } else if (techDef.requires && !techDef.requires.every(req => Boolean(s.research.unlocked[req]))) {
+        rejected.push(`Prerequisites for "${techDef.name}" are not unlocked yet.`);
+      } else {
+        s.research.activeTech = techDef.id;
+        if (s.research.study && s.research.study.tech !== techDef.id) {
+          delete s.research.study;
+        }
+        setLeaderResearchFocus(s, techDef.id);
+        researchFocused = techDef.id;
+        next.researchFocus = techDef.id;
+        applied.push(`research:${techDef.id}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const researchBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(`Council decree: focus research on ${techDef.name}!`, s),
+            72,
+            meta?.secrets,
+          );
+          if (researchBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: researchBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-research-${techDef.id}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} set colony research focus to ${techDef.name} (${techDef.effectSummary}).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(`Leader Research: ${techDef.name}`, 72, meta?.secrets),
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} directed our scholars to study ${techDef.name} (${techDef.effectSummary}).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_research_${techDef.id}_${s.day}_${s.living.serial}`,
+          });
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -2681,6 +2783,7 @@ export function applyCivDirectives(
     ...(traditionAdopted ? { traditionAdopted } : {}),
     ...(hearingConvened ? { hearingConvened } : {}),
     ...(relicInstalled ? { relicInstalled } : {}),
+    ...(researchFocused ? { researchFocused } : {}),
   };
 }
 
@@ -3112,6 +3215,43 @@ export function adviserContext(s: GameState): CivilizationContext {
     readyToInstall,
   };
 
+  // 8. Civilization Tech AI & Depot Telemetry (strictly read-only, zero PII, zero mutations)
+  const rawActiveTech = s.research?.activeTech;
+  const activeTech: TechId | null =
+    typeof rawActiveTech === 'string' &&
+    (VALID_TECH_IDS as readonly string[]).includes(rawActiveTech) &&
+    !s.research?.unlocked?.[rawActiveTech as TechId]
+      ? (rawActiveTech as TechId)
+      : null;
+  const unlockedCount = bounded(
+    TECH_TREE.filter(t => Boolean(s.research?.unlocked?.[t.id])).length,
+    TECH_TREE.length,
+    0,
+  );
+  const scoredTechs = scoreTechChoicesForColony(s, crew[0]);
+  const nextOptions: TechId[] = scoredTechs.slice(0, 3).map(sc => sc.techId);
+  const pitch = crew[0] ? evaluateColonyInnovationPitch(s, crew[0]) : null;
+  const topBottleneck: string | null = pitch
+    ? sanitizeCouncilText(scrubPii(pitch.bottleneck), 24) || null
+    : null;
+  const tech: CivTechSnapshot = {
+    active: activeTech,
+    unlockedCount,
+    nextOptions,
+    topBottleneck,
+  };
+
+  const storedWeapons = Object.values(s.weaponStash ?? {}).reduce(
+    (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0),
+    0,
+  );
+  const depot: CivDepotSnapshot = {
+    coats: bounded(s.wardrobe?.shelf?.length ?? 0, 999, 0),
+    weapons: bounded(storedWeapons, 999, 0),
+    growTiles: bounded(idx.growTiles.length, 999, 0),
+    stoves: bounded(counts.stove ?? 0, 99, 0),
+  };
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -3154,11 +3294,14 @@ export function adviserContext(s: GameState): CivilizationContext {
     market,
     culture,
     relics,
-    ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan)
+    tech,
+    depot,
+    ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
             ...(activeDir.districtFocus ? { district_focus: activeDir.districtFocus } : {}),
             ...(activeDir.moralePlan ? { crew_morale_plan: activeDir.moralePlan.venue } : {}),
+            ...(activeDir.researchFocus ? { research_focus: activeDir.researchFocus } : {}),
           },
         }
       : {}),
@@ -3399,6 +3542,77 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         },
       };
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.tech.nextOptions.length > 2) {
+      brief.civ.tech = {
+        ...brief.civ.tech,
+        nextOptions: brief.civ.tech.nextOptions.slice(0, 2),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.tech.nextOptions.length > 1) {
+      brief.civ.tech = {
+        ...brief.civ.tech,
+        nextOptions: brief.civ.tech.nextOptions.slice(0, 1),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.tech.topBottleneck) {
+      brief.civ.tech = {
+        ...brief.civ.tech,
+        topBottleneck: null,
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.headline.length > 0) {
+      brief.civ.market = {
+        ...brief.civ.market,
+        headline: '',
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.culture.pendingHearing && brief.civ.culture.pendingHearing.length > 10) {
+      brief.civ.culture = {
+        ...brief.civ.culture,
+        pendingHearing: brief.civ.culture.pendingHearing.slice(0, 10).trim(),
+      };
+    }
+    if (JSON.stringify(brief).length > budget) {
+      const compactZeroNumbers = <T extends object>(obj: T): T => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'number' && v === 0) continue;
+          if (v === '') continue;
+          out[k] = v;
+        }
+        return out as T;
+      };
+      brief.civ.family = compactZeroNumbers(brief.civ.family);
+      brief.civ.districts = {
+        ...brief.civ.districts,
+        thermal: compactZeroNumbers(brief.civ.districts.thermal),
+      };
+    }
+    if (JSON.stringify(brief).length > budget) {
+      const { maxStress: _maxStress, axisLabel: _emptyAxis, ...restTopStressed } = brief.civ.society.topStressed;
+      const compactSociety: Record<string, unknown> = { topStressed: restTopStressed };
+      for (const [k, v] of Object.entries(brief.civ.society)) {
+        if (k === 'topStressed') continue;
+        if (typeof v === 'number' && v === 0) continue;
+        compactSociety[k] = v;
+      }
+      brief.civ.society = compactSociety as unknown as CivSocietySnapshot;
+    }
+    if (JSON.stringify(brief).length > budget) {
+      const { active: _emptyActive, ...restEdicts } = brief.civ.charter_edicts;
+      if (brief.civ.charter_edicts.active.length === 0) {
+        brief.civ.charter_edicts = restEdicts as CivCharterEdictsSnapshot;
+      }
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.readyContracts.length > 0) {
+      brief.civ.market = {
+        ...brief.civ.market,
+        readyContracts: brief.civ.market.readyContracts.map(c => ({
+          ...c,
+          id: c.id.slice(0, 16),
+        })),
+      };
+    }
   }
 
   return brief;
@@ -3556,6 +3770,34 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     readyToInstall: safeReadyRelic,
   };
 
+  const rawTech = civ.tech;
+  const safeActiveTech: TechId | null =
+    typeof rawTech?.active === 'string' &&
+    (VALID_TECH_IDS as readonly string[]).includes(rawTech.active)
+      ? (rawTech.active as TechId)
+      : null;
+  const safeNextOptions = (Array.isArray(rawTech?.nextOptions) ? rawTech.nextOptions : [])
+    .filter((id): id is TechId => (VALID_TECH_IDS as readonly string[]).includes(id))
+    .slice(0, 3);
+  const safeTopBottleneck: string | null =
+    typeof rawTech?.topBottleneck === 'string' && rawTech.topBottleneck.trim().length > 0
+      ? sanitizeCouncilText(rawTech.topBottleneck, 24, extraSecrets) || null
+      : null;
+  const safeTech: CivTechSnapshot = {
+    active: safeActiveTech,
+    unlockedCount: bounded(rawTech?.unlockedCount ?? 0, TECH_TREE.length, 0),
+    nextOptions: safeNextOptions,
+    topBottleneck: safeTopBottleneck,
+  };
+
+  const rawDepot = civ.depot;
+  const safeDepot: CivDepotSnapshot = {
+    coats: bounded(rawDepot?.coats ?? 0, 999, 0),
+    weapons: bounded(rawDepot?.weapons ?? 0, 999, 0),
+    growTiles: bounded(rawDepot?.growTiles ?? 0, 999, 0),
+    stoves: bounded(rawDepot?.stoves ?? 0, 99, 0),
+  };
+
   return {
     districts: {
       productionStations: {
@@ -3635,6 +3877,8 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     market: safeMarket,
     culture: safeCulture,
     relics: safeRelics,
+    tech: safeTech,
+    depot: safeDepot,
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -3645,6 +3889,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
             ...(civ.activeDirective.crew_morale_plan &&
             (VALID_MORALE_VENUES as readonly string[]).includes(civ.activeDirective.crew_morale_plan)
               ? { crew_morale_plan: civ.activeDirective.crew_morale_plan }
+              : {}),
+            ...(civ.activeDirective.research_focus &&
+            (VALID_TECH_IDS as readonly string[]).includes(civ.activeDirective.research_focus)
+              ? { research_focus: civ.activeDirective.research_focus }
               : {}),
           },
         }
@@ -3713,6 +3961,7 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'adopt_tradition',
   'convene_hearing',
   'install_relic',
+  'research_focus',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -3934,6 +4183,17 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Strictly validate research_focus; reject unknown/malformed/secret tech IDs safely without throwing.
+  if (parsed.research_focus !== undefined && parsed.research_focus !== null) {
+    if (
+      typeof parsed.research_focus === 'string' &&
+      (VALID_TECH_IDS as readonly string[]).includes(parsed.research_focus)
+    ) {
+      directives.research_focus = parsed.research_focus as TechId;
+      hasAny = true;
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -4082,6 +4342,7 @@ export async function requestCouncilAdvice(
     '"adopt_tradition":"frontier_hospitality|iron_guild_oath|hearth_storytellers|vigilant_militia" (only when civ.culture.unlockableTradition is set; max 2 active with real tradeoffs), ' +
     '"convene_hearing":"forgive_and_reconcile|fine_and_restitution|public_censure" (only when civ.culture.hearingReady is true; zero-sum restitution & 4d cooldown), ' +
     '"install_relic":"archon_solar_lens|orbital_star_compass|cryo_seed_vault" (only when civ.relics.readyToInstall is set; deducts real 10 Steel & 8 Stone), ' +
+    '"research_focus":"<techId from civ.tech.nextOptions>" (switch colony research only to an unlockable tech whose prerequisites are met), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

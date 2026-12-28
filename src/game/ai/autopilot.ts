@@ -24,15 +24,26 @@ function resume(s:GameState) {
   s.pauseReason=null;
   s.pauseDetail=undefined;
 }
-export function activateAutopilot(s:GameState) {
+export interface ActivateAutopilotOptions {
+  invite?: boolean;
+  tribute?: boolean;
+}
+export function activateAutopilot(s:GameState, options?: 'manual' | ActivateAutopilotOptions) {
   if(s.gameOver||s.victory||!s.autonomy) return false;
   if(s.living?.disabled) s.living.disabled=false;
-  if(!startHandsFree(s))return false;
-  if(!s.autopilot?.enabled) s.autopilot={
-    enabled:true,invite:s.autopilot?.invite===true,
-    since:s.gameTime,day:s.day,wood:s.resources.wood,food:s.resources.meal,
-    crew:s.pawns.filter(p=>p.faction==='colony'&&!p.dead).map(p=>p.id),deaths:s.memorials?.length??0,projects:completed(s),
-  };
+  const opts = options && typeof options === 'object' ? options : undefined;
+  if(!startHandsFree(s, opts?.tribute === true ? { tribute: true } : undefined))return false;
+  const explicitInvite = typeof opts?.invite === 'boolean' ? opts.invite : undefined;
+  if(!s.autopilot?.enabled) {
+    s.autopilot={
+      enabled:true,
+      invite: explicitInvite !== undefined ? explicitInvite : s.autopilot?.invite===true,
+      since:s.gameTime,day:s.day,wood:s.resources.wood,food:s.resources.meal,
+      crew:s.pawns.filter(p=>p.faction==='colony'&&!p.dead).map(p=>p.id),deaths:s.memorials?.length??0,projects:completed(s),
+    };
+  } else if (explicitInvite !== undefined) {
+    s.autopilot.invite = explicitInvite;
+  }
   // Start any outstanding clocks even if a dialog stopped the old update loop.
   // No offline simulation and no renewal of the one-use payment permission.
   stepOffers(s);

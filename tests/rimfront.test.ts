@@ -150,6 +150,12 @@ import { runWave21NewsGapAndTownPulseTests } from './wave21NewsGapAndTownPulse.t
 import { runWave21LandscapeHudZeroOverlapTests } from './wave21LandscapeHudZeroOverlap.test';
 import { runWave21LoreAndGrammarTests } from './wave21LoreAndGrammar.test';
 import { runWave21LivingVisualsTests } from './wave21LivingVisuals.test';
+import { runWave22FarmsKitchenScaleTests } from './wave22FarmsKitchenScale.test';
+import { runWave22IndoorArmoryWardrobeTests } from './wave22IndoorArmoryWardrobe.test';
+import { runWave22VisibleStockpileVisualsTests } from './wave22VisibleStockpileVisuals.test';
+import { runWave22SmartTechSocialAiTests } from './wave22SmartTechSocialAi.test';
+import { runWave22LeaderHandsFreeTests } from './wave22LeaderHandsFree.test';
+import { runWave22ApparelHelmetArmorTests } from './wave22ApparelHelmetArmor.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5880,6 +5886,12 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 198 (Wave 21 Live Mobile QA HUD Zero-Overlap — 844x390 Build Mode Yielding, 390x844 Minimap Clearance & Landscape WatchBar Width)',fn:async()=>{const r=await runWave21LandscapeHudZeroOverlapTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 199 (Wave 21 Secret Reveal Grammar Fix, Relic Vault Stage Parity & Relic Lore Chronicle — Clean English & Stage-3 Archon Alignment)',fn:async()=>{const r=await runWave21LoreAndGrammarTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 200 (Wave 21 2.5D Living Craft, Tavern Nightlife, Weather Atmosphere, Festival Sky Lanterns & Semantic Speech Badges — Zero Math.random & Parity)',fn:async()=>{const r=await runWave21LivingVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 201 (Wave 22 Dynamic Population-Scaling Farms, Fiber/Medicine Beds, Multi-Stove Kitchens & RimWorld Bulk Cook x4 — 8 Raw -> 4 Meals Conservation)',fn:async()=>{const r=await runWave22FarmsKitchenScaleTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 202 (Wave 22 Indoor Wardrobe & Armory Depot Room, Spare Clothes/Weapons/Skill Manuals/Sculptures & Physical Indoor Shelf Pickup / Tattered Swap)',fn:async()=>{const r=await runWave22IndoorArmoryWardrobeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 203 (Wave 22 Visible 2.5D Stockpile & Indoor Shelf Goods + Hauler Carry Parcels — Folded Coats, Weapon Racks, Medkits, Books, Sculptures & Parity)',fn:async()=>{const r=await runWave22VisibleStockpileVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 204 (Wave 22 Goal-Driven Civilization Tech AI, Socialization -> Eureka Breakthroughs & RimWorld Inspirations, and Leader LLM research_focus)',fn:async()=>{const r=await runWave22SmartTechSocialAiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 205 (Wave 22 True Hands-Free Autopilot — Leader Auto-Recruits Newcomers, Auto-Trades Caravans via executeTrade & Zero Blocking Chores)',fn:async()=>{const r=await runWave22LeaderHandsFreeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 206 (Wave 22 Apparel & 3-Tier Craftable Helmet Combat Armor — Quality Scaling, Headshot Mitigation, Combat Wear & Single-Custody Equip)',fn:async()=>{const r=await runWave22ApparelHelmetArmorTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

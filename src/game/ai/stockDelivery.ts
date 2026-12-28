@@ -1,6 +1,6 @@
 import type {GameState,Pawn,Tile,WeaponType} from '../types';
 import {WEAPONS} from '../constants';
-import type {Coat,WorkGear} from '../character/wardrobe';
+import type {CarvedSculpture,Coat,FrontierManual,WorkGear} from '../character/wardrobe';
 import {availableForAssignment,isAtCamp} from '../character/journey';
 import {getColonyIndex,isTileEnclosed} from '../colonyIndex';
 import {movePawnAlongPath,addFloatingText} from '../engine';
@@ -10,7 +10,7 @@ import {emitLiving,handsFreeActive} from './living';
 
 export type DeliveryGoods='cloth'|'flour'|'tools'|'picks'|'medicine'|'meal';
 type BenchPiece={id:number;weapon:WeaponType;maker:string;points?:2|4|6};
-type Product={gear?:WorkGear;coat?:Coat;goods?:DeliveryGoods;amount?:number;autoEquip?:boolean;weapon?:BenchPiece};
+type Product={gear?:WorkGear;coat?:Coat;manual?:FrontierManual;sculpture?:CarvedSculpture;goods?:DeliveryGoods;amount?:number;autoEquip?:boolean;weapon?:BenchPiece};
 export type Parcel=Product&{
   id:string;name:string;x:number;y:number;targetX?:number;targetY?:number;
   carrier?:string;session?:number;decision?:string;
@@ -18,6 +18,23 @@ export type Parcel=Product&{
 export type StockDelivery={items:Parcel[];serial:number;hasZone?:boolean;last?:string};
 export interface StorageSummary{
   tiles:number;warehouseTiles:number;shelfTiles:number;usedSlots:number;totalCapacity:number;freeSlots:number;full:boolean;
+}
+export interface IndoorDepotInventory {
+  indoorShelfCount: number;
+  indoorStockpileCount: number;
+  coats: Coat[];
+  workGear: WorkGear[];
+  weapons: Record<string, number>;
+  tools: number;
+  picks: number;
+  flour: number;
+  cloth: number;
+  fiber: number;
+  medicine: number;
+  meals: number;
+  manuals: FrontierManual[];
+  sculptures: CarvedSculpture[];
+  totalDistinctGoods: number;
 }
 const activeShelf=(t?:Tile):t is Tile=>!!t && t.structure?.type==='shelf' && t.structure.hp>0 &&
   t.designation!=='deconstruct' && t.zonePolicy!=='paused' && !t.fire && t.terrain!=='water' &&
@@ -109,6 +126,18 @@ function putAway(s:GameState,o:Parcel) {
           (o.session===undefined || handsFreeActive(s) && o.session===s.living?.sessions))wearer.worn=c;
       else w.shelf.push(c);
     }
+    return;
+  }
+  if(o.manual){
+    const w=s.wardrobe??={version:1,fiber:0,cloth:0,serial:0,shelf:[]};
+    const list=(w.manuals??=[]);
+    if(list.length<6 && !list.some(m=>m.id===o.manual!.id))list.push(o.manual);
+    return;
+  }
+  if(o.sculpture){
+    const w=s.wardrobe??={version:1,fiber:0,cloth:0,serial:0,shelf:[]};
+    const list=(w.sculptures??=[]);
+    if(list.length<6 && !list.some(sc=>sc.id===o.sculpture!.id))list.push(o.sculpture);
     return;
   }
   const n=o.amount??0;
@@ -264,3 +293,89 @@ export function canDispatch(s:GameState,p:{x:number;y:number}){
   if(!s.pawns.some(q=>canCarry(s,q)))return false;
   return storageTiles(s).some(t=>tileStorageLoad(s,t)<tileStorageCapacity(s,t) && canColonyReach(s,t.x,t.y,p.x,p.y,true));
 }
+
+function safeNonNegInt(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+/**
+ * Pure read-only summary of every physical item stored in indoor shelves & stockpiles.
+ * Strictly zero mutation on fresh, sparse, or legacy saves.
+ */
+export function getIndoorDepotInventory(state: GameState): IndoorDepotInventory {
+  let indoorShelfCount = 0;
+  let indoorStockpileCount = 0;
+
+  if (Array.isArray(state?.tiles) && state.tiles.length > 0 && state.width > 0 && state.height > 0) {
+    const idx = getColonyIndex(state);
+    for (const t of idx.structureTiles.shelf ?? []) {
+      if (activeShelf(t) && isTileEnclosed(state, t.x, t.y)) indoorShelfCount++;
+    }
+    for (const t of idx.stockpileTiles) {
+      if (t.zone === 'stockpile' && !t.zonePolicy && active(t) && isTileEnclosed(state, t.x, t.y)) {
+        indoorStockpileCount++;
+      }
+    }
+  }
+
+  const w = state?.wardrobe;
+  const coats: Coat[] = Array.isArray(w?.shelf) ? w.shelf.filter((c): c is Coat => Boolean(c && typeof c.id === 'string')).map((c) => ({ ...c })) : [];
+  const workGear: WorkGear[] = Array.isArray(w?.tools) ? w.tools.filter((g): g is WorkGear => Boolean(g && typeof g.id === 'string')).map((g) => ({ ...g })) : [];
+  const manuals: FrontierManual[] = Array.isArray(w?.manuals)
+    ? w.manuals.filter((m): m is FrontierManual => Boolean(m && typeof m.id === 'string' && m.usesLeft > 0)).map((m) => ({ ...m }))
+    : [];
+  const sculptures: CarvedSculpture[] = Array.isArray(w?.sculptures)
+    ? w.sculptures.filter((sc): sc is CarvedSculpture => Boolean(sc && typeof sc.id === 'string')).map((sc) => ({ ...sc }))
+    : [];
+
+  const weapons: Record<string, number> = {};
+  if (state?.weaponStash && typeof state.weaponStash === 'object') {
+    for (const [k, raw] of Object.entries(state.weaponStash)) {
+      if (k === 'fists') continue;
+      const qty = safeNonNegInt(raw);
+      if (qty > 0) weapons[k] = qty;
+    }
+  }
+
+  const pq = state?.productionQueue;
+  const tools = safeNonNegInt(pq?.tools);
+  const picks = safeNonNegInt(pq?.picks);
+  const flour = safeNonNegInt(pq?.flour);
+  const cloth = safeNonNegInt(w?.cloth);
+  const fiber = safeNonNegInt(w?.fiber);
+  const medicine = safeNonNegInt(state?.resources?.medicine);
+  const meals = safeNonNegInt(state?.resources?.meal);
+
+  let totalDistinctGoods = 0;
+  if (coats.length > 0) totalDistinctGoods++;
+  if (workGear.length > 0) totalDistinctGoods++;
+  totalDistinctGoods += Object.keys(weapons).length;
+  if (tools > 0) totalDistinctGoods++;
+  if (picks > 0) totalDistinctGoods++;
+  if (flour > 0) totalDistinctGoods++;
+  if (cloth > 0) totalDistinctGoods++;
+  if (fiber > 0) totalDistinctGoods++;
+  if (medicine > 0) totalDistinctGoods++;
+  if (meals > 0) totalDistinctGoods++;
+  if (manuals.length > 0) totalDistinctGoods++;
+  if (sculptures.length > 0) totalDistinctGoods++;
+
+  return {
+    indoorShelfCount,
+    indoorStockpileCount,
+    coats,
+    workGear,
+    weapons,
+    tools,
+    picks,
+    flour,
+    cloth,
+    fiber,
+    medicine,
+    meals,
+    manuals,
+    sculptures,
+    totalDistinctGoods,
+  };
+}
+

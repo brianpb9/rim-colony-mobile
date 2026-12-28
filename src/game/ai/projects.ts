@@ -1,4 +1,10 @@
-import { fieldMandate, fieldOutlook } from './fieldExpansion';
+import {
+  computeKitchenScalingOutlook,
+  fieldMandate,
+  fieldOutlook,
+  targetStoveCount,
+  type KitchenScalingOutlook,
+} from './fieldExpansion';
 import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
 import {
@@ -120,14 +126,54 @@ function need(s: GameState, goal: Goal) {
   if (goal === 'dorm') return missingBeds(s) > 0;
   if (goal === 'wood') return true;
   if (goal==='farm' && fieldMandate(s)) {
-    const {beds,target}=fieldOutlook(s);
-    return beds<target;
+    return fieldOutlook(s).nextPlotGoal !== null;
   }
-  if (goal === 'farm') return i.growTiles.filter(foodPlot).length < Math.max(16,home(s).length*3);
+  if (goal === 'farm') {
+    const perMouth = s.day >= 2 || s.season === 'autumn' || s.season === 'winter' ? 6 : 3;
+    return i.growTiles.filter(foodPlot).length < Math.max(16, home(s).length * perMouth);
+  }
   const type = structure(goal);
   const count = (i.structureCounts[type] ?? 0) + i.blueprints.filter(t=>t.blueprint?.structure===type).length;
+  if (goal === 'stove') return count < targetStoveCount(home(s).length);
   if (goal === 'battery' && count === 1 && extendStorage(s)) return true;
   return goal === 'sandbag' ? count + (i.structureCounts.turret ?? 0) < 2 : !count;
+}
+
+// First stove preserves exact kitchenOpportunity(s) gating; additional stoves
+// (2nd at >=6 colonists, 3rd at >=11 colonists) scale cleanly when power and
+// reserves have safe headroom.
+function stoveExpansionReady(s: GameState): boolean {
+  const idx = getColonyIndex(s);
+  const n = idx.structureCounts;
+  const built = n.stove ?? 0;
+  if (built === 0) return kitchenOpportunity(s);
+  const policy = s.autonomy?.policy;
+  if (
+    !policy ||
+    !handsFreeActive(s) ||
+    !s.research.unlocked.electricity ||
+    s.defense ||
+    s.pendingRaidNegotiation ||
+    s.weather.type === 'solar_flare'
+  ) {
+    return false;
+  }
+  const crew = home(s);
+  const target = targetStoveCount(crew.length);
+  const queued = idx.blueprints.filter((t) => t.blueprint?.structure === 'stove').length;
+  if (built + queued >= target || queued > 0) return false;
+  const stove = STRUCTURES.stove;
+  if (
+    s.resources.steel - (stove.cost.steel ?? 0) < 20 ||
+    s.resources.wood - (stove.cost.wood ?? 0) < Math.max(policy.woodTarget, policy.reserve)
+  ) {
+    return false;
+  }
+  if (!crew.some((p) => !p.downed && p.roles.cook && p.priorities?.cook !== 0)) return false;
+  if (!n.battery || !n.solar_panel) return false;
+  const power = getColonyPower(s);
+  const gridCapacity = Math.max(420 * n.solar_panel, 320 * n.battery);
+  return power.powered && power.demand + (stove.powerUse ?? 0) <= gridCapacity;
 }
 
 const warmth = 'Wait for warmth or light a fire.';
@@ -399,9 +445,15 @@ function quote(s: GameState, p: Project) {
       : goal === 'desk'
         ? 'Give us a desk and we can start researching here at camp.'
         : goal==='table' && !getColonyIndex(s).structureCounts.campfire ? 'Could we have a place to eat together?' :
-          goal==='stove' && kitchenOpportunity(s) ? 'We have '+Math.floor(s.resources.raw_food)+' raw food. Use 140 W to cook faster?' :
+          goal==='stove' && stoveExpansionReady(s) ? ((getColonyIndex(s).structureCounts.stove ?? 0) >= 1
+            ? `With ${home(s).length} colonists, add stove #${(getColonyIndex(s).structureCounts.stove ?? 0) + 1} (140 W) to keep meals ahead of demand?`
+            : 'We have '+Math.floor(s.resources.raw_food)+' raw food. Use 140 W to cook faster?') :
           goal==='battery' && extendStorage(s) ? 'Power ran out overnight. Add storage for the next shift?' :
-          goal==='farm' && fieldMandate(s) ? fieldOutlook(s).reason+' Add a 2 × 2 rice plot?' :
+          goal==='farm' && fieldMandate(s) ? (() => {
+            const o = fieldOutlook(s);
+            const kind = o.nextPlotGoal === 'fiber' ? 'fiber (cotton/flax)' : o.nextPlotGoal === 'medicine' ? 'herbal medicine (yarrow/aloe)' : 'rice';
+            return `${o.reason} Add a 2 × 2 ${kind} plot?`;
+          })() :
           goal !== 'dorm' ? projectReasons[goal]
         : p.housing === 'bed' ? 'We have room indoors. Can we add one bed?'
         : p.housing === 'cabin' ? 'We need one sheltered bed. Can we build a cabin?'
@@ -416,7 +468,7 @@ function quote(s: GameState, p: Project) {
     (prep.plots.length>prep.trees.length?'Pick ripe berries as we build.':'Check the site again before building.');
   p.blocked =
     projectDanger(s,p,danger(s)) || priorityBlock(s,goal) ||
-    (goal==='stove' && handsFreeActive(s) && mode(policyFor(s),goal)==='delegate' && !kitchenOpportunity(s)
+    (goal==='stove' && handsFreeActive(s) && mode(policyFor(s),goal)==='delegate' && !stoveExpansionReady(s)
       ? 'Keep power and supplies for essentials. Review the kitchen when reserves recover.' : undefined) ||
     (goal==='battery' && extendStorage(s) && s.resources.steel < p.cost.steel+30 ?
       'Keep 30 steel in reserve before expanding the battery bank.' : undefined) ||
@@ -666,9 +718,18 @@ function advance(s: GameState, p: Project) {
   if (!crew.length || !p.site) return invalidate(s, p, 'Waiting for a builder.');
   p.ownerId = crew[0].id;
   if (p.goal==='farm') {
+    // Decide crop role BEFORE zoning so the new 4 tiles don't skew food-tile counts.
+    const plotGoal = fieldMandate(s) ? (fieldOutlook(s).nextPlotGoal ?? 'food') : 'food';
     // The site survey validates all four growable, unclaimed cells before zoning.
     const result=applyToolBatch(s,farmTiles(p.site),{category:'zones',zone:'grow',source:'project'});
     if (result.placed!==4) return invalidate(s,p,'Check all four planting spots.');
+    if (plotGoal === 'fiber' || plotGoal === 'medicine') {
+      const applied = proposeAdaptiveFarmCrop(s, p.site, plotGoal);
+      p.status='operational';
+      p.completed=p.total=4;
+      note(s,p,`Four ${crops[applied.crop].name.toLowerCase()} spots marked`);
+      return `${crops[applied.crop].name} plot marked.`;
+    }
     if (s.biome === 'desert' || s.biome === 'tundra') {
       proposeAdaptiveFarmCrop(s, p.site, 'food');
     }
@@ -1021,7 +1082,7 @@ export function stepProjects(s: GameState) {
     // A fourth resident does not have to wait until all three original residents
     // sleep. Keep the result briefly visible before offering a separate quote.
     const needExtension = p.status === 'operational' && (p.goal==='dorm' ? missingBeds(s)>0 :
-      p.goal==='sandbag' && need(s,'sandbag')) &&
+      (p.goal==='sandbag' && need(s,'sandbag')) || (p.goal==='stove' && need(s,'stove'))) &&
       !s.alerts.some(a => a.projectId === p.id && s.gameTime - a.createdAt < 12);
     if (p.status === 'used' || needExtension) {
       if (p.paid && need(s, p.goal)) {
@@ -1158,7 +1219,8 @@ export function stepProjects(s: GameState) {
     create(s, 'desk');
   if (!queued && sheltered && !shelterFirst && !a.projects.some(pendingPlan)) {
     const idx=getColonyIndex(s);
-    const foodShort=idx.growTiles.filter(foodPlot).length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
+    const foodPerMouth=s.day>=2 || s.season==='autumn' || s.season==='winter' ? 6 : 3;
+    const foodShort=idx.growTiles.filter(foodPlot).length<home(s).length*foodPerMouth || s.pendingSuggestion?.actionKind==='expand_farm';
     const power=!!s.research.unlocked.electricity;
     const heating=(getAmbientTemperature(s)<=5 || s.biome==='tundra') && !s.civicIdea && !!idx.structureCounts.solar_panel;
     const order:Goal[]=[];
@@ -1169,7 +1231,7 @@ export function stepProjects(s: GameState) {
       order.push('solar_panel');
       if (heating) order.push('heater');
       order.push('battery','sandbag');
-      if (!active('stove') && kitchenOpportunity(s)) order.push('stove');
+      if (!active('stove') && stoveExpansionReady(s)) order.push('stove');
     }
     order.some(propose);
   }
@@ -1764,6 +1826,9 @@ export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplus
 }
 
 export {
+  computeKitchenScalingOutlook,
+  targetStoveCount,
+  type KitchenScalingOutlook,
   evaluateLoadShedding,
   stepLoadShedding,
   getPowerPriorityPolicy,

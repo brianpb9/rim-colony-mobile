@@ -9,7 +9,7 @@ import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
 import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } from './ai/roomDynamics';
-import { ColonyIndex, getColonyIndex } from './colonyIndex';
+import { ColonyIndex, getColonyIndex, isTileEnclosed } from './colonyIndex';
 import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
@@ -767,18 +767,35 @@ function drawTerrain(
   }
 }
 
-function drawZone(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: number) {
+function drawZone(
+  ctx: CanvasRenderingContext2D,
+  tile: Tile,
+  px: number,
+  py: number,
+  stockpileSlot?: StockpileTileVisualSlot
+) {
   if (tile.zone === 'none') return;
   if (tile.zone === 'stockpile') {
     ctx.fillStyle = 'rgba(56, 189, 248, 0.11)';
     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-    // Grounded wooden pallet corner slats so stockpile zones feel tangible
-    ctx.fillStyle = 'rgba(138, 96, 52, 0.28)';
+    // Grounded wooden pallet slats so stockpile zones feel tangible
+    ctx.fillStyle = 'rgba(138, 96, 52, 0.30)';
     ctx.fillRect(px + 3, py + 5, TILE_SIZE - 6, 2.4);
+    ctx.fillRect(px + 3, py + TILE_SIZE / 2 - 1.2, TILE_SIZE - 6, 2.2);
     ctx.fillRect(px + 3, py + TILE_SIZE - 7.4, TILE_SIZE - 6, 2.4);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
     ctx.lineWidth = 1;
     ctx.strokeRect(px + 0.5, py + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+
+    // Wave 22: Render real physical stockpile goods on wooden pallet bays (when not overlaid by a shelf)
+    if (!tile.structure && stockpileSlot && stockpileSlot.items.length > 0) {
+      const count = Math.min(stockpileSlot.items.length, STOCKPILE_BAY_OFFSETS.length);
+      for (let i = 0; i < count; i++) {
+        const item = stockpileSlot.items[i];
+        const off = STOCKPILE_BAY_OFFSETS[i];
+        drawStockpileItemSprite(ctx, item.kind, px + off.x, py + off.y, item.tint);
+      }
+    }
   } else if (tile.zone === 'grow') {
     ctx.fillStyle = 'rgba(74, 222, 128, 0.12)';
     ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
@@ -1643,7 +1660,8 @@ function drawStructure(
   powered: boolean,
   darkness: number,
   lowPerf: boolean,
-  reducedMotion: boolean
+  reducedMotion: boolean,
+  stockpileSlot?: StockpileTileVisualSlot
 ) {
   const s = tile.structure;
   if (!s) return;
@@ -1838,48 +1856,32 @@ function drawStructure(
       ctx.strokeStyle = '#27170b';
       ctx.lineWidth = 1.4;
       ctx.stroke();
-      // Shelf divider bar
+
+      // Recessed walnut interior cabinet bays (truthfully visible when empty)
+      ctx.fillStyle = '#3d2412';
+      ctx.fillRect(px + 5.5, py + 7.5, TILE_SIZE - 11, 10.5);
+      ctx.fillRect(px + 5.5, py + 21.3, TILE_SIZE - 11, 11.2);
+
+      // Crisp walnut horizontal shelf slats & subtle vertical bay divider
       ctx.fillStyle = '#854d1e';
+      ctx.fillRect(px + 5.5, py + 15.8, TILE_SIZE - 11, 2.2);
       ctx.fillRect(px + 5.5, py + 18.5, TILE_SIZE - 11, 2.8);
+      ctx.fillRect(px + 5.5, py + 30.2, TILE_SIZE - 11, 2.2);
+      ctx.fillStyle = 'rgba(255, 224, 178, 0.22)';
+      ctx.fillRect(px + 5.5, py + 18.5, TILE_SIZE - 11, 0.9);
+      ctx.fillRect(px + 5.5, py + 30.2, TILE_SIZE - 11, 0.8);
+      // Center vertical timber post dividing left/right shelf cubbies
+      ctx.fillStyle = '#4e2e16';
+      ctx.fillRect(px + TILE_SIZE / 2 - 0.8, py + 7.5, 1.6, TILE_SIZE - 15);
 
-      // Bountiful miniature stacked crates, timber bundles, steel ingots & meal boxes
-      const totalRes =
-        (state.resources.wood ?? 0) +
-        (state.resources.steel ?? 0) +
-        (state.resources.stone ?? 0) +
-        (state.resources.meal ?? 0);
-      // Top-left: stacked steel ingots
-      ctx.fillStyle = '#94a3b8';
-      ctx.strokeStyle = '#1e293b';
-      ctx.lineWidth = 0.8;
-      ctx.fillRect(px + 7, py + 10.5, 9, 5.5);
-      ctx.strokeRect(px + 7, py + 10.5, 9, 5.5);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillRect(px + 8, py + 11.2, 7, 1.5);
-
-      // Top-right: warm supply crate / meal box
-      ctx.fillStyle = '#d97706';
-      ctx.fillRect(px + 18.5, py + 9, 13.5, 7.5);
-      ctx.strokeRect(px + 18.5, py + 9, 13.5, 7.5);
-      ctx.fillStyle = '#fde68a';
-      ctx.fillRect(px + 20, py + 10.5, 10.5, 2);
-
-      // Bottom-left: miniature tied timber logs
-      ctx.fillStyle = '#92400e';
-      ctx.fillRect(px + 7, py + 23.5, 11, 3.2);
-      ctx.fillRect(px + 7, py + 27.2, 11, 3.2);
-      ctx.fillStyle = '#eab676';
-      ctx.fillRect(px + 16.5, py + 23.8, 1.5, 2.5);
-      ctx.fillRect(px + 16.5, py + 27.5, 1.5, 2.5);
-
-      // Bottom-right: ceramic jar / medical kit / extra crate when colony grows
-      ctx.fillStyle = totalRes > 140 ? '#f8fafc' : '#38bdf8';
-      ctx.fillRect(px + 21, py + 23, 10.5, 7.5);
-      ctx.strokeRect(px + 21, py + 23, 10.5, 7.5);
-      if (totalRes > 140) {
-        ctx.fillStyle = '#dc2626';
-        ctx.fillRect(px + 24.2, py + 25.8, 4.2, 1.8);
-        ctx.fillRect(px + 25.4, py + 24.6, 1.8, 4.2);
+      // Wave 22: Render real stocked colony goods (coats, weapons, gear, medicine, meals, tools, books, sculptures)
+      if (stockpileSlot && stockpileSlot.items.length > 0) {
+        const count = Math.min(stockpileSlot.items.length, SHELF_BAY_OFFSETS.length);
+        for (let i = 0; i < count; i++) {
+          const item = stockpileSlot.items[i];
+          const off = SHELF_BAY_OFFSETS[i];
+          drawStockpileItemSprite(ctx, item.kind, px + off.x, py + off.y, item.tint);
+        }
       }
       break;
     }
@@ -5500,15 +5502,17 @@ function drawPawnBody(
       }
     }
 
-    // Detailed carried resource bundle in front of chest
-    if (pawn.carrying && !isSleeping && !pawn.downed && !pawn.dead) {
-      drawCarriedBundle(ctx, pawn.carrying.type, app.skinHex, bob);
+    // Wave 22: Detailed carried resource bundle OR crafted parcel (clothes, weapons, medkits, books, tools) in hauler hands
+    const carryVisual =
+      !isSleeping && !pawn.downed && !pawn.dead ? resolveHaulerCarryVisual(state, pawn) : null;
+    if (carryVisual) {
+      drawHaulerCarryItem(ctx, carryVisual, app.skinHex, bob);
     }
 
     // Job-specific visible held tools & animated work VFX when working
-    if (isWorking && !pawn.drafted && !pawn.carrying) {
+    if (isWorking && !pawn.drafted && !carryVisual) {
       drawWorkToolAndVfx(ctx, pawn, bob, workSwing, animTime, reducedMotion, lowPerf);
-    } else if (!isSleeping && !pawn.downed && !pawn.dead && !pawn.carrying && pawn.weapon !== 'fists') {
+    } else if (!isSleeping && !pawn.downed && !pawn.dead && !carryVisual && pawn.weapon !== 'fists') {
       // Visible held weapon matching portrait loadout (aimed in combat/draft, relaxed side-carry otherwise)
       const combatStance =
         pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt';
@@ -5524,7 +5528,7 @@ function drawPawnBody(
       !pawn.dead &&
       !isWorking &&
       !pawn.drafted &&
-      !pawn.carrying
+      !carryVisual
     ) {
       const staffSway = reducedMotion ? 0 : Math.sin(pawn.bobPhase) * 0.6;
       const sx = 9.4 + staffSway;
@@ -8885,6 +8889,16 @@ export function renderGame(
   const minY = Math.max(0, Math.floor((camera.y - halfH) / TILE_SIZE) - 1);
   const maxY = Math.min(state.height - 1, Math.ceil((camera.y + halfH) / TILE_SIZE) + 1);
 
+  // Wave 22: Deterministic live-inventory stockpile & indoor shelf visual allocation
+  const stockpileSlotMap = new Map<number, StockpileTileVisualSlot>();
+  const stockpileSlots = computeStockpileVisualSlots(state, { lowPerf });
+  for (let i = 0; i < stockpileSlots.length; i++) {
+    const slot = stockpileSlots[i];
+    if (slot.items.length > 0) {
+      stockpileSlotMap.set(slot.y * state.width + slot.x, slot);
+    }
+  }
+
   // Layer 1: Organic Terrain, Biome Transitions, Shoreline Reeds, Footpaths, Zones & Filth
   const textured = drawGround(ctx,state,minX,maxX,minY,maxY);
   for (let y = minY; y <= maxY; y++) {
@@ -8898,7 +8912,7 @@ export function renderGame(
         ctx.fillRect(px,py,TILE_SIZE+1,TILE_SIZE+1);
       }
       drawTerrain(ctx, state, tile, px, py, animTime, lowPerf, reducedMotion, colonyIdx, camera.zoom);
-      drawZone(ctx, tile, px, py);
+      drawZone(ctx, tile, px, py, tile.zone === 'stockpile' ? stockpileSlotMap.get(y * state.width + x) : undefined);
       if ((tile.filth ?? 0) > 0.15) {
         drawFilth(ctx, tile, px, py);
       }
@@ -8946,7 +8960,8 @@ export function renderGame(
           colonyPowered,
           darkness,
           lowPerf,
-          reducedMotion
+          reducedMotion,
+          tile.structure.type === 'shelf' ? stockpileSlotMap.get(y * state.width + x) : undefined
         );
       }
       if (tile.blueprint) drawBlueprint(ctx, tile, px, py);
@@ -9306,23 +9321,30 @@ export function renderGame(
     reducedMotion
   );
 
-  // A sealed parcel waits on the floor, then follows its actual hauler.
+  // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
+  // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
     ctx.save();
     for (const box of state.stockDelivery.items) {
-      const carrier = box.carrier ? sortedPawns.find(p=>p.id===box.carrier) : undefined;
-      const px = carrier ? carrier.x*TILE_SIZE+8 : (box.x+.5)*TILE_SIZE;
-      const py = carrier ? carrier.y*TILE_SIZE-4 : (box.y+.5)*TILE_SIZE;
-      ctx.fillStyle='#221e19';
-      ctx.fillRect(px-7,py-6,14,12);
-      ctx.fillStyle='#c27b3e';
-      ctx.fillRect(px-6,py-5,12,9);
-      ctx.fillStyle='#e7a967';
-      ctx.fillRect(px-6,py-5,12,3);
-      ctx.fillStyle='#ffe2ac';
-      ctx.fillRect(px-1,py-5,2,9);
-      ctx.fillStyle='#91ead8';
-      ctx.fillRect(px+2,py-1,3,2);
+      const carrier = box.carrier
+        ? sortedPawns.find(
+            (p) => p.id === box.carrier && !p.dead && !p.downed && p.job.type !== 'sleep'
+          )
+        : undefined;
+      if (carrier) continue;
+      const px = (box.x + 0.5) * TILE_SIZE;
+      const py = (box.y + 0.5) * TILE_SIZE;
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      // Grounded miniature timber staging pad
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.fillRect(px - 7.5, py - 5.5, 15, 12);
+      ctx.fillStyle = '#9a6534';
+      ctx.fillRect(px - 7, py - 6, 14, 11);
+      ctx.strokeStyle = '#3b2410';
+      ctx.lineWidth = 0.9;
+      ctx.strokeRect(px - 7, py - 6, 14, 11);
+      const itemSpec = classifyStockDeliveryParcel(box);
+      drawStockpileItemSprite(ctx, itemSpec.kind, px, py - 0.5, itemSpec.tint);
     }
     ctx.restore();
   }
@@ -13941,6 +13963,1036 @@ export function drawSemanticSpeechGlyph(
     ctx.arc(cx, cy, 2.1, 0, Math.PI * 2);
     ctx.fill();
   }
+  ctx.restore();
+}
+
+// ============================================================================
+// Wave 22: Visible 2.5D Physical Stockpile & Indoor Shelf Goods + Hauler Carry
+// ============================================================================
+
+export const MAX_SHELF_ITEMS_PER_TILE = 4;
+export const MAX_STOCKPILE_ITEMS_PER_TILE = 4;
+export const MAX_STOCKPILE_ITEMS_LOW_PERF_PER_TILE = 2;
+export const MAX_VISIBLE_STOCKPILE_ITEMS_FULL = 48;
+export const MAX_VISIBLE_STOCKPILE_ITEMS_LOW_PERF = 12;
+
+export type StockpileItemKind =
+  | 'coat'
+  | 'parka'
+  | 'wrap'
+  | 'work_gear'
+  | 'weapon_bow'
+  | 'weapon_rifle'
+  | 'weapon_blade'
+  | 'bow'
+  | 'rifle'
+  | 'smg'
+  | 'charge_rifle'
+  | 'pistol'
+  | 'spear'
+  | 'knife'
+  | 'club'
+  | 'medicine'
+  | 'meal'
+  | 'flour'
+  | 'cloth'
+  | 'tools'
+  | 'picks'
+  | 'manual'
+  | 'sculpture';
+
+export interface StockpileVisualItem {
+  kind: StockpileItemKind;
+  tint?: string;
+  subkind?: string;
+}
+
+export interface StockpileTileVisualSlot {
+  x: number;
+  y: number;
+  surface: 'shelf' | 'stockpile';
+  indoor: boolean;
+  items: StockpileVisualItem[];
+}
+
+export type HaulerCarryKind = StockpileItemKind | ResourceType;
+
+export interface HaulerCarryVisual {
+  kind: HaulerCarryKind;
+  tint?: string;
+  source: 'parcel' | 'carrying' | 'haul_job';
+}
+
+const SHELF_BAY_OFFSETS: ReadonlyArray<{ x: number; y: number }> = [
+  { x: 12.5, y: 12.0 },
+  { x: 27.5, y: 12.0 },
+  { x: 12.5, y: 26.0 },
+  { x: 27.5, y: 26.0 },
+];
+
+const STOCKPILE_BAY_OFFSETS: ReadonlyArray<{ x: number; y: number }> = [
+  { x: 12.0, y: 12.5 },
+  { x: 28.0, y: 12.5 },
+  { x: 12.0, y: 27.5 },
+  { x: 28.0, y: 27.5 },
+];
+
+const CANONICAL_WEAPON_ORDER: ReadonlyArray<string> = [
+  'charge_rifle',
+  'rifle',
+  'smg',
+  'bow',
+  'pistol',
+  'spear',
+  'knife',
+  'club',
+];
+
+const WORK_GEAR_TINTS: Readonly<Record<string, string>> = {
+  vest: '#475569',
+  mining: '#eab308',
+  belt: '#92400e',
+  cape: '#dc2626',
+  satchel: '#e11d48',
+  gloves: '#65a30d',
+  mitts: '#ea580c',
+  cuffs: '#6366f1',
+  apron: '#0d9488',
+};
+
+const RESOURCE_CARRY_TYPES = new Set<string>([
+  'wood',
+  'steel',
+  'stone',
+  'raw_food',
+  'meal',
+  'medicine',
+  'silver',
+]);
+
+function sanitizeSpriteTint(tint: unknown, fallback: string): string {
+  if (typeof tint === 'string') {
+    const trimmed = tint.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return fallback;
+}
+
+function readPositiveNumber(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+function weaponKeyToSpriteKind(weaponKey: string): StockpileItemKind {
+  const key = weaponKey.toLowerCase();
+  if (key === 'bow') return 'weapon_bow';
+  if (key === 'charge_rifle') return 'charge_rifle';
+  if (key === 'smg') return 'smg';
+  if (key === 'rifle' || key === 'pistol') return 'weapon_rifle';
+  if (key === 'spear') return 'spear';
+  if (key === 'knife') return 'knife';
+  if (key === 'club') return 'club';
+  return 'weapon_blade';
+}
+
+function weaponKeyToTint(weaponKey: string): string {
+  const key = weaponKey.toLowerCase();
+  if (key === 'charge_rifle') return '#38bdf8';
+  if (key === 'smg') return '#475569';
+  if (key === 'pistol') return '#64748b';
+  if (key === 'rifle') return '#78350f';
+  if (key === 'bow') return '#92400e';
+  if (key === 'spear') return '#cbd5e1';
+  if (key === 'knife') return '#e2e8f0';
+  if (key === 'club') return '#92400e';
+  return '#cbd5e1';
+}
+
+function extractOptionalShelfCraftables(
+  sources: ReadonlyArray<unknown>,
+  kind: 'manual' | 'sculpture',
+  maxItems: number
+): StockpileVisualItem[] {
+  const out: StockpileVisualItem[] = [];
+  for (const src of sources) {
+    if (out.length >= maxItems) break;
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length && out.length < maxItems; i++) {
+        const entry = src[i] as Record<string, unknown> | null | undefined;
+        let tint: string;
+        if (kind === 'manual') {
+          tint = sanitizeSpriteTint(entry?.tint, out.length % 2 === 0 ? '#4338ca' : '#b45309');
+        } else {
+          const mat = typeof entry?.material === 'string' ? entry.material.toLowerCase() : '';
+          const matFallback =
+            mat.includes('wood') || mat.includes('timber')
+              ? '#b45309'
+              : mat.includes('marble')
+                ? '#f1f5f9'
+                : '#cbd5e1';
+          tint = sanitizeSpriteTint(entry?.tint, matFallback);
+        }
+        out.push({ kind, tint });
+      }
+    } else {
+      const count = Math.min(maxItems - out.length, readPositiveNumber(src));
+      for (let i = 0; i < count; i++) {
+        const tint =
+          kind === 'manual'
+            ? out.length % 2 === 0
+              ? '#4338ca'
+              : '#b45309'
+            : out.length % 2 === 0
+              ? '#cbd5e1'
+              : '#b45309';
+        out.push({ kind, tint });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure, deterministic live-inventory-driven distributor for visible 2.5D goods
+ * across indoor `shelf` tiles first (up to 4 items/shelf), then indoor `stockpile`
+ * pallets, then outdoor `shelf` / `stockpile` tiles.
+ * Reads ONLY real colony state fields (safely optional-chained) with zero mutations
+ * and graceful `lowPerf` culling.
+ */
+export function computeStockpileVisualSlots(
+  state: GameState,
+  opts?: { lowPerf?: boolean; minX?: number; maxX?: number; minY?: number; maxY?: number }
+): StockpileTileVisualSlot[] {
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  const idx = getColonyIndex(state);
+  const width = state.width;
+
+  // 1. Gather unique active storage tiles prioritized:
+  //    indoor shelf -> indoor stockpile -> outdoor shelf -> outdoor stockpile
+  const seen = new Set<number>();
+  const indoorShelves: Tile[] = [];
+  const indoorStockpiles: Tile[] = [];
+  const outdoorShelves: Tile[] = [];
+  const outdoorStockpiles: Tile[] = [];
+
+  const shelves = idx.structureTiles.shelf ?? [];
+  for (let i = 0; i < shelves.length; i++) {
+    const t = shelves[i];
+    if (
+      !t ||
+      t.structure?.type !== 'shelf' ||
+      t.structure.hp <= 0 ||
+      (t.fire ?? 0) > 0.05 ||
+      t.zonePolicy === 'paused' ||
+      t.terrain === 'water'
+    ) {
+      continue;
+    }
+    const key = t.y * width + t.x;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isTileEnclosed(state, t.x, t.y)) {
+      indoorShelves.push(t);
+    } else {
+      outdoorShelves.push(t);
+    }
+  }
+
+  const stockTiles = idx.stockpileTiles ?? [];
+  for (let i = 0; i < stockTiles.length; i++) {
+    const t = stockTiles[i];
+    if (
+      !t ||
+      t.zone !== 'stockpile' ||
+      t.structure !== null ||
+      (t.fire ?? 0) > 0.05 ||
+      t.zonePolicy === 'paused' ||
+      t.terrain === 'water'
+    ) {
+      continue;
+    }
+    const key = t.y * width + t.x;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isTileEnclosed(state, t.x, t.y)) {
+      indoorStockpiles.push(t);
+    } else {
+      outdoorStockpiles.push(t);
+    }
+  }
+
+  const byCoord = (a: Tile, b: Tile) => (a.y !== b.y ? a.y - b.y : a.x - b.x);
+  indoorShelves.sort(byCoord);
+  indoorStockpiles.sort(byCoord);
+  outdoorShelves.sort(byCoord);
+  outdoorStockpiles.sort(byCoord);
+
+  const orderedTiles: Array<{ tile: Tile; surface: 'shelf' | 'stockpile'; indoor: boolean }> = [
+    ...indoorShelves.map((tile) => ({ tile, surface: 'shelf' as const, indoor: true })),
+    ...indoorStockpiles.map((tile) => ({ tile, surface: 'stockpile' as const, indoor: true })),
+    ...outdoorShelves.map((tile) => ({ tile, surface: 'shelf' as const, indoor: false })),
+    ...outdoorStockpiles.map((tile) => ({ tile, surface: 'stockpile' as const, indoor: false })),
+  ];
+
+  if (orderedTiles.length === 0) return [];
+
+  // 2. Build deterministic live-inventory category queues (strictly real state).
+  //    Primary queues hold unique crafted goods (every distinct coat tint, every distinct weapon type,
+  //    work gear, 1st kit of each bulk good, books & sculptures); overflow queues hold extra bulk stacks
+  //    so duplicate flour/cloth stacks never crowd out unique weapons or coats on indoor shelves.
+  const primaryQueues: StockpileVisualItem[][] = [];
+  const overflowQueues: StockpileVisualItem[][] = [];
+
+  // (a) Folded Coats / Parkas / Sun Wraps with each coat's REAL .tint color
+  const coatItems: StockpileVisualItem[] = [];
+  const shelfCoats = state.wardrobe?.shelf;
+  if (Array.isArray(shelfCoats)) {
+    const limit = Math.min(shelfCoats.length, 16);
+    for (let i = 0; i < limit; i++) {
+      const coat = shelfCoats[i];
+      if (!coat) continue;
+      const pattern = coat.pattern === 'parka' ? 'parka' : coat.pattern === 'wrap' ? 'wrap' : 'coat';
+      const fallback = pattern === 'wrap' ? '#f59e0b' : pattern === 'parka' ? '#2563eb' : '#3b82f6';
+      coatItems.push({
+        kind: pattern,
+        tint: sanitizeSpriteTint(coat.tint, fallback),
+        subkind: pattern,
+      });
+    }
+  }
+  if (coatItems.length > 0) primaryQueues.push(coatItems);
+
+  // (b) Distinct Weapons from state.weaponStash (1 of every distinct weapon type first, extras in overflow)
+  const distinctWeapons: StockpileVisualItem[] = [];
+  const extraWeapons: StockpileVisualItem[] = [];
+  const stash = state.weaponStash as Record<string, unknown> | undefined;
+  if (stash && typeof stash === 'object') {
+    const stashKeys = Object.keys(stash).filter((k) => k !== 'fists');
+    const orderedKeys: string[] = [];
+    for (const ck of CANONICAL_WEAPON_ORDER) {
+      if (Object.prototype.hasOwnProperty.call(stash, ck)) orderedKeys.push(ck);
+    }
+    const extraKeys = stashKeys
+      .filter((k) => !CANONICAL_WEAPON_ORDER.includes(k))
+      .sort((a, b) => a.localeCompare(b));
+    orderedKeys.push(...extraKeys);
+
+    for (const wk of orderedKeys) {
+      const count = readPositiveNumber(stash[wk]);
+      if (count <= 0) continue;
+      const kind = weaponKeyToSpriteKind(wk);
+      const tint = weaponKeyToTint(wk);
+      distinctWeapons.push({ kind, tint, subkind: wk });
+      const extraCount = Math.min(count - 1, 2);
+      for (let i = 0; i < extraCount && extraWeapons.length < 8; i++) {
+        extraWeapons.push({ kind, tint, subkind: wk });
+      }
+    }
+  }
+  if (distinctWeapons.length > 0) primaryQueues.push(distinctWeapons);
+  if (extraWeapons.length > 0) overflowQueues.push(extraWeapons);
+
+  // (c) Work Gear & Padded Vests / Miner's Armor from state.wardrobe?.tools
+  const gearItems: StockpileVisualItem[] = [];
+  const wardTools = state.wardrobe?.tools;
+  if (Array.isArray(wardTools)) {
+    const limit = Math.min(wardTools.length, 10);
+    for (let i = 0; i < limit; i++) {
+      const g = wardTools[i];
+      if (!g) continue;
+      const gKind = typeof g.kind === 'string' ? g.kind : 'vest';
+      gearItems.push({
+        kind: 'work_gear',
+        tint: WORK_GEAR_TINTS[gKind] ?? '#64748b',
+        subkind: gKind,
+      });
+    }
+  }
+  if (gearItems.length > 0) primaryQueues.push(gearItems);
+
+  // (d) Red-Cross Medicine Kits
+  const medCount = readPositiveNumber(state.resources?.medicine);
+  if (medCount > 0) {
+    primaryQueues.push([{ kind: 'medicine' }]);
+    const extraMed = Math.min(2, Math.max(0, Math.ceil(medCount / 4) - 1));
+    if (extraMed > 0) {
+      overflowQueues.push(Array.from({ length: extraMed }, () => ({ kind: 'medicine' as const })));
+    }
+  }
+
+  // (e) Golden Meal Boxes / Bread Loaves
+  const mealCount = readPositiveNumber(state.resources?.meal);
+  if (mealCount > 0) {
+    primaryQueues.push([{ kind: 'meal' }]);
+    const extraMeal = Math.min(2, Math.max(0, Math.ceil(mealCount / 8) - 1));
+    if (extraMeal > 0) {
+      overflowQueues.push(Array.from({ length: extraMeal }, () => ({ kind: 'meal' as const })));
+    }
+  }
+
+  // (f) Optional Frontier Skill Manuals / Books (wardrobe / workshop / productionQueue)
+  const wardrobeAny = state.wardrobe as Record<string, unknown> | undefined;
+  const workshopAny = state.workshop as Record<string, unknown> | undefined;
+  const prodAny = state.productionQueue as Record<string, unknown> | undefined;
+  const manualItems = extractOptionalShelfCraftables(
+    [wardrobeAny?.manuals, workshopAny?.manuals, prodAny?.manuals],
+    'manual',
+    4
+  );
+  if (manualItems.length > 0) primaryQueues.push(manualItems);
+
+  // (g) Optional Carved Sculptures (workshop / wardrobe / productionQueue)
+  const sculptureItems = extractOptionalShelfCraftables(
+    [workshopAny?.sculptures, wardrobeAny?.sculptures, prodAny?.sculptures],
+    'sculpture',
+    4
+  );
+  if (sculptureItems.length > 0) primaryQueues.push(sculptureItems);
+
+  // (h) Tempered Pickaxes & Carpenter Tools (productionQueue + optional workshop alias)
+  const primaryTools: StockpileVisualItem[] = [];
+  const extraTools: StockpileVisualItem[] = [];
+  const picksCount = readPositiveNumber(prodAny?.picks) + readPositiveNumber(workshopAny?.picks);
+  const toolsCount = readPositiveNumber(prodAny?.tools) + readPositiveNumber(workshopAny?.tools);
+  if (picksCount > 0) {
+    primaryTools.push({ kind: 'picks' });
+    if (picksCount > 12) extraTools.push({ kind: 'picks' });
+  }
+  if (toolsCount > 0) {
+    primaryTools.push({ kind: 'tools' });
+    if (toolsCount > 8) extraTools.push({ kind: 'tools' });
+  }
+  if (primaryTools.length > 0) primaryQueues.push(primaryTools);
+  if (extraTools.length > 0) overflowQueues.push(extraTools);
+
+  // (i) Rolled Cloth Bolts
+  const clothCount = readPositiveNumber(state.wardrobe?.cloth);
+  if (clothCount > 0) {
+    primaryQueues.push([{ kind: 'cloth' }]);
+    if (clothCount > 4) overflowQueues.push([{ kind: 'cloth' }]);
+  }
+
+  // (j) Milled Flour Sacks (productionQueue + optional workshop alias)
+  const flourCount = readPositiveNumber(prodAny?.flour) + readPositiveNumber(workshopAny?.flour);
+  if (flourCount > 0) {
+    primaryQueues.push([{ kind: 'flour' }]);
+    if (flourCount > 4) overflowQueues.push([{ kind: 'flour' }]);
+  }
+
+  // 3. Round-robin interleave primary distinct queues first, then overflow duplicate queues
+  const globalCap = lowPerf
+    ? MAX_VISIBLE_STOCKPILE_ITEMS_LOW_PERF
+    : MAX_VISIBLE_STOCKPILE_ITEMS_FULL;
+  const interleaved: StockpileVisualItem[] = [];
+  const drainRoundRobin = (queues: StockpileVisualItem[][]) => {
+    const cursors = new Array<number>(queues.length).fill(0);
+    let progressed = true;
+    while (progressed && interleaved.length < globalCap) {
+      progressed = false;
+      for (let q = 0; q < queues.length && interleaved.length < globalCap; q++) {
+        const idxInQ = cursors[q];
+        if (idxInQ < queues[q].length) {
+          interleaved.push(queues[q][idxInQ]);
+          cursors[q] = idxInQ + 1;
+          progressed = true;
+        }
+      }
+    }
+  };
+  drainRoundRobin(primaryQueues);
+  drainRoundRobin(overflowQueues);
+
+  // 4. Distribute deterministically across prioritized storage tiles
+  const allSlots: StockpileTileVisualSlot[] = [];
+  let itemCursor = 0;
+  for (let i = 0; i < orderedTiles.length; i++) {
+    const entry = orderedTiles[i];
+    const perTileCap = lowPerf
+      ? MAX_STOCKPILE_ITEMS_LOW_PERF_PER_TILE
+      : entry.surface === 'shelf'
+        ? MAX_SHELF_ITEMS_PER_TILE
+        : MAX_STOCKPILE_ITEMS_PER_TILE;
+    const assigned: StockpileVisualItem[] = [];
+    while (assigned.length < perTileCap && itemCursor < interleaved.length) {
+      assigned.push(interleaved[itemCursor++]);
+    }
+    allSlots.push({
+      x: entry.tile.x,
+      y: entry.tile.y,
+      surface: entry.surface,
+      indoor: entry.indoor,
+      items: assigned,
+    });
+  }
+
+  if (
+    opts?.minX !== undefined &&
+    opts?.maxX !== undefined &&
+    opts?.minY !== undefined &&
+    opts?.maxY !== undefined
+  ) {
+    return allSlots.filter(
+      (s) =>
+        s.x >= opts.minX! && s.x <= opts.maxX! && s.y >= opts.minY! && s.y <= opts.maxY!
+    );
+  }
+  return allSlots;
+}
+
+/**
+ * Draws a crisp, recognizable miniature 2.5D physical stockpile/shelf/carried sprite
+ * centered at `(px, py)` with deterministic geometry and zero `NaN` calls.
+ */
+export function drawStockpileItemSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: StockpileItemKind,
+  px: number,
+  py: number,
+  tint?: string
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  ctx.save();
+
+  // Subtle grounded contact shadow beneath each physical item
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(px, py + 3.6, 5.2, 1.9, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (kind === 'coat' || kind === 'parka' || kind === 'wrap') {
+    // Folded Coat / Parka / Sun Wrap rendered using the garment's real .tint color
+    const clothFill = sanitizeSpriteTint(
+      tint,
+      kind === 'wrap' ? '#f59e0b' : kind === 'parka' ? '#2563eb' : '#3b82f6'
+    );
+    ctx.fillStyle = clothFill;
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 5.4, py - 3.8, 10.8, 7.6, 1.7);
+    ctx.fill();
+    ctx.stroke();
+
+    // Crisp collar & lapel V-fold
+    ctx.fillStyle = kind === 'parka' ? '#f1f5f9' : kind === 'wrap' ? '#fef3c7' : '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(px - 2.6, py - 3.7);
+    ctx.lineTo(px, py - 1.1);
+    ctx.lineTo(px + 2.6, py - 3.7);
+    ctx.closePath();
+    ctx.fill();
+
+    if (kind === 'parka') {
+      // Fluffy fur hood trim bar along the top collar
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(px - 4.2, py - 4.4, 8.4, 1.6);
+    } else if (kind === 'wrap') {
+      // Woven sunlit sash diagonal band
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(px - 4.6, py + 1.8);
+      ctx.lineTo(px + 4.4, py - 1.6);
+      ctx.stroke();
+    }
+
+    // Folded garment crease lines & center placket buttons
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.34)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(px - 4.8, py + 0.9);
+    ctx.lineTo(px + 4.8, py + 0.9);
+    ctx.moveTo(px, py - 1.0);
+    ctx.lineTo(px, py + 3.4);
+    ctx.stroke();
+
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(px - 0.55, py - 0.2, 1.1, 1.0);
+    ctx.fillRect(px - 0.55, py + 1.7, 1.1, 1.0);
+  } else if (kind === 'work_gear') {
+    // Quilted Vest / Miner's Armor / Leather Utility Belt mini-sprite
+    const gearFill = sanitizeSpriteTint(tint, '#475569');
+    ctx.fillStyle = gearFill;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(px - 4.4, py - 4.0);
+    ctx.lineTo(px - 1.6, py - 4.0);
+    ctx.lineTo(px, py - 2.0);
+    ctx.lineTo(px + 1.6, py - 4.0);
+    ctx.lineTo(px + 4.4, py - 4.0);
+    ctx.lineTo(px + 5.0, py + 3.6);
+    ctx.lineTo(px - 5.0, py + 3.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Quilted stitching + leather utility belt with brass buckle
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(px - 4.8, py + 0.5, 9.6, 2.0);
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(px - 1.2, py + 0.6, 2.4, 1.8);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.fillRect(px - 3.6, py - 2.5, 2.2, 2.0);
+    ctx.fillRect(px + 1.4, py - 2.5, 2.2, 2.0);
+  } else if (kind === 'weapon_bow' || kind === 'bow') {
+    // Curved recurve wooden bow with taut pale bowstring & nocked steel arrow
+    ctx.strokeStyle = sanitizeSpriteTint(tint, '#92400e');
+    ctx.lineWidth = 1.7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 4.4, py - 4.0);
+    ctx.quadraticCurveTo(px + 3.4, py - 2.2, px + 3.6, py + 4.0);
+    ctx.stroke();
+
+    // Bowstring
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.moveTo(px - 4.2, py - 3.8);
+    ctx.lineTo(px + 3.4, py + 3.8);
+    ctx.stroke();
+
+    // Miniature nocked arrow + steel tip glint
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(px - 3.4, py + 2.8);
+    ctx.lineTo(px + 4.4, py - 3.2);
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(px + 5.1, py - 3.7);
+    ctx.lineTo(px + 3.0, py - 3.4);
+    ctx.lineTo(px + 4.1, py - 1.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(px - 4.2, py + 2.0, 1.6, 1.5);
+  } else if (
+    kind === 'weapon_rifle' ||
+    kind === 'rifle' ||
+    kind === 'smg' ||
+    kind === 'charge_rifle' ||
+    kind === 'pistol'
+  ) {
+    // Angled rifle / SMG / charge rifle silhouette with metallic barrel & wooden/polymer stock
+    const isCharge = kind === 'charge_rifle' || tint === '#38bdf8';
+    const isSmg = kind === 'smg';
+    const stockColor = isCharge
+      ? '#334155'
+      : isSmg
+        ? '#475569'
+        : sanitizeSpriteTint(tint, '#78350f');
+
+    // Stock
+    ctx.strokeStyle = stockColor;
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 5.4, py + 3.1);
+    ctx.lineTo(px - 1.0, py + 0.6);
+    ctx.stroke();
+
+    // Metallic receiver & barrel
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(px - 1.6, py + 0.9);
+    ctx.lineTo(px + 5.2, py - 3.2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(px - 1.2, py + 0.5);
+    ctx.lineTo(px + 5.2, py - 3.3);
+    ctx.stroke();
+
+    // Specular metallic glint or cyan charge coil
+    ctx.fillStyle = isCharge ? '#38bdf8' : '#f8fafc';
+    ctx.fillRect(px + 0.6, py - 1.6, 2.4, 1.1);
+    if (isSmg) {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px - 0.5, py + 0.8, 1.5, 2.8);
+    }
+  } else if (
+    kind === 'weapon_blade' ||
+    kind === 'spear' ||
+    kind === 'knife' ||
+    kind === 'club'
+  ) {
+    // Steel Spear / Knife / Forged Blade with gleaming metallic edge & crossguard
+    const isClub = kind === 'club';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = isClub ? 2.1 : 1.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 5.0, py + 3.6);
+    ctx.lineTo(px + (isClub ? 3.8 : 0.6), py - (isClub ? 2.6 : 0.5));
+    ctx.stroke();
+
+    if (isClub) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(px + 3.6, py - 2.6, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Gleaming steel blade / spearhead
+      ctx.fillStyle = sanitizeSpriteTint(tint, '#cbd5e1');
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(px - 0.2, py - 0.1);
+      ctx.lineTo(px + 5.4, py - 4.1);
+      ctx.lineTo(px + 2.2, py + 0.9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // White specular steel glint + brass guard
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(px + 1.0, py - 0.7);
+      ctx.lineTo(px + 4.4, py - 3.3);
+      ctx.stroke();
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(px - 1.4, py - 0.8, 2.4, 1.3);
+    }
+  } else if (kind === 'medicine') {
+    // Red-Cross White Medicine Kit
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px - 2.0, py - 4.9, 4.0, 1.4);
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 5.2, py - 3.6, 10.4, 7.2, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(px - 2.6, py - 0.8, 5.2, 1.6);
+    ctx.fillRect(px - 0.8, py - 2.6, 1.6, 5.2);
+  } else if (kind === 'meal') {
+    // Golden Frontier Meal Box / Artisan Bread Loaf
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 5.3, py - 3.2, 10.6, 6.8, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.ellipse(px, py - 0.6, 4.3, 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Crisp golden baker's score highlights
+    ctx.strokeStyle = '#fef3c7';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(px - 2.1, py - 1.6);
+    ctx.lineTo(px - 0.8, py + 0.3);
+    ctx.moveTo(px + 0.6, py - 1.6);
+    ctx.lineTo(px + 1.9, py + 0.3);
+    ctx.stroke();
+  } else if (kind === 'flour') {
+    // Tied Cream-Burlap Flour Sack
+    ctx.fillStyle = '#e7dcc6';
+    ctx.strokeStyle = '#57534e';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 4.4, py - 2.8, 8.8, 6.6, 2.4);
+    ctx.fill();
+    ctx.stroke();
+    // Tied neck & cord
+    ctx.fillStyle = '#d6c7ab';
+    ctx.fillRect(px - 2.2, py - 4.5, 4.4, 2.0);
+    ctx.fillStyle = '#a16207';
+    ctx.fillRect(px - 2.5, py - 3.0, 5.0, 1.1);
+    ctx.fillStyle = '#fef9c3';
+    ctx.fillRect(px - 1.5, py - 0.4, 3.0, 2.0);
+  } else if (kind === 'cloth') {
+    // Rolled Woven Cloth Bolt with end-spiral & binding cord
+    const boltColor = sanitizeSpriteTint(tint, '#0ea5e9');
+    ctx.fillStyle = boltColor;
+    ctx.strokeStyle = '#1e3a8a';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 5.4, py - 3.0, 10.8, 6.0, 2.6);
+    ctx.fill();
+    ctx.stroke();
+    // Spiral rolled end-cap
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.ellipse(px + 3.5, py, 1.8, 2.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#1e3a8a';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.arc(px + 3.5, py, 0.9, 0, Math.PI * 1.6);
+    ctx.stroke();
+    // Twine tie
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(px - 1.2, py - 3.1, 1.6, 6.2);
+  } else if (kind === 'picks') {
+    // Tempered Steel Pickaxe
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 4.6, py + 3.8);
+    ctx.lineTo(px + 2.4, py - 2.6);
+    ctx.stroke();
+
+    // Curved steel pickaxe head + glint
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(px - 2.6, py - 4.0);
+    ctx.quadraticCurveTo(px + 2.4, py - 3.2, px + 4.8, py + 0.8);
+    ctx.stroke();
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(px - 2.0, py - 3.9);
+    ctx.lineTo(px + 1.8, py - 2.8);
+    ctx.stroke();
+  } else if (kind === 'tools') {
+    // Carpenter Hammer / Wrench & Saw Toolset
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 4.4, py + 3.4);
+    ctx.lineTo(px + 1.4, py - 2.4);
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.8;
+    ctx.fillRect(px - 0.8, py - 4.2, 5.4, 2.5);
+    ctx.strokeRect(px - 0.8, py - 4.2, 5.4, 2.5);
+    // Steel chisel / wrench highlight
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px - 4.8, py - 1.6, 3.6, 1.6);
+  } else if (kind === 'manual') {
+    // Bound Frontier Skill Book (indigo/amber leather spine, cream pages & gold clasp!)
+    const coverFill = sanitizeSpriteTint(tint, '#4338ca');
+    ctx.fillStyle = coverFill;
+    ctx.strokeStyle = '#1e1b4b';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(px - 4.6, py - 4.2, 9.2, 8.2, 1.3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Spine band
+    ctx.fillStyle = '#1e1b4b';
+    ctx.fillRect(px - 4.6, py - 4.0, 2.0, 7.8);
+    // Visible cream page fore-edge
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(px + 3.1, py - 3.5, 1.4, 6.8);
+    // Gold clasp & embossed emblem
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(px + 2.4, py - 0.8, 2.3, 1.6);
+    ctx.fillRect(px - 1.1, py - 2.2, 2.6, 1.5);
+  } else if (kind === 'sculpture') {
+    // Carved Stone / Timber Sculpture on stepped display pedestal
+    const figureFill = sanitizeSpriteTint(tint, '#cbd5e1');
+    // Stepped dark slate pedestal
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.8;
+    ctx.fillRect(px - 4.4, py + 1.5, 8.8, 2.4);
+    ctx.strokeRect(px - 4.4, py + 1.5, 8.8, 2.4);
+    // Carved figure / bust silhouette
+    ctx.fillStyle = figureFill;
+    ctx.beginPath();
+    ctx.moveTo(px - 2.8, py + 1.5);
+    ctx.lineTo(px - 2.0, py - 2.0);
+    ctx.lineTo(px, py - 4.5);
+    ctx.lineTo(px + 2.0, py - 2.0);
+    ctx.lineTo(px + 2.8, py + 1.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Chisel specular gleam
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(px - 0.6, py - 3.3, 1.1, 2.8);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Classifies a `state.stockDelivery` parcel into its recognizable 2.5D visual item kind & tint.
+ */
+function classifyStockDeliveryParcel(box: {
+  coat?: { tint?: string; pattern?: string };
+  gear?: { kind?: string };
+  weapon?: { weapon?: string };
+  goods?: string;
+  name?: string;
+  manual?: unknown;
+  sculpture?: unknown;
+}): { kind: StockpileItemKind; tint?: string } {
+  if (box.coat) {
+    const pattern =
+      box.coat.pattern === 'parka' ? 'parka' : box.coat.pattern === 'wrap' ? 'wrap' : 'coat';
+    return {
+      kind: pattern,
+      tint: sanitizeSpriteTint(box.coat.tint, '#3b82f6'),
+    };
+  }
+  if (box.gear) {
+    const gk = typeof box.gear.kind === 'string' ? box.gear.kind : 'vest';
+    return { kind: 'work_gear', tint: WORK_GEAR_TINTS[gk] ?? '#64748b' };
+  }
+  if (box.weapon?.weapon) {
+    return {
+      kind: weaponKeyToSpriteKind(box.weapon.weapon),
+      tint: weaponKeyToTint(box.weapon.weapon),
+    };
+  }
+  if (box.manual && typeof box.manual === 'object') {
+    const m = box.manual as Record<string, unknown>;
+    return { kind: 'manual', tint: sanitizeSpriteTint(m.tint, '#4338ca') };
+  }
+  if (box.sculpture && typeof box.sculpture === 'object') {
+    const sc = box.sculpture as Record<string, unknown>;
+    const mat = typeof sc.material === 'string' ? sc.material.toLowerCase() : '';
+    const fallback = mat.includes('wood') || mat.includes('timber') ? '#b45309' : '#cbd5e1';
+    return { kind: 'sculpture', tint: sanitizeSpriteTint(sc.tint, fallback) };
+  }
+  if (box.goods) {
+    if (box.goods === 'cloth') return { kind: 'cloth' };
+    if (box.goods === 'flour') return { kind: 'flour' };
+    if (box.goods === 'tools') return { kind: 'tools' };
+    if (box.goods === 'picks') return { kind: 'picks' };
+    if (box.goods === 'medicine') return { kind: 'medicine' };
+    if (box.goods === 'meal') return { kind: 'meal' };
+  }
+  const n = (box.name ?? '').toLowerCase();
+  if (/\bparka\b/.test(n)) return { kind: 'parka', tint: '#2563eb' };
+  if (/\bwrap\b/.test(n)) return { kind: 'wrap', tint: '#f59e0b' };
+  if (/\b(coat|jacket|cloak|garment|apparel|clothes)\b/.test(n)) return { kind: 'coat', tint: '#3b82f6' };
+  if (/\b(cloth|fabric|linen)\b/.test(n)) return { kind: 'cloth' };
+  if (/\b(vest|armor|belt|gloves?|mitts?|apron|satchel|cape|gear)\b/.test(n)) return { kind: 'work_gear' };
+  if (/\bbow\b/.test(n)) return { kind: 'weapon_bow' };
+  if (/\bcharge/.test(n)) return { kind: 'charge_rifle', tint: '#38bdf8' };
+  if (/\bsmg\b/.test(n)) return { kind: 'smg', tint: '#475569' };
+  if (/\b(rifle|pistol|gun)\b/.test(n)) return { kind: 'weapon_rifle' };
+  if (/\b(spear|knife|blade|club|weapon)\b/.test(n)) return { kind: 'weapon_blade' };
+  if (/\b(medicine|medkit|tincture|dressings?|herbs?)\b/.test(n)) return { kind: 'medicine' };
+  if (/\b(books?|manuals?|tomes?)\b/.test(n)) return { kind: 'manual', tint: '#4338ca' };
+  if (/\b(sculptures?|statues?|carvings?)\b/.test(n)) return { kind: 'sculpture', tint: '#cbd5e1' };
+  if (/\b(picks?|pickaxes?)\b/.test(n)) return { kind: 'picks' };
+  if (/\btools?\b/.test(n)) return { kind: 'tools' };
+  if (/\b(flour|grain)\b/.test(n)) return { kind: 'flour' };
+  return { kind: 'meal' };
+}
+
+/**
+ * Resolves the recognizable carried item currently in a colonist's hands
+ * (from `state.stockDelivery.items`, `pawn.carrying`, or an active `haul` job).
+ */
+export function resolveHaulerCarryVisual(
+  state: GameState,
+  pawn: Pawn
+): HaulerCarryVisual | null {
+  if (!pawn || pawn.dead || pawn.downed || pawn.job?.type === 'sleep') return null;
+
+  // 1. Check active stockDelivery parcel where this pawn is listed as carrier (or hauling that parcel)
+  const parcels = state.stockDelivery?.items;
+  if (Array.isArray(parcels) && parcels.length > 0) {
+    for (let i = 0; i < parcels.length; i++) {
+      const box = parcels[i];
+      if (!box) continue;
+      if (
+        box.carrier === pawn.id ||
+        (pawn.job?.type === 'haul' && pawn.job.parcel && box.id === pawn.job.parcel)
+      ) {
+        const spec = classifyStockDeliveryParcel(
+          box as Parameters<typeof classifyStockDeliveryParcel>[0]
+        );
+        return { kind: spec.kind, tint: spec.tint, source: 'parcel' };
+      }
+    }
+  }
+
+  // 2. Direct carried resource bundle (wood, steel, stone, meal, medicine, raw_food, silver)
+  if (pawn.carrying?.type) {
+    return { kind: pawn.carrying.type, source: 'carrying' };
+  }
+
+  // 3. Active haul job without explicit carrying/parcel record (infer recognizable item from label)
+  if (pawn.job?.type === 'haul') {
+    const label = (pawn.job.label ?? '').toLowerCase();
+    if (/\bparka\b/.test(label)) {
+      return { kind: 'parka', tint: sanitizeSpriteTint(pawn.worn?.tint, '#2563eb'), source: 'haul_job' };
+    }
+    if (/\bwrap\b/.test(label)) {
+      return { kind: 'wrap', tint: sanitizeSpriteTint(pawn.worn?.tint, '#f59e0b'), source: 'haul_job' };
+    }
+    if (/\b(coat|jacket|cloak|garment|apparel|clothes)\b/.test(label)) {
+      return { kind: 'coat', tint: sanitizeSpriteTint(pawn.worn?.tint, '#3b82f6'), source: 'haul_job' };
+    }
+    if (/\b(cloth|fabric|linen)\b/.test(label)) return { kind: 'cloth', source: 'haul_job' };
+    if (/\b(vest|armor|belt|gloves?|mitts?|apron|satchel|cape|gear)\b/.test(label)) {
+      return { kind: 'work_gear', source: 'haul_job' };
+    }
+    if (/\bbow\b/.test(label)) return { kind: 'weapon_bow', source: 'haul_job' };
+    if (/\bcharge/.test(label)) return { kind: 'charge_rifle', tint: '#38bdf8', source: 'haul_job' };
+    if (/\bsmg\b/.test(label)) return { kind: 'smg', tint: '#475569', source: 'haul_job' };
+    if (/\b(rifle|pistol|gun)\b/.test(label)) return { kind: 'weapon_rifle', source: 'haul_job' };
+    if (/\b(spear|knife|blade|club|weapon)\b/.test(label)) return { kind: 'weapon_blade', source: 'haul_job' };
+    if (/\b(medicine|medkit|tincture|dressings?|herbs?)\b/.test(label)) return { kind: 'medicine', source: 'haul_job' };
+    if (/\b(books?|manuals?|tomes?)\b/.test(label)) return { kind: 'manual', tint: '#4338ca', source: 'haul_job' };
+    if (/\b(sculptures?|statues?|carvings?)\b/.test(label)) return { kind: 'sculpture', tint: '#cbd5e1', source: 'haul_job' };
+    if (/\b(picks?|pickaxes?)\b/.test(label)) return { kind: 'picks', source: 'haul_job' };
+    if (/\btools?\b/.test(label)) return { kind: 'tools', source: 'haul_job' };
+    if (/\b(flour|grain)\b/.test(label)) return { kind: 'flour', source: 'haul_job' };
+    if (/\b(steel|ingots?)\b/.test(label)) return { kind: 'steel', source: 'haul_job' };
+    if (/\b(stone|granite)\b/.test(label)) return { kind: 'stone', source: 'haul_job' };
+    if (/\b(wood|timber|logs?)\b/.test(label)) return { kind: 'wood', source: 'haul_job' };
+    if (/\b(silver|coins?)\b/.test(label)) return { kind: 'silver', source: 'haul_job' };
+    return { kind: 'meal', source: 'haul_job' };
+  }
+
+  return null;
+}
+
+/**
+ * Renders the miniature recognizable carried item gripped in a hauler's hands
+ * (resource bundle or folded garment / weapon / medkit / book / sculpture / tool).
+ */
+export function drawHaulerCarryItem(
+  ctx: CanvasRenderingContext2D,
+  carry: HaulerCarryVisual,
+  skinHex: string,
+  bob: number
+): void {
+  if (!Number.isFinite(bob)) return;
+  if (RESOURCE_CARRY_TYPES.has(carry.kind) && carry.source !== 'parcel') {
+    drawCarriedBundle(ctx, carry.kind as ResourceType, skinHex, bob);
+    return;
+  }
+
+  const by = 4.5 + bob;
+  drawStockpileItemSprite(ctx, carry.kind as StockpileItemKind, 0, by, carry.tint);
+
+  // Two tiny gripping hands clasping the carried item cleanly
+  ctx.save();
+  ctx.fillStyle = sanitizeSpriteTint(skinHex, '#f1c27d');
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.arc(-6.4, by + 1.0, 2.0, 0, Math.PI * 2);
+  ctx.arc(6.4, by + 1.0, 2.0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
   ctx.restore();
 }
 

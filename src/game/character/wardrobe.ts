@@ -1,9 +1,10 @@
-import {sendStock} from '../ai/stockDelivery';
-import {autoKitAllowed} from '../autoIndustry';
-import type { GameState, Pawn, Tile } from '../types';
-import { getColonyIndex } from '../colonyIndex';
-import { findPath, isTileWalkable } from '../pathfinding';
-import { movePawnAlongPath } from '../engine';
+import {sendStock, storageTiles} from '../ai/stockDelivery';
+import {autoKitAllowed, industryPaused} from '../autoIndustry';
+import type { GameState, Pawn, RoleType, SkillKey, Tile, WeaponType } from '../types';
+import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
+import { WEAPONS } from '../constants';
+import { canColonyReach, findPath, isTileWalkable } from '../pathfinding';
+import { addFloatingText, equipColonistWeapon, getAmbientTemperature, movePawnAlongPath } from '../engine';
 import { emitLiving, handsFreeActive } from '../ai/living';
 import { availableForAssignment, isAtCamp } from './journey';
 import { freezeAppearance, resolveAppearance } from './appearance';
@@ -39,6 +40,44 @@ export const patterns={
 export type Pattern=keyof typeof patterns;
 export type KitKind=keyof typeof kitPatterns;
 export type WorkGear={id:string;kind:KitKind;maker:string;madeFor:string};
+export type FrontierManual = {
+  id: string;
+  title: string;
+  skill: SkillKey;
+  maker: string;
+  usesLeft: number;
+  researchBoost: number;
+  skillXp: number;
+  day: number;
+  tint?: string;
+};
+export type CarvedSculpture = {
+  id: string;
+  title: string;
+  material: 'wood' | 'stone';
+  maker: string;
+  beauty: number;
+  tradeValue: number;
+  day: number;
+  tint?: string;
+};
+export interface IndoorDepotPickup {
+  kind: 'coat' | 'weapon' | 'tool' | 'manual';
+  id: string;
+  name: string;
+  fromShelf: boolean;
+  plan: string;
+  decision: string;
+  session?: number;
+}
+declare module '../types' {
+  interface PawnJob {
+    depotPickup?: IndoorDepotPickup;
+  }
+}
+export const MAX_FRONTIER_MANUALS = 6;
+export const MAX_CARVED_SCULPTURES = 6;
+export const TATTERED_COAT_THRESHOLD = 50;
 export const isKit=(kind?:string):kind is KitKind=>!!kind && Object.hasOwn(kitPatterns,kind);
 const isLayer=(kind?:string):kind is Layer=>!!kind && Object.hasOwn(layers,kind);
 const recognized=(kind:string):kind is Pattern=>Object.hasOwn(patterns,kind);
@@ -58,11 +97,14 @@ export function workGearRate(p:Pawn) {
 }
 export type Wardrobe = {
   tools?:WorkGear[]; orders?:string[];
+  manuals?:FrontierManual[];
+  sculptures?:CarvedSculpture[];
   version: 1; fiber: number; cloth: number; serial: number; shelf: Coat[];
 };
 export type Tailoring = {
   pattern: Pattern | 'fit' | 'store';
   automatic: boolean;
+  spare?: boolean;
   spinning?: boolean;
   person: string;
   item?: string;
@@ -270,9 +312,17 @@ function setStage(s:GameState,p:Pawn,o:Tailoring,station:NonNullable<ReturnType<
   p.job.progressMax=spin?(t.structure?.type==='loom'?1.25:2.5):
     recognized(o.pattern)?patterns[o.pattern].work*(t.structure?.type==='sewing_table'?.75:1):1;
 }
+const SPARE_COAT_TINTS = ['#4b6a7d', '#8c5338', '#4e6f56', '#7a526e', '#9c7b3e', '#3f5a6e'];
+
 function authorized(s:GameState,p:Pawn,wearer:Pawn,o:Tailoring){
   if(!o.automatic)return wearer.sewingRequest===o.pattern;
   if(!handsFreeActive(s))return false;
+  if(o.spare){
+    if(s.autopilot?.enabled!==true || industryPaused(s) || !s.autonomy ||
+      (s.autonomy.policy.overrides.table??'delegate')!=='delegate' || s.autonomy.withdrawn?.table)return false;
+    return !p.sewingRequest && canSew(p) && (isLayer(o.pattern) || isKit(o.pattern) || o.pattern==='weave') &&
+      !stationIssue(s,o.pattern);
+  }
   if(isKit(o.pattern))return autoKitAllowed(s,p,o);
   return !wearer.layerLocked && p===wearer && ['fit','store','mend','coat'].includes(o.pattern);
 }
@@ -288,8 +338,10 @@ export function startTailoring(s:GameState,p:Pawn,o:Tailoring) {
   const decision=emitLiving(s,{kind:'decision',plan,actor:p.id,choice:o.pattern,x:station.t.x,y:station.t.y,
     text:o.pattern==='weave'?'I’ll weave two fiber into cloth.':o.pattern==='fit'?'I’ll try on a warm coat.':
       o.pattern==='store'?'I’ll put this coat away.':o.pattern==='mend'?'I’ll mend my coat.':
+      o.spare?patterns[o.pattern].name+' for the indoor wardrobe shelf.':
       patterns[o.pattern].name+' for '+wearer.name+'.',
     why:!o.automatic?'The player placed a sewing order.':
+      o.spare?'Stocking spare clothes and gear on indoor shelves.':
       isKit(o.pattern)?'A regular worker still lacks gear for the next shift.':
       o.pattern==='store'?'It is too warm for this coat.':o.pattern==='mend'?'My coat is fraying.':'A warm layer will help in the cold.',
     next:o.pattern==='weave'?'Deliver one cloth to storage.':yards(o.pattern)?'Use '+yards(o.pattern)+' cloth.':'Check the weather.'});
@@ -310,7 +362,7 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
       !authorized(s,p,wearer,o) ||
       (o.automatic && isKit(o.pattern) && t.structure.type!=='sewing_table' && t.structure.type!=='loom') ||
       !funded(s,o.pattern) ||
-      (isLayer(o.pattern) && wearer.worn) || (o.pattern==='fit' && !w.shelf.some(c=>c.id===o.item)) ||
+      (isLayer(o.pattern) && !o.spare && wearer.worn) || (o.pattern==='fit' && !w.shelf.some(c=>c.id===o.item)) ||
       ((o.pattern==='mend'||o.pattern==='store') && (!wearer.worn || wearer.worn.id!==o.item))) return suspend(p);
   if(Math.hypot(t.x+.5-p.x,t.y+.5-p.y)>1.55) {
     const next=p.path[0];
@@ -342,18 +394,22 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
     text=p.name+' wove 2 fiber into 1 cloth.';
   } else if(isKit(o.pattern)) {
     w.cloth-=cost;
-    const item={id:'gear-'+(++w.serial),kind:o.pattern,maker:p.id,madeFor:wearer.id};
-    const shipping=sendStock(s,p,kitPatterns[o.pattern].name,{gear:item,autoEquip:o.automatic},o.automatic);
+    const item={id:'gear-'+(++w.serial),kind:o.pattern,maker:p.id,madeFor:o.spare?'':wearer.id};
+    const shipping=sendStock(s,p,kitPatterns[o.pattern].name,{gear:item,autoEquip:o.automatic && !o.spare},o.automatic);
     after=kitPatterns[o.pattern].name+(shipping?' awaiting pickup':wearer.workGear?.id===item.id?' equipped':' in storage');
     text=p.name+' used '+cost+' cloth. '+after+'.';
   } else if(isLayer(o.pattern)) {
     w.cloth-=cost;
-    const tint=o.pattern==='parka'?'#3e6777':o.pattern==='wrap'?'#d9bd85':resolveAppearance(wearer).coatColor;
-    const item:Coat={id:'coat-'+(++w.serial),maker:p.id,madeFor:wearer.id,tint,condition:100,pattern:o.pattern};
+    const nextSerial=++w.serial;
+    const tint=o.pattern==='parka'?'#3e6777':o.pattern==='wrap'?'#d9bd85':
+      o.spare?SPARE_COAT_TINTS[nextSerial % SPARE_COAT_TINTS.length]:resolveAppearance(wearer).coatColor;
+    const item:Coat={id:'coat-'+nextSerial,maker:p.id,madeFor:o.spare?'':wearer.id,tint,condition:100,pattern:o.pattern};
     if (!o.automatic) clearOrder(s,wearer);
-    const shipping=sendStock(s,p,layers[o.pattern].name,{coat:item,autoEquip:!wearer.layerLocked && wearer===p},o.automatic);
-    after=layers[o.pattern].name+(shipping?' awaiting pickup':wearer.worn?'':' in storage');
-    text=p.name+' used '+cost+' cloth. '+after+' for '+wearer.name+'.';
+    const shipping=sendStock(s,p,layers[o.pattern].name,{coat:item,autoEquip:!o.spare && !wearer.layerLocked && wearer===p},o.automatic);
+    after=layers[o.pattern].name+(shipping?' awaiting pickup':(!o.spare && wearer.worn)?'':' in storage');
+    text=o.spare
+      ? p.name+' used '+cost+' cloth. '+after+' on the indoor wardrobe shelf.'
+      : p.name+' used '+cost+' cloth. '+after+' for '+wearer.name+'.';
   } else if(o.pattern==='mend') {
     w.cloth-=cost;
     wearer.worn!.condition=100;
@@ -371,3 +427,671 @@ export function stepTailoring(s:GameState,p:Pawn,dt:number,workMult:number) {
     action:'tailor',target:wearer.id,before,after,text,x:t.x,y:t.y});
   suspend(p);
 }
+
+// ============================================================================
+// Wave 22 Track 2 — RimWorld 1.5/1.6 Frontier Skill Manuals, Carved Sculptures
+// & Physical Indoor Shelf / Armory Pickup (with <50% Tattered Clothes Swap)
+// ============================================================================
+
+const MANUAL_TITLES: Record<SkillKey, string> = {
+  construction: 'Frontier Masonry Manual',
+  growing: 'Field Agronomy Guide',
+  cooking: 'Hearth Cooking Compendium',
+  medical: 'Field Triage Handbook',
+  mining: 'Ore & Mining Treatise',
+  intellectual: 'Frontier Engineering Codex',
+  shooting: 'Marksmanship Field Manual',
+  melee: 'Close-Quarters Tactics',
+};
+
+const SCULPTURE_TITLES: Record<'wood' | 'stone', readonly string[]> = {
+  wood: ['Carved Timber Totem', 'Frontier Hearth Relief', 'Cedar Settler Crest'],
+  stone: ['Basalt Pioneer Bust', 'Carved Granite Arch', 'Stone Valley Stele'],
+};
+
+const WEAPON_TIER_RANK: Record<WeaponType, number> = {
+  fists: 0,
+  club: 1,
+  knife: 2,
+  bow: 3,
+  pistol: 4,
+  smg: 5,
+  rifle: 6,
+  charge_rifle: 7,
+};
+
+function chooseManualSkill(s: GameState, crafter: Pawn): SkillKey {
+  const keys: SkillKey[] = ['intellectual', 'construction', 'growing', 'cooking', 'medical', 'mining', 'shooting', 'melee'];
+  const existing = new Set((s.wardrobe?.manuals ?? []).map((m) => m.skill));
+  const bestUncovered = [...keys]
+    .filter((k) => !existing.has(k))
+    .sort((a, b) => crafter.skills[b] - crafter.skills[a] || a.localeCompare(b))[0];
+  return bestUncovered ?? [...keys].sort((a, b) => crafter.skills[b] - crafter.skills[a])[0];
+}
+
+/**
+ * Craft a bound Frontier Skill Manual for indoor shelves/stockpiles.
+ * Honest material cost: 2 wood + 1 cloth (ZERO freebies).
+ */
+export function craftFrontierManual(
+  s: GameState,
+  crafter: Pawn,
+  skill?: SkillKey,
+  options?: { deliver?: boolean }
+): FrontierManual | null {
+  if (!s.pawns.includes(crafter) || crafter.faction !== 'colony' || crafter.dead || !isAtCamp(crafter)) return null;
+  const w = clothStock(s);
+  const existing = w.manuals ?? [];
+  if (existing.length >= MAX_FRONTIER_MANUALS) return null;
+  if (s.resources.wood < 2 || w.cloth < 1) return null;
+
+  const store = ledger(s);
+  s.resources.wood -= 2;
+  store.cloth -= 1;
+  const chosenSkill = skill ?? chooseManualSkill(s, crafter);
+  const id = 'manual-' + (++store.serial);
+  const manual: FrontierManual = {
+    id,
+    title: MANUAL_TITLES[chosenSkill],
+    skill: chosenSkill,
+    maker: crafter.id,
+    usesLeft: 3,
+    researchBoost: 8 + Math.min(6, Math.floor((crafter.skills.intellectual + crafter.skills[chosenSkill]) / 4)),
+    skillXp: 1,
+    day: s.day,
+    tint: '#3b4e8c',
+  };
+
+  if (options?.deliver) {
+    sendStock(s, crafter, manual.title, { manual }, true);
+  } else {
+    (store.manuals ??= []).push(manual);
+  }
+  addFloatingText(s, crafter.x, crafter.y - 0.4, `Bound ${manual.title}`, '#c4b5fd');
+  emitLiving(s, {
+    kind: 'effect',
+    actor: crafter.id,
+    plan: `manual-${id}`,
+    action: 'craft',
+    before: '2 wood + 1 cloth',
+    after: manual.title,
+    text: `${crafter.name} bound ${manual.title} (2 wood + 1 cloth) for the indoor shelf.`,
+    x: Math.floor(crafter.x),
+    y: Math.floor(crafter.y),
+  });
+  return manual;
+}
+
+/**
+ * Colonist reads a bound Frontier Skill Manual from indoor storage:
+ * grants real Skill XP (+1 level up to 18) + Research progress boost on activeTech,
+ * consuming 1 use (book retires once usesLeft reaches 0).
+ */
+export function readFrontierManual(
+  s: GameState,
+  reader: Pawn,
+  manualId?: string
+): { manual: FrontierManual; skill: SkillKey; skillGained: number; researchGained: number } | null {
+  if (!s.pawns.includes(reader) || reader.faction !== 'colony' || reader.dead || !isAtCamp(reader)) return null;
+  const list = s.wardrobe?.manuals;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const idx = manualId ? list.findIndex((m) => m.id === manualId && m.usesLeft > 0) : list.findIndex((m) => m.usesLeft > 0);
+  if (idx < 0) return null;
+  const manual = list[idx];
+  const beforeSkill = reader.skills[manual.skill] ?? 0;
+  const skillGained = beforeSkill < 18 ? Math.min(18 - beforeSkill, Math.max(1, Math.floor(manual.skillXp))) : 0;
+  if (skillGained > 0) {
+    reader.skills[manual.skill] = beforeSkill + skillGained;
+  }
+
+  let researchGained = 0;
+  const activeTech = s.research?.activeTech;
+  if (activeTech && !s.research.unlocked[activeTech]) {
+    s.research.progress[activeTech] = (s.research.progress[activeTech] ?? 0) + manual.researchBoost;
+    researchGained = manual.researchBoost;
+    if (reader.lifeStats) {
+      reader.lifeStats.researchPoints = (reader.lifeStats.researchPoints ?? 0) + researchGained;
+    }
+  }
+
+  manual.usesLeft = Math.max(0, manual.usesLeft - 1);
+  if (manual.usesLeft <= 0) {
+    list.splice(idx, 1);
+  }
+
+  const thought = {
+    id: 'studied_manual',
+    label: `Studied ${manual.title}`,
+    moodDelta: 3,
+    expiresAt: s.gameTime + 120,
+  };
+  const ti = reader.thoughts.findIndex((t) => t.id === thought.id);
+  if (ti >= 0) reader.thoughts[ti] = thought;
+  else reader.thoughts.push(thought);
+
+  addFloatingText(
+    s,
+    reader.x,
+    reader.y - 0.5,
+    `Read ${manual.title}${researchGained ? ` (+${researchGained} Res)` : ''}`,
+    '#93c5fd'
+  );
+  emitLiving(s, {
+    kind: 'effect',
+    actor: reader.id,
+    plan: `read-${manual.id}`,
+    action: 'study',
+    before: `Skill ${beforeSkill}`,
+    after: `Skill ${reader.skills[manual.skill]}${researchGained ? ` · +${researchGained} Research` : ''}`,
+    text: `${reader.name} studied ${manual.title} from the indoor shelf (+${skillGained} ${manual.skill}${researchGained ? `, +${researchGained} research` : ''}).`,
+    x: Math.floor(reader.x),
+    y: Math.floor(reader.y),
+  });
+  return { manual, skill: manual.skill, skillGained, researchGained };
+}
+
+/**
+ * Craft a Carved Sculpture for indoor room beauty, colonist mood, and high trade value.
+ * Honest material cost: 8 stone OR 8 wood (ZERO freebies).
+ */
+export function craftCarvedSculpture(
+  s: GameState,
+  crafter: Pawn,
+  material?: 'wood' | 'stone',
+  options?: { deliver?: boolean }
+): CarvedSculpture | null {
+  if (!s.pawns.includes(crafter) || crafter.faction !== 'colony' || crafter.dead || !isAtCamp(crafter)) return null;
+  const existing = s.wardrobe?.sculptures ?? [];
+  if (existing.length >= MAX_CARVED_SCULPTURES) return null;
+
+  const chosen: 'wood' | 'stone' = material ?? (s.resources.stone >= 8 ? 'stone' : 'wood');
+  if (s.resources[chosen] < 8) return null;
+
+  s.resources[chosen] -= 8;
+  const store = ledger(s);
+  const serial = ++store.serial;
+  const pool = SCULPTURE_TITLES[chosen];
+  const title = pool[serial % pool.length];
+  const skillBonus = Math.min(6, Math.floor((crafter.skills.construction ?? 0) / 3));
+  const sculpture: CarvedSculpture = {
+    id: 'sculpture-' + serial,
+    title,
+    material: chosen,
+    maker: crafter.id,
+    beauty: (chosen === 'stone' ? 12 : 9) + skillBonus,
+    tradeValue: (chosen === 'stone' ? 52 : 38) + (crafter.skills.construction ?? 0) * 2,
+    day: s.day,
+    tint: chosen === 'stone' ? '#94a3b8' : '#b57c4a',
+  };
+
+  if (options?.deliver) {
+    sendStock(s, crafter, sculpture.title, { sculpture }, true);
+  } else {
+    (store.sculptures ??= []).push(sculpture);
+  }
+  addFloatingText(s, crafter.x, crafter.y - 0.4, `Carved ${sculpture.title}`, '#fcd34d');
+  emitLiving(s, {
+    kind: 'effect',
+    actor: crafter.id,
+    plan: `sculpture-${sculpture.id}`,
+    action: 'craft',
+    before: `8 ${chosen}`,
+    after: `${sculpture.title} (+${sculpture.beauty} beauty, ${sculpture.tradeValue}s)`,
+    text: `${crafter.name} carved ${sculpture.title} from 8 ${chosen} for indoor display.`,
+    x: Math.floor(crafter.x),
+    y: Math.floor(crafter.y),
+  });
+  return sculpture;
+}
+
+/** Pure read-only summary of indoor sculpture beauty, mood boost, and trade value. */
+export function getIndoorSculptureBeautyBonus(s: GameState): {
+  count: number;
+  totalBeauty: number;
+  moodBonus: number;
+  totalTradeValue: number;
+  hasIndoorDisplay: boolean;
+} {
+  const sculptures = Array.isArray(s?.wardrobe?.sculptures) ? s.wardrobe!.sculptures : [];
+  if (sculptures.length === 0) {
+    return { count: 0, totalBeauty: 0, moodBonus: 0, totalTradeValue: 0, hasIndoorDisplay: false };
+  }
+  const hasIndoorDisplay =
+    Array.isArray(s.tiles) &&
+    s.tiles.length > 0 &&
+    storageTiles(s).some((t) => isTileEnclosed(s, t.x, t.y));
+  const totalBeauty = sculptures.reduce((sum, sc) => sum + (Number.isFinite(sc.beauty) ? sc.beauty : 0), 0);
+  const totalTradeValue = sculptures.reduce((sum, sc) => sum + (Number.isFinite(sc.tradeValue) ? sc.tradeValue : 0), 0);
+  const moodBonus = hasIndoorDisplay ? Math.min(6, 2 + sculptures.length) : 0;
+  return { count: sculptures.length, totalBeauty, moodBonus, totalTradeValue, hasIndoorDisplay };
+}
+
+/** Applies bounded indoor sculpture beauty mood boost to colonists at camp when displayed indoors. */
+export function applyIndoorSculptureBeautyBonus(s: GameState): number {
+  const info = getIndoorSculptureBeautyBonus(s);
+  if (!info.hasIndoorDisplay || info.moodBonus <= 0) return 0;
+  let updated = 0;
+  for (const p of s.pawns) {
+    if (p.faction !== 'colony' || p.dead || !isAtCamp(p)) continue;
+    const thought = {
+      id: 'indoor_sculptures',
+      label: `Carved indoor sculptures (+${info.totalBeauty} beauty)`,
+      moodDelta: info.moodBonus,
+      expiresAt: s.gameTime + 120,
+    };
+    const idx = p.thoughts.findIndex((t) => t.id === thought.id);
+    if (idx >= 0) p.thoughts[idx] = thought;
+    else p.thoughts.push(thought);
+    updated++;
+  }
+  return updated;
+}
+
+const depotPickupCooldown = new WeakMap<GameState, number>();
+const lastManualReadAt = new WeakMap<Pawn, number>();
+
+function isSleepHourLocal(p: Pawn, hour: number): boolean {
+  const sched = p.schedule ?? (p.trait === 'Night Owl' ? 'night_owl' : 'standard');
+  if (sched === 'night_owl') return hour >= 10 && hour < 17;
+  if (sched === 'workaholic') return hour >= 23 || hour < 4;
+  if (sched === 'leisure') return hour >= 21.5 || hour < 6.5;
+  return hour >= 22 || hour < 5.5;
+}
+
+function titleCaseGarment(name: string): string {
+  return name
+    .split(' ')
+    .map((w) => (w.length ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+}
+
+function indoorDepotTiles(s: GameState): Tile[] {
+  const radius = s.autonomy?.policy?.radius ?? 24;
+  const idx = getColonyIndex(s);
+  const tiles = storageTiles(s).filter((t) => {
+    if (!isTileEnclosed(s, t.x, t.y)) return false;
+    if (s.autonomy?.policy && idx.structureTiles.campfire?.length) {
+      const anchor = idx.structureTiles.campfire[0];
+      if (Math.hypot(t.x - anchor.x, t.y - anchor.y) > radius + 4) return false;
+    }
+    return true;
+  });
+  return tiles.sort((a, b) => Number(b.structure?.type === 'shelf') - Number(a.structure?.type === 'shelf'));
+}
+
+function toolAffinityForDepot(p: Pawn, k: KitKind): number {
+  const can = (r: RoleType) => Boolean(p.roles[r] && p.priorities?.[r] !== 0);
+  switch (k) {
+    case 'mining': return can('miner') ? 55 + p.skills.mining : 0;
+    case 'vest': return p.hasArmor ? 0 : 44 + p.skills.melee;
+    case 'satchel': return can('doctor') ? 35 + p.skills.medical : 0;
+    case 'mitts': return can('cook') ? 35 + p.skills.cooking : 0;
+    case 'gloves': return can('grower') ? 35 + p.skills.growing : 0;
+    case 'cuffs': return can('researcher') ? 35 + p.skills.intellectual : 0;
+    case 'belt': return can('builder') || can('miner') ? 34 + Math.max(p.skills.construction, p.skills.mining) : 0;
+    case 'apron': return can('builder') || can('grower') || can('hauler') ? 25 : 0;
+    case 'cape': return 20;
+  }
+}
+
+function cancelDepotPickup(p: Pawn): void {
+  if (p.job.type === 'move' && p.job.depotPickup) {
+    p.path = [];
+    p.job = { type: 'idle', label: 'Idle' };
+    p.idleWaitUntil = 0;
+  }
+}
+
+export function releaseIndoorDepotPickups(s: GameState): void {
+  depotPickupCooldown.delete(s);
+  for (const p of s.pawns) cancelDepotPickup(p);
+}
+
+interface DepotCandidate {
+  kind: IndoorDepotPickup['kind'];
+  id: string;
+  name: string;
+  score: number;
+}
+
+function depotCandidatesForPawn(s: GameState, p: Pawn, air: number): DepotCandidate[] {
+  const out: DepotCandidate[] = [];
+  const inTransit = s.stockDelivery?.items ?? [];
+  const fitsOwner = (item: { id: string; madeFor: string }) =>
+    Boolean(item?.id) &&
+    !s.pawns.some(
+      (q) =>
+        (q !== p && !q.dead && item.madeFor !== '' && q.id === item.madeFor) ||
+        q.workGear?.id === item.id ||
+        q.worn?.id === item.id ||
+        q.job.tailoring?.item === item.id ||
+        (q !== p && q.job.depotPickup?.id === item.id)
+    );
+
+  // 1. Missing coat OR tattered coat (condition < 50%) -> swap for healthy coat (>= 60%) on indoor shelf!
+  if (!p.layerLocked && !inTransit.some((o) => o.coat?.madeFor === p.id)) {
+    const cur = p.worn;
+    const curType = cur ? coatType(cur) : undefined;
+    const isTattered = Boolean(cur && cur.condition < TATTERED_COAT_THRESHOLD);
+    const climateMismatch = Boolean(cur && ((curType === 'wrap' && air <= 9) || (curType !== 'wrap' && air >= 27)));
+    if (!cur || isTattered || climateMismatch) {
+      for (const c of s.wardrobe?.shelf ?? []) {
+        if (!fitsOwner(c) || c.condition < 60 || inTransit.some((o) => o.coat?.id === c.id)) continue;
+        const pattern = coatType(c);
+        if (pattern === 'wrap' ? air < 27 && !isTattered : air >= 27) continue;
+        if (cur && !isTattered && pattern === curType) continue;
+        const baseScore = isTattered ? 130 : !cur ? 95 : 85;
+        const warmthBonus = pattern === 'wrap' ? (air >= 27 ? 20 : 0) : air <= 12 ? layers[pattern].warmth * 2 : layers[pattern].warmth;
+        out.push({
+          kind: 'coat',
+          id: c.id,
+          name: titleCaseGarment(layers[pattern].name),
+          score: baseScore + warmthBonus + (c.condition - 60) * 0.1,
+        });
+      }
+    }
+  }
+
+  // 2. Armory weapon upgrade from indoor shelf/stockpile
+  if (!p.gearLocked && !p.storedWeapon && (p.age ?? 18) >= 18) {
+    const curRank = WEAPON_TIER_RANK[p.weapon] ?? 0;
+    const unarmed = p.weapon === 'fists';
+    for (const id of Object.keys(WEAPONS) as WeaponType[]) {
+      const count = s.weaponStash?.[id] ?? 0;
+      if (id === 'fists' || !Number.isSafeInteger(count) || count < 1) continue;
+      if (s.pawns.some((q) => q !== p && q.job.depotPickup?.kind === 'weapon' && q.job.depotPickup.id === id) && count < 2) {
+        continue;
+      }
+      const wDef = WEAPONS[id];
+      const nextRank = WEAPON_TIER_RANK[id] ?? 0;
+      if (nextRank <= curRank) continue;
+      if (!unarmed && wDef.requiresTech && !s.research.unlocked[wDef.requiresTech]) continue;
+      out.push({
+        kind: 'weapon',
+        id,
+        name: wDef.name,
+        score: (unarmed ? 115 : 75) + nextRank * 6 + (wDef.melee ? p.skills.melee : p.skills.shooting),
+      });
+    }
+  }
+
+  // 3. Work gear from indoor shelf
+  if (!p.gearLocked && !p.workGear && !inTransit.some((o) => o.gear?.madeFor === p.id)) {
+    for (const g of s.wardrobe?.tools ?? []) {
+      if (!fitsOwner(g) || !isKit(g.kind) || inTransit.some((o) => o.gear?.id === g.id)) continue;
+      const aff = toolAffinityForDepot(p, g.kind);
+      if (aff > 0) {
+        out.push({
+          kind: 'tool',
+          id: g.id,
+          name: titleCaseGarment(kitPatterns[g.kind].name),
+          score: 40 + aff,
+        });
+      }
+    }
+  }
+
+  // 4. Frontier Skill Manual study from indoor shelf (idle colonist, bounded cooldown)
+  if (p.job.type === 'idle' && (lastManualReadAt.get(p) ?? -999) + 60 <= s.gameTime) {
+    for (const m of s.wardrobe?.manuals ?? []) {
+      if (m.usesLeft <= 0) continue;
+      if (s.pawns.some((q) => q !== p && q.job.depotPickup?.kind === 'manual' && q.job.depotPickup.id === m.id)) continue;
+      const activeBonus = s.research.activeTech && !s.research.unlocked[s.research.activeTech] ? 15 : 0;
+      const roomToLearn = p.skills[m.skill] < 18 ? 20 : 5;
+      out.push({
+        kind: 'manual',
+        id: m.id,
+        name: m.title,
+        score: 25 + roomToLearn + activeBonus,
+      });
+    }
+  }
+
+  return out.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+}
+
+function executeIndoorDepotPickup(s: GameState, p: Pawn, o: IndoorDepotPickup, tile: Tile): boolean {
+  const fromLabel = o.fromShelf ? 'indoor shelf' : 'indoor depot';
+  cancelDepotPickup(p);
+
+  if (o.kind === 'coat') {
+    const shelf = s.wardrobe?.shelf;
+    if (!shelf) return false;
+    const idx = shelf.findIndex((c) => c.id === o.id);
+    if (idx < 0 || s.pawns.some((q) => q.worn?.id === o.id)) return false;
+    const nextCoat = shelf.splice(idx, 1)[0];
+    const oldCoat = p.worn;
+    if (oldCoat) shelf.push(oldCoat);
+    p.worn = nextCoat;
+    const note = `Put on ${o.name} from ${fromLabel}`;
+    addFloatingText(s, tile.x + 0.5, tile.y, note, '#93c5fd');
+    emitLiving(s, {
+      kind: 'effect',
+      actor: p.id,
+      plan: o.plan,
+      decision: o.decision,
+      action: 'equip',
+      target: o.id,
+      before: oldCoat ? `Tattered coat (${Math.floor(oldCoat.condition)}%)` : 'No coat',
+      after: `${o.name} (${Math.floor(nextCoat.condition)}%)`,
+      text: `${p.name}: ${note}.`,
+      x: tile.x,
+      y: tile.y,
+    });
+    return true;
+  }
+
+  if (o.kind === 'weapon') {
+    const beforeWep = p.weapon;
+    if (!equipColonistWeapon(s, p.id, o.id as WeaponType, true)) return false;
+    const note = `Equipped ${o.name} from armory`;
+    addFloatingText(s, tile.x + 0.5, tile.y, note, '#fde68a');
+    emitLiving(s, {
+      kind: 'effect',
+      actor: p.id,
+      plan: o.plan,
+      decision: o.decision,
+      action: 'equip',
+      target: o.id,
+      before: WEAPONS[beforeWep]?.name ?? beforeWep,
+      after: o.name,
+      text: `${p.name}: ${note}.`,
+      x: tile.x,
+      y: tile.y,
+    });
+    return true;
+  }
+
+  if (o.kind === 'tool') {
+    if (!changeWorkGear(s, p, o.id)) return false;
+    const note = `Put on ${o.name} from ${fromLabel}`;
+    addFloatingText(s, tile.x + 0.5, tile.y, note, '#86efac');
+    emitLiving(s, {
+      kind: 'effect',
+      actor: p.id,
+      plan: o.plan,
+      decision: o.decision,
+      action: 'equip',
+      target: o.id,
+      before: 'No work gear',
+      after: o.name,
+      text: `${p.name}: ${note}.`,
+      x: tile.x,
+      y: tile.y,
+    });
+    return true;
+  }
+
+  if (o.kind === 'manual') {
+    const res = readFrontierManual(s, p, o.id);
+    if (!res) return false;
+    lastManualReadAt.set(p, s.gameTime);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Physical Indoor Wardrobe & Armory Pickup Step:
+ * Routes colonists to enclosed indoor `shelf` / `stockpile` tiles to equip missing coats,
+ * swap tattered coats (`condition < 50%`), upgrade weapons from the armory, grab work gear,
+ * or read Frontier Skill Manuals — and applies indoor carved sculpture room beauty.
+ */
+export function stepIndoorWardrobeAndArmoryPickup(s: GameState): boolean {
+  if (s.gameOver || s.victory) return false;
+  applyIndoorSculptureBeautyBonus(s);
+
+  const manualMode =
+    !s.autonomy ||
+    s.autonomy.policy.mode === 'manual' ||
+    !handsFreeActive(s) ||
+    industryPaused(s);
+  if (manualMode || atRisk(s)) {
+    releaseIndoorDepotPickups(s);
+    return false;
+  }
+
+  const depotTiles = indoorDepotTiles(s);
+  if (depotTiles.length === 0) {
+    releaseIndoorDepotPickups(s);
+    return false;
+  }
+
+  const air = getAmbientTemperature(s);
+  const eligible = (p: Pawn) =>
+    present(s, p) &&
+    !p.carrying &&
+    !p.sewingRequest &&
+    p.hp >= p.maxHp * 0.5 &&
+    p.food >= 30 &&
+    p.rest >= 30 &&
+    !isSleepHourLocal(p, s.hour);
+
+  // 1. Progress / complete any active indoor depot pickup trips.
+  let acted = false;
+  const activeMovers = s.pawns.filter((p) => p.job.type === 'move' && p.job.depotPickup);
+  for (const p of activeMovers) {
+    const o = p.job.depotPickup!;
+    const t = s.tiles[p.job.targetY ?? -1]?.[p.job.targetX ?? -1];
+    const validTile = Boolean(t && depotTiles.includes(t));
+    const sessionOk = o.session === undefined || o.session === s.living?.sessions;
+    const stillValid = depotCandidatesForPawn(s, p, air).some((c) => c.kind === o.kind && c.id === o.id);
+    if (!validTile || !sessionOk || !eligible(p) || !stillValid) {
+      cancelDepotPickup(p);
+      continue;
+    }
+    const arrived =
+      (Math.floor(p.x) === t!.x && Math.floor(p.y) === t!.y) ||
+      Math.hypot(t!.x + 0.5 - p.x, t!.y + 0.5 - p.y) <= 1.25;
+    if (arrived) {
+      depotPickupCooldown.delete(s);
+      if (executeIndoorDepotPickup(s, p, o, t!)) acted = true;
+      continue;
+    }
+    if (!p.path.length) {
+      const reroute = findPath(s, p.x, p.y, t!.x, t!.y, { faction: 'colony' });
+      if (!reroute.length || reroute.some((pt) => s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire)) {
+        cancelDepotPickup(p);
+      } else {
+        p.path = reroute;
+      }
+    }
+  }
+
+  // 2. Dispatch eligible colonists to walk to an indoor shelf or indoor stockpile tile.
+  if ((depotPickupCooldown.get(s) ?? 0) > s.gameTime) return acted;
+  depotPickupCooldown.set(s, s.gameTime + 0.6);
+
+  const canInterrupt = (p: Pawn) => {
+    const jt = p.job.type;
+    return (
+      !p.job.pickup &&
+      !p.job.depotPickup &&
+      (jt === 'idle' || jt === 'hearth' || jt === 'recreation' || jt === 'play_pet')
+    );
+  };
+
+  const candidates = s.pawns
+    .filter((p) => eligible(p) && canInterrupt(p))
+    .flatMap((p) => depotCandidatesForPawn(s, p, air).map((c) => ({ p, c })))
+    .sort((a, b) => b.c.score - a.c.score || a.p.id.localeCompare(b.p.id));
+
+  const claimedPawnIds = new Set<string>();
+  const claimedItemKeys = new Set<string>();
+  for (const { p, c } of candidates) {
+    if (claimedPawnIds.has(p.id)) continue;
+    const itemKey = `${c.kind}:${c.id}`;
+    if (c.kind !== 'weapon' && claimedItemKeys.has(itemKey)) continue;
+    if (c.kind === 'weapon') {
+      const stashCount = s.weaponStash?.[c.id as WeaponType] ?? 0;
+      const alreadyClaimed =
+        s.pawns.filter((q) => q.job.depotPickup?.kind === 'weapon' && q.job.depotPickup.id === c.id).length;
+      if (alreadyClaimed >= stashCount) continue;
+    }
+    const reachable = depotTiles
+      .filter((t) => canColonyReach(s, p.x, p.y, t.x, t.y))
+      .sort(
+        (a, b) =>
+          Number(b.structure?.type === 'shelf') - Number(a.structure?.type === 'shelf') ||
+          (a.x + 0.5 - p.x) ** 2 + (a.y + 0.5 - p.y) ** 2 - ((b.x + 0.5 - p.x) ** 2 + (b.y + 0.5 - p.y) ** 2)
+      );
+    const t = reachable[0];
+    if (!t) continue;
+    const arrivedNow =
+      (Math.floor(p.x) === t.x && Math.floor(p.y) === t.y) ||
+      Math.hypot(t.x + 0.5 - p.x, t.y + 0.5 - p.y) <= 1.25;
+    const path = arrivedNow ? [] : findPath(s, p.x, p.y, t.x, t.y, { faction: 'colony' });
+    if (!arrivedNow && (!path.length || path.some((pt) => s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)]?.fire))) {
+      continue;
+    }
+    const fromShelf = t.structure?.type === 'shelf';
+    const plan = 'depot-pickup-' + (s.living?.serial ?? 0);
+    const decision = emitLiving(s, {
+      kind: 'decision',
+      actor: p.id,
+      plan,
+      choice: c.name,
+      x: t.x,
+      y: t.y,
+      text: `Walking to ${fromShelf ? 'indoor shelf' : 'indoor stockpile'} for ${c.name}.`,
+      why:
+        c.kind === 'coat'
+          ? p.worn && p.worn.condition < TATTERED_COAT_THRESHOLD
+            ? 'My coat is tattered (<50% condition); swapping for a fresh one.'
+            : 'Putting on a coat from indoor shelves.'
+          : c.kind === 'weapon'
+            ? 'Upgrading weapon from the indoor armory.'
+            : c.kind === 'manual'
+              ? 'Studying a Frontier Skill Manual from the indoor shelf.'
+              : 'Equipping work gear from the indoor shelf.',
+    });
+    const pickup: IndoorDepotPickup = {
+      kind: c.kind,
+      id: c.id,
+      name: c.name,
+      fromShelf,
+      plan,
+      decision,
+      session: s.living?.sessions,
+    };
+    claimedPawnIds.add(p.id);
+    claimedItemKeys.add(itemKey);
+    if (arrivedNow) {
+      depotPickupCooldown.delete(s);
+      if (executeIndoorDepotPickup(s, p, pickup, t)) acted = true;
+      continue;
+    }
+    p.job = {
+      type: 'move',
+      label: `Fetching ${c.name} from ${fromShelf ? 'indoor shelf' : 'armory'}`,
+      targetX: t.x,
+      targetY: t.y,
+      depotPickup: pickup,
+    };
+    p.path = path;
+    acted = true;
+  }
+
+  return acted;
+}
+

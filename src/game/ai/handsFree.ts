@@ -1,8 +1,25 @@
 import { canWelcome } from './arrivals';
-import { bedOfferState } from '../social/social';
-import { resolveArrivalEvent, resolveRaidNegotiation } from '../engine';
-import type { GameState } from '../types';
-import { allowsDemand, handsFreeActive, revokeTribute } from './living';
+import { weaponQueue } from './weaponOrders';
+import { isAtCamp } from '../character/journey';
+import {
+  addAlert,
+  resolveArrivalEvent,
+  resolvePostRaidProposal,
+  resolveRaidNegotiation,
+} from '../engine';
+import { stepAutopilotLeaderTrading } from '../liveRuntimeBridge';
+import {
+  bedOfferState,
+  respondToReciprocityOffer,
+  reviewBedOffers,
+} from '../social/social';
+import { answerPromise, chooseServing } from '../story/campLife';
+import type { Expedition, GameState, Pawn } from '../types';
+import { announce } from '../world/campNews';
+import { resolveExpeditionChoice } from '../world/livingWorld';
+import { allowsDemand, emitLiving, handsFreeActive, revokeTribute } from './living';
+
+export { stepAutopilotLeaderTrading } from '../liveRuntimeBridge';
 
 // Store only the clocks. Invitations, rewards, ownership and expedition choices
 // stay with the subsystem that validates and resolves them, including on reload.
@@ -17,6 +34,135 @@ export interface InboxItem {
   title: string;
   detail: string;
   deadline?: number;
+}
+
+const CHORE_GRACE_SEC = 15;
+const choreTimers = new WeakMap<GameState, Map<string, number>>();
+const RISKY_EXPEDITION_CHOICES = new Set([
+  'assault',
+  'ambush',
+  'suppress_baffles',
+  'breach_dome',
+  'clear_ward',
+  'rescue_assault',
+]);
+
+function colonyLeader(s: GameState): Pawn | undefined {
+  const camp = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  return camp.find((p) => p.id === s.mayorId) ?? camp.find((p) => p.isMayor) ?? camp[0];
+}
+
+function choreReady(s: GameState, key: string, graceSec = CHORE_GRACE_SEC): boolean {
+  let map = choreTimers.get(s);
+  if (!map) {
+    map = new Map<string, number>();
+    choreTimers.set(s, map);
+  }
+  const until = map.get(key);
+  if (until === undefined || !Number.isFinite(until) || until > s.gameTime + graceSec + 1) {
+    map.set(key, s.gameTime + graceSec);
+    return false;
+  }
+  if (s.gameTime < until) return false;
+  map.delete(key);
+  return true;
+}
+
+function selectSafeExpeditionChoice(s: GameState, exp: Expedition): string {
+  const choices = exp.choices ?? [];
+  if (choices.length === 0) return 'strip';
+  const team = s.pawns.filter((p) => exp.pawnIds.includes(p.id) && !p.dead);
+  const bestSkill = (skill: keyof Pawn['skills']) =>
+    team.length > 0
+      ? Math.max(...team.map((p) => (p.skills[skill] ?? 0) + (p.hasBionic ? 3 : 0)))
+      : 0;
+
+  const safeAnalytical = choices.find(
+    (c) =>
+      !RISKY_EXPEDITION_CHOICES.has(c.id) &&
+      !c.requiresRanged &&
+      c.skillCheck &&
+      c.difficulty &&
+      (c.skillCheck === 'intellectual' || c.skillCheck === 'medical') &&
+      bestSkill(c.skillCheck) >= c.difficulty - 1
+  );
+  if (safeAnalytical) return safeAnalytical.id;
+
+  const guaranteedSafe = choices.find(
+    (c) => !c.skillCheck && !RISKY_EXPEDITION_CHOICES.has(c.id) && !c.requiresRanged
+  );
+  if (guaranteedSafe) return guaranteedSafe.id;
+
+  const lowRisk = choices.find(
+    (c) => !RISKY_EXPEDITION_CHOICES.has(c.id) && !c.requiresRanged
+  );
+  return (lowRisk ?? choices[0]).id;
+}
+
+function stepAutopilotLeaderChores(s: GameState) {
+  if (s.gameOver || s.victory) return;
+
+  // 1. Post-raid recovery proposals (triage injured / reinforce if safe steel buffer / ignore)
+  const after = s.postRaidProposal;
+  if (after && !after.resolvedChoice && choreReady(s, `post_raid:${after.id}`)) {
+    const camp = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+    const hasCritical = camp.some((p) => p.downed || p.bleeding > 0);
+    const hasInjured = hasCritical || camp.some((p) => p.hp < p.maxHp * 0.85);
+    const meds = s.resources.medicine ?? 0;
+    const medThreshold = hasCritical ? after.medicalCostMeds : after.medicalCostMeds + 1;
+    let choice: 'triage' | 'reinforce' | 'ignore' = 'ignore';
+    if (hasInjured && meds >= medThreshold) {
+      choice = 'triage';
+    } else if (
+      weaponQueue(s).length === 0 &&
+      (s.resources.steel ?? 0) >= after.reinforceCostSteel + 20
+    ) {
+      choice = 'reinforce';
+    }
+    resolvePostRaidProposal(s, choice);
+    if (s.postRaidProposal && !s.postRaidProposal.resolvedChoice) {
+      resolvePostRaidProposal(s, 'ignore');
+    }
+  }
+
+  // 2. Expedition dilemmas (choose safe/balanced option after grace window)
+  for (const exp of s.activeExpeditions ?? []) {
+    if (exp.status !== 'dilemma') continue;
+    if (!choreReady(s, `exp_dilemma:${exp.id}`)) continue;
+    const choiceId = selectSafeExpeditionChoice(s, exp);
+    resolveExpeditionChoice(s, exp.id, choiceId);
+  }
+
+  // 3. Reciprocity bed offers (accept when ready & no pending weapon orders; otherwise review/defer)
+  for (const offer of s.reciprocityOffers ?? []) {
+    if (offer.status !== 'pending') continue;
+    if (!choreReady(s, `reciprocity:${offer.id}`)) continue;
+    const st = bedOfferState(s, offer);
+    if (st === 'ready' && weaponQueue(s).length === 0) {
+      if (!respondToReciprocityOffer(s, offer.id, 'accept')) {
+        respondToReciprocityOffer(s, offer.id, 'defer');
+      }
+    } else {
+      reviewBedOffers(s);
+      if (offer.status === 'pending') {
+        respondToReciprocityOffer(s, offer.id, 'defer');
+      }
+    }
+  }
+
+  // 4. Camp life meal / promise arc (share meal or approve/release promise cleanly)
+  const arc = s.campLife?.arc;
+  if (arc?.stage === 'decide' && !arc.hidden && choreReady(s, `camp_arc_decide:${arc.id}`)) {
+    chooseServing(s, 'split');
+  } else if (arc?.stage === 'promise' && choreReady(s, `camp_arc_promise:${arc.id}`)) {
+    let err = answerPromise(s, 'approve');
+    if (err === 'The site changed. Review the new location.') {
+      err = answerPromise(s, 'approve');
+    }
+    if (err && s.campLife?.arc?.stage === 'promise') {
+      answerPromise(s, 'release');
+    }
+  }
 }
 
 export function arrivalBlocks(s: GameState) {
@@ -81,12 +227,57 @@ function tryTribute(s: GameState) {
 }
 
 export function stepOffers(s: GameState) {
-  if (!handsFreeActive(s) || (!s.pendingEvent && !s.pendingRaidNegotiation && !s.eventWait)) return;
-  registerOffers(s);
-  tryTribute(s);
-  if ((s.eventWait?.demand?.until ?? Infinity) <= s.gameTime) resolveRaidNegotiation(s, 'expired');
-  if ((s.eventWait?.arrival?.until ?? Infinity) <= s.gameTime) {
-    resolveArrivalEvent(s,canWelcome(s)?'accept':'expired');
+  if (!handsFreeActive(s)) return;
+  if (s.pendingEvent || s.pendingRaidNegotiation || s.eventWait) {
+    registerOffers(s);
+    tryTribute(s);
+    if ((s.eventWait?.demand?.until ?? Infinity) <= s.gameTime) resolveRaidNegotiation(s, 'expired');
+    if ((s.eventWait?.arrival?.until ?? Infinity) <= s.gameTime) {
+      const pending = s.pendingEvent;
+      const welcomed = canWelcome(s);
+      const acceptedName = pending?.candidate?.name;
+      if (resolveArrivalEvent(s, welcomed ? 'accept' : 'expired') && welcomed && acceptedName) {
+        const note = `👑 Leader welcomed ${acceptedName} into the colony`;
+        const leader = colonyLeader(s);
+        const joinedPawn = pending
+          ? s.pawns.find((p) => p.id === pending.candidate.id && p.faction === 'colony')
+          : undefined;
+        addAlert(
+          s,
+          'Leader Welcomed Newcomer',
+          note,
+          'good',
+          joinedPawn?.x ?? leader?.x,
+          joinedPawn?.y ?? leader?.y
+        );
+        if (leader) {
+          announce(s, {
+            actor: leader,
+            other: joinedPawn,
+            category: 'house',
+            title: 'Leader Welcomed Newcomer',
+            text: note,
+            plan: `leader_welcome_${pending?.id ?? acceptedName}`,
+          });
+          emitLiving(s, {
+            kind: 'effect',
+            actor: leader.id,
+            other: joinedPawn?.id,
+            action: 'leader_welcome',
+            plan: `leader_welcome_${pending?.id ?? acceptedName}`,
+            text: note,
+            x: joinedPawn?.x ?? leader.x,
+            y: joinedPawn?.y ?? leader.y,
+          });
+        }
+      }
+    }
+  }
+  if (s.autopilot?.enabled === true) {
+    stepAutopilotLeaderChores(s);
+    if (s.trader?.available) {
+      stepAutopilotLeaderTrading(s);
+    }
   }
 }
 

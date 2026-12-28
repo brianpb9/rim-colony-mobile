@@ -2,11 +2,28 @@ import { emitLiving, handsFreeActive } from './living';
 import { decisionBlocks } from './handsFree';
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
-import { WEAPONS } from '../constants';
-import { addAlert, computeCoverBonus, equipColonistWeapon, getColonyPower, hasLineOfSight, spottingBonus, useFieldMedkit } from '../engine';
+import { HELMETS, HELMET_QUALITY_ARMOR_BONUS, WEAPONS } from '../constants';
+import {
+  addAlert,
+  computeCoverBonus,
+  computePawnCombatArmor,
+  craftHelmet,
+  equipColonistHelmet,
+  equipColonistWeapon,
+  getColonyPower,
+  hasLineOfSight,
+  spottingBonus,
+  useFieldMedkit,
+} from '../engine';
 import { isTileWalkable } from '../pathfinding';
-import type { GameState, Pawn } from '../types';
+import type { GameState, HelmetItem, Pawn } from '../types';
 import type {} from '../autoEquip';
+import {
+  getPendingWeaponOrderReservedResources,
+  hasWeaponCraftStation,
+  selectAutoHelmetForColony,
+  weaponQueue,
+} from './weaponOrders';
 import { activeMedic, bloodSeconds, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
 import {
   cancelEmergencySelfTend,
@@ -151,6 +168,135 @@ function issueSurplusPistols(s:GameState,d:Defense,fresh:Pawn[]) {
     const previous=c.weapon;
     if(equipColonistWeapon(s,c.id,'pistol',true))(d.rifles??=[]).push({id:c.id,previous,issued:'pistol'});
   }
+}
+
+const HELMET_AUTOPILOT_STEEL_BUFFER = 48;
+const HELMET_AUTOPILOT_WOOD_BUFFER = 24;
+const lastHelmetReadinessAt = new WeakMap<GameState, number>();
+
+function helmetEffectiveScore(h?: HelmetItem): number {
+  if (!h || !HELMETS[h.kind] || h.condition <= 0) return 0;
+  const base = HELMETS[h.kind].armorPct + (HELMET_QUALITY_ARMOR_BONUS[h.quality] ?? 0);
+  return h.condition >= 50 ? base : base * 0.5;
+}
+
+/**
+ * Equips existing helmets from `state.helmetStash` onto adult defenders whenever a stored helmet
+ * provides strictly better effective head protection (atomic single-custody swap, zero duplication).
+ */
+export function issueHelmets(s: GameState, candidates: Pawn[]): number {
+  if (!s.helmetStash?.length || !candidates.length) return 0;
+  const adults = candidates
+    .filter((p) => resident(p) && !p.downed && (p.age ?? 18) >= 18)
+    .sort(
+      (a, b) =>
+        Number(!a.helmet) - Number(!b.helmet) ||
+        Math.max(b.skills.shooting, b.skills.melee) - Math.max(a.skills.shooting, a.skills.melee) ||
+        a.id.localeCompare(b.id)
+    );
+  let equipped = 0;
+  for (const defender of adults) {
+    if (!s.helmetStash.length) break;
+    const currentScore = helmetEffectiveScore(defender.helmet);
+    let best: HelmetItem | null = null;
+    let bestScore = currentScore;
+    for (const item of s.helmetStash) {
+      const score = helmetEffectiveScore(item);
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    if (best && equipColonistHelmet(s, defender.id, best.id, true)) {
+      equipped += 1;
+    }
+  }
+  return equipped;
+}
+
+/**
+ * Autopilot & hands-free combat helmet readiness:
+ * 1. Equips any better helmets already sitting in `state.helmetStash` onto adult defenders.
+ * 2. When safe and prosperous (metallurgy/armory unlocked + surplus steel/wood above pending
+ *    weapon orders and combat buffers), crafts 1 real paid `steel_helmet` or `flak_helmet`
+ *    and equips it atomically onto an adult defender (ZERO freebies!).
+ */
+export function ensureAutopilotHelmetReadiness(s: GameState): {
+  crafted: HelmetItem | null;
+  equippedCount: number;
+} {
+  const adultDefenders = s.pawns.filter(
+    (p) =>
+      resident(p) &&
+      !p.downed &&
+      (p.age ?? 18) >= 18 &&
+      p.mentalBreakUntil <= s.gameTime
+  );
+  if (!adultDefenders.length) return { crafted: null, equippedCount: 0 };
+
+  let equippedCount = issueHelmets(s, adultDefenders);
+
+  const autoMode = handsFreeActive(s) || Boolean(s.autopilot?.enabled);
+  if (!autoMode || s.pawns.some(threat)) {
+    return { crafted: null, equippedCount };
+  }
+
+  const idx = getColonyIndex(s);
+  if (
+    idx.fireTiles.length ||
+    idx.shelteredBeds < adultDefenders.length ||
+    !hasWeaponCraftStation(s).any ||
+    s.resources.meal < adultDefenders.length ||
+    s.pawns.some((p) => resident(p) && (p.downed || p.bleeding > 0.1))
+  ) {
+    return { crafted: null, equippedCount };
+  }
+
+  if (weaponQueue(s).length > 0) {
+    return { crafted: null, equippedCount };
+  }
+
+  const pendingWeapons = getPendingWeaponOrderReservedResources(s);
+  const projectSteel = (s.autonomy?.projects ?? []).reduce(
+    (sum, proj) => sum + (!proj.paid && !proj.deferred ? (proj.cost?.steel ?? 0) : 0),
+    0
+  );
+  const projectWood = (s.autonomy?.projects ?? []).reduce(
+    (sum, proj) => sum + (!proj.paid && !proj.deferred ? (proj.cost?.wood ?? 0) : 0),
+    0
+  );
+
+  const spareSteel =
+    s.resources.steel - pendingWeapons.steel - projectSteel - HELMET_AUTOPILOT_STEEL_BUFFER;
+  const spareWood =
+    s.resources.wood - pendingWeapons.wood - projectWood - HELMET_AUTOPILOT_WOOD_BUFFER;
+
+  const kind = selectAutoHelmetForColony(s, spareWood, spareSteel);
+  if (!kind) return { crafted: null, equippedCount };
+
+  const targetBaseScore = HELMETS[kind].armorPct;
+  const recipient = adultDefenders
+    .filter((p) => helmetEffectiveScore(p.helmet) < targetBaseScore)
+    .sort(
+      (a, b) =>
+        Number(!a.helmet) - Number(!b.helmet) ||
+        Math.max(b.skills.shooting, b.skills.melee) - Math.max(a.skills.shooting, a.skills.melee) ||
+        a.id.localeCompare(b.id)
+    )[0];
+  if (!recipient) return { crafted: null, equippedCount };
+
+  const crafter = adultDefenders
+    .filter((p) => p.roles.builder && p.priorities?.builder !== 0)
+    .sort((a, b) => b.skills.construction - a.skills.construction || a.id.localeCompare(b.id))[0] ??
+    adultDefenders[0];
+
+  const crafted = craftHelmet(s, kind, crafter);
+  if (!crafted) return { crafted: null, equippedCount };
+
+  if (equipColonistHelmet(s, recipient.id, crafted.id, true)) {
+    equippedCount += 1;
+  }
+  return { crafted, equippedCount };
 }
 
 function returnPistol(s: GameState, d: Defense) {
@@ -420,7 +566,11 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
     const w = WEAPONS[h.weapon];
     let score: number;
     if (hf) {
-      const effDmg = h.hasArmor ? Math.max(2, Math.round(weapon.damage * 0.65)) : weapon.damage;
+      const targetArmor = computePawnCombatArmor(s, h);
+      const effDmg =
+        targetArmor.totalArmorPct > 0
+          ? Math.max(2, Math.round(weapon.damage * (1 - targetArmor.totalArmorPct / 100)))
+          : weapon.damage;
       const shotsToKill = Math.ceil(Math.max(1, h.hp) / Math.max(1, effDmg));
       const finishBonus = shotsToKill <= 1 ? 11 : shotsToKill === 2 ? 6.5 : shotsToKill === 3 ? 3 : 0;
       const spot = spottingBonus(s, p, h) > 0 ? 4.8 : 0;
@@ -438,7 +588,8 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
         : (range < 2.5 ? 4.5 : 0);
       const coverWoundedBonus = woundedAllies.some(wa => distance(h, wa) <= 5.2) ? 2.2 : 0;
       const sniperBonus = h.raiderRole === 'sniper' && !w.melee ? 2.4 : 0;
-      const armorBias = h.hasArmor ? -1.4 : 0.7;
+      const armorBias =
+        targetArmor.totalArmorPct >= 25 ? -1.4 : targetArmor.totalArmorPct > 0 ? -0.6 : 0.7;
       score = finishBonus + (1 - h.hp / h.maxHp) * 5.5 + spot + Math.min(3, allyFocus) * 2.8 +
         dpsThreat + rapidPressure + turretFocus + closeThreat + coverWoundedBonus + sniperBonus + armorBias -
         targetCover * 4.5 - (blocked ? 8.5 : 0) - range * 0.08;
@@ -916,6 +1067,18 @@ export function stepDefense(s: GameState) {
         dispatchPostRaidTriage(s);
       }
     }
+    if (
+      (handsFreeActive(s) || s.autopilot?.enabled) &&
+      !(s.autonomy && s.autonomy.nextCheck > s.gameTime + 120)
+    ) {
+      const lastCheck = lastHelmetReadinessAt.get(s);
+      if (lastCheck === undefined || s.gameTime < lastCheck) {
+        lastHelmetReadinessAt.set(s, s.gameTime);
+      } else if (s.gameTime - lastCheck >= 12) {
+        lastHelmetReadinessAt.set(s, s.gameTime);
+        ensureAutopilotHelmetReadiness(s);
+      }
+    }
     return;
   }
   const policy = handsFreeActive(s) ? 'delegate' : s.autonomy?.policy.mode ?? 'manual';
@@ -1002,6 +1165,9 @@ export function stepDefense(s: GameState) {
     }
   }
   issueSurplusPistols(s,d,fresh);
+  if (handsFreeActive(s) && fresh.length) {
+    issueHelmets(s, fresh);
+  }
   const candidates = defenders.filter(p => p.roles.doctor && p.priorities?.doctor !== 0 &&
     p.hp > p.maxHp * .32 && p.bleeding < 1.5 && !p.carrying);
   if (!candidates.some(p => p.id === d.reserve)) {

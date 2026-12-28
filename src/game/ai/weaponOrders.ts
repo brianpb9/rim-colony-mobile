@@ -1,11 +1,11 @@
-import { WEAPONS } from '../constants';
+import { HELMETS, WEAPONS } from '../constants';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { addFloatingText, addThought, canAfford, getPawnImpairment, haptic, movePawnAlongPath, spendResources } from '../engine';
 import { sound } from '../sound';
 import { sendStock } from './stockDelivery';
 import { findPath, isTileWalkable } from '../pathfinding';
-import type { GameState, Pawn, ResourceType, Tile, WeaponType } from '../types';
+import type { GameState, HelmetKind, Pawn, ResourceType, Tile, WeaponType } from '../types';
 import { learnFromWork } from '../social/learning';
 import { emitLiving } from './living';
 import {
@@ -561,4 +561,48 @@ export function queueAutoHeirloomWeapon(
     autoQuota: true,
     ...(options?.boosted ? { boosted: true } : {}),
   });
+}
+
+/**
+ * Total wood and steel pledged by queued (unpaid) workshop weapon orders.
+ * Autonomous helmet crafting respects these reserves so helmets never starve queued firearms.
+ */
+export function getPendingWeaponOrderReservedResources(s: GameState): {
+  wood: number;
+  steel: number;
+} {
+  let wood = 0;
+  let steel = 0;
+  for (const order of weaponQueue(s)) {
+    const cost = WEAPONS[order.weapon]?.craftCost;
+    if (!cost) continue;
+    wood += cost.wood ?? 0;
+    steel += cost.steel ?? 0;
+  }
+  return { wood, steel };
+}
+
+/**
+ * Selects the best unlocked military helmet (`flak_helmet` or `steel_helmet`) affordable
+ * within spare wood/steel reserves above combat buffers and pending weapon orders.
+ */
+export function selectAutoHelmetForColony(
+  s: GameState,
+  spareWood: number,
+  spareSteel: number
+): HelmetKind | null {
+  const candidates: HelmetKind[] = [];
+  if (s.research.unlocked.armory) {
+    candidates.push('flak_helmet', 'steel_helmet');
+  } else if (s.research.unlocked.metallurgy) {
+    candidates.push('steel_helmet');
+  }
+  for (const kind of candidates) {
+    const def = HELMETS[kind];
+    if (!def) continue;
+    if ((def.cost.wood ?? 0) <= spareWood && (def.cost.steel ?? 0) <= spareSteel) {
+      return kind;
+    }
+  }
+  return null;
 }
