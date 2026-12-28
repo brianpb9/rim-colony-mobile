@@ -150,6 +150,43 @@ import {
   type RescueBedTarget,
 } from './systems/governmentCivilWar';
 import {
+  normalizeUnlockedTechs,
+  type DeepTechId,
+  type UnlockedTechInput,
+} from './systems/deepTechTree';
+import {
+  ARMOR_CATALOG,
+  EQUIPMENT_CATALOG,
+  QUALITY_SPECS,
+  SHIELD_BELT_SPEC,
+  canCraftEquipment,
+  createColonistLoadout,
+  createEquipmentInstance,
+  createInitialArmoryState,
+  deserializeArmoryState,
+  equipItemOnLoadout,
+  isArmorId,
+  resolveIncomingHit,
+  rollCraftQuality,
+  rollHitBodyPart,
+  serializeArmoryState,
+  tickColonistLoadout,
+  type ArmorId,
+  type ArmorInstance,
+  type BodyPart,
+  type ColonyArmoryState,
+  type ColonistCombatLoadout,
+  type CompactArmorySave,
+  type CraftMaterialType,
+  type DamageType,
+  type EquipmentInstance,
+  type HitResolutionResult,
+  type ResourceBag,
+  type ShieldBeltInstance,
+  type UtilityBeltId,
+  type WorkbenchTier,
+} from './systems/rimworldWeaponsArmor';
+import {
   createColonist,
   createDeer,
   createHealthyBodyParts,
@@ -1497,6 +1534,680 @@ function stepColonyOffBedRecovery(state: GameState, dt: number): void {
       pawn.hp = Math.min(pawn.maxHp, Math.max(pawn.hp, res.newHp));
     }
   }
+}
+
+// ── WAVE 34 LIVE RIMWORLD POWER ARMOR, SHIELD BELTS & 3-TIER ARMOR ROLLS ────
+
+export type PowerArmorItemId = ArmorId | UtilityBeltId;
+
+type LivePowerArmorState = Omit<GameState, 'rimworldArmory'> & {
+  rimworldArmory?: ColonyArmoryState | CompactArmorySave;
+  deepTech?: { unlocked?: UnlockedTechInput };
+};
+
+export interface CraftPowerArmorResult {
+  ok: boolean;
+  reason:
+    | 'ok'
+    | 'invalid_item'
+    | 'crafter_unavailable'
+    | 'missing_tech'
+    | 'workbench_tier_too_low'
+    | 'insufficient_materials';
+  item: ArmorInstance | ShieldBeltInstance | null;
+  costPaid: {
+    wood: number;
+    steel: number;
+    cloth: number;
+    chemfuel: number;
+    component: number;
+  };
+  missingTech: DeepTechId | null;
+  missingMaterials: Partial<Record<CraftMaterialType, number>>;
+  workbenchTier: WorkbenchTier | null;
+  detail: string;
+}
+
+export interface EquipPowerArmorResult {
+  ok: boolean;
+  reason:
+    | 'ok'
+    | 'already_equipped'
+    | 'pawn_unavailable'
+    | 'already_equipped_by_other'
+    | 'not_in_stockpile';
+  equipped: ArmorInstance | ShieldBeltInstance | null;
+  unequipped: EquipmentInstance[];
+  loadout: ColonistCombatLoadout | null;
+  detail: string;
+}
+
+export interface ApplyDamageArmorOptions {
+  isCrit?: boolean;
+  damageType?: DamageType;
+  armorPenetration?: number;
+  stoppingPower?: number;
+  isRanged?: boolean;
+  bodyPart?: BodyPart;
+  rollsOverride?: readonly number[];
+}
+
+function round2Armor(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function isPowerArmorItemId(id: string): id is PowerArmorItemId {
+  return id === 'shield_belt' || isArmorId(id);
+}
+
+function hasLiveArmoryData(state: GameState): boolean {
+  const raw = (state as LivePowerArmorState).rimworldArmory;
+  return Boolean(raw && typeof raw === 'object');
+}
+
+function readLiveArmoryState(state: GameState): ColonyArmoryState {
+  const raw = (state as LivePowerArmorState).rimworldArmory;
+  if (!raw) return createInitialArmoryState();
+  if ('colonistLoadouts' in raw && Array.isArray(raw.stockpile)) {
+    return deserializeArmoryState(serializeArmoryState(raw));
+  }
+  return deserializeArmoryState(raw);
+}
+
+function writeLiveArmoryState(state: GameState, armory: ColonyArmoryState): void {
+  const ext = state as LivePowerArmorState;
+  const hasAnyLoadout = Object.values(armory.colonistLoadouts).some(
+    (lo) =>
+      lo.weapon !== null ||
+      lo.armor.length > 0 ||
+      lo.shieldBelt !== null ||
+      lo.staggerTicks > 0 ||
+      lo.stunTicks > 0
+  );
+  if (
+    armory.stockpile.length === 0 &&
+    armory.activeOrders.length === 0 &&
+    !hasAnyLoadout &&
+    armory.nextItemSeq <= 1
+  ) {
+    delete ext.rimworldArmory;
+    return;
+  }
+  ext.rimworldArmory = serializeArmoryState(armory);
+}
+
+export function getColonyPowerArmorState(state: GameState): ColonyArmoryState {
+  return readLiveArmoryState(state);
+}
+
+export function getPawnPowerArmorLoadout(
+  state: GameState,
+  pawnId: string
+): ColonistCombatLoadout | null {
+  if (!hasLiveArmoryData(state)) return null;
+  const armory = readLiveArmoryState(state);
+  const lo = armory.colonistLoadouts[pawnId];
+  if (!lo) return null;
+  if (lo.armor.length === 0 && lo.shieldBelt === null && lo.weapon === null) return null;
+  return lo;
+}
+
+function collectColonyUnlockedDeepTechs(state: GameState): Set<DeepTechId> {
+  const unlocked = normalizeUnlockedTechs(
+    state.research?.unlocked as unknown as Record<string, boolean>
+  );
+  if (state.research?.unlocked?.metallurgy) {
+    unlocked.add('primitive_smithing');
+  }
+  if (state.research?.unlocked?.starship) {
+    unlocked.add('fabrication');
+  }
+  const extra = (state as LivePowerArmorState).deepTech?.unlocked;
+  if (extra) {
+    for (const id of normalizeUnlockedTechs(extra)) {
+      unlocked.add(id);
+    }
+  }
+  return unlocked;
+}
+
+function getColonyArmorWorkbenchTier(state: GameState): WorkbenchTier | null {
+  const idx = getColonyIndex(state);
+  const isOperational = (type: StructureType): boolean => {
+    const tiles = idx.structureTiles[type];
+    if (!tiles || tiles.length === 0) return false;
+    return tiles.some((t) => Boolean(t.structure && t.structure.hp > 0 && !t.structure.brokenDown));
+  };
+  if (isOperational('fabrication_bench')) return 'fabrication';
+  if (isOperational('machining_table')) return 'machining';
+  if (isOperational('forge') || isOperational('sewing_table') || isOperational('loom')) {
+    return 'smithy';
+  }
+  return null;
+}
+
+function buildColonyArmorResourceBag(state: GameState): ResourceBag {
+  return {
+    wood: Math.max(0, state.resources.wood ?? 0),
+    steel: Math.max(0, state.resources.steel ?? 0),
+    cloth: Math.max(0, state.wardrobe?.cloth ?? 0),
+    chemfuel: Math.max(0, state.resources.chemfuel ?? 0),
+    component: Math.max(0, state.resources.component ?? 0),
+  };
+}
+
+/**
+ * Crafts a physical RimWorld Power Armor piece or Shield Belt into the colony armory stockpile.
+ * Strictly enforces tech gates (`armory` / `fabrication`), operational workbench tiers
+ * (`smithy` / `machining` / `fabrication`), and real atomic Wood/Steel/Cloth/Chemfuel/Component
+ * debits (ZERO freebies, ZERO non-deterministic RNG, ZERO simulation RNG drift!).
+ */
+export function craftColonyPowerArmor(
+  state: GameState,
+  itemId: PowerArmorItemId,
+  crafterId?: string
+): CraftPowerArmorResult {
+  const zeroCost = { wood: 0, steel: 0, cloth: 0, chemfuel: 0, component: 0 };
+  if (!isPowerArmorItemId(itemId)) {
+    return {
+      ok: false,
+      reason: 'invalid_item',
+      item: null,
+      costPaid: zeroCost,
+      missingTech: null,
+      missingMaterials: {},
+      workbenchTier: getColonyArmorWorkbenchTier(state),
+      detail: `Unknown power armor or shield belt item "${String(itemId)}".`,
+    };
+  }
+
+  let crafterPawn: Pawn | undefined;
+  if (crafterId !== undefined) {
+    crafterPawn = state.pawns.find((p) => p.id === crafterId && isCampColonist(p));
+    if (!crafterPawn) {
+      return {
+        ok: false,
+        reason: 'crafter_unavailable',
+        item: null,
+        costPaid: zeroCost,
+        missingTech: null,
+        missingMaterials: {},
+        workbenchTier: getColonyArmorWorkbenchTier(state),
+        detail: `Crafter "${crafterId}" is not available at camp.`,
+      };
+    }
+  } else {
+    crafterPawn = state.pawns
+      .filter((p) => isCampColonist(p) && !p.downed)
+      .sort((a, b) => (b.skills.construction ?? 0) - (a.skills.construction ?? 0))[0];
+  }
+
+  const spec = EQUIPMENT_CATALOG[itemId];
+  const unlockedTechs = collectColonyUnlockedDeepTechs(state);
+  const workbenchTier = getColonyArmorWorkbenchTier(state);
+
+  if (spec.requiredTech !== null && !unlockedTechs.has(spec.requiredTech)) {
+    return {
+      ok: false,
+      reason: 'missing_tech',
+      item: null,
+      costPaid: zeroCost,
+      missingTech: spec.requiredTech,
+      missingMaterials: {},
+      workbenchTier,
+      detail: `${spec.name} requires tech "${spec.requiredTech}".`,
+    };
+  }
+
+  if (workbenchTier === null) {
+    return {
+      ok: false,
+      reason: 'workbench_tier_too_low',
+      item: null,
+      costPaid: zeroCost,
+      missingTech: null,
+      missingMaterials: {},
+      workbenchTier: null,
+      detail: `${spec.name} requires an operational ${spec.workbenchTier} workbench.`,
+    };
+  }
+
+  const resourceBag = buildColonyArmorResourceBag(state);
+  const check = canCraftEquipment(itemId, resourceBag, unlockedTechs, workbenchTier);
+  if (!check.canCraft) {
+    const detail =
+      check.reason === 'missing_tech'
+        ? `${spec.name} requires tech "${check.missingTech}".`
+        : check.reason === 'workbench_tier_too_low'
+          ? `${spec.name} requires ${spec.workbenchTier} workbench (colony has ${workbenchTier}).`
+          : `Insufficient materials to craft ${spec.name}.`;
+    return {
+      ok: false,
+      reason: check.reason === 'ok' ? 'insufficient_materials' : check.reason,
+      item: null,
+      costPaid: zeroCost,
+      missingTech: check.missingTech,
+      missingMaterials: check.missingMaterials,
+      workbenchTier,
+      detail,
+    };
+  }
+
+  // Atomic material debit (zero freebies!)
+  const cost = spec.craftCost;
+  const costPaid = {
+    wood: cost.wood ?? 0,
+    steel: cost.steel ?? 0,
+    cloth: cost.cloth ?? 0,
+    chemfuel: cost.chemfuel ?? 0,
+    component: cost.component ?? 0,
+  };
+  if (costPaid.wood > 0) {
+    state.resources.wood = round2Armor((state.resources.wood ?? 0) - costPaid.wood);
+  }
+  if (costPaid.steel > 0) {
+    state.resources.steel = round2Armor((state.resources.steel ?? 0) - costPaid.steel);
+  }
+  if (costPaid.cloth > 0 && state.wardrobe) {
+    state.wardrobe.cloth = round2Armor((state.wardrobe.cloth ?? 0) - costPaid.cloth);
+  }
+  if (costPaid.chemfuel > 0) {
+    state.resources.chemfuel = round2Armor((state.resources.chemfuel ?? 0) - costPaid.chemfuel);
+  }
+  if (costPaid.component > 0) {
+    state.resources.component = round2Armor((state.resources.component ?? 0) - costPaid.component);
+  }
+
+  const armory = readLiveArmoryState(state);
+  const crafterSkill = crafterPawn
+    ? Math.max(0, Math.min(20, Math.floor(crafterPawn.skills.construction ?? 0)))
+    : 5;
+  const activeInsp = crafterPawn ? getActiveInspiration(state, crafterPawn) : null;
+  const inspired = Boolean(
+    activeInsp?.kind === 'creative_craft' ||
+      crafterPawn?.thoughts?.some(
+        (t) => t.expiresAt > state.gameTime && (/inspir/i.test(t.id) || /inspir/i.test(t.label))
+      )
+  );
+  const craftSeed = hashLivingDeterministic(
+    `w34craft:${state.mapSeed}:${state.day}:${Math.floor(state.gameTime * 10)}:${armory.nextItemSeq}:${itemId}:${crafterPawn?.id ?? 'colony'}`
+  );
+  const quality = rollCraftQuality(crafterSkill, craftSeed, inspired);
+  const itemUid = `pa_${armory.nextItemSeq}`;
+  const created = createEquipmentInstance(itemUid, itemId, quality) as
+    | ArmorInstance
+    | ShieldBeltInstance;
+
+  armory.nextItemSeq += 1;
+  armory.stockpile.push(created);
+  writeLiveArmoryState(state, armory);
+
+  sound.play('build');
+  haptic(16, state);
+  if (crafterPawn) {
+    const qLabel = quality === 'normal' ? '' : `${QUALITY_SPECS[quality].label} `;
+    addFloatingText(
+      state,
+      crafterPawn.x,
+      crafterPawn.y - 0.65,
+      `+${qLabel}${spec.name}`,
+      quality === 'legendary' || quality === 'masterwork' ? '#facc15' : '#38bdf8'
+    );
+  }
+
+  return {
+    ok: true,
+    reason: 'ok',
+    item: created,
+    costPaid,
+    missingTech: null,
+    missingMaterials: {},
+    workbenchTier,
+    detail: `Crafted ${QUALITY_SPECS[quality].label} ${spec.name} (${itemUid}).`,
+  };
+}
+
+/**
+ * Atomic single-custody equip of a crafted Power Armor piece or Shield Belt onto a colonist.
+ * Accepts either the physical item `uid` (e.g. `pa_1`) or a `PowerArmorItemId` (equips highest-quality
+ * matching item currently in stockpile). Displaced overlapping layers return atomically to stockpile.
+ */
+export function equipColonyPowerArmor(
+  state: GameState,
+  pawnId: string,
+  itemId: string
+): EquipPowerArmorResult {
+  const pawn = state.pawns.find((p) => p.id === pawnId && isCampColonist(p));
+  if (!pawn) {
+    return {
+      ok: false,
+      reason: 'pawn_unavailable',
+      equipped: null,
+      unequipped: [],
+      loadout: null,
+      detail: `Colonist "${pawnId}" is not available at camp.`,
+    };
+  }
+
+  const armory = readLiveArmoryState(state);
+  const currentLoadout = armory.colonistLoadouts[pawn.id] ?? createColonistLoadout(pawn.id);
+
+  // Already worn by this colonist?
+  const alreadyArmor = currentLoadout.armor.find((a) => a.uid === itemId);
+  if (alreadyArmor) {
+    return {
+      ok: true,
+      reason: 'already_equipped',
+      equipped: alreadyArmor,
+      unequipped: [],
+      loadout: currentLoadout,
+      detail: `${pawn.name} is already wearing ${alreadyArmor.uid}.`,
+    };
+  }
+  if (currentLoadout.shieldBelt && currentLoadout.shieldBelt.uid === itemId) {
+    return {
+      ok: true,
+      reason: 'already_equipped',
+      equipped: currentLoadout.shieldBelt,
+      unequipped: [],
+      loadout: currentLoadout,
+      detail: `${pawn.name} is already wearing ${currentLoadout.shieldBelt.uid}.`,
+    };
+  }
+
+  // Single-custody invariant: never duplicate a specific uid worn by another colonist
+  for (const [otherId, otherLo] of Object.entries(armory.colonistLoadouts)) {
+    if (otherId === pawn.id) continue;
+    if (
+      otherLo.shieldBelt?.uid === itemId ||
+      otherLo.armor.some((a) => a.uid === itemId)
+    ) {
+      return {
+        ok: false,
+        reason: 'already_equipped_by_other',
+        equipped: null,
+        unequipped: [],
+        loadout: currentLoadout,
+        detail: `Item "${itemId}" is currently equipped by another colonist.`,
+      };
+    }
+  }
+
+  // Locate physical item in stockpile by exact uid first, else highest quality matching PowerArmorItemId
+  let stockIdx = armory.stockpile.findIndex(
+    (it) => (it.kind === 'armor' || it.kind === 'shield_belt') && it.uid === itemId
+  );
+  if (stockIdx < 0 && isPowerArmorItemId(itemId)) {
+    let bestQ = -1;
+    for (let i = 0; i < armory.stockpile.length; i++) {
+      const it = armory.stockpile[i];
+      if ((it.kind === 'armor' || it.kind === 'shield_belt') && it.id === itemId) {
+        const qIdx = QUALITY_SPECS[it.quality].index;
+        if (qIdx > bestQ) {
+          bestQ = qIdx;
+          stockIdx = i;
+        }
+      }
+    }
+  }
+
+  if (stockIdx < 0) {
+    return {
+      ok: false,
+      reason: 'not_in_stockpile',
+      equipped: null,
+      unequipped: [],
+      loadout: currentLoadout,
+      detail: `No unequipped "${itemId}" in colony power armor stockpile.`,
+    };
+  }
+
+  const [picked] = armory.stockpile.splice(stockIdx, 1);
+  const { loadout: updatedLoadout, unequipped } = equipItemOnLoadout(currentLoadout, picked);
+  for (const oldItem of unequipped) {
+    if (!armory.stockpile.some((s) => s.uid === oldItem.uid)) {
+      armory.stockpile.push(oldItem);
+    }
+  }
+  armory.colonistLoadouts[pawn.id] = updatedLoadout;
+  writeLiveArmoryState(state, armory);
+
+  sound.play('click');
+  haptic(12, state);
+  return {
+    ok: true,
+    reason: 'ok',
+    equipped: picked as ArmorInstance | ShieldBeltInstance,
+    unequipped,
+    loadout: updatedLoadout,
+    detail: `${pawn.name} equipped ${EQUIPMENT_CATALOG[picked.id].name} (${picked.uid}).`,
+  };
+}
+
+/**
+ * Unequips one specific Wave 34 armor/shield item (by uid or itemId) or all Wave 34 gear
+ * from a colonist back into the colony armory stockpile (single-custody invariant).
+ */
+export function unequipColonyPowerArmor(
+  state: GameState,
+  pawnId: string,
+  itemUidOrId?: string
+): EquipmentInstance[] {
+  if (!hasLiveArmoryData(state)) return [];
+  const armory = readLiveArmoryState(state);
+  const lo = armory.colonistLoadouts[pawnId];
+  if (!lo) return [];
+
+  const removed: EquipmentInstance[] = [];
+  if (itemUidOrId === undefined) {
+    for (const a of lo.armor) removed.push(a);
+    lo.armor = [];
+    if (lo.shieldBelt) {
+      removed.push(lo.shieldBelt);
+      lo.shieldBelt = null;
+    }
+  } else {
+    if (
+      lo.shieldBelt &&
+      (lo.shieldBelt.uid === itemUidOrId || lo.shieldBelt.id === itemUidOrId)
+    ) {
+      removed.push(lo.shieldBelt);
+      lo.shieldBelt = null;
+    } else {
+      const idx = lo.armor.findIndex((a) => a.uid === itemUidOrId || a.id === itemUidOrId);
+      if (idx >= 0) {
+        const [a] = lo.armor.splice(idx, 1);
+        removed.push(a);
+      }
+    }
+  }
+
+  for (const item of removed) {
+    if (!armory.stockpile.some((s) => s.uid === item.uid)) {
+      armory.stockpile.push(item);
+    }
+  }
+  if (
+    lo.weapon === null &&
+    lo.armor.length === 0 &&
+    lo.shieldBelt === null &&
+    lo.staggerTicks <= 0 &&
+    lo.stunTicks <= 0
+  ) {
+    delete armory.colonistLoadouts[pawnId];
+  } else {
+    armory.colonistLoadouts[pawnId] = lo;
+  }
+  if (removed.length > 0) {
+    writeLiveArmoryState(state, armory);
+  }
+  return removed;
+}
+
+function releaseDeadPawnPowerArmor(state: GameState, pawnId: string): void {
+  if (!hasLiveArmoryData(state)) return;
+  unequipColonyPowerArmor(state, pawnId);
+}
+
+/**
+ * Passive Shield Belt recharge & EMP/stagger cooldown step on exact 1-second buckets.
+ * Guarantees bit-for-bit `30Hz === 60Hz` parity with zero non-deterministic or simulation RNG consumption.
+ */
+export function stepColonyShieldBelts(state: GameState, dt: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 0;
+  if (!hasLiveArmoryData(state)) return 0;
+
+  const prevSec = Math.floor(Math.max(0, state.gameTime - dt) + 1e-9);
+  const currSec = Math.floor(Math.max(0, state.gameTime) + 1e-9);
+  if (currSec <= prevSec) return 0;
+
+  const elapsedTicks = (currSec - prevSec) * 60;
+  const armory = readLiveArmoryState(state);
+  let updatedCount = 0;
+
+  for (const [cid, lo] of Object.entries(armory.colonistLoadouts)) {
+    const pawn = state.pawns.find((p) => p.id === cid && !p.dead);
+    if (!pawn) continue;
+    const needsTick =
+      lo.staggerTicks > 0 ||
+      lo.stunTicks > 0 ||
+      (lo.shieldBelt !== null &&
+        (lo.shieldBelt.broken ||
+          lo.shieldBelt.energy < lo.shieldBelt.maxEnergy ||
+          lo.shieldBelt.empStunTicks > 0 ||
+          lo.shieldBelt.resetCooldownTicks > 0));
+    if (!needsTick) continue;
+
+    armory.colonistLoadouts[cid] = tickColonistLoadout(lo, elapsedTicks);
+    updatedCount += 1;
+  }
+
+  if (updatedCount > 0) {
+    writeLiveArmoryState(state, armory);
+  }
+  return updatedCount;
+}
+
+function inferWave34DamageProfile(
+  state: GameState,
+  injuryLabel: string,
+  sourceId?: string,
+  options?: ApplyDamageArmorOptions
+): {
+  damageType: DamageType;
+  isRanged: boolean;
+  armorPenetration: number;
+  stoppingPower: number;
+} {
+  let damageType: DamageType;
+  if (options?.damageType) {
+    damageType = options.damageType;
+  } else if (/\bemp\b/i.test(injuryLabel)) {
+    damageType = 'emp';
+  } else if (/burn|fire|heat|flame|scorch|thermal|zzzt|mortar/i.test(injuryLabel)) {
+    damageType = 'heat';
+  } else if (/blunt|impact|crush|club|mace|punch|fist|fall/i.test(injuryLabel)) {
+    damageType = 'blunt';
+  } else {
+    damageType = 'sharp';
+  }
+
+  const attacker = sourceId ? state.pawns.find((p) => p.id === sourceId) : undefined;
+  let isRanged: boolean;
+  if (typeof options?.isRanged === 'boolean') {
+    isRanged = options.isRanged;
+  } else if (
+    injuryLabel === 'Gunshot wound' ||
+    injuryLabel === 'Mortar shrapnel' ||
+    /ranged|bullet|shot|arrow|bolt|charge|laser|\bemp\b/i.test(injuryLabel)
+  ) {
+    isRanged = true;
+  } else if (
+    injuryLabel === 'Blade laceration' ||
+    injuryLabel === 'Blunt trauma' ||
+    injuryLabel === 'Spike trap impalement' ||
+    injuryLabel === 'Impact'
+  ) {
+    isRanged = false;
+  } else if (attacker && WEAPONS[attacker.weapon]) {
+    isRanged = !WEAPONS[attacker.weapon].melee;
+  } else {
+    isRanged = false;
+  }
+
+  let armorPenetration: number;
+  if (typeof options?.armorPenetration === 'number' && Number.isFinite(options.armorPenetration)) {
+    armorPenetration = Math.max(0, options.armorPenetration);
+  } else if (attacker) {
+    switch (attacker.weapon) {
+      case 'charge_rifle':
+        armorPenetration = 0.35;
+        break;
+      case 'rifle':
+        armorPenetration = 0.24;
+        break;
+      case 'bow':
+        armorPenetration = 0.16;
+        break;
+      case 'pistol':
+        armorPenetration = 0.14;
+        break;
+      case 'knife':
+        armorPenetration = 0.22;
+        break;
+      default:
+        armorPenetration = 0.15;
+    }
+  } else {
+    armorPenetration = 0.15;
+  }
+
+  const stoppingPower =
+    typeof options?.stoppingPower === 'number' && Number.isFinite(options.stoppingPower)
+      ? Math.max(0, options.stoppingPower)
+      : isRanged || damageType === 'blunt'
+        ? 1.0
+        : 0.5;
+
+  return { damageType, isRanged, armorPenetration, stoppingPower };
+}
+
+function resolveWave34HitForPawn(
+  state: GameState,
+  target: Pawn,
+  rawDamage: number,
+  injuryLabel: string,
+  sourceId?: string,
+  options?: ApplyDamageArmorOptions
+): HitResolutionResult | null {
+  if (!hasLiveArmoryData(state)) return null;
+  const armory = readLiveArmoryState(state);
+  const loadout = armory.colonistLoadouts[target.id];
+  if (!loadout || (loadout.armor.length === 0 && loadout.shieldBelt === null)) {
+    return null;
+  }
+
+  const profile = inferWave34DamageProfile(state, injuryLabel, sourceId, options);
+  const hitSeed = hashLivingDeterministic(
+    `w34hit:${state.mapSeed}:${state.day}:${Math.floor(state.gameTime * 100)}:${target.id}:${sourceId ?? 'env'}:${Math.round(rawDamage * 10)}:${injuryLabel}:${Math.round(target.hp * 10)}:${Math.round((loadout.shieldBelt?.energy ?? 0) * 10)}`
+  );
+  const bodyPart: BodyPart =
+    options?.bodyPart ?? (options?.isCrit ? 'head' : rollHitBodyPart(hitSeed, 77));
+
+  const res = resolveIncomingHit(loadout, {
+    damage: Math.max(0, rawDamage),
+    damageType: profile.damageType,
+    armorPenetration: profile.armorPenetration,
+    stoppingPower: profile.stoppingPower,
+    isRanged: profile.isRanged,
+    bodyPart,
+    seed: hitSeed,
+    rollsOverride: options?.rollsOverride,
+  });
+
+  armory.colonistLoadouts[target.id] = res.updatedLoadout;
+  writeLiveArmoryState(state, armory);
+  return res;
 }
 
 /**
@@ -5820,6 +6531,19 @@ export function computePawnCombatArmor(
 
 function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const w = WEAPONS[attacker.weapon];
+  if (hasLiveArmoryData(state)) {
+    const attackerLoadout = getPawnPowerArmorLoadout(state, attacker.id);
+    if (attackerLoadout) {
+      if (attackerLoadout.stunTicks > 0) {
+        return;
+      }
+      if (!w.melee && attackerLoadout.shieldBelt !== null) {
+        attacker.attackCooldown = Math.max(attacker.attackCooldown, 0.5);
+        addFloatingText(state, attacker.x, attacker.y - 0.5, 'Shield: melee only', '#38bdf8');
+        return;
+      }
+    }
+  }
   if (!w.melee && !hasLineOfSight(state, attacker.x, attacker.y, target.x, target.y)) {
     return;
   }
@@ -6039,12 +6763,54 @@ export function applyDamageToPawn(
   causeBleed: boolean,
   injuryLabel = 'Gunshot wound',
   sourceId?: string,
-  options?: { isCrit?: boolean }
+  options?: ApplyDamageArmorOptions
 ) {
   if (target.dead || !isAtCamp(target) || isWithdrawingUnderTruce(target)) return;
   const isBloodLoss = injuryLabel === 'Blood loss';
+  const wave34Hit = !isBloodLoss
+    ? resolveWave34HitForPawn(state, target, rawDamage, injuryLabel, sourceId, options)
+    : null;
+  let effectiveCauseBleed = causeBleed;
+  if (wave34Hit) {
+    if (wave34Hit.empPoppedShield) {
+      spawnParticles(state, target.x, target.y, '#38bdf8', 10, 2.8);
+      addFloatingText(state, target.x, target.y - 0.6, 'EMP! Shield Popped!', '#38bdf8');
+      target.attackCooldown = Math.max(
+        target.attackCooldown,
+        Math.max(1.5, wave34Hit.empStunTicksApplied / 60)
+      );
+      target.path = [];
+      return;
+    }
+    if (wave34Hit.shieldAbsorbed > 0) {
+      spawnParticles(state, target.x, target.y, '#60a5fa', 6, 2.0);
+      addFloatingText(
+        state,
+        target.x,
+        target.y - 0.65,
+        wave34Hit.shieldPopped
+          ? 'Shield Popped!'
+          : `Shield -${Math.round(wave34Hit.shieldAbsorbed)}`,
+        wave34Hit.shieldPopped ? '#fbbf24' : '#60a5fa'
+      );
+    }
+    if (wave34Hit.finalDamage <= 0) {
+      if (wave34Hit.deflected) {
+        spawnParticles(state, target.x, target.y, '#cbd5e1', 4, 1.5);
+        addFloatingText(state, target.x, target.y - 0.5, 'Deflected!', '#94a3b8');
+      }
+      return;
+    }
+    if (wave34Hit.staggerTicksApplied > 0) {
+      target.attackCooldown = Math.max(target.attackCooldown, wave34Hit.staggerTicksApplied / 60);
+    }
+    if (wave34Hit.initialDamageType === 'sharp' && wave34Hit.finalDamageType === 'blunt') {
+      effectiveCauseBleed = false;
+    }
+  }
+
   const isRockImpact = injuryLabel === 'Impact' && !sourceId;
-  const armor = !isBloodLoss ? computePawnCombatArmor(state, target) : null;
+  const armor = !isBloodLoss && !wave34Hit ? computePawnCombatArmor(state, target) : null;
   const effectiveArmorPct = !armor
     ? 0
     : isRockImpact
@@ -6055,13 +6821,13 @@ export function applyDamageToPawn(
           ) / 100
         )
       : armor.totalArmorPct;
-  let effectiveRaw = rawDamage;
+  let effectiveRaw = wave34Hit ? wave34Hit.finalDamage : rawDamage;
   if (armor && options?.isCrit && armor.headshotMitigationPct > 0) {
     // Critical ranged hits deal 1.6x damage (+37.5% of final raw); helmet headshot mitigation dampens that crit spike
     effectiveRaw = rawDamage * (1 - 0.375 * (armor.headshotMitigationPct / 100));
   }
   let damage = effectiveRaw;
-  if (armor && effectiveArmorPct > 0) {
+  if (!wave34Hit && armor && effectiveArmorPct > 0) {
     if (
       !options?.isCrit &&
       !target.hasArmor &&
@@ -6075,7 +6841,7 @@ export function applyDamageToPawn(
       damage = effectiveRaw >= 2 ? Math.max(2, reduced) : Math.max(1, reduced);
     }
   }
-  if (!isBloodLoss && rawDamage > 0) {
+  if (!isBloodLoss && rawDamage > 0 && !wave34Hit) {
     const hitWear = Math.min(5, Math.max(2, Math.round(rawDamage / 8)));
     if (target.worn && target.worn.condition > 0) {
       target.worn.condition = Math.max(0, Math.round((target.worn.condition - hitWear) * 10) / 10);
@@ -6086,7 +6852,7 @@ export function applyDamageToPawn(
   }
   target.hp -= damage;
   witnessHit(state,target,sourceId);
-  applyLimbDamage(target, damage, causeBleed, injuryLabel, armor?.headshotMitigationPct ?? 0);
+  applyLimbDamage(target, damage, effectiveCauseBleed, injuryLabel, armor?.headshotMitigationPct ?? 0);
   if (target.faction === 'colony' && !isBloodLoss && damage >= 22) {
     evaluateCombatLimbLossForPawn(
       state,
@@ -6118,7 +6884,10 @@ export function applyDamageToPawn(
   addFloatingText(state, target.x, target.y - 0.5, `-${damage}`, '#f87171');
   if (injuryLabel === 'Gunshot wound') sound.play('ranged_hit');
 
-  if (causeBleed || damage >= 14) {
+  if (
+    effectiveCauseBleed ||
+    (damage >= 14 && (!wave34Hit || wave34Hit.finalDamageType !== 'blunt'))
+  ) {
     const helmetBleedFactor = armor ? 1 - (armor.headshotMitigationPct / 100) * 0.45 : 1;
     const armorBleedFactor = armor ? 1 - (armor.totalArmorPct / 100) * 0.35 : 1;
     const bleedAdd = Math.max(
@@ -6224,6 +6993,7 @@ export function applyDamageToPawn(
           }
           delete target.helmet;
         }
+        releaseDeadPawnPowerArmor(state, target.id);
         if (!state.memorials) state.memorials = [];
         state.memorials.unshift({
           id: target.id,
@@ -9327,6 +10097,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   }
   stepBatteryZzzt(state, dt);
   stepColonyOffBedRecovery(state, dt);
+  stepColonyShieldBelts(state, dt);
 
   // Ship Launch Endgame Sequence (Requires live 200W power, complete connected ship hull & pauses during Solar Flares!)
   if (state.shipLaunch.active) {

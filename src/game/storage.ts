@@ -763,9 +763,9 @@ function compactRuntimeBridgeMetadata(
       compactedLe.aiMind = {
         ...am,
         ...(Array.isArray(am.t) ? { t: tailCap(am.t, 1) } : {}),
-        ...(Array.isArray(am.d) ? { d: tailCap(am.d, aggressivePrune ? 1 : 2) } : {}),
+        ...(Array.isArray(am.d) ? { d: tailCap(am.d, 2) } : {}),
         ...(Array.isArray(am.thoughts) ? { thoughts: tailCap(am.thoughts, 1) } : {}),
-        ...(Array.isArray(am.dialogues) ? { dialogues: tailCap(am.dialogues, aggressivePrune ? 1 : 2) } : {}),
+        ...(Array.isArray(am.dialogues) ? { dialogues: tailCap(am.dialogues, 2) } : {}),
       };
     }
     if (le.professionsByColonist && typeof le.professionsByColonist === 'object') {

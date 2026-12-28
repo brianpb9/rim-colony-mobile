@@ -5543,6 +5543,21 @@ function drawPawnBody(
       }
     }
 
+    // Wave 34: Passive Power Armor pauldrons/visors & glowing cyan Shield Belt dome (zero draw calls when unequipped)
+    if (pawn.faction === 'colony' && !pawn.dead) {
+      const powerArmorOverlay = resolveColonistPowerArmorOverlay(state, pawn);
+      if (powerArmorOverlay) {
+        drawColonistPowerArmorOverlay(
+          ctx,
+          powerArmorOverlay.tier,
+          powerArmorOverlay.shieldPct,
+          bob,
+          animTime,
+          lowPerf
+        );
+      }
+    }
+
     // Subtle cold frost breath puff when shivering in freezing air
     if (visual.isColdShivering && !reducedMotion && !lowPerf && zoom >= 0.85) {
       const bp = (animTime * 0.75 + pawnIdHash(pawn.id) * 3) % 1;
@@ -5842,6 +5857,17 @@ function drawPawnBody(
     ctx.lineTo(chevX + 2.6, chevY + 1.2);
     ctx.stroke();
     ctx.restore();
+  }
+
+  // Wave 34: Exiled Nemesis Rival Crest above returning bionic nemesis raiders
+  if (pawn.faction === 'raider' && !pawn.dead && !pawn.downed) {
+    const nemesisRec = pawn as unknown as { isExiledNemesis?: unknown; nemesisId?: unknown };
+    if (
+      nemesisRec.isExiledNemesis === true ||
+      (typeof nemesisRec.nemesisId === 'string' && nemesisRec.nemesisId.length > 0)
+    ) {
+      drawNemesisRivalBadge(ctx, px, py - 24.5, reducedMotion ? 0 : animTime, lowPerf);
+    }
   }
 
   // Wave 13: Tavern / Cafe / Game Hall rising deterministic amber musical notes or steam curls (zoom >= 0.90)
@@ -22579,5 +22605,959 @@ export function drawLiveCivicLandmarks(
     drawCivicLandmarkAccent(ctx, tx * TILE_SIZE, ty * TILE_SIZE, kind as CivicLandmarkAccentKind, animTime, lowPerf);
   }
 }
+
+// ============================================================================
+// WAVE 34 TRACK 2: 2.5D Power Armor, Shield Belt Domes, Forbidden Lab Marvels
+// & Exiled Nemesis Rival Crests
+// (100% deterministic, zero PRNG calls, NaN-safe, lowPerf-culled, Suite-203-safe)
+// ============================================================================
+
+export const WAVE34_POWER_ARMOR_TIERS = ['flak', 'recon', 'marine', 'cataphract'] as const;
+export type PowerArmorVisualTier = (typeof WAVE34_POWER_ARMOR_TIERS)[number];
+
+export interface ColonistPowerArmorOverlaySpec {
+  tier: PowerArmorVisualTier | null;
+  shieldPct: number;
+}
+
+export const WAVE34_FORBIDDEN_LAB_INVENTION_IDS = [
+  'self_heating_moss_lantern',
+  'singing_windmill',
+  'clockwork_scarecrow',
+  'bioluminescent_frontier_ale',
+  'magnetic_ore_sifter',
+  'neural_dream_loom',
+] as const;
+export type ForbiddenLabMarvelId = (typeof WAVE34_FORBIDDEN_LAB_INVENTION_IDS)[number];
+
+function normalizePowerArmorTier(raw: unknown): PowerArmorVisualTier | null {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'cataphract' || v === 'cataphract_armor' || v === 'cataphract_helmet') return 'cataphract';
+  if (v === 'marine' || v === 'marine_armor' || v === 'marine_helmet') return 'marine';
+  if (v === 'recon' || v === 'recon_armor' || v === 'recon_helmet') return 'recon';
+  if (v === 'flak' || v === 'flak_vest' || v === 'flak_jacket' || v === 'flak_helmet' || v === 'cloth_flak') {
+    return 'flak';
+  }
+  return null;
+}
+
+function normalizeShieldPct(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0;
+  return raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
+}
+
+/**
+ * Passively inspects a colonist and state armor/shield-belt loadout for Wave 34 visual rendering.
+ * Returns null when unequipped so standard colonists incur zero extra draw calls.
+ */
+export function resolveColonistPowerArmorOverlay(
+  state: GameState,
+  pawn: Pawn
+): ColonistPowerArmorOverlaySpec | null {
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead) return null;
+
+  const pawnRec = pawn as unknown as {
+    powerArmorTier?: unknown;
+    armorTier?: unknown;
+    armor?: { id?: unknown; progressionTier?: unknown; tier?: unknown } | string | null;
+    shieldBeltPct?: unknown;
+    shieldBeltHp?: unknown;
+    shieldBelt?: { energy?: unknown; maxEnergy?: unknown; broken?: unknown } | null;
+  };
+
+  type RawArmorLoadout = {
+    armor?: { id?: unknown; progressionTier?: unknown } | null;
+    helmet?: { id?: unknown; progressionTier?: unknown } | null;
+    shieldBelt?: { energy?: unknown; maxEnergy?: unknown; broken?: unknown } | null;
+  };
+
+  const stateRec = state as unknown as {
+    rimworldArmory?: {
+      colonistLoadouts?: Record<string, RawArmorLoadout>;
+      loadouts?: Record<string, RawArmorLoadout>;
+    };
+    weaponsArmor?: {
+      colonistLoadouts?: Record<string, RawArmorLoadout>;
+      loadouts?: Record<string, RawArmorLoadout>;
+    };
+    livingExpansion?: {
+      rimworldArmory?: {
+        colonistLoadouts?: Record<string, RawArmorLoadout>;
+        loadouts?: Record<string, RawArmorLoadout>;
+      };
+      weaponsArmor?: {
+        colonistLoadouts?: Record<string, RawArmorLoadout>;
+        loadouts?: Record<string, RawArmorLoadout>;
+      };
+      rimworldWeaponsArmor?: {
+        colonistLoadouts?: Record<string, RawArmorLoadout>;
+        loadouts?: Record<string, RawArmorLoadout>;
+      };
+    };
+  };
+
+  const loadout =
+    stateRec.rimworldArmory?.colonistLoadouts?.[pawn.id] ??
+    stateRec.rimworldArmory?.loadouts?.[pawn.id] ??
+    stateRec.livingExpansion?.rimworldArmory?.colonistLoadouts?.[pawn.id] ??
+    stateRec.livingExpansion?.weaponsArmor?.colonistLoadouts?.[pawn.id] ??
+    stateRec.livingExpansion?.weaponsArmor?.loadouts?.[pawn.id] ??
+    stateRec.livingExpansion?.rimworldWeaponsArmor?.colonistLoadouts?.[pawn.id] ??
+    stateRec.livingExpansion?.rimworldWeaponsArmor?.loadouts?.[pawn.id] ??
+    stateRec.weaponsArmor?.colonistLoadouts?.[pawn.id] ??
+    stateRec.weaponsArmor?.loadouts?.[pawn.id];
+
+  let tier: PowerArmorVisualTier | null =
+    normalizePowerArmorTier(pawnRec.powerArmorTier) ??
+    normalizePowerArmorTier(pawnRec.armorTier) ??
+    (typeof pawnRec.armor === 'string'
+      ? normalizePowerArmorTier(pawnRec.armor)
+      : pawnRec.armor && typeof pawnRec.armor === 'object'
+        ? normalizePowerArmorTier(pawnRec.armor.progressionTier) ??
+          normalizePowerArmorTier(pawnRec.armor.tier) ??
+          normalizePowerArmorTier(pawnRec.armor.id)
+        : null);
+
+  if (!tier && loadout) {
+    tier =
+      normalizePowerArmorTier(loadout.armor?.progressionTier) ??
+      normalizePowerArmorTier(loadout.armor?.id) ??
+      normalizePowerArmorTier(loadout.helmet?.progressionTier) ??
+      normalizePowerArmorTier(loadout.helmet?.id);
+  }
+
+  let shieldPct = normalizeShieldPct(pawnRec.shieldBeltPct);
+  if (shieldPct <= 0 && typeof pawnRec.shieldBeltHp === 'number' && Number.isFinite(pawnRec.shieldBeltHp) && pawnRec.shieldBeltHp > 0) {
+    shieldPct = Math.min(1, pawnRec.shieldBeltHp / 90);
+  }
+  const beltObj = pawnRec.shieldBelt ?? loadout?.shieldBelt ?? null;
+  if (shieldPct <= 0 && beltObj && typeof beltObj === 'object' && beltObj.broken !== true) {
+    const energy = typeof beltObj.energy === 'number' && Number.isFinite(beltObj.energy) ? beltObj.energy : 0;
+    const maxEnergy =
+      typeof beltObj.maxEnergy === 'number' && Number.isFinite(beltObj.maxEnergy) && beltObj.maxEnergy > 0
+        ? beltObj.maxEnergy
+        : 90;
+    if (energy > 0) {
+      shieldPct = Math.min(1, energy / maxEnergy);
+    }
+  }
+
+  if (!tier && shieldPct <= 0) return null;
+  return { tier, shieldPct };
+}
+
+/**
+ * Draws 2.5D Power Armor shoulder pauldrons & visors (`flak`, `recon`, `marine`, `cataphract`)
+ * plus a translucent glowing cyan Shield Belt dome (`#38bdf8`) when `shieldPct > 0`.
+ * Operates in local pawn coordinates (same coordinate frame as `drawColonistHelmet`).
+ */
+export function drawColonistPowerArmorOverlay(
+  ctx: CanvasRenderingContext2D,
+  tier: PowerArmorVisualTier | null | undefined,
+  shieldPct: number,
+  bob: number,
+  time: number,
+  lowPerf = false
+): void {
+  const normalizedTier = normalizePowerArmorTier(tier);
+  const clampedShield = normalizeShieldPct(shieldPct);
+  if (!normalizedTier && clampedShield <= 0) return;
+
+  const safeBob = finiteOr(bob, 0);
+  const safeTime = finiteOr(time, 0);
+
+  ctx.save();
+
+  if (normalizedTier === 'flak') {
+    // Rugged ballistic shoulder pads & tactical goggle visor
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    // Left & right riveted shoulder pauldrons
+    ctx.beginPath();
+    ctx.roundRect(-10.2, -1.8 + safeBob, 4.4, 5.2, 1.8);
+    ctx.roundRect(5.8, -1.8 + safeBob, 4.4, 5.2, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pauldron top bevel highlight & rivets
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(-9.2, -1.0 + safeBob, 2.6, 1.4);
+    ctx.fillRect(6.6, -1.0 + safeBob, 2.6, 1.4);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(-8.4, 1.6 + safeBob, 1.1, 1.1);
+    ctx.fillRect(7.3, 1.6 + safeBob, 1.1, 1.1);
+
+    // Ballistic amber goggle visor
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.roundRect(-6.4, -11.4 + safeBob, 12.8, 3.3, 1.2);
+    ctx.fill();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-5.1, -10.6 + safeBob, 4.4, 1.7);
+    ctx.fillRect(0.7, -10.6 + safeBob, 4.4, 1.7);
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(-4.6, -10.4 + safeBob, 1.4, 0.7);
+    ctx.fillRect(1.2, -10.4 + safeBob, 1.4, 0.7);
+  } else if (normalizedTier === 'recon') {
+    // Sleek matte-titanium contoured pauldrons with teal trim & cyan HUD visor
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    // Swept aerodynamic left pauldron
+    ctx.beginPath();
+    ctx.moveTo(-5.8, -2.4 + safeBob);
+    ctx.lineTo(-11.4, -1.2 + safeBob);
+    ctx.lineTo(-10.6, 3.6 + safeBob);
+    ctx.lineTo(-5.8, 2.8 + safeBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Swept aerodynamic right pauldron
+    ctx.beginPath();
+    ctx.moveTo(5.8, -2.4 + safeBob);
+    ctx.lineTo(11.4, -1.2 + safeBob);
+    ctx.lineTo(10.6, 3.6 + safeBob);
+    ctx.lineTo(5.8, 2.8 + safeBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Titanium sheen & teal tactical stripe
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(-10.0, -1.2 + safeBob, 3.6, 1.2);
+    ctx.fillRect(6.4, -1.2 + safeBob, 3.6, 1.2);
+    ctx.fillStyle = '#14b8a6';
+    ctx.fillRect(-9.6, 1.4 + safeBob, 3.2, 1.1);
+    ctx.fillRect(6.4, 1.4 + safeBob, 3.2, 1.1);
+
+    // Narrow wrapped cyan HUD recon visor
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(-7.2, -11.6 + safeBob, 14.4, 3.6, 1.5);
+    ctx.fill();
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.roundRect(-6.0, -10.8 + safeBob, 12.0, 2.0, 0.9);
+    ctx.fill();
+    ctx.fillStyle = '#ecfeff';
+    ctx.fillRect(-4.6, -10.5 + safeBob, 3.4, 0.7);
+  } else if (normalizedTier === 'marine') {
+    // Heavy cobalt-steel layered rounded power-armor pauldrons & sealed blue visor
+    ctx.fillStyle = '#1d4ed8';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    // Left & right rounded heavy pauldrons
+    ctx.beginPath();
+    ctx.ellipse(-8.6, 0.6 + safeBob, 3.8, 4.4, -0.18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(8.6, 0.6 + safeBob, 3.8, 4.4, 0.18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Raised cobalt bevels & armored gorget collar
+    ctx.fillStyle = '#60a5fa';
+    ctx.beginPath();
+    ctx.ellipse(-8.9, -0.9 + safeBob, 2.2, 1.5, -0.2, 0, Math.PI * 2);
+    ctx.ellipse(8.9, -0.9 + safeBob, 2.2, 1.5, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(-6.2, -2.5 + safeBob, 12.4, 2.6, 1.1);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sealed power-helm visor with bright azure specular streak
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.roundRect(-7.8, -12.4 + safeBob, 15.6, 4.8, 2.1);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#3b82f6';
+    ctx.beginPath();
+    ctx.roundRect(-6.4, -11.3 + safeBob, 12.8, 2.6, 1.1);
+    ctx.fill();
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fillRect(-5.0, -10.9 + safeBob, 4.2, 0.9);
+  } else if (normalizedTier === 'cataphract') {
+    // Massive siege-grade gilded pauldrons, armored gorget, chest core & T-visor
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.35;
+    // Heavy tiered shoulder pauldrons
+    ctx.beginPath();
+    ctx.roundRect(-13.2, -3.4 + safeBob, 6.2, 7.8, 2.6);
+    ctx.roundRect(7.0, -3.4 + safeBob, 6.2, 7.8, 2.6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Gilded siege trim & crown rivets
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-12.4, -2.6 + safeBob, 4.6, 6.2, 2.0);
+    ctx.roundRect(7.8, -2.6 + safeBob, 4.6, 6.2, 2.0);
+    ctx.stroke();
+
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(-11.2, -1.8 + safeBob, 2.2, 1.3);
+    ctx.fillRect(9.0, -1.8 + safeBob, 2.2, 1.3);
+
+    // High armored gorget collar & glowing chest reactor core
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(-7.2, -3.2 + safeBob, 14.4, 3.2, 1.3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(0, 2.6 + safeBob, 1.85, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cataphract armored helm brow & glowing cyan T-visor
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(-8.2, -13.2 + safeBob, 16.4, 5.4, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(-6.2, -11.4 + safeBob, 12.4, 1.9);
+    ctx.fillRect(-1.3, -11.4 + safeBob, 2.6, 3.3);
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fillRect(-4.8, -11.1 + safeBob, 3.2, 0.7);
+  }
+
+  // Translucent glowing cyan Shield Belt dome (#38bdf8) when shieldPct > 0
+  if (clampedShield > 0) {
+    const domeCenterY = -1.2 + safeBob;
+    const domeRadius = 15.6;
+
+    // Waist emitter buckle
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(-3.0, 6.0 + safeBob, 6.0, 2.6, 0.9);
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(0, 7.3 + safeBob, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Translucent cyan energy dome fill
+    const baseFillAlpha = 0.09 + clampedShield * 0.13;
+    ctx.fillStyle = `rgba(56, 189, 248, ${baseFillAlpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(0, domeCenterY, domeRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp #38bdf8 shield rim
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.35 + clampedShield * 0.55;
+    ctx.beginPath();
+    ctx.arc(0, domeCenterY, domeRadius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Specular energy sheen arc on upper-left dome
+    ctx.strokeStyle = '#e0f2fe';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(0, domeCenterY, domeRadius - 2.1, Math.PI * 1.12, Math.PI * 1.46);
+    ctx.stroke();
+
+    // Pulsing outer ripple & radial shield aura (culled cleanly in lowPerf)
+    if (!lowPerf) {
+      const ripplePhase = (safeTime * 0.95) % 1;
+      const rippleR = domeRadius + 0.6 + ripplePhase * 3.4;
+      const rippleAlpha = (1 - ripplePhase) * (0.22 + clampedShield * 0.25);
+      if (rippleAlpha > 0.02) {
+        ctx.strokeStyle = `rgba(56, 189, 248, ${rippleAlpha.toFixed(3)})`;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.arc(0, domeCenterY, rippleR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const auraPulse = 0.14 + Math.sin(safeTime * 4.0) * 0.05;
+      const auraGrad = ctx.createRadialGradient(0, domeCenterY, domeRadius * 0.55, 0, domeCenterY, domeRadius + 3.2);
+      auraGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      auraGrad.addColorStop(0.75, `rgba(56, 189, 248, ${auraPulse.toFixed(3)})`);
+      auraGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(0, domeCenterY, domeRadius + 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws crisp 2.5D procedural sprites for all 6 Forbidden Lab Marvels:
+ * `self_heating_moss_lantern`, `singing_windmill`, `clockwork_scarecrow`,
+ * `bioluminescent_frontier_ale`, `magnetic_ore_sifter`, `neural_dream_loom`.
+ * Centered at `(px, py)` in world pixels. Ambient halos/particles cull cleanly in `lowPerf`.
+ */
+export function drawForbiddenLabMarvelSprite(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  inventionId: ForbiddenLabMarvelId,
+  time: number,
+  lowPerf = false
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = finiteOr(time, 0);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // Soft 2.5D ground contact shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(0, 12.5, 13.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (inventionId === 'self_heating_moss_lantern') {
+    // Ambient bioluminescent emerald-amber glow (culled in lowPerf)
+    if (!lowPerf) {
+      const pulse = 0.28 + Math.sin(safeTime * 3.1) * 0.08;
+      const glow = ctx.createRadialGradient(0, -1, 2, 0, -1, 21);
+      glow.addColorStop(0, `rgba(52, 211, 153, ${pulse.toFixed(3)})`);
+      glow.addColorStop(0.6, `rgba(251, 191, 36, ${(pulse * 0.55).toFixed(3)})`);
+      glow.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, -1, 21, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Wrought-iron pedestal base
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(-8.5, 6.5, 17.0, 5.8, 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Bell-jar glass housing
+    ctx.fillStyle = 'rgba(167, 243, 208, 0.26)';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-7.4, -10.2, 14.8, 17.2, 6.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Lush glowing emerald moss mounds inside jar
+    ctx.fillStyle = '#10b981';
+    ctx.beginPath();
+    ctx.arc(-2.6, 2.6, 4.4, 0, Math.PI * 2);
+    ctx.arc(2.8, 2.8, 4.1, 0, Math.PI * 2);
+    ctx.arc(0, -0.8, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm self-heating amber core & emerald highlights
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.arc(-1.6, -1.6, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(0.4, 0.8, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Brass lantern dome cap & ring handle
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(-6.8, -13.0, 13.6, 3.6, 1.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(0, -14.8, 2.2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Floating warm spore motes (culled in lowPerf)
+    if (!lowPerf) {
+      for (let i = 0; i < 3; i++) {
+        const phase = (safeTime * 0.7 + i * 0.33) % 1;
+        const mx = Math.sin(safeTime * 2.1 + i * 2.2) * 5.2;
+        const my = -4 - phase * 12;
+        ctx.fillStyle = i % 2 === 0 ? '#a7f3d0' : '#fde047';
+        ctx.beginPath();
+        ctx.arc(mx, my, 1.15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (inventionId === 'singing_windmill') {
+    // Tapered stone-and-timber windmill tower
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(-6.2, -10.5);
+    ctx.lineTo(6.2, -10.5);
+    ctx.lineTo(9.2, 11.8);
+    ctx.lineTo(-9.2, 11.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Stone foundation collar & brass acoustic chime pipes
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(-8.6, 7.2, 17.2, 4.4);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-5.2, -2.5, 1.6, 7.2);
+    ctx.fillRect(-2.4, -4.0, 1.6, 8.7);
+    ctx.fillRect(0.8, -3.2, 1.6, 7.9);
+    ctx.fillRect(3.6, -1.8, 1.6, 6.5);
+
+    // Conical copper roof cap
+    ctx.fillStyle = '#0d9488';
+    ctx.strokeStyle = '#134e4a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(0, -17.5);
+    ctx.lineTo(7.4, -10.2);
+    ctx.lineTo(-7.4, -10.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Rotating 4-blade acoustic sails
+    const spin = safeTime * 2.1;
+    ctx.save();
+    ctx.translate(0, -9.2);
+    ctx.rotate(spin);
+    for (let i = 0; i < 4; i++) {
+      ctx.rotate(Math.PI / 2);
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -13.5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.strokeStyle = '#b45309';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(0.8, -13.0, 3.8, 9.6, 1.0);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Floating golden acoustic sound-wave arcs (culled in lowPerf)
+    if (!lowPerf) {
+      for (let i = 0; i < 2; i++) {
+        const wave = (safeTime * 1.1 + i * 0.5) % 1;
+        const r = 9.5 + wave * 9.5;
+        const a = (1 - wave) * 0.55;
+        ctx.strokeStyle = `rgba(251, 191, 36, ${a.toFixed(3)})`;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(0, -9.2, r, -0.55, 0.55);
+        ctx.stroke();
+      }
+    }
+  } else if (inventionId === 'clockwork_scarecrow') {
+    const sway = Math.sin(safeTime * 2.8) * 0.08;
+    ctx.save();
+    ctx.rotate(sway);
+
+    // Timber mounting post
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.15;
+    ctx.fillRect(-2.0, -6.5, 4.0, 18.8);
+    ctx.strokeRect(-2.0, -6.5, 4.0, 18.8);
+
+    // Articulated crossbar arms
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(-13.5, -4.6, 27.0, 2.8);
+    ctx.strokeRect(-13.5, -4.6, 27.0, 2.8);
+
+    // Patched burlap coat torso
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#451a03';
+    ctx.beginPath();
+    ctx.roundRect(-6.8, -5.8, 13.6, 12.6, 2.4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Rotating interlocked brass chest cogwheel
+    const gearAngle = safeTime * 2.6;
+    ctx.save();
+    ctx.translate(0, 0.4);
+    ctx.rotate(gearAngle);
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(0, 0, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fde047';
+    for (let t = 0; t < 6; t++) {
+      const a = (t * Math.PI) / 3;
+      ctx.fillRect(Math.cos(a) * 3.2 - 0.8, Math.sin(a) * 3.2 - 0.8, 1.6, 1.6);
+    }
+    ctx.restore();
+
+    // Burlap head & glowing brass clockwork eyes
+    ctx.fillStyle = '#fde68a';
+    ctx.strokeStyle = '#78350f';
+    ctx.beginPath();
+    ctx.arc(0, -10.4, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(-2.4, -11.2, 1.5, 1.5);
+    ctx.fillRect(0.9, -11.2, 1.5, 1.5);
+
+    // Wide-brimmed weathered frontier hat
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#292524';
+    ctx.beginPath();
+    ctx.ellipse(0, -14.0, 9.2, 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-4.8, -14.2);
+    ctx.lineTo(0, -20.0);
+    ctx.lineTo(4.8, -14.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Ticking brass glint sparkles (culled in lowPerf)
+    if (!lowPerf) {
+      const glint = 0.45 + Math.sin(safeTime * 6.0) * 0.4;
+      ctx.fillStyle = `rgba(253, 224, 71, ${glint.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(9.8, -6.5, 1.7, 0, Math.PI * 2);
+      ctx.arc(-9.8, -6.5, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (inventionId === 'bioluminescent_frontier_ale') {
+    // Soft bioluminescent cyan-lime fermentation glow (culled in lowPerf)
+    if (!lowPerf) {
+      const glow = ctx.createRadialGradient(-2, 0, 2, -2, 0, 19);
+      glow.addColorStop(0, 'rgba(34, 211, 238, 0.30)');
+      glow.addColorStop(0.65, 'rgba(163, 230, 53, 0.16)');
+      glow.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(-2, 0, 19, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Oak fermentation barrel cask
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-10.2, -7.2, 15.6, 18.4, 4.4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Iron barrel hoops
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(-10.2, -3.4, 15.6, 2.0);
+    ctx.fillRect(-10.2, 5.2, 15.6, 2.0);
+
+    // Glowing cyan-lime sight glass on cask front
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(-5.0, -1.6, 5.2, 7.2, 1.8);
+    ctx.fill();
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(-4.1, 0.2, 3.4, 4.6);
+    ctx.fillStyle = '#a3e635';
+    ctx.fillRect(-4.1, -0.6, 3.4, 1.4);
+
+    // Curved copper condenser coil on top
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(-2.4, -7.2);
+    ctx.bezierCurveTo(-2.4, -14.8, 6.6, -14.8, 6.6, -5.6);
+    ctx.stroke();
+
+    // Frosted glowing frontier ale mug beside tap
+    ctx.fillStyle = '#e0f2fe';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(6.4, 3.2, 5.6, 7.6, 1.3);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(7.3, 5.0, 3.8, 4.8);
+    ctx.fillStyle = '#ecfccb';
+    ctx.fillRect(7.0, 3.4, 4.4, 1.9);
+
+    // Rising glowing fermentation bubbles (culled in lowPerf)
+    if (!lowPerf) {
+      for (let i = 0; i < 3; i++) {
+        const bp = (safeTime * 0.9 + i * 0.34) % 1;
+        const bx = 8.4 + Math.sin(safeTime * 3.0 + i * 2.0) * 2.2;
+        const by = 2.2 - bp * 11.0;
+        ctx.fillStyle = i % 2 === 0 ? '#67e8f9' : '#bef264';
+        ctx.beginPath();
+        ctx.arc(bx, by, 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (inventionId === 'magnetic_ore_sifter') {
+    const jitter = Math.sin(safeTime * 14.0) * 0.55;
+
+    // Iron-framed vibrating sluice hopper
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-11.4 + jitter, 2.2, 22.8, 9.2, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sorted metallic ore nuggets in catch tray
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.arc(-5.2 + jitter, 6.4, 2.4, 0, Math.PI * 2);
+    ctx.arc(0.4 + jitter, 7.0, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(5.4 + jitter, 6.2, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Arched horseshoe electromagnet coil
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'butt';
+    ctx.beginPath();
+    ctx.arc(0, -4.5, 7.8, Math.PI, Math.PI * 2);
+    ctx.stroke();
+
+    // Copper-wound pole terminals
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.0;
+    ctx.fillRect(-10.2, -5.0, 4.8, 5.2);
+    ctx.strokeRect(-10.2, -5.0, 4.8, 5.2);
+    ctx.fillRect(5.4, -5.0, 4.8, 5.2);
+    ctx.strokeRect(5.4, -5.0, 4.8, 5.2);
+
+    // Energized cyan magnetic tips
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(-9.6, -0.4, 3.6, 1.8);
+    ctx.fillRect(6.0, -0.4, 3.6, 1.8);
+
+    // Animated cyan magnetic flux arcs (culled in lowPerf)
+    if (!lowPerf) {
+      const fluxPulse = 0.45 + Math.sin(safeTime * 5.2) * 0.35;
+      ctx.strokeStyle = `rgba(56, 189, 248, ${fluxPulse.toFixed(3)})`;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(-7.8, 1.4);
+      ctx.quadraticCurveTo(0, -3.2 + Math.sin(safeTime * 6.0) * 1.8, 7.8, 1.4);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-7.8, 1.4);
+      ctx.quadraticCurveTo(0, 4.8 - Math.sin(safeTime * 6.0) * 1.5, 7.8, 1.4);
+      ctx.stroke();
+    }
+  } else if (inventionId === 'neural_dream_loom') {
+    // Soft violet-cyan psychic halo (culled in lowPerf)
+    if (!lowPerf) {
+      const pulse = 0.24 + Math.sin(safeTime * 2.9) * 0.08;
+      const halo = ctx.createRadialGradient(0, -2, 2, 0, -2, 20);
+      halo.addColorStop(0, `rgba(139, 92, 246, ${pulse.toFixed(3)})`);
+      halo.addColorStop(0.65, `rgba(56, 189, 248, ${(pulse * 0.55).toFixed(3)})`);
+      halo.addColorStop(1, 'rgba(139, 92, 246, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(0, -2, 20, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Carved mahogany vertical loom posts & crossbeams
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(-10.5, -13.0, 3.0, 24.5);
+    ctx.strokeRect(-10.5, -13.0, 3.0, 24.5);
+    ctx.fillRect(7.5, -13.0, 3.0, 24.5);
+    ctx.strokeRect(7.5, -13.0, 3.0, 24.5);
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(-11.4, -14.2, 22.8, 2.8);
+    ctx.strokeRect(-11.4, -14.2, 22.8, 2.8);
+    ctx.fillRect(-11.4, 8.8, 22.8, 2.8);
+    ctx.strokeRect(-11.4, 8.8, 22.8, 2.8);
+
+    // Shimmering violet & cyan psychic warp threads
+    for (let i = -2; i <= 2; i++) {
+      ctx.strokeStyle = i % 2 === 0 ? '#a78bfa' : '#38bdf8';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(i * 2.8, -11.4);
+      ctx.lineTo(i * 2.8, 8.8);
+      ctx.stroke();
+    }
+
+    // Floating crystalline shuttle gliding deterministically across warp threads
+    const shuttleX = Math.sin(safeTime * 2.4) * 6.2;
+    ctx.fillStyle = '#8b5cf6';
+    ctx.strokeStyle = '#e0f2fe';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(shuttleX - 4.2, -2.0);
+    ctx.lineTo(shuttleX, -4.4);
+    ctx.lineTo(shuttleX + 4.2, -2.0);
+    ctx.lineTo(shuttleX, 0.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Drifting dream-thread sparkles (culled in lowPerf)
+    if (!lowPerf) {
+      for (let i = 0; i < 3; i++) {
+        const sp = (safeTime * 0.8 + i * 0.33) % 1;
+        const sx = Math.cos(safeTime * 2.2 + i * 2.1) * 7.5;
+        const sy = 4.0 - sp * 16.0;
+        ctx.fillStyle = i % 2 === 0 ? '#c4b5fd' : '#7dd3fc';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 1.15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D floating Exiled Nemesis Rival Crest badge for returning bionic nemesis leaders.
+ * Uses obsidian-steel, ember-crimson, gilded spikes, and a glowing bionic cyan ocular core.
+ * Pulsing outer threat aura is culled cleanly in `lowPerf`.
+ */
+export function drawNemesisRivalBadge(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  time: number,
+  lowPerf = false
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const safeTime = finiteOr(time, 0);
+  const hoverY = Math.sin(safeTime * 3.6) * 1.4;
+
+  ctx.save();
+  ctx.translate(x, y + hoverY);
+
+  // Pulsing ember-cyan rival threat aura (culled in lowPerf)
+  if (!lowPerf) {
+    const pulse = 0.24 + Math.sin(safeTime * 4.8) * 0.09;
+    const aura = ctx.createRadialGradient(0, 0, 3.0, 0, 0, 14.5);
+    aura.addColorStop(0, `rgba(249, 115, 22, ${pulse.toFixed(3)})`);
+    aura.addColorStop(0.65, `rgba(56, 189, 248, ${(pulse * 0.55).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(15, 23, 42, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Spiked iron crown fins behind crest
+  ctx.fillStyle = '#94a3b8';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(-7.2, -3.5);
+  ctx.lineTo(-9.6, -9.2);
+  ctx.lineTo(-3.6, -6.2);
+  ctx.lineTo(0, -10.8);
+  ctx.lineTo(3.6, -6.2);
+  ctx.lineTo(9.6, -9.2);
+  ctx.lineTo(7.2, -3.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Sharp obsidian-steel diamond shield crest
+  ctx.fillStyle = '#0f172a';
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.35;
+  ctx.beginPath();
+  ctx.moveTo(0, -7.8);
+  ctx.lineTo(8.2, -1.6);
+  ctx.lineTo(5.6, 6.4);
+  ctx.lineTo(0, 9.8);
+  ctx.lineTo(-5.6, 6.4);
+  ctx.lineTo(-8.2, -1.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Scarred burnt-ember crossed rival blades inside crest (Suite 203 color-safe: #b91c1c / #f97316)
+  ctx.strokeStyle = '#b91c1c';
+  ctx.lineWidth = 1.7;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-4.4, -3.4);
+  ctx.lineTo(4.4, 4.6);
+  ctx.moveTo(4.4, -3.4);
+  ctx.lineTo(-4.4, 4.6);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#f97316';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-3.8, -2.8);
+  ctx.lineTo(3.8, 4.0);
+  ctx.moveTo(3.8, -2.8);
+  ctx.lineTo(-3.8, 4.0);
+  ctx.stroke();
+
+  // Central glowing bionic cyan ocular diamond
+  ctx.fillStyle = '#38bdf8';
+  ctx.strokeStyle = '#e0f2fe';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(0, -2.8);
+  ctx.lineTo(2.8, 0.4);
+  ctx.lineTo(0, 3.6);
+  ctx.lineTo(-2.8, 0.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.restore();
+}
+
 
 

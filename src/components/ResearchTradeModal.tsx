@@ -5059,7 +5059,7 @@ export const Wave32TechBooksLabSection: React.FC<Wave32TechBooksLabSectionProps>
                 <div className="flex items-start justify-between gap-1.5">
                   <span className="text-xs font-bold text-[#F1EDE2]">{mech.shortName}</span>
                   <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold max-w-full break-words whitespace-normal leading-tight ${
                       mech.activeCount > 0
                         ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
                         : mech.ready

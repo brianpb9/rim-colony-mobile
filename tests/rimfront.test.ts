@@ -221,6 +221,10 @@ import { runWave33LiveEmergentBridgeTests } from './wave33LiveEmergentBridge.tes
 import { runWave33RimworldWeaponsArmorTests } from './wave33RimworldWeaponsArmor.test';
 import { runWave33BlackMarketNemesisUiTests } from './wave33BlackMarketNemesisUi.test';
 import { runWave33LlmEmergentArmorTests } from './wave33LlmEmergentArmor.test';
+import { runWave34LiveArmorEngineTests } from './wave34LiveArmorEngine.test';
+import { runWave34ArmorMarvels25dTests } from './wave34ArmorMarvels25d.test';
+import { runWave34ArmoryPowerUiTests } from './wave34ArmoryPowerUi.test';
+import { runWave34MultiColonyFederationTests } from './wave34MultiColonyFederation.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6030,6 +6034,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 269 (Wave 33 RimWorld Weapons & Layered Power Armor — 10 Weapons, 7 Quality Tiers, Sharp/Blunt/Heat 3-Tier Armor Roll, Flak->Cataphract, Shield Belts & Zero Arbitrage)',fn:async()=>{const r=await runWave33RimworldWeaponsArmorTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 270 (Wave 33 Underground Black Market, Exiled Nemesis Rivals & AI Schism UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave33BlackMarketNemesisUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 271 (Wave 33 Leader LLM Emergent Sandbox Directives — trigger_lab_experiment, parley_nemesis & mediate_ai_schism — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave33LlmEmergentArmorTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 272 (Wave 34 Live RimWorld Power Armor, Shield Belts & 3-Tier Armor Rolls in engine.ts — EMP Pop, Recharge Parity & Zero Freebies)',fn:async()=>{const r=await runWave34LiveArmorEngineTests();if(!r.passed)throw new Error(r.detail);currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 273 (Wave 34 2.5D Power Armor Silhouettes, Glowing Shield Belt Domes, 6 Forbidden Lab Marvels & Nemesis Badges in renderer.ts)',fn:async()=>{const r=runWave34ArmorMarvels25dTests();if(r.failed>0)throw new Error(`Wave 34 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 34 2.5D Power Armor, Shield Belt domes, Forbidden Lab marvels & Nemesis crest verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 274 (Wave 34 RimWorld Layered Power Armor & Shield Belt Armory UI in WeaponOrders — 10 Weapons, 7 Quality Tiers, >=44px & Zero Freebies)',fn:async()=>{const r=await runWave34ArmoryPowerUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 275 (Wave 34 Multi-Colony Echo Federation — Defense Pacts, Zero-Arbitrage Inter-Colony Convoys, Coalition Raids & Secession Crises)',fn:async()=>{const r=await runWave34MultiColonyFederationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

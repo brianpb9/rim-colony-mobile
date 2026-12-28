@@ -1,14 +1,20 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   Award,
+  CheckCircle2,
   Hammer,
+  Layers,
+  Lock,
   Minus,
   Pencil,
   Plus,
   Recycle,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Swords,
+  Zap,
 } from 'lucide-react';
 import type { GameState, Pawn, WeaponType } from '../game/types';
 import { WEAPONS } from '../game/constants';
@@ -52,6 +58,44 @@ import {
   type ResolvedModularDesign,
   type SavedModularBlueprint,
 } from '../game/production/modularCraft';
+import {
+  normalizeUnlockedTechs,
+  type DeepTechId,
+} from '../game/systems/deepTechTree';
+import {
+  ARMOR_CATALOG,
+  ARMOR_IDS,
+  canCraftEquipment,
+  createInitialArmoryState,
+  deserializeArmoryState,
+  EQUIPMENT_CATALOG,
+  getCraftCostSilver,
+  getEffectiveArmorStats,
+  getEffectiveWeaponStats,
+  getShieldBeltMaxEnergy,
+  getShieldBeltRechargePerTick,
+  isEquipmentId,
+  QUALITY_SPECS,
+  QUALITY_TIERS,
+  serializeArmoryState,
+  SHIELD_BELT_SPEC,
+  startCraftingOrder,
+  WEAPON_CATALOG,
+  WEAPON_IDS,
+  type ArmorId,
+  type ArmorLayer,
+  type ArmorSpec,
+  type BodyPart,
+  type ColonyArmoryState,
+  type CompactArmorySave,
+  type CraftCost,
+  type CraftMaterialType,
+  type EquipmentId,
+  type QualityTier,
+  type ResourceBag,
+  type WeaponId,
+  type WorkbenchTier,
+} from '../game/systems/rimworldWeaponsArmor';
 
 export interface WeaponAutoSupplyState {
   quotas: Partial<Record<WeaponType, { target: number; fitted?: boolean }>>;
@@ -567,6 +611,684 @@ const SLOT_DISPLAY_LABELS: Record<string, string> = {
   counterweight: 'Counterweight',
 };
 
+// ── WAVE 34 TRACK 3: RIMWORLD LAYERED ARMOR & SHIELD BELT FORGE ─────────────
+
+const WAVE34_WORKBENCH_TIERS: readonly WorkbenchTier[] = ['smithy', 'machining', 'fabrication'];
+const WAVE34_ARMOR_PROGRESSION: readonly ArmorSpec['progressionTier'][] = [
+  'cloth_flak',
+  'recon',
+  'marine',
+  'cataphract',
+];
+const WAVE34_MATERIAL_ORDER: readonly CraftMaterialType[] = [
+  'wood',
+  'steel',
+  'cloth',
+  'chemfuel',
+  'component',
+];
+
+const WORKBENCH_TIER_LABELS: Readonly<Record<WorkbenchTier, string>> = {
+  smithy: 'Smithy Forge',
+  machining: 'Machining Table',
+  fabrication: 'Fabrication Bench',
+};
+
+const ARMOR_TIER_LABELS: Readonly<Record<ArmorSpec['progressionTier'], string>> = {
+  cloth_flak: 'Flak & Cloth',
+  recon: 'Recon Power Armor',
+  marine: 'Marine Power Armor',
+  cataphract: 'Cataphract Power Armor',
+};
+
+const BODY_PART_LABELS: Readonly<Record<BodyPart, string>> = {
+  head: 'Head',
+  torso: 'Torso',
+  arms: 'Arms',
+  legs: 'Legs',
+};
+
+const ARMOR_LAYER_LABELS: Readonly<Record<ArmorLayer, string>> = {
+  skin: 'Skin',
+  middle: 'Middle',
+  outer: 'Outer',
+  headgear: 'Headgear',
+  belt: 'Utility Belt',
+};
+
+const MATERIAL_LABELS: Readonly<Record<CraftMaterialType, string>> = {
+  wood: 'Wood',
+  steel: 'Steel',
+  cloth: 'Cloth',
+  chemfuel: 'Chemfuel',
+  component: 'Components',
+};
+
+const DAMAGE_TYPE_LABELS: Readonly<Record<'sharp' | 'blunt' | 'heat', string>> = {
+  sharp: 'Sharp',
+  blunt: 'Blunt',
+  heat: 'Heat',
+};
+
+const TECH_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  primitive_smithing: 'Primitive Smithing',
+  armory: 'Armory',
+  fabrication: 'Fabrication',
+  electricity: 'Electricity',
+  precision_turrets: 'Precision Turrets',
+  metallurgy: 'Metallurgy',
+  starship: 'Starship',
+};
+
+function formatTechDisplayName(techId: DeepTechId | null): string | null {
+  if (!techId) return null;
+  if (TECH_DISPLAY_LABELS[techId]) return TECH_DISPLAY_LABELS[techId];
+  return techId
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function formatCraftCostSummary(cost: Readonly<CraftCost>): string {
+  const parts: string[] = [];
+  for (const mat of WAVE34_MATERIAL_ORDER) {
+    const qty = cost[mat];
+    if (typeof qty === 'number' && Number.isFinite(qty) && qty > 0) {
+      parts.push(`${qty} ${MATERIAL_LABELS[mat]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'No materials';
+}
+
+function formatMissingMaterialsReason(missing: Partial<Record<CraftMaterialType, number>>): string {
+  const parts: string[] = [];
+  for (const mat of WAVE34_MATERIAL_ORDER) {
+    const qty = missing[mat];
+    if (typeof qty === 'number' && Number.isFinite(qty) && qty > 0) {
+      parts.push(`${Math.ceil(qty)} ${MATERIAL_LABELS[mat]}`);
+    }
+  }
+  return parts.length > 0 ? `Need ${parts.join(', ')} more.` : 'Insufficient materials.';
+}
+
+function sanitizePreviewQuality(raw?: QualityTier): QualityTier {
+  if (raw && QUALITY_TIERS.includes(raw)) return raw;
+  return 'normal';
+}
+
+function readWave34UnlockedTechs(state: GameState | null | undefined): Set<DeepTechId> {
+  const augmented = state as (GameState & { deepTechUnlocked?: DeepTechId[] }) | null | undefined;
+  const set = normalizeUnlockedTechs(
+    augmented?.research?.unlocked as Record<string, boolean | undefined> | undefined
+  );
+  if (Array.isArray(augmented?.deepTechUnlocked)) {
+    for (const id of normalizeUnlockedTechs(augmented.deepTechUnlocked)) {
+      set.add(id);
+    }
+  }
+  const base = augmented?.research?.unlocked;
+  if (base) {
+    if (base.herbalism || base.medicine_craft || base.metallurgy) {
+      set.add('primitive_smithing');
+    }
+    if ((base.precision_turrets && base.medicine_craft && base.electricity) || base.starship) {
+      set.add('fabrication');
+    }
+  }
+  return set;
+}
+
+export interface Wave34WorkbenchReadiness {
+  hasSmithy: boolean;
+  hasMachining: boolean;
+  hasFabrication: boolean;
+  hasAnyWorkbench: boolean;
+  highestTier: WorkbenchTier | null;
+  highestTierLabel: string;
+}
+
+function readWave34ArmoryState(state: GameState | null | undefined): ColonyArmoryState {
+  const raw = (state as (GameState & { rimworldArmory?: ColonyArmoryState | CompactArmorySave }) | null | undefined)
+    ?.rimworldArmory;
+  if (!raw || typeof raw !== 'object') return createInitialArmoryState();
+  if (Array.isArray((raw as ColonyArmoryState).stockpile) && Array.isArray((raw as ColonyArmoryState).activeOrders)) {
+    return raw as ColonyArmoryState;
+  }
+  return deserializeArmoryState(raw);
+}
+
+function inspectWave34Workbenches(state: GameState | null | undefined): Wave34WorkbenchReadiness {
+  let hasSmithy = false;
+  let hasMachining = false;
+  let hasFabrication = false;
+  const grid = state?.tiles;
+  if (Array.isArray(grid)) {
+    for (const row of grid) {
+      if (!Array.isArray(row)) continue;
+      for (const tile of row) {
+        const s = tile?.structure;
+        if (!s || s.hp <= 0 || tile.fire || tile.blueprint) continue;
+        if (s.type === 'fabrication_bench') {
+          hasFabrication = true;
+        } else if (s.type === 'machining_table') {
+          hasMachining = true;
+        } else if (s.type === 'forge' || s.type === 'table') {
+          hasSmithy = true;
+        }
+      }
+    }
+  }
+  const highestTier: WorkbenchTier | null = hasFabrication
+    ? 'fabrication'
+    : hasMachining
+      ? 'machining'
+      : hasSmithy
+        ? 'smithy'
+        : null;
+  return {
+    hasSmithy,
+    hasMachining,
+    hasFabrication,
+    hasAnyWorkbench: highestTier !== null,
+    highestTier,
+    highestTierLabel: highestTier ? WORKBENCH_TIER_LABELS[highestTier] : 'No Workbench Built',
+  };
+}
+
+function readWave34ResourceBag(state: GameState | null | undefined): Required<Record<CraftMaterialType, number>> {
+  const res = (state?.resources ?? {}) as Record<string, number | undefined>;
+  const safeNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const wardrobeCloth = safeNum(state?.wardrobe?.cloth);
+  const resourceCloth = safeNum(res.cloth);
+  return {
+    wood: safeNum(res.wood),
+    steel: safeNum(res.steel),
+    cloth: wardrobeCloth + resourceCloth,
+    chemfuel: safeNum(res.chemfuel),
+    component: safeNum(res.component),
+  };
+}
+
+function findWave34BestCrafter(state: GameState | null | undefined): {
+  id: string | null;
+  name: string;
+  skill: number;
+} {
+  const pawns = Array.isArray(state?.pawns) ? state!.pawns : [];
+  let bestPawn: Pawn | null = null;
+  let bestSkill = -1;
+  for (const p of pawns) {
+    if (!p || p.faction !== 'colony' || p.dead || p.downed) continue;
+    const skill = Math.max(
+      0,
+      Math.min(20, Math.floor(Number(p.skills?.construction ?? 0)))
+    );
+    if (!bestPawn || skill > bestSkill) {
+      bestPawn = p;
+      bestSkill = skill;
+    }
+  }
+  if (!bestPawn) {
+    return { id: null, name: 'No able crafter', skill: 0 };
+  }
+  return { id: bestPawn.id, name: bestPawn.name, skill: Math.max(0, bestSkill) };
+}
+
+function evaluateWave34CraftReadiness(
+  itemId: EquipmentId,
+  resources: ResourceBag,
+  unlockedTechs: Set<DeepTechId>,
+  workbenches: Wave34WorkbenchReadiness
+): { canCraft: boolean; blockReason: string | null } {
+  const spec = EQUIPMENT_CATALOG[itemId];
+  const benchForCheck: WorkbenchTier = workbenches.highestTier ?? 'smithy';
+  const check = canCraftEquipment(itemId, resources, unlockedTechs, benchForCheck);
+
+  if (check.reason === 'missing_tech') {
+    const techName = formatTechDisplayName(check.missingTech);
+    return {
+      canCraft: false,
+      blockReason: techName ? `Requires ${techName} research.` : 'Required research locked.',
+    };
+  }
+  if (!workbenches.hasAnyWorkbench || check.reason === 'workbench_tier_too_low') {
+    return {
+      canCraft: false,
+      blockReason: `Build a ${WORKBENCH_TIER_LABELS[spec.workbenchTier]} first.`,
+    };
+  }
+  if (check.reason === 'insufficient_materials') {
+    return {
+      canCraft: false,
+      blockReason: formatMissingMaterialsReason(check.missingMaterials),
+    };
+  }
+  return { canCraft: true, blockReason: null };
+}
+
+export interface Wave34QualityOption {
+  id: QualityTier;
+  label: string;
+  statMultiplier: number;
+  shieldMaxHp: number;
+}
+
+export interface Wave34WeaponRow {
+  id: WeaponId;
+  name: string;
+  workbenchTier: WorkbenchTier;
+  workbenchLabel: string;
+  requiredTechLabel: string | null;
+  combatRole: 'Ranged' | 'Melee';
+  damageTypeLabel: string;
+  damage: number;
+  armorPenetrationPct: number;
+  stoppingPower: number;
+  burstCount: number;
+  range: number;
+  dps: number;
+  qualityMultiplier: number;
+  craftCost: Readonly<CraftCost>;
+  costSummary: string;
+  craftCostSilver: number;
+  workSeconds: number;
+  canCraft: boolean;
+  blockReason: string | null;
+  stockpileCount: number;
+  queuedCount: number;
+}
+
+export interface Wave34WeaponTierGroup {
+  tier: WorkbenchTier;
+  label: string;
+  benchReady: boolean;
+  items: Wave34WeaponRow[];
+}
+
+export interface Wave34ArmorRow {
+  id: ArmorId;
+  name: string;
+  progressionTier: ArmorSpec['progressionTier'];
+  progressionLabel: string;
+  workbenchTier: WorkbenchTier;
+  workbenchLabel: string;
+  requiredTechLabel: string | null;
+  layerLabels: string[];
+  coverageLabels: string[];
+  sharpPct: number;
+  bluntPct: number;
+  heatPct: number;
+  sharpBarPct: number;
+  bluntBarPct: number;
+  heatBarPct: number;
+  moveSpeedPenalty: number;
+  craftCost: Readonly<CraftCost>;
+  costSummary: string;
+  craftCostSilver: number;
+  workSeconds: number;
+  canCraft: boolean;
+  blockReason: string | null;
+  stockpileCount: number;
+  queuedCount: number;
+}
+
+export interface Wave34ArmorTierGroup {
+  tier: ArmorSpec['progressionTier'];
+  label: string;
+  items: Wave34ArmorRow[];
+}
+
+export interface Wave34ShieldBeltSummary {
+  id: 'shield_belt';
+  name: string;
+  workbenchTier: WorkbenchTier;
+  workbenchLabel: string;
+  requiredTechLabel: string | null;
+  layerLabel: string;
+  maxEnergy: number;
+  rechargePerSecond: number;
+  resetCooldownSeconds: number;
+  empStunSeconds: number;
+  empPopWarning: string;
+  meleeOnlyWarning: string;
+  craftCost: Readonly<CraftCost>;
+  costSummary: string;
+  craftCostSilver: number;
+  workSeconds: number;
+  canCraft: boolean;
+  blockReason: string | null;
+  stockpileCount: number;
+  queuedCount: number;
+}
+
+export interface Wave34ActiveOrderRow {
+  orderId: string;
+  slotNumber: number;
+  itemId: EquipmentId;
+  itemName: string;
+  workSecondsRemaining: number;
+  workSecondsTotal: number;
+  progressPct: number;
+  crafterSkill: number;
+}
+
+export interface Wave34ArmoryPowerViewModel {
+  previewQuality: QualityTier;
+  previewQualityLabel: string;
+  previewQualityMultiplier: number;
+  qualityOptions: Wave34QualityOption[];
+  workbenches: Wave34WorkbenchReadiness;
+  resources: Required<Record<CraftMaterialType, number>>;
+  bestCrafter: { id: string | null; name: string; skill: number };
+  weapons: Wave34WeaponRow[];
+  weaponsByTier: Wave34WeaponTierGroup[];
+  armorPieces: Wave34ArmorRow[];
+  armorTiers: Wave34ArmorTierGroup[];
+  shieldBelt: Wave34ShieldBeltSummary;
+  activeOrders: Wave34ActiveOrderRow[];
+  stockpileTotals: {
+    total: number;
+    weapons: number;
+    armor: number;
+    shieldBelts: number;
+  };
+}
+
+/**
+ * Pure, deterministic, zero-mutation view model for the Wave 34 RimWorld
+ * Weapons, Layered Power Armor & Shield Belt Forge UI.
+ */
+export function buildWave34ArmoryPowerViewModel(
+  state: GameState,
+  previewQuality: QualityTier = 'normal'
+): Wave34ArmoryPowerViewModel {
+  const quality = sanitizePreviewQuality(previewQuality);
+  const qualitySpec = QUALITY_SPECS[quality];
+  const workbenches = inspectWave34Workbenches(state);
+  const unlockedTechs = readWave34UnlockedTechs(state);
+  const resources = readWave34ResourceBag(state);
+  const bestCrafter = findWave34BestCrafter(state);
+
+  const armory = readWave34ArmoryState(state);
+  const stockpile = armory.stockpile;
+  const rawOrders = armory.activeOrders;
+
+  const stockpileByItem = new Map<EquipmentId, number>();
+  let weaponStockCount = 0;
+  let armorStockCount = 0;
+  let shieldStockCount = 0;
+  for (const inst of stockpile) {
+    if (!inst || !isEquipmentId(inst.id)) continue;
+    stockpileByItem.set(inst.id, (stockpileByItem.get(inst.id) ?? 0) + 1);
+    if (inst.kind === 'weapon') weaponStockCount++;
+    else if (inst.kind === 'armor') armorStockCount++;
+    else if (inst.kind === 'shield_belt') shieldStockCount++;
+  }
+
+  const queuedByItem = new Map<EquipmentId, number>();
+  for (const ord of rawOrders) {
+    if (!ord || !isEquipmentId(ord.itemId)) continue;
+    queuedByItem.set(ord.itemId, (queuedByItem.get(ord.itemId) ?? 0) + 1);
+  }
+
+  const weapons: Wave34WeaponRow[] = WEAPON_IDS.map((id) => {
+    const spec = WEAPON_CATALOG[id];
+    const eff = getEffectiveWeaponStats(id, quality);
+    const readiness = evaluateWave34CraftReadiness(id, resources, unlockedTechs, workbenches);
+    return {
+      id,
+      name: spec.name,
+      workbenchTier: spec.workbenchTier,
+      workbenchLabel: WORKBENCH_TIER_LABELS[spec.workbenchTier],
+      requiredTechLabel: formatTechDisplayName(spec.requiredTech),
+      combatRole: spec.isRanged ? 'Ranged' : 'Melee',
+      damageTypeLabel: DAMAGE_TYPE_LABELS[spec.damageType],
+      damage: eff.damage,
+      armorPenetrationPct: Math.round(eff.armorPenetration * 100),
+      stoppingPower: eff.stoppingPower,
+      burstCount: eff.burstCount,
+      range: eff.range,
+      dps: eff.dps,
+      qualityMultiplier: qualitySpec.statMultiplier,
+      craftCost: spec.craftCost,
+      costSummary: formatCraftCostSummary(spec.craftCost),
+      craftCostSilver: getCraftCostSilver(id),
+      workSeconds: Math.max(1, Math.round(spec.workTicks / 60)),
+      canCraft: readiness.canCraft,
+      blockReason: readiness.blockReason,
+      stockpileCount: stockpileByItem.get(id) ?? 0,
+      queuedCount: queuedByItem.get(id) ?? 0,
+    };
+  });
+
+  const weaponsByTier: Wave34WeaponTierGroup[] = WAVE34_WORKBENCH_TIERS.map((tier) => ({
+    tier,
+    label: WORKBENCH_TIER_LABELS[tier],
+    benchReady:
+      tier === 'smithy'
+        ? workbenches.hasAnyWorkbench
+        : tier === 'machining'
+          ? workbenches.hasMachining || workbenches.hasFabrication
+          : workbenches.hasFabrication,
+    items: weapons.filter((w) => w.workbenchTier === tier),
+  }));
+
+  const armorPieces: Wave34ArmorRow[] = ARMOR_IDS.map((id) => {
+    const spec = ARMOR_CATALOG[id];
+    const eff = getEffectiveArmorStats(id, quality);
+    const readiness = evaluateWave34CraftReadiness(id, resources, unlockedTechs, workbenches);
+    return {
+      id,
+      name: spec.name,
+      progressionTier: spec.progressionTier,
+      progressionLabel: ARMOR_TIER_LABELS[spec.progressionTier],
+      workbenchTier: spec.workbenchTier,
+      workbenchLabel: WORKBENCH_TIER_LABELS[spec.workbenchTier],
+      requiredTechLabel: formatTechDisplayName(spec.requiredTech),
+      layerLabels: spec.occupiedLayers.map((layer) => ARMOR_LAYER_LABELS[layer]),
+      coverageLabels: spec.coverage.map((part) => BODY_PART_LABELS[part]),
+      sharpPct: Math.round(eff.sharpArmor * 100),
+      bluntPct: Math.round(eff.bluntArmor * 100),
+      heatPct: Math.round(eff.heatArmor * 100),
+      sharpBarPct: Math.min(100, Math.round((eff.sharpArmor / 2.0) * 100)),
+      bluntBarPct: Math.min(100, Math.round((eff.bluntArmor / 2.0) * 100)),
+      heatBarPct: Math.min(100, Math.round((eff.heatArmor / 2.0) * 100)),
+      moveSpeedPenalty: eff.moveSpeedPenalty,
+      craftCost: spec.craftCost,
+      costSummary: formatCraftCostSummary(spec.craftCost),
+      craftCostSilver: getCraftCostSilver(id),
+      workSeconds: Math.max(1, Math.round(spec.workTicks / 60)),
+      canCraft: readiness.canCraft,
+      blockReason: readiness.blockReason,
+      stockpileCount: stockpileByItem.get(id) ?? 0,
+      queuedCount: queuedByItem.get(id) ?? 0,
+    };
+  });
+
+  const armorTiers: Wave34ArmorTierGroup[] = WAVE34_ARMOR_PROGRESSION.map((tier) => ({
+    tier,
+    label: ARMOR_TIER_LABELS[tier],
+    items: armorPieces.filter((a) => a.progressionTier === tier),
+  }));
+
+  const shieldReadiness = evaluateWave34CraftReadiness(
+    'shield_belt',
+    resources,
+    unlockedTechs,
+    workbenches
+  );
+  const empStunSeconds = Math.max(1, Math.round(SHIELD_BELT_SPEC.empStunTicks / 60));
+  const resetCooldownSeconds = Math.max(1, Math.round(SHIELD_BELT_SPEC.resetCooldownTicks / 60));
+  const shieldBelt: Wave34ShieldBeltSummary = {
+    id: 'shield_belt',
+    name: SHIELD_BELT_SPEC.name,
+    workbenchTier: SHIELD_BELT_SPEC.workbenchTier,
+    workbenchLabel: WORKBENCH_TIER_LABELS[SHIELD_BELT_SPEC.workbenchTier],
+    requiredTechLabel: formatTechDisplayName(SHIELD_BELT_SPEC.requiredTech),
+    layerLabel: ARMOR_LAYER_LABELS.belt,
+    maxEnergy: getShieldBeltMaxEnergy(quality),
+    rechargePerSecond: Math.round(getShieldBeltRechargePerTick(quality) * 60 * 10) / 10,
+    resetCooldownSeconds,
+    empStunSeconds,
+    empPopWarning: `EMP Pop Warning: EMP blasts instantly pop the Shield Belt and stun the wearer for ${empStunSeconds}s.`,
+    meleeOnlyWarning: 'Blocks firing ranged weapons while worn (melee-only).',
+    craftCost: SHIELD_BELT_SPEC.craftCost,
+    costSummary: formatCraftCostSummary(SHIELD_BELT_SPEC.craftCost),
+    craftCostSilver: getCraftCostSilver('shield_belt'),
+    workSeconds: Math.max(1, Math.round(SHIELD_BELT_SPEC.workTicks / 60)),
+    canCraft: shieldReadiness.canCraft,
+    blockReason: shieldReadiness.blockReason,
+    stockpileCount: stockpileByItem.get('shield_belt') ?? 0,
+    queuedCount: queuedByItem.get('shield_belt') ?? 0,
+  };
+
+  const activeOrders: Wave34ActiveOrderRow[] = rawOrders
+    .filter((ord) => ord && isEquipmentId(ord.itemId))
+    .map((ord, idx) => {
+      const total = Math.max(1, ord.workTicksTotal);
+      const rem = Math.max(0, Math.min(total, ord.workTicksRemaining));
+      return {
+        orderId: ord.orderId,
+        slotNumber: idx + 1,
+        itemId: ord.itemId,
+        itemName: EQUIPMENT_CATALOG[ord.itemId].name,
+        workSecondsRemaining: Math.ceil(rem / 60),
+        workSecondsTotal: Math.max(1, Math.round(total / 60)),
+        progressPct: Math.min(100, Math.max(0, Math.round(((total - rem) / total) * 100))),
+        crafterSkill: ord.crafterSkill,
+      };
+    });
+
+  return {
+    previewQuality: quality,
+    previewQualityLabel: qualitySpec.label,
+    previewQualityMultiplier: qualitySpec.statMultiplier,
+    qualityOptions: QUALITY_TIERS.map((tier) => ({
+      id: tier,
+      label: QUALITY_SPECS[tier].label,
+      statMultiplier: QUALITY_SPECS[tier].statMultiplier,
+      shieldMaxHp: QUALITY_SPECS[tier].shieldMaxHp,
+    })),
+    workbenches,
+    resources,
+    bestCrafter,
+    weapons,
+    weaponsByTier,
+    armorPieces,
+    armorTiers,
+    shieldBelt,
+    activeOrders,
+    stockpileTotals: {
+      total: weaponStockCount + armorStockCount + shieldStockCount,
+      weapons: weaponStockCount,
+      armor: armorStockCount,
+      shieldBelts: shieldStockCount,
+    },
+  };
+}
+
+/**
+ * 1-tap paid crafting dispatch for RimWorld weapons, layered armor, and Shield Belt.
+ * Strictly enforces tech, workbench tier, and exact real material deduction (zero freebies!).
+ */
+export function dispatchWave34ArmoryCraftOrder(
+  state: GameState,
+  itemId: EquipmentId
+): {
+  ok: boolean;
+  reason?: string;
+  itemName: string;
+  orderId?: string;
+  costSummary: string;
+  spent: Partial<Record<CraftMaterialType, number>>;
+} {
+  if (!isEquipmentId(itemId)) {
+    return {
+      ok: false,
+      reason: 'Select a valid armory blueprint to craft.',
+      itemName: 'Unknown Blueprint',
+      costSummary: 'No materials',
+      spent: {},
+    };
+  }
+  const spec = EQUIPMENT_CATALOG[itemId];
+  const costSummary = formatCraftCostSummary(spec.craftCost);
+  const workbenches = inspectWave34Workbenches(state);
+  const unlockedTechs = readWave34UnlockedTechs(state);
+  const resources = readWave34ResourceBag(state);
+  const readiness = evaluateWave34CraftReadiness(itemId, resources, unlockedTechs, workbenches);
+
+  if (!readiness.canCraft || !workbenches.highestTier) {
+    return {
+      ok: false,
+      reason: readiness.blockReason ?? 'Crafting requirements not met.',
+      itemName: spec.name,
+      costSummary,
+      spent: {},
+    };
+  }
+
+  const currentArmory = readWave34ArmoryState(state);
+  const crafter = findWave34BestCrafter(state);
+  const seed =
+    ((Math.floor(state.day ?? 1) * 997 +
+      Math.floor(state.gameTime ?? 0) * 31 +
+      currentArmory.nextItemSeq * 131) >>>
+      0) || 1;
+
+  const res = startCraftingOrder(currentArmory, resources, {
+    itemId,
+    unlockedTechs,
+    availableWorkbenchTier: workbenches.highestTier,
+    crafterSkill: crafter.skill,
+    seed,
+    inspired: false,
+  });
+
+  if (!res.ok || !res.order) {
+    return {
+      ok: false,
+      reason: readiness.blockReason ?? 'Crafting requirements not met.',
+      itemName: spec.name,
+      costSummary,
+      spent: {},
+    };
+  }
+
+  // Deduct exact real resources from GameState (zero freebies!)
+  const spent: Partial<Record<CraftMaterialType, number>> = {};
+  const stateRes = state.resources as Record<string, number | undefined>;
+  for (const mat of WAVE34_MATERIAL_ORDER) {
+    const needed = spec.craftCost[mat];
+    if (typeof needed !== 'number' || needed <= 0) continue;
+    spent[mat] = needed;
+    if (mat === 'cloth') {
+      let rem = needed;
+      if (state.wardrobe && typeof state.wardrobe.cloth === 'number' && state.wardrobe.cloth > 0) {
+        const take = Math.min(state.wardrobe.cloth, rem);
+        state.wardrobe.cloth = Math.round((state.wardrobe.cloth - take) * 100) / 100;
+        rem = Math.round((rem - take) * 100) / 100;
+      }
+      if (rem > 0 && typeof stateRes.cloth === 'number') {
+        stateRes.cloth = Math.max(0, Math.round((stateRes.cloth - rem) * 100) / 100);
+      }
+    } else {
+      const current = typeof stateRes[mat] === 'number' ? stateRes[mat]! : 0;
+      stateRes[mat] = Math.max(0, Math.round((current - needed) * 100) / 100);
+    }
+  }
+
+  (state as GameState & { rimworldArmory?: CompactArmorySave }).rimworldArmory = serializeArmoryState(res.armory);
+  return {
+    ok: true,
+    itemName: spec.name,
+    orderId: res.order.orderId,
+    costSummary,
+    spent,
+  };
+}
+
 export function WeaponOrders({ state, onChange }: { state: GameState; onChange: () => void }) {
   const [weapon, setWeapon] = useState<WeaponType>('knife');
   const [fitted, setFitted] = useState(false);
@@ -575,6 +1297,8 @@ export function WeaponOrders({ state, onChange }: { state: GameState; onChange: 
   const [renameDraft, setRenameDraft] = useState('');
   const [tuningOpenId, setTuningOpenId] = useState<string | null>(null);
   const [salvagePick, setSalvagePick] = useState<WeaponType | ''>('');
+  const [armoryPreviewQuality, setArmoryPreviewQuality] = useState<QualityTier>('normal');
+  const [armoryNotice, setArmoryNotice] = useState('');
 
   const marks = fitsFor(state, weapon);
   const orders = weaponQueue(state);
@@ -594,6 +1318,17 @@ export function WeaponOrders({ state, onChange }: { state: GameState; onChange: 
   const salvageCrafter = findBestSalvageCrafter(state);
   const unlockedParts = listUnlockedSalvageParts(state);
   const weaponBlueprints = listModularBlueprints(state, 'weapon');
+  const armoryPowerVm = buildWave34ArmoryPowerViewModel(state, armoryPreviewQuality);
+
+  const handleArmoryCraft = (itemId: EquipmentId) => {
+    const res = dispatchWave34ArmoryCraftOrder(state, itemId);
+    if (res.ok) {
+      onChange();
+      setArmoryNotice(`Queued ${res.itemName} (${res.costSummary}).`);
+    } else {
+      setArmoryNotice(res.reason ?? `Cannot craft ${res.itemName} yet.`);
+    }
+  };
 
   return (
     <section aria-label="Weapon orders" className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 text-xs text-[#AEC0C1] space-y-3">
@@ -1105,6 +1840,364 @@ export function WeaponOrders({ state, onChange }: { state: GameState; onChange: 
         {activeSalvageWeapon && !salvageCrafter && (
           <p className="text-[11px] text-[#FFCA80]">Needs an able colonist at camp to salvage gear.</p>
         )}
+      </div>
+
+      {/* Wave 34 Track 3: RimWorld Layered Armor & Shield Belt Forge */}
+      <div
+        data-testid="wave34-armory-power-forge"
+        className="rounded-xl bg-[#131E23] border border-[#71BD88]/30 p-3 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#9BE3B2]">
+            <Shield size={14} aria-hidden="true" />
+            <span>RimWorld Layered Armor &amp; Shield Belt Forge</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 rf-nums text-[11px]">
+            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/15 text-[#F1EDE2]">
+              Bench: {armoryPowerVm.workbenches.highestTierLabel}
+            </span>
+            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/15 text-[#D8E5E6]">
+              Stock {armoryPowerVm.stockpileTotals.total} · Queue {armoryPowerVm.activeOrders.length}
+            </span>
+          </div>
+        </div>
+
+        <p className="text-[11px] text-[#A8BCBE] leading-relaxed">
+          Compare all 10 RimWorld weapons from Smithy Forge to Machining Table and Fabrication Bench, inspect layered Sharp/Blunt/Heat armor coverage, and dispatch paid crafting orders with real materials.
+        </p>
+
+        {/* Quality Preview & Colony Resource Snapshot */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-xl bg-[#0F171A] border border-white/10 p-2.5">
+          <div className="min-w-0 space-y-0.5">
+            <label
+              htmlFor="wave34-quality-preview"
+              className="block text-[11px] font-bold uppercase tracking-wide text-[#E8AD55]"
+            >
+              Quality Multiplier Preview ({armoryPowerVm.previewQualityLabel} · {armoryPowerVm.previewQualityMultiplier.toFixed(2)}×)
+            </label>
+            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] rf-nums text-[#C9D8D9]">
+              <span>Wood {Math.floor(armoryPowerVm.resources.wood)}</span>
+              <span>Steel {Math.floor(armoryPowerVm.resources.steel)}</span>
+              <span>Cloth {Math.floor(armoryPowerVm.resources.cloth)}</span>
+              <span>Chemfuel {Math.floor(armoryPowerVm.resources.chemfuel)}</span>
+              <span>Components {Math.floor(armoryPowerVm.resources.component)}</span>
+            </div>
+          </div>
+          <select
+            id="wave34-quality-preview"
+            aria-label="Preview craft quality tier"
+            value={armoryPreviewQuality}
+            onChange={(e) => setArmoryPreviewQuality(e.target.value as QualityTier)}
+            className="w-full sm:w-auto min-h-[44px] rounded-xl border border-white/15 bg-[#162227] px-2.5 text-xs font-bold text-[#F1EDE2]"
+          >
+            {armoryPowerVm.qualityOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label} ({opt.statMultiplier.toFixed(2)}×)
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {armoryNotice && (
+          <p
+            role="status"
+            data-testid="wave34-armory-notice"
+            className="rounded-lg bg-[#1A2A2D] border border-[#71BD88]/35 px-2.5 py-1.5 text-[11px] text-[#BCEFD0]"
+          >
+            {armoryNotice}
+          </p>
+        )}
+
+        {/* Active Paid Forge Queue */}
+        {armoryPowerVm.activeOrders.length > 0 && (
+          <div data-testid="wave34-active-orders" className="rounded-xl bg-[#0F171A] border border-white/10 p-2.5 space-y-1.5">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-[#E8AD55]">
+              Active Armory Forge Orders ({armoryPowerVm.activeOrders.length})
+            </div>
+            <ul className="space-y-1.5">
+              {armoryPowerVm.activeOrders.map((ord) => (
+                <li
+                  key={ord.orderId}
+                  className="rounded-lg bg-[#152025] border border-white/10 px-2.5 py-1.5 space-y-1"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px]">
+                    <strong className="text-[#F1EDE2]">
+                      #{ord.slotNumber} · {ord.itemName}
+                    </strong>
+                    <span className="rf-nums text-[#C9D8D9]">
+                      {ord.progressPct}% · ~{ord.workSecondsRemaining}s left
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-[#71BD88]"
+                      style={{ width: `${ord.progressPct}%` }}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* 10-Weapon Smithy -> Machining -> Fabrication Comparison */}
+        <div data-testid="wave34-weapon-comparison" className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#FFD584]">
+              <Swords size={13} aria-hidden="true" />
+              <span>10-Weapon Forge Comparison · Smithy → Machining → Fabrication</span>
+            </div>
+            <span className="rf-nums text-[11px] text-[#C9D8D9]">
+              Quality {armoryPowerVm.previewQualityLabel} ({armoryPowerVm.previewQualityMultiplier.toFixed(2)}×)
+            </span>
+          </div>
+
+          {armoryPowerVm.weaponsByTier.map((group) => (
+            <div
+              key={group.tier}
+              data-testid={`wave34-weapon-tier-${group.tier}`}
+              className="rounded-xl bg-[#0F171A] border border-white/10 p-2.5 space-y-2"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#F1EDE2]">
+                  {group.benchReady ? (
+                    <CheckCircle2 size={12} aria-hidden="true" className="text-[#86d9a8]" />
+                  ) : (
+                    <Lock size={12} aria-hidden="true" className="text-[#FFCA80]" />
+                  )}
+                  <span>{group.label}</span>
+                </div>
+                <span className="text-[10px] uppercase tracking-wide text-[#9EB2B4]">
+                  {group.items.length} {group.items.length === 1 ? 'weapon' : 'weapons'} · {group.benchReady ? 'Bench Ready' : 'Bench Required'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {group.items.map((w) => (
+                  <div
+                    key={w.id}
+                    data-testid={`wave34-weapon-card-${w.id}`}
+                    className="rounded-xl bg-[#152025] border border-white/10 p-2.5 space-y-2 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                        <strong className="text-xs text-[#F1EDE2]">{w.name}</strong>
+                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-white/10 text-[#D8E5E6] w-fit">
+                          {w.combatRole} · {w.damageTypeLabel}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] rf-nums text-[#D8E5E6]">
+                        <span>Damage {w.damage}</span>
+                        <span>AP {w.armorPenetrationPct}%</span>
+                        <span>Stopping {w.stoppingPower.toFixed(1)}</span>
+                        <span>Burst {w.burstCount}×</span>
+                        <span>Quality {w.qualityMultiplier.toFixed(2)}×</span>
+                        <span>DPS {w.dps}</span>
+                      </div>
+
+                      <div className="text-[11px] rf-nums text-[#B4C8CA]">
+                        Cost: <strong className="text-[#F1EDE2]">{w.costSummary}</strong> · ~{w.workSeconds}s
+                      </div>
+                      {w.blockReason && (
+                        <div className="text-[10px] text-[#FFCA80]">{w.blockReason}</div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid={`wave34-craft-${w.id}`}
+                      disabled={!w.canCraft}
+                      onClick={() => handleArmoryCraft(w.id)}
+                      className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 disabled:text-slate-400"
+                    >
+                      {w.canCraft ? `Craft ${w.name}` : `Locked · ${w.name}`}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Layered Armor Progression: Flak -> Recon -> Marine -> Cataphract Power Armor */}
+        <div data-testid="wave34-layered-armor" className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#8EE1FA]">
+              <Layers size={13} aria-hidden="true" />
+              <span>Layered Armor Tiers · Flak → Recon → Marine → Cataphract Power Armor</span>
+            </div>
+            <span className="text-[11px] text-[#C9D8D9]">Sharp / Blunt / Heat Ratings</span>
+          </div>
+
+          {armoryPowerVm.armorTiers.map((group) => (
+            <div
+              key={group.tier}
+              data-testid={`wave34-armor-tier-${group.tier}`}
+              className="rounded-xl bg-[#0F171A] border border-white/10 p-2.5 space-y-2"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <strong className="text-[11px] uppercase tracking-wide text-[#F1EDE2]">
+                  {group.label}
+                </strong>
+                <span className="text-[10px] uppercase tracking-wide text-[#9EB2B4]">
+                  {group.items.length} {group.items.length === 1 ? 'piece' : 'pieces'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {group.items.map((armor) => (
+                  <div
+                    key={armor.id}
+                    data-testid={`wave34-armor-card-${armor.id}`}
+                    className="rounded-xl bg-[#152025] border border-white/10 p-2.5 space-y-2 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                        <strong className="text-xs text-[#F1EDE2]">{armor.name}</strong>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-[#D8E5E6] w-fit">
+                          {armor.workbenchLabel}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1 text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-[#1F3138] text-[#BFE9F7]">
+                          Layers: {armor.layerLabels.join(' + ')}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#1F3138] text-[#DCE6E6]">
+                          Covers: {armor.coverageLabels.join(', ')}
+                        </span>
+                        {armor.moveSpeedPenalty > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#3A2722] text-[#FFD0B8] rf-nums">
+                            Move -{armor.moveSpeedPenalty.toFixed(1)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Sharp / Blunt / Heat % Bars */}
+                      <div className="space-y-1 text-[10px] rf-nums">
+                        <div className="space-y-0.5">
+                          <div className="flex justify-between text-[#DCE6E6]">
+                            <span>Sharp Armor</span>
+                            <span>{armor.sharpPct}%</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-[#71BD88]"
+                              style={{ width: `${armor.sharpBarPct}%` }}
+                            />
+                          </div>
+                        </div>
+                        <div className="space-y-0.5">
+                          <div className="flex justify-between text-[#DCE6E6]">
+                            <span>Blunt Armor</span>
+                            <span>{armor.bluntPct}%</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-[#E8AD55]"
+                              style={{ width: `${armor.bluntBarPct}%` }}
+                            />
+                          </div>
+                        </div>
+                        <div className="space-y-0.5">
+                          <div className="flex justify-between text-[#DCE6E6]">
+                            <span>Heat Armor</span>
+                            <span>{armor.heatPct}%</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-[#E07A5F]"
+                              style={{ width: `${armor.heatBarPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-[11px] rf-nums text-[#B4C8CA]">
+                        Cost: <strong className="text-[#F1EDE2]">{armor.costSummary}</strong> · ~{armor.workSeconds}s
+                      </div>
+                      {armor.blockReason && (
+                        <div className="text-[10px] text-[#FFCA80]">{armor.blockReason}</div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid={`wave34-craft-${armor.id}`}
+                      disabled={!armor.canCraft}
+                      onClick={() => handleArmoryCraft(armor.id)}
+                      className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 disabled:text-slate-400"
+                    >
+                      {armor.canCraft ? `Craft ${armor.name}` : `Locked · ${armor.name}`}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Energy Shield Belt Card with EMP Pop Warning */}
+        <div
+          data-testid="wave34-shield-belt-card"
+          className="rounded-xl bg-[#0F171A] border border-[#5BC0DE]/40 p-2.5 space-y-2"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#8EE1FA]">
+              <Zap size={14} aria-hidden="true" />
+              <span>{armoryPowerVm.shieldBelt.name}</span>
+            </div>
+            <span className="text-[10px] px-2 py-0.5 rounded bg-[#1B333E] text-[#C6EFFB] w-fit">
+              {armoryPowerVm.shieldBelt.layerLabel} · {armoryPowerVm.shieldBelt.workbenchLabel}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] rf-nums text-[#DCE6E6]">
+            <div className="rounded-lg bg-[#152025] border border-white/10 px-2 py-1.5">
+              <div className="text-[10px] uppercase text-[#9EB2B4]">Max Shield Energy</div>
+              <strong className="text-[#8EE1FA]">{armoryPowerVm.shieldBelt.maxEnergy} HP</strong>
+            </div>
+            <div className="rounded-lg bg-[#152025] border border-white/10 px-2 py-1.5">
+              <div className="text-[10px] uppercase text-[#9EB2B4]">Recharge Rate</div>
+              <strong className="text-[#F1EDE2]">{armoryPowerVm.shieldBelt.rechargePerSecond}/s</strong>
+            </div>
+            <div className="rounded-lg bg-[#152025] border border-white/10 px-2 py-1.5 col-span-2 sm:col-span-1">
+              <div className="text-[10px] uppercase text-[#9EB2B4]">Reset Cooldown</div>
+              <strong className="text-[#F1EDE2]">{armoryPowerVm.shieldBelt.resetCooldownSeconds}s</strong>
+            </div>
+          </div>
+
+          <div
+            role="note"
+            data-testid="wave34-emp-pop-warning"
+            className="rounded-lg bg-[#3A1E1E]/85 border border-[#E07A5F]/50 px-2.5 py-2 flex items-start gap-2 text-[11px] text-[#FFD0C4]"
+          >
+            <AlertTriangle size={14} aria-hidden="true" className="shrink-0 mt-0.5 text-[#FF9B85]" />
+            <div className="space-y-0.5">
+              <div className="font-bold">{armoryPowerVm.shieldBelt.empPopWarning}</div>
+              <div className="text-[#F2C3B7]">{armoryPowerVm.shieldBelt.meleeOnlyWarning}</div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="text-[11px] rf-nums text-[#B4C8CA]">
+              Cost: <strong className="text-[#F1EDE2]">{armoryPowerVm.shieldBelt.costSummary}</strong> · ~{armoryPowerVm.shieldBelt.workSeconds}s
+              {armoryPowerVm.shieldBelt.blockReason && (
+                <div className="text-[10px] text-[#FFCA80] mt-0.5">{armoryPowerVm.shieldBelt.blockReason}</div>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="wave34-craft-shield-belt"
+              disabled={!armoryPowerVm.shieldBelt.canCraft}
+              onClick={() => handleArmoryCraft('shield_belt')}
+              className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 disabled:text-slate-400 shrink-0"
+            >
+              {armoryPowerVm.shieldBelt.canCraft ? 'Craft Shield Belt' : 'Locked · Shield Belt'}
+            </button>
+          </div>
+        </div>
       </div>
     </section>
   );
