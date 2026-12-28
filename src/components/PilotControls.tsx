@@ -50,9 +50,9 @@ export function PilotControls({s,begin,stop,speed,save}:{s:GameState;begin:()=>v
             <span>Allow safe recovery trips beyond the work area for fallen residents this session</span>
           </label>
         </>}
-        {s.autopilot?.enabled&&<label className="flex gap-2 items-center"><input className="w-5 h-5" type="checkbox"
+        {s.autopilot?.enabled&&<label className="flex min-h-[44px] items-center gap-2" data-testid="pilot-gates-toggle"><input className="w-5 h-5 shrink-0" type="checkbox"
           checked={!!s.autopilot.invite} onChange={e=>{s.autopilot!.invite=e.target.checked;save()}}/>
-          <span>Welcome lone wanderers when safe, with a spare bed and two meals each</span></label>}
+          <span>Open Gates: welcome safe lone wanderers when spare bed &amp; meals allow</span></label>}
         {active&&eventInbox(s).slice(0,2).map(i=><p key={i.id}><strong>{i.title}</strong> · {i.detail}</p>)}
         {report&&<>
           <h3>While you were away · Since day {report.day}</h3>

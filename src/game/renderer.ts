@@ -8,7 +8,7 @@ import { isResting, restJobLabel } from './character/rest';
 import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
-import { analyzeAllRooms, type DynamicRoomFunction } from './ai/roomDynamics';
+import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } from './ai/roomDynamics';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
 import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
@@ -395,7 +395,9 @@ function drawTerrain(
   py: number,
   animTime: number,
   lowPerf: boolean,
-  reducedMotion: boolean
+  reducedMotion: boolean,
+  colonyIdx?: ColonyIndex,
+  zoom = 1
 ) {
   const h = tileHash(tile.x + (state.mapSeed??0), tile.y);
   const h2 = tileHash(tile.x + 31, tile.y + 17);
@@ -548,6 +550,69 @@ function drawTerrain(
     ctx.fillStyle = 'rgba(255, 226, 178, 0.12)';
     ctx.fillRect(px + 1, py + 1.5, TILE_SIZE - 2, 2);
     ctx.fillRect(px + 1, py + TILE_SIZE * 0.66 + 1.5, TILE_SIZE - 2, 2);
+
+    // Wave 13: Handcrafted outdoor boardwalk timber-grain, nail pegs & exposed-edge sleepers
+    const isOutdoorFloor =
+      colonyIdx !== undefined &&
+      tile.y >= 0 &&
+      tile.y < state.height &&
+      tile.x >= 0 &&
+      tile.x < state.width &&
+      (colonyIdx.roomGrid[tile.y * state.width + tile.x] ?? -1) <= 0;
+    if (isOutdoorFloor && !lowPerf && zoom >= MIN_ZOOM_IN_LIFE_ZOOM) {
+      const isFloorTile = (tx: number, ty: number) => {
+        const nt = state.tiles[ty]?.[tx];
+        return Boolean(nt && (nt.terrain === 'wood_floor' || nt.terrain === 'stone_floor'));
+      };
+      const nOpen = !isFloorTile(tile.x, tile.y - 1);
+      const sOpen = !isFloorTile(tile.x, tile.y + 1);
+      const wOpen = !isFloorTile(tile.x - 1, tile.y);
+      const eOpen = !isFloorTile(tile.x + 1, tile.y);
+
+      // Subtle weathered timber grain hairlines & bevel highlights
+      ctx.strokeStyle = 'rgba(54, 28, 10, 0.24)';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      const gOff = 2 + (h * 4);
+      ctx.moveTo(px + 3, py + 5.5 + (h > 0.5 ? 0.8 : 0));
+      ctx.lineTo(px + TILE_SIZE - 4 - gOff, py + 5.5);
+      ctx.moveTo(px + 5 + gOff, py + TILE_SIZE * 0.33 + 6.5);
+      ctx.lineTo(px + TILE_SIZE - 3, py + TILE_SIZE * 0.33 + 6.5);
+      ctx.moveTo(px + 4, py + TILE_SIZE * 0.66 + 6.8);
+      ctx.lineTo(px + TILE_SIZE - 5, py + TILE_SIZE * 0.66 + 6.2);
+      ctx.stroke();
+
+      // Tiny wrought-iron plank peg dots beside plank joints
+      ctx.fillStyle = 'rgba(34, 20, 10, 0.58)';
+      ctx.fillRect(px + j1 - 2.6, py + 2.5, 1.4, 1.4);
+      ctx.fillRect(px + j1 + 1.4, py + 9.5, 1.4, 1.4);
+      ctx.fillRect(px + j2 - 2.4, py + TILE_SIZE * 0.33 + 3.0, 1.4, 1.4);
+      ctx.fillRect(px + j2 + 1.4, py + TILE_SIZE * 0.33 + 9.0, 1.4, 1.4);
+
+      // Exposed boardwalk edge bevel sleepers & sunlit lip
+      if (nOpen) {
+        ctx.fillStyle = '#5c381b';
+        ctx.fillRect(px, py, TILE_SIZE, 2.6);
+        ctx.fillStyle = 'rgba(255, 228, 182, 0.28)';
+        ctx.fillRect(px + 1, py + 2.6, TILE_SIZE - 2, 1.2);
+      }
+      if (sOpen) {
+        ctx.fillStyle = '#4a2b13';
+        ctx.fillRect(px, py + TILE_SIZE - 3.0, TILE_SIZE, 3.0);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+        ctx.fillRect(px, py + TILE_SIZE - 0.8, TILE_SIZE, 1.4);
+      }
+      if (wOpen) {
+        ctx.fillStyle = '#5c381b';
+        ctx.fillRect(px, py, 2.6, TILE_SIZE);
+        ctx.fillStyle = 'rgba(255, 228, 182, 0.22)';
+        ctx.fillRect(px + 2.6, py + 1, 1.1, TILE_SIZE - 2);
+      }
+      if (eOpen) {
+        ctx.fillStyle = '#4a2b13';
+        ctx.fillRect(px + TILE_SIZE - 2.6, py, 2.6, TILE_SIZE);
+      }
+    }
   } else if (tile.terrain === 'stone_floor') {
     // Chiseled granite flagstone tiles
     ctx.fillStyle = '#85909e';
@@ -564,6 +629,63 @@ function drawTerrain(
     ctx.moveTo(px, py + TILE_SIZE * 0.5);
     ctx.lineTo(px + TILE_SIZE, py + TILE_SIZE * 0.5);
     ctx.stroke();
+
+    // Wave 13: Handcrafted outdoor stepping-stone bevels & earthy frontier mortar curb
+    const isOutdoorFloor =
+      colonyIdx !== undefined &&
+      tile.y >= 0 &&
+      tile.y < state.height &&
+      tile.x >= 0 &&
+      tile.x < state.width &&
+      (colonyIdx.roomGrid[tile.y * state.width + tile.x] ?? -1) <= 0;
+    if (isOutdoorFloor && !lowPerf && zoom >= MIN_ZOOM_IN_LIFE_ZOOM) {
+      const isFloorTile = (tx: number, ty: number) => {
+        const nt = state.tiles[ty]?.[tx];
+        return Boolean(nt && (nt.terrain === 'wood_floor' || nt.terrain === 'stone_floor'));
+      };
+      const nOpen = !isFloorTile(tile.x, tile.y - 1);
+      const sOpen = !isFloorTile(tile.x, tile.y + 1);
+      const wOpen = !isFloorTile(tile.x - 1, tile.y);
+      const eOpen = !isFloorTile(tile.x + 1, tile.y);
+
+      // Subtle beveled stepping-stone pads inside the flagstone quadrants
+      const padShift = h > 0.5 ? 1 : 0;
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.14)';
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5 + padShift, py + 2.5, 14.5, 14.0, 3);
+      ctx.roundRect(px + 22.0 - padShift, py + 22.5, 15.0, 14.0, 3);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(30, 41, 59, 0.34)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5 + padShift, py + 2.5, 14.5, 14.0, 3);
+      ctx.roundRect(px + 22.0 - padShift, py + 22.5, 15.0, 14.0, 3);
+      ctx.stroke();
+
+      // Tiny warm earthy mortar/pebble flecks in seams
+      ctx.fillStyle = h2 > 0.5 ? 'rgba(78, 96, 62, 0.34)' : 'rgba(92, 74, 54, 0.34)';
+      ctx.fillRect(px + TILE_SIZE * 0.5 - 1.2, py + 6 + h * 8, 2.4, 3.2);
+      ctx.fillRect(px + 8 + h2 * 10, py + TILE_SIZE * 0.5 - 1.2, 3.4, 2.2);
+
+      // Outer stone path curb bevel where walkway meets open ground
+      if (nOpen) {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.28)';
+        ctx.fillRect(px, py, TILE_SIZE, 2.2);
+      }
+      if (sOpen) {
+        ctx.fillStyle = 'rgba(30, 41, 59, 0.42)';
+        ctx.fillRect(px, py + TILE_SIZE - 2.6, TILE_SIZE, 2.6);
+      }
+      if (wOpen) {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+        ctx.fillRect(px, py, 2.2, TILE_SIZE);
+      }
+      if (eOpen) {
+        ctx.fillStyle = 'rgba(30, 41, 59, 0.34)';
+        ctx.fillRect(px + TILE_SIZE - 2.2, py, 2.2, TILE_SIZE);
+      }
+    }
   } else if (tile.terrain === 'water') {
     // Soft curved riverbank shallow tint, animated foam & shoreline reeds
     const nLand = tile.y > 0 && state.tiles[tile.y - 1][tile.x].terrain !== 'water';
@@ -4468,7 +4590,9 @@ function drawPawnBody(
   reducedMotion: boolean,
   zoom: number,
   lowPerf: boolean,
-  ambientTemp = 18
+  ambientTemp = 18,
+  electedLeaderId: string | null = null,
+  darkness = 0
 ) {
   const anchor = pawnAnchor(state, pawn);
   const px = anchor.x * TILE_SIZE;
@@ -4938,6 +5062,80 @@ function drawPawnBody(
       ctx.stroke();
     }
 
+    // Wave 13: Distinct leather travel pack, brass hip pouch & lantern on Inn guests (visitor) and traders
+    if (
+      (pawn.faction === 'visitor' || pawn.faction === 'trader') &&
+      !sleepingBedType &&
+      !pawn.dead
+    ) {
+      const isTrader = pawn.faction === 'trader';
+      // Back-slung warm leather travel pack
+      ctx.fillStyle = isTrader ? '#8c3b2b' : '#9a5828';
+      ctx.strokeStyle = '#261408';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(-11.4, -1.6 + bob, 5.2, 10.6, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Strapped bedroll / trade goods roll atop pack
+      ctx.fillStyle = isTrader ? '#d9a453' : '#e7d5b5';
+      ctx.beginPath();
+      ctx.roundRect(-11.8, -3.4 + bob, 6.0, 2.8, 1.3);
+      ctx.fill();
+      ctx.stroke();
+
+      // Diagonal leather cross-chest satchel strap
+      ctx.strokeStyle = isTrader ? '#5c2418' : '#693a17';
+      ctx.lineWidth = 1.85;
+      ctx.beginPath();
+      ctx.moveTo(-6.2, -0.8 + bob);
+      ctx.lineTo(6.2, 6.4 + bob);
+      ctx.stroke();
+
+      // Warm brass-clasped hip pouch / merchant coin satchel
+      ctx.fillStyle = isTrader ? '#a15a24' : '#b4692e';
+      ctx.strokeStyle = '#261408';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.roundRect(4.2, 4.4 + bob, 5.6, 5.0, 1.6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isTrader ? '#fde047' : '#f59e0b';
+      ctx.fillRect(6.2, 5.5 + bob, 1.8, 1.8);
+      if (isTrader) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(-10.0, 2.4 + bob, 2.2, 1.4);
+      }
+
+      // Miniature hanging brass travel lantern when zoomed in
+      if (zoom >= MIN_ZOOM_IN_LIFE_ZOOM && !pawn.downed) {
+        const sway = reducedMotion
+          ? 0
+          : Math.sin(animTime * 3.4 + pawnIdHash(pawn.id) * 6.283) * 0.9;
+        const lx = -10.8 + sway;
+        const ly = 8.4 + bob;
+        if (darkness > 0.12 && !lowPerf) {
+          const halo = ctx.createRadialGradient(lx, ly, 0.8, lx, ly, 9.5);
+          halo.addColorStop(0, 'rgba(253, 224, 71, 0.42)');
+          halo.addColorStop(1, 'rgba(245, 166, 66, 0)');
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(lx, ly, 9.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#b45309';
+        ctx.fillRect(lx - 1.6, ly - 2.6, 3.2, 1.2);
+        ctx.fillStyle = darkness > 0.12 ? '#fef08a' : '#fde68a';
+        ctx.strokeStyle = '#78350f';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(lx - 1.5, ly - 1.4, 3.0, 3.2, 0.9);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
     // Work Gear overlays + readable work-gear badge
     if (pawn.workGear?.kind === 'belt') {
       ctx.fillStyle = '#5c3523';
@@ -5287,6 +5485,124 @@ function drawPawnBody(
       ctx.lineTo(fx - 2.3, fy);
       ctx.closePath();
       ctx.fill();
+    }
+  }
+
+  // Wave 13: Elected Colony Leader miniature brass/gold frontier crown crest (zoom >= 0.90)
+  if (
+    zoom >= MIN_ZOOM_IN_LIFE_ZOOM &&
+    pawn.faction === 'colony' &&
+    !pawn.downed &&
+    !isSleeping &&
+    electedLeaderId !== null &&
+    pawn.id === electedLeaderId
+  ) {
+    const crownFloat = reducedMotion ? 0 : Math.sin(animTime * 2.6 + pawnIdHash(pawn.id) * 6.283) * 0.65;
+    const cx = px;
+    const cy = py - 20.5 + crownFloat;
+    ctx.save();
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#1e1208';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(cx - 5.2, cy + 2.4);
+    ctx.lineTo(cx - 5.6, cy - 2.2);
+    ctx.lineTo(cx - 2.3, cy + 0.1);
+    ctx.lineTo(cx, cy - 3.6);
+    ctx.lineTo(cx + 2.3, cy + 0.1);
+    ctx.lineTo(cx + 5.6, cy - 2.2);
+    ctx.lineTo(cx + 5.2, cy + 2.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass rim band & gleaming tips
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(cx - 4.4, cy + 0.9, 8.8, 1.1);
+    ctx.beginPath();
+    ctx.arc(cx - 5.5, cy - 2.3, 0.95, 0, Math.PI * 2);
+    ctx.arc(cx, cy - 3.7, 1.15, 0, Math.PI * 2);
+    ctx.arc(cx + 5.5, cy - 2.3, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+    // Tiny warm frontier ruby center stud
+    ctx.fillStyle = '#dc2626';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 0.1, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Wave 13: Tavern / Cafe / Game Hall rising deterministic amber musical notes or steam curls (zoom >= 0.90)
+  if (
+    zoom >= MIN_ZOOM_IN_LIFE_ZOOM &&
+    !lowPerf &&
+    !pawn.downed &&
+    !isSleeping &&
+    (pawn.faction === 'colony' || pawn.faction === 'visitor' || pawn.id.startsWith('inn_'))
+  ) {
+    const venueMood = findActiveVenuePatronEffect(state, pawn);
+    if (venueMood !== null) {
+      const seed = pawnIdHash(pawn.id);
+      ctx.save();
+      if (venueMood === 'cafe') {
+        // Subtle rising warm hearth-tea steam curls & gentle golden comfort mote
+        const count = reducedMotion ? 1 : 2;
+        for (let sIdx = 0; sIdx < count; sIdx++) {
+          const cycle = reducedMotion
+            ? 0.35 + sIdx * 0.32
+            : (animTime * 0.52 + seed * 3.1 + sIdx * 0.5) % 1;
+          const fade = Math.sin(cycle * Math.PI);
+          if (fade <= 0.08) continue;
+          const sx = px + 9.5 + sIdx * 3.2 + Math.sin(cycle * Math.PI * 2 + seed * 5) * 2.1;
+          const sy = py - 14 - cycle * 11;
+          ctx.strokeStyle = `rgba(254, 243, 199, ${(fade * 0.72).toFixed(3)})`;
+          ctx.lineWidth = 1.25;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(sx, sy + 2.8);
+          ctx.quadraticCurveTo(sx - 2.2, sy, sx + 1.1, sy - 3.2);
+          ctx.stroke();
+        }
+      } else {
+        // Tavern or Game Hall: rising deterministic amber musical note (♪) + cheer sparkle
+        const cycle = reducedMotion ? 0.38 : (animTime * 0.58 + seed * 4.3) % 1;
+        const fade = Math.sin(cycle * Math.PI);
+        if (fade > 0.08) {
+          const nx = px + (hasSpeech ? 15 : 11) + Math.sin(cycle * Math.PI * 2 + seed * 6) * 2.2;
+          const ny = py - 16 - cycle * 11.5;
+          ctx.globalAlpha = Math.max(0.15, Math.min(0.95, fade * 0.95));
+          ctx.font = 'bold 10px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+          ctx.strokeText('♪', nx, ny);
+          ctx.fillStyle = venueMood === 'tavern' ? '#fbbf24' : '#fde047';
+          ctx.fillText('♪', nx, ny);
+
+          // Tiny 4-point amber cheer sparkle trailing the note
+          const spCycle = reducedMotion ? 0.62 : (cycle + 0.45) % 1;
+          const spFade = Math.sin(spCycle * Math.PI);
+          if (spFade > 0.12) {
+            const sx = px - 10 + Math.cos(spCycle * Math.PI * 2 + seed * 4) * 2.0;
+            const sy = py - 15 - spCycle * 9.5;
+            const sr = 2.1 * (0.65 + spFade * 0.35);
+            ctx.globalAlpha = spFade * 0.82;
+            ctx.fillStyle = '#fef08a';
+            ctx.beginPath();
+            ctx.moveTo(sx, sy - sr);
+            ctx.lineTo(sx + sr * 0.42, sy - sr * 0.42);
+            ctx.lineTo(sx + sr, sy);
+            ctx.lineTo(sx + sr * 0.42, sy + sr * 0.42);
+            ctx.lineTo(sx, sy + sr);
+            ctx.lineTo(sx - sr * 0.42, sy + sr * 0.42);
+            ctx.lineTo(sx - sr, sy);
+            ctx.lineTo(sx - sr * 0.42, sy - sr * 0.42);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+      }
+      ctx.restore();
     }
   }
 
@@ -6147,6 +6463,23 @@ function collectWorldLights(
       haloColor: pulse > 0.45 ? '245, 180, 72' : '56, 189, 248',
       haloAlpha: reducedMotion ? 0.22 : 0.12 + pulse * 0.2,
       warm: pulse > 0.45,
+    });
+  }
+
+  // Wave 13: Warm dusk/night porch lantern pools right outside enclosed hall doors
+  const doorBadges = computeDoorSignboardBadges(state);
+  for (let i = 0; i < doorBadges.length; i++) {
+    const badge = doorBadges[i];
+    const flick = reducedMotion
+      ? 0
+      : Math.sin(safeTime * 4.4 + badge.x * 1.9 + badge.y) * 2.4;
+    lights.push({
+      wx: badge.porchX * TILE_SIZE,
+      wy: badge.porchY * TILE_SIZE,
+      r: 1.75 * TILE_SIZE + flick,
+      haloColor: '245, 174, 72',
+      haloAlpha: 0.22,
+      warm: true,
     });
   }
 
@@ -8182,7 +8515,7 @@ export function renderGame(
         ctx.fillStyle=getTerrainBaseFill(tile.terrain, tileHash(x,y));
         ctx.fillRect(px,py,TILE_SIZE+1,TILE_SIZE+1);
       }
-      drawTerrain(ctx, state, tile, px, py, animTime, lowPerf, reducedMotion);
+      drawTerrain(ctx, state, tile, px, py, animTime, lowPerf, reducedMotion, colonyIdx, camera.zoom);
       drawZone(ctx, tile, px, py);
       if ((tile.filth ?? 0) > 0.15) {
         drawFilth(ctx, tile, px, py);
@@ -8274,6 +8607,23 @@ export function renderGame(
         ctx.fill();
       }
     }
+  }
+
+  // Wave 13: Swinging hanging signboards & dusk/night porch lantern glow pools above enclosed hall doors
+  if (camera.zoom >= MIN_DOOR_SIGNBOARD_ZOOM) {
+    drawDoorSignboardsAndPorchLanterns(
+      ctx,
+      state,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      animTime,
+      darkness,
+      camera.zoom,
+      lowPerf,
+      reducedMotion
+    );
   }
 
   // Layer 2b: First Light 2.5D Props (Portable Lamp + Pennant, Crossroads Lamp, Treeline & River Signals)
@@ -8479,6 +8829,7 @@ export function renderGame(
       .map((p) => p.draftAttackId!)
   );
 
+  const electedLeaderId = resolveElectedLeaderId(state);
   const sortedPawns = state.pawns.filter(isAtCamp).sort((a, b) => a.y - b.y);
   for (const pawn of sortedPawns) {
     if (pawn.dead && (pawn.faction !== 'colony' || pawn.buried)) continue;
@@ -8491,7 +8842,9 @@ export function renderGame(
       reducedMotion,
       camera.zoom,
       lowPerf,
-      ambientTemp
+      ambientTemp,
+      electedLeaderId,
+      darkness
     );
     if (focusIds.has(pawn.id) && !pawn.dead) {
       const rx = pawn.x * TILE_SIZE;
@@ -9462,4 +9815,614 @@ function drawVenueAmbientEffects(
   }
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 13: Cozy Frontier Village Visuals (Swinging Signboards, Porch Lanterns,
+// Leader Crown Resolution & Expressive Venue Life)
+// ============================================================================
+
+export const MIN_DOOR_SIGNBOARD_ZOOM = 0.72;
+export const MIN_ZOOM_IN_LIFE_ZOOM = 0.9;
+
+export type DoorSignboardKind =
+  | 'tavern'
+  | 'cafe'
+  | 'entertainment'
+  | 'workshop'
+  | 'hospital'
+  | 'storage';
+
+export type DoorSignboardEmblem = 'tankard' | 'teacup' | 'music' | 'anvil' | 'cross' | 'frost';
+
+export interface DoorSignboardBadge {
+  id: string;
+  x: number;
+  y: number;
+  roomId: number;
+  kind: DoorSignboardKind;
+  emblem: DoorSignboardEmblem;
+  dynamicFunction: DynamicRoomFunction;
+  isColdCellar: boolean;
+  vertWall: boolean;
+  outDx: number;
+  outDy: number;
+  porchX: number;
+  porchY: number;
+}
+
+const DOOR_CARDINAL_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [0, -1],
+  [0, 1],
+  [-1, 0],
+  [1, 0],
+];
+
+/**
+ * Pure deterministic pendulum sway angle (radians) for a hanging hall signboard.
+ * Returns strictly `0` when `reducedMotion` is enabled and guards all non-finite inputs.
+ */
+export function computeSignboardSwayAngle(
+  tileX: number,
+  timeSec: number,
+  reducedMotion = false
+): number {
+  if (reducedMotion) return 0;
+  const safeX = Number.isFinite(tileX) ? tileX : 0;
+  const safeT = Number.isFinite(timeSec) ? timeSec : 0;
+  return Math.sin(safeT * 1.6 + safeX) * 0.14;
+}
+
+function classifyDoorSignboardRoom(
+  roomKind: string,
+  hasCooler: boolean,
+  report: RoomDynamicsReport,
+  liveTemp: number
+): { kind: DoorSignboardKind; emblem: DoorSignboardEmblem; isColdCellar: boolean; priority: number } | null {
+  const dyn = report.dynamicFunction;
+  const isColdStorageLike =
+    dyn === 'cold_storage' ||
+    dyn === 'cellar_storage' ||
+    ((dyn === 'storage' || roomKind === 'storage') && (hasCooler || liveTemp < 5)) ||
+    (dyn === 'workshop' && !report.hasWorkstations && hasCooler);
+
+  if (dyn === 'tavern' || roomKind === 'tavern') {
+    return { kind: 'tavern', emblem: 'tankard', isColdCellar: false, priority: 100 };
+  }
+  if (dyn === 'hearth_cafe' || roomKind === 'cafe') {
+    return { kind: 'cafe', emblem: 'teacup', isColdCellar: false, priority: 98 };
+  }
+  if (dyn === 'entertainment_hall' || dyn === 'recreation' || roomKind === 'entertainment') {
+    return { kind: 'entertainment', emblem: 'music', isColdCellar: false, priority: 95 };
+  }
+  if (dyn === 'clinic' || roomKind === 'hospital') {
+    return { kind: 'hospital', emblem: 'cross', isColdCellar: false, priority: 92 };
+  }
+  if (isColdStorageLike) {
+    return { kind: 'storage', emblem: 'frost', isColdCellar: true, priority: 88 };
+  }
+  if (
+    dyn === 'production_hall' ||
+    ((dyn === 'workshop' || roomKind === 'workshop') && report.hasWorkstations)
+  ) {
+    return { kind: 'workshop', emblem: 'anvil', isColdCellar: false, priority: 90 };
+  }
+  return null;
+}
+
+/**
+ * Pure deterministic helper that inspects built `door` tiles adjacent to enclosed hall rooms
+ * (`tavern`, `cafe`, `entertainment`, `workshop`, `hospital`, `storage`/Cold Cellar)
+ * and computes swinging signboard + dusk/night porch lantern placement badges.
+ */
+export function computeDoorSignboardBadges(state: GameState): DoorSignboardBadge[] {
+  const idx = getColonyIndex(state);
+  const doors = idx.structureTiles.door;
+  if (!doors || doors.length === 0 || idx.rooms.size === 0) return [];
+
+  const reports = analyzeAllRooms(state);
+  if (reports.length === 0) return [];
+
+  const reportByRoomId = new Map<number, RoomDynamicsReport>();
+  for (let i = 0; i < reports.length; i++) {
+    reportByRoomId.set(reports[i].roomId, reports[i]);
+  }
+
+  const geoMap = getRoomGeometryMap(idx);
+  const roomClassCache = new Map<
+    number,
+    {
+      kind: DoorSignboardKind;
+      emblem: DoorSignboardEmblem;
+      isColdCellar: boolean;
+      priority: number;
+      dynamicFunction: DynamicRoomFunction;
+    } | null
+  >();
+
+  const getRoomClassification = (rid: number) => {
+    if (roomClassCache.has(rid)) return roomClassCache.get(rid)!;
+    const roomInfo = idx.rooms.get(rid);
+    const report = reportByRoomId.get(rid);
+    if (!roomInfo || !roomInfo.enclosed || roomInfo.tileCount < 4 || !report) {
+      roomClassCache.set(rid, null);
+      return null;
+    }
+    const geo = geoMap.get(rid);
+    const liveThermal = geo ? getLiveRoomTemperatureAt(state, geo.sampleX, geo.sampleY) : null;
+    const liveTemp =
+      liveThermal && Number.isFinite(liveThermal.roomTemp) ? liveThermal.roomTemp : report.roomTemp;
+    const classified = classifyDoorSignboardRoom(roomInfo.kind, roomInfo.hasCooler, report, liveTemp);
+    const entry = classified ? { ...classified, dynamicFunction: report.dynamicFunction } : null;
+    roomClassCache.set(rid, entry);
+    return entry;
+  };
+
+  const w = idx.width;
+  const h = idx.height;
+  const grid = idx.roomGrid;
+  const badges: DoorSignboardBadge[] = [];
+
+  for (let i = 0; i < doors.length; i++) {
+    const door = doors[i];
+    if (
+      !door.structure ||
+      door.structure.type !== 'door' ||
+      door.structure.hp <= 0 ||
+      door.designation === 'deconstruct'
+    ) {
+      continue;
+    }
+
+    let bestRoomId = -1;
+    let bestInDx = 0;
+    let bestInDy = -1;
+    let bestClass: NonNullable<ReturnType<typeof getRoomClassification>> | null = null;
+
+    for (let d = 0; d < DOOR_CARDINAL_DIRS.length; d++) {
+      const dx = DOOR_CARDINAL_DIRS[d][0];
+      const dy = DOOR_CARDINAL_DIRS[d][1];
+      const nx = door.x + dx;
+      const ny = door.y + dy;
+      if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+      const rid = grid[ny * w + nx];
+      if (rid <= 0) continue;
+      const cls = getRoomClassification(rid);
+      if (!cls) continue;
+      if (
+        !bestClass ||
+        cls.priority > bestClass.priority ||
+        (cls.priority === bestClass.priority && rid < bestRoomId)
+      ) {
+        bestClass = cls;
+        bestRoomId = rid;
+        bestInDx = dx;
+        bestInDy = dy;
+      }
+    }
+
+    if (!bestClass || bestRoomId <= 0) continue;
+
+    // Resolve exterior porch threshold direction: prefer opposite side of the hall if outdoors
+    let outDx = -bestInDx;
+    let outDy = -bestInDy;
+    const oppX = door.x + outDx;
+    const oppY = door.y + outDy;
+    const isOutdoorNonWall = (tx: number, ty: number) => {
+      if (tx < 0 || tx >= w || ty < 0 || ty >= h) return false;
+      if (grid[ty * w + tx] > 0) return false;
+      return !isWallLike(state.tiles[ty]?.[tx]);
+    };
+    if (!isOutdoorNonWall(oppX, oppY)) {
+      for (let d = 0; d < DOOR_CARDINAL_DIRS.length; d++) {
+        const dx = DOOR_CARDINAL_DIRS[d][0];
+        const dy = DOOR_CARDINAL_DIRS[d][1];
+        if (isOutdoorNonWall(door.x + dx, door.y + dy)) {
+          outDx = dx;
+          outDy = dy;
+          break;
+        }
+      }
+    }
+
+    const vertWall =
+      isWallLike(state.tiles[door.y - 1]?.[door.x]) ||
+      isWallLike(state.tiles[door.y + 1]?.[door.x]);
+
+    const porchX = Number((door.x + 0.5 + outDx * 0.72).toFixed(2));
+    const porchY = Number((door.y + 0.5 + outDy * 0.72).toFixed(2));
+
+    badges.push({
+      id: `door_sign:${door.x},${door.y}`,
+      x: door.x,
+      y: door.y,
+      roomId: bestRoomId,
+      kind: bestClass.kind,
+      emblem: bestClass.emblem,
+      dynamicFunction: bestClass.dynamicFunction,
+      isColdCellar: bestClass.isColdCellar,
+      vertWall,
+      outDx,
+      outDy,
+      porchX,
+      porchY,
+    });
+  }
+
+  badges.sort((a, b) => a.y - b.y || a.x - b.x);
+  return badges;
+}
+
+/**
+ * Pure read-only resolver for the elected Colony Leader's pawn ID.
+ * Checks `state.leadership?.leaderId`, `state.civicLife?.leaderId`, `state.mayorId`,
+ * and `pawn.isMayor` without mutating state.
+ */
+export function resolveElectedLeaderId(state: GameState): string | null {
+  const ext = state as GameState & {
+    leadership?: { leaderId?: string | null; mayorId?: string | null };
+    civicLife?: { leaderId?: string | null };
+  };
+  const candidateId =
+    ext.leadership?.leaderId ??
+    ext.leadership?.mayorId ??
+    ext.civicLife?.leaderId ??
+    state.mayorId ??
+    null;
+
+  if (typeof candidateId === 'string' && candidateId.length > 0) {
+    for (let i = 0; i < state.pawns.length; i++) {
+      const p = state.pawns[i];
+      if (p.id === candidateId && p.faction === 'colony' && !p.dead) {
+        return p.id;
+      }
+    }
+  }
+
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.faction === 'colony' && !p.dead && p.isMayor) {
+      return p.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure read-only helper checking whether a living colonist or physical Inn guest (`inn_*`)
+ * is currently recreating or socializing at or inside a built `tavern_bar`, `hearth_cafe`, or `game_hall`.
+ */
+export function findActiveVenuePatronEffect(
+  state: GameState,
+  pawn: Pawn
+): 'tavern' | 'cafe' | 'game_hall' | null {
+  if (pawn.dead || pawn.downed || isResting(pawn)) return null;
+  const isInnGuest = pawn.faction === 'visitor' || pawn.id.startsWith('inn_');
+  if (pawn.faction !== 'colony' && !isInnGuest) return null;
+
+  const jobType = pawn.job.type;
+  const jobLabel = pawn.job.label ?? '';
+  const isSocialOrRec =
+    jobType === 'recreation' ||
+    jobType === 'socialize' ||
+    jobType === 'hearth' ||
+    jobType === 'eat' ||
+    (isInnGuest &&
+      (jobType === 'idle' ||
+        jobLabel.includes('Tavern') ||
+        jobLabel.includes('Cafe') ||
+        jobLabel.includes('Game')));
+
+  if (!isSocialOrRec) return null;
+
+  const idx = getColonyIndex(state);
+  const tx = Math.floor(pawn.x);
+  const ty = Math.floor(pawn.y);
+  let venue: 'tavern' | 'cafe' | 'game_hall' | null = null;
+
+  // 1. Check enclosed room under the patron
+  if (tx >= 0 && tx < idx.width && ty >= 0 && ty < idx.height) {
+    const rid = idx.roomGrid[ty * idx.width + tx];
+    if (rid > 0) {
+      const rKind = idx.rooms.get(rid)?.kind;
+      if (rKind === 'tavern') venue = 'tavern';
+      else if (rKind === 'cafe') venue = 'cafe';
+      else if (rKind === 'entertainment') venue = 'game_hall';
+    }
+  }
+
+  // 2. Fallback proximity check near built tavern_bar / hearth_cafe / game_hall stations
+  if (!venue) {
+    const checkStation = (
+      kind: 'tavern_bar' | 'hearth_cafe' | 'game_hall',
+      mapped: 'tavern' | 'cafe' | 'game_hall'
+    ): boolean => {
+      const tiles = idx.structureTiles[kind];
+      if (!tiles || tiles.length === 0) return false;
+      for (let i = 0; i < tiles.length; i++) {
+        const t = tiles[i];
+        if (!t.structure || t.structure.hp <= 0 || t.designation === 'deconstruct') continue;
+        if (
+          (pawn.job.targetX === t.x && pawn.job.targetY === t.y) ||
+          Math.hypot(pawn.x - (t.x + 0.5), pawn.y - (t.y + 0.5)) <= 2.8
+        ) {
+          venue = mapped;
+          return true;
+        }
+      }
+      return false;
+    };
+    checkStation('tavern_bar', 'tavern') ||
+      checkStation('hearth_cafe', 'cafe') ||
+      checkStation('game_hall', 'game_hall');
+  }
+
+  if (!venue) return null;
+  // Colonists merely eating outside a cafe should not emit musical tavern notes
+  if (!isInnGuest && jobType === 'eat' && venue !== 'cafe') return null;
+  return venue;
+}
+
+function drawSignboardEmblem(
+  ctx: CanvasRenderingContext2D,
+  emblem: DoorSignboardEmblem
+): void {
+  if (emblem === 'tankard') {
+    // Amber tavern tankard + creamy foam cap
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.roundRect(-3.0, -1.6, 5.0, 5.4, 1.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(2.2, 1.1, 1.6, -Math.PI * 0.45, Math.PI * 0.45);
+    ctx.stroke();
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.arc(-1.8, -2.0, 1.4, 0, Math.PI * 2);
+    ctx.arc(0.0, -2.4, 1.5, 0, Math.PI * 2);
+    ctx.arc(1.4, -1.9, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (emblem === 'teacup') {
+    // Steaming hearth teacup + saucer
+    ctx.fillStyle = '#fef3c7';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.roundRect(-3.0, -0.4, 5.2, 3.6, 1.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#fef3c7';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(2.4, 1.2, 1.2, -Math.PI * 0.45, Math.PI * 0.45);
+    ctx.stroke();
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-3.8, 3.1, 6.8, 1.0);
+    // Twin rising steam curls
+    ctx.strokeStyle = 'rgba(254, 243, 199, 0.88)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(-1.4, -1.0);
+    ctx.quadraticCurveTo(-2.3, -2.4, -1.0, -3.5);
+    ctx.moveTo(0.8, -1.0);
+    ctx.quadraticCurveTo(1.7, -2.4, 0.6, -3.5);
+    ctx.stroke();
+  } else if (emblem === 'anvil') {
+    // Gleaming golden workshop anvil
+    ctx.fillStyle = '#fbbf24';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.moveTo(-4.2, -1.4);
+    ctx.lineTo(3.2, -1.4);
+    ctx.lineTo(2.4, 0.8);
+    ctx.lineTo(1.5, 1.2);
+    ctx.lineTo(2.8, 3.4);
+    ctx.lineTo(-3.2, 3.4);
+    ctx.lineTo(-1.8, 1.2);
+    ctx.lineTo(-2.4, 0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(-2.6, -1.0, 4.6, 0.9);
+  } else if (emblem === 'cross') {
+    // Crisp white/red clinic cross
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.roundRect(-3.8, -3.2, 7.6, 6.8, 1.4);
+    ctx.fill();
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(-2.7, -0.8, 5.4, 2.0);
+    ctx.fillRect(-1.0, -2.5, 2.0, 5.4);
+  } else if (emblem === 'music') {
+    // Entertainment hall musical note + ivory die pip
+    ctx.fillStyle = '#fde047';
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-1.0, 2.2);
+    ctx.lineTo(-1.0, -2.6);
+    ctx.lineTo(2.6, -3.3);
+    ctx.lineTo(2.6, 1.3);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(-2.1, 2.3, 1.35, 0, Math.PI * 2);
+    ctx.arc(1.5, 1.5, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(-3.8, -3.1, 1.5, 1.5);
+  } else {
+    // Cold Cellar 6-point frost crystal
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(0, -3.5);
+    ctx.lineTo(0, 3.5);
+    ctx.moveTo(-3.1, -1.8);
+    ctx.lineTo(3.1, 1.8);
+    ctx.moveTo(-3.1, 1.8);
+    ctx.lineTo(3.1, -1.8);
+    ctx.stroke();
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(0, 0, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/**
+ * Renders wooden mounting brackets, gently swaying hall signboards, and warm dusk/night
+ * porch lantern glow pools right outside built enclosed hall doors (`zoom >= 0.72`).
+ */
+function drawDoorSignboardsAndPorchLanterns(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  zoom: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(zoom) || zoom < MIN_DOOR_SIGNBOARD_ZOOM) return;
+  const badges = computeDoorSignboardBadges(state);
+  if (badges.length === 0) return;
+
+  const safeT = Number.isFinite(animTime) ? animTime : 0;
+  const showLanternGlow = darkness > 0.12;
+  const nightStrength = showLanternGlow ? Math.min(1, (darkness - 0.12) / 0.34) : 0;
+
+  ctx.save();
+  for (let i = 0; i < badges.length; i++) {
+    const badge = badges[i];
+    if (
+      badge.x < minX - 1 ||
+      badge.x > maxX + 1 ||
+      badge.y < minY - 1 ||
+      badge.y > maxY + 1
+    ) {
+      continue;
+    }
+
+    // 1. Dusk/night warm radial porch lantern glow pool outside doorway threshold
+    if (showLanternGlow) {
+      const gx = badge.porchX * TILE_SIZE;
+      const gy = badge.porchY * TILE_SIZE;
+      const flicker = reducedMotion
+        ? 0.94
+        : 0.88 + Math.sin(safeT * 4.4 + badge.x * 1.9 + badge.y) * 0.08;
+      const radius = TILE_SIZE * (0.95 + nightStrength * 0.45);
+      const alpha = (0.14 + nightStrength * 0.22) * flicker;
+      if (lowPerf) {
+        ctx.fillStyle = `rgba(245, 174, 72, ${(alpha * 0.6).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(gx, gy, radius * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const grad = ctx.createRadialGradient(gx, gy, 2, gx, gy, radius);
+        grad.addColorStop(0, `rgba(253, 224, 130, ${(alpha * 1.15).toFixed(3)})`);
+        grad.addColorStop(0.5, `rgba(245, 166, 66, ${(alpha * 0.65).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(245, 166, 66, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(gx, gy, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 2. Compact wooden bracket + gently swaying hanging signboard plaque above door lintel
+    const px = badge.x * TILE_SIZE;
+    const py = badge.y * TILE_SIZE;
+    const pivotX = badge.vertWall
+      ? px + TILE_SIZE * 0.5 + badge.outDx * 11
+      : px + TILE_SIZE * 0.5 + 9;
+    const pivotY = badge.vertWall ? py + 6.5 : py + 3.5;
+    const sway = computeSignboardSwayAngle(badge.x, safeT, reducedMotion);
+
+    // Timber wall post & horizontal wrought-iron bracket arm
+    ctx.strokeStyle = '#291709';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(pivotX - (badge.vertWall ? badge.outDx * 5 : 8), pivotY);
+    ctx.lineTo(pivotX + 3.5, pivotY);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#7c4a21';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(pivotX - (badge.vertWall ? badge.outDx * 5 : 8), pivotY);
+    ctx.lineTo(pivotX + 3.5, pivotY);
+    ctx.stroke();
+
+    // Small glowing porch lantern bead mounted on bracket tip at dusk/night
+    if (showLanternGlow) {
+      const lx = pivotX + 3.8;
+      const ly = pivotY + 2.2;
+      ctx.fillStyle = '#fde68a';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Swaying hanging plaque
+    ctx.save();
+    ctx.translate(pivotX, pivotY);
+    ctx.rotate(sway);
+
+    // Two tiny hanging iron links
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(-3.2, 0.5);
+    ctx.lineTo(-3.2, 2.5);
+    ctx.moveTo(3.2, 0.5);
+    ctx.lineTo(3.2, 2.5);
+    ctx.stroke();
+
+    // Handcrafted wood signboard plaque
+    const plaqueBg = badge.isColdCellar
+      ? '#1b3852'
+      : badge.kind === 'hospital'
+        ? '#1d3c40'
+        : '#5a3519';
+    const plaqueBorder = badge.isColdCellar
+      ? '#7dd3fc'
+      : badge.kind === 'hospital'
+        ? '#5eead4'
+        : '#d9a453';
+
+    ctx.fillStyle = plaqueBg;
+    ctx.strokeStyle = '#1e1208';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(-6.8, 2.2, 13.6, 11.2, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = plaqueBorder;
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.roundRect(-5.9, 3.1, 11.8, 9.4, 1.5);
+    ctx.stroke();
+
+    // Crisp vector emblem centered on plaque
+    ctx.translate(0, 7.8);
+    drawSignboardEmblem(ctx, badge.emblem);
+
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 

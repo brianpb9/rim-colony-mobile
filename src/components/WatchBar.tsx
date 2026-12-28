@@ -1,7 +1,7 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Crosshair, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
@@ -547,6 +547,91 @@ export function buildWatchDistrictChips(state: GameState): WatchDistrictChip[] {
   return chips;
 }
 
+export interface WatchPhysicalInnGuest {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+}
+
+export interface WatchActiveDecree {
+  text: string;
+  focus?: string;
+}
+
+export interface WatchVillageHudSummary {
+  gatesOpen: boolean;
+  physicalInnGuests: WatchPhysicalInnGuest[];
+  activeDecree: WatchActiveDecree | null;
+  enclosedRoomCount: number;
+}
+
+/**
+ * Pure read-only summary for the compact Watch Mode village pulse strip:
+ * wanderer gate status, physical Frontier Inn guests walking on the map,
+ * latest Leader LLM decree (leader_speech / strategic_note), and enclosed room count.
+ */
+export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSummary {
+  const gatesOpen = state.autopilot?.invite === true;
+
+  const physicalInnGuests: WatchPhysicalInnGuest[] = (state.pawns ?? [])
+    .filter((p) => p.id.startsWith('inn_') && p.faction === 'visitor' && !p.dead && isAtCamp(p))
+    .map((p) => ({
+      id: p.id,
+      name: adviserModule.sanitizeCouncilText(p.name, 28) || 'Inn Guest',
+      x: p.x,
+      y: p.y,
+    }));
+
+  const directives = adviserModule.getCivDirectives(state);
+  const rawDecreeText = directives?.lastLeaderSpeech || directives?.strategicNote || '';
+  const cleanDecreeText = rawDecreeText
+    ? adviserModule.sanitizeCouncilText(rawDecreeText, 120)
+    : '';
+  const activeDecree: WatchActiveDecree | null = cleanDecreeText
+    ? {
+        text: cleanDecreeText,
+        ...(directives?.districtFocus ? { focus: directives.districtFocus } : {}),
+      }
+    : null;
+
+  const enclosedRoomCount = getColonyIndex(state).rooms.size;
+
+  return {
+    gatesOpen,
+    physicalInnGuests,
+    activeDecree,
+    enclosedRoomCount,
+  };
+}
+
+/**
+ * Toggles the Autopilot wanderer-gate preference (`state.autopilot.invite`) cleanly
+ * without modifying any unrelated colony or autopilot state.
+ */
+export function toggleWatchAutopilotGates(state: GameState): boolean {
+  if (state.autopilot) {
+    const next = state.autopilot.invite !== true;
+    state.autopilot.invite = next;
+    return next;
+  }
+  if (handsFreeActive(state)) {
+    state.autopilot = {
+      enabled: true,
+      invite: true,
+      since: state.gameTime,
+      day: state.day,
+      wood: state.resources.wood,
+      food: state.resources.meal,
+      crew: state.pawns.filter((p) => p.faction === 'colony' && !p.dead).map((p) => p.id),
+      deaths: state.memorials?.length ?? 0,
+      projects: [],
+    };
+    return true;
+  }
+  return false;
+}
+
 export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
   const mapEvent = prioritizeSingleMapEvent(state);
   const sceneDecision = selectOnMapSceneCue(state);
@@ -711,6 +796,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
   const [panel,setPanel] = useState<Panel>();
+  const [gatesVersion, setGatesVersion] = useState(0);
   const resume = useRef<GameState['speed']>(0);
   const active = handsFreeActive(state);
   const crew = state.pawns.filter(crewHere);
@@ -851,8 +937,28 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const districts = viewModel.districts;
   const pendingStorylet = viewModel.pendingStorylet;
   const pendingMortalChoice = viewModel.pendingMortalChoice;
+  const autopilotActive = active || Boolean(state.autopilot?.enabled);
+  const villageHud = useMemo(
+    () => buildWatchVillageHudSummary(state),
+    [
+      state,
+      state.day,
+      spotlightBucket,
+      state.autopilot?.enabled,
+      state.autopilot?.invite,
+      state.pawns.length,
+      state.living?.serial,
+      gatesVersion,
+    ]
+  );
   const showRaidScales = hasActiveRaidForBattleScales(state);
-  const showPulseStrip = districts.length > 0 || Boolean(pendingStorylet) || Boolean(pendingMortalChoice);
+  const showPulseStrip =
+    autopilotActive ||
+    villageHud.physicalInnGuests.length > 0 ||
+    Boolean(villageHud.activeDecree) ||
+    districts.length > 0 ||
+    Boolean(pendingStorylet) ||
+    Boolean(pendingMortalChoice);
   const spotlightTone =
     spotlight?.severity === 'danger'
       ? 'bg-[#351e19]/95 border-[#E56358]/65 text-[#FFE0DA]'
@@ -944,7 +1050,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             data-testid="watch-mortal-pill"
             onClick={() => onOpenMortalChoice?.()}
             aria-label={`Mortal Choice awaiting for ${pendingMortalChoice.pawnName}`}
-            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#3A1718]/95 border border-[#E56358]/75 text-[#FFB4AC] text-xs font-extrabold shadow-md flex items-center gap-1.5 transition hover:bg-[#491D1F]"
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#3A1718]/95 border border-[#E56358]/75 text-[#FFB4AC] text-xs font-extrabold shadow-md flex items-center gap-1.5 transition hover:bg-[#491D1F]"
           >
             <Skull size={14} className="shrink-0" />
             <span>Mortal Choice · {pendingMortalChoice.pawnName}</span>
@@ -956,10 +1062,77 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             data-testid="watch-storylet-pill"
             onClick={() => onOpenStorylet?.()}
             aria-label={`Storylet awaiting decision: ${pendingStorylet.title}`}
-            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
           >
             <BookOpen size={14} className="shrink-0" />
             <span className="max-w-[160px] truncate">{pendingStorylet.title}</span>
+          </button>
+        )}
+        {autopilotActive && (
+          <button
+            type="button"
+            data-testid="watch-gates-toggle"
+            aria-pressed={villageHud.gatesOpen}
+            aria-label={
+              villageHud.gatesOpen
+                ? 'Gates Open: welcoming safe lone wanderers. Tap to close gates.'
+                : 'Gates Closed: wanderers wait for approval. Tap to open gates.'
+            }
+            title={
+              villageHud.gatesOpen
+                ? 'Open Gates: welcome safe lone wanderers when spare bed & meals allow'
+                : 'Closed Gates: tap to welcome safe lone wanderers'
+            }
+            onClick={() => {
+              toggleWatchAutopilotGates(state);
+              setGatesVersion((v) => v + 1);
+            }}
+            className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition ${
+              villageHud.gatesOpen
+                ? 'bg-[#162C25]/94 border-[#71BD88]/65 text-[#B4F0C8] hover:border-[#9CE3B2]'
+                : 'bg-[#1B252C]/92 border-white/20 text-[#C9D6D9] hover:border-[#E8AD55]/60'
+            }`}
+          >
+            {villageHud.gatesOpen ? (
+              <DoorOpen size={13} className="text-[#9CE3B2] shrink-0" aria-hidden />
+            ) : (
+              <DoorClosed size={13} className="text-[#AEC0C1] shrink-0" aria-hidden />
+            )}
+            <span>{villageHud.gatesOpen ? 'Gates: Open' : 'Gates: Closed'}</span>
+          </button>
+        )}
+        {villageHud.physicalInnGuests.length > 0 && (
+          <button
+            type="button"
+            data-testid="watch-inn-guests-pill"
+            onClick={() => {
+              const firstGuest = villageHud.physicalInnGuests[0];
+              if (firstGuest) {
+                onFollow(`place:${Number(firstGuest.x.toFixed(1))},${Number(firstGuest.y.toFixed(1))}`);
+              }
+            }}
+            aria-label={`Focus Frontier Inn guest ${villageHud.physicalInnGuests[0].name} (${villageHud.physicalInnGuests.length} visiting)`}
+            title={`Focus ${villageHud.physicalInnGuests[0].name} at the Frontier Inn`}
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#242016]/94 border border-[#E8AD55]/55 text-[#FBE1B2] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#FFD28A]"
+          >
+            <Compass size={13} className="text-[#E8AD55] shrink-0" aria-hidden />
+            <span className="rf-nums">Inn: {villageHud.physicalInnGuests.length}</span>
+          </button>
+        )}
+        {villageHud.activeDecree && (
+          <button
+            type="button"
+            data-testid="watch-leader-decree-pill"
+            onClick={() => {
+              if (onOpenLiveDrama) onOpenLiveDrama();
+              else openPanel({ kind: 'transcript' });
+            }}
+            aria-label={`Leader Decree: ${villageHud.activeDecree.text}`}
+            title={`Leader Decree: ${villageHud.activeDecree.text}`}
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#15252E]/94 border border-[#65B5CE]/55 text-[#DCEFF5] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#98DBEC]"
+          >
+            <Crown size={13} className="text-[#98DBEC] shrink-0" aria-hidden />
+            <span className="max-w-[170px] truncate">Leader Decree · {villageHud.activeDecree.text}</span>
           </button>
         )}
         {districts.map((d) => (
@@ -971,7 +1144,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               if (d.focusTarget) onFollow(d.focusTarget);
             }}
             aria-label={`Focus ${d.label} district`}
-            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#15242B]/92 border border-[#65B5CE]/40 text-[#DCECF0] text-[11px] font-semibold shadow-sm flex items-center gap-1 transition hover:border-[#E8AD55]/60"
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#15242B]/92 border border-[#65B5CE]/40 text-[#DCECF0] text-[11px] font-semibold shadow-sm flex items-center gap-1 transition hover:border-[#E8AD55]/60"
           >
             {d.kind === 'workshop' ? (
               <Hammer size={13} className="text-[#E8AD55] shrink-0" />

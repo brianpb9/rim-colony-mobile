@@ -992,6 +992,17 @@ export interface GeopoliticsLegacy17State {
   histfigs?: DynamicHistfig[];
   worldStateFlags?: Record<string, WorldStateFlagRecord>;
   factionFavors?: Record<string, FactionFavorLedger>;
+  // Wave 13 (Track 3): Safe Surplus Autopilot Scouting cooldown & history
+  autonomousScouting?: AutonomousScoutingState;
+}
+
+export interface AutonomousScoutingState {
+  lastDispatchDay: number;
+  lastDispatchWorldDay: number;
+  activeAutonomousExpId?: string;
+  totalDispatches: number;
+  totalResolved: number;
+  recentNodes: string[];
 }
 
 type GameStateWithGeopoliticsLegacy17 = GameState & {
@@ -1234,6 +1245,41 @@ export function deserializeGeopoliticsLegacy17State(
       factionFavors: isPlainObject(parsed.factionFavors)
         ? (parsed.factionFavors as unknown as Record<string, FactionFavorLedger>)
         : {},
+      ...(isPlainObject(parsed.autonomousScouting)
+        ? {
+            autonomousScouting: {
+              lastDispatchDay:
+                typeof parsed.autonomousScouting.lastDispatchDay === 'number' &&
+                Number.isFinite(parsed.autonomousScouting.lastDispatchDay)
+                  ? Math.floor(parsed.autonomousScouting.lastDispatchDay)
+                  : -999,
+              lastDispatchWorldDay:
+                typeof parsed.autonomousScouting.lastDispatchWorldDay === 'number' &&
+                Number.isFinite(parsed.autonomousScouting.lastDispatchWorldDay)
+                  ? Math.floor(parsed.autonomousScouting.lastDispatchWorldDay)
+                  : -999,
+              ...(typeof parsed.autonomousScouting.activeAutonomousExpId === 'string' &&
+              parsed.autonomousScouting.activeAutonomousExpId.length > 0
+                ? { activeAutonomousExpId: parsed.autonomousScouting.activeAutonomousExpId }
+                : {}),
+              totalDispatches:
+                typeof parsed.autonomousScouting.totalDispatches === 'number' &&
+                Number.isFinite(parsed.autonomousScouting.totalDispatches)
+                  ? Math.max(0, Math.floor(parsed.autonomousScouting.totalDispatches))
+                  : 0,
+              totalResolved:
+                typeof parsed.autonomousScouting.totalResolved === 'number' &&
+                Number.isFinite(parsed.autonomousScouting.totalResolved)
+                  ? Math.max(0, Math.floor(parsed.autonomousScouting.totalResolved))
+                  : 0,
+              recentNodes: Array.isArray(parsed.autonomousScouting.recentNodes)
+                ? parsed.autonomousScouting.recentNodes
+                    .filter((x): x is string => typeof x === 'string')
+                    .slice(-8)
+                : [],
+            },
+          }
+        : {}),
     };
     return restored;
   } catch {
@@ -5997,4 +6043,125 @@ export function sampleMetaLegacyEncountersForNewRun(
     zeroItemDuplicationGuaranteed: true,
   };
 }
+
+// ============================================================================
+// Wave 13 (Track 3): Safe Surplus Autopilot Scouting Cooldown & Knowledge
+// ============================================================================
+
+/**
+ * Pure read-only lookup for autonomous scouting state (never lazily mutates `state`).
+ */
+export function getAutonomousScoutingState(
+  state: GameState
+): AutonomousScoutingState | undefined {
+  const s = state as GameStateWithGeopoliticsLegacy17;
+  return s.geopoliticsLegacy17?.autonomousScouting;
+}
+
+/**
+ * Checks whether at least `minCooldownDays` have elapsed on both colony day and
+ * persistent World Day since the last autonomous scout dispatch.
+ */
+export function isAutonomousScoutCooldownReady(
+  state: GameState,
+  minCooldownDays = 4
+): boolean {
+  const scoutState = getAutonomousScoutingState(state);
+  if (!scoutState || scoutState.lastDispatchDay <= -900) return true;
+  const colElapsed = (state.day ?? 1) - scoutState.lastDispatchDay;
+  const worldElapsed = getWorldDay(state) - scoutState.lastDispatchWorldDay;
+  return colElapsed >= minCooldownDays && worldElapsed >= minCooldownDays;
+}
+
+/**
+ * Persists an autonomous scout dispatch in `geopoliticsLegacy17.autonomousScouting`.
+ */
+export function recordAutonomousScoutDispatch(
+  state: GameState,
+  expeditionId: string,
+  nodeId: string
+): AutonomousScoutingState {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const existing = mod.autonomousScouting ?? {
+    lastDispatchDay: -999,
+    lastDispatchWorldDay: -999,
+    totalDispatches: 0,
+    totalResolved: 0,
+    recentNodes: [],
+  };
+  existing.lastDispatchDay = Math.max(1, Math.floor(state.day ?? 1));
+  existing.lastDispatchWorldDay = getWorldDay(state);
+  existing.activeAutonomousExpId = expeditionId;
+  existing.totalDispatches += 1;
+  if (!existing.recentNodes.includes(nodeId)) {
+    existing.recentNodes.push(nodeId);
+    if (existing.recentNodes.length > 8) {
+      existing.recentNodes = existing.recentNodes.slice(-8);
+    }
+  }
+  mod.autonomousScouting = existing;
+  return existing;
+}
+
+/**
+ * Persists autonomous expedition dilemma resolution and records compact scout
+ * map knowledge (bounded so save snapshots remain well below 120 KB).
+ */
+export function recordAutonomousScoutResolution(
+  state: GameState,
+  params: {
+    expeditionId: string;
+    nodeId: string;
+    nodeName: string;
+    scoutPawnId?: string;
+    scoutName?: string;
+    unlockedNextId?: string;
+    hazardNote?: string;
+  }
+): AutonomousScoutingState {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const existing = mod.autonomousScouting ?? {
+    lastDispatchDay: Math.max(1, Math.floor(state.day ?? 1)),
+    lastDispatchWorldDay: getWorldDay(state),
+    totalDispatches: 1,
+    totalResolved: 0,
+    recentNodes: [],
+  };
+  if (existing.activeAutonomousExpId === params.expeditionId) {
+    delete existing.activeAutonomousExpId;
+  }
+  existing.totalResolved += 1;
+  if (!existing.recentNodes.includes(params.nodeId)) {
+    existing.recentNodes.push(params.nodeId);
+    if (existing.recentNodes.length > 8) {
+      existing.recentNodes = existing.recentNodes.slice(-8);
+    }
+  }
+  mod.autonomousScouting = existing;
+
+  // Record bounded ScoutMapKnowledge if not already recorded for this site
+  if (
+    params.scoutPawnId &&
+    !mod.scoutKnowledge.some((k) => k.siteId === params.nodeId)
+  ) {
+    mod.scoutKnowledge.push({
+      id: nextId(mod, 'scout_know'),
+      scoutPawnId: params.scoutPawnId,
+      scoutName: params.scoutName ?? 'Scout',
+      siteId: params.nodeId,
+      siteName: params.nodeName,
+      learnedWorldDay: getWorldDay(state),
+      routeClarity: 85,
+      hazardNotes: params.hazardNote ? [params.hazardNote.slice(0, 90)] : [],
+      sharedWithPawnIds: [],
+      unlockedFollowUpSiteIds: params.unlockedNextId ? [params.unlockedNextId] : [],
+    });
+    if (mod.scoutKnowledge.length > 12) {
+      mod.scoutKnowledge = mod.scoutKnowledge.slice(-12);
+    }
+  }
+
+  return existing;
+}
+
 

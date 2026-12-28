@@ -5,9 +5,24 @@ import { DAYS_PER_SEASON, SECONDS_PER_DAY, STRUCTURES } from '../constants';
 import { getAmbientTemperature, getColonyPower } from '../engine';
 import { announce } from '../world/campNews';
 import type { FactionId, GameState, Pawn, ResourceType, SkillKey } from '../types';
-import { canPair } from './bonds';
+import { canPair, getPersonalityVectors } from './bonds';
 import { computeAgeProgression } from './familyGenerations';
-import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from './social';
+import {
+  addPawnMemory,
+  adjustRelation,
+  applyPawnStress,
+  getPawnPsychology,
+  getRelation,
+  setSpeechBubble,
+} from './social';
+import {
+  applyDailyColonyEdictEffects,
+  getActiveEdictModifiers,
+  getSocietyLegacy16State,
+  recordInterHouseholdContact,
+  registerHousehold,
+  type ColonyEdictId,
+} from './societyLegacy16';
 
 // ============================================================================
 // v1.6.0 Civic Politics & Institutional Social Systems
@@ -387,6 +402,7 @@ export interface PrivateEnterprise {
   id: string;
   name: string;
   kind: EnterpriseKind;
+  venueType?: 'tavern_bar' | 'hearth_cafe';
   proprietorId: string;
   proprietorName: string;
   roomId?: number;
@@ -518,6 +534,60 @@ export interface LifeStageActionValidation {
 }
 
 // ----------------------------------------------------------------------------
+// 5C. Scheduled Frontier Festivals & Organic Private Enterprise Life (Wave 13)
+// ----------------------------------------------------------------------------
+
+export type ColonyFestivalKind =
+  | 'harvest_feast'
+  | 'victory_toast'
+  | 'winter_hearth'
+  | 'founding_day';
+
+export const FESTIVAL_COOLDOWN_DAYS = 5;
+
+export interface ColonyFestivalRecord {
+  id: string;
+  day: number;
+  kind: ColonyFestivalKind;
+  title: string;
+  mealsSpent: number;
+  participantIds: string[];
+  contactsRecorded: number;
+  stressReducedTotal: number;
+  moodBonusApplied: number;
+  edictsApplied: ColonyEdictId[];
+}
+
+export interface ColonyFestivalEligibility {
+  allowed: boolean;
+  reason: string;
+  mealCost: number;
+  requiredMealReserve: number;
+  availableMeals: number;
+  cooldownRemainingDays: number;
+  emergencyBlockers: string[];
+  participantCount: number;
+}
+
+export interface TriggerColonyFestivalResult {
+  ok: boolean;
+  reason: string;
+  eligibility: ColonyFestivalEligibility;
+  festival?: ColonyFestivalRecord;
+}
+
+export interface OrganicEnterpriseStepResult {
+  skipped: boolean;
+  reason: string;
+  openedEnterprises: PrivateEnterprise[];
+  restockedCount: number;
+  craftedUnits: number;
+  patronsServed: number;
+  silverTransferred: number;
+  festivalTriggered?: ColonyFestivalRecord;
+}
+
+// ----------------------------------------------------------------------------
 // Persistent Root State & Serialization
 // ----------------------------------------------------------------------------
 
@@ -540,6 +610,10 @@ export interface CivicPolitics16State {
   knowledgeLedger: Record<SkillKey, InstitutionalSkillState>;
   lifeStageRecords: Record<string, CalendarLifeStageRecord>;
   lifeStageTransitions: LifeStageTransitionEvent[];
+  lastOrganicEnterpriseDay?: number;
+  lastFestivalDay?: number;
+  lastVictoryToastRaidersDefeated?: number;
+  festivalHistory?: ColonyFestivalRecord[];
 }
 
 type GameStateWithCivicPolitics16 = GameState & {
@@ -581,6 +655,7 @@ export function createCivicPolitics16State(): CivicPolitics16State {
     knowledgeLedger: createEmptyKnowledgeLedger(),
     lifeStageRecords: {},
     lifeStageTransitions: [],
+    festivalHistory: [],
   };
 }
 
@@ -2288,10 +2363,11 @@ export function computeColonyReserveFloor(
     1,
     state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length
   );
+  const edictMods = getActiveEdictModifiers(state);
   return {
     wood: override?.wood ?? 25,
     raw_food: override?.raw_food ?? livingCount * 4,
-    meal: override?.meal ?? livingCount * 3,
+    meal: override?.meal ?? livingCount * (3 + edictMods.extraMealReservePerColonist),
     steel: override?.steel ?? 20,
     medicine: override?.medicine ?? Math.max(4, livingCount),
   };
@@ -2324,6 +2400,7 @@ export function openPrivateEnterprise(
     proprietorId: string;
     name: string;
     kind: EnterpriseKind;
+    venueType?: 'tavern_bar' | 'hearth_cafe';
     location: { x: number; y: number };
     startingSilver?: number;
     roomId?: number;
@@ -2346,6 +2423,7 @@ export function openPrivateEnterprise(
     id: nextId(store, 'shop'),
     name: input.name,
     kind: input.kind,
+    ...(input.venueType ? { venueType: input.venueType } : {}),
     proprietorId: proprietor.id,
     proprietorName: proprietor.name,
     roomId: input.roomId,
@@ -2619,7 +2697,8 @@ export function serveEnterprisePatron(
     enterprise.lastOperatedDay = state.day;
     enterprise.reputation = clamp(enterprise.reputation + 2, 0, 100);
 
-    patron.joy = clamp((patron.joy ?? 60) + recipe.joyGain, 0, 100);
+    const joyBonus = enterprise.kind === 'tavern' ? getActiveEdictModifiers(state).tavernJoyBonus : 0;
+    patron.joy = clamp((patron.joy ?? 60) + recipe.joyGain + joyBonus, 0, 100);
     patron.mood = clamp(patron.mood + recipe.moodGain, 0, 100);
     patron.social = clamp((patron.social ?? 60) + recipe.socialGain, 0, 100);
     adjustRelation(state, patron.id, proprietor.id, 4, true);
@@ -2678,7 +2757,8 @@ export function serveEnterprisePatron(
   };
   store.patronageDebts.push(debt);
 
-  patron.joy = clamp((patron.joy ?? 60) + recipe.joyGain, 0, 100);
+  const tabJoyBonus = enterprise.kind === 'tavern' ? getActiveEdictModifiers(state).tavernJoyBonus : 0;
+  patron.joy = clamp((patron.joy ?? 60) + recipe.joyGain + tabJoyBonus, 0, 100);
   patron.mood = clamp(patron.mood + recipe.moodGain, 0, 100);
   patron.social = clamp((patron.social ?? 60) + recipe.socialGain, 0, 100);
   adjustRelation(state, patron.id, proprietor.id, 5, true);
@@ -2850,7 +2930,9 @@ export function evaluateInstitutionalKnowledge(
 }
 
 export function getCraftResearchSpeedMultiplier(state: GameState, skill: SkillKey): number {
-  return evaluateInstitutionalKnowledge(state, skill).craftResearchSpeedMultiplier;
+  const base = evaluateInstitutionalKnowledge(state, skill).craftResearchSpeedMultiplier;
+  const edictMult = getActiveEdictModifiers(state).craftSpeedMult;
+  return edictMult === 1 ? base : Number((base * edictMult).toFixed(4));
 }
 
 export function startApprenticeship(
@@ -3340,6 +3422,9 @@ export function advanceCalendarLifeStages(
   }
 
   enforceLifeStageGuardrails(state);
+  if (daysElapsed == null && state.day >= 4) {
+    stepOrganicEnterprisesAndFestivals(state);
+  }
   return newTransitions;
 }
 
@@ -3374,6 +3459,626 @@ export function enforceLifeStageGuardrails(state: GameState): string[] {
   }
 
   return corrections;
+}
+
+// ============================================================================
+// 5C. Organic Private Tavern/Cafe Enterprises & Scheduled Frontier Festivals
+// ============================================================================
+
+const FESTIVAL_META: Record<
+  ColonyFestivalKind,
+  { title: string; thoughtLabel: string; newsLine: string }
+> = {
+  harvest_feast: {
+    title: 'Harvest Feast',
+    thoughtLabel: 'Harvest Feast celebration',
+    newsLine: 'shared a warm Harvest Feast around the hearth tables',
+  },
+  victory_toast: {
+    title: 'Victory Toast',
+    thoughtLabel: 'Victory Toast celebration',
+    newsLine: 'raised mugs in a Victory Toast after defending the frontier',
+  },
+  winter_hearth: {
+    title: 'Winter Hearth Festival',
+    thoughtLabel: 'Winter Hearth celebration',
+    newsLine: 'gathered around the Winter Hearth to share broth and stories',
+  },
+  founding_day: {
+    title: 'Founding Day Jubilee',
+    thoughtLabel: 'Founding Day celebration',
+    newsLine: 'celebrated Founding Day with lanterns, bread, and frontier songs',
+  },
+};
+
+function detectColonyEmergencies(state: GameState): string[] {
+  const blockers: string[] = [];
+  const activeRaider = state.pawns.some(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed
+  );
+  if (activeRaider) blockers.push('active_raid');
+  if (state.pendingRaidNegotiation) blockers.push('pending_raid_negotiation');
+
+  let hasFire = false;
+  if (Array.isArray(state.tiles)) {
+    for (let y = 0; y < state.tiles.length && !hasFire; y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < row.length; x++) {
+        if ((row[x]?.fire ?? 0) > 0.05) {
+          hasFire = true;
+          break;
+        }
+      }
+    }
+  }
+  if (hasFire) blockers.push('active_fire');
+
+  const medicalEmergency = state.pawns.some(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      isAtCamp(p) &&
+      (p.downed || p.bleeding > 0.25)
+  );
+  if (medicalEmergency) blockers.push('medical_emergency');
+
+  return blockers;
+}
+
+export function isColonyFestivalDay(state: GameState): boolean {
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  return Boolean(raw && raw.lastFestivalDay === state.day);
+}
+
+/**
+ * Returns the effective work output multiplier for festival-charter tradeoffs:
+ * 0.92 (-8%) on active festival days when `festival_charter` is enacted, else 1.0.
+ */
+export function getEffectiveFestivalWorkMultiplier(state: GameState): number {
+  if (!isColonyFestivalDay(state)) return 1.0;
+  return getActiveEdictModifiers(state).festivalDayWorkOutputMult;
+}
+
+export function canHoldColonyFestival(
+  state: GameState,
+  _kind?: ColonyFestivalKind
+): ColonyFestivalEligibility {
+  const participants = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && isAtCamp(p)
+  );
+  const pop = participants.length;
+  const mods = getActiveEdictModifiers(state);
+  const baseMealCost = Math.max(2, Math.floor(pop * 0.75));
+  const mealCost = Math.max(2, Math.floor(baseMealCost * mods.festivalCostMult));
+  const requiredMealReserve = pop * (2 + mods.extraMealReservePerColonist);
+  const availableMeals = Math.floor(state.resources.meal ?? 0);
+
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const cooldownRemainingDays =
+    raw?.lastFestivalDay != null
+      ? Math.max(0, FESTIVAL_COOLDOWN_DAYS - (state.day - raw.lastFestivalDay))
+      : 0;
+
+  const emergencyBlockers = detectColonyEmergencies(state);
+
+  if (pop < 1) {
+    return {
+      allowed: false,
+      reason: 'no_colonists_at_camp',
+      mealCost,
+      requiredMealReserve,
+      availableMeals,
+      cooldownRemainingDays,
+      emergencyBlockers,
+      participantCount: pop,
+    };
+  }
+  if (emergencyBlockers.length > 0) {
+    return {
+      allowed: false,
+      reason: `emergency_active:${emergencyBlockers.join(',')}`,
+      mealCost,
+      requiredMealReserve,
+      availableMeals,
+      cooldownRemainingDays,
+      emergencyBlockers,
+      participantCount: pop,
+    };
+  }
+  if (cooldownRemainingDays > 0) {
+    return {
+      allowed: false,
+      reason: `festival_cooldown_active:${cooldownRemainingDays}d`,
+      mealCost,
+      requiredMealReserve,
+      availableMeals,
+      cooldownRemainingDays,
+      emergencyBlockers,
+      participantCount: pop,
+    };
+  }
+  if (availableMeals - mealCost < requiredMealReserve) {
+    return {
+      allowed: false,
+      reason: `insufficient_meal_surplus:have_${availableMeals}_need_${mealCost + requiredMealReserve}`,
+      mealCost,
+      requiredMealReserve,
+      availableMeals,
+      cooldownRemainingDays,
+      emergencyBlockers,
+      participantCount: pop,
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: 'eligible',
+    mealCost,
+    requiredMealReserve,
+    availableMeals,
+    cooldownRemainingDays: 0,
+    emergencyBlockers: [],
+    participantCount: pop,
+  };
+}
+
+function resolveParticipantHouseholdIds(state: GameState, participants: Pawn[]): string[] {
+  const society = getSocietyLegacy16State(state);
+  const participantSet = new Set(participants.map((p) => p.id));
+  const coveredPawns = new Set<string>();
+  const houseIds: string[] = [];
+
+  for (const house of Object.values(society.households)) {
+    const presentMembers = house.memberIds.filter((id) => participantSet.has(id));
+    if (presentMembers.length > 0) {
+      houseIds.push(house.householdId);
+      for (const id of presentMembers) coveredPawns.add(id);
+    }
+  }
+
+  // Ensure at least two participating households exist so inter-household festival
+  // contact genuinely fires even before manual household registration.
+  if (houseIds.length < 2 && participants.length >= 2) {
+    const uncovered = participants
+      .filter((p) => !coveredPawns.has(p.id))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    for (const pawn of uncovered) {
+      if (houseIds.length >= 4) break;
+      const householdId = `hearth_${pawn.id}`;
+      if (!society.households[householdId]) {
+        const res = registerHousehold(state, {
+          householdId,
+          name: `${pawn.name.split(/\s+/)[0] || pawn.name} Hearth`,
+          origin: 'founders',
+          memberIds: [pawn.id],
+        });
+        if (res.ok && res.household) {
+          houseIds.push(res.household.householdId);
+          coveredPawns.add(pawn.id);
+        }
+      } else {
+        houseIds.push(householdId);
+        coveredPawns.add(pawn.id);
+      }
+    }
+  }
+
+  return Array.from(new Set(houseIds));
+}
+
+export function triggerColonyFestival(
+  state: GameState,
+  kind: ColonyFestivalKind
+): TriggerColonyFestivalResult {
+  const eligibility = canHoldColonyFestival(state, kind);
+  if (!eligibility.allowed) {
+    return {
+      ok: false,
+      reason: eligibility.reason,
+      eligibility,
+    };
+  }
+
+  const participants = state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const mods = getActiveEdictModifiers(state);
+  const meta = FESTIVAL_META[kind];
+  const store = getCivicPolitics16State(state);
+  const recordId = nextId(store, 'fest');
+
+  // Consume real surplus meals (never free!)
+  state.resources.meal = Math.max(0, state.resources.meal - eligibility.mealCost);
+
+  const moodBonus = 10 + mods.festivalMoodBonus;
+  const stressRelief = 22 + mods.festivalStressReliefBonus;
+  const bondGain = 4 + mods.festivalBondGainBonus;
+
+  let stressReducedTotal = 0;
+  for (const pawn of participants) {
+    upsertThought(
+      pawn,
+      'colony_festival',
+      meta.thoughtLabel,
+      moodBonus,
+      SECONDS_PER_DAY * 2,
+      state.gameTime
+    );
+    pawn.mood = clamp(pawn.mood + moodBonus, 0, 100);
+    pawn.joy = clamp((pawn.joy ?? 60) + 12, 0, 100);
+    pawn.social = clamp((pawn.social ?? 60) + 10, 0, 100);
+
+    const psych = getPawnPsychology(pawn);
+    const beforeStress = psych.stress;
+    applyPawnStress(state, pawn, -stressRelief, `${meta.title} celebration`);
+    stressReducedTotal += Math.max(0, beforeStress - psych.stress);
+
+    setSpeechBubble(pawn, '🥂', state.gameTime, 5.5, '🥂 To the frontier!');
+    addPawnMemory(state, pawn, {
+      kind: 'feast',
+      eventId: recordId,
+      moodDelta: moodBonus,
+      summary: `Celebrated ${meta.title} on Day ${state.day} (-${eligibility.mealCost} meals).`,
+    });
+  }
+
+  // Record authentic inter-household cultural mingling via societyLegacy16
+  let contactsRecorded = 0;
+  const houseIds = resolveParticipantHouseholdIds(state, participants);
+  for (let i = 0; i < houseIds.length && contactsRecorded < 6; i++) {
+    for (let j = i + 1; j < houseIds.length && contactsRecorded < 6; j++) {
+      const contact = recordInterHouseholdContact(state, houseIds[i], houseIds[j], 'festival');
+      if (contact.ok) contactsRecorded += 1;
+    }
+  }
+
+  // Strengthen interpersonal bonds between participating colonists
+  let bondPairs = 0;
+  for (let i = 0; i < participants.length && bondPairs < 8; i++) {
+    for (let j = i + 1; j < participants.length && bondPairs < 8; j++) {
+      adjustRelation(state, participants[i].id, participants[j].id, bondGain, true);
+      bondPairs += 1;
+    }
+  }
+
+  const record: ColonyFestivalRecord = {
+    id: recordId,
+    day: state.day,
+    kind,
+    title: meta.title,
+    mealsSpent: eligibility.mealCost,
+    participantIds: participants.map((p) => p.id),
+    contactsRecorded,
+    stressReducedTotal,
+    moodBonusApplied: moodBonus,
+    edictsApplied: [...mods.activeEdicts],
+  };
+
+  store.lastFestivalDay = state.day;
+  if (!Array.isArray(store.festivalHistory)) store.festivalHistory = [];
+  store.festivalHistory.push(record);
+  if (store.festivalHistory.length > 8) {
+    store.festivalHistory.splice(0, store.festivalHistory.length - 8);
+  }
+
+  const host = participants[0];
+  if (host) {
+    announce(state, {
+      actor: host,
+      category: 'house',
+      title: `${meta.title} Held`,
+      text: `${participants.length} colonists ${meta.newsLine} (-${eligibility.mealCost} meals, +${moodBonus} mood, -${stressRelief} stress).`,
+      plan: record.id,
+    });
+  }
+
+  return {
+    ok: true,
+    reason: `${meta.title} celebrated (-${eligibility.mealCost} meals).`,
+    eligibility,
+    festival: record,
+  };
+}
+
+function findBuiltSocialVenues(
+  state: GameState
+): Partial<Record<'tavern_bar' | 'hearth_cafe', { x: number; y: number }>> {
+  const found: Partial<Record<'tavern_bar' | 'hearth_cafe', { x: number; y: number }>> = {};
+  if (!Array.isArray(state.tiles)) return found;
+  for (let y = 0; y < state.tiles.length; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < row.length; x++) {
+      const st = row[x]?.structure?.type;
+      if (st === 'tavern_bar' && !found.tavern_bar) {
+        found.tavern_bar = { x, y };
+      } else if (st === 'hearth_cafe' && !found.hearth_cafe) {
+        found.hearth_cafe = { x, y };
+      }
+      if (found.tavern_bar && found.hearth_cafe) return found;
+    }
+  }
+  return found;
+}
+
+function scoreEnterpriseProprietor(
+  state: GameState,
+  pawn: Pawn,
+  alreadyOwnsEnterprise: boolean
+): number {
+  const vec = getPersonalityVectors(pawn);
+  const cookingScore = (pawn.skills?.cooking ?? 0) * 10;
+  const sociabilityScore = Math.max(0, Math.round((vec.sociability + 50) * 0.2));
+  const cookRoleBonus = pawn.roles?.cook ? 8 : 0;
+  const traitBonus =
+    pawn.trait === 'Social' || pawn.trait === 'Kind' || pawn.trait === 'Optimist' ? 6 : 0;
+  const silverBonus = getPatronSilver(state, pawn.id) >= 8 ? 12 : 0;
+  const diversityPenalty = alreadyOwnsEnterprise ? -40 : 0;
+  return cookingScore + sociabilityScore + cookRoleBonus + traitBonus + silverBonus + diversityPenalty;
+}
+
+function formatOrganicEnterpriseName(
+  proprietorName: string,
+  venueType: 'tavern_bar' | 'hearth_cafe'
+): string {
+  const first = proprietorName.trim().split(/\s+/)[0] || proprietorName;
+  return venueType === 'tavern_bar'
+    ? `${first}'s Lantern Tavern`
+    : `${first}'s Hearth Bakery`;
+}
+
+/**
+ * Daily/periodic autonomous runner for:
+ * 1. Ongoing Colony Edict tradeoffs (strict idempotent day-guard)
+ * 2. Organic opening of colonist-owned Tavern / Hearth Cafe enterprises (day >= 4, surplus meals >= pop * 3)
+ * 3. Surplus restocking, crafting, and real-silver patron service (strict silver conservation: ZERO minting!)
+ * 4. Scheduled Frontier Festivals when a social venue or Festival Charter is active & reserves allow
+ */
+export function stepOrganicEnterprisesAndFestivals(
+  state: GameState,
+  options?: { force?: boolean; allowAutoFestival?: boolean }
+): OrganicEnterpriseStepResult {
+  // Always respect daily edict tradeoffs (no-op & zero allocation if no edicts enacted)
+  applyDailyColonyEdictEffects(state);
+
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  if (!options?.force && raw?.lastOrganicEnterpriseDay === state.day) {
+    return {
+      skipped: true,
+      reason: 'already_stepped_today',
+      openedEnterprises: [],
+      restockedCount: 0,
+      craftedUnits: 0,
+      patronsServed: 0,
+      silverTransferred: 0,
+    };
+  }
+
+  const venues = findBuiltSocialVenues(state);
+  const hasVenue = Boolean(venues.tavern_bar || venues.hearth_cafe);
+  const hasActiveEnterprise = Boolean(raw?.enterprises?.some((e) => e.active));
+  const edictMods = getActiveEdictModifiers(state);
+  const hasFestivalCharter = edictMods.activeEdicts.includes('festival_charter');
+
+  if (state.day < 4 && !hasActiveEnterprise) {
+    return {
+      skipped: true,
+      reason: 'early_days_guard',
+      openedEnterprises: [],
+      restockedCount: 0,
+      craftedUnits: 0,
+      patronsServed: 0,
+      silverTransferred: 0,
+    };
+  }
+
+  if (!hasVenue && !hasActiveEnterprise && !hasFestivalCharter) {
+    return {
+      skipped: true,
+      reason: 'no_social_venue_or_enterprise',
+      openedEnterprises: [],
+      restockedCount: 0,
+      craftedUnits: 0,
+      patronsServed: 0,
+      silverTransferred: 0,
+    };
+  }
+
+  const store = getCivicPolitics16State(state);
+  const livingAtCamp = state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const pop = livingAtCamp.length;
+
+  const openedEnterprises: PrivateEnterprise[] = [];
+  let restockedCount = 0;
+  let craftedUnits = 0;
+  let patronsServed = 0;
+  let silverTransferred = 0;
+
+  // 1. Organic opening of Tavern / Hearth Cafe enterprises (day >= 4, surplus meals >= pop * 3)
+  if (state.day >= 4 && pop >= 1 && Math.floor(state.resources.meal ?? 0) >= pop * 3) {
+    const eligibleAdults = livingAtCamp.filter((p) => getLifeStageBoundaries(p).canHoldCivicOffice);
+
+    for (const venueType of ['tavern_bar', 'hearth_cafe'] as const) {
+      const loc = venues[venueType];
+      if (!loc || eligibleAdults.length === 0) continue;
+
+      const hasKind = store.enterprises.some((e) => {
+        if (!e.active) return false;
+        if (venueType === 'hearth_cafe') return e.venueType === 'hearth_cafe';
+        return e.venueType === 'tavern_bar' || (!e.venueType && e.kind === 'tavern');
+      });
+      if (hasKind) continue;
+
+      const ownedIds = new Set(store.enterprises.filter((e) => e.active).map((e) => e.proprietorId));
+      const ranked = eligibleAdults
+        .slice()
+        .sort(
+          (a, b) =>
+            scoreEnterpriseProprietor(state, b, ownedIds.has(b.id)) -
+              scoreEnterpriseProprietor(state, a, ownedIds.has(a.id)) ||
+            a.id.localeCompare(b.id)
+        );
+      const proprietor = ranked[0];
+      if (!proprietor) continue;
+
+      // Strict silver conservation: fund startup capital from proprietor's real purse
+      // and/or modest colony charter surplus (above 20Ag treasury reserve). NEVER mint silver!
+      const targetCapital = 18;
+      const minCapital = 8;
+      const purse = getPatronSilver(state, proprietor.id);
+      const fromPurse = Math.min(targetCapital, purse);
+      const treasurySurplus = Math.max(0, Math.floor(state.resources.silver ?? 0) - 20);
+      const fromCharter = Math.min(targetCapital - fromPurse, treasurySurplus);
+      const startupCapital = fromPurse + fromCharter;
+
+      if (startupCapital < minCapital) continue;
+
+      if (fromPurse > 0) adjustPatronSilver(state, proprietor.id, -fromPurse);
+      if (fromCharter > 0) state.resources.silver = Math.max(0, state.resources.silver - fromCharter);
+
+      const opened = openPrivateEnterprise(state, {
+        proprietorId: proprietor.id,
+        name: formatOrganicEnterpriseName(proprietor.name, venueType),
+        kind: 'tavern',
+        venueType,
+        location: loc,
+        startingSilver: startupCapital,
+      });
+      if (opened.ok && opened.enterprise) {
+        openedEnterprises.push(opened.enterprise);
+        silverTransferred += startupCapital;
+        setSpeechBubble(proprietor, '🏮', state.gameTime, 4.5, `${opened.enterprise.name} is open!`);
+      } else {
+        // Roll back any deducted capital if opening unexpectedly failed
+        if (fromPurse > 0) adjustPatronSilver(state, proprietor.id, fromPurse);
+        if (fromCharter > 0) state.resources.silver += fromCharter;
+      }
+    }
+  }
+
+  // 2. Organic daily restocking, crafting & real-silver patron service
+  const potentialPatrons = state.pawns
+    .filter(
+      (p) =>
+        !p.dead &&
+        !p.downed &&
+        isAtCamp(p) &&
+        (p.faction === 'colony' || p.faction === 'visitor' || p.faction === 'trader')
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  for (const ent of store.enterprises) {
+    if (!ent.active) continue;
+    const cap = checkOwnerCapability(state, ent.proprietorId);
+    if (!cap.capable) continue;
+
+    const good: EnterpriseGoodKind =
+      ent.venueType === 'hearth_cafe'
+        ? 'hearth_supper'
+        : ent.kind === 'workshop_shop'
+          ? 'crafted_tool'
+          : ent.kind === 'herbal_stall'
+            ? 'herbal_tonic'
+            : 'spiced_brew';
+    const recipe = ENTERPRISE_RECIPES[good];
+
+    // Restock private ingredients strictly from colony surplus (silver -> colony treasury)
+    if ((ent.stock[good] ?? 0) < 2) {
+      const req: Partial<Record<EnterpriseIngredientKey, number>> = {};
+      for (const [ingKey, perBatch] of Object.entries(recipe.ingredients) as Array<
+        [EnterpriseIngredientKey, number]
+      >) {
+        const deficit = Math.max(0, perBatch * 2 - (ent.ingredients[ingKey] ?? 0));
+        if (deficit > 0) req[ingKey] = deficit;
+      }
+      if (Object.keys(req).length > 0) {
+        const restock = restockEnterpriseFromSurplus(state, ent.id, req);
+        if (restock.ok) {
+          restockedCount += 1;
+          silverTransferred += restock.silverPaidToColony;
+        }
+      }
+
+      // Craft up to 2 batches using owned private ingredients
+      let craftable = 2;
+      for (const [ingKey, perBatch] of Object.entries(recipe.ingredients) as Array<
+        [EnterpriseIngredientKey, number]
+      >) {
+        craftable = Math.min(craftable, Math.floor((ent.ingredients[ingKey] ?? 0) / perBatch));
+      }
+      if (craftable > 0 && ent.toolsDurability >= 15) {
+        const produced = produceEnterpriseStock(state, ent.id, good, craftable);
+        if (produced.ok) craftedUnits += produced.produced;
+      }
+    }
+
+    // Serve up to 2 paying patrons with real private silver (strict conservation, cash only)
+    let servedHere = 0;
+    for (const patron of potentialPatrons) {
+      if (servedHere >= 2 || (ent.stock[good] ?? 0) < 1) break;
+      if (patron.id === ent.proprietorId) continue;
+      if (recipe.adultOnly && !getLifeStageBoundaries(patron).canRomanceOrMarry) continue;
+      if (getPatronSilver(state, patron.id) < recipe.defaultPriceSilver) continue;
+
+      const sale = serveEnterprisePatron(state, ent.id, patron.id, good, { allowTab: false });
+      if (sale.ok) {
+        servedHere += 1;
+        patronsServed += 1;
+        silverTransferred += sale.silverPaid;
+      }
+    }
+  }
+
+  // 3. Organic scheduled frontier festivals (only when social venue or Festival Charter is active)
+  let festivalTriggered: ColonyFestivalRecord | undefined;
+  if (options?.allowAutoFestival !== false && (hasVenue || hasFestivalCharter)) {
+    const elig = canHoldColonyFestival(state);
+    if (elig.allowed) {
+      const defeated = state.stats?.raidersDefeated ?? 0;
+      const prevDefeated = store.lastVictoryToastRaidersDefeated ?? 0;
+      const dayInSeason = ((Math.max(1, state.day) - 1) % DAYS_PER_SEASON) + 1;
+
+      let scheduledKind: ColonyFestivalKind | null = null;
+      if (defeated > prevDefeated) {
+        scheduledKind = 'victory_toast';
+      } else if (state.season === 'autumn' && dayInSeason === DAYS_PER_SEASON) {
+        scheduledKind = 'harvest_feast';
+      } else if (state.season === 'winter' && dayInSeason === Math.ceil(DAYS_PER_SEASON / 2)) {
+        scheduledKind = 'winter_hearth';
+      } else if (state.day >= 12 && state.day % 12 === 0) {
+        scheduledKind = 'founding_day';
+      }
+
+      if (scheduledKind) {
+        const fest = triggerColonyFestival(state, scheduledKind);
+        if (fest.ok && fest.festival) {
+          festivalTriggered = fest.festival;
+          if (scheduledKind === 'victory_toast') {
+            store.lastVictoryToastRaidersDefeated = defeated;
+          }
+        }
+      }
+    }
+  }
+
+  store.lastOrganicEnterpriseDay = state.day;
+  if (store.enterpriseLedger.length > 48) {
+    store.enterpriseLedger.splice(0, store.enterpriseLedger.length - 48);
+  }
+
+  return {
+    skipped: false,
+    reason: 'stepped',
+    openedEnterprises,
+    restockedCount,
+    craftedUnits,
+    patronsServed,
+    silverTransferred,
+    festivalTriggered,
+  };
 }
 
 // ============================================================================
@@ -3483,6 +4188,9 @@ export function deserializeCivicPolitics16(raw: unknown): CivicPolitics16State {
       .filter((e): e is PrivateEnterprise => !!e && typeof e.id === 'string' && typeof e.proprietorId === 'string')
       .map((e) => ({
         ...e,
+        ...(e.venueType === 'tavern_bar' || e.venueType === 'hearth_cafe'
+          ? { venueType: e.venueType }
+          : { venueType: undefined }),
         location: { x: Math.floor(e.location?.x ?? 0), y: Math.floor(e.location?.y ?? 0) },
         toolsDurability: clamp(Number(e.toolsDurability ?? 100), 0, 100),
         privateSilver: wholeNonNeg(e.privateSilver),
@@ -3566,6 +4274,52 @@ export function deserializeCivicPolitics16(raw: unknown): CivicPolitics16State {
     out.lifeStageTransitions = obj.lifeStageTransitions
       .filter((t): t is LifeStageTransitionEvent => !!t && typeof t.id === 'string' && typeof t.pawnId === 'string')
       .map((t) => ({ ...t }));
+  }
+
+  if (typeof obj.lastOrganicEnterpriseDay === 'number' && Number.isFinite(obj.lastOrganicEnterpriseDay)) {
+    out.lastOrganicEnterpriseDay = wholeNonNeg(obj.lastOrganicEnterpriseDay);
+  }
+  if (typeof obj.lastFestivalDay === 'number' && Number.isFinite(obj.lastFestivalDay)) {
+    out.lastFestivalDay = wholeNonNeg(obj.lastFestivalDay);
+  }
+  if (
+    typeof obj.lastVictoryToastRaidersDefeated === 'number' &&
+    Number.isFinite(obj.lastVictoryToastRaidersDefeated)
+  ) {
+    out.lastVictoryToastRaidersDefeated = wholeNonNeg(obj.lastVictoryToastRaidersDefeated);
+  }
+  if (Array.isArray(obj.festivalHistory)) {
+    const validKinds = new Set<ColonyFestivalKind>([
+      'harvest_feast',
+      'victory_toast',
+      'winter_hearth',
+      'founding_day',
+    ]);
+    out.festivalHistory = obj.festivalHistory
+      .filter(
+        (f): f is ColonyFestivalRecord =>
+          !!f &&
+          typeof f.id === 'string' &&
+          typeof f.kind === 'string' &&
+          validKinds.has(f.kind as ColonyFestivalKind)
+      )
+      .slice(-8)
+      .map((f) => ({
+        id: f.id,
+        day: wholeNonNeg(f.day),
+        kind: f.kind,
+        title: typeof f.title === 'string' ? f.title : FESTIVAL_META[f.kind].title,
+        mealsSpent: wholeNonNeg(f.mealsSpent),
+        participantIds: Array.isArray(f.participantIds)
+          ? f.participantIds.filter((id): id is string => typeof id === 'string').slice(0, 24)
+          : [],
+        contactsRecorded: wholeNonNeg(f.contactsRecorded),
+        stressReducedTotal: wholeNonNeg(f.stressReducedTotal),
+        moodBonusApplied: wholeNonNeg(f.moodBonusApplied),
+        edictsApplied: Array.isArray(f.edictsApplied)
+          ? (f.edictsApplied.filter((id): id is ColonyEdictId => typeof id === 'string').slice(0, 2))
+          : [],
+      }));
   }
 
   return out;

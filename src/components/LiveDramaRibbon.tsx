@@ -295,6 +295,7 @@ function collectAiMindEntries(
   const directives: ActiveCivDirectivesView | null = getCivDirectives(state);
   if (directives) {
     let headline = 'Leader · Strategy: Colony directive active';
+    let speechUsedInHeadline = false;
     if (directives.districtFocus) {
       headline = `Leader · Strategy: Focus ${DISTRICT_FOCUS_LABELS[directives.districtFocus]}`;
     } else if (directives.lastQuota) {
@@ -304,9 +305,15 @@ function collectAiMindEntries(
           : `Leader · Quota: Boost ${directives.lastQuota.id}`;
     } else if (directives.moralePlan) {
       headline = `Leader · Morale: Send crew to ${MORALE_VENUE_LABELS[directives.moralePlan.venue]}`;
+    } else if (directives.lastLeaderSpeech) {
+      headline = `Leader · Decree: "${directives.lastLeaderSpeech}"`;
+      speechUsedInHeadline = true;
     }
 
     const detailParts: string[] = [];
+    if (directives.lastLeaderSpeech && !speechUsedInHeadline) {
+      detailParts.push(`"${directives.lastLeaderSpeech}"`);
+    }
     if (directives.strategicNote) detailParts.push(directives.strategicNote);
     if (directives.lastQuota && directives.districtFocus) {
       detailParts.push(
@@ -419,6 +426,38 @@ function collectAiMindEntries(
       simTime: ev.sim,
       ...target,
       source: 'living_ai',
+    });
+  }
+
+  // 4. Wave 12 Leader & Crew map proclamations (living events with action === 'council_speech')
+  const councilSpeeches = livingEvents
+    .filter((e) => e.action === 'council_speech' && Boolean(e.text?.trim()))
+    .slice(-4);
+  for (const ev of councilSpeeches) {
+    const actorName = resolveName(map, ev.actor, 'Council');
+    const isCrewSpeech =
+      Boolean(ev.plan && /crew/i.test(ev.plan)) ||
+      /\bcrew\b/i.test(ev.choice ?? '') ||
+      /\bcalled out\b/i.test(ev.text);
+    const badge = isCrewSpeech ? 'Crew' : 'Decree';
+    const rolePrefix = isCrewSpeech ? 'Crew' : 'Leader';
+    const safeSpeech = sanitizeLiveDramaText(ev.text, 84);
+    if (!safeSpeech) continue;
+    const headline = safeSpeech.toLowerCase().startsWith(actorName.toLowerCase())
+      ? `${rolePrefix} · ${safeSpeech}`
+      : `${rolePrefix} · ${actorName}: ${safeSpeech}`;
+    const target = resolveTarget(state, map, ev.actor, ev.x, ev.y);
+    out.push({
+      id: `ai-speech-${ev.id}`,
+      category: 'ai',
+      badge,
+      headline: sanitizeLiveDramaText(headline, 92),
+      detail: sanitizeLiveDramaText(ev.why || 'Live council proclamation on the colony map.', 130),
+      tone: 'info',
+      day: simTimeToDay(state, ev.sim),
+      simTime: ev.sim,
+      ...target,
+      source: 'council_speech',
     });
   }
 }
@@ -692,6 +731,7 @@ function collectDramaEntries(
   const livingEvents: LivingEvent[] = state.living?.events ?? [];
   const socialLiving = livingEvents
     .filter((e) => {
+      if (e.action === 'council_speech') return false;
       if (e.kind === 'decision' && (e.action === 'adviser' || e.plan?.startsWith('priority-'))) return false;
       return Boolean(e.debate || e.memory || DRAMA_EVENT_REGEX.test(`${e.text} ${e.why ?? ''} ${e.plan ?? ''}`));
     })
@@ -848,10 +888,58 @@ function collectWorldCivEntries(
     });
   }
 
-  // 3. Frontier Inn Guest Arrivals & Kenshi Histfig World State Shifts (geopoliticsLegacy17 — READ-ONLY)
+  // 3. Physical Frontier Inn Guests walking on the map + Lodging Ledger & Kenshi Histfig Shifts (READ-ONLY)
   const geo = (state as StateWithOptionalSubsystems).geopoliticsLegacy17;
+  const ledgerGuestsById = new Map<string, LodgingGuest>();
+  if (geo?.lodgingGuests?.length) {
+    for (const g of geo.lodgingGuests) {
+      if (g?.id) ledgerGuestsById.set(g.id, g);
+    }
+  }
+
+  const physicalInnPawns = (state.pawns ?? [])
+    .filter((p) => p.id.startsWith('inn_') && p.faction === 'visitor' && !p.dead && isAtCamp(p))
+    .slice(0, 3);
+  const livePhysicalGuestIds = new Set<string>();
+  for (let i = 0; i < physicalInnPawns.length; i++) {
+    const pawn = physicalInnPawns[i];
+    const guestId = pawn.id.slice(4);
+    livePhysicalGuestIds.add(guestId);
+    const matchedGuest = ledgerGuestsById.get(guestId);
+    const safeName = sanitizeLiveDramaText(pawn.name || matchedGuest?.name || 'Traveller', 28) || 'Traveller';
+    const rawActivity = pawn.job?.label && pawn.job.label !== 'Idle' ? pawn.job.label : 'Exploring the settlement';
+    const detailParts: string[] = [rawActivity];
+    if (matchedGuest) {
+      const skillText = humanizeToken(matchedGuest.skill, SKILL_LABELS, 'Traveller');
+      detailParts.push(`${skillText} Lv.${matchedGuest.skillLevel}`);
+      detailParts.push(
+        matchedGuest.silverPaid > 0
+          ? `${matchedGuest.silverPaid}s paid`
+          : `${matchedGuest.dailyBedFeeSilver}s/day lodging`
+      );
+    } else {
+      detailParts.push('Visiting the Frontier Inn');
+    }
+    out.push({
+      id: `world-inn-live-${pawn.id}`,
+      category: 'world',
+      badge: 'Inn Guest',
+      headline: sanitizeLiveDramaText(`Frontier Inn · ${safeName} visiting camp`, 92),
+      detail: sanitizeLiveDramaText(detailParts.join(' · '), 130),
+      tone: 'good',
+      day: clampDay(matchedGuest?.arrivedWorldDay ?? state.day, state.day),
+      simTime: Math.max(0, state.gameTime - 0.15 - i * 0.02),
+      actorId: pawn.id,
+      focusX: pawn.x,
+      focusY: pawn.y,
+      followTarget: `place:${Number(pawn.x.toFixed(1))},${Number(pawn.y.toFixed(1))}`,
+      source: 'physical_inn_guest',
+    });
+  }
+
   if (geo) {
     const guests: LodgingGuest[] = [...(geo.lodgingGuests ?? [])]
+      .filter((g) => !(g.status === 'staying' && livePhysicalGuestIds.has(g.id)))
       .sort((a, b) => (b.arrivedWorldDay ?? 0) - (a.arrivedWorldDay ?? 0))
       .slice(0, 4);
     for (const guest of guests) {
@@ -1056,6 +1144,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       state,
       state.day,
       refreshBucket,
+      state.pawns.length,
       state.living?.serial,
       state.eventHistory?.length,
       state.campNews?.serial,

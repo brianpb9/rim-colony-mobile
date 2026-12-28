@@ -114,6 +114,10 @@ import { runWave12EnclosedVillageTests } from './wave12EnclosedVillage.test';
 import { runWave12SmartSimsTests } from './wave12SmartSims.test';
 import { runWave12InstantLlmBrainTests } from './wave12InstantLlmBrain.test';
 import { runWave12PhysicalVisitorsTests } from './wave12PhysicalVisitors.test';
+import { runWave13Visuals25dTests } from './wave13Visuals25d.test';
+import { runWave13FestivalsEdictsTests } from './wave13FestivalsEdicts.test';
+import { runWave13MysteryExpeditionsTests } from './wave13MysteryExpeditions.test';
+import { runWave13WatchGatesHudTests } from './wave13WatchGatesHud.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5808,6 +5812,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 162 (Wave 12 Smart Zero-Idle Sims — Time-of-Day Venue Rotation, Active Tavern/Cafe/Game Life & Research Balance)',fn:async()=>{const r=await runWave12SmartSimsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 163 (Wave 12 Instant Visible LLM Leader+Crew — 30s/1m/2m/5m Cadence, Ask Leader Now, On-Map Speech & Storylets)',fn:async()=>{const r=await runWave12InstantLlmBrainTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 164 (Wave 12 Physical Frontier Inn Guests & Tavern Traders — On-Map Sprites, Banter, Overnight Beds & Zero Recruitment)',fn:async()=>{const r=await runWave12PhysicalVisitorsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 165 (Wave 13 2.5D Cozy Village Craft — Swinging Hall Signboards, Porch Lanterns, Leader Crown, Venue Notes & Guest Packs)',fn:async()=>{const r=await runWave13Visuals25dTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 166 (Wave 13 Living Colony Edicts, Tavern Festivals & Private Enterprises — Real Meal Feasts, Silver Conservation & 4 Tradeoff Edicts)',fn:async()=>{const r=await runWave13FestivalsEdictsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 167 (Wave 13 Frontier Mystery Chains & Surplus Autopilot Scouting — Observatory->Archive, Sanatorium->Conservatory & Safe Auto Scouts)',fn:async()=>{const r=await runWave13MysteryExpeditionsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 168 (Wave 13 Watch Gates, Physical Inn Guests & Leader Decree HUD — 1-Tap Gates Toggle, Inn Pan Pill & AI Decree Ribbon)',fn:async()=>{const r=await runWave13WatchGatesHudTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

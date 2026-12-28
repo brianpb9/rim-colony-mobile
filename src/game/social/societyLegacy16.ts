@@ -11,7 +11,7 @@ import type {
   SkillKey,
 } from '../types';
 import { getPersonalityVectors } from './bonds';
-import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from './social';
+import { addPawnMemory, adjustRelation, applyPawnStress, getRelation, setSpeechBubble } from './social';
 
 // ============================================================================
 // v1.6.0 Society, Justice, Economy & Generational Legacy Systems
@@ -746,6 +746,86 @@ export interface SocietySecretsTickResult {
   secretsWitnessed?: number;
 }
 
+export type ColonyEdictId =
+  | 'open_hearth_hospitality'
+  | 'double_watch_shifts'
+  | 'guild_craft_standards'
+  | 'festival_charter';
+
+export const MAX_ACTIVE_COLONY_EDICTS = 2;
+
+export const COLONY_EDICT_IDS: readonly ColonyEdictId[] = [
+  'open_hearth_hospitality',
+  'double_watch_shifts',
+  'guild_craft_standards',
+  'festival_charter',
+] as const;
+
+export interface ActiveColonyEdict {
+  id: ColonyEdictId;
+  enactedDay: number;
+}
+
+export interface ColonyEdictDefinition {
+  id: ColonyEdictId;
+  label: string;
+  upside: string;
+  downside: string;
+}
+
+export const COLONY_EDICT_CATALOG: Record<ColonyEdictId, ColonyEdictDefinition> = {
+  open_hearth_hospitality: {
+    id: 'open_hearth_hospitality',
+    label: 'Open Hearth Hospitality',
+    upside: '+25% Inn guest & wanderer attraction, +4 Tavern/Cafe joy',
+    downside: '+1 extra meal reserve required per colonist',
+  },
+  double_watch_shifts: {
+    id: 'double_watch_shifts',
+    label: 'Double Watch Shifts',
+    upside: '+15% combat & repair readiness, -10% raid surprise',
+    downside: '+8 daily stress and -4 mood across camp watch',
+  },
+  guild_craft_standards: {
+    id: 'guild_craft_standards',
+    label: 'Guild Craft Standards',
+    upside: '+10% craft quality chance',
+    downside: '-12% craft speed',
+  },
+  festival_charter: {
+    id: 'festival_charter',
+    label: 'Festival Charter',
+    upside: '-25% festival meal cost, +3 mood, +6 stress relief & +5 bond gain',
+    downside: '-8% work output on festival days',
+  },
+};
+
+export interface ColonyEdictModifiers {
+  activeEdicts: ColonyEdictId[];
+  innAttractionMult: number;
+  tavernJoyBonus: number;
+  extraMealReservePerColonist: number;
+  combatReadinessMult: number;
+  raidSurpriseReduction: number;
+  dailyStressDelta: number;
+  dailyMoodDelta: number;
+  craftQualityBonus: number;
+  craftSpeedMult: number;
+  festivalCostMult: number;
+  festivalMoodBonus: number;
+  festivalStressReliefBonus: number;
+  festivalBondGainBonus: number;
+  festivalDayWorkOutputMult: number;
+}
+
+export interface ColonyEdictActionResult {
+  ok: boolean;
+  reason: string;
+  edictId: ColonyEdictId;
+  activeEdicts: ColonyEdictId[];
+  modifiers: ColonyEdictModifiers;
+}
+
 export interface SocietyLegacy16State {
   version: 1;
   serial: number;
@@ -779,6 +859,8 @@ export interface SocietyLegacy16State {
   leaderPrestige: Record<string, number>;
   opinionClaims: OpinionClaim[];
   behavioralCues: ObservableBehavioralCue[];
+  colonyEdicts?: ActiveColonyEdict[];
+  lastEdictEffectDay?: number;
 }
 
 type GameStateWithSocietyLegacy16 = GameState & {
@@ -890,6 +972,7 @@ export function createSocietyLegacy16State(): SocietyLegacy16State {
     leaderPrestige: {},
     opinionClaims: [],
     behavioralCues: [],
+    colonyEdicts: [],
   };
 }
 
@@ -3340,6 +3423,9 @@ export function stepSocietyAndSecrets(
   }
 
   const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (raw?.colonyEdicts && raw.colonyEdicts.length > 0) {
+    applyDailyColonyEdictEffects(state);
+  }
   if (!raw || (raw.secrets.length === 0 && raw.opinionClaims.length === 0)) {
     return { gossipSpreadCount: 0, hooksCreated, claimsSpread: 0, secretsWitnessed };
   }
@@ -4609,6 +4695,252 @@ export function measureRememberedRelationships(state: GameState): RememberedPers
 }
 
 // ============================================================================
+// Wave 13: Colony Edicts With Genuine Strategic Tradeoffs (Max 2 Active)
+// ============================================================================
+
+function isValidColonyEdictId(value: unknown): value is ColonyEdictId {
+  return (
+    value === 'open_hearth_hospitality' ||
+    value === 'double_watch_shifts' ||
+    value === 'guild_craft_standards' ||
+    value === 'festival_charter'
+  );
+}
+
+function upsertEdictThought(
+  pawn: Pawn,
+  id: string,
+  label: string,
+  moodDelta: number,
+  durationSec: number,
+  now: number
+): void {
+  const existing = pawn.thoughts.find((t) => t.id === id);
+  if (existing) {
+    existing.label = label;
+    existing.moodDelta = moodDelta;
+    existing.expiresAt = now + durationSec;
+  } else {
+    pawn.thoughts.push({ id, label, moodDelta, expiresAt: now + durationSec });
+  }
+}
+
+/** Read active colony edicts without allocating societyLegacy16 on pristine states. */
+export function getActiveColonyEdicts(state: GameState): ActiveColonyEdict[] {
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || !Array.isArray(raw.colonyEdicts) || raw.colonyEdicts.length === 0) {
+    return [];
+  }
+  const seen = new Set<ColonyEdictId>();
+  const valid: ActiveColonyEdict[] = [];
+  for (const entry of raw.colonyEdicts) {
+    if (entry && isValidColonyEdictId(entry.id) && !seen.has(entry.id)) {
+      seen.add(entry.id);
+      valid.push({ id: entry.id, enactedDay: Math.max(1, Math.floor(entry.enactedDay || 1)) });
+      if (valid.length >= MAX_ACTIVE_COLONY_EDICTS) break;
+    }
+  }
+  return valid;
+}
+
+/**
+ * Computes combined upside + downside modifiers for all currently active Colony Edicts.
+ * Pure peek: never allocates societyLegacy16 on states without edicts.
+ */
+export function getActiveEdictModifiers(state: GameState): ColonyEdictModifiers {
+  const active = getActiveColonyEdicts(state).map((e) => e.id);
+  const has = (id: ColonyEdictId): boolean => active.includes(id);
+
+  return {
+    activeEdicts: active,
+    // open_hearth_hospitality: +25% Inn guest/wanderer attraction & +4 Tavern joy, BUT +1 meal reserve/colonist
+    innAttractionMult: has('open_hearth_hospitality') ? 1.25 : 1.0,
+    tavernJoyBonus: has('open_hearth_hospitality') ? 4 : 0,
+    extraMealReservePerColonist: has('open_hearth_hospitality') ? 1 : 0,
+    // double_watch_shifts: +15% combat/repair readiness & -10% raid surprise, BUT +8 daily stress & -4 mood
+    combatReadinessMult: has('double_watch_shifts') ? 1.15 : 1.0,
+    raidSurpriseReduction: has('double_watch_shifts') ? 0.1 : 0,
+    dailyStressDelta: has('double_watch_shifts') ? 8 : 0,
+    dailyMoodDelta: has('double_watch_shifts') ? -4 : 0,
+    // guild_craft_standards: +10% craft quality chance, BUT -12% craft speed
+    craftQualityBonus: has('guild_craft_standards') ? 0.1 : 0,
+    craftSpeedMult: has('guild_craft_standards') ? 0.88 : 1.0,
+    // festival_charter: cheaper (-25%) & stronger festivals (+3 mood, +6 stress relief, +5 bond), BUT -8% work on festival days
+    festivalCostMult: has('festival_charter') ? 0.75 : 1.0,
+    festivalMoodBonus: has('festival_charter') ? 3 : 0,
+    festivalStressReliefBonus: has('festival_charter') ? 6 : 0,
+    festivalBondGainBonus: has('festival_charter') ? 5 : 0,
+    festivalDayWorkOutputMult: has('festival_charter') ? 0.92 : 1.0,
+  };
+}
+
+export function enactColonyEdict(
+  state: GameState,
+  edictId: ColonyEdictId
+): ColonyEdictActionResult {
+  if (!isValidColonyEdictId(edictId)) {
+    const mods = getActiveEdictModifiers(state);
+    return {
+      ok: false,
+      reason: 'invalid_edict',
+      edictId,
+      activeEdicts: mods.activeEdicts,
+      modifiers: mods,
+    };
+  }
+
+  const store = getSocietyLegacy16State(state);
+  if (!Array.isArray(store.colonyEdicts)) store.colonyEdicts = [];
+
+  if (store.colonyEdicts.some((e) => e.id === edictId)) {
+    const mods = getActiveEdictModifiers(state);
+    return {
+      ok: false,
+      reason: 'already_active',
+      edictId,
+      activeEdicts: mods.activeEdicts,
+      modifiers: mods,
+    };
+  }
+
+  if (store.colonyEdicts.length >= MAX_ACTIVE_COLONY_EDICTS) {
+    const mods = getActiveEdictModifiers(state);
+    return {
+      ok: false,
+      reason: 'max_edicts_reached',
+      edictId,
+      activeEdicts: mods.activeEdicts,
+      modifiers: mods,
+    };
+  }
+
+  store.colonyEdicts.push({ id: edictId, enactedDay: state.day });
+  const def = COLONY_EDICT_CATALOG[edictId];
+  recordHistory(store, state.day, 'edict', `Enacted ${def.label} (${def.upside}; tradeoff: ${def.downside}).`);
+
+  const speaker = state.pawns.find((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (speaker) {
+    announce(state, {
+      actor: speaker,
+      category: 'house',
+      title: `Edict Enacted: ${def.label}`,
+      text: `${def.label} is now active: ${def.upside} — Tradeoff: ${def.downside}.`,
+      plan: `edict_enact_${edictId}_${state.day}`,
+    });
+  }
+
+  const mods = getActiveEdictModifiers(state);
+  return {
+    ok: true,
+    reason: `Enacted ${def.label}.`,
+    edictId,
+    activeEdicts: mods.activeEdicts,
+    modifiers: mods,
+  };
+}
+
+export function repealColonyEdict(
+  state: GameState,
+  edictId: ColonyEdictId
+): ColonyEdictActionResult {
+  if (!isValidColonyEdictId(edictId)) {
+    const mods = getActiveEdictModifiers(state);
+    return {
+      ok: false,
+      reason: 'invalid_edict',
+      edictId,
+      activeEdicts: mods.activeEdicts,
+      modifiers: mods,
+    };
+  }
+
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || !Array.isArray(raw.colonyEdicts) || !raw.colonyEdicts.some((e) => e.id === edictId)) {
+    const mods = getActiveEdictModifiers(state);
+    return {
+      ok: false,
+      reason: 'not_active',
+      edictId,
+      activeEdicts: mods.activeEdicts,
+      modifiers: mods,
+    };
+  }
+
+  raw.colonyEdicts = raw.colonyEdicts.filter((e) => e.id !== edictId);
+  const def = COLONY_EDICT_CATALOG[edictId];
+  recordHistory(raw, state.day, 'edict', `Repealed ${def.label}.`);
+
+  const speaker = state.pawns.find((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (speaker) {
+    announce(state, {
+      actor: speaker,
+      category: 'house',
+      title: `Edict Repealed: ${def.label}`,
+      text: `${def.label} has been repealed; camp shifts and reserves return to baseline.`,
+      plan: `edict_repeal_${edictId}_${state.day}`,
+    });
+  }
+
+  const mods = getActiveEdictModifiers(state);
+  return {
+    ok: true,
+    reason: `Repealed ${def.label}.`,
+    edictId,
+    activeEdicts: mods.activeEdicts,
+    modifiers: mods,
+  };
+}
+
+/**
+ * Applies ongoing daily edict costs (e.g. Double Watch Shifts +8 stress & -4 mood)
+ * strictly once per in-game day so repeated ticks never stack penalties.
+ */
+export function applyDailyColonyEdictEffects(
+  state: GameState
+): { applied: boolean; affectedCount: number; stressAddedTotal: number } {
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || !Array.isArray(raw.colonyEdicts) || raw.colonyEdicts.length === 0) {
+    return { applied: false, affectedCount: 0, stressAddedTotal: 0 };
+  }
+  if (raw.lastEdictEffectDay === state.day) {
+    return { applied: false, affectedCount: 0, stressAddedTotal: 0 };
+  }
+
+  const mods = getActiveEdictModifiers(state);
+  raw.lastEdictEffectDay = state.day;
+
+  if (mods.dailyStressDelta === 0 && mods.dailyMoodDelta === 0) {
+    return { applied: true, affectedCount: 0, stressAddedTotal: 0 };
+  }
+
+  let affectedCount = 0;
+  let stressAddedTotal = 0;
+  for (const pawn of state.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
+    if (pawn.isYouth || (pawn.age ?? 25) < 18) continue;
+
+    affectedCount += 1;
+    if (mods.dailyStressDelta !== 0) {
+      applyPawnStress(state, pawn, mods.dailyStressDelta, 'Double Watch Shifts edict');
+      stressAddedTotal += mods.dailyStressDelta;
+    }
+    if (mods.dailyMoodDelta !== 0) {
+      upsertEdictThought(
+        pawn,
+        'edict_double_watch',
+        'Double Watch Shifts fatigue',
+        mods.dailyMoodDelta,
+        SECONDS_PER_DAY,
+        state.gameTime
+      );
+      pawn.mood = clamp(pawn.mood + mods.dailyMoodDelta, 0, 100);
+    }
+  }
+
+  return { applied: true, affectedCount, stressAddedTotal };
+}
+
+// ============================================================================
 // Compact Save / Reload Serialization (Corrupt-Payload Safe)
 // ============================================================================
 
@@ -4973,6 +5305,23 @@ export function deserializeSocietyLegacy16(raw: unknown): SocietyLegacy16State {
         if (fresh.secretHooks.length >= 32) break;
       }
     }
+  }
+  if (Array.isArray(parsed.colonyEdicts)) {
+    const seen = new Set<ColonyEdictId>();
+    fresh.colonyEdicts = [];
+    for (const item of parsed.colonyEdicts) {
+      if (isPlainObject(item) && isValidColonyEdictId(item.id) && !seen.has(item.id)) {
+        seen.add(item.id);
+        fresh.colonyEdicts.push({
+          id: item.id,
+          enactedDay: Math.max(1, Math.round(safeNum(item.enactedDay, 1, 1, 100000))),
+        });
+        if (fresh.colonyEdicts.length >= MAX_ACTIVE_COLONY_EDICTS) break;
+      }
+    }
+  }
+  if (typeof parsed.lastEdictEffectDay === 'number' && Number.isFinite(parsed.lastEdictEffectDay)) {
+    fresh.lastEdictEffectDay = Math.max(1, Math.round(safeNum(parsed.lastEdictEffectDay, 1, 1, 100000)));
   }
 
   return fresh;

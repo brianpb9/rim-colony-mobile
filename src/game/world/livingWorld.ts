@@ -17,6 +17,7 @@ import {
   PawnLifeStats,
   ResourceType,
   SeasonType,
+  TechId,
   WeaponType,
   WorldNode,
 } from '../types';
@@ -48,6 +49,7 @@ import {
 } from './worldCalendar';
 import {
   applyExpeditionReturnLogistics,
+  calculateExpeditionProvisionPlan,
   debitExpeditionProvisions,
   ExpeditionProvisionOptions,
   recordExpeditionSiteAction,
@@ -57,7 +59,11 @@ import {
   admitLodgingGuest,
   ensureDynamicHistfigsAndCorridors,
   ensureGeopoliticsLegacy17,
+  getAutonomousScoutingState,
   getWorldStateMarketMultipliers,
+  isAutonomousScoutCooldownReady,
+  recordAutonomousScoutDispatch,
+  recordAutonomousScoutResolution,
   recordEyewitnessIntel,
   stepDiplomaticDemandsDay,
   stepDynamicHistfigsDay,
@@ -66,7 +72,7 @@ import {
   type LodgingGuest,
 } from './geopoliticsLegacy17';
 import { stepFactionCommissionsDay } from './economy';
-import { emitLiving } from '../ai/living';
+import { emitLiving, handsFreeActive } from '../ai/living';
 
 let livingWorldDailyHooks: Map<string, (state: GameState) => void> | undefined;
 
@@ -97,6 +103,7 @@ export interface PendingExpeditionCargo {
 type ExpeditionWithCargo = Expedition & {
   pendingLoot?: PendingExpeditionCargo;
   claimId?: string;
+  autonomous?: boolean;
 };
 
 type WorldNodeWithClaims = WorldNode & {
@@ -721,6 +728,7 @@ export function createWorldNodes(echoColonies?: EchoColonyRecord[]): WorldNode[]
       resolved: false,
       rewardSummary: '+185 Silver, Bolt Rifle, +25 Union Goodwill & reduced raid pressure',
     },
+    ...createWave13MysteryChainNodes(),
   ];
   if (echoColonies && echoColonies.length > 0) {
     echoColonies.forEach((ec, i) => {
@@ -751,6 +759,150 @@ export function createWorldNodes(echoColonies?: EchoColonyRecord[]): WorldNode[]
     });
   }
   return nodes;
+}
+
+function createWave13MysteryChainNodes(): WorldNode[] {
+  return [
+    {
+      id: 'node_sunken_observatory',
+      name: 'Sunken Observatory',
+      kind: 'shrine',
+      x: 16,
+      y: 42,
+      distanceDays: 1,
+      risk: 'low',
+      mysteryStage: 0,
+      clueText: 'A flooded pre-collapse dome with a half-submerged star-tracker pulsing faint telemetry.',
+      discovered: false,
+      resolved: false,
+      rewardSummary: 'Star-Chart Telemetry (+22 Tech RP), Steel & Silver salvage & Orbital Archive coordinates',
+      nextNodeId: 'node_orbital_archive',
+    },
+    {
+      id: 'node_orbital_archive',
+      name: 'Orbital Archive Spire',
+      kind: 'bunker',
+      x: 62,
+      y: 12,
+      distanceDays: 2,
+      risk: 'high',
+      mysteryStage: 0,
+      clueText: 'A fractured orbital telemetry spire behind active laser baffles, holding rare starship & electricity archives.',
+      discovered: false,
+      resolved: false,
+      rewardSummary: 'Rare Starship/Electricity Tech RP (+42 RP) + Steel & Silver salvage packed for return',
+    },
+    {
+      id: 'node_abandoned_sanatorium',
+      name: 'Abandoned Sanatorium',
+      kind: 'ruined_city',
+      x: 42,
+      y: 40,
+      distanceDays: 1,
+      risk: 'medium',
+      mysteryStage: 0,
+      clueText: 'A mist-shrouded ridge clinic whose quarantine shutters still hum above sealed apothecary vaults.',
+      discovered: false,
+      resolved: false,
+      rewardSummary: 'Apothecary Records (+18 Herbalism/Med RP), Medicine, Meals & Cryo-Conservatory coordinates',
+      nextNodeId: 'node_cryo_conservatory',
+    },
+    {
+      id: 'node_cryo_conservatory',
+      name: 'Cryo-Conservatory Vault',
+      kind: 'bunker',
+      x: 88,
+      y: 42,
+      distanceDays: 2,
+      risk: 'medium',
+      mysteryStage: 0,
+      clueText: 'A frost-sealed alpine seedbank and cryo-dispensary holding sterile botanical cultures and preserved rations.',
+      discovered: false,
+      resolved: false,
+      rewardSummary: 'Herbalism/Medicine Tech RP (+38 RP) + Medicine & Preserved Meals packed for return',
+    },
+  ];
+}
+
+function ensureWave13MysteryNodes(state: GameState): void {
+  if (!state.worldNodes) {
+    state.worldNodes = createWorldNodes(state.echoColonies);
+    return;
+  }
+  const existingIds = new Set(state.worldNodes.map((n) => n.id));
+  for (const node of createWave13MysteryChainNodes()) {
+    if (!existingIds.has(node.id)) {
+      state.worldNodes.push(node);
+    }
+  }
+}
+
+function isFirstLightActivelyGating(state: GameState): boolean {
+  const fl = state.firstLight;
+  return Boolean(
+    fl &&
+      fl.enabled &&
+      fl.stage !== 'aftermath_open' &&
+      fl.stage !== 'skipped'
+  );
+}
+
+function stepMysteryChainDiscoveries(
+  state: GameState,
+  pushAlertFn?: (
+    s: GameState,
+    title: string,
+    detail: string,
+    sev: 'info' | 'good' | 'warn' | 'danger',
+    fx?: number,
+    fy?: number
+  ) => void,
+  rumorSource?: string
+): void {
+  ensureWave13MysteryNodes(state);
+  if (isFirstLightActivelyGating(state)) return;
+
+  if (state.day >= 5) {
+    const obs = state.worldNodes?.find((n) => n.id === 'node_sunken_observatory');
+    if (obs && !obs.discovered && !obs.resolved) {
+      obs.discovered = true;
+      const line = rumorSource
+        ? `Day ${state.day}: [Inn Intel] ${rumorSource} shared star-tracker bearings to the Sunken Observatory!`
+        : `Day ${state.day}: [Mystery Lead] Faint star-tracker pulses triangulated to the Sunken Observatory.`;
+      pushInnWorldNews(state, line);
+      if (pushAlertFn) {
+        pushAlertFn(
+          state,
+          'Mystery Lead: Sunken Observatory',
+          rumorSource
+            ? `${rumorSource} revealed the Sunken Observatory on the World Map — dispatch scouts to trace its orbital coordinates.`
+            : 'Telescopic telemetry revealed the Sunken Observatory on the World Map — dispatch scouts to trace its orbital coordinates.',
+          'info'
+        );
+      }
+    }
+  }
+
+  if (state.day >= 6) {
+    const san = state.worldNodes?.find((n) => n.id === 'node_abandoned_sanatorium');
+    if (san && !san.discovered && !san.resolved) {
+      san.discovered = true;
+      const line = rumorSource
+        ? `Day ${state.day}: [Inn Intel] ${rumorSource} passed along ridge coordinates to the Abandoned Sanatorium!`
+        : `Day ${state.day}: [Mystery Lead] Frontier relay chatter pinpointed the Abandoned Sanatorium along the ridge.`;
+      pushInnWorldNews(state, line);
+      if (pushAlertFn) {
+        pushAlertFn(
+          state,
+          'Mystery Lead: Abandoned Sanatorium',
+          rumorSource
+            ? `${rumorSource} uncovered the Abandoned Sanatorium on the World Map — send scouts to recover its cold-storage manifest.`
+            : 'Frontier signal intercepts uncovered the Abandoned Sanatorium — send scouts to recover its cold-storage manifest.',
+          'info'
+        );
+      }
+    }
+  }
 }
 
 export function getSeasonForDay(day: number): { season: SeasonType; year: number } {
@@ -907,11 +1059,13 @@ export function stepLivingWorldDay(
   // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
   stepWorldSiteEvolution(state);
 
-  // Wave 8 (W8-E) + Wave 11: Living histfigs, Frontier Inn, organic commissions, diplomatic demands & daily hooks
+  // Wave 8 (W8-E) + Wave 11 + Wave 13: Living histfigs, Frontier Inn, commissions, demands, mysteries & safe Autopilot scouting
   stepDynamicHistfigsDay(state);
   stepFrontierInnDay(state, pushAlertFn);
   stepFactionCommissionsDay(state);
   stepDiplomaticDemandsDay(state);
+  stepMysteryChainDiscoveries(state, pushAlertFn);
+  stepAutonomousScouting(state, pushAlertFn);
   if (livingWorldDailyHooks) {
     for (const hook of livingWorldDailyHooks.values()) {
       hook(state);
@@ -1514,6 +1668,122 @@ export function stepExpeditions(
             desc: 'Guaranteed safe rescue: extract kin cleanly + haul +35 Steel, +4 Meals & +40 Silver home.',
           },
         ];
+      } else if (exp.nodeId === 'node_sunken_observatory') {
+        exp.dilemmaText =
+          'Dark rain-water laps inside a fractured star-dome. A submerged astrolabe console still beams coded orbital bearings through the flooded mirror pit.';
+        exp.choices = [
+          {
+            id: 'calibrate',
+            label: 'Calibrate Star-Tracker & Trace Bearings (Intellect)',
+            desc: 'Analytical approach (zero wound risk): +22 Starship/Power RP transmitted + haul +35 Steel & +70 Silver + Orbital Archive coordinates.',
+            skillCheck: 'intellectual',
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'breach_dome',
+            label: 'Clear Flooded Perimeter Drones (Shooting)',
+            desc: 'Higher salvage (wound risk on fail): +14 Starship/Power RP + haul +55 Steel & +95 Silver + Orbital Archive coordinates.',
+            skillCheck: 'shooting',
+            difficulty: 6,
+            tacticRole: 'shooting',
+            requiresRanged: true,
+          },
+          {
+            id: 'skiff_salvage',
+            label: 'Skim Outer Lens Casing Safely',
+            desc: 'Zero risk: +10 Starship/Power RP + haul +30 Steel & +50 Silver + Orbital Archive coordinates.',
+          },
+        ];
+      } else if (exp.nodeId === 'node_orbital_archive') {
+        exp.dilemmaText =
+          'Inside the tilted Orbital Archive Spire, cryogenic starship data spindles hum behind active laser baffles and collapsed alloy bulkheads.';
+        exp.choices = [
+          {
+            id: 'decode_spindles',
+            label: 'Bypass Laser Baffles & Extract Archive (Intellect)',
+            desc: 'No firearm needed: +42 Starship/Power RP transmitted + haul +55 Steel & +120 Silver home.',
+            skillCheck: 'intellectual',
+            difficulty: 7,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'suppress_baffles',
+            label: 'Shoot Out Relay Turrets & Strip Core (Shooting)',
+            desc: 'Ranged weapon recommended (heavy fire on fail): +36 Starship/Power RP + haul +75 Steel & +150 Silver home.',
+            skillCheck: 'shooting',
+            difficulty: 7,
+            tacticRole: 'shooting',
+            requiresRanged: true,
+          },
+          {
+            id: 'strip_outer_spire',
+            label: 'Recover Outer Alloy & Telemetry Cache (Safe)',
+            desc: 'Zero risk: +24 Starship/Power RP transmitted + haul +45 Steel & +85 Silver home.',
+          },
+        ];
+      } else if (exp.nodeId === 'node_abandoned_sanatorium') {
+        exp.dilemmaText =
+          'Mist curls around a ridge clinic behind sealed quarantine shutters. Cold-storage manifests point to a hidden alpine Cryo-Conservatory.';
+        exp.choices = [
+          {
+            id: 'triage_vault',
+            label: 'Sterilize Lock & Inventory Apothecary (Medical)',
+            desc: 'Prudent clinical protocol (zero wound risk): +18 Herbalism/Medicine RP + haul +4 Medicine, +5 Meals & +45 Silver + Cryo-Conservatory coordinates.',
+            skillCheck: 'medical',
+            difficulty: 5,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'decode_manifest',
+            label: 'Decrypt Cold-Chain Manifest (Intellect)',
+            desc: 'Analytical archive recovery (zero wound risk): +26 Herbalism/Medicine RP + haul +3 Medicine, +4 Meals & +60 Silver + Cryo-Conservatory coordinates.',
+            skillCheck: 'intellectual',
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'clear_ward',
+            label: 'Sweep Outer Quarantine Courtyard (Shooting)',
+            desc: 'Higher cargo (wound risk on fail): +12 Herbalism/Medicine RP + haul +5 Medicine, +6 Meals & +75 Silver + Cryo-Conservatory coordinates.',
+            skillCheck: 'shooting',
+            difficulty: 6,
+            tacticRole: 'shooting',
+            requiresRanged: true,
+          },
+        ];
+      } else if (exp.nodeId === 'node_cryo_conservatory') {
+        exp.dilemmaText =
+          'Frost-rimmed glass vaults preserve rare alpine medicinal cultures, vacuum-packed rations, and pre-collapse botanical formulas.';
+        exp.choices = [
+          {
+            id: 'extract_cultures',
+            label: 'Thaw Botanical Cultures & Dispensary (Medical)',
+            desc: 'Clinical extraction (zero wound risk): +38 Herbalism/Medicine RP + haul +6 Medicine, +8 Meals & +65 Silver home.',
+            skillCheck: 'medical',
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'download_botany',
+            label: 'Download Conservatory Genome Archive (Intellect)',
+            desc: 'Deep research download (zero wound risk): +42 Herbalism/Medicine RP + haul +4 Medicine, +6 Meals & +80 Silver home.',
+            skillCheck: 'intellectual',
+            difficulty: 6,
+            tacticRole: 'hacking',
+            requiresRanged: false,
+          },
+          {
+            id: 'pack_ration_lockers',
+            label: 'Haul Sealed Cryo-Ration Lockers (Safe)',
+            desc: 'Zero risk: +22 Herbalism/Medicine RP + haul +4 Medicine & +8 Preserved Meals home.',
+          },
+        ];
       } else if (node?.kind === 'signal') {
         exp.dilemmaText =
           'Inside the smoking crater lies a humming Starfarer black-box surrounded by unstable cells.';
@@ -1878,6 +2148,43 @@ export function stepExpeditions(
   }
 
   state.activeExpeditions = remaining;
+
+  // Under active Autopilot, resolve any autonomous scout dilemma safely after arrival
+  if (handsFreeActive(state) && state.autopilot?.enabled === true) {
+    const scoutState = getAutonomousScoutingState(state);
+    for (const expRaw of state.activeExpeditions) {
+      const exp = expRaw as ExpeditionWithCargo;
+      const isAuto =
+        exp.autonomous === true ||
+        (Boolean(scoutState?.activeAutonomousExpId) &&
+          scoutState?.activeAutonomousExpId === exp.id);
+      if (isAuto && exp.status === 'dilemma' && state.gameTime >= exp.arrivesAt + 2) {
+        resolveAutonomousExpeditionDilemma(state, exp, pushAlertFn);
+      }
+    }
+  }
+}
+
+function creditMysteryTechRp(
+  state: GameState,
+  preferredTechs: TechId[],
+  amount: number
+): TechId | null {
+  const clean = Math.max(0, Math.round(amount));
+  if (clean <= 0 || !state.research) return null;
+  let target: TechId | null = null;
+  if (state.research.activeTech && preferredTechs.includes(state.research.activeTech)) {
+    target = state.research.activeTech;
+  } else {
+    target =
+      preferredTechs.find((t) => !state.research.unlocked?.[t]) ??
+      state.research.activeTech ??
+      preferredTechs[0] ??
+      null;
+  }
+  if (!target) return null;
+  state.research.progress[target] = (state.research.progress[target] ?? 0) + clean;
+  return target;
 }
 
 export function resolveExpeditionChoice(
@@ -1981,6 +2288,128 @@ export function resolveExpeditionChoice(
       addCargoRes('meal', 4);
       addCargoRes('silver', 40);
       lootMsg = 'Extraction beacon worked! Kin rescued cleanly (+35 Steel, +4 Meals, +40 Silver packed for return).';
+    }
+  } else if (exp.nodeId === 'node_sunken_observatory') {
+    if (choiceId === 'calibrate') {
+      const rp = passed ? 22 : 12;
+      const tech = creditMysteryTechRp(state, ['electricity', 'starship'], rp);
+      addCargoRes('steel', passed ? 35 : 22);
+      addCargoRes('silver', passed ? 70 : 40);
+      lootMsg = passed
+        ? `Calibrated sunken star-tracker! +${rp} ${tech ?? 'Tech'} RP transmitted; +35 Steel & +70 Silver packed for return.`
+        : `Recovered partial star-tracker bearings: +${rp} ${tech ?? 'Tech'} RP transmitted; +22 Steel & +40 Silver packed for return.`;
+    } else if (choiceId === 'breach_dome') {
+      const rp = passed ? 14 : 8;
+      const tech = creditMysteryTechRp(state, ['electricity', 'starship'], rp);
+      if (passed) {
+        addCargoRes('steel', 55);
+        addCargoRes('silver', 95);
+        lootMsg = `Cleared dome perimeter drones! +${rp} ${tech ?? 'Tech'} RP transmitted; +55 Steel & +95 Silver packed for return.`;
+      } else {
+        addCargoRes('steel', 25);
+        addCargoRes('silver', 45);
+        team.forEach((p) => applyExpeditionWound(p, squadHasRanged ? 12 : 18, 'Observatory drone graze', rng));
+        lootMsg = `Dome drones grazed your scouts during salvage; withdrew with +${rp} ${tech ?? 'Tech'} RP, +25 Steel & +45 Silver.`;
+      }
+    } else {
+      // skiff_salvage (safe zero-casualty option)
+      const tech = creditMysteryTechRp(state, ['electricity', 'starship'], 10);
+      addCargoRes('steel', 30);
+      addCargoRes('silver', 50);
+      lootMsg = `Skimmed outer lens casing safely: +10 ${tech ?? 'Tech'} RP transmitted; +30 Steel & +50 Silver packed for return.`;
+    }
+  } else if (exp.nodeId === 'node_orbital_archive') {
+    if (choiceId === 'decode_spindles') {
+      const rp = passed ? 42 : 22;
+      const tech = creditMysteryTechRp(state, ['starship', 'electricity'], rp);
+      addCargoRes('steel', passed ? 55 : 30);
+      addCargoRes('silver', passed ? 120 : 65);
+      if (!passed && team[0]) {
+        applyExpeditionWound(team[0], 5, 'Archive baffle feedback', rng);
+      }
+      lootMsg = passed
+        ? `Bypassed laser baffles & extracted Orbital Archive! +${rp} ${tech ?? 'Tech'} RP transmitted; +55 Steel & +120 Silver packed for return.`
+        : `Partial orbital spindle dump before baffle lockout: +${rp} ${tech ?? 'Tech'} RP transmitted; +30 Steel & +65 Silver packed for return.`;
+    } else if (choiceId === 'suppress_baffles') {
+      const rp = passed ? 36 : 16;
+      const tech = creditMysteryTechRp(state, ['starship', 'electricity'], rp);
+      if (passed) {
+        addCargoRes('steel', 75);
+        addCargoRes('silver', 150);
+        lootMsg = `Suppressed Archive spire turrets! +${rp} ${tech ?? 'Tech'} RP transmitted; +75 Steel & +150 Silver packed for return.`;
+      } else {
+        addCargoRes('steel', 35);
+        addCargoRes('silver', 60);
+        team.forEach((p) => applyExpeditionWound(p, squadHasRanged ? 14 : 24, 'Archive turret fire', rng));
+        lootMsg = `Orbital spire turrets pinned your team; withdrew with +${rp} ${tech ?? 'Tech'} RP, +35 Steel & +60 Silver.`;
+      }
+    } else {
+      // strip_outer_spire (safe zero-casualty option)
+      const tech = creditMysteryTechRp(state, ['starship', 'electricity'], 24);
+      addCargoRes('steel', 45);
+      addCargoRes('silver', 85);
+      lootMsg = `Recovered outer spire alloy & telemetry cache safely: +24 ${tech ?? 'Tech'} RP transmitted; +45 Steel & +85 Silver packed for return.`;
+    }
+  } else if (exp.nodeId === 'node_abandoned_sanatorium') {
+    if (choiceId === 'triage_vault') {
+      const rp = passed ? 18 : 10;
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], rp);
+      addCargoRes('medicine', passed ? 4 : 2);
+      addCargoRes('meal', passed ? 5 : 3);
+      addCargoRes('silver', passed ? 45 : 25);
+      lootMsg = passed
+        ? `Sterilized quarantine lock & inventoried apothecary! +${rp} ${tech ?? 'Tech'} RP transmitted; +4 Medicine, +5 Meals & +45 Silver packed for return.`
+        : `Recovered intact outer ward kits: +${rp} ${tech ?? 'Tech'} RP transmitted; +2 Medicine, +3 Meals & +25 Silver packed for return.`;
+    } else if (choiceId === 'decode_manifest') {
+      const rp = passed ? 26 : 14;
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], rp);
+      addCargoRes('medicine', passed ? 3 : 2);
+      addCargoRes('meal', passed ? 4 : 2);
+      addCargoRes('silver', passed ? 60 : 30);
+      lootMsg = passed
+        ? `Decrypted Sanatorium cold-chain manifest! +${rp} ${tech ?? 'Tech'} RP transmitted; +3 Medicine, +4 Meals & +60 Silver packed for return.`
+        : `Recovered partial cold-chain ledger: +${rp} ${tech ?? 'Tech'} RP transmitted; +2 Medicine, +2 Meals & +30 Silver packed for return.`;
+    } else {
+      // clear_ward
+      const rp = passed ? 12 : 6;
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], rp);
+      if (passed) {
+        addCargoRes('medicine', 5);
+        addCargoRes('meal', 6);
+        addCargoRes('silver', 75);
+        lootMsg = `Cleared quarantine courtyard cleanly! +${rp} ${tech ?? 'Tech'} RP transmitted; +5 Medicine, +6 Meals & +75 Silver packed for return.`;
+      } else {
+        addCargoRes('medicine', 2);
+        addCargoRes('meal', 3);
+        team.forEach((p) => applyExpeditionWound(p, squadHasRanged ? 12 : 18, 'Quarantine shutter snap', rng));
+        lootMsg = `Quarantine traps wounded scouts during courtyard sweep; withdrew with +${rp} ${tech ?? 'Tech'} RP, +2 Medicine & +3 Meals.`;
+      }
+    }
+  } else if (exp.nodeId === 'node_cryo_conservatory') {
+    if (choiceId === 'extract_cultures') {
+      const rp = passed ? 38 : 20;
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], rp);
+      addCargoRes('medicine', passed ? 6 : 3);
+      addCargoRes('meal', passed ? 8 : 4);
+      addCargoRes('silver', passed ? 65 : 35);
+      lootMsg = passed
+        ? `Thawed alpine botanical cultures & dispensary! +${rp} ${tech ?? 'Tech'} RP transmitted; +6 Medicine, +8 Preserved Meals & +65 Silver packed for return.`
+        : `Stabilized outer cryo-dispensary vials: +${rp} ${tech ?? 'Tech'} RP transmitted; +3 Medicine, +4 Preserved Meals & +35 Silver packed for return.`;
+    } else if (choiceId === 'download_botany') {
+      const rp = passed ? 42 : 22;
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], rp);
+      addCargoRes('medicine', passed ? 4 : 2);
+      addCargoRes('meal', passed ? 6 : 4);
+      addCargoRes('silver', passed ? 80 : 40);
+      lootMsg = passed
+        ? `Downloaded Cryo-Conservatory genome archive! +${rp} ${tech ?? 'Tech'} RP transmitted; +4 Medicine, +6 Preserved Meals & +80 Silver packed for return.`
+        : `Copied partial botanical formula logs: +${rp} ${tech ?? 'Tech'} RP transmitted; +2 Medicine, +4 Preserved Meals & +40 Silver packed for return.`;
+    } else {
+      // pack_ration_lockers (safe zero-casualty option)
+      const tech = creditMysteryTechRp(state, ['herbalism', 'medicine_craft'], 22);
+      addCargoRes('medicine', 4);
+      addCargoRes('meal', 8);
+      lootMsg = `Hauled sealed cryo-ration lockers safely: +22 ${tech ?? 'Tech'} RP transmitted; +4 Medicine & +8 Preserved Meals packed for return.`;
     }
   } else if (node?.kind === 'signal') {
     if (choiceId === 'decode') {
@@ -3055,6 +3484,9 @@ export function stepFrontierInnDay(
           state,
           `Day ${state.day}: [Inn Intel] ${gossiper.name} (${originFacName}) reported ${gossipLine}`
         );
+        if (state.day >= 5) {
+          stepMysteryChainDiscoveries(state, pushAlertFn, `${gossiper.name} (${originFacName})`);
+        }
       }
       gossipSharedCount = 1;
     }
@@ -3316,6 +3748,393 @@ export function computeStorytellerSinePressure(
     summary,
   };
 }
+
+// ============================================================================
+// Wave 13 (Track 3): Safe Surplus Autopilot Scouting
+// ============================================================================
+
+export interface AutonomousScoutingResult {
+  action: 'dispatched' | 'resolved_dilemma' | 'skipped';
+  reason?: string;
+  expeditionId?: string;
+  nodeId?: string;
+  scoutPawnId?: string;
+  choiceId?: string;
+  outcome?: string;
+}
+
+const WAVE13_MYSTERY_CHAIN_NODE_IDS = new Set<string>([
+  'node_sunken_observatory',
+  'node_orbital_archive',
+  'node_abandoned_sanatorium',
+  'node_cryo_conservatory',
+  'node_signal_404',
+  'node_bunker_d7',
+  'node_ancient_vault',
+]);
+
+/**
+ * Selects the prudent low-casualty analytical or salvage choice for an
+ * Autopilot scout based on the scout's real skills (never suicidally assaulting
+ * fortified turrets).
+ */
+function selectSafeAutonomousChoice(
+  state: GameState,
+  exp: ExpeditionWithCargo
+): string {
+  const choices = exp.choices ?? [];
+  if (choices.length === 0) return 'strip';
+
+  const team = state.pawns.filter((p) => exp.pawnIds.includes(p.id) && !p.dead);
+  const bestSkill = (skill: keyof Pawn['skills']): number =>
+    team.length > 0
+      ? Math.max(...team.map((p) => (p.skills[skill] ?? 0) + (p.hasBionic ? 3 : 0)))
+      : 0;
+
+  const bestIntel = bestSkill('intellectual');
+  const bestMed = bestSkill('medical');
+
+  // Explicit node-tailored low-casualty analytical/salvage preferences
+  if (exp.nodeId === 'node_sunken_observatory') {
+    return bestIntel >= 5 ? 'calibrate' : 'skiff_salvage';
+  }
+  if (exp.nodeId === 'node_orbital_archive') {
+    return bestIntel >= 7 ? 'decode_spindles' : 'strip_outer_spire';
+  }
+  if (exp.nodeId === 'node_abandoned_sanatorium') {
+    if (bestIntel >= 6 && bestIntel > bestMed) return 'decode_manifest';
+    return 'triage_vault';
+  }
+  if (exp.nodeId === 'node_cryo_conservatory') {
+    if (bestIntel >= 6 && bestIntel > bestMed) return 'download_botany';
+    if (bestMed >= 5) return 'extract_cultures';
+    return 'pack_ration_lockers';
+  }
+
+  // Generic safe selector for existing world nodes (Signal 404, Bunker, Vault, Ruins, Shrine, Smuggler, Pirate Camp)
+  const riskyAssaultIds = new Set([
+    'assault',
+    'ambush',
+    'suppress_baffles',
+    'breach_dome',
+    'clear_ward',
+    'rescue_assault',
+  ]);
+  const safeAnalytical = choices.find((c) => {
+    if (riskyAssaultIds.has(c.id) || c.requiresRanged) return false;
+    if (!c.skillCheck || !c.difficulty) return false;
+    if (c.skillCheck !== 'intellectual' && c.skillCheck !== 'medical') return false;
+    return bestSkill(c.skillCheck) >= c.difficulty - 1;
+  });
+  if (safeAnalytical) return safeAnalytical.id;
+
+  const guaranteedSafe = choices.find(
+    (c) => !c.skillCheck && !riskyAssaultIds.has(c.id) && !c.requiresRanged
+  );
+  if (guaranteedSafe) return guaranteedSafe.id;
+
+  const lowRiskFallback = choices.find(
+    (c) => !riskyAssaultIds.has(c.id) && !c.requiresRanged
+  );
+  return (lowRiskFallback ?? choices[0]).id;
+}
+
+function resolveAutonomousExpeditionDilemma(
+  state: GameState,
+  exp: ExpeditionWithCargo,
+  pushAlertFn?: (
+    s: GameState,
+    title: string,
+    detail: string,
+    sev: 'info' | 'good' | 'warn' | 'danger'
+  ) => void
+): AutonomousScoutingResult {
+  const choiceId = selectSafeAutonomousChoice(state, exp);
+  const nodeBefore = state.worldNodes?.find((n) => n.id === exp.nodeId);
+  const nextWasLocked = Boolean(
+    nodeBefore?.nextNodeId &&
+      !state.worldNodes?.find((n) => n.id === nodeBefore.nextNodeId)?.discovered
+  );
+
+  const outcome = resolveExpeditionChoice(state, exp.id, choiceId);
+  if (!outcome) {
+    return { action: 'skipped', reason: 'resolution_failed', expeditionId: exp.id };
+  }
+
+  const scout = state.pawns.find((p) => p.id === exp.pawnIds[0]);
+  const unlockedNextId =
+    nextWasLocked && nodeBefore?.nextNodeId ? nodeBefore.nextNodeId : undefined;
+
+  recordAutonomousScoutResolution(state, {
+    expeditionId: exp.id,
+    nodeId: exp.nodeId,
+    nodeName: exp.nodeName,
+    scoutPawnId: scout?.id,
+    scoutName: scout?.name,
+    unlockedNextId,
+    hazardNote: outcome,
+  });
+
+  if (scout) {
+    emitLiving(state, {
+      kind: 'effect',
+      action: 'autonomousScoutResolve',
+      plan: `auto-scout-resolve-${exp.nodeId}`,
+      actor: scout.id,
+      x: scout.x,
+      y: scout.y,
+      text: `${scout.name} safely resolved ${exp.nodeName} (${choiceId}): ${outcome}`,
+      target: exp.nodeName,
+      knownBy: [scout.id],
+    });
+  }
+
+  if (pushAlertFn) {
+    pushAlertFn(
+      state,
+      `Autopilot Scout Report: ${exp.nodeName}`,
+      outcome,
+      'good'
+    );
+  }
+
+  return {
+    action: 'resolved_dilemma',
+    expeditionId: exp.id,
+    nodeId: exp.nodeId,
+    scoutPawnId: scout?.id,
+    choiceId,
+    outcome,
+  };
+}
+
+/**
+ * Wave 13 Safe Surplus Autopilot Scouting:
+ * When Autopilot + Hands-Free are active AND strict colony safety & surplus
+ * gates pass, dispatches a single healthy non-leader volunteer scout (paying
+ * real food rations via `launchExpedition`) to the nearest discovered unresolved
+ * non-echo mystery node, and resolves autonomous dilemmas safely via
+ * `resolveExpeditionChoice` so physical cargo & chain unlocks return home.
+ */
+export function stepAutonomousScouting(
+  state: GameState,
+  pushAlertFn?: (
+    s: GameState,
+    title: string,
+    detail: string,
+    sev: 'info' | 'good' | 'warn' | 'danger'
+  ) => void
+): AutonomousScoutingResult {
+  const alertFn = pushAlertFn ?? (() => {});
+
+  // Gate 1: Requires active Hands-Free + Autopilot enabled (never runs in manual play!)
+  if (!handsFreeActive(state) || state.autopilot?.enabled !== true) {
+    return { action: 'skipped', reason: 'autopilot_inactive' };
+  }
+  if (state.gameOver || state.victory) {
+    return { action: 'skipped', reason: 'campaign_ended' };
+  }
+
+  // Phase 1: If an autonomous expedition is currently at a dilemma, resolve it safely!
+  const scoutState = getAutonomousScoutingState(state);
+  const activeExps = state.activeExpeditions ?? [];
+  const pendingAutoDilemma = activeExps.find((e) => {
+    const ext = e as ExpeditionWithCargo;
+    const isAuto =
+      ext.autonomous === true ||
+      (Boolean(scoutState?.activeAutonomousExpId) &&
+        scoutState?.activeAutonomousExpId === ext.id);
+    return isAuto && ext.status === 'dilemma';
+  }) as ExpeditionWithCargo | undefined;
+
+  if (pendingAutoDilemma) {
+    return resolveAutonomousExpeditionDilemma(state, pendingAutoDilemma, alertFn);
+  }
+
+  // Gate 2: Zero already-active expeditions
+  if (activeExps.length > 0) {
+    return { action: 'skipped', reason: 'expedition_already_active' };
+  }
+
+  // Gate 3: Day >= 6 and First Light not actively gating
+  if ((state.day ?? 1) < 6) {
+    return { action: 'skipped', reason: 'day_below_6' };
+  }
+  if (isFirstLightActivelyGating(state)) {
+    return { action: 'skipped', reason: 'first_light_gating' };
+  }
+
+  // Gate 4: Cooldown >= 4 days since last autonomous dispatch
+  if (!isAutonomousScoutCooldownReady(state, 4)) {
+    return { action: 'skipped', reason: 'cooldown_active' };
+  }
+
+  // Gate 5: Zero active raids, manhunters, fires, downed, or bleeding colonists
+  if (state.defense || state.pendingRaidNegotiation) {
+    return { action: 'skipped', reason: 'active_raid_defense' };
+  }
+  const hasHostiles = state.pawns.some(
+    (p) =>
+      !p.dead &&
+      !p.downed &&
+      !p.fleeing &&
+      (p.faction === 'raider' || p.faction === 'animal')
+  );
+  if (hasHostiles) {
+    return { action: 'skipped', reason: 'active_hostiles' };
+  }
+  const hasActiveFire = (state.tiles ?? []).some((row) =>
+    row.some((t) => (t.fire ?? 0) > 0)
+  );
+  if (hasActiveFire) {
+    return { action: 'skipped', reason: 'active_fire' };
+  }
+
+  const livingColonists = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead
+  );
+  const anyDownedOrBleeding = livingColonists.some(
+    (p) => p.downed || (p.bleeding ?? 0) > 0 || p.hp < p.maxHp * 0.7
+  );
+  if (anyDownedOrBleeding) {
+    return { action: 'skipped', reason: 'colonist_downed_or_bleeding' };
+  }
+
+  // Gate 6: Population >= 4 living healthy colonists at camp (leaves >= 3 defenders home!)
+  const healthyAtCamp = livingColonists.filter(
+    (p) =>
+      !p.awayOnExpeditionId &&
+      !p.downed &&
+      (p.bleeding ?? 0) <= 0 &&
+      p.hp >= p.maxHp * 0.85 &&
+      (p.food ?? 100) >= 35 &&
+      (p.mood ?? 100) >= 35
+  );
+  if (healthyAtCamp.length < 4) {
+    return { action: 'skipped', reason: 'population_below_4' };
+  }
+
+  // Gate 7: Surplus meals >= pop * 4 + 4 (plenty of food for rations + home buffer!)
+  const pop = livingColonists.length;
+  const requiredMeals = pop * 4 + 4;
+  if ((state.resources.meal ?? 0) < requiredMeals) {
+    return { action: 'skipped', reason: 'insufficient_surplus_meals' };
+  }
+
+  // Pick the highest-intellect/shooting healthy non-leader idle/available volunteer
+  const nonLeaderAvailable = healthyAtCamp.filter(
+    (p) =>
+      p.id !== state.mayorId &&
+      availableForAssignment(state, p) &&
+      (p.mentalBreakUntil ?? 0) <= state.gameTime
+  );
+  if (nonLeaderAvailable.length === 0) {
+    return { action: 'skipped', reason: 'no_available_volunteer' };
+  }
+
+  // Preserve at least 1 camp doctor when the colony has a designated medic
+  const campMedics = healthyAtCamp.filter(
+    (p) => Boolean(p.roles?.doctor) && (p.skills.medical ?? 0) >= 4
+  );
+  const soleMedicId = campMedics.length === 1 ? campMedics[0].id : undefined;
+  const safePool =
+    soleMedicId && nonLeaderAvailable.length > 1
+      ? nonLeaderAvailable.filter((p) => p.id !== soleMedicId)
+      : nonLeaderAvailable;
+
+  const idlePreferred = safePool.filter(
+    (p) => p.job.type === 'idle' || p.job.type === 'haul' || p.job.type === 'research'
+  );
+  const candidatePool = idlePreferred.length > 0 ? idlePreferred : safePool;
+
+  const scout = [...candidatePool].sort((a, b) => {
+    const scoreOf = (p: Pawn): number =>
+      (p.skills.intellectual + p.skills.shooting) * 10 +
+      (isRangedWeapon(p.weapon) ? 6 : 0) +
+      (p.job.type === 'idle' ? 5 : 0);
+    const diff = scoreOf(b) - scoreOf(a);
+    return diff !== 0 ? diff : a.id.localeCompare(b.id);
+  })[0];
+
+  if (!scout) {
+    return { action: 'skipped', reason: 'no_available_volunteer' };
+  }
+
+  // Pick nearest discovered unresolved non-echo mystery node
+  ensureWave13MysteryNodes(state);
+  const riskRank = (risk: WorldNode['risk']): number =>
+    risk === 'low' ? 0 : risk === 'medium' ? 1 : 2;
+  const campDistSq = (n: WorldNode): number => (n.x - 50) ** 2 + (n.y - 50) ** 2;
+
+  const eligibleNodes = (state.worldNodes ?? []).filter(
+    (n) =>
+      n.discovered &&
+      !n.resolved &&
+      n.kind !== 'echo_city' &&
+      n.id !== 'owed_life_kin'
+  );
+  if (eligibleNodes.length === 0) {
+    return { action: 'skipped', reason: 'no_unresolved_mystery_nodes' };
+  }
+
+  const orderedNodes = [...eligibleNodes].sort((a, b) => {
+    if (a.distanceDays !== b.distanceDays) return a.distanceDays - b.distanceDays;
+    const aMystery = WAVE13_MYSTERY_CHAIN_NODE_IDS.has(a.id) ? 0 : 1;
+    const bMystery = WAVE13_MYSTERY_CHAIN_NODE_IDS.has(b.id) ? 0 : 1;
+    if (aMystery !== bMystery) return aMystery - bMystery;
+    if (riskRank(a.risk) !== riskRank(b.risk)) return riskRank(a.risk) - riskRank(b.risk);
+    return campDistSq(a) - campDistSq(b);
+  });
+
+  // Verify the chosen node is fully provisionable while preserving the pop * 4 home meal buffer
+  const targetNode = orderedNodes.find((n) => {
+    const plan = calculateExpeditionProvisionPlan(state, n.id, [scout.id]);
+    return (
+      plan.canFullyProvision &&
+      (state.resources.meal ?? 0) - plan.mealsRequired >= pop * 4
+    );
+  });
+  if (!targetNode) {
+    return { action: 'skipped', reason: 'insufficient_rations_for_target' };
+  }
+
+  // Dispatch via the REAL launchExpedition paying REAL food rations!
+  const launched = launchExpedition(state, targetNode.id, [scout.id], alertFn, {
+    enforceRations: true,
+    allowUnprovisioned: false,
+  });
+  if (!launched) {
+    return { action: 'skipped', reason: 'launch_rejected', nodeId: targetNode.id };
+  }
+
+  const exp = (state.activeExpeditions ?? []).find(
+    (e) => e.nodeId === targetNode.id && e.pawnIds.includes(scout.id)
+  ) as ExpeditionWithCargo | undefined;
+
+  if (exp) {
+    exp.autonomous = true;
+    recordAutonomousScoutDispatch(state, exp.id, targetNode.id);
+    emitLiving(state, {
+      kind: 'effect',
+      action: 'autonomousScoutDispatch',
+      plan: `auto-scout-${targetNode.id}`,
+      actor: scout.id,
+      x: scout.x,
+      y: scout.y,
+      text: `${scout.name} volunteered for Autopilot scouting to ${targetNode.name} (leaving ${healthyAtCamp.length - 1} defenders at camp).`,
+      target: targetNode.name,
+      knownBy: [scout.id],
+    });
+  }
+
+  return {
+    action: 'dispatched',
+    expeditionId: exp?.id,
+    nodeId: targetNode.id,
+    scoutPawnId: scout.id,
+  };
+}
+
 
 
 

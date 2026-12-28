@@ -761,43 +761,50 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-10) : [],
     timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-5),
     resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
-    ...(Array.isArray(state.eventLog) && state.eventLog.length > 16
-      ? { eventLog: state.eventLog.slice(-16) }
+    ...(Array.isArray(state.eventLog) && state.eventLog.length > (aggressivePrune ? 8 : 16)
+      ? { eventLog: state.eventLog.slice(-(aggressivePrune ? 8 : 16)) }
       : {}),
-    ...(Array.isArray(state.worldNews) && state.worldNews.length > 12
-      ? { worldNews: state.worldNews.slice(-12) }
+    ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 6 : 12)
+      ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 6 : 12)) }
+      : {}),
+    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 8
+      ? { alerts: state.alerts.slice(-8) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 14 : 24)
-      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 14 : 24) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 10 : 24)
+      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 10 : 24) }
       : {}),
-    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 8 : 14)
+    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 6 : 14)
       ? {
           campNews: {
             ...state.campNews,
-            entries: state.campNews.entries.slice(0, aggressivePrune ? 8 : 14),
+            entries: state.campNews.entries.slice(0, aggressivePrune ? 6 : 14),
           },
         }
       : {}),
-    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 12 : 24)
+    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 8 : 24)
       ? {
           living: {
             ...state.living,
-            events: state.living.events.slice(-(aggressivePrune ? 12 : 24)),
+            events: state.living.events.slice(-(aggressivePrune ? 8 : 24)),
           },
         }
       : {}),
-    ...(aggressivePrune && state.autonomy && Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 8
+    ...(aggressivePrune && state.autonomy
       ? {
           autonomy: {
             ...state.autonomy,
-            projects: [
-              ...state.autonomy.projects.filter((pr) => pr.status !== 'used' && pr.status !== 'cancelled'),
-              ...state.autonomy.projects
-                .filter((pr) => pr.status === 'used' || pr.status === 'cancelled')
-                .slice(-4),
-            ],
-            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-8) : state.autonomy.log,
+            ...(Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 6
+              ? {
+                  projects: [
+                    ...state.autonomy.projects.filter((pr) => pr.status !== 'used' && pr.status !== 'cancelled'),
+                    ...state.autonomy.projects
+                      .filter((pr) => pr.status === 'used' || pr.status === 'cancelled')
+                      .slice(-3),
+                  ],
+                }
+              : {}),
+            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-6) : state.autonomy.log,
           },
         }
       : {}),
