@@ -48,10 +48,23 @@ import {
   type SignatureStories16State,
 } from '../game/story/signatureStories16';
 import {
+  buyLivestock,
+  getLivestockRanchSummary,
+  LIVESTOCK_PURCHASE_PRICES,
+  MAX_LIVESTOCK_HERD,
+  type BuyLivestockResult,
+  type LivestockRanchAnimalSummary,
+  type PurchasableLivestockSpecies,
+} from '../game/ai/animalHusbandry';
+import {
+  executeCaptiveNegotiation,
+  getCaptiveRosterSummary,
   getFamilyTreeSummary,
+  recordCaptiveTreatment,
   resolveFamilyLifeStage,
   SARI_STAGE_ORDER,
   setFamilyGrowthOptIn,
+  type CaptiveNegotiationOption,
   type EverydayBonds16State,
   type FamilyLifeStage,
   type FamilyLineageMilestone,
@@ -3432,6 +3445,408 @@ export function conveneHearingAction(
   };
 }
 
+// ============================================================================
+// Wave 26 Track 3: Living Ranch & Barn + Detention & Warden UI View Model
+// ============================================================================
+
+export const CAPTIVE_WARDEN_EMPTY_STATE = 'No captives held';
+
+export interface RanchAnimalUiItem {
+  id: string;
+  name: string;
+  species: LivestockRanchAnimalSummary['species'];
+  speciesLabel: string;
+  sheltered: boolean;
+  health: number;
+  hunger: number;
+  care: number;
+  yieldLabel: string;
+}
+
+export interface RanchBuyOptionUiItem {
+  species: PurchasableLivestockSpecies;
+  label: string;
+  speciesLabel: string;
+  price: number;
+  yieldLabel: string;
+  canAfford: boolean;
+  atCap: boolean;
+  canBuy: boolean;
+  disabledReason: string | null;
+}
+
+export interface CaptiveHeldUiItem {
+  pawnId: string;
+  name: string;
+  factionLabel: string;
+  daysHeld: number;
+  trustPct: number;
+  treatmentScore: number;
+  hasPrisonBed: boolean;
+  mealsProvided: number;
+  canCare: boolean;
+  canRecruit: boolean;
+  canRansom: boolean;
+  canRelease: boolean;
+  ransomSilver: number;
+  releaseGoodwill: number;
+  recruitDisabledReason: string | null;
+  ransomDisabledReason: string | null;
+  releaseDisabledReason: string | null;
+}
+
+export interface RanchAndCaptiveUiViewModel {
+  ranch: {
+    animals: RanchAnimalUiItem[];
+    totalCount: number;
+    maxCap: number;
+    pensCount: number;
+    shelteredCount: number;
+    fodderStock: number;
+    dailyMilkEggs: number;
+    dailyWool: number;
+    silverAvailable: number;
+    buyOptions: RanchBuyOptionUiItem[];
+  };
+  captives: {
+    held: CaptiveHeldUiItem[];
+    prisonBedCount: number;
+    recruitedCount: number;
+    ransomedCount: number;
+    releasedCount: number;
+    emptyStateMessage: string;
+  };
+  campaignEnded: boolean;
+}
+
+const RANCH_BUY_SPECS: ReadonlyArray<{
+  species: PurchasableLivestockSpecies;
+  shortName: string;
+  speciesLabel: string;
+  yieldLabel: string;
+}> = [
+  { species: 'chicken', shortName: 'Hen', speciesLabel: 'Coop Hen', yieldLabel: 'Eggs' },
+  { species: 'goat', shortName: 'Goat', speciesLabel: 'Frontier Goat', yieldLabel: 'Milk' },
+  { species: 'sheep', shortName: 'Sheep', speciesLabel: 'Highland Sheep', yieldLabel: 'Wool' },
+  { species: 'muffalo', shortName: 'Muffalo', speciesLabel: 'Drift Muffalo', yieldLabel: 'Milk & Wool' },
+];
+
+const YIELD_KIND_LABELS: Record<LivestockRanchAnimalSummary['yieldKind'], string> = {
+  eggs: 'Eggs',
+  milk: 'Milk',
+  wool: 'Wool',
+  milk_and_wool: 'Milk & Wool',
+  companionship: 'Companion',
+};
+
+function sanitizeRanchCaptiveDisplay(raw: string | undefined | null, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/\[histfig\]/gi, '')
+    .replace(/\s*\(\s*(?:alive|dead)\s*\)/gi, '')
+    .replace(/\b(?:pawn|raider|col|animal|cap|fac)[_-][a-z0-9_-]+\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function humanizeFactionDisplay(raw: string | undefined | null): string {
+  const cleaned = sanitizeRanchCaptiveDisplay(raw, '');
+  if (!cleaned) return 'Frontier Band';
+  if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(cleaned)) {
+    return cleaned
+      .split('_')
+      .map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : ''))
+      .join(' ');
+  }
+  return cleaned;
+}
+
+/**
+ * Pure zero-mutation view-model builder for Frontier Ranch & Barn and
+ * Detention & Warden Ledger cards in CivicDynastyTab.
+ * Safe on fresh, populated, captive, and sparse legacy saves.
+ */
+export function buildRanchAndCaptiveUiViewModel(state: GameState): RanchAndCaptiveUiViewModel {
+  const safeState = (state ?? {}) as GameState;
+  const campaignEnded = Boolean(safeState.gameOver || safeState.victory);
+  const silverAvailable =
+    safeState.resources && Number.isFinite(safeState.resources.silver)
+      ? Math.max(0, Math.floor(safeState.resources.silver))
+      : 0;
+  const mealAvailable =
+    safeState.resources && Number.isFinite(safeState.resources.meal)
+      ? Math.max(0, Math.floor(safeState.resources.meal))
+      : 0;
+
+  const ranchSummary = getLivestockRanchSummary(safeState);
+  const maxCap = ranchSummary.maxLivestockCap || MAX_LIVESTOCK_HERD;
+  const totalCount = ranchSummary.livestockCount;
+  const atCap = totalCount >= maxCap;
+
+  const animals: RanchAnimalUiItem[] = ranchSummary.animals.map((a) => ({
+    id: a.id,
+    name: sanitizeRanchCaptiveDisplay(a.name, a.speciesLabel),
+    species: a.species,
+    speciesLabel: sanitizeRanchCaptiveDisplay(a.speciesLabel, 'Livestock'),
+    sheltered: Boolean(a.sheltered),
+    health: Math.round(a.health),
+    hunger: Math.round(a.hunger),
+    care: Math.round(a.care),
+    yieldLabel: YIELD_KIND_LABELS[a.yieldKind] ?? 'Produce',
+  }));
+
+  const buyOptions: RanchBuyOptionUiItem[] = RANCH_BUY_SPECS.map((spec) => {
+    const price = ranchSummary.prices[spec.species] ?? LIVESTOCK_PURCHASE_PRICES[spec.species];
+    const canAfford = silverAvailable >= price;
+    const canBuy = !campaignEnded && !atCap && canAfford;
+    let disabledReason: string | null = null;
+    if (campaignEnded) {
+      disabledReason = 'Campaign has ended.';
+    } else if (atCap) {
+      disabledReason = `Barn full (${totalCount}/${maxCap}).`;
+    } else if (!canAfford) {
+      disabledReason = `Need ${price} Silver (have ${silverAvailable}).`;
+    }
+    return {
+      species: spec.species,
+      label: `Buy ${spec.shortName} (${price} Ag)`,
+      speciesLabel: spec.speciesLabel,
+      price,
+      yieldLabel: spec.yieldLabel,
+      canAfford,
+      atCap,
+      canBuy,
+      disabledReason,
+    };
+  });
+
+  const hasValidGridAndPawns =
+    Array.isArray(safeState.tiles) &&
+    safeState.tiles.length > 0 &&
+    Array.isArray(safeState.pawns) &&
+    safeState.resources != null;
+  const hasLivingColonist = Array.isArray(safeState.pawns)
+    ? safeState.pawns.some((p) => p && p.faction === 'colony' && !p.dead)
+    : false;
+
+  const captiveSummary = hasValidGridAndPawns
+    ? getCaptiveRosterSummary(safeState)
+    : {
+        held: [],
+        totalHeld: 0,
+        prisonBedCount: 0,
+        recruitedCount: 0,
+        ransomedCount: 0,
+        releasedCount: 0,
+      };
+
+  const held: CaptiveHeldUiItem[] = captiveSummary.held.map((entry) => {
+    const canRecruit = !campaignEnded && entry.canRecruit;
+    const canRansom = !campaignEnded && entry.canRansom;
+    const canRelease = !campaignEnded && entry.canRelease;
+    const canCare = !campaignEnded && hasLivingColonist && mealAvailable >= 1;
+
+    const recruitDisabledReason = campaignEnded
+      ? 'Campaign has ended.'
+      : entry.canRecruit
+        ? null
+        : sanitizeRanchCaptiveDisplay(
+            entry.recruitBlockers[0],
+            'Needs higher trust and humane care to recruit.'
+          );
+    const ransomDisabledReason = campaignEnded
+      ? 'Campaign has ended.'
+      : entry.canRansom
+        ? null
+        : hasLivingColonist
+          ? 'Origin faction refuses ransom due to abuse history.'
+          : 'No living colonist available to negotiate.';
+    const releaseDisabledReason = campaignEnded
+      ? 'Campaign has ended.'
+      : entry.canRelease
+        ? null
+        : 'No living colonist available to escort release.';
+
+    return {
+      pawnId: entry.pawnId,
+      name: sanitizeRanchCaptiveDisplay(entry.name, 'Detained Raider'),
+      factionLabel: humanizeFactionDisplay(entry.factionLabel),
+      daysHeld: Math.max(0, Math.floor(entry.daysHeld)),
+      trustPct: Math.max(0, Math.min(100, Math.round(entry.trustPct))),
+      treatmentScore: Math.max(0, Math.min(100, Math.round(entry.treatmentScore))),
+      hasPrisonBed: Boolean(entry.hasPrisonBed),
+      mealsProvided: Math.max(0, Math.floor(entry.mealsProvided)),
+      canCare,
+      canRecruit,
+      canRansom,
+      canRelease,
+      ransomSilver: Math.max(0, Math.round(entry.ransomSilver)),
+      releaseGoodwill: Math.round(entry.releaseGoodwill),
+      recruitDisabledReason,
+      ransomDisabledReason,
+      releaseDisabledReason,
+    };
+  });
+
+  return {
+    ranch: {
+      animals,
+      totalCount,
+      maxCap,
+      pensCount: ranchSummary.pensCount,
+      shelteredCount: ranchSummary.shelteredCount,
+      fodderStock: ranchSummary.fodderStock,
+      dailyMilkEggs: ranchSummary.dailyMilkEggs,
+      dailyWool: ranchSummary.dailyWool,
+      silverAvailable,
+      buyOptions,
+    },
+    captives: {
+      held,
+      prisonBedCount: captiveSummary.prisonBedCount,
+      recruitedCount: captiveSummary.recruitedCount,
+      ransomedCount: captiveSummary.ransomedCount,
+      releasedCount: captiveSummary.releasedCount,
+      emptyStateMessage: CAPTIVE_WARDEN_EMPTY_STATE,
+    },
+    campaignEnded,
+  };
+}
+
+function pickCaptiveNegotiator(state: GameState): Pawn | null {
+  const candidates = (state.pawns ?? []).filter(
+    (p) => p && p.faction === 'colony' && !p.dead && !p.downed
+  );
+  if (candidates.length === 0) {
+    return (state.pawns ?? []).find((p) => p && p.faction === 'colony' && !p.dead) ?? null;
+  }
+  return [...candidates].sort(
+    (a, b) => (b.skills?.intellectual ?? 0) - (a.skills?.intellectual ?? 0) || a.id.localeCompare(b.id)
+  )[0];
+}
+
+/**
+ * Interactive 1-tap paid livestock purchase wrapper.
+ * Strictly delegates to Wave 26 buyLivestock (real Silver debit, zero free animals).
+ */
+export function buyLivestockAction(
+  state: GameState,
+  species: PurchasableLivestockSpecies,
+  customName?: string
+): BuyLivestockResult & { message: string } {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      costSilver: 0,
+      reason: 'Campaign has ended.',
+      message: 'Cannot purchase livestock after the campaign ends.',
+    };
+  }
+  const res = buyLivestock(state, species, customName);
+  return {
+    ...res,
+    message: sanitizeRanchCaptiveDisplay(res.reason, res.ok ? 'Livestock purchased.' : 'Purchase failed.'),
+  };
+}
+
+/**
+ * Interactive 1-tap captive negotiation wrapper (Recruit, Ransom, Release).
+ * Delegates strictly to executeCaptiveNegotiation using the highest-social living colonist.
+ */
+export function captiveNegotiationAction(
+  state: GameState,
+  pawnId: string,
+  option: CaptiveNegotiationOption
+): {
+  ok: boolean;
+  option: CaptiveNegotiationOption;
+  silverGained?: number;
+  goodwillDelta?: number;
+  blockers?: string[];
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      option,
+      blockers: ['Campaign has ended.'],
+      message: 'Cannot resolve captives after the campaign ends.',
+    };
+  }
+  const negotiator = pickCaptiveNegotiator(state);
+  if (!negotiator) {
+    return {
+      ok: false,
+      option,
+      blockers: ['No living colonist available to negotiate.'],
+      message: 'No living colonist is available to handle captive negotiations.',
+    };
+  }
+  const res = executeCaptiveNegotiation(state, pawnId, option, negotiator.id);
+  if (!res.ok) {
+    const reason = sanitizeRanchCaptiveDisplay(
+      res.blockers?.[0],
+      'Captive action is currently unavailable.'
+    );
+    return { ok: false, option, blockers: res.blockers, message: reason };
+  }
+  const captiveName = sanitizeRanchCaptiveDisplay(res.captive?.pawnName, 'Captive');
+  if (option === 'recruit') {
+    return {
+      ok: true,
+      option,
+      message: `${captiveName} accepted ${negotiator.name}'s offer and joined the colony.`,
+    };
+  }
+  if (option === 'ransom') {
+    const silver = res.silverGained ?? 0;
+    return {
+      ok: true,
+      option,
+      silverGained: silver,
+      message: `${captiveName} was ransomed for +${silver} Silver.`,
+    };
+  }
+  const gw = res.goodwillDelta ?? 0;
+  const gwText = `${gw >= 0 ? '+' : ''}${gw} Goodwill`;
+  return {
+    ok: true,
+    option,
+    goodwillDelta: gw,
+    message: `${captiveName} was released (${gwText}).`,
+  };
+}
+
+/**
+ * Interactive 1-tap humane warden meal care (spends 1 real meal from state.resources.meal).
+ */
+export function tendCaptiveWithMealAction(
+  state: GameState,
+  pawnId: string
+): { ok: boolean; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot tend captives after the campaign ends.' };
+  }
+  const warden = pickCaptiveNegotiator(state);
+  if (!warden) {
+    return { ok: false, message: 'No living colonist is available to serve warden duty.' };
+  }
+  if ((state.resources.meal ?? 0) < 1) {
+    return { ok: false, message: 'Need at least 1 Meal to serve a humane ration.' };
+  }
+  const res = recordCaptiveTreatment(state, pawnId, 'humane_meal');
+  if (!res.ok) {
+    return { ok: false, message: res.error ?? 'Active captive not found.' };
+  }
+  state.resources.meal = Math.max(0, Number((state.resources.meal - 1).toFixed(2)));
+  const captiveName = sanitizeRanchCaptiveDisplay(res.captive?.pawnName, 'Captive');
+  return {
+    ok: true,
+    message: `${warden.name} brought a warm meal to ${captiveName} (-1 Meal, trust improved).`,
+  };
+}
+
 type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
@@ -3674,6 +4089,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [hearingFeedback, setHearingFeedback] = useState<string | null>(null);
   const [politicsFeedback, setPoliticsFeedback] = useState<string | null>(null);
   const [familyFeedback, setFamilyFeedback] = useState<string | null>(null);
+  const [ranchFeedback, setRanchFeedback] = useState<string | null>(null);
+  const [captiveFeedback, setCaptiveFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
@@ -3684,6 +4101,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const venuesVm = useMemo(() => buildPrivateCitizenVenuesViewModel(s), [s, panelTick]);
   const politicsVm = useMemo(() => buildPoliticsHooksViewModel(s), [s, panelTick]);
   const familyVm = useMemo(() => buildFamilyDynastyUiViewModel(s), [s, panelTick]);
+  const ranchCaptiveVm = useMemo(() => buildRanchAndCaptiveUiViewModel(s), [s, panelTick]);
 
   const showInn = filter === 'all' || filter === 'inn';
   const showPolitics = filter === 'all' || filter === 'politics';
@@ -3692,6 +4110,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const showDynasty = filter === 'all' || filter === 'dynasty';
   const showCharterAndFestivals = showPolitics || showCivic;
   const showCitizenVenues = showCivic || showDynasty;
+  const showRanch = showCivic || showDynasty;
+  const showCaptives = showPolitics || showCivic;
 
   const filters: ReadonlyArray<{ id: DynastySubFilter; label: string }> = [
     { id: 'all', label: 'All' },
@@ -3738,6 +4158,18 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyRanch = (message: string, ok: boolean) => {
+    setRanchFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyCaptive = (message: string, ok: boolean) => {
+    setCaptiveFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -3766,6 +4198,296 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
       {/* CARD 0A: FRONTIER INN & SEASONAL TRAVELLERS                       */}
       {/* ================================================================= */}
       {showInn && <FrontierInnSection s={s} save={save} />}
+
+      {/* ================================================================= */}
+      {/* CARD 0A-2: FRONTIER RANCH & BARN (PAID LIVESTOCK & DAILY YIELDS)  */}
+      {/* ================================================================= */}
+      {showRanch && (
+        <section className={cardCls} data-testid="ranch-barn-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <PawPrint size={18} aria-hidden="true" /> Frontier Ranch &amp; Barn
+            </h3>
+            <span
+              data-testid="ranch-herd-counter"
+              className={`${pillCls} whitespace-nowrap shrink-0`}
+            >
+              {ranchCaptiveVm.ranch.totalCount}/{ranchCaptiveVm.ranch.maxCap} Herd
+            </span>
+          </div>
+
+          {ranchFeedback && (
+            <div
+              role="status"
+              data-testid="ranch-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#71BD88]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{ranchFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setRanchFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Ranch KPI Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs rf-nums">
+            <div className={subCardCls}>
+              <div className="text-[11px] text-[#AEC0C1]">Milk &amp; Eggs</div>
+              <div className="font-bold text-[#9BDFAC]" data-testid="ranch-daily-milk-eggs">
+                +{ranchCaptiveVm.ranch.dailyMilkEggs}/day
+              </div>
+            </div>
+            <div className={subCardCls}>
+              <div className="text-[11px] text-[#AEC0C1]">Daily Wool</div>
+              <div className="font-bold text-[#A1DCEB]" data-testid="ranch-daily-wool">
+                +{ranchCaptiveVm.ranch.dailyWool}/day
+              </div>
+            </div>
+            <div className={subCardCls}>
+              <div className="text-[11px] text-[#AEC0C1]">Barn Shelter</div>
+              <div className="font-bold text-[#F1EDE2]" data-testid="ranch-shelter-status">
+                {ranchCaptiveVm.ranch.shelteredCount}/{ranchCaptiveVm.ranch.totalCount} sheltered
+              </div>
+            </div>
+            <div className={subCardCls}>
+              <div className="text-[11px] text-[#AEC0C1]">Fodder / Silver</div>
+              <div className="font-bold text-[#FFCA80]">
+                {ranchCaptiveVm.ranch.fodderStock} hay · {ranchCaptiveVm.ranch.silverAvailable} Ag
+              </div>
+            </div>
+          </div>
+
+          {/* Living Livestock Roster Pills */}
+          {ranchCaptiveVm.ranch.animals.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5" data-testid="ranch-animal-roster">
+              {ranchCaptiveVm.ranch.animals.map((animal) => (
+                <span
+                  key={animal.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#162328] border border-white/10 text-[11px] text-[#F1EDE2] max-w-full"
+                >
+                  <strong className="truncate">{animal.name}</strong>
+                  <span className="text-[#AEC0C1] shrink-0">{animal.speciesLabel}</span>
+                  <span
+                    className={
+                      'px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ' +
+                      (animal.sheltered
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : 'bg-[#F1A543]/20 text-[#FFCA80]')
+                    }
+                  >
+                    {animal.sheltered ? 'Sheltered' : 'Open'}
+                  </span>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p className={hintCls} data-testid="ranch-empty-note">
+              No livestock in the camp barn yet. Purchase animals with Silver for steady daily eggs, milk, and wool.
+            </p>
+          )}
+
+          {/* 1-Tap Paid Livestock Purchase Controls */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="ranch-buy-grid">
+            {ranchCaptiveVm.ranch.buyOptions.map((opt) => (
+              <div key={opt.species} className="space-y-1 min-w-0">
+                <button
+                  type="button"
+                  data-testid={`buy-livestock-btn-${opt.species}`}
+                  disabled={!opt.canBuy}
+                  title={opt.disabledReason ?? `${opt.speciesLabel} · Yields ${opt.yieldLabel}`}
+                  onClick={() => {
+                    const res = buyLivestockAction(s, opt.species);
+                    notifyRanch(res.message, res.ok);
+                  }}
+                  className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 transition rim-btn-steel border-[#E8AD55]/45 text-[#F1EDE2] hover:border-[#E8AD55] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                >
+                  <span className="truncate">{opt.label}</span>
+                  <span className="text-[10px] font-semibold opacity-90 whitespace-nowrap shrink-0">
+                    {opt.yieldLabel}
+                  </span>
+                </button>
+                {opt.disabledReason && (
+                  <p className="text-[10px] text-slate-400 px-1 truncate">{opt.disabledReason}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0A-3: DETENTION & WARDEN LEDGER (CAPTIVES)                   */}
+      {/* ================================================================= */}
+      {showCaptives && (
+        <section className={cardCls} data-testid="captive-warden-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <KeyRound size={18} aria-hidden="true" /> Detention &amp; Warden Ledger
+            </h3>
+            <span
+              data-testid="captive-held-counter"
+              className={`${pillCls} whitespace-nowrap shrink-0`}
+            >
+              {ranchCaptiveVm.captives.held.length} Held · {ranchCaptiveVm.captives.prisonBedCount}{' '}
+              {ranchCaptiveVm.captives.prisonBedCount === 1 ? 'Bed' : 'Beds'}
+            </span>
+          </div>
+
+          {captiveFeedback && (
+            <div
+              role="status"
+              data-testid="captive-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{captiveFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setCaptiveFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {ranchCaptiveVm.captives.held.length === 0 ? (
+            <div className={subCardCls} data-testid="captive-warden-empty">
+              <div className="text-xs font-bold text-[#F1EDE2]">
+                {ranchCaptiveVm.captives.emptyStateMessage}
+              </div>
+              <p className={hintCls}>
+                Downed raiders detained by camp wardens appear here for humane persuasion, recruitment, ransom, or diplomatic release.
+              </p>
+              {(ranchCaptiveVm.captives.recruitedCount > 0 ||
+                ranchCaptiveVm.captives.ransomedCount > 0 ||
+                ranchCaptiveVm.captives.releasedCount > 0) && (
+                <p className="text-[11px] text-[#A1DCEB] rf-nums">
+                  Past outcomes: {ranchCaptiveVm.captives.recruitedCount} recruited ·{' '}
+                  {ranchCaptiveVm.captives.ransomedCount} ransomed ·{' '}
+                  {ranchCaptiveVm.captives.releasedCount} released
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2" data-testid="captive-warden-list">
+              {ranchCaptiveVm.captives.held.map((cap) => {
+                const goodwillLabel =
+                  cap.releaseGoodwill >= 0
+                    ? `+${cap.releaseGoodwill} Goodwill`
+                    : `${cap.releaseGoodwill} Goodwill`;
+                return (
+                  <article
+                    key={cap.pawnId}
+                    data-testid={`captive-card-${cap.pawnId}`}
+                    className={subCardCls}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <strong className="text-xs text-[#F5EFE5] break-words">{cap.name}</strong>
+                        <span className="ml-1.5 text-[11px] text-[#AEC0C1]">
+                          {cap.factionLabel}
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-[#1B2B30] text-[#A1DCEB] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0">
+                        {cap.daysHeld}d held · {cap.hasPrisonBed ? 'Prison Bed' : 'Restrained'}
+                      </span>
+                    </div>
+
+                    {/* Trust & Persuasion Progress Bar */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] rf-nums">
+                        <span className="text-[#AEC0C1]">Trust &amp; Persuasion</span>
+                        <span className="font-bold text-[#9BDFAC]">
+                          {cap.trustPct}% · Care {cap.treatmentScore}/100
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${cap.name} trust progress`}
+                        aria-valuenow={cap.trustPct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        className="w-full h-2 rounded-full bg-[#1C2A2F] overflow-hidden"
+                      >
+                        <div
+                          className="h-full rounded-full bg-[#71BD88] transition-all"
+                          style={{ width: `${cap.trustPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {cap.recruitDisabledReason && (
+                      <p className="text-[11px] text-slate-400 leading-snug">
+                        Recruit locked: {cap.recruitDisabledReason}
+                      </p>
+                    )}
+
+                    {/* 1-Tap Captive Resolution & Care Buttons (>= 44px, 390px safe 2x2 grid) */}
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        data-testid={`captive-recruit-btn-${cap.pawnId}`}
+                        disabled={!cap.canRecruit}
+                        title={cap.recruitDisabledReason ?? `Recruit ${cap.name}`}
+                        onClick={() => {
+                          const res = captiveNegotiationAction(s, cap.pawnId, 'recruit');
+                          notifyCaptive(res.message, res.ok);
+                        }}
+                        className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition bg-[#71BD88]/20 border-[#71BD88]/55 text-[#9BDFAC] hover:border-[#71BD88] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                      >
+                        Recruit
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`captive-ransom-btn-${cap.pawnId}`}
+                        disabled={!cap.canRansom}
+                        title={cap.ransomDisabledReason ?? `Ransom ${cap.name} for ${cap.ransomSilver} Silver`}
+                        onClick={() => {
+                          const res = captiveNegotiationAction(s, cap.pawnId, 'ransom');
+                          notifyCaptive(res.message, res.ok);
+                        }}
+                        className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition bg-[#E8AD55]/18 border-[#E8AD55]/55 text-[#FFCA80] hover:border-[#E8AD55] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                      >
+                        Ransom (+{cap.ransomSilver} Ag)
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`captive-release-btn-${cap.pawnId}`}
+                        disabled={!cap.canRelease}
+                        title={cap.releaseDisabledReason ?? `Release ${cap.name} (${goodwillLabel})`}
+                        onClick={() => {
+                          const res = captiveNegotiationAction(s, cap.pawnId, 'release');
+                          notifyCaptive(res.message, res.ok);
+                        }}
+                        className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition bg-[#65B5CE]/18 border-[#65B5CE]/55 text-[#A1DCEB] hover:border-[#65B5CE] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                      >
+                        Release ({goodwillLabel})
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`captive-meal-btn-${cap.pawnId}`}
+                        disabled={!cap.canCare}
+                        title="Spend 1 Meal to improve captive trust and treatment"
+                        onClick={() => {
+                          const res = tendCaptiveWithMealAction(s, cap.pawnId);
+                          notifyCaptive(res.message, res.ok);
+                        }}
+                        className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition rim-btn-steel border-white/15 text-[#F1EDE2] hover:border-[#E8AD55]/60 disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                      >
+                        Give Meal (-1)
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* CARD 0B: CIVIC CHARTER EDICTS (MAX 2 ACTIVE)                      */}

@@ -82,8 +82,18 @@ function makeStockpileVisualState(seed = 220322): GameState {
   const colonists: Pawn[] = [];
   for (let i = 0; i < 4; i++) {
     const src = baseColonists[i] ?? template;
+    const cloned = structuredClone(src);
+    if (cloned.appearance) {
+      cloned.appearance = {
+        ...cloned.appearance,
+        shirtColor: '#334155',
+        outfitColor: '#334155',
+        accentColor: '#64748b',
+        hairColor: '#4b3621',
+      };
+    }
     colonists.push({
-      ...structuredClone(src),
+      ...cloned,
       id: `w22_col_${i + 1}`,
       name: ['Sera', 'Bram', 'Kael', 'Tessa'][i] ?? `Settler ${i + 1}`,
       faction: 'colony',

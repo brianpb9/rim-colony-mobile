@@ -1,8 +1,9 @@
 import { getColonyIndex, getRoomAt } from '../colonyIndex';
-import { getAmbientTemperature } from '../engine';
+import { addAlert, getAmbientTemperature } from '../engine';
 import { isAtCamp } from '../character/journey';
-import { saveStraw } from '../character/wardrobe';
+import { clothStock, saveStraw } from '../character/wardrobe';
 import type { GameState, Pawn } from '../types';
+import { announce } from '../world/campNews';
 import { registerLivingWorldDailyHook } from '../world/livingWorld';
 
 // ============================================================================
@@ -10,8 +11,25 @@ import { registerLivingWorldDailyHook } from '../world/livingWorld';
 // ============================================================================
 
 export type AnimalSpecies = 'goat' | 'sheep' | 'chicken' | 'muffalo' | 'pet_dog';
+export type PurchasableLivestockSpecies = 'goat' | 'sheep' | 'chicken' | 'muffalo';
 export type AnimalKind = 'livestock' | 'pet';
 export type AnimalSex = 'female' | 'male';
+
+export const MAX_LIVESTOCK_HERD = 14;
+
+export const LIVESTOCK_PURCHASE_PRICES: Record<'goat' | 'sheep' | 'chicken' | 'muffalo', number> = {
+  chicken: 30,
+  goat: 65,
+  sheep: 75,
+  muffalo: 120,
+};
+
+const LIVESTOCK_DEFAULT_NAMES: Record<PurchasableLivestockSpecies, readonly string[]> = {
+  chicken: ['Pip', 'Speckle', 'Clover', 'Amber', 'Biscuit', 'Henny', 'Pebble', 'Buttercup'],
+  goat: ['Bramble', 'Thistle', 'Nutmeg', 'Hazel', 'Juniper', 'Barley', 'Oat', 'Sorrel'],
+  sheep: ['Fleece', 'Woolly', 'Cloud', 'Mallow', 'Willow', 'Cotton', 'Meadow', 'Linen'],
+  muffalo: ['Drift', 'Tundra', 'Glacier', 'Frost', 'Boreal', 'Summit', 'Atlas', 'Kodiak'],
+};
 
 export interface SpeciesProfile {
   species: AnimalSpecies;
@@ -218,11 +236,51 @@ export interface HusbandryStepResult {
   harvestedMilk: number;
   harvestedEggs: number;
   harvestedWool: number;
+  convertedCloth?: number;
   newbornIds: string[];
   deceasedIds: string[];
   cropDamageEvents: number;
   petMoodBonus: number;
   wildlifePressure: WildlifePressureReport;
+}
+
+export interface BuyLivestockResult {
+  ok: boolean;
+  animal?: AnimalRecord;
+  pen?: AnimalPen;
+  costSilver: number;
+  reason: string;
+}
+
+export interface LivestockRanchAnimalSummary {
+  id: string;
+  name: string;
+  species: AnimalSpecies;
+  speciesLabel: string;
+  kind: AnimalKind;
+  sex: AnimalSex;
+  isAdult: boolean;
+  hunger: number;
+  health: number;
+  care: number;
+  sheltered: boolean;
+  penId?: string;
+  x: number;
+  y: number;
+  yieldKind: SpeciesProfile['yieldKind'];
+}
+
+export interface LivestockRanchSummary {
+  animals: LivestockRanchAnimalSummary[];
+  livestockCount: number;
+  maxLivestockCap: number;
+  pensCount: number;
+  shelteredCount: number;
+  fodderStock: number;
+  dailyMilkEggs: number;
+  dailyWool: number;
+  petMoodBonus: number;
+  prices: Record<PurchasableLivestockSpecies, number>;
 }
 
 export function createAnimalHusbandryState(): AnimalHusbandryState {
@@ -651,9 +709,17 @@ export function stepAnimalHusbandry(state: GameState, dtDays: number): Husbandry
     }
 
     const stillNeededAfterFodder = Math.max(0, feedNeeded - feedObtained);
-    if (stillNeededAfterFodder > 0 && state.resources.raw_food > 0) {
-      // Pets and starving livestock eat colony raw_food if fodder is exhausted
-      const rawTake = Math.min(stillNeededAfterFodder, state.resources.raw_food);
+    if (stillNeededAfterFodder > 0 && animal.sheltered && prof.canGraze && remainingGrazePool > 0 && ambientTemp > 0) {
+      const pastureTake = Math.min(stillNeededAfterFodder, remainingGrazePool);
+      remainingGrazePool -= pastureTake;
+      feedObtained += pastureTake;
+      grazedUnits += pastureTake;
+    }
+
+    const stillNeededAfterPasture = Math.max(0, feedNeeded - feedObtained);
+    if (stillNeededAfterPasture > 0 && state.resources.raw_food > 0) {
+      // Pets and winter-sheltered livestock eat colony raw_food if fodder & pasture are exhausted
+      const rawTake = Math.min(stillNeededAfterPasture, state.resources.raw_food);
       state.resources.raw_food = Number(Math.max(0, state.resources.raw_food - rawTake).toFixed(2));
       feedObtained += rawTake;
       feedUsedFromRawFood += rawTake;
@@ -744,14 +810,16 @@ export function stepAnimalHusbandry(state: GameState, dtDays: number): Husbandry
     }
   }
 
-  // Resolve due pregnancies first
+  // Resolve due pregnancies first (bounded by pen capacity and MAX_LIVESTOCK_HERD)
+  let livingLivestockTotal = h.animals.filter((a) => !a.dead && a.kind === 'livestock').length;
   for (const mother of aliveSnapshot) {
     if (mother.dead || mother.pregnantUntilDay == null) continue;
     if (effectiveDay >= mother.pregnantUntilDay) {
       const prof = LIVESTOCK_SPECIES[mother.species];
       const pen = mother.penId ? h.pens.find((p) => p.id === mother.penId) : undefined;
       const penFull = pen ? (activePenCounts.get(pen.id) ?? 0) >= pen.capacity : false;
-      if (!penFull) {
+      const herdFull = prof.kind === 'livestock' && livingLivestockTotal >= MAX_LIVESTOCK_HERD;
+      if (!penFull && !herdFull) {
         const babySex: AnimalSex = (h.serial + 1) % 2 === 0 ? 'female' : 'male';
         const baby = addAnimalToColony(state, {
           name: `${prof.label.split(' ').pop() ?? mother.species} #${h.serial + 1}`,
@@ -769,6 +837,7 @@ export function stepAnimalHusbandry(state: GameState, dtDays: number): Husbandry
           baby.parentIds = [mother.id, mother.mateId];
         }
         if (pen) activePenCounts.set(pen.id, (activePenCounts.get(pen.id) ?? 0) + 1);
+        if (prof.kind === 'livestock') livingLivestockTotal += 1;
         newbornIds.push(baby.id);
         h.totals.birthsCount++;
       }
@@ -991,22 +1060,293 @@ export function restoreAnimalHusbandry(state: GameState, raw: unknown): AnimalHu
   return restored;
 }
 
+function pickDefaultLivestockName(
+  species: PurchasableLivestockSpecies,
+  existingNames: Set<string>,
+  serialHint: number
+): string {
+  const pool = LIVESTOCK_DEFAULT_NAMES[species];
+  for (let i = 0; i < pool.length; i++) {
+    const candidate = pool[(serialHint + i) % pool.length];
+    if (!existingNames.has(candidate.toLowerCase())) return candidate;
+  }
+  const base = pool[serialHint % pool.length];
+  let n = 2;
+  while (existingNames.has(`${base} ${n}`.toLowerCase())) n++;
+  return `${base} ${n}`;
+}
+
+function isAnimalShelteredReadOnly(
+  animal: AnimalRecord,
+  pens: readonly AnimalPen[]
+): boolean {
+  if (animal.sheltered) return true;
+  for (const pen of pens) {
+    if (!pen.roofed) continue;
+    if (animal.penId && pen.id === animal.penId) return true;
+    if (
+      animal.x >= pen.x &&
+      animal.x < pen.x + pen.width &&
+      animal.y >= pen.y &&
+      animal.y < pen.y + pen.height
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Wave 8 (W8-E): Idempotent daily bridge called from stepLivingWorldDay.
- * Only advances husbandry when the colony actually owns living animals and
- * hasn't already stepped on `state.day`, preserving zero overhead for animal-free tests.
+ * Wave 26 Track 2: Strictly paid livestock purchase (ZERO free animals).
+ * Deducts exact Silver from `state.resources.silver`, enforces max herd cap (<= 14),
+ * ensures a default Camp Pasture & Barn pen exists, adds the animal via `addAnimalToColony`,
+ * and logs a clean English alert & chronicle entry.
+ */
+export function buyLivestock(
+  state: GameState,
+  species: PurchasableLivestockSpecies,
+  customName?: string
+): BuyLivestockResult {
+  if (!Object.hasOwn(LIVESTOCK_PURCHASE_PRICES, species)) {
+    return {
+      ok: false,
+      costSilver: 0,
+      reason: 'Selected species is not available for livestock purchase.',
+    };
+  }
+
+  const price = LIVESTOCK_PURCHASE_PRICES[species];
+  const currentSilver = Number.isFinite(state.resources.silver) ? state.resources.silver : 0;
+  if (currentSilver < price) {
+    return {
+      ok: false,
+      costSilver: 0,
+      reason: `Insufficient Silver (need ${price} Silver, have ${Math.floor(currentSilver)} Silver).`,
+    };
+  }
+
+  const existingLivingLivestock = (state.animalHusbandry?.animals ?? []).filter(
+    (a) => !a.dead && a.kind === 'livestock'
+  );
+  if (existingLivingLivestock.length >= MAX_LIVESTOCK_HERD) {
+    return {
+      ok: false,
+      costSilver: 0,
+      reason: `Barn pasture is at full capacity (${MAX_LIVESTOCK_HERD}/${MAX_LIVESTOCK_HERD} livestock).`,
+    };
+  }
+
+  // Strictly debit exact Silver first
+  state.resources.silver = Number(Math.max(0, currentSilver - price).toFixed(2));
+
+  const h = getAnimalHusbandryState(state);
+  let pen = h.pens[0];
+  if (!pen) {
+    const anchorX = state.landing?.x ?? Math.floor(state.width / 2);
+    const anchorY = state.landing?.y ?? Math.floor(state.height / 2);
+    const penX = Math.max(2, Math.min(state.width - 7, Math.floor(anchorX) + 3));
+    const penY = Math.max(2, Math.min(state.height - 6, Math.floor(anchorY) + 2));
+    pen = registerAnimalPen(state, {
+      id: 'camp-pasture',
+      label: 'Camp Pasture & Barn',
+      x: penX,
+      y: penY,
+      width: 5,
+      height: 4,
+      roofed: true,
+      fenced: true,
+      capacity: MAX_LIVESTOCK_HERD,
+    });
+  }
+
+  const existingNames = new Set(
+    h.animals.filter((a) => !a.dead).map((a) => a.name.trim().toLowerCase())
+  );
+  const cleanedCustom = typeof customName === 'string' ? customName.trim().slice(0, 24) : '';
+  const animalName =
+    cleanedCustom.length > 0
+      ? cleanedCustom
+      : pickDefaultLivestockName(species, existingNames, h.serial);
+
+  const slot = existingLivingLivestock.length;
+  const spawnX = pen.x + (slot % Math.max(1, pen.width));
+  const spawnY = pen.y + (Math.floor(slot / Math.max(1, pen.width)) % Math.max(1, pen.height));
+  const profile = LIVESTOCK_SPECIES[species];
+
+  const animal = addAnimalToColony(state, {
+    name: animalName,
+    species,
+    ageDays: profile.adultAgeDays,
+    x: spawnX,
+    y: spawnY,
+    penId: pen.id,
+    hunger: 88,
+    health: 100,
+    care: 82,
+  });
+
+  const message = `${animal.name} (${profile.label}) joined ${pen.label} for ${price} Silver.`;
+  addAlert(state, 'Livestock Acquired', message, 'good', animal.x, animal.y);
+
+  const announcer = state.pawns.find(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+  );
+  if (announcer) {
+    announce(state, {
+      actor: announcer,
+      category: 'market',
+      title: 'Livestock Acquired',
+      text: message,
+      plan: `buy_livestock_${animal.id}`,
+    });
+  }
+
+  return {
+    ok: true,
+    animal,
+    pen,
+    costSilver: price,
+    reason: message,
+  };
+}
+
+/**
+ * Wave 26 Track 2: Pure read-only livestock ranch summary for UI & 2.5D renderer.
+ * Guaranteed zero mutation (safe on legacy saves with no animalHusbandry store).
+ */
+export function getLivestockRanchSummary(state: GameState): LivestockRanchSummary {
+  const h = state.animalHusbandry;
+  const prices: Record<PurchasableLivestockSpecies, number> = {
+    chicken: LIVESTOCK_PURCHASE_PRICES.chicken,
+    goat: LIVESTOCK_PURCHASE_PRICES.goat,
+    sheep: LIVESTOCK_PURCHASE_PRICES.sheep,
+    muffalo: LIVESTOCK_PURCHASE_PRICES.muffalo,
+  };
+
+  if (!h || h.version !== 1) {
+    return {
+      animals: [],
+      livestockCount: 0,
+      maxLivestockCap: MAX_LIVESTOCK_HERD,
+      pensCount: 0,
+      shelteredCount: 0,
+      fodderStock: 0,
+      dailyMilkEggs: 0,
+      dailyWool: 0,
+      petMoodBonus: 0,
+      prices,
+    };
+  }
+
+  const pens = Array.isArray(h.pens) ? h.pens : [];
+  const allAnimals = Array.isArray(h.animals) ? h.animals : [];
+  const livingLivestock = allAnimals.filter((a) => !a.dead && a.kind === 'livestock');
+  const healthyPets = allAnimals.filter(
+    (a) => !a.dead && a.kind === 'pet' && a.health >= 50 && a.hunger >= 30
+  );
+
+  let shelteredCount = 0;
+  let dailyMilkEggs = 0;
+  let dailyWool = 0;
+
+  const animals: LivestockRanchAnimalSummary[] = livingLivestock.map((a) => {
+    const prof = LIVESTOCK_SPECIES[a.species];
+    const sheltered = isAnimalShelteredReadOnly(a, pens);
+    if (sheltered) shelteredCount += 1;
+    if (a.isAdult && a.health >= 55 && a.hunger >= 40) {
+      const careFactor = 0.7 + (a.care / 100) * 0.5;
+      if (prof.milkOrEggAmount > 0) {
+        dailyMilkEggs += (prof.milkOrEggAmount / prof.yieldCycleDays) * careFactor;
+      }
+      if (prof.woolAmount > 0) {
+        dailyWool += (prof.woolAmount / prof.yieldCycleDays) * careFactor;
+      }
+    }
+    return {
+      id: a.id,
+      name: a.name,
+      species: a.species,
+      speciesLabel: prof.label,
+      kind: a.kind,
+      sex: a.sex,
+      isAdult: a.isAdult,
+      hunger: a.hunger,
+      health: a.health,
+      care: a.care,
+      sheltered,
+      penId: a.penId,
+      x: a.x,
+      y: a.y,
+      yieldKind: prof.yieldKind,
+    };
+  });
+
+  const petMoodBonus = Math.min(
+    10,
+    healthyPets.reduce((sum, a) => sum + LIVESTOCK_SPECIES[a.species].moodAuraBonus, 0)
+  );
+
+  return {
+    animals,
+    livestockCount: animals.length,
+    maxLivestockCap: MAX_LIVESTOCK_HERD,
+    pensCount: pens.length,
+    shelteredCount,
+    fodderStock: Number((Number.isFinite(h.fodderStock) ? h.fodderStock : 0).toFixed(1)),
+    dailyMilkEggs: Number(dailyMilkEggs.toFixed(1)),
+    dailyWool: Number(dailyWool.toFixed(1)),
+    petMoodBonus,
+    prices,
+  };
+}
+
+const MAX_DAILY_BRIDGE_RAW_FOOD_GAIN = 24;
+const MAX_DAILY_BRIDGE_CLOTH_BOLTS = 10;
+
+/**
+ * Wave 8 (W8-E) + Wave 26 Track 2: Idempotent daily bridge called from stepLivingWorldDay
+ * and liveRuntimeBridge.
+ * - Strictly 100% no-op when the living livestock herd is empty (preserving legacy tests).
+ * - Converts real daily milk/eggs into bounded `state.resources.raw_food` and sheared wool
+ *   into woven `state.wardrobe.cloth` (2 wool -> 1 cloth bolt) when living livestock exist.
  */
 export function stepAnimalHusbandryDailyBridge(state: GameState): HusbandryStepResult | null {
   const h = state.animalHusbandry;
   if (!h || h.version !== 1) return null;
-  if (!h.animals.some((a) => !a.dead)) return null;
+  if (!h.animals.some((a) => !a.dead && a.kind === 'livestock')) return null;
   if (h.lastStepDay >= state.day) return null;
+
   const dtDays = Math.min(3, Math.max(1, state.day - h.lastStepDay));
-  return stepAnimalHusbandry(state, dtDays);
+  const rawFoodBefore = state.resources.raw_food;
+  const res = stepAnimalHusbandry(state, dtDays);
+
+  // Enforce realistic daily raw_food gain bound while preserving exact legitimate yields
+  const netRawGain = state.resources.raw_food - rawFoodBefore;
+  if (netRawGain > MAX_DAILY_BRIDGE_RAW_FOOD_GAIN) {
+    state.resources.raw_food = Number((rawFoodBefore + MAX_DAILY_BRIDGE_RAW_FOOD_GAIN).toFixed(2));
+  }
+
+  // Convert accumulated real sheared wool into colony cloth stock (2 wool -> 1 cloth bolt)
+  let convertedCloth = 0;
+  if (h.woolReserve >= 2) {
+    const bolts = Math.min(MAX_DAILY_BRIDGE_CLOTH_BOLTS, Math.floor(h.woolReserve / 2));
+    if (bolts > 0) {
+      h.woolReserve = Number(Math.max(0, h.woolReserve - bolts * 2).toFixed(2));
+      const wardrobe = (state.wardrobe ??= clothStock(state));
+      wardrobe.cloth = (Number.isFinite(wardrobe.cloth) ? wardrobe.cloth : 0) + bolts;
+      convertedCloth = bolts;
+    }
+  }
+
+  return {
+    ...res,
+    convertedCloth,
+  };
 }
 
 registerLivingWorldDailyHook('animalHusbandry', (state) => {
   stepAnimalHusbandryDailyBridge(state);
 });
+
 
 

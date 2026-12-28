@@ -168,6 +168,10 @@ import { runWave25DiplomacyAlliesUiTests } from './wave25DiplomacyAlliesUi.test'
 import { runWave25MendSalvageUiTests } from './wave25MendSalvageUi.test';
 import { runWave25LlmDiplomacyMaintenanceTests } from './wave25LlmDiplomacyMaintenance.test';
 import { runWave25SeasonalWeatherLifeTests } from './wave25SeasonalWeatherLife.test';
+import { runWave26ProductionMachinesTests } from './wave26ProductionMachines.test';
+import { runWave26RanchCaptiveLiveTests } from './wave26RanchCaptiveLive.test';
+import { runWave26RanchCaptiveUiTests } from './wave26RanchCaptiveUi.test';
+import { runWave26MachinesRanchVisualsTests } from './wave26MachinesRanchVisuals.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5924,6 +5928,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 216 (Wave 25 1-Tap Mend Apparel, Refurbish Helmet & Armory Surplus Weapon Salvage UI — Zero Freebies, Zero Arbitrage & >=44px)',fn:async()=>{const r=await runWave25MendSalvageUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 217 (Wave 25 Leader LLM Diplomacy Directives send_gift/call_allies & Gear Maintenance Telemetry — Safe Reserves, Crew Isolation & <=1650 Brief)',fn:async()=>{const r=await runWave25LlmDiplomacyMaintenanceTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 218 (Wave 25 Seasonal Weather Life — Storm/Cold-Snap/Heat-Wave Indoor Shelter, Autumn Harvest Urgency & Cold-Chain Meal Preservation)',fn:async()=>{const r=await runWave25SeasonalWeatherLifeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 219 (Wave 26 RimWorld Production Machines I — Stonecutter, Machining Table, Tool Cabinet +24%, Multi-Analyzer +20%, Components & Electric-Only Breakdowns)',fn:async()=>{const r=await runWave26ProductionMachinesTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 220 (Wave 26 Living Livestock Ranching & Captive/Warden Governance — Paid Herd Yields, Raider Detention, Persuasion/Ransom/Release & Autopilot)',fn:async()=>{const r=await runWave26RanchCaptiveLiveTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 221 (Wave 26 Frontier Ranch & Captive Warden UI + Landscape LiveDramaRibbon Clearance — >=44px, 390px Fit, Zero Overlap & <=285 kB)',fn:async()=>{const r=await runWave26RanchCaptiveUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 222 (Wave 26 2.5D RimWorld Production Machines, Electric Breakdown Sparks & Living Livestock Herd — Zero Math.random, lowPerf & Parity)',fn:async()=>{const r=await runWave26MachinesRanchVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

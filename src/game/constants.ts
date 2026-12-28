@@ -1,5 +1,6 @@
 import {
   EdictId,
+  ExtendedResourceType,
   HelmetKind,
   HelmetQuality,
   PrefabId,
@@ -25,7 +26,7 @@ export interface StructureDef {
   name: string;
   shortName: string;
   category: 'structure' | 'furniture' | 'defense' | 'floor' | 'special' | 'production';
-  cost: Partial<Record<ResourceType, number>>;
+  cost: Partial<Record<ExtendedResourceType, number>>;
   maxHp: number;
   work: number;
   walkable: boolean;
@@ -33,6 +34,7 @@ export interface StructureDef {
   cover: number;
   lightRadius: number;
   powerUse?: number;
+  powerDraw?: number;
   description: string;
   helpTip?: string;
   gridNote?: string;
@@ -167,6 +169,23 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     description: 'Tidy storage that boosts room impressiveness & +3 Colony Beauty.',
     color: '#92400e',
   },
+  tool_cabinet: {
+    id: 'tool_cabinet',
+    name: 'Tool Cabinet',
+    shortName: 'Tool Cab',
+    category: 'furniture',
+    cost: { steel: 30, wood: 10 },
+    maxHp: 110,
+    work: 3.0,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.3,
+    lightRadius: 0,
+    powerDraw: 0,
+    description: 'Passive mechanics chest boosting nearby workshop work speed +12% each (max 2 cabinets = +24% within 5 tiles). No power needed.',
+    helpTip: 'Place within 5 tiles of workshops (Forge, Mill, Loom, Sewing, Stonecutter, Machining Table) for +12% speed per cabinet, capped at 2 (+24%).',
+    color: '#dc2626',
+  },
   horseshoe_pin: {
     id: 'horseshoe_pin',
     name: 'Horseshoe Pin',
@@ -258,6 +277,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0,
     lightRadius: 7.5,
     powerUse: 40,
+    powerDraw: 40,
     description: 'Bright electric indoor/outdoor lamp (40W). Requires Electricity.',
     helpTip: 'Lights a wide radius and prevents dark-room mood penalties. Draws -40W (auto-linked to colony grid, no cables needed).',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -277,6 +297,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.1,
     lightRadius: 2.2,
     powerUse: 90,
+    powerDraw: 90,
     description: 'Warms enclosed rooms through Winter & Cold Snaps (90W). Requires Electricity.',
     helpTip: 'Warms rooms in freezing weather. Draws -90W (auto-linked colony-wide, no wires needed).',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -296,6 +317,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.3,
     lightRadius: 0,
     powerUse: 110,
+    powerDraw: 110,
     description: 'Cools rooms in Heatwaves & stops food spoilage (110W). Requires Electricity.',
     helpTip: 'Cools rooms & preserves food in heatwaves. Draws -110W (auto-linked colony-wide, no wires needed).',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -383,6 +405,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.35,
     lightRadius: 2.8,
     powerUse: 140,
+    powerDraw: 140,
     description: 'Cooks Fine Meals 2x faster when powered (140W). Requires Electricity.',
     helpTip: 'Draws 140 W. Autopilot switches its own stoves off between meals and uses a campfire when charge is low.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -419,6 +442,43 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cost:{wood:16,steel:12}, maxHp:120, work:4, walkable:false, moveCost:999, cover:0.3,
     lightRadius:0, color:'#73c8e7', description:'Gravity-fed water. Crops within five tiles grow 35% faster in total. No power needed.', requiresTech:'irrigation',
   },
+  stonecutter: {
+    id: 'stonecutter',
+    name: "Stonecutter's Table",
+    shortName: 'Stonecut',
+    category: 'production',
+    cost: { wood: 25, steel: 10 },
+    maxHp: 130,
+    work: 4.0,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.3,
+    lightRadius: 0,
+    powerDraw: 0,
+    description: 'Manual stoneworking bench for cutting masonry blocks. Non-electric (0W) and never suffers electrical breakdowns.',
+    helpTip: 'Non-electric production bench. Links with nearby Tool Cabinets (+12% work speed each, max 2 = +24%). Never breaks down.',
+    color: '#94a3b8',
+  },
+  machining_table: {
+    id: 'machining_table',
+    name: 'Machining Table',
+    shortName: 'Machine',
+    category: 'production',
+    cost: { steel: 45, wood: 15, component: 2 },
+    maxHp: 150,
+    work: 5.5,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.35,
+    lightRadius: 1.8,
+    powerUse: 150,
+    powerDraw: 150,
+    description: 'Electric lathe & assembly bench (150W) for crafting firearms and precision components. Links with Tool Cabinets.',
+    helpTip: 'Draws 150W on the colony grid. Links with up to 2 Tool Cabinets (+24% speed). Electric machine: rare breakdowns cost 1 Component to repair.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
+    color: '#3b82f6',
+    requiresTech: 'electricity',
+  },
   research_bench: {
     id: 'research_bench',
     name: 'Research Desk',
@@ -432,10 +492,31 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.25,
     lightRadius: 2.4,
     powerUse: 80,
-    description: 'Unlocks Electricity, Armory, Medicine, Turrets & Starship (+35% faster when powered).',
-    helpTip: 'Unlocks tech tree projects. Works unpowered, or draws -80W on the auto-linked grid for faster research.',
+    powerDraw: 0,
+    description: 'Unlocks Electricity, Armory, Medicine, Turrets & Starship (+35% faster when powered; +20% with Multi-Analyzer).',
+    helpTip: 'Unlocks tech tree projects. Works unpowered, or draws -80W on the auto-linked grid for faster research. Link a Multi-Analyzer within 5 tiles for +20% speed.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
     color: '#a855f7',
+  },
+  multi_analyzer: {
+    id: 'multi_analyzer',
+    name: 'Multi-Analyzer',
+    shortName: 'Analyzer',
+    category: 'special',
+    cost: { steel: 40, silver: 35, component: 2 },
+    maxHp: 140,
+    work: 5.5,
+    walkable: false,
+    moveCost: 999,
+    cover: 0.35,
+    lightRadius: 3.5,
+    powerUse: 120,
+    powerDraw: 120,
+    description: 'Electric research link pedestal (120W) that boosts nearby Research Desk speed by +20% within 5 tiles.',
+    helpTip: 'Place within 5 tiles of a Research Desk with grid power for +20% research speed. Electric machine: rare breakdowns cost 1 Component to repair.',
+    gridNote: 'Auto-linked colony-wide (no distance limit)',
+    color: '#06b6d4',
+    requiresTech: 'electricity',
   },
   torch: {
     id: 'torch',
@@ -481,6 +562,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.35,
     lightRadius: 2.5,
     powerUse: 150,
+    powerDraw: 150,
     description: 'Automated defense gun (requires 150W power; offline during blackouts/flares).',
     helpTip: 'Auto-fires at hostiles. Draws -150W from the colony grid (auto-linked, no wires needed). Pair Solar + Battery so turrets stay online at night.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -516,6 +598,7 @@ export const STRUCTURES: Record<StructureType, StructureDef> = {
     cover: 0.5,
     lightRadius: 7.5,
     powerUse: 200,
+    powerDraw: 200,
     description: 'Endgame! Connect Structural Beams, Thrusters, AI Core & Caskets + 200W grid power to lift off from Drift-7.',
     helpTip: 'Core of your Modular Starship. Link 2+ Structural Beams, 2+ Thruster Engines, 1+ AI Core & Cryptosleep Caskets orthogonally, with +200W colony power.',
     gridNote: 'Auto-linked colony-wide (no distance limit)',
@@ -1010,6 +1093,7 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'prison_bed',
   'table',
   'shelf',
+  'tool_cabinet',
   'horseshoe_pin',
   'tavern_bar',
   'hearth_cafe',
@@ -1024,7 +1108,8 @@ export const BUILD_MENU_ORDER: StructureType[] = [
   'solar_panel',
   'battery',
   'research_bench',
-  'sewing_table', 'loom', 'mill', 'forge', 'herb_bench', 'irrigator',
+  'multi_analyzer',
+  'sewing_table', 'loom', 'mill', 'forge', 'herb_bench', 'irrigator', 'stonecutter', 'machining_table',
   'turret',
   'mortar',
   'ship_reactor',
@@ -1225,23 +1310,24 @@ export interface TradeOffer {
   id: string;
   label: string;
   side: 'sell' | 'buy';
-  resource: Exclude<ResourceType, 'silver'>;
+  resource: Exclude<ExtendedResourceType, 'silver'>;
   quantity: number;
-  give: { type: ResourceType; amount: number };
-  receive: { type: ResourceType; amount: number };
+  give: { type: ExtendedResourceType; amount: number };
+  receive: { type: ExtendedResourceType; amount: number };
 }
 
 /**
  * Canonical fair-value silver unit prices.
  * Buy price >= 1.35x base; Sell price <= 0.72x base -> zero same-trader arbitrage guaranteed!
  */
-export const BASE_UNIT_PRICES: Record<Exclude<ResourceType, 'silver'>, number> = {
+export const BASE_UNIT_PRICES: Record<Exclude<ExtendedResourceType, 'silver'>, number> = {
   wood: 1.15,
   stone: 1.75,
   steel: 2.0,
   raw_food: 3.0,
   meal: 11.0,
   medicine: 17.5,
+  component: 32.0,
 };
 
 export const TRADE_OFFERS: TradeOffer[] = [
@@ -1273,6 +1359,15 @@ export const TRADE_OFFERS: TradeOffer[] = [
     receive: { type: 'silver', amount: 40 }, // 8.00 Ag/meal
   },
   {
+    id: 'sell_components',
+    label: 'Sell 2 Components',
+    side: 'sell',
+    resource: 'component',
+    quantity: 2,
+    give: { type: 'component', amount: 2 },
+    receive: { type: 'silver', amount: 44 }, // 22.00 Ag/component (<= 0.72x base 32 -> zero arbitrage!)
+  },
+  {
     id: 'buy_steel',
     label: 'Buy 35 Steel',
     side: 'buy',
@@ -1299,14 +1394,24 @@ export const TRADE_OFFERS: TradeOffer[] = [
     give: { type: 'silver', amount: 90 }, // 15.00 Ag/meal (vs 8.00 sell -> zero arbitrage!)
     receive: { type: 'meal', amount: 6 },
   },
+  {
+    id: 'buy_components',
+    label: 'Buy 2 Components',
+    side: 'buy',
+    resource: 'component',
+    quantity: 2,
+    give: { type: 'silver', amount: 92 }, // 46.00 Ag/component (vs 22.00 sell -> 2.09x spread, zero arbitrage!)
+    receive: { type: 'component', amount: 2 },
+  },
 ];
 
-export const DEFAULT_TRADER_STOCK: Partial<Record<ResourceType, number>> = {
+export const DEFAULT_TRADER_STOCK: Partial<Record<ExtendedResourceType, number>> = {
   steel: 140,
   medicine: 12,
   meal: 24,
   wood: 160,
   stone: 90,
+  component: 6,
 };
 
 export const DEFAULT_TRADER_SILVER = 420;
@@ -1363,7 +1468,7 @@ export interface ScenarioDef {
   summary: string;
   weapons: WeaponType[];
   hasPet: boolean;
-  startResources: Record<ResourceType, number>;
+  startResources: Record<ResourceType, number> & { component: number };
   startArmor?: boolean;
 }
 
@@ -1376,7 +1481,7 @@ export const SCENARIOS: ScenarioDef[] = [
     summary: '3 survivors + Rex · Bolt Rifle, Autopistol, Knife · Balanced starter drop.',
     weapons: ['rifle', 'pistol', 'knife'],
     hasPet: true,
-    startResources: { wood: 130, steel: 80, stone: 45, raw_food: 10, meal: 13, medicine: 8, silver: 120 },
+    startResources: { wood: 130, steel: 80, stone: 45, raw_food: 10, meal: 13, medicine: 8, silver: 120, component: 6 },
   },
   {
     id: 'lost_tribe',
@@ -1386,7 +1491,7 @@ export const SCENARIOS: ScenarioDef[] = [
     summary: '5 frontier settlers + Rex · Bows & Clubs · Abundant timber & rations, 0 Steel.',
     weapons: ['bow', 'bow', 'bow', 'club', 'knife'],
     hasPet: true,
-    startResources: { wood: 185, steel: 0, stone: 60, raw_food: 24, meal: 16, medicine: 6, silver: 40 },
+    startResources: { wood: 185, steel: 0, stone: 60, raw_food: 24, meal: 16, medicine: 6, silver: 40, component: 0 },
   },
   {
     id: 'rich_explorer',
@@ -1397,7 +1502,7 @@ export const SCENARIOS: ScenarioDef[] = [
     weapons: ['charge_rifle'],
     hasPet: false,
     startArmor: true,
-    startResources: { wood: 90, steel: 150, stone: 40, raw_food: 6, meal: 14, medicine: 10, silver: 450 },
+    startResources: { wood: 90, steel: 150, stone: 40, raw_food: 6, meal: 14, medicine: 10, silver: 450, component: 10 },
   },
   {
     id: 'naked_brutality',
@@ -1407,7 +1512,7 @@ export const SCENARIOS: ScenarioDef[] = [
     summary: '1 lone survivor · Bare fists, zero cargo, zero drop crates · Pure grit.',
     weapons: ['fists'],
     hasPet: false,
-    startResources: { wood: 0, steel: 0, stone: 0, raw_food: 0, meal: 0, medicine: 0, silver: 0 },
+    startResources: { wood: 0, steel: 0, stone: 0, raw_food: 0, meal: 0, medicine: 0, silver: 0, component: 0 },
   },
 ];
 

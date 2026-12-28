@@ -366,7 +366,12 @@ export function generateStartingCrew(
 export function getStartingResources(scenario: ScenarioType, biome: GameState['biome'], difficulty: GameState['difficulty'], lastMeal = false) {
   const scenDef = SCENARIOS.find((s) => s.id === scenario) ?? SCENARIOS[0];
   // Scenario-based starting resources + biome/difficulty balance
-  const res = { ...scenDef.startResources };
+  const defaultComponents =
+    scenario === 'crashlanded' ? 6 : scenario === 'rich_explorer' ? 10 : 0;
+  const res = {
+    ...scenDef.startResources,
+    component: scenDef.startResources.component ?? defaultComponents,
+  };
   if (scenario !== 'naked_brutality') {
     if (biome === 'tundra') res.wood += 20;
     if (biome === 'desert') res.silver += 50;

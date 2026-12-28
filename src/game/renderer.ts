@@ -12,6 +12,7 @@ import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } fr
 import { ColonyIndex, getColonyIndex, isTileEnclosed } from './colonyIndex';
 import { getAmbientTemperature, getColonyPower, getDragTiles, getLiveRoomTemperatureAt } from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
+import type { AnimalPen, AnimalRecord, AnimalSpecies } from './ai/animalHusbandry';
 import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -1681,6 +1682,19 @@ function drawStructure(
       lowPerf,
       reducedMotion
     );
+  } else if (isWave26ProductionStructure(rawStructType)) {
+    drawWave26ProductionStructure(
+      ctx,
+      state,
+      tile,
+      rawStructType,
+      px,
+      py,
+      animTime,
+      powered,
+      lowPerf,
+      reducedMotion
+    );
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -2915,6 +2929,10 @@ function drawStructure(
       ctx.fill();
       break;
     }
+  }
+
+  if (isStructureBrokenDown(s)) {
+    drawBrokenDownMachineIndicator(ctx, tile, px, py, animTime, lowPerf, reducedMotion);
   }
 
   if (s.quality === 'masterwork') {
@@ -6726,6 +6744,31 @@ function collectWorldLights(
     false,
     !powered
   );
+  if (powered) {
+    const pushOperationalMachineLights = (
+      key: string,
+      radiusTiles: number,
+      haloColor: string,
+      haloAlpha: number
+    ) => {
+      const list = structTilesMap[key];
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        if (isStructureBrokenDown(t.structure)) continue;
+        lights.push({
+          wx: (t.x + 0.5) * TILE_SIZE,
+          wy: (t.y + 0.5) * TILE_SIZE,
+          r: radiusTiles * TILE_SIZE,
+          haloColor,
+          haloAlpha,
+          warm: false,
+        });
+      }
+    };
+    pushOperationalMachineLights('machining_table', 2.6, '52, 211, 153', 0.15);
+    pushOperationalMachineLights('multi_analyzer', 3.6, '34, 211, 238', 0.2);
+  }
 
   for (let i = 0; i < idx.fireTiles.length; i++) {
     const t = idx.fireTiles[i];
@@ -7078,7 +7121,19 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
       const t = row[x];
       if (t.structure) {
         const st = t.structure.type;
-        if (isShipModuleType(st as string)) mctx.fillStyle = '#22d3ee';
+        const stStr = String(st);
+        if (isShipModuleType(stStr)) mctx.fillStyle = '#22d3ee';
+        else if (isStructureBrokenDown(t.structure)) mctx.fillStyle = '#f97316';
+        else if (isWave26ProductionStructure(stStr)) {
+          mctx.fillStyle =
+            stStr === 'multi_analyzer'
+              ? '#22d3ee'
+              : stStr === 'machining_table'
+                ? '#60a5fa'
+                : stStr === 'tool_cabinet'
+                  ? '#ef4444'
+                  : '#cbd5e1';
+        }
         else if (st === 'turret' || st === 'mortar') mctx.fillStyle = '#38bdf8';
         else if (st === 'campfire' || st === 'torch' || st === 'lamp') mctx.fillStyle = '#f5a642';
         else mctx.fillStyle = '#e2e8f0';
@@ -7225,6 +7280,37 @@ function drawMinimap(
     ctx.beginPath();
     ctx.arc(ox, oy, 1.8, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  // Live broken-down electric machine alerts on minimap
+  const structBuckets = getColonyIndex(state).structureTiles as Record<string, Tile[] | undefined>;
+  for (const key in structBuckets) {
+    const list = structBuckets[key];
+    if (!list || list.length === 0) continue;
+    for (let i = 0; i < list.length; i++) {
+      const bt = list[i];
+      if (!isStructureBrokenDown(bt.structure)) continue;
+      ctx.fillStyle = '#f97316';
+      ctx.fillRect(mx + bt.x * sx, my + bt.y * sy, Math.max(2.2, sx), Math.max(2.2, sy));
+    }
+  }
+
+  // Live livestock herd dots on minimap (read-only, capped <= 14)
+  const rawAnimals = state.animalHusbandry?.animals;
+  if (Array.isArray(rawAnimals) && rawAnimals.length > 0) {
+    let drawnLivestock = 0;
+    for (let i = 0; i < rawAnimals.length && drawnLivestock < MAX_VISIBLE_LIVESTOCK; i++) {
+      const a = rawAnimals[i];
+      if (!a || a.dead || a.kind === 'pet' || !isVisibleLivestockSpecies(a.species)) continue;
+      if (typeof a.health === 'number' && a.health <= 0) continue;
+      const ax = Number.isFinite(a.x) ? a.x + 0.5 : (state.landing?.x ?? state.width / 2);
+      const ay = Number.isFinite(a.y) ? a.y + 0.5 : (state.landing?.y ?? state.height / 2);
+      ctx.fillStyle = a.species === 'muffalo' ? '#93c5fd' : '#fde68a';
+      ctx.beginPath();
+      ctx.arc(mx + ax * sx, my + ay * sy, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+      drawnLivestock++;
+    }
   }
 
   // Live pawn dots
@@ -9052,6 +9138,21 @@ export function renderGame(
     }
   }
 
+  // Wave 26: Subtle dotted golden tool_cabinet & cyan multi_analyzer workshop link lines (culled in lowPerf)
+  drawProductionLinkLines(
+    ctx,
+    state,
+    activeTool,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    colonyPowered,
+    lowPerf,
+    reducedMotion
+  );
+
   // Wave 13: Swinging hanging signboards & dusk/night porch lantern glow pools above enclosed hall doors
   if (camera.zoom >= MIN_DOOR_SIGNBOARD_ZOOM) {
     drawDoorSignboardsAndPorchLanterns(
@@ -9290,6 +9391,9 @@ export function renderGame(
     }
     ctx.globalAlpha = 1;
   }
+
+  // Wave 26: 2.5D Living Livestock Herd (chicken, goat, sheep, muffalo; read-only, capped <= 14)
+  drawLivingLivestockHerd(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -12916,6 +13020,8 @@ const CRAFT_FORGE_TYPES = new Set<string>([
   'herb_bench',
   'workshop',
   'tailor',
+  'stonecutter',
+  'machining_table',
 ]);
 
 const CRAFT_COOK_TYPES = new Set<string>(['stove', 'campfire']);
@@ -16395,6 +16501,1278 @@ export function drawAlliedRangerShieldBadge(
 
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 26: 2.5D RimWorld Production Machines, Electric Breakdown Sparks &
+// Visible Living Livestock Herd (Strict zero RNG calls, 0 NaN, Read-Only)
+// ============================================================================
+
+export type Wave26ProductionStructureKind =
+  | 'stonecutter'
+  | 'machining_table'
+  | 'tool_cabinet'
+  | 'multi_analyzer';
+
+const WAVE26_PRODUCTION_STRUCTURE_SET = new Set<string>([
+  'stonecutter',
+  'machining_table',
+  'tool_cabinet',
+  'multi_analyzer',
+]);
+
+const TOOL_CABINET_LINK_WORKSHOP_SET = new Set<string>([
+  'stonecutter',
+  'machining_table',
+  'forge',
+  'stove',
+  'mill',
+  'sewing_table',
+  'loom',
+  'herb_bench',
+  'research_bench',
+]);
+
+const PRODUCTION_LINK_MAX_DIST = 5;
+const PRODUCTION_LINK_MAX_DIST_SQ = PRODUCTION_LINK_MAX_DIST * PRODUCTION_LINK_MAX_DIST;
+const MAX_VISIBLE_LIVESTOCK = 14;
+
+export function isWave26ProductionStructure(
+  st: string | undefined | null
+): st is Wave26ProductionStructureKind {
+  return typeof st === 'string' && WAVE26_PRODUCTION_STRUCTURE_SET.has(st);
+}
+
+export function isStructureBrokenDown(
+  s: Tile['structure'] | { brokenDown?: boolean } | null | undefined
+): boolean {
+  return Boolean(s && (s as { brokenDown?: boolean }).brokenDown === true);
+}
+
+export interface ProductionLinkTarget {
+  x: number;
+  y: number;
+  type: string;
+  active: boolean;
+}
+
+function isWorkshopActivelyStaffed(state: GameState, tx: number, ty: number): boolean {
+  const pawns = state.pawns;
+  if (!Array.isArray(pawns) || pawns.length === 0) return false;
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (p.faction !== 'colony' || p.dead || p.downed || isResting(p) || !isAtCamp(p)) continue;
+    const jobType = String(p.job?.type ?? 'idle');
+    if (NON_WORK_JOB_TYPES.has(jobType)) continue;
+    if (p.job?.targetX === tx && p.job?.targetY === ty) return true;
+    if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      const dx = p.x - (tx + 0.5);
+      const dy = p.y - (ty + 0.5);
+      if (dx * dx + dy * dy <= 2.6) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure read-only helper returning intact workshop tiles within link range (<= 5 tiles)
+ * of a `tool_cabinet`. Deterministic ordering (row-major).
+ */
+export function computeToolCabinetLinkTargets(
+  state: GameState,
+  tileX: number,
+  tileY: number
+): ProductionLinkTarget[] {
+  if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) return [];
+  const targets: ProductionLinkTarget[] = [];
+  const y0 = Math.max(0, tileY - PRODUCTION_LINK_MAX_DIST);
+  const y1 = Math.min(state.height - 1, tileY + PRODUCTION_LINK_MAX_DIST);
+  const x0 = Math.max(0, tileX - PRODUCTION_LINK_MAX_DIST);
+  const x1 = Math.min(state.width - 1, tileX + PRODUCTION_LINK_MAX_DIST);
+
+  for (let y = y0; y <= y1; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = x0; x <= x1; x++) {
+      if (x === tileX && y === tileY) continue;
+      const dx = x - tileX;
+      const dy = y - tileY;
+      if (dx * dx + dy * dy > PRODUCTION_LINK_MAX_DIST_SQ) continue;
+      const t = row[x];
+      if (!t?.structure || t.structure.hp <= 0) continue;
+      const st = String(t.structure.type);
+      if (!TOOL_CABINET_LINK_WORKSHOP_SET.has(st)) continue;
+      targets.push({
+        x,
+        y,
+        type: st,
+        active: isWorkshopActivelyStaffed(state, x, y),
+      });
+    }
+  }
+  return targets;
+}
+
+/**
+ * Draws subtle dotted golden link lines from `tool_cabinet` structures to adjacent workshops
+ * (and dotted cyan links from operational powered `multi_analyzer` pedestals to nearby
+ * `research_bench` tiles). Brightens during build mode or active crafting; cleanly culled in `lowPerf`.
+ */
+export function drawProductionLinkLines(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  activeTool: ActiveTool,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  powered: boolean,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (lowPerf) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const idx = getColonyIndex(state);
+  const structMap = idx.structureTiles as Record<string, Tile[] | undefined>;
+  const cabinets = structMap['tool_cabinet'];
+  const analyzers = structMap['multi_analyzer'];
+  const hasCabinets = Array.isArray(cabinets) && cabinets.length > 0;
+  const hasAnalyzers = Array.isArray(analyzers) && analyzers.length > 0;
+  if (!hasCabinets && !hasAnalyzers) return;
+
+  const isBuildMode = activeTool?.category === 'build';
+  const pad = PRODUCTION_LINK_MAX_DIST + 1;
+  const pulse = reducedMotion ? 0.85 : 0.72 + Math.sin(safeTime * 4.2) * 0.22;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  if (hasCabinets) {
+    for (let i = 0; i < cabinets.length; i++) {
+      const cab = cabinets[i];
+      if (!cab?.structure || cab.structure.hp <= 0) continue;
+      if (
+        cab.x < minX - pad ||
+        cab.x > maxX + pad ||
+        cab.y < minY - pad ||
+        cab.y > maxY + pad
+      ) {
+        continue;
+      }
+      const targets = computeToolCabinetLinkTargets(state, cab.x, cab.y);
+      if (targets.length === 0) continue;
+      const sx = (cab.x + 0.5) * TILE_SIZE;
+      const sy = (cab.y + 0.5) * TILE_SIZE;
+
+      for (let j = 0; j < targets.length; j++) {
+        const tgt = targets[j];
+        const tx = (tgt.x + 0.5) * TILE_SIZE;
+        const ty = (tgt.y + 0.5) * TILE_SIZE;
+        const highlighted = isBuildMode || tgt.active;
+        const alpha = highlighted ? 0.74 * pulse : 0.44 * pulse;
+
+        ctx.strokeStyle = `rgba(251, 191, 36, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = highlighted ? 1.75 : 1.25;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        // Crisp miniature brass-gold link anchor dots at endpoints
+        ctx.setLineDash([]);
+        ctx.fillStyle = highlighted ? '#fde047' : '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(tx, ty, highlighted ? 2.4 : 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  if (hasAnalyzers && powered) {
+    const benches = structMap['research_bench'];
+    if (Array.isArray(benches) && benches.length > 0) {
+      for (let i = 0; i < analyzers.length; i++) {
+        const an = analyzers[i];
+        if (!an?.structure || an.structure.hp <= 0 || isStructureBrokenDown(an.structure)) continue;
+        if (
+          an.x < minX - pad ||
+          an.x > maxX + pad ||
+          an.y < minY - pad ||
+          an.y > maxY + pad
+        ) {
+          continue;
+        }
+        const sx = (an.x + 0.5) * TILE_SIZE;
+        const sy = (an.y + 0.5) * TILE_SIZE;
+        for (let j = 0; j < benches.length; j++) {
+          const b = benches[j];
+          if (!b?.structure || b.structure.hp <= 0) continue;
+          const dx = b.x - an.x;
+          const dy = b.y - an.y;
+          if (dx * dx + dy * dy > PRODUCTION_LINK_MAX_DIST_SQ) continue;
+          const tx = (b.x + 0.5) * TILE_SIZE;
+          const ty = (b.y + 0.5) * TILE_SIZE;
+          const activeResearch = isBuildMode || isWorkshopActivelyStaffed(state, b.x, b.y);
+          const alpha = activeResearch ? 0.68 * pulse : 0.4 * pulse;
+
+          ctx.strokeStyle = `rgba(34, 211, 238, ${alpha.toFixed(2)})`;
+          ctx.lineWidth = activeResearch ? 1.65 : 1.2;
+          ctx.setLineDash([3, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+  }
+
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+/**
+ * Renders the 4 Wave 26 RimWorld-inspired 2.5D production & link structures:
+ * - `stonecutter`: timber workbench with slate slab, iron chisel rack, and scattered stone chips.
+ * - `machining_table`: steel-blue industrial assembly bench with articulated lathe arm, vice clamp,
+ *   and green power LED when powered & operational.
+ * - `tool_cabinet`: crimson-and-steel frontier mechanics chest with brass drawer pulls.
+ * - `multi_analyzer`: hi-tech steel pedestal with floating cyan-gold holographic data rings &
+ *   pulsing optic lens when powered & operational (rings cleanly culled in `lowPerf`).
+ */
+export function drawWave26ProductionStructure(
+  ctx: CanvasRenderingContext2D,
+  _state: GameState,
+  tile: Tile,
+  kind: Wave26ProductionStructureKind,
+  px: number,
+  py: number,
+  animTime: number,
+  powered: boolean,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const seed = tileHash(tile.x + 13, tile.y + 29);
+  const broken = isStructureBrokenDown(tile.structure);
+  const operational = powered && !broken;
+
+  ctx.save();
+
+  if (kind === 'stonecutter') {
+    // Timber workbench with slate slab, iron chisel rack & scattered stone chips
+    drawBuildingShadow(ctx, px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+
+    // Heavy frontier timber workbench frame
+    ctx.fillStyle = '#4a2c17';
+    ctx.strokeStyle = '#1e120a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5, TILE_SIZE - 5, TILE_SIZE - 9.5, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm oak plank worktop + grain highlight
+    ctx.fillStyle = '#8b572e';
+    ctx.fillRect(px + 4.5, py + 7, TILE_SIZE - 9, TILE_SIZE - 13.5);
+    ctx.fillStyle = 'rgba(255, 228, 184, 0.24)';
+    ctx.fillRect(px + 4.5, py + 7, TILE_SIZE - 9, 2);
+    ctx.fillStyle = 'rgba(60, 32, 14, 0.35)';
+    ctx.fillRect(px + 4.5, py + 15.5, TILE_SIZE - 9, 1);
+    ctx.fillRect(px + 4.5, py + 24, TILE_SIZE - 9, 1);
+
+    // Cut slate slab resting on left-center of workbench
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 7.5, py + 12.5, 16, 14.5);
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(px + 6.8, py + 10.8, 16, 13.8, 1.8);
+    ctx.fill();
+    ctx.stroke();
+    // Beveled slate cut ridge & masonry score lines
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 8, py + 11.8, 13.6, 2.2);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(px + 9.5, py + 17.8);
+    ctx.lineTo(px + 20.5, py + 17.8);
+    ctx.moveTo(px + 14.8, py + 14.5);
+    ctx.lineTo(px + 14.8, py + 23);
+    ctx.stroke();
+
+    // Right-side iron chisel & mallet rack
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 25.5, py + 9.5, 8.2, 16.5);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 26.2, py + 10.5, 6.8, 1.8);
+    for (let c = 0; c < 3; c++) {
+      const chX = px + 26.8 + c * 2.2;
+      // Timber chisel handle
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(chX, py + 12.6, 1.5, 5.2);
+      // Forged iron chisel blade
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(chX + 0.1, py + 17.8, 1.3, 6.4);
+    }
+
+    // Scattered stone chips around the slate slab & front bench apron
+    const chipCoords: ReadonlyArray<readonly [number, number, number, string]> = [
+      [px + 8.5, py + 27.6, 2.2, '#94a3b8'],
+      [px + 13.5, py + 28.8, 1.8, '#cbd5e1'],
+      [px + 19.2, py + 27.2, 2.1, '#78716c'],
+      [px + 23.4, py + 28.5, 1.6, '#94a3b8'],
+    ];
+    const chipCount = lowPerf ? 2 : chipCoords.length;
+    for (let i = 0; i < chipCount; i++) {
+      const [sx, sy, sz, col] = chipCoords[i];
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - sz * 0.6);
+      ctx.lineTo(sx + sz, sy);
+      ctx.lineTo(sx + sz * 0.2, sy + sz * 0.75);
+      ctx.lineTo(sx - sz * 0.8, sy + sz * 0.2);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (kind === 'machining_table') {
+    // Steel-blue industrial assembly bench with articulated lathe arm, vice clamp & green power LED
+    drawBuildingShadow(ctx, px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+
+    // Steel-blue industrial chassis
+    ctx.fillStyle = '#1e3a5f';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 3.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed gunmetal steel workdeck with industrial blue trim
+    ctx.fillStyle = '#2c5282';
+    ctx.fillRect(px + 4.5, py + 6.5, TILE_SIZE - 9, 4);
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 4.5, py + 10.5, TILE_SIZE - 9, TILE_SIZE - 17);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.28)';
+    ctx.fillRect(px + 4.5, py + 10.5, TILE_SIZE - 9, 1.8);
+
+    // Left-side heavy vice clamp with twin steel jaws & brass crank
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1;
+    ctx.fillRect(px + 6.5, py + 17.5, 8.5, 8.2);
+    ctx.strokeRect(px + 6.5, py + 17.5, 8.5, 8.2);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 7.2, py + 18.2, 2.8, 6.8);
+    ctx.fillRect(px + 11.4, py + 18.2, 2.8, 6.8);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(px + 4.8, py + 20.6, 2.2, 2.2);
+
+    // Articulated industrial lathe / machining arm
+    const armShift =
+      operational && !lowPerf && !reducedMotion
+        ? Math.sin(safeTime * 4.6 + seed * 6.28) * 1.6
+        : 0;
+    // Shoulder mount on top-right
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.arc(px + 27.5, py + 11.5, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    // Upper & forearm linkage
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px + 27.5, py + 11.5);
+    ctx.lineTo(px + 22.5 + armShift * 0.5, py + 16.5);
+    ctx.lineTo(px + 18.5 + armShift, py + 21.5);
+    ctx.stroke();
+    // Elbow pivot rivet
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.arc(px + 22.5 + armShift * 0.5, py + 16.5, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    // Lathe spindle head & chuck
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(px + 18.5 + armShift, py + 21.5, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Right console strip & green power LED when powered & operational
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(px + 26.5, py + 20.5, 7.5, 8.5);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 27.8, py + 25.2, 4.8, 2.4);
+
+    if (operational) {
+      if (!lowPerf) {
+        const ledPulse = reducedMotion ? 0.35 : 0.25 + Math.sin(safeTime * 5.2 + seed * 6) * 0.14;
+        ctx.fillStyle = `rgba(34, 197, 94, ${ledPulse.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(px + 30.2, py + 22.8, 4.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.arc(px + 30.2, py + 22.8, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#bbf7d0';
+      ctx.beginPath();
+      ctx.arc(px + 29.7, py + 22.3, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = broken ? '#ef4444' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(px + 30.2, py + 22.8, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'tool_cabinet') {
+    // Crimson-and-steel frontier mechanics chest with brass drawer pulls
+    drawBuildingShadow(ctx, px + 5, py + 5.5, TILE_SIZE - 10, TILE_SIZE - 7.5, 3.5);
+
+    // Steel corner frame & crimson enameled chest body
+    ctx.fillStyle = '#991b1b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 5.5, py + 5, TILE_SIZE - 11, TILE_SIZE - 8.5, 3.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed dark-steel top tray lid
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 6.8, py + 6.2, TILE_SIZE - 13.6, 7.2);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 7.5, py + 6.8, TILE_SIZE - 15, 1.8);
+    // Steel wrench resting on top tray
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px + 12, py + 10.5);
+    ctx.lineTo(px + 26, py + 10.5);
+    ctx.stroke();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.arc(px + 11.5, py + 10.5, 1.9, 0, Math.PI * 2);
+    ctx.arc(px + 26.5, py + 10.5, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Three stacked crimson mechanic drawers with gleaming brass pulls
+    for (let d = 0; d < 3; d++) {
+      const dy = py + 15 + d * 6.4;
+      ctx.fillStyle = '#7f1d1d';
+      ctx.fillRect(px + 7.5, dy, TILE_SIZE - 15, 5.2);
+      ctx.fillStyle = '#dc2626';
+      ctx.fillRect(px + 8.2, dy + 0.6, TILE_SIZE - 16.4, 3.8);
+      // Brass drawer pull bar
+      ctx.fillStyle = '#eab308';
+      ctx.fillRect(cx - 5.2, dy + 1.8, 10.4, 1.8);
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(cx - 4.4, dy + 1.8, 8.8, 0.7);
+    }
+
+    // Reinforced steel corner guards
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 5.5, py + 5, 3, 3);
+    ctx.fillRect(px + TILE_SIZE - 8.5, py + 5, 3, 3);
+    ctx.fillRect(px + 5.5, py + TILE_SIZE - 6.5, 3, 3);
+    ctx.fillRect(px + TILE_SIZE - 8.5, py + TILE_SIZE - 6.5, 3, 3);
+  } else {
+    // `multi_analyzer`: hi-tech steel pedestal with floating cyan-gold holographic data rings
+    // & pulsing optic lens when powered (rings culled cleanly in `lowPerf`)
+    drawBuildingShadow(ctx, px + 5.5, py + 6.5, TILE_SIZE - 11, TILE_SIZE - 9, 5);
+
+    // Octagonal brushed steel pedestal base
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    traceRegularPolygon(ctx, cx, cy + 2, 14, 8, Math.PI / 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Elevated brushed-steel collar plate
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.1;
+    traceRegularPolygon(ctx, cx, cy + 1, 10.6, 8, Math.PI / 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Four golden perimeter sensor pins
+    ctx.fillStyle = '#eab308';
+    const pinOffsets: ReadonlyArray<readonly [number, number]> = [
+      [-8.2, -5.5],
+      [8.2, -5.5],
+      [-8.2, 7.5],
+      [8.2, 7.5],
+    ];
+    for (let i = 0; i < pinOffsets.length; i++) {
+      ctx.beginPath();
+      ctx.arc(cx + pinOffsets[i][0], cy + pinOffsets[i][1], 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Central recessed optic lens housing
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(cx, cy + 0.5, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    const opticPulse = operational
+      ? reducedMotion
+        ? 0.85
+        : 0.68 + Math.sin(safeTime * 4.4 + seed * 6.28) * 0.28
+      : 0.25;
+
+    if (operational) {
+      // Pulsing cyan optic lens
+      ctx.fillStyle = `rgba(6, 182, 212, ${(0.45 + opticPulse * 0.45).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy + 0.5, 4.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(cx, cy + 0.5, 3.2 + opticPulse * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#cffafe';
+      ctx.beginPath();
+      ctx.arc(cx - 1.1, cy - 0.8, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Floating cyan-gold holographic data rings (culled cleanly in lowPerf)
+      if (!lowPerf) {
+        const hoverY = reducedMotion ? -5.5 : -5.5 + Math.sin(safeTime * 3.1 + seed * 5.1) * 1.4;
+        const rotA = reducedMotion ? 0.35 : safeTime * 1.45 + seed * 6.28;
+        const rotB = reducedMotion ? -0.55 : -safeTime * 1.9 + seed * 4.2;
+
+        // Outer cyan holographic data ring
+        ctx.strokeStyle = `rgba(34, 211, 238, ${(0.58 + opticPulse * 0.28).toFixed(2)})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + hoverY, 12.2, 4.8, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Inner golden holographic data ring
+        ctx.strokeStyle = `rgba(251, 191, 36, ${(0.55 + opticPulse * 0.3).toFixed(2)})`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + hoverY - 1.5, 8.2, 3.2, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Twin orbiting data motes on the holographic rings
+        const node1X = cx + Math.cos(rotA) * 12.2;
+        const node1Y = cy + hoverY + Math.sin(rotA) * 4.8;
+        ctx.fillStyle = '#67e8f9';
+        ctx.beginPath();
+        ctx.arc(node1X, node1Y, 1.7, 0, Math.PI * 2);
+        ctx.fill();
+
+        const node2X = cx + Math.cos(rotB) * 8.2;
+        const node2Y = cy + hoverY - 1.5 + Math.sin(rotB) * 3.2;
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.arc(node2X, node2Y, 1.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // Unpowered / broken optic lens (dark glass)
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.arc(cx, cy + 0.5, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(cx - 1.2, cy - 0.8, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a deterministic electric breakdown overlay when any structure has `brokenDown === true`:
+ * - Amber-blue electric fizzle spark arcs & glowing motes (simplified in `lowPerf`).
+ * - Crisp red-amber wrench/bolt alert badge so players immediately spot machines needing 1 Component.
+ */
+export function drawBrokenDownMachineIndicator(
+  ctx: CanvasRenderingContext2D,
+  tile: Tile,
+  px: number,
+  py: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const seed = tileHash(tile.x + 37, tile.y + 71);
+  const pulse = reducedMotion ? 0.9 : 0.72 + Math.sin(safeTime * 8.5 + seed * 6.28) * 0.28;
+
+  ctx.save();
+
+  // Subtle dashed amber-red fault outline around the tile
+  ctx.strokeStyle = `rgba(245, 158, 11, ${(0.52 * pulse).toFixed(2)})`;
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([4, 3]);
+  ctx.strokeRect(px + 2.5, py + 2.5, TILE_SIZE - 5, TILE_SIZE - 5);
+  ctx.setLineDash([]);
+
+  // Deterministic amber-blue electric fizzle spark arcs
+  const arcCount = lowPerf ? 1 : 3;
+  for (let i = 0; i < arcCount; i++) {
+    const phase = reducedMotion
+      ? (seed + i * 0.37) % 1
+      : (safeTime * (1.8 + i * 0.45) + seed * 3.7 + i * 0.33) % 1;
+    const angle = seed * Math.PI * 2 + i * 2.15 + Math.floor(phase * 4) * 0.55;
+    const r0 = 3.5 + phase * 4.5;
+    const r1 = r0 + 5.5;
+    const x0 = cx - 4 + Math.cos(angle) * r0;
+    const y0 = cy + 2 + Math.sin(angle) * r0;
+    const xm = cx - 4 + Math.cos(angle + 0.38) * ((r0 + r1) * 0.52);
+    const ym = cy + 2 + Math.sin(angle + 0.38) * ((r0 + r1) * 0.52);
+    const x1 = cx - 4 + Math.cos(angle - 0.12) * r1;
+    const y1 = cy + 2 + Math.sin(angle - 0.12) * r1;
+
+    ctx.strokeStyle = i % 2 === 0 ? '#38bdf8' : '#f59e0b';
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(xm, ym);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+
+    // Bright fizzle tip dot
+    ctx.fillStyle = i % 2 === 0 ? '#bae6fd' : '#fde047';
+    ctx.beginPath();
+    ctx.arc(x1, y1, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Crisp red-amber wrench/bolt alert badge in upper-right corner of tile
+  const bx = px + TILE_SIZE - 9.5;
+  const by = py + 9.5;
+  ctx.fillStyle = '#dc2626';
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(bx, by, 7.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner dark crimson ring for contrast
+  ctx.fillStyle = '#991b1b';
+  ctx.beginPath();
+  ctx.arc(bx, by, 5.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crisp geometric golden lightning bolt + wrench jaw icon
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.moveTo(bx + 0.6, by - 4.1);
+  ctx.lineTo(bx - 2.6, by + 0.3);
+  ctx.lineTo(bx - 0.1, by + 0.3);
+  ctx.lineTo(bx - 1.1, by + 4.1);
+  ctx.lineTo(bx + 2.7, by - 0.6);
+  ctx.lineTo(bx + 0.2, by - 0.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Miniature steel wrench jaw accent at bottom-left of badge
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(bx - 3.6, by + 3.2);
+  ctx.lineTo(bx - 1.6, by + 1.2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+// ============================================================================
+// Wave 26: 2.5D Living Livestock Herd Rendering (Read-Only, Cap <= 14)
+// ============================================================================
+
+export type VisibleLivestockSpecies = 'chicken' | 'goat' | 'sheep' | 'muffalo';
+
+const VISIBLE_LIVESTOCK_SPECIES_SET = new Set<string>([
+  'chicken',
+  'goat',
+  'sheep',
+  'muffalo',
+]);
+
+export function isVisibleLivestockSpecies(
+  species: string | undefined | null
+): species is VisibleLivestockSpecies {
+  return typeof species === 'string' && VISIBLE_LIVESTOCK_SPECIES_SET.has(species);
+}
+
+function hashLivestockId(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export interface LivestockVisualPlacement {
+  id: string;
+  species: VisibleLivestockSpecies;
+  name: string;
+  tileX: number;
+  tileY: number;
+  wx: number;
+  wy: number;
+  facing: 1 | -1;
+  bob: number;
+  grazeDip: number;
+  sheltered: boolean;
+}
+
+/**
+ * Pure read-only planner computing deterministic 2.5D world positions & grazing motion
+ * for up to 14 living non-pet livestock animals (`chicken`, `goat`, `sheep`, `muffalo`)
+ * from `state.animalHusbandry?.animals`. Strictly zero RNG calls, 0 `NaN`, zero mutation.
+ */
+export function computeLivestockVisualPlacements(
+  state: GameState,
+  simTime: number,
+  opts?: {
+    minX?: number;
+    maxX?: number;
+    minY?: number;
+    maxY?: number;
+    lowPerf?: boolean;
+    reducedMotion?: boolean;
+  }
+): LivestockVisualPlacement[] {
+  const husbandry = state.animalHusbandry;
+  const rawAnimals = husbandry?.animals;
+  if (!Array.isArray(rawAnimals) || rawAnimals.length === 0) return [];
+
+  const safeTime = Number.isFinite(simTime) ? simTime : 0;
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion ?? state.hudPrefs?.reducedMotion);
+  const minX = opts?.minX !== undefined && Number.isFinite(opts.minX) ? opts.minX : -2;
+  const maxX = opts?.maxX !== undefined && Number.isFinite(opts.maxX) ? opts.maxX : state.width + 2;
+  const minY = opts?.minY !== undefined && Number.isFinite(opts.minY) ? opts.minY : -2;
+  const maxY = opts?.maxY !== undefined && Number.isFinite(opts.maxY) ? opts.maxY : state.height + 2;
+
+  const pens: readonly AnimalPen[] = Array.isArray(husbandry?.pens) ? husbandry.pens : [];
+  const penById = new Map<string, AnimalPen>();
+  for (let i = 0; i < pens.length; i++) {
+    const p = pens[i];
+    if (p && typeof p.id === 'string') penById.set(p.id, p);
+  }
+
+  const fallbackX =
+    state.landing && Number.isFinite(state.landing.x)
+      ? state.landing.x
+      : Math.floor(Math.max(1, state.width) / 2);
+  const fallbackY =
+    state.landing && Number.isFinite(state.landing.y)
+      ? state.landing.y
+      : Math.floor(Math.max(1, state.height) / 2);
+
+  const placements: LivestockVisualPlacement[] = [];
+  let livingCount = 0;
+
+  for (let i = 0; i < rawAnimals.length && livingCount < MAX_VISIBLE_LIVESTOCK; i++) {
+    const a: AnimalRecord | undefined = rawAnimals[i];
+    if (!a || a.dead || a.kind === 'pet') continue;
+    if (typeof a.health === 'number' && a.health <= 0) continue;
+    const sp: AnimalSpecies | string = a.species;
+    if (!isVisibleLivestockSpecies(sp)) continue;
+
+    const id = typeof a.id === 'string' && a.id.length > 0 ? a.id : `herd_${i}`;
+    const h = hashLivestockId(id);
+    const u1 = ((h & 0xffff) / 0xffff);
+    const u2 = (((h >>> 16) & 0xffff) / 0xffff);
+    const phaseA = u1 * Math.PI * 2;
+    const phaseB = u2 * Math.PI * 2;
+    const wanderSpeed = sp === 'chicken' ? 0.72 : sp === 'muffalo' ? 0.28 : 0.44;
+
+    const pen = a.penId ? penById.get(a.penId) : undefined;
+    let tileX: number;
+    let tileY: number;
+
+    if (
+      pen &&
+      Number.isFinite(pen.x) &&
+      Number.isFinite(pen.y) &&
+      Number.isFinite(pen.width) &&
+      Number.isFinite(pen.height)
+    ) {
+      const pw = Math.max(1, pen.width);
+      const ph = Math.max(1, pen.height);
+      const innerSpanX = Math.max(0.4, pw - 0.8);
+      const innerSpanY = Math.max(0.4, ph - 0.8);
+      const baseOffX = (u1 - 0.5) * innerSpanX * 0.78;
+      const baseOffY = (u2 - 0.5) * innerSpanY * 0.78;
+      const driftX =
+        reducedMotion || lowPerf
+          ? 0
+          : Math.sin(safeTime * wanderSpeed + phaseA) * Math.min(0.65, innerSpanX * 0.22);
+      const driftY =
+        reducedMotion || lowPerf
+          ? 0
+          : Math.cos(safeTime * wanderSpeed * 0.77 + phaseB) * Math.min(0.55, innerSpanY * 0.22);
+      tileX = pen.x + pw * 0.5 + baseOffX + driftX;
+      tileY = pen.y + ph * 0.5 + baseOffY + driftY;
+    } else if (
+      Number.isFinite(a.x) &&
+      Number.isFinite(a.y) &&
+      a.x >= 0 &&
+      a.x < state.width &&
+      a.y >= 0 &&
+      a.y < state.height
+    ) {
+      const ringAngle = phaseA + livingCount * 1.15;
+      const ringDist = 0.22 + (u2 * 0.45);
+      const driftX =
+        reducedMotion || lowPerf ? 0 : Math.sin(safeTime * wanderSpeed + phaseA) * 0.28;
+      const driftY =
+        reducedMotion || lowPerf ? 0 : Math.cos(safeTime * wanderSpeed * 0.81 + phaseB) * 0.22;
+      tileX = a.x + 0.5 + Math.cos(ringAngle) * ringDist + driftX;
+      tileY = a.y + 0.5 + Math.sin(ringAngle) * ringDist + driftY;
+    } else {
+      // Camp courtyard deterministic pasture fallback
+      const angle = phaseA + livingCount * 0.88;
+      const radius = 1.4 + (livingCount % 4) * 0.65 + u2 * 0.5;
+      const driftX =
+        reducedMotion || lowPerf ? 0 : Math.sin(safeTime * wanderSpeed + phaseA) * 0.34;
+      const driftY =
+        reducedMotion || lowPerf ? 0 : Math.cos(safeTime * wanderSpeed * 0.79 + phaseB) * 0.26;
+      tileX = fallbackX + 0.5 + Math.cos(angle) * radius + driftX;
+      tileY = fallbackY + 0.5 + Math.sin(angle) * radius + driftY;
+    }
+
+    tileX = Math.max(0.5, Math.min(Math.max(0.5, state.width - 0.5), tileX));
+    tileY = Math.max(0.5, Math.min(Math.max(0.5, state.height - 0.5), tileY));
+    livingCount++;
+
+    if (tileX < minX - 1 || tileX > maxX + 1 || tileY < minY - 1 || tileY > maxY + 1) {
+      continue;
+    }
+
+    const facingSignal =
+      reducedMotion || lowPerf
+        ? (h & 1) === 0
+          ? 1
+          : -1
+        : Math.cos(safeTime * wanderSpeed + phaseA) >= 0
+          ? 1
+          : -1;
+    const facing: 1 | -1 = facingSignal >= 0 ? 1 : -1;
+    const bob =
+      lowPerf || reducedMotion
+        ? 0
+        : Math.sin(safeTime * (sp === 'chicken' ? 5.8 : 3.2) + phaseB) *
+          (sp === 'chicken' ? 1.15 : 0.85);
+    const grazeWave =
+      lowPerf || reducedMotion
+        ? 0
+        : Math.max(0, Math.sin(safeTime * (sp === 'chicken' ? 2.4 : 1.1) + phaseA) - 0.35) / 0.65;
+
+    placements.push({
+      id,
+      species: sp,
+      name: typeof a.name === 'string' && a.name.length > 0 ? a.name : sp,
+      tileX,
+      tileY,
+      wx: tileX * TILE_SIZE,
+      wy: tileY * TILE_SIZE,
+      facing,
+      bob,
+      grazeDip: grazeWave,
+      sheltered: Boolean(a.sheltered),
+    });
+  }
+
+  placements.sort((a, b) => a.wy - b.wy || a.wx - b.wx || a.id.localeCompare(b.id));
+  return placements;
+}
+
+/**
+ * Renders a charming stylized 2.5D livestock sprite (`chicken`, `goat`, `sheep`, `muffalo`)
+ * with deterministic grazing bobbing and clean `lowPerf` culling of secondary flourishes.
+ */
+export function drawLivestockSprite(
+  ctx: CanvasRenderingContext2D,
+  species: VisibleLivestockSpecies,
+  wx: number,
+  wy: number,
+  facing: 1 | -1,
+  bob: number,
+  grazeDip: number,
+  lowPerf: boolean
+): void {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+  const safeBob = lowPerf || !Number.isFinite(bob) ? 0 : bob;
+  const safeDip = lowPerf || !Number.isFinite(grazeDip) ? 0 : Math.max(0, Math.min(1, grazeDip));
+  const dir = facing < 0 ? -1 : 1;
+
+  ctx.save();
+  ctx.translate(wx, wy);
+
+  // Ground contact shadow (secondary grazing shadow flourish culled in lowPerf)
+  if (!lowPerf) {
+    const shRx =
+      species === 'muffalo' ? 13.5 : species === 'chicken' ? 5.8 : species === 'sheep' ? 9.8 : 9.2;
+    const shRy = species === 'muffalo' ? 5.4 : species === 'chicken' ? 2.5 : 4.0;
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6.2, shRx, shRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.scale(dir, 1);
+
+  if (species === 'chicken') {
+    // Tiny cream-russet hen with red comb & bobbing beak
+    const headDrop = safeDip * 2.4;
+
+    // Slender orange legs
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(-1.8, 2.2);
+    ctx.lineTo(-2.1, 6.2);
+    ctx.moveTo(1.6, 2.2);
+    ctx.lineTo(1.9, 6.2);
+    ctx.stroke();
+
+    // Perked russet tail feathers
+    ctx.fillStyle = '#9a3412';
+    ctx.beginPath();
+    ctx.moveTo(-4.8, -0.8 + safeBob);
+    ctx.lineTo(-8.2, -4.2 + safeBob);
+    ctx.lineTo(-6.2, 1.4 + safeBob);
+    ctx.closePath();
+    ctx.fill();
+
+    // Plump cream-russet hen body
+    ctx.fillStyle = '#f5e6c8';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(-0.4, 0.4 + safeBob, 5.6, 4.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Russet wing saddle
+    ctx.fillStyle = '#c26b2a';
+    ctx.beginPath();
+    ctx.ellipse(-1.2, -0.2 + safeBob, 3.7, 2.4, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Head with bobbing grazing motion
+    const hx = 4.6;
+    const hy = -2.8 + safeBob + headDrop;
+    ctx.fillStyle = '#f5e6c8';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.arc(hx, hy, 2.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Bright crimson-red comb atop crown
+    ctx.fillStyle = '#dc2626';
+    ctx.beginPath();
+    ctx.arc(hx - 0.9, hy - 2.6, 1.35, 0, Math.PI * 2);
+    ctx.arc(hx + 0.5, hy - 2.9, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Golden bobbing beak
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.moveTo(hx + 2.2, hy - 0.6);
+    ctx.lineTo(hx + 4.9, hy + 0.5 + headDrop * 0.25);
+    ctx.lineTo(hx + 2.1, hy + 1.1);
+    ctx.closePath();
+    ctx.fill();
+
+    // Tiny bead eye
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(hx + 1.0, hy - 0.5, 0.65, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (species === 'goat') {
+    // Warm tan frontier goat with curved horns & stub tail
+    const headDrop = safeDip * 3.2;
+
+    // Four nimble tan legs with dark hooves
+    const legXs = [-5.4, -2.2, 2.2, 5.0];
+    for (let i = 0; i < legXs.length; i++) {
+      ctx.fillStyle = i % 2 === 0 ? '#b8864b' : '#d6a76c';
+      ctx.fillRect(legXs[i] - 1.0, 1.8, 2.0, 5.6);
+      ctx.fillStyle = '#292524';
+      ctx.fillRect(legXs[i] - 1.1, 6.2, 2.2, 1.6);
+    }
+
+    // Perky uplifted stub tail
+    ctx.fillStyle = '#e7c89b';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(-7.2, -1.6 + safeBob);
+    ctx.lineTo(-10.1, -4.4 + safeBob);
+    ctx.lineTo(-8.0, 0.4 + safeBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm tan frontier torso
+    ctx.fillStyle = '#d6a76c';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(-7.8, -4.4 + safeBob, 14.6, 7.8, 3.6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft warm-tan dorsal highlight
+    if (!lowPerf) {
+      ctx.fillStyle = '#ecc896';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, -2.5 + safeBob, 5.4, 1.7, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Neck & head
+    const hx = 7.2;
+    const hy = -4.2 + safeBob + headDrop;
+    ctx.fillStyle = '#d6a76c';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, 4.1, 3.0, 0.22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Little cream chin beard
+    ctx.fillStyle = '#f3dfc1';
+    ctx.beginPath();
+    ctx.moveTo(hx + 1.5, hy + 2.2);
+    ctx.lineTo(hx + 0.5, hy + 4.8);
+    ctx.lineTo(hx + 3.0, hy + 2.6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Curved dark frontier horns
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.75;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(hx - 1.1, hy - 2.3);
+    ctx.quadraticCurveTo(hx - 3.6, hy - 6.8, hx - 6.2, hy - 5.4);
+    ctx.moveTo(hx + 0.4, hy - 2.4);
+    ctx.quadraticCurveTo(hx - 1.5, hy - 6.6, hx - 4.0, hy - 5.6);
+    ctx.stroke();
+
+    // Eye & dark muzzle tip
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(hx + 1.5, hy - 0.6, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#292524';
+    ctx.beginPath();
+    ctx.arc(hx + 3.6, hy + 0.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (species === 'sheep') {
+    // Fluffy cream wool coat with charcoal face & ears
+    const headDrop = safeDip * 2.8;
+
+    // Charcoal legs
+    const legXs = [-5.0, -2.0, 2.0, 4.8];
+    for (let i = 0; i < legXs.length; i++) {
+      ctx.fillStyle = '#27272a';
+      ctx.fillRect(legXs[i] - 1.1, 2.0, 2.2, 5.4);
+    }
+
+    // Fluffy multi-lobe cream wool fleece body
+    ctx.fillStyle = '#f8f4e8';
+    ctx.strokeStyle = '#57534e';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(-0.4, -0.6 + safeBob, 8.2, 5.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Secondary fluffy wool cloud puffs (culled cleanly in lowPerf)
+    if (!lowPerf) {
+      const puffs: ReadonlyArray<readonly [number, number, number]> = [
+        [-5.2, -2.6, 3.4],
+        [-1.0, -3.6, 3.8],
+        [3.4, -2.4, 3.2],
+        [-5.8, 0.6, 2.9],
+        [2.4, 1.4, 3.0],
+      ];
+      ctx.fillStyle = '#fffdf7';
+      for (let i = 0; i < puffs.length; i++) {
+        ctx.beginPath();
+        ctx.arc(puffs[i][0], puffs[i][1] + safeBob, puffs[i][2], 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Charcoal sheep face & drooping ears
+    const hx = 7.2;
+    const hy = -1.6 + safeBob + headDrop;
+    // Drooping charcoal ear behind/beside crown
+    ctx.fillStyle = '#18181b';
+    ctx.beginPath();
+    ctx.ellipse(hx - 2.3, hy - 0.5, 2.4, 1.25, -0.55, 0, Math.PI * 2);
+    ctx.fill();
+    // Charcoal muzzle/head
+    ctx.fillStyle = '#27272a';
+    ctx.strokeStyle = '#09090b';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, 3.7, 3.1, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Cream wool forelock tuft atop forehead
+    ctx.fillStyle = '#fffdf7';
+    ctx.beginPath();
+    ctx.arc(hx - 1.0, hy - 2.6, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+    // Expressive bright eye glint
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(hx + 1.3, hy - 0.6, 0.85, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // `muffalo`: iconic blue-white woolly pack muffalo with dark horns!
+    const headDrop = safeDip * 2.5;
+
+    // Sturdy dark legs
+    const legXs = [-7.8, -3.4, 2.8, 6.8];
+    for (let i = 0; i < legXs.length; i++) {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(legXs[i] - 1.5, 2.2, 3.0, 6.2);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(legXs[i] - 1.6, 7.0, 3.2, 1.8);
+    }
+
+    // Broad blue-white woolly muffalo body
+    ctx.fillStyle = '#60a5fa';
+    ctx.strokeStyle = '#1e3a5f';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.ellipse(-0.8, -1.6 + safeBob, 11.4, 7.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Deep frontier steel-blue lower wool skirt
+    ctx.fillStyle = '#3b82f6';
+    ctx.beginPath();
+    ctx.ellipse(-1.0, 1.4 + safeBob, 10.2, 3.6, 0, 0, Math.PI);
+    ctx.fill();
+
+    // Thick snowy-white shoulder hump & wool crest
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.ellipse(1.6, -4.4 + safeBob, 7.4, 4.4, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.arc(-5.6, -3.8 + safeBob, 3.6, 0, Math.PI * 2);
+      ctx.arc(5.4, -3.4 + safeBob, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Broad shaggy charcoal-slate head
+    const hx = 9.8;
+    const hy = -1.6 + safeBob + headDrop;
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, 4.8, 4.1, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Snowy frost-blue woolly brow crest
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.ellipse(hx - 0.6, hy - 2.6, 3.4, 1.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Thick dark curved muffalo horns
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(hx - 1.6, hy - 2.8);
+    ctx.quadraticCurveTo(hx - 4.6, hy - 7.4, hx - 1.8, hy - 8.4);
+    ctx.moveTo(hx + 1.2, hy - 2.8);
+    ctx.quadraticCurveTo(hx + 4.4, hy - 7.0, hx + 2.0, hy - 8.2);
+    ctx.stroke();
+
+    // Calm bright eye glint
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(hx + 1.8, hy - 0.4, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders up to 14 living non-pet livestock animals from `state.animalHusbandry?.animals`
+ * in Y-sorted 2.5D depth. Zero state mutation, zero RNG calls, 0 `NaN`.
+ */
+export function drawLivingLivestockHerd(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const placements = computeLivestockVisualPlacements(state, animTime, {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    lowPerf,
+    reducedMotion,
+  });
+  if (placements.length === 0) return;
+
+  for (let i = 0; i < placements.length; i++) {
+    const p = placements[i];
+    drawLivestockSprite(ctx, p.species, p.wx, p.wy, p.facing, p.bob, p.grazeDip, lowPerf);
+  }
+}
+
 
 
 

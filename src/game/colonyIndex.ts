@@ -62,6 +62,7 @@ export interface ColonyIndex {
   socialVenueTiles: Tile[];
   blueprints: Tile[];
   damagedStructures: Tile[];
+  brokenMachineTiles: Tile[];
   designations: {
     chop: Tile[];
     mine: Tile[];
@@ -139,6 +140,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   let productionStationCount = 0;
   const blueprints: Tile[] = [];
   const damagedStructures: Tile[] = [];
+  const brokenMachineTiles: Tile[] = [];
   const designations = {
     chop: [] as Tile[],
     mine: [] as Tile[],
@@ -188,11 +190,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           st === 'mill' ||
           st === 'loom' ||
           st === 'sewing_table' ||
-          st === 'herb_bench'
+          st === 'herb_bench' ||
+          st === 'stonecutter' ||
+          st === 'machining_table'
         ) {
           productionStationCount++;
           workshopTiles.push(t);
-        } else if (st === 'research_bench') {
+        } else if (st === 'research_bench' || st === 'multi_analyzer') {
           workshopTiles.push(t);
         }
         if (st === 'tavern_bar' || st === 'hearth_cafe' || st === 'game_hall' || st === 'horseshoe_pin') {
@@ -203,6 +207,9 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         }
         if (t.structure.hp < t.structure.maxHp * 0.96) {
           damagedStructures.push(t);
+        }
+        if (t.structure.brokenDown) {
+          brokenMachineTiles.push(t);
         }
         const heatRadius = getHeatRadius(st);
         if (heatRadius > 0) {
@@ -332,9 +339,12 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             st === 'mill' ||
             st === 'loom' ||
             st === 'sewing_table' ||
-            st === 'herb_bench'
+            st === 'herb_bench' ||
+            st === 'stonecutter' ||
+            st === 'machining_table'
           ) {
             productionStations++;
+            if (st === 'machining_table') hasLight = true;
           } else if (st === 'stove') {
             stoves++;
             hasLight = true;
@@ -343,10 +353,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             campfires++;
             hasLight = true;
             hasHeat = true;
-          } else if (st === 'research_bench') {
+          } else if (st === 'research_bench' || st === 'multi_analyzer') {
             researchBenches++;
             hasLight = true;
-          } else if (st === 'shelf') {
+          } else if (st === 'shelf' || st === 'tool_cabinet') {
             shelves++;
           } else if (st === 'lamp') {
             hasLight = true;
@@ -499,6 +509,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     socialVenueTiles,
     blueprints,
     damagedStructures,
+    brokenMachineTiles,
     designations,
     burningTiles: fireTiles,
     fireTiles,

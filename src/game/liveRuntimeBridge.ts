@@ -1,4 +1,11 @@
 import {
+  buyLivestock,
+  getLivestockRanchSummary,
+  stepAnimalHusbandryDailyBridge,
+  tendAnimal,
+  type PurchasableLivestockSpecies,
+} from './ai/animalHusbandry';
+import {
   evaluateSettlementProgression,
   type CivicSystems14State,
   type SettlementProgressionReport,
@@ -26,6 +33,7 @@ import {
   executeTrade,
   getCachedRoomThermalMap,
   getColonyPower,
+  isWithdrawingUnderTruce,
   syncPhysicalInnGuests,
 } from './engine';
 import {
@@ -62,15 +70,21 @@ import {
   type SocietyLegacy16State,
 } from './social/societyLegacy16';
 import {
+  advanceCaptiveIntegration,
   advanceSariStage,
+  captureDownedRaider,
   evaluateBedExpansionFulfillment,
+  executeCaptiveNegotiation,
+  getCaptiveRosterSummary,
   getEverydayBonds16State,
   getFamilyTreeSummary,
   initOpeningHumanArc,
+  recordCaptiveTreatment,
   resolveBedContention,
   startSariStoryArc,
   stepFamilyLegacyAndMentorship,
   triggerRexToolMoment,
+  type CaptiveNegotiationOption,
   type EverydayBonds16State,
 } from './social/everydayBonds16';
 import { addPawnMemory, adjustRelation } from './social/social';
@@ -96,7 +110,13 @@ import {
   type StoryletDirectorSummary,
 } from './story/storyletDirector18';
 import { mealHeld } from './story/campLife';
-import type { FactionId, GameState, Pawn, ResourceType, Tile } from './types';
+import type {
+  ExtendedResourceType,
+  FactionId,
+  GameState,
+  Pawn,
+  Tile,
+} from './types';
 import { announce, type NewsCategory } from './world/campNews';
 import {
   ensureGeopoliticsLegacy17,
@@ -327,7 +347,7 @@ export interface AutopilotSeasonalFairResult {
 export interface AutopilotLeaderTradeItem {
   offerId: string;
   side: 'buy' | 'sell';
-  resource: ResourceType;
+  resource: ExtendedResourceType;
   quantity: number;
   silverDelta: number;
 }
@@ -365,6 +385,23 @@ export interface AutopilotDiplomacyResult {
   spawnedRangerIds: string[];
 }
 
+export interface LiveRanchAndCaptivesStepResult {
+  dailyHusbandryStepped: boolean;
+  harvestedRawFood: number;
+  convertedCloth: number;
+  autopilotAction: 'none' | 'bought_livestock' | 'tended_livestock';
+  purchasedSpecies?: PurchasableLivestockSpecies;
+  silverSpent: number;
+  captivesCaptured: string[];
+  captivesCared: string[];
+  captivesResolved: Array<{
+    pawnId: string;
+    option: CaptiveNegotiationOption;
+    silverGained?: number;
+    goodwillDelta?: number;
+  }>;
+}
+
 interface BridgeRuntimeClock {
   lastTickSim: number;
   lastCoarseSim: number;
@@ -374,6 +411,10 @@ interface BridgeRuntimeClock {
   lastAutoRelicDay: number;
   lastAutoFairDay: number;
   lastAutoDiplomacyGiftDay: number;
+  lastAutoLivestockDay: number;
+  lastAutoLivestockTendDay: number;
+  lastCaptiveIntegrationDay: number;
+  lastCaptiveCareDayById: Map<string, number>;
   tradedCaravanVisitKeys: Set<string>;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
@@ -432,6 +473,10 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastAutoRelicDay: 0,
     lastAutoFairDay: 0,
     lastAutoDiplomacyGiftDay: 0,
+    lastAutoLivestockDay: 0,
+    lastAutoLivestockTendDay: 0,
+    lastCaptiveIntegrationDay: 0,
+    lastCaptiveCareDayById: new Map<string, number>(),
     tradedCaravanVisitKeys: new Set<string>(),
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
@@ -2170,7 +2215,7 @@ export function buildColonyChroniclePulse(s: GameState): string[] {
 // Wave 22 Track 5: Autonomous Leader Caravan Trading (Hands-Free Autopilot)
 // ============================================================================
 
-const LEADER_TRADE_LABELS: Record<ResourceType, string> = {
+const LEADER_TRADE_LABELS: Record<ExtendedResourceType, string> = {
   wood: 'Wood',
   stone: 'Stone',
   steel: 'Steel',
@@ -2178,6 +2223,7 @@ const LEADER_TRADE_LABELS: Record<ResourceType, string> = {
   meal: 'Meals',
   medicine: 'Medicine',
   silver: 'Silver',
+  component: 'Components',
 };
 
 /**
@@ -2231,7 +2277,7 @@ export function stepAutopilotLeaderTrading(s: GameState): AutopilotLeaderTradeRe
   const pop = Math.max(1, campCrew.length);
   const hasPendingWeaponOrders = weaponQueue(s).length > 0;
   const trades: AutopilotLeaderTradeItem[] = [];
-  const soldResources = new Set<ResourceType>();
+  const soldResources = new Set<ExtendedResourceType>();
   let netSilverDelta = 0;
 
   const tryOffer = (offerId: string): boolean => {
@@ -2517,6 +2563,241 @@ export function stepAutopilotDiplomacy(s: GameState): AutopilotDiplomacyResult {
 }
 
 // ============================================================================
+// Wave 26 Track 2: Live Livestock Ranching & Captive/Warden Governance Bridge
+// ============================================================================
+
+const AUTOPILOT_LIVESTOCK_BUY_CADENCE_DAYS = 3;
+const AUTOPILOT_MAX_HELD_CAPTIVES = 3;
+
+/**
+ * Live Livestock Ranching & Captive/Warden Governance driver (Wave 26 Track 2):
+ * - On day rollover, invokes `stepAnimalHusbandryDailyBridge(s)` ONLY when living livestock
+ *   exist (100% no-op on animal-free colonies, preserving legacy tests).
+ * - Under Hands-Free Autopilot ONLY (`handsFreeActive(s) && s.autopilot?.enabled === true`
+ *   and `s.care?.active?.kind !== 'trader'`, preserving Suite 61 & Suite 64):
+ *   - Peaceful surplus starter ranching (`day >= 6`, `silver >= 320`, `meal >= 35`,
+ *     `livestockCount < 2`): buys 1 starter `goat` or `chicken` using real Silver (`buyLivestock`).
+ *   - Safe post-raid detention of downed living non-withdrawing raiders (honors tribute truce).
+ *   - Daily warden care on held captives (`recordCaptiveTreatment`, spending 1 real meal when
+ *     `meal >= 12`) and clean non-blocking resolution (`recruit` / `ransom` / `release`).
+ */
+export function stepLiveRanchAndCaptives(
+  s: GameState,
+  opts?: { dailyDue?: boolean }
+): LiveRanchAndCaptivesStepResult {
+  const result: LiveRanchAndCaptivesStepResult = {
+    dailyHusbandryStepped: false,
+    harvestedRawFood: 0,
+    convertedCloth: 0,
+    autopilotAction: 'none',
+    silverSpent: 0,
+    captivesCaptured: [],
+    captivesCared: [],
+    captivesResolved: [],
+  };
+
+  if (!s || s.gameOver || s.victory) {
+    return result;
+  }
+
+  const clock = getOrCreateClock(s);
+  const dailyDue = opts?.dailyDue ?? true;
+
+  // 1. Daily livestock yields (milk/eggs -> raw_food, wool -> cloth) when living livestock exist
+  const hasLivingLivestock = Boolean(
+    s.animalHusbandry?.version === 1 &&
+      s.animalHusbandry.animals.some((a) => !a.dead && a.kind === 'livestock')
+  );
+  if (dailyDue && hasLivingLivestock) {
+    const hRes = stepAnimalHusbandryDailyBridge(s);
+    if (hRes) {
+      result.dailyHusbandryStepped = true;
+      result.harvestedRawFood = Number((hRes.harvestedMilk + hRes.harvestedEggs).toFixed(2));
+      result.convertedCloth = hRes.convertedCloth ?? 0;
+    }
+  }
+
+  // 1b. Daily probation integration for already-recruited captives (only if store exists)
+  const aug = s as BridgeAugmentedState;
+  if (dailyDue && aug.everydayBonds16?.captives && clock.lastCaptiveIntegrationDay < s.day) {
+    clock.lastCaptiveIntegrationDay = s.day;
+    for (const cap of Object.values(aug.everydayBonds16.captives)) {
+      if (cap && cap.status === 'recruited' && cap.integrationStage === 'probation') {
+        advanceCaptiveIntegration(s, cap.pawnId, 1);
+      }
+    }
+  }
+
+  // 2. Hands-Free Autopilot ONLY governance (strictly silent in manual mode & active trader care)
+  if (
+    !handsFreeActive(s) ||
+    s.autopilot?.enabled !== true ||
+    s.care?.active?.kind === 'trader'
+  ) {
+    return result;
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  if (campCrew.length === 0) {
+    return result;
+  }
+  const activeRaiders = getActiveRaidAttackers(s);
+  const emergency = hasActiveColonyEmergency(s, campCrew);
+  const peaceful = activeRaiders.length === 0 && !emergency;
+
+  // 3. Peaceful Autopilot starter livestock acquisition & care (real Silver, zero freebies)
+  if (peaceful) {
+    const ranch = getLivestockRanchSummary(s);
+    const availableMeals = (s.resources.meal ?? 0) - mealHeld(s);
+    const buyCadenceReady =
+      clock.lastAutoLivestockDay === 0 ||
+      s.day - clock.lastAutoLivestockDay >= AUTOPILOT_LIVESTOCK_BUY_CADENCE_DAYS;
+
+    if (
+      s.day >= 6 &&
+      (s.resources.silver ?? 0) >= 320 &&
+      (s.resources.meal ?? 0) >= 35 &&
+      availableMeals >= 35 &&
+      ranch.livestockCount < 2 &&
+      buyCadenceReady
+    ) {
+      const hasGoat = ranch.animals.some((a) => a.species === 'goat');
+      const species: PurchasableLivestockSpecies = hasGoat ? 'chicken' : 'goat';
+      const buyRes = buyLivestock(s, species);
+      if (buyRes.ok) {
+        clock.lastAutoLivestockDay = s.day;
+        result.autopilotAction = 'bought_livestock';
+        result.purchasedSpecies = species;
+        result.silverSpent = buyRes.costSilver;
+      }
+    } else if (ranch.livestockCount > 0 && clock.lastAutoLivestockTendDay < s.day) {
+      const needy = ranch.animals
+        .filter((a) => a.care < 55)
+        .sort((a, b) => a.care - b.care || a.id.localeCompare(b.id))[0];
+      const handler = campCrew
+        .filter((p) => !p.downed)
+        .sort(
+          (a, b) =>
+            (b.skills.growing + b.skills.medical) - (a.skills.growing + a.skills.medical) ||
+            a.id.localeCompare(b.id)
+        )[0];
+      if (needy && handler) {
+        const tendRes = tendAnimal(s, needy.id, handler.id);
+        if (tendRes.ok) {
+          clock.lastAutoLivestockTendDay = s.day;
+          result.autopilotAction = 'tended_livestock';
+        }
+      }
+    }
+  }
+
+  // 4. Autopilot safe detention, warden care & non-blocking captive resolution
+  if (activeRaiders.length === 0) {
+    const warden = campCrew
+      .filter((p) => !p.downed)
+      .sort(
+        (a, b) =>
+          (b.skills.intellectual + b.skills.medical) -
+            (a.skills.intellectual + a.skills.medical) || a.id.localeCompare(b.id)
+      )[0];
+
+    if (warden) {
+      // 4a. Safely detain downed living non-withdrawing raiders when colony is not in emergency
+      let roster = getCaptiveRosterSummary(s);
+      if (peaceful && roster.totalHeld < AUTOPILOT_MAX_HELD_CAPTIVES) {
+        const existingCaptives = aug.everydayBonds16?.captives ?? {};
+        const downedRaiders = s.pawns
+          .filter(
+            (p) =>
+              p.faction === 'raider' &&
+              !p.dead &&
+              p.downed &&
+              isAtCamp(p) &&
+              !p.fleeing &&
+              !isWithdrawingUnderTruce(p) &&
+              !existingCaptives[p.id]
+          )
+          .sort((a, b) => a.id.localeCompare(b.id));
+
+        const slots = Math.max(0, AUTOPILOT_MAX_HELD_CAPTIVES - roster.totalHeld);
+        for (const raider of downedRaiders.slice(0, slots)) {
+          const capRes = captureDownedRaider(s, raider.id, warden.id);
+          if (capRes.ok) {
+            result.captivesCaptured.push(raider.id);
+          }
+        }
+        if (result.captivesCaptured.length > 0) {
+          roster = getCaptiveRosterSummary(s);
+        }
+      }
+
+      // 4b. Advance warden care (using real meals when meal >= 12) and resolve ready captives
+      if (roster.totalHeld > 0) {
+        let colonySize = campCrew.length;
+        for (const entry of roster.held) {
+          const lastCareDay = clock.lastCaptiveCareDayById.get(entry.pawnId) ?? 0;
+          if (lastCareDay < s.day) {
+            const availMeals = (s.resources.meal ?? 0) - mealHeld(s);
+            if ((s.resources.meal ?? 0) >= 12 && availMeals >= 12) {
+              s.resources.meal = Number(Math.max(0, s.resources.meal - 1).toFixed(2));
+              const careRes = recordCaptiveTreatment(s, entry.pawnId, 'humane_meal');
+              if (careRes.ok) {
+                if (entry.daysHeld >= 1 && !entry.canRecruit) {
+                  recordCaptiveTreatment(s, entry.pawnId, 'respectful_talk');
+                }
+                clock.lastCaptiveCareDayById.set(entry.pawnId, s.day);
+                result.captivesCared.push(entry.pawnId);
+              }
+            }
+          }
+
+          // Re-evaluate fresh readiness after daily care (zero blocking popups)
+          const fresh = getCaptiveRosterSummary(s).held.find((c) => c.pawnId === entry.pawnId);
+          if (!fresh) continue;
+
+          const freeBeds = countShelteredBedsAndFreeBeds(s).freeBeds.length;
+          if (
+            fresh.canRecruit &&
+            colonySize < 10 &&
+            freeBeds > 0 &&
+            (s.resources.meal ?? 0) >= 12
+          ) {
+            const neg = executeCaptiveNegotiation(s, fresh.pawnId, 'recruit', warden.id);
+            if (neg.ok) {
+              colonySize += 1;
+              clock.lastCaptiveCareDayById.delete(fresh.pawnId);
+              result.captivesResolved.push({ pawnId: fresh.pawnId, option: 'recruit' });
+            }
+          } else if (fresh.canRansom && fresh.daysHeld >= 2) {
+            const neg = executeCaptiveNegotiation(s, fresh.pawnId, 'ransom', warden.id);
+            if (neg.ok) {
+              clock.lastCaptiveCareDayById.delete(fresh.pawnId);
+              result.captivesResolved.push({
+                pawnId: fresh.pawnId,
+                option: 'ransom',
+                silverGained: neg.silverGained,
+              });
+            }
+          } else if (fresh.canRelease && fresh.daysHeld >= 3) {
+            const neg = executeCaptiveNegotiation(s, fresh.pawnId, 'release', warden.id);
+            if (neg.ok) {
+              clock.lastCaptiveCareDayById.delete(fresh.pawnId);
+              result.captivesResolved.push({
+                pawnId: fresh.pawnId,
+                option: 'release',
+                goodwillDelta: neg.goodwillDelta,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -2589,6 +2870,9 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   if (handsFreeActive(s) && s.autopilot?.enabled === true && s.care?.active?.kind !== 'trader') {
     stepAutopilotDiplomacy(s);
   }
+
+  // 5d. Wave 26 Track 2: Live Livestock Ranching & Captive/Warden Governance
+  stepLiveRanchAndCaptives(s, { dailyDue });
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

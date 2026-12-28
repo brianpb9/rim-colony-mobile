@@ -1,7 +1,7 @@
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileIndoors } from '../colonyIndex';
 import { WEAPONS } from '../constants';
-import { getColonyPower } from '../engine';
+import { addAlert, getColonyPower, isWithdrawingUnderTruce } from '../engine';
 import { createColonist, createInitialLifeStats } from '../mapGen';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { announce } from '../world/campNews';
@@ -3173,6 +3173,89 @@ export function progressBreakthrough(
 // 11. RF-224: Captive Release, Ransom & Recruitment Negotiation
 // ============================================================================
 
+export interface CaptureDownedRaiderResult {
+  ok: boolean;
+  captive?: CaptiveRecord;
+  wardenId?: string;
+  reason: string;
+}
+
+export interface CaptiveRosterEntry {
+  pawnId: string;
+  name: string;
+  factionId: FactionId;
+  factionLabel: string;
+  hasPrisonBed: boolean;
+  treatmentScore: number;
+  trust: number;
+  trustPct: number;
+  resistance: number;
+  daysHeld: number;
+  mealsProvided: number;
+  medicalTends: number;
+  canRecruit: boolean;
+  canRansom: boolean;
+  canRelease: boolean;
+  ransomSilver: number;
+  releaseGoodwill: number;
+  recruitBlockers: string[];
+}
+
+export interface CaptiveRosterSummary {
+  held: CaptiveRosterEntry[];
+  totalHeld: number;
+  prisonBedCount: number;
+  recruitedCount: number;
+  ransomedCount: number;
+  releasedCount: number;
+}
+
+const CAPTIVE_FACTION_FALLBACK_LABELS: Record<string, string> = {
+  outlander_union: 'Outlander Union',
+  starfarer_guild: 'Starfarer Guild',
+  bloodclaw_pirates: 'Bloodclaw Pirates',
+  mechanoid_hive: 'Mechanoid Hive',
+};
+
+function resolveCaptiveFactionLabel(state: GameState, factionId: FactionId): string {
+  const matched = (state.factions ?? []).find((f) => f.id === factionId);
+  if (matched?.name) return matched.name;
+  if (Object.hasOwn(CAPTIVE_FACTION_FALLBACK_LABELS, factionId)) {
+    return CAPTIVE_FACTION_FALLBACK_LABELS[factionId];
+  }
+  return String(factionId)
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function computeCaptiveRansomSilver(cap: CaptiveRecord): number {
+  const base = 60;
+  const treatmentBonus = Math.round((cap.treatmentScore - 50) * 0.5);
+  return Math.max(20, base + treatmentBonus);
+}
+
+function computeCaptiveReleaseGoodwill(cap: CaptiveRecord): number {
+  if (cap.originFactionId === 'mechanoid_hive') return 0;
+  if (cap.abuseIncidents > 0 || cap.treatmentScore < 35) {
+    return -Math.min(15, 5 + cap.abuseIncidents * 5);
+  }
+  const raw = 4 + Math.max(0, cap.treatmentScore - 40) * 0.15 + Math.max(0, cap.trustScore) * 0.08;
+  return Math.max(4, Math.min(15, Math.round(raw)));
+}
+
+function computeCaptiveTrustPct(trustScore: number): number {
+  // Maps trustScore -20..+20 (recruitment threshold) cleanly to 0..100%
+  return Math.round(clamp(((trustScore + 20) / 40) * 100, 0, 100));
+}
+
+function trimCaptiveHistory(cap: CaptiveRecord): void {
+  if (cap.history.length > 10) {
+    cap.history.splice(0, cap.history.length - 10);
+  }
+}
+
 export function registerCaptive(
   state: GameState,
   pawnId: string,
@@ -3202,6 +3285,212 @@ export function registerCaptive(
   };
   store.captives[pawn.id] = captive;
   return { ok: true, captive };
+}
+
+/**
+ * Wave 26 Track 2: Live capture & safe detention of a downed living non-withdrawing raider.
+ * Strictly honors tribute truce (never touches withdrawing raiders) and grants ZERO freebies.
+ */
+export function captureDownedRaider(
+  state: GameState,
+  raiderId: string,
+  wardenId?: string
+): CaptureDownedRaiderResult {
+  const raider = findPawn(state, raiderId);
+  if (!raider || raider.dead) {
+    return { ok: false, reason: 'Target raider is not alive.' };
+  }
+  if (raider.faction !== 'raider') {
+    return { ok: false, reason: 'Only hostile raiders can be detained as captives.' };
+  }
+  if (!raider.downed) {
+    return { ok: false, reason: 'Raider must be downed before capture.' };
+  }
+  if (!isAtCamp(raider) || isWithdrawingUnderTruce(raider) || raider.fleeing) {
+    return { ok: false, reason: 'Cannot capture a withdrawing or departing raider.' };
+  }
+
+  const store = getEverydayBonds16State(state);
+  const existing = store.captives[raider.id];
+  if (existing && existing.status === 'held') {
+    return {
+      ok: true,
+      captive: existing,
+      wardenId,
+      reason: `${raider.name} is already safely detained.`,
+    };
+  }
+
+  let warden: Pawn | undefined;
+  if (wardenId !== undefined) {
+    warden = state.pawns.find(
+      (p) => p.id === wardenId && p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+    );
+    if (!warden) {
+      return { ok: false, reason: 'Selected warden must be an active living colonist at camp.' };
+    }
+  } else {
+    const candidates = state.pawns
+      .filter((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p))
+      .sort(
+        (a, b) =>
+          (b.skills.intellectual + b.skills.medical) - (a.skills.intellectual + a.skills.medical) ||
+          a.id.localeCompare(b.id)
+      );
+    warden = candidates[0];
+    if (!warden) {
+      return { ok: false, reason: 'No active colonist available to detain the downed raider.' };
+    }
+  }
+
+  const originFactionId: FactionId = raider.factionId ?? 'bloodclaw_pirates';
+  const prisonBeds = findStructuresOfType(state, ['prison_bed']);
+  const occupiedKeys = new Set<string>();
+  for (const cap of Object.values(store.captives)) {
+    if (cap.status !== 'held' || cap.pawnId === raider.id) continue;
+    const heldPawn = findPawn(state, cap.pawnId);
+    if (heldPawn && !heldPawn.dead) {
+      occupiedKeys.add(`${Math.floor(heldPawn.x)},${Math.floor(heldPawn.y)}`);
+    }
+  }
+  const freePrisonBed = prisonBeds.find((t) => !occupiedKeys.has(`${t.x},${t.y}`)) ?? prisonBeds[0];
+  const hasPrisonBed = Boolean(freePrisonBed);
+
+  const reg = registerCaptive(state, raider.id, originFactionId, hasPrisonBed);
+  if (!reg.ok || !reg.captive) {
+    return { ok: false, reason: reg.error ?? 'Failed to register captive.' };
+  }
+
+  // Safely detain raider (stabilize active bleeding without granting free resources or HP buffs)
+  raider.downed = true;
+  raider.fleeing = false;
+  raider.bleeding = 0;
+  raider.path = [];
+  raider.job = { type: 'idle', label: 'Detained captive' };
+  if (freePrisonBed) {
+    raider.x = freePrisonBed.x + 0.5;
+    raider.y = freePrisonBed.y + 0.5;
+  }
+
+  const factionLabel = resolveCaptiveFactionLabel(state, originFactionId);
+  const note = `${warden.name} detained ${raider.name} (${factionLabel})${hasPrisonBed ? ' in a prison bed' : ''}.`;
+  reg.captive.history = [`Day ${state.day}: ${note}`];
+
+  addAlert(state, 'Captive Detained', note, 'info', raider.x, raider.y);
+  announce(state, {
+    actor: warden,
+    other: raider,
+    category: 'house',
+    title: 'Captive Detained',
+    text: note,
+    plan: `capture_raider_${raider.id}`,
+  });
+
+  return {
+    ok: true,
+    captive: reg.captive,
+    wardenId: warden.id,
+    reason: note,
+  };
+}
+
+/**
+ * Wave 26 Track 2: Pure read-only captive roster summary for UI & Autopilot governance.
+ * Guaranteed zero mutation (safe on legacy saves with no everydayBonds16 store).
+ */
+export function getCaptiveRosterSummary(state: GameState): CaptiveRosterSummary {
+  const prisonBedCount = getColonyIndex(state).structureCounts.prison_bed ?? 0;
+  const store = (state as GameStateWithEverydayBonds16).everydayBonds16;
+  if (!store || !isPlainObject(store.captives)) {
+    return {
+      held: [],
+      totalHeld: 0,
+      prisonBedCount,
+      recruitedCount: 0,
+      ransomedCount: 0,
+      releasedCount: 0,
+    };
+  }
+
+  const hasLivingColonist = state.pawns.some((p) => p.faction === 'colony' && !p.dead);
+  const hasFoodReadiness =
+    (state.resources.meal ?? 0) >= 2 || (state.resources.raw_food ?? 0) >= 8;
+
+  const held: CaptiveRosterEntry[] = [];
+  let recruitedCount = 0;
+  let ransomedCount = 0;
+  let releasedCount = 0;
+
+  for (const cap of Object.values(store.captives)) {
+    if (!cap || typeof cap !== 'object') continue;
+    if (cap.status === 'recruited') {
+      recruitedCount += 1;
+      continue;
+    }
+    if (cap.status === 'ransomed') {
+      ransomedCount += 1;
+      continue;
+    }
+    if (cap.status === 'released') {
+      releasedCount += 1;
+      continue;
+    }
+    if (cap.status !== 'held') continue;
+
+    const pawn = findPawn(state, cap.pawnId);
+    if (!pawn || pawn.dead) continue;
+
+    const recruitBlockers: string[] = [];
+    if (!hasLivingColonist) {
+      recruitBlockers.push('No living colonist available to negotiate.');
+    }
+    if (cap.abuseIncidents > 0 || cap.treatmentScore < 55) {
+      recruitBlockers.push('Captive refuses recruitment due to poor treatment history.');
+    }
+    if (cap.trustScore < 20) {
+      recruitBlockers.push(`Insufficient trust (${cap.trustScore} < 20) for recruitment.`);
+    }
+    if (!hasFoodReadiness) {
+      recruitBlockers.push('Colony lacks food readiness to support a newly recruited member.');
+    }
+
+    const trustPct = computeCaptiveTrustPct(cap.trustScore);
+    const resistance = Math.max(0, 100 - trustPct);
+    const ransomSilver = computeCaptiveRansomSilver(cap);
+    const releaseGoodwill = computeCaptiveReleaseGoodwill(cap);
+
+    held.push({
+      pawnId: cap.pawnId,
+      name: pawn.name || cap.pawnName,
+      factionId: cap.originFactionId,
+      factionLabel: resolveCaptiveFactionLabel(state, cap.originFactionId),
+      hasPrisonBed: Boolean(cap.hasPrisonBed),
+      treatmentScore: cap.treatmentScore,
+      trust: cap.trustScore,
+      trustPct,
+      resistance,
+      daysHeld: Math.max(0, state.day - cap.capturedDay),
+      mealsProvided: cap.mealsProvided,
+      medicalTends: cap.medicalTends,
+      canRecruit: recruitBlockers.length === 0,
+      canRansom: hasLivingColonist && cap.abuseIncidents < 2,
+      canRelease: hasLivingColonist,
+      ransomSilver,
+      releaseGoodwill,
+      recruitBlockers,
+    });
+  }
+
+  held.sort((a, b) => b.daysHeld - a.daysHeld || a.pawnId.localeCompare(b.pawnId));
+
+  return {
+    held,
+    totalHeld: held.length,
+    prisonBedCount,
+    recruitedCount,
+    ransomedCount,
+    releasedCount,
+  };
 }
 
 export function recordCaptiveTreatment(
@@ -3244,6 +3533,7 @@ export function recordCaptiveTreatment(
       cap.history.push(`Day ${state.day}: Neglected food/care for captive.`);
       break;
   }
+  trimCaptiveHistory(cap);
   return { ok: true, captive: cap };
 }
 
@@ -3257,6 +3547,7 @@ export function evaluateCaptiveNegotiation(
   option: CaptiveNegotiationOption;
   ransomSilver?: number;
   expectedPostReleaseTrust?: number;
+  expectedGoodwillDelta?: number;
   blockers: string[];
 } {
   const store = getEverydayBonds16State(state);
@@ -3281,14 +3572,13 @@ export function evaluateCaptiveNegotiation(
       allowed: true,
       option,
       expectedPostReleaseTrust: clamp(postTrust, -80, 80),
+      expectedGoodwillDelta: computeCaptiveReleaseGoodwill(cap),
       blockers: [],
     };
   }
 
   if (option === 'ransom') {
-    const base = 60;
-    const treatmentBonus = Math.round((cap.treatmentScore - 50) * 0.5);
-    const ransomSilver = Math.max(20, base + treatmentBonus);
+    const ransomSilver = computeCaptiveRansomSilver(cap);
     if (cap.abuseIncidents >= 2) {
       blockers.push('Origin faction refuses ransom due to severe abuse history.');
     }
@@ -3323,7 +3613,13 @@ export function executeCaptiveNegotiation(
   pawnId: string,
   option: CaptiveNegotiationOption,
   negotiatorId: string
-): { ok: boolean; captive?: CaptiveRecord; blockers?: string[]; silverGained?: number } {
+): {
+  ok: boolean;
+  captive?: CaptiveRecord;
+  blockers?: string[];
+  silverGained?: number;
+  goodwillDelta?: number;
+} {
   const evalRes = evaluateCaptiveNegotiation(state, pawnId, option, negotiatorId);
   if (!evalRes.allowed) {
     return { ok: false, blockers: evalRes.blockers };
@@ -3332,18 +3628,36 @@ export function executeCaptiveNegotiation(
   const cap = store.captives[pawnId];
   const pawn = findPawn(state, pawnId)!;
   const negotiator = findPawn(state, negotiatorId)!;
+  const factionLabel = resolveCaptiveFactionLabel(state, cap.originFactionId);
 
   cap.resolvedDay = state.day;
   if (option === 'release') {
     cap.status = 'released';
     cap.postReleaseTrust = evalRes.expectedPostReleaseTrust ?? 0;
+    const goodwillDelta = evalRes.expectedGoodwillDelta ?? computeCaptiveReleaseGoodwill(cap);
+    const faction = (state.factions ?? []).find((f) => f.id === cap.originFactionId);
+    if (faction && faction.kind !== 'mech' && goodwillDelta !== 0) {
+      faction.goodwill = clamp(faction.goodwill + goodwillDelta, -100, 100);
+    }
     pawn.downed = false;
     pawn.fleeing = true;
     pawn.faction = 'visitor';
     cap.history.push(
       `Day ${state.day}: Released by ${negotiator.name} (post-release trust ${cap.postReleaseTrust}).`
     );
-    return { ok: true, captive: cap };
+    trimCaptiveHistory(cap);
+    const gwSign = goodwillDelta >= 0 ? '+' : '';
+    const msg = `${negotiator.name} released captive ${pawn.name} to ${factionLabel} (${gwSign}${goodwillDelta} Goodwill).`;
+    addAlert(state, 'Captive Released', msg, goodwillDelta >= 0 ? 'good' : 'warn', pawn.x, pawn.y);
+    announce(state, {
+      actor: negotiator,
+      other: pawn,
+      category: 'house',
+      title: 'Captive Released',
+      text: msg,
+      plan: `captive_release_${pawn.id}`,
+    });
+    return { ok: true, captive: cap, goodwillDelta };
   }
 
   if (option === 'ransom') {
@@ -3354,6 +3668,17 @@ export function executeCaptiveNegotiation(
     pawn.fleeing = true;
     pawn.faction = 'visitor';
     cap.history.push(`Day ${state.day}: Ransomed for ${silver} silver via ${negotiator.name}.`);
+    trimCaptiveHistory(cap);
+    const msg = `${negotiator.name} ransomed captive ${pawn.name} to ${factionLabel} for +${silver} Silver.`;
+    addAlert(state, 'Captive Ransomed', msg, 'good', pawn.x, pawn.y);
+    announce(state, {
+      actor: negotiator,
+      other: pawn,
+      category: 'market',
+      title: 'Captive Ransomed',
+      text: msg,
+      plan: `captive_ransom_${pawn.id}`,
+    });
     return { ok: true, captive: cap, silverGained: silver };
   }
 
@@ -3364,6 +3689,31 @@ export function executeCaptiveNegotiation(
   pawn.faction = 'colony';
   pawn.downed = false;
   pawn.fleeing = false;
+  pawn.bleeding = 0;
+  pawn.hp = Math.max(pawn.hp, Math.round(pawn.maxHp * 0.5));
+  if (!pawn.roles) {
+    pawn.roles = {
+      builder: true,
+      miner: true,
+      grower: true,
+      cook: false,
+      doctor: false,
+      hauler: true,
+      researcher: false,
+    };
+  }
+  if (!pawn.priorities) {
+    pawn.priorities = {
+      builder: 2,
+      miner: 2,
+      grower: 2,
+      cook: 0,
+      doctor: 0,
+      hauler: 2,
+      researcher: 0,
+    };
+  }
+  if (!pawn.schedule) pawn.schedule = 'standard';
   pawn.job = { type: 'idle', label: 'Integrating into colony' };
   adjustRelation(state, pawn.id, negotiator.id, 15);
   addPawnMemory(state, pawn, {
@@ -3376,6 +3726,17 @@ export function executeCaptiveNegotiation(
     summary: `Agreed to join after humane care and negotiation with ${negotiator.name}.`,
   });
   cap.history.push(`Day ${state.day}: Recruited by ${negotiator.name}; entered probation integration.`);
+  trimCaptiveHistory(cap);
+  const msg = `${pawn.name} joined the colony after humane care from ${negotiator.name}.`;
+  addAlert(state, 'Captive Recruited', msg, 'good', pawn.x, pawn.y);
+  announce(state, {
+    actor: negotiator,
+    other: pawn,
+    category: 'house',
+    title: 'Captive Recruited',
+    text: msg,
+    plan: `captive_recruit_${pawn.id}`,
+  });
   return { ok: true, captive: cap };
 }
 
@@ -3395,6 +3756,7 @@ export function advanceCaptiveIntegration(
   if (nextProgress >= 100) {
     cap.integrationStage = 'trusted_member';
     cap.history.push(`Day ${state.day}: Completed gradual integration as trusted colony member.`);
+    trimCaptiveHistory(cap);
   }
   return { ok: true, stage: cap.integrationStage, progress: cap.integrationProgress };
 }

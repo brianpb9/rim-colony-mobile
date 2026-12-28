@@ -1,10 +1,10 @@
 import React from 'react';
-import { ResourceType } from '../game/types';
+import { ExtendedResourceType, ResourceType, Resources } from '../game/types';
 
-export type ExtendedResourceIconType = ResourceType | 'power';
+export type ExtendedResourceIconType = ExtendedResourceType | 'power';
 
 export const RESOURCE_META: Record<
-  ResourceType,
+  ExtendedResourceType,
   { label: string; shortLabel: string; color: string; bg: string }
 > = {
   wood: { label: 'Wood', shortLabel: 'Wood', color: '#D69E66', bg: 'rgba(214, 158, 102, 0.16)' },
@@ -14,6 +14,7 @@ export const RESOURCE_META: Record<
   meal: { label: 'Meals', shortLabel: 'Meals', color: '#E8AD55', bg: 'rgba(232, 173, 85, 0.16)' },
   medicine: { label: 'Medicine', shortLabel: 'Meds', color: '#F08076', bg: 'rgba(240, 128, 118, 0.16)' },
   silver: { label: 'Silver', shortLabel: 'Silver', color: '#E2E8F0', bg: 'rgba(226, 232, 240, 0.16)' },
+  component: { label: 'Components', shortLabel: 'Comp', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.18)' },
 };
 
 export const ResourceIcon: React.FC<{
@@ -78,6 +79,14 @@ export const ResourceIcon: React.FC<{
           <path d="M10 7V13M8.2 8.8H11.8" stroke="#334155" strokeWidth="1.3" strokeLinecap="round" />
         </svg>
       );
+    case 'component':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="5.4" fill="#F59E0B" stroke="#451A03" strokeWidth="1.4" />
+          <circle cx="10" cy="10" r="2.2" fill="#1E293B" stroke="#FDE68A" strokeWidth="1.1" />
+          <path d="M10 2.6V4.6M10 15.4V17.4M2.6 10H4.6M15.4 10H17.4M4.8 4.8L6.2 6.2M13.8 13.8L15.2 15.2M15.2 4.8L13.8 6.2M6.2 13.8L4.8 15.2" stroke="#FCD34D" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      );
     case 'power':
       return (
         <svg viewBox="0 0 20 20" className={className} fill="none" aria-hidden="true">
@@ -88,11 +97,11 @@ export const ResourceIcon: React.FC<{
 };
 
 export const ResourceCostPills: React.FC<{
-  cost: Partial<Record<ResourceType, number>>;
-  available?: Record<ResourceType, number>;
+  cost: Partial<Record<ExtendedResourceType, number>>;
+  available?: Resources | Partial<Record<ExtendedResourceType, number>>;
   compact?: boolean;
 }> = ({ cost, available, compact = false }) => {
-  const entries = Object.entries(cost).filter(([, v]) => (v ?? 0) > 0) as Array<[ResourceType, number]>;
+  const entries = Object.entries(cost).filter(([, v]) => (v ?? 0) > 0) as Array<[ExtendedResourceType, number]>;
   if (entries.length === 0) return null;
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">

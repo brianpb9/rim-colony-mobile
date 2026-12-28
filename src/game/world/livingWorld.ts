@@ -10,6 +10,7 @@ import {
   EchoColonyStockpile,
   EdictId,
   Expedition,
+  ExtendedResourceType,
   FactionId,
   FactionState,
   GameState,
@@ -75,7 +76,7 @@ import {
 import { stepFactionCommissionsDay } from './economy';
 import { emitLiving, handsFreeActive } from '../ai/living';
 
-let livingWorldDailyHooks: Map<string, (state: GameState) => void> | undefined;
+var livingWorldDailyHooks: Map<string, (state: GameState) => void> | undefined;
 
 /**
  * Registers an idempotent daily world-step hook (e.g. distant settlements or
@@ -2990,10 +2991,10 @@ export function bluntTrade(state: GameState) {
 
 export function getOfferEffectivePrice(
   offer: TradeOffer,
-  marketMultipliers?: Partial<Record<ResourceType, number>>,
+  marketMultipliers?: Partial<Record<ExtendedResourceType, number>>,
   state?: GameState
 ): { giveAmount: number; receiveAmount: number; unitPrice: number } {
-  const resolvedMults =
+  const resolvedMults: Partial<Record<ExtendedResourceType, number>> | undefined =
     marketMultipliers ??
     state?.marketMultipliers ??
     (state ? getRegionalMarketModifiers(state).effectiveMultipliers : undefined);

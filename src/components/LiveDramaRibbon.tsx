@@ -1335,10 +1335,23 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
   const portraitMinimapSafe = !isLandscape && avoidMinimap;
   const landscapeRibbonStyle: React.CSSProperties | undefined = isLandscape
     ? {
+        position: 'fixed',
+        right: 'max(8px, env(safe-area-inset-right, 0px))',
+        bottom: 'calc(max(6px, env(safe-area-inset-bottom, 0px)) + 68px)',
+        zIndex: 28,
         alignSelf: 'flex-end',
         marginLeft: 'auto',
         marginRight: 'calc(max(2px, var(--rf-feedback, 0px)) + 54px)',
         maxWidth: 'min(328px, calc(100vw - 320px))',
+        maxHeight: '44px',
+      }
+    : undefined;
+  const landscapeDrawerStyle: React.CSSProperties | undefined = isLandscape
+    ? {
+        top: 'auto',
+        bottom: 'calc(max(6px, env(safe-area-inset-bottom, 0px)) + 68px)',
+        maxHeight:
+          'min(260px, calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 272px))',
       }
     : undefined;
 
@@ -1427,6 +1440,8 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
           role="region"
           aria-label="Colony Drama and AI Mind Drawer"
           data-testid="live-drama-drawer"
+          data-landscape-clearance={isLandscape ? 'portrait-safe' : undefined}
+          style={landscapeDrawerStyle}
           className={`rf-live-drama-drawer pointer-events-auto fixed z-[38] flex flex-col rim-panel rounded-2xl border border-[#65B5CE]/50 shadow-2xl overflow-hidden ${
             isLandscape
               ? 'right-[calc(max(10px,env(safe-area-inset-right,0px),var(--rf-feedback))+54px)] top-[calc(max(6px,env(safe-area-inset-top,0px))+54px)] bottom-[calc(max(6px,env(safe-area-inset-bottom,0px))+68px)] w-[min(344px,calc(100vw-234px-env(safe-area-inset-left,0px)-max(env(safe-area-inset-right,0px),var(--rf-feedback))))] max-h-[calc(100dvh-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)-130px)]'
@@ -1434,7 +1449,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
           }`}
         >
           {/* Drawer Header */}
-          <div className={`shrink-0 px-3 ${isLandscape ? 'py-1' : 'py-2'} bg-[#162329] border-b border-white/10 flex items-center justify-between gap-2`}>
+          <div className={`shrink-0 px-3 ${isLandscape ? 'py-0.5' : 'py-2'} bg-[#162329] border-b border-white/10 flex items-center justify-between gap-2`}>
             <div className="min-w-0 flex items-center gap-2">
               <Sparkles size={16} className="text-[#E8AD55] shrink-0" aria-hidden />
               <div className="min-w-0">
@@ -1466,154 +1481,156 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
             </button>
           </div>
 
-          {/* 4 Category Filter Pills (compact px-2 / text-[11px] / gap-1 so all 4 fit inside 344px drawer) */}
-          <div
-            data-testid="live-drama-filters"
-            className={`shrink-0 px-2 ${isLandscape ? 'py-1' : 'py-2'} bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1 overflow-x-auto no-scrollbar`}
-          >
-            {LIVE_DRAMA_FILTERS.map((tab) => {
-              const count = summary.counts[tab.id];
-              const active = filter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  data-testid={`live-drama-filter-${tab.id}`}
-                  aria-pressed={active}
-                  aria-label={`${tab.label} (${count})`}
-                  title={tab.label}
-                  onClick={() => setFilter(tab.id)}
-                  className={`shrink-0 whitespace-nowrap min-h-[44px] px-2 rounded-full border text-[11px] font-bold flex items-center gap-1 transition ${
-                    active
-                      ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#FFD28A]'
-                      : 'bg-[#1B2A31] border-white/10 text-[#AEC0C1] hover:text-[#F1EDE2]'
-                  }`}
-                >
-                  <span>{tab.shortLabel}</span>
-                  <span className="shrink-0 px-1 py-0.5 rounded-full bg-black/25 text-[10px] leading-none rf-nums">
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Scrollable Live Feed */}
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1.5">
-            {filteredEntries.length === 0 ? (
-              <div
-                data-testid="live-drama-empty"
-                className="rounded-xl bg-[#11191C]/75 border border-white/10 p-4 text-center text-xs text-[#AEC0C1] leading-relaxed"
-              >
-                No events recorded in this channel yet. As the AI Council, colonists, and frontier world act, live moments appear here.
-              </div>
-            ) : (
-              filteredEntries.map((entry) => {
-                const entryMeta = categoryMeta(entry.category);
-                const canFocus = Boolean(onFocusEntry && (entry.followTarget || entry.focusX !== undefined));
-                const displayBadge = sanitizeDramaDisplayText(entry.badge) || entryMeta.shortLabel;
-                const displayHeadline = sanitizeDramaDisplayText(entry.headline);
-                const displayDetail = sanitizeDramaDisplayText(entry.detail);
-                const safeBadge =
-                  displayBadge === 'Last pay' && /\bsuccession\b/i.test(displayHeadline)
-                    ? 'Leadership'
-                    : displayBadge;
-                const safeDetail =
-                  displayDetail ||
-                  (safeBadge.toLowerCase() === 'debate'
-                    ? 'Colonists weighed shifting camp priorities together.'
-                    : '');
-                const cardBody = (
-                  <>
-                    <div className="flex items-center justify-between gap-2 mb-0.5">
-                      <span
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${entryMeta.badgeClass}`}
-                      >
-                        <CategoryIcon category={entry.category} size={10} />
-                        <span>{safeBadge}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-[10px] text-[#AEC0C1] rf-nums shrink-0">
-                        <span>Day {entry.day}</span>
-                        {canFocus && <Crosshair size={12} className="text-[#E8AD55]" aria-hidden />}
-                      </span>
-                    </div>
-                    <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
-                      {displayHeadline}
-                    </div>
-                    {safeDetail && (
-                      <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
-                        {safeDetail}
-                      </div>
-                    )}
-                  </>
+          <div className={isLandscape ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col' : 'contents'}>
+            {/* 4 Category Filter Pills (compact px-2 / text-[11px] / gap-1 so all 4 fit inside 344px drawer) */}
+            <div
+              data-testid="live-drama-filters"
+              className={`shrink-0 px-2 ${isLandscape ? 'py-1' : 'py-2'} bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1 overflow-x-auto no-scrollbar`}
+            >
+              {LIVE_DRAMA_FILTERS.map((tab) => {
+                const count = summary.counts[tab.id];
+                const active = filter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`live-drama-filter-${tab.id}`}
+                    aria-pressed={active}
+                    aria-label={`${tab.label} (${count})`}
+                    title={tab.label}
+                    onClick={() => setFilter(tab.id)}
+                    className={`shrink-0 whitespace-nowrap min-h-[44px] px-2 rounded-full border text-[11px] font-bold flex items-center gap-1 transition ${
+                      active
+                        ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#FFD28A]'
+                        : 'bg-[#1B2A31] border-white/10 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                    }`}
+                  >
+                    <span>{tab.shortLabel}</span>
+                    <span className="shrink-0 px-1 py-0.5 rounded-full bg-black/25 text-[10px] leading-none rf-nums">
+                      {count}
+                    </span>
+                  </button>
                 );
+              })}
+            </div>
 
-                const toneBorder =
-                  entry.tone === 'danger'
-                    ? 'border-[#E56358]/55 bg-[#2A1818]/80'
-                    : entry.tone === 'warn'
-                      ? 'border-[#F1A543]/45 bg-[#251E15]/80'
-                      : entry.tone === 'good'
-                        ? 'border-[#71BD88]/35 bg-[#152420]/80'
-                        : 'border-white/10 bg-[#152127]/85';
+            {/* Scrollable Live Feed */}
+            <div className={isLandscape ? 'p-2 space-y-1.5' : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1.5'}>
+              {filteredEntries.length === 0 ? (
+                <div
+                  data-testid="live-drama-empty"
+                  className="rounded-xl bg-[#11191C]/75 border border-white/10 p-4 text-center text-xs text-[#AEC0C1] leading-relaxed"
+                >
+                  No events recorded in this channel yet. As the AI Council, colonists, and frontier world act, live moments appear here.
+                </div>
+              ) : (
+                filteredEntries.map((entry) => {
+                  const entryMeta = categoryMeta(entry.category);
+                  const canFocus = Boolean(onFocusEntry && (entry.followTarget || entry.focusX !== undefined));
+                  const displayBadge = sanitizeDramaDisplayText(entry.badge) || entryMeta.shortLabel;
+                  const displayHeadline = sanitizeDramaDisplayText(entry.headline);
+                  const displayDetail = sanitizeDramaDisplayText(entry.detail);
+                  const safeBadge =
+                    displayBadge === 'Last pay' && /\bsuccession\b/i.test(displayHeadline)
+                      ? 'Leadership'
+                      : displayBadge;
+                  const safeDetail =
+                    displayDetail ||
+                    (safeBadge.toLowerCase() === 'debate'
+                      ? 'Colonists weighed shifting camp priorities together.'
+                      : '');
+                  const cardBody = (
+                    <>
+                      <div className="flex items-center justify-between gap-2 mb-0.5">
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${entryMeta.badgeClass}`}
+                        >
+                          <CategoryIcon category={entry.category} size={10} />
+                          <span>{safeBadge}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] text-[#AEC0C1] rf-nums shrink-0">
+                          <span>Day {entry.day}</span>
+                          {canFocus && <Crosshair size={12} className="text-[#E8AD55]" aria-hidden />}
+                        </span>
+                      </div>
+                      <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
+                        {displayHeadline}
+                      </div>
+                      {safeDetail && (
+                        <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
+                          {safeDetail}
+                        </div>
+                      )}
+                    </>
+                  );
 
-                if (canFocus) {
+                  const toneBorder =
+                    entry.tone === 'danger'
+                      ? 'border-[#E56358]/55 bg-[#2A1818]/80'
+                      : entry.tone === 'warn'
+                        ? 'border-[#F1A543]/45 bg-[#251E15]/80'
+                        : entry.tone === 'good'
+                          ? 'border-[#71BD88]/35 bg-[#152420]/80'
+                          : 'border-white/10 bg-[#152127]/85';
+
+                  if (canFocus) {
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        data-testid="live-drama-entry"
+                        onClick={() => onFocusEntry?.(entry)}
+                        className={`w-full min-h-[44px] rounded-xl border px-2.5 py-2 text-left hover:border-[#E8AD55]/70 transition ${toneBorder}`}
+                      >
+                        {cardBody}
+                      </button>
+                    );
+                  }
+
                   return (
-                    <button
+                    <div
                       key={entry.id}
-                      type="button"
                       data-testid="live-drama-entry"
-                      onClick={() => onFocusEntry?.(entry)}
-                      className={`w-full min-h-[44px] rounded-xl border px-2.5 py-2 text-left hover:border-[#E8AD55]/70 transition ${toneBorder}`}
+                      className={`w-full rounded-xl border px-2.5 py-2 text-left ${toneBorder}`}
                     >
                       {cardBody}
-                    </button>
+                    </div>
                   );
-                }
+                })
+              )}
+            </div>
 
-                return (
-                  <div
-                    key={entry.id}
-                    data-testid="live-drama-entry"
-                    className={`w-full rounded-xl border px-2.5 py-2 text-left ${toneBorder}`}
-                  >
-                    {cardBody}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {/* One-Tap Quick Jumps: AI Council & Society */}
-          <div className={`shrink-0 px-2.5 ${isLandscape ? 'py-1' : 'py-2'} bg-[#162329] border-t border-white/10 flex items-center gap-2`}>
-            {onOpenCouncil && (
-              <button
-                type="button"
-                data-testid="live-drama-jump-council"
-                onClick={onOpenCouncil}
-                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#1F343D] border border-[#65B5CE]/50 text-[#DCECF0] hover:border-[#E8AD55] text-xs font-bold flex items-center justify-center gap-1.5 transition"
-              >
-                <Bot size={15} className="text-[#98DBEC] shrink-0" aria-hidden />
-                <span>AI Council</span>
-              </button>
-            )}
-            {onOpenSociety && (
-              <button
-                type="button"
-                data-testid="live-drama-jump-society"
-                onClick={onOpenSociety}
-                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#2B2219] border border-[#E8AD55]/50 text-[#FCE8CA] hover:border-[#FFD28A] text-xs font-bold flex items-center justify-center gap-1.5 transition"
-              >
-                <HeartHandshake size={15} className="text-[#E8AD55] shrink-0" aria-hidden />
-                <span>Society</span>
-              </button>
-            )}
-            {!onOpenCouncil && !onOpenSociety && (
-              <div className="flex-1 text-center text-[11px] text-[#AEC0C1] flex items-center justify-center gap-1.5">
-                <Users size={13} aria-hidden />
-                <span>Live simulation feed</span>
-              </div>
-            )}
+            {/* One-Tap Quick Jumps: AI Council & Society */}
+            <div className={`shrink-0 px-2.5 ${isLandscape ? 'py-1' : 'py-2'} bg-[#162329] border-t border-white/10 flex items-center gap-2`}>
+              {onOpenCouncil && (
+                <button
+                  type="button"
+                  data-testid="live-drama-jump-council"
+                  onClick={onOpenCouncil}
+                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#1F343D] border border-[#65B5CE]/50 text-[#DCECF0] hover:border-[#E8AD55] text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <Bot size={15} className="text-[#98DBEC] shrink-0" aria-hidden />
+                  <span>AI Council</span>
+                </button>
+              )}
+              {onOpenSociety && (
+                <button
+                  type="button"
+                  data-testid="live-drama-jump-society"
+                  onClick={onOpenSociety}
+                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#2B2219] border border-[#E8AD55]/50 text-[#FCE8CA] hover:border-[#FFD28A] text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <HeartHandshake size={15} className="text-[#E8AD55] shrink-0" aria-hidden />
+                  <span>Society</span>
+                </button>
+              )}
+              {!onOpenCouncil && !onOpenSociety && (
+                <div className="flex-1 text-center text-[11px] text-[#AEC0C1] flex items-center justify-center gap-1.5">
+                  <Users size={13} aria-hidden />
+                  <span>Live simulation feed</span>
+                </div>
+              )}
+            </div>
           </div>
         </aside>
       )}

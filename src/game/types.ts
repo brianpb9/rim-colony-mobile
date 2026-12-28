@@ -94,6 +94,10 @@ export type StructureType =
   | 'forge'
   | 'herb_bench'
   | 'irrigator'
+  | 'stonecutter'
+  | 'machining_table'
+  | 'tool_cabinet'
+  | 'multi_analyzer'
   | 'ship_reactor'
   | 'ship_beam'
   | 'ship_engine'
@@ -139,6 +143,12 @@ export type ResourceType =
   | 'meal'
   | 'medicine'
   | 'silver';
+
+export type ExtendedResourceType = ResourceType | 'component';
+
+export type Resources = Record<ResourceType, number> & {
+  component?: number;
+};
 
 export type ZoneType = 'none' | 'stockpile' | 'grow';
 export type ZonePolicy = 'paused' | 'lastHarvest' | 'cleared';
@@ -250,6 +260,7 @@ export interface Structure {
   type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>;
   hp: number;
   maxHp: number;
+  brokenDown?: boolean;
   quality?: 'normal' | 'masterwork';
   qualityTitle?: string;
   cooldown?: number;
@@ -639,7 +650,7 @@ export interface TraderState {
   leavesAt: number;
   name: string;
   factionId?: FactionId;
-  stock?: Partial<Record<ResourceType, number>>;
+  stock?: Partial<Record<ExtendedResourceType, number>>;
   traderSilver?: number;
   visitId?: string;
 }
@@ -826,7 +837,7 @@ export interface EventHistoryEntry {
 export interface ResourceFlowBucket {
   day: number;
   hour: number;
-  resources: Record<ResourceType, number>;
+  resources: Resources;
 }
 
 export interface ColonyMemorial {
@@ -845,7 +856,7 @@ export interface UndoBuildAction {
   x: number;
   y: number;
   structure: StructureType;
-  refund: Partial<Record<ResourceType, number>>;
+  refund: Partial<Record<ExtendedResourceType, number>>;
 }
 
 export interface UndoBuildBatch {
@@ -1157,7 +1168,7 @@ export interface GameState {
   classicMomentTriggered?: boolean;
   postRaidProposal?: PostRaidProposal | null;
   screenShake: number;
-  resources: Record<ResourceType, number>;
+  resources: Resources;
   productionQueue?: import('./ai/workshop').Workshop;
   weaponOrders?: import('./ai/weaponOrders').WeaponOrders;
   weaponStash?: Partial<Record<WeaponType, number>>;
@@ -1168,7 +1179,7 @@ export interface GameState {
   worldNodes?: WorldNode[];
   activeExpeditions?: Expedition[];
   worldNews?: string[];
-  marketMultipliers?: Partial<Record<ResourceType, number>>;
+  marketMultipliers?: Partial<Record<ExtendedResourceType, number>>;
   activeEdict?: EdictId;
   mayorId?: string | null;
   mayorHistory?: import('./world/leadership').MayorTerm[];
@@ -1198,6 +1209,7 @@ export interface GameState {
   hudPrefs?: HudPreferences;
   activeQuest?: ActiveQuest | null;
   rallyUntil?: number;
+  lastBreakdownAt?: number;
   gameTime: number;
   day: number;
   hour: number;

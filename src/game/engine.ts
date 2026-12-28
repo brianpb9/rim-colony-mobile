@@ -136,6 +136,7 @@ import {
   BodyPartState,
   CombatArmorBreakdown,
   EdictId,
+  ExtendedResourceType,
   GameAlert,
   GameState,
   HelmetItem,
@@ -342,22 +343,23 @@ export function addThought(
 
 export function canAfford(
   state: GameState,
-  cost: Partial<Record<ResourceType, number>>
+  cost: Partial<Record<ExtendedResourceType, number>>
 ): boolean {
   for (const [k, v] of Object.entries(cost)) {
-    if ((state.resources[k as ResourceType] ?? 0) < (v ?? 0)) return false;
+    if ((state.resources[k as ExtendedResourceType] ?? 0) < (v ?? 0)) return false;
   }
   return true;
 }
 
 export function spendResources(
   state: GameState,
-  cost: Partial<Record<ResourceType, number>>
+  cost: Partial<Record<ExtendedResourceType, number>>
 ) {
   for (const [k, v] of Object.entries(cost)) {
-    state.resources[k as ResourceType] = Math.max(
+    const key = k as ExtendedResourceType;
+    state.resources[key] = Math.max(
       0,
-      (state.resources[k as ResourceType] ?? 0) - (v ?? 0)
+      (state.resources[key] ?? 0) - (v ?? 0)
     );
   }
   if (cost.raw_food || cost.meal) settleKitchen(state,cost.raw_food,cost.meal);
@@ -365,13 +367,14 @@ export function spendResources(
 
 export function refundResources(
   state: GameState,
-  cost: Partial<Record<ResourceType, number>>,
+  cost: Partial<Record<ExtendedResourceType, number>>,
   ratio = 1
 ) {
   for (const [k, v] of Object.entries(cost)) {
     if (v) {
-      state.resources[k as ResourceType] =
-        (state.resources[k as ResourceType] ?? 0) + Math.round(v * ratio);
+      const key = k as ExtendedResourceType;
+      state.resources[key] =
+        (state.resources[key] ?? 0) + Math.round(v * ratio);
     }
   }
 }
@@ -407,7 +410,7 @@ export function executeTrade(state: GameState, offerId: string): boolean {
     state.trader.stock[offer.give.type] = (state.trader.stock[offer.give.type] ?? 0) + giveAmount;
   }
 
-  state.resources[offer.give.type] -= giveAmount;
+  state.resources[offer.give.type] = Math.max(0, (state.resources[offer.give.type] ?? 0) - giveAmount);
   if (offer.give.type==='raw_food' || offer.give.type==='meal')
     settleKitchen(state,offer.give.type==='raw_food'?giveAmount:0,offer.give.type==='meal'?giveAmount:0);
   state.resources[offer.receive.type] = (state.resources[offer.receive.type] ?? 0) + receiveAmount;
@@ -1210,6 +1213,12 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
   const idx = getColonyIndex(state);
   const c = idx.structureCounts;
   const reactorDemand = state.shipLaunch.active && (c.ship_reactor ?? 0) > 0 ? 200 : 0;
+  const machiningCount = (idx.structureTiles.machining_table ?? []).filter(
+    (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown
+  ).length;
+  const multiAnalyzerCount = (idx.structureTiles.multi_analyzer ?? []).filter(
+    (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown
+  ).length;
   const demand =
     stoveDemand(state, idx.structureTiles.stove, startingStove) +
     (c.turret ?? 0) * 150 +
@@ -1217,6 +1226,8 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
     (c.lamp ?? 0) * 40 +
     (c.heater ?? 0) * 90 +
     (c.cooler ?? 0) * 110 +
+    machiningCount * 150 +
+    multiAnalyzerCount * 120 +
     reactorDemand;
   const batteries = c.battery ?? 0;
   const maxWh = batteries * 600;
@@ -1242,6 +1253,242 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
     storedWh: Math.round(storedWh),
     maxWh,
   };
+}
+
+export interface WorkshopLinkBonus {
+  toolCabinetCount: number;
+  workSpeedMultiplier: number;
+  multiAnalyzerLinked: boolean;
+  researchSpeedMultiplier: number;
+}
+
+const WORKSHOP_LINK_RADIUS = 5;
+const ELECTRIC_BREAKDOWN_COOLDOWN_SEC = SECONDS_PER_DAY * 3.5;
+
+/**
+ * Pure read-only RimWorld workshop & research link bonus query at tile (tx, ty):
+ * - Operational `tool_cabinet` within Euclidean distance <= 5 gives +12% work speed each,
+ *   capped at 2 cabinets (+24% => 1.24x).
+ * - Operational non-broken powered `multi_analyzer` within distance <= 5 of a `research_bench`
+ *   (or empty preview tile) gives +20% research speed (1.20x).
+ * Zero state mutation, deterministic, zero free resources.
+ */
+export function getWorkshopLinkBonus(
+  state: GameState,
+  tx: number,
+  ty: number
+): WorkshopLinkBonus {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return {
+      toolCabinetCount: 0,
+      workSpeedMultiplier: 1.0,
+      multiAnalyzerLinked: false,
+      researchSpeedMultiplier: 1.0,
+    };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const idx = getColonyIndex(state);
+  const tile = state.tiles[iy]?.[ix];
+
+  let nearbyCabinets = 0;
+  const cabinets = idx.structureTiles.tool_cabinet ?? [];
+  for (let i = 0; i < cabinets.length; i++) {
+    const cTile = cabinets[i];
+    if (!cTile.structure || cTile.structure.hp <= 0 || cTile.structure.brokenDown) continue;
+    if (cTile.fire || cTile.designation === 'deconstruct') continue;
+    if (cTile.x === ix && cTile.y === iy) continue;
+    if (Math.hypot(cTile.x - ix, cTile.y - iy) <= WORKSHOP_LINK_RADIUS + 1e-6) {
+      nearbyCabinets += 1;
+      if (nearbyCabinets >= 2) break;
+    }
+  }
+  const toolCabinetCount = Math.min(2, nearbyCabinets);
+  const workSpeedMultiplier = Number((1 + toolCabinetCount * 0.12).toFixed(2));
+
+  let multiAnalyzerLinked = false;
+  const eligibleForAnalyzer =
+    !tile?.structure || tile.structure.type === 'research_bench';
+  if (eligibleForAnalyzer && state.weather.type !== 'solar_flare') {
+    const analyzers = idx.structureTiles.multi_analyzer ?? [];
+    if (analyzers.length > 0 && getColonyPower(state).powered) {
+      for (let i = 0; i < analyzers.length; i++) {
+        const aTile = analyzers[i];
+        if (!aTile.structure || aTile.structure.hp <= 0 || aTile.structure.brokenDown) continue;
+        if (aTile.fire || aTile.designation === 'deconstruct') continue;
+        if (aTile.x === ix && aTile.y === iy) continue;
+        if (Math.hypot(aTile.x - ix, aTile.y - iy) <= WORKSHOP_LINK_RADIUS + 1e-6) {
+          multiAnalyzerLinked = true;
+          break;
+        }
+      }
+    }
+  }
+  const researchSpeedMultiplier = multiAnalyzerLinked ? 1.2 : 1.0;
+
+  return {
+    toolCabinetCount,
+    workSpeedMultiplier,
+    multiAnalyzerLinked,
+    researchSpeedMultiplier,
+  };
+}
+
+/**
+ * Authentic RimWorld electric-machine classifier:
+ * Returns true ONLY for structures with `powerDraw > 0` (electric appliances & powered
+ * production/defense machines). All non-electric benches (`stonecutter`, `campfire`,
+ * `sewing_table`, `loom`, `forge`, `table`, `research_bench`, `tool_cabinet`, etc.)
+ * strictly return false and NEVER suffer electrical breakdowns.
+ */
+export function isElectricMachineStructure(
+  type: StructureType | string | undefined | null
+): boolean {
+  if (!type) return false;
+  const def = STRUCTURES[type as StructureType];
+  return Boolean(def && (def.powerDraw ?? 0) > 0);
+}
+
+/**
+ * Triggers an electrical breakdown on an operational electric machine at (tx, ty).
+ * Strictly refuses non-electric structures — manual benches NEVER break down.
+ */
+export function triggerMachineBreakdown(
+  state: GameState,
+  tx: number,
+  ty: number
+): boolean {
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) return false;
+  const tile = state.tiles[iy]?.[ix];
+  if (!tile?.structure || tile.structure.hp <= 0) return false;
+  if (!isElectricMachineStructure(tile.structure.type)) return false;
+  if (tile.structure.brokenDown) return false;
+
+  tile.structure.brokenDown = true;
+  state.lastBreakdownAt = state.gameTime;
+  markGridDirty(state);
+
+  const def = STRUCTURES[tile.structure.type];
+  addFloatingText(state, ix + 0.5, iy + 0.3, 'Breakdown!', '#f59e0b');
+  addAlert(
+    state,
+    `Breakdown: ${def.name}`,
+    `${def.name} suffered an electrical breakdown and needs 1 Component to repair.`,
+    'warn',
+    ix,
+    iy
+  );
+  return true;
+}
+
+/**
+ * Repairs a broken-down electric machine at (tx, ty) by spending 1 real Component
+ * from `state.resources.component`. Strictly refuses non-broken tiles or 0 components
+ * (ZERO free repairs).
+ */
+export function repairBrokenMachine(
+  state: GameState,
+  tx: number,
+  ty: number
+): boolean {
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) return false;
+  const tile = state.tiles[iy]?.[ix];
+  if (!tile?.structure || tile.structure.brokenDown !== true) return false;
+
+  const available = state.resources.component ?? 0;
+  if (available < 1) return false;
+
+  state.resources.component = available - 1;
+  tile.structure.brokenDown = false;
+  if (!tile.structure.history) {
+    tile.structure.history = {
+      id: uid('hist'),
+      builtDay: state.day,
+    };
+  }
+  if (!tile.structure.history.notes) tile.structure.history.notes = [];
+  tile.structure.history.notes.push(`Repaired breakdown on Day ${state.day}`);
+  markGridDirty(state);
+
+  const def = STRUCTURES[tile.structure.type];
+  sound.play('build');
+  addFloatingText(state, ix + 0.5, iy + 0.3, 'Repaired (-1 Comp)', '#4ade80');
+  addAlert(
+    state,
+    `Repaired: ${def.name}`,
+    `Spent 1 Component to restore ${def.name} to full operation.`,
+    'good',
+    ix,
+    iy
+  );
+  return true;
+}
+
+/**
+ * Bounded, rare deterministic electric-machine breakdown simulation step:
+ * - Active ONLY after `day >= 4` and strictly gated by a 3.5-day cooldown.
+ * - Never fires during active raids or ship launch sequences, and caps concurrent
+ *   breakdowns at 1 to prevent unfair spirals while making Component supply meaningful.
+ * - Strictly skips non-electric benches (they NEVER break down).
+ */
+export function stepElectricBreakdowns(state: GameState, dt: number): boolean {
+  if (!Number.isFinite(dt) || dt <= 0) return false;
+  if (state.day < 4) return false;
+  if (state.shipLaunch?.active) return false;
+  if (state.gameTime < ELECTRIC_BREAKDOWN_COOLDOWN_SEC) return false;
+  if (
+    state.lastBreakdownAt !== undefined &&
+    state.gameTime - state.lastBreakdownAt < ELECTRIC_BREAKDOWN_COOLDOWN_SEC
+  ) {
+    return false;
+  }
+
+  const hasHostileRaid = state.pawns.some(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing
+  );
+  if (hasHostileRaid) return false;
+
+  const hasLivingColonist = state.pawns.some((p) => p.faction === 'colony' && !p.dead);
+  if (!hasLivingColonist) return false;
+
+  const idx = getColonyIndex(state);
+  if (idx.brokenMachineTiles.length >= 1) return false;
+  if (!getColonyPower(state).powered) return false;
+
+  const candidates: Tile[] = [];
+  for (const [stKey, tileList] of Object.entries(idx.structureTiles)) {
+    if (!tileList || tileList.length === 0) continue;
+    if (stKey === 'ship_reactor') continue;
+    if (!isElectricMachineStructure(stKey)) continue;
+    for (let i = 0; i < tileList.length; i++) {
+      const t = tileList[i];
+      if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown) continue;
+      if (t.fire || t.designation === 'deconstruct') continue;
+      candidates.push(t);
+    }
+  }
+  if (candidates.length === 0) return false;
+
+  const prevBucket = Math.floor(Math.max(0, state.gameTime - dt) / 30);
+  const currBucket = Math.floor(state.gameTime / 30);
+  if (currBucket <= prevBucket) return false;
+
+  // Deterministic bucket hash — zero simulationRandom() consumption & 30Hz/60Hz invariant
+  let h = ((state.mapSeed ?? 1) ^ Math.imul(currBucket, 2654435761) ^ Math.imul(state.day, 374761393)) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 3266489917) >>> 0;
+  const roll = ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+
+  const bucketProb = Math.min(0.06, candidates.length * 0.012);
+  if (roll >= bucketProb) return false;
+
+  const pickIdx = ((h >>> 4) % candidates.length + candidates.length) % candidates.length;
+  const chosen = candidates[pickIdx];
+  return triggerMachineBreakdown(state, chosen.x, chosen.y);
 }
 
 export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' | 'hour' | 'weather'>): number {
@@ -1405,6 +1652,8 @@ const ROOM_SYNERGY_STATIONS = new Set<StructureType>([
   'sewing_table',
   'loom',
   'herb_bench',
+  'stonecutter',
+  'machining_table',
   'stove',
   'research_bench',
 ]);
@@ -1637,7 +1886,7 @@ export function getShelterStatus(state: GameState): {
 export function getColonyFoodPreservationFactor(state: GameState): number {
   const idx = getColonyIndex(state);
   const hasOperationalCooler = (idx.structureTiles.cooler ?? []).some(
-    (t) => !t.fire && t.designation !== 'deconstruct' && (t.structure?.hp ?? 0) > 0
+    (t) => !t.fire && t.designation !== 'deconstruct' && (t.structure?.hp ?? 0) > 0 && !t.structure?.brokenDown
   );
   if (
     hasOperationalCooler &&
@@ -2210,10 +2459,10 @@ export function applyToolBatch(
       const def = STRUCTURES[tool.structure];
       if (!canAfford(state, def.cost) && !missingResource) {
         for (const [k, req] of Object.entries(def.cost)) {
-          const r = k as ResourceType;
+          const r = k as ExtendedResourceType;
           const have = Math.floor(state.resources[r] ?? 0);
           if ((req ?? 0) > have) {
-            missingResource = { type: r, required: req ?? 0, available: have, missing: (req ?? 0) - have };
+            missingResource = { type: r as ResourceType, required: req ?? 0, available: have, missing: (req ?? 0) - have };
             break;
           }
         }
@@ -4618,18 +4867,46 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
 
   if (job.type === 'tailor') {
     const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
-    stepTailoring(state, pawn, dt, workMult * stationMod.speedMultiplier);
+    const linkMod =
+      job.targetX !== undefined && job.targetY !== undefined
+        ? getWorkshopLinkBonus(state, job.targetX, job.targetY).workSpeedMultiplier
+        : 1.0;
+    stepTailoring(state, pawn, dt, workMult * stationMod.speedMultiplier * linkMod);
     return;
   }
 
   if (job.type === 'workshop') {
+    const targetTile =
+      job.targetX !== undefined && job.targetY !== undefined
+        ? state.tiles[Math.floor(job.targetY)]?.[Math.floor(job.targetX)]
+        : undefined;
+    if (targetTile?.structure?.brokenDown) {
+      pawn.job = { type: 'idle', label: 'Machine broken down' };
+      return;
+    }
     const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
-    stepBatch(state, pawn, dt, workMult * stationMod.speedMultiplier);
+    const linkMod =
+      job.targetX !== undefined && job.targetY !== undefined
+        ? getWorkshopLinkBonus(state, job.targetX, job.targetY).workSpeedMultiplier
+        : 1.0;
+    stepBatch(state, pawn, dt, workMult * stationMod.speedMultiplier * linkMod);
     return;
   }
   if (job.type === 'craft_weapon') {
+    const targetTile =
+      job.targetX !== undefined && job.targetY !== undefined
+        ? state.tiles[Math.floor(job.targetY)]?.[Math.floor(job.targetX)]
+        : undefined;
+    if (targetTile?.structure?.brokenDown) {
+      pawn.job = { type: 'idle', label: 'Machine broken down' };
+      return;
+    }
     const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
-    stepWeaponOrder(state, pawn, dt, workMult * stationMod.speedMultiplier);
+    const linkMod =
+      job.targetX !== undefined && job.targetY !== undefined
+        ? getWorkshopLinkBonus(state, job.targetX, job.targetY).workSpeedMultiplier
+        : 1.0;
+    stepWeaponOrder(state, pawn, dt, workMult * stationMod.speedMultiplier * linkMod);
     return;
   }
 
@@ -5059,8 +5336,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     const powerMult = getColonyPower(state).powered ? 1.25 : 0.85;
     const labMod = getStationRoomWorkModifiers(state, tx, ty, 'research_bench');
     const labBonus = labMod.speedMultiplier;
+    const linkBonus = getWorkshopLinkBonus(state, tx, ty).researchSpeedMultiplier;
     // Realistic pacing (~0.48 - 0.72 RP/s -> Tier 1 ~2.5-3.5 min sim / 1.5-2.0 days, Full Tree ~10-14 days!)
-    const rate = (0.26 + pawn.skills.intellectual * 0.032) * workMult * powerMult * labBonus;
+    const rate = (0.26 + pawn.skills.intellectual * 0.032) * workMult * powerMult * labBonus * linkBonus;
     const gained = dt * rate;
     state.research.progress[techId] = Math.min(def.cost, state.research.progress[techId] + gained);
     if (pawn.lifeStats) pawn.lifeStats.researchPoints += gained;
@@ -5448,6 +5726,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   if (job.type === 'cook') {
     if (!tile.structure || (tile.structure.type !== 'campfire' && tile.structure.type !== 'stove')) {
       pawn.job = { type: 'idle', label: 'Idle' };
+      return;
+    }
+    if (tile.structure.type === 'stove' && tile.structure.brokenDown) {
+      addFloatingText(state, tx + 0.5, ty + 0.3, 'Stove Broken!', '#f59e0b');
+      pawn.job = { type: 'idle', label: 'Stove broken down' };
       return;
     }
     if (tile.structure.type === 'stove' && !getColonyPower(state).powered) {
@@ -6099,6 +6382,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   if (Math.floor(state.gameTime)!==Math.floor(state.gameTime-dt)) updateBurials(state);
   stepWorkshop(state);
   stepLoadShedding(state);
+  stepElectricBreakdowns(state, dt);
   sampleColonyActivity(state, dt);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
@@ -6423,7 +6707,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   for (const tile of turretList) {
     if (tile.structure?.type !== 'turret') continue;
     tile.structure.cooldown = Math.max(0, (tile.structure.cooldown ?? 0) - dt);
-    if (!turretsOnline) continue;
+    if (!turretsOnline || tile.structure.brokenDown) continue;
     if (tile.structure.cooldown <= 0 && hostiles.length > 0) {
       let nearest: Pawn | null = null;
       let bestD = turretRange;
