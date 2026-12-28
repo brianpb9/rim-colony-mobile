@@ -144,6 +144,49 @@ import {
   type RivalKingdomTarget,
   type SecessionResolutionMethod,
 } from '../systems/multiColonyFederation';
+import {
+  ORBITAL_ITEM_IDS,
+  ORBITAL_SHIP_ARCHETYPES,
+  POD_LAUNCHER_MAX_RANGE_TILES,
+  POD_MISSION_KINDS,
+  calculatePodFuelCost,
+  createInitialCommsOrbitalPodsState,
+  deserializeCommsOrbitalPodsState,
+  isShipInOrbit,
+  launchTransportPod,
+  refuelPodLauncher,
+  serializeCommsOrbitalPodsState,
+  type ColonyResourceMap as OrbitalResourceMap,
+  type CommsOrbitalPodsState,
+  type CompactCommsOrbitalPodsSave,
+  type OrbitalItemId,
+  type OrbitalShipArchetype,
+  type PodColonistPassenger,
+  type PodMissionKind,
+} from '../systems/commsOrbitalPods';
+import {
+  ANOMALY_STRUCTURE_CATALOG,
+  CONTAINMENT_REINFORCEMENT_COST,
+  GRAVSHIP_MIN_LAUNCH_HULL_PCT,
+  ODYSSEY_LANDMARK_CATALOG,
+  ODYSSEY_LANDMARK_IDS,
+  REINFORCEMENT_MAX_LEVEL,
+  RESOURCE_SILVER_VALUES,
+  calculateCellContainmentMetrics,
+  calculateGravshipFuelCost,
+  createInitialAnomalyOdysseyState,
+  deserializeAnomalyOdysseyState,
+  getGravshipSpecs,
+  installCellAttachment,
+  launchGravshipExpedition,
+  refuelGravship,
+  serializeAnomalyOdysseyState,
+  type AnomalyOdysseyState,
+  type ColonyResourceMap as AnomalyResourceMap,
+  type GravshipCrewMember,
+  type OdysseyLandmarkId,
+  type SerializedAnomalyOdysseyStateV1,
+} from '../systems/anomalyOdysseyFrontier';
 import type { FactionId, GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
@@ -1918,6 +1961,41 @@ export interface ResolveSecessionDirective {
   deployedPower?: number;
 }
 
+export const LEADER_CONTAINMENT_REINFORCE_MIN_RISK = 5;
+export const LEADER_CONTAINMENT_REINFORCE_STEEL = CONTAINMENT_REINFORCEMENT_COST.steel ?? 45;
+export const LEADER_CONTAINMENT_REINFORCE_COMPONENT = 1;
+export const LEADER_CONTAINMENT_INHIBITOR_STEEL =
+  ANOMALY_STRUCTURE_CATALOG.electric_inhibitor.buildCost.steel ?? 65;
+export const LEADER_CONTAINMENT_INHIBITOR_COMPONENT =
+  ANOMALY_STRUCTURE_CATALOG.electric_inhibitor.buildCost.component ?? 2;
+
+export type ReinforceContainmentMode = 'reinforcement' | 'electric_inhibitor' | 'auto';
+export const VALID_REINFORCE_CONTAINMENT_MODES: readonly ReinforceContainmentMode[] = [
+  'reinforcement',
+  'electric_inhibitor',
+  'auto',
+];
+
+export interface LaunchTransportPodDirective {
+  launcherUid?: string;
+  kind?: PodMissionKind;
+  distanceTiles?: number;
+  targetId?: string;
+  targetName?: string;
+  cargo?: Partial<Record<OrbitalItemId, number>>;
+  silver?: number;
+}
+
+export interface LaunchGravshipExpeditionDirective {
+  landmarkId: OdysseyLandmarkId;
+  crewCount?: number;
+}
+
+export interface ReinforceContainmentDirective {
+  cellUid?: string;
+  mode?: ReinforceContainmentMode;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1953,6 +2031,9 @@ export interface LeaderCivDirectives {
   dispatch_federation_convoy?: DispatchFederationConvoyDirective;
   call_coalition_raid?: CallCoalitionRaidDirective;
   resolve_secession?: SecessionResolutionMethod | ResolveSecessionDirective;
+  launch_transport_pod?: LaunchTransportPodDirective;
+  launch_gravship_expedition?: OdysseyLandmarkId | LaunchGravshipExpeditionDirective;
+  reinforce_containment?: boolean | ReinforceContainmentMode | ReinforceContainmentDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2154,6 +2235,11 @@ export interface CivilizationContext {
   shieldBelts?: number;
   fedMembers?: number;
   fedCrisis?: number;
+  orbitalShip?: OrbitalShipArchetype;
+  podsReady?: number;
+  monolithLv?: 1 | 2 | 3;
+  gravshipReady?: boolean;
+  anomRisk?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2229,6 +2315,9 @@ export interface ActiveCivDirectivesView {
   lastFederationConvoyOutcome?: string;
   lastCoalitionRaidOutcome?: string;
   lastSecessionOutcome?: string;
+  lastTransportPodOutcome?: string;
+  lastGravshipExpeditionOutcome?: string;
+  lastContainmentReinforceOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2271,6 +2360,9 @@ type StoredCivDirector = {
   lastFederationConvoyOutcome?: string;
   lastCoalitionRaidOutcome?: string;
   lastSecessionOutcome?: string;
+  lastTransportPodOutcome?: string;
+  lastGravshipExpeditionOutcome?: string;
+  lastContainmentReinforceOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2377,6 +2469,130 @@ export function attachWave35FederationState(
     });
   wave35FederationStates.set(s, next);
   return next;
+}
+
+const wave38OrbitalStates = new WeakMap<GameState, CommsOrbitalPodsState>();
+
+/** Pure read-only peek of Wave 38 Comms/Orbital/Pods state (zero mutation, safe for Suite 108). */
+export function peekWave38OrbitalState(s: GameState): CommsOrbitalPodsState | undefined {
+  return resolveWave38OrbitalStateReadOnly(s);
+}
+
+/** Attaches or initializes Wave 38 Comms/Orbital/Pods state without bloating colony JSON saves. */
+export function attachWave38OrbitalState(
+  s: GameState,
+  state?: CommsOrbitalPodsState,
+): CommsOrbitalPodsState {
+  const existing = wave38OrbitalStates.get(s);
+  const seed = Math.max(
+    1,
+    Math.trunc(
+      (s as GameState & { mapSeed?: number; seed?: number }).mapSeed ??
+        (s as GameState & { seed?: number }).seed ??
+        s.day * 149 + 38,
+    ),
+  );
+  const next = state ?? existing ?? createInitialCommsOrbitalPodsState({ seed, day: Math.max(1, s.day) });
+  wave38OrbitalStates.set(s, next);
+  return next;
+}
+
+function resolveWave38OrbitalStateReadOnly(s: GameState): CommsOrbitalPodsState | undefined {
+  const attached = wave38OrbitalStates.get(s);
+  if (attached) return attached;
+  const aug = s as GameState & {
+    livingExpansion?: { commsOrbital?: CommsOrbitalPodsState | CompactCommsOrbitalPodsSave };
+    wave37CommsOrbital?: CommsOrbitalPodsState | CompactCommsOrbitalPodsSave;
+  };
+  const persisted = aug.livingExpansion?.commsOrbital ?? aug.wave37CommsOrbital;
+  if (!persisted || typeof persisted !== 'object') return undefined;
+  if (Array.isArray((persisted as CommsOrbitalPodsState).structures)) {
+    return persisted as CommsOrbitalPodsState;
+  }
+  try {
+    return deserializeCommsOrbitalPodsState(persisted as CompactCommsOrbitalPodsSave);
+  } catch {
+    return undefined;
+  }
+}
+
+function persistWave38OrbitalState(s: GameState, next: CommsOrbitalPodsState): void {
+  wave38OrbitalStates.set(s, next);
+  const aug = s as GameState & {
+    livingExpansion?: { commsOrbital?: CompactCommsOrbitalPodsSave };
+    wave37CommsOrbital?: CompactCommsOrbitalPodsSave;
+  };
+  if (aug.livingExpansion?.commsOrbital || aug.wave37CommsOrbital) {
+    const compact = serializeCommsOrbitalPodsState(next);
+    if (aug.livingExpansion?.commsOrbital) {
+      aug.livingExpansion.commsOrbital = compact;
+    }
+    if (aug.wave37CommsOrbital) {
+      aug.wave37CommsOrbital = compact;
+    }
+  }
+}
+
+const wave38AnomalyOdysseyStates = new WeakMap<GameState, AnomalyOdysseyState>();
+
+/** Pure read-only peek of Wave 38 Anomaly & Odyssey state (zero mutation, safe for Suite 108). */
+export function peekWave38AnomalyOdysseyState(s: GameState): AnomalyOdysseyState | undefined {
+  return resolveWave38AnomalyOdysseyStateReadOnly(s);
+}
+
+/** Attaches or initializes Wave 38 Anomaly & Odyssey state without bloating colony JSON saves. */
+export function attachWave38AnomalyOdysseyState(
+  s: GameState,
+  state?: AnomalyOdysseyState,
+): AnomalyOdysseyState {
+  const existing = wave38AnomalyOdysseyStates.get(s);
+  const seed = Math.max(
+    1,
+    Math.trunc(
+      (s as GameState & { mapSeed?: number; seed?: number }).mapSeed ??
+        (s as GameState & { seed?: number }).seed ??
+        s.day * 151 + 38,
+    ),
+  );
+  const next = state ?? existing ?? createInitialAnomalyOdysseyState({ seed, day: Math.max(1, s.day) });
+  wave38AnomalyOdysseyStates.set(s, next);
+  return next;
+}
+
+function resolveWave38AnomalyOdysseyStateReadOnly(s: GameState): AnomalyOdysseyState | undefined {
+  const attached = wave38AnomalyOdysseyStates.get(s);
+  if (attached) return attached;
+  const aug = s as GameState & {
+    livingExpansion?: { anomalyOdyssey?: AnomalyOdysseyState | SerializedAnomalyOdysseyStateV1 };
+    wave38AnomalyOdyssey?: AnomalyOdysseyState | SerializedAnomalyOdysseyStateV1;
+  };
+  const persisted = aug.livingExpansion?.anomalyOdyssey ?? aug.wave38AnomalyOdyssey;
+  if (!persisted || typeof persisted !== 'object') return undefined;
+  if ((persisted as AnomalyOdysseyState).monolith && (persisted as AnomalyOdysseyState).gravship) {
+    return persisted as AnomalyOdysseyState;
+  }
+  try {
+    return deserializeAnomalyOdysseyState(persisted as SerializedAnomalyOdysseyStateV1);
+  } catch {
+    return undefined;
+  }
+}
+
+function persistWave38AnomalyOdysseyState(s: GameState, next: AnomalyOdysseyState): void {
+  wave38AnomalyOdysseyStates.set(s, next);
+  const aug = s as GameState & {
+    livingExpansion?: { anomalyOdyssey?: SerializedAnomalyOdysseyStateV1 };
+    wave38AnomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
+  };
+  if (aug.livingExpansion?.anomalyOdyssey || aug.wave38AnomalyOdyssey) {
+    const compact = serializeAnomalyOdysseyState(next);
+    if (aug.livingExpansion?.anomalyOdyssey) {
+      aug.livingExpansion.anomalyOdyssey = compact;
+    }
+    if (aug.wave38AnomalyOdyssey) {
+      aug.wave38AnomalyOdyssey = compact;
+    }
+  }
 }
 
 const PET_DEFAULT_NAMES: Readonly<Record<PetSpeciesId, readonly string[]>> = {
@@ -2640,6 +2856,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastFederationConvoyOutcome ? { lastFederationConvoyOutcome: d.lastFederationConvoyOutcome } : {}),
     ...(d.lastCoalitionRaidOutcome ? { lastCoalitionRaidOutcome: d.lastCoalitionRaidOutcome } : {}),
     ...(d.lastSecessionOutcome ? { lastSecessionOutcome: d.lastSecessionOutcome } : {}),
+    ...(d.lastTransportPodOutcome ? { lastTransportPodOutcome: d.lastTransportPodOutcome } : {}),
+    ...(d.lastGravshipExpeditionOutcome ? { lastGravshipExpeditionOutcome: d.lastGravshipExpeditionOutcome } : {}),
+    ...(d.lastContainmentReinforceOutcome ? { lastContainmentReinforceOutcome: d.lastContainmentReinforceOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2718,6 +2937,9 @@ export interface CivDirectiveOutcome {
   federationConvoyDispatched?: string;
   coalitionRaidCalled?: string;
   secessionResolved?: string;
+  transportPodLaunched?: string;
+  gravshipExpeditionLaunched?: string;
+  containmentReinforced?: string;
 }
 
 function applyCallAlliesDirective(
@@ -5409,6 +5631,404 @@ export function applyCivDirectives(
     }
   }
 
+  let transportPodLaunched: string | undefined;
+  let gravshipExpeditionLaunched: string | undefined;
+  let containmentReinforced: string | undefined;
+
+  const snapshotFrontierResources = (): Record<string, number> => {
+    const raw = s.resources as unknown as Record<string, number | undefined>;
+    const snap: Record<string, number> = {
+      wood: Math.max(0, Number(raw.wood ?? 0)),
+      stone: Math.max(0, Number(raw.stone ?? 0)),
+      steel: Math.max(0, Number(raw.steel ?? 0)),
+      raw_food: Math.max(0, Number(raw.raw_food ?? 0)),
+      meal: Math.max(0, Number(raw.meal ?? 0)),
+      medicine: Math.max(0, Number(raw.medicine ?? 0)),
+      silver: Math.max(0, Number(raw.silver ?? 0)),
+      component: Math.max(0, Number(raw.component ?? 0)),
+      chemfuel: Math.max(0, Number(raw.chemfuel ?? 0)),
+    };
+    if (s.wardrobe && typeof s.wardrobe.cloth === 'number') {
+      snap.cloth = Math.max(0, s.wardrobe.cloth);
+    }
+    if (typeof raw.bioferrite === 'number' && Number.isFinite(raw.bioferrite)) {
+      snap.bioferrite = Math.max(0, raw.bioferrite);
+    }
+    if (typeof raw.plasteel === 'number' && Number.isFinite(raw.plasteel)) {
+      snap.plasteel = Math.max(0, raw.plasteel);
+    }
+    if (typeof raw.gold === 'number' && Number.isFinite(raw.gold)) {
+      snap.gold = Math.max(0, raw.gold);
+    }
+    return snap;
+  };
+
+  const applyFrontierResourceSnapshot = (before: Record<string, number>, after: Record<string, number>): void => {
+    const raw = s.resources as unknown as Record<string, number | undefined>;
+    const coreKeys = ['wood', 'stone', 'steel', 'raw_food', 'meal', 'medicine', 'silver', 'component', 'chemfuel', 'bioferrite', 'plasteel', 'gold'];
+    for (const k of coreKeys) {
+      if (after[k] !== undefined && after[k] !== before[k]) {
+        raw[k] = Math.max(0, Math.round(after[k] * 100) / 100);
+      }
+    }
+    if (s.wardrobe && after.cloth !== undefined && after.cloth !== before.cloth) {
+      s.wardrobe.cloth = Math.max(0, Math.round(after.cloth * 100) / 100);
+    }
+  };
+
+  // Wave 38A: Leader-only launch_transport_pod directive (real Chemfuel + cargo conservation, zero freebies).
+  if (directives.launch_transport_pod !== undefined) {
+    if (!calm(s) || crewCount === 0) {
+      rejected.push('Transport Pod launch deferred during emergency.');
+    } else {
+      const orbital = resolveWave38OrbitalStateReadOnly(s);
+      const rawPod = directives.launch_transport_pod;
+      if (!orbital) {
+        rejected.push('No active Comms & Transport Pod network attached.');
+      } else if (!isPlainObject(rawPod)) {
+        rejected.push('Invalid launch_transport_pod payload rejected.');
+      } else {
+        const requestedLauncherUid =
+          typeof rawPod.launcherUid === 'string' && rawPod.launcherUid.trim()
+            ? rawPod.launcherUid.trim()
+            : undefined;
+        const launcher = requestedLauncherUid
+          ? orbital.structures.find(
+              st => st.uid === requestedLauncherUid && st.id === 'pod_launcher' && st.hp > 0 && st.hasPod,
+            )
+          : orbital.structures.find(st => st.id === 'pod_launcher' && st.hp > 0 && st.hasPod);
+        const kind: PodMissionKind =
+          typeof rawPod.kind === 'string' && (POD_MISSION_KINDS as readonly string[]).includes(rawPod.kind)
+            ? (rawPod.kind as PodMissionKind)
+            : 'gift_pod';
+        const distanceTiles =
+          typeof rawPod.distanceTiles === 'number' && Number.isInteger(rawPod.distanceTiles)
+            ? rawPod.distanceTiles
+            : 12;
+        if (!launcher) {
+          rejected.push('No ready Pod Launcher with a mounted Transport Pod available.');
+        } else if (distanceTiles < 1 || distanceTiles > POD_LAUNCHER_MAX_RANGE_TILES) {
+          rejected.push(`Transport Pod distance ${distanceTiles} tiles out of range (1-${POD_LAUNCHER_MAX_RANGE_TILES}).`);
+        } else {
+          const defaultFaction = orbital.factions[0];
+          const targetId =
+            typeof rawPod.targetId === 'string' && rawPod.targetId.trim()
+              ? rawPod.targetId.trim()
+              : defaultFaction?.id ?? 'outlander_union';
+          const targetName =
+            typeof rawPod.targetName === 'string' && rawPod.targetName.trim()
+              ? sanitizeCouncilText(rawPod.targetName.trim(), 40, meta?.secrets) || 'Frontier Target'
+              : defaultFaction?.name ?? 'Frontier Target';
+          let passenger: PodColonistPassenger | null = null;
+          if (kind === 'rapid_assault_pod') {
+            const eligiblePawn = s.pawns
+              .filter(p => local(p) && !p.downed && !p.drafted && p.hp >= p.maxHp * 0.6)
+              .sort((a, b) => (b.skills.shooting + b.skills.melee) - (a.skills.shooting + a.skills.melee))[0];
+            if (!eligiblePawn) {
+              rejected.push('Rapid Assault Pod requires a healthy non-drafted colonist.');
+            } else {
+              passenger = {
+                colonistId: eligiblePawn.id,
+                colonistName: eligiblePawn.name,
+                gearMassKg: 12,
+                weaponId: eligiblePawn.weapon,
+                combatRating: Math.round((eligiblePawn.skills.shooting + eligiblePawn.skills.melee) / 2),
+              };
+            }
+          }
+          if (kind !== 'rapid_assault_pod' || passenger) {
+            const beforeRes = snapshotFrontierResources();
+            let workingRes: OrbitalResourceMap = { ...beforeRes };
+            let workingOrbital = orbital;
+            const requiredFuel = calculatePodFuelCost(distanceTiles);
+            let fuelOk = true;
+            if (launcher.fuelChemfuel + 1e-9 < requiredFuel) {
+              const shortfall = Math.ceil((requiredFuel - launcher.fuelChemfuel) * 100) / 100;
+              const refuelRes = refuelPodLauncher(workingOrbital, {
+                launcherUid: launcher.uid,
+                chemfuelAmount: shortfall,
+                resources: workingRes,
+              });
+              if (!refuelRes.ok) {
+                fuelOk = false;
+                rejected.push(refuelRes.reason ?? 'Insufficient Chemfuel to refuel Pod Launcher.');
+              } else {
+                workingOrbital = refuelRes.state;
+                workingRes = refuelRes.resources;
+                const refueledLauncher = workingOrbital.structures.find(st => st.uid === launcher.uid);
+                if (!refueledLauncher || refueledLauncher.fuelChemfuel + 1e-9 < requiredFuel) {
+                  fuelOk = false;
+                  rejected.push(`Insufficient Chemfuel: need ${requiredFuel} for ${distanceTiles}-tile launch.`);
+                }
+              }
+            }
+            if (fuelOk) {
+              const res = launchTransportPod(workingOrbital, {
+                launcherUid: launcher.uid,
+                kind,
+                distanceTiles,
+                targetId,
+                targetName,
+                resources: workingRes,
+                ...(rawPod.cargo ? { cargo: rawPod.cargo } : {}),
+                ...(typeof rawPod.silver === 'number' && rawPod.silver > 0 ? { silver: Math.floor(rawPod.silver) } : {}),
+                ...(passenger ? { colonist: passenger } : {}),
+              });
+              if (res.ok && res.receipt) {
+                persistWave38OrbitalState(s, res.state);
+                applyFrontierResourceSnapshot(beforeRes, res.resources as Record<string, number>);
+                const label = `Pod ${res.receipt.id} (${kind} -> ${targetName}, ${res.receipt.chemfuelSpent} Chemfuel, ${res.receipt.totalMassKg}kg)`;
+                transportPodLaunched = label;
+                next.lastTransportPodOutcome = label;
+                applied.push(`Transport Pod: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-transport-pod-${res.receipt.id}`,
+                  'Leader Civic Order: Transport Pod Launch',
+                  `Launched ${kind.replace(/_/g, ' ')} toward ${targetName} (${res.receipt.chemfuelSpent} Chemfuel).`,
+                  label,
+                );
+              } else {
+                rejected.push(res.reason ?? 'Transport Pod launch rejected.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 38B: Leader-only launch_gravship_expedition directive (real Chemfuel/meal/medicine debits to an Odyssey Landmark, zero freebies).
+  if (directives.launch_gravship_expedition !== undefined) {
+    if (!calm(s) || crewCount === 0) {
+      rejected.push('Gravship expedition deferred during emergency.');
+    } else {
+      const anom = resolveWave38AnomalyOdysseyStateReadOnly(s);
+      const rawExp = directives.launch_gravship_expedition;
+      const landmarkRaw =
+        typeof rawExp === 'string'
+          ? rawExp
+          : isPlainObject(rawExp) && typeof rawExp.landmarkId === 'string'
+            ? rawExp.landmarkId
+            : '';
+      if (!anom) {
+        rejected.push('No active Anomaly & Odyssey frontier state attached.');
+      } else if (!(ODYSSEY_LANDMARK_IDS as readonly string[]).includes(landmarkRaw)) {
+        rejected.push('Invalid Odyssey landmark for Gravship expedition rejected.');
+      } else {
+        const landmarkId = landmarkRaw as OdysseyLandmarkId;
+        const landmarkSpec = ODYSSEY_LANDMARK_CATALOG[landmarkId];
+        const specs = getGravshipSpecs(anom);
+        const requestedCrew =
+          isPlainObject(rawExp) && typeof rawExp.crewCount === 'number' && Number.isInteger(rawExp.crewCount)
+            ? rawExp.crewCount
+            : landmarkSpec.minCrew;
+        const desiredCrew = Math.max(landmarkSpec.minCrew, Math.min(Math.max(1, specs.maxCrew), requestedCrew));
+        const eligiblePawns = s.pawns
+          .filter(p => local(p) && !p.downed && !p.drafted && p.hp >= p.maxHp * 0.6)
+          .sort(
+            (a, b) =>
+              b.skills.shooting + b.skills.melee + b.skills.intellectual -
+              (a.skills.shooting + a.skills.melee + a.skills.intellectual),
+          )
+          .slice(0, desiredCrew);
+        const crewManifest: GravshipCrewMember[] = eligiblePawns.map(p => ({
+          colonistId: p.id,
+          name: p.name,
+          combatSkill: Math.max(0, Math.min(20, Math.round(Math.max(p.skills.shooting, p.skills.melee)))),
+          intelSkill: Math.max(0, Math.min(20, Math.round(p.skills.intellectual))),
+        }));
+        const beforeRes = snapshotFrontierResources();
+        let workingRes: AnomalyResourceMap = { ...beforeRes };
+        let workingAnom = anom;
+        const chemfuelNeeded = calculateGravshipFuelCost(
+          landmarkSpec.distanceTiles,
+          workingAnom.gravship.modules.thrusters,
+        );
+        let fuelOk = true;
+        if (specs.launchReady && workingAnom.gravship.fuelChemfuel + 1e-9 < chemfuelNeeded) {
+          const shortfall = Math.ceil((chemfuelNeeded - workingAnom.gravship.fuelChemfuel) * 100) / 100;
+          const refuelRes = refuelGravship(workingAnom, { amountChemfuel: shortfall, resources: workingRes });
+          if (!refuelRes.ok) {
+            fuelOk = false;
+            rejected.push(refuelRes.reason ?? 'Insufficient Chemfuel to refuel Gravship.');
+          } else {
+            workingAnom = refuelRes.state;
+            workingRes = refuelRes.resources;
+            if (workingAnom.gravship.fuelChemfuel + 1e-9 < chemfuelNeeded) {
+              fuelOk = false;
+              rejected.push(`Insufficient Chemfuel: need ${chemfuelNeeded} for ${landmarkSpec.name}.`);
+            }
+          }
+        }
+        if (fuelOk) {
+          const res = launchGravshipExpedition(workingAnom, {
+            landmarkId,
+            crew: crewManifest,
+            resources: workingRes,
+          });
+          if (res.ok && res.expeditionId) {
+            persistWave38AnomalyOdysseyState(s, res.state);
+            applyFrontierResourceSnapshot(beforeRes, res.resources as Record<string, number>);
+            const label = `Gravship ${res.expeditionId} -> ${landmarkSpec.name} (-${res.chemfuelSpent ?? chemfuelNeeded} Chemfuel, -${res.mealsSpent ?? 0} Meals, -${res.medicineSpent ?? 0} Med, ETA Day ${res.returnDay ?? s.day + 2})`;
+            gravshipExpeditionLaunched = label;
+            next.lastGravshipExpeditionOutcome = label;
+            applied.push(`Gravship Expedition: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-gravship-exp-${res.expeditionId}`,
+              'Leader Civic Order: Gravship Expedition',
+              `Dispatched Gravship to ${landmarkSpec.name} (${crewManifest.length} crew).`,
+              label,
+            );
+          } else {
+            rejected.push(res.reason ?? 'Gravship expedition launch rejected.');
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 38C: Leader-only reinforce_containment directive (real Steel + Component containment reinforcement when escape risk spikes, zero freebies).
+  if (directives.reinforce_containment !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Containment reinforcement requires living colonists.');
+    } else {
+      const anom = resolveWave38AnomalyOdysseyStateReadOnly(s);
+      const rawReinf = directives.reinforce_containment;
+      if (!anom) {
+        rejected.push('No active Anomaly & Odyssey frontier state attached.');
+      } else if (anom.cells.length === 0) {
+        rejected.push('No Containment Cells built to reinforce.');
+      } else {
+        const pb = getColonyPowerBreakdown(s);
+        const gridPowered = pb.totalGeneratedW + (s.batteryCharge ?? 0) > 0 && (pb.netW >= 0 || (s.batteryCharge ?? 0) > 0);
+        const requestedUid =
+          isPlainObject(rawReinf) && typeof rawReinf.cellUid === 'string' && rawReinf.cellUid.trim()
+            ? rawReinf.cellUid.trim()
+            : undefined;
+        const requestedMode: ReinforceContainmentMode =
+          typeof rawReinf === 'string' && (VALID_REINFORCE_CONTAINMENT_MODES as readonly string[]).includes(rawReinf)
+            ? (rawReinf as ReinforceContainmentMode)
+            : isPlainObject(rawReinf) &&
+                typeof rawReinf.mode === 'string' &&
+                (VALID_REINFORCE_CONTAINMENT_MODES as readonly string[]).includes(rawReinf.mode)
+              ? (rawReinf.mode as ReinforceContainmentMode)
+              : 'auto';
+
+        const scoredCells = anom.cells
+          .map(cell => ({
+            cell,
+            metrics: calculateCellContainmentMetrics(anom, cell, { gridPowered }),
+          }))
+          .sort((a, b) => b.metrics.dailyEscapeRiskPct - a.metrics.dailyEscapeRiskPct);
+
+        const targetEntry = requestedUid
+          ? scoredCells.find(e => e.cell.uid === requestedUid)
+          : scoredCells.find(
+              e =>
+                e.cell.entityId !== null &&
+                (e.cell.reinforcementLevel < REINFORCEMENT_MAX_LEVEL || !e.cell.hasInhibitor),
+            ) ?? scoredCells[0];
+
+        if (!targetEntry) {
+          rejected.push(`Containment Cell "${requestedUid ?? 'unknown'}" not found.`);
+        } else if (
+          targetEntry.metrics.dailyEscapeRiskPct < LEADER_CONTAINMENT_REINFORCE_MIN_RISK &&
+          targetEntry.cell.hp >= targetEntry.cell.maxHp
+        ) {
+          rejected.push(
+            `Containment Cell ${targetEntry.cell.uid} escape risk (${targetEntry.metrics.dailyEscapeRiskPct}%) is stable; reinforcement deferred.`,
+          );
+        } else {
+          const { cell, metrics: beforeMetrics } = targetEntry;
+          let chosenAttachment: 'reinforcement' | 'electric_inhibitor' | null = null;
+          if (requestedMode === 'electric_inhibitor') {
+            if (!cell.hasInhibitor) chosenAttachment = 'electric_inhibitor';
+          } else if (requestedMode === 'reinforcement') {
+            if (cell.reinforcementLevel < REINFORCEMENT_MAX_LEVEL) chosenAttachment = 'reinforcement';
+          } else {
+            if (cell.reinforcementLevel < REINFORCEMENT_MAX_LEVEL) {
+              chosenAttachment = 'reinforcement';
+            } else if (!cell.hasInhibitor) {
+              chosenAttachment = 'electric_inhibitor';
+            }
+          }
+
+          if (!chosenAttachment) {
+            rejected.push(`Containment Cell ${cell.uid} is already fully reinforced.`);
+          } else if (!s.research?.unlocked?.electricity) {
+            rejected.push('Containment reinforcement requires Electricity research.');
+          } else {
+            const reqSteel =
+              chosenAttachment === 'electric_inhibitor'
+                ? LEADER_CONTAINMENT_INHIBITOR_STEEL
+                : LEADER_CONTAINMENT_REINFORCE_STEEL;
+            const baseComp =
+              chosenAttachment === 'electric_inhibitor'
+                ? LEADER_CONTAINMENT_INHIBITOR_COMPONENT
+                : LEADER_CONTAINMENT_REINFORCE_COMPONENT;
+            const reqBio =
+              chosenAttachment === 'electric_inhibitor'
+                ? ANOMALY_STRUCTURE_CATALOG.electric_inhibitor.buildCost.bioferrite ?? 8
+                : CONTAINMENT_REINFORCEMENT_COST.bioferrite ?? 10;
+            const rawRes = s.resources as unknown as Record<string, number | undefined>;
+            const haveSteel = Math.max(0, Number(rawRes.steel ?? 0));
+            const haveComp = Math.max(0, Number(rawRes.component ?? 0));
+            const haveBio = Math.max(0, Math.floor(Number(rawRes.bioferrite ?? 0)));
+            const bioUsed = Math.min(haveBio, reqBio);
+            const bioShortfall = Math.max(0, reqBio - bioUsed);
+            const compForBio =
+              bioShortfall > 0
+                ? Math.ceil((bioShortfall * RESOURCE_SILVER_VALUES.bioferrite) / RESOURCE_SILVER_VALUES.component)
+                : 0;
+            const totalCompNeeded = baseComp + compForBio;
+
+            if (haveSteel < reqSteel || haveComp < totalCompNeeded) {
+              rejected.push(
+                `Insufficient resources for containment reinforcement: need ${reqSteel} Steel and ${totalCompNeeded} Components.`,
+              );
+            } else {
+              const attachRes = installCellAttachment(anom, {
+                cellUid: cell.uid,
+                attachment: chosenAttachment,
+                resources: {
+                  steel: haveSteel,
+                  component: haveComp,
+                  bioferrite: reqBio,
+                },
+                unlockedTechs: s.research?.unlocked as Record<string, boolean> | undefined,
+              });
+              if (attachRes.ok) {
+                s.resources.steel = Math.max(0, Math.round((haveSteel - reqSteel) * 100) / 100);
+                s.resources.component = Math.max(0, Math.round((haveComp - totalCompNeeded) * 100) / 100);
+                if (bioUsed > 0) {
+                  rawRes.bioferrite = Math.max(0, Math.round((haveBio - bioUsed) * 100) / 100);
+                }
+                persistWave38AnomalyOdysseyState(s, attachRes.state);
+                const updatedCell = attachRes.state.cells.find(c => c.uid === cell.uid) ?? cell;
+                const afterMetrics = calculateCellContainmentMetrics(attachRes.state, updatedCell, { gridPowered });
+                const label = `Reinforced ${cell.uid} (${chosenAttachment}, risk ${Math.round(beforeMetrics.dailyEscapeRiskPct)}%->${Math.round(afterMetrics.dailyEscapeRiskPct)}%, -${reqSteel} Steel, -${totalCompNeeded} Comp)`;
+                containmentReinforced = label;
+                next.lastContainmentReinforceOutcome = label;
+                applied.push(`Containment: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-reinforce-cell-${cell.uid}`,
+                  'Leader Civic Order: Containment Reinforced',
+                  `Hardened ${cell.uid} (${Math.round(beforeMetrics.dailyEscapeRiskPct)}% -> ${Math.round(afterMetrics.dailyEscapeRiskPct)}% risk).`,
+                  label,
+                );
+              } else {
+                rejected.push(attachRes.reason ?? 'Containment reinforcement rejected.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -5449,6 +6069,9 @@ export function applyCivDirectives(
     ...(federationConvoyDispatched ? { federationConvoyDispatched } : {}),
     ...(coalitionRaidCalled ? { coalitionRaidCalled } : {}),
     ...(secessionResolved ? { secessionResolved } : {}),
+    ...(transportPodLaunched ? { transportPodLaunched } : {}),
+    ...(gravshipExpeditionLaunched ? { gravshipExpeditionLaunched } : {}),
+    ...(containmentReinforced ? { containmentReinforced } : {}),
   };
 }
 
@@ -6172,6 +6795,47 @@ export function adviserContext(s: GameState): CivilizationContext {
     fedCrisis = bounded(w35Fed.crises.filter(c => c.status === 'active').length, 9, 0);
   }
 
+  // 15. Wave 38 Orbital/Pods & Anomaly/Odyssey Telemetry (strictly read-only, zero PII, zero mutations)
+  const w38Orbital = resolveWave38OrbitalStateReadOnly(s);
+  let orbitalShip: OrbitalShipArchetype | undefined;
+  let podsReady = 0;
+  if (w38Orbital) {
+    if (w38Orbital.activeShip && isShipInOrbit(w38Orbital.activeShip, w38Orbital.currentDay)) {
+      orbitalShip = w38Orbital.activeShip.archetype;
+    }
+    podsReady = bounded(
+      w38Orbital.structures.filter(st => st.id === 'pod_launcher' && st.hp > 0 && st.hasPod).length,
+      99,
+      0,
+    );
+  }
+  const w38Anom = resolveWave38AnomalyOdysseyStateReadOnly(s);
+  let monolithLv: 1 | 2 | 3 | undefined;
+  let gravshipReady = false;
+  let anomRisk = 0;
+  if (w38Anom) {
+    if (w38Anom.monolith.level >= 1 && w38Anom.monolith.level <= 3) {
+      monolithLv = w38Anom.monolith.level as 1 | 2 | 3;
+    }
+    const gSpecs = getGravshipSpecs(w38Anom);
+    gravshipReady =
+      gSpecs.launchReady &&
+      w38Anom.gravship.activeExpedition === null &&
+      w38Anom.day >= w38Anom.gravship.cooldownUntilDay &&
+      gSpecs.hullPct >= GRAVSHIP_MIN_LAUNCH_HULL_PCT;
+    if (w38Anom.cells.length > 0) {
+      const pb = getColonyPowerBreakdown(s);
+      const gridPowered = pb.totalGeneratedW + (s.batteryCharge ?? 0) > 0 && (pb.netW >= 0 || (s.batteryCharge ?? 0) > 0);
+      let maxRisk = 0;
+      for (const cell of w38Anom.cells) {
+        if (cell.entityId === null) continue;
+        const m = calculateCellContainmentMetrics(w38Anom, cell, { gridPowered });
+        if (m.dailyEscapeRiskPct > maxRisk) maxRisk = m.dailyEscapeRiskPct;
+      }
+      anomRisk = bounded(Math.round(maxRisk), 95, 0);
+    }
+  }
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -6239,6 +6903,11 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(shieldBelts > 0 ? { shieldBelts } : {}),
     ...(fedMembers > 0 ? { fedMembers } : {}),
     ...(fedCrisis > 0 ? { fedCrisis } : {}),
+    ...(orbitalShip ? { orbitalShip } : {}),
+    ...(podsReady > 0 ? { podsReady } : {}),
+    ...(monolithLv ? { monolithLv } : {}),
+    ...(gravshipReady ? { gravshipReady } : {}),
+    ...(anomRisk > 0 ? { anomRisk } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -6289,7 +6958,12 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.powerArmors) ||
     Boolean(brief.civ.shieldBelts) ||
     Boolean(brief.civ.fedMembers) ||
-    Boolean(brief.civ.fedCrisis)
+    Boolean(brief.civ.fedCrisis) ||
+    Boolean(brief.civ.orbitalShip) ||
+    Boolean(brief.civ.podsReady) ||
+    Boolean(brief.civ.monolithLv) ||
+    Boolean(brief.civ.gravshipReady) ||
+    Boolean(brief.civ.anomRisk)
       ? 1650
       : 1600;
 
@@ -6746,6 +7420,21 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.fedCrisis !== undefined) {
       delete brief.civ.fedCrisis;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.orbitalShip !== undefined) {
+      delete brief.civ.orbitalShip;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.podsReady !== undefined) {
+      delete brief.civ.podsReady;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.monolithLv !== undefined) {
+      delete brief.civ.monolithLv;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.gravshipReady !== undefined) {
+      delete brief.civ.gravshipReady;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.anomRisk !== undefined) {
+      delete brief.civ.anomRisk;
+    }
   }
 
   return brief;
@@ -7066,6 +7755,27 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.fedCrisis === 'number' && Number.isFinite(civ.fedCrisis)
       ? bounded(civ.fedCrisis, 9, 0)
       : 0;
+  const safeOrbitalShip: OrbitalShipArchetype | undefined =
+    typeof civ.orbitalShip === 'string' &&
+    (ORBITAL_SHIP_ARCHETYPES as readonly string[]).includes(civ.orbitalShip)
+      ? (civ.orbitalShip as OrbitalShipArchetype)
+      : undefined;
+  const safePodsReady =
+    typeof civ.podsReady === 'number' && Number.isFinite(civ.podsReady)
+      ? bounded(civ.podsReady, 99, 0)
+      : 0;
+  const safeMonolithLv: 1 | 2 | 3 | undefined =
+    typeof civ.monolithLv === 'number' &&
+    Number.isInteger(civ.monolithLv) &&
+    civ.monolithLv >= 1 &&
+    civ.monolithLv <= 3
+      ? (civ.monolithLv as 1 | 2 | 3)
+      : undefined;
+  const safeGravshipReady = civ.gravshipReady === true;
+  const safeAnomRisk =
+    typeof civ.anomRisk === 'number' && Number.isFinite(civ.anomRisk)
+      ? bounded(civ.anomRisk, 95, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -7188,6 +7898,11 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeShieldBelts > 0 ? { shieldBelts: safeShieldBelts } : {}),
     ...(safeFedMembers > 0 ? { fedMembers: safeFedMembers } : {}),
     ...(safeFedCrisis > 0 ? { fedCrisis: safeFedCrisis } : {}),
+    ...(safeOrbitalShip ? { orbitalShip: safeOrbitalShip } : {}),
+    ...(safePodsReady > 0 ? { podsReady: safePodsReady } : {}),
+    ...(safeMonolithLv ? { monolithLv: safeMonolithLv } : {}),
+    ...(safeGravshipReady ? { gravshipReady: true } : {}),
+    ...(safeAnomRisk > 0 ? { anomRisk: safeAnomRisk } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -7291,6 +8006,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'dispatch_federation_convoy',
   'call_coalition_raid',
   'resolve_secession',
+  'launch_transport_pod',
+  'launch_gravship_expedition',
+  'reinforce_containment',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -7999,6 +8717,156 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 38 strictly validated Leader-only directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.launch_transport_pod !== undefined && parsed.launch_transport_pod !== null) {
+    const ltp = parsed.launch_transport_pod;
+    if (isPlainObject(ltp)) {
+      const allowedLtpKeys = new Set([
+        'launcherUid',
+        'kind',
+        'distanceTiles',
+        'targetId',
+        'targetName',
+        'cargo',
+        'silver',
+      ]);
+      const validKeysOnly = Object.keys(ltp).every(k => allowedLtpKeys.has(k));
+      const validLauncher =
+        ltp.launcherUid === undefined ||
+        (isSafeCouncilString(ltp.launcherUid, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(ltp.launcherUid.trim()));
+      const validKind =
+        ltp.kind === undefined ||
+        (typeof ltp.kind === 'string' && (POD_MISSION_KINDS as readonly string[]).includes(ltp.kind));
+      const validDist =
+        ltp.distanceTiles === undefined ||
+        (typeof ltp.distanceTiles === 'number' &&
+          Number.isInteger(ltp.distanceTiles) &&
+          ltp.distanceTiles >= 1 &&
+          ltp.distanceTiles <= POD_LAUNCHER_MAX_RANGE_TILES);
+      const validTargetId =
+        ltp.targetId === undefined ||
+        (isSafeCouncilString(ltp.targetId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(ltp.targetId.trim()));
+      const validTargetName =
+        ltp.targetName === undefined || isSafeCouncilString(ltp.targetName, 1, 40, secretToBlock);
+      const validSilver =
+        ltp.silver === undefined ||
+        (typeof ltp.silver === 'number' &&
+          Number.isInteger(ltp.silver) &&
+          ltp.silver >= 0 &&
+          ltp.silver <= 10000);
+      let safeCargo: Partial<Record<OrbitalItemId, number>> | undefined;
+      let validCargo = true;
+      if (ltp.cargo !== undefined) {
+        if (!isPlainObject(ltp.cargo)) {
+          validCargo = false;
+        } else {
+          const entries = Object.entries(ltp.cargo);
+          if (entries.length > 8) {
+            validCargo = false;
+          } else {
+            safeCargo = {};
+            for (const [k, v] of entries) {
+              if (
+                !(ORBITAL_ITEM_IDS as readonly string[]).includes(k) ||
+                typeof v !== 'number' ||
+                !Number.isInteger(v) ||
+                v <= 0 ||
+                v > 2000
+              ) {
+                validCargo = false;
+                break;
+              }
+              safeCargo[k as OrbitalItemId] = v;
+            }
+          }
+        }
+      }
+      const hasPayload =
+        (safeCargo && Object.keys(safeCargo).length > 0) ||
+        (typeof ltp.silver === 'number' && ltp.silver > 0) ||
+        ltp.kind === 'rapid_assault_pod';
+      if (
+        validKeysOnly &&
+        validLauncher &&
+        validKind &&
+        validDist &&
+        validTargetId &&
+        validTargetName &&
+        validSilver &&
+        validCargo &&
+        hasPayload
+      ) {
+        directives.launch_transport_pod = {
+          ...(ltp.launcherUid !== undefined ? { launcherUid: (ltp.launcherUid as string).trim() } : {}),
+          ...(ltp.kind !== undefined ? { kind: ltp.kind as PodMissionKind } : {}),
+          ...(ltp.distanceTiles !== undefined ? { distanceTiles: ltp.distanceTiles as number } : {}),
+          ...(ltp.targetId !== undefined ? { targetId: (ltp.targetId as string).trim() } : {}),
+          ...(ltp.targetName !== undefined ? { targetName: (ltp.targetName as string).trim() } : {}),
+          ...(safeCargo && Object.keys(safeCargo).length > 0 ? { cargo: safeCargo } : {}),
+          ...(typeof ltp.silver === 'number' && ltp.silver > 0 ? { silver: ltp.silver } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.launch_gravship_expedition !== undefined && parsed.launch_gravship_expedition !== null) {
+    const lge = parsed.launch_gravship_expedition;
+    if (typeof lge === 'string' && (ODYSSEY_LANDMARK_IDS as readonly string[]).includes(lge)) {
+      directives.launch_gravship_expedition = lge as OdysseyLandmarkId;
+      hasAny = true;
+    } else if (isPlainObject(lge)) {
+      const validKeysOnly = Object.keys(lge).every(k => k === 'landmarkId' || k === 'crewCount');
+      const validLandmark =
+        typeof lge.landmarkId === 'string' && (ODYSSEY_LANDMARK_IDS as readonly string[]).includes(lge.landmarkId);
+      const validCrew =
+        lge.crewCount === undefined ||
+        (typeof lge.crewCount === 'number' &&
+          Number.isInteger(lge.crewCount) &&
+          lge.crewCount >= 1 &&
+          lge.crewCount <= 6);
+      if (validKeysOnly && validLandmark && validCrew) {
+        directives.launch_gravship_expedition = {
+          landmarkId: lge.landmarkId as OdysseyLandmarkId,
+          ...(lge.crewCount !== undefined ? { crewCount: lge.crewCount as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.reinforce_containment !== undefined && parsed.reinforce_containment !== null) {
+    const rc = parsed.reinforce_containment;
+    if (rc === true) {
+      directives.reinforce_containment = true;
+      hasAny = true;
+    } else if (
+      typeof rc === 'string' &&
+      (VALID_REINFORCE_CONTAINMENT_MODES as readonly string[]).includes(rc)
+    ) {
+      directives.reinforce_containment = rc as ReinforceContainmentMode;
+      hasAny = true;
+    } else if (isPlainObject(rc)) {
+      const validKeysOnly = Object.keys(rc).every(k => k === 'cellUid' || k === 'mode');
+      const validCell =
+        rc.cellUid === undefined ||
+        (isSafeCouncilString(rc.cellUid, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(rc.cellUid.trim()));
+      const validMode =
+        rc.mode === undefined ||
+        (typeof rc.mode === 'string' && (VALID_REINFORCE_CONTAINMENT_MODES as readonly string[]).includes(rc.mode));
+      if (validKeysOnly && validCell && validMode) {
+        directives.reinforce_containment = {
+          ...(rc.cellUid !== undefined ? { cellUid: (rc.cellUid as string).trim() } : {}),
+          ...(rc.mode !== undefined ? { mode: rc.mode as ReinforceContainmentMode } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -8168,6 +9036,9 @@ export async function requestCouncilAdvice(
     '"dispatch_federation_convoy":{"toMemberId":"<memberId>","cargo":{"steel":20},"escortPower":10} (dispatches real conserved Federation convoy cargo), ' +
     '"call_coalition_raid":{"archetype":"viking_clan|feudal_kingdom|outlaw_syndicate|spacer_enclave|sacred_citadel","defensePower":80,"commitPower":25} (spends 25 Silver & 6 Meals plus real garrison power), ' +
     '"resolve_secession":"tax_relief|diplomatic_envoy|garrison_intervention" (resolves an active Federation secession crisis using real Tax Relief goods, Envoy Silver+Meals, or garrison deployment), ' +
+    '"launch_transport_pod":{"kind":"gift_pod|emergency_supply_drop|rapid_assault_pod","distanceTiles":12,"targetId":"outlander_union","cargo":{"medicine":4},"silver":50} (spends real 2.25 Chemfuel/tile and conserved cargo/Silver from a ready Pod Launcher), ' +
+    '"launch_gravship_expedition":"sunken_mech_vault|glacial_reliquary|volcanic_bioferrite_vent|sky_dock_derelict|archon_observatory" (only when civ.gravshipReady is true; spends real Chemfuel, Meals & Medicine), ' +
+    '"reinforce_containment":true (only when civ.anomRisk>=5; spends real Steel & Components to harden the highest-risk Containment Cell), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

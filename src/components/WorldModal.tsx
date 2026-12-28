@@ -58,6 +58,7 @@ import { handsFreeActive } from '../game/ai/living';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
+  getColonyPower,
   resolveColonistSuggestion,
   resolveOwedLifeOffer,
   sendWorldExpedition,
@@ -270,6 +271,36 @@ import {
   type SecessionResolutionMethod,
   type SecessionTriggerReason,
 } from '../game/systems/multiColonyFederation';
+import {
+  ANOMALY_ENTITY_CATALOG,
+  ANOMALY_ENTITY_IDS,
+  calculateCellContainmentMetrics,
+  calculateExpeditionTripDays,
+  calculateGravshipFuelCost,
+  createInitialAnomalyOdysseyState,
+  DARK_RESEARCH_CATALOG,
+  getGravshipSpecs,
+  getTotalAnomalyOdysseyPowerDrawW,
+  GRAVSHIP_MAX_MODULE_TIER,
+  GRAVSHIP_MEALS_PER_CREW_PER_DAY,
+  GRAVSHIP_MIN_LAUNCH_HULL_PCT,
+  GRAVSHIP_MODULE_CATALOG,
+  GRAVSHIP_MODULE_IDS,
+  launchGravshipExpedition,
+  MONOLITH_LEVEL_SPECS,
+  MONOLITH_MAX_LEVEL,
+  ODYSSEY_LANDMARK_CATALOG,
+  ODYSSEY_LANDMARK_IDS,
+  POWER_LOSS_ESCAPE_SPIKE_PCT,
+  type AnomalyEntityId,
+  type AnomalyOdysseyState,
+  type ColonyResourceMap,
+  type ExpeditionOutcome,
+  type FrontierResourceKey,
+  type GravshipCrewMember,
+  type GravshipModuleId,
+  type OdysseyLandmarkId,
+} from '../game/systems/anomalyOdysseyFrontier';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -6194,6 +6225,672 @@ export function resolveWave35SecessionCrisisAction(
   };
 }
 
+// =============================================================================
+// Wave 38 Track 2: Odyssey Gravship Expeditions & Anomaly Containment
+// =============================================================================
+
+export interface Wave38ContainmentCellView {
+  cellUid: string;
+  cellLabel: string;
+  entityId: AnomalyEntityId | null;
+  entityName: string;
+  escapeSeverityLabel: string;
+  hp: number;
+  maxHp: number;
+  reinforcementLevel: number;
+  hasHarvester: boolean;
+  hasInhibitor: boolean;
+  effectiveContainmentStrength: number;
+  requiredContainment: number;
+  containmentMargin: number;
+  dailyEscapeRiskPct: number;
+  meanTimeBetweenEscapesDays: number;
+  expectedBioferritePerDay: number;
+  powerLossSpiked: boolean;
+}
+
+export interface Wave38AnomalyEntitySummary {
+  id: AnomalyEntityId;
+  name: string;
+  minMonolithLevel: 1 | 2 | 3;
+  unlocked: boolean;
+  containedCount: number;
+  escapeSeverityLabel: string;
+  bioferritePerDay: number;
+  darkResearchPerStudy: number;
+}
+
+export interface Wave38GravshipModuleView {
+  id: GravshipModuleId;
+  name: string;
+  tier: number;
+  maxTier: number;
+  ready: boolean;
+  statusLabel: string;
+  summary: string;
+}
+
+export interface Wave38OdysseyLandmarkView {
+  id: OdysseyLandmarkId;
+  name: string;
+  description: string;
+  distanceTiles: number;
+  tripDays: number;
+  minCrew: number;
+  assignedCrewCount: number;
+  hazardRating: number;
+  chemfuelCost: number;
+  mealsCost: number;
+  medicineCost: number;
+  costLabel: string;
+  salvageLabel: string;
+  bonusDarkResearch: number;
+  visits: number;
+  cooldownUntilDay: number;
+  onCooldown: boolean;
+  lastOutcomeLabel: string | null;
+  canLaunch: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave38AnomalyOdysseyViewModel {
+  day: number;
+  gridPowered: boolean;
+  blackoutWarning: boolean;
+  blackoutBannerText: string | null;
+  monolith: {
+    level: 0 | 1 | 2 | 3;
+    maxLevel: number;
+    label: string;
+    summary: string;
+    nextLevelLabel: string | null;
+    ambientVoidPressure: number;
+    darkResearchMultiplier: number;
+    bioferriteMultiplier: number;
+    totalStudiesCompleted: number;
+    totalEscapes: number;
+    unlockedProjectNames: string[];
+  };
+  totals: {
+    bioferriteStock: number;
+    totalBioferriteHarvested: number;
+    expectedBioferritePerDay: number;
+    darkResearch: number;
+    totalDarkResearchEarned: number;
+    darkStudyBenches: number;
+    totalPowerDrawW: number;
+  };
+  containedCount: number;
+  totalCellCount: number;
+  highestEscapeRiskPct: number;
+  cells: Wave38ContainmentCellView[];
+  entityRoster: Wave38AnomalyEntitySummary[];
+  gravship: {
+    launchReady: boolean;
+    statusLabel: string;
+    hull: number;
+    maxHull: number;
+    hullPct: number;
+    fuelChemfuel: number;
+    fuelCapacity: number;
+    maxRangeTiles: number;
+    fuelPerTile: number;
+    maxCrew: number;
+    availableCrewCount: number;
+    safetyRating: number;
+    cooldownUntilDay: number;
+    onTurnaroundCooldown: boolean;
+    totalHopsCompleted: number;
+    activeExpedition: {
+      id: string;
+      landmarkId: OdysseyLandmarkId;
+      landmarkName: string;
+      departDay: number;
+      returnDay: number;
+      crewCount: number;
+      chemfuelSpent: number;
+    } | null;
+    modules: Wave38GravshipModuleView[];
+  };
+  landmarks: Wave38OdysseyLandmarkView[];
+  recentExpeditions: Array<{
+    id: string;
+    landmarkId: OdysseyLandmarkId;
+    landmarkName: string;
+    outcomeLabel: string;
+    returnDay: number;
+    hullDamageTaken: number;
+    darkResearchGained: number;
+    salvageLabel: string;
+  }>;
+}
+
+export interface Wave38OdysseyLaunchActionResult {
+  ok: boolean;
+  summary: string;
+  expeditionId?: string;
+  chemfuelSpent?: number;
+  mealsSpent?: number;
+  medicineSpent?: number;
+  returnDay?: number;
+  anomalyOdyssey?: AnomalyOdysseyState;
+}
+
+type StateWithLivingAnomalyOdyssey = GameState & {
+  livingExpansion?: {
+    anomalyOdyssey?: AnomalyOdysseyState;
+    [key: string]: unknown;
+  };
+};
+
+const WAVE38_RESOURCE_LABELS: Readonly<Record<FrontierResourceKey, string>> = {
+  wood: 'Wood',
+  stone: 'Stone',
+  steel: 'Steel',
+  plasteel: 'Plasteel',
+  component: 'Components',
+  chemfuel: 'Chemfuel',
+  bioferrite: 'Bioferrite',
+  meal: 'Meals',
+  medicine: 'Medicine',
+  silver: 'Silver',
+};
+
+const WAVE38_SEVERITY_LABELS: Readonly<Record<'low' | 'moderate' | 'high' | 'critical', string>> = {
+  low: 'Low',
+  moderate: 'Moderate',
+  high: 'High',
+  critical: 'Critical',
+};
+
+const WAVE38_OUTCOME_LABELS: Readonly<Record<ExpeditionOutcome, string>> = {
+  triumph: 'Triumph',
+  success: 'Success',
+  rough_return: 'Rough Return',
+  aborted_damaged: 'Aborted (Damaged)',
+};
+
+function wave38SafeNum(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function wave38Round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function formatWave38ResourceBundle(bundle: Readonly<ColonyResourceMap>): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(bundle) as FrontierResourceKey[]) {
+    const qty = wave38SafeNum(bundle[key], 0);
+    if (qty > 0) {
+      parts.push(`${Math.round(qty)} ${WAVE38_RESOURCE_LABELS[key] ?? key}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'None';
+}
+
+function resolveWave38AnomalyGridPowered(state: GameState): boolean {
+  if (state?.weather?.type === 'solar_flare') return false;
+  if (!Array.isArray(state?.tiles) || state.tiles.length === 0) return true;
+  try {
+    return getColonyPower(state).powered;
+  } catch {
+    return true;
+  }
+}
+
+function readExistingWave38AnomalyOdyssey(state: GameState): AnomalyOdysseyState | null {
+  const raw = (state as StateWithLivingAnomalyOdyssey)?.livingExpansion?.anomalyOdyssey;
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    raw.monolith &&
+    raw.gravship &&
+    Array.isArray(raw.cells) &&
+    Array.isArray(raw.landmarks)
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function buildWave38FallbackAnomalyOdyssey(state: GameState): AnomalyOdysseyState {
+  const day = Math.max(1, Math.floor(wave38SafeNum(state?.day, 1)));
+  const colonyName = typeof state?.colonyName === 'string' && state.colonyName.length > 0
+    ? state.colonyName
+    : 'Frontier Colony';
+  let seed = 3802;
+  for (let i = 0; i < colonyName.length; i += 1) {
+    seed = ((seed * 31) + colonyName.charCodeAt(i)) >>> 0;
+  }
+  return createInitialAnomalyOdysseyState({ seed: seed || 3802, day });
+}
+
+function buildWave38ColonyResourceMap(state: GameState): ColonyResourceMap {
+  const res = (state?.resources ?? {}) as Record<string, unknown>;
+  const keys: readonly FrontierResourceKey[] = [
+    'wood',
+    'stone',
+    'steel',
+    'plasteel',
+    'component',
+    'chemfuel',
+    'bioferrite',
+    'meal',
+    'medicine',
+    'silver',
+  ];
+  const out: ColonyResourceMap = {};
+  for (const key of keys) {
+    const val = wave38SafeNum(res[key], 0);
+    if (val > 0) out[key] = val;
+  }
+  return out;
+}
+
+function applyWave38ColonyResourceMap(state: GameState, next: ColonyResourceMap): void {
+  if (!state.resources) return;
+  const target = state.resources as unknown as Record<string, number | undefined>;
+  const managedKeys: readonly FrontierResourceKey[] = [
+    'wood',
+    'stone',
+    'steel',
+    'plasteel',
+    'component',
+    'chemfuel',
+    'bioferrite',
+    'meal',
+    'medicine',
+    'silver',
+  ];
+  for (const key of managedKeys) {
+    const hadKey = typeof target[key] === 'number';
+    const nextVal = next[key];
+    if (typeof nextVal === 'number' && Number.isFinite(nextVal)) {
+      target[key] = Math.max(0, Math.round(nextVal * 100) / 100);
+    } else if (hadKey) {
+      target[key] = 0;
+    }
+  }
+}
+
+function buildWave38EligibleCrew(state: GameState): GravshipCrewMember[] {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const eligible = pawns
+    .filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed)
+    .map((p) => {
+      const shooting = wave38SafeNum(p.skills?.shooting, 0);
+      const melee = wave38SafeNum(p.skills?.melee, 0);
+      const intel = wave38SafeNum(p.skills?.intellectual, 0);
+      return {
+        colonistId: p.id,
+        name: p.name || 'Colonist',
+        combatSkill: Math.max(0, Math.min(20, Math.round(Math.max(shooting, melee)))),
+        intelSkill: Math.max(0, Math.min(20, Math.round(intel))),
+      };
+    });
+  eligible.sort((a, b) => {
+    const scoreDiff = (b.combatSkill + b.intelSkill) - (a.combatSkill + a.intelSkill);
+    if (scoreDiff !== 0) return scoreDiff;
+    return a.colonistId.localeCompare(b.colonistId);
+  });
+  return eligible;
+}
+
+function saveWave38AnomalyOdysseyState(state: GameState, next: AnomalyOdysseyState): void {
+  const host = state as StateWithLivingAnomalyOdyssey;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.anomalyOdyssey = next;
+}
+
+function recordWave38AnomalyOdysseyChronicle(
+  state: GameState,
+  title: string,
+  detail: string,
+  severity: 'good' | 'warn' | 'info'
+): void {
+  recordGrandAtlasChronicle(state, null, title, detail, severity);
+}
+
+/**
+ * Pure, zero-mutation view model builder for the Wave 38 Track 2
+ * Odyssey Gravship Expeditions & Anomaly Containment section inside WorldModal.
+ */
+export function buildWave38AnomalyOdysseyViewModel(state: GameState): Wave38AnomalyOdysseyViewModel {
+  const anom = readExistingWave38AnomalyOdyssey(state) ?? buildWave38FallbackAnomalyOdyssey(state);
+  const effectiveDay = Math.max(
+    1,
+    Math.floor(wave38SafeNum(state?.day, anom.day))
+  );
+  const gridPowered = resolveWave38AnomalyGridPowered(state);
+  const blackoutWarning = !gridPowered;
+
+  const monolithLevel = (Math.max(0, Math.min(MONOLITH_MAX_LEVEL, Math.floor(anom.monolith.level))) as
+    | 0
+    | 1
+    | 2
+    | 3);
+  const monolithSpec = MONOLITH_LEVEL_SPECS[monolithLevel];
+  const nextMonolithSpec =
+    monolithLevel < MONOLITH_MAX_LEVEL ? MONOLITH_LEVEL_SPECS[monolithLevel + 1] : null;
+
+  const cells: Wave38ContainmentCellView[] = anom.cells.map((cell, index) => {
+    const metrics = calculateCellContainmentMetrics(anom, cell, { gridPowered });
+    const entitySpec = cell.entityId ? ANOMALY_ENTITY_CATALOG[cell.entityId] : null;
+    return {
+      cellUid: cell.uid,
+      cellLabel: `Cell #${index + 1}`,
+      entityId: cell.entityId,
+      entityName: entitySpec ? entitySpec.name : 'Empty Holding Cell',
+      escapeSeverityLabel: entitySpec
+        ? WAVE38_SEVERITY_LABELS[entitySpec.escapeSeverity]
+        : 'Standby',
+      hp: Math.round(cell.hp),
+      maxHp: Math.round(cell.maxHp),
+      reinforcementLevel: cell.reinforcementLevel,
+      hasHarvester: cell.hasHarvester,
+      hasInhibitor: cell.hasInhibitor,
+      effectiveContainmentStrength: wave38Round1(metrics.effectiveContainmentStrength),
+      requiredContainment: wave38Round1(metrics.requiredContainment),
+      containmentMargin: wave38Round1(
+        metrics.effectiveContainmentStrength - metrics.requiredContainment
+      ),
+      dailyEscapeRiskPct: wave38Round1(metrics.dailyEscapeRiskPct),
+      meanTimeBetweenEscapesDays: wave38Round1(metrics.meanTimeBetweenEscapesDays),
+      expectedBioferritePerDay: wave38Round1(metrics.expectedBioferritePerDay),
+      powerLossSpiked: metrics.powerLossSpiked,
+    };
+  });
+
+  const containedCells = cells.filter((c) => c.entityId !== null);
+  const expectedBioferritePerDay = wave38Round1(
+    cells.reduce((acc, c) => acc + c.expectedBioferritePerDay, 0)
+  );
+  const highestEscapeRiskPct = containedCells.reduce(
+    (max, c) => Math.max(max, c.dailyEscapeRiskPct),
+    0
+  );
+
+  const entityRoster: Wave38AnomalyEntitySummary[] = ANOMALY_ENTITY_IDS.map((entityId) => {
+    const spec = ANOMALY_ENTITY_CATALOG[entityId];
+    const containedCount = cells.filter((c) => c.entityId === entityId).length;
+    return {
+      id: entityId,
+      name: spec.name,
+      minMonolithLevel: spec.minMonolithLevel,
+      unlocked: monolithLevel >= spec.minMonolithLevel,
+      containedCount,
+      escapeSeverityLabel: WAVE38_SEVERITY_LABELS[spec.escapeSeverity],
+      bioferritePerDay: spec.bioferritePerDay,
+      darkResearchPerStudy: spec.darkResearchPerStudy,
+    };
+  });
+
+  const colonyResources = buildWave38ColonyResourceMap(state);
+  const bioferriteStock = wave38Round1(wave38SafeNum(colonyResources.bioferrite, 0));
+  const totalPowerDrawW = Math.round(getTotalAnomalyOdysseyPowerDrawW(anom));
+
+  const blackoutBannerText = blackoutWarning
+    ? containedCells.length > 0
+      ? `Power Blackout Active: Containment fields dropped 55% and Escape Risk spiked +${POWER_LOSS_ESCAPE_SPIKE_PCT}% across ${containedCells.length} occupied ${containedCells.length === 1 ? 'cell' : 'cells'}. Restore grid power immediately.`
+      : `Power Blackout Active: Containment cells and Bioferrite Harvesters are offline (+${POWER_LOSS_ESCAPE_SPIKE_PCT}% escape risk penalty if anomalies are held).`
+    : null;
+
+  const shipSpecs = getGravshipSpecs(anom);
+  const eligibleCrew = buildWave38EligibleCrew(state);
+  const activeExp = anom.gravship.activeExpedition;
+  const onTurnaroundCooldown = effectiveDay < anom.gravship.cooldownUntilDay;
+
+  const modules: Wave38GravshipModuleView[] = GRAVSHIP_MODULE_IDS.map((moduleId) => {
+    const spec = GRAVSHIP_MODULE_CATALOG[moduleId];
+    const tier = Math.max(0, Math.min(GRAVSHIP_MAX_MODULE_TIER, Math.floor(anom.gravship.modules[moduleId] ?? 0)));
+    const activeTierSpec = tier > 0 ? spec.tiers[tier - 1] : spec.tiers[0];
+    return {
+      id: moduleId,
+      name: spec.name,
+      tier,
+      maxTier: GRAVSHIP_MAX_MODULE_TIER,
+      ready: tier >= 1,
+      statusLabel:
+        tier === 0
+          ? 'Not Installed'
+          : tier >= GRAVSHIP_MAX_MODULE_TIER
+            ? `Tier ${tier}/${GRAVSHIP_MAX_MODULE_TIER} (Max)`
+            : `Tier ${tier}/${GRAVSHIP_MAX_MODULE_TIER}`,
+      summary: tier > 0 ? activeTierSpec.summary : `Install Tier 1: ${activeTierSpec.summary}`,
+    };
+  });
+
+  const missingModuleNames = shipSpecs.missingModules.map(
+    (id) => GRAVSHIP_MODULE_CATALOG[id].name
+  );
+
+  const gravshipStatusLabel = activeExp
+    ? `In Flight to ${ODYSSEY_LANDMARK_CATALOG[activeExp.landmarkId].name} (Returns Day ${activeExp.returnDay})`
+    : !shipSpecs.launchReady
+      ? `Berth Incomplete (${GRAVSHIP_MODULE_IDS.length - shipSpecs.missingModules.length}/${GRAVSHIP_MODULE_IDS.length} Modules)`
+      : onTurnaroundCooldown
+        ? `Turnaround Cooldown (Ready Day ${anom.gravship.cooldownUntilDay})`
+        : shipSpecs.hullPct < GRAVSHIP_MIN_LAUNCH_HULL_PCT
+          ? `Hull Critical (${Math.round(shipSpecs.hullPct)}% — Repair Needed)`
+          : 'Launch Ready';
+
+  const availableMeals = Math.floor(wave38SafeNum(colonyResources.meal, 0));
+  const availableMedicine = Math.floor(wave38SafeNum(colonyResources.medicine, 0));
+
+  const landmarks: Wave38OdysseyLandmarkView[] = ODYSSEY_LANDMARK_IDS.map((landmarkId) => {
+    const spec = ODYSSEY_LANDMARK_CATALOG[landmarkId];
+    const tracker = anom.landmarks.find((l) => l.id === landmarkId);
+    const visits = tracker?.visits ?? 0;
+    const cooldownUntilDay = tracker?.cooldownUntilDay ?? 0;
+    const onCooldown = effectiveDay < cooldownUntilDay;
+    const thrustersTier = anom.gravship.modules.thrusters ?? 0;
+    const tripDays = calculateExpeditionTripDays(landmarkId, thrustersTier);
+    const chemfuelCost = wave38Round1(
+      calculateGravshipFuelCost(spec.distanceTiles, Math.max(1, thrustersTier))
+    );
+    const assignedCrewCount = spec.minCrew;
+    const mealsCost = assignedCrewCount * tripDays * GRAVSHIP_MEALS_PER_CREW_PER_DAY;
+    const medicineCost = Math.max(1, Math.ceil(assignedCrewCount / 2));
+
+    let disabledReason: string | null = null;
+    if (!shipSpecs.launchReady) {
+      disabledReason = `Install ${missingModuleNames.join(', ')}`;
+    } else if (activeExp !== null) {
+      disabledReason = `Gravship in flight until Day ${activeExp.returnDay}`;
+    } else if (onTurnaroundCooldown) {
+      disabledReason = `Turnaround cooldown until Day ${anom.gravship.cooldownUntilDay}`;
+    } else if (shipSpecs.hullPct < GRAVSHIP_MIN_LAUNCH_HULL_PCT) {
+      disabledReason = `Hull too low (${Math.round(shipSpecs.hullPct)}% < ${GRAVSHIP_MIN_LAUNCH_HULL_PCT}%)`;
+    } else if (onCooldown) {
+      disabledReason = `Landmark cooldown until Day ${cooldownUntilDay}`;
+    } else if (spec.distanceTiles > shipSpecs.maxRangeTiles) {
+      disabledReason = `Out of range (${spec.distanceTiles} > ${shipSpecs.maxRangeTiles} tiles)`;
+    } else if (spec.minCrew > shipSpecs.maxCrew) {
+      disabledReason = `Upgrade Crew Cabins (need ${spec.minCrew} berths, have ${shipSpecs.maxCrew})`;
+    } else if (eligibleCrew.length < spec.minCrew) {
+      disabledReason = `Need ${spec.minCrew} healthy crew (${eligibleCrew.length} available)`;
+    } else if (anom.gravship.fuelChemfuel + 1e-9 < chemfuelCost) {
+      disabledReason = `Need ${chemfuelCost} Chemfuel in tank (${wave38Round1(anom.gravship.fuelChemfuel)} loaded)`;
+    } else if (availableMeals < mealsCost) {
+      disabledReason = `Need ${mealsCost} Meals (${availableMeals} stocked)`;
+    } else if (availableMedicine < medicineCost) {
+      disabledReason = `Need ${medicineCost} Medicine (${availableMedicine} stocked)`;
+    }
+
+    return {
+      id: landmarkId,
+      name: spec.name,
+      description: spec.description,
+      distanceTiles: spec.distanceTiles,
+      tripDays,
+      minCrew: spec.minCrew,
+      assignedCrewCount,
+      hazardRating: spec.hazardRating,
+      chemfuelCost,
+      mealsCost,
+      medicineCost,
+      costLabel: `${chemfuelCost} Chemfuel, ${mealsCost} Meals, ${medicineCost} Medicine`,
+      salvageLabel: formatWave38ResourceBundle(spec.baseSalvage),
+      bonusDarkResearch: spec.bonusDarkResearch,
+      visits,
+      cooldownUntilDay,
+      onCooldown,
+      lastOutcomeLabel: tracker?.lastOutcome
+        ? WAVE38_OUTCOME_LABELS[tracker.lastOutcome]
+        : null,
+      canLaunch: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const unlockedProjectNames = anom.monolith.unlockedProjects.map(
+    (projId) => DARK_RESEARCH_CATALOG[projId]?.name ?? 'Dark Project'
+  );
+
+  const recentExpeditions = anom.recentExpeditions.slice(-3).reverse().map((rep) => ({
+    id: rep.id,
+    landmarkId: rep.landmarkId,
+    landmarkName: ODYSSEY_LANDMARK_CATALOG[rep.landmarkId]?.name ?? 'Frontier Landmark',
+    outcomeLabel: WAVE38_OUTCOME_LABELS[rep.outcome],
+    returnDay: rep.returnDay,
+    hullDamageTaken: Math.round(rep.hullDamageTaken),
+    darkResearchGained: wave38Round1(rep.darkResearchGained),
+    salvageLabel: formatWave38ResourceBundle(rep.salvage),
+  }));
+
+  return {
+    day: effectiveDay,
+    gridPowered,
+    blackoutWarning,
+    blackoutBannerText,
+    monolith: {
+      level: monolithLevel,
+      maxLevel: MONOLITH_MAX_LEVEL,
+      label: monolithSpec.label,
+      summary: monolithSpec.summary,
+      nextLevelLabel: nextMonolithSpec ? nextMonolithSpec.label : null,
+      ambientVoidPressure: monolithSpec.ambientVoidPressure,
+      darkResearchMultiplier: monolithSpec.darkResearchMultiplier,
+      bioferriteMultiplier: monolithSpec.bioferriteMultiplier,
+      totalStudiesCompleted: anom.monolith.totalStudiesCompleted,
+      totalEscapes: anom.monolith.totalEscapes,
+      unlockedProjectNames,
+    },
+    totals: {
+      bioferriteStock,
+      totalBioferriteHarvested: wave38Round1(anom.monolith.totalBioferriteHarvested),
+      expectedBioferritePerDay,
+      darkResearch: wave38Round1(anom.monolith.darkResearch),
+      totalDarkResearchEarned: wave38Round1(anom.monolith.totalDarkResearchEarned),
+      darkStudyBenches: anom.darkStudyBenches,
+      totalPowerDrawW,
+    },
+    containedCount: containedCells.length,
+    totalCellCount: cells.length,
+    highestEscapeRiskPct,
+    cells,
+    entityRoster,
+    gravship: {
+      launchReady: shipSpecs.launchReady,
+      statusLabel: gravshipStatusLabel,
+      hull: Math.round(anom.gravship.hull),
+      maxHull: Math.round(shipSpecs.maxHull),
+      hullPct: Math.round(shipSpecs.hullPct),
+      fuelChemfuel: wave38Round1(anom.gravship.fuelChemfuel),
+      fuelCapacity: Math.round(shipSpecs.fuelCapacity),
+      maxRangeTiles: shipSpecs.maxRangeTiles,
+      fuelPerTile: shipSpecs.fuelPerTile,
+      maxCrew: shipSpecs.maxCrew,
+      availableCrewCount: eligibleCrew.length,
+      safetyRating: shipSpecs.safetyRating,
+      cooldownUntilDay: anom.gravship.cooldownUntilDay,
+      onTurnaroundCooldown,
+      totalHopsCompleted: anom.gravship.totalHopsCompleted,
+      activeExpedition: activeExp
+        ? {
+            id: activeExp.id,
+            landmarkId: activeExp.landmarkId,
+            landmarkName: ODYSSEY_LANDMARK_CATALOG[activeExp.landmarkId].name,
+            departDay: activeExp.departDay,
+            returnDay: activeExp.returnDay,
+            crewCount: activeExp.crew.length,
+            chemfuelSpent: wave38Round1(activeExp.chemfuelSpent),
+          }
+        : null,
+      modules,
+    },
+    landmarks,
+    recentExpeditions,
+  };
+}
+
+/**
+ * 1-tap paid Gravship Expedition launch action for any of the 5 Odyssey Landmarks.
+ * Strictly deducts real Chemfuel (from Gravship tank) and Meals/Medicine (from colony stockpile)
+ * via launchGravshipExpedition with zero freebies and zero mutation on failure.
+ */
+export function launchWave38OdysseyExpeditionAction(
+  state: GameState,
+  landmarkId: OdysseyLandmarkId
+): Wave38OdysseyLaunchActionResult {
+  const vm = buildWave38AnomalyOdysseyViewModel(state);
+  const landmarkVm = vm.landmarks.find((l) => l.id === landmarkId);
+  if (!landmarkVm) {
+    return { ok: false, summary: 'Unknown Odyssey Landmark.' };
+  }
+  if (!landmarkVm.canLaunch) {
+    return {
+      ok: false,
+      summary: landmarkVm.disabledReason ?? `Cannot launch expedition to ${landmarkVm.name}.`,
+    };
+  }
+
+  const current = readExistingWave38AnomalyOdyssey(state) ?? buildWave38FallbackAnomalyOdyssey(state);
+  const syncedState: AnomalyOdysseyState =
+    current.day === vm.day ? current : { ...current, day: vm.day };
+  const eligibleCrew = buildWave38EligibleCrew(state);
+  const selectedCrew = eligibleCrew.slice(0, landmarkVm.minCrew);
+  const resources = buildWave38ColonyResourceMap(state);
+
+  const res = launchGravshipExpedition(syncedState, {
+    landmarkId,
+    crew: selectedCrew,
+    resources,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      summary: landmarkVm.disabledReason ?? `Cannot launch expedition to ${landmarkVm.name}.`,
+    };
+  }
+
+  saveWave38AnomalyOdysseyState(state, res.state);
+  applyWave38ColonyResourceMap(state, res.resources);
+
+  const summary = `Launched Gravship to ${landmarkVm.name} (${selectedCrew.length} crew, ${res.chemfuelSpent ?? landmarkVm.chemfuelCost} Chemfuel, ${res.mealsSpent ?? landmarkVm.mealsCost} Meals, ${res.medicineSpent ?? landmarkVm.medicineCost} Medicine — returns Day ${res.returnDay ?? vm.day + landmarkVm.tripDays}).`;
+  recordWave38AnomalyOdysseyChronicle(
+    state,
+    'Gravship Expedition Launched',
+    summary,
+    'good'
+  );
+
+  return {
+    ok: true,
+    summary,
+    expeditionId: res.expeditionId,
+    chemfuelSpent: res.chemfuelSpent,
+    mealsSpent: res.mealsSpent,
+    medicineSpent: res.medicineSpent,
+    returnDay: res.returnDay,
+    anomalyOdyssey: res.state,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -6899,6 +7596,27 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   ) => {
     const res = resolveWave35SecessionCrisisAction(state, memberId, method);
     setFederationFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const [anomalyOdysseyFeedback, setAnomalyOdysseyFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const anomalyOdysseyVm = useMemo(
+    () => buildWave38AnomalyOdysseyViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleLaunchOdysseyExpedition = (landmarkId: OdysseyLandmarkId) => {
+    const res = launchWave38OdysseyExpeditionAction(state, landmarkId);
+    setAnomalyOdysseyFeedback({
       tone: res.ok ? 'good' : 'warn',
       text: res.summary,
     });
@@ -8304,6 +9022,387 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           ))}
                         </div>
                       )}
+                    </div>
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 38 TRACK 2: ODYSSEY GRAVSHIP EXPEDITIONS & ANOMALY        */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave38-anomaly-odyssey-panel"
+                    className="rounded-2xl bg-[#131A26] border border-violet-500/45 p-3.5 space-y-3 min-w-0"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-violet-300">
+                          <Rocket className="w-3.5 h-3.5 shrink-0" />
+                          <span>Odyssey Gravship Expeditions &amp; Anomaly Containment</span>
+                        </div>
+                        <h3 className="rim-display text-base sm:text-lg font-bold text-[#F1EDE2] break-words">
+                          Void Monolith &amp; Frontier Gravship Berth
+                        </h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave38-monolith-status"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${
+                            anomalyOdysseyVm.monolith.level >= 2
+                              ? 'bg-violet-950/80 text-violet-200 border-violet-400/55'
+                              : anomalyOdysseyVm.monolith.level === 1
+                                ? 'bg-indigo-950/80 text-indigo-200 border-indigo-400/50'
+                                : 'bg-slate-800/80 text-slate-200 border-slate-600/60'
+                          }`}
+                        >
+                          Void Monolith Level {anomalyOdysseyVm.monolith.level}/{anomalyOdysseyVm.monolith.maxLevel}
+                        </span>
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-xs font-bold border ${
+                            anomalyOdysseyVm.gridPowered
+                              ? 'bg-emerald-950/75 text-emerald-200 border-emerald-500/45'
+                              : 'bg-rose-950/85 text-rose-200 border-rose-500/60'
+                          }`}
+                        >
+                          {anomalyOdysseyVm.gridPowered ? 'Grid Powered' : 'Blackout'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Blackout Warning Banner */}
+                    {anomalyOdysseyVm.blackoutWarning && anomalyOdysseyVm.blackoutBannerText && (
+                      <div
+                        data-testid="wave38-blackout-warning"
+                        role="alert"
+                        className="rounded-xl bg-rose-950/80 border border-rose-400/65 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+                          <p className="text-xs font-bold text-rose-100 break-words">
+                            {anomalyOdysseyVm.blackoutBannerText}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-900/90 text-rose-100 border border-rose-400/50 self-start sm:self-center shrink-0">
+                          +{POWER_LOSS_ESCAPE_SPIKE_PCT}% Escape Risk
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Action Feedback Banner */}
+                    {anomalyOdysseyFeedback && (
+                      <div
+                        data-testid="wave38-anomaly-odyssey-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          anomalyOdysseyFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-500/55 text-emerald-100'
+                            : 'bg-amber-950/75 border-amber-500/55 text-amber-100'
+                        }`}
+                      >
+                        {anomalyOdysseyFeedback.text}
+                      </div>
+                    )}
+
+                    {/* Void Monolith & Bioferrite / Dark Research Totals */}
+                    <div
+                      data-testid="wave38-bioferrite-dark-totals"
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0"
+                    >
+                      <div className="rounded-xl bg-[#192233] border border-violet-500/35 p-3 space-y-1.5 min-w-0">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                          <span className="text-xs font-extrabold text-violet-200 break-words">
+                            {anomalyOdysseyVm.monolith.label}
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                            Studies: {anomalyOdysseyVm.monolith.totalStudiesCompleted}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#B6C5D1] break-words">
+                          {anomalyOdysseyVm.monolith.summary}
+                        </p>
+                        <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-violet-400 transition-all"
+                            style={{
+                              width: `${Math.round(
+                                (anomalyOdysseyVm.monolith.level /
+                                  Math.max(1, anomalyOdysseyVm.monolith.maxLevel)) *
+                                  100
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-300 break-words">
+                          Void Pressure: {anomalyOdysseyVm.monolith.ambientVoidPressure} • Research ×
+                          {anomalyOdysseyVm.monolith.darkResearchMultiplier.toFixed(2)} • Bioferrite ×
+                          {anomalyOdysseyVm.monolith.bioferriteMultiplier.toFixed(2)}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#192233] border border-cyan-500/35 p-3 space-y-1.5 min-w-0">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                          <span className="text-xs font-extrabold uppercase tracking-wider text-cyan-200">
+                            Bioferrite &amp; Dark Research
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                            Draw: {anomalyOdysseyVm.totals.totalPowerDrawW}W
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <div className="rounded-lg bg-[#111826] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[11px] text-slate-400">Bioferrite</div>
+                            <div className="font-extrabold text-amber-200">
+                              {anomalyOdysseyVm.totals.bioferriteStock} Stock
+                            </div>
+                            <div className="text-[11px] text-slate-300 break-words">
+                              {anomalyOdysseyVm.totals.totalBioferriteHarvested} Harvested (+
+                              {anomalyOdysseyVm.totals.expectedBioferritePerDay}/day)
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#111826] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[11px] text-slate-400">Dark Research</div>
+                            <div className="font-extrabold text-violet-200">
+                              {anomalyOdysseyVm.totals.darkResearch} Available
+                            </div>
+                            <div className="text-[11px] text-slate-300 break-words">
+                              {anomalyOdysseyVm.totals.totalDarkResearchEarned} Earned •{' '}
+                              {anomalyOdysseyVm.totals.darkStudyBenches} Benches
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Anomaly Containment Cells & Frontier Entities */}
+                    <div
+                      data-testid="wave38-containment-section"
+                      className="rounded-xl bg-[#101722] border border-violet-500/35 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-violet-200">
+                            <ShieldAlert className="w-4 h-4 shrink-0" />
+                            <span>Anomaly Containment Wing</span>
+                          </div>
+                          <p className="text-xs text-[#9BB3BA] break-words">
+                            Contained: {anomalyOdysseyVm.containedCount} / {anomalyOdysseyVm.totalCellCount}{' '}
+                            Cells • Peak Daily Escape Risk: {anomalyOdysseyVm.highestEscapeRiskPct}%
+                          </p>
+                        </div>
+                      </div>
+
+                      {anomalyOdysseyVm.cells.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                          {anomalyOdysseyVm.cells.map((cell) => (
+                            <div
+                              key={cell.cellUid}
+                              data-testid={`wave38-containment-cell-${cell.cellUid}`}
+                              className={`rounded-xl border p-2.5 space-y-1.5 min-w-0 ${
+                                cell.powerLossSpiked || cell.dailyEscapeRiskPct >= 25
+                                  ? 'bg-rose-950/35 border-rose-500/55'
+                                  : 'bg-[#172131] border-slate-700/80'
+                              }`}
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                                <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                  {cell.cellLabel}: {cell.entityName}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold self-start sm:self-center shrink-0 ${
+                                    cell.powerLossSpiked
+                                      ? 'bg-rose-900/85 text-rose-100 border border-rose-400/50'
+                                      : cell.dailyEscapeRiskPct >= 15
+                                        ? 'bg-amber-950/80 text-amber-200 border border-amber-500/45'
+                                        : 'bg-emerald-950/75 text-emerald-200 border border-emerald-500/40'
+                                  }`}
+                                >
+                                  Escape Risk {cell.dailyEscapeRiskPct}%/day
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-300 break-words">
+                                Containment Strength: {cell.effectiveContainmentStrength} vs Required{' '}
+                                {cell.requiredContainment} • Severity: {cell.escapeSeverityLabel}
+                              </div>
+                              <div className="text-[11px] text-slate-400 break-words">
+                                Hull {cell.hp}/{cell.maxHp} •{' '}
+                                {cell.hasInhibitor ? 'Electric Inhibitor Active' : 'No Inhibitor'} •{' '}
+                                {cell.hasHarvester
+                                  ? `Harvester (+${cell.expectedBioferritePerDay} Bioferrite/day)`
+                                  : 'No Harvester'}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-slate-400 break-words">
+                          No Containment Cells built yet. Awaken the Void Monolith and build powered Containment Cells to study Frontier Anomalies.
+                        </p>
+                      )}
+
+                      {/* 4 Canonical Frontier Anomalies Roster */}
+                      <div
+                        data-testid="wave38-anomaly-roster"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0"
+                      >
+                        {anomalyOdysseyVm.entityRoster.map((ent) => (
+                          <div
+                            key={ent.id}
+                            className="rounded-lg bg-[#151E2C] border border-slate-700/70 px-2.5 py-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] min-w-0"
+                          >
+                            <span className="font-bold text-[#F1EDE2] break-words">
+                              {ent.name} (Level {ent.minMonolithLevel}+ • {ent.escapeSeverityLabel})
+                            </span>
+                            <span className="text-slate-300 shrink-0">
+                              Held: {ent.containedCount} • +{ent.bioferritePerDay} Bioferrite/d
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Modular Gravship Tier Readiness */}
+                    <div
+                      data-testid="wave38-gravship-section"
+                      className="rounded-xl bg-[#101722] border border-sky-500/35 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-sky-200">
+                            <Plane className="w-4 h-4 shrink-0" />
+                            <span>Modular Gravship Readiness</span>
+                          </div>
+                          <p className="text-xs text-[#9BB3BA] break-words">
+                            Hull: {anomalyOdysseyVm.gravship.hull}/{anomalyOdysseyVm.gravship.maxHull} (
+                            {anomalyOdysseyVm.gravship.hullPct}%) • Fuel:{' '}
+                            {anomalyOdysseyVm.gravship.fuelChemfuel}/
+                            {anomalyOdysseyVm.gravship.fuelCapacity} Chemfuel • Range:{' '}
+                            {anomalyOdysseyVm.gravship.maxRangeTiles} tiles • Crew Berths:{' '}
+                            {anomalyOdysseyVm.gravship.availableCrewCount} ready /{' '}
+                            {anomalyOdysseyVm.gravship.maxCrew} max
+                          </p>
+                        </div>
+                        <span
+                          data-testid="wave38-gravship-status"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border self-start sm:self-center shrink-0 ${
+                            anomalyOdysseyVm.gravship.activeExpedition
+                              ? 'bg-amber-950/80 text-amber-200 border-amber-400/50'
+                              : anomalyOdysseyVm.gravship.launchReady
+                                ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                : 'bg-slate-800/80 text-slate-300 border-slate-600/60'
+                          }`}
+                        >
+                          {anomalyOdysseyVm.gravship.statusLabel}
+                        </span>
+                      </div>
+
+                      {anomalyOdysseyVm.gravship.activeExpedition && (
+                        <div
+                          data-testid="wave38-active-expedition"
+                          className="rounded-lg bg-sky-950/60 border border-sky-400/45 px-3 py-2 text-xs text-sky-100 break-words"
+                        >
+                          Active Hop: {anomalyOdysseyVm.gravship.activeExpedition.landmarkName} —{' '}
+                          {anomalyOdysseyVm.gravship.activeExpedition.crewCount} Crew,{' '}
+                          {anomalyOdysseyVm.gravship.activeExpedition.chemfuelSpent} Chemfuel burned
+                          (Returns Day {anomalyOdysseyVm.gravship.activeExpedition.returnDay})
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                        {anomalyOdysseyVm.gravship.modules.map((mod) => (
+                          <div
+                            key={mod.id}
+                            data-testid={`wave38-gravship-module-${mod.id}`}
+                            className="rounded-lg bg-[#162030] border border-slate-700/80 p-2.5 space-y-1 min-w-0"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                              <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                {mod.name}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-bold self-start sm:self-center shrink-0 ${
+                                  mod.ready
+                                    ? 'bg-sky-950/80 text-sky-200 border border-sky-400/45'
+                                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                                }`}
+                              >
+                                {mod.statusLabel}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-300 break-words">{mod.summary}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 5 Odyssey Frontier Landmarks with 1-Tap Paid Launch Actions */}
+                    <div
+                      data-testid="wave38-landmarks-section"
+                      className="rounded-xl bg-[#101722] border border-amber-500/35 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                            <Compass className="w-4 h-4 shrink-0" />
+                            <span>Odyssey Frontier Landmarks (5 Destinations)</span>
+                          </div>
+                          <p className="text-xs text-[#9BB3BA] break-words">
+                            Safety Rating: {anomalyOdysseyVm.gravship.safetyRating} • Completed Hops:{' '}
+                            {anomalyOdysseyVm.gravship.totalHopsCompleted}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 min-w-0">
+                        {anomalyOdysseyVm.landmarks.map((lm) => (
+                          <div
+                            key={lm.id}
+                            data-testid={`wave38-landmark-card-${lm.id}`}
+                            className="rounded-xl bg-[#162030] border border-slate-700/80 p-3 space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                              <div className="min-w-0">
+                                <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                  {lm.name}
+                                </div>
+                                <div className="text-[11px] text-slate-300 break-words">
+                                  {lm.distanceTiles} tiles • {lm.tripDays}d round-trip • Min{' '}
+                                  {lm.minCrew} Crew • Hazard {lm.hazardRating}
+                                  {lm.visits > 0
+                                    ? ` • Visits: ${lm.visits}${lm.lastOutcomeLabel ? ` (${lm.lastOutcomeLabel})` : ''}`
+                                    : ''}
+                                </div>
+                              </div>
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/75 text-amber-200 border border-amber-500/40 self-start sm:self-center shrink-0">
+                                Cost: {lm.costLabel}
+                              </span>
+                            </div>
+
+                            <p className="text-[11px] text-slate-300 break-words">
+                              {lm.description}
+                            </p>
+                            <div className="text-[11px] text-emerald-200/90 break-words">
+                              Salvage: {lm.salvageLabel}
+                              {lm.bonusDarkResearch > 0
+                                ? ` • +${lm.bonusDarkResearch} Dark Research`
+                                : ''}
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`wave38-launch-landmark-${lm.id}`}
+                              disabled={!lm.canLaunch}
+                              title={lm.disabledReason ?? undefined}
+                              onClick={() => handleLaunchOdysseyExpedition(lm.id)}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-violet-900/80 hover:bg-violet-800/90 border border-violet-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Launch Gravship to {lm.name}</span>
+                              {lm.disabledReason && (
+                                <span className="text-[11px] font-semibold">
+                                  {lm.disabledReason}
+                                </span>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </section>
                 </>

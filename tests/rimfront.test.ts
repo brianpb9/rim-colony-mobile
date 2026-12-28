@@ -237,6 +237,10 @@ import { runWave37LiveCommsPodsBridgeTests } from './wave37LiveCommsPodsBridge.t
 import { runWave37OrbitalPodsUiTests } from './wave37OrbitalPodsUi.test';
 import { runWave37OrbitalPods25dTests } from './wave37OrbitalPods25d.test';
 import { runWave37AnomalyOdysseyTests } from './wave37AnomalyOdyssey.test';
+import { runWave38LiveAnomOdysBridgeTests } from './wave38LiveAnomOdysBridge.test';
+import { runWave38AnomOdysWorldUiTests } from './wave38AnomOdysWorldUi.test';
+import { runWave38AnomOdys25dTests } from './wave38AnomOdys25d.test';
+import { runWave38LlmOrbitalAnomTests } from './wave38LlmOrbitalAnom.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6062,6 +6066,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 285 (Wave 37 Orbital Trade Ships, Comms Console & Transport Pods UI in ResearchTradeModal — >=44px, Zero Arbitrage & Suite 232 Clean)',fn:async()=>{const r=runWave37OrbitalPodsUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 286 (Wave 37 2.5D Comms Console Dish, Orbital Trade Beacon Radius-7 & Pod Launcher Launch Streak in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave37OrbitalPods25dTests();if(r.failed>0)throw new Error(`Wave 37 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 37 2.5D Comms Console, Orbital Beacon & Pod Launcher verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 287 (Wave 37 RimWorld Anomaly Void Monolith/Containment & Odyssey Modular Gravship 5 Landmarks — Zero Freebies & <4KB Save)',fn:async()=>{const r=await runWave37AnomalyOdysseyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 288 (Wave 38 Live Anomaly Void Monolith/Containment & Odyssey Gravship Bridge — Day 12+ Escape Checks, <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave38LiveAnomOdysBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 289 (Wave 38 Odyssey Gravship Expeditions & Anomaly Containment UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave38AnomOdysWorldUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 290 (Wave 38 2.5D Void Monolith, Containment Cells/Bioferrite Harvester & Modular Gravship Pad in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave38AnomOdys25dTests();if(r.failed>0)throw new Error(`Wave 38 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 38 2.5D Void Monolith, Containment Cells & Modular Gravship verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 291 (Wave 38 Leader LLM Orbital/Pods & Anomaly/Gravship Directives — launch_transport_pod, launch_gravship_expedition & reinforce_containment)',fn:async()=>{const r=await runWave38LlmOrbitalAnomTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

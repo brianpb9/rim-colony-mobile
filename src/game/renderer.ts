@@ -1795,6 +1795,48 @@ function drawStructure(
       tileX: tile.x,
       tileY: tile.y,
     });
+  } else if (isWave38AnomOdysType(rawStructType)) {
+    const meta = s as unknown as {
+      powered?: boolean;
+      monolithLevel?: number;
+      entityId?: string | null;
+      hasHarvester?: boolean;
+      hasInhibitor?: boolean;
+      reinforcementLevel?: number;
+      blackoutDanger?: boolean;
+      escapeRiskPct?: number;
+      agitation?: number;
+      gravcoreTier?: number;
+      thrustersTier?: number;
+      chemfuelTankTier?: number;
+      crewCabinsTier?: number;
+      hullPct?: number;
+      expeditionActive?: boolean;
+      launchReady?: boolean;
+    };
+    drawWave38AnomOdysSprite(ctx, rawStructType, px, py, {
+      powered: typeof meta.powered === 'boolean' ? meta.powered : powered,
+      monolithLevel: typeof meta.monolithLevel === 'number' ? meta.monolithLevel : undefined,
+      entityId: typeof meta.entityId === 'string' || meta.entityId === null ? meta.entityId : undefined,
+      hasHarvester: typeof meta.hasHarvester === 'boolean' ? meta.hasHarvester : undefined,
+      hasInhibitor: typeof meta.hasInhibitor === 'boolean' ? meta.hasInhibitor : undefined,
+      reinforcementLevel: typeof meta.reinforcementLevel === 'number' ? meta.reinforcementLevel : undefined,
+      blackoutDanger: typeof meta.blackoutDanger === 'boolean' ? meta.blackoutDanger : undefined,
+      escapeRiskPct: typeof meta.escapeRiskPct === 'number' ? meta.escapeRiskPct : undefined,
+      agitation: typeof meta.agitation === 'number' ? meta.agitation : undefined,
+      gravcoreTier: typeof meta.gravcoreTier === 'number' ? meta.gravcoreTier : undefined,
+      thrustersTier: typeof meta.thrustersTier === 'number' ? meta.thrustersTier : undefined,
+      chemfuelTankTier: typeof meta.chemfuelTankTier === 'number' ? meta.chemfuelTankTier : undefined,
+      crewCabinsTier: typeof meta.crewCabinsTier === 'number' ? meta.crewCabinsTier : undefined,
+      hullPct: typeof meta.hullPct === 'number' ? meta.hullPct : undefined,
+      expeditionActive: typeof meta.expeditionActive === 'boolean' ? meta.expeditionActive : undefined,
+      launchReady: typeof meta.launchReady === 'boolean' ? meta.launchReady : undefined,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tile.x,
+      tileY: tile.y,
+    });
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -9744,6 +9786,8 @@ export function renderGame(
   drawLiveStructuresTemp(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
   // Wave 37: Passive 2.5D Comms Console, Orbital Trade Beacon & Transport Pods hook (draws nothing on empty state)
   drawLiveCommsOrbitalPods(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
+  // Wave 38: Passive 2.5D Anomaly & Odyssey Gravship hook (draws nothing on empty state)
+  drawLiveAnomalyOdyssey(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -25427,6 +25471,962 @@ export function drawLiveCommsOrbitalPods(
     });
   }
 }
+
+// ============================================================================
+// WAVE 38 TRACK 3: RimWorld Anomaly & Odyssey Gravship 2.5D Sprites
+// ============================================================================
+// Pure deterministic 2.5D canvas sprites for:
+//  - void_monolith: obsidian archotech obelisk + pulsing violet/indigo Level 0->3 runes
+//  - containment_cell: reinforced steel cage + glowing containment field + optional
+//    bioferrite siphon & contained anomaly silhouette, flickering red on blackout escape danger
+//  - bioferrite_harvester: industrial bioferrite siphon & pressurized collector vial,
+//    flickering red on blackout escape danger
+//  - gravship_pad: reinforced launch pad + Modular Odyssey Gravship (sleek swept hull +
+//    blue gravcore glow + twin thrusters + hover aura, or recall beacon pad while away)
+// Strictly deterministic (time + tileHash), 0 NaN draw args, lowPerf-culled,
+// reducedMotion-safe, and Suite-203 color-safe.
+
+export const WAVE38_ANOM_ODYS_IDS = [
+  'void_monolith',
+  'containment_cell',
+  'bioferrite_harvester',
+  'gravship_pad',
+] as const;
+
+export type Wave38AnomOdysId = (typeof WAVE38_ANOM_ODYS_IDS)[number];
+
+const WAVE38_ANOM_ODYS_SET = new Set<string>(WAVE38_ANOM_ODYS_IDS);
+
+export function isWave38AnomOdysType(kind: unknown): kind is Wave38AnomOdysId {
+  return typeof kind === 'string' && WAVE38_ANOM_ODYS_SET.has(kind);
+}
+
+export interface Wave38AnomOdysDrawOptions {
+  powered?: boolean;
+  monolithLevel?: number;
+  entityId?: string | null;
+  hasHarvester?: boolean;
+  hasInhibitor?: boolean;
+  reinforcementLevel?: number;
+  blackoutDanger?: boolean;
+  escapeRiskPct?: number;
+  agitation?: number;
+  gravcoreTier?: number;
+  thrustersTier?: number;
+  chemfuelTankTier?: number;
+  crewCabinsTier?: number;
+  hullPct?: number;
+  expeditionActive?: boolean;
+  launchReady?: boolean;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  tileX?: number;
+  tileY?: number;
+}
+
+/**
+ * Draws a compact 2.5D silhouette of a contained Frontier Anomaly inside a containment cell.
+ */
+function drawContainedAnomalyEntity25d(
+  ctx: CanvasRenderingContext2D,
+  entityId: string,
+  cx: number,
+  cy: number,
+  animT: number,
+  seed: number,
+  danger: boolean
+): void {
+  const bob = Math.sin(animT * (danger ? 6.5 : 2.6) + seed * Math.PI * 2) * (danger ? 1.4 : 0.7);
+  ctx.save();
+  ctx.translate(cx, cy + bob);
+
+  if (entityId === 'sightstealer') {
+    // Translucent phase-cloaked stalker silhouette with glowing eyes
+    ctx.fillStyle = danger ? '#7f1d1d' : '#312e81';
+    ctx.beginPath();
+    ctx.ellipse(0, 0.5, 4.2, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = danger ? '#f87171' : '#c084fc';
+    ctx.beginPath();
+    ctx.arc(-1.5, -1.2, 1.0, 0, Math.PI * 2);
+    ctx.arc(1.5, -1.2, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (entityId === 'shambler_pack') {
+    // Clustered void-dust husks
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.arc(-2.1, 1.2, 2.5, 0, Math.PI * 2);
+    ctx.arc(2.1, 1.0, 2.5, 0, Math.PI * 2);
+    ctx.arc(0, -1.5, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = danger ? '#ef4444' : '#a855f7';
+    ctx.beginPath();
+    ctx.arc(0, -1.6, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (entityId === 'metalhorror') {
+    // Bladed silver-dark archotech parasite
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.moveTo(0, -5.6);
+    ctx.lineTo(4.6, 0);
+    ctx.lineTo(2.4, 4.8);
+    ctx.lineTo(-2.4, 4.8);
+    ctx.lineTo(-4.6, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = danger ? '#ef4444' : '#cbd5e1';
+    ctx.lineWidth = 1.05;
+    ctx.stroke();
+    ctx.fillStyle = danger ? '#f87171' : '#f43f5e';
+    ctx.beginPath();
+    ctx.arc(0, -0.5, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // obelisk_shard or generic void entity: floating crystalline shard
+    ctx.fillStyle = '#1e1b4b';
+    ctx.beginPath();
+    ctx.moveTo(0, -5.8);
+    ctx.lineTo(3.6, 0.4);
+    ctx.lineTo(0, 5.2);
+    ctx.lineTo(-3.6, 0.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = danger ? '#f87171' : '#a855f7';
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D RimWorld Anomaly or Odyssey Gravship sprite at top-left pixel
+ * coordinates `(px, py)` for a `TILE_SIZE` tile.
+ * Strictly deterministic (time + tileHash), NaN-safe, lowPerf-culled, and Suite-203 color-safe.
+ */
+export function drawWave38AnomOdysSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave38AnomOdysId,
+  px: number,
+  py: number,
+  opts?: Wave38AnomOdysDrawOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const powered = opts?.powered ?? true;
+  const monolithLevel = Math.max(0, Math.min(3, Math.floor(finiteOr(opts?.monolithLevel ?? 0, 0))));
+  const entityId = typeof opts?.entityId === 'string' && opts.entityId.length > 0 ? opts.entityId : null;
+  const hasHarvester = Boolean(opts?.hasHarvester);
+  const hasInhibitor = Boolean(opts?.hasInhibitor);
+  const reinforcementLevel = Math.max(0, Math.min(2, Math.floor(finiteOr(opts?.reinforcementLevel ?? 0, 0))));
+  const escapeRiskPct = Math.max(0, Math.min(100, finiteOr(opts?.escapeRiskPct ?? 0, 0)));
+  const agitation = Math.max(0, Math.min(100, finiteOr(opts?.agitation ?? 0, 0)));
+  const blackoutDanger =
+    Boolean(opts?.blackoutDanger) ||
+    (!powered && (entityId !== null || kind === 'bioferrite_harvester')) ||
+    escapeRiskPct >= 40 ||
+    agitation >= 60;
+
+  const gravcoreTier = Math.max(0, Math.min(3, Math.floor(finiteOr(opts?.gravcoreTier ?? 1, 1))));
+  const thrustersTier = Math.max(0, Math.min(3, Math.floor(finiteOr(opts?.thrustersTier ?? 1, 1))));
+  const chemfuelTankTier = Math.max(0, Math.min(3, Math.floor(finiteOr(opts?.chemfuelTankTier ?? 1, 1))));
+  const crewCabinsTier = Math.max(0, Math.min(3, Math.floor(finiteOr(opts?.crewCabinsTier ?? 1, 1))));
+  const hullPct = Math.max(0, Math.min(100, finiteOr(opts?.hullPct ?? 100, 100)));
+  const expeditionActive = Boolean(opts?.expeditionActive);
+  const launchReady = opts?.launchReady ?? (gravcoreTier >= 1 && thrustersTier >= 1);
+
+  const tx = finiteOr(opts?.tileX ?? Math.round(px / TILE_SIZE), 0);
+  const ty = finiteOr(opts?.tileY ?? Math.round(py / TILE_SIZE), 0);
+  const seed = tileHash(tx, ty);
+
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  switch (kind) {
+    case 'void_monolith': {
+      const pulse = 0.5 + 0.5 * Math.sin(animT * (2.2 + monolithLevel * 0.9) + seed * Math.PI * 2);
+
+      // Pulsing violet/indigo void aura for awakened levels 1..3 (culled in lowPerf)
+      if (monolithLevel > 0 && !lowPerf) {
+        const auraR = 13 + monolithLevel * 4.2 + pulse * (2.2 + monolithLevel * 1.1);
+        const aura = ctx.createRadialGradient(cx, cy - 3, 2, cx, cy - 3, auraR);
+        if (monolithLevel >= 3) {
+          aura.addColorStop(0, `rgba(192, 132, 252, ${(0.42 + pulse * 0.24).toFixed(3)})`);
+          aura.addColorStop(0.5, `rgba(139, 92, 246, ${(0.24 + pulse * 0.14).toFixed(3)})`);
+          aura.addColorStop(1, 'rgba(99, 102, 241, 0)');
+        } else if (monolithLevel === 2) {
+          aura.addColorStop(0, `rgba(139, 92, 246, ${(0.34 + pulse * 0.20).toFixed(3)})`);
+          aura.addColorStop(0.6, 'rgba(99, 102, 241, 0.16)');
+          aura.addColorStop(1, 'rgba(99, 102, 241, 0)');
+        } else {
+          aura.addColorStop(0, `rgba(99, 102, 241, ${(0.24 + pulse * 0.14).toFixed(3)})`);
+          aura.addColorStop(1, 'rgba(99, 102, 241, 0)');
+        }
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy - 3, auraR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 4.2, 11.5, 4.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Stepped basalt plinth base
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.roundRect(px + 5.0, py + TILE_SIZE - 11.0, TILE_SIZE - 10.0, 6.5, 1.8);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 7.2, py + TILE_SIZE - 13.0, TILE_SIZE - 14.4, 2.8);
+
+      // Tall jagged obsidian obelisk shaft (2.5D left/right faceted planes)
+      const tipY = py - 5.5 - monolithLevel * 1.4;
+      const baseY = py + TILE_SIZE - 12.2;
+
+      // Left obsidian face
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.moveTo(cx, tipY);
+      ctx.lineTo(cx - 7.4, baseY);
+      ctx.lineTo(cx, baseY + 1.4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Right obsidian bevel face
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.moveTo(cx, tipY);
+      ctx.lineTo(cx + 7.4, baseY);
+      ctx.lineTo(cx, baseY + 1.4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Crisp obsidian edge highlight
+      ctx.strokeStyle = monolithLevel > 0 ? '#6366f1' : '#475569';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(cx, tipY);
+      ctx.lineTo(cx - 7.4, baseY);
+      ctx.lineTo(cx, baseY + 1.4);
+      ctx.lineTo(cx + 7.4, baseY);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Etched void runes (Level 0 dormant slate-indigo -> Level 1..3 pulsing violet/indigo)
+      const runeColor =
+        monolithLevel === 0
+          ? '#312e81'
+          : monolithLevel === 1
+            ? '#6366f1'
+            : monolithLevel === 2
+              ? '#8b5cf6'
+              : '#c084fc';
+      const runeCoreColor =
+        monolithLevel === 0
+          ? '#475569'
+          : monolithLevel === 1
+            ? '#8b5cf6'
+            : monolithLevel === 2
+              ? '#a855f7'
+              : '#e879f9';
+
+      ctx.strokeStyle = runeColor;
+      ctx.lineWidth = monolithLevel > 0 ? 1.45 : 1.0;
+      ctx.globalAlpha = monolithLevel > 0 ? 0.65 + pulse * 0.35 : 0.72;
+
+      // Central spine rune channel
+      ctx.beginPath();
+      ctx.moveTo(cx, tipY + 6.5);
+      ctx.lineTo(cx, baseY - 3.0);
+      ctx.stroke();
+
+      // Tiered diamond/chevron glyphs matching level 0..3
+      const glyphCount = Math.max(1, monolithLevel);
+      for (let g = 0; g < glyphCount; g++) {
+        const gy = tipY + 10.5 + g * 5.8;
+        const gw = 2.6 + g * 0.6;
+        ctx.beginPath();
+        ctx.moveTo(cx, gy - 2.3);
+        ctx.lineTo(cx + gw, gy);
+        ctx.lineTo(cx, gy + 2.3);
+        ctx.lineTo(cx - gw, gy);
+        ctx.closePath();
+        ctx.stroke();
+
+        ctx.fillStyle = runeCoreColor;
+        ctx.beginPath();
+        ctx.arc(cx, gy, monolithLevel >= 3 ? 1.45 : 1.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Level 2 & 3 orbiting void shards + Level 3 crown rift (culled in lowPerf)
+      if (monolithLevel >= 2 && !lowPerf) {
+        const shardCount = monolithLevel >= 3 ? 3 : 2;
+        for (let s = 0; s < shardCount; s++) {
+          const ang = animT * (1.4 + monolithLevel * 0.35) + seed * 6.28 + (s * Math.PI * 2) / shardCount;
+          const sx = cx + Math.cos(ang) * (9.2 + monolithLevel * 1.1);
+          const sy = cy - 4.0 + Math.sin(ang) * 4.0;
+          ctx.fillStyle = monolithLevel >= 3 ? '#e879f9' : '#a855f7';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 1.55, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (monolithLevel >= 3) {
+        // Void Ascendant crown singularity glow
+        ctx.fillStyle = '#e879f9';
+        ctx.beginPath();
+        ctx.arc(cx, tipY + 1.2, 2.2 + pulse * 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'containment_cell': {
+      const flickerWave = Math.sin(animT * 11.5 + seed * Math.PI * 2);
+      const dangerFlickerOn = blackoutDanger && (reducedMotion || flickerWave >= -0.25);
+      const fieldPulse = 0.5 + 0.5 * Math.sin(animT * 3.6 + seed * Math.PI * 2);
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+      ctx.beginPath();
+      ctx.roundRect(px + 2.0, py + TILE_SIZE - 6.0, TILE_SIZE - 4.0, 5.2, 2.0);
+      ctx.fill();
+
+      // Reinforced steel holding platform base
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 3.0, py + 4.0, TILE_SIZE - 6.0, TILE_SIZE - 8.5, 2.4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner dark containment floor recess
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 6.0, py + 7.0, TILE_SIZE - 12.0, TILE_SIZE - 14.5);
+
+      // Containment floor shackle ring
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7.0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Contained entity silhouette (when occupied)
+      if (entityId) {
+        drawContainedAnomalyEntity25d(ctx, entityId, cx, cy, animT, seed, blackoutDanger);
+      }
+
+      // Reinforced vertical steel cage bars
+      ctx.strokeStyle = reinforcementLevel >= 1 ? '#cbd5e1' : '#94a3b8';
+      ctx.lineWidth = reinforcementLevel >= 2 ? 1.85 : 1.35;
+      for (let b = 0; b < 4; b++) {
+        const bx = px + 8.0 + b * 5.3;
+        ctx.beginPath();
+        ctx.moveTo(bx, py + 5.8);
+        ctx.lineTo(bx, py + TILE_SIZE - 8.2);
+        ctx.stroke();
+      }
+
+      // Horizontal steel crossbar & corner reinforcement pylons
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(px + 5.0, py + 5.0, TILE_SIZE - 10.0, 2.4);
+      ctx.fillRect(px + 5.0, py + TILE_SIZE - 9.8, TILE_SIZE - 10.0, 2.4);
+
+      const pylonColor = reinforcementLevel >= 2 ? '#e2e8f0' : '#94a3b8';
+      ctx.fillStyle = pylonColor;
+      for (const [kx, ky] of [
+        [px + 5.2, py + 5.8],
+        [px + TILE_SIZE - 5.2, py + 5.8],
+        [px + 5.2, py + TILE_SIZE - 9.0],
+        [px + TILE_SIZE - 5.2, py + TILE_SIZE - 9.0],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(kx, ky, reinforcementLevel >= 1 ? 2.1 : 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Glowing containment field (cyan/sky when powered & safe; flickering red on blackout escape danger)
+      if (blackoutDanger) {
+        if (!lowPerf && dangerFlickerOn) {
+          const alarmGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 15.5);
+          alarmGrad.addColorStop(0, 'rgba(239, 68, 68, 0.34)');
+          alarmGrad.addColorStop(0.65, 'rgba(248, 113, 113, 0.16)');
+          alarmGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+          ctx.fillStyle = alarmGrad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 15.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = dangerFlickerOn ? '#ef4444' : '#b91c1c';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, 10.2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Flickering red alarm strobe LED
+        ctx.fillStyle = dangerFlickerOn ? '#f87171' : '#ef4444';
+        ctx.beginPath();
+        ctx.arc(px + TILE_SIZE - 6.5, py + 6.5, dangerFlickerOn ? 2.2 : 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (powered) {
+        if (!lowPerf) {
+          const fieldGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 13.5 + fieldPulse * 2.0);
+          fieldGrad.addColorStop(0, `rgba(56, 189, 248, ${(0.18 + fieldPulse * 0.12).toFixed(3)})`);
+          fieldGrad.addColorStop(0.7, 'rgba(34, 211, 238, 0.10)');
+          fieldGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+          ctx.fillStyle = fieldGrad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 13.5 + fieldPulse * 2.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = hasInhibitor ? '#38bdf8' : '#22d3ee';
+        ctx.lineWidth = hasInhibitor ? 1.65 : 1.25;
+        ctx.globalAlpha = 0.62 + fieldPulse * 0.30;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 9.8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        // Safe powered emerald-teal status LED
+        ctx.fillStyle = '#10b981';
+        ctx.beginPath();
+        ctx.arc(px + TILE_SIZE - 6.5, py + 6.5, 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Unpowered empty cell: amber standby LED
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(px + TILE_SIZE - 6.5, py + 6.5, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Attached Bioferrite Harvester siphon conduit on right flank
+      if (hasHarvester) {
+        ctx.fillStyle = '#475569';
+        ctx.fillRect(px + TILE_SIZE - 5.2, py + 11.0, 3.8, 10.5);
+        ctx.fillStyle = blackoutDanger ? '#ef4444' : powered ? '#a855f7' : '#64748b';
+        ctx.fillRect(px + TILE_SIZE - 4.4, py + 12.2, 2.2, 8.0);
+        if (powered && !blackoutDanger) {
+          ctx.fillStyle = '#f43f5e';
+          ctx.beginPath();
+          ctx.arc(px + TILE_SIZE - 3.3, py + 14.0 + fieldPulse * 4.0, 1.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      break;
+    }
+
+    case 'bioferrite_harvester': {
+      const pulse = 0.5 + 0.5 * Math.sin(animT * 4.2 + seed * Math.PI * 2);
+      const flickerWave = Math.sin(animT * 11.5 + seed * Math.PI * 2);
+      const dangerFlickerOn = blackoutDanger && (reducedMotion || flickerWave >= -0.25);
+
+      // Ground contact shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+      ctx.beginPath();
+      ctx.roundRect(px + 3.0, py + TILE_SIZE - 6.0, TILE_SIZE - 6.0, 5.0, 2.0);
+      ctx.fill();
+
+      // Heavy industrial steel housing
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 4.0, py + 6.0, TILE_SIZE - 8.0, TILE_SIZE - 11.0, 2.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // Top manifold cap
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(px + 6.0, py + 7.2, TILE_SIZE - 12.0, 4.0);
+
+      // Pressurized central bioferrite siphon chamber
+      ctx.fillStyle = '#1e1b4b';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.roundRect(px + 10.5, py + 10.5, 11.0, 14.0, 2.6);
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing bioferrite liquid column inside chamber
+      const fillH = powered && !blackoutDanger ? 8.0 + pulse * 3.4 : 5.5;
+      ctx.fillStyle = blackoutDanger ? (dangerFlickerOn ? '#ef4444' : '#b91c1c') : '#a855f7';
+      ctx.fillRect(px + 12.0, py + 23.2 - fillH, 8.0, fillH);
+
+      if (powered && !blackoutDanger) {
+        ctx.fillStyle = '#f43f5e';
+        ctx.fillRect(px + 13.0, py + 23.2 - fillH, 6.0, 2.2);
+        // Specular vial highlight
+        ctx.fillStyle = '#c084fc';
+        ctx.fillRect(px + 12.6, py + 12.0, 1.5, 10.0);
+      }
+
+      // Twin lateral siphon conduits
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(px + 5.5, py + 17.5);
+      ctx.lineTo(px + 10.5, py + 17.5);
+      ctx.moveTo(px + 21.5, py + 17.5);
+      ctx.lineTo(px + TILE_SIZE - 5.5, py + 17.5);
+      ctx.stroke();
+
+      // Active siphon flow aura or blackout danger red flicker
+      if (blackoutDanger) {
+        if (!lowPerf && dangerFlickerOn) {
+          const warnGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 14.0);
+          warnGrad.addColorStop(0, 'rgba(239, 68, 68, 0.36)');
+          warnGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+          ctx.fillStyle = warnGrad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 14.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = dangerFlickerOn ? '#f87171' : '#ef4444';
+        ctx.beginPath();
+        ctx.arc(cx, py + 8.8, dangerFlickerOn ? 2.1 : 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (powered) {
+        if (!lowPerf) {
+          const glow = ctx.createRadialGradient(cx, cy + 1, 2, cx, cy + 1, 12.5 + pulse * 2.5);
+          glow.addColorStop(0, `rgba(168, 85, 247, ${(0.28 + pulse * 0.16).toFixed(3)})`);
+          glow.addColorStop(0.6, 'rgba(244, 63, 94, 0.14)');
+          glow.addColorStop(1, 'rgba(168, 85, 247, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(cx, cy + 1, 12.5 + pulse * 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(cx, py + 8.8, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(cx, py + 8.8, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'gravship_pad': {
+      const pulse = 0.5 + 0.5 * Math.sin(animT * 3.0 + seed * Math.PI * 2);
+      const hoverBob = !expeditionActive && powered ? Math.sin(animT * 2.4 + seed * Math.PI * 2) * 1.4 : 0;
+
+      // Ground contact shadow beneath gravship launch pad
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+      ctx.beginPath();
+      ctx.roundRect(px - 2.0, py + TILE_SIZE - 5.5, TILE_SIZE + 4.0, 5.5, 2.2);
+      ctx.fill();
+
+      // Reinforced octagonal-style grav-launch pad deck
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.roundRect(px - 1.0, py + 2.0, TILE_SIZE + 2.0, TILE_SIZE - 4.0, 3.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner dark alloy deck plate
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5.0, TILE_SIZE - 11.0, 2.4);
+      ctx.fill();
+
+      // Pad hazard docking chevrons (amber)
+      ctx.fillStyle = '#f59e0b';
+      for (let i = 0; i < 4; i++) {
+        ctx.fillRect(px + 4.2 + i * 6.4, py + TILE_SIZE - 5.0, 3.6, 1.8);
+      }
+
+      if (expeditionActive) {
+        // Away on Odyssey expedition: pulsing blue recall beacon rings on empty pad
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, 8.5 + pulse * 2.0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = '#0ea5e9';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.8 + pulse * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      // Hover aura beneath the docked Modular Gravship (culled in lowPerf)
+      if (powered && gravcoreTier >= 1 && !lowPerf) {
+        const auraR = 13.5 + gravcoreTier * 2.2 + pulse * 2.6;
+        const hoverGrad = ctx.createRadialGradient(cx, cy + 2.5, 2.5, cx, cy + 2.5, auraR);
+        hoverGrad.addColorStop(0, `rgba(56, 189, 248, ${(0.34 + pulse * 0.20).toFixed(3)})`);
+        hoverGrad.addColorStop(0.55, 'rgba(14, 165, 233, 0.18)');
+        hoverGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = hoverGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 2.5, auraR, auraR * 0.65, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp anti-grav hover ring
+        ctx.strokeStyle = '#38bdf8';
+        ctx.globalAlpha = 0.45 + pulse * 0.35;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 4.5, 12.2 + pulse * 1.4, 6.2 + pulse * 0.7, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      // Modular Gravship vessel (hovering slightly above pad)
+      const sy = cy - 2.0 + hoverBob;
+
+      // Twin rear thruster pods + glowing exhaust cones
+      const thrusterLen = 3.5 + thrustersTier * 1.8 + pulse * 1.4;
+      for (const side of [-1, 1]) {
+        const txPod = cx + side * 7.2;
+        ctx.fillStyle = '#475569';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.roundRect(txPod - 2.4, sy + 2.2, 4.8, 6.8, 1.4);
+        ctx.fill();
+        ctx.stroke();
+
+        // Thruster exhaust glow when powered & thrusters installed
+        if (powered && thrustersTier >= 1) {
+          ctx.fillStyle = launchReady ? '#38bdf8' : '#fbbf24';
+          ctx.beginPath();
+          ctx.moveTo(txPod - 1.6, sy + 9.0);
+          ctx.lineTo(txPod + 1.6, sy + 9.0);
+          ctx.lineTo(txPod, sy + 9.0 + thrusterLen);
+          ctx.closePath();
+          ctx.fill();
+
+          if (!lowPerf) {
+            ctx.fillStyle = '#bae6fd';
+            ctx.beginPath();
+            ctx.arc(txPod, sy + 9.4, 1.15, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      // Optional Chemfuel saddle tanks (tier >= 2)
+      if (chemfuelTankTier >= 2) {
+        ctx.fillStyle = '#fb923c';
+        ctx.fillRect(cx - 10.6, sy - 0.5, 2.2, 5.2);
+        ctx.fillRect(cx + 8.4, sy - 0.5, 2.2, 5.2);
+      }
+
+      // Sleek swept-wing Gravship hull body
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(cx, sy - 11.5);
+      ctx.lineTo(cx + 5.2, sy - 4.2);
+      ctx.lineTo(cx + 11.2, sy + 4.8);
+      ctx.lineTo(cx + 5.5, sy + 6.8);
+      ctx.lineTo(cx - 5.5, sy + 6.8);
+      ctx.lineTo(cx - 11.2, sy + 4.8);
+      ctx.lineTo(cx - 5.2, sy - 4.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Upper ceramic hull specular ridge
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.moveTo(cx, sy - 10.0);
+      ctx.lineTo(cx + 3.2, sy - 2.5);
+      ctx.lineTo(cx, sy + 5.2);
+      ctx.lineTo(cx - 3.2, sy - 2.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Forward cockpit canopy glass
+      ctx.fillStyle = '#0284c7';
+      ctx.beginPath();
+      ctx.moveTo(cx, sy - 8.6);
+      ctx.lineTo(cx + 2.4, sy - 4.4);
+      ctx.lineTo(cx - 2.4, sy - 4.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillRect(cx - 0.8, sy - 7.2, 1.2, 2.0);
+
+      // Central blue Gravcore reactor glow
+      const coreR = 2.4 + gravcoreTier * 0.65;
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(cx, sy + 1.2, coreR + 1.0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = powered && gravcoreTier >= 1 ? '#0ea5e9' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(cx, sy + 1.2, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (powered && gravcoreTier >= 1) {
+        ctx.fillStyle = '#7dd3fc';
+        ctx.beginPath();
+        ctx.arc(cx, sy + 1.2, Math.max(1.2, coreR * 0.58 + pulse * 0.4), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Crew cabin illuminated viewports (tier >= 1)
+      if (crewCabinsTier >= 1) {
+        const pipCount = Math.min(3, crewCabinsTier);
+        ctx.fillStyle = powered ? '#bae6fd' : '#64748b';
+        for (let p = 0; p < pipCount; p++) {
+          const pxOff = (p - (pipCount - 1) * 0.5) * 2.8;
+          ctx.fillRect(cx + pxOff - 0.8, sy - 3.2, 1.6, 1.2);
+        }
+      }
+
+      // Hull damage scorch mark when hullPct < 50
+      if (hullPct < 50) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(cx - 3.5, sy + 2.0);
+        ctx.lineTo(cx - 1.2, sy + 4.4);
+        ctx.stroke();
+      }
+      break;
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive live rendering hook for Wave 38 `livingExpansion.anomalyOdyssey` structures.
+ * Reads `state.livingExpansion?.anomalyOdyssey` (or fallback `state.anomalyOdyssey`)
+ * directly from GameState. Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveAnomalyOdyssey(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const rec = state as unknown as {
+    anomalyOdyssey?: Record<string, unknown>;
+    livingExpansion?: {
+      anomalyOdyssey?: Record<string, unknown>;
+    };
+  };
+  const ao = rec.livingExpansion?.anomalyOdyssey ?? rec.anomalyOdyssey;
+  if (!ao || typeof ao !== 'object') return;
+
+  const gridPowered = typeof ao.gridPowered === 'boolean' ? ao.gridPowered : colonyPowered;
+  const currentDay =
+    typeof ao.day === 'number' && Number.isFinite(ao.day) ? ao.day : state.day;
+
+  // Identify cells with a recent power-loss alarm or escape breach on currentDay
+  const dangerCellUids = new Set<string>();
+  const recentIncidents = ao.recentIncidents as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(recentIncidents)) {
+    for (let i = 0; i < recentIncidents.length; i++) {
+      const inc = recentIncidents[i];
+      if (!inc || typeof inc.cellUid !== 'string') continue;
+      const incDay = typeof inc.day === 'number' && Number.isFinite(inc.day) ? inc.day : -1;
+      if (incDay === currentDay && (inc.kind === 'power_loss_alarm' || inc.kind === 'escape_breach')) {
+        dangerCellUids.add(inc.cellUid);
+      }
+    }
+  }
+
+  const drawnTileKeys = new Set<string>();
+  const shouldSkipTile = (kind: Wave38AnomOdysId, tx: number, ty: number): boolean => {
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) return true;
+    const margin = 3;
+    if (tx < minX - margin || tx > maxX + margin || ty < minY - margin || ty > maxY + margin) {
+      return true;
+    }
+    const tileStructType = state.tiles[Math.floor(ty)]?.[Math.floor(tx)]?.structure?.type as string | undefined;
+    if (tileStructType === kind) return true;
+    const key = `${kind}:${Math.floor(tx)},${Math.floor(ty)}`;
+    if (drawnTileKeys.has(key)) return true;
+    drawnTileKeys.add(key);
+    return false;
+  };
+
+  // 1. Optional explicit structures array (void_monolith, containment_cell, bioferrite_harvester, gravship_pad)
+  const structures = ao.structures as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(structures)) {
+    for (let i = 0; i < structures.length; i++) {
+      const s = structures[i];
+      if (!s) continue;
+      const kind = s.id;
+      if (typeof kind !== 'string' || !isWave38AnomOdysType(kind)) continue;
+      const tx = typeof s.x === 'number' && Number.isFinite(s.x) ? s.x : NaN;
+      const ty = typeof s.y === 'number' && Number.isFinite(s.y) ? s.y : NaN;
+      if (shouldSkipTile(kind, tx, ty)) continue;
+
+      drawWave38AnomOdysSprite(ctx, kind, tx * TILE_SIZE, ty * TILE_SIZE, {
+        powered: typeof s.powered === 'boolean' ? s.powered : gridPowered,
+        monolithLevel: typeof s.monolithLevel === 'number' ? s.monolithLevel : undefined,
+        entityId: typeof s.entityId === 'string' || s.entityId === null ? s.entityId : undefined,
+        hasHarvester: typeof s.hasHarvester === 'boolean' ? s.hasHarvester : undefined,
+        hasInhibitor: typeof s.hasInhibitor === 'boolean' ? s.hasInhibitor : undefined,
+        reinforcementLevel: typeof s.reinforcementLevel === 'number' ? s.reinforcementLevel : undefined,
+        blackoutDanger: typeof s.blackoutDanger === 'boolean' ? s.blackoutDanger : undefined,
+        escapeRiskPct: typeof s.escapeRiskPct === 'number' ? s.escapeRiskPct : undefined,
+        agitation: typeof s.agitation === 'number' ? s.agitation : undefined,
+        gravcoreTier: typeof s.gravcoreTier === 'number' ? s.gravcoreTier : undefined,
+        thrustersTier: typeof s.thrustersTier === 'number' ? s.thrustersTier : undefined,
+        chemfuelTankTier: typeof s.chemfuelTankTier === 'number' ? s.chemfuelTankTier : undefined,
+        crewCabinsTier: typeof s.crewCabinsTier === 'number' ? s.crewCabinsTier : undefined,
+        hullPct: typeof s.hullPct === 'number' ? s.hullPct : undefined,
+        expeditionActive: typeof s.expeditionActive === 'boolean' ? s.expeditionActive : undefined,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tx,
+        tileY: ty,
+      });
+    }
+  }
+
+  // 2. Void Monolith (when explicitly positioned or awakened level > 0)
+  const monolith = ao.monolith as Record<string, unknown> | undefined;
+  if (monolith && typeof monolith === 'object') {
+    const level = typeof monolith.level === 'number' && Number.isFinite(monolith.level) ? monolith.level : 0;
+    const explicitX = typeof monolith.x === 'number' && Number.isFinite(monolith.x) ? monolith.x : NaN;
+    const explicitY = typeof monolith.y === 'number' && Number.isFinite(monolith.y) ? monolith.y : NaN;
+    const hasExplicitPos = Number.isFinite(explicitX) && Number.isFinite(explicitY);
+    if (hasExplicitPos || level > 0) {
+      const mx = hasExplicitPos ? explicitX : Math.max(2, Math.floor((state.width || 24) * 0.5) - 5);
+      const my = hasExplicitPos ? explicitY : Math.max(2, Math.floor((state.height || 24) * 0.5) - 3);
+      if (!shouldSkipTile('void_monolith', mx, my)) {
+        drawWave38AnomOdysSprite(ctx, 'void_monolith', mx * TILE_SIZE, my * TILE_SIZE, {
+          powered: gridPowered,
+          monolithLevel: level,
+          time: animTime,
+          lowPerf,
+          reducedMotion,
+          tileX: mx,
+          tileY: my,
+        });
+      }
+    }
+  }
+
+  // 3. Containment Cells (with attached Bioferrite Harvester siphon & blackout escape danger)
+  const cells = ao.cells as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(cells)) {
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (!cell) continue;
+      const tx = typeof cell.x === 'number' && Number.isFinite(cell.x) ? cell.x : NaN;
+      const ty = typeof cell.y === 'number' && Number.isFinite(cell.y) ? cell.y : NaN;
+      if (shouldSkipTile('containment_cell', tx, ty)) continue;
+
+      const uid = typeof cell.uid === 'string' ? cell.uid : '';
+      const cellPowered = typeof cell.powered === 'boolean' ? cell.powered : gridPowered;
+      const entityId = typeof cell.entityId === 'string' && cell.entityId.length > 0 ? cell.entityId : null;
+      const agitation = typeof cell.agitation === 'number' && Number.isFinite(cell.agitation) ? cell.agitation : 0;
+      const isDanger =
+        Boolean(cell.blackoutDanger) ||
+        (!cellPowered && entityId !== null) ||
+        agitation >= 60 ||
+        (uid.length > 0 && dangerCellUids.has(uid));
+
+      drawWave38AnomOdysSprite(ctx, 'containment_cell', tx * TILE_SIZE, ty * TILE_SIZE, {
+        powered: cellPowered,
+        entityId,
+        hasHarvester: Boolean(cell.hasHarvester),
+        hasInhibitor: Boolean(cell.hasInhibitor),
+        reinforcementLevel: typeof cell.reinforcementLevel === 'number' ? cell.reinforcementLevel : 0,
+        blackoutDanger: isDanger,
+        agitation,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tx,
+        tileY: ty,
+      });
+    }
+  }
+
+  // 4. Odyssey Modular Gravship & Launch Pad (when explicitly positioned or any module tier > 0)
+  const gravship = ao.gravship as Record<string, unknown> | undefined;
+  if (gravship && typeof gravship === 'object') {
+    const mods = (gravship.modules ?? {}) as Record<string, unknown>;
+    const gravcoreTier = typeof mods.gravcore === 'number' && Number.isFinite(mods.gravcore) ? mods.gravcore : 0;
+    const thrustersTier = typeof mods.thrusters === 'number' && Number.isFinite(mods.thrusters) ? mods.thrusters : 0;
+    const chemfuelTankTier =
+      typeof mods.chemfuel_tank === 'number' && Number.isFinite(mods.chemfuel_tank) ? mods.chemfuel_tank : 0;
+    const crewCabinsTier =
+      typeof mods.crew_cabins === 'number' && Number.isFinite(mods.crew_cabins) ? mods.crew_cabins : 0;
+    const hasAnyModule = gravcoreTier + thrustersTier + chemfuelTankTier + crewCabinsTier > 0;
+    const explicitX = typeof gravship.x === 'number' && Number.isFinite(gravship.x) ? gravship.x : NaN;
+    const explicitY = typeof gravship.y === 'number' && Number.isFinite(gravship.y) ? gravship.y : NaN;
+    const hasExplicitPos = Number.isFinite(explicitX) && Number.isFinite(explicitY);
+
+    if (hasExplicitPos || hasAnyModule) {
+      const gx = hasExplicitPos ? explicitX : Math.max(2, Math.floor((state.width || 24) * 0.5) + 4);
+      const gy = hasExplicitPos ? explicitY : Math.max(2, Math.floor((state.height || 24) * 0.5) - 3);
+      if (!shouldSkipTile('gravship_pad', gx, gy)) {
+        const hull = typeof gravship.hull === 'number' && Number.isFinite(gravship.hull) ? gravship.hull : 100;
+        const maxHull =
+          typeof gravship.maxHull === 'number' && Number.isFinite(gravship.maxHull) && gravship.maxHull > 0
+            ? gravship.maxHull
+            : 100;
+        const hullPct = Math.round((hull / maxHull) * 100);
+        const expeditionActive = Boolean(gravship.activeExpedition && typeof gravship.activeExpedition === 'object');
+
+        drawWave38AnomOdysSprite(ctx, 'gravship_pad', gx * TILE_SIZE, gy * TILE_SIZE, {
+          powered: gridPowered,
+          gravcoreTier,
+          thrustersTier,
+          chemfuelTankTier,
+          crewCabinsTier,
+          hullPct,
+          expeditionActive,
+          launchReady: gravcoreTier >= 1 && thrustersTier >= 1 && hullPct >= 30,
+          time: animTime,
+          lowPerf,
+          reducedMotion,
+          tileX: gx,
+          tileY: gy,
+        });
+      }
+    }
+  }
+}
+
 
 
 

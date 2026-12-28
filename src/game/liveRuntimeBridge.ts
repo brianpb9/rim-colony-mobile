@@ -445,6 +445,52 @@ import {
   type PodMissionReceipt,
   type StockpileTile,
 } from './systems/commsOrbitalPods';
+import {
+  ANOMALY_ENTITY_CATALOG,
+  ANOMALY_ODYSSEY_SAVE_VERSION,
+  ANOMALY_STRUCTURE_CATALOG,
+  DARK_RESEARCH_CATALOG,
+  GRAVSHIP_MIN_LAUNCH_HULL_PCT,
+  GRAVSHIP_MODULE_CATALOG,
+  MONOLITH_LEVEL_SPECS,
+  ODYSSEY_LANDMARK_CATALOG,
+  awakenVoidMonolith,
+  buildAnomalyOdysseyAiMindDigest,
+  buildContainmentCell,
+  buildDarkStudyBench,
+  calculateCellContainmentMetrics,
+  calculateGravshipFuelCost,
+  captureAnomalyEntity,
+  createInitialAnomalyOdysseyState,
+  deserializeAnomalyOdysseyState,
+  formatAnomalyOdysseyChronicleDigest,
+  getGravshipSpecs,
+  getTotalAnomalyOdysseyPowerDrawW,
+  installCellAttachment,
+  installOrUpgradeGravshipModule,
+  launchGravshipExpedition,
+  refuelGravship,
+  repairGravshipHull,
+  serializeAnomalyOdysseyState,
+  studyContainedAnomaly,
+  tickAnomalyOdyssey,
+  unlockDarkResearchProject,
+  type ActionResult as AnomalyOdysseyActionResult,
+  type AnomalyEntityId,
+  type AnomalyOdysseyAiMindDigest,
+  type AnomalyOdysseyState,
+  type BuildCellResult,
+  type ColonyResourceMap as AnomalyOdysseyResourceMap,
+  type DarkResearchProjectId,
+  type FrontierResourceKey,
+  type GravshipComputedSpecs,
+  type GravshipCrewMember,
+  type GravshipModuleId,
+  type LaunchExpeditionResult,
+  type OdysseyLandmarkId,
+  type SerializedAnomalyOdysseyStateV1,
+  type StudyResult,
+} from './systems/anomalyOdysseyFrontier';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -576,6 +622,8 @@ export interface LivingExpansionStorage {
   structuresTemp?: CompactStructuresTempSave;
   /** Compact Comms Console, Orbital Trade & Transport Pods save (strictly Day 10+ or explicitly activated). */
   commsOrbital?: CompactCommsOrbitalPodsSave;
+  /** Compact Anomaly (Void Monolith/Containment) & Odyssey (Gravship) save (strictly Day 12+ or explicitly activated). */
+  anomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
 }
 
 export interface CompactWave32LifeSave {
@@ -809,6 +857,7 @@ type BridgeAugmentedState = GameState & {
   wave35Federation?: CompactFederationSave;
   wave36StructuresTemp?: CompactStructuresTempSave;
   wave37CommsOrbital?: CompactCommsOrbitalPodsSave;
+  wave38AnomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3379,6 +3428,8 @@ interface LivingExpansionRuntimeCache {
   structuresTempSourceRef?: CompactStructuresTempSave;
   commsOrbital?: CommsOrbitalPodsState;
   commsOrbitalSourceRef?: CompactCommsOrbitalPodsSave;
+  anomalyOdyssey?: AnomalyOdysseyState;
+  anomalyOdysseySourceRef?: SerializedAnomalyOdysseyStateV1;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3886,6 +3937,12 @@ export function compactLivingExpansionMetadata(
   if (exp.commsOrbital) {
     out.commsOrbital = encodeCompactCommsOrbitalForSave(
       getLiveCommsOrbitalState(s),
+      aggressivePrune
+    );
+  }
+  if (exp.anomalyOdyssey) {
+    out.anomalyOdyssey = encodeCompactAnomalyOdysseyForSave(
+      getLiveAnomalyOdysseyState(s),
       aggressivePrune
     );
   }
@@ -8506,6 +8563,1038 @@ function stepLiveWave37CommsOrbitalDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 38 Track 1 Live Wiring: Anomaly (Void Monolith & Containment) + Odyssey (Gravship)
+// ============================================================================
+
+const ANOMALY_ODYSSEY_START_DAY = 12;
+const ANOMALY_ODYSSEY_COMPACT_MAX_BYTES = 2600;
+
+const FRONTIER_RESOURCE_KEYS: readonly FrontierResourceKey[] = [
+  'wood',
+  'stone',
+  'steel',
+  'plasteel',
+  'component',
+  'chemfuel',
+  'bioferrite',
+  'meal',
+  'medicine',
+  'silver',
+];
+
+export interface AwakenLiveVoidMonolithOptions {
+  researcherName?: string;
+}
+
+export interface BuildLiveContainmentCellInput {
+  x: number;
+  y: number;
+  unlockedTechs?: UnlockedTechInput;
+}
+
+export interface InstallLiveCellAttachmentInput {
+  cellUid: string;
+  attachment: 'bioferrite_harvester' | 'electric_inhibitor' | 'reinforcement';
+  unlockedTechs?: UnlockedTechInput;
+}
+
+export interface CaptureLiveAnomalyInput {
+  cellUid: string;
+  entityId: AnomalyEntityId;
+  captorName?: string;
+}
+
+export interface StudyLiveContainedAnomalyInput {
+  cellUid: string;
+  researcherSkill?: number;
+  researcherName?: string;
+  gridPowered?: boolean;
+}
+
+export interface UpgradeLiveGravshipModuleOptions {
+  unlockedTechs?: UnlockedTechInput;
+}
+
+export interface LaunchLiveGravshipExpeditionInput {
+  landmarkId: OdysseyLandmarkId;
+  crew?: readonly GravshipCrewMember[];
+  crewCount?: number;
+  autoRefuelFromStockpile?: boolean;
+}
+
+export interface LiveAnomalyOdysseySummary {
+  day: number;
+  gridPowered: boolean;
+  totalPowerDrawW: number;
+  monolithLevel: 0 | 1 | 2 | 3;
+  monolithLabel: string;
+  darkResearch: number;
+  totalBioferriteHarvested: number;
+  totalStudiesCompleted: number;
+  totalEscapes: number;
+  unlockedProjectsCount: number;
+  cellCount: number;
+  occupiedCellCount: number;
+  peakDailyEscapeRiskPct: number;
+  expectedBioferritePerDay: number;
+  gravshipSpecs: GravshipComputedSpecs;
+  gravshipFuelChemfuel: number;
+  gravshipHull: number;
+  activeExpedition: AnomalyOdysseyState['gravship']['activeExpedition'];
+  totalHopsCompleted: number;
+  digest: AnomalyOdysseyAiMindDigest;
+  headline: string;
+}
+
+function roundAnomaly2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function isFractionalFrontierResource(key: FrontierResourceKey): boolean {
+  return key === 'chemfuel' || key === 'bioferrite';
+}
+
+function readLiveAnomalyResourceBag(s: GameState): AnomalyOdysseyResourceMap {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const bag: AnomalyOdysseyResourceMap = {};
+  for (const key of FRONTIER_RESOURCE_KEYS) {
+    const raw = ext[key];
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) continue;
+    bag[key] = isFractionalFrontierResource(key) ? roundAnomaly2(raw) : Math.floor(raw);
+  }
+  return bag;
+}
+
+function applyAnomalyResourceBagDeltaToLiveState(
+  s: GameState,
+  before: AnomalyOdysseyResourceMap,
+  after: AnomalyOdysseyResourceMap
+): AnomalyOdysseyResourceMap {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const deltaMap: AnomalyOdysseyResourceMap = {};
+  for (const key of FRONTIER_RESOURCE_KEYS) {
+    const bVal = before[key] ?? 0;
+    const aVal = after[key] ?? 0;
+    const fractional = isFractionalFrontierResource(key);
+    const rawDelta = fractional ? roundAnomaly2(aVal - bVal) : Math.floor(aVal) - Math.floor(bVal);
+    if (rawDelta === 0) continue;
+    const current = ext[key] ?? 0;
+    const nextVal = fractional
+      ? Math.max(0, roundAnomaly2(current + rawDelta))
+      : Math.max(0, Math.floor(current + rawDelta));
+    ext[key] = nextVal;
+    deltaMap[key] = rawDelta;
+  }
+  return deltaMap;
+}
+
+function resolveLiveAnomalyGridPowered(s: GameState, override?: boolean): boolean {
+  return typeof override === 'boolean' ? override : getColonyPower(s).powered;
+}
+
+function resolveLiveAnomalyResearcher(
+  s: GameState,
+  overrideName?: string,
+  overrideSkill?: number
+): { name: string; skill: number; hasColonist: boolean } {
+  const campCrew = getLivingAtCampColonists(s);
+  let best: Pawn | null = campCrew[0] ?? null;
+  for (const pawn of campCrew) {
+    const pIntel = typeof pawn.skills?.intellectual === 'number' ? pawn.skills.intellectual : 0;
+    const bIntel = typeof best?.skills?.intellectual === 'number' ? best.skills.intellectual : -1;
+    if (pIntel > bIntel || (pIntel === bIntel && best && pawn.id.localeCompare(best.id) < 0)) {
+      best = pawn;
+    }
+  }
+  const name =
+    typeof overrideName === 'string' && overrideName.trim().length > 0
+      ? overrideName.trim()
+      : best?.name ?? resolveCurrentMayor(s).name ?? 'Colony Researcher';
+  const rawSkill =
+    typeof overrideSkill === 'number' && Number.isFinite(overrideSkill)
+      ? overrideSkill
+      : typeof best?.skills?.intellectual === 'number'
+        ? best.skills.intellectual
+        : 6;
+  const skill = Math.max(0, Math.min(20, Math.floor(rawSkill)));
+  return { name, skill, hasColonist: campCrew.length > 0 };
+}
+
+function resolveLiveGravshipCrew(
+  s: GameState,
+  state: AnomalyOdysseyState,
+  landmarkId: OdysseyLandmarkId,
+  input: LaunchLiveGravshipExpeditionInput
+): readonly GravshipCrewMember[] {
+  if (Array.isArray(input.crew)) {
+    return input.crew;
+  }
+  const specs = getGravshipSpecs(state);
+  const landmarkSpec = ODYSSEY_LANDMARK_CATALOG[landmarkId];
+  const desiredCount = Math.max(
+    landmarkSpec.minCrew,
+    Math.min(specs.maxCrew, Math.floor(input.crewCount ?? landmarkSpec.minCrew))
+  );
+  const campCrew = getLivingAtCampColonists(s)
+    .filter((p) => !p.downed)
+    .slice()
+    .sort((a, b) => {
+      const aCombat = Math.max(a.skills?.shooting ?? 0, a.skills?.melee ?? 0);
+      const bCombat = Math.max(b.skills?.shooting ?? 0, b.skills?.melee ?? 0);
+      if (bCombat !== aCombat) return bCombat - aCombat;
+      const aIntel = a.skills?.intellectual ?? 0;
+      const bIntel = b.skills?.intellectual ?? 0;
+      if (bIntel !== aIntel) return bIntel - aIntel;
+      return a.id.localeCompare(b.id);
+    });
+  return campCrew.slice(0, Math.max(0, desiredCount)).map((p) => ({
+    colonistId: p.id,
+    name: p.name,
+    combatSkill: Math.max(
+      0,
+      Math.min(20, Math.floor(Math.max(p.skills?.shooting ?? 0, p.skills?.melee ?? 0)))
+    ),
+    intelSkill: Math.max(0, Math.min(20, Math.floor(p.skills?.intellectual ?? 0))),
+  }));
+}
+
+function encodeCompactAnomalyOdysseyForSave(
+  state: AnomalyOdysseyState,
+  aggressivePrune = false
+): SerializedAnomalyOdysseyStateV1 {
+  let maxChronicle = aggressivePrune ? 2 : 4;
+  let maxIncidents = aggressivePrune ? 2 : 3;
+  let maxExpeditions = aggressivePrune ? 2 : 3;
+  const byteBudget = aggressivePrune ? 1600 : ANOMALY_ODYSSEY_COMPACT_MAX_BYTES;
+
+  let compact = serializeAnomalyOdysseyState({
+    ...state,
+    recentIncidents: state.recentIncidents.slice(-maxIncidents),
+    recentExpeditions: state.recentExpeditions.slice(-maxExpeditions),
+    chronicle: state.chronicle.slice(-maxChronicle),
+  });
+
+  const encoder = new TextEncoder();
+  while (
+    encoder.encode(JSON.stringify(compact)).length > byteBudget &&
+    (maxChronicle > 0 || maxExpeditions > 0 || maxIncidents > 0)
+  ) {
+    if (maxChronicle > 0) maxChronicle = Math.max(0, maxChronicle - 1);
+    else if (maxExpeditions > 0) maxExpeditions = Math.max(0, maxExpeditions - 1);
+    else if (maxIncidents > 0) maxIncidents = Math.max(0, maxIncidents - 1);
+
+    compact = serializeAnomalyOdysseyState({
+      ...state,
+      recentIncidents: state.recentIncidents.slice(-maxIncidents),
+      recentExpeditions: state.recentExpeditions.slice(-maxExpeditions),
+      chronicle: state.chronicle.slice(-maxChronicle),
+    });
+  }
+
+  return compact;
+}
+
+function buildInitialLiveAnomalyOdysseyState(s: GameState): AnomalyOdysseyState {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const seed = deriveWorldSeed(s);
+  return createInitialAnomalyOdysseyState({ seed, day });
+}
+
+function recordAnomalyOdysseyThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 89, chosen: true },
+      {
+        label: 'Leave void containment and Gravship berth idle',
+        score: 36,
+        rejectedReason: 'Controlled anomaly study and Gravship hops yield bioferrite, dark research, and rare salvage',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  const mayor = resolveCurrentMayor(s);
+  const peerId = mayor.id && mayor.id !== opts.actorId ? mayor.id : 'colony_quartermaster';
+  const peerName = mayor.name && mayor.name !== opts.actorName ? mayor.name : 'Colony Quartermaster';
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: 'Frontier Research Steward',
+    targetName: peerName,
+    intent: 'report',
+    message: opts.headline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: peerId,
+    speakerName: peerName,
+    speakerRole: 'Leader AI',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: opts.outcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 38 Live Anomaly (Void Monolith & Containment)
+ * and Odyssey (Gravship Expeditions) state.
+ * Lazy-hydrates from compact `livingExpansion.anomalyOdyssey` (or `wave38AnomalyOdyssey` mirror)
+ * or synthesizes a deterministic initial state without mutating `s`.
+ */
+export function getLiveAnomalyOdysseyState(s: GameState): AnomalyOdysseyState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.anomalyOdyssey ?? aug.wave38AnomalyOdyssey;
+
+  if (cache.anomalyOdyssey && cache.anomalyOdysseySourceRef === persisted) {
+    return cache.anomalyOdyssey;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && persisted.v === ANOMALY_ODYSSEY_SAVE_VERSION
+      ? deserializeAnomalyOdysseyState(persisted)
+      : buildInitialLiveAnomalyOdysseyState(s);
+
+  cache.anomalyOdyssey = hydrated;
+  cache.anomalyOdysseySourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists an `AnomalyOdysseyState` compactly (< 3 KB) into `livingExpansion.anomalyOdyssey`
+ * (and the `wave38AnomalyOdyssey` save mirror for lossless `storage.ts` round-trips).
+ */
+export function setLiveAnomalyOdysseyState(
+  s: GameState,
+  next: AnomalyOdysseyState
+): AnomalyOdysseyState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactAnomalyOdysseyForSave(next, false);
+  exp.anomalyOdyssey = compact;
+  aug.wave38AnomalyOdyssey = compact;
+  cache.anomalyOdyssey = next;
+  cache.anomalyOdysseySourceRef = compact;
+  return next;
+}
+
+/**
+ * Live action: awaken/upgrade the Ancient Void Monolith (Levels 0->3)
+ * with strict real resource debits from `s.resources` and Dark Research / study gates.
+ */
+export function awakenLiveVoidMonolith(
+  s: GameState,
+  options?: AwakenLiveVoidMonolithOptions
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const researcher = resolveLiveAnomalyResearcher(s, options?.researcherName);
+  const res = awakenVoidMonolith(st, {
+    resources: bagBefore,
+    researcherName: researcher.name,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  const spec = MONOLITH_LEVEL_SPECS[res.state.monolith.level];
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Void Monolith: ${spec.label}`,
+    headline: `${researcher.name} awakened the Ancient Void Monolith to ${spec.label} on Day ${day}.`,
+    newsCategory: 'ring',
+    plan: `anom_monolith_lv${res.state.monolith.level}_d${day}`,
+    aiCategory: 'research',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: researcher.name,
+    situation: `Colony invested stockpile materials to resonate with the perimeter Void Monolith.`,
+    decision: `Awaken Void Monolith to Level ${res.state.monolith.level} (${spec.label})`,
+    outcome: spec.summary,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: build a Containment Cell with real resource debits and tech gating.
+ */
+export function buildLiveContainmentCell(
+  s: GameState,
+  input: BuildLiveContainmentCellInput
+): BuildCellResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const unlockedTechs = collectLiveUnlockedTechs(s, input.unlockedTechs);
+  const res = buildContainmentCell(st, {
+    x: input.x,
+    y: input.y,
+    resources: bagBefore,
+    unlockedTechs,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Built Containment Cell ${res.cellUid ?? ''}`.trim(),
+    headline: `Constructed Containment Cell ${res.cellUid ?? ''} at (${Math.floor(input.x)}, ${Math.floor(input.y)}) (${ANOMALY_STRUCTURE_CATALOG.containment_cell.powerW}W).`,
+    newsCategory: 'house',
+    plan: `anom_cell_${res.cellUid ?? 'new'}_d${day}`,
+    aiCategory: 'building',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Steward',
+    situation: 'Colony expanded anomaly containment capacity.',
+    decision: 'Construct reinforced Containment Cell from real colony stone, steel, and components',
+    outcome: `Containment Cell ${res.cellUid ?? ''} ready to secure Frontier Anomalies.`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: attach Bioferrite Harvester, Electric Inhibitor, or Wall Reinforcement to a Containment Cell.
+ */
+export function installLiveCellAttachment(
+  s: GameState,
+  input: InstallLiveCellAttachmentInput
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const unlockedTechs = collectLiveUnlockedTechs(s, input.unlockedTechs);
+  const res = installCellAttachment(st, {
+    cellUid: input.cellUid,
+    attachment: input.attachment,
+    resources: bagBefore,
+    unlockedTechs,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: build a Dark Study Bench (+25% Dark Research yield when powered).
+ */
+export function buildLiveDarkStudyBench(
+  s: GameState,
+  options?: { unlockedTechs?: UnlockedTechInput }
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const unlockedTechs = collectLiveUnlockedTechs(s, options?.unlockedTechs);
+  const res = buildDarkStudyBench(st, {
+    resources: bagBefore,
+    unlockedTechs,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: capture a Frontier Anomaly into an intact, empty Containment Cell
+ * with strict real resource debits from `s.resources`.
+ */
+export function captureLiveAnomaly(
+  s: GameState,
+  input: CaptureLiveAnomalyInput
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const captor = resolveLiveAnomalyResearcher(s, input.captorName);
+  const res = captureAnomalyEntity(st, {
+    cellUid: input.cellUid,
+    entityId: input.entityId,
+    resources: bagBefore,
+    captorName: captor.name,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  const entitySpec = ANOMALY_ENTITY_CATALOG[input.entityId];
+  const cell = res.state.cells.find((c) => c.uid === input.cellUid);
+  const gridPowered = resolveLiveAnomalyGridPowered(s);
+  const metrics = cell
+    ? calculateCellContainmentMetrics(res.state, cell, { gridPowered })
+    : null;
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Contained ${entitySpec.name}`,
+    headline: `${captor.name} secured ${entitySpec.name} inside ${input.cellUid} (${metrics ? `escape risk ${metrics.dailyEscapeRiskPct}%/day` : 'held'}).`,
+    newsCategory: 'ring',
+    plan: `anom_capture_${input.cellUid}_${input.entityId}_d${day}`,
+    aiCategory: 'defense',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: captor.name,
+    situation: `${entitySpec.name} subdued at the perimeter and transferred to ${input.cellUid}.`,
+    decision: `Commit capture supplies to secure ${entitySpec.name} for Dark Research and Bioferrite`,
+    outcome: metrics
+      ? `Effective containment ${metrics.effectiveContainmentStrength}/${metrics.requiredContainment} (${gridPowered ? 'grid powered' : 'POWER OFFLINE'}).`
+      : `${entitySpec.name} held in ${input.cellUid}.`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: study a contained Frontier Anomaly for Dark Research.
+ */
+export function studyLiveContainedAnomaly(
+  s: GameState,
+  input: StudyLiveContainedAnomalyInput
+): StudyResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const researcher = resolveLiveAnomalyResearcher(s, input.researcherName, input.researcherSkill);
+  const gridPowered = resolveLiveAnomalyGridPowered(s, input.gridPowered);
+  const res = studyContainedAnomaly(st, {
+    cellUid: input.cellUid,
+    researcherSkill: researcher.skill,
+    researcherName: researcher.name,
+    gridPowered,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  setLiveAnomalyOdysseyState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: unlock a Dark Research project spending Dark Research and real Bioferrite.
+ */
+export function unlockLiveDarkResearchProject(
+  s: GameState,
+  projectId: DarkResearchProjectId
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const res = unlockDarkResearchProject(st, {
+    projectId,
+    resources: bagBefore,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  const spec = DARK_RESEARCH_CATALOG[projectId];
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Dark Research: ${spec.name}`,
+    headline: `Unlocked Dark Research project ${spec.name} (${spec.darkResearchCost} Dark Research, ${spec.bioferriteCost} Bioferrite).`,
+    newsCategory: 'house',
+    plan: `anom_darkproj_${projectId}_d${day}`,
+    aiCategory: 'research',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: resolveLiveAnomalyResearcher(s).name,
+    situation: `Colony reached required Dark Research and Bioferrite for ${spec.name}.`,
+    decision: `Unlock ${spec.name}`,
+    outcome: spec.summary,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: install or upgrade an Odyssey Gravship module (`gravcore`, `thrusters`,
+ * `chemfuel_tank`, `crew_cabins`) with strict real resource debits and tech gating.
+ */
+export function upgradeLiveGravshipModule(
+  s: GameState,
+  moduleId: GravshipModuleId,
+  options?: UpgradeLiveGravshipModuleOptions
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const unlockedTechs = collectLiveUnlockedTechs(s, options?.unlockedTechs);
+  const prevTier = st.gravship.modules[moduleId] ?? 0;
+  const res = installOrUpgradeGravshipModule(st, {
+    moduleId,
+    resources: bagBefore,
+    unlockedTechs,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  const modSpec = GRAVSHIP_MODULE_CATALOG[moduleId];
+  const nextTier = res.state.gravship.modules[moduleId];
+  const tierSpec = modSpec.tiers[Math.max(0, nextTier - 1)];
+  const verb = prevTier === 0 ? 'Installed' : 'Upgraded';
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Gravship ${verb}: ${modSpec.name} T${nextTier}`,
+    headline: `${verb} Gravship ${modSpec.name} to Tier ${nextTier} on Day ${day}.`,
+    newsCategory: 'house',
+    plan: `odys_mod_${moduleId}_t${nextTier}_d${day}`,
+    aiCategory: 'building',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Chief Engineer',
+    situation: `Colony fabricated Odyssey Gravship flight hardware at the berth.`,
+    decision: `${verb} ${modSpec.name} Tier ${nextTier} from real colony stockpile`,
+    outcome: tierSpec?.summary ?? `${modSpec.name} now at Tier ${nextTier}.`,
+  });
+
+  return res;
+}
+
+/**
+ * Live action: load real colony `s.resources.chemfuel` into the docked Gravship fuel tank.
+ */
+export function refuelLiveGravship(
+  s: GameState,
+  amountChemfuel: number
+): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const res = refuelGravship(st, {
+    amountChemfuel,
+    resources: bagBefore,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: repair docked Gravship hull integrity using real colony Steel (and Components for heavy damage).
+ */
+export function repairLiveGravshipHull(s: GameState): AnomalyOdysseyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const res = repairGravshipHull(st, {
+    resources: bagBefore,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+  return res;
+}
+
+/**
+ * Live action: launch a multi-day Odyssey Gravship Expedition to a Frontier Landmark.
+ * Enforces real Chemfuel, meal, and medicine debits from `s.resources` with atomic rollback on failure (zero freebies).
+ */
+export function launchLiveGravshipExpedition(
+  s: GameState,
+  input: LaunchLiveGravshipExpeditionInput
+): LaunchExpeditionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveAnomalyOdysseyState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  let workingState = st;
+  let workingBag: AnomalyOdysseyResourceMap = { ...bagBefore };
+
+  const specs = getGravshipSpecs(workingState);
+  const landmarkSpec = ODYSSEY_LANDMARK_CATALOG[input.landmarkId];
+
+  // Optional atomic top-up from real s.resources.chemfuel when tank is short for this hop
+  if (
+    input.autoRefuelFromStockpile !== false &&
+    specs.launchReady &&
+    workingState.gravship.activeExpedition === null &&
+    specs.hullPct >= GRAVSHIP_MIN_LAUNCH_HULL_PCT &&
+    landmarkSpec.distanceTiles <= specs.maxRangeTiles
+  ) {
+    const chemfuelNeeded = calculateGravshipFuelCost(
+      landmarkSpec.distanceTiles,
+      workingState.gravship.modules.thrusters
+    );
+    if (
+      chemfuelNeeded <= specs.fuelCapacity &&
+      workingState.gravship.fuelChemfuel + 1e-9 < chemfuelNeeded
+    ) {
+      const shortfall = roundAnomaly2(chemfuelNeeded - workingState.gravship.fuelChemfuel);
+      const refuelRes = refuelGravship(workingState, {
+        amountChemfuel: shortfall,
+        resources: workingBag,
+      });
+      if (refuelRes.ok) {
+        workingState = refuelRes.state;
+        workingBag = refuelRes.resources;
+      }
+    }
+  }
+
+  const crew = resolveLiveGravshipCrew(s, workingState, input.landmarkId, input);
+  const res = launchGravshipExpedition(workingState, {
+    landmarkId: input.landmarkId,
+    crew,
+    resources: workingBag,
+  });
+
+  if (!res.ok) {
+    // Atomic rollback: zero Chemfuel, meals, or medicine debited if launch failed
+    return {
+      ...res,
+      state: st,
+      resources: bagBefore,
+    };
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, res.resources);
+  setLiveAnomalyOdysseyState(s, res.state);
+
+  recordAnomalyOdysseyThoughtAndChronicle(s, {
+    title: `Gravship Launched: ${landmarkSpec.name}`,
+    headline: `Gravship departed for ${landmarkSpec.name} (${crew.length} crew, ${res.chemfuelSpent ?? 0} Chemfuel, ${res.mealsSpent ?? 0} meals, ${res.medicineSpent ?? 0} medicine; returns Day ${res.returnDay ?? day}).`,
+    newsCategory: 'market',
+    plan: `odys_launch_${res.expeditionId ?? input.landmarkId}_d${day}`,
+    aiCategory: 'economy',
+    actorId: 'anomaly_odyssey_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Gravship cleared for ${landmarkSpec.distanceTiles}-tile regional hop to ${landmarkSpec.name} (hazard ${landmarkSpec.hazardRating}).`,
+    decision: `Burn ${res.chemfuelSpent ?? 0} Chemfuel and provision ${res.mealsSpent ?? 0} meals + ${res.medicineSpent ?? 0} medicine`,
+    outcome: `Expedition ${res.expeditionId ?? ''} in flight; expected touchdown Day ${res.returnDay ?? day}.`,
+  });
+
+  return res;
+}
+
+/**
+ * Pure read-only summary of Wave 38 Anomaly (Void Monolith & Containment)
+ * and Odyssey (Gravship Expeditions) state.
+ */
+export function getLiveAnomalyOdysseySummary(s: GameState): LiveAnomalyOdysseySummary {
+  const st = getLiveAnomalyOdysseyState(s);
+  const gridPowered = resolveLiveAnomalyGridPowered(s);
+  const monolithSpec = MONOLITH_LEVEL_SPECS[st.monolith.level];
+  const gravshipSpecs = getGravshipSpecs(st);
+  const digest = buildAnomalyOdysseyAiMindDigest(st, { gridPowered });
+
+  let occupiedCellCount = 0;
+  let peakDailyEscapeRiskPct = 0;
+  let expectedBioferritePerDay = 0;
+  for (const cell of st.cells) {
+    if (cell.entityId === null) continue;
+    occupiedCellCount += 1;
+    const m = calculateCellContainmentMetrics(st, cell, { gridPowered });
+    if (m.dailyEscapeRiskPct > peakDailyEscapeRiskPct) {
+      peakDailyEscapeRiskPct = m.dailyEscapeRiskPct;
+    }
+    expectedBioferritePerDay = roundAnomaly2(
+      expectedBioferritePerDay + m.expectedBioferritePerDay
+    );
+  }
+
+  return {
+    day: st.day,
+    gridPowered,
+    totalPowerDrawW: getTotalAnomalyOdysseyPowerDrawW(st),
+    monolithLevel: st.monolith.level,
+    monolithLabel: monolithSpec.label,
+    darkResearch: st.monolith.darkResearch,
+    totalBioferriteHarvested: st.monolith.totalBioferriteHarvested,
+    totalStudiesCompleted: st.monolith.totalStudiesCompleted,
+    totalEscapes: st.monolith.totalEscapes,
+    unlockedProjectsCount: st.monolith.unlockedProjects.length,
+    cellCount: st.cells.length,
+    occupiedCellCount,
+    peakDailyEscapeRiskPct,
+    expectedBioferritePerDay,
+    gravshipSpecs,
+    gravshipFuelChemfuel: st.gravship.fuelChemfuel,
+    gravshipHull: st.gravship.hull,
+    activeExpedition: st.gravship.activeExpedition,
+    totalHopsCompleted: st.gravship.totalHopsCompleted,
+    digest,
+    headline: digest.headline,
+  };
+}
+
+function stepLiveWave38AnomalyOdysseyDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.anomalyOdyssey || aug.wave38AnomalyOdyssey);
+
+  // Strictly lazy-init on Day 12+ (or when explicitly activated via exported wrappers),
+  // leaving Day 1-11 saves & tests 100% untouched.
+  if (day < ANOMALY_ODYSSEY_START_DAY && !isPersisted) {
+    return;
+  }
+
+  const gridPowered = resolveLiveAnomalyGridPowered(s);
+  let st = getLiveAnomalyOdysseyState(s);
+
+  // First-time lazy initialization on Day 12+
+  if (!isPersisted) {
+    st = { ...st, day };
+    setLiveAnomalyOdysseyState(s, st);
+    const digest = buildAnomalyOdysseyAiMindDigest(st, { gridPowered });
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: 'Void Monolith & Gravship Berth Surveyed',
+      headline: `${digest.headline} ${digest.odysseySummary}`,
+      newsCategory: 'house',
+      plan: 'anom_odys_init',
+      aiCategory: 'research',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: resolveLiveAnomalyResearcher(s).name,
+      situation: digest.anomalySummary,
+      decision: 'Register perimeter Void Monolith telemetry and Odyssey Gravship berth',
+      outcome: digest.recommendations[0] ?? digest.headline,
+    });
+    return;
+  }
+
+  if (day <= st.day) {
+    return;
+  }
+
+  const stepDays = day - st.day;
+  const bagBefore = readLiveAnomalyResourceBag(s);
+  const tickRes = tickAnomalyOdyssey(st, {
+    days: stepDays,
+    gridPowered,
+    resources: bagBefore,
+  });
+
+  let nextState = tickRes.state;
+  const nextResources = tickRes.resources;
+
+  // Daily Dark Research study on occupied Containment Cells (deterministic, 0 non-deterministic RNG)
+  const researcher = resolveLiveAnomalyResearcher(s);
+  let dailyDarkResearchGained = 0;
+  let dailyStudiesRun = 0;
+  if (researcher.hasColonist) {
+    for (const cell of nextState.cells) {
+      if (cell.entityId !== null && cell.lastStudiedDay < nextState.day) {
+        const studyRes = studyContainedAnomaly(nextState, {
+          cellUid: cell.uid,
+          researcherSkill: researcher.skill,
+          researcherName: researcher.name,
+          gridPowered,
+        });
+        if (studyRes.ok) {
+          nextState = studyRes.state;
+          dailyDarkResearchGained = roundAnomaly2(
+            dailyDarkResearchGained + (studyRes.darkResearchGained ?? 0)
+          );
+          dailyStudiesRun += 1;
+        }
+      }
+    }
+  }
+
+  applyAnomalyResourceBagDeltaToLiveState(s, bagBefore, nextResources);
+  setLiveAnomalyOdysseyState(s, nextState);
+
+  const digest = buildAnomalyOdysseyAiMindDigest(nextState, { gridPowered });
+  const stewardName = researcher.name;
+  let emittedEvent = false;
+
+  if (tickRes.delta.escapedEntities.length > 0) {
+    emittedEvent = true;
+    const first = tickRes.delta.escapedEntities[0];
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: `Containment Breach: ${ANOMALY_ENTITY_CATALOG[first.entityId].name}`,
+      headline: `${first.summary}${tickRes.delta.escapedEntities.length > 1 ? ` (+${tickRes.delta.escapedEntities.length - 1} more breach)` : ''}`,
+      newsCategory: 'ring',
+      plan: `anom_breach_${first.cellUid}_d${day}`,
+      aiCategory: 'defense',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: stewardName,
+      situation: digest.containmentSummary,
+      decision: gridPowered
+        ? 'Sound containment breach alert and reinforce damaged holding cells'
+        : 'Restore colony power grid immediately to halt blackout escape risk spikes',
+      outcome: formatAnomalyOdysseyChronicleDigest(nextState, 1)[0] ?? first.summary,
+    });
+  } else if (tickRes.delta.powerLossWarning) {
+    emittedEvent = true;
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: 'Containment Power-Loss Warning',
+      headline: `Grid blackout spiked Anomaly containment escape risk on Day ${day}: ${digest.containmentSummary}`,
+      newsCategory: 'ring',
+      plan: `anom_blackout_d${day}`,
+      aiCategory: 'defense',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: stewardName,
+      situation: digest.alerts[0] ?? digest.containmentSummary,
+      decision: 'Prioritize power restoration to Containment Cells and Electric Inhibitors',
+      outcome: digest.containmentSummary,
+    });
+  }
+
+  if (tickRes.delta.completedExpedition) {
+    emittedEvent = true;
+    const rep = tickRes.delta.completedExpedition;
+    const lmName = ODYSSEY_LANDMARK_CATALOG[rep.landmarkId].name;
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: `Gravship Returned: ${lmName}`,
+      headline: `Gravship touched down from ${lmName} (${rep.outcome}) on Day ${day}: ${rep.summary}`,
+      newsCategory: 'market',
+      plan: `odys_return_${rep.id}`,
+      aiCategory: 'economy',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: stewardName,
+      situation: `Expedition ${rep.id} returned after ${rep.returnDay - rep.departDay}d hop (${rep.chemfuelSpent} Chemfuel burned).`,
+      decision: 'Unload landmark salvage into colony stockpiles and log Gravship hull wear',
+      outcome: `Hull at ${nextState.gravship.hull}/${nextState.gravship.maxHull}; ${digest.odysseySummary}`,
+    });
+  }
+
+  if (
+    !emittedEvent &&
+    (tickRes.delta.bioferriteHarvested > 0 || dailyDarkResearchGained > 0)
+  ) {
+    emittedEvent = true;
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: 'Anomaly Containment Harvest & Study',
+      headline: `Day ${day} Containment: +${tickRes.delta.bioferriteHarvested} Bioferrite, +${dailyDarkResearchGained} Dark Research (${dailyStudiesRun} ${dailyStudiesRun === 1 ? 'study' : 'studies'}).`,
+      newsCategory: 'house',
+      plan: `anom_harvest_d${day}`,
+      aiCategory: 'research',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: stewardName,
+      situation: digest.containmentSummary,
+      decision: 'Harvest bioferrite and log daily dark telemetry from contained anomalies',
+      outcome: digest.anomalySummary,
+    });
+  }
+
+  if (!emittedEvent && day % 6 === 0) {
+    recordAnomalyOdysseyThoughtAndChronicle(s, {
+      title: 'Anomaly & Odyssey Operations Digest',
+      headline: `Day ${day} Frontier Depth: ${digest.anomalySummary} ${digest.odysseySummary}`,
+      newsCategory: 'house',
+      plan: `anom_odys_digest_d${day}`,
+      aiCategory: 'research',
+      actorId: 'anomaly_odyssey_steward',
+      actorName: stewardName,
+      situation: digest.containmentSummary,
+      decision: 'Publish periodic Void Monolith, Containment, and Gravship readiness digest',
+      outcome: digest.headline,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -8624,6 +9713,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5j. Wave 37 Track 1: Day-10+ Live Comms Console, Orbital Trade Beacon & Transport Pods
   //     (Orbital Trade Ship rotation, arriving Transport Pod settlement, Chronicle & AI Mind digests)
   stepLiveWave37CommsOrbitalDaily(s);
+
+  // 5k. Wave 38 Track 1: Day-12+ Live Anomaly (Void Monolith & Containment) + Odyssey (Gravship)
+  //     (Bioferrite harvest, Dark Research study, blackout-sensitive Escape Risk, Gravship settlement)
+  stepLiveWave38AnomalyOdysseyDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

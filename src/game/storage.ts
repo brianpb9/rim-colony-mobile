@@ -804,6 +804,9 @@ function compactRuntimeBridgeMetadata(
     if (le.commsOrbital && typeof le.commsOrbital === 'object') {
       compactedLe.commsOrbital = le.commsOrbital;
     }
+    if (le.anomalyOdyssey && typeof le.anomalyOdyssey === 'object') {
+      compactedLe.anomalyOdyssey = le.anomalyOdyssey;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -814,6 +817,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.federation) out.wave35Federation = undefined;
     if (compactedLe.structuresTemp) out.wave36StructuresTemp = undefined;
     if (compactedLe.commsOrbital) out.wave37CommsOrbital = undefined;
+    if (compactedLe.anomalyOdyssey) out.wave38AnomalyOdyssey = undefined;
   }
 
   return out;
@@ -856,6 +860,15 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       : {}),
     ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 4
       ? { alerts: state.alerts.slice(-4) }
+      : {}),
+    ...(aggressivePrune && Array.isArray((state as unknown as { chronicle?: unknown[] }).chronicle) && ((state as unknown as { chronicle?: unknown[] }).chronicle?.length ?? 0) > 10
+      ? { chronicle: ((state as unknown as { chronicle?: unknown[] }).chronicle ?? []).slice(-10) }
+      : {}),
+    ...(aggressivePrune && Array.isArray((state as unknown as { notifications?: unknown[] }).notifications) && ((state as unknown as { notifications?: unknown[] }).notifications?.length ?? 0) > 4
+      ? { notifications: ((state as unknown as { notifications?: unknown[] }).notifications ?? []).slice(-4) }
+      : {}),
+    ...(aggressivePrune && Array.isArray((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory) && ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory?.length ?? 0) > 4
+      ? { aiAdvisorHistory: ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory ?? []).slice(-4) }
       : {}),
     undoStack: [],
     ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 5 : 24)
