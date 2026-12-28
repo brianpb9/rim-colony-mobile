@@ -29,9 +29,15 @@ import {
   applyKinshipScaledGrief,
   enforceLifeStageGuardrails,
   getCivicPolitics16State,
+  isColonyFestivalDay,
   reconcileAllDelegatedCommitments,
+  stepOrganicEnterprisesAndFestivals,
   type CivicPolitics16State,
 } from './social/civicPolitics16';
+import {
+  COLONY_EDICT_CATALOG,
+  getActiveColonyEdicts,
+} from './social/societyLegacy16';
 import {
   advanceSariStage,
   evaluateBedExpansionFulfillment,
@@ -949,10 +955,14 @@ function stepEverydayBondsAndPoliticsLive(
     }
   }
 
-  // 6. Calendar life-stage sync on daily boundary (civicPolitics16)
+  // 6. Calendar life-stage sync, organic enterprises, festivals & daily edict tradeoffs (civicPolitics16)
   if (dailyDue) {
     advanceCalendarLifeStages(s);
     enforceLifeStageGuardrails(s);
+    // stepOrganicEnterprisesAndFestivals invokes applyDailyColonyEdictEffects internally
+    // (both are strictly day-guarded, ensuring Days 1..3 edicts apply once per day and
+    // Day 4+ enterprises/festivals never double-apply).
+    stepOrganicEnterprisesAndFestivals(s);
   }
 
   // Keep long-horizon arrays strictly bounded in live state too
@@ -964,6 +974,12 @@ function stepEverydayBondsAndPoliticsLive(
   }
   if (politics.lifeStageTransitions.length > 8) {
     politics.lifeStageTransitions.splice(0, politics.lifeStageTransitions.length - 8);
+  }
+  if (politics.enterpriseLedger.length > 20) {
+    politics.enterpriseLedger.splice(0, politics.enterpriseLedger.length - 20);
+  }
+  if (Array.isArray(politics.festivalHistory) && politics.festivalHistory.length > 8) {
+    politics.festivalHistory.splice(0, politics.festivalHistory.length - 8);
   }
 }
 
@@ -1338,9 +1354,45 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
     (cp?.commitments.filter((c) => c.status === 'active').length ?? 0) +
     (flankEncounters > 0 ? 1 : 0);
 
-  // 5. Recent concise English civic highlights
+  // 5. Recent concise English civic highlights (pure read-only, capped at 6)
   const highlights: string[] = [];
-  for (const entry of (s.campNews?.entries ?? []).slice(0, 4)) {
+  if (isColonyFestivalDay(s)) {
+    const festHistory = cp?.festivalHistory ?? [];
+    let todayFest: (typeof festHistory)[number] | undefined;
+    for (let i = festHistory.length - 1; i >= 0; i--) {
+      if (festHistory[i].day === s.day) {
+        todayFest = festHistory[i];
+        break;
+      }
+    }
+    highlights.push(
+      todayFest
+        ? `Festival Day: ${todayFest.title} (${todayFest.participantIds.length} celebrating).`
+        : 'Festival Day: Colony celebration active.'
+    );
+  }
+  const activeEdicts = getActiveColonyEdicts(s);
+  if (activeEdicts.length > 0) {
+    const edictLabels = activeEdicts.map((e) => COLONY_EDICT_CATALOG[e.id].label).join(', ');
+    highlights.push(`Charter Edicts (${activeEdicts.length}): ${edictLabels}.`);
+  }
+  const activeCitizenVenues = (cp?.enterprises ?? []).filter(
+    (e) =>
+      e.active &&
+      (e.kind === 'tavern' || e.venueType === 'tavern_bar' || e.venueType === 'hearth_cafe')
+  );
+  if (activeCitizenVenues.length > 0) {
+    const venueNames = activeCitizenVenues
+      .slice(0, 2)
+      .map((e) => e.name)
+      .join(', ');
+    highlights.push(
+      `Citizen Taverns/Cafes (${activeCitizenVenues.length}): ${venueNames}.`
+    );
+  }
+  const newsBudget = Math.max(1, 4 - highlights.length);
+  for (const entry of (s.campNews?.entries ?? []).slice(0, newsBudget)) {
+    if (highlights.length >= 6) break;
     highlights.push(`${entry.title}: ${entry.text}`);
   }
   const sariArc = eb?.sariArcs[0];

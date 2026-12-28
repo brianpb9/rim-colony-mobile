@@ -7,9 +7,26 @@ import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
 import { listTrackedItems } from '../production/itemLineage';
 import { getDominantPersonalityAxis, type PersonalityAxis } from '../social/bonds';
+import {
+  canHoldColonyFestival,
+  isColonyFestivalDay,
+  triggerColonyFestival,
+  type CivicPolitics16State,
+  type ColonyFestivalKind,
+} from '../social/civicPolitics16';
 import { peekPawnPsychology } from '../social/social';
+import {
+  COLONY_EDICT_CATALOG,
+  COLONY_EDICT_IDS,
+  MAX_ACTIVE_COLONY_EDICTS,
+  enactColonyEdict,
+  getActiveColonyEdicts,
+  repealColonyEdict,
+  type ColonyEdictId,
+} from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
 import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
+import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
@@ -1104,6 +1121,20 @@ export interface CrewMoralePlan {
   minStress?: number;
 }
 
+export const VALID_COLONY_EDICT_IDS: readonly ColonyEdictId[] = COLONY_EDICT_IDS;
+
+export const VALID_FESTIVAL_KINDS: readonly ColonyFestivalKind[] = [
+  'harvest_feast',
+  'victory_toast',
+  'winter_hearth',
+  'founding_day',
+];
+
+export interface ColonyEdictDirective {
+  id: ColonyEdictId;
+  action: 'enact' | 'repeal';
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1111,6 +1142,8 @@ export interface LeaderCivDirectives {
   strategic_note?: string;
   leader_speech?: string;
   storylet_option?: number;
+  colony_edict?: ColonyEdictDirective;
+  hold_festival?: ColonyFestivalKind;
 }
 
 export interface ProductionStationCounts {
@@ -1184,6 +1217,19 @@ export interface CivEconomySnapshot {
   };
 }
 
+export interface CivCharterEdictsSnapshot {
+  active: ColonyEdictId[];
+  max: number;
+  available: ColonyEdictId[];
+}
+
+export interface CivFestivalsSnapshot {
+  active?: ColonyFestivalKind;
+  cooldown: number;
+  mealCost: number;
+  eligible: ColonyFestivalKind[];
+}
+
 export interface CivilizationContext {
   districts: {
     productionStations: ProductionStationCounts;
@@ -1192,6 +1238,9 @@ export interface CivilizationContext {
   };
   society: CivSocietySnapshot;
   economy: CivEconomySnapshot;
+  charter_edicts: CivCharterEdictsSnapshot;
+  festivals: CivFestivalsSnapshot;
+  private_venues: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1210,6 +1259,8 @@ export interface ActiveCivDirectivesView {
   strategicNote?: string;
   lastLeaderSpeech?: string;
   lastStoryletOutcome?: string;
+  lastEdictOutcome?: string;
+  lastFestivalOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1224,6 +1275,8 @@ type StoredCivDirector = {
   strategicNote?: string;
   lastLeaderSpeech?: string;
   lastStoryletOutcome?: string;
+  lastEdictOutcome?: string;
+  lastFestivalOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1287,6 +1340,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.strategicNote ? { strategicNote: d.strategicNote } : {}),
     ...(d.lastLeaderSpeech ? { lastLeaderSpeech: d.lastLeaderSpeech } : {}),
     ...(d.lastStoryletOutcome ? { lastStoryletOutcome: d.lastStoryletOutcome } : {}),
+    ...(d.lastEdictOutcome ? { lastEdictOutcome: d.lastEdictOutcome } : {}),
+    ...(d.lastFestivalOutcome ? { lastFestivalOutcome: d.lastFestivalOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1337,6 +1392,8 @@ export interface CivDirectiveOutcome {
   strategicNote?: string;
   leaderSpeech?: string;
   storyletResolved?: string;
+  edictOutcome?: string;
+  festivalHeld?: ColonyFestivalKind;
 }
 
 /**
@@ -1511,6 +1568,127 @@ export function applyCivDirectives(
     }
   }
 
+  let edictOutcome: string | undefined;
+  if (directives.colony_edict !== undefined) {
+    const ce = directives.colony_edict;
+    if (
+      !isPlainObject(ce) ||
+      typeof ce.id !== 'string' ||
+      !(VALID_COLONY_EDICT_IDS as readonly string[]).includes(ce.id) ||
+      (ce.action !== 'enact' && ce.action !== 'repeal')
+    ) {
+      rejected.push('Invalid colony_edict directive rejected.');
+    } else {
+      const edictId = ce.id as ColonyEdictId;
+      const res = ce.action === 'enact' ? enactColonyEdict(s, edictId) : repealColonyEdict(s, edictId);
+      if (res.ok) {
+        const def = COLONY_EDICT_CATALOG[edictId];
+        const verb = ce.action === 'enact' ? 'enacted' : 'repealed';
+        edictOutcome = `${ce.action}:${edictId}`;
+        next.lastEdictOutcome = sanitizeCouncilText(`${def.label} (${verb})`, 96, meta?.secrets);
+        applied.push(`edict:${ce.action}:${edictId}`);
+        changed = true;
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const decreeBubble = sanitizeSpeechBubbleText(
+            ce.action === 'enact'
+              ? `By charter decree: ${def.label} is now law!`
+              : `Charter decree: ${def.label} is repealed.`,
+            72,
+            meta?.secrets,
+          );
+          if (decreeBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: decreeBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-edict-${ce.action}-${edictId}-${grant}-${s.living.serial}`,
+            text: `${leaderPawn.name} ${verb} charter edict ${def.label}.`,
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: ce.action === 'enact' ? `Leader Decree: ${def.label}` : `Leader Repeal: ${def.label}`,
+            text:
+              ce.action === 'enact'
+                ? `${leaderPawn.name} enacted ${def.label} (${def.upside}; tradeoff: ${def.downside}).`
+                : `${leaderPawn.name} repealed ${def.label} by council decree.`,
+            plan: `leader_edict_${ce.action}_${edictId}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        rejected.push(`Unable to ${ce.action} edict "${edictId}" (${res.reason}).`);
+      }
+    }
+  }
+
+  let festivalHeld: ColonyFestivalKind | undefined;
+  if (directives.hold_festival !== undefined) {
+    const kind = directives.hold_festival;
+    if (typeof kind !== 'string' || !(VALID_FESTIVAL_KINDS as readonly string[]).includes(kind)) {
+      rejected.push('Invalid hold_festival kind rejected.');
+    } else {
+      const festKind = kind as ColonyFestivalKind;
+      const res = triggerColonyFestival(s, festKind);
+      if (res.ok && res.festival) {
+        const fest = res.festival;
+        festivalHeld = festKind;
+        next.lastFestivalOutcome = sanitizeCouncilText(
+          `${fest.title} (-${fest.mealsSpent} meals)`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`festival:${festKind}`);
+        changed = true;
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const festBubble = leaderSpeech
+            ? leaderSpeech
+            : sanitizeSpeechBubbleText(
+                `By council decree, let the ${fest.title} begin!`,
+                72,
+                meta?.secrets,
+              );
+          if (festBubble) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: festBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-festival-${festKind}-${grant}-${s.living.serial}`,
+            text: `${leaderPawn.name} proclaimed ${fest.title} (-${fest.mealsSpent} meals).`,
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: `Leader Decree: ${fest.title}`,
+            text: `${leaderPawn.name} called the ${fest.title} (-${fest.mealsSpent} meals, +${fest.moodBonusApplied} mood).`,
+            plan: `leader_festival_${festKind}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        rejected.push(`Unable to hold festival "${festKind}" (${res.reason}).`);
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -1523,6 +1701,8 @@ export function applyCivDirectives(
     ...(strategicNote ? { strategicNote } : {}),
     ...(leaderSpeech ? { leaderSpeech } : {}),
     ...(storyletResolved ? { storyletResolved } : {}),
+    ...(edictOutcome ? { edictOutcome } : {}),
+    ...(festivalHeld ? { festivalHeld } : {}),
   };
 }
 
@@ -1720,6 +1900,7 @@ export function adviserContext(s: GameState): CivilizationContext {
       : undefined;
 
   type ExternalCivProbe = GameState & {
+    civicPolitics16?: Partial<CivicPolitics16State>;
     geopoliticsLegacy17?: {
       lodgingGuests?: Array<{ status?: string }>;
       lineageRegistry?: { heirlooms?: Array<{ assetId?: string }> };
@@ -1775,6 +1956,43 @@ export function adviserContext(s: GameState): CivilizationContext {
   const mealsPerCrew = Number((meals / Math.max(1, crew.length)).toFixed(1));
   const cookableMeals = Math.floor(rawFood / 2);
 
+  // 4. Civic Charter Edicts, Colony Festivals & Citizen-Run Private Venues (pure peek, zero state allocation)
+  const activeEdicts = getActiveColonyEdicts(s).map(e => e.id);
+  const activeEdictSet = new Set<ColonyEdictId>(activeEdicts);
+  const charter_edicts: CivCharterEdictsSnapshot = {
+    active: activeEdicts,
+    max: MAX_ACTIVE_COLONY_EDICTS,
+    available: COLONY_EDICT_IDS.filter(id => !activeEdictSet.has(id)),
+  };
+
+  let activeFestival: ColonyFestivalKind | undefined;
+  if (isColonyFestivalDay(s)) {
+    const history = ext.civicPolitics16?.festivalHistory;
+    if (Array.isArray(history)) {
+      for (let i = history.length - 1; i >= 0; i--) {
+        const entry = history[i];
+        if (entry && entry.day === s.day && (VALID_FESTIVAL_KINDS as readonly string[]).includes(entry.kind)) {
+          activeFestival = entry.kind;
+          break;
+        }
+      }
+    }
+  }
+  const festElig = canHoldColonyFestival(s);
+  const festivals: CivFestivalsSnapshot = {
+    ...(activeFestival ? { active: activeFestival } : {}),
+    cooldown: bounded(festElig.cooldownRemainingDays, 99, 0),
+    mealCost: bounded(festElig.mealCost, 999, 0),
+    eligible: festElig.allowed ? [...VALID_FESTIVAL_KINDS] : [],
+  };
+
+  const private_venues = bounded(
+    (ext.civicPolitics16?.enterprises ?? []).filter(
+      e => e?.active && (e.kind === 'tavern' || e.venueType === 'tavern_bar' || e.venueType === 'hearth_cafe'),
+    ).length,
+    99,
+  );
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -1808,6 +2026,9 @@ export function adviserContext(s: GameState): CivilizationContext {
         cookableMeals,
       },
     },
+    charter_edicts,
+    festivals,
+    private_venues,
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan)
       ? {
           activeDirective: {
@@ -1860,6 +2081,22 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
           })),
         }
       : undefined;
+  const rawEdicts = civ.charter_edicts;
+  const activeEdicts = (rawEdicts?.active ?? [])
+    .filter((id): id is ColonyEdictId => (VALID_COLONY_EDICT_IDS as readonly string[]).includes(id))
+    .slice(0, MAX_ACTIVE_COLONY_EDICTS);
+  const activeEdictSet = new Set<ColonyEdictId>(activeEdicts);
+  const availableEdicts = (rawEdicts?.available ?? COLONY_EDICT_IDS.filter(id => !activeEdictSet.has(id)))
+    .filter((id): id is ColonyEdictId => (VALID_COLONY_EDICT_IDS as readonly string[]).includes(id) && !activeEdictSet.has(id))
+    .slice(0, COLONY_EDICT_IDS.length);
+  const rawFest = civ.festivals;
+  const activeFest =
+    rawFest?.active && (VALID_FESTIVAL_KINDS as readonly string[]).includes(rawFest.active)
+      ? rawFest.active
+      : undefined;
+  const eligibleFests = (rawFest?.eligible ?? [])
+    .filter((k): k is ColonyFestivalKind => (VALID_FESTIVAL_KINDS as readonly string[]).includes(k))
+    .slice(0, VALID_FESTIVAL_KINDS.length);
   return {
     districts: {
       productionStations: {
@@ -1921,6 +2158,18 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
         cookableMeals: bounded(civ.economy.foodBalance.cookableMeals),
       },
     },
+    charter_edicts: {
+      active: activeEdicts,
+      max: bounded(rawEdicts?.max ?? MAX_ACTIVE_COLONY_EDICTS, MAX_ACTIVE_COLONY_EDICTS, 1),
+      available: availableEdicts,
+    },
+    festivals: {
+      ...(activeFest ? { active: activeFest } : {}),
+      cooldown: bounded(rawFest?.cooldown ?? 0, 99, 0),
+      mealCost: bounded(rawFest?.mealCost ?? 0, 999, 0),
+      eligible: eligibleFests,
+    },
+    private_venues: bounded(civ.private_venues ?? 0, 99, 0),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -1983,7 +2232,7 @@ function isSafeCouncilString(value: unknown, minLen: number, maxLen: number, sec
   return true;
 }
 
-const ALLOWED_LEADER_VOTE_KEYS = new Set([
+export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'choice',
   'reason',
   'district_focus',
@@ -1992,14 +2241,17 @@ const ALLOWED_LEADER_VOTE_KEYS = new Set([
   'strategic_note',
   'leader_speech',
   'storylet_option',
+  'colony_edict',
+  'hold_festival',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
 
-function parseLeaderDirectives(
+export function parseLeaderDirectives(
   parsed: Record<string, unknown>,
   secretToBlock?: string,
 ): LeaderCivDirectives | undefined {
+  if (!isPlainObject(parsed)) return undefined;
   const directives: LeaderCivDirectives = {};
   let hasAny = false;
 
@@ -2107,6 +2359,36 @@ function parseLeaderDirectives(
     }
     directives.storylet_option = parsed.storylet_option as number;
     hasAny = true;
+  }
+
+  // Strictly validate colony_edict; reject unknown IDs, actions, or extra fields safely without throwing.
+  if (parsed.colony_edict !== undefined && parsed.colony_edict !== null) {
+    const ce = parsed.colony_edict;
+    if (isPlainObject(ce)) {
+      const ceKeys = Object.keys(ce);
+      const validKeysOnly = ceKeys.every(k => k === 'id' || k === 'action');
+      const validId =
+        typeof ce.id === 'string' &&
+        (VALID_COLONY_EDICT_IDS as readonly string[]).includes(ce.id);
+      if (validKeysOnly && validId && (ce.action === 'enact' || ce.action === 'repeal')) {
+        directives.colony_edict = {
+          id: ce.id as ColonyEdictId,
+          action: ce.action,
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  // Strictly validate hold_festival; reject unknown festival kinds safely without throwing.
+  if (parsed.hold_festival !== undefined && parsed.hold_festival !== null) {
+    if (
+      typeof parsed.hold_festival === 'string' &&
+      (VALID_FESTIVAL_KINDS as readonly string[]).includes(parsed.hold_festival)
+    ) {
+      directives.hold_festival = parsed.hold_festival as ColonyFestivalKind;
+      hasAny = true;
+    }
   }
 
   return hasAny ? directives : undefined;
@@ -2238,14 +2520,16 @@ export async function requestCouncilAdvice(
 
   const leaderInstructions =
     (config.strategicReview
-      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
+      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, charter edicts, colony festivals, private venues, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
       : config.planning
-        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, and heirlooms.'
+        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, heirlooms, charter edicts, festivals, and private venues.'
         : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
     ' Return JSON only: {"choice":0,"reason":"short English reason"} plus optional safe fields: ' +
     '"district_focus":"production_hall|tavern|hearth_cafe|entertainment|fortify|balanced", ' +
     '"quota_priority":{"id":"tools|dressing|flour|weapons","action":"boost|tune","target":10}, ' +
     '"crew_morale_plan":{"venue":"tavern|hearth_cafe|entertainment|auto"}, ' +
+    '"colony_edict":{"id":"open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter","action":"enact|repeal"} (max 2 active; obey real tradeoffs), ' +
+    '"hold_festival":"harvest_feast|victory_toast|winter_hearth|founding_day" (only when civ.festivals.eligible is non-empty; spends real surplus meals), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

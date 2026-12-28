@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Circle,
   Clock,
+  Coffee,
   Crown,
   Eye,
   HeartHandshake,
@@ -24,6 +25,7 @@ import {
   TreePine,
   UserPlus,
   Users,
+  Wine,
 } from 'lucide-react';
 import { COLONY_EDICTS } from '../game/constants';
 import { enactColonyEdict } from '../game/engine';
@@ -50,14 +52,38 @@ import {
   type EverydayBonds16State,
   type SariArcStage,
 } from '../game/social/everydayBonds16';
-import type { CivicPolitics16State, CommitmentKind, EnterpriseKind } from '../game/social/civicPolitics16';
+import {
+  canHoldColonyFestival,
+  FESTIVAL_COOLDOWN_DAYS,
+  getEffectiveFestivalWorkMultiplier,
+  isColonyFestivalDay,
+  triggerColonyFestival,
+  type CivicPolitics16State,
+  type ColonyFestivalEligibility,
+  type ColonyFestivalKind,
+  type ColonyFestivalRecord,
+  type CommitmentKind,
+  type EnterpriseKind,
+  type PrivateEnterprise,
+  type TriggerColonyFestivalResult,
+} from '../game/social/civicPolitics16';
 import { buildFamilyTreeSnapshot, type FamilyTreeNode } from '../game/social/familyGenerations';
-import type {
-  HookActionKind,
-  HookStrength,
-  HookUseResult,
-  PortraitMarkKind,
-  SocietyLegacy16State,
+import {
+  COLONY_EDICT_CATALOG,
+  COLONY_EDICT_IDS,
+  enactColonyEdict as enactCharterEdict,
+  getActiveColonyEdicts,
+  getActiveEdictModifiers,
+  MAX_ACTIVE_COLONY_EDICTS,
+  repealColonyEdict as repealCharterEdict,
+  type ColonyEdictActionResult,
+  type ColonyEdictId,
+  type ColonyEdictModifiers,
+  type HookActionKind,
+  type HookStrength,
+  type HookUseResult,
+  type PortraitMarkKind,
+  type SocietyLegacy16State,
 } from '../game/social/societyLegacy16';
 import { addPawnMemory, exerciseSecretHook } from '../game/social/social';
 import { beliefRoster, beliefState, causes } from '../game/world/beliefs';
@@ -357,6 +383,15 @@ const ENTERPRISE_KIND_LABELS: Record<EnterpriseKind, string> = {
   workshop_shop: 'Artisan Shop',
   herbal_stall: 'Herbal Stall',
 };
+
+function resolveVenueKindLabel(
+  kind: EnterpriseKind,
+  venueType?: PrivateEnterprise['venueType']
+): string {
+  if (venueType === 'hearth_cafe') return 'Hearth Cafe';
+  if (venueType === 'tavern_bar') return 'Frontier Tavern';
+  return ENTERPRISE_KIND_LABELS[kind] ?? kind;
+}
 
 function mapTierToDynastyPhase(tier: SettlementTierId): DynastyPhaseId {
   if (tier === 'camp') return 'camp';
@@ -812,7 +847,7 @@ export function buildCivicDynastyViewModel(state: GameState): CivicDynastyViewMo
   const enterprises: EnterpriseViewItem[] = (politics?.enterprises ?? []).map((e) => ({
     id: e.id,
     name: e.name,
-    kindLabel: ENTERPRISE_KIND_LABELS[e.kind] ?? e.kind,
+    kindLabel: resolveVenueKindLabel(e.kind, e.venueType),
     proprietorName: e.proprietorName || resolvePawnName(state, e.proprietorId),
     active: Boolean(e.active),
     privateSilver: Math.max(0, Math.round(e.privateSilver || 0)),
@@ -1902,6 +1937,512 @@ export function holdColonyElectionAction(state: GameState): { ok: boolean; winne
   return { ok: true, winnerName: winner.name, message: `${winner.name} was elected Mayor of ${state.colonyName}!` };
 }
 
+// ============================================================================
+// Wave 14 Track 2: Civic Charter Edicts, Frontier Festivals & Citizen Venues
+// ============================================================================
+
+export interface CharterEdictViewItem {
+  id: ColonyEdictId;
+  label: string;
+  upside: string;
+  downside: string;
+  active: boolean;
+  enactedDay: number | null;
+  canEnact: boolean;
+  canRepeal: boolean;
+  disabledReason: string | null;
+}
+
+export interface CivicCharterEdictsViewModel {
+  activeCount: number;
+  maxActive: number;
+  slotsFull: boolean;
+  slotSummary: string;
+  edicts: CharterEdictViewItem[];
+  modifiers: ColonyEdictModifiers;
+}
+
+export const FRONTIER_FESTIVAL_KINDS: readonly ColonyFestivalKind[] = [
+  'harvest_feast',
+  'victory_toast',
+  'winter_hearth',
+  'founding_day',
+] as const;
+
+const FRONTIER_FESTIVAL_COPY: Record<
+  ColonyFestivalKind,
+  { title: string; subtitle: string }
+> = {
+  harvest_feast: {
+    title: 'Harvest Feast',
+    subtitle: 'Share the harvest bounty around the hearth tables.',
+  },
+  victory_toast: {
+    title: 'Victory Toast',
+    subtitle: 'Raise mugs together after defending the frontier.',
+  },
+  winter_hearth: {
+    title: 'Winter Hearth Festival',
+    subtitle: 'Warm broth and stories to lift winter spirits.',
+  },
+  founding_day: {
+    title: 'Founding Day Jubilee',
+    subtitle: 'Lanterns, bread, and songs honoring the settlement.',
+  },
+};
+
+const EMERGENCY_BLOCKER_LABELS: Record<string, string> = {
+  active_raid: 'active raid',
+  pending_raid_negotiation: 'raid parley',
+  active_fire: 'active fire',
+  medical_emergency: 'medical emergency',
+};
+
+export interface FrontierFestivalOptionView {
+  kind: ColonyFestivalKind;
+  title: string;
+  subtitle: string;
+  mealCost: number;
+  moodBonus: number;
+  stressRelief: number;
+  bondGain: number;
+  effectSummary: string;
+  canHost: boolean;
+  disabledReason: string | null;
+}
+
+export interface ActiveFestivalBannerView {
+  active: boolean;
+  title: string;
+  kind: ColonyFestivalKind | null;
+  day: number;
+  mealsSpent: number;
+  participantCount: number;
+  moodBonusApplied: number;
+  stressReducedTotal: number;
+  workOutputMult: number;
+  charterWorkTradeoffNote: string | null;
+}
+
+export interface FrontierFestivalsViewModel {
+  isFestivalToday: boolean;
+  activeBanner: ActiveFestivalBannerView | null;
+  eligibility: ColonyFestivalEligibility;
+  festivalCharterActive: boolean;
+  availableMeals: number;
+  requiredMealReserve: number;
+  mealCost: number;
+  cooldownRemainingDays: number;
+  cooldownDaysTotal: number;
+  emergencyBlockers: string[];
+  disabledReason: string | null;
+  canHostAny: boolean;
+  festivals: FrontierFestivalOptionView[];
+  recentHistory: Array<{
+    id: string;
+    day: number;
+    kind: ColonyFestivalKind;
+    title: string;
+    mealsSpent: number;
+    participantCount: number;
+    moodBonusApplied: number;
+  }>;
+}
+
+export const CITIZEN_VENUES_EMPTY_STATE =
+  'Builds organically once an enclosed Tavern or Hearth Cafe opens and thrives.';
+
+export interface CitizenVenueViewItem {
+  id: string;
+  name: string;
+  kind: EnterpriseKind;
+  venueType: 'tavern_bar' | 'hearth_cafe' | null;
+  venueKindLabel: string;
+  proprietorId: string;
+  proprietorName: string;
+  active: boolean;
+  patronsServed: number;
+  revenueSilver: number;
+  balanceSilver: number;
+  reputation: number;
+  stockTotal: number;
+  toolsDurability: number;
+  openedDay: number;
+}
+
+export interface PrivateCitizenVenuesViewModel {
+  venues: CitizenVenueViewItem[];
+  activeCount: number;
+  totalCount: number;
+  totalPatronsServed: number;
+  totalRevenueSilver: number;
+  totalBalanceSilver: number;
+  tavernCount: number;
+  hearthCafeCount: number;
+  emptyStateMessage: string;
+}
+
+function buildSafeGovernanceState(state: GameState): StateWithOptionalDepth {
+  const s = state as StateWithOptionalDepth;
+  return {
+    ...s,
+    day: Math.max(1, Math.floor(s.day || 1)),
+    pawns: Array.isArray(s.pawns) ? s.pawns : [],
+    tiles: Array.isArray(s.tiles) ? s.tiles : [],
+    resources: s.resources ?? {
+      wood: 0,
+      steel: 0,
+      stone: 0,
+      raw_food: 0,
+      meal: 0,
+      medicine: 0,
+      silver: 0,
+    },
+  };
+}
+
+function formatFestivalDisabledReason(
+  state: GameState,
+  eligibility: ColonyFestivalEligibility
+): string | null {
+  if (state.gameOver) return 'Colony has fallen';
+  if (state.victory) return 'Campaign already concluded';
+  if (eligibility.allowed) return null;
+  if (eligibility.participantCount < 1) {
+    return 'Need at least 1 active colonist at camp';
+  }
+  if (eligibility.emergencyBlockers.length > 0) {
+    const labels = eligibility.emergencyBlockers.map(
+      (code) => EMERGENCY_BLOCKER_LABELS[code] ?? code.replace(/_/g, ' ')
+    );
+    return `Blocked during emergency: ${labels.join(', ')}`;
+  }
+  if (eligibility.cooldownRemainingDays > 0) {
+    return `Cooldown active: ${eligibility.cooldownRemainingDays} day${
+      eligibility.cooldownRemainingDays === 1 ? '' : 's'
+    } remaining`;
+  }
+  const needed = eligibility.mealCost + eligibility.requiredMealReserve;
+  return `Need ${needed} meals (${eligibility.mealCost} cost + ${eligibility.requiredMealReserve} reserve; have ${eligibility.availableMeals})`;
+}
+
+/**
+ * Pure read-only view-model for Wave 13 Civic Charter Edicts (max 2 active).
+ * Never mutates state or allocates societyLegacy16 on fresh/sparse saves.
+ */
+export function buildCivicCharterEdictsViewModel(state: GameState): CivicCharterEdictsViewModel {
+  const safeState = buildSafeGovernanceState(state);
+  const activeList = getActiveColonyEdicts(safeState);
+  const activeMap = new Map(activeList.map((entry) => [entry.id, entry.enactedDay]));
+  const modifiers = getActiveEdictModifiers(safeState);
+  const activeCount = activeList.length;
+  const maxActive = MAX_ACTIVE_COLONY_EDICTS;
+  const slotsFull = activeCount >= maxActive;
+  const campaignEnded = Boolean(safeState.gameOver || safeState.victory);
+  const campaignReason = safeState.gameOver
+    ? 'Colony has fallen'
+    : safeState.victory
+      ? 'Campaign already concluded'
+      : null;
+
+  const edicts: CharterEdictViewItem[] = COLONY_EDICT_IDS.map((id) => {
+    const def = COLONY_EDICT_CATALOG[id];
+    const enactedDay = activeMap.get(id) ?? null;
+    const active = enactedDay !== null;
+    const canEnact = !campaignEnded && !active && !slotsFull;
+    const canRepeal = !campaignEnded && active;
+
+    let disabledReason: string | null = null;
+    if (campaignReason) {
+      disabledReason = campaignReason;
+    } else if (!active && slotsFull) {
+      disabledReason = `Max ${maxActive}/${maxActive} charter edicts active — repeal one first`;
+    }
+
+    return {
+      id,
+      label: def.label,
+      upside: def.upside,
+      downside: def.downside,
+      active,
+      enactedDay,
+      canEnact,
+      canRepeal,
+      disabledReason,
+    };
+  });
+
+  return {
+    activeCount,
+    maxActive,
+    slotsFull,
+    slotSummary: `${activeCount}/${maxActive} Active`,
+    edicts,
+    modifiers,
+  };
+}
+
+/**
+ * Interactive action: Enact a Wave 13 Civic Charter Edict (strict max-2 enforcement).
+ */
+export function enactCharterEdictAction(
+  state: GameState,
+  edictId: ColonyEdictId
+): ColonyEdictActionResult & { message: string } {
+  if (state.gameOver || state.victory) {
+    const modifiers = getActiveEdictModifiers(buildSafeGovernanceState(state));
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      edictId,
+      activeEdicts: modifiers.activeEdicts,
+      modifiers,
+      message: 'Cannot change charter edicts after the campaign ends.',
+    };
+  }
+  const res = enactCharterEdict(state, edictId);
+  if (res.ok) {
+    return { ...res, message: res.reason };
+  }
+  if (res.reason === 'max_edicts_reached') {
+    return {
+      ...res,
+      message: `Cannot enact: ${MAX_ACTIVE_COLONY_EDICTS}/${MAX_ACTIVE_COLONY_EDICTS} charter edict slots are full. Repeal an active edict first.`,
+    };
+  }
+  if (res.reason === 'already_active') {
+    return {
+      ...res,
+      message: `${COLONY_EDICT_CATALOG[edictId]?.label ?? edictId} is already active.`,
+    };
+  }
+  return {
+    ...res,
+    message: `Could not enact charter edict (${res.reason.replace(/_/g, ' ')}).`,
+  };
+}
+
+/**
+ * Interactive action: Repeal an active Wave 13 Civic Charter Edict.
+ */
+export function repealCharterEdictAction(
+  state: GameState,
+  edictId: ColonyEdictId
+): ColonyEdictActionResult & { message: string } {
+  if (state.gameOver || state.victory) {
+    const modifiers = getActiveEdictModifiers(buildSafeGovernanceState(state));
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      edictId,
+      activeEdicts: modifiers.activeEdicts,
+      modifiers,
+      message: 'Cannot repeal charter edicts after the campaign ends.',
+    };
+  }
+  const res = repealCharterEdict(state, edictId);
+  if (res.ok) {
+    return { ...res, message: res.reason };
+  }
+  if (res.reason === 'not_active') {
+    return {
+      ...res,
+      message: `${COLONY_EDICT_CATALOG[edictId]?.label ?? edictId} is not currently active.`,
+    };
+  }
+  return {
+    ...res,
+    message: `Could not repeal charter edict (${res.reason.replace(/_/g, ' ')}).`,
+  };
+}
+
+/**
+ * Interactive action: 1-tap toggle for a Civic Charter Edict (Repeal if active, Enact if inactive).
+ */
+export function toggleCharterEdictAction(
+  state: GameState,
+  edictId: ColonyEdictId
+): ColonyEdictActionResult & { action: 'enact' | 'repeal'; message: string } {
+  const isActive = getActiveColonyEdicts(buildSafeGovernanceState(state)).some((e) => e.id === edictId);
+  if (isActive) {
+    return { ...repealCharterEdictAction(state, edictId), action: 'repeal' };
+  }
+  return { ...enactCharterEdictAction(state, edictId), action: 'enact' };
+}
+
+/**
+ * Pure read-only view-model for Wave 13 Frontier Festivals.
+ * Never mutates state or allocates civicPolitics16 on fresh/sparse saves.
+ */
+export function buildFrontierFestivalsViewModel(state: GameState): FrontierFestivalsViewModel {
+  const safeState = buildSafeGovernanceState(state);
+  const eligibility = canHoldColonyFestival(safeState);
+  const mods = getActiveEdictModifiers(safeState);
+  const festivalCharterActive = mods.activeEdicts.includes('festival_charter');
+  const isFestivalToday = isColonyFestivalDay(safeState);
+  const workOutputMult = getEffectiveFestivalWorkMultiplier(safeState);
+  const politics = safeState.civicPolitics16?.version === 1 ? safeState.civicPolitics16 : undefined;
+  const rawHistory: ColonyFestivalRecord[] = Array.isArray(politics?.festivalHistory)
+    ? politics!.festivalHistory!
+    : [];
+
+  const moodBonus = 10 + mods.festivalMoodBonus;
+  const stressRelief = 22 + mods.festivalStressReliefBonus;
+  const bondGain = 4 + mods.festivalBondGainBonus;
+  const effectSummary = `+${moodBonus} mood · -${stressRelief} stress · +${bondGain} bonds`;
+
+  const disabledReason = formatFestivalDisabledReason(safeState, eligibility);
+  const canHostAny = !safeState.gameOver && !safeState.victory && eligibility.allowed;
+
+  let activeBanner: ActiveFestivalBannerView | null = null;
+  if (isFestivalToday) {
+    const todayRecord = [...rawHistory].reverse().find((r) => r.day === safeState.day) ?? null;
+    const workPenaltyPct = workOutputMult < 1 ? Math.round((1 - workOutputMult) * 100) : 0;
+    activeBanner = {
+      active: true,
+      title: todayRecord?.title ?? 'Frontier Celebration',
+      kind: todayRecord?.kind ?? null,
+      day: safeState.day,
+      mealsSpent: todayRecord?.mealsSpent ?? 0,
+      participantCount: todayRecord?.participantIds?.length ?? eligibility.participantCount,
+      moodBonusApplied: todayRecord?.moodBonusApplied ?? moodBonus,
+      stressReducedTotal: Math.round(todayRecord?.stressReducedTotal ?? 0),
+      workOutputMult,
+      charterWorkTradeoffNote:
+        workPenaltyPct > 0
+          ? `Festival Charter tradeoff: -${workPenaltyPct}% work output today`
+          : null,
+    };
+  }
+
+  const festivals: FrontierFestivalOptionView[] = FRONTIER_FESTIVAL_KINDS.map((kind) => {
+    const copy = FRONTIER_FESTIVAL_COPY[kind];
+    return {
+      kind,
+      title: copy.title,
+      subtitle: copy.subtitle,
+      mealCost: eligibility.mealCost,
+      moodBonus,
+      stressRelief,
+      bondGain,
+      effectSummary,
+      canHost: canHostAny,
+      disabledReason,
+    };
+  });
+
+  const recentHistory = [...rawHistory]
+    .slice(-3)
+    .reverse()
+    .map((r) => ({
+      id: r.id,
+      day: r.day,
+      kind: r.kind,
+      title: r.title,
+      mealsSpent: r.mealsSpent,
+      participantCount: r.participantIds.length,
+      moodBonusApplied: r.moodBonusApplied,
+    }));
+
+  return {
+    isFestivalToday,
+    activeBanner,
+    eligibility,
+    festivalCharterActive,
+    availableMeals: eligibility.availableMeals,
+    requiredMealReserve: eligibility.requiredMealReserve,
+    mealCost: eligibility.mealCost,
+    cooldownRemainingDays: eligibility.cooldownRemainingDays,
+    cooldownDaysTotal: FESTIVAL_COOLDOWN_DAYS,
+    emergencyBlockers: [...eligibility.emergencyBlockers],
+    disabledReason,
+    canHostAny,
+    festivals,
+    recentHistory,
+  };
+}
+
+/**
+ * Interactive action: Host a Frontier Festival. Strictly enforces real meal cost,
+ * reserve buffer, cooldown, and emergency blockers (NEVER free!).
+ */
+export function hostFrontierFestivalAction(
+  state: GameState,
+  kind: ColonyFestivalKind
+): TriggerColonyFestivalResult & { message: string } {
+  const safeState = buildSafeGovernanceState(state);
+  if (state.gameOver || state.victory) {
+    const eligibility = canHoldColonyFestival(safeState, kind);
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      eligibility,
+      message: 'Cannot host a festival after the campaign ends.',
+    };
+  }
+  const res = triggerColonyFestival(state, kind);
+  if (res.ok && res.festival) {
+    return {
+      ...res,
+      message: `${res.festival.title} hosted! Spent ${res.festival.mealsSpent} meals for ${res.festival.participantIds.length} colonists (+${res.festival.moodBonusApplied} mood).`,
+    };
+  }
+  const friendly =
+    formatFestivalDisabledReason(state, res.eligibility) ??
+    `Festival unavailable (${res.reason.replace(/_/g, ' ')}).`;
+  return {
+    ...res,
+    message: friendly,
+  };
+}
+
+/**
+ * Pure read-only view-model for organically opened citizen-run Frontier Taverns
+ * and Hearth Cafes (and other private citizen venues). Zero state mutations.
+ */
+export function buildPrivateCitizenVenuesViewModel(state: GameState): PrivateCitizenVenuesViewModel {
+  const s = state as StateWithOptionalDepth;
+  const politics = s.civicPolitics16?.version === 1 ? s.civicPolitics16 : undefined;
+  const rawEnterprises: PrivateEnterprise[] = Array.isArray(politics?.enterprises)
+    ? politics!.enterprises
+    : [];
+
+  const venues: CitizenVenueViewItem[] = rawEnterprises.map((ent) => ({
+    id: ent.id,
+    name: ent.name,
+    kind: ent.kind,
+    venueType: ent.venueType ?? null,
+    venueKindLabel: resolveVenueKindLabel(ent.kind, ent.venueType),
+    proprietorId: ent.proprietorId,
+    proprietorName: ent.proprietorName || resolvePawnName(state, ent.proprietorId),
+    active: Boolean(ent.active),
+    patronsServed: Math.max(0, Math.round(ent.totalServings || 0)),
+    revenueSilver: Math.max(0, Math.round(ent.totalRevenueSilver || 0)),
+    balanceSilver: Math.max(0, Math.round(ent.privateSilver || 0)),
+    reputation: Math.max(0, Math.round(ent.reputation || 0)),
+    stockTotal: Object.values(ent.stock ?? {}).reduce(
+      (sum, qty) => sum + Math.max(0, Math.round(qty || 0)),
+      0
+    ),
+    toolsDurability: Math.max(0, Math.round(ent.toolsDurability || 0)),
+    openedDay: Math.max(1, Math.floor(ent.openedDay || 1)),
+  }));
+
+  return {
+    venues,
+    activeCount: venues.filter((v) => v.active).length,
+    totalCount: venues.length,
+    totalPatronsServed: venues.reduce((sum, v) => sum + v.patronsServed, 0),
+    totalRevenueSilver: venues.reduce((sum, v) => sum + v.revenueSilver, 0),
+    totalBalanceSilver: venues.reduce((sum, v) => sum + v.balanceSilver, 0),
+    tavernCount: venues.filter(
+      (v) => v.venueType === 'tavern_bar' || (!v.venueType && v.kind === 'tavern')
+    ).length,
+    hearthCafeCount: venues.filter((v) => v.venueType === 'hearth_cafe').length,
+    emptyStateMessage: CITIZEN_VENUES_EMPTY_STATE,
+  };
+}
+
 type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
@@ -2138,10 +2679,15 @@ export function FrontierInnSection({ s, save }: { s: GameState; save?: () => voi
 export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }) {
   const [filter, setFilter] = useState<DynastySubFilter>('all');
   const [panelTick, setPanelTick] = useState(0);
+  const [charterFeedback, setCharterFeedback] = useState<string | null>(null);
+  const [festivalFeedback, setFestivalFeedback] = useState<string | null>(null);
   const [politicsFeedback, setPoliticsFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
+  const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
+  const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
+  const venuesVm = useMemo(() => buildPrivateCitizenVenuesViewModel(s), [s, panelTick]);
   const politicsVm = useMemo(() => buildPoliticsHooksViewModel(s), [s, panelTick]);
 
   const showInn = filter === 'all' || filter === 'inn';
@@ -2149,6 +2695,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const showCivic = filter === 'all' || filter === 'civic';
   const showStories = filter === 'all' || filter === 'stories';
   const showDynasty = filter === 'all' || filter === 'dynasty';
+  const showCharterAndFestivals = showPolitics || showCivic;
+  const showCitizenVenues = showCivic || showDynasty;
 
   const filters: ReadonlyArray<{ id: DynastySubFilter; label: string }> = [
     { id: 'all', label: 'All' },
@@ -2159,6 +2707,18 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     { id: 'dynasty', label: 'Dynasty & Work' },
   ];
 
+  const notifyCharter = (message: string, ok: boolean) => {
+    setCharterFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyFestival = (message: string, ok: boolean) => {
+    setFestivalFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   const notifyPolitics = (message: string, ok: boolean) => {
     setPoliticsFeedback(message);
     setPanelTick((t) => t + 1);
@@ -2166,7 +2726,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   };
 
   return (
-    <div className="space-y-3" data-testid="civic-dynasty-tab">
+    <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
       <div
         role="group"
@@ -2195,7 +2755,367 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
       {showInn && <FrontierInnSection s={s} save={save} />}
 
       {/* ================================================================= */}
-      {/* CARD 0B: POLITICS, LAWS & NORLAND LEVERAGE HOOKS                  */}
+      {/* CARD 0B: CIVIC CHARTER EDICTS (MAX 2 ACTIVE)                      */}
+      {/* ================================================================= */}
+      {showCharterAndFestivals && (
+        <section className={cardCls} data-testid="civic-charter-edicts-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <ScrollText size={18} aria-hidden="true" /> Civic Charter Edicts
+            </h3>
+            <span
+              data-testid="charter-edicts-slot-counter"
+              className={
+                'px-2 py-0.5 rounded-md text-xs font-bold rf-nums ' +
+                (charterVm.slotsFull
+                  ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                  : 'bg-[#65B5CE]/15 text-[#A1DCEB]')
+              }
+            >
+              {charterVm.slotSummary}
+            </span>
+          </div>
+
+          <p className={hintCls}>
+            Enact up to {charterVm.maxActive} strategic charter edicts at a time. Every charter carries a real frontier tradeoff.
+          </p>
+
+          {charterFeedback && (
+            <div
+              role="status"
+              className="rounded-xl bg-[#18282C] border border-[#E8AD55]/50 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{charterFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setCharterFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {charterVm.edicts.map((edict) => (
+              <article
+                key={edict.id}
+                data-testid={`charter-edict-${edict.id}`}
+                className={
+                  'rounded-xl border p-2.5 space-y-2 min-w-0 ' +
+                  (edict.active
+                    ? 'bg-[#182622]/90 border-[#71BD88]/55'
+                    : 'bg-[#11191C]/80 border-white/10')
+                }
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{edict.label}</strong>
+                  <span
+                    className={
+                      'text-[10px] font-bold px-2 py-0.5 rounded shrink-0 rf-nums ' +
+                      (edict.active
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : 'bg-[#1D2A2F] text-[#AEC0C1]')
+                    }
+                  >
+                    {edict.active ? `Active · Day ${edict.enactedDay}` : 'Available'}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="rounded-lg bg-[#71BD88]/15 border border-[#71BD88]/35 px-2 py-1 text-[11px] text-[#9BDFAC] break-words">
+                    <span className="font-bold uppercase tracking-wide text-[10px] mr-1">Upside:</span>
+                    {edict.upside}
+                  </div>
+                  <div className="rounded-lg bg-[#E8AD55]/15 border border-[#E8AD55]/40 px-2 py-1 text-[11px] text-[#F4C477] break-words">
+                    <span className="font-bold uppercase tracking-wide text-[10px] mr-1">Tradeoff:</span>
+                    {edict.downside}
+                  </div>
+                </div>
+
+                <div className="space-y-1 pt-0.5">
+                  <button
+                    type="button"
+                    data-testid={`charter-edict-btn-${edict.id}`}
+                    disabled={edict.active ? !edict.canRepeal : !edict.canEnact}
+                    onClick={() => {
+                      const res = toggleCharterEdictAction(s, edict.id);
+                      notifyCharter(res.message, res.ok);
+                    }}
+                    className={
+                      'w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold transition disabled:opacity-50 ' +
+                      (edict.active ? 'rim-btn-steel text-[#F4C477]' : 'rim-btn-brass')
+                    }
+                  >
+                    {edict.active ? 'Repeal' : 'Enact'}
+                  </button>
+                  {!edict.active && edict.disabledReason && (
+                    <p
+                      className="text-[11px] text-[#F49766] font-medium"
+                      data-testid={`charter-edict-reason-${edict.id}`}
+                    >
+                      {edict.disabledReason}
+                    </p>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0C: FRONTIER FESTIVALS                                       */}
+      {/* ================================================================= */}
+      {showCharterAndFestivals && (
+        <section className={cardCls} data-testid="frontier-festivals-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Sparkles size={18} aria-hidden="true" /> Frontier Festivals
+            </h3>
+            <span
+              className={
+                'px-2 py-0.5 rounded-md text-xs font-bold rf-nums ' +
+                (festivalsVm.isFestivalToday
+                  ? 'bg-[#E8AD55]/25 text-[#FFCA80]'
+                  : festivalsVm.canHostAny
+                    ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                    : 'bg-[#1D2A2F] text-[#AEC0C1]')
+              }
+            >
+              {festivalsVm.isFestivalToday
+                ? 'Celebration Active'
+                : festivalsVm.canHostAny
+                  ? `Ready · ${festivalsVm.mealCost} meals`
+                  : festivalsVm.cooldownRemainingDays > 0
+                    ? `Cooldown ${festivalsVm.cooldownRemainingDays}d`
+                    : 'Unavailable'}
+            </span>
+          </div>
+
+          {festivalFeedback && (
+            <div
+              role="status"
+              className="rounded-xl bg-[#18282C] border border-[#71BD88]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{festivalFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setFestivalFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Active Celebration Banner */}
+          {festivalsVm.activeBanner && (
+            <div
+              data-testid="active-festival-banner"
+              className="rounded-xl bg-[#2E2A1E] border border-[#E8AD55]/60 px-3 py-2.5 space-y-1"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <strong className="text-xs text-[#FFCA80] flex items-center gap-1.5">
+                  <Sparkles size={14} aria-hidden="true" /> Active Celebration: {festivalsVm.activeBanner.title}
+                </strong>
+                <span className="text-[11px] font-bold text-[#9BDFAC] rf-nums">
+                  Day {festivalsVm.activeBanner.day}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#F1EDE2] rf-nums">
+                {festivalsVm.activeBanner.participantCount} colonists celebrating · -{festivalsVm.activeBanner.mealsSpent} meals · +
+                {festivalsVm.activeBanner.moodBonusApplied} mood · -{festivalsVm.activeBanner.stressReducedTotal} stress
+              </p>
+              {festivalsVm.activeBanner.charterWorkTradeoffNote && (
+                <p className="text-[11px] text-[#F4C477] font-medium">
+                  {festivalsVm.activeBanner.charterWorkTradeoffNote}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Meal Reserve & Effect Summary */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs rf-nums">
+            <div className={subCardCls}>
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="text-[11px] text-[#AEC0C1]">Meal Cost &amp; Reserve</span>
+                {festivalsVm.festivalCharterActive && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#71BD88]/20 text-[#9BDFAC]">
+                    -25% Charter
+                  </span>
+                )}
+              </div>
+              <div className="font-bold text-[#F1EDE2]">
+                {festivalsVm.mealCost} meals cost{' '}
+                <span className="text-[11px] font-normal text-[#AEC0C1]">
+                  ({festivalsVm.availableMeals} avail · {festivalsVm.requiredMealReserve} reserve)
+                </span>
+              </div>
+            </div>
+            <div className={subCardCls}>
+              <div className="text-[11px] text-[#AEC0C1]">Celebration Boost</div>
+              <div className="font-bold text-[#9BDFAC]">
+                {festivalsVm.festivals[0]?.effectSummary}
+              </div>
+            </div>
+          </div>
+
+          {/* Blocker Notice When Hosting Is Disabled */}
+          {!festivalsVm.canHostAny && festivalsVm.disabledReason && (
+            <div
+              data-testid="festival-blocker-notice"
+              className="rounded-xl bg-[#2E1E1B] border border-[#F49766]/50 px-3 py-2 text-[11px] text-[#F4C477] font-medium flex items-start gap-2"
+            >
+              <AlertTriangle size={14} className="text-[#F49766] shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="min-w-0 break-words">{festivalsVm.disabledReason}</span>
+            </div>
+          )}
+
+          {/* 4 Frontier Festival Cards with 1-Tap Host Buttons */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {festivalsVm.festivals.map((fest) => (
+              <article
+                key={fest.kind}
+                data-testid={`frontier-festival-${fest.kind}`}
+                className={subCardCls + ' min-w-0'}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{fest.title}</strong>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#E8AD55]/20 text-[#F4C477] rf-nums shrink-0">
+                    {fest.mealCost} meals
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#B3C7C8] leading-snug">{fest.subtitle}</p>
+                <p className="text-[11px] text-[#9BDFAC] font-medium rf-nums">{fest.effectSummary}</p>
+                <button
+                  type="button"
+                  data-testid={`host-festival-btn-${fest.kind}`}
+                  disabled={!fest.canHost}
+                  onClick={() => {
+                    const res = hostFrontierFestivalAction(s, fest.kind);
+                    notifyFestival(res.message, res.ok);
+                  }}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                >
+                  Host {fest.title}
+                </button>
+              </article>
+            ))}
+          </div>
+
+          {festivalsVm.recentHistory.length > 0 && (
+            <div className="pt-2 border-t border-white/10 space-y-1">
+              <div className="text-[11px] font-bold text-[#AEC0C1]">Recent Celebrations</div>
+              <ul className="space-y-1">
+                {festivalsVm.recentHistory.map((item) => (
+                  <li
+                    key={item.id}
+                    className="rounded-lg bg-[#162125] px-2.5 py-1.5 text-[11px] text-[#DAE4E5] flex flex-wrap items-center justify-between gap-1.5 rf-nums"
+                  >
+                    <span>
+                      <strong className="text-[#FFCA80]">{item.title}</strong> (Day {item.day})
+                    </span>
+                    <span className="text-[#A1DCEB]">
+                      {item.participantCount} guests · -{item.mealsSpent} meals · +{item.moodBonusApplied} mood
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0D: PRIVATE CITIZEN VENUES (TAVERNS & HEARTH CAFES)          */}
+      {/* ================================================================= */}
+      {showCitizenVenues && (
+        <section className={cardCls} data-testid="private-citizen-venues-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Store size={18} aria-hidden="true" /> Private Citizen Venues
+            </h3>
+            <span className={pillCls}>
+              {venuesVm.activeCount > 0 ? `${venuesVm.activeCount} open` : 'Organic'}
+            </span>
+          </div>
+
+          {venuesVm.venues.length > 0 ? (
+            <>
+              <div className="grid grid-cols-3 gap-1.5 text-xs rf-nums">
+                <div className={subCardCls}>
+                  <div className="text-[10px] text-[#AEC0C1]">Patrons</div>
+                  <div className="font-bold text-[#F1EDE2]">{venuesVm.totalPatronsServed}</div>
+                </div>
+                <div className={subCardCls}>
+                  <div className="text-[10px] text-[#AEC0C1]">Revenue</div>
+                  <div className="font-bold text-[#9BDFAC]">{venuesVm.totalRevenueSilver}s</div>
+                </div>
+                <div className={subCardCls}>
+                  <div className="text-[10px] text-[#AEC0C1]">Balance</div>
+                  <div className="font-bold text-[#FFCA80]">{venuesVm.totalBalanceSilver}s</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {venuesVm.venues.map((venue) => (
+                  <article
+                    key={venue.id}
+                    data-testid={`citizen-venue-${venue.id}`}
+                    className={subCardCls + ' min-w-0'}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <strong className="text-xs text-[#F5EFE5] flex items-center gap-1.5 min-w-0 break-words">
+                        {venue.venueType === 'hearth_cafe' ? (
+                          <Coffee size={13} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Wine size={13} className="text-[#65B5CE] shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="truncate">{venue.name}</span>
+                      </strong>
+                      <span
+                        className={
+                          'text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ' +
+                          (venue.active
+                            ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                            : 'bg-[#2B2F33] text-[#AEC0C1]')
+                        }
+                      >
+                        {venue.venueKindLabel}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-[#DAE4E5]">
+                      Owner: <strong className="text-[#FFCA80]">{venue.proprietorName}</strong> ·{' '}
+                      <span className={venue.active ? 'text-[#9BDFAC]' : 'text-[#AEC0C1]'}>
+                        {venue.active ? 'Open' : 'Paused'}
+                      </span>
+                    </p>
+
+                    <div className="text-[11px] text-[#A1DCEB] rf-nums">
+                      Patrons served: <strong className="text-[#F1EDE2]">{venue.patronsServed}</strong> · Revenue{' '}
+                      <strong className="text-[#9BDFAC]">{venue.revenueSilver}s</strong> · Balance{' '}
+                      <strong className="text-[#FFCA80]">{venue.balanceSilver}s</strong>
+                    </div>
+
+                    <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                      Reputation {venue.reputation}/100 · Stock {venue.stockTotal} · Opened Day {venue.openedDay}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className={subCardCls} data-testid="citizen-venues-empty">
+              <p className={hintCls}>{venuesVm.emptyStateMessage}</p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0E: POLITICS, LAWS & NORLAND LEVERAGE HOOKS                  */}
       {/* ================================================================= */}
       {showPolitics && (
         <section className={cardCls} data-testid="politics-hooks-card">

@@ -118,6 +118,10 @@ import { runWave13Visuals25dTests } from './wave13Visuals25d.test';
 import { runWave13FestivalsEdictsTests } from './wave13FestivalsEdicts.test';
 import { runWave13MysteryExpeditionsTests } from './wave13MysteryExpeditions.test';
 import { runWave13WatchGatesHudTests } from './wave13WatchGatesHud.test';
+import { runWave14LiveCivicLoopTests } from './wave14LiveCivicLoop.test';
+import { runWave14CivicEdictsUiTests } from './wave14CivicEdictsUi.test';
+import { runWave14LlmGovernanceTests } from './wave14LlmGovernance.test';
+import { runWave14WorldMysteryUiTests } from './wave14WorldMysteryUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5816,6 +5820,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 166 (Wave 13 Living Colony Edicts, Tavern Festivals & Private Enterprises — Real Meal Feasts, Silver Conservation & 4 Tradeoff Edicts)',fn:async()=>{const r=await runWave13FestivalsEdictsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 167 (Wave 13 Frontier Mystery Chains & Surplus Autopilot Scouting — Observatory->Archive, Sanatorium->Conservatory & Safe Auto Scouts)',fn:async()=>{const r=await runWave13MysteryExpeditionsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 168 (Wave 13 Watch Gates, Physical Inn Guests & Leader Decree HUD — 1-Tap Gates Toggle, Inn Pan Pill & AI Decree Ribbon)',fn:async()=>{const r=await runWave13WatchGatesHudTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 169 (Wave 14 Live Civic Loop & Utility AI Edicts/Festivals — Daily Enterprise/Festival Stepping, Utility Shifts & Survival Invariant)',fn:async()=>{const r=await runWave14LiveCivicLoopTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 170 (Wave 14 Civic Charter Edicts, Frontier Festivals & Citizen Venues UI — Max-2 Tradeoff Controls, Meal Costs & 390px Mobile Fit)',fn:async()=>{const r=await runWave14CivicEdictsUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 171 (Wave 14 Leader LLM Civic Governance — Compact Context, Strict Edict/Festival Parser, Real Costs & On-Map Decrees)',fn:async()=>{const r=await runWave14LlmGovernanceTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 172 (Wave 14 Frontier Mystery Chains & Autonomous Scouting UI — 3 Multi-Stage Chains, Anti-Farming Clarity & Scouting Gates)',fn:async()=>{const r=await runWave14WorldMysteryUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

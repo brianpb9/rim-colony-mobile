@@ -33,6 +33,11 @@ import { getAmbientTemperature, getStationRoomWorkModifiers } from '../engine';
 import { canColonyReach, findPath } from '../pathfinding';
 import { getRelation } from '../social/social';
 import { findCompanion } from '../social/bonds';
+import { getActiveEdictModifiers } from '../social/societyLegacy16';
+import {
+  getEffectiveFestivalWorkMultiplier,
+  isColonyFestivalDay,
+} from '../social/civicPolitics16';
 import { findSocialVenueTile } from './roomDynamics';
 import {
   BodyPartSlot,
@@ -49,6 +54,13 @@ import {
 
 function dist(ax: number, ay: number, bx: number, by: number): number {
   return Math.hypot(ax - bx, ay - by);
+}
+
+function isDefenseOrPerimeterStructure(type: string | undefined): boolean {
+  if (!type) return false;
+  const def = STRUCTURES[type as keyof typeof STRUCTURES];
+  if (def?.category === 'defense') return true;
+  return type === 'wood_wall' || type === 'stone_wall' || type === 'door';
 }
 
 const ALL_SKILL_KEYS: SkillKey[] = [
@@ -684,6 +696,49 @@ export function chooseUtilityJob(
   const mentorShoot = getMentoredBonus(state, pawn, 'shooting');
   const mentorResearch = getMentoredBonus(state, pawn, 'intellectual');
 
+  // Wave 14: Live Colony Edicts & Active Festival Day Utility Modifiers
+  // CRITICAL SAFETY INVARIANT: survival emergencies ALWAYS suppress leisure/non-urgent edict boosts.
+  const edictMods = getActiveEdictModifiers(state);
+  const rawFestivalWorkMult = getEffectiveFestivalWorkMultiplier(state);
+  const festivalWorkMult = Number.isFinite(rawFestivalWorkMult) ? rawFestivalWorkMult : 1.0;
+  const isFestivalDay = isColonyFestivalDay(state) || festivalWorkMult < 1;
+  const hasOpenHearth = edictMods.activeEdicts.includes('open_hearth_hospitality');
+  const hasDoubleWatch = edictMods.activeEdicts.includes('double_watch_shifts');
+  const hasGuildCraft = edictMods.activeEdicts.includes('guild_craft_standards');
+  const hasFestivalCharter = edictMods.activeEdicts.includes('festival_charter');
+
+  const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+  const hasActiveFire = idx.fireTiles.length > 0;
+  const hasActiveThreat = campHasActiveThreat(state);
+  const hasColonyMedicalEmergency = state.pawns.some(
+    (p) => p.faction === 'colony' && !p.dead && isAtCamp(p) && (p.downed || p.bleeding > 0.15)
+  );
+  const pawnFreezingOutdoors =
+    !indoors &&
+    ambientTemp + warmth(pawn) <= (pawn.origin?.limitation === 'frost_sensitive' ? 7 : 3);
+  const pawnSurvivalEmergency =
+    pawn.food < 36 ||
+    pawn.rest < 26 ||
+    pawn.bleeding > 0.05 ||
+    pawn.hp < pawn.maxHp * 0.65 ||
+    limbInfo.anySevere ||
+    Boolean(pawn.illness && pawn.illness.severity > 0.25) ||
+    pawnFreezingOutdoors;
+  const anyEmergencyForLeisure =
+    hasActiveFire || hasActiveThreat || hasColonyMedicalEmergency || pawnSurvivalEmergency;
+
+  const effectiveFoodUnits = state.resources.meal + Math.floor(state.resources.raw_food * 0.5);
+  const foodStable = effectiveFoodUnits >= Math.max(4, colonistCount * 2);
+  const shelterStable = colonistCount > 0 && idx.shelteredBeds >= colonistCount;
+  const guildCraftStable = hasGuildCraft && foodStable && shelterStable && !anyEmergencyForLeisure;
+  const hasPerimeterRisk =
+    hasActiveThreat ||
+    idx.damagedStructures.some((t) => isDefenseOrPerimeterStructure(t.structure?.type)) ||
+    idx.blueprints.some((t) => isDefenseOrPerimeterStructure(t.blueprint?.structure)) ||
+    Boolean(state.weaponOrders?.items?.length) ||
+    (state.factions ?? []).some((f) => f.goodwill <= -40);
+  const festivalWorkMod = !anyEmergencyForLeisure && festivalWorkMult < 1 ? -5 : 0;
+
   // 7a. BUILD / DECONSTRUCT / REPAIR
   const buildPrio = getRolePriority(pawn, 'builder');
   if (buildPrio > 0) {
@@ -697,6 +752,14 @@ export function chooseUtilityJob(
     if (bp && bp.blueprint) {
       const d = dist(pawn.x, pawn.y, bp.x + 0.5, bp.y + 0.5);
       const bpName = STRUCTURES[bp.blueprint.structure].shortName;
+      const isDefenseBp = isDefenseOrPerimeterStructure(bp.blueprint.structure);
+      const watchBuildBoost =
+        hasDoubleWatch && !pawnSurvivalEmergency && !hasActiveFire && isDefenseBp
+          ? hasPerimeterRisk
+            ? 8
+            : 5
+          : 0;
+      const bpFestivalMod = isDefenseBp ? 0 : festivalWorkMod;
       candidates.push({
         jobType: 'build', adviserSite: bp,
         label: 'Build',
@@ -704,11 +767,16 @@ export function chooseUtilityJob(
           priorityScore(buildPrio) +
           pawn.skills.construction * 1.1 +
           mentorBuild.bonus + (remembered===bp ? 9 : 0) +
+          watchBuildBoost +
           heavyPenalty -
           d * 0.25 +
-          workSchedMod,
+          workSchedMod +
+          bpFestivalMod,
         reason: routeReason(joinReason(remembered===bp ? `finishing ${griefName}’s ${bpName}` :
-          `${bpName} blueprint waiting and Build priority is ${buildPrio}`, mentorBuild.note), bpAccess),
+          `${bpName} blueprint waiting and Build priority is ${buildPrio}`,
+          mentorBuild.note,
+          watchBuildBoost > 0 ? `Double Watch Shifts defense build (+${watchBuildBoost})` : '',
+          bpFestivalMod < 0 ? `Festival Charter day (-5)` : ''), bpAccess),
         apply: () => {
           const path = routeToWork(state,pawn,bp);
           if (!path) return false;
@@ -740,7 +808,8 @@ export function chooseUtilityJob(
           mentorBuild.bonus +
           heavyPenalty -
           d * 0.25 +
-          workSchedMod,
+          workSchedMod +
+          festivalWorkMod,
         reason: routeReason(joinReason(`deconstruct order queued and Build priority is ${buildPrio}`, mentorBuild.note), deconAccess),
         apply: () => {
           const path = routeToWork(state,pawn,decon);
@@ -766,6 +835,14 @@ export function chooseUtilityJob(
     if (damaged && damaged.structure) {
       const d = dist(pawn.x, pawn.y, damaged.x + 0.5, damaged.y + 0.5);
       const stName = STRUCTURES[damaged.structure.type].shortName;
+      const isDefenseRepair = isDefenseOrPerimeterStructure(damaged.structure.type);
+      const watchRepairBoost =
+        hasDoubleWatch && !pawnSurvivalEmergency && !hasActiveFire
+          ? isDefenseRepair || hasActiveThreat
+            ? 9
+            : 5
+          : 0;
+      const repairFestivalMod = isDefenseRepair || hasDoubleWatch ? 0 : festivalWorkMod;
       candidates.push({
         jobType: 'repair',
         label: 'Repair',
@@ -774,10 +851,16 @@ export function chooseUtilityJob(
           5 +
           pawn.skills.construction * 0.6 +
           mentorBuild.bonus +
+          watchRepairBoost +
           heavyPenalty -
           d * 0.25 +
-          workSchedMod,
-        reason: routeReason(joinReason(`damaged ${stName} needs repair (Build priority ${buildPrio})`, mentorBuild.note), damagedAccess),
+          workSchedMod +
+          repairFestivalMod,
+        reason: routeReason(joinReason(
+          `damaged ${stName} needs repair (Build priority ${buildPrio})`,
+          mentorBuild.note,
+          watchRepairBoost > 0 ? `Double Watch Shifts repair readiness (+${watchRepairBoost})` : ''
+        ), damagedAccess),
         apply: () => {
           const path = routeToWork(state,pawn,damaged);
           if (!path) return false;
@@ -798,19 +881,22 @@ export function chooseUtilityJob(
 
   const sewing = tailoringOrder(state,pawn,ambientTemp);
   if (sewing && (sewing.automatic || !handsFreeActive(state))) {
+    const guildTailorBoost = guildCraftStable ? 5 : 0;
     candidates.push({
       jobType:'tailor',
       label:sewingLabel(sewing),
-      score:sewing.automatic ? (ambientTemp<=9?70:57) : 75,
-      reason:!sewing.automatic?'player sewing order':sewing.pattern==='store'?'too warm for a coat':
-        sewing.pattern==='mend'?'repair worn clothing':'a warmer layer for cold weather',
+      score:(sewing.automatic ? (ambientTemp<=9?70:57) : 75) + guildTailorBoost,
+      reason:joinReason(
+        !sewing.automatic?'player sewing order':sewing.pattern==='store'?'too warm for a coat':
+          sewing.pattern==='mend'?'repair worn clothing':'a warmer layer for cold weather',
+        guildTailorBoost > 0 ? 'Guild Craft Standards (+5)' : ''
+      ),
       apply:()=>startTailoring(state,pawn,sewing),
     });
   }
 
   // 7b. COOK (Only powered stoves or campfires!)
   const cookPrio = getRolePriority(pawn, 'cook');
-  const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
   const ordered=cookPrio>0 && state.kitchen?.order && !storyCook(state,pawn) ? kitchenPlan(state):null;
   const dynamicMealTarget = mealTarget(state);
   if (cookPrio > 0 && (ordered ? ordered.dish :
@@ -881,7 +967,15 @@ export function chooseUtilityJob(
 
   const batch=workshopChoice(state,pawn);
   if (batch) {
-    candidates.push(batch);
+    if (guildCraftStable) {
+      candidates.push({
+        ...batch,
+        score: batch.score + 6,
+        reason: joinReason(batch.reason, 'Guild Craft Standards (+6)'),
+      });
+    } else {
+      candidates.push(batch);
+    }
   } else if (
     idx.blueprints.length === 0 &&
     !sleepHour &&
@@ -1008,12 +1102,28 @@ export function chooseUtilityJob(
           rawFood >= 60 && (plan.product === 'flour' || plan.product === 'bread' || plan.product === 'biscuits')
             ? 4
             : 0;
+        const guildAutoCraftBoost = guildCraftStable
+          ? plan.product === 'picks' || plan.product === 'tools'
+            ? 8
+            : 6
+          : 0;
+        const autoCraftFestivalMod = guildAutoCraftBoost > 0 ? 0 : festivalWorkMod;
         candidates.push({
           jobType: 'workshop',
           adviserSite: bestStation,
           label: `Auto-supply: ${recipe.name}`,
-          score: 48 + surplusFoodBoost + (4 - rolePrio) * 2 + roomBonus + workSchedMod,
-          reason: `${plan.why} (${roomMod.summary})`,
+          score:
+            48 +
+            surplusFoodBoost +
+            (4 - rolePrio) * 2 +
+            roomBonus +
+            guildAutoCraftBoost +
+            workSchedMod +
+            autoCraftFestivalMod,
+          reason: joinReason(
+            `${plan.why} (${roomMod.summary})`,
+            guildAutoCraftBoost > 0 ? `Guild Craft Standards (+${guildAutoCraftBoost})` : ''
+          ),
           apply: () => {
             if (!placeBatch(state, plan.product)) return false;
             const started = workshopChoice(state, pawn);
@@ -1026,13 +1136,24 @@ export function chooseUtilityJob(
   }
   if (state.weaponOrders?.items?.length && buildPrio > 0 && !handsFreeActive(state)) {
     const order = availableWeaponOrder(state, pawn);
-    if (order) candidates.push({
-      jobType: 'craft_weapon',
-      label: 'Crafting at the table',
-      score: 82 - buildPrio,
-      reason: 'player armory order',
-      apply: () => startWeaponOrder(state, pawn, order.id),
-    });
+    if (order) {
+      const watchArmoryBoost =
+        hasDoubleWatch && !pawnSurvivalEmergency && !hasActiveFire && !hasColonyMedicalEmergency
+          ? 6
+          : 0;
+      const guildArmoryBoost = guildCraftStable ? 6 : 0;
+      candidates.push({
+        jobType: 'craft_weapon',
+        label: 'Crafting at the table',
+        score: 82 - buildPrio + watchArmoryBoost + guildArmoryBoost,
+        reason: joinReason(
+          'player armory order',
+          watchArmoryBoost > 0 ? 'Double Watch Shifts armory readiness (+6)' : '',
+          guildArmoryBoost > 0 ? 'Guild Craft Standards (+6)' : ''
+        ),
+        apply: () => startWeaponOrder(state, pawn, order.id),
+      });
+    }
   }
 
   // 7c. MINE & CHOP
@@ -1057,11 +1178,13 @@ export function chooseUtilityJob(
           protestLaborPenalty +
           heavyPenalty -
           d * 0.25 +
-          workSchedMod,
+          workSchedMod +
+          festivalWorkMod,
         reason: routeReason(assigned ? 'the sandbag crew needs stone for cover' : joinReason(
           `mining order marked and Mine priority is ${minePrio}`,
           mentorMine.note,
-          protestingPromise ? 'Protesting broken promise (-22)' : ''
+          protestingPromise ? 'Protesting broken promise (-22)' : '',
+          festivalWorkMod < 0 ? 'Festival Charter day (-5)' : ''
         ), mineTAccess),
         apply: () => {
           const path = assigned ? quarryRoute(state,pawn,mineT) : routeToWork(state,pawn,mineT);
@@ -1107,12 +1230,14 @@ export function chooseUtilityJob(
           protestLaborPenalty +
           heavyPenalty -
           d * 0.25 +
-          workSchedMod,
+          workSchedMod +
+          festivalWorkMod,
         reason: routeReason(joinReason(
           restock ? `only ${Math.floor(state.resources.wood)} wood left, replenishing the reserve` :
           `timber marked for chopping (Grow priority ${growPrio})`,
           mentorGrow.note,
-          protestingPromise ? 'Protesting broken promise (-22)' : ''
+          protestingPromise ? 'Protesting broken promise (-22)' : '',
+          !restock && festivalWorkMod < 0 ? 'Festival Charter day (-5)' : ''
         ), chopTAccess),
         apply: () => {
           const path = routeToWork(state,pawn,chopT);
@@ -1176,7 +1301,8 @@ export function chooseUtilityJob(
             pawn.skills.growing * 1.0 +
             mentorGrow.bonus -
             d * 0.25 +
-            workSchedMod,
+            workSchedMod +
+            festivalWorkMod,
           reason: routeReason(joinReason(`open farm zone ready for ${crops[cropPlan(sowT)].name.toLowerCase()} (Grow priority ${growPrio})`, mentorGrow.note), sowTAccess),
           apply: () => {
             const path = routeToWork(state,pawn,sowT);
@@ -1326,16 +1452,20 @@ export function chooseUtilityJob(
           (hasWaitingBlueprints || hasReadyCrops || hasLooseItems || hasActiveWorkshopOrders)
             ? -8
             : 0;
+        const guildResearchBoost = guildCraftStable ? 6 : 0;
+        const resFestivalMod = guildResearchBoost > 0 || focused ? 0 : festivalWorkMod;
         candidates.push({
           jobType: 'research', adviserSite: desk,
           label: 'Research',
           score: Math.max(focused ? 81 : 0, priorityScore(resPrio) +
-            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod + villageWorkSoftener),
+            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod + villageWorkSoftener + guildResearchBoost + resFestivalMod),
           reason: joinReason(
             focused ? 'Research is my only assigned work. Studying '+techName :
             `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
             mentorResearch.note,
-            villageWorkSoftener < 0 ? 'yielding to daytime village work (-8)' : ''
+            villageWorkSoftener < 0 ? 'yielding to daytime village work (-8)' : '',
+            guildResearchBoost > 0 ? 'Guild Craft Standards (+6)' : '',
+            resFestivalMod < 0 ? 'Festival Charter day (-5)' : ''
           ),
           apply: () => {
             if(owner) {
@@ -1376,10 +1506,11 @@ export function chooseUtilityJob(
       candidates.push({
         jobType: 'haul',
         label: 'Hauling',
-        score: priorityScore(haulPrio) + protestLaborPenalty + heavyPenalty - d * 0.2 + workSchedMod,
+        score: priorityScore(haulPrio) + protestLaborPenalty + heavyPenalty - d * 0.2 + workSchedMod + festivalWorkMod,
         reason: joinReason(
           `loose ${looseItem.type.replace('_', ' ')} outside stockpile (Haul priority ${haulPrio})`,
-          protestingPromise ? 'Protesting broken promise (-22)' : ''
+          protestingPromise ? 'Protesting broken promise (-22)' : '',
+          festivalWorkMod < 0 ? 'Festival Charter day (-5)' : ''
         ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, looseItem.x, looseItem.y, {
@@ -1409,10 +1540,11 @@ export function chooseUtilityJob(
         candidates.push({
           jobType: 'clean',
           label: 'Cleaning',
-          score: priorityScore(haulPrio) - 10 + protestLaborPenalty + workSchedMod,
+          score: priorityScore(haulPrio) - 10 + protestLaborPenalty + workSchedMod + festivalWorkMod,
           reason: routeReason(joinReason(
             `colony floors need cleaning (Haul priority ${haulPrio})`,
-            protestingPromise ? 'Protesting broken promise (-22)' : ''
+            protestingPromise ? 'Protesting broken promise (-22)' : '',
+            festivalWorkMod < 0 ? 'Festival Charter day (-5)' : ''
           ), filthAccess),
           apply: () => {
             const path = routeToWork(state,pawn,filth);
@@ -1433,6 +1565,62 @@ export function chooseUtilityJob(
     }
   }
 
+  // 7g. DOUBLE WATCH SHIFTS: Perimeter Watch Patrol when raiders or perimeter risks exist
+  if (
+    hasDoubleWatch &&
+    hasPerimeterRisk &&
+    !hasActiveFire &&
+    !hasColonyMedicalEmergency &&
+    !pawnSurvivalEmergency &&
+    !sleepHour &&
+    !pawn.isYouth &&
+    (pawn.age ?? 25) >= 18 &&
+    pawn.hp >= pawn.maxHp * 0.75
+  ) {
+    const watchPosts = [
+      ...(idx.structureTiles.turret ?? []),
+      ...(idx.structureTiles.sandbag ?? []),
+      ...(idx.structureTiles.spike_trap ?? []),
+      ...(idx.structureTiles.mortar ?? []),
+      ...(idx.structureTiles.door ?? []),
+    ].filter(
+      (t) =>
+        Boolean(t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct') &&
+        dist(pawn.x, pawn.y, t.x + 0.5, t.y + 0.5) > 2.2 &&
+        !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+    );
+    const patrolPost = nearestFromList(watchPosts, pawn.x, pawn.y, (t) =>
+      canColonyReach(state, pawn.x, pawn.y, t.x, t.y, true)
+    );
+    if (patrolPost) {
+      const watchScore =
+        56 + (hasActiveThreat ? 8 : 0) + Math.min(6, Math.round(pawn.skills.shooting * 0.5));
+      candidates.push({
+        jobType: 'move',
+        label: 'Perimeter Watch',
+        score: watchScore,
+        reason: hasActiveThreat
+          ? 'Double Watch Shifts — patrolling perimeter defenses during active threat'
+          : 'Double Watch Shifts — patrolling perimeter defenses amid threat risk',
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, patrolPost.x, patrolPost.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (path.length === 0) return false;
+          pawn.path = path;
+          pawn.job = {
+            type: 'move',
+            targetX: patrolPost.x,
+            targetY: patrolPost.y,
+            label: 'Patrolling perimeter watch',
+          };
+          return true;
+        },
+      });
+    }
+  }
+
   // 8. LIVING COLONY AUTONOMY ("ANT-FARM WATCHABILITY"!)
   const joyNeed = 100 - (pawn.joy ?? 75);
   const socialNeed = 100 - (pawn.social ?? 75);
@@ -1442,8 +1630,49 @@ export function chooseUtilityJob(
   const protestNote = protestingPromise ? 'Protesting broken promise' : '';
   const calmWorkday = !hearthTime && !griefMem && !protestingPromise;
 
+  const festivalCelebrationActive = isFestivalDay && !anyEmergencyForLeisure;
+  const civicVenueParts: string[] = [];
+  const civicSocialParts: string[] = [];
+  let civicVenueBoost = 0;
+  let civicSocialBoost = 0;
+  if (!anyEmergencyForLeisure) {
+    if (hasOpenHearth) {
+      civicVenueBoost += 6;
+      civicSocialBoost += 4;
+      civicVenueParts.push('Open Hearth Hospitality (+6)');
+      civicSocialParts.push('Open Hearth Hospitality (+4)');
+    }
+    if (festivalCelebrationActive) {
+      const festVenuePts = festivalWorkMult < 1 ? 18 : 14;
+      const festSocialPts = festivalWorkMult < 1 ? 14 : 10;
+      civicVenueBoost += festVenuePts;
+      civicSocialBoost += festSocialPts;
+      civicVenueParts.push(
+        festivalWorkMult < 1
+          ? `Festival Day & Charter (+${festVenuePts})`
+          : `Festival Day celebration (+${festVenuePts})`
+      );
+      civicSocialParts.push(
+        festivalWorkMult < 1
+          ? `Festival Day & Charter (+${festSocialPts})`
+          : `Festival Day celebration (+${festSocialPts})`
+      );
+    } else if (hasFestivalCharter) {
+      civicVenueBoost += 3;
+      civicSocialBoost += 3;
+      civicVenueParts.push('Festival Charter (+3)');
+      civicSocialParts.push('Festival Charter (+3)');
+    }
+  }
+  const civicVenueNote = civicVenueParts.join(', ');
+  const civicSocialNote = civicSocialParts.join(', ');
+
   // 8a. Seek a friend / colonist to socialize with!
-  const wantsCompany = socialNeed > 28 || hearthTime || Boolean(griefMem);
+  const wantsCompany =
+    socialNeed > (hasOpenHearth && !anyEmergencyForLeisure ? 18 : 28) ||
+    hearthTime ||
+    Boolean(griefMem) ||
+    festivalCelebrationActive;
   const otherCol = wantsCompany && findCompanion(state, pawn, 16, !!griefMem);
   if (otherCol) {
     const rel = getRelation(state, pawn.id, otherCol.id);
@@ -1453,17 +1682,27 @@ export function chooseUtilityJob(
       (hearthTime ? 16 : 0) +
       (rel.opinion > 15 ? 8 : 0) +
       griefBoost +
+      civicSocialBoost +
       (pawn.trait === 'Socialite' ? 10 : pawn.trait === 'Loner' ? -15 : 0);
-    const socScore = calmWorkday && (pawn.social ?? 75) >= 60 ? Math.min(rawSocScore, 34) : rawSocScore;
+    const socScore = festivalCelebrationActive
+      ? Math.min(sleepHour ? 60 : 66, Math.max(sleepHour ? 50 : 58, rawSocScore))
+      : calmWorkday && (pawn.social ?? 75) >= 60
+        ? Math.min(rawSocScore, 34 + civicSocialBoost)
+        : civicSocialBoost > 0 && !griefMem
+          ? Math.min(68, rawSocScore)
+          : rawSocScore;
     candidates.push({
       jobType: 'socialize',
       label: 'Socializing',
       score: socScore,
       reason: joinReason(
-        hearthTime
-          ? `evening hearth hour — catching up with ${otherCol.name}`
-          : `seeking companionship with ${otherCol.name} (social ${Math.round(pawn.social ?? 75)}%)`,
-        griefNote
+        festivalCelebrationActive
+          ? `celebrating festival day with ${otherCol.name}`
+          : hearthTime
+            ? `evening hearth hour — catching up with ${otherCol.name}`
+            : `seeking companionship with ${otherCol.name} (social ${Math.round(pawn.social ?? 75)}%)`,
+        griefNote,
+        civicSocialNote
       ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, otherCol.x, otherCol.y, {
@@ -1492,9 +1731,23 @@ export function chooseUtilityJob(
     pawn.x,
     pawn.y
   );
-  if (hearthSpot && (hearthTime || joyNeed > 30 || Boolean(griefMem) || protestingPromise)) {
-    const rawHearthScore = 36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost;
-    const hearthScore = calmWorkday && (pawn.joy ?? 75) >= 60 ? Math.min(rawHearthScore, 34) : rawHearthScore;
+  if (
+    hearthSpot &&
+    (hearthTime ||
+      joyNeed > (hasOpenHearth && !anyEmergencyForLeisure ? 18 : 30) ||
+      Boolean(griefMem) ||
+      protestingPromise ||
+      festivalCelebrationActive)
+  ) {
+    const rawHearthScore =
+      36 + joyNeed * 0.35 + (hearthTime ? 18 : 0) + griefBoost + protestLeisureBoost + civicSocialBoost;
+    const hearthScore = festivalCelebrationActive
+      ? Math.min(sleepHour ? 60 : 66, Math.max(sleepHour ? 50 : 58, rawHearthScore))
+      : calmWorkday && (pawn.joy ?? 75) >= 60
+        ? Math.min(rawHearthScore, 34 + civicSocialBoost)
+        : civicSocialBoost > 0 && !griefMem && !protestingPromise
+          ? Math.min(68, rawHearthScore)
+          : rawHearthScore;
     candidates.push({
       jobType: 'hearth',
       label: protestingPromise ? 'Hearthside Protest' : 'Hearthside',
@@ -1502,10 +1755,13 @@ export function chooseUtilityJob(
       reason: joinReason(
         protestingPromise
           ? 'Protesting broken promise'
-          : hearthTime
-            ? 'evening hearthside leisure window'
-            : `seeking comfort & joy (${Math.round(pawn.joy ?? 75)}%)`,
-        griefNote
+          : festivalCelebrationActive
+            ? 'gathering at the hearth for festival celebrations'
+            : hearthTime
+              ? 'evening hearthside leisure window'
+              : `seeking comfort & joy (${Math.round(pawn.joy ?? 75)}%)`,
+        griefNote,
+        protestingPromise ? '' : civicSocialNote
       ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, hearthSpot.x, hearthSpot.y, {
@@ -1550,8 +1806,12 @@ export function chooseUtilityJob(
       t.expiresAt > state.gameTime
   );
   const recEligible = isRealSocialVenue
-    ? venueEveningWindow || joyNeed > 12 || pawnStress >= 35 || protestingPromise
-    : joyNeed > 20 || hearthTime || protestingPromise || pawnStress >= 65;
+    ? venueEveningWindow ||
+      joyNeed > (hasOpenHearth && !anyEmergencyForLeisure ? 5 : 12) ||
+      festivalCelebrationActive ||
+      pawnStress >= 35 ||
+      protestingPromise
+    : joyNeed > 20 || hearthTime || festivalCelebrationActive || protestingPromise || pawnStress >= 65;
 
   const pushVenueCandidate = (
     targetTile: Tile,
@@ -1589,7 +1849,8 @@ export function chooseUtilityJob(
       score,
       reason: joinReason(
         protestingPromise ? 'Protesting broken promise' : venueReason,
-        protestingPromise ? 'refusing routine chores for recreation' : ''
+        protestingPromise ? 'refusing routine chores for recreation' : '',
+        protestingPromise ? '' : isRealSocialVenue ? civicVenueNote : civicSocialNote
       ),
       apply: () => {
         const path = findPath(state, pawn.x, pawn.y, targetTile.x, targetTile.y, {
@@ -1617,33 +1878,45 @@ export function chooseUtilityJob(
     let recScore: number;
     if (isRealSocialVenue) {
       const highPriorityVenueNeed =
-        venueEveningWindow || pawnStress >= 45 || (pawn.joy ?? 75) < 70 || protestingPromise;
+        venueEveningWindow ||
+        festivalCelebrationActive ||
+        pawnStress >= 45 ||
+        (pawn.joy ?? 75) < 70 ||
+        protestingPromise;
       const alreadyRefreshed =
-        recentlyVisitedVenue && (pawn.joy ?? 75) >= 88 && pawnStress < 25 && !protestingPromise;
+        recentlyVisitedVenue &&
+        (pawn.joy ?? 75) >= 88 &&
+        pawnStress < 25 &&
+        !protestingPromise &&
+        !festivalCelebrationActive;
       const rawVenueScore =
         42 +
         Math.min(18, joyNeed * 0.42) +
         (hearthTime ? 12 : venueEveningWindow ? 8 : 0) +
         venueStressBonus +
         (pawnStress >= 65 ? 10 : pawnStress >= 45 ? 7 : pawnStress >= 35 ? 3 : 0) +
-        protestLeisureBoost;
+        protestLeisureBoost +
+        civicVenueBoost;
       if (highPriorityVenueNeed && !alreadyRefreshed) {
         if (protestingPromise) {
           recScore = Math.min(78, Math.max(58, rawVenueScore));
         } else if (sleepHour) {
           // Keep below scheduled sleep (68) for tired colonists while staying decisive for rested/Night Owls
           recScore = Math.min(62, Math.max(54, rawVenueScore));
+        } else if (festivalCelebrationActive) {
+          // Festival Day celebration: beats routine chores (~50-65) while staying strictly below emergencies (warm_up 72, hungry 84, fire 100+)
+          recScore = Math.min(70, Math.max(62, rawVenueScore));
         } else if (!venueEveningWindow) {
           // Daytime stressed/low-joy break: decisive over routine chores while letting urgent work + morale directives coordinate
-          recScore = Math.min(66, Math.max(54, rawVenueScore));
+          recScore = Math.min(civicVenueBoost > 0 ? 69 : 66, Math.max(54, rawVenueScore));
         } else {
-          // Evening/morning social hour: decisive 54..72 so colonists actually visit Tavern / Cafe / Game Hall!
-          recScore = Math.min(72, Math.max(54, rawVenueScore));
+          // Evening/morning social hour: decisive 54..72 (capped at 71 when edict-boosted so warm_up 72 always wins)
+          recScore = Math.min(civicVenueBoost > 0 ? 71 : 72, Math.max(54, rawVenueScore));
         }
       } else if (pawnStress >= 35 && !alreadyRefreshed) {
-        recScore = Math.min(46, rawVenueScore);
+        recScore = Math.min(46 + civicVenueBoost, rawVenueScore);
       } else {
-        recScore = Math.min(35, rawVenueScore);
+        recScore = Math.min(35 + civicVenueBoost, rawVenueScore);
       }
     } else {
       const rawRecScore =
@@ -1652,9 +1925,13 @@ export function chooseUtilityJob(
         (hearthTime ? 12 : 0) +
         venueStressBonus +
         (pawnStress >= 65 ? 10 : 0) +
-        protestLeisureBoost;
-      recScore =
-        calmWorkday && (pawn.joy ?? 75) >= 60 && pawnStress < 65 ? Math.min(rawRecScore, 34) : rawRecScore;
+        protestLeisureBoost +
+        civicSocialBoost;
+      recScore = festivalCelebrationActive
+        ? Math.min(sleepHour ? 58 : 64, Math.max(sleepHour ? 48 : 54, rawRecScore))
+        : calmWorkday && (pawn.joy ?? 75) >= 60 && pawnStress < 65
+          ? Math.min(rawRecScore, 34 + civicSocialBoost)
+          : rawRecScore;
     }
 
     pushVenueCandidate(recTile, recKind, recScore);
@@ -1926,11 +2203,15 @@ export function chooseUtilityJob(
       );
       if (upkeepDamaged && upkeepDamaged.structure) {
         const stName = STRUCTURES[upkeepDamaged.structure.type].shortName;
+        const watchUpkeepBoost = hasDoubleWatch ? 4 : 0;
         upkeepCandidates.push({
           jobType: 'repair',
           label: 'Proactive Repair',
-          score: 22,
-          reason: `proactive camp upkeep — maintaining worn ${stName}`,
+          score: 22 + watchUpkeepBoost,
+          reason: joinReason(
+            `proactive camp upkeep — maintaining worn ${stName}`,
+            watchUpkeepBoost > 0 ? 'Double Watch Shifts (+4)' : ''
+          ),
           apply: () => {
             const path = routeToWork(state, pawn, upkeepDamaged);
             if (!path) return false;
@@ -1956,11 +2237,15 @@ export function chooseUtilityJob(
           : recKind === 'hearth_cafe'
             ? 'Relaxing at Hearth Cafe'
             : 'Playing at Entertainment Hall';
+      const upkeepVenueBoost = Math.min(8, civicVenueBoost);
       upkeepCandidates.push({
         jobType: 'recreation',
         label: recKind === 'tavern_bar' ? 'Tavern' : recKind === 'hearth_cafe' ? 'Cafe' : 'Game Hall',
-        score: 20,
-        reason: `proactive camp break at the ${socialVenue?.venueName ?? 'social hall'} instead of idling`,
+        score: 20 + upkeepVenueBoost,
+        reason: joinReason(
+          `proactive camp break at the ${socialVenue?.venueName ?? 'social hall'} instead of idling`,
+          upkeepVenueBoost > 0 ? civicVenueNote : ''
+        ),
         apply: () => {
           const path = findPath(state, pawn.x, pawn.y, recTile.x, recTile.y, {
             adjacentOk: true,

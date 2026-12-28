@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import { COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
 import { focusProject, requestPlan } from '../game/ai/projects';
+import { handsFreeActive } from '../game/ai/living';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
@@ -87,6 +88,7 @@ import {
 import {
   ensureDynamicHistfigsAndCorridors,
   generatePreLandingWorldHistory,
+  getAutonomousScoutingState,
   loadMetaLegacyVault,
   requestFactionFavor,
   respondToFactionDemand,
@@ -1778,6 +1780,522 @@ function buildLiveSnapshotCells(state: GameState): string {
   return cells;
 }
 
+export type MysteryStageStatus = 'locked' | 'ready' | 'in_progress' | 'depleted';
+
+export interface MysteryChainStageSummary {
+  nodeId: string;
+  stageNumber: number;
+  stageLabel: string;
+  name: string;
+  status: MysteryStageStatus;
+  statusLabel: 'Locked' | 'Ready' | 'In Progress' | 'Resolved / Depleted';
+  presentInState: boolean;
+  discovered: boolean;
+  resolved: boolean;
+  returningCargo: boolean;
+  expeditionStatus: Expedition['status'] | null;
+  resolvedDay: number | null;
+  resolvedOutcome: string | null;
+  unlockHint: string;
+}
+
+export interface FrontierMysteryChainCard {
+  id: 'signal_404_relay' | 'sunken_star_chart' | 'ridge_quarantine';
+  title: string;
+  subtitle: string;
+  stages: MysteryChainStageSummary[];
+  status: MysteryStageStatus;
+  statusLabel: 'Locked' | 'Ready' | 'In Progress' | 'Resolved / Depleted';
+  completedStages: number;
+  totalStages: number;
+  focusNodeId: string | null;
+  focusNodeLabel: string;
+  canFocus: boolean;
+  antiFarmingNote: string;
+}
+
+export interface FrontierMysteryChainsSummary {
+  chains: [FrontierMysteryChainCard, FrontierMysteryChainCard, FrontierMysteryChainCard];
+  completedChains: number;
+  totalChains: number;
+  resolvedStages: number;
+  totalStages: number;
+}
+
+export type AutoScoutingGateId = 'pop' | 'meals' | 'safety' | 'cooldown';
+
+export interface AutoScoutingGateCheck {
+  id: AutoScoutingGateId;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface AutoScoutingActiveMissionView {
+  expeditionId: string;
+  nodeId: string;
+  nodeName: string;
+  scoutName: string;
+  phase: Expedition['status'];
+  phaseLabel: string;
+}
+
+export interface AutoScoutingLastReportView {
+  nodeId: string;
+  siteName: string;
+  scoutName: string | null;
+  day: number | null;
+  outcome: string;
+  canFocusSite: boolean;
+}
+
+export interface AutoScoutingHudSummary {
+  status: 'active' | 'waiting';
+  statusLabel: 'Active' | 'Waiting';
+  phase: 'in_field' | 'ready' | 'waiting';
+  headline: string;
+  autopilotOn: boolean;
+  day: number;
+  dayOk: boolean;
+  firstLightGating: boolean;
+  healthyAtCampCount: number;
+  livingColonistsCount: number;
+  currentMeals: number;
+  requiredMeals: number;
+  emergencies: string[];
+  cooldownRemainingDays: number;
+  lastDispatchDay: number | null;
+  totalDispatches: number;
+  totalResolved: number;
+  unresolvedTargetsCount: number;
+  gates: [
+    AutoScoutingGateCheck,
+    AutoScoutingGateCheck,
+    AutoScoutingGateCheck,
+    AutoScoutingGateCheck,
+  ];
+  activeMission: AutoScoutingActiveMissionView | null;
+  lastReport: AutoScoutingLastReportView | null;
+}
+
+interface MysteryChainDef {
+  id: FrontierMysteryChainCard['id'];
+  title: string;
+  subtitle: string;
+  stages: Array<{
+    nodeId: string;
+    fallbackName: string;
+    unlockHint: string;
+  }>;
+}
+
+const FRONTIER_MYSTERY_CHAIN_DEFS: [MysteryChainDef, MysteryChainDef, MysteryChainDef] = [
+  {
+    id: 'signal_404_relay',
+    title: 'Signal 404 Relay',
+    subtitle: 'Pre-Collapse Distress Chain',
+    stages: [
+      {
+        nodeId: 'node_signal_404',
+        fallbackName: 'Signal 404 Crater',
+        unlockHint: 'Charted at landing',
+      },
+      {
+        nodeId: 'node_bunker_d7',
+        fallbackName: 'Buried Bunker Delta-7',
+        unlockHint: 'Clear Signal 404 Crater',
+      },
+      {
+        nodeId: 'node_ancient_vault',
+        fallbackName: 'Archon Orbital Vault',
+        unlockHint: 'Clear Buried Bunker Delta-7',
+      },
+    ],
+  },
+  {
+    id: 'sunken_star_chart',
+    title: 'Sunken Star-Chart',
+    subtitle: 'Orbital Telemetry Chain',
+    stages: [
+      {
+        nodeId: 'node_sunken_observatory',
+        fallbackName: 'Sunken Observatory',
+        unlockHint: 'Unlocks Day 5+ or via Inn Intel',
+      },
+      {
+        nodeId: 'node_orbital_archive',
+        fallbackName: 'Orbital Archive Spire',
+        unlockHint: 'Clear Sunken Observatory',
+      },
+    ],
+  },
+  {
+    id: 'ridge_quarantine',
+    title: 'Ridge Quarantine',
+    subtitle: 'Alpine Medical Chain',
+    stages: [
+      {
+        nodeId: 'node_abandoned_sanatorium',
+        fallbackName: 'Abandoned Sanatorium',
+        unlockHint: 'Unlocks Day 6+ or via Inn Intel',
+      },
+      {
+        nodeId: 'node_cryo_conservatory',
+        fallbackName: 'Cryo-Conservatory Vault',
+        unlockHint: 'Clear Abandoned Sanatorium',
+      },
+    ],
+  },
+];
+
+const MYSTERY_STATUS_LABELS: Record<
+  MysteryStageStatus,
+  'Locked' | 'Ready' | 'In Progress' | 'Resolved / Depleted'
+> = {
+  locked: 'Locked',
+  ready: 'Ready',
+  in_progress: 'In Progress',
+  depleted: 'Resolved / Depleted',
+};
+
+const MYSTERY_STATUS_BADGE_CLASSES: Record<MysteryStageStatus, string> = {
+  locked: 'bg-[#192327] border-[#94A3B8]/35 text-[#94A3B8]',
+  ready: 'bg-[#71BD88]/18 border-[#71BD88]/55 text-[#71BD88]',
+  in_progress: 'bg-[#65B5CE]/20 border-[#65B5CE]/60 text-[#98DBEC]',
+  depleted: 'bg-[#E8AD55]/15 border-[#E8AD55]/45 text-[#E8AD55]',
+};
+
+/**
+ * Pure read-only view-model builder for the 3 multi-stage Frontier Mystery Chains.
+ * Safely handles legacy saves without Wave 13 mystery nodes and makes one-time
+ * anti-farming depletion explicit on every stage.
+ */
+export function buildMysteryChainsSummary(state: GameState): FrontierMysteryChainsSummary {
+  const safeNodes = Array.isArray(state?.worldNodes) ? state.worldNodes : [];
+  const safeExpeditions = Array.isArray(state?.activeExpeditions) ? state.activeExpeditions : [];
+
+  const chains = FRONTIER_MYSTERY_CHAIN_DEFS.map((def): FrontierMysteryChainCard => {
+    const stages: MysteryChainStageSummary[] = def.stages.map((stageDef, idx) => {
+      const node = safeNodes.find((n) => n.id === stageDef.nodeId);
+      const activeExp = safeExpeditions.find((e) => e.nodeId === stageDef.nodeId) ?? null;
+      const presentInState = Boolean(node);
+      const discovered = Boolean(node?.discovered);
+      const resolved = Boolean(node?.resolved);
+      const returningCargo = Boolean(activeExp && activeExp.status === 'returning');
+
+      let status: MysteryStageStatus = 'locked';
+      if (resolved) {
+        status = 'depleted';
+      } else if (activeExp) {
+        status = 'in_progress';
+      } else if (discovered) {
+        status = 'ready';
+      }
+
+      return {
+        nodeId: stageDef.nodeId,
+        stageNumber: idx + 1,
+        stageLabel: `Stage ${idx + 1}`,
+        name: node?.name ?? stageDef.fallbackName,
+        status,
+        statusLabel: MYSTERY_STATUS_LABELS[status],
+        presentInState,
+        discovered,
+        resolved,
+        returningCargo,
+        expeditionStatus: activeExp?.status ?? null,
+        resolvedDay: typeof node?.resolvedDay === 'number' ? node.resolvedDay : null,
+        resolvedOutcome: node?.resolvedOutcome ?? null,
+        unlockHint: stageDef.unlockHint,
+      };
+    });
+
+    const completedStages = stages.filter((s) => s.status === 'depleted').length;
+    const totalStages = stages.length;
+
+    let chainStatus: MysteryStageStatus = 'locked';
+    if (completedStages === totalStages) {
+      chainStatus = 'depleted';
+    } else if (stages.some((s) => s.status === 'in_progress')) {
+      chainStatus = 'in_progress';
+    } else if (stages.some((s) => s.status === 'ready')) {
+      chainStatus = 'ready';
+    }
+
+    const focusStage =
+      stages.find((s) => s.status === 'in_progress' && s.presentInState) ??
+      stages.find((s) => s.status === 'ready' && s.presentInState) ??
+      [...stages].reverse().find((s) => s.status === 'depleted' && s.presentInState) ??
+      stages.find((s) => s.presentInState) ??
+      null;
+
+    const antiFarmingNote =
+      completedStages === totalStages
+        ? 'One-time chain cleared — all sites permanently depleted.'
+        : completedStages > 0
+          ? 'Cleared stages are permanently depleted (one-time discovery).'
+          : 'Each stage yields one-time discovery salvage.';
+
+    return {
+      id: def.id,
+      title: def.title,
+      subtitle: def.subtitle,
+      stages,
+      status: chainStatus,
+      statusLabel: MYSTERY_STATUS_LABELS[chainStatus],
+      completedStages,
+      totalStages,
+      focusNodeId: focusStage?.nodeId ?? null,
+      focusNodeLabel: focusStage ? focusStage.name : stages[0].name,
+      canFocus: Boolean(focusStage),
+      antiFarmingNote,
+    };
+  }) as [FrontierMysteryChainCard, FrontierMysteryChainCard, FrontierMysteryChainCard];
+
+  const completedChains = chains.filter((c) => c.status === 'depleted').length;
+  const resolvedStages = chains.reduce((acc, c) => acc + c.completedStages, 0);
+  const totalStages = chains.reduce((acc, c) => acc + c.totalStages, 0);
+
+  return {
+    chains,
+    completedChains,
+    totalChains: chains.length,
+    resolvedStages,
+    totalStages,
+  };
+}
+
+/**
+ * Pure read-only view-model builder for Wave 13 Safe Surplus Autonomous Frontier Scouting.
+ * Mirrors every safety, surplus, day, emergency, and 4-day cooldown gate in `stepAutonomousScouting`
+ * without mutating `state` (safe on fresh, active, and legacy saves).
+ */
+export function buildAutoScoutingHudSummary(state: GameState): AutoScoutingHudSummary {
+  const s = state as StateWithWorldDepth;
+  const safePawns = Array.isArray(s?.pawns) ? s.pawns : [];
+  const safeTiles = Array.isArray(s?.tiles) ? s.tiles : [];
+  const safeNodes = Array.isArray(s?.worldNodes) ? s.worldNodes : [];
+  const safeExps = Array.isArray(s?.activeExpeditions) ? s.activeExpeditions : [];
+
+  const scoutState = getAutonomousScoutingState(state);
+  const autopilotOn = Boolean(s?.autopilot?.enabled === true && handsFreeActive(state));
+
+  const day = Math.max(1, Math.floor(s?.day ?? 1));
+  const fl = s?.firstLight;
+  const firstLightGating = Boolean(
+    fl && fl.enabled && fl.stage !== 'aftermath_open' && fl.stage !== 'skipped'
+  );
+  const dayOk = day >= 6 && !firstLightGating;
+
+  const livingColonists = safePawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const healthyAtCamp = livingColonists.filter(
+    (p) =>
+      !p.awayOnExpeditionId &&
+      !p.downed &&
+      (p.bleeding ?? 0) <= 0 &&
+      p.hp >= p.maxHp * 0.85 &&
+      (p.food ?? 100) >= 35 &&
+      (p.mood ?? 100) >= 35
+  );
+  const pop = livingColonists.length;
+  const healthyCount = healthyAtCamp.length;
+  const popOk = healthyCount >= 4;
+
+  const currentMeals = Math.max(0, Math.round(s?.resources?.meal ?? 0));
+  const requiredMeals = pop * 4 + 4;
+  const mealsOk = currentMeals >= requiredMeals;
+
+  const emergencies: string[] = [];
+  if (s?.defense || s?.pendingRaidNegotiation) {
+    emergencies.push('Active raid');
+  }
+  const hasHostiles = safePawns.some(
+    (p) =>
+      !p.dead &&
+      !p.downed &&
+      !p.fleeing &&
+      (p.faction === 'raider' || p.faction === 'animal')
+  );
+  if (hasHostiles) {
+    emergencies.push('Hostiles on map');
+  }
+  const hasActiveFire = safeTiles.some(
+    (row) => Array.isArray(row) && row.some((t) => (t?.fire ?? 0) > 0)
+  );
+  if (hasActiveFire) {
+    emergencies.push('Active fire');
+  }
+  const anyDownedOrBleeding = livingColonists.some(
+    (p) => p.downed || (p.bleeding ?? 0) > 0 || p.hp < p.maxHp * 0.7
+  );
+  if (anyDownedOrBleeding) {
+    emergencies.push('Wounded/downed colonist');
+  }
+  const safetyOk = emergencies.length === 0;
+
+  const COOLDOWN_DAYS = 4;
+  const worldDay = safeResolveWorldCalendar(s).worldDay;
+  const hasPriorDispatch = Boolean(scoutState && scoutState.lastDispatchDay > -900);
+  const colElapsed = hasPriorDispatch ? day - scoutState!.lastDispatchDay : COOLDOWN_DAYS;
+  const worldElapsed = hasPriorDispatch ? worldDay - scoutState!.lastDispatchWorldDay : COOLDOWN_DAYS;
+  const cooldownReady =
+    !hasPriorDispatch || (colElapsed >= COOLDOWN_DAYS && worldElapsed >= COOLDOWN_DAYS);
+  const cooldownRemainingDays = cooldownReady
+    ? 0
+    : Math.max(1, COOLDOWN_DAYS - Math.min(colElapsed, worldElapsed));
+
+  const activeAutonomousExp = safeExps.find((e) => {
+    const ext = e as Expedition & { autonomous?: boolean };
+    return (
+      ext.autonomous === true ||
+      (Boolean(scoutState?.activeAutonomousExpId) && scoutState?.activeAutonomousExpId === ext.id)
+    );
+  });
+  const otherExpeditionActive = !activeAutonomousExp && safeExps.length > 0;
+
+  const unresolvedTargetsCount = safeNodes.filter(
+    (n) => n.discovered && !n.resolved && n.kind !== 'echo_city' && n.id !== 'owed_life_kin'
+  ).length;
+
+  let activeMission: AutoScoutingActiveMissionView | null = null;
+  if (activeAutonomousExp) {
+    const scoutPawn = safePawns.find((p) => p.id === activeAutonomousExp.pawnIds[0]);
+    const phaseLabel =
+      activeAutonomousExp.status === 'dilemma'
+        ? 'Resolving site'
+        : activeAutonomousExp.status === 'returning'
+          ? 'Returning with cargo'
+          : 'En route';
+    activeMission = {
+      expeditionId: activeAutonomousExp.id,
+      nodeId: activeAutonomousExp.nodeId,
+      nodeName: activeAutonomousExp.nodeName,
+      scoutName: scoutPawn?.name ?? 'Volunteer Scout',
+      phase: activeAutonomousExp.status,
+      phaseLabel,
+    };
+  }
+
+  let status: 'active' | 'waiting' = 'waiting';
+  let phase: 'in_field' | 'ready' | 'waiting' = 'waiting';
+  let headline = 'Waiting for scouting conditions';
+
+  if (activeMission) {
+    status = 'active';
+    phase = 'in_field';
+    headline = `${activeMission.scoutName} at ${activeMission.nodeName} (${activeMission.phaseLabel})`;
+  } else if (s?.gameOver || s?.victory) {
+    headline = 'Campaign ended';
+  } else if (!autopilotOn) {
+    headline = 'Autopilot off (manual play)';
+  } else if (otherExpeditionActive) {
+    headline = 'Manual expedition already active';
+  } else if (!dayOk) {
+    headline = firstLightGating
+      ? 'Waiting for First Light to complete'
+      : `Unlocks on Day 6 (Day ${day}/6)`;
+  } else if (!safetyOk) {
+    headline = `Blocked by emergency: ${emergencies[0]}`;
+  } else if (!cooldownReady) {
+    headline = `Cooldown active (${cooldownRemainingDays}d left)`;
+  } else if (!popOk) {
+    headline = `Needs 4+ healthy colonists at camp (${healthyCount}/4)`;
+  } else if (!mealsOk) {
+    headline = `Needs meal surplus (${currentMeals}/${requiredMeals} meals)`;
+  } else if (unresolvedTargetsCount === 0) {
+    headline = 'All charted mystery sites already cleared';
+  } else {
+    status = 'active';
+    phase = 'ready';
+    headline = `Ready to dispatch surplus scout (${unresolvedTargetsCount} charted site${unresolvedTargetsCount === 1 ? '' : 's'})`;
+  }
+
+  const gates: AutoScoutingHudSummary['gates'] = [
+    {
+      id: 'pop',
+      label: 'Pop',
+      passed: popOk,
+      detail: `${healthyCount}/4 healthy`,
+    },
+    {
+      id: 'meals',
+      label: 'Meals Surplus',
+      passed: mealsOk,
+      detail: `${currentMeals}/${requiredMeals}`,
+    },
+    {
+      id: 'safety',
+      label: 'Safety',
+      passed: safetyOk,
+      detail: safetyOk ? '0 emergencies' : emergencies[0],
+    },
+    {
+      id: 'cooldown',
+      label: 'Cooldown',
+      passed: cooldownReady,
+      detail: cooldownReady ? 'Ready' : `${cooldownRemainingDays}d left`,
+    },
+  ];
+
+  // Build latest persistent autonomous scout report (if any dispatch/resolution occurred)
+  let lastReport: AutoScoutingLastReportView | null = null;
+  const recentNodes = Array.isArray(scoutState?.recentNodes) ? scoutState.recentNodes : [];
+  const lastNodeId = recentNodes.length > 0 ? recentNodes[recentNodes.length - 1] : null;
+  const scoutKnowledge = s?.geopoliticsLegacy17?.version === 1
+    ? (s.geopoliticsLegacy17.scoutKnowledge ?? [])
+    : [];
+
+  if (lastNodeId || (scoutState && (scoutState.totalDispatches > 0 || scoutState.totalResolved > 0))) {
+    const knowledgeMatch = lastNodeId
+      ? [...scoutKnowledge].reverse().find((k) => k.siteId === lastNodeId)
+      : scoutKnowledge[scoutKnowledge.length - 1];
+    const targetNodeId = lastNodeId ?? knowledgeMatch?.siteId ?? '';
+    const nodeMatch = targetNodeId ? safeNodes.find((n) => n.id === targetNodeId) : undefined;
+    const siteName = knowledgeMatch?.siteName ?? nodeMatch?.name ?? (targetNodeId || 'Frontier Site');
+    const outcome =
+      knowledgeMatch?.hazardNotes?.[0] ??
+      nodeMatch?.resolvedOutcome ??
+      (activeMission
+        ? `${activeMission.scoutName} is currently ${activeMission.phaseLabel.toLowerCase()}.`
+        : scoutState && scoutState.totalResolved > 0
+          ? 'Site scouted safely and physical cargo returned to camp.'
+          : 'Autonomous scout dispatched to frontier site.');
+
+    lastReport = {
+      nodeId: targetNodeId,
+      siteName,
+      scoutName: knowledgeMatch?.scoutName ?? activeMission?.scoutName ?? null,
+      day: hasPriorDispatch ? scoutState!.lastDispatchDay : null,
+      outcome,
+      canFocusSite: Boolean(targetNodeId && nodeMatch),
+    };
+  }
+
+  return {
+    status,
+    statusLabel: status === 'active' ? 'Active' : 'Waiting',
+    phase,
+    headline,
+    autopilotOn,
+    day,
+    dayOk,
+    firstLightGating,
+    healthyAtCampCount: healthyCount,
+    livingColonistsCount: pop,
+    currentMeals,
+    requiredMeals,
+    emergencies,
+    cooldownRemainingDays,
+    lastDispatchDay: hasPriorDispatch ? scoutState!.lastDispatchDay : null,
+    totalDispatches: scoutState?.totalDispatches ?? 0,
+    totalResolved: scoutState?.totalResolved ?? 0,
+    unresolvedTargetsCount,
+    gates,
+    activeMission,
+    lastReport,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'map',
@@ -1840,6 +2358,17 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
   const activeExpeditions: Expedition[] = state.activeExpeditions ?? [];
   const dilemmaExpeditions = activeExpeditions.filter((e) => e.status === 'dilemma');
+  const mysteryChainsSummary = buildMysteryChainsSummary(state);
+  const autoScoutingSummary = buildAutoScoutingHudSummary(state);
+
+  const focusMysteryNode = (nodeId: string | null) => {
+    if (!nodeId) return;
+    if (!worldNodes.some((n) => n.id === nodeId)) return;
+    setSelectedNodeId(nodeId);
+    if (scrollBody.current) {
+      scrollBody.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   // Launching mutates the pawns in place while the map stays open.
   const availableColonists = state.pawns.filter((pawn) => availableForAssignment(state, pawn));
@@ -3190,6 +3719,292 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       Select any site on the Drift-7 Sector Map to view its mission briefing.
                     </div>
                   )}
+                </div>
+              </div>
+
+              {/* Wave 14 Track 4: Frontier Mystery Chains & Autonomous Frontier Scouting */}
+              <div
+                data-testid="frontier-mystery-panel"
+                className="rim-panel min-w-0 rounded-2xl p-3 sm:p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-[0.08em] text-[#F1EDE2] break-words">
+                      Frontier Mystery Chains &amp; Auto-Scouting
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#162125] border border-[#AEC0C1]/25 text-[#AEC0C1] rf-nums shrink-0">
+                    {mysteryChainsSummary.resolvedStages}/{mysteryChainsSummary.totalStages} Sites Cleared ·{' '}
+                    {mysteryChainsSummary.completedChains}/{mysteryChainsSummary.totalChains} Chains
+                  </span>
+                </div>
+
+                {/* 3 Multi-Stage Frontier Mystery Chains */}
+                <div
+                  data-testid="mystery-chains-grid"
+                  className="grid grid-cols-1 md:grid-cols-3 gap-2"
+                >
+                  {mysteryChainsSummary.chains.map((chain) => {
+                    const isFocused = Boolean(
+                      chain.focusNodeId && selectedNode?.id === chain.focusNodeId
+                    );
+                    return (
+                      <div
+                        key={chain.id}
+                        data-testid={`mystery-chain-${chain.id}`}
+                        className="min-w-0 rounded-xl bg-[#162125] border border-[#AEC0C1]/25 p-2.5 flex flex-col justify-between gap-2"
+                      >
+                        <div className="space-y-2 min-w-0">
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-[#F1EDE2] leading-snug break-words">
+                                {chain.title}
+                              </div>
+                              <div className="text-[10px] text-[#AEC0C1] leading-tight">
+                                {chain.subtitle} · {chain.completedStages}/{chain.totalStages}
+                              </div>
+                            </div>
+                            <span
+                              className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${
+                                MYSTERY_STATUS_BADGE_CLASSES[chain.status]
+                              }`}
+                            >
+                              {chain.statusLabel}
+                            </span>
+                          </div>
+
+                          {/* Stage 1 -> Stage 2 (and Stage 3 for Signal 404) Progression */}
+                          <div className="space-y-1.5">
+                            {chain.stages.map((stage, sIdx) => (
+                              <div
+                                key={stage.nodeId}
+                                data-testid={`mystery-stage-${stage.nodeId}`}
+                                className="rounded-lg bg-[#11191C]/85 border border-[#AEC0C1]/15 px-2 py-1.5 space-y-0.5 min-w-0"
+                              >
+                                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-[10px] font-extrabold text-[#E8AD55] rf-nums shrink-0">
+                                      {sIdx > 0 ? '→ ' : ''}S{stage.stageNumber}
+                                    </span>
+                                    <span className="text-[11px] font-bold text-[#F1EDE2] truncate">
+                                      {stage.name}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${
+                                      MYSTERY_STATUS_BADGE_CLASSES[stage.status]
+                                    }`}
+                                  >
+                                    {stage.statusLabel}
+                                  </span>
+                                </div>
+                                {stage.status === 'locked' && (
+                                  <div className="text-[10px] text-[#94A3B8] leading-tight break-words">
+                                    {stage.unlockHint}
+                                  </div>
+                                )}
+                                {stage.status === 'depleted' && stage.resolvedDay !== null && (
+                                  <div className="text-[10px] text-[#AEC0C1] rf-nums leading-tight">
+                                    Cleared Day {stage.resolvedDay} · One-time site depleted
+                                  </div>
+                                )}
+                                {stage.returningCargo && (
+                                  <div className="text-[10px] text-[#71BD88] leading-tight">
+                                    Scout hauling physical salvage home
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="text-[10px] text-[#AEC0C1] leading-snug break-words">
+                            {chain.antiFarmingNote}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid={`mystery-focus-${chain.id}`}
+                          disabled={!chain.canFocus}
+                          onClick={() => focusMysteryNode(chain.focusNodeId)}
+                          className={`w-full min-h-[44px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition flex items-center justify-center gap-1.5 ${
+                            !chain.canFocus
+                              ? 'bg-[#192327] border-[#94A3B8]/25 text-[#94A3B8] cursor-not-allowed'
+                              : isFocused
+                                ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#E8AD55]'
+                                : 'bg-[#26363B] border-[#AEC0C1]/30 text-[#F1EDE2] hover:border-[#E8AD55]/70'
+                          }`}
+                        >
+                          <MapPin className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">
+                            {!chain.canFocus
+                              ? 'Site Uncharted'
+                              : isFocused
+                                ? `Selected: ${chain.focusNodeLabel}`
+                                : `Focus: ${chain.focusNodeLabel}`}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Live Autonomous Frontier Scouting Strip */}
+                <div
+                  data-testid="auto-scouting-strip"
+                  className="rounded-xl bg-[#162125] border border-[#65B5CE]/30 p-2.5 sm:p-3 space-y-2.5 min-w-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Radio className="w-4 h-4 text-[#65B5CE] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold uppercase tracking-[0.08em] text-[#F1EDE2]">
+                          Autonomous Frontier Scouting
+                        </div>
+                        <div className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                          {autoScoutingSummary.headline}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        data-testid="auto-scouting-status"
+                        className={`text-[11px] font-extrabold uppercase px-2 py-0.5 rounded-lg border ${
+                          autoScoutingSummary.status === 'active'
+                            ? 'bg-[#71BD88]/20 border-[#71BD88]/60 text-[#71BD88]'
+                            : 'bg-[#F1A543]/15 border-[#F1A543]/50 text-[#F1A543]'
+                        }`}
+                      >
+                        {autoScoutingSummary.statusLabel}
+                      </span>
+                      <span className="text-[10px] font-bold text-[#AEC0C1] rf-nums">
+                        {autoScoutingSummary.totalDispatches} sent · {autoScoutingSummary.totalResolved} cleared
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Safety & Surplus Gate Checklist */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {autoScoutingSummary.gates.map((gate) => (
+                      <div
+                        key={gate.id}
+                        data-testid={`auto-scout-gate-${gate.id}`}
+                        className={`rounded-lg px-2 py-1.5 border min-w-0 ${
+                          gate.passed
+                            ? 'bg-[#11191C]/80 border-[#71BD88]/35'
+                            : 'bg-[#11191C]/80 border-[#F1A543]/40'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-[0.06em]">
+                          {gate.passed ? (
+                            <CheckCircle2 className="w-3 h-3 text-[#71BD88] shrink-0" />
+                          ) : (
+                            <AlertTriangle className="w-3 h-3 text-[#F1A543] shrink-0" />
+                          )}
+                          <span className="text-[#AEC0C1] truncate">{gate.label}</span>
+                        </div>
+                        <div
+                          className={`text-[11px] font-bold rf-nums truncate ${
+                            gate.passed ? 'text-[#F1EDE2]' : 'text-[#FDE68A]'
+                          }`}
+                        >
+                          {gate.detail}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Autopilot & Day 6+ Gate Summary */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                    <span
+                      className={`px-2 py-0.5 rounded border ${
+                        autoScoutingSummary.autopilotOn
+                          ? 'bg-[#71BD88]/15 border-[#71BD88]/40 text-[#71BD88]'
+                          : 'bg-[#11191C] border-[#94A3B8]/35 text-[#94A3B8]'
+                      }`}
+                    >
+                      Autopilot: {autoScoutingSummary.autopilotOn ? 'On' : 'Off'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded border rf-nums ${
+                        autoScoutingSummary.dayOk
+                          ? 'bg-[#71BD88]/15 border-[#71BD88]/40 text-[#71BD88]'
+                          : 'bg-[#11191C] border-[#F1A543]/40 text-[#F1A543]'
+                      }`}
+                    >
+                      {autoScoutingSummary.firstLightGating
+                        ? 'First Light Active'
+                        : autoScoutingSummary.dayOk
+                          ? `Day ${autoScoutingSummary.day} (Day 6+ Met)`
+                          : `Day ${autoScoutingSummary.day}/6 Required`}
+                    </span>
+                    {autoScoutingSummary.lastDispatchDay !== null && (
+                      <span className="px-2 py-0.5 rounded border bg-[#11191C] border-[#AEC0C1]/25 text-[#AEC0C1] rf-nums">
+                        Last Dispatch: Day {autoScoutingSummary.lastDispatchDay}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Last Autonomous Scout Report / Active Mission */}
+                  <div
+                    data-testid="auto-scouting-report"
+                    className="rounded-lg bg-[#11191C]/85 border border-[#AEC0C1]/20 p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      {autoScoutingSummary.activeMission ? (
+                        <>
+                          <div className="text-[11px] font-bold text-[#65B5CE] break-words">
+                            Live Auto-Scout · {autoScoutingSummary.activeMission.scoutName} →{' '}
+                            {autoScoutingSummary.activeMission.nodeName} (
+                            {autoScoutingSummary.activeMission.phaseLabel})
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                            Volunteer paid real travel rations and will resolve safely before hauling salvage home.
+                          </div>
+                        </>
+                      ) : autoScoutingSummary.lastReport ? (
+                        <>
+                          <div className="text-[11px] font-bold text-[#F1EDE2] break-words">
+                            Last Scout Report · {autoScoutingSummary.lastReport.siteName}
+                            {autoScoutingSummary.lastReport.scoutName
+                              ? ` (${autoScoutingSummary.lastReport.scoutName})`
+                              : ''}
+                            {autoScoutingSummary.lastReport.day !== null
+                              ? ` · Day ${autoScoutingSummary.lastReport.day}`
+                              : ''}
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                            {autoScoutingSummary.lastReport.outcome}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                          No autonomous scout reports yet. When Autopilot is active on Day 6+ with 4+ healthy colonists, surplus meals, and 0 emergencies, volunteers scout charted sites automatically.
+                        </div>
+                      )}
+                    </div>
+
+                    {autoScoutingSummary.activeMission ? (
+                      <button
+                        type="button"
+                        data-testid="auto-scout-focus-site"
+                        onClick={() => focusMysteryNode(autoScoutingSummary.activeMission!.nodeId)}
+                        className="min-h-[44px] px-3 py-1.5 rounded-xl bg-[#26363B] border border-[#65B5CE]/50 text-[#98DBEC] text-[11px] font-bold shrink-0 whitespace-nowrap hover:border-[#65B5CE]"
+                      >
+                        Select Site
+                      </button>
+                    ) : autoScoutingSummary.lastReport?.canFocusSite ? (
+                      <button
+                        type="button"
+                        data-testid="auto-scout-focus-site"
+                        onClick={() => focusMysteryNode(autoScoutingSummary.lastReport!.nodeId)}
+                        className="min-h-[44px] px-3 py-1.5 rounded-xl bg-[#26363B] border border-[#AEC0C1]/35 text-[#F1EDE2] text-[11px] font-bold shrink-0 whitespace-nowrap hover:border-[#E8AD55]/70"
+                      >
+                        Select Site
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </div>
