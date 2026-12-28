@@ -9,6 +9,7 @@ import type {
   ResourceType,
   SkillKey,
 } from '../types';
+import { getPersonalityVectors } from './bonds';
 import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from './social';
 
 // ============================================================================
@@ -702,6 +703,47 @@ export interface RememberedPersonImpact {
 // Master State Container & Serialization
 // ----------------------------------------------------------------------------
 
+export type HookStrength = 'weak' | 'strong';
+
+export interface SecretHook {
+  id: string;
+  secretId: string;
+  holderId: string;
+  targetId: string;
+  strength: HookStrength;
+  formedDay: number;
+  usedCount: number;
+  maxUses: number;
+  active: boolean;
+  reason: string;
+}
+
+export type HookActionKind = 'demand_favor' | 'block_vote' | 'blackmail_silver' | 'expose_secret';
+
+export interface HookUseResult {
+  ok: boolean;
+  reason?: string;
+  hook?: SecretHook;
+  silverTransferred?: number;
+  targetStressDelta?: number;
+  outcome?: string;
+}
+
+export interface WitnessGossipResult {
+  spread: boolean;
+  reason: string;
+  secretId?: string;
+  claimId?: string;
+  hookFormed?: SecretHook;
+  opinionDelta?: number;
+}
+
+export interface SocietySecretsTickResult {
+  gossipSpreadCount: number;
+  hooksCreated: number;
+  claimsSpread: number;
+}
+
 export interface SocietyLegacy16State {
   version: 1;
   serial: number;
@@ -722,6 +764,7 @@ export interface SocietyLegacy16State {
   successionHouses: Record<string, SuccessionHouse>;
   complianceAxes: Record<string, ComplianceAxes>;
   secrets: ActorSecret[];
+  secretHooks?: SecretHook[];
   interHouseholdTies: InterHouseholdTie[];
   culturalNorms: CulturalNormRule[];
   communityValueDrift: Record<ColonistValueAxis, number>;
@@ -832,6 +875,7 @@ export function createSocietyLegacy16State(): SocietyLegacy16State {
     successionHouses: {},
     complianceAxes: {},
     secrets: [],
+    secretHooks: [],
     interHouseholdTies: [],
     culturalNorms: [],
     communityValueDrift: createZeroValueRecord(),
@@ -2671,6 +2715,407 @@ export function actOnSecret(
   return { ok: true, outcome };
 }
 
+function ensureSecretHooks(store: SocietyLegacy16State): SecretHook[] {
+  if (!Array.isArray(store.secretHooks)) store.secretHooks = [];
+  return store.secretHooks;
+}
+
+export function createSecretHook(
+  state: GameState,
+  input: {
+    secretId: string;
+    holderId: string;
+    targetId: string;
+    strength: HookStrength;
+    reason: string;
+  }
+): SecretHook | null {
+  if (input.holderId === input.targetId) return null;
+  if (!findLivingColonist(state, input.holderId) || !findPawn(state, input.targetId)) return null;
+  const store = getSocietyLegacy16State(state);
+  const hooks = ensureSecretHooks(store);
+
+  const existing = hooks.find(
+    (h) =>
+      h.active &&
+      h.secretId === input.secretId &&
+      h.holderId === input.holderId &&
+      h.targetId === input.targetId
+  );
+  if (existing) {
+    if (input.strength === 'strong' && existing.strength === 'weak') {
+      existing.strength = 'strong';
+      existing.maxUses = 3;
+    }
+    return existing;
+  }
+
+  const hook: SecretHook = {
+    id: nextId(store, 'hook'),
+    secretId: input.secretId,
+    holderId: input.holderId,
+    targetId: input.targetId,
+    strength: input.strength,
+    formedDay: state.day,
+    usedCount: 0,
+    maxUses: input.strength === 'strong' ? 3 : 1,
+    active: true,
+    reason: input.reason.slice(0, 140),
+  };
+  hooks.push(hook);
+  if (hooks.length > 32) {
+    const inactiveIdx = hooks.findIndex((h) => !h.active);
+    if (inactiveIdx >= 0) hooks.splice(inactiveIdx, 1);
+    else hooks.shift();
+  }
+  return hook;
+}
+
+/**
+ * Norland/CK3 Eyewitness Secret Registration:
+ * Records a secret held strictly by subject + eyewitnesses, automatically granting
+ * 'strong' hooks to eyewitnesses of severe secrets (>= 65) and 'weak' hooks otherwise.
+ */
+export function recordWitnessedSecret(
+  state: GameState,
+  input: {
+    subjectId: string;
+    kind: SecretKind;
+    summary: string;
+    severity: number;
+    witnessIds: string[];
+  }
+): { ok: boolean; reason?: string; secret?: ActorSecret; hooks: SecretHook[] } {
+  const res = recordActorSecret(state, input);
+  if (!res.ok || !res.secret) {
+    return { ok: false, reason: res.reason, hooks: [] };
+  }
+  const secret = res.secret;
+  const hooks: SecretHook[] = [];
+  const strength: HookStrength = secret.severity >= 65 ? 'strong' : 'weak';
+
+  for (const witnessId of secret.holderIds) {
+    if (witnessId === secret.subjectId) continue;
+    const hook = createSecretHook(state, {
+      secretId: secret.id,
+      holderId: witnessId,
+      targetId: secret.subjectId,
+      strength,
+      reason: `Eyewitnessed ${secret.kind}: ${secret.summary}`,
+    });
+    if (hook) hooks.push(hook);
+
+    const witness = findLivingColonist(state, witnessId);
+    const subject = findPawn(state, secret.subjectId);
+    if (witness && subject) {
+      const vec = getPersonalityVectors(witness);
+      const moralReaction = Math.round(
+        -((secret.severity / 100) * (10 + Math.max(0, vec.honor) * 0.14 + Math.max(0, vec.compassion) * 0.08))
+      );
+      if (moralReaction < 0) {
+        adjustRelation(state, witness.id, subject.id, moralReaction);
+      }
+    }
+  }
+
+  return { ok: true, secret, hooks };
+}
+
+export function getActorHooks(state: GameState, holderId: string): SecretHook[] {
+  const store = getSocietyLegacy16State(state);
+  return ensureSecretHooks(store).filter((h) => h.active && h.holderId === holderId);
+}
+
+export function getHooksAgainst(state: GameState, targetId: string): SecretHook[] {
+  const store = getSocietyLegacy16State(state);
+  return ensureSecretHooks(store).filter((h) => h.active && h.targetId === targetId);
+}
+
+/**
+ * Exercises a held 'weak' (1-use) or 'strong' (reusable up to 3x) leverage hook.
+ * Strictly blocked if holder does not possess an active hook.
+ */
+export function useSecretHook(
+  state: GameState,
+  hookId: string,
+  action: HookActionKind,
+  options?: { holderId?: string }
+): HookUseResult {
+  const store = getSocietyLegacy16State(state);
+  const hooks = ensureSecretHooks(store);
+  const hook = hooks.find((h) => h.id === hookId);
+  if (!hook) return { ok: false, reason: 'hook_not_found' };
+  if (!hook.active || hook.usedCount >= hook.maxUses) return { ok: false, reason: 'hook_exhausted' };
+  if (options?.holderId && hook.holderId !== options.holderId) {
+    return { ok: false, reason: 'actor_lacks_hook' };
+  }
+
+  const secret = store.secrets.find((s) => s.id === hook.secretId);
+  if (!secret || !secret.holderIds.includes(hook.holderId)) {
+    return { ok: false, reason: 'actor_lacks_knowledge_of_secret' };
+  }
+
+  const holder = findLivingColonist(state, hook.holderId);
+  const target = findLivingColonist(state, hook.targetId);
+  if (!holder || !target) return { ok: false, reason: 'invalid_participants' };
+
+  let silverTransferred = 0;
+  let targetStressDelta = hook.strength === 'strong' ? 36 : 20;
+  let outcome = '';
+
+  if (action === 'expose_secret') {
+    const exp = actOnSecret(state, {
+      secretId: secret.id,
+      actorId: holder.id,
+      action: 'expose_secret',
+    });
+    if (!exp.ok) return { ok: false, reason: exp.reason };
+    // Public exposure retires leverage hooks on that secret
+    for (const h of hooks) {
+      if (h.secretId === secret.id) h.active = false;
+    }
+    targetStressDelta = Math.round(secret.severity * 0.75);
+    outcome = exp.outcome ?? `${holder.name} exposed ${target.name}'s secret publicly.`;
+  } else if (action === 'blackmail_silver') {
+    const demand = hook.strength === 'strong' ? 18 : 9;
+    const acct = store.wageAccounts[target.id];
+    if (acct && acct.walletSilver > 0) {
+      silverTransferred = Math.min(demand, acct.walletSilver);
+      acct.walletSilver -= silverTransferred;
+      const holderAcct =
+        store.wageAccounts[holder.id] ??
+        (store.wageAccounts[holder.id] = {
+          pawnId: holder.id,
+          walletSilver: 0,
+          lifetimeEarned: 0,
+          unpaidArrears: 0,
+          preferredJob: 'general',
+          consumptionTier: 'subsistence',
+          civicSupportMod: 0,
+          patronageBudget: 0,
+          staplesOwned: {},
+        });
+      holderAcct.walletSilver += silverTransferred;
+    } else if (state.resources.silver > 0) {
+      silverTransferred = Math.min(demand, state.resources.silver);
+    }
+    adjustRelation(state, target.id, holder.id, hook.strength === 'strong' ? -22 : -14);
+    outcome = `${holder.name} leveraged a ${hook.strength} hook to extort ${silverTransferred} silver from ${target.name}.`;
+  } else if (action === 'block_vote') {
+    const axes = ensureComplianceAxes(state, target.id);
+    axes.coercedCompliance = clamp(axes.coercedCompliance + (hook.strength === 'strong' ? 30 : 18), 0, 100);
+    axes.lastReason = `hook_vote_pressure_${hook.id}`;
+    adjustRelation(state, target.id, holder.id, -16);
+    outcome = `${holder.name} used a ${hook.strength} hook to silence ${target.name}'s council vote.`;
+  } else {
+    // demand_favor
+    const axes = ensureComplianceAxes(state, target.id);
+    axes.coercedCompliance = clamp(axes.coercedCompliance + (hook.strength === 'strong' ? 24 : 14), 0, 100);
+    axes.lastReason = `hook_favor_${hook.id}`;
+    adjustRelation(state, target.id, holder.id, -12);
+    outcome = `${holder.name} cashed a ${hook.strength} hook to force a favor from ${target.name}.`;
+  }
+
+  hook.usedCount += 1;
+  if (hook.usedCount >= hook.maxUses) {
+    hook.active = false;
+  }
+
+  if (action !== 'expose_secret') {
+    secret.leverageHistory.push({
+      day: state.day,
+      actorId: holder.id,
+      targetId: target.id,
+      action: 'refuse_pressure',
+      outcome,
+    });
+  }
+
+  return {
+    ok: true,
+    hook,
+    silverTransferred,
+    targetStressDelta,
+    outcome,
+  };
+}
+
+/**
+ * Norland Witness-Only Gossip Propagation:
+ * Only a speaker who actually knows an unrevealed secret or holds an active opinion claim
+ * can gossip it to a nearby listener. Modulated by speaker's sociability & honor, and listener's
+ * honor/compassion reaction! Secondhand recipients gain a 'weak' hook on severe secrets.
+ */
+export function spreadWitnessGossip(
+  state: GameState,
+  speaker: Pawn,
+  listener: Pawn,
+  options?: { maxDistance?: number; ignoreDistance?: boolean; forceSecretId?: string }
+): WitnessGossipResult {
+  if (speaker.id === listener.id) {
+    return { spread: false, reason: 'self_gossip_invalid' };
+  }
+  if (!findLivingColonist(state, speaker.id) || !findLivingColonist(state, listener.id)) {
+    return { spread: false, reason: 'invalid_participants' };
+  }
+  if (!options?.ignoreDistance) {
+    const maxDist = options?.maxDistance ?? 6.5;
+    if (Math.hypot(speaker.x - listener.x, speaker.y - listener.y) > maxDist) {
+      return { spread: false, reason: 'too_far_to_gossip' };
+    }
+  }
+
+  const store = getSocietyLegacy16State(state);
+  const speakerVec = getPersonalityVectors(speaker);
+  const listenerVec = getPersonalityVectors(listener);
+  const trustInSpeaker = getRelation(state, listener.id, speaker.id).opinion;
+
+  // 1. Try spreading an unrevealed secret that speaker ACTUALLY holds (and listener does not)
+  const candidateSecrets = store.secrets.filter((s) => {
+    if (options?.forceSecretId && s.id !== options.forceSecretId) return false;
+    if (s.revealedPublicly) return false;
+    if (s.subjectId === speaker.id || s.subjectId === listener.id) return false;
+    return s.holderIds.includes(speaker.id) && !s.holderIds.includes(listener.id);
+  });
+
+  if (candidateSecrets.length > 0) {
+    // High honor + low sociability resists gossiping unless trust/severity is high
+    const secret = candidateSecrets.sort((a, b) => b.severity - a.severity)[0];
+    const gossipDrive =
+      50 +
+      speakerVec.sociability * 0.4 -
+      Math.max(0, speakerVec.honor) * 0.35 +
+      secret.severity * 0.3 +
+      trustInSpeaker * 0.25;
+
+    if (!options?.forceSecretId && gossipDrive < 35) {
+      return { spread: false, reason: 'speaker_kept_confidence' };
+    }
+
+    const shared = shareSecretWithActor(state, secret.id, speaker.id, listener.id);
+    if (!shared.ok) {
+      return { spread: false, reason: shared.reason ?? 'share_failed' };
+    }
+
+    // Listener judges the subject using their own 8-vector honor & compassion!
+    const honorWeight = 1 + Math.max(-0.4, listenerVec.honor / 120);
+    const compassionWeight = 1 + Math.max(-0.3, listenerVec.compassion / 160);
+    const trustScale = clamp(0.6 + trustInSpeaker / 140, 0.35, 1.25);
+    const opinionDelta = -Math.max(
+      4,
+      Math.round((secret.severity * 0.24) * honorWeight * compassionWeight * trustScale)
+    );
+    adjustRelation(state, listener.id, secret.subjectId, opinionDelta);
+
+    // Secondhand listener gains a 'weak' leverage hook (eyewitnesses hold 'strong' hooks!)
+    let hookFormed: SecretHook | undefined;
+    if (secret.severity >= 45) {
+      hookFormed =
+        createSecretHook(state, {
+          secretId: secret.id,
+          holderId: listener.id,
+          targetId: secret.subjectId,
+          strength: 'weak',
+          reason: `Heard gossip from ${speaker.name} about ${secret.kind}`,
+        }) ?? undefined;
+    }
+
+    const subject = findPawn(state, secret.subjectId);
+    addPawnMemory(state, listener, {
+      kind: 'chat',
+      otherId: secret.subjectId,
+      otherName: subject?.name,
+      moodDelta: -2,
+      opinionDelta: 0,
+      summary: `Heard whispered gossip from ${speaker.name}: ${secret.summary}`,
+    });
+    setSpeechBubble(speaker, '🗣️', state.gameTime, 4.2, 'Did you hear...?');
+    setSpeechBubble(listener, '👀', state.gameTime, 4.2);
+
+    return {
+      spread: true,
+      reason: 'secret_gossiped',
+      secretId: secret.id,
+      hookFormed,
+      opinionDelta,
+    };
+  }
+
+  // 2. Otherwise try spreading an active opinion claim that speaker holds and listener does not
+  const candidateClaim = store.opinionClaims.find(
+    (c) =>
+      c.status !== 'refuted' &&
+      c.targetId !== listener.id &&
+      !!c.holders[speaker.id] &&
+      !c.holders[listener.id]
+  );
+  if (candidateClaim) {
+    const prop = propagateOpinionClaim(state, candidateClaim.id, speaker.id, listener.id, {
+      maxDistance: options?.maxDistance ?? 6.5,
+      ignoreDistance: options?.ignoreDistance,
+    });
+    if (prop.ok) {
+      return {
+        spread: true,
+        reason: 'opinion_claim_gossiped',
+        claimId: candidateClaim.id,
+      };
+    }
+  }
+
+  return { spread: false, reason: 'nothing_new_to_gossip' };
+}
+
+/**
+ * Hourly/periodic witness gossip sweep across nearby colonists at camp.
+ * Never allocates societyLegacy16 state unless secrets or opinion claims already exist.
+ */
+export function stepSocietyAndSecrets(
+  state: GameState,
+  options?: { maxPairs?: number; maxDistance?: number }
+): SocietySecretsTickResult {
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || (raw.secrets.length === 0 && raw.opinionClaims.length === 0)) {
+    return { gossipSpreadCount: 0, hooksCreated: 0, claimsSpread: 0 };
+  }
+
+  const living = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.job.type !== 'sleep'
+  );
+  const maxPairs = options?.maxPairs ?? 4;
+  const maxDistance = options?.maxDistance ?? 6.5;
+
+  let gossipSpreadCount = 0;
+  let hooksCreated = 0;
+  let claimsSpread = 0;
+  let pairsChecked = 0;
+
+  for (let i = 0; i < living.length && pairsChecked < maxPairs; i++) {
+    for (let j = i + 1; j < living.length && pairsChecked < maxPairs; j++) {
+      const a = living[i];
+      const b = living[j];
+      if (Math.hypot(a.x - b.x, a.y - b.y) > maxDistance) continue;
+      pairsChecked++;
+
+      const ab = spreadWitnessGossip(state, a, b, { maxDistance });
+      if (ab.spread) {
+        gossipSpreadCount++;
+        if (ab.hookFormed) hooksCreated++;
+        if (ab.claimId) claimsSpread++;
+        continue;
+      }
+      const ba = spreadWitnessGossip(state, b, a, { maxDistance });
+      if (ba.spread) {
+        gossipSpreadCount++;
+        if (ba.hookFormed) hooksCreated++;
+        if (ba.claimId) claimsSpread++;
+      }
+    }
+  }
+
+  return { gossipSpreadCount, hooksCreated, claimsSpread };
+}
+
 // ============================================================================
 // RF-299: Multi-Generational Household Debts, Rivalries & Cultural Evolution
 // ============================================================================
@@ -3417,6 +3862,15 @@ export function recordLeaderConduct(
     else if (dom === 'autonomy') valueWeight = 1.15;
     else if (dom === 'tradition') valueWeight = 0.65;
     else if (dom === 'order') valueWeight = 0.55;
+
+    // CK3 8-vector honor & compassion modulation (high honor/compassion judge hypocrisy sharply)
+    const vec = getPersonalityVectors(citizen);
+    const honorCompassionFactor = clamp(
+      1 + (vec.honor * 0.0045 + vec.compassion * 0.003 - Math.max(0, vec.greed) * 0.0025),
+      0.55,
+      1.65
+    );
+    valueWeight = clamp(valueWeight * honorCompassionFactor, 0.35, 2.2);
 
     // Poor service access amplifies resentment
     const house = Object.values(store.households).find((h) => h.memberIds.includes(citizen.id));
@@ -4227,6 +4681,35 @@ export function deserializeSocietyLegacy16(raw: unknown): SocietyLegacy16State {
     for (const item of parsed.behavioralCues) {
       if (isPlainObject(item) && typeof item.id === 'string' && typeof item.visibleActionText === 'string') {
         fresh.behavioralCues.push(item as unknown as ObservableBehavioralCue);
+      }
+    }
+  }
+  if (Array.isArray(parsed.secretHooks)) {
+    fresh.secretHooks = [];
+    for (const item of parsed.secretHooks) {
+      if (
+        isPlainObject(item) &&
+        typeof item.id === 'string' &&
+        typeof item.secretId === 'string' &&
+        typeof item.holderId === 'string' &&
+        typeof item.targetId === 'string'
+      ) {
+        const strength: HookStrength = item.strength === 'strong' ? 'strong' : 'weak';
+        const maxUses = Math.round(safeNum(item.maxUses, strength === 'strong' ? 3 : 1, 1, 5));
+        const usedCount = Math.round(safeNum(item.usedCount, 0, 0, maxUses));
+        fresh.secretHooks.push({
+          id: item.id,
+          secretId: item.secretId,
+          holderId: item.holderId,
+          targetId: item.targetId,
+          strength,
+          formedDay: Math.max(1, Math.round(safeNum(item.formedDay, 1, 1, 100000))),
+          usedCount,
+          maxUses,
+          active: Boolean(item.active) && usedCount < maxUses,
+          reason: safeStr(item.reason, 'Secret leverage').slice(0, 140),
+        });
+        if (fresh.secretHooks.length >= 32) break;
       }
     }
   }

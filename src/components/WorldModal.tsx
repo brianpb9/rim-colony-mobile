@@ -5,7 +5,11 @@ import { availableForAssignment } from '../game/character/journey';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Anchor,
   ArrowLeft,
+  Calendar,
+  CheckCircle2,
+  Circle,
   Clock,
   Compass,
   Cpu,
@@ -19,11 +23,15 @@ import {
   HeartHandshake,
   Landmark,
   Lightbulb,
+  Lock,
   MapPin,
   Pause,
+  Plane,
   Play,
   Radio,
+  Rocket,
   RotateCcw,
+  Route,
   ScrollText,
   Send,
   ShieldAlert,
@@ -53,6 +61,7 @@ import {
   GameState,
   Pawn,
   ResourceType,
+  SeasonType,
   SkillKey,
   WorldNode,
 } from '../game/types';
@@ -66,20 +75,807 @@ import {
   getNextBiome,
   isRangedWeapon,
 } from '../game/world/livingWorld';
+import {
+  ensureWorldCalendar,
+  getEligibleEchoVeterans,
+  getLocalColonyDay,
+  getWorldSeasonAndYear,
+  type WorldCalendarState,
+  type WorldEraRecord,
+} from '../game/world/worldCalendar';
+import {
+  generatePreLandingWorldHistory,
+  type CityPolicyId,
+  type GeopoliticsLegacy17State,
+} from '../game/world/geopoliticsLegacy17';
+import {
+  authorizeOrbitalLaunch,
+  evaluateFlightWeatherWindow,
+  hasCoastalWaterfront,
+  ORBITAL_STAGE_COSTS,
+  type OrbitalLaunchReadiness,
+  type OrbitalStage,
+  type PilotRating,
+  type TransportAndOrbit17State,
+} from '../game/world/transportAndOrbit17';
+import {
+  evaluateStayAndProsperReadiness,
+  startStayAndProsperPath,
+  type CampaignEndingKind,
+  type SettlementEndingsState,
+} from '../game/world/settlementEndings';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
+export type WorldTab = 'map' | 'factions' | 'politics' | 'geopolitics' | 'legacy';
+
 export interface WorldModalProps {
   state: GameState;
-  initialTab?: 'map' | 'factions' | 'politics' | 'legacy';
+  initialTab?: WorldTab;
   onClose: () => void;
   onMutate: () => void;
   onPlans: () => void;
   onMigrateEcho: (newState: GameState) => void;
 }
 
-type WorldTab = 'map' | 'factions' | 'politics' | 'legacy';
+export interface OrbitalProgramStageView {
+  id: 'prototype' | 'static_test' | 'flight_production' | 'crew_training' | 'player_launch_decision';
+  label: string;
+  completed: boolean;
+  current: boolean;
+  detail: string;
+}
+
+export interface EndingBranchPrerequisiteView {
+  label: string;
+  met: boolean;
+  detail: string;
+}
+
+export interface EndingBranchView {
+  id: 'stay_and_prosper' | 'migrate_frontier' | 'leave_world';
+  title: string;
+  subtitle: string;
+  ready: boolean;
+  active: boolean;
+  completed: boolean;
+  progressPercent: number;
+  prerequisites: EndingBranchPrerequisiteView[];
+  unmetRequirements: string[];
+  note: string;
+}
+
+export interface WorldGeopoliticsViewModel {
+  colonyName: string;
+  calendar: {
+    worldDay: number;
+    localColonyDay: number;
+    year: number;
+    season: SeasonType;
+    dayInSeason: number;
+    migrationCount: number;
+    eraHistory: WorldEraRecord[];
+  };
+  preLandingHistory: {
+    generated: boolean;
+    eraSpanYears: number;
+    regionalStateSummary: string;
+    figures: Array<{
+      id: string;
+      name: string;
+      eraYear: number;
+      role: string;
+      factionOrigin: string;
+      deed: string;
+      legacyEffect: string;
+    }>;
+    conflicts: Array<{
+      id: string;
+      name: string;
+      eraYear: number;
+      belligerents: [string, string];
+      outcome: string;
+      scarOnSite: string;
+      unresolvedTension: number;
+    }>;
+    settlementOrigins: Array<{
+      siteId: string;
+      siteName: string;
+      foundedYear: number;
+      originKind: string;
+      currentConditionExplanation: string;
+    }>;
+  };
+  seasonalGuests: {
+    stayingCount: number;
+    totalCount: number;
+    guests: Array<{
+      id: string;
+      name: string;
+      originFactionId: string;
+      skill: SkillKey;
+      skillLevel: number;
+      daysStayed: number;
+      seasonLengthDays: number;
+      hospitalityScore: number;
+      silverPaid: number;
+      status: string;
+      returnOutcomeNote: string | null;
+    }>;
+  };
+  autonomousCities: Array<{
+    cityId: string;
+    cityName: string;
+    factionId: string;
+    leaderName: string;
+    leaderTitle: string;
+    leaderTrait: string;
+    leaderApproval: number;
+    policy: CityPolicyId;
+    policyLabel: string;
+    prosperity: number;
+    unrest: number;
+    turnoverCount: number;
+  }>;
+  corridors: Array<{
+    corridorId: string;
+    name: string;
+    controllingFactionId: string;
+    safetyScore: number;
+    crimeIndex: number;
+    priceIndexMultiplier: number;
+    priceLabel: string;
+    recentUpheavalSummary: string | null;
+  }>;
+  diplomaticPulse: {
+    coalitionsCount: number;
+    eyewitnessIntelCount: number;
+    governanceStatus: 'balanced' | 'strained' | 'overextended';
+  };
+  transportAndOrbit: {
+    maritime: {
+      hasWaterfront: boolean;
+      waterTileCount: number;
+      shipyardBuilt: boolean;
+      berthCapacity: number;
+      vessels: Array<{
+        id: string;
+        name: string;
+        vesselClass: string;
+        status: string;
+        hullHp: number;
+        maxHullHp: number;
+        voyagesCompleted: number;
+      }>;
+      activeVoyagesCount: number;
+      pendingQuarantineCount: number;
+      seedVaultKinds: number;
+      latestIslandNews: string | null;
+    };
+    aviation: {
+      airfieldBuilt: boolean;
+      runwayIntegrity: number;
+      hangarSlots: number;
+      fuelStock: number;
+      totalFuelRefined: number;
+      weatherWindowOpen: boolean;
+      weatherBlockingReason: string | null;
+      aircraft: Array<{
+        id: string;
+        callsign: string;
+        model: string;
+        stage: string;
+        flightsCompleted: number;
+        inFlight: boolean;
+      }>;
+      pilots: Array<{
+        pawnId: string;
+        pawnName: string;
+        rating: PilotRating;
+        flightHours: number;
+        missionsFlown: number;
+      }>;
+      activeMissionsCount: number;
+      evacuationsCompleted: number;
+    };
+    orbital: {
+      currentStage: OrbitalStage;
+      launchReadiness: OrbitalLaunchReadiness;
+      stages: OrbitalProgramStageView[];
+      completedWorkStages: number;
+      certifiedCrewCount: number;
+      certifiedCrewNames: string[];
+      propellantLoaded: number;
+      propellantRequired: number;
+      staticTestsCount: number;
+      autoLaunchBlockedCount: number;
+      playerConfirmationRequired: true;
+      awaitingPlayerDecision: boolean;
+      canConfirmLaunch: boolean;
+      launchBlockers: string[];
+    };
+  };
+  endings: {
+    branches: [EndingBranchView, EndingBranchView, EndingBranchView];
+    stayProsperDilemmasResolved: number;
+    stayProsperCharterTags: string[];
+    pendingPowerSplit: boolean;
+    pendingBoardingCount: number;
+    finalEpilogue: {
+      endingKind: CampaignEndingKind;
+      title: string;
+      subtitle: string;
+      summary: string;
+    } | null;
+  };
+}
+
+type StateWithWorldDepth = GameState & {
+  worldCalendar?: WorldCalendarState;
+  geopoliticsLegacy17?: GeopoliticsLegacy17State;
+  transportOrbit17?: TransportAndOrbit17State;
+  settlementEndings?: SettlementEndingsState;
+};
+
+const CITY_POLICY_LABELS: Record<CityPolicyId, string> = {
+  open_trade: 'Open Trade',
+  protectionist_tariffs: 'Protectionist Tariffs',
+  martial_conscription: 'Martial Conscription',
+  humanitarian_relief: 'Humanitarian Relief',
+  isolationist_quarantine: 'Isolationist Quarantine',
+};
+
+const PILOT_RATING_RANK: Record<PilotRating, number> = {
+  untrained: 0,
+  trainee: 1,
+  certified: 2,
+  instrument_rated: 3,
+};
+
+function safeResolveWorldCalendar(state: StateWithWorldDepth): {
+  worldDay: number;
+  localColonyDay: number;
+  migrationCount: number;
+  eraHistory: WorldEraRecord[];
+} {
+  const localColonyDay = getLocalColonyDay(state);
+  try {
+    const existing = state.worldCalendar;
+    const clone: StateWithWorldDepth = {
+      ...state,
+      day: localColonyDay,
+      echoColonies: Array.isArray(state.echoColonies) ? state.echoColonies : [],
+      worldCalendar: existing
+        ? { ...existing, history: Array.isArray(existing.history) ? [...existing.history] : [] }
+        : undefined,
+    };
+    const cal = ensureWorldCalendar(clone);
+    return {
+      worldDay: cal.worldDay,
+      localColonyDay,
+      migrationCount: cal.migrationCount,
+      eraHistory: [...cal.history],
+    };
+  } catch {
+    return {
+      worldDay: localColonyDay,
+      localColonyDay,
+      migrationCount: Array.isArray(state.echoColonies) ? state.echoColonies.length : 0,
+      eraHistory: [],
+    };
+  }
+}
+
+/**
+ * Pure view-model builder for the World Geopolitics & Legacy tab inside WorldModal.
+ * Surfaces shared world calendar, pre-landing history, seasonal guests, autonomous cities,
+ * regional corridors, sea/air/5-stage orbital program (strict player launch gate),
+ * and the 3-branch campaign endings with zero mutations on fresh or legacy saves.
+ */
+export function buildWorldGeopoliticsViewModel(state: GameState): WorldGeopoliticsViewModel {
+  const s = state as StateWithWorldDepth;
+  const colonyName = s.colonyName || 'Frontier Camp';
+  const safePawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const safeTiles = Array.isArray(s.tiles) ? s.tiles : [];
+  const safeEchoes = Array.isArray(s.echoColonies) ? s.echoColonies : [];
+  const safeResources = s.resources ?? {
+    wood: 0,
+    steel: 0,
+    stone: 0,
+    raw_food: 0,
+    meal: 0,
+    medicine: 0,
+    silver: 0,
+  };
+  const safeResearch = s.research ?? { current: null, progress: {}, unlocked: {} };
+  const safeWeather = s.weather ?? { type: 'clear' as const, endsAt: 0 };
+
+  // 1. Shared World Calendar & Pre-Landing Regional History
+  const cal = safeResolveWorldCalendar(s);
+  const seasonInfo = getWorldSeasonAndYear(cal.worldDay);
+  const geo = s.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const preHist = geo?.preLandingHistory ?? null;
+
+  const preLandingHistory = preHist
+    ? {
+        generated: true,
+        eraSpanYears: preHist.eraSpanYears,
+        regionalStateSummary: preHist.regionalStateSummary,
+        figures: (preHist.figures ?? []).slice(0, 4).map((f) => ({
+          id: f.id,
+          name: f.name,
+          eraYear: f.eraYear,
+          role: f.role.replace(/_/g, ' '),
+          factionOrigin: f.factionOrigin,
+          deed: f.deed,
+          legacyEffect: f.legacyEffect,
+        })),
+        conflicts: (preHist.conflicts ?? []).slice(0, 3).map((c) => ({
+          id: c.id,
+          name: c.name,
+          eraYear: c.eraYear,
+          belligerents: c.belligerents,
+          outcome: c.outcome,
+          scarOnSite: c.scarOnSite,
+          unresolvedTension: Math.round(c.unresolvedTension),
+        })),
+        settlementOrigins: (preHist.settlementOrigins ?? []).slice(0, 3).map((o) => ({
+          siteId: o.siteId,
+          siteName: o.siteName,
+          foundedYear: o.foundedYear,
+          originKind: o.originKind.replace(/_/g, ' '),
+          currentConditionExplanation: o.currentConditionExplanation,
+        })),
+      }
+    : {
+        generated: false,
+        eraSpanYears: 0,
+        regionalStateSummary:
+          'Regional pre-landing chronicle has not been surveyed yet. Survey the chronicle to trace prior founders, conflicts, and site origins.',
+        figures: [],
+        conflicts: [],
+        settlementOrigins: [],
+      };
+
+  // 2. Seasonal Guests, Autonomous Distant Cities & Corridors
+  const rawGuests = geo?.lodgingGuests ?? [];
+  const seasonalGuests = {
+    stayingCount: rawGuests.filter((g) => g.status === 'staying').length,
+    totalCount: rawGuests.length,
+    guests: rawGuests.slice(0, 6).map((g) => ({
+      id: g.id,
+      name: g.name,
+      originFactionId: g.originFactionId,
+      skill: g.skill,
+      skillLevel: g.skillLevel,
+      daysStayed: g.daysStayed,
+      seasonLengthDays: g.seasonLengthDays,
+      hospitalityScore: Math.round(g.hospitalityScore),
+      silverPaid: Math.round(g.silverPaid),
+      status: g.status.replace(/_/g, ' '),
+      returnOutcomeNote: g.returnOutcomeNote ?? null,
+    })),
+  };
+
+  const autonomousCities = (geo?.autonomousCities ?? []).slice(0, 6).map((c) => ({
+    cityId: c.cityId,
+    cityName: c.cityName,
+    factionId: c.factionId,
+    leaderName: c.leader.name,
+    leaderTitle: c.leader.title,
+    leaderTrait: c.leader.trait,
+    leaderApproval: Math.round(c.leader.approval),
+    policy: c.policy,
+    policyLabel: CITY_POLICY_LABELS[c.policy] ?? c.policy,
+    prosperity: Math.round(c.prosperity),
+    unrest: Math.round(c.unrest),
+    turnoverCount: c.leadershipHistory?.length ?? 0,
+  }));
+
+  const corridors = (geo?.corridors ?? []).slice(0, 6).map((cor) => {
+    const mult = Number.isFinite(cor.priceIndexMultiplier) ? cor.priceIndexMultiplier : 1;
+    const latestUpheaval = cor.recentUpheavals?.[cor.recentUpheavals.length - 1] ?? null;
+    return {
+      corridorId: cor.corridorId,
+      name: cor.name,
+      controllingFactionId: cor.controllingFactionId,
+      safetyScore: Math.round(cor.safetyScore),
+      crimeIndex: Math.round(cor.crimeIndex),
+      priceIndexMultiplier: Number(mult.toFixed(2)),
+      priceLabel: `${mult.toFixed(2)}x`,
+      recentUpheavalSummary: latestUpheaval ? `Day ${latestUpheaval.worldDay}: ${latestUpheaval.summary}` : null,
+    };
+  });
+
+  // 3. Sea, Air & 5-Stage Orbital Program
+  const to = s.transportOrbit17?.version === 1 ? s.transportOrbit17 : undefined;
+  const waterfront =
+    safeTiles.length > 0 && (s.width ?? 0) > 0 && (s.height ?? 0) > 0
+      ? hasCoastalWaterfront(s)
+      : { available: false, waterTileCount: 0 };
+
+  const rawVessels = to?.maritime?.vessels ?? [];
+  const rawVoyages = to?.maritime?.voyages ?? [];
+  const maritime = {
+    hasWaterfront: waterfront.available,
+    waterTileCount: waterfront.waterTileCount,
+    shipyardBuilt: Boolean(to?.maritime?.shipyard),
+    berthCapacity: to?.maritime?.shipyard?.berthCapacity ?? 0,
+    vessels: rawVessels.map((v) => ({
+      id: v.id,
+      name: v.name,
+      vesselClass: v.vesselClass.replace(/_/g, ' '),
+      status: v.status.replace(/_/g, ' '),
+      hullHp: Math.round(v.hullHp),
+      maxHullHp: Math.round(v.maxHullHp),
+      voyagesCompleted: v.voyagesCompleted,
+    })),
+    activeVoyagesCount: rawVoyages.filter((v) => v.status === 'at_sea').length,
+    pendingQuarantineCount: rawVoyages.filter((v) => v.status === 'quarantine_pending').length,
+    seedVaultKinds: Object.values(to?.maritime?.seedVault ?? {}).filter((n) => (n ?? 0) > 0).length,
+    latestIslandNews: to?.maritime?.islandNewsLog?.[0]?.headline ?? null,
+  };
+
+  const rawPilots = Object.values(to?.aviation?.pilots ?? {});
+  const bestPilotRating: PilotRating = rawPilots.reduce<PilotRating>(
+    (best, p) => (PILOT_RATING_RANK[p.rating] > PILOT_RATING_RANK[best] ? p.rating : best),
+    'certified'
+  );
+  const weatherEvalState: GameState = {
+    ...s,
+    weather: safeWeather,
+    season: s.season ?? seasonInfo.season,
+  };
+  const flightWindow = evaluateFlightWeatherWindow(weatherEvalState, bestPilotRating);
+  const aviation = {
+    airfieldBuilt: Boolean(to?.aviation?.airfield),
+    runwayIntegrity: Math.round(to?.aviation?.airfield?.runwayIntegrity ?? 0),
+    hangarSlots: to?.aviation?.airfield?.hangarSlots ?? 0,
+    fuelStock: Math.round(to?.aviation?.fuelStock ?? 0),
+    totalFuelRefined: Math.round(to?.aviation?.totalFuelRefined ?? 0),
+    weatherWindowOpen: flightWindow.open,
+    weatherBlockingReason: flightWindow.blockingReason ?? null,
+    aircraft: (to?.aviation?.aircraft ?? []).map((a) => ({
+      id: a.id,
+      callsign: a.callsign,
+      model: a.model.replace(/_/g, ' '),
+      stage: a.stage.replace(/_/g, ' '),
+      flightsCompleted: a.flightsCompleted,
+      inFlight: Boolean(a.inFlightMissionId),
+    })),
+    pilots: rawPilots.map((p) => ({
+      pawnId: p.pawnId,
+      pawnName: p.pawnName,
+      rating: p.rating,
+      flightHours: Math.round(p.flightHours),
+      missionsFlown: p.missionsFlown,
+    })),
+    activeMissionsCount: (to?.aviation?.missions ?? []).filter((m) => m.status === 'in_flight').length,
+    evacuationsCompleted: to?.aviation?.evacuationRecords?.length ?? 0,
+  };
+
+  const orb = to?.orbital;
+  const currentOrbitalStage: OrbitalStage = orb?.currentStage ?? 'not_started';
+  const launchReadiness: OrbitalLaunchReadiness = orb?.launchReadiness ?? 'in_progress';
+  const protoDone = Boolean(orb?.stages?.prototype?.completed);
+  const staticDone = Boolean(orb?.stages?.static_test?.completed);
+  const prodDone = Boolean(orb?.stages?.flight_production?.completed);
+  const crewDone = Boolean(orb?.stages?.crew_training?.completed);
+  const launchedOrScrubbed = currentOrbitalStage === 'launched' || currentOrbitalStage === 'scrubbed_stay';
+  const completedWorkStages = [protoDone, staticDone, prodDone, crewDone].filter(Boolean).length;
+
+  const certifiedCrewIds = orb?.certifiedCrewIds ?? [];
+  const certifiedCrewNames = certifiedCrewIds.map(
+    (id) => safePawns.find((p) => p.id === id)?.name ?? 'Certified Crew'
+  );
+  const propellantLoaded = Math.round(orb?.propellantLoaded ?? 0);
+  const propellantRequired = ORBITAL_STAGE_COSTS.launch_propellant;
+  const totalAvailablePropellant = propellantLoaded + aviation.fuelStock;
+  const awaitingPlayerDecision = currentOrbitalStage === 'player_launch_decision';
+
+  const launchBlockers: string[] = [];
+  if (!protoDone) launchBlockers.push('Complete Stage 1: Orbital Prototype.');
+  if (!staticDone) launchBlockers.push('Pass Stage 2: Static Engine Test.');
+  if (!prodDone) launchBlockers.push('Finish Stage 3: Flight Production.');
+  if (!crewDone || certifiedCrewIds.length === 0) launchBlockers.push('Certify Stage 4: Orbital Crew.');
+  if (totalAvailablePropellant < propellantRequired) {
+    launchBlockers.push(`Load propellant (${totalAvailablePropellant}/${propellantRequired} fuel).`);
+  }
+  if (safeWeather.type === 'solar_flare' || safeWeather.type === 'cold_snap') {
+    launchBlockers.push(`Weather window closed (${safeWeather.type.replace(/_/g, ' ')}).`);
+  }
+  if (s.gameOver) launchBlockers.push('Colony has fallen.');
+  if (s.victory) launchBlockers.push('Campaign victory already achieved.');
+
+  const canConfirmLaunch =
+    awaitingPlayerDecision &&
+    protoDone &&
+    staticDone &&
+    prodDone &&
+    crewDone &&
+    certifiedCrewIds.length > 0 &&
+    totalAvailablePropellant >= propellantRequired &&
+    safeWeather.type !== 'solar_flare' &&
+    safeWeather.type !== 'cold_snap' &&
+    !s.gameOver &&
+    !s.victory;
+
+  const orbitalStages: OrbitalProgramStageView[] = [
+    {
+      id: 'prototype',
+      label: '1. Prototype',
+      completed: protoDone,
+      current: currentOrbitalStage === 'not_started' || currentOrbitalStage === 'prototype',
+      detail: protoDone ? 'Telemetry core built' : '40 Steel, 60 Silver, 20 Wood',
+    },
+    {
+      id: 'static_test',
+      label: '2. Static Test',
+      completed: staticDone,
+      current: currentOrbitalStage === 'static_test',
+      detail: staticDone
+        ? 'Nominal burn verified'
+        : `${orb?.staticTests?.length ?? 0} test run(s) logged`,
+    },
+    {
+      id: 'flight_production',
+      label: '3. Flight Production',
+      completed: prodDone,
+      current: currentOrbitalStage === 'flight_production',
+      detail: prodDone ? 'Orbital vehicle assembled' : '120 Steel, 30 Stone, 120 Silver',
+    },
+    {
+      id: 'crew_training',
+      label: '4. Crew Training',
+      completed: crewDone,
+      current: currentOrbitalStage === 'crew_training',
+      detail: crewDone
+        ? `${certifiedCrewIds.length} crew certified`
+        : 'Certify flight crew with meals, meds & fuel',
+    },
+    {
+      id: 'player_launch_decision',
+      label: '5. Player Launch Gate',
+      completed: launchedOrScrubbed,
+      current: awaitingPlayerDecision,
+      detail:
+        currentOrbitalStage === 'launched'
+          ? 'Player authorized liftoff'
+          : currentOrbitalStage === 'scrubbed_stay'
+            ? 'Player scrubbed & chose to stay'
+            : awaitingPlayerDecision
+              ? 'Awaiting explicit player confirmation'
+              : 'Locked until stages 1–4 complete',
+    },
+  ];
+
+  // 4. 3-Branch Campaign Endings
+  const endings = s.settlementEndings?.version === 1 ? s.settlementEndings : undefined;
+  const safeEvalState: GameState = {
+    ...s,
+    pawns: safePawns,
+    tiles: safeTiles,
+    resources: safeResources,
+    research: safeResearch,
+    weather: safeWeather,
+    echoColonies: safeEchoes,
+  };
+  const stayReadiness = evaluateStayAndProsperReadiness(safeEvalState);
+  const stayDilemmasResolved = endings
+    ? Object.values(endings.stayProsperDilemmas).filter((d) => Boolean(d.resolvedChoiceId)).length
+    : 0;
+  const stayBranch: EndingBranchView = {
+    id: 'stay_and_prosper',
+    title: 'Stay & Prosper',
+    subtitle: 'Permanent Frontier Home',
+    ready: stayReadiness.ready,
+    active: Boolean(endings?.stayProsperActive),
+    completed: endings?.finalEpilogue?.endingKind === 'stay_and_prosper',
+    progressPercent: stayReadiness.score,
+    prerequisites: [
+      {
+        label: 'Living Colonists',
+        met: stayReadiness.pillars.population.met,
+        detail: `${stayReadiness.pillars.population.current}/${stayReadiness.pillars.population.required}`,
+      },
+      {
+        label: 'Sheltered Beds',
+        met: stayReadiness.pillars.shelter.met,
+        detail: `${stayReadiness.pillars.shelter.beds}/${stayReadiness.pillars.shelter.required}`,
+      },
+      {
+        label: 'Food Reserve',
+        met: stayReadiness.pillars.foodReserve.met,
+        detail: `${stayReadiness.pillars.foodReserve.effectiveMeals}/${stayReadiness.pillars.foodReserve.required} meals`,
+      },
+      {
+        label: 'Average Mood',
+        met: stayReadiness.pillars.stability.met,
+        detail: `${stayReadiness.pillars.stability.avgMood}/${stayReadiness.pillars.stability.required}`,
+      },
+      {
+        label: 'Civic Structures',
+        met: stayReadiness.pillars.civicBase.met,
+        detail: `${stayReadiness.pillars.civicBase.structures}/${stayReadiness.pillars.civicBase.required}`,
+      },
+    ],
+    unmetRequirements: [...stayReadiness.unmetRequirements],
+    note: endings?.stayProsperActive
+      ? `Charter active (${stayDilemmasResolved}/3 frontier dilemmas resolved).`
+      : 'Establish a self-sustaining Drift-7 sanctuary without abandoning your home.',
+  };
+
+  const livingResidents = safePawns.filter((p) => p.faction === 'colony' && !p.dead);
+  const eligibleVeterans = getEligibleEchoVeterans(safeEvalState);
+  const sampleVetIds = eligibleVeterans.slice(0, 1).map((p) => p.id);
+  const migHold =
+    livingResidents.length > 0 && sampleVetIds.length > 0
+      ? migrationBlock(safeEvalState, sampleVetIds)
+      : livingResidents.length === 0
+        ? 'No living colonists available to migrate.'
+        : 'No healthy, present colonists are fit for departure right now.';
+  const migratePrereqs: EndingBranchPrerequisiteView[] = [
+    {
+      label: 'Living Colony Roster',
+      met: livingResidents.length > 0,
+      detail: `${livingResidents.length} resident(s)`,
+    },
+    {
+      label: 'Fit Veterans Ready (1–3)',
+      met: eligibleVeterans.length > 0,
+      detail: `${eligibleVeterans.length} eligible`,
+    },
+    {
+      label: 'Clear Departure Window',
+      met: !migHold && !s.gameOver,
+      detail: migHold ? 'Blocked' : 'Clear',
+    },
+  ];
+  const migrateMetCount = migratePrereqs.filter((p) => p.met).length;
+  const migrateUnmet: string[] = [];
+  if (migHold) migrateUnmet.push(migHold);
+  if (s.gameOver) migrateUnmet.push('Colony has fallen.');
+
+  const migrateBranch: EndingBranchView = {
+    id: 'migrate_frontier',
+    title: 'Migrate Frontier',
+    subtitle: 'Echo Network Legacy',
+    ready: !migHold && eligibleVeterans.length > 0 && !s.gameOver,
+    active: safeEchoes.length > 0,
+    completed: false,
+    progressPercent: Math.round((migrateMetCount / migratePrereqs.length) * 100),
+    prerequisites: migratePrereqs,
+    unmetRequirements: migrateUnmet,
+    note:
+      safeEchoes.length > 0
+        ? `${safeEchoes.length} Echo settlement(s) archived on Drift-7. Shared World Day ${cal.worldDay} continues uninterrupted.`
+        : 'Archive this settlement as an autonomous Echo city and carry up to 3 veterans into a new biome.',
+  };
+
+  let hasShipReactor = false;
+  for (const row of safeTiles) {
+    if (!Array.isArray(row)) continue;
+    for (const tile of row) {
+      if (tile?.structure?.type === 'ship_reactor' && tile.structure.hp > 0) {
+        hasShipReactor = true;
+        break;
+      }
+    }
+    if (hasShipReactor) break;
+  }
+  const starshipUnlocked = Boolean(safeResearch.unlocked?.starship);
+  const reactorPct = Math.max(0, Math.min(100, Math.round(s.shipLaunch?.progress ?? 0)));
+  const leavePrereqs: EndingBranchPrerequisiteView[] = [
+    {
+      label: 'Starship / Prototype Tech',
+      met: starshipUnlocked || protoDone,
+      detail: starshipUnlocked ? 'Starship unlocked' : protoDone ? 'Orbital prototype done' : 'Research Starship',
+    },
+    {
+      label: 'Ship Reactor or Flight Vehicle',
+      met: hasShipReactor || prodDone,
+      detail: prodDone ? 'Orbital vehicle ready' : hasShipReactor ? `Reactor ${reactorPct}%` : 'Not built yet',
+    },
+    {
+      label: 'Crew & Propellant',
+      met: (crewDone && totalAvailablePropellant >= propellantRequired) || (hasShipReactor && reactorPct >= 100),
+      detail: crewDone
+        ? `${certifiedCrewIds.length} crew · ${totalAvailablePropellant}/${propellantRequired} fuel`
+        : 'Pending certification',
+    },
+    {
+      label: 'Player-Confirmed Launch Gate',
+      met: currentOrbitalStage === 'launched' || Boolean(s.victory && endings?.finalEpilogue?.endingKind !== 'stay_and_prosper'),
+      detail: awaitingPlayerDecision ? 'Ready for your confirmation' : 'Manual authorization only',
+    },
+  ];
+  const leaveMetCount = leavePrereqs.filter((p) => p.met).length;
+  const leaveProgress = Math.max(
+    Math.round((completedWorkStages / 4) * 80) + (currentOrbitalStage === 'launched' ? 20 : 0),
+    Math.round((leaveMetCount / leavePrereqs.length) * 100)
+  );
+  const leaveUnmet: string[] = [];
+  if (!starshipUnlocked && !protoDone) leaveUnmet.push('Unlock Starship tech or complete Orbital Prototype.');
+  if (!hasShipReactor && !prodDone) leaveUnmet.push('Build Ship Reactor or complete Orbital Flight Production.');
+  if (!canConfirmLaunch && currentOrbitalStage !== 'launched') {
+    for (const b of launchBlockers) {
+      if (!leaveUnmet.includes(b)) leaveUnmet.push(b);
+    }
+  }
+
+  const leaveBranch: EndingBranchView = {
+    id: 'leave_world',
+    title: 'Leave World',
+    subtitle: 'Starship & Orbital Ascent',
+    ready: canConfirmLaunch || (hasShipReactor && reactorPct >= 100 && !s.gameOver),
+    active: hasShipReactor || currentOrbitalStage !== 'not_started',
+    completed:
+      currentOrbitalStage === 'launched' ||
+      Boolean(s.victory && endings?.finalEpilogue?.endingKind !== 'stay_and_prosper'),
+    progressPercent: Math.min(100, leaveProgress),
+    prerequisites: leavePrereqs,
+    unmetRequirements: leaveUnmet.slice(0, 4),
+    note: 'Liftoff NEVER triggers automatically — final ignition is strictly gated by explicit player confirmation.',
+  };
+
+  return {
+    colonyName,
+    calendar: {
+      worldDay: cal.worldDay,
+      localColonyDay: cal.localColonyDay,
+      year: seasonInfo.year,
+      season: seasonInfo.season,
+      dayInSeason: seasonInfo.dayInSeason,
+      migrationCount: cal.migrationCount,
+      eraHistory: cal.eraHistory,
+    },
+    preLandingHistory,
+    seasonalGuests,
+    autonomousCities,
+    corridors,
+    diplomaticPulse: {
+      coalitionsCount: geo?.regionalCoalitions?.filter((c) => c.active).length ?? 0,
+      eyewitnessIntelCount: geo?.eyewitnessIntel?.length ?? 0,
+      governanceStatus: geo?.lastGovernanceReport?.sustainabilityStatus ?? 'balanced',
+    },
+    transportAndOrbit: {
+      maritime,
+      aviation,
+      orbital: {
+        currentStage: currentOrbitalStage,
+        launchReadiness,
+        stages: orbitalStages,
+        completedWorkStages,
+        certifiedCrewCount: certifiedCrewIds.length,
+        certifiedCrewNames,
+        propellantLoaded,
+        propellantRequired,
+        staticTestsCount: orb?.staticTests?.length ?? 0,
+        autoLaunchBlockedCount: orb?.autoLaunchBlockedCount ?? 0,
+        playerConfirmationRequired: true,
+        awaitingPlayerDecision,
+        canConfirmLaunch,
+        launchBlockers,
+      },
+    },
+    endings: {
+      branches: [stayBranch, migrateBranch, leaveBranch],
+      stayProsperDilemmasResolved: stayDilemmasResolved,
+      stayProsperCharterTags: [...(endings?.stayProsperCharterTags ?? [])],
+      pendingPowerSplit: Boolean(endings?.powerSplitDilemma && !endings.powerSplitDilemma.resolvedChoiceId),
+      pendingBoardingCount: (endings?.boardingDilemmas ?? []).filter((d) => !d.resolvedChoiceId).length,
+      finalEpilogue: endings?.finalEpilogue
+        ? {
+            endingKind: endings.finalEpilogue.endingKind,
+            title: endings.finalEpilogue.title,
+            subtitle: endings.finalEpilogue.subtitle,
+            summary: endings.finalEpilogue.summary,
+          }
+        : null,
+    },
+  };
+}
 
 const HOME_POS = { x: 50, y: 48 };
 
@@ -576,6 +1372,46 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if(nextState!==state)onMigrateEcho(nextState);
   };
 
+  const [orbitalConfirmArmed, setOrbitalConfirmArmed] = useState(false);
+  const [geoFeedback, setGeoFeedback] = useState<string | null>(null);
+  const geopoliticsVm = useMemo(() => buildWorldGeopoliticsViewModel(state), [state]);
+
+  const handleSurveyPreLandingHistory = () => {
+    const history = generatePreLandingWorldHistory(state, state.mapSeed ?? 7001);
+    setGeoFeedback(
+      `Regional chronicle surveyed (${history.eraSpanYears}-year span, ${history.figures.length} historical figures).`
+    );
+    onMutate();
+  };
+
+  const handleOrbitalGateDecision = (action: 'launch_now' | 'hold_launch' | 'scrub_and_stay') => {
+    if (!orbitalConfirmArmed) return;
+    const res = authorizeOrbitalLaunch(state, {
+      action,
+      authorizedByPlayer: true,
+      playerConfirmed: true,
+      reason:
+        action === 'launch_now'
+          ? 'Player confirmed final orbital launch gate in World Modal.'
+          : action === 'hold_launch'
+            ? 'Player placed orbital vehicle on pad hold.'
+            : 'Player chose to scrub orbital flight and remain on the frontier.',
+    });
+    setGeoFeedback(res.summary);
+    setOrbitalConfirmArmed(false);
+    onMutate();
+  };
+
+  const handleBeginStayProsper = () => {
+    const res = startStayAndProsperPath(state);
+    setGeoFeedback(
+      res.ok
+        ? 'Stay & Prosper charter initiated. Resolve the three frontier charter dilemmas to lock in your permanent home.'
+        : `Stay & Prosper charter could not start (${res.reason ?? 'requirements pending'}).`
+    );
+    onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -585,6 +1421,12 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     { id: 'map', label: 'Sector Map', icon: Compass, badge: dilemmaExpeditions.length > 0 ? dilemmaExpeditions.length : undefined },
     { id: 'factions', label: 'Factions & Market', icon: Globe2 },
     { id: 'politics', label: 'Politics & Edicts', icon: Landmark, badge: hasPoliticsAlert },
+    {
+      id: 'geopolitics',
+      label: 'Geopolitics & Legacy',
+      icon: Rocket,
+      badge: geopoliticsVm.transportAndOrbit.orbital.awaitingPlayerDecision ? true : undefined,
+    },
     { id: 'legacy', label: 'Echo & Time-Lapse', icon: Film },
   ];
 
@@ -620,9 +1462,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
           </button>
         </div>
 
-        {/* 4 Crisp Tabs (>=44px buttons) */}
-        <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-4 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
-          {tabItems.filter(item=>!state.victory || item.id==='legacy').map((item) => {
+        {/* 5 Crisp Tabs (>=44px buttons) */}
+        <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-5 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
+          {tabItems.filter(item=>!state.victory || item.id==='legacy' || item.id==='geopolitics').map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -2633,6 +3475,524 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   )}
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 5: GEOPOLITICS & LEGACY                                    */}
+          {/* ============================================================== */}
+          {tab === 'geopolitics' && (
+            <div className="space-y-3" data-testid="world-geopolitics-tab">
+              {geoFeedback && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-[#1C282D] border border-[#71BD88]/60 p-3 flex items-start justify-between gap-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <Sparkles className="w-4 h-4 text-[#71BD88] shrink-0 mt-0.5" />
+                    <p className="text-xs font-semibold text-[#F1EDE2]">{geoFeedback}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGeoFeedback(null)}
+                    className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {/* 1. Shared World Calendar & Pre-Landing Regional History */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-calendar-history">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-[#E8AD55]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Shared World Calendar &amp; Pre-Landing History
+                    </h3>
+                  </div>
+                  <span className="text-xs font-bold rf-nums px-2 py-0.5 rounded-md bg-[#11191C] border border-[#E8AD55]/35 text-[#FFCA80]">
+                    World Day {geopoliticsVm.calendar.worldDay} · Year {geopoliticsVm.calendar.year} ·{' '}
+                    <span className="capitalize">{geopoliticsVm.calendar.season}</span> Day{' '}
+                    {geopoliticsVm.calendar.dayInSeason}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs rf-nums">
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2">
+                    <div className="text-[11px] text-[#AEC0C1]">Local Colony Day</div>
+                    <div className="font-bold text-[#F1EDE2]">Day {geopoliticsVm.calendar.localColonyDay}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2">
+                    <div className="text-[11px] text-[#AEC0C1]">Migrations Completed</div>
+                    <div className="font-bold text-[#71BD88]">{geopoliticsVm.calendar.migrationCount}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2">
+                    <div className="text-[11px] text-[#AEC0C1]">Active Coalitions</div>
+                    <div className="font-bold text-[#65B5CE]">{geopoliticsVm.diplomaticPulse.coalitionsCount}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2">
+                    <div className="text-[11px] text-[#AEC0C1]">Governance Load</div>
+                    <div className="font-bold capitalize text-[#FFCA80]">
+                      {geopoliticsVm.diplomaticPulse.governanceStatus}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#11191C]/75 border border-white/10 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#FFCA80]">
+                      Pre-Landing Regional Chronicle
+                      {geopoliticsVm.preLandingHistory.generated
+                        ? ` · ${geopoliticsVm.preLandingHistory.eraSpanYears}-Year Span`
+                        : ''}
+                    </span>
+                    {!geopoliticsVm.preLandingHistory.generated && (
+                      <button
+                        type="button"
+                        onClick={handleSurveyPreLandingHistory}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold"
+                      >
+                        Survey Regional Chronicle
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#C7D6D7] leading-relaxed">
+                    {geopoliticsVm.preLandingHistory.regionalStateSummary}
+                  </p>
+                  {geopoliticsVm.preLandingHistory.generated && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      {geopoliticsVm.preLandingHistory.figures.length > 0 && (
+                        <div className="rounded-lg bg-[#162125] p-2 space-y-1">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-[#65B5CE]">
+                            Historical Figures
+                          </div>
+                          {geopoliticsVm.preLandingHistory.figures.map((fig) => (
+                            <div key={fig.id} className="text-[11px] text-[#DAE4E5]">
+                              <strong>{fig.name}</strong> ({fig.role}, Yr {fig.eraYear}) — {fig.deed}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {geopoliticsVm.preLandingHistory.conflicts.length > 0 && (
+                        <div className="rounded-lg bg-[#162125] p-2 space-y-1">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-[#F49766]">
+                            Past Regional Conflicts
+                          </div>
+                          {geopoliticsVm.preLandingHistory.conflicts.map((con) => (
+                            <div key={con.id} className="text-[11px] text-[#DAE4E5]">
+                              <strong>{con.name}</strong> (Yr {con.eraYear}, tension{' '}
+                              <span className="rf-nums">{con.unresolvedTension}%</span>) — {con.scarOnSite}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* 2. Seasonal Guests, Autonomous Distant Cities & Corridors */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-regional-pulse">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Route className="w-4 h-4 text-[#65B5CE]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Seasonal Guests, Distant Cities &amp; Corridors
+                    </h3>
+                  </div>
+                  <span className="text-xs font-bold rf-nums text-[#A1DCEB]">
+                    {geopoliticsVm.seasonalGuests.stayingCount} guests · {geopoliticsVm.autonomousCities.length} cities ·{' '}
+                    {geopoliticsVm.corridors.length} corridors
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-2">
+                  {/* Seasonal Guests */}
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                    <div className="text-xs font-bold text-[#71BD88]">
+                      Seasonal Lodging Guests ({geopoliticsVm.seasonalGuests.totalCount})
+                    </div>
+                    {geopoliticsVm.seasonalGuests.guests.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {geopoliticsVm.seasonalGuests.guests.map((g) => (
+                          <div key={g.id} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <strong className="text-[#F1EDE2]">{g.name}</strong>
+                              <span className="text-[#A1DCEB] capitalize">{g.status}</span>
+                            </div>
+                            <div className="text-[#AEC0C1] rf-nums">
+                              {SKILL_LABELS[g.skill]} {g.skillLevel} · Stay {g.daysStayed}/{g.seasonLengthDays}d · Hospitality{' '}
+                              {g.hospitalityScore}
+                            </div>
+                            {g.returnOutcomeNote && (
+                              <div className="text-[#9BDFAC]">{g.returnOutcomeNote}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#AEC0C1]">
+                        No seasonal lodging guests recorded yet. Hosting skilled travelers builds lasting trade and alliance ties.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Autonomous Distant Cities */}
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                    <div className="text-xs font-bold text-[#FFCA80]">
+                      Autonomous Distant Cities ({geopoliticsVm.autonomousCities.length})
+                    </div>
+                    {geopoliticsVm.autonomousCities.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {geopoliticsVm.autonomousCities.map((city) => (
+                          <div key={city.cityId} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <strong className="text-[#F1EDE2]">{city.cityName}</strong>
+                              <span className="text-[#E8AD55] font-bold">{city.policyLabel}</span>
+                            </div>
+                            <div className="text-[#AEC0C1]">
+                              <span className="capitalize">{city.leaderTitle}</span> {city.leaderName} ({city.leaderTrait}) · Approval{' '}
+                              <span className="rf-nums">{city.leaderApproval}%</span>
+                            </div>
+                            <div className="text-[#A1DCEB] rf-nums">
+                              Prosperity {city.prosperity} · Unrest {city.unrest}
+                              {city.turnoverCount > 0 ? ` · ${city.turnoverCount} turnover(s)` : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#AEC0C1]">
+                        No distant autonomous cities registered yet. Distant leaders shift policies and tariffs independently over time.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Regional Corridors */}
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                    <div className="text-xs font-bold text-[#65B5CE]">
+                      Trade &amp; Travel Corridors ({geopoliticsVm.corridors.length})
+                    </div>
+                    {geopoliticsVm.corridors.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {geopoliticsVm.corridors.map((cor) => (
+                          <div key={cor.corridorId} className="rounded-lg bg-[#162125] p-2 text-[11px] space-y-0.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <strong className="text-[#F1EDE2]">{cor.name}</strong>
+                              <span className="text-[#FFCA80] font-bold rf-nums">Price {cor.priceLabel}</span>
+                            </div>
+                            <div className="text-[#AEC0C1] rf-nums">
+                              Safety {cor.safetyScore}/100 · Crime {cor.crimeIndex}/100
+                            </div>
+                            {cor.recentUpheavalSummary && (
+                              <div className="text-[#F49766]">{cor.recentUpheavalSummary}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#AEC0C1]">
+                        No regional corridors tracked yet. Leadership turnovers and crime crackdowns reshape route safety and prices.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* 3. Sea, Air & 5-Stage Orbital Program */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-transport-orbit">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Rocket className="w-4 h-4 text-[#E8AD55]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Sea, Air &amp; Orbital Program
+                    </h3>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#2E2A1E] border border-[#E8AD55]/50 text-[#FFCA80]">
+                    <Lock className="w-3 h-3" /> Player-Confirmed Launch Gate
+                  </span>
+                </div>
+
+                {/* Sea & Air Readiness */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#65B5CE] flex items-center gap-1.5">
+                        <Anchor className="w-3.5 h-3.5" /> Coastal Shipyard
+                      </span>
+                      <span className="text-[11px] font-bold text-[#F1EDE2]">
+                        {geopoliticsVm.transportAndOrbit.maritime.shipyardBuilt
+                          ? `Built · ${geopoliticsVm.transportAndOrbit.maritime.vessels.length}/${geopoliticsVm.transportAndOrbit.maritime.berthCapacity} berths`
+                          : geopoliticsVm.transportAndOrbit.maritime.hasWaterfront
+                            ? `Waterfront ready (${geopoliticsVm.transportAndOrbit.maritime.waterTileCount} tiles)`
+                            : 'No coastal waterfront'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                      Active voyages: {geopoliticsVm.transportAndOrbit.maritime.activeVoyagesCount} · Quarantine pending:{' '}
+                      {geopoliticsVm.transportAndOrbit.maritime.pendingQuarantineCount} · Seed vault:{' '}
+                      {geopoliticsVm.transportAndOrbit.maritime.seedVaultKinds} crop(s)
+                    </p>
+                    {geopoliticsVm.transportAndOrbit.maritime.vessels.length > 0 && (
+                      <div className="space-y-1">
+                        {geopoliticsVm.transportAndOrbit.maritime.vessels.slice(0, 3).map((v) => (
+                          <div key={v.id} className="text-[11px] text-[#DAE4E5] flex justify-between gap-2">
+                            <span>
+                              <strong>{v.name}</strong> ({v.vesselClass})
+                            </span>
+                            <span className="rf-nums text-[#A1DCEB] capitalize">
+                              {v.status} · HP {v.hullHp}/{v.maxHullHp}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {geopoliticsVm.transportAndOrbit.maritime.latestIslandNews && (
+                      <p className="text-[11px] text-[#9BDFAC]">
+                        {geopoliticsVm.transportAndOrbit.maritime.latestIslandNews}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#71BD88] flex items-center gap-1.5">
+                        <Plane className="w-3.5 h-3.5" /> Airfield &amp; Pilots
+                      </span>
+                      <span className="text-[11px] font-bold text-[#F1EDE2]">
+                        {geopoliticsVm.transportAndOrbit.aviation.airfieldBuilt
+                          ? `Runway ${geopoliticsVm.transportAndOrbit.aviation.runwayIntegrity}% · ${geopoliticsVm.transportAndOrbit.aviation.fuelStock} fuel`
+                          : `No airfield · ${geopoliticsVm.transportAndOrbit.aviation.fuelStock} fuel`}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#AEC0C1] rf-nums">
+                      Aircraft: {geopoliticsVm.transportAndOrbit.aviation.aircraft.length} · Pilots:{' '}
+                      {geopoliticsVm.transportAndOrbit.aviation.pilots.length} · Active flights:{' '}
+                      {geopoliticsVm.transportAndOrbit.aviation.activeMissionsCount} · Evacs:{' '}
+                      {geopoliticsVm.transportAndOrbit.aviation.evacuationsCompleted}
+                    </p>
+                    <p
+                      className={`text-[11px] font-semibold ${
+                        geopoliticsVm.transportAndOrbit.aviation.weatherWindowOpen
+                          ? 'text-[#9BDFAC]'
+                          : 'text-[#F08076]'
+                      }`}
+                    >
+                      {geopoliticsVm.transportAndOrbit.aviation.weatherWindowOpen
+                        ? 'Flight weather window open.'
+                        : geopoliticsVm.transportAndOrbit.aviation.weatherBlockingReason}
+                    </p>
+                    {geopoliticsVm.transportAndOrbit.aviation.pilots.length > 0 && (
+                      <div className="space-y-1">
+                        {geopoliticsVm.transportAndOrbit.aviation.pilots.slice(0, 3).map((p) => (
+                          <div key={p.pawnId} className="text-[11px] text-[#DAE4E5] flex justify-between gap-2">
+                            <strong>{p.pawnName}</strong>
+                            <span className="text-[#A1DCEB] capitalize rf-nums">
+                              {p.rating.replace(/_/g, ' ')} · {p.flightHours}h
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 5-Stage Orbital Program & Explicit Player Launch Gate */}
+                <div className="rounded-xl bg-[#11191C]/85 border border-[#E8AD55]/35 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-[#FFCA80]">
+                        5-Stage Orbital Program ({geopoliticsVm.transportAndOrbit.orbital.completedWorkStages}/4 build stages)
+                      </div>
+                      <div className="text-[11px] text-[#AEC0C1]">
+                        Auto-launch is permanently disabled. Final orbital ignition requires explicit player confirmation.
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-bold rf-nums px-2 py-0.5 rounded bg-[#1B2A2F] text-[#A1DCEB]">
+                      Propellant {geopoliticsVm.transportAndOrbit.orbital.propellantLoaded}/
+                      {geopoliticsVm.transportAndOrbit.orbital.propellantRequired} · Crew{' '}
+                      {geopoliticsVm.transportAndOrbit.orbital.certifiedCrewCount}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-1.5">
+                    {geopoliticsVm.transportAndOrbit.orbital.stages.map((st) => (
+                      <div
+                        key={st.id}
+                        className={`rounded-xl border p-2 text-xs space-y-0.5 ${
+                          st.completed
+                            ? 'bg-[#193026] border-[#71BD88]/60 text-[#9BDFAC]'
+                            : st.current
+                              ? 'bg-[#2E2A1E] border-[#E8AD55] text-[#FFCA80]'
+                              : 'bg-[#162125] border-white/10 text-[#9FB2B4]'
+                        }`}
+                      >
+                        <div className="font-bold leading-tight">{st.label}</div>
+                        <div className="text-[10px] opacity-90 leading-snug">{st.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Explicit 2-Step Player Launch Gate */}
+                  {geopoliticsVm.transportAndOrbit.orbital.awaitingPlayerDecision ? (
+                    <div className="rounded-xl bg-[#1D282C] border border-[#E8AD55] p-2.5 space-y-2">
+                      <div className="text-xs font-bold text-[#F1EDE2]">
+                        Final Launch Authority Ready — Explicit Confirmation Required
+                      </div>
+                      {geopoliticsVm.transportAndOrbit.orbital.certifiedCrewNames.length > 0 && (
+                        <p className="text-[11px] text-[#A1DCEB]">
+                          Certified Crew: {geopoliticsVm.transportAndOrbit.orbital.certifiedCrewNames.join(', ')}
+                        </p>
+                      )}
+                      {!orbitalConfirmArmed ? (
+                        <button
+                          type="button"
+                          onClick={() => setOrbitalConfirmArmed(true)}
+                          className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-extrabold"
+                        >
+                          Arm Final Orbital Launch Gate
+                        </button>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            disabled={!geopoliticsVm.transportAndOrbit.orbital.canConfirmLaunch}
+                            onClick={() => handleOrbitalGateDecision('launch_now')}
+                            className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-extrabold disabled:opacity-50"
+                          >
+                            Confirm Orbital Launch
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOrbitalGateDecision('hold_launch')}
+                            className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold"
+                          >
+                            Hold Launch on Pad
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOrbitalGateDecision('scrub_and_stay')}
+                            className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold"
+                          >
+                            Scrub &amp; Stay on Frontier
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-[#AEC0C1]">
+                      {geopoliticsVm.transportAndOrbit.orbital.launchBlockers.length > 0
+                        ? `Launch Gate locked: ${geopoliticsVm.transportAndOrbit.orbital.launchBlockers[0]}`
+                        : `Program status: ${geopoliticsVm.transportAndOrbit.orbital.launchReadiness.replace(/_/g, ' ')}.`}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* 4. 3-Branch Campaign Endings */}
+              <section className="rim-panel rounded-2xl p-3.5 space-y-3" data-testid="geo-campaign-endings">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Flag className="w-4 h-4 text-[#71BD88]" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      3-Branch Campaign Endings
+                    </h3>
+                  </div>
+                  {geopoliticsVm.endings.finalEpilogue && (
+                    <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-[#71BD88]/20 text-[#9BDFAC]">
+                      {geopoliticsVm.endings.finalEpilogue.title}
+                    </span>
+                  )}
+                </div>
+
+                {geopoliticsVm.endings.finalEpilogue && (
+                  <div className="rounded-xl bg-[#193026] border border-[#71BD88]/60 p-3 space-y-1">
+                    <div className="text-xs font-bold text-[#9BDFAC]">
+                      {geopoliticsVm.endings.finalEpilogue.title} · {geopoliticsVm.endings.finalEpilogue.subtitle}
+                    </div>
+                    <p className="text-xs text-[#F1EDE2] leading-relaxed">
+                      {geopoliticsVm.endings.finalEpilogue.summary}
+                    </p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-2">
+                  {geopoliticsVm.endings.branches.map((branch) => (
+                    <article
+                      key={branch.id}
+                      className="rounded-xl bg-[#11191C]/85 border border-white/12 p-3 flex flex-col justify-between gap-2.5"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-bold text-[#F1EDE2]">{branch.title}</h4>
+                            <div className="text-[11px] text-[#AEC0C1]">{branch.subtitle}</div>
+                          </div>
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded rf-nums shrink-0 ${
+                              branch.completed
+                                ? 'bg-[#71BD88]/25 text-[#9BDFAC]'
+                                : branch.ready
+                                  ? 'bg-[#E8AD55]/25 text-[#FFCA80]'
+                                  : 'bg-[#1D2A2F] text-[#AEC0C1]'
+                            }`}
+                          >
+                            {branch.completed ? 'Complete' : `${branch.progressPercent}%`}
+                          </span>
+                        </div>
+
+                        <div className="rounded-full h-1.5 overflow-hidden bg-[#0A1012]">
+                          <div
+                            className={`h-full rounded-full ${branch.ready || branch.completed ? 'bg-[#71BD88]' : 'bg-[#E8AD55]'}`}
+                            style={{ width: `${Math.min(100, Math.max(0, branch.progressPercent))}%` }}
+                          />
+                        </div>
+
+                        <p className="text-[11px] text-[#C7D6D7] leading-snug">{branch.note}</p>
+
+                        <ul className="space-y-1">
+                          {branch.prerequisites.map((req) => (
+                            <li key={req.label} className="flex items-center justify-between gap-1.5 text-[11px]">
+                              <span className="flex items-center gap-1 min-w-0">
+                                {req.met ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+                                ) : (
+                                  <Circle className="w-3.5 h-3.5 text-[#889FA1] shrink-0" />
+                                )}
+                                <span className={req.met ? 'text-[#D6EFE0]' : 'text-[#AEC0C1]'}>
+                                  {req.label}
+                                </span>
+                              </span>
+                              <span className="rf-nums text-[#A1DCEB] shrink-0">{req.detail}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {branch.id === 'stay_and_prosper' && !branch.active && !branch.completed && (
+                        <button
+                          type="button"
+                          disabled={!branch.ready || state.gameOver || state.victory}
+                          onClick={handleBeginStayProsper}
+                          className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-50"
+                        >
+                          Begin Stay &amp; Prosper Charter
+                        </button>
+                      )}
+                      {branch.id === 'migrate_frontier' && (
+                        <button
+                          type="button"
+                          onClick={() => setTab('legacy')}
+                          className="w-full min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold"
+                        >
+                          Open Echo Migration Wizard
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              </section>
             </div>
           )}
         </div>

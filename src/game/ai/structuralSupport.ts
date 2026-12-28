@@ -881,3 +881,149 @@ export function applyRoofCollapse(
     summary,
   };
 }
+
+export interface HallSupportBlueprintCheck {
+  width: number;
+  height: number;
+  maxSpan: number;
+  maxWallDistance: number;
+  needsInteriorPillar: boolean;
+  pillarOffsets: Point[];
+  reason: string;
+}
+
+/**
+ * Evaluates whether a rectangular enclosed hall (e.g. 5×5, 6×5, 7×5, or wider)
+ * requires interior roof support pillars under `maxSpan`, avoiding both roof
+ * collapses and wasted pillar materials on halls already supported by outer walls.
+ */
+export function planSpaciousHallSupport(
+  width: number,
+  height: number,
+  maxSpan = DEFAULT_MAX_ROOF_SPAN
+): HallSupportBlueprintCheck {
+  const span = clampMaxSpan(maxSpan);
+  const interiorW = Math.max(0, Math.floor(width) - 2);
+  const interiorH = Math.max(0, Math.floor(height) - 2);
+  const maxWallDistance = Math.min(Math.ceil(interiorW / 2), Math.ceil(interiorH / 2));
+
+  if (maxWallDistance <= span || interiorW === 0 || interiorH === 0) {
+    return {
+      width,
+      height,
+      maxSpan: span,
+      maxWallDistance,
+      needsInteriorPillar: false,
+      pillarOffsets: [],
+      reason: `Perimeter walls of ${width}×${height} hall support all roof tiles (max distance ${maxWallDistance} <= ${span}); no interior pillars needed.`,
+    };
+  }
+
+  // Place minimal spaced interior pillars away from outer perimeter & doorway edge (dy = height - 2).
+  const step = Math.max(2, span * 2);
+  const pillarOffsets: Point[] = [];
+  const startX = 1 + Math.min(span, Math.floor((interiorW - 1) / 2));
+  const startY = 1 + Math.min(span, Math.floor((interiorH - 1) / 2));
+  for (let dy = startY; dy <= height - 2; dy += step) {
+    for (let dx = startX; dx <= width - 2; dx += step) {
+      pillarOffsets.push({ x: dx, y: dy });
+    }
+  }
+  if (pillarOffsets.length === 0) {
+    pillarOffsets.push({
+      x: Math.floor(width / 2),
+      y: Math.max(1, Math.min(height - 3, Math.floor(height / 2))),
+    });
+  }
+
+  return {
+    width,
+    height,
+    maxSpan: span,
+    maxWallDistance,
+    needsInteriorPillar: true,
+    pillarOffsets,
+    reason: `Wide ${width}×${height} hall exceeds ${span}-tile span (max wall distance ${maxWallDistance}); place ${pillarOffsets.length} interior pillar(s).`,
+  };
+}
+
+export interface AutoHallSupportResult {
+  placed: SupportPillar[];
+  spent: { wood: number; stone: number };
+  report: StructuralSupportReport;
+  summary: string;
+}
+
+/**
+ * Automatically installs minimal paid interior roof support pillars ONLY when
+ * an enclosed hall actually exceeds safe roof span (zero wasted materials on
+ * safely supported 5×5–7×5 halls, zero collapse risk on wide/merged halls).
+ */
+export function ensureHallRoofSupport(
+  state: GameState,
+  options?: StructuralSupportOptions & {
+    roomId?: number;
+    woodCostPerPillar?: number;
+    stoneCostPerPillar?: number;
+  }
+): AutoHallSupportResult {
+  const before = analyzeStructuralSupport(state, options);
+  const targetUnsupported =
+    options?.roomId != null
+      ? before.unsupportedTiles.filter((t) => t.roomId === options.roomId)
+      : before.unsupportedTiles;
+
+  if (targetUnsupported.length === 0) {
+    return {
+      placed: [],
+      spent: { wood: 0, stone: 0 },
+      report: before,
+      summary: 'All spacious halls are safely supported by perimeter walls; 0 pillars spent.',
+    };
+  }
+
+  const woodCost = Math.max(1, Math.floor(options?.woodCostPerPillar ?? 5));
+  const stoneCost = Math.max(1, Math.floor(options?.stoneCostPerPillar ?? 5));
+  const plan = computeReinforcementPillars(state, {
+    maxSpan: options?.maxSpan,
+    extraRoofedTiles: options?.extraRoofedTiles,
+    roomId: options?.roomId,
+  });
+
+  const placed: SupportPillar[] = [];
+  const spent = { wood: 0, stone: 0 };
+
+  for (const rec of plan.recommendations) {
+    let chosen: PillarMaterial | null = null;
+    if (state.resources.stone >= stoneCost + 5) {
+      chosen = 'stone';
+    } else if (state.resources.wood >= woodCost + 5) {
+      chosen = 'wood';
+    } else if (state.resources.stone >= stoneCost) {
+      chosen = 'stone';
+    } else if (state.resources.wood >= woodCost) {
+      chosen = 'wood';
+    }
+    if (!chosen) break;
+
+    const res = placeSupportPillar(state, rec.x, rec.y, chosen);
+    if (!res.ok || !res.pillar) continue;
+    if (chosen === 'stone') {
+      state.resources.stone -= stoneCost;
+      spent.stone += stoneCost;
+    } else {
+      state.resources.wood -= woodCost;
+      spent.wood += woodCost;
+    }
+    placed.push(res.pillar);
+  }
+
+  const after = analyzeStructuralSupport(state, options);
+  const summary =
+    placed.length > 0
+      ? `Installed ${placed.length} interior roof support pillar(s) (spent ${spent.stone} stone, ${spent.wood} wood); remaining unsupported tiles: ${after.totalUnsupportedTiles}.`
+      : `Could not install roof reinforcement pillars (insufficient stone/wood or no valid floor tile).`;
+
+  return { placed, spent, report: after, summary };
+}
+

@@ -1,9 +1,17 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Captions, ClipboardList, Focus, History, Pause, Play, Radio, ScanEye } from 'lucide-react';
-import { handsFreeActive, handsFreeAvailable } from '../game/ai/living';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, Bot, Captions, ClipboardList, Crosshair, Focus, History, Pause, Play, Radio, ScanEye, Sparkles } from 'lucide-react';
+import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
+import * as adviserModule from '../game/ai/adviser';
+import {
+  prioritizeSingleMapEvent,
+  selectOnMapSceneCue,
+  type PrioritizedMapEvent,
+  type SceneCueCandidate,
+} from '../game/platform/uxAndContent18';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
+import { phoneLink, type PhoneDecisionTrace } from './PhoneBrain';
 import { WatchPanels, type Panel } from './WatchPanels';
 import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, watchTopic, type Scene } from './watchDirector';
 import './WatchBar.css';
@@ -114,6 +122,430 @@ function watchMessage(state: GameState, follow: string | null, plan?: Project) {
       : `${proposer?.name ?? 'Crew'} suggests ${plan.goal === 'wood' ? 'gathering timber' : (plan.housing === 'bed' ? 'an ' : 'a ') + projectLabel(plan, true).toLowerCase()}`, target: project };
   }
   return { text: 'View colony plans' };
+}
+
+export interface WatchSpotlightItem {
+  id: string;
+  source: 'map_event' | 'scene_cue';
+  category: string;
+  severity: 'info' | 'good' | 'warn' | 'danger';
+  badge: string;
+  headline: string;
+  subline: string;
+  actionHint: string;
+  followTarget: string | null;
+  focusX?: number;
+  focusY?: number;
+  actorId?: string;
+  suppressedCount: number;
+  calmVarietyUsed: boolean;
+  repeatedTopicBlocked: boolean;
+}
+
+export interface WatchCouncilTickerItem {
+  id: string;
+  source: 'phone_brain' | 'council_feed' | 'living_decision';
+  status: 'applied' | 'rejected' | 'fallback';
+  leaderLabel: string;
+  crewLabel: string;
+  line: string;
+  actorId?: string;
+  followTarget: string | null;
+}
+
+export interface WatchBarViewModel {
+  spotlight: WatchSpotlightItem | null;
+  suppressedCalloutCount: number;
+  competingCalloutCount: 0 | 1;
+  crisisBannerActive: boolean;
+  crisisBannerText: string | null;
+  councilTicker: WatchCouncilTickerItem | null;
+  calmVarietyUsed: boolean;
+  repeatedTopicBlocked: boolean;
+}
+
+interface CouncilFeedEntryShape {
+  id?: string;
+  at?: number;
+  role?: 'leader' | 'crew';
+  provider?: string;
+  model?: string;
+  proposal?: string;
+  status?: 'applied' | 'rejected' | 'fallback';
+  reason?: string;
+  actor?: string;
+  actorId?: string;
+}
+
+interface PhoneBrainTraceShape extends Partial<PhoneDecisionTrace> {
+  proposal?: string;
+  status?: 'applied' | 'rejected' | 'fallback';
+  reason?: string;
+}
+
+type StateWithOptionalCouncil = GameState & {
+  phoneBrain?: {
+    lastDecisionTrace?: PhoneBrainTraceShape | null;
+    councilFeed?: CouncilFeedEntryShape[];
+  };
+  councilFeed?: CouncilFeedEntryShape[];
+};
+
+const JOB_LABELS: Record<string, string> = {
+  build: 'Build',
+  cook: 'Cook',
+  harvest: 'Harvest',
+  mine: 'Mine',
+  research: 'Research',
+  chop: 'Chop wood',
+  haul: 'Haul',
+  tend: 'Medical care',
+  rescue: 'Rescue',
+};
+
+function humanizeJobLabel(raw?: string): string {
+  if (!raw || !raw.trim()) return 'Colony task';
+  const key = raw.trim().toLowerCase();
+  if (JOB_LABELS[key]) return JOB_LABELS[key];
+  const cleaned = raw.trim().replace(/_/g, ' ');
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function compactText(raw: string | undefined, maxLen: number): string {
+  const cleaned = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  return cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
+}
+
+function resolveFocusTarget(state: GameState, actorId?: string, focusX?: number, focusY?: number): string | null {
+  if (actorId && present(state, actorId)) return actorId;
+  if (typeof focusX === 'number' && Number.isFinite(focusX) && typeof focusY === 'number' && Number.isFinite(focusY)) {
+    return `place:${Number(focusX.toFixed(1))},${Number(focusY.toFixed(1))}`;
+  }
+  return null;
+}
+
+function spotlightBadgeForCategory(category: string): string {
+  switch (category) {
+    case 'combat':
+      return 'Threat';
+    case 'fire':
+    case 'hazard':
+      return 'Fire';
+    case 'medical':
+      return 'Medical';
+    case 'story':
+      return 'Story';
+    case 'supply':
+      return 'Supply';
+    case 'project':
+      return 'Plan';
+    case 'shelter':
+      return 'Shelter';
+    case 'craft':
+      return 'Craft';
+    case 'social':
+      return 'Camp';
+    case 'calm_life':
+    case 'calm':
+      return 'Routine';
+    default:
+      return 'Scene';
+  }
+}
+
+function spotlightSeverityForCue(cue: SceneCueCandidate): WatchSpotlightItem['severity'] {
+  if (cue.category === 'hazard' || cue.category === 'combat' || cue.category === 'medical') return 'danger';
+  if (cue.category === 'story' || cue.category === 'supply') return 'warn';
+  if (cue.category === 'social') return 'good';
+  return 'info';
+}
+
+function spotlightFromMapEvent(
+  state: GameState,
+  ev: PrioritizedMapEvent,
+  suppressedCount: number,
+  calmVarietyUsed: boolean,
+  repeatedTopicBlocked: boolean
+): WatchSpotlightItem {
+  return {
+    id: ev.id,
+    source: 'map_event',
+    category: ev.category,
+    severity: ev.severity,
+    badge: spotlightBadgeForCategory(ev.category),
+    headline: ev.title,
+    subline: ev.summary,
+    actionHint: ev.nextAction,
+    followTarget: resolveFocusTarget(state, ev.actorId, ev.focusX, ev.focusY),
+    focusX: ev.focusX,
+    focusY: ev.focusY,
+    actorId: ev.actorId,
+    suppressedCount,
+    calmVarietyUsed,
+    repeatedTopicBlocked,
+  };
+}
+
+function spotlightFromSceneCue(
+  state: GameState,
+  cue: SceneCueCandidate,
+  suppressedCount: number,
+  calmVarietyUsed: boolean,
+  repeatedTopicBlocked: boolean
+): WatchSpotlightItem {
+  return {
+    id: cue.id,
+    source: 'scene_cue',
+    category: cue.category,
+    severity: spotlightSeverityForCue(cue),
+    badge: spotlightBadgeForCategory(cue.category),
+    headline: cue.headline,
+    subline: cue.subline,
+    actionHint: cue.actionHint,
+    followTarget: resolveFocusTarget(state, cue.actorId, cue.focusX, cue.focusY),
+    focusX: cue.focusX,
+    focusY: cue.focusY,
+    actorId: cue.actorId,
+    suppressedCount,
+    calmVarietyUsed,
+    repeatedTopicBlocked,
+  };
+}
+
+function readCouncilFeedEntries(state: GameState): CouncilFeedEntryShape[] {
+  const reader = adviserModule as unknown as {
+    getCouncilFeed?: (s: GameState) => CouncilFeedEntryShape[];
+  };
+  if (typeof reader.getCouncilFeed === 'function') {
+    const live = reader.getCouncilFeed(state);
+    if (Array.isArray(live) && live.length > 0) return live;
+  }
+  const opt = state as StateWithOptionalCouncil;
+  if (Array.isArray(opt.councilFeed) && opt.councilFeed.length > 0) return opt.councilFeed;
+  if (Array.isArray(opt.phoneBrain?.councilFeed) && opt.phoneBrain.councilFeed.length > 0) {
+    return opt.phoneBrain.councilFeed;
+  }
+  return [];
+}
+
+function buildCouncilTicker(state: GameState): WatchCouncilTickerItem | null {
+  const opt = state as StateWithOptionalCouncil;
+  const trace: PhoneBrainTraceShape | undefined =
+    phoneLink(state)?.trace ?? opt.phoneBrain?.lastDecisionTrace ?? undefined;
+
+  if (trace && (trace.job || trace.proposal)) {
+    const leaderModel = compactText(trace.leaderModel, 22);
+    const crewModel = compactText(trace.crewModel, 18);
+    const jobText = humanizeJobLabel(trace.proposal || trace.job);
+    const modePrefix = trace.mode === 'priority' ? 'Priority ' : '';
+    const leaderLabel = `Leader${leaderModel ? ` (${leaderModel})` : ''}: ${modePrefix}${jobText}`;
+    const accepted = trace.status ? trace.status === 'applied' : Boolean(trace.accepted);
+    const status: WatchCouncilTickerItem['status'] =
+      trace.status === 'fallback' ? 'fallback' : accepted ? 'applied' : 'rejected';
+    let crewLabel: string;
+    if (accepted) {
+      const actorText = compactText(trace.actor, 20);
+      crewLabel = `Crew${crewModel ? ` (${crewModel})` : ''}: ${actorText ? `${actorText} executing` : 'Accepted'}`;
+    } else {
+      const reason = compactText(trace.blocker || trace.reason || 'Local rules held', 38);
+      crewLabel = `Crew${crewModel ? ` (${crewModel})` : ''}: ${status === 'fallback' ? 'Fallback' : 'Refused'} (${reason})`;
+    }
+    return {
+      id: `council-trace-${trace.plan || trace.job || 'latest'}`,
+      source: 'phone_brain',
+      status,
+      leaderLabel,
+      crewLabel,
+      line: `${leaderLabel} → ${crewLabel}`,
+      actorId: trace.actorId,
+      followTarget: resolveFocusTarget(state, trace.actorId),
+    };
+  }
+
+  const feed = readCouncilFeedEntries(state);
+  if (feed.length > 0) {
+    const latestLeader = [...feed].reverse().find((e) => e.role === 'leader');
+    const latestCrew = [...feed].reverse().find((e) => e.role === 'crew');
+    const latest = latestCrew ?? latestLeader ?? feed[feed.length - 1];
+    const status: WatchCouncilTickerItem['status'] =
+      latest.status === 'rejected' ? 'rejected' : latest.status === 'fallback' ? 'fallback' : 'applied';
+    const leaderModel = compactText(latestLeader?.model, 22);
+    const crewModel = compactText(latestCrew?.model, 18);
+    const leaderProposal = compactText(latestLeader?.proposal || latest.proposal || 'Colony priority', 30);
+    const leaderLabel = `Leader${leaderModel ? ` (${leaderModel})` : ''}: ${leaderProposal}`;
+    const crewOutcomeVerb = status === 'applied' ? 'Executing' : status === 'fallback' ? 'Fallback' : 'Refused';
+    const crewReason = compactText(latestCrew?.reason || latest.reason, 36);
+    const crewActor = compactText(latestCrew?.actor || latest.actor, 18);
+    const crewDetail = crewActor
+      ? `${crewActor} ${crewOutcomeVerb.toLowerCase()}${crewReason ? ` (${crewReason})` : ''}`
+      : `${crewOutcomeVerb}${crewReason ? ` (${crewReason})` : ''}`;
+    const crewLabel = `Crew${crewModel ? ` (${crewModel})` : ''}: ${crewDetail}`;
+    const actorId = latestCrew?.actorId ?? latest.actorId;
+    return {
+      id: latest.id || `council-feed-${feed.length}`,
+      source: 'council_feed',
+      status,
+      leaderLabel,
+      crewLabel,
+      line: `${leaderLabel} → ${crewLabel}`,
+      actorId,
+      followTarget: resolveFocusTarget(state, actorId),
+    };
+  }
+
+  const events: LivingEvent[] = state.living?.events ?? [];
+  const autopilotOrHandsFree = handsFreeActive(state) || Boolean(state.autopilot?.enabled);
+  const recentWindow = autopilotOrHandsFree ? 180 : 45;
+  const recentDecisions = events.filter(
+    (e) => e.kind === 'decision' && (e.action === 'adviser' || autopilotOrHandsFree || state.gameTime - e.sim <= recentWindow)
+  );
+  const latestDecision =
+    [...recentDecisions].reverse().find((e) => e.action === 'adviser') ??
+    recentDecisions[recentDecisions.length - 1];
+  if (!latestDecision) return null;
+
+  const matchingEffect = [...events]
+    .reverse()
+    .find(
+      (e) =>
+        e.kind === 'effect' &&
+        (e.decision === latestDecision.id || (latestDecision.plan && e.plan === latestDecision.plan && e.sim >= latestDecision.sim))
+    );
+  const actor = state.pawns.find((p) => p.id === (matchingEffect?.actor ?? latestDecision.actor));
+  const actorName = actor?.name ?? 'Crew';
+  const choiceLabel = latestDecision.choice ? humanizeJobLabel(latestDecision.choice) : watchTopic(latestDecision);
+  const leaderLabel = `Leader: ${compactText(choiceLabel, 28)}`;
+
+  const refusalHint = `${latestDecision.why ?? ''} ${latestDecision.text ?? ''}`.toLowerCase();
+  const isRefused =
+    !matchingEffect &&
+    /(refus|reject|held|hold|blocked|decline|wait for safe|unsafe|local ai kept)/.test(refusalHint);
+  const status: WatchCouncilTickerItem['status'] = isRefused ? 'rejected' : 'applied';
+  const crewDetail = matchingEffect
+    ? compactText(matchingEffect.after || matchingEffect.text, 40)
+    : isRefused
+      ? `Refused (${compactText(latestDecision.why || latestDecision.text, 34)})`
+      : compactText(latestDecision.text, 40);
+  const crewLabel = `Crew (${actorName}): ${crewDetail}`;
+
+  return {
+    id: latestDecision.id,
+    source: 'living_decision',
+    status,
+    leaderLabel,
+    crewLabel,
+    line: `${leaderLabel} → ${crewLabel}`,
+    actorId: actor?.id ?? latestDecision.actor,
+    followTarget: resolveFocusTarget(state, actor?.id ?? latestDecision.actor, matchingEffect?.x ?? latestDecision.x, matchingEffect?.y ?? latestDecision.y),
+  };
+}
+
+export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
+  const mapEvent = prioritizeSingleMapEvent(state);
+  const sceneDecision = selectOnMapSceneCue(state);
+  const sceneCue = sceneDecision.primaryCue;
+
+  const foodEmpty = state.resources.meal < 1 && state.resources.raw_food < 1;
+  const activeThreat = state.pawns.some(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !p.fleeing && isAtCamp(p)
+  );
+  const recentDangerAlert = state.alerts.find((a) => a.severity === 'danger' && state.gameTime - a.createdAt < 7);
+  const crisisBannerActive = Boolean(activeThreat || foodEmpty || recentDangerAlert);
+  const crisisBannerText = activeThreat
+    ? 'Threat at camp'
+    : recentDangerAlert
+      ? recentDangerAlert.title
+      : foodEmpty
+        ? 'No food in stock'
+        : null;
+
+  const suppressedCount = Math.max(mapEvent?.queuedSecondaryCount ?? 0, sceneDecision.suppressedCount);
+
+  let spotlight: WatchSpotlightItem | null = null;
+  const mapEventIsCritical = Boolean(mapEvent && (mapEvent.severity === 'danger' || mapEvent.priority >= 90));
+  const sceneCueIsCritical = Boolean(sceneCue && sceneCue.priority >= 90);
+
+  if (mapEventIsCritical || sceneCueIsCritical) {
+    if (mapEvent && (!sceneCue || mapEvent.priority >= sceneCue.priority)) {
+      spotlight = spotlightFromMapEvent(
+        state,
+        mapEvent,
+        suppressedCount,
+        sceneDecision.calmVarietyUsed,
+        sceneDecision.repeatedTopicBlocked
+      );
+    } else if (sceneCue) {
+      spotlight = spotlightFromSceneCue(
+        state,
+        sceneCue,
+        suppressedCount,
+        sceneDecision.calmVarietyUsed,
+        sceneDecision.repeatedTopicBlocked
+      );
+    }
+  } else if (mapEvent && (mapEvent.category === 'story' || mapEvent.category === 'supply')) {
+    if (sceneCue && sceneCue.priority > mapEvent.priority) {
+      spotlight = spotlightFromSceneCue(
+        state,
+        sceneCue,
+        suppressedCount,
+        sceneDecision.calmVarietyUsed,
+        sceneDecision.repeatedTopicBlocked
+      );
+    } else {
+      spotlight = spotlightFromMapEvent(
+        state,
+        mapEvent,
+        suppressedCount,
+        sceneDecision.calmVarietyUsed,
+        sceneDecision.repeatedTopicBlocked
+      );
+    }
+  } else if (sceneCue) {
+    spotlight = spotlightFromSceneCue(
+      state,
+      sceneCue,
+      suppressedCount,
+      sceneDecision.calmVarietyUsed,
+      sceneDecision.repeatedTopicBlocked
+    );
+  } else if (mapEvent) {
+    spotlight = spotlightFromMapEvent(
+      state,
+      mapEvent,
+      suppressedCount,
+      sceneDecision.calmVarietyUsed,
+      sceneDecision.repeatedTopicBlocked
+    );
+  } else if (crisisBannerText) {
+    spotlight = {
+      id: recentDangerAlert ? `alert-${recentDangerAlert.id}` : activeThreat ? 'crisis-threat' : 'crisis-food',
+      source: 'map_event',
+      category: activeThreat ? 'combat' : recentDangerAlert ? 'hazard' : 'supply',
+      severity: activeThreat || recentDangerAlert ? 'danger' : 'warn',
+      badge: activeThreat ? 'Threat' : recentDangerAlert ? 'Alert' : 'Supply',
+      headline: crisisBannerText,
+      subline: recentDangerAlert?.detail || (foodEmpty ? 'Cook meals or harvest nearby food.' : 'Check perimeter immediately.'),
+      actionHint: foodEmpty ? 'Open Colony Plans or harvest berries.' : 'Focus camp perimeter.',
+      followTarget: null,
+      suppressedCount,
+      calmVarietyUsed: false,
+      repeatedTopicBlocked: false,
+    };
+  }
+
+  return {
+    spotlight,
+    suppressedCalloutCount: suppressedCount,
+    competingCalloutCount: spotlight ? 1 : 0,
+    crisisBannerActive,
+    crisisBannerText,
+    councilTicker: buildCouncilTicker(state),
+    calmVarietyUsed: sceneDecision.calmVarietyUsed,
+    repeatedTopicBlocked: sceneDecision.repeatedTopicBlocked,
+  };
 }
 
 interface WatchBarProps {
@@ -272,6 +704,49 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
   const followLabel = follow === 'director' ? 'Camera' : followed?.name ?? (projectView ? 'Project' : 'Free');
   const clock = String(hour%24).padStart(2,'0')+':'+String(minute).padStart(2,'0');
   const limit = state.resources.meal < 1 && state.resources.raw_food < 1;
+  const spotlightBucket = Math.floor(state.gameTime / 4);
+  const phoneTraceKey = phoneLink(state)?.trace?.plan ?? phoneLink(state)?.trace?.job ?? '';
+  const viewModel = useMemo(
+    () => buildWatchBarViewModel(state),
+    // Refresh immediately on crises, events, or council decisions; rotate calm cues cleanly on 4s cadence
+    [
+      state,
+      state.day,
+      spotlightBucket,
+      scene.threat,
+      scene.focus,
+      scene.event?.id,
+      state.alerts.length,
+      state.pendingEvent?.id,
+      state.living?.serial,
+      limit,
+      phoneTraceKey,
+    ]
+  );
+  const spotlight = viewModel.spotlight;
+  const councilTicker = viewModel.councilTicker;
+  const spotlightTone =
+    spotlight?.severity === 'danger'
+      ? 'bg-[#351e19]/95 border-[#E56358]/65 text-[#FFE0DA]'
+      : spotlight?.severity === 'warn'
+        ? 'bg-[#2a2216]/95 border-[#F1A543]/55 text-[#FDE5BF]'
+        : spotlight?.severity === 'good'
+          ? 'bg-[#162724]/92 border-[#71BD88]/45 text-[#E5F7EC]'
+          : 'bg-[#132026]/92 border-[#65B5CE]/40 text-[#E6F2F5]';
+  const spotlightBadgeTone =
+    spotlight?.severity === 'danger'
+      ? 'bg-[#E56358]/25 text-[#FFB4AC] border-[#E56358]/50'
+      : spotlight?.severity === 'warn'
+        ? 'bg-[#F1A543]/20 text-[#FFD08A] border-[#F1A543]/45'
+        : spotlight?.severity === 'good'
+          ? 'bg-[#71BD88]/20 text-[#9CE3B2] border-[#71BD88]/45'
+          : 'bg-[#65B5CE]/20 text-[#98DBEC] border-[#65B5CE]/45';
+  const councilBadgeTone =
+    councilTicker?.status === 'rejected'
+      ? 'bg-[#F1A543]/20 text-[#FFD08A] border-[#F1A543]/45'
+      : councilTicker?.status === 'fallback'
+        ? 'bg-[#65B5CE]/20 text-[#98DBEC] border-[#65B5CE]/45'
+        : 'bg-[#71BD88]/20 text-[#9CE3B2] border-[#71BD88]/45';
   return <section aria-label="Watch mode" data-testid="watch-mode"
     data-event-id={captions && !panel ? event?.id ?? '' : ''} data-focus={subject} data-camera={follow || 'fixed'}
     data-mandate={active ? 'hands-free' : state.autonomy?.policy.mode ?? 'manual'}
@@ -294,12 +769,63 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
       {([1,2,3,5] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
         onClick={()=>onSpeed(speed)} aria-label={'Set speed '+speed+'x'}>{speed}×</button>)}
     </div>
-    {(limit || scene.threat) && <div className="rw-risk" role="status">{scene.threat ? 'Threat at camp' : 'No food in stock'}</div>}
+    {spotlight && (
+      <button
+        type="button"
+        data-testid="watch-scene-spotlight"
+        data-spotlight-severity={spotlight.severity}
+        role={spotlight.severity === 'danger' ? 'status' : undefined}
+        onClick={() => {
+          if (spotlight.followTarget) onFollow(spotlight.followTarget);
+          else openPanel({ kind: 'transcript' });
+        }}
+        aria-label={`Live scene spotlight: ${spotlight.badge}. ${spotlight.headline}. ${spotlight.subline}`}
+        className={`mt-1.5 w-[min(100%,440px)] min-h-[44px] px-2.5 py-1.5 rounded-2xl border shadow-md pointer-events-auto flex items-center justify-between gap-2 text-left transition ${spotlightTone}`}
+      >
+        <span className="flex items-center gap-2 min-w-0 flex-1">
+          <span className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${spotlightBadgeTone}`}>
+            {spotlight.severity === 'danger' ? <AlertTriangle size={11} /> : <Sparkles size={11} />}
+            {spotlight.badge}
+          </span>
+          <span className="min-w-0 flex-1 leading-tight">
+            <span className="block text-xs font-bold truncate">{spotlight.headline}</span>
+            <span className="block text-[11px] opacity-85 truncate">{spotlight.subline}</span>
+          </span>
+        </span>
+        <span className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold opacity-90">
+          {spotlight.suppressedCount > 0 && spotlight.severity === 'danger' && (
+            <span className="px-1.5 py-0.5 rounded-full bg-black/30 text-[10px] rf-nums">
+              +{spotlight.suppressedCount}
+            </span>
+          )}
+          <Crosshair size={14} aria-hidden />
+        </span>
+      </button>
+    )}
     <div className="rw-lower">
       {resumeLabel && <button className="rw-bar rw-resume" onClick={()=>onFollow('director')}>
         <ScanEye size={17}/> Resume camera
       </button>}
       <div className="rw-bar rw-feed">
+        {councilTicker && (
+          <button
+            type="button"
+            data-testid="watch-council-ticker"
+            data-council-status={councilTicker.status}
+            onClick={() => {
+              if (councilTicker.followTarget) onFollow(councilTicker.followTarget);
+              else openPanel({ kind: 'transcript' });
+            }}
+            aria-label={`AI Council decision: ${councilTicker.line}`}
+            className="w-full min-h-[44px] px-3 py-1.5 border-b border-white/10 text-left flex items-center gap-2 text-xs text-[#E4EFF2] hover:bg-white/5 transition"
+          >
+            <span className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${councilBadgeTone}`}>
+              <Bot size={11} />
+              Council
+            </span>
+            <span className="min-w-0 flex-1 truncate font-medium">{councilTicker.line}</span>
+          </button>
+        )}
         {(captions || background) && <div className="rw-speaking">
           <button className="rw-face" onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}
             aria-label={actor ? 'About '+actor.name : 'View transcript'}>

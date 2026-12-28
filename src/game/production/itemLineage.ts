@@ -7,7 +7,60 @@ import type { GameState, Pawn, ResourceType, Thought } from '../types';
 
 export type TrackedItemCategory = 'weapon' | 'armor' | 'tool' | 'garment';
 export type ItemQuality = 'rough' | 'standard' | 'fine' | 'superior' | 'masterwork';
+export type RimQualityTier =
+  | 'awful'
+  | 'poor'
+  | 'normal'
+  | 'good'
+  | 'excellent'
+  | 'masterwork'
+  | 'legendary';
 export type HeirloomTier = 'ordinary' | 'storied' | 'heirloom' | 'legendary';
+
+export const RIM_QUALITY_TIERS: readonly RimQualityTier[] = [
+  'awful',
+  'poor',
+  'normal',
+  'good',
+  'excellent',
+  'masterwork',
+  'legendary',
+];
+
+export const RIM_QUALITY_LABELS: Record<RimQualityTier, string> = {
+  awful: 'Awful',
+  poor: 'Poor',
+  normal: 'Normal',
+  good: 'Good',
+  excellent: 'Excellent',
+  masterwork: 'Masterwork',
+  legendary: 'Legendary',
+};
+
+export const RIM_QUALITY_STATS: Record<
+  RimQualityTier,
+  { accuracyBonus: number; damageMult: number; valueMult: number; durabilityMult: number; legacy: ItemQuality }
+> = {
+  awful: { accuracyBonus: -0.04, damageMult: 0.82, valueMult: 0.55, durabilityMult: 0.75, legacy: 'rough' },
+  poor: { accuracyBonus: -0.02, damageMult: 0.91, valueMult: 0.78, durabilityMult: 0.88, legacy: 'rough' },
+  normal: { accuracyBonus: 0, damageMult: 1.0, valueMult: 1.0, durabilityMult: 1.0, legacy: 'standard' },
+  good: { accuracyBonus: 0.03, damageMult: 1.08, valueMult: 1.25, durabilityMult: 1.12, legacy: 'fine' },
+  excellent: { accuracyBonus: 0.06, damageMult: 1.18, valueMult: 1.6, durabilityMult: 1.28, legacy: 'superior' },
+  masterwork: { accuracyBonus: 0.1, damageMult: 1.3, valueMult: 2.15, durabilityMult: 1.48, legacy: 'masterwork' },
+  legendary: { accuracyBonus: 0.14, damageMult: 1.45, valueMult: 3.0, durabilityMult: 1.75, legacy: 'masterwork' },
+};
+
+export interface CompactItemLineageSnapshot {
+  v: 1;
+  s: number;
+  it: unknown[];
+}
+
+declare module '../types' {
+  interface GameState {
+    itemLineage?: CompactItemLineageSnapshot;
+  }
+}
 
 export type NotableUseKind =
   | 'raid_defended'
@@ -87,6 +140,13 @@ export interface TrackedItem {
   makerName: string;
   craftedDay: number;
   quality: ItemQuality;
+  qualityTier?: RimQualityTier;
+  makersMark?: string;
+  inspired?: boolean;
+  materialOrigin?: string;
+  killCount?: number;
+  repairScars?: number;
+  weaponOrderId?: number;
   materialsUsed: Record<string, number>;
   components?: ItemComponentSnapshot[];
   dye?: string;
@@ -118,6 +178,11 @@ export interface RegisterCraftedItemInput {
   makerName: string;
   craftedDay?: number;
   quality: ItemQuality;
+  qualityTier?: RimQualityTier;
+  makersMark?: string;
+  inspired?: boolean;
+  materialOrigin?: string;
+  weaponOrderId?: number;
   materialsUsed: Record<string, number>;
   components?: ItemComponentSnapshot[];
   dye?: string;
@@ -154,6 +219,7 @@ export interface ItemProvenanceTrace {
 
 const VALID_CATEGORIES = new Set<TrackedItemCategory>(['weapon', 'armor', 'tool', 'garment']);
 const VALID_QUALITIES = new Set<ItemQuality>(['rough', 'standard', 'fine', 'superior', 'masterwork']);
+const VALID_RIM_QUALITIES = new Set<RimQualityTier>(RIM_QUALITY_TIERS);
 const VALID_USE_KINDS = new Set<NotableUseKind>([
   'raid_defended',
   'life_saved',
@@ -182,6 +248,7 @@ const RESOURCE_KEYS = new Set<ResourceType>([
 const MAX_NOTABLE_USES = 24;
 const MAX_REPAIRS = 20;
 const MAX_OWNER_HISTORY = 24;
+const MAX_PERSISTED_ITEMS = 48;
 
 const QUALITY_RENOWN: Record<ItemQuality, number> = {
   rough: 0,
@@ -189,6 +256,16 @@ const QUALITY_RENOWN: Record<ItemQuality, number> = {
   fine: 5,
   superior: 9,
   masterwork: 15,
+};
+
+const RIM_QUALITY_RENOWN_BONUS: Record<RimQualityTier, number> = {
+  awful: 0,
+  poor: 0,
+  normal: 0,
+  good: 1,
+  excellent: 3,
+  masterwork: 5,
+  legendary: 12,
 };
 
 const USE_RENOWN: Record<NotableUseKind, number> = {
@@ -204,6 +281,94 @@ const stateItemLineages = new WeakMap<GameState, ItemLineageLedger>();
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
+}
+
+export function rimQualityToLegacy(tier: RimQualityTier): ItemQuality {
+  return RIM_QUALITY_STATS[tier].legacy;
+}
+
+export function legacyToRimQuality(q: ItemQuality): RimQualityTier {
+  switch (q) {
+    case 'rough':
+      return 'poor';
+    case 'standard':
+      return 'normal';
+    case 'fine':
+      return 'good';
+    case 'superior':
+      return 'excellent';
+    case 'masterwork':
+      return 'masterwork';
+  }
+}
+
+export interface QualityRollInput {
+  skill: number;
+  roomBonus?: number;
+  toolBonus?: number;
+  darknessPenalty?: number;
+  injuryPenalty?: number;
+  mood?: number;
+  rest?: number;
+  inspired?: boolean;
+  manualFloor?: number;
+  /** Deterministic 0..1 roll for variance (defaults to 0.5 center). */
+  roll?: number;
+}
+
+export interface QualityRollResult {
+  qualityTier: RimQualityTier;
+  legacyQuality: ItemQuality;
+  inspired: boolean;
+  tierIndex: number;
+  accuracyBonus: number;
+  damageMult: number;
+  valueMult: number;
+  durabilityMult: number;
+}
+
+/**
+ * RimWorld-style 7-tier quality distribution (Awful -> Legendary) driven by
+ * crafter skill, room synergy, CDDA tool quality, lighting/injury modifiers,
+ * Expert Manual floor, and Inspired Creativity (+2 tiers).
+ */
+export function rollRimQualityTier(input: QualityRollInput): QualityRollResult {
+  const skill = clamp(Number.isFinite(input.skill) ? input.skill : 0, 0, 20);
+  const moodTerm = input.mood === undefined ? 0 : input.mood >= 78 ? 0.5 : input.mood < 35 ? -0.75 : 0;
+  const restTerm = input.rest === undefined ? 0 : input.rest >= 65 ? 0.25 : input.rest < 30 ? -0.6 : 0;
+  const roomTerm = clamp(input.roomBonus ?? 0, -1, 1.2);
+  const toolTerm = clamp((input.toolBonus ?? 0) / 10, -0.5, 1.2);
+  const darkTerm = Math.max(0, input.darknessPenalty ?? 0);
+  const injuryTerm = Math.max(0, input.injuryPenalty ?? 0);
+  const roll = clamp(input.roll ?? 0.5, 0, 1);
+  const variance = (roll - 0.5) * 1.4; // -0.7..+0.7 tier spread
+
+  // Skill 0->~1.2 (Poor), 5->~2.3 (Normal), 10->~3.4 (Good), 15->~4.4 (Excellent), 20->~5.3 (Masterwork)
+  const baseIdx = 1.15 + skill * 0.21 + moodTerm + restTerm + roomTerm + toolTerm - darkTerm - injuryTerm + variance;
+  const manualFloor = clamp(Math.floor(input.manualFloor ?? 0), 0, 3);
+  const inspired = Boolean(input.inspired);
+  let idx = Math.round(baseIdx);
+  if (manualFloor > 0 && idx < 2 + manualFloor) {
+    idx = Math.max(idx, 2 + manualFloor);
+  }
+  if (inspired) {
+    idx += 2;
+  }
+  // Legendary requires either Inspiration or extreme mastery (skill >= 14 with great conditions).
+  const maxAllowed = inspired || (skill >= 14 && baseIdx >= 5.5) ? 6 : 5;
+  idx = clamp(idx, 0, maxAllowed);
+  const qualityTier = RIM_QUALITY_TIERS[idx];
+  const stats = RIM_QUALITY_STATS[qualityTier];
+  return {
+    qualityTier,
+    legacyQuality: stats.legacy,
+    inspired,
+    tierIndex: idx,
+    accuracyBonus: stats.accuracyBonus,
+    damageMult: stats.damageMult,
+    valueMult: stats.valueMult,
+    durabilityMult: stats.durabilityMult,
+  };
 }
 
 function cleanMaterials(raw: Record<string, number> | undefined): Record<string, number> {
@@ -225,10 +390,58 @@ export function createItemLineageLedger(): ItemLineageLedger {
   };
 }
 
+function compactItemEntries(ledger: ItemLineageLedger): CompactItemLineageSnapshot {
+  const items =
+    ledger.items.length > MAX_PERSISTED_ITEMS
+      ? ledger.items.slice(-MAX_PERSISTED_ITEMS)
+      : ledger.items;
+  return {
+    v: 1,
+    s: ledger.serial,
+    it: items.map((item) => ({
+      id: item.id,
+      c: item.category,
+      bk: item.baseKind,
+      n: item.name,
+      ...(item.blueprintId ? { bp: item.blueprintId } : {}),
+      mId: item.makerId,
+      mNm: item.makerName,
+      d: item.craftedDay,
+      q: item.quality,
+      ...(item.qualityTier ? { qt: item.qualityTier } : {}),
+      ...(item.makersMark ? { mm: item.makersMark } : {}),
+      ...(item.inspired ? { ins: 1 } : {}),
+      ...(item.materialOrigin ? { mo: item.materialOrigin } : {}),
+      ...(item.killCount ? { kc: item.killCount } : {}),
+      ...(item.repairScars ? { rs: item.repairScars } : {}),
+      ...(item.weaponOrderId ? { wo: item.weaponOrderId } : {}),
+      mat: item.materialsUsed,
+      ...(item.components?.length ? { cmp: item.components } : {}),
+      ...(item.dye ? { dye: item.dye } : {}),
+      ...(item.tintHex ? { hex: item.tintHex } : {}),
+      hp: item.condition,
+      mhp: item.maxCondition,
+      cus: item.custody,
+      ...(item.notableUses.length ? { uses: item.notableUses } : {}),
+      ...(item.repairs.length ? { rep: item.repairs } : {}),
+      ...(item.ownerHistory.length ? { own: item.ownerHistory } : {}),
+      ...(item.recipientBond ? { bond: item.recipientBond } : {}),
+    })),
+  };
+}
+
+function syncItemLineageToState(state: GameState, ledger: ItemLineageLedger): void {
+  if (ledger.items.length === 0) {
+    if (state.itemLineage) delete state.itemLineage;
+    return;
+  }
+  state.itemLineage = compactItemEntries(ledger);
+}
+
 export function getItemLineageLedger(state: GameState): ItemLineageLedger {
   let ledger = stateItemLineages.get(state);
   if (!ledger) {
-    ledger = createItemLineageLedger();
+    ledger = state.itemLineage ? deserializeItemLineage(state.itemLineage) : createItemLineageLedger();
     stateItemLineages.set(state, ledger);
   }
   return ledger;
@@ -236,6 +449,12 @@ export function getItemLineageLedger(state: GameState): ItemLineageLedger {
 
 export function computeItemRenown(item: TrackedItem): { renownScore: number; heirloomTier: HeirloomTier } {
   let score = QUALITY_RENOWN[item.quality] ?? 0;
+  if (item.qualityTier) {
+    score += RIM_QUALITY_RENOWN_BONUS[item.qualityTier] ?? 0;
+  }
+  if (item.killCount && item.killCount > 0) {
+    score += Math.min(18, item.killCount * 3);
+  }
   for (const use of item.notableUses) {
     score += USE_RENOWN[use.kind] ?? 3;
   }
@@ -307,6 +526,11 @@ export function registerCraftedItem(
     makerName: input.makerName,
     craftedDay,
     quality: input.quality,
+    ...(input.qualityTier ? { qualityTier: input.qualityTier } : {}),
+    ...(input.makersMark ? { makersMark: input.makersMark } : {}),
+    ...(input.inspired ? { inspired: true } : {}),
+    ...(input.materialOrigin ? { materialOrigin: input.materialOrigin } : {}),
+    ...(input.weaponOrderId !== undefined ? { weaponOrderId: input.weaponOrderId } : {}),
     materialsUsed: cleanMaterials(input.materialsUsed),
     ...(input.components?.length ? { components: input.components.map((c) => ({ ...c })) } : {}),
     ...(input.dye ? { dye: input.dye } : {}),
@@ -366,6 +590,7 @@ export function registerCraftedItem(
 
   refreshRenown(item);
   ledger.items.push(item);
+  syncItemLineageToState(state, ledger);
   return item;
 }
 
@@ -421,6 +646,7 @@ export function equipTrackedItem(
     item.ownerHistory.splice(0, item.ownerHistory.length - MAX_OWNER_HISTORY);
   }
   refreshRenown(item);
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, item };
 }
 
@@ -439,6 +665,7 @@ export function unequipTrackedItem(
   }
   closeOpenOwnerRecord(item, day);
   item.custody = { location: 'colony_storage' };
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, item };
 }
 
@@ -453,6 +680,7 @@ export function wearTrackedItem(
   const item = getTrackedItem(state, itemId);
   if (!item || !Number.isFinite(damage) || damage < 0) return { ok: false };
   item.condition = Number(clamp(item.condition - damage, 0, item.maxCondition).toFixed(2));
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, condition: item.condition, broken: item.condition <= 0 };
 }
 
@@ -492,6 +720,7 @@ export function recordNotableUse(
     item.condition = Number(clamp(item.condition - input.wearAmount, 0, item.maxCondition).toFixed(2));
   }
   refreshRenown(item);
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, item };
 }
 
@@ -598,10 +827,12 @@ export function repairTrackedItem(
     ...(options.note ? { note: options.note } : {}),
   };
   item.repairs.push(repair);
+  item.repairScars = (item.repairScars ?? 0) + 1;
   if (item.repairs.length > MAX_REPAIRS) {
     item.repairs.splice(0, item.repairs.length - MAX_REPAIRS);
   }
   refreshRenown(item);
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, item, repair };
 }
 
@@ -715,6 +946,7 @@ export function transferTrackedItem(
     }
   }
 
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return { ok: true, item, bond };
 }
 
@@ -736,7 +968,72 @@ export function archiveTrackedItem(
     day: Math.max(1, Math.floor(day)),
     ...(note ? { note } : {}),
   };
+  syncItemLineageToState(state, getItemLineageLedger(state));
   return true;
+}
+
+/**
+ * Record a combat kill or heroic deed directly on a wielded heirloom weapon,
+ * growing its kill chronicle, renown score, and heirloom tier.
+ */
+export function recordWeaponKillDeed(
+  state: GameState,
+  itemId: string,
+  actor: Pick<Pawn, 'id' | 'name'>,
+  targetLabel: string,
+  day = state.day
+): { ok: boolean; item?: TrackedItem; reason?: string } {
+  const item = getTrackedItem(state, itemId);
+  if (!item) return { ok: false, reason: 'Item not found.' };
+  item.killCount = (item.killCount ?? 0) + 1;
+  const deedDay = Math.max(1, Math.floor(day));
+  return recordNotableUse(state, itemId, {
+    kind: 'raid_defended',
+    actor,
+    summary: `Felled ${targetLabel} on Day ${deedDay}`,
+    day: deedDay,
+    impactValue: item.killCount,
+  });
+}
+
+/**
+ * When wielding an Excellent+ weapon/armor made by kin, an ally, or oneself,
+ * returns the heirloom mood bonus ("Wielding Kin's Masterwork" +4 mood).
+ */
+export function getKinMasterworkMoodBonus(
+  state: GameState,
+  pawn: Pawn
+): { bonus: number; reason: string; item: TrackedItem } | null {
+  if (pawn.dead || pawn.faction !== 'colony') return null;
+  const held = listTrackedItems(state, { holderId: pawn.id });
+  for (const item of held) {
+    if (item.condition <= 0) continue;
+    const tier = item.qualityTier ?? legacyToRimQuality(item.quality);
+    if (tier !== 'excellent' && tier !== 'masterwork' && tier !== 'legendary') continue;
+    const isSelf = item.makerId === pawn.id;
+    const rel = state.relationships?.[pawn.id]?.[item.makerId];
+    const isKinOrBond =
+      !isSelf &&
+      (item.recipientBond?.recipientId === pawn.id ||
+        Boolean(rel && (rel.opinion >= 20 || rel.status === 'friend' || rel.status === 'lover' || rel.status === 'spouse')) ||
+        pawn.origin?.mentorId === item.makerId ||
+        pawn.owedLifeTo === item.makerId);
+    if (isKinOrBond) {
+      return {
+        bonus: 4,
+        reason: `Wielding Kin's ${RIM_QUALITY_LABELS[tier]} (${item.name} by ${item.makerName})`,
+        item,
+      };
+    }
+    if (isSelf && (tier === 'masterwork' || tier === 'legendary')) {
+      return {
+        bonus: 3,
+        reason: `Wielding own ${RIM_QUALITY_LABELS[tier]} (${item.name})`,
+        item,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -786,7 +1083,8 @@ export function traceItemProvenance(
     Object.entries(item.materialsUsed)
       .map(([k, n]) => `${n} ${k}`)
       .join(', ') || 'unspecified';
-  const makerSummary = `Crafted by ${item.makerName} on Day ${item.craftedDay} (${item.quality})`;
+  const qualityText = item.qualityTier ? RIM_QUALITY_LABELS[item.qualityTier] : item.quality;
+  const makerSummary = `Crafted by ${item.makerName} on Day ${item.craftedDay} (${qualityText})`;
   const currentCustody =
     item.custody.location === 'equipped'
       ? `Equipped by ${item.custody.holderName} since Day ${item.custody.sinceDay}`
@@ -841,29 +1139,7 @@ export function traceItemProvenance(
  */
 export function serializeItemLineage(state: GameState): string {
   const ledger = getItemLineageLedger(state);
-  const compactItems = ledger.items.map((item) => ({
-    id: item.id,
-    c: item.category,
-    bk: item.baseKind,
-    n: item.name,
-    ...(item.blueprintId ? { bp: item.blueprintId } : {}),
-    mId: item.makerId,
-    mNm: item.makerName,
-    d: item.craftedDay,
-    q: item.quality,
-    mat: item.materialsUsed,
-    ...(item.components?.length ? { cmp: item.components } : {}),
-    ...(item.dye ? { dye: item.dye } : {}),
-    ...(item.tintHex ? { hex: item.tintHex } : {}),
-    hp: item.condition,
-    mhp: item.maxCondition,
-    cus: item.custody,
-    ...(item.notableUses.length ? { uses: item.notableUses } : {}),
-    ...(item.repairs.length ? { rep: item.repairs } : {}),
-    ...(item.ownerHistory.length ? { own: item.ownerHistory } : {}),
-    ...(item.recipientBond ? { bond: item.recipientBond } : {}),
-  }));
-  return JSON.stringify({ v: 1, s: ledger.serial, it: compactItems });
+  return JSON.stringify(compactItemEntries(ledger));
 }
 
 export function deserializeItemLineage(raw: unknown): ItemLineageLedger {
@@ -1001,6 +1277,10 @@ export function deserializeItemLineage(raw: unknown): ItemLineageLedger {
           .map((c) => ({ slot: String(c.slot), partId: String(c.partId), label: String(c.label) }))
       : undefined;
 
+    const qt = typeof e.qt === 'string' && VALID_RIM_QUALITIES.has(e.qt as RimQualityTier)
+      ? (e.qt as RimQualityTier)
+      : undefined;
+
     const item: TrackedItem = {
       id,
       category,
@@ -1011,6 +1291,13 @@ export function deserializeItemLineage(raw: unknown): ItemLineageLedger {
       makerName: String(e.mNm ?? 'Unknown'),
       craftedDay: Math.max(1, Math.floor(Number(e.d ?? 1))),
       quality,
+      ...(qt ? { qualityTier: qt } : {}),
+      ...(typeof e.mm === 'string' && e.mm ? { makersMark: e.mm } : {}),
+      ...(e.ins ? { inspired: true } : {}),
+      ...(typeof e.mo === 'string' && e.mo ? { materialOrigin: e.mo } : {}),
+      ...(typeof e.kc === 'number' && Number.isFinite(e.kc) && e.kc > 0 ? { killCount: Math.floor(e.kc) } : {}),
+      ...(typeof e.rs === 'number' && Number.isFinite(e.rs) && e.rs > 0 ? { repairScars: Math.floor(e.rs) } : {}),
+      ...(typeof e.wo === 'number' && Number.isSafeInteger(e.wo) && e.wo > 0 ? { weaponOrderId: e.wo } : {}),
       materialsUsed: cleanMaterials(e.mat as Record<string, number> | undefined),
       ...(components?.length ? { components } : {}),
       ...(typeof e.dye === 'string' && e.dye ? { dye: e.dye } : {}),
@@ -1039,5 +1326,6 @@ export function deserializeItemLineage(raw: unknown): ItemLineageLedger {
 export function restoreItemLineage(state: GameState, raw: unknown): ItemLineageLedger {
   const restored = deserializeItemLineage(raw);
   stateItemLineages.set(state, restored);
+  syncItemLineageToState(state, restored);
   return restored;
 }

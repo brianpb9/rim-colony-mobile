@@ -41,19 +41,32 @@ function makeColonyState(
   colonistCount = 3
 ): GameState {
   invalidateColonyIndex();
-  const s = createInitialGameState(
-    name,
-    biome,
-    'classic',
-    'crashlanded',
-    undefined,
-    [],
-    false,
-    false,
-    true,
-    false,
-    seed
-  );
+  const origRandom = Math.random;
+  let prng = (seed >>> 0) || 14094;
+  Math.random = () => {
+    prng = (prng + 0x6d2b79f5) | 0;
+    let t = Math.imul(prng ^ (prng >>> 15), 1 | prng);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  let s: GameState;
+  try {
+    s = createInitialGameState(
+      name,
+      biome,
+      'classic',
+      'crashlanded',
+      undefined,
+      [],
+      false,
+      false,
+      true,
+      false,
+      seed
+    );
+  } finally {
+    Math.random = origRandom;
+  }
 
   s.pawns = s.pawns.filter((p) => p.faction === 'colony');
   const template = s.pawns[0];

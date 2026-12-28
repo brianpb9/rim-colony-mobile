@@ -3,11 +3,13 @@ import {
   ArrowRight,
   BookOpen,
   Check,
+  Copy,
   Download,
   EyeOff,
   Flag,
   MapPin,
   RefreshCw,
+  ScrollText,
   ShieldCheck,
   Skull,
   Sparkles,
@@ -22,6 +24,7 @@ import type {
   Pawn,
   SeasonType,
 } from '../game/types';
+import { challengeFromState, describeChallenge, encodeStateChallengeCode } from '../game/challengeCode';
 import { buildRankedArcPresets, extractRealStoryMoments, type StoryMoment } from '../game/story/chronicle';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 
@@ -287,6 +290,93 @@ function buildPrivacyRedactor(
   };
 }
 
+export interface ColonySagaHighlight {
+  id: string;
+  day: number;
+  title: string;
+  detail: string;
+  severity: StoryMoment['severity'];
+  place?: string;
+}
+
+export interface ColonySagaCardSummary {
+  colonyLabel: string;
+  day: number;
+  seasonLabel: string;
+  biomeLabel: string;
+  livingCount: number;
+  fallenCount: number;
+  heirloomCount: number;
+  challengeCode: string;
+  challengeSummary: string;
+  highlights: ColonySagaHighlight[];
+  shareText: string;
+}
+
+export function buildColonySagaSummary(
+  state: GameState,
+  hideNames = false
+): ColonySagaCardSummary {
+  const allMoments = extractRealStoryMoments(state);
+  const topMoments = allMoments
+    .slice()
+    .sort((a, b) => b.significance - a.significance || a.day - b.day || (a.hour ?? 0) - (b.hour ?? 0))
+    .slice(0, 6)
+    .sort((a, b) => a.day - b.day || (a.hour ?? 0) - (b.hour ?? 0));
+
+  const featured = selectFeaturedPawns(state, topMoments.slice(0, 3));
+  const privacy = buildPrivacyRedactor(state, featured, hideNames);
+  const seasonLabel = SEASON_LABELS[state.season ?? 'spring'];
+  const biomeLabel = BIOME_LABELS[state.biome];
+  const livingCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+  const fallenCount = state.memorials?.length ?? 0;
+  const heirloomCount = state.weaponOrders?.fits?.length ?? 0;
+  const challengeCfg = challengeFromState(state);
+  const challengeCode = encodeStateChallengeCode(state);
+  const challengeSummary = describeChallenge(challengeCfg);
+
+  const highlights: ColonySagaHighlight[] = topMoments.map((m) => ({
+    id: m.id,
+    day: m.day,
+    title: privacy.redactText(m.title),
+    detail: privacy.redactText(m.detail),
+    severity: m.severity,
+    ...(m.place ? { place: privacy.redactText(m.place) } : {}),
+  }));
+
+  const headerLine = `${privacy.colonyLabel} — Day ${state.day} (${seasonLabel} · ${biomeLabel})`;
+  const statsLine = `Crew: ${livingCount} living · ${fallenCount} fallen · ${heirloomCount} maker-marked weapons`;
+  const beatLines =
+    highlights.length > 0
+      ? highlights.map((h, i) => `${i + 1}. Day ${h.day} · ${h.title} — ${h.detail}`)
+      : ['1. Day 1 · Frontier landing logged. Play onward to record chronicle turning points.'];
+
+  const shareText = [
+    'RIMFRONT · COLONY SAGA CARD',
+    headerLine,
+    statsLine,
+    '',
+    ...beatLines,
+    '',
+    `Challenge Code: ${challengeCode}`,
+    `Setup: ${challengeSummary}`,
+  ].join('\n');
+
+  return {
+    colonyLabel: privacy.colonyLabel,
+    day: state.day,
+    seasonLabel,
+    biomeLabel,
+    livingCount,
+    fallenCount,
+    heirloomCount,
+    challengeCode,
+    challengeSummary,
+    highlights,
+    shareText,
+  };
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -412,10 +502,12 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
   const allMoments = useMemo(() => extractRealStoryMoments(state), [state]);
   const arcPresets = useMemo(() => buildRankedArcPresets(allMoments), [allMoments]);
 
+  const [viewMode, setViewMode] = useState<'card' | 'saga'>('card');
   const [presetIndex, setPresetIndex] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>(() => arcPresets[0] ?? []);
   const [hideNames, setHideNames] = useState(false);
   const [exportStatus, setExportStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [copiedItem, setCopiedItem] = useState<'none' | 'saga' | 'code'>('none');
 
   const portraitContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -456,6 +548,33 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
     () => buildPrivacyRedactor(state, featuredPawns, hideNames),
     [state, featuredPawns, hideNames]
   );
+
+  const sagaSummary = useMemo(
+    () => buildColonySagaSummary(state, hideNames),
+    [state, hideNames]
+  );
+
+  const handleCopyText = async (text: string, kind: 'saga' | 'code') => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      }
+      setCopiedItem(kind);
+      window.setTimeout(() => setCopiedItem((curr) => (curr === kind ? 'none' : curr)), 2200);
+    } catch {
+      setCopiedItem('none');
+    }
+  };
 
   const seasonLabel = SEASON_LABELS[state.season ?? 'spring'];
   const biomeLabel = BIOME_LABELS[state.biome];
@@ -789,13 +908,13 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
         });
       }
 
-      // 6. Footer strip
+      // 6. Footer strip (with privacy-safe Challenge Code stamp)
       ctx.fillStyle = '#AEC0C1';
       ctx.font = '600 11px Inter, system-ui, sans-serif';
       ctx.fillText(
         hideNames
-          ? `ANONYMIZED FRONTIER RECORD · DAY ${state.day}`
-          : `COLONY CHRONICLE RECORD · DAY ${state.day}`,
+          ? `ANONYMIZED FRONTIER RECORD · DAY ${state.day} · ${sagaSummary.challengeCode}`
+          : `COLONY CHRONICLE RECORD · DAY ${state.day} · ${sagaSummary.challengeCode}`,
         40,
         H - 36
       );
@@ -853,7 +972,7 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
             <BookOpen className="w-5 h-5 text-[#E8AD55] shrink-0" />
             <div className="min-w-0">
               <h2 className="rim-display text-base sm:text-lg font-bold uppercase tracking-wider text-[#E8AD55] truncate">
-                Frontier Story Card
+                {viewMode === 'saga' ? 'Colony Saga Card' : 'Frontier Story Card'}
               </h2>
               <p className="text-[11px] text-[#AEC0C1] truncate">
                 Local snapshot built strictly from your colony&apos;s real chronicle
@@ -871,8 +990,170 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
           </button>
         </header>
 
+        {/* View Mode Switcher */}
+        <div
+          role="tablist"
+          aria-label="Chronicle export view"
+          className="flex gap-1.5 px-3.5 py-2 bg-[#11191C] border-b border-white/10 shrink-0"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'card'}
+            data-testid="tab-story-card"
+            onClick={() => setViewMode('card')}
+            className={`flex-1 min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+              viewMode === 'card' ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
+            }`}
+          >
+            <BookOpen className="w-4 h-4 shrink-0" />
+            <span>3-Beat Story Card</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'saga'}
+            data-testid="tab-colony-saga"
+            onClick={() => setViewMode('saga')}
+            className={`flex-1 min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+              viewMode === 'saga' ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
+            }`}
+          >
+            <ScrollText className="w-4 h-4 shrink-0" />
+            <span>Colony Saga Card</span>
+          </button>
+        </div>
+
         {/* Scrollable Content */}
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 bg-[#11191C]">
+          {viewMode === 'saga' ? (
+            <div className="space-y-4" data-testid="colony-saga-card-view">
+              <section
+                aria-label="Colony Saga Card summary"
+                className="rounded-2xl bg-gradient-to-br from-[#19252A] via-[#11191C] to-[#0E1518] border-2 border-[#E8AD55]/80 p-3.5 sm:p-4 shadow-[0_12px_32px_rgba(0,0,0,0.5)] space-y-3.5"
+              >
+                <div className="rounded-xl bg-[#1C282D] border border-[#E8AD55]/35 px-3.5 py-3 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#E8AD55]">
+                      Auto-Chronicle Saga Card
+                    </div>
+                    <h3 className="rim-display text-xl sm:text-2xl font-bold text-[#F1EDE2] leading-tight truncate mt-0.5">
+                      {sagaSummary.colonyLabel}
+                    </h3>
+                    <div className="text-xs text-[#AEC0C1] rf-nums mt-1">
+                      {sagaSummary.livingCount} Living &middot; {sagaSummary.fallenCount} Fallen &middot;{' '}
+                      {sagaSummary.heirloomCount} Maker-Marked Weapons
+                    </div>
+                  </div>
+                  <div className="text-left sm:text-right shrink-0">
+                    <div className="rim-display text-lg font-bold text-[#E8AD55] rf-nums">
+                      Day {sagaSummary.day}
+                    </div>
+                    <div className="text-xs text-[#AEC0C1]">
+                      {sagaSummary.seasonLabel} &middot; {sagaSummary.biomeLabel}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Colony Turning Points ({sagaSummary.highlights.length}/6)</span>
+                  </div>
+                  {sagaSummary.highlights.length === 0 ? (
+                    <p className="text-xs text-[#AEC0C1] rounded-xl bg-[#1C282D]/80 border border-white/10 p-3">
+                      No chronicle highlights recorded yet. Real milestones will appear automatically as your colony grows.
+                    </p>
+                  ) : (
+                    <ol className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {sagaSummary.highlights.map((h, i) => (
+                        <li
+                          key={h.id}
+                          className="rounded-xl bg-[#1C282D] border border-white/10 p-3 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="px-2 py-0.5 rounded bg-[#E8AD55]/20 text-[#E8AD55] text-[10px] font-bold uppercase rf-nums">
+                              #{i + 1} · Day {h.day}
+                            </span>
+                            {h.place && (
+                              <span className="text-[10px] text-[#AEC0C1] truncate">{h.place}</span>
+                            )}
+                          </div>
+                          <div className="rim-display text-sm font-bold text-[#F1EDE2] leading-snug">
+                            {h.title}
+                          </div>
+                          <p className="text-xs text-[#D7E0E0] leading-relaxed">{h.detail}</p>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+
+                {/* Privacy-Safe Challenge Code Stamp */}
+                <div
+                  data-testid="saga-challenge-code-box"
+                  className="rounded-xl bg-[#141E22] border border-[#E8AD55]/45 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#E8AD55]">
+                      Shareable Challenge Code (Zero Private Data)
+                    </div>
+                    <div className="font-mono text-sm font-bold text-[#F1EDE2] tracking-wide break-all mt-0.5">
+                      {sagaSummary.challengeCode}
+                    </div>
+                    <div className="text-[11px] text-[#AEC0C1] mt-0.5">
+                      {sagaSummary.challengeSummary}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    <button
+                      type="button"
+                      data-testid="copy-challenge-code-btn"
+                      onClick={() => handleCopyText(sagaSummary.challengeCode, 'code')}
+                      className="min-h-[44px] min-w-[44px] px-3.5 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      {copiedItem === 'code' ? <Check className="w-4 h-4 text-[#71BD88]" /> : <Copy className="w-4 h-4 text-[#E8AD55]" />}
+                      <span>{copiedItem === 'code' ? 'Code Copied' : 'Copy Code'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="copy-saga-summary-btn"
+                      onClick={() => handleCopyText(sagaSummary.shareText, 'saga')}
+                      className="min-h-[44px] min-w-[44px] px-4 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      {copiedItem === 'saga' ? <Check className="w-4 h-4" /> : <ScrollText className="w-4 h-4" />}
+                      <span>{copiedItem === 'saga' ? 'Saga Copied!' : 'Copy Saga Card'}</span>
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="rounded-2xl bg-[#1C282D] border border-white/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <label className="min-h-[44px] px-3 py-2 rounded-xl bg-[#11191C]/85 border border-white/10 hover:border-[#E8AD55]/45 flex items-center gap-2.5 cursor-pointer select-none transition">
+                  <input
+                    type="checkbox"
+                    checked={hideNames}
+                    onChange={(e) => setHideNames(e.target.checked)}
+                    className="w-5 h-5 accent-[#E8AD55] rounded cursor-pointer shrink-0"
+                  />
+                  <EyeOff className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#F1EDE2]">
+                      Hide Colony &amp; Character Names
+                    </div>
+                    <div className="text-[11px] text-[#AEC0C1]">
+                      Replaces names with &ldquo;Outpost&rdquo; &amp; &ldquo;Colonist A/B/C&rdquo;
+                    </div>
+                  </div>
+                </label>
+                <div className="flex items-center gap-1.5 text-[11px] text-[#AEC0C1]">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#71BD88] shrink-0" />
+                  <span>100% local copy. Never uploaded, zero save secrets.</span>
+                </div>
+              </section>
+            </div>
+          ) : (
+            <>
           {/* ======================== LIVE VISUAL PREVIEW ======================== */}
           <section
             aria-label="Story card live preview"
@@ -1169,6 +1450,8 @@ export const StoryCardModal: React.FC<StoryCardModalProps> = ({ state, onClose }
               </span>
             </div>
           </section>
+            </>
+          )}
         </div>
       </div>
     </div>

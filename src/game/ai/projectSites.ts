@@ -371,7 +371,16 @@ export function accessibleDesk(s: GameState, p: Point, expected: NonNullable<Til
 // Multi-Wave Expansion Room Shapes & Timber Shortage Alternatives (RF-172, RF-187, RF-269)
 // ============================================================================
 
-export type ExpansionRoomKind = 'couple_room' | 'clinic' | 'storage_cellar' | 'private_quarter';
+export type ExpansionRoomKind =
+  | 'couple_room'
+  | 'clinic'
+  | 'storage_cellar'
+  | 'private_quarter'
+  | 'production_hall'
+  | 'tavern_hall'
+  | 'hearth_cafe_hall'
+  | 'entertainment_hall'
+  | 'town_hall';
 
 export interface ExpansionRoomShape {
   kind: ExpansionRoomKind;
@@ -413,15 +422,78 @@ function build4x4Room(
   return { kind, label, width: 4, height: 4, door: { dx: 1, dy: 3 }, cells };
 }
 
+function buildSpaciousHall(
+  kind: ExpansionRoomKind,
+  label: string,
+  width: number,
+  height: number,
+  wall: 'wood_wall' | 'stone_wall',
+  fixtures: Array<{ dx: number; dy: number; structure: StructureType }>
+): ExpansionRoomShape {
+  const floor: StructureType = wall === 'stone_wall' ? 'stone_floor' : 'wood_floor';
+  const doorDx = Math.floor((width - 1) / 2);
+  const doorDy = height - 1;
+  const fixtureMap = new Map<string, StructureType>();
+  for (const f of fixtures) fixtureMap.set(`${f.dx},${f.dy}`, f.structure);
+  const cells: Array<{ dx: number; dy: number; structure: StructureType }> = [];
+  for (let dy = 0; dy < height; dy++) {
+    for (let dx = 0; dx < width; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === width - 1 || dy === height - 1;
+      const isDoor = dy === doorDy && dx === doorDx;
+      const structure: StructureType = isDoor
+        ? 'door'
+        : frame
+          ? wall
+          : fixtureMap.get(`${dx},${dy}`) ?? floor;
+      cells.push({ dx, dy, structure });
+    }
+  }
+  return { kind, label, width, height, door: { dx: doorDx, dy: doorDy }, cells };
+}
+
 export const EXPANSION_SHAPES: Record<ExpansionRoomKind, ExpansionRoomShape> = {
   couple_room: build4x4Room('couple_room', 'Couple Bedroom', 'wood_wall', 'bed', 'bed', 'wood_floor', 'torch'),
   clinic: build4x4Room('clinic', 'Infirmary Clinic', 'wood_wall', 'med_bed', 'torch', 'wood_floor', 'wood_floor'),
   storage_cellar: build4x4Room('storage_cellar', 'Stone Cellar', 'stone_wall', 'shelf', 'shelf', 'stone_floor', 'stone_floor'),
   private_quarter: build4x4Room('private_quarter', 'Private Cabin', 'wood_wall', 'bed', 'torch', 'wood_floor', 'wood_floor'),
+  // Spacious 5×5–7×5 District Halls with guaranteed open interior floor tiles for heaters, coolers, benches & counters!
+  production_hall: buildSpaciousHall('production_hall', 'Production Hall', 6, 5, 'wood_wall', [
+    { dx: 1, dy: 1, structure: 'torch' },
+  ]),
+  tavern_hall: buildSpaciousHall('tavern_hall', 'Frontier Tavern', 6, 5, 'wood_wall', [
+    { dx: 1, dy: 1, structure: 'tavern_bar' },
+    { dx: 3, dy: 2, structure: 'table' },
+    { dx: 4, dy: 1, structure: 'torch' },
+  ]),
+  hearth_cafe_hall: buildSpaciousHall('hearth_cafe_hall', 'Hearth Cafe', 5, 5, 'wood_wall', [
+    { dx: 1, dy: 1, structure: 'hearth_cafe' },
+    { dx: 3, dy: 1, structure: 'table' },
+  ]),
+  entertainment_hall: buildSpaciousHall('entertainment_hall', 'Entertainment Hall', 6, 5, 'wood_wall', [
+    { dx: 1, dy: 1, structure: 'game_hall' },
+    { dx: 3, dy: 1, structure: 'torch' },
+    { dx: 4, dy: 1, structure: 'horseshoe_pin' },
+  ]),
+  town_hall: buildSpaciousHall('town_hall', 'Town Hall', 7, 5, 'wood_wall', [
+    { dx: 1, dy: 1, structure: 'torch' },
+    { dx: 3, dy: 2, structure: 'table' },
+    { dx: 5, dy: 1, structure: 'shelf' },
+  ]),
 };
 
 export function expansionShape(kind: ExpansionRoomKind): ExpansionRoomShape {
   return EXPANSION_SHAPES[kind];
+}
+
+export function countOpenInteriorFloorTiles(shape: ExpansionRoomShape): number {
+  return shape.cells.filter(
+    (c) =>
+      c.dx > 0 &&
+      c.dy > 0 &&
+      c.dx < shape.width - 1 &&
+      c.dy < shape.height - 1 &&
+      (c.structure === 'wood_floor' || c.structure === 'stone_floor')
+  ).length;
 }
 
 export function expansionRoomCost(kind: ExpansionRoomKind): { wood: number; steel: number; stone: number } {
@@ -434,6 +506,77 @@ export function expansionRoomCost(kind: ExpansionRoomKind): { wood: number; stee
     cost.stone += def.stone ?? 0;
   }
   return cost;
+}
+
+function vacantForExpansionShape(
+  q: Survey,
+  shape: ExpansionRoomShape,
+  x: number,
+  y: number,
+  preparing = false
+): boolean {
+  if (x < 1 || y < 1 || x + shape.width >= q.w || y + shape.height >= q.s.height) return false;
+  for (let row = y; row < y + shape.height; row++) {
+    for (let col = x; col < x + shape.width; col++) {
+      const t = q.s.tiles[row][col];
+      if (
+        [
+          [0, 1],
+          [0, -1],
+          [1, 0],
+          [-1, 0],
+        ].some(([dx, dy]) => {
+          const n = q.s.tiles[row + dy]?.[col + dx];
+          return n?.structure?.type === 'table' || n?.blueprint?.structure === 'table';
+        })
+      ) {
+        return false;
+      }
+      if (preparing && (t.zonePolicy || t.cropPlan || t.crop)) return false;
+      const futureTree = preparing && t.natural === 'tree';
+      const bush =
+        preparing &&
+        t.natural === 'berry_bush' &&
+        shape.cells.some((c) => c.dx === col - x && c.dy === row - y);
+      if (
+        (!futureTree && !bush && t.natural !== 'none') ||
+        (t.designation !== 'none' && !(preparing && futureTree && t.designation === 'chop')) ||
+        !q.available(t, false)
+      ) {
+        return false;
+      }
+    }
+  }
+  return !!q.steps[(y + shape.door.dy + 1) * q.w + x + shape.door.dx];
+}
+
+function preservesAccessForExpansionShape(
+  q: Survey,
+  shape: ExpansionRoomShape,
+  x: number,
+  y: number
+): boolean {
+  const projected = q.open.slice();
+  const blocked: number[] = [];
+  for (const c of shape.cells) {
+    if (STRUCTURES[c.structure].walkable) continue;
+    const k = (y + c.dy) * q.w + x + c.dx;
+    projected[k] = 0;
+    blocked.push(k);
+  }
+  const after = routes(projected, q.w, q.start);
+  if (!after.steps[(y + shape.door.dy + 1) * q.w + x + shape.door.dx]) return false;
+  if (
+    !blocked.every(
+      (k) => after.steps[k - 1] || after.steps[k + 1] || after.steps[k - q.w] || after.steps[k + q.w]
+    )
+  ) {
+    return false;
+  }
+  if (after.count === q.count - blocked.length) return true;
+  const world = survey(q.s, Infinity);
+  for (const k of blocked) world.open[k] = 0;
+  return routes(world.open, q.w, q.start).count === world.count - blocked.length;
 }
 
 export interface ExpansionPlotCandidate {
@@ -464,9 +607,8 @@ export function findExpansionPlot(
 
   for (let y = 1; y < s.height - shape.height; y++) {
     for (let x = 1; x < q.w - shape.width; x++) {
-      // Reuse cabin footprint checks (same 4×4 size & south door at dx=1, dy=3).
-      const clear = vacant(q, 'cabin', x, y, false);
-      const canPrep = !clear && allowedTrees.length > 0 && vacant(q, 'cabin', x, y, 'prepare');
+      const clear = vacantForExpansionShape(q, shape, x, y, false);
+      const canPrep = !clear && allowedTrees.length > 0 && vacantForExpansionShape(q, shape, x, y, true);
       if (!clear && !canPrep) continue;
 
       const inside = (p: Point) => p.x >= x && p.y >= y && p.x < x + shape.width && p.y < y + shape.height;
@@ -544,7 +686,7 @@ export function findExpansionPlot(
   for (const list of [clearOptions, prepOptions]) {
     list.sort((a, b) => a.score - b.score);
     for (const candidate of list) {
-      if (preservesAccess(q, 'cabin', candidate.site.x, candidate.site.y)) {
+      if (preservesAccessForExpansionShape(q, shape, candidate.site.x, candidate.site.y)) {
         return candidate;
       }
     }
@@ -563,11 +705,21 @@ export function accessibleExpansionRoom(s: GameState, p: Point, kind: ExpansionR
   const interior = shape.cells.filter(
     (c) => c.structure !== 'wood_wall' && c.structure !== 'stone_wall' && c.structure !== 'door'
   );
-  return interior.every(
-    (c) =>
-      isTileEnclosed(s, p.x + c.dx, p.y + c.dy) &&
-      !!open[(p.y + c.dy) * s.width + p.x + c.dx]
-  );
+  return interior.every((c) => {
+    const tx = p.x + c.dx;
+    const ty = p.y + c.dy;
+    if (!isTileEnclosed(s, tx, ty)) return false;
+    if (STRUCTURES[c.structure].walkable) {
+      return !!open[ty * s.width + tx];
+    }
+    const flat = ty * s.width + tx;
+    return !!(
+      open[flat - 1] ||
+      open[flat + 1] ||
+      open[flat - s.width] ||
+      open[flat + s.width]
+    );
+  });
 }
 
 export interface TimberAlternativesReport {

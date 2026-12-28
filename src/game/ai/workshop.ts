@@ -7,23 +7,30 @@ import { findPath,isTileWalkable } from '../pathfinding';
 import { movePawnAlongPath,addFloatingText } from '../engine';
 import { clothStock } from '../character/wardrobe';
 import { emitLiving } from './living';
+import {
+  evaluateWorkshopEnvironment,
+  getColonyToolQuality,
+  type CddaToolQuality,
+  type ColonyToolQualityEval,
+  type WorkshopEnvironmentEval,
+} from '../production/materialChains15';
 
 type Bench='mill'|'forge'|'herb_bench';
 type Supply='fiber'|'flour'|'picks'|'tools'|ResourceType;
 type Amounts=Partial<Record<Supply,number>>;
-type Recipe={name:string;bench:Bench;role:RoleType;time:number;cost:Amounts;out:Amounts;tip:string;tech?:TechId};
+type Recipe={name:string;bench:Bench;role:RoleType;time:number;cost:Amounts;out:Amounts;tip:string;tech?:TechId;toolQuality:CddaToolQuality};
 export const workshopRecipes={
-  flour:{name:'Grind grain',bench:'mill',role:'cook',time:3,cost:{raw_food:3},out:{flour:2},tip:'Milling research yields an extra bag.'},
-  bread:{name:'Hearth bread',bench:'mill',role:'cook',time:4,cost:{flour:2,wood:1},out:{meal:3},tip:'Feeds three residents. Uses wood for the oven.'},
-  biscuits:{name:'Travel biscuits',bench:'mill',role:'cook',time:6,cost:{flour:3,raw_food:1},out:{meal:5},tip:'Conserves wood. Requires a supply of flour.',tech:'milling'},
-  dressing:{name:'Boiled dressings',bench:'herb_bench',role:'doctor',time:6,cost:{fiber:4,wood:2},out:{medicine:1},tip:'Sterilize fiber for the next emergency.'},
-  tincture:{name:'Herbal tincture',bench:'herb_bench',role:'doctor',time:7,cost:{fiber:3,raw_food:2,wood:1},out:{medicine:2},tip:'Trade food and fiber for faster restocking.',tech:'herbalism'},
-  tools:{name:'Carpenter tools',bench:'forge',role:'builder',time:5,cost:{steel:4,wood:2},out:{tools:10},tip:'Build structures 25% faster for 10 seconds of active labor.'},
-  picks:{name:'Tempered picks',bench:'forge',role:'builder',time:5,cost:{steel:5,wood:2},out:{picks:24},tip:'Mine 40% faster for 24 seconds of active labor.',tech:'metallurgy'},
+  flour:{name:'Grind grain',bench:'mill',role:'cook',time:3,cost:{raw_food:3},out:{flour:2},tip:'Milling research yields an extra bag.',toolQuality:'CUT'},
+  bread:{name:'Hearth bread',bench:'mill',role:'cook',time:4,cost:{flour:2,wood:1},out:{meal:3},tip:'Feeds three residents. Uses wood for the oven.',toolQuality:'CUT'},
+  biscuits:{name:'Travel biscuits',bench:'mill',role:'cook',time:6,cost:{flour:3,raw_food:1},out:{meal:5},tip:'Conserves wood. Requires a supply of flour.',tech:'milling',toolQuality:'CUT'},
+  dressing:{name:'Boiled dressings',bench:'herb_bench',role:'doctor',time:6,cost:{fiber:4,wood:2},out:{medicine:1},tip:'Sterilize fiber for the next emergency.',toolQuality:'MEDICAL'},
+  tincture:{name:'Herbal tincture',bench:'herb_bench',role:'doctor',time:7,cost:{fiber:3,raw_food:2,wood:1},out:{medicine:2},tip:'Trade food and fiber for faster restocking.',tech:'herbalism',toolQuality:'MEDICAL'},
+  tools:{name:'Carpenter tools',bench:'forge',role:'builder',time:5,cost:{steel:4,wood:2},out:{tools:10},tip:'Build structures 25% faster for 10 seconds of active labor.',toolQuality:'FORGE'},
+  picks:{name:'Tempered picks',bench:'forge',role:'builder',time:5,cost:{steel:5,wood:2},out:{picks:24},tip:'Mine 40% faster for 24 seconds of active labor.',tech:'metallurgy',toolQuality:'FORGE'},
 } as const satisfies Record<string,Recipe>;
 export type Product=keyof typeof workshopRecipes;
-type Order={id:number;product:Product;work:number;decision?:string};
-export type Workshop={serial:number;flour:number;picks:number;tools:number;orders:Order[];receipt?:string};
+export type WorkshopOrder={id:number;product:Product;work:number;decision?:string;boosted?:boolean;autoQuota?:boolean};
+export type Workshop={serial:number;flour:number;picks:number;tools:number;orders:WorkshopOrder[];receipt?:string};
 const good=(n:number)=>Number.isFinite(n)&&n>=0;
 export function workshop(s:GameState):Workshop {
   const q=s.productionQueue;
@@ -59,7 +66,7 @@ function canWork(s:GameState,p:Pawn,role:RoleType){
     !s.pawns.some(v=>!v.dead&&isAtCamp(v)&&(v.faction==='colony'?v.downed||v.bleeding>0:
       (v.faction==='raider'||v.faction==='animal')&&!v.downed&&!v.fleeing));
 }
-const owner=(s:GameState,o:Order)=>s.pawns.find(p=>!p.dead&&!p.downed&&p.job.type==='workshop'&&p.job.batch===o.id);
+const owner=(s:GameState,o:WorkshopOrder)=>s.pawns.find(p=>!p.dead&&!p.downed&&p.job.type==='workshop'&&p.job.batch===o.id);
 export function issue(s:GameState,k:Product,q=workshop(s)){
   const r=jobInfo(k);
   if(r.tech&&!s.research.unlocked[r.tech])return 'Research required';
@@ -67,10 +74,48 @@ export function issue(s:GameState,k:Product,q=workshop(s)){
   for(const [key,amount] of entries(r.cost))if(!(stores(s,q,key)>=amount))return 'Need '+amount+' '+key.replace('_',' ');
   return '';
 }
-export function placeBatch(s:GameState,k:Product){
+export function placeBatch(s:GameState,k:Product,options?:{boosted?:boolean;autoQuota?:boolean}){
   const q=workshop(s);
   if(!Object.hasOwn(workshopRecipes,k)||q.orders.length>=8||q.serial>=Number.MAX_SAFE_INTEGER||issue(s,k,q))return false;
-  q.orders.push({id:++q.serial,product:k,work:0});s.productionQueue=q;return true;
+  const order:WorkshopOrder={
+    id:++q.serial,
+    product:k,
+    work:0,
+    ...(options?.boosted?{boosted:true}:{}),
+    ...(options?.autoQuota?{autoQuota:true}:{}),
+  };
+  q.orders.push(order);s.productionQueue=q;
+  if(options?.boosted){
+    const role=jobInfo(k).role;
+    for(const p of s.pawns)if(p.job.type==='idle'&&p.roles[role]&&availableForAssignment(s,p))p.idleWaitUntil=0;
+  }
+  return true;
+}
+/** 1-tap `!` priority boost for any queued workshop batch. */
+export function boostWorkshopOrder(s:GameState,id:number,boosted?:boolean):boolean{
+  const q=workshop(s);
+  const o=q.orders.find(x=>x.id===id);
+  if(!o)return false;
+  const next=boosted===undefined?!o.boosted:boosted;
+  if(next)o.boosted=true;
+  else delete o.boosted;
+  if(next){
+    const role=jobInfo(o.product).role;
+    for(const p of s.pawns)if(p.job.type==='idle'&&p.roles[role]&&availableForAssignment(s,p))p.idleWaitUntil=0;
+  }
+  return true;
+}
+/** Inspect real CDDA tool quality and workshop lighting/heat speed modifiers for a batch. */
+export function getWorkshopCraftModifiers(
+  s:GameState,
+  product:Product,
+  tile?:Tile,
+  pawn?:Pawn
+):{tool:ColonyToolQualityEval;env:WorkshopEnvironmentEval;speedMult:number}{
+  const r=jobInfo(product);
+  const tool=getColonyToolQuality(s,r.toolQuality,pawn);
+  const env=evaluateWorkshopEnvironment(s,tile,pawn,r.bench);
+  return {tool,env,speedMult:Number((tool.speedMult*env.speedMult).toFixed(3))};
 }
 function idle(p:Pawn){p.path=[];p.job={type:'idle',label:'Idle'};p.idleWaitUntil=0}
 export function cancelBatch(s:GameState,id:number){
@@ -80,7 +125,7 @@ export function cancelBatch(s:GameState,id:number){
   q.orders.splice(i,1);return true;
 }
 const near=(p:Pawn,t:Tile)=>Math.hypot(p.x-t.x-.5,p.y-t.y-.5)<=1.55;
-function available(s:GameState,p:Pawn,q:Workshop,o:Order){
+function available(s:GameState,p:Pawn,q:Workshop,o:WorkshopOrder){
   const r=jobInfo(o.product);
   return !owner(s,o)&&canWork(s,p,r.role)&&!issue(s,o.product,q);
 }
@@ -100,11 +145,14 @@ function findBench(s:GameState,p:Pawn,station:Bench){
 export function workshopChoice(s:GameState,p:Pawn){
   if(!s.productionQueue?.orders?.length||p.job.type!=='idle')return;
   const q=workshop(s);
-  for(const o of q.orders){
+  // Check 1-tap boosted (`!`) orders first without mutating ascending ID order in q.orders.
+  const ordered=[...q.orders.filter(o=>o.boosted),...q.orders.filter(o=>!o.boosted)];
+  for(const o of ordered){
     if(!available(s,p,q,o))continue;
     const r=jobInfo(o.product);
     if(!findBench(s,p,r.bench))continue;
-    return {jobType:'workshop' as const,label:r.name,reason:'Workshop order',score:81-(p.priorities?.[r.role]??2),
+    const boostBonus=o.boosted?18:0;
+    return {jobType:'workshop' as const,label:(o.boosted?'! ':'')+r.name,reason:o.boosted?'Boosted workshop order':'Workshop order',score:81+boostBonus-(p.priorities?.[r.role]??2),
       apply:()=>{
         if(!q.orders.includes(o)||!available(s,p,q,o))return false;
         const found=findBench(s,p,r.bench);
@@ -130,7 +178,9 @@ export function stepBatch(s:GameState,p:Pawn,dt:number,rate:number){
     }
     movePawnAlongPath(s,p,dt);return;
   }
-  p.path=[];o.work+=dt*rate;j.progress=o.work;
+  p.path=[];
+  const mods=getWorkshopCraftModifiers(s,o.product,t,p);
+  o.work+=dt*rate*mods.speedMult;j.progress=o.work;
   if(o.work<r.time)return;
   for(const [key,n] of entries(r.cost))change(s,q,key,-n);
   let waiting=false;

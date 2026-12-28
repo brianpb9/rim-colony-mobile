@@ -1,6 +1,7 @@
 import { isAtCamp } from '../character/journey';
 import { getAmbientTemperature } from '../engine';
-import { addPawnMemory, adjustRelation, getRelation } from '../social/social';
+import { getPersonalityVectors } from '../social/bonds';
+import { addPawnMemory, adjustRelation, applyPawnStress, getRelation, recordRingMemory } from '../social/social';
 import type { GameState, Pawn, ResourceType, SeasonType, SkillKey } from '../types';
 
 // ============================================================================
@@ -4028,3 +4029,136 @@ export function summarizeCognitionAndMemory16(state: GameState) {
     causalEdges: cog.causalEdges.length,
   };
 }
+
+// ============================================================================
+// Wave 8 Track W8-C: 8-Vector Moral Profile Sync & Witness-Only Rumor Tick
+// ============================================================================
+
+export interface CognitionRumorTickReport {
+  profilesSynced: number;
+  rumorsPropagated: number;
+  stressBridged: number;
+}
+
+/**
+ * Maps a colonist's deterministic CK3 8-vector personality (-100..+100) into
+ * their RF-297 ColonistMoralProfile principles (0..100) so both systems stay unified.
+ */
+export function syncMoralProfileFromVectors(
+  state: GameState,
+  actorId: string
+): ColonistMoralProfile | null {
+  const pawn = findPawn(state, actorId);
+  if (!pawn) return null;
+  const vec = getPersonalityVectors(pawn);
+  const profile = getMoralProfile(state, actorId);
+
+  const to100 = (v: number) => Math.round(clamp((v + 100) / 2, 5, 98));
+  profile.principles.compassion = to100(vec.compassion);
+  profile.principles.honesty = to100(vec.honor);
+  profile.principles.fairness = to100(Math.round((vec.honor * 0.65 + vec.compassion * 0.35)));
+  profile.principles.loyalty = to100(Math.round((vec.honor * 0.55 + vec.courage * 0.25 + vec.sociability * 0.2)));
+  profile.principles.autonomy = to100(Math.round((vec.curiosity * 0.5 + vec.ambition * 0.35 - vec.zeal * 0.15)));
+  profile.principles.thrift = to100(Math.round((vec.honor * 0.35 - vec.greed * 0.4 + vec.ambition * 0.25)));
+  profile.principles.pacifism = to100(Math.round((vec.compassion * 0.65 - vec.courage * 0.2 - vec.zeal * 0.15)));
+
+  return profile;
+}
+
+/**
+ * Live hourly/hearth cognitive & epistemic rumor tick:
+ * 1. Syncs active colonists' moral profiles with their 8-vector personalities.
+ * 2. Propagates active firsthand/rumor epistemic facts strictly between nearby living
+ *    colonists (zero telepathy — only actual witnesses/holders can spread a topic!).
+ * 3. Bridges acute moralStress into CK3 0..400 stress and records salient observations
+ *    into the colonist's 8+8 memory ring.
+ */
+export function stepCognitionAndRumorTick(
+  state: GameState,
+  options?: { maxPairs?: number; radius?: number }
+): CognitionRumorTickReport {
+  const cog = getCognitionAndMemory16State(state);
+  const living = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.job.type !== 'sleep'
+  );
+
+  let profilesSynced = 0;
+  let rumorsPropagated = 0;
+  let stressBridged = 0;
+
+  for (const pawn of living) {
+    const profile = syncMoralProfileFromVectors(state, pawn.id);
+    if (profile) {
+      profilesSynced++;
+      if (profile.moralStress >= 35 && (pawn.psych?.stress ?? 0) < profile.moralStress * 2) {
+        const delta = Math.min(24, Math.round(profile.moralStress * 0.35));
+        applyPawnStress(state, pawn, delta, 'Unresolved moral conflict');
+        stressBridged++;
+      }
+    }
+  }
+
+  // Witness-only epistemic rumor spread among nearby conversing/dining colonists
+  const maxPairs = options?.maxPairs ?? 6;
+  const radius = options?.radius ?? 6.5;
+  let pairsChecked = 0;
+
+  // Collect latest active fact per (actorId, topicKey)
+  const latestByActor = new Map<string, EpistemicFact[]>();
+  for (let i = cog.epistemicFacts.length - 1; i >= 0; i--) {
+    const fact = cog.epistemicFacts[i];
+    if (fact.status !== 'active') continue;
+    const list = latestByActor.get(fact.actorId) ?? [];
+    if (!list.some((f) => f.topicKey === fact.topicKey)) {
+      list.push(fact);
+      latestByActor.set(fact.actorId, list);
+    }
+  }
+
+  for (let i = 0; i < living.length && pairsChecked < maxPairs; i++) {
+    for (let j = i + 1; j < living.length && pairsChecked < maxPairs; j++) {
+      const a = living[i];
+      const b = living[j];
+      if (Math.hypot(a.x - b.x, a.y - b.y) > radius) continue;
+      pairsChecked++;
+
+      for (const [speaker, listener] of [
+        [a, b],
+        [b, a],
+      ] as const) {
+        const speakerFacts = latestByActor.get(speaker.id);
+        if (!speakerFacts || speakerFacts.length === 0) continue;
+        const speakerVec = getPersonalityVectors(speaker);
+        // Reclusive, low-sociability witnesses keep quiet unless close friends
+        const rel = getRelation(state, listener.id, speaker.id).opinion;
+        if (speakerVec.sociability < -45 && rel < 20) continue;
+
+        for (const fact of speakerFacts) {
+          const existing = queryActorKnowledge(state, listener.id, fact.topicKey);
+          if (existing.known && !existing.isStale) continue;
+          const res = spreadRumor(state, speaker.id, listener.id, fact.topicKey);
+          if (res.accepted) {
+            rumorsPropagated++;
+            recordRingMemory(state, listener, {
+              category: 'social',
+              subjectKey: `rumor:${fact.topicKey}`,
+              intensity: Math.round(clamp(fact.baseCertainty * 55, 20, 60)),
+              valence: 0,
+              summary: `Heard from ${speaker.name}: ${fact.claim}`,
+              otherId: speaker.id,
+              otherName: speaker.name,
+            });
+            break; // 1 rumor per pair direction per tick (compact, zero spam)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    profilesSynced,
+    rumorsPropagated,
+    stressBridged,
+  };
+}
+

@@ -82,6 +82,21 @@ import { runGeopoliticsLegacy17Tests } from './geopoliticsLegacy17.test';
 import { runUxAndContent18Tests } from './uxAndContent18.test';
 import { runReleaseVerification18Tests } from './releaseVerification18.test';
 import { runDefense5Raider18Tests } from './defense5Raider18.test';
+import { runWatchInspectorUiTests } from './watchInspectorUi.test';
+import { runWorldVisuals25dTests } from './worldVisuals25d.test';
+import { runHearthsidePackaging18Tests } from './hearthsidePackaging18.test';
+import { runSocietyWorldUiTests } from './societyWorldUi.test';
+import { runHybridCouncil18Tests } from './hybridCouncil18.test';
+import { runLiveRuntimeBridgeTests } from './liveRuntimeBridge.test';
+import { runCivArchitectBiomes18Tests } from './civArchitectBiomes18.test';
+import { runAutopilotZeroNag18Tests } from './autopilotZeroNag18.test';
+import { runPhoneBrainStickyTests } from './phoneBrainSticky.test';
+import { runDepthCraftingHeirlooms18Tests } from './depthCraftingHeirlooms18.test';
+import { runDepthPsychSocial18Tests } from './depthPsychSocial18.test';
+import { runDepthCombatMed18Tests } from './depthCombatMed18.test';
+import { runDepthWorldLegacy18Tests } from './depthWorldLegacy18.test';
+import { runDepthThermoStorylet18Tests } from './depthThermoStorylet18.test';
+import { runDepthDistrictEntertainment18Tests } from './depthDistrictEntertainment18.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5744,6 +5759,21 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 130 (UX & Content Platform 1.8.0 — story dedup, map cues, mood tracer, content packs & Title challenge code)',fn:async()=>{const r=await runUxAndContent18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 131 (Release Verification & Regresi Closure — RF-049/164 + 14 multi-system QC invariants)',fn:async()=>{const r=await runReleaseVerification18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 132 (5-Raider Tactical Defense 1.8.0 — focus fire, exposure scaling, cover breakout, volley fire & rescue discipline)',fn:async()=>{const r=await runDefense5Raider18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 133 (Watch & Colonist Inspector UI 1.8.0 — 3-horizon plan, why-idle, mood tracer, bonds & 44px touch)',fn:async()=>{const r=await runWatchInspectorUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 134 (World Visuals 2.5D 1.8.0 — swaying foliage, smoke/embers, 3-stage blueprints, garments & RF-309 cues)',fn:async()=>{const r=await runWorldVisuals25dTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 135 (Hearthside Preview & Packaging 1.8.0 — cosmetic-only catalog, zero P2W & Google Play manifest)',fn:async()=>{const r=await runHearthsidePackaging18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 136 (Society & World UI 1.8.0 — Civic Dynasty, Laws/Justice, Households, World Calendar, Maritime & Orbital)',fn:async()=>{const r=await runSocietyWorldUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 137 (Hybrid LLM Council 1.8.0 — OpenAI/Gemini/Anthropic/Bridge, custom/unlimited calls & zero key leak)',fn:async()=>{const r=await runHybridCouncil18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 138 (Live Runtime Bridge 1.8.0 — 15 subsystems wired live, <120KB saves & 30Hz/60Hz parity)',fn:async()=>{const r=await runLiveRuntimeBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 139 (Civ Architect & Hard Biomes 1.8.0 — multi-phase expansion, Desert/Tundra planning & breach repair)',fn:async()=>{const r=await runCivArchitectBiomes18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 140 (Autopilot Zero-Nag & Saga UI 1.8.0 — suppressed Autopilot PlanCards, Do-Until-X & Colony Saga Card)',fn:async()=>{const r=await runAutopilotZeroNag18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 141 (Sticky Device API Key 1.8.0 — localStorage persistence, Take Over auto-resume & zero save leak)',fn:async()=>{const r=await runPhoneBrainStickyTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 142 (Depth Crafting & Living Heirlooms 1.8.0 — Do-Until-X quotas, CDDA tools, 7-tier forge & Expert Manuals)',fn:async()=>{const r=await runDepthCraftingHeirlooms18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 143 (Depth Psychology & Bonds 1.8.0 — CK3 8-vector stress, DF 8+8 memory ring, Wildermyth bonds & witness gossip)',fn:async()=>{const r=await runDepthPsychSocial18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 144 (Depth Combat & Medicine 1.8.0 — infection race, forgeable prosthetics, Mortal Choice & Commander AI)',fn:async()=>{const r=await runDepthCombatMed18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 145 (Depth World & Meta-Legacy 1.8.0 — Kenshi histfigs, Clanfolk Inn, Favors/Demands, Sine Wave & Vault)',fn:async()=>{const r=await runDepthWorldLegacy18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 146 (Depth Thermo & Storylets 1.8.0 — live per-room thermo, <5°C Cold Cellars, room synergy & Storylet Director)',fn:async()=>{const r=await runDepthThermoStorylet18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 147 (District Architect, Tavern, Cafe & Entertainment 1.8.0 — spacious halls, Production Hall & social venues)',fn:async()=>{const r=runDepthDistrictEntertainment18Tests();assertEqual(r.failed,0,'Suite 147 must have 0 failed checks');currentSuiteAssertions+=r.passed;return `${r.passed} district/tavern/cafe/entertainment checks passed`}},
 ];
 
 export async function runAllTests() {

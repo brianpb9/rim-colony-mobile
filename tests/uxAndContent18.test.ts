@@ -65,7 +65,7 @@ function makeState(biome: BiomeType = 'temperate', seed = 154029): GameState {
   state.gameTime = 420;
   state.crashPods = [];
   state.weather = { type: 'clear', endsAt: 0 };
-  state.pawns = state.pawns.filter((p) => p.faction !== 'raider' && p.faction !== 'animal');
+  state.pawns = state.pawns.filter((p) => p.faction === 'colony').slice(0, 3);
   for (const p of state.pawns) {
     if (p.faction === 'colony') {
       p.food = 80;

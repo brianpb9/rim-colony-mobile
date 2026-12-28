@@ -8,20 +8,73 @@ import { availableForAssignment, isAtCamp } from './character/journey';
 import { clothStock, fiberShort, isKit, kitPatterns, pendingSewing, sewingSpots, startTailoring,
   type KitKind, type Tailoring } from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
-import { STRUCTURES } from './constants';
+import { STRUCTURES, WEAPONS } from './constants';
 import { applyToolAtTile, getAmbientTemperature } from './engine';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
-import type { GameState, Pawn, Tile, RoleType } from './types';
+import {
+  boostWorkshopOrder,
+  issue as workshopIssue,
+  placeBatch,
+  workshop,
+  type Product as WorkshopProduct,
+} from './ai/workshop';
+import {
+  boostWeaponOrder,
+  orderBlock as weaponOrderBlock,
+  queueWeapon,
+  weaponQueue,
+} from './ai/weaponOrders';
+import { stepPassiveBatches } from './production/materialChains15';
+import {
+  autoAuthorExpertManuals,
+  EXPERT_MANUAL_MIN_SKILL,
+  listExpertManuals,
+} from './production/supplyLogistics15';
+import type { GameState, Pawn, Tile, RoleType, WeaponType } from './types';
 
 type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
-type Industry={version:1;paused?:boolean;site?:Site};
+export type AutoQuotaId =
+  | 'tools'
+  | 'picks'
+  | 'flour'
+  | 'bread'
+  | 'biscuits'
+  | 'dressing'
+  | 'tincture'
+  | 'weapons'
+  | 'armor'
+  | 'manual';
+
+export interface QuotaOverride {
+  paused?: boolean;
+  boosted?: boolean;
+  target?: number;
+  resumeAt?: number;
+  seeking?: boolean;
+}
+
+export interface AutoSupplyQuota {
+  id: AutoQuotaId;
+  label: string;
+  station: 'forge' | 'mill' | 'herb_bench' | 'table' | 'sewing_table' | 'desk';
+  target: number;
+  resumeAt: number;
+  currentStock: number;
+  reserveWood: number;
+  reserveSteel: number;
+  paused: boolean;
+  boosted: boolean;
+  seeking: boolean;
+}
+
+type Industry={version:1;paused?:boolean;site?:Site;quotas?:Partial<Record<AutoQuotaId,QuotaOverride>>};
 declare module './types' {
   interface GameState { autoIndustry?:Industry }
 }
 type Proposal={person:Pawn;kind:Tool;score:number;why:string};
-type Review={next:number;note:string;candidate?:Proposal};
+type Review={next:number;note:string;candidate?:Proposal;lastTime?:number};
 const reviews=new WeakMap<GameState,Review>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
@@ -77,6 +130,88 @@ export function industryStatus(s:GameState) {
     reviews.get(s)?.note??'Checking supplies.';
   return 'Workshop · '+reason;
 }
+function ensureIndustryRecord(s:GameState):Industry {
+  if(!s.autoIndustry || s.autoIndustry.version!==1)s.autoIndustry={version:1};
+  return s.autoIndustry;
+}
+function ensureQuotaOverride(s:GameState,id:AutoQuotaId):QuotaOverride {
+  const ind=ensureIndustryRecord(s);
+  ind.quotas ??= {};
+  ind.quotas[id] ??= {};
+  return ind.quotas[id]!;
+}
+
+/** Pause or resume an individual DF/Clanfolk standing work order quota. */
+export function setQuotaPaused(s:GameState,id:AutoQuotaId,paused:boolean):boolean {
+  const q=ensureQuotaOverride(s,id);
+  q.paused=paused;
+  if(paused)delete q.boosted;
+  reviews.delete(s);
+  return true;
+}
+
+/** Configure custom "Do Until X" target (and optional hysteresis resume threshold) for a quota. */
+export function setQuotaTarget(s:GameState,id:AutoQuotaId,target:number,resumeAt?:number):boolean {
+  if(!Number.isFinite(target) || target<1 || target>500)return false;
+  const q=ensureQuotaOverride(s,id);
+  const cleanTarget=Math.floor(target);
+  q.target=cleanTarget;
+  q.resumeAt=resumeAt!==undefined && Number.isFinite(resumeAt)
+    ? Math.max(0,Math.min(cleanTarget-1,Math.floor(resumeAt)))
+    : Math.max(0,Math.floor(cleanTarget*0.5));
+  reviews.delete(s);
+  return true;
+}
+
+export type BoostPriorityTarget =
+  | { kind: 'quota'; id: AutoQuotaId }
+  | { kind: 'workshop'; id: number }
+  | { kind: 'weapon'; id: number };
+
+const QUOTA_TO_WORKSHOP_PRODUCT: Partial<Record<AutoQuotaId, WorkshopProduct>> = {
+  tools: 'tools',
+  picks: 'picks',
+  flour: 'flour',
+  bread: 'bread',
+  biscuits: 'biscuits',
+  dressing: 'dressing',
+  tincture: 'tincture',
+};
+
+/**
+ * 1-Tap `!` Priority Boost across Manager Quotas, Workshop batches, and Weapon orders.
+ * Immediately elevates priority without opening priority grids or disrupting player queues.
+ */
+export function boostOrderPriority(
+  s:GameState,
+  target:BoostPriorityTarget,
+  boosted?:boolean
+):boolean {
+  if(target.kind==='workshop') return boostWorkshopOrder(s,target.id,boosted);
+  if(target.kind==='weapon') return boostWeaponOrder(s,target.id,boosted);
+  const q=ensureQuotaOverride(s,target.id);
+  const next=boosted===undefined?!q.boosted:boosted;
+  if(next){
+    q.boosted=true;
+    q.paused=false;
+    q.seeking=true;
+  } else {
+    delete q.boosted;
+  }
+  const prod=QUOTA_TO_WORKSHOP_PRODUCT[target.id];
+  if(prod){
+    for(const o of workshop(s).orders){
+      if(o.product===prod)boostWorkshopOrder(s,o.id,next);
+    }
+  } else if(target.id==='weapons'){
+    for(const o of weaponQueue(s)){
+      if(o.autoQuota)boostWeaponOrder(s,o.id,next);
+    }
+  }
+  reviews.delete(s);
+  return true;
+}
+
 function ablePawn(s:GameState,p:Pawn) {
   return availableForAssignment(s,p) && !p.drafted && !p.bleeding && p.hp>=p.maxHp*.5 &&
     p.mentalBreakUntil<=s.gameTime && !p.sewingRequest;
@@ -102,10 +237,13 @@ function needTool(s:GameState,p:Pawn,kind:Tool) {
   return false;
 }
 function choose(s:GameState) {
+  const armorBoost=s.autoIndustry?.quotas?.armor?.boosted?14:0;
+  const armorPaused=Boolean(s.autoIndustry?.quotas?.armor?.paused);
   const offers:Proposal[]=[];
   for(const p of s.pawns) {
     if(!missing(s,p))continue;
     const add=(kind:Tool,score:number,why:string)=>{
+      if(kind==='vest'&&armorPaused)return;
       if(needTool(s,p,kind) && !fiberShort(s,kind))offers.push({person:p,kind,score,why});
     };
     add('mining',p.skills.mining+8,'Miner’s armor boosts mining speed and cushions impacts.');
@@ -118,7 +256,7 @@ function choose(s:GameState) {
     add('belt',Math.max(p.skills.mining,p.skills.construction),
       'A belt saves time on building and mining shifts.');
     add('apron',p.skills.construction+2,'A tailor’s apron speeds weaving and sewing.');
-    add('vest',3+Math.max(p.skills.melee,p.skills.shooting)*0.5,'A padded vest protects unarmored settlers.');
+    add('vest',3+armorBoost+Math.max(p.skills.melee,p.skills.shooting)*0.5,'A padded vest protects unarmored settlers.');
   }
   return offers.sort((a,b)=>b.score-a.score||a.person.id.localeCompare(b.person.id))[0];
 }
@@ -130,9 +268,11 @@ function materials(s:GameState) {
   // Keep straw for winter coats while any unlocked resident still lacks a healthy warm layer.
   const needsWarmCoat=coldSeason && s.pawns.some(p=>local(p) && !p.layerLocked &&
     (!p.worn || p.worn.pattern==='wrap' || p.worn.condition<=25));
+  // Player manual weapon orders still take precedence, while auto-quota weapon orders never block tailoring.
+  const hasManualWeaponOrder=Boolean(s.weaponOrders?.items?.some(o=>!o.autoQuota));
   return heads>0 && s.resources.meal-mealHeld(s)>=heads && Number.isSafeInteger(w.fiber) && w.fiber>=0 &&
     Number.isSafeInteger(w.cloth) && w.cloth>=0 && !pendingSewing(s).length &&
-    !needsWarmCoat && !s.weaponOrders?.items?.length;
+    !needsWarmCoat && !hasManualWeaponOrder;
 }
 const bench=(s:GameState)=>sewingSpots(s,'gloves').find(t=>t.structure?.type==='sewing_table' &&
   withinArea(s,t,s.autonomy!.policy.radius));
@@ -151,6 +291,267 @@ export function autoKitAllowed(s:GameState,p:Pawn,o:Tailoring):boolean {
   return true;
 }
 
+function countInTransitGoods(s:GameState,goods:'flour'|'tools'|'picks'|'meal'|'medicine'):number {
+  let total=0;
+  for(const o of s.stockDelivery?.items ?? []){
+    if(o.goods===goods && typeof o.amount==='number')total+=o.amount;
+  }
+  return total;
+}
+
+function countQueuedWorkshopOutput(s:GameState,goods:'flour'|'tools'|'picks'|'meal'|'medicine'):number {
+  let total=0;
+  const q=workshop(s);
+  for(const o of q.orders){
+    if(goods==='flour' && o.product==='flour')total+=s.research.unlocked.milling?3:2;
+    else if(goods==='tools' && o.product==='tools')total+=10;
+    else if(goods==='picks' && o.product==='picks')total+=24;
+    else if(goods==='meal' && o.product==='bread')total+=3;
+    else if(goods==='meal' && o.product==='biscuits')total+=5;
+    else if(goods==='medicine' && o.product==='dressing')total+=1;
+    else if(goods==='medicine' && o.product==='tincture')total+=2;
+  }
+  return total;
+}
+
+function countColonyWeaponCoverage(s:GameState):{adults:number;armedOrPending:number;unarmedAdults:number} {
+  const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
+  const armed=adults.filter(p=>p.weapon!=='fists' || p.storedWeapon).length;
+  let stashed=0;
+  for(const [k,n] of Object.entries(s.weaponStash ?? {})){
+    if(k!=='fists' && typeof n==='number' && n>0)stashed+=Math.floor(n);
+  }
+  const queued=weaponQueue(s).length;
+  const inTransit=(s.stockDelivery?.items ?? []).filter(o=>Boolean(o.weapon)).length;
+  const armedOrPending=armed+stashed+queued+inTransit;
+  return {
+    adults:adults.length,
+    armedOrPending,
+    unarmedAdults:Math.max(0,adults.length-armedOrPending),
+  };
+}
+
+function countArmorCoverage(s:GameState):{adults:number;armoredOrPending:number} {
+  const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
+  const armored=adults.filter(p=>p.hasArmor || p.workGear?.kind==='vest').length;
+  const shelf=(s.wardrobe?.tools ?? []).filter(g=>g.kind==='vest').length;
+  const transit=(s.stockDelivery?.items ?? []).filter(o=>o.gear?.kind==='vest').length;
+  return {adults:adults.length,armoredOrPending:armored+shelf+transit};
+}
+
+function countExpertCoverage(s:GameState):{experts:number;covered:number} {
+  const crew=s.pawns.filter(local);
+  const coveredSkills=new Set(listExpertManuals(s,{onlyUsable:true}).map(m=>m.skill));
+  const craftSkills=['construction','cooking','medical','intellectual','mining','growing'] as const;
+  let experts=0;
+  let covered=0;
+  for(const sk of craftSkills){
+    if(crew.some(p=>(p.skills[sk]??0)>=EXPERT_MANUAL_MIN_SKILL)){
+      experts++;
+      if(coveredSkills.has(sk))covered++;
+    }
+  }
+  return {experts,covered};
+}
+
+/**
+ * Inspect all DF/Clanfolk "Do Until X" standing supply quotas for the colony,
+ * combining dynamic population-scaled defaults with any player pauses, custom targets, or `!` boosts.
+ */
+export function getAutoSupplyQuotas(s:GameState):AutoSupplyQuota[] {
+  const crew=s.pawns.filter(local);
+  const heads=Math.max(1,crew.length);
+  const builders=Math.max(1,crew.filter(p=>role(p,'builder')).length);
+  const miners=Math.max(1,crew.filter(p=>role(p,'miner')).length);
+  const q=workshop(s);
+  const overrides=s.autoIndustry?.quotas ?? {};
+  const wCov=countColonyWeaponCoverage(s);
+  const aCov=countArmorCoverage(s);
+  const mCov=countExpertCoverage(s);
+
+  const build=(
+    id:AutoQuotaId,
+    label:string,
+    station:AutoSupplyQuota['station'],
+    defaultTarget:number,
+    defaultResumeAt:number,
+    currentStock:number,
+    reserveWood:number,
+    reserveSteel:number
+  ):AutoSupplyQuota=>{
+    const ov=overrides[id];
+    const target=ov?.target ?? defaultTarget;
+    const resumeAt=ov?.resumeAt ?? Math.min(defaultResumeAt,Math.max(0,target-1));
+    const seeking=ov?.seeking ? currentStock<target : currentStock<=resumeAt;
+    return {
+      id,
+      label,
+      station,
+      target,
+      resumeAt,
+      currentStock,
+      reserveWood,
+      reserveSteel,
+      paused:Boolean(ov?.paused),
+      boosted:Boolean(ov?.boosted),
+      seeking,
+    };
+  };
+
+  const mealStock=Math.max(0,Math.floor(s.resources.meal)-mealHeld(s))+countInTransitGoods(s,'meal')+countQueuedWorkshopOutput(s,'meal');
+  const medStock=Math.max(0,Math.floor(s.resources.medicine))+countInTransitGoods(s,'medicine')+countQueuedWorkshopOutput(s,'medicine');
+  const flourStock=Math.floor(q.flour)+countInTransitGoods(s,'flour')+countQueuedWorkshopOutput(s,'flour');
+  const toolsStock=Math.floor(q.tools)+countInTransitGoods(s,'tools')+countQueuedWorkshopOutput(s,'tools');
+  const picksStock=Math.floor(q.picks)+countInTransitGoods(s,'picks')+countQueuedWorkshopOutput(s,'picks');
+
+  return [
+    build('tools','Carpenter tools','forge',builders*10,4,toolsStock,25,20),
+    build('picks','Tempered picks','forge',miners*24,8,picksStock,25,25),
+    build('flour','Milled flour','mill',Math.max(4,heads*2),2,flourStock,15,0),
+    build('bread','Hearth bread','mill',Math.max(8,heads*3),Math.max(4,heads*2),mealStock,20,0),
+    build('biscuits','Travel biscuits','mill',Math.max(10,heads*3),Math.max(4,heads*2),mealStock,15,0),
+    build('dressing','Boiled dressings','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
+    build('tincture','Herbal tincture','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
+    build('weapons','Fitted colony weapons','forge',Math.max(wCov.adults,1),Math.max(0,wCov.adults-1),wCov.armedOrPending,25,25),
+    build('armor','Padded work armor','sewing_table',Math.max(aCov.adults,1),Math.max(0,aCov.adults-1),aCov.armoredOrPending,20,0),
+    build('manual','Physical expert manuals','desk',Math.max(1,mCov.experts),Math.max(0,mCov.experts-1),mCov.covered,100,0),
+  ];
+}
+
+function chooseAutoWeapon(s:GameState,woodSpare:number,steelSpare:number):WeaponType|null {
+  const candidates:WeaponType[]=[];
+  if(s.research.unlocked.armory)candidates.push('smg');
+  candidates.push('rifle','pistol','knife','bow','club');
+  for(const w of candidates){
+    const cost=WEAPONS[w]?.craftCost;
+    if(!cost)continue;
+    if((cost.wood??0)<=woodSpare && (cost.steel??0)<=steelSpare && !weaponOrderBlock(s,w))return w;
+  }
+  return null;
+}
+
+function milestoneStagingPending(s:GameState):boolean {
+  const idx=getColonyIndex(s), n=idx.structureCounts;
+  if(!s.research.unlocked.electricity || !n.solar_panel || !n.battery)return false;
+  if(!s.milestones?.irrigator?.done && idx.growTiles.filter(t=>!t.zonePolicy).length>=4)return true;
+  if(s.research.unlocked.starship && !s.milestones?.ship_reactor?.done)return true;
+  return false;
+}
+
+/**
+ * DF/Clanfolk Manager Work Orders ("Do Until X" + Hysteresis + 1-Tap `!` Boost):
+ * Autonomously turns idle wood/steel/raw_food/fiber surpluses into real forged tools,
+ * picks, milled flour/bread/biscuits, herbal medicine, fitted heirloom weapons, and
+ * physical expert manuals — while strictly respecting reserve floors & manual orders.
+ */
+export function ensureAutoSupplyQuotas(s:GameState):{
+  queued:string[];
+  skipped:string[];
+  manualsAuthored:number;
+} {
+  const queued:string[]=[];
+  const skipped:string[]=[];
+  let manualsAuthored=0;
+  if(!permitted(s) || unsafe(s))return {queued,skipped,manualsAuthored};
+
+  const idx=getColonyIndex(s);
+  const quotas=getAutoSupplyQuotas(s);
+  const hasBoosted=quotas.some(q=>q.boosted && !q.paused);
+  if(milestoneStagingPending(s) && !hasBoosted){
+    return {queued,skipped:['Deferred for milestone staging'],manualsAuthored};
+  }
+
+  // Process boosted (`!`) quotas strictly ahead of standard standing quotas.
+  const ordered=[...quotas.filter(q=>q.boosted),...quotas.filter(q=>!q.boosted)];
+  const baseWoodReserve=Math.max(s.autonomy!.policy.reserve,neighborhoodDemand(s));
+  const pendingWorkshopWood=workshop(s).orders.reduce((sum,o)=>sum+((o.product==='bread'?1:o.product==='dressing'||o.product==='tools'||o.product==='picks'?2:o.product==='tincture'?1:0)),0);
+  const pendingWorkshopSteel=workshop(s).orders.reduce((sum,o)=>sum+(o.product==='tools'?4:o.product==='picks'?5:0),0);
+  const pendingWeaponWood=weaponQueue(s).reduce((sum,o)=>sum+(WEAPONS[o.weapon].craftCost?.wood??0),0);
+  const pendingWeaponSteel=weaponQueue(s).reduce((sum,o)=>sum+(WEAPONS[o.weapon].craftCost?.steel??0),0);
+
+  let spareWood=Math.floor(s.resources.wood)-pendingWorkshopWood-pendingWeaponWood;
+  let spareSteel=Math.floor(s.resources.steel)-pendingWorkshopSteel-pendingWeaponSteel;
+
+  for(const q of ordered){
+    if(q.paused){skipped.push(q.id+':paused');continue;}
+    if(!q.seeking && !q.boosted){
+      const ov=s.autoIndustry?.quotas?.[q.id];
+      if(ov?.seeking)delete ov.seeking;
+      continue;
+    }
+    // Persist hysteresis active flag once triggered (until stock reaches target).
+    if(q.currentStock<q.target && s.autoIndustry?.quotas?.[q.id]){
+      s.autoIndustry.quotas[q.id]!.seeking=true;
+    }
+    const woodFloor=q.boosted?Math.min(q.reserveWood,baseWoodReserve):Math.max(q.reserveWood,baseWoodReserve);
+    const steelFloor=q.boosted?Math.min(10,q.reserveSteel):q.reserveSteel;
+
+    // 1. Workshop batch quotas (forge / mill / herb_bench)
+    const prod=QUOTA_TO_WORKSHOP_PRODUCT[q.id];
+    if(prod){
+      const ws=workshop(s);
+      if(ws.orders.length>=6){skipped.push(q.id+':queue_full');continue;}
+      // Avoid stacking multiple identical auto-quota batches at once.
+      if(ws.orders.some(o=>o.product===prod && o.autoQuota)){continue;}
+      // Prefer biscuits over bread if milling unlocked & enough flour, and tincture over dressing if herbalism unlocked.
+      if(q.id==='bread' && s.research.unlocked.milling && ws.flour>=3 && s.resources.raw_food>=4 && !q.boosted)continue;
+      if(q.id==='dressing' && s.research.unlocked.herbalism && s.resources.raw_food>=6 && !q.boosted)continue;
+      if(q.id==='flour' && s.resources.raw_food<6 && !q.boosted){skipped.push('flour:raw_reserve');continue;}
+
+      const rWood=prod==='bread'?1:prod==='dressing'||prod==='tools'||prod==='picks'?2:prod==='tincture'?1:0;
+      const rSteel=prod==='tools'?4:prod==='picks'?5:0;
+      if(spareWood-rWood<woodFloor || spareSteel-rSteel<steelFloor){
+        skipped.push(q.id+':reserve');continue;
+      }
+      if(!workshopIssue(s,prod,ws) && placeBatch(s,prod,{autoQuota:true,boosted:q.boosted})){
+        spareWood-=rWood;
+        spareSteel-=rSteel;
+        queued.push('workshop:'+prod);
+      }
+      continue;
+    }
+
+    // 2. Fitted Heirloom Weapon quota (forge, or table under high steel/wood surplus)
+    if(q.id==='weapons'){
+      const wq=weaponQueue(s);
+      if(wq.length>=3){skipped.push('weapons:queue_full');continue;}
+      if(wq.some(o=>o.autoQuota)){continue;}
+      const hasForge=(idx.structureCounts.forge??0)>0;
+      const hasTable=(idx.structureCounts.table??0)>0;
+      if(!hasForge && !hasTable){skipped.push('weapons:no_station');continue;}
+      // Require a forge OR strong surplus (steel >= 90 or wood >= 120) at a table so starter kits stay prioritized.
+      if(!hasForge && !q.boosted && s.resources.steel<90 && s.resources.wood<120){
+        skipped.push('weapons:await_forge_or_surplus');continue;
+      }
+      const wCov=countColonyWeaponCoverage(s);
+      const surplusReserveArmory=hasForge && s.resources.steel>=120 && wCov.armedOrPending<wCov.adults+1;
+      if(wCov.unarmedAdults<=0 && !surplusReserveArmory && !q.boosted)continue;
+      const chosen=chooseAutoWeapon(s,spareWood-woodFloor,spareSteel-steelFloor);
+      if(!chosen){skipped.push('weapons:reserve_or_cost');continue;}
+      if(queueWeapon(s,chosen,true,{autoQuota:true,boosted:q.boosted})){
+        const cost=WEAPONS[chosen].craftCost;
+        spareWood-=cost?.wood??0;
+        spareSteel-=cost?.steel??0;
+        queued.push('weapon:'+chosen);
+      }
+      continue;
+    }
+
+    // 3. Physical Expert Manuals when surplus wood exists & specialist >= 8 lacks manual
+    if(q.id==='manual'){
+      if(spareWood<woodFloor+2){skipped.push('manual:wood_reserve');continue;}
+      const written=autoAuthorExpertManuals(s,{minWoodReserve:woodFloor,maxPerCall:1});
+      if(written.length>0){
+        manualsAuthored+=written.length;
+        spareWood-=written.length*2;
+        queued.push('manual:'+written[0].skill);
+      }
+    }
+  }
+
+  return {queued,skipped,manualsAuthored};
+}
+
 function assign(s:GameState,r:Review) {
   const offer=r.candidate;
   if(!offer || !s.pawns.some(p=>p.job.type==='idle' && local(p)))return;
@@ -167,13 +568,18 @@ function assign(s:GameState,r:Review) {
 
 export function stepAutoIndustry(s:GameState) {
   stepAutoEquip(s,unsafe);
+  const prev=reviews.get(s);
+  const elapsed=prev?.lastTime!==undefined ? Math.max(0,s.gameTime-prev.lastTime) : 0;
+  if(elapsed>0 && s.passiveBatches?.items?.length){
+    stepPassiveBatches(s,elapsed);
+  }
   if(!permitted(s))return;
-  const old=reviews.get(s);
-  if(old && old.next>s.gameTime) {
-    if(old.candidate)assign(s,old);
+  if(prev && prev.next>s.gameTime) {
+    prev.lastTime=s.gameTime;
+    if(prev.candidate)assign(s,prev);
     return;
   }
-  const r:Review={next:s.gameTime+1.4,note:'Waiting for a safe shift.'};
+  const r:Review={next:s.gameTime+1.4,lastTime:s.gameTime,note:'Waiting for a safe shift.'};
   reviews.set(s,r);
   const index=getColonyIndex(s),a=s.autonomy!,site=s.autoIndustry?.site;
   if(site){
@@ -190,11 +596,26 @@ export function stepAutoIndustry(s:GameState) {
     }
   }
   if(unsafe(s))return;
+  // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
+  // (or immediately if any quota was 1-tap `!` boosted by the player).
+  const hasHearth=(index.structureCounts.campfire??0)>0 || (index.structureCounts.stove??0)>0;
+  const anyBoosted=Object.values(s.autoIndustry?.quotas ?? {}).some(q=>Boolean(q?.boosted && !q?.paused));
+  const autoRes=(hasHearth && index.blueprints.length===0) || anyBoosted
+    ? ensureAutoSupplyQuotas(s)
+    : {queued:[] as string[],skipped:[] as string[],manualsAuthored:0};
   const task=s.pawns.find(p=>p.job.type==='tailor');
   if(task){r.note=task.name+' · '+task.job.label;return;}
-  if(!materials(s)){r.note='Meals, warm clothes and player orders come first.';return;}
+  if(!materials(s)){
+    r.note=autoRes.queued.length?'Queued '+autoRes.queued.join(', ')+'.':'Meals, warm clothes and player orders come first.';
+    return;
+  }
   const proposal=choose(s);
-  if(!proposal){r.note='No unmet equipment need within available cloth and fiber.';return;}
+  if(!proposal){
+    r.note=autoRes.queued.length
+      ? 'Standing quotas queued '+autoRes.queued.join(', ')+'.'
+      : 'No unmet equipment need within available cloth and fiber.';
+    return;
+  }
   const {person,kind,why}=proposal;
   if(index.structureCounts.sewing_table) {
     const table=bench(s);
@@ -233,6 +654,7 @@ export function stepAutoIndustry(s:GameState) {
   const decision=emitLiving(s,{kind:'decision',actor:builder.id,other:person.id,plan:tag,action:'build',
     choice:'Sewing table',text:'Set aside '+cost.wood+' wood and '+cost.steel+' steel for a sewing table.',
     why,alternative:'Keep the materials in storage.',next:kitPatterns[kind].name+' for '+person.name+'.',...pt});
-  s.autoIndustry={version:1,site:{...pt,decision}};
+  const existingQuotas=s.autoIndustry?.quotas;
+  s.autoIndustry={version:1,site:{...pt,decision},...(existingQuotas?{quotas:existingQuotas}:{})};
   r.note='Paid for a sewing table · '+kitPatterns[kind].name+' for '+person.name+'.';
 }

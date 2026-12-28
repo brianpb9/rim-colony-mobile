@@ -6,7 +6,13 @@ import { isAtCamp } from '../character/journey';
 import { WEAPONS } from '../constants';
 import { getPawnImpairment, hasLineOfSight, criticalBloodLoss } from '../engine';
 import { findPath, getTileMoveCost, isTileWalkable } from '../pathfinding';
-import type { GameState, Pawn } from '../types';
+import {
+  evaluateMortalChoiceThreshold,
+  resolveMortalChoice,
+  type MortalChoiceOutcome,
+  type MortalChoiceRecord,
+} from '../combat/tacticalMedicine17';
+import type { BodyPartSlot, GameState, Pawn } from '../types';
 
 type Point = Pawn['path'][number];
 type Route = { path: Point[]; seconds: number };
@@ -538,4 +544,115 @@ export function coordinateAid(s: GameState) {
       }
     }
   }
+}
+
+/**
+ * Pure read-only check verifying whether a real medic or bonded ally can
+ * physically reach a colonist in time for a Wildermyth `narrow_rescue`
+ * Mortal Choice (uses real map pathfinding, movement speed, and fire/wall checks).
+ */
+export function findNarrowRescueIntervenor(
+  s: GameState,
+  patient: Pawn,
+  maxInterceptSec = 7.5
+): { rescuer: Pawn; etaSec: number; relationship: 'bonded_ally' | 'medic'; path: Point[] } | null {
+  if (!local(patient)) return null;
+  const threats = s.pawns.filter(armed);
+  let best: { rescuer: Pawn; etaSec: number; relationship: 'bonded_ally' | 'medic'; path: Point[] } | null = null;
+
+  for (const p of s.pawns) {
+    if (p.id === patient.id || !able(s, p)) continue;
+    const rel = s.relationships?.[p.id]?.[patient.id] ?? s.relationships?.[patient.id]?.[p.id];
+    const bonded =
+      p.owedLifeTo === patient.id ||
+      patient.owedLifeTo === p.id ||
+      Boolean(p.familyIds?.includes(patient.id)) ||
+      (rel !== undefined &&
+        (rel.opinion >= 45 || rel.status === 'friend' || rel.status === 'lover' || rel.status === 'spouse'));
+    const medic = Boolean(authorized(s, p) && p.skills.medical >= 5);
+    if (!bonded && !medic) continue;
+
+    // Must have an actual unobstructed walkable route (no teleporting through walls or fire)
+    const directPath = route(s, p, patient, [], false);
+    if (!directPath) continue;
+    const travelOnlySec = Math.max(0, duration(s, p, directPath, 3.6));
+    if (travelOnlySec > maxInterceptSec) continue;
+    // If threats are actively firing right onto the rescuer's current tile, only a bonded ally can still lunge in
+    if (!bonded && danger(s, p, threats)) continue;
+
+    const etaSec = Number(travelOnlySec.toFixed(2));
+    const candidate = {
+      rescuer: p,
+      etaSec,
+      relationship: bonded ? ('bonded_ally' as const) : ('medic' as const),
+      path: directPath,
+    };
+    if (
+      !best ||
+      candidate.etaSec < best.etaSec ||
+      (candidate.etaSec === best.etaSec && candidate.relationship === 'bonded_ally' && best.relationship !== 'bonded_ally')
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
+ * Evaluates (and optionally resolves) a Wildermyth Mortal Choice for a beloved/veteran
+ * colonist at fatal combat threshold, using physically verified `narrow_rescue` reachability.
+ */
+export function triggerCombatMortalChoiceWithRescue(
+  s: GameState,
+  patient: Pawn,
+  input: {
+    lethalSlot?: BodyPartSlot;
+    attackerName?: string;
+    autoResolve?: boolean;
+    chosenOutcome?: MortalChoiceOutcome;
+  } = {}
+): { ok: boolean; reason?: string; record?: MortalChoiceRecord; dispatchedRescuerId?: string } {
+  const intervenor = findNarrowRescueIntervenor(s, patient);
+  const narrowRescuer = intervenor
+    ? {
+        pawnId: intervenor.rescuer.id,
+        name: intervenor.rescuer.name,
+        etaSec: intervenor.etaSec,
+        relationship: intervenor.relationship,
+      }
+    : null;
+
+  const evaluated = evaluateMortalChoiceThreshold(s, patient.id, {
+    lethalSlot: input.lethalSlot,
+    attackerName: input.attackerName,
+    narrowRescuer,
+    autoResolve: input.chosenOutcome ? false : Boolean(input.autoResolve),
+  });
+  if (!evaluated.ok || !evaluated.record) {
+    return { ok: false, reason: evaluated.reason };
+  }
+
+  let record = evaluated.record;
+  if (input.chosenOutcome && record.status === 'pending') {
+    const resolved = resolveMortalChoice(s, record.id, input.chosenOutcome);
+    if (!resolved.ok) return { ok: false, reason: resolved.reason, record };
+    record = resolved.record ?? record;
+  }
+
+  let dispatchedRescuerId: string | undefined;
+  if (record.status === 'resolved' && record.chosenOutcome === 'narrow_rescue' && intervenor && !activeMedic(s, patient)) {
+    const rescuer = intervenor.rescuer;
+    if (able(s, rescuer) && !isMedical(rescuer)) {
+      assign(
+        s,
+        patient,
+        { medic: rescuer, path: intervenor.path, seconds: intervenor.etaSec },
+        intervenor.relationship === 'bonded_ally' ? 'Narrow bonded rescue' : 'Narrow field rescue',
+        false
+      );
+      dispatchedRescuerId = rescuer.id;
+    }
+  }
+
+  return { ok: true, record, dispatchedRescuerId };
 }

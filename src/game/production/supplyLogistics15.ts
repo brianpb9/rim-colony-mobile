@@ -2508,6 +2508,7 @@ export function writeExpertManual(
   };
 
   ledger.manuals.push(manual);
+  syncExpertManualsToState(state, ledger);
   upsertThought(
     author,
     'authored_manual',
@@ -2676,6 +2677,7 @@ export function studyExpertManual(
   );
 
   const skillGained = levelAfter - levelBefore;
+  syncExpertManualsToState(state, getSupplyLogistics15Ledger(state));
   return {
     ok: true,
     manual,
@@ -2707,6 +2709,7 @@ export function repairExpertManual(
   }
   state.resources.wood = wood - 1;
   manual.durability = manual.maxDurability;
+  syncExpertManualsToState(state, getSupplyLogistics15Ledger(state));
   return { ok: true, manual, reason: `Rebound "${manual.title}" to 100% durability.` };
 }
 
@@ -2739,6 +2742,107 @@ export function assessKnowledgeSuccessionRisk(state: GameState): SuccessionRiskE
   }
 
   return risks;
+}
+
+export interface ColonyManualCraftBonus {
+  hasManual: boolean;
+  qualityFloorBonus: number;
+  learningMult: number;
+  lostMasteryPenalty: number;
+  manual?: ExpertManual;
+}
+
+/**
+ * Inspect whether the colony preserves craft mastery for a given skill via a physical
+ * Expert Manual (granting +35% apprentice learning & +1 quality floor for Master Manuals),
+ * or suffers a -20% Lost Craft Mastery penalty after an undocumented specialist dies.
+ */
+export function getColonyManualCraftBonus(
+  state: GameState,
+  skill: SkillKey
+): ColonyManualCraftBonus {
+  const manuals = listExpertManuals(state, { skill, onlyUsable: true });
+  if (manuals.length > 0) {
+    const best = manuals.sort((a, b) => b.authorSkillLevel - a.authorSkillLevel)[0];
+    return {
+      hasManual: true,
+      qualityFloorBonus: best.quality === 'masterwork' || best.authorSkillLevel >= 10 ? 1 : 0,
+      learningMult: 1.35,
+      lostMasteryPenalty: 0,
+      manual: best,
+    };
+  }
+  const hasLivingExpert = activeColonistsAtCamp(state).some(
+    (p) => (p.skills[skill] ?? 0) >= EXPERT_MANUAL_MIN_SKILL
+  );
+  const lostUndocumentedExpert =
+    !hasLivingExpert &&
+    state.pawns.some(
+      (p) => p.faction === 'colony' && p.dead && (p.skills[skill] ?? 0) >= EXPERT_MANUAL_MIN_SKILL
+    );
+  return {
+    hasManual: false,
+    qualityFloorBonus: 0,
+    learningMult: 1.0,
+    lostMasteryPenalty: lostUndocumentedExpert ? 0.2 : 0,
+  };
+}
+
+/**
+ * Autonomous physical manual authoring: when surplus wood/paper exists and a working
+ * desk/table/bench is available, specialists with skill >= 8 preserve their craft mastery
+ * into a durable physical manual so colony capability survives specialist death.
+ */
+export function autoAuthorExpertManuals(
+  state: GameState,
+  options?: { minWoodReserve?: number; maxPerCall?: number }
+): ExpertManual[] {
+  const minWoodReserve = Math.max(0, Math.floor(options?.minWoodReserve ?? 45));
+  const maxPerCall = Math.max(1, Math.floor(options?.maxPerCall ?? 1));
+  const hasStation = state.tiles.some((row) =>
+    row.some(
+      (t) =>
+        t.structure &&
+        t.structure.hp > 0 &&
+        !t.fire &&
+        (t.structure.type === 'research_bench' ||
+          t.structure.type === 'table' ||
+          t.structure.type === 'forge')
+    )
+  );
+  if (!hasStation) return [];
+
+  const authored: ExpertManual[] = [];
+  const crew = activeColonistsAtCamp(state).filter(
+    (p) => !p.drafted && p.bleeding <= 0 && p.food >= 30 && p.rest >= 30
+  );
+  const craftPrioritySkills: SkillKey[] = [
+    'construction',
+    'cooking',
+    'medical',
+    'intellectual',
+    'mining',
+    'growing',
+  ];
+
+  for (const specialist of crew) {
+    if (authored.length >= maxPerCall) break;
+    if (stockInt(state.resources.wood) < minWoodReserve + EXPERT_MANUAL_WOOD_COST) break;
+    for (const skill of craftPrioritySkills) {
+      if (authored.length >= maxPerCall) break;
+      if (stockInt(state.resources.wood) < minWoodReserve + EXPERT_MANUAL_WOOD_COST) break;
+      if ((specialist.skills[skill] ?? 0) < EXPERT_MANUAL_MIN_SKILL) continue;
+      const alreadyCovered = listExpertManuals(state, { skill, onlyUsable: true }).some(
+        (m) => m.authorSkillLevel >= Math.floor(specialist.skills[skill]) - 1
+      );
+      if (alreadyCovered) continue;
+      const res = writeExpertManual(state, specialist, skill);
+      if (res.ok && res.manual) {
+        authored.push(res.manual);
+      }
+    }
+  }
+  return authored;
 }
 
 // ============================================================================
@@ -3757,10 +3861,47 @@ export function createSupplyLogistics15Ledger(): SupplyLogistics15Ledger {
   };
 }
 
+export interface CompactExpertManualsSnapshot {
+  v: 1;
+  s: number;
+  m: ExpertManual[];
+}
+
+declare module '../types' {
+  interface GameState {
+    expertManuals?: CompactExpertManualsSnapshot;
+  }
+}
+
+function syncExpertManualsToState(state: GameState, ledger: SupplyLogistics15Ledger): void {
+  if (ledger.manuals.length === 0) {
+    if (state.expertManuals) delete state.expertManuals;
+    return;
+  }
+  state.expertManuals = {
+    v: 1,
+    s: ledger.serial,
+    m: ledger.manuals.slice(-16).map((m) => ({
+      ...m,
+      studyLog: m.studyLog.slice(-8),
+      lastStudiedByDay: { ...m.lastStudiedByDay },
+    })),
+  };
+}
+
 export function getSupplyLogistics15Ledger(state: GameState): SupplyLogistics15Ledger {
   let ledger = stateLedgers.get(state);
   if (!ledger) {
     ledger = createSupplyLogistics15Ledger();
+    if (state.expertManuals?.v === 1 && Array.isArray(state.expertManuals.m)) {
+      const hydrated = deserializeSupplyLogistics15({
+        version: 1,
+        serial: state.expertManuals.s,
+        manuals: state.expertManuals.m,
+      });
+      ledger.serial = Math.max(ledger.serial, hydrated.serial);
+      ledger.manuals = hydrated.manuals;
+    }
     stateLedgers.set(state, ledger);
   }
   return ledger;
@@ -4119,5 +4260,6 @@ export function restoreSupplyLogistics15(
   const restored = deserializeSupplyLogistics15(raw);
   stateLedgers.set(state, restored);
   syncExpertManualAuthorStatus(state);
+  syncExpertManualsToState(state, restored);
   return restored;
 }

@@ -218,26 +218,47 @@ export function planningBrief(s:GameState){
   }
   return {brief,profiles};
 }
-export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0):AdviceOutcome{
+export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0,meta?:CouncilDecisionMeta):AdviceOutcome{
   const f=future.get(brief);future.delete(brief);
+  const proposedJob=Number.isSafeInteger(choice)&&choice>=0&&brief?.options?.[choice]?.job
+    ? brief.options[choice].job : 'invalid';
+  const provider=meta?.provider??'local';
+  const leaderModel=meta?.leaderModel??'local-validator';
+  const leaderTokens=meta?.leaderTokens??estimateSingleCallTokens('leader',brief?.options?.length??2);
+  const reject=(blocker:string):AdviceOutcome=>{
+    recordCouncilFeed(s,{role:'leader',provider,model:leaderModel,proposal:'priority:'+proposedJob,status:'rejected',reason:blocker,estTokens:leaderTokens},meta?.secrets);
+    return {ok:false,blocker};
+  };
   const hold=adviceHold(s);
-  if(hold)return {ok:false,blocker:hold};
-  if(!f||f.s!==s||f.grant!==s.living?.sessions)return {ok:false,blocker:'Autopilot session changed. Local AI kept control.'};
-  if(s.gameTime<f.at||s.gameTime-f.at>SECONDS_PER_DAY*2)return {ok:false,blocker:'Priority suggestion expired before arrival. Local AI kept control.'};
+  if(hold)return reject(hold);
+  if(!f||f.s!==s||f.grant!==s.living?.sessions)return reject('Autopilot session changed. Local AI kept control.');
+  if(s.gameTime<f.at||s.gameTime-f.at>SECONDS_PER_DAY*2)return reject('Priority suggestion expired before arrival. Local AI kept control.');
   if(!Number.isInteger(choice)||!Number.isInteger(worker)||f.snapshot!==JSON.stringify(brief))
-    return {ok:false,blocker:'Brief changed before reply arrived. Local AI kept control.'};
+    return reject('Brief changed before reply arrived. Local AI kept control.');
   const o=brief.options[choice],p=f.roster[choice]?.[worker];
   if(!p||!o||!s.pawns.includes(p)||!availableForAssignment(s,p)||p.drafted||p.aim?.guided)
-    return {ok:false,blocker:'Chosen worker is no longer available. Local AI kept control.'};
+    return reject('Chosen worker is no longer available. Local AI kept control.');
   const role=jobs[o.job][0];
   if(!p.roles[role]||(p.priorities?.[role]??2)!==o.priority)
-    return {ok:false,blocker:'Worker role or priority changed. Local AI kept control.'};
+    return reject('Worker role or priority changed. Local AI kept control.');
   const plan='priority-'+f.grant+'-'+s.living!.serial;
-  const why=reason.trim().slice(0,150);
+  const why=sanitizeCouncilText(reason,150,meta?.secrets);
   const decision=emitLiving(s,{kind:'decision',actor:p.id,action:'adviser',plan,choice:o.job,why:'Standing priority approved for this session.',
     text:p.name+' will lead '+jobs[o.job][2].toLowerCase()+' as work opens up.'});
   sessions.delete(s);
   focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
+  recordCouncilFeed(s,{
+    role:'leader',provider,model:leaderModel,proposal:'priority:'+o.job+' -> '+p.name,
+    status:'applied',reason:why||'Standing priority approved.',estTokens:leaderTokens,
+  },meta?.secrets);
+  if(meta?.crewModel&&meta.crewModel!=='local'){
+    recordCouncilFeed(s,{
+      role:'crew',provider,model:meta.crewModel,proposal:'priority:'+o.job+' -> '+p.name,
+      status:meta.crewFallback?'fallback':'applied',
+      reason:meta.crewReason||(meta.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected lead resident.'),
+      estTokens:meta.crewTokens??(meta.crewFallback?0:estimateSingleCallTokens('crew',2)),
+    },meta?.secrets);
+  }
   return {ok:true,actor:p.name,actorId:p.id,job:o.job,plan};
 }
 export function adoptFocus(s:GameState,brief:Brief,choice:number,reason:string,worker=0){
@@ -297,8 +318,8 @@ export function acceptLiveAdvice(s:GameState,brief:Brief,choice:number,reason:st
   return acceptOutcome(s,brief,choice,reason,true,worker).ok;
 }
 
-export function acceptLiveAdviceResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0):AdviceOutcome {
-  return acceptOutcome(s,brief,choice,reason,true,worker);
+export function acceptLiveAdviceResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0,meta?:CouncilDecisionMeta):AdviceOutcome {
+  return acceptOutcome(s,brief,choice,reason,true,worker,meta);
 }
 
 // Ownership is session-local. A plan can neither clear a subsequent one-off
@@ -315,43 +336,64 @@ export function planAdviceStatus(s:GameState,owner:PlanOwner){
   if(a)return {ours:a.owner===owner,worker:a.worker,job:a.job,started:!!a.started,done:!!a.done};
 }
 
-function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number):AdviceOutcome {
+function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:boolean,worker:number,meta?:CouncilDecisionMeta):AdviceOutcome {
   const proposal=proposals.get(brief);
   proposals.delete(brief);
+  const proposedJob=Number.isSafeInteger(choice)&&choice>=0&&brief?.options?.[choice]?.job
+    ? brief.options[choice].job : 'invalid';
+  const provider=meta?.provider??'local';
+  const leaderModel=meta?.leaderModel??'local-validator';
+  const leaderTokens=meta?.leaderTokens??estimateSingleCallTokens('leader',brief?.options?.length??2);
+  const reject=(blocker:string):AdviceOutcome=>{
+    recordCouncilFeed(s,{role:'leader',provider,model:leaderModel,proposal:proposedJob,status:'rejected',reason:blocker,estTokens:leaderTokens},meta?.secrets);
+    return {ok:false,blocker};
+  };
   const hold=adviceHold(s);
-  if(hold)return {ok:false,blocker:hold};
+  if(hold)return reject(hold);
   if(!proposal || proposal.session!==sessions.get(s) || proposal.session.grant!==s.living?.sessions)
-    return {ok:false,blocker:'Autopilot session changed or another decision took precedence. Local AI kept control.'};
+    return reject('Autopilot session changed or another decision took precedence. Local AI kept control.');
   if(!(s.gameTime>=proposal.time&&s.gameTime-proposal.time<=(live?50:30)))
-    return {ok:false,blocker:'Suggestion expired before reply arrived. Local AI kept control.'};
+    return reject('Suggestion expired before reply arrived. Local AI kept control.');
   if(!Number.isSafeInteger(choice) || choice<0 || !Number.isSafeInteger(worker) || worker<0 ||
       typeof reason!=='string' || !reason.trim() || JSON.stringify(brief)!==proposal.request)
-    return {ok:false,blocker:'Invalid or modified suggestion rejected. Local AI kept control.'};
+    return reject('Invalid or modified suggestion rejected. Local AI kept control.');
   const option=brief.options[choice];
   const candidate=proposal.candidates[choice]?.[worker];
   if(!option||!candidate||candidate.policy!==permissions(s,candidate.worker,option.job))
-    return {ok:false,blocker:'Work roles or colony policy changed. Local AI kept control.'};
+    return reject('Work roles or colony policy changed. Local AI kept control.');
   const current=inspect(s);
   const index=current.brief.options.findIndex(o=>o.job===option.job);
   const entry=current.choices[index]?.find(c=>c.worker===candidate.worker);
   if(!entry||!entry.sites.some(t=>candidate.sites.has(target(t))))
-    return {ok:false,blocker:'Target work was already claimed or worker became busy. Local AI kept control.'};
+    return reject('Target work was already claimed or worker became busy. Local AI kept control.');
   if(!live&&proposal.fingerprint!==current.fingerprint)
-    return {ok:false,blocker:'Colony conditions changed since brief was prepared. Local AI kept control.'};
+    return reject('Colony conditions changed since brief was prepared. Local AI kept control.');
   if(live) {
     const now=current.brief;
     const reserve=s.autonomy?.policy.reserve??0;
     if(now.meals<now.crew*2 || now.wood<reserve ||
       (brief.steel>=30&&now.steel<30) || (brief.raw>=2&&now.raw<2))
-      return {ok:false,blocker:'Colony reserves dropped while waiting. Local AI protected essentials.'};
+      return reject('Colony reserves dropped while waiting. Local AI protected essentials.');
   }
-  const note=reason.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,160);
-  if(!note)return {ok:false,blocker:'Suggestion reason was empty. Local AI kept control.'};
+  const note=sanitizeCouncilText(reason,160,meta?.secrets);
+  if(!note)return reject('Suggestion reason was empty. Local AI kept control.');
   const plan='adviser-'+proposal.session.grant+'-'+(s.living?.serial??0);
   focuses.delete(s);
   // Rotate the session object so outstanding replies cannot supersede this choice.
   sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,plan,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
+  recordCouncilFeed(s,{
+    role:'leader',provider,model:leaderModel,proposal:option.job+' -> '+candidate.worker.name,
+    status:'applied',reason:note,estTokens:leaderTokens,
+  },meta?.secrets);
+  if(meta?.crewModel&&meta.crewModel!=='local'){
+    recordCouncilFeed(s,{
+      role:'crew',provider,model:meta.crewModel,proposal:option.job+' -> '+candidate.worker.name,
+      status:meta.crewFallback?'fallback':'applied',
+      reason:meta.crewReason||(meta.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected qualified resident.'),
+      estTokens:meta.crewTokens??(meta.crewFallback?0:estimateSingleCallTokens('crew',2)),
+    },meta?.secrets);
+  }
   return {ok:true,actor:candidate.worker.name,actorId:candidate.worker.id,job:option.job,plan};
 }
 
@@ -460,3 +502,856 @@ export function finishAdvice(s:GameState,p:Pawn,job:Job) {
     before:'In progress',after:result,text,
     x:p.job.targetX,y:p.job.targetY});
 }
+
+// ---------------------------------------------------------------------------
+// Hybrid LLM Council — Multi-Provider Adapters, Endpoint Guard, Cost & Feed
+// ---------------------------------------------------------------------------
+
+export type CouncilProviderId = 'openai' | 'gemini' | 'anthropic' | 'custom_bridge';
+
+export interface CouncilModelOption {
+  slug: string;
+  display_name: string;
+  tier: 'leader' | 'crew' | 'both';
+  inputUsdPer1M: number;
+  outputUsdPer1M: number;
+}
+
+export interface ProviderPreset {
+  id: CouncilProviderId;
+  label: string;
+  shortLabel: string;
+  defaultEndpoint: string;
+  officialHost?: string;
+  requiresKey: boolean;
+  allowsCustomEndpoint: boolean;
+  keyPrefixHint: string;
+  keyPlaceholder: string;
+  authHeader: 'bearer' | 'x-api-key' | 'x-goog-api-key';
+  wireFormat: 'openai_responses' | 'openai_chat' | 'gemini_generate' | 'anthropic_messages';
+  privacyNote: string;
+  billingNote: string;
+  leaderModels: CouncilModelOption[];
+  crewModels: CouncilModelOption[];
+  defaultLeader: string;
+  defaultCrew: string;
+}
+
+export const PROVIDER_PRESETS: Record<CouncilProviderId, ProviderPreset> = {
+  openai: {
+    id: 'openai',
+    label: 'OpenAI',
+    shortLabel: 'OpenAI',
+    defaultEndpoint: 'https://api.openai.com/v1/responses',
+    officialHost: 'api.openai.com',
+    requiresKey: true,
+    allowsCustomEndpoint: false,
+    keyPrefixHint: 'sk-...',
+    keyPlaceholder: 'sk-...',
+    authHeader: 'bearer',
+    wireFormat: 'openai_responses',
+    privacyNote: 'Use a restricted personal key on a trusted device. Sent only to api.openai.com in Authorization header and kept only in memory for this tab.',
+    billingNote: 'Uses your paid OpenAI API balance (separate from ChatGPT subscriptions).',
+    leaderModels: [
+      { slug: 'gpt-5.4-mini', display_name: 'GPT-5.4 Mini (Strategic)', tier: 'both', inputUsdPer1M: 0.40, outputUsdPer1M: 1.60 },
+      { slug: 'gpt-4.1', display_name: 'GPT-4.1 (Deep Leader)', tier: 'leader', inputUsdPer1M: 2.00, outputUsdPer1M: 8.00 },
+      { slug: 'gpt-4o', display_name: 'GPT-4o', tier: 'leader', inputUsdPer1M: 2.50, outputUsdPer1M: 10.00 },
+      { slug: 'gpt-4o-mini', display_name: 'GPT-4o Mini', tier: 'both', inputUsdPer1M: 0.15, outputUsdPer1M: 0.60 },
+    ],
+    crewModels: [
+      { slug: 'gpt-4o-mini', display_name: 'GPT-4o Mini (Fast Crew)', tier: 'both', inputUsdPer1M: 0.15, outputUsdPer1M: 0.60 },
+      { slug: 'gpt-5.4-nano', display_name: 'GPT-5.4 Nano (Ultra-Light)', tier: 'crew', inputUsdPer1M: 0.10, outputUsdPer1M: 0.40 },
+      { slug: 'gpt-4.1-mini', display_name: 'GPT-4.1 Mini', tier: 'crew', inputUsdPer1M: 0.40, outputUsdPer1M: 1.60 },
+    ],
+    defaultLeader: 'gpt-5.4-mini',
+    defaultCrew: 'gpt-4o-mini',
+  },
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini',
+    shortLabel: 'Gemini',
+    defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
+    officialHost: 'generativelanguage.googleapis.com',
+    requiresKey: true,
+    allowsCustomEndpoint: false,
+    keyPrefixHint: 'AIza...',
+    keyPlaceholder: 'AIza...',
+    authHeader: 'x-goog-api-key',
+    wireFormat: 'gemini_generate',
+    privacyNote: 'Sent only to generativelanguage.googleapis.com via x-goog-api-key header (never in the URL). Kept only in tab memory until disconnected or reloaded.',
+    billingNote: 'Uses your Google AI Studio / Gemini API quota (separate from consumer Gemini plans).',
+    leaderModels: [
+      { slug: 'gemini-2.5-pro', display_name: 'Gemini 2.5 Pro (Strategic)', tier: 'leader', inputUsdPer1M: 1.25, outputUsdPer1M: 10.00 },
+      { slug: 'gemini-2.5-flash', display_name: 'Gemini 2.5 Flash (Balanced)', tier: 'both', inputUsdPer1M: 0.30, outputUsdPer1M: 2.50 },
+    ],
+    crewModels: [
+      { slug: 'gemini-2.5-flash', display_name: 'Gemini 2.5 Flash', tier: 'both', inputUsdPer1M: 0.30, outputUsdPer1M: 2.50 },
+      { slug: 'gemini-2.5-flash-lite', display_name: 'Gemini 2.5 Flash-Lite (Fast Crew)', tier: 'crew', inputUsdPer1M: 0.10, outputUsdPer1M: 0.40 },
+    ],
+    defaultLeader: 'gemini-2.5-pro',
+    defaultCrew: 'gemini-2.5-flash-lite',
+  },
+  anthropic: {
+    id: 'anthropic',
+    label: 'Anthropic',
+    shortLabel: 'Anthropic',
+    defaultEndpoint: 'https://api.anthropic.com/v1/messages',
+    officialHost: 'api.anthropic.com',
+    requiresKey: true,
+    allowsCustomEndpoint: false,
+    keyPrefixHint: 'sk-ant-...',
+    keyPlaceholder: 'sk-ant-...',
+    authHeader: 'x-api-key',
+    wireFormat: 'anthropic_messages',
+    privacyNote: 'Sent only to api.anthropic.com via x-api-key header. Kept only in tab memory and never saved to colony exports or logs.',
+    billingNote: 'Uses your Anthropic Console API credit (separate from Claude Pro/Max consumer plans).',
+    leaderModels: [
+      { slug: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5 (Strategic)', tier: 'leader', inputUsdPer1M: 3.00, outputUsdPer1M: 15.00 },
+      { slug: 'claude-3-7-sonnet-20250219', display_name: 'Claude 3.7 Sonnet', tier: 'leader', inputUsdPer1M: 3.00, outputUsdPer1M: 15.00 },
+    ],
+    crewModels: [
+      { slug: 'claude-haiku-4-5', display_name: 'Claude Haiku 4.5 (Fast Crew)', tier: 'crew', inputUsdPer1M: 0.80, outputUsdPer1M: 4.00 },
+      { slug: 'claude-3-5-haiku-20241022', display_name: 'Claude 3.5 Haiku', tier: 'crew', inputUsdPer1M: 0.80, outputUsdPer1M: 4.00 },
+    ],
+    defaultLeader: 'claude-sonnet-4-5',
+    defaultCrew: 'claude-haiku-4-5',
+  },
+  custom_bridge: {
+    id: 'custom_bridge',
+    label: 'Local / Subscription Bridge',
+    shortLabel: 'Bridge',
+    defaultEndpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+    requiresKey: false,
+    allowsCustomEndpoint: true,
+    keyPrefixHint: 'Optional bearer token',
+    keyPlaceholder: 'Optional bridge bearer token',
+    authHeader: 'bearer',
+    wireFormat: 'openai_chat',
+    privacyNote: 'Connects only to HTTPS endpoints or localhost/127.0.0.1 bridges. Private LAN, cloud metadata, and non-HTTP schemes are blocked.',
+    billingNote: 'Uses your own local model runner (Ollama / LM Studio) or OpenAI-compatible subscription bridge.',
+    leaderModels: [
+      { slug: 'bridge-leader-auto', display_name: 'Bridge Leader (Auto)', tier: 'leader', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'qwen2.5:14b', display_name: 'Qwen 2.5 14B (Local)', tier: 'leader', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'llama3.3:8b', display_name: 'Llama 3.3 8B (Local)', tier: 'both', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'gpt-4o-mini', display_name: 'GPT-4o Mini (Bridge)', tier: 'both', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+    ],
+    crewModels: [
+      { slug: 'bridge-crew-fast', display_name: 'Bridge Crew (Fast)', tier: 'crew', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'qwen2.5:7b', display_name: 'Qwen 2.5 7B (Local)', tier: 'crew', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'llama3.2:3b', display_name: 'Llama 3.2 3B (Local)', tier: 'crew', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+      { slug: 'gpt-4o-mini', display_name: 'GPT-4o Mini (Bridge)', tier: 'both', inputUsdPer1M: 0, outputUsdPer1M: 0 },
+    ],
+    defaultLeader: 'bridge-leader-auto',
+    defaultCrew: 'bridge-crew-fast',
+  },
+};
+
+export type CouncilFeedStatus = 'applied' | 'rejected' | 'fallback';
+
+export interface CouncilFeedEntry {
+  id: string;
+  at: number;
+  role: 'leader' | 'crew';
+  provider: CouncilProviderId | 'local';
+  model: string;
+  proposal: string;
+  status: CouncilFeedStatus;
+  reason: string;
+  estTokens: number;
+}
+
+export interface CouncilDecisionMeta {
+  provider: CouncilProviderId | 'local';
+  leaderModel: string;
+  leaderTokens?: number;
+  crewModel?: string;
+  crewTokens?: number;
+  crewReason?: string;
+  crewFallback?: boolean;
+  secrets?: string[];
+}
+
+export const COUNCIL_FEED_MAX = 12;
+
+// Transient ring buffer stored off GameState so it NEVER bloats saves or chronicles.
+const councilFeeds = new WeakMap<GameState, CouncilFeedEntry[]>();
+let councilFeedSeq = 0;
+
+/** Scrub control characters, bidi overrides, and any API key/token fragments. */
+export function sanitizeCouncilText(raw: string, maxLen = 140, extraSecrets?: string[]): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ');
+  if (extraSecrets) {
+    for (const secret of extraSecrets) {
+      const trimmed = typeof secret === 'string' ? secret.trim() : '';
+      if (trimmed.length >= 6 && text.includes(trimmed)) {
+        text = text.split(trimmed).join('[redacted-key]');
+      }
+    }
+  }
+  text = text
+    .replace(/\bsk-(?:proj-|ant-|svcacct-)?[a-zA-Z0-9_-]{8,}\b/gi, '[redacted-key]')
+    .replace(/\bAIza[0-9A-Za-z_-]{12,}\b/g, '[redacted-key]')
+    .replace(/\bBearer\s+[a-zA-Z0-9._-]{8,}\b/gi, 'Bearer [redacted]')
+    .replace(/\b(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|secret[_-]?key)\s*[:=]\s*[^\s,;]{6,}/gi, '[redacted-secret]');
+  return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+export function recordCouncilFeed(
+  s: GameState,
+  entry: Omit<CouncilFeedEntry, 'id' | 'at'> & { at?: number },
+  extraSecrets?: string[],
+): CouncilFeedEntry {
+  const safeModel = sanitizeCouncilText(entry.model || 'unknown', 64, extraSecrets) || 'unknown';
+  const safeProposal = sanitizeCouncilText(entry.proposal || 'unknown', 80, extraSecrets) || 'unknown';
+  const safeReason = sanitizeCouncilText(entry.reason || '', 160, extraSecrets) || 'Validated by local rules.';
+  const record: CouncilFeedEntry = {
+    id: `cf-${++councilFeedSeq}`,
+    at: typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Math.round(s.gameTime * 10) / 10,
+    role: entry.role === 'crew' ? 'crew' : 'leader',
+    provider: entry.provider,
+    model: safeModel,
+    proposal: safeProposal,
+    status: entry.status,
+    reason: safeReason,
+    estTokens: bounded(entry.estTokens, 100000, 0),
+  };
+  const existing = councilFeeds.get(s) ?? [];
+  const next = existing.length >= COUNCIL_FEED_MAX
+    ? [...existing.slice(-(COUNCIL_FEED_MAX - 1)), record]
+    : [...existing, record];
+  councilFeeds.set(s, next);
+  return { ...record };
+}
+
+/** Return a defensive copy of up to 12 transient council decisions (never stored in saves). */
+export function getCouncilFeed(s: GameState): CouncilFeedEntry[] {
+  const existing = councilFeeds.get(s);
+  return existing ? existing.map(item => ({ ...item })) : [];
+}
+
+export function clearCouncilFeed(s: GameState): void {
+  councilFeeds.delete(s);
+}
+
+export function validCouncilModel(provider: CouncilProviderId, id: unknown): id is string {
+  if (typeof id !== 'string' || id.length < 2 || id.length > 64) return false;
+  if (id === 'local' || /[\s\\/?#<>'"]|\.\.|https?:/i.test(id)) return false;
+  if (/(?:image|audio|realtime|whisper|tts|embed|moderation|dall-e|sora)/i.test(id)) return false;
+  switch (provider) {
+    case 'openai':
+      return /^gpt-(?:4o|4\.1|[56](?:\.\d{1,2})?)(?:-(?:nano|mini|luna|sol|astra))?(?:-\d{4}-\d{2}-\d{2})?$/.test(id);
+    case 'gemini':
+      return /^gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash|flash-lite)(?:-[a-z0-9.-]+)?$/.test(id);
+    case 'anthropic':
+      return /^claude-(?:(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)?|3(?:-[57])?-(?:opus|sonnet|haiku)(?:-\d{8})?)$/.test(id);
+    case 'custom_bridge':
+      return /^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,63}$/.test(id);
+  }
+}
+
+export type CouncilEndpointValidation =
+  | { ok: true; url: string; isLocalBridge: boolean }
+  | { ok: false; error: string };
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (LOOPBACK_HOSTS.has(host)) return false; // Handled explicitly as loopback bridge
+  // Block single-number / hex / octal IP bypasses (e.g. 2130706433, 0x7f000001)
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+  // Block IPv4 private, link-local, metadata, CGNAT, and zero ranges
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    // Block non-canonical leading-zero octets (octal SSRF)
+    if (ipv4.slice(1).some(part => part.length > 1 && part.startsWith('0'))) return true;
+    return false;
+  }
+  // Block bracketed IPv6 private/link-local/mapped addresses
+  if (host.startsWith('[') || host.includes(':')) {
+    const clean = host.replace(/^\[|\]$/g, '');
+    if (clean === '::1') return false;
+    if (/^(?:::|::ffff:|fe[89ab]|fc|fd)/i.test(clean)) return true;
+    return true;
+  }
+  // Block cloud metadata & internal DNS suffixes
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  // Require at least one dot for non-loopback public hostnames
+  return !host.includes('.');
+}
+
+/** Validate provider endpoint: HTTPS public host or localhost bridge only; blocks SSRF/credentials/query keys. */
+export function validateCouncilEndpoint(rawUrl: string, provider?: CouncilProviderId): CouncilEndpointValidation {
+  if (typeof rawUrl !== 'string') return { ok: false, error: 'Endpoint URL is required.' };
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 256 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { ok: false, error: 'Enter a valid endpoint URL without spaces or control characters.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Endpoint URL could not be parsed.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Embedded credentials in endpoint URLs are not allowed.' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'Query strings and URL fragments are blocked to prevent API key leaks.' };
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'https:' && proto !== 'http:') {
+    return { ok: false, error: 'Only HTTPS endpoints or localhost HTTP bridges are allowed.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  if (proto === 'http:' && !isLoopback) {
+    return { ok: false, error: 'Plaintext HTTP is only allowed for localhost or 127.0.0.1 bridges. Use HTTPS.' };
+  }
+  if (!isLoopback && isPrivateOrBlockedHost(host)) {
+    return { ok: false, error: 'Private network, LAN, and cloud metadata endpoints are blocked.' };
+  }
+  if (provider && provider !== 'custom_bridge') {
+    const expectedHost = PROVIDER_PRESETS[provider]?.officialHost;
+    if (proto !== 'https:' || host !== expectedHost) {
+      return { ok: false, error: `${PROVIDER_PRESETS[provider].label} must use official HTTPS host ${expectedHost}.` };
+    }
+  }
+  return { ok: true, url: parsed.href.replace(/\/$/, ''), isLocalBridge: isLoopback };
+}
+
+export type CouncilCallLimit = number | 'unlimited';
+export const DEFAULT_COUNCIL_CALL_LIMIT = 6;
+export const COUNCIL_CALL_LIMIT_PRESETS: readonly CouncilCallLimit[] = [6, 25, 100, 'unlimited'];
+
+/** Normalize user-configured session call budget. Omitted defaults to 6; any positive integer or 'unlimited' is honored with zero artificial ceiling. */
+export function normalizeCouncilCallLimit(
+  raw: unknown,
+  fallback: CouncilCallLimit = DEFAULT_COUNCIL_CALL_LIMIT,
+): CouncilCallLimit {
+  if (raw === 'unlimited' || raw === Infinity) return 'unlimited';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === 'unlimited' || trimmed === 'inf' || trimmed === 'infinity') return 'unlimited';
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+    }
+    return fallback;
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
+  return fallback;
+}
+
+export function isCallLimitReached(used: number, callLimit: CouncilCallLimit): boolean {
+  if (callLimit === 'unlimited') return false;
+  return used >= callLimit;
+}
+
+export interface CouncilCostEstimate {
+  provider: CouncilProviderId;
+  leaderModel: string;
+  crewModel: string;
+  callsPerDecision: 1 | 2;
+  callLimit: CouncilCallLimit;
+  sessionCap: CouncilCallLimit;
+  estInputTokensPerDecision: number;
+  estOutputTokensPerDecision: number;
+  estTokensPerDecision: number;
+  estUsdPerDecision: number;
+  estMaxSessionUsd: number | null;
+  isLocalFree: boolean;
+}
+
+export function estimateSingleCallTokens(role: 'leader' | 'crew', count = 2): number {
+  const clamped = bounded(count, 12, 1);
+  if (role === 'leader') return 220 + clamped * 22 + 55;
+  return 170 + clamped * 18 + 45;
+}
+
+function lookupModelRates(provider: CouncilProviderId, slug: string): { inputUsdPer1M: number; outputUsdPer1M: number } {
+  const preset = PROVIDER_PRESETS[provider];
+  const all = [...preset.leaderModels, ...preset.crewModels];
+  const exact = all.find(m => m.slug === slug);
+  if (exact) return { inputUsdPer1M: exact.inputUsdPer1M, outputUsdPer1M: exact.outputUsdPer1M };
+  if (provider === 'custom_bridge') return { inputUsdPer1M: 0, outputUsdPer1M: 0 };
+  if (provider === 'gemini') return { inputUsdPer1M: 0.30, outputUsdPer1M: 2.50 };
+  if (provider === 'anthropic') return { inputUsdPer1M: 1.50, outputUsdPer1M: 7.50 };
+  return { inputUsdPer1M: 0.40, outputUsdPer1M: 1.60 };
+}
+
+export function estimateCouncilCallCost(opts: {
+  provider: CouncilProviderId;
+  leaderModel: string;
+  crewModel?: string;
+  callLimit?: CouncilCallLimit;
+  sessionCap?: CouncilCallLimit;
+  optionCount?: number;
+  crewCandidateCount?: number;
+}): CouncilCostEstimate {
+  const callLimit = normalizeCouncilCallLimit(opts.callLimit ?? opts.sessionCap, DEFAULT_COUNCIL_CALL_LIMIT);
+  const optionCount = bounded(opts.optionCount ?? 3, 6, 2);
+  const crewCandidateCount = bounded(opts.crewCandidateCount ?? 2, 6, 1);
+  const crewModel = opts.crewModel && opts.crewModel !== 'local' ? opts.crewModel : 'local';
+  const callsPerDecision: 1 | 2 = crewModel === 'local' ? 1 : 2;
+
+  const leaderIn = 220 + optionCount * 22;
+  const leaderOut = 55;
+  const crewIn = callsPerDecision === 2 ? 170 + crewCandidateCount * 18 : 0;
+  const crewOut = callsPerDecision === 2 ? 45 : 0;
+
+  const leaderRates = lookupModelRates(opts.provider, opts.leaderModel);
+  const crewRates = callsPerDecision === 2 ? lookupModelRates(opts.provider, crewModel) : { inputUsdPer1M: 0, outputUsdPer1M: 0 };
+
+  const leaderUsd = (leaderIn * leaderRates.inputUsdPer1M + leaderOut * leaderRates.outputUsdPer1M) / 1_000_000;
+  const crewUsd = callsPerDecision === 2
+    ? (crewIn * crewRates.inputUsdPer1M + crewOut * crewRates.outputUsdPer1M) / 1_000_000
+    : 0;
+
+  const estUsdPerDecision = Number((leaderUsd + crewUsd).toFixed(6));
+  let estMaxSessionUsd: number | null = null;
+  if (callLimit !== 'unlimited') {
+    const fullRounds = callsPerDecision === 2 ? Math.floor(callLimit / 2) : callLimit;
+    const remLeader = callsPerDecision === 2 ? callLimit % 2 : 0;
+    estMaxSessionUsd = Number((fullRounds * (leaderUsd + crewUsd) + remLeader * leaderUsd).toFixed(6));
+  }
+
+  return {
+    provider: opts.provider,
+    leaderModel: opts.leaderModel,
+    crewModel,
+    callsPerDecision,
+    callLimit,
+    sessionCap: callLimit,
+    estInputTokensPerDecision: leaderIn + crewIn,
+    estOutputTokensPerDecision: leaderOut + crewOut,
+    estTokensPerDecision: leaderIn + leaderOut + crewIn + crewOut,
+    estUsdPerDecision,
+    estMaxSessionUsd,
+    isLocalFree: opts.provider === 'custom_bridge' && estUsdPerDecision === 0,
+  };
+}
+
+export interface CouncilInferenceRequest {
+  provider: CouncilProviderId;
+  role: 'leader' | 'crew';
+  model: string;
+  instructions: string;
+  prompt: string;
+  choiceCount: number;
+}
+
+export type CouncilInfer = (req: CouncilInferenceRequest, signal?: AbortSignal) => Promise<string>;
+
+export interface CouncilVoteResult {
+  choice: number;
+  reason: string;
+  worker?: number;
+  workerReason?: string;
+  memberFailed?: boolean;
+  used: 1 | 2;
+  leaderTokens: number;
+  crewTokens: number;
+}
+
+class CouncilError extends Error {
+  constructor(message: string, readonly status = 0) {
+    super(message);
+  }
+}
+
+function isPlainObject(x: unknown): x is Record<string, unknown> {
+  return x != null && typeof x === 'object' && !Array.isArray(x);
+}
+
+function parseStrictCouncilVote(raw: string, count: number, secretToBlock?: string): { choice: number; reason: string } {
+  if (typeof raw !== 'string' || raw.length > 800) {
+    throw new CouncilError('No usable suggestion received. Local AI continues.', 502);
+  }
+  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new CouncilError('Malformed council JSON rejected. Local AI continues.', 502);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new CouncilError('Unexpected council payload rejected. Local AI continues.', 502);
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== 2 || !keys.includes('choice') || !keys.includes('reason')) {
+    throw new CouncilError('Unexpected fields in council reply rejected. Local AI continues.', 502);
+  }
+  const choice = parsed.choice;
+  const reason = parsed.reason;
+  if (!Number.isSafeInteger(choice) || (choice as number) < 0 || (choice as number) >= count) {
+    throw new CouncilError('Out-of-range council choice rejected. Local AI continues.', 502);
+  }
+  if (
+    typeof reason !== 'string' ||
+    reason.trim().length < 4 ||
+    reason.length > 160 ||
+    /[<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|https?:|www\.|\bsk-[\w-]{8,}|\bAIza[0-9A-Za-z_-]{12,}/i.test(reason) ||
+    (secretToBlock && secretToBlock.length >= 6 && reason.includes(secretToBlock))
+  ) {
+    throw new CouncilError('Unsafe council reason rejected. Local AI continues.', 502);
+  }
+  return { choice: choice as number, reason: reason.trim() };
+}
+
+/** Provider-agnostic Leader -> Crew council orchestrator with strict anonymous brief snapshot and vote validation. */
+export async function requestCouncilAdvice(
+  config: {
+    provider: CouncilProviderId;
+    leaderModel: string;
+    crewModel?: string;
+    planning?: boolean;
+    secretToBlock?: string;
+  },
+  brief: Brief,
+  crewOptions: Profile[][] | undefined,
+  infer: CouncilInfer,
+  signal?: AbortSignal,
+  reserve?: () => boolean,
+): Promise<CouncilVoteResult> {
+  if (!validCouncilModel(config.provider, config.leaderModel)) {
+    throw new CouncilError('Selected leader model is not valid for this provider.', 422);
+  }
+  const useCrew = Boolean(config.crewModel && config.crewModel !== 'local');
+  if (useCrew && !validCouncilModel(config.provider, config.crewModel)) {
+    throw new CouncilError('Selected crew model is not valid for this provider.', 422);
+  }
+  if (!Array.isArray(brief.options) || brief.options.length < 2) {
+    throw new CouncilError('At least two safe job options are required.', 422);
+  }
+  // Snapshot only anonymous scalar fields — never names, pawn IDs, or save state.
+  const safeBrief = {
+    day: bounded(brief.day),
+    crew: bounded(brief.crew, 9999, 1),
+    meals: bounded(brief.meals),
+    raw: bounded(brief.raw),
+    wood: bounded(brief.wood),
+    steel: bounded(brief.steel),
+    ...(config.planning ? { planning: true } : {}),
+    options: brief.options.map(o => ({
+      job: o.job,
+      skill: bounded(o.skill, 20),
+      priority: bounded(o.priority, 4, 1),
+      count: bounded(o.count, 9999, 1),
+    })),
+  };
+  const safeCrew = crewOptions?.map(row =>
+    row.slice(0, 6).map(p => ({
+      skill: bounded(p.skill, 20),
+      priority: bounded(p.priority, 4, 1),
+      rest: bounded(p.rest, 100),
+      food: bounded(p.food, 100),
+    })),
+  );
+
+  if (signal?.aborted) {
+    const err = new CouncilError('Request cancelled.', 0);
+    err.name = 'AbortError';
+    throw err;
+  }
+  if (reserve && !reserve()) {
+    throw new CouncilError('Council request limit reached.', 429);
+  }
+
+  const leaderInstructions =
+    (config.planning
+      ? 'Set a standing colony work priority for the next shifts. Count is relative demand, 1 is maintenance only. Protect food, shelter and scarce materials.'
+      : 'Choose one routine job for a survival colony. Protect two meals per person. Two raw food make a meal. Priority 1 is highest. Count means available work.') +
+    ' Return JSON only: {"choice":0,"reason":"short English reason"}. Use a zero-based options index under 100 chars. No links or commands.';
+  const leaderRaw = await infer(
+    {
+      provider: config.provider,
+      role: 'leader',
+      model: config.leaderModel,
+      instructions: leaderInstructions,
+      prompt: JSON.stringify(safeBrief),
+      choiceCount: safeBrief.options.length,
+    },
+    signal,
+  );
+  if (signal?.aborted) {
+    const err = new CouncilError('Request cancelled.', 0);
+    err.name = 'AbortError';
+    throw err;
+  }
+  const leaderVote = parseStrictCouncilVote(leaderRaw, safeBrief.options.length, config.secretToBlock);
+  const leaderTokens = estimateSingleCallTokens('leader', safeBrief.options.length);
+
+  const candidates = safeCrew?.[leaderVote.choice];
+  if (!useCrew || !candidates || candidates.length < 2) {
+    return {
+      choice: leaderVote.choice,
+      reason: leaderVote.reason,
+      used: 1,
+      leaderTokens,
+      crewTokens: 0,
+    };
+  }
+
+  let used: 1 | 2 = 1;
+  try {
+    if (reserve && !reserve()) {
+      return {
+        choice: leaderVote.choice,
+        reason: leaderVote.reason,
+        memberFailed: true,
+        used: 1,
+        leaderTokens,
+        crewTokens: 0,
+      };
+    }
+    used = 2;
+    const crewInstructions =
+      'Choose one eligible worker for this job. Prefer skill (0-20), rest and food (0-100, higher is better).' +
+      ' Return JSON only: {"choice":0,"reason":"short English reason"}. Use a zero-based candidates index under 100 chars. No links or commands.';
+    const crewRaw = await infer(
+      {
+        provider: config.provider,
+        role: 'crew',
+        model: config.crewModel!,
+        instructions: crewInstructions,
+        prompt: JSON.stringify({ job: safeBrief.options[leaderVote.choice].job, candidates }),
+        choiceCount: candidates.length,
+      },
+      signal,
+    );
+    if (signal?.aborted) {
+      const err = new CouncilError('Request cancelled.', 0);
+      err.name = 'AbortError';
+      throw err;
+    }
+    const crewVote = parseStrictCouncilVote(crewRaw, candidates.length, config.secretToBlock);
+    return {
+      choice: leaderVote.choice,
+      reason: leaderVote.reason,
+      worker: crewVote.choice,
+      workerReason: crewVote.reason,
+      used,
+      leaderTokens,
+      crewTokens: estimateSingleCallTokens('crew', candidates.length),
+    };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+    return {
+      choice: leaderVote.choice,
+      reason: leaderVote.reason,
+      memberFailed: true,
+      used,
+      leaderTokens,
+      crewTokens: 0,
+    };
+  }
+}
+
+function providerHttpError(provider: CouncilProviderId, status: number): CouncilError {
+  const label = PROVIDER_PRESETS[provider].label;
+  switch (status) {
+    case 401: return new CouncilError(`${label} rejected this key. Check credentials or reconnect.`, 401);
+    case 403: return new CouncilError(`${label} denied access. Check key permissions and model access.`, 403);
+    case 400: case 404: return new CouncilError(`${label} model or endpoint is unavailable. Pick another listed model.`, status);
+    case 429: return new CouncilError(`${label} rate limit or credit cap reached. Local AI continues.`, 429);
+    case 0: return new CouncilError(`Cannot reach ${label}. Check connection, CORS, or local bridge status.`, 0);
+    default: return new CouncilError(`${label} is unavailable. Local AI continues.`, status);
+  }
+}
+
+/** Secure multi-provider HTTP transport for Gemini, Anthropic, and Custom OpenAI-Compatible / Subscription Bridge. */
+export async function requestProviderCouncil(
+  config: {
+    provider: CouncilProviderId;
+    endpoint?: string;
+    key?: string;
+    leaderModel: string;
+    crewModel?: string;
+    planning?: boolean;
+  },
+  brief: Brief,
+  crewOptions: Profile[][] | undefined,
+  signal?: AbortSignal,
+  reserve?: () => boolean,
+): Promise<CouncilVoteResult> {
+  const preset = PROVIDER_PRESETS[config.provider];
+  const endpointRaw = (config.endpoint || preset.defaultEndpoint).trim();
+  const validEp = validateCouncilEndpoint(endpointRaw, config.provider);
+  if (!validEp.ok) throw new CouncilError(validEp.error, 422);
+
+  const trimmedKey = (config.key ?? '').trim();
+  if (preset.requiresKey && (!trimmedKey || /[\r\n\s]/.test(trimmedKey) || trimmedKey.length < 8 || trimmedKey.length > 500)) {
+    throw new CouncilError(`Enter a valid ${preset.label} API key.`, 401);
+  }
+  if (!preset.requiresKey && trimmedKey && (/[\r\n\s]/.test(trimmedKey) || trimmedKey.length > 500)) {
+    throw new CouncilError('Invalid bridge bearer token format.', 401);
+  }
+
+  return requestCouncilAdvice(
+    {
+      provider: config.provider,
+      leaderModel: config.leaderModel,
+      crewModel: config.crewModel,
+      planning: config.planning,
+      secretToBlock: trimmedKey || undefined,
+    },
+    brief,
+    crewOptions,
+    async (req, reqSignal) => {
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      reqSignal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(onAbort, 25000);
+      try {
+        let url = validEp.url;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        let body: object;
+
+        if (config.provider === 'gemini') {
+          url = `${validEp.url}/${encodeURIComponent(req.model)}:generateContent`;
+          headers['x-goog-api-key'] = trimmedKey;
+          body = {
+            systemInstruction: { parts: [{ text: req.instructions }] },
+            contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              maxOutputTokens: 256,
+              temperature: 0.2,
+            },
+          };
+        } else if (config.provider === 'anthropic') {
+          headers['x-api-key'] = trimmedKey;
+          headers['anthropic-version'] = '2023-06-01';
+          headers['anthropic-dangerous-direct-browser-access'] = 'true';
+          body = {
+            model: req.model,
+            max_tokens: 256,
+            system: req.instructions,
+            messages: [{ role: 'user', content: req.prompt }],
+          };
+        } else if (config.provider === 'openai') {
+          headers['Authorization'] = `Bearer ${trimmedKey}`;
+          body = {
+            model: req.model,
+            instructions: req.instructions,
+            input: req.prompt,
+            store: false,
+            max_output_tokens: 256,
+          };
+        } else {
+          // custom_bridge (OpenAI-compatible /v1/chat/completions)
+          if (trimmedKey) headers['Authorization'] = `Bearer ${trimmedKey}`;
+          body = {
+            model: req.model,
+            max_tokens: 256,
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: req.instructions },
+              { role: 'user', content: req.prompt },
+            ],
+          };
+        }
+
+        const response = await fetch(url, {
+          method: 'POST',
+          mode: 'cors',
+          credentials: 'omit',
+          cache: 'no-store',
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw providerHttpError(config.provider, response.status);
+        if (Number(response.headers.get('content-length')) > 524288) {
+          throw new CouncilError('Oversized provider response rejected.', 502);
+        }
+        const rawText = await response.text();
+        if (rawText.length > 524288 || (trimmedKey.length >= 6 && rawText.includes(trimmedKey))) {
+          throw new CouncilError('Unsafe provider response rejected.', 502);
+        }
+        let data: unknown;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new CouncilError('Invalid JSON from provider.', 502);
+        }
+        if (!isPlainObject(data)) throw new CouncilError('Unexpected provider payload.', 502);
+
+        if (config.provider === 'gemini') {
+          const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+          const first = isPlainObject(candidates[0]) ? candidates[0] : null;
+          const content = first && isPlainObject(first.content) ? first.content : null;
+          const parts = content && Array.isArray(content.parts) ? content.parts : [];
+          const textPart = parts.find(p => isPlainObject(p) && typeof p.text === 'string');
+          if (!textPart || typeof textPart.text !== 'string') {
+            throw new CouncilError('Gemini returned no text decision.', 502);
+          }
+          return textPart.text;
+        }
+        if (config.provider === 'anthropic') {
+          const blocks = Array.isArray(data.content) ? data.content : [];
+          const textBlock = blocks.find(b => isPlainObject(b) && b.type === 'text' && typeof b.text === 'string');
+          if (!textBlock || typeof textBlock.text !== 'string') {
+            throw new CouncilError('Anthropic returned no text decision.', 502);
+          }
+          return textBlock.text;
+        }
+        if (config.provider === 'openai') {
+          const out = Array.isArray(data.output) ? data.output : [];
+          const msg = out.find((item: unknown) => isPlainObject(item) && item.type === 'message');
+          const content = msg && Array.isArray(msg.content) ? msg.content : [];
+          const part = content.find((c: unknown) => isPlainObject(c) && c.type === 'output_text' && typeof c.text === 'string');
+          if (!part || typeof part.text !== 'string') {
+            throw new CouncilError('OpenAI returned no text decision.', 502);
+          }
+          return part.text;
+        }
+        // custom_bridge (OpenAI-compatible chat completions or direct text field)
+        const choices = Array.isArray(data.choices) ? data.choices : [];
+        const firstChoice = isPlainObject(choices[0]) ? choices[0] : null;
+        const message = firstChoice && isPlainObject(firstChoice.message) ? firstChoice.message : null;
+        if (message && typeof message.content === 'string') return message.content;
+        if (typeof data.text === 'string') return data.text;
+        throw new CouncilError('Bridge returned no text decision.', 502);
+      } catch (error) {
+        if (reqSignal?.aborted) {
+          const err = new CouncilError('Request cancelled.', 0);
+          err.name = 'AbortError';
+          throw err;
+        }
+        if (controller.signal.aborted) {
+          throw new CouncilError(`${preset.label} took too long. Local AI continues.`, 408);
+        }
+        if (error instanceof CouncilError) throw error;
+        throw providerHttpError(config.provider, 0);
+      } finally {
+        clearTimeout(timer);
+        reqSignal?.removeEventListener('abort', onAbort);
+      }
+    },
+    signal,
+    reserve,
+  );
+}
+

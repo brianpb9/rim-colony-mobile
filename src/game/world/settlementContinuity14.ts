@@ -18,6 +18,8 @@ import type {
 } from '../types';
 import { pantryReport } from './pantryCare';
 import { getWorldDay, getWorldSeasonAndYear, syncWorldDay } from './worldCalendar';
+import { registerWorldStateSettlementFlipHook } from './geopoliticsLegacy17';
+import { registerLivingWorldDailyHook } from './livingWorld';
 
 // ============================================================================
 // v1.4.0 Settlement Continuity & World Planning Systems
@@ -3724,3 +3726,133 @@ export function restoreSettlementContinuity14(state: GameState, raw: unknown): S
   stateStore.set(state, restored);
   return restored;
 }
+
+// ============================================================================
+// Wave 8 (W8-E): Kenshi Dynamic World-State Settlement Continuity Bridge
+// ============================================================================
+
+export interface SettlementWorldStateFlipInput {
+  flagId: string;
+  headline: string;
+  newPolicy?: EdictId;
+  newLeaderName?: string;
+  moraleDelta?: number;
+  stockpileDelta?: Partial<Record<ResourceType, number>>;
+}
+
+export interface SettlementWorldStateFlipResult {
+  ok: boolean;
+  settlementId: string;
+  reason?: string;
+  summary?: DistantSettlementSummary;
+}
+
+/**
+ * Applies a cascading Kenshi world-state shift (e.g., regional warlord defeated,
+ * civic leader overthrown, or alliance treaty ratified) to a registered distant
+ * settlement while strictly preserving detail/summary checksum continuity.
+ */
+export function applyWorldStateFlipToSettlement(
+  state: GameState,
+  settlementId: string,
+  flip: SettlementWorldStateFlipInput
+): SettlementWorldStateFlipResult {
+  const cont = getSettlementContinuity14State(state);
+  const rec = cont.settlements[settlementId];
+  if (!rec) {
+    return { ok: false, settlementId, reason: 'settlement_not_found' };
+  }
+
+  const worldDay = syncWorldDay(state);
+  const { season } = getWorldSeasonAndYear(worldDay);
+
+  if (flip.newPolicy) {
+    rec.detail.policy = flip.newPolicy;
+  }
+
+  if (typeof flip.moraleDelta === 'number' && Number.isFinite(flip.moraleDelta)) {
+    rec.detail.morale = clamp(Math.round(rec.detail.morale + flip.moraleDelta), 0, 100);
+    for (const r of rec.detail.residents) {
+      if (!r.dead) {
+        r.mood = clamp(Math.round(r.mood + flip.moraleDelta * 0.5), 0, 100);
+      }
+    }
+  }
+
+  if (flip.stockpileDelta) {
+    for (const key of Object.keys(flip.stockpileDelta) as ResourceType[]) {
+      const delta = flip.stockpileDelta[key];
+      if (typeof delta === 'number' && Number.isFinite(delta)) {
+        rec.detail.stockpile[key] = Math.max(0, Math.round((rec.detail.stockpile[key] ?? 0) + delta));
+      }
+    }
+  }
+
+  if (flip.newLeaderName && flip.newLeaderName.trim()) {
+    const cleanName = flip.newLeaderName.trim();
+    const existingLeader = rec.detail.residents.find((r) => !r.dead && r.isLeader);
+    if (existingLeader) {
+      existingLeader.name = cleanName;
+      rec.detail.activeLeaderId = existingLeader.id;
+      rec.detail.activeLeaderName = cleanName;
+    } else {
+      const firstLiving = rec.detail.residents.find((r) => !r.dead);
+      if (firstLiving) {
+        firstLiving.isLeader = true;
+        firstLiving.name = cleanName;
+        rec.detail.activeLeaderId = firstLiving.id;
+        rec.detail.activeLeaderName = cleanName;
+      } else {
+        rec.detail.activeLeaderName = cleanName;
+      }
+    }
+  }
+
+  rec.summary.recentEvents.push({
+    id: nextId(cont, 'ev'),
+    worldDay,
+    season,
+    kind: 'leadership',
+    summary: `World Day ${worldDay} [${flip.flagId}]: ${flip.headline}`,
+  });
+
+  rec.detail.capturedWorldDay = Math.max(rec.detail.capturedWorldDay, worldDay);
+  rec.summary = rebuildSummaryFromDetail(
+    rec.detail,
+    rec.summary.lodMode,
+    Math.max(rec.summary.lastSimulatedWorldDay, worldDay),
+    rec.summary.lastVisitedWorldDay,
+    rec.summary.recentEvents,
+    cont.promises
+  );
+
+  return {
+    ok: true,
+    settlementId,
+    summary: { ...rec.summary, stockpile: cloneStockpile(rec.summary.stockpile) },
+  };
+}
+
+/**
+ * Guarded daily stepper wired into `stepLivingWorldDay`.
+ * Runs `stepDistantSettlementsOnSharedCalendar` ONLY when at least one distant
+ * settlement is registered for `state`, avoiding side effects on empty maps.
+ */
+export function stepRegisteredDistantSettlementsIfPresent(
+  state: GameState
+): { worldDay: number; simulatedSettlementIds: string[]; eventsGenerated: number; overduePromisesBroken: number } | null {
+  const cont = stateStore.get(state);
+  if (!cont) return null;
+  const hasDistant = Object.values(cont.settlements).some(
+    (rec) => rec.summary.lodMode === 'distant_summarized'
+  );
+  if (!hasDistant) return null;
+  return stepDistantSettlementsOnSharedCalendar(state);
+}
+
+registerWorldStateSettlementFlipHook(applyWorldStateFlipToSettlement);
+registerLivingWorldDailyHook('settlementContinuity14', (state) => {
+  stepRegisteredDistantSettlementsIfPresent(state);
+});
+
+

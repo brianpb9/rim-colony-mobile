@@ -6,6 +6,9 @@ export type RoomKind =
   | 'hospital'
   | 'bedroom'
   | 'barracks'
+  | 'tavern'
+  | 'cafe'
+  | 'entertainment'
   | 'kitchen'
   | 'dining'
   | 'lab'
@@ -50,6 +53,12 @@ export interface ColonyIndex {
   height: number;
   structureCounts: Partial<Record<StructureType, number>>;
   structureTiles: Partial<Record<StructureType, Tile[]>>;
+  workshopCount: number;
+  productionStationCount: number;
+  workshopTiles: Tile[];
+  entertainmentCount: number;
+  entertainmentTiles: Tile[];
+  socialVenueTiles: Tile[];
   blueprints: Tile[];
   damagedStructures: Tile[];
   designations: {
@@ -101,6 +110,7 @@ function getHeatRadius(st: StructureType): number {
   if (st === 'heater') return 7.5;
   if (st === 'campfire') return 6.2;
   if (st === 'torch') return 4.5;
+  if (st === 'hearth_cafe') return 4.2;
   if (st === 'stove') return 3.8;
   return 0;
 }
@@ -121,6 +131,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
   const h = state.height;
   const structureCounts: Partial<Record<StructureType, number>> = {};
   const structureTiles: Partial<Record<StructureType, Tile[]>> = {};
+  const workshopTiles: Tile[] = [];
+  const entertainmentTiles: Tile[] = [];
+  const socialVenueTiles: Tile[] = [];
+  let productionStationCount = 0;
   const blueprints: Tile[] = [];
   const damagedStructures: Tile[] = [];
   const designations = {
@@ -158,6 +172,24 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           structureTiles[st] = arr;
         }
         arr.push(t);
+        if (
+          st === 'forge' ||
+          st === 'mill' ||
+          st === 'loom' ||
+          st === 'sewing_table' ||
+          st === 'herb_bench'
+        ) {
+          productionStationCount++;
+          workshopTiles.push(t);
+        } else if (st === 'research_bench') {
+          workshopTiles.push(t);
+        }
+        if (st === 'tavern_bar' || st === 'hearth_cafe' || st === 'game_hall' || st === 'horseshoe_pin') {
+          entertainmentTiles.push(t);
+          socialVenueTiles.push(t);
+        } else if (st === 'table') {
+          socialVenueTiles.push(t);
+        }
         if (t.structure.hp < t.structure.maxHp * 0.96) {
           damagedStructures.push(t);
         }
@@ -175,7 +207,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           st === 'table' ||
           st === 'campfire' ||
           st === 'stove' ||
-          st === 'research_bench'
+          st === 'research_bench' ||
+          st === 'tavern_bar' ||
+          st === 'hearth_cafe' ||
+          st === 'game_hall'
         ) {
           sumX += x + 0.5;
           sumY += y + 0.5;
@@ -232,6 +267,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
       let prisonBeds = 0;
       let tables = 0;
       let horseshoePins = 0;
+      let tavernBars = 0;
+      let hearthCafes = 0;
+      let gameHalls = 0;
+      let productionStations = 0;
       let stoves = 0;
       let campfires = 0;
       let researchBenches = 0;
@@ -267,7 +306,25 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           else if (st === 'prison_bed') prisonBeds++;
           else if (st === 'table') tables++;
           else if (st === 'horseshoe_pin') horseshoePins++;
-          else if (st === 'stove') {
+          else if (st === 'tavern_bar') {
+            tavernBars++;
+            hasLight = true;
+          } else if (st === 'hearth_cafe') {
+            hearthCafes++;
+            hasLight = true;
+            hasHeat = true;
+          } else if (st === 'game_hall') {
+            gameHalls++;
+            hasLight = true;
+          } else if (
+            st === 'forge' ||
+            st === 'mill' ||
+            st === 'loom' ||
+            st === 'sewing_table' ||
+            st === 'herb_bench'
+          ) {
+            productionStations++;
+          } else if (st === 'stove') {
             stoves++;
             hasLight = true;
             hasHeat = true;
@@ -339,6 +396,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         else if (medBeds > 0) kind = 'hospital';
         else if (beds === 1) kind = 'bedroom';
         else if (beds >= 2) kind = 'barracks';
+        else if (tavernBars > 0) kind = 'tavern';
+        else if (hearthCafes > 0) kind = 'cafe';
+        else if (gameHalls > 0) kind = 'entertainment';
+        else if (productionStations > 0) kind = 'workshop';
         else if (stoves > 0 || (campfires > 0 && tables === 0)) kind = 'kitchen';
         else if (tables > 0 || horseshoePins > 0) kind = 'dining';
         else if (researchBenches > 0) kind = 'lab';
@@ -359,6 +420,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
                 floorRatio * 22 +
                 (hasLight ? 6 : 0) +
                 shelves * 6 +
+                tavernBars * 10 +
+                hearthCafes * 9 +
+                gameHalls * 9 +
+                productionStations * 3 +
                 masterworks * 14 -
                 filthCount * 8 -
                 Math.round((1 - cleanliness) * 14)
@@ -404,6 +469,12 @@ export function getColonyIndex(state: GameState): ColonyIndex {
     height: h,
     structureCounts,
     structureTiles,
+    workshopCount: workshopTiles.length,
+    productionStationCount,
+    workshopTiles,
+    entertainmentCount: entertainmentTiles.length,
+    entertainmentTiles,
+    socialVenueTiles,
     blueprints,
     damagedStructures,
     designations,

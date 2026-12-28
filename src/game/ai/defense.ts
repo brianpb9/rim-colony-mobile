@@ -8,6 +8,23 @@ import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
 import type {} from '../autoEquip';
 import { activeMedic, bloodSeconds, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
+import {
+  evaluateBattleScales,
+  evaluateCommanderStance,
+  recordEnemyScoutObservation,
+  type BattleScalesReadout,
+  type CardinalFlank,
+  type CommanderStance,
+  type CommanderStanceOrder,
+} from '../combat/tacticalMedicine17';
+
+export {
+  evaluateBattleScales,
+  evaluateCommanderStance,
+  type BattleScalesReadout,
+  type CommanderStance,
+  type CommanderStanceOrder,
+};
 
 export type Defense = {
   version: 1;
@@ -26,6 +43,8 @@ export type Defense = {
   alarm?: string;
   loan?: {id:string; previous:Pawn['weapon']};
   rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'|'smg'|'bow'}[];
+  commanderStance?: CommanderStance;
+  battleBalance?: number;
 };
 
 const threat = (p: Pawn) => (p.faction === 'raider' || p.faction === 'animal') &&
@@ -715,5 +734,121 @@ export function stepDefense(s: GameState) {
         (d.rifles?.length ? ' Rifles issued: '+d.rifles.length+'.' : borrower ? ' ' + borrower.name + ' borrowed a pistol.' :
           moved ? ' ' + moved + ' moving to cover.' : ' Holding position.')});
   }
+  const scales = evaluateBattleScales(s);
+  d.commanderStance = scales.commanderStance;
+  d.battleBalance = scales.balanceRatio;
   aid(s,d,defenders,enemies.length);
+}
+
+function detectHostileFlank(s: GameState, hostiles: Pawn[]): CardinalFlank {
+  const avgX = hostiles.reduce((sum, h) => sum + h.x, 0) / Math.max(1, hostiles.length);
+  const avgY = hostiles.reduce((sum, h) => sum + h.y, 0) / Math.max(1, hostiles.length);
+  const dx = avgX - s.width / 2;
+  const dy = avgY - s.height / 2;
+  return Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'E' : 'W') : dy >= 0 ? 'S' : 'N';
+}
+
+/**
+ * Going Medieval non-omniscient Raider Commander AI step.
+ * Evaluates Battle Scales + observed enemy faction memory to drive
+ * `probe`, `flank_push`, `siege_harass`, and `rout_retreat` stances,
+ * assign sapper breachers to weak wooden walls, and record escaped-scout intel.
+ */
+export function stepRaiderCommanderAI(
+  s: GameState,
+  options: {
+    applyRout?: boolean;
+    assignBreachers?: boolean;
+    recordScoutEscape?: boolean;
+  } = {}
+): CommanderStanceOrder | null {
+  const hostiles = s.pawns.filter(threat);
+  if (!hostiles.length) return null;
+
+  const scales = evaluateBattleScales(s);
+  const activeFlank = detectHostileFlank(s, hostiles);
+  const factionId = hostiles.find((h) => h.factionId)?.factionId ?? 'raiders';
+  const order = evaluateCommanderStance(s, { factionId, activeFlank, scales });
+
+  if (s.defense) {
+    s.defense.commanderStance = order.stance;
+    s.defense.battleBalance = scales.balanceRatio;
+  }
+
+  if (options.assignBreachers && order.assignBreachers) {
+    // Assign sapper/breacher raiders to nearest weak wooden wall/door within reasonable range
+    const breachers = hostiles.filter((h) => (h.raiderRole === 'sapper' || h.raiderRole === 'breacher') && !h.breachTarget);
+    if (breachers.length) {
+      const weakWalls: Array<{ x: number; y: number }> = [];
+      for (let y = 0; y < s.height; y++) {
+        for (let x = 0; x < s.width; x++) {
+          const st = s.tiles[y]?.[x]?.structure;
+          if (st && st.hp > 0 && (st.type === 'wood_wall' || st.type === 'door')) {
+            weakWalls.push({ x, y });
+          }
+        }
+      }
+      if (weakWalls.length) {
+        for (const b of breachers) {
+          let bestWall: { x: number; y: number } | null = null;
+          let bestDist = Infinity;
+          for (const w of weakWalls) {
+            const dist = Math.hypot(w.x + 0.5 - b.x, w.y + 0.5 - b.y);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestWall = w;
+            }
+          }
+          if (bestWall) b.breachTarget = bestWall;
+        }
+      }
+    }
+  }
+
+  if (options.applyRout && order.shouldRout) {
+    for (const h of hostiles) {
+      h.fleeing = true;
+    }
+    if (options.recordScoutEscape) {
+      // Only observe what active raiders actually encountered on their flank
+      let seenTurrets = 0;
+      let seenStone = 0;
+      let seenSandbags = 0;
+      for (const h of hostiles) {
+        const hx = Math.floor(h.x);
+        const hy = Math.floor(h.y);
+        for (let dy = -6; dy <= 6; dy++) {
+          for (let dx = -6; dx <= 6; dx++) {
+            const st = s.tiles[hy + dy]?.[hx + dx]?.structure;
+            if (!st || st.hp <= 0) continue;
+            if (st.type === 'turret' || st.type === 'mortar') seenTurrets += 1;
+            else if (st.type === 'stone_wall') seenStone += 1;
+            else if (st.type === 'sandbag') seenSandbags += 1;
+          }
+        }
+      }
+      const observedProfile =
+        seenTurrets >= 1
+          ? 'turret_nest'
+          : seenStone >= 4
+            ? 'stone_wall_ring'
+            : seenSandbags >= 3
+              ? 'sandbag_line'
+              : 'open_lane';
+      const losses = s.pawns.filter(
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && isAtCamp(p) && (p.dead || p.downed)
+      ).length;
+      recordEnemyScoutObservation(s, {
+        factionId,
+        flank: activeFlank,
+        observedProfile,
+        observedTurrets: Math.min(8, seenTurrets),
+        observedCoverScore: Math.min(1, scales.defender.coverScore / 100),
+        casualtiesSufferedHere: losses,
+        scoutEscaped: true,
+      });
+    }
+  }
+
+  return order;
 }

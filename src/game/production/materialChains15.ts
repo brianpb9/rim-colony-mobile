@@ -1,4 +1,5 @@
 import { findPath } from '../pathfinding';
+import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import type {
   BodyPartSlot,
   GameState,
@@ -6,6 +7,7 @@ import type {
   ResourceType,
   RoleType,
   SkillKey,
+  Tile,
 } from '../types';
 import { registerCraftedItem, type ItemQuality } from './itemLineage';
 
@@ -3869,4 +3871,398 @@ export function restoreMaterialChains15(
   const restored = deserializeMaterialChains15(raw);
   stateLedgers.set(state, restored);
   return restored;
+}
+
+// ============================================================================
+// Wave 8: CDDA Tool Qualities (HAMMER/CUT/SEW/FORGE/MEDICAL 1-3),
+// Kenshi/ONI Workshop Environment Modifiers & Passive Time-Based Stations
+// ============================================================================
+
+export type CddaToolQuality = 'HAMMER' | 'CUT' | 'SEW' | 'FORGE' | 'MEDICAL';
+export type ToolQualityTier = 0 | 1 | 2 | 3;
+
+export interface ColonyToolQualityEval {
+  quality: CddaToolQuality;
+  tier: ToolQualityTier;
+  source: string;
+  /** Baseline tier 1 = 1.0, tier 2 = 1.15, tier 3 = 1.30 (+15% per extra tier). */
+  speedMult: number;
+  /** Extra quality score bonus: tier 1 = 0, tier 2 = +6, tier 3 = +12. */
+  qualityBonus: number;
+}
+
+const TOOL_SPEC_CDDA_MAP: Record<ToolSpecId, Partial<Record<CddaToolQuality, ToolQualityTier>>> = {
+  stone_hand_axe: { CUT: 1, HAMMER: 1 },
+  iron_hatchet: { CUT: 2, HAMMER: 2 },
+  steel_carpenter_kit: { HAMMER: 3, CUT: 2, FORGE: 2 },
+  stone_pick: { HAMMER: 1 },
+  tempered_pickaxe: { HAMMER: 2, FORGE: 2 },
+  hunting_knife: { CUT: 2, SEW: 2 },
+};
+
+/**
+ * Resolve the highest available CDDA tool quality tier (1-3) for a given craft action
+ * from live forged colony tools, station equipment, pawn work gear, and tracked tool instances.
+ *
+ * Baseline (no forged tools / standard bench) returns tier 1 (speedMult=1.0, qualityBonus=0)
+ * so existing craft timings stay 100% deterministic when no upgraded tools exist yet.
+ */
+export function getColonyToolQuality(
+  state: GameState,
+  quality: CddaToolQuality,
+  pawn?: Pawn
+): ColonyToolQualityEval {
+  let tier: ToolQualityTier = 1;
+  let source = 'Improvised bench tools';
+
+  const upgrade = (nextTier: ToolQualityTier, nextSource: string) => {
+    if (nextTier > tier) {
+      tier = nextTier;
+      source = nextSource;
+    }
+  };
+
+  // 1. Check live forged workshop tools (productionQueue.tools / picks)
+  const pq = state.productionQueue;
+  if (pq) {
+    if ((pq.tools ?? 0) > 0) {
+      if (quality === 'HAMMER' || quality === 'FORGE' || quality === 'CUT') {
+        const hasMet = Boolean(state.research?.unlocked?.metallurgy);
+        upgrade(hasMet ? 3 : 2, hasMet ? 'Tempered steel carpenter kit' : 'Forged carpenter tools');
+      }
+    }
+    if ((pq.picks ?? 0) > 0 && (quality === 'HAMMER' || quality === 'FORGE')) {
+      upgrade(2, 'Tempered steel picks');
+    }
+  }
+
+  // 2. Check pawn's equipped workGear from wardrobe/autoIndustry
+  const gearKind = pawn?.workGear?.kind;
+  if (gearKind) {
+    if (gearKind === 'belt' && (quality === 'HAMMER' || quality === 'FORGE')) {
+      upgrade(2, 'Tool belt');
+    } else if (gearKind === 'apron' && (quality === 'SEW' || quality === 'CUT')) {
+      upgrade(2, 'Tailor apron');
+    } else if (gearKind === 'satchel' && quality === 'MEDICAL') {
+      upgrade(2, 'Medic satchel');
+    } else if (gearKind === 'gloves' && quality === 'CUT') {
+      upgrade(2, 'Field gloves');
+    }
+  }
+
+  // 3. Check colony benches & tech upgrades
+  const idx = getColonyIndex(state);
+  if (quality === 'FORGE' && (idx.structureCounts.forge ?? 0) > 0 && state.research?.unlocked?.metallurgy && (pq?.tools ?? 0) > 0) {
+    upgrade(3, 'Metallurgy smithy forge & tools');
+  }
+  if (quality === 'SEW' && (idx.structureCounts.sewing_table ?? 0) > 0 && state.research?.unlocked?.weaving && gearKind === 'apron') {
+    upgrade(3, 'Weaving table & artisan apron');
+  }
+  if (quality === 'MEDICAL' && (idx.structureCounts.herb_bench ?? 0) > 0 && state.research?.unlocked?.herbalism) {
+    upgrade(gearKind === 'satchel' ? 3 : 2, gearKind === 'satchel' ? 'Herbalist bench & medic satchel' : 'Herbalist apothecary bench');
+  }
+
+  // 4. Check physical ToolInstances registered in materialChains15 ledger
+  const ledger = stateLedgers.get(state);
+  if (ledger && ledger.gear.length > 0) {
+    for (const g of ledger.gear) {
+      if (g.category !== 'tool' || g.condition <= 0 || !g.toolSpecId) continue;
+      if (g.equippedByPawnId && pawn && g.equippedByPawnId !== pawn.id) continue;
+      const mapped = TOOL_SPEC_CDDA_MAP[g.toolSpecId]?.[quality];
+      if (mapped) {
+        const spec = TOOL_SPECS[g.toolSpecId];
+        upgrade(mapped, spec?.name ?? g.name);
+      }
+    }
+  }
+
+  const extraTiers = Math.max(0, tier - 1);
+  return {
+    quality,
+    tier,
+    source,
+    speedMult: Number((1 + extraTiers * 0.15).toFixed(3)),
+    qualityBonus: extraTiers * 6,
+  };
+}
+
+export type WorkshopBenchKind = 'forge' | 'mill' | 'herb_bench' | 'table' | 'sewing_table';
+
+export interface WorkshopEnvironmentEval {
+  lit: boolean;
+  enclosed: boolean;
+  clean: boolean;
+  forgeHeatC: number;
+  heatStrain: boolean;
+  speedMult: number;
+  roomQualityBonus: number;
+  darknessPenalty: number;
+  injuryPenalty: number;
+  summary: string;
+}
+
+const LIGHT_STRUCTURES = new Set(['torch', 'campfire', 'lamp', 'forge', 'stove', 'heater']);
+
+function approximateAmbientTemp(state: GameState): number {
+  const biomeBase = state.biome === 'tundra' ? -4 : state.biome === 'desert' ? 30 : 18;
+  const seasonDelta =
+    state.season === 'winter' ? -12 : state.season === 'summer' ? 8 : state.season === 'autumn' ? -2 : 0;
+  const hour = state.hour ?? 12;
+  const diurnal = Math.sin(((hour - 6) / 24) * Math.PI * 2) * 5;
+  return biomeBase + seasonDelta + diurnal;
+}
+
+/**
+ * Evaluate Kenshi/ONI workshop lighting, forge heat radiation, room cleanliness/synergy,
+ * and crafter limb/HP impairment for real crafting speed and output quality.
+ */
+export function evaluateWorkshopEnvironment(
+  state: GameState,
+  tile: Tile | undefined,
+  pawn?: Pawn,
+  benchKind?: WorkshopBenchKind
+): WorkshopEnvironmentEval {
+  const hour = state.hour ?? 12;
+  const isDaylight = hour >= 6 && hour < 20;
+  const enclosed = tile ? isTileEnclosed(state, tile.x, tile.y) : false;
+
+  // Check nearby light sources (radius 6 tiles) and coolers (radius 6 tiles)
+  let hasLightSource = benchKind === 'forge'; // active forge hearth glows
+  let hasCooler = false;
+  if (tile) {
+    const minY = Math.max(0, tile.y - 6);
+    const maxY = Math.min(state.height - 1, tile.y + 6);
+    const minX = Math.max(0, tile.x - 6);
+    const maxX = Math.min(state.width - 1, tile.x + 6);
+    for (let y = minY; y <= maxY; y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = minX; x <= maxX; x++) {
+        const st = row[x]?.structure;
+        if (!st || st.hp <= 0) continue;
+        if (LIGHT_STRUCTURES.has(st.type)) hasLightSource = true;
+        if (st.type === 'cooler') hasCooler = true;
+      }
+    }
+  }
+
+  // Daytime outdoors is naturally lit; indoors or night requires a light source.
+  const lit = hasLightSource || (!enclosed && isDaylight);
+  const filth = tile?.filth ?? 0;
+  const clean = filth <= 2;
+  const ambientC = approximateAmbientTemp(state);
+  const forgeHeatC = benchKind === 'forge' ? 8 : 0;
+  const effectiveTempC = ambientC + forgeHeatC;
+  const heatStrain = benchKind === 'forge' && effectiveTempC >= 36 && !hasCooler;
+
+  let speedMult = 1.0;
+  let roomQualityBonus = 0;
+  let darknessPenalty = 0;
+  let injuryPenalty = 0;
+  const notes: string[] = [];
+
+  if (!lit) {
+    speedMult *= 0.75;
+    darknessPenalty = 1;
+    notes.push('dim light (-25% speed, -1 quality)');
+  } else if (enclosed && clean) {
+    speedMult *= 1.12;
+    roomQualityBonus = 0.6;
+    notes.push('lit workshop (+12% speed, +quality)');
+  }
+
+  if (heatStrain) {
+    speedMult *= 0.9;
+    notes.push('unvented forge heat (-10% speed)');
+  } else if (benchKind === 'forge' && ambientC <= 8) {
+    notes.push('forge hearth warmth (+8°C)');
+  }
+
+  if (!clean) {
+    roomQualityBonus -= 0.35;
+    notes.push('dirty floor');
+  }
+
+  // Kenshi limb / arm / sight impairment check
+  if (pawn) {
+    const bp = pawn.bodyParts;
+    if (bp) {
+      const leftBad = bp.left_arm && (bp.left_arm.status === 'wounded' || bp.left_arm.status === 'critical' || bp.left_arm.hp <= bp.left_arm.maxHp * 0.5);
+      const rightBad = bp.right_arm && (bp.right_arm.status === 'wounded' || bp.right_arm.status === 'critical' || bp.right_arm.hp <= bp.right_arm.maxHp * 0.5);
+      if (leftBad) injuryPenalty += 0.55;
+      if (rightBad) injuryPenalty += 0.55;
+    } else if (pawn.maxHp > 0 && pawn.hp < pawn.maxHp * 0.7) {
+      injuryPenalty += 0.6;
+    }
+    if (injuryPenalty > 0) {
+      notes.push('injured crafter (-precision)');
+    }
+  }
+
+  return {
+    lit,
+    enclosed,
+    clean,
+    forgeHeatC,
+    heatStrain,
+    speedMult: Number(clamp(speedMult, 0.55, 1.35).toFixed(3)),
+    roomQualityBonus: Number(roomQualityBonus.toFixed(2)),
+    darknessPenalty,
+    injuryPenalty: Number(injuryPenalty.toFixed(2)),
+    summary: notes.length ? notes.join(' · ') : 'Standard daylight bench',
+  };
+}
+
+export type PassiveBatchKind =
+  | 'charcoal_kiln'
+  | 'steel_temper'
+  | 'hide_cure'
+  | 'flour_ferment'
+  | 'salt_cure';
+
+export interface PassiveBatchRecord {
+  id: string;
+  kind: PassiveBatchKind;
+  station: WorkshopBenchKind;
+  x: number;
+  y: number;
+  startedAt: number;
+  durationSec: number;
+  elapsedSec: number;
+  outputResource?: ResourceType;
+  outputExtended?: ExtendedMaterialKey;
+  outputAmount: number;
+}
+
+declare module '../types' {
+  interface GameState {
+    passiveBatches?: { serial: number; items: PassiveBatchRecord[] };
+  }
+}
+
+const PASSIVE_BATCH_SPECS: Record<
+  PassiveBatchKind,
+  {
+    station: WorkshopBenchKind;
+    durationSec: number;
+    cost: Partial<Record<ResourceType, number>>;
+    outputResource?: ResourceType;
+    outputExtended?: ExtendedMaterialKey;
+    outputAmount: number;
+  }
+> = {
+  charcoal_kiln: {
+    station: 'forge',
+    durationSec: 20,
+    cost: { wood: 4 },
+    outputExtended: 'charcoal_fuel',
+    outputAmount: 4,
+  },
+  steel_temper: {
+    station: 'forge',
+    durationSec: 25,
+    cost: { steel: 4, wood: 2 },
+    outputExtended: 'crucible_steel',
+    outputAmount: 2,
+  },
+  hide_cure: {
+    station: 'sewing_table',
+    durationSec: 22,
+    cost: { wood: 2 },
+    outputExtended: 'leather_deer',
+    outputAmount: 2,
+  },
+  flour_ferment: {
+    station: 'mill',
+    durationSec: 18,
+    cost: { raw_food: 3 },
+    outputResource: 'meal',
+    outputAmount: 2,
+  },
+  salt_cure: {
+    station: 'mill',
+    durationSec: 24,
+    cost: { raw_food: 4 },
+    outputExtended: 'preserved_store',
+    outputAmount: 3,
+  },
+};
+
+export function listPassiveBatches(state: GameState): PassiveBatchRecord[] {
+  return Array.isArray(state.passiveBatches?.items) ? [...state.passiveBatches!.items] : [];
+}
+
+export function startPassiveBatch(
+  state: GameState,
+  kind: PassiveBatchKind,
+  coords?: { x: number; y: number }
+): { ok: boolean; batch?: PassiveBatchRecord; reason?: string } {
+  const spec = PASSIVE_BATCH_SPECS[kind];
+  const idx = getColonyIndex(state);
+  const stationTile =
+    (coords && state.tiles[coords.y]?.[coords.x]?.structure?.type === spec.station
+      ? state.tiles[coords.y][coords.x]
+      : (idx.structureTiles[spec.station] ?? []).find((t) => t.structure && t.structure.hp > 0 && !t.fire));
+  if (!stationTile) {
+    return { ok: false, reason: `Requires a working ${spec.station}.` };
+  }
+  const existing = state.passiveBatches?.items ?? [];
+  if (existing.length >= 6) {
+    return { ok: false, reason: 'Passive station slots full.' };
+  }
+  if (existing.some((b) => b.x === stationTile.x && b.y === stationTile.y && b.kind === kind)) {
+    return { ok: false, reason: 'Batch already curing at this station.' };
+  }
+  for (const [res, amt] of Object.entries(spec.cost) as [ResourceType, number][]) {
+    if (cleanInt(state.resources[res], 0) < amt) {
+      return { ok: false, reason: `Need ${amt} ${res}.` };
+    }
+  }
+  for (const [res, amt] of Object.entries(spec.cost) as [ResourceType, number][]) {
+    state.resources[res] = cleanInt(state.resources[res], 0) - amt;
+  }
+  const book = (state.passiveBatches ??= { serial: 0, items: [] });
+  const batch: PassiveBatchRecord = {
+    id: `pb-${++book.serial}`,
+    kind,
+    station: spec.station,
+    x: stationTile.x,
+    y: stationTile.y,
+    startedAt: state.gameTime,
+    durationSec: spec.durationSec,
+    elapsedSec: 0,
+    ...(spec.outputResource ? { outputResource: spec.outputResource } : {}),
+    ...(spec.outputExtended ? { outputExtended: spec.outputExtended } : {}),
+    outputAmount: spec.outputAmount,
+  };
+  book.items.push(batch);
+  return { ok: true, batch };
+}
+
+export function stepPassiveBatches(state: GameState, dt: number): PassiveBatchRecord[] {
+  const book = state.passiveBatches;
+  if (!book || !Array.isArray(book.items) || book.items.length === 0 || !(dt > 0)) return [];
+  const completed: PassiveBatchRecord[] = [];
+  for (let i = book.items.length - 1; i >= 0; i--) {
+    const b = book.items[i];
+    const tile = state.tiles[b.y]?.[b.x];
+    if (!tile || tile.structure?.type !== b.station || tile.structure.hp <= 0 || tile.fire) {
+      continue;
+    }
+    b.elapsedSec = Number((b.elapsedSec + dt).toFixed(3));
+    if (b.elapsedSec >= b.durationSec) {
+      if (b.outputResource) {
+        state.resources[b.outputResource] = cleanInt(state.resources[b.outputResource], 0) + b.outputAmount;
+      }
+      if (b.outputExtended) {
+        addStock(state, b.outputExtended, b.outputAmount);
+      }
+      completed.push(b);
+      book.items.splice(i, 1);
+    }
+  }
+  if (book.items.length === 0) {
+    delete state.passiveBatches;
+  }
+  return completed;
 }

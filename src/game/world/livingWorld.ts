@@ -53,6 +53,34 @@ import {
   recordExpeditionSiteAction,
   stepWorldSiteEvolution,
 } from './expeditionLogistics';
+import {
+  admitLodgingGuest,
+  ensureDynamicHistfigsAndCorridors,
+  ensureGeopoliticsLegacy17,
+  getWorldStateMarketMultipliers,
+  recordEyewitnessIntel,
+  stepDynamicHistfigsDay,
+  stepLodgingGuestsDay,
+  triggerGuestReturn,
+  type LodgingGuest,
+} from './geopoliticsLegacy17';
+import { emitLiving } from '../ai/living';
+
+let livingWorldDailyHooks: Map<string, (state: GameState) => void> | undefined;
+
+/**
+ * Registers an idempotent daily world-step hook (e.g. distant settlements or
+ * livestock husbandry) without creating circular imports through `engine.ts`.
+ */
+export function registerLivingWorldDailyHook(
+  id: string,
+  hook: (state: GameState) => void
+): void {
+  if (!livingWorldDailyHooks) {
+    livingWorldDailyHooks = new Map<string, (state: GameState) => void>();
+  }
+  livingWorldDailyHooks.set(id, hook);
+}
 
 const MIN_MARKET_MULT = 0.82;
 const MAX_MARKET_MULT = 1.25;
@@ -858,6 +886,15 @@ export function stepLivingWorldDay(
   } else {
     headline = `Day ${state.day}: Clear skies across Drift-7. Coreworld caravan routes are steady.`;
   }
+  // Blend active Kenshi world-state price modifiers while strictly respecting [0.82, 1.25] spread bounds
+  const wsMarket = getWorldStateMarketMultipliers(state);
+  for (const k of ['wood', 'stone', 'meal', 'steel', 'medicine'] as const) {
+    const wsMult = wsMarket[k] ?? 1;
+    if (wsMult !== 1) {
+      const blended = (market[k] ?? 1) + (wsMult - 1);
+      market[k] = Number(Math.max(MIN_MARKET_MULT, Math.min(MAX_MARKET_MULT, blended)).toFixed(2));
+    }
+  }
   state.marketMultipliers = market;
   state.worldNews.unshift(headline);
   if (state.worldNews.length > 14) state.worldNews.length = 14;
@@ -867,6 +904,15 @@ export function stepLivingWorldDay(
 
   // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
   stepWorldSiteEvolution(state);
+
+  // Wave 8 (W8-E): Kenshi living histfigs, Clanfolk Inn & registered daily world hooks (distant settlements / husbandry)
+  stepDynamicHistfigsDay(state);
+  stepFrontierInnDay(state, pushAlertFn);
+  if (livingWorldDailyHooks) {
+    for (const hook of livingWorldDailyHooks.values()) {
+      hook(state);
+    }
+  }
 
   // Echo Colony friendly supply drop ONLY from thriving, living, allied Echo Colonies with real surplus!
   if (state.day % 3 === 0 && state.echoColonies && state.echoColonies.length > 0) {
@@ -2754,5 +2800,493 @@ export function runVault30SeedComparison(
     rows,
   };
 }
+
+// ============================================================================
+// Wave 8 (W8-E): Clanfolk Inn, Travellers & Seasonal Workers (Live Daily Loop)
+// ============================================================================
+
+export interface ColonyInnCapacity {
+  totalBeds: number;
+  residentCount: number;
+  activeGuests: number;
+  spareBeds: number;
+  spareMeals: number;
+  bedComfortScore: number; // 0..100
+  hasVacancy: boolean;
+}
+
+export interface FrontierInnDayResult {
+  capacity: ColonyInnCapacity;
+  arrivedGuest: LodgingGuest | null;
+  silverEarned: number;
+  workHoursGained: number;
+  seasonalHarvestBonus: number;
+  gossipSharedCount: number;
+  departedIds: string[];
+  returnedGuestEvents: Array<{ guestId: string; status: string }>;
+}
+
+const INN_GUEST_NAMES = [
+  'Bram Kell',
+  'Orla Fen',
+  'Dax Corwin',
+  'Soraia Vale',
+  'Hollis Reed',
+  'Yara Moss',
+  'Tamsin Crow',
+  'Niko Harrow',
+];
+
+const INN_GUEST_SKILLS = ['growing', 'construction', 'cooking', 'mining', 'medical'] as const;
+
+function innHash32(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * Pure read-only audit of colony lodging readiness (spare beds, meal cushion,
+ * and room comfort from built floors/lamps/heaters/tables).
+ */
+export function evaluateColonyInnCapacity(state: GameState): ColonyInnCapacity {
+  const residents = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
+  );
+  const mod = ensureGeopoliticsLegacy17(state);
+  const activeGuests = mod.lodgingGuests.filter((g) => g.status === 'staying').length;
+
+  let totalBeds = 0;
+  let comfortPoints = 45;
+  let hasTable = false;
+  let hasWarmth = false;
+  let pavedBedTiles = 0;
+
+  for (const row of state.tiles ?? []) {
+    for (const tile of row) {
+      const st = tile.structure?.type;
+      if (st === 'bed') {
+        totalBeds += 1;
+        if (tile.terrain === 'wood_floor' || tile.terrain === 'stone_floor') {
+          pavedBedTiles += 1;
+        }
+      } else if (st === 'table') {
+        hasTable = true;
+      } else if (st === 'heater' || st === 'campfire' || st === 'torch') {
+        hasWarmth = true;
+      }
+    }
+  }
+
+  if (pavedBedTiles > 0) comfortPoints += Math.min(20, pavedBedTiles * 5);
+  if (hasTable) comfortPoints += 12;
+  if (hasWarmth) comfortPoints += 10;
+  if ((state.resources.meal ?? 0) >= residents.length * 2 + 4) comfortPoints += 8;
+  const bedComfortScore = Math.max(25, Math.min(100, comfortPoints));
+
+  const residentMealReserve = (residents.length + 1) * 6;
+  const spareBeds = Math.max(0, totalBeds - residents.length - activeGuests);
+  const spareMeals = Math.max(0, (state.resources.meal ?? 0) - residentMealReserve);
+  const hasVacancy = spareBeds >= 1 && spareMeals >= 4;
+
+  return {
+    totalBeds,
+    residentCount: residents.length,
+    activeGuests,
+    spareBeds,
+    spareMeals,
+    bedComfortScore,
+    hasVacancy,
+  };
+}
+
+/**
+ * Admits a paying Clanfolk Traveller or Seasonal Worker when the colony has
+ * spare beds and surplus meals (honest fee + seasonal labor, zero free exploits).
+ */
+export function attractInnTraveller(
+  state: GameState,
+  options?: { force?: boolean; customName?: string }
+): LodgingGuest | null {
+  const cap = evaluateColonyInnCapacity(state);
+  if (!cap.hasVacancy && !options?.force) return null;
+  if (cap.spareBeds < 1) return null;
+
+  const mod = ensureGeopoliticsLegacy17(state);
+  const friendlyFactions = (state.factions ?? []).filter(
+    (f) => f.kind !== 'pirate' && f.goodwill >= -10
+  );
+  const originFaction =
+    friendlyFactions[
+      innHash32(`fac:${state.mapSeed ?? 1}:${state.day}:${mod.lodgingGuests.length}`) %
+        Math.max(1, friendlyFactions.length)
+    ];
+  const originFactionId: FactionId = originFaction?.id ?? 'outlander';
+
+  const h = innHash32(`guest:${state.mapSeed ?? 1}:${state.day}:${mod.lodgingGuests.length}`);
+  const guestName =
+    options?.customName?.trim() || INN_GUEST_NAMES[h % INN_GUEST_NAMES.length];
+  const skill = INN_GUEST_SKILLS[(h >>> 4) % INN_GUEST_SKILLS.length];
+  const skillLevel = 4 + ((h >>> 8) % 6); // 4..9 honest seasonal hand
+  const comfortTier = cap.bedComfortScore >= 75 ? 2 : cap.bedComfortScore >= 55 ? 1 : 0;
+  const dailyBedFeeSilver = 3 + comfortTier; // 3..5 silver/day
+  const dailyMealFeeSilver = 2 + (cap.bedComfortScore >= 80 ? 1 : 0); // 2..3 silver/day
+  const seasonLengthDays = 5 + ((h >>> 12) % 5); // 5..9 days
+
+  const res = admitLodgingGuest(state, {
+    name: guestName,
+    originFactionId,
+    skill,
+    skillLevel,
+    dailyBedFeeSilver,
+    dailyMealFeeSilver,
+    seasonLengthDays,
+    availableGuestBeds: cap.activeGuests + cap.spareBeds,
+  });
+  return res.ok ? res.guest ?? null : null;
+}
+
+/**
+ * Daily Clanfolk Inn & Seasonal Workers tick wired directly into `stepLivingWorldDay`:
+ * 1) Steps staying guests (silver for bed/meals, seasonal labor, hospitality, departures)
+ * 2) Applies honest bounded seasonal labor help (farm harvest or wood haul)
+ * 3) Spreads regional gossip about active `histfigs` / corridors
+ * 4) Attracts a new paying traveller when spare beds + meals + calm camp align
+ * 5) Lets past departed guests return later as trusted partners or soured rivals!
+ */
+export function stepFrontierInnDay(
+  state: GameState,
+  pushAlertFn?: (
+    s: GameState,
+    title: string,
+    detail: string,
+    sev: 'info' | 'good' | 'warn' | 'danger',
+    fx?: number,
+    fy?: number
+  ) => void
+): FrontierInnDayResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const cap = evaluateColonyInnCapacity(state);
+
+  let silverEarned = 0;
+  let workHoursGained = 0;
+  let seasonalHarvestBonus = 0;
+  let gossipSharedCount = 0;
+  let departedIds: string[] = [];
+  const returnedGuestEvents: Array<{ guestId: string; status: string }> = [];
+
+  // 1. Step existing staying guests
+  const stayingBefore = mod.lodgingGuests.filter((g) => g.status === 'staying');
+  if (stayingBefore.length > 0) {
+    const stepRes = stepLodgingGuestsDay(state, {
+      mealsProvidedPerGuest: 2,
+      bedComfortScore: cap.bedComfortScore,
+    });
+    silverEarned = stepRes.silverEarned;
+    workHoursGained = stepRes.workHoursGained;
+    departedIds = stepRes.departedIds;
+
+    // 2. Honest bounded seasonal labor contribution (only if farm zones exist for harvest)
+    const hasGrowZone = (state.tiles ?? []).some((row) =>
+      row.some((t) => t.zone === 'grow')
+    );
+    if (workHoursGained >= 4 && hasGrowZone) {
+      const harvestHands = stayingBefore.filter(
+        (g) => g.skill === 'growing' || g.skill === 'cooking'
+      ).length;
+      if (harvestHands > 0) {
+        seasonalHarvestBonus = Math.min(3, harvestHands);
+        state.resources.raw_food = (state.resources.raw_food ?? 0) + seasonalHarvestBonus;
+      }
+    }
+
+    // 3. Regional gossip from staying travellers about histfigs/corridors
+    const { histfigs, corridors } = ensureDynamicHistfigsAndCorridors(state);
+    const gossiper = stayingBefore[0];
+    if (gossiper && corridors.length > 0) {
+      const cor = corridors[(state.day + innHash32(gossiper.id)) % corridors.length];
+      const fig = histfigs.find((f) => f.homeCorridorId === cor.corridorId) ?? histfigs[0];
+      const gossipLine = fig
+        ? `${fig.title} ${fig.name} (${fig.status}) holds sway near ${cor.name} (safety ${cor.safetyScore}, prices ${cor.priceIndexMultiplier}x).`
+        : `Caravans on ${cor.name} report safety ${cor.safetyScore} and ${cor.priceIndexMultiplier}x prices.`;
+      const originFacName =
+        state.factions?.find((f) => f.id === gossiper.originFactionId)?.name ??
+        gossiper.originFactionId;
+      const gossipListener = state.pawns.find(
+        (p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
+      );
+      if (gossipListener) {
+        emitLiving(state, {
+          kind: 'effect',
+          action: 'marketGossip',
+          plan: `inn-gossip-${state.day}`,
+          actor: gossipListener.id,
+          x: gossipListener.x,
+          y: gossipListener.y,
+          text: `${gossiper.name} (${originFacName}) shared road gossip: ${gossipLine}`,
+          target: originFacName,
+          knownBy: [gossipListener.id],
+        });
+      }
+      recordEyewitnessIntel(state, {
+        witnessName: gossiper.name,
+        sourceLocationId: cor.corridorId,
+        subjectFactionId: gossiper.originFactionId,
+        claimKind: cor.crimeIndex >= 50 ? 'imminent_invasion' : 'smuggling_ring',
+        credibility: 68,
+      });
+      gossipSharedCount = 1;
+    }
+  }
+
+  // 4. Departed guests return organically after >= 6 days as partners or rivals
+  const today = getWorldDay(state);
+  for (const g of mod.lodgingGuests) {
+    if (
+      (g.status === 'departed_amicable' || g.status === 'departed_soured') &&
+      typeof g.departedWorldDay === 'number' &&
+      today - g.departedWorldDay >= 6
+    ) {
+      const ret = triggerGuestReturn(state, g.id, 'partner');
+      if (ret.ok && ret.status) {
+        returnedGuestEvents.push({ guestId: g.id, status: ret.status });
+        if (pushAlertFn) {
+          pushAlertFn(
+            state,
+            ret.status === 'returned_rival'
+              ? `Former Guest Turned Rival: ${g.name}`
+              : `Former Guest Returned as Partner: ${g.name}`,
+            g.returnOutcomeNote ?? `${g.name} returned after staying at your inn.`,
+            ret.status === 'returned_rival' ? 'warn' : 'good'
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Attract a new paying traveller / seasonal hand when colony has spare beds & surplus meals
+  const campCalm =
+    !state.defense &&
+    !state.pendingRaidNegotiation &&
+    !state.pawns.some((p) => !p.dead && !p.downed && !p.fleeing && p.faction === 'raider');
+  let arrivedGuest: LodgingGuest | null = null;
+  const refreshedCap = evaluateColonyInnCapacity(state);
+  if (
+    campCalm &&
+    state.day >= 3 &&
+    refreshedCap.hasVacancy &&
+    refreshedCap.activeGuests < Math.min(2, refreshedCap.activeGuests + refreshedCap.spareBeds) &&
+    (state.day + Math.floor(state.mapSeed ?? 0)) % 3 === 0
+  ) {
+    arrivedGuest = attractInnTraveller(state);
+    if (arrivedGuest && pushAlertFn) {
+      pushAlertFn(
+        state,
+        `Seasonal Guest Arrived: ${arrivedGuest.name}`,
+        `Paying ${arrivedGuest.dailyBedFeeSilver + arrivedGuest.dailyMealFeeSilver} silver/day for a spare bed & meals while lending ${arrivedGuest.skill} hands.`,
+        'info'
+      );
+    }
+  }
+
+  return {
+    capacity: refreshedCap,
+    arrivedGuest,
+    silverEarned,
+    workHoursGained,
+    seasonalHarvestBonus,
+    gossipSharedCount,
+    departedIds,
+    returnedGuestEvents,
+  };
+}
+
+// ============================================================================
+// Wave 8 (W8-E): Wealth-Scaled Storyteller Sine Wave Pressure Curve
+// ============================================================================
+
+export type StorytellerSinePhase =
+  | 'recovery_valley'
+  | 'rising_tension'
+  | 'crisis_peak'
+  | 'cooling_aftermath';
+
+export interface StorytellerSinePressureOptions {
+  day?: number;
+  periodDays?: number;
+  recentLosses?: number;
+  daysSinceLastCrisis?: number;
+}
+
+export interface StorytellerSinePressureReport {
+  day: number;
+  periodDays: number;
+  storytellerWealth: number;
+  wealthBreakdown: {
+    itemWealth: number;
+    pawnWealth: number;
+    buildingWealth: number;
+  };
+  sineValue: number; // -1.0 (calm valley) .. +1.0 (crisis peak)
+  phase: StorytellerSinePhase;
+  startingFactor: number;
+  difficultyFactor: number;
+  adaptationFactor: number;
+  raidPoints: number;
+  pressureScore: number; // 0..100
+  recommendedBeat: 'opportunity_recovery' | 'minor_friction' | 'dramatic_peak';
+  antiSpamCooldownActive: boolean;
+  summary: string;
+}
+
+/**
+ * Computes RimFront's smooth Wealth-Scaled Storyteller Sine Wave:
+ * - StorytellerWealth = ItemWealth + PawnWealth + 0.5 * BuildingWealth
+ * - Smooth sinusoidal wave starting in a calm Day-1 recovery valley (`sine = -1`),
+ *   peaking cleanly mid-cycle (`sine = +1`), and dipping back to recovery — zero flat spam!
+ * - Post-loss Adaptation relief (`recentLosses`) softens upcoming raid points.
+ */
+export function computeStorytellerSinePressure(
+  state: GameState,
+  options?: StorytellerSinePressureOptions
+): StorytellerSinePressureReport {
+  const day = Math.max(1, Math.floor(options?.day ?? state.day ?? 1));
+  const periodDays = Math.max(8, Math.min(28, Math.round(options?.periodDays ?? 14)));
+  const recentLosses = Math.max(0, Math.floor(options?.recentLosses ?? 0));
+  const daysSinceLastCrisis = Math.max(0, Math.floor(options?.daysSinceLastCrisis ?? 5));
+
+  // 1. RimWorld-style Storyteller Wealth = Items + Pawns + 0.5 * Buildings
+  const r = state.resources;
+  const itemWealth = Math.round(
+    (r.silver ?? 0) * 1 +
+      (r.wood ?? 0) * BASE_UNIT_PRICES.wood +
+      (r.stone ?? 0) * BASE_UNIT_PRICES.stone +
+      (r.steel ?? 0) * BASE_UNIT_PRICES.steel +
+      (r.raw_food ?? 0) * BASE_UNIT_PRICES.raw_food +
+      (r.meal ?? 0) * BASE_UNIT_PRICES.meal +
+      (r.medicine ?? 0) * BASE_UNIT_PRICES.medicine
+  );
+
+  const livingColonists = state.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+  let pawnWealth = 0;
+  for (const p of livingColonists) {
+    const skillAvg =
+      Object.values(p.skills).reduce((sum, v) => sum + (v ?? 0), 0) /
+      Math.max(1, Object.keys(p.skills).length);
+    pawnWealth += Math.round(280 + skillAvg * 24 + (p.weapon && p.weapon !== 'fists' ? 85 : 0));
+  }
+
+  let rawBuildingValue = 0;
+  for (const row of state.tiles ?? []) {
+    for (const tile of row) {
+      if (!tile.structure) continue;
+      const st = tile.structure.type;
+      if (st === 'turret' || st === 'solar_panel' || st === 'battery' || st === 'ship_reactor') {
+        rawBuildingValue += 180;
+      } else if (st === 'stone_wall' || st === 'forge' || st === 'research_bench') {
+        rawBuildingValue += 70;
+      } else {
+        rawBuildingValue += 30;
+      }
+    }
+  }
+  const buildingWealth = Math.round(rawBuildingValue * 0.5);
+  const storytellerWealth = Math.max(100, itemWealth + pawnWealth + buildingWealth);
+
+  // 2. Smooth sinusoidal wave starting at Day 1 valley (-1.0) -> mid-cycle peak (+1.0) -> recovery valley
+  const cyclePos = ((day - 1) % periodDays) / periodDays; // [0, 1)
+  const angle = cyclePos * Math.PI * 2 - Math.PI / 2;
+  const sineValue = Number(Math.sin(angle).toFixed(4));
+
+  let phase: StorytellerSinePhase;
+  if (sineValue <= -0.35) {
+    phase = 'recovery_valley';
+  } else if (sineValue >= 0.45) {
+    phase = 'crisis_peak';
+  } else if (cyclePos < 0.5) {
+    phase = 'rising_tension';
+  } else {
+    phase = 'cooling_aftermath';
+  }
+
+  // 3. Modifiers: starting grace ramp, difficulty, and post-loss Adaptation relief
+  const startingFactor = Number(Math.min(1.0, 0.35 + (day - 1) * 0.075).toFixed(3));
+  const difficultyFactor =
+    state.difficulty === 'chill' ? 0.72 : state.difficulty === 'merciless' ? 1.32 : 1.0;
+  const directorBias =
+    state.directorId === 'kestrel' ? 1.12 : state.directorId === 'zero_signal' ? 0.92 : 1.0;
+
+  const lossRelief = recentLosses * 0.18;
+  const calmRamp = Math.min(0.25, Math.max(0, daysSinceLastCrisis - 4) * 0.03);
+  const adaptationFactor = Number(
+    Math.max(0.55, Math.min(1.35, 1.0 - lossRelief + calmRamp)).toFixed(3)
+  );
+
+  // 4. Compute RaidPoints & normalized 0..100 pressure score
+  const waveNorm = (sineValue + 1) / 2; // 0..1
+  const waveScale = 0.45 + waveNorm * 0.85; // 0.45 in valley .. 1.30 at peak
+  const baseWealthPoints = Math.pow(storytellerWealth / 450, 0.78) * 95;
+  const antiSpamCooldownActive = daysSinceLastCrisis < 3;
+  const cooldownMult = antiSpamCooldownActive ? 0.45 : 1.0;
+
+  const raidPoints = Math.max(
+    25,
+    Math.round(
+      baseWealthPoints *
+        waveScale *
+        startingFactor *
+        difficultyFactor *
+        directorBias *
+        adaptationFactor *
+        cooldownMult
+    )
+  );
+
+  const pressureScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        (waveNorm * 62 + Math.min(38, Math.log10(storytellerWealth / 200 + 1) * 24)) *
+          adaptationFactor *
+          cooldownMult
+      )
+    )
+  );
+
+  const recommendedBeat: StorytellerSinePressureReport['recommendedBeat'] =
+    antiSpamCooldownActive || phase === 'recovery_valley' || pressureScore < 36
+      ? 'opportunity_recovery'
+      : phase === 'crisis_peak' && pressureScore >= 62
+        ? 'dramatic_peak'
+        : 'minor_friction';
+
+  const summary = `Day ${day} (${phase.replace(/_/g, ' ')}, sine ${sineValue >= 0 ? '+' : ''}${sineValue.toFixed(2)}): wealth ${storytellerWealth}, adaptation ${adaptationFactor}x, raid points ${raidPoints} -> ${recommendedBeat.replace(/_/g, ' ')}.`;
+
+  return {
+    day,
+    periodDays,
+    storytellerWealth,
+    wealthBreakdown: {
+      itemWealth,
+      pawnWealth,
+      buildingWealth,
+    },
+    sineValue,
+    phase,
+    startingFactor,
+    difficultyFactor,
+    adaptationFactor,
+    raidPoints,
+    pressureScore,
+    recommendedBeat,
+    antiSpamCooldownActive,
+    summary,
+  };
+}
+
 
 

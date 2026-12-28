@@ -1,10 +1,15 @@
 import { pantry, settleKitchen } from '../recipes';
 import type { Wardrobe } from '../character/wardrobe';
-import type { GameState, Pawn, ResourceType, SkillKey, TechId } from '../types';
+import type { GameState, Pawn, ResourceType, SkillKey, TechId, WeaponType } from '../types';
 import {
+  archiveTrackedItem,
+  getTrackedItem,
+  legacyToRimQuality,
   registerCraftedItem,
+  RIM_QUALITY_TIERS,
   type ItemComponentSnapshot,
   type ItemQuality,
+  type RimQualityTier,
   type TrackedItem,
   type TrackedItemCategory,
 } from './itemLineage';
@@ -919,11 +924,54 @@ export const MODULAR_COMPONENTS: Record<string, ModularComponentDef> = {
   },
 };
 
+export interface ModularTuningSliders {
+  /** -1 (compact/short) .. +1 (extended reach/range) */
+  reachSlider: number;
+  /** -1 (heavy/high-impact) .. +1 (nimble/fast handling) */
+  handlingSlider: number;
+}
+
+export interface FactionCommissionOrder {
+  id: string;
+  factionId: string;
+  factionName: string;
+  title: string;
+  category: ModularCategory;
+  weaponType?: WeaponType;
+  minQualityTier: RimQualityTier;
+  rewardSilver: number;
+  rewardGoodwill: number;
+  createdDay: number;
+  expiresDay: number;
+  status: 'open' | 'fulfilled' | 'expired';
+  fulfilledItemId?: string;
+}
+
+export interface CompactModularCraftSnapshot {
+  v: 1;
+  bs: number;
+  rs: number;
+  w: number;
+  d: Record<Exclude<DyePigment, 'undyed'>, number>;
+  bp: unknown[];
+  ord: string[];
+  rec: CraftReceipt[];
+  up?: string[];
+  com?: FactionCommissionOrder[];
+}
+
+declare module '../types' {
+  interface GameState {
+    modularCraft?: CompactModularCraftSnapshot;
+  }
+}
+
 export interface ModularBlueprintInput {
   name: string;
   category: ModularCategory;
   partIds: string[];
   dye?: DyePigment;
+  tuning?: ModularTuningSliders;
   notes?: string;
   authorId?: string;
   authorName?: string;
@@ -955,6 +1003,7 @@ export interface ResolvedModularDesign {
   category: ModularCategory;
   parts: ModularComponentDef[];
   dye: DyePigment;
+  tuning?: ModularTuningSliders;
   stats: ModularItemStats;
   materialCost: MaterialCostMap;
   tradeoffs: string[];
@@ -972,6 +1021,7 @@ export interface SavedModularBlueprint {
   category: ModularCategory;
   partIds: string[];
   dye: DyePigment;
+  tuning?: ModularTuningSliders;
   notes?: string;
   authorId?: string;
   authorName?: string;
@@ -1016,6 +1066,8 @@ export interface ModularCraftLedger {
   blueprints: SavedModularBlueprint[];
   completedOrderIds: string[];
   receipts: CraftReceipt[];
+  unlockedParts: string[];
+  commissions: FactionCommissionOrder[];
 }
 
 const REQUIRED_SLOTS_BY_CATEGORY: Record<ModularCategory, readonly ComponentSlot[]> = {
@@ -1071,13 +1123,55 @@ export function createModularCraftLedger(): ModularCraftLedger {
     blueprints: [],
     completedOrderIds: [],
     receipts: [],
+    unlockedParts: [],
+    commissions: [],
   };
+}
+
+function buildCompactModularSnapshot(ledger: ModularCraftLedger): CompactModularCraftSnapshot {
+  return {
+    v: 1,
+    bs: ledger.blueprintSerial,
+    rs: ledger.receiptSerial,
+    w: ledger.wool,
+    d: ledger.dyes,
+    bp: ledger.blueprints.slice(-24).map((b) => ({
+      id: b.id,
+      n: b.name,
+      c: b.category,
+      p: b.partIds,
+      dye: b.dye,
+      ...(b.tuning ? { tn: b.tuning } : {}),
+      ...(b.notes ? { nt: b.notes } : {}),
+      ...(b.authorId ? { aId: b.authorId } : {}),
+      ...(b.authorName ? { aNm: b.authorName } : {}),
+      day: b.createdDay,
+    })),
+    ord: ledger.completedOrderIds.slice(-MAX_COMPLETED_ORDERS),
+    rec: ledger.receipts.slice(-MAX_RECEIPTS),
+    ...(ledger.unlockedParts.length ? { up: ledger.unlockedParts.slice(-32) } : {}),
+    ...(ledger.commissions.length ? { com: ledger.commissions.slice(-12) } : {}),
+  };
+}
+
+function syncModularCraftToState(state: GameState, ledger: ModularCraftLedger): void {
+  const hasData =
+    ledger.blueprints.length > 0 ||
+    ledger.unlockedParts.length > 0 ||
+    ledger.commissions.length > 0 ||
+    ledger.wool > 0 ||
+    ledger.receipts.length > 0;
+  if (!hasData) {
+    if (state.modularCraft) delete state.modularCraft;
+    return;
+  }
+  state.modularCraft = buildCompactModularSnapshot(ledger);
 }
 
 export function getModularCraftLedger(state: GameState): ModularCraftLedger {
   let ledger = stateModularCraftLedgers.get(state);
   if (!ledger) {
-    ledger = createModularCraftLedger();
+    ledger = state.modularCraft ? deserializeModularCraftState(state.modularCraft) : createModularCraftLedger();
     stateModularCraftLedgers.set(state, ledger);
   }
   return ledger;
@@ -1417,6 +1511,38 @@ export function resolveModularDesign(
   };
 }
 
+export function applyTuningToResolved(
+  resolved: ResolvedModularDesign,
+  tuning?: ModularTuningSliders
+): ResolvedModularDesign {
+  if (!tuning || !resolved.valid) return resolved;
+  const reachSlider = clamp(Number.isFinite(tuning.reachSlider) ? tuning.reachSlider : 0, -1, 1);
+  const handlingSlider = clamp(Number.isFinite(tuning.handlingSlider) ? tuning.handlingSlider : 0, -1, 1);
+  if (reachSlider === 0 && handlingSlider === 0) return resolved;
+  const stats = { ...resolved.stats };
+  // Bannerlord physics trade-off: extended reach increases range/damage but adds weight/cooldown;
+  // nimble handling improves accuracy/speed but trims raw impact/range.
+  if (stats.weaponRange > 0) {
+    stats.weaponRange = Number(Math.max(1, stats.weaponRange + reachSlider * 1.4 - handlingSlider * 0.4).toFixed(2));
+  }
+  if (stats.weaponDamage > 0) {
+    stats.weaponDamage = Number(Math.max(1, stats.weaponDamage * (1 + reachSlider * 0.08 - handlingSlider * 0.05)).toFixed(2));
+  }
+  if (stats.weaponAccuracy > 0) {
+    stats.weaponAccuracy = Number(clamp(stats.weaponAccuracy + handlingSlider * 0.05 - reachSlider * 0.02, 0.2, 0.99).toFixed(3));
+  }
+  if (stats.weaponCooldown > 0) {
+    stats.weaponCooldown = Number(Math.max(0.25, stats.weaponCooldown * (1 - handlingSlider * 0.1 + reachSlider * 0.08)).toFixed(2));
+  }
+  stats.weightKg = Number(Math.max(0.4, stats.weightKg + reachSlider * 0.6 - handlingSlider * 0.35).toFixed(2));
+  const tradeoffs = [...resolved.tradeoffs];
+  if (reachSlider > 0.15) tradeoffs.push('Extended reach tuning (+range/impact, heavier swing)');
+  else if (reachSlider < -0.15) tradeoffs.push('Compact reach tuning (-weight, tighter quarters)');
+  if (handlingSlider > 0.15) tradeoffs.push('Nimble handling tuning (+accuracy/speed, lighter hit)');
+  else if (handlingSlider < -0.15) tradeoffs.push('Heavy balance tuning (+impact, slower draw)');
+  return { ...resolved, tuning: { reachSlider, handlingSlider }, stats, tradeoffs };
+}
+
 /**
  * Save an original modular design into the colony's persistent blueprint library.
  */
@@ -1429,10 +1555,11 @@ export function saveModularBlueprint(
     return { ok: false, errors: ['Blueprint name must be 1–48 characters.'] };
   }
   const dye = input.dye ?? 'undyed';
-  const resolved = resolveModularDesign(input.category, input.partIds, dye, name);
-  if (!resolved.valid) {
-    return { ok: false, errors: resolved.errors };
+  const baseResolved = resolveModularDesign(input.category, input.partIds, dye, name);
+  if (!baseResolved.valid) {
+    return { ok: false, errors: baseResolved.errors };
   }
+  const resolved = applyTuningToResolved(baseResolved, input.tuning);
 
   const ledger = getModularCraftLedger(state);
   if (ledger.blueprints.some((b) => b.name.toLowerCase() === name.toLowerCase())) {
@@ -1446,6 +1573,7 @@ export function saveModularBlueprint(
     category: input.category,
     partIds: [...input.partIds],
     dye,
+    ...(resolved.tuning ? { tuning: resolved.tuning } : {}),
     ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
     ...(input.authorId ? { authorId: input.authorId } : {}),
     ...(input.authorName ? { authorName: input.authorName } : {}),
@@ -1453,6 +1581,7 @@ export function saveModularBlueprint(
     resolved,
   };
   ledger.blueprints.push(blueprint);
+  syncModularCraftToState(state, ledger);
   return { ok: true, blueprint };
 }
 
@@ -1782,8 +1911,306 @@ export function executeModularCraft(
   if (ledger.receipts.length > MAX_RECEIPTS) {
     ledger.receipts.shift();
   }
+  syncModularCraftToState(state, ledger);
 
   return { ok: true, item, resolved, receipt };
+}
+
+const WEAPON_DEFAULT_PARTS: Partial<Record<WeaponType, { parts: string[]; counterweight: string; origin: string }>> = {
+  club: {
+    parts: ['hardwood_stock', 'forged_steel_blade', 'wrapped_cloth_grip'],
+    counterweight: 'Ashwood pommel',
+    origin: 'Seasoned Frontier Hardwood',
+  },
+  knife: {
+    parts: ['hardwood_stock', 'forged_steel_blade', 'wrapped_cloth_grip'],
+    counterweight: 'Steel tang counterweight',
+    origin: 'Folded Frontier Steel',
+  },
+  bow: {
+    parts: ['hardwood_stock', 'heavy_recurve_limb', 'wrapped_cloth_grip'],
+    counterweight: 'Rawhide limb stabilizer',
+    origin: 'Laminated Recurve Timber',
+  },
+  pistol: {
+    parts: ['steel_receiver', 'compact_carbine_barrel', 'wrapped_cloth_grip'],
+    counterweight: 'Balanced grip counterweight',
+    origin: 'Machined Colony Steel',
+  },
+  rifle: {
+    parts: ['steel_receiver', 'long_rifled_barrel', 'precision_iron_sight'],
+    counterweight: 'Weighted walnut buttplate',
+    origin: 'Rifled Colony Steel',
+  },
+  smg: {
+    parts: ['light_alloy_frame', 'compact_carbine_barrel', 'precision_iron_sight'],
+    counterweight: 'Recoil-damped bolt weight',
+    origin: 'Tempered Alloy & Steel',
+  },
+  charge_rifle: {
+    parts: ['light_alloy_frame', 'long_rifled_barrel', 'precision_iron_sight'],
+    counterweight: 'Capacitor counterbalance',
+    origin: 'Composite Charge Alloy',
+  },
+};
+
+/**
+ * Build a 4-slot modular component snapshot (Frame/Stock + Edge/Barrel + Grip/Sight + Counterweight)
+ * for any colony weapon type so forged weapons carry rich modular lineage without double-billing.
+ */
+export function buildWeaponModularComponents(
+  state: GameState,
+  weapon: WeaponType,
+  blueprintId?: string
+): { components: ItemComponentSnapshot[]; materialOrigin: string; blueprintId?: string } {
+  if (blueprintId) {
+    const bp = getModularBlueprint(state, blueprintId);
+    if (bp) {
+      return {
+        components: [
+          ...bp.resolved.parts.map((p) => ({ slot: p.slot, partId: p.id, label: p.name })),
+          {
+            slot: 'counterweight',
+            partId: 'tuned_balance',
+            label: bp.tuning
+              ? `Tuned Balance (R${bp.tuning.reachSlider >= 0 ? '+' : ''}${bp.tuning.reachSlider.toFixed(1)}/H${bp.tuning.handlingSlider >= 0 ? '+' : ''}${bp.tuning.handlingSlider.toFixed(1)})`
+              : 'Balanced Counterweight',
+          },
+        ],
+        materialOrigin: `${bp.name} (${bp.resolved.appearance.styleSummary})`,
+        blueprintId: bp.id,
+      };
+    }
+  }
+  const preset = WEAPON_DEFAULT_PARTS[weapon] ?? WEAPON_DEFAULT_PARTS.knife!;
+  const components: ItemComponentSnapshot[] = [];
+  for (const partId of preset.parts) {
+    const def = MODULAR_COMPONENTS[partId];
+    if (def) {
+      components.push({ slot: def.slot, partId: def.id, label: def.name });
+    }
+  }
+  components.push({
+    slot: 'counterweight',
+    partId: `cw_${weapon}`,
+    label: preset.counterweight,
+  });
+  return { components, materialOrigin: preset.origin };
+}
+
+export function listUnlockedSalvageParts(state: GameState): string[] {
+  return [...getModularCraftLedger(state).unlockedParts];
+}
+
+/**
+ * Smelt captured raider gear to recover scrap steel/wood AND reverse-engineer
+ * exotic component blueprints into the colony's Clan Blueprint library.
+ */
+export function salvageGearForBlueprint(
+  state: GameState,
+  crafter: Pawn,
+  salvage: {
+    name: string;
+    category: ModularCategory;
+    baseWeapon?: WeaponType;
+    factionOrigin?: string;
+    partIds?: string[];
+    saveClanBlueprint?: boolean;
+  }
+): {
+  ok: boolean;
+  scrapRecovered: { steel: number; wood: number };
+  unlockedPartIds: string[];
+  blueprint?: SavedModularBlueprint;
+  reason?: string;
+} {
+  if (crafter.dead || crafter.downed || crafter.faction !== 'colony') {
+    return {
+      ok: false,
+      scrapRecovered: { steel: 0, wood: 0 },
+      unlockedPartIds: [],
+      reason: 'Crafter is unavailable for salvage.',
+    };
+  }
+  const ledger = getModularCraftLedger(state);
+  const preset = salvage.baseWeapon ? WEAPON_DEFAULT_PARTS[salvage.baseWeapon] : undefined;
+  const candidateParts = (
+    salvage.partIds?.length
+      ? salvage.partIds
+      : preset?.parts ?? ['steel_receiver', 'forged_steel_blade', 'precision_iron_sight']
+  ).filter((id) => Boolean(MODULAR_COMPONENTS[id]));
+
+  const unlockedPartIds: string[] = [];
+  for (const partId of candidateParts) {
+    if (!ledger.unlockedParts.includes(partId)) {
+      ledger.unlockedParts.push(partId);
+      unlockedPartIds.push(partId);
+    }
+  }
+
+  const skillFactor = 1 + Math.min(0.6, (crafter.skills.construction ?? 0) * 0.05);
+  const steelScrap = Math.max(2, Math.round(4 * skillFactor));
+  const woodScrap = Math.max(1, Math.round(2 * skillFactor));
+  state.resources.steel = stockInt(state.resources.steel) + steelScrap;
+  state.resources.wood = stockInt(state.resources.wood) + woodScrap;
+
+  let blueprint: SavedModularBlueprint | undefined;
+  if (salvage.saveClanBlueprint !== false && candidateParts.length >= 2) {
+    const originTag = salvage.factionOrigin ? `${salvage.factionOrigin} ` : 'Salvaged ';
+    const bpName = `${originTag}${salvage.name}`.trim().slice(0, 46);
+    const existing = ledger.blueprints.find((b) => b.name.toLowerCase() === bpName.toLowerCase());
+    if (existing) {
+      blueprint = existing;
+    } else {
+      const saved = saveModularBlueprint(state, {
+        name: bpName,
+        category: salvage.category,
+        partIds: candidateParts,
+        dye: 'charcoal',
+        notes: `Reverse-engineered by ${crafter.name} on Day ${state.day}`,
+        authorId: crafter.id,
+        authorName: crafter.name,
+      });
+      if (saved.ok) blueprint = saved.blueprint;
+    }
+  }
+
+  syncModularCraftToState(state, ledger);
+  return {
+    ok: true,
+    scrapRecovered: { steel: steelScrap, wood: woodScrap },
+    unlockedPartIds,
+    blueprint,
+  };
+}
+
+/**
+ * Neighboring settlement posts a Bannerlord-style Commission Order for a
+ * quality-certified weapon/armor piece in exchange for silver + faction goodwill.
+ */
+export function createFactionCommission(
+  state: GameState,
+  spec: {
+    factionId: string;
+    factionName: string;
+    title: string;
+    category?: ModularCategory;
+    weaponType?: WeaponType;
+    minQualityTier?: RimQualityTier;
+    rewardSilver?: number;
+    rewardGoodwill?: number;
+    durationDays?: number;
+  }
+): FactionCommissionOrder {
+  const ledger = getModularCraftLedger(state);
+  const minQualityTier: RimQualityTier = spec.minQualityTier ?? 'good';
+  const tierIdx = RIM_QUALITY_TIERS.indexOf(minQualityTier);
+  const defaultSilver = 45 + Math.max(0, tierIdx) * 35;
+  const createdDay = Math.max(1, Math.floor(state.day));
+  const order: FactionCommissionOrder = {
+    id: `com-${++ledger.receiptSerial}`,
+    factionId: spec.factionId,
+    factionName: spec.factionName,
+    title: spec.title.trim() || `${spec.factionName} Forge Commission`,
+    category: spec.category ?? 'weapon',
+    ...(spec.weaponType ? { weaponType: spec.weaponType } : {}),
+    minQualityTier,
+    rewardSilver: Math.max(15, Math.floor(spec.rewardSilver ?? defaultSilver)),
+    rewardGoodwill: Math.max(2, Math.floor(spec.rewardGoodwill ?? 8 + Math.max(0, tierIdx - 2) * 3)),
+    createdDay,
+    expiresDay: createdDay + Math.max(3, Math.floor(spec.durationDays ?? 10)),
+    status: 'open',
+  };
+  ledger.commissions.push(order);
+  if (ledger.commissions.length > 12) {
+    ledger.commissions.splice(0, ledger.commissions.length - 12);
+  }
+  syncModularCraftToState(state, ledger);
+  return order;
+}
+
+export function listFactionCommissions(
+  state: GameState,
+  onlyOpen = false
+): FactionCommissionOrder[] {
+  const ledger = getModularCraftLedger(state);
+  for (const c of ledger.commissions) {
+    if (c.status === 'open' && state.day > c.expiresDay) {
+      c.status = 'expired';
+    }
+  }
+  return onlyOpen
+    ? ledger.commissions.filter((c) => c.status === 'open')
+    : [...ledger.commissions];
+}
+
+export function fulfillFactionCommission(
+  state: GameState,
+  commissionId: string,
+  itemId: string
+): { ok: boolean; silverEarned: number; goodwillEarned: number; reason?: string } {
+  const ledger = getModularCraftLedger(state);
+  const commission = ledger.commissions.find((c) => c.id === commissionId);
+  if (!commission) {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: 'Commission not found.' };
+  }
+  if (commission.status !== 'open') {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: `Commission is already ${commission.status}.` };
+  }
+  if (state.day > commission.expiresDay) {
+    commission.status = 'expired';
+    syncModularCraftToState(state, ledger);
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: 'Commission expired.' };
+  }
+
+  const item = getTrackedItem(state, itemId);
+  if (!item) {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: 'Crafted item not found.' };
+  }
+  if (item.category !== commission.category) {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: `Commission requires a ${commission.category}.` };
+  }
+  if (item.custody.location === 'grave' || item.custody.location === 'lost' || item.custody.location === 'salvaged') {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: 'Item is no longer available for delivery.' };
+  }
+  if (commission.weaponType && item.baseKind !== commission.weaponType && item.baseKind !== `modular_${commission.category}`) {
+    return { ok: false, silverEarned: 0, goodwillEarned: 0, reason: `Commission specifically requests ${commission.weaponType}.` };
+  }
+
+  const itemTier = item.qualityTier ?? legacyToRimQuality(item.quality);
+  const itemIdx = RIM_QUALITY_TIERS.indexOf(itemTier);
+  const reqIdx = RIM_QUALITY_TIERS.indexOf(commission.minQualityTier);
+  if (itemIdx < reqIdx) {
+    return {
+      ok: false,
+      silverEarned: 0,
+      goodwillEarned: 0,
+      reason: `Commission requires at least ${commission.minQualityTier} quality (item is ${itemTier}).`,
+    };
+  }
+
+  // Quality bonus if item exceeds requested quality tier!
+  const excessTiers = Math.max(0, itemIdx - reqIdx);
+  const silverEarned = commission.rewardSilver + excessTiers * 25;
+  const goodwillEarned = commission.rewardGoodwill + excessTiers * 3;
+
+  // Transfer/archive physical item so it cannot be re-submitted or duplicated.
+  archiveTrackedItem(state, item.id, 'salvaged', `Delivered to ${commission.factionName} (${commission.title})`, state.day);
+  if (commission.weaponType && (state.weaponStash?.[commission.weaponType] ?? 0) > 0) {
+    state.weaponStash![commission.weaponType] = Math.max(0, (state.weaponStash![commission.weaponType] ?? 0) - 1);
+  }
+  state.resources.silver = stockInt(state.resources.silver) + silverEarned;
+  if (Array.isArray(state.factions)) {
+    const fac = state.factions.find((f) => f.id === commission.factionId || f.name === commission.factionName);
+    if (fac) {
+      fac.goodwill = clamp((fac.goodwill ?? 0) + goodwillEarned, -100, 100);
+    }
+  }
+
+  commission.status = 'fulfilled';
+  commission.fulfilledItemId = item.id;
+  syncModularCraftToState(state, ledger);
+  return { ok: true, silverEarned, goodwillEarned };
 }
 
 /**
@@ -1792,26 +2219,7 @@ export function executeModularCraft(
  */
 export function serializeModularCraftState(state: GameState): string {
   const ledger = getModularCraftLedger(state);
-  return JSON.stringify({
-    v: 1,
-    bs: ledger.blueprintSerial,
-    rs: ledger.receiptSerial,
-    w: ledger.wool,
-    d: ledger.dyes,
-    bp: ledger.blueprints.map((b) => ({
-      id: b.id,
-      n: b.name,
-      c: b.category,
-      p: b.partIds,
-      dye: b.dye,
-      ...(b.notes ? { nt: b.notes } : {}),
-      ...(b.authorId ? { aId: b.authorId } : {}),
-      ...(b.authorName ? { aNm: b.authorName } : {}),
-      day: b.createdDay,
-    })),
-    ord: ledger.completedOrderIds.slice(-MAX_COMPLETED_ORDERS),
-    rec: ledger.receipts.slice(-MAX_RECEIPTS),
-  });
+  return JSON.stringify(buildCompactModularSnapshot(ledger));
 }
 
 export function deserializeModularCraftState(raw: unknown): ModularCraftLedger {
@@ -1851,8 +2259,17 @@ export function deserializeModularCraftState(raw: unknown): ModularCraftLedger {
       if (!id || seenBp.has(id) || !name || !['weapon', 'armor', 'garment', 'tool'].includes(category)) {
         continue;
       }
-      const resolved = resolveModularDesign(category, partIds, dye, name);
-      if (!resolved.valid) continue;
+      const tuningRaw = b.tn as Partial<ModularTuningSliders> | undefined;
+      const tuning =
+        tuningRaw && typeof tuningRaw === 'object'
+          ? {
+              reachSlider: clamp(Number(tuningRaw.reachSlider ?? 0), -1, 1),
+              handlingSlider: clamp(Number(tuningRaw.handlingSlider ?? 0), -1, 1),
+            }
+          : undefined;
+      const baseResolved = resolveModularDesign(category, partIds, dye, name);
+      if (!baseResolved.valid) continue;
+      const resolved = applyTuningToResolved(baseResolved, tuning);
       seenBp.add(id);
       blueprints.push({
         id,
@@ -1860,6 +2277,7 @@ export function deserializeModularCraftState(raw: unknown): ModularCraftLedger {
         category,
         partIds,
         dye,
+        ...(resolved.tuning ? { tuning: resolved.tuning } : {}),
         ...(typeof b.nt === 'string' && b.nt ? { notes: b.nt } : {}),
         ...(typeof b.aId === 'string' && b.aId ? { authorId: b.aId } : {}),
         ...(typeof b.aNm === 'string' && b.aNm ? { authorName: b.aNm } : {}),
@@ -1881,6 +2299,17 @@ export function deserializeModularCraftState(raw: unknown): ModularCraftLedger {
         .slice(-MAX_RECEIPTS)
     : [];
 
+  const unlockedParts = Array.isArray(obj.up)
+    ? Array.from(new Set(obj.up.filter((x): x is string => typeof x === 'string' && Boolean(MODULAR_COMPONENTS[x])))).slice(-32)
+    : [];
+
+  const commissions: FactionCommissionOrder[] = Array.isArray(obj.com)
+    ? obj.com
+        .filter((c): c is FactionCommissionOrder => Boolean(c && typeof c === 'object' && typeof (c as FactionCommissionOrder).id === 'string'))
+        .slice(-12)
+        .map((c) => ({ ...c }))
+    : [];
+
   return {
     version: 1,
     blueprintSerial: Math.max(stockInt(Number(obj.bs ?? 0)), blueprints.length),
@@ -1890,11 +2319,14 @@ export function deserializeModularCraftState(raw: unknown): ModularCraftLedger {
     blueprints,
     completedOrderIds,
     receipts,
+    unlockedParts,
+    commissions,
   };
 }
 
 export function restoreModularCraftState(state: GameState, raw: unknown): ModularCraftLedger {
   const restored = deserializeModularCraftState(raw);
   stateModularCraftLedgers.set(state, restored);
+  syncModularCraftToState(state, restored);
   return restored;
 }

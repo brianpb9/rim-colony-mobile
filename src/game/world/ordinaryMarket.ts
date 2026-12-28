@@ -168,3 +168,72 @@ export function visitMarket(s:GameState,e:FrontierLedger,thought:Thought) {
     record(s,m,shop,p,'miss',price,text,a.short===2?(other?'A bitter cup':'Priced out twice'):undefined,other);
   }
 }
+
+/**
+ * Wave 8 (W8-E): Clanfolk Inn & Seasonal Market Bridge.
+ * Summarizes independent market activity alongside active seasonal lodging guests
+ * without mutating `IndependentMarket` save schema (`validMarket`).
+ */
+export interface SeasonalInnMarketReport {
+  marketMode: MarketMode;
+  independentWagesPaid: number;
+  independentTeaSales: number;
+  activeInnGuests: number;
+  totalInnSilverEarned: number;
+  totalGuestWorkHours: number;
+  averageGuestHospitality: number;
+}
+
+export function getSeasonalInnMarketReport(s: GameState): SeasonalInnMarketReport {
+  const m = s.economy?.independent;
+  const geo = (s as GameState & {
+    geopoliticsLegacy17?: {
+      lodgingGuests?: Array<{
+        status: string;
+        silverPaid: number;
+        workHoursContributed: number;
+        hospitalityScore: number;
+      }>;
+    };
+  }).geopoliticsLegacy17;
+  const guests = Array.isArray(geo?.lodgingGuests) ? geo.lodgingGuests : [];
+  const staying = guests.filter((g) => g.status === 'staying');
+  const totalInnSilverEarned = guests.reduce((sum, g) => sum + (g.silverPaid || 0), 0);
+  const totalGuestWorkHours = guests.reduce((sum, g) => sum + (g.workHoursContributed || 0), 0);
+  const avgHosp =
+    staying.length > 0
+      ? Math.round(staying.reduce((sum, g) => sum + (g.hospitalityScore || 0), 0) / staying.length)
+      : 0;
+
+  return {
+    marketMode: m && marketMode(m.mode) ? m.mode : 'off',
+    independentWagesPaid: m?.paid ?? 0,
+    independentTeaSales: m?.sales ?? 0,
+    activeInnGuests: staying.length,
+    totalInnSilverEarned,
+    totalGuestWorkHours,
+    averageGuestHospitality: avgHosp,
+  };
+}
+
+export function recordGuestMarketGossip(
+  s: GameState,
+  guestName: string,
+  originFactionName: string,
+  gossipText: string
+): void {
+  const actor = s.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId);
+  if (!actor) return;
+  emitLiving(s, {
+    kind: 'effect',
+    action: 'marketGossip',
+    plan: `inn-gossip-${s.day}`,
+    actor: actor.id,
+    x: actor.x,
+    y: actor.y,
+    text: `${guestName} (${originFactionName}) shared road gossip: ${gossipText}`,
+    target: originFactionName,
+    knownBy: [actor.id],
+  });
+}
+

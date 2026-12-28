@@ -11,6 +11,13 @@ import type { GameState, Pawn, Tile } from '../types';
 import { emitLiving, handsFreeActive } from './living';
 import { withinArea } from './projectSites';
 import { foodOutlook } from './provisions';
+import {
+  getActiveInfectionRaces,
+  measureTileRoomCleanliness,
+  stepWoundDegenerationAndInfectionRace,
+  tendWoundInfectionRace,
+  type WoundInfectionRace,
+} from '../combat/tacticalMedicine17';
 
 type Point = {x:number; y:number};
 type KinSearch = {
@@ -369,6 +376,116 @@ function continueWork(s:GameState,c:Care,w:Work) {
   releaseCare(s);
 }
 
+export interface InfirmaryCareNeed {
+  raceId: string;
+  pawnId: string;
+  pawnName: string;
+  slot: WoundInfectionRace['slot'];
+  woundLabel: string;
+  infectionPct: number;
+  immunityPct: number;
+  degenerationMult: number;
+  roomCleanliness: number;
+  inMedBed: boolean;
+  treated: boolean;
+  urgency: 'critical' | 'elevated' | 'stable';
+  recommendation: string;
+}
+
+export function assessInfirmaryCareNeeds(s: GameState): InfirmaryCareNeed[] {
+  const active = getActiveInfectionRaces(s);
+  if (!active.length) return [];
+  const needs: InfirmaryCareNeed[] = [];
+  for (const race of active) {
+    const pawn = find(s, race.pawnId);
+    if (!pawn || pawn.dead || !isAtCamp(pawn)) continue;
+    const env = measureTileRoomCleanliness(s, pawn.x, pawn.y);
+    const gap = race.infectionPct - race.immunityPct;
+    const urgency: InfirmaryCareNeed['urgency'] =
+      race.status === 'sepsis_critical' || gap >= 15 || (!race.treated && race.woundSeverity >= 65)
+        ? 'critical'
+        : !race.treated || gap >= 0 || env.cleanliness < 0.55
+          ? 'elevated'
+          : 'stable';
+    const recommendation = !race.treated
+      ? 'Antiseptic dressing & doctor tend needed immediately'
+      : !env.inMedBed && race.infectionPct >= 45
+        ? 'Move patient to a clean medical bed to boost immunity'
+        : env.cleanliness < 0.55
+          ? 'Clean infirmary floor to slow infection spread'
+          : pawn.food < 35
+            ? 'Provide cooked meal to sustain immunity recovery'
+            : 'Maintain rest and monitor immunity lead';
+    needs.push({
+      raceId: race.id,
+      pawnId: pawn.id,
+      pawnName: pawn.name,
+      slot: race.slot,
+      woundLabel: race.woundLabel,
+      infectionPct: race.infectionPct,
+      immunityPct: race.immunityPct,
+      degenerationMult: race.degenerationMult,
+      roomCleanliness: env.cleanliness,
+      inMedBed: env.inMedBed,
+      treated: race.treated,
+      urgency,
+      recommendation,
+    });
+  }
+  return needs.sort((a, b) => {
+    const rank = { critical: 0, elevated: 1, stable: 2 };
+    return rank[a.urgency] - rank[b.urgency] || (b.infectionPct - b.immunityPct) - (a.infectionPct - a.immunityPct);
+  });
+}
+
+export function stepInfirmaryInfectionCare(
+  s: GameState,
+  elapsedSec = 0.65,
+  options: { allowAutoTend?: boolean } = {}
+): { stepped: number; tended: number; scarsCount: number } {
+  const active = getActiveInfectionRaces(s);
+  if (!active.length) return { stepped: 0, tended: 0, scarsCount: 0 };
+
+  let stepped = 0;
+  let tended = 0;
+  let scarsCount = 0;
+
+  for (const race of active) {
+    const patient = find(s, race.pawnId);
+    if (!patient || patient.dead || !isAtCamp(patient)) continue;
+
+    if (!race.treated && options.allowAutoTend !== false && !emergency(s)) {
+      // Find a nearby, free, able doctor who can physically tend the patient
+      const doc = s.pawns
+        .filter(
+          (p) =>
+            p.id !== patient.id &&
+            p.faction === 'colony' &&
+            !p.dead &&
+            !p.downed &&
+            !p.drafted &&
+            p.roles.doctor &&
+            p.priorities?.doctor !== 0 &&
+            isAtCamp(p) &&
+            visible(s, p, patient, 4.5)
+        )
+        .sort((a, b) => b.skills.medical - a.skills.medical || a.id.localeCompare(b.id))[0];
+      if (doc) {
+        const useMed = s.resources.medicine >= 2;
+        const tendRes = tendWoundInfectionRace(s, race.id, doc.id, { consumeMedicine: useMed });
+        if (tendRes.ok) tended += 1;
+      }
+    }
+
+    const stepRes = stepWoundDegenerationAndInfectionRace(s, race.id, elapsedSec);
+    if (stepRes.ok) {
+      stepped += stepRes.races.length;
+      scarsCount += stepRes.scarsRecorded.length;
+    }
+  }
+  return { stepped, tended, scarsCount };
+}
+
 export function stepCare(s:GameState) {
   if (!handsFreeActive(s)) {
     if (s.care?.active || s.care?.personal?.active) releaseCare(s);
@@ -384,6 +501,9 @@ export function stepCare(s:GameState) {
   }
   if (s.gameTime<c.next) return;
   c.next=s.gameTime+.65;
+  if (getActiveInfectionRaces(s).length > 0) {
+    stepInfirmaryInfectionCare(s, 0.65);
+  }
   const urgent=emergency(s);
   if (s.owedLifeArc) seekKin(s,c,urgent);
   if (!urgent && !c.active && s.campLife?.arc?.stage!=='work') {

@@ -1,6 +1,8 @@
 import { availableForAssignment } from '../character/journey';
+import { encodeStateChallengeCode } from '../challengeCode';
 import type {
   BiomeType,
+  EdictId,
   FactionId,
   FactionState,
   GameState,
@@ -10,6 +12,31 @@ import type {
   WeatherState,
 } from '../types';
 import { getWorldDay } from './worldCalendar';
+
+type WorldStateSettlementFlipHook = (
+  state: GameState,
+  settlementId: string,
+  flip: {
+    flagId: string;
+    headline: string;
+    newPolicy?: EdictId;
+    newLeaderName?: string;
+    moraleDelta?: number;
+    stockpileDelta?: Partial<Record<ResourceType, number>>;
+  }
+) => { ok: boolean };
+
+let worldStateSettlementFlipHook: WorldStateSettlementFlipHook | null = null;
+
+/**
+ * Registers the distant-settlement flip callback from `settlementContinuity14.ts`
+ * without creating a circular dependency through `engine.ts`.
+ */
+export function registerWorldStateSettlementFlipHook(
+  hook: WorldStateSettlementFlipHook
+): void {
+  worldStateSettlementFlipHook = hook;
+}
 
 // ============================================================================
 // Constants & Shared Helpers
@@ -959,6 +986,10 @@ export interface GeopoliticsLegacy17State {
   activeLegacyModifiers: CampaignLegacyChoice[];
   // RF-317
   identityEmphasis: IdentityEmphasisState | null;
+  // Wave 8 (W8-E): Kenshi Dynamic World States, Histfigs & Going Medieval Favors-vs-Demands
+  histfigs?: DynamicHistfig[];
+  worldStateFlags?: Record<string, WorldStateFlagRecord>;
+  factionFavors?: Record<string, FactionFavorLedger>;
 }
 
 type GameStateWithGeopoliticsLegacy17 = GameState & {
@@ -1003,6 +1034,9 @@ function createFreshState(): GeopoliticsLegacy17State {
     availableLegacyModifiers: [],
     activeLegacyModifiers: [],
     identityEmphasis: null,
+    histfigs: [],
+    worldStateFlags: {},
+    factionFavors: {},
   };
 }
 
@@ -1043,6 +1077,9 @@ export function ensureGeopoliticsLegacy17(state: GameState): GeopoliticsLegacy17
     if (!Array.isArray(mod.compoundOutcomeTraces)) mod.compoundOutcomeTraces = [];
     if (!Array.isArray(mod.availableLegacyModifiers)) mod.availableLegacyModifiers = [];
     if (!Array.isArray(mod.activeLegacyModifiers)) mod.activeLegacyModifiers = [];
+    if (!Array.isArray(mod.histfigs)) mod.histfigs = [];
+    if (!isPlainObject(mod.worldStateFlags)) mod.worldStateFlags = {};
+    if (!isPlainObject(mod.factionFavors)) mod.factionFavors = {};
     return mod;
   }
   const fresh = createFreshState();
@@ -1186,6 +1223,15 @@ export function deserializeGeopoliticsLegacy17State(
       identityEmphasis: isPlainObject(parsed.identityEmphasis)
         ? (parsed.identityEmphasis as unknown as IdentityEmphasisState)
         : null,
+      histfigs: Array.isArray(parsed.histfigs)
+        ? (parsed.histfigs as DynamicHistfig[])
+        : [],
+      worldStateFlags: isPlainObject(parsed.worldStateFlags)
+        ? (parsed.worldStateFlags as unknown as Record<string, WorldStateFlagRecord>)
+        : {},
+      factionFavors: isPlainObject(parsed.factionFavors)
+        ? (parsed.factionFavors as unknown as Record<string, FactionFavorLedger>)
+        : {},
     };
     return restored;
   } catch {
@@ -4304,3 +4350,1441 @@ export function evaluateIdentityEmphasisProgress(
     replayHooksUnlocked,
   };
 }
+
+// ============================================================================
+// 21. Wave 8 (W8-E): Kenshi Dynamic World States & Living Historical Figures
+// ============================================================================
+
+export type HistfigStatus = 'alive' | 'imprisoned' | 'dead' | 'allied' | 'exiled';
+
+export type HistfigRole =
+  | 'faction_leader'
+  | 'raider_captain'
+  | 'caravan_master'
+  | 'city_warden';
+
+export interface DynamicHistfig {
+  id: string;
+  name: string;
+  title: string;
+  role: HistfigRole;
+  factionId: FactionId;
+  ageYears: number;
+  status: HistfigStatus;
+  homeCorridorId: string;
+  controlledSettlementIds: string[];
+  notoriety: number; // 0..100
+  deeds: string[];
+  treatyPartnerFactionIds: FactionId[];
+  lastSimulatedWorldDay: number;
+}
+
+export interface WorldStateFlagRecord {
+  flagId: string;
+  label: string;
+  triggerHistfigId: string;
+  triggerHistfigName: string;
+  triggerStatus: HistfigStatus;
+  activatedWorldDay: number;
+  affectedCorridorIds: string[];
+  affectedSettlementIds: string[];
+  priceModifiers: Partial<Record<ResourceType, number>>; // additive delta on market multiplier
+  banditryDelta: number; // negative = safer, positive = more banditry
+  newControllerFactionId?: FactionId;
+  active: boolean;
+  summary: string;
+}
+
+export interface HistfigWorldStateFlipResult {
+  ok: boolean;
+  reason?: string;
+  histfig?: DynamicHistfig;
+  activatedFlags: WorldStateFlagRecord[];
+  flippedCorridorIds: string[];
+  flippedSettlementIds: string[];
+  headline: string;
+}
+
+function stableHash32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministically initializes named regional leaders (`histfigs`) and their
+ * connected trade corridors so Kenshi-style world-state cascades work out of the box.
+ */
+export function ensureDynamicHistfigsAndCorridors(state: GameState): {
+  histfigs: DynamicHistfig[];
+  corridors: RegionalCorridorState[];
+} {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!Array.isArray(mod.histfigs)) mod.histfigs = [];
+  if (!isPlainObject(mod.worldStateFlags)) mod.worldStateFlags = {};
+
+  const factions = state.factions ?? [];
+  const outlander = factions.find((f) => f.kind === 'outlander')?.id ?? 'outlander';
+  const guild = factions.find((f) => f.kind === 'guild')?.id ?? 'guild';
+  const pirate = factions.find((f) => f.kind === 'pirate')?.id ?? 'pirate';
+
+  if (mod.corridors.length === 0) {
+    registerRegionalCorridor(state, {
+      corridorId: 'cor_timber_road',
+      name: 'Timber Basin Road',
+      controllingFactionId: outlander,
+      safetyScore: 72,
+      crimeIndex: 22,
+      priceIndexMultiplier: 1.0,
+    });
+    registerRegionalCorridor(state, {
+      corridorId: 'cor_iron_pass',
+      name: 'Ironridge Caravan Pass',
+      controllingFactionId: guild,
+      safetyScore: 68,
+      crimeIndex: 28,
+      priceIndexMultiplier: 1.04,
+    });
+    registerRegionalCorridor(state, {
+      corridorId: 'cor_salt_ravine',
+      name: 'Bloodclaw Salt Ravine',
+      controllingFactionId: pirate,
+      safetyScore: 34,
+      crimeIndex: 72,
+      priceIndexMultiplier: 1.24,
+    });
+  }
+
+  if (mod.histfigs.length === 0) {
+    const seed = Math.max(1, Math.floor(state.mapSeed ?? 18001));
+    const rng = mulberry32(seed ^ 0x5f3759df);
+    const today = getWorldDay(state);
+
+    const pickHistName = (fallback: string, offset: number): string => {
+      const pre = mod.preLandingHistory?.figures[offset];
+      if (pre?.name) return pre.name;
+      const fn = HIST_FIRST_NAMES[Math.floor(rng() * HIST_FIRST_NAMES.length)];
+      const sn = HIST_SURNAMES[Math.floor(rng() * HIST_SURNAMES.length)];
+      return `${fn} ${sn}` || fallback;
+    };
+
+    const seedDefs: Array<{
+      id: string;
+      fallback: string;
+      title: string;
+      role: HistfigRole;
+      factionId: FactionId;
+      ageYears: number;
+      homeCorridorId: string;
+      notoriety: number;
+      deed: string;
+    }> = [
+      {
+        id: 'hf_outlander_warden',
+        fallback: 'Alder Vance',
+        title: 'Timber Warden',
+        role: 'faction_leader',
+        factionId: outlander,
+        ageYears: 41,
+        homeCorridorId: mod.corridors[0]?.corridorId ?? 'cor_timber_road',
+        notoriety: 68,
+        deed: 'Chartered the Outlander grain-and-timber road compacts.',
+      },
+      {
+        id: 'hf_outlander_master',
+        fallback: 'Maren Hale',
+        title: 'River Factor',
+        role: 'caravan_master',
+        factionId: outlander,
+        ageYears: 34,
+        homeCorridorId: mod.corridors[0]?.corridorId ?? 'cor_timber_road',
+        notoriety: 52,
+        deed: 'Keeps winter sled convoys moving along the Timber Basin.',
+      },
+      {
+        id: 'hf_guild_archon',
+        fallback: 'Tovin Okafor',
+        title: 'Guild Factor-General',
+        role: 'faction_leader',
+        factionId: guild,
+        ageYears: 46,
+        homeCorridorId: mod.corridors[1]?.corridorId ?? 'cor_iron_pass',
+        notoriety: 76,
+        deed: 'Maintains the Ironridge relay depots and medicine exchanges.',
+      },
+      {
+        id: 'hf_guild_warden',
+        fallback: 'Sera Lin',
+        title: 'Pass Constable',
+        role: 'city_warden',
+        factionId: guild,
+        ageYears: 37,
+        homeCorridorId: mod.corridors[1]?.corridorId ?? 'cor_iron_pass',
+        notoriety: 58,
+        deed: 'Built stone toll watchtowers at Ironridge Pass.',
+      },
+      {
+        id: 'hf_pirate_chieftain',
+        fallback: 'Kaelen Thorne',
+        title: 'Bloodclaw Warlord',
+        role: 'raider_captain',
+        factionId: pirate,
+        ageYears: 39,
+        homeCorridorId: mod.corridors[2]?.corridorId ?? 'cor_salt_ravine',
+        notoriety: 84,
+        deed: 'Levies steel tribute across the Salt Ravine raids.',
+      },
+      {
+        id: 'hf_pirate_raider',
+        fallback: 'Nadia Cross',
+        title: 'Ravine Reaver',
+        role: 'raider_captain',
+        factionId: pirate,
+        ageYears: 31,
+        homeCorridorId: mod.corridors[2]?.corridorId ?? 'cor_salt_ravine',
+        notoriety: 64,
+        deed: 'Ambushes unescorted iron haulers in dust storms.',
+      },
+    ];
+
+    for (let i = 0; i < seedDefs.length; i++) {
+      const def = seedDefs[i];
+      mod.histfigs.push({
+        id: def.id,
+        name: pickHistName(def.fallback, i),
+        title: def.title,
+        role: def.role,
+        factionId: def.factionId,
+        ageYears: def.ageYears,
+        status: 'alive',
+        homeCorridorId: def.homeCorridorId,
+        controlledSettlementIds: [],
+        notoriety: def.notoriety,
+        deeds: [def.deed],
+        treatyPartnerFactionIds: [],
+        lastSimulatedWorldDay: today,
+      });
+    }
+  }
+
+  return { histfigs: mod.histfigs, corridors: mod.corridors };
+}
+
+/**
+ * Kenshi Dynamic World State trigger: killing, imprisoning, exiling, or allying
+ * a named `histfig` flips connected corridors, trade price modifiers, banditry,
+ * world nodes, and any linked distant settlements in `settlementContinuity14`.
+ */
+export function setHistfigStatus(
+  state: GameState,
+  histfigId: string,
+  newStatus: HistfigStatus,
+  options?: {
+    reason?: string;
+    successorFactionId?: FactionId;
+    actorName?: string;
+  }
+): HistfigWorldStateFlipResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  ensureDynamicHistfigsAndCorridors(state);
+  const histfigs = mod.histfigs!;
+  const flags = mod.worldStateFlags!;
+
+  const fig = histfigs.find((h) => h.id === histfigId);
+  if (!fig) {
+    return {
+      ok: false,
+      reason: 'histfig_not_found',
+      activatedFlags: [],
+      flippedCorridorIds: [],
+      flippedSettlementIds: [],
+      headline: '',
+    };
+  }
+
+  const prevStatus = fig.status;
+  fig.status = newStatus;
+  const today = getWorldDay(state);
+  fig.lastSimulatedWorldDay = today;
+
+  const faction = findFaction(state, fig.factionId);
+  const isPirate = faction?.kind === 'pirate' || fig.role === 'raider_captain';
+  const outlanderId = state.factions?.find((f) => f.kind === 'outlander')?.id ?? 'outlander';
+  const guildId = state.factions?.find((f) => f.kind === 'guild')?.id ?? 'guild';
+  const pirateId = state.factions?.find((f) => f.kind === 'pirate')?.id ?? 'pirate';
+
+  const connectedCorridors = mod.corridors.filter(
+    (c) => c.corridorId === fig.homeCorridorId || c.controllingFactionId === fig.factionId
+  );
+  const flippedCorridorIds: string[] = [];
+  const flippedSettlementIds: string[] = [];
+  const activatedFlags: WorldStateFlagRecord[] = [];
+
+  const actorTag = options?.actorName ? ` by ${options.actorName}` : '';
+  const reasonTag = options?.reason ? ` (${options.reason})` : '';
+  let headline = `${fig.title} ${fig.name} status shifted ${prevStatus} -> ${newStatus}${actorTag}${reasonTag}.`;
+
+  if (newStatus === 'dead' || newStatus === 'imprisoned' || newStatus === 'exiled') {
+    if (isPirate) {
+      const successor = options?.successorFactionId ?? outlanderId;
+      const flagId = `ws_raider_fall_${fig.id}`;
+      for (const c of connectedCorridors) {
+        c.crimeIndex = clamp(c.crimeIndex - 28, 0, 100);
+        c.safetyScore = clamp(c.safetyScore + 24, 0, 100);
+        c.priceIndexMultiplier = round2(clamp(c.priceIndexMultiplier - 0.18, 0.75, 2.5));
+        if (c.controllingFactionId === fig.factionId) {
+          c.controllingFactionId = successor;
+        }
+        c.recentUpheavals.push({
+          worldDay: today,
+          kind: 'district_takeover',
+          summary: `${fig.name} (${newStatus}): ${successor} reclaimed ${c.name}; banditry plunged.`,
+        });
+        flippedCorridorIds.push(c.corridorId);
+      }
+
+      // Update matching world nodes safely
+      for (const node of state.worldNodes ?? []) {
+        if (node.kind === 'pirate_camp' && !node.resolved) {
+          node.risk = 'low';
+          node.clueText = `${node.clueText} (${fig.name} ${newStatus} — garrison weakened.)`;
+        }
+      }
+
+      // Flip linked distant settlements in settlementContinuity14 via registered hook
+      for (const sid of fig.controlledSettlementIds) {
+        const res = worldStateSettlementFlipHook?.(state, sid, {
+          flagId,
+          newPolicy: 'generous_rations',
+          newLeaderName: `${successor} Garrison`,
+          moraleDelta: 12,
+          headline: `${fig.name} was ${newStatus}; ${successor} liberated the trade road.`,
+        });
+        if (res?.ok) flippedSettlementIds.push(sid);
+      }
+
+      adjustFactionGoodwill(state, outlanderId, 10);
+      adjustFactionGoodwill(state, guildId, 8);
+      if (faction) adjustFactionGoodwill(state, faction.id, -15);
+
+      headline = `${fig.title} ${fig.name} ${newStatus}${actorTag}! Raider toll roads collapsed and ${successor} secured the corridor.`;
+      const flag: WorldStateFlagRecord = {
+        flagId,
+        label: `${fig.name} Fallen — Corridor Pacified`,
+        triggerHistfigId: fig.id,
+        triggerHistfigName: fig.name,
+        triggerStatus: newStatus,
+        activatedWorldDay: today,
+        affectedCorridorIds: [...flippedCorridorIds],
+        affectedSettlementIds: [...flippedSettlementIds],
+        priceModifiers: { medicine: -0.1, steel: -0.08, meal: -0.06 },
+        banditryDelta: -28,
+        newControllerFactionId: successor,
+        active: true,
+        summary: headline,
+      };
+      flags[flagId] = flag;
+      activatedFlags.push(flag);
+    } else {
+      // Civic / guild leader fallen -> power vacuum & bandit surge (Kenshi-style upheaval!)
+      const successor = options?.successorFactionId ?? pirateId;
+      const flagId = `ws_civic_vacuum_${fig.id}`;
+      for (const c of connectedCorridors) {
+        applyLeadershipTurnover(state, c.corridorId, {
+          newControllerFactionId: successor,
+          transitionKind: 'violent_coup',
+          newLeaderName: successor === pirateId ? 'Opportunist Reavers' : `${successor} Regent`,
+        });
+        flippedCorridorIds.push(c.corridorId);
+      }
+
+      for (const sid of fig.controlledSettlementIds) {
+        const res = worldStateSettlementFlipHook?.(state, sid, {
+          flagId,
+          newPolicy: 'martial_law',
+          newLeaderName: 'Emergency Regency',
+          moraleDelta: -14,
+          headline: `Loss of ${fig.name} (${newStatus}) plunged regional roads into turmoil.`,
+        });
+        if (res?.ok) flippedSettlementIds.push(sid);
+      }
+
+      if (faction) adjustFactionGoodwill(state, faction.id, -22);
+
+      headline = `${fig.title} ${fig.name} ${newStatus}${actorTag}! Power vacuum sparked banditry and supply spikes along connected roads.`;
+      const flag: WorldStateFlagRecord = {
+        flagId,
+        label: `${fig.name} Lost — Regional Upheaval`,
+        triggerHistfigId: fig.id,
+        triggerHistfigName: fig.name,
+        triggerStatus: newStatus,
+        activatedWorldDay: today,
+        affectedCorridorIds: [...flippedCorridorIds],
+        affectedSettlementIds: [...flippedSettlementIds],
+        priceModifiers: { medicine: 0.16, meal: 0.14, steel: 0.12 },
+        banditryDelta: 25,
+        newControllerFactionId: successor,
+        active: true,
+        summary: headline,
+      };
+      flags[flagId] = flag;
+      activatedFlags.push(flag);
+    }
+  } else if (newStatus === 'allied') {
+    const flagId = `ws_alliance_${fig.id}`;
+    for (const c of connectedCorridors) {
+      c.safetyScore = clamp(c.safetyScore + 12, 0, 100);
+      c.crimeIndex = clamp(c.crimeIndex - 10, 0, 100);
+      c.priceIndexMultiplier = round2(clamp(c.priceIndexMultiplier - 0.1, 0.75, 2.5));
+      flippedCorridorIds.push(c.corridorId);
+    }
+    for (const sid of fig.controlledSettlementIds) {
+      const res = worldStateSettlementFlipHook?.(state, sid, {
+        flagId,
+        newPolicy: 'generous_rations',
+        moraleDelta: 8,
+        headline: `${fig.name} ratified a mutual-aid corridor pact with ${state.colonyName}.`,
+      });
+      if (res?.ok) flippedSettlementIds.push(sid);
+    }
+    if (faction) adjustFactionGoodwill(state, faction.id, 15);
+    mod.treatyModifiers[fig.factionId] = round2(
+      clamp((mod.treatyModifiers[fig.factionId] ?? 0) - 0.08, -0.25, 0.25)
+    );
+    headline = `${fig.title} ${fig.name} swore an alliance pact — safer trade convoys and preferred exchange rates!`;
+    const flag: WorldStateFlagRecord = {
+      flagId,
+      label: `${fig.name} Alliance Pact`,
+      triggerHistfigId: fig.id,
+      triggerHistfigName: fig.name,
+      triggerStatus: newStatus,
+      activatedWorldDay: today,
+      affectedCorridorIds: [...flippedCorridorIds],
+      affectedSettlementIds: [...flippedSettlementIds],
+      priceModifiers: { wood: -0.06, steel: -0.06, meal: -0.05 },
+      banditryDelta: -10,
+      newControllerFactionId: fig.factionId,
+      active: true,
+      summary: headline,
+    };
+    flags[flagId] = flag;
+    activatedFlags.push(flag);
+  }
+
+  fig.deeds.push(`Day ${today}: ${headline}`);
+  if (fig.deeds.length > 8) fig.deeds.splice(0, fig.deeds.length - 8);
+  pushWorldNews(state, `[World State] ${headline}`);
+
+  return {
+    ok: true,
+    histfig: fig,
+    activatedFlags,
+    flippedCorridorIds,
+    flippedSettlementIds,
+    headline,
+  };
+}
+
+export function getActiveWorldStateFlags(state: GameState): WorldStateFlagRecord[] {
+  const mod = ensureGeopoliticsLegacy17(state);
+  return Object.values(mod.worldStateFlags ?? {}).filter((f) => f && f.active);
+}
+
+/**
+ * Aggregates active Kenshi world-state price deltas into clamped multipliers
+ * (strictly respecting RimFront's [0.82, 1.25] zero-arbitrage bounds).
+ */
+export function getWorldStateMarketMultipliers(
+  state: GameState
+): Partial<Record<ResourceType, number>> {
+  const active = getActiveWorldStateFlags(state);
+  const accum: Partial<Record<ResourceType, number>> = {
+    wood: 1,
+    stone: 1,
+    meal: 1,
+    steel: 1,
+    medicine: 1,
+  };
+  for (const flag of active) {
+    for (const [res, delta] of Object.entries(flag.priceModifiers ?? {})) {
+      const k = res as ResourceType;
+      if (typeof delta === 'number' && Number.isFinite(delta)) {
+        accum[k] = round2(clamp((accum[k] ?? 1) + delta, 0.82, 1.25));
+      }
+    }
+  }
+  return accum;
+}
+
+/**
+ * Daily autonomous progression for `histfigs`: aging, regional treaties,
+ * border skirmishes, and natural succession without player intervention.
+ */
+export function stepDynamicHistfigsDay(state: GameState): {
+  agedCount: number;
+  autonomousEvents: string[];
+  activeWorldFlags: string[];
+} {
+  const mod = ensureGeopoliticsLegacy17(state);
+  ensureDynamicHistfigsAndCorridors(state);
+  const histfigs = mod.histfigs!;
+  const today = getWorldDay(state);
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 18001));
+
+  let agedCount = 0;
+  const autonomousEvents: string[] = [];
+
+  for (const fig of histfigs) {
+    if (fig.status === 'dead') continue;
+    const elapsedDays = Math.max(0, today - fig.lastSimulatedWorldDay);
+    if (elapsedDays <= 0) continue;
+
+    // 60 world days = 1 full year (4 seasons * 15 days)
+    fig.ageYears = round2(fig.ageYears + elapsedDays / 60);
+    fig.lastSimulatedWorldDay = today;
+    agedCount += 1;
+
+    // Natural old-age succession at >= 74 years
+    if (fig.ageYears >= 74 && fig.status === 'alive') {
+      fig.status = 'dead';
+      const note = `${fig.title} ${fig.name} passed away of old age at ${Math.floor(fig.ageYears)}; a local heir took office.`;
+      fig.deeds.push(`Day ${today}: ${note}`);
+      autonomousEvents.push(note);
+      pushWorldNews(state, `[Histfig] ${note}`);
+      continue;
+    }
+
+    // Deterministic autonomous regional action every ~7 days
+    const h = stableHash32(`${seed}:${today}:${fig.id}`) % 100;
+    if (today % 7 === 0 && h < 18 && (fig.status === 'alive' || fig.status === 'allied')) {
+      const corridor = mod.corridors.find((c) => c.corridorId === fig.homeCorridorId);
+      if (fig.role === 'raider_captain' && corridor) {
+        corridor.crimeIndex = clamp(corridor.crimeIndex + 4, 0, 100);
+        corridor.safetyScore = clamp(corridor.safetyScore - 3, 0, 100);
+        const note = `${fig.name} raided a stray convoy along ${corridor.name} (crime ${corridor.crimeIndex}).`;
+        fig.deeds.push(`Day ${today}: ${note}`);
+        if (fig.deeds.length > 8) fig.deeds.shift();
+        autonomousEvents.push(note);
+        pushWorldNews(state, `[Histfig] ${note}`);
+      } else if (corridor) {
+        // Sign or reinforce a regional compact / patrol
+        const otherFaction = (state.factions ?? []).find(
+          (f) => f.id !== fig.factionId && f.kind !== 'pirate'
+        );
+        if (otherFaction && !fig.treatyPartnerFactionIds.includes(otherFaction.id)) {
+          fig.treatyPartnerFactionIds.push(otherFaction.id);
+          corridor.safetyScore = clamp(corridor.safetyScore + 4, 0, 100);
+          corridor.crimeIndex = clamp(corridor.crimeIndex - 3, 0, 100);
+          const note = `${fig.title} ${fig.name} signed a road-watch compact with ${otherFaction.name} on ${corridor.name}.`;
+          fig.deeds.push(`Day ${today}: ${note}`);
+          if (fig.deeds.length > 8) fig.deeds.shift();
+          autonomousEvents.push(note);
+          pushWorldNews(state, `[Histfig] ${note}`);
+        }
+      }
+    }
+  }
+
+  return {
+    agedCount,
+    autonomousEvents,
+    activeWorldFlags: getActiveWorldStateFlags(state).map((f) => f.flagId),
+  };
+}
+
+// ============================================================================
+// 22. Wave 8 (W8-E): Going Medieval Favors-vs-Demands Reciprocal Diplomacy
+// ============================================================================
+
+export type FactionFavorEventKind =
+  | 'aid_granted'
+  | 'demand_fulfilled'
+  | 'demand_refused'
+  | 'favor_redeemed';
+
+export interface FactionFavorHistoryEntry {
+  worldDay: number;
+  kind: FactionFavorEventKind;
+  delta: number;
+  summary: string;
+}
+
+export interface FactionFavorLedger {
+  factionId: FactionId;
+  favorBalance: number; // -100..+100 (positive = faction owes us favors)
+  aidGrantedCount: number;
+  demandsFulfilledCount: number;
+  demandsRefusedCount: number;
+  favorsRedeemedCount: number;
+  lastInteractionWorldDay: number;
+  history: FactionFavorHistoryEntry[];
+}
+
+export type FactionFavorKind =
+  | 'raid_relief'
+  | 'suppress_bandits'
+  | 'send_apprentice'
+  | 'rare_blueprint'
+  | 'trade_rebate';
+
+export interface FactionFavorRequestResult {
+  ok: boolean;
+  reason?: string;
+  favorKind: FactionFavorKind;
+  costFavors: number;
+  remainingBalance: number;
+  effectSummary: string;
+}
+
+export interface FactionDemandSpec {
+  resource: ResourceType;
+  amount: number;
+  label: string;
+}
+
+export interface FactionDemandResponseResult {
+  ok: boolean;
+  reason?: string;
+  accepted: boolean;
+  favorDelta: number;
+  goodwillDelta: number;
+  favorBalance: number;
+  summary: string;
+}
+
+const FAVOR_COST_TABLE: Record<FactionFavorKind, number> = {
+  trade_rebate: 10,
+  suppress_bandits: 14,
+  send_apprentice: 16,
+  raid_relief: 20,
+  rare_blueprint: 24,
+};
+
+export function getFactionFavorLedger(
+  state: GameState,
+  factionId: FactionId
+): FactionFavorLedger {
+  const mod = ensureGeopoliticsLegacy17(state);
+  if (!isPlainObject(mod.factionFavors)) mod.factionFavors = {};
+  const existing = mod.factionFavors[factionId];
+  if (existing && existing.factionId === factionId) {
+    if (!Array.isArray(existing.history)) existing.history = [];
+    return existing;
+  }
+  const fresh: FactionFavorLedger = {
+    factionId,
+    favorBalance: 0,
+    aidGrantedCount: 0,
+    demandsFulfilledCount: 0,
+    demandsRefusedCount: 0,
+    favorsRedeemedCount: 0,
+    lastInteractionWorldDay: getWorldDay(state),
+    history: [],
+  };
+  mod.factionFavors[factionId] = fresh;
+  return fresh;
+}
+
+export function recordFactionFavorEvent(
+  state: GameState,
+  factionId: FactionId,
+  kind: Exclude<FactionFavorEventKind, 'favor_redeemed'>,
+  magnitude: number,
+  summary: string
+): FactionFavorLedger {
+  const ledger = getFactionFavorLedger(state, factionId);
+  const mag = clamp(Math.round(Math.abs(magnitude)), 1, 40);
+  const today = getWorldDay(state);
+
+  let delta = 0;
+  let goodwillDelta = 0;
+  if (kind === 'aid_granted') {
+    delta = mag;
+    goodwillDelta = Math.max(2, Math.round(mag * 0.45));
+    ledger.aidGrantedCount += 1;
+  } else if (kind === 'demand_fulfilled') {
+    delta = Math.max(4, Math.round(mag * 0.85));
+    goodwillDelta = Math.max(2, Math.round(mag * 0.4));
+    ledger.demandsFulfilledCount += 1;
+  } else {
+    // demand_refused
+    delta = -mag;
+    goodwillDelta = -Math.max(2, Math.round(mag * 0.5));
+    ledger.demandsRefusedCount += 1;
+  }
+
+  ledger.favorBalance = clamp(ledger.favorBalance + delta, -100, 100);
+  ledger.lastInteractionWorldDay = today;
+  ledger.history.push({ worldDay: today, kind, delta, summary });
+  if (ledger.history.length > 16) ledger.history.splice(0, ledger.history.length - 16);
+
+  if (goodwillDelta !== 0) {
+    adjustFactionGoodwill(state, factionId, goodwillDelta);
+  }
+  return ledger;
+}
+
+export function respondToFactionDemand(
+  state: GameState,
+  factionId: FactionId,
+  demand: FactionDemandSpec,
+  accept: boolean
+): FactionDemandResponseResult {
+  const amount = Math.max(1, Math.floor(demand.amount));
+  const f = findFaction(state, factionId);
+  const fName = f?.name ?? factionId;
+
+  if (accept) {
+    const have = state.resources[demand.resource] ?? 0;
+    if (have < amount) {
+      return {
+        ok: false,
+        reason: 'insufficient_resources_for_demand',
+        accepted: false,
+        favorDelta: 0,
+        goodwillDelta: 0,
+        favorBalance: getFactionFavorLedger(state, factionId).favorBalance,
+        summary: `Not enough ${demand.resource} (${have}/${amount}) to fulfill ${fName}'s demand.`,
+      };
+    }
+    state.resources[demand.resource] = have - amount;
+    const favorGain = clamp(Math.round(6 + amount * 0.4), 6, 24);
+    const prevGoodwill = f?.goodwill ?? 0;
+    const ledger = recordFactionFavorEvent(
+      state,
+      factionId,
+      'demand_fulfilled',
+      favorGain,
+      `Delivered ${amount} ${demand.resource} (${demand.label}) to ${fName}.`
+    );
+    const actualGoodwillDelta = (f?.goodwill ?? prevGoodwill) - prevGoodwill;
+    return {
+      ok: true,
+      accepted: true,
+      favorDelta: ledger.history[ledger.history.length - 1]?.delta ?? favorGain,
+      goodwillDelta: actualGoodwillDelta,
+      favorBalance: ledger.favorBalance,
+      summary: `Fulfilled ${fName}'s demand (${amount} ${demand.resource}); favor balance is now ${ledger.favorBalance}.`,
+    };
+  }
+
+  const penalty = clamp(Math.round(5 + amount * 0.25), 5, 16);
+  const prevGoodwill = f?.goodwill ?? 0;
+  const ledger = recordFactionFavorEvent(
+    state,
+    factionId,
+    'demand_refused',
+    penalty,
+    `Refused ${fName}'s demand for ${amount} ${demand.resource} (${demand.label}).`
+  );
+  const actualGoodwillDelta = (f?.goodwill ?? prevGoodwill) - prevGoodwill;
+  return {
+    ok: true,
+    accepted: false,
+    favorDelta: ledger.history[ledger.history.length - 1]?.delta ?? -penalty,
+    goodwillDelta: actualGoodwillDelta,
+    favorBalance: ledger.favorBalance,
+    summary: `Refused ${fName}'s demand; favor balance dropped to ${ledger.favorBalance}.`,
+  };
+}
+
+export function requestFactionFavor(
+  state: GameState,
+  factionId: FactionId,
+  favorKind: FactionFavorKind
+): FactionFavorRequestResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  const ledger = getFactionFavorLedger(state, factionId);
+  const cost = FAVOR_COST_TABLE[favorKind];
+  const f = findFaction(state, factionId);
+  const fName = f?.name ?? factionId;
+
+  if (ledger.favorBalance < cost) {
+    return {
+      ok: false,
+      reason: 'insufficient_favor_balance',
+      favorKind,
+      costFavors: cost,
+      remainingBalance: ledger.favorBalance,
+      effectSummary: `Need ${cost} favor with ${fName} (currently ${ledger.favorBalance}).`,
+    };
+  }
+
+  const today = getWorldDay(state);
+  ledger.favorBalance = clamp(ledger.favorBalance - cost, -100, 100);
+  ledger.favorsRedeemedCount += 1;
+  ledger.lastInteractionWorldDay = today;
+
+  let effectSummary = '';
+  if (favorKind === 'suppress_bandits') {
+    ensureDynamicHistfigsAndCorridors(state);
+    const targetCorridor =
+      [...mod.corridors].sort((a, b) => b.crimeIndex - a.crimeIndex)[0];
+    if (targetCorridor) {
+      executeCrimeCrackdown(state, targetCorridor.corridorId, {
+        intensity: 'targeted_patrol',
+        enforcingFactionId: factionId,
+      });
+      effectSummary = `${fName} dispatched patrol riders along ${targetCorridor.name} (crime reduced to ${targetCorridor.crimeIndex}).`;
+    } else {
+      effectSummary = `${fName} swept frontier roads to deter bandit ambushes.`;
+    }
+  } else if (favorKind === 'trade_rebate') {
+    mod.treatyModifiers[factionId] = round2(
+      clamp((mod.treatyModifiers[factionId] ?? 0) - 0.1, -0.25, 0.25)
+    );
+    effectSummary = `${fName} granted a preferred caravan rebate (modifier ${mod.treatyModifiers[factionId]}).`;
+  } else if (favorKind === 'send_apprentice') {
+    const admitted = admitLodgingGuest(state, {
+      name: `${fName.split(' ')[0]} Apprentice`,
+      originFactionId: factionId,
+      skill: 'construction',
+      skillLevel: 7,
+      dailyBedFeeSilver: 2,
+      dailyMealFeeSilver: 1,
+      seasonLengthDays: 10,
+      availableGuestBeds: Math.max(
+        mod.lodgingGuests.filter((g) => g.status === 'staying').length + 1,
+        2
+      ),
+    });
+    effectSummary = admitted.ok
+      ? `${fName} sent a skilled seasonal apprentice (${admitted.guest?.name}) to assist the colony.`
+      : `${fName} pledged a seasonal apprentice once a spare bunk opens.`;
+  } else if (favorKind === 'rare_blueprint') {
+    const bpKey = `favor_bp_${factionId}_${today}`;
+    if (!mod.unlockedLateTechKeys.includes(bpKey)) {
+      mod.unlockedLateTechKeys.push(bpKey);
+    }
+    effectSummary = `${fName} shared a regional artisan blueprint schema (${bpKey}).`;
+  } else {
+    // raid_relief
+    recordHistoricalArc(state, {
+      factionId,
+      kind: 'former_comrade_dax',
+      title: `${fName} Rapid-Response Militia Pledge`,
+      involvedNames: [fName, state.colonyName],
+      originRegion: 'Frontier Road',
+      severity: 4,
+    });
+    effectSummary = `${fName} committed militia relief scouts for the next major raid.`;
+  }
+
+  ledger.history.push({
+    worldDay: today,
+    kind: 'favor_redeemed',
+    delta: -cost,
+    summary: effectSummary,
+  });
+  if (ledger.history.length > 16) ledger.history.splice(0, ledger.history.length - 16);
+  pushWorldNews(state, `[Favor] ${effectSummary}`);
+
+  return {
+    ok: true,
+    favorKind,
+    costFavors: cost,
+    remainingBalance: ledger.favorBalance,
+    effectSummary,
+  };
+}
+
+// ============================================================================
+// 23. Wave 8 (W8-E): Cross-Run Meta-Legacy Vault (`rimfront_meta_legacy_v1`)
+// ============================================================================
+
+export const META_LEGACY_VAULT_KEY = 'rimfront_meta_legacy_v1' as const;
+
+export interface MetaLegacyHero {
+  canonicalId: string;
+  name: string;
+  originColonyName: string;
+  originChallengeCode: string;
+  role: string;
+  topSkill: SkillKey;
+  scars: string[];
+  deeds: string[];
+  archivedDay: number;
+  fate: 'legend' | 'wanderer' | 'fallen_myth';
+}
+
+export interface MetaLegacyHeirloom {
+  heirloomId: string;
+  label: string;
+  kind: 'weapon_blueprint' | 'artifact_relic' | 'chronicle_tome';
+  makerName: string;
+  originColonyName: string;
+  deedInscription: string;
+  provenanceHolderRunId: string;
+  claimedInRunIds: string[];
+}
+
+export interface MetaLegacyLockedBond {
+  bondId: string;
+  personAId: string;
+  personAName: string;
+  personBId: string;
+  personBName: string;
+  kind: 'eternal_bond' | 'blood_rivalry' | 'sworn_oath';
+  storyLine: string;
+  originColonyName: string;
+}
+
+export interface MetaLegacyCampaignRecord {
+  runId: string;
+  colonyName: string;
+  challengeCode: string;
+  daysSurvived: number;
+  endingKind: string;
+}
+
+export interface MetaLegacyVaultV1 {
+  version: 1;
+  updatedAtWorldDay: number;
+  heroes: MetaLegacyHero[];
+  heirlooms: MetaLegacyHeirloom[];
+  lockedBonds: MetaLegacyLockedBond[];
+  campaignsRecorded: MetaLegacyCampaignRecord[];
+}
+
+export interface MetaLegacyRunEncounterSeed {
+  sourceCampaignCount: number;
+  visitingHeroes: Array<{
+    hero: MetaLegacyHero;
+    appearanceKind: 'inn_traveller' | 'world_rumor' | 'monument_myth';
+    introLine: string;
+  }>;
+  discoverableHeirlooms: Array<{
+    heirloom: MetaLegacyHeirloom;
+    discoveryHook: string;
+  }>;
+  echoedBonds: Array<{
+    bond: MetaLegacyLockedBond;
+    hearthsideStory: string;
+  }>;
+  zeroFreeCombatPowerGuaranteed: true;
+  zeroItemDuplicationGuaranteed: true;
+}
+
+export function createEmptyMetaLegacyVault(): MetaLegacyVaultV1 {
+  return {
+    version: 1,
+    updatedAtWorldDay: 0,
+    heroes: [],
+    heirlooms: [],
+    lockedBonds: [],
+    campaignsRecorded: [],
+  };
+}
+
+export function serializeMetaLegacyVault(vault: MetaLegacyVaultV1): string {
+  const compact: MetaLegacyVaultV1 = {
+    version: 1,
+    updatedAtWorldDay: Math.max(0, Math.floor(vault.updatedAtWorldDay || 0)),
+    heroes: (vault.heroes ?? []).slice(-12),
+    heirlooms: (vault.heirlooms ?? []).slice(-12),
+    lockedBonds: (vault.lockedBonds ?? []).slice(-12),
+    campaignsRecorded: (vault.campaignsRecorded ?? []).slice(-10),
+  };
+  return JSON.stringify(compact);
+}
+
+export function deserializeMetaLegacyVault(raw: string | null | undefined): MetaLegacyVaultV1 {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return createEmptyMetaLegacyVault();
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed) || parsed.version !== 1) {
+      return createEmptyMetaLegacyVault();
+    }
+    const heroes: MetaLegacyHero[] = Array.isArray(parsed.heroes)
+      ? parsed.heroes
+          .filter(
+            (h): h is MetaLegacyHero =>
+              isPlainObject(h) &&
+              typeof h.canonicalId === 'string' &&
+              typeof h.name === 'string' &&
+              h.canonicalId.length > 0 &&
+              h.name.length > 0
+          )
+          .slice(-12)
+          .map((h) => ({
+            canonicalId: h.canonicalId,
+            name: h.name,
+            originColonyName:
+              typeof h.originColonyName === 'string' ? h.originColonyName : 'Frontier Colony',
+            originChallengeCode:
+              typeof h.originChallengeCode === 'string' ? h.originChallengeCode : '',
+            role: typeof h.role === 'string' ? h.role : 'settler',
+            topSkill: (typeof h.topSkill === 'string' ? h.topSkill : 'construction') as SkillKey,
+            scars: Array.isArray(h.scars)
+              ? h.scars.filter((x): x is string => typeof x === 'string').slice(0, 6)
+              : [],
+            deeds: Array.isArray(h.deeds)
+              ? h.deeds.filter((x): x is string => typeof x === 'string').slice(0, 6)
+              : [],
+            archivedDay:
+              typeof h.archivedDay === 'number' && Number.isFinite(h.archivedDay)
+                ? Math.max(1, Math.floor(h.archivedDay))
+                : 1,
+            fate:
+              h.fate === 'legend' || h.fate === 'wanderer' || h.fate === 'fallen_myth'
+                ? h.fate
+                : 'legend',
+          }))
+      : [];
+
+    const heirlooms: MetaLegacyHeirloom[] = Array.isArray(parsed.heirlooms)
+      ? parsed.heirlooms
+          .filter(
+            (x): x is MetaLegacyHeirloom =>
+              isPlainObject(x) &&
+              typeof x.heirloomId === 'string' &&
+              typeof x.label === 'string' &&
+              x.heirloomId.length > 0 &&
+              x.label.length > 0
+          )
+          .slice(-12)
+          .map((x) => ({
+            heirloomId: x.heirloomId,
+            label: x.label,
+            kind:
+              x.kind === 'weapon_blueprint' ||
+              x.kind === 'artifact_relic' ||
+              x.kind === 'chronicle_tome'
+                ? x.kind
+                : 'weapon_blueprint',
+            makerName: typeof x.makerName === 'string' ? x.makerName : 'Unknown Smith',
+            originColonyName:
+              typeof x.originColonyName === 'string' ? x.originColonyName : 'Frontier Colony',
+            deedInscription:
+              typeof x.deedInscription === 'string' ? x.deedInscription : 'Forged on the frontier.',
+            provenanceHolderRunId:
+              typeof x.provenanceHolderRunId === 'string' ? x.provenanceHolderRunId : '',
+            claimedInRunIds: Array.isArray(x.claimedInRunIds)
+              ? Array.from(
+                  new Set(x.claimedInRunIds.filter((id): id is string => typeof id === 'string'))
+                )
+              : [],
+          }))
+      : [];
+
+    const lockedBonds: MetaLegacyLockedBond[] = Array.isArray(parsed.lockedBonds)
+      ? parsed.lockedBonds
+          .filter(
+            (b): b is MetaLegacyLockedBond =>
+              isPlainObject(b) &&
+              typeof b.bondId === 'string' &&
+              typeof b.personAName === 'string' &&
+              typeof b.personBName === 'string'
+          )
+          .slice(-12)
+          .map((b) => ({
+            bondId: b.bondId,
+            personAId: typeof b.personAId === 'string' ? b.personAId : b.personAName,
+            personAName: b.personAName,
+            personBId: typeof b.personBId === 'string' ? b.personBId : b.personBName,
+            personBName: b.personBName,
+            kind:
+              b.kind === 'eternal_bond' || b.kind === 'blood_rivalry' || b.kind === 'sworn_oath'
+                ? b.kind
+                : 'eternal_bond',
+            storyLine: typeof b.storyLine === 'string' ? b.storyLine : '',
+            originColonyName:
+              typeof b.originColonyName === 'string' ? b.originColonyName : 'Frontier Colony',
+          }))
+      : [];
+
+    const campaignsRecorded: MetaLegacyCampaignRecord[] = Array.isArray(parsed.campaignsRecorded)
+      ? parsed.campaignsRecorded
+          .filter(
+            (c): c is MetaLegacyCampaignRecord =>
+              isPlainObject(c) && typeof c.runId === 'string' && typeof c.challengeCode === 'string'
+          )
+          .slice(-10)
+          .map((c) => ({
+            runId: c.runId,
+            colonyName: typeof c.colonyName === 'string' ? c.colonyName : 'Frontier Colony',
+            challengeCode: c.challengeCode,
+            daysSurvived:
+              typeof c.daysSurvived === 'number' && Number.isFinite(c.daysSurvived)
+                ? Math.max(1, Math.floor(c.daysSurvived))
+                : 1,
+            endingKind: typeof c.endingKind === 'string' ? c.endingKind : 'active_archive',
+          }))
+      : [];
+
+    return {
+      version: 1,
+      updatedAtWorldDay:
+        typeof parsed.updatedAtWorldDay === 'number' && Number.isFinite(parsed.updatedAtWorldDay)
+          ? Math.max(0, Math.floor(parsed.updatedAtWorldDay))
+          : 0,
+      heroes,
+      heirlooms,
+      lockedBonds,
+      campaignsRecorded,
+    };
+  } catch {
+    return createEmptyMetaLegacyVault();
+  }
+}
+
+export function loadMetaLegacyVault(): MetaLegacyVaultV1 {
+  if (typeof globalThis.localStorage === 'undefined') {
+    return createEmptyMetaLegacyVault();
+  }
+  try {
+    return deserializeMetaLegacyVault(globalThis.localStorage.getItem(META_LEGACY_VAULT_KEY));
+  } catch {
+    return createEmptyMetaLegacyVault();
+  }
+}
+
+export function saveMetaLegacyVault(vault: MetaLegacyVaultV1): boolean {
+  if (typeof globalThis.localStorage === 'undefined') return false;
+  try {
+    globalThis.localStorage.setItem(META_LEGACY_VAULT_KEY, serializeMetaLegacyVault(vault));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearMetaLegacyVault(): void {
+  if (typeof globalThis.localStorage === 'undefined') return;
+  try {
+    globalThis.localStorage.removeItem(META_LEGACY_VAULT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function pickPawnTopSkill(p: Pawn): SkillKey {
+  const keys = Object.keys(p.skills) as SkillKey[];
+  let best: SkillKey = 'construction';
+  let bestVal = -1;
+  for (const k of keys) {
+    const val = p.skills[k] ?? 0;
+    if (val > bestVal) {
+      bestVal = val;
+      best = k;
+    }
+  }
+  return best;
+}
+
+function extractPawnScarsAndDeeds(p: Pawn, day: number): { scars: string[]; deeds: string[] } {
+  const scars: string[] = [];
+  if (p.bodyParts) {
+    for (const [slot, part] of Object.entries(p.bodyParts)) {
+      if (!part) continue;
+      if (part.scarred || part.status === 'critical') {
+        scars.push(
+          part.scarred
+            ? `Scarred ${slot.replace(/_/g, ' ')}`
+            : `Critical wound on ${slot.replace(/_/g, ' ')}`
+        );
+      }
+    }
+  }
+  const deeds: string[] = [];
+  const ls = p.lifeStats;
+  if (ls) {
+    if ((ls.raidersDowned ?? 0) > 0) deeds.push(`Fended off ${ls.raidersDowned} raiders`);
+    if ((ls.alliesRescued ?? 0) > 0) deeds.push(`Rescued ${ls.alliesRescued} comrades`);
+    if ((ls.structuresBuilt ?? 0) >= 5) deeds.push(`Raised ${ls.structuresBuilt} structures`);
+    if ((ls.mealsCooked ?? 0) >= 10) deeds.push(`Cooked ${ls.mealsCooked} frontier meals`);
+    if ((ls.patientsTended ?? 0) >= 3) deeds.push(`Tended ${ls.patientsTended} wounded`);
+  }
+  if (deeds.length === 0) {
+    deeds.push(`Endured ${Math.max(1, Math.floor(day))} days on the frontier`);
+  }
+  return { scars: scars.slice(0, 4), deeds: deeds.slice(0, 4) };
+}
+
+/**
+ * Persists a compact cross-run campaign legacy record into `rimfront_meta_legacy_v1`:
+ * - Top 1–3 heroes with real scars & deeds
+ * - Legendary Heirloom blueprints/items (strictly single-custody, deduplicated)
+ * - Locked eternal bonds & blood rivalries
+ * - Verified privacy-safe RF1 Seed+Challenge Code
+ */
+export function archiveRunToMetaLegacyVault(
+  state: GameState,
+  options?: {
+    endingKind?: string;
+    maxHeroes?: number;
+    maxHeirlooms?: number;
+    extraHeirlooms?: Array<{
+      id?: string;
+      label: string;
+      kind: MetaLegacyHeirloom['kind'];
+      makerName: string;
+      deedInscription: string;
+    }>;
+  }
+): {
+  ok: boolean;
+  vault: MetaLegacyVaultV1;
+  addedHeroes: number;
+  addedHeirlooms: number;
+  addedBonds: number;
+  challengeCode: string;
+} {
+  const vault = loadMetaLegacyVault();
+  const challengeCode = encodeStateChallengeCode(state);
+  const runId = state.colonyId || `run_${state.mapSeed ?? 1}_${state.day}`;
+  const today = getWorldDay(state);
+  const maxHeroes = clamp(Math.round(options?.maxHeroes ?? 3), 1, 5);
+  const maxHeirlooms = clamp(Math.round(options?.maxHeirlooms ?? 3), 1, 5);
+
+  let addedHeroes = 0;
+  let addedHeirlooms = 0;
+  let addedBonds = 0;
+
+  // 1. Rank & archive top heroes (deduplicated by canonicalId)
+  const colonyPawns = state.pawns.filter((p) => p.faction === 'colony');
+  const scoredPawns = [...colonyPawns].sort((a, b) => {
+    const scoreOf = (p: Pawn): number => {
+      const ls = p.lifeStats;
+      const statsScore = ls
+        ? (ls.raidersDowned ?? 0) * 12 +
+          (ls.alliesRescued ?? 0) * 14 +
+          (ls.structuresBuilt ?? 0) * 2 +
+          (ls.patientsTended ?? 0) * 5
+        : 0;
+      const skillSum = Object.values(p.skills).reduce((acc, v) => acc + (v ?? 0), 0);
+      return statsScore + skillSum + (state.mayorId === p.id ? 15 : 0);
+    };
+    return scoreOf(b) - scoreOf(a);
+  });
+
+  for (const p of scoredPawns.slice(0, maxHeroes)) {
+    const canonicalId = `hero_${runId}_${p.id}`;
+    if (vault.heroes.some((h) => h.canonicalId === canonicalId)) continue;
+    const { scars, deeds } = extractPawnScarsAndDeeds(p, state.day);
+    const topSkill = pickPawnTopSkill(p);
+    const activeRole =
+      Object.entries(p.roles ?? {}).find(([, enabled]) => Boolean(enabled))?.[0] ?? topSkill;
+    vault.heroes.push({
+      canonicalId,
+      name: p.name,
+      originColonyName: state.colonyName,
+      originChallengeCode: challengeCode,
+      role: activeRole,
+      topSkill,
+      scars,
+      deeds,
+      archivedDay: Math.max(1, Math.floor(state.day)),
+      fate: p.dead ? 'fallen_myth' : state.victory ? 'legend' : 'wanderer',
+    });
+    addedHeroes += 1;
+  }
+
+  // 2. Archive Heirlooms from lineageRegistry + explicit extraHeirlooms (strictly deduplicated!)
+  const mod = ensureGeopoliticsLegacy17(state);
+  const candidateHeirlooms: Array<{
+    heirloomId: string;
+    label: string;
+    kind: MetaLegacyHeirloom['kind'];
+    makerName: string;
+    deedInscription: string;
+  }> = [];
+
+  for (const regH of mod.lineageRegistry.heirlooms) {
+    const owner = mod.lineageRegistry.persons.find(
+      (p) => p.canonicalPersonId === regH.ownerCanonicalPersonId
+    );
+    candidateHeirlooms.push({
+      heirloomId: regH.assetId,
+      label: regH.label,
+      kind: 'artifact_relic',
+      makerName: owner?.fullName ?? scoredPawns[0]?.name ?? 'Frontier Artisan',
+      deedInscription: `Carried from ${state.colonyName} on Day ${state.day}.`,
+    });
+  }
+  for (const ex of options?.extraHeirlooms ?? []) {
+    candidateHeirlooms.push({
+      heirloomId: ex.id?.trim() || `hl_${runId}_${stableHash32(ex.label).toString(16)}`,
+      label: ex.label.trim(),
+      kind: ex.kind,
+      makerName: ex.makerName.trim() || 'Frontier Smith',
+      deedInscription: ex.deedInscription.trim() || `Forged at ${state.colonyName}.`,
+    });
+  }
+
+  for (const cand of candidateHeirlooms.slice(0, maxHeirlooms)) {
+    if (!cand.label) continue;
+    if (vault.heirlooms.some((h) => h.heirloomId === cand.heirloomId)) continue;
+    vault.heirlooms.push({
+      heirloomId: cand.heirloomId,
+      label: cand.label,
+      kind: cand.kind,
+      makerName: cand.makerName,
+      originColonyName: state.colonyName,
+      deedInscription: cand.deedInscription,
+      provenanceHolderRunId: runId,
+      claimedInRunIds: [runId],
+    });
+    addedHeirlooms += 1;
+  }
+
+  // 3. Archive locked eternal bonds (>= 65) and blood rivalries (<= -55) from state.relationships
+  const seenPairs = new Set<string>();
+  const relGraph = state.relationships ?? {};
+  for (const a of colonyPawns) {
+    const edges = relGraph[a.id];
+    if (!edges) continue;
+    for (const [bId, edge] of Object.entries(edges)) {
+      const score = edge?.opinion;
+      if (typeof score !== 'number' || !Number.isFinite(score)) continue;
+      const pairKey = [a.id, bId].sort().join(':');
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      const b = colonyPawns.find((p) => p.id === bId);
+      if (!b) continue;
+      if (score >= 65 || score <= -55) {
+        const bondId = `bond_${runId}_${pairKey}`;
+        if (vault.lockedBonds.some((x) => x.bondId === bondId)) continue;
+        const kind: MetaLegacyLockedBond['kind'] =
+          score <= -55 ? 'blood_rivalry' : score >= 85 ? 'eternal_bond' : 'sworn_oath';
+        vault.lockedBonds.push({
+          bondId,
+          personAId: a.id,
+          personAName: a.name,
+          personBId: b.id,
+          personBName: b.name,
+          kind,
+          storyLine:
+            kind === 'blood_rivalry'
+              ? `${a.name} and ${b.name} parted as bitter rivals at ${state.colonyName}.`
+              : `${a.name} and ${b.name} forged an unbroken bond at ${state.colonyName}.`,
+          originColonyName: state.colonyName,
+        });
+        addedBonds += 1;
+        if (addedBonds >= 3) break;
+      }
+    }
+    if (addedBonds >= 3) break;
+  }
+
+  // 4. Record campaign metadata
+  if (!vault.campaignsRecorded.some((c) => c.runId === runId)) {
+    vault.campaignsRecorded.push({
+      runId,
+      colonyName: state.colonyName,
+      challengeCode,
+      daysSurvived: Math.max(1, Math.floor(state.day)),
+      endingKind: options?.endingKind ?? (state.victory ? 'victory' : 'chronicle_snapshot'),
+    });
+  }
+
+  vault.updatedAtWorldDay = Math.max(vault.updatedAtWorldDay, today);
+  vault.heroes = vault.heroes.slice(-12);
+  vault.heirlooms = vault.heirlooms.slice(-12);
+  vault.lockedBonds = vault.lockedBonds.slice(-12);
+  vault.campaignsRecorded = vault.campaignsRecorded.slice(-10);
+
+  const ok = saveMetaLegacyVault(vault);
+  return { ok, vault, addedHeroes, addedHeirlooms, addedBonds, challengeCode };
+}
+
+/**
+ * Single-custody atomic heirloom claim across campaigns: guarantees an heirloom
+ * artifact/blueprint can NEVER be duplicated across or within the same run.
+ */
+export function claimMetaLegacyHeirloomInRun(
+  vault: MetaLegacyVaultV1,
+  heirloomId: string,
+  targetRunId: string
+): { ok: boolean; reason?: string; heirloom?: MetaLegacyHeirloom } {
+  const cleanRun = targetRunId.trim();
+  if (!cleanRun) return { ok: false, reason: 'invalid_target_run_id' };
+  const h = vault.heirlooms.find((x) => x.heirloomId === heirloomId);
+  if (!h) return { ok: false, reason: 'heirloom_not_found' };
+  if (h.provenanceHolderRunId === cleanRun || h.claimedInRunIds.includes(cleanRun)) {
+    return { ok: false, reason: 'heirloom_already_claimed_in_run' };
+  }
+  h.provenanceHolderRunId = cleanRun;
+  h.claimedInRunIds.push(cleanRun);
+  saveMetaLegacyVault(vault);
+  return { ok: true, heirloom: h };
+}
+
+/**
+ * Deterministically samples cross-run reappearances from `rimfront_meta_legacy_v1`
+ * for a new campaign: visitors, myths, and discoverable heirloom blueprints.
+ * Strictly zero free combat power and zero item duplication!
+ */
+export function sampleMetaLegacyEncountersForNewRun(
+  state: GameState,
+  vaultOverride?: MetaLegacyVaultV1
+): MetaLegacyRunEncounterSeed {
+  const vault = vaultOverride ?? loadMetaLegacyVault();
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 18001));
+  const currentRunId = state.colonyId || `run_${seed}_${state.day}`;
+
+  const eligibleHeroes = vault.heroes.filter((h) => !h.canonicalId.startsWith(`hero_${currentRunId}_`));
+  const visitingHeroes: MetaLegacyRunEncounterSeed['visitingHeroes'] = [];
+  if (eligibleHeroes.length > 0) {
+    const startIdx = stableHash32(`heroes:${seed}`) % eligibleHeroes.length;
+    const count = Math.min(2, eligibleHeroes.length);
+    for (let i = 0; i < count; i++) {
+      const hero = eligibleHeroes[(startIdx + i) % eligibleHeroes.length];
+      const appearanceKind: 'inn_traveller' | 'world_rumor' | 'monument_myth' =
+        hero.fate === 'fallen_myth'
+          ? 'monument_myth'
+          : i === 0
+            ? 'inn_traveller'
+            : 'world_rumor';
+      const scarText = hero.scars.length > 0 ? ` (${hero.scars[0]})` : '';
+      visitingHeroes.push({
+        hero,
+        appearanceKind,
+        introLine:
+          appearanceKind === 'monument_myth'
+            ? `Caravan songs still remember ${hero.name}${scarText} of ${hero.originColonyName}: ${hero.deeds[0] ?? 'stood the frontier'}.`
+            : `${hero.name}${scarText}, veteran of ${hero.originColonyName}, travels these roads sharing craft stories.`,
+      });
+    }
+  }
+
+  // Only sample heirlooms not already claimed in this run (zero duplication!)
+  const eligibleHeirlooms = vault.heirlooms.filter(
+    (h) => h.provenanceHolderRunId !== currentRunId && !h.claimedInRunIds.includes(currentRunId)
+  );
+  const discoverableHeirlooms: MetaLegacyRunEncounterSeed['discoverableHeirlooms'] = [];
+  if (eligibleHeirlooms.length > 0) {
+    const idx = stableHash32(`heirlooms:${seed}`) % eligibleHeirlooms.length;
+    const heirloom = eligibleHeirlooms[idx];
+    discoverableHeirlooms.push({
+      heirloom,
+      discoveryHook: `Rumors place "${heirloom.label}" (forged by ${heirloom.makerName} of ${heirloom.originColonyName}) along a distant ruin or trader dossier — must be earned, never granted free.`,
+    });
+  }
+
+  const eligibleBonds = vault.lockedBonds.filter((b) => !b.bondId.startsWith(`bond_${currentRunId}_`));
+  const echoedBonds: MetaLegacyRunEncounterSeed['echoedBonds'] = [];
+  if (eligibleBonds.length > 0) {
+    const idx = stableHash32(`bonds:${seed}`) % eligibleBonds.length;
+    const bond = eligibleBonds[idx];
+    echoedBonds.push({
+      bond,
+      hearthsideStory: bond.storyLine || `Settlers recall the ${bond.kind.replace(/_/g, ' ')} of ${bond.personAName} and ${bond.personBName}.`,
+    });
+  }
+
+  return {
+    sourceCampaignCount: vault.campaignsRecorded.length,
+    visitingHeroes,
+    discoverableHeirlooms,
+    echoedBonds,
+    zeroFreeCombatPowerGuaranteed: true,
+    zeroItemDuplicationGuaranteed: true,
+  };
+}
+

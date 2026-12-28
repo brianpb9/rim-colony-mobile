@@ -1,6 +1,6 @@
 import { stockDeliveryChoice } from './stockDelivery';
 import { nextForemanReviewAt, takePlayerOrder } from './jobForeman';
-import { workshopChoice } from './workshop';
+import { issue, jobInfo, placeBatch, workshop, workshopChoice, type Product } from './workshop';
 import { cropOf, cropPlan, crops, ediblePlant, fieldSoil } from '../fieldCrops';
 import { canWorkHere, routeToWork, workSite } from './fieldSense';
 import { weighShiftPlan } from './mobilePlan';
@@ -10,7 +10,7 @@ import { kitchenPlan, recipes, storyCook } from '../recipes';
 import { deskStatus, researchOnly, scholarsDesk } from './scholar';
 import { quarryRoute } from './quarry';
 import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
-import { sewingLabel, startTailoring, tailoringOrder, warmth } from '../character/wardrobe';
+import { clothStock, sewingLabel, startTailoring, tailoringOrder, warmth } from '../character/wardrobe';
 import { unburiedResident, startBurial } from './burial';
 import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
@@ -29,10 +29,11 @@ import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
-import { getAmbientTemperature } from '../engine';
+import { getAmbientTemperature, getStationRoomWorkModifiers } from '../engine';
 import { canColonyReach, findPath } from '../pathfinding';
 import { getRelation } from '../social/social';
 import { findCompanion } from '../social/bonds';
+import { findSocialVenueTile } from './roomDynamics';
 import {
   BodyPartSlot,
   DecisionTraceEntry,
@@ -823,11 +824,17 @@ export function chooseUtilityJob(
       canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true));
     const kitchens=[...poweredStoves,...campfires].filter(t=>freeKitchen(t) &&
       (t.structure?.type!=='stove' || canHeatStove(state,t,hasFire)));
-    const cost=(t:Tile)=>dist(pawn.x,pawn.y,t.x+.5,t.y+.5)-(t.structure?.type==='stove'?3:0);
+    const kitchenModScore = (t: Tile) =>
+      (getStationRoomWorkModifiers(state, t.x, t.y, t.structure?.type).speedMultiplier - 1) * 10;
+    const cost = (t: Tile) =>
+      dist(pawn.x, pawn.y, t.x + 0.5, t.y + 0.5) -
+      (t.structure?.type === 'stove' ? 3 : 0) -
+      kitchenModScore(t) * 0.6;
     const kitchen = kitchens.sort((a,b)=>cost(a)-cost(b)).find(t=>canColonyReach(state,pawn.x,pawn.y,t.x,t.y,true));
     if (kitchen && kitchen.structure) {
       const lowFood = state.resources.meal < colonistCount * 2;
       const lowFoodBoost = lowFood ? 14 : 0;
+      const kitchenRoomBonus = Math.round(kitchenModScore(kitchen) * 0.5);
       candidates.push({
         jobType: 'cook', adviserSite: kitchen,
         label: 'Cooking',
@@ -836,6 +843,7 @@ export function chooseUtilityJob(
           pawn.skills.cooking * 1.2 +
           mentorCook.bonus +
           lowFoodBoost + provisionPriority(state,pawn,'cook') +
+          kitchenRoomBonus +
           workSchedMod,
         reason: joinReason(
           lowFood
@@ -869,7 +877,144 @@ export function chooseUtilityJob(
   }
 
   const batch=workshopChoice(state,pawn);
-  if(batch)candidates.push(batch);
+  if (batch) {
+    candidates.push(batch);
+  } else if (
+    idx.blueprints.length === 0 &&
+    !sleepHour &&
+    !needsMedicalRest &&
+    !protestingPromise &&
+    !pawn.carrying &&
+    pawn.food >= 42 &&
+    pawn.rest >= 40 &&
+    pawn.bleeding <= 0 &&
+    !state.pendingRaidNegotiation &&
+    !state.defense &&
+    idx.fireTiles.length === 0 &&
+    !state.pawns.some(
+      (v) =>
+        !v.dead &&
+        isAtCamp(v) &&
+        (v.faction === 'colony'
+          ? v.downed || v.bleeding > 0
+          : (v.faction === 'raider' || v.faction === 'animal') && !v.downed && !v.fleeing)
+    )
+  ) {
+    // DF/Clanfolk Autonomous Surplus Work Awareness: when blueprints & queue are
+    // clear and basic survival needs are met, idle colonists pick up auto-supply
+    // workshop jobs from genuine surplus instead of pacing idle on the boardwalk.
+    const q = workshop(state);
+    if (q.orders.length === 0) {
+      const autoSurplus =
+        state.autopilot?.enabled === true &&
+        handsFreeActive(state) &&
+        idx.shelteredBeds >= colonistCount;
+      const fiber = clothStock(state).fiber;
+      const wood = state.resources.wood;
+      const steel = state.resources.steel;
+      const rawFood = state.resources.raw_food;
+      const meals = state.resources.meal;
+      const med = state.resources.medicine;
+      const mealFloor = Math.max(4, Math.ceil(colonistCount * 1.5));
+
+      const surplusQueuePlan: Array<{ product: Product; needed: boolean; why: string }> = [
+        {
+          product: 'biscuits',
+          needed: q.flour >= 3 && meals < Math.max(10, colonistCount * 4) && rawFood >= (autoSurplus ? 4 : 12),
+          why: 'auto-supply travel biscuits from surplus flour',
+        },
+        {
+          product: 'bread',
+          needed: q.flour >= 2 && meals < Math.max(10, colonistCount * 4) && wood >= (autoSurplus ? 50 : 180),
+          why: 'auto-supply hearth bread from surplus flour',
+        },
+        {
+          product: 'flour',
+          needed: q.flour < 6 && rawFood >= (autoSurplus ? 10 : 20),
+          why: 'auto-supply milling surplus grain into flour',
+        },
+        {
+          product: 'picks',
+          needed:
+            meals >= mealFloor &&
+            q.picks < 24 &&
+            steel >= (autoSurplus ? 45 : 80) &&
+            wood >= (autoSurplus ? 100 : 180),
+          why: 'auto-supply tempered picks from surplus steel',
+        },
+        {
+          product: 'tools',
+          needed:
+            meals >= mealFloor &&
+            q.tools < 12 &&
+            steel >= (autoSurplus ? 40 : 80) &&
+            wood >= (autoSurplus ? 100 : 180),
+          why: 'auto-supply carpenter tools from surplus steel & timber',
+        },
+        {
+          product: 'tincture',
+          needed:
+            meals >= mealFloor &&
+            med < Math.max(5, colonistCount + 1) &&
+            fiber >= (autoSurplus ? 6 : 12) &&
+            rawFood >= 10 &&
+            wood >= (autoSurplus ? 80 : 180),
+          why: 'auto-supply herbal tinctures for the infirmary',
+        },
+        {
+          product: 'dressing',
+          needed:
+            meals >= mealFloor &&
+            med < Math.max(5, colonistCount + 1) &&
+            fiber >= (autoSurplus ? 6 : 12) &&
+            wood >= (autoSurplus ? 80 : 180),
+          why: 'auto-supply boiled dressings from surplus fiber',
+        },
+      ];
+
+      for (const plan of surplusQueuePlan) {
+        if (!plan.needed) continue;
+        if (q.orders.some((o) => o.product === plan.product)) continue;
+        const recipe = jobInfo(plan.product);
+        const rolePrio = getRolePriority(pawn, recipe.role);
+        if (rolePrio <= 0) continue;
+        if (issue(state, plan.product, q)) continue;
+        const stationTiles = (idx.structureTiles[recipe.bench] ?? []).filter(
+          (t) =>
+            t.structure?.type === recipe.bench &&
+            t.structure.hp > 0 &&
+            !t.fire &&
+            t.designation !== 'deconstruct' &&
+            !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
+            canColonyReach(state, pawn.x, pawn.y, t.x, t.y, true)
+        );
+        if (stationTiles.length === 0) continue;
+        const bestStation = stationTiles
+          .slice()
+          .sort(
+            (a, b) =>
+              getStationRoomWorkModifiers(state, b.x, b.y, recipe.bench).speedMultiplier -
+                getStationRoomWorkModifiers(state, a.x, a.y, recipe.bench).speedMultiplier ||
+              dist(pawn.x, pawn.y, a.x + 0.5, a.y + 0.5) - dist(pawn.x, pawn.y, b.x + 0.5, b.y + 0.5)
+          )[0];
+        const roomMod = getStationRoomWorkModifiers(state, bestStation.x, bestStation.y, recipe.bench);
+        const roomBonus = Math.round((roomMod.speedMultiplier - 1) * 16);
+        candidates.push({
+          jobType: 'workshop',
+          adviserSite: bestStation,
+          label: `Auto-supply: ${recipe.name}`,
+          score: 48 + (4 - rolePrio) * 2 + roomBonus + workSchedMod,
+          reason: `${plan.why} (${roomMod.summary})`,
+          apply: () => {
+            if (!placeBatch(state, plan.product)) return false;
+            const started = workshopChoice(state, pawn);
+            return started ? started.apply() : false;
+          },
+        });
+        break;
+      }
+    }
+  }
   if (state.weaponOrders?.items?.length && buildPrio > 0 && !handsFreeActive(state)) {
     const order = availableWeaponOrder(state, pawn);
     if (order) candidates.push({
@@ -1331,42 +1476,70 @@ export function chooseUtilityJob(
     });
   }
 
-  // 8c. Horseshoes Recreation
-  const pin = nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
-  if (pin && (joyNeed > 24 || hearthTime || protestingPromise)) {
-    const rawRecScore = 35 + joyNeed * 0.45 + (hearthTime ? 12 : 0) + protestLeisureBoost;
-    const recScore = calmWorkday && (pawn.joy ?? 75) >= 60 ? Math.min(rawRecScore, 34) : rawRecScore;
+  // 8c. Social & Entertainment Venues (Frontier Tavern, Hearth Cafe, Entertainment Hall, Horseshoes)
+  const socialVenue = findSocialVenueTile(state, pawn);
+  const recTile =
+    socialVenue && socialVenue.venueKind !== 'table'
+      ? socialVenue.tile
+      : nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
+  const recKind = recTile?.structure?.type;
+  const pawnStress = (pawn as Pawn & { psychology?: { stress?: number } }).psychology?.stress ?? 0;
+  const venueStressBonus =
+    recKind === 'tavern_bar' ? 8 : recKind === 'hearth_cafe' || recKind === 'game_hall' ? 6 : 0;
+  if (recTile && (joyNeed > 20 || hearthTime || protestingPromise || pawnStress >= 65)) {
+    const rawRecScore =
+      35 +
+      joyNeed * 0.45 +
+      (hearthTime ? 12 : 0) +
+      venueStressBonus +
+      (pawnStress >= 65 ? 10 : 0) +
+      protestLeisureBoost;
+    const recScore = calmWorkday && (pawn.joy ?? 75) >= 60 && pawnStress < 65 ? Math.min(rawRecScore, 34) : rawRecScore;
+    const venueActionLabel =
+      recKind === 'tavern_bar'
+        ? 'Unwinding at Frontier Tavern'
+        : recKind === 'hearth_cafe'
+          ? 'Relaxing at Hearth Cafe'
+          : recKind === 'game_hall'
+            ? 'Playing at Entertainment Hall'
+            : 'Playing Horseshoes';
+    const venueReason =
+      recKind === 'tavern_bar'
+        ? `unwinding at the Frontier Tavern (joy ${Math.round(pawn.joy ?? 75)}%)`
+        : recKind === 'hearth_cafe'
+          ? `warming up at the Hearth Cafe (joy ${Math.round(pawn.joy ?? 75)}%)`
+          : recKind === 'game_hall'
+            ? `enjoying games & music at the Entertainment Hall (joy ${Math.round(pawn.joy ?? 75)}%)`
+            : `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`;
     candidates.push({
       jobType: 'recreation',
-      label: 'Recreation',
+      label: recKind === 'tavern_bar' ? 'Tavern' : recKind === 'hearth_cafe' ? 'Cafe' : recKind === 'game_hall' ? 'Game Hall' : 'Recreation',
       score: recScore,
       reason: joinReason(
-        protestingPromise
-          ? 'Protesting broken promise'
-          : `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`,
+        protestingPromise ? 'Protesting broken promise' : venueReason,
         protestingPromise ? 'refusing routine chores for recreation' : ''
       ),
       apply: () => {
-        const path = findPath(state, pawn.x, pawn.y, pin.x, pin.y, {
+        const path = findPath(state, pawn.x, pawn.y, recTile.x, recTile.y, {
           adjacentOk: true,
           faction: 'colony',
         });
         pawn.path = path;
         pawn.job = {
           type: 'recreation',
-          targetX: pin.x,
-          targetY: pin.y,
+          targetX: recTile.x,
+          targetY: recTile.y,
           progress: 0,
           progressMax: 4.0,
-          label: protestingPromise ? 'Protesting broken promise' : 'Playing Horseshoes',
+          label: protestingPromise ? 'Protesting broken promise' : venueActionLabel,
         };
         return true;
       },
     });
   }
 
-  // Fallback protest vigil when no campfire/table/horseshoe_pin is built yet
-  if (protestingPromise && !hearthSpot && !pin) {
+  // Fallback protest vigil when no campfire/table/venue is built yet
+  if (protestingPromise && !hearthSpot && !recTile) {
     candidates.push({
       jobType: 'hearth',
       label: 'Protest Vigil',

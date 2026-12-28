@@ -1,0 +1,1452 @@
+import {
+  evaluateSettlementProgression,
+  type CivicSystems14State,
+  type SettlementProgressionReport,
+  type SettlementTierId,
+} from './ai/civicSystems14';
+import { computeColonyForecast, type ColdRiskLevel } from './ai/colonyForecast';
+import { emitLiving } from './ai/living';
+import { isAtCamp } from './character/journey';
+import { getColonyIndex, isTileEnclosed } from './colonyIndex';
+import {
+  getTacticalMedicine17State,
+  recordFlankRaidExperience,
+  tickCrisisDeadlines,
+  type CardinalFlank,
+  type TacticalMedicine17State,
+} from './combat/tacticalMedicine17';
+import { getCachedRoomThermalMap, getColonyPower } from './engine';
+import {
+  collectOnMapSceneCandidates,
+  prioritizeSingleMapEvent,
+} from './platform/uxAndContent18';
+import {
+  auditLongHaulLogistics,
+  type HaulLogisticsAudit,
+} from './production/supplyLogistics15';
+import {
+  advanceCalendarLifeStages,
+  applyKinshipScaledGrief,
+  enforceLifeStageGuardrails,
+  getCivicPolitics16State,
+  reconcileAllDelegatedCommitments,
+  type CivicPolitics16State,
+} from './social/civicPolitics16';
+import {
+  advanceSariStage,
+  evaluateBedExpansionFulfillment,
+  getEverydayBonds16State,
+  initOpeningHumanArc,
+  resolveBedContention,
+  startSariStoryArc,
+  triggerRexToolMoment,
+  type EverydayBonds16State,
+} from './social/everydayBonds16';
+import { addPawnMemory, adjustRelation } from './social/social';
+import {
+  getRemainingDeerTrailBerries,
+  getSignatureStories16State,
+  initRexAttachment,
+  markRejectedTravelerDead,
+  observeDeerShelterBush,
+  recordOwnerDepartureForRex,
+  recordRejectedTraveler,
+  recordRexCareAction,
+  recordWeatherObservation,
+  resolveRexOwnerHomecoming,
+  type DeerTrailBerryLot,
+  type ProvenanceCookedBatch,
+  type SharedNamedRecipe,
+  type SignatureStories16State,
+} from './story/signatureStories16';
+import {
+  getStoryletDirectorSummary,
+  stepStoryletDirector18,
+  type StoryletDirectorSummary,
+} from './story/storyletDirector18';
+import type { GameState, Pawn, Tile } from './types';
+import { announce, type NewsCategory } from './world/campNews';
+import {
+  ensureGeopoliticsLegacy17,
+  generatePreLandingWorldHistory,
+  registerAutonomousCity,
+  stepAutonomousCityPolitics,
+  stepLodgingGuestsDay,
+  type GeopoliticsLegacy17State,
+} from './world/geopoliticsLegacy17';
+import { computeCellarShelfLife } from './world/pantryCare';
+import {
+  evaluateOldCityPowerAid,
+  evaluateStayAndProsperReadiness,
+} from './world/settlementEndings';
+import {
+  stepOrbitalProgram,
+  type TransportAndOrbit17State,
+} from './world/transportAndOrbit17';
+import { syncWorldDay } from './world/worldCalendar';
+
+// ============================================================================
+// Public Snapshot Types (Read-Only UI View Model)
+// ============================================================================
+
+export type SettlementDisplayTier = 'Camp' | 'Homestead' | 'Town' | 'Frontier Power';
+
+export interface LiveRuntimeCueSummary {
+  id: string;
+  category: string;
+  headline: string;
+  subline: string;
+  actionHint: string;
+  focusX?: number;
+  focusY?: number;
+  actorId?: string;
+}
+
+export interface LiveForecastSummary {
+  daysOfFoodLeft: number;
+  mealsPerDay: number;
+  effectiveMeals: number;
+  woodStock: number;
+  woodPerDayEstimate: number;
+  powerGeneratedW: number;
+  powerDemandW: number;
+  powerNetW: number;
+  batteryChargeWh: number;
+  powered: boolean;
+  haulAvgOneWayTiles: number;
+  haulExceedsThreshold: boolean;
+  coldRisk: ColdRiskLevel;
+  summaryLine: string;
+}
+
+export interface LiveEndingBranchReadiness {
+  branch: 'stay_and_endure' | 'migrate_frontier' | 'leave_world_orbit';
+  label: string;
+  ready: boolean;
+  score: number;
+  summary: string;
+}
+
+export interface LiveEndingReadinessSummary {
+  stayAndProsper: LiveEndingBranchReadiness;
+  migrateFrontier: LiveEndingBranchReadiness;
+  leaveOrbit: LiveEndingBranchReadiness;
+  highestScoreBranch: 'stay_and_endure' | 'migrate_frontier' | 'leave_world_orbit';
+}
+
+export interface LiveThermalSummary {
+  coldCellarActive: boolean;
+  storageRoomTemp: number;
+  storageLabel: string;
+  shelfLifeMultiplier: number;
+  enclosedRoomsTracked: number;
+}
+
+export interface LiveColonyRuntimeSnapshot {
+  day: number;
+  gameTime: number;
+  settlementTier: {
+    tier: SettlementDisplayTier;
+    tierId: SettlementTierId;
+    civicLabel: string;
+    nextTierLabel: string | null;
+    nextTierProgress: number;
+    unlockedFacilities: number;
+    summary: string;
+  };
+  activeCue: LiveRuntimeCueSummary | null;
+  forecastSummary: LiveForecastSummary;
+  activeStoriesCount: number;
+  recentCivicHighlights: string[];
+  worldHistorySummary: string;
+  endingReadiness: LiveEndingReadinessSummary;
+  thermalSummary: LiveThermalSummary;
+  storyletSummary: StoryletDirectorSummary;
+}
+
+// ============================================================================
+// WeakMap Clock & Internal Module Augmentation Accessors
+// ============================================================================
+
+const COARSE_INTERVAL_SEC = 20;
+const BEAT_COOLDOWN_SEC = 25;
+
+type BridgeAugmentedState = GameState & {
+  signatureStories16?: SignatureStories16State;
+  everydayBonds16?: EverydayBonds16State;
+  civicPolitics16?: CivicPolitics16State;
+  civicSystems14?: CivicSystems14State;
+  tacticalMedicine17?: TacticalMedicine17State;
+  geopoliticsLegacy17?: GeopoliticsLegacy17State;
+  transportOrbit17?: TransportAndOrbit17State;
+};
+
+interface BridgeRuntimeClock {
+  lastCoarseSim: number;
+  lastDailyBoundaryDay: number;
+  lastObservedWeatherKey: string;
+  lastDeerBushGrowth: number;
+  deerBushObservedKey: string;
+  lastMealsCooked: number;
+  seenExiledKeys: Set<string>;
+  seenDeadPawnIds: Set<string>;
+  seenRaiderFlankKeys: Set<string>;
+  lastBedContentionDay: number;
+  lastRexCareDay: number;
+  lastSariStepDay: number;
+  lastBeatSim: number;
+  lastTierId: SettlementTierId;
+  lastSettlementReport: SettlementProgressionReport | null;
+  lastHaulAudit: HaulLogisticsAudit | null;
+}
+
+const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
+
+function getOrCreateClock(s: GameState): BridgeRuntimeClock {
+  const existing = runtimeClocks.get(s);
+  if (existing) return existing;
+
+  const aug = s as BridgeAugmentedState;
+  const seenDead = new Set<string>();
+  for (const p of s.pawns) {
+    if (p.faction === 'colony' && p.dead) seenDead.add(p.id);
+  }
+  for (const g of aug.civicPolitics16?.griefRecords ?? []) {
+    seenDead.add(g.deceasedId);
+  }
+
+  const seenExiled = new Set<string>();
+  for (const r of aug.signatureStories16?.rejectedTravelers ?? []) {
+    seenExiled.add(`${r.name}|${r.rejectedDay}`);
+  }
+
+  const seenFlanks = new Set<string>();
+  if (aug.tacticalMedicine17?.flankMemory) {
+    for (const flank of ['N', 'S', 'E', 'W'] as const) {
+      for (const h of aug.tacticalMedicine17.flankMemory[flank]?.history ?? []) {
+        seenFlanks.add(`${h.day}:${flank}`);
+      }
+    }
+  }
+
+  const clock: BridgeRuntimeClock = {
+    lastCoarseSim: -Infinity,
+    lastDailyBoundaryDay: 0,
+    lastObservedWeatherKey: '',
+    lastDeerBushGrowth: 0,
+    deerBushObservedKey: '',
+    lastMealsCooked: s.stats?.mealsCooked ?? 0,
+    seenExiledKeys: seenExiled,
+    seenDeadPawnIds: seenDead,
+    seenRaiderFlankKeys: seenFlanks,
+    lastBedContentionDay: 0,
+    lastRexCareDay: 0,
+    lastSariStepDay: 0,
+    lastBeatSim: -Infinity,
+    lastTierId: 'camp',
+    lastSettlementReport: null,
+    lastHaulAudit: null,
+  };
+  runtimeClocks.set(s, clock);
+  return clock;
+}
+
+// ============================================================================
+// Pure Utility Helpers (Zero RNG, Zero Fake Resources)
+// ============================================================================
+
+function hashStringSeed(text: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h || 1337;
+}
+
+function deriveWorldSeed(s: GameState): number {
+  if (typeof s.mapSeed === 'number' && Number.isFinite(s.mapSeed) && s.mapSeed !== 0) {
+    return (Math.floor(Math.abs(s.mapSeed)) >>> 0) || 1;
+  }
+  return hashStringSeed(`${s.colonyName || 'New Horizon'}:${s.biome}`);
+}
+
+function mapDisplayTier(tierId: SettlementTierId): SettlementDisplayTier {
+  switch (tierId) {
+    case 'regional_network':
+      return 'Frontier Power';
+    case 'civic_town':
+      return 'Town';
+    case 'powered_settlement':
+    case 'productive_village':
+      return 'Homestead';
+    case 'camp':
+    default:
+      return 'Camp';
+  }
+}
+
+function getLivingAtCampColonists(s: GameState): Pawn[] {
+  return s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+}
+
+function surfaceBridgeBeat(
+  s: GameState,
+  clock: BridgeRuntimeClock,
+  opts: {
+    actor: Pawn;
+    other?: Pawn;
+    category: NewsCategory;
+    title: string;
+    text: string;
+    plan: string;
+    force?: boolean;
+  }
+): void {
+  if (!opts.force && s.gameTime - clock.lastBeatSim < BEAT_COOLDOWN_SEC) return;
+  clock.lastBeatSim = s.gameTime;
+  announce(s, {
+    actor: opts.actor,
+    other: opts.other,
+    category: opts.category,
+    title: opts.title,
+    text: opts.text,
+    plan: opts.plan,
+  });
+  if (s.campNews && s.campNews.entries.length > 6) {
+    s.campNews.entries.length = 6;
+  }
+  if (opts.force) {
+    emitLiving(s, {
+      kind: 'fact',
+      actor: opts.actor.id,
+      other: opts.other?.id,
+      plan: opts.plan,
+      text: opts.text,
+      x: opts.actor.x,
+      y: opts.actor.y,
+      knownBy: opts.other ? [opts.actor.id, opts.other.id] : [opts.actor.id],
+    });
+  }
+}
+
+function countShelteredBedsAndFreeBeds(s: GameState): {
+  totalBeds: number;
+  shelteredBeds: number;
+  freeBeds: Tile[];
+} {
+  const idx = getColonyIndex(s);
+  const beds = [
+    ...(idx.structureTiles.bed ?? []),
+    ...(idx.structureTiles.med_bed ?? []),
+  ].filter((t) => Boolean(t.structure && t.structure.hp > 0 && !t.fire));
+
+  let shelteredBeds = 0;
+  const freeBeds: Tile[] = [];
+  for (const t of beds) {
+    if (isTileEnclosed(s, t.x, t.y)) shelteredBeds += 1;
+    const claimedBy = t.structure?.claimedBy;
+    if (!claimedBy) {
+      freeBeds.push(t);
+    } else {
+      const owner = s.pawns.find((p) => p.id === claimedBy);
+      if (!owner || owner.dead || !isAtCamp(owner)) {
+        freeBeds.push(t);
+      }
+    }
+  }
+  return { totalBeds: beds.length, shelteredBeds, freeBeds };
+}
+
+const FLANK_LABELS: Record<CardinalFlank, string> = {
+  N: 'North',
+  S: 'South',
+  E: 'East',
+  W: 'West',
+};
+
+function detectCardinalFlank(
+  raiderX: number,
+  raiderY: number,
+  centerX: number,
+  centerY: number
+): CardinalFlank {
+  const dx = raiderX - centerX;
+  const dy = raiderY - centerY;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? 'E' : 'W';
+  }
+  return dy >= 0 ? 'S' : 'N';
+}
+
+// ============================================================================
+// Subsystem Observers & Drivers
+// ============================================================================
+
+function stepSignatureStoriesLive(s: GameState, clock: BridgeRuntimeClock): void {
+  const stories = getSignatureStories16State(s);
+
+  // 1. Weather history observation (RF-052) — deduplicated per (day, hour, weather)
+  const weatherKey = `${s.day}:${Math.floor(s.hour)}:${s.weather.type}`;
+  if (weatherKey !== clock.lastObservedWeatherKey) {
+    clock.lastObservedWeatherKey = weatherKey;
+    recordWeatherObservation(s);
+    if (stories.weatherHistory.length > 8) {
+      stories.weatherHistory.splice(0, stories.weatherHistory.length - 8);
+    }
+  }
+
+  // 2. Real deer-shelter bush harvest & shared meal provenance (RF-053, zero fake resources)
+  const ds = s.deerShelter;
+  if (ds && ds.stage === 'found') {
+    const bx = Math.floor(ds.targetX);
+    const by = Math.floor(ds.targetY);
+    const bushKey = `${bx},${by}`;
+    const bushTile = s.tiles[by]?.[bx];
+    const campCrew = getLivingAtCampColonists(s);
+
+    if (clock.deerBushObservedKey !== bushKey) {
+      clock.deerBushObservedKey = bushKey;
+      const observerId =
+        s.pawns.find((p) => p.id === ds.ownerId && !p.dead)?.id ?? campCrew[0]?.id;
+      if (observerId) {
+        observeDeerShelterBush(s, observerId, bx, by);
+      }
+      clock.lastDeerBushGrowth = bushTile?.natural === 'berry_bush' ? bushTile.cropGrowth : 0;
+    } else if (bushTile && bushTile.natural === 'berry_bush') {
+      const currentGrowth = bushTile.cropGrowth;
+      // Detect genuine engine harvest: bush dropped from ripe (>= 0.85) to freshly picked (< 0.45)
+      if (clock.lastDeerBushGrowth >= 0.85 && currentGrowth < 0.45) {
+        const harvester =
+          campCrew
+            .slice()
+            .sort(
+              (a, b) =>
+                Math.hypot(a.x - (bx + 0.5), a.y - (by + 0.5)) -
+                Math.hypot(b.x - (bx + 0.5), b.y - (by + 0.5))
+            )[0] ?? s.pawns.find((p) => p.id === ds.ownerId && !p.dead);
+        if (harvester) {
+          stories.serial += 1;
+          const lot: DeerTrailBerryLot = {
+            id: `berry_lot_${stories.serial}`,
+            bushX: bx,
+            bushY: by,
+            deerId: ds.deerId,
+            petId: ds.petId,
+            harvesterId: harvester.id,
+            harvesterName: harvester.name,
+            harvestedDay: s.day,
+            harvestedAt: s.gameTime,
+            deerTrailOrigin: true,
+            amountHarvested: 4,
+            amountRemaining: 4,
+          };
+          stories.berryProvenance.lots.push(lot);
+          if (stories.berryProvenance.lots.length > 12) {
+            stories.berryProvenance.lots.splice(0, stories.berryProvenance.lots.length - 12);
+          }
+          surfaceBridgeBeat(s, clock, {
+            actor: harvester,
+            category: 'house',
+            title: 'Deer-Trail Berries Harvested',
+            text: `${harvester.name} brought in wild berries from the sheltered trail bush.`,
+            plan: `rf053_harvest_${lot.id}`,
+          });
+        }
+      }
+      clock.lastDeerBushGrowth = currentGrowth;
+    }
+  }
+
+  // Track real cooked meals that draw from harvested deer-trail berry lots (zero fabricated food)
+  const cookedNow = s.stats?.mealsCooked ?? 0;
+  if (cookedNow > clock.lastMealsCooked && getRemainingDeerTrailBerries(s) > 0) {
+    const campCrew = getLivingAtCampColonists(s);
+    const cook =
+      campCrew.find((p) => p.job.type === 'cook') ??
+      campCrew.slice().sort((a, b) => b.skills.cooking - a.skills.cooking)[0];
+    if (cook) {
+      let toTake = Math.min(2, getRemainingDeerTrailBerries(s));
+      const usedLotIds: string[] = [];
+      let bushX = 0;
+      let bushY = 0;
+      for (const lot of stories.berryProvenance.lots) {
+        if (lot.amountRemaining <= 0 || toTake <= 0) continue;
+        const take = Math.min(lot.amountRemaining, toTake);
+        lot.amountRemaining -= take;
+        toTake -= take;
+        usedLotIds.push(lot.id);
+        if (usedLotIds.length === 1) {
+          bushX = lot.bushX;
+          bushY = lot.bushY;
+        }
+      }
+      if (usedLotIds.length > 0) {
+        stories.serial += 1;
+        const batch: ProvenanceCookedBatch = {
+          id: `berry_batch_${stories.serial}`,
+          lotIds: usedLotIds,
+          bushX,
+          bushY,
+          dish: 'soup',
+          cookId: cook.id,
+          cookName: cook.name,
+          cookedDay: s.day,
+          cookedAt: s.gameTime,
+          deerTrailOrigin: true,
+          servingsTotal: 2,
+          servingsRemaining: 2,
+          eatenByIds: [],
+        };
+        stories.berryProvenance.cookedBatches.push(batch);
+        if (stories.berryProvenance.cookedBatches.length > 12) {
+          stories.berryProvenance.cookedBatches.splice(
+            0,
+            stories.berryProvenance.cookedBatches.length - 12
+          );
+        }
+      }
+    }
+  }
+  clock.lastMealsCooked = cookedNow;
+
+  // Detect real shared consumption of a tracked deer-trail batch (zero double-eating)
+  const activeBatch = stories.berryProvenance.cookedBatches.find(
+    (b) => b.deerTrailOrigin && b.servingsRemaining > 0 && !b.namedRecipeId
+  );
+  if (activeBatch) {
+    const campCrew = getLivingAtCampColonists(s);
+    const recentDiners = campCrew.filter(
+      (p) =>
+        p.job.type === 'eat' ||
+        p.thoughts.some(
+          (t) =>
+            (t.id.includes('meal') || t.id.includes('ate') || t.id.includes('supper')) &&
+            t.expiresAt > s.gameTime
+        )
+    );
+    for (const diner of recentDiners) {
+      if (activeBatch.servingsRemaining <= 0) break;
+      if (!activeBatch.eatenByIds.includes(diner.id)) {
+        activeBatch.eatenByIds.push(diner.id);
+        activeBatch.servingsRemaining = Math.max(0, activeBatch.servingsRemaining - 1);
+      }
+    }
+    if (activeBatch.eatenByIds.length >= 2) {
+      const coEaters = activeBatch.eatenByIds
+        .map((id) => s.pawns.find((p) => p.id === id))
+        .filter((p): p is Pawn => Boolean(p && !p.dead));
+      if (coEaters.length >= 2) {
+        stories.serial += 1;
+        const recipe: SharedNamedRecipe = {
+          id: `shared_recipe_${stories.serial}`,
+          name: 'Deer-Trail Berry Soup',
+          baseDish: activeBatch.dish,
+          deerTrailOrigin: true,
+          bushX: activeBatch.bushX,
+          bushY: activeBatch.bushY,
+          cookId: activeBatch.cookId,
+          cookName: activeBatch.cookName,
+          coEaterIds: coEaters.map((p) => p.id),
+          coEaterNames: coEaters.map((p) => p.name),
+          createdDay: s.day,
+          createdAt: s.gameTime,
+          recallCount: 0,
+          reunionLog: [],
+        };
+        stories.berryProvenance.namedRecipes.push(recipe);
+        activeBatch.namedRecipeId = recipe.id;
+        activeBatch.sharedMealDay = s.day;
+        adjustRelation(s, coEaters[0].id, coEaters[1].id, 4, true);
+        addPawnMemory(s, coEaters[0], {
+          kind: 'feast',
+          eventId: `${recipe.id}_shared`,
+          otherId: coEaters[1].id,
+          otherName: coEaters[1].name,
+          place: 'Hearth',
+          moodDelta: 4,
+          summary: `Shared "${recipe.name}" with ${coEaters[1].name}.`,
+        });
+        surfaceBridgeBeat(s, clock, {
+          actor: coEaters[0],
+          other: coEaters[1],
+          category: 'house',
+          title: 'Shared Trail Dish',
+          text: `${coEaters[0].name} and ${coEaters[1].name} shared ${recipe.name} at the hearth.`,
+          plan: `rf053_shared_${recipe.id}`,
+          force: true,
+        });
+      }
+    }
+  }
+
+  // 3. Track rejected travelers from real s.exiledNames (RF-054, zero resource spend)
+  for (const ex of s.exiledNames ?? []) {
+    const key = `${ex.name}|${ex.day}`;
+    if (clock.seenExiledKeys.has(key)) continue;
+    clock.seenExiledKeys.add(key);
+    const already = stories.rejectedTravelers.some(
+      (r) => r.name === ex.name && r.rejectedDay === ex.day
+    );
+    if (!already) {
+      const res = recordRejectedTraveler(s, {
+        name: ex.name,
+        trait: ex.trait,
+        rejectionReason: 'Turned away at the colony perimeter.',
+        partialAid: 'none',
+      });
+      if (res.ok && res.record) {
+        const speaker = getLivingAtCampColonists(s)[0];
+        if (speaker) {
+          surfaceBridgeBeat(s, clock, {
+            actor: speaker,
+            category: 'house',
+            title: 'Traveler Turned Away',
+            text: `${ex.name} left down the frontier trail after being turned away.`,
+            plan: `rf054_rejected_${res.record.id}`,
+          });
+        }
+      }
+    }
+  }
+  // Keep dead-traveler invariant synced
+  for (const r of stories.rejectedTravelers) {
+    if (r.status === 'alive' && r.pawnId) {
+      const p = s.pawns.find((x) => x.id === r.pawnId);
+      if (p?.dead) {
+        markRejectedTravelerDead(s, r.id, 'Confirmed fallen on the frontier.');
+      }
+    }
+  }
+  if (stories.rejectedTravelers.length > 24) {
+    stories.rejectedTravelers.splice(0, stories.rejectedTravelers.length - 24);
+  }
+
+  // 4. Rex caregiver attachment & homecoming (RF-055)
+  const pet = s.pawns.find((p) => p.faction === 'pet' && !p.dead && isAtCamp(p));
+  if (pet) {
+    const attachment = initRexAttachment(s, { petId: pet.id });
+    if (attachment) {
+      const owner = s.pawns.find((p) => p.id === attachment.originalOwnerId);
+      const ownerAway =
+        !owner ||
+        owner.dead ||
+        !isAtCamp(owner) ||
+        Boolean(owner.awayOnExpeditionId) ||
+        Boolean(s.activeExpeditions?.some((e) => e.pawnIds?.includes(owner.id)));
+
+      if (ownerAway && owner && !owner.dead) {
+        recordOwnerDepartureForRex(s, owner.id);
+        if (clock.lastRexCareDay < s.day) {
+          const nearbyCaregiver = getLivingAtCampColonists(s)
+            .filter((p) => p.id !== owner.id && !p.downed)
+            .sort(
+              (a, b) =>
+                Math.hypot(a.x - pet.x, a.y - pet.y) - Math.hypot(b.x - pet.x, b.y - pet.y)
+            )[0];
+          if (nearbyCaregiver && Math.hypot(nearbyCaregiver.x - pet.x, nearbyCaregiver.y - pet.y) <= 8) {
+            const careRes = recordRexCareAction(s, nearbyCaregiver.id, 'walk_watch');
+            clock.lastRexCareDay = s.day;
+            if (careRes.ok && careRes.secondaryFormed) {
+              surfaceBridgeBeat(s, clock, {
+                actor: nearbyCaregiver,
+                category: 'house',
+                title: `${pet.name}'s Caregiver Bond`,
+                text: `${pet.name} has grown attached to ${nearbyCaregiver.name} while ${owner.name} is away.`,
+                plan: `rf055_caregiver_${s.day}`,
+              });
+            }
+          }
+        }
+      } else if (!ownerAway && owner && attachment.ownerAwaySinceDay !== null) {
+        const homeRes = resolveRexOwnerHomecoming(s, owner.id);
+        if (homeRes) {
+          surfaceBridgeBeat(s, clock, {
+            actor: owner,
+            category: 'house',
+            title: `${pet.name} Greets ${owner.name}`,
+            text: `${pet.name} rushed back to ${owner.name}'s side upon returning to camp.`,
+            plan: `rf055_homecoming_${s.day}`,
+          });
+        }
+      }
+    }
+  }
+}
+
+function stepEverydayBondsAndPoliticsLive(
+  s: GameState,
+  clock: BridgeRuntimeClock,
+  dailyDue: boolean
+): void {
+  const bonds = getEverydayBonds16State(s);
+  const politics = getCivicPolitics16State(s);
+  const campCrew = getLivingAtCampColonists(s);
+
+  // 1. Opening human arc & Rex/tool moment (after 20s so immediate startup stays clean)
+  const pet = s.pawns.find((p) => p.faction === 'pet' && !p.dead && isAtCamp(p));
+  if (pet && campCrew.length > 0) {
+    if (bonds.openingArcs.length === 0) {
+      const lead =
+        campCrew.find((p) => p.bondedPetId === pet.id || pet.bondedPetId === p.id) ?? campCrew[0];
+      initOpeningHumanArc(s, {
+        protagonistId: lead.id,
+        personalTool: 'field wrench',
+        rexId: pet.id,
+        startedAtSec: s.gameTime,
+      });
+    }
+    const arc = bonds.openingArcs[0];
+    if (arc && !arc.rexInteraction && s.gameTime >= 20) {
+      const protagonist = campCrew.find((p) => p.id === arc.protagonistId);
+      if (protagonist && Math.hypot(protagonist.x - pet.x, protagonist.y - pet.y) <= 10) {
+        const warmTrait = ['Kind', 'Optimist', 'Jolly', 'Brawler'].includes(protagonist.trait);
+        const style: 'warm' | 'strict' = warmTrait ? 'warm' : 'strict';
+        const res = triggerRexToolMoment(s, arc.id, style, s.gameTime);
+        if (res.ok && res.observableCue) {
+          surfaceBridgeBeat(s, clock, {
+            actor: protagonist,
+            category: 'house',
+            title: `${pet.name} & the Wrench`,
+            text: res.observableCue,
+            plan: `eb_rex_tool_${arc.id}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 2. Last-bed yield when shelteredBeds < livingColonists (RF-024 / everydayBonds16)
+  if (campCrew.length >= 2) {
+    const { shelteredBeds, freeBeds } = countShelteredBedsAndFreeBeds(s);
+    // Check if previous bed expansion prompt is now fulfilled
+    for (const c of bonds.bedContentions) {
+      if (c.expansionPrompted && !c.expansionFulfilled) {
+        evaluateBedExpansionFulfillment(s, c.id);
+      }
+    }
+    const eveningOrTired =
+      s.hour >= 15 || s.hour <= 6 || campCrew.some((p) => p.rest < 65);
+    if (
+      s.gameTime >= 40 &&
+      clock.lastBedContentionDay < s.day &&
+      shelteredBeds < campCrew.length &&
+      freeBeds.length <= 1 &&
+      eveningOrTired
+    ) {
+      // Pick the two colonists most needing a bed (lowest rest / injured)
+      const ranked = campCrew
+        .slice()
+        .sort((a, b) => a.rest - b.rest || a.hp / a.maxHp - b.hp / b.maxHp);
+      const res = resolveBedContention(s, ranked[0].id, ranked[1].id);
+      if (res.ok && res.record) {
+        clock.lastBedContentionDay = s.day;
+        if (res.record.outcome === 'yielded_last_bed') {
+          const yielder = campCrew.find((p) => p.id === res.record!.yieldedById) ?? ranked[1];
+          const recipient = campCrew.find((p) => p.id === res.record!.bedRecipientId) ?? ranked[0];
+          surfaceBridgeBeat(s, clock, {
+            actor: yielder,
+            other: recipient,
+            category: 'house',
+            title: 'Last Bed Yielded',
+            text: `${yielder.name} gave up the last bed for ${recipient.name}; camp needs another sheltered bunk.`,
+            plan: `eb_bed_${res.record.id}`,
+          });
+        } else if (res.record.outcome === 'no_bed_available') {
+          surfaceBridgeBeat(s, clock, {
+            actor: ranked[0],
+            category: 'house',
+            title: 'Short on Sheltered Bunks',
+            text: `${ranked[0].name} and ${ranked[1].name} have no sheltered bed to share tonight.`,
+            plan: `eb_nobed_${res.record.id}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Sari hearth / tavern progression grounded in real built structures (everydayBonds16)
+  if (campCrew.length >= 2) {
+    if (bonds.sariArcs.length === 0) {
+      const sari =
+        campCrew.find((p) => p.name.toLowerCase().includes('sari')) ??
+        campCrew.slice().sort((a, b) => b.skills.cooking - a.skills.cooking)[0];
+      const teacher = campCrew.find((p) => p.id !== sari.id);
+      if (sari && teacher) {
+        startSariStoryArc(s, {
+          protagonistId: sari.id,
+          teacherId: teacher.id,
+          learnedTechnique: 'slow-simmer hearth broth',
+        });
+      }
+    }
+    const arc = bonds.sariArcs[0];
+    if (arc && clock.lastSariStepDay < s.day) {
+      const protagonist = campCrew.find((p) => p.id === arc.protagonistId);
+      const idx = getColonyIndex(s);
+      if (protagonist) {
+        if (arc.currentStage === 'hearth_stove') {
+          const hasStove = (idx.structureCounts.stove ?? 0) > 0;
+          const hasCampfire = (idx.structureCounts.campfire ?? 0) > 0;
+          const alreadyAdapted = arc.adaptations.some((a) => a.stage === 'hearth_stove');
+          if (hasStove) {
+            const r = advanceSariStage(s, arc.id, { stage: 'hearth_stove' });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                category: 'house',
+                title: 'Hearth Stove Lit',
+                text: `${protagonist.name} fired up the kitchen stove for proper hot meals.`,
+                plan: `sari_stove_${s.day}`,
+              });
+            }
+          } else if (hasCampfire && !alreadyAdapted) {
+            const r = advanceSariStage(s, arc.id, {
+              stage: 'hearth_stove',
+              allowCampfireFallback: true,
+            });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                category: 'house',
+                title: 'Campfire Hearth Detour',
+                text: `${protagonist.name} is simmering meals over the campfire until a stove is built.`,
+                plan: `sari_campfire_${s.day}`,
+              });
+            }
+          }
+        } else if (arc.currentStage === 'patient_soup_recipe' && s.day >= 2) {
+          const patient = campCrew.find(
+            (p) =>
+              p.id !== protagonist.id &&
+              (p.hp < p.maxHp * 0.85 || Boolean(p.illness) || p.bleeding > 0)
+          );
+          if (patient && (s.resources.raw_food >= 6 || s.resources.meal >= 4)) {
+            const r = advanceSariStage(s, arc.id, {
+              stage: 'patient_soup_recipe',
+              patientId: patient.id,
+              recipeName: `${protagonist.name}'s Convalescent Broth`,
+            });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                other: patient,
+                category: 'house',
+                title: 'Convalescent Hearth Broth',
+                text: `${protagonist.name} served recovery broth to ${patient.name}.`,
+                plan: `sari_soup_${s.day}`,
+              });
+            }
+          }
+        } else if (arc.currentStage === 'backup_power_resilience' && s.day >= 2) {
+          const hasGrid =
+            (idx.structureCounts.solar_panel ?? 0) > 0 &&
+            (idx.structureCounts.battery ?? 0) > 0;
+          if (hasGrid) {
+            const r = advanceSariStage(s, arc.id, { stage: 'backup_power_resilience' });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                category: 'house',
+                title: 'Kitchen Backup Power',
+                text: `${protagonist.name}'s kitchen now runs on backed-up solar and battery power.`,
+                plan: `sari_power_${s.day}`,
+              });
+            }
+          }
+        } else if (arc.currentStage === 'teaching_apprentice' && s.day >= 3) {
+          const apprentice = campCrew.find((p) => p.id !== protagonist.id);
+          if (apprentice) {
+            const r = advanceSariStage(s, arc.id, {
+              stage: 'teaching_apprentice',
+              apprenticeId: apprentice.id,
+              lessons: 1,
+            });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                other: apprentice,
+                category: 'house',
+                title: 'Kitchen Apprenticeship',
+                text: `${protagonist.name} began passing hearth recipes to ${apprentice.name}.`,
+                plan: `sari_teach_${s.day}`,
+              });
+            }
+          }
+        } else if (arc.currentStage === 'tavern_opening' && s.day >= 4) {
+          const tables = idx.structureTiles.table ?? [];
+          if (tables.length > 0 && (s.resources.raw_food >= 12 || s.resources.meal >= 8)) {
+            const r = advanceSariStage(s, arc.id, {
+              stage: 'tavern_opening',
+              tavernName: `${protagonist.name}'s Frontier Hearth`,
+              location: { x: tables[0].x, y: tables[0].y },
+              startingSilver: 0,
+            });
+            if (r.ok) {
+              clock.lastSariStepDay = s.day;
+              surfaceBridgeBeat(s, clock, {
+                actor: protagonist,
+                category: 'market',
+                title: 'Frontier Hearth Opened',
+                text: `${protagonist.name} opened ${arc.tavernName} around the communal table.`,
+                plan: `sari_tavern_${s.day}`,
+                force: true,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Kinship-scaled grief on real colonist death (civicPolitics16)
+  for (const p of s.pawns) {
+    if (p.faction === 'colony' && p.dead && !clock.seenDeadPawnIds.has(p.id)) {
+      clock.seenDeadPawnIds.add(p.id);
+      const alreadyRecorded = politics.griefRecords.some((g) => g.deceasedId === p.id);
+      if (!alreadyRecorded) {
+        const memorialCause =
+          s.memorials?.find((m) => m.name === p.name)?.causeOfDeath ?? 'frontier injuries';
+        const rec = applyKinshipScaledGrief(s, p.id, {
+          causeOfDeath: memorialCause,
+        });
+        const mourner = campCrew[0];
+        if (rec && mourner) {
+          surfaceBridgeBeat(s, clock, {
+            actor: mourner,
+            category: 'house',
+            title: `Mourning ${p.name}`,
+            text: `The camp is grieving ${p.name}; closest companions carry the heaviest sorrow.`,
+            plan: `cp_grief_${p.id}`,
+            force: true,
+          });
+        }
+      }
+    }
+  }
+
+  // 5. Delegated commitment reconciliation (civicPolitics16)
+  if (politics.commitments.length > 0) {
+    const results = reconcileAllDelegatedCommitments(s);
+    for (const r of results) {
+      if (r.action === 'handed_off' || r.action === 'cancelled_refunded') {
+        const speaker = campCrew[0];
+        if (speaker) {
+          surfaceBridgeBeat(s, clock, {
+            actor: speaker,
+            category: 'house',
+            title: 'Delegated Work Reconciled',
+            text: r.reason,
+            plan: `cp_commit_${r.commitment?.id ?? 'task'}_${s.day}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 6. Calendar life-stage sync on daily boundary (civicPolitics16)
+  if (dailyDue) {
+    advanceCalendarLifeStages(s);
+    enforceLifeStageGuardrails(s);
+  }
+
+  // Keep long-horizon arrays strictly bounded in live state too
+  if (bonds.bedContentions.length > 6) {
+    bonds.bedContentions.splice(0, bonds.bedContentions.length - 6);
+  }
+  if (politics.griefRecords.length > 6) {
+    politics.griefRecords.splice(0, politics.griefRecords.length - 6);
+  }
+  if (politics.lifeStageTransitions.length > 8) {
+    politics.lifeStageTransitions.splice(0, politics.lifeStageTransitions.length - 8);
+  }
+}
+
+function stepCivicForecastAndLogisticsLive(s: GameState, clock: BridgeRuntimeClock): void {
+  // Refresh live settlement tier & utility progression (civicSystems14)
+  const prevTier = clock.lastTierId;
+  const report = evaluateSettlementProgression(s);
+  clock.lastSettlementReport = report;
+  clock.lastTierId = report.currentTier;
+
+  if (prevTier !== report.currentTier && report.tierIndex > 0) {
+    const speaker = getLivingAtCampColonists(s)[0];
+    if (speaker) {
+      surfaceBridgeBeat(s, clock, {
+        actor: speaker,
+        category: 'house',
+        title: `Settlement Reached ${mapDisplayTier(report.currentTier)}`,
+        text: report.summary,
+        plan: `civic_tier_${report.currentTier}`,
+        force: true,
+      });
+    }
+  }
+
+  // Refresh 24h food/wood/power forecast (WeakMap-cached in colonyForecast)
+  computeColonyForecast(s);
+
+  // Refresh haul-distance audit (supplyLogistics15)
+  clock.lastHaulAudit = auditLongHaulLogistics(s);
+}
+
+function stepGeopoliticsTacticalAndEndingsLive(
+  s: GameState,
+  clock: BridgeRuntimeClock,
+  dailyDue: boolean
+): void {
+  const geo = ensureGeopoliticsLegacy17(s);
+
+  // 1. Pre-landing world history once per world (RF-262)
+  if (!geo.preLandingHistory) {
+    const seed = deriveWorldSeed(s);
+    const history = generatePreLandingWorldHistory(s, seed, {
+      biome: s.biome,
+      regionCount: 2,
+    });
+    // Seed 2 distant autonomous cities from world history & real factions once per world
+    if (geo.autonomousCities.length === 0) {
+      const originA = history.settlementOrigins[0];
+      const originB = history.settlementOrigins[1] ?? history.settlementOrigins[0];
+      registerAutonomousCity(s, {
+        cityId: 'city_outlander_bastion',
+        cityName: originA ? originA.siteName : 'Redrock Crossing',
+        factionId: 'outlander_union',
+        leader: {
+          id: 'off_out_1',
+          name: history.figures[0]?.name ?? 'Warden Mara',
+          title: 'mayor',
+          trait: 'pragmatic',
+          approval: 64,
+          tenureDays: 40,
+        },
+        council: [
+          {
+            id: 'off_out_2',
+            name: 'Councilor Bram',
+            title: 'magistrate',
+            trait: 'mercantile',
+            approval: 58,
+            tenureDays: 18,
+          },
+        ],
+        policy: 'open_trade',
+        prosperity: 62,
+        unrest: 18,
+      });
+      registerAutonomousCity(s, {
+        cityId: 'city_guild_depot',
+        cityName: originB ? `${originB.siteName} Depot` : 'Starfarer Waystation',
+        factionId: 'starfarer_guild',
+        leader: {
+          id: 'off_gld_1',
+          name: history.figures[1]?.name ?? 'Factor Lin',
+          title: 'envoy',
+          trait: 'mercantile',
+          approval: 68,
+          tenureDays: 55,
+        },
+        council: [],
+        policy: 'open_trade',
+        prosperity: 70,
+        unrest: 14,
+      });
+    }
+  }
+
+  // 2. Eyewitness flank raid memory (RF-186, tacticalMedicine17)
+  const activeRaiders = s.pawns.filter(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed && isAtCamp(p)
+  );
+  if (activeRaiders.length > 0) {
+    const campCrew = getLivingAtCampColonists(s);
+    if (campCrew.length > 0) {
+      const idx = getColonyIndex(s);
+      const leaderRaider = activeRaiders[0];
+      const flank = detectCardinalFlank(
+        leaderRaider.x,
+        leaderRaider.y,
+        idx.colonyCenterX,
+        idx.colonyCenterY
+      );
+      const waveKey = `${s.day}:${flank}`;
+      if (!clock.seenRaiderFlankKeys.has(waveKey)) {
+        clock.seenRaiderFlankKeys.add(waveKey);
+        const witness = campCrew
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.hypot(a.x - leaderRaider.x, a.y - leaderRaider.y) -
+              Math.hypot(b.x - leaderRaider.x, b.y - leaderRaider.y)
+          )[0];
+        const casualtiesOnFlank = campCrew.filter(
+          (p) => p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.75
+        ).length;
+        const res = recordFlankRaidExperience(s, {
+          flank,
+          witnessId: witness.id,
+          enemyWeapon: leaderRaider.weapon ?? 'pistol',
+          breachX: Math.floor(leaderRaider.x),
+          breachY: Math.floor(leaderRaider.y),
+          casualtiesOnFlank,
+        });
+        if (res.ok) {
+          const flankName = FLANK_LABELS[flank];
+          surfaceBridgeBeat(s, clock, {
+            actor: witness,
+            category: 'house',
+            title: `${flankName} Flank Sighted`,
+            text: `${witness.name} logged raider pressure on the ${flankName.toLowerCase()} flank (${leaderRaider.weapon ?? 'armed'}).`,
+            plan: `tm17_flank_${s.day}_${flank}`,
+          });
+        }
+      }
+    }
+  }
+  const aug = s as BridgeAugmentedState;
+  if (aug.tacticalMedicine17 && aug.tacticalMedicine17.crises.length > 0) {
+    tickCrisisDeadlines(s);
+  }
+
+  // 3. Daily boundary: world calendar sync, lodging guests, autonomous cities, orbital check
+  if (dailyDue) {
+    syncWorldDay(s);
+    const daysElapsed =
+      clock.lastDailyBoundaryDay > 0 ? Math.max(1, s.day - clock.lastDailyBoundaryDay) : 0;
+    if (daysElapsed > 0) {
+      // Seasonal lodging guests (RF-267) — steps only active staying guests
+      if (geo.lodgingGuests.some((g) => g.status === 'staying')) {
+        stepLodgingGuestsDay(s);
+      }
+
+      // Autonomous distant cities (RF-257) — deterministic seasonal/frontier pressures
+      const winterFamine = s.season === 'winter' ? 28 : s.season === 'autumn' ? 10 : 4;
+      const raidWave = Math.min(45, (s.raidsDefeated % 4) * 12);
+      const tradeBoom = s.trader.available || s.season === 'summer' ? 24 : 12;
+      for (const city of geo.autonomousCities) {
+        stepAutonomousCityPolitics(s, city.cityId, daysElapsed, {
+          faminePressure: winterFamine,
+          raidPressure: raidWave,
+          tradeBoom,
+        });
+        if (city.leadershipHistory.length > 4) {
+          city.leadershipHistory.splice(0, city.leadershipHistory.length - 4);
+        }
+      }
+      if (geo.lodgingGuests.length > 10) {
+        const staying = geo.lodgingGuests.filter((g) => g.status === 'staying');
+        const departed = geo.lodgingGuests
+          .filter((g) => g.status !== 'staying')
+          .slice(-4);
+        geo.lodgingGuests = [...staying, ...departed];
+      }
+    }
+  }
+
+  // 4. Orbital program check when active or starship unlocked (RF-238 / transportAndOrbit17)
+  const idx = getColonyIndex(s);
+  if (
+    aug.transportOrbit17 ||
+    s.research?.unlocked?.starship ||
+    (idx.structureCounts.ship_reactor ?? 0) > 0
+  ) {
+    stepOrbitalProgram(s);
+  }
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/**
+ * Coarse, deterministic, low-overhead runtime bridge called from `stepSimulation`.
+ * Never runs while paused or ended, never mutates Math.random() / simulationRandom(),
+ * never fabricates resources, and never grants combat buffs.
+ */
+export function stepLiveRuntimeBridge(s: GameState): void {
+  if (!s || s.speed === 0 || s.gameOver || s.victory || !Number.isFinite(s.gameTime)) {
+    return;
+  }
+
+  const clock = getOrCreateClock(s);
+  if (s.gameTime < clock.lastCoarseSim) {
+    clock.lastCoarseSim = s.gameTime - COARSE_INTERVAL_SEC;
+  }
+  const isFirstRun = clock.lastCoarseSim === -Infinity;
+  const coarseDue = isFirstRun || s.gameTime - clock.lastCoarseSim >= COARSE_INTERVAL_SEC;
+  const dailyDue = s.day > clock.lastDailyBoundaryDay;
+
+  if (!coarseDue && !dailyDue) {
+    return;
+  }
+
+  if (coarseDue) {
+    clock.lastCoarseSim = s.gameTime;
+  }
+
+  // 1. Signature stories (weather history, deer-bush provenance, rejected travelers, Rex care)
+  stepSignatureStoriesLive(s, clock);
+
+  // 2. Everyday bonds & civic politics (beds, Rex/tool, Sari hearth, kinship grief, commitments, life stages)
+  stepEverydayBondsAndPoliticsLive(s, clock, dailyDue);
+
+  // 3. Settlement tier, 24h forecast & haul logistics audit
+  stepCivicForecastAndLogisticsLive(s, clock);
+
+  // 4. World history, flank raid memory, lodging guests, distant cities & ending readiness
+  stepGeopoliticsTacticalAndEndingsLive(s, clock, dailyDue);
+
+  // 5. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
+  getCachedRoomThermalMap(s);
+  stepStoryletDirector18(s);
+
+  if (dailyDue) {
+    clock.lastDailyBoundaryDay = s.day;
+  }
+}
+
+/**
+ * Read-only colony runtime summary for UI panels (WatchBar, Colony Overview, Chronicle, Endings).
+ * Guaranteed pure read-only: never mutates `s` or triggers side effects.
+ */
+export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const clock = runtimeClocks.get(s);
+
+  // 1. Settlement tier (prefer cached report; read-only fallback if bridge hasn't stepped yet)
+  const report = clock?.lastSettlementReport ?? null;
+  const reachedCount = aug.civicSystems14
+    ? Object.keys(aug.civicSystems14.reachedTiers ?? {}).length
+    : 0;
+  const tierId: SettlementTierId = report
+    ? report.currentTier
+    : reachedCount >= 4
+      ? 'regional_network'
+      : reachedCount === 3
+        ? 'civic_town'
+        : reachedCount === 2
+          ? 'powered_settlement'
+          : reachedCount === 1
+            ? 'productive_village'
+            : 'camp';
+  const displayTier = mapDisplayTier(tierId);
+  const settlementTier = {
+    tier: displayTier,
+    tierId,
+    civicLabel: report?.tierLabel ?? displayTier,
+    nextTierLabel: report?.nextTierLabel ?? (tierId === 'camp' ? 'Productive Village' : null),
+    nextTierProgress: report?.nextTierProgress ?? 0,
+    unlockedFacilities: report?.unlockedFacilities.length ?? 0,
+    summary:
+      report?.summary ?? `${displayTier} — growing frontier settlement on Day ${s.day}.`,
+  };
+
+  // 2. Active scene cue (pure read-only priority check)
+  const priorityEvent = prioritizeSingleMapEvent(s);
+  let activeCue: LiveRuntimeCueSummary | null = null;
+  if (priorityEvent) {
+    activeCue = {
+      id: priorityEvent.id,
+      category: priorityEvent.category,
+      headline: priorityEvent.title,
+      subline: priorityEvent.summary,
+      actionHint: priorityEvent.nextAction,
+      focusX: priorityEvent.focusX,
+      focusY: priorityEvent.focusY,
+      actorId: priorityEvent.actorId,
+    };
+  } else {
+    const candidates = collectOnMapSceneCandidates(s).sort(
+      (a, b) => b.priority - a.priority || a.id.localeCompare(b.id)
+    );
+    const top = candidates[0];
+    if (top) {
+      activeCue = {
+        id: top.id,
+        category: top.category,
+        headline: top.headline,
+        subline: top.subline,
+        actionHint: top.actionHint,
+        focusX: top.focusX,
+        focusY: top.focusY,
+        actorId: top.actorId,
+      };
+    }
+  }
+
+  // 3. Forecast & haul summary (pure read-only)
+  const forecast = computeColonyForecast(s);
+  const power = getColonyPower(s);
+  const haul = clock?.lastHaulAudit ?? auditLongHaulLogistics(s);
+  const effectiveMeals = Math.floor(
+    forecast.effectiveStock.meal + forecast.effectiveStock.raw_food * 0.5
+  );
+  const daysOfFoodLeft = Number.isFinite(forecast.consumptionRate.daysOfFoodLeft)
+    ? Math.round(forecast.consumptionRate.daysOfFoodLeft * 10) / 10
+    : 0;
+  const powerNetW = Math.round(power.generated - power.demand);
+  const forecastSummary: LiveForecastSummary = {
+    daysOfFoodLeft,
+    mealsPerDay: Math.round(forecast.consumptionRate.mealsPerDay * 10) / 10,
+    effectiveMeals,
+    woodStock: Math.floor(forecast.effectiveStock.wood),
+    woodPerDayEstimate: Math.round(forecast.consumptionRate.woodPerDayEstimate * 10) / 10,
+    powerGeneratedW: Math.round(power.generated),
+    powerDemandW: Math.round(power.demand),
+    powerNetW,
+    batteryChargeWh: Math.round(power.storedWh),
+    powered: power.powered,
+    haulAvgOneWayTiles: haul.avgOneWayDistance,
+    haulExceedsThreshold: haul.exceedsThreshold,
+    coldRisk: forecast.seasonalPressure.coldRisk,
+    summaryLine: `Food ${daysOfFoodLeft}d (${effectiveMeals} meals) · Wood ${Math.floor(forecast.effectiveStock.wood)} · Power ${powerNetW >= 0 ? '+' : ''}${powerNetW}W`,
+  };
+
+  // 4. Active stories count across wired Wave 2-4 modules
+  const ss = aug.signatureStories16;
+  const eb = aug.everydayBonds16;
+  const cp = aug.civicPolitics16;
+  const tm = aug.tacticalMedicine17;
+  const flankEncounters = tm
+    ? (['N', 'S', 'E', 'W'] as const).reduce(
+        (sum, f) => sum + (tm.flankMemory[f]?.encounters ?? 0),
+        0
+      )
+    : 0;
+  const activeStoriesCount =
+    (ss?.weatherHistory.length ? 1 : 0) +
+    (ss?.berryProvenance.namedRecipes.length ?? 0) +
+    (ss?.rejectedTravelers.length ?? 0) +
+    (ss?.rexAttachment ? 1 : 0) +
+    (eb?.openingArcs.length ?? 0) +
+    (eb?.sariArcs.length ?? 0) +
+    (eb?.bedContentions.length ?? 0) +
+    (cp?.griefRecords.length ?? 0) +
+    (cp?.commitments.filter((c) => c.status === 'active').length ?? 0) +
+    (flankEncounters > 0 ? 1 : 0);
+
+  // 5. Recent concise English civic highlights
+  const highlights: string[] = [];
+  for (const entry of (s.campNews?.entries ?? []).slice(0, 4)) {
+    highlights.push(`${entry.title}: ${entry.text}`);
+  }
+  const sariArc = eb?.sariArcs[0];
+  if (sariArc && sariArc.chronicle.length > 0 && highlights.length < 6) {
+    highlights.push(sariArc.chronicle[sariArc.chronicle.length - 1]);
+  }
+  const geo = aug.geopoliticsLegacy17;
+  if (geo?.autonomousCities.length && highlights.length < 6) {
+    const c0 = geo.autonomousCities[0];
+    highlights.push(
+      `${c0.cityName} (${c0.policy.replace(/_/g, ' ')}) led by ${c0.leader.name}.`
+    );
+  }
+  const recentCivicHighlights = highlights.slice(0, 6);
+
+  // 6. World history summary (RF-262)
+  const worldHistorySummary =
+    geo?.preLandingHistory?.regionalStateSummary ??
+    `Uncharted ${s.biome} frontier region (Day ${s.day}).`;
+
+  // 7. 3-branch ending readiness (RF-238 — pure read-only)
+  const stayReport = evaluateStayAndProsperReadiness(s);
+  const oldCityAid = evaluateOldCityPowerAid(s);
+  const idx = getColonyIndex(s);
+  const livingCount = s.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+  const resolvedNodes = (s.worldNodes ?? []).filter((n) => n.resolved).length;
+  const alliedFactions = (s.factions ?? []).filter((f) => f.goodwill >= 35).length;
+
+  // Migrate / Frontier Network readiness
+  const migrateChecks = [
+    livingCount >= 3,
+    effectiveMeals >= Math.max(10, livingCount * 3),
+    resolvedNodes >= 1 || alliedFactions >= 1 || (s.echoColonies?.length ?? 0) > 0,
+    oldCityAid.available || (s.resources.silver ?? 0) >= 80,
+  ];
+  const migrateScore = Math.round(
+    (migrateChecks.filter(Boolean).length / migrateChecks.length) * 100
+  );
+  const migrateReady = migrateChecks.every(Boolean);
+
+  // Leave World / Orbital Launch readiness
+  const hasStarshipTech = Boolean(s.research?.unlocked?.starship);
+  const hasReactor = (idx.structureCounts.ship_reactor ?? 0) > 0;
+  const orbitalStage = aug.transportOrbit17?.orbital?.currentStage ?? 'unstarted';
+  const orbitChecks = [
+    Boolean(s.research?.unlocked?.electricity),
+    hasStarshipTech,
+    hasReactor,
+    s.shipLaunch?.active || orbitalStage === 'player_launch_decision' || power.powered,
+  ];
+  const orbitScore = Math.round(
+    (orbitChecks.filter(Boolean).length / orbitChecks.length) * 100
+  );
+  const orbitReady = hasStarshipTech && hasReactor && power.powered;
+
+  const stayAndProsper: LiveEndingBranchReadiness = {
+    branch: 'stay_and_endure',
+    label: 'Stay & Prosper',
+    ready: stayReport.ready,
+    score: stayReport.score,
+    summary: stayReport.ready
+      ? 'All 5 settlement pillars met for an independent charter.'
+      : stayReport.unmetRequirements[0] ?? 'Strengthen shelter, food, and civic base.',
+  };
+  const migrateFrontier: LiveEndingBranchReadiness = {
+    branch: 'migrate_frontier',
+    label: 'Frontier Migration',
+    ready: migrateReady,
+    score: migrateScore,
+    summary: migrateReady
+      ? 'Caravan reserves and regional ties are ready for frontier migration.'
+      : 'Build regional ties and travel rations for a frontier march.',
+  };
+  const leaveOrbit: LiveEndingBranchReadiness = {
+    branch: 'leave_world_orbit',
+    label: 'Orbital Launch',
+    ready: orbitReady,
+    score: orbitScore,
+    summary: orbitReady
+      ? 'Starship reactor powered and awaiting player launch authorization.'
+      : hasStarshipTech
+        ? 'Build and power the Ship Reactor to ready launch.'
+        : 'Research Electricity and Starship engineering to unlock orbit.',
+  };
+
+  const branches = [stayAndProsper, migrateFrontier, leaveOrbit];
+  branches.sort((a, b) => b.score - a.score);
+
+  const cellar = computeCellarShelfLife(s);
+  const storyletSummary = getStoryletDirectorSummary(s);
+  const totalActiveStories = activeStoriesCount + (storyletSummary.activeStorylet ? 1 : 0);
+
+  return {
+    day: s.day,
+    gameTime: s.gameTime,
+    settlementTier,
+    activeCue,
+    forecastSummary,
+    activeStoriesCount: totalActiveStories,
+    recentCivicHighlights,
+    worldHistorySummary,
+    endingReadiness: {
+      stayAndProsper,
+      migrateFrontier,
+      leaveOrbit,
+      highestScoreBranch: branches[0].branch,
+    },
+    thermalSummary: {
+      coldCellarActive: cellar.isColdCellar,
+      storageRoomTemp: cellar.roomTemp,
+      storageLabel: cellar.label,
+      shelfLifeMultiplier: cellar.shelfLifeMultiplier,
+      enclosedRoomsTracked: idx.rooms.size,
+    },
+    storyletSummary,
+  };
+}

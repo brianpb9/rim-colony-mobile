@@ -13,8 +13,14 @@ import { getColonyIndex, getRoomAt, isTileEnclosed } from '../colonyIndex';
 import { DAYS_PER_SEASON, SECONDS_PER_DAY } from '../constants';
 import { emitLiving } from '../ai/living';
 import { announce } from '../world/campNews';
-import { canPair } from './bonds';
-import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from './social';
+import {
+  canPair,
+  evaluateBondArchetype,
+  getPersonalityVectors,
+  PERSONALITY_AXES,
+  type PersonalityAxis,
+} from './bonds';
+import { addPawnMemory, adjustRelation, getPawnPsychology, getRelation, setSpeechBubble } from './social';
 import type { GameState, Pawn, RoleType, SkillKey, Skills } from '../types';
 
 export type LifeStage = 'infant' | 'child' | 'youth' | 'adult' | 'seasoned' | 'elder';
@@ -1078,9 +1084,24 @@ export function advancePregnancyDay(
     lifeMilestones: [`Born on Day ${state.day} (Gen ${generation})`],
   };
 
+  // Inherit compact generational 8-vector personality tendencies from parents
+  const va = getPersonalityVectors(pA);
+  const vb = getPersonalityVectors(pB);
+  const childPsych = getPawnPsychology(childPawn);
+  const inheritedShifts: Partial<Record<PersonalityAxis, number>> = {};
+  for (const axis of PERSONALITY_AXES) {
+    const avg = Math.round(((va[axis] + vb[axis]) / 2) * 0.25);
+    if (Math.abs(avg) >= 4) inheritedShifts[axis] = avg;
+  }
+  if (Object.keys(inheritedShifts).length > 0) {
+    childPsych.vectorShifts = inheritedShifts;
+  }
+
   for (const parent of [pA, pB]) {
     if (parent.dead) continue;
     adjustRelation(state, parent.id, childId, 55, true);
+    evaluateBondArchetype(state, parent, childPawn);
+    evaluateBondArchetype(state, childPawn, parent);
     addPawnMemory(state, parent, {
       eventId: `birth-${childId}`,
       kind: 'reciprocity',

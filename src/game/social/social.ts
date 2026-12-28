@@ -16,7 +16,101 @@ import { STRUCTURES } from '../constants';
 import { isAtCamp } from '../character/journey';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { sound } from '../sound';
-import { canConverse, courtshipStep, endRelationship } from './bonds';
+import {
+  axisAdjective,
+  BOND_ARCHETYPE_LABELS,
+  canConverse,
+  computePairCompatibility,
+  courtshipStep,
+  endRelationship,
+  evaluateBondArchetype,
+  forgeBondArchetype,
+  getBondCombatModifiers,
+  getCombatBondModifiers,
+  getDominantPersonalityAxis,
+  getPersonalityVectors,
+  getWorkBondModifiers,
+  PERSONALITY_AXES,
+  type BondArchetype,
+  type BondArchetypeSummary,
+  type CombatBondModifiers,
+  type CombatBondTrigger,
+  type CopingMechanismId,
+  type MemoryRingCategory,
+  type MemoryRingEntry,
+  type PairCompatibilityReport,
+  type PawnPsychologyState,
+  type PersonalityAxis,
+  type PersonalityVectors,
+  type WorkBondModifiers,
+} from './bonds';
+import {
+  getActorHooks,
+  getHooksAgainst,
+  recordLeaderConduct,
+  recordWitnessedSecret,
+  setLeaderDecreeStance,
+  spreadWitnessGossip,
+  stepSocietyAndSecrets,
+  useSecretHook,
+  type AuthorityCapacityReport,
+  type HookActionKind,
+  type HookStrength,
+  type HookUseResult,
+  type LeaderConductKind,
+  type SecretHook,
+  type SecretKind,
+  type SocietySecretsTickResult,
+  type WitnessGossipResult,
+} from './societyLegacy16';
+import type {
+  StoryletDirectorResult,
+  StoryletRecord,
+} from './livingStories16';
+
+export {
+  axisAdjective,
+  BOND_ARCHETYPE_LABELS,
+  computePairCompatibility,
+  evaluateBondArchetype,
+  forgeBondArchetype,
+  getActorHooks,
+  getBondCombatModifiers,
+  getCombatBondModifiers,
+  getDominantPersonalityAxis,
+  getHooksAgainst,
+  getPersonalityVectors,
+  getWorkBondModifiers,
+  PERSONALITY_AXES,
+  recordWitnessedSecret,
+  setLeaderDecreeStance,
+  spreadWitnessGossip,
+  stepSocietyAndSecrets,
+  useSecretHook,
+  type AuthorityCapacityReport,
+  type BondArchetype,
+  type BondArchetypeSummary,
+  type CombatBondModifiers,
+  type CombatBondTrigger,
+  type CopingMechanismId,
+  type HookActionKind,
+  type HookStrength,
+  type HookUseResult,
+  type LeaderConductKind,
+  type MemoryRingCategory,
+  type MemoryRingEntry,
+  type PairCompatibilityReport,
+  type PawnPsychologyState,
+  type PersonalityAxis,
+  type PersonalityVectors,
+  type SecretHook,
+  type SecretKind,
+  type SocietySecretsTickResult,
+  type StoryletDirectorResult,
+  type StoryletRecord,
+  type WitnessGossipResult,
+  type WorkBondModifiers,
+};
 
 const MAX_MEMORIES = 16;
 const MILESTONES = new Set<PawnMemory['kind']>([
@@ -115,6 +209,9 @@ export function addPawnMemory(
       }
     }
     pawn.memories.length = MAX_MEMORIES;
+  }
+  if (pawn.faction === 'colony') {
+    mirrorPawnMemoryToRing(state, pawn, mem);
   }
   if (entry.otherId && opDelta !== 0) {
     adjustRelation(state, pawn.id, entry.otherId, opDelta);
@@ -243,6 +340,21 @@ export function performSocialInteraction(
     return;
   }
 
+  const pairCompat = computePairCompatibility(a, b);
+  const bumpBondXp = (deltaXp: number) => {
+    const ab = state.relationships?.[a.id]?.[b.id];
+    const ba = state.relationships?.[b.id]?.[a.id];
+    const scaled = Math.max(1, Math.round(deltaXp * pairCompat.fascination));
+    if (ab) {
+      ab.bondXp = Math.min(500, (ab.bondXp ?? 0) + scaled);
+      ab.fascination = pairCompat.fascination;
+    }
+    if (ba) {
+      ba.bondXp = Math.min(500, (ba.bondXp ?? 0) + scaled);
+      ba.fascination = pairCompat.fascination;
+    }
+  };
+
   // Negative clash check (Abrasive, rivals, or stressed)
   const negativeChance =
     (a.trait === 'Abrasive' ? 0.34 : 0.06) +
@@ -251,8 +363,12 @@ export function performSocialInteraction(
     (a.trait === 'Kind' || b.trait === 'Kind' ? 0.25 : 0);
 
   if (simulationRandom() < Math.max(0, negativeChance)) {
-    // Insult or non-lethal Social Fight!
-    adjustRelation(state, a.id, b.id, -10);
+    // Insult or non-lethal Social Fight! Negative compatibility accelerates rivalry polarization.
+    const clashScale = pairCompat.compatibility < -1.0 ? 1 + Math.min(0.65, Math.abs(pairCompat.compatibility) * 0.14) : 1;
+    adjustRelation(state, a.id, b.id, -Math.round(10 * clashScale));
+    bumpBondXp(14);
+    evaluateBondArchetype(state, a, b);
+    evaluateBondArchetype(state, b, a);
     setSpeechBubble(a, '💢', state.gameTime, 4.5, 'Insult!');
     setSpeechBubble(b, '😠', state.gameTime, 4.5);
     addThoughtFn(b, `insult_${a.id}`, `Insulted by ${a.name}`, -6, 120, state.gameTime);
@@ -264,6 +380,10 @@ export function performSocialInteraction(
       opinionDelta: -8,
       summary: `${a.name} insulted me harshly on Day ${state.day}.`,
     });
+    if (b.psych) {
+      b.psych.stress = Math.min(400, b.psych.stress + 8);
+      b.psych.stressLevel = getStressLevel(b.psych.stress);
+    }
     state.floatingTexts.push({
       x: b.x,
       y: b.y - 0.7,
@@ -288,6 +408,9 @@ export function performSocialInteraction(
         opinionDelta: -6,
         summary: `Got into a fistfight with ${b.name} on Day ${state.day}.`,
       });
+      bumpBondXp(22);
+      evaluateBondArchetype(state, a, b);
+      evaluateBondArchetype(state, b, a);
       pushAlertFn(
         state,
         `Social Fight: ${a.name} vs ${b.name}`,
@@ -310,9 +433,16 @@ export function performSocialInteraction(
   if ((b.mood < 42 || (b.mourning?.until ?? 0) > state.gameTime) &&
       (a.trait === 'Kind' || edgeAB.opinion >= 20)) {
     adjustRelation(state, a.id, b.id, boost);
+    bumpBondXp(14);
+    evaluateBondArchetype(state, a, b);
+    evaluateBondArchetype(state, b, a);
     setSpeechBubble(a, '💛', state.gameTime, 4.5, 'I’m here.');
     setSpeechBubble(b, '💛', state.gameTime, 4.5);
     addThoughtFn(b, 'comforted', `Comforted by ${a.name}`, 8, 120, state.gameTime);
+    if (b.psych) {
+      b.psych.stress = Math.max(0, b.psych.stress - 14);
+      b.psych.stressLevel = getStressLevel(b.psych.stress);
+    }
     addPawnMemory(state, b, {
       kind: 'chat',
       otherId: a.id,
@@ -356,6 +486,9 @@ export function performSocialInteraction(
       opinionDelta: 12,
       summary: `Fell in love with ${a.name} on Day ${state.day}!`,
     });
+    bumpBondXp(30);
+    evaluateBondArchetype(state, a, b);
+    evaluateBondArchetype(state, b, a);
     sound.play('research');
     pushAlertFn(
       state,
@@ -381,6 +514,10 @@ export function performSocialInteraction(
           partner ? `Married ${partner.name}` : `Attended ${a.name} & ${b.name}'s wedding!`, 15, 260, state.gameTime);
         col.joy = 100;
         col.social = 100;
+        if (col.psych) {
+          col.psych.stress = Math.max(0, col.psych.stress - 22);
+          col.psych.stressLevel = getStressLevel(col.psych.stress);
+        }
         setSpeechBubble(col, '🎉', state.gameTime, 5);
       }
     }
@@ -400,6 +537,9 @@ export function performSocialInteraction(
       opinionDelta: 20,
       summary: `Married ${a.name} in a joyful frontier ceremony on Day ${state.day}!`,
     });
+    bumpBondXp(50);
+    evaluateBondArchetype(state, a, b);
+    evaluateBondArchetype(state, b, a);
     pushAlertFn(
       state,
       `Colony Wedding: ${a.name} & ${b.name}!`,
@@ -411,8 +551,33 @@ export function performSocialInteraction(
     return;
   }
 
-  // Normal friendly chat
-  adjustRelation(state, a.id, b.id, boost, true);
+  // Normal friendly chat: symmetric Wildermyth fascination accelerates bond growth
+  const compatBoost =
+    pairCompat.compatibility > 1.25
+      ? Math.round(boost * (1 + Math.min(0.28, (pairCompat.compatibility - 1.25) * 0.06)))
+      : boost;
+  adjustRelation(state, a.id, b.id, compatBoost, true);
+  bumpBondXp(10);
+  evaluateBondArchetype(state, a, b);
+  evaluateBondArchetype(state, b, a);
+  if (a.psych) {
+    a.psych.stress = Math.max(0, a.psych.stress - 5);
+    a.psych.stressLevel = getStressLevel(a.psych.stress);
+  }
+  if (b.psych) {
+    b.psych.stress = Math.max(0, b.psych.stress - 5);
+    b.psych.stressLevel = getStressLevel(b.psych.stress);
+  }
+
+  // Organic Norland witness-only gossip if active secrets/claims already exist (0 extra RNG!)
+  const legacyRaw = (state as GameState & { societyLegacy16?: { secrets: unknown[]; opinionClaims: unknown[] } }).societyLegacy16;
+  if (legacyRaw && (legacyRaw.secrets.length > 0 || legacyRaw.opinionClaims.length > 0)) {
+    const gossip = spreadWitnessGossip(state, a, b, { maxDistance: 4 });
+    if (!gossip.spread) {
+      spreadWitnessGossip(state, b, a, { maxDistance: 4 });
+    }
+  }
+
   const chatIcons = ['💬', '😄', '☕', '🤝'];
   const ic = chatIcons[Math.floor(simulationRandom() * chatIcons.length)];
   setSpeechBubble(a, ic, state.gameTime, 4.0);
@@ -623,6 +788,8 @@ export function recordRescueBond(
   }
   rescuer.lifeStats.alliesRescued += 1;
   saved.owedLifeTo = rescuer.id;
+  evaluateBondArchetype(state, saved, rescuer);
+  evaluateBondArchetype(state, rescuer, saved);
 
   setSpeechBubble(saved, '💛', state.gameTime, 5.5, 'Owe you!');
   setSpeechBubble(rescuer, '🤝', state.gameTime, 5.5, returnedFavor ? 'My turn.' : 'Got you!');
@@ -1488,6 +1655,943 @@ export function respondToReciprocityOffer(
   sound.play('good');
   return true;
 }
+
+// ============================================================================
+// Wave 8 Track W8-C: CK3 Stress 0..400, Stress Preview Pills, DF Focus vs Mood,
+// DF 8+8 Categorized Memory Ring & Norland Political Integration
+// ============================================================================
+
+export type StressThresholdKind =
+  | 'none'
+  | 'coping_break'
+  | 'severe_crisis'
+  | 'trait_mutation'
+  | 'collapse';
+
+export interface StressPreviewBreakdownItem {
+  axis: PersonalityAxis;
+  delta: number;
+  label: string;
+}
+
+export interface StressPreviewPill {
+  actionTag: string;
+  stressDelta: number;
+  dominantAxis: PersonalityAxis;
+  axisLabel: string;
+  pillText: string; // e.g. "+18 Stress (Compassionate)"
+  projectedStress: number;
+  projectedLevel: 0 | 1 | 2 | 3 | 4;
+  crossesThreshold: boolean;
+  breakdown: StressPreviewBreakdownItem[];
+}
+
+export interface StressTransitionResult {
+  pawnId: string;
+  previousStress: number;
+  stress: number;
+  previousLevel: 0 | 1 | 2 | 3 | 4;
+  stressLevel: 0 | 1 | 2 | 3 | 4;
+  thresholdTriggered: StressThresholdKind;
+  copingMechanism?: CopingMechanismId;
+  mutatedFromTrait?: string;
+  mutatedToTrait?: string;
+  rivalrySnapTargetId?: string;
+  summary: string;
+}
+
+export interface RecordRingMemoryInput {
+  id?: string;
+  category: MemoryRingCategory;
+  subjectKey?: string;
+  intensity: number; // 1..100
+  valence: number; // -100..100
+  summary: string;
+  otherId?: string;
+  otherName?: string;
+  forceCore?: boolean;
+}
+
+export interface RecordRingMemoryResult {
+  entry: MemoryRingEntry;
+  consolidated: boolean;
+  promotedToCore: boolean;
+  vectorNudged?: { axis: PersonalityAxis; delta: number };
+}
+
+export interface LeaderHypocrisyJudgmentReport {
+  ok: boolean;
+  reason?: string;
+  authority?: AuthorityCapacityReport;
+  citizenReactions: Array<{
+    pawnId: string;
+    pawnName: string;
+    honor: number;
+    compassion: number;
+    judgmentDelta: number;
+    stressDelta: number;
+    verdict: 'admiring' | 'tolerant' | 'skeptical' | 'condemning';
+  }>;
+}
+
+export interface SocialDepthTickResult {
+  focusUpdated: number;
+  stressBreaks: number;
+  gossip: SocietySecretsTickResult;
+  storylet: StoryletDirectorResult;
+}
+
+const MAX_SHORT_RING = 8;
+const MAX_CORE_RING = 8;
+
+function clampNum(n: number, min: number, max: number): number {
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function getStressLevel(stress: number): 0 | 1 | 2 | 3 | 4 {
+  if (stress >= 400) return 4;
+  if (stress >= 300) return 3;
+  if (stress >= 200) return 2;
+  if (stress >= 100) return 1;
+  return 0;
+}
+
+export function peekPawnPsychology(pawn: Pawn): PawnPsychologyState {
+  if (pawn.psych) return pawn.psych;
+  return {
+    stress: 0,
+    focus: 75,
+    stressLevel: 0,
+    copingTraits: [],
+    mutatedTraits: [],
+    shortTermMemories: [],
+    coreMemories: [],
+  };
+}
+
+export function getPawnPsychology(pawn: Pawn): PawnPsychologyState {
+  if (!pawn.psych) {
+    pawn.psych = {
+      stress: 0,
+      focus: 75,
+      stressLevel: 0,
+      copingTraits: [],
+      mutatedTraits: [],
+      shortTermMemories: [],
+      coreMemories: [],
+    };
+  }
+  return pawn.psych;
+}
+
+/**
+ * DF-style Focus vs Mood split:
+ * Unmet personal needs (comfort, joy, social, rest, food) erode Focus (0..100) first,
+ * degrading work speed and craft quality as an early warning before Stress breakdowns.
+ */
+export function updatePawnFocus(pawn: Pawn, dtHours = 1): number {
+  const psych = getPawnPsychology(pawn);
+  const comfort = pawn.comfort ?? 72;
+  const joy = pawn.joy ?? 75;
+  const social = pawn.social ?? 75;
+  const food = pawn.food ?? 80;
+  const rest = pawn.rest ?? 80;
+
+  const targetFocus = clampNum(
+    Math.round(comfort * 0.25 + joy * 0.25 + social * 0.18 + food * 0.16 + rest * 0.16 - psych.stress * 0.08),
+    5,
+    100
+  );
+  const step = clampNum(dtHours * 0.35, 0.05, 1);
+  psych.focus = Math.round(clampNum(psych.focus + (targetFocus - psych.focus) * step, 0, 100));
+  return psych.focus;
+}
+
+export function getPawnFocusWorkFactor(pawn: Pawn): {
+  focus: number;
+  workSpeedMultiplier: number;
+  qualityShift: -1 | 0 | 1;
+} {
+  const focus = peekPawnPsychology(pawn).focus;
+  const workSpeedMultiplier =
+    focus >= 80
+      ? 1.1
+      : focus >= 55
+        ? 1.0
+        : focus >= 30
+          ? 0.88
+          : 0.74;
+  const qualityShift: -1 | 0 | 1 = focus >= 85 ? 1 : focus < 30 ? -1 : 0;
+  return { focus, workSpeedMultiplier, qualityShift };
+}
+
+/**
+ * Action stress profile weights: positive weight means high positive axis value GAINS stress
+ * from performing the action (and negative axis value RELIEVES stress).
+ * Negative weight means high positive axis value RELIEVES stress (action aligns with their nature).
+ */
+const ACTION_STRESS_PROFILES: Record<string, Partial<Record<PersonalityAxis, number>>> = {
+  execute_prisoner: { compassion: 0.42, honor: 0.24, zeal: -0.14 },
+  harsh_rations: { compassion: 0.3, greed: -0.16, sociability: 0.14 },
+  overtime_edict: { compassion: 0.22, ambition: -0.24, greed: -0.1 },
+  generous_rations: { compassion: -0.24, greed: 0.28, sociability: -0.16 },
+  turn_away_refugee: { compassion: 0.4, honor: 0.22, greed: -0.18 },
+  shelter_refugee: { compassion: -0.28, greed: 0.24, sociability: -0.14 },
+  break_promise: { honor: 0.48, compassion: 0.22, ambition: -0.1 },
+  keep_promise: { honor: -0.32, greed: 0.16 },
+  pardon_thief: { compassion: -0.26, honor: 0.24, zeal: 0.16 },
+  exile_colonist: { compassion: 0.34, sociability: 0.24, honor: 0.16 },
+  hoard_medicine: { compassion: 0.38, honor: 0.3, greed: -0.26 },
+  share_medicine: { compassion: -0.3, greed: 0.3, honor: -0.18 },
+  raid_caravan: { honor: 0.42, compassion: 0.32, greed: -0.28, courage: -0.12 },
+  honor_truce: { honor: -0.28, courage: 0.14, zeal: 0.16 },
+  burn_books: { curiosity: 0.46, zeal: -0.22, honor: 0.18 },
+  fund_research: { curiosity: -0.34, greed: 0.22, zeal: 0.1 },
+  steal_supplies: { honor: 0.44, greed: -0.26, compassion: 0.18 },
+  volunteer_frontline: { courage: -0.32, ambition: -0.16, compassion: -0.12 },
+  retreat_from_battle: { courage: 0.36, honor: 0.28, ambition: 0.16 },
+  forgive_rival: { compassion: -0.26, honor: -0.14, ambition: 0.2 },
+  blackmail_secret: { honor: 0.44, compassion: 0.24, ambition: -0.2, greed: -0.18 },
+  expose_secret: { honor: -0.24, sociability: -0.14, compassion: 0.18 },
+  luxury_feast: { honor: 0.26, compassion: 0.18, greed: -0.24 },
+  shared_hardship: { honor: -0.24, compassion: -0.18, greed: 0.24 },
+};
+
+/**
+ * CK3-style Stress Preview Pill computed BEFORE the player confirms a decision.
+ * Example output pillText: "+18 Stress (Compassionate)" or "-12 Stress (Honorable)".
+ */
+export function previewChoiceStress(pawn: Pawn, actionTag: string): StressPreviewPill {
+  const key = actionTag.trim().toLowerCase();
+  const vec = getPersonalityVectors(pawn);
+  const profile = ACTION_STRESS_PROFILES[key];
+  const currentStress = peekPawnPsychology(pawn).stress;
+  const currentLevel = getStressLevel(currentStress);
+
+  const breakdown: StressPreviewBreakdownItem[] = [];
+  let rawDelta = 0;
+
+  if (profile) {
+    for (const axis of PERSONALITY_AXES) {
+      const weight = profile[axis];
+      if (!weight) continue;
+      const axisVal = vec[axis];
+      const contribution = Math.round(axisVal * weight);
+      if (contribution !== 0) {
+        rawDelta += contribution;
+        breakdown.push({
+          axis,
+          delta: contribution,
+          label: axisAdjective(axis, axisVal),
+        });
+      }
+    }
+  } else {
+    // Graceful deterministic fallback for custom/event tags
+    const dom = getDominantPersonalityAxis(pawn);
+    const harsh = /harsh|cruel|exec|betray|steal|exile|refuse|force|punish/i.test(key);
+    const kind = /help|save|share|mercy|feast|honor|protect|study/i.test(key);
+    const factor = harsh ? 0.28 : kind ? -0.22 : 0.1;
+    const axis = harsh || kind ? 'compassion' : dom.axis;
+    const contribution = Math.round(vec[axis] * factor);
+    rawDelta = contribution;
+    if (contribution !== 0) {
+      breakdown.push({
+        axis,
+        delta: contribution,
+        label: axisAdjective(axis, vec[axis]),
+      });
+    }
+  }
+
+  breakdown.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+  const stressDelta = Math.round(clampNum(rawDelta, -65, 85));
+  const top = breakdown[0];
+  const dominantAxis: PersonalityAxis = top?.axis ?? getDominantPersonalityAxis(pawn).axis;
+  const axisLabel = top?.label ?? axisAdjective(dominantAxis, vec[dominantAxis]);
+  const sign = stressDelta > 0 ? '+' : '';
+  const pillText =
+    stressDelta === 0
+      ? `0 Stress (${axisLabel})`
+      : `${sign}${stressDelta} Stress (${axisLabel})`;
+
+  const projectedStress = Math.round(clampNum(currentStress + stressDelta, 0, 400));
+  const projectedLevel = getStressLevel(projectedStress);
+
+  return {
+    actionTag,
+    stressDelta,
+    dominantAxis,
+    axisLabel,
+    pillText,
+    projectedStress,
+    projectedLevel,
+    crossesThreshold: projectedLevel > currentLevel,
+    breakdown,
+  };
+}
+
+export const previewDecisionStress = previewChoiceStress;
+
+export function previewColonyChoiceStress(
+  state: GameState,
+  actionTag: string
+): Array<{ pawnId: string; pawnName: string; preview: StressPreviewPill }> {
+  return state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .map((p) => ({
+      pawnId: p.id,
+      pawnName: p.name,
+      preview: previewChoiceStress(p, actionTag),
+    }));
+}
+
+function mapPawnMemoryKindToRingCategory(kind: PawnMemory['kind']): MemoryRingCategory {
+  switch (kind) {
+    case 'witnessed_death':
+      return 'combat_loss';
+    case 'raid_survived':
+    case 'fought_together':
+      return 'combat_triumph';
+    case 'masterwork':
+      return 'craft_triumph';
+    case 'saved_life':
+    case 'owed_life':
+      return 'rescue';
+    case 'betrayal':
+    case 'broken_promise':
+      return 'betrayal';
+    case 'romance':
+      return 'romance';
+    case 'wedding':
+      return 'wedding';
+    case 'grief':
+      return 'grief';
+    case 'feast':
+      return 'feast';
+    case 'mentored':
+      return 'mentorship';
+    case 'insult':
+    case 'social_fight':
+      return 'scandal';
+    default:
+      return 'social';
+  }
+}
+
+function vectorNudgeForCategory(
+  category: MemoryRingCategory,
+  valence: number
+): { axis: PersonalityAxis; delta: number } | undefined {
+  switch (category) {
+    case 'combat_loss':
+    case 'grief':
+      return { axis: 'compassion', delta: -5 };
+    case 'combat_triumph':
+      return { axis: 'courage', delta: 6 };
+    case 'rescue':
+      return { axis: 'compassion', delta: 6 };
+    case 'betrayal':
+      return { axis: 'honor', delta: -6 };
+    case 'romance':
+    case 'wedding':
+      return { axis: 'sociability', delta: 5 };
+    case 'mentorship':
+    case 'craft_triumph':
+      return { axis: 'curiosity', delta: 5 };
+    case 'scandal':
+      return { axis: 'honor', delta: valence < 0 ? -4 : 4 };
+    case 'hardship':
+      return { axis: 'courage', delta: 5 };
+    default:
+      return undefined;
+  }
+}
+
+function applyVectorShift(pawn: Pawn, axis: PersonalityAxis, delta: number): void {
+  const psych = getPawnPsychology(pawn);
+  if (!psych.vectorShifts) psych.vectorShifts = {};
+  const next = Math.round(clampNum((psych.vectorShifts[axis] ?? 0) + delta, -60, 60));
+  if (next === 0) delete psych.vectorShifts[axis];
+  else psych.vectorShifts[axis] = next;
+}
+
+const DEFINING_RING_CATEGORIES = new Set<MemoryRingCategory>([
+  'wedding',
+  'romance',
+  'rescue',
+  'betrayal',
+  'trait_mutation',
+]);
+
+/**
+ * DF-style 8+8 Categorized Memory Ring:
+ * - Up to 8 short-term slots, deduplicated by category + subjectKey (prevents trauma spam!)
+ * - Up to 8 permanent core life memory slots; high-intensity or defining memories promote
+ *   to coreMemories and subtly shift the colonist's 8-vector personality over time.
+ */
+export function recordRingMemory(
+  state: GameState,
+  pawn: Pawn,
+  input: RecordRingMemoryInput
+): RecordRingMemoryResult {
+  const psych = getPawnPsychology(pawn);
+  const subjectKey = (input.subjectKey ?? `${input.category}:${input.otherId ?? 'self'}`).slice(0, 48);
+  const intensity = Math.round(clampNum(input.intensity, 1, 100));
+  const valence = Math.round(clampNum(input.valence, -100, 100));
+  const summary = input.summary.slice(0, 180);
+
+  let consolidated = false;
+  let entry = psych.shortTermMemories.find(
+    (m) => m.category === input.category && m.subjectKey === subjectKey
+  );
+
+  if (entry) {
+    consolidated = true;
+    entry.count += 1;
+    entry.day = state.day;
+    entry.intensity = Math.round(clampNum(Math.max(entry.intensity, intensity) + 6, 1, 100));
+    entry.valence = Math.round(clampNum((entry.valence + valence) / 2, -100, 100));
+    entry.summary = summary;
+  } else {
+    entry = {
+      id: input.id ?? `ring_${state.day}_${psych.shortTermMemories.length + psych.coreMemories.length + 1}`,
+      category: input.category,
+      subjectKey,
+      day: state.day,
+      intensity,
+      valence,
+      count: 1,
+      summary,
+      ...(input.otherId ? { otherId: input.otherId } : {}),
+      ...(input.otherName ? { otherName: input.otherName } : {}),
+    };
+    psych.shortTermMemories.unshift(entry);
+    if (psych.shortTermMemories.length > MAX_SHORT_RING) {
+      // Evict oldest lowest-intensity short-term memory
+      let evictIdx = psych.shortTermMemories.length - 1;
+      let lowest = Infinity;
+      for (let i = psych.shortTermMemories.length - 1; i >= 1; i--) {
+        const score = psych.shortTermMemories[i].intensity + psych.shortTermMemories[i].day * 0.5;
+        if (score < lowest) {
+          lowest = score;
+          evictIdx = i;
+        }
+      }
+      psych.shortTermMemories.splice(evictIdx, 1);
+    }
+  }
+
+  const shouldPromote =
+    Boolean(input.forceCore) ||
+    entry.intensity >= 75 ||
+    (DEFINING_RING_CATEGORIES.has(input.category) && entry.intensity >= 55) ||
+    (input.category === 'grief' && entry.intensity >= 65);
+
+  let promotedToCore = false;
+  let vectorNudged: { axis: PersonalityAxis; delta: number } | undefined;
+
+  if (shouldPromote) {
+    const existingCore = psych.coreMemories.find(
+      (c) => c.category === entry!.category && c.subjectKey === entry!.subjectKey
+    );
+    if (existingCore) {
+      existingCore.count = Math.max(existingCore.count, entry.count);
+      existingCore.intensity = Math.max(existingCore.intensity, entry.intensity);
+      existingCore.day = state.day;
+      existingCore.summary = entry.summary;
+    } else {
+      const coreCopy: MemoryRingEntry = {
+        ...entry,
+        promotedToCore: true,
+      };
+      entry.promotedToCore = true;
+      psych.coreMemories.unshift(coreCopy);
+      if (psych.coreMemories.length > MAX_CORE_RING) {
+        let evictIdx = psych.coreMemories.length - 1;
+        let lowest = Infinity;
+        for (let i = psych.coreMemories.length - 1; i >= 1; i--) {
+          if (psych.coreMemories[i].intensity < lowest) {
+            lowest = psych.coreMemories[i].intensity;
+            evictIdx = i;
+          }
+        }
+        psych.coreMemories.splice(evictIdx, 1);
+      }
+      promotedToCore = true;
+      vectorNudged = vectorNudgeForCategory(coreCopy.category, coreCopy.valence);
+      if (vectorNudged) {
+        applyVectorShift(pawn, vectorNudged.axis, vectorNudged.delta);
+      }
+    }
+  }
+
+  return { entry, consolidated, promotedToCore, vectorNudged };
+}
+
+function mirrorPawnMemoryToRing(state: GameState, pawn: Pawn, mem: PawnMemory): void {
+  const category = mapPawnMemoryKindToRingCategory(mem.kind);
+  // Deduplicate repeated trauma by category so 5 witnessed deaths or insults fill 1 slot
+  const isTraumaBatch = category === 'combat_loss' || category === 'grief' || category === 'scandal';
+  const subjectKey = isTraumaBatch ? category : `${category}:${mem.otherId ?? mem.kind}`;
+  const baseIntensity =
+    mem.kind === 'wedding' || mem.kind === 'witnessed_death' || mem.kind === 'saved_life' || mem.kind === 'broken_promise'
+      ? 85
+      : mem.kind === 'romance' || mem.kind === 'betrayal' || mem.kind === 'owed_life'
+        ? 76
+        : Math.min(72, 24 + Math.abs(mem.moodDelta) * 3 + Math.abs(mem.opinionDelta));
+  recordRingMemory(state, pawn, {
+    id: `ring_${mem.id}`,
+    category,
+    subjectKey,
+    intensity: baseIntensity,
+    valence: clampNum(mem.moodDelta * 5 + mem.opinionDelta, -100, 100),
+    summary: mem.summary,
+    otherId: mem.otherId,
+    otherName: mem.otherName,
+  });
+}
+
+export function getMemoryRing(pawn: Pawn): {
+  shortTerm: MemoryRingEntry[];
+  core: MemoryRingEntry[];
+} {
+  const psych = peekPawnPsychology(pawn);
+  return {
+    shortTerm: psych.shortTermMemories,
+    core: psych.coreMemories,
+  };
+}
+
+function pickCopingMechanism(pawn: Pawn): CopingMechanismId {
+  const vec = getPersonalityVectors(pawn);
+  if (pawn.trait === 'Gourmand' || vec.greed >= 35) return 'comfort_eating';
+  if (vec.sociability >= 35) return 'confiding';
+  if (vec.curiosity >= 35) return 'journaling';
+  if (vec.courage >= 35) return 'athletic_sparring';
+  if (vec.sociability <= -30) return 'solitude_retreat';
+  if (vec.zeal >= 35) return 'flagellant_grit';
+  return 'revelry';
+}
+
+const STRESS_TRAIT_MUTATION_MAP: Record<
+  string,
+  { nextTrait: string; nextDesc: string; shiftAxis: PersonalityAxis; shiftDelta: number }
+> = {
+  Kind: {
+    nextTrait: 'Hardened',
+    nextDesc: 'Scarred by frontier strain; slower to trust, steadier under fire',
+    shiftAxis: 'compassion',
+    shiftDelta: -28,
+  },
+  Optimist: {
+    nextTrait: 'Cynical',
+    nextDesc: 'Skeptical of promises after breaking under pressure',
+    shiftAxis: 'zeal',
+    shiftDelta: -26,
+  },
+  Wimp: {
+    nextTrait: 'Steadfast',
+    nextDesc: 'Forged in crisis; refuses to break again',
+    shiftAxis: 'courage',
+    shiftDelta: 34,
+  },
+  Brave: {
+    nextTrait: 'Reckless',
+    nextDesc: 'Pushes headlong into danger after extreme stress',
+    shiftAxis: 'courage',
+    shiftDelta: 20,
+  },
+  Socialite: {
+    nextTrait: 'Guarded',
+    nextDesc: 'Keeps emotional distance after repeated strain',
+    shiftAxis: 'sociability',
+    shiftDelta: -30,
+  },
+  Loner: {
+    nextTrait: 'Paranoid',
+    nextDesc: 'Suspicious of whispers and motives',
+    shiftAxis: 'honor',
+    shiftDelta: -24,
+  },
+  Industrious: {
+    nextTrait: 'Stoic',
+    nextDesc: 'Works through exhaustion with quiet detachment',
+    shiftAxis: 'sociability',
+    shiftDelta: -20,
+  },
+};
+
+/**
+ * CK3 Stress 0..400 Transition Engine:
+ * - 100: Coping Break (picks vector-aligned coping mechanism with real trade-off & relief)
+ * - 200: Severe Crisis (focus collapse + mental break)
+ * - 300: Trait Mutation + Rivalry Snap (mutates trait/vectors + permanent Core Memory)
+ * - 400: Collapse (incapacitation/collapse + permanent Core Memory + catharsis recovery)
+ */
+export function applyPawnStress(
+  state: GameState,
+  pawn: Pawn,
+  delta: number,
+  reason: string,
+  options?: { sourceActorId?: string; pushAlertFn?: PushAlertCallback }
+): StressTransitionResult {
+  const psych = getPawnPsychology(pawn);
+  const previousStress = psych.stress;
+  const previousLevel = getStressLevel(previousStress);
+
+  // Mentor/Protege steady nerve reduces incoming combat/decision stress
+  const combatMods = delta > 0 ? getCombatBondModifiers(state, pawn) : null;
+  const adjustedDelta =
+    delta > 0 && combatMods && combatMods.stressResistanceBonus > 0
+      ? Math.round(delta * (1 - combatMods.stressResistanceBonus))
+      : Math.round(delta);
+
+  psych.stress = Math.round(clampNum(previousStress + adjustedDelta, 0, 400));
+  psych.stressLevel = getStressLevel(psych.stress);
+
+  let thresholdTriggered: StressThresholdKind = 'none';
+  let copingMechanism: CopingMechanismId | undefined;
+  let mutatedFromTrait: string | undefined;
+  let mutatedToTrait: string | undefined;
+  let rivalrySnapTargetId: string | undefined;
+  let summary = `${pawn.name} stress ${adjustedDelta >= 0 ? '+' : ''}${adjustedDelta} (${psych.stress}/400): ${reason}`;
+
+  // Handle highest crossed threshold when stress rises
+  if (psych.stress >= 400 && previousLevel < 4) {
+    thresholdTriggered = 'collapse';
+    psych.lastBreakDay = state.day;
+    psych.focus = Math.max(5, psych.focus - 40);
+    pawn.rest = Math.max(10, pawn.rest - 28);
+    pawn.mentalBreakType = 'hide_in_room';
+    pawn.mentalBreakUntil = state.gameTime + 24;
+    pawn.drafted = false;
+    pawn.path = [];
+    pawn.job = { type: 'wander_break', label: 'Stress Collapse (Recovering)' };
+    setSpeechBubble(pawn, '💫', state.gameTime, 6, 'Collapsed...');
+
+    recordRingMemory(state, pawn, {
+      category: 'hardship',
+      subjectKey: `collapse_${state.day}`,
+      intensity: 95,
+      valence: -85,
+      summary: `Collapsed from overwhelming stress (400/400) on Day ${state.day}: ${reason}`,
+      forceCore: true,
+    });
+    upsertThought(pawn, 'stress_collapse_catharsis', 'Recovered from stress collapse', 12, 240, state.gameTime);
+
+    // Catharsis recovery so colonist isn't permanently soft-locked at 400
+    psych.stress = 165;
+    psych.stressLevel = getStressLevel(psych.stress);
+    summary = `${pawn.name} suffered a full Stress Collapse (400) and withdrew to recover (${reason}).`;
+    emitSocialAlert(state, options?.pushAlertFn, `Stress Collapse: ${pawn.name}`, summary, 'danger', pawn.x, pawn.y);
+  } else if (psych.stress >= 300 && previousLevel < 3) {
+    thresholdTriggered = 'trait_mutation';
+    psych.lastBreakDay = state.day;
+    psych.focus = Math.max(10, psych.focus - 26);
+
+    const mutation = STRESS_TRAIT_MUTATION_MAP[pawn.trait] ?? {
+      nextTrait: 'Hardened',
+      nextDesc: 'Tempered and embittered by relentless frontier pressure',
+      shiftAxis: 'compassion' as PersonalityAxis,
+      shiftDelta: -22,
+    };
+
+    mutatedFromTrait = pawn.trait;
+    mutatedToTrait = mutation.nextTrait;
+    pawn.trait = mutation.nextTrait;
+    pawn.traitDesc = mutation.nextDesc;
+    if (!psych.mutatedTraits.includes(mutation.nextTrait)) {
+      psych.mutatedTraits.push(mutation.nextTrait);
+      if (psych.mutatedTraits.length > 4) psych.mutatedTraits.shift();
+    }
+    applyVectorShift(pawn, mutation.shiftAxis, mutation.shiftDelta);
+
+    recordRingMemory(state, pawn, {
+      category: 'trait_mutation',
+      subjectKey: `mut_${mutation.nextTrait}`,
+      intensity: 92,
+      valence: -55,
+      summary: `Broke past Stress 300 (${reason}) — changed from ${mutatedFromTrait} to ${mutatedToTrait}.`,
+      forceCore: true,
+    });
+
+    // Rivalry snap: lash out at sourceActorId or lowest-opinion living colonist
+    const candidates = state.pawns.filter(
+      (o) => o.faction === 'colony' && !o.dead && o.id !== pawn.id
+    );
+    const snapTarget =
+      (options?.sourceActorId
+        ? candidates.find((c) => c.id === options.sourceActorId)
+        : undefined) ??
+      candidates.sort(
+        (x, y) => getRelation(state, pawn.id, x.id).opinion - getRelation(state, pawn.id, y.id).opinion
+      )[0];
+
+    if (snapTarget) {
+      rivalrySnapTargetId = snapTarget.id;
+      adjustRelation(state, pawn.id, snapTarget.id, -24, true);
+      evaluateBondArchetype(state, pawn, snapTarget);
+      evaluateBondArchetype(state, snapTarget, pawn);
+    }
+
+    setSpeechBubble(pawn, '⚡', state.gameTime, 6, `${mutatedToTrait}!`);
+    summary = `${pawn.name} crossed Stress 300: trait mutated (${mutatedFromTrait} -> ${mutatedToTrait})${snapTarget ? ` and snapped at ${snapTarget.name}` : ''}.`;
+    emitSocialAlert(state, options?.pushAlertFn, `Trait Mutation: ${pawn.name}`, summary, 'danger', pawn.x, pawn.y);
+  } else if (psych.stress >= 200 && previousLevel < 2) {
+    thresholdTriggered = 'severe_crisis';
+    psych.lastBreakDay = state.day;
+    psych.focus = Math.max(12, psych.focus - 24);
+    upsertThought(pawn, 'stress_level_2', 'Severe stress crisis', -10, 240, state.gameTime);
+
+    recordRingMemory(state, pawn, {
+      category: 'hardship',
+      subjectKey: `crisis_${state.day}`,
+      intensity: 68,
+      valence: -60,
+      summary: `Suffered a severe stress crisis (200+) on Day ${state.day}: ${reason}`,
+    });
+
+    if (isAtCamp(pawn) && !pawn.dead && !pawn.downed && !pawn.mentalBreakType) {
+      triggerRichMentalBreak(
+        state,
+        pawn,
+        upsertThought,
+        options?.pushAlertFn ?? ((s, t, d, sev, fx, fy) => emitSocialAlert(s, undefined, t, d, sev, fx, fy))
+      );
+    }
+    summary = `${pawn.name} entered a Severe Stress Crisis (200+) from ${reason}.`;
+  } else if (psych.stress >= 100 && previousLevel < 1) {
+    thresholdTriggered = 'coping_break';
+    psych.lastBreakDay = state.day;
+    copingMechanism = pickCopingMechanism(pawn);
+    if (!psych.copingTraits.includes(copingMechanism)) {
+      psych.copingTraits.push(copingMechanism);
+      if (psych.copingTraits.length > 3) psych.copingTraits.shift();
+    }
+
+    // Apply coping mechanism trade-off & relief
+    let relief = 24;
+    if (copingMechanism === 'comfort_eating') {
+      if (state.resources.meal > 0) {
+        state.resources.meal = Math.max(0, state.resources.meal - 1);
+        settleKitchen(state, 0, 1);
+      }
+      pawn.food = Math.min(100, pawn.food + 25);
+      relief = 28;
+    } else if (copingMechanism === 'confiding') {
+      const friend = state.pawns.find(
+        (o) => o.faction === 'colony' && !o.dead && o.id !== pawn.id && getRelation(state, pawn.id, o.id).opinion >= 0
+      );
+      if (friend) adjustRelation(state, pawn.id, friend.id, 8, true);
+      relief = 26;
+    } else if (copingMechanism === 'athletic_sparring') {
+      pawn.rest = Math.max(15, pawn.rest - 12);
+      relief = 28;
+    } else if (copingMechanism === 'solitude_retreat') {
+      pawn.social = Math.max(15, (pawn.social ?? 70) - 10);
+      relief = 22;
+    } else if (copingMechanism === 'flagellant_grit') {
+      pawn.hp = Math.max(30, pawn.hp - 6);
+      relief = 30;
+    }
+
+    psych.stress = Math.max(0, psych.stress - relief);
+    psych.stressLevel = getStressLevel(psych.stress);
+    upsertThought(pawn, `coping_${copingMechanism}`, `Coped via ${copingMechanism.replace(/_/g, ' ')}`, 4, 180, state.gameTime);
+    recordRingMemory(state, pawn, {
+      category: 'hardship',
+      subjectKey: `coping_${copingMechanism}`,
+      intensity: 48,
+      valence: -20,
+      summary: `Turned to ${copingMechanism.replace(/_/g, ' ')} at Stress 100 (${reason}).`,
+    });
+    setSpeechBubble(pawn, '😮‍💨', state.gameTime, 4.5, 'Need a breather.');
+    summary = `${pawn.name} hit Stress 100 and adopted coping habit "${copingMechanism}" (-${relief} Stress).`;
+  }
+
+  return {
+    pawnId: pawn.id,
+    previousStress,
+    stress: psych.stress,
+    previousLevel,
+    stressLevel: psych.stressLevel,
+    thresholdTriggered,
+    copingMechanism,
+    mutatedFromTrait,
+    mutatedToTrait,
+    rivalrySnapTargetId,
+    summary,
+  };
+}
+
+/**
+ * Norland Leader Hypocrisy Evaluation wired to CK3 8-Vector Psychology & Stress:
+ * Records leader conduct in societyLegacy16, then weights citizen outrage & moral stress
+ * directly by each citizen's deterministic 8-vector honor and compassion!
+ */
+export function judgeLeaderHypocrisy(
+  state: GameState,
+  leaderId: string,
+  kind: LeaderConductKind,
+  note: string,
+  pushAlertFn?: PushAlertCallback
+): LeaderHypocrisyJudgmentReport {
+  const res = recordLeaderConduct(state, leaderId, kind, note);
+  if (!res.ok || !res.report) {
+    return { ok: false, reason: res.reason, citizenReactions: [] };
+  }
+
+  const citizenReactions: LeaderHypocrisyJudgmentReport['citizenReactions'] = [];
+  const isHypocritical = kind !== 'shared_hardship' && kind !== 'kept_austerity';
+
+  for (const j of res.report.judgments) {
+    const citizen = state.pawns.find((p) => p.id === j.pawnId && !p.dead);
+    if (!citizen) continue;
+    const vec = getPersonalityVectors(citizen);
+    let stressDelta = 0;
+
+    if (isHypocritical && j.judgmentDelta < 0) {
+      // High honor + high compassion colonists feel genuine moral stress over leader hypocrisy
+      const moralSensitivity = Math.max(0, vec.honor * 0.2 + vec.compassion * 0.14 - Math.max(0, vec.greed) * 0.12);
+      stressDelta = Math.round(clampNum(moralSensitivity, 0, 32));
+      if (stressDelta >= 4) {
+        applyPawnStress(state, citizen, stressDelta, `Leader hypocrisy: ${note}`, {
+          sourceActorId: leaderId,
+          pushAlertFn,
+        });
+      }
+      recordRingMemory(state, citizen, {
+        category: 'scandal',
+        subjectKey: `hypocrisy_${leaderId}`,
+        intensity: Math.min(82, 42 + Math.abs(j.judgmentDelta)),
+        valence: Math.max(-80, j.judgmentDelta * 3),
+        summary: `Judged leadership's hypocrisy (${note}).`,
+        otherId: leaderId,
+      });
+    } else if (!isHypocritical && citizen.psych && citizen.psych.stress > 0) {
+      stressDelta = -8;
+      applyPawnStress(state, citizen, stressDelta, `Leader stood by their word: ${note}`);
+    }
+
+    citizenReactions.push({
+      pawnId: citizen.id,
+      pawnName: citizen.name,
+      honor: vec.honor,
+      compassion: vec.compassion,
+      judgmentDelta: j.judgmentDelta,
+      stressDelta,
+      verdict: j.verdict,
+    });
+  }
+
+  return {
+    ok: true,
+    authority: res.report,
+    citizenReactions,
+  };
+}
+
+/**
+ * Exercises a secret hook and inflicts authentic CK3 stress & scandal memory on the target.
+ */
+export function exerciseSecretHook(
+  state: GameState,
+  hookId: string,
+  action: HookActionKind,
+  options?: { holderId?: string; pushAlertFn?: PushAlertCallback }
+): HookUseResult {
+  const res = useSecretHook(state, hookId, action, { holderId: options?.holderId });
+  if (!res.ok || !res.hook) return res;
+
+  const target = state.pawns.find((p) => p.id === res.hook!.targetId && !p.dead);
+  if (target && res.targetStressDelta && res.targetStressDelta > 0) {
+    applyPawnStress(state, target, res.targetStressDelta, res.outcome ?? 'Secret leverage used', {
+      sourceActorId: res.hook.holderId,
+      pushAlertFn: options?.pushAlertFn,
+    });
+    recordRingMemory(state, target, {
+      category: 'scandal',
+      subjectKey: `hook_${res.hook.secretId}`,
+      intensity: res.hook.strength === 'strong' ? 78 : 56,
+      valence: -65,
+      summary: res.outcome ?? 'Pressured by a secret hook.',
+      otherId: res.hook.holderId,
+    });
+  }
+  return res;
+}
+
+export interface LivingStoriesBridge {
+  stepDeferredIntents: (state: GameState) => unknown;
+  stepStoryletDirector: (state: GameState, options?: { maxPerSeason?: number; minScore?: number }) => StoryletDirectorResult;
+}
+
+let registeredLivingStoriesBridge: LivingStoriesBridge | null = null;
+
+export function registerLivingStoriesBridge(bridge: LivingStoriesBridge): void {
+  registeredLivingStoriesBridge = bridge;
+}
+
+/**
+ * Unified hourly/periodic social depth tick wiring:
+ * 1. DF Focus update + gentle ambient stress drift from Focus/Mood
+ * 2. Norland witness-only secret & opinion gossip sweep
+ * 3. LivingStories deferred favor intents & Wildermyth Storylet Director (1-2/season)
+ */
+export function stepSocialDepthTick(
+  state: GameState,
+  options?: { dtHours?: number; pushAlertFn?: PushAlertCallback; evaluateStorylets?: boolean }
+): SocialDepthTickResult {
+  const dtHours = options?.dtHours ?? 1;
+  let focusUpdated = 0;
+  let stressBreaks = 0;
+
+  for (const p of state.pawns) {
+    if (p.faction !== 'colony' || p.dead || !isAtCamp(p)) continue;
+    const focus = updatePawnFocus(p, dtHours);
+    focusUpdated++;
+
+    // Gentle ambient stress drift: very low focus + low mood raises stress; high mood & focus cools it
+    const psych = getPawnPsychology(p);
+    let drift = 0;
+    if (focus < 28 && p.mood < 35) {
+      drift = Math.round(4 * dtHours);
+    } else if (focus >= 65 && p.mood >= 65 && psych.stress > 0) {
+      drift = -Math.round(5 * dtHours);
+    }
+    if (drift !== 0) {
+      const tr = applyPawnStress(state, p, drift, drift > 0 ? 'Prolonged strain & low focus' : 'Restful camp routine', {
+        pushAlertFn: options?.pushAlertFn,
+      });
+      if (tr.thresholdTriggered !== 'none') stressBreaks++;
+    }
+  }
+
+  const gossip = stepSocietyAndSecrets(state);
+  if (registeredLivingStoriesBridge) {
+    registeredLivingStoriesBridge.stepDeferredIntents(state);
+  }
+  const storylet: StoryletDirectorResult =
+    options?.evaluateStorylets === false || !registeredLivingStoriesBridge
+      ? {
+          fired: false,
+          reason: options?.evaluateStorylets === false ? 'skipped' : 'storylet_bridge_unregistered',
+          seasonKey: `${state.year}:${state.season}`,
+          seasonCount: 0,
+          maxPerSeason: 2,
+        }
+      : registeredLivingStoriesBridge.stepStoryletDirector(state);
+
+  return {
+    focusUpdated,
+    stressBreaks,
+    gossip,
+    storylet,
+  };
+}
+
 
 
 

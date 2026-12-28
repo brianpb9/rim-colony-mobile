@@ -70,7 +70,13 @@ export type ProstheticKind =
   | 'bionic_arm'
   | 'bionic_leg'
   | 'ocular_implant'
-  | 'nerve_reconstruct';
+  | 'nerve_reconstruct'
+  | 'steel_hook'
+  | 'clockwork_hand'
+  | 'spring_leg'
+  | 'field_eye';
+
+export type ForgeableProstheticKind = 'steel_hook' | 'clockwork_hand' | 'spring_leg' | 'field_eye';
 
 export type ArmorMaterial = 'none' | 'cloth' | 'leather' | 'miner_rig' | 'steel_plate' | 'composite';
 export type AttackAngle = 'front' | 'flank' | 'rear';
@@ -87,6 +93,10 @@ export type EnemyTacticPlan =
   | 'sapper_breach'
   | 'smoke_suppress'
   | 'siege_standoff';
+
+export type CommanderStance = 'probe' | 'flank_push' | 'siege_harass' | 'rout_retreat';
+
+export type MortalChoiceOutcome = 'maimed_survivor' | 'last_stand_sacrifice' | 'narrow_rescue';
 
 export type SquadDecision = 'hold' | 'advance' | 'fighting_retreat' | 'surrender';
 export type SiegeCounterTactic =
@@ -310,6 +320,10 @@ export interface ProstheticSpec {
   rehabDays: number;
   restoredEfficiency: number; // 0.75..1.25
   unlockedRoles: readonly RoleType[];
+  forgeable?: boolean;
+  forgeSteelCost?: number;
+  forgeWoodCost?: number;
+  minCraftingSkill?: number;
 }
 
 export interface SurgicalQueueItem {
@@ -515,6 +529,105 @@ export interface RegionalOutpost {
 }
 
 // ============================================================================
+// Wave 8 W8-D: Infection-vs-Immunity Race, Wildermyth Mortal Choice & Battle Scales
+// ============================================================================
+
+export interface WoundInfectionRace {
+  id: string;
+  pawnId: string;
+  slot: BodyPartSlot;
+  woundLabel: string;
+  woundSeverity: number; // 0..100
+  peakSeverity: number; // 0..100
+  degenerationMult: number; // 0 (paused/treated/med_bed) or 1..4
+  infectionPct: number; // 0..100
+  peakInfectionPct: number; // 0..100
+  immunityPct: number; // 0..100
+  treated: boolean;
+  treatQuality: number; // 0..1
+  roomCleanliness: number; // 0..1
+  restFactor: number; // 0.5..1.35
+  nutritionFactor: number; // 0.5..1.25
+  doctorSkill: number;
+  status: 'active' | 'sepsis_critical' | 'immunity_won' | 'fatal_sepsis';
+  startedDay: number;
+  lastUpdatedAt: number;
+  leftPermanentScarId?: string;
+  summary: string;
+}
+
+export interface MortalChoiceOption {
+  outcome: MortalChoiceOutcome;
+  available: boolean;
+  reason: string;
+  permanentConsequence: string;
+  scarSlot?: BodyPartSlot;
+  scarLabel?: string;
+  scarSeverity?: number;
+  heroicTraitLabel?: string;
+  rescuerId?: string;
+  rescuerName?: string;
+  allyMoraleBoost?: number;
+  enemySuppressionSec?: number;
+}
+
+export interface MortalChoiceRecord {
+  id: string;
+  pawnId: string;
+  pawnName: string;
+  day: number;
+  triggeredAt: number;
+  attackerName: string;
+  lethalSlot: BodyPartSlot;
+  veteranScore: number;
+  isBelovedOrVeteran: boolean;
+  status: 'pending' | 'resolved';
+  options: MortalChoiceOption[];
+  chosenOutcome?: MortalChoiceOutcome;
+  resolvedAt?: number;
+  permanentImpairmentId?: string;
+  rescuerId?: string;
+  heroicChronicleText?: string;
+  allyMoraleBonusApplied?: number;
+  enemySuppressionApplied?: number;
+}
+
+export interface BattleScalesSide {
+  count: number;
+  downedCount: number;
+  combatPower: number;
+  moraleScore: number; // 0..100
+  coverScore: number; // 0..100
+  supplyScore: number; // 0..100
+  totalScore: number;
+}
+
+export interface BattleScalesReadout {
+  activeBattle: boolean;
+  defender: BattleScalesSide;
+  attacker: BattleScalesSide;
+  balanceRatio: number; // 0..1 (>0.5 defender favored)
+  advantage: 'defender_decisive' | 'defender_edge' | 'contested' | 'attacker_edge' | 'attacker_decisive';
+  commanderStance: CommanderStance;
+  commanderReason: string;
+  recommendedTactic: string;
+  summary: string;
+}
+
+export interface CommanderStanceOrder {
+  stance: CommanderStance;
+  targetFlank: CardinalFlank;
+  usedObservedIntelOnly: boolean;
+  attackerMorale: number;
+  balanceRatio: number;
+  assignBreachers: boolean;
+  avoidTurretKillbox: boolean;
+  shouldRout: boolean;
+  reason: string;
+  counterCue: string;
+}
+
+// ============================================================================
 // Root Module State & GameState Attachment
 // ============================================================================
 
@@ -534,10 +647,19 @@ export interface TacticalMedicine17State {
   siegePaths: SiegeApproachPath[];
   aidRequests: AlliedAidRequest[];
   outposts: RegionalOutpost[];
+  prostheticStock?: Partial<Record<ProstheticKind, number>>;
+  infectionRaces?: WoundInfectionRace[];
+  mortalChoices?: MortalChoiceRecord[];
 }
 
 export interface GameStateWithTacticalMedicine17 extends GameState {
   tacticalMedicine17?: TacticalMedicine17State;
+}
+
+declare module '../types' {
+  interface GameState {
+    tacticalMedicine17?: TacticalMedicine17State;
+  }
 }
 
 // ============================================================================
@@ -561,6 +683,13 @@ export const RAID_ARCHETYPES: readonly RaidArchetype[] = [
   'siege_shelling',
   'wildlife_pack',
   'tribunal_probe',
+] as const;
+
+export const FORGEABLE_PROSTHETICS: readonly ForgeableProstheticKind[] = [
+  'steel_hook',
+  'clockwork_hand',
+  'spring_leg',
+  'field_eye',
 ] as const;
 
 export const PROSTHETIC_CATALOG: Record<ProstheticKind, ProstheticSpec> = {
@@ -641,6 +770,74 @@ export const PROSTHETIC_CATALOG: Record<ProstheticKind, ProstheticSpec> = {
     rehabDays: 5,
     restoredEfficiency: 1.05,
     unlockedRoles: ['builder', 'miner', 'hauler', 'doctor'],
+  },
+  steel_hook: {
+    kind: 'steel_hook',
+    label: 'Forged Steel Hook',
+    validSlots: ['left_arm', 'right_arm'],
+    steelCost: 14,
+    silverCost: 15,
+    medicineCost: 1,
+    minDoctorSkill: 3,
+    baseRisk: 0.12,
+    rehabDays: 1,
+    restoredEfficiency: 0.74,
+    unlockedRoles: ['miner', 'hauler', 'builder'],
+    forgeable: true,
+    forgeSteelCost: 14,
+    forgeWoodCost: 6,
+    minCraftingSkill: 3,
+  },
+  clockwork_hand: {
+    kind: 'clockwork_hand',
+    label: 'Clockwork Articulated Hand',
+    validSlots: ['left_arm', 'right_arm'],
+    steelCost: 26,
+    silverCost: 45,
+    medicineCost: 2,
+    minDoctorSkill: 5,
+    baseRisk: 0.14,
+    rehabDays: 2,
+    restoredEfficiency: 0.96,
+    unlockedRoles: ['builder', 'cook', 'doctor', 'miner'],
+    forgeable: true,
+    forgeSteelCost: 26,
+    forgeWoodCost: 4,
+    minCraftingSkill: 6,
+  },
+  spring_leg: {
+    kind: 'spring_leg',
+    label: 'Tempered Spring Leg',
+    validSlots: ['left_leg', 'right_leg'],
+    steelCost: 24,
+    silverCost: 40,
+    medicineCost: 2,
+    minDoctorSkill: 5,
+    baseRisk: 0.14,
+    rehabDays: 2,
+    restoredEfficiency: 0.98,
+    unlockedRoles: ['hauler', 'grower', 'miner', 'builder'],
+    forgeable: true,
+    forgeSteelCost: 24,
+    forgeWoodCost: 4,
+    minCraftingSkill: 5,
+  },
+  field_eye: {
+    kind: 'field_eye',
+    label: 'Brass Field-Optic Eye',
+    validSlots: ['head'],
+    steelCost: 18,
+    silverCost: 55,
+    medicineCost: 2,
+    minDoctorSkill: 6,
+    baseRisk: 0.17,
+    rehabDays: 2,
+    restoredEfficiency: 0.95,
+    unlockedRoles: ['researcher', 'doctor'],
+    forgeable: true,
+    forgeSteelCost: 18,
+    forgeWoodCost: 2,
+    minCraftingSkill: 6,
   },
 };
 
@@ -746,6 +943,9 @@ export function createEmptyTacticalMedicine17State(): TacticalMedicine17State {
     siegePaths: [],
     aidRequests: [],
     outposts: [],
+    prostheticStock: {},
+    infectionRaces: [],
+    mortalChoices: [],
   };
 }
 
@@ -754,7 +954,11 @@ export function getTacticalMedicine17State(state: GameState): TacticalMedicine17
   if (!holder.tacticalMedicine17 || holder.tacticalMedicine17.version !== 1) {
     holder.tacticalMedicine17 = createEmptyTacticalMedicine17State();
   }
-  return holder.tacticalMedicine17;
+  const store = holder.tacticalMedicine17;
+  if (!store.prostheticStock || typeof store.prostheticStock !== 'object') store.prostheticStock = {};
+  if (!Array.isArray(store.infectionRaces)) store.infectionRaces = [];
+  if (!Array.isArray(store.mortalChoices)) store.mortalChoices = [];
+  return store;
 }
 
 function findLivingColonist(state: GameState, pawnId: string): Pawn | undefined {
@@ -1999,6 +2203,75 @@ export function evaluateAdaptiveProfessionPivot(
   };
 }
 
+export function getAvailableProstheticStock(state: GameState): Partial<Record<ProstheticKind, number>> {
+  const store = getTacticalMedicine17State(state);
+  return { ...(store.prostheticStock ?? {}) };
+}
+
+export function forgeProstheticPart(
+  state: GameState,
+  input: {
+    crafterId: string;
+    prosthetic: ForgeableProstheticKind;
+    requireForge?: boolean;
+  }
+): {
+  ok: boolean;
+  reason?: string;
+  prosthetic?: ForgeableProstheticKind;
+  stockCount?: number;
+  costPaid?: { steel: number; wood: number };
+} {
+  const store = getTacticalMedicine17State(state);
+  const crafter = findLivingColonist(state, input.crafterId);
+  if (!crafter || crafter.downed || !isAtCamp(crafter)) {
+    return { ok: false, reason: 'Living, able adult crafter at camp is required.' };
+  }
+  if (crafter.isYouth || (crafter.age ?? 25) < 18) {
+    return { ok: false, reason: 'Adult crafter is required to forge prosthetics.' };
+  }
+  const spec = PROSTHETIC_CATALOG[input.prosthetic];
+  if (!spec?.forgeable) {
+    return { ok: false, reason: `Prosthetic ${input.prosthetic} is not locally forgeable.` };
+  }
+  const craftSkill = Math.max(crafter.skills.construction, crafter.skills.intellectual);
+  const minSkill = spec.minCraftingSkill ?? 3;
+  if (craftSkill < minSkill) {
+    return {
+      ok: false,
+      reason: `Crafter skill ${craftSkill} is below required ${minSkill} for ${spec.label}.`,
+    };
+  }
+  if (input.requireForge !== false) {
+    const hasForge = state.tiles.some((row) =>
+      row.some((t) => t.structure?.type === 'forge' && t.structure.hp > 0 && !t.fire)
+    );
+    if (!hasForge) {
+      return { ok: false, reason: 'An operational forge is required to craft prosthetics.' };
+    }
+  }
+  const steelCost = spec.forgeSteelCost ?? spec.steelCost;
+  const woodCost = spec.forgeWoodCost ?? 0;
+  if (state.resources.steel < steelCost || state.resources.wood < woodCost) {
+    return {
+      ok: false,
+      reason: `Insufficient materials to forge ${spec.label} (needs ${steelCost} steel, ${woodCost} wood).`,
+    };
+  }
+
+  state.resources.steel -= steelCost;
+  state.resources.wood -= woodCost;
+  store.prostheticStock ??= {};
+  const nextCount = (store.prostheticStock[input.prosthetic] ?? 0) + 1;
+  store.prostheticStock[input.prosthetic] = nextCount;
+  return {
+    ok: true,
+    prosthetic: input.prosthetic,
+    stockCount: nextCount,
+    costPaid: { steel: steelCost, wood: woodCost },
+  };
+}
+
 export function queueProstheticSurgery(
   state: GameState,
   input: {
@@ -2041,17 +2314,29 @@ export function queueProstheticSurgery(
       reason: `Surgeon medical skill ${surgeon.skills.medical} is below required ${spec.minDoctorSkill}.`,
     };
   }
+
+  const stockAvail = store.prostheticStock?.[input.prosthetic] ?? 0;
+  const useForgedStock = stockAvail >= 1;
+  const steelNeed = useForgedStock ? 0 : spec.steelCost;
+  const silverNeed = useForgedStock ? 0 : spec.silverCost;
+  const medNeed = spec.medicineCost;
+
   if (
-    state.resources.steel < spec.steelCost ||
-    state.resources.silver < spec.silverCost ||
-    state.resources.medicine < spec.medicineCost
+    state.resources.steel < steelNeed ||
+    state.resources.silver < silverNeed ||
+    state.resources.medicine < medNeed
   ) {
     return { ok: false, reason: 'Insufficient steel, silver, or medicine for surgical procedure.' };
   }
 
-  state.resources.steel -= spec.steelCost;
-  state.resources.silver -= spec.silverCost;
-  state.resources.medicine -= spec.medicineCost;
+  if (useForgedStock && store.prostheticStock) {
+    store.prostheticStock[input.prosthetic] = stockAvail - 1;
+    if (store.prostheticStock[input.prosthetic] === 0) delete store.prostheticStock[input.prosthetic];
+  } else {
+    state.resources.steel -= steelNeed;
+    state.resources.silver -= silverNeed;
+  }
+  state.resources.medicine -= medNeed;
 
   const skillBonus = (surgeon.skills.medical - spec.minDoctorSkill) * 0.025;
   const sterileBonus = input.sterileRoom ? 0.06 : -0.05;
@@ -2066,11 +2351,13 @@ export function queueProstheticSurgery(
     surgeonId: surgeon.id,
     queuedDay: state.day,
     status: 'queued',
-    costPaid: { steel: spec.steelCost, silver: spec.silverCost, medicine: spec.medicineCost },
+    costPaid: { steel: steelNeed, silver: silverNeed, medicine: medNeed },
     computedRisk,
     rehabDaysTotal: spec.rehabDays,
     rehabDaysRemaining: spec.rehabDays,
-    scheduleNote: `Queued for ${spec.label} (${spec.rehabDays}d post-op rehab).`,
+    scheduleNote: useForgedStock
+      ? `Queued for forged ${spec.label} from stock (${spec.rehabDays}d post-op rehab).`
+      : `Queued for ${spec.label} (${spec.rehabDays}d post-op rehab).`,
   };
   store.surgicalQueue.push(item);
   return { ok: true, item };
@@ -3044,6 +3331,1069 @@ export function evaluateDetachmentSurvivalReversion(
 }
 
 // ============================================================================
+// Wave 8 W8-D: Kenshi Wound Degeneration & RimWorld Infection-vs-Immunity Race
+// ============================================================================
+
+export function measureTileRoomCleanliness(
+  state: GameState,
+  x: number,
+  y: number
+): { cleanliness: number; inMedBed: boolean; inBed: boolean; enclosed: boolean; avgFilth: number } {
+  const cx = Math.floor(x);
+  const cy = Math.floor(y);
+  const center = state.tiles[cy]?.[cx];
+  const inMedBed = Boolean(center?.structure?.type === 'med_bed' && center.structure.hp > 0 && !center.fire);
+  const inBed = Boolean(
+    center?.structure &&
+      (center.structure.type === 'med_bed' || center.structure.type === 'bed') &&
+      center.structure.hp > 0 &&
+      !center.fire
+  );
+
+  let filthSum = 0;
+  let floorScoreSum = 0;
+  let sampleCount = 0;
+  let wallNeighbors = 0;
+
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const t = state.tiles[cy + dy]?.[cx + dx];
+      if (!t) continue;
+      const st = t.structure?.type;
+      if (st === 'wood_wall' || st === 'stone_wall' || st === 'door') {
+        wallNeighbors += 1;
+        continue;
+      }
+      sampleCount += 1;
+      filthSum += Math.max(0, t.filth ?? 0);
+      if (t.terrain === 'stone_floor') floorScoreSum += 0.2;
+      else if (t.terrain === 'wood_floor') floorScoreSum += 0.08;
+      else if (t.terrain === 'dirt') floorScoreSum -= 0.14;
+      else if (t.terrain === 'sand') floorScoreSum -= 0.06;
+    }
+  }
+
+  const avgFilth = sampleCount > 0 ? filthSum / sampleCount : 0;
+  const floorAvg = sampleCount > 0 ? floorScoreSum / sampleCount : 0;
+  const enclosed = wallNeighbors >= 3 || inMedBed;
+  const rawCleanliness =
+    0.58 +
+    floorAvg +
+    (inMedBed ? 0.22 : inBed ? 0.08 : 0) +
+    (enclosed ? 0.06 : -0.06) -
+    avgFilth * 0.14;
+
+  return {
+    cleanliness: round2(clamp(rawCleanliness, 0.05, 1.0)),
+    inMedBed,
+    inBed,
+    enclosed,
+    avgFilth: round2(avgFilth),
+  };
+}
+
+function computeRestAndNutritionFactors(
+  pawn: Pawn,
+  inMedBed: boolean,
+  inBed: boolean
+): { restFactor: number; nutritionFactor: number } {
+  const restingBonus = pawn.job.type === 'sleep' || inMedBed ? 0.2 : inBed ? 0.1 : 0;
+  const restBase =
+    pawn.rest >= 65 ? 1.08 : pawn.rest >= 40 ? 0.96 : pawn.rest >= 25 ? 0.84 : 0.68;
+  const restFactor = round2(clamp(restBase + restingBonus, 0.55, 1.35));
+
+  const nutritionFactor = round2(
+    clamp(
+      pawn.food >= 65 ? 1.16 : pawn.food >= 40 ? 1.0 : pawn.food >= 25 ? 0.85 : 0.66,
+      0.55,
+      1.25
+    )
+  );
+  return { restFactor, nutritionFactor };
+}
+
+function scarLabelForSlot(slot: BodyPartSlot, severe = false): string {
+  if (slot === 'left_arm') return severe ? 'Severed Left Hand' : 'Deep Left Arm Scar';
+  if (slot === 'right_arm') return severe ? 'Shattered Right Hand' : 'Deep Right Arm Scar';
+  if (slot === 'left_leg') return severe ? 'Crushed Left Knee' : 'Mangled Left Leg Scar';
+  if (slot === 'right_leg') return severe ? 'Crushed Right Knee' : 'Mangled Right Leg Scar';
+  if (slot === 'head') return severe ? 'Blinded Field Eye' : 'Deep Facial Scar';
+  return severe ? 'Shattered Rib & Lung Scar' : 'Deep Torso Scar';
+}
+
+export function getActiveInfectionRaces(state: GameState): WoundInfectionRace[] {
+  const store = (state as GameStateWithTacticalMedicine17).tacticalMedicine17;
+  if (!store?.infectionRaces) return [];
+  return store.infectionRaces.filter((r) => r.status === 'active' || r.status === 'sepsis_critical');
+}
+
+export function registerSevereWoundInfectionRace(
+  state: GameState,
+  input: {
+    pawnId: string;
+    slot: BodyPartSlot;
+    woundLabel: string;
+    initialSeverity: number; // 20..95
+    initialInfectionPct?: number;
+    initialImmunityPct?: number;
+  }
+): { ok: boolean; reason?: string; race?: WoundInfectionRace } {
+  const pawn = findLivingColonist(state, input.pawnId);
+  if (!pawn) return { ok: false, reason: 'Living colonist required to register wound infection race.' };
+  const store = getTacticalMedicine17State(state);
+  store.infectionRaces ??= [];
+
+  const severity = round2(clamp(input.initialSeverity, 15, 95));
+  const env = measureTileRoomCleanliness(state, pawn.x, pawn.y);
+  const { restFactor, nutritionFactor } = computeRestAndNutritionFactors(pawn, env.inMedBed, env.inBed);
+
+  const existing = store.infectionRaces.find(
+    (r) =>
+      r.pawnId === input.pawnId &&
+      r.slot === input.slot &&
+      (r.status === 'active' || r.status === 'sepsis_critical')
+  );
+  if (existing) {
+    existing.woundSeverity = round2(clamp(Math.max(existing.woundSeverity, severity), 15, 100));
+    existing.peakSeverity = round2(Math.max(existing.peakSeverity, existing.woundSeverity));
+    existing.lastUpdatedAt = state.gameTime;
+    return { ok: true, race: existing };
+  }
+
+  const degenMult = env.inMedBed
+    ? 0
+    : round2(clamp(1 + Math.max(0, severity - 30) * (3 / 50), 1, 4));
+  const infPct = round2(clamp(input.initialInfectionPct ?? 12, 2, 90));
+  const immPct = round2(clamp(input.initialImmunityPct ?? 6, 0, 90));
+
+  const race: WoundInfectionRace = {
+    id: nextId(store, 'inf_race'),
+    pawnId: pawn.id,
+    slot: input.slot,
+    woundLabel: input.woundLabel.trim() || `Severe ${input.slot} laceration`,
+    woundSeverity: severity,
+    peakSeverity: severity,
+    degenerationMult: degenMult,
+    infectionPct: infPct,
+    peakInfectionPct: infPct,
+    immunityPct: immPct,
+    treated: false,
+    treatQuality: 0,
+    roomCleanliness: env.cleanliness,
+    restFactor,
+    nutritionFactor,
+    doctorSkill: 0,
+    status: infPct >= 80 && infPct > immPct ? 'sepsis_critical' : 'active',
+    startedDay: state.day,
+    lastUpdatedAt: state.gameTime,
+    summary: `Immunity ${Math.round(immPct)}% vs Infection ${Math.round(infPct)}% (cleanliness ${Math.round(env.cleanliness * 100)}%).`,
+  };
+
+  store.infectionRaces.push(race);
+  if (store.infectionRaces.length > 20) {
+    store.infectionRaces = store.infectionRaces.slice(-20);
+  }
+  return { ok: true, race };
+}
+
+export function tendWoundInfectionRace(
+  state: GameState,
+  raceId: string,
+  doctorId: string,
+  options: {
+    consumeMedicine?: boolean;
+    inMedBed?: boolean;
+    cleanlinessOverride?: number;
+    allowSelfTend?: boolean;
+  } = {}
+): { ok: boolean; reason?: string; treatQuality?: number; race?: WoundInfectionRace } {
+  const store = getTacticalMedicine17State(state);
+  const race = (store.infectionRaces ?? []).find((r) => r.id === raceId);
+  if (!race) return { ok: false, reason: 'Infection race record not found.' };
+  if (race.status === 'immunity_won' || race.status === 'fatal_sepsis') {
+    return { ok: false, reason: `Infection race is already ${race.status}.` };
+  }
+
+  const patient = findLivingColonist(state, race.pawnId);
+  const doctor = findLivingColonist(state, doctorId);
+  if (!patient) return { ok: false, reason: 'Patient is unavailable.' };
+  if (!doctor || doctor.downed) return { ok: false, reason: 'Capable doctor is required.' };
+  if (doctor.id === patient.id && !options.allowSelfTend) {
+    return { ok: false, reason: 'A separate capable doctor is required unless self-tend is explicitly allowed.' };
+  }
+
+  let medBonus = 0;
+  if (options.consumeMedicine) {
+    if (state.resources.medicine < 1) {
+      return { ok: false, reason: 'No medicine available in colony stockpile.' };
+    }
+    state.resources.medicine -= 1;
+    medBonus = 0.25;
+  }
+
+  const env = measureTileRoomCleanliness(state, patient.x, patient.y);
+  const cleanliness =
+    options.cleanlinessOverride !== undefined
+      ? clamp(options.cleanlinessOverride, 0.05, 1)
+      : env.cleanliness;
+  const inMedBed = options.inMedBed ?? env.inMedBed;
+  const selfScale = doctor.id === patient.id ? 0.65 : 1.0;
+
+  const quality = round2(
+    clamp(
+      (0.28 + doctor.skills.medical * 0.032 + medBonus + (inMedBed ? 0.12 : 0) + (cleanliness - 0.5) * 0.22) *
+        selfScale,
+      0.15,
+      0.98
+    )
+  );
+
+  race.treated = true;
+  race.treatQuality = Math.max(race.treatQuality, quality);
+  race.degenerationMult = 0;
+  race.roomCleanliness = cleanliness;
+  race.doctorSkill = doctor.skills.medical;
+  race.lastUpdatedAt = state.gameTime;
+  race.summary = `Tended by ${doctor.name} (${Math.round(race.treatQuality * 100)}% quality) · Immunity ${Math.round(race.immunityPct)}% vs Infection ${Math.round(race.infectionPct)}%.`;
+
+  // Sync limb treated state in physiology record if present
+  const phys = store.physiology[patient.id];
+  if (phys?.limbs[race.slot]) {
+    phys.limbs[race.slot].treated = true;
+  }
+
+  return { ok: true, treatQuality: race.treatQuality, race };
+}
+
+export function stepWoundDegenerationAndInfectionRace(
+  state: GameState,
+  raceIdOrPawnId: string,
+  elapsedSec: number,
+  options: {
+    inMedBed?: boolean;
+    cleanlinessOverride?: number;
+    applyFatality?: boolean;
+  } = {}
+): {
+  ok: boolean;
+  reason?: string;
+  races: WoundInfectionRace[];
+  scarsRecorded: PermanentImpairment[];
+} {
+  if (!Number.isFinite(elapsedSec) || elapsedSec < 0) {
+    return { ok: false, reason: 'Elapsed seconds must be non-negative.', races: [], scarsRecorded: [] };
+  }
+  const store = getTacticalMedicine17State(state);
+  const matching = (store.infectionRaces ?? []).filter(
+    (r) =>
+      (r.id === raceIdOrPawnId || r.pawnId === raceIdOrPawnId) &&
+      (r.status === 'active' || r.status === 'sepsis_critical')
+  );
+  if (matching.length === 0) {
+    return { ok: false, reason: 'No active infection race found for target.', races: [], scarsRecorded: [] };
+  }
+
+  const hours = elapsedSec / (SECONDS_PER_DAY / 24);
+  const scarsRecorded: PermanentImpairment[] = [];
+
+  for (const race of matching) {
+    const pawn = findLivingColonist(state, race.pawnId);
+    if (!pawn) continue;
+
+    const env = measureTileRoomCleanliness(state, pawn.x, pawn.y);
+    const cleanliness =
+      options.cleanlinessOverride !== undefined
+        ? clamp(options.cleanlinessOverride, 0.05, 1)
+        : env.cleanliness;
+    const inMedBed = options.inMedBed ?? env.inMedBed;
+    const inBed = inMedBed || env.inBed;
+    const { restFactor, nutritionFactor } = computeRestAndNutritionFactors(pawn, inMedBed, inBed);
+
+    race.roomCleanliness = cleanliness;
+    race.restFactor = restFactor;
+    race.nutritionFactor = nutritionFactor;
+
+    // Kenshi-style wound degeneration (1x..4x for untreated severe wounds, paused on med_bed or treated)
+    if (!race.treated && !inMedBed) {
+      race.degenerationMult = round2(clamp(1 + Math.max(0, race.woundSeverity - 30) * (3 / 50), 1, 4));
+      race.woundSeverity = round2(clamp(race.woundSeverity + hours * 2.4 * race.degenerationMult, 0, 100));
+    } else {
+      race.degenerationMult = 0;
+      const mendRate = (inMedBed ? 1.8 : 0.9) * Math.max(0.35, race.treatQuality);
+      race.woundSeverity = round2(Math.max(0, race.woundSeverity - hours * mendRate));
+    }
+    race.peakSeverity = round2(Math.max(race.peakSeverity, race.woundSeverity));
+
+    // RimWorld-style Infection vs Immunity race
+    const infectionRatePerHour =
+      (3.4 + (race.woundSeverity / 100) * 4.2) *
+      (1.28 - cleanliness * 0.52) *
+      (race.treated ? 1 - race.treatQuality * 0.58 : 1.0) *
+      (inMedBed ? 0.88 : 1.0);
+
+    const immunityRatePerHour =
+      3.8 *
+      restFactor *
+      nutritionFactor *
+      (0.82 + cleanliness * 0.34) *
+      (race.treated ? 1 + race.treatQuality * 0.48 : 0.85) *
+      (inMedBed ? 1.18 : 1.0);
+
+    const nextInf = round2(clamp(race.infectionPct + infectionRatePerHour * hours, 0, 100));
+    const nextImm = round2(clamp(race.immunityPct + immunityRatePerHour * hours, 0, 100));
+
+    // Determine who crossed 100 first when stepping in larger increments
+    const infTimeTo100 =
+      nextInf >= 100 && infectionRatePerHour > 0 ? (100 - race.infectionPct) / infectionRatePerHour : Infinity;
+    const immTimeTo100 =
+      nextImm >= 100 && immunityRatePerHour > 0 ? (100 - race.immunityPct) / immunityRatePerHour : Infinity;
+
+    race.infectionPct = nextInf;
+    race.immunityPct = nextImm;
+    race.peakInfectionPct = round2(Math.max(race.peakInfectionPct, race.infectionPct));
+    race.lastUpdatedAt = state.gameTime;
+
+    if (nextImm >= 100 && immTimeTo100 <= infTimeTo100) {
+      race.immunityPct = 100;
+      race.status = 'immunity_won';
+      race.degenerationMult = 0;
+      // Fail-forward anatomy: severe survivals leave authentic permanent scars compensatable by forgeable prosthetics
+      if ((race.peakSeverity >= 55 || race.peakInfectionPct >= 55) && !race.leftPermanentScarId) {
+        const peak = Math.max(race.peakSeverity, race.peakInfectionPct);
+        const scarSeverity = round2(clamp(0.28 + (peak - 55) * 0.008, 0.28, 0.65));
+        const scarRes = recordPermanentImpairment(state, {
+          pawnId: pawn.id,
+          slot: race.slot,
+          label: scarLabelForSlot(race.slot, peak >= 78),
+          severity: scarSeverity,
+          cause: `Survived severe ${race.woundLabel} infection (${Math.round(race.peakInfectionPct)}% peak).`,
+        });
+        if (scarRes.ok && scarRes.impairment) {
+          race.leftPermanentScarId = scarRes.impairment.id;
+          scarsRecorded.push(scarRes.impairment);
+        }
+      }
+      race.summary = `Immunity prevailed over ${race.woundLabel} (peak infection ${Math.round(race.peakInfectionPct)}%).`;
+    } else if (nextInf >= 100) {
+      race.infectionPct = 100;
+      race.status = 'fatal_sepsis';
+      race.summary = `Fatal sepsis from untreated/overwhelming ${race.woundLabel} (immunity stalled at ${Math.round(race.immunityPct)}%).`;
+      if (options.applyFatality) {
+        pawn.dead = true;
+        pawn.hp = 0;
+        pawn.downed = false;
+        pawn.bleeding = 0;
+      }
+    } else if (race.infectionPct >= 80 && race.infectionPct > race.immunityPct) {
+      race.status = 'sepsis_critical';
+      race.summary = `CRITICAL sepsis warning: Infection ${Math.round(race.infectionPct)}% vs Immunity ${Math.round(race.immunityPct)}%.`;
+    } else {
+      race.status = 'active';
+      race.summary = `Immunity ${Math.round(race.immunityPct)}% vs Infection ${Math.round(race.infectionPct)}% (degen ${race.degenerationMult}x).`;
+    }
+  }
+
+  return { ok: true, races: matching, scarsRecorded };
+}
+
+// ============================================================================
+// Wave 8 W8-D: Wildermyth Mortal Choice (Zero Free Revives, 100% Permanent Consequences)
+// ============================================================================
+
+export function isBelovedOrVeteranColonist(
+  state: GameState,
+  pawn: Pawn
+): { eligible: boolean; veteranScore: number; reasons: string[] } {
+  if (pawn.faction !== 'colony' || pawn.dead || pawn.isYouth || (pawn.age ?? 25) < 18) {
+    return { eligible: false, veteranScore: 0, reasons: ['Must be a living adult colonist.'] };
+  }
+  let score = 0;
+  const reasons: string[] = [];
+
+  const skillVals = Object.values(pawn.skills);
+  const maxSkill = Math.max(0, ...skillVals);
+  const totalSkills = skillVals.reduce((a, b) => a + b, 0);
+  if (maxSkill >= 8) {
+    score += 25;
+    reasons.push(`Mastery skill (${maxSkill})`);
+  }
+  if (totalSkills >= 40) {
+    score += 15;
+    reasons.push(`Seasoned generalist (${totalSkills} total skill)`);
+  }
+
+  const ls = pawn.lifeStats;
+  if (ls) {
+    if (ls.raidersDowned >= 1) {
+      score += Math.min(30, ls.raidersDowned * 10);
+      reasons.push(`Downed ${ls.raidersDowned} hostile(s)`);
+    }
+    if (ls.alliesRescued >= 1) {
+      score += Math.min(24, ls.alliesRescued * 12);
+      reasons.push(`Rescued ${ls.alliesRescued} ally(s)`);
+    }
+    if (ls.patientsTended >= 2) {
+      score += Math.min(24, ls.patientsTended * 6);
+      reasons.push(`Tended ${ls.patientsTended} patients`);
+    }
+    if (ls.expeditionsReturned >= 1) {
+      score += Math.min(20, ls.expeditionsReturned * 10);
+      reasons.push(`Returned from ${ls.expeditionsReturned} expedition(s)`);
+    }
+  }
+
+  const rels = state.relationships?.[pawn.id] ?? {};
+  let closeBonds = 0;
+  for (const [otherId, rel] of Object.entries(rels)) {
+    const other = state.pawns.find((p) => p.id === otherId && p.faction === 'colony' && !p.dead);
+    if (!other) continue;
+    if (rel.opinion >= 45 || rel.status === 'friend' || rel.status === 'lover' || rel.status === 'spouse') {
+      closeBonds += 1;
+    }
+  }
+  if (closeBonds > 0) {
+    score += Math.min(35, closeBonds * 14);
+    reasons.push(`${closeBonds} close colony bond(s)`);
+  }
+  if (pawn.owedLifeTo) {
+    score += 15;
+    reasons.push('Life-debt bond');
+  }
+  if (pawn.bondedPetId) {
+    score += 12;
+    reasons.push('Bonded companion pet');
+  }
+  if (pawn.isMayor) {
+    score += 20;
+    reasons.push('Elected colony leader');
+  }
+  if (state.day >= 5) {
+    score += 10;
+    reasons.push(`Frontier veteran (Day ${state.day})`);
+  }
+  if ((pawn.scars?.length ?? 0) > 0) {
+    score += 10;
+    reasons.push('Battle-scarred survivor');
+  }
+
+  return { eligible: score >= 25, veteranScore: score, reasons };
+}
+
+function findFallbackNarrowRescuer(
+  state: GameState,
+  victim: Pawn
+): { pawnId: string; name: string; etaSec: number; relationship: 'bonded_ally' | 'medic' } | null {
+  let best: { pawnId: string; name: string; etaSec: number; relationship: 'bonded_ally' | 'medic' } | null = null;
+  for (const p of state.pawns) {
+    if (p.id === victim.id || p.faction !== 'colony' || p.dead || p.downed || !isAtCamp(p)) continue;
+    if (p.bleeding >= 1.5 || p.hp < p.maxHp * 0.25 || p.mentalBreakUntil > state.gameTime) continue;
+    const dist = Math.hypot(p.x - victim.x, p.y - victim.y);
+    if (dist > 8.5) continue;
+    const rel = state.relationships?.[p.id]?.[victim.id] ?? state.relationships?.[victim.id]?.[p.id];
+    const bonded =
+      p.owedLifeTo === victim.id ||
+      victim.owedLifeTo === p.id ||
+      Boolean(p.familyIds?.includes(victim.id)) ||
+      (rel !== undefined &&
+        (rel.opinion >= 45 || rel.status === 'friend' || rel.status === 'lover' || rel.status === 'spouse'));
+    const medic = Boolean(p.roles.doctor && p.priorities?.doctor !== 0 && p.skills.medical >= 5);
+    if (!bonded && !medic) continue;
+    const etaSec = round2(dist / 3.1);
+    const candidate = {
+      pawnId: p.id,
+      name: p.name,
+      etaSec,
+      relationship: bonded ? ('bonded_ally' as const) : ('medic' as const),
+    };
+    if (!best || candidate.etaSec < best.etaSec) best = candidate;
+  }
+  return best;
+}
+
+export function getPendingMortalChoices(state: GameState): MortalChoiceRecord[] {
+  const store = (state as GameStateWithTacticalMedicine17).tacticalMedicine17;
+  if (!store?.mortalChoices) return [];
+  return store.mortalChoices.filter((m) => m.status === 'pending');
+}
+
+export function evaluateMortalChoiceThreshold(
+  state: GameState,
+  pawnId: string,
+  input: {
+    lethalSlot?: BodyPartSlot;
+    attackerName?: string;
+    narrowRescuer?: { pawnId: string; name: string; etaSec: number; relationship: 'bonded_ally' | 'medic' } | null;
+    autoResolve?: boolean;
+  } = {}
+): { ok: boolean; reason?: string; record?: MortalChoiceRecord } {
+  const pawn = findLivingColonist(state, pawnId);
+  if (!pawn) return { ok: false, reason: 'Living colonist required for Mortal Choice evaluation.' };
+
+  const vet = isBelovedOrVeteranColonist(state, pawn);
+  if (!vet.eligible) {
+    return {
+      ok: false,
+      reason: `${pawn.name} has not yet reached beloved/veteran threshold (score ${vet.veteranScore} < 25).`,
+    };
+  }
+
+  const store = getTacticalMedicine17State(state);
+  store.mortalChoices ??= [];
+
+  const existingPending = store.mortalChoices.find((m) => m.pawnId === pawnId && m.status === 'pending');
+  if (existingPending) {
+    return { ok: true, record: existingPending };
+  }
+
+  const slot: BodyPartSlot = input.lethalSlot ?? 'left_arm';
+  const attackerName = input.attackerName?.trim() || 'hostile raider';
+
+  // Zero free revives: a colonist who already endured a maimed_survivor mortal blow cannot reuse it!
+  const priorMaimedCount = store.mortalChoices.filter(
+    (m) => m.pawnId === pawnId && m.status === 'resolved' && m.chosenOutcome === 'maimed_survivor'
+  ).length;
+  const alreadyScarredVital =
+    slot === 'torso' &&
+    store.impairments.some((i) => i.pawnId === pawnId && i.slot === 'torso' && !i.restoredByProsthetic);
+
+  const maimedAvailable = priorMaimedCount === 0 && !alreadyScarredVital;
+  const scarLabel = scarLabelForSlot(slot, true);
+  const heroicTraitLabel = slot === 'head' ? 'One-Eyed Sentinel' : slot === 'left_leg' || slot === 'right_leg' ? 'Iron-Strider' : 'Iron-Scarred';
+
+  const rescuer =
+    input.narrowRescuer !== undefined ? input.narrowRescuer : findFallbackNarrowRescuer(state, pawn);
+
+  const options: MortalChoiceOption[] = [
+    {
+      outcome: 'maimed_survivor',
+      available: maimedAvailable,
+      reason: maimedAvailable
+        ? `Endures the fatal blow at grievous cost: permanent ${scarLabel} (${slot}) and downed bleeding.`
+        : priorMaimedCount > 0
+          ? 'Already survived a mortal blow once; no second free maimed survival allowed.'
+          : 'Vital torso already permanently impaired; cannot survive another fatal maiming.',
+      permanentConsequence: `Permanent ${scarLabel} (55% impairment on ${slot}, compensatable only via forged/bionic prosthetic) + heroic trait "${heroicTraitLabel}".`,
+      scarSlot: slot,
+      scarLabel,
+      scarSeverity: 0.55,
+      heroicTraitLabel,
+    },
+    {
+      outcome: 'last_stand_sacrifice',
+      available: true,
+      reason: `${pawn.name} stands their ground to the end, dying permanently while rallying allies and pinning raiders.`,
+      permanentConsequence: `${pawn.name} dies permanently (zero revive); living allies gain +18 morale & 14s rally, active raiders suppressed (+1.8s cooldown).`,
+      allyMoraleBoost: 18,
+      enemySuppressionSec: 1.8,
+    },
+    {
+      outcome: 'narrow_rescue',
+      available: Boolean(rescuer),
+      reason: rescuer
+        ? `${rescuer.name} (${rescuer.relationship === 'bonded_ally' ? 'bonded ally' : 'field medic'}, ~${rescuer.etaSec}s) lunges in to intercept the lethal blow.`
+        : 'No capable medic or bonded ally can physically reach in time.',
+      permanentConsequence: rescuer
+        ? `${rescuer.name} absorbs a real non-lethal wound (-16 HP, bleeding); ${pawn.name} survives downed with a permanent battle scar and owes ${rescuer.name} their life.`
+        : 'Unavailable without an in-reach rescuer.',
+      scarSlot: slot,
+      scarLabel: scarLabelForSlot(slot, false),
+      scarSeverity: 0.25,
+      rescuerId: rescuer?.pawnId,
+      rescuerName: rescuer?.name,
+    },
+  ];
+
+  const record: MortalChoiceRecord = {
+    id: nextId(store, 'mortal'),
+    pawnId: pawn.id,
+    pawnName: pawn.name,
+    day: state.day,
+    triggeredAt: state.gameTime,
+    attackerName,
+    lethalSlot: slot,
+    veteranScore: vet.veteranScore,
+    isBelovedOrVeteran: true,
+    status: 'pending',
+    options,
+  };
+
+  store.mortalChoices.push(record);
+  if (store.mortalChoices.length > 20) {
+    store.mortalChoices = store.mortalChoices.slice(-20);
+  }
+
+  if (input.autoResolve) {
+    const preferred: MortalChoiceOutcome = rescuer
+      ? 'narrow_rescue'
+      : maimedAvailable
+        ? 'maimed_survivor'
+        : 'last_stand_sacrifice';
+    resolveMortalChoice(state, record.id, preferred);
+  }
+
+  return { ok: true, record };
+}
+
+export function resolveMortalChoice(
+  state: GameState,
+  recordId: string,
+  chosenOutcome: MortalChoiceOutcome
+): {
+  ok: boolean;
+  reason?: string;
+  record?: MortalChoiceRecord;
+  impairment?: PermanentImpairment;
+} {
+  const store = getTacticalMedicine17State(state);
+  const record = (store.mortalChoices ?? []).find((m) => m.id === recordId);
+  if (!record) return { ok: false, reason: 'Mortal Choice record not found.' };
+  if (record.status !== 'pending') return { ok: false, reason: 'Mortal Choice is already resolved.' };
+
+  const option = record.options.find((o) => o.outcome === chosenOutcome);
+  if (!option || !option.available) {
+    return { ok: false, reason: option?.reason ?? `Outcome ${chosenOutcome} is not available.` };
+  }
+
+  const pawn = state.pawns.find((p) => p.id === record.pawnId && p.faction === 'colony');
+  if (!pawn || pawn.dead) {
+    return { ok: false, reason: 'Colonist is already dead or missing.' };
+  }
+
+  let impairment: PermanentImpairment | undefined;
+
+  if (chosenOutcome === 'maimed_survivor') {
+    const scarRes = recordPermanentImpairment(state, {
+      pawnId: pawn.id,
+      slot: option.scarSlot ?? record.lethalSlot,
+      label: option.scarLabel ?? scarLabelForSlot(record.lethalSlot, true),
+      severity: option.scarSeverity ?? 0.55,
+      cause: `Survived mortal blow from ${record.attackerName} on Day ${state.day}.`,
+    });
+    impairment = scarRes.impairment;
+    pawn.hp = Math.max(6, Math.min(pawn.hp > 0 ? pawn.hp : 8, 8));
+    pawn.downed = true;
+    pawn.dead = false;
+    pawn.bleeding = Math.max(pawn.bleeding, 0.55);
+    if (!pawn.epithet) pawn.epithet = option.heroicTraitLabel ?? 'Iron-Scarred';
+    pawn.thoughts.push({
+      id: `mortal_maimed_${record.id}`,
+      label: `Survived the Brink (${option.heroicTraitLabel ?? 'Iron-Scarred'})`,
+      moodDelta: 6,
+      expiresAt: state.gameTime + SECONDS_PER_DAY * 2,
+    });
+    record.permanentImpairmentId = impairment?.id;
+    record.heroicChronicleText = `Day ${state.day}: ${pawn.name} endured a lethal strike from ${record.attackerName}, surviving downed with ${option.scarLabel} as "${pawn.epithet}".`;
+  } else if (chosenOutcome === 'last_stand_sacrifice') {
+    pawn.dead = true;
+    pawn.hp = 0;
+    pawn.downed = false;
+    pawn.bleeding = 0;
+
+    const moraleBoost = option.allyMoraleBoost ?? 18;
+    const suppressionSec = option.enemySuppressionSec ?? 1.8;
+    state.rallyUntil = Math.max(state.rallyUntil ?? 0, state.gameTime + 14);
+
+    for (const ally of state.pawns) {
+      if (ally.faction !== 'colony' || ally.dead || ally.id === pawn.id || !isAtCamp(ally)) continue;
+      ally.thoughts.push({
+        id: `mortal_sacrifice_${record.id}`,
+        label: `${pawn.name}'s Last Stand`,
+        moodDelta: moraleBoost,
+        expiresAt: state.gameTime + 180,
+      });
+    }
+    for (const squad of store.squads) {
+      squad.morale = clamp(squad.morale + 20, 0, 100);
+    }
+    for (const hostile of state.pawns) {
+      if ((hostile.faction === 'raider' || hostile.faction === 'animal') && !hostile.dead && !hostile.downed && isAtCamp(hostile)) {
+        hostile.attackCooldown = Math.max(hostile.attackCooldown, 0) + suppressionSec;
+        hostile.pinned = true;
+      }
+    }
+
+    record.allyMoraleBonusApplied = moraleBoost;
+    record.enemySuppressionApplied = suppressionSec;
+    record.heroicChronicleText = `Day ${state.day}: ${pawn.name} made a heroic last stand against ${record.attackerName}, falling permanently to rally the colony (+${moraleBoost} morale) and suppress the raiders.`;
+  } else {
+    // narrow_rescue: verify rescuer is still alive & able
+    const rescuer = option.rescuerId
+      ? findLivingColonist(state, option.rescuerId)
+      : undefined;
+    if (!rescuer || rescuer.downed) {
+      return { ok: false, reason: 'Designated rescuer is no longer able to intervene.' };
+    }
+    // Rescuer takes a genuine intercept graze (never free!)
+    rescuer.hp = Math.max(18, round2(rescuer.hp - 16));
+    rescuer.bleeding = round2(rescuer.bleeding + 0.35);
+
+    const scarRes = recordPermanentImpairment(state, {
+      pawnId: pawn.id,
+      slot: option.scarSlot ?? record.lethalSlot,
+      label: option.scarLabel ?? scarLabelForSlot(record.lethalSlot, false),
+      severity: option.scarSeverity ?? 0.25,
+      cause: `Narrowly rescued by ${rescuer.name} from ${record.attackerName} on Day ${state.day}.`,
+    });
+    impairment = scarRes.impairment;
+    pawn.hp = Math.max(8, Math.min(pawn.hp > 0 ? pawn.hp : 10, 12));
+    pawn.downed = true;
+    pawn.dead = false;
+    pawn.bleeding = Math.max(pawn.bleeding, 0.4);
+    pawn.owedLifeTo = rescuer.id;
+    record.rescuerId = rescuer.id;
+    record.permanentImpairmentId = impairment?.id;
+    record.heroicChronicleText = `Day ${state.day}: ${rescuer.name} lunged into the line of fire to pull ${pawn.name} from ${record.attackerName}'s killing blow, taking a graze while ${pawn.name} survived scarred.`;
+  }
+
+  record.status = 'resolved';
+  record.chosenOutcome = chosenOutcome;
+  record.resolvedAt = state.gameTime;
+  return { ok: true, record, impairment };
+}
+
+// ============================================================================
+// Wave 8 W8-D: Going Medieval Battle Scales & Non-Omniscient Commander AI
+// ============================================================================
+
+function hasAdjacentCover(state: GameState, p: Pawn): boolean {
+  if (p.inCover) return true;
+  const px = Math.floor(p.x);
+  const py = Math.floor(p.y);
+  for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const t = state.tiles[py + dy]?.[px + dx];
+    if (!t) continue;
+    const st = t.structure?.type;
+    if (st === 'sandbag' || st === 'stone_wall' || st === 'wood_wall' || st === 'door') return true;
+    if (t.natural === 'rock') return true;
+  }
+  return false;
+}
+
+function estimatePawnCombatPower(p: Pawn, impairmentPenalty = 0): number {
+  const w = WEAPONS[p.weapon] ?? WEAPONS.fists;
+  const dps = w.damage / Math.max(0.25, w.cooldown);
+  const skill = w.melee ? p.skills.melee : p.skills.shooting;
+  const skillMult = 0.72 + clamp(skill, 0, 20) * 0.035;
+  const hpMult = clamp(p.hp / Math.max(1, p.maxHp), 0.2, 1);
+  const armorMult = p.hasArmor ? 1.25 : 1.0;
+  const bionicMult = p.hasBionic ? 1.15 : 1.0;
+  const roleMult =
+    p.raiderRole === 'sniper' || p.raiderRole === 'breacher' ? 1.12 : p.raiderRole === 'sapper' ? 1.06 : 1.0;
+  const impMult = clamp(1 - impairmentPenalty * 0.5, 0.45, 1);
+  return dps * skillMult * hpMult * armorMult * bionicMult * roleMult * impMult;
+}
+
+export function evaluateCommanderStance(
+  state: GameState,
+  options: {
+    factionId?: FactionId;
+    activeFlank?: CardinalFlank;
+    scales?: Pick<BattleScalesReadout, 'defender' | 'attacker' | 'balanceRatio'>;
+  } = {}
+): CommanderStanceOrder {
+  const store = (state as GameStateWithTacticalMedicine17).tacticalMedicine17;
+  const activeHostiles = state.pawns.filter(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !p.fleeing && isAtCamp(p)
+  );
+  const allHostiles = state.pawns.filter(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && isAtCamp(p)
+  );
+  const hostileCasualties = allHostiles.filter((p) => p.dead || p.downed || p.fleeing).length;
+  const factionId: FactionId =
+    options.factionId ?? activeHostiles.find((h) => h.factionId)?.factionId ?? 'raiders';
+  const activeFlank: CardinalFlank = options.activeFlank ?? 'W';
+
+  // Read ONLY previously scouted/escaped enemy faction intel (strictly non-omniscient!)
+  const mem = store?.enemyMemory?.[factionId];
+  const observedList = mem
+    ? FLANKS.map((f) => mem.observedFlanks[f]).filter((x): x is ObservedFlankIntel => Boolean(x))
+    : [];
+  const activeObserved = mem?.observedFlanks[activeFlank];
+
+  const attackerMorale = options.scales?.attacker.moraleScore ?? (activeHostiles.length > 0 ? 70 : 0);
+  const balanceRatio = options.scales?.balanceRatio ?? 0.5;
+  const defenderCover = options.scales?.defender.coverScore ?? 30;
+
+  let stance: CommanderStance = 'probe';
+  let targetFlank: CardinalFlank = activeFlank;
+  let assignBreachers = false;
+  let avoidTurretKillbox = false;
+  let shouldRout = false;
+  let reason = 'No prior scout intelligence; probing perimeter defenses.';
+  let counterCue = `Hold cover on ${activeFlank} flank and deny scouts an easy escape.`;
+
+  // 1. Rout / Retreat ONLY after real attrition + morale collapse (never before combat begins!)
+  const attritionRatio = allHostiles.length > 0 ? hostileCasualties / allHostiles.length : 0;
+  if (
+    activeHostiles.length > 0 &&
+    hostileCasualties >= 1 &&
+    (attackerMorale <= 28 || (balanceRatio >= 0.78 && attritionRatio >= 0.5))
+  ) {
+    stance = 'rout_retreat';
+    shouldRout = true;
+    reason = `Raider morale collapsed (${Math.round(attackerMorale)}/100) after ${hostileCasualties}/${allHostiles.length} losses; ordering retreat.`;
+    counterCue = 'Hold firing lanes cleanly and avoid over-pursuing into bad cover.';
+  } else if (
+    activeObserved &&
+    (activeObserved.observedProfile === 'turret_nest' ||
+      activeObserved.observedProfile === 'stone_wall_ring' ||
+      activeObserved.observedProfile === 'killbox_choke')
+  ) {
+    // 2. Observed hard fortification: either flank around killbox or shift to siege harass + breachers
+    const openAlt = observedList.find((o) => o.flank !== activeFlank && o.observedProfile === 'open_lane');
+    const unobservedAlt = FLANKS.find((f) => f !== activeFlank && !mem?.observedFlanks[f]);
+    if (
+      (activeObserved.observedProfile === 'killbox_choke' || activeObserved.casualtiesSufferedHere >= 2) &&
+      (openAlt || unobservedAlt)
+    ) {
+      stance = 'flank_push';
+      targetFlank = openAlt?.flank ?? unobservedAlt ?? activeFlank;
+      avoidTurretKillbox = true;
+      assignBreachers = activeHostiles.some((h) => h.raiderRole === 'breacher' || h.raiderRole === 'sapper');
+      reason = `Scout intel flagged ${activeObserved.observedProfile} on ${activeFlank}; redirecting push toward ${targetFlank} flank.`;
+      counterCue = `Shift mobile riflemen and sandbags toward ${targetFlank} flank.`;
+    } else {
+      stance = 'siege_harass';
+      targetFlank = activeFlank;
+      assignBreachers = true;
+      avoidTurretKillbox = activeObserved.observedProfile === 'turret_nest';
+      reason = `Observed ${activeObserved.observedProfile} on ${activeFlank}; shifting to standoff siege harassment and sapper breaching.`;
+      counterCue = `Protect ${activeFlank} walls/turrets with counter-fire against sappers and snipers.`;
+    }
+  } else if (
+    observedList.some((o) => o.observedProfile === 'open_lane') ||
+    (activeHostiles.length >= 2 && balanceRatio <= 0.46)
+  ) {
+    // 3. Exploit known weak flank or press numerical/tactical advantage
+    const openFlank = observedList.find((o) => o.observedProfile === 'open_lane')?.flank;
+    stance = 'flank_push';
+    targetFlank = openFlank ?? activeFlank;
+    assignBreachers = activeHostiles.some((h) => h.raiderRole === 'breacher' || h.raiderRole === 'sapper');
+    reason = openFlank
+      ? `Returning scouts marked an open lane on ${openFlank}; pressing flank assault.`
+      : `Attacker force holds tactical edge (${Math.round((1 - balanceRatio) * 100)}%); pressing flank push.`;
+    counterCue = `Focus fire weak flankers first and anchor crossfire on ${targetFlank}.`;
+  } else if (
+    activeHostiles.some((h) => h.raiderRole === 'sniper' || h.raiderRole === 'sapper') &&
+    defenderCover >= 55
+  ) {
+    stance = 'siege_harass';
+    targetFlank = activeFlank;
+    assignBreachers = activeHostiles.some((h) => h.raiderRole === 'sapper' || h.raiderRole === 'breacher');
+    reason = 'Raider snipers/sappers encountering fortified defender cover; harassing perimeter from standoff.';
+    counterCue = 'Use rifle range advantage and focus down exposed sappers.';
+  }
+
+  return {
+    stance,
+    targetFlank,
+    usedObservedIntelOnly: true,
+    attackerMorale: round2(attackerMorale),
+    balanceRatio: round2(balanceRatio),
+    assignBreachers,
+    avoidTurretKillbox,
+    shouldRout,
+    reason,
+    counterCue,
+  };
+}
+
+export function evaluateBattleScales(state: GameState): BattleScalesReadout {
+  const store = (state as GameStateWithTacticalMedicine17).tacticalMedicine17;
+
+  const colonyAtCamp = state.pawns.filter((p) => p.faction === 'colony' && isAtCamp(p));
+  const ableDefenders = colonyAtCamp.filter((p) => !p.dead && !p.downed);
+  const downedDefenders = colonyAtCamp.filter((p) => !p.dead && p.downed);
+  const deadDefenders = colonyAtCamp.filter((p) => p.dead);
+
+  const hostilesAtCamp = state.pawns.filter(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && isAtCamp(p)
+  );
+  const activeAttackers = hostilesAtCamp.filter((p) => !p.dead && !p.downed && !p.fleeing);
+  const downedOrBrokenAttackers = hostilesAtCamp.filter((p) => p.dead || p.downed || p.fleeing);
+
+  const activeBattle = activeAttackers.length > 0;
+
+  // Defender combat power (real weapons, skills, armor, turrets, impairments)
+  let defPower = 0;
+  let defInCover = 0;
+  let defMoodSum = 0;
+  let defHpRatioSum = 0;
+  for (const p of ableDefenders) {
+    const impPenalty = (store?.impairments ?? [])
+      .filter((i) => i.pawnId === p.id && !i.restoredByProsthetic)
+      .reduce((acc, i) => acc + i.combatPenalty, 0);
+    defPower += estimatePawnCombatPower(p, impPenalty);
+    if (hasAdjacentCover(state, p)) defInCover += 1;
+    defMoodSum += clamp(p.mood, 0, 100);
+    defHpRatioSum += clamp(p.hp / Math.max(1, p.maxHp), 0, 1);
+  }
+
+  let turretPower = 0;
+  let fortTiles = 0;
+  for (const row of state.tiles) {
+    for (const t of row) {
+      const st = t.structure;
+      if (!st || st.hp <= 0 || t.fire) continue;
+      if (st.type === 'turret') turretPower += 16;
+      else if (st.type === 'mortar') turretPower += 22;
+      else if (st.type === 'sandbag' || st.type === 'stone_wall') fortTiles += 1;
+    }
+  }
+  defPower = round2(defPower + turretPower);
+
+  const rallyBoost = (state.rallyUntil ?? 0) > state.gameTime ? 15 : 0;
+  const avgDefMood = ableDefenders.length > 0 ? defMoodSum / ableDefenders.length : 0;
+  const avgDefHp = ableDefenders.length > 0 ? defHpRatioSum / ableDefenders.length : 0;
+  const defMorale = round2(
+    ableDefenders.length === 0
+      ? 0
+      : clamp(
+          avgDefMood * 0.45 +
+            avgDefHp * 45 +
+            rallyBoost -
+            downedDefenders.length * 10 -
+            deadDefenders.length * 16,
+          5,
+          100
+        )
+  );
+
+  const maxFlankCover = store
+    ? Math.max(...FLANKS.map((f) => store.flankMemory[f]?.watchpostCoverBonus ?? 0))
+    : 0;
+  const defCover = round2(
+    ableDefenders.length === 0
+      ? 0
+      : clamp(
+          (defInCover / ableDefenders.length) * 65 + Math.min(25, fortTiles * 2.5) + maxFlankCover * 20,
+          0,
+          100
+        )
+  );
+
+  const medSupply = Math.min(55, state.resources.medicine * 11);
+  const foodSupply = Math.min(30, (state.resources.meal + state.resources.raw_food * 0.5) * 2.5);
+  const kitBudget = state.defense
+    ? Math.max(0, state.defense.limit - state.defense.spent) * 7.5
+    : Math.min(15, state.resources.medicine * 5);
+  const defSupply = round2(clamp(medSupply + foodSupply + kitBudget, 0, 100));
+
+  const defTotal = round2(
+    ableDefenders.length === 0 && turretPower === 0
+      ? 0
+      : defPower * (0.65 + (defMorale / 100) * 0.25 + (defCover / 100) * 0.25 + (defSupply / 100) * 0.12)
+  );
+
+  // Attacker combat power, morale, cover, supply/momentum
+  let attPower = 0;
+  let attInCover = 0;
+  let attHpRatioSum = 0;
+  let pinnedCount = 0;
+  for (const h of activeAttackers) {
+    attPower += estimatePawnCombatPower(h);
+    if (hasAdjacentCover(state, h)) attInCover += 1;
+    attHpRatioSum += clamp(h.hp / Math.max(1, h.maxHp), 0, 1);
+    if (h.pinned) pinnedCount += 1;
+  }
+  attPower = round2(attPower);
+
+  const totalHostiles = Math.max(1, hostilesAtCamp.length);
+  const casualtyFrac = downedOrBrokenAttackers.length / totalHostiles;
+  const avgAttHp = activeAttackers.length > 0 ? attHpRatioSum / activeAttackers.length : 0;
+  const attMorale = round2(
+    activeAttackers.length === 0
+      ? 0
+      : clamp(
+          74 -
+            casualtyFrac * 58 -
+            (pinnedCount / activeAttackers.length) * 18 +
+            downedDefenders.length * 10 +
+            (activeAttackers.length > ableDefenders.length ? 8 : 0) -
+            (1 - avgAttHp) * 20,
+          5,
+          100
+        )
+  );
+  const attCover = round2(
+    activeAttackers.length === 0 ? 0 : clamp((attInCover / activeAttackers.length) * 75, 0, 100)
+  );
+  const attSupply = round2(
+    activeAttackers.length === 0 ? 0 : clamp(avgAttHp * 75 + (1 - casualtyFrac) * 25, 0, 100)
+  );
+
+  const attTotal = round2(
+    activeAttackers.length === 0
+      ? 0
+      : attPower * (0.65 + (attMorale / 100) * 0.25 + (attCover / 100) * 0.2 + (attSupply / 100) * 0.1)
+  );
+
+  const sumTotal = defTotal + attTotal;
+  const balanceRatio = round2(
+    sumTotal <= 0 ? 0.5 : activeAttackers.length === 0 ? 1.0 : defTotal / sumTotal
+  );
+
+  const advantage: BattleScalesReadout['advantage'] =
+    balanceRatio >= 0.68
+      ? 'defender_decisive'
+      : balanceRatio >= 0.56
+        ? 'defender_edge'
+        : balanceRatio <= 0.32
+          ? 'attacker_decisive'
+          : balanceRatio <= 0.44
+            ? 'attacker_edge'
+            : 'contested';
+
+  const defender: BattleScalesSide = {
+    count: ableDefenders.length,
+    downedCount: downedDefenders.length,
+    combatPower: defPower,
+    moraleScore: defMorale,
+    coverScore: defCover,
+    supplyScore: defSupply,
+    totalScore: defTotal,
+  };
+  const attacker: BattleScalesSide = {
+    count: activeAttackers.length,
+    downedCount: downedOrBrokenAttackers.length,
+    combatPower: attPower,
+    moraleScore: attMorale,
+    coverScore: attCover,
+    supplyScore: attSupply,
+    totalScore: attTotal,
+  };
+
+  // Detect active flank from average attacker position relative to map center
+  let activeFlank: CardinalFlank = 'W';
+  if (activeAttackers.length > 0) {
+    const avgX = activeAttackers.reduce((s, h) => s + h.x, 0) / activeAttackers.length;
+    const avgY = activeAttackers.reduce((s, h) => s + h.y, 0) / activeAttackers.length;
+    const dx = avgX - state.width / 2;
+    const dy = avgY - state.height / 2;
+    activeFlank = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'E' : 'W') : dy >= 0 ? 'S' : 'N';
+  }
+
+  const order = evaluateCommanderStance(state, {
+    activeFlank,
+    scales: { defender, attacker, balanceRatio },
+  });
+
+  return {
+    activeBattle,
+    defender,
+    attacker,
+    balanceRatio,
+    advantage,
+    commanderStance: order.stance,
+    commanderReason: order.reason,
+    recommendedTactic: order.counterCue,
+    summary: activeBattle
+      ? `Scales ${Math.round(balanceRatio * 100)}% vs ${Math.round((1 - balanceRatio) * 100)}% (${advantage.replace('_', ' ')}) · Raider stance: ${order.stance.replace('_', ' ')}`
+      : `Camp secure · ${ableDefenders.length} defenders ready (cover ${Math.round(defCover)}%, supply ${Math.round(defSupply)}%).`,
+  };
+}
+
+// ============================================================================
 // Compact Save / Reload Serialization (Corrupt-Payload Safe)
 // ============================================================================
 
@@ -3430,6 +4780,91 @@ export function deserializeTacticalMedicine17(raw: unknown): TacticalMedicine17S
         supplyDays: clamp(Number(o.supplyDays ?? 5), 0, 60),
         posture: o.posture === 'survival_first' ? 'survival_first' : 'garrison_alert',
         demandRecords: Array.isArray(o.demandRecords) ? o.demandRecords.map((d) => ({ ...d })) : [],
+      }));
+  }
+
+  if (obj.prostheticStock && typeof obj.prostheticStock === 'object' && !Array.isArray(obj.prostheticStock)) {
+    const psObj = obj.prostheticStock as Record<string, unknown>;
+    const sanitizedStock: Partial<Record<ProstheticKind, number>> = {};
+    for (const [k, v] of Object.entries(psObj)) {
+      if (isProsthetic(k)) {
+        const count = nonNegInt(v);
+        if (count > 0) sanitizedStock[k] = count;
+      }
+    }
+    out.prostheticStock = sanitizedStock;
+  }
+
+  if (Array.isArray(obj.infectionRaces)) {
+    out.infectionRaces = obj.infectionRaces
+      .filter((r): r is Record<string, unknown> =>
+        Boolean(r && typeof r === 'object' && typeof (r as Record<string, unknown>).id === 'string' && isBodySlot((r as Record<string, unknown>).slot))
+      )
+      .slice(-20)
+      .map((r): WoundInfectionRace => ({
+        id: String(r.id),
+        pawnId: typeof r.pawnId === 'string' ? r.pawnId : '',
+        slot: r.slot as BodyPartSlot,
+        woundLabel: typeof r.woundLabel === 'string' ? r.woundLabel : 'Severe wound',
+        woundSeverity: clamp(Number(r.woundSeverity ?? 40), 0, 100),
+        peakSeverity: clamp(Number(r.peakSeverity ?? r.woundSeverity ?? 40), 0, 100),
+        degenerationMult: clamp(Number(r.degenerationMult ?? 1), 0, 4),
+        infectionPct: clamp(Number(r.infectionPct ?? 10), 0, 100),
+        peakInfectionPct: clamp(Number(r.peakInfectionPct ?? r.infectionPct ?? 10), 0, 100),
+        immunityPct: clamp(Number(r.immunityPct ?? 5), 0, 100),
+        treated: Boolean(r.treated),
+        treatQuality: clamp(Number(r.treatQuality ?? 0), 0, 1),
+        roomCleanliness: clamp(Number(r.roomCleanliness ?? 0.5), 0.05, 1),
+        restFactor: clamp(Number(r.restFactor ?? 1), 0.5, 1.35),
+        nutritionFactor: clamp(Number(r.nutritionFactor ?? 1), 0.5, 1.25),
+        doctorSkill: clamp(Number(r.doctorSkill ?? 0), 0, 20),
+        status:
+          r.status === 'sepsis_critical' ||
+          r.status === 'immunity_won' ||
+          r.status === 'fatal_sepsis'
+            ? r.status
+            : 'active',
+        startedDay: nonNegInt(r.startedDay),
+        lastUpdatedAt: Number.isFinite(Number(r.lastUpdatedAt)) ? Number(r.lastUpdatedAt) : 0,
+        leftPermanentScarId: typeof r.leftPermanentScarId === 'string' ? r.leftPermanentScarId : undefined,
+        summary: typeof r.summary === 'string' ? r.summary : '',
+      }));
+  }
+
+  if (Array.isArray(obj.mortalChoices)) {
+    out.mortalChoices = obj.mortalChoices
+      .filter((m): m is Record<string, unknown> =>
+        Boolean(m && typeof m === 'object' && typeof (m as Record<string, unknown>).id === 'string' && isBodySlot((m as Record<string, unknown>).lethalSlot))
+      )
+      .slice(-20)
+      .map((m): MortalChoiceRecord => ({
+        id: String(m.id),
+        pawnId: typeof m.pawnId === 'string' ? m.pawnId : '',
+        pawnName: typeof m.pawnName === 'string' ? m.pawnName : 'Colonist',
+        day: nonNegInt(m.day),
+        triggeredAt: Number.isFinite(Number(m.triggeredAt)) ? Number(m.triggeredAt) : 0,
+        attackerName: typeof m.attackerName === 'string' ? m.attackerName : 'hostile raider',
+        lethalSlot: m.lethalSlot as BodyPartSlot,
+        veteranScore: nonNegInt(m.veteranScore),
+        isBelovedOrVeteran: Boolean(m.isBelovedOrVeteran ?? true),
+        status: m.status === 'resolved' ? 'resolved' : 'pending',
+        options: Array.isArray(m.options)
+          ? m.options
+              .filter((o): o is MortalChoiceOption => Boolean(o && typeof o === 'object' && typeof (o as MortalChoiceOption).outcome === 'string'))
+              .map((o) => ({ ...o }))
+          : [],
+        chosenOutcome:
+          m.chosenOutcome === 'maimed_survivor' ||
+          m.chosenOutcome === 'last_stand_sacrifice' ||
+          m.chosenOutcome === 'narrow_rescue'
+            ? m.chosenOutcome
+            : undefined,
+        resolvedAt: Number.isFinite(Number(m.resolvedAt)) ? Number(m.resolvedAt) : undefined,
+        permanentImpairmentId: typeof m.permanentImpairmentId === 'string' ? m.permanentImpairmentId : undefined,
+        rescuerId: typeof m.rescuerId === 'string' ? m.rescuerId : undefined,
+        heroicChronicleText: typeof m.heroicChronicleText === 'string' ? m.heroicChronicleText : undefined,
+        allyMoraleBonusApplied: Number.isFinite(Number(m.allyMoraleBonusApplied)) ? Number(m.allyMoraleBonusApplied) : undefined,
+        enemySuppressionApplied: Number.isFinite(Number(m.enemySuppressionApplied)) ? Number(m.enemySuppressionApplied) : undefined,
       }));
   }
 

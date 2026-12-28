@@ -3,6 +3,7 @@ import { getAmbientTemperature } from '../engine';
 import { isAtCamp } from '../character/journey';
 import { saveStraw } from '../character/wardrobe';
 import type { GameState, Pawn } from '../types';
+import { registerLivingWorldDailyHook } from '../world/livingWorld';
 
 // ============================================================================
 // Livestock, Pet Husbandry & Wildlife Pressure on Food Security (RF-239)
@@ -989,3 +990,23 @@ export function restoreAnimalHusbandry(state: GameState, raw: unknown): AnimalHu
   state.animalHusbandry = restored;
   return restored;
 }
+
+/**
+ * Wave 8 (W8-E): Idempotent daily bridge called from stepLivingWorldDay.
+ * Only advances husbandry when the colony actually owns living animals and
+ * hasn't already stepped on `state.day`, preserving zero overhead for animal-free tests.
+ */
+export function stepAnimalHusbandryDailyBridge(state: GameState): HusbandryStepResult | null {
+  const h = state.animalHusbandry;
+  if (!h || h.version !== 1) return null;
+  if (!h.animals.some((a) => !a.dead)) return null;
+  if (h.lastStepDay >= state.day) return null;
+  const dtDays = Math.min(3, Math.max(1, state.day - h.lastStepDay));
+  return stepAnimalHusbandry(state, dtDays);
+}
+
+registerLivingWorldDailyHook('animalHusbandry', (state) => {
+  stepAnimalHusbandryDailyBridge(state);
+});
+
+

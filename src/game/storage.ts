@@ -496,12 +496,240 @@ export function decodeTiles(encoded: CompactTile[][] | Tile[][]): Tile[][] {
 // Serialization, Validation & Migration
 // ---------------------------------------------------------------------------
 
+function tailCap<T>(arr: unknown, limit: number): T[] | unknown {
+  if (!Array.isArray(arr)) return arr;
+  return arr.length > limit ? arr.slice(-limit) : arr;
+}
+
+function compactRuntimeBridgeMetadata(
+  state: GameState,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const raw = state as unknown as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  const ss = raw.signatureStories16 as Record<string, unknown> | undefined;
+  if (ss && typeof ss === 'object' && !Array.isArray(ss)) {
+    const bp = ss.berryProvenance as Record<string, unknown> | undefined;
+    out.signatureStories16 = {
+      ...ss,
+      weatherHistory: tailCap(ss.weatherHistory, aggressivePrune ? 16 : 24),
+      rejectedTravelers: tailCap(ss.rejectedTravelers, aggressivePrune ? 12 : 20),
+      ...(bp && typeof bp === 'object' && !Array.isArray(bp)
+        ? {
+            berryProvenance: {
+              ...bp,
+              seenBushTiles: tailCap(bp.seenBushTiles, 12),
+              lots: tailCap(bp.lots, 12),
+              cookedBatches: tailCap(bp.cookedBatches, 12),
+              namedRecipes: tailCap(bp.namedRecipes, 12),
+            },
+          }
+        : {}),
+    };
+  }
+
+  const eb = raw.everydayBonds16 as Record<string, unknown> | undefined;
+  if (eb && typeof eb === 'object' && !Array.isArray(eb)) {
+    const sariArcs = Array.isArray(eb.sariArcs)
+      ? eb.sariArcs.slice(-4).map((arc) => {
+          if (!arc || typeof arc !== 'object' || Array.isArray(arc)) return arc;
+          const a = arc as Record<string, unknown>;
+          return {
+            ...a,
+            chronicle: tailCap(a.chronicle, aggressivePrune ? 6 : 12),
+            adaptations: tailCap(a.adaptations, 8),
+          };
+        })
+      : eb.sariArcs;
+    out.everydayBonds16 = {
+      ...eb,
+      gatherings: tailCap(eb.gatherings, 12),
+      openingArcs: tailCap(eb.openingArcs, 4),
+      sariArcs,
+      bedContentions: tailCap(eb.bedContentions, 12),
+      portionMisunderstandings: tailCap(eb.portionMisunderstandings, 12),
+      diningRecords: tailCap(eb.diningRecords, 16),
+      lifeWeb: tailCap(eb.lifeWeb, aggressivePrune ? 12 : 24),
+      onboardings: tailCap(eb.onboardings, 12),
+      householdFavors: tailCap(eb.householdFavors, 16),
+      leanSeasonHistory: tailCap(eb.leanSeasonHistory, 12),
+      behavioralReports: tailCap(eb.behavioralReports, 12),
+      breakthroughs: tailCap(eb.breakthroughs, 12),
+      culturalTensions: tailCap(eb.culturalTensions, 12),
+      spaceAssessments: tailCap(eb.spaceAssessments, 12),
+    };
+  }
+
+  const cp = raw.civicPolitics16 as Record<string, unknown> | undefined;
+  if (cp && typeof cp === 'object' && !Array.isArray(cp)) {
+    out.civicPolitics16 = {
+      ...cp,
+      commitments: tailCap(cp.commitments, 16),
+      griefRecords: tailCap(cp.griefRecords, 12),
+      votes: tailCap(cp.votes, 12),
+      voluntaryAids: tailCap(cp.voluntaryAids, 12),
+      betrayals: tailCap(cp.betrayals, 12),
+      tributeMemories: tailCap(cp.tributeMemories, 12),
+      hvacPromises: tailCap(cp.hvacPromises, 12),
+      patronageDebts: tailCap(cp.patronageDebts, 16),
+      enterpriseLedger: tailCap(cp.enterpriseLedger, 16),
+      apprenticeships: tailCap(cp.apprenticeships, 12),
+      lifeStageTransitions: tailCap(cp.lifeStageTransitions, 16),
+    };
+  }
+
+  const cs = raw.civicSystems14 as Record<string, unknown> | undefined;
+  if (cs && typeof cs === 'object' && !Array.isArray(cs)) {
+    out.civicSystems14 = {
+      ...cs,
+      schoolSessions: tailCap(cs.schoolSessions, 12),
+      utilityNodes: tailCap(cs.utilityNodes, aggressivePrune ? 16 : 24),
+      utilityConduits: tailCap(cs.utilityConduits, aggressivePrune ? 16 : 24),
+      discoveries: tailCap(cs.discoveries, 24),
+    };
+  }
+
+  const tm = raw.tacticalMedicine17 as Record<string, unknown> | undefined;
+  if (tm && typeof tm === 'object' && !Array.isArray(tm)) {
+    const fm = tm.flankMemory as Record<string, Record<string, unknown>> | undefined;
+    let boundedFlankMemory: unknown = fm;
+    if (fm && typeof fm === 'object' && !Array.isArray(fm)) {
+      const nextFm: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fm)) {
+        nextFm[k] =
+          v && typeof v === 'object' && !Array.isArray(v)
+            ? { ...v, history: tailCap(v.history, aggressivePrune ? 4 : 8) }
+            : v;
+      }
+      boundedFlankMemory = nextFm;
+    }
+    out.tacticalMedicine17 = {
+      ...tm,
+      crises: tailCap(tm.crises, 12),
+      conditions: tailCap(tm.conditions, 16),
+      intelCues: tailCap(tm.intelCues, 12),
+      flankMemory: boundedFlankMemory,
+    };
+  }
+
+  const geo = raw.geopoliticsLegacy17 as Record<string, unknown> | undefined;
+  if (geo && typeof geo === 'object' && !Array.isArray(geo)) {
+    const cities = Array.isArray(geo.autonomousCities)
+      ? geo.autonomousCities.slice(-8).map((city) => {
+          if (!city || typeof city !== 'object' || Array.isArray(city)) return city;
+          const c = city as Record<string, unknown>;
+          return {
+            ...c,
+            leadershipHistory: tailCap(c.leadershipHistory, aggressivePrune ? 4 : 6),
+          };
+        })
+      : geo.autonomousCities;
+    let guests: unknown = geo.lodgingGuests;
+    if (Array.isArray(geo.lodgingGuests) && geo.lodgingGuests.length > 16) {
+      const staying = geo.lodgingGuests.filter(
+        (g) => g && typeof g === 'object' && (g as Record<string, unknown>).status === 'staying'
+      );
+      const departed = geo.lodgingGuests
+        .filter(
+          (g) => !g || typeof g !== 'object' || (g as Record<string, unknown>).status !== 'staying'
+        )
+        .slice(-8);
+      guests = [...staying, ...departed];
+    }
+    const histfigs = Array.isArray(geo.histfigs)
+      ? geo.histfigs.slice(-8).map((fig) => {
+          if (!fig || typeof fig !== 'object' || Array.isArray(fig)) return fig;
+          const f = fig as Record<string, unknown>;
+          return {
+            ...f,
+            actionLog: tailCap(f.actionLog, aggressivePrune ? 2 : 4),
+          };
+        })
+      : geo.histfigs;
+    const rawFavorLedger = geo.favorLedger as Record<string, Record<string, unknown>> | undefined;
+    let favorLedger: unknown = rawFavorLedger;
+    if (rawFavorLedger && typeof rawFavorLedger === 'object' && !Array.isArray(rawFavorLedger)) {
+      const nextLedger: Record<string, unknown> = {};
+      for (const [fk, fv] of Object.entries(rawFavorLedger)) {
+        nextLedger[fk] =
+          fv && typeof fv === 'object' && !Array.isArray(fv)
+            ? { ...fv, recentEvents: tailCap(fv.recentEvents, aggressivePrune ? 3 : 5) }
+            : fv;
+      }
+      favorLedger = nextLedger;
+    }
+    out.geopoliticsLegacy17 = {
+      ...geo,
+      historicalArcs: tailCap(geo.historicalArcs, 12),
+      followUpEvents: tailCap(geo.followUpEvents, 12),
+      regionalTradeHistory: tailCap(geo.regionalTradeHistory, 16),
+      eyewitnessIntel: tailCap(geo.eyewitnessIntel, 12),
+      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, 12),
+      autonomousCities: cities,
+      lodgingGuests: guests,
+      ...(histfigs !== undefined ? { histfigs } : {}),
+      ...(favorLedger !== undefined ? { favorLedger } : {}),
+    };
+  }
+
+  const to = raw.transportOrbit17 as Record<string, unknown> | undefined;
+  if (to && typeof to === 'object' && !Array.isArray(to)) {
+    const maritime = to.maritime as Record<string, unknown> | undefined;
+    const aviation = to.aviation as Record<string, unknown> | undefined;
+    const orbital = to.orbital as Record<string, unknown> | undefined;
+    const causal = to.causalLedger as Record<string, unknown> | undefined;
+    out.transportOrbit17 = {
+      ...to,
+      ...(maritime && typeof maritime === 'object' && !Array.isArray(maritime)
+        ? {
+            maritime: {
+              ...maritime,
+              islandNewsLog: tailCap(maritime.islandNewsLog, 12),
+              quarantineHistory: tailCap(maritime.quarantineHistory, 12),
+            },
+          }
+        : {}),
+      ...(aviation && typeof aviation === 'object' && !Array.isArray(aviation)
+        ? {
+            aviation: {
+              ...aviation,
+              evacuationRecords: tailCap(aviation.evacuationRecords, 12),
+            },
+          }
+        : {}),
+      ...(orbital && typeof orbital === 'object' && !Array.isArray(orbital)
+        ? {
+            orbital: {
+              ...orbital,
+              staticTests: tailCap(orbital.staticTests, 12),
+              launchDecisionHistory: tailCap(orbital.launchDecisionHistory, 12),
+            },
+          }
+        : {}),
+      siteEncounters: tailCap(to.siteEncounters, 16),
+      ...(causal && typeof causal === 'object' && !Array.isArray(causal)
+        ? {
+            causalLedger: {
+              ...causal,
+              evidence: tailCap(causal.evidence, 24),
+              encounters: tailCap(causal.encounters, 16),
+            },
+          }
+        : {}),
+    };
+  }
+
+  return out;
+}
+
 function buildCompactPayload(state: GameState, aggressivePrune: boolean): CompactColonyPayloadV3 {
   const { tiles, ...rest } = state;
   const encodedTiles = encodeTiles(tiles);
 
   return {
     ...rest,
+    ...compactRuntimeBridgeMetadata(state, aggressivePrune),
     // A menu isn't part of the save. Preserve deliberate pauses and events,
     // but resume at the player's chosen speed after saving from Plans or More.
     ...(state.speed === 0 && state.pauseReason === 'modal' && state.lastActiveSpeed
@@ -513,18 +741,34 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     projectiles: [],
     floatingTexts: [],
     crashPods: [],
-    decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-24) : [],
-    timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-24),
+    decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-10) : [],
+    timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-5),
     resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
-    ...(Array.isArray(state.eventLog) && state.eventLog.length > 24
-      ? { eventLog: state.eventLog.slice(-24) }
+    ...(Array.isArray(state.eventLog) && state.eventLog.length > 16
+      ? { eventLog: state.eventLog.slice(-16) }
       : {}),
-    ...(Array.isArray(state.worldNews) && state.worldNews.length > 16
-      ? { worldNews: state.worldNews.slice(-16) }
+    ...(Array.isArray(state.worldNews) && state.worldNews.length > 12
+      ? { worldNews: state.worldNews.slice(-12) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > 40
-      ? { eventHistory: state.eventHistory.slice(0, 40) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > 24
+      ? { eventHistory: state.eventHistory.slice(0, 24) }
+      : {}),
+    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > 14
+      ? {
+          campNews: {
+            ...state.campNews,
+            entries: state.campNews.entries.slice(0, 14),
+          },
+        }
+      : {}),
+    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 16 : 24)
+      ? {
+          living: {
+            ...state.living,
+            events: state.living.events.slice(-(aggressivePrune ? 16 : 24)),
+          },
+        }
       : {}),
     ...(state.campLife
       ? {
@@ -547,6 +791,12 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       path: [],
       speechBubble: null,
       lastDecisionTrace: undefined,
+      thoughts: Array.isArray(p.thoughts)
+        ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
+        : p.thoughts,
+      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 12 : 16)
+        ? p.memories.slice(-(aggressivePrune ? 12 : 16))
+        : p.memories,
     })),
   };
 }
@@ -1003,6 +1253,9 @@ function writeColonySlotInternal(
   let payloadStr: string;
   try {
     payloadStr = JSON.stringify(buildCompactPayload(state, false));
+    if (payloadStr.length > 112 * 1024) {
+      payloadStr = JSON.stringify(buildCompactPayload(state, true));
+    }
   } catch (err) {
     return {
       ok: false,

@@ -7,10 +7,16 @@ import { isProjectJob, watchActivity } from './WatchBar';
 import { projectLabel } from '../game/ai/planTypes';
 import { buildCoalescedTimelineMemories } from '../game/story/profileTimeline';
 import { readyToHarvest } from '../game/harvest';
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { wildlifeIdentity } from '../game/character/wildlife';
 import {
+  explainMoodDrops,
+  type MoodDropCause,
+} from '../game/platform/uxAndContent18';
+import {
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Crosshair,
   Crown,
@@ -23,6 +29,7 @@ import {
   Swords,
   UserCheck,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { ROLE_LABELS, TRAIT_POOL, WEAPONS } from '../game/constants';
@@ -176,6 +183,327 @@ function workContext(state: GameState, pawn: Pawn) {
   return { why, next, blocked, trust, assigned, explain };
 }
 
+export interface InspectorMoodCauseItem {
+  id: string;
+  category: MoodDropCause['category'];
+  label: string;
+  delta: number;
+  impactText: string;
+  sourceSummary: string;
+  recoveryAction: string;
+  focusX?: number;
+  focusY?: number;
+}
+
+export interface InspectorBondItem {
+  id: string;
+  otherId?: string;
+  name: string;
+  relationLabel: string;
+  opinion?: number;
+  cueText?: string;
+  tone: 'positive' | 'negative' | 'neutral';
+}
+
+export interface InspectorScarItem {
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+export interface InspectorMoodAndWhySummary {
+  mood: {
+    currentMood: number;
+    targetMood: number;
+    moodTrend: number;
+    hasNegativeFactors: boolean;
+    totalNegativeDelta: number;
+    causeCount: number;
+    primaryCause: InspectorMoodCauseItem | null;
+    causes: InspectorMoodCauseItem[];
+    headline: string;
+    allCausesMapped: boolean;
+  };
+  aiWhy: {
+    currentTask: string;
+    reason: string;
+    nextStep: string;
+    blocker: string | null;
+    backupWorker: string | null;
+    previousDecision: string | null;
+    alternatives: string[];
+    isInterrupted: boolean;
+  };
+  bonds: InspectorBondItem[];
+  scars: InspectorScarItem[];
+  hasBondsOrScars: boolean;
+}
+
+interface OptionalLegacyShape {
+  societyLegacy16?: {
+    behavioralCues?: Array<{
+      actorId: string;
+      targetId: string;
+      visibleActionText: string;
+      day: number;
+    }>;
+    lifeMarks?: Record<
+      string,
+      {
+        portraitMarks?: Array<{
+          id: string;
+          kind: string;
+          label: string;
+          location?: string;
+          acquiredDay?: number;
+          originStory?: string;
+        }>;
+      }
+    >;
+  };
+}
+
+function relationDisplayLabel(status: string): string {
+  switch (status) {
+    case 'spouse':
+      return 'Spouse';
+    case 'lover':
+      return 'Lover';
+    case 'friend':
+      return 'Friend';
+    case 'rival':
+      return 'Rival';
+    case 'ex':
+      return 'Former Partner';
+    case 'acquaintance':
+      return 'Acquaintance';
+    default:
+      return 'Bond';
+  }
+}
+
+function bondRank(item: InspectorBondItem): number {
+  if (item.relationLabel === 'Spouse' || item.relationLabel === 'Lover') return 100;
+  if (item.relationLabel === 'Bonded Pet' || item.relationLabel === 'Owes Life') return 95;
+  if (item.relationLabel === 'Rival') return 88;
+  if (item.relationLabel === 'Friend') return 80;
+  if (item.relationLabel === 'Family' || item.relationLabel === 'Mentor') return 72;
+  return 50 + Math.min(20, Math.abs(item.opinion ?? 0) / 5);
+}
+
+function collectObservableBonds(state: GameState, pawn: Pawn): InspectorBondItem[] {
+  const items: InspectorBondItem[] = [];
+  const seenKeys = new Set<string>();
+  const cues = (state as GameState & OptionalLegacyShape).societyLegacy16?.behavioralCues ?? [];
+
+  const findCueText = (otherId: string): string | undefined => {
+    const match = [...cues]
+      .reverse()
+      .find(
+        (c) =>
+          (c.actorId === pawn.id && c.targetId === otherId) ||
+          (c.actorId === otherId && c.targetId === pawn.id)
+      );
+    return match?.visibleActionText?.trim() || undefined;
+  };
+
+  const resolveName = (id: string): string | null => {
+    const p = state.pawns.find((c) => c.id === id);
+    if (p) return p.dead ? `${p.name} (Fallen)` : p.name;
+    const m = state.memorials?.find((entry) => entry.id === id);
+    if (m) return `${m.name} (Memorial)`;
+    return null;
+  };
+
+  const relMap = state.relationships?.[pawn.id];
+  if (relMap) {
+    for (const [otherId, edge] of Object.entries(relMap)) {
+      if (!edge) continue;
+      const notableStatus = edge.status === 'spouse' || edge.status === 'lover' || edge.status === 'friend' || edge.status === 'rival' || edge.status === 'ex';
+      if (!notableStatus && Math.abs(edge.opinion) < 20) continue;
+      const name = resolveName(otherId);
+      if (!name) continue;
+      const tone: InspectorBondItem['tone'] =
+        edge.status === 'rival' || edge.opinion <= -20
+          ? 'negative'
+          : edge.opinion >= 15 || edge.status === 'spouse' || edge.status === 'lover' || edge.status === 'friend'
+            ? 'positive'
+            : 'neutral';
+      items.push({
+        id: `rel:${otherId}`,
+        otherId,
+        name,
+        relationLabel: relationDisplayLabel(edge.status),
+        opinion: Math.round(edge.opinion),
+        cueText: findCueText(otherId),
+        tone,
+      });
+      seenKeys.add(otherId);
+    }
+  }
+
+  if (pawn.bondedPetId && !seenKeys.has(pawn.bondedPetId)) {
+    const petName = resolveName(pawn.bondedPetId);
+    if (petName) {
+      items.push({
+        id: `pet:${pawn.bondedPetId}`,
+        otherId: pawn.bondedPetId,
+        name: petName,
+        relationLabel: 'Bonded Pet',
+        cueText: findCueText(pawn.bondedPetId),
+        tone: 'positive',
+      });
+      seenKeys.add(pawn.bondedPetId);
+    }
+  }
+
+  if (pawn.owedLifeTo && !seenKeys.has(pawn.owedLifeTo)) {
+    const rescuerName = resolveName(pawn.owedLifeTo);
+    if (rescuerName) {
+      items.push({
+        id: `owed:${pawn.owedLifeTo}`,
+        otherId: pawn.owedLifeTo,
+        name: rescuerName,
+        relationLabel: 'Owes Life',
+        cueText: findCueText(pawn.owedLifeTo) ?? 'Remembers life-saving rescue',
+        tone: 'positive',
+      });
+      seenKeys.add(pawn.owedLifeTo);
+    }
+  }
+
+  const mentorId = pawn.mentorId ?? pawn.origin?.mentorId;
+  if (mentorId && !seenKeys.has(mentorId)) {
+    const mentorName = resolveName(mentorId);
+    if (mentorName) {
+      items.push({
+        id: `mentor:${mentorId}`,
+        otherId: mentorId,
+        name: mentorName,
+        relationLabel: 'Mentor',
+        cueText: findCueText(mentorId),
+        tone: 'positive',
+      });
+      seenKeys.add(mentorId);
+    }
+  }
+
+  for (const kinId of pawn.familyIds ?? []) {
+    if (!kinId || seenKeys.has(kinId)) continue;
+    const kinName = resolveName(kinId);
+    if (!kinName) continue;
+    items.push({
+      id: `kin:${kinId}`,
+      otherId: kinId,
+      name: kinName,
+      relationLabel: 'Family',
+      cueText: findCueText(kinId),
+      tone: 'positive',
+    });
+    seenKeys.add(kinId);
+  }
+
+  items.sort((a, b) => bondRank(b) - bondRank(a) || a.name.localeCompare(b.name));
+  return items.slice(0, 6);
+}
+
+function collectPermanentScars(state: GameState, pawn: Pawn): InspectorScarItem[] {
+  const items: InspectorScarItem[] = [];
+  const seenLabels = new Set<string>();
+
+  const pushScar = (id: string, label: string, detail?: string) => {
+    const cleaned = label.trim();
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seenLabels.has(key)) return;
+    seenLabels.add(key);
+    items.push({ id, label: cleaned, detail: detail?.trim() || undefined });
+  };
+
+  const lifeMarks = (state as GameState & OptionalLegacyShape).societyLegacy16?.lifeMarks?.[pawn.id]?.portraitMarks ?? [];
+  for (const mark of lifeMarks) {
+    const detailParts: string[] = [];
+    if (mark.location) detailParts.push(mark.location.replace(/_/g, ' '));
+    if (typeof mark.acquiredDay === 'number') detailParts.push(`Day ${mark.acquiredDay}`);
+    if (mark.originStory) detailParts.push(mark.originStory);
+    pushScar(`mark:${mark.id}`, mark.label, detailParts.join(' · '));
+  }
+
+  for (let i = 0; i < (pawn.scars ?? []).length; i++) {
+    pushScar(`scar:${i}`, pawn.scars![i]);
+  }
+
+  if (pawn.bodyParts) {
+    for (const slot of Object.keys(pawn.bodyParts) as BodyPartSlot[]) {
+      const part = pawn.bodyParts[slot];
+      if (!part?.scarred) continue;
+      const partName = BODY_PART_NAMES[slot]?.full ?? slot.replace(/_/g, ' ');
+      pushScar(
+        `limb:${slot}`,
+        part.injuryLabel ? `${part.injuryLabel} (${partName})` : `Scarred ${partName}`,
+        'Permanent injury mark'
+      );
+    }
+  }
+
+  return items.slice(0, 6);
+}
+
+export function buildInspectorMoodAndWhySummary(state: GameState, pawn: Pawn): InspectorMoodAndWhySummary {
+  const moodReport = explainMoodDrops(state, pawn);
+  const causes: InspectorMoodCauseItem[] = moodReport.causes.map((c) => ({
+    id: c.id,
+    category: c.category,
+    label: c.label,
+    delta: c.delta,
+    impactText: `${c.delta}`,
+    sourceSummary: c.sourceSummary,
+    recoveryAction: c.recoveryAction,
+    focusX: c.actionTarget?.focusX,
+    focusY: c.actionTarget?.focusY,
+  }));
+
+  const hasNegativeFactors = causes.length > 0;
+  const headline = hasNegativeFactors
+    ? `Why Mood Dropped (${moodReport.totalNegativeDelta} · ${causes.length} ${causes.length === 1 ? 'factor' : 'factors'})`
+    : 'Mood steady · no negative factors';
+
+  const isColonyCamp = pawn.faction === 'colony' && !pawn.dead && isAtCamp(pawn) && !getPawnJourney(state, pawn);
+  const ctx = isColonyCamp ? workContext(state, pawn) : null;
+  const fallbackExplain = ctx ? ctx.explain : summarizeColonistExplainability(state, pawn);
+
+  const bonds = collectObservableBonds(state, pawn);
+  const scars = collectPermanentScars(state, pawn);
+
+  return {
+    mood: {
+      currentMood: moodReport.currentMood,
+      targetMood: moodReport.targetMood,
+      moodTrend: moodReport.moodTrend,
+      hasNegativeFactors,
+      totalNegativeDelta: moodReport.totalNegativeDelta,
+      causeCount: causes.length,
+      primaryCause: causes[0] ?? null,
+      causes,
+      headline,
+      allCausesMapped: moodReport.allCausesMapped,
+    },
+    aiWhy: {
+      currentTask: fallbackExplain.currentTaskLabel,
+      reason: ctx ? ctx.why : fallbackExplain.currentReason,
+      nextStep: ctx ? ctx.next : 'Continue current status',
+      blocker: ctx ? (ctx.blocked ?? null) : fallbackExplain.blocker,
+      backupWorker: fallbackExplain.backupLabel,
+      previousDecision: fallbackExplain.previousDecision,
+      alternatives: fallbackExplain.alternatives,
+      isInterrupted: fallbackExplain.isInterrupted,
+    },
+    bonds,
+    scars,
+    hasBondsOrScars: bonds.length > 0 || scars.length > 0,
+  };
+}
+
 export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   state,
   pawn,
@@ -189,6 +517,13 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   onPlans,
   onTakeOver,
 }) => {
+  const [moodDropExpanded, setMoodDropExpanded] = useState(false);
+  const [bondsScarsExpanded, setBondsScarsExpanded] = useState(false);
+  useEffect(() => {
+    setMoodDropExpanded(false);
+    setBondsScarsExpanded(false);
+  }, [pawn.id]);
+
   const visit = state.deerShelter;
   const trail = visit && !pawn.dead && (visit.deerId === pawn.id || visit.petId === pawn.id) ? visit : null;
   const berries = trail?.stage === 'found' ? state.tiles[trail.targetY]?.[trail.targetX] : null;
@@ -213,6 +548,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
   const isAway = !isAtCamp(pawn) || Boolean(journey);
   const concern = getMostUrgentConcern(state, pawn);
   const work = isColony && !pawn.dead && !isAway ? workContext(state, pawn) : null;
+  const inspectorSummary = isColony && !pawn.dead ? buildInspectorMoodAndWhySummary(state, pawn) : null;
   const memories = isColony ? buildCoalescedTimelineMemories(pawn.memories ?? []) : [];
   const moment = memories.find(item => item.summary && item.memory.kind !== 'chat') ??
     memories.find(item => item.summary);
@@ -602,7 +938,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               {pawn.origin.mentorId && <><dt className="text-[#AEC0C1]">Mentor</dt><dd>{state.pawns.find(c=>c.id===pawn.origin?.mentorId)?.name ?? state.memorials?.find(m=>m.id===pawn.origin?.mentorId)?.name ?? 'Away'}</dd></>}
             </>}
           </dl>
-          {day != null && <button type="button" className="rp-moment" onClick={() => onOpenFullProfile(pawn.id, 'story')}>
+          {day != null && <button type="button" className="rp-moment min-h-[44px]" onClick={() => onOpenFullProfile(pawn.id, 'story')}>
             <span>Life Story · {!personal && moment?.daySpan || `Day ${day}`}</span>
             {personal?.summary ?? moment?.summary ?? (hasArrived(state,pawn) ? 'Arrived at ' + state.colonyName + '.' : 'On the way to camp.')}
           </button>}
@@ -658,6 +994,164 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           </div>
         )}
       </div>
+
+      {/* Tap-to-Expand "Why Mood Dropped" Root-Cause & Recovery Drawer (RF-216) */}
+      {inspectorSummary && inspectorSummary.mood.hasNegativeFactors && (
+        <div
+          data-testid="inspector-mood-drop-section"
+          className="mt-1.5 rounded-xl bg-[#241B19]/85 border border-[#F1A543]/40 overflow-hidden"
+        >
+          <button
+            type="button"
+            data-testid="inspector-mood-drop-toggle"
+            aria-expanded={moodDropExpanded}
+            onClick={() => setMoodDropExpanded((prev) => !prev)}
+            className="w-full min-h-[44px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition hover:bg-white/5"
+          >
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[#FFD08A]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#F1A543]" />
+                <span className="truncate">Why Mood Dropped</span>
+              </span>
+              {!moodDropExpanded && inspectorSummary.mood.primaryCause && (
+                <span className="block text-[11px] text-[#E6CBC2] truncate mt-0.5">
+                  {inspectorSummary.mood.primaryCause.label} ({inspectorSummary.mood.primaryCause.impactText})
+                  {inspectorSummary.mood.causeCount > 1 ? ` · +${inspectorSummary.mood.causeCount - 1} more` : ''}
+                </span>
+              )}
+            </span>
+            <span className="shrink-0 inline-flex items-center gap-1 text-[11px] font-bold text-[#F08076] rf-nums">
+              <span>{inspectorSummary.mood.totalNegativeDelta}</span>
+              {moodDropExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </span>
+          </button>
+          {moodDropExpanded && (
+            <div data-testid="inspector-mood-drop-details" className="px-2.5 pb-2.5 pt-1 border-t border-white/10 space-y-2">
+              {inspectorSummary.mood.causes.map((cause) => (
+                <div
+                  key={cause.id}
+                  className="rounded-lg bg-[#12181B]/80 border border-white/10 px-2 py-1.5 text-[11px] leading-snug"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#FFF4E8]">{cause.label}</span>
+                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#E56358]/20 text-[#FFB4AC] font-bold rf-nums">
+                      {cause.impactText}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[#BEC9CD]">{cause.sourceSummary}</p>
+                  <p className="mt-1 text-[#9CE3B2] font-medium">
+                    Recovery: {cause.recoveryAction}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Progressive Disclosure: Observable Bonds, Permanent Scars & AI Alternatives */}
+      {inspectorSummary && (inspectorSummary.hasBondsOrScars || inspectorSummary.aiWhy.alternatives.length > 0) && (
+        <div
+          data-testid="inspector-bonds-scars-section"
+          className="mt-1.5 rounded-xl bg-[#11191C]/75 border border-white/10 overflow-hidden"
+        >
+          <button
+            type="button"
+            data-testid="inspector-bonds-scars-toggle"
+            aria-expanded={bondsScarsExpanded}
+            onClick={() => setBondsScarsExpanded((prev) => !prev)}
+            className="w-full min-h-[44px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition hover:bg-white/5"
+          >
+            <span className="flex items-center gap-1.5 min-w-0 text-xs font-semibold text-[#D9E7EA]">
+              <Users className="w-3.5 h-3.5 shrink-0 text-[#65B5CE]" />
+              <span className="truncate">
+                {[
+                  inspectorSummary.bonds.length > 0
+                    ? `${inspectorSummary.bonds.length} ${inspectorSummary.bonds.length === 1 ? 'Bond' : 'Bonds'}`
+                    : null,
+                  inspectorSummary.scars.length > 0
+                    ? `${inspectorSummary.scars.length} ${inspectorSummary.scars.length === 1 ? 'Scar' : 'Scars'}`
+                    : null,
+                  inspectorSummary.aiWhy.alternatives.length > 0 ? 'AI Options' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </span>
+            <span className="shrink-0 text-[#AEC0C1]">
+              {bondsScarsExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </span>
+          </button>
+          {bondsScarsExpanded && (
+            <div data-testid="inspector-bonds-scars-panel" className="px-2.5 pb-2.5 pt-1 border-t border-white/10 space-y-2 text-[11px] leading-snug">
+              {inspectorSummary.bonds.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#8FA3A8] mb-1">
+                    Observable Bonds
+                  </div>
+                  <ul className="space-y-1">
+                    {inspectorSummary.bonds.map((bond) => (
+                      <li
+                        key={bond.id}
+                        className="rounded-lg bg-[#1A252A]/80 border border-white/5 px-2 py-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#F1EDE2] truncate">{bond.name}</span>
+                          <span
+                            className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              bond.tone === 'negative'
+                                ? 'bg-[#E56358]/20 text-[#FFB4AC]'
+                                : bond.tone === 'positive'
+                                  ? 'bg-[#71BD88]/20 text-[#9CE3B2]'
+                                  : 'bg-white/10 text-[#BEC9CD]'
+                            }`}
+                          >
+                            {bond.relationLabel}
+                            {bond.opinion !== undefined ? ` (${bond.opinion >= 0 ? '+' : ''}${bond.opinion})` : ''}
+                          </span>
+                        </div>
+                        {bond.cueText && (
+                          <p className="mt-0.5 text-[#BEC9CD]">{bond.cueText}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {inspectorSummary.scars.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#8FA3A8] mb-1">
+                    Scars &amp; Life Marks
+                  </div>
+                  <ul className="space-y-1">
+                    {inspectorSummary.scars.map((scar) => (
+                      <li
+                        key={scar.id}
+                        className="rounded-lg bg-[#1A252A]/80 border border-white/5 px-2 py-1"
+                      >
+                        <span className="font-semibold text-[#FFD08A]">{scar.label}</span>
+                        {scar.detail && <span className="block text-[#BEC9CD]">{scar.detail}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {inspectorSummary.aiWhy.alternatives.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#8FA3A8] mb-1">
+                    AI Considered Next
+                  </div>
+                  <p className="text-[#BEC9CD]">
+                    {inspectorSummary.aiWhy.alternatives.join(' · ')}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Equipped Weapon Badge (P0-03: NO free weapon dropdown — links to Full Profile -> Gear) */}
       {(isColony || pawn.faction === 'raider' || isVisitorOrTrader) && (

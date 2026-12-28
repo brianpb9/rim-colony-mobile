@@ -1,6 +1,11 @@
-import { getColonyIndex } from '../colonyIndex';
+import { getColonyIndex, getRoomAt } from '../colonyIndex';
 import { SECONDS_PER_DAY } from '../constants';
 import { getAmbientTemperature, getColonyPower, addAlert, addThought } from '../engine';
+import {
+  evaluatePassiveStorage,
+  getBestColonyStorageModifier,
+  type StorageShelfLifeReport,
+} from '../ai/roomDynamics';
 import { comfortNeed, settleKitchen, type Dish } from '../recipes';
 import type { GameState, Pawn } from '../types';
 import { isAtCamp } from '../character/journey';
@@ -8,6 +13,20 @@ import { isAtCamp } from '../character/journey';
 export type Batch={age:number; shelf:number; poorPrep:boolean};
 export type Stomach={id:string; since:number; cook:string; serving:string; dish:string};
 export type FoodWatch={version:1;hour:number; spoiled:number; lastLoss?:number; upset:Stomach[]; newest?:string};
+export interface CellarShelfLifeState {
+  roomId: number;
+  kind: StorageShelfLifeReport['kind'];
+  roomTemp: number;
+  ambientTemp: number;
+  insulation: number;
+  isColdCellar: boolean;
+  spoilageRate: number;
+  shelfLifeMultiplier: number;
+  label: string;
+  active: boolean;
+  openDoorCount: number;
+  doorHeatPenalty: number;
+}
 type Serving=NonNullable<GameState['campLife']>['meals'][number];
 const H=SECONDS_PER_DAY/24;
 const hour=(s:GameState)=>Math.floor(s.gameTime/H+.5);
@@ -18,24 +37,167 @@ function watch(s:GameState){
   return {version:1,hour:hour(s)-1,spoiled:0,upset:[]} as FoodWatch;
 }
 export function packMeal(s:GameState,p:Pawn,kitchen:{x:number;y:number},dish?:Dish):Batch{
-  const tile=s.tiles[Math.floor(kitchen.y)]?.[Math.floor(kitchen.x)];
+  const kx=Math.floor(kitchen.x),ky=Math.floor(kitchen.y);
+  const tile=s.tiles[ky]?.[kx];
+  const room=getRoomAt(s,kx,ky);
   const dirt=Math.min(1,Math.max(0,tile?.filth??0));
-  const poorPrep=dirt>=.65 && p.skills.cooking<6;
+  const roomDirty=Boolean(room?.enclosed && room.cleanliness<0.45);
+  const poorPrep=(dirt>=.65 || roomDirty) && p.skills.cooking<6;
   const life=dish==='stew'?38:dish==='berryCakes'?72:56;
   const bonus=Math.min(8,Math.floor(p.skills.cooking/2));
-  return {age:0,shelf:life+bonus-(poorPrep?18:0),poorPrep};
+  const cleanKitchenBonus=room?.enclosed && room.cleanliness>=0.85 && !poorPrep ? 4 : 0;
+  return {age:0,shelf:Math.min(80,life+bonus+cleanKitchenBonus-(poorPrep?18:0)),poorPrep};
 }
 const tracked=(m:Serving)=>!!m.batch&&Number.isFinite(m.batch.age)&&m.batch.age>=0&&
   Number.isFinite(m.batch.shelf)&&m.batch.shelf>=20&&m.batch.shelf<=80;
 export const freshness=(m:Serving)=>tracked(m)?1-m.batch!.age/m.batch!.shelf:1;
+
+/**
+ * Evaluates live per-room food preservation using roomDynamics.ts thermodynamics.
+ * Enclosed stone rooms below 5°C act as genuine Cold Cellars multiplying shelf life.
+ */
+export function computeCellarShelfLife(s: GameState, targetRoomId?: number): CellarShelfLifeState {
+  const ambientTemp = getAmbientTemperature(s);
+  const storage =
+    targetRoomId !== undefined
+      ? evaluatePassiveStorage(s, targetRoomId)
+      : getBestColonyStorageModifier(s);
+
+  if (storage.roomId > 0) {
+    const isStone = storage.insulation >= 0.8;
+    const roomTemp = storage.roomTemp;
+    if (roomTemp <= 0 || (storage.hasActiveCooler && roomTemp <= 2)) {
+      return {
+        roomId: storage.roomId,
+        kind: storage.hasActiveCooler ? 'active_freezer' : 'stone_cellar',
+        roomTemp,
+        ambientTemp,
+        insulation: storage.insulation,
+        isColdCellar: true,
+        spoilageRate: 0,
+        shelfLifeMultiplier: Infinity,
+        label: storage.hasActiveCooler ? 'Cold cellar (freezer)' : 'Cold cellar (frozen)',
+        active: true,
+        openDoorCount: storage.openDoorCount,
+        doorHeatPenalty: 0,
+      };
+    }
+    if (roomTemp < 5) {
+      const baseCellarRate = isStone ? 0.15 : 0.25;
+      const rate = Number(Math.min(0.45, baseCellarRate + Math.min(0.12, storage.doorHeatPenalty)).toFixed(2));
+      return {
+        roomId: storage.roomId,
+        kind: isStone ? 'stone_cellar' : storage.kind,
+        roomTemp,
+        ambientTemp,
+        insulation: storage.insulation,
+        isColdCellar: true,
+        spoilageRate: rate,
+        shelfLifeMultiplier: Number((1 / rate).toFixed(2)),
+        label: isStone ? 'Cold cellar (<5°C)' : 'Cold storage (<5°C)',
+        active: true,
+        openDoorCount: storage.openDoorCount,
+        doorHeatPenalty: storage.doorHeatPenalty,
+      };
+    }
+    const rate = storage.spoilageRateMultiplier;
+    const label =
+      storage.kind === 'warm_room'
+        ? 'Warm room storage'
+        : storage.coolerShedByPower
+          ? 'Cooler offline'
+          : isStone
+            ? 'Stone cellar'
+            : 'Sheltered pantry';
+    return {
+      roomId: storage.roomId,
+      kind: storage.kind,
+      roomTemp,
+      ambientTemp,
+      insulation: storage.insulation,
+      isColdCellar: false,
+      spoilageRate: rate,
+      shelfLifeMultiplier: rate > 0 ? Number((1 / rate).toFixed(2)) : Infinity,
+      label,
+      active: storage.hasActiveCooler,
+      openDoorCount: storage.openDoorCount,
+      doorHeatPenalty: storage.doorHeatPenalty,
+    };
+  }
+
+  // Fallback when no enclosed storage room exists yet (including outdoor cooler setups).
+  const cooler = getColonyIndex(s).structureTiles.cooler?.some(
+    (t) => !t.fire && t.designation !== 'deconstruct' && (t.structure?.hp ?? 0) > 0
+  );
+  const powered = !!cooler && getColonyPower(s).powered;
+  const rate = powered || ambientTemp <= 0 ? 0 : ambientTemp < 10 ? 0.45 : ambientTemp >= 32 ? 1.8 : 1;
+  const label = powered
+    ? 'Cold storage'
+    : ambientTemp <= 0
+      ? 'Natural frost'
+      : cooler
+        ? 'Cooler offline'
+        : ambientTemp >= 32
+          ? 'Heat exposure'
+          : 'Ambient storage';
+  return {
+    roomId: 0,
+    kind: powered ? 'active_freezer' : 'outdoor_stockpile',
+    roomTemp: powered ? Math.min(ambientTemp, 0) : ambientTemp,
+    ambientTemp,
+    insulation: 0,
+    isColdCellar: false,
+    spoilageRate: rate,
+    shelfLifeMultiplier: rate > 0 ? Number((1 / rate).toFixed(2)) : Infinity,
+    label,
+    active: powered,
+    openDoorCount: 0,
+    doorHeatPenalty: 0,
+  };
+}
+
+/**
+ * Returns effective shelf-life multiplier & hours for cooked meals or raw_food
+ * in the colony's best storage room (or a specific room ID).
+ */
+export function computeFoodShelfLifeMultiplier(
+  s: GameState,
+  kind: 'meal' | 'raw_food' = 'meal',
+  targetRoomId?: number
+): {
+  shelfLifeMultiplier: number;
+  spoilageRate: number;
+  effectiveHours: number;
+  isColdCellar: boolean;
+  roomTemp: number;
+  label: string;
+} {
+  const cellar = computeCellarShelfLife(s, targetRoomId);
+  const baseHours = kind === 'raw_food' ? 72 : 48;
+  const effectiveHours =
+    cellar.spoilageRate > 0 ? Math.round(baseHours / cellar.spoilageRate) : Infinity;
+  return {
+    shelfLifeMultiplier: cellar.shelfLifeMultiplier,
+    spoilageRate: cellar.spoilageRate,
+    effectiveHours,
+    isColdCellar: cellar.isColdCellar,
+    roomTemp: cellar.roomTemp,
+    label: cellar.label,
+  };
+}
+
 function cooling(s:GameState) {
-  const temp=getAmbientTemperature(s);
-  const cooler=getColonyIndex(s).structureTiles.cooler?.some(t=>!t.fire&&
-    t.designation!=='deconstruct'&&(t.structure?.hp??0)>0);
-  const powered=!!cooler&&getColonyPower(s).powered;
-  const rate=powered||temp<=0?0:temp<10?.45:temp>=32?1.8:1;
-  const label=powered?'Cold storage':temp<=0?'Natural frost':cooler?'Cooler offline':temp>=32?'Heat exposure':'Ambient storage';
-  return {label,rate,temp,active:powered};
+  const cellar = computeCellarShelfLife(s);
+  return {
+    label: cellar.label,
+    rate: cellar.spoilageRate,
+    temp: cellar.ambientTemp,
+    roomTemp: cellar.roomTemp,
+    active: cellar.active,
+    isColdCellar: cellar.isColdCellar,
+    shelfLifeMultiplier: cellar.shelfLifeMultiplier,
+    storageKind: cellar.kind,
+  };
 }
 export function pantryReport(s:GameState) {
   const w=watch(s), c=cooling(s);

@@ -1,7 +1,13 @@
 import { fieldMandate, fieldOutlook } from './fieldExpansion';
 import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
-import { neighborhoodDemand, preferPlotTimber, stepSettlementExpansion, analyzeSettlementGrowth } from './neighborhood';
+import {
+  neighborhoodDemand,
+  preferPlotTimber,
+  stepSettlementExpansion,
+  analyzeSettlementGrowth,
+  hasActiveBreachRepair,
+} from './neighborhood';
 import { assessTimberAlternatives, housingPlot, type TimberAlternativesReport } from './projectSites';
 import { reviewMiningPermission } from './readiness';
 import { kitchenOpportunity, checkGridUse, extendStorage, makeRoomForPower, observeBlackout } from './powerPlan';
@@ -69,6 +75,13 @@ function home(s: GameState) {
 
 export function focusProject(s: GameState) {
   const list = s.autonomy?.projects ?? [];
+  const isSilentAutoHeaterBlock = (p: Project) =>
+    handsFreeActive(s) &&
+    !p.paid &&
+    p.goal === 'heater' &&
+    p.status === 'blocked' &&
+    !p.site &&
+    mode(policyFor(s), 'heater') === 'delegate';
   if (getAmbientTemperature(s) <= 5) {
     const fire = list.find(p => p.goal==='campfire' && ['building','proposed'].includes(p.status));
     if (fire) return fire;
@@ -77,10 +90,11 @@ export function focusProject(s: GameState) {
     if (shelter) return shelter;
   }
   return (
-    list.find((p) => !['cancelled', 'used', 'operational', 'paused'].includes(p.status)) ??
+    list.find((p) => !['cancelled', 'used', 'operational', 'paused'].includes(p.status) && !isSilentAutoHeaterBlock(p)) ??
     list.find((p) => p.status === 'operational') ??
     list.find((p) => p.status === 'paused') ??
-    list.find((p) => p.status === 'used')
+    list.find((p) => p.status === 'used') ??
+    list.find((p) => !['cancelled', 'used', 'operational', 'paused'].includes(p.status))
   );
 }
 
@@ -120,6 +134,16 @@ const coldTrees='The timber is outside the fire’s warmth. We’ll check again 
 function warmTree(s:GameState, t:Point) {
   return getColonyIndex(s).heatTiles.some(h=>Math.hypot(h.x-t.x,h.y-t.y)+1<=h.radius);
 }
+// Tundra spring/autumn sits between -14C and +1C for days at a time. When a working
+// hearth is lit and no cold snap or deep freeze (<= -18C) is active, delegated crews
+// can harvest compact nearby timber instead of deadlocking shelter and research for 3 days.
+function isHardFreezeForLogging(s: GameState) {
+  const temp = getAmbientTemperature(s);
+  if (s.biome === 'tundra' && handsFreeActive(s)) {
+    return s.weather.type === 'cold_snap' || temp <= -18 || !getColonyIndex(s).heatTiles.length;
+  }
+  return temp <= 3;
+}
 // A cancelled tile is off limits for this mandate, including when a
 // different project needs timber. The player's own future marks still work.
 const declinedTrees=new WeakMap<GameState,{session:number; tiles:Set<number>}>();
@@ -145,18 +169,46 @@ export function cancelTimberTrip(s:GameState,t:Point) {
 }
 function woodRoutes(s:GameState,radius:number) {
   const cancelled = declinedTrees.get(s);
-  const trees=safeTrees(s,radius).filter(t=>!cancelled || !handsFreeActive(s) ||
-    cancelled.session!==s.living?.sessions || !cancelled.tiles.has(t.y*s.width+t.x) || get(s,t)?.designation==='chop');
-  return getAmbientTemperature(s)>3 ? trees : trees.filter(t=>warmTree(s,t));
+  const temp = getAmbientTemperature(s);
+  const compact =
+    handsFreeActive(s) && s.biome === 'tundra' && temp <= 3 && !isHardFreezeForLogging(s)
+      ? Math.min(radius, 12)
+      : handsFreeActive(s) && s.biome === 'desert' && temp >= 34
+        ? Math.min(radius, 13)
+        : radius;
+  const filterDeclined = (list: Point[]) =>
+    list.filter(
+      (t) =>
+        !cancelled ||
+        !handsFreeActive(s) ||
+        cancelled.session !== s.living?.sessions ||
+        !cancelled.tiles.has(t.y * s.width + t.x) ||
+        get(s, t)?.designation === 'chop'
+    );
+  let trees = filterDeclined(safeTrees(s, compact));
+  if (!trees.length && compact < radius) trees = filterDeclined(safeTrees(s, radius));
+  return !isHardFreezeForLogging(s) ? trees : trees.filter(t=>warmTree(s,t));
 }
 function coldDelivery(s:GameState,p:Project) {
-  if (p.status==='gathering' && s.resources.wood<p.target && getAmbientTemperature(s)<=3 &&
+  if (p.status==='gathering' && s.resources.wood<p.target && isHardFreezeForLogging(s) &&
     p.trees.some(t=>get(s,t)?.natural==='tree' && !warmTree(s,t))) return coldTrees;
 }
 
 function exposedResident(s: GameState) {
-  if (getAmbientTemperature(s) > 3) return;
-  const {heatTiles} = getColonyIndex(s);
+  const temp = getAmbientTemperature(s);
+  if (temp > 3) return;
+  const idx = getColonyIndex(s);
+  const {heatTiles} = idx;
+  if (s.biome === 'tundra' && handsFreeActive(s) && s.weather.type !== 'cold_snap' && temp > -18 && heatTiles.length > 0) {
+    // Active tundra workers stepping briefly outside hearth range should not stall
+    // camp construction; still pause if anyone exposed is idle without shelter or weak.
+    return home(s).find(
+      (c) =>
+        !isTileEnclosed(s, c.x, c.y) &&
+        !heatTiles.some((h) => Math.hypot(h.x + 0.5 - c.x, h.y + 0.5 - c.y) <= h.radius) &&
+        (c.hp < 55 || c.downed || (idx.shelteredBeds === 0 && c.job.type === 'idle'))
+    );
+  }
   return home(s).find(c => !isTileEnclosed(s, c.x, c.y) && !heatTiles.some(h => Math.hypot(h.x + .5 - c.x, h.y + .5 - c.y) <= h.radius));
 }
 
@@ -269,8 +321,9 @@ function priorityBlock(s:GameState, goal:Goal) {
 function woodTarget(s: GameState) {
   const policy = policyFor(s);
   // A zero target explicitly disables routine restocking.
+  const tundraFloor = s.biome === 'tundra' && handsFreeActive(s) && policy.woodTarget > 0 ? 100 : 0;
   return handsFreeActive(s) && policy.woodTarget > 0 ?
-    Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s)) : policy.woodTarget;
+    Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s), tundraFloor) : policy.woodTarget;
 }
 
 function mayPrepare(s:GameState) {
@@ -282,6 +335,10 @@ function mayPrepare(s:GameState) {
 function quote(s: GameState, p: Project) {
   const { radius, reserve } = policyFor(s);
   const { goal } = p;
+  const desertCompactRadius =
+    handsFreeActive(s) && s.biome === 'desert' && getAmbientTemperature(s) >= 34 && goal !== 'farm'
+      ? Math.min(radius, 13)
+      : radius;
   let prep:ReturnType<typeof housingPlot>;
   delete p.clearance;
   if (goal === 'dorm') {
@@ -303,7 +360,8 @@ function quote(s: GameState, p: Project) {
   p.cost = projectCost(p);
   if (goal !== 'wood') {
     p.target = p.cost.wood ? p.cost.wood + reserve : 0;
-    p.sites = prep?[prep.site]:findSites(s, p.housing ?? goal, radius);
+    const compactSites = prep ? [prep.site] : findSites(s, p.housing ?? goal, desertCompactRadius);
+    p.sites = compactSites.length || desertCompactRadius === radius ? compactSites : findSites(s, p.housing ?? goal, radius);
     if (prep || !p.site || !validSite(s, p.housing ?? goal, p.site, radius)) p.site = p.sites[0];
     else if (!p.sites.some((pt) => same(pt, p.site!))) p.sites.unshift(p.site);
   }
@@ -372,7 +430,7 @@ function quote(s: GameState, p: Project) {
           : count && !cutter
             ? 'Enable Grow for an available woodcutter.'
             : count > p.trees.length
-              ? getAmbientTemperature(s)<=3 && safeTrees(s,radius).length>=count ? coldTrees :
+              ? isHardFreezeForLogging(s) && safeTrees(s,radius).length>=count ? coldTrees :
                 'Not enough safe trees. Widen the area or trade for wood.'
               : data(s).projects.some((other) => other !== p && other.status === 'gathering')
                 ? 'Timber is reserved. Waiting for the current delivery.'
@@ -607,6 +665,9 @@ function advance(s: GameState, p: Project) {
     // The site survey validates all four growable, unclaimed cells before zoning.
     const result=applyToolBatch(s,farmTiles(p.site),{category:'zones',zone:'grow',source:'project'});
     if (result.placed!==4) return invalidate(s,p,'Check all four planting spots.');
+    if (s.biome === 'desert' || s.biome === 'tundra') {
+      proposeAdaptiveFarmCrop(s, p.site, 'food');
+    }
     p.status='operational';
     p.completed=p.total=4;
     note(s,p,'Four growing spots marked');
@@ -1006,15 +1067,31 @@ export function stepProjects(s: GameState) {
       if (status) note(s,p,status);
     }
     else if (p.status === 'gathering') advance(s, p);
-    else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth || (p.blocked===coldTrees && getAmbientTemperature(s)>3)) {
+    else if (p.retryAt <= s.gameTime || p.status === 'paused' || p.blocked === warmth || (p.blocked===coldTrees && !isHardFreezeForLogging(s))) {
       p.deferred = false;
       refresh(s, p);
     }
   }
-  if ((crisis && crisis !== warmth) || !home(s).length) return;
   const pol = policyFor(s);
-  const active = (goal: Goal) => a.projects.find((p) => p.goal === goal);
   const delegated = (goal: Goal) => mode(pol, goal) === 'delegate';
+  if (handsFreeActive(s)) {
+    // Under Autopilot / hands-free, never leave a nagging blocked heater card demanding
+    // the player manually clear a tile inside a packed starter dorm; defer silently
+    // until a spacious room with open floor tiles is built.
+    a.projects = a.projects.filter(
+      (p) =>
+        !(
+          !p.paid &&
+          p.goal === 'heater' &&
+          p.status === 'blocked' &&
+          !p.site &&
+          delegated('heater') &&
+          p.blocked === 'Clear one tile inside a sheltered room.'
+        )
+    );
+  }
+  if ((crisis && crisis !== warmth) || !home(s).length) return;
+  const active = (goal: Goal) => a.projects.find((p) => p.goal === goal);
   // A request for a separate resource can be scoped while a timber
   // delivery is in progress. No new build or wood reservation here.
   if (handsFreeActive(s) && !crisis && s.research.unlocked.electricity &&
@@ -1023,7 +1100,7 @@ export function stepProjects(s: GameState) {
   // Keep a single unpaid reservation. A second project can only draw from
   // inventory after the first has converted its claim into paid blueprints.
   if (a.projects.some((p) => p.status === 'gathering')) return;
-  if (!active('dorm') && mode(pol, 'dorm') !== 'manual' && need(s, 'dorm')) create(s, 'dorm');
+  if (!active('dorm') && mode(pol, 'dorm') !== 'manual' && need(s, 'dorm') && !hasActiveBreachRepair(s)) create(s, 'dorm');
   if (crisis) {
     if (crisis===warmth && need(s,'campfire') && mode(pol,'campfire')!=='manual') {
       const fire=active('campfire') ?? create(s,'campfire');
@@ -1052,6 +1129,9 @@ export function stepProjects(s: GameState) {
   const sheltered=getColonyIndex(s).shelteredBeds>=s.pawns.filter(alive).length;
   const propose=(goal:Goal)=>{
     if (a.withdrawn?.[goal] || active(goal) || mode(pol,goal)==='manual' || !need(s,goal)) return false;
+    if (handsFreeActive(s) && delegated(goal) && goal === 'heater' && !findSites(s, 'heater', pol.radius).length) {
+      return false;
+    }
     return !!create(s,goal);
   };
   const promise=s.campLife?.arc;
@@ -1076,7 +1156,7 @@ export function stepProjects(s: GameState) {
     const idx=getColonyIndex(s);
     const foodShort=idx.growTiles.filter(foodPlot).length<home(s).length*3 || s.pendingSuggestion?.actionKind==='expand_farm';
     const power=!!s.research.unlocked.electricity;
-    const heating=getAmbientTemperature(s)<=5 && !s.civicIdea && !!idx.structureCounts.solar_panel;
+    const heating=(getAmbientTemperature(s)<=5 || s.biome==='tundra') && !s.civicIdea && !!idx.structureCounts.solar_panel;
     const order:Goal[]=[];
     if (foodShort) order.push('farm');
     // After a reported breach, cover need not wait for the electrical grid.
@@ -1102,8 +1182,8 @@ export function stepProjects(s: GameState) {
   // Newly opened cards are at the front of the presentation list. During
   // delegation their display order must not award the last free timber.
   if (handsFreeActive(s) && pending.length > 1) {
-    const order:Goal[]=['campfire','dorm','heater','farm','table','desk','solar_panel','battery','sandbag','wood','stove'];
-    pending.sort((l,r)=>order.indexOf(l.goal)-order.indexOf(r.goal));
+    const { goalOrder } = getBiomePriorityPlan(s);
+    pending.sort((l, r) => goalOrder.indexOf(l.goal) - goalOrder.indexOf(r.goal));
   }
   if (pending.length) begin(s, pending[0], 'delegate');
 }
@@ -1451,6 +1531,174 @@ export function proposeAdaptiveFarmCrop(s: GameState, site: Point, goal?: Colony
   return applyRecommendedCropPlan(s, tiles, { goal });
 }
 
+export type BiomeStrategyProfile = 'temperate' | 'desert' | 'tundra';
+
+export interface BiomePriorityPlan {
+  biome: BiomeStrategyProfile;
+  ambientTemp: number;
+  extremeCold: boolean;
+  extremeHeat: boolean;
+  woodTargetBuffer: number;
+  goalOrder: Goal[];
+  thermalFocus: 'heating' | 'cooling' | 'balanced';
+  compactRadius: number;
+  rationale: string;
+}
+
+/**
+ * Returns biome-differentiated priority ordering, wood buffer target, compact
+ * working radius, and thermal focus across temperate, desert, and tundra starts.
+ */
+export function getBiomePriorityPlan(s: GameState): BiomePriorityPlan {
+  const pol = policyFor(s);
+  const ambientTemp = getAmbientTemperature(s);
+  const biome: BiomeStrategyProfile =
+    s.biome === 'tundra' ? 'tundra' : s.biome === 'desert' ? 'desert' : 'temperate';
+  const extremeCold = ambientTemp <= 3 || s.weather.type === 'cold_snap';
+  const extremeHeat = ambientTemp >= 34 || s.weather.type === 'heatwave';
+
+  if (biome === 'tundra') {
+    const woodTargetBuffer = pol.woodTarget > 0 ? Math.max(pol.woodTarget, pol.reserve + 20, 100) : 0;
+    return {
+      biome,
+      ambientTemp,
+      extremeCold,
+      extremeHeat: false,
+      woodTargetBuffer,
+      goalOrder: [
+        'campfire',
+        'dorm',
+        'heater',
+        'table',
+        'desk',
+        'wood',
+        'solar_panel',
+        'battery',
+        'sandbag',
+        'farm',
+        'stove',
+      ],
+      thermalFocus: 'heating',
+      compactRadius: ambientTemp <= 3 ? Math.min(pol.radius, 12) : pol.radius,
+      rationale:
+        'Tundra survival: prioritize hearth, enclosed warm shelter, early heater, desk, and a 100+ wood buffer before non-essential expansion.',
+    };
+  }
+
+  if (biome === 'desert') {
+    const woodTargetBuffer = pol.woodTarget > 0 ? Math.max(pol.woodTarget, pol.reserve) : 0;
+    return {
+      biome,
+      ambientTemp,
+      extremeCold: false,
+      extremeHeat,
+      woodTargetBuffer,
+      goalOrder: [
+        'dorm',
+        'campfire',
+        'farm',
+        'table',
+        'desk',
+        'solar_panel',
+        'battery',
+        'sandbag',
+        'stove',
+        'wood',
+        'heater',
+      ],
+      thermalFocus: 'cooling',
+      compactRadius: extremeHeat ? Math.min(pol.radius, 13) : pol.radius,
+      rationale:
+        'Desert survival: prioritize shaded compact dorm, meal/food security, and solar-battery cooling progression before long-distance builds.',
+    };
+  }
+
+  return {
+    biome,
+    ambientTemp,
+    extremeCold,
+    extremeHeat,
+    woodTargetBuffer: pol.woodTarget > 0 ? Math.max(pol.woodTarget, pol.reserve) : 0,
+    goalOrder: [
+      'campfire',
+      'dorm',
+      'heater',
+      'farm',
+      'table',
+      'desk',
+      'solar_panel',
+      'battery',
+      'sandbag',
+      'wood',
+      'stove',
+    ],
+    thermalFocus: extremeCold ? 'heating' : extremeHeat ? 'cooling' : 'balanced',
+    compactRadius: pol.radius,
+    rationale: 'Temperate balanced progression: shelter, hearth, farm, dining, research, grid, and perimeter cover.',
+  };
+}
+
+export interface ColonyDistrictSurplusPlan {
+  hasSurplus: boolean;
+  woodSurplus: number;
+  steelSurplus: number;
+  stoneSurplus: number;
+  needsProductionDistrict: boolean;
+  needsSocialDistrict: boolean;
+  needsStoneFortification: boolean;
+  recommendedDistricts: Array<'production_hall' | 'tavern_hall' | 'hearth_cafe_hall' | 'entertainment_hall' | 'stone_fortification'>;
+  summary: string;
+}
+
+/**
+ * Evaluates real surplus resources above policy reserves so surplus planning
+ * directs Homestead/Town colonies toward spacious Production Halls, Tavern/Cafe/Game
+ * Halls, and Stone Fortifications instead of hoarding materials in tiny boxes.
+ */
+export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplusPlan {
+  const pol = policyFor(s);
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const woodReserve = Math.max(pol.reserve, 25);
+  const woodSurplus = Math.max(0, Math.floor(s.resources.wood) - woodReserve);
+  const steelSurplus = Math.max(0, Math.floor(s.resources.steel) - 30);
+  const stoneSurplus = Math.max(0, Math.floor(s.resources.stone) - 10);
+
+  const hasSpaciousWorkshop = Array.from(idx.rooms.values()).some(
+    (r) => r.kind === 'workshop' && r.tileCount >= 9
+  );
+  const needsProductionDistrict = !hasSpaciousWorkshop || idx.productionStationCount < 2;
+  const needsSocialDistrict =
+    (c.tavern_bar ?? 0) === 0 || (c.hearth_cafe ?? 0) === 0 || (c.game_hall ?? 0) === 0;
+  const needsStoneFortification = s.resources.stone >= 50 && (c.stone_wall ?? 0) < 6;
+
+  const recommendedDistricts: ColonyDistrictSurplusPlan['recommendedDistricts'] = [];
+  if (s.resources.wood >= 120 || s.day >= 4) {
+    if (needsProductionDistrict) recommendedDistricts.push('production_hall');
+    if ((c.tavern_bar ?? 0) === 0) recommendedDistricts.push('tavern_hall');
+    if ((c.hearth_cafe ?? 0) === 0 && s.resources.stone >= 10) recommendedDistricts.push('hearth_cafe_hall');
+    if ((c.game_hall ?? 0) === 0) recommendedDistricts.push('entertainment_hall');
+  }
+  if (needsStoneFortification) recommendedDistricts.push('stone_fortification');
+
+  const hasSurplus = (s.resources.wood >= 120 || s.resources.stone >= 50) && recommendedDistricts.length > 0;
+  const summary = hasSurplus
+    ? `Surplus ready (${woodSurplus}w/${steelSurplus}s/${stoneSurplus}st above reserve): invest in ${recommendedDistricts.join(', ')}.`
+    : 'Colony districts match current material reserves.';
+
+  return {
+    hasSurplus,
+    woodSurplus,
+    steelSurplus,
+    stoneSurplus,
+    needsProductionDistrict,
+    needsSocialDistrict,
+    needsStoneFortification,
+    recommendedDistricts,
+    summary,
+  };
+}
+
 export {
   evaluateLoadShedding,
   stepLoadShedding,
@@ -1462,4 +1710,6 @@ export {
   planColonyCropRotation,
   selectCropForPlot,
 };
+
+
 

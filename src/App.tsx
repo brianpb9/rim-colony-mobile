@@ -156,6 +156,7 @@ import { TitleDashboard, type ColonyConfig } from './components/TitleDashboard';
 import { BuildIcon } from './components/BuildIcon';
 import { CharacterPortraitSVG } from './components/CharacterPortraitSVG';
 import { RESOURCE_META, ResourceCostPills, ResourceIcon } from './components/ResourceIcon';
+import { canOfferHearthside } from './game/hearthsideShop';
 
 // RF-051: Lazy-loaded heavy non-initial modals, sheets, and panels to keep the initial entry bundle lean.
 let loadedCouncil: { councilTick: (s: GameState) => void; stopCouncil: (s: GameState) => void } | null = null;
@@ -171,18 +172,27 @@ function stopCouncil(s: GameState): void {
   }
 }
 
-function shouldShowPlanCard(state: GameState): boolean {
+function shouldShowPlanCard(
+  state: GameState,
+  delegatedSession: boolean = handsFreeActive(state) || Boolean(state.autopilot?.enabled)
+): boolean {
   const p = focusProject(state);
-  return Boolean(
-    p &&
-      (p.status === 'proposed' ||
-        p.status === 'blocked' ||
-        p.status === 'building' ||
-        p.status === 'gathering' ||
-        (p.status === 'paused' && p.deferred) ||
-        (finished(p) &&
-          state.alerts.some((a) => a.projectId === p.id && state.gameTime - a.createdAt < 12)))
-  );
+  if (!p) return false;
+  const active =
+    p.status === 'proposed' ||
+    p.status === 'blocked' ||
+    p.status === 'building' ||
+    p.status === 'gathering' ||
+    (p.status === 'paused' && Boolean(p.deferred)) ||
+    (finished(p) &&
+      state.alerts.some((a) => a.projectId === p.id && state.gameTime - a.createdAt < 12));
+  if (!active) return false;
+  if (delegatedSession) {
+    const policy = policyFor(state);
+    const goalPolicy = policy.overrides[p.goal] ?? 'delegate';
+    return goalPolicy === 'ask';
+  }
+  return true;
 }
 
 const GameCanvas = lazy(() => import('./components/GameCanvas').then((m) => ({ default: m.GameCanvas })));
@@ -203,6 +213,9 @@ const EarlyGameGuide = lazy(() =>
 );
 const StoryCardModal = lazy(() =>
   import('./components/StoryCardModal').then((m) => ({ default: m.StoryCardModal }))
+);
+const HearthsidePreviewModal = lazy(() =>
+  import('./components/HearthsidePreviewModal').then((m) => ({ default: m.HearthsidePreviewModal }))
 );
 const Production = lazy(() => import('./components/Production').then((m) => ({ default: m.Production })));
 const ReleaseNotes = lazy(() => import('./components/ReleaseNotes').then((m) => ({ default: m.ReleaseNotes })));
@@ -383,6 +396,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState<boolean|'ai'|'production'|'release'>(false);
   const openStation=(name:Station)=>{setStation(name);setSettingsOpen('production')};
   const [storyCardOpen, setStoryCardOpen] = useState(false);
+  const [hearthsideOpen, setHearthsideOpen] = useState(false);
   const [raidConfirmOpen, setRaidConfirmOpen] = useState(false);
   const [resourcePopover, setResourcePopover] = useState<'meal' | 'medicine' | 'wood' | 'steel' | 'power' | 'all' | null>(null);
   const [missingResBanner, setMissingResBanner] = useState<MissingResourceInfo | null>(null);
@@ -532,7 +546,7 @@ export function App() {
   }, []);
 
   const menuOpen = Boolean(launchOpen || zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
-    guideOpen || moreOpen || settingsOpen || storyCardOpen);
+    guideOpen || moreOpen || settingsOpen || storyCardOpen || hearthsideOpen);
   const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
   const supper = stateRef.current.campLife?.arc;
@@ -560,6 +574,7 @@ export function App() {
       setResearchTradeTab(null);
       setProfileModal(null);
       setStoryCardOpen(false);
+      setHearthsideOpen(false);
       setGuideOpen(false);
       setSettingsOpen(false);
       setMoreOpen(false);
@@ -854,6 +869,7 @@ export function App() {
         else if (moreOpen) setMoreOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
         else if (storyCardOpen) setStoryCardOpen(false);
+        else if (hearthsideOpen) setHearthsideOpen(false);
         else if (watch) setWatch(false);
         else if (resourcePopover) setResourcePopover(null);
         else if (movingStructureFrom) setMovingStructureFrom(null);
@@ -879,6 +895,7 @@ export function App() {
     moreOpen,
     settingsOpen,
     storyCardOpen,
+    hearthsideOpen,
     resourcePopover,
     movingStructureFrom,
     inspectedStructureTile,
@@ -1325,6 +1342,7 @@ export function App() {
     if(!keepSettings)setSettingsOpen(false);
     setMoreOpen(false);
     setStoryCardOpen(false);
+    setHearthsideOpen(false);
     if(plansOpen)closePlans();
     persistPlan();
   };
@@ -1373,7 +1391,7 @@ export function App() {
     !firstLightChipMode && !watch && state.owedLifeArc?.stage!=='quest_offered' && hasCampCard(state);
   const showPlan = !showCamp && freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer &&
     !activePostRaidProposal && (!firstLightChipMode || storyChipCollapsed) &&
-    state.owedLifeArc?.stage !== 'quest_offered' && shouldShowPlanCard(state);
+    state.owedLifeArc?.stage !== 'quest_offered' && shouldShowPlanCard(state, delegatedSession);
   const pauseLabel =
     state.pauseReason === 'raid'
       ? `PAUSED · ${state.pauseDetail ?? 'Threat Detected'}`
@@ -4172,8 +4190,24 @@ export function App() {
                 className="col-span-2 min-h-[48px] px-3 rounded-xl rim-btn-brass flex items-center justify-center gap-2 text-xs font-bold"
               >
                 <ScrollText className="w-4 h-4 shrink-0" />
-                <span>Story Card</span>
+                <span>Story &amp; Saga Card</span>
               </button>
+              {canOfferHearthside(state).allowed && (
+                <button
+                  type="button"
+                  data-testid="more-hearthside-btn"
+                  onClick={() => {
+                    sound.unlock();
+                    sound.play('click');
+                    setMoreOpen(false);
+                    setHearthsideOpen(true);
+                  }}
+                  className="col-span-2 min-h-[44px] px-3 rounded-xl rim-btn-steel flex items-center justify-center gap-2 text-xs font-semibold text-[#D4E0E0]"
+                >
+                  <Sparkles className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                  <span>Hearthside Decor Preview (Cosmetic Only)</span>
+                </button>
+              )}
             </div>
 
             {/* Synced Primary Objective Summary (matches Home, HUD & Guide) */}
@@ -4381,6 +4415,27 @@ export function App() {
                   </span>
                 </button>
               ))}
+              {canOfferHearthside(state).allowed && (
+                <button
+                  type="button"
+                  data-testid="settings-hearthside-btn"
+                  onClick={() => {
+                    sound.unlock();
+                    sound.play('click');
+                    setSettingsOpen(false);
+                    setHearthsideOpen(true);
+                  }}
+                  className="w-full min-h-[44px] flex items-center justify-between gap-2 bg-[#11191C]/70 rounded-xl px-3 py-2 text-left border border-white/10 hover:border-[#E8AD55]/45"
+                >
+                  <span className="font-semibold flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <span>Hearthside Decor Preview</span>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[#26363B] text-[#AEC0C1]">
+                    Cosmetic
+                  </span>
+                </button>
+              )}
             </div>
             </>}
           </div>
@@ -4499,6 +4554,20 @@ export function App() {
       {storyCardOpen && (
         <Suspense fallback={MODAL_LOADING_FALLBACK}>
           <StoryCardModal state={state} onClose={() => setStoryCardOpen(false)} />
+        </Suspense>
+      )}
+
+      {/* OPTIONAL COSMETIC HEARTHSIDE PREVIEW MODAL (LAZY-LOADED, ETHICAL GUARD GATED) */}
+      {hearthsideOpen && (
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <HearthsidePreviewModal
+            state={state}
+            onClose={() => setHearthsideOpen(false)}
+            onVisualsChange={() => {
+              performSave(true);
+              forceUiSync();
+            }}
+          />
         </Suspense>
       )}
 

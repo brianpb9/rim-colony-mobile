@@ -9,7 +9,7 @@ import {
   type Dish,
   type Ingredient,
 } from '../recipes';
-import type { GameState, Pawn, Thought } from '../types';
+import type { GameState, Pawn, Thought, Tile } from '../types';
 
 // ============================================================================
 // RF-292: Nutrition, Long-Term Adequacy, Diet Variety & Measured Substitution
@@ -186,147 +186,147 @@ export const INGREDIENT_NUTRIENT_GROUP: Record<Ingredient, NutrientGroup> = {
 export const DISH_NUTRITION_PROFILES: Record<Dish, DishNutritionProfile> = {
   standard: {
     dish: 'standard',
-    label: recipes.standard.name,
+    label: 'Everyday meal',
     satiety: 72,
     nutrients: { protein: 7, grain: 16, greens: 4, herbal: 0 },
     recoveryBonus: 0,
-    baseMood: recipes.standard.mood,
-    comfort: recipes.standard.comfort,
+    baseMood: 0,
+    comfort: 0,
   },
   riceBowl: {
     dish: 'riceBowl',
-    label: recipes.riceBowl.name,
+    label: 'Hearth rice bowl',
     satiety: 74,
     nutrients: { protein: 6, grain: 28, greens: 6, herbal: 4 },
     recoveryBonus: 0.04,
-    baseMood: recipes.riceBowl.mood,
-    comfort: recipes.riceBowl.comfort,
+    baseMood: 2,
+    comfort: 4,
   },
   berryCakes: {
     dish: 'berryCakes',
-    label: recipes.berryCakes.name,
+    label: 'Berry griddlecakes',
     satiety: 70,
     nutrients: { protein: 5, grain: 20, greens: 24, herbal: 6 },
     recoveryBonus: 0.05,
-    baseMood: recipes.berryCakes.mood,
-    comfort: recipes.berryCakes.comfort,
+    baseMood: 4,
+    comfort: 0,
   },
   stew: {
     dish: 'stew',
-    label: recipes.stew.name,
+    label: 'Hunter’s stew',
     satiety: 88,
     nutrients: { protein: 30, grain: 18, greens: 8, herbal: 8 },
     recoveryBonus: 0.16,
-    baseMood: recipes.stew.mood,
-    comfort: recipes.stew.comfort,
+    baseMood: 2,
+    comfort: 0,
   },
   porridge: {
     dish: 'porridge',
-    label: recipes.porridge.name,
+    label: 'Ember porridge',
     satiety: 75,
     nutrients: { protein: 10, grain: 24, greens: 20, herbal: 26 },
     recoveryBonus: 0.24,
-    baseMood: recipes.porridge.mood,
-    comfort: recipes.porridge.comfort,
+    baseMood: 1,
+    comfort: 3,
   },
   soup: {
     dish: 'soup',
-    label: recipes.soup.name,
+    label: 'Bean pot',
     satiety: 80,
     nutrients: { protein: 24, grain: 12, greens: 12, herbal: 10 },
     recoveryBonus: 0.12,
-    baseMood: recipes.soup.mood,
-    comfort: recipes.soup.comfort,
+    baseMood: 2,
+    comfort: 2,
   },
   baked: {
     dish: 'baked',
-    label: recipes.baked.name,
+    label: 'Ash-baked potato',
     satiety: 84,
     nutrients: { protein: 5, grain: 26, greens: 6, herbal: 0 },
     recoveryBonus: 0,
-    baseMood: recipes.baked.mood,
-    comfort: recipes.baked.comfort,
+    baseMood: 1,
+    comfort: 1,
   },
   cakes: {
     dish: 'cakes',
-    label: recipes.cakes.name,
+    label: 'Maize cakes',
     satiety: 76,
     nutrients: { protein: 5, grain: 25, greens: 5, herbal: 0 },
     recoveryBonus: 0,
-    baseMood: recipes.cakes.mood,
-    comfort: recipes.cakes.comfort,
+    baseMood: 3,
+    comfort: 0,
   },
   flatbread: {
     dish: 'flatbread',
-    label: recipes.flatbread.name,
+    label: 'Skillet flatbread',
     satiety: 79,
     nutrients: { protein: 7, grain: 28, greens: 4, herbal: 2 },
     recoveryBonus: 0.02,
-    baseMood: recipes.flatbread.mood,
-    comfort: recipes.flatbread.comfort,
+    baseMood: 2,
+    comfort: 1,
   },
   broth: {
     dish: 'broth',
-    label: recipes.broth.name,
+    label: 'Barley broth',
     satiety: 68,
     nutrients: { protein: 12, grain: 18, greens: 12, herbal: 24 },
     recoveryBonus: 0.22,
-    baseMood: recipes.broth.mood,
-    comfort: recipes.broth.comfort,
+    baseMood: 1,
+    comfort: 4,
   },
   roast: {
     dish: 'roast',
-    label: recipes.roast.name,
+    label: 'Roast squash',
     satiety: 78,
     nutrients: { protein: 6, grain: 14, greens: 28, herbal: 8 },
     recoveryBonus: 0.08,
-    baseMood: recipes.roast.mood,
-    comfort: recipes.roast.comfort,
+    baseMood: 2,
+    comfort: 3,
   },
   mash: {
     dish: 'mash',
-    label: recipes.mash.name,
+    label: 'Honeyroot mash',
     satiety: 80,
     nutrients: { protein: 6, grain: 22, greens: 16, herbal: 4 },
     recoveryBonus: 0.05,
-    baseMood: recipes.mash.mood,
-    comfort: recipes.mash.comfort,
+    baseMood: 3,
+    comfort: 1,
   },
   chili: {
     dish: 'chili',
-    label: recipes.chili.name,
+    label: 'Red valley chili',
     satiety: 90,
     nutrients: { protein: 30, grain: 12, greens: 22, herbal: 12 },
     recoveryBonus: 0.18,
-    baseMood: recipes.chili.mood,
-    comfort: recipes.chili.comfort,
+    baseMood: 5,
+    comfort: 3,
   },
   skewer: {
     dish: 'skewer',
-    label: recipes.skewer.name,
+    label: 'Fireside skewers',
     satiety: 85,
     nutrients: { protein: 32, grain: 6, greens: 16, herbal: 4 },
     recoveryBonus: 0.12,
-    baseMood: recipes.skewer.mood,
-    comfort: recipes.skewer.comfort,
+    baseMood: 4,
+    comfort: 1,
   },
   venison: {
     dish: 'venison',
-    label: recipes.venison.name,
+    label: 'Peppered roast',
     satiety: 84,
     nutrients: { protein: 34, grain: 4, greens: 4, herbal: 2 },
     recoveryBonus: 0.14,
-    baseMood: recipes.venison.mood,
-    comfort: recipes.venison.comfort,
+    baseMood: 1,
+    comfort: 0,
   },
   feast: {
     dish: 'feast',
-    label: recipes.feast.name,
+    label: 'Harvest feast',
     satiety: 95,
     nutrients: { protein: 30, grain: 26, greens: 28, herbal: 18 },
     recoveryBonus: 0.25,
-    baseMood: recipes.feast.mood,
-    comfort: recipes.feast.comfort,
+    baseMood: 7,
+    comfort: 5,
   },
 };
 
@@ -1364,4 +1364,174 @@ export function restoreNutritionState(state: GameState, raw: unknown): Nutrition
   const restored = deserializeNutritionState(raw);
   stateNutritionLedgers.set(state, restored);
   return restored;
+}
+
+// ============================================================================
+// Wave 8: Kitchen Cleanliness Food-Poisoning Threshold & Stale-Ingredient Rescue
+// ============================================================================
+
+export interface KitchenCleanlinessEval {
+  cleanliness: number; // 0..1
+  foodPoisonRisk: number; // 0..0.35
+  cleanFloorTiles: number;
+  shelfCount: number;
+  filthTotal: number;
+  label: 'Sterile' | 'Clean' | 'Dusty' | 'Unsanitary';
+}
+
+/**
+ * Evaluate kitchen cleanliness around a stove/campfire tile (radius 3).
+ * Cleanliness < 0.45 raises food poisoning risk; stone floors & shelves improve hygiene.
+ */
+export function evaluateKitchenCleanliness(
+  state: GameState,
+  kitchenTile?: Tile
+): KitchenCleanlinessEval {
+  let center = kitchenTile;
+  if (!center) {
+    for (const row of state.tiles) {
+      for (const t of row) {
+        if (t.structure?.type === 'stove' || t.structure?.type === 'campfire') {
+          center = t;
+          if (t.structure.type === 'stove') break;
+        }
+      }
+      if (center?.structure?.type === 'stove') break;
+    }
+  }
+  if (!center) {
+    return {
+      cleanliness: 0.7,
+      foodPoisonRisk: 0,
+      cleanFloorTiles: 0,
+      shelfCount: 0,
+      filthTotal: 0,
+      label: 'Clean',
+    };
+  }
+
+  let filthTotal = 0;
+  let cleanFloorTiles = 0;
+  let shelfCount = 0;
+  let sampleCount = 0;
+  const minY = Math.max(0, center.y - 2);
+  const maxY = Math.min(state.height - 1, center.y + 2);
+  const minX = Math.max(0, center.x - 2);
+  const maxX = Math.min(state.width - 1, center.x + 2);
+  for (let y = minY; y <= maxY; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = minX; x <= maxX; x++) {
+      const t = row[x];
+      if (!t) continue;
+      sampleCount++;
+      filthTotal += Math.max(0, t.filth ?? 0);
+      if (t.terrain === 'stone_floor' || t.terrain === 'wood_floor') cleanFloorTiles++;
+      if (t.structure?.type === 'shelf') shelfCount++;
+    }
+  }
+
+  const avgFilth = sampleCount > 0 ? filthTotal / sampleCount : 0;
+  const floorBonus = Math.min(0.2, cleanFloorTiles * 0.02);
+  const shelfBonus = Math.min(0.1, shelfCount * 0.04);
+  const cleanliness = Number(clamp(0.74 + floorBonus + shelfBonus - avgFilth * 0.18, 0.05, 1.0).toFixed(2));
+  const foodPoisonRisk =
+    cleanliness < 0.45
+      ? Number(clamp((0.45 - cleanliness) * 0.65, 0.03, 0.35).toFixed(3))
+      : 0;
+  const label: KitchenCleanlinessEval['label'] =
+    cleanliness >= 0.85 ? 'Sterile' : cleanliness >= 0.6 ? 'Clean' : cleanliness >= 0.45 ? 'Dusty' : 'Unsanitary';
+
+  return {
+    cleanliness,
+    foodPoisonRisk,
+    cleanFloorTiles,
+    shelfCount,
+    filthTotal: Number(filthTotal.toFixed(1)),
+    label,
+  };
+}
+
+export interface StaleIngredientRescuePlan {
+  needed: boolean;
+  perishableIngredients: Ingredient[];
+  recommendedDish: Dish | null;
+  reason: string;
+}
+
+const PERISHABLE_INGREDIENTS: readonly Ingredient[] = ['meat', 'berries', 'tomato', 'squash'];
+
+/**
+ * Project Zomboid-style stale-ingredient rescue: when warm weather/storage puts
+ * perishable pantry ingredients at spoilage risk, recommends cooking them into
+ * stews, chili, skewers, or berry cakes before they spoil.
+ */
+export function planStaleIngredientRescue(state: GameState): StaleIngredientRescuePlan {
+  const goods = pantry(state);
+  const perishables = PERISHABLE_INGREDIENTS.filter((ing) => goods[ing] > 0);
+  if (perishables.length === 0) {
+    return {
+      needed: false,
+      perishableIngredients: [],
+      recommendedDish: null,
+      reason: 'No perishable pantry ingredients at immediate risk.',
+    };
+  }
+  const rescueCandidates: Dish[] = ['feast', 'chili', 'stew', 'skewer', 'berryCakes', 'roast', 'venison'];
+  for (const dish of rescueCandidates) {
+    const plan = planRecipeSubstitution(state, dish, { allowSubstitution: true });
+    if (plan.feasible) {
+      return {
+        needed: true,
+        perishableIngredients: perishables,
+        recommendedDish: dish,
+        reason: `Rescue perishable ${perishables.join('/')} into ${recipes[dish].name} before spoilage.`,
+      };
+    }
+  }
+  return {
+    needed: false,
+    perishableIngredients: perishables,
+    recommendedDish: null,
+    reason: 'Perishable items present but insufficient stock for a rescue batch.',
+  };
+}
+
+/**
+ * Quietly record a served dish into the colonist's long-term nutrient ledger without
+ * double-adding satiety or thoughts (safe to invoke alongside recipes.ts servedDish).
+ */
+export function recordServedNutritionQuiet(state: GameState, pawn: Pawn, dish: Dish): void {
+  if (pawn.dead || pawn.faction !== 'colony') return;
+  const profile = DISH_NUTRITION_PROFILES[dish] ?? DISH_NUTRITION_PROFILES.standard;
+  const record = getColonistNutrition(state, pawn.id);
+  const nutrientsGained: Record<NutrientGroup, number> = {
+    protein: 0,
+    grain: 0,
+    greens: 0,
+    herbal: 0,
+  };
+  for (const group of NUTRIENT_GROUPS) {
+    const before = record.levels[group];
+    const after = clamp(before + profile.nutrients[group], 0, 100);
+    record.levels[group] = Number(after.toFixed(2));
+    nutrientsGained[group] = Number((after - before).toFixed(2));
+  }
+  if (profile.recoveryBonus > 0 && isPawnInjuredOrIll(pawn)) {
+    record.recoveryBoostHours = Math.max(record.recoveryBoostHours, 12);
+    record.recoveryBoostStrength = Math.max(record.recoveryBoostStrength, profile.recoveryBonus);
+  }
+  record.history.push({
+    day: state.day,
+    hour: Math.floor(state.hour),
+    dish,
+    substituted: false,
+    fortified: false,
+    satietyGained: 0,
+    nutrientsGained,
+    recoveryBonus: profile.recoveryBonus,
+  });
+  if (record.history.length > MAX_HISTORY_PER_PAWN) {
+    record.history.splice(0, record.history.length - MAX_HISTORY_PER_PAWN);
+  }
 }

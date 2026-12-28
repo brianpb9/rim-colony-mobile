@@ -9,7 +9,7 @@ import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
 import { ColonyIndex, getColonyIndex } from './colonyIndex';
-import { getColonyPower, getDragTiles } from './engine';
+import { getAmbientTemperature, getColonyPower, getDragTiles } from './engine';
 import { ActiveTool, FirstLightState, GameState, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -282,7 +282,10 @@ function isDoorOrHubTile(t: Tile | undefined): number {
     st === 'stove' ||
     st === 'shelf' ||
     st === 'research_bench' ||
-    st === 'horseshoe_pin'
+    st === 'horseshoe_pin' ||
+    st === 'tavern_bar' ||
+    st === 'hearth_cafe' ||
+    st === 'game_hall'
   ) {
     return 1;
   }
@@ -701,6 +704,24 @@ function drawFilth(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: nu
 // Natural Objects & Handcrafted 2.5D Biome Flora & Faceted Landmarks
 // ============================================================================
 
+/**
+ * Deterministic, NaN-safe wind sway offset for stylized 2.5D frontier trees.
+ */
+export function computeTreeWindSway(
+  x: number,
+  y: number,
+  timeSec: number,
+  reducedMotion = false,
+  amplitude = 1.65
+): number {
+  if (reducedMotion) return 0;
+  const tx = Number.isFinite(x) ? x : 0;
+  const ty = Number.isFinite(y) ? y : 0;
+  const t = Number.isFinite(timeSec) ? timeSec : 0;
+  const amp = Number.isFinite(amplitude) ? amplitude : 1.65;
+  return Math.sin(t + tx * 0.7 + ty * 1.1) * amp;
+}
+
 function drawNatural(
   ctx: CanvasRenderingContext2D,
   state: GameState,
@@ -793,15 +814,18 @@ function drawNatural(
   }
 
   if (tile.natural === 'tree') {
-    const sway =
-      reducedMotion || lowPerf
-        ? 0
-        : Math.sin(animTime * 1.45 + tile.x * 0.9 + tile.y * 0.7) * 1.65;
+    const sway = lowPerf
+      ? 0
+      : computeTreeWindSway(tile.x, tile.y, animTime, reducedMotion, 1.65);
 
-    // Grounded elliptical drop shadow offset bottom-right
-    ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+    // Soft double-layered grounded contact shadow (canopy drop + darker trunk AO disc)
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.24)';
     ctx.beginPath();
-    ctx.ellipse(cx + 5, cy + 11.5, 14.5, 7.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + 5 + sway * 0.22, cy + 11.5, 14.8, 7.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(8, 13, 16, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(cx + 0.5, cy + 12.2, 7.2, 3.4, 0, 0, Math.PI * 2);
     ctx.fill();
 
     if (state.biome === 'desert') {
@@ -1227,6 +1251,41 @@ function drawRisingSmokeWisps(
       : `rgba(203, 213, 225, ${alpha.toFixed(2)})`;
     ctx.beginPath();
     ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/**
+ * Gentle rising ember sparks for active campfires, stoves, and forges (zero heap allocations).
+ */
+function drawEmberSparks(
+  ctx: CanvasRenderingContext2D,
+  baseX: number,
+  baseY: number,
+  animTime: number,
+  seed: number,
+  mode: 'hearth' | 'forge' | 'kitchen',
+  lowPerf: boolean,
+  reducedMotion: boolean
+) {
+  if (lowPerf || reducedMotion) return;
+  const count = mode === 'kitchen' ? 2 : 3;
+  const riseH = mode === 'forge' ? 20 : mode === 'hearth' ? 17 : 12;
+  const speed = mode === 'forge' ? 0.95 : mode === 'hearth' ? 0.72 : 0.6;
+  for (let i = 0; i < count; i++) {
+    const phase = (animTime * speed + seed * 4.7 + i * (1 / count)) % 1;
+    const weave = Math.sin(phase * Math.PI * 3.1 + seed * 7 + i * 2.3) * (2.4 + phase * 3.6);
+    const ex = baseX + weave;
+    const ey = baseY - phase * riseH;
+    const alpha = Math.sin(phase * Math.PI) * (mode === 'kitchen' ? 0.62 : 0.9);
+    if (alpha <= 0.05) continue;
+    const r = (mode === 'forge' ? 1.45 : 1.2) * (1 - phase * 0.45);
+    ctx.fillStyle =
+      phase < 0.42
+        ? `rgba(254, 240, 138, ${alpha.toFixed(2)})`
+        : `rgba(251, 146, 60, ${(alpha * 0.88).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(ex, ey, r, 0, Math.PI * 2);
     ctx.fill();
   }
 }
@@ -1679,6 +1738,184 @@ function drawStructure(
       ctx.arc(cx, cy + 4, 6, Math.PI * 0.2, Math.PI * 1.8);
       ctx.stroke();
       break;
+    case 'tavern_bar': {
+      // Frontier Timber Bar Counter + Warm Amber Lantern Glow + Frothy Mugs & Stools
+      const barPulse = reducedMotion ? 0.9 : 0.78 + Math.sin(animTime * 4.5 + tile.x * 1.3) * 0.16;
+      drawBuildingShadow(ctx, px + 2.5, py + 6.5, TILE_SIZE - 5, TILE_SIZE - 13, 4);
+      // Two tucked barstools along the front edge
+      ctx.fillStyle = '#5c2d0e';
+      ctx.strokeStyle = '#291205';
+      ctx.lineWidth = 1;
+      for (const sx of [px + 11, px + 29]) {
+        ctx.beginPath();
+        ctx.arc(sx, py + TILE_SIZE - 5.5, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#9a5824';
+        ctx.beginPath();
+        ctx.arc(sx, py + TILE_SIZE - 5.8, 2.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#5c2d0e';
+      }
+      // Polished mahogany/walnut bar counter body
+      ctx.fillStyle = '#7c3f14';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 7, TILE_SIZE - 6, TILE_SIZE - 17, 4);
+      ctx.fill();
+      // Warm amber counter sheen & front brass rail
+      ctx.fillStyle = 'rgba(253, 224, 71, 0.22)';
+      ctx.fillRect(px + 5, py + 8.2, TILE_SIZE - 10, 2.5);
+      ctx.fillStyle = '#d99a3a';
+      ctx.fillRect(px + 5, py + TILE_SIZE - 11.5, TILE_SIZE - 10, 1.8);
+      ctx.strokeStyle = '#3b1d07';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 7, TILE_SIZE - 6, TILE_SIZE - 17, 4);
+      ctx.stroke();
+      // Row of amber bottle & frothy ale mugs on the bar top
+      ctx.fillStyle = '#15803d';
+      ctx.fillRect(px + 7.5, py + 11.5, 3, 6.5);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(px + 13.5, py + 13, 4.5, 5.5);
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(px + 13.5, py + 11.8, 4.5, 1.8);
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(px + 20.5, py + 13.5, 4.2, 5);
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(px + 20.5, py + 12.2, 4.2, 1.7);
+      // Warm glowing amber tavern lantern on the right counter corner
+      ctx.fillStyle = `rgba(251, 191, 36, ${(0.32 * barPulse).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(px + 31, py + 14.5, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(px + 31, py + 14.5, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      break;
+    }
+    case 'hearth_cafe': {
+      // Brick Hearth Oven + Warm Cafe Counter + Striped Awning & Rising Coffee Steam
+      const cafePulse = reducedMotion ? 0.88 : 0.76 + Math.sin(animTime * 5.2 + tile.y * 1.7) * 0.18;
+      drawBuildingShadow(ctx, px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+      // Brick hearth baking oven body (top/back half)
+      ctx.fillStyle = '#9a3412';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 4.5, TILE_SIZE - 6, 15, 3.5);
+      ctx.fill();
+      // Subtle terracotta mortar courses
+      ctx.strokeStyle = 'rgba(67, 20, 7, 0.45)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(px + 4, py + 10);
+      ctx.lineTo(px + TILE_SIZE - 4, py + 10);
+      ctx.moveTo(px + 14, py + 5);
+      ctx.lineTo(px + 14, py + 10);
+      ctx.moveTo(px + 26, py + 5);
+      ctx.lineTo(px + 26, py + 10);
+      ctx.stroke();
+      // Glowing hearth firebox arch
+      ctx.fillStyle = `rgba(251, 146, 60, ${(0.88 * cafePulse).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(cx, py + 15.5, 5.2, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(cx, py + 15.5, 2.6, Math.PI, 0);
+      ctx.fill();
+      // Striped warm canvas cafe awning lip along top edge
+      for (let i = 0; i < 6; i++) {
+        ctx.fillStyle = i % 2 === 0 ? '#dc2626' : '#fef3c7';
+        ctx.fillRect(px + 4 + i * 5.3, py + 4.5, 5.3, 3.4);
+      }
+      // Timber cafe serving counter (front half)
+      ctx.fillStyle = '#b4692c';
+      ctx.beginPath();
+      ctx.roundRect(px + 3.5, py + 19, TILE_SIZE - 7, 15, 3.5);
+      ctx.fill();
+      ctx.strokeStyle = '#431407';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      // Ceramic steaming cups & pastry tray on counter
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(px + 12.5, py + 26, 3.0, 0, Math.PI * 2);
+      ctx.arc(px + 27.5, py + 26, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#78350f';
+      ctx.beginPath();
+      ctx.arc(px + 12.5, py + 26, 1.7, 0, Math.PI * 2);
+      ctx.arc(px + 27.5, py + 26, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.roundRect(px + 17.5, py + 23.2, 5.5, 5.6, 1.5);
+      ctx.fill();
+      // Gentle cafe steam wisps
+      const cafeSeed = tileHash(tile.x, tile.y) + 0.63;
+      drawRisingSmokeWisps(ctx, px + 12.5, py + 22, animTime * 0.85, cafeSeed, true, lowPerf, reducedMotion);
+      break;
+    }
+    case 'game_hall': {
+      // Carved Recreation Chess & Music Table + Stools + Warm Candle
+      drawBuildingShadow(ctx, px + 4, py + 6.5, TILE_SIZE - 8, TILE_SIZE - 13, 4);
+      // Four carved stools tucked around the sides
+      ctx.fillStyle = '#581c87';
+      ctx.strokeStyle = '#2e1065';
+      ctx.lineWidth = 0.9;
+      for (const [sx, sy] of [
+        [px + 12, py + 4.2],
+        [px + 28, py + 4.2],
+        [px + 12, py + TILE_SIZE - 4.2],
+        [px + 28, py + TILE_SIZE - 4.2],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      // Rich carved plum-mahogany recreation table
+      ctx.fillStyle = '#5b2a4a';
+      ctx.beginPath();
+      ctx.roundRect(px + 4, py + 7.5, TILE_SIZE - 8, TILE_SIZE - 15, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#271022';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      // Inlaid 4x4 checkered strategy board on left side
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          ctx.fillStyle = (r + c) % 2 === 0 ? '#fef3c7' : '#3b1d07';
+          ctx.fillRect(px + 7.5 + c * 3.4, py + 13.2 + r * 3.4, 3.4, 3.4);
+        }
+      }
+      // Miniature brass lute / music sheet & warm table candle on right side
+      ctx.fillStyle = '#fef9c3';
+      ctx.fillRect(px + 23.5, py + 13.5, 7.5, 6.2);
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(px + 24.8, py + 15.5);
+      ctx.lineTo(px + 29.8, py + 15.5);
+      ctx.moveTo(px + 24.8, py + 17.6);
+      ctx.lineTo(px + 29.8, py + 17.6);
+      ctx.stroke();
+      // Carved lute body & neck
+      ctx.fillStyle = '#d97706';
+      ctx.beginPath();
+      ctx.ellipse(px + 26.5, py + 24, 3.4, 2.4, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(px + 28.8, py + 22.8);
+      ctx.lineTo(px + 33.2, py + 20.5);
+      ctx.stroke();
+      break;
+    }
     case 'solar_panel': {
       drawBuildingShadow(ctx, px + 3, py + 4, TILE_SIZE - 6, TILE_SIZE - 7, 3);
       // Chamfered brushed aluminum frame
@@ -2221,12 +2458,23 @@ function drawStructure(
       ctx.beginPath();
       ctx.arc(cx, cy + 0.5, 2.3, 0, Math.PI * 2);
       ctx.fill();
-      // Rising translucent hearth smoke wisps
-      drawRisingSmokeWisps(ctx, cx, cy - 11, animTime, tileHash(tile.x, tile.y), false, lowPerf, reducedMotion);
+      // Rising translucent hearth smoke wisps & floating ember sparks
+      const hearthSeed = tileHash(tile.x, tile.y);
+      drawRisingSmokeWisps(ctx, cx, cy - 11, animTime, hearthSeed, false, lowPerf, reducedMotion);
+      drawEmberSparks(ctx, cx, cy - 5, animTime, hearthSeed + 0.17, 'hearth', lowPerf, reducedMotion);
       break;
     }
     case 'stove': {
-      // Cast-iron Frontier Kitchen Range + Simmering Pot + Glowing Burners + Steam/Smoke Wisps
+      // Cast-iron Frontier Kitchen Range + Simmering Pot + Glowing Burners + Steam/Smoke Wisps & Embers
+      const stoveInUse = state.pawns.some(
+        (p) =>
+          !p.dead &&
+          !p.downed &&
+          p.job.type === 'cook' &&
+          p.job.targetX === tile.x &&
+          p.job.targetY === tile.y
+      );
+      const stoveWarm = powered || stoveInUse;
       drawBuildingShadow(ctx, px + 3, py + 5, TILE_SIZE - 6, TILE_SIZE - 9, 4);
       ctx.fillStyle = '#293548';
       ctx.strokeStyle = '#0f172a';
@@ -2244,8 +2492,8 @@ function drawStructure(
       ctx.fillStyle = '#d4a353';
       ctx.fillRect(px + 10, py + TILE_SIZE - 8.2, TILE_SIZE - 20, 2);
       // Twin glowing hearth burners
-      const glow = powered ? (reducedMotion ? 1 : 0.8 + Math.sin(animTime * 9 + tile.x) * 0.2) : 0;
-      ctx.fillStyle = powered ? `rgba(249, 115, 22, ${glow.toFixed(2)})` : '#334155';
+      const glow = stoveWarm ? (reducedMotion ? 1 : 0.8 + Math.sin(animTime * 9 + tile.x) * 0.2) : 0;
+      ctx.fillStyle = stoveWarm ? `rgba(249, 115, 22, ${glow.toFixed(2)})` : '#334155';
       ctx.beginPath();
       ctx.arc(px + 13, cy - 0.5, 5, 0, Math.PI * 2);
       ctx.arc(px + 27, cy - 0.5, 4.6, 0, Math.PI * 2);
@@ -2255,7 +2503,7 @@ function drawStructure(
       ctx.beginPath();
       ctx.arc(px + 13, cy - 0.5, 4.1, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = powered ? '#d97706' : '#475569';
+      ctx.fillStyle = stoveWarm ? '#d97706' : '#475569';
       ctx.beginPath();
       ctx.arc(px + 13, cy - 0.5, 2.7, 0, Math.PI * 2);
       ctx.fill();
@@ -2270,14 +2518,54 @@ function drawStructure(
       ctx.moveTo(px + 29.5, cy + 2);
       ctx.lineTo(px + 33, cy + 5.5);
       ctx.stroke();
-      // Gentle rising kitchen steam wisps when powered
-      if (powered) {
-        drawRisingSmokeWisps(ctx, px + 13, cy - 5, animTime, tileHash(tile.x, tile.y) + 0.3, true, lowPerf, reducedMotion);
+      // Gentle rising kitchen steam wisps & subtle firebox ember sparks when active
+      if (stoveWarm) {
+        const stoveSeed = tileHash(tile.x, tile.y) + 0.3;
+        drawRisingSmokeWisps(ctx, px + 13, cy - 5, animTime, stoveSeed, true, lowPerf, reducedMotion);
+        drawEmberSparks(ctx, px + 27, cy - 3, animTime, stoveSeed + 0.41, 'kitchen', lowPerf, reducedMotion);
       }
       break;
     }
-    case 'mill': case 'sewing_table': case 'loom': case 'irrigator': case 'herb_bench': case 'forge':
-      drawWorkshop(ctx,s.type,px,py);break;
+    case 'forge': {
+      drawWorkshop(ctx, s.type, px, py);
+      const forgeSeed = tileHash(tile.x, tile.y) + 0.52;
+      const pulse = reducedMotion ? 0.85 : 0.72 + Math.sin(animTime * 8.5 + tile.x * 1.9) * 0.24;
+      // Warm breathing hearth core glow on forge opening
+      ctx.fillStyle = `rgba(251, 146, 60, ${(0.28 * pulse).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(px + 14, py + 24, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      // Rising chimney smoke wisps & bright anvil/forge ember sparks
+      drawRisingSmokeWisps(ctx, px + 13, py + 2, animTime, forgeSeed, false, lowPerf, reducedMotion);
+      drawEmberSparks(ctx, px + 14, py + 17, animTime, forgeSeed + 0.23, 'forge', lowPerf, reducedMotion);
+      break;
+    }
+    case 'mill': {
+      drawWorkshop(ctx, s.type, px, py);
+      const millSeed = tileHash(tile.x, tile.y) + 0.71;
+      // Subtle animated stone-mill handle shimmer & warm pale flour-dust wisps
+      if (!lowPerf && !reducedMotion) {
+        const crankAngle = animTime * 1.9 + millSeed * 6.28;
+        const hx = px + 16 + Math.cos(crankAngle) * 7.5;
+        const hy = py + 17 + Math.sin(crankAngle) * 7.5;
+        ctx.strokeStyle = 'rgba(254, 243, 199, 0.65)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(px + 16, py + 17);
+        ctx.lineTo(hx, hy);
+        ctx.stroke();
+        ctx.fillStyle = '#fde68a';
+        ctx.beginPath();
+        ctx.arc(hx, hy, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawRisingSmokeWisps(ctx, px + 16, py + 10, animTime * 0.8, millSeed, true, lowPerf, reducedMotion);
+      drawEmberSparks(ctx, px + 26, py + 18, animTime * 0.75, millSeed + 0.19, 'kitchen', lowPerf, reducedMotion);
+      break;
+    }
+    case 'sewing_table': case 'loom': case 'irrigator': case 'herb_bench':
+      drawWorkshop(ctx, s.type, px, py);
+      break;
     case 'research_bench': {
       // Handcrafted Frontier Research Workbench + Glowing Blueprint Parchment + Warm Brass Desk Lamp
       drawBuildingShadow(ctx, px + 3, py + 5, TILE_SIZE - 6, TILE_SIZE - 9, 4.5);
@@ -2519,27 +2807,65 @@ function drawStructure(
 }
 
 // ============================================================================
-// 4-Stage Construction Blueprints & Designations
+// Progressive 3-Stage Construction Blueprints (0-33% / 33-70% / 70-100%)
 // ============================================================================
+
+export type ConstructionVisualStage = 'foundation' | 'framing' | 'finishing';
+
+export interface ConstructionStageInfo {
+  ratio: number;
+  stage: ConstructionVisualStage;
+  stageIndex: 1 | 2 | 3;
+  label: string;
+}
+
+/**
+ * Maps blueprint progress into deterministic 3-stage visual construction milestones:
+ * - 0–33%: foundation stakes & string outline
+ * - 33–70%: timber or stone framing
+ * - 70–100%: near-finished rising structure
+ */
+export function computeConstructionStage(
+  progress: number,
+  workRequired: number
+): ConstructionStageInfo {
+  const safeProg = Number.isFinite(progress) ? progress : 0;
+  const safeReq = Number.isFinite(workRequired) && workRequired > 0 ? workRequired : 1;
+  const ratio = Math.max(0, Math.min(1, safeProg / safeReq));
+  if (ratio < 0.33) {
+    return { ratio, stage: 'foundation', stageIndex: 1, label: 'Foundation' };
+  }
+  if (ratio < 0.7) {
+    return { ratio, stage: 'framing', stageIndex: 2, label: 'Framing' };
+  }
+  return { ratio, stage: 'finishing', stageIndex: 3, label: 'Finishing' };
+}
 
 function drawBlueprint(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py: number) {
   const bp = tile.blueprint;
   if (!bp) return;
   const def = STRUCTURES[bp.structure];
-  const pct = bp.workRequired > 0 ? Math.max(0, Math.min(1, bp.progress / bp.workRequired)) : 0;
+  const stageInfo = computeConstructionStage(bp.progress, bp.workRequired);
+  const pct = stageInfo.ratio;
+  const isStoneStructure =
+    bp.structure === 'stone_wall' ||
+    bp.structure === 'stone_floor' ||
+    bp.structure === 'forge' ||
+    bp.structure === 'mill' ||
+    bp.structure === 'grave';
 
-  // Stage 1 (0–25%): Corner survey stakes & blueprint string line
-  if (pct < 0.25) {
+  // Stage 1 (0–33%): Foundation stakes & blueprint string outline
+  if (stageInfo.stage === 'foundation') {
     ctx.fillStyle = pct > 0 ? 'rgba(212, 163, 83, 0.16)' : 'rgba(56, 189, 248, 0.16)';
     ctx.fillRect(px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 6);
 
-    ctx.strokeStyle = pct > 0 ? 'rgba(245, 166, 66, 0.8)' : 'rgba(56, 189, 248, 0.8)';
+    ctx.strokeStyle = pct > 0 ? 'rgba(245, 166, 66, 0.82)' : 'rgba(56, 189, 248, 0.82)';
     ctx.setLineDash([4, 3]);
     ctx.lineWidth = 1.3;
     ctx.strokeRect(px + 4, py + 4, TILE_SIZE - 8, TILE_SIZE - 8);
     ctx.setLineDash([]);
 
-    // 4 Corner survey stakes
+    // 4 Corner survey stakes + dug footing pads
     const stakeCoords = [
       [px + 4, py + 4],
       [px + TILE_SIZE - 7, py + 4],
@@ -2547,84 +2873,121 @@ function drawBlueprint(ctx: CanvasRenderingContext2D, tile: Tile, px: number, py
       [px + TILE_SIZE - 7, py + TILE_SIZE - 7],
     ];
     for (const [sx, sy] of stakeCoords) {
+      ctx.fillStyle = 'rgba(42, 30, 18, 0.35)';
+      ctx.beginPath();
+      ctx.arc(sx + 1.6, sy + 3.4, 2.8, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = '#92400e';
-      ctx.fillRect(sx, sy, 3.2, 4.2);
+      ctx.fillRect(sx, sy, 3.2, 4.4);
       ctx.fillStyle = '#f5a642';
       ctx.fillRect(sx, sy, 3.2, 1.5);
     }
 
     // Subtle foundation chalk marks once work has begun (>0%)
     if (pct > 0) {
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.35)';
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.38)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(px + 9, py + 9);
       ctx.lineTo(px + TILE_SIZE - 9, py + TILE_SIZE - 9);
+      ctx.moveTo(px + TILE_SIZE - 9, py + 9);
+      ctx.lineTo(px + 9, py + TILE_SIZE - 9);
       ctx.stroke();
     }
-  } else if (pct < 0.6) {
-    // Stage 2 (25–60%): Timber frame outline + diagonal cross-bracing
-    ctx.fillStyle = 'rgba(180, 122, 58, 0.22)';
+  } else if (stageInfo.stage === 'framing') {
+    // Stage 2 (33–70%): Timber or stone masonry framing
+    const frameProgress = (pct - 0.33) / 0.37;
+    ctx.fillStyle = isStoneStructure ? 'rgba(100, 116, 139, 0.28)' : 'rgba(180, 122, 58, 0.24)';
     ctx.fillRect(px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 6);
 
-    // Timber frame perimeter beams
-    ctx.strokeStyle = '#b07b42';
-    ctx.lineWidth = 2.6;
-    ctx.strokeRect(px + 4, py + 4, TILE_SIZE - 8, TILE_SIZE - 8);
+    if (isStoneStructure) {
+      // Laid stone masonry courses & mortar joints
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 2.6;
+      ctx.strokeRect(px + 4, py + 4, TILE_SIZE - 8, TILE_SIZE - 8);
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(px + 5, py + TILE_SIZE - 14, 13, 8);
+      ctx.fillRect(px + 20, py + TILE_SIZE - 14, 15, 8);
+      if (frameProgress > 0.4) {
+        ctx.fillStyle = '#788496';
+        ctx.fillRect(px + 8, py + TILE_SIZE - 22, 14, 7);
+        ctx.fillRect(px + 23, py + TILE_SIZE - 22, 11, 7);
+      }
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px + 5, py + TILE_SIZE - 14);
+      ctx.lineTo(px + TILE_SIZE - 5, py + TILE_SIZE - 14);
+      ctx.stroke();
+    } else {
+      // Timber frame perimeter beams + cross-bracing studs
+      ctx.strokeStyle = '#b07b42';
+      ctx.lineWidth = 2.6;
+      ctx.strokeRect(px + 4, py + 4, TILE_SIZE - 8, TILE_SIZE - 8);
 
-    // Cross-bracing stud
-    ctx.strokeStyle = 'rgba(146, 64, 14, 0.78)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(px + 5, py + TILE_SIZE - 5);
-    ctx.lineTo(px + TILE_SIZE - 5, py + 5);
-    ctx.moveTo(px + TILE_SIZE / 2, py + 5);
-    ctx.lineTo(px + TILE_SIZE / 2, py + TILE_SIZE - 5);
-    ctx.stroke();
+      ctx.strokeStyle = 'rgba(146, 64, 14, 0.82)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(px + 5, py + TILE_SIZE - 5);
+      ctx.lineTo(px + TILE_SIZE - 5, py + 5);
+      ctx.moveTo(px + TILE_SIZE / 2, py + 5);
+      ctx.lineTo(px + TILE_SIZE / 2, py + TILE_SIZE - 5);
+      if (frameProgress > 0.45) {
+        ctx.moveTo(px + 5, py + TILE_SIZE / 2);
+        ctx.lineTo(px + TILE_SIZE - 5, py + TILE_SIZE / 2);
+      }
+      ctx.stroke();
+    }
 
-    // Corner post caps
-    ctx.fillStyle = '#78350f';
+    // Sturdy corner post / stone quoins
+    ctx.fillStyle = isStoneStructure ? '#475569' : '#78350f';
     ctx.fillRect(px + 2.5, py + 2.5, 4.5, 4.5);
     ctx.fillRect(px + TILE_SIZE - 7, py + 2.5, 4.5, 4.5);
     ctx.fillRect(px + 2.5, py + TILE_SIZE - 7, 4.5, 4.5);
     ctx.fillRect(px + TILE_SIZE - 7, py + TILE_SIZE - 7, 4.5, 4.5);
   } else {
-    // Stage 3 (60–99%): Rising shaded walls/body + scaffolding beam
-    const rise = 0.55 + ((pct - 0.6) / 0.4) * 0.45;
+    // Stage 3 (70–100%): Near-finished rising 2.5D structure + trim cap & scaffolding
+    const rise = 0.68 + ((pct - 0.7) / 0.3) * 0.32;
     const bodyH = (TILE_SIZE - 6) * rise;
     const bodyY = py + TILE_SIZE - 3 - bodyH;
 
-    // Soft drop shadow
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
-    ctx.fillRect(px + 4, py + TILE_SIZE - 2, TILE_SIZE - 6, 4);
+    // Soft grounded drop shadow
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+    ctx.fillRect(px + 4, py + TILE_SIZE - 2, TILE_SIZE - 6, 4.5);
 
     // Rising shaded body in structure material hue
-    ctx.fillStyle = def?.color ?? '#8b5a2b';
-    ctx.globalAlpha = 0.78;
+    ctx.fillStyle = def?.color ?? (isStoneStructure ? '#64748b' : '#8b5a2b');
+    ctx.globalAlpha = 0.86;
     ctx.beginPath();
     ctx.roundRect(px + 3, bodyY, TILE_SIZE - 6, bodyH, 3);
     ctx.fill();
     ctx.globalAlpha = 1;
 
-    // Top bevel highlight
-    ctx.fillStyle = 'rgba(255, 240, 210, 0.32)';
-    ctx.fillRect(px + 4, bodyY + 1, TILE_SIZE - 8, 2.5);
+    // Crisp top bevel cap highlight + interior seam hint
+    ctx.fillStyle = 'rgba(255, 240, 210, 0.36)';
+    ctx.fillRect(px + 4, bodyY + 1, TILE_SIZE - 8, 2.8);
+    ctx.strokeStyle = isStoneStructure ? 'rgba(30, 41, 59, 0.45)' : 'rgba(52, 28, 10, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px + 4, bodyY + bodyH * 0.5);
+    ctx.lineTo(px + TILE_SIZE - 4, bodyY + bodyH * 0.5);
+    ctx.stroke();
 
-    // Dark outline + diagonal scaffolding plank
+    // Dark 2.5D ink outline + brass finishing scaffold plank
     ctx.strokeStyle = '#1e293b';
     ctx.lineWidth = 1.4;
     ctx.strokeRect(px + 3, bodyY, TILE_SIZE - 6, bodyH);
     ctx.strokeStyle = '#d4a353';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.moveTo(px + 5, bodyY + 4);
-    ctx.lineTo(px + TILE_SIZE - 5, bodyY + 4);
+    ctx.moveTo(px + 5, bodyY + 4.5);
+    ctx.lineTo(px + TILE_SIZE - 5, bodyY + 4.5);
     ctx.stroke();
   }
 
-  // Blueprint short label (fades slightly once structure body rises)
+  // Blueprint short label
   const shortLabel = def?.shortName ?? 'Plan';
-  ctx.fillStyle = pct >= 0.6 ? '#fef3c7' : '#e0f2fe';
+  ctx.fillStyle = stageInfo.stage === 'finishing' ? '#fef3c7' : '#e0f2fe';
   ctx.font = 'bold 8px sans-serif';
   ctx.textAlign = 'center';
   ctx.fillText(shortLabel.toUpperCase(), px + TILE_SIZE / 2, py + TILE_SIZE / 2 + 1);
@@ -2692,6 +3055,7 @@ const ACTIVE_WORK_JOBS = new Set<string>([
   'clean',
   'craft_weapon',
   'bury',
+  'tailor',
 ]);
 
 function pawnIdHash(id: string): number {
@@ -2701,6 +3065,642 @@ function pawnIdHash(id: string): number {
     h = Math.imul(h, 16777619) >>> 0;
   }
   return (h >>> 0) / 4294967295;
+}
+
+export type ColonistApparelLayer = 'none' | 'coat' | 'parka' | 'wrap';
+export type ColonistMicroStatus = 'none' | 'downed' | 'sleeping' | 'wounded' | 'cold';
+export type ColonistWorkAnimKind =
+  | 'none'
+  | 'chop'
+  | 'mine'
+  | 'build'
+  | 'cook'
+  | 'tend'
+  | 'farm'
+  | 'research'
+  | 'clean'
+  | 'other';
+
+export interface ColonistVisualProfile {
+  pawnId: string;
+  apparelLayer: ColonistApparelLayer;
+  hasColdGear: boolean;
+  hasParkaCollar: boolean;
+  coatTint: string | null;
+  workGearKind: string | null;
+  hasWorkGearBadge: boolean;
+  hasArmorVest: boolean;
+  isInjured: boolean;
+  isBleeding: boolean;
+  hasBandageAccent: boolean;
+  hasScarMark: boolean;
+  effectiveTempC: number;
+  isColdShivering: boolean;
+  shiverOffsetX: number;
+  isSleeping: boolean;
+  isDowned: boolean;
+  microStatus: ColonistMicroStatus;
+  isWorking: boolean;
+  workAnimKind: ColonistWorkAnimKind;
+  workSwing: number;
+  workLeanRad: number;
+  idleBreath: number;
+  visualSignature: string;
+}
+
+/**
+ * Pure, deterministic visual profile for an on-map colonist:
+ * equipped apparel layers (coat/parka/wrap, workGear badge, flak vest),
+ * injury/bandage/scar cues, thermal cold-shiver state, and rhythmic work-swing.
+ */
+export function computeColonistVisualProfile(
+  p: Pawn,
+  ambientTemp: number,
+  timeSec: number,
+  reducedMotion = false
+): ColonistVisualProfile {
+  const safeTemp = Number.isFinite(ambientTemp) ? ambientTemp : 18;
+  const safeTime = Number.isFinite(timeSec) ? timeSec : 0;
+  const safeX = Number.isFinite(p.x) ? p.x : 0;
+  const safeY = Number.isFinite(p.y) ? p.y : 0;
+
+  let apparelLayer: ColonistApparelLayer = 'none';
+  let warmthBonus = 0;
+  let coatTint: string | null = null;
+  if (p.worn && (p.worn.condition === undefined || p.worn.condition > 0)) {
+    const pat = p.worn.pattern ?? 'coat';
+    if (pat === 'parka') {
+      apparelLayer = 'parka';
+      warmthBonus = 13;
+    } else if (pat === 'wrap') {
+      apparelLayer = 'wrap';
+      warmthBonus = 0;
+    } else {
+      apparelLayer = 'coat';
+      warmthBonus = 7;
+    }
+    coatTint = p.worn.tint || p.coatTint || null;
+  }
+
+  const hasColdGear = apparelLayer === 'coat' || apparelLayer === 'parka';
+  const hasParkaCollar = apparelLayer === 'parka';
+  const workGearKind = p.workGear?.kind ?? null;
+  const hasWorkGearBadge = Boolean(workGearKind);
+  const hasArmorVest = Boolean(p.hasArmor);
+
+  const isDowned = !p.dead && Boolean(p.downed);
+  const isSleeping = !p.dead && !isDowned && isResting(p);
+  const isBleeding = !p.dead && (p.bleeding ?? 0) > 0;
+  const maxHp = Number.isFinite(p.maxHp) && p.maxHp > 0 ? p.maxHp : 100;
+  const hp = Number.isFinite(p.hp) ? p.hp : maxHp;
+  const isLowHp = !p.dead && hp < maxHp * 0.78;
+  const isSick = !p.dead && Boolean(p.illness && p.illness.severity > 0.25);
+  const isInjured = !p.dead && (isBleeding || isDowned || isLowHp || isSick);
+  const hasBandageAccent = !p.dead && (isBleeding || isDowned || isLowHp);
+  const hasScarMark = !p.dead && Array.isArray(p.scars) && p.scars.length > 0;
+
+  const effectiveTempC = safeTemp + warmthBonus;
+  const isColdShivering = !p.dead && !isSleeping && effectiveTempC <= 4;
+  const phaseSeed = pawnIdHash(p.id || 'pawn') * 6.28318 + safeX * 0.37 + safeY * 0.23;
+  const shiverOffsetX =
+    isColdShivering && !reducedMotion
+      ? Math.sin(safeTime * 28 + phaseSeed) * 0.85
+      : 0;
+
+  const microStatus: ColonistMicroStatus = isDowned
+    ? 'downed'
+    : isSleeping
+      ? 'sleeping'
+      : hasBandageAccent
+        ? 'wounded'
+        : isColdShivering
+          ? 'cold'
+          : 'none';
+
+  const jobType = p.job?.type ?? 'idle';
+  const hasPath = Array.isArray(p.path) && p.path.length > 0;
+  const isWorking = !p.dead && !isDowned && !isSleeping && !hasPath && ACTIVE_WORK_JOBS.has(jobType);
+
+  let workAnimKind: ColonistWorkAnimKind = 'none';
+  if (isWorking) {
+    if (jobType === 'chop') workAnimKind = 'chop';
+    else if (jobType === 'mine') workAnimKind = 'mine';
+    else if (
+      jobType === 'build' ||
+      jobType === 'repair' ||
+      jobType === 'deconstruct' ||
+      jobType === 'craft_weapon' ||
+      jobType === 'tailor'
+    ) {
+      workAnimKind = 'build';
+    } else if (jobType === 'cook') workAnimKind = 'cook';
+    else if (jobType === 'tend' || jobType === 'rescue') workAnimKind = 'tend';
+    else if (jobType === 'sow' || jobType === 'harvest') workAnimKind = 'farm';
+    else if (jobType === 'research') workAnimKind = 'research';
+    else if (jobType === 'clean') workAnimKind = 'clean';
+    else workAnimKind = 'other';
+  }
+
+  let workSwing = 0;
+  if (isWorking && !reducedMotion) {
+    const swingPhase = phaseSeed + 0.65;
+    if (workAnimKind === 'chop' || workAnimKind === 'mine') {
+      workSwing = Math.sin(safeTime * 9.8 + swingPhase);
+    } else if (workAnimKind === 'build') {
+      workSwing = Math.sin(safeTime * 11.2 + swingPhase);
+    } else if (workAnimKind === 'cook') {
+      workSwing = Math.sin(safeTime * 7.2 + swingPhase) * 0.78;
+    } else if (workAnimKind === 'tend') {
+      workSwing = Math.sin(safeTime * 5.6 + swingPhase) * 0.6;
+    } else {
+      workSwing = Math.sin(safeTime * 8.2 + swingPhase) * 0.72;
+    }
+  }
+
+  const workLeanRad =
+    isWorking && !reducedMotion
+      ? workAnimKind === 'research'
+        ? 0.14
+        : workSwing * 0.09
+      : 0;
+
+  const idleBreath =
+    !reducedMotion && !p.dead && !isDowned && !isSleeping && !isWorking && !hasPath
+      ? Math.sin(safeTime * 2.4 + safeX * 3.1 + safeY * 2.3) * 0.7
+      : 0;
+
+  const visualSignature = [
+    `apparel:${apparelLayer}`,
+    `gear:${workGearKind ?? 'none'}`,
+    `armor:${hasArmorVest ? 1 : 0}`,
+    `bandage:${hasBandageAccent ? 1 : 0}`,
+    `scar:${hasScarMark ? 1 : 0}`,
+    `status:${microStatus}`,
+    `work:${workAnimKind}`,
+  ].join('|');
+
+  return {
+    pawnId: p.id,
+    apparelLayer,
+    hasColdGear,
+    hasParkaCollar,
+    coatTint,
+    workGearKind,
+    hasWorkGearBadge,
+    hasArmorVest,
+    isInjured,
+    isBleeding,
+    hasBandageAccent,
+    hasScarMark,
+    effectiveTempC,
+    isColdShivering,
+    shiverOffsetX,
+    isSleeping,
+    isDowned,
+    microStatus,
+    isWorking,
+    workAnimKind,
+    workSwing,
+    workLeanRad,
+    idleBreath,
+    visualSignature,
+  };
+}
+
+export interface PetVisualProfile {
+  nearBondedColonist: boolean;
+  nearFriendlyColonist: boolean;
+  tailWagSpeed: number;
+  tailWagOffset: number;
+  earPerkLift: number;
+  earTwitchOffset: number;
+  bounceOffset: number;
+  happyExpression: boolean;
+}
+
+/**
+ * Pure visual animation profile for colony pet (Rex):
+ * heightened tail wag, perked ears, and happy bounce near bonded colonists.
+ */
+export function computePetVisualProfile(
+  state: GameState,
+  pet: Pawn,
+  timeSec: number,
+  reducedMotion = false
+): PetVisualProfile {
+  const safeTime = Number.isFinite(timeSec) ? timeSec : 0;
+  const fl = state.firstLight?.enabled ? state.firstLight : null;
+  const rexHasWrench = Boolean(fl && fl.rexHasWrench && !pet.downed && !pet.dead);
+  const flGreetId = fl?.rexGreetedById;
+  const deerOwnerId = state.deerShelter?.petId === pet.id ? state.deerShelter.ownerId : undefined;
+
+  let nearBondedColonist = false;
+  let nearFriendlyColonist = false;
+  if (!pet.dead && !pet.downed && Number.isFinite(pet.x) && Number.isFinite(pet.y)) {
+    for (let i = 0; i < state.pawns.length; i++) {
+      const other = state.pawns[i];
+      if (other.faction !== 'colony' || other.dead || !isAtCamp(other)) continue;
+      if (!Number.isFinite(other.x) || !Number.isFinite(other.y)) continue;
+      const dist = Math.hypot(other.x - pet.x, other.y - pet.y);
+      const isBonded =
+        other.bondedPetId === pet.id ||
+        pet.bondedPetId === other.id ||
+        (flGreetId !== undefined && other.id === flGreetId) ||
+        (deerOwnerId !== undefined && other.id === deerOwnerId);
+      if (isBonded && dist < 4.2) {
+        nearBondedColonist = true;
+      }
+      if (dist < 3.4) {
+        nearFriendlyColonist = true;
+      }
+    }
+  }
+
+  const excited = nearBondedColonist || rexHasWrench;
+  const tailWagSpeed = excited ? 21 : nearFriendlyColonist ? 16 : 12;
+  const tailWagAmp = excited ? 4.8 : nearFriendlyColonist ? 3.8 : 2.8;
+  const tailWagOffset = reducedMotion ? 0 : Math.sin(safeTime * tailWagSpeed) * tailWagAmp;
+  const earPerkLift = excited ? 2.1 : nearFriendlyColonist ? 1.1 : 0;
+  const earTwitchOffset = reducedMotion ? 0 : Math.sin(safeTime * (excited ? 6.4 : 4.8)) * (excited ? 1.05 : 0.75);
+  const bounceOffset =
+    !reducedMotion && excited
+      ? -Math.abs(Math.sin(safeTime * (rexHasWrench ? 8.2 : 6.8))) * 2.6
+      : 0;
+
+  return {
+    nearBondedColonist,
+    nearFriendlyColonist,
+    tailWagSpeed,
+    tailWagOffset,
+    earPerkLift,
+    earTwitchOffset,
+    bounceOffset,
+    happyExpression: nearBondedColonist && !pet.downed && !pet.dead,
+  };
+}
+
+// ============================================================================
+// RF-309: Observable On-Map Relationship Cues (Tight Cap + Anti-Overlap)
+// ============================================================================
+
+export const MAX_ON_MAP_RELATIONSHIP_CUES = 3;
+export const MIN_RELATIONSHIP_CUE_SPACING_TILES = 3.2;
+
+export type OnMapRelationshipCueKind =
+  | 'bedside_vigil'
+  | 'rival_spark'
+  | 'shared_hearth'
+  | 'warm_chat';
+
+export interface OnMapRelationshipCue {
+  id: string;
+  kind: OnMapRelationshipCueKind;
+  actorId: string;
+  targetId: string;
+  x: number;
+  y: number;
+  priority: number;
+  label: string;
+}
+
+function getMutualRelationSummary(state: GameState, aId: string, bId: string) {
+  const ab = state.relationships?.[aId]?.[bId];
+  const ba = state.relationships?.[bId]?.[aId];
+  const opinions: number[] = [];
+  if (ab && Number.isFinite(ab.opinion)) opinions.push(ab.opinion);
+  if (ba && Number.isFinite(ba.opinion)) opinions.push(ba.opinion);
+  const minOpinion = opinions.length > 0 ? Math.min(...opinions) : 0;
+  const maxOpinion = opinions.length > 0 ? Math.max(...opinions) : 0;
+  const statuses = [ab?.status, ba?.status];
+  const isRival = statuses.includes('rival') || statuses.includes('ex') || minOpinion <= -20;
+  const isWarm =
+    statuses.includes('friend') ||
+    statuses.includes('lover') ||
+    statuses.includes('spouse') ||
+    maxOpinion >= 20;
+  return { minOpinion, maxOpinion, isRival, isWarm };
+}
+
+/**
+ * Builds subtle, non-overlapping on-map relationship cues (RF-309):
+ * bedside vigil cross, rival spark, shared meal/hearth warmth, warm chat dots.
+ * Strictly capped (`<= 3` simultaneous cues) and spaced for clean mobile readability.
+ */
+export function buildOnMapRelationshipCues(
+  s: GameState,
+  maxCues: number = MAX_ON_MAP_RELATIONSHIP_CUES
+): OnMapRelationshipCue[] {
+  const cap = Math.max(
+    0,
+    Math.min(
+      MAX_ON_MAP_RELATIONSHIP_CUES,
+      Number.isFinite(maxCues) ? Math.floor(maxCues) : MAX_ON_MAP_RELATIONSHIP_CUES
+    )
+  );
+  if (cap === 0 || !Array.isArray(s.pawns) || s.pawns.length < 2) return [];
+
+  const colonists = s.pawns.filter(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      isAtCamp(p) &&
+      Number.isFinite(p.x) &&
+      Number.isFinite(p.y)
+  );
+  if (colonists.length < 2) return [];
+
+  const idx = getColonyIndex(s);
+  const hearthAnchors: Array<{ x: number; y: number }> = [];
+  for (const st of ['campfire', 'stove', 'table'] as const) {
+    const list = idx.structureTiles[st];
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      hearthAnchors.push({ x: list[i].x + 0.5, y: list[i].y + 0.5 });
+    }
+  }
+
+  const nearHearth = (mx: number, my: number): boolean => {
+    for (let i = 0; i < hearthAnchors.length; i++) {
+      if (Math.hypot(hearthAnchors[i].x - mx, hearthAnchors[i].y - my) <= 3.8) return true;
+    }
+    return false;
+  };
+
+  const isPatient = (p: Pawn): boolean => {
+    const maxHp = Number.isFinite(p.maxHp) && p.maxHp > 0 ? p.maxHp : 100;
+    return (
+      Boolean(p.downed) ||
+      (p.bleeding ?? 0) > 0 ||
+      p.hp < maxHp * 0.78 ||
+      Boolean(p.illness && p.illness.severity > 0.2)
+    );
+  };
+
+  const candidates: OnMapRelationshipCue[] = [];
+
+  for (let i = 0; i < colonists.length; i++) {
+    const a = colonists[i];
+    const aSleeping = isResting(a);
+    const aPatient = isPatient(a);
+    for (let j = i + 1; j < colonists.length; j++) {
+      const b = colonists[j];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (!Number.isFinite(dist) || dist > 4.5) continue;
+
+      const bSleeping = isResting(b);
+      const bPatient = isPatient(b);
+      const isKin = Boolean(a.familyIds?.includes(b.id) || b.familyIds?.includes(a.id));
+      const isRescuer = a.owedLifeTo === b.id || b.owedLifeTo === a.id;
+      const rel = getMutualRelationSummary(s, a.id, b.id);
+      const bonded = isKin || isRescuer || rel.isWarm;
+
+      const mx = (a.x + b.x) * 0.5;
+      const my = (a.y + b.y) * 0.5;
+
+      // 1. Bedside Vigil Cross (tending/rescuing or bonded colonist keeping watch by an injured/sick friend/kin)
+      const aTendingB =
+        !a.downed &&
+        !aSleeping &&
+        (a.job.type === 'tend' || a.job.type === 'rescue') &&
+        (a.job.targetId === b.id || (bPatient && dist <= 2.6));
+      const bTendingA =
+        !b.downed &&
+        !bSleeping &&
+        (b.job.type === 'tend' || b.job.type === 'rescue') &&
+        (b.job.targetId === a.id || (aPatient && dist <= 2.6));
+      const aVigilB = !a.downed && !aSleeping && bPatient && bonded && dist <= 3.2;
+      const bVigilA = !b.downed && !bSleeping && aPatient && bonded && dist <= 3.2;
+
+      if (aTendingB || bTendingA || aVigilB || bVigilA) {
+        const actor = aTendingB || aVigilB ? a : b;
+        const target = actor === a ? b : a;
+        candidates.push({
+          id: `${actor.id}:${target.id}:bedside_vigil`,
+          kind: 'bedside_vigil',
+          actorId: actor.id,
+          targetId: target.id,
+          x: (actor.x + target.x * 2) / 3,
+          y: (actor.y + target.y * 2) / 3,
+          priority: 400 + (aTendingB || bTendingA ? 30 : 0) + (isKin || isRescuer ? 15 : 0) - dist,
+          label: 'Bedside vigil',
+        });
+        continue;
+      }
+
+      // Skip remaining cues if either colonist is downed or asleep
+      if (a.downed || b.downed || aSleeping || bSleeping) continue;
+
+      // 2. Rival Spark (rivals or social fight in close quarters)
+      const fighting = a.job.type === 'social_fight' || b.job.type === 'social_fight';
+      if ((rel.isRival || fighting) && dist <= 4.2) {
+        candidates.push({
+          id: `${a.id}:${b.id}:rival_spark`,
+          kind: 'rival_spark',
+          actorId: a.id,
+          targetId: b.id,
+          x: mx,
+          y: my,
+          priority: 300 + (fighting ? 40 : 0) + Math.min(30, Math.abs(rel.minOpinion) * 0.4) - dist,
+          label: 'Rival tension',
+        });
+        continue;
+      }
+
+      // 3. Shared Meal / Hearth Warmth
+      const diningOrWarming =
+        a.job.type === 'hearth' ||
+        b.job.type === 'hearth' ||
+        a.job.type === 'eat' ||
+        b.job.type === 'eat';
+      if (dist <= 3.8 && !rel.isRival && (nearHearth(mx, my) || diningOrWarming)) {
+        candidates.push({
+          id: `${a.id}:${b.id}:shared_hearth`,
+          kind: 'shared_hearth',
+          actorId: a.id,
+          targetId: b.id,
+          x: mx,
+          y: my,
+          priority:
+            200 +
+            (diningOrWarming ? 25 : 0) +
+            (bonded ? 18 : 0) +
+            Math.max(0, rel.maxOpinion) * 0.2 -
+            dist,
+          label: 'Shared hearth',
+        });
+        continue;
+      }
+
+      // 4. Warm Chat Dots (friends, kin, rescuers, or actively socializing nearby)
+      const socializing = a.job.type === 'socialize' || b.job.type === 'socialize';
+      if (dist <= 3.6 && (bonded || socializing)) {
+        candidates.push({
+          id: `${a.id}:${b.id}:warm_chat`,
+          kind: 'warm_chat',
+          actorId: a.id,
+          targetId: b.id,
+          x: mx,
+          y: my,
+          priority:
+            100 +
+            (socializing ? 24 : 0) +
+            (isKin || isRescuer ? 16 : 0) +
+            Math.max(0, rel.maxOpinion) * 0.25 -
+            dist,
+          label: 'Warm chat',
+        });
+      }
+    }
+  }
+
+  candidates.sort((c1, c2) => {
+    if (c2.priority !== c1.priority) return c2.priority - c1.priority;
+    return c1.id.localeCompare(c2.id);
+  });
+
+  const selected: OnMapRelationshipCue[] = [];
+  const usedPawns = new Set<string>();
+
+  for (let i = 0; i < candidates.length && selected.length < cap; i++) {
+    const cand = candidates[i];
+    if (usedPawns.has(cand.actorId) || usedPawns.has(cand.targetId)) continue;
+    let overlaps = false;
+    for (let k = 0; k < selected.length; k++) {
+      if (Math.hypot(selected[k].x - cand.x, selected[k].y - cand.y) < MIN_RELATIONSHIP_CUE_SPACING_TILES) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps) continue;
+    selected.push(cand);
+    usedPawns.add(cand.actorId);
+    usedPawns.add(cand.targetId);
+  }
+
+  return selected;
+}
+
+/**
+ * Draws subtle, crisp RF-309 on-map relationship micro-icons in screen space
+ * with strict viewport & spacing guards so 320–390px screens stay uncluttered.
+ */
+function drawOnMapRelationshipCues(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  camera: Camera,
+  animTime: number,
+  reducedMotion: boolean,
+  lowPerf: boolean,
+  shakeX: number,
+  shakeY: number
+) {
+  if (lowPerf || camera.zoom < 0.72) return;
+  const cues = buildOnMapRelationshipCues(state, MAX_ON_MAP_RELATIONSHIP_CUES);
+  if (cues.length === 0) return;
+
+  const placedScreen: Array<{ x: number; y: number }> = [];
+  const minScreenSpacing = 48;
+
+  ctx.save();
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    const floatY = reducedMotion ? 0 : Math.sin(animTime * 2.8 + i * 1.9) * 1.8;
+    const sx = (cue.x * TILE_SIZE - camera.x) * camera.zoom + width / 2 + shakeX;
+    const sy =
+      (cue.y * TILE_SIZE - camera.y) * camera.zoom +
+      height / 2 +
+      shakeY -
+      22 * Math.min(1.15, camera.zoom) +
+      floatY;
+
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+    if (sx < 22 || sx > width - 22 || sy < 24 || sy > height - 24) continue;
+
+    let tooClose = false;
+    for (let j = 0; j < placedScreen.length; j++) {
+      if (Math.hypot(placedScreen[j].x - sx, placedScreen[j].y - sy) < minScreenSpacing) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+    placedScreen.push({ x: sx, y: sy });
+
+    if (cue.kind === 'bedside_vigil') {
+      // Crisp teal/ivory bedside vigil cross badge
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(sx - 4.2, sy - 1.3, 8.4, 2.6);
+      ctx.fillRect(sx - 1.3, sy - 4.2, 2.6, 8.4);
+      ctx.fillStyle = '#2dd4bf';
+      ctx.fillRect(sx - 0.9, sy - 0.9, 1.8, 1.8);
+    } else if (cue.kind === 'shared_hearth') {
+      // Warm amber shared hearth/meal glow pill
+      ctx.fillStyle = 'rgba(41, 24, 10, 0.86)';
+      ctx.strokeStyle = '#f5a642';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Miniature hearth flame + golden core
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath();
+      ctx.moveTo(sx - 3.6, sy + 2.8);
+      ctx.quadraticCurveTo(sx - 4, sy - 1.5, sx, sy - 4.6);
+      ctx.quadraticCurveTo(sx + 4, sy - 1.5, sx + 3.6, sy + 2.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(sx, sy + 0.8, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cue.kind === 'rival_spark') {
+      // Crisp crimson-amber rival spark bolt
+      ctx.fillStyle = 'rgba(30, 14, 18, 0.88)';
+      ctx.strokeStyle = '#f87171';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.moveTo(sx + 1.4, sy - 4.6);
+      ctx.lineTo(sx - 2.8, sy + 0.2);
+      ctx.lineTo(sx + 0.2, sy + 0.2);
+      ctx.lineTo(sx - 1.4, sy + 4.6);
+      ctx.lineTo(sx + 2.8, sy - 0.3);
+      ctx.lineTo(sx - 0.2, sy - 0.3);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // Subtle warm parchment chat lozenge with 3 animated dots
+      ctx.fillStyle = 'rgba(254, 243, 199, 0.92)';
+      ctx.strokeStyle = '#92400e';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(sx - 9, sy - 5.5, 18, 11, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#b45309';
+      for (let d = -1; d <= 1; d++) {
+        const dotBounce = reducedMotion ? 0 : Math.sin(animTime * 4.5 + d * 1.1) * 0.9;
+        ctx.beginPath();
+        ctx.arc(sx + d * 3.8, sy + dotBounce, 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
 }
 
 function drawHairStyle(
@@ -3363,6 +4363,21 @@ function drawWorkToolAndVfx(
       ctx.quadraticCurveTo(12, -2 + bob + workSwing * 3, 17, 4 + bob);
       ctx.stroke();
     }
+  } else if (jt === 'tailor') {
+    // Rhythmic frontier cloth stitching & needle shimmer
+    ctx.fillStyle = '#5fb4b8';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.roundRect(4, 1 + bob, 7.5, 5.5, 1.4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(6.5, 3 + bob);
+    ctx.lineTo(10.5 + workSwing * 2.2, 0.5 + bob - Math.abs(workSwing) * 2);
+    ctx.stroke();
   } else {
     // Default tool (bury shovel etc.)
     ctx.save();
@@ -3451,18 +4466,17 @@ function drawPawnBody(
   animTime: number,
   reducedMotion: boolean,
   zoom: number,
-  lowPerf: boolean
+  lowPerf: boolean,
+  ambientTemp = 18
 ) {
-  const anchor = pawnAnchor(state,pawn);
+  const anchor = pawnAnchor(state, pawn);
   const px = anchor.x * TILE_SIZE;
   const py = anchor.y * TILE_SIZE;
-  const isSleeping = isResting(pawn);
-  const isWorking =
-    !pawn.downed &&
-    !pawn.dead &&
-    !isSleeping &&
-    pawn.path.length === 0 &&
-    ACTIVE_WORK_JOBS.has(pawn.job.type);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+
+  const visual = computeColonistVisualProfile(pawn, ambientTemp, animTime, reducedMotion);
+  const isSleeping = visual.isSleeping;
+  const isWorking = visual.isWorking;
   const isKneelingJob =
     isWorking &&
     (pawn.job.type === 'sow' ||
@@ -3475,42 +4489,37 @@ function drawPawnBody(
     fl && pawn.faction === 'pet' && fl.rexHasWrench && !pawn.downed && !pawn.dead
   );
 
-  // Check if pet is near bonded owner (or First Light greeter) for playful bounce & heart glint
-  let petNearOwner = false;
+  // Expressive pet visual profile (bonded colonist proximity, tail wag, ear perk, bounce)
+  const petProfile =
+    pawn.faction === 'pet' ? computePetVisualProfile(state, pawn, animTime, reducedMotion) : null;
+  const petNearOwner = Boolean(petProfile?.nearBondedColonist);
   let petNearGreeter = false;
-  if (pawn.faction === 'pet' && !pawn.downed && !pawn.dead) {
-    const flGreetId = fl?.rexGreetedById;
+  if (pawn.faction === 'pet' && !pawn.downed && !pawn.dead && fl?.rexGreetedById) {
     for (let i = 0; i < state.pawns.length; i++) {
       const other = state.pawns[i];
-      if (other.faction !== 'colony' || other.dead || !isAtCamp(other)) continue;
-      if (other.bondedPetId === pawn.id || pawn.bondedPetId === other.id) {
-        if (Math.hypot(other.x - pawn.x, other.y - pawn.y) < 3.5) {
-          petNearOwner = true;
-        }
-      }
-      if (flGreetId && other.id === flGreetId) {
+      if (other.id === fl.rexGreetedById && !other.dead && isAtCamp(other)) {
         if (Math.hypot(other.x - pawn.x, other.y - pawn.y) < 4.0) {
           petNearGreeter = true;
         }
+        break;
       }
     }
   }
 
-  const idleBreath =
-    !reducedMotion && !isSleeping && !isWorking && pawn.path.length === 0 && !pawn.downed && !pawn.dead
-      ? Math.sin(animTime * 2.4 + pawn.x * 3.1 + pawn.y * 2.3) * 0.7
-      : 0;
+  const idleBreath = visual.idleBreath;
   const walkBob =
     !reducedMotion && pawn.path.length > 0 && !pawn.downed && !pawn.dead
       ? Math.sin(pawn.bobPhase) * 2.2
       : 0;
-  const petBounce =
-    !reducedMotion && (petNearOwner || rexHasWrench)
-      ? -Math.abs(Math.sin(animTime * (rexHasWrench ? 8.2 : 6.5))) * (rexHasWrench ? 2.4 : 2.6)
-      : 0;
-  const workSwing = !reducedMotion && isWorking ? Math.sin(animTime * 11 + px * 0.1) : 0;
+  const petBounce = petProfile ? petProfile.bounceOffset : 0;
+  const workSwing = visual.workSwing;
   const kneelOffset = isKneelingJob ? 2.2 + Math.abs(workSwing) * 1.1 : 0;
-  const bob = walkBob + idleBreath + petBounce + kneelOffset + (isWorking && !isKneelingJob ? Math.abs(workSwing) * -1.4 : 0);
+  const bob =
+    walkBob +
+    idleBreath +
+    petBounce +
+    kneelOffset +
+    (isWorking && !isKneelingJob ? Math.abs(workSwing) * -1.4 : 0);
 
   // Check if sleeping inside an actual bed for tucked-in cozy blanket drape
   const tx = Math.floor(pawn.x);
@@ -3518,7 +4527,8 @@ function drawPawnBody(
   const underTile =
     ty >= 0 && ty < state.height && tx >= 0 && tx < state.width ? state.tiles[ty][tx] : null;
   const sleepingBedType =
-    isSleeping && pawn.job.targetX !== undefined &&
+    isSleeping &&
+    pawn.job.targetX !== undefined &&
     underTile?.structure &&
     (underTile.structure.type === 'bed' ||
       underTile.structure.type === 'med_bed' ||
@@ -3571,6 +4581,11 @@ function drawPawnBody(
     ctx.fill();
   }
 
+  // Subtle horizontal cold shiver applied after anchor translate so base pawn coordinates stay exact
+  if (pawn.faction !== 'pet' && visual.shiverOffsetX !== 0) {
+    ctx.translate(visual.shiverOffsetX, 0);
+  }
+
   if (pawn.downed || pawn.dead) {
     ctx.rotate(Math.PI / 2);
   } else if (isSleeping) {
@@ -3580,15 +4595,14 @@ function drawPawnBody(
     ctx.rotate(-Math.PI / 2);
     ctx.scale(breath, 1);
   } else if (isWorking && !reducedMotion) {
-    const lean = pawn.job.type === 'research' ? 0.14 : workSwing * 0.09;
-    ctx.rotate(lean);
+    ctx.rotate(visual.workLeanRad);
   }
 
   if (pawn.faction === 'pet') {
-    // Expressive Frontier Hound (Rex): perked twitching ears, wagging tail, animated paws & playful bounce
-    const wagSpeed = petNearOwner || rexHasWrench ? 20 : 13;
-    const wag = reducedMotion ? 0 : Math.sin(animTime * wagSpeed) * (petNearOwner || rexHasWrench ? 4.4 : 3);
-    const earTwitch = reducedMotion ? 0 : Math.sin(animTime * 5.2) * 0.8;
+    // Expressive Frontier Hound (Rex): perked ears, wagging tail, animated paws & happy expression near bonded colonists
+    const wag = petProfile ? petProfile.tailWagOffset : 0;
+    const earPerk = petProfile ? petProfile.earPerkLift : 0;
+    const earTwitch = petProfile ? petProfile.earTwitchOffset : 0;
     const trot =
       !reducedMotion && (pawn.path.length > 0 || rexHasWrench)
         ? Math.sin(pawn.path.length > 0 ? pawn.bobPhase * 1.4 : animTime * 8.2) * 2.2
@@ -3600,7 +4614,7 @@ function drawPawnBody(
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(-7.5, 0.5 + bob);
-    ctx.quadraticCurveTo(-11.5, -2.5 + bob, -13.5, -5.5 + wag + bob);
+    ctx.quadraticCurveTo(-11.5, -2.5 + bob, -13.8, -5.8 - earPerk * 0.4 + wag + bob);
     ctx.stroke();
     ctx.lineCap = 'butt';
 
@@ -3624,7 +4638,7 @@ function drawPawnBody(
     ctx.ellipse(2.5, 3.2 + bob, 5.5, 2.6, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Red frontier bandana collar + brass tag
+    // Red frontier bandana collar + gleaming brass tag
     ctx.strokeStyle = '#dc2626';
     ctx.lineWidth = 2.1;
     ctx.beginPath();
@@ -3633,16 +4647,16 @@ function drawPawnBody(
     ctx.stroke();
     ctx.fillStyle = '#facc15';
     ctx.beginPath();
-    ctx.arc(5.4, 3.4 + bob, 1.3, 0, Math.PI * 2);
+    ctx.arc(5.4, 3.4 + bob, 1.35, 0, Math.PI * 2);
     ctx.fill();
 
-    // Perked triangular ears
+    // Perked triangular ears (visibly lift higher near bonded colonists!)
     ctx.fillStyle = '#92400e';
     ctx.strokeStyle = '#1e1208';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(5.2, -5.2 + bob);
-    ctx.lineTo(3.5 + earTwitch, -10.5 + bob);
+    ctx.lineTo(3.5 + earTwitch, -10.5 - earPerk + bob);
     ctx.lineTo(7.4, -6.4 + bob);
     ctx.closePath();
     ctx.fill();
@@ -3650,13 +4664,13 @@ function drawPawnBody(
 
     ctx.beginPath();
     ctx.moveTo(8.2, -5.5 + bob);
-    ctx.lineTo(9.4 - earTwitch * 0.7, -10.2 + bob);
+    ctx.lineTo(9.4 - earTwitch * 0.7, -10.2 - earPerk + bob);
     ctx.lineTo(10.6, -5.2 + bob);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Expressive hound head + cream muzzle + dark nose + bright eye
+    // Expressive hound head + cream muzzle + dark nose + bright or happy curved eye
     ctx.fillStyle = '#f59e0b';
     ctx.strokeStyle = '#1e1208';
     ctx.lineWidth = 1.2;
@@ -3672,12 +4686,26 @@ function drawPawnBody(
     ctx.beginPath();
     ctx.arc(12.2, -1.8 + bob, 1.35, 0, Math.PI * 2);
     ctx.fill();
-    // Bright hound eye with tiny catchlight
-    ctx.beginPath();
-    ctx.arc(8.6, -3.2 + bob, 1.15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(8.1, -3.7 + bob, 0.55, 0.55);
+
+    if (petProfile?.happyExpression && zoom >= 0.85 && !rexHasWrench) {
+      // Happy squinting hound eye & tiny playful rosy tongue tip
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(8.6, -2.9 + bob, 1.25, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.fillStyle = '#fb7185';
+      ctx.beginPath();
+      ctx.ellipse(11.4, 0.7 + bob, 1.1, 1.4, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Bright hound eye with tiny catchlight
+      ctx.beginPath();
+      ctx.arc(8.6, -3.2 + bob, 1.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(8.1, -3.7 + bob, 0.55, 0.55);
+    }
 
     // First Light Beat 1: Gleaming silver crescent wrench gripped proudly across Rex's muzzle
     if (rexHasWrench) {
@@ -3750,28 +4778,71 @@ function drawPawnBody(
   } else if (pawn.faction === 'animal' || pawn.faction === 'wildlife') {
     drawWildlife(ctx, pawn, animTime, reducedMotion || lowPerf);
   } else {
-    // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn)
+    // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn) + equipped apparel layers
     const app = getPawnAppearance(pawn);
 
     if (app.pants && !sleepingBedType) {
-      ctx.fillStyle=app.pants;
-      ctx.strokeStyle='#1b1c23';
-      ctx.lineWidth=1;
-      for (const x of [-6.7,.6]) {
+      ctx.fillStyle = app.pants;
+      ctx.strokeStyle = '#1b1c23';
+      ctx.lineWidth = 1;
+      for (const x of [-6.7, 0.6]) {
         ctx.beginPath();
-        ctx.roundRect(x,7+bob,6.2,7.3,1.8);
+        ctx.roundRect(x, 7 + bob, 6.2, 7.3, 1.8);
         ctx.fill();
         ctx.stroke();
       }
     }
+
+    // Torso silhouette widens subtly when wearing heavy winter parka/coat cold gear
+    const torsoX = visual.apparelLayer === 'parka' ? -9.4 : visual.apparelLayer === 'coat' ? -9.0 : -8.5;
+    const torsoW = visual.apparelLayer === 'parka' ? 18.8 : visual.apparelLayer === 'coat' ? 18.0 : 17;
+    const torsoH = visual.apparelLayer === 'parka' ? 15.0 : visual.apparelLayer === 'coat' ? 14.5 : 14;
+    const torsoY = visual.hasColdGear ? -2.8 + bob : -2.5 + bob;
+
     // Coat / Tunic body
-    ctx.fillStyle = app.coatColor;
+    ctx.fillStyle = visual.coatTint ?? app.coatColor;
     ctx.beginPath();
-    ctx.roundRect(-8.5, -2.5 + bob, 17, 14, 7);
+    ctx.roundRect(torsoX, torsoY, torsoW, torsoH, 7);
     ctx.fill();
 
-    // Outfit collar / lapel trim matching portrait appearance
-    if (app.accessories.includes('collar_fur')) {
+    // Outfit collar / lapel trim matching portrait appearance + cold-gear collar
+    if (visual.hasParkaCollar) {
+      // Plush winter parka fur collar ruff & insulated baffle quilting
+      ctx.fillStyle = '#e2ece9';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(-8.8, -3.4 + bob, 17.6, 4.4, 2.2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(-7.8, 3.6 + bob);
+      ctx.lineTo(7.8, 3.6 + bob);
+      ctx.moveTo(-7.5, 7.6 + bob);
+      ctx.lineTo(7.5, 7.6 + bob);
+      ctx.stroke();
+      ctx.fillStyle = '#d9ece9';
+      ctx.fillRect(-7.5, 10.2 + bob, 15, 1.5);
+    } else if (visual.apparelLayer === 'coat') {
+      // Warm folded frontier winter coat collar & center placket buttons
+      ctx.fillStyle = '#e7dec8';
+      ctx.beginPath();
+      ctx.moveTo(-7.8, -2.6 + bob);
+      ctx.lineTo(-1.2, 1.6 + bob);
+      ctx.lineTo(-7.4, 2.2 + bob);
+      ctx.closePath();
+      ctx.moveTo(7.8, -2.6 + bob);
+      ctx.lineTo(1.2, 1.6 + bob);
+      ctx.lineTo(7.4, 2.2 + bob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#451a03';
+      ctx.fillRect(-0.8, 2.4 + bob, 1.6, 1.6);
+      ctx.fillRect(-0.8, 5.8 + bob, 1.6, 1.6);
+      ctx.fillRect(-0.8, 9.0 + bob, 1.6, 1.6);
+    } else if (app.accessories.includes('collar_fur')) {
       ctx.fillStyle = app.trimColor;
       ctx.beginPath();
       ctx.roundRect(-7.5, -2.5 + bob, 15, 3.8, 2);
@@ -3796,96 +4867,180 @@ function drawPawnBody(
     // Subtle sunlit tunic highlight
     ctx.fillStyle = 'rgba(255,255,255,0.14)';
     ctx.beginPath();
-    ctx.roundRect(-6.8, -1 + bob, 5.5, 10, 3.5);
+    ctx.roundRect(torsoX + 1.7, torsoY + 1.5, 5.5, 10, 3.5);
     ctx.fill();
 
     // Crisp 1.8px ink outline
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.roundRect(-8.5, -2.5 + bob, 17, 14, 7);
+    ctx.roundRect(torsoX, torsoY, torsoW, torsoH, 7);
     ctx.stroke();
 
     if (app.patched) {
-      ctx.fillStyle=app.trimColor;
-      ctx.fillRect(-6,1+bob,5,5);
-      ctx.strokeStyle='#6b4734';
-      ctx.lineWidth=.8;
-      ctx.strokeRect(-6,1+bob,5,5);
-      ctx.fillRect(2,3+bob,4,1.5);
-      ctx.fillRect(2,6+bob,4,1.5);
-    } else if(app.outfitStyle==='work_apron') {
-      ctx.fillStyle=app.trimColor;
-      ctx.fillRect(-5,1+bob,10,8);
-      ctx.fillStyle=app.coatColor;
-      ctx.fillRect(-3,5+bob,6,3);
-    } else if(app.outfitStyle==='timber_vest') {
-      ctx.fillStyle='rgba(34,22,12,.48)';
-      ctx.fillRect(-7,.6+bob,4,8);ctx.fillRect(3,.6+bob,4,8);
+      ctx.fillStyle = app.trimColor;
+      ctx.fillRect(-6, 1 + bob, 5, 5);
+      ctx.strokeStyle = '#6b4734';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(-6, 1 + bob, 5, 5);
+      ctx.fillRect(2, 3 + bob, 4, 1.5);
+      ctx.fillRect(2, 6 + bob, 4, 1.5);
+    } else if (app.outfitStyle === 'work_apron') {
+      ctx.fillStyle = app.trimColor;
+      ctx.fillRect(-5, 1 + bob, 10, 8);
+      ctx.fillStyle = app.coatColor;
+      ctx.fillRect(-3, 5 + bob, 6, 3);
+    } else if (app.outfitStyle === 'timber_vest') {
+      ctx.fillStyle = 'rgba(34,22,12,.48)';
+      ctx.fillRect(-7, 0.6 + bob, 4, 8);
+      ctx.fillRect(3, 0.6 + bob, 4, 8);
     }
-    if(app.accessories.includes('bandana')) {
-      ctx.fillStyle='#b84c36';
-      ctx.beginPath();ctx.moveTo(-6,bob-1);ctx.lineTo(6,bob-1);ctx.lineTo(1,bob+5);
-      ctx.closePath();ctx.fill();
+    if (app.accessories.includes('bandana')) {
+      ctx.fillStyle = '#b84c36';
+      ctx.beginPath();
+      ctx.moveTo(-6, bob - 1);
+      ctx.lineTo(6, bob - 1);
+      ctx.lineTo(1, bob + 5);
+      ctx.closePath();
+      ctx.fill();
     }
-    // Composite Armor Plate overlay
-    if (pawn.hasArmor) {
+
+    // Flak / Composite Vest Torso Plate overlay (shoulder straps, sternum plate & rivets)
+    if (visual.hasArmorVest) {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(-6.4, -2.2 + bob, 2.4, 3.2);
+      ctx.fillRect(4.0, -2.2 + bob, 2.4, 3.2);
       ctx.fillStyle = '#334155';
       ctx.beginPath();
-      ctx.roundRect(-7.2, 0.2 + bob, 14.4, 9.6, 3);
+      ctx.roundRect(-7.4, 0.1 + bob, 14.8, 9.8, 3);
       ctx.fill();
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
-      ctx.fillRect(-5.5, 1.4 + bob, 11, 2.2);
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.24)';
+      ctx.fillRect(-5.6, 1.2 + bob, 11.2, 2.3);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(-4.6, 4.2 + bob, 9.2, 4.2);
       ctx.strokeStyle = '#fbbf24';
       ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.roundRect(-7.4, 0.1 + bob, 14.8, 9.8, 3);
+      ctx.stroke();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(-6.0, 1.3 + bob, 1.2, 1.2);
+      ctx.fillRect(4.8, 1.3 + bob, 1.2, 1.2);
+    }
+
+    if (pawn.worn?.pattern === 'wrap' || pawn.workGear?.kind === 'satchel') {
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = pawn.workGear?.kind === 'satchel' ? '#563820' : '#fff0cd';
+      ctx.beginPath();
+      ctx.moveTo(-7, bob);
+      ctx.lineTo(6, 7 + bob);
       ctx.stroke();
     }
 
-    if (pawn.worn?.pattern==='wrap' || pawn.workGear?.kind==='satchel') {
-      ctx.lineWidth=2.4;
-      ctx.strokeStyle=pawn.workGear?.kind==='satchel'?'#563820':'#fff0cd';
-      ctx.beginPath();ctx.moveTo(-7,bob);ctx.lineTo(6,7+bob);ctx.stroke();
-    } else if(pawn.worn?.pattern==='parka') {
-      ctx.fillStyle='#d9ece9';
-      ctx.fillRect(-6,1+bob,12,2);
-      ctx.fillRect(-6,8+bob,12,1);
-    }
-    if (pawn.workGear?.kind==='belt') {
-      ctx.fillStyle='#5c3523';
-      ctx.fillRect(-8,5+bob,16,3);
-      ctx.fillStyle='#edb764';
-      ctx.fillRect(-2,5+bob,4,3);
-      ctx.fillStyle='#b16c36';
-      ctx.fillRect(-9,5+bob,5,5);
-      ctx.fillStyle='#d8dfe2';
-      ctx.fillRect(-8,2+bob,2,4);
-      ctx.fillRect(-9,2+bob,4,1.5);
-    } else if(pawn.workGear?.kind==='satchel') {
-      ctx.fillStyle='#ab4337';ctx.fillRect(1,4+bob,8,6);
-      ctx.fillStyle='#fff2d8';ctx.fillRect(4,5+bob,2,4);ctx.fillRect(3,6+bob,4,2);
-    } else if(pawn.workGear?.kind==='cape') {
-      ctx.fillStyle='#ae4227';
-      ctx.beginPath();ctx.moveTo(-8,bob);ctx.lineTo(8,bob);ctx.lineTo(11,bob+9);
-      ctx.lineTo(5,bob+5);ctx.lineTo(-5,bob+5);ctx.lineTo(-11,bob+9);ctx.fill();
-      ctx.fillStyle='#fbc672'; ctx.fillRect(-2,bob+2,4,2);
-    } else if(pawn.workGear?.kind==='apron'||pawn.workGear?.kind==='vest'||pawn.workGear?.kind==='mining') {
-      const apron=pawn.workGear.kind==='apron';
-      ctx.fillStyle=apron?'#367365':'#353e57';ctx.fillRect(-6,1+bob,12,10);
-      ctx.fillStyle=apron?'#98cead':'#7989a0';
-      if(apron)ctx.fillRect(-4,6+bob,8,3);
-      else for(let y=2;y<=8;y+=3)ctx.fillRect(-5,bob+y,10,1);
-    } else if(pawn.workGear) {
-      for(const sign of [-1,1]) {
-        ctx.fillStyle=pawn.workGear.kind==='gloves'?'#598640':pawn.workGear.kind==='cuffs'?'#40779b':'#c35038';
-        ctx.strokeStyle='#542f22';
-        ctx.lineWidth=.8;
+    // Work Gear overlays + readable work-gear badge
+    if (pawn.workGear?.kind === 'belt') {
+      ctx.fillStyle = '#5c3523';
+      ctx.fillRect(-8, 5 + bob, 16, 3);
+      ctx.fillStyle = '#edb764';
+      ctx.fillRect(-2, 5 + bob, 4, 3);
+      ctx.fillStyle = '#b16c36';
+      ctx.fillRect(-9, 5 + bob, 5, 5);
+      ctx.fillStyle = '#d8dfe2';
+      ctx.fillRect(-8, 2 + bob, 2, 4);
+      ctx.fillRect(-9, 2 + bob, 4, 1.5);
+    } else if (pawn.workGear?.kind === 'satchel') {
+      ctx.fillStyle = '#ab4337';
+      ctx.fillRect(1, 4 + bob, 8, 6);
+      ctx.fillStyle = '#fff2d8';
+      ctx.fillRect(4, 5 + bob, 2, 4);
+      ctx.fillRect(3, 6 + bob, 4, 2);
+    } else if (pawn.workGear?.kind === 'cape') {
+      ctx.fillStyle = '#ae4227';
+      ctx.beginPath();
+      ctx.moveTo(-8, bob);
+      ctx.lineTo(8, bob);
+      ctx.lineTo(11, bob + 9);
+      ctx.lineTo(5, bob + 5);
+      ctx.lineTo(-5, bob + 5);
+      ctx.lineTo(-11, bob + 9);
+      ctx.fill();
+      ctx.fillStyle = '#fbc672';
+      ctx.fillRect(-2, bob + 2, 4, 2);
+    } else if (
+      pawn.workGear?.kind === 'apron' ||
+      pawn.workGear?.kind === 'vest' ||
+      pawn.workGear?.kind === 'mining'
+    ) {
+      const apron = pawn.workGear.kind === 'apron';
+      ctx.fillStyle = apron ? '#367365' : '#353e57';
+      ctx.fillRect(-6, 1 + bob, 12, 10);
+      ctx.fillStyle = apron ? '#98cead' : '#7989a0';
+      if (apron) ctx.fillRect(-4, 6 + bob, 8, 3);
+      else for (let y = 2; y <= 8; y += 3) ctx.fillRect(-5, bob + y, 10, 1);
+      // Distinct amber miner chest badge for mining rig
+      if (pawn.workGear.kind === 'mining') {
+        ctx.fillStyle = '#f59e0b';
         ctx.beginPath();
-        ctx.roundRect(sign*8-2.6,3+bob,5.2,pawn.workGear.kind==='cuffs'?3.5:6,2);
+        ctx.arc(3.5, 3.2 + bob, 2.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.arc(3.5, 3.2 + bob, 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (pawn.workGear) {
+      for (const sign of [-1, 1]) {
+        ctx.fillStyle =
+          pawn.workGear.kind === 'gloves'
+            ? '#598640'
+            : pawn.workGear.kind === 'cuffs'
+              ? '#40779b'
+              : '#c35038';
+        ctx.strokeStyle = '#542f22';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(
+          sign * 8 - 2.6,
+          3 + bob,
+          5.2,
+          pawn.workGear.kind === 'cuffs' ? 3.5 : 6,
+          2
+        );
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle='#f2c582';
-        ctx.fillRect(sign*8-2.6,3+bob,5.2,1.5);
+        ctx.fillStyle = '#f2c582';
+        ctx.fillRect(sign * 8 - 2.6, 3 + bob, 5.2, 1.5);
       }
+    }
+
+    // Visible linen bandage wrap on torso when injured or bleeding
+    if (visual.hasBandageAccent && !sleepingBedType) {
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(-6.2, 1.2 + bob);
+      ctx.lineTo(6.0, 7.6 + bob);
+      ctx.stroke();
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(-6.2, 2.3 + bob);
+      ctx.lineTo(6.0, 8.7 + bob);
+      ctx.stroke();
+      if (visual.isBleeding) {
+        ctx.fillStyle = '#dc2626';
+        ctx.beginPath();
+        ctx.arc(0.4, 4.6 + bob, 1.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Subtle cold shiver frost sheen across shoulders when freezing
+    if (visual.isColdShivering && !sleepingBedType) {
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.24)';
+      ctx.beginPath();
+      ctx.roundRect(torsoX + 0.5, torsoY, torsoW - 1, 5.2, 3);
+      ctx.fill();
     }
 
     // Cozy tucked-in quilt blanket drape when sleeping in a bed!
@@ -3943,6 +5098,16 @@ function drawPawnBody(
     ctx.arc(0, -8 + bob, 8.2, 0, Math.PI * 2);
     ctx.stroke();
 
+    // Visible scar mark on cheek/brow for scarred veterans
+    if (visual.hasScarMark && zoom >= 0.85) {
+      ctx.strokeStyle = '#9f4a4a';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(2.4, -6.4 + bob);
+      ctx.lineTo(5.0, -4.4 + bob);
+      ctx.stroke();
+    }
+
     // Facial hair (matches Bram & bearded colonists)
     if (
       app.facialHair === 'full_beard' ||
@@ -3962,8 +5127,40 @@ function drawPawnBody(
     // Hair / Hat synced with portrait
     drawHairStyle(ctx, app, bob);
 
+    // Forehead bandage gauze strip for severely injured or bleeding colonists
+    if (visual.hasBandageAccent && (visual.isBleeding || pawn.hp < pawn.maxHp * 0.6)) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(-6.8, -11.4 + bob, 13.6, 2.3);
+      if (visual.isBleeding) {
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(1.5, -11.1 + bob, 2.2, 1.7);
+      }
+    }
+
+    // Miner's headlamp crest badge when wearing mining workGear
+    if (visual.workGearKind === 'mining') {
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(-3.2, -13.6 + bob, 6.4, 2.4);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(0, -12.4 + bob, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     // Expressive Face synced with mood, fatigue, injury, combat & blinking
     drawPawnFace(ctx, state, pawn, app, bob, isSleeping, animTime, zoom, reducedMotion);
+
+    // Subtle cold frost breath puff when shivering in freezing air
+    if (visual.isColdShivering && !reducedMotion && !lowPerf && zoom >= 0.85) {
+      const bp = (animTime * 0.75 + pawnIdHash(pawn.id) * 3) % 1;
+      const ba = Math.sin(bp * Math.PI) * 0.42;
+      if (ba > 0.05) {
+        ctx.fillStyle = `rgba(224, 242, 254, ${ba.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(4.5 + bp * 5.5, -4.4 - bp * 2.5 + bob, 1.3 + bp * 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     // Detailed carried resource bundle in front of chest
     if (pawn.carrying && !isSleeping && !pawn.downed && !pawn.dead) {
@@ -4048,6 +5245,49 @@ function drawPawnBody(
 
   // Warm social chat / heart / playful pet micro-indicators (when no full speech bubble is active)
   const hasSpeech = Boolean(pawn.speechBubble && pawn.speechBubble.until > state.gameTime);
+
+  // Clean non-cluttered wounded bandage / cold frost micro-status cue on upper-left shoulder
+  if (
+    !hasSpeech &&
+    !pawn.downed &&
+    !isSleeping &&
+    pawn.faction === 'colony' &&
+    !lowPerf &&
+    zoom >= 0.8
+  ) {
+    if (visual.microStatus === 'wounded') {
+      const bx = px - 11;
+      const by = py - 18;
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#dc2626';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx - 4.8, by - 3.2, 9.6, 6.4, 2.2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#dc2626';
+      ctx.fillRect(bx - 2.2, by - 0.7, 4.4, 1.4);
+      ctx.fillRect(bx - 0.7, by - 2.2, 1.4, 4.4);
+    } else if (visual.microStatus === 'cold') {
+      const fx = px - 11;
+      const fy = py - 18;
+      ctx.fillStyle = 'rgba(14, 116, 144, 0.88)';
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.moveTo(fx, fy - 2.7);
+      ctx.lineTo(fx + 2.3, fy);
+      ctx.lineTo(fx, fy + 2.7);
+      ctx.lineTo(fx - 2.3, fy);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
 
   // First Light Beat 1: Subtle whistle musical note + amber alert chevron on wrench owner when zoomed in
   if (
@@ -4689,12 +5929,42 @@ function renderDragPreview(
 // Quarter-Res Offscreen Night Lighting (Midnight Navy #0C1726 + Warm Amber Halos)
 // ============================================================================
 
+export interface NightLightingMetrics {
+  darkness: number;
+  readabilityFloor: number;
+  lightCount: number;
+  warmLightCount: number;
+  maxPoolRadiusTiles: number;
+  hasCampLegibility: boolean;
+}
+
+/**
+ * Computes dusk/night darkness alpha capped safely (`<= 0.58`) so night
+ * atmosphere feels cozy without ever turning the colony muddy black.
+ */
+export function computeNightDarkness(state: Pick<GameState, 'hour' | 'weather'>): number {
+  const hour = Number.isFinite(state.hour) ? ((state.hour % 24) + 24) % 24 : 12;
+  let darkness = 0;
+  if (hour >= 20 || hour < 5) {
+    darkness = 0.54;
+  } else if (hour >= 18 && hour < 20) {
+    darkness = ((hour - 18) / 2) * 0.54;
+  } else if (hour >= 5 && hour < 7) {
+    darkness = ((7 - hour) / 2) * 0.54;
+  }
+  if (state.weather?.type === 'eclipse') {
+    darkness = Math.max(darkness, 0.58);
+  }
+  return Math.max(0, Math.min(0.58, darkness));
+}
+
 interface WorldLight {
   wx: number;
   wy: number;
   r: number;
   haloColor: string;
   haloAlpha: number;
+  warm?: boolean;
 }
 
 function collectWorldLights(
@@ -4705,42 +5975,73 @@ function collectWorldLights(
 ): WorldLight[] {
   const idx = getColonyIndex(state);
   const lights: WorldLight[] = [];
-  const flick = reducedMotion ? 0 : Math.sin(animTime * 11) * 5;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const flick = reducedMotion ? 0 : Math.sin(safeTime * 11) * 5;
 
   const pushStructLights = (
     st: StructureType,
     radiusTiles: number,
     haloColor: string,
     haloAlpha: number,
-    jitter = false
+    jitter = false,
+    warm = true
   ) => {
     const tiles = idx.structureTiles[st];
     if (!tiles) return;
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
-      const f = jitter && !reducedMotion ? Math.sin(animTime * 10 + t.x * 1.7 + t.y) * 6 : 0;
+      const f = jitter && !reducedMotion ? Math.sin(safeTime * 10 + t.x * 1.7 + t.y) * 6 : 0;
       lights.push({
         wx: (t.x + 0.5) * TILE_SIZE,
         wy: (t.y + 0.5) * TILE_SIZE,
-        r: radiusTiles * TILE_SIZE + f,
+        r: Math.max(TILE_SIZE, radiusTiles * TILE_SIZE + f),
         haloColor,
         haloAlpha,
+        warm,
       });
     }
   };
 
-  pushStructLights('campfire', 6.2, '245, 166, 66', 0.24, true);
-  pushStructLights('torch', 6.8, '245, 166, 66', 0.22, true);
+  pushStructLights('campfire', 6.6, '245, 166, 66', 0.26, true, true);
+  pushStructLights('torch', 7.0, '245, 166, 66', 0.24, true, true);
+  pushStructLights('forge', 4.6, '251, 146, 60', 0.24, true, true);
   if (powered) {
-    pushStructLights('lamp', 7.5, '245, 166, 66', 0.2, false);
-    pushStructLights('heater', 2.8, '251, 146, 60', 0.18, false);
-    pushStructLights('stove', 2.8, '245, 166, 66', 0.14, false);
+    pushStructLights('lamp', 7.8, '245, 166, 66', 0.22, false, true);
+    pushStructLights('heater', 3.0, '251, 146, 60', 0.18, false, true);
+    pushStructLights('stove', 3.4, '245, 166, 66', 0.18, false, true);
+  } else {
+    // Active cooks at an unpowered/wood stove still cast a cozy kitchen glow
+    const stoveTiles = idx.structureTiles.stove;
+    if (stoveTiles) {
+      for (let i = 0; i < stoveTiles.length; i++) {
+        const t = stoveTiles[i];
+        const cookingHere = state.pawns.some(
+          (p) =>
+            !p.dead &&
+            !p.downed &&
+            p.job.type === 'cook' &&
+            p.job.targetX === t.x &&
+            p.job.targetY === t.y
+        );
+        if (cookingHere) {
+          lights.push({
+            wx: (t.x + 0.5) * TILE_SIZE,
+            wy: (t.y + 0.5) * TILE_SIZE,
+            r: 2.6 * TILE_SIZE,
+            haloColor: '245, 166, 66',
+            haloAlpha: 0.16,
+            warm: true,
+          });
+        }
+      }
+    }
   }
   pushStructLights(
     'ship_reactor',
     state.shipLaunch.active ? 8.5 : 7.0,
     '56, 189, 248',
     state.shipLaunch.active ? 0.28 : 0.18,
+    false,
     false
   );
   pushStructLights(
@@ -4748,7 +6049,8 @@ function collectWorldLights(
     powered ? 3.2 : 2.0,
     powered ? '192, 132, 252' : '245, 166, 66',
     powered ? 0.16 : 0.1,
-    false
+    false,
+    !powered
   );
 
   for (let i = 0; i < idx.fireTiles.length; i++) {
@@ -4759,6 +6061,7 @@ function collectWorldLights(
       r: 4.5 * TILE_SIZE + flick,
       haloColor: '249, 115, 22',
       haloAlpha: 0.26,
+      warm: true,
     });
   }
 
@@ -4766,7 +6069,7 @@ function collectWorldLights(
   const fl = state.firstLight?.enabled ? state.firstLight : null;
   if (fl) {
     if (fl.lampPlaced && fl.lampX !== undefined && fl.lampY !== undefined) {
-      const lampFlick = reducedMotion ? 0 : Math.sin(animTime * 6.5 + fl.lampX) * 3.5;
+      const lampFlick = reducedMotion ? 0 : Math.sin(safeTime * 6.5 + fl.lampX) * 3.5;
       const blinkAge = fl.playerBlinkAt !== undefined ? state.gameTime - fl.playerBlinkAt : -1;
       const blinkBoost =
         !reducedMotion && blinkAge >= 0 && blinkAge <= 2.4
@@ -4778,16 +6081,18 @@ function collectWorldLights(
         r: 4.8 * TILE_SIZE + lampFlick + blinkBoost,
         haloColor: '245, 166, 66',
         haloAlpha: blinkBoost > 0 ? 0.32 : 0.26,
+        warm: true,
       });
     }
     if (fl.secondLampX !== undefined && fl.secondLampY !== undefined) {
-      const crossFlick = reducedMotion ? 0 : Math.sin(animTime * 8.2 + fl.secondLampY) * 4;
+      const crossFlick = reducedMotion ? 0 : Math.sin(safeTime * 8.2 + fl.secondLampY) * 4;
       lights.push({
         wx: (fl.secondLampX + 0.5) * TILE_SIZE,
         wy: (fl.secondLampY + 0.5) * TILE_SIZE,
         r: 4.2 * TILE_SIZE + crossFlick,
         haloColor: '245, 166, 66',
         haloAlpha: 0.23,
+        warm: true,
       });
     }
     if (
@@ -4806,6 +6111,7 @@ function collectWorldLights(
         r: 2.1 * TILE_SIZE + replyBoost,
         haloColor: '251, 191, 36',
         haloAlpha: 0.25,
+        warm: true,
       });
     }
     if (fl.stage === 'aftermath_open' && fl.riverLeadAction !== 'found' && fl.riverLeadPos) {
@@ -4815,6 +6121,7 @@ function collectWorldLights(
         r: 1.8 * TILE_SIZE,
         haloColor: '251, 191, 36',
         haloAlpha: 0.2,
+        warm: true,
       });
     }
   }
@@ -4827,17 +6134,51 @@ function collectWorldLights(
       offBeatSig.stage === 'watching_dawn' ||
       offBeatSig.stage === 'scouting')
   ) {
-    const pulse = computeOffBeatPulse(animTime, offBeatSig.pulseAt, reducedMotion);
+    const pulse = computeOffBeatPulse(safeTime, offBeatSig.pulseAt, reducedMotion);
     lights.push({
       wx: (offBeatSig.sourceX + 0.5) * TILE_SIZE,
       wy: (offBeatSig.sourceY + 0.5) * TILE_SIZE,
       r: (1.55 + pulse * 0.95) * TILE_SIZE,
       haloColor: pulse > 0.45 ? '245, 180, 72' : '56, 189, 248',
       haloAlpha: reducedMotion ? 0.22 : 0.12 + pulse * 0.2,
+      warm: pulse > 0.45,
     });
   }
 
   return lights;
+}
+
+/**
+ * Pure summary of dusk/night camp lighting readability for headless verification.
+ */
+export function computeNightLightingMetrics(
+  state: GameState,
+  powered?: boolean,
+  timeSec?: number
+): NightLightingMetrics {
+  const effectivePowered = powered ?? getColonyPower(state).powered;
+  const safeTime = Number.isFinite(timeSec) ? timeSec! : state.gameTime;
+  const darkness = computeNightDarkness(state);
+  const lights = collectWorldLights(state, effectivePowered, safeTime, false);
+  let warmLightCount = 0;
+  let maxPoolRadiusPx = 0;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    if (l.warm) warmLightCount++;
+    if (Number.isFinite(l.r) && l.r > maxPoolRadiusPx) maxPoolRadiusPx = l.r;
+  }
+  const readabilityFloor = Number((1 - darkness).toFixed(3));
+  const maxPoolRadiusTiles = Number((maxPoolRadiusPx / TILE_SIZE).toFixed(2));
+  const hasCampLegibility =
+    readabilityFloor >= 0.4 && (darkness <= 0.1 || warmLightCount > 0 || lights.length > 0);
+  return {
+    darkness,
+    readabilityFloor,
+    lightCount: lights.length,
+    warmLightCount,
+    maxPoolRadiusTiles,
+    hasCampLegibility,
+  };
 }
 
 function renderNightLighting(
@@ -4854,7 +6195,7 @@ function renderNightLighting(
   shakeY: number
 ) {
   if (darkness <= 0.01) return;
-  const clampedDarkness = Math.min(0.62, darkness);
+  const clampedDarkness = Math.min(0.58, darkness);
   const lights = collectWorldLights(state, powered, animTime, reducedMotion);
 
   const lc = getLightCanvas(width, height);
@@ -4862,7 +6203,7 @@ function renderNightLighting(
     const { canvas, ctx: lctx, w: lw, h: lh } = lc;
     lctx.clearRect(0, 0, lw, lh);
 
-    // 1. Deep readable midnight navy #0C1726 fill at controlled alpha (max 0.62)
+    // 1. Deep readable midnight navy #0C1726 fill at controlled alpha (max 0.58)
     lctx.globalCompositeOperation = 'source-over';
     lctx.globalAlpha = clampedDarkness;
     lctx.fillStyle = '#0C1726';
@@ -6806,21 +8147,10 @@ export function renderGame(
   const colonyPowered = getColonyPower(state).powered;
   const colonyIdx = getColonyIndex(state);
   const fl = state.firstLight?.enabled ? state.firstLight : null;
+  const ambientTemp = getAmbientTemperature(state);
 
   // Compute day/night darkness upfront so enclosed cabin walls glow warmly at dusk/night
-  const hour = state.hour;
-  let darkness = 0;
-  if (hour >= 20 || hour < 5) {
-    darkness = 0.56;
-  } else if (hour >= 18 && hour < 20) {
-    darkness = ((hour - 18) / 2) * 0.56;
-  } else if (hour >= 5 && hour < 7) {
-    darkness = ((7 - hour) / 2) * 0.56;
-  }
-  if (state.weather.type === 'eclipse') {
-    darkness = Math.max(darkness, 0.6);
-  }
-  darkness = Math.min(0.62, darkness);
+  const darkness = computeNightDarkness(state);
 
   // --- WORLD PASS ---
   ctx.save();
@@ -7155,7 +8485,8 @@ export function renderGame(
       animTime,
       reducedMotion,
       camera.zoom,
-      lowPerf
+      lowPerf,
+      ambientTemp
     );
     if (focusIds.has(pawn.id) && !pawn.dead) {
       const rx = pawn.x * TILE_SIZE;
@@ -7403,6 +8734,20 @@ export function renderGame(
       shakeY
     );
   }
+
+  // RF-309: Observable On-Map Relationship Micro-Cues (capped <= 3, spaced for mobile screens)
+  drawOnMapRelationshipCues(
+    ctx,
+    width,
+    height,
+    state,
+    camera,
+    animTime,
+    reducedMotion,
+    lowPerf,
+    shakeX,
+    shakeY
+  );
 
   // Pass 2: 2-Pass Anti-Overlapping Crowd Pawn Labels + Zoom LOD
   drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY, watching);

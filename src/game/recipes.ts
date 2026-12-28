@@ -1,5 +1,13 @@
 import { serveSoon } from './world/pantryCare';
-import type { GameState, Pawn } from './types';
+import {
+  evaluateKitchenCleanliness,
+  planStaleIngredientRescue,
+  recommendNutritiousDish,
+  recordServedNutritionQuiet,
+  type KitchenCleanlinessEval,
+  type StaleIngredientRescuePlan,
+} from './production/nutrition';
+import type { GameState, Pawn, Tile } from './types';
 
 export type Ingredient = 'rice' | 'berries' | 'meat' | 'beans' | 'potato' | 'maize' | 'wheat' | 'barley' | 'tomato' | 'squash' | 'sweetpotato';
 export type Dish = 'standard' | 'riceBowl' | 'berryCakes' | 'stew' | 'porridge' | 'soup' | 'baked' | 'cakes' | 'flatbread' | 'broth' | 'roast' | 'mash' | 'chili' | 'skewer' | 'venison' | 'feast';
@@ -269,5 +277,37 @@ export function servedDish(s:GameState,p:Pawn,dish?:Dish) {
     name:recipe.name+(care==='grief'?' while grieving':' while wounded'),
     mood:recipe.mood+recipe.care.mood,comfort:recipe.comfort+recipe.care.comfort} : recipe;
   if (served.comfort) p.comfort=Math.min(100,(p.comfort??70)+served.comfort);
+  recordServedNutritionQuiet(s,p,dish);
   return served;
+}
+
+/**
+ * Evaluate kitchen cleanliness & food-poisoning threshold around a cooking station.
+ */
+export function kitchenCleanlinessRisk(s: GameState, kitchenTile?: Tile): KitchenCleanlinessEval {
+  return evaluateKitchenCleanliness(s, kitchenTile);
+}
+
+/**
+ * Recommend the next nutritious or stale-rescue dish for Autopilot/UI kitchen planning.
+ */
+export function recommendAutoKitchenDish(s: GameState): {
+  dish: Dish | null;
+  staleRescue: StaleIngredientRescuePlan;
+  reason: string;
+} {
+  const staleRescue = planStaleIngredientRescue(s);
+  if (staleRescue.needed && staleRescue.recommendedDish) {
+    return {
+      dish: staleRescue.recommendedDish,
+      staleRescue,
+      reason: staleRescue.reason,
+    };
+  }
+  const rec = recommendNutritiousDish(s, { allowSubstitution: true });
+  return {
+    dish: rec.dish,
+    staleRescue,
+    reason: rec.reason,
+  };
 }

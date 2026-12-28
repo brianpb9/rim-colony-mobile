@@ -58,10 +58,25 @@ const approveText = (p: Project) => p.goal === 'wood' ? 'Gather Wood' : p.goal==
 type Facts = ReturnType<typeof planFacts>;
 type WarmthProps = Pick<PlanProps, 'onLocate' | 'onBuildFire'>;
 
-export function shouldShowPlanCard(state: GameState) {
+export function shouldShowPlanCard(
+  state: GameState,
+  delegatedSession: boolean = handsFreeActive(state) || Boolean(state.autopilot?.enabled)
+): boolean {
   const p = focusProject(state);
-  return Boolean(p && (isOffer(p) || isWorking(p) || p.status === 'paused' && p.deferred ||
-    finished(p) && state.alerts.some(a => a.projectId === p.id && state.gameTime - a.createdAt < 12)));
+  if (!p) return false;
+  const active =
+    isOffer(p) ||
+    isWorking(p) ||
+    (p.status === 'paused' && Boolean(p.deferred)) ||
+    (finished(p) &&
+      state.alerts.some((a) => a.projectId === p.id && state.gameTime - a.createdAt < 12));
+  if (!active) return false;
+  if (delegatedSession) {
+    const policy = policyFor(state);
+    const goalPolicy = policy.overrides[p.goal] ?? 'delegate';
+    return goalPolicy === 'ask';
+  }
+  return true;
 }
 
 export function projectLine(p: Project) {
@@ -154,7 +169,7 @@ export function PlanCard({ state, onOpen, onChange, onFollow, onLocate, onBuildF
   const p = focusProject(state);
   const [notice, setNotice] = useState<{ id: string; version: number; text: string }>();
   const pressed = useRef<{ id: string; version: number } | null>(null);
-  if (!p) return null;
+  if (!p || !shouldShowPlanCard(state)) return null;
   const { id, version } = p;
   const facts = planFacts(state, p);
   const act = (action: 'approve' | 'later') => {

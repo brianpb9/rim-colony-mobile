@@ -3,6 +3,7 @@ import { STRUCTURES } from '../constants';
 import { getAmbientTemperature, getColonyPower } from '../engine';
 import { isAtCamp } from '../character/journey';
 import { isResting } from '../character/rest';
+import { canColonyReach } from '../pathfinding';
 import type { GameState, Pawn, StructureType, Tile } from '../types';
 import type { Point } from './planTypes';
 
@@ -671,6 +672,7 @@ function buildRoomEnvelopes(
       if (activeStruct && st) {
         const keyCoord = `${x},${y}`;
         if (st === 'campfire') rec.unregulatedHeat += 14;
+        else if (st === 'hearth_cafe') rec.unregulatedHeat += 8;
         else if (st === 'torch') rec.unregulatedHeat += 3.5;
         else if (st === 'stove' && gridPowered && !shedKeys.has(keyCoord)) rec.unregulatedHeat += 6;
         else if (st === 'heater' && gridPowered && !shedKeys.has(keyCoord)) rec.heaterCount++;
@@ -927,6 +929,10 @@ export type DynamicRoomFunction =
   | 'couple_bedroom'
   | 'barracks'
   | 'clinic'
+  | 'tavern'
+  | 'hearth_cafe'
+  | 'entertainment_hall'
+  | 'production_hall'
   | 'kitchen'
   | 'dining'
   | 'lab'
@@ -938,10 +944,32 @@ export type DynamicRoomFunction =
   | 'recreation'
   | 'outdoors';
 
+const DYNAMIC_ROOM_LABELS: Record<DynamicRoomFunction, string> = {
+  private_bedroom: 'Private Bedroom',
+  couple_bedroom: 'Couple Bedroom',
+  barracks: 'Barracks',
+  clinic: 'Infirmary Clinic',
+  tavern: 'Frontier Tavern',
+  hearth_cafe: 'Hearth Cafe',
+  entertainment_hall: 'Entertainment Hall',
+  production_hall: 'Production Hall',
+  kitchen: 'Kitchen',
+  dining: 'Dining Hall',
+  lab: 'Research Lab',
+  workshop: 'Workshop',
+  cold_storage: 'Cold Storage',
+  cellar_storage: 'Stone Cellar',
+  storage: 'Warehouse',
+  prison: 'Prison Cell',
+  recreation: 'Recreation Room',
+  outdoors: 'Outdoors',
+};
+
 export interface RoomDynamicsReport {
   roomId: number;
   baseKind: RoomInfo['kind'];
   dynamicFunction: DynamicRoomFunction;
+  roomLabel: string;
   area: number;
   bedCount: number;
   medBedCount: number;
@@ -1001,6 +1029,14 @@ const WORKSTATION_TYPES = new Set<StructureType>([
   'stove',
 ]);
 
+const PRODUCTION_STATION_TYPES = new Set<StructureType>([
+  'forge',
+  'mill',
+  'loom',
+  'sewing_table',
+  'herb_bench',
+]);
+
 function buildRoomReport(
   state: GameState,
   room: RoomInfo,
@@ -1015,6 +1051,10 @@ function buildRoomReport(
   let prisonBeds = 0;
   let tables = 0;
   let pins = 0;
+  let tavernBars = 0;
+  let hearthCafes = 0;
+  let gameHalls = 0;
+  let productionStations = 0;
   let shelves = 0;
   let stockpiles = 0;
   let stoves = 0;
@@ -1045,6 +1085,12 @@ function buildRoomReport(
         tables++;
       } else if (st === 'horseshoe_pin') {
         pins++;
+      } else if (st === 'tavern_bar') {
+        tavernBars++;
+      } else if (st === 'hearth_cafe') {
+        hearthCafes++;
+      } else if (st === 'game_hall') {
+        gameHalls++;
       } else if (st === 'shelf') {
         shelves++;
       } else if (st === 'stove') {
@@ -1054,12 +1100,16 @@ function buildRoomReport(
         campfires++;
       } else if (st === 'herb_bench') {
         herbBenches++;
+        productionStations++;
         hasWorkstations = true;
       } else if (st === 'research_bench') {
         researchBenches++;
         hasWorkstations = true;
       } else if (st === 'cooler') {
         hasCooler = true;
+      } else if (PRODUCTION_STATION_TYPES.has(st)) {
+        productionStations++;
+        hasWorkstations = true;
       } else if (WORKSTATION_TYPES.has(st)) {
         hasWorkstations = true;
       }
@@ -1127,6 +1177,14 @@ function buildRoomReport(
     dynamicFunction = 'private_bedroom';
   } else if (regularBeds >= 2 || (regularBeds === 1 && occupantCount > 1)) {
     dynamicFunction = 'barracks';
+  } else if (tavernBars > 0) {
+    dynamicFunction = 'tavern';
+  } else if (hearthCafes > 0) {
+    dynamicFunction = 'hearth_cafe';
+  } else if (gameHalls > 0) {
+    dynamicFunction = 'entertainment_hall';
+  } else if (productionStations > 0) {
+    dynamicFunction = 'production_hall';
   } else if (hasCooler && (stockpiles > 0 || shelves > 0)) {
     dynamicFunction = 'cold_storage';
   } else if ((stockpiles > 0 || shelves > 0) && thermal.insulation >= 0.8 && thermal.heatGainC <= 1) {
@@ -1183,6 +1241,20 @@ function buildRoomReport(
         ? 0.12
         : 0.28;
 
+  const isSocialHall =
+    dynamicFunction === 'tavern' ||
+    dynamicFunction === 'hearth_cafe' ||
+    dynamicFunction === 'entertainment_hall';
+  const venueComfortBonus =
+    dynamicFunction === 'tavern'
+      ? 10
+      : dynamicFunction === 'hearth_cafe' || dynamicFunction === 'entertainment_hall'
+        ? 9
+        : dynamicFunction === 'production_hall'
+          ? 5
+          : 0;
+  const venueMoodBonus = isSocialHall ? 3 : dynamicFunction === 'production_hall' ? 1 : 0;
+
   // Composite comfort score (0..100)
   const comfortScore = Math.max(
     5,
@@ -1192,7 +1264,8 @@ function buildRoomReport(
         room.impressiveness * 0.35 +
           cleanliness * 25 +
           privacy * 22 +
-          (1 - crowding) * 18 -
+          (1 - crowding) * 18 +
+          venueComfortBonus -
           thermalPenalty * 35
       )
     )
@@ -1231,12 +1304,14 @@ function buildRoomReport(
     ).toFixed(2)
   );
 
+  const moodCap = isSocialHall ? 8 : 6;
   const moodDelta = Math.max(
     -6,
     Math.min(
-      6,
+      moodCap,
       Math.round((comfortScore - 50) / 8) +
-        (isCoupleOnlyRoom ? 2 : 0) -
+        (isCoupleOnlyRoom ? 2 : 0) +
+        venueMoodBonus -
         (crowding >= 0.7 ? 2 : 0) -
         (cleanliness < 0.6 ? 2 : 0)
     )
@@ -1244,6 +1319,10 @@ function buildRoomReport(
 
   const notes: string[] = [];
   if (isCoupleOnlyRoom) notes.push('Private couple quarters (+privacy, +mood).');
+  if (dynamicFunction === 'tavern') notes.push('Frontier Tavern: warm drinks & stories lift morale (+mood, +joy).');
+  if (dynamicFunction === 'hearth_cafe') notes.push('Hearth Cafe: warm brews & hearth baking restore comfort (+mood, +joy).');
+  if (dynamicFunction === 'entertainment_hall') notes.push('Entertainment Hall: board games & music relieve stress (+mood, +joy).');
+  if (dynamicFunction === 'production_hall') notes.push(`Production Hall: ${productionStations} craft station(s) indoors.`);
   if (dynamicFunction === 'barracks' && couplesInside.length > 0) {
     notes.push('Bonded couple sharing a barracks; propose a couple bedroom.');
   }
@@ -1257,6 +1336,7 @@ function buildRoomReport(
     roomId: room.id,
     baseKind: room.kind,
     dynamicFunction,
+    roomLabel: DYNAMIC_ROOM_LABELS[dynamicFunction],
     area: room.tileCount,
     bedCount: regularBeds + medBeds,
     medBedCount: medBeds,
@@ -1571,3 +1651,169 @@ export function getBestColonyStorageModifier(
   }
   return best ?? evaluatePassiveStorage(state, 0, options);
 }
+
+// ============================================================================
+// Social & Entertainment Venue Selection (Frontier Tavern, Hearth Cafe, Game Hall)
+// ============================================================================
+
+export type SocialVenueKind =
+  | 'tavern_bar'
+  | 'hearth_cafe'
+  | 'game_hall'
+  | 'horseshoe_pin'
+  | 'table';
+
+export interface SocialVenueChoice {
+  x: number;
+  y: number;
+  tile: Tile;
+  venueKind: SocialVenueKind;
+  venueName: string;
+  roomLabel: string;
+  indoors: boolean;
+  roomId: number;
+  moodBonus: number;
+  stressRelief: number;
+  joyGain: number;
+  distance: number;
+  score: number;
+}
+
+const SOCIAL_VENUE_PROFILES: Record<
+  SocialVenueKind,
+  {
+    venueName: string;
+    moodBonus: number;
+    stressRelief: number;
+    joyGain: number;
+    baseAppeal: number;
+    indoorBonus: number;
+  }
+> = {
+  tavern_bar: {
+    venueName: 'Frontier Tavern',
+    moodBonus: 10,
+    stressRelief: 28,
+    joyGain: 26,
+    baseAppeal: 38,
+    indoorBonus: 8,
+  },
+  hearth_cafe: {
+    venueName: 'Hearth Cafe',
+    moodBonus: 9,
+    stressRelief: 26,
+    joyGain: 24,
+    baseAppeal: 36,
+    indoorBonus: 8,
+  },
+  game_hall: {
+    venueName: 'Entertainment Hall',
+    moodBonus: 9,
+    stressRelief: 30,
+    joyGain: 28,
+    baseAppeal: 37,
+    indoorBonus: 8,
+  },
+  horseshoe_pin: {
+    venueName: 'Horseshoe Pin',
+    moodBonus: 6,
+    stressRelief: 18,
+    joyGain: 20,
+    baseAppeal: 24,
+    indoorBonus: 4,
+  },
+  table: {
+    venueName: 'Dining Table',
+    moodBonus: 4,
+    stressRelief: 12,
+    joyGain: 12,
+    baseAppeal: 18,
+    indoorBonus: 4,
+  },
+};
+
+const SOCIAL_VENUE_TYPES: readonly SocialVenueKind[] = [
+  'tavern_bar',
+  'hearth_cafe',
+  'game_hall',
+  'horseshoe_pin',
+  'table',
+];
+
+/**
+ * Selects the best reachable social/entertainment venue for a colonist after shifts
+ * (prioritizing real Frontier Tavern, Hearth Cafe, and Game Hall venues over plain tables,
+ * weighted by indoor shelter, room quality, and walking distance).
+ */
+export function findSocialVenueTile(
+  s: GameState,
+  pawn: Pick<Pawn, 'x' | 'y'> & Partial<Pawn>
+): SocialVenueChoice | null {
+  const idx = getColonyIndex(s);
+  let best: SocialVenueChoice | null = null;
+
+  for (const kind of SOCIAL_VENUE_TYPES) {
+    const tiles = idx.structureTiles[kind];
+    if (!tiles?.length) continue;
+    const profile = SOCIAL_VENUE_PROFILES[kind];
+
+    for (const tile of tiles) {
+      if (!tile.structure || tile.structure.hp <= 0 || tile.fire || tile.designation === 'deconstruct') {
+        continue;
+      }
+      if (!canColonyReach(s, pawn.x, pawn.y, tile.x, tile.y, true)) continue;
+
+      const room = getRoomAt(s, tile.x, tile.y);
+      const indoors = room !== null;
+      const roomId = room?.id ?? 0;
+      const roomLabel = room
+        ? room.kind === 'tavern'
+          ? 'Frontier Tavern'
+          : room.kind === 'cafe'
+            ? 'Hearth Cafe'
+            : room.kind === 'entertainment'
+              ? 'Entertainment Hall'
+              : room.kind === 'dining'
+                ? 'Dining Hall'
+                : `Indoor ${room.kind.charAt(0).toUpperCase() + room.kind.slice(1)}`
+        : 'Outdoors';
+      const distance = Number(Math.hypot(tile.x + 0.5 - pawn.x, tile.y + 0.5 - pawn.y).toFixed(2));
+      const roomQualityBoost = room ? Math.round((room.impressiveness - 30) * 0.12) : 0;
+      // Night/cold preference for warm indoor Cafe/Tavern; low-joy preference for Game Hall
+      const joyNeedBoost = kind === 'game_hall' && (pawn.joy ?? 75) < 45 ? 4 : 0;
+      const coldCafeBoost =
+        (kind === 'hearth_cafe' || kind === 'tavern_bar') && indoors && getAmbientTemperature(s) <= 8 ? 5 : 0;
+      const score = Number(
+        (
+          profile.baseAppeal +
+          (indoors ? profile.indoorBonus : 0) +
+          roomQualityBoost +
+          joyNeedBoost +
+          coldCafeBoost -
+          distance * 1.15
+        ).toFixed(2)
+      );
+
+      if (!best || score > best.score || (score === best.score && distance < best.distance)) {
+        best = {
+          x: tile.x,
+          y: tile.y,
+          tile,
+          venueKind: kind,
+          venueName: profile.venueName,
+          roomLabel,
+          indoors,
+          roomId,
+          moodBonus: profile.moodBonus + (indoors && room && room.impressiveness >= 60 ? 2 : 0),
+          stressRelief: profile.stressRelief,
+          joyGain: profile.joyGain,
+          distance,
+          score,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+

@@ -1,5 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptLiveAdviceResult,planningBrief,adoptFocusResult,focusLabel,adviceHold,briefFor,crewFor,clearAdvice,type AdviceOutcome } from '../game/ai/adviser';
+import {
+  acceptLiveAdviceResult,
+  planningBrief,
+  adoptFocusResult,
+  focusLabel,
+  adviceHold,
+  briefFor,
+  crewFor,
+  clearAdvice,
+  clearCouncilFeed,
+  estimateCouncilCallCost,
+  estimateSingleCallTokens,
+  getCouncilFeed,
+  isCallLimitReached,
+  normalizeCouncilCallLimit,
+  recordCouncilFeed,
+  requestProviderCouncil,
+  sanitizeCouncilText,
+  validateCouncilEndpoint,
+  validCouncilModel,
+  COUNCIL_CALL_LIMIT_PRESETS,
+  COUNCIL_FEED_MAX,
+  PROVIDER_PRESETS,
+  type AdviceOutcome,
+  type CouncilCallLimit,
+  type CouncilProviderId,
+} from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
@@ -8,6 +34,7 @@ type Kind='API'|'ChatGPT';
 export type PhoneDecisionTrace={
   mode:'direct'|'priority';
   job:string;
+  provider?:CouncilProviderId;
   leaderModel:string;
   crewModel:string;
   accepted:boolean;
@@ -16,12 +43,49 @@ export type PhoneDecisionTrace={
   plan?:string;
   blocker?:string;
 };
-type Link={kind:Kind;interval:number;result?:string;trace?:PhoneDecisionTrace;models:Model[];key:string;owner?:string;label?:string;leader:string;crew:string;grant:number;used:number;next:number;message:string;pending?:AbortController};
+type Model={slug:string;display_name:string};
+type Link={
+  kind:Kind;
+  provider:CouncilProviderId;
+  endpoint:string;
+  callLimit:CouncilCallLimit;
+  cap:number;
+  interval:number;
+  result?:string;
+  trace?:PhoneDecisionTrace;
+  models:Model[];
+  crewModels?:Model[];
+  key:string;
+  owner?:string;
+  label?:string;
+  leader:string;
+  crew:string;
+  grant:number;
+  used:number;
+  next:number;
+  message:string;
+  transientFailures?:number;
+  pending?:AbortController;
+};
+export const PHONE_DEVICE_PROFILE_KEY='rimfront_device_ai_profile_v1';
+export type StickyDeviceAIProfile={
+  provider:CouncilProviderId;
+  endpoint:string;
+  key:string;
+  leader:string;
+  crew:string;
+  interval:number;
+  callLimit:CouncilCallLimit;
+  autoReconnect:boolean;
+  rememberOnDevice:boolean;
+  models?:Model[];
+  crewModels?:Model[];
+};
 const links=new WeakMap<GameState,Link>();
 const device=()=>typeof location!=='undefined'&&typeof document!=='undefined'&&location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const hidden=()=>typeof document!=='undefined'&&document.hidden;
 export const PHONE_SESSION_LIMIT=6;
-const limit=PHONE_SESSION_LIMIT;
+const PROVIDER_ORDER:CouncilProviderId[]=['openai','gemini','anthropic','custom_bridge'];
 // Fresh per authorization, private to this document. Never use sessionStorage:
 // browsers can copy it into a duplicated tab.
 let tab='';
@@ -39,39 +103,303 @@ async function local(op:'status'|'login'|'respond'|'logout',body?:unknown,signal
   if(!r.ok)throw Object.assign(new Error('ChatGPT plan unavailable.'),{status:r.status});
   return r.json();
 }
+function dedupeModels(list:Model[]):Model[]{
+  const seen=new Set<string>();
+  const out:Model[]=[];
+  for(const m of list){
+    if(!seen.has(m.slug)){seen.add(m.slug);out.push(m)}
+  }
+  return out;
+}
+function isValidProviderModel(provider:CouncilProviderId,slug:unknown):slug is string{
+  return typeof slug==='string'&&(provider==='openai'?validPhoneModel(slug):validCouncilModel(provider,slug));
+}
+function sanitizeModelList(provider:CouncilProviderId,raw:unknown):Model[]{
+  if(!Array.isArray(raw))return [];
+  const valid:Model[]=[];
+  for(const item of raw){
+    if(item&&typeof item==='object'&&isValidProviderModel(provider,(item as {slug?:unknown}).slug)&&
+        typeof (item as {display_name?:unknown}).display_name==='string'){
+      valid.push({slug:(item as Model).slug,display_name:(item as Model).display_name.slice(0,80)});
+    }
+  }
+  return dedupeModels(valid);
+}
+function resolveProfileModels(profile:StickyDeviceAIProfile):{models:Model[];crewModels:Model[]}{
+  const preset=PROVIDER_PRESETS[profile.provider];
+  const leaderSeed:Model[]=[
+    ...(profile.models??[]),
+    ...preset.leaderModels.map(m=>({slug:m.slug,display_name:m.display_name})),
+    ...(isValidProviderModel(profile.provider,profile.leader)?[{slug:profile.leader,display_name:profile.leader}]:[]),
+  ];
+  const crewSeed:Model[]=[
+    ...(profile.crewModels??profile.models??[]),
+    ...preset.crewModels.map(m=>({slug:m.slug,display_name:m.display_name})),
+    ...(profile.crew!=='local'&&isValidProviderModel(profile.provider,profile.crew)?[{slug:profile.crew,display_name:profile.crew}]:[]),
+  ];
+  return {
+    models:sanitizeModelList(profile.provider,leaderSeed),
+    crewModels:sanitizeModelList(profile.provider,crewSeed),
+  };
+}
+function getDeviceStorage():Storage|null{
+  try{
+    if(typeof localStorage==='undefined')return null;
+    return localStorage;
+  }catch{return null}
+}
+function normalizeStickyProfile(raw:unknown):StickyDeviceAIProfile|null{
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const obj=raw as Record<string,unknown>;
+  const provider=obj.provider;
+  if(typeof provider!=='string'||!Object.hasOwn(PROVIDER_PRESETS,provider))return null;
+  const pid=provider as CouncilProviderId;
+  const preset=PROVIDER_PRESETS[pid];
+  const endpointRaw=typeof obj.endpoint==='string'&&obj.endpoint.trim()?obj.endpoint:preset.defaultEndpoint;
+  const endpointCheck=validateCouncilEndpoint(endpointRaw,pid);
+  if(!endpointCheck.ok)return null;
+  const key=typeof obj.key==='string'?obj.key.trim():'';
+  if(key.length>500||/[\r\n\u0000-\u001f\u007f]/.test(key))return null;
+  if(preset.requiresKey&&!key)return null;
+  const leader=typeof obj.leader==='string'?obj.leader.trim():'';
+  const crew=typeof obj.crew==='string'?obj.crew.trim():'local';
+  if(!isValidProviderModel(pid,leader))return null;
+  if(crew!=='local'&&!isValidProviderModel(pid,crew))return null;
+  const interval=obj.interval===60000?60000:300000;
+  const callLimit=normalizeCouncilCallLimit(obj.callLimit as CouncilCallLimit|number|string|undefined,PHONE_SESSION_LIMIT);
+  const rememberOnDevice=obj.rememberOnDevice!==false;
+  if(!rememberOnDevice)return null;
+  const autoReconnect=obj.autoReconnect!==false;
+  const models=sanitizeModelList(pid,obj.models);
+  const crewModels=sanitizeModelList(pid,obj.crewModels);
+  return {
+    provider:pid,
+    endpoint:endpointCheck.url,
+    key,
+    leader,
+    crew,
+    interval,
+    callLimit,
+    autoReconnect,
+    rememberOnDevice:true,
+    ...(models.length?{models}:{}),
+    ...(crewModels.length?{crewModels}:{}),
+  };
+}
+export function loadStickyPhoneProfile():StickyDeviceAIProfile|null{
+  const store=getDeviceStorage();
+  if(!store)return null;
+  try{
+    const raw=store.getItem(PHONE_DEVICE_PROFILE_KEY);
+    if(!raw)return null;
+    return normalizeStickyProfile(JSON.parse(raw));
+  }catch{return null}
+}
+export function saveStickyPhoneProfile(profile:StickyDeviceAIProfile):boolean{
+  const normalized=normalizeStickyProfile(profile);
+  if(!normalized)return false;
+  const store=getDeviceStorage();
+  if(!store)return false;
+  try{
+    store.setItem(PHONE_DEVICE_PROFILE_KEY,JSON.stringify(normalized));
+    return true;
+  }catch{return false}
+}
+export function pauseStickyPhoneAutoReconnect():void{
+  const saved=loadStickyPhoneProfile();
+  if(!saved||!saved.autoReconnect)return;
+  saveStickyPhoneProfile({...saved,autoReconnect:false});
+}
+export function forgetStickyPhoneProfile():void{
+  const store=getDeviceStorage();
+  if(!store)return;
+  try{store.removeItem(PHONE_DEVICE_PROFILE_KEY)}catch{ /* ignore storage restrictions */ }
+}
+function formatUsd(usd:number):string{
+  if(usd<=0)return '$0.00';
+  if(usd<0.001)return '<$0.001';
+  return '$'+usd.toFixed(4).replace(/0+$/,'').replace(/\.$/,'');
+}
 export function stopPhone(s:GameState){
   const x=links.get(s);
   if(x){links.delete(s);x.pending?.abort();x.key='';clearAdvice(s)}
 }
+export function disconnectPhone(s:GameState,forgetSaved=false){
+  if(forgetSaved)forgetStickyPhoneProfile();
+  else pauseStickyPhoneAutoReconnect();
+  stopPhone(s);
+}
 export const phoneLink=(s:GameState)=>links.get(s);
-export function startPhoneAPI(s:GameState,config:{key:string;models:Model[];leader:string;crew:string;interval?:number;reset?:()=>void}):boolean{
-  const models=config.models.filter(m=>validPhoneModel(m.slug)&&typeof m.display_name==='string');
+function attachStickyPhoneAPI(s:GameState,triggerTick:boolean):boolean{
+  if(!handsFreeActive(s)||!s.living||s.gameOver||s.victory)return false;
+  const existing=links.get(s);
+  if(existing){
+    if(existing.kind!=='API')return false;
+    const preset=PROVIDER_PRESETS[existing.provider];
+    const usable=Number.isFinite(existing.next)&&!isCallLimitReached(existing.used,existing.callLimit)&&
+      (!preset.requiresKey||Boolean(existing.key));
+    if(existing.grant===s.living.sessions)return usable;
+    existing.pending?.abort();
+    delete existing.pending;
+    clearAdvice(s);
+    if(usable){
+      existing.grant=s.living.sessions;
+      existing.next=0;
+      existing.transientFailures=0;
+      existing.message='Reconnected for Autopilot.';
+      if(triggerTick)tickPhone(s);
+      return true;
+    }
+    links.delete(s);
+  }
+  const saved=loadStickyPhoneProfile();
+  if(!saved||!saved.rememberOnDevice||!saved.autoReconnect)return false;
+  const {models,crewModels}=resolveProfileModels(saved);
+  if(!models.some(m=>m.slug===saved.leader)||(saved.crew!=='local'&&!crewModels.some(m=>m.slug===saved.crew)))return false;
+  const cap=saved.callLimit==='unlimited'?Infinity:saved.callLimit;
+  links.set(s,{
+    kind:'API',
+    provider:saved.provider,
+    endpoint:saved.endpoint,
+    callLimit:saved.callLimit,
+    cap,
+    interval:saved.interval,
+    models,
+    crewModels,
+    key:saved.key,
+    leader:saved.leader,
+    crew:saved.crew,
+    grant:s.living.sessions,
+    used:0,
+    next:0,
+    transientFailures:0,
+    message:'Reconnected saved device API.',
+  });
+  if(triggerTick)tickPhone(s);
+  return true;
+}
+export function ensureStickyPhoneAPI(s:GameState):boolean{
+  return attachStickyPhoneAPI(s,true);
+}
+export function startPhoneAPI(s:GameState,config:{
+  key:string;
+  models:Model[];
+  crewModels?:Model[];
+  leader:string;
+  crew:string;
+  interval?:number;
+  reset?:()=>void;
+  provider?:CouncilProviderId;
+  endpoint?:string;
+  callLimit?:CouncilCallLimit;
+  sessionCap?:CouncilCallLimit;
+  rememberOnDevice?:boolean;
+}):boolean{
+  const provider:CouncilProviderId=config.provider??'openai';
+  const preset=PROVIDER_PRESETS[provider];
+  if(!preset)return false;
+  const endpointCheck=validateCouncilEndpoint(config.endpoint??preset.defaultEndpoint,provider);
+  if(!endpointCheck.ok)return false;
+  const checkModel=(slug:string)=>isValidProviderModel(provider,slug);
+  const models=dedupeModels(config.models.filter(m=>checkModel(m.slug)&&typeof m.display_name==='string'));
+  const crewPool=dedupeModels((config.crewModels??config.models).filter(m=>checkModel(m.slug)&&typeof m.display_name==='string'));
   const trimmed=config.key.trim();
   const interval=config.interval===60000?60000:300000;
-  if(!handsFreeActive(s)||!s.living||!trimmed||!models.some(m=>m.slug===config.leader)||
-      config.crew!=='local'&&!models.some(m=>m.slug===config.crew))return false;
+  const callLimit=normalizeCouncilCallLimit(config.callLimit??config.sessionCap,PHONE_SESSION_LIMIT);
+  const cap=callLimit==='unlimited'?Infinity:callLimit;
+  if(!handsFreeActive(s)||!s.living||(preset.requiresKey&&!trimmed)||!models.some(m=>m.slug===config.leader)||
+      config.crew!=='local'&&!crewPool.some(m=>m.slug===config.crew))return false;
   config.reset?.();
   stopPhone(s);
-  links.set(s,{kind:'API',interval,models,key:trimmed,leader:config.leader,crew:config.crew,
-    grant:s.living.sessions,used:0,next:0,message:'Waiting for safe work.'});
+  if(config.rememberOnDevice===false){
+    forgetStickyPhoneProfile();
+  }else{
+    saveStickyPhoneProfile({
+      provider,
+      endpoint:endpointCheck.url,
+      key:trimmed,
+      leader:config.leader,
+      crew:config.crew,
+      models,
+      crewModels:crewPool,
+      interval,
+      callLimit,
+      autoReconnect:true,
+      rememberOnDevice:true,
+    });
+  }
+  links.set(s,{
+    kind:'API',provider,endpoint:endpointCheck.url,callLimit,cap,interval,models,crewModels:crewPool,
+    key:trimmed,leader:config.leader,crew:config.crew,
+    grant:s.living.sessions,used:0,next:0,transientFailures:0,message:'Waiting for safe work.',
+  });
   tickPhone(s);
+  return true;
+}
+export function setPhoneCallLimit(s:GameState,nextLimit:CouncilCallLimit):boolean{
+  const link=links.get(s);
+  if(!link||!Number.isFinite(link.next)||isCallLimitReached(link.used,link.callLimit))return false;
+  const normalized=normalizeCouncilCallLimit(nextLimit,link.callLimit);
+  link.callLimit=normalized;
+  link.cap=normalized==='unlimited'?Infinity:normalized;
+  if(link.kind==='API'){
+    const saved=loadStickyPhoneProfile();
+    if(saved&&saved.provider===link.provider){
+      saveStickyPhoneProfile({...saved,callLimit:normalized});
+    }
+  }
   return true;
 }
 export function setPhoneModel(s:GameState,role:'leader'|'crew',slug:string):boolean{
   const link=links.get(s);
-  if(!link||!Number.isFinite(link.next)||link.used>=limit)return false;
-  if(!(role==='crew'&&slug==='local')&&!link.models.some(m=>m.slug===slug))return false;
+  if(!link||!Number.isFinite(link.next)||isCallLimitReached(link.used,link.callLimit))return false;
+  const pool=role==='crew'?(link.crewModels??link.models):link.models;
+  if(!(role==='crew'&&slug==='local')&&!pool.some(m=>m.slug===slug))return false;
   // The request in flight already has a snapshot. Retain budget, grant and cooldown.
   link[role]=slug;
+  if(link.kind==='API'){
+    const saved=loadStickyPhoneProfile();
+    if(saved&&saved.provider===link.provider){
+      saveStickyPhoneProfile({...saved,[role]:slug,models:link.models,crewModels:link.crewModels??link.models});
+    }
+  }
   return true;
 }
 export function tickPhone(s:GameState){
-  const x=links.get(s);
-  if(!x)return false;
-  if(!handsFreeActive(s)||x.grant!==s.living?.sessions||s.gameOver||s.victory){
-    stopPhone(s);return false;
+  let x=links.get(s);
+  if(!handsFreeActive(s)||s.gameOver||s.victory){
+    if(x)stopPhone(s);
+    return false;
   }
-  if(x.pending||x.used>=limit||performance.now()<x.next||hidden())return true;
+  if(!x){
+    if(!attachStickyPhoneAPI(s,false))return false;
+    x=links.get(s);
+    if(!x)return false;
+  }
+  if(x.grant!==s.living?.sessions){
+    if(x.kind==='API'&&s.living){
+      x.pending?.abort();
+      delete x.pending;
+      clearAdvice(s);
+      const preset=PROVIDER_PRESETS[x.provider];
+      const stillUsable=Number.isFinite(x.next)&&!isCallLimitReached(x.used,x.callLimit)&&
+        (!preset.requiresKey||Boolean(x.key));
+      if(stillUsable){
+        x.grant=s.living.sessions;
+        x.next=0;
+        x.transientFailures=0;
+        x.message='Reconnected for Autopilot.';
+      }else{
+        links.delete(s);
+        if(!attachStickyPhoneAPI(s,false))return false;
+        x=links.get(s);
+        if(!x)return false;
+      }
+    }else{
+      stopPhone(s);return false;
+    }
+  }
+  if(x.pending||isCallLimitReached(x.used,x.callLimit)||performance.now()<x.next||hidden())return true;
   x.next=performance.now()+2400;
   const wait=adviceHold(s);
   if(wait){x.message=wait;return true}
@@ -83,95 +411,241 @@ export function tickPhone(s:GameState){
     x.message='No choice between work roles. Check who is on duty and which roles are enabled.';return true
   }
   const req=x.pending=new AbortController();
+  const crewRows=strategy?.profiles??crewFor(s,brief);
   const body={...brief,model:x.leader,...(strategy?{planning:true}:{}),
-    ...(x.crew==='local'?{}:{members:x.crew,crewOptions:strategy?.profiles??crewFor(s,brief)})};
+    ...(x.crew==='local'?{}:{members:x.crew,crewOptions:crewRows})};
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
     !s.gameOver&&!s.victory&&!hidden();
-  const reserve=()=>{if(!active()||x.used>=limit)return false;x.used++;return true};
+  const reserve=()=>{if(!active()||isCallLimitReached(x.used,x.callLimit))return false;x.used++;return true};
   x.message=(strategy?'Planning the next shifts · ':'Comparing ')+brief.options.map(o=>o.job).join(', ')+'…';
   x.next=performance.now()+x.interval;
   const timer=setTimeout(()=>req.abort(),60000);
-  const request=x.kind==='API'?requestPhoneOpenAI(x.key,body,req.signal,reserve):
-    requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve);
+  const request=x.kind==='ChatGPT'
+    ? requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve)
+    : x.provider==='openai'
+      ? requestPhoneOpenAI(x.key,body,req.signal,reserve)
+      : requestProviderCouncil({
+          provider:x.provider,endpoint:x.endpoint,key:x.key,
+          leaderModel:x.leader,crewModel:x.crew,planning:Boolean(strategy),
+        },brief,x.crew==='local'?undefined:crewRows,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
+    x.transientFailures=0;
     const mode:'direct'|'priority'=strategy?'priority':'direct';
     const job=brief.options[a.choice].job;
     const crewModel=a.worker!==undefined?body.members!:'Local AI';
+    const leaderTokens='leaderTokens' in a&&typeof a.leaderTokens==='number'?a.leaderTokens:estimateSingleCallTokens('leader',brief.options.length);
+    const crewTokens='crewTokens' in a&&typeof a.crewTokens==='number'?a.crewTokens:(a.worker!==undefined?estimateSingleCallTokens('crew',crewRows?.[a.choice]?.length??2):0);
+    const meta={
+      provider:x.provider,
+      leaderModel:body.model,
+      leaderTokens,
+      crewModel:x.crew==='local'?undefined:x.crew,
+      crewTokens,
+      crewReason:a.workerReason,
+      crewFallback:Boolean(a.memberFailed),
+      secrets:x.key?[x.key]:undefined,
+    };
     const outcome:AdviceOutcome=!active()
       ? {ok:false,blocker:hidden()?'Tab moved to the background. Local AI kept control.':
           req.signal.aborted?'Request was cancelled. Local AI kept control.':
           s.gameOver||s.victory?'Colony session ended.':'Autopilot session changed. Local AI kept control.'}
       : strategy
-        ? adoptFocusResult(s,brief,a.choice,a.reason,a.worker)
-        : acceptLiveAdviceResult(s,brief,a.choice,a.reason,a.worker);
+        ? adoptFocusResult(s,brief,a.choice,a.reason,a.worker,meta)
+        : acceptLiveAdviceResult(s,brief,a.choice,a.reason,a.worker,meta);
+    if(!active()&&!outcome.ok){
+      if(hidden())x.next=Math.min(x.next,performance.now()+5000);
+      recordCouncilFeed(s,{
+        role:'leader',provider:x.provider,model:body.model,proposal:(strategy?'priority:':'')+job,
+        status:'rejected',reason:outcome.blocker,estTokens:leaderTokens,
+      },meta.secrets);
+    }
     if(outcome.ok){
       x.result='Leader · '+body.model+' chose '+job+'. Crew · '+crewModel+' · '+outcome.actor+'.';
-      x.trace={mode,job:outcome.job,leaderModel:body.model,crewModel,accepted:true,
+      x.trace={mode,job:outcome.job,provider:x.provider,leaderModel:body.model,crewModel,accepted:true,
         actor:outcome.actor,actorId:outcome.actorId,plan:outcome.plan};
       x.message=a.reason+(a.workerReason?' '+a.workerReason:
         a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':'');
     }else{
       x.result=undefined;
-      x.trace={mode,job,leaderModel:body.model,crewModel,accepted:false,blocker:outcome.blocker};
+      x.trace={mode,job,provider:x.provider,leaderModel:body.model,crewModel,accepted:false,blocker:outcome.blocker};
       x.message=outcome.blocker;
     }
   }).catch((e:unknown)=>{
     if(links.get(s)!==x)return;
-    x.key='';x.next=Infinity;
-    x.message=req.signal.aborted?'Request timed out. Local AI continues.':
-      x.kind==='API'&&e instanceof Error?e.message:'Check your ChatGPT plan and sign in again. Local AI continues.';
-    x.trace={mode:strategy?'priority':'direct',job:brief.options.map(o=>o.job).join('/'),
+    const prevKey=x.key;
+    const errStatus=typeof (e as {status?:unknown})?.status==='number'?(e as {status:number}).status:0;
+    const transient=x.kind==='API'&&(req.signal.aborted||hidden()||errStatus===0||errStatus===408||errStatus>=500);
+    if(transient){
+      const failures=(x.transientFailures??0)+1;
+      x.transientFailures=failures;
+      const cooldownMs=Math.min(x.interval,15000*Math.min(4,failures));
+      x.next=performance.now()+cooldownMs;
+      const rawTransient=hidden()?'Tab moved to background. Will resume automatically. Local AI continues.':
+        req.signal.aborted?'Request timed out. Retrying after cooldown. Local AI continues.':
+        e instanceof Error?e.message:'Temporary network hiccup. Retrying after cooldown. Local AI continues.';
+      const cleanTransient=sanitizeCouncilText(rawTransient,125,prevKey?[prevKey]:undefined)||'Temporary network hiccup.';
+      x.message=/retry|resume/i.test(cleanTransient)?cleanTransient:cleanTransient+' Retrying after cooldown.';
+    }else{
+      x.key='';x.next=Infinity;
+      if(x.kind==='API'&&(errStatus===401||errStatus===403)){
+        pauseStickyPhoneAutoReconnect();
+      }
+      const rawMsg=req.signal.aborted?'Request timed out. Local AI continues.':
+        x.kind==='API'&&e instanceof Error?e.message:'Check your ChatGPT plan and sign in again. Local AI continues.';
+      x.message=sanitizeCouncilText(rawMsg,160,prevKey?[prevKey]:undefined)||'Adviser unavailable. Local AI continues.';
+    }
+    x.trace={mode:strategy?'priority':'direct',job:brief.options.map(o=>o.job).join('/'),provider:x.provider,
       leaderModel:body.model,crewModel:body.members??'Local AI',accepted:false,blocker:x.message};
+    recordCouncilFeed(s,{
+      role:'leader',provider:x.provider,model:body.model,proposal:brief.options.map(o=>o.job).join('/'),
+      status:'fallback',reason:x.message,estTokens:0,
+    },prevKey?[prevKey]:undefined);
   }).finally(()=>{
     clearTimeout(timer);delete x.pending;
-    if(x.used>=limit)x.key='';
+    if(isCallLimitReached(x.used,x.callLimit))x.key='';
   });
   return true;
 }
 const box='rounded-xl bg-[#17272d] border border-[#42555c] p-3 space-y-2 min-w-0';
 const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 ';
 const field='block w-full min-w-0 max-w-full rounded-lg bg-[#24383f] p-2 min-h-11 border border-white/20 text-base';
-type Model={slug:string;display_name:string};
-function ModelControls({kind,models,leader,crew,chooseLeader,chooseCrew}:{
-  kind:Kind;models:Model[];leader:string;crew:string;
+function ModelControls({kind,leaderModels,crewModels,leader,crew,chooseLeader,chooseCrew}:{
+  kind:Kind;leaderModels:Model[];crewModels:Model[];leader:string;crew:string;
   chooseLeader:(id:string)=>void;chooseCrew:(id:string)=>void;
 }){
-  const names=models.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
+  const leaderNames=leaderModels.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
+  const crewNames=crewModels.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
   return <>
-    <label className="block">Leader · selects a job
+    <label className="block">Leader Model · selects colony job or priority
       <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>chooseLeader(e.target.value)}>
-        {!leader&&<option value="" disabled>Choose leader model</option>}{names}
+        {!leader&&<option value="" disabled>Choose leader model</option>}{leaderNames}
       </select>
     </label>
-    <label className="block">Crew · selects a worker
+    <label className="block">Crew Model · selects qualified worker
       <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>chooseCrew(e.target.value)}>
         {!crew&&<option value="" disabled>Choose crew model</option>}
-        <option value="local">Local AI</option>{names}
+        <option value="local">Local AI (0 extra calls)</option>{crewNames}
       </select>
     </label>
-    {models.length===1&&<p className="text-xs text-[#f4cd9a]">This account listed one compatible model.</p>}
+    {leaderModels.length===1&&crewModels.length===1&&<p className="text-xs text-[#f4cd9a]">This account listed one compatible model.</p>}
   </>;
 }
+function CouncilFeedLog({s,update}:{s:GameState;update:()=>void}){
+  const feed=getCouncilFeed(s);
+  const badge=(status:'applied'|'rejected'|'fallback')=>
+    status==='applied'?'bg-emerald-900/70 text-emerald-200 border-emerald-500/40':
+    status==='rejected'?'bg-amber-900/70 text-amber-200 border-amber-500/40':
+    'bg-slate-800/80 text-slate-200 border-slate-500/40';
+  return <details data-testid="council-feed" className={box}>
+    <summary className="cursor-pointer min-h-11 py-2 font-bold text-[#f7c36e] flex items-center justify-between gap-2">
+      <span>Live Council Decisions</span>
+      <span className="text-xs font-normal text-[#b6e9d6]">{feed.length} / {COUNCIL_FEED_MAX}</span>
+    </summary>
+    <div className="space-y-2 pt-1">
+      {!feed.length
+        ? <p className="text-xs text-[#bfcdcd]">No council decisions recorded yet. Enable an adviser to watch Leader and Crew proposals validated live against local colony safety rules.</p>
+        : <>
+          <ul className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+            {feed.slice().reverse().map(entry=><li key={entry.id} className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-bold text-[#e5f3f2] uppercase tracking-wide">{entry.role} · {entry.provider}</span>
+                <span className={'px-1.5 py-0.5 rounded border text-[11px] font-semibold uppercase '+badge(entry.status)}>{entry.status}</span>
+              </div>
+              <p className="text-[#c9e6df] break-words"><strong>{entry.proposal}</strong> · {entry.model} · ~{entry.estTokens} tok</p>
+              <p className="text-[#bfcdcd] break-words">{entry.reason}</p>
+            </li>)}
+          </ul>
+          <button type="button" className={btn+'rim-btn-steel text-xs'} onClick={()=>{clearCouncilFeed(s);update()}}>Clear decision log</button>
+        </>}
+    </div>
+  </details>;
+}
+function CallLimitControls({callLimit,onChange,disabled=false}:{
+  callLimit:CouncilCallLimit;onChange:(next:CouncilCallLimit)=>void;disabled?:boolean;
+}){
+  const isUnlimited=callLimit==='unlimited';
+  const [customText,setCustomText]=useState(isUnlimited?'50':String(callLimit));
+  useEffect(()=>{
+    if(callLimit!=='unlimited')setCustomText(String(callLimit));
+  },[callLimit]);
+  return <div data-testid="call-limit-controls" className="space-y-1.5">
+    <div className="flex items-center justify-between gap-2">
+      <span className="font-semibold text-[#e5f3f2]">Session call budget</span>
+      <span className="text-xs text-[#b6e9d6]">{isUnlimited?'Unlimited (no cap)':callLimit+' calls'}</span>
+    </div>
+    <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="Call budget presets">
+      {COUNCIL_CALL_LIMIT_PRESETS.map(presetVal=>{
+        const selected=callLimit===presetVal;
+        return <button key={String(presetVal)} type="button" disabled={disabled}
+          aria-pressed={selected}
+          onClick={()=>onChange(presetVal)}
+          className={'min-h-11 rounded-lg px-1.5 py-2 text-xs font-bold '+(selected?'rim-btn-brass':'rim-btn-steel')}>
+          {presetVal==='unlimited'?'Unlimited':presetVal}
+        </button>;
+      })}
+    </div>
+    <div className="grid grid-cols-2 gap-2 items-end">
+      <label className="block text-xs">Custom call limit
+        <input className={field} type="number" min={1} step={1} inputMode="numeric"
+          aria-label="Custom session call limit"
+          disabled={disabled||isUnlimited}
+          value={isUnlimited?'':customText}
+          placeholder={isUnlimited?'Unlimited':'e.g. 50 or 500'}
+          onChange={e=>{
+            const raw=e.target.value;
+            setCustomText(raw);
+            if(/^\d+$/.test(raw)){
+              const parsed=Number(raw);
+              if(Number.isSafeInteger(parsed)&&parsed>=1)onChange(parsed);
+            }
+          }}/>
+      </label>
+      <button type="button" disabled={disabled} aria-pressed={isUnlimited}
+        onClick={()=>onChange(isUnlimited?normalizeCouncilCallLimit(customText,25):'unlimited')}
+        className={btn+(isUnlimited?'rim-btn-brass':'rim-btn-steel')+' text-xs'}>
+        {isUnlimited?'Unlimited calls: ON':'Unlimited calls'}
+      </button>
+    </div>
+  </div>;
+}
 export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
+  const [savedProfile,setSavedProfile]=useState<StickyDeviceAIProfile|null>(()=>loadStickyPhoneProfile());
+  const [rememberOnDevice,setRememberOnDevice]=useState<boolean>(()=>savedProfile?.rememberOnDevice??true);
   const [accounts,setAccounts]=useState<string[]>([]),[selected,choose]=useState('');
   const [show,setShow]=useState(false),[plan,setPlan]=useState(false);
+  const [provider,setProvider]=useState<CouncilProviderId>(()=>savedProfile?.provider??'openai');
+  const [endpoint,setEndpoint]=useState(()=>savedProfile?.endpoint??PROVIDER_PRESETS.openai.defaultEndpoint);
+  const [callLimit,setCallLimit]=useState<CouncilCallLimit>(()=>savedProfile?.callLimit??PHONE_SESSION_LIMIT);
   const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
-  const [list,options]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
-  const [leader,pick]=useState(''),[crew,pickCrew]=useState('');
-  const [interval,period]=useState(300000);
+  const [list,options]=useState<Model[]>([]),[crewList,setCrewList]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
+  const [leader,pick]=useState(()=>savedProfile?.leader??''),[crew,pickCrew]=useState(()=>savedProfile?.crew??'');
+  const [interval,period]=useState(()=>savedProfile?.interval??300000);
   const [account,identify]=useState<{owner:string;label:string;used:number}>();
   const [closing,setClosing]=useState(false),[warning,warn]=useState('');
   const attempt=useRef<AbortController|undefined>(undefined);
   const signing=useRef('');
   const link=phoneLink(s),enabled=handsFreeActive(s);
-  const init=(k:Kind,models:Model[])=>{
-    method(k);options(models);pick('');pickCrew('');
+  const preset=PROVIDER_PRESETS[provider];
+  const endpointCheck=validateCouncilEndpoint(endpoint,provider);
+  const activeLeader=link?.leader||leader||preset.defaultLeader;
+  const activeCrew=link?.crew||crew||'local';
+  const activeProvider=link?.provider??provider;
+  const activeCallLimit:CouncilCallLimit=link?.callLimit??callLimit;
+  const cost=estimateCouncilCallCost({
+    provider:activeProvider,
+    leaderModel:activeLeader,
+    crewModel:activeCrew,
+    callLimit:activeCallLimit,
+  });
+  const syncSaved=()=>setSavedProfile(loadStickyPhoneProfile());
+  const init=(k:Kind,models:Model[],nextCrewModels?:Model[],defaultL='',defaultC='')=>{
+    method(k);options(models);setCrewList(nextCrewModels??models);pick(defaultL);pickCrew(defaultC);
     setMsg(models.length?'Choose both roles. Select Local AI for crew to save requests.':'No compatible models. Check your access.');
   };
   const restore=(info:{active:string;used:number;models:Model[]},owner:string)=>{
     if(owner!==tab||typeof info.active!=='string'||!/^Account [0-9]+$/.test(info.active)||
-      !Number.isInteger(info.used)||info.used<0||info.used>limit||!Array.isArray(info.models))return false;
+      !Number.isInteger(info.used)||info.used<0||info.used>PHONE_SESSION_LIMIT||!Array.isArray(info.models))return false;
     const models=info.models.filter(m=>validPhoneModel(m.slug)&&typeof m.display_name==='string');
     if(!models.length)return false;
     identify({owner,label:info.active,used:info.used});
@@ -186,6 +660,27 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     };
   },[update]);
   useEffect(()=>{
+    if(!enabled||closing||busy)return;
+    if(ensureStickyPhoneAPI(s)){
+      syncSaved();
+      update();
+    }
+  },[s,enabled,s.living?.sessions,closing,busy,update]);
+  useEffect(()=>{
+    if(typeof document==='undefined')return;
+    const onVisible=()=>{
+      if(document.hidden||closing||busy)return;
+      if(handsFreeActive(s)){
+        ensureStickyPhoneAPI(s);
+        tickPhone(s);
+        syncSaved();
+        update();
+      }
+    };
+    document.addEventListener('visibilitychange',onVisible);
+    return ()=>document.removeEventListener('visibilitychange',onVisible);
+  },[s,closing,busy,update]);
+  useEffect(()=>{
     if(!device()||busy||closing||link||list.length||show)return;
     const req=new AbortController();
     void local('status',undefined,req.signal).then(r=>{
@@ -198,17 +693,76 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     }).catch(()=>{});
     return ()=>req.abort();
   },[busy,closing,link,list.length,show]);
+  function openSetupForm(){
+    const saved=loadStickyPhoneProfile();
+    setSavedProfile(saved);
+    if(saved){
+      setProvider(saved.provider);
+      setEndpoint(saved.endpoint);
+      setKey(saved.key);
+      setCallLimit(saved.callLimit);
+      period(saved.interval);
+      setRememberOnDevice(saved.rememberOnDevice);
+      if(saved.provider==='openai'){
+        options([]);
+        setCrewList([]);
+      }else{
+        const p=PROVIDER_PRESETS[saved.provider];
+        options(p.leaderModels);
+        setCrewList(p.crewModels);
+      }
+      pick(saved.leader);
+      pickCrew(saved.crew);
+    }
+    setShow(true);
+  }
+  function selectProvider(next:CouncilProviderId){
+    const nextPreset=PROVIDER_PRESETS[next];
+    const saved=loadStickyPhoneProfile();
+    setProvider(next);
+    setMsg('');
+    if(saved&&saved.provider===next){
+      setEndpoint(saved.endpoint);
+      setKey(saved.key);
+      setCallLimit(saved.callLimit);
+      period(saved.interval);
+      if(next==='openai'){
+        options([]);setCrewList([]);pick(saved.leader);pickCrew(saved.crew);
+      }else{
+        options(nextPreset.leaderModels);
+        setCrewList(nextPreset.crewModels);
+        pick(saved.leader);
+        pickCrew(saved.crew);
+      }
+      return;
+    }
+    setEndpoint(nextPreset.defaultEndpoint);
+    setKey('');
+    if(next==='openai'){
+      options([]);setCrewList([]);pick('');pickCrew('');
+    }else{
+      options(nextPreset.leaderModels);
+      setCrewList(nextPreset.crewModels);
+      pick(nextPreset.defaultLeader);
+      pickCrew(nextPreset.defaultCrew);
+    }
+  }
   function cancel(){
-    attempt.current?.abort();setBusy(false);setKey('');options([]);identify(undefined);setMsg('');setShow(false);
+    attempt.current?.abort();setBusy(false);setKey('');options([]);setCrewList([]);identify(undefined);setMsg('');setShow(false);method('API');
   }
   async function check(){
     const request=attempt.current=new AbortController();
     setBusy(true);setMsg('Checking model access…');
     try{
       const names=await testPhoneOpenAI(key.trim(),request.signal);
-      if(!request.signal.aborted)init('API',names.map(slug=>({slug,display_name:slug})));
+      const mapped=names.map(slug=>({slug,display_name:slug}));
+      if(!request.signal.aborted)init('API',mapped,mapped);
     }catch(e){if(!request.signal.aborted)setMsg(e instanceof Error?e.message:'Unable to check this key.')}
     finally{if(!request.signal.aborted)setBusy(false)}
+  }
+  function loadPresetModels(){
+    const p=PROVIDER_PRESETS[provider];
+    init('API',p.leaderModels,p.crewModels,p.defaultLeader,p.defaultCrew);
   }
   async function signIn(){
     cancel();
@@ -254,62 +808,175 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   }
   function stop(){
     const owner=link?.owner||account?.owner||signing.current;
-    cancel();stopPhone(s);update();
+    const isApi=link?.kind==='API';
+    cancel();
+    if(isApi)disconnectPhone(s,false);
+    else stopPhone(s);
+    syncSaved();
+    update();
     if(owner)void endSession(owner);
+  }
+  function forgetSavedKey(){
+    const owner=link?.owner||account?.owner||signing.current;
+    cancel();
+    disconnectPhone(s,true);
+    setRememberOnDevice(true);
+    setSavedProfile(null);
+    setMsg('Saved device key forgotten.');
+    update();
+    if(owner)void endSession(owner);
+  }
+  function toggleRemember(next:boolean){
+    setRememberOnDevice(next);
+    if(link&&link.kind==='API'){
+      if(next){
+        const presetForLink=PROVIDER_PRESETS[link.provider];
+        if(!presetForLink.requiresKey||link.key){
+          saveStickyPhoneProfile({
+            provider:link.provider,
+            endpoint:link.endpoint,
+            key:link.key,
+            leader:link.leader,
+            crew:link.crew,
+            models:link.models,
+            crewModels:link.crewModels??link.models,
+            interval:link.interval,
+            callLimit:link.callLimit,
+            autoReconnect:true,
+            rememberOnDevice:true,
+          });
+        }
+      }else{
+        forgetStickyPhoneProfile();
+      }
+      syncSaved();
+    }
+  }
+  function reconnectSaved(){
+    const saved=loadStickyPhoneProfile();
+    if(!saved)return;
+    saveStickyPhoneProfile({...saved,autoReconnect:true,rememberOnDevice:true});
+    syncSaved();
+    if(ensureStickyPhoneAPI(s)){
+      setMsg('');
+      update();
+    }
   }
   function start(){
     if(kind==='API'){
-      if(!startPhoneAPI(s,{key,models:list,leader,crew,interval,reset}))return;
+      const leaderPool=list.length?list:preset.leaderModels;
+      const crewPool=crewList.length?crewList:preset.crewModels;
+      const effectiveLeader=leader||(provider!=='openai'?preset.defaultLeader:'');
+      const effectiveCrew=crew||(provider!=='openai'?preset.defaultCrew:'');
+      if(!startPhoneAPI(s,{
+        key,models:leaderPool,crewModels:crewPool,leader:effectiveLeader,crew:effectiveCrew,interval,reset,
+        provider,endpoint,callLimit,rememberOnDevice,
+      }))return;
+      syncSaved();
       cancel();update();
       return;
     }
     if(!enabled||!list.find(m=>m.slug===leader)||crew!=='local'&&!list.find(m=>m.slug===crew))return;
-    if(!account||account.owner!==tab||account.used>=limit)return;
+    if(!account||account.owner!==tab||account.used>=PHONE_SESSION_LIMIT)return;
     reset();
-    links.set(s,{kind,interval,models:list,key:'',...account,leader,crew,grant:s.living!.sessions,used:account.used,next:0,message:'Waiting for safe work.'});
+    links.set(s,{
+      kind,provider:'openai',endpoint:PROVIDER_PRESETS.openai.defaultEndpoint,
+      callLimit:PHONE_SESSION_LIMIT,cap:PHONE_SESSION_LIMIT,
+      interval,models:list,crewModels:list,key:'',...account,leader,crew,
+      grant:s.living!.sessions,used:account.used,next:0,message:'Waiting for safe work.',
+    });
     cancel();tickPhone(s);update();
   }
   function changeModel(role:'leader'|'crew',slug:string){
     if(!link||links.get(s)!==link||!setPhoneModel(s,role,slug))return;
+    syncSaved();
     update();
   }
+  function changeCallLimit(next:CouncilCallLimit){
+    setCallLimit(next);
+    if(link&&links.get(s)===link&&link.kind==='API'&&setPhoneCallLimit(s,next)){
+      syncSaved();
+      update();
+    }
+  }
+  const limitReached=Boolean(link&&isCallLimitReached(link.used,link.callLimit));
   const seconds=link&&Number.isFinite(link.next)?Math.max(0,Math.ceil((link.next-performance.now())/1000)):0;
-  const status=link?link.message+(!link.pending&&link.used>=limit?' Limit reached. Local AI continues.':''):msg;
+  const status=link?link.message+(!link.pending&&limitReached?' Limit reached. Local AI continues.':''):msg;
+  const readyNonOpenAI=provider!=='openai'&&endpointCheck.ok&&(!preset.requiresKey||Boolean(key.trim()));
+  const budgetSummary=cost.callLimit==='unlimited'
+    ? 'Unlimited calls (no cap)'
+    : `Cap: ${cost.callLimit} calls/session`;
+  const maxCostSummary=cost.isLocalFree
+    ? 'Estimated cost: $0.00 (Local / Bridge)'
+    : cost.estMaxSessionUsd===null
+      ? `Est. ${formatUsd(cost.estUsdPerDecision)}/decision · pay-per-decision (no session cap)`
+      : `Est. ${formatUsd(cost.estUsdPerDecision)}/decision · max ${formatUsd(cost.estMaxSessionUsd)}/session`;
+  const rememberToggle=(
+    <label data-testid="remember-key-toggle" className="flex items-start gap-2 rounded-lg bg-[#101c20] border border-white/10 p-2 min-h-11 cursor-pointer">
+      <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[#f7c36e]" checked={rememberOnDevice}
+        disabled={busy} onChange={e=>toggleRemember(e.target.checked)}/>
+      <span className="text-xs text-[#d6e7e5]">
+        <strong className="block text-[#f6c987]">Remember key on this device</strong>
+        Saved only in this browser&apos;s local storage so Take Over or Safari reloads never drop your API key. Never stored in colony saves or exports.
+      </span>
+    </label>
+  );
   return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0">
     {!enabled&&startPilot&&!closing&&!busy&&<div className={box}>
       <b className="text-[#f6c987]">Autopilot is off</b>
       <p>Let residents build, assign work and handle threats. Automatic advice needs Autopilot. No AI request is sent until you enable an adviser.</p>
-      <button className={btn+'rim-btn-steel'} onClick={startPilot}>Start Autopilot here</button>
+      <button type="button" className={btn+'rim-btn-steel'} onClick={startPilot}>Start Autopilot here</button>
     </div>}
     {warning&&<p role="alert" className="text-amber-200">{warning}</p>}
     {closing?<p role="status">Signing out of ChatGPT…</p>:link?<div className={box}>
-      <b className="text-[#f6c987]">{link.label?'ChatGPT · '+link.label:'OpenAI API'} · Models</b>
-      {Number.isFinite(link.next)&&link.used<limit?<><ModelControls kind={link.kind} models={link.models}
+      <b className="text-[#f6c987]">{link.label?'ChatGPT · '+link.label:PROVIDER_PRESETS[link.provider].label+' · Hybrid Council'}</b>
+      {Number.isFinite(link.next)&&!limitReached?<><ModelControls kind={link.kind}
+          leaderModels={link.models} crewModels={link.crewModels??link.models}
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
-        <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. A crew model can use one extra request.</p>
+        {link.kind==='API'&&<CallLimitControls callLimit={link.callLimit} onChange={changeCallLimit}/>}
+        {link.kind==='API'&&rememberToggle}
+        <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. Choosing Local AI for Crew saves calls and tokens.</p>
       </>:<p>Disconnect to set up a new session.</p>}
-      <div className="border-t border-white/15 pt-2 space-y-1">
-        <strong className="text-[#b6e9d6]">{link.used===0?'No AI calls sent yet':link.used+' of '+limit+' AI calls used'}</strong>
-        <p className="text-xs text-[#cfddde]">{limit-link.used} calls left this session · Game limit only</p>
+      <div data-testid="council-cost-readout" className="border-t border-white/15 pt-2 space-y-1">
+        <strong className="text-[#b6e9d6]">
+          {link.used===0
+            ? 'No AI calls sent yet'
+            : link.callLimit==='unlimited'
+              ? `${link.used} AI calls used · Unlimited`
+              : `${link.used} of ${link.callLimit} AI calls used`}
+        </strong>
+        <p className="text-xs text-[#cfddde]">
+          {link.callLimit==='unlimited'?'No session cap':`${Math.max(0,link.callLimit-link.used)} calls left this session`} · ~{cost.estTokensPerDecision} tok/decision · {maxCostSummary}
+        </p>
         {link.result&&<p className="break-words" data-testid="shift-result"><strong>Last decision</strong><br/>{link.result}</p>}
         {focusLabel(s)&&<p className="text-[#b6e9d6]">{focusLabel(s)}</p>}
-        {link.pending?<p>Asking your models…</p>:link.used>0&&link.used<limit&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
+        {link.pending?<p>Asking your models…</p>:link.used>0&&!limitReached&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
       </div>
-      <button className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
-    </div>:list.length?<div className={box}>
-      {account&&<p>ChatGPT · {account.label} · {limit-account.used} requests left</p>}
-      <ModelControls kind={kind} models={list} leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
+      <button type="button" className={btn+'rim-btn-steel'} onClick={stop}>Disconnect {link.kind}</button>
+      {link.kind==='API'&&savedProfile&&<button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} onClick={forgetSavedKey}>Forget saved key</button>}
+    </div>:list.length&&(kind==='ChatGPT'||provider==='openai')?<div className={box}>
+      {account&&<p>ChatGPT · {account.label} · {PHONE_SESSION_LIMIT-account.used} requests left</p>}
+      <ModelControls kind={kind} leaderModels={list} crewModels={crewList.length?crewList:list}
+        leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
       <label className="block">Decision interval
         <select className={field} value={interval} onChange={e=>period(Number(e.target.value))}>
           <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
         </select>
       </label>
+      {kind==='API'&&<CallLimitControls callLimit={callLimit} onChange={setCallLimit}/>}
+      {kind==='API'&&rememberToggle}
+      <div data-testid="council-cost-readout" className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs text-[#cfddde] space-y-0.5">
+        <strong className="text-[#b6e9d6]">Estimated Usage / Budget</strong>
+        <p>{budgetSummary} · {cost.callsPerDecision} call{cost.callsPerDecision>1?'s':''}/decision · ~{cost.estTokensPerDecision} tokens</p>
+        <p>{maxCostSummary}</p>
+      </div>
       <p className="text-[#bfcdcd]">The leader compares safe jobs or sets a work priority for up to three game days. Crew chooses a qualified resident when there is a choice. Local AI handles emergencies and carries out the work.</p>
-      <p className="text-xs">Up to 6 calls per session. One for the leader and one if crew has a choice. Sends stock totals, job options and anonymous worker scores.</p>
-      <p>{kind==='API'?'Uses your paid OpenAI API balance.':'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
+      <p className="text-xs">{callLimit==='unlimited'?'Unlimited calls enabled for this session.':'Up to '+callLimit+' calls this session.'} One for the leader and one if crew has a choice. Sends stock totals, job options and anonymous worker scores only.</p>
+      <p>{kind==='API'?preset.billingNote:'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}
-      <button disabled={!enabled||!leader||!crew||account?.used===limit} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
-      <button className={btn+'rim-btn-steel'} onClick={stop}>Cancel connection</button>
+      <button type="button" disabled={!enabled||!leader||!crew||account?.used===PHONE_SESSION_LIMIT} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
+      <button type="button" className={btn+'rim-btn-steel'} onClick={stop}>Cancel connection</button>
+      {kind==='API'&&savedProfile&&<button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} onClick={forgetSavedKey}>Forget saved key</button>}
     </div>:<>
       <section className={box}>
         <strong className="text-[#f7c36e]">ChatGPT subscription</strong>
@@ -320,27 +987,79 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
               {accounts.map(a=><option key={a}>{a}</option>)}<option value="new">Add another account</option>
             </select>
           </label>}
-          <button disabled={busy} className={btn+'bg-white text-black'} onClick={signIn}>Sign in with ChatGPT</button>
+          <button type="button" disabled={busy} className={btn+'bg-white text-black'} onClick={signIn}>Sign in with ChatGPT</button>
         </>:<>
           <p>ChatGPT plan access is not available on this website yet. Sign in from the personal edition with its local service.</p>
-          <button aria-expanded={plan} className={btn+'rim-btn-steel'} onClick={()=>setPlan(!plan)}>Use a ChatGPT plan</button>
+          <button type="button" aria-expanded={plan} className={btn+'rim-btn-steel'} onClick={()=>setPlan(!plan)}>Use a ChatGPT plan</button>
           {plan&&<p>Start the personal edition on the same device and open http://127.0.0.1:18767/ in its browser. Open Colony AI there, choose Sign in with ChatGPT, and allow plan usage. Use Export save to move a colony. Never paste login codes here.</p>}
         </>}
       </section>
       <section className={box}>
-        <strong className="text-[#f7c36e]">OpenAI API</strong>
-        <p>Connect on this phone or tablet. No Mac required. API billing is separate from ChatGPT.</p>
+        <strong className="text-[#f7c36e]">Hybrid Council API / Bridge</strong>
+        <p>Connect OpenAI, Google Gemini, Anthropic, or a Local / Subscription Bridge on this phone or tablet. Local AI always validates every proposal and handles emergencies first.</p>
+        {!show&&savedProfile&&<div data-testid="saved-device-profile" className="rounded-lg bg-[#101c20] border border-[#42555c] p-2.5 space-y-2 text-xs">
+          <p className="text-[#b6e9d6] font-semibold">
+            Saved on this device · {PROVIDER_PRESETS[savedProfile.provider].label} · {savedProfile.leader}
+          </p>
+          <p className="text-[#bfcdcd]">
+            {savedProfile.autoReconnect
+              ? enabled
+                ? 'Auto-reconnect is ready for this Autopilot session.'
+                : 'Paused while you are in manual control. Will auto-reconnect when Autopilot resumes.'
+              : 'Disconnected on request. Your key stays saved on this device until you reconnect or forget it.'}
+          </p>
+          {!savedProfile.autoReconnect&&<button type="button" data-testid="reconnect-saved-api" disabled={!enabled||busy} className={btn+'rim-btn-brass text-xs'} onClick={reconnectSaved}>Reconnect saved API</button>}
+          <button type="button" className={btn+'rim-btn-steel text-xs'} disabled={busy} onClick={openSetupForm}>Edit saved API settings</button>
+          <button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} disabled={busy} onClick={forgetSavedKey}>Forget saved key</button>
+        </div>}
         {show?<>
-          <p className="text-xs text-[#f4cd9a]">Use a restricted personal key on a trusted device. Page scripts and extensions could read it. Sent only to OpenAI and kept only in this tab until disconnected or reloaded. Grant Models read and Responses write access only.</p>
-          <p className="text-xs">Check key only lists models. Once you enable advice, a paid call can set the next work priority even if the crew is busy.</p>
-          <label className="block">OpenAI API key
-            <input className={field} type="password" aria-label="OpenAI API key" value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
+          <div data-testid="provider-selector" role="radiogroup" aria-label="AI provider" className="grid grid-cols-2 gap-1.5">
+            {PROVIDER_ORDER.map(id=><button key={id} type="button" role="radio" aria-checked={provider===id}
+              disabled={busy} onClick={()=>selectProvider(id)}
+              className={'min-h-11 rounded-xl px-2 py-2 text-xs font-bold '+(provider===id?'rim-btn-brass':'rim-btn-steel')}>
+              {PROVIDER_PRESETS[id].label}
+            </button>)}
+          </div>
+          <p className="text-xs text-[#f4cd9a]">{preset.privacyNote}</p>
+          <p className="text-xs text-[#bfcdcd]">{preset.billingNote}</p>
+          {preset.allowsCustomEndpoint&&<label className="block">Bridge endpoint (HTTPS or localhost only)
+            <input className={field} type="url" aria-label="Bridge endpoint URL" value={endpoint} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" maxLength={256} disabled={busy} onChange={e=>setEndpoint(e.target.value)}/>
+            {!endpointCheck.ok&&<span role="alert" className="block text-xs text-amber-200 mt-1">{endpointCheck.error}</span>}
+          </label>}
+          <label className="block">{preset.label} {preset.requiresKey?'API key':'token (optional)'}
+            <input className={field} type="password" aria-label={preset.label+' API key'} placeholder={preset.keyPlaceholder} value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
           </label>
-          <button className={btn+'rim-btn-brass'} disabled={busy||!key.trim()} onClick={check}>Check key</button>
-        </>:<button className={btn+'rim-btn-brass'} disabled={busy} onClick={()=>setShow(true)}>Connect API</button>}
+          {rememberToggle}
+          {provider==='openai'?<>
+            <p className="text-xs">Check key only lists models (zero inference calls). Grant Models read and Responses write access only, or load safe presets.</p>
+            <button type="button" className={btn+'rim-btn-brass'} disabled={busy||!key.trim()} onClick={check}>Check key</button>
+            <button type="button" className={btn+'rim-btn-steel'} disabled={busy||!key.trim()} onClick={loadPresetModels}>Use OpenAI presets</button>
+          </>:<>
+            <ModelControls kind="API" leaderModels={preset.leaderModels} crewModels={preset.crewModels}
+              leader={leader||preset.defaultLeader} crew={crew||preset.defaultCrew}
+              chooseLeader={pick} chooseCrew={pickCrew}/>
+            <label className="block">Decision interval
+              <select className={field} value={interval} onChange={e=>period(Number(e.target.value))}>
+                <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
+              </select>
+            </label>
+            <CallLimitControls callLimit={callLimit} onChange={setCallLimit} disabled={busy}/>
+            <div data-testid="council-cost-readout" className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs text-[#cfddde] space-y-0.5">
+              <strong className="text-[#b6e9d6]">Estimated Usage / Budget</strong>
+              <p>{budgetSummary} · {cost.callsPerDecision} call{cost.callsPerDecision>1?'s':''}/decision · ~{cost.estTokensPerDecision} tokens</p>
+              <p>{maxCostSummary}</p>
+            </div>
+            {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}
+            <button type="button" disabled={!enabled||!readyNonOpenAI||busy} className={btn+'rim-btn-brass'} onClick={start}>Enable {preset.shortLabel} adviser</button>
+          </>}
+          {savedProfile&&<button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} disabled={busy} onClick={forgetSavedKey}>Forget saved key</button>}
+        </>:!savedProfile&&<button type="button" className={btn+'rim-btn-brass'} disabled={busy} onClick={openSetupForm}>Connect API / Bridge</button>}
       </section>
-      {(busy||show)&&<button className={btn+'rim-btn-steel'} onClick={busy&&!show?stop:cancel}>Cancel connection</button>}
+      {(busy||show)&&<button type="button" className={btn+'rim-btn-steel'} onClick={busy&&!show?stop:cancel}>Cancel connection</button>}
     </>}
+    <CouncilFeedLog s={s} update={update}/>
     <p data-testid="phone-status" className="text-[#abdfca] break-words" role="status">{status}</p>
   </div>
 }
+
+

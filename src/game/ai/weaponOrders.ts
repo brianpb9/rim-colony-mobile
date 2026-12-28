@@ -8,12 +8,57 @@ import { findPath, isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn, ResourceType, Tile, WeaponType } from '../types';
 import { learnFromWork } from '../social/learning';
 import { emitLiving } from './living';
+import {
+  evaluateWorkshopEnvironment,
+  getColonyToolQuality,
+  type ColonyToolQualityEval,
+  type WorkshopEnvironmentEval,
+} from '../production/materialChains15';
+import {
+  buildWeaponModularComponents,
+  salvageGearForBlueprint,
+} from '../production/modularCraft';
+import {
+  equipTrackedItem,
+  listTrackedItems,
+  recordWeaponKillDeed,
+  registerCraftedItem,
+  RIM_QUALITY_LABELS,
+  rollRimQualityTier,
+  unequipTrackedItem,
+  type RimQualityTier,
+  type TrackedItem,
+} from '../production/itemLineage';
+import {
+  getColonyManualCraftBonus,
+  type ColonyManualCraftBonus,
+} from '../production/supplyLogistics15';
 
 export const ORDER_LIMIT = 5;
 export const recipes = Object.values(WEAPONS).filter(w => w.craftCost);
-export type WeaponOrder = { id: number; weapon: WeaponType; work: number; fitted?: boolean; decision?: string };
+export type WeaponOrder = {
+  id: number;
+  weapon: WeaponType;
+  work: number;
+  fitted?: boolean;
+  decision?: string;
+  boosted?: boolean;
+  autoQuota?: boolean;
+  blueprintId?: string;
+  customName?: string;
+  inspired?: boolean;
+};
 export type WeaponOrders = { serial: number; items: WeaponOrder[]; fits?: Fit[] };
-type Fit = { id: number; weapon: WeaponType; maker: string; holder?: string; points: 2 | 4 | 6 };
+type Fit = {
+  id: number;
+  weapon: WeaponType;
+  maker: string;
+  holder?: string;
+  points: 2 | 4 | 6;
+  qualityTier?: RimQualityTier;
+  trackedItemId?: string;
+  makersMark?: string;
+};
 
 // The finishing builder sets the grade before earning practice for this piece.
 export function fitPoints(p: Pawn): Fit['points'] {
@@ -52,13 +97,27 @@ export function fitBonus(s: GameState, p: Pawn) {
 }
 
 // Called after availability is checked, before the atomic stash transfer.
-// An equipped copy keeps its mark through borrowing, returns and save/load.
+// An equipped copy keeps its mark and single-custody lineage through borrowing, returns and save/load.
 export function onWeaponSwap(s: GameState, p: Pawn, incoming: WeaponType) {
-  if (!s.weaponOrders?.fits?.length || incoming === p.weapon) return;
-  const outgoing = fitsFor(s,p.weapon).find(f => f.holder === p.id);
-  const best = fitsFor(s,incoming).find(f => f.holder === undefined);
-  if (outgoing) delete outgoing.holder;
-  if (best) best.holder = p.id;
+  if (incoming === p.weapon) return;
+  if (s.weaponOrders?.fits?.length) {
+    const outgoing = fitsFor(s,p.weapon).find(f => f.holder === p.id);
+    const best = fitsFor(s,incoming).find(f => f.holder === undefined);
+    if (outgoing) delete outgoing.holder;
+    if (best) best.holder = p.id;
+  }
+  // Sync single-custody TrackedItem lineage if any heirloom weapons exist in this colony.
+  if (s.itemLineage?.it?.length) {
+    const heldTracked = listTrackedItems(s, { category: 'weapon', holderId: p.id })
+      .find(i => i.baseKind === p.weapon);
+    if (heldTracked) unequipTrackedItem(s, heldTracked.id, s.day);
+    if (incoming !== 'fists') {
+      const storedTracked = listTrackedItems(s, { category: 'weapon', location: 'colony_storage' })
+        .filter(i => i.baseKind === incoming)
+        .sort((a, b) => b.renownScore - a.renownScore)[0];
+      if (storedTracked) equipTrackedItem(s, storedTracked.id, p, s.day);
+    }
+  }
 }
 
 export function benchSeconds(weapon: WeaponType, fitted = false) {
@@ -121,15 +180,53 @@ export function orderBlock(s: GameState, weapon: WeaponType) {
   return tables(s).length ? '' : 'Build a forge or dining table first.';
 }
 
-export function queueWeapon(s: GameState, weapon: WeaponType, fitted = false) {
+export function queueWeapon(
+  s: GameState,
+  weapon: WeaponType,
+  fitted = false,
+  options?: {
+    boosted?: boolean;
+    autoQuota?: boolean;
+    blueprintId?: string;
+    customName?: string;
+    inspired?: boolean;
+  }
+) {
   if (orderBlock(s, weapon)) return false;
   const items = weaponQueue(s);
   const serial = (items === s.weaponOrders?.items ? s.weaponOrders.serial : 0) + 1;
   if (!Number.isSafeInteger(serial)) return false;
+  const nextOrder: WeaponOrder = {
+    id: serial,
+    weapon,
+    work: 0,
+    ...(fitted ? { fitted } : {}),
+    ...(options?.boosted ? { boosted: true } : {}),
+    ...(options?.autoQuota ? { autoQuota: true } : {}),
+    ...(options?.blueprintId ? { blueprintId: options.blueprintId } : {}),
+    ...(options?.customName?.trim() ? { customName: options.customName.trim().slice(0, 42) } : {}),
+    ...(options?.inspired ? { inspired: true } : {}),
+  };
   s.weaponOrders = { ...(items === s.weaponOrders?.items ? s.weaponOrders : {}), serial,
-    items: [...items, { id: serial, weapon, work: 0, ...(fitted ? { fitted } : {}) }] };
+    items: [...items, nextOrder] };
   for (const p of s.pawns) if (p.job.type === 'idle' && p.roles.builder && availableForAssignment(s,p)) {
     p.idleWaitUntil = 0;
+  }
+  return true;
+}
+
+/** 1-tap `!` priority boost for any queued weapon order. */
+export function boostWeaponOrder(s: GameState, id: number, boosted?: boolean): boolean {
+  const queue = weaponQueue(s);
+  const order = queue.find(q => q.id === id);
+  if (!order) return false;
+  const next = boosted === undefined ? !order.boosted : boosted;
+  if (next) order.boosted = true;
+  else delete order.boosted;
+  if (next) {
+    for (const p of s.pawns) if (p.job.type === 'idle' && p.roles.builder && availableForAssignment(s,p)) {
+      p.idleWaitUntil = 0;
+    }
   }
   return true;
 }
@@ -174,9 +271,35 @@ export function benchStatus(s: GameState, order: WeaponOrder) {
 }
 
 export function availableWeaponOrder(s: GameState, p: Pawn) {
-  const first = weaponQueue(s)[0];
+  const queue = weaponQueue(s);
+  // Respect 1-tap `!` boosted orders ahead of standard FIFO queue without reordering IDs.
+  const first = queue.find(o => o.boosted) ?? queue[0];
   if (first && p.job.type === 'idle' && safe(s,p) && !benchWorker(s,first.id) &&
       !shortage(s, [first.weapon]) && tables(s).some(t => free(s,t))) return first;
+}
+
+/** Inspect real CDDA tool quality, workshop lighting/heat, and manual mastery modifiers for weapon forging. */
+export function getWeaponCraftModifiers(
+  s: GameState,
+  tile?: Tile,
+  pawn?: Pawn
+): {
+  tool: ColonyToolQualityEval;
+  env: WorkshopEnvironmentEval;
+  manual: ColonyManualCraftBonus;
+  speedMult: number;
+} {
+  const benchKind = tile?.structure?.type === 'forge' ? 'forge' : 'table';
+  const tool = getColonyToolQuality(s, benchKind === 'forge' ? 'FORGE' : 'HAMMER', pawn);
+  const env = evaluateWorkshopEnvironment(s, tile, pawn, benchKind);
+  const manual = getColonyManualCraftBonus(s, 'construction');
+  const masteryMult = manual.lostMasteryPenalty > 0 ? 1 - manual.lostMasteryPenalty : 1;
+  return {
+    tool,
+    env,
+    manual,
+    speedMult: Number((tool.speedMult * env.speedMult * masteryMult).toFixed(3)),
+  };
 }
 
 const near = (p: Pawn, t: Tile) => Math.hypot(p.x - t.x - .5, p.y - t.y - .5) <= 1.55;
@@ -194,7 +317,8 @@ export function startWeaponOrder(s: GameState, p: Pawn, id: number) {
     p.job = { type:'craft_weapon', weaponOrder:id, label:'Making ' + WEAPONS[o.weapon].name,
       targetX:t.x, targetY:t.y, progress:o.work, progressMax:benchSeconds(o.weapon, o.fitted) };
     o.decision = emitLiving(s,{kind:'decision',plan:orderPlan(o),actor:p.id,x:t.x,y:t.y,
-      text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the '+(t.structure?.type==='forge'?'forge.':'table.'), why:'The player ordered it.',
+      text:'I’ll make a ' + WEAPONS[o.weapon].name + ' at the '+(t.structure?.type==='forge'?'forge.':'table.'),
+      why: o.boosted ? 'Priority boosted order.' : o.autoQuota ? 'Colony armory auto-supply quota.' : 'The player ordered it.',
       next:'Use ' + price(o.weapon) + ' and prepare it for storage.'});
     return true;
   }
@@ -205,9 +329,11 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
   const j = p.job;
   if (j.type !== 'craft_weapon') return;
   const queue = weaponQueue(s);
-  const o = queue[0];
+  const idx = queue.findIndex(x => x.id === j.weaponOrder);
+  const o = idx >= 0 ? queue[idx] : undefined;
   const t = s.tiles[j.targetY ?? -1]?.[j.targetX ?? -1];
-  if (!o || j.weaponOrder !== o.id || !safe(s,p) || benchWorker(s,o.id) !== p ||
+  const isFrontOrBoosted = idx === 0 || Boolean(o?.boosted);
+  if (!o || !isFrontOrBoosted || !safe(s,p) || benchWorker(s,o.id) !== p ||
       !t || !usable(t) || !free(s,t,p) || shortage(s, [o.weapon])) return stop(p);
   if (!near(p,t)) {
     const next = p.path[0];
@@ -221,7 +347,8 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
     return;
   }
   p.path = [];
-  const work = o.work + dt * rate * (t.structure?.type==='forge'?1.25:1) * (1 + .035 * p.skills.construction);
+  const mods = getWeaponCraftModifiers(s, t, p);
+  const work = o.work + dt * rate * (t.structure?.type==='forge'?1.25:1) * mods.speedMult * (1 + .035 * p.skills.construction);
   if (work < benchSeconds(o.weapon, o.fitted)) {
     o.work = j.progress = work;
     return;
@@ -229,23 +356,119 @@ export function stepWeaponOrder(s: GameState, p: Pawn, dt: number, rate: number)
   // Pay only at completion. Legacy instant crafting also credits the armory,
   // so use the common resource debit here and give the parcel sole custody.
   const before = s.weaponStash?.[o.weapon] ?? 0;
-  const price = WEAPONS[o.weapon].craftCost;
-  if (!price || !canAfford(s,price)) return stop(p);
-  spendResources(s,price);
-  queue.shift();
+  const cost = WEAPONS[o.weapon].craftCost;
+  if (!cost || !canAfford(s,cost)) return stop(p);
+  spendResources(s,cost);
+  queue.splice(idx, 1);
   stop(p);
   const name = WEAPONS[o.weapon].name;
   const points = o.fitted ? fitPoints(p) : undefined;
+
+  // Living Heirloom Forge: 7-tier RimWorld quality + Inspiration + Maker's Mark + modular provenance!
+  const naturalInspiration =
+    !o.inspired &&
+    p.mood >= 88 &&
+    p.skills.construction >= 9 &&
+    ((o.id * 31 + Math.floor(s.day) * 17) % 10 === 0);
+  const deterministicRoll = (((o.id * 73 + Math.floor(s.day) * 19 + p.skills.construction * 11) % 100) / 100);
+  const qualityRoll = rollRimQualityTier({
+    skill: p.skills.construction,
+    roomBonus: mods.env.roomQualityBonus + (t.structure?.type === 'forge' ? 0.35 : 0),
+    toolBonus: mods.tool.qualityBonus,
+    darknessPenalty: mods.env.darknessPenalty,
+    injuryPenalty: mods.env.injuryPenalty,
+    mood: p.mood,
+    rest: p.rest,
+    inspired: Boolean(o.inspired || naturalInspiration),
+    manualFloor: mods.manual.qualityFloorBonus,
+    roll: deterministicRoll,
+  });
+
+  // Register single-custody TrackedItem provenance for fitted, blueprint, forge-crafted, or Excellent+ pieces.
+  let trackedItem: TrackedItem | undefined;
+  const shouldRegisterLineage =
+    Boolean(o.fitted || o.blueprintId || o.customName || t.structure?.type === 'forge' || qualityRoll.tierIndex >= 4);
+  if (shouldRegisterLineage) {
+    const modular = buildWeaponModularComponents(s, o.weapon, o.blueprintId);
+    const tierLabel = RIM_QUALITY_LABELS[qualityRoll.qualityTier];
+    const itemTitle = o.customName || `${tierLabel} ${name}`;
+    const makersMark = `Forged by ${p.name} · Day ${s.day}${qualityRoll.inspired ? ' (Inspired)' : ''}`;
+    const materialsUsed: Record<string, number> = {};
+    for (const [k, v] of Object.entries(cost)) {
+      if (typeof v === 'number' && v > 0) materialsUsed[k] = v;
+    }
+    trackedItem = registerCraftedItem(s, {
+      category: 'weapon',
+      baseKind: o.weapon,
+      name: itemTitle,
+      blueprintId: modular.blueprintId,
+      makerId: p.id,
+      makerName: p.name,
+      craftedDay: s.day,
+      quality: qualityRoll.legacyQuality,
+      qualityTier: qualityRoll.qualityTier,
+      makersMark,
+      inspired: qualityRoll.inspired,
+      materialOrigin: modular.materialOrigin,
+      weaponOrderId: o.id,
+      materialsUsed,
+      components: modular.components,
+      maxCondition: Math.round(100 * qualityRoll.durabilityMult),
+    });
+  }
+
   const label = points ? name + ' · ' + fitLabel(points) : name;
   const shipping = sendStock(s,p,label,{weapon:{id:o.id, weapon:o.weapon, maker:p.name, points}});
+  // Attach lineage metadata onto the Fit record when delivered locally.
+  if (trackedItem && points && s.weaponOrders?.fits?.length) {
+    const fit = s.weaponOrders.fits.find(f => f.id === o.id);
+    if (fit) {
+      fit.qualityTier = qualityRoll.qualityTier;
+      fit.trackedItemId = trackedItem.id;
+      fit.makersMark = trackedItem.makersMark;
+    }
+  }
   if (points) {
-    learnFromWork(s,p,'construction',.30,'fit-' + o.weapon);
+    learnFromWork(s,p,'construction',.30 * mods.manual.learningMult,'fit-' + o.weapon);
     addThought(p,'bench_pride','Proud of my ' + name,points / 2,120,s.gameTime);
   }
   sound.play('build');
   haptic(18,s);
-  addFloatingText(s,p.x,p.y-.5,shipping ? name+' ready' : '+1 ' + name,'#fbbf24');
+  addFloatingText(s,p.x,p.y-.5,shipping ? name+' ready' : '+1 ' + (trackedItem ? trackedItem.name : name),'#fbbf24');
   emitLiving(s,{kind:'effect',plan:orderPlan(o),decision:o.decision,actor:p.id,x:t.x,y:t.y,
-    text:p.name + (shipping ? ' finished a ' + label + '. Awaiting pickup.' : ' stored a ' + label + ' in the Armory.'),
+    text:p.name + (shipping ? ' finished a ' + label + '. Awaiting pickup.' : ' stored a ' + (trackedItem ? trackedItem.name : label) + ' in the Armory.'),
     before:String(before),after:shipping?'Awaiting pickup':String(before + 1)});
+}
+
+export function getCraftedHeirlooms(s: GameState): TrackedItem[] {
+  return listTrackedItems(s, { category: 'weapon' });
+}
+
+export function getPawnEquippedHeirloom(s: GameState, p: Pawn): TrackedItem | undefined {
+  return listTrackedItems(s, { category: 'weapon', holderId: p.id })[0];
+}
+
+export function recordHeirloomCombatKill(
+  s: GameState,
+  attacker: Pawn,
+  targetLabel: string
+): { ok: boolean; item?: TrackedItem } {
+  const held = getPawnEquippedHeirloom(s, attacker);
+  if (!held) return { ok: false };
+  return recordWeaponKillDeed(s, held.id, attacker, targetLabel, s.day);
+}
+
+export function salvageRaiderWeapon(
+  s: GameState,
+  crafter: Pawn,
+  weapon: WeaponType,
+  factionOrigin?: string
+) {
+  return salvageGearForBlueprint(s, crafter, {
+    name: WEAPONS[weapon]?.name ?? weapon,
+    category: 'weapon',
+    baseWeapon: weapon,
+    factionOrigin,
+    saveClanBlueprint: true,
+  });
 }

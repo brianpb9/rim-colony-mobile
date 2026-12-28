@@ -3,7 +3,14 @@ import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY } from '../constants';
 import { emitLiving } from '../ai/living';
 import { announce } from '../world/campNews';
-import { addPawnMemory, adjustRelation, getRelation, setSpeechBubble } from './social';
+import { evaluateBondArchetype, getPersonalityVectors, type BondArchetype } from './bonds';
+import {
+  addPawnMemory,
+  adjustRelation,
+  getRelation,
+  registerLivingStoriesBridge,
+  setSpeechBubble,
+} from './social';
 import type { GameState, Pawn, ResourceType, SkillKey } from '../types';
 
 export type AmbitionKind =
@@ -141,6 +148,36 @@ export interface SuccessionDebate {
   resolutionSummary?: string;
 }
 
+export type StoryletTemplateId =
+  | 'quiet_hearth_vow'
+  | 'rival_forge_wager'
+  | 'mentor_midnight_lesson'
+  | 'shieldmate_oath'
+  | 'burden_shared'
+  | 'whispered_leverage';
+
+export interface StoryletRecord {
+  id: string;
+  templateId: StoryletTemplateId;
+  seasonKey: string;
+  day: number;
+  title: string;
+  vignette: string;
+  actorIds: string[];
+  bondArchetype?: BondArchetype;
+  score: number;
+  effectSummary: string;
+}
+
+export interface StoryletDirectorResult {
+  fired: boolean;
+  reason: string;
+  seasonKey: string;
+  seasonCount: number;
+  maxPerSeason: number;
+  storylet?: StoryletRecord;
+}
+
 export interface LivingStoriesState {
   version: 1;
   serial: number;
@@ -149,6 +186,8 @@ export interface LivingStoriesState {
   deferredIntents: DeferredIntent[];
   resolutions: RequestEvaluation[];
   successionDebates: SuccessionDebate[];
+  firedStorylets?: StoryletRecord[];
+  storyletCountBySeason?: Record<string, number>;
 }
 
 export interface PairedCausalityComparison<T> {
@@ -1296,3 +1335,327 @@ export function summarizeColonyLivingStories(state: GameState): {
     structuresAvailable,
   };
 }
+
+interface StoryletCandidate {
+  templateId: StoryletTemplateId;
+  title: string;
+  vignette: string;
+  actorA: Pawn;
+  actorB: Pawn;
+  bondArchetype: BondArchetype;
+  score: number;
+  apply: () => string;
+}
+
+/**
+ * Wildermyth-inspired Score-Function Storylet Director:
+ * Evaluates live colony bonds, 8-vector personalities, stress, and secrets to fire at most
+ * `maxPerSeason` (default 2) concise micro-vignettes per season with role-appropriate actors
+ * and zero popup spam or repeated forbidden beats.
+ */
+export function stepStoryletDirector(
+  state: GameState,
+  options?: { maxPerSeason?: number; minScore?: number }
+): StoryletDirectorResult {
+  const maxPerSeason = Math.max(1, Math.min(3, Math.round(options?.maxPerSeason ?? 2)));
+  const minScore = options?.minScore ?? 45;
+  const seasonKey = `${state.year}:${state.season}`;
+  const stories = getLivingStoriesState(state);
+  if (!Array.isArray(stories.firedStorylets)) stories.firedStorylets = [];
+  if (!stories.storyletCountBySeason || typeof stories.storyletCountBySeason !== 'object') {
+    stories.storyletCountBySeason = {};
+  }
+
+  const seasonCount = stories.storyletCountBySeason[seasonKey] ?? 0;
+  if (seasonCount >= maxPerSeason) {
+    return {
+      fired: false,
+      reason: 'season_cap_reached',
+      seasonKey,
+      seasonCount,
+      maxPerSeason,
+    };
+  }
+
+  const actors = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && !p.mentalBreakType
+  );
+  if (actors.length < 2) {
+    return {
+      fired: false,
+      reason: 'insufficient_actors',
+      seasonKey,
+      seasonCount,
+      maxPerSeason,
+    };
+  }
+
+  const wasFiredRecently = (templateId: StoryletTemplateId, aId: string, bId: string): boolean => {
+    const pairKey = [aId, bId].sort().join('|');
+    return stories.firedStorylets!.some((rec) => {
+      if (rec.templateId !== templateId) return false;
+      const recKey = [...rec.actorIds].sort().join('|');
+      if (recKey === pairKey) return true;
+      return state.day - rec.day < 8;
+    });
+  };
+
+  const candidates: StoryletCandidate[] = [];
+
+  for (let i = 0; i < actors.length; i++) {
+    for (let j = i + 1; j < actors.length; j++) {
+      const a = actors[i];
+      const b = actors[j];
+      const va = getPersonalityVectors(a);
+      const vb = getPersonalityVectors(b);
+      const bond = evaluateBondArchetype(state, a, b);
+
+      // 1. Quiet Hearth Vow (Lovers; forbids Callous/Abrasive hostility)
+      if (
+        bond.archetype === 'lovers' &&
+        bond.opinion >= 45 &&
+        !wasFiredRecently('quiet_hearth_vow', a.id, b.id)
+      ) {
+        const score = 55 + bond.level * 10 + Math.max(0, (va.compassion + vb.compassion) * 0.12);
+        candidates.push({
+          templateId: 'quiet_hearth_vow',
+          title: `Quiet Vow: ${a.name} & ${b.name}`,
+          vignette: `${a.name} and ${b.name} lingered by the dying embers, trading quiet promises to survive the frontier together.`,
+          actorA: a,
+          actorB: b,
+          bondArchetype: 'lovers',
+          score,
+          apply: () => {
+            adjustRelation(state, a.id, b.id, 8, true);
+            if (a.psych) a.psych.stress = Math.max(0, a.psych.stress - 18);
+            if (b.psych) b.psych.stress = Math.max(0, b.psych.stress - 18);
+            addPawnMemory(state, a, {
+              kind: 'romance',
+              otherId: b.id,
+              otherName: b.name,
+              moodDelta: 8,
+              opinionDelta: 0,
+              summary: `Shared a quiet hearthside vow with ${b.name} during ${state.season}.`,
+            });
+            setSpeechBubble(a, '❤️', state.gameTime, 4.5, 'Always.');
+            setSpeechBubble(b, '❤️', state.gameTime, 4.5, 'Always.');
+            return '+8 Mutual Opinion, -18 Stress each';
+          },
+        });
+      }
+
+      // 2. Rival Forge Wager (Sworn Rivals; forbids Kind-only non-competitive pairs)
+      if (
+        bond.archetype === 'sworn_rivals' &&
+        (va.ambition > -20 || vb.ambition > -20) &&
+        !wasFiredRecently('rival_forge_wager', a.id, b.id)
+      ) {
+        const score = 52 + bond.level * 11 + Math.max(0, (va.ambition + vb.ambition) * 0.14);
+        candidates.push({
+          templateId: 'rival_forge_wager',
+          title: `Rival Wager: ${a.name} vs ${b.name}`,
+          vignette: `${a.name} challenged ${b.name} to outwork each other before dusk—bitter pride sharpening both of their hands.`,
+          actorA: a,
+          actorB: b,
+          bondArchetype: 'sworn_rivals',
+          score,
+          apply: () => {
+            if (a.psych) a.psych.focus = Math.min(100, a.psych.focus + 14);
+            if (b.psych) b.psych.focus = Math.min(100, b.psych.focus + 14);
+            const abEdge = getRelation(state, a.id, b.id);
+            abEdge.bondXp = Math.min(500, (abEdge.bondXp ?? 0) + 35);
+            addPawnMemory(state, a, {
+              kind: 'chat',
+              otherId: b.id,
+              otherName: b.name,
+              moodDelta: 3,
+              opinionDelta: -4,
+              summary: `Refused to lose a prideful work wager against rival ${b.name}.`,
+            });
+            setSpeechBubble(a, '⚡', state.gameTime, 4.5, 'Watch this!');
+            setSpeechBubble(b, '⚡', state.gameTime, 4.5, 'Try me.');
+            return '+14 Focus each, Sworn Rivalry deepened';
+          },
+        });
+      }
+
+      // 3. Shieldmate Oath (Blood Siblings / rescued comrades)
+      if (
+        bond.archetype === 'blood_siblings' &&
+        !wasFiredRecently('shieldmate_oath', a.id, b.id)
+      ) {
+        const score = 54 + bond.level * 10 + Math.max(0, (va.courage + vb.courage) * 0.12);
+        candidates.push({
+          templateId: 'shieldmate_oath',
+          title: `Shieldmate Oath: ${a.name} & ${b.name}`,
+          vignette: `${a.name} and ${b.name} checked each other's gear straps and swore neither would leave the other behind in a raid.`,
+          actorA: a,
+          actorB: b,
+          bondArchetype: 'blood_siblings',
+          score,
+          apply: () => {
+            adjustRelation(state, a.id, b.id, 7, true);
+            const edge = getRelation(state, a.id, b.id);
+            edge.bondXp = Math.min(500, (edge.bondXp ?? 0) + 40);
+            addPawnMemory(state, a, {
+              kind: 'fought_together',
+              otherId: b.id,
+              otherName: b.name,
+              moodDelta: 6,
+              opinionDelta: 0,
+              summary: `Swore a shieldmate oath with ${b.name}.`,
+            });
+            setSpeechBubble(a, '🛡️', state.gameTime, 4.5, 'Got your back.');
+            return '+7 Opinion, Blood Siblings bond XP +40';
+          },
+        });
+      }
+
+      // 4. Mentor Midnight Lesson (Mentor/Protege)
+      if (
+        bond.archetype === 'mentor_protege' &&
+        !wasFiredRecently('mentor_midnight_lesson', a.id, b.id)
+      ) {
+        const score = 50 + bond.level * 9 + Math.max(0, (va.curiosity + vb.curiosity) * 0.15);
+        candidates.push({
+          templateId: 'mentor_midnight_lesson',
+          title: `Lantern Lesson: ${a.name} & ${b.name}`,
+          vignette: `${a.name} and ${b.name} traded hard-won frontier craft notes by lantern light long after supper.`,
+          actorA: a,
+          actorB: b,
+          bondArchetype: 'mentor_protege',
+          score,
+          apply: () => {
+            adjustRelation(state, a.id, b.id, 6, true);
+            if (b.psych) b.psych.focus = Math.min(100, b.psych.focus + 12);
+            addPawnMemory(state, b, {
+              kind: 'mentored',
+              otherId: a.id,
+              otherName: a.name,
+              moodDelta: 6,
+              opinionDelta: 0,
+              summary: `Learned frontier craft subtleties from ${a.name} by lantern light.`,
+            });
+            setSpeechBubble(a, '📖', state.gameTime, 4.5, 'Steady hands.');
+            return '+6 Opinion, +12 Protege Focus';
+          },
+        });
+      }
+
+      // 5. Burden Shared (One stressed >= 90, other Compassionate & non-rival)
+      const [stressed, helper] =
+        (a.psych?.stress ?? 0) >= (b.psych?.stress ?? 0) ? [a, b] : [b, a];
+      const helperVec = getPersonalityVectors(helper);
+      if (
+        (stressed.psych?.stress ?? 0) >= 90 &&
+        helperVec.compassion >= 15 &&
+        bond.archetype !== 'sworn_rivals' &&
+        !wasFiredRecently('burden_shared', stressed.id, helper.id)
+      ) {
+        const score = 50 + Math.min(35, (stressed.psych!.stress - 80) * 0.25) + helperVec.compassion * 0.2;
+        candidates.push({
+          templateId: 'burden_shared',
+          title: `Burden Shared: ${helper.name} Calms ${stressed.name}`,
+          vignette: `Noticing ${stressed.name} fraying at the edges, ${helper.name} sat beside them with warm tea and listened without judgment.`,
+          actorA: helper,
+          actorB: stressed,
+          bondArchetype: bond.archetype,
+          score,
+          apply: () => {
+            if (stressed.psych) {
+              stressed.psych.stress = Math.max(0, stressed.psych.stress - 32);
+              stressed.psych.stressLevel =
+                stressed.psych.stress >= 400
+                  ? 4
+                  : stressed.psych.stress >= 300
+                    ? 3
+                    : stressed.psych.stress >= 200
+                      ? 2
+                      : stressed.psych.stress >= 100
+                        ? 1
+                        : 0;
+            }
+            adjustRelation(state, stressed.id, helper.id, 10, true);
+            addPawnMemory(state, stressed, {
+              kind: 'chat',
+              otherId: helper.id,
+              otherName: helper.name,
+              moodDelta: 8,
+              opinionDelta: 0,
+              summary: `${helper.name} talked me down from the brink over warm tea.`,
+            });
+            setSpeechBubble(helper, '💛', state.gameTime, 4.5, 'Breathe.');
+            return '-32 Stress for burdened colonist, +10 Opinion';
+          },
+        });
+      }
+    }
+  }
+
+  candidates.sort((x, y) => y.score - x.score || x.templateId.localeCompare(y.templateId));
+  const best = candidates[0];
+  if (!best || best.score < minScore) {
+    return {
+      fired: false,
+      reason: 'no_qualifying_storylet',
+      seasonKey,
+      seasonCount,
+      maxPerSeason,
+    };
+  }
+
+  const effectSummary = best.apply();
+  stories.serial += 1;
+  const record: StoryletRecord = {
+    id: `storylet_${stories.serial}`,
+    templateId: best.templateId,
+    seasonKey,
+    day: state.day,
+    title: best.title,
+    vignette: best.vignette,
+    actorIds: [best.actorA.id, best.actorB.id],
+    bondArchetype: best.bondArchetype,
+    score: Math.round(best.score),
+    effectSummary,
+  };
+
+  stories.firedStorylets.push(record);
+  if (stories.firedStorylets.length > 24) {
+    stories.firedStorylets.shift();
+  }
+  stories.storyletCountBySeason[seasonKey] = seasonCount + 1;
+
+  emitLiving(state, {
+    kind: 'effect',
+    action: 'storylet',
+    actor: best.actorA.id,
+    other: best.actorB.id,
+    plan: record.id,
+    text: `${best.vignette} (${effectSummary})`,
+    x: best.actorA.x,
+    y: best.actorA.y,
+  });
+  announce(state, {
+    actor: best.actorA,
+    other: best.actorB,
+    category: 'house',
+    title: best.title,
+    text: best.vignette,
+    plan: record.id,
+  });
+
+  return {
+    fired: true,
+    reason: 'storylet_fired',
+    seasonKey,
+    seasonCount: seasonCount + 1,
+    maxPerSeason,
+    storylet: record,
+  };
+}
+
+registerLivingStoriesBridge({
+  stepDeferredIntents,
+  stepStoryletDirector,
+});
+

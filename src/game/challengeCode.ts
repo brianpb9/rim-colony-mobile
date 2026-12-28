@@ -516,3 +516,68 @@ export function findChallengePreset(codeOrId: string): ChallengePreset | undefin
   if (!decoded.ok || !decoded.code) return undefined;
   return CURATED_CHALLENGE_PRESETS.find((p) => p.code === decoded.code);
 }
+
+/**
+ * Wave 8 (W8-E): Privacy-Safe Seed + Challenge Code + Legacy Saga Export.
+ * Combines the canonical RF1 challenge code with non-PII campaign telemetry
+ * (day survived, biome/difficulty/scenario summary, and legacy vault echo counts).
+ * Never exports colonist names, colony names, save data, or credentials.
+ */
+export interface ChallengeShareBundle {
+  version: 1;
+  code: string;
+  config: ChallengeConfig;
+  summary: string;
+  dayReached: number;
+  legacyHeroEchoes: number;
+  legacyHeirloomEchoes: number;
+  activeWorldStateCount: number;
+  shareLine: string;
+}
+
+export function buildLegacyShareBundle(
+  state: GameState,
+  options?: {
+    legacyHeroEchoes?: number;
+    legacyHeirloomEchoes?: number;
+    activeWorldStateCount?: number;
+  }
+): ChallengeShareBundle {
+  const config = challengeFromState(state);
+  const code = encodeChallengeCode(config);
+  const summary = describeChallenge(config);
+  const dayReached = Math.max(1, Math.floor(Number.isFinite(state.day) ? state.day : 1));
+  const legacyHeroEchoes = Math.max(0, Math.floor(options?.legacyHeroEchoes ?? 0));
+  const legacyHeirloomEchoes = Math.max(0, Math.floor(options?.legacyHeirloomEchoes ?? 0));
+  const activeWorldStateCount = Math.max(0, Math.floor(options?.activeWorldStateCount ?? 0));
+
+  const tags: string[] = [`Day ${dayReached}`];
+  if (legacyHeroEchoes > 0) tags.push(`${legacyHeroEchoes} Vault Heroes`);
+  if (legacyHeirloomEchoes > 0) tags.push(`${legacyHeirloomEchoes} Heirlooms`);
+  if (activeWorldStateCount > 0) tags.push(`${activeWorldStateCount} World Shifts`);
+
+  const shareLine = `RimFront Challenge ${code} · ${summary} · ${tags.join(' · ')}`;
+  return {
+    version: 1,
+    code,
+    config,
+    summary,
+    dayReached,
+    legacyHeroEchoes,
+    legacyHeirloomEchoes,
+    activeWorldStateCount,
+    shareLine,
+  };
+}
+
+export function encodeLegacyChallengeNote(
+  state: GameState,
+  options?: {
+    legacyHeroEchoes?: number;
+    legacyHeirloomEchoes?: number;
+    activeWorldStateCount?: number;
+  }
+): string {
+  return buildLegacyShareBundle(state, options).shareLine;
+}
+

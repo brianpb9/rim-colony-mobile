@@ -66,13 +66,14 @@ import {
   TRADE_OFFERS,
   WEAPONS,
 } from './constants';
-import { getColonyIndex, getRoomAt, isTileIndoors, markGridDirty } from './colonyIndex';
+import { getColonyIndex, getRoomAt, isTileIndoors, markGridDirty, type RoomKind } from './colonyIndex';
 import { isAtCamp } from './character/journey';
 import { chooseUtilityJob, sampleColonyActivity, shouldPreemptJob } from './ai/utility';
-import { stepLoadShedding } from './ai/roomDynamics';
+import { computeRoomTemperatures, stepLoadShedding, type RoomThermalState } from './ai/roomDynamics';
 import {
   addPawnMemory,
   adjustRelation,
+  applyPawnStress,
   evaluateReciprocityForPawn,
   reviewBedOffers,
   getRelation,
@@ -119,6 +120,7 @@ import {
 import { sound } from './sound';
 import { maybeRecordRiverMedicTreatmentMemory, stepFirstLight } from './story/firstLight';
 import { stepEarlyPrototypes } from './story/earlyPrototypes';
+import { stepLiveRuntimeBridge } from './liveRuntimeBridge';
 import {
   ActiveTool,
   BiomeType,
@@ -1005,6 +1007,336 @@ export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' 
   else if (state.weather.type === 'cold_snap') weatherDelta = -16;
   else if (state.weather.type === 'rain') weatherDelta = -3;
   return Math.round(base + seasonDelta + diurnal + weatherDelta);
+}
+
+interface CachedRoomThermalSnapshot {
+  bucket: number;
+  gridVersion: number;
+  ambientTemp: number;
+  powered: boolean;
+  openDoorSig: string;
+  map: Map<number, RoomThermalState>;
+}
+
+const roomThermalCache = new WeakMap<GameState, CachedRoomThermalSnapshot>();
+
+function computeOpenDoorSignature(state: GameState): string {
+  let sig = '';
+  const w = state.width;
+  const h = state.height;
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.dead || !isAtCamp(p)) continue;
+    const tx = Math.floor(p.x);
+    const ty = Math.floor(p.y);
+    if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+    if (state.tiles[ty]?.[tx]?.structure?.type === 'door') {
+      sig += `${tx},${ty};`;
+    }
+  }
+  return sig;
+}
+
+export function getCachedRoomThermalMap(state: GameState): Map<number, RoomThermalState> {
+  const idx = getColonyIndex(state);
+  if (idx.rooms.size === 0) {
+    return new Map<number, RoomThermalState>();
+  }
+  const bucket = Math.floor(state.gameTime);
+  const gridVersion = state.gridVersion ?? 0;
+  const ambientTemp = getAmbientTemperature(state);
+  const powered = getColonyPower(state).powered;
+  const openDoorSig = computeOpenDoorSignature(state);
+
+  const cached = roomThermalCache.get(state);
+  if (
+    cached &&
+    cached.bucket === bucket &&
+    cached.gridVersion === gridVersion &&
+    cached.ambientTemp === ambientTemp &&
+    cached.powered === powered &&
+    cached.openDoorSig === openDoorSig
+  ) {
+    return cached.map;
+  }
+
+  const map = computeRoomTemperatures(state);
+  roomThermalCache.set(state, {
+    bucket,
+    gridVersion,
+    ambientTemp,
+    powered,
+    openDoorSig,
+    map,
+  });
+  return map;
+}
+
+export function getLiveRoomTemperatureAt(
+  state: GameState,
+  x: number,
+  y: number
+): RoomThermalState & { enclosed: boolean } {
+  const ambientTemp = getAmbientTemperature(state);
+  const tx = Math.max(0, Math.min(state.width - 1, Math.floor(x)));
+  const ty = Math.max(0, Math.min(state.height - 1, Math.floor(y)));
+  const idx = getColonyIndex(state);
+  const roomId = idx.roomGrid[ty * idx.width + tx] ?? 0;
+  if (roomId <= 0) {
+    const comfort: RoomThermalState['thermalComfort'] =
+      ambientTemp <= 2
+        ? 'freezing'
+        : ambientTemp < 14
+          ? 'chilly'
+          : ambientTemp <= 26
+            ? 'comfortable'
+            : ambientTemp <= 33
+              ? 'warm'
+              : 'hot';
+    return {
+      roomId: 0,
+      enclosed: false,
+      ambientTemp,
+      roomTemp: ambientTemp,
+      insulation: 0,
+      doorCount: 0,
+      openDoorCount: 0,
+      adjacentRoomIds: [],
+      heatGainC: 0,
+      coolingGainC: 0,
+      doorExchangeDeltaC: 0,
+      thermalComfort: comfort,
+    };
+  }
+  const thermalMap = getCachedRoomThermalMap(state);
+  const thermal = thermalMap.get(roomId);
+  if (thermal) {
+    return { ...thermal, enclosed: true };
+  }
+  return {
+    roomId,
+    enclosed: true,
+    ambientTemp,
+    roomTemp: ambientTemp,
+    insulation: 0.7,
+    doorCount: 0,
+    openDoorCount: 0,
+    adjacentRoomIds: [],
+    heatGainC: 0,
+    coolingGainC: 0,
+    doorExchangeDeltaC: 0,
+    thermalComfort: ambientTemp <= 2 ? 'freezing' : ambientTemp < 14 ? 'chilly' : 'comfortable',
+  };
+}
+
+export interface RoomWorkModifiers {
+  roomId: number;
+  enclosed: boolean;
+  roomKind: RoomKind | 'outdoors';
+  matchedRole: boolean;
+  cleanliness: number;
+  hasLight: boolean;
+  cramped: boolean;
+  speedMultiplier: number;
+  qualityShift: number;
+  qualityBonus: number;
+  foodPoisonRiskDelta: number;
+  summary: string;
+}
+
+const ROOM_SYNERGY_STATIONS = new Set<StructureType>([
+  'forge',
+  'mill',
+  'sewing_table',
+  'loom',
+  'herb_bench',
+  'stove',
+  'research_bench',
+]);
+
+function roomHasDedicatedLight(state: GameState, roomId: number): boolean {
+  const idx = getColonyIndex(state);
+  const w = idx.width;
+  const powered = getColonyPower(state).powered;
+  const checkTiles = (tiles: Tile[] | undefined, needsPower: boolean) => {
+    if (!tiles?.length) return false;
+    if (needsPower && !powered) return false;
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!t.structure || t.structure.hp <= 0 || t.fire || t.designation === 'deconstruct') continue;
+      if (idx.roomGrid[t.y * w + t.x] === roomId) return true;
+    }
+    return false;
+  };
+  return (
+    checkTiles(idx.structureTiles.lamp, true) ||
+    checkTiles(idx.structureTiles.torch, false) ||
+    checkTiles(idx.structureTiles.campfire, false) ||
+    checkTiles(idx.structureTiles.heater, true)
+  );
+}
+
+/**
+ * Computes measurable work-speed & quality modifiers for crafting, cooking,
+ * medical prep, and research stations based on enclosed room role, cleanliness,
+ * lighting, and floor space.
+ */
+export function getStationRoomWorkModifiers(
+  state: GameState,
+  x: number | undefined,
+  y: number | undefined,
+  stationType?: StructureType
+): RoomWorkModifiers {
+  if (x === undefined || y === undefined) {
+    return {
+      roomId: 0,
+      enclosed: false,
+      roomKind: 'outdoors',
+      matchedRole: false,
+      cleanliness: 0.7,
+      hasLight: true,
+      cramped: false,
+      speedMultiplier: 1.0,
+      qualityShift: 0,
+      qualityBonus: 0,
+      foodPoisonRiskDelta: 0,
+      summary: 'Standard work rate',
+    };
+  }
+  const tx = Math.max(0, Math.min(state.width - 1, Math.floor(x)));
+  const ty = Math.max(0, Math.min(state.height - 1, Math.floor(y)));
+  const tile = state.tiles[ty]?.[tx];
+  const st = stationType ?? tile?.structure?.type;
+  const room = getRoomAt(state, tx, ty);
+
+  // Non-synergy stations (e.g. outdoor campfire) stay neutral unless dirty
+  if (!st || !ROOM_SYNERGY_STATIONS.has(st)) {
+    const filth = Math.max(0, Math.min(1, tile?.filth ?? 0));
+    return {
+      roomId: room?.id ?? 0,
+      enclosed: Boolean(room?.enclosed),
+      roomKind: room?.kind ?? 'outdoors',
+      matchedRole: false,
+      cleanliness: Number((1 - filth).toFixed(2)),
+      hasLight: true,
+      cramped: false,
+      speedMultiplier: 1.0,
+      qualityShift: 0,
+      qualityBonus: 0,
+      foodPoisonRiskDelta: filth >= 0.65 ? 0.15 : 0,
+      summary: 'Baseline station work rate',
+    };
+  }
+
+  if (!room || !room.enclosed) {
+    const filth = Math.max(0, Math.min(1, tile?.filth ?? 0));
+    const isNight = state.hour < 6 || state.hour >= 20;
+    const idx = getColonyIndex(state);
+    const nearLight =
+      !isNight ||
+      idx.heatTiles.some((ht) => Math.hypot(ht.x - tx, ht.y - ty) <= ht.radius) ||
+      (getColonyPower(state).powered &&
+        (idx.structureTiles.lamp ?? []).some((l) => Math.hypot(l.x - tx, l.y - ty) <= 5));
+    const speed = Number(
+      Math.max(0.72, 0.85 - (filth >= 0.45 ? 0.06 : 0) - (!nearLight ? 0.07 : 0)).toFixed(2)
+    );
+    return {
+      roomId: 0,
+      enclosed: false,
+      roomKind: 'outdoors',
+      matchedRole: false,
+      cleanliness: Number((1 - filth).toFixed(2)),
+      hasLight: nearLight,
+      cramped: false,
+      speedMultiplier: speed,
+      qualityShift: -1,
+      qualityBonus: -0.12,
+      foodPoisonRiskDelta: st === 'stove' && filth >= 0.45 ? 0.16 : 0,
+      summary: `Outdoor ${st.replace('_', ' ')} (${Math.round(speed * 100)}% speed)`,
+    };
+  }
+
+  const mismatchedRoom =
+    room.kind === 'bedroom' || room.kind === 'barracks' || room.kind === 'prison';
+  const matchedRole =
+    !mismatchedRoom &&
+    (st === 'stove'
+      ? room.kind === 'kitchen' || room.kind === 'dining'
+      : st === 'research_bench'
+        ? room.kind === 'lab'
+        : st === 'herb_bench'
+          ? room.kind === 'hospital' || room.kind === 'workshop' || room.kind === 'lab'
+          : room.kind === 'workshop' || room.kind === 'storage' || room.kind === 'kitchen');
+
+  const cleanliness = room.cleanliness;
+  const hasLight = roomHasDedicatedLight(state, room.id);
+  const cramped = room.tileCount <= 4;
+  const spacious = room.tileCount >= 9;
+
+  let speed = 1.0;
+  let qualityBonus = 0;
+
+  if (matchedRole) {
+    speed += 0.10;
+    qualityBonus += 0.08;
+  } else {
+    speed -= 0.12;
+    qualityBonus -= 0.08;
+  }
+
+  if (cleanliness >= 0.85) {
+    speed += 0.08;
+    qualityBonus += 0.08;
+  } else if (cleanliness < 0.6) {
+    speed -= cleanliness < 0.35 ? 0.18 : 0.14;
+    qualityBonus -= 0.12;
+  }
+
+  if (hasLight) {
+    speed += 0.07;
+    qualityBonus += 0.06;
+  } else {
+    speed -= 0.10;
+    qualityBonus -= 0.08;
+  }
+
+  if (cramped) {
+    speed -= 0.08;
+    qualityBonus -= 0.05;
+  } else if (spacious) {
+    speed += 0.03;
+    qualityBonus += 0.03;
+  }
+
+  const speedMultiplier = Number(Math.max(0.72, Math.min(1.25, speed)).toFixed(2));
+  const clampedQuality = Number(Math.max(-0.18, Math.min(0.25, qualityBonus)).toFixed(2));
+  const qualityShift = clampedQuality >= 0.14 ? 1 : clampedQuality <= -0.10 ? -1 : 0;
+  const foodPoisonRiskDelta =
+    st === 'stove' && cleanliness < 0.5 ? Number(((0.5 - cleanliness) * 0.45).toFixed(2)) : 0;
+
+  const notes: string[] = [];
+  if (matchedRole) notes.push(`matched ${room.kind}`);
+  else notes.push(`mismatched ${room.kind}`);
+  if (cleanliness >= 0.85) notes.push('clean');
+  else if (cleanliness < 0.6) notes.push('dirty');
+  if (hasLight) notes.push('lit');
+  else notes.push('unlit');
+  if (cramped) notes.push('cramped');
+
+  return {
+    roomId: room.id,
+    enclosed: true,
+    roomKind: room.kind,
+    matchedRole,
+    cleanliness,
+    hasLight,
+    cramped,
+    speedMultiplier,
+    qualityShift,
+    qualityBonus: clampedQuality,
+    foodPoisonRiskDelta,
+    summary: `${Math.round(speedMultiplier * 100)}% speed (${notes.join(', ')})`,
+  };
 }
 
 export function getShelterStatus(state: GameState): {
@@ -3785,13 +4117,19 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'tailor') {
-    stepTailoring(state,pawn,dt,workMult);
+    const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
+    stepTailoring(state, pawn, dt, workMult * stationMod.speedMultiplier);
     return;
   }
 
-  if (job.type === 'workshop') { stepBatch(state,pawn,dt,workMult);return; }
+  if (job.type === 'workshop') {
+    const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
+    stepBatch(state, pawn, dt, workMult * stationMod.speedMultiplier);
+    return;
+  }
   if (job.type === 'craft_weapon') {
-    stepWeaponOrder(state, pawn, dt, workMult);
+    const stationMod = getStationRoomWorkModifiers(state, job.targetX, job.targetY);
+    stepWeaponOrder(state, pawn, dt, workMult * stationMod.speedMultiplier);
     return;
   }
 
@@ -3898,22 +4236,37 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       job.label = isMedBed ? 'Resting in Med Bed' : inBed ? 'Sleeping in Bed' : 'Sleeping on ground';
     }
     const room = getRoomAt(state, pawn.x, pawn.y);
+    const localThermal = getLiveRoomTemperatureAt(state, pawn.x, pawn.y);
     const inHospital = room?.kind === 'hospital';
     const medTechBonus = state.research.unlocked.medicine_craft ? 1.45 : 1.0;
     const hospitalBonus = inHospital ? 1.35 : 1.0;
+    const cleanlinessHealMult = room?.enclosed
+      ? Number(Math.max(0.85, Math.min(1.15, 0.85 + room.cleanliness * 0.3)).toFixed(2))
+      : 1.0;
     const sheltered = Boolean(room?.enclosed);
-    const restRate = inBed ? (sheltered ? 17 : 12.5) : 9;
+    const warmInsulatedSleep =
+      sheltered &&
+      ((localThermal.roomTemp >= 14 && localThermal.roomTemp <= 26) ||
+        (localThermal.ambientTemp <= 0 && localThermal.roomTemp > 5 && localThermal.heatGainC >= 8));
+    const thermalSleepMult = warmInsulatedSleep
+      ? 1.12
+      : localThermal.roomTemp <= 2 && localThermal.roomTemp + warmth(pawn) <= 5
+        ? 0.82
+        : localThermal.openDoorCount > 0 && localThermal.doorExchangeDeltaC <= -2 && localThermal.roomTemp < 14
+          ? 0.92
+          : 1.0;
+    const restRate = (inBed ? (sheltered ? 17 : 12.5) : 9) * thermalSleepMult;
     pawn.rest = Math.min(100, pawn.rest + restRate * dt * (inBed && sheltered && (room?.bedCount ?? 0) > 1 && pawn.origin?.limitation === "light_sleeper" ? 0.8 : 1));
-    pawn.comfort = Math.min(100, (pawn.comfort ?? 70) + (inBed ? (sheltered ? 10 : 5) : 2) * dt);
+    pawn.comfort = Math.min(100, (pawn.comfort ?? 70) + (inBed ? (sheltered ? 10 : 5) : 2) * thermalSleepMult * dt);
 
-    const healRate = (isMedBed ? 3.2 : inBed ? 1.5 : 0.65) * medTechBonus * hospitalBonus;
+    const healRate = (isMedBed ? 3.2 : inBed ? 1.5 : 0.65) * medTechBonus * hospitalBonus * cleanlinessHealMult;
     if (pawn.hp < pawn.maxHp) {
       pawn.hp = Math.min(pawn.maxHp, pawn.hp + healRate * dt);
     }
     healPawnLimbs(pawn, healRate * 0.55 * dt);
 
     if (pawn.illness && isMedBed) {
-      pawn.illness.immunity = Math.min(1, pawn.illness.immunity + dt * 0.015 * medTechBonus * hospitalBonus);
+      pawn.illness.immunity = Math.min(1, pawn.illness.immunity + dt * 0.015 * medTechBonus * hospitalBonus * cleanlinessHealMult);
     }
     if (inBed) {
       if (tile?.structure?.history && !tile.structure.history.firstUserId) {
@@ -3938,6 +4291,11 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
           160,
           state.gameTime
         );
+        if (localThermal.ambientTemp <= 5 && warmInsulatedSleep) {
+          addThought(pawn, 'warm_bedroom', 'Warm insulated bedroom', 3, 140, state.gameTime);
+        } else if (localThermal.roomTemp <= 2 && localThermal.roomTemp + warmth(pawn) <= 5) {
+          addThought(pawn, 'chilly_sleep', 'Slept in a freezing room', -3, 110, state.gameTime);
+        }
       } else {
         addThought(pawn, 'slept_outside', 'Slept outdoors', -6, 120, state.gameTime);
       }
@@ -4139,16 +4497,41 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
   }
 
   if (job.type === 'recreation') {
-    if (tile.structure?.type !== 'horseshoe_pin') {
+    const venueType = tile.structure?.type;
+    if (
+      venueType !== 'horseshoe_pin' &&
+      venueType !== 'tavern_bar' &&
+      venueType !== 'hearth_cafe' &&
+      venueType !== 'game_hall'
+    ) {
       pawn.job = { type: 'idle', label: 'Idle' };
       return;
     }
     job.progress = (job.progress ?? 0) + dt;
-    pawn.joy = Math.min(100, (pawn.joy ?? 75) + dt * 9);
+    const joyRate = venueType === 'horseshoe_pin' ? 9 : 13;
+    pawn.joy = Math.min(100, (pawn.joy ?? 75) + dt * joyRate);
     if (job.progress >= 2.4) {
-      setSpeechBubble(pawn, '🎯', state.gameTime, 3.8, 'Nice throw!');
-      addThought(pawn, 'had_fun', 'Played horseshoes', 6, 150, state.gameTime);
-      addFloatingText(state, pawn.x, pawn.y - 0.5, '+6 Fun!', '#facc15');
+      if (venueType === 'tavern_bar') {
+        setSpeechBubble(pawn, '🍺', state.gameTime, 3.8, 'Cheers at the Tavern!');
+        addThought(pawn, 'visited_tavern', 'Unwound at the Frontier Tavern', 10, 180, state.gameTime);
+        applyPawnStress(state, pawn, -28, 'Frontier Tavern evening');
+        addFloatingText(state, pawn.x, pawn.y - 0.5, '+10 Tavern!', '#f59e0b');
+      } else if (venueType === 'hearth_cafe') {
+        setSpeechBubble(pawn, '☕', state.gameTime, 3.8, 'Warm cup at the Cafe!');
+        addThought(pawn, 'visited_cafe', 'Warm tea at the Hearth Cafe', 9, 180, state.gameTime);
+        applyPawnStress(state, pawn, -24, 'Hearth Cafe break');
+        addFloatingText(state, pawn.x, pawn.y - 0.5, '+9 Cafe!', '#fb923c');
+      } else if (venueType === 'game_hall') {
+        setSpeechBubble(pawn, '♟️', state.gameTime, 3.8, 'Great match!');
+        addThought(pawn, 'visited_game_hall', 'Played games & music', 9, 180, state.gameTime);
+        applyPawnStress(state, pawn, -26, 'Entertainment Hall match');
+        addFloatingText(state, pawn.x, pawn.y - 0.5, '+9 Rec!', '#38bdf8');
+      } else {
+        setSpeechBubble(pawn, '🎯', state.gameTime, 3.8, 'Nice throw!');
+        addThought(pawn, 'had_fun', 'Played horseshoes', 6, 150, state.gameTime);
+        applyPawnStress(state, pawn, -12, 'Horseshoes break');
+        addFloatingText(state, pawn.x, pawn.y - 0.5, '+6 Fun!', '#facc15');
+      }
       sound.play('good');
       pawn.job = { type: 'idle', label: 'Idle' };
     }
@@ -4174,8 +4557,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       return;
     }
     const powerMult = getColonyPower(state).powered ? 1.25 : 0.85;
-    const room = getRoomAt(state, tx, ty);
-    const labBonus = room?.kind === 'lab' ? 1.18 : 1.0;
+    const labMod = getStationRoomWorkModifiers(state, tx, ty, 'research_bench');
+    const labBonus = labMod.speedMultiplier;
     // Realistic pacing (~0.48 - 0.72 RP/s -> Tier 1 ~2.5-3.5 min sim / 1.5-2.0 days, Full Tree ~10-14 days!)
     const rate = (0.26 + pawn.skills.intellectual * 0.032) * workMult * powerMult * labBonus;
     const gained = dt * rate;
@@ -4562,7 +4945,8 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       return;
     }
     const stoveBonus = tile.structure.type === 'stove' ? 1.85 : 1.0;
-    job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.cooking * 0.08) * stoveBonus * workMult;
+    const kitchenMod = getStationRoomWorkModifiers(state, tx, ty, tile.structure.type);
+    job.progress = (job.progress ?? 0) + dt * (1 + pawn.skills.cooking * 0.08) * stoveBonus * workMult * kitchenMod.speedMultiplier;
     const recipe=recipes[job.dish??'standard'];
     if (job.progress >= recipe.work) {
       if (!finishRecipe(state,pawn)) {
@@ -5135,7 +5519,7 @@ function validatePendingSuggestion(state: GameState): boolean {
 }
 
 export function stepSimulation(state: GameState, rawDt: number) {
-  if (state.speed === 0 || state.gameOver || state.victory) return;
+  if (state.speed === 0 || state.gameOver || state.victory || !Number.isFinite(rawDt) || rawDt <= 0) return;
 
   // Auto-pause if a blocking arrival/decision event is open so time doesn't tick while reading
   if (state.pendingEvent && arrivalBlocks(state)) {
@@ -5667,8 +6051,10 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
 
       wearLayer(pawn,dt);
       const coldThreshold=pawn.origin?.limitation === 'frost_sensitive' ? 9 : 5;
-      if (ambientTemp <= coldThreshold) {
-        // O(H) cached heatTiles check instead of O(W*H) full grid scan!
+      const localThermal = getLiveRoomTemperatureAt(state, ptx, pty);
+      const localTemp = localThermal.roomTemp;
+      if (ambientTemp <= coldThreshold || localTemp <= coldThreshold) {
+        // O(H) cached heatTiles check plus real per-room insulated heating!
         const fl = state.firstLight;
         const nearFirstLightLamp = Boolean(
           fl?.enabled &&
@@ -5685,10 +6071,24 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
           idx.heatTiles.some(
             (ht) => Math.hypot(ht.x + 0.5 - pawn.x, ht.y + 0.5 - pawn.y) <= ht.radius
           );
-        moodTarget += nearWarmth ? 4 : ambientTemp + warmth(pawn) > coldThreshold ? 0 : -5;
-      } else if (ambientTemp + warmth(pawn) >= 36 + sunProtection(pawn)) {
-        const indoors = isTileIndoors(state, ptx, pty);
-        moodTarget += indoors ? 2 : -4;
+        const inWarmInsulatedRoom = localThermal.enclosed && localTemp >= 14;
+        const draftChill =
+          localThermal.enclosed &&
+          localThermal.openDoorCount > 0 &&
+          localThermal.doorExchangeDeltaC <= -2 &&
+          localTemp < 14;
+        if (inWarmInsulatedRoom || nearWarmth) {
+          moodTarget += 4;
+        } else if (localTemp + warmth(pawn) > coldThreshold) {
+          moodTarget += draftChill ? -2 : 0;
+        } else {
+          moodTarget -= 5;
+        }
+      } else if (localTemp + warmth(pawn) >= 36 + sunProtection(pawn)) {
+        const indoors = localThermal.enclosed || isTileIndoors(state, ptx, pty);
+        moodTarget += indoors && localTemp < 34 ? 2 : -4;
+      } else if (ambientTemp >= 34 && localThermal.enclosed && localTemp <= 28) {
+        moodTarget += 2;
       }
       if (pawn.rest < 20) moodTarget -= 8;
       if (hostiles.length > 0) moodTarget -= 4;
@@ -5954,6 +6354,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     state.pauseReason = 'gameover';
   } else {
     coordinateAid(state);
+    if (dt > 0) stepLiveRuntimeBridge(state);
   }
 }
 

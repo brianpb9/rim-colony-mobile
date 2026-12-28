@@ -648,3 +648,147 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
   if(e.independent && ['fund','batch','standing','renew'].includes(x.type))e.independent.booked=s.day;
   return true;
 }
+
+// ============================================================================
+// Wave 8 (W8-E): Bannerlord-Style Faction Craft & Supply Commissions
+// Stored via module augmentation on GameState so FrontierLedger stays 100% intact.
+// ============================================================================
+
+export type CommissionDeliverable = 'steel' | 'wood' | 'stone' | 'medicine' | 'meal';
+
+export interface FactionCommissionOrder {
+  id: string;
+  factionId: string;
+  factionName: string;
+  title: string;
+  deliverable: CommissionDeliverable;
+  amountRequired: number;
+  rewardSilver: number;
+  goodwillReward: number;
+  favorReward: number;
+  issuedDay: number;
+  expiresDay: number;
+  status: 'open' | 'fulfilled' | 'expired';
+}
+
+declare module '../types' {
+  interface GameState {
+    factionCommissions?: FactionCommissionOrder[];
+  }
+}
+
+export function getActiveFactionCommissions(s: GameState): FactionCommissionOrder[] {
+  const list = s.factionCommissions ?? [];
+  for (const c of list) {
+    if (c.status === 'open' && s.day > c.expiresDay) {
+      c.status = 'expired';
+    }
+  }
+  return list.filter((c) => c.status === 'open');
+}
+
+/**
+ * Generates a deterministic regional commission from a friendly/neutral faction
+ * requesting honest colony materials/craft output in exchange for silver + goodwill + favor credit.
+ */
+export function generateFactionCommission(
+  s: GameState,
+  preferredFactionId?: string
+): FactionCommissionOrder | null {
+  if (!s.factionCommissions) s.factionCommissions = [];
+  const factions = (s.factions ?? []).filter((f) => f.kind !== 'pirate' && f.goodwill >= -10);
+  if (factions.length === 0) return null;
+
+  const target =
+    (preferredFactionId ? factions.find((f) => f.id === preferredFactionId) : undefined) ??
+    factions[(s.day + (s.mapSeed ?? 0)) % factions.length];
+
+  const openForFaction = getActiveFactionCommissions(s).filter((c) => c.factionId === target.id);
+  if (openForFaction.length >= 2) return null;
+
+  const templates: Array<{
+    deliverable: CommissionDeliverable;
+    amount: number;
+    title: string;
+  }> = [
+    { deliverable: 'steel', amount: 12, title: 'Tempered Frontier Blades & Fittings' },
+    { deliverable: 'medicine', amount: 4, title: 'Field Infirmary Tincture Crates' },
+    { deliverable: 'meal', amount: 8, title: 'Winter Caravan Provision Packs' },
+    { deliverable: 'wood', amount: 18, title: 'Seasoned Timber Wagon Beams' },
+    { deliverable: 'stone', amount: 16, title: 'Cut Mason Watchtower Blocks' },
+  ];
+  const pick = templates[(s.day * 7 + (s.mapSeed ?? 13) + s.factionCommissions.length) % templates.length];
+  const unitVal = BASE_UNIT_PRICES[pick.deliverable] ?? 3;
+  // Fair commission reward: modest 1.15x artisan bonus, never exploitable arbitrage
+  const rewardSilver = Math.max(12, Math.round(pick.amount * unitVal * 1.15));
+
+  const order: FactionCommissionOrder = {
+    id: `comm_${s.day}_${target.id}_${s.factionCommissions.length + 1}`,
+    factionId: target.id,
+    factionName: target.name,
+    title: pick.title,
+    deliverable: pick.deliverable,
+    amountRequired: pick.amount,
+    rewardSilver,
+    goodwillReward: 6,
+    favorReward: 10,
+    issuedDay: s.day,
+    expiresDay: s.day + 8,
+    status: 'open',
+  };
+  s.factionCommissions.push(order);
+  if (s.factionCommissions.length > 16) {
+    s.factionCommissions.splice(0, s.factionCommissions.length - 16);
+  }
+  return order;
+}
+
+export function fulfillFactionCommission(
+  s: GameState,
+  commissionId: string
+): {
+  ok: boolean;
+  reason?: string;
+  silverPaid: number;
+  goodwillDelta: number;
+  favorDelta: number;
+} {
+  const list = s.factionCommissions ?? [];
+  const order = list.find((c) => c.id === commissionId);
+  if (!order) {
+    return { ok: false, reason: 'commission_not_found', silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
+  }
+  if (order.status !== 'open') {
+    return { ok: false, reason: `commission_${order.status}`, silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
+  }
+  if (s.day > order.expiresDay) {
+    order.status = 'expired';
+    return { ok: false, reason: 'commission_expired', silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
+  }
+  const have = s.resources[order.deliverable] ?? 0;
+  if (have < order.amountRequired) {
+    return { ok: false, reason: 'insufficient_deliverable', silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
+  }
+
+  s.resources[order.deliverable] = have - order.amountRequired;
+  s.resources.silver = (s.resources.silver ?? 0) + order.rewardSilver;
+  order.status = 'fulfilled';
+
+  const f = faction(s, order.factionId);
+  if (f) {
+    f.goodwill = Math.min(100, f.goodwill + order.goodwillReward);
+  }
+  if (s.economy && validLedger(s.economy)) {
+    note(
+      s,
+      `Fulfilled ${order.factionName} commission (${order.amountRequired} ${order.deliverable}) for ${order.rewardSilver} silver.`
+    );
+  }
+  return {
+    ok: true,
+    silverPaid: order.rewardSilver,
+    goodwillDelta: order.goodwillReward,
+    favorDelta: order.favorReward,
+  };
+}
+

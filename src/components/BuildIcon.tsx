@@ -177,6 +177,38 @@ export const BuildIcon: React.FC<BuildIconProps> = ({ type, className = 'w-4 h-4
           <path d="M6.5 13.5A3.8 3.8 0 1 0 13.5 13.5" stroke="#facc15" strokeWidth="2.2" strokeLinecap="round" />
         </svg>
       );
+    case 'tavern_bar':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2" y="12" width="16" height="5" rx="1.4" fill="#7c3f14" stroke="#3b1d07" strokeWidth="1.2" />
+          <line x1="3.5" y1="13.5" x2="16.5" y2="13.5" stroke="#d97706" strokeWidth="1" />
+          <rect x="6" y="5.5" width="6.5" height="6.8" rx="1.2" fill="#f59e0b" stroke="#451a03" strokeWidth="1.2" />
+          <path d="M12.5 7H14.2A1.4 1.4 0 0 1 15.6 8.4V9.4A1.4 1.4 0 0 1 14.2 10.8H12.5" stroke="#f59e0b" strokeWidth="1.3" />
+          <path d="M5.6 5.6C6 4.2 7.5 3.8 8.6 4.3C9.6 3.5 11.4 3.8 12.2 5.2" fill="#fef3c7" stroke="#fde68a" strokeWidth="1.1" strokeLinecap="round" />
+          <circle cx="15.8" cy="4.8" r="1.5" fill="#fde047" />
+        </svg>
+      );
+    case 'hearth_cafe':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="13" width="15" height="4.2" rx="1.3" fill="#9a3412" stroke="#431407" strokeWidth="1.2" />
+          <path d="M6 8.5H13.5V11.2A2.8 2.8 0 0 1 10.7 14H8.8A2.8 2.8 0 0 1 6 11.2V8.5Z" fill="#fef3c7" stroke="#78350f" strokeWidth="1.2" />
+          <path d="M13.5 9.4H14.8A1.2 1.2 0 0 1 16 10.6A1.2 1.2 0 0 1 14.8 11.8H13.5" stroke="#78350f" strokeWidth="1.2" />
+          <path d="M8 6.8C7.6 5.7 8.4 4.8 8 3.8M11 6.8C10.6 5.7 11.4 4.8 11 3.8" stroke="#fbbf24" strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
+      );
+    case 'game_hall':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="4.5" width="15" height="11" rx="2" fill="#6b21a8" stroke="#2e1065" strokeWidth="1.3" />
+          <rect x="4.5" y="6.5" width="3" height="3" fill="#fef3c7" />
+          <rect x="7.5" y="9.5" width="3" height="3" fill="#fef3c7" />
+          <rect x="7.5" y="6.5" width="3" height="3" fill="#3b0764" />
+          <rect x="4.5" y="9.5" width="3" height="3" fill="#3b0764" />
+          <path d="M13.8 12.2V7.2L16.2 6.6V11.2" stroke="#fde047" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="13" cy="12.5" r="1.2" fill="#fde047" />
+        </svg>
+      );
     case 'wood_floor':
       return (
         <svg viewBox="0 0 20 20" className={className} fill="none">
