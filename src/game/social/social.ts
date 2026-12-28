@@ -45,6 +45,7 @@ import {
   type WorkBondModifiers,
 } from './bonds';
 import {
+  formatSecretRevealLine,
   getActorHooks,
   getHooksAgainst,
   recordLeaderConduct,
@@ -324,7 +325,7 @@ export function performSocialInteraction(
     pushAlertFn(
       state,
       `Secret Revealed: ${a.name}`,
-      `${b.name} learned that ${a.name} is a "${a.secretTrait.label}" during campfire chatter!`,
+      formatSecretRevealLine(b.name, a.name, a.secretTrait.label, 'during campfire chatter'),
       'warn',
       a.x,
       a.y

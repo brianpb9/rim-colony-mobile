@@ -1422,7 +1422,8 @@ function drawConnectedWall(
   px: number,
   py: number,
   isStone: boolean,
-  darkness: number
+  darkness: number,
+  lowPerf = false
 ) {
   const n = isWallLike(state.tiles[tile.y - 1]?.[tile.x]);
   const s = isWallLike(state.tiles[tile.y + 1]?.[tile.x]);
@@ -1575,6 +1576,39 @@ function drawConnectedWall(
     ctx.strokeRect(px + TILE_SIZE / 2 - 4, py + TILE_SIZE / 2 - 5, 8, 8);
   }
 
+  // Wave 21: Winter / cold_snap crisp pale frost highlights along exposed roof eaves
+  if (isWinterOrColdSnap(state)) {
+    const frostSeed = tileHash(tile.x + 17, tile.y + 31);
+    // Crisp pale frost sheen along exposed north/top roof eave
+    if (!n || !s) {
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(capX + 0.5, capY, Math.max(2, capW - 1), !n ? 3.2 : 2.2);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(capX + 1, capY + 0.4, Math.max(1, capW - 2), 1.2);
+    }
+    // Exposed south roof eave frost lip + subtle deterministic crystalline icicle pips
+    if (!s) {
+      const eaveY = capY + capH - 1.6;
+      ctx.fillStyle = 'rgba(224, 242, 254, 0.86)';
+      ctx.fillRect(capX + 0.5, eaveY, Math.max(2, capW - 1), 2.1);
+      if (!lowPerf) {
+        ctx.fillStyle = '#bae6fd';
+        const pipCount = 2 + (frostSeed > 0.55 ? 1 : 0);
+        for (let k = 0; k < pipCount; k++) {
+          const frac = (k + 0.5) / pipCount;
+          const ix = capX + 3 + frac * Math.max(4, capW - 6);
+          const ih = 2.0 + tileHash(tile.x * 3 + k, tile.y * 5 + 1) * 1.8;
+          ctx.beginPath();
+          ctx.moveTo(ix - 1.1, eaveY + 1.8);
+          ctx.lineTo(ix + 1.1, eaveY + 1.8);
+          ctx.lineTo(ix, eaveY + 1.8 + ih);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+  }
+
   // Crisp exterior dark trim
   ctx.strokeStyle = rimColor;
   ctx.lineWidth = 1.5;
@@ -1618,10 +1652,10 @@ function drawStructure(
 
   switch (s.type) {
     case 'wood_wall':
-      drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness);
+      drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
       break;
     case 'stone_wall':
-      drawConnectedWall(ctx, state, colonyIdx, tile, px, py, true, darkness);
+      drawConnectedWall(ctx, state, colonyIdx, tile, px, py, true, darkness, lowPerf);
       break;
     case 'door': {
       const vertWall =
@@ -6178,39 +6212,90 @@ function drawScreenPawnLabels(
 
   // Speech has priority over incidental gains and damage. Keep text at a
   // legible CSS size independent of the camera zoom, just like the names.
+  // Wave 21: Crisp geometric canvas mini-glyphs & color-coded semantic borders
+  // without widening bubbles into overlap.
+  const speechLeaderId = resolveElectedLeaderId(state);
   ctx.font = '600 11px Inter, sans-serif';
-  ctx.textAlign='center';
+  ctx.textAlign = 'center';
   for (const e of entries) {
-    const hello=e.pawn.welcome?.greeting;
-    const speech=hello && hello.from<=state.gameTime && hello.until>state.gameTime && !e.pawn.downed
-      ? hello : e.pawn.speechBubble;
-    if(!speech || (speech.from??0)>state.gameTime || speech.until<=state.gameTime)continue;
-    const raw=((speech.icon??'')+' '+(speech.text??'')).trim();
-    if(!raw)continue;
-    const maxSpeechChars = width < 380 ? 28 : 36;
-    const words=raw.length>maxSpeechChars?raw.slice(0,maxSpeechChars-1)+'…':raw;
-    const nearby=entries.some(n=>n!==e && Math.abs(n.sx-e.sx)<60 && Math.abs(n.sy-e.sy)<46);
-    const text=nearby && speech!==hello ? e.pawn.name+' · '+words : words;
-    const w=ctx.measureText(text).width+12;
-    const x=Math.max(w/2+4,Math.min(width-4-w/2,e.sx));
-    const y=fit(x,e.sy-24*zoom-19,w,19,-1);
-    if(y===undefined)continue;
+    const hello = e.pawn.welcome?.greeting;
+    const speech =
+      hello && hello.from <= state.gameTime && hello.until > state.gameTime && !e.pawn.downed
+        ? hello
+        : e.pawn.speechBubble;
+    if (!speech || (speech.from ?? 0) > state.gameTime || speech.until <= state.gameTime) continue;
+    const raw = ((speech.icon ?? '') + ' ' + (speech.text ?? '')).trim();
+    if (!raw) continue;
+
+    const badge = classifySemanticSpeechBubble(speech, e.pawn, speechLeaderId);
+    const hasGlyph = badge.category !== 'neutral';
+    const maxSpeechChars = width < 380 ? (hasGlyph ? 26 : 28) : hasGlyph ? 34 : 36;
+    const baseText = badge.cleanText;
+    const words =
+      baseText.length > maxSpeechChars ? baseText.slice(0, maxSpeechChars - 1) + '…' : baseText;
+    const nearby = entries.some(
+      (n) => n !== e && Math.abs(n.sx - e.sx) < 60 && Math.abs(n.sy - e.sy) < 46
+    );
+    const text =
+      words.length > 0 ? (nearby && speech !== hello ? e.pawn.name + ' · ' + words : words) : '';
+    const glyphSlot = hasGlyph ? (text.length > 0 ? 11 : 10) : 0;
+    const measuredW = text.length > 0 ? ctx.measureText(text).width : 0;
+    const w = Math.min(Math.max(22, width - 12), measuredW + 12 + glyphSlot);
+    const x = Math.max(w / 2 + 4, Math.min(width - 4 - w / 2, e.sx));
+    const y = fit(x, e.sy - 24 * zoom - 19, w, 19, -1);
+    if (y === undefined) continue;
+
+    const pillLeft = x - w / 2;
     ctx.beginPath();
-    ctx.roundRect(x-w/2,y,w,18,6);
-    ctx.fillStyle='rgba(248,243,233,0.97)';
+    ctx.roundRect(pillLeft, y, w, 18, 6);
+    ctx.fillStyle = 'rgba(248,243,233,0.97)';
     ctx.fill();
-    ctx.lineWidth=1;
-    ctx.strokeStyle='#475569';
+    ctx.lineWidth = hasGlyph ? 1.35 : 1;
+    ctx.strokeStyle = badge.borderColor;
     ctx.stroke();
-    if(!nearby && y+19>e.sy-24*zoom-2) {
+
+    if (hasGlyph) {
+      // Compact left accent bar inside pill (0 extra width)
+      ctx.fillStyle = badge.accentFill;
       ctx.beginPath();
-      ctx.moveTo(x-4,y+17);
-      ctx.lineTo(x+4,y+17);
-      ctx.lineTo(x,y+22);
+      ctx.roundRect(pillLeft + 1.2, y + 2.4, 2.2, 13.2, 1.1);
       ctx.fill();
     }
-    ctx.fillStyle='#0f172a';
-    ctx.fillText(text,x,y+13);
+
+    if (!nearby && y + 19 > e.sy - 24 * zoom - 2) {
+      ctx.fillStyle = 'rgba(248,243,233,0.97)';
+      ctx.beginPath();
+      ctx.moveTo(x - 4, y + 17);
+      ctx.lineTo(x + 4, y + 17);
+      ctx.lineTo(x, y + 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = badge.borderColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x - 3.6, y + 17.6);
+      ctx.lineTo(x, y + 22);
+      ctx.lineTo(x + 3.6, y + 17.6);
+      ctx.stroke();
+    }
+
+    if (hasGlyph) {
+      const glyphCx = text.length > 0 ? pillLeft + 9.8 : x;
+      drawSemanticSpeechGlyph(
+        ctx,
+        badge.glyphKind,
+        glyphCx,
+        y + 9.1,
+        badge.accentFill,
+        badge.borderColor
+      );
+    }
+
+    if (text.length > 0) {
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.fillText(text, x + (hasGlyph ? glyphSlot * 0.45 : 0), y + 13);
+    }
   }
   ctx.font='bold 12px Inter, sans-serif';
   for(const ft of state.floatingTexts) {
@@ -8763,13 +8848,21 @@ export function renderGame(
   const reducedMotion = Boolean(state.hudPrefs?.reducedMotion);
   const noShake = Boolean(state.hudPrefs?.noShake);
   const lowPerf = Boolean(state.hudPrefs?.lowPerf);
-  const time = state.gameTime;
+  const time = Number.isFinite(state.gameTime) ? state.gameTime : 0;
   const animTime = reducedMotion ? 0 : time;
 
+  const safeShakeAmp =
+    !noShake && Number.isFinite(state.screenShake) && state.screenShake > 0
+      ? state.screenShake
+      : 0;
   const shakeX =
-    !noShake && state.screenShake > 0 ? (Math.random() - 0.5) * state.screenShake * 2 : 0;
+    safeShakeAmp > 0
+      ? Math.sin(time * 61.7 + 0.9) * Math.cos(time * 27.3) * safeShakeAmp
+      : 0;
   const shakeY =
-    !noShake && state.screenShake > 0 ? (Math.random() - 0.5) * state.screenShake * 2 : 0;
+    safeShakeAmp > 0
+      ? Math.cos(time * 53.9 + 1.7) * Math.sin(time * 31.1) * safeShakeAmp
+      : 0;
 
   const colonyPowered = getColonyPower(state).powered;
   const colonyIdx = getColonyIndex(state);
@@ -8811,6 +8904,9 @@ export function renderGame(
       }
     }
   }
+
+  // Wave 21: Subtle deterministic concentric raindrop ripples on open ground/water during rain/storm (capped <= 12)
+  drawRaindropRipples(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
   // Layer 1b: First Light Ground Overlays (Shortcut Gravel Trail & Camp Spot Suggestions)
   if (fl) {
@@ -9275,6 +9371,34 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 21: Active production & craft visuals (golden forge sparks, cooking steam curls, research desk lamp halo)
+  drawActiveCraftVisuals(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    darkness,
+    lowPerf,
+    reducedMotion
+  );
+
+  // Wave 21: Tavern / Cafe / Entertainment nightlife doorway lantern spill & rising musical/toast sparkle motes
+  drawVenueNightlife(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    darkness,
+    lowPerf,
+    reducedMotion
+  );
+
   if (!lowPerf) {
     for (const pt of state.particles) {
       ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
@@ -9365,8 +9489,8 @@ export function renderGame(
     shakeY
   );
 
-  // Weather & Biome Ambient Atmosphere
-  const realT = reducedMotion ? 0 : performance.now();
+  // Weather & Biome Ambient Atmosphere (100% deterministic from gameTime)
+  const realT = reducedMotion ? 0 : animTime * 1000;
   if (state.weather.type === 'solar_flare') {
     const shimmer = 0.1 + Math.sin(realT * 0.004) * 0.04;
     ctx.fillStyle = `rgba(245, 158, 11, ${shimmer})`;
@@ -9388,17 +9512,18 @@ export function renderGame(
         ctx.fill();
       }
     }
-  } else if (state.weather.type === 'rain') {
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
-    ctx.lineWidth = 1.2;
-    const t = realT * 0.45;
-    const dropCount = lowPerf ? 28 : 65;
+  } else if (isRainOrStormWeather(state)) {
+    const isStorm = String(state.weather?.type ?? '') === 'storm';
+    ctx.strokeStyle = isStorm ? 'rgba(186, 230, 253, 0.36)' : 'rgba(186, 230, 253, 0.28)';
+    ctx.lineWidth = isStorm ? 1.35 : 1.2;
+    const t = realT * (isStorm ? 0.6 : 0.45);
+    const dropCount = lowPerf ? 28 : isStorm ? 78 : 65;
     ctx.beginPath();
     for (let i = 0; i < dropCount; i++) {
       const rx = ((i * 97 + t * 0.4) % (width + 80)) - 40;
       const ry = ((i * 151 + t * 1.4) % (height + 80)) - 40;
       ctx.moveTo(rx, ry);
-      ctx.lineTo(rx - 6, ry + 18);
+      ctx.lineTo(rx - (isStorm ? 9 : 6), ry + (isStorm ? 21 : 18));
     }
     ctx.stroke();
   } else if (state.biome === 'tundra' && !lowPerf) {
@@ -9434,6 +9559,18 @@ export function renderGame(
     animTime,
     reducedMotion,
     lowPerf
+  );
+
+  // Wave 21: Up to 8 warm glowing amber sky lanterns drifting upward across the village during active Colony Festivals
+  drawFestivalSkyLanterns(
+    ctx,
+    state,
+    width,
+    height,
+    animTime,
+    darkness,
+    lowPerf,
+    reducedMotion
   );
 
   // --- SCREEN-SPACE READABILITY PASS (Crisp above Night Lighting) ---
@@ -12621,6 +12758,1189 @@ export function drawColonistTwilightLantern(
   ctx.beginPath();
   ctx.arc(lx, ly + 0.1, 1.15, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
+}
+
+// ============================================================================
+// Wave 21 Track 4: 2.5D Living Craft, Tavern Nightlife, Weather Atmosphere,
+// Festival Sky Lanterns & Crisp Semantic Speech Badges
+// ============================================================================
+
+export const MAX_ACTIVE_CRAFT_STATIONS = 10;
+export const MAX_CRAFT_PARTICLES_PER_STATION = 5;
+export const MAX_NIGHTLIFE_VENUES = 6;
+export const MAX_NIGHTLIFE_MOTES_PER_VENUE = 4;
+export const MAX_NIGHTLIFE_MOTES = 16;
+export const MAX_RAIN_RIPPLES = 12;
+export const MAX_FESTIVAL_SKY_LANTERNS = 8;
+
+export type ActiveCraftEffectKind = 'forge_sparks' | 'cooking_steam' | 'research_lamp_halo';
+
+export interface ActiveCraftVisualSpec {
+  id: string;
+  structureType: string;
+  effectKind: ActiveCraftEffectKind;
+  tileX: number;
+  tileY: number;
+  workerId: string;
+  workerName: string;
+  intensity: number;
+  phase: number;
+}
+
+export type NightlifeVenueKind = 'tavern' | 'cafe' | 'entertainment';
+
+export interface VenueNightlifeSpec {
+  id: string;
+  venueKind: NightlifeVenueKind;
+  stationX: number;
+  stationY: number;
+  doorX: number;
+  doorY: number;
+  hasDoor: boolean;
+  patronCount: number;
+  isDuskOrNight: boolean;
+  intensity: number;
+  moteCount: number;
+}
+
+export interface RainRippleSpec {
+  tileX: number;
+  tileY: number;
+  wx: number;
+  wy: number;
+  phase: number;
+  radius: number;
+  innerRadius: number;
+  alpha: number;
+  isWater: boolean;
+}
+
+export interface FestivalSkyLanternSpec {
+  index: number;
+  x: number;
+  y: number;
+  scale: number;
+  swayRad: number;
+  glowAlpha: number;
+  lanternColor: string;
+}
+
+export type SemanticSpeechCategory =
+  | 'leader_decree'
+  | 'combat_alert'
+  | 'trade_market'
+  | 'hearth_bond'
+  | 'neutral';
+
+export type SemanticSpeechGlyphKind = 'crown' | 'alert' | 'coin' | 'heart' | 'dot';
+
+export interface SemanticSpeechBadgeStyle {
+  category: SemanticSpeechCategory;
+  borderColor: string;
+  accentFill: string;
+  glyphKind: SemanticSpeechGlyphKind;
+  cleanText: string;
+}
+
+const CRAFT_FORGE_TYPES = new Set<string>([
+  'forge',
+  'sewing_table',
+  'loom',
+  'mill',
+  'herb_bench',
+  'workshop',
+  'tailor',
+]);
+
+const CRAFT_COOK_TYPES = new Set<string>(['stove', 'campfire']);
+
+const CRAFT_RESEARCH_TYPES = new Set<string>(['research_bench', 'research_desk']);
+
+const NON_WORK_JOB_TYPES = new Set<string>([
+  'idle',
+  'sleep',
+  'eat',
+  'recreation',
+  'socialize',
+  'hearth',
+  'wander_break',
+  'move',
+  'haul',
+  'shelter',
+  'warm_up',
+  'play_pet',
+  'visit_grave',
+  'social_fight',
+  'attack',
+  'bury',
+  'tend',
+  'rescue',
+  'firefight',
+]);
+
+const FORGE_CRAFT_JOBS = new Set<string>([
+  'workshop',
+  'craft_weapon',
+  'tailor',
+  'build',
+  'repair',
+  'craft',
+]);
+
+const NIGHTLIFE_COLONIST_JOBS = new Set<string>([
+  'recreation',
+  'socialize',
+  'hearth',
+  'eat',
+  'sleep',
+  'warm_up',
+]);
+
+function classifyCraftStructureEffect(structType: string): ActiveCraftEffectKind | null {
+  if (CRAFT_FORGE_TYPES.has(structType)) return 'forge_sparks';
+  if (CRAFT_COOK_TYPES.has(structType)) return 'cooking_steam';
+  if (CRAFT_RESEARCH_TYPES.has(structType)) return 'research_lamp_halo';
+  return null;
+}
+
+function isWorkerActiveForEffect(
+  pawn: Pawn,
+  effectKind: ActiveCraftEffectKind,
+  tx: number,
+  ty: number
+): boolean {
+  if (pawn.faction !== 'colony' || pawn.dead || pawn.downed || isResting(pawn) || !isAtCamp(pawn)) {
+    return false;
+  }
+  const jobType = String(pawn.job?.type ?? 'idle');
+  if (NON_WORK_JOB_TYPES.has(jobType)) return false;
+
+  const targetsTile = pawn.job?.targetX === tx && pawn.job?.targetY === ty;
+  const dist = Math.hypot(pawn.x - (tx + 0.5), pawn.y - (ty + 0.5));
+  if (!Number.isFinite(dist)) return false;
+  if (targetsTile && dist > 2.8) return false;
+  if (!targetsTile && dist > 2.05) return false;
+
+  if (effectKind === 'cooking_steam') {
+    return jobType === 'cook' || targetsTile;
+  }
+  if (effectKind === 'research_lamp_halo') {
+    return jobType === 'research' || targetsTile;
+  }
+  return FORGE_CRAFT_JOBS.has(jobType) || jobType.startsWith('craft') || targetsTile;
+}
+
+/**
+ * Pure deterministic planner identifying actively staffed production stations
+ * (workshops/forges/tailors/mills, stoves/campfires, and research benches/desks)
+ * for subtle 2.5D craft feedback. Gracefully culled in `lowPerf`.
+ */
+export function computeActiveCraftVisuals(
+  state: GameState,
+  opts?: {
+    minX?: number;
+    maxX?: number;
+    minY?: number;
+    maxY?: number;
+    lowPerf?: boolean;
+  }
+): ActiveCraftVisualSpec[] {
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  if (lowPerf) return [];
+
+  const minX = opts?.minX !== undefined && Number.isFinite(opts.minX) ? opts.minX : -1;
+  const maxX = opts?.maxX !== undefined && Number.isFinite(opts.maxX) ? opts.maxX : state.width + 1;
+  const minY = opts?.minY !== undefined && Number.isFinite(opts.minY) ? opts.minY : -1;
+  const maxY = opts?.maxY !== undefined && Number.isFinite(opts.maxY) ? opts.maxY : state.height + 1;
+
+  const activeWorkers = state.pawns.filter(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      !isResting(p) &&
+      isAtCamp(p) &&
+      !NON_WORK_JOB_TYPES.has(String(p.job?.type ?? 'idle'))
+  );
+  if (activeWorkers.length === 0) return [];
+
+  const seenTiles = new Set<string>();
+  const specs: ActiveCraftVisualSpec[] = [];
+
+  const tryRegisterTile = (tile: Tile | undefined) => {
+    if (!isIntactTileStructure(tile) || !tile?.structure) return;
+    if (tile.x < minX - 1 || tile.x > maxX + 1 || tile.y < minY - 1 || tile.y > maxY + 1) return;
+    const key = `${tile.x},${tile.y}`;
+    if (seenTiles.has(key)) return;
+    const structType = String(tile.structure.type);
+    const effectKind = classifyCraftStructureEffect(structType);
+    if (!effectKind) return;
+
+    let matchedWorker: Pawn | null = null;
+    for (let i = 0; i < activeWorkers.length; i++) {
+      const w = activeWorkers[i];
+      if (isWorkerActiveForEffect(w, effectKind, tile.x, tile.y)) {
+        matchedWorker = w;
+        break;
+      }
+    }
+    if (!matchedWorker) return;
+
+    seenTiles.add(key);
+    const phase = Number((tileHash(tile.x + 19, tile.y + 41) * 6.283185).toFixed(3));
+    specs.push({
+      id: `craft:${structType}:${tile.x},${tile.y}`,
+      structureType: structType,
+      effectKind,
+      tileX: tile.x,
+      tileY: tile.y,
+      workerId: matchedWorker.id,
+      workerName: matchedWorker.name,
+      intensity: effectKind === 'research_lamp_halo' ? 0.92 : 0.88,
+      phase: Number.isFinite(phase) ? phase : 0,
+    });
+  };
+
+  // Scan local neighborhood + explicit target tile around each active worker (O(workers * 25), fast & alias-safe)
+  for (let i = 0; i < activeWorkers.length; i++) {
+    const w = activeWorkers[i];
+    if (
+      typeof w.job?.targetX === 'number' &&
+      typeof w.job?.targetY === 'number' &&
+      Number.isFinite(w.job.targetX) &&
+      Number.isFinite(w.job.targetY)
+    ) {
+      const ty = Math.floor(w.job.targetY);
+      const tx = Math.floor(w.job.targetX);
+      tryRegisterTile(state.tiles[ty]?.[tx]);
+    }
+    const baseTx = Math.floor(w.x);
+    const baseTy = Math.floor(w.y);
+    for (let dy = -2; dy <= 2; dy++) {
+      const row = state.tiles[baseTy + dy];
+      if (!row) continue;
+      for (let dx = -2; dx <= 2; dx++) {
+        tryRegisterTile(row[baseTx + dx]);
+      }
+    }
+  }
+
+  specs.sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || a.id.localeCompare(b.id));
+  if (specs.length > MAX_ACTIVE_CRAFT_STATIONS) {
+    specs.length = MAX_ACTIVE_CRAFT_STATIONS;
+  }
+  return specs;
+}
+
+/**
+ * Renders subtle deterministic active craft feedback:
+ * - Tiny golden forge sparks at active workshops/forges/tailors/mills
+ * - Soft white cooking steam curls at active stoves/campfires
+ * - Warm amber desk lamp halo at active research benches/desks
+ */
+export function drawActiveCraftVisuals(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (lowPerf) return;
+  const specs = computeActiveCraftVisuals(state, { minX, maxX, minY, maxY, lowPerf: false });
+  if (specs.length === 0) return;
+
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const safeDark = Number.isFinite(darkness) ? Math.max(0, Math.min(1, darkness)) : 0;
+
+  ctx.save();
+  for (let i = 0; i < specs.length; i++) {
+    const sp = specs[i];
+    const px = sp.tileX * TILE_SIZE;
+    const py = sp.tileY * TILE_SIZE;
+    const cx = px + TILE_SIZE * 0.5;
+    const cy = py + TILE_SIZE * 0.5;
+
+    if (sp.effectKind === 'forge_sparks') {
+      // Crisp tiny golden forge/workshop sparks arcing upward with brief bright streaks
+      const sparkCount = reducedMotion ? 2 : Math.min(4, MAX_CRAFT_PARTICLES_PER_STATION);
+      for (let k = 0; k < sparkCount; k++) {
+        const seed = tileHash(sp.tileX * 7 + k * 13, sp.tileY * 11 + k * 5);
+        const cycle = reducedMotion ? (seed * 0.65 + 0.18) % 1 : positiveMod(safeT * (1.25 + seed * 0.55) + seed * 3.1 + k * 0.24, 1);
+        const fade = Math.sin(cycle * Math.PI);
+        if (fade <= 0.05) continue;
+        const spread = (seed - 0.5) * 2.4;
+        const sx = cx - 2 + spread * cycle * 14;
+        const sy = cy - 4 - cycle * 15 + cycle * cycle * 9.5;
+        const prevC = Math.max(0, cycle - 0.09);
+        const prevX = cx - 2 + spread * prevC * 14;
+        const prevY = cy - 4 - prevC * 15 + prevC * prevC * 9.5;
+
+        ctx.strokeStyle = `rgba(251, 191, 36, ${(fade * 0.82).toFixed(3)})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+
+        ctx.fillStyle = k % 2 === 0 ? '#fde047' : '#f59e0b';
+        ctx.globalAlpha = Math.max(0.15, Math.min(0.96, fade * sp.intensity));
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.75, 1.55 * (1 - cycle * 0.35)), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Subtle anvil strike glint
+      ctx.globalAlpha = reducedMotion ? 0.55 : 0.35 + 0.45 * (Math.sin(safeT * 7.4 + sp.phase) * 0.5 + 0.5);
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.arc(cx - 2, cy - 3, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    } else if (sp.effectKind === 'cooking_steam') {
+      // Soft white curling cooking steam wisps rising gracefully from active stove / campfire
+      const curlCount = reducedMotion ? 2 : 3;
+      for (let k = 0; k < curlCount; k++) {
+        const seed = tileHash(sp.tileX * 5 + k * 17, sp.tileY * 9 + k * 7);
+        const cycle = reducedMotion ? (seed * 0.55 + 0.22) % 1 : positiveMod(safeT * 0.52 + seed * 2.7 + k * 0.33, 1);
+        const fade = Math.sin(cycle * Math.PI);
+        if (fade <= 0.05) continue;
+        const baseX = px + (sp.structureType === 'stove' ? 13 + k * 4.5 : 16 + k * 4);
+        const baseY = cy - 4 - cycle * 12;
+        const sway = Math.sin(cycle * Math.PI * 2 + sp.phase + k * 1.4) * 3.2;
+
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(fade * 0.58).toFixed(3)})`;
+        ctx.lineWidth = 1.45;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(baseX, baseY + 5);
+        ctx.quadraticCurveTo(baseX + sway, baseY, baseX - sway * 0.55, baseY - 6.5);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.globalAlpha = Math.max(0.08, fade * 0.34);
+        ctx.beginPath();
+        ctx.arc(baseX - sway * 0.35, baseY - 7.5, 2.1 + cycle * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      // Warm amber desk lamp halo bathing an actively used research bench/desk
+      const lx = px + 27.5;
+      const ly = py + 11.5;
+      const pulse = reducedMotion ? 0.94 : 0.88 + Math.sin(safeT * 3.8 + sp.phase) * 0.09;
+      const haloR = 23 + safeDark * 9;
+      const haloAlpha = (0.28 + safeDark * 0.24) * pulse;
+
+      const grad = ctx.createRadialGradient(lx, ly, 1.5, lx, ly, haloR);
+      grad.addColorStop(0, `rgba(254, 240, 138, ${Math.min(0.85, haloAlpha * 1.35).toFixed(3)})`);
+      grad.addColorStop(0.45, `rgba(251, 191, 36, ${(haloAlpha * 0.72).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Warm golden lamp filament bead & gentle blueprint gleam
+      ctx.fillStyle = '#fef9c3';
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fde68a';
+      ctx.globalAlpha = Math.min(0.55, 0.22 + safeDark * 0.25);
+      ctx.beginPath();
+      ctx.ellipse(px + 16.5, py + 17.5, 7.5, 4.5, -0.18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure deterministic planner for Tavern / Cafe / Entertainment Hall nightlife:
+ * activates when colonists or physical Inn guests are resting/socializing at a venue
+ * OR during dusk/night hours.
+ */
+export function computeVenueNightlifeSpecs(
+  state: GameState,
+  opts?: { darkness?: number; lowPerf?: boolean }
+): VenueNightlifeSpec[] {
+  const idx = getColonyIndex(state);
+  const darkness =
+    opts?.darkness !== undefined && Number.isFinite(opts.darkness)
+      ? opts.darkness
+      : computeNightDarkness(state);
+  const hour = Number.isFinite(state.hour) ? positiveMod(state.hour, 24) : 12;
+  const isDuskOrNight = darkness > 0.1 || isAfterDuskHour(hour) || hour >= 18;
+
+  const venueDefs: Array<{ structKey: 'tavern_bar' | 'hearth_cafe' | 'game_hall'; kind: NightlifeVenueKind }> = [
+    { structKey: 'tavern_bar', kind: 'tavern' },
+    { structKey: 'hearth_cafe', kind: 'cafe' },
+    { structKey: 'game_hall', kind: 'entertainment' },
+  ];
+
+  const doors = idx.structureTiles.door ?? [];
+  const specs: VenueNightlifeSpec[] = [];
+
+  for (let v = 0; v < venueDefs.length; v++) {
+    const def = venueDefs[v];
+    const tiles = idx.structureTiles[def.structKey];
+    if (!tiles || tiles.length === 0) continue;
+
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i];
+      if (!isIntactTileStructure(tile)) continue;
+
+      const rid =
+        tile.y >= 0 && tile.y < idx.height && tile.x >= 0 && tile.x < idx.width
+          ? idx.roomGrid[tile.y * idx.width + tile.x]
+          : 0;
+
+      // Count active colonists AND physical Inn guests resting/socializing at or inside this venue
+      let patronCount = 0;
+      for (let pIdx = 0; pIdx < state.pawns.length; pIdx++) {
+        const p = state.pawns[pIdx];
+        if (p.dead || p.downed || !isAtCamp(p)) continue;
+        const isInnGuest = p.faction === 'visitor' || p.id.startsWith('inn_');
+        if (p.faction !== 'colony' && !isInnGuest) continue;
+
+        const jobType = String(p.job?.type ?? 'idle');
+        const validActivity = isInnGuest
+          ? NIGHTLIFE_COLONIST_JOBS.has(jobType) || jobType === 'idle'
+          : NIGHTLIFE_COLONIST_JOBS.has(jobType);
+        if (!validActivity) continue;
+
+        const ptx = Math.floor(p.x);
+        const pty = Math.floor(p.y);
+        const sameRoom =
+          rid > 0 &&
+          ptx >= 0 &&
+          ptx < idx.width &&
+          pty >= 0 &&
+          pty < idx.height &&
+          idx.roomGrid[pty * idx.width + ptx] === rid;
+        const nearStation =
+          (p.job?.targetX === tile.x && p.job?.targetY === tile.y) ||
+          Math.hypot(p.x - (tile.x + 0.5), p.y - (tile.y + 0.5)) <= 3.0;
+        if (sameRoom || nearStation) {
+          patronCount++;
+        }
+      }
+
+      if (patronCount === 0 && !isDuskOrNight) continue;
+
+      // Locate door threshold if enclosed in a room, else front threshold of the venue station
+      let doorX = tile.x + 0.5;
+      let doorY = tile.y + 0.95;
+      let hasDoor = false;
+      if (rid > 0 && doors.length > 0) {
+        let bestDist = Infinity;
+        for (let dIdx = 0; dIdx < doors.length; dIdx++) {
+          const dTile = doors[dIdx];
+          if (!isIntactTileStructure(dTile)) continue;
+          let touchesRoom = false;
+          for (let k = 0; k < DOOR_CARDINAL_DIRS.length; k++) {
+            const nx = dTile.x + DOOR_CARDINAL_DIRS[k][0];
+            const ny = dTile.y + DOOR_CARDINAL_DIRS[k][1];
+            if (nx >= 0 && nx < idx.width && ny >= 0 && ny < idx.height && idx.roomGrid[ny * idx.width + nx] === rid) {
+              touchesRoom = true;
+              break;
+            }
+          }
+          if (!touchesRoom) continue;
+          const dist = Math.hypot(dTile.x - tile.x, dTile.y - tile.y);
+          if (dist < bestDist) {
+            bestDist = dist;
+            doorX = dTile.x + 0.5;
+            doorY = dTile.y + 0.82;
+            hasDoor = true;
+          }
+        }
+      }
+
+      const intensity = Math.min(1, (patronCount > 0 ? 0.72 + Math.min(0.28, patronCount * 0.1) : 0.62) + (isDuskOrNight ? 0.12 : 0));
+      const moteCount = Math.min(
+        MAX_NIGHTLIFE_MOTES_PER_VENUE,
+        patronCount > 0 ? Math.min(4, 2 + patronCount) : isDuskOrNight ? 2 : 0
+      );
+
+      specs.push({
+        id: `nightlife:${def.kind}:${tile.x},${tile.y}`,
+        venueKind: def.kind,
+        stationX: tile.x,
+        stationY: tile.y,
+        doorX: Number(doorX.toFixed(2)),
+        doorY: Number(doorY.toFixed(2)),
+        hasDoor,
+        patronCount,
+        isDuskOrNight,
+        intensity: Number(intensity.toFixed(3)),
+        moteCount,
+      });
+    }
+  }
+
+  specs.sort((a, b) => a.stationY - b.stationY || a.stationX - b.stationX || a.id.localeCompare(b.id));
+  if (specs.length > MAX_NIGHTLIFE_VENUES) {
+    specs.length = MAX_NIGHTLIFE_VENUES;
+  }
+  return specs;
+}
+
+/**
+ * Renders warm lantern doorway spill glow plus subtle rising musical notes and
+ * amber toast sparkle motes at active Tavern, Cafe, and Entertainment Halls.
+ */
+export function drawVenueNightlife(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const specs = computeVenueNightlifeSpecs(state, { darkness, lowPerf });
+  if (specs.length === 0) return;
+
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const safeDark = Number.isFinite(darkness) ? Math.max(0, Math.min(1, darkness)) : 0;
+  let totalMotesDrawn = 0;
+
+  ctx.save();
+  for (let i = 0; i < specs.length; i++) {
+    const sp = specs[i];
+    if (
+      sp.stationX < minX - 2 ||
+      sp.stationX > maxX + 2 ||
+      sp.stationY < minY - 2 ||
+      sp.stationY > maxY + 2
+    ) {
+      continue;
+    }
+
+    const dx = sp.doorX * TILE_SIZE;
+    const dy = sp.doorY * TILE_SIZE;
+    const sx = (sp.stationX + 0.5) * TILE_SIZE;
+    const sy = (sp.stationY + 0.35) * TILE_SIZE;
+    const seed = tileHash(sp.stationX + 37, sp.stationY + 13);
+    const flicker = reducedMotion ? 0.94 : 0.88 + Math.sin(safeT * 4.1 + seed * 6.28) * 0.09;
+    const spillAlpha = Math.min(0.46, (0.16 + safeDark * 0.22 + (sp.patronCount > 0 ? 0.08 : 0)) * flicker);
+
+    // 1. Warm welcoming lantern doorway light spill fan
+    ctx.fillStyle = `rgba(245, 158, 11, ${(spillAlpha * 0.65).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.moveTo(dx - 8, dy - 1);
+    ctx.lineTo(dx + 8, dy - 1);
+    ctx.lineTo(dx + 18, dy + 17);
+    ctx.lineTo(dx - 18, dy + 17);
+    ctx.closePath();
+    ctx.fill();
+
+    if (lowPerf) continue;
+
+    // 2. Soft radial doorway lantern glow pool (culled in lowPerf)
+    const glowR = TILE_SIZE * (0.85 + safeDark * 0.45);
+    const grad = ctx.createRadialGradient(dx, dy + 3, 2, dx, dy + 3, glowR);
+    grad.addColorStop(0, `rgba(254, 240, 138, ${Math.min(0.75, spillAlpha * 1.4).toFixed(3)})`);
+    grad.addColorStop(0.5, `rgba(245, 158, 11, ${(spillAlpha * 0.72).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(dx, dy + 3, glowR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. Subtle rising musical note & amber toast sparkle motes (strictly capped <= MAX_NIGHTLIFE_MOTES)
+    const count = reducedMotion ? Math.min(2, sp.moteCount) : sp.moteCount;
+    for (let m = 0; m < count && totalMotesDrawn < MAX_NIGHTLIFE_MOTES; m++) {
+      const mSeed = tileHash(sp.stationX * 11 + m * 7, sp.stationY * 13 + m * 5);
+      const cycle = reducedMotion
+        ? (mSeed * 0.6 + 0.2) % 1
+        : positiveMod(safeT * 0.44 + mSeed * 3.1 + m * 0.28, 1);
+      const fade = Math.sin(cycle * Math.PI);
+      if (fade <= 0.06) continue;
+
+      const sway = Math.sin(cycle * Math.PI * 2 + mSeed * 6.28) * 5.2;
+      const mx = sx + (mSeed - 0.5) * 18 + sway;
+      const my = sy - 6 - cycle * 24;
+      const isMusicNote = (m + (sp.venueKind === 'entertainment' ? 0 : 1)) % 2 === 0;
+
+      ctx.globalAlpha = Math.max(0.15, Math.min(0.92, fade * sp.intensity));
+      if (isMusicNote) {
+        // Clean geometric eighth-note glyph (oval notehead + vertical stem + top flag)
+        ctx.fillStyle = '#fde047';
+        ctx.strokeStyle = '#451a03';
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        ctx.ellipse(mx, my, 2.3, 1.65, -0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(mx + 1.9, my - 0.4);
+        ctx.lineTo(mx + 1.9, my - 6.8);
+        ctx.lineTo(mx + 4.8, my - 5.2);
+        ctx.stroke();
+      } else {
+        // Crisp 4-point amber toast sparkle star
+        const r = 2.6 + (1 - cycle) * 1.1;
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.moveTo(mx, my - r);
+        ctx.lineTo(mx + r * 0.34, my - r * 0.34);
+        ctx.lineTo(mx + r, my);
+        ctx.lineTo(mx + r * 0.34, my + r * 0.34);
+        ctx.lineTo(mx, my + r);
+        ctx.lineTo(mx - r * 0.34, my + r * 0.34);
+        ctx.lineTo(mx - r, my);
+        ctx.lineTo(mx - r * 0.34, my - r * 0.34);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.arc(mx, my, 0.95, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      totalMotesDrawn++;
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+/**
+ * True when weather is active rain or storm (handles both `'rain'` and `'storm'`).
+ */
+export function isRainOrStormWeather(state: Pick<GameState, 'weather'>): boolean {
+  const wt = String(state.weather?.type ?? '');
+  return wt === 'rain' || wt === 'storm';
+}
+
+/**
+ * True when season is `'winter'` or active weather is `'cold_snap'`.
+ */
+export function isWinterOrColdSnap(state: Pick<GameState, 'season' | 'weather'>): boolean {
+  return state.season === 'winter' || state.weather?.type === 'cold_snap';
+}
+
+/**
+ * True when a Colony Festival is active via `isColonyFestivalDay(state)` or an active festival banner flag.
+ */
+export function isColonyFestivalVisualActive(state: GameState): boolean {
+  if (isColonyFestivalDay(state)) return true;
+  const ext = state as GameState & {
+    festivalBannerActive?: boolean;
+    civicPolitics16?: { activeFestivalDay?: number };
+  };
+  if (ext.festivalBannerActive === true) return true;
+  if (
+    typeof ext.civicPolitics16?.activeFestivalDay === 'number' &&
+    ext.civicPolitics16.activeFestivalDay === state.day
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure deterministic planner computing up to 12 concentric raindrop ripples on visible
+ * open ground and water tiles during active `rain` / `storm`. Culled in `lowPerf`.
+ */
+export function computeRaindropRipples(
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  opts?: { lowPerf?: boolean; reducedMotion?: boolean }
+): RainRippleSpec[] {
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  if (lowPerf || !isRainOrStormWeather(state)) return [];
+
+  const reducedMotion = Boolean(opts?.reducedMotion ?? state.hudPrefs?.reducedMotion);
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const x0 = Math.max(0, Math.floor(Number.isFinite(minX) ? minX : 0));
+  const x1 = Math.min(state.width - 1, Math.ceil(Number.isFinite(maxX) ? maxX : state.width - 1));
+  const y0 = Math.max(0, Math.floor(Number.isFinite(minY) ? minY : 0));
+  const y1 = Math.min(state.height - 1, Math.ceil(Number.isFinite(maxY) ? maxY : state.height - 1));
+  if (x1 < x0 || y1 < y0) return [];
+
+  const idx = getColonyIndex(state);
+  const isStorm = String(state.weather?.type ?? '') === 'storm';
+  const candidates: Array<{ tileX: number; tileY: number; isWater: boolean; score: number }> = [];
+
+  for (let y = y0; y <= y1; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = x0; x <= x1; x++) {
+      const tile = row[x];
+      if (!tile || tile.structure) continue;
+      if (tile.natural === 'rock' || tile.natural === 'steel_ore') continue;
+      if (idx.roomGrid[y * idx.width + x] > 0) continue;
+
+      const isWater = tile.terrain === 'water';
+      const h = tileHash(x * 7 + 3, y * 11 + 5);
+      // Sparse deterministic distribution across visible tiles (prefer water tiles slightly)
+      if (!isWater && h < 0.72) continue;
+      candidates.push({
+        tileX: x,
+        tileY: y,
+        isWater,
+        score: (isWater ? 1.0 : 0.0) + h,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score || a.tileY - b.tileY || a.tileX - b.tileX);
+  const capped = Math.min(MAX_RAIN_RIPPLES, candidates.length);
+  const ripples: RainRippleSpec[] = [];
+
+  for (let i = 0; i < capped; i++) {
+    const c = candidates[i];
+    const seed = tileHash(c.tileX + 53, c.tileY + 29);
+    const speed = (isStorm ? 1.55 : 1.15) + seed * 0.45;
+    const phase = reducedMotion
+      ? 0.24 + seed * 0.56
+      : positiveMod(safeT * speed + seed * 6.7 + i * 0.19, 1);
+    const fade = Math.sin(phase * Math.PI);
+    const maxR = c.isWater ? 11.5 : 8.4;
+    const radius = 2.0 + phase * maxR;
+    const innerRadius = phase > 0.25 ? 1.2 + (phase - 0.25) * (maxR * 0.72) : 0;
+    const ox = (tileHash(c.tileX + 3, c.tileY + 19) - 0.5) * 18;
+    const oy = (tileHash(c.tileX + 17, c.tileY + 7) - 0.5) * 16;
+
+    ripples.push({
+      tileX: c.tileX,
+      tileY: c.tileY,
+      wx: (c.tileX + 0.5) * TILE_SIZE + ox,
+      wy: (c.tileY + 0.5) * TILE_SIZE + oy,
+      phase,
+      radius,
+      innerRadius,
+      alpha: Math.max(0.05, Math.min(0.65, fade * (c.isWater ? 0.58 : 0.36))),
+      isWater: c.isWater,
+    });
+  }
+
+  return ripples;
+}
+
+/**
+ * Draws subtle deterministic concentric raindrop ripples on open ground and water tiles
+ * during `rain` / `storm` (capped <= 12, culled in `lowPerf`).
+ */
+export function drawRaindropRipples(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (lowPerf) return;
+  const ripples = computeRaindropRipples(state, minX, maxX, minY, maxY, animTime, {
+    lowPerf: false,
+    reducedMotion,
+  });
+  if (ripples.length === 0) return;
+
+  ctx.save();
+  for (let i = 0; i < ripples.length; i++) {
+    const rp = ripples[i];
+    if (!Number.isFinite(rp.wx) || !Number.isFinite(rp.wy) || !Number.isFinite(rp.radius)) continue;
+
+    ctx.strokeStyle = rp.isWater
+      ? `rgba(186, 230, 253, ${rp.alpha.toFixed(3)})`
+      : `rgba(224, 242, 254, ${rp.alpha.toFixed(3)})`;
+    ctx.lineWidth = rp.isWater ? 1.15 : 0.95;
+    ctx.beginPath();
+    ctx.ellipse(rp.wx, rp.wy, rp.radius, rp.radius * 0.56, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (rp.innerRadius > 0.8) {
+      ctx.strokeStyle = rp.isWater
+        ? `rgba(224, 242, 254, ${(rp.alpha * 0.65).toFixed(3)})`
+        : `rgba(241, 245, 249, ${(rp.alpha * 0.55).toFixed(3)})`;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.ellipse(rp.wx, rp.wy, rp.innerRadius, rp.innerRadius * 0.56, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure deterministic planner computing up to 8 warm glowing amber sky lanterns gently
+ * drifting upward across the village during an active Colony Festival. Culled in `lowPerf`.
+ */
+export function computeFestivalSkyLanterns(
+  state: GameState,
+  width: number,
+  height: number,
+  animTime: number,
+  opts?: { darkness?: number; lowPerf?: boolean; reducedMotion?: boolean }
+): FestivalSkyLanternSpec[] {
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  if (
+    lowPerf ||
+    !isColonyFestivalVisualActive(state) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return [];
+  }
+
+  const reducedMotion = Boolean(opts?.reducedMotion ?? state.hudPrefs?.reducedMotion);
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const darkness =
+    opts?.darkness !== undefined && Number.isFinite(opts.darkness)
+      ? Math.max(0, Math.min(1, opts.darkness))
+      : computeNightDarkness(state);
+  const seed = Number.isFinite(state.mapSeed) ? (state.mapSeed as number) % 997 : 17;
+  const dayOffset = Number.isFinite(state.day) ? state.day : 1;
+
+  const spanX = Math.max(40, width - 48);
+  const spanY = height + 72;
+  const lanterns: FestivalSkyLanternSpec[] = [];
+
+  for (let i = 0; i < MAX_FESTIVAL_SKY_LANTERNS; i++) {
+    const phase = i * 1.91 + seed * 0.13 + dayOffset * 0.37;
+    const baseX = positiveMod(i * (spanX / MAX_FESTIVAL_SKY_LANTERNS) + 24 + seed * 11.3, spanX) + 24;
+    const baseY = positiveMod(i * 97.4 + seed * 17.9 + dayOffset * 23, spanY);
+
+    const riseSpeed = 14.5 + (i % 3) * 4.2;
+    const windSway = reducedMotion ? 0 : Math.sin(safeT * (0.48 + (i % 3) * 0.11) + phase) * 22;
+    const x = Math.max(18, Math.min(width - 18, baseX + windSway));
+    const y = positiveMod(baseY - safeT * riseSpeed, spanY) - 36;
+    const scale = 0.78 + (i % 4) * 0.12;
+    const swayRad = reducedMotion ? 0 : Math.sin(safeT * 0.95 + phase) * 0.085;
+    const flicker = reducedMotion ? 0.94 : 0.86 + Math.sin(safeT * 3.6 + phase * 1.7) * 0.12;
+    const glowAlpha = Math.max(0.24, Math.min(0.88, (0.34 + darkness * 0.42) * flicker));
+
+    lanterns.push({
+      index: i,
+      x,
+      y,
+      scale,
+      swayRad,
+      glowAlpha,
+      lanternColor: i % 2 === 0 ? '#f59e0b' : '#fb923c',
+    });
+  }
+
+  return lanterns;
+}
+
+/**
+ * Renders up to 8 warm glowing amber paper sky lanterns gently floating upward across
+ * the village during an active Colony Festival. Gracefully culled in `lowPerf`.
+ */
+export function drawFestivalSkyLanterns(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  width: number,
+  height: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (lowPerf) return;
+  const lanterns = computeFestivalSkyLanterns(state, width, height, animTime, {
+    darkness,
+    lowPerf: false,
+    reducedMotion,
+  });
+  if (lanterns.length === 0) return;
+
+  ctx.save();
+  for (let i = 0; i < lanterns.length; i++) {
+    const l = lanterns[i];
+    if (!Number.isFinite(l.x) || !Number.isFinite(l.y) || !Number.isFinite(l.scale)) continue;
+
+    ctx.save();
+    ctx.translate(l.x, l.y);
+    ctx.rotate(l.swayRad);
+
+    // 1. Soft warm glowing amber halo around rising sky lantern
+    const haloR = 20 * l.scale;
+    const grad = ctx.createRadialGradient(0, 0, 1.5, 0, 0, haloR);
+    grad.addColorStop(0, `rgba(254, 240, 138, ${Math.min(0.9, l.glowAlpha * 1.15).toFixed(3)})`);
+    grad.addColorStop(0.5, `rgba(245, 158, 11, ${(l.glowAlpha * 0.56).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, haloR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. Tapered handcrafted paper lantern body
+    const topW = 5.4 * l.scale;
+    const botW = 3.4 * l.scale;
+    const halfH = 6.2 * l.scale;
+    ctx.fillStyle = l.lanternColor;
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(-topW, -halfH * 0.55);
+    ctx.quadraticCurveTo(0, -halfH * 1.15, topW, -halfH * 0.55);
+    ctx.lineTo(botW, halfH * 0.85);
+    ctx.lineTo(-botW, halfH * 0.85);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 3. Luminous golden inner core & tiny ember flame at lantern mouth
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.ellipse(0, 0.4 * l.scale, 2.5 * l.scale, 3.6 * l.scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fef9c3';
+    ctx.beginPath();
+    ctx.arc(0, halfH * 0.55, 1.35 * l.scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+const LEADING_SPEECH_EMOJI_RE =
+  /^(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0E}\u{FE0F}\u{200D}]+)\s*/u;
+
+function stripLeadingSpeechGlyph(text: string): string {
+  return text.replace(LEADING_SPEECH_EMOJI_RE, '').trim();
+}
+
+/**
+ * Pure classifier mapping floating speech/thought bubbles to crisp semantic categories,
+ * color-coded accent borders, clean text (stripped of raw unicode fallback prefixes),
+ * and geometric canvas mini-glyphs:
+ * - Leader decrees: gold crown accent (`#d97706` / `#f59e0b`)
+ * - Combat / alerts: crimson (`#dc2626` / `#ef4444`)
+ * - Trade / market: amber coin (`#b45309` / `#fbbf24`)
+ * - Hearth / bonds: rose or emerald (`#e11d48` / `#059669`)
+ */
+export function classifySemanticSpeechBubble(
+  speech: { icon?: string; text?: string },
+  pawn?: Pick<Pawn, 'id' | 'faction' | 'isMayor' | 'drafted'> | null,
+  electedLeaderId?: string | null
+): SemanticSpeechBadgeStyle {
+  const icon = String(speech.icon ?? '').trim();
+  const rawText = String(speech.text ?? '').trim();
+  const combined = `${icon} ${rawText}`.toLowerCase();
+  const cleanText = stripLeadingSpeechGlyph(rawText);
+  const isLeaderPawn = Boolean(
+    pawn && (pawn.isMayor || (electedLeaderId && pawn.id === electedLeaderId))
+  );
+
+  // 1. Leader decrees (gold crown accent)
+  if (
+    icon.includes('👑') ||
+    icon.includes('📜') ||
+    (isLeaderPawn &&
+      /\b(decree|edict|council|charter|hearing|proclaim|ruling|tradition|treaty|law|order|festival)\b/i.test(
+        combined
+      )) ||
+    /\b(decree|edict|proclaim|ruling|council hearing)\b/i.test(combined)
+  ) {
+    return {
+      category: 'leader_decree',
+      borderColor: '#d97706',
+      accentFill: '#f59e0b',
+      glyphKind: 'crown',
+      cleanText,
+    };
+  }
+
+  // 2. Combat & colony alerts (crimson)
+  if (
+    icon.includes('⚔') ||
+    icon.includes('🛡') ||
+    icon.includes('🚨') ||
+    icon.includes('⚠') ||
+    icon.includes('🩸') ||
+    icon.includes('💥') ||
+    icon === '!' ||
+    pawn?.faction === 'raider' ||
+    pawn?.drafted ||
+    /\b(raid|raider|attack|alarm|danger|ambush|breach|defend|hostile|alert|wounded|bleed|fire!)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      category: 'combat_alert',
+      borderColor: '#dc2626',
+      accentFill: '#ef4444',
+      glyphKind: 'alert',
+      cleanText,
+    };
+  }
+
+  // 3. Trade & market (amber coin)
+  if (
+    icon.includes('💰') ||
+    icon.includes('🪙') ||
+    icon.includes('📦') ||
+    icon.includes('💎') ||
+    pawn?.faction === 'trader' ||
+    /\b(silver|trade|caravan|market|coin|contract|guild|barter|merchant|deal|price|sale)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      category: 'trade_market',
+      borderColor: '#b45309',
+      accentFill: '#fbbf24',
+      glyphKind: 'coin',
+      cleanText,
+    };
+  }
+
+  // 4. Hearth, hospitality & personal bonds (rose for affection/toasts, emerald for hearth/inn/welcome)
+  const isWarmRomance =
+    icon.includes('❤') ||
+    icon.includes('💕') ||
+    icon.includes('🥂') ||
+    icon.includes('🍻') ||
+    icon.includes('🎵') ||
+    /\b(love|spouse|heart|toast|cheers|bond|sweetheart|wedding|family)\b/i.test(combined);
+  const isHearthWelcome =
+    icon.includes('🔥') ||
+    icon.includes('🏠') ||
+    icon.includes('🤝') ||
+    icon.includes('✨') ||
+    icon.includes('🌿') ||
+    pawn?.faction === 'visitor' ||
+    /\b(hearth|tavern|inn|frontier|friend|warm|welcome|good morning|feast|festival|story|cafe)\b/i.test(
+      combined
+    );
+
+  if (isWarmRomance || isHearthWelcome) {
+    return {
+      category: 'hearth_bond',
+      borderColor: isWarmRomance ? '#e11d48' : '#059669',
+      accentFill: isWarmRomance ? '#f43f5e' : '#10b981',
+      glyphKind: 'heart',
+      cleanText,
+    };
+  }
+
+  return {
+    category: 'neutral',
+    borderColor: '#475569',
+    accentFill: '#64748b',
+    glyphKind: 'dot',
+    cleanText: cleanText || rawText,
+  };
+}
+
+/**
+ * Draws a crisp geometric canvas mini-glyph inside a speech bubble pill
+ * (replaces raw unicode fallback emojis without widening the bubble).
+ */
+export function drawSemanticSpeechGlyph(
+  ctx: CanvasRenderingContext2D,
+  kind: SemanticSpeechGlyphKind,
+  cx: number,
+  cy: number,
+  accentFill: string,
+  borderColor: string
+): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  ctx.save();
+  if (kind === 'crown') {
+    // 3-peak golden crown mini-glyph
+    ctx.fillStyle = '#fbbf24';
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.8, cy + 2.6);
+    ctx.lineTo(cx - 4.2, cy - 1.8);
+    ctx.lineTo(cx - 1.7, cy + 0.1);
+    ctx.lineTo(cx, cy - 3.0);
+    ctx.lineTo(cx + 1.7, cy + 0.1);
+    ctx.lineTo(cx + 4.2, cy - 1.8);
+    ctx.lineTo(cx + 3.8, cy + 2.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 3.1, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'alert') {
+    // Crisp crimson warning diamond/triangle + exclamation mark
+    ctx.fillStyle = accentFill;
+    ctx.strokeStyle = '#7f1d1d';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 4.1);
+    ctx.lineTo(cx + 4.0, cy + 3.1);
+    ctx.lineTo(cx - 4.0, cy + 3.1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(cx - 0.55, cy - 1.9, 1.1, 2.7);
+    ctx.beginPath();
+    ctx.arc(cx, cy + 1.95, 0.65, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'coin') {
+    // Lustrous amber trade coin + stamped inner rim
+    ctx.fillStyle = accentFill;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.1, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (kind === 'heart') {
+    // Clean geometric heart/hearth bond glyph (rose or emerald)
+    ctx.fillStyle = accentFill;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + 3.4);
+    ctx.quadraticCurveTo(cx - 4.5, cy + 0.4, cx - 3.4, cy - 2.1);
+    ctx.quadraticCurveTo(cx - 1.8, cy - 4.0, cx, cy - 1.5);
+    ctx.quadraticCurveTo(cx + 1.8, cy - 4.0, cx + 3.4, cy - 2.1);
+    ctx.quadraticCurveTo(cx + 4.5, cy + 0.4, cx, cy + 3.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = accentFill;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 

@@ -1205,7 +1205,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     {showPulseStrip && (
       <div
         data-testid="watch-district-pulse"
-        className="mt-1.5 w-[min(100%,440px)] pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
+        className="rf-watch-pulse-strip mt-1.5 w-[min(100%,440px)] sm:w-full sm:max-w-[calc(100vw-24px)] pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
       >
         {pendingMortalChoice && (
           <button
@@ -1228,7 +1228,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
           >
             <BookOpen size={14} className="shrink-0" />
-            <span className="max-w-[160px] truncate">{pendingStorylet.title}</span>
+            <span className="max-w-[160px] truncate sm:max-w-[240px]">{pendingStorylet.title}</span>
           </button>
         )}
         {autopilotActive && (
@@ -1293,7 +1293,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#15252E]/94 border border-[#65B5CE]/55 text-[#DCEFF5] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#98DBEC]"
           >
             <Crown size={13} className="text-[#98DBEC] shrink-0" aria-hidden />
-            <span className="max-w-[170px] truncate">{leaderPillText}</span>
+            <span className="max-w-[170px] truncate sm:max-w-[260px]">{leaderPillText}</span>
           </button>
         )}
         {villageHud.physicalInnGuests.length > 0 && (
@@ -1341,7 +1341,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               }
               aria-hidden
             />
-            <span className="max-w-[175px] truncate">{tradePulse.label}</span>
+            <span className="max-w-[175px] truncate sm:max-w-[280px]">{tradePulse.label}</span>
           </button>
         )}
         {districts.map((d) => (

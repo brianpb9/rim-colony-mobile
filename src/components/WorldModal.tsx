@@ -79,11 +79,13 @@ import {
   getNextBiome,
   getOpenArtisanContracts,
   getRegionalMarketModifiers,
+  getRelicLoreChronicle,
   installFrontierRelic,
   isRangedWeapon,
   REGIONAL_MARKET_COMMODITIES,
   type FrontierRelicId,
   type FrontierRelicInstallResult,
+  type FrontierRelicLoreChronicle,
   type FrontierRelicModifiers,
   type RegionalMarketCommodity,
   type RegionalMarketEventId,
@@ -2436,7 +2438,10 @@ export interface FrontierRelicUiCard {
   uniqueBadge: string;
   sourceNodeId: string;
   sourceNodeName: string;
+  sourceStage: 2 | 3;
+  sourceChainTitle: string;
   sourceVaultHint: string;
+  provenanceLine: string | null;
   vaultDiscovered: boolean;
   effectLabel: string;
   description: string;
@@ -2466,6 +2471,7 @@ export interface FrontierRelicsUiViewModel {
   campaignLocked: boolean;
   modifiers: FrontierRelicModifiers;
   summaryLine: string;
+  chronicle: FrontierRelicLoreChronicle;
   relics: FrontierRelicUiCard[];
 }
 
@@ -2513,6 +2519,8 @@ function makeSafeRelicReadState(state: GameState | null | undefined): GameState 
 export function buildFrontierRelicsUiViewModel(state: GameState): FrontierRelicsUiViewModel {
   const safeState = makeSafeRelicReadState(state);
   const summary = getInstalledRelicsSummary(safeState);
+  const chronicle = getRelicLoreChronicle(safeState);
+  const chronicleById = new Map(chronicle.entries.map((e) => [e.id, e]));
   const steelStock = Math.max(0, Math.floor(safeState.resources?.steel ?? 0));
   const stoneStock = Math.max(0, Math.floor(safeState.resources?.stone ?? 0));
   const campaignLocked = Boolean(safeState.gameOver || safeState.victory);
@@ -2546,15 +2554,31 @@ export function buildFrontierRelicsUiViewModel(state: GameState): FrontierRelics
       }
     }
 
+    const stageLabel = `Stage-${item.sourceStage} Vault`;
     let disabledReason: string | null = null;
     if (status === 'installed') {
       disabledReason = 'Already mounted on the town square pedestal.';
     } else if (status === 'undiscovered') {
-      disabledReason = `Explore Stage-2 Vault (${item.sourceNodeName}) to recover.`;
+      disabledReason = `Explore ${stageLabel} (${item.sourceNodeName}) to recover.`;
     } else if (campaignLocked) {
       disabledReason = 'Cannot install relics after the campaign ends.';
     } else if (shortfallHint) {
       disabledReason = shortfallHint;
+    }
+
+    const chronEntry = chronicleById.get(item.id);
+    let provenanceLine: string | null = null;
+    if (chronEntry) {
+      const recoveredTxt =
+        chronEntry.discoveredDay !== null
+          ? `Recovered Day ${chronEntry.discoveredDay}`
+          : 'Recovered';
+      provenanceLine =
+        status === 'installed'
+          ? chronEntry.installedDay !== null
+            ? `${recoveredTxt} · Mounted Day ${chronEntry.installedDay}`
+            : `${recoveredTxt} · Mounted on Pedestal`
+          : `${recoveredTxt} · Ready for Pedestal`;
     }
 
     return {
@@ -2563,7 +2587,10 @@ export function buildFrontierRelicsUiViewModel(state: GameState): FrontierRelics
       uniqueBadge: '1-of-1 Unique',
       sourceNodeId: item.sourceNodeId,
       sourceNodeName: item.sourceNodeName,
-      sourceVaultHint: `Stage-2 Vault: ${item.sourceNodeName}`,
+      sourceStage: item.sourceStage,
+      sourceChainTitle: item.sourceChainTitle,
+      sourceVaultHint: `${stageLabel}: ${item.sourceNodeName}`,
+      provenanceLine,
       vaultDiscovered: discoveredNodeIds.has(item.sourceNodeId),
       effectLabel: FRONTIER_RELIC_MODIFIER_LABELS[item.id] ?? item.effectLabel,
       description: item.description,
@@ -2594,6 +2621,7 @@ export function buildFrontierRelicsUiViewModel(state: GameState): FrontierRelics
     campaignLocked,
     modifiers: { ...summary.modifiers },
     summaryLine: summary.summaryLine,
+    chronicle,
     relics,
   };
 }
@@ -4600,7 +4628,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                 </div>
 
                 <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
-                  Unique 1-of-1 pre-collapse relics recovered from Stage-2 Mystery Vaults. Mount recovered relics onto town square pedestals for permanent colony-wide bonuses.
+                  Unique 1-of-1 pre-collapse relics recovered from final Mystery Chain vaults (Stage-3 Signal 404 &amp; Stage-2 Observatory/Sanatorium). Mount recovered relics onto town square pedestals for permanent colony-wide bonuses.
                 </p>
 
                 {relicFeedback && (
@@ -4675,6 +4703,15 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                         >
                           {relic.sourceVaultHint}
                         </div>
+
+                        {relic.provenanceLine && (
+                          <div
+                            data-testid={`frontier-relic-provenance-${relic.id}`}
+                            className="text-[10px] font-medium text-[#CBD5E1] leading-snug break-words rf-nums"
+                          >
+                            {relic.provenanceLine}
+                          </div>
+                        )}
 
                         <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
                           {relic.description}

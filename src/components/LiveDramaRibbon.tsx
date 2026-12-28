@@ -1280,6 +1280,7 @@ export interface LiveDramaRibbonProps {
   showPill?: boolean;
   compact?: boolean;
   isLandscape?: boolean;
+  avoidMinimap?: boolean;
   onFocusEntry?: (entry: LiveDramaEntry) => void;
   onOpenCouncil?: () => void;
   onOpenSociety?: () => void;
@@ -1292,6 +1293,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
   showPill = true,
   compact = false,
   isLandscape = false,
+  avoidMinimap = !isLandscape,
   onFocusEntry,
   onOpenCouncil,
   onOpenSociety,
@@ -1330,6 +1332,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
     latest ? latest.headline : 'Autopilot Mind · Observing colony priorities'
   );
 
+  const portraitMinimapSafe = !isLandscape && avoidMinimap;
   const landscapeRibbonStyle: React.CSSProperties | undefined = isLandscape
     ? {
         alignSelf: 'flex-end',
@@ -1345,15 +1348,24 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
         <div
           data-testid="live-drama-ribbon"
           data-landscape-clearance={isLandscape ? 'right-lane' : undefined}
+          data-portrait-clearance={portraitMinimapSafe ? 'minimap-safe' : undefined}
           style={landscapeRibbonStyle}
           className={`rf-live-drama-ribbon pointer-events-auto flex items-center ${
-            isLandscape ? 'justify-end' : 'justify-center'
+            isLandscape
+              ? 'justify-end'
+              : portraitMinimapSafe
+                ? 'self-start justify-start max-w-[calc(100vw-138px)]'
+                : 'justify-center'
           } ${
-            compact
-              ? 'w-[min(100%,304px)]'
-              : isLandscape
-                ? 'w-[min(344px,calc(100vw-240px))]'
-                : 'w-[min(100%,384px)]'
+            isLandscape
+              ? 'w-[min(344px,calc(100vw-240px))]'
+              : portraitMinimapSafe
+                ? compact
+                  ? 'w-[min(280px,calc(100vw-138px))]'
+                  : 'w-[min(384px,calc(100vw-138px))]'
+                : compact
+                  ? 'w-[min(100%,304px)]'
+                  : 'w-[min(100%,384px)]'
           }`}
         >
           {collapsed ? (

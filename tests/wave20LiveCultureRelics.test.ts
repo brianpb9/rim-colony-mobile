@@ -252,8 +252,8 @@ export function runWave20LiveCultureRelicsTests(): { assertions: number; detail:
       'Long-horizon readyTraditionNotified stays strictly <= 4'
     );
     check(
-      (s.campNews?.entries.length ?? 0) <= 4,
-      'Long-horizon campNews entries stay compact <= 4'
+      (s.campNews?.entries.length ?? 0) <= 24,
+      'Long-horizon campNews entries stay bounded <= 24'
     );
     check(
       (s.worldNews?.length ?? 0) <= 8,

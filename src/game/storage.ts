@@ -573,9 +573,15 @@ function compactRuntimeBridgeMetadata(
       tributeMemories: tailCap(cp.tributeMemories, 12),
       hvacPromises: tailCap(cp.hvacPromises, 12),
       patronageDebts: tailCap(cp.patronageDebts, 16),
-      enterpriseLedger: tailCap(cp.enterpriseLedger, 16),
+      enterpriseLedger: tailCap(cp.enterpriseLedger, aggressivePrune ? 10 : 16),
       apprenticeships: tailCap(cp.apprenticeships, 12),
       lifeStageTransitions: tailCap(cp.lifeStageTransitions, 16),
+      ...(Array.isArray(cp.festivalHistory)
+        ? { festivalHistory: tailCap(cp.festivalHistory, aggressivePrune ? 4 : 8) }
+        : {}),
+      ...(Array.isArray(cp.hearingHistory)
+        ? { hearingHistory: tailCap(cp.hearingHistory, aggressivePrune ? 4 : 6) }
+        : {}),
     };
   }
 
@@ -735,6 +741,7 @@ function compactRuntimeBridgeMetadata(
       ...(Array.isArray(sl.successions) ? { successions: tailCap(sl.successions, cap) } : {}),
       ...(Array.isArray(sl.wageLedger) ? { wageLedger: tailCap(sl.wageLedger, cap) } : {}),
       ...(Array.isArray(sl.history) ? { history: tailCap(sl.history, cap) } : {}),
+      ...(Array.isArray(sl.colonyHistory) ? { colonyHistory: tailCap(sl.colonyHistory, cap) } : {}),
     };
   }
 
@@ -776,12 +783,12 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 5 : 12)
       ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 5 : 12)) }
       : {}),
-    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 6
-      ? { alerts: state.alerts.slice(-6) }
+    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 4
+      ? { alerts: state.alerts.slice(-4) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 8 : 24)
-      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 8 : 24) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 5 : 24)
+      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 5 : 24) }
       : {}),
     ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 5 : 14)
       ? {
@@ -813,7 +820,7 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
                   ],
                 }
               : {}),
-            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-5) : state.autonomy.log,
+            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-4) : state.autonomy.log,
           },
         }
       : {}),
@@ -821,9 +828,9 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           campLife: {
             ...state.campLife,
-            facts: state.campLife.facts.slice(0, aggressivePrune ? 8 : 24),
+            facts: state.campLife.facts.slice(0, aggressivePrune ? 6 : 24),
             meals: Array.isArray(state.campLife.meals)
-              ? state.campLife.meals.slice(-(aggressivePrune ? 6 : 16))
+              ? state.campLife.meals.slice(-(aggressivePrune ? 4 : 16))
               : state.campLife.meals,
             ...(state.campLife.socialFeed
               ? {
@@ -844,8 +851,8 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       thoughts: Array.isArray(p.thoughts)
         ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
         : p.thoughts,
-      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 8 : 16)
-        ? p.memories.slice(-(aggressivePrune ? 8 : 16))
+      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 6 : 16)
+        ? p.memories.slice(-(aggressivePrune ? 6 : 16))
         : p.memories,
       ...(() => {
         const psych = (p as { psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] } }).psychology;
@@ -1315,7 +1322,7 @@ function writeColonySlotInternal(
   let payloadStr: string;
   try {
     payloadStr = JSON.stringify(buildCompactPayload(state, false));
-    if (payloadStr.length > 108 * 1024) {
+    if (payloadStr.length > 104 * 1024) {
       payloadStr = JSON.stringify(buildCompactPayload(state, true));
     }
   } catch (err) {

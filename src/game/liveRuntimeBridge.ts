@@ -32,6 +32,7 @@ import {
 import {
   advanceCalendarLifeStages,
   applyKinshipScaledGrief,
+  canHoldColonyFestival,
   enforceLifeStageGuardrails,
   findActivePublicHearingCase,
   getCivicPolitics16State,
@@ -39,7 +40,9 @@ import {
   reconcileAllDelegatedCommitments,
   stepCulturalTraditionsAndHearings,
   stepOrganicEnterprisesAndFestivals,
+  triggerColonyFestival,
   type CivicPolitics16State,
+  type ColonyFestivalKind,
 } from './social/civicPolitics16';
 import {
   adoptColonyTradition,
@@ -227,6 +230,8 @@ export interface LiveColonyRuntimeSnapshot {
 
 const COARSE_INTERVAL_SEC = 20;
 const BEAT_COOLDOWN_SEC = 25;
+export const LIVE_CAMP_NEWS_CAP = 24;
+export const SEASONAL_FAIR_SILVER_COST = 10;
 
 type BridgeAugmentedState = GameState & {
   signatureStories16?: SignatureStories16State;
@@ -284,12 +289,33 @@ export interface AutopilotCultureAndRelicsResult {
   stoneSpent: number;
 }
 
+export interface AutopilotSeasonalFairResult {
+  hosted: boolean;
+  reason:
+    | 'hosted'
+    | 'not_hands_free'
+    | 'not_seasonal_transition'
+    | 'already_hosted_today'
+    | 'emergency'
+    | 'no_social_venue'
+    | 'insufficient_meals'
+    | 'insufficient_silver'
+    | 'cooldown'
+    | 'ineligible'
+    | 'game_ended';
+  festivalKind?: ColonyFestivalKind;
+  festivalTitle?: string;
+  mealsSpent: number;
+  silverSpent: number;
+}
+
 interface BridgeRuntimeClock {
   lastCoarseSim: number;
   lastDailyBoundaryDay: number;
   lastAutoContractDay: number;
   lastAutoTraditionDay: number;
   lastAutoRelicDay: number;
+  lastAutoFairDay: number;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
   deerBushObservedKey: string;
@@ -344,6 +370,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastAutoContractDay: 0,
     lastAutoTraditionDay: 0,
     lastAutoRelicDay: 0,
+    lastAutoFairDay: 0,
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
     deerBushObservedKey: '',
@@ -405,6 +432,12 @@ function getLivingAtCampColonists(s: GameState): Pawn[] {
   return s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
 }
 
+function trimLiveCampNews(s: GameState): void {
+  if (s.campNews && s.campNews.entries.length > LIVE_CAMP_NEWS_CAP) {
+    s.campNews.entries.length = LIVE_CAMP_NEWS_CAP;
+  }
+}
+
 function surfaceBridgeBeat(
   s: GameState,
   clock: BridgeRuntimeClock,
@@ -428,9 +461,7 @@ function surfaceBridgeBeat(
     text: opts.text,
     plan: opts.plan,
   });
-  if (s.campNews && s.campNews.entries.length > 6) {
-    s.campNews.entries.length = 6;
-  }
+  trimLiveCampNews(s);
   if (opts.force) {
     emitLiving(s, {
       kind: 'fact',
@@ -1112,9 +1143,7 @@ function stepEverydayBondsAndPoliticsLive(
             text: `${latestHeirloom.ownerName} named "${latestHeirloom.itemName}" for ${latestHeirloom.houseName}.`,
             plan: `eb_heirloom_${latestHeirloom.id}`,
           });
-          if (s.campNews && s.campNews.entries.length > 6) {
-            s.campNews.entries.length = 6;
-          }
+          trimLiveCampNews(s);
         }
       }
     }
@@ -1326,9 +1355,7 @@ function stepGeopoliticsTacticalAndEndingsLive(
             text: plan.tacticalCallout,
             plan: `tm17_cmd_${plannedRaidKey}`,
           });
-          if (s.campNews && s.campNews.entries.length > 6) {
-            s.campNews.entries.length = 6;
-          }
+          trimLiveCampNews(s);
         }
       } else {
         for (const r of campRaiders) {
@@ -1386,9 +1413,7 @@ function stepGeopoliticsTacticalAndEndingsLive(
             text: moraleRes.callout,
             plan: `tm17_retreat_${currentWaveKey}`,
           });
-          if (s.campNews && s.campNews.entries.length > 6) {
-            s.campNews.entries.length = 6;
-          }
+          trimLiveCampNews(s);
         }
       }
     }
@@ -1670,9 +1695,7 @@ export function stepAutopilotGuildContracts(s: GameState): AutopilotGuildContrac
       text: `Shipped ${res.quantityDeducted} ${chosen.itemLabel.toLowerCase()} to ${chosen.factionName} for +${res.silverPaid} Silver and +${res.trustGain} Trust.`,
       plan: `guild_contract_${chosen.id}`,
     });
-    if (s.campNews && s.campNews.entries.length > 6) {
-      s.campNews.entries.length = 6;
-    }
+    trimLiveCampNews(s);
   }
 
   return {
@@ -1796,9 +1819,7 @@ export function stepAutopilotCultureAndRelics(
         clock.lastAutoTraditionDay = day;
         traditionAdopted = candidateId;
         traditionReason = 'adopted';
-        if (s.campNews && s.campNews.entries.length > 6) {
-          s.campNews.entries.length = 6;
-        }
+        trimLiveCampNews(s);
       }
     }
   }
@@ -1844,9 +1865,7 @@ export function stepAutopilotCultureAndRelics(
                 text: `Mounted ${res.relic.name} (${res.relic.effectLabel}) on the town pedestal (-${steelSpent} Steel, -${stoneSpent} Stone).`,
                 plan: `relic_install_${chosenRelic}_${day}`,
               });
-              if (s.campNews && s.campNews.entries.length > 6) {
-                s.campNews.entries.length = 6;
-              }
+              trimLiveCampNews(s);
             }
           }
         }
@@ -1862,6 +1881,227 @@ export function stepAutopilotCultureAndRelics(
     steelSpent,
     stoneSpent,
   };
+}
+
+// ============================================================================
+// Wave 21 Track 1: Seasonal Frontier Fair & Colony Chronicle Pulse
+// ============================================================================
+
+function hasBuiltSocialVenue(s: GameState): boolean {
+  const idx = getColonyIndex(s);
+  for (const kind of ['tavern_bar', 'hearth_cafe', 'game_hall'] as const) {
+    const tiles = idx.structureTiles[kind];
+    if (tiles && tiles.some((t) => Boolean(t.structure && t.structure.hp > 0 && !((t.fire ?? 0) > 0.05)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Autopilot Seasonal Frontier Fair runner (Wave 21 Track 1):
+ * Runs on seasonal milestone transitions (Day 15, 30, 45...) ONLY when hands-free
+ * Autopilot is active (`handsFreeActive(s)`), colony has a built Tavern, Hearth Cafe,
+ * or Entertainment Hall, ZERO active emergencies exist, surplus meals >= pop * 3,
+ * and real silver >= SEASONAL_FAIR_SILVER_COST. Delegates to `triggerColonyFestival`
+ * so all real meal/silver costs and festival cooldowns are strictly honored (zero freebies!).
+ */
+export function stepAutopilotSeasonalFrontierFair(
+  s: GameState
+): AutopilotSeasonalFairResult {
+  if (!s || s.gameOver || s.victory) {
+    return { hosted: false, reason: 'game_ended', mealsSpent: 0, silverSpent: 0 };
+  }
+  if (!handsFreeActive(s)) {
+    return { hosted: false, reason: 'not_hands_free', mealsSpent: 0, silverSpent: 0 };
+  }
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < 15 || day % 15 !== 0) {
+    return { hosted: false, reason: 'not_seasonal_transition', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const clock = getOrCreateClock(s);
+  if (clock.lastAutoFairDay >= day) {
+    return { hosted: false, reason: 'already_hosted_today', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  if (hasActiveColonyEmergency(s, campCrew)) {
+    return { hosted: false, reason: 'emergency', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  if (!hasBuiltSocialVenue(s)) {
+    return { hosted: false, reason: 'no_social_venue', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const kind: ColonyFestivalKind =
+    s.season === 'winter'
+      ? 'winter_hearth'
+      : s.season === 'autumn'
+        ? 'harvest_feast'
+        : 'founding_day';
+
+  const elig = canHoldColonyFestival(s, kind);
+  if (elig.cooldownRemainingDays > 0) {
+    return { hosted: false, reason: 'cooldown', mealsSpent: 0, silverSpent: 0 };
+  }
+  if (elig.emergencyBlockers.length > 0) {
+    return { hosted: false, reason: 'emergency', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const pop = Math.max(1, campCrew.length);
+  const mealsNow = Math.floor(s.resources.meal ?? 0);
+  if (mealsNow < pop * 3 || (!elig.allowed && elig.reason.startsWith('insufficient_meal'))) {
+    return { hosted: false, reason: 'insufficient_meals', mealsSpent: 0, silverSpent: 0 };
+  }
+  if (!elig.allowed) {
+    return { hosted: false, reason: 'ineligible', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const silverNow = Math.floor(s.resources.silver ?? 0);
+  if (silverNow < SEASONAL_FAIR_SILVER_COST) {
+    return { hosted: false, reason: 'insufficient_silver', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  const res = triggerColonyFestival(s, kind);
+  if (!res.ok || !res.festival) {
+    return { hosted: false, reason: 'ineligible', mealsSpent: 0, silverSpent: 0 };
+  }
+
+  s.resources.silver = Math.max(0, (s.resources.silver ?? 0) - SEASONAL_FAIR_SILVER_COST);
+  clock.lastAutoFairDay = day;
+  trimLiveCampNews(s);
+
+  return {
+    hosted: true,
+    reason: 'hosted',
+    festivalKind: kind,
+    festivalTitle: res.festival.title,
+    mealsSpent: res.festival.mealsSpent,
+    silverSpent: SEASONAL_FAIR_SILVER_COST,
+  };
+}
+
+/**
+ * Pure read-only Colony Chronicle Pulse (Wave 21 Track 1):
+ * Returns up to 6 concise, 100% English highlights summarizing active Cultural Traditions,
+ * Installed Relics, Open/Completed Guild Contracts, Multi-Generation Family milestones,
+ * and active Seasonal Frontier Fairs. Guaranteed zero raw IDs and zero state mutation.
+ */
+export function buildColonyChroniclePulse(s: GameState): string[] {
+  if (!s) return [];
+  const lines: string[] = [];
+
+  // 1. Active Cultural Traditions
+  const activeTraditions = getActiveColonyTraditions(s);
+  if (activeTraditions.length > 0 && lines.length < 6) {
+    const labels = activeTraditions
+      .map((id) => COLONY_TRADITION_CATALOG[id].label)
+      .join(', ');
+    lines.push(`Cultural Traditions (${activeTraditions.length}): ${labels}.`);
+  }
+
+  // 2. Installed (or recovered awaiting pedestal) Frontier Relics
+  const relicsSummary = getInstalledRelicsSummary(s);
+  if (relicsSummary.installedIds.length > 0 && lines.length < 6) {
+    const labels = relicsSummary.installedIds
+      .map((id) => `${FRONTIER_RELIC_CATALOG[id].name} (${FRONTIER_RELIC_CATALOG[id].effectLabel})`)
+      .join(', ');
+    lines.push(`Installed Relics (${relicsSummary.installedIds.length}): ${labels}.`);
+  } else if (relicsSummary.pendingInstallIds.length > 0 && lines.length < 6) {
+    const labels = relicsSummary.pendingInstallIds
+      .map((id) => FRONTIER_RELIC_CATALOG[id].name)
+      .join(', ');
+    lines.push(`Recovered Relics (${relicsSummary.pendingInstallIds.length}): ${labels} awaiting mounting.`);
+  }
+
+  // 3. Open & Completed Artisan Guild Contracts
+  const completedContracts = (s.artisanContracts ?? []).filter(
+    (c) => c && c.status === 'completed'
+  );
+  if (completedContracts.length > 0 && lines.length < 6) {
+    const latest = completedContracts[completedContracts.length - 1];
+    const totalSilver = completedContracts.reduce(
+      (sum, c) => sum + Math.max(0, Math.floor(c.silverPayout ?? 0)),
+      0
+    );
+    lines.push(
+      `Completed Guild Contracts (${completedContracts.length}): ${totalSilver} Silver earned; latest delivery of ${latest.quantityRequired} ${latest.itemLabel} to ${latest.factionName}.`
+    );
+  }
+  const openContracts = getOpenArtisanContracts(s);
+  if (openContracts.length > 0 && lines.length < 6) {
+    const ready = openContracts.find(
+      (c) => getArtisanContractInventoryCount(s, c) >= c.quantityRequired
+    );
+    const featured = ready ?? openContracts[0];
+    const prefix = ready
+      ? 'Open Guild Contract Ready'
+      : `Open Guild Contracts (${openContracts.length})`;
+    lines.push(
+      `${prefix}: ${featured.quantityRequired} ${featured.itemLabel} for ${featured.factionName} (+${featured.silverPayout} Silver).`
+    );
+  }
+
+  // 4. Multi-Generation Family Milestones (Gen-2+, mentorships, named heirlooms)
+  const tree = getFamilyTreeSummary(s);
+  const gen2Count = Object.entries(tree.generationCounts).reduce(
+    (sum, [genStr, count]) => (Number(genStr) >= 2 ? sum + count : sum),
+    0
+  );
+  if ((gen2Count > 0 || tree.mentorshipPairs.length > 0) && lines.length < 6) {
+    const houseCount = Math.max(1, tree.totalFamilies);
+    if (gen2Count > 0) {
+      const mentorSuffix =
+        tree.mentorshipPairs.length > 0
+          ? ` and ${tree.mentorshipPairs.length} ${tree.mentorshipPairs.length === 1 ? 'mentorship' : 'mentorships'}`
+          : '';
+      lines.push(
+        `Family Legacy: ${gen2Count} Gen-2${tree.highestGeneration > 2 ? '+' : ''} ${gen2Count === 1 ? 'child' : 'children'} across ${houseCount} ${houseCount === 1 ? 'house' : 'houses'}${mentorSuffix}.`
+      );
+    } else {
+      lines.push(
+        `Hearth Mentorship: ${tree.mentorshipPairs.length} active craft ${tree.mentorshipPairs.length === 1 ? 'pairing' : 'pairings'} across ${houseCount} ${houseCount === 1 ? 'house' : 'houses'}.`
+      );
+    }
+  }
+  const latestHeirloom =
+    tree.heirlooms.length > 0 ? tree.heirlooms[tree.heirlooms.length - 1] : null;
+  if (latestHeirloom && lines.length < 6) {
+    lines.push(`Family Heirloom: "${latestHeirloom.itemName}" (${latestHeirloom.houseName}).`);
+  }
+
+  // 5. Active Seasonal Fair / Festival Day (if space remains)
+  if (isColonyFestivalDay(s) && lines.length < 6) {
+    const festHistory = (s as BridgeAugmentedState).civicPolitics16?.festivalHistory ?? [];
+    let todayFest: (typeof festHistory)[number] | undefined;
+    for (let i = festHistory.length - 1; i >= 0; i--) {
+      if (festHistory[i].day === s.day) {
+        todayFest = festHistory[i];
+        break;
+      }
+    }
+    lines.push(
+      todayFest
+        ? `Seasonal Fair: ${todayFest.title} (${todayFest.participantIds.length} celebrating).`
+        : 'Seasonal Fair: Colony festival active.'
+    );
+  }
+
+  // Clean English fallback for pristine Day 1 colonies
+  if (lines.length === 0) {
+    const livingPop = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead).length;
+    const colonyTitle = (s.colonyName || 'Frontier Settlement').trim();
+    const seasonWord =
+      typeof s.season === 'string' && s.season.length > 0
+        ? s.season.charAt(0).toUpperCase() + s.season.slice(1).toLowerCase()
+        : 'Spring';
+    lines.push(
+      `Day ${Math.max(1, Math.floor(s.day ?? 1))} Chronicle: ${livingPop} ${livingPop === 1 ? 'colonist' : 'colonists'} building ${colonyTitle} in ${seasonWord}.`
+    );
+  }
+
+  return lines.slice(0, 6);
 }
 
 // ============================================================================
@@ -1906,21 +2146,22 @@ export function stepLiveRuntimeBridge(s: GameState): void {
   // 4. World history, flank raid memory, lodging guests, distant cities & ending readiness
   stepGeopoliticsTacticalAndEndingsLive(s, clock, dailyDue);
 
-  // 5. Daily regional market & artisan guild contract sync + Autopilot surplus fulfillment & Day 6+ culture/relics
+  // 5. Daily regional market & artisan guild contract sync + Autopilot surplus fulfillment,
+  //    Day 6+ culture/relics & Seasonal Frontier Fairs (Day 15, 30, 45...)
   if (dailyDue) {
     ensureRegionalMarketAndContractsCurrent(s);
     stepAutopilotGuildContracts(s);
     stepAutopilotCultureAndRelics(s);
+    stepAutopilotSeasonalFrontierFair(s);
   }
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
   stepStoryletDirector18(s);
 
-  // Keep campNews compact across long Autopilot runs (< 120 KB save budget)
-  if (s.campNews && s.campNews.entries.length > 4) {
-    s.campNews.entries.length = 4;
-  }
+  // Keep live campNews bounded at 24 entries (guarantees 0 unread ID evictions during busy rollovers;
+  // save-time pruning in storage.ts keeps Autopilot saves strictly < 120 KB).
+  trimLiveCampNews(s);
 
   if (dailyDue) {
     clock.lastDailyBoundaryDay = s.day;

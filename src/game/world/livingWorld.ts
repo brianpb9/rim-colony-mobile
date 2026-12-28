@@ -2819,8 +2819,8 @@ export function resolveExpeditionChoice(
       }
     }
 
-    // Wave 19 Track 2: 1-of-1 Stage-2 Mystery Vault Frontier Relic discovery (strictly once per world)
-    const vaultRelicId = STAGE2_VAULT_RELIC_BY_NODE[node.id];
+    // Wave 19/21: 1-of-1 Final Mystery Chain Vault Frontier Relic discovery (Stage-3 Signal 404 & Stage-2 Observatory/Sanatorium, strictly once per world)
+    const vaultRelicId = MYSTERY_VAULT_RELIC_BY_NODE[node.id];
     if (vaultRelicId) {
       const award = awardFrontierRelic(state, vaultRelicId);
       if (award.ok && award.relic) {
@@ -5053,6 +5053,8 @@ export interface FrontierRelicDefinition {
   name: string;
   sourceNodeId: 'node_ancient_vault' | 'node_orbital_archive' | 'node_cryo_conservatory';
   sourceNodeName: string;
+  sourceStage: 2 | 3;
+  sourceChainTitle: string;
   effectLabel: string;
   description: string;
   installCost: FrontierRelicInstallCost;
@@ -5090,6 +5092,8 @@ export const FRONTIER_RELIC_CATALOG: Readonly<Record<FrontierRelicId, FrontierRe
     name: 'Archon Solar Lens',
     sourceNodeId: 'node_ancient_vault',
     sourceNodeName: 'Archon Orbital Vault',
+    sourceStage: 3,
+    sourceChainTitle: 'Signal 404 Relay',
     effectLabel: '+15% Solar Efficiency',
     description:
       'A faceted pre-collapse focusing prism recovered from the Archon Orbital Vault. Mounted on a stone town pedestal, it boosts colony solar array efficiency by +15%.',
@@ -5101,6 +5105,8 @@ export const FRONTIER_RELIC_CATALOG: Readonly<Record<FrontierRelicId, FrontierRe
     name: 'Orbital Star Compass',
     sourceNodeId: 'node_orbital_archive',
     sourceNodeName: 'Orbital Archive Spire',
+    sourceStage: 2,
+    sourceChainTitle: 'Sunken Star-Chart',
     effectLabel: '-20% Expedition Travel Time',
     description:
       'A gyroscopic brass astrolabe salvaged from the Orbital Archive Spire. Charts ridge shortcuts across Drift-7, cutting expedition travel time by 20%.',
@@ -5112,6 +5118,8 @@ export const FRONTIER_RELIC_CATALOG: Readonly<Record<FrontierRelicId, FrontierRe
     name: 'Cryo Seed Vault',
     sourceNodeId: 'node_cryo_conservatory',
     sourceNodeName: 'Cryo-Conservatory Vault',
+    sourceStage: 2,
+    sourceChainTitle: 'Ridge Quarantine',
     effectLabel: '+18% Cold & Winter Crop Resilience',
     description:
       'A frost-sealed alpine biosphere capsule from the Cryo-Conservatory Vault. Preserves hardy heirloom strains for +18% cold and winter crop resilience.',
@@ -5120,7 +5128,7 @@ export const FRONTIER_RELIC_CATALOG: Readonly<Record<FrontierRelicId, FrontierRe
   },
 };
 
-const STAGE2_VAULT_RELIC_BY_NODE: Readonly<Record<string, FrontierRelicId>> = {
+const MYSTERY_VAULT_RELIC_BY_NODE: Readonly<Record<string, FrontierRelicId>> = {
   node_ancient_vault: 'archon_solar_lens',
   node_orbital_archive: 'orbital_star_compass',
   node_cryo_conservatory: 'cryo_seed_vault',
@@ -5425,6 +5433,8 @@ export interface FrontierRelicSummaryItem {
   name: string;
   sourceNodeId: string;
   sourceNodeName: string;
+  sourceStage: 2 | 3;
+  sourceChainTitle: string;
   effectLabel: string;
   description: string;
   installCost: FrontierRelicInstallCost;
@@ -5483,6 +5493,8 @@ export function getInstalledRelicsSummary(state: GameState): InstalledRelicsSumm
       name: def.name,
       sourceNodeId: def.sourceNodeId,
       sourceNodeName: def.sourceNodeName,
+      sourceStage: def.sourceStage,
+      sourceChainTitle: def.sourceChainTitle,
       effectLabel: def.effectLabel,
       description: def.description,
       installCost: { ...def.installCost },
@@ -5510,7 +5522,8 @@ export function getInstalledRelicsSummary(state: GameState): InstalledRelicsSumm
     const waiting = discoveredIds.map((id) => FRONTIER_RELIC_CATALOG[id].name);
     summaryLine = `Recovered ${waiting.join(', ')} — awaiting pedestal installation (10 Steel, 8 Stone each).`;
   } else {
-    summaryLine = 'No Frontier Relics recovered yet — resolve Stage-2 Mystery Vaults to uncover ancient relics.';
+    summaryLine =
+      'No Frontier Relics recovered yet — resolve final Mystery Chain vaults to uncover ancient relics.';
   }
 
   return {
@@ -5523,6 +5536,120 @@ export function getInstalledRelicsSummary(state: GameState): InstalledRelicsSumm
     modifiers,
     relics,
     summaryLine,
+  };
+}
+
+export interface FrontierRelicChronicleEntry {
+  id: FrontierRelicId;
+  name: string;
+  sourceNodeName: string;
+  sourceChainTitle: string;
+  sourceStage: 2 | 3;
+  stageLabel: string;
+  status: 'recovered' | 'installed';
+  discoveredDay: number | null;
+  discoveredWorldDay: number | null;
+  installedDay: number | null;
+  provenanceLine: string;
+  chronicleEntry: string;
+}
+
+export interface FrontierRelicLoreChronicle {
+  discoveredCount: number;
+  installedCount: number;
+  totalCount: number;
+  entries: FrontierRelicChronicleEntry[];
+  headline: string;
+}
+
+/**
+ * Pure read-only chronicle of discovered & installed Frontier Relic provenance
+ * (source vault, mystery chain stage, recovery day, install day, and crisp English narrative).
+ * Guaranteed ZERO mutations on fresh, sparse, legacy, recovered, or installed saves.
+ */
+export function getRelicLoreChronicle(state: GameState): FrontierRelicLoreChronicle {
+  const safeState = (state && typeof state === 'object' ? state : {}) as GameState;
+  const { discoveredSet, installedSet, records } = readNormalizedFrontierRelicsReadOnly(safeState);
+
+  const entries: FrontierRelicChronicleEntry[] = [];
+  for (const id of FRONTIER_RELIC_IDS) {
+    if (!discoveredSet.has(id)) continue;
+    const def = FRONTIER_RELIC_CATALOG[id];
+    const rec = records[id];
+    const installed = installedSet.has(id);
+    const status: 'recovered' | 'installed' = installed ? 'installed' : 'recovered';
+    const stageLabel = `Stage-${def.sourceStage} Vault`;
+
+    const discoveredDay =
+      typeof rec?.discoveredDay === 'number' && Number.isFinite(rec.discoveredDay)
+        ? Math.max(1, Math.floor(rec.discoveredDay))
+        : null;
+    const discoveredWorldDay =
+      typeof rec?.discoveredWorldDay === 'number' && Number.isFinite(rec.discoveredWorldDay)
+        ? Math.max(1, Math.floor(rec.discoveredWorldDay))
+        : null;
+    const installedDay =
+      installed && typeof rec?.installedDay === 'number' && Number.isFinite(rec.installedDay)
+        ? Math.max(1, Math.floor(rec.installedDay))
+        : null;
+
+    const recoveredPart =
+      discoveredDay !== null ? `Recovered Day ${discoveredDay}` : 'Recovered';
+    const mountedPart =
+      installed
+        ? installedDay !== null
+          ? `Mounted Day ${installedDay}`
+          : 'Mounted on Pedestal'
+        : 'Awaiting Pedestal';
+    const provenanceLine = `${recoveredPart} · ${mountedPart} · ${stageLabel}: ${def.sourceNodeName}`;
+
+    const discoveryPhrase =
+      discoveredDay !== null
+        ? `recovered on Day ${discoveredDay} from ${stageLabel} ${def.sourceNodeName} (${def.sourceChainTitle})`
+        : `recovered from ${stageLabel} ${def.sourceNodeName} (${def.sourceChainTitle})`;
+    const statusPhrase = installed
+      ? installedDay !== null
+        ? `and mounted on the town square pedestal on Day ${installedDay} (${def.effectLabel})`
+        : `and mounted on the town square pedestal (${def.effectLabel})`
+      : `and awaits town pedestal mounting (${def.effectLabel} once installed)`;
+    const chronicleEntry = `${def.name} was ${discoveryPhrase} ${statusPhrase}.`;
+
+    entries.push({
+      id,
+      name: def.name,
+      sourceNodeName: def.sourceNodeName,
+      sourceChainTitle: def.sourceChainTitle,
+      sourceStage: def.sourceStage,
+      stageLabel,
+      status,
+      discoveredDay,
+      discoveredWorldDay,
+      installedDay,
+      provenanceLine,
+      chronicleEntry,
+    });
+  }
+
+  const discoveredCount = entries.length;
+  const installedCount = entries.filter((e) => e.status === 'installed').length;
+  const totalCount = FRONTIER_RELIC_IDS.length;
+
+  let headline: string;
+  if (installedCount > 0) {
+    headline = `Relic Chronicle: ${installedCount}/${totalCount} ancient relics mounted (${discoveredCount} recovered across Drift-7).`;
+  } else if (discoveredCount > 0) {
+    headline = `Relic Chronicle: ${discoveredCount}/${totalCount} ancient relics recovered and awaiting town pedestal mounting.`;
+  } else {
+    headline =
+      'Relic Chronicle: No ancient relics logged yet — clear final Mystery Chain vaults across Drift-7 to recover pre-collapse relics.';
+  }
+
+  return {
+    discoveredCount,
+    installedCount,
+    totalCount,
+    entries,
+    headline,
   };
 }
 

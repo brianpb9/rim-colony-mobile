@@ -2777,6 +2777,47 @@ export function evaluateComplianceStability(
   };
 }
 
+export const SECRET_KIND_LABELS: Readonly<Record<SecretKind, string>> = {
+  embezzlement: 'Ration Embezzlement',
+  coverup: 'Leadership Cover-Up',
+  illicit_pact: 'Illicit Pact',
+  desertion: 'Watch Desertion',
+  forged_ledger: 'Forged Ledger',
+};
+
+export function formatSecretKindLabel(kind: SecretKind): string {
+  return SECRET_KIND_LABELS[kind] ?? kind.replace(/_/g, ' ');
+}
+
+/**
+ * Formats any secret discovery or reveal into crisp, natural English regardless of whether
+ * `secretLabel` is a noun phrase ("Former Bloodclaw Pirate Scout") or a verb/clause phrase
+ * ("Knows Black-Market Frequencies", "Hid Stolen Rations"). Never emits `"is a \"<verb>\""`.
+ */
+export function formatSecretRevealLine(
+  discovererName: string,
+  subjectName: string,
+  secretLabel: string,
+  context?: string
+): string {
+  const discoverer = (discovererName || 'A colonist').trim();
+  const subject = (subjectName || 'a settler').trim();
+  const rawLabel = (secretLabel || '')
+    .replace(/^["'\s]+|["'\s]+$/g, '')
+    .replace(/[.!?]+$/g, '')
+    .trim();
+  const mappedLabel =
+    rawLabel in SECRET_KIND_LABELS
+      ? SECRET_KIND_LABELS[rawLabel as SecretKind]
+      : rawLabel;
+  const safeLabel = mappedLabel || 'a hidden past';
+  const ctx = (context ?? '').trim().replace(/[.!?]+$/g, '');
+  if (ctx) {
+    return `${discoverer} uncovered a secret about ${subject}: "${safeLabel}" ${ctx}.`;
+  }
+  return `${discoverer} uncovered a secret about ${subject}: "${safeLabel}".`;
+}
+
 export function recordActorSecret(
   state: GameState,
   input: {
@@ -2846,13 +2887,15 @@ export function actOnSecret(
     return { ok: false, reason: 'actor_lacks_knowledge_of_secret' };
   }
 
+  const kindLabel = formatSecretKindLabel(secret.kind);
+  const subjectName = findPawn(state, secret.subjectId)?.name ?? 'a rival';
   let outcome = '';
   if (input.action === 'refuse_pressure') {
     const axes = ensureComplianceAxes(state, actor.id);
     axes.coercedCompliance = clamp(axes.coercedCompliance - 35, 0, 100);
     axes.lastReason = `leveraged_secret_${secret.kind}`;
     adjustRelation(state, secret.subjectId, actor.id, -12);
-    outcome = `${actor.name} leveraged knowledge of ${secret.kind} to refuse coercion.`;
+    outcome = `${actor.name} leveraged ${subjectName}'s secret ("${kindLabel}") to refuse coercion.`;
   } else if (input.action === 'expose_secret') {
     secret.revealedPublicly = true;
     for (const p of state.pawns) {
@@ -2876,7 +2919,12 @@ export function actOnSecret(
       originActorId: actor.id,
       evidenceStrength: 80,
     });
-    outcome = `${actor.name} publicly exposed ${secret.kind} (${secret.summary}).`;
+    outcome = formatSecretRevealLine(
+      actor.name,
+      subjectName,
+      secret.summary || kindLabel,
+      'before the whole colony'
+    );
   } else {
     const ally = findLivingColonist(state, input.allyId);
     if (!ally || ally.id === actor.id || ally.id === secret.subjectId) {
@@ -2886,7 +2934,7 @@ export function actOnSecret(
     adjustRelation(state, actor.id, ally.id, 14);
     adjustRelation(state, ally.id, actor.id, 14);
     adjustRelation(state, ally.id, secret.subjectId, -16);
-    outcome = `${actor.name} shared ${secret.kind} to form an interest pact with ${ally.name}.`;
+    outcome = `${actor.name} shared ${subjectName}'s secret ("${kindLabel}") to form an interest pact with ${ally.name}.`;
   }
 
   secret.leverageHistory.push({
@@ -2986,7 +3034,7 @@ export function recordWitnessedSecret(
       holderId: witnessId,
       targetId: secret.subjectId,
       strength,
-      reason: `Witnessed ${secret.kind.replace(/_/g, ' ')} on Day ${state.day}`,
+      reason: `Witnessed ${formatSecretKindLabel(secret.kind)} on Day ${state.day}`,
     });
     if (hook) hooks.push(hook);
 
@@ -3060,7 +3108,14 @@ export function useSecretHook(
       if (h.secretId === secret.id) h.active = false;
     }
     targetStressDelta = Math.round(secret.severity * 0.75);
-    outcome = exp.outcome ?? `${holder.name} exposed ${target.name}'s secret publicly.`;
+    outcome =
+      exp.outcome ??
+      formatSecretRevealLine(
+        holder.name,
+        target.name,
+        secret.summary || formatSecretKindLabel(secret.kind),
+        'before the whole colony'
+      );
   } else if (action === 'blackmail_silver') {
     const demand = hook.strength === 'strong' ? 18 : 9;
     const acct = store.wageAccounts[target.id];
@@ -3193,6 +3248,7 @@ export function spreadWitnessGossip(
     adjustRelation(state, listener.id, secret.subjectId, opinionDelta);
 
     // Secondhand listener gains a 'weak' leverage hook (eyewitnesses hold 'strong' hooks!)
+    const kindLabel = formatSecretKindLabel(secret.kind);
     let hookFormed: SecretHook | undefined;
     if (secret.severity >= 45) {
       hookFormed =
@@ -3201,7 +3257,7 @@ export function spreadWitnessGossip(
           holderId: listener.id,
           targetId: secret.subjectId,
           strength: 'weak',
-          reason: `Heard gossip from ${speaker.name} (${secret.kind.replace(/_/g, ' ')})`,
+          reason: `Heard gossip from ${speaker.name} (${kindLabel})`,
         }) ?? undefined;
     }
 
@@ -3212,7 +3268,12 @@ export function spreadWitnessGossip(
       otherName: subject?.name,
       moodDelta: -2,
       opinionDelta: 0,
-      summary: `Heard from ${speaker.name} about ${subject?.name ?? 'camp'} (${secret.kind.replace(/_/g, ' ')}).`,
+      summary: formatSecretRevealLine(
+        listener.name,
+        subject?.name ?? 'a colonist',
+        kindLabel,
+        `from ${speaker.name}`
+      ),
     });
     setSpeechBubble(speaker, '🗣️', state.gameTime, 4.2, 'Did you hear...?');
     setSpeechBubble(listener, '👀', state.gameTime, 4.2);

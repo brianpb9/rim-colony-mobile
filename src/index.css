@@ -477,10 +477,57 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
     width: min(344px, calc(100vw - 234px - var(--sal) - max(var(--sar), var(--rf-feedback))));
     max-height: calc(100dvh - var(--sat) - var(--sab) - 130px);
   }
-  .rw-watch [data-testid="watch-scene-spotlight"],
-  .rw-watch [data-testid="watch-district-pulse"] {
+  .rw-watch [data-testid="watch-scene-spotlight"] {
     align-self: flex-start;
     max-width: min(440px, calc(100% - 340px));
+  }
+  .rw-watch [data-testid="watch-district-pulse"] {
+    align-self: flex-start;
+    width: 100%;
+    max-width: calc(100vw - 24px - var(--sal) - var(--sar));
+  }
+}
+
+/* Wave 21 compact landscape Build/Orders zero-overlap layout (e.g. 844x390):
+   yield top storylet pill & colonist portrait strip while Build/Orders palette is open,
+   place Undo + Pan/Select in a dedicated horizontal lane above the palette,
+   reserve >= 68px right clearance for the Zoom / Center on colony rail,
+   and allow WatchBar status pills full horizontal room. */
+@media (orientation: landscape) and (max-height: 500px) {
+  body:has([data-testid="build-palette"], .zone-orders) .rf-hud-storylet-bar [data-testid="hud-storylet-pill"],
+  body:has([data-testid="build-palette"], .zone-orders) [data-testid="colonist-portrait-strip"] {
+    display: none;
+  }
+  .rf-floating-action-row.rf-floating-action-row--build {
+    align-self: flex-start;
+    width: min(720px, calc(100% - max(68px, var(--rf-feedback) + 54px)));
+    max-width: calc(100% - max(68px, var(--rf-feedback) + 54px));
+    padding-left: 0;
+    padding-right: 0;
+    margin-right: max(68px, var(--rf-feedback) + 54px);
+    flex-direction: row;
+    align-items: flex-end;
+  }
+  .rf-build-palette,
+  .zone-orders {
+    align-self: flex-start;
+    width: min(720px, calc(100% - max(68px, var(--rf-feedback) + 54px)));
+    max-width: calc(100% - max(68px, var(--rf-feedback) + 54px));
+    margin-right: max(68px, var(--rf-feedback) + 54px);
+  }
+  .rw-watch [data-testid="watch-district-pulse"] {
+    align-self: flex-start;
+    width: 100%;
+    max-width: calc(100vw - 24px - var(--sal) - var(--sar));
+  }
+}
+
+/* Wave 21 portrait Select mode minimap clearance (e.g. 390x844):
+   keep collapsed LiveDramaRibbon left-aligned and clear of the bottom-right canvas minimap. */
+@media (orientation: portrait) and (max-width: 539px) {
+  .rf-live-drama-ribbon[data-portrait-clearance="minimap-safe"] {
+    align-self: flex-start;
+    max-width: calc(100vw - 138px - var(--sal) - var(--sar));
   }
 }
 

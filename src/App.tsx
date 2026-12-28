@@ -446,6 +446,7 @@ export function App() {
   const archivedEndRef = useRef<string | null>(null);
 
   const isLandscape = viewport.w > viewport.h && viewport.h < 540;
+  const compactLandscape = viewport.w > viewport.h && viewport.h <= 500;
   const shortLandscape = viewport.w > viewport.h && viewport.h <= 460;
   const isWide = viewport.w >= 768 || isLandscape;
   const isNarrow = viewport.w < 420;
@@ -1312,6 +1313,8 @@ export function App() {
     activeTool.category === 'prefab' ||
     activeTool.category === 'orders' ||
     activeTool.category === 'zones';
+  const compactLandscapeBuildOpen =
+    compactLandscape && (dockTab === 'build' || dockTab === 'orders' || isPlacementOrOrderTool);
 
   const fl = state.firstLight;
   const flActive = Boolean(
@@ -1473,6 +1476,7 @@ export function App() {
 
   const inlineTools = !isLandscape && viewport.h < 755 && freeHUD;
   const compactMap = ((showPlan || showCamp) && isLandscape) || inlineTools;
+  const showMinimap = !showPlan && !plansOpen && settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn));
   const planTools = freeHUD && (
     <div className="pointer-events-auto flex gap-1.5 text-[12px] font-bold">
           <button type="button" data-plan-source="plans" onClick={() => openPlans()}
@@ -1550,7 +1554,7 @@ export function App() {
         setSelectedPawnIds={setSelectedPawnIds}
         activeTool={activeTool}
         showOverlay={settings.showOverlay}
-        showMinimap={!showPlan && !plansOpen && settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn))}
+        showMinimap={showMinimap}
         active={started}
         onStateMutated={forceUiSync}
         zoneReview={zoneReview}
@@ -1970,8 +1974,8 @@ export function App() {
           </Suspense>
         )}
 
-        {/* NON-INTRUSIVE STORYLET & MORTAL CHOICE TRIGGERS (zero-nag during Autopilot or deferred) */}
-        {!anyFullModalOpen && !state.gameOver && !state.victory && (activeMortalChoice || activeStorylet) && (
+        {/* NON-INTRUSIVE STORYLET & MORTAL CHOICE TRIGGERS (zero-nag during Autopilot or deferred; yields in compact landscape Build/Orders mode) */}
+        {!anyFullModalOpen && !state.gameOver && !state.victory && (activeMortalChoice || (activeStorylet && !compactLandscapeBuildOpen)) && (
           <div
             data-testid="hud-storylet-bar"
             className={`rf-hud-storylet-bar pointer-events-auto flex flex-wrap items-center gap-1.5 ${
@@ -1989,7 +1993,7 @@ export function App() {
                 <span className="truncate">Mortal Choice · {activeMortalChoice.pawnName}</span>
               </button>
             )}
-            {activeStorylet && !activeRaidersAtCamp && (
+            {activeStorylet && !activeRaidersAtCamp && !compactLandscapeBuildOpen && (
               <button
                 type="button"
                 data-testid="hud-storylet-pill"
@@ -2201,10 +2205,12 @@ export function App() {
           </div>
         )}
 
-        {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges) */}
+        {/* ROW 3: LIVING COLONIST PORTRAIT BAR (Stable order, crisis-only badges; yields in compact landscape Build/Orders mode) */}
+        {!compactLandscapeBuildOpen && (
         <div
+          data-testid="colonist-portrait-strip"
           style={(showPlan || showCamp) && isLandscape ? {maxWidth:'calc(100% - min(334px,44vw) - 64px)'} : undefined}
-          className={`w-fit max-w-full self-start pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
+          className={`rf-colonist-portrait-strip w-fit max-w-full self-start pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 ${
             isInspectorOpenInLandscape ? 'pr-[344px]' : ''
           }`}
         >
@@ -2324,6 +2330,7 @@ export function App() {
             );
           })}
         </div>
+        )}
 
         {/* A wrapping crew status, pause reason or safe area moves alerts
             and field controls together, even after rotation. */}
@@ -3876,6 +3883,7 @@ export function App() {
                 showPill={canShowRibbonPill}
                 compact={isExtraNarrow}
                 isLandscape={isLandscape}
+                avoidMinimap={showMinimap}
                 onFocusEntry={(entry) => {
                   if (entry.focusX !== undefined && entry.focusY !== undefined) {
                     jumpToTile(Math.floor(entry.focusX), Math.floor(entry.focusY));
@@ -3927,16 +3935,22 @@ export function App() {
 
           return (
             <div
-              className={`rf-floating-action-row w-full flex ${
-                shortLandscape
-                  ? 'max-w-none flex-row items-end gap-2 pl-[160px] pr-[calc(max(10px,env(safe-area-inset-right,0px),var(--rf-feedback))+54px)]'
-                  : 'max-w-3xl flex-col gap-1.5'
+              data-testid="floating-action-row"
+              data-build-lane={compactLandscapeBuildOpen ? 'compact-landscape' : undefined}
+              className={`rf-floating-action-row ${compactLandscapeBuildOpen ? 'rf-floating-action-row--build' : ''} w-full flex ${
+                compactLandscapeBuildOpen
+                  ? 'self-start w-[min(720px,calc(100%-68px))] max-w-[calc(100%-68px)] mr-[68px] flex-row items-end gap-2'
+                  : shortLandscape
+                    ? 'max-w-none flex-row items-end gap-2 pl-[160px] pr-[calc(max(10px,env(safe-area-inset-right,0px),var(--rf-feedback))+54px)]'
+                    : 'max-w-3xl flex-col gap-1.5'
               }`}
             >
               {showFloatingPills && (
                 <div
                   data-testid="floating-action-pills"
-                  className="rf-floating-action-pills pointer-events-auto self-start flex items-center gap-1.5 flex-wrap shrink-0 max-w-full"
+                  className={`rf-floating-action-pills pointer-events-auto self-start flex items-center gap-1.5 shrink-0 max-w-full ${
+                    compactLandscapeBuildOpen ? 'flex-nowrap' : 'flex-wrap'
+                  }`}
                 >
                   {undoCount > 0 && (
                     <button
@@ -3951,7 +3965,7 @@ export function App() {
                           forceUiSync();
                         }
                       }}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border-2 border-[#E8AD55] text-[#F1EDE2] text-xs font-extrabold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0"
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border-2 border-[#E8AD55] text-[#F1EDE2] text-xs font-extrabold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0 whitespace-nowrap"
                       title="Undo last build batch with 100% resource refund"
                     >
                       <Undo2 className="w-4 h-4 text-[#E8AD55] shrink-0" />
@@ -3963,7 +3977,7 @@ export function App() {
                       type="button"
                       data-testid="quick-pan-select-btn"
                       onClick={() => handleSelectTool({ category: 'select' }, 'select')}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border border-[#65B5CE]/85 text-[#F1EDE2] text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0"
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#1C282D]/95 hover:bg-[#26363B] border border-[#65B5CE]/85 text-[#F1EDE2] text-xs font-bold flex items-center gap-1.5 shadow-xl active:scale-[0.97] transition shrink-0 whitespace-nowrap"
                       title="Return to Pan / Select mode"
                     >
                       <Hand className="w-4 h-4 text-[#65B5CE] shrink-0" />
@@ -3977,7 +3991,7 @@ export function App() {
                 <div
                   data-testid="build-structure-info"
                   className={`pointer-events-auto rim-panel-warm rounded-xl border border-[#E8AD55]/75 shadow-2xl text-xs ${
-                    shortLandscape
+                    compactLandscape
                       ? 'flex-1 min-w-0 px-2.5 py-1.5 space-y-0.5'
                       : 'w-full px-3 py-2 space-y-1.5'
                   }`}
@@ -4002,7 +4016,7 @@ export function App() {
                       </div>
                       <p
                         className={`text-[11px] text-[#F1EDE2]/90 leading-snug ${
-                          shortLandscape && !lockedPreview ? 'line-clamp-1' : ''
+                          compactLandscape && !lockedPreview ? 'line-clamp-1' : ''
                         }`}
                       >
                         {activeBuildDef.helpTip ?? activeBuildDef.description}
@@ -4019,13 +4033,13 @@ export function App() {
                     </button>
                   </div>
 
-                  {isPowerItem && !(shortLandscape && lockedPreview) && (
+                  {isPowerItem && !(compactLandscape && lockedPreview) && (
                     <div
                       data-testid="build-power-grid-badge"
                       className="rounded-lg bg-[#11191C]/80 border border-[#65B5CE]/40 px-2 py-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#98DBEC] rf-nums leading-snug"
                     >
                       <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-                      <span className={shortLandscape ? 'truncate' : ''}>
+                      <span className={compactLandscape ? 'truncate' : ''}>
                         Colony Grid: Auto-linked (no distance limit) · Now {power.generated}W / -
                         {power.demand}W · Battery {power.storedWh}/{power.maxWh} Wh
                       </span>
@@ -4085,7 +4099,14 @@ export function App() {
 
         {/* CONTEXTUAL SUB-BAR: BUILD (Categorized, Unambiguous Cost Icons & Prefabs) */}
         {dockTab === 'build' && (
-          <div className="pointer-events-auto w-full max-w-3xl rim-panel rounded-xl p-2 shadow-xl space-y-1.5">
+          <div
+            data-testid="build-palette"
+            className={`rf-build-palette pointer-events-auto rim-panel rounded-xl shadow-xl ${
+              compactLandscape
+                ? 'self-start w-[min(720px,calc(100%-68px))] max-w-[calc(100%-68px)] mr-[68px] p-1.5 space-y-1'
+                : 'w-full max-w-3xl p-2 space-y-1.5'
+            }`}
+          >
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
               {(
                 [
