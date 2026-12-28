@@ -1481,6 +1481,209 @@ export function findIndoorWorkshopSite(
   return findIndoorDistrictSite(s, structure, ['workshop'], radius, builder);
 }
 
+const TOOL_CABINET_LINK_WORKSTATIONS: ReadonlyArray<StructureType> = [
+  'forge',
+  'mill',
+  'loom',
+  'sewing_table',
+  'herb_bench',
+  'stonecutter',
+  'machining_table',
+  'butcher_table',
+  'brewery',
+  'biofuel_refinery',
+  'fabrication_bench',
+];
+
+/**
+ * Finds an accessible tile within 5 tiles of built Production Hall workstations
+ * so a Tool Cabinet grants its +12% workshop speed link bonus (prefers indoor workshop floor).
+ */
+function findToolCabinetLinkSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const stations: Tile[] = [];
+  for (const st of TOOL_CABINET_LINK_WORKSTATIONS) {
+    for (const t of idx.structureTiles[st] ?? []) {
+      if (t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct') {
+        stations.push(t);
+      }
+    }
+  }
+  if (stations.length === 0) return null;
+
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+  const seen = new Set<number>();
+  for (const ws of stations) {
+    for (let dy = -5; dy <= 5; dy++) {
+      for (let dx = -5; dx <= 5; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        if (Math.hypot(dx, dy) > 5) continue;
+        const x = ws.x + dx;
+        const y = ws.y + dy;
+        if (x < 1 || y < 1 || x >= s.width - 1 || y >= s.height - 1) continue;
+        const key = y * s.width + x;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const t = s.tiles[y]?.[x];
+        if (
+          !t ||
+          t.structure ||
+          t.blueprint ||
+          t.fire ||
+          t.natural !== 'none' ||
+          t.designation !== 'none' ||
+          t.zone !== 'none' ||
+          t.zonePolicy ||
+          t.terrain === 'water' ||
+          t.terrain === 'rich_soil' ||
+          !withinArea(s, t, radius)
+        ) {
+          continue;
+        }
+        if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+        if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+        const nearDoor = offsets.some(([ox, oy]) => {
+          const n = s.tiles[y + oy]?.[x + ox];
+          return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+        });
+        if (nearDoor) continue;
+
+        const rid = idx.roomGrid[key];
+        const room = rid > 0 ? idx.rooms.get(rid) : undefined;
+        if (room) {
+          if (room.kind === 'bedroom' || room.kind === 'barracks' || room.kind === 'prison' || room.kind === 'hospital') {
+            continue;
+          }
+          let openInterior = 0;
+          for (const [ox, oy] of offsets) {
+            const n = s.tiles[y + oy]?.[x + ox];
+            if (n && idx.roomGrid[(y + oy) * s.width + (x + ox)] === rid && !n.structure && !n.blueprint) {
+              openInterior++;
+            }
+          }
+          if (openInterior < 2) continue;
+        }
+
+        let linkedCount = 0;
+        let minDist = Infinity;
+        for (const sTile of stations) {
+          const d = Math.hypot(x - sTile.x, y - sTile.y);
+          if (d <= 5) linkedCount++;
+          if (d < minDist) minDist = d;
+        }
+        const inWorkshopRoom = room?.kind === 'workshop' ? -30 : room ? -8 : 0;
+        const score = inWorkshopRoom - linkedCount * 8 + minDist * 1.2;
+        candidates.push({ x, y, score });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of candidates.slice(0, 18)) {
+    if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds an accessible tile within 5 tiles of a built Research Desk so a powered
+ * Multi-Analyzer links cleanly for its +20% research speed boost.
+ */
+function findMultiAnalyzerLinkSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const benches = (idx.structureTiles.research_bench ?? []).filter(
+    (t) => t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct'
+  );
+  if (benches.length === 0) return null;
+
+  const benchRoomIds = new Set<number>();
+  for (const b of benches) {
+    const rid = idx.roomGrid[b.y * s.width + b.x];
+    if (rid > 0) benchRoomIds.add(rid);
+  }
+
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+  const seen = new Set<number>();
+  for (const bench of benches) {
+    for (let dy = -5; dy <= 5; dy++) {
+      for (let dx = -5; dx <= 5; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 5) continue;
+        const x = bench.x + dx;
+        const y = bench.y + dy;
+        if (x < 1 || y < 1 || x >= s.width - 1 || y >= s.height - 1) continue;
+        const key = y * s.width + x;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const t = s.tiles[y]?.[x];
+        if (
+          !t ||
+          t.structure ||
+          t.blueprint ||
+          t.fire ||
+          t.natural !== 'none' ||
+          t.designation !== 'none' ||
+          t.zone !== 'none' ||
+          t.zonePolicy ||
+          t.terrain === 'water' ||
+          t.terrain === 'rich_soil' ||
+          !withinArea(s, t, radius)
+        ) {
+          continue;
+        }
+        if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+        if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+        const nearDoor = offsets.some(([ox, oy]) => {
+          const n = s.tiles[y + oy]?.[x + ox];
+          return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+        });
+        if (nearDoor) continue;
+
+        const rid = idx.roomGrid[key];
+        const room = rid > 0 ? idx.rooms.get(rid) : undefined;
+        if (room) {
+          if (room.kind === 'bedroom' || room.kind === 'barracks' || room.kind === 'prison' || room.kind === 'hospital') {
+            continue;
+          }
+          let openInterior = 0;
+          for (const [ox, oy] of offsets) {
+            const n = s.tiles[y + oy]?.[x + ox];
+            if (n && idx.roomGrid[(y + oy) * s.width + (x + ox)] === rid && !n.structure && !n.blueprint) {
+              openInterior++;
+            }
+          }
+          if (openInterior < 2) continue;
+        }
+
+        const sameRoomBonus = rid > 0 && benchRoomIds.has(rid) ? -35 : room?.kind === 'workshop' ? -14 : room ? -6 : 0;
+        const score = sameRoomBonus + dist * 1.5;
+        candidates.push({ x, y, score });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of candidates.slice(0, 18)) {
+    if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
 /**
  * Finds 1-3 unpaved exterior tiles directly outside a completed enclosed hall doorway
  * leading toward camp center so completed frontier halls connect visually to town.
@@ -2967,7 +3170,15 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const needW = (cost.wood ?? 0) + woodReserve;
     const needS = (cost.steel ?? 0) > 0 ? (cost.steel ?? 0) + baseSteelReserve + extraSteelShield : 0;
     const needSt = cost.stone ?? 0;
-    if (s.resources.wood < needW || s.resources.steel < needS || s.resources.stone < needSt) return false;
+    const needComp = cost.component ?? 0;
+    const needSilver = cost.silver ?? 0;
+    if (
+      s.resources.wood < needW ||
+      s.resources.steel < needS ||
+      s.resources.stone < needSt ||
+      (needComp > 0 && (s.resources.component ?? 0) < needComp) ||
+      (needSilver > 0 && (s.resources.silver ?? 0) < needSilver)
+    ) return false;
     if (!applyToolAtTile(s, site.x, site.y, { category: 'build', structure }, true)) return false;
     const orderId = `civ-${key}-${++ledger.serial}`;
     s.tiles[site.y][site.x].blueprint!.projectId = orderId;
@@ -3794,6 +4005,114 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   if (hasCoreProduction && hasFirstSocialVenue && tryBuildIndoorSupplyDepot()) {
     return true;
+  }
+
+  // =========================================================================
+  // WAVE 27 — Late-Game Workshop Upgrades (Day 8+: Tool Cabinet & Multi-Analyzer;
+  // Day 12+: Biofuel Refinery & Fabrication Bench). Strictly after core Production
+  // Hall + Social Venues + Indoor Supply Depot, no active raid, healthy reserves,
+  // 100% real costs, ZERO freebies, Day 1-7 districts 100% untouched.
+  // =========================================================================
+  if (
+    s.day >= 8 &&
+    goalDelegated(s, 'table') &&
+    !hostilesPresent &&
+    hasCoreProduction &&
+    (hasFirstSocialVenue || (c.game_hall ?? 0) > 0) &&
+    hasIndoorSupplyDepot(s) &&
+    s.resources.steel >= 75 &&
+    s.resources.wood >= 60 &&
+    (s.resources.component ?? 0) >= 2
+  ) {
+    // 1. Tool Cabinet within 5 tiles of Production Hall workstations (+12% work speed)
+    if (!(c.tool_cabinet ?? 0)) {
+      const site = findToolCabinetLinkSite(s, pol.radius, builder);
+      if (
+        placeSingle(
+          'tool_cabinet',
+          'tool_cabinet',
+          site,
+          'Tool Cabinet',
+          'Late-game workshop upgrade: place a Tool Cabinet near the Production Hall for +12% crafting speed.',
+          coreReadinessSteelShield
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // 2. Multi-Analyzer within 5 tiles of Research Desk once Electricity is unlocked (+20% research speed)
+    const hasPowerGrid = (c.solar_panel ?? 0) >= 1 && (c.battery ?? 0) >= 1;
+    const solarCapW = 420 * (c.solar_panel ?? 0);
+    if (
+      s.research.unlocked.electricity &&
+      (c.research_bench ?? 0) > 0 &&
+      !(c.multi_analyzer ?? 0) &&
+      hasPowerGrid &&
+      power.demand + (STRUCTURES.multi_analyzer.powerDraw ?? 120) <= solarCapW
+    ) {
+      const site = findMultiAnalyzerLinkSite(s, pol.radius, builder);
+      if (
+        placeSingle(
+          'multi_analyzer',
+          'multi_analyzer',
+          site,
+          'Multi-Analyzer',
+          'Late-game lab upgrade: link a powered Multi-Analyzer near the Research Desk for +20% research speed.',
+          coreReadinessSteelShield
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // 3. Mature Day 12+ Industrial Machines: Biofuel Refinery & Fabrication Bench
+    if (s.day >= 12 && hasPowerGrid) {
+      if (
+        s.research.unlocked.electricity &&
+        !(c.biofuel_refinery ?? 0) &&
+        power.demand + (STRUCTURES.biofuel_refinery.powerDraw ?? 170) <= solarCapW
+      ) {
+        const site =
+          findIndoorDistrictSite(s, 'biofuel_refinery', ['workshop'], pol.radius, builder) ??
+          findCivicBuildSite(s, 'biofuel_refinery', pol.radius, builder);
+        if (
+          placeSingle(
+            'biofuel_refinery',
+            'biofuel_refinery',
+            site,
+            'Biofuel Refinery',
+            'Mature industrial upgrade: install a Biofuel Refinery to distill surplus timber into Chemfuel.',
+            coreReadinessSteelShield
+          )
+        ) {
+          return true;
+        }
+      }
+
+      if (
+        s.research.unlocked.armory &&
+        !(c.fabrication_bench ?? 0) &&
+        power.demand + (STRUCTURES.fabrication_bench.powerDraw ?? 250) <= solarCapW
+      ) {
+        const site =
+          findIndoorDistrictSite(s, 'fabrication_bench', ['workshop'], pol.radius, builder) ??
+          findCivicBuildSite(s, 'fabrication_bench', pol.radius, builder);
+        if (
+          placeSingle(
+            'fabrication_bench',
+            'fabrication_bench',
+            site,
+            'Fabrication Bench',
+            'Mature industrial upgrade: install a Fabrication Bench to manufacture precision Components from Steel.',
+            coreReadinessSteelShield,
+            20
+          )
+        ) {
+          return true;
+        }
+      }
+    }
   }
 
   // =========================================================================

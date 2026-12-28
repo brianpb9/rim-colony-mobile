@@ -1,8 +1,9 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  Cog,
   Home,
   Link2,
   Package,
@@ -10,6 +11,7 @@ import {
   Sun,
   Trash2,
   Unlink2,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
@@ -17,12 +19,21 @@ import { handsFreeActive } from '../game/ai/living';
 import { getIndoorDepotInventory } from '../game/ai/stockDelivery';
 import { isAtCamp } from '../game/character/journey';
 import { isTileIndoors } from '../game/colonyIndex';
-import { HELMETS, STRUCTURES } from '../game/constants';
+import { HELMETS, SECONDS_PER_DAY, STRUCTURES } from '../game/constants';
 import {
+  ALE_BREW_COOLDOWN_SEC,
+  brewFrontierAleAtBrewery,
   countBuiltStructure,
+  craftChemfuelAtRefinery,
+  dispenseNutrientPasteMeal,
+  fabricateComponentAtBench,
   getColonyPower,
+  getHydroponicsYieldPerDay,
   getModularShipChecklist,
+  getWorkshopLinkBonus,
+  isElectricMachineStructure,
   launchStatus,
+  repairBrokenMachine,
 } from '../game/engine';
 import type { GameState, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
@@ -35,6 +46,36 @@ const SHIP_MODULE_TYPES: ReadonlySet<string> = new Set<ShipModuleType>([
   'ship_ai_core',
   'ship_casket',
 ]);
+
+const MACHINE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<StructureType>([
+  'stonecutter',
+  'machining_table',
+  'tool_cabinet',
+  'multi_analyzer',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
+]);
+
+const WORKSHOP_LINK_RECEIVERS: ReadonlySet<string> = new Set<StructureType>([
+  'forge',
+  'mill',
+  'loom',
+  'sewing_table',
+  'herb_bench',
+  'stonecutter',
+  'machining_table',
+  'butcher_table',
+  'brewery',
+  'biofuel_refinery',
+  'fabrication_bench',
+  'stove',
+]);
+
+const WORKSHOP_LINK_RADIUS = 5;
 
 const SHIP_MODULE_FALLBACK_TITLES: Record<ShipModuleType, string> = {
   ship_reactor: 'Ship Reactor',
@@ -118,9 +159,59 @@ export interface StarshipTileContextViewModel {
   detachedModules: number;
 }
 
+export type MachineActionKind =
+  | 'dispense_paste'
+  | 'brew_ale'
+  | 'refine_chemfuel'
+  | 'fabricate_component';
+
+export interface MachineActionView {
+  kind: MachineActionKind;
+  label: string;
+  costLabel: string;
+  feedstock?: 'wood' | 'raw_food';
+  canRun: boolean;
+  disabledReason: string | null;
+}
+
+export interface MachineTileContextViewModel {
+  kind: 'machine';
+  tx: number;
+  ty: number;
+  structureType: StructureType;
+  title: string;
+  description: string;
+  hp: number;
+  maxHp: number;
+  isDamaged: boolean;
+  electric: boolean;
+  powerDrawW: number;
+  powerTag: string;
+  brokenDown: boolean;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  operational: boolean;
+  statusBadge: 'Broken Down' | 'Powered' | 'Unpowered' | 'Operational' | 'Deconstructing';
+  componentsAvailable: number;
+  canRepair: boolean;
+  repairLabel: string;
+  repairDisabledReason: string | null;
+  toolCabinetCount: number;
+  workSpeedMultiplier: number;
+  workSpeedBonusPct: number;
+  multiAnalyzerLinked: boolean;
+  researchSpeedMultiplier: number;
+  linkBonusLabel: string | null;
+  hydroponicsYieldPerDay: number | null;
+  machineAction: MachineActionView | null;
+  markedForDeconstruct: boolean;
+  canDeconstruct: boolean;
+}
+
 export type TileContextViewModel =
   | DepotTileContextViewModel
-  | StarshipTileContextViewModel;
+  | StarshipTileContextViewModel
+  | MachineTileContextViewModel;
 
 function isValidGrid(state: GameState | null | undefined): state is GameState {
   return Boolean(
@@ -416,6 +507,261 @@ export function buildTileContextViewModel(
     };
   }
 
+  // 3. Wave 26/27 Production & Link Machines OR ANY broken electric machine
+  if (st && stType && (MACHINE_CONTEXT_STRUCTURES.has(stType) || st.brokenDown === true)) {
+    const structureType = stType as StructureType;
+    const structDef = STRUCTURES[structureType];
+    const title = structDef?.name ?? 'Colony Machine';
+    const description = structDef?.description ?? '';
+    const hp = Math.max(0, Math.ceil(st.hp ?? 0));
+    const maxHp = Math.max(1, Math.round(st.maxHp ?? structDef?.maxHp ?? 120));
+    const isDamaged = hp < maxHp;
+    const electric = isElectricMachineStructure(structureType);
+    const powerDrawW = Math.max(0, Math.round(structDef?.powerDraw ?? 0));
+    const powerTag = electric ? `Electric (${powerDrawW}W)` : 'Non-Electric (0W)';
+    const brokenDown = st.brokenDown === true;
+    const markedForDeconstruct = tile.designation === 'deconstruct';
+    const burning = (tile.fire ?? 0) > 0;
+    const campaignLocked = Boolean(state.gameOver || state.victory);
+    const solarFlare = state.weather?.type === 'solar_flare';
+
+    const canQueryEngine = Boolean(state.weather && state.shipLaunch);
+    const gridPowered = canQueryEngine ? getColonyPower(state).powered : false;
+    const operational =
+      hp > 0 && !brokenDown && !markedForDeconstruct && !burning && (!electric || gridPowered);
+
+    const statusBadge: MachineTileContextViewModel['statusBadge'] = brokenDown
+      ? 'Broken Down'
+      : markedForDeconstruct
+        ? 'Deconstructing'
+        : electric
+          ? gridPowered
+            ? 'Powered'
+            : 'Unpowered'
+          : 'Operational';
+
+    const componentsAvailable = Math.max(0, Math.floor(state.resources?.component ?? 0));
+    const repairLabel = 'Repair Machine (1 Component)';
+    const canRepair = brokenDown && !campaignLocked && componentsAvailable >= 1;
+    const repairDisabledReason = !brokenDown
+      ? null
+      : campaignLocked
+        ? 'Campaign ended'
+        : componentsAvailable < 1
+          ? 'Need 1 Component'
+          : null;
+
+    // Live workshop link bonus via getWorkshopLinkBonus (strictly read-only)
+    const rawBonus = canQueryEngine
+      ? getWorkshopLinkBonus(state, tx, ty)
+      : {
+          toolCabinetCount: 0,
+          workSpeedMultiplier: 1.0,
+          multiAnalyzerLinked: false,
+          researchSpeedMultiplier: 1.0,
+        };
+    const toolCabinetCount = rawBonus.toolCabinetCount;
+    const workSpeedMultiplier = rawBonus.workSpeedMultiplier;
+    const workSpeedBonusPct = Math.max(0, Math.round((workSpeedMultiplier - 1) * 100));
+
+    let multiAnalyzerLinked = rawBonus.multiAnalyzerLinked;
+    let researchSpeedMultiplier = rawBonus.researchSpeedMultiplier;
+
+    if (structureType === 'multi_analyzer' && operational && !solarFlare && canQueryEngine) {
+      // Check if an operational Research Desk within link radius benefits from this Multi-Analyzer
+      outer: for (let ry = Math.max(0, ty - WORKSHOP_LINK_RADIUS); ry <= Math.min(state.height - 1, ty + WORKSHOP_LINK_RADIUS); ry++) {
+        const row = state.tiles[ry];
+        if (!row) continue;
+        for (let rx = Math.max(0, tx - WORKSHOP_LINK_RADIUS); rx <= Math.min(state.width - 1, tx + WORKSHOP_LINK_RADIUS); rx++) {
+          if (rx === tx && ry === ty) continue;
+          if (Math.hypot(rx - tx, ry - ty) > WORKSHOP_LINK_RADIUS + 1e-6) continue;
+          const rt = row[rx];
+          if (
+            rt?.structure?.type === 'research_bench' &&
+            rt.structure.hp > 0 &&
+            !rt.fire &&
+            rt.designation !== 'deconstruct' &&
+            getWorkshopLinkBonus(state, rx, ry).multiAnalyzerLinked
+          ) {
+            multiAnalyzerLinked = true;
+            researchSpeedMultiplier = 1.2;
+            break outer;
+          }
+        }
+      }
+    }
+
+    let linkBonusLabel: string | null = null;
+    if (multiAnalyzerLinked) {
+      linkBonusLabel = 'Multi-Analyzer Linked (+20% Research)';
+    } else if (structureType === 'multi_analyzer') {
+      linkBonusLabel = brokenDown
+        ? 'Research Link Offline (Broken Down)'
+        : !gridPowered
+          ? 'Research Link Offline (Unpowered)'
+          : 'Place within 5 tiles of Research Desk (+20% Research)';
+    } else if (structureType === 'tool_cabinet') {
+      let linkedWorkshops = 0;
+      if (operational) {
+        for (let wy = Math.max(0, ty - WORKSHOP_LINK_RADIUS); wy <= Math.min(state.height - 1, ty + WORKSHOP_LINK_RADIUS); wy++) {
+          const row = state.tiles[wy];
+          if (!row) continue;
+          for (let wx = Math.max(0, tx - WORKSHOP_LINK_RADIUS); wx <= Math.min(state.width - 1, tx + WORKSHOP_LINK_RADIUS); wx++) {
+            if (wx === tx && wy === ty) continue;
+            if (Math.hypot(wx - tx, wy - ty) > WORKSHOP_LINK_RADIUS + 1e-6) continue;
+            const wt = row[wx];
+            if (
+              wt?.structure &&
+              wt.structure.hp > 0 &&
+              !wt.structure.brokenDown &&
+              !wt.fire &&
+              wt.designation !== 'deconstruct' &&
+              WORKSHOP_LINK_RECEIVERS.has(wt.structure.type)
+            ) {
+              linkedWorkshops += 1;
+            }
+          }
+        }
+      }
+      linkBonusLabel =
+        linkedWorkshops > 0
+          ? `Tool Cabinets: ${Math.min(2, toolCabinetCount + 1)}/2 (+${Math.min(24, (toolCabinetCount + 1) * 12)}% Work · ${linkedWorkshops} ${linkedWorkshops === 1 ? 'Workshop' : 'Workshops'})`
+          : `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
+    } else {
+      linkBonusLabel = `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
+    }
+
+    const hydroponicsYieldPerDay =
+      structureType === 'hydroponics_basin'
+        ? canQueryEngine
+          ? getHydroponicsYieldPerDay(state)
+          : 0
+        : null;
+
+    // Machine-specific 1-tap paid action when not broken down
+    let machineAction: MachineActionView | null = null;
+    if (!brokenDown) {
+      const rawFood = Math.max(0, Math.floor(state.resources?.raw_food ?? 0));
+      const wood = Math.max(0, Math.floor(state.resources?.wood ?? 0));
+      const steel = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+      const baseBlockReason = campaignLocked
+        ? 'Campaign ended'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : electric && solarFlare
+              ? 'Offline during Solar Flare'
+              : electric && !gridPowered
+                ? `Requires grid power (${powerDrawW}W)`
+                : null;
+
+      if (structureType === 'nutrient_paste') {
+        const disabledReason = baseBlockReason ?? (rawFood < 4 ? 'Need 4 Raw Food' : null);
+        machineAction = {
+          kind: 'dispense_paste',
+          label: 'Dispense 4 Paste Meals',
+          costLabel: '4 Raw Food',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'brewery') {
+        let brewCooldownReason: string | null = null;
+        if (
+          state.lastAleBrewAt !== undefined &&
+          Number.isFinite(state.lastAleBrewAt) &&
+          typeof state.gameTime === 'number' &&
+          state.gameTime >= state.lastAleBrewAt &&
+          state.gameTime - state.lastAleBrewAt < ALE_BREW_COOLDOWN_SEC
+        ) {
+          const remHours = Math.max(
+            1,
+            Math.ceil(((ALE_BREW_COOLDOWN_SEC - (state.gameTime - state.lastAleBrewAt)) / SECONDS_PER_DAY) * 24)
+          );
+          brewCooldownReason = `Fermenting (${remHours}h cooldown)`;
+        }
+        const materialReason =
+          rawFood < 4 && wood < 2
+            ? 'Need 4 Raw Food & 2 Wood'
+            : rawFood < 4
+              ? 'Need 4 Raw Food'
+              : wood < 2
+                ? 'Need 2 Wood'
+                : null;
+        const disabledReason = baseBlockReason ?? brewCooldownReason ?? materialReason;
+        machineAction = {
+          kind: 'brew_ale',
+          label: 'Brew Frontier Ale',
+          costLabel: '4 Raw Food + 2 Wood',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'biofuel_refinery') {
+        const feedstock: 'wood' | 'raw_food' | undefined =
+          wood >= 12 ? 'wood' : rawFood >= 10 ? 'raw_food' : undefined;
+        const costLabel =
+          feedstock === 'wood'
+            ? '12 Wood'
+            : feedstock === 'raw_food'
+              ? '10 Raw Food'
+              : '12 Wood or 10 Raw Food';
+        const disabledReason =
+          baseBlockReason ?? (!feedstock ? 'Need 12 Wood or 10 Raw Food' : null);
+        machineAction = {
+          kind: 'refine_chemfuel',
+          label: 'Refine 8 Chemfuel',
+          costLabel,
+          feedstock,
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      } else if (structureType === 'fabrication_bench') {
+        const disabledReason = baseBlockReason ?? (steel < 10 ? 'Need 10 Steel' : null);
+        machineAction = {
+          kind: 'fabricate_component',
+          label: 'Fabricate 1 Component',
+          costLabel: '10 Steel',
+          canRun: disabledReason === null,
+          disabledReason,
+        };
+      }
+    }
+
+    return {
+      kind: 'machine',
+      tx,
+      ty,
+      structureType,
+      title,
+      description,
+      hp,
+      maxHp,
+      isDamaged,
+      electric,
+      powerDrawW,
+      powerTag,
+      brokenDown,
+      gridPowered,
+      solarFlare,
+      operational,
+      statusBadge,
+      componentsAvailable,
+      canRepair,
+      repairLabel,
+      repairDisabledReason,
+      toolCabinetCount,
+      workSpeedMultiplier,
+      workSpeedBonusPct,
+      multiAnalyzerLinked,
+      researchSpeedMultiplier,
+      linkBonusLabel,
+      hydroponicsYieldPerDay,
+      machineAction,
+      markedForDeconstruct,
+      canDeconstruct: isManual && !markedForDeconstruct,
+    };
+  }
+
   return null;
 }
 
@@ -429,6 +775,7 @@ export interface TileContextCardProps {
   onDeconstruct: (tx: number, ty: number, title: string) => void;
   onLaunchStarship: () => void;
   onOpenLaunchStatus?: () => void;
+  onMutate?: () => void;
 }
 
 export function TileContextCard({
@@ -441,14 +788,32 @@ export function TileContextCard({
   onDeconstruct,
   onLaunchStarship,
   onOpenLaunchStatus,
+  onMutate,
 }: TileContextCardProps) {
+  const [actionTick, setActionTick] = useState(0);
+  const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setMachineFeedback(null);
+  }, [tx, ty]);
+
   const vm = useMemo(() => buildTileContextViewModel(state, tx, ty), [
     state,
     tx,
     ty,
+    actionTick,
     state.gridVersion,
+    state.resources.wood,
+    state.resources.steel,
+    state.resources.raw_food,
     state.resources.meal,
     state.resources.medicine,
+    state.resources.silver,
+    state.resources.component,
+    state.resources.chemfuel,
+    state.batteryCharge,
+    state.hour,
+    state.lastAleBrewAt,
     state.shipLaunch.active,
     state.shipLaunch.progress,
     state.shipLaunch.wavesSpawned,
@@ -461,6 +826,45 @@ export function TileContextCard({
   ]);
 
   if (!vm) return null;
+
+  const handleRepairMachine = () => {
+    if (vm.kind !== 'machine') return;
+    const ok = repairBrokenMachine(state, vm.tx, vm.ty);
+    setMachineFeedback(
+      ok
+        ? { ok: true, text: `Repaired ${vm.title} (-1 Component).` }
+        : { ok: false, text: vm.repairDisabledReason ?? `Could not repair ${vm.title}.` }
+    );
+    setActionTick((t) => t + 1);
+    if (ok) onMutate?.();
+  };
+
+  const handleMachineAction = () => {
+    if (vm.kind !== 'machine' || !vm.machineAction) return;
+    const action = vm.machineAction;
+    let ok = false;
+    let reason = action.disabledReason ?? 'Action unavailable.';
+    if (action.kind === 'dispense_paste') {
+      const res = dispenseNutrientPasteMeal(state);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'brew_ale') {
+      const res = brewFrontierAleAtBrewery(state);
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'refine_chemfuel') {
+      const res = craftChemfuelAtRefinery(state, action.feedstock ?? 'wood');
+      ok = res.ok;
+      reason = res.reason;
+    } else if (action.kind === 'fabricate_component') {
+      const res = fabricateComponentAtBench(state);
+      ok = res.ok;
+      reason = res.reason;
+    }
+    setMachineFeedback({ ok, text: reason });
+    setActionTick((t) => t + 1);
+    if (ok) onMutate?.();
+  };
 
   return (
     <section
@@ -509,7 +913,7 @@ export function TileContextCard({
                 )}
                 <span>{vm.enclosureBadge}</span>
               </span>
-            ) : (
+            ) : vm.kind === 'starship' ? (
               <span
                 data-testid="tile-context-connection-badge"
                 className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
@@ -525,6 +929,38 @@ export function TileContextCard({
                 )}
                 <span>{vm.connectionBadge}</span>
               </span>
+            ) : (
+              <>
+                <span
+                  data-testid="tile-context-machine-status-badge"
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
+                    vm.brokenDown
+                      ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                      : vm.operational
+                        ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                        : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                  }`}
+                >
+                  {vm.brokenDown ? (
+                    <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.electric ? (
+                    <Zap className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : (
+                    <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden />
+                  )}
+                  <span>{vm.statusBadge}</span>
+                </span>
+                <span
+                  data-testid="tile-context-power-tag"
+                  className={`px-1.5 py-0.5 rounded-md border text-[11px] font-semibold leading-none ${
+                    vm.electric
+                      ? 'bg-[#13262E]/85 border-[#65B5CE]/50 text-[#98DBEC]'
+                      : 'bg-[#11191C]/75 border-[#3E5056]/70 text-[#AEC0C1]'
+                  }`}
+                >
+                  {vm.powerTag}
+                </span>
+              </>
             )}
 
             {vm.hp !== null && vm.maxHp !== null && (
@@ -540,7 +976,7 @@ export function TileContextCard({
               </span>
             )}
 
-            {vm.markedForDeconstruct && (
+            {vm.markedForDeconstruct && vm.kind !== 'machine' && (
               <span className="px-1.5 py-0.5 rounded-md bg-[#B9382F]/25 border border-[#E56358]/55 text-[#FFB4AC] text-[10px] font-bold leading-none">
                 Deconstructing
               </span>
@@ -549,6 +985,9 @@ export function TileContextCard({
 
           {vm.kind === 'depot' && (
             <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.enclosureNote}</p>
+          )}
+          {vm.kind === 'machine' && vm.description && (
+            <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.description}</p>
           )}
         </div>
 
@@ -643,6 +1082,83 @@ export function TileContextCard({
         </div>
       )}
 
+      {/* Body: Production / Link / Broken Electric Machine Status & Controls */}
+      {vm.kind === 'machine' && (
+        <div data-testid="tile-context-machine-details" className="space-y-1.5">
+          {vm.linkBonusLabel && (
+            <div
+              data-testid="tile-context-link-bonus"
+              className={`rounded-lg border px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold ${
+                vm.multiAnalyzerLinked || vm.workSpeedBonusPct > 0
+                  ? 'bg-[#172821]/85 border-[#71BD88]/50 text-[#C8F3D6]'
+                  : 'bg-[#11191C]/80 border-[#3E5056]/70 text-[#C9D6D9]'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+              <span className="min-w-0 leading-snug">{vm.linkBonusLabel}</span>
+            </div>
+          )}
+
+          {vm.hydroponicsYieldPerDay !== null && (
+            <div className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-[#98DBEC] font-semibold">Colony Hydroponics Output</span>
+              <span className="font-bold text-[#F1EDE2] rf-nums">
+                +{vm.hydroponicsYieldPerDay} Raw Food/day
+              </span>
+            </div>
+          )}
+
+          {vm.brokenDown && (
+            <div
+              data-testid="tile-context-breakdown-banner"
+              className="rounded-lg bg-[#351E19]/90 border border-[#E56358]/60 px-2.5 py-1.5 space-y-0.5 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-2 font-bold text-[#FFB4AC]">
+                <span>Electrical Breakdown</span>
+                <span className="rf-nums text-[#F1EDE2]">
+                  Components: {vm.componentsAvailable}
+                </span>
+              </div>
+              <div className="text-[#FFD08A] leading-snug">
+                {vm.repairDisabledReason
+                  ? `${vm.repairDisabledReason} to restore operation.`
+                  : 'Spend 1 Component to immediately restore this machine.'}
+              </div>
+            </div>
+          )}
+
+          {!vm.brokenDown && vm.machineAction && (
+            <div className="rounded-lg bg-[#11191C]/80 border border-[#3E5056]/70 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              <span className="text-[#AEC0C1]">
+                Cost: <strong className="text-[#F1EDE2]">{vm.machineAction.costLabel}</strong>
+              </span>
+              {vm.machineAction.disabledReason && (
+                <span
+                  data-testid="tile-context-machine-action-reason"
+                  className="font-semibold text-[#FFD08A]"
+                >
+                  {vm.machineAction.disabledReason}
+                </span>
+              )}
+            </div>
+          )}
+
+          {machineFeedback && (
+            <div
+              role="status"
+              data-testid="tile-context-machine-feedback"
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border ${
+                machineFeedback.ok
+                  ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                  : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+              }`}
+            >
+              {machineFeedback.text}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1-Tap Action Row (>= 44px tap targets) */}
       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
         {vm.kind === 'depot' && (
@@ -678,6 +1194,37 @@ export function TileContextCard({
           >
             <Rocket className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span>Launch Status</span>
+          </button>
+        )}
+
+        {vm.kind === 'machine' && vm.brokenDown && (
+          <button
+            type="button"
+            data-testid="tile-context-repair-machine-btn"
+            disabled={!vm.canRepair}
+            title={vm.repairDisabledReason ?? vm.repairLabel}
+            onClick={handleRepairMachine}
+            className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>{vm.repairLabel}</span>
+          </button>
+        )}
+
+        {vm.kind === 'machine' && !vm.brokenDown && vm.machineAction && (
+          <button
+            type="button"
+            data-testid={`tile-context-machine-action-${vm.machineAction.kind}`}
+            disabled={!vm.machineAction.canRun}
+            title={
+              vm.machineAction.disabledReason ??
+              `${vm.machineAction.label} (${vm.machineAction.costLabel})`
+            }
+            onClick={handleMachineAction}
+            className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <Cog className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>{vm.machineAction.label}</span>
           </button>
         )}
 

@@ -15,6 +15,7 @@ export const RESOURCE_META: Record<
   medicine: { label: 'Medicine', shortLabel: 'Meds', color: '#F08076', bg: 'rgba(240, 128, 118, 0.16)' },
   silver: { label: 'Silver', shortLabel: 'Silver', color: '#E2E8F0', bg: 'rgba(226, 232, 240, 0.16)' },
   component: { label: 'Components', shortLabel: 'Comp', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.18)' },
+  chemfuel: { label: 'Chemfuel', shortLabel: 'Fuel', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.18)' },
 };
 
 export const ResourceIcon: React.FC<{
@@ -85,6 +86,15 @@ export const ResourceIcon: React.FC<{
           <circle cx="10" cy="10" r="5.4" fill="#F59E0B" stroke="#451A03" strokeWidth="1.4" />
           <circle cx="10" cy="10" r="2.2" fill="#1E293B" stroke="#FDE68A" strokeWidth="1.1" />
           <path d="M10 2.6V4.6M10 15.4V17.4M2.6 10H4.6M15.4 10H17.4M4.8 4.8L6.2 6.2M13.8 13.8L15.2 15.2M15.2 4.8L13.8 6.2M6.2 13.8L4.8 15.2" stroke="#FCD34D" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      );
+    case 'chemfuel':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none" aria-hidden="true">
+          <path d="M7.2 4.4V3.1C7.2 2.6 7.6 2.2 8.1 2.2H11.9C12.4 2.2 12.8 2.6 12.8 3.1V4.4" stroke="#451A03" strokeWidth="1.3" strokeLinecap="round" />
+          <rect x="4.5" y="4.5" width="11" height="12.8" rx="2.1" fill="#F59E0B" stroke="#451A03" strokeWidth="1.4" />
+          <rect x="6.5" y="6.6" width="7" height="2" rx="0.8" fill="#FDE68A" opacity="0.85" />
+          <path d="M10 9.6C11.4 11 12.2 12 12.2 13.1C12.2 14.3 11.2 15.2 10 15.2C8.8 15.2 7.8 14.3 7.8 13.1C7.8 12 8.6 11 10 9.6Z" fill="#FEF3C7" stroke="#78350F" strokeWidth="0.9" />
         </svg>
       );
     case 'power':

@@ -2999,7 +2999,11 @@ export function getOfferEffectivePrice(
     state?.marketMultipliers ??
     (state ? getRegionalMarketModifiers(state).effectiveMultipliers : undefined);
   const mult = clampMarketMult(resolvedMults?.[offer.resource]);
-  const baseUnit = BASE_UNIT_PRICES[offer.resource];
+  const rawBaseUnit = BASE_UNIT_PRICES[offer.resource];
+  const baseUnit =
+    typeof rawBaseUnit === 'number' && Number.isFinite(rawBaseUnit) && rawBaseUnit > 0
+      ? rawBaseUnit
+      : 1;
   const fairUnit = baseUnit * mult;
   const blunt = Boolean(state && bluntTrade(state));
 

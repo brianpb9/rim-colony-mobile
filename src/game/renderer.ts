@@ -1695,6 +1695,19 @@ function drawStructure(
       lowPerf,
       reducedMotion
     );
+  } else if (isWave27ProductionStructure(rawStructType)) {
+    drawWave27ProductionStructure(
+      ctx,
+      state,
+      tile,
+      rawStructType,
+      px,
+      py,
+      animTime,
+      powered,
+      lowPerf,
+      reducedMotion
+    );
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -6744,12 +6757,28 @@ function collectWorldLights(
     false,
     !powered
   );
+  const breweryTiles = structTilesMap['brewery'];
+  if (breweryTiles) {
+    for (let i = 0; i < breweryTiles.length; i++) {
+      const t = breweryTiles[i];
+      if (isStructureBrokenDown(t.structure)) continue;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 2.0 * TILE_SIZE,
+        haloColor: '245, 158, 11',
+        haloAlpha: 0.14,
+        warm: true,
+      });
+    }
+  }
   if (powered) {
     const pushOperationalMachineLights = (
       key: string,
       radiusTiles: number,
       haloColor: string,
-      haloAlpha: number
+      haloAlpha: number,
+      warm = false
     ) => {
       const list = structTilesMap[key];
       if (!list) return;
@@ -6762,12 +6791,16 @@ function collectWorldLights(
           r: radiusTiles * TILE_SIZE,
           haloColor,
           haloAlpha,
-          warm: false,
+          warm,
         });
       }
     };
     pushOperationalMachineLights('machining_table', 2.6, '52, 211, 153', 0.15);
     pushOperationalMachineLights('multi_analyzer', 3.6, '34, 211, 238', 0.2);
+    pushOperationalMachineLights('nutrient_paste', 2.4, '16, 185, 129', 0.14);
+    pushOperationalMachineLights('hydroponics_basin', 3.0, '103, 232, 249', 0.21);
+    pushOperationalMachineLights('biofuel_refinery', 2.6, '245, 158, 11', 0.17, true);
+    pushOperationalMachineLights('fabrication_bench', 3.2, '56, 189, 248', 0.19);
   }
 
   for (let i = 0; i < idx.fireTiles.length; i++) {
@@ -7133,6 +7166,19 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
                 : stStr === 'tool_cabinet'
                   ? '#ef4444'
                   : '#cbd5e1';
+        } else if (isWave27ProductionStructure(stStr)) {
+          mctx.fillStyle =
+            stStr === 'butcher_table'
+              ? '#b45309'
+              : stStr === 'nutrient_paste'
+                ? '#10b981'
+                : stStr === 'brewery'
+                  ? '#d97706'
+                  : stStr === 'hydroponics_basin'
+                    ? '#06b6d4'
+                    : stStr === 'biofuel_refinery'
+                      ? '#f59e0b'
+                      : '#38bdf8';
         }
         else if (st === 'turret' || st === 'mortar') mctx.fillStyle = '#38bdf8';
         else if (st === 'campfire' || st === 'torch' || st === 'lamp') mctx.fillStyle = '#f5a642';
@@ -13022,9 +13068,11 @@ const CRAFT_FORGE_TYPES = new Set<string>([
   'tailor',
   'stonecutter',
   'machining_table',
+  'biofuel_refinery',
+  'fabrication_bench',
 ]);
 
-const CRAFT_COOK_TYPES = new Set<string>(['stove', 'campfire']);
+const CRAFT_COOK_TYPES = new Set<string>(['stove', 'campfire', 'butcher_table', 'brewery']);
 
 const CRAFT_RESEARCH_TYPES = new Set<string>(['research_bench', 'research_desk']);
 
@@ -16523,6 +16571,10 @@ const WAVE26_PRODUCTION_STRUCTURE_SET = new Set<string>([
 const TOOL_CABINET_LINK_WORKSHOP_SET = new Set<string>([
   'stonecutter',
   'machining_table',
+  'butcher_table',
+  'brewery',
+  'biofuel_refinery',
+  'fabrication_bench',
   'forge',
   'stove',
   'mill',
@@ -17772,6 +17824,752 @@ export function drawLivingLivestockHerd(
     drawLivestockSprite(ctx, p.species, p.wx, p.wy, p.facing, p.bob, p.grazeDip, lowPerf);
   }
 }
+
+// ============================================================================
+// Wave 27: 2.5D RimWorld Production Machines II Visuals
+// (Butcher Table, Nutrient Paste Dispenser, Brewery, Hydroponics Basin,
+//  Biofuel Refinery, Fabrication Bench — zero RNG calls, 0 NaN, lowPerf safe)
+// ============================================================================
+
+export type Wave27ProductionStructureKind =
+  | 'butcher_table'
+  | 'nutrient_paste'
+  | 'brewery'
+  | 'hydroponics_basin'
+  | 'biofuel_refinery'
+  | 'fabrication_bench';
+
+export const WAVE27_PRODUCTION_STRUCTURE_KINDS: readonly Wave27ProductionStructureKind[] = [
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
+] as const;
+
+const WAVE27_PRODUCTION_STRUCTURE_SET = new Set<string>(WAVE27_PRODUCTION_STRUCTURE_KINDS);
+
+export function isWave27ProductionStructure(
+  st: string | undefined | null
+): st is Wave27ProductionStructureKind {
+  return typeof st === 'string' && WAVE27_PRODUCTION_STRUCTURE_SET.has(st);
+}
+
+/**
+ * Renders the 6 Wave 27 RimWorld Production Machines II stylized 2.5D sprites:
+ * - `butcher_table`: solid timber butcher block, steel cleaver resting on oak top,
+ *   brass hook bar, and subtle wood grain.
+ * - `nutrient_paste`: brushed-steel paste dispenser tower, emerald-green glass nutrient hopper,
+ *   stainless tap spout, and green LED when powered & `!brokenDown`.
+ * - `brewery`: hammered copper mash kettle + oak fermenting barrel with golden amber head
+ *   & deterministic gentle steam motes (culled in `lowPerf`).
+ * - `hydroponics_basin`: gleaming white-steel hydroponic trough with lush bright-green hydro shoots,
+ *   shallow aqua water line, and soft cyan-white grow-light aura when powered & `!brokenDown`.
+ * - `biofuel_refinery`: riveted dark-steel chem-vat with coiled brass condenser pipe,
+ *   glowing amber fuel sight-glass, and pressure dial.
+ * - `fabrication_bench`: spacer-grade white-and-slate CNC fabricator with articulated cyan-tipped
+ *   laser gantry & subtle golden precision shimmer when powered & `!brokenDown` (shimmer culled in `lowPerf`).
+ */
+export function drawWave27ProductionStructure(
+  ctx: CanvasRenderingContext2D,
+  _state: GameState,
+  tile: Tile,
+  kind: Wave27ProductionStructureKind,
+  px: number,
+  py: number,
+  animTime: number,
+  powered: boolean,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const safeTx = Number.isFinite(tile?.x) ? tile.x : 0;
+  const safeTy = Number.isFinite(tile?.y) ? tile.y : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const seed = tileHash(safeTx + 19, safeTy + 41);
+  const broken = isStructureBrokenDown(tile.structure);
+  const operational = powered && !broken;
+
+  ctx.save();
+
+  if (kind === 'butcher_table') {
+    // Solid timber butcher block, steel cleaver resting on oak top, brass hook bar & subtle wood grain
+    drawBuildingShadow(ctx, px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+
+    // Heavy frontier timber base & legs
+    ctx.fillStyle = '#4a2c17';
+    ctx.strokeStyle = '#1e120a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 9.5, 3.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Thick end-grain oak butcher block worktop + lower apron bevel
+    ctx.fillStyle = '#9a5d28';
+    ctx.fillRect(px + 4.5, py + 28.5, TILE_SIZE - 9, 4.2);
+    ctx.fillStyle = '#b47439';
+    ctx.fillRect(px + 4.5, py + 9.5, TILE_SIZE - 9, 19.5);
+    ctx.fillStyle = '#d69b5c';
+    ctx.fillRect(px + 4.5, py + 9.5, TILE_SIZE - 9, 2.2);
+
+    // Subtle oak wood grain seams & highlights
+    ctx.fillStyle = 'rgba(74, 44, 23, 0.34)';
+    ctx.fillRect(px + 4.5, py + 15.8, TILE_SIZE - 9, 1);
+    ctx.fillRect(px + 4.5, py + 22.4, TILE_SIZE - 9, 1);
+    ctx.fillStyle = 'rgba(255, 234, 198, 0.24)';
+    ctx.fillRect(px + 5.5, py + 13.0, TILE_SIZE - 13, 0.9);
+    ctx.fillRect(px + 6.5, py + 25.2, TILE_SIZE - 15, 0.9);
+    if (!lowPerf) {
+      ctx.strokeStyle = 'rgba(74, 44, 23, 0.28)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(px + 8.5, py + 18.2);
+      ctx.lineTo(px + 13.2, py + 21.0);
+      ctx.moveTo(px + 11.4, py + 17.6);
+      ctx.lineTo(px + 15.2, py + 20.1);
+      ctx.stroke();
+    }
+
+    // Rear brass hook bar with end brackets & 3 hanging meat/tool hooks
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(px + 5.2, py + 6.4, 2.4, 3.4);
+    ctx.fillRect(px + TILE_SIZE - 7.6, py + 6.4, 2.4, 3.4);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(px + 6.8, py + 7.2, TILE_SIZE - 13.6, 2.0);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(px + 7.2, py + 7.2, TILE_SIZE - 14.4, 0.75);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
+    for (let h = 0; h < 3; h++) {
+      const hx = px + 11.5 + h * 8.5;
+      ctx.beginPath();
+      ctx.moveTo(hx, py + 9.1);
+      ctx.lineTo(hx, py + 11.2);
+      ctx.arc(hx + 1.1, py + 11.4, 1.1, Math.PI, 0, true);
+      ctx.stroke();
+    }
+
+    // Steel cleaver resting on the oak butcher block
+    ctx.save();
+    ctx.translate(cx - 1.5, cy + 1.2);
+    ctx.rotate(-0.34);
+    // Broad rectangular forged steel blade
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(-8.5, -4.6, 11.2, 7.6, 1.1);
+    ctx.fill();
+    ctx.stroke();
+    // Honed bright steel edge along bottom of cleaver
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(-8.0, 1.3, 10.2, 1.3);
+    // Blade hanging hole
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.arc(-6.0, -2.5, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+    // Riveted walnut handle
+    ctx.fillStyle = '#5c3317';
+    ctx.strokeStyle = '#1e120a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(2.7, -3.5, 6.8, 3.0, 1.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#eab308';
+    ctx.beginPath();
+    ctx.arc(4.8, -2.0, 0.65, 0, Math.PI * 2);
+    ctx.arc(7.4, -2.0, 0.65, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Side sharpening whetstone block on right apron
+    ctx.fillStyle = '#78716c';
+    ctx.fillRect(px + 27.6, py + 23.2, 6.4, 3.8);
+    if (!lowPerf) {
+      ctx.fillStyle = '#a8a29e';
+      ctx.fillRect(px + 28.1, py + 23.6, 5.4, 1.1);
+    }
+  } else if (kind === 'nutrient_paste') {
+    // Brushed-steel paste dispenser tower, emerald-green glass nutrient hopper,
+    // stainless tap spout & green LED when powered & !brokenDown
+    drawBuildingShadow(ctx, px + 3.5, py + 4, TILE_SIZE - 7, TILE_SIZE - 6.5, 4);
+
+    // Brushed-steel vertical dispenser tower chassis
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 4, py + 3.5, TILE_SIZE - 8, TILE_SIZE - 6.5, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Front brushed-steel panel & vertical metallic highlight
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 6, py + 5.5, TILE_SIZE - 12, TILE_SIZE - 10.5);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 6, py + 5.5, 3.2, TILE_SIZE - 10.5);
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.28)';
+    ctx.fillRect(px + 6, py + 5.5, TILE_SIZE - 12, 1.8);
+
+    // Emerald-green glass nutrient hopper
+    ctx.fillStyle = '#064e3b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(px + 8.5, py + 7.2, TILE_SIZE - 17, 12.6, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Hopper emerald nutrient fill level
+    ctx.fillStyle = operational ? '#10b981' : '#065f46';
+    ctx.beginPath();
+    ctx.roundRect(px + 9.7, py + 9.2, TILE_SIZE - 19.4, 9.4, 2);
+    ctx.fill();
+    if (operational) {
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(px + 10.4, py + 9.8, TILE_SIZE - 20.8, 2.2);
+      if (!lowPerf) {
+        const bubblePhase = reducedMotion ? 0.5 : (safeTime * 0.85 + seed * 3.1) % 1;
+        ctx.fillStyle = '#a7f3d0';
+        ctx.beginPath();
+        ctx.arc(px + 14.2, py + 17.2 - bubblePhase * 5.8, 1.15, 0, Math.PI * 2);
+        ctx.arc(px + 22.8, py + 16.4 - ((bubblePhase + 0.45) % 1) * 5.2, 0.95, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // Hopper stainless collar cap & vertical glass glare
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(px + 10, py + 5.8, TILE_SIZE - 20, 2.1);
+    ctx.fillStyle = 'rgba(236, 253, 245, 0.45)';
+    ctx.fillRect(px + 10.6, py + 8.4, 2.1, 10.0);
+
+    // Recessed dispensing bay & stainless tap spout
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 8.2, py + 21.8, 16.2, 11.0);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.strokeRect(px + 8.2, py + 21.8, 16.2, 11.0);
+
+    // Stainless steel tap spout nozzle & drip tray grate
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(px + 14.3, py + 21.8, 3.8, 5.2);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(px + 13.5, py + 25.8, 5.4, 1.7);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 9.4, py + 30.2, 13.8, 2.0);
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 11.0, py + 30.8, 3.0, 0.9);
+    ctx.fillRect(px + 16.0, py + 30.8, 3.0, 0.9);
+
+    // Right status bezel & green LED when powered & !brokenDown
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(px + 26.2, py + 21.8, 6.8, 10.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 27.4, py + 28.0, 4.4, 2.6);
+
+    if (operational) {
+      if (!lowPerf) {
+        const ledPulse = reducedMotion ? 0.34 : 0.24 + Math.sin(safeTime * 4.8 + seed * 6) * 0.14;
+        ctx.fillStyle = `rgba(34, 197, 94, ${ledPulse.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(px + 29.6, py + 24.8, 4.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.arc(px + 29.6, py + 24.8, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#bbf7d0';
+      ctx.beginPath();
+      ctx.arc(px + 29.1, py + 24.3, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = broken ? '#f97316' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(px + 29.6, py + 24.8, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'brewery') {
+    // Hammered copper mash kettle + oak fermenting barrel with golden amber head
+    // & deterministic gentle steam motes (culled in lowPerf)
+    drawBuildingShadow(ctx, px + 2.5, py + 5, TILE_SIZE - 5, TILE_SIZE - 8, 4);
+
+    // Timber brewer's platform deck
+    ctx.fillStyle = '#4a2c17';
+    ctx.strokeStyle = '#1e120a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 9, 3.8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#7c4a21';
+    ctx.fillRect(px + 4.5, py + 7.5, TILE_SIZE - 9, TILE_SIZE - 13);
+
+    // Left: Hammered copper mash kettle
+    const kx = px + 13.0;
+    const ky = py + 20.5;
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.arc(kx, ky + 1.2, 8.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(kx, ky, 8.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Hammered copper sheen crescent
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.arc(kx - 1.2, ky - 1.1, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(kx - 2.6, ky - 2.6, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    // Simmering golden amber mash top
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(kx, ky - 0.6, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.arc(kx - 1.3, ky - 1.8, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Arched copper transfer pipe linking kettle to oak barrel
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(kx + 4.8, ky - 5.2);
+    ctx.quadraticCurveTo(cx + 1.5, py + 7.2, px + 26.8, py + 12.6);
+    ctx.stroke();
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(kx + 4.8, ky - 5.6);
+    ctx.quadraticCurveTo(cx + 1.5, py + 6.8, px + 26.6, py + 12.2);
+    ctx.stroke();
+
+    // Right: Oak fermenting barrel with twin iron hoops & golden amber head
+    ctx.fillStyle = '#8b5a2b';
+    ctx.strokeStyle = '#2d190b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(px + 22.0, py + 12.0, 12.6, 18.8, 4.5);
+    ctx.fill();
+    ctx.stroke();
+    // Center sunlit oak stave + stave seams
+    ctx.fillStyle = '#a16634';
+    ctx.fillRect(px + 26.2, py + 13.0, 4.2, 16.8);
+    ctx.fillStyle = '#4a2c17';
+    ctx.fillRect(px + 25.5, py + 13.2, 0.9, 16.4);
+    ctx.fillRect(px + 30.5, py + 13.2, 0.9, 16.4);
+    // Twin forged-iron hoops
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 22.2, py + 16.2, 12.2, 2.2);
+    ctx.fillRect(px + 22.2, py + 24.4, 12.2, 2.2);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 24.2, py + 16.6, 3.4, 0.8);
+    ctx.fillRect(px + 24.2, py + 24.8, 3.4, 0.8);
+    // Brass barrel spigot
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(px + 27.1, py + 27.6, 2.4, 3.2);
+
+    // Golden amber ale head froth cresting the barrel rim
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.ellipse(px + 28.3, py + 12.8, 5.2, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(px + 26.3, py + 12.1, 2.2, 0, Math.PI * 2);
+    ctx.arc(px + 29.4, py + 11.8, 2.4, 0, Math.PI * 2);
+    ctx.arc(px + 31.4, py + 12.7, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef9c3';
+    ctx.beginPath();
+    ctx.arc(px + 28.6, py + 11.3, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Deterministic gentle rising steam motes above copper mash kettle (culled in lowPerf)
+    if (!lowPerf && !broken) {
+      for (let m = 0; m < 3; m++) {
+        const phase = reducedMotion
+          ? (0.22 + m * 0.28) % 1
+          : (safeTime * 0.42 + seed * 4.3 + m * 0.33) % 1;
+        const driftX = Math.sin(phase * Math.PI * 2 + seed * 6.28 + m * 1.9) * 2.4;
+        const sx = kx - 1.5 + m * 1.6 + driftX;
+        const sy = ky - 4.5 - phase * 12.5;
+        const sr = 1.45 + phase * 1.65;
+        const alpha = Math.max(0.08, (1 - phase) * 0.56);
+        ctx.fillStyle = `rgba(254, 249, 195, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (kind === 'hydroponics_basin') {
+    // Gleaming white-steel hydroponic trough with lush bright-green hydro shoots,
+    // shallow aqua water line & soft cyan-white grow-light aura when powered & !brokenDown
+    drawBuildingShadow(ctx, px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+
+    // Gleaming white-steel outer trough chassis
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.5, TILE_SIZE - 5, TILE_SIZE - 9.5, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Crisp gleaming white-steel upper rim bevel
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(px + 4.2, py + 6.6, TILE_SIZE - 8.4, 3.0);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 4.2, py + 32.0, TILE_SIZE - 8.4, 2.4);
+
+    // Recessed hydroponic water trough & shallow aqua water line
+    ctx.fillStyle = '#0e7490';
+    ctx.fillRect(px + 5.2, py + 10.0, TILE_SIZE - 10.4, 21.6);
+    ctx.fillStyle = operational ? '#06b6d4' : '#0891b2';
+    ctx.fillRect(px + 6.0, py + 11.2, TILE_SIZE - 12.0, 19.2);
+    // Shallow aqua water line shimmer bands
+    ctx.fillStyle = operational ? '#22d3ee' : '#0e7490';
+    ctx.fillRect(px + 6.4, py + 12.2, TILE_SIZE - 12.8, 3.2);
+    ctx.fillRect(px + 6.4, py + 23.0, TILE_SIZE - 12.8, 3.0);
+    ctx.fillStyle = operational ? '#a5f3fc' : '#67e8f9';
+    ctx.fillRect(px + 7.2, py + 12.8, TILE_SIZE - 14.4, 1.1);
+    ctx.fillRect(px + 7.6, py + 23.8, TILE_SIZE - 15.2, 1.0);
+
+    // Lush bright-green hydro shoots (2 neat rows × 3 pods)
+    const leafSway =
+      operational && !lowPerf && !reducedMotion
+        ? Math.sin(safeTime * 2.4 + seed * 6.28) * 0.9
+        : 0;
+    const baseLeaf = operational ? '#16a34a' : '#166534';
+    const midLeaf = operational ? '#22c55e' : '#15803d';
+    const tipLeaf = operational ? '#4ade80' : '#22c55e';
+    for (let row = 0; row < 2; row++) {
+      const pyPod = py + 16.0 + row * 10.6;
+      for (let col = 0; col < 3; col++) {
+        const pxPod = px + 10.8 + col * 9.2;
+        const sway = (col - 1) * 0.35 + leafSway;
+        // Hydro pod cup
+        ctx.fillStyle = '#1e293b';
+        ctx.beginPath();
+        ctx.arc(pxPod, pyPod + 1.2, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        // Base & mid lush green leaf blades
+        ctx.fillStyle = baseLeaf;
+        ctx.beginPath();
+        ctx.ellipse(pxPod - 2.0 + sway * 0.5, pyPod - 0.6, 2.6, 1.5, -0.45, 0, Math.PI * 2);
+        ctx.ellipse(pxPod + 2.0 + sway * 0.5, pyPod - 0.6, 2.6, 1.5, 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = midLeaf;
+        ctx.beginPath();
+        ctx.arc(pxPod + sway * 0.6, pyPod - 1.9, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = tipLeaf;
+        ctx.beginPath();
+        ctx.arc(pxPod + sway * 0.8, pyPod - 2.6, 1.15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Center-top aluminum grow-light rail
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(px + 4.8, py + 19.6, TILE_SIZE - 9.6, 2.4);
+    ctx.fillStyle = operational ? '#cffafe' : '#64748b';
+    ctx.fillRect(px + 6.4, py + 20.1, TILE_SIZE - 12.8, 1.4);
+
+    // Soft cyan-white grow-light aura when powered & !brokenDown (culled in lowPerf)
+    if (operational && !lowPerf) {
+      const growPulse = reducedMotion ? 0.34 : 0.28 + Math.sin(safeTime * 3.2 + seed * 6.28) * 0.08;
+      const auraGrad = ctx.createRadialGradient(cx, cy, 2.0, cx, cy, 18.5);
+      auraGrad.addColorStop(0, `rgba(236, 254, 255, ${(growPulse * 1.2).toFixed(2)})`);
+      auraGrad.addColorStop(0.55, `rgba(103, 232, 249, ${(growPulse * 0.68).toFixed(2)})`);
+      auraGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 18.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ecfeff';
+      ctx.fillRect(px + 8.0, py + 20.3, TILE_SIZE - 16.0, 0.9);
+    }
+  } else if (kind === 'biofuel_refinery') {
+    // Riveted dark-steel chem-vat with coiled brass condenser pipe,
+    // glowing amber fuel sight-glass & pressure dial
+    drawBuildingShadow(ctx, px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 7.5, 4);
+
+    // Industrial dark-slate plinth
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 7.5, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Left-center riveted dark-steel chem-vat cylinder
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(px + 5.2, py + 6.8, 17.8, 25.4, 5.5);
+    ctx.fill();
+    ctx.stroke();
+    // Brushed vertical tank highlight & top dome bevel
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 7.2, py + 8.4, 3.6, 22.0);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 8.0, py + 7.6, 12.0, 1.8);
+
+    // Steel tank rivets along upper & lower collars
+    ctx.fillStyle = '#94a3b8';
+    const rivetXs = lowPerf ? [px + 8.0, px + 20.0] : [px + 7.6, px + 11.8, px + 16.2, px + 20.4];
+    for (let i = 0; i < rivetXs.length; i++) {
+      ctx.beginPath();
+      ctx.arc(rivetXs[i], py + 10.6, 0.9, 0, Math.PI * 2);
+      ctx.arc(rivetXs[i], py + 29.4, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Glowing amber fuel sight-glass recessed into chem-vat
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(px + 11.4, py + 12.2, 5.4, 15.2, 2.0);
+    ctx.fill();
+    ctx.fillStyle = operational ? '#f59e0b' : '#b45309';
+    ctx.fillRect(px + 12.3, py + 14.0, 3.6, 12.4);
+    if (operational) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(px + 12.9, py + 14.6, 2.4, 11.2);
+      if (!lowPerf) {
+        const fuelPulse = reducedMotion ? 0.34 : 0.26 + Math.sin(safeTime * 4.4 + seed * 6) * 0.12;
+        ctx.fillStyle = `rgba(251, 191, 36, ${fuelPulse.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(px + 14.1, py + 19.8, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+        const bPhase = reducedMotion ? 0.45 : (safeTime * 0.95 + seed * 5.2) % 1;
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.arc(px + 14.1, py + 25.0 - bPhase * 9.5, 1.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+    ctx.fillRect(px + 12.4, py + 13.0, 1.0, 13.2);
+
+    // Right side: Coiled brass condenser pipe feeding collector drum
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px + 22.8, py + 15.6);
+    ctx.quadraticCurveTo(px + 33.4, py + 16.0, px + 26.8, py + 19.4);
+    ctx.quadraticCurveTo(px + 21.8, py + 21.6, px + 32.8, py + 23.0);
+    ctx.quadraticCurveTo(px + 34.4, py + 25.0, px + 29.4, py + 26.8);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(px + 22.8, py + 15.2);
+    ctx.quadraticCurveTo(px + 33.0, py + 15.6, px + 26.6, py + 19.0);
+    ctx.quadraticCurveTo(px + 22.0, py + 21.2, px + 32.4, py + 22.6);
+    ctx.stroke();
+
+    // Lower-right fuel collector canister
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(px + 25.4, py + 26.2, 8.6, 6.4, 2.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(px + 26.4, py + 28.6, 6.6, 1.8);
+
+    // Upper-right brass-bezel pressure dial gauge
+    const dx = px + 30.2;
+    const dy = py + 10.6;
+    ctx.fillStyle = '#eab308';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(dx, dy, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(dx, dy, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+    // Pressure needle (active high-zone quiver when operational, zero-left when off)
+    const needleAngle = operational
+      ? -0.45 + (reducedMotion || lowPerf ? 0 : Math.sin(safeTime * 6.2 + seed * 6.28) * 0.22)
+      : -2.45;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(dx, dy);
+    ctx.lineTo(dx + Math.cos(needleAngle) * 2.5, dy + Math.sin(needleAngle) * 2.5);
+    ctx.stroke();
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.arc(dx, dy, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // `fabrication_bench`: spacer-grade white-and-slate CNC fabricator with articulated
+    // cyan-tipped laser gantry & subtle golden precision shimmer when powered & !brokenDown
+    // (shimmer cleanly culled in lowPerf)
+    drawBuildingShadow(ctx, px + 2, py + 4.5, TILE_SIZE - 4, TILE_SIZE - 7.5, 4);
+
+    // Dark-slate armored chassis base
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 4.5, TILE_SIZE - 5, TILE_SIZE - 8, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Spacer-grade white composite side cowlings & upper console fascia
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(px + 4.0, py + 6.0, TILE_SIZE - 8.0, 5.4);
+    ctx.fillRect(px + 4.0, py + 11.4, 4.4, 19.6);
+    ctx.fillRect(px + TILE_SIZE - 8.4, py + 11.4, 4.4, 19.6);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(px + 4.0, py + 29.0, TILE_SIZE - 8.0, 3.4);
+
+    // Recessed dark-slate CNC milling bed with precision grid ticks
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(px + 9.2, py + 12.2, TILE_SIZE - 18.4, 16.0);
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 10.4, py + 16.0, TILE_SIZE - 20.8, 0.9);
+    ctx.fillRect(px + 10.4, py + 23.6, TILE_SIZE - 20.8, 0.9);
+    ctx.fillRect(cx - 0.4, py + 13.0, 0.8, 14.4);
+
+    // Miniature precision component workpiece clamped in center of CNC bed
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(cx - 4.4, cy - 0.8, 8.8, 5.4);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(cx - 2.2, cy + 0.4, 4.4, 3.0);
+
+    // Articulated cyan-tipped laser gantry bridging across the milling bed
+    const gantryShiftX =
+      operational && !lowPerf && !reducedMotion
+        ? Math.sin(safeTime * 2.8 + seed * 6.28) * 4.2
+        : 0;
+    const gantryShiftY =
+      operational && !lowPerf && !reducedMotion
+        ? Math.cos(safeTime * 2.1 + seed * 4.1) * 1.6
+        : 0;
+    const railY = py + 15.2 + gantryShiftY;
+    const headX = cx + gantryShiftX;
+
+    // Gantry side rail carriages + white-steel crossbeam
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 5.2, railY - 2.0, 3.6, 4.6);
+    ctx.fillRect(px + TILE_SIZE - 8.8, railY - 2.0, 3.6, 4.6);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 0.9;
+    ctx.fillRect(px + 7.8, railY - 1.4, TILE_SIZE - 15.6, 3.2);
+    ctx.strokeRect(px + 7.8, railY - 1.4, TILE_SIZE - 15.6, 3.2);
+
+    // Articulated servo spindle carriage
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.roundRect(headX - 3.6, railY - 2.8, 7.2, 6.2, 1.4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cyan status strip on upper fascia & gantry head
+    ctx.fillStyle = operational ? '#38bdf8' : '#475569';
+    ctx.fillRect(px + 7.5, py + 7.6, 8.5, 2.0);
+    ctx.fillRect(headX - 2.2, railY - 1.5, 4.4, 1.5);
+
+    // Cyan-tipped laser nozzle & active micro-beam
+    const tipY = railY + 4.4;
+    if (operational) {
+      // Focused cyan laser beam down onto workpiece
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(headX, tipY);
+      ctx.lineTo(headX, cy + 1.9);
+      ctx.stroke();
+
+      // Cyan laser emitter tip
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(headX, tipY, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#cffafe';
+      ctx.beginPath();
+      ctx.arc(headX, tipY, 0.95, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle golden precision shimmer at focal contact point (culled in lowPerf)
+      if (!lowPerf) {
+        const shimPulse = reducedMotion
+          ? 0.78
+          : 0.56 + Math.sin(safeTime * 6.4 + seed * 6.28) * 0.34;
+        const contactY = cy + 1.9;
+        ctx.fillStyle = `rgba(251, 191, 36, ${(0.34 * shimPulse).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(headX, contactY, 4.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp 4-point golden calibration shimmer glint
+        const arm = 2.8 + shimPulse * 1.4;
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(headX - arm, contactY);
+        ctx.lineTo(headX + arm, contactY);
+        ctx.moveTo(headX, contactY - arm);
+        ctx.lineTo(headX, contactY + arm);
+        ctx.stroke();
+
+        // Twin orbiting golden micro precision motes
+        const orbA = reducedMotion ? 0.6 : safeTime * 3.4 + seed * 6.28;
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(headX + Math.cos(orbA) * 3.8, contactY + Math.sin(orbA) * 2.2, 1.0, 0, Math.PI * 2);
+        ctx.arc(
+          headX + Math.cos(orbA + Math.PI) * 3.8,
+          contactY + Math.sin(orbA + Math.PI) * 2.2,
+          0.9,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = broken ? '#f97316' : '#475569';
+      ctx.beginPath();
+      ctx.arc(headX, tipY, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
 
 
 

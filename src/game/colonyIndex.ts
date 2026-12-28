@@ -192,7 +192,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           st === 'sewing_table' ||
           st === 'herb_bench' ||
           st === 'stonecutter' ||
-          st === 'machining_table'
+          st === 'machining_table' ||
+          st === 'butcher_table' ||
+          st === 'nutrient_paste' ||
+          st === 'brewery' ||
+          st === 'hydroponics_basin' ||
+          st === 'biofuel_refinery' ||
+          st === 'fabrication_bench'
         ) {
           productionStationCount++;
           workshopTiles.push(t);
@@ -341,10 +347,25 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             st === 'sewing_table' ||
             st === 'herb_bench' ||
             st === 'stonecutter' ||
-            st === 'machining_table'
+            st === 'machining_table' ||
+            st === 'butcher_table' ||
+            st === 'nutrient_paste' ||
+            st === 'brewery' ||
+            st === 'hydroponics_basin' ||
+            st === 'biofuel_refinery' ||
+            st === 'fabrication_bench'
           ) {
             productionStations++;
-            if (st === 'machining_table') hasLight = true;
+            if (
+              st === 'machining_table' ||
+              st === 'nutrient_paste' ||
+              st === 'brewery' ||
+              st === 'hydroponics_basin' ||
+              st === 'biofuel_refinery' ||
+              st === 'fabrication_bench'
+            ) {
+              hasLight = true;
+            }
           } else if (st === 'stove') {
             stoves++;
             hasLight = true;

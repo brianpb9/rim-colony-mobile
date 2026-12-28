@@ -16,7 +16,15 @@ import {
 } from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
 import { STRUCTURES, WEAPONS } from './constants';
-import { applyToolAtTile, getAmbientTemperature } from './engine';
+import {
+  applyToolAtTile,
+  craftChemfuelAtRefinery,
+  fabricateComponentAtBench,
+  getAmbientTemperature,
+  getColonyPower,
+  isElectricMachineStructure,
+  repairBrokenMachine,
+} from './engine';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import {
@@ -50,7 +58,7 @@ import {
   getArtisanContractInventoryCount,
   getOpenArtisanContracts,
 } from './world/livingWorld';
-import type { GameState, Pawn, Tile, RoleType } from './types';
+import type { GameState, Pawn, Tile, RoleType, StructureType } from './types';
 
 type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
@@ -96,6 +104,8 @@ type Proposal={person:Pawn;kind:Tool;score:number;why:string};
 type Review={next:number;note:string;candidate?:Proposal;lastTime?:number};
 const reviews=new WeakMap<GameState,Review>();
 const gearMaintenanceCooldown=new WeakMap<GameState,number>();
+const machineFabricateCooldown=new WeakMap<GameState,number>();
+const machineRefineCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -130,6 +140,8 @@ export function releaseIndustry(s:GameState) {
   releaseIndoorDepotPickups(s);
   reviews.delete(s);
   gearMaintenanceCooldown.delete(s);
+  machineFabricateCooldown.delete(s);
+  machineRefineCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -1028,6 +1040,139 @@ export function stepAutonomousGearMaintenance(s: GameState): AutoGearMaintenance
   return { acted: false, reason: 'nothing_needed_or_buffered' };
 }
 
+export const AUTO_MACHINE_CRAFT_COOLDOWN_SEC = 20;
+export const AUTO_FABRICATE_COMPONENT_TARGET = 4;
+export const AUTO_FABRICATE_STEEL_MIN = 85;
+export const AUTO_REFINE_CHEMFUEL_TARGET = 12;
+export const AUTO_REFINE_WOOD_MIN = 95;
+
+export interface AutoMachineMaintenanceResult {
+  acted: boolean;
+  kind?: 'repair' | 'fabricate' | 'refine';
+  x?: number;
+  y?: number;
+  structure?: StructureType;
+  produced?: number;
+  reason?: string;
+}
+
+/**
+ * Wave 27 Track 3 — Autonomous Electric Machine Maintenance & Industrial Crafting:
+ * Runs ONLY when Hands-Free Autopilot is active (`handsFreeActive(s)` and `s.autopilot?.enabled === true`)
+ * under safe camp conditions. Spends 100% real costs (ZERO freebies):
+ * 1. Repairs a broken-down electric machine using 1 real Component via `repairBrokenMachine`.
+ * 2. Fabricates 1 Component at an operational powered `fabrication_bench` when `component < 4`,
+ *    `steel >= 85`, and `weaponQueue(s).length === 0` (preserving Suite 110 steel shield) on bounded cooldown.
+ * 3. Refines Chemfuel from wood at an operational powered `biofuel_refinery` when `chemfuel < 12`
+ *    and `wood >= 95` on bounded cooldown.
+ */
+export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaintenanceResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (!permitted(s) || unsafe(s)) {
+    return { acted: false, reason: 'not_permitted_or_unsafe' };
+  }
+  const hasCapableCrew = s.pawns.some(
+    (p) => local(p) && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (!hasCapableCrew) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const idx = getColonyIndex(s);
+
+  // 1. Autonomous Electric Machine Breakdown Repair (1 real Component debit, zero freebies)
+  if ((s.resources.component ?? 0) >= 1 && idx.brokenMachineTiles.length > 0) {
+    const brokenElectric = idx.brokenMachineTiles
+      .filter(
+        (t) =>
+          t.structure &&
+          t.structure.hp > 0 &&
+          t.structure.brokenDown === true &&
+          isElectricMachineStructure(t.structure.type) &&
+          !t.fire &&
+          t.designation !== 'deconstruct'
+      )
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+    if (brokenElectric.length > 0) {
+      const target = brokenElectric[0];
+      const stType = target.structure!.type;
+      if (repairBrokenMachine(s, target.x, target.y)) {
+        return {
+          acted: true,
+          kind: 'repair',
+          x: target.x,
+          y: target.y,
+          structure: stType,
+        };
+      }
+    }
+  }
+
+  const gridPowered = s.weather.type !== 'solar_flare' && getColonyPower(s).powered;
+  if (!gridPowered) {
+    return { acted: false, reason: 'unpowered' };
+  }
+
+  // 2. Autonomous Component Fabrication at operational powered fabrication_bench
+  const hasOperationalFabBench = (idx.structureTiles.fabrication_bench ?? []).some(
+    (t) =>
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+  if (
+    hasOperationalFabBench &&
+    s.gameTime >= (machineFabricateCooldown.get(s) ?? -Infinity) &&
+    (s.resources.component ?? 0) < AUTO_FABRICATE_COMPONENT_TARGET &&
+    s.resources.steel >= AUTO_FABRICATE_STEEL_MIN &&
+    weaponQueue(s).length === 0
+  ) {
+    const fabRes = fabricateComponentAtBench(s);
+    if (fabRes.ok) {
+      machineFabricateCooldown.set(s, s.gameTime + AUTO_MACHINE_CRAFT_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'fabricate',
+        structure: 'fabrication_bench',
+        produced: fabRes.componentsProduced,
+      };
+    }
+  }
+
+  // 3. Autonomous Chemfuel Refining at operational powered biofuel_refinery
+  const hasOperationalRefinery = (idx.structureTiles.biofuel_refinery ?? []).some(
+    (t) =>
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+  if (
+    hasOperationalRefinery &&
+    s.gameTime >= (machineRefineCooldown.get(s) ?? -Infinity) &&
+    (s.resources.chemfuel ?? 0) < AUTO_REFINE_CHEMFUEL_TARGET &&
+    s.resources.wood >= AUTO_REFINE_WOOD_MIN
+  ) {
+    const refRes = craftChemfuelAtRefinery(s, 'wood');
+    if (refRes.ok) {
+      machineRefineCooldown.set(s, s.gameTime + AUTO_MACHINE_CRAFT_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'refine',
+        structure: 'biofuel_refinery',
+        produced: refRes.chemfuelProduced,
+      };
+    }
+  }
+
+  return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -1059,6 +1204,14 @@ export function stepAutoIndustry(s:GameState) {
     }
   }
   if(unsafe(s))return;
+  const machineMaint=stepAutonomousMachineMaintenance(s);
+  if(machineMaint.acted){
+    r.note=machineMaint.kind==='repair'
+      ? 'Repaired broken electric machine using 1 Component.'
+      : machineMaint.kind==='fabricate'
+        ? 'Fabricated 1 Component at the Fabrication Bench.'
+        : 'Refined Chemfuel from surplus timber at the Biofuel Refinery.';
+  }
   const gearMaint=stepAutonomousGearMaintenance(s);
   if(gearMaint.acted){
     r.note=gearMaint.kind==='helmet'

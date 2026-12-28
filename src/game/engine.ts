@@ -1213,12 +1213,16 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
   const idx = getColonyIndex(state);
   const c = idx.structureCounts;
   const reactorDemand = state.shipLaunch.active && (c.ship_reactor ?? 0) > 0 ? 200 : 0;
-  const machiningCount = (idx.structureTiles.machining_table ?? []).filter(
-    (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown
-  ).length;
-  const multiAnalyzerCount = (idx.structureTiles.multi_analyzer ?? []).filter(
-    (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown
-  ).length;
+  const operationalCount = (st: StructureType): number =>
+    (idx.structureTiles[st] ?? []).filter(
+      (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown && !t.fire
+    ).length;
+  const machiningCount = operationalCount('machining_table');
+  const multiAnalyzerCount = operationalCount('multi_analyzer');
+  const nutrientPasteCount = operationalCount('nutrient_paste');
+  const hydroponicsCount = operationalCount('hydroponics_basin');
+  const biofuelRefineryCount = operationalCount('biofuel_refinery');
+  const fabricationBenchCount = operationalCount('fabrication_bench');
   const demand =
     stoveDemand(state, idx.structureTiles.stove, startingStove) +
     (c.turret ?? 0) * 150 +
@@ -1228,6 +1232,10 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
     (c.cooler ?? 0) * 110 +
     machiningCount * 150 +
     multiAnalyzerCount * 120 +
+    nutrientPasteCount * 200 +
+    hydroponicsCount * 70 +
+    biofuelRefineryCount * 170 +
+    fabricationBenchCount * 250 +
     reactorDemand;
   const batteries = c.battery ?? 0;
   const maxWh = batteries * 600;
@@ -1337,9 +1345,9 @@ export function getWorkshopLinkBonus(
 /**
  * Authentic RimWorld electric-machine classifier:
  * Returns true ONLY for structures with `powerDraw > 0` (electric appliances & powered
- * production/defense machines). All non-electric benches (`stonecutter`, `campfire`,
- * `sewing_table`, `loom`, `forge`, `table`, `research_bench`, `tool_cabinet`, etc.)
- * strictly return false and NEVER suffer electrical breakdowns.
+ * production/defense machines). All non-electric benches (`stonecutter`, `butcher_table`,
+ * `brewery`, `campfire`, `sewing_table`, `loom`, `forge`, `table`, `research_bench`,
+ * `tool_cabinet`, etc.) strictly return false and NEVER suffer electrical breakdowns.
  */
 export function isElectricMachineStructure(
   type: StructureType | string | undefined | null
@@ -1489,6 +1497,315 @@ export function stepElectricBreakdowns(state: GameState, dt: number): boolean {
   const pickIdx = ((h >>> 4) % candidates.length + candidates.length) % candidates.length;
   const chosen = candidates[pickIdx];
   return triggerMachineBreakdown(state, chosen.x, chosen.y);
+}
+
+export const ALE_BREW_COOLDOWN_SEC = SECONDS_PER_DAY * 0.5;
+export const HYDROPONICS_RAW_FOOD_PER_BASIN_DAY = 4;
+export const MAX_HYDROPONICS_YIELD_PER_DAY = 48;
+
+function findOperationalMachineTile(
+  state: GameState,
+  type: Exclude<StructureType, 'wood_floor' | 'stone_floor'>
+): { tile: Tile | null; hasAny: boolean; allBroken: boolean } {
+  const idx = getColonyIndex(state);
+  const list = idx.structureTiles[type] ?? [];
+  let hasAny = false;
+  let hasBroken = false;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (!t.structure || t.structure.hp <= 0) continue;
+    if (t.fire || t.designation === 'deconstruct') continue;
+    hasAny = true;
+    if (t.structure.brokenDown) {
+      hasBroken = true;
+      continue;
+    }
+    return { tile: t, hasAny: true, allBroken: false };
+  }
+  return { tile: null, hasAny, allBroken: hasAny && hasBroken };
+}
+
+/**
+ * Pure read-only check for an operational non-burning Butcher Table.
+ * Non-electric bench (0W): never suffers electrical breakdowns.
+ */
+export function hasOperationalButcherTable(state: GameState): boolean {
+  return Boolean(findOperationalMachineTile(state, 'butcher_table').tile);
+}
+
+/**
+ * Deterministic bounded +25% bonus raw food yield on wildlife/hunt harvest
+ * when an operational Butcher Table exists in the colony.
+ */
+export function getButcherWildlifeYield(state: GameState, baseYield = 10): number {
+  const base = Math.max(0, Math.floor(baseYield));
+  if (base === 0) return 0;
+  if (!hasOperationalButcherTable(state)) return base;
+  return Math.round(base * 1.25);
+}
+
+/**
+ * Pure read-only daily Raw Food yield from all operational powered non-broken
+ * Hydroponics Basins. Works indoors/year-round even during Winter, Tundra frost,
+ * or Desert heat whenever grid power is online.
+ */
+export function getHydroponicsYieldPerDay(state: GameState): number {
+  if (!getColonyPower(state).powered) return 0;
+  const idx = getColonyIndex(state);
+  const basins = idx.structureTiles.hydroponics_basin ?? [];
+  if (basins.length === 0) return 0;
+  let activeBasins = 0;
+  for (let i = 0; i < basins.length; i++) {
+    const t = basins[i];
+    if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown) continue;
+    if (t.fire || t.designation === 'deconstruct') continue;
+    activeBasins += 1;
+  }
+  if (activeBasins <= 0) return 0;
+  return Math.min(MAX_HYDROPONICS_YIELD_PER_DAY, activeBasins * HYDROPONICS_RAW_FOOD_PER_BASIN_DAY);
+}
+
+/**
+ * Advances periodic indoor hydroponic food production for powered non-broken
+ * Hydroponics Basins. Strictly no-op when unpowered, broken, or absent.
+ */
+export function stepHydroponicsBasins(state: GameState, dt: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 0;
+  const yieldPerDay = getHydroponicsYieldPerDay(state);
+  if (yieldPerDay <= 0) return 0;
+
+  const next = (state.hydroponicsProgress ?? 0) + (yieldPerDay * dt) / SECONDS_PER_DAY;
+  const whole = Math.floor(next + 1e-9);
+  if (whole <= 0) {
+    state.hydroponicsProgress = Number(next.toFixed(6));
+    return 0;
+  }
+
+  const room = Math.max(0, 500 - Math.floor(state.resources.raw_food ?? 0));
+  const harvested = Math.min(whole, room);
+  state.hydroponicsProgress = Number(Math.max(0, next - whole).toFixed(6));
+  if (harvested <= 0) return 0;
+
+  gatherIngredient(state, 'rice', harvested);
+  const basinTile = findOperationalMachineTile(state, 'hydroponics_basin').tile;
+  if (basinTile) {
+    addFloatingText(state, basinTile.x + 0.5, basinTile.y + 0.3, `+${harvested} Hydro Food`, '#22d3ee');
+  }
+  return harvested;
+}
+
+/**
+ * Paid atomic Nutrient Paste Dispenser action:
+ * Requires operational powered `nutrient_paste` and `raw_food >= 4`.
+ * Deducts 4 Raw Food -> produces 4 Meals (2x more efficient than 2:1 stove cooking).
+ */
+export function dispenseNutrientPasteMeal(state: GameState): {
+  ok: boolean;
+  mealsProduced: number;
+  reason: string;
+} {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'nutrient_paste');
+  if (!hasAny) {
+    return { ok: false, mealsProduced: 0, reason: 'No Nutrient Paste Dispenser built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      mealsProduced: 0,
+      reason: 'Nutrient Paste Dispenser is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (!getColonyPower(state).powered) {
+    return { ok: false, mealsProduced: 0, reason: 'Nutrient Paste Dispenser requires grid power.' };
+  }
+  const rawAvail = state.resources.raw_food ?? 0;
+  if (rawAvail < 4) {
+    return { ok: false, mealsProduced: 0, reason: 'Need at least 4 Raw Food to dispense paste meals.' };
+  }
+
+  state.resources.raw_food = Math.max(0, rawAvail - 4);
+  settleKitchen(state, 4, 0);
+  state.resources.meal = (state.resources.meal ?? 0) + 4;
+  state.stats.mealsCooked += 4;
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+4 Paste Meals', '#10b981');
+  sound.play('build');
+  return {
+    ok: true,
+    mealsProduced: 4,
+    reason: 'Dispensed 4 Nutrient Paste Meals from 4 Raw Food.',
+  };
+}
+
+/**
+ * Paid atomic Brewery & Barrel action:
+ * Non-electric (0W) — requires operational `brewery`, off fermentation cooldown,
+ * and `raw_food >= 4 && wood >= 2`. Deducts 4 Raw Food + 2 Wood, grants +28 Silver
+ * tavern proceeds and +4 "Enjoyed Frontier Ale" mood thought (non-stacking) to alive
+ * camp colonists. Bounded cooldown prevents infinite mood/Silver exploits.
+ */
+export function brewFrontierAleAtBrewery(state: GameState): {
+  ok: boolean;
+  silverGained: number;
+  moodBoosted: number;
+  reason: string;
+} {
+  const { tile, hasAny } = findOperationalMachineTile(state, 'brewery');
+  if (!hasAny || !tile) {
+    return { ok: false, silverGained: 0, moodBoosted: 0, reason: 'No Brewery & Barrel built.' };
+  }
+  if (
+    state.lastAleBrewAt !== undefined &&
+    Number.isFinite(state.lastAleBrewAt) &&
+    state.gameTime >= state.lastAleBrewAt &&
+    state.gameTime - state.lastAleBrewAt < ALE_BREW_COOLDOWN_SEC
+  ) {
+    const remainingHours = Math.max(
+      1,
+      Math.ceil(((ALE_BREW_COOLDOWN_SEC - (state.gameTime - state.lastAleBrewAt)) / SECONDS_PER_DAY) * 24)
+    );
+    return {
+      ok: false,
+      silverGained: 0,
+      moodBoosted: 0,
+      reason: `Frontier Ale batch fermenting (${remainingHours}h cooldown remaining).`,
+    };
+  }
+  const rawAvail = state.resources.raw_food ?? 0;
+  const woodAvail = state.resources.wood ?? 0;
+  if (rawAvail < 4 || woodAvail < 2) {
+    return {
+      ok: false,
+      silverGained: 0,
+      moodBoosted: 0,
+      reason: 'Need 4 Raw Food and 2 Wood to brew Frontier Ale.',
+    };
+  }
+
+  state.resources.raw_food = Math.max(0, rawAvail - 4);
+  state.resources.wood = Math.max(0, woodAvail - 2);
+  settleKitchen(state, 4, 0);
+
+  const silverGained = 28;
+  state.resources.silver = (state.resources.silver ?? 0) + silverGained;
+
+  let moodBoosted = 0;
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.faction !== 'colony' || p.dead || !isAtCamp(p)) continue;
+    addThought(p, 'enjoyed_frontier_ale', 'Enjoyed Frontier Ale', 4, 140, state.gameTime);
+    moodBoosted += 1;
+  }
+
+  state.lastAleBrewAt = state.gameTime;
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+28 Ag · Frontier Ale!', '#f59e0b');
+  sound.play('trade');
+  return {
+    ok: true,
+    silverGained,
+    moodBoosted,
+    reason: `Brewed Frontier Ale (+${silverGained} Silver, +4 Mood for ${moodBoosted} colonist${moodBoosted === 1 ? '' : 's'}).`,
+  };
+}
+
+/**
+ * Paid atomic Biofuel Refinery action:
+ * Requires operational powered `biofuel_refinery`.
+ * Spends 12 Wood (default) or 10 Raw Food -> produces 8 Chemfuel.
+ */
+export function craftChemfuelAtRefinery(
+  state: GameState,
+  feedstock: 'wood' | 'raw_food' = 'wood'
+): {
+  ok: boolean;
+  chemfuelProduced: number;
+  reason: string;
+} {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'biofuel_refinery');
+  if (!hasAny) {
+    return { ok: false, chemfuelProduced: 0, reason: 'No Biofuel Refinery built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      chemfuelProduced: 0,
+      reason: 'Biofuel Refinery is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (!getColonyPower(state).powered) {
+    return { ok: false, chemfuelProduced: 0, reason: 'Biofuel Refinery requires grid power.' };
+  }
+
+  const mode: 'wood' | 'raw_food' = feedstock === 'raw_food' ? 'raw_food' : 'wood';
+  const needed = mode === 'raw_food' ? 10 : 12;
+  const avail = state.resources[mode] ?? 0;
+  if (avail < needed) {
+    return {
+      ok: false,
+      chemfuelProduced: 0,
+      reason:
+        mode === 'raw_food'
+          ? 'Need at least 10 Raw Food to refine Chemfuel.'
+          : 'Need at least 12 Wood to refine Chemfuel.',
+    };
+  }
+
+  state.resources[mode] = Math.max(0, avail - needed);
+  if (mode === 'raw_food') {
+    settleKitchen(state, needed, 0);
+  }
+  state.resources.chemfuel = (state.resources.chemfuel ?? 0) + 8;
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+8 Chemfuel', '#f59e0b');
+  sound.play('build');
+  return {
+    ok: true,
+    chemfuelProduced: 8,
+    reason: `Refined 8 Chemfuel from ${needed} ${mode === 'raw_food' ? 'Raw Food' : 'Wood'}.`,
+  };
+}
+
+/**
+ * Paid atomic Fabrication Bench action:
+ * Requires operational powered `fabrication_bench` and `steel >= 10`.
+ * Deducts 10 Steel -> produces 1 Component (10 * steelBuyPrice > componentSellPrice,
+ * strictly preventing any buy-steel -> fabricate -> sell-component Silver arbitrage).
+ */
+export function fabricateComponentAtBench(state: GameState): {
+  ok: boolean;
+  componentsProduced: number;
+  reason: string;
+} {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'fabrication_bench');
+  if (!hasAny) {
+    return { ok: false, componentsProduced: 0, reason: 'No Fabrication Bench built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      componentsProduced: 0,
+      reason: 'Fabrication Bench is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (!getColonyPower(state).powered) {
+    return { ok: false, componentsProduced: 0, reason: 'Fabrication Bench requires grid power.' };
+  }
+  const steelAvail = state.resources.steel ?? 0;
+  if (steelAvail < 10) {
+    return {
+      ok: false,
+      componentsProduced: 0,
+      reason: 'Need at least 10 Steel to fabricate 1 Component.',
+    };
+  }
+
+  state.resources.steel = Math.max(0, steelAvail - 10);
+  state.resources.component = (state.resources.component ?? 0) + 1;
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+1 Component (-10 Steel)', '#38bdf8');
+  sound.play('build');
+  return {
+    ok: true,
+    componentsProduced: 1,
+    reason: 'Fabricated 1 Component from 10 Steel.',
+  };
 }
 
 export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' | 'hour' | 'weather'>): number {
@@ -1654,6 +1971,12 @@ const ROOM_SYNERGY_STATIONS = new Set<StructureType>([
   'herb_bench',
   'stonecutter',
   'machining_table',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
   'stove',
   'research_bench',
 ]);
@@ -3562,8 +3885,15 @@ export function applyDamageToPawn(
         }
       } else if (target.faction === 'wildlife') {
         state.stats.animalsHunted += 1;
-        gatherIngredient(state,'meat',10);
-        addFloatingText(state, target.x, target.y - 0.6, '+10 Meat', '#4ade80');
+        const meatYield = getButcherWildlifeYield(state, 10);
+        gatherIngredient(state, 'meat', meatYield);
+        addFloatingText(
+          state,
+          target.x,
+          target.y - 0.6,
+          meatYield > 10 ? `+${meatYield} Meat (Butcher)` : '+10 Meat',
+          '#4ade80'
+        );
       } else if (target.faction === 'raider' || target.faction === 'animal') {
         state.stats.raidersDefeated += 1;
         if (sourceId && !wasDowned) {
@@ -3586,7 +3916,12 @@ export function applyDamageToPawn(
               : simulationRandom() < 0.75
                 ? 'medicine'
                 : 'meal';
-        const amount = lootType === 'steel' ? 14 : lootType === 'raw_food' ? 8 : 2;
+        const amount =
+          lootType === 'steel'
+            ? 14
+            : lootType === 'raw_food'
+              ? getButcherWildlifeYield(state, 8)
+              : 2;
         state.groundItems.push({
           id: uid('loot'),
           type: lootType,
@@ -6383,6 +6718,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepWorkshop(state);
   stepLoadShedding(state);
   stepElectricBreakdowns(state, dt);
+  stepHydroponicsBasins(state, dt);
   sampleColonyActivity(state, dt);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left

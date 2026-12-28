@@ -34,6 +34,7 @@ import {
   DEFAULT_TRADER_STOCK,
   DIRECTORS,
   HELMETS,
+  STRUCTURES,
   TECH_TREE,
   TRADE_OFFERS,
   WEAPONS,
@@ -48,13 +49,16 @@ import {
 import {
   completeActiveQuest,
   countBuiltStructure,
+  craftChemfuelAtRefinery,
   executeTrade,
+  fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyFoodAnalytics,
   getColonyPower,
   getColonyWealth,
   getShelterStatus,
   hasBuiltStructure,
+  repairBrokenMachine,
   selectResearchTech,
   triggerColonyRally,
   triggerStorytellerEvent,
@@ -63,7 +67,7 @@ import {
   evaluateMarketOpportunitySummary,
   type MarketCommoditySignal,
 } from '../game/production/supplyLogistics15';
-import { GameState, TechId, WeaponType } from '../game/types';
+import { GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
   fulfillArtisanContract,
@@ -750,6 +754,173 @@ export function buildWeaponSalvageUiViewModel(state: GameState): WeaponSalvageUi
   };
 }
 
+export interface BrokenMachineMaintenanceRow {
+  x: number;
+  y: number;
+  type: StructureType;
+  name: string;
+  canRepair: boolean;
+  disabledReason: string | null;
+}
+
+export interface MachineMaintenanceUiViewModel {
+  components: number;
+  chemfuel: number;
+  brokenMachines: BrokenMachineMaintenanceRow[];
+  hasRefinery: boolean;
+  hasOperationalRefinery: boolean;
+  hasFabrication: boolean;
+  hasOperationalFabrication: boolean;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  canCraftChemfuel: boolean;
+  chemfuelFeedstock: 'wood' | 'raw_food' | null;
+  chemfuelCostLabel: string;
+  chemfuelDisabledReason: string | null;
+  canFabricateComponent: boolean;
+  fabricateCostLabel: string;
+  fabricateDisabledReason: string | null;
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Overview tab's
+ * Industrial Machines & Components maintenance & crafting strip.
+ * Safe on sparse or legacy saves with omitted tiles/resources/weather.
+ */
+export function buildMachineMaintenanceUiViewModel(
+  state: GameState
+): MachineMaintenanceUiViewModel {
+  const components = Math.max(0, Math.floor(state?.resources?.component ?? 0));
+  const chemfuel = Math.max(0, Math.floor(state?.resources?.chemfuel ?? 0));
+  const wood = Math.max(0, Math.floor(state?.resources?.wood ?? 0));
+  const rawFood = Math.max(0, Math.floor(state?.resources?.raw_food ?? 0));
+  const steel = Math.max(0, Math.floor(state?.resources?.steel ?? 0));
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const solarFlare = state?.weather?.type === 'solar_flare';
+
+  const hasValidGrid = Boolean(
+    state &&
+      Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      typeof state.width === 'number' &&
+      state.width > 0 &&
+      typeof state.height === 'number' &&
+      state.height > 0
+  );
+  const gridPowered =
+    hasValidGrid && Boolean(state.weather) && Boolean(state.shipLaunch)
+      ? getColonyPower(state).powered
+      : false;
+
+  const brokenMachines: BrokenMachineMaintenanceRow[] = [];
+  let hasRefinery = false;
+  let hasOperationalRefinery = false;
+  let hasFabrication = false;
+  let hasOperationalFabrication = false;
+
+  if (hasValidGrid) {
+    const canRepairNow = !campaignLocked && components >= 1;
+    const repairDisabledReason = campaignLocked
+      ? 'Campaign ended'
+      : components < 1
+        ? 'Need 1 Component'
+        : null;
+
+    for (let y = 0; y < state.tiles.length; y++) {
+      const row = state.tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const tile = row[x];
+        const st = tile?.structure;
+        if (!st || !(st.hp > 0)) continue;
+        const stType = st.type as StructureType;
+        const isDeconstructing = tile.designation === 'deconstruct';
+        const isBurning = (tile.fire ?? 0) > 0;
+        const isBroken = st.brokenDown === true;
+
+        if (isBroken) {
+          brokenMachines.push({
+            x: typeof tile.x === 'number' ? tile.x : x,
+            y: typeof tile.y === 'number' ? tile.y : y,
+            type: stType,
+            name: STRUCTURES[stType]?.name ?? 'Electric Machine',
+            canRepair: canRepairNow,
+            disabledReason: repairDisabledReason,
+          });
+        }
+
+        if (stType === 'biofuel_refinery' && !isDeconstructing) {
+          hasRefinery = true;
+          if (!isBroken && !isBurning) hasOperationalRefinery = true;
+        } else if (stType === 'fabrication_bench' && !isDeconstructing) {
+          hasFabrication = true;
+          if (!isBroken && !isBurning) hasOperationalFabrication = true;
+        }
+      }
+    }
+  }
+
+  brokenMachines.sort((a, b) => a.y - b.y || a.x - b.x);
+
+  const chemfuelFeedstock: 'wood' | 'raw_food' | null =
+    wood >= 12 ? 'wood' : rawFood >= 10 ? 'raw_food' : null;
+  const chemfuelCostLabel =
+    chemfuelFeedstock === 'wood'
+      ? '12 Wood'
+      : chemfuelFeedstock === 'raw_food'
+        ? '10 Raw Food'
+        : '12 Wood or 10 Raw Food';
+  const chemfuelDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasRefinery
+      ? 'Build a Biofuel Refinery first'
+      : !hasOperationalRefinery
+        ? 'Repair Biofuel Refinery first'
+        : solarFlare
+          ? 'Offline during Solar Flare'
+          : !gridPowered
+            ? 'Requires grid power (170W)'
+            : !chemfuelFeedstock
+              ? 'Need 12 Wood or 10 Raw Food'
+              : null;
+  const canCraftChemfuel = chemfuelDisabledReason === null;
+
+  const fabricateCostLabel = '10 Steel';
+  const fabricateDisabledReason = campaignLocked
+    ? 'Campaign ended'
+    : !hasFabrication
+      ? 'Build a Fabrication Bench first'
+      : !hasOperationalFabrication
+        ? 'Repair Fabrication Bench first'
+        : solarFlare
+          ? 'Offline during Solar Flare'
+          : !gridPowered
+            ? 'Requires grid power (250W)'
+            : steel < 10
+              ? 'Need 10 Steel'
+              : null;
+  const canFabricateComponent = fabricateDisabledReason === null;
+
+  return {
+    components,
+    chemfuel,
+    brokenMachines,
+    hasRefinery,
+    hasOperationalRefinery,
+    hasFabrication,
+    hasOperationalFabrication,
+    gridPowered,
+    solarFlare,
+    canCraftChemfuel,
+    chemfuelFeedstock,
+    chemfuelCostLabel,
+    chemfuelDisabledReason,
+    canFabricateComponent,
+    fabricateCostLabel,
+    fabricateDisabledReason,
+  };
+}
+
 type ModalTab = 'research' | 'trade' | 'overview';
 
 function formatTimer(seconds: number): string {
@@ -775,16 +946,18 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const [contractTick, setContractTick] = useState(0);
   const [contractFeedback, setContractFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [salvageFeedback, setSalvageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
-  // Triggered whenever local contract or salvage actions run; view-models are strictly read-only on `state`.
+  // Triggered whenever local contract, salvage, or machine actions run; view-models are strictly read-only on `state`.
   void contractTick;
   const tradeMarketVm = buildTradeMarketContractsViewModel(state);
   const depotVm = buildIndoorDepotUiViewModel(state);
   const salvageVm = buildWeaponSalvageUiViewModel(state);
+  const machineVm = buildMachineMaintenanceUiViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -937,6 +1110,31 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
       text: res.reason ?? item.disabledReason ?? `Could not salvage ${item.name}.`,
     });
     setContractTick((t) => t + 1);
+  };
+
+  const handleRepairBrokenMachine = (bm: BrokenMachineMaintenanceRow) => {
+    const ok = repairBrokenMachine(state, bm.x, bm.y);
+    setMachineFeedback(
+      ok
+        ? { ok: true, text: `Repaired ${bm.name} (-1 Component).` }
+        : { ok: false, text: bm.disabledReason ?? `Need 1 Component to repair ${bm.name}.` }
+    );
+    setContractTick((t) => t + 1);
+    if (ok) onMutate();
+  };
+
+  const handleRefineChemfuel = () => {
+    const res = craftChemfuelAtRefinery(state, machineVm.chemfuelFeedstock ?? 'wood');
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleFabricateComponent = () => {
+    const res = fabricateComponentAtBench(state);
+    setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
   };
 
   return (
@@ -1999,6 +2197,191 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              {/* Industrial Machines & Components (Breakdown Repair + Refinery / Fabrication Strip) */}
+              <div
+                data-testid="machine-maintenance-card"
+                className="rim-panel rounded-2xl p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <h4 className="rim-display text-base font-bold text-[#F1EDE2] flex items-center gap-1.5">
+                      <Wrench className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+                      <span>Industrial Machines &amp; Components</span>
+                    </h4>
+                  </div>
+                  <span
+                    data-testid="machine-maintenance-status-badge"
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold border shrink-0 inline-flex items-center gap-1 ${
+                      machineVm.brokenMachines.length > 0
+                        ? 'bg-[#B9382F]/25 border-[#E56358]/55 text-[#FFB4AC]'
+                        : 'bg-[#71BD88]/20 border-[#71BD88]/50 text-[#9CE3B2]'
+                    }`}
+                  >
+                    {machineVm.brokenMachines.length > 0 ? (
+                      <>
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                        <span>
+                          {machineVm.brokenMachines.length}{' '}
+                          {machineVm.brokenMachines.length === 1 ? 'Breakdown' : 'Breakdowns'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                        <span>All Machines Operational</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+
+                {/* Components & Chemfuel Stock Strip */}
+                <div className="grid grid-cols-2 gap-2 text-xs rf-nums">
+                  <div
+                    data-testid="machine-stock-components"
+                    className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0 text-[#AEC0C1]">
+                      <ResourceIcon type="component" className="w-4 h-4 shrink-0" />
+                      <span className="truncate font-semibold">Components</span>
+                    </span>
+                    <strong className="text-sm font-extrabold text-[#F1EDE2] shrink-0">
+                      {machineVm.components}
+                    </strong>
+                  </div>
+                  <div
+                    data-testid="machine-stock-chemfuel"
+                    className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0 text-[#AEC0C1]">
+                      <ResourceIcon type="chemfuel" className="w-4 h-4 shrink-0" />
+                      <span className="truncate font-semibold">Chemfuel</span>
+                    </span>
+                    <strong className="text-sm font-extrabold text-[#F1EDE2] shrink-0">
+                      {machineVm.chemfuel}
+                    </strong>
+                  </div>
+                </div>
+
+                {machineFeedback && (
+                  <div
+                    role="status"
+                    data-testid="machine-maintenance-feedback"
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold border ${
+                      machineFeedback.ok
+                        ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                        : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+                    }`}
+                  >
+                    {machineFeedback.text}
+                  </div>
+                )}
+
+                {/* Broken Electric Machines 1-Tap Repair List */}
+                {machineVm.brokenMachines.length > 0 && (
+                  <div
+                    data-testid="machine-broken-list"
+                    className="space-y-1.5"
+                  >
+                    {machineVm.brokenMachines.map((bm) => (
+                      <div
+                        key={`${bm.x}-${bm.y}`}
+                        data-testid={`machine-broken-row-${bm.x}-${bm.y}`}
+                        className="rounded-xl bg-[#2A1D1B]/90 border border-[#E56358]/50 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                            <span className="font-bold text-[#F1EDE2] truncate">{bm.name}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-[#B9382F]/35 text-[#FFB4AC] text-[10px] font-bold">
+                              Broken Down
+                            </span>
+                          </div>
+                          {bm.disabledReason && (
+                            <div className="text-[11px] text-[#FFD08A] mt-0.5">
+                              {bm.disabledReason}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          data-testid={`machine-repair-btn-${bm.x}-${bm.y}`}
+                          disabled={!bm.canRepair}
+                          title={bm.disabledReason ?? `Repair ${bm.name} for 1 Component`}
+                          onClick={() => handleRepairBrokenMachine(bm)}
+                          className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold shrink-0 transition"
+                        >
+                          Repair (1 Comp)
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Refinery & Fabrication Bench 1-Tap Paid Controls */}
+                {(machineVm.hasRefinery || machineVm.hasFabrication) && (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {machineVm.hasRefinery && (
+                        <button
+                          type="button"
+                          data-testid="machine-refine-chemfuel-btn"
+                          disabled={!machineVm.canCraftChemfuel}
+                          title={
+                            machineVm.chemfuelDisabledReason ??
+                            `Refine 8 Chemfuel (${machineVm.chemfuelCostLabel})`
+                          }
+                          onClick={handleRefineChemfuel}
+                          className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+                        >
+                          <ResourceIcon type="chemfuel" className="w-3.5 h-3.5 shrink-0" />
+                          <span>Refine Chemfuel</span>
+                          <span className="text-[10px] opacity-80 rf-nums">
+                            ({machineVm.chemfuelCostLabel})
+                          </span>
+                        </button>
+                      )}
+                      {machineVm.hasFabrication && (
+                        <button
+                          type="button"
+                          data-testid="machine-fabricate-component-btn"
+                          disabled={!machineVm.canFabricateComponent}
+                          title={
+                            machineVm.fabricateDisabledReason ??
+                            `Fabricate 1 Component (${machineVm.fabricateCostLabel})`
+                          }
+                          onClick={handleFabricateComponent}
+                          className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0 transition"
+                        >
+                          <ResourceIcon type="component" className="w-3.5 h-3.5 shrink-0" />
+                          <span>Fabricate Component</span>
+                          <span className="text-[10px] opacity-80 rf-nums">
+                            ({machineVm.fabricateCostLabel})
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    {((machineVm.hasRefinery && machineVm.chemfuelDisabledReason) ||
+                      (machineVm.hasFabrication && machineVm.fabricateDisabledReason)) && (
+                      <div className="text-[11px] text-[#FFD08A] leading-snug space-y-0.5">
+                        {machineVm.hasRefinery && machineVm.chemfuelDisabledReason && (
+                          <div>Refinery: {machineVm.chemfuelDisabledReason}</div>
+                        )}
+                        {machineVm.hasFabrication && machineVm.fabricateDisabledReason && (
+                          <div>Fabrication Bench: {machineVm.fabricateDisabledReason}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {machineVm.brokenMachines.length === 0 &&
+                  !machineVm.hasRefinery &&
+                  !machineVm.hasFabrication && (
+                    <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                      All electric machines are operational. Build a Biofuel Refinery or Fabrication Bench to craft Chemfuel and Components.
+                    </p>
+                  )}
               </div>
 
               {/* Indoor Armory, Wardrobe & Kitchen Ledger + Modular Starship Checklist */}

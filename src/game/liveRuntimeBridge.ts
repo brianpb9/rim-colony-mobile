@@ -2224,6 +2224,7 @@ const LEADER_TRADE_LABELS: Record<ExtendedResourceType, string> = {
   medicine: 'Medicine',
   silver: 'Silver',
   component: 'Components',
+  chemfuel: 'Chemfuel',
 };
 
 /**

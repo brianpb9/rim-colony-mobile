@@ -172,6 +172,10 @@ import { runWave26ProductionMachinesTests } from './wave26ProductionMachines.tes
 import { runWave26RanchCaptiveLiveTests } from './wave26RanchCaptiveLive.test';
 import { runWave26RanchCaptiveUiTests } from './wave26RanchCaptiveUi.test';
 import { runWave26MachinesRanchVisualsTests } from './wave26MachinesRanchVisuals.test';
+import { runWave27ProductionMachinesIITests } from './wave27ProductionMachinesII.test';
+import { runWave27MachineRepairUiTests } from './wave27MachineRepairUi.test';
+import { runWave27AutopilotIndustryLlmTests } from './wave27AutopilotIndustryLlm.test';
+import { runWave27MachinesIIVisualsTests } from './wave27MachinesIIVisuals.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5932,6 +5936,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 220 (Wave 26 Living Livestock Ranching & Captive/Warden Governance — Paid Herd Yields, Raider Detention, Persuasion/Ransom/Release & Autopilot)',fn:async()=>{const r=await runWave26RanchCaptiveLiveTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 221 (Wave 26 Frontier Ranch & Captive Warden UI + Landscape LiveDramaRibbon Clearance — >=44px, 390px Fit, Zero Overlap & <=285 kB)',fn:async()=>{const r=await runWave26RanchCaptiveUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 222 (Wave 26 2.5D RimWorld Production Machines, Electric Breakdown Sparks & Living Livestock Herd — Zero Math.random, lowPerf & Parity)',fn:async()=>{const r=await runWave26MachinesRanchVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 223 (Wave 27 RimWorld Production Machines II — Chemfuel, Butcher Table, Nutrient Paste, Brewery, Hydroponics, Biofuel Refinery & Fabrication Bench)',fn:async()=>{const r=await runWave27ProductionMachinesIITests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 224 (Wave 27 1-Tap Machine Breakdown Repair & Workshop Control UI — TileContextCard, Industrial Machines Ledger, >=44px & <=285 kB)',fn:async()=>{const r=await runWave27MachineRepairUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 225 (Wave 27 Autonomous Component Repair, Workshop Link & Refinery/Fabrication Autopilot + Leader LLM Industrial Directives — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave27AutopilotIndustryLlmTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 226 (Wave 27 2.5D RimWorld Production Machines II Visuals — Butcher, Paste, Brewery, Hydroponics, Refinery, Fabrication, Zero Math.random & Parity)',fn:async()=>{const r=await runWave27MachinesIIVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

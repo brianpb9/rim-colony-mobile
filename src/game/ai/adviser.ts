@@ -1,7 +1,7 @@
 import { boostOrderPriority, getAutoSupplyQuotas, setQuotaTarget } from '../autoIndustry';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
-import { SECONDS_PER_DAY, TECH_TREE, TREE_WOOD } from '../constants';
+import { SECONDS_PER_DAY, STRUCTURES, TECH_TREE, TREE_WOOD } from '../constants';
 import {
   getRaiderCommanderSummary,
   type CardinalFlank,
@@ -9,9 +9,12 @@ import {
 } from '../combat/tacticalMedicine17';
 import {
   computePawnCombatArmor,
+  fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
   getModularShipChecklist,
+  isElectricMachineStructure,
+  repairBrokenMachine,
 } from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
@@ -1657,6 +1660,9 @@ export interface CallAlliesDirective {
   factionId: FactionId;
 }
 
+export const LEADER_FABRICATE_POST_STEEL_FLOOR = 60;
+export const LEADER_FABRICATE_STEEL_COST = 10;
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1674,6 +1680,8 @@ export interface LeaderCivDirectives {
   research_focus?: TechId;
   send_gift?: SendGiftDirective;
   call_allies?: CallAlliesDirective;
+  repair_machines?: boolean;
+  fabricate_component?: boolean;
 }
 
 export interface ProductionStationCounts {
@@ -1855,6 +1863,9 @@ export interface CivilizationContext {
   shipHull?: CivShipHullSnapshot;
   tatteredGear?: number;
   alliedAidFactions?: FactionId[];
+  components?: number;
+  chemfuel?: number;
+  brokenMachines?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1884,6 +1895,8 @@ export interface ActiveCivDirectivesView {
   researchFocus?: TechId;
   lastGiftOutcome?: string;
   lastAlliesOutcome?: string;
+  lastRepairOutcome?: string;
+  lastFabricateOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1908,6 +1921,8 @@ type StoredCivDirector = {
   researchFocus?: TechId;
   lastGiftOutcome?: string;
   lastAlliesOutcome?: string;
+  lastRepairOutcome?: string;
+  lastFabricateOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1917,7 +1932,21 @@ const civDirectors = new WeakMap<GameState, StoredCivDirector>();
 
 const DISTRICT_STRUCTURES: Record<Exclude<DistrictFocus, 'balanced'>, ReadonlySet<StructureType>> = {
   production_hall: new Set<StructureType>([
-    'forge', 'mill', 'loom', 'sewing_table', 'herb_bench', 'research_bench', 'shelf',
+    'forge',
+    'mill',
+    'loom',
+    'sewing_table',
+    'herb_bench',
+    'research_bench',
+    'shelf',
+    'stonecutter',
+    'machining_table',
+    'tool_cabinet',
+    'multi_analyzer',
+    'butcher_table',
+    'brewery',
+    'biofuel_refinery',
+    'fabrication_bench',
   ]),
   tavern: new Set<StructureType>(['tavern_bar', 'table', 'campfire', 'stove', 'lamp', 'torch']),
   hearth_cafe: new Set<StructureType>(['hearth_cafe', 'table', 'heater', 'lamp', 'campfire']),
@@ -1981,6 +2010,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.researchFocus ? { researchFocus: d.researchFocus } : {}),
     ...(d.lastGiftOutcome ? { lastGiftOutcome: d.lastGiftOutcome } : {}),
     ...(d.lastAlliesOutcome ? { lastAlliesOutcome: d.lastAlliesOutcome } : {}),
+    ...(d.lastRepairOutcome ? { lastRepairOutcome: d.lastRepairOutcome } : {}),
+    ...(d.lastFabricateOutcome ? { lastFabricateOutcome: d.lastFabricateOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2041,6 +2072,8 @@ export interface CivDirectiveOutcome {
   researchFocused?: TechId;
   giftSent?: string;
   alliesCalled?: string;
+  machineRepaired?: string;
+  componentFabricated?: number;
 }
 
 function applyCallAlliesDirective(
@@ -3145,6 +3178,155 @@ export function applyCivDirectives(
     }
   }
 
+  let machineRepaired: string | undefined;
+  if (directives.repair_machines !== undefined) {
+    if (directives.repair_machines !== true) {
+      rejected.push('Invalid repair_machines directive rejected.');
+    } else if ((s.resources.component ?? 0) < 1) {
+      rejected.push('Cannot repair broken machine: need at least 1 Component.');
+    } else {
+      const idx = getColonyIndex(s);
+      const brokenElectric = idx.brokenMachineTiles
+        .filter(
+          t =>
+            t.structure &&
+            t.structure.hp > 0 &&
+            t.structure.brokenDown === true &&
+            isElectricMachineStructure(t.structure.type) &&
+            !t.fire &&
+            t.designation !== 'deconstruct',
+        )
+        .sort((a, b) => a.y - b.y || a.x - b.x);
+      if (brokenElectric.length === 0) {
+        rejected.push('No broken electric machine found to repair.');
+      } else {
+        const target = brokenElectric[0];
+        const stType = target.structure!.type;
+        const machineName =
+          sanitizeCouncilText(STRUCTURES[stType]?.name || 'Electric Machine', 40, meta?.secrets) || 'Electric Machine';
+        if (repairBrokenMachine(s, target.x, target.y)) {
+          machineRepaired = `${stType}@${target.x},${target.y}`;
+          next.lastRepairOutcome = sanitizeCouncilText(`Repaired ${machineName} (-1 Component)`, 96, meta?.secrets);
+          applied.push(`repair_machines:${stType}`);
+          changed = true;
+
+          const leaderPawn = findColonyLeaderPawn(s);
+          if (leaderPawn) {
+            const repairBubble = sanitizeSpeechBubbleText(
+              stripInternalIds(`Restored ${machineName} with 1 Component!`, s),
+              72,
+              meta?.secrets,
+            );
+            if (repairBubble && !leaderSpeech) {
+              leaderPawn.speechBubble = {
+                from: s.gameTime,
+                icon: '👑',
+                text: repairBubble,
+                until: s.gameTime + 5.5,
+              };
+            }
+            emitLiving(s, {
+              kind: 'fact',
+              actor: leaderPawn.id,
+              action: 'council_speech',
+              plan: `council-repair-${stType}-${grant}-${s.living.serial}`,
+              text: sanitizeCouncilText(
+                `${leaderPawn.name} authorized 1 Component to repair ${machineName}.`,
+                160,
+                meta?.secrets,
+              ),
+              x: target.x,
+              y: target.y,
+            });
+            announce(s, {
+              actor: leaderPawn,
+              category: 'house',
+              title: sanitizeCouncilText(`Leader Maintenance: ${machineName}`, 72, meta?.secrets),
+              text: sanitizeCouncilText(
+                `${leaderPawn.name} cleared the electrical breakdown on ${machineName} (-1 Component).`,
+                160,
+                meta?.secrets,
+              ),
+              plan: `leader_repair_${stType}_${s.day}_${s.living.serial}`,
+            });
+          }
+        } else {
+          rejected.push(`Unable to repair ${machineName}.`);
+        }
+      }
+    }
+  }
+
+  let componentFabricated: number | undefined;
+  if (directives.fabricate_component !== undefined) {
+    if (directives.fabricate_component !== true) {
+      rejected.push('Invalid fabricate_component directive rejected.');
+    } else if (
+      !Number.isFinite(s.resources.steel) ||
+      s.resources.steel - LEADER_FABRICATE_STEEL_COST < LEADER_FABRICATE_POST_STEEL_FLOOR
+    ) {
+      rejected.push(
+        `Unsafe post-craft steel reserve (${Math.floor(s.resources.steel ?? 0) - LEADER_FABRICATE_STEEL_COST} < ${LEADER_FABRICATE_POST_STEEL_FLOOR}) rejected.`,
+      );
+    } else {
+      const fabRes = fabricateComponentAtBench(s);
+      if (fabRes.ok) {
+        componentFabricated = fabRes.componentsProduced;
+        next.lastFabricateOutcome = sanitizeCouncilText(
+          `Fabricated ${fabRes.componentsProduced} Component (-${LEADER_FABRICATE_STEEL_COST} Steel)`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`fabricate_component:${fabRes.componentsProduced}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const fabBubble = sanitizeSpeechBubbleText(
+            stripInternalIds('Fabricated 1 precision Component at the bench!', s),
+            72,
+            meta?.secrets,
+          );
+          if (fabBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: fabBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-fabricate-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} commissioned ${fabRes.componentsProduced} precision Component (-${LEADER_FABRICATE_STEEL_COST} Steel).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: 'Leader Fabrication Order',
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} fabricated ${fabRes.componentsProduced} Component at the Fabrication Bench (-${LEADER_FABRICATE_STEEL_COST} Steel).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_fabricate_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(fabRes.reason || 'rejected', 64, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to fabricate component (${safeReason}).`);
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -3167,6 +3349,8 @@ export function applyCivDirectives(
     ...(researchFocused ? { researchFocused } : {}),
     ...(giftSent ? { giftSent } : {}),
     ...(alliesCalled ? { alliesCalled } : {}),
+    ...(machineRepaired ? { machineRepaired } : {}),
+    ...(componentFabricated ? { componentFabricated } : {}),
   };
 }
 
@@ -3709,6 +3893,35 @@ export function adviserContext(s: GameState): CivilizationContext {
     .slice(0, 4)
     .map(f => f.id);
 
+  // 10. Industrial Machines & Components Telemetry (strictly read-only, zero PII, zero mutations)
+  const brokenMachines = bounded(
+    idx.brokenMachineTiles.filter(
+      t =>
+        t.structure &&
+        t.structure.hp > 0 &&
+        t.structure.brokenDown === true &&
+        isElectricMachineStructure(t.structure.type) &&
+        !t.fire &&
+        t.designation !== 'deconstruct',
+    ).length,
+    99,
+    0,
+  );
+  const hasMatureOrElectricCamp =
+    s.day >= 8 ||
+    Boolean(s.research?.unlocked?.electricity) ||
+    (counts.solar_panel ?? 0) > 0 ||
+    (counts.battery ?? 0) > 0 ||
+    (counts.machining_table ?? 0) > 0 ||
+    (counts.multi_analyzer ?? 0) > 0 ||
+    (counts.biofuel_refinery ?? 0) > 0 ||
+    (counts.fabrication_bench ?? 0) > 0 ||
+    (counts.nutrient_paste ?? 0) > 0 ||
+    (counts.hydroponics_basin ?? 0) > 0 ||
+    brokenMachines > 0;
+  const components = hasMatureOrElectricCamp ? bounded(s.resources.component ?? 0, 999, 0) : undefined;
+  const chemfuel = bounded(s.resources.chemfuel ?? 0, 999, 0);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -3756,6 +3969,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(shipHull ? { shipHull } : {}),
     ...(tatteredGear > 0 ? { tatteredGear } : {}),
     ...(alliedAidFactions.length > 0 ? { alliedAidFactions } : {}),
+    ...(components !== undefined ? { components } : {}),
+    ...(chemfuel > 0 ? { chemfuel } : {}),
+    ...(brokenMachines > 0 ? { brokenMachines } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -4141,6 +4357,26 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
       const { headline: _h, hotGoods: _hg, ...restMarket } = brief.civ.market;
       brief.civ.market = restMarket as CivMarketSnapshot;
     }
+    if (
+      JSON.stringify(brief).length > budget &&
+      !brief.civ.festivals.active &&
+      brief.civ.festivals.eligible.length === 0
+    ) {
+      delete (brief.civ as unknown as Record<string, unknown>).festivals;
+    }
+    if (JSON.stringify(brief).length > budget && Object.keys(brief.civ.family).length === 0) {
+      delete (brief.civ as unknown as Record<string, unknown>).family;
+    }
+    if (
+      JSON.stringify(brief).length > budget &&
+      brief.civ.charter_edicts.available.length === 0 &&
+      (!brief.civ.charter_edicts.active || brief.civ.charter_edicts.active.length === 0)
+    ) {
+      delete (brief.civ as unknown as Record<string, unknown>).charter_edicts;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 2) {
+      brief.civ.echo_cities = brief.civ.echo_cities.slice(0, 2);
+    }
   }
 
   return brief;
@@ -4345,6 +4581,19 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
       ? bounded(civ.tatteredGear, 99, 0)
       : 0;
 
+  const safeComponents =
+    typeof civ.components === 'number' && Number.isFinite(civ.components)
+      ? bounded(civ.components, 999, 0)
+      : undefined;
+  const safeChemfuel =
+    typeof civ.chemfuel === 'number' && Number.isFinite(civ.chemfuel)
+      ? bounded(civ.chemfuel, 999, 0)
+      : 0;
+  const safeBrokenMachines =
+    typeof civ.brokenMachines === 'number' && Number.isFinite(civ.brokenMachines)
+      ? bounded(civ.brokenMachines, 99, 0)
+      : 0;
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -4446,6 +4695,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeShipHull ? { shipHull: safeShipHull } : {}),
     ...(safeTatteredGear > 0 ? { tatteredGear: safeTatteredGear } : {}),
     ...(safeAlliedAidFactions.length > 0 ? { alliedAidFactions: safeAlliedAidFactions } : {}),
+    ...(safeComponents !== undefined ? { components: safeComponents } : {}),
+    ...(safeChemfuel > 0 ? { chemfuel: safeChemfuel } : {}),
+    ...(safeBrokenMachines > 0 ? { brokenMachines: safeBrokenMachines } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -4531,6 +4783,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'research_focus',
   'send_gift',
   'call_allies',
+  'repair_machines',
+  'fabricate_component',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -4821,6 +5075,16 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Strictly validate repair_machines & fabricate_component (boolean true only; ignore false/malformed safely without throwing).
+  if (parsed.repair_machines === true) {
+    directives.repair_machines = true;
+    hasAny = true;
+  }
+  if (parsed.fabricate_component === true) {
+    directives.fabricate_component = true;
+    hasAny = true;
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -4972,6 +5236,8 @@ export async function requestCouncilAdvice(
     '"research_focus":"<techId from civ.tech.nextOptions>" (switch colony research only to an unlockable tech whose prerequisites are met), ' +
     '"send_gift":{"kind":"send_gift","factionId":"<non-pirate factionId>","resource":"silver|meal|medicine|steel|wood","qty":20} (only with safe post-gift reserves; never pirates; capped qty), ' +
     '"call_allies":{"kind":"call_allies","factionId":"<id from civ.alliedAidFactions>"} (only during an active non-withdrawing raid with goodwill>=65), ' +
+    '"repair_machines":true (only when civ.brokenMachines>0 and civ.components>=1; repairs 1 broken electric machine for 1 real Component), ' +
+    '"fabricate_component":true (only with powered Fabrication Bench and steel>=70 so >=60 Steel remains post-craft; spends 10 real Steel for 1 Component), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

@@ -293,6 +293,16 @@ const TILE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set([
   'ship_engine',
   'ship_ai_core',
   'ship_casket',
+  'stonecutter',
+  'machining_table',
+  'tool_cabinet',
+  'multi_analyzer',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
 ]);
 
 interface UiSettings {
@@ -1313,7 +1323,9 @@ export function App() {
   const inspectedStructure = inspectedTile?.structure ?? null;
   const isTileContextTarget = Boolean(
     inspectedTile &&
-      ((inspectedTile.structure && TILE_CONTEXT_STRUCTURES.has(inspectedTile.structure.type)) ||
+      ((inspectedTile.structure &&
+        (TILE_CONTEXT_STRUCTURES.has(inspectedTile.structure.type) ||
+          inspectedTile.structure.brokenDown === true)) ||
         (!inspectedTile.structure && inspectedTile.zone === 'stockpile'))
   );
   const movingTile = movingStructureFrom
@@ -3311,6 +3323,7 @@ export function App() {
                 ty={inspectedStructureTile.y}
                 compactLandscape={compactLandscape}
                 onClose={() => setInspectedStructureTile(null)}
+                onMutate={forceUiSync}
                 onOpenDepotLedger={() => {
                   sound.unlock();
                   sound.play('click');

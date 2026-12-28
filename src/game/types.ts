@@ -98,6 +98,12 @@ export type StructureType =
   | 'machining_table'
   | 'tool_cabinet'
   | 'multi_analyzer'
+  | 'butcher_table'
+  | 'nutrient_paste'
+  | 'brewery'
+  | 'hydroponics_basin'
+  | 'biofuel_refinery'
+  | 'fabrication_bench'
   | 'ship_reactor'
   | 'ship_beam'
   | 'ship_engine'
@@ -144,10 +150,11 @@ export type ResourceType =
   | 'medicine'
   | 'silver';
 
-export type ExtendedResourceType = ResourceType | 'component';
+export type ExtendedResourceType = ResourceType | 'component' | 'chemfuel';
 
 export type Resources = Record<ResourceType, number> & {
   component?: number;
+  chemfuel?: number;
 };
 
 export type ZoneType = 'none' | 'stockpile' | 'grow';
@@ -1210,6 +1217,8 @@ export interface GameState {
   activeQuest?: ActiveQuest | null;
   rallyUntil?: number;
   lastBreakdownAt?: number;
+  lastAleBrewAt?: number;
+  hydroponicsProgress?: number;
   gameTime: number;
   day: number;
   hour: number;
