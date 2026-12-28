@@ -23,7 +23,9 @@ import {
   boostWeaponOrder,
   hasWeaponCraftStation,
   HEIRLOOM_TIER_WEAPONS,
+  orderBlock,
   queueAutoHeirloomWeapon,
+  queueWeapon,
   selectAutoHeirloomWeapon,
   STARTER_WEAPON_TYPES,
   weaponQueue,
@@ -34,6 +36,10 @@ import {
   EXPERT_MANUAL_MIN_SKILL,
   listExpertManuals,
 } from './production/supplyLogistics15';
+import {
+  getArtisanContractInventoryCount,
+  getOpenArtisanContracts,
+} from './world/livingWorld';
 import type { GameState, Pawn, Tile, RoleType } from './types';
 
 type Tool=KitKind;
@@ -637,6 +643,94 @@ export function ensureAutoSupplyQuotas(
         manualsAuthored+=written.length;
         spareWood-=written.length*2;
         queued.push('manual:'+written[0].skill);
+      }
+    }
+  }
+
+  // 4. Wave 18 Track 3: Gentle Artisan Guild Contract bench priority (tools / bow)
+  //    ONLY when survival baseline (food, sheltered beds, armed defenders, power shield)
+  //    and raw material surplus (wood >= 55, steel >= 30) are comfortable — max 1 real paid order.
+  if(!weaponsOnly){
+    const guildContracts=getOpenArtisanContracts(s)
+      .filter(c=>c.itemKey==='tools' || c.itemKey==='bow')
+      .sort((a,b)=>a.expiresDay-b.expiresDay || a.id.localeCompare(b.id));
+    if(guildContracts.length>0){
+      const crew=s.pawns.filter(local);
+      const heads=crew.length;
+      const idx=getColonyIndex(s);
+      const wCov=countColonyWeaponCoverage(s);
+      const anyUnarmedAdult=crew.some(
+        p=>(p.age??18)>=18 && p.weapon==='fists' && !p.storedWeapon && !p.gearLocked
+      );
+      const survivalBaselineSecure=
+        heads>0 &&
+        idx.shelteredBeds>=heads &&
+        Math.floor(s.resources.meal)-mealHeld(s)>=heads*2 &&
+        wCov.unarmedAdults===0 &&
+        !anyUnarmedAdult;
+      const shield=computeWeaponForgeSteelShield(s);
+      const requiredSteelSurplus=Math.max(30,shield.baseReserve+shield.powerShield);
+
+      if(!survivalBaselineSecure){
+        skipped.push('guild_contract:survival_baseline');
+      } else if(spareWood<55 || spareSteel<requiredSteelSurplus){
+        skipped.push('guild_contract:surplus_or_power_shield');
+      } else {
+        for(const contract of guildContracts){
+          if(contract.itemKey==='tools'){
+            if(s.autoIndustry?.quotas?.tools?.paused){
+              skipped.push('guild_tools:paused');
+              continue;
+            }
+            const covered=
+              getArtisanContractInventoryCount(s,contract)+
+              countInTransitGoods(s,'tools')+
+              countQueuedWorkshopOutput(s,'tools');
+            if(covered>=contract.quantityRequired)continue;
+            const ws=workshop(s);
+            if(ws.orders.length>=6){skipped.push('guild_tools:queue_full');continue;}
+            if(ws.orders.some(o=>o.product==='tools' && o.autoQuota))continue;
+            const rWood=2;
+            const rSteel=4;
+            if(spareWood-rWood<Math.max(45,baseWoodReserve) || spareSteel-rSteel<Math.max(25,shield.powerShield)){
+              skipped.push('guild_tools:reserve');
+              continue;
+            }
+            if(!workshopIssue(s,'tools',ws) && placeBatch(s,'tools',{autoQuota:true})){
+              spareWood-=rWood;
+              spareSteel-=rSteel;
+              queued.push('guild_contract:tools');
+              break;
+            }
+          } else if(contract.itemKey==='bow'){
+            if(s.autoIndustry?.quotas?.weapons?.paused){
+              skipped.push('guild_bow:paused');
+              continue;
+            }
+            const wq=weaponQueue(s);
+            const inTransit=(s.stockDelivery?.items ?? []).filter(o=>o.weapon?.weapon==='bow').length;
+            const queuedBows=wq.filter(o=>o.weapon==='bow').length;
+            const covered=getArtisanContractInventoryCount(s,contract)+inTransit+queuedBows;
+            if(covered>=contract.quantityRequired)continue;
+            if(wq.length>=3){skipped.push('guild_bow:queue_full');continue;}
+            if(wq.some(o=>o.weapon==='bow' && o.autoQuota))continue;
+            const stations=hasWeaponCraftStation(s);
+            if(!stations.any){skipped.push('guild_bow:no_station');continue;}
+            const bowCost=WEAPONS.bow.craftCost;
+            const rWood=bowCost?.wood??22;
+            const rSteel=bowCost?.steel??0;
+            if(spareWood-rWood<Math.max(30,baseWoodReserve) || spareSteel-rSteel<Math.max(25,shield.powerShield)){
+              skipped.push('guild_bow:reserve');
+              continue;
+            }
+            if(!orderBlock(s,'bow') && queueWeapon(s,'bow',false,{autoQuota:true})){
+              spareWood-=rWood;
+              spareSteel-=rSteel;
+              queued.push('guild_contract:bow');
+              break;
+            }
+          }
+        }
       }
     }
   }

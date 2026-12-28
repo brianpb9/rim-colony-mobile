@@ -5,6 +5,7 @@ import { restJobLabel } from '../game/character/rest';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   BatteryCharging,
   CheckCircle2,
   Coins,
@@ -20,6 +21,8 @@ import {
   Shield,
   Smile,
   Sparkles,
+  TrendingDown,
+  TrendingUp,
   Users,
   Utensils,
   X,
@@ -47,8 +50,25 @@ import {
   triggerColonyRally,
   triggerStorytellerEvent,
 } from '../game/engine';
+import {
+  evaluateMarketOpportunitySummary,
+  type MarketCommoditySignal,
+} from '../game/production/supplyLogistics15';
 import { GameState, TechId } from '../game/types';
-import { getOfferEffectivePrice, bluntTrade } from '../game/world/livingWorld';
+import {
+  bluntTrade,
+  fulfillArtisanContract,
+  getArtisanContractInventoryCount,
+  getCommodityEffectiveQuotes,
+  getOfferEffectivePrice,
+  getOpenArtisanContracts,
+  getRegionalMarketModifiers,
+  REGIONAL_MARKET_COMMODITIES,
+  type ArtisanContractInventoryKind,
+  type ArtisanContractItemKey,
+  type RegionalMarketCommodity,
+  type RegionalMarketEventId,
+} from '../game/world/livingWorld';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
@@ -59,6 +79,272 @@ export interface ResearchTradeModalProps {
   onMutate: () => void;
   onOpenProfile?: (pawnId: string) => void;
   onJumpTo?: (x: number, y: number) => void;
+}
+
+export interface RegionalMarketDeltaPillView {
+  resource: RegionalMarketCommodity;
+  label: string;
+  shortLabel: string;
+  multiplier: number;
+  deltaPct: number;
+  pillText: string;
+  tone: 'boom' | 'glut' | 'steady';
+  buyUnitPrice: number;
+  sellUnitPrice: number;
+  spreadPct: number;
+  surplus: number;
+  signal: MarketCommoditySignal;
+}
+
+export interface ArtisanContractCardView {
+  id: string;
+  factionId: string;
+  factionName: string;
+  title: string;
+  inventoryKind: ArtisanContractInventoryKind;
+  itemKey: ArtisanContractItemKey;
+  itemLabel: string;
+  available: number;
+  required: number;
+  shortfall: number;
+  progressPct: number;
+  progressText: string;
+  ready: boolean;
+  canCraftNow: boolean;
+  silverPayout: number;
+  trustGain: number;
+  daysRemaining: number;
+  daysRemainingLabel: string;
+  actionLabel: string;
+  disabledReason: string | null;
+  recommendation: string;
+}
+
+export interface TradeMarketContractsViewModel {
+  day: number;
+  market: {
+    eventId: RegionalMarketEventId;
+    name: string;
+    bannerTitle: string;
+    headline: string;
+    season: string;
+    daysRemaining: number;
+    daysRemainingLabel: string;
+    highlightedCommodity: RegionalMarketCommodity;
+    highlightedDeltaPct: number;
+    effectiveMultipliers: Record<RegionalMarketCommodity, number>;
+    topBoom: RegionalMarketDeltaPillView | null;
+    topGlut: RegionalMarketDeltaPillView | null;
+    deltas: RegionalMarketDeltaPillView[];
+    allCommodities: RegionalMarketDeltaPillView[];
+    topAction: string;
+    summaryLine: string;
+  };
+  contracts: {
+    openCount: number;
+    readyCount: number;
+    items: ArtisanContractCardView[];
+    emptyHeadline: string;
+    emptyBody: string;
+  };
+}
+
+const REGIONAL_COMMODITY_META: Record<
+  RegionalMarketCommodity,
+  { label: string; shortLabel: string; bundle: number }
+> = {
+  wood: { label: 'Wood', shortLabel: 'Wood', bundle: 40 },
+  stone: { label: 'Stone', shortLabel: 'Stone', bundle: 30 },
+  steel: { label: 'Steel', shortLabel: 'Steel', bundle: 35 },
+  raw_food: { label: 'Raw Food', shortLabel: 'Raw', bundle: 10 },
+  meal: { label: 'Meals', shortLabel: 'Meals', bundle: 5 },
+  medicine: { label: 'Medicine', shortLabel: 'Meds', bundle: 4 },
+};
+
+/**
+ * Pure read-only view-model builder for the Trade tab's Regional Market Shift Banner
+ * and Artisan Guild Production Contracts panel. Performs ZERO mutations on `state`
+ * and safely handles sparse/legacy saves.
+ */
+export function buildTradeMarketContractsViewModel(state: GameState): TradeMarketContractsViewModel {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const safeState: GameState =
+    Array.isArray(state?.pawns) && state?.resources
+      ? state
+      : ({
+          ...(state ?? {}),
+          day,
+          pawns: Array.isArray(state?.pawns) ? state.pawns : [],
+          resources: state?.resources ?? {
+            wood: 0,
+            steel: 0,
+            stone: 0,
+            raw_food: 0,
+            meal: 0,
+            medicine: 0,
+            silver: 0,
+          },
+        } as GameState);
+
+  const regional = getRegionalMarketModifiers(safeState);
+  const opportunity = evaluateMarketOpportunitySummary(safeState);
+  const oppByResource = new Map(opportunity.commodities.map((c) => [c.resource, c]));
+
+  const allCommodities: RegionalMarketDeltaPillView[] = REGIONAL_MARKET_COMMODITIES.map((resource) => {
+    const meta = REGIONAL_COMMODITY_META[resource];
+    const quote = getCommodityEffectiveQuotes(
+      safeState,
+      resource,
+      meta.bundle,
+      regional.effectiveMultipliers
+    );
+    const opp = oppByResource.get(resource);
+    const deltaPct = Math.round((quote.multiplier - 1) * 100);
+    const tone: 'boom' | 'glut' | 'steady' =
+      deltaPct >= 3 ? 'boom' : deltaPct <= -3 ? 'glut' : 'steady';
+    const pillText =
+      deltaPct > 0
+        ? `${meta.label} +${deltaPct}%`
+        : deltaPct < 0
+          ? `${meta.label} ${deltaPct}%`
+          : `${meta.label} Steady`;
+
+    return {
+      resource,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      multiplier: quote.multiplier,
+      deltaPct,
+      pillText,
+      tone,
+      buyUnitPrice: quote.buyUnitPrice,
+      sellUnitPrice: quote.sellUnitPrice,
+      spreadPct: quote.spreadPct,
+      surplus: opp?.surplus ?? 0,
+      signal: opp?.signal ?? 'hold',
+    };
+  });
+
+  const deltas = allCommodities
+    .filter((item) => item.tone !== 'steady')
+    .sort(
+      (a, b) =>
+        Math.abs(b.deltaPct) - Math.abs(a.deltaPct) ||
+        b.deltaPct - a.deltaPct ||
+        a.resource.localeCompare(b.resource)
+    );
+
+  const topBoom =
+    allCommodities
+      .filter((item) => item.tone === 'boom')
+      .sort((a, b) => b.deltaPct - a.deltaPct || a.resource.localeCompare(b.resource))[0] ?? null;
+
+  const topGlut =
+    allCommodities
+      .filter((item) => item.tone === 'glut')
+      .sort((a, b) => a.deltaPct - b.deltaPct || a.resource.localeCompare(b.resource))[0] ?? null;
+
+  const campaignLocked = Boolean(safeState.gameOver || safeState.victory);
+  const oppByContractId = new Map(opportunity.openContracts.map((c) => [c.contractId, c]));
+  const openRaw = getOpenArtisanContracts(safeState);
+
+  const contractItems: ArtisanContractCardView[] = openRaw
+    .map((contract) => {
+      const available = getArtisanContractInventoryCount(safeState, contract);
+      const required = Math.max(1, contract.quantityRequired);
+      const shortfall = Math.max(0, required - available);
+      const ready = shortfall === 0 && !campaignLocked;
+      const progressPct = Math.min(100, Math.round((available / required) * 100));
+      const daysRemaining = Math.max(0, contract.expiresDay - day);
+      const daysRemainingLabel =
+        daysRemaining === 0 ? 'Expires today' : `${daysRemaining}d left`;
+      const opp = oppByContractId.get(contract.id);
+      const canCraftNow = !ready && Boolean(opp?.canCraftNow);
+      const actionLabel = campaignLocked
+        ? 'Campaign Ended'
+        : ready
+          ? 'Fulfill'
+          : `Need ${shortfall} more`;
+      const disabledReason = campaignLocked
+        ? 'Campaign has ended'
+        : ready
+          ? null
+          : `Need ${shortfall} more ${contract.itemLabel}`;
+      const recommendation =
+        opp?.recommendation ??
+        (ready
+          ? `Deliver ${required} ${contract.itemLabel} to ${contract.factionName} for ${contract.silverPayout} Silver (+${contract.trustGain} Trust).`
+          : `Gather ${shortfall} more ${contract.itemLabel} (${available}/${required}) for ${contract.factionName}.`);
+
+      return {
+        id: contract.id,
+        factionId: contract.factionId,
+        factionName: contract.factionName,
+        title: contract.title,
+        inventoryKind: contract.inventoryKind,
+        itemKey: contract.itemKey,
+        itemLabel: contract.itemLabel,
+        available,
+        required,
+        shortfall,
+        progressPct,
+        progressText: `${available} / ${required}`,
+        ready,
+        canCraftNow,
+        silverPayout: contract.silverPayout,
+        trustGain: contract.trustGain,
+        daysRemaining,
+        daysRemainingLabel,
+        actionLabel,
+        disabledReason,
+        recommendation,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.ready) - Number(a.ready) ||
+        Number(b.canCraftNow) - Number(a.canCraftNow) ||
+        b.silverPayout - a.silverPayout ||
+        a.daysRemaining - b.daysRemaining ||
+        a.id.localeCompare(b.id)
+    );
+
+  const readyCount = contractItems.filter((c) => c.ready).length;
+  const daysRemaining = regional.daysRemaining;
+  const daysRemainingLabel =
+    daysRemaining === 0
+      ? 'Shifts next dawn'
+      : `${daysRemaining}d remaining`;
+
+  return {
+    day,
+    market: {
+      eventId: regional.eventId,
+      name: regional.name,
+      bannerTitle: `Regional Market: ${regional.name}`,
+      headline: regional.headline,
+      season: regional.season,
+      daysRemaining,
+      daysRemainingLabel,
+      highlightedCommodity: regional.highlightedCommodity,
+      highlightedDeltaPct: regional.highlightedDeltaPct,
+      effectiveMultipliers: { ...regional.effectiveMultipliers },
+      topBoom,
+      topGlut,
+      deltas,
+      allCommodities,
+      topAction: opportunity.topAction,
+      summaryLine: opportunity.summaryLine,
+    },
+    contracts: {
+      openCount: contractItems.length,
+      readyCount,
+      items: contractItems,
+      emptyHeadline: 'No open Artisan Guild contracts right now.',
+      emptyBody:
+        'Friendly neighboring factions post new production commissions from Day 3 onward.',
+    },
+  };
 }
 
 type ModalTab = 'research' | 'trade' | 'overview';
@@ -83,10 +369,16 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   onJumpTo,
 }) => {
   const [tab, setTab] = useState<ModalTab>(initialTab);
+  const [contractTick, setContractTick] = useState(0);
+  const [contractFeedback, setContractFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  // Triggered whenever local contract actions run; view-model is strictly read-only on `state`.
+  void contractTick;
+  const tradeMarketVm = buildTradeMarketContractsViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -199,6 +491,29 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     onMutate();
   };
 
+  const handleFulfillArtisanContract = (contract: ArtisanContractCardView) => {
+    const res = fulfillArtisanContract(state, contract.id);
+    if (res.ok) {
+      setContractFeedback({
+        ok: true,
+        text: `Delivered ${res.quantityDeducted} ${contract.itemLabel} to ${contract.factionName} (+${res.silverPaid} Silver, +${res.trustGain} Trust).`,
+      });
+      setContractTick((t) => t + 1);
+      onMutate();
+      return;
+    }
+    const reasonText =
+      res.reason === 'insufficient_inventory'
+        ? `Need ${Math.max(0, (res.requiredQuantity ?? contract.required) - (res.availableQuantity ?? contract.available))} more ${contract.itemLabel}.`
+        : res.reason === 'already_completed'
+          ? 'This contract has already been fulfilled.'
+          : res.reason === 'contract_expired'
+            ? 'This contract has expired.'
+            : 'Contract is no longer available.';
+    setContractFeedback({ ok: false, text: reasonText });
+    setContractTick((t) => t + 1);
+  };
+
   return (
     <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
       <div className="w-full max-w-4xl rf-modal-panel flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
@@ -256,8 +571,14 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
           >
             <Coins className="w-4 h-4 shrink-0" />
             <span>Trade</span>
-            {state.trader.available && (
-              <span className="w-2.5 h-2.5 rounded-full bg-[#71BD88] shrink-0" />
+            {tradeMarketVm.contracts.readyCount > 0 ? (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-[#71BD88] text-[#11191C] rf-nums leading-none shrink-0">
+                {tradeMarketVm.contracts.readyCount}
+              </span>
+            ) : (
+              state.trader.available && (
+                <span className="w-2.5 h-2.5 rounded-full bg-[#71BD88] shrink-0" />
+              )
             )}
           </button>
 
@@ -527,6 +848,246 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                 </div>
               </div>
 
+              {/* Regional Market Shift Banner */}
+              <section
+                data-testid="regional-market-banner"
+                className="rim-panel rounded-2xl p-3.5 space-y-2.5 border border-[#E8AD55]/35"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-[#26363B] border border-[#E8AD55]/45 flex items-center justify-center shrink-0 mt-0.5">
+                      {tradeMarketVm.market.topBoom ? (
+                        <TrendingUp className="w-4 h-4 text-[#71BD88]" />
+                      ) : tradeMarketVm.market.topGlut ? (
+                        <TrendingDown className="w-4 h-4 text-[#65B5CE]" />
+                      ) : (
+                        <Coins className="w-4 h-4 text-[#E8AD55]" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#E8AD55]">
+                        Regional Market Cycle
+                      </div>
+                      <h4 className="rim-display text-base font-bold text-[#F1EDE2] leading-snug break-words">
+                        {tradeMarketVm.market.name}
+                      </h4>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#26363B] border border-[#AEC0C1]/25 text-[#AEC0C1] capitalize">
+                      {tradeMarketVm.market.season}
+                    </span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#11191C] border border-[#E8AD55]/35 text-[#E8AD55] rf-nums">
+                      {tradeMarketVm.market.daysRemainingLabel}
+                    </span>
+                  </div>
+                </div>
+
+                <p className="text-xs text-[#F1EDE2] leading-snug break-words">
+                  {tradeMarketVm.market.headline}
+                </p>
+
+                <div
+                  data-testid="regional-market-deltas"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {tradeMarketVm.market.deltas.length > 0 ? (
+                    tradeMarketVm.market.deltas.map((pill) => (
+                      <span
+                        key={pill.resource}
+                        data-testid={`market-delta-${pill.resource}`}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold rf-nums whitespace-nowrap ${
+                          pill.tone === 'boom'
+                            ? 'bg-[#172B22] border-[#71BD88]/50 text-[#71BD88]'
+                            : 'bg-[#162730] border-[#65B5CE]/50 text-[#65B5CE]'
+                        }`}
+                      >
+                        {pill.tone === 'boom' ? (
+                          <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <TrendingDown className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span>{pill.pillText}</span>
+                      </span>
+                    ))
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border bg-[#1B262B] border-[#AEC0C1]/25 text-[#AEC0C1] text-[11px] font-bold">
+                      Steady frontier prices across all commodities
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#11191C]/75 border border-[#AEC0C1]/18 px-2.5 py-2 text-xs text-[#AEC0C1] flex items-start gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#E8AD55] shrink-0 mt-0.5" />
+                  <span className="min-w-0 break-words">
+                    <strong className="text-[#F1EDE2]">Trade Tip:</strong>{' '}
+                    {tradeMarketVm.market.topAction}
+                  </span>
+                </div>
+              </section>
+
+              {/* Artisan Guild Production Contracts */}
+              <section
+                data-testid="artisan-contracts-panel"
+                className="rim-panel rounded-2xl p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Award className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <h4 className="rim-display text-base font-bold text-[#F1EDE2]">
+                      Artisan Guild Contracts
+                    </h4>
+                  </div>
+                  <span
+                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border rf-nums shrink-0 ${
+                      tradeMarketVm.contracts.readyCount > 0
+                        ? 'bg-[#172B22] border-[#71BD88]/55 text-[#71BD88]'
+                        : 'bg-[#26363B] border-[#AEC0C1]/25 text-[#AEC0C1]'
+                    }`}
+                  >
+                    {tradeMarketVm.contracts.readyCount > 0
+                      ? `${tradeMarketVm.contracts.readyCount} Ready / ${tradeMarketVm.contracts.openCount} Open`
+                      : `${tradeMarketVm.contracts.openCount} Open`}
+                  </span>
+                </div>
+
+                {contractFeedback && (
+                  <div
+                    role="status"
+                    data-testid="artisan-contract-feedback"
+                    className={`rounded-xl border p-2.5 flex items-center justify-between gap-2 ${
+                      contractFeedback.ok
+                        ? 'bg-[#172821] border-[#71BD88]/55 text-[#F1EDE2]'
+                        : 'bg-[#2A201E] border-[#E56358]/55 text-[#F1EDE2]'
+                    }`}
+                  >
+                    <span className="text-xs font-semibold min-w-0 break-words">
+                      {contractFeedback.text}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setContractFeedback(null)}
+                      className="min-h-[44px] px-3 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                {tradeMarketVm.contracts.items.length === 0 ? (
+                  <div
+                    data-testid="artisan-contracts-empty"
+                    className="rounded-xl bg-[#162024] border border-[#AEC0C1]/18 p-3 space-y-1"
+                  >
+                    <div className="text-xs font-bold text-[#F1EDE2]">
+                      {tradeMarketVm.contracts.emptyHeadline}
+                    </div>
+                    <p className="text-[11px] text-[#AEC0C1] leading-snug">
+                      {tradeMarketVm.contracts.emptyBody}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {tradeMarketVm.contracts.items.map((contract) => (
+                      <div
+                        key={contract.id}
+                        data-testid={`artisan-contract-${contract.id}`}
+                        className={`rounded-2xl border p-3 flex flex-col justify-between gap-2.5 min-w-0 ${
+                          contract.ready
+                            ? 'bg-[#172821]/90 border-[#71BD88]/55'
+                            : 'bg-[#162024]/90 border-[#AEC0C1]/20'
+                        }`}
+                      >
+                        <div className="space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#E8AD55] truncate">
+                                {contract.factionName}
+                              </div>
+                              <h5 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] leading-snug break-words">
+                                {contract.title}
+                              </h5>
+                            </div>
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#11191C] border border-[#AEC0C1]/25 text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
+                              {contract.daysRemainingLabel}
+                            </span>
+                          </div>
+
+                          {/* Real Stock Progress */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-xs rf-nums">
+                              <span className="inline-flex items-center gap-1.5 min-w-0 text-[#F1EDE2] font-semibold">
+                                {contract.inventoryKind === 'resource' ? (
+                                  <ResourceIcon
+                                    type={contract.itemKey as RegionalMarketCommodity}
+                                    className="w-3.5 h-3.5 shrink-0"
+                                  />
+                                ) : (
+                                  <Package className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                                )}
+                                <span className="truncate">{contract.itemLabel}</span>
+                              </span>
+                              <span
+                                className={`font-bold shrink-0 ${
+                                  contract.ready ? 'text-[#71BD88]' : 'text-[#F1EDE2]'
+                                }`}
+                              >
+                                {contract.progressText}
+                              </span>
+                            </div>
+                            <div className="w-full h-2 rounded-full bg-[#11191C] border border-[#AEC0C1]/20 overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all"
+                                style={{
+                                  width: `${contract.progressPct}%`,
+                                  backgroundColor: contract.ready ? '#71BD88' : '#E8AD55',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Reward & Craftability Pills */}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#172B22] border border-[#71BD88]/45 text-[#71BD88]">
+                              +{contract.silverPayout} Silver
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#162730] border border-[#65B5CE]/45 text-[#65B5CE]">
+                              +{contract.trustGain} Trust
+                            </span>
+                            {contract.canCraftNow && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#2B2418] border border-[#E8AD55]/45 text-[#E8AD55]">
+                                Craftable Now
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={!contract.ready}
+                          data-testid={`artisan-contract-fulfill-${contract.id}`}
+                          aria-label={
+                            contract.ready
+                              ? `Fulfill ${contract.title} for ${contract.silverPayout} Silver`
+                              : `${contract.title}: ${contract.disabledReason ?? contract.actionLabel}`
+                          }
+                          onClick={() => handleFulfillArtisanContract(contract)}
+                          className={`w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-extrabold transition flex items-center justify-center gap-1.5 ${
+                            contract.ready
+                              ? 'rim-btn-brass'
+                              : 'bg-slate-800/80 text-slate-300 border border-slate-600/70 cursor-not-allowed'
+                          }`}
+                        >
+                          {contract.ready && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                          <span>{contract.actionLabel}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               {/* Active Orbital Trade Quest */}
               {state.activeQuest && (
                 <div className="rounded-2xl bg-[#27241C] border border-[#E8AD55]/65 p-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -620,7 +1181,12 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   else if (!colonyHasEnough)
                     disabledReason = `Need ${giveAmount} ${RESOURCE_META[offer.give.type].shortLabel}`;
 
-                  const marketMult = state.marketMultipliers?.[offer.resource] ?? 1;
+                  const marketMult =
+                    state.marketMultipliers?.[offer.resource] ??
+                    tradeMarketVm.market.effectiveMultipliers[
+                      offer.resource as RegionalMarketCommodity
+                    ] ??
+                    1;
                   const marketPct = Math.round((marketMult - 1) * 100);
 
                   return (

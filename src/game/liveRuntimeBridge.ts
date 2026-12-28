@@ -5,7 +5,8 @@ import {
   type SettlementTierId,
 } from './ai/civicSystems14';
 import { computeColonyForecast, type ColdRiskLevel } from './ai/colonyForecast';
-import { emitLiving } from './ai/living';
+import { emitLiving, handsFreeActive } from './ai/living';
+import { weaponQueue } from './ai/weaponOrders';
 import { isAtCamp } from './character/journey';
 import { getColonyIndex, isTileEnclosed } from './colonyIndex';
 import {
@@ -86,6 +87,15 @@ import {
   stepLodgingGuestsDay,
   type GeopoliticsLegacy17State,
 } from './world/geopoliticsLegacy17';
+import {
+  fulfillArtisanContract,
+  getArtisanContractInventoryCount,
+  getOpenArtisanContracts,
+  getRegionalMarketModifiers,
+  stepArtisanContractsDay,
+  stepRegionalMarketCycle,
+  type ArtisanContractItemKey,
+} from './world/livingWorld';
 import { computeCellarShelfLife } from './world/pantryCare';
 import {
   evaluateOldCityPowerAid,
@@ -214,9 +224,27 @@ type BridgeAugmentedState = GameState & {
   transportOrbit17?: TransportAndOrbit17State;
 };
 
+export interface AutopilotGuildContractResult {
+  fulfilled: boolean;
+  reason:
+    | 'fulfilled'
+    | 'not_hands_free'
+    | 'too_early'
+    | 'already_fulfilled_today'
+    | 'emergency'
+    | 'no_eligible_contract'
+    | 'game_ended';
+  contractId?: string;
+  itemKey?: ArtisanContractItemKey;
+  quantityDeducted: number;
+  silverPaid: number;
+  trustGain: number;
+}
+
 interface BridgeRuntimeClock {
   lastCoarseSim: number;
   lastDailyBoundaryDay: number;
+  lastAutoContractDay: number;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
   deerBushObservedKey: string;
@@ -268,6 +296,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
   const clock: BridgeRuntimeClock = {
     lastCoarseSim: -Infinity,
     lastDailyBoundaryDay: 0,
+    lastAutoContractDay: 0,
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
     deerBushObservedKey: '',
@@ -1361,6 +1390,222 @@ function stepGeopoliticsTacticalAndEndingsLive(
 }
 
 // ============================================================================
+// Wave 18 Track 3: Regional Market Sync & Autopilot Surplus Guild Contracts
+// ============================================================================
+
+function hasActiveColonyEmergency(s: GameState, campCrew: Pawn[]): boolean {
+  if (campCrew.length === 0) return true;
+  if (s.defense || s.pendingRaidNegotiation) return true;
+  if (
+    s.pawns.some(
+      (p) =>
+        !p.dead &&
+        isAtCamp(p) &&
+        (p.faction === 'raider' || p.faction === 'animal') &&
+        !p.downed &&
+        !p.fleeing
+    )
+  ) {
+    return true;
+  }
+  const idx = getColonyIndex(s);
+  if (
+    idx.fireTiles.length > 0 ||
+    s.tiles.some((row) => row.some((t) => (t.fire ?? 0) > 0.05))
+  ) {
+    return true;
+  }
+  if (
+    campCrew.some(
+      (p) => p.downed || p.bleeding > 0.01 || p.food < 22 || p.hp < 35
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Ensures Wave 17 Regional Supply/Demand Market & Artisan Guild Contracts are initialized
+ * and current on daily rollover without ever double-stepping when `stepLivingWorldDay`
+ * already stepped them on the same day.
+ */
+function ensureRegionalMarketAndContractsCurrent(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (!s.regionalMarket || day >= s.regionalMarket.expiresDay) {
+    stepRegionalMarketCycle(s);
+  }
+
+  const contracts = s.artisanContracts;
+  const hasExpiredOpen =
+    Array.isArray(contracts) &&
+    contracts.some((c) => c.status === 'open' && day > c.expiresDay);
+  const openCount = Array.isArray(contracts)
+    ? contracts.filter((c) => c.status === 'open' && day <= c.expiresDay).length
+    : 0;
+  const lastIssued = Array.isArray(contracts)
+    ? contracts.reduce((m, c) => Math.max(m, c.issuedDay ?? 0), 0)
+    : 0;
+
+  if (
+    !Array.isArray(contracts) ||
+    hasExpiredOpen ||
+    (day >= 3 && openCount < 2 && (lastIssued === 0 || day - lastIssued >= 5))
+  ) {
+    stepArtisanContractsDay(s);
+  }
+}
+
+/**
+ * Autopilot Surplus Artisan Guild Contract fulfillment (Wave 18 Track 3):
+ * Runs on daily rollover ONLY when hands-free Autopilot is active, Day >= 4,
+ * ZERO active emergencies exist, and colony retains safe post-delivery survival buffers
+ * (`meals - reqMeals >= pop * 4 + 4`, `wood - reqWood >= 45`, `steel - reqSteel >= 25`,
+ * `medicine - reqMed >= 3`). Fulfills at most 1 contract per day via atomic
+ * `fulfillArtisanContract` (real inventory deduction, fair Silver + faction trust,
+ * crisp English `campNews` entry, zero freebies).
+ */
+export function stepAutopilotGuildContracts(s: GameState): AutopilotGuildContractResult {
+  if (!s || s.gameOver || s.victory) {
+    return {
+      fulfilled: false,
+      reason: 'game_ended',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+  if (!handsFreeActive(s)) {
+    return {
+      fulfilled: false,
+      reason: 'not_hands_free',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < 4) {
+    return {
+      fulfilled: false,
+      reason: 'too_early',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  const clock = getOrCreateClock(s);
+  if (clock.lastAutoContractDay >= day) {
+    return {
+      fulfilled: false,
+      reason: 'already_fulfilled_today',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  if (hasActiveColonyEmergency(s, campCrew)) {
+    return {
+      fulfilled: false,
+      reason: 'emergency',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  const open = getOpenArtisanContracts(s);
+  if (open.length === 0) {
+    return {
+      fulfilled: false,
+      reason: 'no_eligible_contract',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  const pop = Math.max(1, campCrew.length);
+  const mealsNow = Math.floor(s.resources.meal ?? 0);
+  const woodNow = Math.floor(s.resources.wood ?? 0);
+  const steelNow = Math.floor(s.resources.steel ?? 0);
+  const medNow = Math.floor(s.resources.medicine ?? 0);
+
+  const hasPendingWeaponOrders = weaponQueue(s).length > 0;
+  const eligible = open
+    .filter((c) => {
+      if (getArtisanContractInventoryCount(s, c) < c.quantityRequired) return false;
+      const reqMeals = c.inventoryKind === 'resource' && c.itemKey === 'meal' ? c.quantityRequired : 0;
+      const reqWood = c.inventoryKind === 'resource' && c.itemKey === 'wood' ? c.quantityRequired : 0;
+      const reqSteel = c.inventoryKind === 'resource' && c.itemKey === 'steel' ? c.quantityRequired : 0;
+      const reqMed = c.inventoryKind === 'resource' && c.itemKey === 'medicine' ? c.quantityRequired : 0;
+      if (hasPendingWeaponOrders && (reqSteel > 0 || reqWood > 0)) return false;
+      return (
+        mealsNow - reqMeals >= pop * 4 + 4 &&
+        woodNow - reqWood >= 45 &&
+        steelNow - reqSteel >= 25 &&
+        medNow - reqMed >= 3
+      );
+    })
+    .sort(
+      (a, b) =>
+        a.expiresDay - b.expiresDay ||
+        b.silverPayout - a.silverPayout ||
+        a.id.localeCompare(b.id)
+    );
+
+  const chosen = eligible[0];
+  if (!chosen) {
+    return {
+      fulfilled: false,
+      reason: 'no_eligible_contract',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  const res = fulfillArtisanContract(s, chosen.id);
+  if (!res.ok) {
+    return {
+      fulfilled: false,
+      reason: 'no_eligible_contract',
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  clock.lastAutoContractDay = day;
+  const speaker = campCrew[0];
+  if (speaker) {
+    announce(s, {
+      actor: speaker,
+      category: 'market',
+      title: 'Guild Contract Fulfilled',
+      text: `Shipped ${res.quantityDeducted} ${chosen.itemLabel.toLowerCase()} to ${chosen.factionName} for +${res.silverPaid} Silver and +${res.trustGain} Trust.`,
+      plan: `guild_contract_${chosen.id}`,
+    });
+    if (s.campNews && s.campNews.entries.length > 6) {
+      s.campNews.entries.length = 6;
+    }
+  }
+
+  return {
+    fulfilled: true,
+    reason: 'fulfilled',
+    contractId: chosen.id,
+    itemKey: chosen.itemKey,
+    quantityDeducted: res.quantityDeducted,
+    silverPaid: res.silverPaid,
+    trustGain: res.trustGain,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -1402,7 +1647,13 @@ export function stepLiveRuntimeBridge(s: GameState): void {
   // 4. World history, flank raid memory, lodging guests, distant cities & ending readiness
   stepGeopoliticsTacticalAndEndingsLive(s, clock, dailyDue);
 
-  // 5. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
+  // 5. Daily regional market & artisan guild contract sync + Autopilot surplus fulfillment
+  if (dailyDue) {
+    ensureRegionalMarketAndContractsCurrent(s);
+    stepAutopilotGuildContracts(s);
+  }
+
+  // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
   stepStoryletDirector18(s);
 
@@ -1610,10 +1861,29 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
       `Family Heirloom: "${latestHeirloom.itemName}" (${latestHeirloom.houseName}).`
     );
   }
+  const openContracts = getOpenArtisanContracts(s);
+  const readyContract = openContracts.find(
+    (c) => getArtisanContractInventoryCount(s, c) >= c.quantityRequired
+  );
+  const contractReadyHighlight = readyContract
+    ? `Guild Contract Ready: ${readyContract.quantityRequired} ${readyContract.itemLabel} for ${readyContract.factionName} (+${readyContract.silverPayout} Silver).`
+    : null;
+  const marketView = s.regionalMarket ? getRegionalMarketModifiers(s) : null;
+  const marketHighlight = marketView
+    ? `Regional Market: ${marketView.name} (${marketView.highlightedCommodity.replace(/_/g, ' ')} ${marketView.highlightedDeltaPct >= 0 ? '+' : ''}${marketView.highlightedDeltaPct}%).`
+    : null;
+  if (contractReadyHighlight && highlights.length < 6) {
+    highlights.push(contractReadyHighlight);
+  } else if (marketHighlight && highlights.length < 6) {
+    highlights.push(marketHighlight);
+  }
   const newsBudget = Math.max(1, 4 - highlights.length);
   for (const entry of (s.campNews?.entries ?? []).slice(0, newsBudget)) {
     if (highlights.length >= 6) break;
     highlights.push(`${entry.title}: ${entry.text}`);
+  }
+  if (contractReadyHighlight && marketHighlight && highlights.length < 6) {
+    highlights.push(marketHighlight);
   }
   const sariArc = eb?.sariArcs[0];
   if (sariArc && sariArc.chronicle.length > 0 && highlights.length < 6) {

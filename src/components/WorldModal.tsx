@@ -72,10 +72,16 @@ import {
   createWorldNodes,
   ensureEchoStockpile,
   findEchoForNode,
+  getArtisanContractInventoryCount,
   getExpeditionBriefingSummary,
   getExpeditionTravelEstimate,
   getNextBiome,
+  getOpenArtisanContracts,
+  getRegionalMarketModifiers,
   isRangedWeapon,
+  REGIONAL_MARKET_COMMODITIES,
+  type RegionalMarketCommodity,
+  type RegionalMarketEventId,
 } from '../game/world/livingWorld';
 import {
   ensureWorldCalendar,
@@ -2300,6 +2306,120 @@ export function buildAutoScoutingHudSummary(state: GameState): AutoScoutingHudSu
   };
 }
 
+export interface WorldTradePulseDelta {
+  resource: RegionalMarketCommodity;
+  label: string;
+  deltaPct: number;
+  pillText: string;
+}
+
+export interface WorldTradePulseSummary {
+  day: number;
+  eventId: RegionalMarketEventId;
+  eventName: string;
+  headline: string;
+  daysRemaining: number;
+  daysRemainingLabel: string;
+  topBoom: WorldTradePulseDelta | null;
+  topGlut: WorldTradePulseDelta | null;
+  effectiveMultipliers: Record<RegionalMarketCommodity, number>;
+  openContractsCount: number;
+  readyContractsCount: number;
+  contractsBadgeText: string;
+}
+
+const WORLD_TRADE_PULSE_LABELS: Record<RegionalMarketCommodity, string> = {
+  wood: 'Wood',
+  stone: 'Stone',
+  steel: 'Steel',
+  raw_food: 'Raw Food',
+  meal: 'Meals',
+  medicine: 'Medicine',
+};
+
+/**
+ * Pure read-only view-model builder for the WorldModal Frontier Trade Pulse strip.
+ * Performs ZERO mutations on `state` and safely handles sparse/legacy saves.
+ */
+export function buildWorldTradePulseSummary(state: GameState): WorldTradePulseSummary {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const safeState: GameState =
+    Array.isArray(state?.pawns) && state?.resources
+      ? state
+      : ({
+          ...(state ?? {}),
+          day,
+          pawns: Array.isArray(state?.pawns) ? state.pawns : [],
+          resources: state?.resources ?? {
+            wood: 0,
+            steel: 0,
+            stone: 0,
+            raw_food: 0,
+            meal: 0,
+            medicine: 0,
+            silver: 0,
+          },
+        } as GameState);
+
+  const regional = getRegionalMarketModifiers(safeState);
+  const deltas: WorldTradePulseDelta[] = REGIONAL_MARKET_COMMODITIES.map((resource) => {
+    const mult = regional.effectiveMultipliers[resource] ?? 1;
+    const deltaPct = Math.round((mult - 1) * 100);
+    const label = WORLD_TRADE_PULSE_LABELS[resource];
+    const pillText =
+      deltaPct > 0
+        ? `${label} +${deltaPct}%`
+        : deltaPct < 0
+          ? `${label} ${deltaPct}%`
+          : `${label} Steady`;
+    return { resource, label, deltaPct, pillText };
+  });
+
+  const topBoom =
+    deltas
+      .filter((d) => d.deltaPct >= 3)
+      .sort((a, b) => b.deltaPct - a.deltaPct || a.resource.localeCompare(b.resource))[0] ?? null;
+
+  const topGlut =
+    deltas
+      .filter((d) => d.deltaPct <= -3)
+      .sort((a, b) => a.deltaPct - b.deltaPct || a.resource.localeCompare(b.resource))[0] ?? null;
+
+  const openContracts = getOpenArtisanContracts(safeState);
+  const campaignLocked = Boolean(safeState.gameOver || safeState.victory);
+  const readyContractsCount = campaignLocked
+    ? 0
+    : openContracts.filter(
+        (c) => getArtisanContractInventoryCount(safeState, c) >= Math.max(1, c.quantityRequired)
+      ).length;
+  const openContractsCount = openContracts.length;
+  const contractsBadgeText =
+    readyContractsCount > 0
+      ? `${readyContractsCount} Artisan Ready (${openContractsCount} Open)`
+      : openContractsCount > 0
+        ? `${openContractsCount} Artisan Open`
+        : 'No Artisan Contracts';
+
+  const daysRemaining = regional.daysRemaining;
+  const daysRemainingLabel =
+    daysRemaining === 0 ? 'Shifts next dawn' : `${daysRemaining}d remaining`;
+
+  return {
+    day,
+    eventId: regional.eventId,
+    eventName: regional.name,
+    headline: regional.headline,
+    daysRemaining,
+    daysRemainingLabel,
+    topBoom,
+    topGlut,
+    effectiveMultipliers: { ...regional.effectiveMultipliers },
+    openContractsCount,
+    readyContractsCount,
+    contractsBadgeText,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'map',
@@ -2364,6 +2484,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const dilemmaExpeditions = activeExpeditions.filter((e) => e.status === 'dilemma');
   const mysteryChainsSummary = buildMysteryChainsSummary(state);
   const autoScoutingSummary = buildAutoScoutingHudSummary(state);
+  const worldTradePulse = buildWorldTradePulseSummary(state);
 
   const focusMysteryNode = (nodeId: string | null) => {
     if (!nodeId) return;
@@ -4047,6 +4168,68 @@ export const WorldModal: React.FC<WorldModalProps> = ({
           {/* ============================================================== */}
           {tab === 'factions' && (
             <div className="space-y-3">
+              {/* Frontier Trade Pulse Strip */}
+              <section
+                data-testid="world-trade-pulse"
+                className="rim-panel rounded-2xl p-3 space-y-2 border border-[#E8AD55]/35"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#E8AD55]">
+                      Frontier Trade Pulse
+                    </span>
+                    <span className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                      {worldTradePulse.eventName}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#11191C] border border-[#AEC0C1]/25 text-[#AEC0C1] rf-nums shrink-0">
+                    {worldTradePulse.daysRemainingLabel}
+                  </span>
+                </div>
+
+                <p className="text-xs text-[#AEC0C1] leading-snug break-words">
+                  {worldTradePulse.headline}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {worldTradePulse.topBoom && (
+                    <span
+                      data-testid="world-trade-pulse-boom"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#172B22] border border-[#71BD88]/50 text-[#71BD88] text-[11px] font-bold rf-nums whitespace-nowrap"
+                    >
+                      <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+                      <span>Boom: {worldTradePulse.topBoom.pillText}</span>
+                    </span>
+                  )}
+                  {worldTradePulse.topGlut && (
+                    <span
+                      data-testid="world-trade-pulse-glut"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#162730] border border-[#65B5CE]/50 text-[#65B5CE] text-[11px] font-bold rf-nums whitespace-nowrap"
+                    >
+                      <TrendingDown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Glut: {worldTradePulse.topGlut.pillText}</span>
+                    </span>
+                  )}
+                  {!worldTradePulse.topBoom && !worldTradePulse.topGlut && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1B262B] border border-[#AEC0C1]/25 text-[#AEC0C1] text-[11px] font-bold whitespace-nowrap">
+                      Steady Frontier Prices
+                    </span>
+                  )}
+                  <span
+                    data-testid="world-trade-pulse-contracts"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold rf-nums whitespace-nowrap ${
+                      worldTradePulse.readyContractsCount > 0
+                        ? 'bg-[#172B22] border-[#71BD88]/55 text-[#71BD88]'
+                        : 'bg-[#26363B] border-[#AEC0C1]/25 text-[#F1EDE2]'
+                    }`}
+                  >
+                    <ScrollText className="w-3.5 h-3.5 shrink-0" />
+                    <span>{worldTradePulse.contractsBadgeText}</span>
+                  </span>
+                </div>
+              </section>
+
               {/* Regional Supply & Demand Market Trends */}
               <div className="rim-panel rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -4061,7 +4244,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                   {MARKET_RESOURCES.map((res) => {
-                    const mult = state.marketMultipliers?.[res] ?? 1;
+                    const mult =
+                      state.marketMultipliers?.[res] ??
+                      worldTradePulse.effectiveMultipliers[res] ??
+                      1;
                     const pct = Math.round((mult - 1) * 100);
                     const meta = RESOURCE_META[res];
                     const isUp = pct > 2;

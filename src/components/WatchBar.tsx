@@ -1,7 +1,7 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
@@ -13,6 +13,7 @@ import {
   type PrioritizedMapEvent,
   type SceneCueCandidate,
 } from '../game/platform/uxAndContent18';
+import { evaluateMarketOpportunitySummary } from '../game/production/supplyLogistics15';
 import { getStoryletDirectorSummary, type StoryletRecord } from '../game/story/storyletDirector18';
 import { BattleScalesBar, hasActiveRaidForBattleScales } from './BattleScalesBar';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
@@ -177,6 +178,18 @@ export interface WatchDistrictChip {
   focusTarget: string | null;
 }
 
+export interface WatchTradePulseItem {
+  kind: 'contract_ready' | 'market_boom';
+  label: string;
+  detail: string;
+  readyContractCount: number;
+  topContractId: string | null;
+  topContractPayout: number;
+  marketEventName: string;
+  boomCommodityLabel: string | null;
+  boomDeltaPct: number;
+}
+
 export interface WatchBarViewModel {
   spotlight: WatchSpotlightItem | null;
   suppressedCalloutCount: number;
@@ -185,6 +198,7 @@ export interface WatchBarViewModel {
   crisisBannerText: string | null;
   councilTicker: WatchCouncilTickerItem | null;
   districts: WatchDistrictChip[];
+  tradePulse: WatchTradePulseItem | null;
   pendingStorylet: StoryletRecord | null;
   pendingMortalChoice: MortalChoiceRecord | null;
   calmVarietyUsed: boolean;
@@ -607,9 +621,18 @@ export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSu
     }));
 
   const livingColonists = (state.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const latestActiveTerm =
+    Array.isArray(state.mayorHistory) && state.mayorHistory.length > 0
+      ? state.mayorHistory[state.mayorHistory.length - 1]
+      : undefined;
+  const termLeader =
+    latestActiveTerm && !latestActiveTerm.ended && !latestActiveTerm.diedDay
+      ? livingColonists.find((p) => p.id === latestActiveTerm.pawnId)
+      : undefined;
   const leaderPawn =
     (state.mayorId ? livingColonists.find((p) => p.id === state.mayorId) : undefined) ??
-    livingColonists.find((p) => p.isMayor === true);
+    livingColonists.find((p) => p.isMayor === true) ??
+    termLeader;
   const electedLeader: WatchElectedLeader | null = leaderPawn
     ? {
         id: leaderPawn.id,
@@ -639,6 +662,94 @@ export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSu
     electedLeader,
     enclosedRoomCount,
   };
+}
+
+/**
+ * Pure read-only Frontier Trade Pulse selector for WatchBar.
+ * Surfaces a compact pill during calm non-raid moments when either:
+ * 1) an Artisan Guild Contract is ready to fulfill from colony stock, OR
+ * 2) a major Regional Market Boom (+20% or higher) is active.
+ * Returns `null` during raids, crises, or normal steady/glut market periods.
+ */
+export function buildWatchTradePulse(state: GameState): WatchTradePulseItem | null {
+  if (!state || state.gameOver || state.victory) return null;
+  if (state.pendingRaidNegotiation || state.defense) return null;
+
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+  const hasActiveHostile = pawns.some(
+    (p) =>
+      (p.faction === 'raider' || p.faction === 'animal') &&
+      !p.dead &&
+      !p.downed &&
+      !p.fleeing &&
+      isAtCamp(p)
+  );
+  if (hasActiveHostile) return null;
+
+  const hasFire = getColonyIndex(state).fireTiles.length > 0;
+  if (hasFire) return null;
+
+  const foodEmpty = (state.resources?.meal ?? 0) < 1 && (state.resources?.raw_food ?? 0) < 1;
+  if (foodEmpty) return null;
+
+  const recentDangerAlert = (state.alerts ?? []).some(
+    (a) => a.severity === 'danger' && state.gameTime - a.createdAt < 7
+  );
+  if (recentDangerAlert) return null;
+
+  const summary = evaluateMarketOpportunitySummary(state);
+  const readyContracts = summary.readyContracts;
+
+  const topBoom = summary.commodities
+    .filter((c) => c.deltaPct >= 20)
+    .sort((a, b) => b.deltaPct - a.deltaPct || a.resource.localeCompare(b.resource))[0];
+
+  if (readyContracts.length > 0) {
+    const top = readyContracts[0];
+    const readyCount = readyContracts.length;
+    const label =
+      readyCount === 1
+        ? `Contract Ready · ${top.silverPayout} Silver`
+        : `${readyCount} Contracts Ready`;
+    const detail =
+      adviserModule.sanitizeCouncilText(
+        `${top.title} (${top.factionName}): deliver ${top.required} ${top.itemLabel} for ${top.silverPayout} Silver (+${top.trustGain} Trust).`,
+        160
+      ) || `Artisan Guild contract ready for ${top.silverPayout} Silver.`;
+    return {
+      kind: 'contract_ready',
+      label,
+      detail,
+      readyContractCount: readyCount,
+      topContractId: top.contractId,
+      topContractPayout: top.silverPayout,
+      marketEventName: summary.marketEventName,
+      boomCommodityLabel: topBoom?.label ?? null,
+      boomDeltaPct: topBoom?.deltaPct ?? 0,
+    };
+  }
+
+  if (topBoom) {
+    const label = `Market Boom · ${topBoom.label} +${topBoom.deltaPct}%`;
+    const detail =
+      adviserModule.sanitizeCouncilText(
+        `${summary.marketHeadline} (${summary.daysUntilMarketShift}d left). ${summary.topAction}`,
+        160
+      ) || `${summary.marketEventName}: ${topBoom.label} +${topBoom.deltaPct}%.`;
+    return {
+      kind: 'market_boom',
+      label,
+      detail,
+      readyContractCount: 0,
+      topContractId: null,
+      topContractPayout: 0,
+      marketEventName: summary.marketEventName,
+      boomCommodityLabel: topBoom.label,
+      boomDeltaPct: topBoom.deltaPct,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -777,6 +888,7 @@ export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
     crisisBannerText,
     councilTicker: buildCouncilTicker(state),
     districts: buildWatchDistrictChips(state),
+    tradePulse: buildWatchTradePulse(state),
     pendingStorylet,
     pendingMortalChoice,
     calmVarietyUsed: sceneDecision.calmVarietyUsed,
@@ -793,6 +905,7 @@ interface WatchBarProps {
   onOpenStorylet?: () => void;
   onOpenMortalChoice?: () => void;
   onOpenLiveDrama?: () => void;
+  onOpenTrade?: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3 | 5) => void;
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
@@ -827,7 +940,7 @@ function useScene(state: GameState) {
   return scene;
 }
 
-export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onOpenLiveDrama, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
+export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onOpenLiveDrama, onOpenTrade, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
   const plan = watchProject(state);
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
@@ -949,9 +1062,16 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const activeStoryletId = state.storyletDirector18?.activeStorylet?.id ?? '';
   const activeMortalId =
     state.tacticalMedicine17?.mortalChoices?.find((m) => m.status === 'pending')?.id ?? '';
+  const directivesSnapshot = adviserModule.getCivDirectives(state);
+  const activeMayorKey =
+    state.mayorId ??
+    state.pawns.find((p) => p.faction === 'colony' && !p.dead && p.isMayor)?.id ??
+    '';
+  const activeDecreeKey = `${directivesSnapshot?.lastLeaderSpeech ?? ''}|${directivesSnapshot?.strategicNote ?? ''}|${directivesSnapshot?.districtFocus ?? ''}`;
+  const tradePulseKey = `${state.regionalMarket?.eventId ?? ''}|${state.artisanContracts?.length ?? 0}|${Boolean(state.pendingRaidNegotiation)}|${Boolean(state.defense)}`;
   const viewModel = useMemo(
     () => buildWatchBarViewModel(state),
-    // Refresh immediately on crises, events, storylets, or council decisions; rotate calm cues cleanly on 4s cadence
+    // Refresh immediately on crises, events, storylets, market/contracts, or council decisions; rotate calm cues cleanly on 4s cadence
     [
       state,
       state.day,
@@ -966,11 +1086,13 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       phoneTraceKey,
       activeStoryletId,
       activeMortalId,
+      tradePulseKey,
     ]
   );
   const spotlight = viewModel.spotlight;
   const councilTicker = viewModel.councilTicker;
   const districts = viewModel.districts;
+  const tradePulse = viewModel.tradePulse;
   const pendingStorylet = viewModel.pendingStorylet;
   const pendingMortalChoice = viewModel.pendingMortalChoice;
   const autopilotActive = active || Boolean(state.autopilot?.enabled);
@@ -983,6 +1105,8 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       state.autopilot?.enabled,
       state.autopilot?.invite,
       state.mayorId,
+      activeMayorKey,
+      activeDecreeKey,
       state.pawns.length,
       state.living?.serial,
       gatesVersion,
@@ -994,6 +1118,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     autopilotActive ||
     villageHud.physicalInnGuests.length > 0 ||
     Boolean(leaderPillText) ||
+    Boolean(tradePulse) ||
     districts.length > 0 ||
     Boolean(pendingStorylet) ||
     Boolean(pendingMortalChoice);
@@ -1139,24 +1264,6 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             <span>{villageHud.gatesOpen ? 'Gates: Open' : 'Gates: Closed'}</span>
           </button>
         )}
-        {villageHud.physicalInnGuests.length > 0 && (
-          <button
-            type="button"
-            data-testid="watch-inn-guests-pill"
-            onClick={() => {
-              const firstGuest = villageHud.physicalInnGuests[0];
-              if (firstGuest) {
-                onFollow(`place:${Number(firstGuest.x.toFixed(1))},${Number(firstGuest.y.toFixed(1))}`);
-              }
-            }}
-            aria-label={`Focus Frontier Inn guest ${villageHud.physicalInnGuests[0].name} (${villageHud.physicalInnGuests.length} visiting)`}
-            title={`Focus ${villageHud.physicalInnGuests[0].name} at the Frontier Inn`}
-            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#242016]/94 border border-[#E8AD55]/55 text-[#FBE1B2] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#FFD28A]"
-          >
-            <Compass size={13} className="text-[#E8AD55] shrink-0" aria-hidden />
-            <span className="rf-nums">Inn: {villageHud.physicalInnGuests.length}</span>
-          </button>
-        )}
         {leaderPillText && (
           <button
             type="button"
@@ -1187,6 +1294,54 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
           >
             <Crown size={13} className="text-[#98DBEC] shrink-0" aria-hidden />
             <span className="max-w-[170px] truncate">{leaderPillText}</span>
+          </button>
+        )}
+        {villageHud.physicalInnGuests.length > 0 && (
+          <button
+            type="button"
+            data-testid="watch-inn-guests-pill"
+            onClick={() => {
+              const firstGuest = villageHud.physicalInnGuests[0];
+              if (firstGuest) {
+                onFollow(`place:${Number(firstGuest.x.toFixed(1))},${Number(firstGuest.y.toFixed(1))}`);
+              }
+            }}
+            aria-label={`Focus Frontier Inn guest ${villageHud.physicalInnGuests[0].name} (${villageHud.physicalInnGuests.length} visiting)`}
+            title={`Focus ${villageHud.physicalInnGuests[0].name} at the Frontier Inn`}
+            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#242016]/94 border border-[#E8AD55]/55 text-[#FBE1B2] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#FFD28A]"
+          >
+            <Compass size={13} className="text-[#E8AD55] shrink-0" aria-hidden />
+            <span className="rf-nums">Inn: {villageHud.physicalInnGuests.length}</span>
+          </button>
+        )}
+        {tradePulse && (
+          <button
+            type="button"
+            data-testid="watch-market-contract-pill"
+            data-trade-pulse-kind={tradePulse.kind}
+            onClick={() => {
+              if (onOpenTrade) onOpenTrade();
+              else if (onOpenLiveDrama) onOpenLiveDrama();
+              else onPlans();
+            }}
+            aria-label={`Frontier Trade Pulse: ${tradePulse.detail}`}
+            title={tradePulse.detail}
+            className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition ${
+              tradePulse.kind === 'contract_ready'
+                ? 'bg-[#162C23]/94 border-[#71BD88]/65 text-[#B4F0C8] hover:border-[#9CE3B2]'
+                : 'bg-[#2B2214]/94 border-[#E8AD55]/60 text-[#FFD996] hover:border-[#FFE5B4]'
+            }`}
+          >
+            <Coins
+              size={13}
+              className={
+                tradePulse.kind === 'contract_ready'
+                  ? 'text-[#9CE3B2] shrink-0'
+                  : 'text-[#E8AD55] shrink-0'
+              }
+              aria-hidden
+            />
+            <span className="max-w-[175px] truncate">{tradePulse.label}</span>
           </button>
         )}
         {districts.map((d) => (

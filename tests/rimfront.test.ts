@@ -134,6 +134,10 @@ import { runWave17MobileDramaPolishTests } from './wave17MobileDramaPolish.test'
 import { runWave17SelfTendMedicalTests } from './wave17SelfTendMedical.test';
 import { runWave17DynamicEconomyTests } from './wave17DynamicEconomy.test';
 import { runWave17CrewVoicesTests } from './wave17CrewVoices.test';
+import { runWave18MarketContractsUiTests } from './wave18MarketContractsUi.test';
+import { runWave18LlmMarketTraderTests } from './wave18LlmMarketTrader.test';
+import { runWave18AutopilotTradeTownTests } from './wave18AutopilotTradeTown.test';
+import { runWave18RaiderParleyUiTests } from './wave18RaiderParleyUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5848,6 +5852,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 182 (Wave 17 Emergency Field Self-Tend & Fleeing-Raid Triage — Medicine/Cloth Staunching, Immediate Rescue & Zero Raider Nerfs)',fn:async()=>{const r=await runWave17SelfTendMedicalTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 183 (Wave 17 Dynamic Regional Supply/Demand Markets & Artisan Guild Contracts — 1,920-Point Zero-Arbitrage Sweep & Atomic Contracts)',fn:async()=>{const r=await runWave17DynamicEconomyTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 184 (Wave 17 Expressive Crew Voices & Sticky Saved API Key Confidence UI — Grounded Character Speech, Saved-Key Mask & Council Feed)',fn:async()=>{const r=await runWave17CrewVoicesTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 185 (Wave 18 Regional Market Shifts & Artisan Guild Contracts UI — Trade Banner, 1-Tap Atomic Fulfillment, World Pulse & 390px Fit)',fn:async()=>{const r=await runWave18MarketContractsUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 186 (Wave 18 Leader LLM Market & Artisan Contract Governance — Read-Only Market Context, Strict fulfill_contract Parser & Atomic Execution)',fn:async()=>{const r=await runWave18LlmMarketTraderTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 187 (Wave 18 Living Commercial Frontier Town — Autopilot Surplus Guild Contracts, Safe Buffers & Paid Artisan Workshop Priority)',fn:async()=>{const r=await runWave18AutopilotTradeTownTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 188 (Wave 18 Raider Commander Tactical Parley Modal & WatchBar Trade Pulse — Force Comparison, Tribute Clarity & Day-1 Leader Pill)',fn:async()=>{const r=await runWave18RaiderParleyUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {
