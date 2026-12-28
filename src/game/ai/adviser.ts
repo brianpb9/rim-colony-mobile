@@ -116,15 +116,33 @@ import {
   type WorldNeighborSnapshot,
 } from '../systems/mayorPetsAndCivDrive';
 import {
+  SCHEMER_BRIBE_SILVER_COST,
   SCHEMER_MAX_LOYALTY,
   SCHEMER_MIN_AMBITION,
+  STEWARD_EFFICIENCY_BONUS,
+  STEWARD_MANDATE_DURATION_DAYS,
+  STEWARD_MAX_BUILDINGS,
+  buyOffSchemer,
   createInitialNorlandCourtCombatState,
+  evaluateStewardMandate,
+  exposeSchemerPlot,
   fundColonyExperiment,
+  issueStewardMandate,
   proposeCreativeColonyExperiment,
+  renewStewardMandate,
   transcribeKnowledgeBook,
   type ColonyInnovationSnapshot,
+  type CoupBribeTarget,
+  type KnowledgeBook,
+  type KnowledgeBookSource,
+  type NoblePsycheState,
   type NorlandCourtCombatState,
+  type StewardMandate,
 } from '../systems/norlandCourtCombat';
+import {
+  DEEP_TECH_BY_ID,
+  normalizeUnlockedTechs,
+} from '../systems/deepTechTree';
 import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
@@ -1996,6 +2014,55 @@ export interface ReinforceContainmentDirective {
   mode?: ReinforceContainmentMode;
 }
 
+export const LEADER_STEWARD_RENEWAL_SILVER_COST = 15;
+export const LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST = 25;
+export const LEADER_COUNTER_SCHEMER_BUY_OFF_SILVER_COST = SCHEMER_BRIBE_SILVER_COST;
+export const LEADER_HELPER_MECH_STEEL_COST = 55;
+export const LEADER_HELPER_MECH_COMPONENT_COST = 4;
+export const LEADER_HELPER_MECH_CAP = 6;
+
+export type LeaderHelperMechKind = 'agrihand' | 'lifter' | 'constructoid';
+export const VALID_LEADER_HELPER_MECH_KINDS: readonly LeaderHelperMechKind[] = [
+  'agrihand',
+  'lifter',
+  'constructoid',
+];
+
+const LEADER_HELPER_MECH_LABELS: Readonly<Record<LeaderHelperMechKind, string>> = {
+  agrihand: 'Agrihand',
+  lifter: 'Lifter',
+  constructoid: 'Constructoid',
+};
+
+export type CounterSchemerMethod = 'expose' | 'buy_off';
+export const VALID_COUNTER_SCHEMER_METHODS: readonly CounterSchemerMethod[] = [
+  'expose',
+  'buy_off',
+];
+
+export interface RenewStewardMandateDirective {
+  stewardId?: string;
+  assignedBuildingCount?: number;
+}
+
+export interface CounterSchemerPlotDirective {
+  schemerId?: string;
+  method?: CounterSchemerMethod;
+  silverGift?: number;
+}
+
+export interface GestateHelperMechDirective {
+  kind: LeaderHelperMechKind;
+}
+
+export interface LeaderHelperMechRecord {
+  id: string;
+  kind: LeaderHelperMechKind;
+  name: string;
+  gestatedDay: number;
+  active: boolean;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2034,6 +2101,9 @@ export interface LeaderCivDirectives {
   launch_transport_pod?: LaunchTransportPodDirective;
   launch_gravship_expedition?: OdysseyLandmarkId | LaunchGravshipExpeditionDirective;
   reinforce_containment?: boolean | ReinforceContainmentMode | ReinforceContainmentDirective;
+  renew_steward_mandate?: boolean | string | RenewStewardMandateDirective;
+  counter_schemer_plot?: boolean | CounterSchemerMethod | CounterSchemerPlotDirective;
+  gestate_helper_mech?: LeaderHelperMechKind | GestateHelperMechDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2240,6 +2310,10 @@ export interface CivilizationContext {
   monolithLv?: 1 | 2 | 3;
   gravshipReady?: boolean;
   anomRisk?: number;
+  stewardsDue?: number;
+  schemers?: number;
+  soleBooks?: number;
+  helperMechs?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2318,6 +2392,9 @@ export interface ActiveCivDirectivesView {
   lastTransportPodOutcome?: string;
   lastGravshipExpeditionOutcome?: string;
   lastContainmentReinforceOutcome?: string;
+  lastStewardMandateOutcome?: string;
+  lastSchemerPlotOutcome?: string;
+  lastHelperMechOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2363,6 +2440,9 @@ type StoredCivDirector = {
   lastTransportPodOutcome?: string;
   lastGravshipExpeditionOutcome?: string;
   lastContainmentReinforceOutcome?: string;
+  lastStewardMandateOutcome?: string;
+  lastSchemerPlotOutcome?: string;
+  lastHelperMechOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2592,6 +2672,275 @@ function persistWave38AnomalyOdysseyState(s: GameState, next: AnomalyOdysseyStat
     if (aug.wave38AnomalyOdyssey) {
       aug.wave38AnomalyOdyssey = compact;
     }
+  }
+}
+
+interface CompactWave39NorlandCourtLike {
+  v?: number;
+  d?: number;
+  sd?: number;
+  m?: Array<{ i: string; c: number; s: number; e: number }>;
+  n?: Array<{
+    i: string;
+    n?: string;
+    l: number;
+    a: number;
+    j: number;
+    cl: number;
+    ps: number;
+    sc?: 1;
+    hp?: 1;
+    cp?: number;
+    bt?: CoupBribeTarget;
+    ex?: 1;
+  }>;
+  b?: Array<{
+    i: string;
+    d: string;
+    t: string;
+    c: number;
+    m: string[];
+    s: KnowledgeBookSource;
+  }>;
+  gj?: Array<{ i: string; k: string }>;
+  hm?: Array<{ i: string; k: string; g?: number; c?: number; a?: 0 }>;
+  mandates?: StewardMandate[];
+  nobles?: NoblePsycheState[];
+  books?: KnowledgeBook[];
+  gestationJobs?: Array<{ id?: string; mechKind?: string }>;
+  helperMechs?: Array<{ id?: string; kind?: string; name?: string; gestatedDay?: number; active?: boolean }>;
+}
+
+interface ResolvedWave40CourtView {
+  mandates: StewardMandate[];
+  nobles: NoblePsycheState[];
+  books: KnowledgeBook[];
+  gestationJobCount: number;
+}
+
+const wave40HelperMechs = new WeakMap<GameState, LeaderHelperMechRecord[]>();
+
+function isValidLeaderHelperMechKind(value: unknown): value is LeaderHelperMechKind {
+  return value === 'agrihand' || value === 'lifter' || value === 'constructoid';
+}
+
+function isActiveCourtSchemer(n: NoblePsycheState): boolean {
+  return (
+    !n.exposed &&
+    (Boolean(n.isSchemer) ||
+      (n.coupPlotProgress ?? 0) > 0 ||
+      (n.loyalty < SCHEMER_MAX_LOYALTY && n.ambition >= SCHEMER_MIN_AMBITION))
+  );
+}
+
+function isSoleRiskKnowledgeBook(b: KnowledgeBook): boolean {
+  const copies = Math.max(0, Math.floor(b.copies ?? 0));
+  const masters = Array.isArray(b.masteredByPawnIds) ? b.masteredByPawnIds.length : 0;
+  return (copies === 0 && masters === 1) || (copies === 1 && masters === 0);
+}
+
+/** Pure read-only peek of all active & recorded Biotech Helper Mechs across adviser, autopilot, and livingExpansion saves (zero mutation). */
+export function peekWave40HelperMechs(s: GameState): LeaderHelperMechRecord[] {
+  const seen = new Set<string>();
+  const out: LeaderHelperMechRecord[] = [];
+  const pushMech = (
+    id: unknown,
+    kind: unknown,
+    name: unknown,
+    gestatedDay: unknown,
+    active: unknown,
+  ): void => {
+    if (typeof id !== 'string' || !id || seen.has(id) || !isValidLeaderHelperMechKind(kind)) return;
+    seen.add(id);
+    out.push({
+      id,
+      kind,
+      name: typeof name === 'string' && name.trim() ? name : LEADER_HELPER_MECH_LABELS[kind],
+      gestatedDay: typeof gestatedDay === 'number' && Number.isFinite(gestatedDay) ? Math.max(1, Math.floor(gestatedDay)) : 1,
+      active: active !== false,
+    });
+  };
+
+  for (const m of wave40HelperMechs.get(s) ?? []) {
+    pushMech(m.id, m.kind, m.name, m.gestatedDay, m.active);
+  }
+  const autoMechs = (s.autoIndustry as { helperMechs?: ReadonlyArray<{ id?: string; kind?: string; name?: string; gestatedDay?: number; active?: boolean }> } | undefined)?.helperMechs;
+  for (const m of autoMechs ?? []) {
+    pushMech(m?.id, m?.kind, m?.name, m?.gestatedDay, m?.active);
+  }
+  const aug = s as GameState & {
+    livingExpansion?: {
+      norlandCourt?: CompactWave39NorlandCourtLike;
+      helperMechs?: ReadonlyArray<{ id?: string; kind?: string; name?: string; gestatedDay?: number; active?: boolean }>;
+    };
+    wave39NorlandCourt?: CompactWave39NorlandCourtLike;
+  };
+  const persisted = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+  if (persisted && typeof persisted === 'object') {
+    if (Array.isArray(persisted.helperMechs)) {
+      for (const m of persisted.helperMechs) {
+        pushMech(m?.id, m?.kind, m?.name, m?.gestatedDay, m?.active);
+      }
+    }
+    if (Array.isArray(persisted.hm)) {
+      for (const m of persisted.hm) {
+        pushMech(m?.i, m?.k, undefined, m?.g, m?.a !== 0);
+      }
+    }
+  }
+  for (const m of aug.livingExpansion?.helperMechs ?? []) {
+    pushMech(m?.id, m?.kind, m?.name, m?.gestatedDay, m?.active);
+  }
+  return out;
+}
+
+/** Attaches Wave 40 Helper Mech records off-GameState (never bloats saves). */
+export function attachWave40HelperMechs(
+  s: GameState,
+  mechs: readonly LeaderHelperMechRecord[],
+): LeaderHelperMechRecord[] {
+  const cloned = mechs.map(m => ({ ...m }));
+  wave40HelperMechs.set(s, cloned);
+  return cloned;
+}
+
+function resolveWave40NorlandCourtReadOnly(s: GameState): ResolvedWave40CourtView | undefined {
+  const w31 = wave31RuntimeStates.get(s);
+  const aug = s as GameState & {
+    livingExpansion?: { norlandCourt?: CompactWave39NorlandCourtLike };
+    wave39NorlandCourt?: CompactWave39NorlandCourtLike;
+  };
+  const persisted = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+  const gestationJobCount =
+    persisted && typeof persisted === 'object'
+      ? Array.isArray(persisted.gestationJobs)
+        ? persisted.gestationJobs.length
+        : Array.isArray(persisted.gj)
+          ? persisted.gj.length
+          : 0
+      : 0;
+
+  if (w31?.norland) {
+    return {
+      mandates: w31.norland.mandates.map(m => ({ ...m })),
+      nobles: w31.norland.nobles.map(n => ({ ...n })),
+      books: w31.norland.books.map(b => ({ ...b, masteredByPawnIds: [...b.masteredByPawnIds] })),
+      gestationJobCount,
+    };
+  }
+  if (!persisted || typeof persisted !== 'object') return undefined;
+
+  if (
+    Array.isArray(persisted.mandates) ||
+    Array.isArray(persisted.nobles) ||
+    Array.isArray(persisted.books)
+  ) {
+    return {
+      mandates: Array.isArray(persisted.mandates) ? persisted.mandates.map(m => ({ ...m })) : [],
+      nobles: Array.isArray(persisted.nobles) ? persisted.nobles.map(n => ({ ...n })) : [],
+      books: Array.isArray(persisted.books)
+        ? persisted.books.map(b => ({ ...b, masteredByPawnIds: [...(b.masteredByPawnIds ?? [])] }))
+        : [],
+      gestationJobCount,
+    };
+  }
+
+  if (Array.isArray(persisted.m) || Array.isArray(persisted.n) || Array.isArray(persisted.b)) {
+    return {
+      mandates: Array.isArray(persisted.m)
+        ? persisted.m.map(m => ({
+            stewardId: String(m.i),
+            assignedBuildingCount: bounded(m.c, STEWARD_MAX_BUILDINGS, 0),
+            issuedDay: Math.max(1, Math.floor(m.s)),
+            expiresDay: Math.max(1, Math.floor(m.e)),
+          }))
+        : [],
+      nobles: Array.isArray(persisted.n)
+        ? persisted.n.map(n => ({
+            nobleId: String(n.i),
+            ...(n.n ? { name: String(n.n) } : {}),
+            loyalty: bounded(n.l, 100, 0),
+            ambition: bounded(n.a, 100, 0),
+            jealousy: bounded(n.j, 100, 0),
+            companionLongingDays: bounded(n.cl, 14, 0),
+            personalSilver: Math.max(0, Math.floor(n.ps)),
+            isSchemer: n.sc === 1,
+            ...(n.hp === 1 ? { hasPartner: true } : {}),
+            ...(typeof n.cp === 'number' ? { coupPlotProgress: bounded(n.cp, 100, 0) } : {}),
+            ...(n.bt ? { bribeTarget: n.bt } : {}),
+            ...(n.ex === 1 ? { exposed: true } : {}),
+          }))
+        : [],
+      books: Array.isArray(persisted.b)
+        ? persisted.b.map(b => ({
+            id: String(b.i),
+            doctrineId: String(b.d),
+            title: String(b.t),
+            copies: Math.max(0, Math.floor(b.c)),
+            masteredByPawnIds: Array.isArray(b.m) ? b.m.map(id => String(id)) : [],
+            source: b.s,
+          }))
+        : [],
+      gestationJobCount,
+    };
+  }
+  return undefined;
+}
+
+/** Pure read-only peek of Wave 40 Norland Noble Court state (zero mutation, safe for Suite 108). */
+export function peekWave40NorlandCourtState(s: GameState): ResolvedWave40CourtView | undefined {
+  return resolveWave40NorlandCourtReadOnly(s);
+}
+
+function persistWave40NorlandCourtUpdate(
+  s: GameState,
+  mandates: StewardMandate[],
+  nobles: NoblePsycheState[],
+): void {
+  const w31 = wave31RuntimeStates.get(s);
+  if (w31) {
+    w31.norland = {
+      ...w31.norland,
+      mandates: mandates.map(m => ({ ...m })),
+      nobles: nobles.map(n => ({ ...n })),
+    };
+  }
+  const aug = s as GameState & {
+    livingExpansion?: { norlandCourt?: CompactWave39NorlandCourtLike };
+    wave39NorlandCourt?: CompactWave39NorlandCourtLike;
+  };
+  const applyToTarget = (target: CompactWave39NorlandCourtLike | undefined) => {
+    if (!target || typeof target !== 'object') return;
+    if (Array.isArray(target.mandates) || Array.isArray(target.nobles)) {
+      target.mandates = mandates.map(m => ({ ...m }));
+      target.nobles = nobles.map(n => ({ ...n }));
+    }
+    if (Array.isArray(target.m) || Array.isArray(target.n) || target.v === 1) {
+      target.m = mandates.slice(-4).map(m => ({
+        i: String(m.stewardId).slice(0, 24),
+        c: bounded(m.assignedBuildingCount, STEWARD_MAX_BUILDINGS, 0),
+        s: Math.max(1, Math.floor(m.issuedDay)),
+        e: Math.max(1, Math.floor(m.expiresDay)),
+      }));
+      target.n = nobles.slice(-4).map((n, idx) => ({
+        i: String(n.nobleId ?? `noble-${idx + 1}`).slice(0, 24),
+        ...(n.name ? { n: String(n.name).slice(0, 22) } : {}),
+        l: bounded(n.loyalty, 100, 0),
+        a: bounded(n.ambition, 100, 0),
+        j: bounded(n.jealousy, 100, 0),
+        cl: bounded(n.companionLongingDays, 14, 0),
+        ps: Math.max(0, Math.floor(n.personalSilver)),
+        ...(n.isSchemer ? { sc: 1 as const } : {}),
+        ...(n.hasPartner ? { hp: 1 as const } : {}),
+        ...(n.coupPlotProgress ? { cp: bounded(n.coupPlotProgress, 100, 0) } : {}),
+        ...(n.bribeTarget ? { bt: n.bribeTarget } : {}),
+        ...(n.exposed ? { ex: 1 as const } : {}),
+      }));
+    }
+  };
+  applyToTarget(aug.livingExpansion?.norlandCourt);
+  if (aug.wave39NorlandCourt && aug.wave39NorlandCourt !== aug.livingExpansion?.norlandCourt) {
+    applyToTarget(aug.wave39NorlandCourt);
   }
 }
 
@@ -2859,6 +3208,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastTransportPodOutcome ? { lastTransportPodOutcome: d.lastTransportPodOutcome } : {}),
     ...(d.lastGravshipExpeditionOutcome ? { lastGravshipExpeditionOutcome: d.lastGravshipExpeditionOutcome } : {}),
     ...(d.lastContainmentReinforceOutcome ? { lastContainmentReinforceOutcome: d.lastContainmentReinforceOutcome } : {}),
+    ...(d.lastStewardMandateOutcome ? { lastStewardMandateOutcome: d.lastStewardMandateOutcome } : {}),
+    ...(d.lastSchemerPlotOutcome ? { lastSchemerPlotOutcome: d.lastSchemerPlotOutcome } : {}),
+    ...(d.lastHelperMechOutcome ? { lastHelperMechOutcome: d.lastHelperMechOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2940,6 +3292,9 @@ export interface CivDirectiveOutcome {
   transportPodLaunched?: string;
   gravshipExpeditionLaunched?: string;
   containmentReinforced?: string;
+  stewardMandateRenewed?: string;
+  schemerPlotCountered?: string;
+  helperMechGestated?: string;
 }
 
 function applyCallAlliesDirective(
@@ -6029,6 +6384,325 @@ export function applyCivDirectives(
     }
   }
 
+  let stewardMandateRenewed: string | undefined;
+  let schemerPlotCountered: string | undefined;
+  let helperMechGestated: string | undefined;
+
+  // Wave 40A: Leader-only renew_steward_mandate directive (real 15 Silver, zero freebies).
+  if (directives.renew_steward_mandate !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Steward Mandate renewal requires living colonists.');
+    } else {
+      const court = resolveWave40NorlandCourtReadOnly(s);
+      if (!court) {
+        rejected.push('No active Norland Noble Court state attached.');
+      } else {
+        const day = Math.max(1, Math.floor(s.day ?? 1));
+        const rawRenew = directives.renew_steward_mandate;
+        const requestedStewardId =
+          typeof rawRenew === 'string' && rawRenew.trim()
+            ? rawRenew.trim()
+            : isPlainObject(rawRenew) && typeof rawRenew.stewardId === 'string' && rawRenew.stewardId.trim()
+              ? rawRenew.stewardId.trim()
+              : undefined;
+        const requestedBuildings =
+          isPlainObject(rawRenew) &&
+          typeof rawRenew.assignedBuildingCount === 'number' &&
+          Number.isInteger(rawRenew.assignedBuildingCount) &&
+          rawRenew.assignedBuildingCount >= 1 &&
+          rawRenew.assignedBuildingCount <= STEWARD_MAX_BUILDINGS
+            ? rawRenew.assignedBuildingCount
+            : undefined;
+
+        const nextMandates = court.mandates.map(m => ({ ...m }));
+        const nextNobles = court.nobles.map(n => ({ ...n }));
+        let targetIdx = -1;
+        let resolvedStewardId: string | undefined;
+
+        if (requestedStewardId) {
+          targetIdx = nextMandates.findIndex(m => m.stewardId === requestedStewardId);
+          if (targetIdx >= 0) {
+            resolvedStewardId = nextMandates[targetIdx].stewardId;
+          } else {
+            const hasNoble = nextNobles.some(n => n.nobleId === requestedStewardId);
+            const hasPawn = s.pawns.some(p => p.faction === 'colony' && !p.dead && p.id === requestedStewardId);
+            if (hasNoble || hasPawn) {
+              resolvedStewardId = requestedStewardId;
+            }
+          }
+        } else {
+          const dueCandidates = nextMandates
+            .map((m, idx) => ({ m, idx, ev: evaluateStewardMandate(m, day) }))
+            .filter(entry => entry.ev.needsRenewal)
+            .sort((a, b) => a.m.expiresDay - b.m.expiresDay || a.m.stewardId.localeCompare(b.m.stewardId));
+          if (dueCandidates.length > 0) {
+            targetIdx = dueCandidates[0].idx;
+            resolvedStewardId = dueCandidates[0].m.stewardId;
+          }
+        }
+
+        if (!resolvedStewardId) {
+          rejected.push(
+            requestedStewardId
+              ? `Steward "${sanitizeCouncilText(requestedStewardId, 32, meta?.secrets) || 'unknown'}" not found.`
+              : 'No steward mandates are due for renewal.',
+          );
+        } else {
+          const availSilver = Math.max(0, Math.floor(s.resources.silver ?? 0));
+          if (availSilver < LEADER_STEWARD_RENEWAL_SILVER_COST) {
+            rejected.push(
+              `Insufficient Silver to renew Steward Mandate: need ${LEADER_STEWARD_RENEWAL_SILVER_COST} Silver.`,
+            );
+          } else {
+            const defaultBuildings = requestedBuildings ?? Math.max(1, Math.min(STEWARD_MAX_BUILDINGS, 4));
+            const renewed =
+              targetIdx >= 0
+                ? renewStewardMandate(nextMandates[targetIdx], day, requestedBuildings)
+                : issueStewardMandate(resolvedStewardId, defaultBuildings, day);
+            if (targetIdx >= 0) {
+              nextMandates[targetIdx] = renewed;
+            } else {
+              nextMandates.push(renewed);
+            }
+            const matchingNoble = nextNobles.find(n => n.nobleId === resolvedStewardId);
+            if (matchingNoble) {
+              matchingNoble.loyalty = Math.min(100, matchingNoble.loyalty + 4);
+            }
+            s.resources.silver = availSilver - LEADER_STEWARD_RENEWAL_SILVER_COST;
+            persistWave40NorlandCourtUpdate(s, nextMandates, nextNobles);
+            const bonusPct = Math.round(STEWARD_EFFICIENCY_BONUS * 100);
+            const label = `Renewed ${STEWARD_MANDATE_DURATION_DAYS}d Steward Mandate (${renewed.assignedBuildingCount} bldgs, +${bonusPct}% until Day ${renewed.expiresDay}, -${LEADER_STEWARD_RENEWAL_SILVER_COST} Silver)`;
+            stewardMandateRenewed = label;
+            next.lastStewardMandateOutcome = label;
+            applied.push(`Steward Mandate: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-renew-steward-${resolvedStewardId}`,
+              'Leader Civic Order: Steward Mandate Renewed',
+              `Renewed ${STEWARD_MANDATE_DURATION_DAYS}-day Steward Mandate (+${bonusPct}% output through Day ${renewed.expiresDay}).`,
+              label,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 40B: Leader-only counter_schemer_plot directive (real 25 Silver expose / 40 Silver buy-off, zero freebies).
+  if (directives.counter_schemer_plot !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Countering a court schemer requires living colonists.');
+    } else {
+      const court = resolveWave40NorlandCourtReadOnly(s);
+      if (!court) {
+        rejected.push('No active Norland Noble Court state attached.');
+      } else {
+        const rawCounter = directives.counter_schemer_plot;
+        const requestedMethod: CounterSchemerMethod =
+          rawCounter === 'buy_off'
+            ? 'buy_off'
+            : isPlainObject(rawCounter) && rawCounter.method === 'buy_off'
+              ? 'buy_off'
+              : 'expose';
+        const requestedSchemerId =
+          isPlainObject(rawCounter) && typeof rawCounter.schemerId === 'string' && rawCounter.schemerId.trim()
+            ? rawCounter.schemerId.trim()
+            : undefined;
+        const requestedGift =
+          isPlainObject(rawCounter) &&
+          typeof rawCounter.silverGift === 'number' &&
+          Number.isInteger(rawCounter.silverGift) &&
+          rawCounter.silverGift >= LEADER_COUNTER_SCHEMER_BUY_OFF_SILVER_COST
+            ? Math.min(500, rawCounter.silverGift)
+            : undefined;
+
+        const nextMandates = court.mandates.map(m => ({ ...m }));
+        const nextNobles = court.nobles.map(n => ({ ...n }));
+        const targetNoble = requestedSchemerId
+          ? nextNobles.find(n => n.nobleId === requestedSchemerId)
+          : nextNobles
+              .filter(isActiveCourtSchemer)
+              .sort(
+                (a, b) =>
+                  (b.coupPlotProgress ?? 0) - (a.coupPlotProgress ?? 0) ||
+                  b.ambition - a.ambition ||
+                  String(a.nobleId ?? '').localeCompare(String(b.nobleId ?? '')),
+              )[0];
+
+        if (!targetNoble) {
+          rejected.push(
+            requestedSchemerId
+              ? `Schemer "${sanitizeCouncilText(requestedSchemerId, 32, meta?.secrets) || 'unknown'}" not found.`
+              : 'No active noble schemers to counter.',
+          );
+        } else if (!isActiveCourtSchemer(targetNoble)) {
+          rejected.push('Target noble is not currently scheming.');
+        } else {
+          const availSilver = Math.max(0, Math.floor(s.resources.silver ?? 0));
+          const prevPlot = targetNoble.coupPlotProgress ?? 0;
+
+          if (requestedMethod === 'buy_off') {
+            const gift = Math.max(
+              LEADER_COUNTER_SCHEMER_BUY_OFF_SILVER_COST,
+              requestedGift ?? LEADER_COUNTER_SCHEMER_BUY_OFF_SILVER_COST,
+            );
+            const treasury = { silver: availSilver };
+            const buyRes = buyOffSchemer(targetNoble, treasury, gift);
+            if (!buyRes.ok) {
+              rejected.push(
+                `Insufficient Silver to buy off schemer: need ${gift} Silver.`,
+              );
+            } else {
+              s.resources.silver = treasury.silver;
+              persistWave40NorlandCourtUpdate(s, nextMandates, nextNobles);
+              const label = `Bought off schemer (-${buyRes.silverSpent} Silver, plot ${prevPlot}%->${buyRes.coupPlotProgress}%, loyalty ${buyRes.loyalty})`;
+              schemerPlotCountered = label;
+              next.lastSchemerPlotOutcome = label;
+              applied.push(`Court Counter-Plot: ${label}`);
+              changed = true;
+              emitLeaderOrder(
+                `council-buyoff-schemer-${targetNoble.nobleId ?? 'noble'}`,
+                'Leader Civic Order: Schemer Pacified',
+                `Disbursed ${buyRes.silverSpent} Silver to defuse court plot (${prevPlot}% -> ${buyRes.coupPlotProgress}%).`,
+                label,
+              );
+            }
+          } else {
+            if (availSilver < LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST) {
+              rejected.push(
+                `Insufficient Silver to expose schemer plot: need ${LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST} Silver.`,
+              );
+            } else {
+              s.resources.silver = availSilver - LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST;
+              const exposeRes = exposeSchemerPlot(targetNoble);
+              persistWave40NorlandCourtUpdate(s, nextMandates, nextNobles);
+              const label = `Exposed schemer plot (${exposeRes.previousPlotProgress}%->0%, -${LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST} Silver)`;
+              schemerPlotCountered = label;
+              next.lastSchemerPlotOutcome = label;
+              applied.push(`Court Counter-Plot: ${label}`);
+              changed = true;
+              emitLeaderOrder(
+                `council-expose-schemer-${targetNoble.nobleId ?? 'noble'}`,
+                'Leader Civic Order: Schemer Exposed',
+                `Funded ${LEADER_COUNTER_SCHEMER_EXPOSE_SILVER_COST} Silver court sting to neutralize coup plot (${exposeRes.previousPlotProgress}% -> 0%).`,
+                label,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 40C: Leader-only gestate_helper_mech directive (real 55 Steel + 4 Components, biotech_gestation tech gate, cap 6, atomic rollback).
+  if (directives.gestate_helper_mech !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Biotech Helper Mech gestation requires living colonists.');
+    } else {
+      const rawMech = directives.gestate_helper_mech;
+      const mechKind =
+        typeof rawMech === 'string'
+          ? rawMech
+          : isPlainObject(rawMech) && typeof rawMech.kind === 'string'
+            ? rawMech.kind
+            : '';
+      if (!isValidLeaderHelperMechKind(mechKind)) {
+        rejected.push('Invalid gestate_helper_mech kind rejected.');
+      } else {
+        const unlocked = normalizeUnlockedTechs(s.research?.unlocked);
+        if (!DEEP_TECH_BY_ID.biotech_gestation || !unlocked.has('biotech_gestation')) {
+          rejected.push(
+            'Biotech Helper Mech gestation requires Biotech Gestation (biotech_gestation) research.',
+          );
+        } else {
+          const existingMechs = peekWave40HelperMechs(s);
+          const courtView = resolveWave40NorlandCourtReadOnly(s);
+          const totalExisting = existingMechs.length + (courtView?.gestationJobCount ?? 0);
+          if (totalExisting >= LEADER_HELPER_MECH_CAP) {
+            rejected.push(
+              `Biotech Helper Mech cap (${LEADER_HELPER_MECH_CAP}) already reached.`,
+            );
+          } else {
+            const steelBefore = Number(s.resources.steel ?? 0);
+            const compBefore = Number(s.resources.component ?? 0);
+            const haveSteel = Math.max(0, Math.floor(steelBefore));
+            const haveComp = Math.max(0, Math.floor(compBefore));
+            if (
+              haveSteel < LEADER_HELPER_MECH_STEEL_COST ||
+              haveComp < LEADER_HELPER_MECH_COMPONENT_COST
+            ) {
+              // Strict zero-freebie atomic guard: neither Steel nor Components are touched on shortfall.
+              rejected.push(
+                `Insufficient resources to gestate ${LEADER_HELPER_MECH_LABELS[mechKind]}: need ${LEADER_HELPER_MECH_STEEL_COST} Steel and ${LEADER_HELPER_MECH_COMPONENT_COST} Components.`,
+              );
+            } else {
+              try {
+                const day = Math.max(1, Math.floor(s.day ?? 1));
+                const nextSeq = totalExisting + 1;
+                const newMech: LeaderHelperMechRecord = {
+                  id: `leader_mech_${mechKind}_d${day}_${nextSeq}`,
+                  kind: mechKind,
+                  name: LEADER_HELPER_MECH_LABELS[mechKind],
+                  gestatedDay: day,
+                  active: true,
+                };
+                s.resources.steel = Math.max(
+                  0,
+                  Math.round((steelBefore - LEADER_HELPER_MECH_STEEL_COST) * 100) / 100,
+                );
+                s.resources.component = Math.max(
+                  0,
+                  Math.round((compBefore - LEADER_HELPER_MECH_COMPONENT_COST) * 100) / 100,
+                );
+                const prevList = wave40HelperMechs.get(s) ?? [];
+                wave40HelperMechs.set(s, [...prevList, newMech]);
+
+                // Mirror into livingExpansion.norlandCourt if already persisted on GameState
+                const aug = s as GameState & {
+                  livingExpansion?: { norlandCourt?: CompactWave39NorlandCourtLike };
+                  wave39NorlandCourt?: CompactWave39NorlandCourtLike;
+                };
+                const mirrorMech = (target: CompactWave39NorlandCourtLike | undefined) => {
+                  if (!target || typeof target !== 'object') return;
+                  if (Array.isArray(target.helperMechs)) {
+                    target.helperMechs = [...target.helperMechs, { ...newMech }];
+                  } else if (Array.isArray(target.hm) || target.v === 1) {
+                    const prevHm = Array.isArray(target.hm) ? target.hm : [];
+                    target.hm = [
+                      ...prevHm.slice(-(LEADER_HELPER_MECH_CAP - 1)),
+                      { i: newMech.id.slice(0, 28), k: newMech.kind, g: day, c: 100 },
+                    ];
+                  }
+                };
+                mirrorMech(aug.livingExpansion?.norlandCourt);
+                if (aug.wave39NorlandCourt && aug.wave39NorlandCourt !== aug.livingExpansion?.norlandCourt) {
+                  mirrorMech(aug.wave39NorlandCourt);
+                }
+
+                const label = `Gestated ${newMech.name} (${nextSeq}/${LEADER_HELPER_MECH_CAP}, -${LEADER_HELPER_MECH_STEEL_COST} Steel, -${LEADER_HELPER_MECH_COMPONENT_COST} Comp)`;
+                helperMechGestated = label;
+                next.lastHelperMechOutcome = label;
+                applied.push(`Biotech Mech: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-gestate-mech-${newMech.id}`,
+                  'Leader Civic Order: Biotech Helper Mech Gestated',
+                  `Commissioned ${newMech.name} helper mech (${nextSeq}/${LEADER_HELPER_MECH_CAP} cap).`,
+                  label,
+                );
+              } catch {
+                // Atomic rollback on any unexpected failure
+                s.resources.steel = steelBefore;
+                s.resources.component = compBefore;
+                rejected.push('Biotech Helper Mech gestation failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -6072,6 +6746,9 @@ export function applyCivDirectives(
     ...(transportPodLaunched ? { transportPodLaunched } : {}),
     ...(gravshipExpeditionLaunched ? { gravshipExpeditionLaunched } : {}),
     ...(containmentReinforced ? { containmentReinforced } : {}),
+    ...(stewardMandateRenewed ? { stewardMandateRenewed } : {}),
+    ...(schemerPlotCountered ? { schemerPlotCountered } : {}),
+    ...(helperMechGestated ? { helperMechGestated } : {}),
   };
 }
 
@@ -6836,6 +7513,35 @@ export function adviserContext(s: GameState): CivilizationContext {
     }
   }
 
+  // 16. Wave 40 Norland Noble Court & Biotech Helper Mech Telemetry (strictly read-only, zero PII, zero mutations)
+  const w40Court = resolveWave40NorlandCourtReadOnly(s);
+  let stewardsDue = 0;
+  let schemers = 0;
+  let soleBooks = 0;
+  if (w40Court) {
+    const dayNow = Math.max(1, Math.floor(s.day ?? 1));
+    stewardsDue = bounded(
+      w40Court.mandates.filter(m => evaluateStewardMandate(m, dayNow).needsRenewal).length,
+      99,
+      0,
+    );
+    schemers = bounded(
+      w40Court.nobles.filter(isActiveCourtSchemer).length,
+      99,
+      0,
+    );
+    soleBooks = bounded(
+      w40Court.books.filter(isSoleRiskKnowledgeBook).length,
+      99,
+      0,
+    );
+  }
+  const helperMechs = bounded(
+    peekWave40HelperMechs(s).filter(m => m.active !== false).length,
+    99,
+    0,
+  );
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -6908,6 +7614,10 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(monolithLv ? { monolithLv } : {}),
     ...(gravshipReady ? { gravshipReady } : {}),
     ...(anomRisk > 0 ? { anomRisk } : {}),
+    ...(stewardsDue > 0 ? { stewardsDue } : {}),
+    ...(schemers > 0 ? { schemers } : {}),
+    ...(soleBooks > 0 ? { soleBooks } : {}),
+    ...(helperMechs > 0 ? { helperMechs } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -6963,7 +7673,11 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.podsReady) ||
     Boolean(brief.civ.monolithLv) ||
     Boolean(brief.civ.gravshipReady) ||
-    Boolean(brief.civ.anomRisk)
+    Boolean(brief.civ.anomRisk) ||
+    Boolean(brief.civ.stewardsDue) ||
+    Boolean(brief.civ.schemers) ||
+    Boolean(brief.civ.soleBooks) ||
+    Boolean(brief.civ.helperMechs)
       ? 1650
       : 1600;
 
@@ -7435,6 +8149,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.anomRisk !== undefined) {
       delete brief.civ.anomRisk;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.soleBooks !== undefined) {
+      delete brief.civ.soleBooks;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.helperMechs !== undefined) {
+      delete brief.civ.helperMechs;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.stewardsDue !== undefined) {
+      delete brief.civ.stewardsDue;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.schemers !== undefined) {
+      delete brief.civ.schemers;
+    }
   }
 
   return brief;
@@ -7776,6 +8502,22 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.anomRisk === 'number' && Number.isFinite(civ.anomRisk)
       ? bounded(civ.anomRisk, 95, 0)
       : 0;
+  const safeStewardsDue =
+    typeof civ.stewardsDue === 'number' && Number.isFinite(civ.stewardsDue)
+      ? bounded(civ.stewardsDue, 99, 0)
+      : 0;
+  const safeSchemers =
+    typeof civ.schemers === 'number' && Number.isFinite(civ.schemers)
+      ? bounded(civ.schemers, 99, 0)
+      : 0;
+  const safeSoleBooks =
+    typeof civ.soleBooks === 'number' && Number.isFinite(civ.soleBooks)
+      ? bounded(civ.soleBooks, 99, 0)
+      : 0;
+  const safeHelperMechs =
+    typeof civ.helperMechs === 'number' && Number.isFinite(civ.helperMechs)
+      ? bounded(civ.helperMechs, 99, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -7903,6 +8645,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeMonolithLv ? { monolithLv: safeMonolithLv } : {}),
     ...(safeGravshipReady ? { gravshipReady: true } : {}),
     ...(safeAnomRisk > 0 ? { anomRisk: safeAnomRisk } : {}),
+    ...(safeStewardsDue > 0 ? { stewardsDue: safeStewardsDue } : {}),
+    ...(safeSchemers > 0 ? { schemers: safeSchemers } : {}),
+    ...(safeSoleBooks > 0 ? { soleBooks: safeSoleBooks } : {}),
+    ...(safeHelperMechs > 0 ? { helperMechs: safeHelperMechs } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -8009,6 +8755,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'launch_transport_pod',
   'launch_gravship_expedition',
   'reinforce_containment',
+  'renew_steward_mandate',
+  'counter_schemer_plot',
+  'gestate_helper_mech',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -8867,6 +9616,104 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 40 strictly validated Leader-only directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.renew_steward_mandate !== undefined && parsed.renew_steward_mandate !== null) {
+    const rsm = parsed.renew_steward_mandate;
+    if (rsm === true) {
+      directives.renew_steward_mandate = true;
+      hasAny = true;
+    } else if (
+      isSafeCouncilString(rsm, 1, 32, secretToBlock) &&
+      /^[a-zA-Z0-9_-]{1,32}$/.test(rsm.trim())
+    ) {
+      directives.renew_steward_mandate = rsm.trim();
+      hasAny = true;
+    } else if (isPlainObject(rsm)) {
+      const validKeysOnly = Object.keys(rsm).every(
+        k => k === 'stewardId' || k === 'assignedBuildingCount',
+      );
+      const validSteward =
+        rsm.stewardId === undefined ||
+        (isSafeCouncilString(rsm.stewardId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(rsm.stewardId.trim()));
+      const validCount =
+        rsm.assignedBuildingCount === undefined ||
+        (typeof rsm.assignedBuildingCount === 'number' &&
+          Number.isInteger(rsm.assignedBuildingCount) &&
+          rsm.assignedBuildingCount >= 1 &&
+          rsm.assignedBuildingCount <= STEWARD_MAX_BUILDINGS);
+      if (validKeysOnly && validSteward && validCount) {
+        directives.renew_steward_mandate = {
+          ...(rsm.stewardId !== undefined ? { stewardId: (rsm.stewardId as string).trim() } : {}),
+          ...(rsm.assignedBuildingCount !== undefined
+            ? { assignedBuildingCount: rsm.assignedBuildingCount as number }
+            : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.counter_schemer_plot !== undefined && parsed.counter_schemer_plot !== null) {
+    const csp = parsed.counter_schemer_plot;
+    if (csp === true) {
+      directives.counter_schemer_plot = true;
+      hasAny = true;
+    } else if (
+      typeof csp === 'string' &&
+      (VALID_COUNTER_SCHEMER_METHODS as readonly string[]).includes(csp)
+    ) {
+      directives.counter_schemer_plot = csp as CounterSchemerMethod;
+      hasAny = true;
+    } else if (isPlainObject(csp)) {
+      const validKeysOnly = Object.keys(csp).every(
+        k => k === 'schemerId' || k === 'method' || k === 'silverGift',
+      );
+      const validSchemer =
+        csp.schemerId === undefined ||
+        (isSafeCouncilString(csp.schemerId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(csp.schemerId.trim()));
+      const validMethod =
+        csp.method === undefined ||
+        (typeof csp.method === 'string' &&
+          (VALID_COUNTER_SCHEMER_METHODS as readonly string[]).includes(csp.method));
+      const validGift =
+        csp.silverGift === undefined ||
+        (typeof csp.silverGift === 'number' &&
+          Number.isInteger(csp.silverGift) &&
+          csp.silverGift >= LEADER_COUNTER_SCHEMER_BUY_OFF_SILVER_COST &&
+          csp.silverGift <= 500);
+      if (validKeysOnly && validSchemer && validMethod && validGift) {
+        directives.counter_schemer_plot = {
+          ...(csp.schemerId !== undefined ? { schemerId: (csp.schemerId as string).trim() } : {}),
+          ...(csp.method !== undefined ? { method: csp.method as CounterSchemerMethod } : {}),
+          ...(csp.silverGift !== undefined ? { silverGift: csp.silverGift as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.gestate_helper_mech !== undefined && parsed.gestate_helper_mech !== null) {
+    const ghm = parsed.gestate_helper_mech;
+    if (
+      typeof ghm === 'string' &&
+      (VALID_LEADER_HELPER_MECH_KINDS as readonly string[]).includes(ghm)
+    ) {
+      directives.gestate_helper_mech = ghm as LeaderHelperMechKind;
+      hasAny = true;
+    } else if (isPlainObject(ghm)) {
+      const validKeysOnly = Object.keys(ghm).every(k => k === 'kind');
+      const validKind =
+        typeof ghm.kind === 'string' &&
+        (VALID_LEADER_HELPER_MECH_KINDS as readonly string[]).includes(ghm.kind);
+      if (validKeysOnly && validKind) {
+        directives.gestate_helper_mech = { kind: ghm.kind as LeaderHelperMechKind };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -9039,6 +9886,9 @@ export async function requestCouncilAdvice(
     '"launch_transport_pod":{"kind":"gift_pod|emergency_supply_drop|rapid_assault_pod","distanceTiles":12,"targetId":"outlander_union","cargo":{"medicine":4},"silver":50} (spends real 2.25 Chemfuel/tile and conserved cargo/Silver from a ready Pod Launcher), ' +
     '"launch_gravship_expedition":"sunken_mech_vault|glacial_reliquary|volcanic_bioferrite_vent|sky_dock_derelict|archon_observatory" (only when civ.gravshipReady is true; spends real Chemfuel, Meals & Medicine), ' +
     '"reinforce_containment":true (only when civ.anomRisk>=5; spends real Steel & Components to harden the highest-risk Containment Cell), ' +
+    '"renew_steward_mandate":true (only when civ.stewardsDue>0; spends real 15 Silver to renew an expired 3-day Steward Mandate), ' +
+    '"counter_schemer_plot":"expose|buy_off" (only when civ.schemers>0; spends real 25 Silver to expose or 40 Silver to buy off a plotting noble), ' +
+    '"gestate_helper_mech":"agrihand|lifter|constructoid" (requires biotech_gestation tech & cap 6; spends real 55 Steel & 4 Components), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

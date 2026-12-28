@@ -1,7 +1,7 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BookOpen, Bot, Brain, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Brain, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Globe, Hammer, History, Pause, Play, Radio, Rocket, ScanEye, Shield, Skull, Sparkles, Wine, X } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
@@ -950,6 +950,449 @@ export function buildWatchAiMindHudViewModel(state: GameState): WatchAiMindHudVi
   };
 }
 
+export interface Wave40CivPulseViewModel {
+  eraTier: number;
+  eraLabel: string;
+  federationMembersCount: number;
+  federationName: string | null;
+  federationLabel: string;
+  powerArmorCount: number;
+  helperMechsCount: number;
+  forcesLabel: string;
+  monolithLevel: 0 | 1 | 2 | 3;
+  monolithLabel: string;
+  gravshipModulesInstalled: number;
+  gravshipModulesRequired: 4;
+  gravshipReady: boolean;
+  gravshipInFlight: boolean;
+  gravshipLabel: string;
+  endgameLabel: string;
+  summaryLine: string;
+}
+
+const WAVE40_POWER_ARMOR_SUIT_IDS = new Set([
+  'recon_armor',
+  'marine_armor',
+  'cataphract_armor',
+  'power_armor',
+]);
+
+// CompactArmorySave indices in ALL_EQUIPMENT_IDS (10 weapons + ARMOR_IDS):
+// 14 = recon_armor, 16 = marine_armor, 18 = cataphract_armor
+const WAVE40_COMPACT_POWER_ARMOR_INDICES = new Set([14, 16, 18]);
+
+function isWave40PowerArmorId(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const key = raw.trim().toLowerCase();
+  return WAVE40_POWER_ARMOR_SUIT_IDS.has(key);
+}
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function readWave40ActiveEra(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): { tier: number; label: string } {
+  let tier = 1;
+  let label = 'Frontier Timber';
+
+  const arch = asRecord(le?.architecturalEvolution) ?? asRecord(stateRec?.architecturalEvolution);
+  if (arch) {
+    const rawTier = typeof arch.currentTier === 'number' && Number.isFinite(arch.currentTier)
+      ? Math.floor(arch.currentTier)
+      : 0;
+    const epochId = typeof arch.epochId === 'string' ? arch.epochId : '';
+    if (rawTier >= 3 || epochId === 'steel_citadel') {
+      tier = 3;
+      label = 'Steel & Plasteel Citadel';
+    } else if (rawTier === 2 || epochId === 'stone_masonry') {
+      tier = 2;
+      label = 'Stone Masonry Estates';
+    } else if (rawTier === 1 || epochId === 'frontier_timber') {
+      tier = 1;
+      label = 'Frontier Timber';
+    }
+  }
+
+  const techIds: string[] = [];
+  const collectTechs = (src: unknown) => {
+    if (!Array.isArray(src)) return;
+    for (const item of src) {
+      if (typeof item === 'string' && item.trim()) {
+        techIds.push(item.trim().toLowerCase());
+      }
+    }
+  };
+  collectTechs(stateRec?.deepTechUnlocked);
+  collectTechs(stateRec?.unlockedTech);
+  const researchRec = asRecord(stateRec?.research);
+  collectTechs(researchRec?.completed);
+
+  if (techIds.length > 0) {
+    const techSet = new Set(techIds);
+    const hasOrbital =
+      techSet.has('gravship_propulsion') ||
+      techSet.has('orbital_trade') ||
+      techSet.has('biotech_gestation') ||
+      techSet.has('bionics') ||
+      techSet.has('power_armor') ||
+      techSet.has('cataphract_armor') ||
+      techSet.has('marine_armor') ||
+      techSet.has('recon_armor');
+    const hasMechanized =
+      techSet.has('mechanized_farming') ||
+      techSet.has('auto_irrigator');
+    const hasIndustrial =
+      techSet.has('electricity') ||
+      techSet.has('metallurgy') ||
+      techSet.has('vault_metallurgy') ||
+      techSet.has('machining') ||
+      techSet.has('fabrication');
+    const hasMasonry =
+      techSet.has('stonecutting') ||
+      techSet.has('masonry');
+
+    if (hasOrbital && tier < 4) {
+      tier = 4;
+      label = 'Biotech & Orbital';
+    } else if (hasMechanized && tier < 3) {
+      tier = 3;
+      label = 'Mechanized Era';
+    } else if (hasIndustrial && tier < 3) {
+      tier = 3;
+      label = 'Industrial Power';
+    } else if (hasMasonry && tier < 2) {
+      tier = 2;
+      label = 'Stone Masonry Estates';
+    }
+  }
+
+  return { tier, label };
+}
+
+function readWave40Federation(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): { count: number; name: string | null; label: string } {
+  const fed =
+    asRecord(le?.federation) ??
+    asRecord(stateRec?.wave35Federation) ??
+    asRecord(stateRec?.federation);
+
+  let count = 0;
+  let rawName = '';
+
+  if (fed) {
+    if (Array.isArray(fed.members)) {
+      for (const m of fed.members) {
+        const mRec = asRecord(m);
+        if (!mRec) continue;
+        if (mRec.status === 'seceded') continue;
+        count += 1;
+      }
+      const charter = asRecord(fed.charter);
+      if (typeof charter?.name === 'string') rawName = charter.name;
+    } else if (Array.isArray(fed.m)) {
+      for (const tuple of fed.m) {
+        if (Array.isArray(tuple) && tuple.length > 0) {
+          // CompactMemberTuple status index is optional; count valid member tuples
+          count += 1;
+        }
+      }
+      if (Array.isArray(fed.ch) && typeof fed.ch[0] === 'string') {
+        rawName = fed.ch[0];
+      }
+    }
+  }
+
+  const sanitizedName = rawName ? adviserModule.sanitizeCouncilText(rawName, 28) : '';
+  const name = sanitizedName || null;
+  const label =
+    count > 0
+      ? `${count} ${count === 1 ? 'Member' : 'Members'}`
+      : 'Independent';
+
+  return { count, name, label };
+}
+
+function readWave40PowerArmorCount(
+  state: GameState | null | undefined,
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): number {
+  const armory =
+    asRecord(le?.rimworldArmory) ??
+    asRecord(le?.weaponsArmor) ??
+    asRecord(le?.rimworldWeaponsArmor) ??
+    asRecord(stateRec?.rimworldArmory) ??
+    asRecord(stateRec?.weaponsArmor);
+
+  let count = 0;
+  let foundArmorySource = false;
+
+  if (armory) {
+    if (Array.isArray(armory.stockpile)) {
+      foundArmorySource = true;
+      for (const item of armory.stockpile) {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        if (isWave40PowerArmorId(rec.id ?? rec.defId)) {
+          count += 1;
+        }
+      }
+    }
+    const loadouts = asRecord(armory.colonistLoadouts) ?? asRecord(armory.loadouts);
+    if (loadouts) {
+      foundArmorySource = true;
+      for (const loadoutVal of Object.values(loadouts)) {
+        const lRec = asRecord(loadoutVal);
+        if (!lRec) continue;
+        const armorField = lRec.armor;
+        if (Array.isArray(armorField)) {
+          for (const piece of armorField) {
+            const pRec = asRecord(piece);
+            if (isWave40PowerArmorId(pRec ? (pRec.id ?? pRec.defId) : piece)) {
+              count += 1;
+            }
+          }
+        } else {
+          const pRec = asRecord(armorField);
+          if (isWave40PowerArmorId(pRec ? (pRec.id ?? pRec.defId) : armorField)) {
+            count += 1;
+          }
+        }
+      }
+    }
+    // CompactArmorySave format: { s: CompactItemTuple[], l: CompactLoadoutTuple[] }
+    if (!foundArmorySource && (Array.isArray(armory.s) || Array.isArray(armory.l))) {
+      foundArmorySource = true;
+      if (Array.isArray(armory.s)) {
+        for (const tuple of armory.s) {
+          if (Array.isArray(tuple) && typeof tuple[1] === 'number' && WAVE40_COMPACT_POWER_ARMOR_INDICES.has(tuple[1])) {
+            count += 1;
+          }
+        }
+      }
+      if (Array.isArray(armory.l)) {
+        for (const lTuple of armory.l) {
+          if (!Array.isArray(lTuple) || !Array.isArray(lTuple[2])) continue;
+          for (const armorTuple of lTuple[2]) {
+            if (
+              Array.isArray(armorTuple) &&
+              typeof armorTuple[1] === 'number' &&
+              WAVE40_COMPACT_POWER_ARMOR_INDICES.has(armorTuple[1])
+            ) {
+              count += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!foundArmorySource && Array.isArray(state?.pawns)) {
+    for (const pawn of state.pawns) {
+      if (!pawn || pawn.faction !== 'colony' || pawn.dead) continue;
+      const pRec = pawn as unknown as Record<string, unknown>;
+      if (isWave40PowerArmorId(pRec.armor)) {
+        count += 1;
+      }
+    }
+  }
+
+  return count;
+}
+
+function readWave40HelperMechsCount(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): number {
+  const seenIds = new Set<string>();
+  let anonymousCount = 0;
+
+  const collectFull = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      if (rec.active === false) continue;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+      if (id) seenIds.add(id);
+      else anonymousCount += 1;
+    }
+  };
+
+  const collectCompact = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      if (rec.a === 0) continue;
+      const id = typeof rec.i === 'string' && rec.i.trim() ? rec.i.trim() : '';
+      if (id) seenIds.add(id);
+      else anonymousCount += 1;
+    }
+  };
+
+  const court = asRecord(le?.norlandCourt) ?? asRecord(stateRec?.norlandCourt);
+  const compactCourt = asRecord(stateRec?.wave39NorlandCourt);
+  const arch = asRecord(le?.architecturalEvolution) ?? asRecord(stateRec?.architecturalEvolution);
+
+  collectFull(court?.helperMechs);
+  collectFull(court?.mechs);
+  collectCompact(court?.hm);
+  collectCompact(compactCourt?.hm);
+  collectFull(arch?.helperMechs);
+  collectFull(le?.helperMechs);
+
+  return seenIds.size + anonymousCount;
+}
+
+function readWave40AnomalyOdyssey(
+  state: GameState | null | undefined,
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): {
+  monolithLevel: 0 | 1 | 2 | 3;
+  monolithLabel: string;
+  gravshipModulesInstalled: number;
+  gravshipReady: boolean;
+  gravshipInFlight: boolean;
+  gravshipLabel: string;
+} {
+  const ao =
+    asRecord(le?.anomalyOdyssey) ??
+    asRecord(stateRec?.wave38AnomalyOdyssey) ??
+    asRecord(stateRec?.anomalyOdyssey);
+
+  let rawLevel = 0;
+  let modulesInstalled = 0;
+  let hull = 0;
+  let inFlight = false;
+  let onCooldown = false;
+  const currentDay = typeof state?.day === 'number' && Number.isFinite(state.day) ? state.day : 0;
+
+  if (ao) {
+    const monolith = asRecord(ao.monolith);
+    if (monolith && typeof monolith.level === 'number' && Number.isFinite(monolith.level)) {
+      rawLevel = Math.floor(monolith.level);
+    } else if (Array.isArray(ao.m) && typeof ao.m[0] === 'number' && Number.isFinite(ao.m[0])) {
+      rawLevel = Math.floor(ao.m[0]);
+    }
+
+    const gravship = asRecord(ao.gravship);
+    if (gravship) {
+      const mods = asRecord(gravship.modules);
+      if (mods) {
+        for (const key of ['gravcore', 'thrusters', 'chemfuel_tank', 'crew_cabins']) {
+          const val = mods[key];
+          if (typeof val === 'number' && Number.isFinite(val) && val >= 1) {
+            modulesInstalled += 1;
+          }
+        }
+      }
+      hull = typeof gravship.hull === 'number' && Number.isFinite(gravship.hull) ? gravship.hull : 0;
+      inFlight = Boolean(gravship.activeExpedition);
+      const cdDay =
+        typeof gravship.cooldownUntilDay === 'number' && Number.isFinite(gravship.cooldownUntilDay)
+          ? gravship.cooldownUntilDay
+          : 0;
+      onCooldown = cdDay > currentDay;
+    } else {
+      const compactG = asRecord(ao.g);
+      if (compactG) {
+        if (Array.isArray(compactG.md)) {
+          for (let i = 0; i < Math.min(4, compactG.md.length); i += 1) {
+            const val = compactG.md[i];
+            if (typeof val === 'number' && Number.isFinite(val) && val >= 1) {
+              modulesInstalled += 1;
+            }
+          }
+        }
+        hull = typeof compactG.h === 'number' && Number.isFinite(compactG.h) ? compactG.h : 0;
+        inFlight = Boolean(compactG.ax);
+        const cdDay =
+          typeof compactG.cd === 'number' && Number.isFinite(compactG.cd) ? compactG.cd : 0;
+        onCooldown = cdDay > currentDay;
+      }
+    }
+  }
+
+  const monolithLevel = (Math.max(0, Math.min(3, rawLevel)) as 0 | 1 | 2 | 3);
+  const monolithLabel =
+    monolithLevel === 3
+      ? 'Tier 3 Ascendant'
+      : monolithLevel === 2
+        ? 'Tier 2 Resonant'
+        : monolithLevel === 1
+          ? 'Tier 1 Awakening'
+          : 'Dormant';
+
+  const gravshipReady = modulesInstalled >= 4 && hull > 0 && !inFlight && !onCooldown;
+  const gravshipLabel = inFlight
+    ? 'In Flight'
+    : gravshipReady
+      ? 'Launch Ready'
+      : modulesInstalled >= 4 && onCooldown
+        ? 'Refueling'
+        : modulesInstalled > 0
+          ? `${modulesInstalled}/4 Modules`
+          : 'Not Built';
+
+  return {
+    monolithLevel,
+    monolithLabel,
+    gravshipModulesInstalled: modulesInstalled,
+    gravshipReady,
+    gravshipInFlight: inFlight,
+    gravshipLabel,
+  };
+}
+
+/**
+ * Pure zero-mutation Wave 40 Civilization Pulse summary for the WatchBar sheet/overlay.
+ * Safely reads `livingExpansion` (full or compact save forms) with deterministic fallback
+ * and zero dependency on `liveRuntimeBridge`.
+ */
+export function buildWave40CivPulseViewModel(state: GameState): Wave40CivPulseViewModel {
+  const stateRec = asRecord(state);
+  const le = asRecord(stateRec?.livingExpansion);
+
+  const era = readWave40ActiveEra(stateRec, le);
+  const fed = readWave40Federation(stateRec, le);
+  const powerArmorCount = readWave40PowerArmorCount(state, stateRec, le);
+  const helperMechsCount = readWave40HelperMechsCount(stateRec, le);
+  const ao = readWave40AnomalyOdyssey(state, stateRec, le);
+
+  const forcesLabel = `${powerArmorCount} Armor · ${helperMechsCount} ${helperMechsCount === 1 ? 'Mech' : 'Mechs'}`;
+  const endgameLabel = `Monolith: ${ao.monolithLabel} · Gravship: ${ao.gravshipLabel}`;
+  const summaryLine = `${era.label} · Federation: ${fed.label} · ${forcesLabel} · ${endgameLabel}`;
+
+  return {
+    eraTier: era.tier,
+    eraLabel: era.label,
+    federationMembersCount: fed.count,
+    federationName: fed.name,
+    federationLabel: fed.label,
+    powerArmorCount,
+    helperMechsCount,
+    forcesLabel,
+    monolithLevel: ao.monolithLevel,
+    monolithLabel: ao.monolithLabel,
+    gravshipModulesInstalled: ao.gravshipModulesInstalled,
+    gravshipModulesRequired: 4,
+    gravshipReady: ao.gravshipReady,
+    gravshipInFlight: ao.gravshipInFlight,
+    gravshipLabel: ao.gravshipLabel,
+    endgameLabel,
+    summaryLine,
+  };
+}
+
 interface WatchBarProps {
   state: GameState;
   follow: string | null;
@@ -964,6 +1407,7 @@ interface WatchBarProps {
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
   onTakeOver: (scope:'task'|'colony',projectId?:string) => void;
+  initialAiMindOpen?: boolean;
 }
 
 const silentCaptions = new WeakSet<GameState>();
@@ -994,12 +1438,12 @@ function useScene(state: GameState) {
   return scene;
 }
 
-export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onOpenLiveDrama, onOpenTrade, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
+export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onOpenLiveDrama, onOpenTrade, onSpeed, onPlans, onTakeOver, onBeginHandsFree, initialAiMindOpen = false }: WatchBarProps) {
   const plan = watchProject(state);
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
   const [panel,setPanel] = useState<Panel>();
-  const [aiMindOpen, setAiMindOpen] = useState(false);
+  const [aiMindOpen, setAiMindOpen] = useState(Boolean(initialAiMindOpen));
   const [gatesVersion, setGatesVersion] = useState(0);
   const resume = useRef<GameState['speed']>(0);
   useEffect(() => {
@@ -1183,6 +1627,10 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const aiMindHud = useMemo(
     () => (aiMindOpen ? buildWatchAiMindHudViewModel(state) : null),
     [aiMindOpen, state, state.day, spotlightBucket, state.living?.serial, phoneTraceKey, liveMindTickKey]
+  );
+  const civPulse = useMemo(
+    () => (aiMindOpen ? buildWave40CivPulseViewModel(state) : null),
+    [aiMindOpen, state, state.day, spotlightBucket, liveMindTickKey]
   );
   const showPulseStrip =
     true ||
@@ -1577,8 +2025,110 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       >
         <div
           onClick={(e) => e.stopPropagation()}
-          className="w-full max-w-[min(100%,520px)] max-h-[calc(100dvh-16px)] sm:max-h-[86dvh] min-w-0 flex flex-col overflow-hidden"
+          className="w-full max-w-[min(100%,520px)] max-h-[calc(100dvh-16px)] sm:max-h-[86dvh] min-w-0 flex flex-col overflow-hidden gap-1.5"
         >
+          {civPulse && (
+            <section
+              data-testid="watchbar-civ-pulse-strip"
+              aria-label="Civilization Pulse"
+              className="shrink-0 rounded-2xl bg-slate-950/95 border border-slate-700/75 px-3 py-2 shadow-xl min-w-0 overflow-hidden"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Crown size={14} className="text-amber-300 shrink-0" aria-hidden />
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-slate-200 truncate">
+                    Civilization Pulse
+                  </span>
+                  <span
+                    data-testid="watchbar-civ-pulse-era-badge"
+                    className="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/35 text-[10px] font-semibold text-amber-200 truncate"
+                  >
+                    {civPulse.eraLabel}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="watchbar-civ-pulse-plans-btn"
+                    onClick={() => {
+                      setAiMindOpen(false);
+                      onPlans();
+                    }}
+                    disabled={!onPlans}
+                    aria-label="Open Colony Plans"
+                    className="min-h-[44px] px-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-600/60 text-xs font-semibold text-slate-100 disabled:opacity-50 disabled:text-slate-400 transition inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <ClipboardList size={13} className="shrink-0" aria-hidden />
+                    <span>Plans</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="watchbar-civ-pulse-close-btn"
+                    onClick={() => setAiMindOpen(false)}
+                    disabled={false}
+                    aria-label="Close Civilization Pulse and AI Mind"
+                    className="min-h-[44px] px-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700/70 text-xs font-semibold text-slate-200 disabled:opacity-50 disabled:text-slate-400 transition inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <X size={13} className="shrink-0" aria-hidden />
+                    <span>Close</span>
+                  </button>
+                </div>
+              </div>
+              <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-4 gap-1.5 min-w-0">
+                <div
+                  data-testid="watchbar-civ-pulse-era"
+                  className="rounded-xl bg-slate-900/85 border border-slate-700/60 px-2 py-1.5 min-w-0"
+                >
+                  <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    <Sparkles size={11} className="text-amber-300 shrink-0" aria-hidden />
+                    <span className="truncate">Active Era</span>
+                  </div>
+                  <div className="text-xs font-bold text-slate-100 truncate mt-0.5" title={civPulse.eraLabel}>
+                    {civPulse.eraLabel}
+                  </div>
+                </div>
+                <div
+                  data-testid="watchbar-civ-pulse-federation"
+                  className="rounded-xl bg-slate-900/85 border border-slate-700/60 px-2 py-1.5 min-w-0"
+                >
+                  <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    <Globe size={11} className="text-sky-300 shrink-0" aria-hidden />
+                    <span className="truncate">Federation</span>
+                  </div>
+                  <div
+                    className="text-xs font-bold text-slate-100 truncate mt-0.5 rf-nums"
+                    title={civPulse.federationName ? `${civPulse.federationName} (${civPulse.federationLabel})` : civPulse.federationLabel}
+                  >
+                    {civPulse.federationLabel}
+                  </div>
+                </div>
+                <div
+                  data-testid="watchbar-civ-pulse-forces"
+                  className="rounded-xl bg-slate-900/85 border border-slate-700/60 px-2 py-1.5 min-w-0"
+                >
+                  <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    <Shield size={11} className="text-emerald-300 shrink-0" aria-hidden />
+                    <span className="truncate">Armor &amp; Mechs</span>
+                  </div>
+                  <div className="text-xs font-bold text-slate-100 truncate mt-0.5 rf-nums" title={civPulse.forcesLabel}>
+                    {civPulse.forcesLabel}
+                  </div>
+                </div>
+                <div
+                  data-testid="watchbar-civ-pulse-endgame"
+                  className="rounded-xl bg-slate-900/85 border border-slate-700/60 px-2 py-1.5 min-w-0"
+                >
+                  <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    <Rocket size={11} className="text-violet-300 shrink-0" aria-hidden />
+                    <span className="truncate">Monolith &amp; Ship</span>
+                  </div>
+                  <div className="text-[11px] font-bold text-slate-100 truncate mt-0.5" title={civPulse.endgameLabel}>
+                    {civPulse.monolithLabel} · {civPulse.gravshipLabel}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
           <Suspense
             fallback={
               <div
@@ -1597,7 +2147,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
                   onFollow(actorId);
                 }
               }}
-              className="max-h-full min-h-0"
+              className="flex-1 max-h-full min-h-0"
             />
           </Suspense>
         </div>

@@ -245,6 +245,10 @@ import { runWave39LiveCourtMechsBridgeTests } from './wave39LiveCourtMechsBridge
 import { runWave39CourtMechsUiTests } from './wave39CourtMechsUi.test';
 import { runWave39MechsCourt25dTests } from './wave39MechsCourt25d.test';
 import { runWave39AutoColdMechsTests } from './wave39AutoColdMechs.test';
+import { runWave40StrategicSiegeAiTests } from './wave40StrategicSiegeAi.test';
+import { runWave40LlmCourtMechsTests } from './wave40LlmCourtMechs.test';
+import { runWave40DistrictPlannerTests } from './wave40DistrictPlanner.test';
+import { runWave40WatchBarPolishTests } from './wave40WatchBarPolish.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6078,6 +6082,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 293 (Wave 39 Norland Noble Court, 3-Day Mandates, Mortal Knowledge Books & Biotech Helper Mech Bay UI in CivicDynastyTab — >=44px & Zero Mutation)',fn:async()=>{const r=runWave39CourtMechsUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
   {name:'Suite 294 (Wave 39 2.5D Mech Gestator, Agrihand/Lifter/Constructoid Helper Mechs & Noble Steward/Schemer Auras in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave39MechsCourt25dTests();if(r.failed>0)throw new Error(`Wave 39 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 39 2.5D Mech Gestator, Helper Mechs & Noble Court visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 295 (Wave 39 Autopilot Cold-Chain/Comfort Scaling & Biotech Helper Mech Gestation in autoIndustry.ts — Day 10+ Shields & Zero Freebies)',fn:async()=>{const r=await runWave39AutoColdMechsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 296 (Wave 40 RimWorld Strategic Enemy Sieges, Sappers & Breachers AI — 4 Archetypes, 18s Mortar Shelling, Counter-Battery & Zero Enemy Nerfs)',fn:async()=>{const r=await runWave40StrategicSiegeAiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 297 (Wave 40 Leader LLM Norland Court & Biotech Helper Mechs Directives — renew_steward_mandate, counter_schemer_plot & gestate_helper_mech)',fn:async()=>{const r=await runWave40LlmCourtMechsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 298 (Wave 40 Living Multi-District City Planning in neighborhood.ts — 4 Named Quarters, Day 14+ Real-Cost Blueprints & Path Clearance)',fn:async()=>{const r=runWave40DistrictPlannerTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 299 (Wave 40 Civilization Pulse & Mobile WatchBar UX Polish — 390x844/844x390 Zero-Clutter, >=44px & Suite 237 Clean)',fn:async()=>{const r=runWave40WatchBarPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

@@ -5953,7 +5953,1110 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
+  if (s.day >= DISTRICT_PLANNER_MIN_DAY) {
+    if (planAutonomousCityDistricts(s).planned) {
+      return true;
+    }
+  }
+
   return false;
 }
+
+// ============================================================================
+// WAVE 40 TRACK 3 — Living Multi-District City Planning (Day 14+ Gated)
+// Pure read-only 4-quarter city scorer + deterministic autonomous district
+// planner with strict resource reserves, doorway/road path-clearance guards,
+// atomic blueprint rollback, zero freebies, and zero nondeterministic RNG.
+// ============================================================================
+
+export const DISTRICT_PLANNER_MIN_DAY = 14;
+
+export type DistrictQuarterId =
+  | 'residential_estate'
+  | 'industrial_forge'
+  | 'biotech_research'
+  | 'fortified_bastion';
+
+export type DistrictQuarterName =
+  | 'Residential Estate Quarter'
+  | 'Industrial Forge Quarter'
+  | 'Biotech & Research Quarter'
+  | 'Fortified Bastion Perimeter';
+
+export type DistrictQuarterTier = 'nascent' | 'developing' | 'established' | 'metropolitan';
+
+export type DistrictCityTier =
+  | 'frontier_outpost'
+  | 'district_town'
+  | 'regional_city'
+  | 'citadel_metropolis';
+
+export interface DistrictCostBreakdown {
+  wood: number;
+  stone: number;
+  steel: number;
+  component: number;
+  silver: number;
+}
+
+export interface DistrictBuildAction {
+  key: string;
+  label: string;
+  quarterId: DistrictQuarterId;
+  kind: 'single' | 'multi';
+  primaryStructure: StructureType;
+  reason: string;
+  estimatedCost: DistrictCostBreakdown;
+}
+
+export interface DistrictQuarterScore {
+  id: DistrictQuarterId;
+  name: DistrictQuarterName;
+  score: number;
+  tier: DistrictQuarterTier;
+  structureCount: number;
+  roomCount: number;
+  anchor: Point | null;
+  strengths: string[];
+  deficits: string[];
+  recommendedAction: DistrictBuildAction | null;
+  priority: number;
+}
+
+export interface ColonyDistrictQuartersReport {
+  day: number;
+  unlocked: boolean;
+  quarters: DistrictQuarterScore[];
+  overallScore: number;
+  cityTier: DistrictCityTier;
+  weakestQuarter: DistrictQuarterId;
+  strongestQuarter: DistrictQuarterId;
+  recommendedQuarter: DistrictQuarterId | null;
+  digest: string;
+}
+
+export interface AutonomousDistrictPlanResult {
+  planned: boolean;
+  reason: string;
+  quarterId?: DistrictQuarterId;
+  quarterName?: DistrictQuarterName;
+  actionKey?: string;
+  label?: string;
+  projectId?: string;
+  cells?: Cell[];
+  paid?: DistrictCostBreakdown;
+  report: ColonyDistrictQuartersReport;
+}
+
+const DISTRICT_QUARTER_NAMES: Record<DistrictQuarterId, DistrictQuarterName> = {
+  residential_estate: 'Residential Estate Quarter',
+  industrial_forge: 'Industrial Forge Quarter',
+  biotech_research: 'Biotech & Research Quarter',
+  fortified_bastion: 'Fortified Bastion Perimeter',
+};
+
+function clampQuarterScore(v: number): number {
+  return Math.max(0, Math.min(100, Math.round(v)));
+}
+
+function classifyQuarterTier(score: number): DistrictQuarterTier {
+  if (score >= 85) return 'metropolitan';
+  if (score >= 60) return 'established';
+  if (score >= 30) return 'developing';
+  return 'nascent';
+}
+
+function classifyCityTier(overall: number): DistrictCityTier {
+  if (overall >= 82) return 'citadel_metropolis';
+  if (overall >= 60) return 'regional_city';
+  if (overall >= 35) return 'district_town';
+  return 'frontier_outpost';
+}
+
+function formatCityTierLabel(tier: DistrictCityTier): string {
+  switch (tier) {
+    case 'citadel_metropolis':
+      return 'Citadel Metropolis';
+    case 'regional_city':
+      return 'Regional City';
+    case 'district_town':
+      return 'District Town';
+    default:
+      return 'Frontier Outpost';
+  }
+}
+
+function computeCellsCost(orderCells: ReadonlyArray<Cell>): DistrictCostBreakdown {
+  let wood = 0;
+  let stone = 0;
+  let steel = 0;
+  let component = 0;
+  let silver = 0;
+  for (const cell of orderCells) {
+    const cost = STRUCTURES[cell.structure]?.cost;
+    if (!cost) continue;
+    wood += cost.wood ?? 0;
+    stone += cost.stone ?? 0;
+    steel += cost.steel ?? 0;
+    component += cost.component ?? 0;
+    silver += cost.silver ?? 0;
+  }
+  return { wood, stone, steel, component, silver };
+}
+
+function singleStructureCost(structure: StructureType): DistrictCostBreakdown {
+  const cost = STRUCTURES[structure]?.cost;
+  return {
+    wood: cost?.wood ?? 0,
+    stone: cost?.stone ?? 0,
+    steel: cost?.steel ?? 0,
+    component: cost?.component ?? 0,
+    silver: cost?.silver ?? 0,
+  };
+}
+
+function centroidOfTiles(tiles: ReadonlyArray<Tile>): Point | null {
+  if (!tiles.length) return null;
+  let sx = 0;
+  let sy = 0;
+  for (const t of tiles) {
+    sx += t.x;
+    sy += t.y;
+  }
+  return {
+    x: Math.round(sx / tiles.length),
+    y: Math.round(sy / tiles.length),
+  };
+}
+
+function collectTilesForTypes(
+  structureTiles: Partial<Record<StructureType, Tile[]>>,
+  types: ReadonlyArray<StructureType>
+): Tile[] {
+  const out: Tile[] = [];
+  for (const st of types) {
+    const list = structureTiles[st];
+    if (list && list.length) {
+      for (const t of list) out.push(t);
+    }
+  }
+  return out;
+}
+
+function buildEstateWingCells(origin: Point, wallType: 'stone_wall' | 'wood_wall'): Cell[] {
+  const floorType: 'stone_floor' | 'wood_floor' = wallType === 'stone_wall' ? 'stone_floor' : 'wood_floor';
+  const out: Cell[] = [];
+  const w = 5;
+  const h = 5;
+  const doorDx = 2;
+  for (let dy = 0; dy < h; dy++) {
+    for (let dx = 0; dx < w; dx++) {
+      const edge = dx === 0 || dy === 0 || dx === w - 1 || dy === h - 1;
+      const x = origin.x + dx;
+      const y = origin.y + dy;
+      if (edge) {
+        out.push({ x, y, structure: dy === h - 1 && dx === doorDx ? 'door' : wallType });
+      } else if (dy === 1 && (dx === 1 || dx === 3)) {
+        out.push({ x, y, structure: 'bed' });
+      } else if (dy === 2 && dx === 1) {
+        out.push({ x, y, structure: 'table' });
+      } else if (dy === 2 && dx === 3) {
+        out.push({ x, y, structure: 'torch' });
+      } else {
+        out.push({ x, y, structure: floorType });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure read-only scorer for the colony's 4 named urban quarters:
+ * - Residential Estate Quarter
+ * - Industrial Forge Quarter
+ * - Biotech & Research Quarter
+ * - Fortified Bastion Perimeter
+ *
+ * Strictly zero-mutation and deterministic (0 nondeterministic RNG).
+ */
+export function evaluateColonyDistrictQuarters(s: GameState): ColonyDistrictQuartersReport {
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const rooms = analyzeAllRooms(s);
+  const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  const pop = Math.max(1, residents.length);
+  const existingLedger = civLedgers.get(s);
+  const vetoed = existingLedger?.vetoedKeys;
+  const isVetoed = (key: string) => Boolean(vetoed?.has(key));
+
+  // -------------------------------------------------------------------------
+  // 1. Residential Estate Quarter
+  // -------------------------------------------------------------------------
+  const residentialTypes: StructureType[] = [
+    'bed',
+    'table',
+    'tavern_bar',
+    'hearth_cafe',
+    'game_hall',
+    'horseshoe_pin',
+    'lamp',
+    'torch',
+    'shelf',
+  ];
+  const residentialTiles = collectTilesForTypes(idx.structureTiles, residentialTypes);
+  const residentialRooms = rooms.filter((r) =>
+    r.dynamicFunction === 'private_bedroom' ||
+    r.dynamicFunction === 'couple_bedroom' ||
+    r.dynamicFunction === 'barracks' ||
+    r.dynamicFunction === 'dining' ||
+    r.dynamicFunction === 'tavern' ||
+    r.dynamicFunction === 'hearth_cafe' ||
+    r.dynamicFunction === 'entertainment_hall'
+  );
+  const privateAndCoupleRooms = rooms.filter(
+    (r) => r.dynamicFunction === 'private_bedroom' || r.dynamicFunction === 'couple_bedroom'
+  ).length;
+  const estateHalls = rooms.filter((r) => r.area >= 12).length;
+  const civicCompletedCount = existingLedger
+    ? (['mayor_manor', 'council_hall', 'wedding_pavilion'] as const).filter((k) =>
+        existingLedger.completedKeys.has(k)
+      ).length
+    : 0;
+  const socialVenueCount =
+    (c.tavern_bar ?? 0) + (c.hearth_cafe ?? 0) + (c.game_hall ?? 0) + (c.table ?? 0) + (c.horseshoe_pin ?? 0);
+  const lightingAndStorage = (c.lamp ?? 0) + (c.torch ?? 0) + (c.shelf ?? 0);
+
+  const bedCoveragePts = Math.min(30, Math.round((idx.shelteredBeds / pop) * 30));
+  const privacyPts = Math.min(25, privateAndCoupleRooms * 9);
+  const estatePts = Math.min(20, estateHalls * 7 + civicCompletedCount * 5);
+  const socialPts = Math.min(15, socialVenueCount * 4);
+  const comfortPts = Math.min(10, Math.floor(lightingAndStorage / 2) * 2);
+  const residentialScore = clampQuarterScore(bedCoveragePts + privacyPts + estatePts + socialPts + comfortPts);
+
+  const residentialStrengths: string[] = [];
+  const residentialDeficits: string[] = [];
+  if (idx.shelteredBeds >= residents.length && residents.length > 0) {
+    residentialStrengths.push('Every resident has a sheltered bed');
+  } else {
+    residentialDeficits.push('Expand sheltered housing for all residents');
+  }
+  if (privateAndCoupleRooms >= 2) residentialStrengths.push(`${privateAndCoupleRooms} private estate quarters built`);
+  else residentialDeficits.push('Add private estate quarters to reduce shared dorm crowding');
+  if (socialVenueCount >= 3) residentialStrengths.push('Active dining and social venues');
+  else residentialDeficits.push('Add dining tables or evening social venues');
+
+  let residentialRec: DistrictBuildAction | null = null;
+  const targetPrivateRooms = Math.max(2, Math.ceil(residents.length / 2));
+  if (privateAndCoupleRooms < targetPrivateRooms && !isVetoed('district_residential_estate_wing')) {
+    const wallType: 'stone_wall' | 'wood_wall' = s.research.unlocked.stonecutting ? 'stone_wall' : 'wood_wall';
+    const previewCells = buildEstateWingCells({ x: 0, y: 0 }, wallType);
+    residentialRec = {
+      key: 'district_residential_estate_wing',
+      label: wallType === 'stone_wall' ? 'Stone Estate Residence' : 'Timber Estate Residence',
+      quarterId: 'residential_estate',
+      kind: 'multi',
+      primaryStructure: 'bed',
+      reason: 'Construct a 5×5 private estate wing with two beds, dining table, and warm lighting.',
+      estimatedCost: computeCellsCost(previewCells),
+    };
+  } else if (s.research.unlocked.electricity && (c.lamp ?? 0) < 3 && !isVetoed('district_residential_lamp')) {
+    residentialRec = {
+      key: 'district_residential_lamp',
+      label: 'Estate Street Lamp',
+      quarterId: 'residential_estate',
+      kind: 'single',
+      primaryStructure: 'lamp',
+      reason: 'Illuminate the residential quarter at night with a powered Standing Lamp.',
+      estimatedCost: singleStructureCost('lamp'),
+    };
+  } else if ((c.table ?? 0) < 2 && !isVetoed('district_residential_table')) {
+    residentialRec = {
+      key: 'district_residential_table',
+      label: 'Estate Dining Table',
+      quarterId: 'residential_estate',
+      kind: 'single',
+      primaryStructure: 'table',
+      reason: 'Provide dedicated dining seating inside the residential quarter.',
+      estimatedCost: singleStructureCost('table'),
+    };
+  } else if ((c.shelf ?? 0) < Math.max(3, Math.ceil(residents.length * 0.75)) && !isVetoed('district_residential_shelf')) {
+    residentialRec = {
+      key: 'district_residential_shelf',
+      label: 'Estate Wardrobe Shelf',
+      quarterId: 'residential_estate',
+      kind: 'single',
+      primaryStructure: 'shelf',
+      reason: 'Add organized indoor wardrobe shelving for residential supplies.',
+      estimatedCost: singleStructureCost('shelf'),
+    };
+  }
+
+  const residentialQuarter: DistrictQuarterScore = {
+    id: 'residential_estate',
+    name: DISTRICT_QUARTER_NAMES.residential_estate,
+    score: residentialScore,
+    tier: classifyQuarterTier(residentialScore),
+    structureCount: residentialTiles.length,
+    roomCount: residentialRooms.length,
+    anchor: centroidOfTiles(residentialTiles),
+    strengths: residentialStrengths,
+    deficits: residentialDeficits,
+    recommendedAction: residentialRec,
+    priority: residentialRec ? clampQuarterScore(100 - residentialScore + (idx.shelteredBeds < residents.length ? 15 : 0)) : 0,
+  };
+
+  // -------------------------------------------------------------------------
+  // 2. Industrial Forge Quarter
+  // -------------------------------------------------------------------------
+  const industrialTypes: StructureType[] = [
+    'forge',
+    'mill',
+    'loom',
+    'sewing_table',
+    'stonecutter',
+    'machining_table',
+    'tool_cabinet',
+    'biofuel_refinery',
+    'fabrication_bench',
+    'electric_smelter',
+    'deep_drill',
+    'solar_panel',
+    'battery',
+    'geothermal_generator',
+    'wind_turbine',
+    'wood_generator',
+    'chemfuel_generator',
+    'power_switch',
+  ];
+  const industrialTiles = collectTilesForTypes(idx.structureTiles, industrialTypes);
+  const industrialRooms = rooms.filter(
+    (r) =>
+      r.dynamicFunction === 'workshop' ||
+      r.dynamicFunction === 'production_hall' ||
+      r.dynamicFunction === 'storage' ||
+      r.dynamicFunction === 'cellar_storage' ||
+      r.dynamicFunction === 'cold_storage'
+  );
+  const coreWorkshopCount =
+    (c.forge ?? 0) + (c.mill ?? 0) + (c.loom ?? 0) + (c.sewing_table ?? 0) + (c.stonecutter ?? 0) + (c.machining_table ?? 0);
+  const heavyMachineCount =
+    (c.biofuel_refinery ?? 0) + (c.fabrication_bench ?? 0) + (c.electric_smelter ?? 0) + (c.deep_drill ?? 0);
+  const powerInfraCount =
+    (c.solar_panel ?? 0) +
+    (c.battery ?? 0) +
+    (c.geothermal_generator ?? 0) +
+    (c.wind_turbine ?? 0) +
+    (c.wood_generator ?? 0) +
+    (c.chemfuel_generator ?? 0);
+
+  const craftPts = Math.min(30, coreWorkshopCount * 6);
+  const toolCabinetPts = (c.tool_cabinet ?? 0) > 0 ? 15 : 0;
+  const workshopRoomPts = Math.min(15, industrialRooms.length * 8);
+  const heavyPts = Math.min(25, heavyMachineCount * 7);
+  const powerPts = Math.min(15, powerInfraCount * 3);
+  const industrialScore = clampQuarterScore(craftPts + toolCabinetPts + workshopRoomPts + heavyPts + powerPts);
+
+  const industrialStrengths: string[] = [];
+  const industrialDeficits: string[] = [];
+  if (coreWorkshopCount >= 3) industrialStrengths.push(`${coreWorkshopCount} core craft benches operational`);
+  else industrialDeficits.push('Expand core craft workshops and forge capacity');
+  if ((c.tool_cabinet ?? 0) > 0) industrialStrengths.push('Tool Cabinet boosts workshop output');
+  else industrialDeficits.push('Install a Tool Cabinet to accelerate workshop labor');
+  if (heavyMachineCount >= 2) industrialStrengths.push('Advanced powered industry online');
+  else industrialDeficits.push('Add powered heavy industry such as an Electric Smelter or Deep Drill');
+
+  let industrialRec: DistrictBuildAction | null = null;
+  if (!(c.tool_cabinet ?? 0) && coreWorkshopCount >= 1 && !isVetoed('district_industrial_tool_cabinet')) {
+    industrialRec = {
+      key: 'district_industrial_tool_cabinet',
+      label: 'Workshop Tool Cabinet',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'tool_cabinet',
+      reason: 'Install a Tool Cabinet near the forge benches to speed up crafting across the Industrial Quarter.',
+      estimatedCost: singleStructureCost('tool_cabinet'),
+    };
+  } else if (s.research.unlocked.electricity && !(c.electric_smelter ?? 0) && !isVetoed('district_industrial_smelter')) {
+    industrialRec = {
+      key: 'district_industrial_smelter',
+      label: 'Electric Smelter',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'electric_smelter',
+      reason: 'Deploy an Electric Smelter in the Industrial Quarter to refine scrap and slag into Steel.',
+      estimatedCost: singleStructureCost('electric_smelter'),
+    };
+  } else if (
+    s.research.unlocked.electricity &&
+    s.research.unlocked.stonecutting &&
+    !(c.deep_drill ?? 0) &&
+    !isVetoed('district_industrial_deep_drill')
+  ) {
+    industrialRec = {
+      key: 'district_industrial_deep_drill',
+      label: 'Deep Ore Drill',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'deep_drill',
+      reason: 'Install a Deep Drill to sustain underground Steel and Stone extraction.',
+      estimatedCost: singleStructureCost('deep_drill'),
+    };
+  } else if (!(c.forge ?? 0) && !isVetoed('district_industrial_forge')) {
+    industrialRec = {
+      key: 'district_industrial_forge',
+      label: 'Charcoal Forge',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'forge',
+      reason: 'Establish a Charcoal Forge to anchor metalwork in the Industrial Quarter.',
+      estimatedCost: singleStructureCost('forge'),
+    };
+  } else if (s.research.unlocked.electricity && (c.battery ?? 0) < 4 && !isVetoed('district_industrial_battery')) {
+    industrialRec = {
+      key: 'district_industrial_battery',
+      label: 'Industrial Battery Bank',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'battery',
+      reason: 'Expand overnight reserve storage for heavy Industrial Quarter machinery.',
+      estimatedCost: singleStructureCost('battery'),
+    };
+  } else if (s.research.unlocked.electricity && (c.solar_panel ?? 0) < 4 && !isVetoed('district_industrial_solar')) {
+    industrialRec = {
+      key: 'district_industrial_solar',
+      label: 'Industrial Solar Array',
+      quarterId: 'industrial_forge',
+      kind: 'single',
+      primaryStructure: 'solar_panel',
+      reason: 'Increase daylight power generation for late-game industrial districts.',
+      estimatedCost: singleStructureCost('solar_panel'),
+    };
+  }
+
+  const industrialQuarter: DistrictQuarterScore = {
+    id: 'industrial_forge',
+    name: DISTRICT_QUARTER_NAMES.industrial_forge,
+    score: industrialScore,
+    tier: classifyQuarterTier(industrialScore),
+    structureCount: industrialTiles.length,
+    roomCount: industrialRooms.length,
+    anchor: centroidOfTiles(industrialTiles),
+    strengths: industrialStrengths,
+    deficits: industrialDeficits,
+    recommendedAction: industrialRec,
+    priority: industrialRec ? clampQuarterScore(100 - industrialScore) : 0,
+  };
+
+  // -------------------------------------------------------------------------
+  // 3. Biotech & Research Quarter
+  // -------------------------------------------------------------------------
+  const biotechTypes: StructureType[] = [
+    'research_bench',
+    'multi_analyzer',
+    'med_bed',
+    'drug_lab',
+    'herb_bench',
+    'hydroponics_basin',
+    'sun_lamp',
+    'cooler',
+  ];
+  const biotechTiles = collectTilesForTypes(idx.structureTiles, biotechTypes);
+  const biotechRooms = rooms.filter(
+    (r) => r.dynamicFunction === 'clinic' || r.dynamicFunction === 'lab'
+  );
+  const researchPts = Math.min(25, (c.research_bench ?? 0) * 15) + Math.min(15, (c.multi_analyzer ?? 0) * 15);
+  const medPts =
+    Math.min(24, (c.med_bed ?? 0) * 12) +
+    Math.min(12, (c.drug_lab ?? 0) * 12) +
+    Math.min(6, (c.herb_bench ?? 0) * 6);
+  const hydroPts = Math.min(12, (c.hydroponics_basin ?? 0) * 6) + Math.min(6, (c.sun_lamp ?? 0) * 6);
+  const biotechScore = clampQuarterScore(researchPts + medPts + hydroPts);
+
+  const biotechStrengths: string[] = [];
+  const biotechDeficits: string[] = [];
+  if ((c.research_bench ?? 0) > 0 && (c.multi_analyzer ?? 0) > 0) {
+    biotechStrengths.push('Research Desk linked with Multi-Analyzer');
+  } else {
+    biotechDeficits.push('Link a Multi-Analyzer with the Research Desk for deep tech discovery');
+  }
+  if ((c.med_bed ?? 0) >= 2 && (c.drug_lab ?? 0) > 0) {
+    biotechStrengths.push('Full clinical bay and pharmaceutical lab active');
+  } else {
+    biotechDeficits.push('Expand Med Beds and pharmaceutical Drug Lab capacity');
+  }
+  if ((c.hydroponics_basin ?? 0) >= 2) {
+    biotechStrengths.push('Indoor hydroponics biotech cultivation online');
+  } else {
+    biotechDeficits.push('Add Hydroponics Basins for year-round indoor biotech harvests');
+  }
+
+  let biotechRec: DistrictBuildAction | null = null;
+  if (
+    s.research.unlocked.electricity &&
+    (c.research_bench ?? 0) > 0 &&
+    !(c.multi_analyzer ?? 0) &&
+    !isVetoed('district_biotech_multi_analyzer')
+  ) {
+    biotechRec = {
+      key: 'district_biotech_multi_analyzer',
+      label: 'Multi-Analyzer Array',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'multi_analyzer',
+      reason: 'Link a Multi-Analyzer to the Research Desk to accelerate advanced Biotech studies.',
+      estimatedCost: singleStructureCost('multi_analyzer'),
+    };
+  } else if (s.research.unlocked.medicine_craft && (c.med_bed ?? 0) < 2 && !isVetoed('district_biotech_med_bed')) {
+    biotechRec = {
+      key: 'district_biotech_med_bed',
+      label: 'Clinical Med Bed',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'med_bed',
+      reason: 'Expand the Biotech & Research clinic ward to a second dedicated Med Bed.',
+      estimatedCost: singleStructureCost('med_bed'),
+    };
+  } else if (s.research.unlocked.medicine_craft && !(c.drug_lab ?? 0) && !isVetoed('district_biotech_drug_lab')) {
+    biotechRec = {
+      key: 'district_biotech_drug_lab',
+      label: 'Biotech Drug Lab',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'drug_lab',
+      reason: 'Construct a Drug Lab to synthesize advanced medicine and biotech compounds.',
+      estimatedCost: singleStructureCost('drug_lab'),
+    };
+  } else if (
+    s.research.unlocked.electricity &&
+    (c.hydroponics_basin ?? 0) < 2 &&
+    !isVetoed('district_biotech_hydroponics')
+  ) {
+    biotechRec = {
+      key: 'district_biotech_hydroponics',
+      label: 'Hydroponics Basin',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'hydroponics_basin',
+      reason: 'Install an indoor Hydroponics Basin for climate-proof biotech food and herb cultivation.',
+      estimatedCost: singleStructureCost('hydroponics_basin'),
+    };
+  } else if (
+    s.research.unlocked.electricity &&
+    (c.hydroponics_basin ?? 0) >= 1 &&
+    !(c.sun_lamp ?? 0) &&
+    !isVetoed('district_biotech_sun_lamp')
+  ) {
+    biotechRec = {
+      key: 'district_biotech_sun_lamp',
+      label: 'Biotech Sun Lamp',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'sun_lamp',
+      reason: 'Provide full-spectrum indoor lighting for Hydroponics Basins.',
+      estimatedCost: singleStructureCost('sun_lamp'),
+    };
+  } else if ((c.research_bench ?? 0) < 2 && !isVetoed('district_biotech_research_bench')) {
+    biotechRec = {
+      key: 'district_biotech_research_bench',
+      label: 'Secondary Research Desk',
+      quarterId: 'biotech_research',
+      kind: 'single',
+      primaryStructure: 'research_bench',
+      reason: 'Add a second Research Desk so multiple scholars can advance deep technologies in parallel.',
+      estimatedCost: singleStructureCost('research_bench'),
+    };
+  }
+
+  const biotechQuarter: DistrictQuarterScore = {
+    id: 'biotech_research',
+    name: DISTRICT_QUARTER_NAMES.biotech_research,
+    score: biotechScore,
+    tier: classifyQuarterTier(biotechScore),
+    structureCount: biotechTiles.length,
+    roomCount: biotechRooms.length,
+    anchor: centroidOfTiles(biotechTiles),
+    strengths: biotechStrengths,
+    deficits: biotechDeficits,
+    recommendedAction: biotechRec,
+    priority: biotechRec ? clampQuarterScore(100 - biotechScore) : 0,
+  };
+
+  // -------------------------------------------------------------------------
+  // 4. Fortified Bastion Perimeter
+  // -------------------------------------------------------------------------
+  const bastionTypes: StructureType[] = [
+    'stone_wall',
+    'turret',
+    'mortar',
+    'sandbag',
+    'spike_trap',
+    'prison_bed',
+  ];
+  const bastionTiles = collectTilesForTypes(idx.structureTiles, bastionTypes);
+  const stoneWallCount = c.stone_wall ?? 0;
+  const steelCitadelWalls = existingLedger?.steelReinforcedWalls.size ?? 0;
+  const turretCount = c.turret ?? 0;
+  const mortarCount = c.mortar ?? 0;
+  const sandbagCount = c.sandbag ?? 0;
+  const trapCount = c.spike_trap ?? 0;
+
+  const wallPts = Math.min(35, Math.floor(stoneWallCount / 3) * 2 + steelCitadelWalls * 4);
+  const turretPts = Math.min(25, turretCount * 9);
+  const mortarPts = Math.min(15, mortarCount * 15);
+  const coverTrapPts = Math.min(25, sandbagCount * 4 + trapCount * 4);
+  const bastionScore = clampQuarterScore(wallPts + turretPts + mortarPts + coverTrapPts);
+
+  const bastionStrengths: string[] = [];
+  const bastionDeficits: string[] = [];
+  if (stoneWallCount >= 24) bastionStrengths.push(`${stoneWallCount} fireproof stone walls anchor the perimeter`);
+  else bastionDeficits.push('Reinforce perimeter structures with fireproof Stone Walls');
+  if (turretCount >= 2) bastionStrengths.push(`${turretCount} Auto-Turrets guard key approaches`);
+  else bastionDeficits.push('Add perimeter Auto-Turrets for overlapping fire cover');
+  if (mortarCount >= 1) bastionStrengths.push('Counter-battery Mortar Artillery ready');
+  else bastionDeficits.push('Install Mortar Artillery for siege counter-battery defense');
+
+  let bastionRec: DistrictBuildAction | null = null;
+  if (
+    s.research.unlocked.precision_turrets &&
+    turretCount < 3 &&
+    !isVetoed('district_bastion_turret')
+  ) {
+    bastionRec = {
+      key: 'district_bastion_turret',
+      label: 'Bastion Auto-Turret',
+      quarterId: 'fortified_bastion',
+      kind: 'single',
+      primaryStructure: 'turret',
+      reason: 'Strengthen perimeter overlapping fire with an automated Bastion Auto-Turret.',
+      estimatedCost: singleStructureCost('turret'),
+    };
+  } else if (s.research.unlocked.metallurgy && mortarCount < 1 && !isVetoed('district_bastion_mortar')) {
+    bastionRec = {
+      key: 'district_bastion_mortar',
+      label: 'Bastion Mortar Battery',
+      quarterId: 'fortified_bastion',
+      kind: 'single',
+      primaryStructure: 'mortar',
+      reason: 'Deploy a Mortar Artillery battery to counter enemy sieges and sapper staging camps.',
+      estimatedCost: singleStructureCost('mortar'),
+    };
+  } else if (sandbagCount < 6 && !isVetoed('district_bastion_sandbag')) {
+    bastionRec = {
+      key: 'district_bastion_sandbag',
+      label: 'Bastion Sandbag Emplacement',
+      quarterId: 'fortified_bastion',
+      kind: 'single',
+      primaryStructure: 'sandbag',
+      reason: 'Extend ballistic sandbag cover along the Fortified Bastion Perimeter.',
+      estimatedCost: singleStructureCost('sandbag'),
+    };
+  } else if (trapCount < 4 && !isVetoed('district_bastion_spike_trap')) {
+    bastionRec = {
+      key: 'district_bastion_spike_trap',
+      label: 'Bastion Spike Trap',
+      quarterId: 'fortified_bastion',
+      kind: 'single',
+      primaryStructure: 'spike_trap',
+      reason: 'Lay perimeter Spike Traps along outer approaches to blunt sapper and breacher rushes.',
+      estimatedCost: singleStructureCost('spike_trap'),
+    };
+  }
+
+  const bastionQuarter: DistrictQuarterScore = {
+    id: 'fortified_bastion',
+    name: DISTRICT_QUARTER_NAMES.fortified_bastion,
+    score: bastionScore,
+    tier: classifyQuarterTier(bastionScore),
+    structureCount: bastionTiles.length,
+    roomCount: rooms.filter((r) => r.dynamicFunction !== 'outdoors').length,
+    anchor: centroidOfTiles(bastionTiles),
+    strengths: bastionStrengths,
+    deficits: bastionDeficits,
+    recommendedAction: bastionRec,
+    priority: bastionRec ? clampQuarterScore(100 - bastionScore + ((s.stats.raidersDefeated ?? 0) > 0 ? 5 : 0)) : 0,
+  };
+
+  const quarters: DistrictQuarterScore[] = [
+    residentialQuarter,
+    industrialQuarter,
+    biotechQuarter,
+    bastionQuarter,
+  ];
+  const overallScore = clampQuarterScore(
+    (residentialScore + industrialScore + biotechScore + bastionScore) / 4
+  );
+  const cityTier = classifyCityTier(overallScore);
+
+  let weakest = quarters[0];
+  let strongest = quarters[0];
+  for (const q of quarters) {
+    if (q.score < weakest.score) weakest = q;
+    if (q.score > strongest.score) strongest = q;
+  }
+
+  const actionable = quarters
+    .filter((q) => q.recommendedAction !== null)
+    .sort((a, b) => b.priority - a.priority || a.score - b.score);
+  const recommendedQuarter = actionable[0]?.id ?? null;
+
+  const digest = `City Districts (${overallScore}/100 · ${formatCityTierLabel(cityTier)}): Residential ${residentialScore}, Industrial ${industrialScore}, Biotech ${biotechScore}, Bastion ${bastionScore}.`;
+
+  return {
+    day: s.day,
+    unlocked: s.day >= DISTRICT_PLANNER_MIN_DAY,
+    quarters,
+    overallScore,
+    cityTier,
+    weakestQuarter: weakest.id,
+    strongestQuarter: strongest.id,
+    recommendedQuarter,
+    digest,
+  };
+}
+
+function hasDistrictPathClearance(
+  s: GameState,
+  orderCells: ReadonlyArray<Cell>,
+  radius: number,
+  builder: GameState['pawns'][number],
+  isMultiRoom: boolean
+): boolean {
+  if (!orderCells.length) return false;
+  const orderKeySet = new Set(orderCells.map((c) => `${c.x},${c.y}`));
+
+  for (const cell of orderCells) {
+    if (cell.x < 2 || cell.y < 2 || cell.x >= s.width - 2 || cell.y >= s.height - 2) return false;
+    const tile = s.tiles[cell.y]?.[cell.x];
+    if (!tile) return false;
+    if (
+      tile.terrain === 'water' ||
+      tile.natural !== 'none' ||
+      tile.structure ||
+      tile.blueprint ||
+      tile.zone !== 'none' ||
+      tile.cropPlan ||
+      tile.designation !== 'none' ||
+      (tile.fire ?? 0) > 0 ||
+      !withinArea(s, tile, radius)
+    ) {
+      return false;
+    }
+
+    const def = STRUCTURES[cell.structure];
+    if (!def) return false;
+    if (def.requiresTech && !s.research.unlocked[def.requiresTech]) return false;
+
+    const isWalkable = Boolean(def.walkable);
+    const enclosed = isTileEnclosed(s, cell.x, cell.y);
+
+    // Protect exterior paved roads & walkways from being blocked by non-walkable district structures
+    if (!isWalkable && !enclosed && paved(tile)) {
+      return false;
+    }
+
+    // Protect rich soil from exterior non-farm district footprints
+    if (!enclosed && tile.terrain === 'rich_soil') {
+      return false;
+    }
+
+    // Never place a non-walkable structure cardinally adjacent to an existing doorway (prevents sealing rooms!)
+    if (!isWalkable) {
+      for (const [dx, dy] of offsets) {
+        const adj = s.tiles[cell.y + dy]?.[cell.x + dx];
+        if (adj?.structure?.type === 'door' && !orderKeySet.has(`${adj.x},${adj.y}`)) {
+          return false;
+        }
+      }
+      // Never drop a solid structure directly on top of a standing colonist
+      if (
+        s.pawns.some(
+          (p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === cell.x && Math.floor(p.y) === cell.y
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+
+  // For single-tile placements, ensure at least one walkable adjacent tile remains clear for builder/colonist access
+  if (!isMultiRoom && orderCells.length === 1) {
+    const c0 = orderCells[0];
+    const hasOpenNeighbor = offsets.some(([dx, dy]) => {
+      const adj = s.tiles[c0.y + dy]?.[c0.x + dx];
+      if (!adj || adj.terrain === 'water' || adj.natural === 'rock' || adj.natural === 'steel_ore') return false;
+      if (adj.structure && !STRUCTURES[adj.structure.type]?.walkable) return false;
+      return true;
+    });
+    if (!hasOpenNeighbor) return false;
+  }
+
+  // Verify the builder can reach the anchor cell
+  const anchorCell = orderCells.find((c) => c.structure === 'door') ?? orderCells[0];
+  if (!canColonyReach(s, builder.x, builder.y, anchorCell.x, anchorCell.y, true)) {
+    return false;
+  }
+
+  return true;
+}
+
+function findQuarterAnchoredSite(
+  s: GameState,
+  action: DistrictBuildAction,
+  quarterAnchor: Point | null,
+  radius: number,
+  builder: GameState['pawns'][number]
+): Cell[] | null {
+  if (action.kind === 'multi' && action.key === 'district_residential_estate_wing') {
+    const wallType: 'stone_wall' | 'wood_wall' = s.research.unlocked.stonecutting ? 'stone_wall' : 'wood_wall';
+    const plot = findSpaciousHallPlot(s, radius, builder, 5, 5, 22);
+    if (!plot) return null;
+    const wingCells = buildEstateWingCells(plot, wallType);
+    return hasDistrictPathClearance(s, wingCells, radius, builder, true) ? wingCells : null;
+  }
+
+  const st = action.primaryStructure;
+  const candidatePoints: Point[] = [];
+
+  if (action.quarterId === 'fortified_bastion') {
+    if (st === 'stone_wall' || st === 'sandbag' || st === 'spike_trap' || st === 'turret') {
+      const perim = findPerimeterSite(s, st, radius, builder);
+      if (perim) candidatePoints.push(perim);
+    }
+  } else if (action.quarterId === 'biotech_research') {
+    if (st === 'multi_analyzer') {
+      const linked = findMultiAnalyzerLinkSite(s, radius, builder);
+      if (linked) candidatePoints.push(linked);
+    }
+    const indoor = findIndoorDistrictSite(s, st, ['clinic', 'lab', 'workshop'], radius, builder);
+    if (indoor) candidatePoints.push(indoor);
+  } else if (action.quarterId === 'industrial_forge') {
+    if (st === 'tool_cabinet') {
+      const linked = findToolCabinetLinkSite(s, radius, builder);
+      if (linked) candidatePoints.push(linked);
+    }
+    const indoor = findIndoorDistrictSite(s, st, ['workshop', 'production_hall', 'storage'], radius, builder);
+    if (indoor) candidatePoints.push(indoor);
+  } else if (action.quarterId === 'residential_estate') {
+    const indoor = findIndoorDistrictSite(s, st, ['dining', 'tavern', 'private_bedroom', 'barracks'], radius, builder);
+    if (indoor) candidatePoints.push(indoor);
+  }
+
+  // Fallback: deterministic ring search anchored near quarter centroid (or camp anchor)
+  const fallbackCivic = findCivicBuildSite(s, st, radius, builder);
+  if (fallbackCivic) candidatePoints.push(fallbackCivic);
+
+  if (quarterAnchor) {
+    const ringCandidates: Array<{ pt: Point; dist: number }> = [];
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const x = quarterAnchor.x + dx;
+        const y = quarterAnchor.y + dy;
+        const tile = s.tiles[y]?.[x];
+        if (!tile || tile.structure || tile.blueprint || tile.natural !== 'none' || tile.terrain === 'water') {
+          continue;
+        }
+        ringCandidates.push({ pt: { x, y }, dist: Math.abs(dx) + Math.abs(dy) });
+      }
+    }
+    ringCandidates.sort((a, b) => a.dist - b.dist || a.pt.y - b.pt.y || a.pt.x - b.pt.x);
+    for (const rc of ringCandidates.slice(0, 12)) {
+      candidatePoints.push(rc.pt);
+    }
+  }
+
+  for (const pt of candidatePoints) {
+    const singleCell: Cell[] = [{ x: pt.x, y: pt.y, structure: st }];
+    if (hasDistrictPathClearance(s, singleCell, radius, builder, false)) {
+      return singleCell;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Autonomous Living Multi-District City Planner (strictly Day 14+ gated).
+ * Evaluates all 4 colony quarters, selects the highest-priority feasible
+ * district expansion, enforces strict resource reserves & doorway/road
+ * path-clearance guards, and places real-cost blueprints via `applyToolAtTile`
+ * with atomic rollback on any failure (zero freebies, zero `nondeterministic RNG`).
+ */
+export function planAutonomousCityDistricts(s: GameState): AutonomousDistrictPlanResult {
+  const report = evaluateColonyDistrictQuarters(s);
+
+  if (s.day < DISTRICT_PLANNER_MIN_DAY) {
+    return {
+      planned: false,
+      reason: `Multi-district city planning unlocks on Day ${DISTRICT_PLANNER_MIN_DAY} (currently Day ${s.day}).`,
+      report,
+    };
+  }
+
+  if (!s.autonomy || !handsFreeActive(s) || s.gameOver || s.victory) {
+    return { planned: false, reason: 'Autopilot hands-free governance is not active.', report };
+  }
+
+  if (!goalDelegated(s, 'dorm') || !goalDelegated(s, 'table')) {
+    return { planned: false, reason: 'Housing and civic delegation are required for district planning.', report };
+  }
+
+  const idx = getColonyIndex(s);
+  const hostilesPresent =
+    !!s.defense ||
+    !!s.pendingRaidNegotiation ||
+    !!idx.fireTiles.length ||
+    s.pawns.some(
+      (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && (p.faction === 'raider' || p.faction === 'animal')
+    );
+
+  if (hostilesPresent || unsafeForCivilization(s)) {
+    return { planned: false, reason: 'Paused during active threats, fires, or unsafe weather.', report };
+  }
+
+  const ledger = getCivLedger(s);
+  if (ledger.active || idx.blueprints.length > 0) {
+    return { planned: false, reason: 'Existing construction blueprints are already in progress.', report };
+  }
+
+  const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (s.resources.meal < Math.max(8, residents.length * 2)) {
+    return { planned: false, reason: 'Holding district expansion until meal reserves are stocked.', report };
+  }
+
+  const builder = residents.find(
+    (p) =>
+      availableForAssignment(s, p) &&
+      !p.drafted &&
+      p.hp >= 35 &&
+      p.bleeding <= 0.05 &&
+      p.mentalBreakUntil <= s.gameTime &&
+      p.roles.builder &&
+      p.priorities?.builder !== 0
+  );
+  if (!builder) {
+    return { planned: false, reason: 'No healthy, available builder is free for district work.', report };
+  }
+
+  const pol = s.autonomy.policy;
+  const weaponQueueSteelShield = (s.weaponOrders?.items ?? []).reduce(
+    (sum, item) => sum + (WEAPONS[item.weapon]?.craftCost?.steel ?? 30),
+    0
+  );
+  const woodReserve = Math.max(pol.reserve, 50);
+  const stoneReserve = 30;
+  const steelReserve = 40 + weaponQueueSteelShield;
+  const componentReserve = 2;
+  const silverReserve = 40;
+  const power = getColonyPower(s);
+
+  const prioritizedQuarters = report.quarters
+    .filter((q) => q.recommendedAction !== null)
+    .sort((a, b) => b.priority - a.priority || a.score - b.score);
+
+  if (!prioritizedQuarters.length) {
+    return { planned: false, reason: 'All four colony districts are fully established.', report };
+  }
+
+  let lastSkipReason = 'Insufficient resource reserves or clear district plots.';
+
+  for (const quarter of prioritizedQuarters) {
+    const action = quarter.recommendedAction;
+    if (!action) continue;
+    if (ledger.vetoedKeys.has(action.key) || ledger.completedKeys.has(action.key)) continue;
+    if (quarter.id === 'fortified_bastion' && !goalDelegated(s, 'sandbag')) {
+      lastSkipReason = 'Fortification delegation is paused.';
+      continue;
+    }
+
+    const orderCells = findQuarterAnchoredSite(s, action, quarter.anchor, pol.radius, builder);
+    if (!orderCells || !orderCells.length) {
+      lastSkipReason = `No path-cleared plot available for ${action.label}.`;
+      continue;
+    }
+
+    const cost = computeCellsCost(orderCells);
+    const powerDraw = orderCells.reduce((sum, cell) => sum + (STRUCTURES[cell.structure]?.powerUse ?? 0), 0);
+    if (powerDraw > 0 && power.generated - power.demand < powerDraw) {
+      lastSkipReason = `Insufficient power headroom for ${action.label} (needs ${powerDraw}W).`;
+      continue;
+    }
+
+    const canAffordWithReserves =
+      (cost.wood === 0 || s.resources.wood >= cost.wood + woodReserve) &&
+      (cost.stone === 0 || s.resources.stone >= cost.stone + stoneReserve) &&
+      (cost.steel === 0 || s.resources.steel >= cost.steel + steelReserve) &&
+      (cost.component === 0 || (s.resources.component ?? 0) >= cost.component + componentReserve) &&
+      (cost.silver === 0 || (s.resources.silver ?? 0) >= cost.silver + silverReserve);
+
+    if (!canAffordWithReserves) {
+      lastSkipReason = `Protecting colony resource reserves before building ${action.label}.`;
+      continue;
+    }
+
+    // Atomic real-cost placement via applyToolAtTile
+    const projectId = `civ-district-${quarter.id}-${++ledger.serial}`;
+    const placed: Cell[] = [];
+    let allPlaced = true;
+    for (const cell of orderCells) {
+      if (!applyToolAtTile(s, cell.x, cell.y, { category: 'build', structure: cell.structure }, true)) {
+        allPlaced = false;
+        break;
+      }
+      const bp = s.tiles[cell.y]?.[cell.x]?.blueprint;
+      if (bp) bp.projectId = projectId;
+      placed.push(cell);
+    }
+
+    if (!allPlaced || placed.length !== orderCells.length) {
+      for (const prev of placed) {
+        applyToolAtTile(s, prev.x, prev.y, { category: 'orders', action: 'cancel' }, true);
+      }
+      lastSkipReason = `Atomic placement guard rolled back ${action.label}.`;
+      continue;
+    }
+
+    const decision = emitLiving(s, {
+      kind: 'decision',
+      actor: builder.id,
+      plan: projectId,
+      action: 'build',
+      choice: action.label,
+      text: `${quarter.name}: planned ${action.label} (${placed.length} tile${placed.length > 1 ? 's' : ''}).`,
+      why: action.reason,
+      x: placed[0].x,
+      y: placed[0].y,
+    });
+
+    ledger.active = {
+      id: projectId,
+      key: action.key,
+      label: action.label,
+      orders: placed,
+      decision,
+      createdAt: s.gameTime,
+    };
+
+    return {
+      planned: true,
+      reason: action.reason,
+      quarterId: quarter.id,
+      quarterName: quarter.name,
+      actionKey: action.key,
+      label: action.label,
+      projectId,
+      cells: placed,
+      paid: cost,
+      report,
+    };
+  }
+
+  return {
+    planned: false,
+    reason: lastSkipReason,
+    report,
+  };
+}
+
 
 
