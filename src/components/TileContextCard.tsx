@@ -1,18 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BatteryCharging,
   BookOpen,
   CheckCircle2,
   Cog,
+  Droplets,
+  Flame,
   Home,
   Link2,
   Moon,
   Package,
+  Power,
   Rocket,
   Sparkles,
   Sun,
   Trash2,
   Unlink2,
+  Wind,
   Wrench,
   X,
   Zap,
@@ -31,19 +36,25 @@ import {
   extractDeepDrillVein,
   fabricateComponentAtBench,
   getColonyPower,
+  getColonyPowerBreakdown,
   getColonySculptureBeautyBonus,
   getDeepDrillYieldPerDay,
   getHydroponicsYieldPerDay,
   getModularShipChecklist,
+  getWatermillOutput,
+  getWindTurbineOutput,
   getWorkshopLinkBonus,
   hasSunLampNear,
+  isColonyLoadShedActive,
   isElectricMachineStructure,
   isSunLampActiveHour,
   launchStatus,
+  refuelPowerGenerator,
   repairBrokenMachine,
   sculptArtAtBench,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
+  togglePowerSwitch,
 } from '../game/engine';
 import type { GameState, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
@@ -56,6 +67,49 @@ const SHIP_MODULE_TYPES: ReadonlySet<string> = new Set<ShipModuleType>([
   'ship_ai_core',
   'ship_casket',
 ]);
+
+export type PowerContextStructureType =
+  | 'wood_generator'
+  | 'chemfuel_generator'
+  | 'wind_turbine'
+  | 'watermill_generator'
+  | 'geothermal_generator'
+  | 'vanometric_cell'
+  | 'power_switch'
+  | 'solar_panel'
+  | 'battery';
+
+const POWER_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<PowerContextStructureType>([
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+  'vanometric_cell',
+  'power_switch',
+  'solar_panel',
+  'battery',
+]);
+
+const BREAKABLE_POWER_GENERATORS: ReadonlySet<string> = new Set<PowerContextStructureType>([
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+]);
+
+const POWER_FALLBACK_TITLES: Record<PowerContextStructureType, string> = {
+  wood_generator: 'Wood-Fired Generator',
+  chemfuel_generator: 'Chemfuel Generator',
+  wind_turbine: 'Wind Turbine',
+  watermill_generator: 'Watermill Generator',
+  geothermal_generator: 'Geothermal Generator',
+  vanometric_cell: 'Vanometric Power Cell',
+  power_switch: 'Power Switch',
+  solar_panel: 'Solar Panel',
+  battery: 'Power Battery',
+};
 
 const MACHINE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<StructureType>([
   'stonecutter',
@@ -243,10 +297,114 @@ export interface MachineTileContextViewModel {
   canDeconstruct: boolean;
 }
 
+export interface PowerFuelDetailView {
+  fuelLevel: number;
+  fuelPct: number;
+  fuelResource: 'wood' | 'chemfuel';
+  fuelResourceLabel: 'Wood' | 'Chemfuel';
+  availableStock: number;
+  minCost: number;
+  estimatedCost: number;
+  burnRateLabel: string;
+  canRefuel: boolean;
+  refuelLabel: string;
+  refuelDisabledReason: string | null;
+}
+
+export interface PowerWindDetailView {
+  watts: number;
+  clearancePct: number;
+  obstructions: number;
+  clearanceLabel: string;
+  obstructionWarning: string | null;
+}
+
+export interface PowerWatermillDetailView {
+  watts: number;
+  overlapCount: number;
+  efficiencyPct: number;
+  overlapWarning: string | null;
+}
+
+export interface PowerSwitchDetailView {
+  switchOff: boolean;
+  loadShedActive: boolean;
+  canToggle: boolean;
+  toggleLabel: string;
+  toggleDisabledReason: string | null;
+  explanation: string;
+}
+
+export interface PowerBatteryDetailView {
+  storedWh: number;
+  maxWh: number;
+  chargePct: number;
+  supplyWatts: number;
+  gridNetW: number;
+}
+
+export interface PowerTileContextViewModel {
+  kind: 'power';
+  tx: number;
+  ty: number;
+  structureType: PowerContextStructureType;
+  title: string;
+  description: string;
+  hp: number;
+  maxHp: number;
+  isDamaged: boolean;
+  liveWatts: number;
+  maxWatts: number;
+  wattageLabel: string;
+  statusBadge:
+    | 'Generating'
+    | 'Out of Fuel'
+    | 'Broken Down'
+    | 'Load Shed ON'
+    | 'Load Shed OFF'
+    | 'Solar Flare'
+    | 'Night Standby'
+    | 'Charging'
+    | 'Full Charge'
+    | 'Reserve Ready'
+    | 'Depleted'
+    | 'Deconstructing'
+    | 'Offline';
+  brokenDown: boolean;
+  breakable: boolean;
+  solarFlare: boolean;
+  operational: boolean;
+  componentsAvailable: number;
+  canRepair: boolean;
+  repairLabel: string;
+  repairDisabledReason: string | null;
+  specialtyBadge: string | null;
+  fuel: PowerFuelDetailView | null;
+  wind: PowerWindDetailView | null;
+  watermill: PowerWatermillDetailView | null;
+  powerSwitch: PowerSwitchDetailView | null;
+  battery: PowerBatteryDetailView | null;
+  markedForDeconstruct: boolean;
+  canDeconstruct: boolean;
+}
+
 export type TileContextViewModel =
   | DepotTileContextViewModel
   | StarshipTileContextViewModel
-  | MachineTileContextViewModel;
+  | MachineTileContextViewModel
+  | PowerTileContextViewModel;
+
+function formatWattsInt(watts: number): string {
+  const rounded = Math.round(Math.abs(watts));
+  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function formatSignedWatts(watts: number): string {
+  const rounded = Math.round(watts);
+  if (rounded > 0) return `+${formatWattsInt(rounded)}W`;
+  if (rounded < 0) return `-${formatWattsInt(rounded)}W`;
+  return '0W';
+}
 
 function isValidGrid(state: GameState | null | undefined): state is GameState {
   return Boolean(
@@ -539,6 +697,325 @@ export function buildTileContextViewModel(
       meals,
       totalStoredItems,
       inventoryRows,
+    };
+  }
+
+  // 2b. Wave 29 RimWorld Power Generators, Storage & Switches
+  if (st && stType && POWER_CONTEXT_STRUCTURES.has(stType)) {
+    const structureType = stType as PowerContextStructureType;
+    const structDef = STRUCTURES[structureType];
+    const title = structDef?.name ?? POWER_FALLBACK_TITLES[structureType];
+    const description = structDef?.description ?? '';
+    const hp = Math.max(0, Math.ceil(st.hp ?? structDef?.maxHp ?? 150));
+    const maxHp = Math.max(1, Math.round(st.maxHp ?? structDef?.maxHp ?? 150));
+    const isDamaged = hp < maxHp;
+    const breakable = BREAKABLE_POWER_GENERATORS.has(structureType);
+    const brokenDown = breakable && st.brokenDown === true;
+    const markedForDeconstruct = tile.designation === 'deconstruct';
+    const burning = (tile.fire ?? 0) > 0;
+    const campaignLocked = Boolean(state.gameOver || state.victory);
+    const solarFlare = state.weather?.type === 'solar_flare';
+    const componentsAvailable = Math.max(0, Math.floor(state.resources?.component ?? 0));
+    const repairLabel = 'Repair Machine (1 Component)';
+    const canRepair = brokenDown && !campaignLocked && componentsAvailable >= 1;
+    const repairDisabledReason = !brokenDown
+      ? null
+      : campaignLocked
+        ? 'Campaign ended'
+        : componentsAvailable < 1
+          ? 'Need 1 Component'
+          : null;
+
+    let liveWatts = 0;
+    let maxWatts = Math.max(0, Math.round(structDef?.powerGen ?? 0));
+    let wattageLabel = '0W';
+    let statusBadge: PowerTileContextViewModel['statusBadge'] = 'Offline';
+    let operational = hp > 0 && !brokenDown && !markedForDeconstruct && !burning;
+    let specialtyBadge: string | null = null;
+    let fuel: PowerFuelDetailView | null = null;
+    let wind: PowerWindDetailView | null = null;
+    let watermill: PowerWatermillDetailView | null = null;
+    let powerSwitch: PowerSwitchDetailView | null = null;
+    let battery: PowerBatteryDetailView | null = null;
+
+    if (structureType === 'wood_generator' || structureType === 'chemfuel_generator') {
+      const isWood = structureType === 'wood_generator';
+      const fuelLevel = Math.max(
+        0,
+        Math.min(1, typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5)
+      );
+      const fuelPct = Math.round(fuelLevel * 100);
+      const fuelResource: 'wood' | 'chemfuel' = isWood ? 'wood' : 'chemfuel';
+      const fuelResourceLabel: 'Wood' | 'Chemfuel' = isWood ? 'Wood' : 'Chemfuel';
+      const maxCost = isWood ? 22 : 5;
+      const minCost = isWood ? 4 : 1;
+      const missing = Math.max(0, 1 - fuelLevel);
+      const fullNeeded = fuelLevel >= 0.98 ? 0 : Math.min(maxCost, Math.max(minCost, Math.ceil(missing * maxCost)));
+      const availableStock = Math.max(
+        0,
+        Math.floor((isWood ? state.resources?.wood : state.resources?.chemfuel) ?? 0)
+      );
+      const estimatedCost =
+        fuelLevel >= 0.98
+          ? 0
+          : availableStock >= minCost
+            ? Math.min(fullNeeded, availableStock)
+            : fullNeeded;
+      const refuelDisabledReason = campaignLocked
+        ? 'Campaign ended'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : fuelLevel >= 0.98
+              ? 'Fuel tank is full (>= 98%)'
+              : availableStock < minCost
+                ? isWood
+                  ? 'Need at least 4 Wood'
+                  : 'Need at least 1 Chemfuel'
+                : null;
+
+      maxWatts = 1000;
+      liveWatts = operational && !solarFlare && fuelLevel > 0 ? 1000 : 0;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare && fuelLevel > 0;
+      statusBadge = brokenDown
+        ? 'Broken Down'
+        : markedForDeconstruct
+          ? 'Deconstructing'
+          : burning
+            ? 'Offline'
+            : solarFlare
+              ? 'Solar Flare'
+              : fuelLevel <= 0
+                ? 'Out of Fuel'
+                : 'Generating';
+
+      fuel = {
+        fuelLevel,
+        fuelPct,
+        fuelResource,
+        fuelResourceLabel,
+        availableStock,
+        minCost,
+        estimatedCost,
+        burnRateLabel: isWood ? '22 Wood/day · +1,000W' : '4.5 Chemfuel/day · +1,000W',
+        canRefuel: refuelDisabledReason === null,
+        refuelLabel: 'Refuel Generator',
+        refuelDisabledReason,
+      };
+    } else if (structureType === 'wind_turbine') {
+      const out = getWindTurbineOutput(state, tx, ty);
+      maxWatts = 2300;
+      liveWatts = brokenDown || markedForDeconstruct || burning || hp <= 0 || solarFlare ? 0 : out.watts;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare && liveWatts > 0;
+      statusBadge = brokenDown
+        ? 'Broken Down'
+        : markedForDeconstruct
+          ? 'Deconstructing'
+          : burning
+            ? 'Offline'
+            : solarFlare
+              ? 'Solar Flare'
+              : liveWatts > 0
+                ? 'Generating'
+                : 'Offline';
+      wind = {
+        watts: liveWatts,
+        clearancePct: out.clearancePct,
+        obstructions: out.obstructions,
+        clearanceLabel: `Clearance: ${out.clearancePct}%`,
+        obstructionWarning:
+          out.obstructions > 0 ? 'Clear trees/walls in front/back for 2,300W peak' : null,
+      };
+    } else if (structureType === 'watermill_generator') {
+      const out = getWatermillOutput(state, tx, ty);
+      maxWatts = 1100;
+      liveWatts = brokenDown || markedForDeconstruct || burning || hp <= 0 || solarFlare ? 0 : out.watts;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare && liveWatts > 0;
+      statusBadge = brokenDown
+        ? 'Broken Down'
+        : markedForDeconstruct
+          ? 'Deconstructing'
+          : burning
+            ? 'Offline'
+            : solarFlare
+              ? 'Solar Flare'
+              : liveWatts > 0
+                ? 'Generating'
+                : 'Offline';
+      const efficiencyPct = Math.round(Math.max(0.33, 1 - out.overlapCount * 0.33) * 100);
+      watermill = {
+        watts: liveWatts,
+        overlapCount: out.overlapCount,
+        efficiencyPct,
+        overlapWarning:
+          out.overlapCount > 0
+            ? `River overlap penalty (-${Math.min(67, out.overlapCount * 33)}% from ${out.overlapCount} nearby ${out.overlapCount === 1 ? 'watermill' : 'watermills'}). Space >3 tiles apart.`
+            : null,
+      };
+    } else if (structureType === 'geothermal_generator') {
+      maxWatts = 3600;
+      liveWatts = operational && !solarFlare ? 3600 : 0;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare;
+      statusBadge = brokenDown
+        ? 'Broken Down'
+        : markedForDeconstruct
+          ? 'Deconstructing'
+          : burning
+            ? 'Offline'
+            : solarFlare
+              ? 'Solar Flare'
+              : 'Generating';
+      specialtyBadge = '3,600W Steady (Day & Night)';
+    } else if (structureType === 'vanometric_cell') {
+      maxWatts = 1000;
+      liveWatts = operational && !solarFlare ? 1000 : 0;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare;
+      statusBadge = markedForDeconstruct
+        ? 'Deconstructing'
+        : burning
+          ? 'Offline'
+          : solarFlare
+            ? 'Solar Flare'
+            : 'Generating';
+      specialtyBadge = '1,000W Archotech Relic · Never Breaks';
+    } else if (structureType === 'power_switch') {
+      const switchOff = st.switchOff === true;
+      const loadShedActive = isColonyLoadShedActive(state);
+      const toggleDisabledReason = campaignLocked
+        ? 'Campaign ended'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : null;
+      maxWatts = 0;
+      liveWatts = 0;
+      wattageLabel = '0W Breaker';
+      operational = hp > 0 && !markedForDeconstruct && !burning;
+      statusBadge = markedForDeconstruct
+        ? 'Deconstructing'
+        : burning
+          ? 'Offline'
+          : switchOff
+            ? 'Load Shed ON'
+            : 'Load Shed OFF';
+      powerSwitch = {
+        switchOff,
+        loadShedActive,
+        canToggle: toggleDisabledReason === null,
+        toggleLabel: switchOff
+          ? 'Flip Switch: Load Shedding OFF'
+          : 'Flip Switch: Load Shedding ON',
+        toggleDisabledReason,
+        explanation:
+          'Sheds Sun Lamps, Electric Smelters, Deep Drills, Fabrication Benches, and Biofuel Refineries to protect defenses, kitchen stoves, heaters, coolers, and medical beds.',
+      };
+    } else if (structureType === 'solar_panel') {
+      const hour = typeof state.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 12;
+      const isDay = hour >= 6 && hour <= 19;
+      const relicMods = getRelicEffectModifiers(state);
+      maxWatts = Math.round(420 * relicMods.solarMult);
+      liveWatts = operational && !solarFlare && isDay ? maxWatts : 0;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare && isDay;
+      statusBadge = markedForDeconstruct
+        ? 'Deconstructing'
+        : burning
+          ? 'Offline'
+          : solarFlare
+            ? 'Solar Flare'
+            : isDay
+              ? 'Generating'
+              : 'Night Standby';
+      specialtyBadge = solarFlare
+        ? 'Offline during Solar Flare'
+        : isDay
+          ? 'Daylight Solar Array (06:00–19:00)'
+          : 'Night Standby · Resumes 06:00';
+    } else if (structureType === 'battery') {
+      const canQueryPower = Array.isArray(state.pawns);
+      let storedWh = 0;
+      let maxWh = 600;
+      let gridNetW = 0;
+      if (canQueryPower) {
+        const bd = getColonyPowerBreakdown(state);
+        storedWh = bd.storedWh;
+        maxWh = Math.max(600, bd.maxWh);
+        gridNetW = bd.netW;
+      } else {
+        let battCount = 0;
+        for (const row of state.tiles) {
+          if (!Array.isArray(row)) continue;
+          for (const t of row) {
+            if (t?.structure?.type === 'battery' && (t.structure.hp ?? 1) > 0) battCount += 1;
+          }
+        }
+        maxWh = Math.max(600, battCount * 600);
+        storedWh = Math.max(0, Math.min(maxWh, Math.round(state.batteryCharge ?? 0)));
+      }
+      const chargePct = maxWh > 0 ? Math.min(100, Math.round((storedWh / maxWh) * 100)) : 0;
+      maxWatts = 320;
+      liveWatts = operational && !solarFlare && storedWh > 2 ? 320 : 0;
+      wattageLabel = liveWatts > 0 ? '+320W Reserve' : '0W Reserve';
+      operational = operational && !solarFlare && (storedWh > 2 || gridNetW > 0);
+      statusBadge = markedForDeconstruct
+        ? 'Deconstructing'
+        : burning
+          ? 'Offline'
+          : solarFlare
+            ? 'Solar Flare'
+            : maxWh > 0 && storedWh >= maxWh
+              ? 'Full Charge'
+              : gridNetW > 0
+                ? 'Charging'
+                : storedWh > 2
+                  ? 'Reserve Ready'
+                  : 'Depleted';
+      battery = {
+        storedWh,
+        maxWh,
+        chargePct,
+        supplyWatts: liveWatts,
+        gridNetW,
+      };
+    }
+
+    return {
+      kind: 'power',
+      tx,
+      ty,
+      structureType,
+      title,
+      description,
+      hp,
+      maxHp,
+      isDamaged,
+      liveWatts,
+      maxWatts,
+      wattageLabel,
+      statusBadge,
+      brokenDown,
+      breakable,
+      solarFlare,
+      operational,
+      componentsAvailable,
+      canRepair,
+      repairLabel,
+      repairDisabledReason,
+      specialtyBadge,
+      fuel,
+      wind,
+      watermill,
+      powerSwitch,
+      battery,
+      markedForDeconstruct,
+      canDeconstruct: isManual && !markedForDeconstruct,
     };
   }
 
@@ -991,12 +1468,18 @@ export function TileContextCard({
     setMachineFeedback(null);
   }, [tx, ty]);
 
+  const inspectedStruct = state.tiles?.[ty]?.[tx]?.structure ?? null;
+
   const vm = useMemo(() => buildTileContextViewModel(state, tx, ty), [
     state,
     tx,
     ty,
     actionTick,
     state.gridVersion,
+    inspectedStruct?.hp,
+    inspectedStruct?.brokenDown,
+    inspectedStruct?.fuelLevel,
+    inspectedStruct?.switchOff,
     state.resources.wood,
     state.resources.steel,
     state.resources.stone,
@@ -1029,7 +1512,7 @@ export function TileContextCard({
   if (!vm) return null;
 
   const handleRepairMachine = () => {
-    if (vm.kind !== 'machine') return;
+    if (vm.kind !== 'machine' && vm.kind !== 'power') return;
     const ok = repairBrokenMachine(state, vm.tx, vm.ty);
     setMachineFeedback(
       ok
@@ -1038,6 +1521,44 @@ export function TileContextCard({
     );
     setActionTick((t) => t + 1);
     if (ok) onMutate?.();
+  };
+
+  const handleRefuelGenerator = () => {
+    if (vm.kind !== 'power' || !vm.fuel) return;
+    const res = refuelPowerGenerator(state, vm.tx, vm.ty);
+    setMachineFeedback(
+      res.ok
+        ? {
+            ok: true,
+            text: `Refueled ${vm.title} (-${res.amountSpent} ${res.resourceSpent === 'chemfuel' ? 'Chemfuel' : 'Wood'}).`,
+          }
+        : {
+            ok: false,
+            text: res.reason ?? vm.fuel.refuelDisabledReason ?? `Could not refuel ${vm.title}.`,
+          }
+    );
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
+
+  const handleTogglePowerSwitch = () => {
+    if (vm.kind !== 'power' || !vm.powerSwitch) return;
+    const res = togglePowerSwitch(state, vm.tx, vm.ty);
+    setMachineFeedback(
+      res.ok
+        ? {
+            ok: true,
+            text: res.switchOff
+              ? 'Load Shedding ON — industrial loads paused to protect defenses and kitchen.'
+              : 'Load Shedding OFF — full industrial grid restored.',
+          }
+        : {
+            ok: false,
+            text: res.reason ?? vm.powerSwitch.toggleDisabledReason ?? 'Could not flip Power Switch.',
+          }
+    );
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
   };
 
   const handleMachineAction = () => {
@@ -1146,6 +1667,47 @@ export function TileContextCard({
                 )}
                 <span>{vm.connectionBadge}</span>
               </span>
+            ) : vm.kind === 'power' ? (
+              <>
+                <span
+                  data-testid="tile-context-power-status-badge"
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
+                    vm.brokenDown || vm.statusBadge === 'Solar Flare' || vm.statusBadge === 'Deconstructing'
+                      ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                      : vm.statusBadge === 'Night Standby'
+                        ? 'bg-[#1A2433] border-[#8FA8C9]/55 text-[#C7D9F0]'
+                        : vm.statusBadge === 'Out of Fuel' ||
+                            vm.statusBadge === 'Load Shed ON' ||
+                            vm.statusBadge === 'Depleted' ||
+                            vm.statusBadge === 'Offline'
+                          ? 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                          : 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                  }`}
+                >
+                  {vm.brokenDown || vm.statusBadge === 'Out of Fuel' || vm.statusBadge === 'Solar Flare' ? (
+                    <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.statusBadge === 'Night Standby' ? (
+                    <Moon className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.structureType === 'power_switch' ? (
+                    <Power className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : vm.structureType === 'battery' ? (
+                    <BatteryCharging className="w-3 h-3 shrink-0" aria-hidden />
+                  ) : (
+                    <Zap className="w-3 h-3 shrink-0" aria-hidden />
+                  )}
+                  <span>{vm.statusBadge}</span>
+                </span>
+                <span
+                  data-testid="tile-context-power-wattage"
+                  className={`px-1.5 py-0.5 rounded-md border text-[11px] font-bold rf-nums leading-none ${
+                    vm.liveWatts > 0
+                      ? 'bg-[#13262E]/85 border-[#65B5CE]/55 text-[#98DBEC]'
+                      : 'bg-[#11191C]/75 border-[#3E5056]/70 text-[#AEC0C1]'
+                  }`}
+                >
+                  {vm.wattageLabel}
+                </span>
+              </>
             ) : (
               <>
                 <span
@@ -1199,7 +1761,7 @@ export function TileContextCard({
               </span>
             )}
 
-            {vm.markedForDeconstruct && vm.kind !== 'machine' && (
+            {vm.markedForDeconstruct && vm.kind !== 'machine' && vm.kind !== 'power' && (
               <span className="px-1.5 py-0.5 rounded-md bg-[#B9382F]/25 border border-[#E56358]/55 text-[#FFB4AC] text-[10px] font-bold leading-none">
                 Deconstructing
               </span>
@@ -1209,7 +1771,7 @@ export function TileContextCard({
           {vm.kind === 'depot' && (
             <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.enclosureNote}</p>
           )}
-          {vm.kind === 'machine' && vm.description && (
+          {(vm.kind === 'machine' || vm.kind === 'power') && vm.description && (
             <p className="text-[11px] text-[#AEC0C1] leading-snug">{vm.description}</p>
           )}
         </div>
@@ -1300,6 +1862,205 @@ export function TileContextCard({
                   • {reason}
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Body: RimWorld Power Generators, Batteries & Breakers */}
+      {vm.kind === 'power' && (
+        <div data-testid="tile-context-power-details" className="space-y-1.5">
+          {vm.specialtyBadge && (
+            <div
+              data-testid="tile-context-power-specialty-badge"
+              className={`rounded-lg border px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold ${
+                vm.structureType === 'vanometric_cell'
+                  ? 'bg-[#13262E]/90 border-[#38BDF8]/55 text-[#BAE6FD]'
+                  : vm.structureType === 'geothermal_generator'
+                    ? 'bg-[#132926]/90 border-[#2DD4BF]/55 text-[#99F6E4]'
+                    : vm.statusBadge === 'Night Standby'
+                      ? 'bg-[#1A2433]/85 border-[#8FA8C9]/50 text-[#C7D9F0]'
+                      : 'bg-[#172821]/85 border-[#71BD88]/50 text-[#C8F3D6]'
+              }`}
+            >
+              {vm.structureType === 'vanometric_cell' ? (
+                <Sparkles className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" aria-hidden />
+              ) : vm.structureType === 'solar_panel' && vm.statusBadge === 'Night Standby' ? (
+                <Moon className="w-3.5 h-3.5 text-[#9BB7DB] shrink-0" aria-hidden />
+              ) : (
+                <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+              )}
+              <span className="min-w-0 leading-snug">{vm.specialtyBadge}</span>
+            </div>
+          )}
+
+          {vm.fuel && (
+            <div
+              data-testid="tile-context-power-fuel"
+              className="rounded-lg bg-[#11191C]/85 border border-[#3E5056]/70 px-2.5 py-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2]">
+                  <Flame className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden />
+                  <span>Fuel Tank</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2]">
+                  {vm.fuel.fuelPct}% · {vm.fuel.burnRateLabel}
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#1C282C] border border-white/10 overflow-hidden">
+                <div
+                  data-testid="tile-context-power-fuel-bar"
+                  className={`h-full rounded-full transition-all ${
+                    vm.fuel.fuelPct <= 0
+                      ? 'bg-[#E56358]'
+                      : vm.fuel.fuelPct < 35
+                        ? 'bg-[#F59E0B]'
+                        : 'bg-[#71BD88]'
+                  }`}
+                  style={{ width: `${vm.fuel.fuelPct}%` }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[#AEC0C1]">
+                <span className="rf-nums">
+                  {vm.fuel.fuelResourceLabel} in stock:{' '}
+                  <strong className="text-[#F1EDE2]">{vm.fuel.availableStock}</strong>
+                </span>
+                {vm.fuel.refuelDisabledReason ? (
+                  <span
+                    data-testid="tile-context-refuel-reason"
+                    className="font-semibold text-[#FFD08A]"
+                  >
+                    {vm.fuel.refuelDisabledReason}
+                  </span>
+                ) : (
+                  <span className="rf-nums text-[#9CE3B2] font-semibold">
+                    Refuel cost: {vm.fuel.estimatedCost} {vm.fuel.fuelResourceLabel}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {vm.wind && (
+            <div
+              data-testid="tile-context-power-wind"
+              className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 space-y-1 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC]">
+                  <Wind className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span data-testid="tile-context-wind-clearance">{vm.wind.clearanceLabel}</span>
+                </span>
+                <span className="font-bold text-[#F1EDE2] rf-nums">
+                  Live Output: {formatSignedWatts(vm.wind.watts)}
+                </span>
+              </div>
+              {vm.wind.obstructionWarning && (
+                <div
+                  data-testid="tile-context-wind-obstruction-warning"
+                  className="rounded-md bg-[#2B2016]/90 border border-[#F1A543]/55 px-2 py-1 text-[#FFD08A] font-semibold leading-snug"
+                >
+                  {vm.wind.obstructionWarning}
+                </div>
+              )}
+            </div>
+          )}
+
+          {vm.watermill && (
+            <div
+              data-testid="tile-context-power-watermill"
+              className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-1.5 space-y-1 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC]">
+                  <Droplets className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>River Flow Efficiency: {vm.watermill.efficiencyPct}%</span>
+                </span>
+                <span className="font-bold text-[#F1EDE2] rf-nums">
+                  Live Output: {formatSignedWatts(vm.watermill.watts)}
+                </span>
+              </div>
+              {vm.watermill.overlapWarning && (
+                <div
+                  data-testid="tile-context-watermill-overlap-warning"
+                  className="rounded-md bg-[#2B2016]/90 border border-[#F1A543]/55 px-2 py-1 text-[#FFD08A] font-semibold leading-snug"
+                >
+                  {vm.watermill.overlapWarning}
+                </div>
+              )}
+            </div>
+          )}
+
+          {vm.powerSwitch && (
+            <div
+              data-testid="tile-context-power-switch"
+              className="rounded-lg bg-[#11191C]/85 border border-[#3E5056]/70 px-2.5 py-1.5 space-y-1 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-[#F1EDE2]">Colony Breaker</span>
+                <span
+                  className={`font-bold ${
+                    vm.powerSwitch.loadShedActive ? 'text-[#FFD08A]' : 'text-[#9CE3B2]'
+                  }`}
+                >
+                  {vm.powerSwitch.loadShedActive ? 'Load Shedding Active' : 'Full Industrial Power'}
+                </span>
+              </div>
+              <p className="text-[#AEC0C1] leading-snug">{vm.powerSwitch.explanation}</p>
+            </div>
+          )}
+
+          {vm.battery && (
+            <div
+              data-testid="tile-context-power-battery"
+              className="rounded-lg bg-[#13262E]/85 border border-[#65B5CE]/45 px-2.5 py-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-[#98DBEC]">Colony Battery Reserve</span>
+                <span className="font-bold text-[#F1EDE2] rf-nums">
+                  {vm.battery.storedWh} / {vm.battery.maxWh} Wh ({vm.battery.chargePct}%)
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#11191C] border border-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#65B5CE] transition-all"
+                  style={{ width: `${vm.battery.chargePct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {vm.brokenDown && (
+            <div
+              data-testid="tile-context-breakdown-banner"
+              className="rounded-lg bg-[#351E19]/90 border border-[#E56358]/60 px-2.5 py-1.5 space-y-0.5 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-2 font-bold text-[#FFB4AC]">
+                <span>Electrical Breakdown</span>
+                <span className="rf-nums text-[#F1EDE2]">
+                  Components: {vm.componentsAvailable}
+                </span>
+              </div>
+              <div className="text-[#FFD08A] leading-snug">
+                {vm.repairDisabledReason
+                  ? `${vm.repairDisabledReason} to restore operation.`
+                  : 'Spend 1 Component to immediately restore this generator.'}
+              </div>
+            </div>
+          )}
+
+          {machineFeedback && (
+            <div
+              role="status"
+              data-testid="tile-context-power-feedback"
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border ${
+                machineFeedback.ok
+                  ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                  : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+              }`}
+            >
+              {machineFeedback.text}
             </div>
           )}
         </div>
@@ -1480,7 +2241,7 @@ export function TileContextCard({
           </button>
         )}
 
-        {vm.kind === 'machine' && vm.brokenDown && (
+        {(vm.kind === 'machine' || vm.kind === 'power') && vm.brokenDown && (
           <button
             type="button"
             data-testid="tile-context-repair-machine-btn"
@@ -1491,6 +2252,37 @@ export function TileContextCard({
           >
             <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden />
             <span>{vm.repairLabel}</span>
+          </button>
+        )}
+
+        {vm.kind === 'power' && vm.fuel && (
+          <button
+            type="button"
+            data-testid="tile-context-refuel-generator-btn"
+            disabled={!vm.fuel.canRefuel}
+            title={
+              vm.fuel.refuelDisabledReason ??
+              `${vm.fuel.refuelLabel} (${vm.fuel.estimatedCost} ${vm.fuel.fuelResourceLabel})`
+            }
+            onClick={handleRefuelGenerator}
+            className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>{vm.fuel.refuelLabel}</span>
+          </button>
+        )}
+
+        {vm.kind === 'power' && vm.powerSwitch && (
+          <button
+            type="button"
+            data-testid="tile-context-flip-switch-btn"
+            disabled={!vm.powerSwitch.canToggle}
+            title={vm.powerSwitch.toggleDisabledReason ?? vm.powerSwitch.toggleLabel}
+            onClick={handleTogglePowerSwitch}
+            className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <Power className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>{vm.powerSwitch.toggleLabel}</span>
           </button>
         )}
 

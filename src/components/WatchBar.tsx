@@ -1,7 +1,7 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
+import React, { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Brain, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
@@ -15,9 +15,10 @@ import {
 } from '../game/platform/uxAndContent18';
 import { evaluateMarketOpportunitySummary } from '../game/production/supplyLogistics15';
 import { getStoryletDirectorSummary, type StoryletRecord } from '../game/story/storyletDirector18';
+import type { AiMindStreamState } from '../game/systems/aiThoughtStream';
 import { BattleScalesBar, hasActiveRaidForBattleScales } from './BattleScalesBar';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
-import { phoneLink, type PhoneDecisionTrace } from './PhoneBrain';
+import { phoneLink, resolveLiveAiMindResolution, type PhoneDecisionTrace } from './PhoneBrain';
 import { WatchPanels, type Panel } from './WatchPanels';
 import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, watchTopic, type Scene } from './watchDirector';
 import './WatchBar.css';
@@ -26,6 +27,8 @@ import type { Point, Project } from '../game/ai/planTypes';
 import { focusProject } from '../game/ai/projects';
 import { isAtCamp, getPawnJourney } from '../game/character/journey';
 import { planTarget, type PlanTarget } from './planTarget';
+
+const LazyAiMindFeedPanel = lazy(() => import('./AiMindFeedPanel'));
 
 
 // A project owner isn't necessarily the person doing this task. Only highlight
@@ -921,6 +924,32 @@ export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
   };
 }
 
+export interface WatchAiMindHudViewModel {
+  label: string;
+  hasLiveStream: boolean;
+  hasLiveLlm: boolean;
+  thoughtCount: number;
+  dialogueCount: number;
+  stream: AiMindStreamState;
+}
+
+/**
+ * Pure zero-mutation AI Mind stream view-model for the WatchBar 1-tap AI Mind sheet.
+ * Reads live `liveRuntimeBridge` thoughts/dialogues when available, or synthesizes a
+ * grounded read-only snapshot from live colony telemetry on legacy/fresh saves.
+ */
+export function buildWatchAiMindHudViewModel(state: GameState): WatchAiMindHudViewModel {
+  const res = resolveLiveAiMindResolution(state);
+  return {
+    label: 'AI Mind',
+    hasLiveStream: res.source === 'live_bridge',
+    hasLiveLlm: res.hasLiveLlm,
+    thoughtCount: res.stream.thoughts.length,
+    dialogueCount: res.stream.dialogues.length,
+    stream: res.stream,
+  };
+}
+
 interface WatchBarProps {
   state: GameState;
   follow: string | null;
@@ -970,8 +999,17 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
   const [panel,setPanel] = useState<Panel>();
+  const [aiMindOpen, setAiMindOpen] = useState(false);
   const [gatesVersion, setGatesVersion] = useState(0);
   const resume = useRef<GameState['speed']>(0);
+  useEffect(() => {
+    if (!aiMindOpen || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAiMindOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [aiMindOpen]);
   const active = handsFreeActive(state);
   const crew = state.pawns.filter(crewHere);
   const projectView = follow === 'project';
@@ -1139,7 +1177,15 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   );
   const leaderPillText = formatWatchLeaderPillText(villageHud);
   const showRaidScales = hasActiveRaidForBattleScales(state);
+  const liveExpansionRaw = (state as unknown as Record<string, unknown>).livingExpansion as Record<string, unknown> | undefined;
+  const liveMindRaw = (liveExpansionRaw?.aiMind ?? liveExpansionRaw?.aiMindStream) as { nextId?: number } | string | undefined;
+  const liveMindTickKey = typeof liveMindRaw === 'string' ? liveMindRaw.length : (liveMindRaw?.nextId ?? 0);
+  const aiMindHud = useMemo(
+    () => (aiMindOpen ? buildWatchAiMindHudViewModel(state) : null),
+    [aiMindOpen, state, state.day, spotlightBucket, state.living?.serial, phoneTraceKey, liveMindTickKey]
+  );
   const showPulseStrip =
+    true ||
     autopilotActive ||
     villageHud.physicalInnGuests.length > 0 ||
     Boolean(leaderPillText) ||
@@ -1256,6 +1302,23 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             <span className="max-w-[160px] truncate sm:max-w-[240px]">{pendingStorylet.title}</span>
           </button>
         )}
+        <button
+          type="button"
+          data-testid="watchbar-ai-mind-btn"
+          aria-expanded={aiMindOpen}
+          aria-pressed={aiMindOpen}
+          onClick={() => setAiMindOpen((prev) => !prev)}
+          aria-label={aiMindOpen ? 'Close Live AI Mind and Inter-AI Chat' : 'Open Live AI Mind and Inter-AI Chat'}
+          title="Read live AI thoughts, ranked options, and Inter-AI council chat"
+          className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition disabled:text-slate-400 ${
+            aiMindOpen
+              ? 'bg-emerald-950/95 border-emerald-400/75 text-emerald-100'
+              : 'bg-[#122624]/94 border-emerald-400/55 text-emerald-200 hover:border-emerald-300'
+          }`}
+        >
+          <Brain size={13} className="text-emerald-300 shrink-0" aria-hidden />
+          <span>AI Mind</span>
+        </button>
         {autopilotActive && (
           <button
             type="button"
@@ -1503,5 +1566,42 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       }}
       onClose={close} onPanel={setPanel} onActivate={activate} onTakeOver={take}
       onLocate={id=>{close();onFollow(id);}}/>}
+    {aiMindOpen && aiMindHud && (
+      <div
+        data-testid="watchbar-ai-mind-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Live AI Mind and Inter-AI Council Chat"
+        onClick={() => setAiMindOpen(false)}
+        className="fixed inset-0 z-50 pointer-events-auto bg-slate-950/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-2 sm:p-4"
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-[min(100%,520px)] max-h-[calc(100dvh-16px)] sm:max-h-[86dvh] min-w-0 flex flex-col overflow-hidden"
+        >
+          <Suspense
+            fallback={
+              <div
+                data-testid="watchbar-ai-mind-loading"
+                className="rounded-2xl bg-slate-950/95 border border-slate-700/70 p-4 text-xs text-slate-300 shadow-2xl"
+              >
+                Loading Live AI Mind &amp; Council Dialogue…
+              </div>
+            }
+          >
+            <LazyAiMindFeedPanel
+              stream={aiMindHud.stream}
+              onClose={() => setAiMindOpen(false)}
+              onSelectActor={(actorId) => {
+                if (actorId && actorId !== 'leader' && present(state, actorId)) {
+                  onFollow(actorId);
+                }
+              }}
+              className="max-h-full min-h-0"
+            />
+          </Suspense>
+        </div>
+      </div>
+    )}
   </section>;
 }

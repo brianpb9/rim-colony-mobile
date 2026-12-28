@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   acceptLiveAdviceResult,
   adviserContext,
@@ -33,7 +33,19 @@ import {
 } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
 import { requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
+import * as liveBridgeModule from '../game/liveRuntimeBridge';
+import {
+  createAiMindStream,
+  deserializeAiMindStream,
+  extractColonyTelemetrySnapshot,
+  recordLiveLlmCouncilDecision,
+  synthesizeGroundedCouncilExchange,
+  type AiMindStreamState,
+  type AiThoughtCategory,
+} from '../game/systems/aiThoughtStream';
 import type { GameState } from '../game/types';
+
+const LazyAiMindFeedPanel = lazy(() => import('./AiMindFeedPanel'));
 
 type Kind='API'|'ChatGPT';
 export type PhoneDecisionTrace={
@@ -565,7 +577,7 @@ export function tickPhone(s:GameState){
   return true;
 }
 const box='rounded-xl bg-[#17272d] border border-[#42555c] p-3 space-y-2 min-w-0';
-const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 ';
+const btn='w-full rounded-xl min-h-11 px-2 py-2 font-bold disabled:opacity-50 disabled:text-slate-400 ';
 const field='block w-full min-w-0 max-w-full rounded-lg bg-[#24383f] p-2 min-h-11 border border-white/20 text-base';
 function ModelControls({kind,leaderModels,crewModels,leader,crew,chooseLeader,chooseCrew}:{
   kind:Kind;leaderModels:Model[];crewModels:Model[];leader:string;crew:string;
@@ -646,7 +658,7 @@ function CallLimitControls({callLimit,onChange,disabled=false}:{
         return <button key={String(presetVal)} type="button" disabled={disabled}
           aria-pressed={selected}
           onClick={()=>onChange(presetVal)}
-          className={'min-h-[44px] min-w-0 rounded-lg px-2 py-2 text-xs font-bold whitespace-nowrap '+(selected?'rim-btn-brass':'rim-btn-steel')}>
+          className={'min-h-[44px] min-w-0 rounded-lg px-2 py-2 text-xs font-bold whitespace-nowrap disabled:text-slate-400 '+(selected?'rim-btn-brass':'rim-btn-steel')}>
           {presetVal==='unlimited'?'Unlimited':presetVal}
         </button>;
       })}
@@ -847,7 +859,156 @@ function IntervalSelect({value,onChange,disabled=false,testId}:{
     </select>
   </label>;
 }
-export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
+export type PhoneBrainViewTab='ai_mind'|'setup';
+
+export interface PhoneBrainAiMindResolution{
+  stream:AiMindStreamState;
+  source:'live_bridge'|'grounded_snapshot';
+  hasLiveLlm:boolean;
+}
+
+function inferCouncilCategory(proposal:string,reason:string):AiThoughtCategory{
+  const text=`${proposal} ${reason}`.toLowerCase();
+  if(/raid|defen|turret|wall|guard|combat|weapon/.test(text))return 'defense';
+  if(/tend|med|heal|injur|hospital|bleed|ill/.test(text))return 'medical';
+  if(/build|dorm|bed|house|roof|floor|table|construct/.test(text))return 'building';
+  if(/research|tech|bench|study|scholar/.test(text))return 'research';
+  if(/faith|ritual|temple|sermon|prophecy/.test(text))return 'faith';
+  if(/trade|caravan|diplom|envoy|gift|treaty|ally/.test(text))return 'diplomacy';
+  return 'economy';
+}
+
+function readExistingLiveAiMindStream(state:GameState):AiMindStreamState|null{
+  if(!state||typeof state!=='object')return null;
+
+  const bridge=liveBridgeModule as unknown as {
+    getLiveAiMindStream?:(s:GameState)=>AiMindStreamState|null|undefined;
+  };
+  if(typeof bridge.getLiveAiMindStream==='function'){
+    const live=bridge.getLiveAiMindStream(state);
+    if(live&&(live.thoughts.length>0||live.dialogues.length>0)){
+      return deserializeAiMindStream(live);
+    }
+  }
+
+  const rawState=state as unknown as Record<string,unknown>;
+  const expansion=
+    rawState.livingExpansion&&typeof rawState.livingExpansion==='object'
+      ? (rawState.livingExpansion as Record<string,unknown>)
+      : null;
+
+  const directCandidate=
+    expansion?.aiMind??
+    expansion?.aiMindStream??
+    expansion?.aiMindStreamJson??
+    expansion?.aiMindStreamCompact??
+    rawState.aiMindStream;
+
+  if(directCandidate){
+    const parsed=deserializeAiMindStream(directCandidate);
+    if(parsed.thoughts.length>0||parsed.dialogues.length>0){
+      return parsed;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Pure read-only resolver for `AiMindFeedPanel`.
+ * Reads a populated live stream from `liveRuntimeBridge` / `livingExpansion` when present,
+ * or synthesizes an instant zero-mutation grounded snapshot from live colony telemetry
+ * on legacy or fresh saves. Never mutates `state` and never leaks API keys.
+ */
+export function resolveLiveAiMindResolution(state:GameState):PhoneBrainAiMindResolution{
+  const activeLink=phoneLink(state);
+  const secrets=activeLink?.key?[activeLink.key]:undefined;
+  const hasLiveLlm=Boolean(activeLink&&activeLink.leader);
+
+  const liveStream=readExistingLiveAiMindStream(state);
+  let stream:AiMindStreamState;
+  let source:'live_bridge'|'grounded_snapshot';
+
+  if(liveStream){
+    stream=liveStream;
+    source='live_bridge';
+  }else{
+    const snapshot=extractColonyTelemetrySnapshot(
+      state,
+      hasLiveLlm?{brainSource:'llm_live',llmModelLabel:activeLink!.leader}:{}
+    );
+    stream=synthesizeGroundedCouncilExchange(createAiMindStream(),snapshot,{maxExchanges:3});
+    source='grounded_snapshot';
+  }
+
+  const councilFeed=getCouncilFeed(state);
+  if(councilFeed.length>0&&source==='grounded_snapshot'){
+    const recentLeaders=councilFeed.filter(e=>e.role==='leader').slice(-2);
+    const recentCrew=councilFeed.filter(e=>e.role==='crew').slice(-2);
+    const colonists=Array.isArray(state.pawns)?state.pawns.filter(p=>p&&p.faction==='colony'&&!p.dead):[];
+    const mayor=colonists.find(p=>p.id===state.mayorId||p.isMayor);
+    const fallbackSpecialist=colonists.find(p=>p.id!==mayor?.id)??colonists[0];
+
+    for(let i=0;i<recentLeaders.length;i++){
+      const entry=recentLeaders[i];
+      const crewPeer=recentCrew[i];
+      const cleanProposal=sanitizeCouncilText(entry.proposal,80,secrets)||'Colony priority shift';
+      const cleanReason=sanitizeCouncilText(entry.reason,140,secrets)||'Evaluated current colony safety and work reserves.';
+      const cleanSpeech=entry.speech?sanitizeCouncilText(entry.speech,140,secrets):'';
+      const cleanCrewSpeech=crewPeer?.speech?sanitizeCouncilText(crewPeer.speech,140,secrets):'';
+      const applied=entry.status==='applied';
+
+      stream=recordLiveLlmCouncilDecision(stream,{
+        day:state.day,
+        hour:state.hour,
+        modelLabel:sanitizeCouncilText(entry.model,40,secrets)||activeLink?.leader||'Hybrid Council',
+        leaderId:mayor?.id??'leader',
+        leaderName:mayor?.name??'Leader AI',
+        specialistId:fallbackSpecialist?.id??'specialist-crew',
+        specialistName:fallbackSpecialist?.name??'Crew Steward',
+        specialistRole:'Crew AI',
+        category:inferCouncilCategory(cleanProposal,cleanReason),
+        situation:`Hybrid Council reviewed live colony priorities for ${cleanProposal}.`,
+        optionsConsidered:[
+          {
+            label:`Execute ${cleanProposal}`,
+            score:applied?93:52,
+            chosen:applied,
+            ...(applied?{}:{rejectedReason:cleanReason}),
+          },
+          {
+            label:'Keep local safety schedule active',
+            score:applied?66:88,
+            chosen:!applied,
+            ...(applied?{rejectedReason:'Leader council directive ranked higher for current colony needs.'}:{}),
+          },
+        ],
+        decision:applied?`Approved ${cleanProposal}`:`Held local safety plan instead of ${cleanProposal}`,
+        actionTaken:cleanReason,
+        outcome:entry.directiveSummary
+          ? sanitizeCouncilText(entry.directiveSummary,120,secrets)
+          : applied
+            ? 'Dispatched live to colony work queue.'
+            : 'Local AI safety guardrails remained active.',
+        leaderReply:cleanSpeech||cleanReason,
+        specialistAck:cleanCrewSpeech||undefined,
+      });
+    }
+  }
+
+  return {
+    stream,
+    source,
+    hasLiveLlm:hasLiveLlm||councilFeed.length>0,
+  };
+}
+
+export function resolveLiveAiMindStream(state:GameState):AiMindStreamState{
+  return resolveLiveAiMindResolution(state).stream;
+}
+
+export function PhoneBrain({s,reset,update,startPilot,initialTab='ai_mind'}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void;initialTab?:PhoneBrainViewTab}){
+  const [activeTab,setActiveTab]=useState<PhoneBrainViewTab>(initialTab);
   const [savedProfile,setSavedProfile]=useState<StickyDeviceAIProfile|null>(()=>loadStickyPhoneProfile());
   const [rememberOnDevice,setRememberOnDevice]=useState<boolean>(()=>savedProfile?.rememberOnDevice??true);
   const [accounts,setAccounts]=useState<string[]>([]),[selected,choose]=useState('');
@@ -1204,6 +1365,20 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     setShow(true);
     update();
   }
+  const liveExpansionRaw=(s as unknown as Record<string,unknown>).livingExpansion as Record<string,unknown>|undefined;
+  const liveMindRaw=(liveExpansionRaw?.aiMind??liveExpansionRaw?.aiMindStream) as {nextId?:number}|string|undefined;
+  const liveBridgeNextId=typeof liveBridgeModule.getLiveAiMindStream==='function'
+    ? (liveBridgeModule.getLiveAiMindStream(s)?.nextId??0)
+    : 0;
+  const liveMindTickKey=`${liveBridgeNextId}:${typeof liveMindRaw==='string'?liveMindRaw.length:(liveMindRaw?.nextId??0)}`;
+  const councilFeedCount=getCouncilFeed(s).length;
+  const mindRefreshBucket=Math.floor((s.gameTime??0)/2);
+  const mindResolution=useMemo(
+    ()=>resolveLiveAiMindResolution(s),
+    [s,s.day,mindRefreshBucket,s.living?.serial,councilFeedCount,link?.used,link?.leader,liveMindTickKey]
+  );
+  const mindEntryCount=mindResolution.stream.thoughts.length+mindResolution.stream.dialogues.length;
+  const setupStatusTag=link?'Live':savedProfileKeyVm.hasSavedKey?'Ready':'Setup';
   const rememberToggle=(
     <label data-testid="remember-key-toggle" className="flex items-start gap-2 rounded-lg bg-[#101c20] border border-white/10 p-2 min-h-11 cursor-pointer">
       <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[#f7c36e]" checked={rememberOnDevice}
@@ -1214,7 +1389,105 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       </span>
     </label>
   );
-  return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0">
+  return <div data-testid="phone-ai" className="space-y-2 text-sm min-w-0 max-w-full overflow-x-hidden">
+    <nav data-testid="phone-brain-tabs" role="tablist" aria-label="Colony AI views" className="grid grid-cols-2 gap-1.5 min-w-0">
+      <button
+        type="button"
+        role="tab"
+        data-testid="phone-brain-tab-mind"
+        aria-selected={activeTab==='ai_mind'}
+        aria-pressed={activeTab==='ai_mind'}
+        onClick={()=>setActiveTab('ai_mind')}
+        className={'min-h-[44px] min-w-0 rounded-xl border px-2 py-2 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:text-slate-400 '+(
+          activeTab==='ai_mind'
+            ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-100 shadow-sm'
+            : 'bg-[#17272d] border-[#42555c] text-[#d6e7e5] hover:border-emerald-400/50'
+        )}
+      >
+        <span className="truncate">Live AI Mind &amp; Chat</span>
+        <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-slate-950/75 text-[10px] tabular-nums text-emerald-200">
+          {mindEntryCount}
+        </span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        data-testid="phone-brain-tab-setup"
+        aria-selected={activeTab==='setup'}
+        aria-pressed={activeTab==='setup'}
+        onClick={()=>setActiveTab('setup')}
+        className={'min-h-[44px] min-w-0 rounded-xl border px-2 py-2 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:text-slate-400 '+(
+          activeTab==='setup'
+            ? 'bg-amber-500/20 border-amber-400/70 text-[#fde5b4] shadow-sm'
+            : 'bg-[#17272d] border-[#42555c] text-[#d6e7e5] hover:border-amber-400/50'
+        )}
+      >
+        <span className="truncate">AI Setup &amp; Keys</span>
+        <span className={'shrink-0 px-1.5 py-0.5 rounded-full text-[10px] font-bold '+(
+          link||savedProfileKeyVm.hasSavedKey
+            ? 'bg-emerald-900/80 text-emerald-200'
+            : 'bg-slate-900/80 text-slate-300'
+        )}>
+          {setupStatusTag}
+        </span>
+      </button>
+    </nav>
+    {activeTab==='ai_mind'?(
+      <div data-testid="phone-brain-mind-view" className="space-y-2 min-w-0">
+        <div data-testid="phone-brain-mind-status" className="rounded-xl bg-[#132227] border border-[#3a5258] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs min-w-0">
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-bold text-emerald-200 truncate">
+              {link?`Live LLM · ${link.leader}`:'Colony Brain · Real-Time Reasoning'}
+            </p>
+            <p className="text-[11px] text-[#bfcdcd] break-words">
+              {mindResolution.source==='live_bridge'
+                ? 'Live simulation thought & council dialogue stream'
+                : 'Instant telemetry snapshot · updates live as the colony runs'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {link&&enabled&&Number.isFinite(link.next)&&!limitReached&&!link.pending&&(
+              <button
+                type="button"
+                data-testid="mind-tab-ask-leader"
+                onClick={()=>{askPhoneNow(s);update();}}
+                className="min-h-[44px] px-2.5 py-1.5 rounded-xl font-bold text-xs rim-btn-brass whitespace-nowrap disabled:text-slate-400"
+              >
+                Ask Leader Now
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="mind-tab-open-setup"
+              onClick={()=>setActiveTab('setup')}
+              className="min-h-[44px] px-2.5 py-1.5 rounded-xl font-semibold text-xs rim-btn-steel whitespace-nowrap disabled:text-slate-400"
+            >
+              {link||savedProfileKeyVm.hasSavedKey?'Keys & Council':'Setup API Key'}
+            </button>
+          </div>
+        </div>
+        {!enabled&&startPilot&&!closing&&!busy&&(
+          <div className={box}>
+            <b className="text-[#f6c987]">Autopilot is off</b>
+            <p className="text-xs text-[#cfddde]">Turn on Autopilot to stream live autonomous decisions and specialist council chats.</p>
+            <button type="button" className={btn+'rim-btn-steel'} onClick={startPilot}>Start Autopilot here</button>
+          </div>
+        )}
+        <Suspense
+          fallback={
+            <div
+              data-testid="phone-brain-mind-loading"
+              className="rounded-2xl bg-slate-950/90 border border-slate-700/70 p-4 text-xs text-slate-300"
+            >
+              Loading Live AI Mind &amp; Council Dialogue…
+            </div>
+          }
+        >
+          <LazyAiMindFeedPanel stream={mindResolution.stream} className="max-h-[68dvh]" />
+        </Suspense>
+      </div>
+    ):(
+      <div data-testid="phone-brain-setup-view" className="space-y-2 min-w-0">
     {!enabled&&startPilot&&!closing&&!busy&&<div className={box}>
       <b className="text-[#f6c987]">Autopilot is off</b>
       <p>Let residents build, assign work and handle threats. Automatic advice needs Autopilot. No AI request is sent until you enable an adviser.</p>
@@ -1356,10 +1629,10 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
               <code className="font-mono text-emerald-200 font-semibold">{savedProfileKeyVm.maskedPreview}</code>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
-              <button type="button" data-testid="change-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-2.5 py-2 text-xs font-semibold text-[#f6c987]" onClick={()=>{openSetupForm();setKey('');setEditingKey(true);}}>
+              <button type="button" data-testid="change-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-2.5 py-2 text-xs font-semibold text-[#f6c987] disabled:text-slate-400" onClick={()=>{openSetupForm();setKey('');setEditingKey(true);}}>
                 {savedProfileKeyVm.primaryActionLabel}
               </button>
-              <button type="button" data-testid="remove-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-2.5 py-2 text-xs font-semibold text-amber-200" onClick={forgetSavedKey}>
+              <button type="button" data-testid="remove-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-2.5 py-2 text-xs font-semibold text-amber-200 disabled:text-slate-400" onClick={forgetSavedKey}>
                 {savedProfileKeyVm.secondaryActionLabel}
               </button>
             </div>
@@ -1382,7 +1655,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           <div data-testid="provider-selector" role="radiogroup" aria-label="AI provider" className="grid grid-cols-2 gap-1.5">
             {PROVIDER_ORDER.map(id=><button key={id} type="button" role="radio" aria-checked={provider===id}
               disabled={busy} onClick={()=>selectProvider(id)}
-              className={'min-h-11 rounded-xl px-2 py-2 text-xs font-bold '+(provider===id?'rim-btn-brass':'rim-btn-steel')}>
+              className={'min-h-11 rounded-xl px-2 py-2 text-xs font-bold disabled:text-slate-400 '+(provider===id?'rim-btn-brass':'rim-btn-steel')}>
               {PROVIDER_PRESETS[id].label}
             </button>)}
           </div>
@@ -1405,10 +1678,10 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
               </p>
               <p className="text-[#c5dfd9]">{formKeyVm.statusHint}</p>
               <div className="grid grid-cols-2 gap-1.5">
-                <button type="button" data-testid="change-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-2 text-xs font-semibold text-[#f6c987]" disabled={busy} onClick={()=>{setKey('');setEditingKey(true);}}>
+                <button type="button" data-testid="change-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-2 text-xs font-semibold text-[#f6c987] disabled:text-slate-400" disabled={busy} onClick={()=>{setKey('');setEditingKey(true);}}>
                   {formKeyVm.primaryActionLabel}
                 </button>
-                <button type="button" data-testid="remove-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-3 py-2 text-xs font-semibold text-amber-200" disabled={busy} onClick={forgetSavedKey}>
+                <button type="button" data-testid="remove-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-3 py-2 text-xs font-semibold text-amber-200 disabled:text-slate-400" disabled={busy} onClick={forgetSavedKey}>
                   {formKeyVm.secondaryActionLabel}
                 </button>
               </div>
@@ -1417,7 +1690,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
             <label className="block">{preset.label} {preset.requiresKey?'API key':'token (optional)'}
               <input className={field} type="password" aria-label={preset.label+' API key'} placeholder={preset.keyPlaceholder} value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
               {formKeyVm.hasSavedKey&&editingKey&&savedProfile&&(
-                <button type="button" className="mt-1.5 min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-emerald-200" disabled={busy} onClick={()=>{setKey(savedProfile.key);setEditingKey(false);}}>
+                <button type="button" className="mt-1.5 min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 disabled:text-slate-400" disabled={busy} onClick={()=>{setKey(savedProfile.key);setEditingKey(false);}}>
                   Keep Saved Key ({formKeyVm.maskedPreview})
                 </button>
               )}
@@ -1450,6 +1723,8 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     <LiveCouncilVoicesCard s={s}/>
     <CouncilFeedLog s={s} update={update}/>
     <p data-testid="phone-status" className="text-[#abdfca] break-words" role="status">{status}</p>
+      </div>
+    )}
   </div>
 }
 

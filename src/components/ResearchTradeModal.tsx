@@ -10,12 +10,14 @@ import {
   CheckCircle2,
   Coins,
   Crosshair,
+  Flame,
   FlaskConical,
   HeartPulse,
   Home,
   Lock,
   MapPin,
   Package,
+  Power,
   Radio,
   ScrollText,
   Shield,
@@ -55,17 +57,22 @@ import {
   getAmbientTemperature,
   getColonyFoodAnalytics,
   getColonyPower,
+  getColonyPowerBreakdown,
   getColonySculptureBeautyBonus,
   getColonyWealth,
   getDeepDrillYieldPerDay,
   getShelterStatus,
+  getSteamGeysers,
   hasBuiltStructure,
+  isColonyLoadShedActive,
+  refuelPowerGenerator,
   repairBrokenMachine,
   sculptArtAtBench,
   selectResearchTech,
   sellSculptureForSilver,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
+  togglePowerSwitch,
   triggerColonyRally,
   triggerStorytellerEvent,
 } from '../game/engine';
@@ -1121,6 +1128,250 @@ export function buildMachineMaintenanceUiViewModel(
   };
 }
 
+export interface PowerGridDryGeneratorRow {
+  x: number;
+  y: number;
+  type: 'wood_generator' | 'chemfuel_generator';
+  name: string;
+  fuelPct: number;
+  canRefuel: boolean;
+  fuelResource: 'wood' | 'chemfuel';
+  disabledReason: string | null;
+}
+
+export interface PowerGridSwitchRow {
+  x: number;
+  y: number;
+  switchOff: boolean;
+  canToggle: boolean;
+  disabledReason: string | null;
+}
+
+export interface PowerGridSourcePill {
+  key: 'solar' | 'wood' | 'chemfuel' | 'wind' | 'watermill' | 'geothermal' | 'vanometric';
+  label: string;
+  watts: number;
+  wattageLabel: string;
+}
+
+export interface PowerGridUiViewModel {
+  solarW: number;
+  woodGenW: number;
+  chemfuelGenW: number;
+  windW: number;
+  watermillW: number;
+  geothermalW: number;
+  vanometricW: number;
+  totalGeneratedW: number;
+  demandW: number;
+  netW: number;
+  storedWh: number;
+  maxWh: number;
+  batterySupplyW: number;
+  solarFlare: boolean;
+  loadShedActive: boolean;
+  fuelGeneratorsOffline: number;
+  avgWindClearancePct: number;
+  geysersTotal: number;
+  geysersTapped: number;
+  geyserLabel: string;
+  sourcePills: PowerGridSourcePill[];
+  dryGenerators: PowerGridDryGeneratorRow[];
+  switches: PowerGridSwitchRow[];
+}
+
+function formatGridWattsInt(watts: number): string {
+  const rounded = Math.round(Math.abs(watts));
+  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function formatGridSignedWatts(watts: number): string {
+  const rounded = Math.round(watts);
+  if (rounded > 0) return `+${formatGridWattsInt(rounded)}W`;
+  if (rounded < 0) return `-${formatGridWattsInt(rounded)}W`;
+  return '0W';
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Overview tab's
+ * Power Grid & Generators breakdown card (sources, Steam Geysers, dry fuel generators, switches).
+ * Safe on fresh, sparse, or legacy saves.
+ */
+export function buildPowerGridUiViewModel(state: GameState): PowerGridUiViewModel {
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const solarFlare = state?.weather?.type === 'solar_flare';
+  const wood = Math.max(0, Math.floor(state?.resources?.wood ?? 0));
+  const chemfuel = Math.max(0, Math.floor(state?.resources?.chemfuel ?? 0));
+
+  const hasValidGrid = Boolean(
+    state &&
+      Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      typeof state.width === 'number' &&
+      state.width > 0 &&
+      typeof state.height === 'number' &&
+      state.height > 0
+  );
+  const canQueryBreakdown = hasValidGrid && Array.isArray(state.pawns);
+
+  let solarW = 0;
+  let woodGenW = 0;
+  let chemfuelGenW = 0;
+  let windW = 0;
+  let watermillW = 0;
+  let geothermalW = 0;
+  let vanometricW = 0;
+  let totalGeneratedW = 0;
+  let demandW = 0;
+  let netW = 0;
+  let batterySupplyW = 0;
+  let storedWh = 0;
+  let maxWh = 0;
+  let loadShedActive = false;
+  let fuelGeneratorsOffline = 0;
+  let avgWindClearancePct = 100;
+  let geysersTotal = 0;
+  let geysersTapped = 0;
+
+  if (canQueryBreakdown) {
+    const bd = getColonyPowerBreakdown(state);
+    solarW = bd.solarW;
+    woodGenW = bd.woodGenW;
+    chemfuelGenW = bd.chemfuelGenW;
+    windW = bd.windW;
+    watermillW = bd.watermillW;
+    geothermalW = bd.geothermalW;
+    vanometricW = bd.vanometricW;
+    totalGeneratedW = bd.totalGeneratedW;
+    demandW = bd.demandW;
+    netW = bd.netW;
+    batterySupplyW = bd.batterySupplyW;
+    storedWh = bd.storedWh;
+    maxWh = bd.maxWh;
+    loadShedActive = bd.loadShedActive;
+    fuelGeneratorsOffline = bd.fuelGeneratorsOffline;
+    avgWindClearancePct = bd.avgWindClearancePct;
+    geysersTotal = bd.geysersTotal;
+    geysersTapped = bd.geysersTapped;
+  } else if (hasValidGrid) {
+    loadShedActive = isColonyLoadShedActive(state);
+    const geysers = getSteamGeysers(state);
+    geysersTotal = geysers.length;
+    for (let i = 0; i < geysers.length; i++) {
+      const g = geysers[i];
+      if (state.tiles[g.y]?.[g.x]?.structure?.type === 'geothermal_generator') {
+        geysersTapped += 1;
+      }
+    }
+  }
+
+  const dryGenerators: PowerGridDryGeneratorRow[] = [];
+  const switches: PowerGridSwitchRow[] = [];
+
+  if (hasValidGrid) {
+    for (let y = 0; y < state.tiles.length; y++) {
+      const row = state.tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const tile = row[x];
+        const st = tile?.structure;
+        if (!st || !(st.hp > 0)) continue;
+        if ((tile.fire ?? 0) > 0 || tile.designation === 'deconstruct') continue;
+
+        const tx = typeof tile.x === 'number' ? tile.x : x;
+        const ty = typeof tile.y === 'number' ? tile.y : y;
+
+        if (st.type === 'wood_generator' || st.type === 'chemfuel_generator') {
+          if (st.brokenDown === true) continue;
+          const isWood = st.type === 'wood_generator';
+          const fuelLevel = Math.max(
+            0,
+            Math.min(1, typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5)
+          );
+          if (fuelLevel < 0.35) {
+            const minCost = isWood ? 4 : 1;
+            const avail = isWood ? wood : chemfuel;
+            const disabledReason = campaignLocked
+              ? 'Campaign ended'
+              : avail < minCost
+                ? isWood
+                  ? 'Need at least 4 Wood'
+                  : 'Need at least 1 Chemfuel'
+                : null;
+            dryGenerators.push({
+              x: tx,
+              y: ty,
+              type: st.type,
+              name: STRUCTURES[st.type]?.name ?? (isWood ? 'Wood-Fired Generator' : 'Chemfuel Generator'),
+              fuelPct: Math.round(fuelLevel * 100),
+              canRefuel: disabledReason === null,
+              fuelResource: isWood ? 'wood' : 'chemfuel',
+              disabledReason,
+            });
+          }
+        } else if (st.type === 'power_switch') {
+          switches.push({
+            x: tx,
+            y: ty,
+            switchOff: st.switchOff === true,
+            canToggle: !campaignLocked,
+            disabledReason: campaignLocked ? 'Campaign ended' : null,
+          });
+        }
+      }
+    }
+  }
+
+  dryGenerators.sort((a, b) => a.fuelPct - b.fuelPct || a.y - b.y || a.x - b.x);
+  switches.sort((a, b) => a.y - b.y || a.x - b.x);
+
+  const rawSources: Array<{ key: PowerGridSourcePill['key']; label: string; watts: number }> = [
+    { key: 'geothermal', label: 'Geothermal', watts: geothermalW },
+    { key: 'wind', label: 'Wind', watts: windW },
+    { key: 'watermill', label: 'Watermill', watts: watermillW },
+    { key: 'wood', label: 'Wood', watts: woodGenW },
+    { key: 'chemfuel', label: 'Chemfuel', watts: chemfuelGenW },
+    { key: 'vanometric', label: 'Vanometric', watts: vanometricW },
+    { key: 'solar', label: 'Solar', watts: solarW },
+  ];
+  const sourcePills: PowerGridSourcePill[] = rawSources
+    .filter((s) => s.watts > 0)
+    .map((s) => ({
+      key: s.key,
+      label: s.label,
+      watts: s.watts,
+      wattageLabel: formatGridSignedWatts(s.watts),
+    }));
+
+  const geyserLabel = `${geysersTapped}/${geysersTotal} Tapped`;
+
+  return {
+    solarW,
+    woodGenW,
+    chemfuelGenW,
+    windW,
+    watermillW,
+    geothermalW,
+    vanometricW,
+    totalGeneratedW,
+    demandW,
+    netW,
+    storedWh,
+    maxWh,
+    batterySupplyW,
+    solarFlare,
+    loadShedActive,
+    fuelGeneratorsOffline,
+    avgWindClearancePct,
+    geysersTotal,
+    geysersTapped,
+    geyserLabel,
+    sourcePills,
+    dryGenerators,
+    switches,
+  };
+}
+
 interface Wave28MachineProductionSectionProps {
   vm: MachineMaintenanceUiViewModel;
   onSmeltSlag: () => void;
@@ -1286,6 +1537,220 @@ const Wave28MachineProductionSection: React.FC<Wave28MachineProductionSectionPro
 
 type ModalTab = 'research' | 'trade' | 'overview';
 
+interface PowerGridBreakdownCardProps {
+  vm: PowerGridUiViewModel;
+  feedback: { ok: boolean; text: string } | null;
+  onRefuelGenerator: (gen: PowerGridDryGeneratorRow) => void;
+  onFlipSwitch: (sw: PowerGridSwitchRow) => void;
+}
+
+const PowerGridBreakdownCard: React.FC<PowerGridBreakdownCardProps> = ({
+  vm,
+  feedback,
+  onRefuelGenerator,
+  onFlipSwitch,
+}) => {
+  return (
+    <div
+      data-testid="power-grid-breakdown-card"
+      className="rim-panel rounded-2xl p-3.5 space-y-2.5"
+    >
+      <div className="flex items-start justify-between gap-2 flex-wrap">
+        <div className="min-w-0">
+          <h4 className="rim-display text-base font-bold text-[#F1EDE2] flex items-center gap-1.5">
+            <Zap className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+            <span>Power Grid &amp; Generators</span>
+          </h4>
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span
+            data-testid="power-grid-geyser-count"
+            className="px-2 py-1 rounded-lg text-[11px] font-bold border bg-[#132926]/85 border-[#2DD4BF]/45 text-[#99F6E4] rf-nums shrink-0"
+          >
+            Steam Geysers: {vm.geyserLabel}
+          </span>
+          <span
+            data-testid="power-grid-load-shed-badge"
+            className={`px-2 py-1 rounded-lg text-[11px] font-bold border shrink-0 inline-flex items-center gap-1 ${
+              vm.solarFlare
+                ? 'bg-[#B9382F]/25 border-[#E56358]/55 text-[#FFB4AC]'
+                : vm.loadShedActive
+                  ? 'bg-[#2B2016] border-[#F1A543]/60 text-[#FFD08A]'
+                  : 'bg-[#71BD88]/20 border-[#71BD88]/50 text-[#9CE3B2]'
+            }`}
+          >
+            <Power className="w-3 h-3 shrink-0" aria-hidden />
+            <span>
+              {vm.solarFlare
+                ? 'Solar Flare Outage'
+                : vm.loadShedActive
+                  ? 'Load Shedding ON'
+                  : 'Full Grid ON'}
+            </span>
+          </span>
+        </div>
+      </div>
+
+      {/* Compact Net / Battery Strip (390px zero-overflow 2-col grid) */}
+      <div className="grid grid-cols-2 gap-2 text-xs rf-nums">
+        <div className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex flex-col gap-0.5">
+          <span className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold truncate">
+            Net Grid Output
+          </span>
+          <div className="flex items-baseline justify-between gap-1.5 flex-wrap">
+            <strong
+              className={`text-sm font-extrabold ${
+                vm.solarFlare
+                  ? 'text-[#F08076]'
+                  : vm.netW >= 0
+                    ? 'text-[#71BD88]'
+                    : 'text-[#F1A543]'
+              }`}
+            >
+              {formatGridSignedWatts(vm.netW)}
+            </strong>
+            <span className="text-[11px] text-[#AEC0C1]">
+              {formatGridWattsInt(vm.totalGeneratedW)}W / {formatGridWattsInt(vm.demandW)}W
+            </span>
+          </div>
+        </div>
+        <div className="min-w-0 rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex flex-col gap-0.5">
+          <span className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-semibold truncate">
+            Battery Reserve
+          </span>
+          <div className="flex items-baseline justify-between gap-1.5 flex-wrap">
+            <strong className="text-sm font-extrabold text-[#65B5CE]">
+              {vm.storedWh}/{vm.maxWh} Wh
+            </strong>
+            {vm.batterySupplyW > 0 && (
+              <span className="text-[11px] text-[#98DBEC]">
+                +{formatGridWattsInt(vm.batterySupplyW)}W max
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Per-Source Wattage Pills */}
+      <div data-testid="power-grid-source-pills" className="flex flex-wrap items-center gap-1.5 text-[11px] rf-nums">
+        {vm.sourcePills.length > 0 ? (
+          vm.sourcePills.map((pill) => (
+            <span
+              key={pill.key}
+              data-testid={`power-source-pill-${pill.key}`}
+              className="px-2 py-1 rounded-lg bg-[#162024] border border-[#65B5CE]/35 text-[#F1EDE2] font-semibold inline-flex items-center gap-1 shrink-0"
+            >
+              <span className="text-[#AEC0C1]">{pill.label}</span>
+              <strong className="text-[#98DBEC]">{pill.wattageLabel}</strong>
+            </span>
+          ))
+        ) : (
+          <span className="px-2 py-1 rounded-lg bg-[#162024] border border-white/10 text-[#AEC0C1] font-semibold">
+            {vm.solarFlare ? 'All generators offline during Solar Flare (0W)' : 'No active power generation (0W)'}
+          </span>
+        )}
+      </div>
+
+      {feedback && (
+        <div
+          role="status"
+          data-testid="power-grid-feedback"
+          className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold border ${
+            feedback.ok
+              ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+              : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* 1-Tap Refuel for Dry / Low-Fuel Generators */}
+      {vm.dryGenerators.length > 0 && (
+        <div data-testid="power-grid-dry-generators" className="space-y-1.5">
+          {vm.dryGenerators.map((gen) => (
+            <div
+              key={`${gen.x}-${gen.y}`}
+              data-testid={`power-grid-dry-row-${gen.x}-${gen.y}`}
+              className="rounded-xl bg-[#2B2016]/85 border border-[#F1A543]/50 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                  <Flame className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden />
+                  <span className="font-bold text-[#F1EDE2] truncate">{gen.name}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#B9382F]/35 text-[#FFB4AC] text-[10px] font-bold rf-nums">
+                    {gen.fuelPct <= 0 ? 'Out of Fuel' : `${gen.fuelPct}% Fuel`}
+                  </span>
+                </div>
+                {gen.disabledReason && (
+                  <div className="text-[11px] text-[#FFD08A] mt-0.5">{gen.disabledReason}</div>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid={`power-grid-refuel-btn-${gen.x}-${gen.y}`}
+                disabled={!gen.canRefuel}
+                title={
+                  gen.disabledReason ??
+                  `Refuel ${gen.name} with ${gen.fuelResource === 'chemfuel' ? 'Chemfuel' : 'Wood'}`
+                }
+                onClick={() => onRefuelGenerator(gen)}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold shrink-0 transition"
+              >
+                Refuel
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 1-Tap Power Switches (Flip Breaker) */}
+      {vm.switches.length > 0 && (
+        <div data-testid="power-grid-switches" className="space-y-1.5">
+          {vm.switches.map((sw, idx) => (
+            <div
+              key={`${sw.x}-${sw.y}`}
+              data-testid={`power-grid-switch-row-${sw.x}-${sw.y}`}
+              className="rounded-xl bg-[#162024] border border-white/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                  <Power className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span className="font-bold text-[#F1EDE2]">Power Switch #{idx + 1}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                      sw.switchOff
+                        ? 'bg-[#F1A543]/25 text-[#FFD08A]'
+                        : 'bg-[#71BD88]/25 text-[#9CE3B2]'
+                    }`}
+                  >
+                    {sw.switchOff ? 'Load Shed ON' : 'Load Shed OFF'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] mt-0.5">
+                  {sw.switchOff
+                    ? 'Heavy industry shed to protect defenses & kitchen.'
+                    : 'All industrial machines connected to grid.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid={`power-grid-switch-btn-${sw.x}-${sw.y}`}
+                disabled={!sw.canToggle}
+                title={sw.disabledReason ?? 'Flip Power Switch breaker'}
+                onClick={() => onFlipSwitch(sw)}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold shrink-0 transition"
+              >
+                Flip Breaker
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 function formatTimer(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   const m = Math.floor(s / 60);
@@ -1310,6 +1775,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const [contractFeedback, setContractFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [salvageFeedback, setSalvageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [powerFeedback, setPowerFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -1321,6 +1787,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const depotVm = buildIndoorDepotUiViewModel(state);
   const salvageVm = buildWeaponSalvageUiViewModel(state);
   const machineVm = buildMachineMaintenanceUiViewModel(state);
+  const powerGridVm = buildPowerGridUiViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -1524,6 +1991,42 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const handleSellSculpture = (sc: SculptureGalleryRow) => {
     const res = sellSculptureForSilver(state, sc.id);
     setMachineFeedback({ ok: res.ok, text: res.reason });
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleRefuelDryGenerator = (gen: PowerGridDryGeneratorRow) => {
+    const res = refuelPowerGenerator(state, gen.x, gen.y);
+    setPowerFeedback(
+      res.ok
+        ? {
+            ok: true,
+            text: `Refueled ${gen.name} (-${res.amountSpent} ${res.resourceSpent === 'chemfuel' ? 'Chemfuel' : 'Wood'}).`,
+          }
+        : {
+            ok: false,
+            text: res.reason ?? gen.disabledReason ?? `Could not refuel ${gen.name}.`,
+          }
+    );
+    setContractTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleFlipPowerSwitch = (sw: PowerGridSwitchRow) => {
+    const res = togglePowerSwitch(state, sw.x, sw.y);
+    setPowerFeedback(
+      res.ok
+        ? {
+            ok: true,
+            text: res.switchOff
+              ? 'Load Shedding ON — heavy industry paused to protect defenses & kitchen.'
+              : 'Load Shedding OFF — full industrial grid restored.',
+          }
+        : {
+            ok: false,
+            text: res.reason ?? sw.disabledReason ?? 'Could not flip Power Switch.',
+          }
+    );
     setContractTick((t) => t + 1);
     if (res.ok) onMutate();
   };
@@ -2589,6 +3092,14 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Power Grid & Generators Breakdown Card (Wave 29) */}
+              <PowerGridBreakdownCard
+                vm={powerGridVm}
+                feedback={powerFeedback}
+                onRefuelGenerator={handleRefuelDryGenerator}
+                onFlipSwitch={handleFlipPowerSwitch}
+              />
 
               {/* Industrial Machines & Components (Breakdown Repair + Refinery / Fabrication Strip) */}
               <div

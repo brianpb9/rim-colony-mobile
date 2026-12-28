@@ -22,11 +22,15 @@ import {
   fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
+  getColonyPowerBreakdown,
+  isColonyLoadShedActive,
   isElectricMachineStructure,
+  refuelPowerGenerator,
   repairBrokenMachine,
   sculptArtAtBench,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
+  togglePowerSwitch,
 } from './engine';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
@@ -112,6 +116,8 @@ const machineRefineCooldown=new WeakMap<GameState,number>();
 const machineDrugLabCooldown=new WeakMap<GameState,number>();
 const machineSmelterCooldown=new WeakMap<GameState,number>();
 const machineArtBenchCooldown=new WeakMap<GameState,number>();
+const generatorRefuelCooldown=new WeakMap<GameState,number>();
+const powerLoadShedCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -151,6 +157,8 @@ export function releaseIndustry(s:GameState) {
   machineDrugLabCooldown.delete(s);
   machineSmelterCooldown.delete(s);
   machineArtBenchCooldown.delete(s);
+  generatorRefuelCooldown.delete(s);
+  powerLoadShedCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -1071,22 +1079,48 @@ export const AUTO_SCULPT_ART_MAX_SCULPTURES = 4;
 export const AUTO_SCULPT_ART_STONE_MIN = 85;
 export const AUTO_SCULPT_ART_WOOD_MIN = 75;
 
+export const AUTO_REFUEL_GENERATOR_COOLDOWN_SEC = 20;
+export const AUTO_REFUEL_THRESHOLD = 0.35;
+export const AUTO_REFUEL_WOOD_MIN = 55;
+export const AUTO_REFUEL_CHEMFUEL_MIN = 4;
+
+export const AUTO_LOAD_SHED_COOLDOWN_SEC = 25;
+export const AUTO_LOAD_SHED_DEFICIT_NET_W = -60;
+export const AUTO_LOAD_SHED_DEFICIT_STORED_WH = 60;
+export const AUTO_LOAD_SHED_RECOVER_NET_W = 250;
+export const AUTO_LOAD_SHED_RECOVER_STORED_WH = 300;
+
 export interface AutoMachineMaintenanceResult {
   acted: boolean;
-  kind?: 'repair' | 'fabricate' | 'refine' | 'synthesize_medicine' | 'smelt_slag' | 'sculpt_art';
+  kind?:
+    | 'repair'
+    | 'refuel_generator'
+    | 'toggle_load_shed'
+    | 'fabricate'
+    | 'refine'
+    | 'synthesize_medicine'
+    | 'smelt_slag'
+    | 'sculpt_art';
   x?: number;
   y?: number;
   structure?: StructureType;
   produced?: number;
+  loadShedActive?: boolean;
   reason?: string;
 }
 
 /**
- * Wave 27/28 Track 3 — Autonomous Machine Maintenance & Late-Game Industrial Crafting:
+ * Wave 27/28/29 Track 3 — Autonomous Machine Maintenance, Power Grid Care & Late-Game Industrial Crafting:
  * Runs ONLY when Hands-Free Autopilot is active (`handsFreeActive(s)` and `s.autopilot?.enabled === true`)
  * and no trader care session is active (`s.care?.active?.kind !== 'trader'`) under safe camp conditions.
  * Spends 100% real costs (ZERO freebies):
  * 1. Repairs a broken-down electric machine using 1 real Component via `repairBrokenMachine`.
+ * 1B. Refuels an operational `wood_generator` (`(fuelLevel ?? 0) < 0.35` & `wood >= 55`) or
+ *     `chemfuel_generator` (`(fuelLevel ?? 0) < 0.35` & `chemfuel >= 4`) via `refuelPowerGenerator`
+ *     on a bounded 20s cooldown.
+ * 1C. Toggles an operational `power_switch` ON to shed non-essential industrial load during grid
+ *     deficits (`netW < -60` and `storedWh < 60`), and flips it back OFF once surplus returns
+ *     (`netW >= 250` or `storedWh >= 300`) on a bounded 25s cooldown.
  * 2. Fabricates 1 Component at an operational powered `fabrication_bench` when `component < 4`,
  *    `steel >= 85`, and `weaponQueue(s).length === 0` (preserving Suite 110 steel shield) on bounded 20s cooldown.
  * 3. Refines Chemfuel from wood at an operational powered `biofuel_refinery` when `chemfuel < 12`
@@ -1148,6 +1182,105 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
           x: target.x,
           y: target.y,
           structure: stType,
+        };
+      }
+    }
+  }
+
+  // 1B. Autonomous Generator Refueling (20s bounded cooldown, 100% real Wood/Chemfuel cost)
+  if (s.gameTime >= (generatorRefuelCooldown.get(s) ?? -Infinity)) {
+    const dryGenerators: Tile[] = [];
+    if (s.resources.wood >= AUTO_REFUEL_WOOD_MIN) {
+      for (const t of idx.structureTiles.wood_generator ?? []) {
+        if (isOperationalTile(t) && (t.structure!.fuelLevel ?? 0) < AUTO_REFUEL_THRESHOLD) {
+          dryGenerators.push(t);
+        }
+      }
+    }
+    if ((s.resources.chemfuel ?? 0) >= AUTO_REFUEL_CHEMFUEL_MIN) {
+      for (const t of idx.structureTiles.chemfuel_generator ?? []) {
+        if (isOperationalTile(t) && (t.structure!.fuelLevel ?? 0) < AUTO_REFUEL_THRESHOLD) {
+          dryGenerators.push(t);
+        }
+      }
+    }
+    if (dryGenerators.length > 0) {
+      dryGenerators.sort(
+        (a, b) =>
+          (a.structure!.fuelLevel ?? 0) - (b.structure!.fuelLevel ?? 0) ||
+          a.y - b.y ||
+          a.x - b.x
+      );
+      const target = dryGenerators[0];
+      const stType = target.structure!.type;
+      const refuelRes = refuelPowerGenerator(s, target.x, target.y);
+      if (refuelRes.ok) {
+        generatorRefuelCooldown.set(s, s.gameTime + AUTO_REFUEL_GENERATOR_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'refuel_generator',
+          x: target.x,
+          y: target.y,
+          structure: stType,
+          produced: refuelRes.amountSpent,
+        };
+      }
+    }
+  }
+
+  // 1C. Autonomous Emergency Load Shedding via operational power_switch (25s bounded cooldown)
+  const operationalSwitches = (idx.structureTiles.power_switch ?? [])
+    .filter(isOperationalTile)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  if (
+    operationalSwitches.length > 0 &&
+    s.weather.type !== 'solar_flare' &&
+    s.gameTime >= (powerLoadShedCooldown.get(s) ?? -Infinity)
+  ) {
+    const breakdown = getColonyPowerBreakdown(s);
+    const shedActive = isColonyLoadShedActive(s);
+    if (
+      !shedActive &&
+      breakdown.netW < AUTO_LOAD_SHED_DEFICIT_NET_W &&
+      breakdown.storedWh < AUTO_LOAD_SHED_DEFICIT_STORED_WH
+    ) {
+      const sw = operationalSwitches.find((t) => !t.structure!.switchOff) ?? operationalSwitches[0];
+      const res = togglePowerSwitch(s, sw.x, sw.y);
+      if (res.ok && res.loadShedActive) {
+        powerLoadShedCooldown.set(s, s.gameTime + AUTO_LOAD_SHED_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'toggle_load_shed',
+          x: sw.x,
+          y: sw.y,
+          structure: 'power_switch',
+          loadShedActive: res.loadShedActive,
+        };
+      }
+    } else if (
+      shedActive &&
+      (breakdown.netW >= AUTO_LOAD_SHED_RECOVER_NET_W ||
+        breakdown.storedWh >= AUTO_LOAD_SHED_RECOVER_STORED_WH)
+    ) {
+      const activeSwitches = operationalSwitches.filter((t) => t.structure!.switchOff === true);
+      let lastRes: ReturnType<typeof togglePowerSwitch> | null = null;
+      let toggledTile: Tile | null = null;
+      for (const sw of activeSwitches) {
+        const res = togglePowerSwitch(s, sw.x, sw.y);
+        if (res.ok) {
+          lastRes = res;
+          toggledTile = sw;
+        }
+      }
+      if (lastRes && toggledTile) {
+        powerLoadShedCooldown.set(s, s.gameTime + AUTO_LOAD_SHED_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'toggle_load_shed',
+          x: toggledTile.x,
+          y: toggledTile.y,
+          structure: 'power_switch',
+          loadShedActive: lastRes.loadShedActive,
         };
       }
     }
@@ -1302,15 +1435,21 @@ export function stepAutoIndustry(s:GameState) {
   if(machineMaint.acted){
     r.note=machineMaint.kind==='repair'
       ? 'Repaired broken electric machine using 1 Component.'
-      : machineMaint.kind==='fabricate'
-        ? 'Fabricated 1 Component at the Fabrication Bench.'
-        : machineMaint.kind==='refine'
-          ? 'Refined Chemfuel from surplus timber at the Biofuel Refinery.'
-          : machineMaint.kind==='synthesize_medicine'
-            ? 'Synthesized field Medicine at the Drug Lab.'
-            : machineMaint.kind==='smelt_slag'
-              ? 'Smelted slag into Steel at the Electric Smelter.'
-              : 'Carved a Frontier Sculpture at the Art Bench.';
+      : machineMaint.kind==='refuel_generator'
+        ? `Refueled ${machineMaint.structure==='chemfuel_generator'?'Chemfuel Generator':'Wood-Fired Generator'} from colony fuel stock.`
+        : machineMaint.kind==='toggle_load_shed'
+          ? (machineMaint.loadShedActive
+            ? 'Flipped Power Switch ON to shed non-essential industrial load during grid deficit.'
+            : 'Flipped Power Switch OFF to restore industrial machines after grid surplus returned.')
+          : machineMaint.kind==='fabricate'
+            ? 'Fabricated 1 Component at the Fabrication Bench.'
+            : machineMaint.kind==='refine'
+              ? 'Refined Chemfuel from surplus timber at the Biofuel Refinery.'
+              : machineMaint.kind==='synthesize_medicine'
+                ? 'Synthesized field Medicine at the Drug Lab.'
+                : machineMaint.kind==='smelt_slag'
+                  ? 'Smelted slag into Steel at the Electric Smelter.'
+                  : 'Carved a Frontier Sculpture at the Art Bench.';
   }
   const gearMaint=stepAutonomousGearMaintenance(s);
   if(gearMaint.acted){

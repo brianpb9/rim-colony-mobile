@@ -12,12 +12,16 @@ import {
   fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
+  getColonyPowerBreakdown,
   getDeepDrillYieldPerDay,
   getModularShipChecklist,
+  isColonyLoadShedActive,
   isElectricMachineStructure,
+  refuelPowerGenerator,
   repairBrokenMachine,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
+  togglePowerSwitch,
 } from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
@@ -1678,6 +1682,10 @@ export const LEADER_SMELT_SLAG_WOOD_COST = 4;
 export const LEADER_SMELT_SLAG_POST_STONE_FLOOR = 20;
 export const LEADER_SMELT_SLAG_POST_WOOD_FLOOR = 31;
 
+export const LEADER_REFUEL_WOOD_MIN = 55;
+export const LEADER_REFUEL_CHEMFUEL_MIN = 4;
+export const LEADER_REFUEL_THRESHOLD = 0.35;
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1699,6 +1707,8 @@ export interface LeaderCivDirectives {
   fabricate_component?: boolean;
   synthesize_medicine?: boolean;
   smelt_slag?: boolean;
+  refuel_generators?: boolean;
+  toggle_load_shed?: boolean;
 }
 
 export interface ProductionStationCounts {
@@ -1885,6 +1895,9 @@ export interface CivilizationContext {
   brokenMachines?: number;
   deepDrills?: number;
   sculptures?: number;
+  powerNetW?: number;
+  generatorsDry?: number;
+  geysersUntapped?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1918,6 +1931,8 @@ export interface ActiveCivDirectivesView {
   lastFabricateOutcome?: string;
   lastSynthMedicineOutcome?: string;
   lastSmeltSlagOutcome?: string;
+  lastRefuelOutcome?: string;
+  lastLoadShedOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1946,6 +1961,8 @@ type StoredCivDirector = {
   lastFabricateOutcome?: string;
   lastSynthMedicineOutcome?: string;
   lastSmeltSlagOutcome?: string;
+  lastRefuelOutcome?: string;
+  lastLoadShedOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2042,6 +2059,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastFabricateOutcome ? { lastFabricateOutcome: d.lastFabricateOutcome } : {}),
     ...(d.lastSynthMedicineOutcome ? { lastSynthMedicineOutcome: d.lastSynthMedicineOutcome } : {}),
     ...(d.lastSmeltSlagOutcome ? { lastSmeltSlagOutcome: d.lastSmeltSlagOutcome } : {}),
+    ...(d.lastRefuelOutcome ? { lastRefuelOutcome: d.lastRefuelOutcome } : {}),
+    ...(d.lastLoadShedOutcome ? { lastLoadShedOutcome: d.lastLoadShedOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2106,6 +2125,8 @@ export interface CivDirectiveOutcome {
   componentFabricated?: number;
   medicineSynthesized?: number;
   slagSmelted?: number;
+  generatorRefueled?: string;
+  loadShedToggled?: boolean;
 }
 
 function applyCallAlliesDirective(
@@ -3512,6 +3533,221 @@ export function applyCivDirectives(
     }
   }
 
+  let generatorRefueled: string | undefined;
+  if (directives.refuel_generators !== undefined) {
+    if (directives.refuel_generators !== true) {
+      rejected.push('Invalid refuel_generators directive rejected.');
+    } else {
+      const idx = getColonyIndex(s);
+      const isOperationalFuelGen = (t: Tile): boolean =>
+        Boolean(
+          t.structure &&
+            t.structure.hp > 0 &&
+            !t.structure.brokenDown &&
+            !t.fire &&
+            t.designation !== 'deconstruct',
+        );
+      const effectiveFuel = (t: Tile): number => {
+        const raw = t.structure?.fuelLevel;
+        return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5;
+      };
+      const dryGens = [
+        ...(idx.structureTiles.wood_generator ?? []),
+        ...(idx.structureTiles.chemfuel_generator ?? []),
+      ]
+        .filter(t => isOperationalFuelGen(t) && effectiveFuel(t) < LEADER_REFUEL_THRESHOLD)
+        .sort((a, b) => effectiveFuel(a) - effectiveFuel(b) || a.y - b.y || a.x - b.x);
+
+      if (dryGens.length === 0) {
+        rejected.push('No dry fuel generator found to refuel.');
+      } else {
+        const safeWoodFloor = Math.max(LEADER_REFUEL_WOOD_MIN, reserveWood + 22);
+        const target = dryGens.find(t => {
+          const stType = t.structure!.type;
+          if (stType === 'wood_generator') {
+            return Number.isFinite(s.resources.wood) && s.resources.wood >= safeWoodFloor;
+          }
+          return (
+            Number.isFinite(s.resources.chemfuel ?? 0) &&
+            (s.resources.chemfuel ?? 0) >= LEADER_REFUEL_CHEMFUEL_MIN
+          );
+        });
+        if (!target) {
+          rejected.push(
+            `Unsafe fuel reserves to refuel dry generator (require wood>=${safeWoodFloor} or chemfuel>=${LEADER_REFUEL_CHEMFUEL_MIN}).`,
+          );
+        } else {
+          const stType = target.structure!.type;
+          const genName =
+            sanitizeCouncilText(STRUCTURES[stType]?.name || 'Fuel Generator', 40, meta?.secrets) || 'Fuel Generator';
+          const refRes = refuelPowerGenerator(s, target.x, target.y);
+          if (refRes.ok) {
+            const fuelLabel = refRes.resourceSpent === 'chemfuel' ? 'Chemfuel' : 'Wood';
+            generatorRefueled = `${stType}@${target.x},${target.y}`;
+            next.lastRefuelOutcome = sanitizeCouncilText(
+              `Refueled ${genName} (-${refRes.amountSpent} ${fuelLabel})`,
+              96,
+              meta?.secrets,
+            );
+            applied.push(`refuel_generators:${stType}`);
+            changed = true;
+
+            const leaderPawn = findColonyLeaderPawn(s);
+            if (leaderPawn) {
+              const refuelBubble = sanitizeSpeechBubbleText(
+                stripInternalIds(`Refueled ${genName} (-${refRes.amountSpent} ${fuelLabel})!`, s),
+                72,
+                meta?.secrets,
+              );
+              if (refuelBubble && !leaderSpeech) {
+                leaderPawn.speechBubble = {
+                  from: s.gameTime,
+                  icon: '👑',
+                  text: refuelBubble,
+                  until: s.gameTime + 5.5,
+                };
+              }
+              emitLiving(s, {
+                kind: 'fact',
+                actor: leaderPawn.id,
+                action: 'council_speech',
+                plan: `council-refuel-${stType}-${grant}-${s.living.serial}`,
+                text: sanitizeCouncilText(
+                  `${leaderPawn.name} ordered refueling of ${genName} (-${refRes.amountSpent} ${fuelLabel}).`,
+                  160,
+                  meta?.secrets,
+                ),
+                x: target.x,
+                y: target.y,
+              });
+              announce(s, {
+                actor: leaderPawn,
+                category: 'house',
+                title: sanitizeCouncilText(`Leader Power Order: ${genName}`, 72, meta?.secrets),
+                text: sanitizeCouncilText(
+                  `${leaderPawn.name} refueled ${genName} (-${refRes.amountSpent} ${fuelLabel}) to steady the power grid.`,
+                  160,
+                  meta?.secrets,
+                ),
+                plan: `leader_refuel_${stType}_${s.day}_${s.living.serial}`,
+              });
+            }
+          } else {
+            const safeReason = sanitizeCouncilText(refRes.reason || 'rejected', 64, meta?.secrets) || 'rejected';
+            rejected.push(`Unable to refuel ${genName} (${safeReason}).`);
+          }
+        }
+      }
+    }
+  }
+
+  let loadShedToggled: boolean | undefined;
+  if (directives.toggle_load_shed !== undefined) {
+    if (directives.toggle_load_shed !== true) {
+      rejected.push('Invalid toggle_load_shed directive rejected.');
+    } else {
+      const idx = getColonyIndex(s);
+      const operationalSwitches = (idx.structureTiles.power_switch ?? [])
+        .filter(
+          t =>
+            t.structure &&
+            t.structure.hp > 0 &&
+            !t.structure.brokenDown &&
+            !t.fire &&
+            t.designation !== 'deconstruct',
+        )
+        .sort((a, b) => a.y - b.y || a.x - b.x);
+      if (operationalSwitches.length === 0) {
+        rejected.push('No operational Power Switch found to toggle load shedding.');
+      } else {
+        const wasShed = isColonyLoadShedActive(s);
+        let toggledTile: Tile | null = null;
+        let lastRes: ReturnType<typeof togglePowerSwitch> | null = null;
+        if (wasShed) {
+          const activeSwitches = operationalSwitches.filter(t => t.structure!.switchOff === true);
+          for (const sw of activeSwitches) {
+            const res = togglePowerSwitch(s, sw.x, sw.y);
+            if (res.ok) {
+              lastRes = res;
+              toggledTile = sw;
+            }
+          }
+        } else {
+          const sw = operationalSwitches.find(t => !t.structure!.switchOff) ?? operationalSwitches[0];
+          const res = togglePowerSwitch(s, sw.x, sw.y);
+          if (res.ok) {
+            lastRes = res;
+            toggledTile = sw;
+          }
+        }
+        if (lastRes && toggledTile) {
+          loadShedToggled = lastRes.loadShedActive;
+          next.lastLoadShedOutcome = sanitizeCouncilText(
+            lastRes.loadShedActive
+              ? 'Load Shedding ON (non-essential industrial load paused)'
+              : 'Load Shedding OFF (full industrial power restored)',
+            96,
+            meta?.secrets,
+          );
+          applied.push(`toggle_load_shed:${lastRes.loadShedActive ? 'on' : 'off'}`);
+          changed = true;
+
+          const leaderPawn = findColonyLeaderPawn(s);
+          if (leaderPawn) {
+            const shedBubble = sanitizeSpeechBubbleText(
+              stripInternalIds(
+                lastRes.loadShedActive
+                  ? 'Flipped Power Switch: shedding non-essential load!'
+                  : 'Flipped Power Switch: industrial grid restored!',
+                s,
+              ),
+              72,
+              meta?.secrets,
+            );
+            if (shedBubble && !leaderSpeech) {
+              leaderPawn.speechBubble = {
+                from: s.gameTime,
+                icon: '👑',
+                text: shedBubble,
+                until: s.gameTime + 5.5,
+              };
+            }
+            emitLiving(s, {
+              kind: 'fact',
+              actor: leaderPawn.id,
+              action: 'council_speech',
+              plan: `council-load-shed-${lastRes.loadShedActive ? 'on' : 'off'}-${grant}-${s.living.serial}`,
+              text: sanitizeCouncilText(
+                lastRes.loadShedActive
+                  ? `${leaderPawn.name} flipped the Power Switch ON to shed non-essential industrial load.`
+                  : `${leaderPawn.name} flipped the Power Switch OFF to restore industrial machines.`,
+                160,
+                meta?.secrets,
+              ),
+              x: toggledTile.x,
+              y: toggledTile.y,
+            });
+            announce(s, {
+              actor: leaderPawn,
+              category: 'house',
+              title: lastRes.loadShedActive ? 'Leader Grid Order: Load Shedding ON' : 'Leader Grid Order: Grid Restored',
+              text: sanitizeCouncilText(
+                lastRes.loadShedActive
+                  ? `${leaderPawn.name} shed non-essential industrial power draw to protect critical defenses and hearths.`
+                  : `${leaderPawn.name} restored full power to colony industrial machines.`,
+                160,
+                meta?.secrets,
+              ),
+              plan: `leader_load_shed_${lastRes.loadShedActive ? 'on' : 'off'}_${s.day}_${s.living.serial}`,
+            });
+          }
+        } else {
+          rejected.push('Unable to toggle Power Switch.');
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -3538,6 +3774,8 @@ export function applyCivDirectives(
     ...(componentFabricated ? { componentFabricated } : {}),
     ...(medicineSynthesized ? { medicineSynthesized } : {}),
     ...(slagSmelted ? { slagSmelted } : {}),
+    ...(generatorRefueled ? { generatorRefueled } : {}),
+    ...(loadShedToggled !== undefined ? { loadShedToggled } : {}),
   };
 }
 
@@ -4099,6 +4337,13 @@ export function adviserContext(s: GameState): CivilizationContext {
     Boolean(s.research?.unlocked?.electricity) ||
     (counts.solar_panel ?? 0) > 0 ||
     (counts.battery ?? 0) > 0 ||
+    (counts.wood_generator ?? 0) > 0 ||
+    (counts.chemfuel_generator ?? 0) > 0 ||
+    (counts.wind_turbine ?? 0) > 0 ||
+    (counts.watermill_generator ?? 0) > 0 ||
+    (counts.geothermal_generator ?? 0) > 0 ||
+    (counts.vanometric_cell ?? 0) > 0 ||
+    (counts.power_switch ?? 0) > 0 ||
     (counts.machining_table ?? 0) > 0 ||
     (counts.multi_analyzer ?? 0) > 0 ||
     (counts.biofuel_refinery ?? 0) > 0 ||
@@ -4113,6 +4358,41 @@ export function adviserContext(s: GameState): CivilizationContext {
   const chemfuel = bounded(s.resources.chemfuel ?? 0, 999, 0);
   const deepDrills = bounded(getDeepDrillYieldPerDay(s).activeCount, 99, 0);
   const sculptures = bounded(Array.isArray(s.sculptures) ? s.sculptures.length : 0, 99, 0);
+
+  // 11. Wave 29 Power Grid Depth Telemetry (strictly read-only, zero PII, zero mutations)
+  const powerBreakdown = getColonyPowerBreakdown(s);
+  const hasElectricGrid =
+    powerBreakdown.totalGeneratedW > 0 ||
+    powerBreakdown.demandW > 0 ||
+    powerBreakdown.maxWh > 0 ||
+    (counts.solar_panel ?? 0) > 0 ||
+    (counts.battery ?? 0) > 0 ||
+    (counts.wood_generator ?? 0) > 0 ||
+    (counts.chemfuel_generator ?? 0) > 0 ||
+    (counts.wind_turbine ?? 0) > 0 ||
+    (counts.watermill_generator ?? 0) > 0 ||
+    (counts.geothermal_generator ?? 0) > 0 ||
+    (counts.vanometric_cell ?? 0) > 0 ||
+    (counts.power_switch ?? 0) > 0;
+  const powerNetW = hasElectricGrid
+    ? bounded(Math.round(powerBreakdown.netW), 99999, -99999)
+    : undefined;
+  const generatorsDry = bounded(
+    [
+      ...(idx.structureTiles.wood_generator ?? []),
+      ...(idx.structureTiles.chemfuel_generator ?? []),
+    ].filter(t => {
+      const st = t.structure;
+      if (!st || st.hp <= 0 || st.brokenDown || t.fire || t.designation === 'deconstruct') return false;
+      const fuel = typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5;
+      return fuel < LEADER_REFUEL_THRESHOLD;
+    }).length,
+    99,
+    0,
+  );
+  const geysersUntapped = s.research?.unlocked?.electricity
+    ? bounded(Math.max(0, powerBreakdown.geysersTotal - powerBreakdown.geysersTapped), 9, 0)
+    : 0;
 
   const activeDir = activeCivDirector(s);
   return {
@@ -4166,6 +4446,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(brokenMachines > 0 ? { brokenMachines } : {}),
     ...(deepDrills > 0 ? { deepDrills } : {}),
     ...(sculptures > 0 ? { sculptures } : {}),
+    ...(powerNetW !== undefined ? { powerNetW } : {}),
+    ...(generatorsDry > 0 ? { generatorsDry } : {}),
+    ...(geysersUntapped > 0 ? { geysersUntapped } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -4586,6 +4869,17 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         productionStations: {} as ProductionStationCounts,
       };
     }
+    if (JSON.stringify(brief).length > budget && 'socialVenues' in brief.civ.districts) {
+      const { socialVenues: _sv, ...restDist } = brief.civ.districts;
+      brief.civ.districts = restDist as CivilizationContext['districts'];
+    }
+    if (JSON.stringify(brief).length > budget && 'productionStations' in brief.civ.districts) {
+      const { productionStations: _ps, ...restDist } = brief.civ.districts;
+      brief.civ.districts = restDist as CivilizationContext['districts'];
+    }
+    if (JSON.stringify(brief).length > budget && Object.keys(brief.civ.depot).length > 0) {
+      brief.civ.depot = {} as CivDepotSnapshot;
+    }
   }
 
   return brief;
@@ -4810,6 +5104,18 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.sculptures === 'number' && Number.isFinite(civ.sculptures)
       ? bounded(civ.sculptures, 99, 0)
       : 0;
+  const safePowerNetW =
+    typeof civ.powerNetW === 'number' && Number.isFinite(civ.powerNetW)
+      ? bounded(Math.round(civ.powerNetW), 99999, -99999)
+      : undefined;
+  const safeGeneratorsDry =
+    typeof civ.generatorsDry === 'number' && Number.isFinite(civ.generatorsDry)
+      ? bounded(civ.generatorsDry, 99, 0)
+      : 0;
+  const safeGeysersUntapped =
+    typeof civ.geysersUntapped === 'number' && Number.isFinite(civ.geysersUntapped)
+      ? bounded(civ.geysersUntapped, 9, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -4917,6 +5223,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeBrokenMachines > 0 ? { brokenMachines: safeBrokenMachines } : {}),
     ...(safeDeepDrills > 0 ? { deepDrills: safeDeepDrills } : {}),
     ...(safeSculptures > 0 ? { sculptures: safeSculptures } : {}),
+    ...(safePowerNetW !== undefined ? { powerNetW: safePowerNetW } : {}),
+    ...(safeGeneratorsDry > 0 ? { generatorsDry: safeGeneratorsDry } : {}),
+    ...(safeGeysersUntapped > 0 ? { geysersUntapped: safeGeysersUntapped } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -5006,6 +5315,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'fabricate_component',
   'synthesize_medicine',
   'smelt_slag',
+  'refuel_generators',
+  'toggle_load_shed',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -5296,8 +5607,8 @@ export function parseLeaderDirectives(
     }
   }
 
-  // Strictly validate repair_machines, fabricate_component, synthesize_medicine & smelt_slag
-  // (boolean true only; ignore false/malformed safely without throwing).
+  // Strictly validate repair_machines, fabricate_component, synthesize_medicine, smelt_slag,
+  // refuel_generators & toggle_load_shed (boolean true only; ignore false/malformed safely without throwing).
   if (parsed.repair_machines === true) {
     directives.repair_machines = true;
     hasAny = true;
@@ -5312,6 +5623,14 @@ export function parseLeaderDirectives(
   }
   if (parsed.smelt_slag === true) {
     directives.smelt_slag = true;
+    hasAny = true;
+  }
+  if (parsed.refuel_generators === true) {
+    directives.refuel_generators = true;
+    hasAny = true;
+  }
+  if (parsed.toggle_load_shed === true) {
+    directives.toggle_load_shed = true;
     hasAny = true;
   }
 
@@ -5470,6 +5789,8 @@ export async function requestCouncilAdvice(
     '"fabricate_component":true (only with powered Fabrication Bench and steel>=70 so >=60 Steel remains post-craft; spends 10 real Steel for 1 Component), ' +
     '"synthesize_medicine":true (only with Drug Lab and raw_food>=28, wood>=45, silver>=30; spends 12 Raw Food, 12 Wood, 10 Silver for +2 Medicine), ' +
     '"smelt_slag":true (only with powered Electric Smelter and stone>=34, wood>=35; spends 14 Stone, 4 Wood for +8 Steel), ' +
+    '"refuel_generators":true (only when civ.generatorsDry>0 with safe wood>=55 or chemfuel>=4 reserves; refuels 1 dry fuel generator), ' +
+    '"toggle_load_shed":true (flips an operational Power Switch to shed or restore non-essential industrial load), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

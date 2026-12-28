@@ -90,6 +90,7 @@ function makeStockpileVisualState(seed = 220322): GameState {
         outfitColor: '#334155',
         accentColor: '#64748b',
         hairColor: '#4b3621',
+        accessory: 'none',
       };
     }
     colonists.push({

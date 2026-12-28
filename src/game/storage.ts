@@ -745,6 +745,44 @@ function compactRuntimeBridgeMetadata(
     };
   }
 
+  const le = raw.livingExpansion as Record<string, unknown> | undefined;
+  if (le && typeof le === 'object' && !Array.isArray(le)) {
+    const compactedLe: Record<string, unknown> = {
+      version: typeof le.version === 'number' ? le.version : 1,
+      lastExpansionDay: typeof le.lastExpansionDay === 'number' ? le.lastExpansionDay : 0,
+    };
+    const gw = le.grandWorld as Record<string, unknown> | undefined;
+    if (gw && typeof gw === 'object' && !Array.isArray(gw)) {
+      compactedLe.grandWorld = {
+        ...gw,
+        ...(Array.isArray(gw.ch) ? { ch: tailCap(gw.ch, aggressivePrune ? 2 : 3) } : {}),
+      };
+    }
+    const am = le.aiMind as Record<string, unknown> | undefined;
+    if (am && typeof am === 'object' && !Array.isArray(am)) {
+      compactedLe.aiMind = {
+        ...am,
+        ...(Array.isArray(am.t) ? { t: tailCap(am.t, aggressivePrune ? 1 : 2) } : {}),
+        ...(Array.isArray(am.d) ? { d: tailCap(am.d, aggressivePrune ? 2 : 3) } : {}),
+        ...(Array.isArray(am.thoughts) ? { thoughts: tailCap(am.thoughts, aggressivePrune ? 1 : 2) } : {}),
+        ...(Array.isArray(am.dialogues) ? { dialogues: tailCap(am.dialogues, aggressivePrune ? 2 : 3) } : {}),
+      };
+    }
+    if (le.professionsByColonist && typeof le.professionsByColonist === 'object') {
+      compactedLe.professionsByColonist = le.professionsByColonist;
+    }
+    if (le.domesticEconomy && typeof le.domesticEconomy === 'object') {
+      compactedLe.domesticEconomy = le.domesticEconomy;
+    }
+    if (le.ideoligion && typeof le.ideoligion === 'object') {
+      compactedLe.ideoligion = le.ideoligion;
+    }
+    if (le.offensiveAssault && typeof le.offensiveAssault === 'object') {
+      compactedLe.offensiveAssault = le.offensiveAssault;
+    }
+    out.livingExpansion = compactedLe;
+  }
+
   return out;
 }
 

@@ -9,12 +9,13 @@ import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
 import { isAtCamp } from './character/journey';
 import { analyzeAllRooms, type DynamicRoomFunction, type RoomDynamicsReport } from './ai/roomDynamics';
-import { ColonyIndex, getColonyIndex, isTileEnclosed } from './colonyIndex';
+import { ColonyIndex, getColonyIndex, getSteamGeysers, isTileEnclosed } from './colonyIndex';
 import {
   getAmbientTemperature,
   getColonyPower,
   getDragTiles,
   getLiveRoomTemperatureAt,
+  getWindTurbineOutput,
   isSunLampActiveHour,
 } from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
@@ -43,6 +44,7 @@ export interface DragRect {
 interface MinimapCache {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  docRef: unknown;
   key: string;
   tilesRef: Tile[][];
   width: number;
@@ -54,6 +56,7 @@ let minimapCache: MinimapCache | null = null;
 interface LightCanvasCache {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  docRef: unknown;
   w: number;
   h: number;
 }
@@ -84,13 +87,13 @@ function getLightCanvas(viewW: number, viewH: number): LightCanvasCache | null {
   if (typeof document === 'undefined') return null;
   const qw = Math.max(1, Math.ceil(viewW / 4));
   const qh = Math.max(1, Math.ceil(viewH / 4));
-  if (!lightCanvasCache) {
+  if (!lightCanvasCache || lightCanvasCache.docRef !== document) {
     const canvas = document.createElement('canvas');
     canvas.width = qw;
     canvas.height = qh;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    lightCanvasCache = { canvas, ctx, w: qw, h: qh };
+    lightCanvasCache = { canvas, ctx, docRef: document, w: qw, h: qh };
   } else if (lightCanvasCache.w !== qw || lightCanvasCache.h !== qh) {
     lightCanvasCache.canvas.width = qw;
     lightCanvasCache.canvas.height = qh;
@@ -1716,6 +1719,19 @@ function drawStructure(
     );
   } else if (isWave28ProductionStructure(rawStructType)) {
     drawWave28ProductionStructure(
+      ctx,
+      state,
+      tile,
+      rawStructType,
+      px,
+      py,
+      animTime,
+      powered,
+      lowPerf,
+      reducedMotion
+    );
+  } else if (isWave29PowerStructure(rawStructType)) {
+    drawWave29PowerStructure(
       ctx,
       state,
       tile,
@@ -6841,6 +6857,99 @@ function collectWorldLights(
     }
   }
 
+  // Wave 29: Power generator & breaker night light halos
+  const isSolarFlareNight = state.weather?.type === 'solar_flare';
+  const woodGenTiles = structTilesMap['wood_generator'];
+  if (woodGenTiles) {
+    for (let i = 0; i < woodGenTiles.length; i++) {
+      const t = woodGenTiles[i];
+      const st = t.structure;
+      const fuel = typeof st?.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0;
+      if (!st || isStructureBrokenDown(st) || fuel <= 0) continue;
+      const f = reducedMotion ? 0 : Math.sin(safeTime * 9.5 + t.x * 1.9 + t.y) * 4.2;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: Math.max(TILE_SIZE, 2.8 * TILE_SIZE + f),
+        haloColor: '249, 115, 22',
+        haloAlpha: 0.22,
+        warm: true,
+      });
+    }
+  }
+  const chemGenTiles = structTilesMap['chemfuel_generator'];
+  if (chemGenTiles && !isSolarFlareNight) {
+    for (let i = 0; i < chemGenTiles.length; i++) {
+      const t = chemGenTiles[i];
+      const st = t.structure;
+      const fuel = typeof st?.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0;
+      if (!st || isStructureBrokenDown(st) || fuel <= 0) continue;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 2.4 * TILE_SIZE,
+        haloColor: '245, 158, 11',
+        haloAlpha: 0.18,
+        warm: true,
+      });
+    }
+  }
+  const vanoTiles = structTilesMap['vanometric_cell'];
+  if (vanoTiles && !isSolarFlareNight) {
+    for (let i = 0; i < vanoTiles.length; i++) {
+      const t = vanoTiles[i];
+      if (!t.structure || isStructureBrokenDown(t.structure)) continue;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 3.1 * TILE_SIZE,
+        haloColor: '56, 189, 248',
+        haloAlpha: 0.22,
+        warm: false,
+      });
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 1.6 * TILE_SIZE,
+        haloColor: '251, 191, 36',
+        haloAlpha: 0.16,
+        warm: true,
+      });
+    }
+  }
+  const geoTiles = structTilesMap['geothermal_generator'];
+  if (geoTiles && !isSolarFlareNight) {
+    for (let i = 0; i < geoTiles.length; i++) {
+      const t = geoTiles[i];
+      if (!t.structure || isStructureBrokenDown(t.structure)) continue;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 2.5 * TILE_SIZE,
+        haloColor: '16, 185, 129',
+        haloAlpha: 0.17,
+        warm: false,
+      });
+    }
+  }
+  const switchTiles = structTilesMap['power_switch'];
+  if (switchTiles && !isSolarFlareNight) {
+    for (let i = 0; i < switchTiles.length; i++) {
+      const t = switchTiles[i];
+      const st = t.structure;
+      if (!st || isStructureBrokenDown(st)) continue;
+      const isOff = st.switchOff === true;
+      lights.push({
+        wx: (t.x + 0.5) * TILE_SIZE,
+        wy: (t.y + 0.5) * TILE_SIZE,
+        r: 1.5 * TILE_SIZE,
+        haloColor: isOff ? '245, 158, 11' : '16, 185, 129',
+        haloAlpha: 0.16,
+        warm: isOff,
+      });
+    }
+  }
+
   for (let i = 0; i < idx.fireTiles.length; i++) {
     const t = idx.fireTiles[i];
     lights.push({
@@ -7159,10 +7268,11 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
   if (typeof document === 'undefined') return null;
   const cw = state.width * 2;
   const ch = state.height * 2;
-  const key = `${state.colonyId ?? 'default'}:${state.gridVersion ?? 0}:${state.width}x${state.height}`;
+  const key = `${state.colonyId ?? 'default'}:${state.mapSeed ?? 0}:${state.gridVersion ?? 0}:${state.width}x${state.height}`;
 
   if (
     minimapCache &&
+    minimapCache.docRef === document &&
     minimapCache.key === key &&
     minimapCache.tilesRef === state.tiles &&
     minimapCache.width === cw &&
@@ -7171,18 +7281,27 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
     return minimapCache.canvas;
   }
 
-  if (!minimapCache) {
+  if (!minimapCache || minimapCache.docRef !== document) {
     const canvas = document.createElement('canvas');
     canvas.width = cw;
     canvas.height = ch;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    minimapCache = { canvas, ctx, key: '', tilesRef: state.tiles, width: cw, height: ch };
+    minimapCache = { canvas, ctx, docRef: document, key: '', tilesRef: state.tiles, width: cw, height: ch };
   } else if (minimapCache.width !== cw || minimapCache.height !== ch) {
     minimapCache.canvas.width = cw;
     minimapCache.canvas.height = ch;
     minimapCache.width = cw;
     minimapCache.height = ch;
+  }
+
+  const geyserSet = new Set<number>();
+  const geyserList = getSteamGeysers(state);
+  for (let i = 0; i < geyserList.length; i++) {
+    const g = geyserList[i];
+    if (g && Number.isFinite(g.x) && Number.isFinite(g.y)) {
+      geyserSet.add(g.y * state.width + g.x);
+    }
   }
 
   const mctx = minimapCache.ctx;
@@ -7228,10 +7347,29 @@ function getOrBuildMinimapTerrainCache(state: GameState): HTMLCanvasElement | nu
                   : stStr === 'art_bench'
                     ? '#e2e8f0'
                     : '#fde047';
+        } else if (isWave29PowerStructure(stStr)) {
+          mctx.fillStyle =
+            stStr === 'wood_generator'
+              ? '#b45309'
+              : stStr === 'chemfuel_generator'
+                ? '#f59e0b'
+                : stStr === 'wind_turbine'
+                  ? '#cbd5e1'
+                  : stStr === 'watermill_generator'
+                    ? '#0284c7'
+                    : stStr === 'geothermal_generator'
+                      ? '#14b8a6'
+                      : stStr === 'vanometric_cell'
+                        ? '#38bdf8'
+                        : t.structure.switchOff
+                          ? '#d97706'
+                          : '#10b981';
         }
         else if (st === 'turret' || st === 'mortar') mctx.fillStyle = '#38bdf8';
         else if (st === 'campfire' || st === 'torch' || st === 'lamp') mctx.fillStyle = '#f5a642';
         else mctx.fillStyle = '#e2e8f0';
+      } else if (geyserSet.has(y * state.width + x)) {
+        mctx.fillStyle = '#67e8f9';
       } else if (t.natural === 'rock' || t.natural === 'steel_ore') {
         mctx.fillStyle = t.natural === 'steel_ore' ? '#60a5fa' : '#57534e';
       } else if (t.terrain === 'water') {
@@ -7375,6 +7513,25 @@ function drawMinimap(
     ctx.beginPath();
     ctx.arc(ox, oy, 1.8, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  // Wave 29: Live untapped Steam Geyser thermal pips on minimap
+  const minimapGeysers = getSteamGeysers(state);
+  if (minimapGeysers.length > 0) {
+    for (let i = 0; i < minimapGeysers.length; i++) {
+      const g = minimapGeysers[i];
+      if (state.tiles?.[g.y]?.[g.x]?.structure) continue;
+      const gx = mx + (g.x + 0.5) * sx;
+      const gy = my + (g.y + 0.5) * sy;
+      ctx.fillStyle = '#0e7490';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#67e8f9';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   // Live broken-down electric machine alerts on minimap
@@ -9161,6 +9318,9 @@ export function renderGame(
       reducedMotion
     );
   }
+
+  // Wave 29: Deterministic untapped Steam Geyser thermal vents on terrain (wisps culled in lowPerf)
+  drawSteamGeysers(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
   // Layer 2: Natural Objects, Structures, 4-Stage Blueprints, Designations, Tactical Overlays & Fires
   for (let y = minY; y <= maxY; y++) {
@@ -19464,3 +19624,1192 @@ export function drawWave28ProductionStructure(
 
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 29: 2.5D RimWorld Power Generators & Deterministic Steam Geysers
+// (wood_generator, chemfuel_generator, wind_turbine, watermill_generator,
+//  geothermal_generator, vanometric_cell, power_switch + untapped Steam Geysers —
+//  strict zero RNG calls, 0 NaN, zero state mutation, lowPerf safe)
+// ============================================================================
+
+export type Wave29PowerStructureKind =
+  | 'wood_generator'
+  | 'chemfuel_generator'
+  | 'wind_turbine'
+  | 'watermill_generator'
+  | 'geothermal_generator'
+  | 'vanometric_cell'
+  | 'power_switch';
+
+export const WAVE29_POWER_STRUCTURE_KINDS: readonly Wave29PowerStructureKind[] = [
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+  'vanometric_cell',
+  'power_switch',
+] as const;
+
+const WAVE29_POWER_STRUCTURE_SET = new Set<string>(WAVE29_POWER_STRUCTURE_KINDS);
+
+export function isWave29PowerStructure(
+  st: string | undefined | null
+): st is Wave29PowerStructureKind {
+  return typeof st === 'string' && WAVE29_POWER_STRUCTURE_SET.has(st);
+}
+
+/**
+ * Renders deterministic untapped Steam Geysers from `getSteamGeysers(state)`:
+ * - Dark mineral rock fissure rim
+ * - Warm aqua-white thermal vent pool
+ * - Gentle rising deterministic steam wisps (culled in `lowPerf`)
+ * Strictly read-only, zero RNG, zero NaN, and avoids Suite 203 & Wave 21 sentinel hexes.
+ */
+export function drawSteamGeysers(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxY)
+  ) {
+    return;
+  }
+  const geysers = getSteamGeysers(state);
+  if (!geysers || geysers.length === 0) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+
+  ctx.save();
+  for (let i = 0; i < geysers.length; i++) {
+    const g = geysers[i];
+    if (!g || !Number.isFinite(g.x) || !Number.isFinite(g.y)) continue;
+    if (g.x < minX || g.x > maxX || g.y < minY || g.y > maxY) continue;
+    const tile = state.tiles?.[g.y]?.[g.x];
+    if (!tile || tile.structure) continue;
+
+    const px = g.x * TILE_SIZE;
+    const py = g.y * TILE_SIZE;
+    const cx = px + TILE_SIZE / 2;
+    const cy = py + TILE_SIZE / 2 + 1.2;
+    const seed = tileHash(g.x + 67, g.y + 41);
+
+    // Soft subterranean thermal shadow base
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(cx + 0.8, cy + 2.8, 16.4, 11.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dark mineral basalt rock fissure rim
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 0.8, 15.6, 10.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Layered mineral shelf & crag lobes around fissure rim
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.ellipse(cx - 0.5, cy - 0.4, 13.8, 8.9, -0.06, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.ellipse(cx - 6.8, cy - 3.6, 4.6, 2.7, -0.32, 0, Math.PI * 2);
+    ctx.ellipse(cx + 7.2, cy - 2.6, 4.3, 2.5, 0.28, 0, Math.PI * 2);
+    ctx.ellipse(cx + 4.4, cy + 5.2, 4.8, 2.3, -0.15, 0, Math.PI * 2);
+    ctx.ellipse(cx - 5.8, cy + 4.6, 4.2, 2.2, 0.22, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Mineral fissure fracture lines along rim (culled in lowPerf)
+    if (!lowPerf) {
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(cx - 12.6, cy + 0.4);
+      ctx.lineTo(cx - 8.8, cy - 0.8);
+      ctx.moveTo(cx + 12.4, cy - 0.6);
+      ctx.lineTo(cx + 8.6, cy + 0.5);
+      ctx.moveTo(cx - 1.4, cy + 8.6);
+      ctx.lineTo(cx + 0.6, cy + 5.8);
+      ctx.stroke();
+    }
+
+    // Warm aqua-white thermal vent pool nested inside mineral fissure
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 10.4, 6.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#0e7490';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 0.2, 9.2, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#06b6d4';
+    ctx.beginPath();
+    ctx.ellipse(cx - 0.2, cy - 0.2, 7.2, 4.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const simmerPulse = reducedMotion ? 1.0 : 0.9 + Math.sin(safeTime * 3.1 + seed * 6.28) * 0.1;
+    ctx.fillStyle = '#a5f3fc';
+    ctx.beginPath();
+    ctx.ellipse(cx - 0.3, cy - 0.4, 4.8 * simmerPulse, 2.6 * simmerPulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f0fdfa';
+    ctx.beginPath();
+    ctx.ellipse(cx - 0.5, cy - 0.6, 2.5 * simmerPulse, 1.3 * simmerPulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Gentle rising deterministic steam wisps & thermal mist glow (culled in lowPerf)
+    if (!lowPerf) {
+      const mistAlpha = reducedMotion ? 0.28 : 0.22 + Math.sin(safeTime * 2.4 + seed * 6.28) * 0.07;
+      const ventGrad = ctx.createRadialGradient(cx, cy - 1.5, 1.5, cx, cy - 1.5, 15.0);
+      ventGrad.addColorStop(0, `rgba(207, 250, 254, ${(mistAlpha * 1.15).toFixed(2)})`);
+      ventGrad.addColorStop(0.55, `rgba(103, 232, 249, ${(mistAlpha * 0.55).toFixed(2)})`);
+      ventGrad.addColorStop(1, 'rgba(103, 232, 249, 0)');
+      ctx.fillStyle = ventGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 1.5, 15.0, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let w = 0; w < 3; w++) {
+        const phase = reducedMotion
+          ? (0.18 + w * 0.31) % 1
+          : (safeTime * 0.42 + seed * 5.1 + w * 0.33) % 1;
+        const driftX = Math.sin(phase * Math.PI * 2 + seed * 6.28 + w * 1.9) * 3.4;
+        const wx = cx + (w - 1) * 2.4 + driftX;
+        const wy = cy - 2.4 - phase * 16.5;
+        const wr = 2.6 + phase * 3.4;
+        const alpha = Math.max(0.05, (1 - phase) * 0.52);
+        ctx.fillStyle =
+          w % 2 === 0
+            ? `rgba(241, 245, 249, ${alpha.toFixed(2)})`
+            : `rgba(207, 250, 254, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(wx, wy, wr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Renders the 7 Wave 29 RimWorld Power Grid 2.5D sprites:
+ * - `wood_generator`: dark riveted cast-iron boiler box, timber feed hatch, warm orange firebox
+ *   glow + exhaust puffs when `(fuelLevel ?? 0) > 0 && !brokenDown`, visibly dark/cold when dry (`lowPerf` culls exhaust puffs).
+ * - `chemfuel_generator`: olive-steel turbine generator with translucent amber chemfuel tank (`#f59e0b`)
+ *   showing real `fuelLevel` height, brass muffler pipe & pulse LED when running (`lowPerf` culls exhaust shimmer).
+ * - `wind_turbine`: tall pale-steel pylon mast with deterministic rotating 3-blade rotor scaled by
+ *   `getWindTurbineOutput` clearance/wind (stalled when `brokenDown`), subtle shadow sweep (`lowPerf` culls blade motion trail).
+ * - `watermill_generator`: timber mill house with deterministic turning wooden paddlewheel & soft
+ *   aqua water-foam ripples when operational (`lowPerf` culls foam droplets).
+ * - `geothermal_generator`: industrial heavy-plate steam turbine hall straddling the geyser with dual
+ *   copper pressure pipes & twin rising cool-white steam vents (`lowPerf` culls secondary steam plumes).
+ * - `vanometric_cell`: sleek white-gold & cyan archotech obelisk power core with floating deterministic
+ *   geometric ring halo (`#38bdf8`/`#fbbf24`), crisp glow (`lowPerf` culls ring halo).
+ * - `power_switch`: compact steel breaker housing with heavy industrial lever (emerald `#10b981` UP when ON,
+ *   warm amber `#f59e0b` DOWN when `switchOff === true`).
+ */
+export function drawWave29PowerStructure(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  tile: Tile,
+  kind: Wave29PowerStructureKind,
+  px: number,
+  py: number,
+  animTime: number,
+  _powered: boolean,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = Number.isFinite(animTime) ? animTime : 0;
+  const safeTx = Number.isFinite(tile?.x) ? tile.x : 0;
+  const safeTy = Number.isFinite(tile?.y) ? tile.y : 0;
+  const cx = px + TILE_SIZE / 2;
+  const cy = py + TILE_SIZE / 2;
+  const seed = tileHash(safeTx + 73, safeTy + 29);
+  const st = tile.structure;
+  const broken = isStructureBrokenDown(st);
+  const solarFlare = state.weather?.type === 'solar_flare';
+  const rawFuel = st?.fuelLevel;
+  const fuelLevel =
+    typeof rawFuel === 'number' && Number.isFinite(rawFuel)
+      ? Math.max(0, Math.min(1, rawFuel))
+      : 0;
+
+  ctx.save();
+
+  if (kind === 'wood_generator') {
+    const running = fuelLevel > 0 && !broken;
+    drawBuildingShadow(ctx, px + 2.5, py + 4.8, TILE_SIZE - 5, TILE_SIZE - 7.8, 4);
+
+    // Dark riveted cast-iron boiler outer casing
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.0, TILE_SIZE - 5, TILE_SIZE - 8.5, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Main riveted boiler box deck (left 22px)
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 4.0, py + 7.0, 21.0, TILE_SIZE - 12.2);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 4.0, py + 7.0, 21.0, 4.4);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 4.4, py + 7.0, 20.2, 1.4);
+
+    // Cast-iron perimeter rivets along boiler plates
+    ctx.fillStyle = '#94a3b8';
+    const rivets = lowPerf ? [px + 6.0, px + 23.0] : [px + 6.0, px + 11.6, px + 17.4, px + 23.0];
+    for (let i = 0; i < rivets.length; i++) {
+      ctx.beginPath();
+      ctx.arc(rivets[i], py + 9.6, 0.85, 0, Math.PI * 2);
+      ctx.arc(rivets[i], py + 31.6, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cast-iron rear-left smokestack exhaust chimney
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.fillRect(px + 6.2, py + 2.4, 6.2, 6.4);
+    ctx.strokeRect(px + 6.2, py + 2.4, 6.2, 6.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 5.4, py + 2.0, 7.8, 1.7);
+
+    // Right-side timber feed hatch & firewood bunker
+    ctx.fillStyle = '#5c3317';
+    ctx.strokeStyle = '#2d190b';
+    ctx.lineWidth = 1.0;
+    ctx.fillRect(px + 25.8, py + 11.4, 10.0, 20.6);
+    ctx.strokeRect(px + 25.8, py + 11.4, 10.0, 20.6);
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(px + 26.6, py + 12.2, 8.4, 19.0);
+    // Recessed dark wood-feed opening
+    ctx.fillStyle = '#1c1917';
+    ctx.fillRect(px + 27.2, py + 14.0, 7.2, 15.6);
+
+    // Stacked timber logs proportional to real fuelLevel
+    if (fuelLevel > 0) {
+      const logCount = Math.max(1, Math.min(4, Math.ceil(fuelLevel * 4)));
+      for (let l = 0; l < logCount; l++) {
+        const ly = py + 26.6 - l * 3.1;
+        ctx.fillStyle = l % 2 === 0 ? '#92400e' : '#b45309';
+        ctx.fillRect(px + 27.6, ly, 6.4, 2.4);
+        ctx.fillStyle = '#d97706';
+        ctx.fillRect(px + 27.8, ly, 6.0, 0.85);
+      }
+    }
+
+    // Top-right brass pressure dial gauge
+    ctx.fillStyle = '#b45309';
+    ctx.beginPath();
+    ctx.arc(px + 30.8, py + 8.0, 3.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(px + 30.8, py + 8.0, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = running ? '#ea580c' : '#475569';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(px + 30.8, py + 8.0);
+    ctx.lineTo(px + (running ? 32.1 : 29.5), py + (running ? 6.8 : 8.7));
+    ctx.stroke();
+
+    // Recessed cast-iron firebox chamber
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(px + 5.8, py + 12.4, 17.4, 16.4, 2.8);
+    ctx.fill();
+
+    if (running) {
+      // Warm orange firebox glow (#ea580c -> #f97316 -> #fbbf24 -> #fef08a)
+      ctx.fillStyle = '#ea580c';
+      ctx.beginPath();
+      ctx.roundRect(px + 6.8, py + 13.4, 15.4, 14.4, 2.2);
+      ctx.fill();
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.roundRect(px + 8.0, py + 15.0, 13.0, 11.4, 2.0);
+      ctx.fill();
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(px + 9.4, py + 17.4, 10.2, 6.8);
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(px + 11.0, py + 19.2, 7.0, 3.2);
+
+      // Cast-iron firebox grate bars
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 10.4, py + 13.0, 1.5, 15.2);
+      ctx.fillRect(px + 14.2, py + 13.0, 1.5, 15.2);
+      ctx.fillRect(px + 18.0, py + 13.0, 1.5, 15.2);
+
+      // Warm radial firebox bloom & deterministic exhaust smoke puffs (culled in lowPerf)
+      if (!lowPerf) {
+        const pulse = reducedMotion ? 0.34 : 0.27 + Math.sin(safeTime * 5.4 + seed * 6.28) * 0.08;
+        const fGrad = ctx.createRadialGradient(px + 14.5, py + 20.6, 1.5, px + 14.5, py + 20.6, 12.6);
+        fGrad.addColorStop(0, `rgba(254, 240, 138, ${(pulse * 1.1).toFixed(2)})`);
+        fGrad.addColorStop(0.55, `rgba(249, 115, 22, ${(pulse * 0.68).toFixed(2)})`);
+        fGrad.addColorStop(1, 'rgba(234, 88, 12, 0)');
+        ctx.fillStyle = fGrad;
+        ctx.beginPath();
+        ctx.arc(px + 14.5, py + 20.6, 12.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        for (let p = 0; p < 3; p++) {
+          const phase = reducedMotion
+            ? (0.2 + p * 0.3) % 1
+            : (safeTime * 0.56 + seed * 4.3 + p * 0.33) % 1;
+          const sx = px + 9.3 + Math.sin(phase * 6.28 + seed * 4.1 + p) * 2.4;
+          const sy = py + 1.4 - phase * 11.4;
+          const sr = 2.0 + phase * 2.7;
+          const alpha = Math.max(0.06, (1 - phase) * 0.52);
+          ctx.fillStyle = `rgba(148, 163, 184, ${alpha.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else {
+      // Visibly dark & cold ash bed when dry or brokenDown
+      ctx.fillStyle = '#27272a';
+      ctx.beginPath();
+      ctx.roundRect(px + 6.8, py + 13.4, 15.4, 14.4, 2.2);
+      ctx.fill();
+      ctx.fillStyle = '#3f3f46';
+      ctx.fillRect(px + 8.4, py + 18.2, 12.2, 7.6);
+      ctx.fillStyle = '#52525b';
+      ctx.fillRect(px + 10.2, py + 21.6, 8.6, 2.8);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 10.4, py + 13.0, 1.5, 15.2);
+      ctx.fillRect(px + 14.2, py + 13.0, 1.5, 15.2);
+      ctx.fillRect(px + 18.0, py + 13.0, 1.5, 15.2);
+    }
+  } else if (kind === 'chemfuel_generator') {
+    const running = fuelLevel > 0 && !broken && !solarFlare;
+    drawBuildingShadow(ctx, px + 2.5, py + 4.8, TILE_SIZE - 5, TILE_SIZE - 7.8, 4);
+
+    // Olive-steel industrial turbine generator base
+    ctx.fillStyle = '#365314';
+    ctx.strokeStyle = '#1a2e05';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.5, py + 5.2, TILE_SIZE - 5, TILE_SIZE - 8.6, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Olive-steel upper deck bevel & trim
+    ctx.fillStyle = '#3f6212';
+    ctx.fillRect(px + 4.2, py + 7.0, TILE_SIZE - 8.4, TILE_SIZE - 12.2);
+    ctx.fillStyle = '#4d7c0f';
+    ctx.fillRect(px + 4.2, py + 7.0, TILE_SIZE - 8.4, 4.2);
+
+    // Left-side translucent amber chemfuel tank showing real `fuelLevel` height
+    const tankX = px + 5.6;
+    const tankY = py + 10.6;
+    const tankW = 9.8;
+    const tankH = 19.6;
+    // Brass tank end-caps
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(tankX + 0.6, tankY - 2.2, tankW - 1.2, 2.6);
+    ctx.fillRect(tankX + 0.6, tankY + tankH - 0.4, tankW - 1.2, 2.6);
+    // Dark recessed interior glass chamber
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(tankX, tankY, tankW, tankH, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    const innerH = tankH - 2.4;
+    if (fuelLevel > 0) {
+      const fillH = Math.max(1.8, innerH * fuelLevel);
+      const fillTop = tankY + tankH - 1.2 - fillH;
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(tankX + 1.2, fillTop, tankW - 2.4, fillH);
+      // Warm amber fluid meniscus highlight
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(tankX + 1.4, fillTop, tankW - 2.8, Math.min(2.0, fillH));
+    }
+    // Translucent glass specular streak & level ticks
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.24)';
+    ctx.fillRect(tankX + 1.6, tankY + 1.2, 2.0, innerH);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(tankX + tankW - 3.0, tankY + 5.2, 2.2, 0.9);
+    ctx.fillRect(tankX + tankW - 3.0, tankY + 10.0, 2.2, 0.9);
+    ctx.fillRect(tankX + tankW - 3.0, tankY + 14.8, 2.2, 0.9);
+
+    // Right-side cylindrical turbine alternator & cooling fins
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(px + 17.2, py + 13.2, 17.6, 17.4, 3.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 18.2, py + 14.2, 15.6, 4.0);
+    // Horizontal steel cooling fins
+    ctx.fillStyle = '#64748b';
+    for (let fin = 0; fin < 4; fin++) {
+      ctx.fillRect(px + 18.8, py + 19.6 + fin * 2.6, 14.4, 1.3);
+    }
+
+    // Brass muffler exhaust pipe along top-right
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.roundRect(px + 18.6, py + 7.2, 13.6, 4.4, 1.8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(px + 19.8, py + 7.8, 11.0, 2.0);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(px + 20.2, py + 8.0, 10.0, 0.85);
+    // Vertical brass exhaust outlet nozzle
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(px + 30.8, py + 3.6, 3.2, 4.8);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(px + 30.2, py + 3.0, 4.4, 1.4);
+
+    // Status pulse LED on generator housing
+    const ledPulse = reducedMotion ? 1 : 0.72 + Math.sin(safeTime * 6.2 + seed * 6.28) * 0.28;
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(px + 32.2, py + 16.0, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = running
+      ? ledPulse > 0.82
+        ? '#34d399'
+        : '#22c55e'
+      : broken
+        ? '#f97316'
+        : '#64748b';
+    ctx.beginPath();
+    ctx.arc(px + 32.2, py + 16.0, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Deterministic exhaust heat shimmer & soft amber-green LED halo when running (culled in lowPerf)
+    if (running && !lowPerf) {
+      const shimmerGrad = ctx.createRadialGradient(px + 32.4, py + 4.0, 1.0, px + 32.4, py + 4.0, 9.2);
+      shimmerGrad.addColorStop(0, 'rgba(251, 191, 36, 0.34)');
+      shimmerGrad.addColorStop(0.55, 'rgba(245, 158, 11, 0.16)');
+      shimmerGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = shimmerGrad;
+      ctx.beginPath();
+      ctx.arc(px + 32.4, py + 4.0, 9.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(253, 224, 71, 0.54)';
+      ctx.lineWidth = 1.05;
+      ctx.lineCap = 'round';
+      for (let sIdx = 0; sIdx < 2; sIdx++) {
+        const sway = reducedMotion
+          ? sIdx === 0
+            ? -1.2
+            : 1.2
+          : Math.sin(safeTime * 4.8 + seed * 5.7 + sIdx * 2.6) * 1.9;
+        const bx = px + 31.2 + sIdx * 2.4;
+        ctx.beginPath();
+        ctx.moveTo(bx, py + 2.6);
+        ctx.quadraticCurveTo(bx + sway, py - 1.6, bx - sway * 0.65, py - 6.2);
+        ctx.stroke();
+      }
+    }
+  } else if (kind === 'wind_turbine') {
+    const windOut = getWindTurbineOutput(state, safeTx, safeTy);
+    const windWatts =
+      broken || solarFlare ? 0 : Math.max(0, Number.isFinite(windOut.watts) ? windOut.watts : 0);
+    const windRatio = Math.max(0, Math.min(1, windWatts / 2300));
+    const spinning = windWatts > 0 && !broken && !solarFlare;
+    const spinSpeed = spinning ? 0.55 + windRatio * 4.45 : 0;
+    const rotorAngle =
+      spinning && !reducedMotion
+        ? seed * Math.PI * 2 + safeTime * spinSpeed
+        : seed * Math.PI * 2 + windRatio * 1.15;
+
+    // Concrete foundation pad
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(cx + 1.2, py + 33.4, 11.4, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 32.0, 9.6, 4.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 31.4, 6.8, 3.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle ground shadow sweep synced with deterministic rotor angle
+    ctx.save();
+    ctx.translate(cx + 4.0, py + 31.6);
+    ctx.scale(1.0, 0.42);
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.22)';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    for (let b = 0; b < 3; b++) {
+      const a = rotorAngle + (b * Math.PI * 2) / 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * 14.2, Math.sin(a) * 14.2);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Tall tapered pale-steel pylon mast
+    const hubX = cx;
+    const hubY = py + 11.2;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(cx - 4.4, py + 31.8);
+    ctx.lineTo(cx - 2.0, hubY + 1.0);
+    ctx.lineTo(cx + 2.0, hubY + 1.0);
+    ctx.lineTo(cx + 4.4, py + 31.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Sunlit left bevel & right shadow on pylon mast
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.6, py + 31.2);
+    ctx.lineTo(cx - 1.5, hubY + 1.5);
+    ctx.lineTo(cx - 0.1, hubY + 1.5);
+    ctx.lineTo(cx - 0.8, py + 31.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath();
+    ctx.moveTo(cx + 0.6, hubY + 1.5);
+    ctx.lineTo(cx + 1.6, hubY + 1.5);
+    ctx.lineTo(cx + 3.6, py + 31.2);
+    ctx.lineTo(cx + 1.4, py + 31.2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Steel service hatch at mast base
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(cx - 1.6, py + 26.8, 3.2, 4.4);
+
+    // Aerodynamic white-steel nacelle behind rotor hub
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(hubX - 4.6, hubY - 3.4, 9.2, 6.2, 2.4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(hubX - 3.6, hubY - 2.6, 7.2, 1.8);
+
+    // Nacelle output telemetry LED
+    ctx.fillStyle = broken
+      ? '#f97316'
+      : spinning
+        ? windRatio >= 0.45
+          ? '#22c55e'
+          : '#38bdf8'
+        : '#64748b';
+    ctx.beginPath();
+    ctx.arc(hubX, hubY - 4.6, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Deterministic blade motion trail arcs when spinning (culled in lowPerf)
+    if (spinning && !lowPerf) {
+      const trailSweep = 0.24 + windRatio * 0.56;
+      const trailAlpha = (0.2 + windRatio * 0.26).toFixed(2);
+      ctx.strokeStyle = `rgba(203, 213, 225, ${trailAlpha})`;
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      for (let b = 0; b < 3; b++) {
+        const a = rotorAngle + (b * Math.PI * 2) / 3;
+        ctx.beginPath();
+        ctx.arc(hubX, hubY, 13.6, a - trailSweep, a - 0.08);
+        ctx.stroke();
+      }
+    }
+
+    // Deterministic rotating 3-blade rotor
+    for (let b = 0; b < 3; b++) {
+      const a = rotorAngle + (b * Math.PI * 2) / 3;
+      ctx.save();
+      ctx.translate(hubX, hubY);
+      ctx.rotate(a);
+
+      // Tapered aerodynamic turbine blade
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(1.8, -1.5);
+      ctx.lineTo(14.8, -0.7);
+      ctx.lineTo(15.6, 0.2);
+      ctx.lineTo(14.6, 1.1);
+      ctx.lineTo(1.8, 1.7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Trailing blade shade & crisp sky-blue tip accent
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(2.4, 0.1, 11.0, 0.95);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(12.2, -0.6, 2.4, 1.5);
+
+      ctx.restore();
+    }
+
+    // Central spinner nose cone
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.arc(hubX, hubY, 3.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(hubX - 0.8, hubY - 0.8, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'watermill_generator') {
+    const operational = !broken && !solarFlare;
+    const wheelAngle =
+      operational && !reducedMotion
+        ? seed * Math.PI * 2 + safeTime * 2.35
+        : seed * Math.PI * 2 + 0.42;
+
+    drawBuildingShadow(ctx, px + 2.5, py + 5.2, TILE_SIZE - 5, TILE_SIZE - 8.2, 4);
+
+    // Right-side water raceway channel
+    ctx.fillStyle = '#0369a1';
+    ctx.beginPath();
+    ctx.roundRect(px + 22.8, py + 7.4, 14.4, TILE_SIZE - 12.2, 3.2);
+    ctx.fill();
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(px + 24.0, py + 8.6, 12.0, TILE_SIZE - 14.6);
+
+    // Left-side frontier timber mill house
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#2d190b';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(px + 2.8, py + 6.4, 21.6, TILE_SIZE - 10.6, 3.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm timber plank wall & pitched cedar roof
+    ctx.fillStyle = '#9a5d28';
+    ctx.fillRect(px + 4.2, py + 23.8, 18.8, 10.4);
+    ctx.fillStyle = '#b8763b';
+    ctx.fillRect(px + 4.0, py + 7.8, 19.2, 16.4);
+    ctx.fillStyle = '#d9a066';
+    ctx.fillRect(px + 4.0, py + 15.0, 19.2, 2.2);
+    // Subtle cedar roof plank seams
+    ctx.fillStyle = 'rgba(74, 44, 23, 0.32)';
+    ctx.fillRect(px + 4.0, py + 11.4, 19.2, 0.9);
+    ctx.fillRect(px + 4.0, py + 19.8, 19.2, 0.9);
+
+    // Warm lit mill workshop window
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(px + 7.6, py + 25.8, 6.2, 5.4);
+    ctx.fillStyle = operational ? '#fbbf24' : '#475569';
+    ctx.fillRect(px + 8.4, py + 26.6, 4.6, 3.8);
+
+    // Heavy iron drive shaft connecting mill house to paddlewheel
+    const wheelX = px + 29.8;
+    const wheelY = py + 20.6;
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 22.8, wheelY - 1.8, 7.6, 3.6);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(px + 23.0, wheelY - 1.2, 7.0, 1.1);
+
+    // Deterministic turning wooden paddlewheel
+    ctx.fillStyle = '#5c3317';
+    ctx.strokeStyle = '#2d190b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(wheelX, wheelY, 9.2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 6 rotating wooden spokes & paddle blades
+    for (let p = 0; p < 6; p++) {
+      const a = wheelAngle + (p * Math.PI) / 3;
+      const cosA = Math.cos(a);
+      const sinA = Math.sin(a);
+      ctx.strokeStyle = '#92400e';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(wheelX, wheelY);
+      ctx.lineTo(wheelX + cosA * 9.8, wheelY + sinA * 9.8);
+      ctx.stroke();
+
+      // Broad wooden water paddle blade at rim
+      ctx.save();
+      ctx.translate(wheelX + cosA * 9.2, wheelY + sinA * 9.2);
+      ctx.rotate(a);
+      ctx.fillStyle = p % 2 === 0 ? '#b45309' : '#d97706';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.7;
+      ctx.fillRect(-1.4, -2.5, 2.8, 5.0);
+      ctx.strokeRect(-1.4, -2.5, 2.8, 5.0);
+      ctx.restore();
+    }
+
+    // Outer wooden wheel rim ring & iron axle hub
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.arc(wheelX, wheelY, 7.2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(wheelX, wheelY, 2.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft aqua water-foam ripples when operational
+    if (operational) {
+      const rippleShift = reducedMotion ? 0 : Math.sin(safeTime * 4.2 + seed * 6.28) * 1.4;
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 1.45;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.ellipse(wheelX, py + 31.4, 6.2 + rippleShift * 0.3, 2.0, 0, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#a5f3fc';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(px + 25.0, py + 33.4 + rippleShift * 0.3);
+      ctx.quadraticCurveTo(wheelX, py + 35.0, px + 34.8, py + 33.2 - rippleShift * 0.3);
+      ctx.stroke();
+
+      // Spraying aqua foam droplets rising off the turning paddles (culled in lowPerf)
+      if (!lowPerf) {
+        for (let d = 0; d < 4; d++) {
+          const dPhase = reducedMotion
+            ? (0.2 + d * 0.23) % 1
+            : (safeTime * 1.15 + seed * 5.2 + d * 0.25) % 1;
+          const dx = wheelX - 5.2 + d * 3.4 + Math.sin(dPhase * 6.28 + d) * 1.2;
+          const dy = py + 30.8 - dPhase * 6.2;
+          const dr = Math.max(0.7, 1.5 - dPhase * 0.7);
+          const alpha = Math.max(0.12, (1 - dPhase) * 0.78);
+          ctx.fillStyle = `rgba(165, 243, 252, ${alpha.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  } else if (kind === 'geothermal_generator') {
+    const operational = !broken && !solarFlare;
+    drawBuildingShadow(ctx, px + 1.8, py + 3.8, TILE_SIZE - 3.6, TILE_SIZE - 6.4, 4);
+
+    // Industrial heavy-plate steam turbine hall straddling the geyser
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(px + 1.8, py + 4.0, TILE_SIZE - 3.6, TILE_SIZE - 7.0, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Heavy armored steel platform deck
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(px + 3.4, py + 5.8, TILE_SIZE - 6.8, TILE_SIZE - 10.6);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 3.4, py + 5.8, TILE_SIZE - 6.8, 4.4);
+
+    // Underlying geyser thermal intake grate visible in lower center bay
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(cx - 7.2, py + 23.2, 14.4, 9.0, 2.2);
+    ctx.fill();
+    ctx.fillStyle = operational ? '#06b6d4' : '#334155';
+    ctx.fillRect(cx - 5.8, py + 24.6, 11.6, 6.2);
+    if (operational) {
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillRect(cx - 4.0, py + 26.2, 8.0, 3.0);
+    }
+    // Heavy intake grating bars
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(cx - 3.2, py + 23.6, 1.3, 8.2);
+    ctx.fillRect(cx + 1.9, py + 23.6, 1.3, 8.2);
+
+    // Central heavy-plate steam turbine drum
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(cx - 8.2, py + 9.2, 16.4, 12.6, 3.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(cx - 6.8, py + 10.4, 13.6, 3.2);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(cx - 6.2, py + 10.6, 12.4, 1.1);
+
+    // Dual copper pressure pipes flanking the turbine hall
+    const drawCopperPipe = (side: -1 | 1) => {
+      const xOuter = cx + side * 13.6;
+      const xInner = cx + side * 8.2;
+      ctx.strokeStyle = '#b45309';
+      ctx.lineWidth = 4.0;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(xInner, py + 14.6);
+      ctx.lineTo(xOuter, py + 14.6);
+      ctx.lineTo(xOuter, py + 27.6);
+      ctx.lineTo(cx + side * 7.4, py + 27.6);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(xInner, py + 14.2);
+      ctx.lineTo(xOuter, py + 14.2);
+      ctx.lineTo(xOuter, py + 27.2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(xOuter - side * 0.4, py + 15.0);
+      ctx.lineTo(xOuter - side * 0.4, py + 26.2);
+      ctx.stroke();
+
+      // Dark steel pressure flange collars
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(xOuter - 2.4, py + 19.6, 4.8, 2.2);
+    };
+    drawCopperPipe(-1);
+    drawCopperPipe(1);
+
+    // Operational emerald/amber status indicator strip on turbine hall
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - 4.4, py + 16.0, 8.8, 3.4);
+    ctx.fillStyle = operational ? '#10b981' : broken ? '#f97316' : '#64748b';
+    ctx.fillRect(cx - 3.4, py + 16.8, 6.8, 1.8);
+
+    // Twin heavy steel exhaust steam vent ports on upper flanks
+    const ventXs = [px + 9.2, px + TILE_SIZE - 9.2];
+    const ventY = py + 8.0;
+    for (let v = 0; v < 2; v++) {
+      const vx = ventXs[v];
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.arc(vx, ventY, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(vx, ventY, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Twin rising cool-white steam vents (primary puffs when operational; secondary plumes culled in lowPerf)
+    if (operational) {
+      for (let v = 0; v < 2; v++) {
+        const vx = ventXs[v];
+        const p1 = reducedMotion
+          ? (0.28 + v * 0.34) % 1
+          : (safeTime * 0.65 + seed * 4.9 + v * 0.48) % 1;
+        const drift1 = Math.sin(p1 * 6.28 + seed * 5.2 + v * 2.1) * 2.1;
+        const a1 = Math.max(0.12, (1 - p1) * 0.66);
+        ctx.fillStyle = `rgba(241, 245, 249, ${a1.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(vx + drift1, ventY - 2.2 - p1 * 9.5, 2.2 + p1 * 2.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Secondary taller layered cool-white plumes & steam mist glow (culled in lowPerf)
+        if (!lowPerf) {
+          for (let layer = 0; layer < 2; layer++) {
+            const p2 = reducedMotion
+              ? (0.55 + v * 0.21 + layer * 0.22) % 1
+              : (safeTime * 0.52 + seed * 6.1 + v * 0.45 + layer * 0.36) % 1;
+            const drift2 = Math.sin(p2 * 6.28 + seed * 3.7 + v * 1.7 + layer) * 3.2;
+            const a2 = Math.max(0.06, (1 - p2) * 0.48);
+            ctx.fillStyle =
+              layer === 0
+                ? `rgba(248, 250, 252, ${a2.toFixed(2)})`
+                : `rgba(207, 250, 254, ${a2.toFixed(2)})`;
+            ctx.beginPath();
+            ctx.arc(vx + drift2, ventY - 5.2 - p2 * 13.8, 2.6 + p2 * 3.4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    }
+  } else if (kind === 'vanometric_cell') {
+    const operational = !broken && !solarFlare;
+    drawBuildingShadow(ctx, px + 5.5, py + 5.2, TILE_SIZE - 11, TILE_SIZE - 8.0, 6);
+
+    // Crisp radial archotech cyan-gold glow behind obelisk (culled in lowPerf)
+    if (operational && !lowPerf) {
+      const glowPulse = reducedMotion ? 0.36 : 0.3 + Math.sin(safeTime * 3.2 + seed * 6.28) * 0.08;
+      const aGrad = ctx.createRadialGradient(cx, cy - 1.5, 2.0, cx, cy - 1.5, 18.2);
+      aGrad.addColorStop(0, `rgba(207, 250, 254, ${(glowPulse * 1.2).toFixed(2)})`);
+      aGrad.addColorStop(0.45, `rgba(56, 189, 248, ${(glowPulse * 0.72).toFixed(2)})`);
+      aGrad.addColorStop(0.78, `rgba(251, 191, 36, ${(glowPulse * 0.32).toFixed(2)})`);
+      aGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = aGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 1.5, 18.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Recessed chamfered titanium & gold archotech pedestal base
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(px + 6.4, py + 24.4, TILE_SIZE - 12.8, 10.6, 3.6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.roundRect(px + 8.0, py + 25.4, TILE_SIZE - 16.0, 7.6, 2.6);
+    ctx.fill();
+    // Golden base filigree strips
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(px + 9.4, py + 31.6, TILE_SIZE - 18.8, 1.5);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(px + 10.8, py + 26.2, TILE_SIZE - 21.6, 1.2);
+
+    // Sleek tapered white-gold archotech obelisk spire
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx, py + 3.6);
+    ctx.lineTo(cx + 6.8, py + 11.4);
+    ctx.lineTo(cx + 8.6, py + 28.4);
+    ctx.lineTo(cx - 8.6, py + 28.4);
+    ctx.lineTo(cx - 6.8, py + 11.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Right shaded pearl facet for 2.5D sculptural depth
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(cx, py + 4.4);
+    ctx.lineTo(cx + 6.3, py + 11.6);
+    ctx.lineTo(cx + 8.0, py + 27.8);
+    ctx.lineTo(cx, py + 27.8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Golden archotech trim channels & apex cap
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(cx - 4.4, py + 27.2);
+    ctx.lineTo(cx - 3.4, py + 12.2);
+    ctx.lineTo(cx, py + 7.2);
+    ctx.lineTo(cx + 3.4, py + 12.2);
+    ctx.lineTo(cx + 4.4, py + 27.2);
+    ctx.stroke();
+
+    // Central cyan archotech energy core diamond & conduit
+    ctx.fillStyle = operational ? '#0284c7' : '#475569';
+    ctx.beginPath();
+    ctx.moveTo(cx, py + 10.6);
+    ctx.lineTo(cx + 3.4, py + 17.6);
+    ctx.lineTo(cx, py + 24.6);
+    ctx.lineTo(cx - 3.4, py + 17.6);
+    ctx.closePath();
+    ctx.fill();
+
+    if (operational) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(cx, py + 12.0);
+      ctx.lineTo(cx + 2.4, py + 17.6);
+      ctx.lineTo(cx, py + 23.2);
+      ctx.lineTo(cx - 2.4, py + 17.6);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#cffafe';
+      ctx.beginPath();
+      ctx.arc(cx, py + 17.6, 1.55, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Floating deterministic geometric ring halo (#38bdf8 / #fbbf24) — culled in lowPerf
+    if (operational && !lowPerf) {
+      const orbitA = reducedMotion ? 0.35 : safeTime * 1.65 + seed * 6.28;
+      const haloY = py + 15.8 + (reducedMotion ? 0 : Math.sin(safeTime * 2.4 + seed * 6.28) * 1.1);
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      ctx.ellipse(cx, haloY, 13.6, 4.6, -0.24, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.ellipse(cx, haloY, 11.4, 3.8, 0.32, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Orbiting geometric diamond nodes along the cyan-gold halo
+      const nx1 = cx + Math.cos(orbitA) * 13.2;
+      const ny1 = haloY + Math.sin(orbitA) * 4.3;
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(nx1, ny1, 1.55, 0, Math.PI * 2);
+      ctx.fill();
+
+      const nx2 = cx + Math.cos(-orbitA + 1.8) * 11.2;
+      const ny2 = haloY + Math.sin(-orbitA + 1.8) * 3.7;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(nx2, ny2, 1.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `power_switch`: compact steel breaker housing with heavy industrial lever
+    // (emerald #10b981 UP when ON, warm amber #f59e0b DOWN when switchOff === true)
+    const isOff = st?.switchOff === true;
+    const leverColor = isOff ? '#f59e0b' : '#10b981';
+    const leverHighlight = isOff ? '#fbbf24' : '#34d399';
+    drawBuildingShadow(ctx, px + 7.2, py + 6.2, TILE_SIZE - 14.4, TILE_SIZE - 9.8, 4);
+
+    // Top & bottom copper power conduit terminal lugs
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(cx - 2.6, py + 3.2, 5.2, 3.8);
+    ctx.fillRect(cx - 2.6, py + TILE_SIZE - 7.0, 5.2, 3.8);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(cx - 1.6, py + 3.4, 3.2, 3.2);
+    ctx.fillRect(cx - 1.6, py + TILE_SIZE - 6.8, 3.2, 3.2);
+
+    // Compact bolted steel breaker box
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.roundRect(px + 7.2, py + 6.4, TILE_SIZE - 14.4, TILE_SIZE - 12.8, 4.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed steel front faceplate
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.roundRect(px + 9.2, py + 8.4, TILE_SIZE - 18.4, TILE_SIZE - 16.8, 2.6);
+    ctx.fill();
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px + 9.6, py + 8.4, TILE_SIZE - 19.2, 3.0);
+
+    // Corner faceplate bolts (simplified in lowPerf)
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath();
+    ctx.arc(px + 11.2, py + 10.4, 0.85, 0, Math.PI * 2);
+    ctx.arc(px + TILE_SIZE - 11.2, py + TILE_SIZE - 10.4, 0.85, 0, Math.PI * 2);
+    if (!lowPerf) {
+      ctx.arc(px + TILE_SIZE - 11.2, py + 10.4, 0.85, 0, Math.PI * 2);
+      ctx.arc(px + 11.2, py + TILE_SIZE - 10.4, 0.85, 0, Math.PI * 2);
+    }
+    ctx.fill();
+
+    // Subtle breaker state radial glow behind indicator (culled in lowPerf)
+    if (!solarFlare && !broken && !lowPerf) {
+      const sGrad = ctx.createRadialGradient(cx, isOff ? cy + 6.2 : cy - 6.2, 1.0, cx, isOff ? cy + 6.2 : cy - 6.2, 10.5);
+      if (isOff) {
+        sGrad.addColorStop(0, 'rgba(245, 158, 11, 0.42)');
+        sGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      } else {
+        sGrad.addColorStop(0, 'rgba(16, 185, 129, 0.42)');
+        sGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      }
+      ctx.fillStyle = sGrad;
+      ctx.beginPath();
+      ctx.arc(cx, isOff ? cy + 6.2 : cy - 6.2, 10.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Recessed vertical breaker throw channel
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(cx - 2.6, py + 10.8, 5.2, 18.4, 2.0);
+    ctx.fill();
+
+    // Breaker polarity indicator LED (top = ON emerald, bottom = OFF amber)
+    ctx.fillStyle = isOff ? '#334155' : '#10b981';
+    ctx.beginPath();
+    ctx.arc(px + 27.2, py + 12.8, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = isOff ? '#f59e0b' : '#334155';
+    ctx.beginPath();
+    ctx.arc(px + 27.2, py + 27.2, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heavy industrial throw lever: UP when ON (#10b981), DOWN when switchOff === true (#f59e0b)
+    const handleY = isOff ? cy + 7.4 : cy - 7.4;
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 3.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx, handleY);
+    ctx.stroke();
+
+    // Central steel pivot knuckle
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Insulated industrial T-bar lever grip
+    ctx.fillStyle = leverColor;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(cx - 6.8, handleY - 2.4, 13.6, 4.8, 2.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = leverHighlight;
+    ctx.fillRect(cx - 5.2, handleY - 1.5, 10.4, 1.3);
+  }
+
+  ctx.restore();
+}
+

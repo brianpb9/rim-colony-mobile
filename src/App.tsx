@@ -348,6 +348,15 @@ const TILE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set([
   'drug_lab',
   'art_bench',
   'sun_lamp',
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+  'vanometric_cell',
+  'power_switch',
+  'solar_panel',
+  'battery',
 ]);
 
 interface UiSettings {
@@ -1259,7 +1268,7 @@ export function App() {
       if (buildCat === 'furniture') return def.category === 'furniture';
       if (buildCat === 'defense') return def.category === 'defense';
       if (buildCat === 'production') return def.category === 'production';
-      if (buildCat === 'power') return def.category === 'special';
+      if (buildCat === 'power') return def.category === 'power' || def.category === 'special';
       return false;
     });
   }, [buildCat]);
@@ -4878,7 +4887,7 @@ export function App() {
             state={state}
             onSelectBuild={(structure) => {
               setGuideOpen(false);
-              setBuildCat(STRUCTURES[structure].category === 'production'?'production':STRUCTURES[structure].category === 'special' ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
+              setBuildCat(STRUCTURES[structure].category === 'production' ? 'production' : (STRUCTURES[structure].category === 'power' || STRUCTURES[structure].category === 'special') ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
               handleSelectTool({ category: 'build', structure }, 'build');
             }}
             onSelectZone={(zone) => {

@@ -84,6 +84,13 @@ export type StructureType =
   | 'grave'
   | 'solar_panel'
   | 'battery'
+  | 'wood_generator'
+  | 'chemfuel_generator'
+  | 'wind_turbine'
+  | 'watermill_generator'
+  | 'geothermal_generator'
+  | 'vanometric_cell'
+  | 'power_switch'
   | 'torch'
   | 'turret'
   | 'mortar'
@@ -285,6 +292,8 @@ export interface Structure {
   hp: number;
   maxHp: number;
   brokenDown?: boolean;
+  fuelLevel?: number;
+  switchOff?: boolean;
   quality?: 'normal' | 'masterwork';
   qualityTitle?: string;
   cooldown?: number;
@@ -1242,6 +1251,7 @@ export interface GameState {
   drugLabCooldownUntil?: number;
   artBenchCooldownUntil?: number;
   deepDrillManualCooldownUntil?: number;
+  vanometricCellsAvailable?: number;
   gameTime: number;
   day: number;
   hour: number;

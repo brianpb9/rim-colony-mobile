@@ -406,6 +406,13 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           } else if (
             st === 'battery' ||
             st === 'solar_panel' ||
+            st === 'wood_generator' ||
+            st === 'chemfuel_generator' ||
+            st === 'wind_turbine' ||
+            st === 'watermill_generator' ||
+            st === 'geothermal_generator' ||
+            st === 'vanometric_cell' ||
+            st === 'power_switch' ||
             st === 'ship_reactor' ||
             st === 'ship_beam' ||
             st === 'ship_engine' ||
@@ -413,7 +420,16 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             st === 'ship_casket'
           ) {
             powerUtility++;
-            if (st === 'ship_reactor' || st === 'ship_engine' || st === 'ship_ai_core' || st === 'ship_casket') {
+            if (
+              st === 'ship_reactor' ||
+              st === 'ship_engine' ||
+              st === 'ship_ai_core' ||
+              st === 'ship_casket' ||
+              st === 'wood_generator' ||
+              st === 'chemfuel_generator' ||
+              st === 'geothermal_generator' ||
+              st === 'vanometric_cell'
+            ) {
               hasLight = true;
             }
           }
@@ -585,4 +601,175 @@ export function isTileEnclosed(state: GameState, tx: number, ty: number): boolea
 export function isTileIndoors(state: GameState, tx: number, ty: number): boolean {
   return isTileEnclosed(state, tx, ty);
 }
+
+function hashGeyserCoord(seed: number, a: number, b: number): number {
+  let h = (seed ^ Math.imul(a + 0x9e3779b9, 2654435761) ^ Math.imul(b + 0x85ebca6b, 374761393)) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 3266489917) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function isEligibleSteamGeyserTile(state: GameState, x: number, y: number): boolean {
+  const w = state.width ?? 0;
+  const h = state.height ?? 0;
+  if (x < 2 || y < 2 || x > w - 3 || y > h - 3) return false;
+  const t = state.tiles[y]?.[x];
+  if (!t || t.terrain === 'water') return false;
+  if (t.natural === 'rock' || t.natural === 'steel_ore') return false;
+  if (t.structure && t.structure.type !== 'geothermal_generator' && !isTileWalkable(t)) {
+    return false;
+  }
+  return true;
+}
+
+const steamGeyserCache = new WeakMap<
+  GameState,
+  { version: number; seed: number; w: number; h: number; geysers: ReadonlyArray<{ x: number; y: number }> }
+>();
+
+/**
+ * Pure deterministic Steam Geyser locator derived solely from `state.mapSeed`
+ * and walkable non-water map geometry (ZERO mapGen RNG drift, ZERO state mutation).
+ * Always selects up to 3 distinct tiles in radius [9, 17] from map center.
+ */
+export function getSteamGeysers(state: GameState): Array<{ x: number; y: number }> {
+  const w = state.width ?? 0;
+  const h = state.height ?? 0;
+  if (w < 6 || h < 6 || !Array.isArray(state.tiles) || state.tiles.length < h) {
+    return [];
+  }
+  const cx = Math.floor(w / 2);
+  const cy = Math.floor(h / 2);
+  const seed =
+    typeof state.mapSeed === 'number' && Number.isFinite(state.mapSeed)
+      ? Math.trunc(state.mapSeed)
+      : 1337;
+  const version = state.gridVersion ?? 0;
+  const cached = steamGeyserCache.get(state);
+  if (cached && cached.version === version && cached.seed === seed && cached.w === w && cached.h === h) {
+    return cached.geysers.map((g) => ({ x: g.x, y: g.y }));
+  }
+
+  const baseAngle = (hashGeyserCoord(seed, 0, 0) / 4294967296) * Math.PI * 2;
+  const sectorInner: Array<{ x: number; y: number; score: number } | null> = [null, null, null];
+  const sectorFull: Array<{ x: number; y: number; score: number } | null> = [null, null, null];
+
+  const minX = Math.max(2, cx - 17);
+  const maxX = Math.min(w - 3, cx + 17);
+  const minY = Math.max(2, cy - 17);
+  const maxY = Math.min(h - 3, cy + 17);
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const distSq = dx * dx + dy * dy;
+      if (distSq < 81 || distSq > 289) continue; // exact radius [9, 17]
+      if (!isEligibleSteamGeyserTile(state, x, y)) continue;
+
+      let angle = Math.atan2(dy, dx) - baseAngle;
+      if (angle < 0) angle += Math.PI * 2;
+      if (angle >= Math.PI * 2) angle -= Math.PI * 2;
+      const sectorFloat = (angle / (Math.PI * 2)) * 3;
+      const sector = Math.min(2, Math.floor(sectorFloat));
+      const inSector = sectorFloat - sector;
+      const score = hashGeyserCoord(seed, x, y);
+
+      const curFull = sectorFull[sector];
+      if (!curFull || score < curFull.score || (score === curFull.score && (y < curFull.y || (y === curFull.y && x < curFull.x)))) {
+        sectorFull[sector] = { x, y, score };
+      }
+      if (inSector >= 0.16 && inSector <= 0.84) {
+        const curInner = sectorInner[sector];
+        if (!curInner || score < curInner.score || (score === curInner.score && (y < curInner.y || (y === curInner.y && x < curInner.x)))) {
+          sectorInner[sector] = { x, y, score };
+        }
+      }
+    }
+  }
+
+  const picked: Array<{ x: number; y: number }> = [];
+  for (let s = 0; s < 3; s++) {
+    const win = sectorInner[s] ?? sectorFull[s];
+    if (win) picked.push({ x: win.x, y: win.y });
+  }
+
+  // Fallback if any 120-deg sector lacked eligible land (e.g. massive lake or custom small test map)
+  if (picked.length < 3) {
+    const extras: Array<{ x: number; y: number; score: number }> = [];
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < 81 || distSq > 289) continue;
+        if (!isEligibleSteamGeyserTile(state, x, y)) continue;
+        if (picked.some((p) => p.x === x && p.y === y)) continue;
+        extras.push({ x, y, score: hashGeyserCoord(seed ^ 0x517cc1b7, x, y) });
+      }
+    }
+    extras.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (let i = 0; i < extras.length && picked.length < 3; i++) {
+      const c = extras[i];
+      if (picked.every((p) => Math.hypot(p.x - c.x, p.y - c.y) >= 5)) {
+        picked.push({ x: c.x, y: c.y });
+      }
+    }
+    for (let i = 0; i < extras.length && picked.length < 3; i++) {
+      const c = extras[i];
+      if (!picked.some((p) => p.x === c.x && p.y === c.y)) {
+        picked.push({ x: c.x, y: c.y });
+      }
+    }
+  }
+
+  steamGeyserCache.set(state, {
+    version,
+    seed,
+    w,
+    h,
+    geysers: picked.map((g) => ({ x: g.x, y: g.y })),
+  });
+  return picked;
+}
+
+/** Pure read-only check whether tile (tx, ty) is one of the map's deterministic Steam Geysers. */
+export function isSteamGeyserTile(state: GameState, tx: number, ty: number): boolean {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return false;
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const geysers = getSteamGeysers(state);
+  for (let i = 0; i < geysers.length; i++) {
+    if (geysers[i].x === ix && geysers[i].y === iy) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure read-only riverbank proximity check: returns true if at least one `'water'`
+ * tile exists within Chebyshev distance `<= maxDist` (default 2) of `(tx, ty)`.
+ */
+export function isNearWaterTile(state: GameState, tx: number, ty: number, maxDist = 2): boolean {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return false;
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const w = state.width ?? 0;
+  const h = state.height ?? 0;
+  if (ix < 0 || iy < 0 || ix >= w || iy >= h || !Array.isArray(state.tiles)) return false;
+  const radius = Math.max(1, Math.floor(maxDist));
+  for (let dy = -radius; dy <= radius; dy++) {
+    const ny = iy + dy;
+    if (ny < 0 || ny >= h) continue;
+    const row = state.tiles[ny];
+    if (!row) continue;
+    for (let dx = -radius; dx <= radius; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const nx = ix + dx;
+      if (nx < 0 || nx >= w) continue;
+      if (row[nx]?.terrain === 'water') return true;
+    }
+  }
+  return false;
+}
+
 

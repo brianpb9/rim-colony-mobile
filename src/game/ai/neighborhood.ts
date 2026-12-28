@@ -1,6 +1,17 @@
 import { campAnchor, getColonyIndex, isTileEnclosed, markGridDirty } from '../colonyIndex';
 import { ROOM_PREFABS, STRUCTURES, WEAPONS } from '../constants';
-import { applyToolAtTile, getAmbientTemperature, getColonyPower, prefabCost } from '../engine';
+import {
+  applyToolAtTile,
+  getAmbientTemperature,
+  getColonyPower,
+  getColonyPowerBreakdown,
+  getModularShipChecklist,
+  getSteamGeysers,
+  getWindTurbineOutput,
+  isSteamGeyserTile,
+  prefabCost,
+  startShipLaunch,
+} from '../engine';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { canColonyReach } from '../pathfinding';
 import type { GameState, StructureType, Tile } from '../types';
@@ -1140,6 +1151,8 @@ interface CivBuildOrder {
   orders: Cell[];
   decision: string;
   createdAt: number;
+  lastProgressAt?: number;
+  lastProgressScore?: number;
 }
 
 interface CivLedger {
@@ -1148,6 +1161,7 @@ interface CivLedger {
   active: CivBuildOrder | null;
   vetoedKeys: Set<string>;
   completedKeys: Set<string>;
+  breachCooldownUntil: Map<string, number>;
 }
 
 const civLedgers = new WeakMap<GameState, CivLedger>();
@@ -1155,7 +1169,14 @@ const civLedgers = new WeakMap<GameState, CivLedger>();
 function getCivLedger(s: GameState): CivLedger {
   let ledger = civLedgers.get(s);
   if (!ledger) {
-    ledger = { serial: 0, nextCheck: 0, active: null, vetoedKeys: new Set(), completedKeys: new Set() };
+    ledger = {
+      serial: 0,
+      nextCheck: 0,
+      active: null,
+      vetoedKeys: new Set(),
+      completedKeys: new Set(),
+      breachCooldownUntil: new Map(),
+    };
     civLedgers.set(s, ledger);
   }
   return ledger;
@@ -1291,6 +1312,213 @@ function findBreachedShelterCells(s: GameState, radius: number): Cell[] | null {
       structure: g === doorGap ? ('door' as const) : wallType,
     }));
   }
+  return null;
+}
+
+const INDOOR_WALL_BREACH_ANCHORS: ReadonlySet<StructureType> = new Set([
+  'bed',
+  'med_bed',
+  'prison_bed',
+  'table',
+  'shelf',
+  'tavern_bar',
+  'hearth_cafe',
+  'game_hall',
+  'stove',
+  'research_bench',
+  'sewing_table',
+  'loom',
+  'mill',
+  'forge',
+  'herb_bench',
+  'stonecutter',
+  'machining_table',
+  'tool_cabinet',
+  'multi_analyzer',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
+  'electric_smelter',
+  'drug_lab',
+  'art_bench',
+  'heater',
+  'cooler',
+]);
+
+/**
+ * Universal breached-building wall detector: scans ALL colony buildings (Production Halls,
+ * Taverns, Cafes, Indoor Depots, Clinics, workshops, and large halls up to 16x16) for
+ * missing wall/door perimeter holes and returns 1-4 real-cost wall/door patch cells.
+ */
+export function findBreachedColonyWallCells(s: GameState, radius: number): Cell[] | null {
+  const idx = getColonyIndex(s);
+  const isWallOrDoor = (t?: Tile) =>
+    t?.structure?.type === 'wood_wall' || t?.structure?.type === 'stone_wall' || t?.structure?.type === 'door';
+  const isBuildableGap = (t?: Tile): t is Tile =>
+    Boolean(
+      t &&
+        !t.structure &&
+        !t.blueprint &&
+        !t.fire &&
+        t.terrain !== 'water' &&
+        t.natural === 'none' &&
+        t.designation === 'none' &&
+        t.zone === 'none' &&
+        withinArea(s, t, radius) &&
+        !s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === t.x && Math.floor(p.y) === t.y)
+    );
+  const isIndoorAnchor = (t?: Tile) => Boolean(t?.structure && INDOOR_WALL_BREACH_ANCHORS.has(t.structure.type));
+  const isIndoorHint = (t?: Tile) => Boolean(t && (paved(t) || isIndoorAnchor(t)));
+  const stoneUnitCost = STRUCTURES.stone_wall.cost.stone ?? 5;
+
+  // Pass 1: Ray-seeded wall-component perimeter scan around any unenclosed indoor anchor (up to 16x16 halls).
+  const exposedAnchors: Tile[] = [];
+  for (const type of INDOOR_WALL_BREACH_ANCHORS) {
+    const tiles = idx.structureTiles[type];
+    if (!tiles) continue;
+    for (const t of tiles) {
+      if (!isTileEnclosed(s, t.x, t.y)) exposedAnchors.push(t);
+    }
+  }
+
+  const seenBoxes = new Set<string>();
+  const rayDirs: ReadonlyArray<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  for (const anchor of exposedAnchors) {
+    const seedWalls: Tile[] = [];
+    for (const [dx, dy] of rayDirs) {
+      for (let step = 1; step <= 12; step++) {
+        const t = s.tiles[anchor.y + dy * step]?.[anchor.x + dx * step];
+        if (!t) break;
+        if (isWallOrDoor(t)) {
+          seedWalls.push(t);
+          break;
+        }
+      }
+    }
+    if (seedWalls.length < 3) continue;
+
+    // Trace the connected wall/door perimeter component belonging to this room.
+    const visited = new Set<number>();
+    const queue: Tile[] = [];
+    const wallTiles: Tile[] = [];
+    for (const sw of seedWalls) {
+      const k = sw.y * s.width + sw.x;
+      if (visited.has(k)) continue;
+      visited.add(k);
+      queue.push(sw);
+    }
+    while (queue.length > 0 && wallTiles.length < 96) {
+      const cur = queue.shift()!;
+      wallTiles.push(cur);
+      for (const [dx, dy] of rayDirs) {
+        const nx = cur.x + dx;
+        const ny = cur.y + dy;
+        if (Math.abs(nx - anchor.x) > 14 || Math.abs(ny - anchor.y) > 14) continue;
+        const nt = s.tiles[ny]?.[nx];
+        if (!nt || !isWallOrDoor(nt)) continue;
+        const nk = ny * s.width + nx;
+        if (visited.has(nk)) continue;
+        visited.add(nk);
+        queue.push(nt);
+      }
+    }
+    if (wallTiles.length < 8) continue;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let stoneCount = 0;
+    let woodCount = 0;
+    let hasDoor = false;
+    for (const wt of wallTiles) {
+      if (wt.x < minX) minX = wt.x;
+      if (wt.x > maxX) maxX = wt.x;
+      if (wt.y < minY) minY = wt.y;
+      if (wt.y > maxY) maxY = wt.y;
+      if (wt.structure?.type === 'stone_wall') stoneCount++;
+      else if (wt.structure?.type === 'wood_wall') woodCount++;
+      else if (wt.structure?.type === 'door') hasDoor = true;
+    }
+
+    const w = maxX - minX + 1;
+    const h = maxY - minY + 1;
+    if (w < 4 || h < 4 || w > 16 || h > 16) continue;
+    if ((w - 2) * (h - 2) < 4) continue;
+    if (!(anchor.x > minX && anchor.x < maxX && anchor.y > minY && anchor.y < maxY)) continue;
+
+    const boxKey = `${minX},${minY},${maxX},${maxY}`;
+    if (seenBoxes.has(boxKey)) continue;
+    seenBoxes.add(boxKey);
+
+    const gaps: Tile[] = [];
+    let intactPerimeter = 0;
+    let perimeterTotal = 0;
+    let blockedGap = false;
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const onEdge = x === minX || x === maxX || y === minY || y === maxY;
+        if (!onEdge) continue;
+        perimeterTotal++;
+        const t = s.tiles[y]?.[x];
+        if (!t) {
+          blockedGap = true;
+          break;
+        }
+        if (isWallOrDoor(t)) {
+          intactPerimeter++;
+          continue;
+        }
+        if (!isBuildableGap(t)) {
+          blockedGap = true;
+          break;
+        }
+        gaps.push(t);
+      }
+      if (blockedGap) break;
+    }
+    if (
+      blockedGap ||
+      gaps.length === 0 ||
+      gaps.length > 4 ||
+      intactPerimeter < perimeterTotal - 4 ||
+      intactPerimeter / Math.max(1, perimeterTotal) < 0.75
+    ) {
+      continue;
+    }
+
+    const wallType: StructureType =
+      stoneCount >= woodCount && stoneCount > 0 && s.resources.stone >= gaps.length * stoneUnitCost
+        ? 'stone_wall'
+        : 'wood_wall';
+    let doorGap: Tile | undefined;
+    if (!hasDoor) {
+      doorGap =
+        gaps.find((g) => g.y === maxY && g.x > minX && g.x < maxX) ??
+        gaps.find(
+          (g) =>
+            !(g.x === minX && g.y === minY) &&
+            !(g.x === maxX && g.y === minY) &&
+            !(g.x === minX && g.y === maxY) &&
+            !(g.x === maxX && g.y === maxY)
+        ) ??
+        gaps[0];
+    }
+    return gaps.map((g) => ({
+      x: g.x,
+      y: g.y,
+      structure: g === doorGap ? ('door' as const) : wallType,
+    }));
+  }
+
   return null;
 }
 
@@ -2520,6 +2748,191 @@ function findCivicBuildSite(
 }
 
 /**
+ * Finds the nearest reachable untapped Steam Geyser tile for a Geothermal Generator.
+ * Prefers geysers inside the work radius, then allows up to 22 tiles from camp so
+ * map-center geysers at radius 9..17 remain tappable even when camp is slightly offset.
+ */
+function findUntappedSteamGeyserSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number },
+  vetoedKeys: ReadonlySet<string>
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const maxReachR = Math.max(radius, 22);
+  const candidates: Array<{ x: number; y: number; inRadius: number; dist: number }> = [];
+
+  for (const g of getSteamGeysers(s)) {
+    const key = `geothermal_${g.x}_${g.y}`;
+    if (vetoedKeys.has(key)) continue;
+    const t = s.tiles[g.y]?.[g.x];
+    if (
+      !t ||
+      t.structure ||
+      t.blueprint ||
+      t.fire ||
+      t.terrain === 'water' ||
+      t.natural === 'rock' ||
+      t.natural === 'steel_ore' ||
+      t.designation !== 'none' ||
+      t.zone !== 'none' ||
+      t.zonePolicy
+    ) {
+      continue;
+    }
+    const dist = Math.hypot(g.x - home.x, g.y - home.y);
+    if (dist > maxReachR) continue;
+    if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === g.x && Math.floor(p.y) === g.y)) {
+      continue;
+    }
+    candidates.push({
+      x: g.x,
+      y: g.y,
+      inRadius: withinArea(s, g, radius) ? 0 : 1,
+      dist,
+    });
+  }
+
+  candidates.sort((a, b) => a.inRadius - b.inRadius || a.dist - b.dist || a.y - b.y || a.x - b.x);
+  for (const c of candidates) {
+    if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds an accessible exterior tile with `getWindTurbineOutput(s, x, y).clearancePct >= 70`,
+ * avoiding Steam Geysers, enclosed rooms, doors, tables, and other turbines' 6x3 wind zones.
+ */
+function findHighClearanceWindSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const maxR = Math.min(radius, 18);
+  const existingTurbines = idx.structureTiles.wind_turbine ?? [];
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+
+  for (let y = Math.max(2, home.y - maxR); y <= Math.min(s.height - 3, home.y + maxR); y++) {
+    for (let x = Math.max(3, home.x - maxR); x <= Math.min(s.width - 4, home.x + maxR); x++) {
+      const dist = Math.hypot(x - home.x, y - home.y);
+      if (dist < 3.0 || dist > maxR) continue;
+      const t = s.tiles[y]?.[x];
+      if (
+        !t ||
+        !free(t) ||
+        t.terrain === 'rich_soil' ||
+        isTileEnclosed(s, x, y) ||
+        !withinArea(s, t, radius) ||
+        isSteamGeyserTile(s, x, y)
+      ) {
+        continue;
+      }
+      if (s.autonomy?.projects.some((p) => p.site?.x === x && p.site.y === y)) continue;
+      if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+      if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+      if (
+        offsets.some(([dx, dy]) => {
+          const n = s.tiles[y + dy]?.[x + dx];
+          return (
+            n?.structure?.type === 'door' ||
+            n?.structure?.type === 'table' ||
+            n?.blueprint?.structure === 'door'
+          );
+        })
+      ) {
+        continue;
+      }
+      const windOut = getWindTurbineOutput(s, x, y);
+      if (windOut.clearancePct < 70) continue;
+      const overlapsOtherTurbine = existingTurbines.some(
+        (wt) => Math.abs(wt.x - x) <= 3 && Math.abs(wt.y - y) <= 1
+      );
+      const score =
+        -windOut.clearancePct * 2 +
+        (overlapsOtherTurbine ? 40 : 0) +
+        Math.abs(dist - 7) * 0.4;
+      candidates.push({ x, y, score });
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const pt of candidates.slice(0, 24)) {
+    if (validSite(s, 'desk', pt, radius) && canColonyReach(s, builder.x, builder.y, pt.x, pt.y, true)) {
+      return { x: pt.x, y: pt.y };
+    }
+  }
+  for (const pt of candidates.slice(0, 12)) {
+    if (canColonyReach(s, builder.x, builder.y, pt.x, pt.y, true)) {
+      return { x: pt.x, y: pt.y };
+    }
+  }
+  return null;
+}
+
+/** Finds an accessible civic build site for a fuel generator that never occupies a Steam Geyser. */
+function findNonGeyserCivicSite(
+  s: GameState,
+  structure: StructureType,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const primary = findCivicBuildSite(s, structure, radius, builder);
+  if (primary && !isSteamGeyserTile(s, primary.x, primary.y)) {
+    return primary;
+  }
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const maxR = Math.min(radius, 12);
+  const extras: Array<{ x: number; y: number; score: number }> = [];
+  for (let y = Math.max(2, home.y - maxR); y <= Math.min(s.height - 3, home.y + maxR); y++) {
+    for (let x = Math.max(2, home.x - maxR); x <= Math.min(s.width - 3, home.x + maxR); x++) {
+      const dist = Math.hypot(x - home.x, y - home.y);
+      if (dist < 2.2 || dist > maxR) continue;
+      const t = s.tiles[y]?.[x];
+      if (
+        !t ||
+        !free(t) ||
+        t.terrain === 'rich_soil' ||
+        isTileEnclosed(s, x, y) ||
+        !withinArea(s, t, radius) ||
+        isSteamGeyserTile(s, x, y)
+      ) {
+        continue;
+      }
+      if (s.autonomy?.projects.some((p) => p.site?.x === x && p.site.y === y)) continue;
+      if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+      if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+      if (
+        offsets.some(([dx, dy]) => {
+          const n = s.tiles[y + dy]?.[x + dx];
+          return (
+            n?.structure?.type === 'door' ||
+            n?.structure?.type === 'table' ||
+            n?.blueprint?.structure === 'door'
+          );
+        })
+      ) {
+        continue;
+      }
+      extras.push({ x, y, score: dist });
+    }
+  }
+  extras.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const pt of extras.slice(0, 24)) {
+    if (validSite(s, 'desk', pt, radius) && canColonyReach(s, builder.x, builder.y, pt.x, pt.y, true)) {
+      return { x: pt.x, y: pt.y };
+    }
+  }
+  return null;
+}
+
+/**
  * Pure multi-phase civilization evaluator (Camp -> Homestead -> Town -> Frontier Power).
  * Inspects real structures, rooms, power grid, defenses, and biome climate readiness.
  */
@@ -2828,12 +3241,20 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const ledger = getCivLedger(s);
   const idx = getColonyIndex(s);
   const pol = s.autonomy.policy;
+  const hostilesPresent =
+    !!s.defense ||
+    !!s.pendingRaidNegotiation ||
+    !!idx.fireTiles.length ||
+    s.pawns.some(
+      (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && (p.faction === 'raider' || p.faction === 'animal')
+    );
 
-  // 1. Track any active civ-* build order (detect completion or player cancellation).
+  // 1. Track any active civ-* build order (detect completion, player cancellation, or stale deadlock).
   if (ledger.active) {
     const order = ledger.active;
     let done = 0;
     let pending = 0;
+    let blueprintProgressSum = 0;
     for (const cell of order.orders) {
       const t = s.tiles[cell.y]?.[cell.x];
       if (!t) continue;
@@ -2842,7 +3263,10 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           ? paved(t)
           : t.structure?.type === cell.structure;
       if (built) done++;
-      else if (t.blueprint?.projectId === order.id && t.blueprint.structure === cell.structure) pending++;
+      else if (t.blueprint?.projectId === order.id && t.blueprint.structure === cell.structure) {
+        pending++;
+        blueprintProgressSum += t.blueprint.progress ?? 0;
+      }
     }
     if (done === order.orders.length) {
       ledger.completedKeys.add(order.key);
@@ -2873,23 +3297,71 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       return true;
     }
     if (done + pending < order.orders.length) {
-      // Player cancelled or altered blueprint -> honor takeover and veto key!
-      ledger.vetoedKeys.add(order.key);
+      const isBreachRepair = order.key.startsWith('breach-');
+      if (!hostilesPresent && !idx.fireTiles.length) {
+        if (isBreachRepair) {
+          // Never permanently veto breach repairs; only pause briefly after calm player cancellation.
+          ledger.breachCooldownUntil.set(order.key, s.gameTime + 60);
+        } else if (s.gameTime - order.createdAt > 1.5) {
+          // Player cancelled or altered blueprint during calm conditions -> honor takeover and veto key!
+          ledger.vetoedKeys.add(order.key);
+        }
+      }
       ledger.active = null;
       return false;
+    }
+    // Anti-stall stale blueprint unblocker: if zero progress for >120s with no reachable builder (or >240s hard cap),
+    // cleanly cancel pending blueprints (refunding exact paid cost) and release ledger.active so architect never freezes!
+    const progressScore = done * 1000 + blueprintProgressSum;
+    if (order.lastProgressScore === undefined) {
+      order.lastProgressScore = progressScore;
+      order.lastProgressAt = progressScore > 0 ? s.gameTime : order.createdAt;
+    } else if (progressScore > order.lastProgressScore) {
+      order.lastProgressScore = progressScore;
+      order.lastProgressAt = s.gameTime;
+    }
+    const stalledFor = s.gameTime - (order.lastProgressAt ?? order.createdAt);
+    if (stalledFor > 120) {
+      const pendingCells = order.orders.filter((cell) => {
+        const t = s.tiles[cell.y]?.[cell.x];
+        return t?.blueprint?.projectId === order.id && t.blueprint.structure === cell.structure;
+      });
+      const activeBuilderWorking = s.pawns.some(
+        (p) =>
+          p.faction === 'colony' &&
+          !p.dead &&
+          !p.downed &&
+          isAtCamp(p) &&
+          p.job.type === 'build' &&
+          pendingCells.some((c) => c.x === p.job.targetX && c.y === p.job.targetY)
+      );
+      const hasReachableBuilder =
+        activeBuilderWorking ||
+        s.pawns.some(
+          (p) =>
+            p.faction === 'colony' &&
+            !p.dead &&
+            !p.downed &&
+            !p.drafted &&
+            isAtCamp(p) &&
+            p.roles.builder &&
+            p.priorities?.builder !== 0 &&
+            p.mentalBreakUntil <= s.gameTime &&
+            pendingCells.some((c) => canColonyReach(s, p.x, p.y, c.x, c.y, true))
+        );
+      if (!hasReachableBuilder || stalledFor > 240) {
+        for (const cell of pendingCells) {
+          applyToolAtTile(s, cell.x, cell.y, { category: 'orders', action: 'cancel' }, true);
+        }
+        ledger.active = null;
+        return false;
+      }
     }
     return false;
   }
 
   // 2. Emergency Breached Shelter Wall Repair (1-4 wall/door tiles around exposed beds).
   // Prevents raid wall breaches from zeroing shelteredBeds, stalling readiness, or wasting 139 wood on duplicate dorms!
-  const hostilesPresent =
-    !!s.defense ||
-    !!s.pendingRaidNegotiation ||
-    !!idx.fireTiles.length ||
-    s.pawns.some(
-      (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && (p.faction === 'raider' || p.faction === 'animal')
-    );
   if (
     !hostilesPresent &&
     idx.totalBeds - idx.shelteredBeds > 0 &&
@@ -2901,6 +3373,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const woodCost = patchCells.reduce((sum, c) => sum + (STRUCTURES[c.structure].cost.wood ?? 0), 0);
       const stoneCost = patchCells.reduce((sum, c) => sum + (STRUCTURES[c.structure].cost.stone ?? 0), 0);
       const patchKey = `breach-${patchCells[0].x}-${patchCells[0].y}`;
+      const cooldownUntil = ledger.breachCooldownUntil.get(patchKey) ?? 0;
       const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
       const builder = residents.find(
         (p) =>
@@ -2912,10 +3385,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           p.roles.builder &&
           p.priorities?.builder !== 0
       );
+      const hasWood = woodCost === 0 || s.resources.wood >= woodCost + Math.min(pol.reserve, 5);
       if (
         builder &&
+        s.gameTime >= cooldownUntil &&
         !ledger.vetoedKeys.has(patchKey) &&
-        s.resources.wood >= woodCost + Math.min(pol.reserve, 5) &&
+        hasWood &&
         s.resources.stone >= stoneCost
       ) {
         const orderId = `civ-breach-${++ledger.serial}`;
@@ -2934,7 +3409,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           plan: orderId,
           action: 'build',
           choice: 'Patch shelter wall',
-          text: `Patching ${placed.length} breached shelter wall tile${placed.length > 1 ? 's' : ''} (${woodCost} wood).`,
+          text: `Patching ${placed.length} breached shelter wall tile${placed.length > 1 ? 's' : ''} (${woodCost} wood${stoneCost > 0 ? `, ${stoneCost} stone` : ''}).`,
           why: 'Re-enclose existing beds before spending wood on a new dorm.',
           x: placed[0].x,
           y: placed[0].y,
@@ -2952,6 +3427,64 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
+  // 2b. Universal Breached-Building Wall Repair (Production Halls, Taverns, Cafes, Indoor Depots, Clinics & large halls).
+  if (!hostilesPresent && idx.blueprints.length === 0 && goalDelegated(s, 'dorm')) {
+    const patchCells = findBreachedColonyWallCells(s, pol.radius);
+    if (patchCells && patchCells.length > 0) {
+      const woodCost = patchCells.reduce((sum, c) => sum + (STRUCTURES[c.structure].cost.wood ?? 0), 0);
+      const stoneCost = patchCells.reduce((sum, c) => sum + (STRUCTURES[c.structure].cost.stone ?? 0), 0);
+      const patchKey = `breach-${patchCells[0].x}-${patchCells[0].y}`;
+      const cooldownUntil = ledger.breachCooldownUntil.get(patchKey) ?? 0;
+      const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+      const builder = residents.find(
+        (p) =>
+          availableForAssignment(s, p) &&
+          !p.drafted &&
+          p.hp >= 35 &&
+          p.bleeding <= 0.15 &&
+          p.mentalBreakUntil <= s.gameTime &&
+          p.roles.builder &&
+          p.priorities?.builder !== 0
+      );
+      const hasWood = woodCost === 0 || s.resources.wood >= woodCost + Math.min(pol.reserve, 5);
+      if (builder && s.gameTime >= cooldownUntil && hasWood && s.resources.stone >= stoneCost) {
+        const orderId = `civ-breach-wall-${++ledger.serial}`;
+        const placed: Cell[] = [];
+        for (const c of patchCells) {
+          if (!applyToolAtTile(s, c.x, c.y, { category: 'build', structure: c.structure }, true)) {
+            for (const prev of placed) applyToolAtTile(s, prev.x, prev.y, { category: 'orders', action: 'cancel' }, true);
+            return false;
+          }
+          s.tiles[c.y][c.x].blueprint!.projectId = orderId;
+          placed.push(c);
+        }
+        const costParts: string[] = [];
+        if (stoneCost > 0) costParts.push(`${stoneCost} stone`);
+        if (woodCost > 0) costParts.push(`${woodCost} wood`);
+        const decision = emitLiving(s, {
+          kind: 'decision',
+          actor: builder.id,
+          plan: orderId,
+          action: 'build',
+          choice: 'Patch breached building wall',
+          text: `Patching ${placed.length} breached building wall tile${placed.length > 1 ? 's' : ''}${costParts.length ? ` (${costParts.join(', ')})` : ''}.`,
+          why: 'Seal wall breaches across halls, workshops, taverns, clinics, and depots.',
+          x: placed[0].x,
+          y: placed[0].y,
+        });
+        ledger.active = {
+          id: orderId,
+          key: patchKey,
+          label: 'Building wall patch',
+          orders: placed,
+          decision,
+          createdAt: s.gameTime,
+        };
+        return true;
+      }
+    }
+  }
+
   // 3. Throttle discretionary Phase 2-4 Civilization Architect checks.
   if (s.gameTime < ledger.nextCheck) return false;
   ledger.nextCheck = s.gameTime + 2.5;
@@ -2960,6 +3493,51 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   const c = idx.structureCounts;
   const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+
+  // 3a. Autonomous Modular Starship Launch Ignition (Wave 30 Day 30+ Deadlock Fix):
+  // Once Day >= 14, Autopilot enabled, starship tech unlocked, all 5 connected ship systems complete,
+  // powered (+200W reactor load), safe camp, and food stocked (meal >= residents * 3), ignite launch!
+  if (
+    s.day >= 14 &&
+    handsFreeActive(s) &&
+    s.autopilot?.enabled === true &&
+    s.research.unlocked.starship &&
+    !s.shipLaunch?.active &&
+    !s.victory &&
+    !s.gameOver &&
+    !hostilesPresent &&
+    s.weather.type !== 'solar_flare' &&
+    goalDelegated(s, 'dorm') &&
+    residents.length >= 1 &&
+    s.resources.meal >= residents.length * 3
+  ) {
+    const checklist = getModularShipChecklist(s);
+    if (checklist.hullComplete) {
+      const pwr = getColonyPower(s);
+      const solarEstimate = s.hour >= 6 && s.hour <= 19 ? (c.solar_panel ?? 0) * 420 : 0;
+      const batterySupply = pwr.storedWh >= 60 ? (c.battery ?? 0) * 320 : 0;
+      const hasReactorPower =
+        pwr.powered && (pwr.generated >= pwr.demand + 200 || solarEstimate + batterySupply >= pwr.demand + 200);
+      if (hasReactorPower && startShipLaunch(s)) {
+        const actor = residents[0];
+        const rx = checklist.reactorTile?.x ?? Math.floor(actor.x);
+        const ry = checklist.reactorTile?.y ?? Math.floor(actor.y);
+        emitLiving(s, {
+          kind: 'decision',
+          actor: actor.id,
+          plan: `civ-ship-launch-${++ledger.serial}`,
+          action: 'build',
+          choice: 'Ignite Modular Starship',
+          text: 'All 5 modular starship systems verified & powered — igniting orbital launch sequence.',
+          why: 'Endgame colony is stocked, powered, and safe for autonomous starship launch.',
+          x: rx,
+          y: ry,
+        });
+        return true;
+      }
+    }
+  }
+
   if (
     residents.length < 2 ||
     idx.shelteredBeds < residents.length ||
@@ -3166,11 +3744,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     label: string,
     why: string,
     extraSteelShield = 0,
-    baseSteelReserve = steelReserve
+    baseSteelReserve = steelReserve,
+    requireWoodReserve = true
   ): boolean => {
     if (!site || ledger.vetoedKeys.has(key)) return false;
     const cost = STRUCTURES[structure].cost;
-    const needW = (cost.wood ?? 0) + woodReserve;
+    const needW = (cost.wood ?? 0) > 0 || requireWoodReserve ? (cost.wood ?? 0) + woodReserve : 0;
     const needS = (cost.steel ?? 0) > 0 ? (cost.steel ?? 0) + baseSteelReserve + extraSteelShield : 0;
     const needSt = cost.stone ?? 0;
     const needComp = cost.component ?? 0;
@@ -4008,6 +4587,120 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   if (hasCoreProduction && hasFirstSocialVenue && tryBuildIndoorSupplyDepot()) {
     return true;
+  }
+
+  // =========================================================================
+  // WAVE 29 — Autonomous Power Grid Scaling (Day 8+ ONLY, strict Day 1-7 isolation):
+  // After core Production Hall + Social Venues exist, with electricity unlocked,
+  // no active raid/solar flare, and tight grid headroom (netW < 180 or totalGeneratedW === 0):
+  // 1. Geothermal Generator on untapped Steam Geyser (steel >= 200, component >= 7)
+  // 2. High-clearance Wind Turbine (clearancePct >= 70, steel >= 95, component >= 3, max 2)
+  // 3. Chemfuel Generator (steel >= 80, component >= 3, chemfuel >= 12, max 1)
+  //    OR Wood-Fired Generator (wood >= 130, steel >= 80, component >= 3, max 1)
+  // All 100% real material costs, ZERO freebies!
+  // =========================================================================
+  if (
+    s.day >= 8 &&
+    s.research.unlocked.electricity &&
+    goalDelegated(s, 'solar_panel') &&
+    !hostilesPresent &&
+    s.weather.type !== 'solar_flare' &&
+    hasCoreProduction &&
+    (hasFirstSocialVenue || (c.game_hall ?? 0) > 0)
+  ) {
+    const powerBreakdown = getColonyPowerBreakdown(s);
+    if (powerBreakdown.netW < 180 || powerBreakdown.totalGeneratedW === 0) {
+      const comp = s.resources.component ?? 0;
+      const chem = s.resources.chemfuel ?? 0;
+
+      // 1. Geothermal Generator on an untapped Steam Geyser (3,600 W steady day & night)
+      if (s.resources.steel >= 200 && comp >= 7) {
+        const geyserSite = findUntappedSteamGeyserSite(s, pol.radius, builder, ledger.vetoedKeys);
+        if (
+          geyserSite &&
+          placeSingle(
+            `geothermal_${geyserSite.x}_${geyserSite.y}`,
+            'geothermal_generator',
+            geyserSite,
+            'Geothermal Generator',
+            'Power grid headroom is tight; tap an untapped Steam Geyser for steady 3,600W power.',
+            0,
+            20,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      // 2. High-clearance Wind Turbine (clearancePct >= 70, up to 2,300 W, max 2 auto wind turbines)
+      if ((c.wind_turbine ?? 0) < 2 && s.resources.steel >= 95 && comp >= 3) {
+        const windSite = findHighClearanceWindSite(s, pol.radius, builder);
+        if (
+          windSite &&
+          placeSingle(
+            `wind_turbine_${(c.wind_turbine ?? 0) + 1}`,
+            'wind_turbine',
+            windSite,
+            'Wind Turbine',
+            'Power grid headroom is tight; erect a high-clearance Wind Turbine on open ground.',
+            0,
+            15,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      // 3. Chemfuel Generator (max 1) OR Wood-Fired Generator (max 1)
+      if (
+        (c.chemfuel_generator ?? 0) < 1 &&
+        s.resources.steel >= 80 &&
+        comp >= 3 &&
+        chem >= 12
+      ) {
+        const chemSite = findNonGeyserCivicSite(s, 'chemfuel_generator', pol.radius, builder);
+        if (
+          chemSite &&
+          placeSingle(
+            'chemfuel_generator',
+            'chemfuel_generator',
+            chemSite,
+            'Chemfuel Generator',
+            'Power grid headroom is tight; install a 1,000W Chemfuel Generator backed by Chemfuel reserves.',
+            0,
+            15,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      if (
+        (c.wood_generator ?? 0) < 1 &&
+        s.resources.wood >= 130 &&
+        s.resources.steel >= 80 &&
+        comp >= 3
+      ) {
+        const woodSite = findNonGeyserCivicSite(s, 'wood_generator', pol.radius, builder);
+        if (
+          woodSite &&
+          placeSingle(
+            'wood_generator',
+            'wood_generator',
+            woodSite,
+            'Wood-Fired Generator',
+            'Power grid headroom is tight; install a 1,000W Wood-Fired Generator backed by timber reserves.',
+            0,
+            15
+          )
+        ) {
+          return true;
+        }
+      }
+    }
   }
 
   // =========================================================================

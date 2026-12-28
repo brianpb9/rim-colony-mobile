@@ -2,15 +2,17 @@ import { TeachingRequest } from './TeachingRequest';
 import { appliance } from '../game/ai/council';
 import { leadership, residents } from '../game/world/leadership';
 import { availableForAssignment } from '../game/character/journey';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Anchor,
   ArrowLeft,
+  BookOpen,
   Calendar,
   CheckCircle2,
   Circle,
   Clock,
+  Coins,
   Compass,
   Cpu,
   Crosshair,
@@ -19,6 +21,7 @@ import {
   Film,
   Flag,
   Flame,
+  Footprints,
   Globe2,
   HeartHandshake,
   Landmark,
@@ -34,12 +37,18 @@ import {
   Route,
   ScrollText,
   Send,
+  Shield,
   ShieldAlert,
   ShieldCheck,
+  Ship,
+  Skull,
   Sparkles,
   Stethoscope,
+  Swords,
+  Target,
   TrendingDown,
   TrendingUp,
+  Truck,
   Users,
   X,
 } from 'lucide-react';
@@ -65,6 +74,7 @@ import {
   ResourceType,
   SeasonType,
   SkillKey,
+  WeaponType,
   WorldNode,
 } from '../game/types';
 import {
@@ -156,11 +166,68 @@ import {
   type DiplomaticGiftResource,
   type WorldDiplomacyState,
 } from '../game/world/world';
+import {
+  createActiveWorldExpedition,
+  generateGrandWorldMap,
+  getWorldFactionById,
+  getWorldRegionById,
+  getWorldSettlementById,
+  stepGrandWorldTurn,
+  TREATY_STATUS_LABELS,
+  WORLD_ARCHETYPE_LABELS,
+  type ActiveWorldExpedition,
+  type GrandWorldMapState,
+  type WorldPower,
+  type WorldSettlement,
+} from '../game/systems/grandWorldMap';
+import {
+  createMapSwitchState,
+  enterTacticalAssaultMap,
+  MAX_COMPLETED_RAID_HISTORY,
+  MAX_STRIKE_FORCE_SIZE,
+  prepareOffensiveRaidParty,
+  RAID_TRAVEL_MODES,
+  RAID_WEAPON_STATS,
+  returnToHomeColonyFromAssault,
+  type AssaultExtractionResult,
+  type AssaultStrategy,
+  type CompactRaidHistoryEntry,
+  type MapSwitchState,
+  type OffensiveRaidParty,
+  type RaidPreparationRequirements,
+  type RaidProvisions,
+  type RaidTargetArchetype,
+  type RaidTravelMode,
+  type RaidWeaponId,
+  type StrikeForceMemberInput,
+  type TacticalAssaultState,
+  type TargetSettlementSpec,
+} from '../game/systems/offensiveRaidMap';
+import {
+  createInitialNorlandCourtCombatState,
+  hashNorlandSalt,
+  launchShadowOperation,
+  mixNorlandSeed,
+  SHADOW_OP_COSTS,
+  type KnowledgeBook,
+  type NorlandCourtCombatState,
+  type ShadowOpKind,
+  type ShadowOpResult,
+} from '../game/systems/norlandCourtCombat';
+import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
 import { RESOURCE_META, ResourceIcon } from './ResourceIcon';
 
-export type WorldTab = 'map' | 'factions' | 'politics' | 'geopolitics' | 'legacy';
+const LazyGrandWorldMapCanvas = lazy(() =>
+  import('./GrandWorldMapCanvas').then((m) => ({ default: m.GrandWorldMapCanvas }))
+);
+
+const LazyTacticalAssaultView = lazy(() =>
+  import('./TacticalAssaultView').then((m) => ({ default: m.TacticalAssaultView }))
+);
+
+export type WorldTab = 'atlas' | 'map' | 'factions' | 'politics' | 'geopolitics' | 'legacy';
 
 export interface WorldModalProps {
   state: GameState;
@@ -3146,9 +3213,1516 @@ export function buildFactionDiplomacyActionsViewModel(
   };
 }
 
+// ============================================================================
+// Wave 30: Grand Continental Atlas, Offensive Faction Raids & Norland Shadow Ops
+// ============================================================================
+
+export interface WorldAtlasPersistenceSlice {
+  version: 1;
+  world: GrandWorldMapState;
+  activeExpeditions: ActiveWorldExpedition[];
+  mapSwitch: MapSwitchState;
+  norlandCourt: NorlandCourtCombatState;
+  books: KnowledgeBook[];
+  bionicStash: string[];
+  appliedExtractionIds: string[];
+  shadowOpCount: number;
+  shadowOpSummaries: GrandAtlasShadowLogView[];
+  lastWorldSyncedDay: number;
+}
+
+type StateWithGrandAtlas = GameState & {
+  grandWorldAtlas?: WorldAtlasPersistenceSlice;
+};
+
+export interface GrandAtlasRaiderView {
+  id: string;
+  name: string;
+  hp: number;
+  maxHp: number;
+  shootingSkill: number;
+  meleeSkill: number;
+  medicalSkill: number;
+  weaponLabel: string;
+  raidWeaponId: RaidWeaponId;
+  armorPct: number;
+}
+
+export interface GrandAtlasRivalSettlementView {
+  id: string;
+  name: string;
+  factionId: string;
+  factionName: string;
+  clanName: string;
+  archetype: RaidTargetArchetype;
+  archetypeLabel: string;
+  regionId: string;
+  regionName: string;
+  x: number;
+  y: number;
+  distanceTiles: number;
+  defenseRating: number;
+  wealthTier: 1 | 2 | 3 | 4;
+  prosperity: number;
+  hasPortAccess: boolean;
+  hasRoadAccess: boolean;
+  razed: boolean;
+  conquered: boolean;
+  playerStanding: number;
+  signedStanding: string;
+  treatyLabel: string;
+  rulerLabel: string;
+  heirLabel: string;
+  canRaid: boolean;
+  disabledReason: string | null;
+}
+
+export interface GrandAtlasRaidReadinessView {
+  canLaunch: boolean;
+  travelMode: RaidTravelMode;
+  travelModeLabel: string;
+  minMeals: number;
+  minMedicine: number;
+  minChemfuel: number;
+  oneWayDays: number;
+  roundTripDays: number;
+  netLootCarryKg: number;
+  errors: string[];
+  firstError: string | null;
+}
+
+export interface GrandAtlasShadowTargetView {
+  factionId: string;
+  factionName: string;
+  clanName: string;
+  archetypeLabel: string;
+  rulerName: string;
+  rulerTitle: string;
+  heirName: string;
+  heirTitle: string;
+  playerStanding: number;
+  signedStanding: string;
+  treatyLabel: string;
+}
+
+export interface GrandAtlasShadowOpOptionView {
+  kind: ShadowOpKind;
+  label: string;
+  description: string;
+  costSilver: number;
+  canAfford: boolean;
+  canExecute: boolean;
+  disabledReason: string | null;
+  successChancePct: number;
+  detectionChancePct: number;
+}
+
+export interface GrandAtlasShadowLogView {
+  id: string;
+  day: number;
+  label: string;
+  targetName: string;
+  succeeded: boolean;
+  detected: boolean;
+  silverSpent: number;
+  summary: string;
+}
+
+export interface GrandAtlasUiViewModel {
+  seed: number;
+  worldDay: number;
+  world: GrandWorldMapState;
+  regionCount: number;
+  powerCount: number;
+  activeExpeditions: ActiveWorldExpedition[];
+  activeAssault: TacticalAssaultState | null;
+  completedRaidsCount: number;
+  recentRaidHistory: CompactRaidHistoryEntry[];
+  availableMeals: number;
+  availableMedicine: number;
+  availableChemfuel: number;
+  availableSilver: number;
+  availableSteel: number;
+  availableComponents: number;
+  eligibleRaiders: GrandAtlasRaiderView[];
+  selectedSquadIds: string[];
+  rivalSettlements: GrandAtlasRivalSettlementView[];
+  selectedSettlement: GrandAtlasRivalSettlementView | null;
+  selectedRegionId: string;
+  raidTravelMode: RaidTravelMode;
+  raidReadiness: GrandAtlasRaidReadinessView;
+  shadowOps: {
+    availableSilver: number;
+    bestAgentName: string;
+    bestAgentSkill: number;
+    targets: GrandAtlasShadowTargetView[];
+    selectedTarget: GrandAtlasShadowTargetView | null;
+    operations: GrandAtlasShadowOpOptionView[];
+    stolenBooks: Array<{ id: string; title: string; copies: number }>;
+    bionicStashCount: number;
+    recentLogs: GrandAtlasShadowLogView[];
+  };
+  campaignEnded: boolean;
+}
+
+export interface BuildGrandAtlasOptions {
+  selectedRegionId?: string | null;
+  selectedSettlementId?: string | null;
+  selectedSquadIds?: readonly string[];
+  travelMode?: RaidTravelMode;
+  shadowTargetFactionId?: string | null;
+}
+
+export interface GrandWorldExpeditionDispatchResult {
+  ok: boolean;
+  message: string;
+  fuelSpent: number;
+  expedition?: ActiveWorldExpedition;
+}
+
+export interface LaunchOffensiveRaidParams {
+  settlementId: string;
+  partyIds: readonly string[];
+  travelMode: RaidTravelMode;
+  provisions?: Partial<RaidProvisions>;
+  initialStrategy?: AssaultStrategy;
+}
+
+export interface LaunchOffensiveRaidActionResult {
+  ok: boolean;
+  message: string;
+  reason?: string;
+  errors: string[];
+  requirements?: RaidPreparationRequirements;
+  party?: OffensiveRaidParty;
+  assault?: TacticalAssaultState;
+  mapSwitch?: MapSwitchState;
+  debited?: RaidProvisions;
+}
+
+export interface ApplyAssaultExtractionActionResult {
+  ok: boolean;
+  applied: boolean;
+  alreadyApplied?: boolean;
+  summary: string;
+  totals: {
+    silver: number;
+    steel: number;
+    wood: number;
+    stone: number;
+    meal: number;
+    medicine: number;
+    component: number;
+    chemfuel: number;
+    weaponsCount: number;
+    booksCount: number;
+    bionicsCount: number;
+    captivesCount: number;
+  };
+  diplomaticStandingAfter: number | null;
+}
+
+export interface ShadowOpActionResult {
+  ok: boolean;
+  cleanSummary: string;
+  silverSpent: number;
+  silverAfter: number;
+  targetStandingAfter: number | null;
+  result?: ShadowOpResult;
+}
+
+export const RAID_TRAVEL_MODE_ORDER: readonly RaidTravelMode[] = [
+  'foot_caravan',
+  'horse_cavalry',
+  'river_longship',
+  'steam_rover',
+  'transport_pod',
+];
+
+export const SHADOW_OP_META: Record<
+  ShadowOpKind,
+  { label: string; shortLabel: string; description: string }
+> = {
+  assassinate_ruler: {
+    label: 'Assassinate Ruler',
+    shortLabel: 'Assassinate Ruler',
+    description: 'Hire frontier cutthroats to eliminate the rival ruler and force a succession crisis.',
+  },
+  abduct_heir: {
+    label: 'Abduct Heir',
+    shortLabel: 'Abduct Heir',
+    description: 'Infiltrate the rival court to seize their dynastic heir as high-leverage ransom.',
+  },
+  heist_treasury_books: {
+    label: 'Heist Treasury & Books',
+    shortLabel: 'Heist Vault & Books',
+    description: 'Slip agents into the stronghold treasury to steal Silver and rare Knowledge Books.',
+  },
+};
+
+const RAID_WEAPON_TO_STASH_MAP: Record<RaidWeaponId, WeaponType | null> = {
+  fists: null,
+  club: 'club',
+  mace: 'club',
+  battle_axe: 'club',
+  knife: 'knife',
+  sword: 'knife',
+  spear: 'knife',
+  bow: 'bow',
+  crossbow: 'bow',
+  pistol: 'pistol',
+  smg: 'smg',
+  rifle: 'rifle',
+  charge_rifle: 'charge_rifle',
+};
+
+const NEW_HEIR_NAMES = [
+  'Rowan',
+  'Freya',
+  'Caspian',
+  'Astrid',
+  'Alden',
+  'Sigrid',
+  'Maren',
+  'Torin',
+] as const;
+
+function safeAtlasInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+}
+
+function resolveGrandAtlasSeed(state: GameState): number {
+  if (typeof state.mapSeed === 'number' && Number.isFinite(state.mapSeed) && state.mapSeed !== 0) {
+    return Math.abs(Math.trunc(state.mapSeed));
+  }
+  const name = typeof state.colonyName === 'string' && state.colonyName.trim() ? state.colonyName.trim() : 'Drift-7 Colony';
+  return (hashNorlandSalt(`grand-atlas:${name}`) % 899999) + 100000;
+}
+
+function computePawnArmorPctForRaid(pawn: Pawn): number {
+  let pct = 10;
+  if (pawn.hasArmor) pct += 35;
+  if (pawn.helmet?.kind === 'flak_helmet') pct += 18;
+  else if (pawn.helmet?.kind === 'steel_helmet') pct += 12;
+  else if (pawn.helmet?.kind === 'cloth_hood') pct += 4;
+  if (pawn.hasBionic) pct += 8;
+  return Math.min(75, Math.max(0, Math.round(pct)));
+}
+
+function mapPawnToRaidWeapon(weapon: WeaponType | undefined): RaidWeaponId {
+  if (weapon && weapon in RAID_WEAPON_STATS) {
+    return weapon as RaidWeaponId;
+  }
+  return 'rifle';
+}
+
+function formatRaidWeaponLabel(weaponId: RaidWeaponId): string {
+  return RAID_WEAPON_STATS[weaponId]?.label ?? 'Frontier Rifle';
+}
+
+function computeBestShadowAgent(pawns: readonly Pawn[]): { name: string; skill: number } {
+  const living = pawns.filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed);
+  if (living.length === 0) {
+    return { name: 'Hired Cutthroat', skill: 6 };
+  }
+  let best = living[0];
+  let bestSkill = 4;
+  for (const p of living) {
+    const intellect = typeof p.skills?.intellectual === 'number' ? p.skills.intellectual : 4;
+    const socialScore = typeof p.social === 'number' ? p.social / 8 : 5;
+    const melee = typeof p.skills?.melee === 'number' ? p.skills.melee * 0.75 : 3;
+    const candidate = Math.max(1, Math.min(20, Math.round(Math.max(intellect, socialScore, melee))));
+    if (candidate > bestSkill) {
+      bestSkill = candidate;
+      best = p;
+    }
+  }
+  return { name: best.name || 'Colony Envoy', skill: bestSkill };
+}
+
+function computeSettlementDistanceFromHome(
+  world: GrandWorldMapState,
+  settlement: WorldSettlement
+): number {
+  const home = world.settlements.find((s) => s.isPlayerHome) ?? {
+    x: world.homeColonyCoord.x,
+    y: world.homeColonyCoord.y,
+  };
+  return Math.max(1, Math.abs(settlement.x - home.x) + Math.abs(settlement.y - home.y));
+}
+
+function computeWealthTierFromProsperity(prosperity: number): 1 | 2 | 3 | 4 {
+  if (prosperity >= 82) return 4;
+  if (prosperity >= 66) return 3;
+  if (prosperity >= 48) return 2;
+  return 1;
+}
+
+function toTargetSettlementSpec(
+  world: GrandWorldMapState,
+  settlement: WorldSettlement,
+  power: WorldPower | undefined
+): TargetSettlementSpec {
+  const archetype: RaidTargetArchetype =
+    settlement.archetype === 'player_colony' ? 'feudal_kingdom' : settlement.archetype;
+  return {
+    id: settlement.id,
+    name: settlement.name,
+    factionId: settlement.factionId,
+    factionName: power?.name ?? 'Frontier Power',
+    archetype,
+    x: settlement.x,
+    y: settlement.y,
+    distanceTiles: computeSettlementDistanceFromHome(world, settlement),
+    defenseRating: Math.max(15, Math.min(95, Math.round(settlement.garrisonStrength))),
+    wealthTier: computeWealthTierFromProsperity(settlement.prosperity),
+    hasWaterAccess: settlement.hasPortAccess,
+    isPlayerHome: settlement.isPlayerHome,
+    alreadyRazed: settlement.razed,
+    alreadyConquered: !settlement.isPlayerHome && settlement.factionId === 'player_colony',
+    goodwill: power?.playerStanding ?? 0,
+  };
+}
+
+function buildStrikeRosterFromState(pawns: readonly Pawn[]): StrikeForceMemberInput[] {
+  return pawns
+    .filter((p) => p && p.faction === 'colony')
+    .map((p) => ({
+      id: p.id,
+      name: p.name || 'Colonist',
+      hp: typeof p.hp === 'number' && Number.isFinite(p.hp) ? p.hp : 100,
+      maxHp: typeof p.maxHp === 'number' && Number.isFinite(p.maxHp) && p.maxHp > 0 ? p.maxHp : 100,
+      downed: Boolean(p.downed),
+      dead: Boolean(p.dead),
+      shootingSkill: typeof p.skills?.shooting === 'number' ? p.skills.shooting : 5,
+      meleeSkill: typeof p.skills?.melee === 'number' ? p.skills.melee : 5,
+      medicalSkill: typeof p.skills?.medical === 'number' ? p.skills.medical : 4,
+      weapon: mapPawnToRaidWeapon(p.weapon),
+      armorPct: computePawnArmorPctForRaid(p),
+      shieldBeltHp: p.hasBionic ? 20 : 0,
+      carryCapacityKg: p.hasBionic ? 50 : 35,
+      alreadyAway: Boolean(p.awayOnExpeditionId),
+    }));
+}
+
+function recordGrandAtlasChronicle(
+  state: GameState,
+  world: GrandWorldMapState | null,
+  title: string,
+  detail: string,
+  severity: 'info' | 'good' | 'warn' | 'danger',
+  actorFactionIds: string[] = ['player_colony'],
+  regionId: string | null = null
+): void {
+  const day = safeAtlasInt(state.day, 1);
+  const hour = typeof state.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 12;
+  const hh = String(Math.floor(hour) % 24).padStart(2, '0');
+  const mm = String(Math.floor((hour % 1) * 60)).padStart(2, '0');
+
+  if (!Array.isArray(state.eventHistory)) state.eventHistory = [];
+  const entryId = `atlas-${day}-${mixNorlandSeed(resolveGrandAtlasSeed(state), `${title}:${detail}:${state.eventHistory.length}`) % 99991}`;
+  state.eventHistory.unshift({
+    id: entryId,
+    day,
+    hour,
+    severity,
+    title,
+    detail,
+  });
+  if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  state.eventLog.unshift(`D${day} ${hh}:${mm} — ${title}: ${detail}`);
+  if (state.eventLog.length > 24) state.eventLog.length = 24;
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const newsLine = `Day ${day}: ${title} — ${detail}`;
+  if (state.worldNews[0] !== newsLine) {
+    state.worldNews.unshift(newsLine);
+    if (state.worldNews.length > 8) state.worldNews.length = 8;
+  }
+
+  if (world && Array.isArray(world.chronicle)) {
+    world.chronicle.push({
+      id: world.nextChronicleId++,
+      day: Math.max(world.currentDay, day),
+      kind: 'diplomacy_treaty',
+      headline: detail,
+      actorFactionIds,
+      regionId,
+    });
+    if (world.chronicle.length > 20) {
+      world.chronicle.splice(0, world.chronicle.length - 20);
+    }
+  }
+}
+
+export function ensureGrandWorldAtlasState(state: GameState): WorldAtlasPersistenceSlice {
+  const s = state as StateWithGrandAtlas;
+  const seed = resolveGrandAtlasSeed(state);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  if (!s.grandWorldAtlas || s.grandWorldAtlas.version !== 1 || !s.grandWorldAtlas.world) {
+    const world = generateGrandWorldMap(seed);
+    if (day > world.currentDay) {
+      stepGrandWorldTurn(world, day, seed);
+    }
+    s.grandWorldAtlas = {
+      version: 1,
+      world,
+      activeExpeditions: [],
+      mapSwitch: createMapSwitchState(),
+      norlandCourt: createInitialNorlandCourtCombatState(),
+      books: [],
+      bionicStash: [],
+      appliedExtractionIds: [],
+      shadowOpCount: 0,
+      shadowOpSummaries: [],
+      lastWorldSyncedDay: day,
+    };
+  } else if (day > s.grandWorldAtlas.lastWorldSyncedDay) {
+    stepGrandWorldTurn(s.grandWorldAtlas.world, day, seed);
+    s.grandWorldAtlas.lastWorldSyncedDay = day;
+  }
+  return s.grandWorldAtlas;
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Grand Continental Atlas,
+ * Offensive Faction Raids & Norland Shadow Ops tab inside WorldModal.
+ * Safe on fresh, sparse, legacy, and populated saves (deterministic, zero NaN).
+ */
+export function buildGrandAtlasUiViewModel(
+  state: GameState,
+  options: BuildGrandAtlasOptions = {}
+): GrandAtlasUiViewModel {
+  const s = (state ?? {}) as StateWithGrandAtlas;
+  const seed = resolveGrandAtlasSeed(s);
+  const day = Math.max(1, safeAtlasInt(s.day, 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+
+  const safeResources =
+    s.resources && typeof s.resources === 'object'
+      ? s.resources
+      : {
+          wood: 0,
+          steel: 0,
+          stone: 0,
+          raw_food: 0,
+          meal: 0,
+          medicine: 0,
+          silver: 0,
+          component: 0,
+          chemfuel: 0,
+        };
+  const availableMeals = safeAtlasInt(safeResources.meal);
+  const availableMedicine = safeAtlasInt(safeResources.medicine);
+  const availableChemfuel = safeAtlasInt(safeResources.chemfuel);
+  const availableSilver = safeAtlasInt(safeResources.silver);
+  const availableSteel = safeAtlasInt(safeResources.steel);
+  const availableComponents = safeAtlasInt(safeResources.component);
+
+  const safePawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const persisted = s.grandWorldAtlas?.version === 1 ? s.grandWorldAtlas : null;
+  const world: GrandWorldMapState = persisted?.world ?? generateGrandWorldMap(seed);
+  const activeExpeditions = persisted?.activeExpeditions ? [...persisted.activeExpeditions] : [];
+  const rawActiveAssault = persisted?.mapSwitch?.activeAssault ?? null;
+  const activeAssault =
+    rawActiveAssault && !rawActiveAssault.extracted && rawActiveAssault.status !== 'extracted'
+      ? rawActiveAssault
+      : null;
+  const recentRaidHistory = persisted?.mapSwitch?.completedRaidHistory
+    ? [...persisted.mapSwitch.completedRaidHistory]
+    : [];
+
+  const strikeRoster = buildStrikeRosterFromState(safePawns);
+  const eligibleRaiders: GrandAtlasRaiderView[] = strikeRoster
+    .filter((m) => !m.dead && !m.downed && !m.alreadyAway && m.hp >= (m.maxHp || 100) * 0.45)
+    .map((m) => {
+      const wid = m.weapon ?? 'rifle';
+      return {
+        id: m.id,
+        name: m.name,
+        hp: Math.round(m.hp),
+        maxHp: Math.round(m.maxHp),
+        shootingSkill: m.shootingSkill ?? 5,
+        meleeSkill: m.meleeSkill ?? 5,
+        medicalSkill: m.medicalSkill ?? 4,
+        weaponLabel: formatRaidWeaponLabel(wid),
+        raidWeaponId: wid,
+        armorPct: m.armorPct ?? 15,
+      };
+    });
+
+  const requestedSquad = Array.isArray(options.selectedSquadIds)
+    ? options.selectedSquadIds.filter((id) => eligibleRaiders.some((r) => r.id === id))
+    : [];
+  const selectedSquadIds =
+    requestedSquad.length > 0
+      ? requestedSquad.slice(0, MAX_STRIKE_FORCE_SIZE)
+      : eligibleRaiders.slice(0, Math.min(3, eligibleRaiders.length)).map((r) => r.id);
+
+  const rivalSettlements: GrandAtlasRivalSettlementView[] = world.settlements
+    .filter((st) => !st.isPlayerHome)
+    .map((st) => {
+      const power = getWorldFactionById(world, st.factionId);
+      const region = getWorldRegionById(world, st.regionId);
+      const conquered = st.factionId === 'player_colony';
+      const archetype: RaidTargetArchetype =
+        st.archetype === 'player_colony' ? 'feudal_kingdom' : st.archetype;
+      const standing = power ? Math.round(power.playerStanding) : 0;
+      let disabledReason: string | null = null;
+      if (campaignEnded) disabledReason = 'Colony campaign has ended.';
+      else if (st.razed) disabledReason = 'Settlement has already been razed.';
+      else if (conquered) disabledReason = 'Settlement is already under your banner.';
+
+      return {
+        id: st.id,
+        name: st.name,
+        factionId: st.factionId,
+        factionName: conquered ? s.colonyName || 'Home Colony' : power?.name ?? 'Frontier Power',
+        clanName: conquered ? 'Your Banner' : power?.clanName ?? 'Frontier Clan',
+        archetype,
+        archetypeLabel: WORLD_ARCHETYPE_LABELS[archetype] ?? 'Frontier Hold',
+        regionId: st.regionId,
+        regionName: region?.name ?? 'Frontier Region',
+        x: st.x,
+        y: st.y,
+        distanceTiles: computeSettlementDistanceFromHome(world, st),
+        defenseRating: Math.max(15, Math.min(95, Math.round(st.garrisonStrength))),
+        wealthTier: computeWealthTierFromProsperity(st.prosperity),
+        prosperity: Math.round(st.prosperity),
+        hasPortAccess: st.hasPortAccess,
+        hasRoadAccess: st.hasRoadAccess,
+        razed: st.razed,
+        conquered,
+        playerStanding: standing,
+        signedStanding: `${standing > 0 ? '+' : ''}${standing}`,
+        treatyLabel: conquered
+          ? 'Conquered'
+          : power
+            ? TREATY_STATUS_LABELS[power.playerTreaty] ?? 'Neutral'
+            : 'Neutral',
+        rulerLabel: power ? `${power.ruler.title} ${power.ruler.name}` : 'Local Commander',
+        heirLabel: power ? `${power.heir.title} ${power.heir.name}` : 'Unnamed Heir',
+        canRaid: disabledReason === null,
+        disabledReason,
+      };
+    });
+
+  const selectedSettlement =
+    (options.selectedSettlementId
+      ? rivalSettlements.find((st) => st.id === options.selectedSettlementId)
+      : undefined) ??
+    (options.selectedRegionId
+      ? rivalSettlements.find((st) => st.regionId === options.selectedRegionId && st.canRaid) ??
+        rivalSettlements.find((st) => st.regionId === options.selectedRegionId)
+      : undefined) ??
+    rivalSettlements.find((st) => st.canRaid) ??
+    rivalSettlements[0] ??
+    null;
+
+  const selectedRegionId =
+    options.selectedRegionId && world.regions.some((r) => r.id === options.selectedRegionId)
+      ? options.selectedRegionId
+      : selectedSettlement?.regionId ?? world.regions[0]?.id ?? '';
+
+  const raidTravelMode: RaidTravelMode =
+    options.travelMode && options.travelMode in RAID_TRAVEL_MODES
+      ? options.travelMode
+      : 'foot_caravan';
+  const modeSpec = RAID_TRAVEL_MODES[raidTravelMode];
+
+  let raidReadiness: GrandAtlasRaidReadinessView = {
+    canLaunch: false,
+    travelMode: raidTravelMode,
+    travelModeLabel: modeSpec.label,
+    minMeals: 4,
+    minMedicine: 1,
+    minChemfuel: 0,
+    oneWayDays: 1,
+    roundTripDays: 2.5,
+    netLootCarryKg: 0,
+    errors: ['Select a rival stronghold to raid.'],
+    firstError: 'Select a rival stronghold to raid.',
+  };
+
+  if (selectedSettlement) {
+    const rawSettlement = getWorldSettlementById(world, selectedSettlement.id);
+    const power = getWorldFactionById(world, selectedSettlement.factionId);
+    if (rawSettlement) {
+      const targetSpec = toTargetSettlementSpec(world, rawSettlement, power);
+      // First pass calculates minimum provision requirements purely (zero mutation).
+      const probe = prepareOffensiveRaidParty({
+        partyIds: selectedSquadIds,
+        roster: strikeRoster,
+        targetSettlement: targetSpec,
+        travelMode: raidTravelMode,
+        provisions: { meal: 0, medicine: 0, chemfuel: 0 },
+        colonyStockpile: { meal: availableMeals, medicine: availableMedicine, chemfuel: availableChemfuel },
+        currentDay: day,
+        seed,
+        mutateStockpile: false,
+      });
+      const req = probe.requirements;
+      const dryRun = prepareOffensiveRaidParty({
+        partyIds: selectedSquadIds,
+        roster: strikeRoster,
+        targetSettlement: targetSpec,
+        travelMode: raidTravelMode,
+        provisions: {
+          meal: req.minMeals,
+          medicine: req.minMedicine,
+          chemfuel: req.minChemfuel,
+        },
+        colonyStockpile: { meal: availableMeals, medicine: availableMedicine, chemfuel: availableChemfuel },
+        currentDay: day,
+        seed,
+        mutateStockpile: false,
+      });
+      const errors = [...dryRun.errors];
+      if (campaignEnded) {
+        errors.unshift('Colony campaign has ended.');
+      }
+      if (activeAssault) {
+        errors.unshift('Resolve or extract your active tactical assault first.');
+      }
+      raidReadiness = {
+        canLaunch: dryRun.ok && !campaignEnded && !activeAssault,
+        travelMode: raidTravelMode,
+        travelModeLabel: modeSpec.label,
+        minMeals: req.minMeals,
+        minMedicine: req.minMedicine,
+        minChemfuel: req.minChemfuel,
+        oneWayDays: req.oneWayDays,
+        roundTripDays: req.roundTripDays,
+        netLootCarryKg: req.netLootCarryKg,
+        errors,
+        firstError: errors[0] ?? null,
+      };
+    }
+  }
+
+  // Norland Shadow Ops view model (pure read-only odds preview)
+  const bestAgent = computeBestShadowAgent(safePawns);
+  const shadowTargets: GrandAtlasShadowTargetView[] = world.factions.map((p) => {
+    const st = Math.round(p.playerStanding);
+    return {
+      factionId: p.id,
+      factionName: p.name,
+      clanName: p.clanName,
+      archetypeLabel: WORLD_ARCHETYPE_LABELS[p.archetype] ?? p.archetypeLabel,
+      rulerName: p.ruler.name,
+      rulerTitle: p.ruler.title,
+      heirName: p.heir.name,
+      heirTitle: p.heir.title,
+      playerStanding: st,
+      signedStanding: `${st > 0 ? '+' : ''}${st}`,
+      treatyLabel: TREATY_STATUS_LABELS[p.playerTreaty] ?? 'Neutral',
+    };
+  });
+  const selectedShadowTarget =
+    (options.shadowTargetFactionId
+      ? shadowTargets.find((t) => t.factionId === options.shadowTargetFactionId)
+      : undefined) ??
+    (selectedSettlement
+      ? shadowTargets.find((t) => t.factionId === selectedSettlement.factionId)
+      : undefined) ??
+    shadowTargets[0] ??
+    null;
+
+  const shadowKinds: readonly ShadowOpKind[] = [
+    'assassinate_ruler',
+    'abduct_heir',
+    'heist_treasury_books',
+  ];
+  const shadowOperations: GrandAtlasShadowOpOptionView[] = shadowKinds.map((kind) => {
+    const costSilver = SHADOW_OP_COSTS[kind];
+    const meta = SHADOW_OP_META[kind];
+    // Pure preview using immutable numeric budget so zero state is mutated
+    const preview = launchShadowOperation(
+      kind,
+      selectedShadowTarget?.factionId ?? 'rival',
+      costSilver,
+      bestAgent.skill,
+      seed
+    );
+    const canAfford = availableSilver >= costSilver;
+    let disabledReason: string | null = null;
+    if (campaignEnded) disabledReason = 'Colony campaign has ended.';
+    else if (!selectedShadowTarget) disabledReason = 'No rival court available.';
+    else if (!canAfford) disabledReason = `Requires ${costSilver} Silver (have ${availableSilver}).`;
+
+    return {
+      kind,
+      label: meta.label,
+      description: meta.description,
+      costSilver,
+      canAfford,
+      canExecute: disabledReason === null,
+      disabledReason,
+      successChancePct: preview.successChancePct,
+      detectionChancePct: preview.detectionChancePct,
+    };
+  });
+
+  const stolenBooks = (persisted?.books ?? []).map((b) => ({
+    id: b.id,
+    title: b.title,
+    copies: b.copies,
+  }));
+
+  const recentLogs: GrandAtlasShadowLogView[] =
+    persisted?.shadowOpSummaries && persisted.shadowOpSummaries.length > 0
+      ? persisted.shadowOpSummaries.slice(-4).reverse()
+      : (persisted?.norlandCourt?.shadowOpLog ?? [])
+          .slice(-4)
+          .reverse()
+          .map((entry, idx) => {
+            const targetPower = getWorldFactionById(world, entry.targetFactionId);
+            const label = SHADOW_OP_META[entry.kind]?.label ?? 'Covert Operation';
+            const targetName = targetPower?.name ?? 'Rival Court';
+            const cost = SHADOW_OP_COSTS[entry.kind] ?? 50;
+            const statusText = entry.succeeded ? 'succeeded against' : 'failed against';
+            const traceText = entry.detected
+              ? `Operatives traced (${entry.diplomacyPenalty} Standing).`
+              : 'Cover held without trace.';
+            return {
+              id: `shadow-log-${entry.day}-${idx}`,
+              day: entry.day,
+              label,
+              targetName,
+              succeeded: entry.succeeded,
+              detected: entry.detected,
+              silverSpent: cost,
+              summary: `${label} (${cost} Silver) ${statusText} ${targetName}. ${traceText}`,
+            };
+          });
+
+  return {
+    seed,
+    worldDay: Math.max(world.currentDay, day),
+    world,
+    regionCount: world.regions.length,
+    powerCount: world.factions.length,
+    activeExpeditions,
+    activeAssault,
+    completedRaidsCount: recentRaidHistory.length,
+    recentRaidHistory,
+    availableMeals,
+    availableMedicine,
+    availableChemfuel,
+    availableSilver,
+    availableSteel,
+    availableComponents,
+    eligibleRaiders,
+    selectedSquadIds,
+    rivalSettlements,
+    selectedSettlement,
+    selectedRegionId,
+    raidTravelMode,
+    raidReadiness,
+    shadowOps: {
+      availableSilver,
+      bestAgentName: bestAgent.name,
+      bestAgentSkill: bestAgent.skill,
+      targets: shadowTargets,
+      selectedTarget: selectedShadowTarget,
+      operations: shadowOperations,
+      stolenBooks,
+      bionicStashCount: persisted?.bionicStash?.length ?? 0,
+      recentLogs,
+    },
+    campaignEnded,
+  };
+}
+
+/**
+ * Dispatches a multi-day continental expedition from the Grand World Map canvas,
+ * debiting real Chemfuel when required (zero freebies) and recording it on the map & Chronicle.
+ */
+export function dispatchGrandWorldExpeditionAction(
+  state: GameState,
+  plan: GrandWorldExpeditionPlanOption,
+  partyIds: readonly string[]
+): GrandWorldExpeditionDispatchResult {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot launch expeditions after the campaign has ended.', fuelSpent: 0 };
+  }
+  if (!plan.reachable) {
+    return {
+      ok: false,
+      message: plan.disabledReason ?? 'Selected continental route is currently unreachable.',
+      fuelSpent: 0,
+    };
+  }
+  const availableFuel = safeAtlasInt(state.resources?.chemfuel);
+  const fuelNeeded = Math.max(0, Math.ceil(plan.chemfuelCost));
+  if (availableFuel < fuelNeeded) {
+    return {
+      ok: false,
+      message: `Insufficient Chemfuel for ${plan.label}: needs ${fuelNeeded}, available ${availableFuel}.`,
+      fuelSpent: 0,
+    };
+  }
+
+  const atlas = ensureGrandWorldAtlasState(state);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const seed = mixNorlandSeed(atlas.world.seed, `exp:${day}:${atlas.activeExpeditions.length}:${plan.targetLabel}`);
+  const livingIds = (state.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+    .map((p) => p.id);
+  const validParty = partyIds.filter((id) => livingIds.includes(id));
+  const finalParty = validParty.length > 0 ? validParty : livingIds.slice(0, Math.min(2, livingIds.length));
+
+  if (fuelNeeded > 0) {
+    state.resources.chemfuel = availableFuel - fuelNeeded;
+  }
+
+  const exp = createActiveWorldExpedition(atlas.world, {
+    id: `grand-exp-${day}-${seed % 9973}`,
+    label: `${plan.shortLabel} to ${plan.targetLabel}`,
+    purpose: 'explore',
+    partyIds: finalParty,
+    from: atlas.world.homeColonyCoord,
+    to: plan.targetCoord,
+    mode: plan.mode,
+    departedDay: day,
+    availableChemfuel: Math.max(availableFuel, fuelNeeded),
+    seed,
+  });
+
+  atlas.activeExpeditions.push(exp);
+  if (atlas.activeExpeditions.length > 8) {
+    atlas.activeExpeditions.splice(0, atlas.activeExpeditions.length - 8);
+  }
+
+  const fuelNote = fuelNeeded > 0 ? ` (${fuelNeeded} Chemfuel spent)` : '';
+  const message = `Dispatched ${plan.label} expedition to ${plan.targetLabel} — ETA ${plan.travelDaysLabel}${fuelNote}.`;
+  recordGrandAtlasChronicle(state, atlas.world, 'Continental Expedition Launched', message, 'info');
+
+  return { ok: true, message, fuelSpent: fuelNeeded, expedition: exp };
+}
+
+/**
+ * Prepares a real Strike Force via `prepareOffensiveRaidParty` (atomic real Meal,
+ * Medicine & Chemfuel debits — zero freebies!) and switches into the playable 24x18
+ * Tactical Assault Map state.
+ */
+export function launchOffensiveRaidAction(
+  state: GameState,
+  params: LaunchOffensiveRaidParams
+): LaunchOffensiveRaidActionResult {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      message: 'Cannot launch an offensive raid after the campaign has ended.',
+      reason: 'Campaign has ended.',
+      errors: ['Campaign has ended.'],
+    };
+  }
+
+  const atlas = ensureGrandWorldAtlasState(state);
+  if (atlas.mapSwitch.activeAssault && !atlas.mapSwitch.activeAssault.extracted) {
+    return {
+      ok: false,
+      message: 'An offensive tactical assault is already in progress. Extract or complete it first.',
+      reason: 'Active assault already in progress.',
+      errors: ['Active assault already in progress.'],
+    };
+  }
+
+  const settlement = getWorldSettlementById(atlas.world, params.settlementId);
+  if (!settlement) {
+    return {
+      ok: false,
+      message: 'Target rival settlement was not found on the Grand Continental Atlas.',
+      reason: 'Target settlement not found.',
+      errors: ['Target settlement not found.'],
+    };
+  }
+
+  const power = getWorldFactionById(atlas.world, settlement.factionId);
+  const targetSpec = toTargetSettlementSpec(atlas.world, settlement, power);
+  const roster = buildStrikeRosterFromState(state.pawns ?? []);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const seed = mixNorlandSeed(
+    atlas.world.seed,
+    `raid:${settlement.id}:${day}:${atlas.mapSwitch.completedRaidHistory.length}`
+  );
+
+  // Determine exact required minimum provisions when caller omits explicit quantities
+  const probe = prepareOffensiveRaidParty({
+    partyIds: [...params.partyIds],
+    roster,
+    targetSettlement: targetSpec,
+    travelMode: params.travelMode,
+    provisions: { meal: 0, medicine: 0, chemfuel: 0 },
+    colonyStockpile: state.resources,
+    currentDay: day,
+    seed,
+    mutateStockpile: false,
+  });
+
+  const provisions: RaidProvisions = {
+    meal:
+      typeof params.provisions?.meal === 'number'
+        ? Math.floor(params.provisions.meal)
+        : probe.requirements.minMeals,
+    medicine:
+      typeof params.provisions?.medicine === 'number'
+        ? Math.floor(params.provisions.medicine)
+        : probe.requirements.minMedicine,
+    chemfuel:
+      typeof params.provisions?.chemfuel === 'number'
+        ? Math.floor(params.provisions.chemfuel)
+        : probe.requirements.minChemfuel,
+  };
+
+  // Real atomic Meal / Medicine / Chemfuel validation and deduction (zero freebies!)
+  const prep = prepareOffensiveRaidParty({
+    partyIds: [...params.partyIds],
+    roster,
+    targetSettlement: targetSpec,
+    travelMode: params.travelMode,
+    provisions,
+    colonyStockpile: state.resources,
+    currentDay: day,
+    seed,
+    mutateStockpile: true,
+  });
+
+  if (!prep.ok || !prep.party) {
+    const errMsg = prep.reason ?? prep.errors[0] ?? 'Strike force preparation failed.';
+    return {
+      ok: false,
+      message: errMsg,
+      reason: errMsg,
+      errors: prep.errors,
+      requirements: prep.requirements,
+    };
+  }
+
+  const entered = enterTacticalAssaultMap(atlas.mapSwitch, prep.party, {
+    initialStrategy: params.initialStrategy ?? 'frontal_assault',
+    currentDay: day,
+    pauseHomeColony: true,
+  });
+  if (!entered.ok || !entered.assault) {
+    // Refund debited provisions cleanly if map transition could not start
+    state.resources.meal = safeAtlasInt(state.resources.meal) + prep.party.provisionsDebited.meal;
+    state.resources.medicine =
+      safeAtlasInt(state.resources.medicine) + prep.party.provisionsDebited.medicine;
+    state.resources.chemfuel =
+      safeAtlasInt(state.resources.chemfuel) + prep.party.provisionsDebited.chemfuel;
+    const errMsg = entered.reason ?? 'Failed to deploy into the tactical assault map.';
+    return {
+      ok: false,
+      message: errMsg,
+      reason: errMsg,
+      errors: [errMsg],
+      requirements: prep.requirements,
+    };
+  }
+
+  atlas.mapSwitch = entered.state;
+  const modeLabel = RAID_TRAVEL_MODES[params.travelMode]?.label ?? 'Strike Force';
+  const deb = prep.party.provisionsDebited;
+  const fuelText = deb.chemfuel > 0 ? `, ${deb.chemfuel} Chemfuel` : '';
+  const message = `Strike force (${prep.party.members.length} raiders via ${modeLabel}) launched against ${settlement.name} (${deb.meal} Meals, ${deb.medicine} Medicine${fuelText} committed).`;
+  recordGrandAtlasChronicle(
+    state,
+    atlas.world,
+    'Offensive Raid Launched',
+    message,
+    'warn',
+    ['player_colony', settlement.factionId],
+    settlement.regionId
+  );
+
+  return {
+    ok: true,
+    message,
+    errors: [],
+    requirements: prep.requirements,
+    party: prep.party,
+    assault: entered.assault,
+    mapSwitch: entered.state,
+    debited: deb,
+  };
+}
+
+/**
+ * Applies real extracted loot (Silver, Steel, Wood, Stone, Meals, Medicine, Components,
+ * Chemfuel, Weapons, Knowledge Books, Bionics), unused returned provisions, striker casualties,
+ * diplomatic standing shifts, settlement conquest/razing, and Colony Chronicle records.
+ * Strictly guarded against double-application for the same assault ID.
+ */
+export function applyTacticalAssaultExtractionAction(
+  state: GameState,
+  extraction: AssaultExtractionResult,
+  assault?: TacticalAssaultState
+): ApplyAssaultExtractionActionResult {
+  const emptyTotals = {
+    silver: 0,
+    steel: 0,
+    wood: 0,
+    stone: 0,
+    meal: 0,
+    medicine: 0,
+    component: 0,
+    chemfuel: 0,
+    weaponsCount: 0,
+    booksCount: 0,
+    bionicsCount: 0,
+    captivesCount: 0,
+  };
+
+  if (!extraction || !extraction.ok) {
+    return {
+      ok: false,
+      applied: false,
+      summary: extraction?.reason ?? 'Extraction was not completed.',
+      totals: emptyTotals,
+      diplomaticStandingAfter: null,
+    };
+  }
+
+  const atlas = ensureGrandWorldAtlasState(state);
+  const assaultId =
+    assault?.id ??
+    atlas.mapSwitch.activeAssaultId ??
+    `extract-${extraction.settlementId}-${safeAtlasInt(state.day, 1)}`;
+
+  if (atlas.appliedExtractionIds.includes(assaultId)) {
+    const existingPower = getWorldFactionById(atlas.world, extraction.factionId);
+    return {
+      ok: true,
+      applied: false,
+      alreadyApplied: true,
+      summary: `Raid spoils from ${extraction.settlementName} were already logged in colony stores.`,
+      totals: emptyTotals,
+      diplomaticStandingAfter: existingPower ? Math.round(existingPower.playerStanding) : null,
+    };
+  }
+  atlas.appliedExtractionIds.push(assaultId);
+  if (atlas.appliedExtractionIds.length > 32) {
+    atlas.appliedExtractionIds.splice(0, atlas.appliedExtractionIds.length - 32);
+  }
+
+  // 1. Apply exact recovered loot + unused returned provisions to state.resources
+  const loot = extraction.recoveredLoot;
+  const unused = extraction.unusedProvisionsReturned;
+  const silverAdded = safeAtlasInt(loot.silver);
+  const steelAdded = safeAtlasInt(loot.steel);
+  const woodAdded = safeAtlasInt(loot.wood);
+  const stoneAdded = safeAtlasInt(loot.stone);
+  const mealAdded = safeAtlasInt(loot.meal) + safeAtlasInt(unused.meal);
+  const medicineAdded = safeAtlasInt(loot.medicine) + safeAtlasInt(unused.medicine);
+  const componentAdded = safeAtlasInt(loot.component);
+  const chemfuelAdded = safeAtlasInt(loot.chemfuel) + safeAtlasInt(unused.chemfuel);
+
+  state.resources.silver = safeAtlasInt(state.resources.silver) + silverAdded;
+  state.resources.steel = safeAtlasInt(state.resources.steel) + steelAdded;
+  state.resources.wood = safeAtlasInt(state.resources.wood) + woodAdded;
+  state.resources.stone = safeAtlasInt(state.resources.stone) + stoneAdded;
+  state.resources.meal = safeAtlasInt(state.resources.meal) + mealAdded;
+  state.resources.medicine = safeAtlasInt(state.resources.medicine) + medicineAdded;
+  state.resources.component = safeAtlasInt(state.resources.component) + componentAdded;
+  state.resources.chemfuel = safeAtlasInt(state.resources.chemfuel) + chemfuelAdded;
+
+  // 2. Credit recovered weapons into state.weaponStash
+  let weaponsCount = 0;
+  if (Array.isArray(loot.weapons) && loot.weapons.length > 0) {
+    if (!state.weaponStash) state.weaponStash = {};
+    for (const w of loot.weapons) {
+      const mapped = RAID_WEAPON_TO_STASH_MAP[w];
+      if (mapped) {
+        state.weaponStash[mapped] = safeAtlasInt(state.weaponStash[mapped]) + 1;
+        weaponsCount += 1;
+      }
+    }
+  }
+
+  // 3. Credit recovered physical Knowledge Books
+  let booksCount = 0;
+  if (Array.isArray(loot.books) && loot.books.length > 0) {
+    for (let i = 0; i < loot.books.length; i++) {
+      const title = loot.books[i];
+      if (!title) continue;
+      const existing = atlas.books.find((b) => b.title === title);
+      if (existing) {
+        existing.copies += 1;
+      } else {
+        const slug = `raid_codex_${hashNorlandSalt(title) % 9973}`;
+        const book: KnowledgeBook = {
+          id: `book-raid-${hashNorlandSalt(`${assaultId}:${title}:${i}`) % 99991}`,
+          doctrineId: slug,
+          title,
+          copies: 1,
+          masteredByPawnIds: [],
+          source: 'vault',
+        };
+        atlas.books.push(book);
+        atlas.norlandCourt.books.push({ ...book });
+      }
+      booksCount += 1;
+    }
+  }
+
+  // 4. Credit recovered Bionics
+  let bionicsCount = 0;
+  if (Array.isArray(loot.bionics) && loot.bionics.length > 0) {
+    for (const bionic of loot.bionics) {
+      if (bionic) {
+        atlas.bionicStash.push(bionic);
+        bionicsCount += 1;
+      }
+    }
+  }
+
+  // 5. Sync striker injuries / casualties back to colony roster
+  if (Array.isArray(state.pawns)) {
+    for (const surv of extraction.survivors ?? []) {
+      const pawn = state.pawns.find((p) => p.id === surv.id);
+      if (pawn && !pawn.dead) {
+        pawn.hp = Math.max(1, Math.min(pawn.maxHp || 100, Math.round(surv.hp)));
+        if (surv.downed) pawn.downed = true;
+      }
+    }
+    for (const cas of extraction.casualties ?? []) {
+      const pawn = state.pawns.find((p) => p.id === cas.id);
+      if (pawn) {
+        pawn.hp = 0;
+        pawn.downed = true;
+        if (cas.status === 'dead') pawn.dead = true;
+      }
+    }
+  }
+
+  // 6. Update Grand World diplomatic standing & settlement ownership/razing
+  const targetPower = getWorldFactionById(atlas.world, extraction.factionId);
+  let diplomaticStandingAfter: number | null = null;
+  if (targetPower) {
+    const delta = Number.isFinite(extraction.diplomaticImpact.goodwillDelta)
+      ? extraction.diplomaticImpact.goodwillDelta
+      : -40;
+    targetPower.playerStanding = Math.max(-100, Math.min(100, Math.round(targetPower.playerStanding + delta)));
+    if (extraction.diplomaticImpact.warDeclared || targetPower.playerStanding <= -35) {
+      targetPower.playerTreaty = 'at_war';
+    }
+    targetPower.militaryPower = Math.max(
+      10,
+      Math.round(targetPower.militaryPower - extraction.defendersDefeated * 3)
+    );
+    diplomaticStandingAfter = targetPower.playerStanding;
+  }
+
+  const targetSettlement = getWorldSettlementById(atlas.world, extraction.settlementId);
+  if (targetSettlement) {
+    if (extraction.settlementRazed) {
+      targetSettlement.razed = true;
+      targetSettlement.garrisonStrength = 0;
+    } else if (extraction.settlementConquered) {
+      targetSettlement.factionId = 'player_colony';
+      targetSettlement.garrisonStrength = Math.max(25, Math.round(targetSettlement.garrisonStrength * 0.5));
+      const tile = atlas.world.tiles[targetSettlement.y]?.[targetSettlement.x];
+      if (tile) {
+        tile.ownerFactionId = 'player_colony';
+        atlas.world.tileOwnerDeltas[`${targetSettlement.x},${targetSettlement.y}`] = 'player_colony';
+      }
+    } else {
+      targetSettlement.garrisonStrength = Math.max(
+        10,
+        Math.round(targetSettlement.garrisonStrength - extraction.defendersDefeated * 4)
+      );
+    }
+  }
+
+  // Also reflect diplomatic fallout on legacy state.factions if matching hostile/neighbor entry exists
+  if (Array.isArray(state.factions)) {
+    const exactFaction = state.factions.find((f) => f.id === extraction.factionId);
+    if (exactFaction) {
+      exactFaction.goodwill = Math.max(
+        -100,
+        Math.min(100, Math.round(exactFaction.goodwill + extraction.diplomaticImpact.goodwillDelta))
+      );
+    }
+  }
+
+  // 7. Close active assault on MapSwitchState and record bounded raid history
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const historyEntry: CompactRaidHistoryEntry = {
+    id: assaultId,
+    day,
+    settlementId: extraction.settlementId,
+    settlementName: extraction.settlementName,
+    factionName: extraction.factionName,
+    outcome: extraction.outcome,
+    silverRecovered: silverAdded,
+    booksRecovered: booksCount,
+    bionicsRecovered: bionicsCount,
+    captivesRecovered: extraction.captivesRecovered?.length ?? 0,
+    casualties: extraction.casualties?.length ?? 0,
+  };
+
+  if (atlas.mapSwitch.activeAssault) {
+    const ret = returnToHomeColonyFromAssault(atlas.mapSwitch, {
+      targetView: 'grand_world',
+      currentDay: day,
+    });
+    atlas.mapSwitch = {
+      ...ret.state,
+      activeView: 'grand_world',
+      activeAssault: null,
+      activeAssaultId: null,
+      homeColonyPausedForAssault: false,
+    };
+  } else {
+    atlas.mapSwitch = {
+      ...atlas.mapSwitch,
+      activeView: 'grand_world',
+      activeAssault: null,
+      activeAssaultId: null,
+      homeColonyPausedForAssault: false,
+      lastTransitionDay: day,
+      lastTransitionReason: `Extracted from ${extraction.settlementName}.`,
+    };
+  }
+
+  if (!atlas.mapSwitch.completedRaidHistory.some((h) => h.id === historyEntry.id)) {
+    atlas.mapSwitch.completedRaidHistory = [
+      ...atlas.mapSwitch.completedRaidHistory,
+      historyEntry,
+    ].slice(-MAX_COMPLETED_RAID_HISTORY);
+  }
+
+  // 8. Build clean English loot & chronicle summary
+  const lootParts: string[] = [];
+  if (silverAdded > 0) lootParts.push(`+${silverAdded} Silver`);
+  if (steelAdded > 0) lootParts.push(`+${steelAdded} Steel`);
+  if (medicineAdded > 0) lootParts.push(`+${medicineAdded} Medicine`);
+  if (componentAdded > 0) lootParts.push(`+${componentAdded} Components`);
+  if (weaponsCount > 0) lootParts.push(`+${weaponsCount} Weapon${weaponsCount === 1 ? '' : 's'}`);
+  if (booksCount > 0) lootParts.push(`+${booksCount} Book${booksCount === 1 ? '' : 's'}`);
+  if (bionicsCount > 0) lootParts.push(`+${bionicsCount} Bionic${bionicsCount === 1 ? '' : 's'}`);
+  const lootSummary = lootParts.length > 0 ? lootParts.join(', ') : 'Returned safely to Home Colony';
+
+  const summary = `Extracted from ${extraction.settlementName}: ${lootSummary}. ${extraction.diplomaticImpact.chronicleLine}`;
+  recordGrandAtlasChronicle(
+    state,
+    atlas.world,
+    `Offensive Raid: ${extraction.settlementName}`,
+    summary,
+    extraction.casualties.length > 0 ? 'warn' : 'good',
+    ['player_colony', extraction.factionId],
+    targetSettlement?.regionId ?? null
+  );
+
+  return {
+    ok: true,
+    applied: true,
+    summary,
+    totals: {
+      silver: silverAdded,
+      steel: steelAdded,
+      wood: woodAdded,
+      stone: stoneAdded,
+      meal: mealAdded,
+      medicine: medicineAdded,
+      component: componentAdded,
+      chemfuel: chemfuelAdded,
+      weaponsCount,
+      booksCount,
+      bionicsCount,
+      captivesCount: extraction.captivesRecovered?.length ?? 0,
+    },
+    diplomaticStandingAfter,
+  };
+}
+
+/**
+ * Executes a Norland Shadow Operation (Assassinate Ruler / Abduct Heir / Heist Treasury & Books)
+ * spending real colony Silver via `launchShadowOperation` (zero freebies), updating world rulers,
+ * stolen books, diplomatic standing, and Colony Chronicle with 100% clean English copy.
+ */
+export function executeNorlandShadowOpAction(
+  state: GameState,
+  kind: ShadowOpKind,
+  targetFactionId: string
+): ShadowOpActionResult {
+  const silverBefore = safeAtlasInt(state.resources?.silver);
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      cleanSummary: 'Cannot launch Shadow Operations after the campaign has ended.',
+      silverSpent: 0,
+      silverAfter: silverBefore,
+      targetStandingAfter: null,
+    };
+  }
+
+  const atlas = ensureGrandWorldAtlasState(state);
+  const targetPower = getWorldFactionById(atlas.world, targetFactionId);
+  if (!targetPower) {
+    return {
+      ok: false,
+      cleanSummary: 'Target rival court was not found on the Grand Continental Atlas.',
+      silverSpent: 0,
+      silverAfter: silverBefore,
+      targetStandingAfter: null,
+    };
+  }
+
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const opMeta = SHADOW_OP_META[kind];
+  const agent = computeBestShadowAgent(state.pawns ?? []);
+  const seed = mixNorlandSeed(
+    atlas.world.seed,
+    `shadow:${kind}:${targetFactionId}:${day}:${atlas.shadowOpCount}`
+  );
+
+  // Real Silver debit directly from state.resources (zero freebies!)
+  const res = launchShadowOperation(kind, targetFactionId, state.resources, agent.skill, seed);
+  if (!res.ok) {
+    return {
+      ok: false,
+      cleanSummary: `${opMeta.label} against ${targetPower.name} aborted: requires ${SHADOW_OP_COSTS[kind]} Silver (${silverBefore} available).`,
+      silverSpent: 0,
+      silverAfter: safeAtlasInt(state.resources.silver),
+      targetStandingAfter: Math.round(targetPower.playerStanding),
+      result: res,
+    };
+  }
+
+  atlas.shadowOpCount += 1;
+
+  // Apply real stolen Silver & physical Knowledge Book
+  if (res.silverStolen > 0) {
+    state.resources.silver = safeAtlasInt(state.resources.silver) + res.silverStolen;
+  }
+  if (res.bookStolen) {
+    const existing = atlas.books.find((b) => b.title === res.bookStolen!.title);
+    if (existing) {
+      existing.copies += 1;
+    } else {
+      atlas.books.push({ ...res.bookStolen });
+      atlas.norlandCourt.books.push({ ...res.bookStolen });
+    }
+  }
+
+  // Apply dynastic consequences on Grand World Power
+  const oldRulerLabel = `${targetPower.ruler.title} ${targetPower.ruler.name}`;
+  const oldHeirLabel = `${targetPower.heir.title} ${targetPower.heir.name}`;
+  if (res.rulerEliminated) {
+    const promoted = { ...targetPower.heir, title: targetPower.ruler.title };
+    const nextHeirName =
+      NEW_HEIR_NAMES[mixNorlandSeed(seed, 'next-heir') % NEW_HEIR_NAMES.length];
+    targetPower.ruler = promoted;
+    targetPower.heir = {
+      name: nextHeirName,
+      title: targetPower.heir.title,
+      age: 19 + (mixNorlandSeed(seed, 'heir-age') % 14),
+      trait: 'Wary',
+    };
+    targetPower.militaryPower = Math.max(15, targetPower.militaryPower - 12);
+  }
+  if (res.heirCaptured) {
+    targetPower.militaryPower = Math.max(15, targetPower.militaryPower - 6);
+  }
+
+  // Apply diplomatic penalty when traced
+  if (res.detected && res.diplomacyPenalty < 0) {
+    targetPower.playerStanding = Math.max(
+      -100,
+      Math.min(100, Math.round(targetPower.playerStanding + res.diplomacyPenalty))
+    );
+    if (targetPower.playerStanding <= -35) {
+      targetPower.playerTreaty = 'at_war';
+    } else if (targetPower.playerStanding <= -10 && targetPower.playerTreaty !== 'at_war') {
+      targetPower.playerTreaty = 'embargo';
+    }
+  }
+
+  let outcomeLine: string;
+  if (kind === 'assassinate_ruler') {
+    outcomeLine = res.succeeded
+      ? `eliminated ${oldRulerLabel} of ${targetPower.name}; ${targetPower.ruler.name} took the throne`
+      : `failed to strike ${oldRulerLabel} of ${targetPower.name}`;
+  } else if (kind === 'abduct_heir') {
+    outcomeLine = res.succeeded
+      ? `abducted ${oldHeirLabel} of ${targetPower.name} alive`
+      : `failed to capture ${oldHeirLabel} of ${targetPower.name}`;
+  } else {
+    outcomeLine = res.succeeded
+      ? `raided ${targetPower.name}'s vault for +${res.silverStolen} Silver${res.bookStolen ? ` and "${res.bookStolen.title}"` : ''}`
+      : `slipped out of ${targetPower.name}'s vault empty-handed`;
+  }
+
+  const traceLine = res.detected
+    ? `Operatives were traced (${res.diplomacyPenalty} Standing).`
+    : 'Cover held with zero diplomatic trace.';
+  const cleanSummary = `${opMeta.label} (${res.silverSpent} Silver): Cutthroats ${outcomeLine}. ${traceLine}`;
+
+  atlas.norlandCourt.shadowOpLog.push({
+    day,
+    kind,
+    targetFactionId,
+    succeeded: res.succeeded,
+    detected: res.detected,
+    diplomacyPenalty: res.diplomacyPenalty,
+  });
+  if (atlas.norlandCourt.shadowOpLog.length > 16) {
+    atlas.norlandCourt.shadowOpLog.splice(0, atlas.norlandCourt.shadowOpLog.length - 16);
+  }
+  if (!Array.isArray(atlas.shadowOpSummaries)) atlas.shadowOpSummaries = [];
+  atlas.shadowOpSummaries.push({
+    id: `shadow-summary-${day}-${atlas.shadowOpCount}`,
+    day,
+    label: opMeta.label,
+    targetName: targetPower.name,
+    succeeded: res.succeeded,
+    detected: res.detected,
+    silverSpent: res.silverSpent,
+    summary: cleanSummary,
+  });
+  if (atlas.shadowOpSummaries.length > 16) {
+    atlas.shadowOpSummaries.splice(0, atlas.shadowOpSummaries.length - 16);
+  }
+
+  recordGrandAtlasChronicle(
+    state,
+    atlas.world,
+    `Shadow Op: ${opMeta.label}`,
+    cleanSummary,
+    res.detected ? 'warn' : res.succeeded ? 'good' : 'info',
+    ['player_colony', targetFactionId],
+    getWorldSettlementById(atlas.world, targetPower.capitalSettlementId)?.regionId ?? null
+  );
+
+  return {
+    ok: true,
+    cleanSummary,
+    silverSpent: res.silverSpent,
+    silverAfter: safeAtlasInt(state.resources.silver),
+    targetStandingAfter: Math.round(targetPower.playerStanding),
+    result: res,
+  };
+}
+
+export function resolveWorldModalLandingTab(
+  requested: WorldTab | undefined,
+  hasUrgentExpeditionDilemma: boolean
+): WorldTab {
+  if (!requested) return 'atlas';
+  if (requested === 'map' && !hasUrgentExpeditionDilemma) {
+    return 'atlas';
+  }
+  return requested;
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
-  initialTab = 'map',
+  initialTab = 'atlas',
   onClose,
   onMutate,
   onPlans,
@@ -3156,7 +4730,30 @@ export const WorldModal: React.FC<WorldModalProps> = ({
 }) => {
   const scrollBody = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const [tab, setTab] = useState<WorldTab>(initialTab);
+  const hasUrgentExpeditionDilemma = (state.activeExpeditions ?? []).some(
+    (e) => e.status === 'dilemma'
+  );
+  const resolveLandingTab = (requested: WorldTab): WorldTab =>
+    resolveWorldModalLandingTab(requested, hasUrgentExpeditionDilemma);
+  const [tab, setTab] = useState<WorldTab>(() => resolveLandingTab(initialTab));
+  const [selectedAtlasRegionId, setSelectedAtlasRegionId] = useState<string | null>(null);
+  const [selectedAtlasSettlementId, setSelectedAtlasSettlementId] = useState<string | null>(null);
+  const [raidSquadIds, setRaidSquadIds] = useState<string[]>([]);
+  const [raidTravelMode, setRaidTravelMode] = useState<RaidTravelMode>('foot_caravan');
+  const [shadowTargetFactionId, setShadowTargetFactionId] = useState<string | null>(null);
+  const [atlasFeedback, setAtlasFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+  const [showingTacticalAssault, setShowingTacticalAssault] = useState<boolean>(() => {
+    const persisted = (state as StateWithGrandAtlas).grandWorldAtlas;
+    return Boolean(
+      persisted?.mapSwitch?.activeView === 'tactical_assault' &&
+        persisted?.mapSwitch?.activeAssault &&
+        !persisted.mapSwitch.activeAssault.extracted
+    );
+  });
+  const [atlasTick, setAtlasTick] = useState(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => {
     const nodes = state.worldNodes ?? [];
     const owed = nodes.find((n) => n.id === 'owed_life_kin' && n.discovered);
@@ -3186,7 +4783,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const [confirmEchoMigrate, setConfirmEchoMigrate] = useState(false);
 
   useEffect(() => {
-    setTab(initialTab);
+    setTab(resolveLandingTab(initialTab));
   }, [initialTab]);
 
   useEffect(() => {
@@ -3599,12 +5196,157 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     onMutate();
   };
 
+  const grandAtlasVm = useMemo(
+    () =>
+      buildGrandAtlasUiViewModel(state, {
+        selectedRegionId: selectedAtlasRegionId,
+        selectedSettlementId: selectedAtlasSettlementId,
+        selectedSquadIds: raidSquadIds,
+        travelMode: raidTravelMode,
+        shadowTargetFactionId,
+      }),
+    [
+      state,
+      selectedAtlasRegionId,
+      selectedAtlasSettlementId,
+      raidSquadIds,
+      raidTravelMode,
+      shadowTargetFactionId,
+      atlasTick,
+      diplomacyTick,
+    ]
+  );
+
+  const toggleRaidSquadMember = (pawnId: string) => {
+    setRaidSquadIds((prev) => {
+      const base = prev.length > 0 ? prev : grandAtlasVm.selectedSquadIds;
+      const clean = base.filter((id) => grandAtlasVm.eligibleRaiders.some((r) => r.id === id));
+      if (clean.includes(pawnId)) {
+        return clean.length > 1 ? clean.filter((id) => id !== pawnId) : clean;
+      }
+      if (clean.length >= MAX_STRIKE_FORCE_SIZE) {
+        return [...clean.slice(1), pawnId];
+      }
+      return [...clean, pawnId];
+    });
+  };
+
+  const handleGrandAtlasSelectRegion = (regionId: string) => {
+    setSelectedAtlasRegionId(regionId);
+    const regionTarget =
+      grandAtlasVm.rivalSettlements.find((st) => st.regionId === regionId && st.canRaid) ??
+      grandAtlasVm.rivalSettlements.find((st) => st.regionId === regionId);
+    if (regionTarget) {
+      setSelectedAtlasSettlementId(regionTarget.id);
+      if (grandAtlasVm.shadowOps.targets.some((t) => t.factionId === regionTarget.factionId)) {
+        setShadowTargetFactionId(regionTarget.factionId);
+      }
+    }
+  };
+
+  const handleGrandAtlasSelectSettlement = (settlementId: string, regionId: string) => {
+    setSelectedAtlasRegionId(regionId);
+    const rival = grandAtlasVm.rivalSettlements.find((st) => st.id === settlementId);
+    if (rival) {
+      setSelectedAtlasSettlementId(rival.id);
+      if (grandAtlasVm.shadowOps.targets.some((t) => t.factionId === rival.factionId)) {
+        setShadowTargetFactionId(rival.factionId);
+      }
+    }
+  };
+
+  const handleGrandWorldPlanExpedition = (plan: GrandWorldExpeditionPlanOption) => {
+    const res = dispatchGrandWorldExpeditionAction(state, plan, grandAtlasVm.selectedSquadIds);
+    setAtlasFeedback({ tone: res.ok ? 'good' : 'warn', text: res.message });
+    setAtlasTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleLaunchOffensiveRaid = () => {
+    const target = grandAtlasVm.selectedSettlement;
+    if (!target) return;
+    const res = launchOffensiveRaidAction(state, {
+      settlementId: target.id,
+      partyIds: grandAtlasVm.selectedSquadIds,
+      travelMode: raidTravelMode,
+    });
+    setAtlasFeedback({ tone: res.ok ? 'good' : 'warn', text: res.message });
+    if (res.ok && res.assault) {
+      setShowingTacticalAssault(true);
+      if (scrollBody.current) scrollBody.current.scrollTop = 0;
+      onMutate();
+    }
+    setAtlasTick((t) => t + 1);
+  };
+
+  const handleAssaultExtractComplete = (
+    result: AssaultExtractionResult,
+    assault: TacticalAssaultState
+  ) => {
+    const applied = applyTacticalAssaultExtractionAction(state, result, assault);
+    setAtlasFeedback({ tone: applied.ok ? 'good' : 'warn', text: applied.summary });
+    setShowingTacticalAssault(false);
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (applied.applied) onMutate();
+  };
+
+  const handleReturnFromAssault = (result?: AssaultExtractionResult) => {
+    if (result && result.ok) {
+      const applied = applyTacticalAssaultExtractionAction(
+        state,
+        result,
+        grandAtlasVm.activeAssault ?? undefined
+      );
+      setAtlasFeedback({ tone: applied.ok ? 'good' : 'warn', text: applied.summary });
+      setShowingTacticalAssault(false);
+      setAtlasTick((t) => t + 1);
+      setDiplomacyTick((t) => t + 1);
+      if (applied.applied) onMutate();
+      return;
+    }
+    const atlas = (state as StateWithGrandAtlas).grandWorldAtlas;
+    if (atlas?.mapSwitch?.activeAssault && !atlas.mapSwitch.activeAssault.extracted) {
+      const paused = returnToHomeColonyFromAssault(atlas.mapSwitch, {
+        keepAssaultActiveInBackground: true,
+        targetView: 'grand_world',
+        currentDay: state.day,
+      });
+      atlas.mapSwitch = paused.state;
+      setAtlasFeedback({
+        tone: 'info',
+        text: `Returned to Grand Atlas while strike force holds position at ${atlas.mapSwitch.activeAssault?.map.settlementName ?? 'target stronghold'}.`,
+      });
+    }
+    setShowingTacticalAssault(false);
+    setAtlasTick((t) => t + 1);
+  };
+
+  const handleExecuteShadowOp = (kind: ShadowOpKind) => {
+    const target = grandAtlasVm.shadowOps.selectedTarget;
+    if (!target) return;
+    const res = executeNorlandShadowOpAction(state, kind, target.factionId);
+    setAtlasFeedback({
+      tone: !res.ok ? 'warn' : res.result?.succeeded ? 'good' : 'info',
+      text: res.cleanSummary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
     project?.status === 'proposed';
 
   const tabItems: Array<{ id: WorldTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number | boolean }> = [
+    {
+      id: 'atlas',
+      label: 'Grand Atlas & Raids',
+      icon: Swords,
+      badge: grandAtlasVm.activeAssault ? true : undefined,
+    },
     { id: 'map', label: 'Sector Map', icon: Compass, badge: dilemmaExpeditions.length > 0 ? dilemmaExpeditions.length : undefined },
     { id: 'factions', label: 'Factions & Market', icon: Globe2 },
     { id: 'politics', label: 'Politics & Edicts', icon: Landmark, badge: hasPoliticsAlert },
@@ -3649,8 +5391,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
           </button>
         </div>
 
-        {/* 5 Crisp Tabs (>=44px buttons) */}
-        <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-5 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
+        {/* 6 Crisp Tabs (>=44px buttons, 390px zero-overflow) */}
+        <div className="rf-world-tabs grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 px-3 py-1.5 bg-[#162024] border-b border-[#AEC0C1]/18 shrink-0">
           {tabItems.filter(item=>!state.victory || item.id==='legacy' || item.id==='geopolitics').map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -3658,9 +5400,10 @@ export const WorldModal: React.FC<WorldModalProps> = ({
               <button
                 key={item.id}
                 type="button"
+                data-testid={`world-tab-btn-${item.id}`}
                 aria-pressed={active}
                 onClick={() => setTab(item.id)}
-                className={`min-w-0 min-h-[44px] px-1.5 py-1 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition relative ${
+                className={`min-w-0 min-h-[44px] px-1.5 py-1 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition relative disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
                   active ? 'rim-btn-brass' : 'rim-btn-steel text-[#AEC0C1]'
                 }`}
               >
@@ -3682,6 +5425,527 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         {/* Tab Body */}
         <div ref={scrollBody} className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3 bg-[#11191C]/65">
           {/* ============================================================== */}
+          {/* TAB 0: GRAND ATLAS & RAIDS (RimWorld + Norland Command Center) */}
+          {/* ============================================================== */}
+          {tab === 'atlas' && (
+            <div className="space-y-3 min-w-0 max-w-full break-words" data-testid="world-grand-atlas-tab">
+              {/* Atlas Feedback Banner */}
+              {atlasFeedback && (
+                <div
+                  data-testid="grand-atlas-feedback"
+                  className={`rounded-xl p-3 border flex flex-wrap items-start justify-between gap-2 min-w-0 ${
+                    atlasFeedback.tone === 'good'
+                      ? 'bg-[#172C26] border-[#71BD88]/65 text-[#D8F3E0]'
+                      : atlasFeedback.tone === 'warn'
+                        ? 'bg-[#2E1F1D] border-[#E56358]/65 text-[#FBD5D0]'
+                        : 'bg-[#182830] border-[#65B5CE]/60 text-[#D7F0F7]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
+                    <p className="text-xs font-semibold leading-snug break-words">{atlasFeedback.text}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAtlasFeedback(null)}
+                    className="min-h-[44px] px-3 py-1 rounded-lg border border-[#AEC0C1]/30 bg-[#11191C]/60 text-xs font-bold text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {/* Live Tactical Assault Switch View (24x18 Playable Raid Map) */}
+              {showingTacticalAssault && grandAtlasVm.activeAssault ? (
+                <div className="space-y-3 min-w-0" data-testid="world-tactical-assault-shell">
+                  <div className="rim-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-bold uppercase tracking-[0.1em] text-[#E8AD55]">
+                        Live Offensive Raid — 24×18 Tactical Battlefield
+                      </div>
+                      <p className="text-xs text-[#AEC0C1] break-words">
+                        Command your strike force, breach strongholds, seize vaults, and extract spoils back to Home Colony.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="btn-return-grand-atlas"
+                      onClick={() => handleReturnFromAssault(undefined)}
+                      className="min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold text-[#F1EDE2] flex items-center gap-1.5 shrink-0 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                    >
+                      <ArrowLeft className="w-4 h-4 shrink-0" />
+                      <span>Return to Grand Atlas</span>
+                    </button>
+                  </div>
+
+                  <Suspense
+                    fallback={
+                      <div className="rim-panel rounded-2xl p-6 text-center text-xs text-[#AEC0C1]">
+                        Deploying 24×18 Tactical Assault Battlefield...
+                      </div>
+                    }
+                  >
+                    <LazyTacticalAssaultView
+                      assault={grandAtlasVm.activeAssault}
+                      onAssaultChange={() => setAtlasTick((t) => t + 1)}
+                      onExtractComplete={handleAssaultExtractComplete}
+                      onReturnToHomeColony={handleReturnFromAssault}
+                    />
+                  </Suspense>
+                </div>
+              ) : (
+                <>
+                  {/* Continental Command Summary & Background Assault Resume Banner */}
+                  <div className="rim-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-[#E8AD55]">
+                        <Globe2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Grand Continental Atlas</span>
+                        <span className="text-[#AEC0C1]">·</span>
+                        <span className="text-[#98DBEC] rf-nums">
+                          {grandAtlasVm.regionCount} Regions · {grandAtlasVm.powerCount} Powers
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#AEC0C1] leading-snug break-words">
+                        Survey named regions, rival Houses, live treaties, and sea lanes — then dispatch multi-day expeditions, offensive raids, or covert cutthroats.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                      <span className="px-2 py-1 rounded-lg bg-[#162328] border border-amber-400/35 text-amber-200">
+                        {grandAtlasVm.availableSilver} Silver
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#162328] border border-emerald-400/35 text-emerald-200">
+                        {grandAtlasVm.availableMeals} Meals
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#162328] border border-sky-400/35 text-sky-200">
+                        {grandAtlasVm.availableMedicine} Meds
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#162328] border border-orange-400/35 text-orange-200">
+                        {grandAtlasVm.availableChemfuel} Fuel
+                      </span>
+                      {grandAtlasVm.shadowOps.stolenBooks.length > 0 && (
+                        <span className="px-2 py-1 rounded-lg bg-[#162328] border border-violet-400/40 text-violet-200">
+                          {grandAtlasVm.shadowOps.stolenBooks.length} Books
+                        </span>
+                      )}
+                    </div>
+
+                    {grandAtlasVm.activeAssault && (
+                      <button
+                        type="button"
+                        data-testid="resume-tactical-assault-btn"
+                        onClick={() => setShowingTacticalAssault(true)}
+                        className="min-h-[44px] w-full sm:w-auto px-3 py-2 rounded-xl rim-btn-brass text-xs font-extrabold flex items-center justify-center gap-1.5 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        <Swords className="w-4 h-4 shrink-0" />
+                        <span>Resume Live Assault ({grandAtlasVm.activeAssault.map.settlementName})</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Lazy-Loaded Illustrated 16x12 Continental World Map Canvas */}
+                  <Suspense
+                    fallback={
+                      <div className="rim-panel rounded-2xl p-6 text-center text-xs text-[#AEC0C1]">
+                        Charting Illustrated 16×12 Continental World Atlas...
+                      </div>
+                    }
+                  >
+                    <LazyGrandWorldMapCanvas
+                      world={grandAtlasVm.world}
+                      activeExpeditions={grandAtlasVm.activeExpeditions}
+                      selectedRegionId={grandAtlasVm.selectedRegionId}
+                      selectedSettlementId={grandAtlasVm.selectedSettlement?.id ?? null}
+                      availableChemfuel={grandAtlasVm.availableChemfuel}
+                      partySize={Math.max(1, grandAtlasVm.selectedSquadIds.length)}
+                      onSelectRegion={handleGrandAtlasSelectRegion}
+                      onSelectSettlement={handleGrandAtlasSelectSettlement}
+                      onPlanExpedition={handleGrandWorldPlanExpedition}
+                    />
+                  </Suspense>
+
+                  {/* Offensive Faction & Kingdom Raid Command Center */}
+                  <section
+                    data-testid="offensive-raid-panel"
+                    className="rim-panel rounded-2xl p-3.5 space-y-3 min-w-0"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-[#F08076]">
+                          <Swords className="w-3.5 h-3.5 shrink-0" />
+                          <span>Offensive Faction Raids — 24×18 Tactical Assault</span>
+                        </div>
+                        <h3 className="rim-display text-base font-bold text-[#F1EDE2] leading-tight break-words">
+                          Strike Rival Strongholds &amp; Plunder Vaults
+                        </h3>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-[#162328] border border-[#AEC0C1]/25 text-[11px] font-bold text-[#AEC0C1] rf-nums">
+                        {grandAtlasVm.completedRaidsCount} Raids Logged
+                      </span>
+                    </div>
+
+                    {/* Rival Settlement Selector Chips */}
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                        Target Rival Stronghold
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 min-w-0">
+                        {grandAtlasVm.rivalSettlements.map((st) => {
+                          const selected = grandAtlasVm.selectedSettlement?.id === st.id;
+                          return (
+                            <button
+                              key={st.id}
+                              type="button"
+                              data-testid={`raid-target-${st.id}`}
+                              aria-pressed={selected}
+                              onClick={() => handleGrandAtlasSelectSettlement(st.id, st.regionId)}
+                              className={`min-h-[44px] min-w-0 rounded-xl px-2.5 py-2 text-left border transition flex flex-col justify-between gap-0.5 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                                selected
+                                  ? 'bg-[#2C2018] border-[#E8AD55] text-[#F1EDE2]'
+                                  : 'bg-[#172226] border-[#AEC0C1]/25 text-[#CBD8D9] hover:border-[#E8AD55]/60'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1 min-w-0">
+                                <span className="text-xs font-bold break-words">{st.name}</span>
+                                <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-[#11191C] border border-[#AEC0C1]/25 text-[#E8AD55] rf-nums">
+                                  Def {st.defenseRating}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[#AEC0C1] break-words">
+                                {st.archetypeLabel} · {st.regionName} ({st.distanceTiles} tiles)
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Selected Target Intel + Squad & Travel Mode Controls */}
+                    {grandAtlasVm.selectedSettlement && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0">
+                        {/* Target Stronghold Dossier & Strike Force Picker */}
+                        <div className="rounded-xl bg-[#162226] border border-[#AEC0C1]/25 p-3 space-y-2.5 min-w-0">
+                          <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                {grandAtlasVm.selectedSettlement.name}
+                              </div>
+                              <div className="text-[11px] text-[#AEC0C1] break-words">
+                                {grandAtlasVm.selectedSettlement.factionName} · {grandAtlasVm.selectedSettlement.clanName}
+                              </div>
+                              <div className="text-[11px] text-[#98DBEC] break-words">
+                                {grandAtlasVm.selectedSettlement.rulerLabel} · Heir: {grandAtlasVm.selectedSettlement.heirLabel}
+                              </div>
+                            </div>
+                            <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-[#11191C] border border-[#AEC0C1]/30 text-[#E8AD55] rf-nums shrink-0">
+                              {grandAtlasVm.selectedSettlement.treatyLabel} ({grandAtlasVm.selectedSettlement.signedStanding})
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5 text-[11px] rf-nums">
+                            <span className="px-2 py-0.5 rounded bg-[#1C2A2F] text-[#F1EDE2]">
+                              Defense {grandAtlasVm.selectedSettlement.defenseRating}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-[#1C2A2F] text-[#E8AD55]">
+                              Wealth Tier {grandAtlasVm.selectedSettlement.wealthTier}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-[#1C2A2F] text-[#98DBEC]">
+                              {grandAtlasVm.selectedSettlement.hasPortAccess ? 'Coastal / River Port' : 'Inland Approach'}
+                            </span>
+                          </div>
+
+                          {/* Strike Force Squad Selector */}
+                          <div className="space-y-1.5 pt-1 border-t border-[#AEC0C1]/15 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-bold text-[#AEC0C1]">
+                              <span>Strike Force ({grandAtlasVm.selectedSquadIds.length}/{Math.min(MAX_STRIKE_FORCE_SIZE, Math.max(1, grandAtlasVm.eligibleRaiders.length))})</span>
+                              <span>Tap to assign raiders</span>
+                            </div>
+                            {grandAtlasVm.eligibleRaiders.length === 0 ? (
+                              <div className="text-xs text-[#F08076] rounded-lg bg-[#2A1B1A] border border-[#E56358]/40 px-2.5 py-2">
+                                No healthy colonists available for an offensive raid right now.
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {grandAtlasVm.eligibleRaiders.map((raider) => {
+                                  const picked = grandAtlasVm.selectedSquadIds.includes(raider.id);
+                                  return (
+                                    <button
+                                      key={raider.id}
+                                      type="button"
+                                      aria-pressed={picked}
+                                      onClick={() => toggleRaidSquadMember(raider.id)}
+                                      className={`min-h-[44px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition flex items-center gap-1.5 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                                        picked
+                                          ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#F1EDE2]'
+                                          : 'bg-[#1B282D] border-[#AEC0C1]/25 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                                      }`}
+                                    >
+                                      <Shield className="w-3.5 h-3.5 shrink-0" />
+                                      <span>{raider.name}</span>
+                                      <span className="text-[10px] text-[#98DBEC] rf-nums">
+                                        {raider.weaponLabel}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Travel Mode, Real Provision Debits & Launch CTA */}
+                        <div className="rounded-xl bg-[#162226] border border-[#AEC0C1]/25 p-3 flex flex-col justify-between gap-2.5 min-w-0">
+                          <div className="space-y-2 min-w-0">
+                            <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                              Assault Transport Mode
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                              {RAID_TRAVEL_MODE_ORDER.map((mode) => {
+                                const spec = RAID_TRAVEL_MODES[mode];
+                                const active = raidTravelMode === mode;
+                                const ModeIcon =
+                                  mode === 'river_longship'
+                                    ? Ship
+                                    : mode === 'steam_rover'
+                                      ? Truck
+                                      : mode === 'transport_pod'
+                                        ? Rocket
+                                        : Footprints;
+                                return (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    data-testid={`raid-travel-mode-${mode}`}
+                                    aria-pressed={active}
+                                    onClick={() => setRaidTravelMode(mode)}
+                                    className={`min-h-[44px] min-w-0 px-2 py-1.5 rounded-lg text-[11px] font-bold border transition flex items-center justify-center gap-1 text-center disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                                      active
+                                        ? 'bg-[#65B5CE]/20 border-[#65B5CE] text-[#F1EDE2]'
+                                        : 'bg-[#1B282D] border-[#AEC0C1]/25 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                                    }`}
+                                  >
+                                    <ModeIcon className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="leading-tight break-words">{spec.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {/* Real Provision Debits & Cargo Readout */}
+                            <div className="rounded-lg bg-[#11191C] border border-[#AEC0C1]/20 p-2.5 space-y-1 text-xs rf-nums">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="text-[#AEC0C1]">Real Provisions Debited:</span>
+                                <span className="font-bold text-[#F1EDE2]">
+                                  {grandAtlasVm.raidReadiness.minMeals} Meals · {grandAtlasVm.raidReadiness.minMedicine} Meds
+                                  {grandAtlasVm.raidReadiness.minChemfuel > 0
+                                    ? ` · ${grandAtlasVm.raidReadiness.minChemfuel} Fuel`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#AEC0C1]">
+                                <span>March ETA: {grandAtlasVm.raidReadiness.oneWayDays}d one-way</span>
+                                <span>Loot Capacity: {grandAtlasVm.raidReadiness.netLootCarryKg} kg</span>
+                              </div>
+                            </div>
+
+                            {grandAtlasVm.raidReadiness.firstError && (
+                              <p
+                                data-testid="offensive-raid-blocker"
+                                className="text-[11px] font-semibold text-[#F08076] leading-snug break-words"
+                              >
+                                {grandAtlasVm.raidReadiness.firstError}
+                              </p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            data-testid="launch-offensive-raid-btn"
+                            disabled={!grandAtlasVm.raidReadiness.canLaunch}
+                            onClick={handleLaunchOffensiveRaid}
+                            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-[#B9382F] hover:bg-[#CC4238] border border-[#F08076]/70 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-2 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <Target className="w-4 h-4 shrink-0" />
+                            <span>
+                              Launch Offensive Raid ({grandAtlasVm.selectedSettlement.name})
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Recent Completed Raids Ledger */}
+                    {grandAtlasVm.recentRaidHistory.length > 0 && (
+                      <div className="pt-2 border-t border-[#AEC0C1]/15 space-y-1.5 min-w-0">
+                        <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                          Recent Raid Spoils
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          {grandAtlasVm.recentRaidHistory.slice(-4).reverse().map((h) => (
+                            <div
+                              key={h.id}
+                              className="rounded-lg bg-[#162226] border border-[#AEC0C1]/20 px-2.5 py-2 text-[11px] flex flex-wrap items-center justify-between gap-1 rf-nums"
+                            >
+                              <span className="font-bold text-[#F1EDE2] break-words">
+                                Day {h.day} · {h.settlementName}
+                              </span>
+                              <span className="text-[#E8AD55] font-semibold">
+                                +{h.silverRecovered} Silver
+                                {h.booksRecovered > 0 ? ` · +${h.booksRecovered} Books` : ''}
+                                {h.bionicsRecovered > 0 ? ` · +${h.bionicsRecovered} Bionics` : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Compact Norland Shadow Ops Panel (Real Silver Covert Ops) */}
+                  <section
+                    data-testid="norland-shadow-ops-panel"
+                    className="rim-panel rounded-2xl p-3.5 space-y-3 min-w-0"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-violet-300">
+                          <Skull className="w-3.5 h-3.5 shrink-0" />
+                          <span>Norland Shadow Ops — Covert Cutthroats</span>
+                        </div>
+                        <h3 className="rim-display text-base font-bold text-[#F1EDE2] leading-tight break-words">
+                          Assassinate Rulers, Abduct Heirs &amp; Heist Vault Books
+                        </h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                        <span className="px-2 py-1 rounded-lg bg-[#162328] border border-amber-400/35 text-amber-200 inline-flex items-center gap-1">
+                          <Coins className="w-3.5 h-3.5 shrink-0" />
+                          <span>{grandAtlasVm.shadowOps.availableSilver} Silver</span>
+                        </span>
+                        <span className="px-2 py-1 rounded-lg bg-[#162328] border border-violet-400/35 text-violet-200">
+                          Agent: {grandAtlasVm.shadowOps.bestAgentName} (Skill {grandAtlasVm.shadowOps.bestAgentSkill})
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Target Court Selector */}
+                    <div className="flex flex-wrap gap-1.5 min-w-0">
+                      {grandAtlasVm.shadowOps.targets.map((target) => {
+                        const active = grandAtlasVm.shadowOps.selectedTarget?.factionId === target.factionId;
+                        return (
+                          <button
+                            key={target.factionId}
+                            type="button"
+                            data-testid={`shadow-target-${target.factionId}`}
+                            aria-pressed={active}
+                            onClick={() => setShadowTargetFactionId(target.factionId)}
+                            className={`min-h-[44px] min-w-0 px-2.5 py-1.5 rounded-xl text-left text-xs font-bold border transition flex flex-col justify-center disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                              active
+                                ? 'bg-violet-950/60 border-violet-400 text-[#F1EDE2]'
+                                : 'bg-[#172226] border-[#AEC0C1]/25 text-[#AEC0C1] hover:text-[#F1EDE2]'
+                            }`}
+                          >
+                            <span className="break-words">{target.factionName}</span>
+                            <span className="text-[10px] font-normal text-[#AEC0C1] rf-nums break-words">
+                              {target.rulerTitle} {target.rulerName} · {target.treatyLabel} ({target.signedStanding})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* 3 Covert Operation Action Cards */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2 min-w-0">
+                      {grandAtlasVm.shadowOps.operations.map((op) => (
+                        <div
+                          key={op.kind}
+                          className="rounded-xl bg-[#162226] border border-[#AEC0C1]/25 p-3 flex flex-col justify-between gap-2.5 min-w-0"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                {op.label}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-400/45 text-[11px] font-bold text-amber-200 rf-nums">
+                                {op.costSilver} Silver
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                              {op.description}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold rf-nums pt-0.5">
+                              <span className="text-[#71BD88]">Success {op.successChancePct}%</span>
+                              <span className="text-[#F1A543]">Trace Risk {op.detectionChancePct}%</span>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            {op.disabledReason && (
+                              <div className="text-[10px] text-[#F08076] break-words">
+                                {op.disabledReason}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`shadow-op-${op.kind}`}
+                              disabled={!op.canExecute}
+                              onClick={() => handleExecuteShadowOp(op.kind)}
+                              className="min-h-[44px] w-full px-3 py-1.5 rounded-xl bg-violet-900/80 hover:bg-violet-800/90 border border-violet-400/60 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <Skull className="w-3.5 h-3.5 shrink-0" />
+                              <span>Hire Cutthroats ({op.costSilver} Silver)</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Recovered Books & Recent Covert Dispatch Log */}
+                    {(grandAtlasVm.shadowOps.stolenBooks.length > 0 ||
+                      grandAtlasVm.shadowOps.recentLogs.length > 0) && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[#AEC0C1]/15 min-w-0">
+                        {grandAtlasVm.shadowOps.stolenBooks.length > 0 && (
+                          <div className="rounded-xl bg-[#11191C] border border-violet-400/30 p-2.5 space-y-1 min-w-0">
+                            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.08em] text-violet-300">
+                              <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                              <span>Recovered Knowledge Books ({grandAtlasVm.shadowOps.stolenBooks.length})</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {grandAtlasVm.shadowOps.stolenBooks.map((book) => (
+                                <span
+                                  key={book.id}
+                                  className="px-2 py-0.5 rounded bg-violet-950/60 border border-violet-400/35 text-[11px] text-violet-100 break-words"
+                                >
+                                  {book.title} {book.copies > 1 ? `×${book.copies}` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {grandAtlasVm.shadowOps.recentLogs.length > 0 && (
+                          <div className="rounded-xl bg-[#11191C] border border-[#AEC0C1]/20 p-2.5 space-y-1 min-w-0">
+                            <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#AEC0C1]">
+                              Recent Shadow Dispatches
+                            </div>
+                            {grandAtlasVm.shadowOps.recentLogs.map((log) => (
+                              <p
+                                key={log.id}
+                                className="text-[11px] text-[#CBD8D9] leading-snug break-words"
+                              >
+                                <strong className="text-[#E8AD55]">Day {log.day}:</strong> {log.summary}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* ============================================================== */}
           {/* TAB 1: SECTOR MAP                                              */}
           {/* ============================================================== */}
           {tab === 'map' && (
@@ -3702,6 +5966,21 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   </button>
                 </div>
               )}
+
+              {/* Quick Jump to Illustrated Grand Continental Atlas & Raids */}
+              <div className="rounded-xl bg-[#18262C] border border-[#E8AD55]/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0 flex-1 text-xs text-[#CBD8D9] break-words">
+                  <strong className="text-[#E8AD55]">Grand Continental Atlas:</strong> Explore all 7 named regions, Clans, treaties, sea lanes, and 24×18 offensive raids.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('atlas')}
+                  className="min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-brass text-xs font-extrabold flex items-center gap-1.5 shrink-0 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                >
+                  <Swords className="w-3.5 h-3.5 shrink-0" />
+                  <span>Open Grand Atlas &amp; Raids</span>
+                </button>
+              </div>
 
               {/* Active Expedition Dilemmas (tactical choices) */}
               {dilemmaExpeditions.map((exp) => {

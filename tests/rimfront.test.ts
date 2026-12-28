@@ -180,6 +180,33 @@ import { runWave28ProductionMachinesIIITests } from './wave28ProductionMachinesI
 import { runWave28BundleDietAndMachineUiTests } from './wave28BundleDietAndMachineUi.test';
 import { runWave28AutopilotProdIIILlmTests } from './wave28AutopilotProdIIILlm.test';
 import { runWave28MachinesIIIVisualsTests } from './wave28MachinesIIIVisuals.test';
+import { runWave29PowerGridCoreTests } from './wave29PowerGridCore.test';
+import { runWave29PowerGridUiTests } from './wave29PowerGridUi.test';
+import { runWave29AutopilotPowerLlmTests } from './wave29AutopilotPowerLlm.test';
+import { runWave29PowerGridVisualsTests } from './wave29PowerGridVisuals.test';
+import { runWave30CleanDelegationAiTests } from './wave30CleanDelegationAi.test';
+import { runWave30Day30DeadlockFixTests } from './wave30Day30DeadlockFix.test';
+import { runWave30LiveAiMindHudTests } from './wave30LiveAiMindHud.test';
+import { runWave30LiveBridgeStewardTests } from './wave30LiveBridgeSteward.test';
+import { runWave30LiveWorldMapUiTests } from './wave30LiveWorldMapUi.test';
+import { runWave30SocietyFaithUiTests } from './wave30SocietyFaithUi.test';
+import { runWave30TacticalAssaultUiTests } from './wave30TacticalAssaultUi.test';
+import { runWave30TechBionicsModuleTests } from './wave30TechBionicsModule.test';
+import { runWave31IdeoligionFaithModuleTests } from './wave31IdeoligionFaithModule.test';
+import { runWave32LivingJobsMarketModuleTests } from './wave32LivingJobsMarketModule.test';
+import { runWave33ArchitecturalEvolutionModuleTests } from './wave33ArchitecturalEvolutionModule.test';
+import { runWave34FrontierTransportModuleTests } from './wave34FrontierTransportModule.test';
+import { runWave35NorlandCourtCombatModuleTests } from './wave35NorlandCourtCombatModule.test';
+import { runWave36DynamicThreatDirectorModuleTests } from './wave36DynamicThreatDirectorModule.test';
+import { runWave37GrandWorldMapModuleTests } from './wave37GrandWorldMapModule.test';
+import { runWave38GrandWorldMapCanvasTests } from './wave38GrandWorldMapCanvas.test';
+import { runWave39LayeredDefenseModuleTests } from './wave39LayeredDefenseModule.test';
+import { runWave40OffensiveRaidMapModuleTests } from './wave40OffensiveRaidMapModule.test';
+import { runWave41AiMindDialogueModuleTests } from './wave41AiMindDialogueModule.test';
+import { runWave42ProactiveStewardAiTests } from './wave42ProactiveStewardAi.test';
+import { runWave43ArchitectCleanerNightlifeTests } from './wave43ArchitectCleanerNightlife.test';
+import { runWave44GovernmentCivilWarModuleTests } from './wave44GovernmentCivilWarModule.test';
+import { runWave45MayorPetsAndCivDriveTests } from './wave45MayorPetsAndCivDrive.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5948,6 +5975,33 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 228 (Wave 28 Entry Bundle Diet <=260 kB + 1-Tap Machine & Frontier Sculpture UI — TileContextCard, ResearchTradeModal & >=44px)',fn:async()=>{const r=await runWave28BundleDietAndMachineUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 229 (Wave 28 Autopilot Late-Game Drug Lab/Smelter/Art Bench & Leader LLM Industrial Directives — Day 10+/14+ Scaling & Crew Isolation)',fn:async()=>{const r=await runWave28AutopilotProdIIILlmTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 230 (Wave 28 2.5D RimWorld Production Machines III Visuals — Smelter, Deep Drill, Drug Lab, Art Bench, Sun Lamp & Parity)',fn:async()=>{const r=await runWave28MachinesIIIVisualsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 231 (Wave 29 RimWorld Power Grid Core — Wood/Chemfuel Generators, Wind Clearance, Watermill, Geothermal 3600W Geysers, Vanometric & Power Switch)',fn:async()=>{const r=await runWave29PowerGridCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 232 (Wave 29 RimWorld Power Grid Breakdown, Refuel & Switch UI — TileContextCard, Overview Card, >=44px & <=165 kB)',fn:async()=>{const r=await runWave29PowerGridUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 233 (Wave 29 Autopilot Generator Refueling, Power Grid Scaling & Leader LLM Power Directives — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave29AutopilotPowerLlmTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 234 (Wave 29 2.5D RimWorld Power Generators & Untapped Steam Geysers Visuals — Zero Math.random, lowPerf & Parity)',fn:async()=>{const r=await runWave29PowerGridVisualsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 235 (Wave 30 P0 Live Utility AI Cleaning Urgency, Wall Repair Priority & Anti-Endless-Research Delegation)',fn:async()=>{const r=await runWave30CleanDelegationAiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 236 (Wave 30 P0 Live Day 30+ Deadlock Fix — Universal Breached Building Repair, Zero Permanent Raid Veto & Auto Starship Launch)',fn:async()=>{const r=await runWave30Day30DeadlockFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 237 (Wave 30 P0 Live AI Mind & Inter-AI Council Chat HUD — WatchBar 1-Tap Pill & PhoneBrain Mind Tab)',fn:async()=>{const r=await runWave30LiveAiMindHudTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 238 (Wave 30 P0 Live Runtime Bridge Steward — Day 61 Auto Mining/Chopping/Reforestation, Live AI Mind & Grand World Tick)',fn:async()=>{const r=await runWave30LiveBridgeStewardTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 239 (Wave 30 P0 Live Grand Continental Atlas, Offensive Raid Launch & Norland Shadow Ops in WorldModal)',fn:async()=>{const r=await runWave30LiveWorldMapUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 240 (Wave 30 P0 Live Religions/AI Cult, 14 Living Professions/Market & 3-Tier Bionics Clinic UI in CivicDynastyTab)',fn:async()=>{const r=await runWave30SocietyFaithUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 241 (Wave 30 Interactive 24x18 Tactical Assault Map View — 4 Architectures, 5 Strategies, Physical Loot & Extraction UI)',fn:async()=>{const r=await runWave30TacticalAssaultUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 242 (Deep 22-Node 6-Era Tech Tree + Mandatory Multi-Day Bed Rest, Combat Limb Loss & Peg-Leg/Steel/Bionic/Neural AI Implants)',fn:async()=>{const r=await runWave30TechBionicsModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 243 (RimWorld Ideoligion, Religions Traditional -> AI Singularity Machine Cults, Specialist Roles & Matriarch 5-8d Prophecies)',fn:async()=>{const r=await runWave31IdeoligionFaithModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 244 (14 Living Professions + Norland Wage Circulation, Domestic Market, Commodity Market Cap & Captive Labor Shift)',fn:async()=>{const r=await runWave32LivingJobsMarketModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 245 (Civilization Architectural Tier-Up Wood->Stone->Steel, 5 Grand Blueprints, Mechanized Farming & Biotech Helper Mechs)',fn:async()=>{const r=await runWave33ArchitecturalEvolutionModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 246 (Frontier Fishing Piers, Wild Horse Taming/Mounted Riding & 5-Mode Transport Fleet — Boats, Wagons, Rovers, Pods)',fn:async()=>{const r=await runWave34FrontierTransportModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 247 (Norland Injury-Ticket Combat, Noble Stewards 3-Day Mandates & Coups, Physical Knowledge Books, Shadow Ops & AI Innovation Lab)',fn:async()=>{const r=await runWave35NorlandCourtCombatModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 248 (Non-Repetitive RimWorld Dynamic Threat & Disaster Director — Wildlife, 7 Disasters, Viking Longships, Kingdoms, Drop-Pods & Mechs)',fn:async()=>{const r=await runWave36DynamicThreatDirectorModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 249 (Living 16x12 Grand Overworld Map — 7 Unique Regions, 6 World Powers, Clans, Multi-Day Expeditions & Autonomous Geopolitics)',fn:async()=>{const r=await runWave37GrandWorldMapModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 250 (Illustrated Continental Grand World Map Canvas — Cartographic SVG, Clan Borders, Sea Lanes & 0 Plain Dots)',fn:async()=>{const r=await runWave38GrandWorldMapCanvasTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 251 (RimWorld Strong Layered Defense — 55%/75% Cover, 6 Turret Types + Mortar, Spike Traps + 5 IEDs & Chain-Explosion Physics)',fn:async()=>{const r=await runWave39LayeredDefenseModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 252 (RimWorld-Style Offensive Faction & Kingdom Raids — Switchable 24x18 Tactical Assault Maps, Looting & Extraction)',fn:async()=>{const r=await runWave40OffensiveRaidMapModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 253 (Transparent AI Mind-Reader, Ranked Decision Explainability & Inter-AI Council Dialogue Panel)',fn:async()=>{const r=await runWave41AiMindDialogueModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 254 (Proactive Colony Steward AI — Day 61 Anti-Gabut Mining, Expanding Chopping, Natural Reforestation & Deadlock Sweeper)',fn:async()=>{const r=await runWave42ProactiveStewardAiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 255 (Dedicated Master Architect Road Paving, Post-Raid Colony Cleaner & Evening Tavern Nightlife/Drinking Revelry)',fn:async()=>{const r=await runWave43ArchitectCleanerNightlifeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 256 (Autonomous Prison, Physical Carry-to-Hospital Rescue, Corpse Burial, Military Corps, Dictator Drift & Religious Civil Wars)',fn:async()=>{const r=await runWave44GovernmentCivilWarModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 257 (Mayor Manor & Council Hall, Visible Weddings, Tracker Dog/Husky/Mastiff/Cat Pets & Proactive Raid/Trade/Colonize Civ Drive)',fn:async()=>{const r=await runWave45MayorPetsAndCivDriveTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

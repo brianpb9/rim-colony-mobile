@@ -158,6 +158,59 @@ import {
   stepAlliedRangers,
 } from './world/world';
 import { getWorldDay, syncWorldDay } from './world/worldCalendar';
+import {
+  createAiMindStream,
+  deserializeAiMindStream,
+  extractColonyTelemetrySnapshot,
+  recordAiThought,
+  recordInterAiDialogue,
+  serializeAiMindStream,
+  synthesizeGroundedCouncilExchange,
+  type AiMindStreamState,
+  type AiThoughtCategory,
+  type AiThoughtOption,
+  type ColonyTelemetrySnapshot,
+} from './systems/aiThoughtStream';
+import {
+  deserializeGrandWorldMap,
+  generateGrandWorldMap,
+  serializeGrandWorldMap,
+  stepGrandWorldTurn,
+  type CompactGrandWorldSave,
+  type GrandWorldMapState,
+} from './systems/grandWorldMap';
+import {
+  createIdeoligionFaithState,
+  deserializeIdeoligionFaithState,
+  maybeIssueDisasterProphecy,
+  stepDailyWorshipAndFaith,
+  type DailyFaithColonistInput,
+  type IdeoligionFaithState,
+} from './systems/ideoligionFaith';
+import {
+  assignColonyProfessions,
+  createInitialDomesticEconomyState,
+  decayMarketSaturationDaily,
+  deserializeDomesticEconomyState,
+  stepDailyWageAndMarketCycle,
+  type ColonyProfessionNeeds,
+  type ColonyProfessionRosterSummary,
+  type DomesticEconomyState,
+  type DomesticStock,
+  type MarketColonistInput,
+  type ProfessionColonistInput,
+  type ProfessionId,
+} from './systems/livingJobsMarket';
+import {
+  deserializeTacticalAssault,
+  serializeTacticalAssault,
+  type SerializedTacticalAssault,
+  type TacticalAssaultState,
+} from './systems/offensiveRaidMap';
+import {
+  stepProactiveColonySteward,
+  type ProactiveStewardStepResult,
+} from './systems/proactiveColonySteward';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -268,6 +321,23 @@ const BEAT_COOLDOWN_SEC = 25;
 export const LIVE_CAMP_NEWS_CAP = 24;
 export const SEASONAL_FAIR_SILVER_COST = 10;
 
+export interface LivingExpansionStorage {
+  version: 1;
+  lastExpansionDay: number;
+  /** Compact serialized AiMindStreamState payload object (strictly < 3 KB in saves). */
+  aiMind?: unknown;
+  /** Compact seed + delta GrandWorldMap save (strictly < 3 KB in saves). */
+  grandWorld?: CompactGrandWorldSave;
+  /** Compact map of adult colonistId -> ProfessionId. */
+  professionsByColonist?: Record<string, ProfessionId>;
+  /** Compact DomesticEconomyState (Norland wages, prices, wallets, saturation). */
+  domesticEconomy?: DomesticEconomyState;
+  /** Compact IdeoligionFaithState (creeds, specialist roles, Matriarch prophecies). */
+  ideoligion?: IdeoligionFaithState;
+  /** Compact active TacticalAssaultState (< 4 KB), omitted when no raid is active. */
+  offensiveAssault?: SerializedTacticalAssault;
+}
+
 type BridgeAugmentedState = GameState & {
   signatureStories16?: SignatureStories16State;
   everydayBonds16?: EverydayBonds16State;
@@ -277,6 +347,7 @@ type BridgeAugmentedState = GameState & {
   tacticalMedicine17?: TacticalMedicine17State;
   geopoliticsLegacy17?: GeopoliticsLegacy17State;
   transportOrbit17?: TransportAndOrbit17State;
+  livingExpansion?: LivingExpansionStorage;
 };
 
 export interface AutopilotGuildContractResult {
@@ -433,6 +504,10 @@ interface BridgeRuntimeClock {
   lastTierId: SettlementTierId;
   lastSettlementReport: SettlementProgressionReport | null;
   lastHaulAudit: HaulLogisticsAudit | null;
+  lastStewardRepairSig: string;
+  lastCouncilSim: number;
+  lastCouncilSig: string;
+  lastCouncilRaidSignal: boolean;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -495,6 +570,10 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastTierId: 'camp',
     lastSettlementReport: null,
     lastHaulAudit: null,
+    lastStewardRepairSig: '',
+    lastCouncilSim: -Infinity,
+    lastCouncilSig: '',
+    lastCouncilRaidSignal: false,
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -2799,6 +2878,945 @@ export function stepLiveRanchAndCaptives(
 }
 
 // ============================================================================
+// Wave 30 P0 Live Wiring: Living Expansion Metadata, Day-61 Proactive Steward,
+// Grounded Inter-AI Council Stream, Grand World, Professions, Market & Faith
+// ============================================================================
+
+const LIVE_AI_MIND_PERSIST_THOUGHTS = 3;
+const LIVE_AI_MIND_PERSIST_DIALOGUES = 4;
+const LIVE_AI_MIND_PERSIST_MAX_BYTES = 1100;
+const LIVE_GRAND_WORLD_PERSIST_CHRONICLE = 3;
+
+interface LivingExpansionRuntimeCache {
+  aiMind?: AiMindStreamState;
+  aiMindSourceRef?: unknown;
+  grandWorld?: GrandWorldMapState;
+  grandWorldSourceRef?: CompactGrandWorldSave;
+  professions?: ColonyProfessionRosterSummary;
+  professionsKey?: string;
+  domesticEconomyFallback?: DomesticEconomyState;
+  ideoligionFallback?: IdeoligionFaithState;
+  offensiveAssault?: TacticalAssaultState | null;
+  offensiveAssaultSourceRef?: SerializedTacticalAssault;
+}
+
+const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
+
+function getExpansionCache(s: GameState): LivingExpansionRuntimeCache {
+  let cache = expansionRuntimeCache.get(s);
+  if (!cache) {
+    cache = {};
+    expansionRuntimeCache.set(s, cache);
+  }
+  return cache;
+}
+
+function ensureLivingExpansionStorage(s: GameState): LivingExpansionStorage {
+  const aug = s as BridgeAugmentedState;
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {
+      version: 1,
+      lastExpansionDay: 0,
+    };
+  }
+  return aug.livingExpansion;
+}
+
+function encodeCompactAiMindForSave(
+  stream: AiMindStreamState,
+  aggressivePrune = false
+): unknown {
+  let maxThoughts = aggressivePrune ? 2 : LIVE_AI_MIND_PERSIST_THOUGHTS;
+  let maxDialogues = aggressivePrune ? 4 : LIVE_AI_MIND_PERSIST_DIALOGUES;
+  const byteBudget = aggressivePrune ? 1200 : LIVE_AI_MIND_PERSIST_MAX_BYTES;
+
+  let json = '';
+  for (;;) {
+    const trimmed: AiMindStreamState = {
+      thoughts: stream.thoughts.slice(-maxThoughts),
+      dialogues: stream.dialogues.slice(-maxDialogues),
+      nextId: stream.nextId,
+    };
+    json = serializeAiMindStream(trimmed);
+    if (json.length <= byteBudget || (maxThoughts <= 1 && maxDialogues <= 2)) {
+      break;
+    }
+    if (maxDialogues > maxThoughts * 2) {
+      maxDialogues = Math.max(2, maxDialogues - 2);
+    } else {
+      maxThoughts = Math.max(1, maxThoughts - 1);
+      maxDialogues = Math.max(2, maxDialogues - 2);
+    }
+  }
+
+  try {
+    return JSON.parse(json);
+  } catch {
+    return {
+      thoughts: stream.thoughts.slice(-1),
+      dialogues: stream.dialogues.slice(-2),
+      nextId: stream.nextId,
+    };
+  }
+}
+
+function encodeCompactGrandWorldForSave(
+  world: GrandWorldMapState,
+  aggressivePrune = false
+): CompactGrandWorldSave {
+  const compact = serializeGrandWorldMap(world);
+  const maxChronicle = aggressivePrune ? 2 : LIVE_GRAND_WORLD_PERSIST_CHRONICLE;
+  if (compact.ch.length > maxChronicle) {
+    compact.ch = compact.ch.slice(-maxChronicle);
+  }
+  return compact;
+}
+
+function pruneDomesticEconomyInPlace(s: GameState, econ: DomesticEconomyState): void {
+  const livingIds = new Set<string>();
+  for (const p of s.pawns ?? []) {
+    if (p.faction === 'colony' && !p.dead) livingIds.add(p.id);
+  }
+  for (const [id, bal] of Object.entries(econ.wallets)) {
+    if (!livingIds.has(id) && (!Number.isFinite(bal) || bal <= 0)) {
+      delete econ.wallets[id];
+    }
+  }
+}
+
+function pruneIdeoligionInPlace(s: GameState, faith: IdeoligionFaithState): void {
+  const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+  for (const [ritualId, untilDay] of Object.entries(faith.ritualCooldownUntilDay)) {
+    if (typeof untilDay !== 'number' || !Number.isFinite(untilDay) || untilDay <= currentDay) {
+      delete faith.ritualCooldownUntilDay[ritualId as keyof typeof faith.ritualCooldownUntilDay];
+    }
+  }
+  if (faith.activeRitualBuff && currentDay > faith.activeRitualBuff.expiresDay) {
+    faith.activeRitualBuff = null;
+  }
+  const entries = Object.entries(faith.colonists);
+  if (entries.length > 14) {
+    const livingIds = new Set<string>();
+    for (const p of s.pawns ?? []) {
+      if (p.faction === 'colony' && !p.dead) livingIds.add(p.id);
+    }
+    for (const [id, cf] of entries) {
+      if (!livingIds.has(id) && !cf.role) {
+        delete faith.colonists[id];
+      }
+    }
+  }
+}
+
+function countDamagedColonyStructures(s: GameState): number {
+  const idx = getColonyIndex(s);
+  let count = 0;
+  for (const list of Object.values(idx.structureTiles)) {
+    if (!Array.isArray(list)) continue;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t.structure && t.structure.hp < t.structure.maxHp && t.designation !== 'deconstruct') {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function buildProfessionInputs(
+  s: GameState,
+  persistedMap?: Record<string, ProfessionId>
+): ProfessionColonistInput[] {
+  const captives = (s as BridgeAugmentedState).everydayBonds16?.captives ?? {};
+  const list: ProfessionColonistInput[] = [];
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony') continue;
+    const cap = captives[p.id];
+    const isCaptive = Boolean(cap && cap.status === 'held');
+    list.push({
+      id: p.id,
+      name: p.name,
+      skills: p.skills ?? {},
+      passions: p.passions,
+      age: p.age,
+      isYouth: p.isYouth,
+      dead: p.dead,
+      downed: p.downed,
+      isCaptive,
+      currentProfession: persistedMap?.[p.id] ?? null,
+      trait: p.trait,
+    });
+  }
+  return list;
+}
+
+function buildColonyProfessionNeeds(s: GameState): ColonyProfessionNeeds {
+  const campCrew = getLivingAtCampColonists(s);
+  const idx = getColonyIndex(s);
+  const activeRaiders = getActiveRaidAttackers(s);
+  const captivesCount = getCaptiveRosterSummary(s).totalHeld;
+  const effectiveMeals =
+    Math.floor(s.resources?.meal ?? 0) + Math.floor((s.resources?.raw_food ?? 0) * 0.5);
+  const woundedCount = campCrew.filter(
+    (p) => p.downed || p.bleeding > 0 || p.hp < p.maxHp * 0.8 || Boolean(p.illness)
+  ).length;
+  const avgMood =
+    campCrew.length > 0
+      ? campCrew.reduce((acc, p) => acc + (p.mood ?? 70), 0) / campCrew.length
+      : 70;
+  const damagedCount = countDamagedColonyStructures(s);
+  const blueprintsCount = idx.blueprints?.length ?? 0;
+
+  return {
+    foodShortage: effectiveMeals < Math.max(4, campCrew.length * 2),
+    constructionBacklog: blueprintsCount + damagedCount,
+    woundedCount,
+    captivesCount,
+    raidThreat:
+      activeRaiders.length > 0
+        ? 85
+        : Math.min(75, (s.raidsDefeated ?? 0) * 10 + ((s.day ?? 1) >= 10 ? 25 : 10)),
+    oreShortage: (s.resources?.steel ?? 0) < 60 || (s.resources?.stone ?? 0) < 50,
+    apparelShortage: campCrew.some((p) => !p.worn || p.worn.condition < 45),
+    activeResearch: Boolean(s.research?.activeTech),
+    moraleCrisis: avgMood < 52,
+    hasLivestock: Boolean(
+      s.animalHusbandry?.animals?.some((a) => !a.dead && a.kind === 'livestock')
+    ),
+    activeMarket: Boolean(
+      s.trader?.available ||
+        (idx.structureCounts.tavern_bar ?? 0) > 0 ||
+        (idx.structureCounts.hearth_cafe ?? 0) > 0
+    ),
+    smithingBacklog: weaponQueue(s).length > 0,
+  };
+}
+
+/**
+ * Pure typed accessor for the live AI Mind & Inter-AI Council Dialogue stream.
+ * Never mutates `state` when `livingExpansion` is not yet initialized.
+ */
+export function getLiveAiMindStream(s: GameState): AiMindStreamState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.aiMind;
+
+  if (cache.aiMind && cache.aiMindSourceRef === persisted) {
+    return cache.aiMind;
+  }
+
+  const hydrated = persisted !== undefined ? deserializeAiMindStream(persisted) : createAiMindStream();
+  cache.aiMind = hydrated;
+  cache.aiMindSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Updates the live AI Mind & Inter-AI Council stream and persists it compactly
+ * under `state.livingExpansion.aiMind` (< 3 KB).
+ */
+export function setLiveAiMindStream(
+  s: GameState,
+  stream: AiMindStreamState
+): AiMindStreamState {
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactAiMindForSave(stream, false);
+  exp.aiMind = compact;
+  cache.aiMind = stream;
+  cache.aiMindSourceRef = compact;
+  return stream;
+}
+
+/**
+ * Pure typed accessor for the seeded 16x12 Grand Continental World Map.
+ * Hydrates from compact `state.livingExpansion.grandWorld` if present, or
+ * deterministically generates from `deriveWorldSeed(state)` without mutating `state`.
+ */
+export function getLiveGrandWorld(s: GameState): GrandWorldMapState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.grandWorld;
+
+  if (cache.grandWorld && cache.grandWorldSourceRef === persisted) {
+    return cache.grandWorld;
+  }
+
+  let world: GrandWorldMapState;
+  if (persisted && persisted.v === 1) {
+    world = deserializeGrandWorldMap(persisted);
+  } else {
+    world = generateGrandWorldMap(deriveWorldSeed(s));
+    world.currentDay = Math.max(1, Math.floor(s.day ?? 1));
+  }
+  cache.grandWorld = world;
+  cache.grandWorldSourceRef = persisted;
+  return world;
+}
+
+/**
+ * Persists a Grand World Map compactly under `state.livingExpansion.grandWorld`.
+ */
+export function setLiveGrandWorld(
+  s: GameState,
+  world: GrandWorldMapState
+): GrandWorldMapState {
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactGrandWorldForSave(world, false);
+  exp.grandWorld = compact;
+  cache.grandWorld = world;
+  cache.grandWorldSourceRef = compact;
+  return world;
+}
+
+/**
+ * Pure typed accessor for the colony's 14 Living Professions roster.
+ * Never mutates `state` or `pawn.roles`/`pawn.priorities`.
+ */
+export function getLiveProfessions(s: GameState): ColonyProfessionRosterSummary {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persistedMap = aug.livingExpansion?.professionsByColonist;
+  const colonySig = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony')
+    .map((p) => `${p.id}:${p.dead ? 'D' : p.downed ? 'd' : 'a'}:${persistedMap?.[p.id] ?? ''}`)
+    .join('|');
+  const key = `${s.day ?? 1}|${colonySig}|${Math.floor(s.resources?.meal ?? 0)}:${Math.floor(s.resources?.steel ?? 0)}`;
+
+  if (cache.professions && cache.professionsKey === key) {
+    return cache.professions;
+  }
+
+  const roster = assignColonyProfessions(
+    buildProfessionInputs(s, persistedMap),
+    buildColonyProfessionNeeds(s)
+  );
+  cache.professions = roster;
+  cache.professionsKey = key;
+  return roster;
+}
+
+/**
+ * Pure typed accessor for Norland Domestic Economy (wages, domestic prices,
+ * household wallets, commodity market cap saturation).
+ * Never mutates `state` when `livingExpansion` is not yet initialized.
+ */
+export function getLiveDomesticEconomy(s: GameState): DomesticEconomyState {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.domesticEconomy;
+  if (persisted) {
+    if (typeof persisted === 'string') {
+      return deserializeDomesticEconomyState(persisted);
+    }
+    return persisted;
+  }
+  const cache = getExpansionCache(s);
+  if (!cache.domesticEconomyFallback) {
+    cache.domesticEconomyFallback = createInitialDomesticEconomyState(
+      Math.max(60, Math.floor(s.resources?.silver ?? 120)),
+      10
+    );
+  }
+  return cache.domesticEconomyFallback;
+}
+
+/**
+ * Persists a `DomesticEconomyState` cleanly under `state.livingExpansion.domesticEconomy`.
+ */
+export function setLiveDomesticEconomy(
+  s: GameState,
+  econ: DomesticEconomyState
+): DomesticEconomyState {
+  const exp = ensureLivingExpansionStorage(s);
+  pruneDomesticEconomyInPlace(s, econ);
+  exp.domesticEconomy = econ;
+  getExpansionCache(s).domesticEconomyFallback = econ;
+  return econ;
+}
+
+/**
+ * Pure typed accessor for Colony Ideoligion, Religions (including AI Machine Cults)
+ * and Norland Matriarch 5–8 Day Disaster Prophecies.
+ * Never mutates `state` when `livingExpansion` is not yet initialized.
+ */
+export function getLiveIdeoligion(s: GameState): IdeoligionFaithState {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.ideoligion;
+  if (persisted) {
+    if (typeof persisted === 'string') {
+      const parsed = deserializeIdeoligionFaithState(persisted);
+      if (parsed) return parsed;
+    } else {
+      return persisted;
+    }
+  }
+  const cache = getExpansionCache(s);
+  if (!cache.ideoligionFallback) {
+    const livingIds = (s.pawns ?? [])
+      .filter((p) => p.faction === 'colony' && !p.dead)
+      .map((p) => p.id);
+    cache.ideoligionFallback = createIdeoligionFaithState('church_of_dawn', {
+      foundedDay: Math.max(1, Math.floor(s.day ?? 1)),
+      colonistIds: livingIds,
+    });
+  }
+  return cache.ideoligionFallback;
+}
+
+/**
+ * Persists an `IdeoligionFaithState` cleanly under `state.livingExpansion.ideoligion`.
+ */
+export function setLiveIdeoligion(
+  s: GameState,
+  faith: IdeoligionFaithState
+): IdeoligionFaithState {
+  const exp = ensureLivingExpansionStorage(s);
+  pruneIdeoligionInPlace(s, faith);
+  exp.ideoligion = faith;
+  getExpansionCache(s).ideoligionFallback = faith;
+  return faith;
+}
+
+/**
+ * Pure typed accessor for an active Offensive Faction Raid (`24x18` Tactical Assault Map).
+ * Returns `null` when no offensive raid is active; never mutates `state`.
+ */
+export function getLiveOffensiveAssault(s: GameState): TacticalAssaultState | null {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.offensiveAssault;
+
+  if (cache.offensiveAssault !== undefined && cache.offensiveAssaultSourceRef === persisted) {
+    return cache.offensiveAssault;
+  }
+
+  if (persisted && persisted.v === 2) {
+    const hydrated = deserializeTacticalAssault(persisted);
+    cache.offensiveAssault = hydrated;
+    cache.offensiveAssaultSourceRef = persisted;
+    return hydrated;
+  }
+
+  cache.offensiveAssault = null;
+  cache.offensiveAssaultSourceRef = undefined;
+  return null;
+}
+
+/**
+ * Attaches, updates, or clears (`null`) the active Offensive Tactical Assault
+ * cleanly in both live WeakMap cache and compact `state.livingExpansion.offensiveAssault`.
+ */
+export function setLiveOffensiveAssault(
+  s: GameState,
+  assault: TacticalAssaultState | null
+): TacticalAssaultState | null {
+  const cache = getExpansionCache(s);
+  if (!assault) {
+    cache.offensiveAssault = null;
+    cache.offensiveAssaultSourceRef = undefined;
+    const aug = s as BridgeAugmentedState;
+    if (aug.livingExpansion && 'offensiveAssault' in aug.livingExpansion) {
+      delete aug.livingExpansion.offensiveAssault;
+    }
+    return null;
+  }
+
+  const exp = ensureLivingExpansionStorage(s);
+  const compact = serializeTacticalAssault(assault);
+  exp.offensiveAssault = compact;
+  cache.offensiveAssault = assault;
+  cache.offensiveAssaultSourceRef = compact;
+  return assault;
+}
+
+/**
+ * Produces a strictly size-bounded copy of `state.livingExpansion` for save-time compaction
+ * (keeps full Autopilot saves strictly < 120 KB). Pure read-only with respect to `state`.
+ */
+export function compactLivingExpansionMetadata(
+  s: GameState,
+  aggressivePrune = false
+): LivingExpansionStorage | undefined {
+  const aug = s as BridgeAugmentedState;
+  const exp = aug.livingExpansion;
+  if (!exp || typeof exp !== 'object') return undefined;
+
+  const out: LivingExpansionStorage = {
+    version: 1,
+    lastExpansionDay: Math.max(0, Math.floor(exp.lastExpansionDay ?? 0)),
+  };
+
+  if (exp.aiMind !== undefined) {
+    const stream = getLiveAiMindStream(s);
+    out.aiMind = encodeCompactAiMindForSave(stream, aggressivePrune);
+  }
+  if (exp.grandWorld) {
+    const world = getLiveGrandWorld(s);
+    out.grandWorld = encodeCompactGrandWorldForSave(world, aggressivePrune);
+  }
+  if (exp.professionsByColonist && typeof exp.professionsByColonist === 'object') {
+    out.professionsByColonist = { ...exp.professionsByColonist };
+  }
+  if (exp.domesticEconomy) {
+    const econCopy: DomesticEconomyState = {
+      ...exp.domesticEconomy,
+      marketPrices: { ...exp.domesticEconomy.marketPrices },
+      wallets: { ...exp.domesticEconomy.wallets },
+      marketCapSaturation: { ...exp.domesticEconomy.marketCapSaturation },
+      dailyLedger: {
+        ...exp.domesticEconomy.dailyLedger,
+        goodsBoughtByType: { ...exp.domesticEconomy.dailyLedger.goodsBoughtByType },
+      },
+    };
+    pruneDomesticEconomyInPlace(s, econCopy);
+    out.domesticEconomy = econCopy;
+  }
+  if (exp.ideoligion) {
+    const faithCopy: IdeoligionFaithState = {
+      ...exp.ideoligion,
+      colonists: { ...exp.ideoligion.colonists },
+      ritualCooldownUntilDay: { ...exp.ideoligion.ritualCooldownUntilDay },
+      matriarch: {
+        ...exp.ideoligion.matriarch,
+        activeProphecy: exp.ideoligion.matriarch.activeProphecy
+          ? { ...exp.ideoligion.matriarch.activeProphecy }
+          : null,
+      },
+      activeRitualBuff: exp.ideoligion.activeRitualBuff
+        ? { ...exp.ideoligion.activeRitualBuff }
+        : null,
+    };
+    pruneIdeoligionInPlace(s, faithCopy);
+    out.ideoligion = faithCopy;
+  }
+  if (exp.offensiveAssault) {
+    out.offensiveAssault = exp.offensiveAssault;
+  }
+
+  return out;
+}
+
+// ----------------------------------------------------------------------------
+// Part A: LIVE Day-61 Anti-Gabut Proactive Steward + AI Mind Recording
+// ----------------------------------------------------------------------------
+
+function recordStewardInitiativeToAiMind(
+  s: GameState,
+  res: ProactiveStewardStepResult
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? s.hour : 10;
+  const campCrew = getLivingAtCampColonists(s);
+
+  const leaderPawn =
+    campCrew.find((p) => p.id === s.mayorId || p.isMayor) ?? campCrew[0];
+  const leaderId = leaderPawn?.id ?? 'leader';
+  const leaderName = leaderPawn?.name ?? 'Leader AI';
+
+  const stewardPawn = campCrew
+    .filter((p) => p.id !== leaderId && !p.downed)
+    .sort(
+      (a, b) =>
+        (b.skills.construction + b.skills.mining + b.skills.growing) -
+          (a.skills.construction + a.skills.mining + a.skills.growing) ||
+        a.id.localeCompare(b.id)
+    )[0];
+  const stewardId = stewardPawn?.id ?? 'steward-ai';
+  const stewardName = stewardPawn?.name ?? 'Colony Steward';
+
+  const actions: string[] = [];
+  if (res.steelMarked > 0) {
+    actions.push(`mark ${res.steelMarked} Steel Ore ${res.steelMarked === 1 ? 'vein' : 'veins'}`);
+  }
+  if (res.stoneMarked > 0) {
+    actions.push(`mark ${res.stoneMarked} Rock ${res.stoneMarked === 1 ? 'outcrop' : 'outcrops'}`);
+  }
+  if (res.choppedMarked > 0) {
+    actions.push(`chop ${res.choppedMarked} exterior ${res.choppedMarked === 1 ? 'tree' : 'trees'}`);
+  }
+  if (res.treesRegrown > 0) {
+    actions.push(`regrow ${res.treesRegrown} wild ${res.treesRegrown === 1 ? 'sapling' : 'saplings'}`);
+  }
+  if (res.builderRestoredName) {
+    actions.push(`restore Builder priority on ${res.builderRestoredName}`);
+  }
+  if (res.repairsQueued > 0) {
+    actions.push(
+      `repair ${res.repairsQueued} damaged ${res.repairsQueued === 1 ? 'structure' : 'structures'}`
+    );
+  }
+  if (res.deadlocksCleared > 0) {
+    actions.push(
+      `clear ${res.deadlocksCleared} deadlocked ${res.deadlocksCleared === 1 ? 'project' : 'projects'}`
+    );
+  }
+
+  const category: AiThoughtCategory =
+    res.builderRestoredId ||
+    res.deadlocksCleared > 0 ||
+    (res.repairsQueued > 0 && res.minedMarked === 0 && res.choppedMarked === 0)
+      ? 'building'
+      : 'economy';
+
+  const woodNow = Math.floor(s.resources?.wood ?? 0);
+  const steelNow = Math.floor(s.resources?.steel ?? 0);
+  const stoneNow = Math.floor(s.resources?.stone ?? 0);
+  const situationParts = [
+    `Day ${day} reserves stand at ${woodNow} Wood, ${steelNow} Steel, and ${stoneNow} Stone`,
+  ];
+  if (res.repairsQueued > 0) {
+    situationParts.push(
+      `${res.repairsQueued} damaged ${res.repairsQueued === 1 ? 'structure' : 'structures'} need repair`
+    );
+  }
+  if (res.deadlocksCleared > 0) {
+    situationParts.push(
+      `${res.deadlocksCleared} unpaid autonomy ${res.deadlocksCleared === 1 ? 'project' : 'projects'} stalled`
+    );
+  }
+
+  const chosenLabel =
+    actions.length > 0
+      ? `Execute proactive steward pass: ${actions.slice(0, 3).join(', ')}`
+      : 'Execute proactive colony upkeep pass';
+
+  const optionsConsidered: AiThoughtOption[] = [
+    {
+      label: chosenLabel,
+      score: 94,
+      chosen: true,
+    },
+    {
+      label: 'Wait for colonists to self-assign nearby chores',
+      score: 46,
+      rejectedReason: 'Leaves healthy adults idle while reserves and perimeter walls degrade.',
+    },
+    {
+      label: 'Wait for a passing trade caravan to buy raw materials',
+      score: 32,
+      rejectedReason: 'Spends Silver reserves when safe local veins and trees are reachable.',
+    },
+  ];
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: stewardId,
+    actorName: stewardName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category,
+    situation: `${situationParts.join('; ')}.`,
+    optionsConsidered,
+    decision: `Dispatched proactive colony initiative to ${actions.slice(0, 3).join(' and ') || 'keep work flowing'}.`,
+    actionTaken: res.summaryLine || `Steward AI executed ${actions.join(', ')}.`,
+    outcome: `Active work orders updated (${actions.join(', ')}) so healthy adults stay productive.`,
+  });
+
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: stewardId,
+    speakerName: stewardName,
+    speakerRole: 'Steward AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: res.summaryLine || `Completed proactive upkeep: ${actions.join(', ')}.`,
+    linkedDecisionId,
+  });
+
+  const approvalFocus = res.builderRestoredName
+    ? `Keep ${res.builderRestoredName} prioritized on repairs while haulers and miners clear the queue.`
+    : res.deadlocksCleared > 0
+      ? 'Cleared the stalled blueprint queue so settlement expansion resumes cleanly.'
+      : 'Keep mining, timber, and repair shifts moving so no colonist sits idle.';
+
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: leaderId,
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: stewardName,
+    intent: 'approval',
+    message: `Approved. ${approvalFocus}`,
+    linkedDecisionId,
+  });
+
+  setLiveAiMindStream(s, stream);
+}
+
+function stepLiveProactiveSteward(
+  s: GameState,
+  clock: BridgeRuntimeClock,
+  dailyDue: boolean
+): ProactiveStewardStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  // Strictly untouched on Days 1–7 (Seed 154001 / Suite 162) and strictly Autopilot-only
+  if (
+    day < 8 ||
+    !handsFreeActive(s) ||
+    s.autopilot?.enabled !== true ||
+    s.care?.active?.kind === 'trader'
+  ) {
+    return null;
+  }
+
+  const res = stepProactiveColonySteward(s, { force: dailyDue });
+  if (!res.ran) {
+    return res;
+  }
+
+  const repairSig =
+    res.repairsQueued > 0 ? `${day}:${res.repairsQueued}:${res.damagedWoodWalls}` : '';
+  const hasNewRepairDispatch = res.repairsQueued > 0 && repairSig !== clock.lastStewardRepairSig;
+  const tookAction =
+    res.minedMarked > 0 ||
+    res.choppedMarked > 0 ||
+    res.treesRegrown > 0 ||
+    res.builderRestoredId !== null ||
+    res.deadlocksCleared > 0 ||
+    hasNewRepairDispatch;
+
+  if (tookAction) {
+    if (res.repairsQueued > 0) {
+      clock.lastStewardRepairSig = repairSig;
+    }
+    recordStewardInitiativeToAiMind(s, res);
+  } else if (res.repairsQueued === 0) {
+    clock.lastStewardRepairSig = '';
+  }
+
+  return res;
+}
+
+// ----------------------------------------------------------------------------
+// Part B: LIVE Grounded Inter-AI Council Stream (Periodic + Major State Change)
+// ----------------------------------------------------------------------------
+
+function stepLiveGroundedCouncilStream(
+  s: GameState,
+  clock: BridgeRuntimeClock,
+  dailyDue: boolean
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const power = getColonyPower(s);
+  const powerNetW = Math.round(power.generated - power.demand);
+  const powerDeficit = power.demand > 0 && powerNetW < 0;
+  const activeRaiders = getActiveRaidAttackers(s);
+  const raidActive =
+    activeRaiders.length > 0 || Boolean(s.defense || s.pendingRaidNegotiation);
+  const campCrew = getLivingAtCampColonists(s);
+  const injuredCount = campCrew.filter(
+    (p) => p.downed || p.hp < p.maxHp * 0.72 || p.bleeding > 0 || Boolean(p.illness)
+  ).length;
+  const damagedCount = countDamagedColonyStructures(s);
+  const woodLow = (s.resources?.wood ?? 0) < 60;
+  const steelLow = (s.resources?.steel ?? 0) < 40;
+
+  const councilSig = `${raidActive ? 'R' : '-'}:${powerDeficit ? 'P' : '-'}:${damagedCount > 0 ? 'D' : '-'}:${injuredCount > 0 ? 'M' : '-'}:${woodLow ? 'W' : '-'}:${steelLow ? 'S' : '-'}:d${day}`;
+  const periodicDue =
+    clock.lastCouncilSim === -Infinity || s.gameTime - clock.lastCouncilSim >= COARSE_INTERVAL_SEC;
+  const stateChanged = councilSig !== clock.lastCouncilSig;
+
+  if (!periodicDue && !stateChanged && !dailyDue) {
+    return;
+  }
+
+  clock.lastCouncilSim = s.gameTime;
+  clock.lastCouncilSig = councilSig;
+  clock.lastCouncilRaidSignal = Boolean(s.defense || s.pendingRaidNegotiation);
+
+  const idx = getColonyIndex(s);
+  const overrides: Partial<ColonyTelemetrySnapshot> = {};
+
+  if (powerDeficit || (power.demand > 0 && powerNetW < 60 && power.storedWh < 70)) {
+    overrides.power = {
+      netW: powerNetW,
+      producedW: Math.round(power.generated),
+      demandW: Math.round(power.demand),
+      batteryPct: Math.max(0, Math.min(100, Math.round((power.storedWh / 200) * 100))),
+      solarPanels: idx.structureCounts.solar_panel ?? 0,
+    };
+  }
+
+  const faith = getLiveIdeoligion(s);
+  if (faith.matriarch.activeProphecy && !faith.matriarch.activeProphecy.resolved) {
+    overrides.prophecy = {
+      title: faith.matriarch.activeProphecy.title,
+      daysUntil: Math.max(1, faith.matriarch.activeProphecy.daysUntilImpact),
+      severity: 'high',
+    };
+  } else if (s.season === 'autumn') {
+    const seasonProgress = ((day - 1) % 15) + 1;
+    const daysLeft = 15 - seasonProgress;
+    if (daysLeft <= 5) {
+      overrides.upcomingWinterDays = Math.max(1, daysLeft);
+    }
+  }
+
+  if (raidActive) {
+    overrides.focusTopic = 'raid';
+  } else if (injuredCount > 0) {
+    overrides.focusTopic = 'medical';
+  } else if (powerDeficit) {
+    overrides.focusTopic = 'power';
+  } else if (overrides.prophecy || overrides.upcomingWinterDays !== undefined) {
+    overrides.focusTopic = 'winter_prophecy';
+  }
+
+  const snapshot = extractColonyTelemetrySnapshot(s, overrides);
+  const current = getLiveAiMindStream(s);
+  const updated = synthesizeGroundedCouncilExchange(current, snapshot, { maxExchanges: 1 });
+  setLiveAiMindStream(s, updated);
+}
+
+// ----------------------------------------------------------------------------
+// Part C: LIVE Daily Grand Overworld + Professions + Economy + Ideoligion Tick
+// ----------------------------------------------------------------------------
+
+function stepLiveExpansionDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+
+  // Sync any in-place UI edits to cached Grand World or active Offensive Assault
+  if (cache.grandWorld && exp.grandWorld) {
+    const syncedWorld = encodeCompactGrandWorldForSave(cache.grandWorld, false);
+    exp.grandWorld = syncedWorld;
+    cache.grandWorldSourceRef = syncedWorld;
+  }
+  if (cache.offensiveAssault) {
+    const syncedAssault = serializeTacticalAssault(cache.offensiveAssault);
+    exp.offensiveAssault = syncedAssault;
+    cache.offensiveAssaultSourceRef = syncedAssault;
+  }
+
+  if (day <= exp.lastExpansionDay) {
+    return;
+  }
+
+  const daysElapsed = exp.lastExpansionDay > 0 ? Math.max(1, day - exp.lastExpansionDay) : 0;
+  exp.lastExpansionDay = day;
+
+  const seed = deriveWorldSeed(s);
+
+  // 1. Grand Overworld Map (deterministic 16x12 continental simulation stepped every 3 days)
+  const world = getLiveGrandWorld(s);
+  stepGrandWorldTurn(world, day, seed);
+  setLiveGrandWorld(s, world);
+
+  // 2. Living Professions (assigns every capable adult cleanly without touching pawn.roles)
+  const roster = assignColonyProfessions(
+    buildProfessionInputs(s, exp.professionsByColonist),
+    buildColonyProfessionNeeds(s)
+  );
+  const nextProfMap: Record<string, ProfessionId> = {};
+  for (let i = 0; i < roster.assignments.length; i++) {
+    const a = roster.assignments[i];
+    nextProfMap[a.colonistId] = a.profession;
+  }
+  exp.professionsByColonist = nextProfMap;
+  cache.professions = roster;
+  cache.professionsKey = undefined;
+
+  // 3. Norland Domestic Economy (wage circulation + commodity saturation recovery;
+  //    uses a read-only stock snapshot so s.resources stays 100% untouched in manual/trader modes)
+  const econ = getLiveDomesticEconomy(s);
+  if (day >= 2) {
+    decayMarketSaturationDaily(econ, Math.max(1, daysElapsed || 1));
+    const captives = (s as BridgeAugmentedState).everydayBonds16?.captives ?? {};
+    const marketColonists: MarketColonistInput[] = [];
+    for (const p of s.pawns ?? []) {
+      if (p.faction !== 'colony') continue;
+      const cap = captives[p.id];
+      marketColonists.push({
+        id: p.id,
+        name: p.name,
+        profession: nextProfMap[p.id],
+        dead: p.dead,
+        downed: p.downed,
+        isCaptive: Boolean(cap && cap.status === 'held'),
+        isYouth: p.isYouth,
+        age: p.age,
+        mood: p.mood,
+        rest: p.rest,
+        food: p.food,
+        apparelCondition: p.worn?.condition ?? 100,
+        needsMedicine: p.bleeding > 0 || Boolean(p.illness) || p.hp < p.maxHp * 0.75,
+      });
+    }
+    const idx = getColonyIndex(s);
+    const extRes = s.resources as unknown as Record<string, number | undefined>;
+    const stockSnapshot: DomesticStock = {
+      meal: Math.max(0, Math.floor(s.resources?.meal ?? 0)),
+      ale: Math.max(
+        0,
+        Math.floor((extRes.ale ?? 0) + ((idx.structureCounts.tavern_bar ?? 0) > 0 ? 6 : 0))
+      ),
+      cloth: Math.max(0, Math.floor(extRes.cloth ?? 0)),
+      medicine: Math.max(0, Math.floor(s.resources?.medicine ?? 0)),
+    };
+    stepDailyWageAndMarketCycle(econ, marketColonists, stockSnapshot, undefined, {
+      useProfessionWeights: true,
+    });
+  }
+  setLiveDomesticEconomy(s, econ);
+
+  // 4. Colony Ideoligion & Matriarch Prophecies
+  const faith = getLiveIdeoligion(s);
+  if (day >= 2) {
+    const idx = getColonyIndex(s);
+    const counts = idx.structureCounts as unknown as Record<string, number | undefined>;
+    const hasAltar = Boolean(
+      (counts.altar ?? 0) > 0 ||
+        (counts.temple ?? 0) > 0 ||
+        (counts.hearth_cafe ?? 0) > 0 ||
+        (counts.grave ?? 0) > 0
+    );
+    const hasTemple = Boolean(
+      (counts.temple ?? 0) > 0 ||
+        ((counts.hearth_cafe ?? 0) > 0 && (counts.art_bench ?? 0) > 0)
+    );
+    const power = getColonyPower(s);
+    const faithColonists: DailyFaithColonistInput[] = (s.pawns ?? [])
+      .filter((p) => p.faction === 'colony')
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        alive: !p.dead,
+      }));
+    stepDailyWorshipAndFaith(faith, faithColonists, {
+      hasAltar,
+      hasTemple,
+      day,
+      hasPoweredTech: power.powered && power.generated > 0,
+      hasBooksOrLibrary: (counts.research_bench ?? 0) > 0,
+      hasLivestockOrTrees: Boolean(
+        s.animalHusbandry?.animals?.some((a) => !a.dead && a.kind === 'livestock')
+      ),
+      hasStrongDefenses: (counts.turret ?? 0) > 0 || (counts.stone_wall ?? 0) >= 8,
+      seed,
+    });
+
+    if (
+      day >= 8 &&
+      (hasAltar || hasTemple) &&
+      !faith.matriarch.activeProphecy &&
+      faith.matriarch.standing > -25 &&
+      day % 10 === 0
+    ) {
+      maybeIssueDisasterProphecy(faith.matriarch, day, seed, { hasAltar, hasTemple });
+    }
+  }
+  setLiveIdeoligion(s, faith);
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -2834,6 +3852,12 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   const dailyDue = s.day > clock.lastDailyBoundaryDay;
 
   if (!coarseDue && !dailyDue) {
+    // O(1) mid-interval raid onset trigger for Live AI Mind Council stream only
+    const raidSignalNow = Boolean(s.defense || s.pendingRaidNegotiation);
+    if (clock.lastCouncilSim !== -Infinity && raidSignalNow !== clock.lastCouncilRaidSignal) {
+      clock.lastCouncilRaidSignal = raidSignalNow;
+      stepLiveGroundedCouncilStream(s, clock, false);
+    }
     return;
   }
 
@@ -2874,6 +3898,13 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
 
   // 5d. Wave 26 Track 2: Live Livestock Ranching & Captive/Warden Governance
   stepLiveRanchAndCaptives(s, { dailyDue });
+
+  // 5e. Wave 30 P0 Live Expansion: Daily Grand Overworld, Living Professions,
+  //     Domestic Economy & Ideoligion tick + Day-8+ Anti-Gabut Proactive Steward AI +
+  //     Live Grounded Inter-AI Council Stream
+  stepLiveExpansionDaily(s);
+  stepLiveProactiveSteward(s, clock, dailyDue);
+  stepLiveGroundedCouncilStream(s, clock, dailyDue);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

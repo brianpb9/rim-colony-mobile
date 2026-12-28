@@ -21,7 +21,6 @@ import { quarryRoute } from './quarry';
 import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
 import { clothStock, sewingLabel, startTailoring, tailoringOrder, warmth } from '../character/wardrobe';
 import { unburiedResident, startBurial } from './burial';
-import { chooseStudy } from './research';
 import { petBreak, startGame } from './company';
 import { planForage } from './forage';
 import { provisionPriority, beginProvision } from './provisions';
@@ -36,7 +35,7 @@ import { hasStorage } from '../zones';
 import { readyToHarvest } from '../harvest';
 import { planRest, restJobLabel } from '../character/rest';
 import { isAtCamp } from '../character/journey';
-import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
+import { getColonyIndex, getRoomAt, isTileEnclosed } from '../colonyIndex';
 import { ROLE_LABELS, STRUCTURES, TECH_TREE } from '../constants';
 import { getAmbientTemperature, getStationRoomWorkModifiers } from '../engine';
 import { canColonyReach, findPath, isTileWalkable } from '../pathfinding';
@@ -70,6 +69,237 @@ function isDefenseOrPerimeterStructure(type: string | undefined): boolean {
   const def = STRUCTURES[type as keyof typeof STRUCTURES];
   if (def?.category === 'defense') return true;
   return type === 'wood_wall' || type === 'stone_wall' || type === 'door';
+}
+
+function isCriticalCampStructure(type: string | undefined): boolean {
+  if (!type) return false;
+  if (isDefenseOrPerimeterStructure(type)) return true;
+  const def = STRUCTURES[type as keyof typeof STRUCTURES];
+  if (def?.category === 'power') return true;
+  return (
+    type === 'solar_panel' ||
+    type === 'battery' ||
+    type === 'ship_reactor' ||
+    type === 'ship_beam' ||
+    type === 'ship_engine' ||
+    type === 'ship_ai_core' ||
+    type === 'ship_casket'
+  );
+}
+
+const HYGIENE_CRITICAL_FIXTURES = new Set<string>(['med_bed', 'stove', 'bed', 'table']);
+
+interface FilthPriorityInfo {
+  filthLevel: number;
+  isIndoor: boolean;
+  roomKind: string | null;
+  nearHygieneFixture: boolean;
+  isVitalRoom: boolean;
+  priorityTier: number;
+  urgencyBoost: number;
+  zoneLabel: string;
+}
+
+function isNearFixtureMatch(
+  state: GameState,
+  tx: number,
+  ty: number,
+  matcher: (st: string) => boolean
+): boolean {
+  const minY = Math.max(0, ty - 2);
+  const maxY = Math.min(state.height - 1, ty + 2);
+  const minX = Math.max(0, tx - 2);
+  const maxX = Math.min(state.width - 1, tx + 2);
+  for (let y = minY; y <= maxY; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = minX; x <= maxX; x++) {
+      const st = row[x]?.structure?.type;
+      if (st && matcher(st)) return true;
+    }
+  }
+  return false;
+}
+
+function classifyFilthTile(state: GameState, t: Tile): FilthPriorityInfo {
+  const filthLevel = Math.max(0, t.filth ?? 0);
+  const room = getRoomAt(state, t.x, t.y);
+  const isIndoor = room !== null;
+  const roomKind = room?.kind ?? null;
+  const nearMedBed = isNearFixtureMatch(state, t.x, t.y, (st) => st === 'med_bed');
+  const nearStove = isNearFixtureMatch(state, t.x, t.y, (st) => st === 'stove');
+  const nearHygieneFixture =
+    nearMedBed ||
+    nearStove ||
+    isNearFixtureMatch(state, t.x, t.y, (st) => HYGIENE_CRITICAL_FIXTURES.has(st));
+  const isHospital = roomKind === 'hospital' || (isIndoor && nearMedBed);
+  const isKitchen = roomKind === 'kitchen' || (isIndoor && nearStove);
+  const isBedroomOrDining =
+    roomKind === 'bedroom' || roomKind === 'barracks' || roomKind === 'dining';
+  const isVitalRoom = isHospital || isKitchen || isBedroomOrDining || (isIndoor && nearHygieneFixture);
+
+  let priorityTier = 0;
+  let urgencyBoost = 0;
+  let zoneLabel = 'colony yard';
+
+  if (isVitalRoom) {
+    zoneLabel = isHospital
+      ? 'hospital'
+      : isKitchen
+        ? 'kitchen'
+        : roomKind === 'dining'
+          ? 'dining room'
+          : 'bedroom';
+    if (filthLevel >= 0.65) {
+      priorityTier = isHospital ? 5 : isKitchen ? 4 : 3;
+      urgencyBoost = 22;
+    } else if (filthLevel >= 0.35) {
+      priorityTier = isHospital ? 3 : 2;
+      urgencyBoost = 14;
+    }
+  } else if (isIndoor) {
+    zoneLabel = roomKind ? `${roomKind} room` : 'indoor room';
+    if (filthLevel >= 0.65) {
+      priorityTier = 2;
+      urgencyBoost = 18;
+    } else if (filthLevel >= 0.35) {
+      priorityTier = 1;
+      urgencyBoost = 14;
+    }
+  } else if (nearHygieneFixture) {
+    zoneLabel = 'camp living area';
+    if (filthLevel >= 0.65) {
+      priorityTier = 1;
+      urgencyBoost = 6;
+    }
+  }
+
+  return {
+    filthLevel,
+    isIndoor,
+    roomKind,
+    nearHygieneFixture,
+    isVitalRoom,
+    priorityTier,
+    urgencyBoost,
+    zoneLabel,
+  };
+}
+
+function pickPriorityFilthSite(
+  state: GameState,
+  pawn: Pawn,
+  tiles: Tile[],
+  allowed: (t: Tile) => boolean
+): { tile: Tile | undefined; info: FilthPriorityInfo | undefined; reason: string } {
+  const eligible: Array<{ t: Tile; info: FilthPriorityInfo; distSq: number }> = [];
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    if (!allowed(t)) continue;
+    const info = classifyFilthTile(state, t);
+    const distSq = (t.x + 0.5 - pawn.x) ** 2 + (t.y + 0.5 - pawn.y) ** 2;
+    eligible.push({ t, info, distSq });
+  }
+  if (eligible.length === 0) return { tile: undefined, info: undefined, reason: '' };
+
+  eligible.sort((a, b) => {
+    if (b.info.priorityTier !== a.info.priorityTier) {
+      return b.info.priorityTier - a.info.priorityTier;
+    }
+    const heavyA = a.info.filthLevel >= 0.65 ? 1 : 0;
+    const heavyB = b.info.filthLevel >= 0.65 ? 1 : 0;
+    if (heavyB !== heavyA) return heavyB - heavyA;
+    if (a.distSq !== b.distSq) return a.distSq - b.distSq;
+    return a.t.y - b.t.y || a.t.x - b.t.x;
+  });
+
+  let blockedBetter = false;
+  for (let i = 0; i < eligible.length; i++) {
+    const entry = eligible[i];
+    if (canWorkHere(state, pawn, entry.t)) {
+      return {
+        tile: entry.t,
+        info: entry.info,
+        reason: blockedBetter ? 'another site was blocked, taking an open route' : '',
+      };
+    }
+    blockedBetter = true;
+  }
+  return { tile: undefined, info: undefined, reason: '' };
+}
+
+interface RepairPriorityInfo {
+  hpRatio: number;
+  isCriticalStruct: boolean;
+  priorityTier: number;
+  urgencyBoost: number;
+}
+
+function classifyRepairTile(t: Tile): RepairPriorityInfo {
+  if (!t.structure) {
+    return { hpRatio: 1, isCriticalStruct: false, priorityTier: 0, urgencyBoost: 0 };
+  }
+  const hpRatio = t.structure.hp / Math.max(1, t.structure.maxHp);
+  const isCriticalStruct = isCriticalCampStructure(t.structure.type);
+  if (hpRatio < 0.5) {
+    return {
+      hpRatio,
+      isCriticalStruct,
+      priorityTier: isCriticalStruct ? 4 : 3,
+      urgencyBoost: 18,
+    };
+  }
+  if (hpRatio < 0.75) {
+    return {
+      hpRatio,
+      isCriticalStruct,
+      priorityTier: isCriticalStruct ? 2 : 1,
+      urgencyBoost: isCriticalStruct ? 12 : 8,
+    };
+  }
+  return { hpRatio, isCriticalStruct, priorityTier: 0, urgencyBoost: 0 };
+}
+
+function pickPriorityRepairSite(
+  state: GameState,
+  pawn: Pawn,
+  tiles: Tile[],
+  allowed: (t: Tile) => boolean
+): { tile: Tile | undefined; info: RepairPriorityInfo | undefined; reason: string } {
+  const eligible: Array<{ t: Tile; info: RepairPriorityInfo; distSq: number }> = [];
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    if (!allowed(t)) continue;
+    const info = classifyRepairTile(t);
+    const distSq = (t.x + 0.5 - pawn.x) ** 2 + (t.y + 0.5 - pawn.y) ** 2;
+    eligible.push({ t, info, distSq });
+  }
+  if (eligible.length === 0) return { tile: undefined, info: undefined, reason: '' };
+
+  eligible.sort((a, b) => {
+    if (b.info.priorityTier !== a.info.priorityTier) {
+      return b.info.priorityTier - a.info.priorityTier;
+    }
+    if (a.info.priorityTier > 0 && Math.abs(a.info.hpRatio - b.info.hpRatio) > 0.05) {
+      return a.info.hpRatio - b.info.hpRatio;
+    }
+    if (a.distSq !== b.distSq) return a.distSq - b.distSq;
+    return a.t.y - b.t.y || a.t.x - b.t.x;
+  });
+
+  let blockedBetter = false;
+  for (let i = 0; i < eligible.length; i++) {
+    const entry = eligible[i];
+    if (canWorkHere(state, pawn, entry.t)) {
+      return {
+        tile: entry.t,
+        info: entry.info,
+        reason: blockedBetter ? 'another site was blocked, taking an open route' : '',
+      };
+    }
+    blockedBetter = true;
+  }
+  return { tile: undefined, info: undefined, reason: '' };
 }
 
 const ALL_SKILL_KEYS: SkillKey[] = [
@@ -1375,11 +1605,17 @@ export function chooseUtilityJob(
       });
     }
 
-    const {tile:damaged,reason:damagedAccess} = workSite(state,pawn,
+    const {
+      tile: damaged,
+      info: repairInfo,
+      reason: damagedAccess,
+    } = pickPriorityRepairSite(
+      state,
+      pawn,
       idx.damagedStructures,
-      (t) => !wallReserved(state,t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      (t) => !wallReserved(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
     );
-    if (damaged && damaged.structure) {
+    if (damaged && damaged.structure && repairInfo) {
       const d = dist(pawn.x, pawn.y, damaged.x + 0.5, damaged.y + 0.5);
       const stName = STRUCTURES[damaged.structure.type].shortName;
       const isDefenseRepair = isDefenseOrPerimeterStructure(damaged.structure.type);
@@ -1389,27 +1625,47 @@ export function chooseUtilityJob(
             ? 9
             : 5
           : 0;
-      const repairFestivalMod = isDefenseRepair || hasDoubleWatch ? 0 : festivalWorkMod;
+      const isCriticalBreach = repairInfo.hpRatio < 0.5;
+      const repairSchedMod = isCriticalBreach ? 0 : workSchedMod;
+      const repairFestivalMod =
+        isDefenseRepair || hasDoubleWatch || isCriticalBreach ? 0 : festivalWorkMod;
+      const repairShiftBonus = shiftBonus(state, pawn, damaged, 'repair');
+      const rawRepairScore =
+        repairShiftBonus +
+        priorityScore(buildPrio) -
+        5 +
+        pawn.skills.construction * 0.6 +
+        mentorBuild.bonus +
+        watchRepairBoost +
+        repairInfo.urgencyBoost +
+        heavyPenalty -
+        d * 0.25 +
+        repairSchedMod +
+        repairFestivalMod;
+      const repairScore =
+        repairInfo.urgencyBoost > 0 && repairShiftBonus <= 0
+          ? Math.min(83, rawRepairScore)
+          : rawRepairScore;
+      const hpPct = Math.round(repairInfo.hpRatio * 100);
       candidates.push({
         jobType: 'repair',
         label: 'Repair',
-        score: shiftBonus(state,pawn,damaged,'repair') +
-          priorityScore(buildPrio) -
-          5 +
-          pawn.skills.construction * 0.6 +
-          mentorBuild.bonus +
-          watchRepairBoost +
-          heavyPenalty -
-          d * 0.25 +
-          workSchedMod +
-          repairFestivalMod,
-        reason: routeReason(joinReason(
-          `damaged ${stName} needs repair (Build priority ${buildPrio})`,
-          mentorBuild.note,
-          watchRepairBoost > 0 ? `Double Watch Shifts repair readiness (+${watchRepairBoost})` : ''
-        ), damagedAccess),
+        score: repairScore,
+        reason: routeReason(
+          joinReason(
+            `damaged ${stName} needs repair (Build priority ${buildPrio})`,
+            isCriticalBreach
+              ? `critical breach (${hpPct}% HP, +${repairInfo.urgencyBoost})`
+              : repairInfo.urgencyBoost > 0
+                ? `damaged structure (${hpPct}% HP, +${repairInfo.urgencyBoost})`
+                : '',
+            mentorBuild.note,
+            watchRepairBoost > 0 ? `Double Watch Shifts repair readiness (+${watchRepairBoost})` : ''
+          ),
+          damagedAccess
+        ),
         apply: () => {
-          const path = routeToWork(state,pawn,damaged);
+          const path = routeToWork(state, pawn, damaged);
           if (!path) return false;
           pawn.path = path;
           pawn.job = {
@@ -2001,91 +2257,149 @@ export function chooseUtilityJob(
     });
   }
 
-  // 7e. RESEARCH (Auto-select eligible next tech respecting prerequisites!)
+  // 7e. RESEARCH (Never sit at desk with activeTech === null or all techs unlocked; yield during critical camp upkeep!)
   const resPrio = getRolePriority(pawn, 'researcher');
   const desks = idx.structureTiles.research_bench ?? [];
-  if (resPrio > 0 && desks.length > 0) {
-    chooseStudy(state,pawn);
-    if (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) {
-      const claim = scholarsDesk(state,pawn);
-      if (claim) {
-        const {desk,path,owner}=claim;
-        const focused=researchOnly(pawn);
-        const techName =
-          TECH_TREE.find((t) => t.id === state.research.activeTech)?.name ?? 'Tech';
-        const primeDayWork = state.hour >= 8 && state.hour < 17;
-        const haulPrioPreview = getRolePriority(pawn, 'hauler');
-        const hasWaitingBlueprints =
-          buildPrio > 0 &&
-          idx.blueprints.some(
+  const allTechsUnlocked = TECH_TREE.every((t) => Boolean(state.research.unlocked[t.id]));
+  const activeTechId = state.research.activeTech;
+  const activeTechDef = activeTechId ? TECH_TREE.find((t) => t.id === activeTechId) : undefined;
+  const hasValidActiveTech = Boolean(
+    !allTechsUnlocked &&
+      activeTechDef &&
+      !state.research.unlocked[activeTechDef.id] &&
+      (activeTechDef.requires ?? []).every((pre) => Boolean(state.research.unlocked[pre]))
+  );
+  const haulPrioPreview = getRolePriority(pawn, 'hauler');
+  if (resPrio > 0 && desks.length > 0 && hasValidActiveTech && activeTechDef) {
+    const claim = scholarsDesk(state, pawn);
+    if (claim) {
+      const { desk, path, owner } = claim;
+      const focused = researchOnly(pawn);
+      const techName = activeTechDef.name;
+      const primeDayWork = state.hour >= 8 && state.hour < 17;
+      const hasWaitingBlueprints =
+        buildPrio > 0 &&
+        idx.blueprints.some(
+          (t) =>
+            !(t.blueprint?.playerOrder && handsFreeActive(state)) &&
+            !projectOnHold(state, t) &&
+            !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        );
+      const hasCriticalBlueprints =
+        buildPrio > 0 &&
+        idx.blueprints.some(
+          (t) =>
+            Boolean(t.blueprint && isCriticalCampStructure(t.blueprint.structure)) &&
+            !(t.blueprint?.playerOrder && handsFreeActive(state)) &&
+            !projectOnHold(state, t) &&
+            !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        );
+      const hasUrgentDamagedStructures =
+        buildPrio > 0 &&
+        idx.damagedStructures.some(
+          (t) =>
+            Boolean(t.structure && t.structure.hp < t.structure.maxHp * 0.75) &&
+            !wallReserved(state, t) &&
+            !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        );
+      const hasUrgentWoodOrders =
+        growPrio > 0 &&
+        state.resources.wood < 25 &&
+        idx.designations.chop.some((t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y));
+      const hasUrgentSteelOrders =
+        minePrio > 0 &&
+        state.resources.steel < 30 &&
+        idx.designations.mine.some((t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y));
+      const hasHeavyIndoorBlood = idx.filthTiles.some(
+        (t) =>
+          (t.filth ?? 0) >= 0.65 &&
+          isTileEnclosed(state, t.x, t.y) &&
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      const hasReadyCrops =
+        growPrio > 0 &&
+        (idx.designations.harvest.some(
+          (t) => readyToHarvest(t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+        ) ||
+          idx.harvestTiles.some(
             (t) =>
-              !(t.blueprint?.playerOrder && handsFreeActive(state)) &&
-              !projectOnHold(state, t) &&
+              t.natural === 'crop_rice' &&
+              t.cropGrowth >= 1 &&
               !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+          ));
+      const hasLooseItems =
+        haulPrioPreview > 0 &&
+        idx.stockpileTiles.length > 0 &&
+        state.groundItems.some((gi) => {
+          const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
+          return Boolean(
+            t &&
+              t.zone !== 'stockpile' &&
+              !isItemClaimedByOther(state, gi.id, pawn.id) &&
+              hasStorage(state, gi)
           );
-        const hasReadyCrops =
-          growPrio > 0 &&
-          (idx.designations.harvest.some(
-            (t) => readyToHarvest(t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-          ) ||
-            idx.harvestTiles.some(
-              (t) =>
-                t.natural === 'crop_rice' &&
-                t.cropGrowth >= 1 &&
-                !isTileClaimedByOther(state, pawn.id, t.x, t.y)
-            ));
-        const hasLooseItems =
-          haulPrioPreview > 0 &&
-          idx.stockpileTiles.length > 0 &&
-          state.groundItems.some((gi) => {
-            const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
-            return Boolean(
-              t &&
-                t.zone !== 'stockpile' &&
-                !isItemClaimedByOther(state, gi.id, pawn.id) &&
-                hasStorage(state, gi)
-            );
-          });
-        const hasActiveWorkshopOrders = Boolean(batch) || workshop(state).orders.length > 0;
-        const villageWorkSoftener =
-          !focused &&
-          resPrio >= 2 &&
-          primeDayWork &&
-          (hasWaitingBlueprints || hasReadyCrops || hasLooseItems || hasActiveWorkshopOrders)
-            ? -8
-            : 0;
-        const guildResearchBoost = guildCraftStable ? 6 : 0;
-        const resFestivalMod = guildResearchBoost > 0 || focused ? 0 : festivalWorkMod;
-        candidates.push({
-          jobType: 'research', adviserSite: desk,
-          label: 'Research',
-          score: Math.max(focused ? 81 : 0, priorityScore(resPrio) +
-            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod + villageWorkSoftener + guildResearchBoost + resFestivalMod),
-          reason: joinReason(
-            focused ? 'Research is my only assigned work. Studying '+techName :
-            `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
-            mentorResearch.note,
-            villageWorkSoftener < 0 ? 'yielding to daytime village work (-8)' : '',
-            guildResearchBoost > 0 ? 'Guild Craft Standards (+6)' : '',
-            resFestivalMod < 0 ? 'Festival Charter day (-5)' : ''
-          ),
-          apply: () => {
-            if(owner) {
-              owner.path=[];
-              owner.job={type:'idle',label:'Handing over the desk'};
-              owner.idleWaitUntil=0;
-            }
-            pawn.path = path;
-            pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching' };
-            return true;
-          },
         });
-      }
+      const hasActiveWorkshopOrders = Boolean(batch) || workshop(state).orders.length > 0;
+      const criticalCampUpkeepWaiting =
+        hasUrgentDamagedStructures ||
+        hasCriticalBlueprints ||
+        hasUrgentWoodOrders ||
+        hasUrgentSteelOrders ||
+        hasHeavyIndoorBlood;
+      const villageWorkSoftener =
+        !focused &&
+        resPrio >= 2 &&
+        primeDayWork &&
+        (hasWaitingBlueprints || hasReadyCrops || hasLooseItems || hasActiveWorkshopOrders)
+          ? -8
+          : 0;
+      const researchYieldPenalty =
+        !focused && criticalCampUpkeepWaiting ? -12 : villageWorkSoftener;
+      const guildResearchBoost = guildCraftStable ? 6 : 0;
+      const resFestivalMod = guildResearchBoost > 0 || focused ? 0 : festivalWorkMod;
+      candidates.push({
+        jobType: 'research',
+        adviserSite: desk,
+        label: 'Research',
+        score: Math.max(
+          focused ? 81 : 0,
+          priorityScore(resPrio) +
+            pawn.skills.intellectual * 1.3 +
+            mentorResearch.bonus +
+            workSchedMod +
+            researchYieldPenalty +
+            guildResearchBoost +
+            resFestivalMod
+        ),
+        reason: joinReason(
+          focused
+            ? 'Research is my only assigned work. Studying ' + techName
+            : `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
+          mentorResearch.note,
+          researchYieldPenalty === -12
+            ? 'yielding to critical camp upkeep (-12)'
+            : researchYieldPenalty < 0
+              ? 'yielding to daytime village work (-8)'
+              : '',
+          guildResearchBoost > 0 ? 'Guild Craft Standards (+6)' : '',
+          resFestivalMod < 0 ? 'Festival Charter day (-5)' : ''
+        ),
+        apply: () => {
+          if (owner) {
+            owner.path = [];
+            owner.job = { type: 'idle', label: 'Handing over the desk' };
+            owner.idleWaitUntil = 0;
+          }
+          pawn.path = path;
+          pawn.job = { type: 'research', targetX: desk.x, targetY: desk.y, label: 'Researching' };
+          return true;
+        },
+      });
     }
   }
 
   // 7f. HAULING (Ground-item reserved & reachability checked!) & CLEANING FILTH
-  const haulPrio = getRolePriority(pawn, 'hauler');
+  const haulPrio = haulPrioPreview;
   if (haulPrio > 0) {
     const delivery=stockDeliveryChoice(state,pawn);
     if (delivery) candidates.push({...delivery,score:(delivery.orderedWeapon?88-haulPrio:priorityScore(haulPrio)+6)+
@@ -2134,22 +2448,51 @@ export function chooseUtilityJob(
     }
 
     if (idx.filthTiles.length > 0) {
-      const {tile:filth,reason:filthAccess} = workSite(state,pawn,
+      const {
+        tile: filth,
+        info: filthInfo,
+        reason: filthAccess,
+      } = pickPriorityFilthSite(
+        state,
+        pawn,
         idx.filthTiles,
         (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
       );
-      if (filth) {
+      if (filth && filthInfo) {
+        const isHeavyIndoorBlood = filthInfo.isIndoor && filthInfo.filthLevel >= 0.65;
+        const cleanSchedMod = isHeavyIndoorBlood ? 0 : workSchedMod;
+        const cleanFestivalMod =
+          filthInfo.isVitalRoom && filthInfo.filthLevel >= 0.65 ? 0 : festivalWorkMod;
+        const cleanScore = Math.min(
+          80,
+          priorityScore(haulPrio) -
+            10 +
+            filthInfo.urgencyBoost +
+            protestLaborPenalty +
+            cleanSchedMod +
+            cleanFestivalMod
+        );
+        const filthPct = Math.round(filthInfo.filthLevel * 100);
+        const cleanHeadline =
+          filthInfo.isVitalRoom && filthInfo.filthLevel >= 0.65
+            ? `heavy blood & filth (${filthPct}%) in ${filthInfo.zoneLabel} (+${filthInfo.urgencyBoost})`
+            : filthInfo.urgencyBoost > 0
+              ? `indoor filth (${filthPct}%) in ${filthInfo.zoneLabel} (+${filthInfo.urgencyBoost})`
+              : `colony floors need cleaning (Haul priority ${haulPrio})`;
         candidates.push({
           jobType: 'clean',
           label: 'Cleaning',
-          score: priorityScore(haulPrio) - 10 + protestLaborPenalty + workSchedMod + festivalWorkMod,
-          reason: routeReason(joinReason(
-            `colony floors need cleaning (Haul priority ${haulPrio})`,
-            protestingPromise ? 'Protesting broken promise (-22)' : '',
-            festivalWorkMod < 0 ? 'Festival Charter day (-5)' : ''
-          ), filthAccess),
+          score: cleanScore,
+          reason: routeReason(
+            joinReason(
+              cleanHeadline,
+              protestingPromise ? 'Protesting broken promise (-22)' : '',
+              cleanFestivalMod < 0 ? 'Festival Charter day (-5)' : ''
+            ),
+            filthAccess
+          ),
           apply: () => {
-            const path = routeToWork(state,pawn,filth);
+            const path = routeToWork(state, pawn, filth);
             if (!path) return false;
             pawn.path = path;
             pawn.job = {
@@ -2158,7 +2501,84 @@ export function chooseUtilityJob(
               targetY: filth.y,
               progress: 0,
               progressMax: 1.5,
-              label: 'Cleaning floor',
+              label: isHeavyIndoorBlood
+                ? `Scrubbing ${filthInfo.zoneLabel}`
+                : 'Cleaning floor',
+            };
+            return true;
+          },
+        });
+      }
+    }
+  } else if (idx.filthTiles.length > 0 && !researchOnly(pawn)) {
+    const hasAnyEnabledWorkRole =
+      buildPrio > 0 ||
+      minePrio > 0 ||
+      growPrio > 0 ||
+      cookPrio > 0 ||
+      docPrio > 0 ||
+      resPrio > 0;
+    const hasUrgentCoreJob = candidates.some(
+      (c) =>
+        c.jobType === 'firefight' ||
+        c.jobType === 'rescue' ||
+        c.jobType === 'tend' ||
+        c.jobType === 'build' ||
+        c.jobType === 'repair' ||
+        c.jobType === 'deconstruct' ||
+        c.jobType === 'cook' ||
+        c.jobType === 'harvest' ||
+        c.jobType === 'sow' ||
+        c.jobType === 'chop' ||
+        c.jobType === 'mine' ||
+        c.jobType === 'craft_weapon' ||
+        c.jobType === 'tailor' ||
+        c.jobType === 'workshop'
+    );
+    if (hasAnyEnabledWorkRole && !hasUrgentCoreJob) {
+      const {
+        tile: bloodTile,
+        info: bloodInfo,
+        reason: bloodAccess,
+      } = pickPriorityFilthSite(
+        state,
+        pawn,
+        idx.filthTiles,
+        (t) =>
+          !isTileClaimedByOther(state, pawn.id, t.x, t.y) &&
+          (t.filth ?? 0) >= 0.65 &&
+          isTileEnclosed(state, t.x, t.y)
+      );
+      if (bloodTile && bloodInfo) {
+        const bloodPct = Math.round(bloodInfo.filthLevel * 100);
+        const emergencyCleanScore = Math.min(
+          71,
+          (sleepHour ? 60 : bloodInfo.isVitalRoom ? 70 : 62) +
+            protestLaborPenalty +
+            (bloodInfo.isVitalRoom ? 0 : festivalWorkMod)
+        );
+        candidates.push({
+          jobType: 'clean',
+          label: 'Cleaning',
+          score: emergencyCleanScore,
+          reason: routeReason(
+            joinReason(
+              `heavy indoor blood (${bloodPct}%) in ${bloodInfo.zoneLabel} — scrubbing while free from core work`,
+              protestingPromise ? 'Protesting broken promise (-22)' : ''
+            ),
+            bloodAccess
+          ),
+          apply: () => {
+            const path = routeToWork(state, pawn, bloodTile);
+            if (!path) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'clean',
+              targetX: bloodTile.x,
+              targetY: bloodTile.y,
+              progress: 0,
+              progressMax: 1.5,
+              label: `Scrubbing ${bloodInfo.zoneLabel}`,
             };
             return true;
           },
@@ -2790,17 +3210,18 @@ export function chooseUtilityJob(
   // 8g. Proactive Camp Upkeep Fallback (avoid dumb idle when rested & fed, strictly respecting work-priority locks)
   if (
     !researchOnly(pawn) &&
-    pawn.rest > 45 &&
-    pawn.food > 45 &&
+    pawn.rest >= 30 &&
+    pawn.food >= 36 &&
     (!sleepHour || pawn.rest >= 86) &&
-    !needsMedicalRest &&
+    (!needsMedicalRest || pawn.rest >= 84) &&
     pawn.bleeding <= 0 &&
     !campHasActiveThreat(state)
   ) {
     const upkeepCandidates: CandidateAction[] = [];
+    const canDoPhysicalUpkeep = !needsMedicalRest && pawn.rest > 45 && pawn.food > 45;
 
-    if (haulPrio > 0 && idx.filthTiles.length > 0) {
-      const { tile: upkeepFilth } = workSite(
+    if (canDoPhysicalUpkeep && haulPrio > 0 && idx.filthTiles.length > 0) {
+      const { tile: upkeepFilth, info: upkeepFilthInfo } = pickPriorityFilthSite(
         state,
         pawn,
         idx.filthTiles,
@@ -2810,8 +3231,10 @@ export function chooseUtilityJob(
         upkeepCandidates.push({
           jobType: 'clean',
           label: 'Proactive Cleaning',
-          score: 24,
-          reason: 'proactive camp upkeep — tidying colony floors instead of idling',
+          score: 24 + (upkeepFilthInfo?.isIndoor ? 4 : 0),
+          reason: upkeepFilthInfo?.isIndoor
+            ? `proactive camp upkeep — tidying ${upkeepFilthInfo.zoneLabel} instead of idling`
+            : 'proactive camp upkeep — tidying colony floors instead of idling',
           apply: () => {
             const path = routeToWork(state, pawn, upkeepFilth);
             if (!path) return false;
@@ -2822,7 +3245,10 @@ export function chooseUtilityJob(
               targetY: upkeepFilth.y,
               progress: 0,
               progressMax: 1.5,
-              label: 'Cleaning floor',
+              label:
+                upkeepFilthInfo?.isIndoor && upkeepFilthInfo.filthLevel >= 0.65
+                  ? `Scrubbing ${upkeepFilthInfo.zoneLabel}`
+                  : 'Cleaning floor',
             };
             return true;
           },
@@ -2830,7 +3256,7 @@ export function chooseUtilityJob(
       }
     }
 
-    if (haulPrio > 0 && idx.stockpileTiles.length > 0) {
+    if (canDoPhysicalUpkeep && haulPrio > 0 && idx.stockpileTiles.length > 0) {
       const upkeepItem = nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
         const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
         return Boolean(
@@ -2868,8 +3294,8 @@ export function chooseUtilityJob(
       }
     }
 
-    if (buildPrio > 0 && idx.damagedStructures.length > 0) {
-      const { tile: upkeepDamaged } = workSite(
+    if (canDoPhysicalUpkeep && buildPrio > 0 && idx.damagedStructures.length > 0) {
+      const { tile: upkeepDamaged } = pickPriorityRepairSite(
         state,
         pawn,
         idx.damagedStructures,
@@ -2963,7 +3389,7 @@ export function chooseUtilityJob(
               targetX: Math.floor(upkeepFriend.x),
               targetY: Math.floor(upkeepFriend.y),
               progress: 0,
-              progressMax: 2.4,
+              progressMax: 3.4,
               label: `Chatting with ${upkeepFriend.name}`,
             };
             return true;
@@ -3519,7 +3945,7 @@ export function findAvailableSafeJobs(
       });
     }
 
-    const damaged = workSite(
+    const damaged = pickPriorityRepairSite(
       state,
       pawn,
       idx.damagedStructures,
@@ -3668,13 +4094,14 @@ export function findAvailableSafeJobs(
 
   // Researcher
   if (getRolePriority(pawn, 'researcher') > 0 && (idx.structureTiles.research_bench?.length ?? 0) > 0) {
+    const allTechsUnlocked = TECH_TREE.every((t) => Boolean(state.research.unlocked[t.id]));
+    const activeTechId = state.research.activeTech;
+    const activeTechDef = activeTechId ? TECH_TREE.find((t) => t.id === activeTechId) : undefined;
     const hasOpenTech = Boolean(
-      (state.research.activeTech && !state.research.unlocked[state.research.activeTech]) ||
-        TECH_TREE.some(
-          (t) =>
-            !state.research.unlocked[t.id] &&
-            (t.requires ?? []).every((pre) => Boolean(state.research.unlocked[pre]))
-        )
+      !allTechsUnlocked &&
+        activeTechDef &&
+        !state.research.unlocked[activeTechDef.id] &&
+        (activeTechDef.requires ?? []).every((pre) => Boolean(state.research.unlocked[pre]))
     );
     if (hasOpenTech) {
       const claim = scholarsDesk(state, pawn);
@@ -3715,7 +4142,7 @@ export function findAvailableSafeJobs(
         });
       }
     }
-    const filth = workSite(
+    const filth = pickPriorityFilthSite(
       state,
       pawn,
       idx.filthTiles,
@@ -3853,6 +4280,8 @@ export function computeNextReviewAt(state: GameState, pawn: Pawn): number {
     const hasUrgent =
       idx.burningTiles.length > 0 ||
       idx.blueprints.length > 0 ||
+      idx.damagedStructures.some((t) => Boolean(t.structure && t.structure.hp < t.structure.maxHp * 0.75)) ||
+      idx.filthTiles.some((t) => (t.filth ?? 0) >= 0.65 && isTileEnclosed(state, t.x, t.y)) ||
       idx.designations.chop.length > 0 ||
       idx.designations.mine.length > 0 ||
       idx.designations.harvest.some(readyToHarvest) ||

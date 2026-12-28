@@ -72,7 +72,18 @@ import {
   WEAPONS,
   isShipModuleType,
 } from './constants';
-import { getColonyIndex, getRoomAt, isTileEnclosed, isTileIndoors, markGridDirty, type RoomKind } from './colonyIndex';
+import {
+  getColonyIndex,
+  getRoomAt,
+  getSteamGeysers,
+  isNearWaterTile,
+  isSteamGeyserTile,
+  isTileEnclosed,
+  isTileIndoors,
+  markGridDirty,
+  type RoomKind,
+} from './colonyIndex';
+export { getSteamGeysers, isNearWaterTile, isSteamGeyserTile };
 import type { GeopoliticsLegacy17State, LodgingGuest } from './world/geopoliticsLegacy17';
 import { isAtCamp } from './character/journey';
 import { chooseUtilityJob, sampleColonyActivity, shouldPreemptJob } from './ai/utility';
@@ -1215,31 +1226,599 @@ export function isSunLampActiveHour(state: Pick<GameState, 'hour'>): boolean {
   return typeof h === 'number' && Number.isFinite(h) && h >= 6 && h < 20;
 }
 
-export function getColonyPower(state: GameState, startingStove?: Tile): {
-  generated: number;
-  demand: number;
-  powered: boolean;
+export const WOOD_GENERATOR_FUEL_PER_DAY = 22;
+export const CHEMFUEL_GENERATOR_FUEL_PER_DAY = 4.5;
+export const CHEMFUEL_GENERATOR_MAX_REFUEL = 5;
+
+export const LOAD_SHED_INDUSTRIAL_STRUCTURES: readonly StructureType[] = [
+  'sun_lamp',
+  'electric_smelter',
+  'deep_drill',
+  'fabrication_bench',
+  'biofuel_refinery',
+];
+
+export interface ColonyPowerBreakdown {
+  solarW: number;
+  woodGenW: number;
+  chemfuelGenW: number;
+  windW: number;
+  watermillW: number;
+  geothermalW: number;
+  vanometricW: number;
+  totalGeneratedW: number;
+  demandW: number;
+  netW: number;
+  batterySupplyW: number;
   storedWh: number;
   maxWh: number;
-} {
+  loadShedActive: boolean;
+  fuelGeneratorsOffline: number;
+  avgWindClearancePct: number;
+  geysersTotal: number;
+  geysersTapped: number;
+}
+
+const BREAKABLE_POWER_GENERATORS = new Set<StructureType>([
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+]);
+
+function hasActiveHostileRaidForWind(state: GameState): boolean {
+  if (!Array.isArray(state.pawns)) return false;
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p && p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure read-only check: returns true when any operational `power_switch` has
+ * `switchOff === true`, shedding non-essential heavy industrial loads
+ * (`sun_lamp`, `electric_smelter`, `deep_drill`, `fabrication_bench`, `biofuel_refinery`).
+ */
+export function isColonyLoadShedActive(state: GameState): boolean {
+  if (!Array.isArray(state.tiles) || state.tiles.length === 0) return false;
   const idx = getColonyIndex(state);
-  const c = idx.structureCounts;
-  const reactorDemand = state.shipLaunch.active && (c.ship_reactor ?? 0) > 0 ? 200 : 0;
+  const switches = idx.structureTiles.power_switch;
+  if (!switches || switches.length === 0) return false;
+  for (let i = 0; i < switches.length; i++) {
+    const t = switches[i];
+    if (
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !(t.fire && t.fire > 0) &&
+      t.designation !== 'deconstruct' &&
+      t.structure.switchOff === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Flips an operational `power_switch` at (tx, ty) to toggle Colony Load Shedding.
+ */
+export function togglePowerSwitch(
+  state: GameState,
+  tx: number,
+  ty: number
+): { ok: boolean; switchOff: boolean; loadShedActive: boolean; reason?: string } {
+  const currentShed = isColonyLoadShedActive(state);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return { ok: false, switchOff: false, loadShedActive: currentShed, reason: 'Invalid coordinates.' };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) {
+    return { ok: false, switchOff: false, loadShedActive: currentShed, reason: 'Coordinates out of bounds.' };
+  }
+  const tile = state.tiles[iy]?.[ix];
+  if (
+    !tile?.structure ||
+    tile.structure.type !== 'power_switch' ||
+    tile.structure.hp <= 0 ||
+    (tile.fire && tile.fire > 0) ||
+    tile.designation === 'deconstruct'
+  ) {
+    return {
+      ok: false,
+      switchOff: false,
+      loadShedActive: currentShed,
+      reason: 'No operational Power Switch at this tile.',
+    };
+  }
+
+  const nextOff = !tile.structure.switchOff;
+  tile.structure.switchOff = nextOff;
+  markGridDirty(state);
+  const loadShedActive = isColonyLoadShedActive(state);
+  sound.play('click');
+  addFloatingText(
+    state,
+    ix + 0.5,
+    iy + 0.3,
+    nextOff ? 'Load Shedding ON' : 'Industrial Grid Restored',
+    nextOff ? '#f59e0b' : '#10b981'
+  );
+  return {
+    ok: true,
+    switchOff: nextOff,
+    loadShedActive,
+  };
+}
+
+/**
+ * Pure deterministic Wind Turbine output evaluator at tile (tx, ty):
+ * - Scans 6x3 clearance zone (`dx in [-3..3], dy in [-1..1]`, excluding `(tx, ty)`)
+ *   for obstructing trees, rock, steel ore, walls, or structures (-15% each, min 20%).
+ * - Scales by deterministic wind curve:
+ *   storm / raid storm = 1.25x, rain = 1.1x, clear/eclipse = 0.85..1.0x cycling by `state.hour`,
+ *   cold_snap / heatwave = 0.75x. Clamped strictly to [0, 2300] W (0 W during solar flare or breakdown).
+ */
+export function getWindTurbineOutput(
+  state: GameState,
+  tx: number,
+  ty: number
+): { watts: number; clearancePct: number; obstructions: number } {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Array.isArray(state.tiles)) {
+    return { watts: 0, clearancePct: 100, obstructions: 0 };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const w = state.width ?? 0;
+  const h = state.height ?? 0;
+  if (ix < 0 || iy < 0 || ix >= w || iy >= h) {
+    return { watts: 0, clearancePct: 100, obstructions: 0 };
+  }
+
+  let obstructions = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    const ny = iy + dy;
+    if (ny < 0 || ny >= h) continue;
+    const row = state.tiles[ny];
+    if (!row) continue;
+    for (let dx = -3; dx <= 3; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const nx = ix + dx;
+      if (nx < 0 || nx >= w) continue;
+      const nTile = row[nx];
+      if (!nTile) continue;
+      if (
+        nTile.natural === 'tree' ||
+        nTile.natural === 'rock' ||
+        nTile.natural === 'steel_ore' ||
+        (nTile.structure != null && nTile.structure.hp > 0)
+      ) {
+        obstructions += 1;
+      }
+    }
+  }
+
+  const clearancePct = Math.max(20, 100 - obstructions * 15);
+  const selfTile = state.tiles[iy]?.[ix];
+  const weatherType = String(state.weather?.type ?? 'clear');
+  if (weatherType === 'solar_flare') {
+    return { watts: 0, clearancePct, obstructions };
+  }
+  if (
+    selfTile?.structure?.type === 'wind_turbine' &&
+    (selfTile.structure.hp <= 0 ||
+      selfTile.structure.brokenDown ||
+      (selfTile.fire && selfTile.fire > 0) ||
+      selfTile.designation === 'deconstruct')
+  ) {
+    return { watts: 0, clearancePct, obstructions };
+  }
+
+  const hour = typeof state.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 12;
+  const clearWind = 0.925 + 0.075 * Math.sin(((hour - 6) / 24) * Math.PI * 2); // smoothly in [0.85, 1.00]
+  let windFactor = clearWind;
+  if (
+    weatherType === 'storm' ||
+    weatherType === 'raid_storm' ||
+    (weatherType === 'rain' && hasActiveHostileRaidForWind(state))
+  ) {
+    windFactor = 1.25;
+  } else if (weatherType === 'rain') {
+    windFactor = 1.1;
+  } else if (weatherType === 'cold_snap' || weatherType === 'heatwave' || weatherType === 'heat_wave') {
+    windFactor = 0.75;
+  }
+
+  const watts = Math.max(0, Math.min(2300, Math.round(2300 * (clearancePct / 100) * windFactor)));
+  return { watts, clearancePct, obstructions };
+}
+
+/**
+ * Pure deterministic Watermill Generator output evaluator at tile (tx, ty):
+ * - Base 1,100 W when operational and within Chebyshev distance <= 2 of water.
+ * - Reduced by 33% per other operational watermill within Euclidean distance <= 3 (min 33%).
+ */
+export function getWatermillOutput(
+  state: GameState,
+  tx: number,
+  ty: number
+): { watts: number; overlapCount: number } {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Array.isArray(state.tiles)) {
+    return { watts: 0, overlapCount: 0 };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  const w = state.width ?? 0;
+  const h = state.height ?? 0;
+  if (ix < 0 || iy < 0 || ix >= w || iy >= h) {
+    return { watts: 0, overlapCount: 0 };
+  }
+
+  const idx = getColonyIndex(state);
+  const mills = idx.structureTiles.watermill_generator ?? [];
+  let overlapCount = 0;
+  for (let i = 0; i < mills.length; i++) {
+    const other = mills[i];
+    if (other.x === ix && other.y === iy) continue;
+    if (
+      !other.structure ||
+      other.structure.hp <= 0 ||
+      other.structure.brokenDown ||
+      (other.fire && other.fire > 0) ||
+      other.designation === 'deconstruct'
+    ) {
+      continue;
+    }
+    if (!isNearWaterTile(state, other.x, other.y)) continue;
+    if (Math.hypot(other.x - ix, other.y - iy) <= 3 + 1e-6) {
+      overlapCount += 1;
+    }
+  }
+
+  if (String(state.weather?.type ?? 'clear') === 'solar_flare') {
+    return { watts: 0, overlapCount };
+  }
+  const selfTile = state.tiles[iy]?.[ix];
+  if (
+    selfTile?.structure?.type === 'watermill_generator' &&
+    (selfTile.structure.hp <= 0 ||
+      selfTile.structure.brokenDown ||
+      (selfTile.fire && selfTile.fire > 0) ||
+      selfTile.designation === 'deconstruct')
+  ) {
+    return { watts: 0, overlapCount };
+  }
+  if (!isNearWaterTile(state, ix, iy)) {
+    return { watts: 0, overlapCount };
+  }
+
+  const efficiency = Math.max(0.33, 1 - overlapCount * 0.33);
+  const watts = Math.round(1100 * efficiency);
+  return { watts, overlapCount };
+}
+
+/**
+ * Paid atomic refueling for Wood-Fired and Chemfuel Generators.
+ * - `wood_generator`: spends up to 22 Wood (proportional to missing fuel, min 4 Wood).
+ * - `chemfuel_generator`: spends up to 5 Chemfuel (proportional to missing fuel, min 1 Chemfuel).
+ * Strictly zero free fuel.
+ */
+export function refuelPowerGenerator(
+  state: GameState,
+  tx: number,
+  ty: number
+): {
+  ok: boolean;
+  fuelAdded: number;
+  resourceSpent: 'wood' | 'chemfuel' | null;
+  amountSpent: number;
+  reason?: string;
+} {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return { ok: false, fuelAdded: 0, resourceSpent: null, amountSpent: 0, reason: 'Invalid coordinates.' };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) {
+    return { ok: false, fuelAdded: 0, resourceSpent: null, amountSpent: 0, reason: 'Coordinates out of bounds.' };
+  }
+  const tile = state.tiles[iy]?.[ix];
+  const st = tile?.structure;
+  if (
+    !st ||
+    (st.type !== 'wood_generator' && st.type !== 'chemfuel_generator') ||
+    st.hp <= 0 ||
+    (tile.fire && tile.fire > 0) ||
+    tile.designation === 'deconstruct'
+  ) {
+    return {
+      ok: false,
+      fuelAdded: 0,
+      resourceSpent: null,
+      amountSpent: 0,
+      reason: 'No operational fuel generator at this tile.',
+    };
+  }
+
+  const currentFuel = Math.max(
+    0,
+    Math.min(1, typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5)
+  );
+  if (currentFuel >= 0.98) {
+    return {
+      ok: false,
+      fuelAdded: 0,
+      resourceSpent: null,
+      amountSpent: 0,
+      reason: 'Generator fuel tank is already full.',
+    };
+  }
+
+  const missing = Math.max(0, 1 - currentFuel);
+  const isWood = st.type === 'wood_generator';
+  const resourceKey: 'wood' | 'chemfuel' = isWood ? 'wood' : 'chemfuel';
+  const maxCost = isWood ? WOOD_GENERATOR_FUEL_PER_DAY : CHEMFUEL_GENERATOR_MAX_REFUEL;
+  const minCost = isWood ? 4 : 1;
+  const fullNeeded = Math.min(maxCost, Math.max(minCost, Math.ceil(missing * maxCost)));
+  const avail = Math.max(0, Math.floor((isWood ? state.resources.wood : state.resources.chemfuel) ?? 0));
+
+  if (avail < minCost) {
+    return {
+      ok: false,
+      fuelAdded: 0,
+      resourceSpent: null,
+      amountSpent: 0,
+      reason: isWood
+        ? `Need at least ${minCost} Wood to refuel Wood-Fired Generator.`
+        : `Need at least ${minCost} Chemfuel to refuel Chemfuel Generator.`,
+    };
+  }
+
+  const amountSpent = Math.min(fullNeeded, avail);
+  if (isWood) {
+    state.resources.wood = Math.max(0, (state.resources.wood ?? 0) - amountSpent);
+  } else {
+    state.resources.chemfuel = Math.max(0, (state.resources.chemfuel ?? 0) - amountSpent);
+  }
+
+  const nextFuel =
+    amountSpent >= fullNeeded
+      ? 1
+      : Math.min(1, Number((currentFuel + amountSpent / maxCost).toFixed(4)));
+  const fuelAdded = Number(Math.max(0, nextFuel - currentFuel).toFixed(4));
+  st.fuelLevel = nextFuel;
+
+  sound.play('build');
+  addFloatingText(
+    state,
+    ix + 0.5,
+    iy + 0.3,
+    isWood ? `Refueled (-${amountSpent} Wood)` : `Refueled (-${amountSpent} Chemfuel)`,
+    '#f59e0b'
+  );
+  return {
+    ok: true,
+    fuelAdded,
+    resourceSpent: resourceKey,
+    amountSpent,
+  };
+}
+
+/**
+ * Deterministic fuel burn step for Wood-Fired (22 Wood/day) & Chemfuel (4.5 Chemfuel/day)
+ * generators. ZERO simulationRandom() calls! Initializes undefined fuelLevel to 0.5 on first step.
+ */
+export function stepFuelGenerators(state: GameState, dt: number): void {
+  if (!Number.isFinite(dt) || dt <= 0) return;
+  if (state.weather?.type === 'solar_flare') return;
+  if (!Array.isArray(state.tiles) || state.tiles.length === 0) return;
+
+  const idx = getColonyIndex(state);
+  const woodGens = idx.structureTiles.wood_generator;
+  const chemGens = idx.structureTiles.chemfuel_generator;
+  if ((!woodGens || woodGens.length === 0) && (!chemGens || chemGens.length === 0)) {
+    return;
+  }
+
+  const drain = dt / SECONDS_PER_DAY;
+  const stepList = (list: Tile[] | undefined, fuelLabel: string) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const st = t.structure;
+      if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') {
+        continue;
+      }
+      if (typeof st.fuelLevel !== 'number' || !Number.isFinite(st.fuelLevel)) {
+        st.fuelLevel = 0.5;
+      }
+      const prev = st.fuelLevel;
+      if (prev <= 0) {
+        st.fuelLevel = 0;
+        continue;
+      }
+      const next = Math.max(0, Number((prev - drain).toFixed(6)));
+      st.fuelLevel = next <= 1e-6 ? 0 : next;
+      if (st.fuelLevel === 0) {
+        const def = STRUCTURES[st.type];
+        addAlert(
+          state,
+          `${def.name} Out of Fuel`,
+          `${def.name} ran dry and stopped generating +1,000W. Refuel with ${fuelLabel}.`,
+          'warn',
+          t.x,
+          t.y
+        );
+      }
+    }
+  };
+
+  stepList(woodGens, 'Wood');
+  stepList(chemGens, 'Chemfuel');
+}
+
+/**
+ * Grants 1 uncraftable Vanometric Power Cell from Frontier Quests & Relics.
+ * Returns the updated `state.vanometricCellsAvailable` count.
+ */
+export function grantVanometricPowerCell(state: GameState, reason?: string): number {
+  const prev =
+    typeof state.vanometricCellsAvailable === 'number' && Number.isFinite(state.vanometricCellsAvailable)
+      ? Math.max(0, Math.floor(state.vanometricCellsAvailable))
+      : 0;
+  state.vanometricCellsAvailable = prev + 1;
+  addAlert(
+    state,
+    'Relic Earned: Vanometric Power Cell',
+    reason
+      ? `${reason} — 1 Vanometric Power Cell (+1,000W endless) is ready to install.`
+      : 'Earned 1 Vanometric Power Cell (+1,000W endless, never breaks down).',
+    'good'
+  );
+  return state.vanometricCellsAvailable;
+}
+
+/**
+ * Installs 1 earned Vanometric Power Cell onto a clear walkable land tile (tx, ty),
+ * consuming 1 from `state.vanometricCellsAvailable`.
+ */
+export function installVanometricCell(
+  state: GameState,
+  tx: number,
+  ty: number
+): { ok: boolean; remaining: number; reason?: string } {
+  const available =
+    typeof state.vanometricCellsAvailable === 'number' && Number.isFinite(state.vanometricCellsAvailable)
+      ? Math.max(0, Math.floor(state.vanometricCellsAvailable))
+      : 0;
+  if (available < 1) {
+    return {
+      ok: false,
+      remaining: 0,
+      reason: 'Vanometric Power Cells cannot be crafted — earn one from Frontier Quests & Relics',
+    };
+  }
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return { ok: false, remaining: available, reason: 'Invalid tile coordinates.' };
+  }
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  if (ix < 0 || iy < 0 || ix >= state.width || iy >= state.height) {
+    return { ok: false, remaining: available, reason: 'Tile coordinates out of bounds.' };
+  }
+  const tile = state.tiles[iy]?.[ix];
+  if (
+    !tile ||
+    tile.terrain === 'water' ||
+    tile.natural === 'rock' ||
+    tile.natural === 'steel_ore' ||
+    tile.structure ||
+    tile.blueprint
+  ) {
+    return {
+      ok: false,
+      remaining: available,
+      reason: 'Choose a clear land tile to install the Vanometric Power Cell.',
+    };
+  }
+
+  state.vanometricCellsAvailable = available - 1;
+  const def = STRUCTURES.vanometric_cell;
+  tile.natural = 'none';
+  tile.naturalHp = 0;
+  tile.designation = 'none';
+  tile.structure = {
+    type: 'vanometric_cell',
+    hp: def.maxHp,
+    maxHp: def.maxHp,
+    quality: 'normal',
+    cooldown: 0,
+    history: {
+      id: uid('hist'),
+      builtDay: state.day,
+      notes: [`Installed archotech Vanometric Power Cell on Day ${state.day}`],
+    },
+  };
+  if (Array.isArray(state.pawns)) {
+    for (const other of state.pawns) {
+      if (!other || other.dead || !isAtCamp(other)) continue;
+      if (Math.floor(other.x) === ix && Math.floor(other.y) === iy) {
+        const exit = findBestExitTile(state, ix, iy, other.faction);
+        other.x = exit.x;
+        other.y = exit.y;
+        other.path = [];
+      }
+    }
+  }
+  markGridDirty(state);
+  sound.play('milestone');
+  addFloatingText(state, ix + 0.5, iy + 0.3, 'Vanometric Online (+1,000W)', '#38bdf8');
+  addAlert(
+    state,
+    'Vanometric Power Cell Installed',
+    'Archotech quantum cell online (+1,000W continuously, zero fuel, never breaks down).',
+    'good',
+    ix,
+    iy
+  );
+  return { ok: true, remaining: state.vanometricCellsAvailable };
+}
+
+interface InternalPowerSnapshot {
+  solarWRaw: number;
+  solarW: number;
+  woodGenW: number;
+  chemfuelGenW: number;
+  windW: number;
+  watermillW: number;
+  geothermalW: number;
+  vanometricW: number;
+  rawTotalGenW: number;
+  totalGeneratedW: number;
+  demand: number;
+  storedWhRaw: number;
+  storedWh: number;
+  maxWh: number;
+  batterySupplyW: number;
+  generated: number;
+  powered: boolean;
+  solarFlare: boolean;
+  loadShedActive: boolean;
+  fuelGeneratorsOffline: number;
+  avgWindClearancePct: number;
+  geysersTotal: number;
+  geysersTapped: number;
+}
+
+function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): InternalPowerSnapshot {
+  const hasTiles = Array.isArray(state.tiles) && state.tiles.length > 0 && (state.width ?? 0) > 0 && (state.height ?? 0) > 0;
+  const idx = hasTiles ? getColonyIndex(state) : null;
+  const c = idx?.structureCounts ?? {};
+  const loadShedActive = hasTiles ? isColonyLoadShedActive(state) : false;
+
+  const reactorDemand = state.shipLaunch?.active && (c.ship_reactor ?? 0) > 0 ? 200 : 0;
   const operationalCount = (st: StructureType): number =>
-    (idx.structureTiles[st] ?? []).filter(
+    (idx?.structureTiles[st] ?? []).filter(
       (t) => t.structure && t.structure.hp > 0 && !t.structure.brokenDown && !t.fire
     ).length;
+
   const machiningCount = operationalCount('machining_table');
   const multiAnalyzerCount = operationalCount('multi_analyzer');
   const nutrientPasteCount = operationalCount('nutrient_paste');
   const hydroponicsCount = operationalCount('hydroponics_basin');
-  const biofuelRefineryCount = operationalCount('biofuel_refinery');
-  const fabricationBenchCount = operationalCount('fabrication_bench');
-  const electricSmelterCount = operationalCount('electric_smelter');
-  const deepDrillCount = operationalCount('deep_drill');
-  const activeSunLampCount = isSunLampActiveHour(state) ? operationalCount('sun_lamp') : 0;
+  const biofuelRefineryCount = loadShedActive ? 0 : operationalCount('biofuel_refinery');
+  const fabricationBenchCount = loadShedActive ? 0 : operationalCount('fabrication_bench');
+  const electricSmelterCount = loadShedActive ? 0 : operationalCount('electric_smelter');
+  const deepDrillCount = loadShedActive ? 0 : operationalCount('deep_drill');
+  const activeSunLampCount = !loadShedActive && isSunLampActiveHour(state) ? operationalCount('sun_lamp') : 0;
+
   const demand =
-    stoveDemand(state, idx.structureTiles.stove, startingStove) +
+    stoveDemand(state, idx?.structureTiles.stove, startingStove) +
     (c.turret ?? 0) * 150 +
     (c.research_bench ?? 0) * 80 +
     (c.lamp ?? 0) * 40 +
@@ -1255,29 +1834,219 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
     deepDrillCount * 200 +
     activeSunLampCount * 350 +
     reactorDemand;
+
   const batteries = c.battery ?? 0;
   const maxWh = batteries * 600;
-  const storedWh = Math.max(0, Math.min(maxWh, state.batteryCharge ?? 0));
+  const storedWhRaw = Math.max(0, Math.min(maxWh, state.batteryCharge ?? 0));
+  const solarFlare = state.weather?.type === 'solar_flare';
 
-  if (state.weather.type === 'solar_flare') {
-    return { generated: 0, demand, powered: false, storedWh, maxWh };
+  const geysers = hasTiles ? getSteamGeysers(state) : [];
+  const geysersTotal = geysers.length;
+  let geysersTapped = 0;
+  for (let i = 0; i < geysers.length; i++) {
+    const g = geysers[i];
+    if (state.tiles[g.y]?.[g.x]?.structure?.type === 'geothermal_generator') {
+      geysersTapped += 1;
+    }
   }
-  const isDay = state.hour >= 6 && state.hour <= 19;
+
+  let fuelGeneratorsOffline = 0;
+  let woodGenW = 0;
+  const woodList = idx?.structureTiles.wood_generator ?? [];
+  for (let i = 0; i < woodList.length; i++) {
+    const t = woodList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    const fuel = typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5;
+    if (fuel > 0) {
+      if (!solarFlare) woodGenW += 1000;
+    } else {
+      fuelGeneratorsOffline += 1;
+    }
+  }
+
+  let chemfuelGenW = 0;
+  const chemList = idx?.structureTiles.chemfuel_generator ?? [];
+  for (let i = 0; i < chemList.length; i++) {
+    const t = chemList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    const fuel = typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel) ? st.fuelLevel : 0.5;
+    if (fuel > 0) {
+      if (!solarFlare) chemfuelGenW += 1000;
+    } else {
+      fuelGeneratorsOffline += 1;
+    }
+  }
+
+  let windW = 0;
+  let windClearanceSum = 0;
+  let windCount = 0;
+  const windList = idx?.structureTiles.wind_turbine ?? [];
+  for (let i = 0; i < windList.length; i++) {
+    const t = windList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    const out = getWindTurbineOutput(state, t.x, t.y);
+    windClearanceSum += out.clearancePct;
+    windCount += 1;
+    if (!solarFlare && !st.brokenDown) {
+      windW += out.watts;
+    }
+  }
+  const avgWindClearancePct = windCount > 0 ? Math.round(windClearanceSum / windCount) : 100;
+
+  let watermillW = 0;
+  const waterList = idx?.structureTiles.watermill_generator ?? [];
+  for (let i = 0; i < waterList.length; i++) {
+    const t = waterList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    if (!solarFlare) {
+      watermillW += getWatermillOutput(state, t.x, t.y).watts;
+    }
+  }
+
+  let geothermalW = 0;
+  const geoList = idx?.structureTiles.geothermal_generator ?? [];
+  for (let i = 0; i < geoList.length; i++) {
+    const t = geoList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    if (!solarFlare) {
+      geothermalW += 3600;
+    }
+  }
+
+  let vanometricW = 0;
+  const vanoList = idx?.structureTiles.vanometric_cell ?? [];
+  for (let i = 0; i < vanoList.length; i++) {
+    const t = vanoList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    if (!solarFlare) {
+      vanometricW += 1000;
+    }
+  }
+
+  if (solarFlare) {
+    return {
+      solarWRaw: 0,
+      solarW: 0,
+      woodGenW: 0,
+      chemfuelGenW: 0,
+      windW: 0,
+      watermillW: 0,
+      geothermalW: 0,
+      vanometricW: 0,
+      rawTotalGenW: 0,
+      totalGeneratedW: 0,
+      demand,
+      storedWhRaw,
+      storedWh: Math.round(storedWhRaw),
+      maxWh,
+      batterySupplyW: 0,
+      generated: 0,
+      powered: false,
+      solarFlare: true,
+      loadShedActive,
+      fuelGeneratorsOffline,
+      avgWindClearancePct,
+      geysersTotal,
+      geysersTapped,
+    };
+  }
+
+  const hour = typeof state.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 12;
+  const isDay = hour >= 6 && hour <= 19;
   const solars = c.solar_panel ?? 0;
   const relicMods = getRelicEffectModifiers(state);
-  const solarW = solars * (isDay ? 420 * relicMods.solarMult : 0);
-  const batterySupplyW = storedWh > 2 ? batteries * 320 : 0;
-  const generated = solarW + (solarW < demand ? Math.min(demand - solarW, batterySupplyW) : 0);
+  const solarWRaw = solars * (isDay ? 420 * relicMods.solarMult : 0);
+  const solarW = Math.round(solarWRaw);
+  const rawTotalGenW =
+    solarWRaw + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW;
+  const totalGeneratedW =
+    solarW + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW;
+  const batterySupplyW = storedWhRaw > 2 ? batteries * 320 : 0;
+  const generatedRaw =
+    rawTotalGenW + (rawTotalGenW < demand ? Math.min(demand - rawTotalGenW, batterySupplyW) : 0);
   const powered =
     demand === 0
-      ? solarW > 0 || storedWh > 0
-      : solarW >= demand || (solarW + batterySupplyW >= demand && storedWh > 2);
+      ? rawTotalGenW > 0 || storedWhRaw > 0
+      : rawTotalGenW >= demand || (rawTotalGenW + batterySupplyW >= demand && storedWhRaw > 2);
+
   return {
-    generated: Math.round(solarW > 0 ? solarW : generated),
+    solarWRaw,
+    solarW,
+    woodGenW,
+    chemfuelGenW,
+    windW,
+    watermillW,
+    geothermalW,
+    vanometricW,
+    rawTotalGenW,
+    totalGeneratedW,
     demand,
-    powered,
-    storedWh: Math.round(storedWh),
+    storedWhRaw,
+    storedWh: Math.round(storedWhRaw),
     maxWh,
+    batterySupplyW,
+    generated: Math.round(rawTotalGenW > 0 ? rawTotalGenW : generatedRaw),
+    powered,
+    solarFlare: false,
+    loadShedActive,
+    fuelGeneratorsOffline,
+    avgWindClearancePct,
+    geysersTotal,
+    geysersTapped,
+  };
+}
+
+export function getColonyPower(state: GameState, startingStove?: Tile): {
+  generated: number;
+  demand: number;
+  powered: boolean;
+  storedWh: number;
+  maxWh: number;
+} {
+  const snap = computeColonyPowerSnapshot(state, startingStove);
+  if (snap.solarFlare) {
+    return { generated: 0, demand: snap.demand, powered: false, storedWh: snap.storedWhRaw, maxWh: snap.maxWh };
+  }
+  return {
+    generated: snap.generated,
+    demand: snap.demand,
+    powered: snap.powered,
+    storedWh: snap.storedWh,
+    maxWh: snap.maxWh,
+  };
+}
+
+/**
+ * Pure zero-mutation breakdown of every RimWorld power generation source,
+ * demand, net wattage, battery supply, load shedding, wind clearance, and geyser status.
+ */
+export function getColonyPowerBreakdown(state: GameState): ColonyPowerBreakdown {
+  const snap = computeColonyPowerSnapshot(state);
+  return {
+    solarW: snap.solarW,
+    woodGenW: snap.woodGenW,
+    chemfuelGenW: snap.chemfuelGenW,
+    windW: snap.windW,
+    watermillW: snap.watermillW,
+    geothermalW: snap.geothermalW,
+    vanometricW: snap.vanometricW,
+    totalGeneratedW: snap.totalGeneratedW,
+    demandW: snap.demand,
+    netW: snap.totalGeneratedW - snap.demand,
+    batterySupplyW: snap.batterySupplyW,
+    storedWh: snap.storedWh,
+    maxWh: snap.maxWh,
+    loadShedActive: snap.loadShedActive,
+    fuelGeneratorsOffline: snap.fuelGeneratorsOffline,
+    avgWindClearancePct: snap.avgWindClearancePct,
+    geysersTotal: snap.geysersTotal,
+    geysersTapped: snap.geysersTapped,
   };
 }
 
@@ -1362,16 +2131,20 @@ export function getWorkshopLinkBonus(
 
 /**
  * Authentic RimWorld electric-machine classifier:
- * Returns true ONLY for structures with `powerDraw > 0` (electric appliances & powered
- * production/defense machines). All non-electric benches (`stonecutter`, `butcher_table`,
- * `brewery`, `campfire`, `sewing_table`, `loom`, `forge`, `table`, `research_bench`,
- * `tool_cabinet`, etc.) strictly return false and NEVER suffer electrical breakdowns.
+ * Returns true for structures with `powerDraw > 0` (electric appliances & powered
+ * production/defense machines) plus the 5 breakable Wave 29 mechanical/electric generators
+ * (`wood_generator`, `chemfuel_generator`, `wind_turbine`, `watermill_generator`, `geothermal_generator`).
+ * All non-electric benches (`stonecutter`, `butcher_table`, `brewery`, `campfire`, `drug_lab`,
+ * `art_bench`, `tool_cabinet`, etc.) plus `vanometric_cell` and `power_switch` strictly return
+ * false and NEVER suffer electrical breakdowns.
  */
 export function isElectricMachineStructure(
   type: StructureType | string | undefined | null
 ): boolean {
   if (!type) return false;
-  const def = STRUCTURES[type as StructureType];
+  const st = type as StructureType;
+  if (BREAKABLE_POWER_GENERATORS.has(st)) return true;
+  const def = STRUCTURES[st];
   return Boolean(def && (def.powerDraw ?? 0) > 0);
 }
 
@@ -1585,6 +2358,7 @@ export function hasSunLampNear(state: GameState, tx: number, ty: number): boolea
   if (!Number.isFinite(tx) || !Number.isFinite(ty)) return false;
   if (!isSunLampActiveHour(state)) return false;
   if (state.weather.type === 'solar_flare') return false;
+  if (isColonyLoadShedActive(state)) return false;
   if (!getColonyPower(state).powered) return false;
   const ix = Math.floor(tx);
   const iy = Math.floor(ty);
@@ -1611,7 +2385,8 @@ export function getHydroponicsYieldPerDay(state: GameState): number {
   const idx = getColonyIndex(state);
   const basins = idx.structureTiles.hydroponics_basin ?? [];
   if (basins.length === 0) return 0;
-  const sunLampActive = isSunLampActiveHour(state) && state.weather.type !== 'solar_flare';
+  const sunLampActive =
+    isSunLampActiveHour(state) && state.weather.type !== 'solar_flare' && !isColonyLoadShedActive(state);
   const activeSunLamps = sunLampActive
     ? (idx.structureTiles.sun_lamp ?? []).filter(
         (l) =>
@@ -1807,6 +2582,13 @@ export function craftChemfuelAtRefinery(
       reason: 'Biofuel Refinery is broken down (needs 1 Component to repair).',
     };
   }
+  if (isColonyLoadShedActive(state)) {
+    return {
+      ok: false,
+      chemfuelProduced: 0,
+      reason: 'Biofuel Refinery paused by Power Switch Load Shedding.',
+    };
+  }
   if (!getColonyPower(state).powered) {
     return { ok: false, chemfuelProduced: 0, reason: 'Biofuel Refinery requires grid power.' };
   }
@@ -1859,6 +2641,13 @@ export function fabricateComponentAtBench(state: GameState): {
       ok: false,
       componentsProduced: 0,
       reason: 'Fabrication Bench is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (isColonyLoadShedActive(state)) {
+    return {
+      ok: false,
+      componentsProduced: 0,
+      reason: 'Fabrication Bench paused by Power Switch Load Shedding.',
     };
   }
   if (!getColonyPower(state).powered) {
@@ -1933,6 +2722,13 @@ export function smeltSlagAtSmelter(state: GameState): {
       ok: false,
       steelGained: 0,
       reason: 'Electric Smelter is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (isColonyLoadShedActive(state)) {
+    return {
+      ok: false,
+      steelGained: 0,
+      reason: 'Electric Smelter paused by Power Switch Load Shedding.',
     };
   }
   if (!getColonyPower(state).powered) {
@@ -2060,6 +2856,15 @@ export function smeltSurplusWeaponAtSmelter(
       reason: 'Electric Smelter is broken down (needs 1 Component to repair).',
     };
   }
+  if (isColonyLoadShedActive(state)) {
+    return {
+      ok: false,
+      steelGained: 0,
+      weaponId,
+      remainingStock: safeAvail,
+      reason: 'Electric Smelter paused by Power Switch Load Shedding.',
+    };
+  }
   if (!getColonyPower(state).powered) {
     return {
       ok: false,
@@ -2113,7 +2918,7 @@ export function getDeepDrillYieldPerDay(state: GameState): {
   stonePerDay: number;
   activeCount: number;
 } {
-  if (!getColonyPower(state).powered) {
+  if (isColonyLoadShedActive(state) || !getColonyPower(state).powered) {
     return { steelPerDay: 0, stonePerDay: 0, activeCount: 0 };
   }
   const drills = getColonyIndex(state).structureTiles.deep_drill ?? [];
@@ -2227,6 +3032,14 @@ export function extractDeepDrillVein(
     tile = found.tile;
   }
 
+  if (isColonyLoadShedActive(state)) {
+    return {
+      ok: false,
+      steelGained: 0,
+      stoneGained: 0,
+      reason: 'Deep Drill paused by Power Switch Load Shedding.',
+    };
+  }
   if (!getColonyPower(state).powered) {
     return { ok: false, steelGained: 0, stoneGained: 0, reason: 'Deep Drill requires grid power.' };
   }
@@ -3636,6 +4449,18 @@ export function applyToolAtTile(
 
   if (tool.category === 'build') {
     const structType = tool.structure;
+    if (structType === 'vanometric_cell') {
+      if (!silentError) {
+        addFloatingText(
+          state,
+          tx + 0.5,
+          ty + 0.3,
+          'Vanometric Power Cells cannot be crafted — earn one from Frontier Quests & Relics',
+          '#f87171'
+        );
+      }
+      return false;
+    }
     const def = STRUCTURES[structType];
     if (def.requiresTech && !state.research.unlocked[def.requiresTech]) {
       if (!silentError) {
@@ -3657,6 +4482,32 @@ export function applyToolAtTile(
     if (isFloor) {
       if (tile.terrain === structType) return false;
     } else if (tile.structure && !replacingWallWithDoor) {
+      return false;
+    }
+
+    if (structType === 'geothermal_generator' && !isSteamGeyserTile(state, tx, ty)) {
+      if (!silentError) {
+        addFloatingText(
+          state,
+          tx + 0.5,
+          ty + 0.3,
+          'Geothermal Generator must be built on a Steam Geyser!',
+          '#f87171'
+        );
+      }
+      return false;
+    }
+
+    if (structType === 'watermill_generator' && !isNearWaterTile(state, tx, ty)) {
+      if (!silentError) {
+        addFloatingText(
+          state,
+          tx + 0.5,
+          ty + 0.3,
+          'Watermill Generator must be built near water (within 2 tiles)!',
+          '#f87171'
+        );
+      }
       return false;
     }
 
@@ -6475,6 +7326,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
           type: st,
           hp: finalHp,
           maxHp: finalHp,
+          ...(st === 'wood_generator' || st === 'chemfuel_generator' ? { fuelLevel: 0.5 } : {}),
           quality: isMasterwork ? 'masterwork' : 'normal',
           qualityTitle: isMasterwork ? `"${state.colonyName} Day ${state.day} Pride"` : undefined,
           cooldown: 0,
@@ -7409,6 +8261,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepWorkshop(state);
   stepLoadShedding(state);
   stepElectricBreakdowns(state, dt);
+  stepFuelGenerators(state, dt);
   stepHydroponicsBasins(state, dt);
   stepDeepDrills(state, dt);
   sampleColonyActivity(state, dt);
@@ -7525,17 +8378,21 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Advance opt-in Early-Game Story Prototypes (no-op when disabled/absent)
   stepEarlyPrototypes(state, dt);
 
-  // Real Battery Wh Charging & Discharging
+  // Real Battery Wh Charging & Discharging (all operational generators charge batteries day & night)
   const idx = getColonyIndex(state);
-  const solarCount = idx.structureCounts.solar_panel ?? 0;
   const batteryCount = idx.structureCounts.battery ?? 0;
   const maxWh = batteryCount * 600;
-  const powerState = getColonyPower(state);
+  const powerSnap = computeColonyPowerSnapshot(state);
+  const powerState = {
+    generated: powerSnap.solarFlare ? 0 : powerSnap.generated,
+    demand: powerSnap.demand,
+    powered: powerSnap.solarFlare ? false : powerSnap.powered,
+    storedWh: powerSnap.solarFlare ? powerSnap.storedWhRaw : powerSnap.storedWh,
+    maxWh: powerSnap.maxWh,
+  };
   const relicMods = getRelicEffectModifiers(state);
   if (maxWh > 0 && state.weather.type !== 'solar_flare') {
-    const isDay = state.hour >= 6 && state.hour <= 19;
-    const solarW = solarCount * (isDay ? 420 * relicMods.solarMult : 0);
-    const netW = solarW - powerState.demand;
+    const netW = powerSnap.rawTotalGenW - powerState.demand;
     // Scale Wh smoothly over our 120s game day (24 game hours = 120s -> 1s = 0.2 game hours)
     const dtHours = (dt / SECONDS_PER_DAY) * 24;
     state.batteryCharge = Math.max(0, Math.min(maxWh, (state.batteryCharge ?? 0) + netW * dtHours));

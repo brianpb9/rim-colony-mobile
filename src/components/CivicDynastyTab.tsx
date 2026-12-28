@@ -1,31 +1,44 @@
 import { useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Award,
   BedDouble,
   BookOpen,
+  Brain,
   Briefcase,
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Clock,
   Coffee,
+  Coins,
+  Cpu,
   Crown,
   Eye,
+  Flame,
   HeartHandshake,
+  HeartPulse,
   KeyRound,
   Landmark,
   MessageSquare,
+  Minus,
   PawPrint,
+  Plus,
   Scale,
   ScrollText,
+  Shield,
   Soup,
   Sparkles,
+  Stethoscope,
   Store,
   TreePine,
   UserPlus,
   Users,
   Wine,
+  Wrench,
 } from 'lucide-react';
 import { COLONY_EDICTS } from '../game/constants';
 import { enactColonyEdict } from '../game/engine';
@@ -137,6 +150,95 @@ import {
   type LodgingGuest,
 } from '../game/world/geopoliticsLegacy17';
 import { getWorldDay } from '../game/world/worldCalendar';
+import {
+  assignSpecialistRole,
+  CREED_PRESET_IDS,
+  CREED_PRESETS,
+  createColonistFaithState,
+  createIdeoligionFaithState,
+  donateToMatriarch,
+  evaluateDisasterImpact,
+  getColonyIdeoligionModifiers,
+  MATRIARCH_PROPHECY_MIN_STANDING,
+  maybeIssueDisasterProphecy,
+  PROPHECY_MAX_LEAD_DAYS,
+  PROPHECY_MIN_LEAD_DAYS,
+  revokeSpecialistRole,
+  RITUAL_DEFINITIONS,
+  runIdeoligionRitual,
+  SPECIALIST_ROLE_IDS,
+  SPECIALIST_ROLES,
+  type CaptivePolicy,
+  type CreedPresetId,
+  type CreedSpectrumTier,
+  type DisasterKind,
+  type DisasterProphecy,
+  type IdeoligionFaithState,
+  type IdeoligionMeme,
+  type IdeoligionRitualId,
+  type SpecialistCandidateInput,
+  type SpecialistRoleId,
+  type SpecialistSkillKey,
+} from '../game/systems/ideoligionFaith';
+import {
+  ALL_DOMESTIC_GOODS,
+  ALL_MARKET_COMMODITIES,
+  assignColonyProfessions,
+  COMMODITY_MARKET_CAP_UNITS,
+  createInitialDomesticEconomyState,
+  DEFAULT_CAPTIVE_LABOR_CONFIG,
+  DEFAULT_EXTERNAL_BASE_PRICES,
+  evaluateCaptiveLaborDay,
+  getSaturatedExportMultiplier,
+  LOW_VOLUME_GRACE_SATURATION,
+  MAX_DAILY_WAGE,
+  MAX_DOMESTIC_PRICE,
+  MAX_MARKET_SATURATION,
+  MIN_DAILY_WAGE,
+  MIN_DOMESTIC_PRICE,
+  setDailyWage,
+  setDomesticPrice,
+  SPECULATION_PRICE_RATIO_THRESHOLD,
+  type CaptiveRevoltEventKind,
+  type ColonyProfessionNeeds,
+  type DomesticEconomyState,
+  type DomesticGood,
+  type MarketCommodity,
+  type ProfessionColonistInput,
+  type ProfessionId,
+} from '../game/systems/livingJobsMarket';
+import {
+  computeImplantSurgerySuccessChance,
+  computeLimbPerformanceModifiers,
+  CRAFTABLE_IMPLANT_IDS,
+  craftImplantItem,
+  createInitialMedicalRecoveryState,
+  createNaturalImplants,
+  IMPLANT_CATALOG,
+  isColonistRestrictedToBedRest,
+  isCraftableImplantId,
+  LIMB_SLOT_LABELS,
+  LIMB_SLOTS,
+  normalizePawnImplants,
+  performImplantSurgery,
+  type ColonistBionicsRecord,
+  type CraftableImplantId,
+  type ImplantCraftCost,
+  type ImplantStock,
+  type ImplantSurgeryStock,
+  type ImplantTier,
+  type LimbSlot,
+  type MedicalRecoveryState,
+  type PawnImplants,
+} from '../game/systems/prostheticsBionics';
+import {
+  DEEP_TECH_BY_ID,
+  getColonyTechEra,
+  normalizeUnlockedTechs,
+  TECH_ERA_META,
+  type DeepTechId,
+  type TechEra,
+} from '../game/systems/deepTechTree';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -371,12 +473,23 @@ export interface CivicDynastyViewModel {
   };
 }
 
+export interface ColonyBionicsRuntimeState {
+  version: 1;
+  colonists: Record<string, ColonistBionicsRecord>;
+  implantStock: ImplantStock;
+  surgeryCount: number;
+}
+
 type StateWithOptionalDepth = GameState & {
   civicSystems14?: CivicSystems14State;
   signatureStories16?: SignatureStories16State;
   everydayBonds16?: EverydayBonds16State;
   civicPolitics16?: CivicPolitics16State;
   societyLegacy16?: SocietyLegacy16State;
+  ideoligionFaith?: IdeoligionFaithState;
+  domesticEconomy?: DomesticEconomyState;
+  colonyBionics?: ColonyBionicsRuntimeState;
+  deepTechUnlocked?: DeepTechId[];
 };
 
 const DYNASTY_PHASE_ORDER: ReadonlyArray<{ id: DynastyPhaseId; label: string }> = [
@@ -3847,7 +3960,1914 @@ export function tendCaptiveWithMealAction(
   };
 }
 
-type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
+// ============================================================================
+// WAVE 30–32 CIVILIZATION DEPTH UI:
+// A. Faith, AI Ideoligion & Matriarch 5–8 Day Prophecies
+// B. 14 Living Professions & Norland Wage / Domestic Market / Market Cap
+// C. Medical Bed Rest & 3-Tier Prosthetics / Bionics / Neural AI Clinic
+// ============================================================================
+
+export const MATRIARCH_DONATION_SILVER = 20;
+
+export const FEATURED_IDEOLIGION_RITUALS: readonly IdeoligionRitualId[] = [
+  'dawn_sermon',
+  'data_communion',
+  'harvest_blessing',
+] as const;
+
+const CREED_TIER_LABELS: Record<CreedSpectrumTier, string> = {
+  traditional: 'Traditional Faith',
+  naturalist: 'Naturalist Creed',
+  martial: 'Martial Order',
+  transhumanist: 'Transhumanist Creed',
+  singularity_cult: 'AI Machine Cult',
+};
+
+const MEME_LABELS: Record<IdeoligionMeme, string> = {
+  collectivist: 'Collectivist',
+  rancher: 'Rancher',
+  transhumanist: 'Transhumanist',
+  machine_worship: 'Machine Worship',
+  nature_primacy: 'Nature Primacy',
+  vanguard: 'Vanguard',
+  charity: 'Charity',
+  scholarly: 'Scholarly',
+};
+
+const CAPTIVE_POLICY_LABELS: Record<CaptivePolicy, string> = {
+  merciful: 'Merciful Care',
+  honorable_detention: 'Honorable Detention',
+  strict_interrogation: 'Strict Interrogation',
+  reeducate: 'Creed Re-Education',
+};
+
+const SPECIALIST_SHORT_LABELS: Record<SpecialistRoleId, string> = {
+  moral_guide: 'Moral Guide',
+  production_specialist: 'Production',
+  shooting_specialist: 'Shooting',
+  research_specialist: 'Research',
+};
+
+const SPECIALIST_SKILL_LABELS: Record<SpecialistSkillKey, string> = {
+  social: 'Social',
+  crafting: 'Crafting',
+  shooting: 'Shooting',
+  intellectual: 'Intellectual',
+};
+
+const DOMESTIC_GOOD_LABELS: Record<DomesticGood, string> = {
+  meal: 'Meals',
+  ale: 'Ale',
+  cloth: 'Cloth',
+  medicine: 'Medicine',
+};
+
+const MARKET_COMMODITY_LABELS: Record<MarketCommodity, string> = {
+  steel: 'Steel',
+  wood: 'Wood',
+  stone: 'Stone',
+  ale: 'Ale',
+  meal: 'Meals',
+  cloth: 'Cloth',
+  sculpture: 'Sculptures',
+  chemfuel: 'Chemfuel',
+};
+
+const IMPLANT_TIER_LABELS: Record<'wooden' | 'steel' | 'bionic' | 'neural', string> = {
+  wooden: 'Tier 1 · Wooden',
+  steel: 'Tier 2 · Steel',
+  bionic: 'Tier 3 · Bionic',
+  neural: 'Tier 3 · Neural AI',
+};
+
+const DISASTER_PREP_ADVICE: Record<DisasterKind, string> = {
+  frontier_pox: 'Stockpile Medicine and keep Infirmary beds ready before impact.',
+  crop_blight: 'Store surplus Meals and harvest ripe fields early.',
+  fleshwolf_pack: 'Reinforce perimeter walls and post armed Guards.',
+  drifter_migrant_wave: 'Prepare extra Meals, beds, and perimeter Guards.',
+};
+
+const DISASTER_SEVERITY_LABELS: Record<'contained' | 'moderate' | 'severe' | 'catastrophic', string> = {
+  contained: 'Contained',
+  moderate: 'Moderate',
+  severe: 'Severe',
+  catastrophic: 'Catastrophic',
+};
+
+const AFFORDABILITY_TIER_LABELS: Record<'starvation' | 'tight' | 'balanced' | 'generous', string> = {
+  starvation: 'Priced Out Risk',
+  tight: 'Tight Budget',
+  balanced: 'Balanced',
+  generous: 'Generous',
+};
+
+const CAPTIVE_REVOLT_EVENT_LABELS: Record<CaptiveRevoltEventKind, string> = {
+  none: 'Orderly Shift',
+  work_slowdown: 'Slowdown Risk',
+  escape_attempt: 'Escape Risk',
+  armed_rebellion: 'Revolt Risk',
+};
+
+const DEPTH_SKILL_LABELS: Record<SkillKey, string> = {
+  shooting: 'Shooting',
+  melee: 'Melee',
+  construction: 'Construction',
+  mining: 'Mining',
+  growing: 'Growing',
+  cooking: 'Cooking',
+  medical: 'Medical',
+  intellectual: 'Intellectual',
+};
+
+const RESOURCE_DISPLAY_LABELS: Record<keyof ImplantCraftCost, string> = {
+  wood: 'Wood',
+  steel: 'Steel',
+  component: 'Components',
+  silver: 'Silver',
+};
+
+export interface CreedChoiceUiItem {
+  id: CreedPresetId;
+  name: string;
+  tierLabel: string;
+  summary: string;
+  deityOrIdeal: string;
+  memeLabels: string[];
+  isSingularityCult: boolean;
+  active: boolean;
+  canSelect: boolean;
+  disabledReason: string | null;
+}
+
+export interface SpecialistRoleUiItem {
+  roleId: SpecialistRoleId;
+  shortLabel: string;
+  defaultTitle: string;
+  creedTitle: string;
+  requiredSkillLabel: string;
+  minSkillLevel: number;
+  holderPawnId: string | null;
+  holderName: string | null;
+  bestCandidatePawnId: string | null;
+  bestCandidateName: string | null;
+  bestCandidateSkill: number;
+  canAssign: boolean;
+  canRevoke: boolean;
+  disabledReason: string | null;
+}
+
+export interface IdeoligionRitualUiItem {
+  id: IdeoligionRitualId;
+  name: string;
+  description: string;
+  cooldownDays: number;
+  cooldownRemainingDays: number;
+  favored: boolean;
+  canHold: boolean;
+  disabledReason: string | null;
+}
+
+export interface ActiveProphecyUiBanner {
+  id: string;
+  kind: DisasterKind;
+  title: string;
+  warningIssuedDay: number;
+  impactDay: number;
+  daysUntilImpact: number;
+  leadDays: number;
+  blindStrike: boolean;
+  readinessScore: number;
+  severityLabel: string;
+  advice: string;
+}
+
+export interface LivingProfessionUiItem {
+  colonistId: string;
+  colonistName: string;
+  profession: ProfessionId;
+  title: string;
+  shortBadge: string;
+  primarySkillLabel: string;
+  primarySkillLevel: number;
+  fitScore: number;
+  dailyWageSilver: number;
+  reason: string;
+}
+
+export interface DomesticGoodPriceUiItem {
+  good: DomesticGood;
+  label: string;
+  price: number;
+  externalBasePrice: number;
+  ratioPct: number;
+  stockCount: number;
+  speculationRisk: boolean;
+  pricedOutRisk: boolean;
+  canDecrease: boolean;
+  canIncrease: boolean;
+  disabledReason: string | null;
+}
+
+export interface CommodityMarketCapUiItem {
+  commodity: MarketCommodity;
+  label: string;
+  saturationPct: number;
+  capFillPct: number;
+  exportMultiplierPct: number;
+  capUnits: number;
+  oversupplied: boolean;
+}
+
+export interface ClinicPatientUiItem {
+  pawnId: string;
+  name: string;
+  hpPct: number;
+  onBedRest: boolean;
+  bedRestDaysRemaining: number;
+  bedRestReason: string;
+  missingLimbLabels: string[];
+  installedImplantLabels: string[];
+  movePct: number;
+  workPct: number;
+  aimPct: number;
+  researchPct: number;
+  hasMissingLimb: boolean;
+  hasProsthetic: boolean;
+  hasBionic: boolean;
+  summary: string;
+}
+
+export interface ImplantClinicOptionUiItem {
+  id: CraftableImplantId;
+  name: string;
+  shortLabel: string;
+  tierClass: 'wooden' | 'steel' | 'bionic' | 'neural';
+  tierLabel: string;
+  efficiencyPct: number;
+  researchBonusPct: number;
+  compatibleSlotLabels: string[];
+  requiredTechName: string;
+  techUnlocked: boolean;
+  costLabel: string;
+  stockCount: number;
+  canCraft: boolean;
+  craftDisabledReason: string | null;
+  canInstallOnDefaultPatient: boolean;
+  surgerySuccessChancePct: number;
+  installDisabledReason: string | null;
+}
+
+export interface CivilizationDepthUiViewModel {
+  day: number;
+  campaignEnded: boolean;
+  faith: {
+    colonyCreedId: CreedPresetId;
+    colonyCreedName: string;
+    colonyCreedTierLabel: string;
+    deityOrIdeal: string;
+    summary: string;
+    altarLabel: string;
+    templeLabel: string;
+    memeLabels: string[];
+    captivePolicyLabel: string;
+    hasAltar: boolean;
+    hasTemple: boolean;
+    adherentCount: number;
+    totalRitualsHeld: number;
+    modifiers: {
+      researchPct: number;
+      workPct: number;
+      combatPct: number;
+      bionicMoodBonus: number;
+      auraMoodBonus: number;
+    };
+    creeds: CreedChoiceUiItem[];
+    specialists: SpecialistRoleUiItem[];
+    rituals: IdeoligionRitualUiItem[];
+    activeRitualBuff: {
+      ritualName: string;
+      quality: string;
+      moodDelta: number;
+      bionicMoodDelta: number;
+      researchBonusPct: number;
+      workBonusPct: number;
+      expiresDay: number;
+    } | null;
+    matriarch: {
+      standing: number;
+      standingPct: number;
+      prophecyThreshold: number;
+      prophecyQualified: boolean;
+      statusLabel: string;
+      donateAmountSilver: number;
+      silverAvailable: number;
+      canDonate: boolean;
+      donateDisabledReason: string | null;
+      canConsultProphecy: boolean;
+      consultDisabledReason: string | null;
+      activeProphecy: ActiveProphecyUiBanner | null;
+      totalSilverDonated: number;
+    };
+  };
+  jobsAndMarket: {
+    livingAdultsCount: number;
+    assignedAdultsCount: number;
+    unassignedAdultsCount: number;
+    coveragePct: number;
+    distinctProfessionsCount: number;
+    professions: LivingProfessionUiItem[];
+    ineligibleColonists: Array<{ colonistId: string; colonistName: string; statusLabel: string }>;
+    dailyWageSilver: number;
+    minDailyWage: number;
+    maxDailyWage: number;
+    canDecreaseWage: boolean;
+    canIncreaseWage: boolean;
+    affordabilityTier: 'starvation' | 'tight' | 'balanced' | 'generous';
+    affordabilityLabel: string;
+    pricedOutRisk: boolean;
+    wageWarning: string | null;
+    treasurySilver: number;
+    domesticGoods: DomesticGoodPriceUiItem[];
+    speculationWarning: string | null;
+    externalSpeculationPressure: number;
+    underpricedGoodLabels: string[];
+    commodityCaps: CommodityMarketCapUiItem[];
+    captiveLabor: {
+      captivesCount: number;
+      activeGuardsCount: number;
+      requiredGuardsCount: number;
+      guardDeficitCount: number;
+      guardRatioPct: number;
+      underGuarded: boolean;
+      shiftWindowLabel: string;
+      extraOutputPct: number;
+      revoltRiskPct: number;
+      eventLabel: string;
+      summary: string;
+    };
+  };
+  clinic: {
+    techEra: TechEra;
+    techEraLabel: string;
+    hospitalBedCount: number;
+    normalBedCount: number;
+    hasVitalsMonitor: boolean;
+    bestDoctorName: string | null;
+    bestDoctorSkill: number;
+    medicineStock: number;
+    woodStock: number;
+    steelStock: number;
+    componentStock: number;
+    silverStock: number;
+    totalImplantStock: number;
+    bedRestCount: number;
+    missingLimbCount: number;
+    bionicColonistCount: number;
+    defaultPatientPawnId: string | null;
+    patients: ClinicPatientUiItem[];
+    implants: ImplantClinicOptionUiItem[];
+  };
+}
+
+function sanitizeDepthUiText(raw: string | undefined | null, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  let cleaned = raw
+    .replace(/\[histfig\]/gi, '')
+    .replace(/\s*\(\s*(?:alive|dead)\s*\)/gi, '')
+    .replace(/\b(?:pawn|raider|col|animal|cap|fac|proph|blind|w\d+_col)[_-][a-z0-9_-]+\b/gi, '')
+    .replace(/\b(wood_prosthetics|steel_prosthetics|bionic_surgery|neural_ai_chips|primitive_smithing|sacred_doctrines|medicine_craft|precision_turrets)\b/gi, (m) => {
+      const node = DEEP_TECH_BY_ID[m.toLowerCase() as DeepTechId];
+      return node ? node.name : m.replace(/_/g, ' ');
+    })
+    .replace(/\b(peg_leg|wooden_hand|steel_prosthetic_leg|steel_prosthetic_arm|bionic_leg|bionic_arm|bionic_eye|neural_ai_chip)\b/gi, (m) => {
+      const entry = IMPLANT_CATALOG[m.toLowerCase() as ImplantTier];
+      return entry ? entry.name : m.replace(/_/g, ' ');
+    })
+    .replace(/\b(left_leg|right_leg|left_arm|right_arm)\b/gi, (m) => {
+      return LIMB_SLOT_LABELS[m.toLowerCase() as LimbSlot] ?? m.replace(/_/g, ' ');
+    })
+    .replace(/\b(work_slowdown|escape_attempt|armed_rebellion)\b/gi, (m) => {
+      return CAPTIVE_REVOLT_EVENT_LABELS[m.toLowerCase() as CaptiveRevoltEventKind] ?? m.replace(/_/g, ' ');
+    })
+    .replace(/\b(church_of_dawn|wilderness_pact|iron_vanguard|church_of_singularity|archon_logic_creed)\b/gi, (m) => {
+      const creed = CREED_PRESETS[m.toLowerCase() as CreedPresetId];
+      return creed ? creed.name : m.replace(/_/g, ' ');
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned;
+}
+
+function getLivingColonyPawns(state: GameState): Pawn[] {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  return pawns
+    .filter((p): p is Pawn => Boolean(p) && p.faction === 'colony' && !p.dead)
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function computePawnSpecialistSkills(pawn: Pawn): Record<SpecialistSkillKey, number> {
+  const s = pawn.skills ?? {
+    shooting: 0,
+    melee: 0,
+    construction: 0,
+    mining: 0,
+    growing: 0,
+    cooking: 0,
+    medical: 0,
+    intellectual: 0,
+  };
+  const socialFromOrigin = typeof pawn.origin?.socialSkill === 'number' ? pawn.origin.socialSkill : 0;
+  const social = Math.max(socialFromOrigin, s.intellectual ?? 0, s.cooking ?? 0);
+  const crafting = Math.max(s.construction ?? 0, s.cooking ?? 0, s.mining ?? 0);
+  return {
+    social,
+    crafting,
+    shooting: s.shooting ?? 0,
+    intellectual: s.intellectual ?? 0,
+  };
+}
+
+function resolveUnlockedDeepTechs(state: StateWithOptionalDepth): Set<DeepTechId> {
+  const set = normalizeUnlockedTechs(state.research?.unlocked as Record<string, boolean | undefined> | undefined);
+  if (Array.isArray(state.deepTechUnlocked)) {
+    for (const id of normalizeUnlockedTechs(state.deepTechUnlocked)) {
+      set.add(id);
+    }
+  }
+  const base = state.research?.unlocked;
+  if (base) {
+    if (base.herbalism || base.medicine_craft || base.metallurgy) {
+      set.add('primitive_smithing');
+      set.add('wood_prosthetics');
+    }
+    if ((base.medicine_craft && base.electricity) || (base.medicine_craft && base.metallurgy)) {
+      set.add('steel_prosthetics');
+    }
+    if ((base.precision_turrets && base.medicine_craft && base.electricity) || base.starship) {
+      set.add('fabrication');
+      set.add('bionic_surgery');
+    }
+    if (base.starship) {
+      set.add('neural_ai_chips');
+    }
+  }
+  return set;
+}
+
+interface DepthStructureScan {
+  hospitalBedCount: number;
+  normalBedCount: number;
+  hasMultiAnalyzer: boolean;
+  hasFabricationBench: boolean;
+  hasAltar: boolean;
+  hasTemple: boolean;
+  wallStrength: number;
+  constructionBacklog: number;
+  hasWaterAccess: boolean;
+  hasForgeOrSmelter: boolean;
+  hasMarketVenue: boolean;
+}
+
+function scanCivilizationDepthStructures(state: StateWithOptionalDepth): DepthStructureScan {
+  let hospitalBedCount = 0;
+  let normalBedCount = 0;
+  let hasMultiAnalyzer = false;
+  let hasFabricationBench = false;
+  let hasAltar = false;
+  let hasTemple = false;
+  let wallScore = 0;
+  let constructionBacklog = 0;
+  let hasWaterAccess = false;
+  let hasForgeOrSmelter = false;
+  let hasMarketVenue = false;
+  let hasTable = false;
+
+  const tiles = Array.isArray(state?.tiles) ? state.tiles : [];
+  for (const row of tiles) {
+    if (!Array.isArray(row)) continue;
+    for (const tile of row) {
+      if (!tile) continue;
+      if (tile.terrain === 'water') hasWaterAccess = true;
+      if (tile.blueprint) constructionBacklog += 1;
+      const st = tile.structure?.type;
+      if (!st) continue;
+      if (st === 'med_bed') hospitalBedCount += 1;
+      else if (st === 'bed') normalBedCount += 1;
+      else if (st === 'multi_analyzer') hasMultiAnalyzer = true;
+      else if (st === 'fabrication_bench') {
+        hasFabricationBench = true;
+        hasForgeOrSmelter = true;
+      } else if (st === 'forge' || st === 'electric_smelter' || st === 'machining_table') {
+        hasForgeOrSmelter = true;
+      } else if (st === 'wood_wall') wallScore += 2;
+      else if (st === 'stone_wall') wallScore += 4;
+      else if (st === 'sandbag') wallScore += 2;
+      else if (st === 'turret' || st === 'mortar') wallScore += 10;
+      else if (st === 'art_bench') {
+        hasAltar = true;
+        hasTemple = true;
+      } else if (st === 'grave' || st === 'campfire') {
+        hasAltar = true;
+      } else if (st === 'table') {
+        hasTable = true;
+        hasAltar = true;
+      } else if (st === 'tavern_bar' || st === 'hearth_cafe' || st === 'game_hall') {
+        hasMarketVenue = true;
+        hasAltar = true;
+      }
+    }
+  }
+  if (hasMarketVenue && hasTable) hasTemple = true;
+
+  return {
+    hospitalBedCount,
+    normalBedCount,
+    hasMultiAnalyzer,
+    hasFabricationBench,
+    hasAltar,
+    hasTemple,
+    wallStrength: Math.min(100, wallScore),
+    constructionBacklog,
+    hasWaterAccess,
+    hasForgeOrSmelter,
+    hasMarketVenue,
+  };
+}
+
+function readReadOnlyFaithSnapshot(
+  state: StateWithOptionalDepth,
+  livingPawns: Pawn[],
+  safeDay: number
+): IdeoligionFaithState {
+  const existing = state.ideoligionFaith;
+  if (existing && existing.version === 1 && CREED_PRESETS[existing.colonyCreed]) {
+    const colonistsCopy: Record<string, IdeoligionFaithState['colonists'][string]> = {};
+    for (const [id, cf] of Object.entries(existing.colonists ?? {})) {
+      if (cf) colonistsCopy[id] = { ...cf };
+    }
+    for (const p of livingPawns) {
+      if (!colonistsCopy[p.id]) {
+        colonistsCopy[p.id] = createColonistFaithState(existing.colonyCreed, {
+          certainty: 76,
+          worshipNeed: 74,
+          lastWorshipDay: safeDay,
+        });
+      }
+    }
+    return {
+      ...existing,
+      colonists: colonistsCopy,
+      ritualCooldownUntilDay: { ...(existing.ritualCooldownUntilDay ?? {}) },
+      activeRitualBuff: existing.activeRitualBuff ? { ...existing.activeRitualBuff } : null,
+      matriarch: {
+        ...existing.matriarch,
+        activeProphecy: existing.matriarch?.activeProphecy
+          ? { ...existing.matriarch.activeProphecy }
+          : null,
+      },
+    };
+  }
+
+  return createIdeoligionFaithState('church_of_dawn', {
+    foundedDay: 1,
+    colonistIds: livingPawns.map((p) => p.id),
+  });
+}
+
+function ensureMutableFaithState(state: StateWithOptionalDepth): IdeoligionFaithState {
+  const safeDay = Math.max(1, Math.floor(state.day || 1));
+  const living = getLivingColonyPawns(state);
+  if (!state.ideoligionFaith || state.ideoligionFaith.version !== 1 || !CREED_PRESETS[state.ideoligionFaith.colonyCreed]) {
+    state.ideoligionFaith = createIdeoligionFaithState('church_of_dawn', {
+      foundedDay: safeDay,
+      colonistIds: living.map((p) => p.id),
+    });
+  }
+  for (const p of living) {
+    if (!state.ideoligionFaith.colonists[p.id]) {
+      state.ideoligionFaith.colonists[p.id] = createColonistFaithState(state.ideoligionFaith.colonyCreed, {
+        certainty: 76,
+        worshipNeed: 74,
+        lastWorshipDay: safeDay,
+      });
+    }
+  }
+  return state.ideoligionFaith;
+}
+
+function readReadOnlyDomesticEconomy(
+  state: StateWithOptionalDepth,
+  silverAvailable: number
+): DomesticEconomyState {
+  const existing = state.domesticEconomy;
+  if (existing && existing.version === 1) {
+    return {
+      ...existing,
+      marketPrices: { ...existing.marketPrices },
+      wallets: { ...existing.wallets },
+      marketCapSaturation: { ...existing.marketCapSaturation },
+      treasurySilver: silverAvailable,
+      dailyLedger: {
+        ...existing.dailyLedger,
+        goodsBoughtByType: { ...existing.dailyLedger.goodsBoughtByType },
+      },
+    };
+  }
+  return createInitialDomesticEconomyState(silverAvailable, 10);
+}
+
+function ensureMutableDomesticEconomy(state: StateWithOptionalDepth): DomesticEconomyState {
+  const silverAvailable =
+    state.resources && Number.isFinite(state.resources.silver)
+      ? Math.max(0, Math.floor(state.resources.silver))
+      : 0;
+  if (!state.domesticEconomy || state.domesticEconomy.version !== 1) {
+    state.domesticEconomy = createInitialDomesticEconomyState(silverAvailable, 10);
+    state.domesticEconomy.day = Math.max(1, Math.floor(state.day || 1));
+  } else {
+    state.domesticEconomy.treasurySilver = silverAvailable;
+  }
+  return state.domesticEconomy;
+}
+
+function derivePawnBionicsRecordReadOnly(
+  state: StateWithOptionalDepth,
+  pawn: Pawn
+): ColonistBionicsRecord {
+  const stored = state.colonyBionics?.colonists?.[pawn.id];
+  if (stored) {
+    return {
+      implants: normalizePawnImplants(stored.implants),
+      recovery: {
+        bedRestDaysRemaining: Number.isFinite(stored.recovery?.bedRestDaysRemaining)
+          ? Math.max(0, stored.recovery.bedRestDaysRemaining)
+          : 0,
+        bedRestReason: stored.recovery?.bedRestReason ?? '',
+        lastTendedDay: stored.recovery?.lastTendedDay ?? -1,
+        surgeryRecoveryDays: stored.recovery?.surgeryRecoveryDays ?? 0,
+      },
+    };
+  }
+
+  const implants: PawnImplants = createNaturalImplants();
+  if (pawn.hasBionic) {
+    implants.right_arm = 'bionic_arm';
+  }
+  const recovery: MedicalRecoveryState = createInitialMedicalRecoveryState();
+  const safeGameTime = Number.isFinite(state.gameTime) ? state.gameTime : 0;
+  if (typeof pawn.medicalRecoveryUntil === 'number' && pawn.medicalRecoveryUntil > safeGameTime) {
+    const remainingDays = Math.max(0.25, Math.min(4.5, (pawn.medicalRecoveryUntil - safeGameTime) / 144));
+    recovery.bedRestDaysRemaining = Math.round(remainingDays * 100) / 100;
+    recovery.bedRestReason = 'Active medical recovery';
+  } else if (pawn.downed) {
+    recovery.bedRestDaysRemaining = 1.5;
+    recovery.bedRestReason = 'Downed combat trauma';
+  }
+  return { implants, recovery };
+}
+
+function ensureMutableBionicsState(state: StateWithOptionalDepth): ColonyBionicsRuntimeState {
+  if (!state.colonyBionics || state.colonyBionics.version !== 1) {
+    state.colonyBionics = {
+      version: 1,
+      colonists: {},
+      implantStock: {},
+      surgeryCount: 0,
+    };
+  }
+  const living = getLivingColonyPawns(state);
+  for (const pawn of living) {
+    if (!state.colonyBionics.colonists[pawn.id]) {
+      state.colonyBionics.colonists[pawn.id] = derivePawnBionicsRecordReadOnly(state, pawn);
+    }
+  }
+  return state.colonyBionics;
+}
+
+function formatImplantCostLabel(cost: Readonly<ImplantCraftCost>): string {
+  const parts: string[] = [];
+  const order: Array<keyof ImplantCraftCost> = ['wood', 'steel', 'component', 'silver'];
+  for (const key of order) {
+    const qty = cost[key] ?? 0;
+    if (qty > 0) {
+      parts.push(`${qty} ${RESOURCE_DISPLAY_LABELS[key]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'No materials';
+}
+
+function findMissingResourceForCost(
+  resources: { wood: number; steel: number; component: number; silver: number },
+  cost: Readonly<ImplantCraftCost>
+): string | null {
+  const order: Array<keyof ImplantCraftCost> = ['wood', 'steel', 'component', 'silver'];
+  for (const key of order) {
+    const needed = cost[key] ?? 0;
+    if (needed <= 0) continue;
+    const have = resources[key];
+    if (have < needed) {
+      return `Need ${needed} ${RESOURCE_DISPLAY_LABELS[key]} (have ${have}).`;
+    }
+  }
+  return null;
+}
+
+function hasCompatibleSurgeryTarget(implants: PawnImplants, implantId: CraftableImplantId): boolean {
+  const entry = IMPLANT_CATALOG[implantId];
+  for (const slot of entry.compatibleSlots) {
+    const existing = implants[slot];
+    if (existing === 'missing') return true;
+    if (IMPLANT_CATALOG[existing].efficiency < entry.efficiency) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure zero-mutation eligibility evaluator for installing a stocked implant on a specific colonist.
+ */
+export function evaluateImplantInstallEligibility(
+  state: GameState,
+  pawnId: string | null,
+  implantId: CraftableImplantId
+): {
+  canInstall: boolean;
+  successChancePct: number;
+  disabledReason: string | null;
+} {
+  const s = (state ?? {}) as StateWithOptionalDepth;
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const living = getLivingColonyPawns(s);
+  const scan = scanCivilizationDepthStructures(s);
+  const unlocked = resolveUnlockedDeepTechs(s);
+  const hasVitalsMonitor = scan.hasMultiAnalyzer || (scan.hospitalBedCount > 0 && unlocked.has('steel_prosthetics'));
+  const bestDoc = living.reduce(
+    (best, p) => ((p.skills?.medical ?? 0) > best ? p.skills?.medical ?? 0 : best),
+    0
+  );
+  const successChancePct = Math.round(
+    computeImplantSurgerySuccessChance(implantId, {
+      doctorSkill: bestDoc,
+      inHospitalBed: scan.hospitalBedCount > 0,
+      hasVitalsMonitor,
+    }) * 100
+  );
+
+  if (campaignEnded) {
+    return { canInstall: false, successChancePct, disabledReason: 'Campaign has ended.' };
+  }
+  const patient = pawnId ? living.find((p) => p.id === pawnId) ?? null : living[0] ?? null;
+  if (!patient) {
+    return { canInstall: false, successChancePct, disabledReason: 'No living colonist available for surgery.' };
+  }
+  const entry = IMPLANT_CATALOG[implantId];
+  const stockCount = Math.max(0, Math.floor(s.colonyBionics?.implantStock?.[implantId] ?? 0));
+  if (stockCount < 1) {
+    return { canInstall: false, successChancePct, disabledReason: `Craft 1 ${entry.shortLabel} first.` };
+  }
+  const medStock =
+    s.resources && Number.isFinite(s.resources.medicine) ? Math.max(0, Math.floor(s.resources.medicine)) : 0;
+  if (medStock < 1) {
+    return { canInstall: false, successChancePct, disabledReason: 'Need 1 Medicine for surgery.' };
+  }
+  const rec = derivePawnBionicsRecordReadOnly(s, patient);
+  if (!hasCompatibleSurgeryTarget(rec.implants, implantId)) {
+    return {
+      canInstall: false,
+      successChancePct,
+      disabledReason: `${sanitizeDepthUiText(patient.name, 'Colonist')} already has an equal or better limb.`,
+    };
+  }
+  return { canInstall: true, successChancePct, disabledReason: null };
+}
+
+/**
+ * Pure zero-mutation view-model builder for Wave 30–32 Civilization Depth UI:
+ * A. Faith, AI Ideoligion & Matriarch 5–8 Day Prophecies
+ * B. 14 Living Professions & Norland Domestic Market / Commodity Caps / Captive Labor
+ * C. Medical Bed Rest & 3-Tier Prosthetics / Bionics / Neural AI Clinic
+ *
+ * Strictly safe on fresh, populated, and sparse legacy saves with zero GameState mutation.
+ */
+export function buildCivilizationDepthUiViewModel(state: GameState): CivilizationDepthUiViewModel {
+  const s = (state ?? {}) as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+
+  const silverStock =
+    s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0;
+  const woodStock =
+    s.resources && Number.isFinite(s.resources.wood) ? Math.max(0, Math.floor(s.resources.wood)) : 0;
+  const steelStock =
+    s.resources && Number.isFinite(s.resources.steel) ? Math.max(0, Math.floor(s.resources.steel)) : 0;
+  const componentStock =
+    s.resources && Number.isFinite(s.resources.component)
+      ? Math.max(0, Math.floor(s.resources.component ?? 0))
+      : 0;
+  const medicineStock =
+    s.resources && Number.isFinite(s.resources.medicine) ? Math.max(0, Math.floor(s.resources.medicine)) : 0;
+  const mealStock =
+    s.resources && Number.isFinite(s.resources.meal) ? Math.max(0, Math.floor(s.resources.meal)) : 0;
+  const rawFoodStock =
+    s.resources && Number.isFinite(s.resources.raw_food) ? Math.max(0, Math.floor(s.resources.raw_food)) : 0;
+
+  const livingPawns = getLivingColonyPawns(s);
+  const scan = scanCivilizationDepthStructures(s);
+  const unlockedTechs = resolveUnlockedDeepTechs(s);
+  if (scan.hasFabricationBench && scan.hasMultiAnalyzer && unlockedTechs.has('bionic_surgery')) {
+    unlockedTechs.add('neural_ai_chips');
+  }
+
+  // Captive summary (pure read)
+  const hasValidGridAndPawns =
+    Array.isArray(s.tiles) && s.tiles.length > 0 && Array.isArray(s.pawns) && s.resources != null;
+  const captiveSummary = hasValidGridAndPawns
+    ? getCaptiveRosterSummary(s)
+    : { held: [], totalHeld: 0, prisonBedCount: 0, recruitedCount: 0, ransomedCount: 0, releasedCount: 0 };
+  const captivesCount = captiveSummary.held.length;
+  const captiveMoraleAvg =
+    captivesCount > 0
+      ? Math.round(
+          captiveSummary.held.reduce((sum, c) => sum + (Number.isFinite(c.treatmentScore) ? c.treatmentScore : 50), 0) /
+            captivesCount
+        )
+      : 55;
+
+  // -------------------------------------------------------------------------
+  // SECTION B: 14 Living Professions & Norland Market Economy (computed first for guard count!)
+  // -------------------------------------------------------------------------
+  const professionInputs: ProfessionColonistInput[] = livingPawns.map((p) => ({
+    id: p.id,
+    name: sanitizeDepthUiText(p.name, 'Colonist'),
+    skills: p.skills ?? {},
+    passions: p.passions,
+    age: p.age,
+    isYouth: Boolean(p.isYouth),
+    dead: Boolean(p.dead),
+    downed: Boolean(p.downed),
+    isCaptive: false,
+    trait: p.trait,
+  }));
+
+  const woundedCount = livingPawns.filter((p) => p.downed || p.hp < p.maxHp * 0.78).length;
+  const avgMood =
+    livingPawns.length > 0
+      ? livingPawns.reduce((sum, p) => sum + (Number.isFinite(p.mood) ? p.mood : 65), 0) / livingPawns.length
+      : 65;
+  const ranchSummary = getLivestockRanchSummary(s);
+  const professionNeeds: ColonyProfessionNeeds = {
+    foodShortage: mealStock + Math.floor(rawFoodStock / 2) < Math.max(4, livingPawns.length * 2),
+    constructionBacklog: scan.constructionBacklog,
+    woundedCount,
+    captivesCount,
+    raidThreat: Math.round(s.directorState?.tension ?? 0),
+    oreShortage: steelStock < 35,
+    activeResearch: Boolean(s.research?.activeTech),
+    moraleCrisis: avgMood < 45,
+    hasWaterAccess: scan.hasWaterAccess,
+    hasLivestock: ranchSummary.livestockCount > 0,
+    activeMarket: scan.hasMarketVenue,
+    smithingBacklog: scan.hasForgeOrSmelter,
+  };
+
+  const roster = assignColonyProfessions(professionInputs, professionNeeds);
+  const econ = readReadOnlyDomesticEconomy(s, silverStock);
+
+  const professions: LivingProfessionUiItem[] = roster.assignments.map((a) => ({
+    colonistId: a.colonistId,
+    colonistName: sanitizeDepthUiText(a.colonistName, 'Colonist'),
+    profession: a.profession,
+    title: a.title,
+    shortBadge: a.title,
+    primarySkillLabel: DEPTH_SKILL_LABELS[a.primarySkill] ?? 'Skill',
+    primarySkillLevel: Math.round(a.primarySkillLevel),
+    fitScore: Math.round(a.fitScore),
+    dailyWageSilver: Math.max(1, Math.round(econ.dailyWageSilver * a.dailyWageWeight)),
+    reason: sanitizeDepthUiText(a.reason, 'Assigned to colony duty'),
+  }));
+
+  const ineligibleColonists = roster.ineligible.map((e) => ({
+    colonistId: e.colonistId,
+    colonistName: sanitizeDepthUiText(e.colonistName, 'Colonist'),
+    statusLabel:
+      e.reason === 'youth'
+        ? 'Youth'
+        : e.reason === 'downed'
+          ? 'Incapacitated'
+          : e.reason === 'captive'
+            ? 'Captive'
+            : 'Fallen',
+  }));
+
+  const mealPrice = Math.max(1, econ.marketPrices.meal);
+  const pricedOutRisk = econ.dailyWageSilver < mealPrice;
+  let affordabilityTier: 'starvation' | 'tight' | 'balanced' | 'generous' = 'balanced';
+  let wageWarning: string | null = null;
+  if (pricedOutRisk) {
+    affordabilityTier = 'starvation';
+    wageWarning = `Daily wage (${econ.dailyWageSilver} Ag) is below Meal price (${mealPrice} Ag): workers risk going hungry.`;
+  } else if (econ.dailyWageSilver < mealPrice + Math.ceil(econ.marketPrices.ale * 0.5)) {
+    affordabilityTier = 'tight';
+  } else if (econ.dailyWageSilver >= mealPrice + econ.marketPrices.ale) {
+    affordabilityTier = 'generous';
+  }
+
+  const underpricedGoodLabels: string[] = [];
+  const domesticGoods: DomesticGoodPriceUiItem[] = ALL_DOMESTIC_GOODS.map((good) => {
+    const price = econ.marketPrices[good];
+    const ext = DEFAULT_EXTERNAL_BASE_PRICES[good];
+    const ratio = price / Math.max(1, ext);
+    const ratioPct = Math.round(ratio * 100);
+    const speculationRisk = ratio < SPECULATION_PRICE_RATIO_THRESHOLD;
+    const goodPricedOut = good === 'meal' && econ.dailyWageSilver < price;
+    if (speculationRisk) {
+      underpricedGoodLabels.push(`${DOMESTIC_GOOD_LABELS[good]} (${price} Ag / ${ratioPct}%)`);
+    }
+    const stockCount =
+      good === 'meal'
+        ? mealStock
+        : good === 'medicine'
+          ? medicineStock
+          : good === 'ale'
+            ? Math.max(0, Math.floor((s.resources?.raw_food ?? 0) / 4))
+            : Math.max(0, Math.floor((s.resources?.wood ?? 0) / 6));
+
+    return {
+      good,
+      label: DOMESTIC_GOOD_LABELS[good],
+      price,
+      externalBasePrice: ext,
+      ratioPct,
+      stockCount,
+      speculationRisk,
+      pricedOutRisk: goodPricedOut,
+      canDecrease: !campaignEnded && price > MIN_DOMESTIC_PRICE,
+      canIncrease: !campaignEnded && price < MAX_DOMESTIC_PRICE,
+      disabledReason: campaignEnded ? 'Campaign has ended.' : null,
+    };
+  });
+
+  const externalSpeculationPressure = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        Math.max(
+          econ.externalSpeculationPressure ?? 0,
+          underpricedGoodLabels.length > 0 ? 30 + underpricedGoodLabels.length * 20 : 0
+        )
+      )
+    )
+  );
+  const speculationWarning =
+    underpricedGoodLabels.length > 0
+      ? `External Speculation Risk: ${underpricedGoodLabels.join(', ')} priced below 60% of regional value — smugglers may drain stock.`
+      : externalSpeculationPressure > 0
+        ? `Lingering external speculation pressure (${externalSpeculationPressure}/100) from recent underpricing.`
+        : null;
+
+  const commodityCaps: CommodityMarketCapUiItem[] = ALL_MARKET_COMMODITIES.map((commodity) => {
+    const sat = Math.max(0, Math.min(MAX_MARKET_SATURATION, econ.marketCapSaturation[commodity] ?? 0));
+    const mult = getSaturatedExportMultiplier(econ, commodity);
+    return {
+      commodity,
+      label: MARKET_COMMODITY_LABELS[commodity],
+      saturationPct: Math.round(sat * 100),
+      capFillPct: Math.min(100, Math.round((sat / MAX_MARKET_SATURATION) * 100)),
+      exportMultiplierPct: Math.round(mult * 100),
+      capUnits: COMMODITY_MARKET_CAP_UNITS[commodity],
+      oversupplied: sat > LOW_VOLUME_GRACE_SATURATION,
+    };
+  });
+
+  const captiveLaborReport = evaluateCaptiveLaborDay(
+    captivesCount,
+    roster.metrics.guardCount,
+    captiveMoraleAvg,
+    DEFAULT_CAPTIVE_LABOR_CONFIG
+  );
+  const captiveLabor = {
+    captivesCount: captiveLaborReport.captivesCount,
+    activeGuardsCount: captiveLaborReport.activeGuardsCount,
+    requiredGuardsCount: captiveLaborReport.requiredGuardsCount,
+    guardDeficitCount: captiveLaborReport.guardDeficitCount,
+    guardRatioPct: Math.min(200, Math.round(captiveLaborReport.guardRatio * 100)),
+    underGuarded: captiveLaborReport.underGuarded,
+    shiftWindowLabel: '06:00–21:00 (15h Unpaid)',
+    extraOutputPct: captiveLaborReport.extraOutputPct,
+    revoltRiskPct: captiveLaborReport.revoltRiskPct,
+    eventLabel: CAPTIVE_REVOLT_EVENT_LABELS[captiveLaborReport.eventTriggered],
+    summary: sanitizeDepthUiText(captiveLaborReport.summary, 'No captives assigned to labor shifts today.'),
+  };
+
+  // -------------------------------------------------------------------------
+  // SECTION A: Faith, AI Ideoligion & Matriarch 5–8 Day Prophecies
+  // -------------------------------------------------------------------------
+  const faith = readReadOnlyFaithSnapshot(s, livingPawns, safeDay);
+  const activeCreed = CREED_PRESETS[faith.colonyCreed];
+  const faithMods = getColonyIdeoligionModifiers(faith, safeDay);
+
+  const adherentCount = livingPawns.filter(
+    (p) => faith.colonists[p.id]?.creedId === faith.colonyCreed
+  ).length;
+
+  const creeds: CreedChoiceUiItem[] = CREED_PRESET_IDS.map((id) => {
+    const def = CREED_PRESETS[id];
+    const active = faith.colonyCreed === id;
+    const canSelect = !campaignEnded && !active;
+    return {
+      id,
+      name: def.name,
+      tierLabel: CREED_TIER_LABELS[def.tier],
+      summary: def.summary,
+      deityOrIdeal: def.deityOrIdeal,
+      memeLabels: def.memes.map((m) => MEME_LABELS[m]),
+      isSingularityCult: id === 'church_of_singularity' || id === 'archon_logic_creed',
+      active,
+      canSelect,
+      disabledReason: campaignEnded ? 'Campaign has ended.' : active ? 'Active colony creed.' : null,
+    };
+  });
+
+  const specialists: SpecialistRoleUiItem[] = SPECIALIST_ROLE_IDS.map((roleId) => {
+    const roleDef = SPECIALIST_ROLES[roleId];
+    const creedTitle = activeCreed.roleTitles[roleId];
+    let holderPawnId: string | null = null;
+    let holderName: string | null = null;
+    for (const p of livingPawns) {
+      const cf = faith.colonists[p.id];
+      if (cf?.role === roleId && cf.creedId === faith.colonyCreed) {
+        holderPawnId = p.id;
+        holderName = sanitizeDepthUiText(p.name, 'Colonist');
+        break;
+      }
+    }
+
+    let bestCandidate: { pawnId: string; name: string; skill: number } | null = null;
+    for (const p of livingPawns) {
+      const cf = faith.colonists[p.id];
+      if (!cf || cf.creedId !== faith.colonyCreed || cf.certainty < roleDef.minCertainty) continue;
+      if (cf.role && cf.role !== roleId) continue;
+      const skills = computePawnSpecialistSkills(p);
+      const skillVal = skills[roleDef.requiredSkill];
+      if (skillVal < roleDef.minSkillLevel) continue;
+      if (!bestCandidate || skillVal > bestCandidate.skill) {
+        bestCandidate = {
+          pawnId: p.id,
+          name: sanitizeDepthUiText(p.name, 'Colonist'),
+          skill: skillVal,
+        };
+      }
+    }
+
+    const canAssign = !campaignEnded && holderPawnId === null && bestCandidate !== null;
+    const canRevoke = !campaignEnded && holderPawnId !== null;
+    let disabledReason: string | null = null;
+    if (campaignEnded) {
+      disabledReason = 'Campaign has ended.';
+    } else if (holderPawnId === null && bestCandidate === null) {
+      disabledReason = `Needs an adherent with ${SPECIALIST_SKILL_LABELS[roleDef.requiredSkill]} >= ${roleDef.minSkillLevel} and certainty >= ${roleDef.minCertainty}%.`;
+    }
+
+    return {
+      roleId,
+      shortLabel: SPECIALIST_SHORT_LABELS[roleId],
+      defaultTitle: roleDef.defaultTitle,
+      creedTitle,
+      requiredSkillLabel: SPECIALIST_SKILL_LABELS[roleDef.requiredSkill],
+      minSkillLevel: roleDef.minSkillLevel,
+      holderPawnId,
+      holderName,
+      bestCandidatePawnId: bestCandidate?.pawnId ?? null,
+      bestCandidateName: bestCandidate?.name ?? null,
+      bestCandidateSkill: bestCandidate?.skill ?? 0,
+      canAssign,
+      canRevoke,
+      disabledReason,
+    };
+  });
+
+  const rituals: IdeoligionRitualUiItem[] = FEATURED_IDEOLIGION_RITUALS.map((ritualId) => {
+    const def = RITUAL_DEFINITIONS[ritualId];
+    const cooldownUntil = faith.ritualCooldownUntilDay[ritualId] ?? 0;
+    const cooldownRemainingDays = Math.max(0, cooldownUntil - safeDay);
+    const favored = def.favoredCreeds.includes(faith.colonyCreed);
+    const hasParticipants = livingPawns.length > 0;
+    const canHold = !campaignEnded && cooldownRemainingDays === 0 && hasParticipants;
+    let disabledReason: string | null = null;
+    if (campaignEnded) disabledReason = 'Campaign has ended.';
+    else if (!hasParticipants) disabledReason = 'No living colonists available to attend.';
+    else if (cooldownRemainingDays > 0) {
+      disabledReason = `On cooldown (${cooldownRemainingDays}d remaining).`;
+    }
+    return {
+      id: ritualId,
+      name: def.name,
+      description: def.description,
+      cooldownDays: def.cooldownDays,
+      cooldownRemainingDays,
+      favored,
+      canHold,
+      disabledReason,
+    };
+  });
+
+  const rawBuff = faith.activeRitualBuff;
+  const activeRitualBuff =
+    rawBuff && safeDay <= rawBuff.expiresDay
+      ? {
+          ritualName: RITUAL_DEFINITIONS[rawBuff.ritualId]?.name ?? 'Sacred Ceremony',
+          quality: rawBuff.quality,
+          moodDelta: rawBuff.moodDelta,
+          bionicMoodDelta: rawBuff.bionicMoodDelta,
+          researchBonusPct: rawBuff.researchBonusPct,
+          workBonusPct: rawBuff.workBonusPct,
+          expiresDay: rawBuff.expiresDay,
+        }
+      : null;
+
+  const standing = Math.max(-100, Math.min(100, Math.round(faith.matriarch.standing)));
+  const prophecyQualified = standing > MATRIARCH_PROPHECY_MIN_STANDING;
+  const statusLabel =
+    standing >= 20
+      ? 'Favored (> -25)'
+      : prophecyQualified
+        ? 'Cautious (> -25)'
+        : 'Heresy (<= -25 · Blind Strikes)';
+
+  let activeProphecyBanner: ActiveProphecyUiBanner | null = null;
+  const rawProphecy = faith.matriarch.activeProphecy;
+  if (rawProphecy && !rawProphecy.resolved) {
+    // Pass a shallow clone to evaluateDisasterImpact so we NEVER mutate the caller's state!
+    const clonedProphecy: DisasterProphecy = { ...rawProphecy };
+    const impactPreview = evaluateDisasterImpact(clonedProphecy, {
+      medicineStock,
+      wallStrength: scan.wallStrength,
+      foodReserve: mealStock + Math.floor(rawFoodStock / 2),
+      guards: roster.metrics.guardCount,
+    });
+    const leadDays = Math.max(0, rawProphecy.impactDay - rawProphecy.warningIssuedDay);
+    const daysUntilImpact = Math.max(0, rawProphecy.impactDay - safeDay);
+    activeProphecyBanner = {
+      id: rawProphecy.id,
+      kind: rawProphecy.kind,
+      title: sanitizeDepthUiText(rawProphecy.title, 'Foretold Frontier Disaster'),
+      warningIssuedDay: rawProphecy.warningIssuedDay,
+      impactDay: rawProphecy.impactDay,
+      daysUntilImpact,
+      leadDays,
+      blindStrike: Boolean(rawProphecy.blindStrike || leadDays === 0),
+      readinessScore: impactPreview.readinessScore,
+      severityLabel: DISASTER_SEVERITY_LABELS[impactPreview.severityTier],
+      advice: DISASTER_PREP_ADVICE[rawProphecy.kind],
+    };
+  }
+
+  const canDonate = !campaignEnded && silverStock >= MATRIARCH_DONATION_SILVER;
+  const donateDisabledReason = campaignEnded
+    ? 'Campaign has ended.'
+    : silverStock < MATRIARCH_DONATION_SILVER
+      ? `Need ${MATRIARCH_DONATION_SILVER} Silver (have ${silverStock}).`
+      : null;
+
+  const canConsultProphecy = !campaignEnded && activeProphecyBanner === null;
+  const consultDisabledReason = campaignEnded
+    ? 'Campaign has ended.'
+    : activeProphecyBanner !== null
+      ? 'An active prophecy is already being tracked.'
+      : null;
+
+  // -------------------------------------------------------------------------
+  // SECTION C: Medical Bed Rest & 3-Tier Prosthetics / Bionics Clinic
+  // -------------------------------------------------------------------------
+  const techEra = getColonyTechEra(unlockedTechs);
+  const techEraLabel = TECH_ERA_META[techEra].label;
+  const hasVitalsMonitor = scan.hasMultiAnalyzer || (scan.hospitalBedCount > 0 && unlockedTechs.has('steel_prosthetics'));
+
+  let bestDoctorName: string | null = null;
+  let bestDoctorSkill = 0;
+  for (const p of livingPawns) {
+    const medSkill = Math.round(p.skills?.medical ?? 0);
+    if (bestDoctorName === null || medSkill > bestDoctorSkill) {
+      bestDoctorName = sanitizeDepthUiText(p.name, 'Colonist');
+      bestDoctorSkill = medSkill;
+    }
+  }
+
+  const patients: ClinicPatientUiItem[] = livingPawns.map((p) => {
+    const rec = derivePawnBionicsRecordReadOnly(s, p);
+    const mods = computeLimbPerformanceModifiers(rec.implants);
+    const onBedRest = isColonistRestrictedToBedRest(rec.recovery);
+    const missingLimbLabels: string[] = [];
+    const installedImplantLabels: string[] = [];
+    for (const slot of LIMB_SLOTS) {
+      const tier = rec.implants[slot];
+      if (tier === 'missing') {
+        missingLimbLabels.push(LIMB_SLOT_LABELS[slot]);
+      } else if (tier !== 'natural') {
+        installedImplantLabels.push(`${IMPLANT_CATALOG[tier].shortLabel} (${LIMB_SLOT_LABELS[slot]})`);
+      }
+    }
+    const maxHp = Math.max(1, p.maxHp || 100);
+    const hpPct = Math.max(0, Math.min(100, Math.round(((p.hp ?? maxHp) / maxHp) * 100)));
+    return {
+      pawnId: p.id,
+      name: sanitizeDepthUiText(p.name, 'Colonist'),
+      hpPct,
+      onBedRest,
+      bedRestDaysRemaining: Math.round(rec.recovery.bedRestDaysRemaining * 10) / 10,
+      bedRestReason: sanitizeDepthUiText(rec.recovery.bedRestReason, 'Mandatory bed rest'),
+      missingLimbLabels,
+      installedImplantLabels,
+      movePct: Math.round(mods.moveSpeedMult * 100),
+      workPct: Math.round(mods.workSpeedMult * 100),
+      aimPct: Math.round(mods.accuracyMult * 100),
+      researchPct: Math.round(mods.researchMult * 100),
+      hasMissingLimb: mods.hasMissingLimb,
+      hasProsthetic: mods.hasProsthetic,
+      hasBionic: mods.hasBionic,
+      summary: sanitizeDepthUiText(mods.summary, 'All limbs natural (100%)'),
+    };
+  });
+
+  const bedRestCount = patients.filter((p) => p.onBedRest).length;
+  const missingLimbCount = patients.filter((p) => p.hasMissingLimb).length;
+  const bionicColonistCount = patients.filter((p) => p.hasBionic).length;
+  const defaultPatient =
+    patients.find((p) => p.hasMissingLimb) ??
+    patients.find((p) => p.onBedRest) ??
+    patients[0] ??
+    null;
+  const defaultPatientPawnId = defaultPatient?.pawnId ?? null;
+
+  const resourceBag = {
+    wood: woodStock,
+    steel: steelStock,
+    component: componentStock,
+    silver: silverStock,
+  };
+
+  let totalImplantStock = 0;
+  const implants: ImplantClinicOptionUiItem[] = CRAFTABLE_IMPLANT_IDS.map((implantId) => {
+    const entry = IMPLANT_CATALOG[implantId];
+    const reqTechId = entry.requiredTech;
+    const reqTechName = reqTechId ? DEEP_TECH_BY_ID[reqTechId].name : 'Frontier Craft';
+    const techUnlocked = !reqTechId || unlockedTechs.has(reqTechId);
+    const stockCount = Math.max(0, Math.floor(s.colonyBionics?.implantStock?.[implantId] ?? 0));
+    totalImplantStock += stockCount;
+
+    const missingRes = findMissingResourceForCost(resourceBag, entry.craftCost);
+    const canCraft = !campaignEnded && techUnlocked && missingRes === null;
+    let craftDisabledReason: string | null = null;
+    if (campaignEnded) {
+      craftDisabledReason = 'Campaign has ended.';
+    } else if (!techUnlocked) {
+      craftDisabledReason = `Requires ${reqTechName}.`;
+    } else if (missingRes) {
+      craftDisabledReason = missingRes;
+    }
+
+    const installEval = evaluateImplantInstallEligibility(s, defaultPatientPawnId, implantId);
+    return {
+      id: implantId,
+      name: entry.name,
+      shortLabel: entry.shortLabel,
+      tierClass: entry.tierClass as 'wooden' | 'steel' | 'bionic' | 'neural',
+      tierLabel: IMPLANT_TIER_LABELS[entry.tierClass as 'wooden' | 'steel' | 'bionic' | 'neural'],
+      efficiencyPct: Math.round(entry.efficiency * 100),
+      researchBonusPct: Math.round(entry.researchBonus * 100),
+      compatibleSlotLabels: entry.compatibleSlots.map((slot) => LIMB_SLOT_LABELS[slot]),
+      requiredTechName: reqTechName,
+      techUnlocked,
+      costLabel: formatImplantCostLabel(entry.craftCost),
+      stockCount,
+      canCraft,
+      craftDisabledReason,
+      canInstallOnDefaultPatient: installEval.canInstall,
+      surgerySuccessChancePct: installEval.successChancePct,
+      installDisabledReason: installEval.disabledReason,
+    };
+  });
+
+  return {
+    day: safeDay,
+    campaignEnded,
+    faith: {
+      colonyCreedId: faith.colonyCreed,
+      colonyCreedName: activeCreed.name,
+      colonyCreedTierLabel: CREED_TIER_LABELS[activeCreed.tier],
+      deityOrIdeal: activeCreed.deityOrIdeal,
+      summary: activeCreed.summary,
+      altarLabel: activeCreed.altarLabel,
+      templeLabel: activeCreed.templeLabel,
+      memeLabels: activeCreed.memes.map((m) => MEME_LABELS[m]),
+      captivePolicyLabel: CAPTIVE_POLICY_LABELS[activeCreed.precepts.captivePolicy],
+      hasAltar: scan.hasAltar,
+      hasTemple: scan.hasTemple,
+      adherentCount,
+      totalRitualsHeld: faith.totalRitualsHeld,
+      modifiers: {
+        researchPct: Math.round(faithMods.researchMult * 100),
+        workPct: Math.round(faithMods.workMult * 100),
+        combatPct: Math.round(faithMods.combatMult * 100),
+        bionicMoodBonus: activeCreed.precepts.bionicMoodBonus,
+        auraMoodBonus: faithMods.auraMoodBonus,
+      },
+      creeds,
+      specialists,
+      rituals,
+      activeRitualBuff,
+      matriarch: {
+        standing,
+        standingPct: Math.round(((standing + 100) / 200) * 100),
+        prophecyThreshold: MATRIARCH_PROPHECY_MIN_STANDING,
+        prophecyQualified,
+        statusLabel,
+        donateAmountSilver: MATRIARCH_DONATION_SILVER,
+        silverAvailable: silverStock,
+        canDonate,
+        donateDisabledReason,
+        canConsultProphecy,
+        consultDisabledReason,
+        activeProphecy: activeProphecyBanner,
+        totalSilverDonated: Math.max(0, Math.floor(faith.matriarch.totalSilverDonated ?? 0)),
+      },
+    },
+    jobsAndMarket: {
+      livingAdultsCount: roster.metrics.capableAdults,
+      assignedAdultsCount: roster.metrics.assignedAdults,
+      unassignedAdultsCount: roster.metrics.unassignedAdults,
+      coveragePct: roster.metrics.coveragePct,
+      distinctProfessionsCount: roster.metrics.distinctProfessions,
+      professions,
+      ineligibleColonists,
+      dailyWageSilver: econ.dailyWageSilver,
+      minDailyWage: MIN_DAILY_WAGE,
+      maxDailyWage: MAX_DAILY_WAGE,
+      canDecreaseWage: !campaignEnded && econ.dailyWageSilver > MIN_DAILY_WAGE,
+      canIncreaseWage: !campaignEnded && econ.dailyWageSilver < MAX_DAILY_WAGE,
+      affordabilityTier,
+      affordabilityLabel: AFFORDABILITY_TIER_LABELS[affordabilityTier],
+      pricedOutRisk,
+      wageWarning,
+      treasurySilver: silverStock,
+      domesticGoods,
+      speculationWarning,
+      externalSpeculationPressure,
+      underpricedGoodLabels,
+      commodityCaps,
+      captiveLabor,
+    },
+    clinic: {
+      techEra,
+      techEraLabel,
+      hospitalBedCount: scan.hospitalBedCount,
+      normalBedCount: scan.normalBedCount,
+      hasVitalsMonitor,
+      bestDoctorName,
+      bestDoctorSkill,
+      medicineStock,
+      woodStock,
+      steelStock,
+      componentStock,
+      silverStock,
+      totalImplantStock,
+      bedRestCount,
+      missingLimbCount,
+      bionicColonistCount,
+      defaultPatientPawnId,
+      patients,
+      implants,
+    },
+  };
+}
+
+/**
+ * Interactive 1-tap colony creed switcher (Traditional Faiths -> AI Singularity Machine Cult).
+ */
+export function selectColonyCreedAction(
+  state: GameState,
+  creedId: CreedPresetId
+): {
+  ok: boolean;
+  previousCreed?: CreedPresetId;
+  colonyCreed?: CreedPresetId;
+  creedName?: string;
+  matriarchStanding?: number;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot change colony creed after the campaign ends.' };
+  }
+  if (!CREED_PRESETS[creedId]) {
+    return { ok: false, message: 'Selected creed is not recognized.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const faith = ensureMutableFaithState(s);
+  const previousCreed = faith.colonyCreed;
+  if (previousCreed === creedId) {
+    return {
+      ok: false,
+      previousCreed,
+      colonyCreed: creedId,
+      creedName: CREED_PRESETS[creedId].name,
+      matriarchStanding: faith.matriarch.standing,
+      message: `${CREED_PRESETS[creedId].name} is already the active colony creed.`,
+    };
+  }
+
+  const prevDef = CREED_PRESETS[previousCreed];
+  const nextDef = CREED_PRESETS[creedId];
+  faith.colonyCreed = creedId;
+
+  // Realign living colonists to the adopted creed while clearing outdated role assignments
+  const living = getLivingColonyPawns(s);
+  for (const p of living) {
+    const cf = faith.colonists[p.id];
+    if (cf) {
+      cf.creedId = creedId;
+      cf.certainty = Math.max(60, Math.min(90, Math.round(cf.certainty)));
+      delete cf.role;
+    } else {
+      faith.colonists[p.id] = createColonistFaithState(creedId, {
+        certainty: 76,
+        worshipNeed: 74,
+        lastWorshipDay: Math.max(1, Math.floor(s.day || 1)),
+      });
+    }
+  }
+
+  // Apply honest Matriarch standing offset shift between creeds (bounded -100..100)
+  const standingShift = nextDef.matriarchStandingOffset - prevDef.matriarchStandingOffset;
+  faith.matriarch.standing = Math.max(-100, Math.min(100, Math.round(faith.matriarch.standing + standingShift)));
+
+  return {
+    ok: true,
+    previousCreed,
+    colonyCreed: creedId,
+    creedName: nextDef.name,
+    matriarchStanding: faith.matriarch.standing,
+    message: `Adopted ${nextDef.name} (${CREED_TIER_LABELS[nextDef.tier]}). Matriarch standing is now ${faith.matriarch.standing}.`,
+  };
+}
+
+/**
+ * Interactive 1-tap Ideoligion Specialist Role assignment (Moral Guide, Production, Shooting, Research).
+ */
+export function assignIdeoligionSpecialistAction(
+  state: GameState,
+  roleId: SpecialistRoleId,
+  pawnId?: string
+): { ok: boolean; pawnName?: string; title?: string; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot appoint specialists after the campaign ends.' };
+  }
+  const roleDef = SPECIALIST_ROLES[roleId];
+  if (!roleDef) {
+    return { ok: false, message: 'Invalid specialist role requested.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const faith = ensureMutableFaithState(s);
+  const living = getLivingColonyPawns(s);
+
+  let chosen: Pawn | null = null;
+  if (pawnId) {
+    chosen = living.find((p) => p.id === pawnId) ?? null;
+  } else {
+    let bestScore = -1;
+    for (const p of living) {
+      const cf = faith.colonists[p.id];
+      if (!cf || cf.creedId !== faith.colonyCreed || cf.certainty < roleDef.minCertainty) continue;
+      if (cf.role && cf.role !== roleId) continue;
+      const skillVal = computePawnSpecialistSkills(p)[roleDef.requiredSkill];
+      if (skillVal >= roleDef.minSkillLevel && skillVal > bestScore) {
+        bestScore = skillVal;
+        chosen = p;
+      }
+    }
+  }
+
+  if (!chosen) {
+    return {
+      ok: false,
+      message: `No adherent currently qualifies for ${SPECIALIST_SHORT_LABELS[roleId]} (${SPECIALIST_SKILL_LABELS[roleDef.requiredSkill]} >= ${roleDef.minSkillLevel}).`,
+    };
+  }
+
+  const candidate: SpecialistCandidateInput = {
+    id: chosen.id,
+    name: sanitizeDepthUiText(chosen.name, 'Colonist'),
+    skills: computePawnSpecialistSkills(chosen),
+    faith: faith.colonists[chosen.id],
+  };
+  const res = assignSpecialistRole(faith, candidate, roleId, { replaceExisting: true });
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: `${candidate.name} cannot hold ${SPECIALIST_SHORT_LABELS[roleId]} right now.`,
+    };
+  }
+  return {
+    ok: true,
+    pawnName: candidate.name,
+    title: res.title,
+    message: sanitizeDepthUiText(
+      res.chronicleLine,
+      `${candidate.name} appointed as ${res.title ?? roleDef.defaultTitle}.`
+    ),
+  };
+}
+
+/**
+ * Interactive 1-tap Specialist Role revocation.
+ */
+export function revokeIdeoligionSpecialistAction(
+  state: GameState,
+  roleId: SpecialistRoleId
+): { ok: boolean; message: string } {
+  if (state.gameOver || state.victory) {
+    return { ok: false, message: 'Cannot revoke roles after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const faith = ensureMutableFaithState(s);
+  for (const [id, cf] of Object.entries(faith.colonists)) {
+    if (cf.role === roleId) {
+      revokeSpecialistRole(faith, id);
+      const name = sanitizeDepthUiText(resolvePawnName(s, id), 'Colonist');
+      return {
+        ok: true,
+        message: `${name} stepped down from ${SPECIALIST_SHORT_LABELS[roleId]} duty.`,
+      };
+    }
+  }
+  return { ok: false, message: `No colonist currently holds ${SPECIALIST_SHORT_LABELS[roleId]}.` };
+}
+
+/**
+ * Interactive 1-tap Ideoligion Ritual execution (Dawn Sermon / Data-Communion / Harvest Blessing).
+ * Strict 3–5 day cooldown, zero free resources.
+ */
+export function holdIdeoligionRitualAction(
+  state: GameState,
+  ritualId: IdeoligionRitualId
+): {
+  ok: boolean;
+  quality?: string;
+  cooldownDays?: number;
+  freeResourcesGranted: 0;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return { ok: false, freeResourcesGranted: 0, message: 'Cannot hold rituals after the campaign ends.' };
+  }
+  const s = state as StateWithOptionalDepth;
+  const faith = ensureMutableFaithState(s);
+  const living = getLivingColonyPawns(s);
+  const scan = scanCivilizationDepthStructures(s);
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+
+  let moralGuideSkill = 0;
+  let hasMoralGuide = false;
+  for (const p of living) {
+    const cf = faith.colonists[p.id];
+    if (cf?.role === 'moral_guide' && cf.creedId === faith.colonyCreed) {
+      hasMoralGuide = true;
+      moralGuideSkill = computePawnSpecialistSkills(p).social;
+      break;
+    }
+  }
+
+  const seed = (s.mapSeed ?? 1337) + safeDay * 31 + faith.totalRitualsHeld * 17;
+  const res = runIdeoligionRitual(faith, {
+    ritualId,
+    currentDay: safeDay,
+    hasAltar: scan.hasAltar,
+    hasTemple: scan.hasTemple,
+    participantIds: living.map((p) => p.id),
+    hasMoralGuide,
+    moralGuideSocialSkill: moralGuideSkill,
+    seed,
+  });
+
+  return {
+    ok: res.ok,
+    quality: res.quality,
+    cooldownDays: res.cooldownRemainingDays,
+    freeResourcesGranted: 0,
+    message: sanitizeDepthUiText(res.chronicleLine, res.ok ? 'Ritual completed.' : 'Ritual unavailable.'),
+  };
+}
+
+/**
+ * Interactive 1-tap Silver tithe to the Matriarch / High Seer (default 20 Silver).
+ * Strictly deducts real state.resources.silver — zero free standing!
+ */
+export function donateToMatriarchAction(
+  state: GameState,
+  amount = MATRIARCH_DONATION_SILVER
+): {
+  ok: boolean;
+  silverSpent: number;
+  newStanding: number;
+  standingDelta: number;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  if (s.gameOver || s.victory) {
+    const standing = s.ideoligionFaith?.matriarch?.standing ?? 20;
+    return {
+      ok: false,
+      silverSpent: 0,
+      newStanding: standing,
+      standingDelta: 0,
+      message: 'Cannot send a tithe after the campaign ends.',
+    };
+  }
+  const faith = ensureMutableFaithState(s);
+  const silverBefore =
+    s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const res = donateToMatriarch(faith.matriarch, silverBefore, amount, safeDay);
+  if (res.ok) {
+    s.resources.silver = res.remainingSilver;
+  }
+  return {
+    ok: res.ok,
+    silverSpent: res.silverSpent,
+    newStanding: res.newStanding,
+    standingDelta: res.standingDelta,
+    message: sanitizeDepthUiText(res.chronicleLine, res.ok ? 'Tithe sent to the High Seer.' : 'Donation failed.'),
+  };
+}
+
+/**
+ * Interactive 1-tap High Seer omen consultation (5–8 day disaster prophecy if standing > -25).
+ */
+export function consultMatriarchProphecyAction(
+  state: GameState,
+  forcedKind?: DisasterKind
+): {
+  ok: boolean;
+  earlyWarning: boolean;
+  blindStrike: boolean;
+  prophecy: DisasterProphecy | null;
+  message: string;
+} {
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      earlyWarning: false,
+      blindStrike: false,
+      prophecy: null,
+      message: 'Cannot consult the High Seer after the campaign ends.',
+    };
+  }
+  const s = state as StateWithOptionalDepth;
+  const faith = ensureMutableFaithState(s);
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const seed = (s.mapSeed ?? 1337) + safeDay * 47 + faith.matriarch.prophecyHistoryCount * 19;
+  const res = maybeIssueDisasterProphecy(faith.matriarch, safeDay, seed, {
+    forcedKind,
+  });
+  return {
+    ok: res.issued,
+    earlyWarning: res.earlyWarning,
+    blindStrike: res.blindStrike,
+    prophecy: res.prophecy,
+    message: sanitizeDepthUiText(res.chronicleLine, 'High Seer consultation complete.'),
+  };
+}
+
+/**
+ * Interactive 1-tap Norland Daily Wage Silver adjustment (- / +).
+ */
+export function adjustDailyWageAction(
+  state: GameState,
+  delta: number
+): {
+  ok: boolean;
+  dailyWageSilver: number;
+  pricedOutRisk: boolean;
+  warning: string | null;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  if (s.gameOver || s.victory) {
+    const current = s.domesticEconomy?.dailyWageSilver ?? 10;
+    return {
+      ok: false,
+      dailyWageSilver: current,
+      pricedOutRisk: false,
+      warning: null,
+      message: 'Cannot change wages after the campaign ends.',
+    };
+  }
+  const econ = ensureMutableDomesticEconomy(s);
+  const res = setDailyWage(econ, econ.dailyWageSilver + Math.trunc(delta));
+  const changed = res.dailyWageSilver !== res.previousWage;
+  return {
+    ok: changed,
+    dailyWageSilver: res.dailyWageSilver,
+    pricedOutRisk: res.pricedOutRisk,
+    warning: res.warning,
+    message: res.warning
+      ? sanitizeDepthUiText(res.warning, `Daily wage set to ${res.dailyWageSilver} Silver.`)
+      : changed
+        ? `Daily wage set to ${res.dailyWageSilver} Silver (${AFFORDABILITY_TIER_LABELS[res.affordabilityTier]}).`
+        : `Daily wage is already at the ${res.dailyWageSilver} Silver limit.`,
+  };
+}
+
+/**
+ * Interactive 1-tap Norland Domestic Good Price adjustment (- / +) for Meal, Ale, Cloth, or Medicine.
+ */
+export function adjustDomesticPriceAction(
+  state: GameState,
+  good: DomesticGood,
+  delta: number
+): {
+  ok: boolean;
+  good: DomesticGood;
+  newPrice: number;
+  speculationRisk: boolean;
+  pricedOutRisk: boolean;
+  warning: string | null;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  if (s.gameOver || s.victory) {
+    const cur = s.domesticEconomy?.marketPrices?.[good] ?? DEFAULT_EXTERNAL_BASE_PRICES[good];
+    return {
+      ok: false,
+      good,
+      newPrice: cur,
+      speculationRisk: false,
+      pricedOutRisk: false,
+      warning: null,
+      message: 'Cannot change market prices after the campaign ends.',
+    };
+  }
+  const econ = ensureMutableDomesticEconomy(s);
+  const res = setDomesticPrice(econ, good, econ.marketPrices[good] + Math.trunc(delta));
+  const changed = res.newPrice !== res.previousPrice;
+  const label = DOMESTIC_GOOD_LABELS[good];
+  return {
+    ok: changed,
+    good,
+    newPrice: res.newPrice,
+    speculationRisk: res.speculationRisk,
+    pricedOutRisk: res.pricedOutRisk,
+    warning: res.warning,
+    message: res.warning
+      ? sanitizeDepthUiText(res.warning, `${label} price set to ${res.newPrice} Silver.`)
+      : changed
+        ? `${label} domestic price set to ${res.newPrice} Silver (${Math.round(res.ratioToExternal * 100)}% of regional base).`
+        : `${label} price is already at the ${res.newPrice} Silver limit.`,
+  };
+}
+
+/**
+ * Interactive 1-tap paid Prosthetic / Bionic / Neural AI Chip crafting.
+ * Strictly deducts real Wood, Steel, Components, and Silver — zero freebies!
+ */
+export function craftImplantAction(
+  state: GameState,
+  implantId: CraftableImplantId
+): {
+  ok: boolean;
+  implantId: CraftableImplantId | null;
+  costPaid: ImplantCraftCost;
+  stockCount: number;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  if (s.gameOver || s.victory) {
+    return {
+      ok: false,
+      implantId,
+      costPaid: {},
+      stockCount: s.colonyBionics?.implantStock?.[implantId] ?? 0,
+      message: 'Cannot craft implants after the campaign ends.',
+    };
+  }
+  if (!isCraftableImplantId(implantId)) {
+    return { ok: false, implantId: null, costPaid: {}, stockCount: 0, message: 'Unknown implant type.' };
+  }
+  const unlocked = resolveUnlockedDeepTechs(s);
+  const scan = scanCivilizationDepthStructures(s);
+  if (scan.hasFabricationBench && scan.hasMultiAnalyzer && unlocked.has('bionic_surgery')) {
+    unlocked.add('neural_ai_chips');
+  }
+  const bionics = ensureMutableBionicsState(s);
+  const res = craftImplantItem(s.resources, unlocked, implantId, bionics.implantStock);
+  return {
+    ok: res.ok,
+    implantId: res.implantId,
+    costPaid: res.costPaid,
+    stockCount: res.stockCount,
+    message: sanitizeDepthUiText(res.reason, res.ok ? `Crafted ${IMPLANT_CATALOG[implantId].name}.` : 'Crafting unavailable.'),
+  };
+}
+
+/**
+ * Interactive 1-tap paid Prosthetic / Bionic / Neural AI Implant Surgery.
+ * Strictly consumes 1 stocked implant + 1 real Medicine and assigns mandatory post-op bed rest!
+ */
+export function installImplantSurgeryAction(
+  state: GameState,
+  pawnId: string,
+  implantId: CraftableImplantId,
+  targetSlot?: LimbSlot
+): {
+  ok: boolean;
+  attempted: boolean;
+  succeeded: boolean;
+  postOpBedRestDays: number;
+  message: string;
+} {
+  const s = state as StateWithOptionalDepth;
+  if (s.gameOver || s.victory) {
+    return {
+      ok: false,
+      attempted: false,
+      succeeded: false,
+      postOpBedRestDays: 0,
+      message: 'Cannot perform surgery after the campaign ends.',
+    };
+  }
+  const living = getLivingColonyPawns(s);
+  const patient = living.find((p) => p.id === pawnId) ?? null;
+  if (!patient) {
+    return {
+      ok: false,
+      attempted: false,
+      succeeded: false,
+      postOpBedRestDays: 0,
+      message: 'Selected patient is not available for surgery.',
+    };
+  }
+  const bionics = ensureMutableBionicsState(s);
+  const record = bionics.colonists[patient.id];
+  const scan = scanCivilizationDepthStructures(s);
+  const unlocked = resolveUnlockedDeepTechs(s);
+  const hasVitalsMonitor = scan.hasMultiAnalyzer || (scan.hospitalBedCount > 0 && unlocked.has('steel_prosthetics'));
+  const bestDoc = living.reduce(
+    (best, p) => ((p.skills?.medical ?? 0) > best ? p.skills?.medical ?? 0 : best),
+    0
+  );
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const medBefore =
+    s.resources && Number.isFinite(s.resources.medicine) ? Math.max(0, Math.floor(s.resources.medicine)) : 0;
+
+  const surgeryStock: ImplantSurgeryStock = {
+    implants: bionics.implantStock,
+    medicine: medBefore,
+  };
+  const seed = (s.mapSeed ?? 1337) + safeDay * 53 + bionics.surgeryCount * 29;
+  const res = performImplantSurgery(record.implants, record.recovery, implantId, surgeryStock, {
+    doctorSkill: bestDoc,
+    hasMedicine: medBefore >= 1,
+    inHospitalBed: scan.hospitalBedCount > 0,
+    hasVitalsMonitor,
+    seed,
+    targetSlot,
+    currentDay: safeDay,
+  });
+
+  if (res.attempted) {
+    bionics.surgeryCount += 1;
+  }
+  if (res.consumedMedicine && typeof surgeryStock.medicine === 'number') {
+    s.resources.medicine = Math.max(0, Math.floor(surgeryStock.medicine));
+  }
+  if (res.succeeded) {
+    const entry = IMPLANT_CATALOG[implantId];
+    if (entry.tierClass === 'bionic' || entry.tierClass === 'neural') {
+      patient.hasBionic = true;
+    }
+  } else if (res.attempted && res.complicationDamage > 0) {
+    patient.hp = Math.max(5, Math.round(patient.hp - res.complicationDamage));
+  }
+
+  return {
+    ok: res.ok,
+    attempted: res.attempted,
+    succeeded: res.succeeded,
+    postOpBedRestDays: res.postOpBedRestDays,
+    message: sanitizeDepthUiText(res.reason, res.succeeded ? 'Surgery succeeded.' : 'Surgery unavailable.'),
+  };
+}
+
+type DynastySubFilter =
+  | 'all'
+  | 'faith'
+  | 'market'
+  | 'clinic'
+  | 'inn'
+  | 'politics'
+  | 'civic'
+  | 'stories'
+  | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
 const headingCls = 'rim-display flex items-center gap-2 text-[16px] font-bold text-[#FFCA80]';
@@ -4083,6 +6103,13 @@ export function FrontierInnSection({ s, save }: { s: GameState; save?: () => voi
 export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }) {
   const [filter, setFilter] = useState<DynastySubFilter>('all');
   const [panelTick, setPanelTick] = useState(0);
+  const [faithOpen, setFaithOpen] = useState(true);
+  const [marketOpen, setMarketOpen] = useState(true);
+  const [clinicOpen, setClinicOpen] = useState(true);
+  const [selectedPatientId, setSelectedPatientId] = useState<string | null>(null);
+  const [faithFeedback, setFaithFeedback] = useState<string | null>(null);
+  const [marketFeedback, setMarketFeedback] = useState<string | null>(null);
+  const [clinicFeedback, setClinicFeedback] = useState<string | null>(null);
   const [charterFeedback, setCharterFeedback] = useState<string | null>(null);
   const [festivalFeedback, setFestivalFeedback] = useState<string | null>(null);
   const [traditionFeedback, setTraditionFeedback] = useState<string | null>(null);
@@ -4093,6 +6120,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [captiveFeedback, setCaptiveFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
+  const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -4103,6 +6131,16 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const familyVm = useMemo(() => buildFamilyDynastyUiViewModel(s), [s, panelTick]);
   const ranchCaptiveVm = useMemo(() => buildRanchAndCaptiveUiViewModel(s), [s, panelTick]);
 
+  const activePatientId =
+    selectedPatientId && depthVm.clinic.patients.some((p) => p.pawnId === selectedPatientId)
+      ? selectedPatientId
+      : depthVm.clinic.defaultPatientPawnId;
+  const activePatient =
+    depthVm.clinic.patients.find((p) => p.pawnId === activePatientId) ?? null;
+
+  const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
+  const showMarket = filter === 'all' || filter === 'market' || filter === 'civic' || filter === 'dynasty';
+  const showClinic = filter === 'all' || filter === 'clinic' || filter === 'civic';
   const showInn = filter === 'all' || filter === 'inn';
   const showPolitics = filter === 'all' || filter === 'politics';
   const showCivic = filter === 'all' || filter === 'civic';
@@ -4115,12 +6153,33 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const filters: ReadonlyArray<{ id: DynastySubFilter; label: string }> = [
     { id: 'all', label: 'All' },
+    { id: 'faith', label: 'Faith & AI' },
+    { id: 'market', label: 'Jobs & Market' },
+    { id: 'clinic', label: 'Bionics Clinic' },
     { id: 'inn', label: 'Frontier Inn' },
     { id: 'politics', label: 'Politics & Hooks' },
     { id: 'civic', label: 'Civic Tiers' },
     { id: 'stories', label: 'Stories & Bonds' },
     { id: 'dynasty', label: 'Dynasty & Work' },
   ];
+
+  const notifyFaith = (message: string, ok: boolean) => {
+    setFaithFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyMarket = (message: string, ok: boolean) => {
+    setMarketFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyClinic = (message: string, ok: boolean) => {
+    setClinicFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
 
   const notifyCharter = (message: string, ok: boolean) => {
     setCharterFeedback(message);
@@ -4176,7 +6235,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
       <div
         role="group"
         aria-label="Filter civic and dynasty sections"
-        className="grid grid-cols-2 sm:grid-cols-3 gap-1.5"
+        className="grid grid-cols-3 gap-1.5"
       >
         {filters.map((item) => (
           <button
@@ -4185,7 +6244,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
             aria-pressed={filter === item.id}
             onClick={() => setFilter(item.id)}
             className={
-              'min-h-11 rounded-xl px-2 text-xs font-bold transition ' +
+              'min-h-11 rounded-xl px-1.5 text-xs font-bold leading-tight transition ' +
               (filter === item.id ? 'rim-btn-brass' : 'rim-btn-steel text-[#c2d1d1]')
             }
           >
@@ -4193,6 +6252,906 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* CARD A: FAITH, AI IDEOLIGION & MATRIARCH 5-8 DAY PROPHECIES       */}
+      {/* ================================================================= */}
+      {showFaith && (
+        <section className={cardCls} data-testid="ideoligion-faith-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Flame size={18} aria-hidden="true" /> Faith, AI Ideoligion &amp; Prophecies
+            </h3>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span
+                data-testid="active-creed-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {depthVm.faith.colonyCreedName}
+              </span>
+              <button
+                type="button"
+                aria-expanded={faithOpen}
+                aria-label={faithOpen ? 'Collapse Faith card' : 'Expand Faith card'}
+                onClick={() => setFaithOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0"
+              >
+                {faithOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+
+          {faithFeedback && (
+            <div
+              role="status"
+              data-testid="faith-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{faithFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setFaithFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {faithOpen && (
+            <div className="space-y-2.5">
+              {/* Active Creed Overview & Modifiers */}
+              <div className={subCardCls}>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#F5EFE5] break-words">
+                      {depthVm.faith.colonyCreedName}{' '}
+                      <span className="text-[#FFCA80]">· {depthVm.faith.colonyCreedTierLabel}</span>
+                    </div>
+                    <div className="text-[11px] text-[#AEC0C1] break-words">
+                      Ideal: <strong className="text-[#F1EDE2]">{depthVm.faith.deityOrIdeal}</strong> · Captive Rule:{' '}
+                      <strong className="text-[#F1EDE2]">{depthVm.faith.captivePolicyLabel}</strong>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1 shrink-0">
+                    {depthVm.faith.memeLabels.map((meme) => (
+                      <span
+                        key={meme}
+                        className="px-2 py-0.5 rounded bg-[#233238] text-[#A1DCEB] text-[10px] font-bold whitespace-nowrap"
+                      >
+                        {meme}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <p className={hintCls}>{depthVm.faith.summary}</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px] rf-nums">
+                  <div className="rounded-lg bg-[#162125] px-2 py-1.5">
+                    <div className="text-[#AEC0C1]">Research</div>
+                    <div className="font-bold text-[#A1DCEB]">{depthVm.faith.modifiers.researchPct}%</div>
+                  </div>
+                  <div className="rounded-lg bg-[#162125] px-2 py-1.5">
+                    <div className="text-[#AEC0C1]">Work Pace</div>
+                    <div className="font-bold text-[#9BDFAC]">{depthVm.faith.modifiers.workPct}%</div>
+                  </div>
+                  <div className="rounded-lg bg-[#162125] px-2 py-1.5">
+                    <div className="text-[#AEC0C1]">Combat</div>
+                    <div className="font-bold text-[#FFCA80]">{depthVm.faith.modifiers.combatPct}%</div>
+                  </div>
+                  <div className="rounded-lg bg-[#162125] px-2 py-1.5">
+                    <div className="text-[#AEC0C1]">Bionic Mood</div>
+                    <div className="font-bold text-[#F1EDE2]">
+                      {depthVm.faith.modifiers.bionicMoodBonus >= 0
+                        ? `+${depthVm.faith.modifiers.bionicMoodBonus}`
+                        : depthVm.faith.modifiers.bionicMoodBonus}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Creed Selector: Traditional Faiths -> AI Singularity Machine Cult */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Cpu size={14} className="text-[#A1DCEB]" aria-hidden="true" />
+                    Choose Colony Creed (Traditional to AI Machine Cult)
+                  </span>
+                  <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                    {depthVm.faith.adherentCount} adherents
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="creed-selector-grid">
+                  {depthVm.faith.creeds.map((creed) => (
+                    <button
+                      key={creed.id}
+                      type="button"
+                      data-testid={`select-creed-btn-${creed.id}`}
+                      aria-pressed={creed.active}
+                      disabled={!creed.canSelect}
+                      title={creed.disabledReason ?? `Adopt ${creed.name}`}
+                      onClick={() => {
+                        const res = selectColonyCreedAction(s, creed.id);
+                        notifyFaith(res.message, res.ok);
+                      }}
+                      className={
+                        'min-h-[44px] px-2.5 py-2 rounded-xl border text-left transition flex flex-col justify-center gap-0.5 ' +
+                        (creed.active
+                          ? 'bg-[#E8AD55]/18 border-[#E8AD55] text-[#F1EDE2] disabled:bg-[#E8AD55]/18 disabled:text-slate-400 disabled:border-slate-700/80'
+                          : creed.isSingularityCult
+                            ? 'rim-btn-steel border-[#A855F7]/50 text-[#F1EDE2] hover:border-[#A855F7] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed'
+                            : 'rim-btn-steel border-white/15 text-[#F1EDE2] hover:border-[#E8AD55]/60 disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed')
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-1.5 w-full">
+                        <span className="text-xs font-bold truncate">{creed.name}</span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#162125] text-[#FFCA80] whitespace-nowrap shrink-0">
+                          {creed.active ? 'Active' : creed.tierLabel}
+                        </span>
+                      </div>
+                      <span className="text-[10px] opacity-85 truncate w-full">
+                        {creed.memeLabels.join(' · ')}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Specialist Roles */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                  <Crown size={14} className="text-[#E8AD55]" aria-hidden="true" />
+                  Ideoligion Specialist Roles
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5" data-testid="specialist-roles-grid">
+                  {depthVm.faith.specialists.map((role) => (
+                    <div key={role.roleId} className={subCardCls}>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <strong className="text-xs text-[#F5EFE5]">{role.shortLabel}</strong>
+                        <span className="text-[10px] font-bold text-[#FFCA80] truncate">
+                          {role.creedTitle}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#B3C7C8] break-words">
+                        {role.holderName ? (
+                          <>
+                            Holder: <strong className="text-[#9BDFAC]">{role.holderName}</strong>
+                          </>
+                        ) : role.bestCandidateName ? (
+                          <>
+                            Eligible: <strong className="text-[#F1EDE2]">{role.bestCandidateName}</strong> ({role.requiredSkillLabel}{' '}
+                            {role.bestCandidateSkill})
+                          </>
+                        ) : (
+                          <span className="text-slate-400">
+                            Vacant · Needs {role.requiredSkillLabel} {role.minSkillLevel}+
+                          </span>
+                        )}
+                      </div>
+                      {role.holderPawnId ? (
+                        <button
+                          type="button"
+                          data-testid={`revoke-specialist-btn-${role.roleId}`}
+                          disabled={!role.canRevoke}
+                          onClick={() => {
+                            const res = revokeIdeoligionSpecialistAction(s, role.roleId);
+                            notifyFaith(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border text-xs font-bold transition rim-btn-steel border-white/15 text-[#F1EDE2] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                        >
+                          Revoke {role.shortLabel}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`assign-specialist-btn-${role.roleId}`}
+                          disabled={!role.canAssign}
+                          title={role.disabledReason ?? `Appoint ${role.bestCandidateName ?? 'colonist'} as ${role.creedTitle}`}
+                          onClick={() => {
+                            const res = assignIdeoligionSpecialistAction(
+                              s,
+                              role.roleId,
+                              role.bestCandidatePawnId ?? undefined
+                            );
+                            notifyFaith(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border text-xs font-bold transition bg-[#65B5CE]/15 border-[#65B5CE]/50 text-[#A1DCEB] hover:border-[#65B5CE] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                        >
+                          Appoint {role.shortLabel}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 1-Tap Ideoligion Rituals */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Sparkles size={14} className="text-[#FFCA80]" aria-hidden="true" />
+                    Sacred Rituals (3–5 Day Cooldown · Zero Freebies)
+                  </span>
+                  <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                    {depthVm.faith.totalRitualsHeld} held
+                  </span>
+                </div>
+                {depthVm.faith.activeRitualBuff && (
+                  <div
+                    data-testid="active-ritual-buff-banner"
+                    className="rounded-xl bg-[#71BD88]/12 border border-[#71BD88]/40 px-2.5 py-1.5 text-[11px] text-[#DAE4E5]"
+                  >
+                    <strong className="text-[#9BDFAC]">
+                      {depthVm.faith.activeRitualBuff.ritualName} ({depthVm.faith.activeRitualBuff.quality})
+                    </strong>{' '}
+                    active through Day {depthVm.faith.activeRitualBuff.expiresDay} · Mood{' '}
+                    {depthVm.faith.activeRitualBuff.moodDelta >= 0
+                      ? `+${depthVm.faith.activeRitualBuff.moodDelta}`
+                      : depthVm.faith.activeRitualBuff.moodDelta}
+                    {depthVm.faith.activeRitualBuff.researchBonusPct > 0
+                      ? ` · Research +${depthVm.faith.activeRitualBuff.researchBonusPct}%`
+                      : ''}
+                    {depthVm.faith.activeRitualBuff.workBonusPct > 0
+                      ? ` · Work +${Math.round(depthVm.faith.activeRitualBuff.workBonusPct)}%`
+                      : ''}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5" data-testid="rituals-grid">
+                  {depthVm.faith.rituals.map((ritual) => (
+                    <div key={ritual.id} className="space-y-1 min-w-0">
+                      <button
+                        type="button"
+                        data-testid={`hold-ritual-btn-${ritual.id}`}
+                        disabled={!ritual.canHold}
+                        title={ritual.disabledReason ?? ritual.description}
+                        onClick={() => {
+                          const res = holdIdeoligionRitualAction(s, ritual.id);
+                          notifyFaith(res.message, res.ok);
+                        }}
+                        className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition bg-[#E8AD55]/15 border-[#E8AD55]/55 text-[#FFCA80] hover:border-[#E8AD55] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                      >
+                        <div>Hold {ritual.name}</div>
+                        <div className="text-[10px] font-semibold opacity-90">
+                          {ritual.cooldownRemainingDays > 0
+                            ? `Cooldown ${ritual.cooldownRemainingDays}d`
+                            : ritual.favored
+                              ? 'Favored Rite'
+                              : `${ritual.cooldownDays}d Cooldown`}
+                        </div>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Matriarch Standing & 5–8 Day Disaster Prophecy Banner */}
+              <div className={subCardCls} data-testid="matriarch-prophecy-banner">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Eye size={14} className="text-[#E8AD55]" aria-hidden="true" />
+                    Matriarch Standing &amp; {PROPHECY_MIN_LEAD_DAYS}–{PROPHECY_MAX_LEAD_DAYS} Day Prophecies
+                  </div>
+                  <span
+                    data-testid="matriarch-standing-value"
+                    className={
+                      'px-2 py-0.5 rounded text-[10px] font-bold rf-nums whitespace-nowrap shrink-0 ' +
+                      (depthVm.faith.matriarch.prophecyQualified
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : 'bg-[#F08076]/20 text-[#F08076]')
+                    }
+                  >
+                    Standing {depthVm.faith.matriarch.standing} · {depthVm.faith.matriarch.statusLabel}
+                  </span>
+                </div>
+
+                <div
+                  role="progressbar"
+                  aria-label="Matriarch standing meter"
+                  aria-valuenow={depthVm.faith.matriarch.standing}
+                  aria-valuemin={-100}
+                  aria-valuemax={100}
+                  className="w-full h-2 rounded-full bg-[#1C2A2F] overflow-hidden"
+                >
+                  <div
+                    className={
+                      'h-full rounded-full transition-all ' +
+                      (depthVm.faith.matriarch.prophecyQualified ? 'bg-[#E8AD55]' : 'bg-[#F08076]')
+                    }
+                    style={{ width: `${depthVm.faith.matriarch.standingPct}%` }}
+                  />
+                </div>
+
+                {depthVm.faith.matriarch.activeProphecy ? (
+                  <div
+                    data-testid="matriarch-active-prophecy"
+                    className="rounded-xl bg-[#F49766]/14 border border-[#F49766]/50 p-2.5 space-y-1 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong className="text-[#FFCA80] flex items-center gap-1">
+                        <AlertTriangle size={14} aria-hidden="true" />
+                        Prophecy: {depthVm.faith.matriarch.activeProphecy.title}
+                      </strong>
+                      <span className="px-1.5 py-0.5 rounded bg-[#162125] text-[#FFCA80] text-[10px] font-bold rf-nums whitespace-nowrap">
+                        Impact Day {depthVm.faith.matriarch.activeProphecy.impactDay} ·{' '}
+                        {depthVm.faith.matriarch.activeProphecy.daysUntilImpact}d left
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#F1EDE2]">
+                      {depthVm.faith.matriarch.activeProphecy.leadDays}-day advance warning · Readiness{' '}
+                      <strong className="rf-nums">{depthVm.faith.matriarch.activeProphecy.readinessScore}%</strong> (
+                      {depthVm.faith.matriarch.activeProphecy.severityLabel})
+                    </p>
+                    <p className={hintCls}>{depthVm.faith.matriarch.activeProphecy.advice}</p>
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    {depthVm.faith.matriarch.prophecyQualified
+                      ? `High Seer favors your colony (standing > ${depthVm.faith.matriarch.prophecyThreshold}): upcoming disasters grant ${PROPHECY_MIN_LEAD_DAYS}–${PROPHECY_MAX_LEAD_DAYS} days advance warning.`
+                      : `Warning: Matriarch standing is at or below ${depthVm.faith.matriarch.prophecyThreshold}. Future disasters strike blind until tithed back above ${depthVm.faith.matriarch.prophecyThreshold}.`}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="matriarch-donate-20-btn"
+                    disabled={!depthVm.faith.matriarch.canDonate}
+                    title={depthVm.faith.matriarch.donateDisabledReason ?? 'Send 20 Silver tithe to improve Matriarch standing'}
+                    onClick={() => {
+                      const res = donateToMatriarchAction(s, MATRIARCH_DONATION_SILVER);
+                      notifyFaith(res.message, res.ok);
+                    }}
+                    className="min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-bold transition bg-[#E8AD55]/18 border-[#E8AD55]/55 text-[#FFCA80] hover:border-[#E8AD55] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                  >
+                    Donate {depthVm.faith.matriarch.donateAmountSilver} Silver (Have {depthVm.faith.matriarch.silverAvailable} Ag)
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="matriarch-consult-btn"
+                    disabled={!depthVm.faith.matriarch.canConsultProphecy}
+                    title={depthVm.faith.matriarch.consultDisabledReason ?? 'Consult the High Seer for an omen'}
+                    onClick={() => {
+                      const res = consultMatriarchProphecyAction(s);
+                      notifyFaith(res.message, res.ok || res.blindStrike);
+                    }}
+                    className="min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-bold transition rim-btn-steel border-[#65B5CE]/45 text-[#A1DCEB] hover:border-[#65B5CE] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                  >
+                    Consult High Seer
+                  </button>
+                </div>
+                {depthVm.faith.matriarch.donateDisabledReason && (
+                  <p className="text-[10px] text-slate-400">{depthVm.faith.matriarch.donateDisabledReason}</p>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD B: LIVING PROFESSIONS & NORLAND MARKET ECONOMY               */}
+      {/* ================================================================= */}
+      {showMarket && (
+        <section className={cardCls} data-testid="living-jobs-market-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Coins size={18} aria-hidden="true" /> Living Professions &amp; Norland Market
+            </h3>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span
+                data-testid="living-jobs-coverage-pill"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {depthVm.jobsAndMarket.assignedAdultsCount}/{depthVm.jobsAndMarket.livingAdultsCount} Employed ·{' '}
+                {depthVm.jobsAndMarket.unassignedAdultsCount} Jobless
+              </span>
+              <button
+                type="button"
+                aria-expanded={marketOpen}
+                aria-label={marketOpen ? 'Collapse Market Economy card' : 'Expand Market Economy card'}
+                onClick={() => setMarketOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0"
+              >
+                {marketOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+
+          {marketFeedback && (
+            <div
+              role="status"
+              data-testid="market-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#E8AD55]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{marketFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setMarketFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {marketOpen && (
+            <div className="space-y-2.5">
+              {/* Assigned Living Professions Roster (Zero Jobless Adults) */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Briefcase size={14} className="text-[#9BDFAC]" aria-hidden="true" />
+                    Colonist Professions ({depthVm.jobsAndMarket.distinctProfessionsCount} active trades)
+                  </span>
+                  <span className="text-[11px] text-[#9BDFAC] rf-nums">
+                    {depthVm.jobsAndMarket.coveragePct}% coverage
+                  </span>
+                </div>
+                {depthVm.jobsAndMarket.professions.length > 0 ? (
+                  <div
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+                    data-testid="living-professions-roster"
+                  >
+                    {depthVm.jobsAndMarket.professions.map((entry) => (
+                      <div
+                        key={entry.colonistId}
+                        className="rounded-xl bg-[#11191C]/80 border border-white/10 px-2.5 py-2 flex items-center justify-between gap-2 min-w-0"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#F5EFE5] truncate">
+                            {entry.colonistName}
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] truncate">
+                            {entry.primarySkillLabel} {entry.primarySkillLevel} · {entry.dailyWageSilver} Ag/day
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded bg-[#71BD88]/18 text-[#9BDFAC] text-[11px] font-bold whitespace-nowrap shrink-0">
+                          {entry.title}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>No living adult colonists available to assign professions.</p>
+                )}
+              </div>
+
+              {/* Daily Wage Silver Policy (- / +) */}
+              <div className={subCardCls} data-testid="market-wage-controls">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#F5EFE5]">Daily Wage Silver</div>
+                    <div className="text-[11px] text-[#AEC0C1]">
+                      Treasury: <strong className="text-[#FFCA80] rf-nums">{depthVm.jobsAndMarket.treasurySilver} Ag</strong> ·{' '}
+                      <span className={depthVm.jobsAndMarket.pricedOutRisk ? 'text-[#F08076] font-bold' : 'text-[#9BDFAC]'}>
+                        {depthVm.jobsAndMarket.affordabilityLabel}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="market-wage-dec-btn"
+                      aria-label="Decrease daily wage"
+                      disabled={!depthVm.jobsAndMarket.canDecreaseWage}
+                      onClick={() => {
+                        const res = adjustDailyWageAction(s, -1);
+                        notifyMarket(res.message, res.ok);
+                      }}
+                      className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center transition rim-btn-steel border-white/15 text-[#F1EDE2] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                    >
+                      <Minus size={14} aria-hidden="true" />
+                    </button>
+                    <span
+                      data-testid="market-daily-wage-value"
+                      className="px-2.5 py-1 rounded-lg bg-[#162125] text-xs font-bold text-[#FFCA80] rf-nums whitespace-nowrap"
+                    >
+                      {depthVm.jobsAndMarket.dailyWageSilver} Ag/day
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="market-wage-inc-btn"
+                      aria-label="Increase daily wage"
+                      disabled={!depthVm.jobsAndMarket.canIncreaseWage}
+                      onClick={() => {
+                        const res = adjustDailyWageAction(s, 1);
+                        notifyMarket(res.message, res.ok);
+                      }}
+                      className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center transition rim-btn-steel border-white/15 text-[#F1EDE2] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                    >
+                      <Plus size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                {depthVm.jobsAndMarket.wageWarning && (
+                  <p className="text-[11px] text-[#F08076] font-semibold" data-testid="market-wage-warning">
+                    {depthVm.jobsAndMarket.wageWarning}
+                  </p>
+                )}
+              </div>
+
+              {/* Domestic Meal / Ale / Cloth / Medicine Prices (- / +) */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-bold text-[#F5EFE5]">Domestic Market Prices</div>
+                <div
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+                  data-testid="market-domestic-prices"
+                >
+                  {depthVm.jobsAndMarket.domesticGoods.map((g) => (
+                    <div key={g.good} className={subCardCls}>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#F5EFE5] truncate">{g.label}</div>
+                          <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                            {g.ratioPct}% of {g.externalBasePrice} Ag base
+                            {g.speculationRisk ? ' · Smuggler Risk!' : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`market-price-dec-${g.good}`}
+                            aria-label={`Decrease ${g.label} price`}
+                            disabled={!g.canDecrease}
+                            onClick={() => {
+                              const res = adjustDomesticPriceAction(s, g.good, -1);
+                              notifyMarket(res.message, res.ok);
+                            }}
+                            className="min-h-[44px] min-w-[44px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center transition rim-btn-steel border-white/15 text-[#F1EDE2] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                          >
+                            <Minus size={14} aria-hidden="true" />
+                          </button>
+                          <span
+                            data-testid={`market-price-value-${g.good}`}
+                            className={
+                              'min-w-[44px] text-center text-xs font-bold rf-nums ' +
+                              (g.speculationRisk ? 'text-[#F08076]' : 'text-[#FFCA80]')
+                            }
+                          >
+                            {g.price} Ag
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`market-price-inc-${g.good}`}
+                            aria-label={`Increase ${g.label} price`}
+                            disabled={!g.canIncrease}
+                            onClick={() => {
+                              const res = adjustDomesticPriceAction(s, g.good, 1);
+                              notifyMarket(res.message, res.ok);
+                            }}
+                            className="min-h-[44px] min-w-[44px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center transition rim-btn-steel border-white/15 text-[#F1EDE2] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                          >
+                            <Plus size={14} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* External Speculation Warning Banner */}
+              {depthVm.jobsAndMarket.speculationWarning && (
+                <div
+                  role="alert"
+                  data-testid="market-speculation-warning"
+                  className="rounded-xl bg-[#F08076]/14 border border-[#F08076]/50 px-3 py-2 text-xs text-[#F5EFE5] flex items-start gap-2"
+                >
+                  <AlertTriangle size={15} className="text-[#F08076] shrink-0 mt-0.5" aria-hidden="true" />
+                  <span className="min-w-0 break-words">{depthVm.jobsAndMarket.speculationWarning}</span>
+                </div>
+              )}
+
+              {/* Commodity Market Cap Bars */}
+              <div className="space-y-1.5" data-testid="market-cap-bars">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5]">Regional Commodity Market Caps</span>
+                  <span className="text-[11px] text-[#AEC0C1]">Oversupply lowers export price to 38%</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {depthVm.jobsAndMarket.commodityCaps.map((cap) => (
+                    <div key={cap.commodity} className="rounded-lg bg-[#11191C]/80 border border-white/10 p-2 space-y-1">
+                      <div className="flex items-center justify-between gap-1 text-[11px] rf-nums">
+                        <span className="font-bold text-[#F1EDE2] truncate">{cap.label}</span>
+                        <span className={cap.oversupplied ? 'text-[#F49766] font-bold' : 'text-[#9BDFAC] font-bold'}>
+                          {cap.exportMultiplierPct}%
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${cap.label} market saturation`}
+                        aria-valuenow={cap.capFillPct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        className="w-full h-1.5 rounded-full bg-[#1C2A2F] overflow-hidden"
+                      >
+                        <div
+                          className={'h-full rounded-full ' + (cap.oversupplied ? 'bg-[#F49766]' : 'bg-[#65B5CE]')}
+                          style={{ width: `${cap.capFillPct}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-[#AEC0C1] rf-nums">
+                        Sat {cap.saturationPct}% · Cap {cap.capUnits}u
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Captive Extended-Shift Guard Ratio Readout */}
+              <div className={subCardCls} data-testid="captive-labor-guard-readout">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Shield size={14} className="text-[#65B5CE]" aria-hidden="true" />
+                    Captive Extended-Shift Guard Ratio
+                  </span>
+                  <span
+                    className={
+                      'px-2 py-0.5 rounded text-[10px] font-bold rf-nums whitespace-nowrap shrink-0 ' +
+                      (depthVm.jobsAndMarket.captiveLabor.underGuarded
+                        ? 'bg-[#F08076]/20 text-[#F08076]'
+                        : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                    }
+                  >
+                    Guards {depthVm.jobsAndMarket.captiveLabor.activeGuardsCount}/
+                    {depthVm.jobsAndMarket.captiveLabor.requiredGuardsCount} ·{' '}
+                    {depthVm.jobsAndMarket.captiveLabor.eventLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                  {depthVm.jobsAndMarket.captiveLabor.shiftWindowLabel} (+
+                  {depthVm.jobsAndMarket.captiveLabor.extraOutputPct}% output) · Captives:{' '}
+                  <strong className="text-[#F1EDE2]">{depthVm.jobsAndMarket.captiveLabor.captivesCount}</strong> ·
+                  Revolt Risk:{' '}
+                  <strong className={depthVm.jobsAndMarket.captiveLabor.underGuarded ? 'text-[#F08076]' : 'text-[#9BDFAC]'}>
+                    {depthVm.jobsAndMarket.captiveLabor.revoltRiskPct}%
+                  </strong>
+                </div>
+                <p className={hintCls}>{depthVm.jobsAndMarket.captiveLabor.summary}</p>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD C: MEDICAL BED REST & PROSTHETICS / BIONICS CLINIC           */}
+      {/* ================================================================= */}
+      {showClinic && (
+        <section className={cardCls} data-testid="bionics-clinic-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Stethoscope size={18} aria-hidden="true" /> Medical Bed Rest &amp; Bionics Clinic
+            </h3>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span
+                data-testid="clinic-era-pill"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {depthVm.clinic.techEraLabel} · {depthVm.clinic.totalImplantStock} Stock
+              </span>
+              <button
+                type="button"
+                aria-expanded={clinicOpen}
+                aria-label={clinicOpen ? 'Collapse Bionics Clinic card' : 'Expand Bionics Clinic card'}
+                onClick={() => setClinicOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0"
+              >
+                {clinicOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+
+          {clinicFeedback && (
+            <div
+              role="status"
+              data-testid="clinic-feedback-banner"
+              className="rounded-xl bg-[#18282C] border border-[#71BD88]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{clinicFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setClinicFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {clinicOpen && (
+            <div className="space-y-2.5">
+              {/* Clinic Readiness & Surgical Materials KPI Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs rf-nums">
+                <div className={subCardCls}>
+                  <div className="text-[11px] text-[#AEC0C1]">Beds / Ward</div>
+                  <div className="font-bold text-[#9BDFAC]">
+                    {depthVm.clinic.hospitalBedCount} Med · {depthVm.clinic.normalBedCount} Bed
+                  </div>
+                </div>
+                <div className={subCardCls}>
+                  <div className="text-[11px] text-[#AEC0C1]">Lead Surgeon</div>
+                  <div className="font-bold text-[#A1DCEB] truncate">
+                    {depthVm.clinic.bestDoctorName ? `Med ${depthVm.clinic.bestDoctorSkill}` : 'None'}
+                  </div>
+                </div>
+                <div className={subCardCls}>
+                  <div className="text-[11px] text-[#AEC0C1]">Med / Comp</div>
+                  <div className="font-bold text-[#FFCA80]">
+                    {depthVm.clinic.medicineStock} Med · {depthVm.clinic.componentStock} Comp
+                  </div>
+                </div>
+                <div className={subCardCls}>
+                  <div className="text-[11px] text-[#AEC0C1]">Wood / Steel</div>
+                  <div className="font-bold text-[#F1EDE2]">
+                    {depthVm.clinic.woodStock}W · {depthVm.clinic.steelStock}S
+                  </div>
+                </div>
+              </div>
+
+              {/* Mandatory Bed Rest & Missing Limb Patient Selector */}
+              <div className="space-y-1.5" data-testid="bionics-patients-roster">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <HeartPulse size={14} className="text-[#F49766]" aria-hidden="true" />
+                    Bed Rest &amp; Patient Limb Status
+                  </span>
+                  <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                    Bed Rest: {depthVm.clinic.bedRestCount} · Missing Limbs: {depthVm.clinic.missingLimbCount} · Bionics:{' '}
+                    {depthVm.clinic.bionicColonistCount}
+                  </span>
+                </div>
+
+                {depthVm.clinic.patients.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {depthVm.clinic.patients.map((patient) => {
+                      const isSelected = patient.pawnId === activePatientId;
+                      return (
+                        <button
+                          key={patient.pawnId}
+                          type="button"
+                          data-testid={`clinic-select-patient-${patient.pawnId}`}
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedPatientId(patient.pawnId)}
+                          className={
+                            'min-h-[44px] p-2.5 rounded-xl border text-left transition space-y-1 ' +
+                            (isSelected
+                              ? 'bg-[#65B5CE]/16 border-[#65B5CE] text-[#F1EDE2]'
+                              : 'bg-[#11191C]/80 border-white/10 text-[#DAE4E5] hover:border-white/25')
+                          }
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <strong className="text-xs text-[#F5EFE5] truncate">{patient.name}</strong>
+                            <span className="text-[10px] font-bold rf-nums text-[#A1DCEB] whitespace-nowrap">
+                              HP {patient.hpPct}% · Move {patient.movePct}%
+                            </span>
+                          </div>
+                          {patient.onBedRest && (
+                            <div className="text-[11px] font-bold text-[#FFCA80] flex items-center gap-1">
+                              <Activity size={12} aria-hidden="true" />
+                              Mandatory Bed Rest: {patient.bedRestDaysRemaining}d ({patient.bedRestReason})
+                            </div>
+                          )}
+                          {patient.missingLimbLabels.length > 0 && (
+                            <div className="text-[11px] font-bold text-[#F08076]">
+                              Missing: {patient.missingLimbLabels.join(', ')}
+                            </div>
+                          )}
+                          {patient.installedImplantLabels.length > 0 && (
+                            <div className="text-[11px] text-[#9BDFAC] break-words">
+                              Implants: {patient.installedImplantLabels.join(', ')}
+                            </div>
+                          )}
+                          {!patient.onBedRest &&
+                            patient.missingLimbLabels.length === 0 &&
+                            patient.installedImplantLabels.length === 0 && (
+                              <div className="text-[11px] text-[#AEC0C1]">All limbs healthy (100%)</div>
+                            )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className={hintCls}>No living colonists currently registered in the clinic.</p>
+                )}
+              </div>
+
+              {/* 3-Tier Paid Prosthetics, Bionics & Neural AI Craft & Surgery Grid */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-bold text-[#F5EFE5] flex items-center gap-1.5">
+                    <Wrench size={14} className="text-[#E8AD55]" aria-hidden="true" />
+                    3-Tier Prosthetics, Bionics &amp; Neural AI Surgery
+                  </span>
+                  {activePatient && (
+                    <span className="text-[11px] text-[#A1DCEB] truncate">
+                      Patient: <strong className="text-[#F1EDE2]">{activePatient.name}</strong>
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+                  data-testid="bionics-implant-grid"
+                >
+                  {depthVm.clinic.implants.map((item) => {
+                    const installEval = evaluateImplantInstallEligibility(s, activePatientId, item.id);
+                    const effBadge =
+                      item.researchBonusPct > 0
+                        ? `+${item.researchBonusPct}% Research`
+                        : `${item.efficiencyPct}% Efficiency`;
+                    return (
+                      <article
+                        key={item.id}
+                        data-testid={`implant-card-${item.id}`}
+                        className={subCardCls}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="min-w-0">
+                            <strong className="text-xs text-[#F5EFE5] flex items-center gap-1">
+                              {item.tierClass === 'neural' && (
+                                <Brain size={13} className="text-[#D946EF] shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="truncate">{item.name}</span>
+                            </strong>
+                            <div className="text-[10px] text-[#AEC0C1]">
+                              {item.tierLabel} · {effBadge}
+                            </div>
+                          </div>
+                          <span
+                            data-testid={`implant-stock-${item.id}`}
+                            className="px-2 py-0.5 rounded bg-[#162125] text-[#FFCA80] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0"
+                          >
+                            Stock {item.stockCount}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#B3C7C8] rf-nums break-words">
+                          Cost: <strong className="text-[#F1EDE2]">{item.costLabel}</strong>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`craft-implant-btn-${item.id}`}
+                            disabled={!item.canCraft}
+                            title={item.craftDisabledReason ?? `Craft ${item.name} (${item.costLabel})`}
+                            onClick={() => {
+                              const res = craftImplantAction(s, item.id);
+                              notifyClinic(res.message, res.ok);
+                            }}
+                            className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition rim-btn-steel border-[#E8AD55]/50 text-[#F1EDE2] hover:border-[#E8AD55] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                          >
+                            Craft
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`install-implant-btn-${item.id}`}
+                            disabled={!installEval.canInstall}
+                            title={
+                              installEval.disabledReason ??
+                              `Install ${item.shortLabel} on ${activePatient?.name ?? 'colonist'} (${installEval.successChancePct}% chance, -1 Medicine)`
+                            }
+                            onClick={() => {
+                              if (!activePatientId) return;
+                              const res = installImplantSurgeryAction(s, activePatientId, item.id);
+                              notifyClinic(res.message, res.attempted);
+                            }}
+                            className="min-h-[44px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition bg-[#71BD88]/18 border-[#71BD88]/55 text-[#9BDFAC] hover:border-[#71BD88] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                          >
+                            Install ({installEval.successChancePct}%)
+                          </button>
+                        </div>
+                        {(item.craftDisabledReason || installEval.disabledReason) && (
+                          <p className="text-[10px] text-slate-400 leading-snug break-words">
+                            {item.craftDisabledReason ?? installEval.disabledReason}
+                          </p>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* CARD 0A: FRONTIER INN & SEASONAL TRAVELLERS                       */}
