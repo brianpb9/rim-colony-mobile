@@ -1972,16 +1972,21 @@ export function App() {
 
         {/* NON-INTRUSIVE STORYLET & MORTAL CHOICE TRIGGERS (zero-nag during Autopilot or deferred) */}
         {!anyFullModalOpen && !state.gameOver && !state.victory && (activeMortalChoice || activeStorylet) && (
-          <div className="pointer-events-auto self-center flex flex-wrap items-center justify-center gap-1.5">
+          <div
+            data-testid="hud-storylet-bar"
+            className={`rf-hud-storylet-bar pointer-events-auto flex flex-wrap items-center gap-1.5 ${
+              shortLandscape ? 'self-start justify-start ml-[160px] max-w-[248px]' : 'self-center justify-center'
+            }`}
+          >
             {activeMortalChoice && (
               <button
                 type="button"
                 data-testid="hud-mortal-choice-pill"
                 onClick={() => setStoryletModalMode('mortal')}
-                className="min-h-[44px] px-3 rounded-full bg-[#3A1718]/95 border border-[#E56358]/80 text-[#FFB4AC] text-xs font-extrabold shadow-lg flex items-center gap-1.5 hover:bg-[#4B1D1F] transition"
+                className="min-h-[44px] max-w-full min-w-0 px-3 rounded-full bg-[#3A1718]/95 border border-[#E56358]/80 text-[#FFB4AC] text-xs font-extrabold shadow-lg flex items-center gap-1.5 hover:bg-[#4B1D1F] transition"
               >
                 <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>Mortal Choice · {activeMortalChoice.pawnName}</span>
+                <span className="truncate">Mortal Choice · {activeMortalChoice.pawnName}</span>
               </button>
             )}
             {activeStorylet && !activeRaidersAtCamp && (
@@ -1989,7 +1994,7 @@ export function App() {
                 type="button"
                 data-testid="hud-storylet-pill"
                 onClick={() => setStoryletModalMode('storylet')}
-                className="min-h-[44px] px-3 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-lg flex items-center gap-1.5 hover:bg-[#3B2D19] transition"
+                className="min-h-[44px] max-w-full min-w-0 px-3 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-lg flex items-center gap-1.5 hover:bg-[#3B2D19] transition"
               >
                 <BookOpen className="w-4 h-4 shrink-0" />
                 <span className="max-w-[180px] truncate">{activeStorylet.title}</span>
@@ -3922,14 +3927,16 @@ export function App() {
 
           return (
             <div
-              className={`w-full max-w-3xl flex ${
-                shortLandscape ? 'flex-row items-end gap-2' : 'flex-col gap-1.5'
+              className={`rf-floating-action-row w-full flex ${
+                shortLandscape
+                  ? 'max-w-none flex-row items-end gap-2 pl-[160px] pr-[calc(max(10px,env(safe-area-inset-right,0px),var(--rf-feedback))+54px)]'
+                  : 'max-w-3xl flex-col gap-1.5'
               }`}
             >
               {showFloatingPills && (
                 <div
                   data-testid="floating-action-pills"
-                  className="pointer-events-auto self-start flex items-center gap-1.5 flex-wrap shrink-0 max-w-full"
+                  className="rf-floating-action-pills pointer-events-auto self-start flex items-center gap-1.5 flex-wrap shrink-0 max-w-full"
                 >
                   {undoCount > 0 && (
                     <button

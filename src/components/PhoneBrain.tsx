@@ -640,13 +640,13 @@ function CallLimitControls({callLimit,onChange,disabled=false}:{
       <span className="font-semibold text-[#e5f3f2]">Session call budget</span>
       <span className="text-xs text-[#b6e9d6]">{isUnlimited?'Unlimited (no cap)':callLimit+' calls'}</span>
     </div>
-    <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="Call budget presets">
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5" role="group" aria-label="Call budget presets">
       {COUNCIL_CALL_LIMIT_PRESETS.map(presetVal=>{
         const selected=callLimit===presetVal;
         return <button key={String(presetVal)} type="button" disabled={disabled}
           aria-pressed={selected}
           onClick={()=>onChange(presetVal)}
-          className={'min-h-11 rounded-lg px-1.5 py-2 text-xs font-bold '+(selected?'rim-btn-brass':'rim-btn-steel')}>
+          className={'min-h-[44px] min-w-0 rounded-lg px-2 py-2 text-xs font-bold whitespace-nowrap '+(selected?'rim-btn-brass':'rim-btn-steel')}>
           {presetVal==='unlimited'?'Unlimited':presetVal}
         </button>;
       })}

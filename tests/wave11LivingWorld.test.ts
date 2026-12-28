@@ -145,7 +145,7 @@ export function runWave11LivingWorldTests(): { assertions: number; detail: strin
           );
         }
       }
-      if ((s.worldNews ?? []).some((n) => n.includes('[Histfig]'))) {
+      if ((s.worldNews ?? []).some((n) => n.includes('Frontier Dispatch') || n.includes('Frontier Wire'))) {
         histfigDispatchesSeen += 1;
       }
     }
@@ -155,7 +155,7 @@ export function runWave11LivingWorldTests(): { assertions: number; detail: strin
     check(histfigs.length === 6, `Expected 6 living histfigs (got ${histfigs.length})`);
     check(
       histfigDispatchesSeen >= 1,
-      'Organic stepDynamicHistfigsDay must emit real [Histfig] dispatches into state.worldNews by Day 5-14'
+      'Organic stepDynamicHistfigsDay must emit real Frontier Dispatch entries into state.worldNews by Day 5-14'
     );
     check(
       (s.worldNews?.length ?? 0) > 0 && (s.worldNews?.length ?? 0) <= 14,

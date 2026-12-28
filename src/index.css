@@ -447,6 +447,22 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
 /* Short landscape safe center lane for LiveDramaRibbon & WatchBar HUD (e.g. 844x390):
    keep clear of left Plans/Hands-free rail and right Zoom/Center rail with zero occlusion. */
 @media (max-height: 460px) and (orientation: landscape) {
+  .rf-hud-storylet-bar {
+    align-self: flex-start;
+    justify-content: flex-start;
+    margin-left: 160px;
+    max-width: 248px;
+    transform: none;
+  }
+  .rf-hud-storylet-bar [data-testid="hud-storylet-pill"] {
+    max-width: 248px;
+  }
+  .rf-floating-action-row {
+    width: 100%;
+    max-width: none;
+    padding-left: 160px;
+    padding-right: calc(max(10px, var(--sar), var(--rf-feedback)) + 54px);
+  }
   .rf-live-drama-ribbon {
     width: min(344px, calc(100vw - 296px - var(--sal) - max(var(--sar), var(--rf-feedback))));
     max-width: min(344px, calc(100% - 260px));

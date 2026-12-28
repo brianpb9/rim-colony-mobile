@@ -68,6 +68,7 @@ import {
   stepDiplomaticDemandsDay,
   stepDynamicHistfigsDay,
   stepLodgingGuestsDay,
+  stepWorldFrontlineEvents,
   triggerGuestReturn,
   type LodgingGuest,
 } from './geopoliticsLegacy17';
@@ -110,7 +111,11 @@ type WorldNodeWithClaims = WorldNode & {
   claimedIds?: string[];
 };
 
-export function getExpeditionTravelEstimate(distanceDays: number, watchBonus = false): {
+export function getExpeditionTravelEstimate(
+  distanceDays: number,
+  watchBonus = false,
+  expeditionSpeedMult = 1
+): {
   outboundSec: number;
   returnSec: number;
   roundTripSec: number;
@@ -118,8 +123,14 @@ export function getExpeditionTravelEstimate(distanceDays: number, watchBonus = f
   returnHours: number;
   roundTripHours: number;
 } {
-  const outboundSec = Math.max(22, distanceDays * 28) * (watchBonus ? 0.8 : 1);
-  const returnSec = EXPEDITION_RETURN_SEC;
+  const safeSpeedMult =
+    typeof expeditionSpeedMult === 'number' &&
+    Number.isFinite(expeditionSpeedMult) &&
+    expeditionSpeedMult > 0
+      ? expeditionSpeedMult
+      : 1;
+  const outboundSec = (Math.max(22, distanceDays * 28) * (watchBonus ? 0.8 : 1)) / safeSpeedMult;
+  const returnSec = EXPEDITION_RETURN_SEC / safeSpeedMult;
   const roundTripSec = outboundSec + returnSec;
   const secPerHour = SECONDS_PER_DAY / 24;
   return {
@@ -178,7 +189,12 @@ export function getExpeditionBriefingSummary(
 ): ExpeditionBriefingSummary {
   const node = state.worldNodes?.find((n) => n.id === nodeId);
   const arc = state.campLife?.arc;
-  const travel = getExpeditionTravelEstimate(node?.distanceDays ?? 1, arc?.watchBonus && selectedPawnIds.includes(arc.guard));
+  const relicMods = getRelicEffectModifiers(state);
+  const travel = getExpeditionTravelEstimate(
+    node?.distanceDays ?? 1,
+    arc?.watchBonus && selectedPawnIds.includes(arc.guard),
+    relicMods.expeditionSpeedMult
+  );
   const selectedSet = new Set(selectedPawnIds);
 
   const squad = state.pawns.filter(
@@ -1021,8 +1037,9 @@ export function stepLivingWorldDay(
   // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
   stepWorldSiteEvolution(state);
 
-  // Wave 8 (W8-E) + Wave 11 + Wave 13 + Wave 17: Living histfigs, Frontier Inn, commissions, artisan guild contracts, demands, mysteries & safe Autopilot scouting
+  // Wave 8 (W8-E) + Wave 11 + Wave 13 + Wave 17 + Wave 19: Living histfigs, frontline faction events, Frontier Inn, commissions, artisan guild contracts, demands, mysteries & safe Autopilot scouting
   stepDynamicHistfigsDay(state);
+  stepWorldFrontlineEvents(state);
   stepFrontierInnDay(state, pushAlertFn);
   stepFactionCommissionsDay(state);
   stepArtisanContractsDay(state);
@@ -1483,7 +1500,8 @@ export function launchExpedition(
 
   const arc = state.campLife?.arc;
   const watch = arc?.watchBonus && validPawns.some(p => p.id === arc.guard);
-  const travel = getExpeditionTravelEstimate(node.distanceDays, watch);
+  const relicMods = getRelicEffectModifiers(state);
+  const travel = getExpeditionTravelEstimate(node.distanceDays, watch, relicMods.expeditionSpeedMult);
   if (watch) arc.watchBonus = false;
   for (const p of validPawns) {
     p.awayOnExpeditionId = expId;
@@ -2801,6 +2819,15 @@ export function resolveExpeditionChoice(
       }
     }
 
+    // Wave 19 Track 2: 1-of-1 Stage-2 Mystery Vault Frontier Relic discovery (strictly once per world)
+    const vaultRelicId = STAGE2_VAULT_RELIC_BY_NODE[node.id];
+    if (vaultRelicId) {
+      const award = awardFrontierRelic(state, vaultRelicId);
+      if (award.ok && award.relic) {
+        lootMsg = `${lootMsg} Recovered unique Frontier Relic: ${award.relic.name} (${award.relic.effectLabel})!`;
+      }
+    }
+
     node.resolvedDay = state.day;
     node.resolvedOutcome = lootMsg;
   } else {
@@ -2818,9 +2845,10 @@ export function resolveExpeditionChoice(
     };
   }
 
+  const returnSpeedMult = getRelicEffectModifiers(state).expeditionSpeedMult;
   exp.status = 'returning';
   exp.lootLog = lootMsg;
-  exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC;
+  exp.returnsAt = state.gameTime + EXPEDITION_RETURN_SEC / returnSpeedMult;
   sound.play('trade');
   return lootMsg;
 }
@@ -4998,3 +5026,503 @@ export function stepArtisanContractsDay(state: GameState): ArtisanGuildContract 
 
   return generateArtisanContract(state);
 }
+
+// ============================================================================
+// Wave 19 (Track 2): 1-of-1 Discoverable Ancient Frontier Relics
+// ============================================================================
+
+export type FrontierRelicId =
+  | 'archon_solar_lens'
+  | 'orbital_star_compass'
+  | 'cryo_seed_vault';
+
+export interface FrontierRelicInstallCost {
+  steel: number;
+  stone: number;
+}
+
+export interface FrontierRelicModifiers {
+  solarMult: number;
+  expeditionSpeedMult: number;
+  expeditionTravelTimeMult: number;
+  coldCropResilienceMult: number;
+}
+
+export interface FrontierRelicDefinition {
+  id: FrontierRelicId;
+  name: string;
+  sourceNodeId: 'node_ancient_vault' | 'node_orbital_archive' | 'node_cryo_conservatory';
+  sourceNodeName: string;
+  effectLabel: string;
+  description: string;
+  installCost: FrontierRelicInstallCost;
+  modifiers: Partial<FrontierRelicModifiers>;
+}
+
+export interface FrontierRelicRecord {
+  id: FrontierRelicId;
+  discoveredDay: number;
+  discoveredWorldDay: number;
+  sourceNodeId: string;
+  installed: boolean;
+  installedDay?: number;
+}
+
+export interface FrontierRelicsState {
+  discovered: FrontierRelicId[];
+  installed: FrontierRelicId[];
+  records: Partial<Record<FrontierRelicId, FrontierRelicRecord>>;
+}
+
+type GameStateWithFrontierRelics = GameState & {
+  frontierRelics?: FrontierRelicsState;
+};
+
+export const FRONTIER_RELIC_IDS: readonly FrontierRelicId[] = [
+  'archon_solar_lens',
+  'orbital_star_compass',
+  'cryo_seed_vault',
+] as const;
+
+export const FRONTIER_RELIC_CATALOG: Readonly<Record<FrontierRelicId, FrontierRelicDefinition>> = {
+  archon_solar_lens: {
+    id: 'archon_solar_lens',
+    name: 'Archon Solar Lens',
+    sourceNodeId: 'node_ancient_vault',
+    sourceNodeName: 'Archon Orbital Vault',
+    effectLabel: '+15% Solar Efficiency',
+    description:
+      'A faceted pre-collapse focusing prism recovered from the Archon Orbital Vault. Mounted on a stone town pedestal, it boosts colony solar array efficiency by +15%.',
+    installCost: { steel: 10, stone: 8 },
+    modifiers: { solarMult: 1.15 },
+  },
+  orbital_star_compass: {
+    id: 'orbital_star_compass',
+    name: 'Orbital Star Compass',
+    sourceNodeId: 'node_orbital_archive',
+    sourceNodeName: 'Orbital Archive Spire',
+    effectLabel: '-20% Expedition Travel Time',
+    description:
+      'A gyroscopic brass astrolabe salvaged from the Orbital Archive Spire. Charts ridge shortcuts across Drift-7, cutting expedition travel time by 20%.',
+    installCost: { steel: 10, stone: 8 },
+    modifiers: { expeditionSpeedMult: 1.25, expeditionTravelTimeMult: 0.8 },
+  },
+  cryo_seed_vault: {
+    id: 'cryo_seed_vault',
+    name: 'Cryo Seed Vault',
+    sourceNodeId: 'node_cryo_conservatory',
+    sourceNodeName: 'Cryo-Conservatory Vault',
+    effectLabel: '+18% Cold & Winter Crop Resilience',
+    description:
+      'A frost-sealed alpine biosphere capsule from the Cryo-Conservatory Vault. Preserves hardy heirloom strains for +18% cold and winter crop resilience.',
+    installCost: { steel: 10, stone: 8 },
+    modifiers: { coldCropResilienceMult: 1.18 },
+  },
+};
+
+const STAGE2_VAULT_RELIC_BY_NODE: Readonly<Record<string, FrontierRelicId>> = {
+  node_ancient_vault: 'archon_solar_lens',
+  node_orbital_archive: 'orbital_star_compass',
+  node_cryo_conservatory: 'cryo_seed_vault',
+};
+
+function isValidFrontierRelicId(id: unknown): id is FrontierRelicId {
+  return (
+    id === 'archon_solar_lens' ||
+    id === 'orbital_star_compass' ||
+    id === 'cryo_seed_vault'
+  );
+}
+
+function readNormalizedFrontierRelicsReadOnly(state: GameState): {
+  discoveredSet: Set<FrontierRelicId>;
+  installedSet: Set<FrontierRelicId>;
+  records: Partial<Record<FrontierRelicId, FrontierRelicRecord>>;
+} {
+  const raw = (state as GameStateWithFrontierRelics).frontierRelics;
+  const discoveredSet = new Set<FrontierRelicId>();
+  const installedSet = new Set<FrontierRelicId>();
+  const records: Partial<Record<FrontierRelicId, FrontierRelicRecord>> = {};
+
+  if (!raw || typeof raw !== 'object') {
+    return { discoveredSet, installedSet, records };
+  }
+
+  if (Array.isArray(raw.discovered)) {
+    for (const id of raw.discovered) {
+      if (isValidFrontierRelicId(id)) discoveredSet.add(id);
+    }
+  }
+  if (Array.isArray(raw.installed)) {
+    for (const id of raw.installed) {
+      if (isValidFrontierRelicId(id)) {
+        discoveredSet.add(id);
+        installedSet.add(id);
+      }
+    }
+  }
+  if (raw.records && typeof raw.records === 'object') {
+    for (const id of FRONTIER_RELIC_IDS) {
+      const rec = raw.records[id];
+      if (rec && typeof rec === 'object') {
+        discoveredSet.add(id);
+        if (rec.installed === true) installedSet.add(id);
+        records[id] = rec;
+      }
+    }
+  }
+
+  return { discoveredSet, installedSet, records };
+}
+
+function ensureFrontierRelicsState(state: GameState): FrontierRelicsState {
+  const s = state as GameStateWithFrontierRelics;
+  const { discoveredSet, installedSet, records } = readNormalizedFrontierRelicsReadOnly(state);
+  const discovered = FRONTIER_RELIC_IDS.filter((id) => discoveredSet.has(id));
+  const installed = FRONTIER_RELIC_IDS.filter((id) => installedSet.has(id));
+
+  const normalizedRecords: Partial<Record<FrontierRelicId, FrontierRelicRecord>> = {};
+  for (const id of discovered) {
+    const prev = records[id];
+    const def = FRONTIER_RELIC_CATALOG[id];
+    const isInstalled = installedSet.has(id);
+    normalizedRecords[id] = {
+      id,
+      discoveredDay:
+        typeof prev?.discoveredDay === 'number' && Number.isFinite(prev.discoveredDay)
+          ? Math.max(1, Math.floor(prev.discoveredDay))
+          : Math.max(1, Math.floor(state.day ?? 1)),
+      discoveredWorldDay:
+        typeof prev?.discoveredWorldDay === 'number' && Number.isFinite(prev.discoveredWorldDay)
+          ? Math.max(1, Math.floor(prev.discoveredWorldDay))
+          : getWorldDay(state),
+      sourceNodeId:
+        typeof prev?.sourceNodeId === 'string' && prev.sourceNodeId.length > 0
+          ? prev.sourceNodeId
+          : def.sourceNodeId,
+      installed: isInstalled,
+      ...(isInstalled &&
+      typeof prev?.installedDay === 'number' &&
+      Number.isFinite(prev.installedDay)
+        ? { installedDay: Math.max(1, Math.floor(prev.installedDay)) }
+        : {}),
+    };
+  }
+
+  const next: FrontierRelicsState = {
+    discovered,
+    installed,
+    records: normalizedRecords,
+  };
+  s.frontierRelics = next;
+  return next;
+}
+
+export interface FrontierRelicAwardResult {
+  ok: boolean;
+  alreadyAwarded: boolean;
+  relicId: FrontierRelicId | string;
+  relic?: FrontierRelicDefinition;
+  reason?: 'invalid_relic' | 'already_discovered';
+  message: string;
+}
+
+/**
+ * Awards a unique 1-of-1 Frontier Relic ONCE per world.
+ * Strictly anti-farming: re-visiting a depleted vault or calling this again
+ * NEVER duplicates a relic or resets an installed pedestal.
+ */
+export function awardFrontierRelic(
+  state: GameState,
+  relicId: FrontierRelicId
+): FrontierRelicAwardResult {
+  if (!isValidFrontierRelicId(relicId)) {
+    return {
+      ok: false,
+      alreadyAwarded: false,
+      relicId,
+      reason: 'invalid_relic',
+      message: 'Unknown frontier relic.',
+    };
+  }
+
+  const def = FRONTIER_RELIC_CATALOG[relicId];
+  const fr = ensureFrontierRelicsState(state);
+  if (fr.discovered.includes(relicId) || Boolean(fr.records[relicId])) {
+    return {
+      ok: false,
+      alreadyAwarded: true,
+      relicId,
+      relic: def,
+      reason: 'already_discovered',
+      message: `${def.name} has already been recovered in this world.`,
+    };
+  }
+
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const worldDay = getWorldDay(state);
+  fr.discovered.push(relicId);
+  fr.records[relicId] = {
+    id: relicId,
+    discoveredDay: day,
+    discoveredWorldDay: worldDay,
+    sourceNodeId: def.sourceNodeId,
+    installed: false,
+  };
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const headline = `Day ${day}: Relic Recovered — Scouts brought back the ${def.name} from ${def.sourceNodeName} (${def.effectLabel} once installed).`;
+  if (state.worldNews[0] !== headline) {
+    state.worldNews.unshift(headline);
+    if (state.worldNews.length > 8) state.worldNews.length = 8;
+  }
+
+  return {
+    ok: true,
+    alreadyAwarded: false,
+    relicId,
+    relic: def,
+    message: `Recovered unique Frontier Relic: ${def.name} (${def.effectLabel}).`,
+  };
+}
+
+export interface FrontierRelicInstallResult {
+  ok: boolean;
+  relicId: FrontierRelicId | string;
+  relic?: FrontierRelicDefinition;
+  reason?: 'invalid_relic' | 'not_discovered' | 'already_installed' | 'insufficient_resources';
+  costDeducted: FrontierRelicInstallCost;
+  missing?: Partial<FrontierRelicInstallCost>;
+  modifiers: FrontierRelicModifiers;
+  message: string;
+}
+
+/**
+ * Installs a discovered Frontier Relic onto a colony town pedestal,
+ * atomically deducting its real Steel & Stone construction cost (10 Steel, 8 Stone).
+ * If resources are short, fails cleanly with ZERO mutations.
+ */
+export function installFrontierRelic(
+  state: GameState,
+  relicId: FrontierRelicId
+): FrontierRelicInstallResult {
+  if (!isValidFrontierRelicId(relicId)) {
+    return {
+      ok: false,
+      relicId,
+      reason: 'invalid_relic',
+      costDeducted: { steel: 0, stone: 0 },
+      modifiers: getRelicEffectModifiers(state),
+      message: 'Unknown frontier relic.',
+    };
+  }
+
+  const def = FRONTIER_RELIC_CATALOG[relicId];
+  const { discoveredSet, installedSet } = readNormalizedFrontierRelicsReadOnly(state);
+
+  if (!discoveredSet.has(relicId)) {
+    return {
+      ok: false,
+      relicId,
+      relic: def,
+      reason: 'not_discovered',
+      costDeducted: { steel: 0, stone: 0 },
+      modifiers: getRelicEffectModifiers(state),
+      message: `${def.name} has not been discovered yet — explore ${def.sourceNodeName} first.`,
+    };
+  }
+
+  if (installedSet.has(relicId)) {
+    return {
+      ok: false,
+      relicId,
+      relic: def,
+      reason: 'already_installed',
+      costDeducted: { steel: 0, stone: 0 },
+      modifiers: getRelicEffectModifiers(state),
+      message: `${def.name} is already mounted on its colony pedestal.`,
+    };
+  }
+
+  const needSteel = def.installCost.steel;
+  const needStone = def.installCost.stone;
+  const haveSteel = Math.max(0, Math.floor(state.resources.steel ?? 0));
+  const haveStone = Math.max(0, Math.floor(state.resources.stone ?? 0));
+
+  if (haveSteel < needSteel || haveStone < needStone) {
+    const missing: Partial<FrontierRelicInstallCost> = {};
+    if (haveSteel < needSteel) missing.steel = needSteel - haveSteel;
+    if (haveStone < needStone) missing.stone = needStone - haveStone;
+    return {
+      ok: false,
+      relicId,
+      relic: def,
+      reason: 'insufficient_resources',
+      costDeducted: { steel: 0, stone: 0 },
+      missing,
+      modifiers: getRelicEffectModifiers(state),
+      message: `Need ${needSteel} Steel and ${needStone} Stone to mount ${def.name}.`,
+    };
+  }
+
+  // Atomic deduction + permanent installation
+  state.resources.steel = haveSteel - needSteel;
+  state.resources.stone = haveStone - needStone;
+
+  const fr = ensureFrontierRelicsState(state);
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  if (!fr.installed.includes(relicId)) {
+    fr.installed.push(relicId);
+  }
+  const rec = fr.records[relicId] ?? {
+    id: relicId,
+    discoveredDay: day,
+    discoveredWorldDay: getWorldDay(state),
+    sourceNodeId: def.sourceNodeId,
+    installed: true,
+  };
+  rec.installed = true;
+  rec.installedDay = day;
+  fr.records[relicId] = rec;
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const headline = `Day ${day}: Monument Raised — ${state.colonyName} mounted the ${def.name} (${def.effectLabel}).`;
+  if (state.worldNews[0] !== headline) {
+    state.worldNews.unshift(headline);
+    if (state.worldNews.length > 8) state.worldNews.length = 8;
+  }
+
+  return {
+    ok: true,
+    relicId,
+    relic: def,
+    costDeducted: { steel: needSteel, stone: needStone },
+    modifiers: getRelicEffectModifiers(state),
+    message: `Installed ${def.name} (-${needSteel} Steel, -${needStone} Stone): ${def.effectLabel} now active!`,
+  };
+}
+
+/**
+ * Pure read-only modifier calculation for installed Frontier Relics (zero mutations).
+ * Uninstalled relics grant no bonus until mounted on a pedestal.
+ */
+export function getRelicEffectModifiers(state: GameState): FrontierRelicModifiers {
+  const { installedSet } = readNormalizedFrontierRelicsReadOnly(state);
+  const hasSolarLens = installedSet.has('archon_solar_lens');
+  const hasStarCompass = installedSet.has('orbital_star_compass');
+  const hasCryoVault = installedSet.has('cryo_seed_vault');
+
+  return {
+    solarMult: hasSolarLens ? 1.15 : 1,
+    expeditionSpeedMult: hasStarCompass ? 1.25 : 1,
+    expeditionTravelTimeMult: hasStarCompass ? 0.8 : 1,
+    coldCropResilienceMult: hasCryoVault ? 1.18 : 1,
+  };
+}
+
+export interface FrontierRelicSummaryItem {
+  id: FrontierRelicId;
+  name: string;
+  sourceNodeId: string;
+  sourceNodeName: string;
+  effectLabel: string;
+  description: string;
+  installCost: FrontierRelicInstallCost;
+  discovered: boolean;
+  installed: boolean;
+  discoveredDay: number | null;
+  installedDay: number | null;
+  canInstallNow: boolean;
+}
+
+export interface InstalledRelicsSummary {
+  discoveredCount: number;
+  installedCount: number;
+  totalCatalogCount: number;
+  discoveredIds: FrontierRelicId[];
+  installedIds: FrontierRelicId[];
+  pendingInstallIds: FrontierRelicId[];
+  modifiers: FrontierRelicModifiers;
+  relics: FrontierRelicSummaryItem[];
+  summaryLine: string;
+}
+
+/**
+ * Pure read-only Frontier Relic summary for HUD, World Modal, and AI inspection.
+ * Guaranteed ZERO mutations on fresh or mid-game state.
+ */
+export function getInstalledRelicsSummary(state: GameState): InstalledRelicsSummary {
+  const { discoveredSet, installedSet, records } = readNormalizedFrontierRelicsReadOnly(state);
+  const modifiers = getRelicEffectModifiers(state);
+  const haveSteel = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+  const haveStone = Math.max(0, Math.floor(state.resources?.stone ?? 0));
+
+  const discoveredIds: FrontierRelicId[] = [];
+  const installedIds: FrontierRelicId[] = [];
+  const pendingInstallIds: FrontierRelicId[] = [];
+  const relics: FrontierRelicSummaryItem[] = [];
+
+  for (const id of FRONTIER_RELIC_IDS) {
+    const def = FRONTIER_RELIC_CATALOG[id];
+    const discovered = discoveredSet.has(id);
+    const installed = installedSet.has(id);
+    const rec = records[id];
+
+    if (discovered) discoveredIds.push(id);
+    if (installed) installedIds.push(id);
+    if (discovered && !installed) pendingInstallIds.push(id);
+
+    const canInstallNow =
+      discovered &&
+      !installed &&
+      haveSteel >= def.installCost.steel &&
+      haveStone >= def.installCost.stone;
+
+    relics.push({
+      id,
+      name: def.name,
+      sourceNodeId: def.sourceNodeId,
+      sourceNodeName: def.sourceNodeName,
+      effectLabel: def.effectLabel,
+      description: def.description,
+      installCost: { ...def.installCost },
+      discovered,
+      installed,
+      discoveredDay:
+        discovered && typeof rec?.discoveredDay === 'number' && Number.isFinite(rec.discoveredDay)
+          ? Math.floor(rec.discoveredDay)
+          : null,
+      installedDay:
+        installed && typeof rec?.installedDay === 'number' && Number.isFinite(rec.installedDay)
+          ? Math.floor(rec.installedDay)
+          : null,
+      canInstallNow,
+    });
+  }
+
+  let summaryLine: string;
+  if (installedIds.length > 0) {
+    const activeLabels = installedIds.map(
+      (id) => `${FRONTIER_RELIC_CATALOG[id].name} (${FRONTIER_RELIC_CATALOG[id].effectLabel})`
+    );
+    summaryLine = `Installed Relics (${installedIds.length}/${FRONTIER_RELIC_IDS.length}): ${activeLabels.join(', ')}.`;
+  } else if (discoveredIds.length > 0) {
+    const waiting = discoveredIds.map((id) => FRONTIER_RELIC_CATALOG[id].name);
+    summaryLine = `Recovered ${waiting.join(', ')} — awaiting pedestal installation (10 Steel, 8 Stone each).`;
+  } else {
+    summaryLine = 'No Frontier Relics recovered yet — resolve Stage-2 Mystery Vaults to uncover ancient relics.';
+  }
+
+  return {
+    discoveredCount: discoveredIds.length,
+    installedCount: installedIds.length,
+    totalCatalogCount: FRONTIER_RELIC_IDS.length,
+    discoveredIds,
+    installedIds,
+    pendingInstallIds,
+    modifiers,
+    relics,
+    summaryLine,
+  };
+}
+

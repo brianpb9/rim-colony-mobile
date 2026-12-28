@@ -258,6 +258,12 @@ export function sanitizeDramaDisplayText(raw: string): string {
     .replace(/([?&](?:api[_-]?key|apikey|key|token|access_token|secret)=)[^&\s]+/gi, '$1[redacted]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
     .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3,4}[\s.-])\d{3,4}[\s.-]\d{3,4}\b/g, '[redacted-phone]')
+    // Strip internal [Histfig] / HISTFIG labels & (alive)/(dead) debug tags
+    .replace(/^\s*\[histfig\]\s*(?:[:·–—-]\s*)?(?=\S)/i, '')
+    .replace(/\[histfig\]/gi, 'Frontier Figure')
+    .replace(/\bhistfigs\b/gi, 'Frontier Figures')
+    .replace(/\bhistfig\b/gi, 'Frontier Figure')
+    .replace(/\s*\(\s*(?:alive|dead)\s*\)/gi, '')
     // Strip raw internal plan/living/colony/pawn/event IDs
     .replace(/\bpractice-\d+-[a-z0-9_-]+\b/gi, '')
     .replace(
@@ -287,6 +293,13 @@ export function sanitizeDramaDisplayText(raw: string): string {
       .replace(/\s*(?:·|•|\||[:;–—]|\s-)\s*$/, '')
       .trim();
   }
+  if (!text) return '';
+
+  // Strip stray trailing numeric IDs after sentence punctuation (e.g. "owes a shift. 77" -> "owes a shift.")
+  text = text
+    .replace(/(?<=[.!?])\s+\d{1,4}(?=\s*(?:·|$))/g, '')
+    .replace(/(?<=[.!?])\s+\d{1,4}$/, '')
+    .trim();
   if (!text) return '';
 
   // Capitalize known colonist names appearing in lowercase
@@ -844,10 +857,16 @@ function collectDramaEntries(
     for (const item of book.entries.slice(0, 6)) {
       const isWorld = item.category === 'market';
       const target = resolveTarget(state, map, item.actor);
+      const isSuccessionTalk =
+        item.category === 'inheritance' &&
+        (/\bsuccession\b/i.test(item.title) ||
+          /\bsuccession\b/i.test(item.plan ?? '') ||
+          /\b(?:carry camp leadership|succeed the late|clear backup|camp decisions steady)\b/i.test(item.text));
+      const badge = isSuccessionTalk ? 'Leadership' : (newsTopics[item.category] ?? 'Camp');
       out.push({
         id: `news-${item.id}`,
         category: isWorld ? 'world' : 'drama',
-        badge: newsTopics[item.category] ?? 'Camp',
+        badge,
         headline: sanitizeLiveDramaText(item.title, 92),
         detail: sanitizeLiveDramaText(item.text, 130),
         tone: item.category === 'ring' || item.category === 'inheritance' ? 'warn' : 'info',
@@ -871,15 +890,24 @@ function collectDramaEntries(
   for (const ev of socialLiving) {
     const actor = resolveName(map, ev.actor, 'Colony');
     const target = resolveTarget(state, map, ev.actor, ev.x, ev.y);
+    const subjectText = sanitizeLiveDramaText(ev.debate ? ev.debate.revision || ev.text : ev.text, 72);
+    const bodyText = sanitizeLiveDramaText(
+      ev.debate ? ev.debate.exchange || ev.why || ev.after || '' : ev.why || ev.after || '',
+      130
+    );
+    if (!subjectText && !bodyText) continue;
+    const headline = ev.debate
+      ? sanitizeLiveDramaText(subjectText ? `${actor} · ${subjectText}` : `${actor} · Camp priority debate`, 92)
+      : sanitizeLiveDramaText(subjectText ? `${actor} · ${subjectText}` : `${actor} · Camp moment`, 92);
+    const detail = ev.debate
+      ? bodyText || sanitizeLiveDramaText(`${actor} weighed shifting camp priorities with the crew.`, 130)
+      : bodyText || 'Emergent camp moment.';
     out.push({
       id: `drama-living-${ev.id}`,
       category: 'drama',
       badge: ev.debate ? 'Debate' : 'Drama',
-      headline: sanitizeLiveDramaText(
-        ev.debate ? `${actor} · ${ev.debate.revision || ev.text}` : `${actor} · ${ev.text}`,
-        92
-      ),
-      detail: sanitizeLiveDramaText(ev.debate ? ev.debate.exchange : ev.why || ev.after || 'Emergent camp moment.', 130),
+      headline,
+      detail,
       tone: ev.debate ? 'warn' : 'info',
       day: simTimeToDay(state, ev.sim),
       simTime: ev.sim,
@@ -1135,11 +1163,13 @@ function collectWorldCivEntries(
       .slice(0, 2);
     for (const hf of notableHistfigs) {
       const latestDeed = hf.deeds?.length ? ` · ${hf.deeds[hf.deeds.length - 1]}` : '';
+      const statusSuffix =
+        hf.status === 'alive' || hf.status === 'dead' ? '' : ` (${humanizeToken(hf.status)})`;
       out.push({
         id: `world-histfig-${hf.id}-${hf.status}`,
         category: 'world',
-        badge: 'Histfig',
-        headline: sanitizeLiveDramaText(`World Figure · ${hf.name} (${hf.status})`, 92),
+        badge: 'Frontier Figure',
+        headline: sanitizeLiveDramaText(`Frontier Figure · ${hf.name}${statusSuffix}`, 92),
         detail: sanitizeLiveDramaText(`${hf.title}${latestDeed}`, 130),
         tone: hf.status === 'allied' ? 'good' : hf.status === 'dead' || hf.status === 'imprisoned' ? 'warn' : 'info',
         day: clampDay(hf.lastSimulatedWorldDay, state.day),
@@ -1472,6 +1502,15 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                 const displayBadge = sanitizeDramaDisplayText(entry.badge) || entryMeta.shortLabel;
                 const displayHeadline = sanitizeDramaDisplayText(entry.headline);
                 const displayDetail = sanitizeDramaDisplayText(entry.detail);
+                const safeBadge =
+                  displayBadge === 'Last pay' && /\bsuccession\b/i.test(displayHeadline)
+                    ? 'Leadership'
+                    : displayBadge;
+                const safeDetail =
+                  displayDetail ||
+                  (safeBadge.toLowerCase() === 'debate'
+                    ? 'Colonists weighed shifting camp priorities together.'
+                    : '');
                 const cardBody = (
                   <>
                     <div className="flex items-center justify-between gap-2 mb-0.5">
@@ -1479,7 +1518,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                         className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${entryMeta.badgeClass}`}
                       >
                         <CategoryIcon category={entry.category} size={10} />
-                        <span>{displayBadge}</span>
+                        <span>{safeBadge}</span>
                       </span>
                       <span className="inline-flex items-center gap-1 text-[10px] text-[#AEC0C1] rf-nums shrink-0">
                         <span>Day {entry.day}</span>
@@ -1489,9 +1528,9 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                     <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
                       {displayHeadline}
                     </div>
-                    {displayDetail && (
+                    {safeDetail && (
                       <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
-                        {displayDetail}
+                        {safeDetail}
                       </div>
                     )}
                   </>

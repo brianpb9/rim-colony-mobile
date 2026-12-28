@@ -5013,7 +5013,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0 space-y-0.5">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <h4 className="text-sm font-bold text-[#F1EDE2] truncate">
+                                <h4 className="text-sm font-bold text-[#F1EDE2] leading-snug break-words line-clamp-2">
                                   {city.cityName}
                                 </h4>
                                 {city.treaties.includes('federation_charter') && (
@@ -5081,7 +5081,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                 city.actions.tradePact.active
                                   ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
                                   : !city.actions.tradePact.enabled
-                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 disabled:text-slate-400 disabled:border-slate-700/80 cursor-not-allowed'
                                     : 'rim-btn-steel'
                               }`}
                             >
@@ -5098,7 +5098,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                 city.actions.federation.active
                                   ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
                                   : !city.actions.federation.enabled
-                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 disabled:text-slate-400 disabled:border-slate-700/80 cursor-not-allowed'
                                     : 'rim-btn-brass'
                               }`}
                             >
@@ -5113,7 +5113,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               }
                               className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                                 !city.actions.emergencyAid.enabled
-                                  ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                  ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 disabled:text-slate-400 disabled:border-slate-700/80 cursor-not-allowed'
                                   : 'rim-btn-steel'
                               }`}
                             >
@@ -5260,7 +5260,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0 space-y-0.5">
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  <div className="font-bold text-[#F1EDE2] truncate">{ec.name}</div>
+                                  <div className="font-bold text-[#F1EDE2] leading-snug break-words line-clamp-2">{ec.name}</div>
                                   {(ec.campLabel || ec.campBannerColor) && (
                                     <span
                                       data-testid="echo-ledger-pennant"

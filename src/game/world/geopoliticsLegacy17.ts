@@ -119,9 +119,42 @@ function adjustFactionGoodwill(state: GameState, factionId: FactionId, delta: nu
   return f.goodwill;
 }
 
+function resolveFactionDisplayName(state: GameState, factionId: FactionId): string {
+  const f = findFaction(state, factionId);
+  if (f?.name) return f.name;
+  switch (factionId) {
+    case 'outlander_union':
+    case 'outlander':
+      return 'Outlander Union';
+    case 'starfarer_guild':
+    case 'guild':
+      return 'Starfarer Guild';
+    case 'bloodclaw_pirates':
+    case 'pirate':
+      return 'Bloodclaw Raiders';
+    case 'mechanoid_hive':
+    case 'mech':
+      return 'Drift Automatons';
+    default:
+      return factionId
+        .replace(/^echo_/, '')
+        .replace(/_/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
+function sanitizeWorldDispatchText(line: string): string {
+  return line
+    .replace(/\[Histfig\]\s*/gi, '')
+    .replace(/\bHISTFIG\b[:\s-]*/gi, '')
+    .replace(/\s*\((?:alive|dead|imprisoned|exiled)\)/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 function pushWorldNews(state: GameState, line: string): void {
   if (!Array.isArray(state.worldNews)) state.worldNews = [];
-  const trimmed = line.trim();
+  const trimmed = sanitizeWorldDispatchText(line);
   if (!trimmed || state.worldNews[0] === trimmed) return;
   state.worldNews.unshift(trimmed);
   if (state.worldNews.length > 8) {
@@ -1095,6 +1128,24 @@ export interface GeopoliticsLegacy17State {
   factionFavors?: Record<string, FactionFavorLedger>;
   // Wave 13 (Track 3): Safe Surplus Autopilot Scouting cooldown & history
   autonomousScouting?: AutonomousScoutingState;
+  // Wave 19 (Track 2): Dynamic Faction Frontline Events (bounded <= 6)
+  frontlineEvents?: WorldFrontlineEvent[];
+  lastFrontlineEventWorldDay?: number;
+}
+
+export type WorldFrontlineEventKind =
+  | 'trade_treaty'
+  | 'regional_shortage'
+  | 'border_clash';
+
+export interface WorldFrontlineEvent {
+  id: string;
+  worldDay: number;
+  kind: WorldFrontlineEventKind;
+  headline: string;
+  corridorName: string;
+  involvedFactions: string[];
+  impactSummary: string;
 }
 
 export interface AutonomousScoutingState {
@@ -1151,6 +1202,7 @@ function createFreshState(): GeopoliticsLegacy17State {
     histfigs: [],
     worldStateFlags: {},
     factionFavors: {},
+    frontlineEvents: [],
   };
 }
 
@@ -1194,6 +1246,11 @@ export function ensureGeopoliticsLegacy17(state: GameState): GeopoliticsLegacy17
     if (!Array.isArray(mod.histfigs)) mod.histfigs = [];
     if (!isPlainObject(mod.worldStateFlags)) mod.worldStateFlags = {};
     if (!isPlainObject(mod.factionFavors)) mod.factionFavors = {};
+    if (!Array.isArray(mod.frontlineEvents)) {
+      mod.frontlineEvents = [];
+    } else if (mod.frontlineEvents.length > 6) {
+      mod.frontlineEvents = mod.frontlineEvents.slice(-6);
+    }
     return mod;
   }
   const fresh = createFreshState();
@@ -1439,6 +1496,45 @@ export function deserializeGeopoliticsLegacy17State(
                 : [],
             },
           }
+        : {}),
+      frontlineEvents: Array.isArray(parsed.frontlineEvents)
+        ? parsed.frontlineEvents
+            .filter(
+              (item): item is WorldFrontlineEvent =>
+                isPlainObject(item) &&
+                typeof item.id === 'string' &&
+                typeof item.headline === 'string' &&
+                (item.kind === 'trade_treaty' ||
+                  item.kind === 'regional_shortage' ||
+                  item.kind === 'border_clash')
+            )
+            .map((item) => ({
+              id: item.id.slice(0, 48),
+              worldDay:
+                typeof item.worldDay === 'number' && Number.isFinite(item.worldDay)
+                  ? Math.max(1, Math.floor(item.worldDay))
+                  : 1,
+              kind: item.kind,
+              headline: sanitizeWorldDispatchText(item.headline).slice(0, 180),
+              corridorName:
+                typeof item.corridorName === 'string' && item.corridorName.trim().length > 0
+                  ? item.corridorName.trim().slice(0, 64)
+                  : 'Outer Frontier',
+              involvedFactions: Array.isArray(item.involvedFactions)
+                ? item.involvedFactions
+                    .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+                    .slice(0, 3)
+                : [],
+              impactSummary:
+                typeof item.impactSummary === 'string'
+                  ? sanitizeWorldDispatchText(item.impactSummary).slice(0, 120)
+                  : '',
+            }))
+            .slice(-6)
+        : [],
+      ...(typeof parsed.lastFrontlineEventWorldDay === 'number' &&
+      Number.isFinite(parsed.lastFrontlineEventWorldDay)
+        ? { lastFrontlineEventWorldDay: Math.max(0, Math.floor(parsed.lastFrontlineEventWorldDay)) }
         : {}),
     };
     return restored;
@@ -6043,7 +6139,6 @@ export function setHistfigStatus(
     };
   }
 
-  const prevStatus = fig.status;
   fig.status = newStatus;
   const today = getWorldDay(state);
   fig.lastSimulatedWorldDay = today;
@@ -6062,12 +6157,28 @@ export function setHistfigStatus(
   const activatedFlags: WorldStateFlagRecord[] = [];
 
   const actorTag = options?.actorName ? ` by ${options.actorName}` : '';
-  const reasonTag = options?.reason ? ` (${options.reason})` : '';
-  let headline = `${fig.title} ${fig.name} status shifted ${prevStatus} -> ${newStatus}${actorTag}${reasonTag}.`;
+  const reasonTag = options?.reason ? ` — ${options.reason}` : '';
+  const humanStatusVerb = (status: HistfigStatus): string => {
+    switch (status) {
+      case 'imprisoned':
+        return 'was captured';
+      case 'dead':
+        return 'fell';
+      case 'exiled':
+        return 'was driven into exile';
+      case 'allied':
+        return 'swore an alliance';
+      case 'alive':
+        return 'returned to frontier duty';
+    }
+  };
+  const statusVerb = humanStatusVerb(newStatus);
+  let headline = `${fig.title} ${fig.name} ${statusVerb}${actorTag}${reasonTag}.`;
 
   if (newStatus === 'dead' || newStatus === 'imprisoned' || newStatus === 'exiled') {
     if (isPirate) {
       const successor = options?.successorFactionId ?? outlanderId;
+      const successorName = resolveFactionDisplayName(state, successor);
       const flagId = `ws_raider_fall_${fig.id}`;
       for (const c of connectedCorridors) {
         c.crimeIndex = clamp(c.crimeIndex - 28, 0, 100);
@@ -6079,7 +6190,7 @@ export function setHistfigStatus(
         c.recentUpheavals.push({
           worldDay: today,
           kind: 'district_takeover',
-          summary: `${fig.name} (${newStatus}): ${successor} reclaimed ${c.name}; banditry plunged.`,
+          summary: `${fig.name} ${statusVerb}: ${successorName} reclaimed ${c.name}; banditry plunged.`,
         });
         if (c.recentUpheavals.length > 6) {
           c.recentUpheavals.splice(0, c.recentUpheavals.length - 6);
@@ -6091,7 +6202,7 @@ export function setHistfigStatus(
       for (const node of state.worldNodes ?? []) {
         if (node.kind === 'pirate_camp' && !node.resolved) {
           node.risk = 'low';
-          node.clueText = `${node.clueText} (${fig.name} ${newStatus} — garrison weakened.)`;
+          node.clueText = `${node.clueText} (${fig.name} ${statusVerb} — garrison weakened.)`;
         }
       }
 
@@ -6100,9 +6211,9 @@ export function setHistfigStatus(
         const res = worldStateSettlementFlipHook?.(state, sid, {
           flagId,
           newPolicy: 'generous_rations',
-          newLeaderName: `${successor} Garrison`,
+          newLeaderName: `${successorName} Garrison`,
           moraleDelta: 12,
-          headline: `${fig.name} was ${newStatus}; ${successor} liberated the trade road.`,
+          headline: `${fig.name} ${statusVerb}; ${successorName} liberated the trade road.`,
         });
         if (res?.ok) flippedSettlementIds.push(sid);
       }
@@ -6111,7 +6222,7 @@ export function setHistfigStatus(
       adjustFactionGoodwill(state, guildId, 8);
       if (faction) adjustFactionGoodwill(state, faction.id, -15);
 
-      headline = `${fig.title} ${fig.name} ${newStatus}${actorTag}! Raider toll roads collapsed and ${successor} secured the corridor.`;
+      headline = `${fig.title} ${fig.name} ${statusVerb}${actorTag}! Raider toll roads collapsed and ${successorName} secured the corridor.`;
       const flag: WorldStateFlagRecord = {
         flagId,
         label: `${fig.name} Fallen — Corridor Pacified`,
@@ -6132,12 +6243,13 @@ export function setHistfigStatus(
     } else {
       // Civic / guild leader fallen -> power vacuum & bandit surge (Kenshi-style upheaval!)
       const successor = options?.successorFactionId ?? pirateId;
+      const successorName = resolveFactionDisplayName(state, successor);
       const flagId = `ws_civic_vacuum_${fig.id}`;
       for (const c of connectedCorridors) {
         applyLeadershipTurnover(state, c.corridorId, {
           newControllerFactionId: successor,
           transitionKind: 'violent_coup',
-          newLeaderName: successor === pirateId ? 'Opportunist Reavers' : `${successor} Regent`,
+          newLeaderName: successor === pirateId ? 'Opportunist Reavers' : `${successorName} Regent`,
         });
         flippedCorridorIds.push(c.corridorId);
       }
@@ -6148,14 +6260,14 @@ export function setHistfigStatus(
           newPolicy: 'martial_law',
           newLeaderName: 'Emergency Regency',
           moraleDelta: -14,
-          headline: `Loss of ${fig.name} (${newStatus}) plunged regional roads into turmoil.`,
+          headline: `Loss of ${fig.name} plunged regional roads into turmoil.`,
         });
         if (res?.ok) flippedSettlementIds.push(sid);
       }
 
       if (faction) adjustFactionGoodwill(state, faction.id, -22);
 
-      headline = `${fig.title} ${fig.name} ${newStatus}${actorTag}! Power vacuum sparked banditry and supply spikes along connected roads.`;
+      headline = `${fig.title} ${fig.name} ${statusVerb}${actorTag}! A power vacuum sparked banditry and supply spikes along connected roads.`;
       const flag: WorldStateFlagRecord = {
         flagId,
         label: `${fig.name} Lost — Regional Upheaval`,
@@ -6217,7 +6329,7 @@ export function setHistfigStatus(
 
   fig.deeds.push(`Day ${today}: ${headline}`);
   if (fig.deeds.length > 8) fig.deeds.splice(0, fig.deeds.length - 8);
-  pushWorldNews(state, `[World State] ${headline}`);
+  pushWorldNews(state, `Frontier Wire: ${headline}`);
 
   return {
     ok: true,
@@ -6298,7 +6410,7 @@ export function stepDynamicHistfigsDay(state: GameState): {
       fig.deeds.push(`Day ${today}: ${note}`);
       if (fig.deeds.length > 6) fig.deeds.splice(0, fig.deeds.length - 6);
       autonomousEvents.push(note);
-      pushWorldNews(state, `Day ${today}: [Histfig] ${note}`);
+      pushWorldNews(state, `Day ${today}: Frontier Dispatch — ${note}`);
       continue;
     }
   }
@@ -6353,7 +6465,7 @@ export function stepDynamicHistfigsDay(state: GameState): {
           fig.deeds.push(`Day ${today}: ${note}`);
           if (fig.deeds.length > 2) fig.deeds.splice(0, fig.deeds.length - 2);
           autonomousEvents.push(note);
-          pushWorldNews(state, `Day ${today}: [Histfig] ${note}`);
+          pushWorldNews(state, `Day ${today}: Frontier Dispatch — ${note}`);
         }
       }
     }
@@ -7524,5 +7636,227 @@ export function recordAutonomousScoutResolution(
 
   return existing;
 }
+
+// ============================================================================
+// Wave 19 (Track 2): Dynamic Faction Frontline Events (<= 6 Bounded Dispatches)
+// ============================================================================
+
+const MAX_WORLD_FRONTLINE_EVENTS = 6;
+const FRONTLINE_EVENT_INTERVAL_DAYS = 4;
+
+export interface StepWorldFrontlineEventsOptions {
+  force?: boolean;
+  kind?: WorldFrontlineEventKind;
+}
+
+export interface StepWorldFrontlineEventsResult {
+  triggered: boolean;
+  worldDay: number;
+  event: WorldFrontlineEvent | null;
+  totalEvents: number;
+  events: WorldFrontlineEvent[];
+}
+
+/**
+ * Pure read-only accessor for active external faction frontline events (zero mutations).
+ */
+export function getWorldFrontlineEvents(state: GameState): WorldFrontlineEvent[] {
+  const s = state as GameStateWithGeopoliticsLegacy17;
+  const list = s.geopoliticsLegacy17?.frontlineEvents;
+  if (!Array.isArray(list)) return [];
+  return list.slice(-MAX_WORLD_FRONTLINE_EVENTS).map((item) => ({
+    ...item,
+    involvedFactions: [...item.involvedFactions],
+  }));
+}
+
+/**
+ * Deterministically simulates distant external faction treaties, regional supply
+ * shortages, and border skirmishes on world-day intervals (bounded <= 6 stored
+ * entries) and publishes crisp 100% English frontier journalism into `state.worldNews`.
+ * Never conjures or deducts player colony resources.
+ */
+export function stepWorldFrontlineEvents(
+  state: GameState,
+  options?: StepWorldFrontlineEventsOptions
+): StepWorldFrontlineEventsResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  ensureDynamicHistfigsAndCorridors(state);
+  if (!Array.isArray(mod.frontlineEvents)) mod.frontlineEvents = [];
+
+  const today = getWorldDay(state);
+  const lastDay = mod.lastFrontlineEventWorldDay;
+  const force = options?.force === true;
+
+  if (!force) {
+    if (today < 2) {
+      return {
+        triggered: false,
+        worldDay: today,
+        event: null,
+        totalEvents: mod.frontlineEvents.length,
+        events: getWorldFrontlineEvents(state),
+      };
+    }
+    if (typeof lastDay === 'number' && Number.isFinite(lastDay)) {
+      if (today <= lastDay || today - lastDay < FRONTLINE_EVENT_INTERVAL_DAYS) {
+        return {
+          triggered: false,
+          worldDay: today,
+          event: null,
+          totalEvents: mod.frontlineEvents.length,
+          events: getWorldFrontlineEvents(state),
+        };
+      }
+    }
+  }
+
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 19001));
+  const rollHash = stableHash32(`${seed}:frontline:${today}:${mod.frontlineEvents.length}`);
+  const allKinds: readonly WorldFrontlineEventKind[] = [
+    'trade_treaty',
+    'regional_shortage',
+    'border_clash',
+  ];
+  const prevKind = mod.frontlineEvents[mod.frontlineEvents.length - 1]?.kind;
+  let kind: WorldFrontlineEventKind =
+    options?.kind ?? allKinds[rollHash % allKinds.length];
+  if (!options?.kind && prevKind && kind === prevKind) {
+    kind = allKinds[(allKinds.indexOf(kind) + 1) % allKinds.length];
+  }
+
+  const factions = state.factions ?? [];
+  const outlander = factions.find((f) => f.kind === 'outlander');
+  const guild = factions.find((f) => f.kind === 'guild');
+  const pirate = factions.find((f) => f.kind === 'pirate');
+  const mech = factions.find((f) => f.kind === 'mech');
+  const echoFaction = factions.find(
+    (f) => f.isEchoColony && f.strength > 0 && !f.name.includes('Abandoned')
+  );
+
+  const outlanderId: FactionId = outlander?.id ?? 'outlander_union';
+  const guildId: FactionId = guild?.id ?? 'starfarer_guild';
+  const pirateId: FactionId = pirate?.id ?? 'bloodclaw_pirates';
+  const mechId: FactionId = mech?.id ?? 'mechanoid_hive';
+
+  const outlanderName = resolveFactionDisplayName(state, outlanderId);
+  const guildName = resolveFactionDisplayName(state, guildId);
+  const pirateName = resolveFactionDisplayName(state, pirateId);
+  const mechName = resolveFactionDisplayName(state, mechId);
+
+  const corridors = mod.corridors;
+  const corridor =
+    corridors.length > 0
+      ? corridors[stableHash32(`${seed}:frontline_cor:${today}`) % corridors.length]
+      : undefined;
+  const corridorName = corridor?.name ?? 'Timber Basin Road';
+
+  let headline = '';
+  let impactSummary = '';
+  let involvedFactions: string[] = [];
+
+  if (kind === 'trade_treaty') {
+    const partnerA = echoFaction ? echoFaction.name.replace(/\s*\(Legacy\)$/i, '') : outlanderName;
+    const partnerB = echoFaction ? (rollHash % 2 === 0 ? guildName : outlanderName) : guildName;
+    involvedFactions = [partnerA, partnerB];
+
+    if (corridor) {
+      corridor.safetyScore = clamp(corridor.safetyScore + 3, 0, 100);
+      corridor.crimeIndex = clamp(corridor.crimeIndex - 2, 0, 100);
+      corridor.priceIndexMultiplier = round2(
+        clamp(corridor.priceIndexMultiplier - 0.03, 0.82, 1.45)
+      );
+    }
+    mod.treatyModifiers[guildId] = round2(
+      clamp((mod.treatyModifiers[guildId] ?? 0) - 0.02, -0.12, 0.12)
+    );
+
+    const pactVariants = [
+      `Day ${today}: Frontier Dispatch — ${partnerA} and ${partnerB} signed a caravan escort treaty along ${corridorName}, easing regional trade tariffs.`,
+      `Day ${today}: Frontier Dispatch — ${partnerA} ratified a seasonal grain-and-steel exchange pact with ${partnerB} across ${corridorName}.`,
+      `Day ${today}: Frontier Dispatch — Envoys from ${partnerA} and ${partnerB} opened a joint relay depot on ${corridorName}, steadying frontier freight.`,
+    ];
+    headline = pactVariants[stableHash32(`${seed}:treaty_txt:${today}`) % pactVariants.length];
+    impactSummary = `${corridorName} caravan safety improved and trade tariffs eased.`;
+  } else if (kind === 'regional_shortage') {
+    const affectedName = rollHash % 2 === 0 ? guildName : outlanderName;
+    const shortagePool: ReadonlyArray<{
+      resource: ResourceType;
+      label: string;
+      cause: string;
+    }> = [
+      { resource: 'steel', label: 'steel', cause: 'collapsed iron shafts stalled ridge smelters' },
+      { resource: 'medicine', label: 'medicine', cause: 'a fever wave drained outer clinic stores' },
+      { resource: 'wood', label: 'timber', cause: 'storm blowdowns blocked northern logging tracks' },
+      { resource: 'meal', label: 'preserved rations', cause: 'early frost thinned highland harvests' },
+    ];
+    const picked =
+      shortagePool[stableHash32(`${seed}:shortage_res:${today}`) % shortagePool.length];
+    involvedFactions = [affectedName];
+
+    if (corridor) {
+      corridor.priceIndexMultiplier = round2(
+        clamp(corridor.priceIndexMultiplier + 0.04, 0.82, 1.45)
+      );
+      mod.regionalScarcityOverrides[`${corridor.corridorId}:${picked.resource}`] = 0.76;
+    }
+
+    headline = `Day ${today}: Frontier Dispatch — ${affectedName} outposts along ${corridorName} reported a regional ${picked.label} shortage after ${picked.cause}.`;
+    impactSummary = `${picked.label.charAt(0).toUpperCase()}${picked.label.slice(1)} supply tightened along ${corridorName}.`;
+  } else {
+    // border_clash
+    const defenderName = rollHash % 2 === 0 ? outlanderName : guildName;
+    const aggressorName = rollHash % 3 === 0 ? mechName : pirateName;
+    involvedFactions = [defenderName, aggressorName];
+
+    const defendersHeld = stableHash32(`${seed}:clash_outcome:${today}`) % 2 === 0;
+    if (corridor) {
+      if (defendersHeld) {
+        corridor.safetyScore = clamp(corridor.safetyScore + 2, 0, 100);
+        corridor.crimeIndex = clamp(corridor.crimeIndex - 2, 0, 100);
+      } else {
+        corridor.safetyScore = clamp(corridor.safetyScore - 3, 0, 100);
+        corridor.crimeIndex = clamp(corridor.crimeIndex + 3, 0, 100);
+        corridor.priceIndexMultiplier = round2(
+          clamp(corridor.priceIndexMultiplier + 0.03, 0.82, 1.45)
+        );
+      }
+    }
+
+    headline = defendersHeld
+      ? `Day ${today}: Frontier Dispatch — ${defenderName} patrols repelled ${aggressorName} scouts in a border clash along ${corridorName}, keeping the pass open.`
+      : `Day ${today}: Frontier Dispatch — ${aggressorName} warbands clashed with ${defenderName} escorts along ${corridorName}, forcing convoys onto high-ridge detours.`;
+    impactSummary = defendersHeld
+      ? `${defenderName} held ${corridorName} against ${aggressorName}.`
+      : `Border skirmishes raised escort risk along ${corridorName}.`;
+  }
+
+  const cleanHeadline = sanitizeWorldDispatchText(headline);
+  const event: WorldFrontlineEvent = {
+    id: nextId(mod, 'frontline'),
+    worldDay: today,
+    kind,
+    headline: cleanHeadline,
+    corridorName,
+    involvedFactions,
+    impactSummary: sanitizeWorldDispatchText(impactSummary),
+  };
+
+  mod.frontlineEvents.push(event);
+  if (mod.frontlineEvents.length > MAX_WORLD_FRONTLINE_EVENTS) {
+    mod.frontlineEvents = mod.frontlineEvents.slice(-MAX_WORLD_FRONTLINE_EVENTS);
+  }
+  mod.lastFrontlineEventWorldDay = today;
+  pushWorldNews(state, cleanHeadline);
+
+  return {
+    triggered: true,
+    worldDay: today,
+    event,
+    totalEvents: mod.frontlineEvents.length,
+    events: getWorldFrontlineEvents(state),
+  };
+}
+
 
 

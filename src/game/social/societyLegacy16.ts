@@ -826,6 +826,105 @@ export interface ColonyEdictActionResult {
   modifiers: ColonyEdictModifiers;
 }
 
+// ----------------------------------------------------------------------------
+// 15. Colony Cultural Traditions (Wave 19: Max 2 Adopted, Real Tradeoffs)
+// ----------------------------------------------------------------------------
+
+export type ColonyTraditionId =
+  | 'frontier_hospitality'
+  | 'iron_guild_oath'
+  | 'hearth_storytellers'
+  | 'vigilant_militia';
+
+export const MAX_COLONY_TRADITIONS = 2;
+
+export const COLONY_TRADITION_IDS: readonly ColonyTraditionId[] = [
+  'frontier_hospitality',
+  'iron_guild_oath',
+  'hearth_storytellers',
+  'vigilant_militia',
+] as const;
+
+export interface ColonyTraditionDefinition {
+  id: ColonyTraditionId;
+  label: string;
+  motto: string;
+  unlockRequirement: string;
+  upside: string;
+  tradeoff: string;
+}
+
+export const COLONY_TRADITION_CATALOG: Record<ColonyTraditionId, ColonyTraditionDefinition> = {
+  frontier_hospitality: {
+    id: 'frontier_hospitality',
+    label: 'Frontier Hospitality',
+    motto: 'An extra chair at every hearth.',
+    unlockRequirement: 'Host a colony festival or gathering, or open a Tavern or Hearth Cafe.',
+    upside: '+15% visitor and inn attraction, +4 hearth morale, and +2 bond gain',
+    tradeoff: '+1 extra meal reserve expected per colonist and -4% solo work pace',
+  },
+  iron_guild_oath: {
+    id: 'iron_guild_oath',
+    label: 'Iron Guild Oath',
+    motto: 'Measure twice, temper true.',
+    unlockRequirement: 'Build a Forge, forge or stockpile a weapon, or establish a guild work contract.',
+    upside: '+8% craft quality chance and +6% repair and build durability',
+    tradeoff: '-8% crafting speed and +5% outsider trade markup',
+  },
+  hearth_storytellers: {
+    id: 'hearth_storytellers',
+    label: 'Hearth Storytellers',
+    motto: 'No name is lost while the embers glow.',
+    unlockRequirement: 'Start an apprenticeship, hold two deep conversations, or forge a close bond.',
+    upside: '+15% mentoring speed, +5 hearth stress relief, and +3 bond gain',
+    tradeoff: '-5% raw labor speed during evening tales',
+  },
+  vigilant_militia: {
+    id: 'vigilant_militia',
+    label: 'Vigilant Militia',
+    motto: 'Every hand knows the wall.',
+    unlockRequirement: 'Survive or repel a frontier raid.',
+    upside: '+10% combat readiness, -8% raid surprise, and +4 civic order',
+    tradeoff: '+4 daily watch stress and -10% outsider attraction',
+  },
+};
+
+export interface ColonyTraditionModifiers {
+  activeTraditions: ColonyTraditionId[];
+  visitorAttractionMult: number;
+  hearthMoodBonus: number;
+  bondGainBonus: number;
+  extraMealReservePerColonist: number;
+  craftQualityBonus: number;
+  craftSpeedMult: number;
+  structureDurabilityBonus: number;
+  tradePriceMult: number;
+  mentoringSpeedMult: number;
+  stressReliefBonus: number;
+  workPaceMult: number;
+  combatReadinessMult: number;
+  raidSurpriseReduction: number;
+  civicOrderBonus: number;
+  dailyStressDelta: number;
+}
+
+export interface ColonyTraditionUnlockStatus {
+  id: ColonyTraditionId;
+  unlocked: boolean;
+  adopted: boolean;
+  canAdopt: boolean;
+  reason: string;
+}
+
+export interface AdoptColonyTraditionResult {
+  ok: boolean;
+  reason: string;
+  detail: string;
+  traditionId: ColonyTraditionId;
+  activeTraditions: ColonyTraditionId[];
+  modifiers: ColonyTraditionModifiers;
+}
+
 export interface SocietyLegacy16State {
   version: 1;
   serial: number;
@@ -861,6 +960,7 @@ export interface SocietyLegacy16State {
   behavioralCues: ObservableBehavioralCue[];
   colonyEdicts?: ActiveColonyEdict[];
   lastEdictEffectDay?: number;
+  colonyTraditions?: ColonyTraditionId[];
 }
 
 type GameStateWithSocietyLegacy16 = GameState & {
@@ -4941,6 +5041,352 @@ export function applyDailyColonyEdictEffects(
 }
 
 // ============================================================================
+// Colony Cultural Traditions (Wave 19: Max 2 Adopted, Milestone-Unlocked)
+// ============================================================================
+
+interface CivicPoliticsPeek {
+  festivalHistory?: Array<{ id?: string }>;
+  enterprises?: Array<{ active?: boolean; kind?: string; venueType?: string }>;
+  commitments?: Array<{ status?: string }>;
+  apprenticeships?: Array<{ id?: string }>;
+}
+
+export function isValidColonyTraditionId(value: unknown): value is ColonyTraditionId {
+  return (
+    value === 'frontier_hospitality' ||
+    value === 'iron_guild_oath' ||
+    value === 'hearth_storytellers' ||
+    value === 'vigilant_militia'
+  );
+}
+
+function hasBuiltStructureType(state: GameState, targets: readonly string[]): boolean {
+  if (!Array.isArray(state.tiles)) return false;
+  for (let y = 0; y < state.tiles.length; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < row.length; x++) {
+      const st = row[x]?.structure?.type;
+      if (st && targets.includes(st)) return true;
+    }
+  }
+  return false;
+}
+
+function roundModifier(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Pure read-only accessor for active Colony Cultural Traditions.
+ * Never allocates societyLegacy16 on pristine states; enforces unique valid IDs <= 2.
+ */
+export function getActiveColonyTraditions(state: GameState): ColonyTraditionId[] {
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || !Array.isArray(raw.colonyTraditions) || raw.colonyTraditions.length === 0) {
+    return [];
+  }
+  const seen = new Set<ColonyTraditionId>();
+  const valid: ColonyTraditionId[] = [];
+  for (const id of raw.colonyTraditions) {
+    if (isValidColonyTraditionId(id) && !seen.has(id)) {
+      seen.add(id);
+      valid.push(id);
+      if (valid.length >= MAX_COLONY_TRADITIONS) break;
+    }
+  }
+  return valid;
+}
+
+/**
+ * Evaluates whether a Colony Cultural Tradition's milestone unlock condition is satisfied.
+ * Pure read-only: never allocates or mutates state.
+ */
+export function checkColonyTraditionUnlock(
+  state: GameState,
+  id: ColonyTraditionId
+): ColonyTraditionUnlockStatus {
+  const active = getActiveColonyTraditions(state);
+  const adopted = active.includes(id);
+  const hasCapacity = active.length < MAX_COLONY_TRADITIONS;
+
+  if (!isValidColonyTraditionId(id)) {
+    return {
+      id,
+      unlocked: false,
+      adopted: false,
+      canAdopt: false,
+      reason: 'Unknown tradition.',
+    };
+  }
+
+  const society = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  const civic = (state as GameState & { civicPolitics16?: CivicPoliticsPeek }).civicPolitics16;
+  const livingColony = Array.isArray(state.pawns)
+    ? state.pawns.filter((p) => p.faction === 'colony' && !p.dead)
+    : [];
+
+  let unlocked = false;
+  let reason = COLONY_TRADITION_CATALOG[id].unlockRequirement;
+
+  if (id === 'frontier_hospitality') {
+    const hasFestival = Array.isArray(civic?.festivalHistory) && civic.festivalHistory.length > 0;
+    const hasGathering = Array.isArray(society?.gatherings) && society.gatherings.length > 0;
+    const hasEnterprise =
+      Array.isArray(civic?.enterprises) &&
+      civic.enterprises.some(
+        (e) => e?.active && (e.kind === 'tavern' || e.venueType === 'tavern_bar' || e.venueType === 'hearth_cafe')
+      );
+    const hasVenue = hasBuiltStructureType(state, ['tavern_bar', 'hearth_cafe']);
+    unlocked = hasFestival || hasGathering || hasEnterprise || hasVenue;
+    reason = hasFestival
+      ? 'Unlocked by hosting a colony festival.'
+      : hasEnterprise || hasVenue
+        ? 'Unlocked by establishing a Tavern or Hearth Cafe.'
+        : hasGathering
+          ? 'Unlocked by hosting a civic gathering.'
+          : COLONY_TRADITION_CATALOG[id].unlockRequirement;
+  } else if (id === 'iron_guild_oath') {
+    const hasForge = hasBuiltStructureType(state, ['forge']);
+    const hasForgedWeapon = Array.isArray(state.weaponOrders?.fits) && state.weaponOrders.fits.length >= 1;
+    const hasWorkContract = Array.isArray(society?.workContracts) && society.workContracts.length > 0;
+    const hasCompletedCommitment =
+      Array.isArray(civic?.commitments) && civic.commitments.some((c) => c?.status === 'completed');
+    const hasMasterwork = livingColony.some((p) => p.memories?.some((m) => m.kind === 'masterwork'));
+    unlocked = hasForge || hasForgedWeapon || hasWorkContract || hasCompletedCommitment || hasMasterwork;
+    reason = hasForge
+      ? 'Unlocked by building a colony Forge.'
+      : hasForgedWeapon
+        ? 'Unlocked by forging fitted colony arms.'
+        : hasWorkContract || hasCompletedCommitment
+          ? 'Unlocked by completing guild work commitments.'
+          : hasMasterwork
+            ? 'Unlocked by crafting a colony masterwork.'
+            : COLONY_TRADITION_CATALOG[id].unlockRequirement;
+  } else if (id === 'hearth_storytellers') {
+    const hasApprenticeship = Array.isArray(civic?.apprenticeships) && civic.apprenticeships.length > 0;
+    const hasConversations = Array.isArray(society?.conversations) && society.conversations.length >= 2;
+    const hasMentoredMemory = livingColony.some((p) =>
+      p.memories?.some((m) => m.kind === 'mentored' || m.kind === 'wedding')
+    );
+    let hasCloseBond = false;
+    if (state.relationships && livingColony.length >= 2) {
+      const livingIds = new Set(livingColony.map((p) => p.id));
+      outer: for (const [aId, map] of Object.entries(state.relationships)) {
+        if (!livingIds.has(aId) || !map) continue;
+        for (const [bId, edge] of Object.entries(map)) {
+          if (!livingIds.has(bId) || aId === bId || !edge) continue;
+          if (edge.opinion >= 35 || edge.status === 'spouse' || edge.status === 'lover') {
+            hasCloseBond = true;
+            break outer;
+          }
+        }
+      }
+    }
+    unlocked = hasApprenticeship || hasConversations || hasMentoredMemory || hasCloseBond;
+    reason = hasApprenticeship
+      ? 'Unlocked by establishing a colony apprenticeship.'
+      : hasConversations
+        ? 'Unlocked through deep hearthside conversations.'
+        : hasMentoredMemory || hasCloseBond
+          ? 'Unlocked through lasting bonds and mentorship.'
+          : COLONY_TRADITION_CATALOG[id].unlockRequirement;
+  } else if (id === 'vigilant_militia') {
+    const raidsSurvived = Math.max(0, Math.floor(state.raidsDefeated ?? 0));
+    const raidersDefeated = Math.max(0, Math.floor(state.stats?.raidersDefeated ?? 0));
+    const hasRaidMemory = livingColony.some((p) =>
+      p.memories?.some((m) => m.kind === 'raid_survived' || m.kind === 'fought_together')
+    );
+    unlocked = raidsSurvived >= 1 || raidersDefeated >= 1 || hasRaidMemory;
+    reason = unlocked
+      ? 'Unlocked by defending the colony against raiders.'
+      : COLONY_TRADITION_CATALOG[id].unlockRequirement;
+  }
+
+  return {
+    id,
+    unlocked: unlocked || adopted,
+    adopted,
+    canAdopt: unlocked && !adopted && hasCapacity,
+    reason: adopted ? 'Adopted as an active colony tradition.' : reason,
+  };
+}
+
+/** Pure read-only status list for all four Colony Cultural Traditions. */
+export function getAllColonyTraditionStatuses(state: GameState): ColonyTraditionUnlockStatus[] {
+  return COLONY_TRADITION_IDS.map((id) => checkColonyTraditionUnlock(state, id));
+}
+
+/**
+ * Pure read-only combined upside and tradeoff modifiers for active Colony Cultural Traditions.
+ * Never allocates societyLegacy16 on pristine states.
+ */
+export function getColonyTraditionModifiers(state: GameState): ColonyTraditionModifiers {
+  const active = getActiveColonyTraditions(state);
+  const has = (id: ColonyTraditionId): boolean => active.includes(id);
+
+  let visitorAttractionMult = 1.0;
+  let hearthMoodBonus = 0;
+  let bondGainBonus = 0;
+  let extraMealReservePerColonist = 0;
+  let craftQualityBonus = 0;
+  let craftSpeedMult = 1.0;
+  let structureDurabilityBonus = 0;
+  let tradePriceMult = 1.0;
+  let mentoringSpeedMult = 1.0;
+  let stressReliefBonus = 0;
+  let workPaceMult = 1.0;
+  let combatReadinessMult = 1.0;
+  let raidSurpriseReduction = 0;
+  let civicOrderBonus = 0;
+  let dailyStressDelta = 0;
+
+  if (has('frontier_hospitality')) {
+    visitorAttractionMult *= 1.15;
+    hearthMoodBonus += 4;
+    bondGainBonus += 2;
+    extraMealReservePerColonist += 1;
+    workPaceMult *= 0.96;
+  }
+  if (has('iron_guild_oath')) {
+    craftQualityBonus += 0.08;
+    craftSpeedMult *= 0.92;
+    structureDurabilityBonus += 0.06;
+    tradePriceMult *= 1.05;
+  }
+  if (has('hearth_storytellers')) {
+    mentoringSpeedMult *= 1.15;
+    stressReliefBonus += 5;
+    bondGainBonus += 3;
+    workPaceMult *= 0.95;
+  }
+  if (has('vigilant_militia')) {
+    combatReadinessMult *= 1.1;
+    raidSurpriseReduction += 0.08;
+    civicOrderBonus += 4;
+    dailyStressDelta += 4;
+    visitorAttractionMult *= 0.9;
+  }
+
+  return {
+    activeTraditions: active,
+    visitorAttractionMult: roundModifier(visitorAttractionMult),
+    hearthMoodBonus,
+    bondGainBonus,
+    extraMealReservePerColonist,
+    craftQualityBonus: roundModifier(craftQualityBonus),
+    craftSpeedMult: roundModifier(craftSpeedMult),
+    structureDurabilityBonus: roundModifier(structureDurabilityBonus),
+    tradePriceMult: roundModifier(tradePriceMult),
+    mentoringSpeedMult: roundModifier(mentoringSpeedMult),
+    stressReliefBonus,
+    workPaceMult: roundModifier(workPaceMult),
+    combatReadinessMult: roundModifier(combatReadinessMult),
+    raidSurpriseReduction: roundModifier(raidSurpriseReduction),
+    civicOrderBonus,
+    dailyStressDelta,
+  };
+}
+
+/**
+ * Adopts an unlocked Colony Cultural Tradition (strictly bounded to max 2 per colony).
+ */
+export function adoptColonyTradition(
+  state: GameState,
+  id: ColonyTraditionId
+): AdoptColonyTraditionResult {
+  if (!isValidColonyTraditionId(id)) {
+    const mods = getColonyTraditionModifiers(state);
+    return {
+      ok: false,
+      reason: 'invalid_tradition',
+      detail: 'Unknown colony tradition.',
+      traditionId: id,
+      activeTraditions: mods.activeTraditions,
+      modifiers: mods,
+    };
+  }
+
+  const active = getActiveColonyTraditions(state);
+  if (active.includes(id)) {
+    const mods = getColonyTraditionModifiers(state);
+    return {
+      ok: false,
+      reason: 'already_adopted',
+      detail: `${COLONY_TRADITION_CATALOG[id].label} is already adopted by this colony.`,
+      traditionId: id,
+      activeTraditions: mods.activeTraditions,
+      modifiers: mods,
+    };
+  }
+
+  if (active.length >= MAX_COLONY_TRADITIONS) {
+    const mods = getColonyTraditionModifiers(state);
+    return {
+      ok: false,
+      reason: 'max_traditions_reached',
+      detail: `Colonies may uphold at most ${MAX_COLONY_TRADITIONS} cultural traditions.`,
+      traditionId: id,
+      activeTraditions: mods.activeTraditions,
+      modifiers: mods,
+    };
+  }
+
+  const unlock = checkColonyTraditionUnlock(state, id);
+  if (!unlock.unlocked) {
+    const mods = getColonyTraditionModifiers(state);
+    return {
+      ok: false,
+      reason: 'milestone_not_met',
+      detail: unlock.reason,
+      traditionId: id,
+      activeTraditions: mods.activeTraditions,
+      modifiers: mods,
+    };
+  }
+
+  const store = getSocietyLegacy16State(state);
+  const nextList = [...active, id].slice(0, MAX_COLONY_TRADITIONS);
+  store.colonyTraditions = nextList;
+
+  const def = COLONY_TRADITION_CATALOG[id];
+  if (!store.localCulture.blendedTraditions.includes(def.label)) {
+    store.localCulture.blendedTraditions.push(def.label);
+    if (store.localCulture.blendedTraditions.length > 12) {
+      store.localCulture.blendedTraditions.splice(0, store.localCulture.blendedTraditions.length - 12);
+    }
+  }
+  store.localCulture.cohesionScore = clamp(store.localCulture.cohesionScore + 4, 0, 100);
+  recordHistory(
+    store,
+    state.day,
+    'tradition',
+    `Adopted ${def.label} (${def.upside}; tradeoff: ${def.tradeoff}).`
+  );
+
+  const speaker = state.pawns.find((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (speaker) {
+    announce(state, {
+      actor: speaker,
+      category: 'house',
+      title: `Tradition Adopted: ${def.label}`,
+      text: `${def.label} now shapes colony life: "${def.motto}" Benefit: ${def.upside}. Tradeoff: ${def.tradeoff}.`,
+      plan: `tradition_adopt_${id}_${state.day}`,
+    });
+  }
+
+  const mods = getColonyTraditionModifiers(state);
+  return {
+    ok: true,
+    reason: `Adopted ${def.label}.`,
+    detail: `${def.label} is now part of colony culture.`,
+    traditionId: id,
+    activeTraditions: mods.activeTraditions,
+    modifiers: mods,
+  };
+}
+
+// ============================================================================
 // Compact Save / Reload Serialization (Corrupt-Payload Safe)
 // ============================================================================
 
@@ -5322,6 +5768,20 @@ export function deserializeSocietyLegacy16(raw: unknown): SocietyLegacy16State {
   }
   if (typeof parsed.lastEdictEffectDay === 'number' && Number.isFinite(parsed.lastEdictEffectDay)) {
     fresh.lastEdictEffectDay = Math.max(1, Math.round(safeNum(parsed.lastEdictEffectDay, 1, 1, 100000)));
+  }
+  if (Array.isArray(parsed.colonyTraditions)) {
+    const seen = new Set<ColonyTraditionId>();
+    const clean: ColonyTraditionId[] = [];
+    for (const item of parsed.colonyTraditions) {
+      if (isValidColonyTraditionId(item) && !seen.has(item)) {
+        seen.add(item);
+        clean.push(item);
+        if (clean.length >= MAX_COLONY_TRADITIONS) break;
+      }
+    }
+    if (clean.length > 0) {
+      fresh.colonyTraditions = clean;
+    }
   }
 
   return fresh;

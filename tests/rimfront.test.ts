@@ -138,6 +138,10 @@ import { runWave18MarketContractsUiTests } from './wave18MarketContractsUi.test'
 import { runWave18LlmMarketTraderTests } from './wave18LlmMarketTrader.test';
 import { runWave18AutopilotTradeTownTests } from './wave18AutopilotTradeTown.test';
 import { runWave18RaiderParleyUiTests } from './wave18RaiderParleyUi.test';
+import { runWave19LivingCultureTests } from './wave19LivingCulture.test';
+import { runWave19FrontierRelicsTests } from './wave19FrontierRelics.test';
+import { runWave19LivingSquareVisualsTests } from './wave19LivingSquareVisuals.test';
+import { runWave19QaMicroPolishTests } from './wave19QaMicroPolish.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5856,6 +5860,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 186 (Wave 18 Leader LLM Market & Artisan Contract Governance — Read-Only Market Context, Strict fulfill_contract Parser & Atomic Execution)',fn:async()=>{const r=await runWave18LlmMarketTraderTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 187 (Wave 18 Living Commercial Frontier Town — Autopilot Surplus Guild Contracts, Safe Buffers & Paid Artisan Workshop Priority)',fn:async()=>{const r=await runWave18AutopilotTradeTownTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 188 (Wave 18 Raider Commander Tactical Parley Modal & WatchBar Trade Pulse — Force Comparison, Tribute Clarity & Day-1 Leader Pill)',fn:async()=>{const r=await runWave18RaiderParleyUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 189 (Wave 19 Colony Cultural Traditions & Public Hearth Assemblies — Max-2 Milestone Traditions, 3 Dispute Rulings & Zero-Sum Restitution)',fn:async()=>{const r=await runWave19LivingCultureTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 190 (Wave 19 Discoverable 1-of-1 Frontier Relics & Dynamic Frontline Events — Vault Relics, Paid Installation & Clean Frontier Journalism)',fn:async()=>{const r=await runWave19FrontierRelicsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 191 (Wave 19 2.5D Living Town Square — Dynamic Chimney Smoke, Dusk Embers, Market Stall Canopies, Relic Pedestals & Twilight Lanterns)',fn:async()=>{const r=await runWave19LivingSquareVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 192 (Wave 19 Live Mobile QA Micro-Polish — Zero 844x390 Undo/Storylet Overlap, PhoneBrain Unlimited Fit, Clean Drama Copy & Echo Wrap)',fn:async()=>{const r=await runWave19QaMicroPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

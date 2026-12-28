@@ -16,12 +16,21 @@ import {
   setSpeechBubble,
 } from './social';
 import {
+  COLONY_TRADITION_CATALOG,
+  MAX_COLONY_TRADITIONS,
   applyDailyColonyEdictEffects,
+  getActiveColonyTraditions,
   getActiveEdictModifiers,
+  getAllColonyTraditionStatuses,
+  getColonyTraditionModifiers,
   getSocietyLegacy16State,
+  isValidColonyTraditionId,
   recordInterHouseholdContact,
   registerHousehold,
   type ColonyEdictId,
+  type ColonyTraditionId,
+  type ColonyTraditionModifiers,
+  type SocietyLegacy16State,
 } from './societyLegacy16';
 
 // ============================================================================
@@ -588,6 +597,129 @@ export interface OrganicEnterpriseStepResult {
 }
 
 // ----------------------------------------------------------------------------
+// 5D. Public Hearth Assemblies & Rumor/Debt Dispute Hearings (Wave 19)
+// ----------------------------------------------------------------------------
+
+export type PublicHearingRuling =
+  | 'forgive_and_reconcile'
+  | 'fine_and_restitution'
+  | 'public_censure';
+
+export type PublicHearingDisputeKind = 'debt_dispute' | 'rumor_dispute' | 'camp_tension';
+
+export const PUBLIC_HEARING_COOLDOWN_DAYS = 4;
+export const MAX_HEARING_HISTORY = 6;
+export const DEFAULT_CIVIC_AUTHORITY = 60;
+
+export interface PublicHearingCase {
+  disputeKind: PublicHearingDisputeKind;
+  subjectPawnId: string;
+  subjectName: string;
+  counterpartyPawnId?: string;
+  counterpartyName?: string;
+  venueLabel: string;
+  headline: string;
+  detail: string;
+  suggestedFineSilver: number;
+  sourceDebtId?: string;
+  sourceClaimId?: string;
+  sourceDisputeId?: string;
+  sourceRetaliationId?: string;
+}
+
+export interface PublicHearingRecord {
+  id: string;
+  day: number;
+  ruling: PublicHearingRuling;
+  disputeKind: PublicHearingDisputeKind;
+  subjectPawnId: string;
+  subjectName: string;
+  counterpartyPawnId?: string;
+  counterpartyName?: string;
+  venueLabel: string;
+  silverTransferred: number;
+  civicAuthorityDelta: number;
+  civicAuthorityAfter: number;
+  opinionDelta: number;
+  stressDelta: number;
+  witnessCount: number;
+  narrative: string;
+}
+
+export interface ConvenePublicHearingResult {
+  ok: boolean;
+  reason: string;
+  cooldownRemainingDays: number;
+  hearing?: PublicHearingRecord;
+  civicAuthority: number;
+}
+
+export interface CulturalTraditionsAndHearingsStepResult {
+  skipped: boolean;
+  reason: string;
+  activeTraditions: ColonyTraditionId[];
+  readyTraditions: ColonyTraditionId[];
+  newlyUnlockedTraditions: ColonyTraditionId[];
+  hearingOpportunity: PublicHearingCase | null;
+  hearingReady: boolean;
+  cooldownRemainingDays: number;
+  announcementsEmitted: number;
+}
+
+export interface ColonyTraditionSummaryItem {
+  id: ColonyTraditionId;
+  label: string;
+  motto: string;
+  adopted: boolean;
+  unlocked: boolean;
+  canAdopt: boolean;
+  statusLabel: string;
+  unlockRequirement: string;
+  unlockDetail: string;
+  upside: string;
+  tradeoff: string;
+}
+
+export interface CultureAndHearingsSummary {
+  day: number;
+  activeTraditions: ColonyTraditionId[];
+  activeTraditionLabels: string[];
+  maxTraditions: number;
+  traditionSlotsRemaining: number;
+  readyToAdoptCount: number;
+  traditions: ColonyTraditionSummaryItem[];
+  modifiers: ColonyTraditionModifiers;
+  civicAuthority: number;
+  effectiveCivicAuthority: number;
+  hearingReady: boolean;
+  hearingCooldownRemainingDays: number;
+  pendingHearing: {
+    disputeKind: PublicHearingDisputeKind;
+    disputeLabel: string;
+    subjectPawnId: string;
+    subjectName: string;
+    counterpartyPawnId?: string;
+    counterpartyName?: string;
+    venueLabel: string;
+    headline: string;
+    detail: string;
+    suggestedFineSilver: number;
+  } | null;
+  recentHearings: Array<{
+    day: number;
+    ruling: PublicHearingRuling;
+    rulingLabel: string;
+    subjectName: string;
+    counterpartyName?: string;
+    venueLabel: string;
+    silverTransferred: number;
+    civicAuthorityDelta: number;
+    narrative: string;
+  }>;
+  briefing: string;
+}
+
+// ----------------------------------------------------------------------------
 // Persistent Root State & Serialization
 // ----------------------------------------------------------------------------
 
@@ -614,6 +746,12 @@ export interface CivicPolitics16State {
   lastFestivalDay?: number;
   lastVictoryToastRaidersDefeated?: number;
   festivalHistory?: ColonyFestivalRecord[];
+  civicAuthority?: number;
+  lastHearingDay?: number;
+  hearingHistory?: PublicHearingRecord[];
+  lastCultureStepDay?: number;
+  readyTraditionNotified?: ColonyTraditionId[];
+  pendingHearingNoticeDay?: number;
 }
 
 type GameStateWithCivicPolitics16 = GameState & {
@@ -2364,10 +2502,13 @@ export function computeColonyReserveFloor(
     state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length
   );
   const edictMods = getActiveEdictModifiers(state);
+  const traditionMods = getColonyTraditionModifiers(state);
   return {
     wood: override?.wood ?? 25,
     raw_food: override?.raw_food ?? livingCount * 4,
-    meal: override?.meal ?? livingCount * (3 + edictMods.extraMealReservePerColonist),
+    meal:
+      override?.meal ??
+      livingCount * (3 + edictMods.extraMealReservePerColonist + traditionMods.extraMealReservePerColonist),
     steel: override?.steel ?? 20,
     medicine: override?.medicine ?? Math.max(4, livingCount),
   };
@@ -3069,10 +3210,12 @@ export function conductApprenticeshipLesson(
   const passion = apprentice.passions?.[bond.skill] ?? 0;
   const skillGap = Math.max(1, mentor.skills[bond.skill] - apprentice.skills[bond.skill]);
 
+  const traditionMods = getColonyTraditionModifiers(state);
   const xpGain = Math.round(
     Math.max(1, hours) *
       22 *
       mentorProfile.teachingMultiplier *
+      traditionMods.mentoringSpeedMult *
       (1 + passion * 0.25) *
       (1 + Math.min(4, skillGap) * 0.1)
   );
@@ -3684,6 +3827,7 @@ export function triggerColonyFestival(
     .filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p))
     .sort((a, b) => a.id.localeCompare(b.id));
   const mods = getActiveEdictModifiers(state);
+  const traditionMods = getColonyTraditionModifiers(state);
   const meta = FESTIVAL_META[kind];
   const store = getCivicPolitics16State(state);
   const recordId = nextId(store, 'fest');
@@ -3691,9 +3835,9 @@ export function triggerColonyFestival(
   // Consume real surplus meals (never free!)
   state.resources.meal = Math.max(0, state.resources.meal - eligibility.mealCost);
 
-  const moodBonus = 10 + mods.festivalMoodBonus;
-  const stressRelief = 22 + mods.festivalStressReliefBonus;
-  const bondGain = 4 + mods.festivalBondGainBonus;
+  const moodBonus = 10 + mods.festivalMoodBonus + traditionMods.hearthMoodBonus;
+  const stressRelief = 22 + mods.festivalStressReliefBonus + traditionMods.stressReliefBonus;
+  const bondGain = 4 + mods.festivalBondGainBonus + traditionMods.bondGainBonus;
 
   let stressReducedTotal = 0;
   for (const pawn of participants) {
@@ -4082,6 +4226,968 @@ export function stepOrganicEnterprisesAndFestivals(
 }
 
 // ============================================================================
+// 5D. Public Hearth Assemblies & Rumor/Debt Dispute Hearings (Wave 19)
+// ============================================================================
+
+const HEARING_RULING_LABELS: Record<PublicHearingRuling, string> = {
+  forgive_and_reconcile: 'Forgive & Reconcile',
+  fine_and_restitution: 'Fine & Restitution',
+  public_censure: 'Public Censure',
+};
+
+const HEARING_DISPUTE_LABELS: Record<PublicHearingDisputeKind, string> = {
+  debt_dispute: 'Unpaid Debt',
+  rumor_dispute: 'Camp Rumor',
+  camp_tension: 'Camp Tension',
+};
+
+function isValidPublicHearingRuling(value: unknown): value is PublicHearingRuling {
+  return (
+    value === 'forgive_and_reconcile' ||
+    value === 'fine_and_restitution' ||
+    value === 'public_censure'
+  );
+}
+
+function isValidPublicHearingDisputeKind(value: unknown): value is PublicHearingDisputeKind {
+  return value === 'debt_dispute' || value === 'rumor_dispute' || value === 'camp_tension';
+}
+
+function peekOpinion(state: GameState, aId: string, bId: string): number {
+  const val = state.relationships?.[aId]?.[bId]?.opinion;
+  return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+}
+
+function peekPawnStress(pawn: Pawn): number {
+  const val = pawn.psych?.stress;
+  return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+}
+
+function peekCivicAuthority(state: GameState): number {
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const val = raw?.civicAuthority;
+  return typeof val === 'number' && Number.isFinite(val) ? clamp(Math.round(val), 0, 100) : DEFAULT_CIVIC_AUTHORITY;
+}
+
+function peekHearingCooldownRemaining(state: GameState): number {
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  if (!raw || typeof raw.lastHearingDay !== 'number' || !Number.isFinite(raw.lastHearingDay)) {
+    return 0;
+  }
+  const day = Math.max(1, Math.floor(state.day || 1));
+  const elapsed = day - Math.floor(raw.lastHearingDay);
+  if (elapsed < 0) return 0;
+  return Math.max(0, PUBLIC_HEARING_COOLDOWN_DAYS - elapsed);
+}
+
+function resolveHearingVenueLabel(state: GameState): string {
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const activeEnt = raw?.enterprises?.find((e) => e?.active && e.name);
+  if (activeEnt) return activeEnt.name;
+
+  const venues = findBuiltSocialVenues(state);
+  if (venues.tavern_bar) return 'Lantern Tavern';
+  if (venues.hearth_cafe) return 'Hearth Cafe';
+
+  if (Array.isArray(state.tiles)) {
+    for (let y = 0; y < state.tiles.length; y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < row.length; x++) {
+        if (row[x]?.structure?.type === 'table') return 'Assembly Hall';
+      }
+    }
+  }
+  return 'Campfire Hearth';
+}
+
+function findPresiderPawn(state: GameState, excludeIds: Set<string>): Pawn | undefined {
+  const living = (state.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && !excludeIds.has(p.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (living.length === 0) return undefined;
+  if (state.mayorId) {
+    const mayor = living.find((p) => p.id === state.mayorId);
+    if (mayor) return mayor;
+  }
+  return living[0];
+}
+
+/**
+ * Pure read-only scanner for the highest-priority active camp debt, rumor, or tension dispute
+ * eligible for a Public Hearth Assembly hearing. Never mutates or allocates state.
+ */
+export function findActivePublicHearingCase(
+  state: GameState,
+  subjectPawnId?: string
+): PublicHearingCase | null {
+  const livingAtCamp = (state.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (livingAtCamp.length < 2) return null;
+
+  const byId = new Map<string, Pawn>();
+  for (const p of livingAtCamp) byId.set(p.id, p);
+
+  if (subjectPawnId && !byId.has(subjectPawnId)) {
+    return null;
+  }
+
+  const venueLabel = resolveHearingVenueLabel(state);
+  const civic = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const society = (state as GameState & { societyLegacy16?: SocietyLegacy16State }).societyLegacy16;
+
+  // Priority 1: Open or defaulted patronage debt at a tavern/enterprise
+  if (Array.isArray(civic?.patronageDebts)) {
+    for (const debt of civic.patronageDebts) {
+      if (!debt || (debt.status !== 'open' && debt.status !== 'defaulted')) continue;
+      if (subjectPawnId && debt.debtorId !== subjectPawnId) continue;
+      const debtor = byId.get(debt.debtorId);
+      if (!debtor) continue;
+      const creditor = byId.get(debt.creditorId);
+      const amount = Math.max(1, wholeNonNeg(debt.amountSilver));
+      return {
+        disputeKind: 'debt_dispute',
+        subjectPawnId: debtor.id,
+        subjectName: debtor.name,
+        counterpartyPawnId: creditor?.id,
+        counterpartyName: creditor?.name,
+        venueLabel,
+        headline: creditor
+          ? `Unpaid Tab: ${debtor.name} owes ${creditor.name} ${amount} silver`
+          : `Unpaid Tab: ${debtor.name} owes ${amount} silver`,
+        detail: creditor
+          ? `${debtor.name} has an unsettled ${amount}-silver tab with ${creditor.name} awaiting a hearth ruling.`
+          : `${debtor.name} carries an unsettled ${amount}-silver tab awaiting a hearth ruling.`,
+        suggestedFineSilver: Math.max(2, Math.min(20, amount)),
+        sourceDebtId: debt.id,
+      };
+    }
+  }
+
+  // Priority 2: Active negative rumor / opinion claim
+  if (Array.isArray(society?.opinionClaims)) {
+    for (const claim of society.opinionClaims) {
+      if (!claim || (claim.status !== 'active' && claim.status !== 'contested')) continue;
+      if (typeof claim.valence !== 'number' || claim.valence >= 0) continue;
+      const originPawn = byId.get(claim.originActorId);
+      const targetPawn = byId.get(claim.targetId);
+      if (!originPawn && !targetPawn) continue;
+
+      let subject: Pawn | undefined;
+      let counterparty: Pawn | undefined;
+      if (subjectPawnId) {
+        if (originPawn?.id === subjectPawnId) {
+          subject = originPawn;
+          counterparty = targetPawn && targetPawn.id !== subject.id ? targetPawn : undefined;
+        } else if (targetPawn?.id === subjectPawnId) {
+          subject = targetPawn;
+          counterparty = originPawn && originPawn.id !== subject.id ? originPawn : undefined;
+        } else {
+          continue;
+        }
+      } else {
+        subject = originPawn ?? targetPawn;
+        counterparty =
+          subject && targetPawn && targetPawn.id !== subject.id
+            ? targetPawn
+            : subject && originPawn && originPawn.id !== subject.id
+              ? originPawn
+              : undefined;
+      }
+
+      if (!subject) continue;
+      return {
+        disputeKind: 'rumor_dispute',
+        subjectPawnId: subject.id,
+        subjectName: subject.name,
+        counterpartyPawnId: counterparty?.id,
+        counterpartyName: counterparty?.name,
+        venueLabel,
+        headline: counterparty
+          ? `Rumor Dispute: ${subject.name} and ${counterparty.name}`
+          : `Camp Rumor Involving ${subject.name}`,
+        detail: counterparty
+          ? `Bitter gossip between ${subject.name} and ${counterparty.name} is dividing camp spirits.`
+          : `Unsettled camp rumors centered on ${subject.name} need a public hearth answer.`,
+        suggestedFineSilver: 6,
+        sourceClaimId: claim.id,
+      };
+    }
+  }
+
+  // Priority 3: Active betrayal retaliation or unresolved labor dispute
+  if (Array.isArray(civic?.retaliationEvents)) {
+    for (const ret of civic.retaliationEvents) {
+      if (!ret || !ret.active) continue;
+      if (subjectPawnId && ret.offenderId !== subjectPawnId) continue;
+      const offender = byId.get(ret.offenderId);
+      if (!offender) continue;
+      const victim = byId.get(ret.victimId);
+      return {
+        disputeKind: 'camp_tension',
+        subjectPawnId: offender.id,
+        subjectName: offender.name,
+        counterpartyPawnId: victim?.id,
+        counterpartyName: victim?.name,
+        venueLabel,
+        headline: victim
+          ? `Broken Trust: ${offender.name} and ${victim.name}`
+          : `Camp Grievance Against ${offender.name}`,
+        detail: victim
+          ? `${victim.name} demands accountability from ${offender.name} before the whole camp.`
+          : `Colonists call for a hearth ruling to settle grievances involving ${offender.name}.`,
+        suggestedFineSilver: 8,
+        sourceRetaliationId: ret.id,
+      };
+    }
+  }
+
+  if (Array.isArray(society?.laborDisputes)) {
+    for (const disp of society.laborDisputes) {
+      if (!disp || disp.stage === 'resolved') continue;
+      if (subjectPawnId && disp.spokespersonId !== subjectPawnId) continue;
+      const spoke = byId.get(disp.spokespersonId);
+      if (!spoke) continue;
+      const peer = livingAtCamp.find((p) => p.id !== spoke.id);
+      return {
+        disputeKind: 'camp_tension',
+        subjectPawnId: spoke.id,
+        subjectName: spoke.name,
+        counterpartyPawnId: peer?.id,
+        counterpartyName: peer?.name,
+        venueLabel,
+        headline: `Workforce Dispute Led by ${spoke.name}`,
+        detail: `${spoke.name} has brought a heated camp grievance before the hearth assembly.`,
+        suggestedFineSilver: Math.max(4, Math.min(12, wholeNonNeg(disp.requiredSilverCost) || 6)),
+        sourceDisputeId: disp.id,
+      };
+    }
+  }
+
+  // Priority 4: Interpersonal friction (opinion <= -10) or high personal stress/tension
+  let worstPair: { a: Pawn; b: Pawn; opinion: number } | null = null;
+  const candidates = subjectPawnId ? [byId.get(subjectPawnId)!] : livingAtCamp;
+  for (const a of candidates) {
+    for (const b of livingAtCamp) {
+      if (a.id === b.id) continue;
+      const op = Math.min(peekOpinion(state, a.id, b.id), peekOpinion(state, b.id, a.id));
+      if (op <= -10 && (!worstPair || op < worstPair.opinion)) {
+        worstPair = { a, b, opinion: op };
+      }
+    }
+  }
+
+  if (worstPair) {
+    return {
+      disputeKind: 'camp_tension',
+      subjectPawnId: worstPair.a.id,
+      subjectName: worstPair.a.name,
+      counterpartyPawnId: worstPair.b.id,
+      counterpartyName: worstPair.b.name,
+      venueLabel,
+      headline: `Camp Friction: ${worstPair.a.name} and ${worstPair.b.name}`,
+      detail: `Sharp words between ${worstPair.a.name} and ${worstPair.b.name} have soured the mood around camp.`,
+      suggestedFineSilver: 6,
+    };
+  }
+
+  // Elevated stress / low mood / recent negative social memory
+  let stressedSubject: Pawn | null = null;
+  let maxTensionScore = 0;
+  for (const pawn of candidates) {
+    const stress = peekPawnStress(pawn);
+    const hasNegMem = Boolean(
+      pawn.memories?.some(
+        (m) =>
+          m.kind === 'insult' ||
+          m.kind === 'social_fight' ||
+          m.kind === 'betrayal' ||
+          m.kind === 'broken_promise'
+      )
+    );
+    const stressThreshold = subjectPawnId ? 35 : 45;
+    const moodThreshold = subjectPawnId ? 52 : 45;
+    if (stress >= stressThreshold || pawn.mood <= moodThreshold || hasNegMem) {
+      const score = stress + Math.max(0, 60 - pawn.mood) + (hasNegMem ? 20 : 0);
+      if (score > maxTensionScore) {
+        maxTensionScore = score;
+        stressedSubject = pawn;
+      }
+    }
+  }
+
+  if (stressedSubject) {
+    const peer = livingAtCamp
+      .filter((p) => p.id !== stressedSubject!.id)
+      .sort(
+        (a, b) =>
+          peekOpinion(state, stressedSubject!.id, a.id) - peekOpinion(state, stressedSubject!.id, b.id) ||
+          a.id.localeCompare(b.id)
+      )[0];
+    return {
+      disputeKind: 'camp_tension',
+      subjectPawnId: stressedSubject.id,
+      subjectName: stressedSubject.name,
+      counterpartyPawnId: peer?.id,
+      counterpartyName: peer?.name,
+      venueLabel,
+      headline: `Hearth Tension Around ${stressedSubject.name}`,
+      detail: `${stressedSubject.name} has been on edge in camp and needs a clear public settlement.`,
+      suggestedFineSilver: 5,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Convenes a Public Hearth Assembly to resolve an active camp tension, rumor, or debt dispute.
+ * Enforces 4-day cooldown, strict zero-sum silver conservation, bounded history (<= 6), and
+ * crisp 100% English narratives with zero raw internal IDs.
+ */
+export function convenePublicHearing(
+  state: GameState,
+  ruling: PublicHearingRuling,
+  subjectPawnId?: string
+): ConvenePublicHearingResult {
+  const currentAuthority = peekCivicAuthority(state);
+  const cooldownRemaining = peekHearingCooldownRemaining(state);
+
+  if (!isValidPublicHearingRuling(ruling)) {
+    return {
+      ok: false,
+      reason: 'invalid_ruling',
+      cooldownRemainingDays: cooldownRemaining,
+      civicAuthority: currentAuthority,
+    };
+  }
+
+  const livingAtCamp = (state.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (livingAtCamp.length < 2) {
+    return {
+      ok: false,
+      reason: 'insufficient_colonists',
+      cooldownRemainingDays: cooldownRemaining,
+      civicAuthority: currentAuthority,
+    };
+  }
+
+  if (cooldownRemaining > 0) {
+    return {
+      ok: false,
+      reason: 'hearing_cooldown',
+      cooldownRemainingDays: cooldownRemaining,
+      civicAuthority: currentAuthority,
+    };
+  }
+
+  if (subjectPawnId && !livingAtCamp.some((p) => p.id === subjectPawnId)) {
+    return {
+      ok: false,
+      reason: 'invalid_subject',
+      cooldownRemainingDays: 0,
+      civicAuthority: currentAuthority,
+    };
+  }
+
+  const hearingCase = findActivePublicHearingCase(state, subjectPawnId);
+  if (!hearingCase) {
+    return {
+      ok: false,
+      reason: 'no_active_dispute',
+      cooldownRemainingDays: 0,
+      civicAuthority: currentAuthority,
+    };
+  }
+
+  const subject = findPawn(state, hearingCase.subjectPawnId)!;
+  const counterparty = hearingCase.counterpartyPawnId
+    ? findPawn(state, hearingCase.counterpartyPawnId)
+    : undefined;
+  const presider = findPresiderPawn(
+    state,
+    new Set([subject.id, ...(counterparty ? [counterparty.id] : [])])
+  ) ?? counterparty;
+  const witnesses = livingAtCamp.filter((p) => p.id !== subject.id);
+
+  const store = getCivicPolitics16State(state);
+  const society = (state as GameState & { societyLegacy16?: SocietyLegacy16State }).societyLegacy16;
+  const traditionMods = getColonyTraditionModifiers(state);
+  const recordId = nextId(store, 'hear');
+  const prevAuthority = peekCivicAuthority(state);
+
+  let silverTransferred = 0;
+  let civicAuthorityDelta = 0;
+  let opinionDelta = 0;
+  let stressDelta = 0;
+  let narrative = '';
+
+  const linkedDebt = hearingCase.sourceDebtId
+    ? store.patronageDebts.find((d) => d.id === hearingCase.sourceDebtId)
+    : undefined;
+  const linkedEnterprise = linkedDebt
+    ? store.enterprises.find((e) => e.id === linkedDebt.enterpriseId)
+    : undefined;
+  const linkedClaim =
+    hearingCase.sourceClaimId && Array.isArray(society?.opinionClaims)
+      ? society.opinionClaims.find((c) => c.id === hearingCase.sourceClaimId)
+      : undefined;
+  const linkedRetaliation = hearingCase.sourceRetaliationId
+    ? store.retaliationEvents.find((r) => r.id === hearingCase.sourceRetaliationId)
+    : undefined;
+  const linkedLaborDispute =
+    hearingCase.sourceDisputeId && Array.isArray(society?.laborDisputes)
+      ? society.laborDisputes.find((d) => d.id === hearingCase.sourceDisputeId)
+      : undefined;
+
+  if (ruling === 'forgive_and_reconcile') {
+    const opinionGain = 12 + traditionMods.bondGainBonus;
+    const stressRelief = 12 + traditionMods.stressReliefBonus;
+    civicAuthorityDelta = -4;
+    opinionDelta = opinionGain;
+    stressDelta = -stressRelief;
+
+    if (counterparty && counterparty.id !== subject.id) {
+      adjustRelation(state, subject.id, counterparty.id, opinionGain, true);
+      applyPawnStress(state, counterparty, -Math.round(stressRelief * 0.75), 'Hearth reconciliation');
+      upsertThought(
+        counterparty,
+        'hearth_hearing_reconciled',
+        'Reconciled at hearth assembly',
+        4,
+        SECONDS_PER_DAY * 2,
+        state.gameTime
+      );
+      counterparty.mood = clamp(counterparty.mood + 4, 0, 100);
+      addPawnMemory(state, counterparty, {
+        kind: 'reciprocity',
+        eventId: recordId,
+        otherId: subject.id,
+        otherName: subject.name,
+        moodDelta: 4,
+        opinionDelta: opinionGain,
+        summary: `Made peace with ${subject.name} during the hearth hearing at ${hearingCase.venueLabel}.`,
+      });
+    } else if (presider && presider.id !== subject.id) {
+      adjustRelation(state, subject.id, presider.id, opinionGain, true);
+    }
+
+    applyPawnStress(state, subject, -stressRelief, 'Hearth reconciliation');
+    upsertThought(
+      subject,
+      'hearth_hearing_reconciled',
+      'Forgiven at hearth assembly',
+      5,
+      SECONDS_PER_DAY * 2,
+      state.gameTime
+    );
+    subject.mood = clamp(subject.mood + 5, 0, 100);
+    setSpeechBubble(subject, '🤝', state.gameTime, 4.5, 'Let us put this behind us.');
+    addPawnMemory(state, subject, {
+      kind: 'reciprocity',
+      eventId: recordId,
+      otherId: counterparty?.id ?? presider?.id,
+      otherName: counterparty?.name ?? presider?.name,
+      moodDelta: 5,
+      opinionDelta: opinionGain,
+      summary: counterparty
+        ? `Reconciled with ${counterparty.name} at ${hearingCase.venueLabel} on Day ${state.day}.`
+        : `Cleared the air before the colony at ${hearingCase.venueLabel} on Day ${state.day}.`,
+    });
+
+    if (linkedDebt && (linkedDebt.status === 'open' || linkedDebt.status === 'defaulted')) {
+      linkedDebt.status = 'forgiven';
+      linkedDebt.settledDay = state.day;
+      store.enterpriseLedger.push({
+        id: nextId(store, 'enttx'),
+        enterpriseId: linkedDebt.enterpriseId,
+        day: state.day,
+        kind: 'debt_forgiven',
+        actorId: subject.id,
+        otherId: linkedDebt.creditorId,
+        silverAmount: 0,
+        note: `Hearth assembly forgave ${subject.name}'s unpaid tab.`,
+      });
+    }
+    if (linkedClaim) linkedClaim.status = 'refuted';
+    if (linkedRetaliation) linkedRetaliation.active = false;
+    if (linkedLaborDispute) {
+      linkedLaborDispute.severity = Math.max(0, linkedLaborDispute.severity - 25);
+      if (linkedLaborDispute.severity <= 20) {
+        linkedLaborDispute.stage = 'resolved';
+        linkedLaborDispute.resolvedDay = state.day;
+      }
+    }
+
+    narrative = counterparty
+      ? `At ${hearingCase.venueLabel}, the colony chose reconciliation between ${subject.name} and ${counterparty.name}, easing tension at a small cost to discipline.`
+      : `At ${hearingCase.venueLabel}, the colony forgave ${subject.name} and eased camp tension, accepting a slight dip in civic order.`;
+  } else if (ruling === 'fine_and_restitution') {
+    const targetFine = Math.max(2, Math.min(20, hearingCase.suggestedFineSilver));
+    const offenderPurse = getPatronSilver(state, subject.id);
+
+    // STRICT ZERO-SUM SILVER TRANSFER: never mints or destroys silver!
+    if (offenderPurse > 0) {
+      const paid = Math.min(targetFine, offenderPurse);
+      adjustPatronSilver(state, subject.id, -paid);
+      if (linkedEnterprise) {
+        linkedEnterprise.privateSilver += paid;
+        linkedEnterprise.totalRevenueSilver += paid;
+      } else if (counterparty && counterparty.id !== subject.id) {
+        adjustPatronSilver(state, counterparty.id, paid);
+      } else {
+        state.resources.silver = Math.floor(state.resources.silver ?? 0) + paid;
+      }
+      silverTransferred = paid;
+    } else if (
+      (linkedEnterprise || (counterparty && counterparty.id !== subject.id)) &&
+      Math.floor(state.resources.silver ?? 0) > 0
+    ) {
+      // Colony ledger advances restitution directly from treasury to harmed party (zero-sum)
+      const fromTreasury = Math.min(targetFine, Math.floor(state.resources.silver ?? 0));
+      state.resources.silver = Math.floor(state.resources.silver ?? 0) - fromTreasury;
+      if (linkedEnterprise) {
+        linkedEnterprise.privateSilver += fromTreasury;
+        linkedEnterprise.totalRevenueSilver += fromTreasury;
+      } else if (counterparty) {
+        adjustPatronSilver(state, counterparty.id, fromTreasury);
+      }
+      silverTransferred = fromTreasury;
+    } else {
+      silverTransferred = 0;
+    }
+
+    civicAuthorityDelta = 6;
+    opinionDelta = -6;
+    stressDelta = 5;
+
+    if (counterparty && counterparty.id !== subject.id) {
+      adjustRelation(state, subject.id, counterparty.id, -6, false);
+      adjustRelation(state, counterparty.id, presider?.id ?? subject.id, 4, false);
+    } else if (presider && presider.id !== subject.id) {
+      adjustRelation(state, subject.id, presider.id, -6, false);
+    }
+
+    applyPawnStress(state, subject, 5, 'Fined at hearth assembly');
+    upsertThought(
+      subject,
+      'hearth_hearing_fined',
+      'Fined at hearth assembly',
+      -4,
+      SECONDS_PER_DAY * 2,
+      state.gameTime
+    );
+    subject.mood = clamp(subject.mood - 4, 0, 100);
+    setSpeechBubble(subject, '🪙', state.gameTime, 4.5, 'Fine paid. Let it be settled.');
+    addPawnMemory(state, subject, {
+      kind: 'insult',
+      eventId: recordId,
+      otherId: counterparty?.id ?? presider?.id,
+      otherName: counterparty?.name ?? presider?.name,
+      moodDelta: -4,
+      opinionDelta: -6,
+      summary:
+        silverTransferred > 0
+          ? `Ordered to pay ${silverTransferred} silver in restitution at ${hearingCase.venueLabel} on Day ${state.day}.`
+          : `Ordered to make restitution at ${hearingCase.venueLabel} on Day ${state.day}.`,
+    });
+
+    if (linkedDebt && (linkedDebt.status === 'open' || linkedDebt.status === 'defaulted')) {
+      if (silverTransferred >= linkedDebt.amountSilver) {
+        linkedDebt.status = 'settled';
+        linkedDebt.settledDay = state.day;
+      } else if (silverTransferred > 0) {
+        linkedDebt.amountSilver = Math.max(1, linkedDebt.amountSilver - silverTransferred);
+      }
+      store.enterpriseLedger.push({
+        id: nextId(store, 'enttx'),
+        enterpriseId: linkedDebt.enterpriseId,
+        day: state.day,
+        kind: 'debt_settled',
+        actorId: subject.id,
+        otherId: linkedDebt.creditorId,
+        silverAmount: silverTransferred,
+        note: `Hearth restitution transferred ${silverTransferred} silver for ${subject.name}'s tab.`,
+      });
+    }
+    if (linkedClaim) linkedClaim.status = 'refuted';
+    if (linkedRetaliation) linkedRetaliation.active = false;
+    if (linkedLaborDispute) {
+      linkedLaborDispute.stage = 'resolved';
+      linkedLaborDispute.resolvedDay = state.day;
+    }
+
+    narrative =
+      silverTransferred > 0
+        ? counterparty
+          ? `At ${hearingCase.venueLabel}, ${subject.name} was ordered to settle ${silverTransferred} silver in restitution for ${counterparty.name}, restoring civic order.`
+          : `At ${hearingCase.venueLabel}, ${subject.name} paid ${silverTransferred} silver into the colony ledger in restitution, restoring civic order.`
+        : `At ${hearingCase.venueLabel}, ${subject.name} was bound to restitution service with no silver available to transfer, restoring civic order.`;
+  } else {
+    // public_censure
+    civicAuthorityDelta = 8;
+    opinionDelta = -10;
+    stressDelta = 10;
+
+    if (presider && presider.id !== subject.id) {
+      adjustRelation(state, subject.id, presider.id, -10, false);
+    }
+    if (counterparty && counterparty.id !== subject.id) {
+      adjustRelation(state, subject.id, counterparty.id, -8, false);
+    }
+
+    for (const witness of witnesses.slice(0, 8)) {
+      if (presider && witness.id !== presider.id) {
+        adjustRelation(state, witness.id, presider.id, 5, false);
+      }
+      adjustRelation(state, witness.id, subject.id, -4, false);
+      upsertThought(
+        witness,
+        'hearth_hearing_order_upheld',
+        'Order upheld at hearth assembly',
+        2,
+        SECONDS_PER_DAY * 2,
+        state.gameTime
+      );
+      witness.mood = clamp(witness.mood + 2, 0, 100);
+      if (society?.profiles?.[witness.id]) {
+        society.profiles[witness.id].loyaltyToLeader = clamp(
+          society.profiles[witness.id].loyaltyToLeader + 4,
+          -100,
+          100
+        );
+      }
+    }
+
+    if (society) {
+      society.justiceReputation = clamp(society.justiceReputation + 3, 0, 100);
+      for (const hh of Object.values(society.households)) {
+        if (!hh.memberIds.includes(subject.id)) {
+          hh.trustInLeadership = clamp(hh.trustInLeadership + 4, -100, 100);
+        }
+      }
+    }
+
+    applyPawnStress(state, subject, 10, 'Public censure at hearth assembly');
+    upsertThought(
+      subject,
+      'hearth_hearing_censured',
+      'Publicly censured at hearth assembly',
+      -8,
+      SECONDS_PER_DAY * 2,
+      state.gameTime
+    );
+    subject.mood = clamp(subject.mood - 8, 0, 100);
+    setSpeechBubble(subject, '😣', state.gameTime, 5.0, 'You did not have to shame me in public.');
+    addPawnMemory(state, subject, {
+      kind: 'insult',
+      eventId: recordId,
+      otherId: presider?.id ?? counterparty?.id,
+      otherName: presider?.name ?? counterparty?.name,
+      moodDelta: -8,
+      opinionDelta: -10,
+      summary: `Publicly censured before ${witnesses.length} colonists at ${hearingCase.venueLabel} on Day ${state.day}.`,
+    });
+
+    if (linkedClaim) linkedClaim.status = 'refuted';
+    if (linkedRetaliation) linkedRetaliation.active = false;
+    if (linkedLaborDispute) {
+      linkedLaborDispute.stage = 'resolved';
+      linkedLaborDispute.resolvedDay = state.day;
+    }
+
+    narrative = `At ${hearingCase.venueLabel}, the assembly issued a public censure against ${subject.name}, strengthening leadership trust among ${witnesses.length} witnesses while leaving ${subject.name} stung.`;
+  }
+
+  const civicAuthorityAfter = clamp(prevAuthority + civicAuthorityDelta, 0, 100);
+  store.civicAuthority = civicAuthorityAfter;
+  store.lastHearingDay = state.day;
+
+  const record: PublicHearingRecord = {
+    id: recordId,
+    day: state.day,
+    ruling,
+    disputeKind: hearingCase.disputeKind,
+    subjectPawnId: subject.id,
+    subjectName: subject.name,
+    ...(counterparty ? { counterpartyPawnId: counterparty.id, counterpartyName: counterparty.name } : {}),
+    venueLabel: hearingCase.venueLabel,
+    silverTransferred,
+    civicAuthorityDelta,
+    civicAuthorityAfter,
+    opinionDelta,
+    stressDelta,
+    witnessCount: witnesses.length,
+    narrative,
+  };
+
+  if (!Array.isArray(store.hearingHistory)) store.hearingHistory = [];
+  store.hearingHistory.push(record);
+  if (store.hearingHistory.length > MAX_HEARING_HISTORY) {
+    store.hearingHistory.splice(0, store.hearingHistory.length - MAX_HEARING_HISTORY);
+  }
+  if (store.enterpriseLedger.length > 48) {
+    store.enterpriseLedger.splice(0, store.enterpriseLedger.length - 48);
+  }
+
+  const announcer = presider ?? subject;
+  announce(state, {
+    actor: announcer,
+    category: 'house',
+    title: `Hearth Hearing: ${HEARING_RULING_LABELS[ruling]}`,
+    text: narrative,
+    plan: recordId,
+  });
+
+  return {
+    ok: true,
+    reason: `${HEARING_RULING_LABELS[ruling]} ruling recorded.`,
+    cooldownRemainingDays: PUBLIC_HEARING_COOLDOWN_DAYS,
+    hearing: record,
+    civicAuthority: civicAuthorityAfter,
+  };
+}
+
+/**
+ * Daily helper that organically checks Colony Cultural Tradition milestone readiness,
+ * applies ongoing tradition tradeoffs once per day, and surfaces hearth hearing opportunities
+ * without bloating saves on quiet colonies.
+ */
+export function stepCulturalTraditionsAndHearings(
+  state: GameState,
+  options?: { force?: boolean }
+): CulturalTraditionsAndHearingsStepResult {
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const activeTraditions = getActiveColonyTraditions(state);
+  const statuses = getAllColonyTraditionStatuses(state);
+  const readyTraditions = statuses.filter((s) => s.canAdopt).map((s) => s.id);
+  const hearingOpportunity = findActivePublicHearingCase(state);
+  const cooldownRemainingDays = peekHearingCooldownRemaining(state);
+  const hearingReady = Boolean(hearingOpportunity && cooldownRemainingDays === 0);
+
+  if (!options?.force && raw?.lastCultureStepDay === state.day) {
+    return {
+      skipped: true,
+      reason: 'already_stepped_today',
+      activeTraditions,
+      readyTraditions,
+      newlyUnlockedTraditions: [],
+      hearingOpportunity,
+      hearingReady,
+      cooldownRemainingDays,
+      announcementsEmitted: 0,
+    };
+  }
+
+  const traditionMods = getColonyTraditionModifiers(state);
+  const notifiedSet = new Set<ColonyTraditionId>(
+    Array.isArray(raw?.readyTraditionNotified) ? raw.readyTraditionNotified : []
+  );
+  const newlyUnlockedTraditions = readyTraditions.filter((id) => !notifiedSet.has(id));
+  const shouldEmitHearingNotice =
+    hearingReady &&
+    (raw?.pendingHearingNoticeDay === undefined || state.day - raw.pendingHearingNoticeDay >= 3);
+  const hasDailyTraditionStress = traditionMods.dailyStressDelta > 0;
+
+  // Avoid allocating civicPolitics16 on calm early colonies with nothing to record or notify
+  if (
+    !raw &&
+    newlyUnlockedTraditions.length === 0 &&
+    !shouldEmitHearingNotice &&
+    !hasDailyTraditionStress
+  ) {
+    return {
+      skipped: false,
+      reason: 'calm_no_alloc',
+      activeTraditions,
+      readyTraditions,
+      newlyUnlockedTraditions: [],
+      hearingOpportunity,
+      hearingReady,
+      cooldownRemainingDays,
+      announcementsEmitted: 0,
+    };
+  }
+
+  const store = getCivicPolitics16State(state);
+  store.lastCultureStepDay = state.day;
+
+  let announcementsEmitted = 0;
+  const speaker = state.pawns.find((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+
+  // Surface newly unlocked traditions (bounded notification ledger <= 4)
+  if (newlyUnlockedTraditions.length > 0) {
+    const nextNotified = Array.from(new Set([...notifiedSet, ...newlyUnlockedTraditions])).slice(0, 4);
+    store.readyTraditionNotified = nextNotified;
+    if (speaker) {
+      const labels = newlyUnlockedTraditions.map((id) => COLONY_TRADITION_CATALOG[id].label);
+      announce(state, {
+        actor: speaker,
+        category: 'house',
+        title:
+          labels.length === 1
+            ? `Cultural Tradition Ready: ${labels[0]}`
+            : `Cultural Traditions Ready (${labels.length})`,
+        text: `${labels.join(' and ')} ${labels.length === 1 ? 'is' : 'are'} ready to be adopted at the hearth.`,
+        plan: `tradition_ready_${state.day}`,
+      });
+      announcementsEmitted += 1;
+    }
+  }
+
+  // Surface pending hearing opportunity without spamming
+  if (shouldEmitHearingNotice && hearingOpportunity) {
+    store.pendingHearingNoticeDay = state.day;
+    if (speaker) {
+      announce(state, {
+        actor: speaker,
+        category: 'house',
+        title: `Hearth Assembly Requested`,
+        text: `${hearingOpportunity.headline}. Convene a public hearing at ${hearingOpportunity.venueLabel} to settle it.`,
+        plan: `hearing_notice_${state.day}`,
+      });
+      announcementsEmitted += 1;
+    }
+  }
+
+  // Apply daily Vigilant Militia watch stress tradeoff strictly once per day
+  if (hasDailyTraditionStress) {
+    for (const pawn of state.pawns) {
+      if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
+      if (pawn.isYouth || (pawn.age ?? 25) < 18) continue;
+      applyPawnStress(state, pawn, traditionMods.dailyStressDelta, 'Vigilant Militia watch drills');
+    }
+  }
+
+  return {
+    skipped: false,
+    reason: 'stepped',
+    activeTraditions,
+    readyTraditions,
+    newlyUnlockedTraditions,
+    hearingOpportunity,
+    hearingReady,
+    cooldownRemainingDays,
+    announcementsEmitted,
+  };
+}
+
+/**
+ * Pure read-only view-model builder for Colony Cultural Traditions & Public Hearth Hearings.
+ * Safe for UI panels and LLM director prompts on fresh, legacy, and mid-game saves.
+ * Never mutates or allocates state; 100% English copy with zero raw internal IDs.
+ */
+export function buildCultureAndHearingsSummary(state: GameState): CultureAndHearingsSummary {
+  const day = Math.max(1, Math.floor(state?.day || 1));
+  const activeTraditions = getActiveColonyTraditions(state);
+  const activeTraditionLabels = activeTraditions.map((id) => COLONY_TRADITION_CATALOG[id].label);
+  const modifiers = getColonyTraditionModifiers(state);
+  const statuses = getAllColonyTraditionStatuses(state);
+
+  const traditions: ColonyTraditionSummaryItem[] = statuses.map((st) => {
+    const def = COLONY_TRADITION_CATALOG[st.id];
+    const statusLabel = st.adopted
+      ? 'Adopted'
+      : st.canAdopt
+        ? 'Ready to Adopt'
+        : st.unlocked
+          ? 'Unlocked (Limit Reached)'
+          : 'Locked';
+    return {
+      id: st.id,
+      label: def.label,
+      motto: def.motto,
+      adopted: st.adopted,
+      unlocked: st.unlocked,
+      canAdopt: st.canAdopt,
+      statusLabel,
+      unlockRequirement: def.unlockRequirement,
+      unlockDetail: st.reason,
+      upside: def.upside,
+      tradeoff: def.tradeoff,
+    };
+  });
+
+  const readyToAdoptCount = traditions.filter((t) => t.canAdopt).length;
+  const traditionSlotsRemaining = Math.max(0, MAX_COLONY_TRADITIONS - activeTraditions.length);
+  const civicAuthority = peekCivicAuthority(state);
+  const effectiveCivicAuthority = clamp(civicAuthority + modifiers.civicOrderBonus, 0, 100);
+  const hearingCooldownRemainingDays = peekHearingCooldownRemaining(state);
+  const activeCase = findActivePublicHearingCase(state);
+  const hearingReady = Boolean(activeCase && hearingCooldownRemainingDays === 0);
+
+  const pendingHearing = activeCase
+    ? {
+        disputeKind: activeCase.disputeKind,
+        disputeLabel: HEARING_DISPUTE_LABELS[activeCase.disputeKind],
+        subjectPawnId: activeCase.subjectPawnId,
+        subjectName: activeCase.subjectName,
+        ...(activeCase.counterpartyPawnId ? { counterpartyPawnId: activeCase.counterpartyPawnId } : {}),
+        ...(activeCase.counterpartyName ? { counterpartyName: activeCase.counterpartyName } : {}),
+        venueLabel: activeCase.venueLabel,
+        headline: activeCase.headline,
+        detail: activeCase.detail,
+        suggestedFineSilver: activeCase.suggestedFineSilver,
+      }
+    : null;
+
+  const raw = (state as GameStateWithCivicPolitics16).civicPolitics16;
+  const rawHistory = Array.isArray(raw?.hearingHistory) ? raw.hearingHistory : [];
+  const recentHearings = rawHistory
+    .filter((h): h is PublicHearingRecord => Boolean(h && isValidPublicHearingRuling(h.ruling)))
+    .slice(-MAX_HEARING_HISTORY)
+    .map((h) => ({
+      day: wholeNonNeg(h.day),
+      ruling: h.ruling,
+      rulingLabel: HEARING_RULING_LABELS[h.ruling],
+      subjectName: typeof h.subjectName === 'string' && h.subjectName ? h.subjectName : 'Colonist',
+      ...(typeof h.counterpartyName === 'string' && h.counterpartyName
+        ? { counterpartyName: h.counterpartyName }
+        : {}),
+      venueLabel: typeof h.venueLabel === 'string' && h.venueLabel ? h.venueLabel : 'Campfire Hearth',
+      silverTransferred: wholeNonNeg(h.silverTransferred),
+      civicAuthorityDelta: Number.isFinite(h.civicAuthorityDelta) ? Math.round(h.civicAuthorityDelta) : 0,
+      narrative: typeof h.narrative === 'string' && h.narrative ? h.narrative : 'Hearth assembly concluded.',
+    }));
+
+  const traditionLine =
+    activeTraditionLabels.length > 0
+      ? `Traditions (${activeTraditionLabels.length}/${MAX_COLONY_TRADITIONS}): ${activeTraditionLabels.join(', ')}.`
+      : readyToAdoptCount > 0
+        ? `No traditions adopted yet (${readyToAdoptCount} ready to adopt).`
+        : 'No traditions adopted yet.';
+
+  const hearingLine = pendingHearing
+    ? hearingReady
+      ? `Pending hearing at ${pendingHearing.venueLabel}: ${pendingHearing.headline}.`
+      : `Dispute awaiting hearth cooldown (${hearingCooldownRemainingDays}d): ${pendingHearing.headline}.`
+    : recentHearings.length > 0
+      ? `Camp disputes are calm (authority ${effectiveCivicAuthority}/100; ${recentHearings.length} past hearings).`
+      : `Camp disputes are calm (authority ${effectiveCivicAuthority}/100).`;
+
+  return {
+    day,
+    activeTraditions,
+    activeTraditionLabels,
+    maxTraditions: MAX_COLONY_TRADITIONS,
+    traditionSlotsRemaining,
+    readyToAdoptCount,
+    traditions,
+    modifiers,
+    civicAuthority,
+    effectiveCivicAuthority,
+    hearingReady,
+    hearingCooldownRemainingDays,
+    pendingHearing,
+    recentHearings,
+    briefing: `${traditionLine} ${hearingLine}`,
+  };
+}
+
+// ============================================================================
 // 6. Save / Reload Serialization & Validation
 // ============================================================================
 
@@ -4320,6 +5426,81 @@ export function deserializeCivicPolitics16(raw: unknown): CivicPolitics16State {
           ? (f.edictsApplied.filter((id): id is ColonyEdictId => typeof id === 'string').slice(0, 2))
           : [],
       }));
+  }
+
+  if (typeof obj.civicAuthority === 'number' && Number.isFinite(obj.civicAuthority)) {
+    out.civicAuthority = clamp(Math.round(obj.civicAuthority), 0, 100);
+  }
+  if (typeof obj.lastHearingDay === 'number' && Number.isFinite(obj.lastHearingDay)) {
+    out.lastHearingDay = wholeNonNeg(obj.lastHearingDay);
+  }
+  if (Array.isArray(obj.hearingHistory)) {
+    out.hearingHistory = obj.hearingHistory
+      .filter(
+        (h): h is PublicHearingRecord =>
+          !!h &&
+          typeof h === 'object' &&
+          typeof h.id === 'string' &&
+          typeof h.subjectPawnId === 'string' &&
+          isValidPublicHearingRuling(h.ruling) &&
+          isValidPublicHearingDisputeKind(h.disputeKind)
+      )
+      .slice(-MAX_HEARING_HISTORY)
+      .map((h) => ({
+        id: h.id,
+        day: wholeNonNeg(h.day),
+        ruling: h.ruling,
+        disputeKind: h.disputeKind,
+        subjectPawnId: h.subjectPawnId,
+        subjectName: typeof h.subjectName === 'string' && h.subjectName ? h.subjectName.slice(0, 64) : 'Colonist',
+        ...(typeof h.counterpartyPawnId === 'string' && h.counterpartyPawnId
+          ? { counterpartyPawnId: h.counterpartyPawnId }
+          : {}),
+        ...(typeof h.counterpartyName === 'string' && h.counterpartyName
+          ? { counterpartyName: h.counterpartyName.slice(0, 64) }
+          : {}),
+        venueLabel: typeof h.venueLabel === 'string' && h.venueLabel ? h.venueLabel.slice(0, 64) : 'Campfire Hearth',
+        silverTransferred: wholeNonNeg(h.silverTransferred),
+        civicAuthorityDelta:
+          typeof h.civicAuthorityDelta === 'number' && Number.isFinite(h.civicAuthorityDelta)
+            ? clamp(Math.round(h.civicAuthorityDelta), -30, 30)
+            : 0,
+        civicAuthorityAfter:
+          typeof h.civicAuthorityAfter === 'number' && Number.isFinite(h.civicAuthorityAfter)
+            ? clamp(Math.round(h.civicAuthorityAfter), 0, 100)
+            : DEFAULT_CIVIC_AUTHORITY,
+        opinionDelta:
+          typeof h.opinionDelta === 'number' && Number.isFinite(h.opinionDelta)
+            ? clamp(Math.round(h.opinionDelta), -50, 50)
+            : 0,
+        stressDelta:
+          typeof h.stressDelta === 'number' && Number.isFinite(h.stressDelta)
+            ? clamp(Math.round(h.stressDelta), -50, 50)
+            : 0,
+        witnessCount: wholeNonNeg(h.witnessCount),
+        narrative:
+          typeof h.narrative === 'string' && h.narrative
+            ? h.narrative.slice(0, 260)
+            : 'Hearth assembly concluded.',
+      }));
+  }
+  if (typeof obj.lastCultureStepDay === 'number' && Number.isFinite(obj.lastCultureStepDay)) {
+    out.lastCultureStepDay = wholeNonNeg(obj.lastCultureStepDay);
+  }
+  if (Array.isArray(obj.readyTraditionNotified)) {
+    const seen = new Set<ColonyTraditionId>();
+    const clean: ColonyTraditionId[] = [];
+    for (const id of obj.readyTraditionNotified) {
+      if (isValidColonyTraditionId(id) && !seen.has(id)) {
+        seen.add(id);
+        clean.push(id);
+        if (clean.length >= 4) break;
+      }
+    }
+    if (clean.length > 0) out.readyTraditionNotified = clean;
+  }
+  if (typeof obj.pendingHearingNoticeDay === 'number' && Number.isFinite(obj.pendingHearingNoticeDay)) {
+    out.pendingHearingNoticeDay = wholeNonNeg(obj.pendingHearingNoticeDay);
   }
 
   return out;

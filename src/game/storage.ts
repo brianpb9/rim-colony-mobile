@@ -661,11 +661,12 @@ function compactRuntimeBridgeMetadata(
     }
     out.geopoliticsLegacy17 = {
       ...geo,
-      historicalArcs: tailCap(geo.historicalArcs, 12),
-      followUpEvents: tailCap(geo.followUpEvents, 12),
-      regionalTradeHistory: tailCap(geo.regionalTradeHistory, 16),
-      eyewitnessIntel: tailCap(geo.eyewitnessIntel, 12),
-      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, 12),
+      historicalArcs: tailCap(geo.historicalArcs, aggressivePrune ? 6 : 12),
+      followUpEvents: tailCap(geo.followUpEvents, aggressivePrune ? 6 : 12),
+      regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 8 : 16),
+      eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 6 : 12),
+      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 6 : 12),
+      ...(Array.isArray(geo.frontlineEvents) ? { frontlineEvents: tailCap(geo.frontlineEvents, aggressivePrune ? 3 : 6) } : {}),
       autonomousCities: cities,
       lodgingGuests: guests,
       ...(histfigs !== undefined ? { histfigs } : {}),
@@ -722,7 +723,7 @@ function compactRuntimeBridgeMetadata(
 
   const sl = raw.societyLegacy16 as Record<string, unknown> | undefined;
   if (sl && typeof sl === 'object' && !Array.isArray(sl)) {
-    const cap = aggressivePrune ? 8 : 14;
+    const cap = aggressivePrune ? 6 : 14;
     out.societyLegacy16 = {
       ...sl,
       ...(Array.isArray(sl.secrets) ? { secrets: tailCap(sl.secrets, cap) } : {}),
@@ -761,32 +762,40 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-10) : [],
     timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-5),
     resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
-    ...(Array.isArray(state.eventLog) && state.eventLog.length > (aggressivePrune ? 8 : 16)
-      ? { eventLog: state.eventLog.slice(-(aggressivePrune ? 8 : 16)) }
+    ...(aggressivePrune && Array.isArray(state.artisanContracts) && state.artisanContracts.length > 2
+      ? {
+          artisanContracts: [
+            ...state.artisanContracts.filter((c) => c.status === 'open'),
+            ...state.artisanContracts.filter((c) => c.status !== 'open').slice(-1),
+          ],
+        }
       : {}),
-    ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 6 : 12)
-      ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 6 : 12)) }
+    ...(Array.isArray(state.eventLog) && state.eventLog.length > (aggressivePrune ? 6 : 16)
+      ? { eventLog: state.eventLog.slice(-(aggressivePrune ? 6 : 16)) }
       : {}),
-    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 8
-      ? { alerts: state.alerts.slice(-8) }
+    ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 5 : 12)
+      ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 5 : 12)) }
+      : {}),
+    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 6
+      ? { alerts: state.alerts.slice(-6) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 10 : 24)
-      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 10 : 24) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 8 : 24)
+      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 8 : 24) }
       : {}),
-    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 6 : 14)
+    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 5 : 14)
       ? {
           campNews: {
             ...state.campNews,
-            entries: state.campNews.entries.slice(0, aggressivePrune ? 6 : 14),
+            entries: state.campNews.entries.slice(0, aggressivePrune ? 5 : 14),
           },
         }
       : {}),
-    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 8 : 24)
+    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 6 : 24)
       ? {
           living: {
             ...state.living,
-            events: state.living.events.slice(-(aggressivePrune ? 8 : 24)),
+            events: state.living.events.slice(-(aggressivePrune ? 6 : 24)),
           },
         }
       : {}),
@@ -794,17 +803,17 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           autonomy: {
             ...state.autonomy,
-            ...(Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 6
+            ...(Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 5
               ? {
                   projects: [
                     ...state.autonomy.projects.filter((pr) => pr.status !== 'used' && pr.status !== 'cancelled'),
                     ...state.autonomy.projects
                       .filter((pr) => pr.status === 'used' || pr.status === 'cancelled')
-                      .slice(-3),
+                      .slice(-2),
                   ],
                 }
               : {}),
-            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-6) : state.autonomy.log,
+            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-5) : state.autonomy.log,
           },
         }
       : {}),
@@ -812,15 +821,15 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           campLife: {
             ...state.campLife,
-            facts: state.campLife.facts.slice(0, aggressivePrune ? 12 : 24),
+            facts: state.campLife.facts.slice(0, aggressivePrune ? 8 : 24),
             meals: Array.isArray(state.campLife.meals)
-              ? state.campLife.meals.slice(-(aggressivePrune ? 8 : 16))
+              ? state.campLife.meals.slice(-(aggressivePrune ? 6 : 16))
               : state.campLife.meals,
             ...(state.campLife.socialFeed
               ? {
                   socialFeed: {
                     ...state.campLife.socialFeed,
-                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, aggressivePrune ? 4 : 6),
+                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, aggressivePrune ? 3 : 6),
                   },
                 }
               : {}),
@@ -1306,7 +1315,7 @@ function writeColonySlotInternal(
   let payloadStr: string;
   try {
     payloadStr = JSON.stringify(buildCompactPayload(state, false));
-    if (payloadStr.length > 112 * 1024) {
+    if (payloadStr.length > 108 * 1024) {
       payloadStr = JSON.stringify(buildCompactPayload(state, true));
     }
   } catch (err) {

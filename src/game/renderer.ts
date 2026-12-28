@@ -4594,7 +4594,8 @@ function drawPawnBody(
   ambientTemp = 18,
   electedLeaderId: string | null = null,
   darkness = 0,
-  raiderCommanderId: string | null = null
+  raiderCommanderId: string | null = null,
+  colonyIdx?: ColonyIndex
 ) {
   const anchor = pawnAnchor(state, pawn);
   const px = anchor.x * TILE_SIZE;
@@ -4633,6 +4634,12 @@ function drawPawnBody(
     }
   }
 
+  // Wave 19: Subtle deterministic breathing & living posture/working sway on active colonists
+  const livingMotion =
+    pawn.faction !== 'pet' && pawn.faction !== 'animal' && pawn.faction !== 'wildlife'
+      ? computeLivingPawnMotion(pawn, isWorking, isSleeping, animTime, reducedMotion)
+      : { breathOffsetY: 0, swayRad: 0 };
+
   const idleBreath = visual.idleBreath;
   const walkBob =
     !reducedMotion && pawn.path.length > 0 && !pawn.downed && !pawn.dead
@@ -4644,6 +4651,7 @@ function drawPawnBody(
   const bob =
     walkBob +
     idleBreath +
+    livingMotion.breathOffsetY +
     petBounce +
     kneelOffset +
     (isWorking && !isKneelingJob ? Math.abs(workSwing) * -1.4 : 0);
@@ -4722,7 +4730,9 @@ function drawPawnBody(
     ctx.rotate(-Math.PI / 2);
     ctx.scale(breath, 1);
   } else if (isWorking && !reducedMotion) {
-    ctx.rotate(visual.workLeanRad);
+    ctx.rotate(visual.workLeanRad + livingMotion.swayRad);
+  } else if (!reducedMotion && livingMotion.swayRad !== 0) {
+    ctx.rotate(livingMotion.swayRad);
   }
 
   if (pawn.faction === 'pet') {
@@ -5183,6 +5193,11 @@ function drawPawnBody(
         ctx.fill();
         ctx.stroke();
       }
+    }
+
+    // Wave 19: Expressive warm handheld twilight lantern when colonists walk outdoors after dusk (hour >= 19 || hour < 6)
+    if (!sleepingBedType && shouldCarryTwilightLantern(state, pawn, colonyIdx)) {
+      drawColonistTwilightLantern(ctx, pawn, animTime, bob, lowPerf, reducedMotion);
     }
 
     // Work Gear overlays + readable work-gear badge
@@ -6708,6 +6723,53 @@ function collectWorldLights(
         warm: true,
       });
     }
+  }
+
+  // Wave 19: Installed Frontier Relic monument halos, active market stall lantern, and outdoor twilight colonist lanterns
+  const relicPlacements = computeRelicMonumentPlacements(state);
+  for (let i = 0; i < relicPlacements.length; i++) {
+    const rp = relicPlacements[i];
+    const pulse = reducedMotion ? 0 : Math.sin(safeTime * 3.1 + i * 2.1) * 2.8;
+    const isSolar = rp.relicId === 'archon_solar_lens';
+    const isCompass = rp.relicId === 'orbital_star_compass';
+    lights.push({
+      wx: rp.tileX * TILE_SIZE,
+      wy: rp.tileY * TILE_SIZE,
+      r: 2.3 * TILE_SIZE + pulse,
+      haloColor: isSolar ? '251, 191, 36' : isCompass ? '56, 189, 248' : '52, 211, 153',
+      haloAlpha: 0.23,
+      warm: isSolar,
+    });
+  }
+
+  const marketAnchor = computeMarketStallAnchor(state);
+  if (marketAnchor) {
+    const mFlick = reducedMotion ? 0 : Math.sin(safeTime * 4.6 + marketAnchor.anchorX) * 2.2;
+    lights.push({
+      wx: marketAnchor.anchorX * TILE_SIZE,
+      wy: marketAnchor.anchorY * TILE_SIZE,
+      r: 2.15 * TILE_SIZE + mFlick,
+      haloColor: '245, 174, 72',
+      haloAlpha: 0.2,
+      warm: true,
+    });
+  }
+
+  let twilightLanternCount = 0;
+  for (let i = 0; i < state.pawns.length && twilightLanternCount < 6; i++) {
+    const p = state.pawns[i];
+    if (!shouldCarryTwilightLantern(state, p, idx)) continue;
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const lFlick = reducedMotion ? 0 : Math.sin(safeTime * 5.2 + i * 1.9) * 2.0;
+    lights.push({
+      wx: p.x * TILE_SIZE,
+      wy: p.y * TILE_SIZE,
+      r: 2.25 * TILE_SIZE + lFlick,
+      haloColor: '245, 174, 72',
+      haloAlpha: 0.21,
+      warm: true,
+    });
+    twilightLanternCount++;
   }
 
   return lights;
@@ -8853,6 +8915,32 @@ export function renderGame(
     );
   }
 
+  // Wave 19: Cozy striped frontier market stall canopies & stacked trade crates + glowing Frontier Relic stone pedestals
+  drawMarketStallAccents(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    darkness,
+    lowPerf,
+    reducedMotion
+  );
+  drawRelicMonuments(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    darkness,
+    lowPerf,
+    reducedMotion
+  );
+
   // Layer 2b: First Light 2.5D Props (Portable Lamp + Pennant, Crossroads Lamp, Treeline & River Signals)
   if (fl) {
     drawFirstLightWorldProps(
@@ -9073,7 +9161,8 @@ export function renderGame(
       ambientTemp,
       electedLeaderId,
       darkness,
-      raiderCommanderId
+      raiderCommanderId,
+      colonyIdx
     );
     if (focusIds.has(pawn.id) && !pawn.dead) {
       const rx = pawn.x * TILE_SIZE;
@@ -9105,6 +9194,21 @@ export function renderGame(
       reducedMotion
     );
   }
+
+  // Wave 19: Dynamic curling chimney smoke puffs & dusk/night amber ember sparks from active hearths, stoves & forges
+  drawChimneySmokePuffs(
+    ctx,
+    state,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    animTime,
+    colonyPowered,
+    darkness,
+    lowPerf,
+    reducedMotion
+  );
 
   // A sealed parcel waits on the floor, then follows its actual hauler.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -11475,6 +11579,1048 @@ function drawSeasonalAtmosphereMotes(
       ctx.fill();
     }
   }
+  ctx.restore();
+}
+
+// ============================================================================
+// Wave 19: 2.5D Living Town Square — Dynamic Chimney Smoke, Market Stall
+// Canopies & Trade Crates, Frontier Relic Pedestals & Twilight Lanterns
+// ============================================================================
+
+export const MAX_CHIMNEY_SMOKE_SOURCES = 8;
+export const MAX_CHIMNEY_SMOKE_PUFFS = 28;
+export const MAX_CHIMNEY_EMBER_SPARKS = 16;
+
+export type ChimneySourceKind = 'stove' | 'campfire' | 'hearth' | 'forge';
+
+export interface ChimneySmokePuff {
+  sourceKind: ChimneySourceKind;
+  tileX: number;
+  tileY: number;
+  wx: number;
+  wy: number;
+  radius: number;
+  alpha: number;
+  warmTint: string;
+  isEmber: boolean;
+}
+
+export interface ChimneySmokeOptions {
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  powered?: boolean;
+  darkness?: number;
+  minX?: number;
+  maxX?: number;
+  minY?: number;
+  maxY?: number;
+}
+
+export interface MarketStallAnchor {
+  active: boolean;
+  anchorX: number;
+  anchorY: number;
+  reason: 'trade_beacon' | 'active_trader' | 'artisan_contract';
+  hasTradeBeacon: boolean;
+  hasActiveTrader: boolean;
+  openContractCount: number;
+}
+
+export type FrontierRelicVisualId =
+  | 'archon_solar_lens'
+  | 'orbital_star_compass'
+  | 'cryo_seed_vault';
+
+export interface RelicMonumentPlacement {
+  relicId: FrontierRelicVisualId;
+  tileX: number;
+  tileY: number;
+}
+
+export interface LivingPawnMotion {
+  breathOffsetY: number;
+  swayRad: number;
+}
+
+const VALID_FRONTIER_RELIC_IDS: readonly FrontierRelicVisualId[] = [
+  'archon_solar_lens',
+  'orbital_star_compass',
+  'cryo_seed_vault',
+];
+
+function isFrontierRelicVisualId(value: unknown): value is FrontierRelicVisualId {
+  return (
+    value === 'archon_solar_lens' ||
+    value === 'orbital_star_compass' ||
+    value === 'cryo_seed_vault'
+  );
+}
+
+function isIntactTileStructure(tile: Tile | undefined): boolean {
+  return Boolean(
+    tile &&
+      tile.structure &&
+      tile.structure.hp > 0 &&
+      tile.designation !== 'deconstruct'
+  );
+}
+
+function isAfterDuskHour(hourInput: number): boolean {
+  const hour = Number.isFinite(hourInput) ? positiveMod(hourInput, 24) : 12;
+  return hour >= 19 || hour < 6;
+}
+
+/**
+ * Pure deterministic planner for layered curling warm smoke puffs (plus rising amber
+ * ember sparks at dusk/night) rising from active `stove`, `campfire`, `hearth` (`hearth_cafe`),
+ * and `forge` structures. Gracefully culled in `lowPerf` and capped for mobile FPS.
+ */
+export function computeChimneySmokePuffs(
+  state: GameState,
+  animTime: number,
+  opts?: ChimneySmokeOptions
+): ChimneySmokePuff[] {
+  const lowPerf = Boolean(opts?.lowPerf ?? state.hudPrefs?.lowPerf);
+  if (lowPerf) return [];
+
+  const reducedMotion = Boolean(opts?.reducedMotion ?? state.hudPrefs?.reducedMotion);
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const powered = opts?.powered ?? getColonyPower(state).powered;
+  const darkness =
+    opts?.darkness !== undefined && Number.isFinite(opts.darkness)
+      ? opts.darkness
+      : computeNightDarkness(state);
+  const isDuskOrNight = darkness > 0.08 || isAfterDuskHour(state.hour);
+
+  const minX = opts?.minX !== undefined && Number.isFinite(opts.minX) ? opts.minX : -1;
+  const maxX = opts?.maxX !== undefined && Number.isFinite(opts.maxX) ? opts.maxX : state.width + 1;
+  const minY = opts?.minY !== undefined && Number.isFinite(opts.minY) ? opts.minY : -1;
+  const maxY = opts?.maxY !== undefined && Number.isFinite(opts.maxY) ? opts.maxY : state.height + 1;
+
+  const idx = getColonyIndex(state);
+  const structureMap = idx.structureTiles as Record<string, Tile[] | undefined>;
+  const sources: Array<{ kind: ChimneySourceKind; tile: Tile }> = [];
+
+  const collectKind = (key: string, kind: ChimneySourceKind, checkStoveActive = false) => {
+    const list = structureMap[key];
+    if (!list || list.length === 0) return;
+    for (let i = 0; i < list.length && sources.length < MAX_CHIMNEY_SMOKE_SOURCES; i++) {
+      const tile = list[i];
+      if (!isIntactTileStructure(tile)) continue;
+      if (tile.x < minX - 1 || tile.x > maxX + 1 || tile.y < minY - 2 || tile.y > maxY + 2) {
+        continue;
+      }
+      if (checkStoveActive && !powered) {
+        const stoveInUse = state.pawns.some(
+          (p) =>
+            !p.dead &&
+            !p.downed &&
+            p.job.type === 'cook' &&
+            ((p.job.targetX === tile.x && p.job.targetY === tile.y) ||
+              Math.hypot(p.x - (tile.x + 0.5), p.y - (tile.y + 0.5)) <= 1.6)
+        );
+        if (!stoveInUse) continue;
+      }
+      sources.push({ kind, tile });
+    }
+  };
+
+  collectKind('forge', 'forge');
+  collectKind('hearth', 'hearth');
+  collectKind('hearth_cafe', 'hearth');
+  collectKind('campfire', 'campfire');
+  collectKind('stove', 'stove', true);
+
+  if (sources.length === 0) return [];
+
+  const puffs: ChimneySmokePuff[] = [];
+  let smokeCount = 0;
+  let emberCount = 0;
+
+  for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+    const src = sources[sIdx];
+    const seed = tileHash(src.tile.x + 11, src.tile.y + 29);
+    const baseWx =
+      (src.tile.x + (src.kind === 'forge' ? 0.36 : src.kind === 'stove' ? 0.34 : 0.5)) * TILE_SIZE;
+    const baseWy =
+      (src.tile.y + (src.kind === 'forge' ? 0.08 : src.kind === 'stove' ? 0.16 : 0.18)) * TILE_SIZE;
+
+    const riseHeight = src.kind === 'forge' ? 32 : src.kind === 'hearth' ? 28 : 24;
+    const riseSpeed = src.kind === 'forge' ? 0.36 : src.kind === 'campfire' ? 0.32 : 0.28;
+    const warmTint =
+      src.kind === 'forge'
+        ? '#d6ccc2'
+        : src.kind === 'stove'
+          ? '#f5ebe0'
+          : src.kind === 'hearth'
+            ? '#efe3d2'
+            : '#e7dccb';
+
+    const puffsPerSource = 3;
+    for (let i = 0; i < puffsPerSource; i++) {
+      if (smokeCount >= MAX_CHIMNEY_SMOKE_PUFFS) break;
+      const phase = positiveMod(safeT * riseSpeed + seed * 3.7 + i / puffsPerSource, 1);
+      const fade = Math.sin(phase * Math.PI);
+      if (fade <= 0.04) continue;
+      const curlX =
+        Math.sin(phase * Math.PI * 2.1 + seed * 6.283 + i * 1.4) * (3.2 + phase * 6.8) +
+        phase * 5.2;
+      const wx = baseWx + curlX;
+      const wy = baseWy - 5 - phase * riseHeight;
+      const radius = 3.0 + phase * (src.kind === 'forge' ? 5.6 : 4.5);
+      const alpha = fade * (src.kind === 'forge' ? 0.34 : 0.28);
+
+      puffs.push({
+        sourceKind: src.kind,
+        tileX: src.tile.x,
+        tileY: src.tile.y,
+        wx,
+        wy,
+        radius,
+        alpha,
+        warmTint,
+        isEmber: false,
+      });
+      smokeCount++;
+    }
+
+    if (isDuskOrNight) {
+      const embersPerSource = 2;
+      for (let e = 0; e < embersPerSource; e++) {
+        if (emberCount >= MAX_CHIMNEY_EMBER_SPARKS) break;
+        const ePhase = positiveMod(safeT * 0.62 + seed * 5.1 + e * 0.48 + 0.17, 1);
+        const eFade = Math.sin(ePhase * Math.PI);
+        if (eFade <= 0.06) continue;
+        const weaveX =
+          Math.sin(ePhase * Math.PI * 3.2 + seed * 9.1 + e * 2.6) * (2.6 + ePhase * 4.8) +
+          ePhase * 3.0;
+        const wx = baseWx + weaveX;
+        const wy = baseWy - 4 - ePhase * (riseHeight * 0.92);
+        const radius = (src.kind === 'forge' ? 1.65 : 1.35) * (1 - ePhase * 0.42);
+        const alpha = eFade * 0.88;
+        puffs.push({
+          sourceKind: src.kind,
+          tileX: src.tile.x,
+          tileY: src.tile.y,
+          wx,
+          wy,
+          radius,
+          alpha,
+          warmTint: ePhase < 0.45 ? '#fde047' : '#fb923c',
+          isEmber: true,
+        });
+        emberCount++;
+      }
+    }
+  }
+
+  return puffs;
+}
+
+/**
+ * Renders deterministic curling chimney smoke puffs and dusk/night amber ember sparks.
+ */
+export function drawChimneySmokePuffs(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  powered: boolean,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const puffs = computeChimneySmokePuffs(state, animTime, {
+    lowPerf,
+    reducedMotion,
+    powered,
+    darkness,
+    minX,
+    maxX,
+    minY,
+    maxY,
+  });
+  if (puffs.length === 0) return;
+
+  ctx.save();
+  for (let i = 0; i < puffs.length; i++) {
+    const p = puffs[i];
+    if (!Number.isFinite(p.wx) || !Number.isFinite(p.wy) || !Number.isFinite(p.radius)) continue;
+    if (p.isEmber) {
+      // Soft amber ember halo + bright glowing core
+      ctx.globalAlpha = Math.max(0.08, Math.min(0.95, p.alpha * 0.36));
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(p.wx, p.wy, p.radius * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.globalAlpha = Math.max(0.12, Math.min(0.98, p.alpha));
+      ctx.fillStyle = p.warmTint;
+      ctx.beginPath();
+      ctx.arc(p.wx, p.wy, p.radius, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Layered twin-lobe curling warm smoke puff
+      ctx.globalAlpha = Math.max(0.04, Math.min(0.65, p.alpha));
+      ctx.fillStyle = p.warmTint;
+      ctx.beginPath();
+      ctx.arc(p.wx, p.wy, p.radius, 0, Math.PI * 2);
+      ctx.arc(p.wx + p.radius * 0.52, p.wy - p.radius * 0.22, p.radius * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.globalAlpha = Math.max(0.02, Math.min(0.45, p.alpha * 0.55));
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath();
+      ctx.arc(p.wx - p.radius * 0.25, p.wy - p.radius * 0.25, p.radius * 0.48, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure read-only town-square anchor resolver used by market stalls and relic pedestals.
+ */
+function resolveLivingSquareHub(state: GameState): { x: number; y: number } {
+  const idx = getColonyIndex(state);
+  const structureMap = idx.structureTiles as Record<string, Tile[] | undefined>;
+  const priority = ['tavern_bar', 'hearth_cafe', 'campfire', 'table', 'stove'];
+  for (let i = 0; i < priority.length; i++) {
+    const list = structureMap[priority[i]];
+    if (!list) continue;
+    for (let j = 0; j < list.length; j++) {
+      if (isIntactTileStructure(list[j])) {
+        return { x: list[j].x + 0.5, y: list[j].y + 0.5 };
+      }
+    }
+  }
+  if (Number.isFinite(idx.colonyCenterX) && Number.isFinite(idx.colonyCenterY) && idx.colonyCenterX > 0) {
+    return { x: idx.colonyCenterX, y: idx.colonyCenterY };
+  }
+  return { x: Math.max(2, state.width * 0.5), y: Math.max(2, state.height * 0.5) };
+}
+
+function isOpenWalkableGround(state: GameState, tx: number, ty: number): boolean {
+  if (tx < 1 || tx >= state.width - 1 || ty < 1 || ty >= state.height - 1) return false;
+  const tile = state.tiles[ty]?.[tx];
+  if (!tile) return false;
+  if (tile.terrain === 'water') return false;
+  if (tile.natural === 'rock' || tile.natural === 'steel_ore') return false;
+  if (tile.structure) return false;
+  return true;
+}
+
+/**
+ * Pure read-only resolver for Market Stall Striped Canopies & Stacked Trade Crates.
+ * Activates when a Trade Beacon (`trade_beacon`) exists, an active trader is present,
+ * or at least one Artisan Guild Contract is open.
+ */
+export function computeMarketStallAnchor(state: GameState): MarketStallAnchor | null {
+  const idx = getColonyIndex(state);
+  const structureMap = idx.structureTiles as Record<string, Tile[] | undefined>;
+  const beaconTiles = structureMap['trade_beacon'];
+  let beaconTile: Tile | null = null;
+  if (beaconTiles) {
+    for (let i = 0; i < beaconTiles.length; i++) {
+      if (isIntactTileStructure(beaconTiles[i])) {
+        beaconTile = beaconTiles[i];
+        break;
+      }
+    }
+  }
+  const hasTradeBeacon = beaconTile !== null;
+
+  let traderPawn: Pawn | null = null;
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (p.faction === 'trader' && !p.dead && isAtCamp(p)) {
+      traderPawn = p;
+      break;
+    }
+  }
+  const hasActiveTrader = Boolean(state.trader?.available) || traderPawn !== null;
+
+  const extState = state as GameState & {
+    artisanContracts?: Array<{ status?: string }>;
+  };
+  let openContractCount = 0;
+  if (Array.isArray(extState.artisanContracts)) {
+    for (let i = 0; i < extState.artisanContracts.length; i++) {
+      if (extState.artisanContracts[i]?.status === 'open') openContractCount++;
+    }
+  }
+
+  if (!hasTradeBeacon && !hasActiveTrader && openContractCount === 0) {
+    return null;
+  }
+
+  const reason: MarketStallAnchor['reason'] = hasTradeBeacon
+    ? 'trade_beacon'
+    : hasActiveTrader
+      ? 'active_trader'
+      : 'artisan_contract';
+
+  let baseX: number;
+  let baseY: number;
+  if (beaconTile) {
+    baseX = beaconTile.x + 0.5;
+    baseY = beaconTile.y + 0.5;
+  } else {
+    const hub = resolveLivingSquareHub(state);
+    baseX = hub.x;
+    baseY = hub.y;
+  }
+
+  // Pick a clean adjacent outdoor tile beside the Trade Beacon or Tavern square
+  const bx = Math.floor(baseX);
+  const by = Math.floor(baseY);
+  const offsets: ReadonlyArray<readonly [number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [1, 1],
+    [-1, 1],
+    [0, -1],
+    [2, 0],
+  ];
+  let anchorX = Math.max(1.5, Math.min(state.width - 1.5, baseX + 1.05));
+  let anchorY = Math.max(1.5, Math.min(state.height - 1.5, baseY + 0.25));
+  for (let i = 0; i < offsets.length; i++) {
+    const cx = bx + offsets[i][0];
+    const cy = by + offsets[i][1];
+    if (isOpenWalkableGround(state, cx, cy)) {
+      anchorX = cx + 0.5;
+      anchorY = cy + 0.5;
+      break;
+    }
+  }
+
+  return {
+    active: true,
+    anchorX,
+    anchorY,
+    reason,
+    hasTradeBeacon,
+    hasActiveTrader,
+    openContractCount,
+  };
+}
+
+/**
+ * Renders cozy striped frontier canvas awning accents & stacked timber supply crates
+ * beside the Trade Beacon or Tavern square whenever trade activity is present.
+ */
+export function drawMarketStallAccents(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const anchor = computeMarketStallAnchor(state);
+  if (!anchor) return;
+  if (
+    anchor.anchorX < minX - 2 ||
+    anchor.anchorX > maxX + 2 ||
+    anchor.anchorY < minY - 2 ||
+    anchor.anchorY > maxY + 2
+  ) {
+    return;
+  }
+
+  const cx = anchor.anchorX * TILE_SIZE;
+  const cy = anchor.anchorY * TILE_SIZE;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const breeze = reducedMotion ? 0 : Math.sin(safeT * 2.1 + anchor.anchorX * 1.7) * 0.7;
+
+  ctx.save();
+
+  // 1. Soft ground contact shadow beneath stall & supply crates
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(cx - 1, cy + 12, 22, 7.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Oak timber counter base & four corner support posts
+  ctx.fillStyle = '#78350f';
+  ctx.strokeStyle = '#3b1c08';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(cx - 17, cy + 1, 24, 9.5, 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Warm plank top highlight
+  ctx.fillStyle = '#b45309';
+  ctx.fillRect(cx - 16, cy + 1.8, 22, 2.4);
+
+  // Small trade wares on counter (oasis teal cloth bolt, ochre spice sack, brass coin scales)
+  ctx.fillStyle = '#0d9488';
+  ctx.fillRect(cx - 13.5, cy - 0.8, 5.5, 3.2);
+  ctx.fillStyle = '#d97706';
+  ctx.beginPath();
+  ctx.ellipse(cx - 4.5, cy + 0.8, 3.2, 2.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.arc(cx + 2.5, cy + 0.8, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Four stout wooden awning poles
+  ctx.fillStyle = '#5c381b';
+  ctx.fillRect(cx - 17.5, cy - 11.5, 2.2, 22);
+  ctx.fillRect(cx + 5.2, cy - 11.5, 2.2, 22);
+
+  // 3. Cozy striped frontier canvas awning canopy (crimson-terracotta & warm linen cream)
+  const canopyX = cx - 19;
+  const canopyY = cy - 15.5 + breeze * 0.35;
+  const canopyW = 28;
+  const canopyH = 11.5;
+  const stripeCount = 5;
+  const stripeW = canopyW / stripeCount;
+
+  for (let i = 0; i < stripeCount; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#b91c1c' : '#fef3c7';
+    ctx.fillRect(canopyX + i * stripeW, canopyY, stripeW + 0.3, canopyH);
+  }
+
+  // Sunlit top ridge highlight + crisp dark outline
+  ctx.fillStyle = 'rgba(255, 251, 235, 0.22)';
+  ctx.fillRect(canopyX + 1, canopyY + 1, canopyW - 2, 2.4);
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.1;
+  ctx.strokeRect(canopyX, canopyY, canopyW, canopyH);
+
+  // Scalloped front valance trim (simplified cleanly in lowPerf)
+  if (!lowPerf) {
+    for (let i = 0; i < stripeCount; i++) {
+      const sx = canopyX + (i + 0.5) * stripeW;
+      const sy = canopyY + canopyH + breeze * 0.25;
+      ctx.fillStyle = i % 2 === 0 ? '#991b1b' : '#fde68a';
+      ctx.beginPath();
+      ctx.arc(sx, sy, stripeW * 0.48, 0, Math.PI);
+      ctx.fill();
+    }
+  }
+
+  // 4. Stacked handcrafted timber supply crates beside the stall
+  const drawCrate = (kx: number, ky: number, size: number, tint: string) => {
+    ctx.fillStyle = tint;
+    ctx.strokeStyle = '#3b1c08';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(kx, ky, size, size * 0.88, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(254, 243, 199, 0.22)';
+    ctx.fillRect(kx + 1.2, ky + 1.2, size - 2.4, 1.8);
+
+    if (!lowPerf) {
+      ctx.strokeStyle = 'rgba(69, 26, 3, 0.65)';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(kx + 1.5, ky + 1.5);
+      ctx.lineTo(kx + size - 1.5, ky + size * 0.88 - 1.5);
+      ctx.moveTo(kx + size - 1.5, ky + 1.5);
+      ctx.lineTo(kx + 1.5, ky + size * 0.88 - 1.5);
+      ctx.stroke();
+    }
+  };
+
+  drawCrate(cx + 9.5, cy + 2.5, 10.5, '#a16207');
+  drawCrate(cx + 15.0, cy + 5.0, 9.2, '#854d0e');
+  drawCrate(cx + 11.2, cy - 5.2, 8.8, '#b45309');
+
+  // 5. Warm hanging stall corner lantern at dusk/night
+  if (darkness > 0.12 || isAfterDuskHour(state.hour)) {
+    const lx = cx + 6.5;
+    const ly = cy - 4.0 + breeze * 0.4;
+    if (!lowPerf) {
+      const grad = ctx.createRadialGradient(lx, ly, 1.0, lx, ly, 15);
+      grad.addColorStop(0, 'rgba(254, 240, 138, 0.52)');
+      grad.addColorStop(0.55, 'rgba(245, 158, 11, 0.24)');
+      grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#fde047';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(lx, ly, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Pure decoupled reader for installed Frontier Relics on `state.frontierRelics`.
+ * Uses optional chaining and defensive shape checks so zero hard coupling exists
+ * with Track 2 (`livingWorld.ts`) and corrupt/legacy saves never throw.
+ */
+export function resolveInstalledFrontierRelics(state: GameState): FrontierRelicVisualId[] {
+  const raw = (state as GameState & { frontierRelics?: unknown })?.frontierRelics;
+  if (!raw || typeof raw !== 'object') return [];
+
+  const found = new Set<FrontierRelicVisualId>();
+
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const item = raw[i];
+      if (isFrontierRelicVisualId(item)) {
+        found.add(item);
+      } else if (item && typeof item === 'object') {
+        const rec = item as { id?: unknown; relicId?: unknown; installed?: unknown; status?: unknown };
+        const candidateId = isFrontierRelicVisualId(rec.id)
+          ? rec.id
+          : isFrontierRelicVisualId(rec.relicId)
+            ? rec.relicId
+            : null;
+        if (candidateId && (rec.installed === true || rec.status === 'installed')) {
+          found.add(candidateId);
+        }
+      }
+    }
+  } else {
+    const obj = raw as Record<string, unknown>;
+    // Primary Track 2 shape: { installed: FrontierRelicId[], records?: Partial<Record<..., { installed?: boolean }>> }
+    const installedList = Array.isArray(obj.installed)
+      ? obj.installed
+      : Array.isArray(obj.installedIds)
+        ? obj.installedIds
+        : null;
+    if (installedList) {
+      for (let i = 0; i < installedList.length; i++) {
+        if (isFrontierRelicVisualId(installedList[i])) {
+          found.add(installedList[i] as FrontierRelicVisualId);
+        }
+      }
+    }
+    const recordsObj = obj.records && typeof obj.records === 'object' ? (obj.records as Record<string, unknown>) : null;
+    if (recordsObj) {
+      for (let i = 0; i < VALID_FRONTIER_RELIC_IDS.length; i++) {
+        const id = VALID_FRONTIER_RELIC_IDS[i];
+        const entry = recordsObj[id];
+        if (entry && typeof entry === 'object' && (entry as { installed?: unknown }).installed === true) {
+          found.add(id);
+        }
+      }
+    }
+    // Fallback direct map shape: { archon_solar_lens: true | 'installed' | { installed: true } }
+    for (let i = 0; i < VALID_FRONTIER_RELIC_IDS.length; i++) {
+      const id = VALID_FRONTIER_RELIC_IDS[i];
+      const direct = obj[id];
+      if (
+        direct === true ||
+        direct === 'installed' ||
+        (direct && typeof direct === 'object' && (direct as { installed?: unknown }).installed === true)
+      ) {
+        found.add(id);
+      }
+    }
+  }
+
+  // Return strictly canonical deterministic order
+  const ordered: FrontierRelicVisualId[] = [];
+  for (let i = 0; i < VALID_FRONTIER_RELIC_IDS.length; i++) {
+    const id = VALID_FRONTIER_RELIC_IDS[i];
+    if (found.has(id)) ordered.push(id);
+  }
+  return ordered;
+}
+
+/**
+ * Pure deterministic planner placing installed Frontier Relic stone pedestals
+ * in a ceremonial arc beside the town square.
+ */
+export function computeRelicMonumentPlacements(state: GameState): RelicMonumentPlacement[] {
+  const installed = resolveInstalledFrontierRelics(state);
+  if (installed.length === 0) return [];
+
+  const hub = resolveLivingSquareHub(state);
+  const slotOffsets: ReadonlyArray<readonly [number, number]> = [
+    [-1.65, -1.35],
+    [0.0, -1.65],
+    [1.65, -1.35],
+  ];
+
+  const maxX = Math.max(1.5, state.width - 1.5);
+  const maxY = Math.max(1.5, state.height - 1.5);
+
+  const placements: RelicMonumentPlacement[] = [];
+  for (let i = 0; i < installed.length; i++) {
+    const relicId = installed[i];
+    const [ox, oy] = slotOffsets[i % slotOffsets.length];
+    const tileX = Math.max(1.5, Math.min(maxX, hub.x + ox));
+    const tileY = Math.max(1.5, Math.min(maxY, hub.y + oy));
+    placements.push({ relicId, tileX, tileY });
+  }
+  return placements;
+}
+
+/**
+ * Renders handcrafted glowing stone pedestals near the town square for each installed
+ * Frontier Relic (`archon_solar_lens`, `orbital_star_compass`, `cryo_seed_vault`).
+ */
+export function drawRelicMonuments(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const placements = computeRelicMonumentPlacements(state);
+  if (placements.length === 0) return;
+
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const nightBoost = Math.max(0, Math.min(1, darkness / 0.45));
+
+  ctx.save();
+  for (let i = 0; i < placements.length; i++) {
+    const p = placements[i];
+    if (
+      p.tileX < minX - 2 ||
+      p.tileX > maxX + 2 ||
+      p.tileY < minY - 2 ||
+      p.tileY > maxY + 2
+    ) {
+      continue;
+    }
+
+    const cx = p.tileX * TILE_SIZE;
+    const cy = p.tileY * TILE_SIZE;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+
+    const floatY = reducedMotion ? 0 : Math.sin(safeT * 2.2 + i * 2.1) * 1.45;
+    const pulse = reducedMotion ? 0.9 : 0.82 + Math.sin(safeT * 3.1 + i * 1.7) * 0.16;
+
+    // 1. Ground contact shadow
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 10.5, 13, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. Stepped handcrafted carved granite stone pedestal plinth
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(cx - 11.5, cy + 4.2, 23, 6.2, 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.roundRect(cx - 8.5, cy - 3.6, 17, 8.6, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Chiseled sunlit stone bevel & brass filigree plaque
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(cx - 7.5, cy - 2.8, 15, 2.0);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(cx - 3.2, cy + 0.6, 6.4, 2.4);
+
+    // 3. Relic-specific luminous centerpiece floating above the stone plinth
+    const relicY = cy - 11.5 + floatY;
+    const haloR = 15.5 + nightBoost * 7.5;
+
+    if (p.relicId === 'archon_solar_lens') {
+      // Golden prism glow aura
+      if (lowPerf) {
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.22)';
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR * 0.68, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const grad = ctx.createRadialGradient(cx, relicY, 1.5, cx, relicY, haloR);
+        grad.addColorStop(0, `rgba(254, 249, 195, ${(0.58 * pulse + nightBoost * 0.2).toFixed(3)})`);
+        grad.addColorStop(0.5, `rgba(245, 158, 11, ${(0.34 * pulse + nightBoost * 0.16).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp golden solar rays radiating from prism
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.65)';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(cx, relicY - 9.5);
+        ctx.lineTo(cx, relicY - 6.5);
+        ctx.moveTo(cx - 8.5, relicY);
+        ctx.lineTo(cx - 5.8, relicY);
+        ctx.moveTo(cx + 5.8, relicY);
+        ctx.lineTo(cx + 8.5, relicY);
+        ctx.stroke();
+      }
+
+      // Faceted golden solar prism diamond
+      ctx.fillStyle = '#f59e0b';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(cx, relicY - 6.8);
+      ctx.lineTo(cx + 5.4, relicY);
+      ctx.lineTo(cx, relicY + 6.4);
+      ctx.lineTo(cx - 5.4, relicY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.moveTo(cx, relicY - 5.2);
+      ctx.lineTo(cx + 2.8, relicY - 0.4);
+      ctx.lineTo(cx, relicY + 2.2);
+      ctx.lineTo(cx - 2.8, relicY - 0.4);
+      ctx.closePath();
+      ctx.fill();
+    } else if (p.relicId === 'orbital_star_compass') {
+      // Celestial brass & starlight halo
+      if (lowPerf) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR * 0.68, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const grad = ctx.createRadialGradient(cx, relicY, 1.5, cx, relicY, haloR);
+        grad.addColorStop(0, `rgba(224, 242, 254, ${(0.52 * pulse + nightBoost * 0.18).toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(56, 189, 248, ${(0.28 * pulse + nightBoost * 0.16).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Engraved rotating brass astrolabe rings
+      const spin = reducedMotion ? 0.35 : safeT * 0.95;
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.arc(cx, relicY, 6.4, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fde68a';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.ellipse(cx, relicY, 6.2, 2.8, spin, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (!lowPerf) {
+        ctx.strokeStyle = '#b45309';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.ellipse(cx, relicY, 2.8, 6.2, -spin * 0.7, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Central sapphire star compass core
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(cx, relicY, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.arc(cx - 0.6, relicY - 0.6, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // cryo_seed_vault: Frost-emerald biosphere capsule
+      if (lowPerf) {
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR * 0.68, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const grad = ctx.createRadialGradient(cx, relicY, 1.5, cx, relicY, haloR);
+        grad.addColorStop(0, `rgba(167, 243, 208, ${(0.54 * pulse + nightBoost * 0.2).toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(16, 185, 129, ${(0.3 * pulse + nightBoost * 0.16).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, relicY, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Frosted glass biosphere dome capsule
+      ctx.fillStyle = '#0f766e';
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(cx - 5.2, relicY - 6.4, 10.4, 12.6, 5.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing emerald frontier sprout inside capsule
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath();
+      ctx.ellipse(cx - 1.5, relicY - 0.8, 2.4, 1.4, -0.5, 0, Math.PI * 2);
+      ctx.ellipse(cx + 1.6, relicY - 1.4, 2.3, 1.35, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#a7f3d0';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(cx, relicY + 3.6);
+      ctx.lineTo(cx, relicY - 1.2);
+      ctx.stroke();
+
+      // Frosted specular highlight along left glass wall
+      ctx.fillStyle = 'rgba(240, 253, 250, 0.45)';
+      ctx.fillRect(cx - 3.6, relicY - 4.2, 1.5, 5.5);
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure deterministic helper computing subtle living breathing & working/idle posture sway
+ * for active colonists (0 when dead, downed, sleeping, or `reducedMotion`).
+ */
+export function computeLivingPawnMotion(
+  pawn: Pawn,
+  isWorking: boolean,
+  isSleeping: boolean,
+  animTime: number,
+  reducedMotion: boolean
+): LivingPawnMotion {
+  if (reducedMotion || pawn.dead || pawn.downed || isSleeping) {
+    return { breathOffsetY: 0, swayRad: 0 };
+  }
+  const safeT = Number.isFinite(animTime) ? animTime : 0;
+  const phase = pawnIdHash(pawn.id || 'colonist') * 6.28318;
+  const isWalking = Array.isArray(pawn.path) && pawn.path.length > 0;
+
+  // Gentle vertical chest-breathing offset across all standing/working colonists
+  const breathOffsetY = Math.sin(safeT * 2.15 + phase) * 0.35;
+
+  // Responsive working rhythm sway or subtle relaxed idle posture sway
+  let swayRad = 0;
+  if (isWorking) {
+    swayRad = Math.sin(safeT * 5.2 + phase) * 0.048;
+  } else if (!isWalking) {
+    swayRad = Math.sin(safeT * 1.45 + phase) * 0.024;
+  }
+
+  return {
+    breathOffsetY: Number.isFinite(breathOffsetY) ? breathOffsetY : 0,
+    swayRad: Number.isFinite(swayRad) ? swayRad : 0,
+  };
+}
+
+/**
+ * Pure predicate determining whether a colonist should carry a warm handheld twilight
+ * lantern: walking outdoors after dusk (`hour >= 19 || hour < 6`).
+ */
+export function shouldCarryTwilightLantern(
+  state: GameState,
+  pawn: Pawn,
+  colonyIdx?: ColonyIndex
+): boolean {
+  if (pawn.faction !== 'colony' || pawn.dead || pawn.downed || isResting(pawn) || !isAtCamp(pawn)) {
+    return false;
+  }
+  if (!isAfterDuskHour(state.hour)) return false;
+  if (!Array.isArray(pawn.path) || pawn.path.length === 0) return false;
+  if (!Number.isFinite(pawn.x) || !Number.isFinite(pawn.y)) return false;
+
+  const idx = colonyIdx ?? getColonyIndex(state);
+  const tx = Math.floor(pawn.x);
+  const ty = Math.floor(pawn.y);
+  const isOutdoors =
+    tx < 0 ||
+    tx >= state.width ||
+    ty < 0 ||
+    ty >= state.height ||
+    (idx.roomGrid[ty * state.width + tx] ?? -1) <= 0;
+  return isOutdoors;
+}
+
+/**
+ * Renders a warm handcrafted handheld brass frontier lantern & soft amber glow halo
+ * in the colonist's hand when walking outdoors after dusk (`hour >= 19 || hour < 6`).
+ */
+export function drawColonistTwilightLantern(
+  ctx: CanvasRenderingContext2D,
+  pawn: Pawn,
+  animTime: number,
+  bob: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const safeT = reducedMotion || !Number.isFinite(animTime) ? 0 : animTime;
+  const safeBob = Number.isFinite(bob) ? bob : 0;
+  const seed = pawnIdHash(pawn.id || 'lantern') * 6.28318;
+  const swing = reducedMotion ? 0 : Math.sin(safeT * 4.2 + seed) * 0.85;
+  const flick = reducedMotion ? 0.94 : 0.88 + Math.sin(safeT * 6.4 + seed) * 0.1;
+
+  const lx = 10.4 + swing;
+  const ly = 3.8 + safeBob;
+
+  ctx.save();
+  // 1. Warm amber handheld lantern glow halo (culled to flat soft disc in lowPerf)
+  if (lowPerf) {
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.22)';
+    ctx.beginPath();
+    ctx.arc(lx, ly, 9.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    const haloR = 17.5;
+    const grad = ctx.createRadialGradient(lx, ly, 1.0, lx, ly, haloR);
+    grad.addColorStop(0, `rgba(254, 249, 195, ${(0.58 * flick).toFixed(3)})`);
+    grad.addColorStop(0.45, `rgba(251, 191, 36, ${(0.32 * flick).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(lx, ly, haloR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 2. Extended lantern handle & bronze cap
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(7.4, 1.4 + safeBob);
+  ctx.lineTo(lx, ly - 3.2);
+  ctx.stroke();
+
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(lx - 2.0, ly - 3.2, 4.0, 1.3);
+  ctx.fillRect(lx - 2.0, ly + 2.2, 4.0, 1.2);
+
+  // 3. Glowing warm amber lantern glass & bright wick core
+  ctx.fillStyle = '#fde047';
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.roundRect(lx - 1.8, ly - 1.9, 3.6, 4.1, 1.0);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#fef9c3';
+  ctx.beginPath();
+  ctx.arc(lx, ly + 0.1, 1.15, 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }
 
