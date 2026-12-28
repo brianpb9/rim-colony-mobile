@@ -142,6 +142,10 @@ import { runWave19LivingCultureTests } from './wave19LivingCulture.test';
 import { runWave19FrontierRelicsTests } from './wave19FrontierRelics.test';
 import { runWave19LivingSquareVisualsTests } from './wave19LivingSquareVisuals.test';
 import { runWave19QaMicroPolishTests } from './wave19QaMicroPolish.test';
+import { runWave20LiveCultureRelicsTests } from './wave20LiveCultureRelics.test';
+import { runWave20CultureHearingsUiTests } from './wave20CultureHearingsUi.test';
+import { runWave20RelicsFrontlineUiTests } from './wave20RelicsFrontlineUi.test';
+import { runWave20LlmCultureRelicsTests } from './wave20LlmCultureRelics.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5864,6 +5868,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 190 (Wave 19 Discoverable 1-of-1 Frontier Relics & Dynamic Frontline Events — Vault Relics, Paid Installation & Clean Frontier Journalism)',fn:async()=>{const r=await runWave19FrontierRelicsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 191 (Wave 19 2.5D Living Town Square — Dynamic Chimney Smoke, Dusk Embers, Market Stall Canopies, Relic Pedestals & Twilight Lanterns)',fn:async()=>{const r=await runWave19LivingSquareVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 192 (Wave 19 Live Mobile QA Micro-Polish — Zero 844x390 Undo/Storylet Overlap, PhoneBrain Unlimited Fit, Clean Drama Copy & Echo Wrap)',fn:async()=>{const r=await runWave19QaMicroPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 193 (Wave 20 Live Culture, Hearings, Frontline & 1-of-1 Relic Effects — +15% Solar, +18% Cold Crops, Safe Autopilot & <120KB Save)',fn:async()=>{const r=await runWave20LiveCultureRelicsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 194 (Wave 20 Colony Cultural Traditions & Public Hearth Assemblies UI — Milestone Progress, 3 Zero-Sum Rulings, >=44px & 390px Fit)',fn:async()=>{const r=await runWave20CultureHearingsUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 195 (Wave 20 Ancient Frontier Relics & Frontline Wire UI — Paid 1-Tap Relic Install, Clean Journalism, >=44px & 390px Fit)',fn:async()=>{const r=await runWave20RelicsFrontlineUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 196 (Wave 20 Leader LLM Culture, Hearings & Relics Governance — Read-Only <=1650 Brief, Strict Parser, Crew Isolation & Zero Leaks)',fn:async()=>{const r=await runWave20LlmCultureRelicsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

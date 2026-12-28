@@ -92,6 +92,7 @@ import {
   captureTimelapseFrame,
   getNextBiome,
   getOfferEffectivePrice,
+  getRelicEffectModifiers,
   getSeasonForDay,
   launchExpedition,
   resolveExpeditionChoice,
@@ -912,7 +913,8 @@ export function startShipLaunch(state: GameState): boolean {
     return false;
   }
   const pwr = getColonyPower(state);
-  const solar=(state.hour>=6 && state.hour<=19)?countBuiltStructure(state,'solar_panel')*420:0;
+  const relicMods = getRelicEffectModifiers(state);
+  const solar=(state.hour>=6 && state.hour<=19)?countBuiltStructure(state,'solar_panel')*420*relicMods.solarMult:0;
   const netWithReactor = solar+(pwr.storedWh>=60 ? countBuiltStructure(state,'battery')*320:0)>=pwr.demand+200;
   if (!netWithReactor) {
     addAlert(
@@ -976,7 +978,8 @@ export function getColonyPower(state: GameState, startingStove?: Tile): {
   }
   const isDay = state.hour >= 6 && state.hour <= 19;
   const solars = c.solar_panel ?? 0;
-  const solarW = solars * (isDay ? 420 : 0);
+  const relicMods = getRelicEffectModifiers(state);
+  const solarW = solars * (isDay ? 420 * relicMods.solarMult : 0);
   const batterySupplyW = storedWh > 2 ? batteries * 320 : 0;
   const generated = solarW + (solarW < demand ? Math.min(demand - solarW, batterySupplyW) : 0);
   const powered =
@@ -5715,9 +5718,10 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   const batteryCount = idx.structureCounts.battery ?? 0;
   const maxWh = batteryCount * 600;
   const powerState = getColonyPower(state);
+  const relicMods = getRelicEffectModifiers(state);
   if (maxWh > 0 && state.weather.type !== 'solar_flare') {
     const isDay = state.hour >= 6 && state.hour <= 19;
-    const solarW = solarCount * (isDay ? 420 : 0);
+    const solarW = solarCount * (isDay ? 420 * relicMods.solarMult : 0);
     const netW = solarW - powerState.demand;
     // Scale Wh smoothly over our 120s game day (24 game hours = 120s -> 1s = 0.2 game hours)
     const dtHours = (dt / SECONDS_PER_DAY) * 24;
@@ -5763,6 +5767,11 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
 
   const isDaylight = state.hour >= 6 && state.hour <= 20;
   const rainMult = state.weather.type === 'rain' ? 1.4 : 1.0;
+  const isColdCropWeather =
+    state.season === 'winter' ||
+    state.weather.type === 'cold_snap' ||
+    getAmbientTemperature(state) < 4;
+  const coldCropRelicMult = isColdCropWeather ? relicMods.coldCropResilienceMult : 1;
   const hostiles = state.pawns.filter(
     (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && !isWithdrawingUnderTruce(p)
   );
@@ -5772,7 +5781,13 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   // Fast indexed updates for crops, fires, embers, turrets & mortars
   for (const tile of idx.riceTiles) {
     if (tile.natural === 'crop_rice' && tile.cropGrowth < 1 && isDaylight) {
-      tile.cropGrowth = Math.min(1, tile.cropGrowth + fieldGrowth(tile,dt,irrigationBoost(state,tile,idx.structureTiles.irrigator)) * rainMult);
+      tile.cropGrowth = Math.min(
+        1,
+        tile.cropGrowth +
+          fieldGrowth(tile, dt, irrigationBoost(state, tile, idx.structureTiles.irrigator)) *
+            rainMult *
+            coldCropRelicMult
+      );
     }
   }
   for (const tile of idx.berryTiles) {

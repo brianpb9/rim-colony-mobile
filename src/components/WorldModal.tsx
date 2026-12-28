@@ -75,11 +75,16 @@ import {
   getArtisanContractInventoryCount,
   getExpeditionBriefingSummary,
   getExpeditionTravelEstimate,
+  getInstalledRelicsSummary,
   getNextBiome,
   getOpenArtisanContracts,
   getRegionalMarketModifiers,
+  installFrontierRelic,
   isRangedWeapon,
   REGIONAL_MARKET_COMMODITIES,
+  type FrontierRelicId,
+  type FrontierRelicInstallResult,
+  type FrontierRelicModifiers,
   type RegionalMarketCommodity,
   type RegionalMarketEventId,
 } from '../game/world/livingWorld';
@@ -96,6 +101,7 @@ import {
   ensureDynamicHistfigsAndCorridors,
   generatePreLandingWorldHistory,
   getAutonomousScoutingState,
+  getWorldFrontlineEvents,
   loadMetaLegacyVault,
   negotiateEchoCityTreaty,
   requestFactionFavor,
@@ -110,6 +116,8 @@ import {
   type GeopoliticsLegacy17State,
   type HistfigStatus,
   type MetaLegacyVaultV1,
+  type WorldFrontlineEvent,
+  type WorldFrontlineEventKind,
 } from '../game/world/geopoliticsLegacy17';
 import {
   fulfillFactionCommission,
@@ -2420,6 +2428,405 @@ export function buildWorldTradePulseSummary(state: GameState): WorldTradePulseSu
   };
 }
 
+export type FrontierRelicUiStatus = 'undiscovered' | 'recovered' | 'installed';
+
+export interface FrontierRelicUiCard {
+  id: FrontierRelicId;
+  name: string;
+  uniqueBadge: string;
+  sourceNodeId: string;
+  sourceNodeName: string;
+  sourceVaultHint: string;
+  vaultDiscovered: boolean;
+  effectLabel: string;
+  description: string;
+  status: FrontierRelicUiStatus;
+  statusLabel: 'Undiscovered' | 'Recovered' | 'Installed';
+  discoveredDay: number | null;
+  installedDay: number | null;
+  steelCost: number;
+  stoneCost: number;
+  installButtonLabel: string;
+  missingSteel: number;
+  missingStone: number;
+  affordable: boolean;
+  canInstall: boolean;
+  disabledReason: string | null;
+  shortfallHint: string | null;
+}
+
+export interface FrontierRelicsUiViewModel {
+  discoveredCount: number;
+  installedCount: number;
+  totalCount: number;
+  pendingInstallCount: number;
+  headerCountLabel: string;
+  steelStock: number;
+  stoneStock: number;
+  campaignLocked: boolean;
+  modifiers: FrontierRelicModifiers;
+  summaryLine: string;
+  relics: FrontierRelicUiCard[];
+}
+
+const FRONTIER_RELIC_MODIFIER_LABELS: Readonly<Record<FrontierRelicId, string>> = {
+  archon_solar_lens: '+15% Solar Output',
+  orbital_star_compass: '-20% Expedition Travel',
+  cryo_seed_vault: '+18% Cold Crop Resilience',
+};
+
+const RELIC_STATUS_BADGE_CLASSES: Readonly<Record<FrontierRelicUiStatus, string>> = {
+  undiscovered: 'bg-[#11191C] border-[#94A3B8]/35 text-[#94A3B8]',
+  recovered: 'bg-[#E8AD55]/15 border-[#E8AD55]/55 text-[#FFCA80]',
+  installed: 'bg-[#71BD88]/18 border-[#71BD88]/55 text-[#9BDFAC]',
+};
+
+function makeSafeRelicReadState(state: GameState | null | undefined): GameState {
+  const s = (state && typeof state === 'object' ? state : {}) as Partial<GameState>;
+  const day =
+    typeof s.day === 'number' && Number.isFinite(s.day) ? Math.max(1, Math.floor(s.day)) : 1;
+  return {
+    ...s,
+    day,
+    colonyName: typeof s.colonyName === 'string' && s.colonyName.trim() ? s.colonyName : 'Frontier Camp',
+    pawns: Array.isArray(s.pawns) ? s.pawns : [],
+    worldNodes: Array.isArray(s.worldNodes) ? s.worldNodes : [],
+    resources:
+      s.resources && typeof s.resources === 'object'
+        ? s.resources
+        : {
+            wood: 0,
+            steel: 0,
+            stone: 0,
+            raw_food: 0,
+            meal: 0,
+            medicine: 0,
+            silver: 0,
+          },
+  } as GameState;
+}
+
+/**
+ * Pure read-only view-model builder for the Ancient Frontier Relics panel in WorldModal.
+ * Performs ZERO mutations on `state` and safely handles fresh, sparse, or legacy saves.
+ */
+export function buildFrontierRelicsUiViewModel(state: GameState): FrontierRelicsUiViewModel {
+  const safeState = makeSafeRelicReadState(state);
+  const summary = getInstalledRelicsSummary(safeState);
+  const steelStock = Math.max(0, Math.floor(safeState.resources?.steel ?? 0));
+  const stoneStock = Math.max(0, Math.floor(safeState.resources?.stone ?? 0));
+  const campaignLocked = Boolean(safeState.gameOver || safeState.victory);
+  const discoveredNodeIds = new Set(
+    (safeState.worldNodes ?? []).filter((n) => Boolean(n?.discovered)).map((n) => n.id)
+  );
+
+  const relics: FrontierRelicUiCard[] = summary.relics.map((item) => {
+    const status: FrontierRelicUiStatus = item.installed
+      ? 'installed'
+      : item.discovered
+        ? 'recovered'
+        : 'undiscovered';
+    const statusLabel: FrontierRelicUiCard['statusLabel'] =
+      status === 'installed' ? 'Installed' : status === 'recovered' ? 'Recovered' : 'Undiscovered';
+    const steelCost = item.installCost.steel;
+    const stoneCost = item.installCost.stone;
+    const missingSteel = Math.max(0, steelCost - steelStock);
+    const missingStone = Math.max(0, stoneCost - stoneStock);
+    const affordable = missingSteel === 0 && missingStone === 0;
+    const canInstall = status === 'recovered' && affordable && !campaignLocked;
+
+    let shortfallHint: string | null = null;
+    if (status === 'recovered' && !affordable) {
+      if (missingSteel > 0 && missingStone > 0) {
+        shortfallHint = `Need ${missingSteel} more Steel & ${missingStone} more Stone (${steelStock}/${steelCost} Steel · ${stoneStock}/${stoneCost} Stone)`;
+      } else if (missingSteel > 0) {
+        shortfallHint = `Need ${missingSteel} more Steel (${steelStock}/${steelCost} Steel)`;
+      } else {
+        shortfallHint = `Need ${missingStone} more Stone (${stoneStock}/${stoneCost} Stone)`;
+      }
+    }
+
+    let disabledReason: string | null = null;
+    if (status === 'installed') {
+      disabledReason = 'Already mounted on the town square pedestal.';
+    } else if (status === 'undiscovered') {
+      disabledReason = `Explore Stage-2 Vault (${item.sourceNodeName}) to recover.`;
+    } else if (campaignLocked) {
+      disabledReason = 'Cannot install relics after the campaign ends.';
+    } else if (shortfallHint) {
+      disabledReason = shortfallHint;
+    }
+
+    return {
+      id: item.id,
+      name: item.name,
+      uniqueBadge: '1-of-1 Unique',
+      sourceNodeId: item.sourceNodeId,
+      sourceNodeName: item.sourceNodeName,
+      sourceVaultHint: `Stage-2 Vault: ${item.sourceNodeName}`,
+      vaultDiscovered: discoveredNodeIds.has(item.sourceNodeId),
+      effectLabel: FRONTIER_RELIC_MODIFIER_LABELS[item.id] ?? item.effectLabel,
+      description: item.description,
+      status,
+      statusLabel,
+      discoveredDay: item.discoveredDay,
+      installedDay: item.installedDay,
+      steelCost,
+      stoneCost,
+      installButtonLabel: `Install (${steelCost} Steel · ${stoneCost} Stone)`,
+      missingSteel,
+      missingStone,
+      affordable,
+      canInstall,
+      disabledReason,
+      shortfallHint,
+    };
+  });
+
+  return {
+    discoveredCount: summary.discoveredCount,
+    installedCount: summary.installedCount,
+    totalCount: summary.totalCatalogCount,
+    pendingInstallCount: summary.pendingInstallIds.length,
+    headerCountLabel: `${summary.discoveredCount}/${summary.totalCatalogCount} Discovered · ${summary.installedCount} Installed`,
+    steelStock,
+    stoneStock,
+    campaignLocked,
+    modifiers: { ...summary.modifiers },
+    summaryLine: summary.summaryLine,
+    relics,
+  };
+}
+
+export interface FrontierRelicInstallActionResult extends Omit<FrontierRelicInstallResult, 'reason'> {
+  reason?: FrontierRelicInstallResult['reason'] | 'campaign_inactive';
+}
+
+/**
+ * Interactive action wrapper: Installs a recovered 1-of-1 Frontier Relic onto the colony
+ * town pedestal, atomically deducting 10 Steel and 8 Stone via `installFrontierRelic`.
+ * Safe on sparse/legacy/ended saves with ZERO partial mutations on failure.
+ */
+export function installFrontierRelicAction(
+  state: GameState,
+  relicId: FrontierRelicId
+): FrontierRelicInstallActionResult {
+  const safeRead = makeSafeRelicReadState(state);
+  const currentSummary = getInstalledRelicsSummary(safeRead);
+
+  if (!state || typeof state !== 'object') {
+    return {
+      ok: false,
+      relicId,
+      reason: 'invalid_relic',
+      costDeducted: { steel: 0, stone: 0 },
+      modifiers: currentSummary.modifiers,
+      message: 'Colony state is unavailable.',
+    };
+  }
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      relicId,
+      reason: 'campaign_inactive',
+      costDeducted: { steel: 0, stone: 0 },
+      modifiers: currentSummary.modifiers,
+      message: 'Cannot install relics after the campaign ends.',
+    };
+  }
+  if (!state.resources || typeof state.resources !== 'object') {
+    const target = currentSummary.relics.find((r) => r.id === relicId);
+    if (!target) {
+      return {
+        ok: false,
+        relicId,
+        reason: 'invalid_relic',
+        costDeducted: { steel: 0, stone: 0 },
+        modifiers: currentSummary.modifiers,
+        message: 'Unknown frontier relic.',
+      };
+    }
+    if (!target.discovered) {
+      return {
+        ok: false,
+        relicId,
+        reason: 'not_discovered',
+        costDeducted: { steel: 0, stone: 0 },
+        modifiers: currentSummary.modifiers,
+        message: `${target.name} has not been discovered yet — explore ${target.sourceNodeName} first.`,
+      };
+    }
+    if (target.installed) {
+      return {
+        ok: false,
+        relicId,
+        reason: 'already_installed',
+        costDeducted: { steel: 0, stone: 0 },
+        modifiers: currentSummary.modifiers,
+        message: `${target.name} is already mounted on its colony pedestal.`,
+      };
+    }
+    return {
+      ok: false,
+      relicId,
+      reason: 'insufficient_resources',
+      costDeducted: { steel: 0, stone: 0 },
+      missing: { steel: target.installCost.steel, stone: target.installCost.stone },
+      modifiers: currentSummary.modifiers,
+      message: `Need ${target.installCost.steel} Steel and ${target.installCost.stone} Stone to mount ${target.name}.`,
+    };
+  }
+
+  return installFrontierRelic(state, relicId);
+}
+
+export interface FrontlineWireEventView {
+  id: string;
+  worldDay: number;
+  dayLabel: string;
+  kind: WorldFrontlineEventKind;
+  kindLabel: 'Trade Treaty' | 'Regional Shortage' | 'Border Clash';
+  tone: 'positive' | 'warning' | 'danger';
+  corridorName: string;
+  headline: string;
+  impactSummary: string;
+  involvedFactions: string[];
+}
+
+export interface FrontlineWireUiViewModel {
+  isEmpty: boolean;
+  eventCount: number;
+  maxEvents: number;
+  countBadgeText: string;
+  emptyStateHeadline: string;
+  emptyStateBody: string;
+  events: FrontlineWireEventView[];
+}
+
+const MAX_FRONTLINE_WIRE_DISPLAY = 6;
+
+const FRONTLINE_KIND_META: Readonly<
+  Record<
+    WorldFrontlineEventKind,
+    { label: FrontlineWireEventView['kindLabel']; tone: FrontlineWireEventView['tone']; badgeClass: string }
+  >
+> = {
+  trade_treaty: {
+    label: 'Trade Treaty',
+    tone: 'positive',
+    badgeClass: 'bg-[#71BD88]/18 border-[#71BD88]/50 text-[#9BDFAC]',
+  },
+  regional_shortage: {
+    label: 'Regional Shortage',
+    tone: 'warning',
+    badgeClass: 'bg-[#E8AD55]/15 border-[#E8AD55]/50 text-[#FFCA80]',
+  },
+  border_clash: {
+    label: 'Border Clash',
+    tone: 'danger',
+    badgeClass: 'bg-[#E56358]/18 border-[#E56358]/50 text-[#F49A92]',
+  },
+};
+
+function sanitizeFrontlineWireText(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/\[Histfig\]\s*/gi, '')
+    .replace(/\bHISTFIG\b[:\s-]*/gi, '')
+    .replace(/\bHistfig\b[:\s-]*/g, '')
+    .replace(/\s*\((?:alive|dead|imprisoned|exiled)\)/gi, '')
+    .replace(/\boutlander_union\b/gi, 'Outlander Union')
+    .replace(/\bstarfarer_guild\b/gi, 'Starfarer Guild')
+    .replace(/\bbloodclaw_pirates\b/gi, 'Bloodclaw Raiders')
+    .replace(/\bmechanoid_hive\b/gi, 'Drift Automatons')
+    .replace(/\b(?:frontline|histfig|corridor|node|pawn|col|echo|arc|quest|event|offer)_[a-z0-9_-]+\b/gi, '')
+    .replace(/(?<=[.!?])\s+\d{1,4}$/g, '')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // Strip duplicated leading "Day N: Frontier Dispatch — " prefix so card chrome displays Day cleanly once
+  text = text.replace(/^Day\s+\d+:\s*(?:Frontier\s+(?:Dispatch|Wire)\s*[—:-]\s*)?/i, '').trim();
+  return text;
+}
+
+function sanitizeFrontlineEntityName(raw: string | undefined | null, fallback: string): string {
+  const cleaned = sanitizeFrontlineWireText(raw)
+    .replace(/^[-–—:·,\s]+|[-–—:·,\s]+$/g, '')
+    .trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+/**
+ * Pure read-only view-model builder for the Frontier Frontline Wire panel in WorldModal.
+ * Displays up to 6 external world events with clean frontier journalism (zero raw IDs,
+ * zero `[Histfig]`, zero `(alive)`/`(dead)` tags) and a calm Day-1 empty state.
+ * Performs ZERO mutations on `state` and safely handles fresh, sparse, or legacy saves.
+ */
+export function buildFrontlineWireUiViewModel(state: GameState): FrontlineWireUiViewModel {
+  const safeState = makeSafeRelicReadState(state);
+  const rawEvents: WorldFrontlineEvent[] = getWorldFrontlineEvents(safeState);
+
+  const normalized: FrontlineWireEventView[] = rawEvents
+    .filter((ev): ev is WorldFrontlineEvent => Boolean(ev && typeof ev === 'object'))
+    .slice(-MAX_FRONTLINE_WIRE_DISPLAY)
+    .reverse()
+    .map((ev, idx) => {
+      const kind: WorldFrontlineEventKind =
+        ev.kind === 'trade_treaty' || ev.kind === 'regional_shortage' || ev.kind === 'border_clash'
+          ? ev.kind
+          : 'trade_treaty';
+      const meta = FRONTLINE_KIND_META[kind];
+      const worldDay =
+        typeof ev.worldDay === 'number' && Number.isFinite(ev.worldDay)
+          ? Math.max(1, Math.floor(ev.worldDay))
+          : 1;
+      const corridorName = sanitizeFrontlineEntityName(ev.corridorName, 'Frontier Trade Route');
+      const involvedFactions = Array.isArray(ev.involvedFactions)
+        ? ev.involvedFactions
+            .map((name) => sanitizeFrontlineEntityName(name, ''))
+            .filter((name, i, arr) => name.length > 0 && arr.indexOf(name) === i)
+            .slice(0, 3)
+        : [];
+      const fallbackHeadline =
+        kind === 'trade_treaty'
+          ? `Regional factions ratified a caravan agreement along ${corridorName}.`
+          : kind === 'regional_shortage'
+            ? `Supply shortages tightened frontier freight along ${corridorName}.`
+            : `Border skirmishes disrupted outer patrols along ${corridorName}.`;
+      const headline = sanitizeFrontlineWireText(ev.headline) || fallbackHeadline;
+      const impactSummary =
+        sanitizeFrontlineWireText(ev.impactSummary) ||
+        `Regional conditions shifted along ${corridorName}.`;
+
+      return {
+        id: typeof ev.id === 'string' && ev.id.trim().length > 0 ? ev.id : `wire-${worldDay}-${idx}`,
+        worldDay,
+        dayLabel: `Day ${worldDay}`,
+        kind,
+        kindLabel: meta.label,
+        tone: meta.tone,
+        corridorName,
+        headline,
+        impactSummary,
+        involvedFactions,
+      };
+    });
+
+  return {
+    isEmpty: normalized.length === 0,
+    eventCount: normalized.length,
+    maxEvents: MAX_FRONTLINE_WIRE_DISPLAY,
+    countBadgeText:
+      normalized.length === 0
+        ? 'Quiet Wire'
+        : `${normalized.length}/${MAX_FRONTLINE_WIRE_DISPLAY} Dispatches`,
+    emptyStateHeadline: 'Frontier Wire Quiet',
+    emptyStateBody:
+      'Distant factions have not broadcast new treaties, shortages, or border clashes yet. Regional dispatches begin arriving after Day 2.',
+    events: normalized,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'map',
@@ -2439,6 +2846,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   });
   const [selectedSquadIds, setSelectedSquadIds] = useState<string[]>([]);
   const [dilemmaFeedback, setDilemmaFeedback] = useState<string | null>(null);
+  const [relicFeedback, setRelicFeedback] = useState<string | null>(null);
   const [owedFeedback, setOwedFeedback] = useState<string | null>(null);
   const [proposalFeedback, setProposalFeedback] = useState('');
 
@@ -2485,6 +2893,16 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const mysteryChainsSummary = buildMysteryChainsSummary(state);
   const autoScoutingSummary = buildAutoScoutingHudSummary(state);
   const worldTradePulse = buildWorldTradePulseSummary(state);
+  const frontierRelicsVm = buildFrontierRelicsUiViewModel(state);
+  const frontlineWireVm = buildFrontlineWireUiViewModel(state);
+
+  const handleInstallFrontierRelic = (relicId: FrontierRelicId) => {
+    const res = installFrontierRelicAction(state, relicId);
+    setRelicFeedback(res.message);
+    if (res.ok) {
+      onMutate();
+    }
+  };
 
   const focusMysteryNode = (nodeId: string | null) => {
     if (!nodeId) return;
@@ -4160,6 +4578,155 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Wave 20 Track 3: Ancient Frontier Relics Panel */}
+              <section
+                data-testid="frontier-relics-panel"
+                className="rim-panel min-w-0 rounded-2xl p-3 sm:p-3.5 space-y-3 border border-[#E8AD55]/30"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Landmark className="w-4 h-4 text-[#E8AD55] shrink-0" />
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-[0.08em] text-[#F1EDE2] break-words">
+                      Ancient Frontier Relics
+                    </h3>
+                  </div>
+                  <span
+                    data-testid="frontier-relics-count"
+                    className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#162125] border border-[#E8AD55]/35 text-[#FFCA80] rf-nums shrink-0"
+                  >
+                    {frontierRelicsVm.headerCountLabel}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                  Unique 1-of-1 pre-collapse relics recovered from Stage-2 Mystery Vaults. Mount recovered relics onto town square pedestals for permanent colony-wide bonuses.
+                </p>
+
+                {relicFeedback && (
+                  <div
+                    role="status"
+                    data-testid="frontier-relics-feedback"
+                    className="rounded-xl bg-[#1C282D] border border-[#71BD88]/55 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <p className="text-xs font-semibold text-[#F1EDE2] min-w-0 break-words flex-1">
+                      {relicFeedback}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setRelicFeedback(null)}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  data-testid="frontier-relics-grid"
+                  className="grid grid-cols-1 md:grid-cols-3 gap-2"
+                >
+                  {frontierRelicsVm.relics.map((relic) => (
+                    <article
+                      key={relic.id}
+                      data-testid={`frontier-relic-${relic.id}`}
+                      className={`min-w-0 rounded-xl bg-[#162125] border p-2.5 flex flex-col justify-between gap-2.5 ${
+                        relic.status === 'installed'
+                          ? 'border-[#71BD88]/45'
+                          : relic.status === 'recovered'
+                            ? 'border-[#E8AD55]/55'
+                            : 'border-[#AEC0C1]/20'
+                      }`}
+                    >
+                      <div className="space-y-2 min-w-0">
+                        <div className="flex flex-wrap items-start justify-between gap-1.5 min-w-0">
+                          <div className="min-w-0 flex-1">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] leading-snug break-words">
+                              {relic.name}
+                            </h4>
+                            <div className="text-[10px] font-semibold text-[#94A3B8] leading-tight">
+                              {relic.uniqueBadge}
+                            </div>
+                          </div>
+                          <span
+                            data-testid={`frontier-relic-status-${relic.id}`}
+                            className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md border shrink-0 whitespace-nowrap ${
+                              RELIC_STATUS_BADGE_CLASSES[relic.status]
+                            }`}
+                          >
+                            {relic.statusLabel}
+                          </span>
+                        </div>
+
+                        <div
+                          data-testid={`frontier-relic-effect-${relic.id}`}
+                          className={`rounded-lg px-2 py-1.5 border text-[11px] font-extrabold leading-snug break-words ${
+                            relic.status === 'installed'
+                              ? 'bg-[#172B22]/90 border-[#71BD88]/40 text-[#9BDFAC]'
+                              : 'bg-[#11191C]/85 border-[#E8AD55]/25 text-[#FFCA80]'
+                          }`}
+                        >
+                          {relic.effectLabel}
+                        </div>
+
+                        <div
+                          data-testid={`frontier-relic-source-${relic.id}`}
+                          className="text-[11px] font-semibold text-[#A1DCEB] leading-snug break-words"
+                        >
+                          {relic.sourceVaultHint}
+                        </div>
+
+                        <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                          {relic.description}
+                        </p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        {relic.status === 'recovered' ? (
+                          <>
+                            <button
+                              type="button"
+                              data-testid={`frontier-relic-install-${relic.id}`}
+                              disabled={!relic.canInstall}
+                              onClick={() => handleInstallFrontierRelic(relic.id)}
+                              className="w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold border transition flex items-center justify-center gap-1.5 bg-[#E8AD55]/20 border-[#E8AD55]/75 text-[#FFCA80] hover:bg-[#E8AD55]/30 disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                              <span className="break-words">{relic.installButtonLabel}</span>
+                            </button>
+                            {!relic.canInstall && relic.disabledReason && (
+                              <p
+                                data-testid={`frontier-relic-shortfall-${relic.id}`}
+                                className="text-[11px] font-medium text-[#F1A543] leading-snug break-words rf-nums"
+                              >
+                                {relic.disabledReason}
+                              </p>
+                            )}
+                          </>
+                        ) : relic.status === 'installed' ? (
+                          <div
+                            data-testid={`frontier-relic-installed-badge-${relic.id}`}
+                            className="rounded-xl bg-[#172B22]/90 border border-[#71BD88]/45 px-2.5 py-2 text-[11px] font-bold text-[#9BDFAC] flex items-center gap-1.5 min-w-0"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span className="break-words">
+                              Mounted on Town Pedestal
+                              {relic.installedDay !== null ? ` · Day ${relic.installedDay}` : ''}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-[#11191C]/85 border border-white/10 px-2.5 py-2 text-[11px] text-[#94A3B8] flex items-center gap-1.5 min-w-0">
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span className="break-words">
+                              Explore {relic.sourceNodeName} to recover
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
             </div>
           )}
 
@@ -4588,6 +5155,94 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                   <p className="text-xs text-[#AEC0C1]">
                     No active commissions on the board yet. Solicit a regional commission to accept a supply contract.
                   </p>
+                )}
+              </section>
+
+              {/* Wave 20 Track 3: Frontier Frontline Wire Panel */}
+              <section
+                data-testid="frontier-frontline-panel"
+                className="rim-panel min-w-0 rounded-2xl p-3 sm:p-3.5 space-y-2.5 border border-[#65B5CE]/30"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Radio className="w-4 h-4 text-[#65B5CE] shrink-0" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2] break-words">
+                      Frontier Frontline Wire
+                    </h3>
+                  </div>
+                  <span
+                    data-testid="frontier-frontline-count"
+                    className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#162125] border border-[#65B5CE]/35 text-[#A1DCEB] rf-nums shrink-0"
+                  >
+                    {frontlineWireVm.countBadgeText}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                  External regional dispatches tracking faction trade treaties, supply shortages, and border clashes across Drift-7.
+                </p>
+
+                {frontlineWireVm.isEmpty ? (
+                  <div
+                    data-testid="frontier-frontline-empty"
+                    className="rounded-xl bg-[#162125]/85 border border-[#AEC0C1]/18 p-3 space-y-1 min-w-0"
+                  >
+                    <div className="text-xs font-bold text-[#F1EDE2] break-words">
+                      {frontlineWireVm.emptyStateHeadline}
+                    </div>
+                    <p className="text-xs text-[#AEC0C1] leading-snug break-words">
+                      {frontlineWireVm.emptyStateBody}
+                    </p>
+                  </div>
+                ) : (
+                  <div data-testid="frontier-frontline-list" className="space-y-2">
+                    {frontlineWireVm.events.map((ev) => (
+                      <article
+                        key={ev.id}
+                        data-testid={`frontline-event-${ev.id}`}
+                        className="min-w-0 rounded-xl bg-[#162125] border border-[#AEC0C1]/20 p-2.5 space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span
+                              className={`text-[10px] font-extrabold uppercase tracking-[0.06em] px-2 py-0.5 rounded-md border shrink-0 whitespace-nowrap ${
+                                FRONTLINE_KIND_META[ev.kind].badgeClass
+                              }`}
+                            >
+                              {ev.kindLabel}
+                            </span>
+                            <span className="text-[11px] font-bold text-[#A1DCEB] break-words">
+                              {ev.corridorName}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#11191C] border border-[#AEC0C1]/20 text-[#AEC0C1] rf-nums shrink-0 whitespace-nowrap">
+                            {ev.dayLabel}
+                          </span>
+                        </div>
+
+                        <p className="text-xs font-semibold text-[#F1EDE2] leading-snug break-words">
+                          {ev.headline}
+                        </p>
+
+                        <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                          {ev.impactSummary}
+                        </p>
+
+                        {ev.involvedFactions.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {ev.involvedFactions.map((facName) => (
+                              <span
+                                key={facName}
+                                className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#11191C]/90 border border-white/10 text-[#DAE4E5] break-words"
+                              >
+                                {facName}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
                 )}
               </section>
 

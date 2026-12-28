@@ -33,15 +33,23 @@ import {
   advanceCalendarLifeStages,
   applyKinshipScaledGrief,
   enforceLifeStageGuardrails,
+  findActivePublicHearingCase,
   getCivicPolitics16State,
   isColonyFestivalDay,
   reconcileAllDelegatedCommitments,
+  stepCulturalTraditionsAndHearings,
   stepOrganicEnterprisesAndFestivals,
   type CivicPolitics16State,
 } from './social/civicPolitics16';
 import {
+  adoptColonyTradition,
   COLONY_EDICT_CATALOG,
+  COLONY_TRADITION_CATALOG,
   getActiveColonyEdicts,
+  getActiveColonyTraditions,
+  getAllColonyTraditionStatuses,
+  type ColonyTraditionId,
+  type SocietyLegacy16State,
 } from './social/societyLegacy16';
 import {
   advanceSariStage,
@@ -82,19 +90,25 @@ import { announce, type NewsCategory } from './world/campNews';
 import {
   ensureGeopoliticsLegacy17,
   generatePreLandingWorldHistory,
+  getWorldFrontlineEvents,
   registerAutonomousCity,
   stepAutonomousCityPolitics,
   stepLodgingGuestsDay,
+  stepWorldFrontlineEvents,
   type GeopoliticsLegacy17State,
 } from './world/geopoliticsLegacy17';
 import {
+  FRONTIER_RELIC_CATALOG,
   fulfillArtisanContract,
   getArtisanContractInventoryCount,
+  getInstalledRelicsSummary,
   getOpenArtisanContracts,
   getRegionalMarketModifiers,
+  installFrontierRelic,
   stepArtisanContractsDay,
   stepRegionalMarketCycle,
   type ArtisanContractItemKey,
+  type FrontierRelicId,
 } from './world/livingWorld';
 import { computeCellarShelfLife } from './world/pantryCare';
 import {
@@ -105,7 +119,7 @@ import {
   stepOrbitalProgram,
   type TransportAndOrbit17State,
 } from './world/transportAndOrbit17';
-import { syncWorldDay } from './world/worldCalendar';
+import { getWorldDay, syncWorldDay } from './world/worldCalendar';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -218,6 +232,7 @@ type BridgeAugmentedState = GameState & {
   signatureStories16?: SignatureStories16State;
   everydayBonds16?: EverydayBonds16State;
   civicPolitics16?: CivicPolitics16State;
+  societyLegacy16?: SocietyLegacy16State;
   civicSystems14?: CivicSystems14State;
   tacticalMedicine17?: TacticalMedicine17State;
   geopoliticsLegacy17?: GeopoliticsLegacy17State;
@@ -241,10 +256,40 @@ export interface AutopilotGuildContractResult {
   trustGain: number;
 }
 
+export interface AutopilotCultureAndRelicsResult {
+  traditionAdopted: ColonyTraditionId | null;
+  traditionReason:
+    | 'adopted'
+    | 'not_hands_free'
+    | 'too_early'
+    | 'already_adopted_today'
+    | 'emergency'
+    | 'critical_food'
+    | 'pending_weapon_orders'
+    | 'no_eligible_tradition'
+    | 'game_ended';
+  relicInstalled: FrontierRelicId | null;
+  relicReason:
+    | 'installed'
+    | 'not_hands_free'
+    | 'too_early'
+    | 'already_installed_today'
+    | 'emergency'
+    | 'critical_food'
+    | 'pending_weapon_orders'
+    | 'insufficient_buffer'
+    | 'no_pending_relic'
+    | 'game_ended';
+  steelSpent: number;
+  stoneSpent: number;
+}
+
 interface BridgeRuntimeClock {
   lastCoarseSim: number;
   lastDailyBoundaryDay: number;
   lastAutoContractDay: number;
+  lastAutoTraditionDay: number;
+  lastAutoRelicDay: number;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
   deerBushObservedKey: string;
@@ -297,6 +342,8 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastCoarseSim: -Infinity,
     lastDailyBoundaryDay: 0,
     lastAutoContractDay: 0,
+    lastAutoTraditionDay: 0,
+    lastAutoRelicDay: 0,
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
     deerBushObservedKey: '',
@@ -1033,7 +1080,8 @@ function stepEverydayBondsAndPoliticsLive(
     }
   }
 
-  // 6. Calendar life-stage sync, organic enterprises, festivals, daily edict tradeoffs & family legacy
+  // 6. Calendar life-stage sync, organic enterprises, festivals, daily edict tradeoffs,
+  //    cultural traditions & public hearings, and family legacy
   if (dailyDue) {
     advanceCalendarLifeStages(s);
     enforceLifeStageGuardrails(s);
@@ -1041,6 +1089,10 @@ function stepEverydayBondsAndPoliticsLive(
     // (both are strictly day-guarded, ensuring Days 1..3 edicts apply once per day and
     // Day 4+ enterprises/festivals never double-apply).
     stepOrganicEnterprisesAndFestivals(s);
+    // Wave 20 Track 1: Live Cultural Traditions & Public Hearth Hearings (strictly day-guarded)
+    if ((politics.lastCultureStepDay ?? 0) < s.day) {
+      stepCulturalTraditionsAndHearings(s);
+    }
     // Wave 16: Live Multi-Generation Family Legacy & Hearth Mentorship (once per day;
     // preserves closed-gate zero-spawn safety automatically when invite/opt-in is off).
     if ((bonds.familyLegacy?.lastStepDay ?? 0) < s.day) {
@@ -1128,6 +1180,19 @@ function stepEverydayBondsAndPoliticsLive(
   }
   if (Array.isArray(politics.festivalHistory) && politics.festivalHistory.length > 8) {
     politics.festivalHistory.splice(0, politics.festivalHistory.length - 8);
+  }
+  if (Array.isArray(politics.hearingHistory) && politics.hearingHistory.length > 6) {
+    politics.hearingHistory.splice(0, politics.hearingHistory.length - 6);
+  }
+  if (
+    Array.isArray(politics.readyTraditionNotified) &&
+    politics.readyTraditionNotified.length > 4
+  ) {
+    politics.readyTraditionNotified.splice(0, politics.readyTraditionNotified.length - 4);
+  }
+  const society = (s as BridgeAugmentedState).societyLegacy16;
+  if (society && Array.isArray(society.colonyHistory) && society.colonyHistory.length > 16) {
+    society.colonyHistory.splice(0, society.colonyHistory.length - 16);
   }
 }
 
@@ -1335,9 +1400,19 @@ function stepGeopoliticsTacticalAndEndingsLive(
     tickCrisisDeadlines(s);
   }
 
-  // 3. Daily boundary: world calendar sync, lodging guests, autonomous cities, orbital check
+  // 3. Daily boundary: world calendar sync, frontline events, lodging guests, autonomous cities, orbital check
   if (dailyDue) {
     syncWorldDay(s);
+    // Wave 20 Track 1: Live World Frontline Events (guarded against same-day double-stepping
+    // with stepLivingWorldDay and avoids Day-1 histfig/corridor allocation bloat).
+    const worldDay = getWorldDay(s);
+    if (
+      worldDay >= 2 &&
+      (geo.lastFrontlineEventWorldDay === undefined ||
+        worldDay > geo.lastFrontlineEventWorldDay)
+    ) {
+      stepWorldFrontlineEvents(s);
+    }
     const daysElapsed =
       clock.lastDailyBoundaryDay > 0 ? Math.max(1, s.day - clock.lastDailyBoundaryDay) : 0;
     if (daysElapsed > 0) {
@@ -1368,6 +1443,12 @@ function stepGeopoliticsTacticalAndEndingsLive(
         geo.lodgingGuests = [...staying, ...departed];
       }
     }
+  }
+  if (Array.isArray(geo.frontlineEvents) && geo.frontlineEvents.length > 6) {
+    geo.frontlineEvents.splice(0, geo.frontlineEvents.length - 6);
+  }
+  if (Array.isArray(s.worldNews) && s.worldNews.length > 8) {
+    s.worldNews.length = 8;
   }
 
   // 3b. Wave 12: Sync physical walking map pawns for Frontier Inn guests (strictly visitor faction, max 3)
@@ -1605,6 +1686,184 @@ export function stepAutopilotGuildContracts(s: GameState): AutopilotGuildContrac
   };
 }
 
+/**
+ * Autopilot Day 6+ organic cultural tradition adoption & paid Frontier Relic installation
+ * (Wave 20 Track 1). Runs ONLY when hands-free Autopilot is active (`handsFreeActive(s)`),
+ * Day >= 6, ZERO active emergencies (raids, fires, downed/bleeding/hungry colonists),
+ * non-critical food reserves (`effectiveMeals >= pop * 3`), and ZERO pending `weaponQueue`
+ * orders. Relic installation strictly requires `steel >= 35 && stone >= 25` so real
+ * 10 Steel / 8 Stone costs leave safe survival buffers. Zero freebies!
+ */
+export function stepAutopilotCultureAndRelics(
+  s: GameState
+): AutopilotCultureAndRelicsResult {
+  if (!s || s.gameOver || s.victory) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'game_ended',
+      relicInstalled: null,
+      relicReason: 'game_ended',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+  if (!handsFreeActive(s)) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'not_hands_free',
+      relicInstalled: null,
+      relicReason: 'not_hands_free',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < 6) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'too_early',
+      relicInstalled: null,
+      relicReason: 'too_early',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  if (hasActiveColonyEmergency(s, campCrew)) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'emergency',
+      relicInstalled: null,
+      relicReason: 'emergency',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+
+  const pop = Math.max(1, campCrew.length);
+  const effectiveMeals =
+    Math.floor(s.resources.meal ?? 0) + Math.floor((s.resources.raw_food ?? 0) * 0.5);
+  if (effectiveMeals < pop * 3) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'critical_food',
+      relicInstalled: null,
+      relicReason: 'critical_food',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+
+  if (weaponQueue(s).length > 0) {
+    return {
+      traditionAdopted: null,
+      traditionReason: 'pending_weapon_orders',
+      relicInstalled: null,
+      relicReason: 'pending_weapon_orders',
+      steelSpent: 0,
+      stoneSpent: 0,
+    };
+  }
+
+  const clock = getOrCreateClock(s);
+  let traditionAdopted: ColonyTraditionId | null = null;
+  let traditionReason: AutopilotCultureAndRelicsResult['traditionReason'] =
+    'no_eligible_tradition';
+
+  // 1. Organic milestone tradition adoption (max 1 per day; adoptColonyTradition enforces milestones & max 2)
+  if (clock.lastAutoTraditionDay >= day) {
+    traditionReason = 'already_adopted_today';
+  } else {
+    const statuses = getAllColonyTraditionStatuses(s);
+    const avgMood =
+      campCrew.reduce((sum, p) => sum + (p.mood ?? 60), 0) / Math.max(1, campCrew.length);
+    const preferredOrder: readonly ColonyTraditionId[] = [
+      'iron_guild_oath',
+      'hearth_storytellers',
+      'frontier_hospitality',
+      'vigilant_militia',
+    ];
+    const candidateId = preferredOrder.find((id) => {
+      const st = statuses.find((x) => x.id === id);
+      if (!st || !st.canAdopt) return false;
+      if (id === 'vigilant_militia' && avgMood < 55) return false;
+      return true;
+    });
+    if (candidateId) {
+      const res = adoptColonyTradition(s, candidateId);
+      if (res.ok) {
+        clock.lastAutoTraditionDay = day;
+        traditionAdopted = candidateId;
+        traditionReason = 'adopted';
+        if (s.campNews && s.campNews.entries.length > 6) {
+          s.campNews.entries.length = 6;
+        }
+      }
+    }
+  }
+
+  // 2. Paid 1-of-1 Frontier Relic installation (max 1 per day; strictly requires steel >= 35 & stone >= 25)
+  let relicInstalled: FrontierRelicId | null = null;
+  let relicReason: AutopilotCultureAndRelicsResult['relicReason'] = 'no_pending_relic';
+  let steelSpent = 0;
+  let stoneSpent = 0;
+
+  if (clock.lastAutoRelicDay >= day) {
+    relicReason = 'already_installed_today';
+  } else {
+    const relicsSummary = getInstalledRelicsSummary(s);
+    if (relicsSummary.pendingInstallIds.length > 0) {
+      const steelNow = Math.floor(s.resources.steel ?? 0);
+      const stoneNow = Math.floor(s.resources.stone ?? 0);
+      if (steelNow < 35 || stoneNow < 25) {
+        relicReason = 'insufficient_buffer';
+      } else {
+        const relicOrder: readonly FrontierRelicId[] = [
+          'archon_solar_lens',
+          'cryo_seed_vault',
+          'orbital_star_compass',
+        ];
+        const chosenRelic = relicOrder.find((id) =>
+          relicsSummary.pendingInstallIds.includes(id)
+        );
+        if (chosenRelic) {
+          const res = installFrontierRelic(s, chosenRelic);
+          if (res.ok) {
+            clock.lastAutoRelicDay = day;
+            relicInstalled = chosenRelic;
+            relicReason = 'installed';
+            steelSpent = res.costDeducted.steel;
+            stoneSpent = res.costDeducted.stone;
+            const speaker = campCrew[0];
+            if (speaker && res.relic) {
+              announce(s, {
+                actor: speaker,
+                category: 'house',
+                title: 'Frontier Relic Mounted',
+                text: `Mounted ${res.relic.name} (${res.relic.effectLabel}) on the town pedestal (-${steelSpent} Steel, -${stoneSpent} Stone).`,
+                plan: `relic_install_${chosenRelic}_${day}`,
+              });
+              if (s.campNews && s.campNews.entries.length > 6) {
+                s.campNews.entries.length = 6;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    traditionAdopted,
+    traditionReason,
+    relicInstalled,
+    relicReason,
+    steelSpent,
+    stoneSpent,
+  };
+}
+
 // ============================================================================
 // Public Entry Points
 // ============================================================================
@@ -1647,10 +1906,11 @@ export function stepLiveRuntimeBridge(s: GameState): void {
   // 4. World history, flank raid memory, lodging guests, distant cities & ending readiness
   stepGeopoliticsTacticalAndEndingsLive(s, clock, dailyDue);
 
-  // 5. Daily regional market & artisan guild contract sync + Autopilot surplus fulfillment
+  // 5. Daily regional market & artisan guild contract sync + Autopilot surplus fulfillment & Day 6+ culture/relics
   if (dailyDue) {
     ensureRegionalMarketAndContractsCurrent(s);
     stepAutopilotGuildContracts(s);
+    stepAutopilotCultureAndRelics(s);
   }
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
@@ -1860,6 +2120,30 @@ export function getLiveColonyRuntimeSnapshot(s: GameState): LiveColonyRuntimeSna
     highlights.push(
       `Family Heirloom: "${latestHeirloom.itemName}" (${latestHeirloom.houseName}).`
     );
+  }
+  const activeTraditions = getActiveColonyTraditions(s);
+  if (activeTraditions.length > 0 && highlights.length < 6) {
+    const traditionLabels = activeTraditions
+      .map((id) => COLONY_TRADITION_CATALOG[id].label)
+      .join(', ');
+    highlights.push(`Cultural Traditions (${activeTraditions.length}): ${traditionLabels}.`);
+  }
+  const pendingHearing = findActivePublicHearingCase(s);
+  if (pendingHearing && highlights.length < 6) {
+    highlights.push(`Public Hearing: ${pendingHearing.headline} (${pendingHearing.venueLabel}).`);
+  }
+  const relicsSummary = getInstalledRelicsSummary(s);
+  if (relicsSummary.installedIds.length > 0 && highlights.length < 6) {
+    const relicLabels = relicsSummary.installedIds
+      .map((id) => `${FRONTIER_RELIC_CATALOG[id].name} (${FRONTIER_RELIC_CATALOG[id].effectLabel})`)
+      .join(', ');
+    highlights.push(`Installed Relics (${relicsSummary.installedIds.length}): ${relicLabels}.`);
+  }
+  const frontlineEvents = getWorldFrontlineEvents(s);
+  const latestFrontline =
+    frontlineEvents.length > 0 ? frontlineEvents[frontlineEvents.length - 1] : null;
+  if (latestFrontline && highlights.length < 6) {
+    highlights.push(`Frontline Dispatch: ${latestFrontline.impactSummary}`);
   }
   const openContracts = getOpenArtisanContracts(s);
   const readyContract = openContracts.find(

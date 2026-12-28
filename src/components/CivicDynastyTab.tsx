@@ -61,32 +61,47 @@ import {
   type SariArcStage,
 } from '../game/social/everydayBonds16';
 import {
+  buildCultureAndHearingsSummary,
   canHoldColonyFestival,
+  convenePublicHearing,
   FESTIVAL_COOLDOWN_DAYS,
   getEffectiveFestivalWorkMultiplier,
   isColonyFestivalDay,
+  MAX_HEARING_HISTORY,
+  PUBLIC_HEARING_COOLDOWN_DAYS,
   triggerColonyFestival,
   type CivicPolitics16State,
   type ColonyFestivalEligibility,
   type ColonyFestivalKind,
   type ColonyFestivalRecord,
   type CommitmentKind,
+  type ConvenePublicHearingResult,
   type EnterpriseKind,
   type PrivateEnterprise,
+  type PublicHearingDisputeKind,
+  type PublicHearingRuling,
   type TriggerColonyFestivalResult,
 } from '../game/social/civicPolitics16';
 import { buildFamilyTreeSnapshot, type FamilyTreeNode } from '../game/social/familyGenerations';
 import {
+  adoptColonyTradition,
   COLONY_EDICT_CATALOG,
   COLONY_EDICT_IDS,
+  COLONY_TRADITION_CATALOG,
+  COLONY_TRADITION_IDS,
   enactColonyEdict as enactCharterEdict,
   getActiveColonyEdicts,
   getActiveEdictModifiers,
+  getColonyTraditionModifiers,
   MAX_ACTIVE_COLONY_EDICTS,
+  MAX_COLONY_TRADITIONS,
   repealColonyEdict as repealCharterEdict,
+  type AdoptColonyTraditionResult,
   type ColonyEdictActionResult,
   type ColonyEdictId,
   type ColonyEdictModifiers,
+  type ColonyTraditionId,
+  type ColonyTraditionModifiers,
   type HookActionKind,
   type HookStrength,
   type HookUseResult,
@@ -2718,6 +2733,705 @@ export function toggleFamilyGrowthAction(state: GameState): {
   };
 }
 
+// ============================================================================
+// Wave 20 Track 2: Colony Cultural Traditions & Public Hearth Assemblies UI
+// ============================================================================
+
+export const PUBLIC_HEARING_RULINGS: readonly PublicHearingRuling[] = [
+  'forgive_and_reconcile',
+  'fine_and_restitution',
+  'public_censure',
+] as const;
+
+export const PUBLIC_HEARING_CALM_EMPTY_STATE =
+  'Camp spirits are calm — no open tension, rumor, or debt disputes await a hearth assembly.';
+
+export interface CultureTraditionUiItem {
+  id: ColonyTraditionId;
+  label: string;
+  motto: string;
+  adopted: boolean;
+  unlocked: boolean;
+  canAdopt: boolean;
+  statusKind: 'adopted' | 'ready' | 'limit_reached' | 'locked';
+  statusLabel: string;
+  unlockRequirement: string;
+  unlockDetail: string;
+  progressCurrent: number;
+  progressTarget: number;
+  progressPercent: number;
+  progressLabel: string;
+  benefit: string;
+  tradeoff: string;
+  disabledReason: string | null;
+}
+
+export interface CultureTraditionsUiViewModel {
+  day: number;
+  activeCount: number;
+  maxTraditions: number;
+  slotsRemaining: number;
+  slotsFull: boolean;
+  adoptedSummary: string;
+  readyToAdoptCount: number;
+  unlockedCount: number;
+  traditions: CultureTraditionUiItem[];
+  modifiers: ColonyTraditionModifiers;
+  campaignEnded: boolean;
+  briefing: string;
+}
+
+export type PublicHearingSeverity = 'low' | 'moderate' | 'high';
+
+export interface HearingRestitutionPreview {
+  suggestedFineSilver: number;
+  expectedTransferSilver: number;
+  sourceLabel: string;
+  recipientLabel: string;
+  summary: string;
+}
+
+export interface PublicHearingActiveCaseUi {
+  disputeKind: PublicHearingDisputeKind;
+  disputeLabel: string;
+  subjectPawnId: string;
+  subjectName: string;
+  counterpartyPawnId?: string;
+  counterpartyName?: string;
+  partiesLabel: string;
+  venueLabel: string;
+  headline: string;
+  reason: string;
+  severity: PublicHearingSeverity;
+  severityLabel: string;
+  suggestedFineSilver: number;
+  restitutionPreview: HearingRestitutionPreview;
+}
+
+export interface PublicHearingRulingOptionUi {
+  ruling: PublicHearingRuling;
+  label: string;
+  effectSummary: string;
+  zeroSumPreview: string | null;
+  canSelect: boolean;
+  disabledReason: string | null;
+}
+
+export interface PublicHearingHistoryUiItem {
+  day: number;
+  ruling: PublicHearingRuling;
+  rulingLabel: string;
+  subjectName: string;
+  counterpartyName?: string;
+  partiesLabel: string;
+  venueLabel: string;
+  silverTransferred: number;
+  civicAuthorityDelta: number;
+  narrative: string;
+}
+
+export interface PublicHearingsUiViewModel {
+  day: number;
+  civicAuthority: number;
+  effectiveCivicAuthority: number;
+  cooldownDaysTotal: number;
+  cooldownRemainingDays: number;
+  cooldownLabel: string | null;
+  canConvene: boolean;
+  isCalm: boolean;
+  statusLabel: string;
+  emptyStateMessage: string;
+  activeCase: PublicHearingActiveCaseUi | null;
+  rulings: PublicHearingRulingOptionUi[];
+  recentHearings: PublicHearingHistoryUiItem[];
+  campaignEnded: boolean;
+  briefing: string;
+}
+
+const HEARING_RULING_DISPLAY_LABELS: Record<PublicHearingRuling, string> = {
+  forgive_and_reconcile: 'Forgive & Reconcile',
+  fine_and_restitution: 'Fine & Restitution',
+  public_censure: 'Public Censure',
+};
+
+const HEARING_SEVERITY_LABELS: Record<PublicHearingSeverity, string> = {
+  low: 'Low Severity',
+  moderate: 'Moderate Severity',
+  high: 'High Severity',
+};
+
+function sanitizeHearingCopy(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/\[histfig\]/gi, '')
+    .replace(/\(\s*(?:alive|dead)\s*\)/gi, '')
+    .replace(/\b[a-z][a-z0-9]*_[a-z0-9_]+\b/gi, '')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function peekPatronSilverReadOnly(state: StateWithOptionalDepth, pawnId: string): number {
+  const wallet = state.civicPolitics16?.patronWallets?.[pawnId];
+  if (typeof wallet === 'number' && Number.isFinite(wallet)) {
+    return Math.max(0, Math.floor(wallet));
+  }
+  const econAccount = state.economy?.accounts?.find((a) => a.id === pawnId);
+  return econAccount && Number.isFinite(econAccount.silver)
+    ? Math.max(0, Math.floor(econAccount.silver))
+    : 0;
+}
+
+function hasTileBlueprintType(state: StateWithOptionalDepth, targets: readonly string[]): boolean {
+  if (!Array.isArray(state.tiles)) return false;
+  for (let y = 0; y < state.tiles.length; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < row.length; x++) {
+      const bpType = row[x]?.blueprint?.structure;
+      if (bpType && targets.includes(bpType)) return true;
+    }
+  }
+  return false;
+}
+
+function computeTraditionProgress(
+  safeState: StateWithOptionalDepth,
+  id: ColonyTraditionId,
+  unlocked: boolean
+): { current: number; target: number; percent: number; label: string } {
+  if (unlocked) {
+    return { current: 1, target: 1, percent: 100, label: 'Milestone met (1/1)' };
+  }
+
+  const civic = safeState.civicPolitics16;
+  const society = safeState.societyLegacy16;
+
+  if (id === 'frontier_hospitality') {
+    const bpPlaced = hasTileBlueprintType(safeState, ['tavern_bar', 'hearth_cafe']);
+    return bpPlaced
+      ? { current: 1, target: 2, percent: 50, label: '1/2 · Venue blueprint placed' }
+      : { current: 0, target: 1, percent: 0, label: '0/1 · Host a festival or open a Tavern / Hearth Cafe' };
+  }
+
+  if (id === 'iron_guild_oath') {
+    const forgeBp = hasTileBlueprintType(safeState, ['forge']);
+    const activeCommitment =
+      Array.isArray(civic?.commitments) &&
+      civic.commitments.some((c) => c?.status === 'active' || c?.status === 'handed_off');
+    return forgeBp || activeCommitment
+      ? { current: 1, target: 2, percent: 50, label: '1/2 · Forge or guild task underway' }
+      : { current: 0, target: 1, percent: 0, label: '0/1 · Build a Forge or finish a guild commitment' };
+  }
+
+  if (id === 'hearth_storytellers') {
+    const convCount = Array.isArray(society?.conversations)
+      ? Math.min(2, society.conversations.length)
+      : 0;
+    const livingColony = safeState.pawns.filter((p) => p.faction === 'colony' && !p.dead);
+    let bestOpinion = 0;
+    if (safeState.relationships && livingColony.length >= 2) {
+      const livingIds = new Set(livingColony.map((p) => p.id));
+      for (const [aId, map] of Object.entries(safeState.relationships)) {
+        if (!livingIds.has(aId) || !map) continue;
+        for (const [bId, edge] of Object.entries(map)) {
+          if (!livingIds.has(bId) || aId === bId || !edge) continue;
+          if (typeof edge.opinion === 'number' && Number.isFinite(edge.opinion)) {
+            bestOpinion = Math.max(bestOpinion, edge.opinion);
+          }
+        }
+      }
+    }
+    if (convCount >= 1) {
+      return {
+        current: convCount,
+        target: 2,
+        percent: Math.min(95, Math.round((convCount / 2) * 100)),
+        label: `${convCount}/2 hearth conversations`,
+      };
+    }
+    if (bestOpinion > 0) {
+      const clampedOp = Math.min(34, Math.round(bestOpinion));
+      return {
+        current: clampedOp,
+        target: 35,
+        percent: Math.max(5, Math.min(95, Math.round((clampedOp / 35) * 100))),
+        label: `Closest bond ${clampedOp}/35 (or 2 conversations)`,
+      };
+    }
+    return {
+      current: 0,
+      target: 2,
+      percent: 0,
+      label: '0/2 conversations · bond 0/35',
+    };
+  }
+
+  // vigilant_militia
+  return {
+    current: 0,
+    target: 1,
+    percent: 0,
+    label: '0/1 frontier raids repelled',
+  };
+}
+
+/**
+ * Pure read-only view-model builder for Wave 20 Colony Cultural Traditions UI.
+ * Safe on fresh, sparse, and legacy saves; never allocates or mutates GameState.
+ */
+export function buildCultureTraditionsUiViewModel(state: GameState): CultureTraditionsUiViewModel {
+  const safeState = buildSafeGovernanceState(state);
+  const summary = buildCultureAndHearingsSummary(safeState);
+  const campaignEnded = Boolean(safeState.gameOver || safeState.victory);
+  const campaignReason = safeState.gameOver
+    ? 'Colony has fallen'
+    : safeState.victory
+      ? 'Campaign already concluded'
+      : null;
+
+  const activeCount = summary.activeTraditions.length;
+  const maxTraditions = summary.maxTraditions || MAX_COLONY_TRADITIONS;
+  const slotsFull = activeCount >= maxTraditions;
+
+  const byId = new Map(summary.traditions.map((t) => [t.id, t]));
+  const traditions: CultureTraditionUiItem[] = COLONY_TRADITION_IDS.map((id) => {
+    const item = byId.get(id);
+    const def = COLONY_TRADITION_CATALOG[id];
+    const adopted = Boolean(item?.adopted);
+    const unlocked = Boolean(item?.unlocked || adopted);
+    const canAdopt = !campaignEnded && Boolean(item?.canAdopt);
+    const statusKind: CultureTraditionUiItem['statusKind'] = adopted
+      ? 'adopted'
+      : canAdopt
+        ? 'ready'
+        : unlocked && slotsFull
+          ? 'limit_reached'
+          : 'locked';
+    const statusLabel = adopted
+      ? 'Adopted'
+      : canAdopt
+        ? 'Ready to Adopt'
+        : unlocked && slotsFull
+          ? 'Limit Reached'
+          : 'Locked';
+
+    let disabledReason: string | null = null;
+    if (!adopted && !canAdopt) {
+      if (campaignReason) {
+        disabledReason = campaignReason;
+      } else if (unlocked && slotsFull) {
+        disabledReason = `Max ${maxTraditions}/${maxTraditions} colony traditions already adopted`;
+      } else {
+        disabledReason = item?.unlockDetail || def.unlockRequirement;
+      }
+    }
+
+    const progress = computeTraditionProgress(safeState, id, unlocked);
+
+    return {
+      id,
+      label: def.label,
+      motto: def.motto,
+      adopted,
+      unlocked,
+      canAdopt,
+      statusKind,
+      statusLabel,
+      unlockRequirement: def.unlockRequirement,
+      unlockDetail: item?.unlockDetail || def.unlockRequirement,
+      progressCurrent: progress.current,
+      progressTarget: progress.target,
+      progressPercent: progress.percent,
+      progressLabel: progress.label,
+      benefit: def.upside,
+      tradeoff: def.tradeoff,
+      disabledReason,
+    };
+  });
+
+  return {
+    day: summary.day,
+    activeCount,
+    maxTraditions,
+    slotsRemaining: Math.max(0, maxTraditions - activeCount),
+    slotsFull,
+    adoptedSummary: `${activeCount}/${maxTraditions} Adopted`,
+    readyToAdoptCount: traditions.filter((t) => t.canAdopt).length,
+    unlockedCount: traditions.filter((t) => t.unlocked).length,
+    traditions,
+    modifiers: summary.modifiers,
+    campaignEnded,
+    briefing: summary.briefing,
+  };
+}
+
+/**
+ * Interactive action wrapper: Adopt an unlocked Colony Cultural Tradition (strict max-2 enforcement).
+ */
+export function adoptTraditionAction(
+  state: GameState,
+  traditionId: ColonyTraditionId
+): AdoptColonyTraditionResult & { message: string } {
+  const safeState = buildSafeGovernanceState(state);
+  if (safeState.gameOver || safeState.victory) {
+    const modifiers = getColonyTraditionModifiers(safeState);
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      detail: 'Cannot adopt cultural traditions after the campaign ends.',
+      traditionId,
+      activeTraditions: modifiers.activeTraditions,
+      modifiers,
+      message: 'Cannot adopt cultural traditions after the campaign ends.',
+    };
+  }
+  const res = adoptColonyTradition(state, traditionId);
+  if (res.ok) {
+    return {
+      ...res,
+      message: sanitizeHearingCopy(res.detail || res.reason, 'Colony tradition adopted.'),
+    };
+  }
+  return {
+    ...res,
+    message: sanitizeHearingCopy(
+      res.detail,
+      `Could not adopt tradition (${res.reason.replace(/_/g, ' ')}).`
+    ),
+  };
+}
+
+function estimateHearingSeverity(
+  safeState: StateWithOptionalDepth,
+  pending: NonNullable<ReturnType<typeof buildCultureAndHearingsSummary>['pendingHearing']>
+): PublicHearingSeverity {
+  const civic = safeState.civicPolitics16;
+  const society = safeState.societyLegacy16;
+
+  if (pending.disputeKind === 'debt_dispute') {
+    const openDebt = (civic?.patronageDebts ?? []).find(
+      (d) => d && (d.status === 'open' || d.status === 'defaulted') && d.debtorId === pending.subjectPawnId
+    );
+    if (openDebt?.status === 'defaulted' || pending.suggestedFineSilver >= 12) return 'high';
+    return 'moderate';
+  }
+
+  if (pending.disputeKind === 'rumor_dispute') {
+    const claim = (society?.opinionClaims ?? []).find(
+      (c) =>
+        c &&
+        (c.status === 'active' || c.status === 'contested') &&
+        (c.originActorId === pending.subjectPawnId || c.targetId === pending.subjectPawnId)
+    );
+    if (claim && (claim.status === 'contested' || (typeof claim.valence === 'number' && claim.valence <= -15))) {
+      return 'high';
+    }
+    return 'moderate';
+  }
+
+  // camp_tension
+  const hasRetaliation = (civic?.retaliationEvents ?? []).some(
+    (r) => r && r.active && r.offenderId === pending.subjectPawnId
+  );
+  if (hasRetaliation) return 'high';
+  const labor = (society?.laborDisputes ?? []).find(
+    (d) => d && d.stage !== 'resolved' && d.spokespersonId === pending.subjectPawnId
+  );
+  if (labor) return labor.severity >= 60 ? 'high' : 'moderate';
+
+  if (pending.counterpartyPawnId && safeState.relationships) {
+    const opA = safeState.relationships[pending.subjectPawnId]?.[pending.counterpartyPawnId]?.opinion ?? 0;
+    const opB = safeState.relationships[pending.counterpartyPawnId]?.[pending.subjectPawnId]?.opinion ?? 0;
+    const minOp = Math.min(opA, opB);
+    if (minOp <= -30) return 'high';
+    if (minOp <= -15) return 'moderate';
+  }
+
+  const subject = safeState.pawns.find((p) => p.id === pending.subjectPawnId);
+  const stress = typeof subject?.psych?.stress === 'number' ? subject.psych.stress : 0;
+  if (stress >= 70 || (subject && subject.mood <= 30)) return 'high';
+  if (stress >= 50 || (subject && subject.mood <= 45)) return 'moderate';
+  return 'low';
+}
+
+function computeRestitutionPreview(
+  safeState: StateWithOptionalDepth,
+  pending: NonNullable<ReturnType<typeof buildCultureAndHearingsSummary>['pendingHearing']>
+): HearingRestitutionPreview {
+  const targetFine = Math.max(2, Math.min(20, Math.floor(pending.suggestedFineSilver || 6)));
+  const offenderPurse = peekPatronSilverReadOnly(safeState, pending.subjectPawnId);
+  const treasurySilver = Math.max(0, Math.floor(safeState.resources?.silver ?? 0));
+
+  const linkedDebt =
+    pending.disputeKind === 'debt_dispute'
+      ? (safeState.civicPolitics16?.patronageDebts ?? []).find(
+          (d) =>
+            d &&
+            (d.status === 'open' || d.status === 'defaulted') &&
+            d.debtorId === pending.subjectPawnId
+        )
+      : undefined;
+  const linkedEnterprise = linkedDebt
+    ? (safeState.civicPolitics16?.enterprises ?? []).find((e) => e.id === linkedDebt.enterpriseId)
+    : undefined;
+
+  const subjectName = sanitizeHearingCopy(pending.subjectName, 'Colonist');
+  const counterpartyName = pending.counterpartyName
+    ? sanitizeHearingCopy(pending.counterpartyName, 'Colonist')
+    : undefined;
+  const hasDistinctCounterparty = Boolean(
+    pending.counterpartyPawnId && pending.counterpartyPawnId !== pending.subjectPawnId
+  );
+
+  if (offenderPurse > 0) {
+    const amount = Math.min(targetFine, offenderPurse);
+    const sourceLabel = `${subjectName}'s purse`;
+    const recipientLabel = linkedEnterprise
+      ? sanitizeHearingCopy(linkedEnterprise.name, 'Local enterprise')
+      : hasDistinctCounterparty && counterpartyName
+        ? `${counterpartyName}'s purse`
+        : 'Colony treasury';
+    return {
+      suggestedFineSilver: targetFine,
+      expectedTransferSilver: amount,
+      sourceLabel,
+      recipientLabel,
+      summary: `Zero-sum: ${amount} silver from ${sourceLabel} → ${recipientLabel}`,
+    };
+  }
+
+  if ((linkedEnterprise || hasDistinctCounterparty) && treasurySilver > 0) {
+    const amount = Math.min(targetFine, treasurySilver);
+    const sourceLabel = 'Colony treasury';
+    const recipientLabel = linkedEnterprise
+      ? sanitizeHearingCopy(linkedEnterprise.name, 'Local enterprise')
+      : `${counterpartyName ?? 'Harmed colonist'}'s purse`;
+    return {
+      suggestedFineSilver: targetFine,
+      expectedTransferSilver: amount,
+      sourceLabel,
+      recipientLabel,
+      summary: `Zero-sum: ${amount} silver from ${sourceLabel} → ${recipientLabel}`,
+    };
+  }
+
+  return {
+    suggestedFineSilver: targetFine,
+    expectedTransferSilver: 0,
+    sourceLabel: 'No silver available',
+    recipientLabel: 'Restitution service',
+    summary: 'Zero-sum: 0 silver available (restitution service only)',
+  };
+}
+
+/**
+ * Pure read-only view-model builder for Wave 20 Public Hearth Assemblies & Dispute Hearings UI.
+ * Safe on fresh, sparse, and legacy saves; never allocates or mutates GameState.
+ */
+export function buildPublicHearingsUiViewModel(state: GameState): PublicHearingsUiViewModel {
+  const safeState = buildSafeGovernanceState(state);
+  const summary = buildCultureAndHearingsSummary(safeState);
+  const campaignEnded = Boolean(safeState.gameOver || safeState.victory);
+  const campaignReason = safeState.gameOver
+    ? 'Colony has fallen'
+    : safeState.victory
+      ? 'Campaign already concluded'
+      : null;
+
+  const cooldownDaysTotal = PUBLIC_HEARING_COOLDOWN_DAYS;
+  const cooldownRemainingDays = Math.max(0, Math.floor(summary.hearingCooldownRemainingDays || 0));
+  const cooldownLabel =
+    cooldownRemainingDays > 0
+      ? `Cooldown: ${cooldownRemainingDays} of ${cooldownDaysTotal} day${cooldownRemainingDays === 1 ? '' : 's'} remaining`
+      : null;
+
+  const pending = summary.pendingHearing;
+  const activeCase: PublicHearingActiveCaseUi | null = pending
+    ? (() => {
+        const subjectName = sanitizeHearingCopy(pending.subjectName, 'Colonist');
+        const counterpartyName = pending.counterpartyName
+          ? sanitizeHearingCopy(pending.counterpartyName, 'Colonist')
+          : undefined;
+        const severity = estimateHearingSeverity(safeState, pending);
+        const restitutionPreview = computeRestitutionPreview(safeState, pending);
+        return {
+          disputeKind: pending.disputeKind,
+          disputeLabel: sanitizeHearingCopy(pending.disputeLabel, 'Camp Dispute'),
+          subjectPawnId: pending.subjectPawnId,
+          subjectName,
+          ...(pending.counterpartyPawnId ? { counterpartyPawnId: pending.counterpartyPawnId } : {}),
+          ...(counterpartyName ? { counterpartyName } : {}),
+          partiesLabel: counterpartyName
+            ? `${subjectName} & ${counterpartyName}`
+            : `${subjectName} (Camp Assembly)`,
+          venueLabel: sanitizeHearingCopy(pending.venueLabel, 'Campfire Hearth'),
+          headline: sanitizeHearingCopy(pending.headline, 'Hearth Assembly Dispute'),
+          reason: sanitizeHearingCopy(pending.detail, 'Colonists request a clear public ruling at the hearth.'),
+          severity,
+          severityLabel: HEARING_SEVERITY_LABELS[severity],
+          suggestedFineSilver: restitutionPreview.suggestedFineSilver,
+          restitutionPreview,
+        };
+      })()
+    : null;
+
+  const canConvene = !campaignEnded && Boolean(activeCase && cooldownRemainingDays === 0);
+  const isCalm = activeCase === null;
+
+  let disabledReason: string | null = null;
+  if (!canConvene) {
+    if (campaignReason) {
+      disabledReason = campaignReason;
+    } else if (cooldownRemainingDays > 0) {
+      disabledReason = `Hearth assembly on ${cooldownDaysTotal}-day cooldown (${cooldownRemainingDays}d remaining)`;
+    } else {
+      disabledReason = 'No active camp tension, rumor, or debt dispute to rule on';
+    }
+  }
+
+  const statusLabel = canConvene
+    ? 'Hearing Ready'
+    : cooldownRemainingDays > 0
+      ? `Cooldown · ${cooldownRemainingDays}d left`
+      : 'Calm Camp';
+
+  const bondGain = 12 + summary.modifiers.bondGainBonus;
+  const stressRelief = 12 + summary.modifiers.stressReliefBonus;
+  const restitutionSummary =
+    activeCase?.restitutionPreview.summary ?? 'Zero-sum transfer between existing purses or treasury';
+
+  const rulings: PublicHearingRulingOptionUi[] = PUBLIC_HEARING_RULINGS.map((ruling) => {
+    if (ruling === 'forgive_and_reconcile') {
+      return {
+        ruling,
+        label: HEARING_RULING_DISPLAY_LABELS[ruling],
+        effectSummary: `+${bondGain} opinion, -${stressRelief} stress · -4 authority`,
+        zeroSumPreview: null,
+        canSelect: canConvene,
+        disabledReason,
+      };
+    }
+    if (ruling === 'fine_and_restitution') {
+      return {
+        ruling,
+        label: HEARING_RULING_DISPLAY_LABELS[ruling],
+        effectSummary: '+6 authority · -6 opinion, +5 stress on accused',
+        zeroSumPreview: restitutionSummary,
+        canSelect: canConvene,
+        disabledReason,
+      };
+    }
+    return {
+      ruling,
+      label: HEARING_RULING_DISPLAY_LABELS[ruling],
+      effectSummary: '+8 authority, boosts witness trust · -10 opinion & +10 stress on accused',
+      zeroSumPreview: null,
+      canSelect: canConvene,
+      disabledReason,
+    };
+  });
+
+  const recentHearings: PublicHearingHistoryUiItem[] = summary.recentHearings
+    .slice(-MAX_HEARING_HISTORY)
+    .reverse()
+    .map((h) => {
+      const subjectName = sanitizeHearingCopy(h.subjectName, 'Colonist');
+      const counterpartyName = h.counterpartyName
+        ? sanitizeHearingCopy(h.counterpartyName, 'Colonist')
+        : undefined;
+      return {
+        day: h.day,
+        ruling: h.ruling,
+        rulingLabel: HEARING_RULING_DISPLAY_LABELS[h.ruling] ?? sanitizeHearingCopy(h.rulingLabel, 'Ruling'),
+        subjectName,
+        ...(counterpartyName ? { counterpartyName } : {}),
+        partiesLabel: counterpartyName ? `${subjectName} & ${counterpartyName}` : subjectName,
+        venueLabel: sanitizeHearingCopy(h.venueLabel, 'Campfire Hearth'),
+        silverTransferred: Math.max(0, Math.floor(h.silverTransferred || 0)),
+        civicAuthorityDelta: Number.isFinite(h.civicAuthorityDelta) ? Math.round(h.civicAuthorityDelta) : 0,
+        narrative: sanitizeHearingCopy(h.narrative, 'Hearth assembly ruling recorded.'),
+      };
+    });
+
+  return {
+    day: summary.day,
+    civicAuthority: summary.civicAuthority,
+    effectiveCivicAuthority: summary.effectiveCivicAuthority,
+    cooldownDaysTotal,
+    cooldownRemainingDays,
+    cooldownLabel,
+    canConvene,
+    isCalm,
+    statusLabel,
+    emptyStateMessage: PUBLIC_HEARING_CALM_EMPTY_STATE,
+    activeCase,
+    rulings,
+    recentHearings,
+    campaignEnded,
+    briefing: sanitizeHearingCopy(summary.briefing, PUBLIC_HEARING_CALM_EMPTY_STATE),
+  };
+}
+
+/**
+ * Interactive action wrapper: Convene a Public Hearth Assembly with one of the 3 rulings.
+ * Delegates strictly to Wave 19's convenePublicHearing (4-day cooldown & zero-sum silver).
+ */
+export function conveneHearingAction(
+  state: GameState,
+  ruling: PublicHearingRuling,
+  subjectPawnId?: string
+): ConvenePublicHearingResult & { message: string } {
+  const safeState = buildSafeGovernanceState(state);
+  if (safeState.gameOver || safeState.victory) {
+    const summary = buildCultureAndHearingsSummary(safeState);
+    return {
+      ok: false,
+      reason: 'campaign_inactive',
+      cooldownRemainingDays: summary.hearingCooldownRemainingDays,
+      civicAuthority: summary.civicAuthority,
+      message: 'Cannot convene a public hearing after the campaign ends.',
+    };
+  }
+
+  const res = convenePublicHearing(state, ruling, subjectPawnId);
+  if (res.ok) {
+    return {
+      ...res,
+      message: sanitizeHearingCopy(res.hearing?.narrative || res.reason, 'Hearth ruling recorded.'),
+    };
+  }
+  if (res.reason === 'hearing_cooldown') {
+    return {
+      ...res,
+      message: `Hearth assembly is on cooldown (${res.cooldownRemainingDays} day${res.cooldownRemainingDays === 1 ? '' : 's'} remaining).`,
+    };
+  }
+  if (res.reason === 'no_active_dispute') {
+    return {
+      ...res,
+      message: PUBLIC_HEARING_CALM_EMPTY_STATE,
+    };
+  }
+  if (res.reason === 'insufficient_colonists') {
+    return {
+      ...res,
+      message: 'At least 2 active colonists at camp are needed to convene a public hearing.',
+    };
+  }
+  if (res.reason === 'invalid_subject') {
+    return {
+      ...res,
+      message: 'Selected colonist is not available at camp for a hearth assembly.',
+    };
+  }
+  return {
+    ...res,
+    message: `Could not convene public hearing (${res.reason.replace(/_/g, ' ')}).`,
+  };
+}
+
 type DynastySubFilter = 'all' | 'inn' | 'politics' | 'civic' | 'stories' | 'dynasty';
 
 const cardCls = 'rim-panel rounded-2xl border border-white/10 p-3.5 space-y-2.5';
@@ -2956,6 +3670,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [panelTick, setPanelTick] = useState(0);
   const [charterFeedback, setCharterFeedback] = useState<string | null>(null);
   const [festivalFeedback, setFestivalFeedback] = useState<string | null>(null);
+  const [traditionFeedback, setTraditionFeedback] = useState<string | null>(null);
+  const [hearingFeedback, setHearingFeedback] = useState<string | null>(null);
   const [politicsFeedback, setPoliticsFeedback] = useState<string | null>(null);
   const [familyFeedback, setFamilyFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
@@ -2963,6 +3679,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
+  const traditionsVm = useMemo(() => buildCultureTraditionsUiViewModel(s), [s, panelTick]);
+  const hearingsVm = useMemo(() => buildPublicHearingsUiViewModel(s), [s, panelTick]);
   const venuesVm = useMemo(() => buildPrivateCitizenVenuesViewModel(s), [s, panelTick]);
   const politicsVm = useMemo(() => buildPoliticsHooksViewModel(s), [s, panelTick]);
   const familyVm = useMemo(() => buildFamilyDynastyUiViewModel(s), [s, panelTick]);
@@ -2992,6 +3710,18 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const notifyFestival = (message: string, ok: boolean) => {
     setFestivalFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyTradition = (message: string, ok: boolean) => {
+    setTraditionFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
+  const notifyHearing = (message: string, ok: boolean) => {
+    setHearingFeedback(message);
     setPanelTick((t) => t + 1);
     if (ok) save?.();
   };
@@ -3307,6 +4037,375 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
               </ul>
             </div>
           )}
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0C2: COLONY CULTURAL TRADITIONS (WAVE 20, MAX 2 ADOPTED)     */}
+      {/* ================================================================= */}
+      {showCharterAndFestivals && (
+        <section className={cardCls} data-testid="colony-traditions-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Landmark size={18} aria-hidden="true" /> Colony Cultural Traditions
+            </h3>
+            <span
+              data-testid="traditions-adopted-counter"
+              className={
+                'px-2 py-0.5 rounded-md text-xs font-bold rf-nums whitespace-nowrap shrink-0 ' +
+                (traditionsVm.slotsFull
+                  ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                  : traditionsVm.readyToAdoptCount > 0
+                    ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                    : 'bg-[#65B5CE]/15 text-[#A1DCEB]')
+              }
+            >
+              {traditionsVm.adoptedSummary}
+            </span>
+          </div>
+
+          <p className={hintCls}>
+            Unlock cultural traditions through real frontier milestones and adopt up to{' '}
+            {traditionsVm.maxTraditions}. Each tradition brings lasting colony benefits and honest tradeoffs.
+          </p>
+
+          {traditionFeedback && (
+            <div
+              role="status"
+              className="rounded-xl bg-[#18282C] border border-[#E8AD55]/50 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{traditionFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setTraditionFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {traditionsVm.traditions.map((item) => (
+              <article
+                key={item.id}
+                data-testid={`tradition-item-${item.id}`}
+                className={
+                  'rounded-xl border p-2.5 space-y-2 min-w-0 ' +
+                  (item.adopted
+                    ? 'bg-[#182622]/90 border-[#71BD88]/55'
+                    : item.canAdopt
+                      ? 'bg-[#1A2422]/90 border-[#E8AD55]/45'
+                      : 'bg-[#11191C]/80 border-white/10')
+                }
+              >
+                <div className="flex flex-wrap items-start justify-between gap-1.5">
+                  <div className="min-w-0">
+                    <strong className="text-xs text-[#F5EFE5] block leading-snug break-words">
+                      {item.label}
+                    </strong>
+                    <span className="text-[11px] italic text-[#AEC0C1] block break-words">
+                      &ldquo;{item.motto}&rdquo;
+                    </span>
+                  </div>
+                  <span
+                    className={
+                      'text-[10px] font-bold px-2 py-0.5 rounded shrink-0 whitespace-nowrap ' +
+                      (item.statusKind === 'adopted'
+                        ? 'bg-[#71BD88]/20 text-[#9BDFAC]'
+                        : item.statusKind === 'ready'
+                          ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                          : 'bg-slate-800/80 text-slate-300 border border-slate-700/80')
+                    }
+                  >
+                    {item.statusLabel}
+                  </span>
+                </div>
+
+                {/* Live Milestone Progress Bar & Readout */}
+                <div className="space-y-1" data-testid={`tradition-progress-${item.id}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] rf-nums">
+                    <span className="font-semibold text-[#A1DCEB] min-w-0 break-words">
+                      {item.progressLabel}
+                    </span>
+                    <span className="text-[#AEC0C1] shrink-0">{item.progressPercent}%</span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label={`${item.label} milestone progress`}
+                    aria-valuenow={item.progressPercent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="h-1.5 rounded-full bg-[#1C282D] overflow-hidden"
+                  >
+                    <div
+                      className={
+                        'h-full rounded-full transition-all ' +
+                        (item.adopted
+                          ? 'bg-[#71BD88]'
+                          : item.unlocked
+                            ? 'bg-[#E8AD55]'
+                            : 'bg-[#65B5CE]')
+                      }
+                      style={{ width: `${item.progressPercent}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#B3C7C8] leading-snug break-words">
+                    {item.unlockDetail}
+                  </p>
+                </div>
+
+                {/* Benefit & Tradeoff Badges */}
+                <div className="space-y-1.5">
+                  <div className="rounded-lg bg-[#71BD88]/15 border border-[#71BD88]/35 px-2 py-1 text-[11px] text-[#9BDFAC] break-words">
+                    <span className="font-bold uppercase tracking-wide text-[10px] mr-1">Benefit:</span>
+                    {item.benefit}
+                  </div>
+                  <div className="rounded-lg bg-[#E8AD55]/15 border border-[#E8AD55]/40 px-2 py-1 text-[11px] text-[#F4C477] break-words">
+                    <span className="font-bold uppercase tracking-wide text-[10px] mr-1">Tradeoff:</span>
+                    {item.tradeoff}
+                  </div>
+                </div>
+
+                {/* 1-Tap Adopt Tradition Button (>= 44px) or Clear Adopted/Locked State */}
+                <div className="space-y-1 pt-0.5">
+                  {item.adopted ? (
+                    <div
+                      data-testid={`tradition-adopted-badge-${item.id}`}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#71BD88]/15 border border-[#71BD88]/45 text-xs font-bold text-[#9BDFAC] flex items-center justify-center gap-1.5"
+                    >
+                      <CheckCircle2 size={14} aria-hidden="true" /> Adopted Tradition
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`adopt-tradition-btn-${item.id}`}
+                        disabled={!item.canAdopt}
+                        onClick={() => {
+                          const res = adoptTraditionAction(s, item.id);
+                          notifyTradition(res.message, res.ok);
+                        }}
+                        className={
+                          'w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold transition disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 ' +
+                          (item.canAdopt
+                            ? 'rim-btn-brass'
+                            : 'bg-slate-800/80 border border-slate-700/80 text-slate-400 cursor-not-allowed')
+                        }
+                      >
+                        {item.canAdopt
+                          ? 'Adopt Tradition'
+                          : item.statusKind === 'limit_reached'
+                            ? `Slots Full (${traditionsVm.maxTraditions}/${traditionsVm.maxTraditions})`
+                            : 'Locked'}
+                      </button>
+                      {item.disabledReason && (
+                        <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                          {item.disabledReason}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================= */}
+      {/* CARD 0C3: PUBLIC HEARTH ASSEMBLY & DISPUTE HEARINGS (WAVE 20)     */}
+      {/* ================================================================= */}
+      {showCharterAndFestivals && (
+        <section className={cardCls} data-testid="public-hearing-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className={headingCls}>
+              <Scale size={18} aria-hidden="true" /> Public Hearth Assembly &amp; Dispute Hearings
+            </h3>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={pillCls}>
+                Authority {hearingsVm.effectiveCivicAuthority}/100
+              </span>
+              <span
+                data-testid="public-hearing-status-pill"
+                className={
+                  'px-2 py-0.5 rounded-md text-xs font-bold rf-nums whitespace-nowrap shrink-0 ' +
+                  (hearingsVm.canConvene
+                    ? 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                    : hearingsVm.cooldownRemainingDays > 0
+                      ? 'bg-slate-800/80 text-slate-300 border border-slate-700/80'
+                      : 'bg-[#71BD88]/20 text-[#9BDFAC]')
+                }
+              >
+                {hearingsVm.statusLabel}
+              </span>
+            </div>
+          </div>
+
+          {hearingFeedback && (
+            <div
+              role="status"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/50 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{hearingFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setHearingFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* 4-Day Cooldown Countdown Banner */}
+          {hearingsVm.cooldownRemainingDays > 0 && hearingsVm.cooldownLabel && (
+            <div
+              data-testid="public-hearing-cooldown"
+              className="rounded-xl bg-[#1A2428] border border-slate-700/80 px-3 py-2 text-xs text-[#C2D1D1] flex items-start gap-2"
+            >
+              <Clock size={14} className="text-[#A1DCEB] shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="min-w-0 break-words rf-nums">
+                <strong className="text-[#F1EDE2]">{hearingsVm.cooldownLabel}.</strong> Public hearth assemblies
+                observe a {hearingsVm.cooldownDaysTotal}-day recess between rulings.
+              </span>
+            </div>
+          )}
+
+          {/* Active Dispute Case OR Calm Empty State */}
+          {hearingsVm.activeCase ? (
+            <div
+              data-testid="public-hearing-active-case"
+              className="rounded-xl bg-[#1E1C18] border border-[#E8AD55]/45 p-3 space-y-2 min-w-0"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded bg-[#E8AD55]/20 text-[#FFCA80] text-[10px] font-bold uppercase tracking-wide whitespace-nowrap">
+                    {hearingsVm.activeCase.disputeLabel}
+                  </span>
+                  <span
+                    data-testid="public-hearing-severity"
+                    className={
+                      'px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide whitespace-nowrap ' +
+                      (hearingsVm.activeCase.severity === 'high'
+                        ? 'bg-[#D96B52]/25 text-[#F6A592]'
+                        : hearingsVm.activeCase.severity === 'moderate'
+                          ? 'bg-[#E8AD55]/20 text-[#F4C477]'
+                          : 'bg-[#65B5CE]/15 text-[#A1DCEB]')
+                    }
+                  >
+                    {hearingsVm.activeCase.severityLabel}
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#AEC0C1] whitespace-nowrap">
+                  Venue: <strong className="text-[#F1EDE2]">{hearingsVm.activeCase.venueLabel}</strong>
+                </span>
+              </div>
+
+              <div className="space-y-1 min-w-0">
+                <strong className="text-xs text-[#F5EFE5] block leading-snug break-words">
+                  {hearingsVm.activeCase.headline}
+                </strong>
+                <p className="text-[11px] text-[#DAE4E5] break-words">
+                  <span className="font-semibold text-[#AEC0C1]">Parties:</span>{' '}
+                  <strong className="text-[#F1EDE2]">{hearingsVm.activeCase.partiesLabel}</strong>
+                </p>
+                <p className="text-[11px] text-[#B3C7C8] leading-snug break-words">
+                  <span className="font-semibold text-[#AEC0C1]">Reason:</span> {hearingsVm.activeCase.reason}
+                </p>
+              </div>
+
+              <div
+                data-testid="public-hearing-restitution-preview"
+                className="rounded-lg bg-[#11191C]/85 border border-[#65B5CE]/30 px-2.5 py-1.5 text-[11px] text-[#A1DCEB] break-words rf-nums"
+              >
+                <span className="font-bold text-[#F1EDE2] mr-1">Restitution Preview:</span>
+                {hearingsVm.activeCase.restitutionPreview.summary}
+              </div>
+            </div>
+          ) : (
+            <div className={subCardCls} data-testid="public-hearing-empty">
+              <p className={hintCls}>{hearingsVm.emptyStateMessage}</p>
+            </div>
+          )}
+
+          {/* 3 1-Tap Ruling Buttons (>= 44px, Accessible Slate Disabled Contrast) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {hearingsVm.rulings.map((opt) => (
+              <div key={opt.ruling} className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2 space-y-1.5 min-w-0 flex flex-col justify-between">
+                <div className="space-y-1 min-w-0">
+                  <div className="text-[11px] font-bold text-[#F5EFE5] leading-snug break-words">
+                    {opt.label}
+                  </div>
+                  <p className="text-[11px] text-[#B3C7C8] leading-snug break-words">
+                    {opt.effectSummary}
+                  </p>
+                  {opt.zeroSumPreview && (
+                    <p className="text-[10px] text-[#A1DCEB] leading-snug break-words rf-nums">
+                      {opt.zeroSumPreview}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid={`hearing-ruling-btn-${opt.ruling}`}
+                  disabled={!opt.canSelect}
+                  onClick={() => {
+                    const res = conveneHearingAction(s, opt.ruling, hearingsVm.activeCase?.subjectPawnId);
+                    notifyHearing(res.message, res.ok);
+                  }}
+                  className={
+                    'w-full min-h-[44px] px-2.5 py-2 rounded-xl text-xs font-bold transition disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 ' +
+                    (opt.canSelect
+                      ? opt.ruling === 'forgive_and_reconcile'
+                        ? 'rim-btn-steel text-[#9BDFAC]'
+                        : opt.ruling === 'fine_and_restitution'
+                          ? 'rim-btn-brass'
+                          : 'rim-btn-steel text-[#F4C477]'
+                      : 'bg-slate-800/80 border border-slate-700/80 text-slate-400 cursor-not-allowed')
+                  }
+                >
+                  {opt.label}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {/* Recent Resolved Rulings (<= 6, Zero Raw IDs) */}
+          <div className="pt-2 border-t border-white/10 space-y-1.5" data-testid="public-hearing-history">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              <span className="font-bold text-[#AEC0C1]">Recent Resolved Rulings</span>
+              <span className="text-[#A1DCEB] rf-nums">
+                {hearingsVm.recentHearings.length}/{MAX_HEARING_HISTORY} recorded
+              </span>
+            </div>
+            {hearingsVm.recentHearings.length > 0 ? (
+              <ul className="space-y-1.5">
+                {hearingsVm.recentHearings.map((item, idx) => (
+                  <li
+                    key={`${item.day}_${item.ruling}_${idx}`}
+                    className="rounded-lg bg-[#162125] border border-white/10 px-2.5 py-2 text-[11px] space-y-1 min-w-0"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rf-nums">
+                      <span className="font-bold text-[#FFCA80] break-words">
+                        Day {item.day} · {item.rulingLabel}
+                      </span>
+                      <span className="text-[10px] text-[#A1DCEB] whitespace-nowrap shrink-0">
+                        {item.silverTransferred > 0 ? `${item.silverTransferred}s transferred · ` : ''}
+                        {item.civicAuthorityDelta >= 0 ? `+${item.civicAuthorityDelta}` : item.civicAuthorityDelta} auth
+                      </span>
+                    </div>
+                    <div className="text-[#DAE4E5] break-words">
+                      <strong className="text-[#F1EDE2]">{item.partiesLabel}</strong> · {item.venueLabel}
+                    </div>
+                    <p className="text-[#B3C7C8] leading-snug break-words">{item.narrative}</p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className={hintCls}>No resolved hearth rulings recorded yet.</p>
+            )}
+          </div>
         </section>
       )}
 

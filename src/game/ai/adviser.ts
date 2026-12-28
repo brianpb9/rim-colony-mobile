@@ -14,22 +14,30 @@ import { listTrackedItems } from '../production/itemLineage';
 import { evaluateMarketOpportunitySummary } from '../production/supplyLogistics15';
 import { getDominantPersonalityAxis, type PersonalityAxis } from '../social/bonds';
 import {
+  buildCultureAndHearingsSummary,
   canHoldColonyFestival,
+  convenePublicHearing,
   isColonyFestivalDay,
   triggerColonyFestival,
   type CivicPolitics16State,
   type ColonyFestivalKind,
+  type PublicHearingRuling,
 } from '../social/civicPolitics16';
 import { getFamilyTreeSummary } from '../social/everydayBonds16';
 import { peekPawnPsychology } from '../social/social';
 import {
   COLONY_EDICT_CATALOG,
   COLONY_EDICT_IDS,
+  COLONY_TRADITION_CATALOG,
+  COLONY_TRADITION_IDS,
   MAX_ACTIVE_COLONY_EDICTS,
+  MAX_COLONY_TRADITIONS,
+  adoptColonyTradition,
   enactColonyEdict,
   getActiveColonyEdicts,
   repealColonyEdict,
   type ColonyEdictId,
+  type ColonyTraditionId,
 } from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
 import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
@@ -43,9 +51,14 @@ import {
   type EchoCityTreatyId,
 } from '../world/geopoliticsLegacy17';
 import {
+  FRONTIER_RELIC_CATALOG,
+  FRONTIER_RELIC_IDS,
   fulfillArtisanContract,
+  getInstalledRelicsSummary,
   getOpenArtisanContracts,
+  installFrontierRelic,
   type ArtisanContractItemKey,
+  type FrontierRelicId,
 } from '../world/livingWorld';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
@@ -835,7 +848,7 @@ const RAW_INTERNAL_ID_RE =
   /\b(?:col|pawn|practice|proj|project|plan|life|story|storylet|st|hl|off|echo|cf|ord|order|task|job|item|adviser|priority|mandate|council|ent|mem|rel|quest|node|exp|artisan|w\d+)[-_][a-zA-Z0-9._-]+\b/gi;
 
 const RAW_SLUG_ID_RE =
-  /\b(?:open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter|harvest_feast|victory_toast|winter_hearth|founding_day|production_hall|hearth_cafe|tavern_bar|game_hall|mutual_trade_pact|federation_charter|request_emergency_aid)\b/gi;
+  /\b(?:open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter|harvest_feast|victory_toast|winter_hearth|founding_day|production_hall|hearth_cafe|tavern_bar|game_hall|mutual_trade_pact|federation_charter|request_emergency_aid|frontier_hospitality|iron_guild_oath|hearth_storytellers|vigilant_militia|forgive_and_reconcile|fine_and_restitution|public_censure|archon_solar_lens|orbital_star_compass|cryo_seed_vault)\b/gi;
 
 function stripInternalIds(raw: string, s?: GameState): string {
   if (typeof raw !== 'string') return '';
@@ -1550,6 +1563,22 @@ const VALID_ARTISAN_ITEM_KEYS: readonly ArtisanContractItemKey[] = [
 
 const CONTRACT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 
+export const VALID_COLONY_TRADITION_IDS: readonly ColonyTraditionId[] = COLONY_TRADITION_IDS;
+
+export const VALID_PUBLIC_HEARING_RULINGS: readonly PublicHearingRuling[] = [
+  'forgive_and_reconcile',
+  'fine_and_restitution',
+  'public_censure',
+];
+
+export const VALID_FRONTIER_RELIC_IDS: readonly FrontierRelicId[] = FRONTIER_RELIC_IDS;
+
+const HEARING_RULING_TITLES: Record<PublicHearingRuling, string> = {
+  forgive_and_reconcile: 'Forgive & Reconcile',
+  fine_and_restitution: 'Fine & Restitution',
+  public_censure: 'Public Censure',
+};
+
 export interface ColonyEdictDirective {
   id: ColonyEdictId;
   action: 'enact' | 'repeal';
@@ -1571,6 +1600,9 @@ export interface LeaderCivDirectives {
   hold_festival?: ColonyFestivalKind;
   echo_treaty?: EchoTreatyDirective;
   fulfill_contract?: string;
+  adopt_tradition?: ColonyTraditionId;
+  convene_hearing?: PublicHearingRuling;
+  install_relic?: FrontierRelicId;
 }
 
 export interface ProductionStationCounts {
@@ -1692,6 +1724,19 @@ export interface CivMarketSnapshot {
   readyContracts: CivMarketReadyContract[];
 }
 
+export interface CivCultureSnapshot {
+  activeTraditions: ColonyTraditionId[];
+  unlockableTradition: ColonyTraditionId | null;
+  pendingHearing: string | null;
+  hearingReady: boolean;
+}
+
+export interface CivRelicsSnapshot {
+  discoveredCount: number;
+  installedIds: FrontierRelicId[];
+  readyToInstall: FrontierRelicId | null;
+}
+
 export interface CivilizationContext {
   districts: {
     productionStations: ProductionStationCounts;
@@ -1707,6 +1752,8 @@ export interface CivilizationContext {
   family: CivFamilySnapshot;
   raider_intel?: CivRaiderIntelSnapshot;
   market: CivMarketSnapshot;
+  culture: CivCultureSnapshot;
+  relics: CivRelicsSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -1729,6 +1776,9 @@ export interface ActiveCivDirectivesView {
   lastFestivalOutcome?: string;
   lastEchoTreatyOutcome?: string;
   lastContractOutcome?: string;
+  lastTraditionOutcome?: string;
+  lastHearingOutcome?: string;
+  lastRelicOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1747,6 +1797,9 @@ type StoredCivDirector = {
   lastFestivalOutcome?: string;
   lastEchoTreatyOutcome?: string;
   lastContractOutcome?: string;
+  lastTraditionOutcome?: string;
+  lastHearingOutcome?: string;
+  lastRelicOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1814,6 +1867,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastFestivalOutcome ? { lastFestivalOutcome: d.lastFestivalOutcome } : {}),
     ...(d.lastEchoTreatyOutcome ? { lastEchoTreatyOutcome: d.lastEchoTreatyOutcome } : {}),
     ...(d.lastContractOutcome ? { lastContractOutcome: d.lastContractOutcome } : {}),
+    ...(d.lastTraditionOutcome ? { lastTraditionOutcome: d.lastTraditionOutcome } : {}),
+    ...(d.lastHearingOutcome ? { lastHearingOutcome: d.lastHearingOutcome } : {}),
+    ...(d.lastRelicOutcome ? { lastRelicOutcome: d.lastRelicOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1868,6 +1924,9 @@ export interface CivDirectiveOutcome {
   festivalHeld?: ColonyFestivalKind;
   echoTreatyOutcome?: string;
   contractFulfilled?: string;
+  traditionAdopted?: ColonyTraditionId;
+  hearingConvened?: PublicHearingRuling;
+  relicInstalled?: FrontierRelicId;
 }
 
 /**
@@ -2389,6 +2448,220 @@ export function applyCivDirectives(
     }
   }
 
+  let traditionAdopted: ColonyTraditionId | undefined;
+  if (directives.adopt_tradition !== undefined) {
+    const rawTradition = directives.adopt_tradition;
+    if (
+      typeof rawTradition !== 'string' ||
+      !(VALID_COLONY_TRADITION_IDS as readonly string[]).includes(rawTradition)
+    ) {
+      rejected.push('Invalid adopt_tradition directive rejected.');
+    } else {
+      const traditionId = rawTradition as ColonyTraditionId;
+      const res = adoptColonyTradition(s, traditionId);
+      if (res.ok) {
+        const def = COLONY_TRADITION_CATALOG[traditionId];
+        traditionAdopted = traditionId;
+        next.lastTraditionOutcome = sanitizeCouncilText(`${def.label} adopted`, 96, meta?.secrets);
+        applied.push(`tradition:${traditionId}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const tradBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(`By colony heritage, we adopt ${def.label}!`, s),
+            72,
+            meta?.secrets,
+          );
+          if (tradBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: tradBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-tradition-${traditionId}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} adopted colony tradition ${def.label} (${def.upside}; tradeoff: ${def.tradeoff}).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(`Leader Tradition: ${def.label}`, 72, meta?.secrets),
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} adopted ${def.label} (${def.upside}; tradeoff: ${def.tradeoff}).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_tradition_${traditionId}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(res.reason || 'rejected', 48, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to adopt tradition "${traditionId}" (${safeReason}).`);
+      }
+    }
+  }
+
+  let hearingConvened: PublicHearingRuling | undefined;
+  if (directives.convene_hearing !== undefined) {
+    const rawRuling = directives.convene_hearing;
+    if (
+      typeof rawRuling !== 'string' ||
+      !(VALID_PUBLIC_HEARING_RULINGS as readonly string[]).includes(rawRuling)
+    ) {
+      rejected.push('Invalid convene_hearing directive rejected.');
+    } else {
+      const ruling = rawRuling as PublicHearingRuling;
+      const res = convenePublicHearing(s, ruling);
+      if (res.ok && res.hearing) {
+        const h = res.hearing;
+        const rulingTitle = HEARING_RULING_TITLES[ruling];
+        const safeSubject = sanitizeCouncilText(h.subjectName || 'a colonist', 32, meta?.secrets) || 'a colonist';
+        const silverSettled = bounded(h.silverTransferred, 9999, 0);
+        const silverNote = silverSettled > 0 ? ` (${silverSettled} Silver restitution)` : '';
+        hearingConvened = ruling;
+        next.lastHearingOutcome = sanitizeCouncilText(
+          `${rulingTitle}: ${safeSubject}${silverNote}`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`hearing:${ruling}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const hearingBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(
+              silverSettled > 0
+                ? `Hearth ruling: ${rulingTitle} (${silverSettled} Silver settled)!`
+                : `Hearth ruling delivered: ${rulingTitle}!`,
+              s,
+            ),
+            72,
+            meta?.secrets,
+          );
+          if (hearingBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: hearingBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-hearing-${ruling}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} presided over a Public Hearing: ${rulingTitle} for ${safeSubject}${silverNote}.`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(`Leader Ruling: ${rulingTitle}`, 72, meta?.secrets),
+            text: sanitizeCouncilText(
+              h.narrative || `${leaderPawn.name} ruled ${rulingTitle} at ${h.venueLabel}.`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_hearing_${ruling}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(res.reason || 'rejected', 48, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to convene hearing "${ruling}" (${safeReason}).`);
+      }
+    }
+  }
+
+  let relicInstalled: FrontierRelicId | undefined;
+  if (directives.install_relic !== undefined) {
+    const rawRelic = directives.install_relic;
+    if (
+      typeof rawRelic !== 'string' ||
+      !(VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(rawRelic)
+    ) {
+      rejected.push('Invalid install_relic directive rejected.');
+    } else {
+      const relicId = rawRelic as FrontierRelicId;
+      const res = installFrontierRelic(s, relicId);
+      if (res.ok) {
+        const def = res.relic ?? FRONTIER_RELIC_CATALOG[relicId];
+        const steelSpent = bounded(res.costDeducted.steel, 999, 0);
+        const stoneSpent = bounded(res.costDeducted.stone, 999, 0);
+        relicInstalled = relicId;
+        next.lastRelicOutcome = sanitizeCouncilText(
+          `${def.name} (-${steelSpent} Steel, -${stoneSpent} Stone)`,
+          96,
+          meta?.secrets,
+        );
+        applied.push(`relic:${relicId}`);
+        changed = true;
+
+        const leaderPawn = findColonyLeaderPawn(s);
+        if (leaderPawn) {
+          const relicBubble = sanitizeSpeechBubbleText(
+            stripInternalIds(`Mounted ${def.name} (${def.effectLabel})!`, s),
+            72,
+            meta?.secrets,
+          );
+          if (relicBubble && !leaderSpeech) {
+            leaderPawn.speechBubble = {
+              from: s.gameTime,
+              icon: '👑',
+              text: relicBubble,
+              until: s.gameTime + 5.5,
+            };
+          }
+          emitLiving(s, {
+            kind: 'fact',
+            actor: leaderPawn.id,
+            action: 'council_speech',
+            plan: `council-relic-${relicId}-${grant}-${s.living.serial}`,
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} mounted ${def.name} (-${steelSpent} Steel, -${stoneSpent} Stone; ${def.effectLabel}).`,
+              160,
+              meta?.secrets,
+            ),
+            x: Math.floor(leaderPawn.x),
+            y: Math.floor(leaderPawn.y),
+          });
+          announce(s, {
+            actor: leaderPawn,
+            category: 'house',
+            title: sanitizeCouncilText(`Leader Monument: ${def.name}`, 72, meta?.secrets),
+            text: sanitizeCouncilText(
+              `${leaderPawn.name} raised the ${def.name} pedestal (-${steelSpent} Steel, -${stoneSpent} Stone; ${def.effectLabel}).`,
+              160,
+              meta?.secrets,
+            ),
+            plan: `leader_relic_${relicId}_${s.day}_${s.living.serial}`,
+          });
+        }
+      } else {
+        const safeReason = sanitizeCouncilText(res.reason || 'rejected', 48, meta?.secrets) || 'rejected';
+        rejected.push(`Unable to install relic "${relicId}" (${safeReason}).`);
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -2405,6 +2678,9 @@ export function applyCivDirectives(
     ...(festivalHeld ? { festivalHeld } : {}),
     ...(echoTreatyOutcome ? { echoTreatyOutcome } : {}),
     ...(contractFulfilled ? { contractFulfilled } : {}),
+    ...(traditionAdopted ? { traditionAdopted } : {}),
+    ...(hearingConvened ? { hearingConvened } : {}),
+    ...(relicInstalled ? { relicInstalled } : {}),
   };
 }
 
@@ -2798,6 +3074,44 @@ export function adviserContext(s: GameState): CivilizationContext {
     readyContracts,
   };
 
+  // 7. Cultural Traditions, Public Hearth Hearings & Frontier Relics (strictly read-only peek, zero mutations)
+  const cultureSummary = buildCultureAndHearingsSummary(s);
+  const activeTraditions = cultureSummary.activeTraditions
+    .filter((id): id is ColonyTraditionId => (VALID_COLONY_TRADITION_IDS as readonly string[]).includes(id))
+    .slice(0, MAX_COLONY_TRADITIONS);
+  const unlockableTradition: ColonyTraditionId | null =
+    cultureSummary.traditions.find(t => t.canAdopt)?.id ?? null;
+
+  let pendingHearing: string | null = null;
+  if (cultureSummary.pendingHearing) {
+    const ph = cultureSummary.pendingHearing;
+    const rawPending = ph.headline || ph.disputeLabel;
+    const scrubbed = sanitizeCouncilText(scrubPii(rawPending), 42);
+    pendingHearing = scrubbed || sanitizeCouncilText(ph.disputeLabel, 32) || ph.disputeKind;
+  }
+
+  const culture: CivCultureSnapshot = {
+    activeTraditions,
+    unlockableTradition,
+    pendingHearing,
+    hearingReady: Boolean(cultureSummary.hearingReady),
+  };
+
+  const relicsSummary = getInstalledRelicsSummary(s);
+  const installedIds = relicsSummary.installedIds
+    .filter((id): id is FrontierRelicId => (VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(id))
+    .slice(0, FRONTIER_RELIC_IDS.length);
+  const readyToInstall: FrontierRelicId | null =
+    relicsSummary.pendingInstallIds.find((id): id is FrontierRelicId =>
+      (VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(id),
+    ) ?? null;
+
+  const relics: CivRelicsSnapshot = {
+    discoveredCount: bounded(relicsSummary.discoveredCount, FRONTIER_RELIC_IDS.length, 0),
+    installedIds,
+    readyToInstall,
+  };
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -2838,6 +3152,8 @@ export function adviserContext(s: GameState): CivilizationContext {
     family,
     ...(raider_intel ? { raider_intel } : {}),
     market,
+    culture,
+    relics,
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan)
       ? {
           activeDirective: {
@@ -2977,6 +3293,112 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
         hotGoods: [],
       };
     }
+    if (
+      JSON.stringify(brief).length > budget &&
+      brief.civ.culture.pendingHearing &&
+      brief.civ.culture.pendingHearing.length > 26
+    ) {
+      brief.civ.culture = {
+        ...brief.civ.culture,
+        pendingHearing: brief.civ.culture.pendingHearing.slice(0, 26).trim(),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.headline.length > 16) {
+      brief.civ.market = {
+        ...brief.civ.market,
+        headline: brief.civ.market.headline.slice(0, 16).trim(),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.society.activeStorylet) {
+      brief.civ.society = {
+        ...brief.civ.society,
+        activeStorylet: {
+          category: brief.civ.society.activeStorylet.category,
+          options: brief.civ.society.activeStorylet.options.slice(0, 2).map(o => ({
+            index: o.index,
+            label: o.label.slice(0, 18).trim(),
+            tradeoff: '',
+          })),
+        },
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.economy.quotas.length > 1) {
+      brief.civ.economy = {
+        ...brief.civ.economy,
+        quotas: brief.civ.economy.quotas.slice(0, 1),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 0) {
+      brief.civ.echo_cities = brief.civ.echo_cities.map(c => ({
+        ...c,
+        name: c.name.slice(0, 8),
+      }));
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.economy.quotas.length > 0) {
+      brief.civ.economy = {
+        ...brief.civ.economy,
+        quotas: [],
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.society.activeStorylet) {
+      const { activeStorylet: _droppedStorylet, ...restSociety } = brief.civ.society;
+      brief.civ.society = restSociety;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.some(c => c.treaties.length > 0)) {
+      brief.civ.echo_cities = brief.civ.echo_cities.map(c => ({
+        ...c,
+        treaties: [],
+      }));
+    }
+    if (
+      JSON.stringify(brief).length > budget &&
+      brief.civ.culture.pendingHearing &&
+      brief.civ.culture.pendingHearing.length > 16
+    ) {
+      brief.civ.culture = {
+        ...brief.civ.culture,
+        pendingHearing: brief.civ.culture.pendingHearing.slice(0, 16).trim(),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.headline.length > 10) {
+      brief.civ.market = {
+        ...brief.civ.market,
+        headline: brief.civ.market.headline.slice(0, 10).trim(),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.some(c => c.name.length > 5)) {
+      brief.civ.echo_cities = brief.civ.echo_cities.map(c => ({
+        ...c,
+        name: c.name.slice(0, 5),
+      }));
+    }
+    if (JSON.stringify(brief).length > budget) {
+      const compactCounts = <T extends object>(obj: T): T => {
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'number' && v !== 0) out[k] = v;
+        }
+        return out as T;
+      };
+      brief.civ.districts = {
+        ...brief.civ.districts,
+        productionStations: compactCounts(brief.civ.districts.productionStations),
+        socialVenues: compactCounts(brief.civ.districts.socialVenues),
+      };
+    }
+    if (JSON.stringify(brief).length > budget) {
+      const { foodBalance: _dupFood, ...restEconomy } = brief.civ.economy;
+      brief.civ.economy = restEconomy as CivEconomySnapshot;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.society.topStressed.axisLabel.length > 0) {
+      brief.civ.society = {
+        ...brief.civ.society,
+        topStressed: {
+          ...brief.civ.society.topStressed,
+          axisLabel: '',
+        },
+      };
+    }
   }
 
   return brief;
@@ -3099,6 +3521,41 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     readyContracts: safeReadyContracts,
   };
 
+  const rawCulture = civ.culture;
+  const safeActiveTraditions = (Array.isArray(rawCulture?.activeTraditions) ? rawCulture.activeTraditions : [])
+    .filter((id): id is ColonyTraditionId => (VALID_COLONY_TRADITION_IDS as readonly string[]).includes(id))
+    .slice(0, MAX_COLONY_TRADITIONS);
+  const safeUnlockableTradition: ColonyTraditionId | null =
+    typeof rawCulture?.unlockableTradition === 'string' &&
+    (VALID_COLONY_TRADITION_IDS as readonly string[]).includes(rawCulture.unlockableTradition)
+      ? (rawCulture.unlockableTradition as ColonyTraditionId)
+      : null;
+  const safePendingHearing: string | null =
+    typeof rawCulture?.pendingHearing === 'string' && rawCulture.pendingHearing.trim().length > 0
+      ? sanitizeCouncilText(rawCulture.pendingHearing, 42, extraSecrets) || null
+      : null;
+  const safeCulture: CivCultureSnapshot = {
+    activeTraditions: safeActiveTraditions,
+    unlockableTradition: safeUnlockableTradition,
+    pendingHearing: safePendingHearing,
+    hearingReady: Boolean(rawCulture?.hearingReady),
+  };
+
+  const rawRelics = civ.relics;
+  const safeInstalledRelics = (Array.isArray(rawRelics?.installedIds) ? rawRelics.installedIds : [])
+    .filter((id): id is FrontierRelicId => (VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(id))
+    .slice(0, FRONTIER_RELIC_IDS.length);
+  const safeReadyRelic: FrontierRelicId | null =
+    typeof rawRelics?.readyToInstall === 'string' &&
+    (VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(rawRelics.readyToInstall)
+      ? (rawRelics.readyToInstall as FrontierRelicId)
+      : null;
+  const safeRelics: CivRelicsSnapshot = {
+    discoveredCount: bounded(rawRelics?.discoveredCount ?? 0, FRONTIER_RELIC_IDS.length, 0),
+    installedIds: safeInstalledRelics,
+    readyToInstall: safeReadyRelic,
+  };
+
   return {
     districts: {
       productionStations: {
@@ -3176,6 +3633,8 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     family: safeFamily,
     ...(safeRaiderIntel ? { raider_intel: safeRaiderIntel } : {}),
     market: safeMarket,
+    culture: safeCulture,
+    relics: safeRelics,
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -3251,6 +3710,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'hold_festival',
   'echo_treaty',
   'fulfill_contract',
+  'adopt_tradition',
+  'convene_hearing',
+  'install_relic',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -3439,6 +3901,39 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Strictly validate adopt_tradition; reject unknown/malformed/secret tradition IDs safely without throwing.
+  if (parsed.adopt_tradition !== undefined && parsed.adopt_tradition !== null) {
+    if (
+      typeof parsed.adopt_tradition === 'string' &&
+      (VALID_COLONY_TRADITION_IDS as readonly string[]).includes(parsed.adopt_tradition)
+    ) {
+      directives.adopt_tradition = parsed.adopt_tradition as ColonyTraditionId;
+      hasAny = true;
+    }
+  }
+
+  // Strictly validate convene_hearing; reject unknown/malformed/secret rulings safely without throwing.
+  if (parsed.convene_hearing !== undefined && parsed.convene_hearing !== null) {
+    if (
+      typeof parsed.convene_hearing === 'string' &&
+      (VALID_PUBLIC_HEARING_RULINGS as readonly string[]).includes(parsed.convene_hearing)
+    ) {
+      directives.convene_hearing = parsed.convene_hearing as PublicHearingRuling;
+      hasAny = true;
+    }
+  }
+
+  // Strictly validate install_relic; reject unknown/malformed/secret relic IDs safely without throwing.
+  if (parsed.install_relic !== undefined && parsed.install_relic !== null) {
+    if (
+      typeof parsed.install_relic === 'string' &&
+      (VALID_FRONTIER_RELIC_IDS as readonly string[]).includes(parsed.install_relic)
+    ) {
+      directives.install_relic = parsed.install_relic as FrontierRelicId;
+      hasAny = true;
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -3572,9 +4067,9 @@ export async function requestCouncilAdvice(
 
   const leaderInstructions =
     (config.strategicReview
-      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, charter edicts, colony festivals, private venues, Echo sister cities, regional market shifts & Artisan contracts, frontier family legacy, raider intel, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
+      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, charter edicts, colony festivals, private venues, Echo sister cities, regional market shifts & Artisan contracts, cultural traditions & public hearings, frontier relics, frontier family legacy, raider intel, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
       : config.planning
-        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, heirlooms, charter edicts, festivals, private venues, Echo sister cities, regional market shifts & Artisan contracts, family legacy, and raider intel.'
+        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, heirlooms, charter edicts, festivals, private venues, Echo sister cities, regional market shifts & Artisan contracts, cultural traditions & public hearings, frontier relics, family legacy, and raider intel.'
         : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
     ' Return JSON only: {"choice":0,"reason":"short English reason"} plus optional safe fields: ' +
     '"district_focus":"production_hall|tavern|hearth_cafe|entertainment|fortify|balanced", ' +
@@ -3584,6 +4079,9 @@ export async function requestCouncilAdvice(
     '"hold_festival":"harvest_feast|victory_toast|winter_hearth|founding_day" (only when civ.festivals.eligible is non-empty; spends real surplus meals), ' +
     '"echo_treaty":{"cityId":"<id from civ.echo_cities>","proposal":"mutual_trade_pact|federation_charter|request_emergency_aid"} (only for living pop>0 sister cities; uses real silver deposits & conserved sister reserves), ' +
     '"fulfill_contract":"<id from civ.market.readyContracts>" (only when stock is ready; atomically deducts real inventory for fair Silver & faction Trust), ' +
+    '"adopt_tradition":"frontier_hospitality|iron_guild_oath|hearth_storytellers|vigilant_militia" (only when civ.culture.unlockableTradition is set; max 2 active with real tradeoffs), ' +
+    '"convene_hearing":"forgive_and_reconcile|fine_and_restitution|public_censure" (only when civ.culture.hearingReady is true; zero-sum restitution & 4d cooldown), ' +
+    '"install_relic":"archon_solar_lens|orbital_star_compass|cryo_seed_vault" (only when civ.relics.readyToInstall is set; deducts real 10 Steel & 8 Stone), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';
