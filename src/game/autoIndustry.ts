@@ -21,8 +21,11 @@ import {
 } from './ai/workshop';
 import {
   boostWeaponOrder,
-  orderBlock as weaponOrderBlock,
-  queueWeapon,
+  hasWeaponCraftStation,
+  HEIRLOOM_TIER_WEAPONS,
+  queueAutoHeirloomWeapon,
+  selectAutoHeirloomWeapon,
+  STARTER_WEAPON_TYPES,
   weaponQueue,
 } from './ai/weaponOrders';
 import { stepPassiveBatches } from './production/materialChains15';
@@ -31,7 +34,7 @@ import {
   EXPERT_MANUAL_MIN_SKILL,
   listExpertManuals,
 } from './production/supplyLogistics15';
-import type { GameState, Pawn, Tile, RoleType, WeaponType } from './types';
+import type { GameState, Pawn, Tile, RoleType } from './types';
 
 type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
@@ -314,20 +317,70 @@ function countQueuedWorkshopOutput(s:GameState,goods:'flour'|'tools'|'picks'|'me
   return total;
 }
 
-function countColonyWeaponCoverage(s:GameState):{adults:number;armedOrPending:number;unarmedAdults:number} {
+export function computeWeaponForgeSteelShield(s:GameState):{
+  baseReserve:number;
+  powerShield:number;
+  armorShield:number;
+  totalFloor:number;
+} {
+  const idx=getColonyIndex(s);
+  const c=idx.structureCounts;
+  const baseReserve=30;
+  const powerShield=
+    (s.research.unlocked.electricity || s.research.activeTech==='electricity') &&
+    (!(c.solar_panel??0) || !(c.battery??0))
+      ? (!(c.solar_panel??0)?35:0)+(!(c.battery??0)?20:0)
+      : 0;
+  const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
+  const unarmored=Boolean(s.research.unlocked.armory) && adults.some(p=>!p.hasArmor);
+  const armorShield=unarmored && s.difficulty!=='chill' ? 20 : 0;
+  return {
+    baseReserve,
+    powerShield,
+    armorShield,
+    totalFloor:baseReserve+powerShield+armorShield,
+  };
+}
+
+function countColonyWeaponCoverage(s:GameState):{
+  adults:number;
+  armedOrPending:number;
+  unarmedAdults:number;
+  starterCarriers:number;
+  upgradedOrPending:number;
+  upgradeNeeded:number;
+} {
   const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
   const armed=adults.filter(p=>p.weapon!=='fists' || p.storedWeapon).length;
+  const starterCarriers=adults.filter(
+    p=>!p.storedWeapon && !p.gearLocked && STARTER_WEAPON_TYPES.has(p.weapon)
+  ).length;
+  const nonStarterHeld=adults.length-starterCarriers;
   let stashed=0;
+  let upgradedStashed=0;
   for(const [k,n] of Object.entries(s.weaponStash ?? {})){
-    if(k!=='fists' && typeof n==='number' && n>0)stashed+=Math.floor(n);
+    if(k!=='fists' && typeof n==='number' && n>0){
+      const qty=Math.floor(n);
+      stashed+=qty;
+      if(HEIRLOOM_TIER_WEAPONS.has(k as keyof typeof WEAPONS))upgradedStashed+=qty;
+    }
   }
-  const queued=weaponQueue(s).length;
+  const wq=weaponQueue(s);
+  const queued=wq.length;
+  const upgradedQueued=wq.filter(o=>HEIRLOOM_TIER_WEAPONS.has(o.weapon)).length;
   const inTransit=(s.stockDelivery?.items ?? []).filter(o=>Boolean(o.weapon)).length;
+  const upgradedInTransit=(s.stockDelivery?.items ?? []).filter(
+    o=>o.weapon && HEIRLOOM_TIER_WEAPONS.has(o.weapon.weapon)
+  ).length;
   const armedOrPending=armed+stashed+queued+inTransit;
+  const upgradedOrPending=nonStarterHeld+upgradedStashed+upgradedQueued+upgradedInTransit;
   return {
     adults:adults.length,
     armedOrPending,
     unarmedAdults:Math.max(0,adults.length-armedOrPending),
+    starterCarriers,
+    upgradedOrPending,
+    upgradeNeeded:starterCarriers>0 ? Math.max(0,adults.length-upgradedOrPending) : 0,
   };
 }
 
@@ -420,22 +473,10 @@ export function getAutoSupplyQuotas(s:GameState):AutoSupplyQuota[] {
     build('biscuits','Travel biscuits','mill',biscuitTarget,biscuitResume,mealStock,15,0),
     build('dressing','Boiled dressings','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
     build('tincture','Herbal tincture','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
-    build('weapons','Fitted colony weapons','forge',Math.max(wCov.adults,1),Math.max(0,wCov.adults-1),wCov.armedOrPending,25,25),
+    build('weapons','Fitted colony weapons','forge',Math.max(wCov.adults,1),Math.max(0,wCov.adults-1),wCov.upgradedOrPending,25,30),
     build('armor','Padded work armor','sewing_table',Math.max(aCov.adults,1),Math.max(0,aCov.adults-1),aCov.armoredOrPending,20,0),
     build('manual','Physical expert manuals','desk',Math.max(1,mCov.experts),Math.max(0,mCov.experts-1),mCov.covered,100,0),
   ];
-}
-
-function chooseAutoWeapon(s:GameState,woodSpare:number,steelSpare:number):WeaponType|null {
-  const candidates:WeaponType[]=[];
-  if(s.research.unlocked.armory)candidates.push('smg');
-  candidates.push('rifle','pistol','knife','bow','club');
-  for(const w of candidates){
-    const cost=WEAPONS[w]?.craftCost;
-    if(!cost)continue;
-    if((cost.wood??0)<=woodSpare && (cost.steel??0)<=steelSpare && !weaponOrderBlock(s,w))return w;
-  }
-  return null;
 }
 
 function milestoneStagingPending(s:GameState):boolean {
@@ -462,7 +503,6 @@ export function ensureAutoSupplyQuotas(s:GameState):{
   let manualsAuthored=0;
   if(!permitted(s) || unsafe(s))return {queued,skipped,manualsAuthored};
 
-  const idx=getColonyIndex(s);
   const quotas=getAutoSupplyQuotas(s);
   const hasBoosted=quotas.some(q=>q.boosted && !q.paused);
   if(milestoneStagingPending(s) && !hasBoosted){
@@ -519,24 +559,37 @@ export function ensureAutoSupplyQuotas(s:GameState):{
       continue;
     }
 
-    // 2. Fitted Heirloom Weapon quota (forge, or table under high steel/wood surplus)
+    // 2. Fitted Living Heirloom Weapon quota (built forge or Day 3+/surplus bench, above Combat-Readiness Steel Shield)
     if(q.id==='weapons'){
       const wq=weaponQueue(s);
       if(wq.length>=3){skipped.push('weapons:queue_full');continue;}
       if(wq.some(o=>o.autoQuota)){continue;}
-      const hasForge=(idx.structureCounts.forge??0)>0;
-      const hasTable=(idx.structureCounts.table??0)>0;
-      if(!hasForge && !hasTable){skipped.push('weapons:no_station');continue;}
-      // Require a forge OR strong surplus (steel >= 90 or wood >= 120) at a table so starter kits stay prioritized.
-      if(!hasForge && !q.boosted && s.resources.steel<90 && s.resources.wood<120){
+      const stations=hasWeaponCraftStation(s);
+      if(!stations.any){skipped.push('weapons:no_station');continue;}
+      // On Day 1-2 without a forge, keep starter dining tables & supplies focused on shelter/work kits unless surplus or boosted.
+      if(!stations.hasForge && !q.boosted && s.day<3 && s.resources.steel<90 && s.resources.wood<120){
         skipped.push('weapons:await_forge_or_surplus');continue;
       }
+      const shield=computeWeaponForgeSteelShield(s);
+      const effectiveSteelFloor=q.boosted
+        ? Math.min(25,shield.baseReserve)
+        : Math.max(steelFloor,shield.totalFloor);
       const wCov=countColonyWeaponCoverage(s);
-      const surplusReserveArmory=hasForge && s.resources.steel>=120 && wCov.armedOrPending<wCov.adults+1;
-      if(wCov.unarmedAdults<=0 && !surplusReserveArmory && !q.boosted)continue;
-      const chosen=chooseAutoWeapon(s,spareWood-woodFloor,spareSteel-steelFloor);
+      const needsStarterUpgrade=wCov.upgradeNeeded>0;
+      const needsUnarmed=wCov.unarmedAdults>0;
+      const surplusReserveArmory=
+        stations.hasForge &&
+        s.resources.steel>=shield.totalFloor+60 &&
+        wCov.upgradedOrPending<wCov.adults+1;
+      if(!needsStarterUpgrade && !needsUnarmed && !surplusReserveArmory && !q.boosted)continue;
+      const chosen=selectAutoHeirloomWeapon(
+        s,
+        spareWood-woodFloor,
+        spareSteel-effectiveSteelFloor,
+        { allowStarterFallback: needsUnarmed }
+      );
       if(!chosen){skipped.push('weapons:reserve_or_cost');continue;}
-      if(queueWeapon(s,chosen,true,{autoQuota:true,boosted:q.boosted})){
+      if(queueAutoHeirloomWeapon(s,chosen,{boosted:q.boosted})){
         const cost=WEAPONS[chosen].craftCost;
         spareWood-=cost?.wood??0;
         spareSteel-=cost?.steel??0;

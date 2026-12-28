@@ -1,4 +1,5 @@
 import { isAtCamp } from '../character/journey';
+import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY } from '../constants';
 import { announce } from '../world/campNews';
 import type {
@@ -742,6 +743,7 @@ export interface SocietySecretsTickResult {
   gossipSpreadCount: number;
   hooksCreated: number;
   claimsSpread: number;
+  secretsWitnessed?: number;
 }
 
 export interface SocietyLegacy16State {
@@ -2801,7 +2803,7 @@ export function recordWitnessedSecret(
       holderId: witnessId,
       targetId: secret.subjectId,
       strength,
-      reason: `Eyewitnessed ${secret.kind}: ${secret.summary}`,
+      reason: `Witnessed ${secret.kind.replace(/_/g, ' ')} on Day ${state.day}`,
     });
     if (hook) hooks.push(hook);
 
@@ -3016,7 +3018,7 @@ export function spreadWitnessGossip(
           holderId: listener.id,
           targetId: secret.subjectId,
           strength: 'weak',
-          reason: `Heard gossip from ${speaker.name} about ${secret.kind}`,
+          reason: `Heard gossip from ${speaker.name} (${secret.kind.replace(/_/g, ' ')})`,
         }) ?? undefined;
     }
 
@@ -3027,7 +3029,7 @@ export function spreadWitnessGossip(
       otherName: subject?.name,
       moodDelta: -2,
       opinionDelta: 0,
-      summary: `Heard whispered gossip from ${speaker.name}: ${secret.summary}`,
+      summary: `Heard from ${speaker.name} about ${subject?.name ?? 'camp'} (${secret.kind.replace(/_/g, ' ')}).`,
     });
     setSpeechBubble(speaker, '🗣️', state.gameTime, 4.2, 'Did you hear...?');
     setSpeechBubble(listener, '👀', state.gameTime, 4.2);
@@ -3066,27 +3068,286 @@ export function spreadWitnessGossip(
   return { spread: false, reason: 'nothing_new_to_gossip' };
 }
 
+const MAX_STORED_SECRETS = 6;
+const MAX_STORED_OPINION_CLAIMS = 5;
+
+interface EarlySecretCandidate {
+  subject: Pawn;
+  witness: Pawn;
+  kind: SecretKind;
+  severity: number;
+  summary: string;
+  topic: string;
+}
+
+function findNearestEyewitness(
+  subject: Pawn,
+  living: Pawn[],
+  maxSightDistance: number
+): Pawn | undefined {
+  let best: Pawn | undefined;
+  let bestDist = Infinity;
+  for (const other of living) {
+    if (other.id === subject.id) continue;
+    const dist = Math.hypot(other.x - subject.x, other.y - subject.y);
+    if (dist > maxSightDistance) continue;
+    if (dist < bestDist - 0.001 || (Math.abs(dist - bestDist) <= 0.001 && best && other.id < best.id)) {
+      best = other;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function hasSocialHearthStructure(state: GameState): boolean {
+  const counts = getColonyIndex(state).structureCounts;
+  return (
+    (counts.campfire ?? 0) > 0 ||
+    (counts.table ?? 0) > 0 ||
+    (counts.stove ?? 0) > 0 ||
+    (counts.tavern_bar ?? 0) > 0 ||
+    (counts.hearth_cafe ?? 0) > 0 ||
+    (counts.game_hall ?? 0) > 0
+  );
+}
+
+/**
+ * Observes authentic early Norland-style camp secrets during Days 4+ strictly when
+ * real camp conditions match AND a real awake eyewitness is physically within sight range.
+ * Never omniscient: only `subject` and `witness` hold the secret until gossip spreads.
+ */
+function observeEarlyCampSecretAndGossip(
+  state: GameState,
+  living: Pawn[],
+  maxSightDistance: number
+): { witnessed: boolean; hooksCreated: number } {
+  if (state.day < 5 || living.length < 2) {
+    return { witnessed: false, hooksCreated: 0 };
+  }
+
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  const existingSecrets = raw?.secrets ?? [];
+  const dayQuota = Math.min(2, Math.floor((state.day - 1) / 4));
+  if (existingSecrets.length >= dayQuota) {
+    return { witnessed: false, hooksCreated: 0 };
+  }
+
+  const existingHooks = raw?.secretHooks ?? [];
+  let lastFormedDay = -999;
+  for (const h of existingHooks) {
+    if (h.formedDay > lastFormedDay) lastFormedDay = h.formedDay;
+  }
+  if (state.day - lastFormedDay < 3) {
+    return { witnessed: false, hooksCreated: 0 };
+  }
+
+  const existingKeys = new Set(existingSecrets.map((s) => `${s.subjectId}:${s.kind}`));
+  const existingKinds = new Set(existingSecrets.map((s) => s.kind));
+  const hasDebtShortfall = (state.economy?.accounts ?? []).some((a) => (a.short ?? 0) > 0);
+  const hasHearth = hasSocialHearthStructure(state);
+  const isEvening = state.hour >= 17 || state.hour < 6;
+
+  // Deterministic ordering by pawn id so roster array order never changes drama outcomes
+  const ordered = living.slice().sort((a, b) => a.id.localeCompare(b.id));
+  const candidates: Array<EarlySecretCandidate & { priority: number }> = [];
+
+  for (const subject of ordered) {
+    const witness = findNearestEyewitness(subject, ordered, maxSightDistance);
+    if (!witness) continue;
+    const vec = getPersonalityVectors(subject);
+    const rel = getRelation(state, witness.id, subject.id);
+
+    // 1. Broken shift promise / slipping watch (desertion)
+    if (
+      !existingKeys.has(`${subject.id}:desertion`) &&
+      (subject.promiseBrokenAtDay !== undefined ||
+        state.activeEdict === 'overtime' ||
+        subject.rest < 58 ||
+        subject.mood < 64 ||
+        vec.ambition <= -8)
+    ) {
+      const severe = subject.promiseBrokenAtDay !== undefined || state.activeEdict === 'overtime' || subject.rest < 45;
+      candidates.push({
+        subject,
+        witness,
+        kind: 'desertion',
+        severity: severe ? 72 : 66,
+        topic: 'broken_shift_promise',
+        summary: `${subject.name} slipped off watch shift on Day ${state.day} (seen by ${witness.name}).`,
+        priority: (existingKinds.has('desertion') ? 20 : 58) + (severe ? 14 : 0),
+      });
+    }
+
+    // 2. Private debt tension / altered supply tally (forged_ledger)
+    if (
+      !existingKeys.has(`${subject.id}:forged_ledger`) &&
+      (hasDebtShortfall || state.resources.silver <= 120 || vec.greed >= 8)
+    ) {
+      const strong = hasDebtShortfall || vec.greed >= 20;
+      candidates.push({
+        subject,
+        witness,
+        kind: 'forged_ledger',
+        severity: strong ? 68 : 58,
+        topic: 'private_debt_tension',
+        summary: `${subject.name} altered a debt tally (${Math.floor(state.resources.silver)}Ag) as ${witness.name} passed.`,
+        priority: (existingKinds.has('forged_ledger') ? 18 : 56) + (hasDebtShortfall ? 14 : 0) + Math.max(0, Math.floor(vec.greed / 6)),
+      });
+    }
+
+    // 3. Black-market barter (illicit_pact)
+    if (
+      !existingKeys.has(`${subject.id}:illicit_pact`) &&
+      (state.trader?.available ||
+        subject.secretTrait?.id === 'smuggler_contact' ||
+        subject.secretTrait?.id === 'ex_pirate' ||
+        (state.resources.silver >= 25 && vec.honor <= 18))
+    ) {
+      candidates.push({
+        subject,
+        witness,
+        kind: 'illicit_pact',
+        severity: 70,
+        topic: 'black_market_barter',
+        summary: `${subject.name} stashed stock for off-ledger barter on Day ${state.day} (${witness.name} saw).`,
+        priority:
+          (existingKinds.has('illicit_pact') ? 16 : 55) +
+          (state.trader?.available ? 12 : 0) +
+          (subject.secretTrait?.id === 'smuggler_contact' ? 15 : 0),
+      });
+    }
+
+    // 4. Ambitious leadership whisper (coverup)
+    if (
+      !existingKeys.has(`${subject.id}:coverup`) &&
+      (subject.isMayor ||
+        Boolean(state.mayorId && living.length >= 3) ||
+        vec.ambition >= 12 ||
+        subject.secretTrait?.id === 'noble_heir')
+    ) {
+      const strong = Boolean(subject.isMayor) || vec.ambition >= 32;
+      candidates.push({
+        subject,
+        witness,
+        kind: 'coverup',
+        severity: strong ? 68 : 60,
+        topic: 'leadership_whisper',
+        summary: `${subject.name} whispered a bid to steer camp authority (overheard by ${witness.name}).`,
+        priority:
+          (existingKinds.has('coverup') ? 15 : 54) +
+          (subject.isMayor ? 10 : 0) +
+          Math.max(0, Math.floor(vec.ambition / 5)),
+      });
+    }
+
+    // 5. Tavern / hearth late-evening confession (embezzlement)
+    if (
+      !existingKeys.has(`${subject.id}:embezzlement`) &&
+      hasHearth &&
+      (isEvening || rel.sharedEvents >= 1 || state.day >= 5)
+    ) {
+      const strong = state.resources.meal < 10;
+      candidates.push({
+        subject,
+        witness,
+        kind: 'embezzlement',
+        severity: strong ? 68 : 56,
+        topic: 'tavern_confession',
+        summary: `Over hearth mugs on Day ${state.day}, ${subject.name} confessed skimming rations to ${witness.name}.`,
+        priority: (existingKinds.has('embezzlement') ? 14 : 52) + (isEvening ? 10 : 0) + (strong ? 8 : 0),
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { witnessed: false, hooksCreated: 0 };
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.priority - a.priority ||
+      a.subject.id.localeCompare(b.subject.id) ||
+      a.kind.localeCompare(b.kind)
+  );
+  const chosen = candidates[0];
+
+  const recorded = recordWitnessedSecret(state, {
+    subjectId: chosen.subject.id,
+    kind: chosen.kind,
+    summary: chosen.summary,
+    severity: chosen.severity,
+    witnessIds: [chosen.witness.id],
+  });
+  if (!recorded.ok || !recorded.secret) {
+    return { witnessed: false, hooksCreated: 0 };
+  }
+
+  // Register a witness-only gossip claim (strictly held by witness at hops=0; spreads only via proximity!)
+  originateOpinionClaim(state, {
+    topic: chosen.topic,
+    targetId: chosen.subject.id,
+    claimText: chosen.summary,
+    valence: -Math.round(chosen.severity * 0.55),
+    originActorId: chosen.witness.id,
+    evidenceStrength: Math.min(82, chosen.severity),
+  });
+
+  // Strict bounded storage so saves never bloat over long runs
+  const store = getSocietyLegacy16State(state);
+  if (store.secrets.length > MAX_STORED_SECRETS) {
+    const revIdx = store.secrets.findIndex((s) => s.revealedPublicly);
+    if (revIdx >= 0) store.secrets.splice(revIdx, 1);
+    else store.secrets.shift();
+  }
+  if (store.opinionClaims.length > MAX_STORED_OPINION_CLAIMS) {
+    store.opinionClaims.splice(0, store.opinionClaims.length - MAX_STORED_OPINION_CLAIMS);
+  }
+
+  setSpeechBubble(chosen.witness, '👀', state.gameTime, 4.2, 'Saw that...');
+  return { witnessed: true, hooksCreated: recorded.hooks.length };
+}
+
 /**
  * Hourly/periodic witness gossip sweep across nearby colonists at camp.
- * Never allocates societyLegacy16 state unless secrets or opinion claims already exist.
+ * Never allocates societyLegacy16 state on Days 1-3 unless secrets or opinion claims already exist.
  */
 export function stepSocietyAndSecrets(
   state: GameState,
-  options?: { maxPairs?: number; maxDistance?: number }
+  options?: {
+    maxPairs?: number;
+    maxDistance?: number;
+    observeEarlySecrets?: boolean;
+    witnessSightRange?: number;
+  }
 ): SocietySecretsTickResult {
-  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
-  if (!raw || (raw.secrets.length === 0 && raw.opinionClaims.length === 0)) {
-    return { gossipSpreadCount: 0, hooksCreated: 0, claimsSpread: 0 };
+  const living = state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.job.type !== 'sleep')
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  let hooksCreated = 0;
+  let secretsWitnessed = 0;
+
+  if (options?.observeEarlySecrets !== false && state.day >= 5 && living.length >= 2) {
+    const observed = observeEarlyCampSecretAndGossip(
+      state,
+      living,
+      options?.witnessSightRange ?? 14
+    );
+    if (observed.witnessed) {
+      secretsWitnessed += 1;
+      hooksCreated += observed.hooksCreated;
+    }
   }
 
-  const living = state.pawns.filter(
-    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.job.type !== 'sleep'
-  );
-  const maxPairs = options?.maxPairs ?? 4;
-  const maxDistance = options?.maxDistance ?? 6.5;
+  const raw = (state as GameStateWithSocietyLegacy16).societyLegacy16;
+  if (!raw || (raw.secrets.length === 0 && raw.opinionClaims.length === 0)) {
+    return { gossipSpreadCount: 0, hooksCreated, claimsSpread: 0, secretsWitnessed };
+  }
+
+  const maxPairs = options?.maxPairs ?? 6;
+  const maxDistance = options?.maxDistance ?? 8.5;
 
   let gossipSpreadCount = 0;
-  let hooksCreated = 0;
   let claimsSpread = 0;
   let pairsChecked = 0;
 
@@ -3113,7 +3374,7 @@ export function stepSocietyAndSecrets(
     }
   }
 
-  return { gossipSpreadCount, hooksCreated, claimsSpread };
+  return { gossipSpreadCount, hooksCreated, claimsSpread, secretsWitnessed };
 }
 
 // ============================================================================

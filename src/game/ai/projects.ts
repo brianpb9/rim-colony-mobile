@@ -34,9 +34,12 @@ import {
   selectCropForPlot,
   type ColonyCropGoal,
 } from './cropPlanner';
+import { getCivDirectives, type DistrictFocus } from './adviser';
 import {
+  analyzeAllRooms,
   evaluateLoadShedding,
   getPowerPriorityPolicy,
+  getRoomTemperature,
   isApplianceShed,
   setPowerPriorityPolicy,
   simulateGridImpact,
@@ -1639,6 +1642,15 @@ export function getBiomePriorityPlan(s: GameState): BiomePriorityPlan {
   };
 }
 
+export type RecommendedDistrictKey =
+  | 'production_hall'
+  | 'tavern_hall'
+  | 'hearth_cafe_hall'
+  | 'entertainment_hall'
+  | 'cold_cellar'
+  | 'clinic'
+  | 'stone_fortification';
+
 export interface ColonyDistrictSurplusPlan {
   hasSurplus: boolean;
   woodSurplus: number;
@@ -1646,20 +1658,25 @@ export interface ColonyDistrictSurplusPlan {
   stoneSurplus: number;
   needsProductionDistrict: boolean;
   needsSocialDistrict: boolean;
+  needsColdCellar: boolean;
+  needsClinic: boolean;
   needsStoneFortification: boolean;
-  recommendedDistricts: Array<'production_hall' | 'tavern_hall' | 'hearth_cafe_hall' | 'entertainment_hall' | 'stone_fortification'>;
+  districtFocus: DistrictFocus;
+  recommendedDistricts: RecommendedDistrictKey[];
   summary: string;
 }
 
 /**
  * Evaluates real surplus resources above policy reserves so surplus planning
- * directs Homestead/Town colonies toward spacious Production Halls, Tavern/Cafe/Game
- * Halls, and Stone Fortifications instead of hoarding materials in tiny boxes.
+ * directs Homestead/Town/Industrial colonies toward spacious Production Halls,
+ * Tavern/Cafe/Game Halls, enclosed Stone Cold Cellars (<5°C), Clinics, and
+ * Stone Fortifications while honoring active Leader AI `district_focus`.
  */
 export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplusPlan {
   const pol = policyFor(s);
   const idx = getColonyIndex(s);
   const c = idx.structureCounts;
+  const rooms = analyzeAllRooms(s);
   const woodReserve = Math.max(pol.reserve, 25);
   const woodSurplus = Math.max(0, Math.floor(s.resources.wood) - woodReserve);
   const steelSurplus = Math.max(0, Math.floor(s.resources.steel) - 30);
@@ -1668,25 +1685,66 @@ export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplus
   const hasSpaciousWorkshop = Array.from(idx.rooms.values()).some(
     (r) => r.kind === 'workshop' && r.tileCount >= 9
   );
+  const hasStoneColdCellar = rooms.some(
+    (r) => r.dynamicFunction === 'cold_storage' && getRoomTemperature(s, r.roomId).insulation >= 0.8
+  );
+  const hasStoneCellarShell = rooms.some(
+    (r) => r.dynamicFunction === 'cellar_storage' && getRoomTemperature(s, r.roomId).insulation >= 0.8
+  );
+  const hasCoreGrid =
+    Boolean(s.research.unlocked.electricity) &&
+    (c.solar_panel ?? 0) >= 1 &&
+    (c.battery ?? 0) >= 1;
+
   const needsProductionDistrict = !hasSpaciousWorkshop || idx.productionStationCount < 2;
   const needsSocialDistrict =
     (c.tavern_bar ?? 0) === 0 || (c.hearth_cafe ?? 0) === 0 || (c.game_hall ?? 0) === 0;
-  const needsStoneFortification = s.resources.stone >= 50 && (c.stone_wall ?? 0) < 6;
+  const needsColdCellar =
+    hasCoreGrid &&
+    !hasStoneColdCellar &&
+    (hasStoneCellarShell || s.resources.stone >= 60);
+  const needsClinic =
+    Boolean(s.research.unlocked.medicine_craft) && (c.med_bed ?? 0) === 0;
+  const needsStoneFortification =
+    (s.resources.stone >= 50 || (s.day >= 8 && s.resources.stone >= 22)) &&
+    (c.stone_wall ?? 0) < 8;
+  const districtFocus: DistrictFocus = getCivDirectives(s)?.districtFocus ?? 'balanced';
 
-  const recommendedDistricts: ColonyDistrictSurplusPlan['recommendedDistricts'] = [];
+  const recommendedDistricts: RecommendedDistrictKey[] = [];
   if (s.resources.wood >= 120 || s.day >= 4) {
     if (needsProductionDistrict) recommendedDistricts.push('production_hall');
     if ((c.tavern_bar ?? 0) === 0) recommendedDistricts.push('tavern_hall');
     if ((c.hearth_cafe ?? 0) === 0 && s.resources.stone >= 10) recommendedDistricts.push('hearth_cafe_hall');
     if ((c.game_hall ?? 0) === 0) recommendedDistricts.push('entertainment_hall');
   }
+  if (needsColdCellar) recommendedDistricts.push('cold_cellar');
+  if (needsClinic) recommendedDistricts.push('clinic');
   if (needsStoneFortification) recommendedDistricts.push('stone_fortification');
 
+  const focusKey: Partial<Record<DistrictFocus, RecommendedDistrictKey>> = {
+    production_hall: 'production_hall',
+    tavern: 'tavern_hall',
+    hearth_cafe: 'hearth_cafe_hall',
+    entertainment: 'entertainment_hall',
+    fortify: 'stone_fortification',
+  };
+  const prioritized = focusKey[districtFocus];
+  if (prioritized) {
+    const idxFocus = recommendedDistricts.indexOf(prioritized);
+    if (idxFocus > 0) {
+      recommendedDistricts.splice(idxFocus, 1);
+      recommendedDistricts.unshift(prioritized);
+    }
+  }
+
   const hasSurplus =
-    (s.resources.wood >= 120 || s.resources.stone >= 50 || (s.day >= 4 && s.resources.wood >= woodReserve + 28)) &&
+    (s.resources.wood >= 120 ||
+      s.resources.stone >= 50 ||
+      (s.day >= 8 && s.resources.stone >= 22) ||
+      (s.day >= 4 && s.resources.wood >= woodReserve + 28)) &&
     recommendedDistricts.length > 0;
   const summary = hasSurplus
-    ? `Surplus ready (${woodSurplus}w/${steelSurplus}s/${stoneSurplus}st above reserve): invest in ${recommendedDistricts.join(', ')}.`
+    ? `Surplus ready (${woodSurplus}w/${steelSurplus}s/${stoneSurplus}st above reserve${districtFocus !== 'balanced' ? ` · focus ${districtFocus}` : ''}): invest in ${recommendedDistricts.join(', ')}.`
     : 'Colony districts match current material reserves.';
 
   return {
@@ -1696,7 +1754,10 @@ export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplus
     stoneSurplus,
     needsProductionDistrict,
     needsSocialDistrict,
+    needsColdCellar,
+    needsClinic,
     needsStoneFortification,
+    districtFocus,
     recommendedDistricts,
     summary,
   };

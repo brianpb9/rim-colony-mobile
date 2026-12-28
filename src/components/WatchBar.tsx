@@ -61,6 +61,15 @@ export function watchProject(state: GameState) {
 
 export { watchActivity } from './watchDirector';
 
+export function watchFollowLabel(
+  follow: string | null,
+  followedName?: string,
+  projectView?: boolean
+): string {
+  if (follow === 'director') return 'Auto';
+  return followedName ?? (projectView ? 'Plan' : 'Free');
+}
+
 export function watchSubject(state: GameState, follow: string | null, plan?: Project): Pawn | Point | undefined {
   if (!follow || follow === 'director') return undefined;
   if (follow.startsWith('place:')) {
@@ -810,7 +819,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     onTakeOver(scope,id);
   };
   const resumeLabel = pinned || !follow || unavailable;
-  const followLabel = follow === 'director' ? 'Camera' : followed?.name ?? (projectView ? 'Project' : 'Free');
+  const followLabel = watchFollowLabel(follow, followed?.name, projectView);
   const clock = String(hour%24).padStart(2,'0')+':'+String(minute).padStart(2,'0');
   const limit = state.resources.meal < 1 && state.resources.raw_food < 1;
   const spotlightBucket = Math.floor(state.gameTime / 4);
@@ -1023,8 +1032,13 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
           </button>
         </div>}
         <div className="rw-tools">
-          <label className="rw-follow">
-            <Focus size={16}/><span aria-hidden>{followLabel}</span>
+          <label
+            className="rw-follow shrink-0 whitespace-nowrap"
+            style={{ flex: '0 0 auto', maxWidth: '116px' }}
+            title={follow === 'director' ? 'Automatic camera' : followLabel}
+          >
+            <Focus size={16} className="shrink-0" aria-hidden />
+            <span aria-hidden className="whitespace-nowrap">{followLabel}</span>
             <select aria-label="Follow" value={follow ?? ''} onChange={e=>onFollow(e.target.value || null)}>
               <option value="director">Automatic camera</option>
               <option value="">Fixed camera</option>
@@ -1034,7 +1048,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               {crew.map(p=><option key={p.id} value={p.id}>Follow {p.name}</option>)}
             </select>
           </label>
-          <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions">
+          <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions" className="shrink-0">
             {captions ? <History size={18}/> : <Captions size={18}/>}
           </button>
           {onOpenLiveDrama && (
@@ -1044,17 +1058,17 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               onClick={onOpenLiveDrama}
               aria-label="Live AI Mind and Colony Drama"
               title="Live AI Mind & Colony Drama"
-              className="min-h-[44px]"
+              className="min-h-[44px] shrink-0 whitespace-nowrap"
             >
-              <Sparkles size={17} aria-hidden />
+              <Sparkles size={16} className="shrink-0" aria-hidden />
               <span>Mind</span>
             </button>
           )}
-          <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}>Why?</button>
-          <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans">
+          <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})} className="shrink-0 whitespace-nowrap">Why?</button>
+          <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans shrink-0 whitespace-nowrap">
             <ClipboardList size={20}/><span>Plans</span>
           </button>
-          {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take">Take over</button>}
+          {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take shrink-0 whitespace-nowrap">Take over</button>}
         </div>
       </div>
     </div>

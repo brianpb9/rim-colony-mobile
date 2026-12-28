@@ -50,19 +50,23 @@ export function SocietyModal({s,save,close,focus,stories}:{stories?:boolean;s:Ga
   return <div role="dialog" aria-modal="true" aria-label="Society" onClick={e=>{if(e.target===e.currentTarget)close()}}
     className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/85 backdrop-blur-sm flex items-center justify-center">
     <section className="w-full max-w-2xl rf-modal-panel flex flex-col rim-panel-warm rounded-2xl overflow-hidden text-[#F1EDE2]">
-      <header className="flex items-center gap-2 px-3 py-1.5 bg-[#11191C] shrink-0">
-        <button ref={back} type="button" aria-label="Back to colony" onClick={close}
-          className="shrink-0 min-h-11 px-3 rounded-xl rim-btn-steel flex gap-1 items-center font-bold text-sm">
-          <ArrowLeft size={18}/> Back
-        </button>
-        <div className="min-w-0">
-          <div className="text-[#E8AD55] uppercase tracking-widest text-[11px] font-bold">Society · Day {s.day}</div>
-          <h2 className="truncate rim-display text-lg font-bold leading-tight">{s.colonyName}</h2>
+      <header className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 px-3 py-2 bg-[#11191C] shrink-0 border-b border-white/10">
+        <div className="flex items-center justify-between gap-2 sm:contents">
+          <button ref={back} type="button" aria-label="Back to colony" onClick={close}
+            className="shrink-0 whitespace-nowrap min-h-11 px-3 rounded-xl rim-btn-steel flex gap-1 items-center font-bold text-sm">
+            <ArrowLeft size={18}/> Back
+          </button>
+          <div className="flex items-center gap-1.5 sm:order-3 sm:ml-auto shrink-0">
+            <button type="button" className={'shrink-0 whitespace-nowrap rounded-xl min-h-11 px-2.5 text-xs font-bold flex items-center gap-1 '+(section==='inn'?'rim-btn-brass':'rim-btn-steel')} aria-pressed={section==='inn'} onClick={()=>select(section==='inn'?0:'inn')}>
+              <BedDouble size={14} aria-hidden="true"/>Inn{innVm.stayingCount>0?` (${innVm.stayingCount})`:''}
+            </button>
+            <button type="button" className={'shrink-0 whitespace-nowrap rounded-xl min-h-11 px-2.5 text-xs font-bold '+(section==='briefing'?'rim-btn-brass':'rim-btn-steel')} aria-pressed={section==='briefing'} onClick={()=>select(section==='briefing'?0:'briefing')}>Briefing</button>
+          </div>
         </div>
-        <button type="button" className={'ml-auto flex-shrink-0 rounded-xl min-h-11 px-2.5 text-xs font-bold flex items-center gap-1 '+(section==='inn'?'rim-btn-brass':'rim-btn-steel')} aria-pressed={section==='inn'} onClick={()=>select(section==='inn'?0:'inn')}>
-          <BedDouble size={14} aria-hidden="true"/>Inn{innVm.stayingCount>0?` (${innVm.stayingCount})`:''}
-        </button>
-        <button type="button" className={'flex-shrink-0 rounded-xl min-h-11 px-2 text-xs font-bold '+(section==='briefing'?'rim-btn-brass':'rim-btn-steel')} aria-pressed={section==='briefing'} onClick={()=>select(section==='briefing'?0:'briefing')}>Briefing</button>
+        <div className="min-w-0 flex flex-row-reverse items-baseline justify-between gap-2 sm:flex-col sm:items-start sm:gap-0 sm:flex-1 sm:order-2 px-0.5 sm:px-0">
+          <div className="shrink-0 whitespace-nowrap text-[#E8AD55] uppercase tracking-wider text-[11px] font-bold rf-nums">Society · Day {s.day}</div>
+          <h2 className="min-w-0 truncate rim-display text-base sm:text-lg font-bold leading-tight">{s.colonyName}</h2>
+        </div>
       </header>
       <nav ref={nav} aria-label="Society sections" className="rf-world-tabs grid grid-cols-2 sm:grid-cols-5 gap-1.5 px-2 py-1.5 bg-[#162024] shrink-0">
         {sections.map(([name,Icon],i)=><button key={name} type="button" aria-pressed={section===i} onClick={()=>select(i as 0|1|2|3|4)}

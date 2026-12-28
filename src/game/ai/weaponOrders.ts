@@ -100,11 +100,15 @@ export function fitBonus(s: GameState, p: Pawn) {
 // An equipped copy keeps its mark and single-custody lineage through borrowing, returns and save/load.
 export function onWeaponSwap(s: GameState, p: Pawn, incoming: WeaponType) {
   if (incoming === p.weapon) return;
+  let matchedFit: Fit | undefined;
   if (s.weaponOrders?.fits?.length) {
     const outgoing = fitsFor(s,p.weapon).find(f => f.holder === p.id);
     const best = fitsFor(s,incoming).find(f => f.holder === undefined);
     if (outgoing) delete outgoing.holder;
-    if (best) best.holder = p.id;
+    if (best) {
+      best.holder = p.id;
+      matchedFit = best;
+    }
   }
   // Sync single-custody TrackedItem lineage if any heirloom weapons exist in this colony.
   if (s.itemLineage?.it?.length) {
@@ -112,10 +116,25 @@ export function onWeaponSwap(s: GameState, p: Pawn, incoming: WeaponType) {
       .find(i => i.baseKind === p.weapon);
     if (heldTracked) unequipTrackedItem(s, heldTracked.id, s.day);
     if (incoming !== 'fists') {
-      const storedTracked = listTrackedItems(s, { category: 'weapon', location: 'colony_storage' })
-        .filter(i => i.baseKind === incoming)
-        .sort((a, b) => b.renownScore - a.renownScore)[0];
-      if (storedTracked) equipTrackedItem(s, storedTracked.id, p, s.day);
+      const storedPool = listTrackedItems(s, { category: 'weapon', location: 'colony_storage' })
+        .filter(i => i.baseKind === incoming);
+      const exactFitItem = matchedFit
+        ? storedPool.find(
+            i =>
+              (matchedFit!.trackedItemId && i.id === matchedFit!.trackedItemId) ||
+              i.weaponOrderId === matchedFit!.id
+          )
+        : undefined;
+      const storedTracked =
+        exactFitItem ?? storedPool.sort((a, b) => b.renownScore - a.renownScore)[0];
+      if (storedTracked) {
+        if (matchedFit && !matchedFit.trackedItemId) {
+          matchedFit.trackedItemId = storedTracked.id;
+          if (storedTracked.qualityTier) matchedFit.qualityTier = storedTracked.qualityTier;
+          if (storedTracked.makersMark) matchedFit.makersMark = storedTracked.makersMark;
+        }
+        equipTrackedItem(s, storedTracked.id, p, s.day);
+      }
     }
   }
 }
@@ -470,5 +489,75 @@ export function salvageRaiderWeapon(
     baseWeapon: weapon,
     factionOrigin,
     saveClanBlueprint: true,
+  });
+}
+
+/** Starter weapons that Autopilot colonies should organically upgrade at a built forge or bench. */
+export const STARTER_WEAPON_TYPES: ReadonlySet<WeaponType> = new Set([
+  'fists',
+  'club',
+  'pistol',
+  'bow',
+]);
+
+/** Workshop firearm tiers eligible for autonomous Living Heirloom forging. */
+export const HEIRLOOM_TIER_WEAPONS: ReadonlySet<WeaponType> = new Set([
+  'charge_rifle',
+  'smg',
+  'rifle',
+]);
+
+/** Reports whether the colony has an intact, usable forge or dining-table bench for weapon orders. */
+export function hasWeaponCraftStation(s: GameState): {
+  hasForge: boolean;
+  hasTable: boolean;
+  any: boolean;
+} {
+  const sites = tables(s);
+  const hasForge = sites.some(t => t.structure?.type === 'forge');
+  const hasTable = sites.some(t => t.structure?.type === 'table');
+  return { hasForge, hasTable, any: sites.length > 0 };
+}
+
+/**
+ * Selects the best unlocked workshop weapon affordable within spare wood/steel reserves
+ * (above Combat-Readiness Steel Shield) without double-pledging existing orders.
+ */
+export function selectAutoHeirloomWeapon(
+  s: GameState,
+  spareWood: number,
+  spareSteel: number,
+  options?: { allowStarterFallback?: boolean }
+): WeaponType | null {
+  const candidates: WeaponType[] = [];
+  if (s.research.unlocked.armory) {
+    candidates.push('charge_rifle', 'smg');
+  }
+  candidates.push('rifle');
+  if (options?.allowStarterFallback) {
+    candidates.push('pistol', 'knife', 'bow', 'club');
+  }
+  for (const w of candidates) {
+    const cost = WEAPONS[w]?.craftCost;
+    if (!cost) continue;
+    if ((cost.wood ?? 0) <= spareWood && (cost.steel ?? 0) <= spareSteel && !orderBlock(s, w)) {
+      return w;
+    }
+  }
+  return null;
+}
+
+/**
+ * Queues a real paid, fitted autonomous workshop weapon order through weaponOrders.ts
+ * so completion organically mints a Living Heirloom Weapon with Maker's Mark & 7-tier quality.
+ */
+export function queueAutoHeirloomWeapon(
+  s: GameState,
+  weapon: WeaponType,
+  options?: { boosted?: boolean }
+): boolean {
+  return queueWeapon(s, weapon, true, {
+    autoQuota: true,
+    ...(options?.boosted ? { boosted: true } : {}),
   });
 }

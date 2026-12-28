@@ -720,6 +720,23 @@ function compactRuntimeBridgeMetadata(
     };
   }
 
+  const sl = raw.societyLegacy16 as Record<string, unknown> | undefined;
+  if (sl && typeof sl === 'object' && !Array.isArray(sl)) {
+    const cap = aggressivePrune ? 8 : 14;
+    out.societyLegacy16 = {
+      ...sl,
+      ...(Array.isArray(sl.secrets) ? { secrets: tailCap(sl.secrets, cap) } : {}),
+      ...(Array.isArray(sl.hooks) ? { hooks: tailCap(sl.hooks, cap) } : {}),
+      ...(Array.isArray(sl.witnessedSecrets) ? { witnessedSecrets: tailCap(sl.witnessedSecrets, cap) } : {}),
+      ...(Array.isArray(sl.gossipLog) ? { gossipLog: tailCap(sl.gossipLog, cap) } : {}),
+      ...(Array.isArray(sl.justiceCases) ? { justiceCases: tailCap(sl.justiceCases, cap) } : {}),
+      ...(Array.isArray(sl.strikes) ? { strikes: tailCap(sl.strikes, cap) } : {}),
+      ...(Array.isArray(sl.successions) ? { successions: tailCap(sl.successions, cap) } : {}),
+      ...(Array.isArray(sl.wageLedger) ? { wageLedger: tailCap(sl.wageLedger, cap) } : {}),
+      ...(Array.isArray(sl.history) ? { history: tailCap(sl.history, cap) } : {}),
+    };
+  }
+
   return out;
 }
 
@@ -811,9 +828,21 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       thoughts: Array.isArray(p.thoughts)
         ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
         : p.thoughts,
-      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 12 : 16)
-        ? p.memories.slice(-(aggressivePrune ? 12 : 16))
+      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 8 : 16)
+        ? p.memories.slice(-(aggressivePrune ? 8 : 16))
         : p.memories,
+      ...(() => {
+        const psych = (p as { psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] } }).psychology;
+        if (aggressivePrune && psych && Array.isArray(psych.shortTermMemories) && psych.shortTermMemories.length > 4) {
+          return {
+            psychology: {
+              ...psych,
+              shortTermMemories: psych.shortTermMemories.slice(0, 4),
+            },
+          };
+        }
+        return {};
+      })(),
     })),
   };
 }

@@ -3,6 +3,7 @@ import {
   type IndependentMarket, type MarketMode
 } from './ordinaryMarket';
 import { sealPay, spendMarkedPay, stepPay } from './lastPay';
+import { creditFactionCommissionFavor } from './geopoliticsLegacy17';
 import { availableForAssignment } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { BASE_UNIT_PRICES, SECONDS_PER_DAY, WEAPONS } from '../constants';
@@ -650,11 +651,18 @@ export function economyAction(s:GameState,x:EconomyAction):boolean {
 }
 
 // ============================================================================
-// Wave 8 (W8-E): Bannerlord-Style Faction Craft & Supply Commissions
+// Wave 8 (W8-E) + Wave 11: Bannerlord-Style Faction Craft & Supply Commissions
 // Stored via module augmentation on GameState so FrontierLedger stays 100% intact.
 // ============================================================================
 
 export type CommissionDeliverable = 'steel' | 'wood' | 'stone' | 'medicine' | 'meal';
+export type CommissionCraftedGood = 'flour' | 'tools';
+
+export interface CommissionCraftedAlternative {
+  good: CommissionCraftedGood;
+  amountRequired: number;
+  rewardSilver: number;
+}
 
 export interface FactionCommissionOrder {
   id: string;
@@ -663,6 +671,7 @@ export interface FactionCommissionOrder {
   title: string;
   deliverable: CommissionDeliverable;
   amountRequired: number;
+  craftedAlternative?: CommissionCraftedAlternative;
   rewardSilver: number;
   goodwillReward: number;
   favorReward: number;
@@ -677,6 +686,23 @@ declare module '../types' {
   }
 }
 
+function pushCommissionWorldNews(s: GameState, line: string): void {
+  if (!Array.isArray(s.worldNews)) s.worldNews = [];
+  const trimmed = line.trim();
+  if (!trimmed || s.worldNews[0] === trimmed) return;
+  s.worldNews.unshift(trimmed);
+  if (s.worldNews.length > 8) s.worldNews.length = 8;
+}
+
+function pruneFactionCommissions(s: GameState): void {
+  const list = s.factionCommissions;
+  if (!Array.isArray(list)) return;
+  const open = list.filter((c) => c.status === 'open');
+  const fulfilled = list.filter((c) => c.status === 'fulfilled').slice(-3);
+  const expired = open.length === 0 ? list.filter((c) => c.status === 'expired').slice(-1) : [];
+  s.factionCommissions = [...expired, ...fulfilled, ...open];
+}
+
 export function getActiveFactionCommissions(s: GameState): FactionCommissionOrder[] {
   const list = s.factionCommissions ?? [];
   for (const c of list) {
@@ -684,43 +710,85 @@ export function getActiveFactionCommissions(s: GameState): FactionCommissionOrde
       c.status = 'expired';
     }
   }
-  return list.filter((c) => c.status === 'open');
+  pruneFactionCommissions(s);
+  return (s.factionCommissions ?? []).filter((c) => c.status === 'open');
 }
 
 /**
  * Generates a deterministic regional commission from a friendly/neutral faction
- * requesting honest colony materials/craft output in exchange for silver + goodwill + favor credit.
+ * requesting honest colony materials/craft output (wood, stone, steel/tools, meal/flour,
+ * or medicine) in exchange for fair zero-arbitrage silver + goodwill + +10 favorBalance.
  */
 export function generateFactionCommission(
   s: GameState,
   preferredFactionId?: string
 ): FactionCommissionOrder | null {
   if (!s.factionCommissions) s.factionCommissions = [];
-  const factions = (s.factions ?? []).filter((f) => f.kind !== 'pirate' && f.goodwill >= -10);
+  const factions = (s.factions ?? []).filter(
+    (f) => f.kind !== 'pirate' && f.kind !== 'mech' && f.goodwill >= -10
+  );
   if (factions.length === 0) return null;
 
-  const target =
+  const active = getActiveFactionCommissions(s);
+  const openCountFor = (fid: string) => active.filter((c) => c.factionId === fid).length;
+
+  let target =
     (preferredFactionId ? factions.find((f) => f.id === preferredFactionId) : undefined) ??
     factions[(s.day + (s.mapSeed ?? 0)) % factions.length];
 
-  const openForFaction = getActiveFactionCommissions(s).filter((c) => c.factionId === target.id);
-  if (openForFaction.length >= 2) return null;
+  if (openCountFor(target.id) >= 2) {
+    if (preferredFactionId) return null;
+    const altTarget = factions.find((f) => openCountFor(f.id) < 2);
+    if (!altTarget) return null;
+    target = altTarget;
+  }
 
   const templates: Array<{
     deliverable: CommissionDeliverable;
     amount: number;
+    priceMult: number;
     title: string;
+    craftedAlternative?: CommissionCraftedAlternative;
   }> = [
-    { deliverable: 'steel', amount: 12, title: 'Tempered Frontier Blades & Fittings' },
-    { deliverable: 'medicine', amount: 4, title: 'Field Infirmary Tincture Crates' },
-    { deliverable: 'meal', amount: 8, title: 'Winter Caravan Provision Packs' },
-    { deliverable: 'wood', amount: 18, title: 'Seasoned Timber Wagon Beams' },
-    { deliverable: 'stone', amount: 16, title: 'Cut Mason Watchtower Blocks' },
+    {
+      deliverable: 'steel',
+      amount: 12,
+      priceMult: 1.02,
+      title: 'Tempered Frontier Blades & Carpenter Tools',
+      // 10 tools costs 4 steel + 2 wood (~10.3 base) -> 12s strictly below trader buy rates (zero arbitrage)
+      craftedAlternative: { good: 'tools', amountRequired: 10, rewardSilver: 12 },
+    },
+    {
+      deliverable: 'medicine',
+      amount: 3,
+      priceMult: 1.05,
+      title: 'Field Infirmary Tincture Crates',
+    },
+    {
+      deliverable: 'meal',
+      amount: 6,
+      priceMult: 1.05,
+      title: 'Caravan Provision Packs (Meals or Milled Flour)',
+      // 6 flour costs 6-9 raw_food (18-27 base) -> 18s fair & zero arbitrage
+      craftedAlternative: { good: 'flour', amountRequired: 6, rewardSilver: 18 },
+    },
+    {
+      deliverable: 'wood',
+      amount: 18,
+      priceMult: 1.08,
+      title: 'Seasoned Timber Wagon Beams',
+    },
+    {
+      deliverable: 'stone',
+      amount: 16,
+      priceMult: 1.08,
+      title: 'Cut Mason Watchtower Blocks',
+    },
   ];
   const pick = templates[(s.day * 7 + (s.mapSeed ?? 13) + s.factionCommissions.length) % templates.length];
-  const unitVal = BASE_UNIT_PRICES[pick.deliverable] ?? 3;
-  // Fair commission reward: modest 1.15x artisan bonus, never exploitable arbitrage
-  const rewardSilver = Math.max(12, Math.round(pick.amount * unitVal * 1.15));
+  const unitVal = BASE_UNIT_PRICES[pick.deliverable] ?? 2;
+  // Fair artisan payout strictly below even 0.82x caravan/depot buy prices (zero arbitrage!)
+  const rewardSilver = Math.max(12, Math.round(pick.amount * unitVal * pick.priceMult));
 
   const order: FactionCommissionOrder = {
     id: `comm_${s.day}_${target.id}_${s.factionCommissions.length + 1}`,
@@ -729,6 +797,7 @@ export function generateFactionCommission(
     title: pick.title,
     deliverable: pick.deliverable,
     amountRequired: pick.amount,
+    ...(pick.craftedAlternative ? { craftedAlternative: { ...pick.craftedAlternative } } : {}),
     rewardSilver,
     goodwillReward: 6,
     favorReward: 10,
@@ -737,21 +806,59 @@ export function generateFactionCommission(
     status: 'open',
   };
   s.factionCommissions.push(order);
-  if (s.factionCommissions.length > 16) {
-    s.factionCommissions.splice(0, s.factionCommissions.length - 16);
-  }
+  pruneFactionCommissions(s);
+  return order;
+}
+
+/**
+ * Organically posts 1 realistic Bannerlord-style Faction Commission on Day 4+
+ * and every ~5 days while active commissions < 2. Strictly bounded & idempotent.
+ */
+export function stepFactionCommissionsDay(s: GameState): FactionCommissionOrder | null {
+  if (s.gameOver || s.victory) return null;
+  const active = getActiveFactionCommissions(s);
+  if (s.day < 4) return null;
+  if (active.length >= 2) return null;
+
+  const list = s.factionCommissions ?? [];
+  const lastIssuedDay = list.reduce((max, c) => Math.max(max, c.issuedDay ?? 0), 0);
+  if (lastIssuedDay > 0 && s.day - lastIssuedDay < 5) return null;
+
+  const friendly = (s.factions ?? []).filter(
+    (f) => f.kind !== 'pirate' && f.kind !== 'mech' && f.goodwill >= -10
+  );
+  if (friendly.length === 0) return null;
+
+  // Prefer a friendly faction that does not currently have an open commission for variety
+  const openFactions = new Set(active.map((c) => c.factionId));
+  const varied = friendly.filter((f) => !openFactions.has(f.id));
+  const pool = varied.length > 0 ? varied : friendly;
+  const pickFac = pool[(s.day + (s.mapSeed ?? 0) + list.length) % pool.length];
+
+  const order = generateFactionCommission(s, pickFac.id);
+  if (!order) return null;
+
+  const altHint = order.craftedAlternative
+    ? ` or ${order.craftedAlternative.amountRequired} ${order.craftedAlternative.good}`
+    : '';
+  pushCommissionWorldNews(
+    s,
+    `Day ${s.day}: [Commission] ${order.factionName} posted "${order.title}" (${order.amountRequired} ${order.deliverable}${altHint} → ${order.rewardSilver}s, +${order.favorReward} Favor).`
+  );
   return order;
 }
 
 export function fulfillFactionCommission(
   s: GameState,
-  commissionId: string
+  commissionId: string,
+  options?: { preferCrafted?: boolean }
 ): {
   ok: boolean;
   reason?: string;
   silverPaid: number;
   goodwillDelta: number;
   favorDelta: number;
+  deliveredGood?: CommissionDeliverable | CommissionCraftedGood;
 } {
   const list = s.factionCommissions ?? [];
   const order = list.find((c) => c.id === commissionId);
@@ -765,30 +872,63 @@ export function fulfillFactionCommission(
     order.status = 'expired';
     return { ok: false, reason: 'commission_expired', silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
   }
-  const have = s.resources[order.deliverable] ?? 0;
-  if (have < order.amountRequired) {
+
+  const havePrimary = s.resources[order.deliverable] ?? 0;
+  const alt = order.craftedAlternative;
+  const haveCrafted = alt ? (s.productionQueue?.[alt.good] ?? 0) : 0;
+  const canPrimary = havePrimary >= order.amountRequired;
+  const canCrafted = Boolean(alt && haveCrafted >= alt.amountRequired);
+
+  const useCrafted = Boolean(
+    alt && canCrafted && (options?.preferCrafted || !canPrimary)
+  );
+
+  if (!canPrimary && !useCrafted) {
     return { ok: false, reason: 'insufficient_deliverable', silverPaid: 0, goodwillDelta: 0, favorDelta: 0 };
   }
 
-  s.resources[order.deliverable] = have - order.amountRequired;
-  s.resources.silver = (s.resources.silver ?? 0) + order.rewardSilver;
+  let silverPaid = order.rewardSilver;
+  let deliveredGood: CommissionDeliverable | CommissionCraftedGood = order.deliverable;
+  let deliveredAmount = order.amountRequired;
+
+  if (useCrafted && alt && s.productionQueue) {
+    s.productionQueue[alt.good] = Math.max(0, haveCrafted - alt.amountRequired);
+    silverPaid = alt.rewardSilver;
+    deliveredGood = alt.good;
+    deliveredAmount = alt.amountRequired;
+  } else {
+    s.resources[order.deliverable] = havePrimary - order.amountRequired;
+  }
+
+  s.resources.silver = (s.resources.silver ?? 0) + silverPaid;
   order.status = 'fulfilled';
 
   const f = faction(s, order.factionId);
   if (f) {
     f.goodwill = Math.min(100, f.goodwill + order.goodwillReward);
   }
+  creditFactionCommissionFavor(
+    s,
+    order.factionId,
+    order.favorReward,
+    `Delivered commission "${order.title}" (${deliveredAmount} ${deliveredGood}) to ${order.factionName}.`
+  );
   if (s.economy && validLedger(s.economy)) {
     note(
       s,
-      `Fulfilled ${order.factionName} commission (${order.amountRequired} ${order.deliverable}) for ${order.rewardSilver} silver.`
+      `Fulfilled ${order.factionName} commission (${deliveredAmount} ${deliveredGood}) for ${silverPaid} silver.`
     );
   }
+  pushCommissionWorldNews(
+    s,
+    `Day ${s.day}: [Commission] Delivered ${deliveredAmount} ${deliveredGood} to ${order.factionName} for ${silverPaid}s and +${order.favorReward} Favor.`
+  );
   return {
     ok: true,
-    silverPaid: order.rewardSilver,
+    silverPaid,
     goodwillDelta: order.goodwillReward,
     favorDelta: order.favorReward,
+    deliveredGood,
   };
 }
 

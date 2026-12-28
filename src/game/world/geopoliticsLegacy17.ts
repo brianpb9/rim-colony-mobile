@@ -120,9 +120,11 @@ function adjustFactionGoodwill(state: GameState, factionId: FactionId, delta: nu
 
 function pushWorldNews(state: GameState, line: string): void {
   if (!Array.isArray(state.worldNews)) state.worldNews = [];
-  state.worldNews.push(line);
-  if (state.worldNews.length > 80) {
-    state.worldNews.splice(0, state.worldNews.length - 80);
+  const trimmed = line.trim();
+  if (!trimmed || state.worldNews[0] === trimmed) return;
+  state.worldNews.unshift(trimmed);
+  if (state.worldNews.length > 8) {
+    state.worldNews.length = 8;
   }
 }
 
@@ -3004,18 +3006,36 @@ export function recordEyewitnessIntel(
   const mod = ensureGeopoliticsLegacy17(state);
   if (!input.witnessName.trim() || !input.sourceLocationId.trim()) return null;
 
+  const today = getWorldDay(state);
+  const witness = input.witnessName.trim();
+  const sourceLoc = input.sourceLocationId.trim();
+  const existing = mod.eyewitnessIntel.find(
+    (i) =>
+      i.witnessName === witness &&
+      i.sourceLocationId === sourceLoc &&
+      i.claimKind === input.claimKind &&
+      i.recordedWorldDay === today
+  );
+  if (existing) {
+    existing.credibility = Math.max(existing.credibility, clamp(Math.round(input.credibility), 5, 100));
+    return existing;
+  }
+
   const intel: EyewitnessIntel = {
     id: nextId(mod, 'intel'),
-    witnessName: input.witnessName.trim(),
-    sourceLocationId: input.sourceLocationId.trim(),
+    witnessName: witness,
+    sourceLocationId: sourceLoc,
     subjectFactionId: input.subjectFactionId,
     claimKind: input.claimKind,
     credibility: clamp(Math.round(input.credibility), 5, 100),
     corroboratedBy: [],
-    recordedWorldDay: getWorldDay(state),
+    recordedWorldDay: today,
     usedFor: [],
   };
   mod.eyewitnessIntel.push(intel);
+  if (mod.eyewitnessIntel.length > 5) {
+    mod.eyewitnessIntel.splice(0, mod.eyewitnessIntel.length - 5);
+  }
   return intel;
 }
 
@@ -3321,6 +3341,11 @@ export function admitLodgingGuest(
     status: 'staying',
   };
   mod.lodgingGuests.push(guest);
+  if (mod.lodgingGuests.length > 5) {
+    const staying = mod.lodgingGuests.filter((g) => g.status === 'staying');
+    const past = mod.lodgingGuests.filter((g) => g.status !== 'staying').slice(-3);
+    mod.lodgingGuests = [...staying, ...past];
+  }
   return { ok: true, guest };
 }
 
@@ -3486,6 +3511,9 @@ export function applyLeadershipTurnover(
     kind: 'leadership_turnover',
     summary,
   });
+  if (corridor.recentUpheavals.length > 6) {
+    corridor.recentUpheavals.splice(0, corridor.recentUpheavals.length - 6);
+  }
   pushWorldNews(state, `[Corridor] ${corridor.name}: ${summary}`);
   return corridor;
 }
@@ -3527,6 +3555,9 @@ export function executeCrimeCrackdown(
     kind: wasCrimeDominant && params.intensity === 'martial_sweep' ? 'district_takeover' : 'crime_crackdown',
     summary,
   });
+  if (corridor.recentUpheavals.length > 6) {
+    corridor.recentUpheavals.splice(0, corridor.recentUpheavals.length - 6);
+  }
   return corridor;
 }
 
@@ -4643,6 +4674,9 @@ export function setHistfigStatus(
           kind: 'district_takeover',
           summary: `${fig.name} (${newStatus}): ${successor} reclaimed ${c.name}; banditry plunged.`,
         });
+        if (c.recentUpheavals.length > 6) {
+          c.recentUpheavals.splice(0, c.recentUpheavals.length - 6);
+        }
         flippedCorridorIds.push(c.corridorId);
       }
 
@@ -4821,7 +4855,8 @@ export function getWorldStateMarketMultipliers(
 
 /**
  * Daily autonomous progression for `histfigs`: aging, regional treaties,
- * border skirmishes, and natural succession without player intervention.
+ * border skirmishes, caravan shifts, and natural succession without player intervention.
+ * Emits concise, bounded world-state dispatches into `state.worldNews`.
  */
 export function stepDynamicHistfigsDay(state: GameState): {
   agedCount: number;
@@ -4835,6 +4870,7 @@ export function stepDynamicHistfigsDay(state: GameState): {
   const seed = Math.max(1, Math.floor(state.mapSeed ?? 18001));
 
   let agedCount = 0;
+  let maxElapsedDays = 0;
   const autonomousEvents: string[] = [];
 
   for (const fig of histfigs) {
@@ -4846,43 +4882,71 @@ export function stepDynamicHistfigsDay(state: GameState): {
     fig.ageYears = round2(fig.ageYears + elapsedDays / 60);
     fig.lastSimulatedWorldDay = today;
     agedCount += 1;
+    if (elapsedDays > maxElapsedDays) maxElapsedDays = elapsedDays;
 
     // Natural old-age succession at >= 74 years
     if (fig.ageYears >= 74 && fig.status === 'alive') {
       fig.status = 'dead';
       const note = `${fig.title} ${fig.name} passed away of old age at ${Math.floor(fig.ageYears)}; a local heir took office.`;
       fig.deeds.push(`Day ${today}: ${note}`);
+      if (fig.deeds.length > 6) fig.deeds.splice(0, fig.deeds.length - 6);
       autonomousEvents.push(note);
-      pushWorldNews(state, `[Histfig] ${note}`);
+      pushWorldNews(state, `Day ${today}: [Histfig] ${note}`);
       continue;
     }
+  }
 
-    // Deterministic autonomous regional action every ~7 days
-    const h = stableHash32(`${seed}:${today}:${fig.id}`) % 100;
-    if (today % 7 === 0 && h < 18 && (fig.status === 'alive' || fig.status === 'allied')) {
-      const corridor = mod.corridors.find((c) => c.corridorId === fig.homeCorridorId);
-      if (fig.role === 'raider_captain' && corridor) {
-        corridor.crimeIndex = clamp(corridor.crimeIndex + 4, 0, 100);
-        corridor.safetyScore = clamp(corridor.safetyScore - 3, 0, 100);
-        const note = `${fig.name} raided a stray convoy along ${corridor.name} (crime ${corridor.crimeIndex}).`;
-        fig.deeds.push(`Day ${today}: ${note}`);
-        if (fig.deeds.length > 8) fig.deeds.shift();
-        autonomousEvents.push(note);
-        pushWorldNews(state, `[Histfig] ${note}`);
-      } else if (corridor) {
-        // Sign or reinforce a regional compact / patrol
-        const otherFaction = (state.factions ?? []).find(
-          (f) => f.id !== fig.factionId && f.kind !== 'pirate'
-        );
-        if (otherFaction && !fig.treatyPartnerFactionIds.includes(otherFaction.id)) {
-          fig.treatyPartnerFactionIds.push(otherFaction.id);
+  // Deterministic autonomous regional move every 3 world days (at most 1 dispatch/cadence day to protect <120KB saves)
+  if (agedCount > 0 && today >= 3 && (today % 3 === 0 || maxElapsedDays >= 3)) {
+    const activeActors = histfigs.filter((h) => h.status === 'alive' || h.status === 'allied');
+    if (activeActors.length > 0 && mod.corridors.length > 0) {
+      const slot = Math.floor(today / 3);
+      const actorIdx = (slot + (stableHash32(`${seed}:histfig_turn`) % activeActors.length)) % activeActors.length;
+      const fig = activeActors[actorIdx];
+      const corridor =
+        mod.corridors.find((c) => c.corridorId === fig.homeCorridorId) ?? mod.corridors[0];
+
+      if (fig && corridor) {
+        let note = '';
+        if (fig.role === 'raider_captain') {
+          corridor.crimeIndex = clamp(corridor.crimeIndex + 4, 0, 100);
+          corridor.safetyScore = clamp(corridor.safetyScore - 3, 0, 100);
+          corridor.priceIndexMultiplier = round2(clamp(corridor.priceIndexMultiplier + 0.04, 0.78, 1.45));
+          fig.notoriety = clamp(fig.notoriety + 2, 0, 100);
+          note = `${fig.title} ${fig.name} raided a stray convoy on ${corridor.name} — safety ${corridor.safetyScore}, rates ${corridor.priceIndexMultiplier.toFixed(2)}x.`;
+        } else if (fig.role === 'faction_leader') {
+          const otherFaction = (state.factions ?? []).find(
+            (f) => f.id !== fig.factionId && f.kind !== 'pirate'
+          );
           corridor.safetyScore = clamp(corridor.safetyScore + 4, 0, 100);
           corridor.crimeIndex = clamp(corridor.crimeIndex - 3, 0, 100);
-          const note = `${fig.title} ${fig.name} signed a road-watch compact with ${otherFaction.name} on ${corridor.name}.`;
+          corridor.priceIndexMultiplier = round2(clamp(corridor.priceIndexMultiplier - 0.03, 0.8, 1.45));
+          if (otherFaction && !fig.treatyPartnerFactionIds.includes(otherFaction.id)) {
+            fig.treatyPartnerFactionIds.push(otherFaction.id);
+            note = `${fig.title} ${fig.name} signed a road-watch compact with ${otherFaction.name} on ${corridor.name} (safety ${corridor.safetyScore}, ${corridor.priceIndexMultiplier.toFixed(2)}x).`;
+          } else {
+            note = `${fig.title} ${fig.name} reinforced road patrols along ${corridor.name} (safety ${corridor.safetyScore}, ${corridor.priceIndexMultiplier.toFixed(2)}x).`;
+          }
+        } else if (fig.role === 'caravan_master') {
+          const eased = corridor.priceIndexMultiplier > 0.94;
+          corridor.priceIndexMultiplier = round2(
+            clamp(corridor.priceIndexMultiplier + (eased ? -0.04 : 0.03), 0.8, 1.45)
+          );
+          corridor.safetyScore = clamp(corridor.safetyScore + 2, 0, 100);
+          note = `${fig.title} ${fig.name} led a seasonal freight convoy across ${corridor.name} — rates ${corridor.priceIndexMultiplier.toFixed(2)}x, safety ${corridor.safetyScore}.`;
+        } else {
+          // city_warden or other regional official
+          corridor.crimeIndex = clamp(corridor.crimeIndex - 4, 0, 100);
+          corridor.safetyScore = clamp(corridor.safetyScore + 3, 0, 100);
+          corridor.priceIndexMultiplier = round2(clamp(corridor.priceIndexMultiplier - 0.02, 0.8, 1.45));
+          note = `${fig.title} ${fig.name} swept bandit lookouts along ${corridor.name} (crime ${corridor.crimeIndex}, safety ${corridor.safetyScore}).`;
+        }
+
+        if (note) {
           fig.deeds.push(`Day ${today}: ${note}`);
-          if (fig.deeds.length > 8) fig.deeds.shift();
+          if (fig.deeds.length > 2) fig.deeds.splice(0, fig.deeds.length - 2);
           autonomousEvents.push(note);
-          pushWorldNews(state, `[Histfig] ${note}`);
+          pushWorldNews(state, `Day ${today}: [Histfig] ${note}`);
         }
       }
     }
@@ -4943,6 +5007,22 @@ export interface FactionDemandSpec {
   resource: ResourceType;
   amount: number;
   label: string;
+}
+
+export interface PendingDiplomaticDemand {
+  id: string;
+  factionId: FactionId;
+  demand: FactionDemandSpec;
+  issuedWorldDay: number;
+  expiresWorldDay: number;
+  kind: 'demand' | 'aid_opportunity';
+  resolved?: boolean;
+}
+
+declare module '../types' {
+  interface GameState {
+    pendingFactionDemands?: PendingDiplomaticDemand[];
+  }
 }
 
 export interface FactionDemandResponseResult {
@@ -5027,6 +5107,115 @@ export function recordFactionFavorEvent(
   return ledger;
 }
 
+/**
+ * Credits exact favorBalance earned from completing a Bannerlord-style Faction Commission
+ * without double-applying goodwill (which is already applied by fulfillFactionCommission).
+ */
+export function creditFactionCommissionFavor(
+  state: GameState,
+  factionId: FactionId,
+  favorDelta: number,
+  summary: string
+): FactionFavorLedger {
+  const ledger = getFactionFavorLedger(state, factionId);
+  const delta = clamp(Math.round(Math.abs(favorDelta)), 1, 40);
+  const today = getWorldDay(state);
+  ledger.aidGrantedCount += 1;
+  ledger.favorBalance = clamp(ledger.favorBalance + delta, -100, 100);
+  ledger.lastInteractionWorldDay = today;
+  ledger.history.push({ worldDay: today, kind: 'aid_granted', delta, summary });
+  if (ledger.history.length > 16) ledger.history.splice(0, ledger.history.length - 16);
+  return ledger;
+}
+
+const ORGANIC_DIPLOMATIC_REQUESTS: ReadonlyArray<{
+  kind: 'demand' | 'aid_opportunity';
+  demand: FactionDemandSpec;
+}> = [
+  { kind: 'aid_opportunity', demand: { resource: 'wood', amount: 10, label: 'Timber Road Bridge Beams' } },
+  { kind: 'demand', demand: { resource: 'stone', amount: 10, label: 'Watchtower Mortar Blocks' } },
+  { kind: 'aid_opportunity', demand: { resource: 'steel', amount: 8, label: 'Caravan Axle & Rim Fittings' } },
+  { kind: 'demand', demand: { resource: 'medicine', amount: 2, label: 'Border Clinic Tincture Aid' } },
+  { kind: 'aid_opportunity', demand: { resource: 'meal', amount: 5, label: 'Outpost Winter Relief Rations' } },
+];
+
+function prunePendingFactionDemands(state: GameState): void {
+  const list = state.pendingFactionDemands;
+  if (!Array.isArray(list) || list.length <= 2) return;
+  const unresolved = list.filter((d) => !d.resolved);
+  const resolved = list.filter((d) => d.resolved).slice(-1);
+  state.pendingFactionDemands = [...resolved, ...unresolved];
+}
+
+/**
+ * Organically surfaces 1 grounded Going Medieval Diplomatic Demand or Aid Opportunity
+ * every ~7 days (starting Day 6 when camp is calm) so players can build real favorBalance
+ * and redeem Favors without debug triggers. Strictly bounded (<= 2 stored records).
+ */
+export function stepDiplomaticDemandsDay(state: GameState): PendingDiplomaticDemand | null {
+  if (state.gameOver || state.victory) return null;
+  const today = getWorldDay(state);
+
+  if (Array.isArray(state.pendingFactionDemands)) {
+    for (const d of state.pendingFactionDemands) {
+      if (!d.resolved && today > d.expiresWorldDay) {
+        d.resolved = true;
+      }
+    }
+    prunePendingFactionDemands(state);
+  }
+
+  if ((state.day ?? 1) < 6) return null;
+  const campCalm =
+    !state.defense &&
+    !state.pendingRaidNegotiation &&
+    !state.pawns.some((p) => !p.dead && !p.downed && !p.fleeing && p.faction === 'raider');
+  if (!campCalm) return null;
+
+  const friendly = (state.factions ?? []).filter(
+    (f) => f.kind !== 'pirate' && f.kind !== 'mech' && f.goodwill >= -15
+  );
+  if (friendly.length === 0) return null;
+
+  const queue = state.pendingFactionDemands ?? [];
+  if (queue.some((d) => !d.resolved)) return null;
+
+  const lastIssued = queue.reduce((max, d) => Math.max(max, d.issuedWorldDay ?? 0), 0);
+  if (lastIssued > 0 && today - lastIssued < 7) return null;
+
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 18001));
+  const fac = friendly[(queue.length + Math.floor(today / 7) + seed) % friendly.length];
+  let tpl =
+    ORGANIC_DIPLOMATIC_REQUESTS[
+      (queue.length + stableHash32(`${seed}:dip:${today}`)) % ORGANIC_DIPLOMATIC_REQUESTS.length
+    ];
+  // Never pressure a tight colony food reserve with a meal aid request
+  if (tpl.demand.resource === 'meal' && (state.resources.meal ?? 0) < 36) {
+    tpl = ORGANIC_DIPLOMATIC_REQUESTS[0];
+  }
+
+  const record: PendingDiplomaticDemand = {
+    id: `dip_${today}_${fac.id}_${queue.length + 1}`,
+    factionId: fac.id,
+    demand: { ...tpl.demand },
+    issuedWorldDay: today,
+    expiresWorldDay: today + 6,
+    kind: tpl.kind,
+    resolved: false,
+  };
+  if (!state.pendingFactionDemands) state.pendingFactionDemands = [];
+  state.pendingFactionDemands.push(record);
+  prunePendingFactionDemands(state);
+
+  const headline =
+    record.kind === 'aid_opportunity'
+      ? `Day ${state.day}: [Envoy] ${fac.name} requested frontier aid (${record.demand.amount} ${record.demand.resource} for ${record.demand.label}) — deliver to earn Favor.`
+      : `Day ${state.day}: [Diplomacy] ${fac.name} envoy delivered a demand (${record.demand.amount} ${record.demand.resource} for ${record.demand.label}) — fulfill for Favor or refuse.`;
+  pushWorldNews(state, headline);
+
+  return record;
+}
+
 export function respondToFactionDemand(
   state: GameState,
   factionId: FactionId,
@@ -5036,6 +5225,17 @@ export function respondToFactionDemand(
   const amount = Math.max(1, Math.floor(demand.amount));
   const f = findFaction(state, factionId);
   const fName = f?.name ?? factionId;
+
+  const markMatchingResolved = () => {
+    const match = state.pendingFactionDemands?.find(
+      (d) =>
+        !d.resolved &&
+        d.factionId === factionId &&
+        d.demand.resource === demand.resource &&
+        d.demand.amount === amount
+    );
+    if (match) match.resolved = true;
+  };
 
   if (accept) {
     const have = state.resources[demand.resource] ?? 0;
@@ -5060,7 +5260,12 @@ export function respondToFactionDemand(
       favorGain,
       `Delivered ${amount} ${demand.resource} (${demand.label}) to ${fName}.`
     );
+    markMatchingResolved();
     const actualGoodwillDelta = (f?.goodwill ?? prevGoodwill) - prevGoodwill;
+    pushWorldNews(
+      state,
+      `Day ${state.day}: [Diplomacy] Delivered ${amount} ${demand.resource} to ${fName} (Favor ${ledger.favorBalance >= 0 ? '+' : ''}${ledger.favorBalance}).`
+    );
     return {
       ok: true,
       accepted: true,
@@ -5080,7 +5285,12 @@ export function respondToFactionDemand(
     penalty,
     `Refused ${fName}'s demand for ${amount} ${demand.resource} (${demand.label}).`
   );
+  markMatchingResolved();
   const actualGoodwillDelta = (f?.goodwill ?? prevGoodwill) - prevGoodwill;
+  pushWorldNews(
+    state,
+    `Day ${state.day}: [Diplomacy] Refused ${fName}'s demand for ${amount} ${demand.resource} (Favor ${ledger.favorBalance}).`
+  );
   return {
     ok: true,
     accepted: false,

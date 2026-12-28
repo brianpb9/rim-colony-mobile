@@ -45,11 +45,15 @@ export type LiveDramaTone = 'info' | 'good' | 'warn' | 'danger';
 
 export const MAX_LIVE_DRAMA_ENTRIES = 18;
 
-export const LIVE_DRAMA_FILTERS: readonly { id: LiveDramaFilter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'ai', label: 'AI Mind' },
-  { id: 'drama', label: 'Drama & Bonds' },
-  { id: 'world', label: 'World & Civ' },
+export const LIVE_DRAMA_FILTERS: readonly {
+  id: LiveDramaFilter;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { id: 'all', label: 'All', shortLabel: 'All' },
+  { id: 'ai', label: 'AI Mind', shortLabel: 'AI Mind' },
+  { id: 'drama', label: 'Drama & Bonds', shortLabel: 'Drama' },
+  { id: 'world', label: 'World & Civ', shortLabel: 'World' },
 ] as const;
 
 export interface LiveDramaEntry {
@@ -1196,15 +1200,17 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                   type="button"
                   data-testid={`live-drama-filter-${tab.id}`}
                   aria-pressed={active}
+                  aria-label={`${tab.label} (${count})`}
+                  title={tab.label}
                   onClick={() => setFilter(tab.id)}
-                  className={`shrink-0 min-h-[44px] px-3 rounded-full border text-xs font-bold flex items-center gap-1.5 transition ${
+                  className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-xs font-bold flex items-center gap-1 transition ${
                     active
                       ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#FFD28A]'
                       : 'bg-[#1B2A31] border-white/10 text-[#AEC0C1] hover:text-[#F1EDE2]'
                   }`}
                 >
-                  <span>{tab.label}</span>
-                  <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] rf-nums">
+                  <span>{tab.shortLabel}</span>
+                  <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] rf-nums">
                     {count}
                   </span>
                 </button>

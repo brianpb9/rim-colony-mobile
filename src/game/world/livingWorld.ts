@@ -59,11 +59,13 @@ import {
   ensureGeopoliticsLegacy17,
   getWorldStateMarketMultipliers,
   recordEyewitnessIntel,
+  stepDiplomaticDemandsDay,
   stepDynamicHistfigsDay,
   stepLodgingGuestsDay,
   triggerGuestReturn,
   type LodgingGuest,
 } from './geopoliticsLegacy17';
+import { stepFactionCommissionsDay } from './economy';
 import { emitLiving } from '../ai/living';
 
 let livingWorldDailyHooks: Map<string, (state: GameState) => void> | undefined;
@@ -897,7 +899,7 @@ export function stepLivingWorldDay(
   }
   state.marketMultipliers = market;
   state.worldNews.unshift(headline);
-  if (state.worldNews.length > 14) state.worldNews.length = 14;
+  if (state.worldNews.length > 8) state.worldNews.length = 8;
 
   // Advance autonomous Echo Colonies once per day (idempotent per day)
   tickEchoColonies(state);
@@ -905,9 +907,11 @@ export function stepLivingWorldDay(
   // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
   stepWorldSiteEvolution(state);
 
-  // Wave 8 (W8-E): Kenshi living histfigs, Clanfolk Inn & registered daily world hooks (distant settlements / husbandry)
+  // Wave 8 (W8-E) + Wave 11: Living histfigs, Frontier Inn, organic commissions, diplomatic demands & daily hooks
   stepDynamicHistfigsDay(state);
   stepFrontierInnDay(state, pushAlertFn);
+  stepFactionCommissionsDay(state);
+  stepDiplomaticDemandsDay(state);
   if (livingWorldDailyHooks) {
     for (const hook of livingWorldDailyHooks.values()) {
       hook(state);
@@ -2934,7 +2938,7 @@ export function attractInnTraveller(
   const comfortTier = cap.bedComfortScore >= 75 ? 2 : cap.bedComfortScore >= 55 ? 1 : 0;
   const dailyBedFeeSilver = 3 + comfortTier; // 3..5 silver/day
   const dailyMealFeeSilver = 2 + (cap.bedComfortScore >= 80 ? 1 : 0); // 2..3 silver/day
-  const seasonLengthDays = 5 + ((h >>> 12) % 5); // 5..9 days
+  const seasonLengthDays = 5 + ((h >>> 12) % 4); // 5..8 days
 
   const res = admitLodgingGuest(state, {
     name: guestName,
@@ -2949,12 +2953,20 @@ export function attractInnTraveller(
   return res.ok ? res.guest ?? null : null;
 }
 
+function pushInnWorldNews(state: GameState, line: string): void {
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const trimmed = line.trim();
+  if (!trimmed || state.worldNews[0] === trimmed) return;
+  state.worldNews.unshift(trimmed);
+  if (state.worldNews.length > 8) state.worldNews.length = 8;
+}
+
 /**
  * Daily Clanfolk Inn & Seasonal Workers tick wired directly into `stepLivingWorldDay`:
  * 1) Steps staying guests (silver for bed/meals, seasonal labor, hospitality, departures)
  * 2) Applies honest bounded seasonal labor help (farm harvest or wood haul)
- * 3) Spreads regional gossip about active `histfigs` / corridors
- * 4) Attracts a new paying traveller when spare beds + meals + calm camp align
+ * 3) Spreads regional gossip about active `histfigs` / corridors into worldNews & eyewitnessIntel
+ * 4) Attracts a new paying traveller when spare beds + safe 3-day meal surplus + calm camp align
  * 5) Lets past departed guests return later as trusted partners or soured rivals!
  */
 export function stepFrontierInnDay(
@@ -3003,7 +3015,7 @@ export function stepFrontierInnDay(
       }
     }
 
-    // 3. Regional gossip from staying travellers about histfigs/corridors
+    // 3. Regional gossip from staying travellers about histfigs/corridors into worldNews & eyewitnessIntel
     const { histfigs, corridors } = ensureDynamicHistfigsAndCorridors(state);
     const gossiper = stayingBefore[0];
     if (gossiper && corridors.length > 0) {
@@ -3031,13 +3043,19 @@ export function stepFrontierInnDay(
           knownBy: [gossipListener.id],
         });
       }
-      recordEyewitnessIntel(state, {
-        witnessName: gossiper.name,
-        sourceLocationId: cor.corridorId,
-        subjectFactionId: gossiper.originFactionId,
-        claimKind: cor.crimeIndex >= 50 ? 'imminent_invasion' : 'smuggling_ring',
-        credibility: 68,
-      });
+      if (gossiper.daysStayed <= 1 || gossiper.daysStayed % 3 === 0) {
+        recordEyewitnessIntel(state, {
+          witnessName: gossiper.name,
+          sourceLocationId: cor.corridorId,
+          subjectFactionId: gossiper.originFactionId,
+          claimKind: cor.crimeIndex >= 50 ? 'imminent_invasion' : 'smuggling_ring',
+          credibility: 68,
+        });
+        pushInnWorldNews(
+          state,
+          `Day ${state.day}: [Inn Intel] ${gossiper.name} (${originFacName}) reported ${gossipLine}`
+        );
+      }
       gossipSharedCount = 1;
     }
   }
@@ -3067,28 +3085,39 @@ export function stepFrontierInnDay(
     }
   }
 
-  // 5. Attract a new paying traveller / seasonal hand when colony has spare beds & surplus meals
+  // 5. Attract a new paying traveller / seasonal hand when colony has spare beds & safe 3-day meal surplus
   const campCalm =
     !state.defense &&
     !state.pendingRaidNegotiation &&
     !state.pawns.some((p) => !p.dead && !p.downed && !p.fleeing && p.faction === 'raider');
   let arrivedGuest: LodgingGuest | null = null;
   const refreshedCap = evaluateColonyInnCapacity(state);
+  // Protect the 3-day resident meal buffer: cap concurrent auto-guests to 1 unless spareMeals >= 20
+  const maxConcurrentGuests = refreshedCap.spareMeals >= 20 ? 2 : 1;
+  const firstArrivalReady = mod.lodgingGuests.length === 0 && state.day >= 5;
+  const scheduledArrivalDay = (state.day + Math.floor(state.mapSeed ?? 0)) % 3 === 0;
   if (
     campCalm &&
     state.day >= 3 &&
     refreshedCap.hasVacancy &&
-    refreshedCap.activeGuests < Math.min(2, refreshedCap.activeGuests + refreshedCap.spareBeds) &&
-    (state.day + Math.floor(state.mapSeed ?? 0)) % 3 === 0
+    refreshedCap.activeGuests < Math.min(maxConcurrentGuests, refreshedCap.activeGuests + refreshedCap.spareBeds) &&
+    (firstArrivalReady || scheduledArrivalDay)
   ) {
     arrivedGuest = attractInnTraveller(state);
-    if (arrivedGuest && pushAlertFn) {
-      pushAlertFn(
+    if (arrivedGuest) {
+      const rate = arrivedGuest.dailyBedFeeSilver + arrivedGuest.dailyMealFeeSilver;
+      pushInnWorldNews(
         state,
-        `Seasonal Guest Arrived: ${arrivedGuest.name}`,
-        `Paying ${arrivedGuest.dailyBedFeeSilver + arrivedGuest.dailyMealFeeSilver} silver/day for a spare bed & meals while lending ${arrivedGuest.skill} hands.`,
-        'info'
+        `Day ${state.day}: [Frontier Inn] ${arrivedGuest.name} checked in (${arrivedGuest.skill} Lv.${arrivedGuest.skillLevel}, ${rate}s/day).`
       );
+      if (pushAlertFn) {
+        pushAlertFn(
+          state,
+          `Seasonal Guest Arrived: ${arrivedGuest.name}`,
+          `Paying ${rate} silver/day for a spare bed & meals while lending ${arrivedGuest.skill} hands.`,
+          'info'
+        );
+      }
     }
   }
 

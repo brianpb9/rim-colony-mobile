@@ -560,6 +560,7 @@ export function performSocialInteraction(
   bumpBondXp(10);
   evaluateBondArchetype(state, a, b);
   evaluateBondArchetype(state, b, a);
+  crystallizeSocialChatMilestones(state, a, b);
   if (a.psych) {
     a.psych.stress = Math.max(0, a.psych.stress - 5);
     a.psych.stressLevel = getStressLevel(a.psych.stress);
@@ -827,6 +828,13 @@ export function maybeAdvanceOwedLifeArc(
   state: GameState,
   pushAlertFn?: PushAlertCallback
 ): boolean {
+  // Run once-per-day social depth progression (Core Memories, Wildermyth Bonds,
+  // eyewitness-only Norland secrets/gossip, and LivingStories beats) during daily rollover.
+  if (pushAlertFn && state.day >= 3 && lastDailyDepthTickDay.get(state) !== state.day) {
+    lastDailyDepthTickDay.set(state, state.day);
+    stepSocialDepthTick(state, { dtHours: 2, pushAlertFn, evaluateStorylets: state.day >= 5 });
+  }
+
   const arc = state.owedLifeArc;
   if (!arc || arc.stage === 'resolved' || arc.stage === 'broken') {
     tickPromisesAndConsequences(state, pushAlertFn);
@@ -1710,6 +1718,7 @@ export interface RecordRingMemoryInput {
   otherId?: string;
   otherName?: string;
   forceCore?: boolean;
+  coreOnly?: boolean;
 }
 
 export interface RecordRingMemoryResult {
@@ -2037,10 +2046,53 @@ export function recordRingMemory(
   input: RecordRingMemoryInput
 ): RecordRingMemoryResult {
   const psych = getPawnPsychology(pawn);
-  const subjectKey = (input.subjectKey ?? `${input.category}:${input.otherId ?? 'self'}`).slice(0, 48);
+  const subjectKey = (input.subjectKey ?? `${input.category}:${input.otherId ?? 'self'}`).slice(0, 40);
   const intensity = Math.round(clampNum(input.intensity, 1, 100));
   const valence = Math.round(clampNum(input.valence, -100, 100));
-  const summary = input.summary.slice(0, 180);
+  const summary = input.summary.slice(0, 96);
+
+  if (input.coreOnly) {
+    const existingCore = psych.coreMemories.find(
+      (c) => c.category === input.category && c.subjectKey === subjectKey
+    );
+    if (existingCore) {
+      existingCore.count += 1;
+      existingCore.day = state.day;
+      existingCore.intensity = Math.max(existingCore.intensity, intensity);
+      existingCore.summary = summary;
+      return { entry: existingCore, consolidated: true, promotedToCore: false };
+    }
+    const coreEntry: MemoryRingEntry = {
+      id: input.id ?? `c${state.day}_${psych.coreMemories.length + 1}`,
+      category: input.category,
+      subjectKey,
+      day: state.day,
+      intensity,
+      valence,
+      count: 1,
+      summary,
+      ...(input.otherId ? { otherId: input.otherId } : {}),
+      ...(input.otherName ? { otherName: input.otherName } : {}),
+      promotedToCore: true,
+    };
+    psych.coreMemories.unshift(coreEntry);
+    if (psych.coreMemories.length > MAX_CORE_RING) {
+      let evictIdx = psych.coreMemories.length - 1;
+      let lowest = Infinity;
+      for (let i = psych.coreMemories.length - 1; i >= 1; i--) {
+        if (psych.coreMemories[i].intensity < lowest) {
+          lowest = psych.coreMemories[i].intensity;
+          evictIdx = i;
+        }
+      }
+      psych.coreMemories.splice(evictIdx, 1);
+    }
+    const vectorNudged = vectorNudgeForCategory(coreEntry.category, coreEntry.valence);
+    if (vectorNudged) {
+      applyVectorShift(pawn, vectorNudged.axis, vectorNudged.delta);
+    }
+    return { entry: coreEntry, consolidated: false, promotedToCore: true, vectorNudged };
+  }
 
   let consolidated = false;
   let entry = psych.shortTermMemories.find(
@@ -2056,7 +2108,7 @@ export function recordRingMemory(
     entry.summary = summary;
   } else {
     entry = {
-      id: input.id ?? `ring_${state.day}_${psych.shortTermMemories.length + psych.coreMemories.length + 1}`,
+      id: input.id ?? `r${state.day}_${psych.shortTermMemories.length + psych.coreMemories.length + 1}`,
       category: input.category,
       subjectKey,
       day: state.day,
@@ -2138,11 +2190,25 @@ function mirrorPawnMemoryToRing(state: GameState, pawn: Pawn, mem: PawnMemory): 
   const baseIntensity =
     mem.kind === 'wedding' || mem.kind === 'witnessed_death' || mem.kind === 'saved_life' || mem.kind === 'broken_promise'
       ? 85
-      : mem.kind === 'romance' || mem.kind === 'betrayal' || mem.kind === 'owed_life'
-        ? 76
-        : Math.min(72, 24 + Math.abs(mem.moodDelta) * 3 + Math.abs(mem.opinionDelta));
+      : mem.kind === 'raid_survived' || mem.kind === 'fought_together' || mem.kind === 'masterwork'
+        ? 78
+        : mem.kind === 'romance' || mem.kind === 'betrayal' || mem.kind === 'owed_life' || mem.kind === 'social_fight'
+          ? 76
+          : mem.kind === 'mentored'
+            ? mem.moodDelta >= 5
+              ? 75
+              : 64
+            : mem.kind === 'feast'
+              ? Math.min(76, 36 + Math.abs(mem.moodDelta) * 5 + Math.abs(mem.opinionDelta))
+              : Math.min(72, 24 + Math.abs(mem.moodDelta) * 3 + Math.abs(mem.opinionDelta));
+  // Only mirror trauma batches or core-worthy life milestones into psych ring
+  // (routine chats/feasts remain in pawn.memories without duplicating JSON into psych).
+  if (!isTraumaBatch && baseIntensity < 75) {
+    return;
+  }
+  const coreOnly = !isTraumaBatch && baseIntensity >= 75;
   recordRingMemory(state, pawn, {
-    id: `ring_${mem.id}`,
+    id: `r_${mem.id}`,
     category,
     subjectKey,
     intensity: baseIntensity,
@@ -2150,6 +2216,7 @@ function mirrorPawnMemoryToRing(state: GameState, pawn: Pawn, mem: PawnMemory): 
     summary: mem.summary,
     otherId: mem.otherId,
     otherName: mem.otherName,
+    coreOnly,
   });
 }
 
@@ -2525,10 +2592,402 @@ export function exerciseSecretHook(
 
 export interface LivingStoriesBridge {
   stepDeferredIntents: (state: GameState) => unknown;
-  stepStoryletDirector: (state: GameState, options?: { maxPerSeason?: number; minScore?: number }) => StoryletDirectorResult;
+  stepStoryletDirector: (
+    state: GameState,
+    options?: { maxPerSeason?: number; minScore?: number; minCooldownDays?: number }
+  ) => StoryletDirectorResult;
 }
 
 let registeredLivingStoriesBridge: LivingStoriesBridge | null = null;
+const lastDailyDepthTickDay = new WeakMap<GameState, number>();
+const lastBondEvolutionDay = new WeakMap<GameState, number>();
+
+const MENTOR_SKILLS = [
+  'construction',
+  'cooking',
+  'medical',
+  'intellectual',
+  'growing',
+  'mining',
+  'shooting',
+  'melee',
+] as const;
+
+const SOCIAL_HEARTH_STRUCTURES = [
+  'campfire',
+  'table',
+  'stove',
+  'tavern_bar',
+  'hearth_cafe',
+  'game_hall',
+] as const;
+
+function hasCampHearthNear(state: GameState, x: number, y: number, radius = 6.5): boolean {
+  const idx = getColonyIndex(state);
+  for (const kind of SOCIAL_HEARTH_STRUCTURES) {
+    const tiles = idx.structureTiles[kind];
+    if (!tiles || tiles.length === 0) continue;
+    for (const tile of tiles) {
+      if (Math.hypot(tile.x + 0.5 - x, tile.y + 0.5 - y) <= radius) return true;
+    }
+  }
+  return false;
+}
+
+function hasAnyCampHearth(state: GameState): boolean {
+  const counts = getColonyIndex(state).structureCounts;
+  return SOCIAL_HEARTH_STRUCTURES.some((k) => (counts[k] ?? 0) > 0);
+}
+
+/**
+ * Strictly symmetric mentor/protege detection from genuine skill mastery gaps (diff >= 3, mentor >= 6).
+ * Returns null if tied so argument order / roster order never alters results.
+ */
+function detectOrganicMentorPair(
+  a: Pawn,
+  b: Pawn
+): { mentor: Pawn; protege: Pawn; skill: (typeof MENTOR_SKILLS)[number] } | null {
+  if (!a.skills || !b.skills) return null;
+  let bestSkill: (typeof MENTOR_SKILLS)[number] | null = null;
+  let bestGap = 0;
+  let mentorIsA = false;
+  let tie = false;
+
+  for (const skill of MENTOR_SKILLS) {
+    const sa = a.skills[skill] ?? 0;
+    const sb = b.skills[skill] ?? 0;
+    const high = Math.max(sa, sb);
+    const gap = Math.abs(sa - sb);
+    if (high < 6 || gap < 3) continue;
+    if (gap > bestGap) {
+      bestGap = gap;
+      bestSkill = skill;
+      mentorIsA = sa > sb;
+      tie = false;
+    } else if (gap === bestGap && bestSkill !== null && mentorIsA !== (sa > sb)) {
+      tie = true;
+    }
+  }
+  if (!bestSkill || tie) return null;
+  return mentorIsA
+    ? { mentor: a, protege: b, skill: bestSkill }
+    : { mentor: b, protege: a, skill: bestSkill };
+}
+
+function hasCoreSubject(pawn: Pawn, subjectKey: string): boolean {
+  return peekPawnPsychology(pawn).coreMemories.some((m) => m.subjectKey === subjectKey);
+}
+
+/**
+ * Zero-RNG, strictly symmetric milestone crystallization during friendly social chats.
+ */
+function crystallizeSocialChatMilestones(state: GameState, a: Pawn, b: Pawn): void {
+  const ab = state.relationships?.[a.id]?.[b.id];
+  const ba = state.relationships?.[b.id]?.[a.id];
+  if (!ab || !ba) return;
+
+  // 1. First shared tavern / hearthside evening Core Memory
+  if (
+    state.day >= 2 &&
+    (state.hour >= 17 || state.hour < 6) &&
+    ab.sharedEvents >= 2 &&
+    (hasCampHearthNear(state, a.x, a.y, 6.5) || hasCampHearthNear(state, b.x, b.y, 6.5))
+  ) {
+    if (!hasCoreSubject(a, 'milestone_first_hearth_evening')) {
+      recordRingMemory(state, a, {
+        category: 'feast',
+        subjectKey: 'milestone_first_hearth_evening',
+        intensity: 76,
+        valence: 62,
+        summary: `Warm first hearth evening with ${b.name} (Day ${state.day}).`,
+        otherId: b.id,
+        otherName: b.name,
+        coreOnly: true,
+      });
+    }
+    if (!hasCoreSubject(b, 'milestone_first_hearth_evening')) {
+      recordRingMemory(state, b, {
+        category: 'feast',
+        subjectKey: 'milestone_first_hearth_evening',
+        intensity: 76,
+        valence: 62,
+        summary: `Warm first hearth evening with ${a.name} (Day ${state.day}).`,
+        otherId: a.id,
+        otherName: a.name,
+        coreOnly: true,
+      });
+    }
+  }
+
+  // 2. Organic Mentor/Protege recognition from shared work skills (does not alter opinion or courtship!)
+  if (
+    ab.opinion >= 18 &&
+    ba.opinion >= 18 &&
+    ab.sharedEvents >= 2 &&
+    ab.archetype !== 'lovers' &&
+    ab.archetype !== 'sworn_rivals' &&
+    ab.archetype !== 'blood_siblings'
+  ) {
+    const pair = detectOrganicMentorPair(a, b);
+    if (
+      pair &&
+      !pair.protege.mentorId &&
+      !pair.protege.origin?.mentorId &&
+      pair.mentor.mentorId !== pair.protege.id
+    ) {
+      pair.protege.mentorId = pair.mentor.id;
+      evaluateBondArchetype(state, a, b);
+      evaluateBondArchetype(state, b, a);
+    }
+  }
+}
+
+/**
+ * Crystallizes authentic life-milestone Core Memories strictly from real colony facts
+ * (first enclosed shelter, first shared hearth evening, survived raid, craft mastery, healed ally).
+ */
+function crystallizeMilestoneCoreMemories(state: GameState, living: Pawn[]): void {
+  const idx = getColonyIndex(state);
+  const hasEnclosedRoom = idx.rooms.size >= 1;
+  const hasEnclosedBed =
+    hasEnclosedRoom &&
+    (idx.structureTiles.bed?.some((t) => isTileIndoors(state, t.x, t.y)) ||
+      idx.structureTiles.med_bed?.some((t) => isTileIndoors(state, t.x, t.y)));
+  const hasHearth = hasAnyCampHearth(state);
+
+  for (const p of living) {
+    const ls = p.lifeStats;
+
+    // 1. First enclosed shelter
+    if (
+      hasEnclosedRoom &&
+      !hasCoreSubject(p, 'milestone_first_shelter') &&
+      ((ls?.structuresBuilt ?? 0) >= 1 || (hasEnclosedBed && state.day >= 2))
+    ) {
+      recordRingMemory(state, p, {
+        category: 'craft_triumph',
+        subjectKey: 'milestone_first_shelter',
+        intensity: 78,
+        valence: 58,
+        summary:
+          (ls?.structuresBuilt ?? 0) >= 1
+            ? `Raised first enclosed shelter (Day ${state.day}).`
+            : `Settled behind first enclosed walls (Day ${state.day}).`,
+        coreOnly: true,
+      });
+    }
+
+    // 2. First shared tavern / hearth evening
+    if (
+      hasHearth &&
+      living.length >= 2 &&
+      state.day >= 3 &&
+      !hasCoreSubject(p, 'milestone_first_hearth_evening')
+    ) {
+      let bestCompanion: Pawn | undefined;
+      let bestScore = -Infinity;
+      for (const other of living) {
+        if (other.id === p.id) continue;
+        const rel = getRelation(state, p.id, other.id);
+        if (rel.opinion < 10 && rel.sharedEvents < 1) continue;
+        const sc = rel.opinion + rel.sharedEvents * 4;
+        if (sc > bestScore || (sc === bestScore && bestCompanion && other.id < bestCompanion.id)) {
+          bestScore = sc;
+          bestCompanion = other;
+        }
+      }
+      if (bestCompanion) {
+        recordRingMemory(state, p, {
+          category: 'feast',
+          subjectKey: 'milestone_first_hearth_evening',
+          intensity: 76,
+          valence: 60,
+          summary: `Warm hearth evening with ${bestCompanion.name} (Day ${state.day}).`,
+          otherId: bestCompanion.id,
+          otherName: bestCompanion.name,
+          coreOnly: true,
+        });
+      }
+    }
+
+    // 3. Survived first raid
+    if (state.raidsDefeated >= 1 && !hasCoreSubject(p, 'milestone_first_raid')) {
+      recordRingMemory(state, p, {
+        category: 'combat_triumph',
+        subjectKey: 'milestone_first_raid',
+        intensity: 82,
+        valence: 65,
+        summary: `Survived first frontier raid (Day ${state.day}).`,
+        coreOnly: true,
+      });
+    }
+
+    // 4. Masterwork / frontier craft milestone (avoid duplicating an existing masterwork core memory)
+    if (
+      !hasCoreSubject(p, 'milestone_craft_pride') &&
+      !hasCoreSubject(p, 'craft_triumph:masterwork')
+    ) {
+      const built = ls?.structuresBuilt ?? 0;
+      const cooked = ls?.mealsCooked ?? 0;
+      const harvested = ls?.cropsHarvested ?? 0;
+      const researched = ls?.researchPoints ?? 0;
+      const hasMasterworkMem = p.memories?.some((m) => m.kind === 'masterwork') ?? false;
+      if (
+        hasMasterworkMem ||
+        Boolean(p.workGear) ||
+        built >= 4 ||
+        cooked >= 4 ||
+        harvested >= 6 ||
+        researched >= 35
+      ) {
+        const craftSummary = hasMasterworkMem
+          ? `Finished a proud masterwork piece (Day ${state.day}).`
+          : built >= 4
+            ? `Built ${built} lasting structures (Day ${state.day}).`
+            : cooked >= 4
+              ? `Cooked ${cooked} hearty meals for camp (Day ${state.day}).`
+              : researched >= 35
+                ? `Completed ${Math.round(researched)} RP of frontier research (Day ${state.day}).`
+                : harvested >= 6
+                  ? `Brought in ${harvested} field harvests (Day ${state.day}).`
+                  : `Fitted dependable frontier work gear (Day ${state.day}).`;
+        recordRingMemory(state, p, {
+          category: 'craft_triumph',
+          subjectKey: 'milestone_craft_pride',
+          intensity: 78,
+          valence: 64,
+          summary: craftSummary,
+          coreOnly: true,
+        });
+      }
+    }
+
+    // 5. Healed or rescued an ally
+    if (
+      ((ls?.patientsTended ?? 0) >= 1 || (ls?.alliesRescued ?? 0) >= 1) &&
+      !hasCoreSubject(p, 'milestone_healed_ally')
+    ) {
+      recordRingMemory(state, p, {
+        category: 'rescue',
+        subjectKey: 'milestone_healed_ally',
+        intensity: 80,
+        valence: 72,
+        summary: `Tended a wounded comrade back to strength (Day ${state.day}).`,
+        coreOnly: true,
+      });
+    }
+  }
+}
+
+/**
+ * Organic once-per-day Wildermyth bond progression during Days 2+ from shared camp life,
+ * personality compatibility/friction, mentorship gaps, and shared survival.
+ * Deterministic, sorted by pawn id, zero RNG, never downgrades existing bonds.
+ */
+function stepOrganicBondEvolution(state: GameState, living: Pawn[]): void {
+  if (state.day < 2 || living.length < 2) return;
+  if (lastBondEvolutionDay.get(state) === state.day) return;
+  lastBondEvolutionDay.set(state, state.day);
+
+  const hasSharedCampSpace = hasAnyCampHearth(state) || getColonyIndex(state).rooms.size >= 1;
+
+  for (let i = 0; i < living.length; i++) {
+    for (let j = i + 1; j < living.length; j++) {
+      const a = living[i];
+      const b = living[j];
+      const ab = getRelation(state, a.id, b.id);
+      const ba = getRelation(state, b.id, a.id);
+      const compat = computePairCompatibility(a, b);
+      const lockedRomanceOrEx =
+        ab.status === 'lover' ||
+        ab.status === 'spouse' ||
+        ab.status === 'ex' ||
+        ba.status === 'lover' ||
+        ba.status === 'spouse' ||
+        ba.status === 'ex';
+
+      if (!lockedRomanceOrEx) {
+        const mutualOpinion = Math.round((ab.opinion + ba.opinion) / 2);
+        const harshClash =
+          compat.compatibility <= -1.1 ||
+          a.trait === 'Abrasive' ||
+          b.trait === 'Abrasive' ||
+          a.trait === 'Bloodlust' ||
+          b.trait === 'Bloodlust';
+
+        if (harshClash && mutualOpinion > -40) {
+          const delta = -Math.min(8, Math.max(5, Math.round(5 * compat.fascination)));
+          adjustRelation(state, a.id, b.id, delta, true);
+        } else if (compat.compatibility >= 0.6 && mutualOpinion < 44) {
+          const delta = Math.min(8, Math.max(5, Math.round(4.5 * compat.fascination)));
+          adjustRelation(state, a.id, b.id, delta, true);
+        } else if (hasSharedCampSpace && state.day >= 3 && mutualOpinion < 34 && mutualOpinion > -12) {
+          adjustRelation(state, a.id, b.id, 4, true);
+        }
+      }
+
+      const nextAb = state.relationships?.[a.id]?.[b.id];
+      const nextBa = state.relationships?.[b.id]?.[a.id];
+      const xpGain = Math.max(6, Math.round(9 * compat.fascination));
+      if (nextAb) {
+        nextAb.bondXp = Math.min(500, (nextAb.bondXp ?? 0) + xpGain);
+        nextAb.fascination = compat.fascination;
+      }
+      if (nextBa) {
+        nextBa.bondXp = Math.min(500, (nextBa.bondXp ?? 0) + xpGain);
+        nextBa.fascination = compat.fascination;
+      }
+
+      const sumAB = evaluateBondArchetype(state, a, b);
+      evaluateBondArchetype(state, b, a);
+
+      // Organic Mentor/Protege emergence from real skill gap + growing trust
+      const latestMutual = Math.round(((nextAb?.opinion ?? 0) + (nextBa?.opinion ?? 0)) / 2);
+      if (
+        latestMutual >= 16 &&
+        sumAB.archetype !== 'lovers' &&
+        sumAB.archetype !== 'sworn_rivals' &&
+        sumAB.archetype !== 'blood_siblings'
+      ) {
+        const pair = detectOrganicMentorPair(a, b);
+        if (
+          pair &&
+          !pair.protege.mentorId &&
+          !pair.protege.origin?.mentorId &&
+          pair.mentor.mentorId !== pair.protege.id
+        ) {
+          pair.protege.mentorId = pair.mentor.id;
+          evaluateBondArchetype(state, a, b);
+          evaluateBondArchetype(state, b, a);
+          if (!hasCoreSubject(pair.protege, `mentorship:${pair.mentor.id}`)) {
+            recordRingMemory(state, pair.protege, {
+              category: 'mentorship',
+              subjectKey: `mentorship:${pair.mentor.id}`,
+              intensity: 75,
+              valence: 58,
+              summary: `Mentored in ${pair.skill} by ${pair.mentor.name} (Day ${state.day}).`,
+              otherId: pair.mentor.id,
+              otherName: pair.mentor.name,
+              coreOnly: true,
+            });
+          }
+        }
+      }
+
+      // Organic Blood Siblings after surviving a real raid together with strong camaraderie
+      if (
+        state.raidsDefeated >= 1 &&
+        latestMutual >= 32 &&
+        compat.compatibility >= 0.8 &&
+        sumAB.archetype !== 'lovers' &&
+        sumAB.archetype !== 'sworn_rivals' &&
+        sumAB.archetype !== 'blood_siblings'
+      ) {
+        forgeBondArchetype(state, a, b, 'blood_siblings', 1);
+      }
+    }
+  }
+}
 
 export function registerLivingStoriesBridge(bridge: LivingStoriesBridge): void {
   registeredLivingStoriesBridge = bridge;
@@ -2537,8 +2996,9 @@ export function registerLivingStoriesBridge(bridge: LivingStoriesBridge): void {
 /**
  * Unified hourly/periodic social depth tick wiring:
  * 1. DF Focus update + gentle ambient stress drift from Focus/Mood
- * 2. Norland witness-only secret & opinion gossip sweep
- * 3. LivingStories deferred favor intents & Wildermyth Storylet Director (1-2/season)
+ * 2. Organic Core Memory Ring crystallization & Wildermyth Bond evolution
+ * 3. Norland witness-only secret & opinion gossip sweep
+ * 4. LivingStories deferred favor intents & Wildermyth Storylet Director (1-2/season)
  */
 export function stepSocialDepthTick(
   state: GameState,
@@ -2548,8 +3008,11 @@ export function stepSocialDepthTick(
   let focusUpdated = 0;
   let stressBreaks = 0;
 
-  for (const p of state.pawns) {
-    if (p.faction !== 'colony' || p.dead || !isAtCamp(p)) continue;
+  const living = state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  for (const p of living) {
     const focus = updatePawnFocus(p, dtHours);
     focusUpdated++;
 
@@ -2569,8 +3032,15 @@ export function stepSocialDepthTick(
     }
   }
 
+  // Organic Core Memories & Wildermyth Bond progression grounded in live colony facts
+  if (living.length > 0) {
+    crystallizeMilestoneCoreMemories(state, living);
+    stepOrganicBondEvolution(state, living);
+  }
+
   const gossip = stepSocietyAndSecrets(state);
-  if (registeredLivingStoriesBridge) {
+  const hasStories16 = Boolean(state.campLife?.stories16);
+  if (registeredLivingStoriesBridge && (hasStories16 || state.day >= 5)) {
     registeredLivingStoriesBridge.stepDeferredIntents(state);
   }
   const storylet: StoryletDirectorResult =
@@ -2582,7 +3052,7 @@ export function stepSocialDepthTick(
           seasonCount: 0,
           maxPerSeason: 2,
         }
-      : registeredLivingStoriesBridge.stepStoryletDirector(state);
+      : registeredLivingStoriesBridge.stepStoryletDirector(state, { minCooldownDays: 4 });
 
   return {
     focusUpdated,

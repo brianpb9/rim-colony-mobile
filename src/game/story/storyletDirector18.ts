@@ -2,7 +2,16 @@ import { isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY } from '../constants';
 import { addThought, getAmbientTemperature } from '../engine';
-import { addPawnMemory, adjustRelation, getRelation } from '../social/social';
+import '../social/livingStories16';
+import {
+  addPawnMemory,
+  adjustRelation,
+  computePairCompatibility,
+  evaluateBondArchetype,
+  getRelation,
+  getStressLevel,
+  stepSocialDepthTick,
+} from '../social/social';
 import type { GameState, Pawn, ResourceType } from '../types';
 import { announce } from '../world/campNews';
 import { computeCellarShelfLife } from '../world/pantryCare';
@@ -30,7 +39,10 @@ export type StoryletTemplateId =
   | 'whispered_camp_secret'
   | 'heirloom_makers_oath'
   | 'frontier_guest_reckoning'
-  | 'scarred_veteran_counsel';
+  | 'scarred_veteran_counsel'
+  | 'frontier_weather_shift'
+  | 'hearth_bond_spark'
+  | 'camp_workload_tension';
 
 export type StoryletSpendResource = Extract<
   ResourceType,
@@ -155,7 +167,15 @@ interface OptionalExternalStates {
     lodgingGuests?: Array<{ id: string; name: string; status: string; factionId?: string }>;
   };
   societyLegacy16?: {
-    secrets?: Array<{ id: string; subjectId: string; kind?: string; revealed?: boolean }>;
+    secrets?: Array<{
+      id: string;
+      subjectId: string;
+      kind?: string;
+      summary?: string;
+      holderIds?: string[];
+      revealed?: boolean;
+      revealedPublicly?: boolean;
+    }>;
   };
   itemLineage?: {
     items?: Array<{ id: string; name?: string; makerName?: string; ownerId?: string }>;
@@ -414,21 +434,23 @@ export function scoreStoryletCandidates(s: GameState): StoryletCandidate[] {
     });
   }
 
-  // 4. RIVALRY — Workshop Rivalry Spark (genuine negative opinion / rival bond)
+  // 4. RIVALRY — Workshop Rivalry Spark (genuine negative opinion / rival bond / volatile clash)
   if (templateCooldownOk(dir, 'workshop_rivalry_spark', s.day) && crew.length >= 2) {
-    let worstPair: { a: Pawn; b: Pawn; opinion: number } | null = null;
+    let worstPair: { a: Pawn; b: Pawn; opinion: number; volatile: boolean } | null = null;
     for (let i = 0; i < crew.length; i++) {
       for (let j = i + 1; j < crew.length; j++) {
         const rel = getRelation(s, crew[i].id, crew[j].id);
-        if (rel.opinion <= -10 || rel.status === 'rival') {
+        const compat = computePairCompatibility(crew[i], crew[j]);
+        const isVolatile = s.day >= 5 && compat.compatibility <= -1.4 && rel.opinion <= 6;
+        if (rel.opinion <= -8 || rel.status === 'rival' || isVolatile) {
           if (!worstPair || rel.opinion < worstPair.opinion) {
-            worstPair = { a: crew[i], b: crew[j], opinion: rel.opinion };
+            worstPair = { a: crew[i], b: crew[j], opinion: rel.opinion, volatile: isVolatile };
           }
         }
       }
     }
     if (worstPair) {
-      const rivalryDepth = Math.min(30, Math.abs(worstPair.opinion) * 0.9);
+      const rivalryDepth = Math.min(30, Math.max(8, Math.abs(worstPair.opinion) * 0.9));
       const score = Math.round(46 + rivalryDepth + freshnessBonus(dir, 'workshop_rivalry_spark', s.day));
       const woodCost = Math.min(10, Math.max(5, Math.floor(s.resources.wood * 0.15)));
       candidates.push({
@@ -471,14 +493,21 @@ export function scoreStoryletCandidates(s: GameState): StoryletCandidate[] {
         (p.memories ?? []).some((m) => m.kind === 'broken_promise')
     );
     const rejected = ext.signatureStories16?.rejectedTravelers ?? [];
-    const activeSecrets = (ext.societyLegacy16?.secrets ?? []).filter((sec) => !sec.revealed);
+    const activeSecrets = (ext.societyLegacy16?.secrets ?? []).filter(
+      (sec) => !sec.revealedPublicly && !sec.revealed
+    );
     const exiledCount = (s.exiledNames?.length ?? 0) + rejected.length;
 
     if (brokenPawn || activeSecrets.length > 0 || exiledCount > 0) {
-      const actor = brokenPawn ?? crew[0];
-      const partner = findSecondaryFor(crew, actor);
-      const fact = activeSecrets.length > 0
-        ? `Unrevealed camp secret (${activeSecrets[0].kind ?? 'whisper'})`
+      const topSecret = activeSecrets[0];
+      const secretSubject = topSecret ? crew.find((p) => p.id === topSecret.subjectId) : undefined;
+      const secretWitness = topSecret?.holderIds
+        ? crew.find((p) => p.id !== topSecret.subjectId && topSecret.holderIds!.includes(p.id))
+        : undefined;
+      const actor = secretSubject ?? brokenPawn ?? crew[0];
+      const partner = secretWitness ?? findSecondaryFor(crew, actor);
+      const fact = topSecret
+        ? `Unrevealed camp secret (${(topSecret.kind ?? 'whisper').replace(/_/g, ' ')})`
         : brokenPawn
           ? `${brokenPawn.name} still remembers a broken promise`
           : `${exiledCount} traveler${exiledCount > 1 ? 's' : ''} turned away at the gate`;
@@ -527,7 +556,7 @@ export function scoreStoryletCandidates(s: GameState): StoryletCandidate[] {
     }
   }
 
-  // 6. HEIRLOOM — Maker's Oath (forged weapon, tracked lineage item, or crafted work gear)
+  // 6. HEIRLOOM — Maker's Oath (forged weapon, tracked lineage item, or crafted work milestone)
   if (templateCooldownOk(dir, 'heirloom_makers_oath', s.day)) {
     const lineageItems = ext.itemLineage?.items ?? [];
     const hasForge = (getColonyIndex(s).structureCounts.forge ?? 0) > 0;
@@ -536,17 +565,28 @@ export function scoreStoryletCandidates(s: GameState): StoryletCandidate[] {
         (p) =>
           Boolean(p.workGear) ||
           (p.weapon !== 'club' &&
-            (hasForge || s.raidsDefeated > 0 || (p.lifeStats?.raidersDowned ?? 0) > 0))
+            (hasForge || s.raidsDefeated > 0 || (p.lifeStats?.raidersDowned ?? 0) > 0)) ||
+          (s.day >= 4 &&
+            ((p.lifeStats?.structuresBuilt ?? 0) >= 4 ||
+              (p.lifeStats?.mealsCooked ?? 0) >= 4 ||
+              (p.lifeStats?.cropsHarvested ?? 0) >= 6))
       )
       .sort(
         (a, b) =>
           (b.lifeStats?.raidersDowned ?? 0) - (a.lifeStats?.raidersDowned ?? 0) ||
+          (b.lifeStats?.structuresBuilt ?? 0) - (a.lifeStats?.structuresBuilt ?? 0) ||
           b.skills.construction - a.skills.construction
       )[0];
     if (lineageItems.length > 0 || armedVeteran) {
       const actor = armedVeteran ?? crew[0];
       const apprentice = findSecondaryFor(crew, actor);
-      const itemLabel = lineageItems[0]?.name ?? (actor.weapon !== 'club' ? actor.weapon.replace('_', ' ') : 'fitted tool kit');
+      const itemLabel =
+        lineageItems[0]?.name ??
+        (actor.weapon !== 'club'
+          ? actor.weapon.replace('_', ' ')
+          : (actor.lifeStats?.mealsCooked ?? 0) >= 4
+            ? 'hearth iron kettle'
+            : 'fitted frontier tool kit');
       const lineageBonus = lineageItems.length > 0 ? 16 : 8;
       const steelBonus = s.resources.steel >= 8 ? 6 : 0;
       const score = Math.round(44 + lineageBonus + steelBonus + freshnessBonus(dir, 'heirloom_makers_oath', s.day));
@@ -709,6 +749,227 @@ export function scoreStoryletCandidates(s: GameState): StoryletCandidate[] {
     }
   }
 
+  // 9. BOND / TAVERN NIGHT — Hearth Bond Spark (real Wildermyth bond or rapport near camp hearth/shelter)
+  if (templateCooldownOk(dir, 'hearth_bond_spark', s.day) && s.day >= 3 && crew.length >= 2) {
+    const idx = getColonyIndex(s);
+    const hasTavern =
+      (idx.structureCounts.tavern_bar ?? 0) > 0 ||
+      (idx.structureCounts.hearth_cafe ?? 0) > 0 ||
+      (idx.structureCounts.game_hall ?? 0) > 0;
+    const hasCampfire = (idx.structureCounts.campfire ?? 0) > 0;
+    const hasTable = (idx.structureCounts.table ?? 0) > 0 || (idx.structureCounts.stove ?? 0) > 0;
+    const hasShelter = idx.rooms.size > 0;
+    if (hasTavern || hasCampfire || hasTable || hasShelter) {
+      let bestPair: { a: Pawn; b: Pawn; opinion: number; label: string; hasBond: boolean } | null = null;
+      for (let i = 0; i < crew.length; i++) {
+        for (let j = i + 1; j < crew.length; j++) {
+          const bond = evaluateBondArchetype(s, crew[i], crew[j]);
+          const rel = getRelation(s, crew[i].id, crew[j].id);
+          const hasPositiveBond =
+            bond.archetype !== 'none' && bond.archetype !== 'sworn_rivals' && bond.level >= 1;
+          if (!hasPositiveBond && rel.opinion < 12 && rel.sharedEvents < 2) continue;
+          if (!bestPair || rel.opinion > bestPair.opinion) {
+            bestPair = {
+              a: crew[i],
+              b: crew[j],
+              opinion: rel.opinion,
+              label: hasPositiveBond ? bond.label : 'Camp Companions',
+              hasBond: hasPositiveBond,
+            };
+          }
+        }
+      }
+      if (bestPair) {
+        const hearthLabel = hasTavern
+          ? 'tavern bench'
+          : hasTable
+            ? 'hearth table'
+            : hasCampfire
+              ? 'campfire embers'
+              : 'shelter doorway';
+        const score = Math.round(
+          45 +
+            (bestPair.hasBond ? 7 : 3) +
+            Math.min(8, Math.max(0, Math.floor(bestPair.opinion / 5))) +
+            freshnessBonus(dir, 'hearth_bond_spark', s.day)
+        );
+        const mealCost = s.resources.meal >= 3 ? 1 : 0;
+        const woodCost = mealCost === 0 && s.resources.wood >= 6 ? 5 : 0;
+        candidates.push({
+          templateId: 'hearth_bond_spark',
+          category: 'heirloom',
+          score,
+          title: hasTavern ? 'Tavern Evening Round' : 'Hearthside Bond Spark',
+          summary: `${bestPair.a.name} and ${bestPair.b.name} (${bestPair.label}) lingered by the ${hearthLabel} on Day ${s.day}, drawing the crew into late-evening stories.`,
+          groundingFact: `${bestPair.label}: ${bestPair.a.name} & ${bestPair.b.name} (opinion ${bestPair.opinion}) at ${hearthLabel}`,
+          actor: bestPair.a,
+          secondaryActor: bestPair.b,
+          choices: [
+            makeChoice(
+              'generous_rations',
+              mealCost > 0
+                ? 'Pour a shared hearth round from the larder'
+                : woodCost > 0
+                  ? 'Throw extra logs on the fire for the night'
+                  : 'Keep the evening lantern burning together',
+              mealCost > 0
+                ? {
+                    resources: { meal: mealCost },
+                    stressDelta: -12,
+                    trustDelta: 12,
+                    moodDelta: 7,
+                  }
+                : woodCost > 0
+                  ? {
+                      resources: { wood: woodCost },
+                      stressDelta: -10,
+                      trustDelta: 10,
+                      moodDelta: 6,
+                    }
+                  : {
+                      stressDelta: -8,
+                      trustDelta: 8,
+                      moodDelta: 5,
+                    }
+            ),
+            makeChoice('keep_promise', 'Swap frontier craft notes and plan tomorrow’s shift', {
+              stressDelta: -6,
+              trustDelta: 8,
+              moodDelta: 4,
+              restDelta: -5,
+            }),
+            makeChoice('overtime_edict', 'Send everyone straight to bunks to guard supplies', {
+              stressDelta: 10,
+              trustDelta: -6,
+              moodDelta: -3,
+            }),
+          ],
+        });
+      }
+    }
+  }
+
+  // 10. WEATHER SHIFT — Frontier Weather Turn (rain/eclipse/solar_flare or dusk chill shift on Day 3+)
+  if (
+    templateCooldownOk(dir, 'frontier_weather_shift', s.day) &&
+    s.day >= 3 &&
+    (s.weather.type === 'rain' ||
+      s.weather.type === 'eclipse' ||
+      s.weather.type === 'solar_flare' ||
+      (s.day >= 4 && (s.hour >= 17 || s.hour <= 6)))
+  ) {
+    const scout = crew.slice().sort((a, b) => a.mood - b.mood || a.rest - b.rest)[0];
+    const partner = findSecondaryFor(crew, scout);
+    const activeTurn = s.weather.type !== 'clear';
+    const weatherWord = activeTurn ? s.weather.type.replace(/_/g, ' ') : `${s.season} dusk chill`;
+    const score = Math.round(
+      45 + (activeTurn ? 10 : 5) + freshnessBonus(dir, 'frontier_weather_shift', s.day)
+    );
+    const woodCost = s.resources.wood >= 8 ? 6 : 0;
+    candidates.push({
+      templateId: 'frontier_weather_shift',
+      category: 'weather',
+      score,
+      title: 'Changing Frontier Skies',
+      summary: `${scout.name} watched the ${weatherWord} roll across ${s.colonyName} (${ambientTemp}°C) and asked whether to huddle indoors or press the outdoor shift.`,
+      groundingFact: `${s.biome} ${s.season} · ${weatherWord} · ${ambientTemp}°C`,
+      actor: scout,
+      secondaryActor: partner,
+      choices: [
+        makeChoice(
+          'generous_rations',
+          woodCost > 0 ? 'Bank a bright shelter fire and brew warm mugs' : 'Bring everyone indoors for dry socks and tea',
+          woodCost > 0
+            ? {
+                resources: { wood: woodCost },
+                stressDelta: -10,
+                trustDelta: 10,
+                moodDelta: 6,
+              }
+            : {
+                stressDelta: -8,
+                trustDelta: 8,
+                moodDelta: 4,
+              }
+        ),
+        makeChoice('shared_hardship', 'Rotate short watch shifts under the eaves', {
+          stressDelta: -4,
+          trustDelta: 8,
+          moodDelta: 2,
+          restDelta: -5,
+        }),
+        makeChoice('overtime_edict', 'Push through the squall to finish hauling', {
+          stressDelta: 12,
+          trustDelta: -4,
+          moodDelta: -3,
+          restDelta: -8,
+        }),
+      ],
+    });
+  }
+
+  // 11. WORK / SUPPLY TENSION — Camp Shift Ledger (grounded in fatigue, overtime, or early stock balance)
+  if (templateCooldownOk(dir, 'camp_workload_tension', s.day) && s.day >= 4) {
+    const strainedPawn = crew
+      .slice()
+      .sort((a, b) => a.rest - b.rest || a.mood - b.mood)[0];
+    const hasTension =
+      s.activeEdict === 'overtime' ||
+      strainedPawn.rest < 62 ||
+      strainedPawn.mood < 66 ||
+      s.resources.wood < 60 ||
+      s.resources.meal < 10 ||
+      crew.some((p) => (p.lifeStats?.structuresBuilt ?? 0) >= 3);
+    if (hasTension) {
+      const partner = findSecondaryFor(crew, strainedPawn);
+      const score = Math.round(
+        44 +
+          (s.activeEdict === 'overtime' || strainedPawn.rest < 50 ? 11 : 7) +
+          freshnessBonus(dir, 'camp_workload_tension', s.day)
+      );
+      const mealCost = s.resources.meal >= 3 ? 1 : 0;
+      candidates.push({
+        templateId: 'camp_workload_tension',
+        category: 'shortage',
+        score,
+        title: 'Camp Shift Ledger',
+        summary: `${strainedPawn.name} tallied the week's toil (${Math.round(strainedPawn.rest)}% rest, ${Math.floor(s.resources.wood)} wood, ${Math.floor(s.resources.meal)} meals) and asked how hard to push the next stretch.`,
+        groundingFact: `Shift pace on Day ${s.day} · ${Math.round(strainedPawn.rest)}% rest · ${Math.floor(s.resources.wood)} wood`,
+        actor: strainedPawn,
+        secondaryActor: partner,
+        choices: [
+          makeChoice('shared_hardship', 'Ease evening chores so everyone catches breath', {
+            stressDelta: -10,
+            trustDelta: 10,
+            moodDelta: 6,
+          }),
+          makeChoice(
+            'generous_rations',
+            mealCost > 0 ? 'Set out an extra warm supper plate for the crew' : 'Hold a brief morale toast before dusk',
+            mealCost > 0
+              ? {
+                  resources: { meal: mealCost },
+                  stressDelta: -8,
+                  trustDelta: 8,
+                  moodDelta: 7,
+                }
+              : {
+                  stressDelta: -6,
+                  trustDelta: 6,
+                  moodDelta: 4,
+                }
+          ),
+          makeChoice('overtime_edict', 'Keep the brisk pace to build ahead of winter', {
+            stressDelta: 12,
+            trustDelta: -6,
+            moodDelta: -3,
+            restDelta: -8,
+          }),
+        ],
+      });
+    }
+  }
+
   candidates.sort((a, b) => b.score - a.score || a.templateId.localeCompare(b.templateId));
   return candidates;
 }
@@ -741,6 +1002,8 @@ function archiveStorylet(dir: StoryletDirectorState, rec: StoryletRecord): void 
   }
 }
 
+const lastDaytimeSocialDepthAt = new WeakMap<GameState, number>();
+
 /**
  * Deterministic step called by `stepLiveRuntimeBridge` (coarse cadence).
  * Fires at most 1–2 grounded high-drama storylets per season with strict cooldowns.
@@ -752,6 +1015,17 @@ export function stepStoryletDirector18(
   if (!s || s.gameOver || s.victory) return null;
   if (!opts?.forceEvaluate && (s.speed === 0 || hasActiveCombatEmergency(s))) {
     return null;
+  }
+
+  // Run a throttled daytime social-depth sweep (max ~2x/day while awake & unpaused)
+  // so Core Memories, Wildermyth Bonds, and eyewitness-only Norland secrets/gossip
+  // evolve organically during normal play without adding save bloat or frame overhead.
+  if (!opts?.forceEvaluate && s.day >= 3) {
+    const lastAt = lastDaytimeSocialDepthAt.get(s) ?? -Infinity;
+    if (s.gameTime < lastAt || s.gameTime - lastAt >= SECONDS_PER_DAY * 0.35) {
+      lastDaytimeSocialDepthAt.set(s, s.gameTime);
+      stepSocialDepthTick(s, { dtHours: 1, evaluateStorylets: false });
+    }
   }
 
   const existingDir = peekStoryletDirectorState(s);
@@ -775,8 +1049,8 @@ export function stepStoryletDirector18(
   if (seasonFired >= MAX_STORYLETS_PER_SEASON) return null;
   if (existingDir && s.day - existingDir.lastGlobalFiredDay < GLOBAL_COOLDOWN_DAYS) return null;
 
-  // Give early landing days breathing room unless a weather crisis or forceEvaluate triggers
-  if (!opts?.forceEvaluate && s.day < 5 && s.weather.type !== 'cold_snap' && s.weather.type !== 'heatwave') {
+  // Give early landing days (Days 1-2) breathing room unless a weather crisis or forceEvaluate triggers
+  if (!opts?.forceEvaluate && s.day < 3 && s.weather.type !== 'cold_snap' && s.weather.type !== 'heatwave') {
     return null;
   }
 
@@ -793,7 +1067,7 @@ export function stepStoryletDirector18(
     category: top.category,
     seasonKey,
     firedDay: s.day,
-    firedAt: s.gameTime,
+    firedAt: Math.round(s.gameTime * 10) / 10,
     score: top.score,
     title: top.title,
     summary: top.summary,
@@ -870,7 +1144,11 @@ export function resolveStoryletChoice(
     if (choice.cost.restDelta) {
       actor.rest = Math.max(0, Math.min(100, actor.rest + choice.cost.restDelta));
     }
-    // Honest stress-to-mood & memory consequence (also updates optional CK3 stress field if present)
+    // Honest stress-to-mood & memory consequence (syncs CK3 actor.psych.stress + legacy field)
+    if (actor.psych) {
+      actor.psych.stress = Math.max(0, Math.min(400, Math.round(actor.psych.stress + choice.cost.stressDelta)));
+      actor.psych.stressLevel = getStressLevel(actor.psych.stress);
+    }
     const pawnExt = actor as Pawn & { stress?: number };
     if (typeof pawnExt.stress === 'number') {
       pawnExt.stress = Math.max(0, Math.min(400, pawnExt.stress + choice.cost.stressDelta));

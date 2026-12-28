@@ -106,6 +106,10 @@ import { runWave10CharacterSoulUiTests } from './wave10CharacterSoulUi.test';
 import { runWave10LiveDramaRibbonTests } from './wave10LiveDramaRibbon.test';
 import { runWave10WorldInnUiTests } from './wave10WorldInnUi.test';
 import { runWave10EraForgeUiTests } from './wave10EraForgeUi.test';
+import { runWave11SocialDramaTests } from './wave11SocialDrama.test';
+import { runWave11LivingWorldTests } from './wave11LivingWorld.test';
+import { runWave11AutoEraGrowthTests } from './wave11AutoEraGrowth.test';
+import { runWave11MobilePolishTests } from './wave11MobilePolish.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5792,6 +5796,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 154 (Wave 10 Live AI Mind & Drama Ribbon — collapsible non-blocking Leader/Crew/Drama/World ticker & drawer)',fn:async()=>{const r=await runWave10LiveDramaRibbonTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 155 (Wave 10 Interactive World, Frontier Inn & Politics UI — guests, Histfigs, Favors/Demands & Leverage Hooks)',fn:async()=>{const r=await runWave10WorldInnUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 156 (Wave 10 Era Roadmap & Heirloom Forge UI — 5-era tracker, CDDA tools, Prosthetics, Tuning & Expert Manuals)',fn:async()=>{const r=await runWave10EraForgeUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 157 (Wave 11 Organic Social Drama — Day 3-14 Core Memories, Wildermyth Bonds, Witnessed Secrets & Storylets)',fn:async()=>{const r=await runWave11SocialDramaTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 158 (Wave 11 Organic Living World — Histfigs Dispatches, Faction Commissions, Demands & Frontier Inn)',fn:async()=>{const r=await runWave11LivingWorldTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 159 (Wave 11 Auto Era Growth — Stone Cold Cellars, Clinics, Leader District Focus & Living Heirlooms)',fn:async()=>{const r=await runWave11AutoEraGrowthTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 160 (Wave 11 390px Mobile Polish — Society, WatchBar, Drama Ribbon, Profile & EraForge touch/fit)',fn:async()=>{const r=await runWave11MobilePolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

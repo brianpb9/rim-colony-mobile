@@ -3103,18 +3103,20 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                   </span>
                                 </div>
                                 <div className="mt-0.5 text-[11px] text-[#AEC0C1] rf-nums flex items-center gap-1.5 flex-wrap">
-                                  <span>
+                                  <span className="whitespace-nowrap shrink-0">
                                     Opinion {card.opinion >= 0 ? `+${card.opinion}` : card.opinion}
                                   </span>
                                   <span>&middot;</span>
-                                  <span>
+                                  <span className="whitespace-nowrap shrink-0">
                                     Compat{' '}
                                     {card.compatibility >= 0
                                       ? `+${card.compatibility.toFixed(1)}`
                                       : card.compatibility.toFixed(1)}
                                   </span>
                                   <span>&middot;</span>
-                                  <span>Fascination {card.fascination.toFixed(1)}x</span>
+                                  <span className="whitespace-nowrap shrink-0">
+                                    Fascination {card.fascination.toFixed(1)}x
+                                  </span>
                                 </div>
                               </div>
                             </div>
@@ -3301,14 +3303,14 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2 mt-1">
+                                <div className="flex items-center gap-2 mt-1 flex-wrap">
                                   <span
-                                    className="text-xs font-bold rf-nums"
+                                    className="text-xs font-bold rf-nums whitespace-nowrap shrink-0"
                                     style={{ color: opinionColor }}
                                   >
                                     Opinion {opinionSign}
                                   </span>
-                                  <div className="w-24 h-1.5 bg-[#26363B] rounded-full overflow-hidden">
+                                  <div className="w-16 sm:w-24 h-1.5 bg-[#26363B] rounded-full overflow-hidden shrink-0">
                                     <div
                                       className="h-full rounded-full"
                                       style={{
@@ -3318,7 +3320,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                                     />
                                   </div>
                                   {edge.sharedEvents > 0 && (
-                                    <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                                    <span className="text-[11px] text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
                                       {edge.sharedEvents} event{edge.sharedEvents > 1 ? 's' : ''}
                                     </span>
                                   )}
@@ -3329,7 +3331,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                             <button
                               type="button"
                               onClick={() => onSelectPawn(other.id)}
-                              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold shrink-0 transition"
+                              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-semibold shrink-0 whitespace-nowrap transition"
                             >
                               View Profile
                             </button>
@@ -3949,11 +3951,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   className="rounded-2xl bg-[#1C282D] border border-white/10 p-3.5 space-y-3.5"
                 >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+                    <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5 whitespace-nowrap">
                       <Star className="w-4 h-4 shrink-0 text-[#E8AD55] fill-[#E8AD55]" />
-                      Categorized Memory Ring (8 + 8)
+                      <span>Memory Ring (8+8)</span>
                     </h3>
-                    <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                    <span className="text-[11px] text-[#AEC0C1] rf-nums whitespace-nowrap shrink-0">
                       {soulModel.mind.coreMemories.length}/8 Core &middot;{' '}
                       {soulModel.mind.shortTermMemories.length}/8 Short-Term
                     </span>

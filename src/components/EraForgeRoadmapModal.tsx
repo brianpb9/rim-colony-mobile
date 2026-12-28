@@ -819,14 +819,14 @@ export function ProstheticsAndManualsPanel({
     <div className="space-y-3 text-xs text-[#C7D7D8]" data-testid="prosthetics-manuals-panel">
       {/* Section A: Locally Forgeable Prosthetics */}
       <div className="rounded-2xl bg-[#182429] border border-white/10 p-3 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Cog size={16} aria-hidden="true" className="text-[#E8AD55]" />
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Cog size={16} aria-hidden="true" className="text-[#E8AD55] shrink-0" />
             <h3 className="rim-display text-sm uppercase font-bold text-[#E8AD55]">
               Forgeable Prosthetics
             </h3>
           </div>
-          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold">
+          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold whitespace-nowrap shrink-0">
             {vm.totalProstheticStock} in clinic stock
           </span>
         </div>
@@ -845,10 +845,10 @@ export function ProstheticsAndManualsPanel({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <strong className="text-[#F1EDE2] text-xs">{row.shortName}</strong>
-                    <span className="px-1.5 py-0.5 rounded bg-[#26353A] text-[#A8C8CB] text-[10px] font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-[#26353A] text-[#A8C8CB] text-[10px] font-semibold whitespace-nowrap shrink-0">
                       {row.slotsLabel}
                     </span>
-                    <span className="px-1.5 py-0.5 rounded bg-[#71BD88]/15 text-[#9BE3B2] text-[10px] font-bold rf-nums">
+                    <span className="px-1.5 py-0.5 rounded bg-[#71BD88]/15 text-[#9BE3B2] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0">
                       {row.restoredEfficiencyPct}% eff.
                     </span>
                   </div>
@@ -856,7 +856,7 @@ export function ProstheticsAndManualsPanel({
                     {row.label} · Skill {row.minCraftingSkill}+
                   </div>
                 </div>
-                <span className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[#FFD584] font-bold rf-nums shrink-0">
+                <span className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[#FFD584] font-bold rf-nums whitespace-nowrap shrink-0">
                   Stock: {row.stockCount}
                 </span>
               </div>
@@ -881,7 +881,7 @@ export function ProstheticsAndManualsPanel({
                       setNotice(res.reason ?? `Cannot forge ${row.shortName}.`);
                     }
                   }}
-                  className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 shrink-0 inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5"
                 >
                   <Hammer size={13} aria-hidden="true" />
                   <span>Forge {row.shortName}</span>
@@ -897,14 +897,14 @@ export function ProstheticsAndManualsPanel({
 
       {/* Section B: Physical Expert Manuals */}
       <div className="rounded-2xl bg-[#182429] border border-white/10 p-3 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <BookOpen size={16} aria-hidden="true" className="text-[#8EE1FA]" />
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <BookOpen size={16} aria-hidden="true" className="text-[#8EE1FA] shrink-0" />
             <h3 className="rim-display text-sm uppercase font-bold text-[#8EE1FA]">
               Physical Expert Manuals
             </h3>
           </div>
-          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold">
+          <span className="rf-nums text-[11px] text-[#F1EDE2] font-semibold whitespace-nowrap shrink-0">
             {vm.manuals.length} preserved
           </span>
         </div>
@@ -1166,7 +1166,7 @@ export function EraForgeRoadmapModal({
                           )}
                           <span>{m.label}</span>
                         </span>
-                        <span className="text-[10px] text-[#9BB0B2]">{m.eraHint}</span>
+                        <span className="text-[10px] text-[#9BB0B2] whitespace-nowrap shrink-0">{m.eraHint}</span>
                       </div>
                       <p className="text-[11px] text-[#B6C8CA] pl-5">{m.detail}</p>
                     </div>
@@ -1188,13 +1188,13 @@ export function EraForgeRoadmapModal({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold rf-nums ${tierBadgeClass(tq.tier)}`}>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold rf-nums whitespace-nowrap shrink-0 ${tierBadgeClass(tq.tier)}`}>
                             {tq.label} T{tq.tier}
                           </span>
                           <span className="text-[11px] text-[#E6ECEC] truncate">{tq.source}</span>
                         </div>
                       </div>
-                      <span className="rf-nums text-[11px] text-[#9BE3B2] shrink-0">
+                      <span className="rf-nums text-[11px] text-[#9BE3B2] whitespace-nowrap shrink-0">
                         {tq.speedBonusPct > 0 ? `+${tq.speedBonusPct}% speed · +${tq.qualityBonus} qual` : 'Baseline'}
                       </span>
                     </div>
@@ -1206,10 +1206,10 @@ export function EraForgeRoadmapModal({
               <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-bold uppercase tracking-wide text-[#8EE1FA] text-[11px]">
-                    <Snowflake size={13} aria-hidden="true" />
+                    <Snowflake size={13} aria-hidden="true" className="shrink-0" />
                     <span>Cold Cellar Shelf-Life Bonus</span>
                   </div>
-                  <span className="rf-nums font-bold text-[#8EE1FA]">
+                  <span className="rf-nums font-bold text-[#8EE1FA] whitespace-nowrap shrink-0">
                     {vm.storageBonus.shelfLifeLabel}
                   </span>
                 </div>
@@ -1243,7 +1243,7 @@ export function EraForgeRoadmapModal({
                       <div className="flex items-center justify-between gap-2">
                         <strong className="text-[#F1EDE2]">{pc.title}</strong>
                         <span
-                          className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                          className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 ${
                             pc.ready ? 'bg-[#71BD88]/20 text-[#9BE3B2]' : 'bg-white/10 text-[#9EB2B4]'
                           }`}
                         >

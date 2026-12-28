@@ -154,7 +154,8 @@ export type StoryletTemplateId =
   | 'mentor_midnight_lesson'
   | 'shieldmate_oath'
   | 'burden_shared'
-  | 'whispered_leverage';
+  | 'whispered_leverage'
+  | 'hearth_camaraderie';
 
 export interface StoryletRecord {
   id: string;
@@ -1355,10 +1356,11 @@ interface StoryletCandidate {
  */
 export function stepStoryletDirector(
   state: GameState,
-  options?: { maxPerSeason?: number; minScore?: number }
+  options?: { maxPerSeason?: number; minScore?: number; minCooldownDays?: number }
 ): StoryletDirectorResult {
   const maxPerSeason = Math.max(1, Math.min(3, Math.round(options?.maxPerSeason ?? 2)));
   const minScore = options?.minScore ?? 45;
+  const minCooldownDays = Math.max(0, Math.round(options?.minCooldownDays ?? 0));
   const seasonKey = `${state.year}:${state.season}`;
   const stories = getLivingStoriesState(state);
   if (!Array.isArray(stories.firedStorylets)) stories.firedStorylets = [];
@@ -1377,9 +1379,24 @@ export function stepStoryletDirector(
     };
   }
 
-  const actors = state.pawns.filter(
-    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && !p.mentalBreakType
-  );
+  if (minCooldownDays > 0 && stories.firedStorylets.length > 0) {
+    const lastFired = stories.firedStorylets[stories.firedStorylets.length - 1];
+    if (lastFired && state.day - lastFired.day < minCooldownDays) {
+      return {
+        fired: false,
+        reason: 'global_cooldown_active',
+        seasonKey,
+        seasonCount,
+        maxPerSeason,
+      };
+    }
+  }
+
+  const actors = state.pawns
+    .filter(
+      (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && !p.mentalBreakType
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
   if (actors.length < 2) {
     return {
       fired: false,
@@ -1399,6 +1416,22 @@ export function stepStoryletDirector(
       return state.day - rec.day < 8;
     });
   };
+
+  const legacySecrets = (
+    state as GameState & {
+      societyLegacy16?: {
+        secrets?: Array<{
+          id: string;
+          subjectId: string;
+          kind: string;
+          summary: string;
+          severity: number;
+          holderIds: string[];
+          revealedPublicly?: boolean;
+        }>;
+      };
+    }
+  ).societyLegacy16?.secrets ?? [];
 
   const candidates: StoryletCandidate[] = [];
 
@@ -1589,6 +1622,77 @@ export function stepStoryletDirector(
           },
         });
       }
+
+      // 6. Whispered Leverage (Strictly eyewitness-held unrevealed secret between witness & subject)
+      const witnessedSec = legacySecrets.find(
+        (sec) =>
+          !sec.revealedPublicly &&
+          ((sec.subjectId === b.id && sec.holderIds.includes(a.id)) ||
+            (sec.subjectId === a.id && sec.holderIds.includes(b.id)))
+      );
+      if (witnessedSec && !wasFiredRecently('whispered_leverage', a.id, b.id)) {
+        const holder = witnessedSec.subjectId === b.id ? a : b;
+        const subject = witnessedSec.subjectId === b.id ? b : a;
+        const score = 53 + Math.min(20, Math.round(witnessedSec.severity * 0.25));
+        candidates.push({
+          templateId: 'whispered_leverage',
+          title: `Whispered Leverage: ${holder.name} & ${subject.name}`,
+          vignette: `${holder.name} exchanged a knowing glance with ${subject.name} across the hearth — both aware that ${witnessedSec.kind.replace(/_/g, ' ')} has not been forgotten.`,
+          actorA: holder,
+          actorB: subject,
+          bondArchetype: bond.archetype,
+          score,
+          apply: () => {
+            adjustRelation(state, subject.id, holder.id, -4, false);
+            if (holder.psych) holder.psych.focus = Math.min(100, holder.psych.focus + 6);
+            addPawnMemory(state, subject, {
+              kind: 'chat',
+              otherId: holder.id,
+              otherName: holder.name,
+              moodDelta: -3,
+              opinionDelta: 0,
+              summary: `Felt the quiet weight of ${holder.name} knowing my secret (${witnessedSec.kind.replace(/_/g, ' ')}).`,
+            });
+            setSpeechBubble(holder, '🤫', state.gameTime, 4.2, 'Between us.');
+            return `Witness leverage felt (-4 Subject Opinion, +6 Witness Focus)`;
+          },
+        });
+      }
+
+      // 7. Hearth Camaraderie (Friends bond spark during ordinary Days 3-14 camp life)
+      if (
+        bond.archetype === 'friends' &&
+        bond.level >= 1 &&
+        bond.opinion >= 28 &&
+        !wasFiredRecently('hearth_camaraderie', a.id, b.id)
+      ) {
+        const score = 48 + bond.level * 8 + Math.max(0, (va.sociability + vb.sociability) * 0.1);
+        candidates.push({
+          templateId: 'hearth_camaraderie',
+          title: `Hearthside Toast: ${a.name} & ${b.name}`,
+          vignette: `${a.name} and ${b.name} lingered after shift over warm mugs, trading stories from before the crash and laughing away the frontier chill.`,
+          actorA: a,
+          actorB: b,
+          bondArchetype: 'friends',
+          score,
+          apply: () => {
+            adjustRelation(state, a.id, b.id, 6, true);
+            if (a.psych) a.psych.stress = Math.max(0, a.psych.stress - 10);
+            if (b.psych) b.psych.stress = Math.max(0, b.psych.stress - 10);
+            addPawnMemory(state, a, {
+              kind: 'feast',
+              otherId: b.id,
+              otherName: b.name,
+              moodDelta: 6,
+              opinionDelta: 0,
+              summary: `Raised a quiet hearthside toast with ${b.name} during ${state.season}.`,
+            });
+            setSpeechBubble(a, '☕', state.gameTime, 4.5, 'To us.');
+            setSpeechBubble(b, '😄', state.gameTime, 4.5);
+            return '+6 Mutual Opinion, -10 Stress each';
+          },
+        });
+      }
     }
   }
 
@@ -1620,10 +1724,16 @@ export function stepStoryletDirector(
   };
 
   stories.firedStorylets.push(record);
-  if (stories.firedStorylets.length > 24) {
-    stories.firedStorylets.shift();
+  if (stories.firedStorylets.length > 6) {
+    stories.firedStorylets.splice(0, stories.firedStorylets.length - 6);
   }
   stories.storyletCountBySeason[seasonKey] = seasonCount + 1;
+  const seasonKeys = Object.keys(stories.storyletCountBySeason);
+  if (seasonKeys.length > 6) {
+    for (const oldKey of seasonKeys.slice(0, seasonKeys.length - 6)) {
+      delete stories.storyletCountBySeason[oldKey];
+    }
+  }
 
   emitLiving(state, {
     kind: 'effect',
