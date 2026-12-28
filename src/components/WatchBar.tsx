@@ -1,21 +1,26 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, Bot, Captions, ClipboardList, Crosshair, Focus, History, Pause, Play, Radio, ScanEye, Sparkles } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Captions, ClipboardList, Coffee, Crosshair, Focus, Gamepad2, Hammer, History, Pause, Play, Radio, ScanEye, Skull, Sparkles, Wine } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
+import { analyzeAllRooms } from '../game/ai/roomDynamics';
+import { getColonyIndex } from '../game/colonyIndex';
+import { getPendingMortalChoices, type MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
 import {
   prioritizeSingleMapEvent,
   selectOnMapSceneCue,
   type PrioritizedMapEvent,
   type SceneCueCandidate,
 } from '../game/platform/uxAndContent18';
+import { getStoryletDirectorSummary, type StoryletRecord } from '../game/story/storyletDirector18';
+import { BattleScalesBar, hasActiveRaidForBattleScales } from './BattleScalesBar';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { phoneLink, type PhoneDecisionTrace } from './PhoneBrain';
 import { WatchPanels, type Panel } from './WatchPanels';
 import { WatchDirector, visibleScenes, crewHere, present, eventClock, watchActivity, watchObservation, watchTopic, type Scene } from './watchDirector';
 import './WatchBar.css';
-import type { GameState, Pawn } from '../game/types';
+import type { GameState, Pawn, StructureType } from '../game/types';
 import type { Point, Project } from '../game/ai/planTypes';
 import { focusProject } from '../game/ai/projects';
 import { isAtCamp, getPawnJourney } from '../game/character/journey';
@@ -153,6 +158,16 @@ export interface WatchCouncilTickerItem {
   followTarget: string | null;
 }
 
+export type WatchDistrictKind = 'workshop' | 'tavern' | 'cafe' | 'rec_hall';
+
+export interface WatchDistrictChip {
+  kind: WatchDistrictKind;
+  label: 'Workshop' | 'Tavern' | 'Cafe' | 'Rec Hall';
+  count: number;
+  indoors: boolean;
+  focusTarget: string | null;
+}
+
 export interface WatchBarViewModel {
   spotlight: WatchSpotlightItem | null;
   suppressedCalloutCount: number;
@@ -160,6 +175,9 @@ export interface WatchBarViewModel {
   crisisBannerActive: boolean;
   crisisBannerText: string | null;
   councilTicker: WatchCouncilTickerItem | null;
+  districts: WatchDistrictChip[];
+  pendingStorylet: StoryletRecord | null;
+  pendingMortalChoice: MortalChoiceRecord | null;
   calmVarietyUsed: boolean;
   repeatedTopicBlocked: boolean;
 }
@@ -442,6 +460,84 @@ function buildCouncilTicker(state: GameState): WatchCouncilTickerItem | null {
   };
 }
 
+const PRODUCTION_STATIONS: readonly StructureType[] = [
+  'forge',
+  'mill',
+  'sewing_table',
+  'herb_bench',
+];
+
+function firstLiveStructureTarget(state: GameState, types: readonly StructureType[]): { count: number; target: string | null } {
+  const idx = getColonyIndex(state);
+  let count = 0;
+  let target: string | null = null;
+  for (const st of types) {
+    const tiles = idx.structureTiles[st];
+    if (!tiles?.length) continue;
+    for (const tile of tiles) {
+      if (!tile.structure || tile.structure.hp <= 0 || tile.fire || tile.designation === 'deconstruct') continue;
+      count += 1;
+      if (!target) target = `place:${tile.x + 0.5},${tile.y + 0.5}`;
+    }
+  }
+  return { count, target };
+}
+
+export function buildWatchDistrictChips(state: GameState): WatchDistrictChip[] {
+  const rooms = analyzeAllRooms(state);
+  const chips: WatchDistrictChip[] = [];
+
+  const workshopRooms = rooms.filter((r) => r.dynamicFunction === 'production_hall');
+  const workshopTiles = firstLiveStructureTarget(state, PRODUCTION_STATIONS);
+  if (workshopRooms.length > 0 || workshopTiles.count > 0) {
+    chips.push({
+      kind: 'workshop',
+      label: 'Workshop',
+      count: Math.max(workshopRooms.length, workshopTiles.count),
+      indoors: workshopRooms.length > 0,
+      focusTarget: workshopTiles.target,
+    });
+  }
+
+  const tavernRooms = rooms.filter((r) => r.dynamicFunction === 'tavern');
+  const tavernTiles = firstLiveStructureTarget(state, ['tavern_bar']);
+  if (tavernRooms.length > 0 || tavernTiles.count > 0) {
+    chips.push({
+      kind: 'tavern',
+      label: 'Tavern',
+      count: Math.max(tavernRooms.length, tavernTiles.count),
+      indoors: tavernRooms.length > 0,
+      focusTarget: tavernTiles.target,
+    });
+  }
+
+  const cafeRooms = rooms.filter((r) => r.dynamicFunction === 'hearth_cafe');
+  const cafeTiles = firstLiveStructureTarget(state, ['hearth_cafe']);
+  if (cafeRooms.length > 0 || cafeTiles.count > 0) {
+    chips.push({
+      kind: 'cafe',
+      label: 'Cafe',
+      count: Math.max(cafeRooms.length, cafeTiles.count),
+      indoors: cafeRooms.length > 0,
+      focusTarget: cafeTiles.target,
+    });
+  }
+
+  const recRooms = rooms.filter((r) => r.dynamicFunction === 'entertainment_hall');
+  const recTiles = firstLiveStructureTarget(state, ['game_hall']);
+  if (recRooms.length > 0 || recTiles.count > 0) {
+    chips.push({
+      kind: 'rec_hall',
+      label: 'Rec Hall',
+      count: Math.max(recRooms.length, recTiles.count),
+      indoors: recRooms.length > 0,
+      focusTarget: recTiles.target,
+    });
+  }
+
+  return chips;
+}
+
 export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
   const mapEvent = prioritizeSingleMapEvent(state);
   const sceneDecision = selectOnMapSceneCue(state);
@@ -536,6 +632,13 @@ export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
     };
   }
 
+  const storyletSummary = getStoryletDirectorSummary(state);
+  const pendingStorylet =
+    storyletSummary.activeStorylet && storyletSummary.activeStorylet.status === 'pending'
+      ? storyletSummary.activeStorylet
+      : null;
+  const pendingMortalChoice = getPendingMortalChoices(state)[0] ?? null;
+
   return {
     spotlight,
     suppressedCalloutCount: suppressedCount,
@@ -543,6 +646,9 @@ export function buildWatchBarViewModel(state: GameState): WatchBarViewModel {
     crisisBannerActive,
     crisisBannerText,
     councilTicker: buildCouncilTicker(state),
+    districts: buildWatchDistrictChips(state),
+    pendingStorylet,
+    pendingMortalChoice,
     calmVarietyUsed: sceneDecision.calmVarietyUsed,
     repeatedTopicBlocked: sceneDecision.repeatedTopicBlocked,
   };
@@ -554,6 +660,8 @@ interface WatchBarProps {
   onFollow: (id: string | null) => void;
   onExit: () => void;
   onStories?: () => void;
+  onOpenStorylet?: () => void;
+  onOpenMortalChoice?: () => void;
   onSpeed: (speed: 0 | 1 | 2 | 3 | 5) => void;
   onPlans: (target?: PlanTarget) => void;
   onBeginHandsFree: (keepAwake:boolean, tribute:boolean) => void;
@@ -588,7 +696,7 @@ function useScene(state: GameState) {
   return scene;
 }
 
-export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
+export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenStorylet, onOpenMortalChoice, onSpeed, onPlans, onTakeOver, onBeginHandsFree }: WatchBarProps) {
   const plan = watchProject(state);
   const scene = useScene(state);
   const [captions,setCaptions] = useState(()=>!silentCaptions.has(state));
@@ -706,9 +814,12 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
   const limit = state.resources.meal < 1 && state.resources.raw_food < 1;
   const spotlightBucket = Math.floor(state.gameTime / 4);
   const phoneTraceKey = phoneLink(state)?.trace?.plan ?? phoneLink(state)?.trace?.job ?? '';
+  const activeStoryletId = state.storyletDirector18?.activeStorylet?.id ?? '';
+  const activeMortalId =
+    state.tacticalMedicine17?.mortalChoices?.find((m) => m.status === 'pending')?.id ?? '';
   const viewModel = useMemo(
     () => buildWatchBarViewModel(state),
-    // Refresh immediately on crises, events, or council decisions; rotate calm cues cleanly on 4s cadence
+    // Refresh immediately on crises, events, storylets, or council decisions; rotate calm cues cleanly on 4s cadence
     [
       state,
       state.day,
@@ -721,10 +832,17 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
       state.living?.serial,
       limit,
       phoneTraceKey,
+      activeStoryletId,
+      activeMortalId,
     ]
   );
   const spotlight = viewModel.spotlight;
   const councilTicker = viewModel.councilTicker;
+  const districts = viewModel.districts;
+  const pendingStorylet = viewModel.pendingStorylet;
+  const pendingMortalChoice = viewModel.pendingMortalChoice;
+  const showRaidScales = hasActiveRaidForBattleScales(state);
+  const showPulseStrip = districts.length > 0 || Boolean(pendingStorylet) || Boolean(pendingMortalChoice);
   const spotlightTone =
     spotlight?.severity === 'danger'
       ? 'bg-[#351e19]/95 border-[#E56358]/65 text-[#FFE0DA]'
@@ -769,6 +887,9 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
       {([1,2,3,5] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
         onClick={()=>onSpeed(speed)} aria-label={'Set speed '+speed+'x'}>{speed}×</button>)}
     </div>
+    {showRaidScales && (
+      <BattleScalesBar state={state} compact className="mt-1.5" />
+    )}
     {spotlight && (
       <button
         type="button"
@@ -801,6 +922,60 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onSpeed, 
           <Crosshair size={14} aria-hidden />
         </span>
       </button>
+    )}
+    {showPulseStrip && (
+      <div
+        data-testid="watch-district-pulse"
+        className="mt-1.5 w-[min(100%,440px)] pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
+      >
+        {pendingMortalChoice && (
+          <button
+            type="button"
+            data-testid="watch-mortal-pill"
+            onClick={() => onOpenMortalChoice?.()}
+            aria-label={`Mortal Choice awaiting for ${pendingMortalChoice.pawnName}`}
+            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#3A1718]/95 border border-[#E56358]/75 text-[#FFB4AC] text-xs font-extrabold shadow-md flex items-center gap-1.5 transition hover:bg-[#491D1F]"
+          >
+            <Skull size={14} className="shrink-0" />
+            <span>Mortal Choice · {pendingMortalChoice.pawnName}</span>
+          </button>
+        )}
+        {pendingStorylet && (
+          <button
+            type="button"
+            data-testid="watch-storylet-pill"
+            onClick={() => onOpenStorylet?.()}
+            aria-label={`Storylet awaiting decision: ${pendingStorylet.title}`}
+            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
+          >
+            <BookOpen size={14} className="shrink-0" />
+            <span className="max-w-[160px] truncate">{pendingStorylet.title}</span>
+          </button>
+        )}
+        {districts.map((d) => (
+          <button
+            key={d.kind}
+            type="button"
+            data-testid={`watch-district-${d.kind}`}
+            onClick={() => {
+              if (d.focusTarget) onFollow(d.focusTarget);
+            }}
+            aria-label={`Focus ${d.label} district`}
+            className="shrink-0 min-h-[44px] px-2.5 rounded-full bg-[#15242B]/92 border border-[#65B5CE]/40 text-[#DCECF0] text-[11px] font-semibold shadow-sm flex items-center gap-1 transition hover:border-[#E8AD55]/60"
+          >
+            {d.kind === 'workshop' ? (
+              <Hammer size={13} className="text-[#E8AD55] shrink-0" />
+            ) : d.kind === 'tavern' ? (
+              <Wine size={13} className="text-[#F1A543] shrink-0" />
+            ) : d.kind === 'cafe' ? (
+              <Coffee size={13} className="text-[#9CE3B2] shrink-0" />
+            ) : (
+              <Gamepad2 size={13} className="text-[#98DBEC] shrink-0" />
+            )}
+            <span>{d.label}</span>
+          </button>
+        ))}
+      </div>
     )}
     <div className="rw-lower">
       {resumeLabel && <button className="rw-bar rw-resume" onClick={()=>onFollow('director')}>

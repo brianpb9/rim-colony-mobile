@@ -404,12 +404,20 @@ export function getAutoSupplyQuotas(s:GameState):AutoSupplyQuota[] {
   const toolsStock=Math.floor(q.tools)+countInTransitGoods(s,'tools')+countQueuedWorkshopOutput(s,'tools');
   const picksStock=Math.floor(q.picks)+countInTransitGoods(s,'picks')+countQueuedWorkshopOutput(s,'picks');
 
+  const rawSurplus=s.resources.raw_food>=36;
+  const flourTarget=rawSurplus ? Math.max(6,heads*3) : Math.max(4,heads*2);
+  const flourResume=rawSurplus ? Math.max(3,heads) : 2;
+  const breadTarget=rawSurplus ? Math.min(40,Math.max(12,heads*9)) : Math.max(8,heads*3);
+  const breadResume=rawSurplus ? Math.min(30,Math.max(8,heads*6)) : Math.max(4,heads*2);
+  const biscuitTarget=rawSurplus ? Math.min(45,Math.max(14,heads*10)) : Math.max(10,heads*3);
+  const biscuitResume=rawSurplus ? Math.min(34,Math.max(10,heads*7)) : Math.max(4,heads*2);
+
   return [
     build('tools','Carpenter tools','forge',builders*10,4,toolsStock,25,20),
     build('picks','Tempered picks','forge',miners*24,8,picksStock,25,25),
-    build('flour','Milled flour','mill',Math.max(4,heads*2),2,flourStock,15,0),
-    build('bread','Hearth bread','mill',Math.max(8,heads*3),Math.max(4,heads*2),mealStock,20,0),
-    build('biscuits','Travel biscuits','mill',Math.max(10,heads*3),Math.max(4,heads*2),mealStock,15,0),
+    build('flour','Milled flour','mill',flourTarget,flourResume,flourStock,15,0),
+    build('bread','Hearth bread','mill',breadTarget,breadResume,mealStock,20,0),
+    build('biscuits','Travel biscuits','mill',biscuitTarget,biscuitResume,mealStock,15,0),
     build('dressing','Boiled dressings','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
     build('tincture','Herbal tincture','herb_bench',Math.max(4,heads),Math.max(2,Math.floor(heads/2)),medStock,20,0),
     build('weapons','Fitted colony weapons','forge',Math.max(wCov.adults,1),Math.max(0,wCov.adults-1),wCov.armedOrPending,25,25),
@@ -433,7 +441,7 @@ function chooseAutoWeapon(s:GameState,woodSpare:number,steelSpare:number):Weapon
 function milestoneStagingPending(s:GameState):boolean {
   const idx=getColonyIndex(s), n=idx.structureCounts;
   if(!s.research.unlocked.electricity || !n.solar_panel || !n.battery)return false;
-  if(!s.milestones?.irrigator?.done && idx.growTiles.filter(t=>!t.zonePolicy).length>=4)return true;
+  if(s.research.unlocked.irrigation && !s.milestones?.irrigator?.done && idx.growTiles.filter(t=>!t.zonePolicy).length>=4)return true;
   if(s.research.unlocked.starship && !s.milestones?.ship_reactor?.done)return true;
   return false;
 }

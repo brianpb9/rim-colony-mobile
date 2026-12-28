@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   acceptLiveAdviceResult,
+  adviserContext,
   planningBrief,
   adoptFocusResult,
+  civDirectiveLabel,
   focusLabel,
   adviceHold,
   briefFor,
@@ -11,6 +13,7 @@ import {
   clearCouncilFeed,
   estimateCouncilCallCost,
   estimateSingleCallTokens,
+  getCivDirectives,
   getCouncilFeed,
   isCallLimitReached,
   normalizeCouncilCallLimit,
@@ -25,9 +28,10 @@ import {
   type AdviceOutcome,
   type CouncilCallLimit,
   type CouncilProviderId,
+  type LeaderCivDirectives,
 } from '../game/ai/adviser';
 import { handsFreeActive } from '../game/ai/living';
-import { requestPhoneOpenAI, requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
+import { requestPhoneAdvice, testPhoneOpenAI, validPhoneModel } from '../game/ai/phoneOpenAI';
 import type { GameState } from '../game/types';
 
 type Kind='API'|'ChatGPT';
@@ -42,6 +46,8 @@ export type PhoneDecisionTrace={
   actorId?:string;
   plan?:string;
   blocker?:string;
+  directives?:LeaderCivDirectives;
+  strategicNote?:string;
 };
 type Model={slug:string;display_name:string};
 type Link={
@@ -412,6 +418,7 @@ export function tickPhone(s:GameState){
   }
   const req=x.pending=new AbortController();
   const crewRows=strategy?.profiles??crewFor(s,brief);
+  const civContext=adviserContext(s);
   const body={...brief,model:x.leader,...(strategy?{planning:true}:{}),
     ...(x.crew==='local'?{}:{members:x.crew,crewOptions:crewRows})};
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
@@ -422,12 +429,10 @@ export function tickPhone(s:GameState){
   const timer=setTimeout(()=>req.abort(),60000);
   const request=x.kind==='ChatGPT'
     ? requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve)
-    : x.provider==='openai'
-      ? requestPhoneOpenAI(x.key,body,req.signal,reserve)
-      : requestProviderCouncil({
-          provider:x.provider,endpoint:x.endpoint,key:x.key,
-          leaderModel:x.leader,crewModel:x.crew,planning:Boolean(strategy),
-        },brief,x.crew==='local'?undefined:crewRows,req.signal,reserve);
+    : requestProviderCouncil({
+        provider:x.provider,endpoint:x.endpoint,key:x.key,
+        leaderModel:x.leader,crewModel:x.crew,planning:Boolean(strategy),civContext,
+      },brief,x.crew==='local'?undefined:crewRows,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
     x.transientFailures=0;
@@ -436,6 +441,7 @@ export function tickPhone(s:GameState){
     const crewModel=a.worker!==undefined?body.members!:'Local AI';
     const leaderTokens='leaderTokens' in a&&typeof a.leaderTokens==='number'?a.leaderTokens:estimateSingleCallTokens('leader',brief.options.length);
     const crewTokens='crewTokens' in a&&typeof a.crewTokens==='number'?a.crewTokens:(a.worker!==undefined?estimateSingleCallTokens('crew',crewRows?.[a.choice]?.length??2):0);
+    const directives:LeaderCivDirectives|undefined='directives' in a?(a as {directives?:LeaderCivDirectives}).directives:undefined;
     const meta={
       provider:x.provider,
       leaderModel:body.model,
@@ -444,6 +450,7 @@ export function tickPhone(s:GameState){
       crewTokens,
       crewReason:a.workerReason,
       crewFallback:Boolean(a.memberFailed),
+      directives,
       secrets:x.key?[x.key]:undefined,
     };
     const outcome:AdviceOutcome=!active()
@@ -463,7 +470,9 @@ export function tickPhone(s:GameState){
     if(outcome.ok){
       x.result='Leader · '+body.model+' chose '+job+'. Crew · '+crewModel+' · '+outcome.actor+'.';
       x.trace={mode,job:outcome.job,provider:x.provider,leaderModel:body.model,crewModel,accepted:true,
-        actor:outcome.actor,actorId:outcome.actorId,plan:outcome.plan};
+        actor:outcome.actor,actorId:outcome.actorId,plan:outcome.plan,
+        ...(directives?{directives}:{}),
+        ...(directives?.strategic_note?{strategicNote:directives.strategic_note}:{})};
       x.message=a.reason+(a.workerReason?' '+a.workerReason:
         a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':'');
     }else{
@@ -517,12 +526,12 @@ function ModelControls({kind,leaderModels,crewModels,leader,crew,chooseLeader,ch
   const leaderNames=leaderModels.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
   const crewNames=crewModels.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>);
   return <>
-    <label className="block">Leader Model · selects colony job or priority
+    <label className="block">Leader Model · multi-day districts, quotas &amp; strategy
       <select className={field} aria-label={kind+' leader model'} value={leader} onChange={e=>chooseLeader(e.target.value)}>
         {!leader&&<option value="" disabled>Choose leader model</option>}{leaderNames}
       </select>
     </label>
-    <label className="block">Crew Model · selects qualified worker
+    <label className="block">Crew Model · tactical shift voice &amp; worker pick
       <select className={field} aria-label={kind+' crew model'} value={crew} onChange={e=>chooseCrew(e.target.value)}>
         {!crew&&<option value="" disabled>Choose crew model</option>}
         <option value="local">Local AI (0 extra calls)</option>{crewNames}
@@ -537,6 +546,10 @@ function CouncilFeedLog({s,update}:{s:GameState;update:()=>void}){
     status==='applied'?'bg-emerald-900/70 text-emerald-200 border-emerald-500/40':
     status==='rejected'?'bg-amber-900/70 text-amber-200 border-amber-500/40':
     'bg-slate-800/80 text-slate-200 border-slate-500/40';
+  const roleBadge=(role:'leader'|'crew')=>
+    role==='leader'
+      ? 'bg-amber-950/80 text-[#f7c36e] border-amber-500/40'
+      : 'bg-cyan-950/80 text-[#b6e9d6] border-cyan-500/40';
   return <details data-testid="council-feed" className={box}>
     <summary className="cursor-pointer min-h-11 py-2 font-bold text-[#f7c36e] flex items-center justify-between gap-2">
       <span>Live Council Decisions</span>
@@ -544,16 +557,20 @@ function CouncilFeedLog({s,update}:{s:GameState;update:()=>void}){
     </summary>
     <div className="space-y-2 pt-1">
       {!feed.length
-        ? <p className="text-xs text-[#bfcdcd]">No council decisions recorded yet. Enable an adviser to watch Leader and Crew proposals validated live against local colony safety rules.</p>
+        ? <p className="text-xs text-[#bfcdcd]">No council decisions recorded yet. Enable an adviser to watch Leader strategy and Crew shift proposals validated live against local colony safety rules.</p>
         : <>
           <ul className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
             {feed.slice().reverse().map(entry=><li key={entry.id} className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-1">
-                <span className="font-bold text-[#e5f3f2] uppercase tracking-wide">{entry.role} · {entry.provider}</span>
+                <span className={'px-1.5 py-0.5 rounded border text-[11px] font-bold uppercase tracking-wide '+roleBadge(entry.role)}>
+                  {entry.role==='leader'?'Leader · Strategy':'Crew · Tactics'} · {entry.provider}
+                </span>
                 <span className={'px-1.5 py-0.5 rounded border text-[11px] font-semibold uppercase '+badge(entry.status)}>{entry.status}</span>
               </div>
               <p className="text-[#c9e6df] break-words"><strong>{entry.proposal}</strong> · {entry.model} · ~{entry.estTokens} tok</p>
               <p className="text-[#bfcdcd] break-words">{entry.reason}</p>
+              {entry.directiveSummary&&<p className="text-[#f6c987] break-words font-semibold">Directives · {entry.directiveSummary}</p>}
+              {entry.strategicNote&&<p className="text-[#b6e9d6] break-words italic">Council note · {entry.strategicNote}</p>}
             </li>)}
           </ul>
           <button type="button" className={btn+'rim-btn-steel text-xs'} onClick={()=>{clearCouncilFeed(s);update()}}>Clear decision log</button>
@@ -911,6 +928,24 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     : cost.estMaxSessionUsd===null
       ? `Est. ${formatUsd(cost.estUsdPerDecision)}/decision · pay-per-decision (no session cap)`
       : `Est. ${formatUsd(cost.estUsdPerDecision)}/decision · max ${formatUsd(cost.estMaxSessionUsd)}/session`;
+  const civSnap=adviserContext(s);
+  const activeCiv=getCivDirectives(s);
+  const civLabel=civDirectiveLabel(s);
+  const stationTotal=civSnap.districts.productionStations.forge+civSnap.districts.productionStations.mill+
+    civSnap.districts.productionStations.loom+civSnap.districts.productionStations.sewing_table+
+    civSnap.districts.productionStations.herb_bench;
+  const venueTotal=civSnap.districts.socialVenues.tavern_bar+civSnap.districts.socialVenues.hearth_cafe+
+    civSnap.districts.socialVenues.game_hall;
+  const stickyStateText=savedProfile
+    ? savedProfile.autoReconnect
+      ? 'Saved on this device · Auto-resumes with Autopilot'
+      : 'Saved on this device · Paused until reconnected'
+    : 'Session only · Clears on reload';
+  const callCounterText=link
+    ? link.callLimit==='unlimited'
+      ? `${link.used} / Unlimited`
+      : `${link.used} / ${link.callLimit}`
+    : '';
   const rememberToggle=(
     <label data-testid="remember-key-toggle" className="flex items-start gap-2 rounded-lg bg-[#101c20] border border-white/10 p-2 min-h-11 cursor-pointer">
       <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[#f7c36e]" checked={rememberOnDevice}
@@ -929,7 +964,12 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     </div>}
     {warning&&<p role="alert" className="text-amber-200">{warning}</p>}
     {closing?<p role="status">Signing out of ChatGPT…</p>:link?<div className={box}>
-      <b className="text-[#f6c987]">{link.label?'ChatGPT · '+link.label:PROVIDER_PRESETS[link.provider].label+' · Hybrid Council'}</b>
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <b className="text-[#f6c987]">{link.label?'ChatGPT · '+link.label:PROVIDER_PRESETS[link.provider].label+' · Hybrid Council'}</b>
+        {link.kind==='API'&&<span data-testid="sticky-status-badge" className="rounded-md bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 text-[11px] font-semibold text-emerald-200">
+          {stickyStateText}
+        </span>}
+      </div>
       {Number.isFinite(link.next)&&!limitReached?<><ModelControls kind={link.kind}
           leaderModels={link.models} crewModels={link.crewModels??link.models}
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
@@ -937,17 +977,29 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
         {link.kind==='API'&&rememberToggle}
         <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. Choosing Local AI for Crew saves calls and tokens.</p>
       </>:<p>Disconnect to set up a new session.</p>}
-      <div data-testid="council-cost-readout" className="border-t border-white/15 pt-2 space-y-1">
-        <strong className="text-[#b6e9d6]">
-          {link.used===0
-            ? 'No AI calls sent yet'
-            : link.callLimit==='unlimited'
-              ? `${link.used} AI calls used · Unlimited`
-              : `${link.used} of ${link.callLimit} AI calls used`}
-        </strong>
+      <div data-testid="council-cost-readout" className="border-t border-white/15 pt-2 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong className="text-[#b6e9d6]">
+            {link.used===0
+              ? 'No AI calls sent yet'
+              : link.callLimit==='unlimited'
+                ? `${link.used} AI calls used · Unlimited`
+                : `${link.used} of ${link.callLimit} AI calls used`}
+          </strong>
+          <span data-testid="council-call-counter" className="rounded-md bg-[#101c20] border border-white/15 px-2 py-0.5 text-xs font-bold text-[#f7c36e]">
+            {callCounterText}
+          </span>
+        </div>
         <p className="text-xs text-[#cfddde]">
           {link.callLimit==='unlimited'?'No session cap':`${Math.max(0,link.callLimit-link.used)} calls left this session`} · ~{cost.estTokensPerDecision} tok/decision · {maxCostSummary}
         </p>
+        <div data-testid="civ-director-banner" className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs space-y-1">
+          <p className="text-[#b6e9d6] font-semibold">
+            Civilization Brief · {stationTotal} stations · {venueTotal} venues · {civSnap.districts.thermal.coldCellars} cellars · Stress {civSnap.society.topStressed.stress}/400 · {civSnap.economy.forgedHeirlooms} heirlooms
+          </p>
+          {civLabel&&<p className="text-[#f6c987] break-words">Active Directives · {civLabel}</p>}
+          {activeCiv?.strategicNote&&<p className="text-[#d6e7e5] break-words italic">Leader Rationale · {activeCiv.strategicNote}</p>}
+        </div>
         {link.result&&<p className="break-words" data-testid="shift-result"><strong>Last decision</strong><br/>{link.result}</p>}
         {focusLabel(s)&&<p className="text-[#b6e9d6]">{focusLabel(s)}</p>}
         {link.pending?<p>Asking your models…</p>:link.used>0&&!limitReached&&seconds>3&&<p>Next check in {Math.floor(seconds/60)}m {seconds%60}s</p>}
@@ -970,8 +1022,8 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
         <p>{budgetSummary} · {cost.callsPerDecision} call{cost.callsPerDecision>1?'s':''}/decision · ~{cost.estTokensPerDecision} tokens</p>
         <p>{maxCostSummary}</p>
       </div>
-      <p className="text-[#bfcdcd]">The leader compares safe jobs or sets a work priority for up to three game days. Crew chooses a qualified resident when there is a choice. Local AI handles emergencies and carries out the work.</p>
-      <p className="text-xs">{callLimit==='unlimited'?'Unlimited calls enabled for this session.':'Up to '+callLimit+' calls this session.'} One for the leader and one if crew has a choice. Sends stock totals, job options and anonymous worker scores only.</p>
+      <p className="text-[#bfcdcd]">Leader directs multi-day districts, auto-supply quotas, and crew morale plans. Crew gives tactical shift advice and picks a qualified resident. Local AI handles emergencies and carries out every real-cost action.</p>
+      <p className="text-xs">{callLimit==='unlimited'?'Unlimited calls enabled for this session.':'Up to '+callLimit+' calls this session.'} One for the leader and one if crew has a choice. Sends anonymous colony telemetry and worker scores only.</p>
       <p>{kind==='API'?preset.billingNote:'Uses your ChatGPT plan allowance.'} Replaces any current shift plan.</p>
       {!enabled&&<p className="text-amber-200">Turn on Autopilot before enabling advice.</p>}
       <button type="button" disabled={!enabled||!leader||!crew||account?.used===PHONE_SESSION_LIMIT} className={btn+'rim-btn-brass'} onClick={start}>Enable {kind} adviser</button>
@@ -998,8 +1050,11 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
         <strong className="text-[#f7c36e]">Hybrid Council API / Bridge</strong>
         <p>Connect OpenAI, Google Gemini, Anthropic, or a Local / Subscription Bridge on this phone or tablet. Local AI always validates every proposal and handles emergencies first.</p>
         {!show&&savedProfile&&<div data-testid="saved-device-profile" className="rounded-lg bg-[#101c20] border border-[#42555c] p-2.5 space-y-2 text-xs">
-          <p className="text-[#b6e9d6] font-semibold">
-            Saved on this device · {PROVIDER_PRESETS[savedProfile.provider].label} · {savedProfile.leader}
+          <p data-testid="sticky-status-badge" className="text-[#b6e9d6] font-semibold">
+            {stickyStateText}
+          </p>
+          <p className="text-[#f6c987]">
+            {PROVIDER_PRESETS[savedProfile.provider].label} · Leader: {savedProfile.leader} · Budget: {savedProfile.callLimit==='unlimited'?'0 / Unlimited':'0 / '+savedProfile.callLimit}
           </p>
           <p className="text-[#bfcdcd]">
             {savedProfile.autoReconnect

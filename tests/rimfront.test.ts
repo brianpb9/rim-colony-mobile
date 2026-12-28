@@ -97,6 +97,10 @@ import { runDepthCombatMed18Tests } from './depthCombatMed18.test';
 import { runDepthWorldLegacy18Tests } from './depthWorldLegacy18.test';
 import { runDepthThermoStorylet18Tests } from './depthThermoStorylet18.test';
 import { runDepthDistrictEntertainment18Tests } from './depthDistrictEntertainment18.test';
+import { runWave9Day14CivTests } from './wave9Day14Civ.test';
+import { runWave9LlmCivDirectorTests } from './wave9LlmCivDirector.test';
+import { runWave9StoryletBattleUiTests } from './wave9StoryletBattleUi.test';
+import { runWave9HardBiomeDefenseTests } from './wave9HardBiomeDefense.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5774,6 +5778,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 145 (Depth World & Meta-Legacy 1.8.0 — Kenshi histfigs, Clanfolk Inn, Favors/Demands, Sine Wave & Vault)',fn:async()=>{const r=await runDepthWorldLegacy18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 146 (Depth Thermo & Storylets 1.8.0 — live per-room thermo, <5°C Cold Cellars, room synergy & Storylet Director)',fn:async()=>{const r=await runDepthThermoStorylet18Tests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 147 (District Architect, Tavern, Cafe & Entertainment 1.8.0 — spacious halls, Production Hall & social venues)',fn:async()=>{const r=runDepthDistrictEntertainment18Tests();assertEqual(r.failed,0,'Suite 147 must have 0 failed checks');currentSuiteAssertions+=r.passed;return `${r.passed} district/tavern/cafe/entertainment checks passed`}},
+  {name:'Suite 148 (Wave 9 Day 14 Civilization Expansion — visible Tavern/Cafe/Game Hall, Production Hall & surplus cooking)',fn:async()=>{const r=await runWave9Day14CivTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 149 (Wave 9 LLM Civilization Director — rich district/quota/stress telemetry & safe Leader/Crew directives)',fn:async()=>{const r=await runWave9LlmCivDirectorTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 150 (Wave 9 Storylet, Mortal Choice & Battle Scales UI — CK3 stress preview pills, zero-nag & WatchBar districts)',fn:async()=>{const r=await runWave9StoryletBattleUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 151 (Wave 9 Hard-Biome Autonomous Defense — turret-arc rally, Lost Tribe readiness & crossfire-safe triage)',fn:async()=>{const r=await runWave9HardBiomeDefenseTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

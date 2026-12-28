@@ -2,6 +2,7 @@ import { fieldMandate, fieldOutlook } from './fieldExpansion';
 import { cropOf, crops, foodPlot } from '../fieldCrops';
 import { releaseQuarry } from './quarry';
 import {
+  civilizationWoodDemand,
   neighborhoodDemand,
   preferPlotTimber,
   stepSettlementExpansion,
@@ -323,7 +324,7 @@ function woodTarget(s: GameState) {
   // A zero target explicitly disables routine restocking.
   const tundraFloor = s.biome === 'tundra' && handsFreeActive(s) && policy.woodTarget > 0 ? 100 : 0;
   return handsFreeActive(s) && policy.woodTarget > 0 ?
-    Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s), tundraFloor) : policy.woodTarget;
+    Math.max(policy.woodTarget, policy.reserve, neighborhoodDemand(s), civilizationWoodDemand(s), tundraFloor) : policy.woodTarget;
 }
 
 function mayPrepare(s:GameState) {
@@ -1681,7 +1682,9 @@ export function assessColonyDistrictSurplus(s: GameState): ColonyDistrictSurplus
   }
   if (needsStoneFortification) recommendedDistricts.push('stone_fortification');
 
-  const hasSurplus = (s.resources.wood >= 120 || s.resources.stone >= 50) && recommendedDistricts.length > 0;
+  const hasSurplus =
+    (s.resources.wood >= 120 || s.resources.stone >= 50 || (s.day >= 4 && s.resources.wood >= woodReserve + 28)) &&
+    recommendedDistricts.length > 0;
   const summary = hasSurplus
     ? `Surplus ready (${woodSurplus}w/${steelSurplus}s/${stoneSurplus}st above reserve): invest in ${recommendedDistricts.join(', ')}.`
     : 'Colony districts match current material reserves.';

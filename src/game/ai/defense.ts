@@ -1,9 +1,9 @@
 import { emitLiving, handsFreeActive } from './living';
 import { decisionBlocks } from './handsFree';
 import { isAtCamp } from '../character/journey';
-import { isTileEnclosed } from '../colonyIndex';
+import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { WEAPONS } from '../constants';
-import { addAlert, computeCoverBonus, equipColonistWeapon, hasLineOfSight, spottingBonus, useFieldMedkit } from '../engine';
+import { addAlert, computeCoverBonus, equipColonistWeapon, getColonyPower, hasLineOfSight, spottingBonus, useFieldMedkit } from '../engine';
 import { isTileWalkable } from '../pathfinding';
 import type { GameState, Pawn } from '../types';
 import type {} from '../autoEquip';
@@ -42,7 +42,7 @@ export type Defense = {
   result?: string;
   alarm?: string;
   loan?: {id:string; previous:Pawn['weapon']};
-  rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'|'smg'|'bow'}[];
+  rifles?: {id:string; previous:Pawn['weapon']; issued:'rifle'|'charge_rifle'|'smg'|'pistol'|'bow'}[];
   commanderStance?: CommanderStance;
   battleBalance?: number;
 };
@@ -117,15 +117,32 @@ function issueRifles(s:GameState,d:Defense,fresh:Pawn[]) {
   for(const issued of ['charge_rifle','rifle','smg','bow'] as const){
     const available=(s.weaponStash?.[issued]??0)-(d.rifles??[]).filter(r=>r.previous===issued).length;
     if(available<1)continue;
-    const meleeOnly = issued==='smg' || issued==='bow';
     const team=fresh.filter(p=>(p.age??18)>=18 &&
-      (meleeOnly ? WEAPONS[p.weapon].melee : (WEAPONS[p.weapon].range<12 || (issued==='charge_rifle'&&p.weapon==='rifle'))) &&
+      (issued==='bow'
+        ? WEAPONS[p.weapon].melee
+        : issued==='smg'
+          ? (WEAPONS[p.weapon].melee || p.weapon==='bow')
+          : (WEAPONS[p.weapon].range<12 || (issued==='charge_rifle'&&p.weapon==='rifle'))) &&
       d.loan?.id!==p.id && !d.rifles?.some(l=>l.id===p.id))
       .sort((a,b)=>b.skills.shooting-a.skills.shooting || a.id.localeCompare(b.id));
     for(const c of team.slice(0,available)){
       const previous=c.weapon;
       if(equipColonistWeapon(s,c.id,issued,true))(d.rifles??=[]).push({id:c.id,previous,issued});
     }
+  }
+}
+
+function issueSurplusPistols(s:GameState,d:Defense,fresh:Pawn[]) {
+  if(!handsFreeActive(s) || !fresh.length)return;
+  const available=(s.weaponStash?.pistol??0)-(d.rifles??[]).filter(r=>r.previous==='pistol').length;
+  if(available<1)return;
+  const team=fresh.filter(p=>(p.age??18)>=18 &&
+    (WEAPONS[p.weapon].melee || p.weapon==='bow') &&
+    d.loan?.id!==p.id && !d.rifles?.some(l=>l.id===p.id))
+    .sort((a,b)=>b.skills.shooting-a.skills.shooting || a.id.localeCompare(b.id));
+  for(const c of team.slice(0,available)){
+    const previous=c.weapon;
+    if(equipColonistWeapon(s,c.id,'pistol',true))(d.rifles??=[]).push({id:c.id,previous,issued:'pistol'});
   }
 }
 
@@ -233,6 +250,18 @@ function isBodyBlocked(s: GameState, shooter: Pawn, target: Pawn, hostiles: Pawn
   return false;
 }
 
+function poweredTurrets(s: GameState) {
+  if (s.weather.type === 'solar_flare') return { turrets: [] as Point[], range: 9.5 };
+  const list = getColonyIndex(s).structureTiles.turret ?? [];
+  if (!list.length || !getColonyPower(s).powered) return { turrets: [] as Point[], range: 9.5 };
+  const range = s.research.unlocked.precision_turrets ? 12.5 : 9.5;
+  const turrets: Point[] = [];
+  for (const t of list) {
+    if (t.structure?.type === 'turret' && t.structure.hp > 0) turrets.push({ x: t.x + 0.5, y: t.y + 0.5 });
+  }
+  return { turrets, range };
+}
+
 // The player may focus a target manually. Automated defenders concentrate
 // fire only on opponents they can actually engage from their current tile.
 export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
@@ -244,6 +273,22 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
   const hf = handsFreeActive(s);
   const hostiles = hf ? s.pawns.filter(threat) : [];
   const allies = hf ? s.pawns.filter(a => a !== p && resident(a) && a.drafted && !a.downed && d.controlled.includes(a.id)) : [];
+  const turretTargets = new Set<string>();
+  if (hf && hostiles.length) {
+    const { turrets, range: tRange } = poweredTurrets(s);
+    for (const tur of turrets) {
+      let nearest: Pawn | null = null;
+      let bestD = tRange;
+      for (const h of hostiles) {
+        const td = distance(tur, h);
+        if (td < bestD && hasLineOfSight(s, tur.x, tur.y, h.x, h.y)) {
+          bestD = td;
+          nearest = h;
+        }
+      }
+      if (nearest) turretTargets.add(nearest.id);
+    }
+  }
   for (const h of hf ? hostiles : s.pawns) {
     if (!hf && !threat(h)) continue;
     const range = distance(p,h);
@@ -262,13 +307,16 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
       const targetCover = w.melee ? 0 : computeCoverBonus(s, h, p.x, p.y);
       const blocked = !weapon.melee && hostiles.length >= 2 && isBodyBlocked(s, p, h, hostiles);
       const dpsThreat = (w.damage / w.cooldown) * 0.16;
+      const rapidPressure = !w.melee && w.cooldown <= 0.65 && range <= 9 ? 1.8 : 0;
+      const turretFocus = turretTargets.has(h.id) ? 2.6 : 0;
       const closeThreat = w.melee
         ? (range <= 3.8 ? (4.8 - range) * 2.6 : range > 5 ? -2.2 : 0)
         : (range < 2.5 ? 4.5 : 0);
       const sniperBonus = h.raiderRole === 'sniper' && !w.melee ? 2.4 : 0;
       const armorBias = h.hasArmor ? -1.4 : 0.7;
-      score = finishBonus + (1 - h.hp / h.maxHp) * 5.5 + spot + Math.min(2, allyFocus) * 2.8 +
-        dpsThreat + closeThreat + sniperBonus + armorBias - targetCover * 4.5 - (blocked ? 8.5 : 0) - range * 0.08;
+      score = finishBonus + (1 - h.hp / h.maxHp) * 5.5 + spot + Math.min(3, allyFocus) * 2.8 +
+        dpsThreat + rapidPressure + turretFocus + closeThreat + sniperBonus + armorBias -
+        targetCover * 4.5 - (blocked ? 8.5 : 0) - range * 0.08;
     } else {
       score = (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
         w.damage/w.cooldown*.1 + (range<2 ? 5:0) - (w.melee && range>4 ? 2:0) - range*.04;
@@ -293,6 +341,17 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const weapon = WEAPONS[p.weapon];
   const hf = handsFreeActive(s);
   const tileId = (pos: Point) => Math.floor(pos.y) * s.width + Math.floor(pos.x);
+  const enemyCenter = enemies.length ? {
+    x: enemies.reduce((sum, h) => sum + h.x, 0) / enemies.length,
+    y: enemies.reduce((sum, h) => sum + h.y, 0) / enemies.length,
+  } : null;
+  let nearEnemy = enemies[0];
+  let nearEnemyDist = Infinity;
+  for (const h of enemies) {
+    const d = distance(p, h);
+    if (d < nearEnemyDist) { nearEnemyDist = d; nearEnemy = h; }
+  }
+  const { turrets, range: turretRange } = hf ? poweredTurrets(s) : { turrets: [] as Point[], range: 9.5 };
   const risk = (pos: Point) => {
     let exposed = 0, shot = false, near = Infinity, cover = 0;
     for (const h of enemies) {
@@ -306,13 +365,22 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       if (range <= enemyRange) exposed += 1 - shield;
       if (range <= enemyRange + 2) cover = Math.max(cover, shield);
     }
-    return {exposed, shot, near, cover};
+    const approachLos = Boolean(
+      shot || (nearEnemy && hasLineOfSight(s, pos.x, pos.y, nearEnemy.x, nearEnemy.y))
+    );
+    const approachCover = cover > 0
+      ? cover
+      : (!enemyCenter || !approachLos || isTileEnclosed(s, pos.x, pos.y))
+        ? 0
+        : computeCoverBonus(s, pos, enemyCenter.x, enemyCenter.y);
+    return {exposed, shot, near, cover, approachCover, approachLos};
   };
   const origin = risk(p);
   // Enemy rifles can outrange an isolated guard. When a teammate is already
   // taking fire, look for a short supporting lane instead of abandoning them.
   // A healthy guard can cross one covered line, never a crossfire.
   const squad = hf && enemies.length>=2 && !weapon.melee;
+  const heavyAssault = hf && enemies.length>=4 && !weapon.melee;
   const allies = s.pawns.filter(a=>a!==p && resident(a) && a.drafted && !a.downed && s.defense?.controlled.includes(a.id));
   const downedAllies = s.pawns.filter(a=>a!==p && resident(a) && a.downed);
   const hasHealthyAlly = allies.some(a => a.hp >= a.maxHp * .45);
@@ -324,7 +392,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       if (Math.floor(a.x)===px && Math.floor(a.y)===py) value -= 8;
       else if (d<1.4) value -= 1.8;
       else if (squad) {
-        value -= Math.max(0,d-3)*.58 + Math.max(0,d-5.5)*.85;
+        value -= Math.max(0,d-3)*(heavyAssault ? .72 : .58) + Math.max(0,d-5.5)*(heavyAssault ? 1.15 : .85);
       }
     }
     for(const da of downedAllies){
@@ -335,12 +403,35 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
     }
     return value;
   };
+  const turretBonus = (pos: Point) => {
+    if (!turrets.length || !enemyCenter) return 0;
+    let bestTurret = 0;
+    for (const tur of turrets) {
+      const dTur = distance(pos, tur);
+      if (dTur > turretRange - 1) continue;
+      // Favor fighting inside the turret's firing arc, ideally slightly behind or flanking
+      // the turret relative to the enemy approach so closing raiders walk into turret fire.
+      const turToEnemy = distance(tur, enemyCenter);
+      const posToEnemy = distance(pos, enemyCenter);
+      const behindArc = posToEnemy >= turToEnemy - 1.5 ? 1.4 : 0.4;
+      const distScore = dTur >= 1.5 && dTur <= Math.min(7.5, turretRange - 2) ? 3.2 : 1.8;
+      bestTurret = Math.max(bestTurret, distScore + behindArc);
+    }
+    return bestTurret;
+  };
+  const edgePenalty = (pos: Point) => {
+    if (!hf) return 0;
+    const border = Math.min(pos.x, pos.y, s.width - pos.x, s.height - pos.y);
+    if (border < 2.0) return -8.0;
+    if (border < 3.5) return -4.2;
+    return 0;
+  };
   const trapPenalty = (r: typeof origin, pos: Point) => {
-    if (r.near >= 16) return 0;
+    if (!hf && r.near >= 16) return 0;
     const close = r.near < 8;
     let pen = 0;
-    if (isTileEnclosed(s, pos.x, pos.y)) pen -= close ? 4.5 : 2.2;
-    if (openExits(s, Math.floor(pos.x), Math.floor(pos.y)) <= 1) pen -= close ? 3.5 : 1.6;
+    if (isTileEnclosed(s, pos.x, pos.y)) pen -= close ? 4.5 : 3.2;
+    if (r.near < 16 && openExits(s, Math.floor(pos.x), Math.floor(pos.y)) <= 1) pen -= close ? 3.5 : 1.6;
     return pen;
   };
   const support = pinned && !origin.shot && !weapon.melee && p.hp >= p.maxHp * .32;
@@ -348,6 +439,10 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   // shorter-range raiders before SMGs and melee close to point-blank.
   const engage = hf && !support && !origin.shot && !weapon.melee && weapon.range >= 11 &&
     p.hp >= p.maxHp * .42 && enemies.length >= 2 && origin.near <= weapon.range + 4;
+  // Pre-contact rally: while raiders are still marching in from beyond weapon range,
+  // step outdoors into clear-LOS sandbags, stone-wall corners, or powered turret arcs
+  // BEFORE first contact — never into enclosed blind rooms.
+  const rally = hf && !support && !engage && !origin.shot && !weapon.melee && origin.near > weapon.range + 1;
   const evacuate = (s.tiles[Math.floor(p.y)]?.[Math.floor(p.x)]?.fire ?? 0) > 0;
   const outrangeable = hf && !weapon.melee && weapon.range >= 11 && enemies.some(h => {
     const hw = WEAPONS[h.weapon];
@@ -359,13 +454,14 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const woundedDisengage = hf && !evacuate && !weapon.melee &&
     (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
     origin.exposed > .4 && hasHealthyAlly;
-  // A disciplined watch yields ground during reload only when genuinely exposed,
-  // lacking cover, inside shorter-range enemy fire, or critically wounded.
+  const inTurretArc = turretBonus(p) >= 3.0;
+  const holdShortRangeCover = origin.cover >= 0.55 && (!outrangeable && weapon.range < 11 || inTurretArc) && origin.near >= 5.2;
+  // A disciplined watch yields ground during reload when outranging shorter enemy guns
+  // (e.g. Rifle/Carbine vs SMG), lacking cover, rushed by melee, or critically wounded;
+  // short-range defenders or turret-supported guards hold strong stone/sandbag cover.
   const falling = hf && !evacuate && !weapon.melee && weapon.range >= 8 &&
-    (woundedDisengage || (p.attackCooldown > .12 && (
-      (origin.exposed > .45 && (origin.near < 7.5 || origin.cover < .35 || outrangeable)) ||
-      closeMelee
-    )));
+    (woundedDisengage || closeMelee || (!holdShortRangeCover && p.attackCooldown > .12 &&
+      origin.exposed > .45 && (origin.near < 7.5 || origin.cover < .35 || outrangeable)));
   const escapeTrap = falling && (origin.near < 5.5 || woundedDisengage || closeMelee);
   const maxExposure = evacuate ? Infinity :
     support ? (hf ? Math.max(2.4, enemies.length * 0.92, origin.exposed) : Math.max(2.4, origin.exposed)) :
@@ -373,13 +469,19 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
     origin.exposed;
   const sweetSpot = (r: typeof origin) =>
     hf && weapon.range >= 11 && enemies.length >= 2 && r.shot && r.near >= 8.8 && r.exposed <= 1.2 ? 3.5 : 0;
+  const coverWeight = hf ? 2.6 : 2.2;
   const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + trapPenalty(r, pos) +
+    turretBonus(pos) + edgePenalty(pos) +
     (woundedDisengage ?
-      (r.exposed <= 0.01 ? 14 : 0) + Math.min(14, r.near) * 1.4 + r.cover * 3.2 - r.exposed * 6.5 - length * .18 :
+      (r.exposed <= 0.01 ? 14 : 0) + Math.min(14, r.near) * 1.4 + r.cover * 3.4 - r.exposed * 6.5 - length * .18 :
+    rally ?
+      r.approachCover * 5.2 + (r.approachLos ? 3.0 : -3.5) + (r.approachCover >= 0.50 && r.approachLos ? 2.5 : 0) -
+        r.exposed * 5 - length * .45 :
     falling ?
-      Math.min(weapon.range,r.near)*1.7 + r.cover*2.2 + (r.shot?2.2:0) + sweetSpot(r) -
+      Math.min(weapon.range,r.near)*1.7 + r.cover*2.6 + (r.shot?2.2:0) + sweetSpot(r) -
         r.exposed*5 - length*.09 :
-      (r.shot && !weapon.melee ? (support ? 12 : engage ? 10 : protect ? 6 : 8) : 0) + r.cover * 2.2 + sweetSpot(r) -
+      (r.shot && !weapon.melee ? (support ? 12 : engage ? 10 : protect ? 6 : 8) : 0) +
+        r.cover * coverWeight + sweetSpot(r) -
       r.exposed * (protect ? 6 : 2.5) - length * .56 +
       (protect ? Math.min(10, r.near) * .25 : 0));
   let best = evacuate ? -Infinity : score(origin, 0,p);
@@ -388,7 +490,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
   const maxSteps = woundedDisengage ? 5 :
     falling ? Math.min(3, Math.max(1, Math.ceil(2.6 * p.attackCooldown))) :
-    support ? 7 : engage ? 6 : 4;
+    rally ? 5 : support ? 7 : engage ? 6 : 4;
   for (let i = 0; i < queue.length; i++) {
     const {at, steps} = queue[i];
     if (steps.length >= maxSteps) continue;
@@ -407,10 +509,13 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       if (r.exposed > transitLimit + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
       const trail = [...steps, next];
       queue.push({at:next, steps:trail});
+      if (rally && (r.exposed > 0.01 || isTileEnclosed(s, next.x, next.y) || !r.approachLos ||
+          (r.approachCover < 0.5 && turretBonus(next) < 3.0 && !isTileEnclosed(s, p.x, p.y)) ||
+          (r.near < Math.max(11, weapon.range) && r.near < origin.near))) continue;
       if (engage && (!r.shot || (r.exposed > maxExposure + .01 && r.near < 8.7))) continue;
       if (escapeTrap && r.exposed > origin.exposed + .01 &&
           !(r.near >= origin.near + 1.2 || r.near >= 8.7 || (woundedDisengage && r.exposed < 0.5))) continue;
-      if (!evacuate && !escapeTrap && !engage && r.exposed > origin.exposed && !r.shot) continue;
+      if (!evacuate && !escapeTrap && !engage && !rally && r.exposed > origin.exposed && !r.shot) continue;
       // Move across the firing line during reload, not straight down it.
       const lateral = falling && !woundedDisengage ? Math.min(...enemies.map(h=>
         Math.abs((next.x-p.x)*(h.y-p.y)-(next.y-p.y)*(h.x-p.x))/Math.max(1,distance(h,p)))) : 0;
@@ -544,7 +649,9 @@ function aid(s: GameState, d: Defense, team: Pawn[], threatCount = 1) {
     if (recovering(s, patient) || d.nextKit > s.gameTime) continue;
     const bleedSec = bloodSeconds(patient);
     const criticalForFinalKit = patient.downed || patient.hp <= patient.maxHp * .25 || bleedSec <= 12;
-    const eligibleForKit = patient.downed || patient.hp <= patient.maxHp * .38 || bleedSec <= 22;
+    const eligibleForKit = hf && threatCount >= 5
+      ? (patient.downed || patient.hp <= patient.maxHp * .30 || bleedSec <= 15)
+      : (patient.downed || patient.hp <= patient.maxHp * .38 || bleedSec <= 22);
     const isFinalKit = d.spent + 1 >= d.limit;
     if (!eligibleForKit || (isFinalKit && !criticalForFinalKit)) continue;
     if (s.resources.medicine < 2 || d.spent >= d.limit) {
@@ -597,11 +704,23 @@ export function stepDefense(s: GameState) {
     (p.path.length ? burning(p.path[0]) : burning(p)))) {
     // Shots can cross the whole lane between two path searches. The quick
     // check only adjusts the next step. It does not rerun triage or orders.
-    if (handsFreeActive(s) && s.projectiles.some(b => b.sourceFaction === 'raider')) {
-      const reserved = new Set<number>();
-      for (const p of s.pawns) {
-        if (p.drafted && resident(p) && d.controlled.includes(p.id) && !p.downed && !burning(p)) {
-          evadeFire(s,p,reserved);
+    if (handsFreeActive(s)) {
+      const hasRaiderFire = s.projectiles.some(b => b.sourceFaction === 'raider');
+      const reserved = hasRaiderFire ? new Set<number>() : null;
+      const activeTeam = s.pawns.filter(p => p.drafted && resident(p) && d.controlled.includes(p.id) && !p.downed);
+      for (const p of activeTeam) {
+        if (burning(p)) continue;
+        if (reserved && evadeFire(s, p, reserved)) continue;
+        if (p.path.length && p.job.type === 'move' && p.attackCooldown <= 0 &&
+            p.job.label !== sidestep && p.job.label !== 'Falling back to recover' &&
+            !WEAPONS[p.weapon].melee && !p.draftAttackId) {
+          const critWounded = p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55);
+          const hasHealthy = activeTeam.some(a => a !== p && a.hp >= a.maxHp * .45);
+          if (!(critWounded && hasHealthy) && defenseTarget(s, p)) {
+            p.path = [];
+            p.draftTargetX = p.draftTargetY = undefined;
+            d.reconsider[p.id] = 0;
+          }
         }
       }
     }
@@ -645,6 +764,7 @@ export function stepDefense(s: GameState) {
       if (equipColonistWeapon(s,guard.id,'pistol',true)) d.loan = {id:guard.id, previous};
     }
   }
+  issueSurplusPistols(s,d,fresh);
   const candidates = defenders.filter(p => p.roles.doctor && p.priorities?.doctor !== 0 &&
     p.hp > p.maxHp * .32 && p.bleeding < 1.5 && !p.carrying);
   if (!candidates.some(p => p.id === d.reserve)) {
@@ -679,29 +799,16 @@ export function stepDefense(s: GameState) {
     const armed = handsFreeActive(s) && !WEAPONS[p.weapon].melee;
     const criticalWounded = armed && (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
     const hasHealthyAlly = defenders.some(a => a !== p && a.hp >= a.maxHp * .45);
-    // If an ally's approach becomes exposed, do not march past a clear
-    // shot. Continue moving while reloading, disengaging while critically wounded, or if cover is actually better.
+    // Stutter-step fire discipline: never march past a clear shot with a loaded weapon
+    // unless critically wounded and disengaging or actively sidestepping an incoming round.
     if (!blocked && p.path.length && !burning(p) && handsFreeActive(s) &&
         !WEAPONS[p.weapon].melee && p.job.type === 'move' && p.attackCooldown <= 0 &&
-        !(criticalWounded && hasHealthyAlly) && p.job.label !== 'Falling back to recover' && defenseTarget(s,p)) {
-      const exposure = (pt: Point) => {
-        let total = 0;
-        for (const h of enemies) {
-          const w = WEAPONS[h.weapon];
-          if (w.melee || distance(h,pt) > w.range + (h.raiderRole === 'sniper' ? 1.5 : 0)) continue;
-          if (hasLineOfSight(s,pt.x,pt.y,h.x,h.y)) total += 1 - computeCoverBonus(s,pt,h.x,h.y);
-        }
-        return total;
-      };
-      const destination = p.path[p.path.length - 1];
-      const now = exposure(p);
-      const atEnd = exposure(destination);
-      if (p.job.label==='Falling back to reload' || atEnd > 0 && atEnd + .01 >= now && enemies.some(h => !WEAPONS[h.weapon].melee &&
-          distance(h,destination) < distance(h,p))) {
-        p.path = [];
-        p.draftTargetX = p.draftTargetY = undefined;
-        continue;
-      }
+        !(criticalWounded && hasHealthyAlly) && p.job.label !== sidestep &&
+        p.job.label !== 'Falling back to recover' && defenseTarget(s,p)) {
+      p.path = [];
+      p.draftTargetX = p.draftTargetY = undefined;
+      d.reconsider[p.id] = 0;
+      continue;
     }
     if (blocked) p.path = [];
     if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;

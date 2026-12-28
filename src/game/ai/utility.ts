@@ -6,7 +6,7 @@ import { canWorkHere, routeToWork, workSite } from './fieldSense';
 import { weighShiftPlan } from './mobilePlan';
 import { weighVacancy } from './succession';
 import { canHeatStove } from './powerPlan';
-import { kitchenPlan, recipes, storyCook } from '../recipes';
+import { autoSurplusDish, kitchenPlan, mealTarget, recipes, storyCook } from '../recipes';
 import { deskStatus, researchOnly, scholarsDesk } from './scholar';
 import { quarryRoute } from './quarry';
 import { availableWeaponOrder, startWeaponOrder } from './weaponOrders';
@@ -812,8 +812,9 @@ export function chooseUtilityJob(
   const cookPrio = getRolePriority(pawn, 'cook');
   const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
   const ordered=cookPrio>0 && state.kitchen?.order && !storyCook(state,pawn) ? kitchenPlan(state):null;
+  const dynamicMealTarget = mealTarget(state);
   if (cookPrio > 0 && (ordered ? ordered.dish :
-      state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < Math.max(8, colonistCount * 5))) {
+      state.resources.raw_food >= (handsFreeActive(state) ? 2 : 3) && state.resources.meal < dynamicMealTarget)) {
     const poweredStoves = isPowered ? (idx.structureTiles.stove ?? []) : [];
     const campfires = idx.structureTiles.campfire ?? [];
     // Up to three extra walking steps can pay for themselves during
@@ -835,6 +836,8 @@ export function chooseUtilityJob(
       const lowFood = state.resources.meal < colonistCount * 2;
       const lowFoodBoost = lowFood ? 14 : 0;
       const kitchenRoomBonus = Math.round(kitchenModScore(kitchen) * 0.5);
+      const chosenDish =
+        ordered?.dish ?? (handsFreeActive(state) && !storyCook(state, pawn) ? autoSurplusDish(state) : undefined);
       candidates.push({
         jobType: 'cook', adviserSite: kitchen,
         label: 'Cooking',
@@ -865,9 +868,9 @@ export function chooseUtilityJob(
             targetX: kitchen.x,
             targetY: kitchen.y,
             progress: 0,
-            progressMax: ordered?.dish ? recipes[ordered.dish].work : isStove ? 1.8 : 3.2,
-            label: ordered?.dish ? 'Cooking '+recipes[ordered.dish].name : isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
-            ...(ordered?.dish ? {dish:ordered.dish} : {}),
+            progressMax: chosenDish ? recipes[chosenDish].work : isStove ? 1.8 : 3.2,
+            label: chosenDish ? 'Cooking '+recipes[chosenDish].name : isStove ? 'Cooking Fine Meal' : 'Cooking Simple Meal',
+            ...(chosenDish ? {dish:chosenDish} : {}),
           };
           beginProvision(state,pawn,'cook',kitchen);
           return true;
@@ -916,21 +919,23 @@ export function chooseUtilityJob(
       const meals = state.resources.meal;
       const med = state.resources.medicine;
       const mealFloor = Math.max(4, Math.ceil(colonistCount * 1.5));
+      const surplusMealCap = rawFood >= 36 ? Math.max(dynamicMealTarget, Math.min(45, colonistCount * 10)) : Math.max(10, colonistCount * 4);
+      const surplusFlourCap = rawFood >= 36 ? Math.max(8, colonistCount * 3) : 6;
 
       const surplusQueuePlan: Array<{ product: Product; needed: boolean; why: string }> = [
         {
           product: 'biscuits',
-          needed: q.flour >= 3 && meals < Math.max(10, colonistCount * 4) && rawFood >= (autoSurplus ? 4 : 12),
+          needed: q.flour >= 3 && meals < surplusMealCap && rawFood >= (autoSurplus ? 4 : 12),
           why: 'auto-supply travel biscuits from surplus flour',
         },
         {
           product: 'bread',
-          needed: q.flour >= 2 && meals < Math.max(10, colonistCount * 4) && wood >= (autoSurplus ? 50 : 180),
+          needed: q.flour >= 2 && meals < surplusMealCap && wood >= (autoSurplus ? 35 : 180),
           why: 'auto-supply hearth bread from surplus flour',
         },
         {
           product: 'flour',
-          needed: q.flour < 6 && rawFood >= (autoSurplus ? 10 : 20),
+          needed: q.flour < surplusFlourCap && rawFood >= (autoSurplus ? 10 : 20),
           why: 'auto-supply milling surplus grain into flour',
         },
         {
@@ -999,11 +1004,15 @@ export function chooseUtilityJob(
           )[0];
         const roomMod = getStationRoomWorkModifiers(state, bestStation.x, bestStation.y, recipe.bench);
         const roomBonus = Math.round((roomMod.speedMultiplier - 1) * 16);
+        const surplusFoodBoost =
+          rawFood >= 60 && (plan.product === 'flour' || plan.product === 'bread' || plan.product === 'biscuits')
+            ? 4
+            : 0;
         candidates.push({
           jobType: 'workshop',
           adviserSite: bestStation,
           label: `Auto-supply: ${recipe.name}`,
-          score: 48 + (4 - rolePrio) * 2 + roomBonus + workSchedMod,
+          score: 48 + surplusFoodBoost + (4 - rolePrio) * 2 + roomBonus + workSchedMod,
           reason: `${plan.why} (${roomMod.summary})`,
           apply: () => {
             if (!placeBatch(state, plan.product)) return false;
@@ -2222,13 +2231,12 @@ export function findAvailableSafeJobs(
 
   // Cook
   if (getRolePriority(pawn, 'cook') > 0) {
-    const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
     const rawThreshold = handsFreeActive(state) ? 2 : 3;
     const ordered = state.kitchen?.order && !storyCook(state, pawn) ? kitchenPlan(state) : null;
     if (
       ordered?.dish ||
       (state.resources.raw_food >= rawThreshold &&
-        state.resources.meal < Math.max(8, colonistCount * 5))
+        state.resources.meal < mealTarget(state))
     ) {
       const freeKitchen = (t: Tile) =>
         !t.fire &&

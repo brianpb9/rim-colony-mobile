@@ -4,6 +4,7 @@ import {
   Check,
   Gift,
   Lock,
+  Scale,
   Shield,
   ShieldAlert,
   Swords,
@@ -11,15 +12,108 @@ import {
   UserX,
 } from 'lucide-react';
 import { WEAPONS } from '../game/constants';
-import { PendingArrivalEvent, RaidNegotiation, SkillKey } from '../game/types';
+import { previewChoiceStress, type StressPreviewPill } from '../game/social/social';
+import { Pawn, PendingArrivalEvent, RaidNegotiation, SkillKey } from '../game/types';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { ResourceIcon } from './ResourceIcon';
+
+export interface EventStressPreview {
+  pawnId: string;
+  pawnName: string;
+  stressDelta: number;
+  axisLabel: string;
+  pillText: string;
+  crossesThreshold: boolean;
+  thresholdValue: 100 | 200 | 300 | 400 | null;
+  tone: 'relief' | 'warn' | 'danger' | 'neutral';
+  raw: StressPreviewPill;
+}
+
+export function buildEventStressPreview(
+  colonists: Pawn[] | undefined,
+  actionTag: string
+): EventStressPreview | null {
+  if (!colonists || colonists.length === 0) return null;
+  const living = colonists.filter((p) => p.faction === 'colony' && !p.dead);
+  if (living.length === 0) return null;
+
+  let chosen: { pawn: Pawn; preview: StressPreviewPill } | null = null;
+  for (const pawn of living) {
+    const preview = previewChoiceStress(pawn, actionTag);
+    if (!chosen) {
+      chosen = { pawn, preview };
+      continue;
+    }
+    const currScore =
+      (preview.crossesThreshold ? 1000 : 0) + Math.abs(preview.stressDelta);
+    const bestScore =
+      (chosen.preview.crossesThreshold ? 1000 : 0) + Math.abs(chosen.preview.stressDelta);
+    if (currScore > bestScore) {
+      chosen = { pawn, preview };
+    }
+  }
+  if (!chosen || chosen.preview.stressDelta === 0) return null;
+
+  const { pawn, preview } = chosen;
+  const sign = preview.stressDelta > 0 ? '+' : '';
+  const thresholdValue: 100 | 200 | 300 | 400 | null =
+    preview.crossesThreshold && preview.projectedLevel >= 1
+      ? ((preview.projectedLevel * 100) as 100 | 200 | 300 | 400)
+      : null;
+  const tone: EventStressPreview['tone'] =
+    preview.stressDelta < 0
+      ? 'relief'
+      : preview.crossesThreshold || preview.stressDelta >= 16
+        ? 'danger'
+        : preview.stressDelta > 0
+          ? 'warn'
+          : 'neutral';
+
+  return {
+    pawnId: pawn.id,
+    pawnName: pawn.name,
+    stressDelta: preview.stressDelta,
+    axisLabel: preview.axisLabel,
+    pillText: `${sign}${preview.stressDelta} Stress · ${preview.axisLabel}`,
+    crossesThreshold: preview.crossesThreshold,
+    thresholdValue,
+    tone,
+    raw: preview,
+  };
+}
+
+const StressPillBadge: React.FC<{ preview: EventStressPreview | null; testId: string }> = ({
+  preview,
+  testId,
+}) => {
+  if (!preview) return null;
+  const toneClass =
+    preview.tone === 'relief'
+      ? 'bg-[#122D23]/95 border-[#42B883]/65 text-[#8EE6B8]'
+      : preview.tone === 'danger'
+        ? 'bg-[#3B1718]/95 border-[#E56358]/70 text-[#FFABA4]'
+        : 'bg-[#362713]/95 border-[#F1A543]/65 text-[#FFD28A]';
+  return (
+    <span
+      data-testid={testId}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-bold rf-nums leading-none max-w-full truncate ${toneClass}`}
+      title={`${preview.pawnName}: ${preview.pillText}`}
+    >
+      <Scale className="w-2.5 h-2.5 shrink-0" />
+      <span className="truncate">{preview.pillText}</span>
+      {preview.thresholdValue && (
+        <span className="text-[#FFABA4] font-extrabold shrink-0">⚠{preview.thresholdValue}</span>
+      )}
+    </span>
+  );
+};
 
 export interface EventDecisionModalProps {
   onAuto?:()=>void;
   event?: PendingArrivalEvent | null;
   raidNegotiation?: RaidNegotiation | null;
   colonySilver?: number;
+  colonists?: Pawn[];
   onDecision?: (decision: 'accept' | 'decline' | 'arrest') => void;
   onRaidDecision?: (payTribute: boolean) => void;
 }
@@ -39,6 +133,7 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
   event,
   raidNegotiation,
   colonySilver,
+  colonists,
   onDecision,
   onRaidDecision,onAuto,
 }) => {
@@ -193,39 +288,58 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
             </div>
           )}
 
-          {/* 3 >=44px Decision Buttons */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => onDecision?.('accept')}
-              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-brass font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
-            >
-              <UserCheck className="w-4 h-4 shrink-0" />
-              <span>Accept into Colony</span>
-            </button>
+          {/* 3 >=44px Decision Buttons with CK3 Stress Preview Pills */}
+          {(() => {
+            const acceptStress = buildEventStressPreview(colonists, 'shelter_refugee');
+            const declineStress = buildEventStressPreview(colonists, 'turn_away_refugee');
+            const arrestStress = buildEventStressPreview(
+              colonists,
+              isFactionVisitor ? 'break_promise' : 'execute_prisoner'
+            );
+            return (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onDecision?.('accept')}
+                  className="min-h-[48px] px-3 py-2 rounded-xl rim-btn-brass font-extrabold text-xs flex flex-col items-center justify-center gap-1 transition"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <UserCheck className="w-4 h-4 shrink-0" />
+                    <span>Accept into Colony</span>
+                  </span>
+                  <StressPillBadge preview={acceptStress} testId="event-stress-accept" />
+                </button>
 
-            <button
-              type="button"
-              onClick={() => onDecision?.('decline')}
-              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-steel font-bold text-xs flex items-center justify-center gap-1.5 transition"
-            >
-              <UserX className="w-4 h-4 shrink-0" />
-              <span>Turn Away</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => onDecision?.('decline')}
+                  className="min-h-[48px] px-3 py-2 rounded-xl rim-btn-steel font-bold text-xs flex flex-col items-center justify-center gap-1 transition"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <UserX className="w-4 h-4 shrink-0" />
+                    <span>Turn Away</span>
+                  </span>
+                  <StressPillBadge preview={declineStress} testId="event-stress-decline" />
+                </button>
 
-            <button
-              type="button"
-              onClick={() => onDecision?.('arrest')}
-              className={`min-h-[44px] px-3 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition ${
-                isFactionVisitor
-                  ? 'rim-btn-danger'
-                  : 'bg-[#332718] border border-[#F1A543]/70 text-[#F1A543] hover:bg-[#3F301D]'
-              }`}
-            >
-              <Lock className="w-4 h-4 shrink-0" />
-              <span>Arrest as Prisoner</span>
-            </button>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => onDecision?.('arrest')}
+                  className={`min-h-[48px] px-3 py-2 rounded-xl font-bold text-xs flex flex-col items-center justify-center gap-1 transition ${
+                    isFactionVisitor
+                      ? 'rim-btn-danger'
+                      : 'bg-[#332718] border border-[#F1A543]/70 text-[#F1A543] hover:bg-[#3F301D]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="w-4 h-4 shrink-0" />
+                    <span>Arrest as Prisoner</span>
+                  </span>
+                  <StressPillBadge preview={arrestStress} testId="event-stress-arrest" />
+                </button>
+              </div>
+            );
+          })()}
 
           <div className="text-[11px] text-[#AEC0C1] text-center flex items-center justify-center gap-1.5">
             <Check className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
@@ -244,6 +358,8 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
   if (raidNegotiation) {
     const canAffordTribute =
       colonySilver === undefined ? true : colonySilver >= raidNegotiation.demandSilver;
+    const payStress = buildEventStressPreview(colonists, 'retreat_from_battle');
+    const defendStress = buildEventStressPreview(colonists, 'volunteer_frontline');
 
     return (
       <div className="rf-modal-frame fixed inset-0 z-50 bg-[#0A1012]/82 backdrop-blur-sm flex items-center justify-center">
@@ -300,23 +416,29 @@ export const EventDecisionModal: React.FC<EventDecisionModalProps> = ({
               type="button"
               disabled={!canAffordTribute}
               onClick={() => onRaidDecision?.(true)}
-              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-brass font-extrabold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 transition"
+              className="min-h-[48px] px-3 py-2 rounded-xl rim-btn-brass font-extrabold text-xs flex flex-col items-center justify-center gap-1 disabled:opacity-40 transition"
             >
-              <ResourceIcon type="silver" className="w-4 h-4" />
-              <span>
-                {canAffordTribute
-                  ? `Pay ${raidNegotiation.demandSilver} Silver`
-                  : 'Insufficient Silver'}
+              <span className="inline-flex items-center gap-1.5">
+                <ResourceIcon type="silver" className="w-4 h-4" />
+                <span>
+                  {canAffordTribute
+                    ? `Pay ${raidNegotiation.demandSilver} Silver`
+                    : 'Insufficient Silver'}
+                </span>
               </span>
+              <StressPillBadge preview={payStress} testId="raid-stress-pay" />
             </button>
 
             <button
               type="button"
               onClick={() => onRaidDecision?.(false)}
-              className="min-h-[44px] px-3 py-2.5 rounded-xl rim-btn-danger font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+              className="min-h-[48px] px-3 py-2 rounded-xl rim-btn-danger font-extrabold text-xs flex flex-col items-center justify-center gap-1 transition"
             >
-              <Swords className="w-4 h-4" />
-              <span>Refuse &amp; Defend!</span>
+              <span className="inline-flex items-center gap-1.5">
+                <Swords className="w-4 h-4" />
+                <span>Refuse &amp; Defend!</span>
+              </span>
+              <StressPillBadge preview={defendStress} testId="raid-stress-defend" />
             </button>
           </div>
         </div>

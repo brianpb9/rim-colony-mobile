@@ -257,13 +257,29 @@ export function reviewReadiness(s:GameState){
   const standard=unarmored[0];
   const armorTarget=injured||unarmored.find(near)||standard;
   const canVest=armory && armorTarget && steel>=15;
+  const meleeGuards=line.some(p=>WEAPONS[p.weapon].melee);
+  const canBowFallback=shortage && !armory && wood>=22 && Boolean(book.oreBlock) && steel<32 &&
+    meleeGuards && !(s.weaponStash?.bow);
+  const canSmgFallback=shortage && armory && steel>=36 && (budget<55 || ((book.marked??0)>=outfitLimits.veins && steel<55));
   const weapon=(shortage || upgrade) && armory && steel>=55?'charge_rifle':
-    shortage && steel>=32 && wood>=12?'rifle':undefined;
+    shortage && steel>=32 && wood>=12?'rifle':
+    canSmgFallback?'smg':
+    canBowFallback?'bow':undefined;
   const favorVest=!!(report && WEAPONS[report.weapon] && !WEAPONS[report.weapon].melee && injured && canVest);
-  const vest=canVest && (favorVest||!weapon);
+  const armorFirst=Boolean(canVest && near(armorTarget) && (!shortage || (unarmored.length>0 && steel<70)));
+  const vest=canVest && (favorVest||!weapon||armorFirst);
   const needOre=()=>{
-    if((upgrade && budget>=55 && steel<(armory?55:96) || shortage&&wood>=12&&budget>=32&&steel<32 ||
-      standard && budget>=15 && steel<15) && radius>=1)
+    const needsRifleSteel=shortage && wood>=12 && budget>=32 && steel<32;
+    const needsArmorySteel=armory && (
+      (upgrade && budget>=55 && steel<55) ||
+      (shortage && budget>=36 && steel<36) ||
+      (standard && budget>=15 && steel<15)
+    );
+    // Reserve 2 of the 9 session veins for post-armory vests & carbines while
+    // keeping enough pre-armory steel (>= 45 total) so armory research prioritizes early.
+    const preArmoryStockpile=!armory && !needsRifleSteel && (book.marked??0)<7 &&
+      ((upgrade && budget>=55) || (standard && budget>=15)) && steel<55;
+    if((needsRifleSteel || needsArmorySteel || preArmoryStockpile) && radius>=1)
       seekOre(s,book,residents,Math.min(outfitLimits.radius,Math.floor(radius)));
   };
   if(!vest&&!weapon){

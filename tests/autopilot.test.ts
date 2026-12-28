@@ -59,12 +59,17 @@ export function runAutopilotTests() {
   }
   for(const spare of [false,true]){
     const s=camp();s.speed=1;
+    s.pawns=s.pawns.filter(p=>p.faction==='colony').slice(0,3);
+    for(const row of s.tiles) for(const tile of row) tile.fire=0;
     triggerStorytellerEvent(s,'wanderer');
     const id=s.pendingEvent!.candidate.id;
-    if(spare) for(let x=4;x<9;x++)for(let y=4;y<8;y++) {
-      const t=s.tiles[y][x];
-      const wall=x===4||x===8||y===4||y===7;
-      Object.assign(t,{terrain:'grass',natural:'none',fire:0,structure:{type:wall?(x===5&&y===4?'door':'wood_wall'):'bed',hp:100,maxHp:100}});
+    if(spare) {
+      Object.assign(s.tiles[3][5],{terrain:'grass',natural:'none',fire:0,structure:null});
+      for(let x=4;x<9;x++)for(let y=4;y<8;y++) {
+        const t=s.tiles[y][x];
+        const wall=x===4||x===8||y===4||y===7;
+        Object.assign(t,{terrain:'grass',natural:'none',fire:0,structure:{type:wall?(x===5&&y===4?'door':'wood_wall'):'bed',hp:100,maxHp:100}});
+      }
     }
     markGridDirty(s);s.resources.meal=20;
     activateAutopilot(s);

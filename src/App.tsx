@@ -217,6 +217,12 @@ const StoryCardModal = lazy(() =>
 const HearthsidePreviewModal = lazy(() =>
   import('./components/HearthsidePreviewModal').then((m) => ({ default: m.HearthsidePreviewModal }))
 );
+const StoryletChoiceModal = lazy(() =>
+  import('./components/StoryletChoiceModal').then((m) => ({ default: m.StoryletChoiceModal }))
+);
+const BattleScalesBar = lazy(() =>
+  import('./components/BattleScalesBar').then((m) => ({ default: m.BattleScalesBar }))
+);
 const Production = lazy(() => import('./components/Production').then((m) => ({ default: m.Production })));
 const ReleaseNotes = lazy(() => import('./components/ReleaseNotes').then((m) => ({ default: m.ReleaseNotes })));
 const PlanCard = lazy(() => import('./components/ColonyPlans').then((m) => ({ default: m.PlanCard })));
@@ -397,6 +403,9 @@ export function App() {
   const openStation=(name:Station)=>{setStation(name);setSettingsOpen('production')};
   const [storyCardOpen, setStoryCardOpen] = useState(false);
   const [hearthsideOpen, setHearthsideOpen] = useState(false);
+  const [storyletModalMode, setStoryletModalMode] = useState<'mortal' | 'storylet' | null>(null);
+  const [dismissedStoryletId, setDismissedStoryletId] = useState<string | null>(null);
+  const [dismissedMortalId, setDismissedMortalId] = useState<string | null>(null);
   const [raidConfirmOpen, setRaidConfirmOpen] = useState(false);
   const [resourcePopover, setResourcePopover] = useState<'meal' | 'medicine' | 'wood' | 'steel' | 'power' | 'all' | null>(null);
   const [missingResBanner, setMissingResBanner] = useState<MissingResourceInfo | null>(null);
@@ -545,8 +554,48 @@ export function App() {
     setPlanTarget(undefined);
   }, []);
 
-  const menuOpen = Boolean(launchOpen || zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
+  const activeStorylet =
+    stateRef.current.storyletDirector18?.activeStorylet?.status === 'pending'
+      ? stateRef.current.storyletDirector18.activeStorylet
+      : null;
+  const activeMortalChoice =
+    stateRef.current.tacticalMedicine17?.mortalChoices?.find((m) => m.status === 'pending') ?? null;
+  const autopilotRunning = delegatedSession || Boolean(stateRef.current.autopilot?.enabled);
+  const baseMenuOpen = Boolean(launchOpen || zoneReview || plansOpen || profileModal || researchTradeTab || worldTab ||
     guideOpen || moreOpen || settingsOpen || storyCardOpen || hearthsideOpen);
+  const activeRaidersAtCamp = stateRef.current.pawns.some(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing && isAtCamp(p)
+  );
+  const autoOpenMortal =
+    !autopilotRunning &&
+    Boolean(
+      activeMortalChoice &&
+        activeMortalChoice.id !== dismissedMortalId &&
+        !baseMenuOpen &&
+        !hasBlockingDecision &&
+        !saveConflict &&
+        !stateRef.current.gameOver &&
+        !stateRef.current.victory
+    );
+  const autoOpenStorylet =
+    !autopilotRunning &&
+    !autoOpenMortal &&
+    Boolean(
+      activeStorylet &&
+        activeStorylet.id !== dismissedStoryletId &&
+        !baseMenuOpen &&
+        !hasBlockingDecision &&
+        !saveConflict &&
+        !activeRaidersAtCamp &&
+        !stateRef.current.gameOver &&
+        !stateRef.current.victory
+    );
+  const storyletChoiceOpen = Boolean(
+    (storyletModalMode && (activeMortalChoice || activeStorylet)) ||
+      autoOpenMortal ||
+      autoOpenStorylet
+  );
+  const menuOpen = baseMenuOpen || storyletChoiceOpen;
   const anyFullModalOpen = menuOpen || hasBlockingDecision || saveConflict;
   const offeredSignaler = useRef<string | undefined>(undefined);
   const supper = stateRef.current.campLife?.arc;
@@ -575,6 +624,12 @@ export function App() {
       setProfileModal(null);
       setStoryCardOpen(false);
       setHearthsideOpen(false);
+      setStoryletModalMode(null);
+      if (stateRef.current.storyletDirector18?.activeStorylet?.id) {
+        setDismissedStoryletId(stateRef.current.storyletDirector18.activeStorylet.id);
+      }
+      const pm = stateRef.current.tacticalMedicine17?.mortalChoices?.find((m) => m.status === 'pending');
+      if (pm) setDismissedMortalId(pm.id);
       setGuideOpen(false);
       setSettingsOpen(false);
       setMoreOpen(false);
@@ -639,6 +694,7 @@ export function App() {
     setMoreOpen(false);
     setRaidConfirmOpen(false);
     setStoryCardOpen(false);
+    setStoryletModalMode(null);
     setWorldTab(null);
     setResearchTradeTab(null);
     setProfileModal(null);
@@ -870,7 +926,11 @@ export function App() {
         else if (settingsOpen) setSettingsOpen(false);
         else if (storyCardOpen) setStoryCardOpen(false);
         else if (hearthsideOpen) setHearthsideOpen(false);
-        else if (watch) setWatch(false);
+        else if (storyletChoiceOpen) {
+          setStoryletModalMode(null);
+          if (activeMortalChoice) setDismissedMortalId(activeMortalChoice.id);
+          if (activeStorylet) setDismissedStoryletId(activeStorylet.id);
+        } else if (watch) setWatch(false);
         else if (resourcePopover) setResourcePopover(null);
         else if (movingStructureFrom) setMovingStructureFrom(null);
         else if (inspectedStructureTile) setInspectedStructureTile(null);
@@ -896,6 +956,9 @@ export function App() {
     settingsOpen,
     storyCardOpen,
     hearthsideOpen,
+    storyletChoiceOpen,
+    activeMortalChoice,
+    activeStorylet,
     resourcePopover,
     movingStructureFrom,
     inspectedStructureTile,
@@ -1559,7 +1622,10 @@ export function App() {
       )}
       {watch && !plansOpen && (
         <Suspense fallback={null}>
-          <WatchBar onStories={()=>setWorldTab('stories')} state={state} follow={follow} onFollow={setFollow}
+          <WatchBar onStories={()=>setWorldTab('stories')}
+            onOpenStorylet={() => setStoryletModalMode('storylet')}
+            onOpenMortalChoice={() => setStoryletModalMode('mortal')}
+            state={state} follow={follow} onFollow={setFollow}
             onSpeed={handleSetSpeed} onExit={() => setWatch(false)} onPlans={openPlans}
             onBeginHandsFree={(keepAwake,tribute) => {
               if ((handsFreeActive(state) || startHandsFree(state,{tribute})) && state.living) {
@@ -1862,6 +1928,41 @@ export function App() {
             </div>
           )}
         </div>
+
+        {/* LIVE RAID BATTLE SCALES HUD (top-center, active raids only) */}
+        {activeRaidersAtCamp && !anyFullModalOpen && !state.gameOver && !state.victory && (
+          <Suspense fallback={null}>
+            <BattleScalesBar state={state} compact={shortLandscape || isExtraNarrow} />
+          </Suspense>
+        )}
+
+        {/* NON-INTRUSIVE STORYLET & MORTAL CHOICE TRIGGERS (zero-nag during Autopilot or deferred) */}
+        {!anyFullModalOpen && !state.gameOver && !state.victory && (activeMortalChoice || activeStorylet) && (
+          <div className="pointer-events-auto self-center flex flex-wrap items-center justify-center gap-1.5">
+            {activeMortalChoice && (
+              <button
+                type="button"
+                data-testid="hud-mortal-choice-pill"
+                onClick={() => setStoryletModalMode('mortal')}
+                className="min-h-[44px] px-3 rounded-full bg-[#3A1718]/95 border border-[#E56358]/80 text-[#FFB4AC] text-xs font-extrabold shadow-lg flex items-center gap-1.5 hover:bg-[#4B1D1F] transition"
+              >
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>Mortal Choice · {activeMortalChoice.pawnName}</span>
+              </button>
+            )}
+            {activeStorylet && !activeRaidersAtCamp && (
+              <button
+                type="button"
+                data-testid="hud-storylet-pill"
+                onClick={() => setStoryletModalMode('storylet')}
+                className="min-h-[44px] px-3 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-lg flex items-center gap-1.5 hover:bg-[#3B2D19] transition"
+              >
+                <BookOpen className="w-4 h-4 shrink-0" />
+                <span className="max-w-[180px] truncate">{activeStorylet.title}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* RESOURCE ANALYTICS POPOVER */}
         {resourcePopover && (
@@ -4538,12 +4639,34 @@ export function App() {
             event={state.pendingEvent}
             raidNegotiation={!state.pendingEvent ? state.pendingRaidNegotiation : null}
             colonySilver={state.resources.silver}
+            colonists={colonists}
             onDecision={(decision) => {
               resolveArrivalEvent(state, decision);
               forceUiSync();
             }}
             onRaidDecision={(pay) => {
               resolveRaidNegotiation(state, pay);
+              forceUiSync();
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* LAZY-LOADED STORYLET VIGNETTE & WILDERMYTH MORTAL CHOICE MODAL */}
+      {storyletChoiceOpen && (
+        <Suspense fallback={MODAL_LOADING_FALLBACK}>
+          <StoryletChoiceModal
+            state={state}
+            preferredMode={storyletModalMode}
+            onResolved={(message, ok) => {
+              setStoryletModalMode(null);
+              showToast(message, ok);
+              forceUiSync();
+            }}
+            onDismiss={(dismissedId, mode) => {
+              setStoryletModalMode(null);
+              if (mode === 'mortal') setDismissedMortalId(dismissedId);
+              else setDismissedStoryletId(dismissedId);
               forceUiSync();
             }}
           />

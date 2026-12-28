@@ -751,22 +751,36 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? { worldNews: state.worldNews.slice(-12) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > 24
-      ? { eventHistory: state.eventHistory.slice(0, 24) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 14 : 24)
+      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 14 : 24) }
       : {}),
-    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > 14
+    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 8 : 14)
       ? {
           campNews: {
             ...state.campNews,
-            entries: state.campNews.entries.slice(0, 14),
+            entries: state.campNews.entries.slice(0, aggressivePrune ? 8 : 14),
           },
         }
       : {}),
-    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 16 : 24)
+    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 12 : 24)
       ? {
           living: {
             ...state.living,
-            events: state.living.events.slice(-(aggressivePrune ? 16 : 24)),
+            events: state.living.events.slice(-(aggressivePrune ? 12 : 24)),
+          },
+        }
+      : {}),
+    ...(aggressivePrune && state.autonomy && Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 8
+      ? {
+          autonomy: {
+            ...state.autonomy,
+            projects: [
+              ...state.autonomy.projects.filter((pr) => pr.status !== 'used' && pr.status !== 'cancelled'),
+              ...state.autonomy.projects
+                .filter((pr) => pr.status === 'used' || pr.status === 'cancelled')
+                .slice(-4),
+            ],
+            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-8) : state.autonomy.log,
           },
         }
       : {}),
@@ -774,12 +788,15 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           campLife: {
             ...state.campLife,
-            facts: state.campLife.facts.slice(0, 24),
+            facts: state.campLife.facts.slice(0, aggressivePrune ? 12 : 24),
+            meals: Array.isArray(state.campLife.meals)
+              ? state.campLife.meals.slice(-(aggressivePrune ? 8 : 16))
+              : state.campLife.meals,
             ...(state.campLife.socialFeed
               ? {
                   socialFeed: {
                     ...state.campLife.socialFeed,
-                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, 6),
+                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, aggressivePrune ? 4 : 6),
                   },
                 }
               : {}),

@@ -1,13 +1,20 @@
+import { boostOrderPriority, getAutoSupplyQuotas, setQuotaTarget } from '../autoIndustry';
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { getColonyIndex } from '../colonyIndex';
 import { SECONDS_PER_DAY, TECH_TREE, TREE_WOOD } from '../constants';
-import { getColonyPower } from '../engine';
+import { getAmbientTemperature, getColonyPower } from '../engine';
 import { readyToHarvest } from '../harvest';
 import { canColonyReach } from '../pathfinding';
-import type { GameState, Pawn, PawnJob, Tile } from '../types';
+import { listTrackedItems } from '../production/itemLineage';
+import { getDominantPersonalityAxis, type PersonalityAxis } from '../social/bonds';
+import { peekPawnPsychology } from '../social/social';
+import { peekStoryletDirectorState } from '../story/storyletDirector18';
+import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
+import { getActiveFactionCommissions } from '../world/economy';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
+import { evaluatePassiveStorage } from './roomDynamics';
 
 const jobs = {
   build: ['builder','construction','Building'],
@@ -247,9 +254,12 @@ export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:st
     text:p.name+' will lead '+jobs[o.job][2].toLowerCase()+' as work opens up.'});
   sessions.delete(s);
   focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
+  const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:'priority:'+o.job+' -> '+p.name,
     status:'applied',reason:why||'Standing priority approved.',estTokens:leaderTokens,
+    ...(dirOut?.strategicNote?{strategicNote:dirOut.strategicNote}:{}),
+    ...(dirOut?.summary?{directiveSummary:dirOut.summary}:{}),
   },meta?.secrets);
   if(meta?.crewModel&&meta.crewModel!=='local'){
     recordCouncilFeed(s,{
@@ -306,6 +316,7 @@ function weighFocus(s:GameState,p:Pawn,options:Action[]){
 export function clearAdvice(s:GameState) {
   focuses.delete(s);
   sessions.delete(s);
+  civDirectors.delete(s);
 }
 
 export function acceptAdvice(s:GameState,brief:Brief,choice:number,reason:string):boolean {
@@ -382,9 +393,12 @@ function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:
   // Rotate the session object so outstanding replies cannot supersede this choice.
   sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,plan,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
+  const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:option.job+' -> '+candidate.worker.name,
     status:'applied',reason:note,estTokens:leaderTokens,
+    ...(dirOut?.strategicNote?{strategicNote:dirOut.strategicNote}:{}),
+    ...(dirOut?.summary?{directiveSummary:dirOut.summary}:{}),
   },meta?.secrets);
   if(meta?.crewModel&&meta.crewModel!=='local'){
     recordCouncilFeed(s,{
@@ -455,24 +469,24 @@ export function planOpportunity(s:GameState,p:Pawn,options:Action[],order:Job[],
 // no designation or permission changes, and no bonus to an emergency task.
 export function weighAdvice(s:GameState,p:Pawn,options:Action[]) {
   const a=currentAdvice(s);
-  if(!a)return weighFocus(s,p,options);
+  if(!a)return weighFocus(s,p,options) ?? weighCivDirectives(s,p,options);
   if(a.worker!==p||a.started||a.done||!calm(s)||!available(s,p)||s.kitchen?.order||
-     s.weaponOrders?.items?.length||options.length<2)return;
+     s.weaponOrders?.items?.length||options.length<2)return weighCivDirectives(s,p,options);
   const best=options.reduce((x,y)=>y.score>x.score?y:x);
   const offer=options.find(o=>o.jobType===a.job&&(!o.adviserSite||a.sites.has(target(o.adviserSite))));
-  if(!offer||offer===best||!routine(best.jobType))return;
+  if(!offer||offer===best||!routine(best.jobType))return weighCivDirectives(s,p,options);
   const [role]=jobs[a.job];
   const [competing]=jobs[best.jobType];
   const ceiling=scoreCeiling(s,p,competing);
   const nextScore=Math.min(ceiling,offer.score+10);
-  if(best.score>=ceiling||nextScore<=best.score)return;
+  if(best.score>=ceiling||nextScore<=best.score)return weighCivDirectives(s,p,options);
   if(!p.roles[role]||p.priorities?.[role]===0||
-     (p.priorities?.[role]??2)>(p.priorities?.[competing]??2))return;
+     (p.priorities?.[role]??2)>(p.priorities?.[competing]??2))return weighCivDirectives(s,p,options);
   const {brief,choices}=inspect(s);
   const peers=choices[brief.options.findIndex(o=>o.job===a.job)];
   const entry=peers?.find(c=>c.worker===p);
   if(!entry || a.policy!==permissions(s,p,a.job) ||
-    !(offer.adviserSite?a.sites.has(target(offer.adviserSite)):entry.sites.some(t=>a.sites.has(target(t)))))return;
+    !(offer.adviserSite?a.sites.has(target(offer.adviserSite)):entry.sites.some(t=>a.sites.has(target(t)))))return weighCivDirectives(s,p,options);
   offer.score=nextScore;
   return (winner:Action)=>{
     if(winner!==offer||!entry.sites.some(t=>p.job.targetX===t.x&&p.job.targetY===t.y&&a.sites.has(target(t))))return;
@@ -658,6 +672,8 @@ export interface CouncilFeedEntry {
   status: CouncilFeedStatus;
   reason: string;
   estTokens: number;
+  strategicNote?: string;
+  directiveSummary?: string;
 }
 
 export interface CouncilDecisionMeta {
@@ -668,6 +684,7 @@ export interface CouncilDecisionMeta {
   crewTokens?: number;
   crewReason?: string;
   crewFallback?: boolean;
+  directives?: LeaderCivDirectives;
   secrets?: string[];
 }
 
@@ -705,6 +722,12 @@ export function recordCouncilFeed(
   const safeModel = sanitizeCouncilText(entry.model || 'unknown', 64, extraSecrets) || 'unknown';
   const safeProposal = sanitizeCouncilText(entry.proposal || 'unknown', 80, extraSecrets) || 'unknown';
   const safeReason = sanitizeCouncilText(entry.reason || '', 160, extraSecrets) || 'Validated by local rules.';
+  const safeStrategicNote = entry.strategicNote
+    ? sanitizeCouncilText(entry.strategicNote, 140, extraSecrets)
+    : undefined;
+  const safeDirectiveSummary = entry.directiveSummary
+    ? sanitizeCouncilText(entry.directiveSummary, 140, extraSecrets)
+    : undefined;
   const record: CouncilFeedEntry = {
     id: `cf-${++councilFeedSeq}`,
     at: typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Math.round(s.gameTime * 10) / 10,
@@ -715,6 +738,8 @@ export function recordCouncilFeed(
     status: entry.status,
     reason: safeReason,
     estTokens: bounded(entry.estTokens, 100000, 0),
+    ...(safeStrategicNote ? { strategicNote: safeStrategicNote } : {}),
+    ...(safeDirectiveSummary ? { directiveSummary: safeDirectiveSummary } : {}),
   };
   const existing = councilFeeds.get(s) ?? [];
   const next = existing.length >= COUNCIL_FEED_MAX
@@ -949,6 +974,773 @@ export function estimateCouncilCallCost(opts: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Wave 9 — Deep Civilization Context Snapshot & Safe Leader Directives
+// ---------------------------------------------------------------------------
+
+export type DistrictFocus =
+  | 'production_hall'
+  | 'tavern'
+  | 'hearth_cafe'
+  | 'entertainment'
+  | 'fortify'
+  | 'balanced';
+
+export const VALID_DISTRICT_FOCUSES: readonly DistrictFocus[] = [
+  'production_hall',
+  'tavern',
+  'hearth_cafe',
+  'entertainment',
+  'fortify',
+  'balanced',
+];
+
+export type LeaderQuotaId = 'tools' | 'flour' | 'dressing' | 'weapons';
+
+export const VALID_LEADER_QUOTA_IDS: readonly LeaderQuotaId[] = [
+  'tools',
+  'flour',
+  'dressing',
+  'weapons',
+];
+
+export interface QuotaPriorityDirective {
+  id: LeaderQuotaId;
+  action: 'boost' | 'tune';
+  target?: number;
+}
+
+export type CrewMoraleVenue = 'tavern' | 'hearth_cafe' | 'entertainment' | 'auto';
+
+export const VALID_MORALE_VENUES: readonly CrewMoraleVenue[] = [
+  'tavern',
+  'hearth_cafe',
+  'entertainment',
+  'auto',
+];
+
+export interface CrewMoralePlan {
+  venue: CrewMoraleVenue;
+  minStress?: number;
+}
+
+export interface LeaderCivDirectives {
+  district_focus?: DistrictFocus;
+  quota_priority?: QuotaPriorityDirective;
+  crew_morale_plan?: CrewMoralePlan;
+  strategic_note?: string;
+}
+
+export interface ProductionStationCounts {
+  forge: number;
+  mill: number;
+  loom: number;
+  sewing_table: number;
+  herb_bench: number;
+}
+
+export interface SocialVenueCounts {
+  tavern_bar: number;
+  hearth_cafe: number;
+  game_hall: number;
+}
+
+export interface CivThermalStatus {
+  rooms: number;
+  coldCellars: number;
+  heatedBeds: number;
+  shelteredBeds: number;
+  totalBeds: number;
+  ambientTempC: number;
+}
+
+export interface CivStressSnapshot {
+  stress: number;
+  maxStress: 400;
+  level: 0 | 1 | 2 | 3 | 4;
+  dominantAxis: PersonalityAxis | 'balanced';
+  axisLabel: string;
+  stressedCount: number;
+}
+
+export interface CivSocietySnapshot {
+  topStressed: CivStressSnapshot;
+  bonds: number;
+  rivalries: number;
+  pendingStorylets: number;
+  innGuests: number;
+  factionCommissions: number;
+}
+
+export interface CivQuotaSnapshot {
+  id: LeaderQuotaId;
+  stock: number;
+  target: number;
+  seeking: boolean;
+  boosted: boolean;
+  paused: boolean;
+}
+
+export interface CivEconomySnapshot {
+  quotas: CivQuotaSnapshot[];
+  forgedHeirlooms: number;
+  foodBalance: {
+    meals: number;
+    rawFood: number;
+    mealsPerCrew: number;
+    cookableMeals: number;
+  };
+}
+
+export interface CivilizationContext {
+  districts: {
+    productionStations: ProductionStationCounts;
+    socialVenues: SocialVenueCounts;
+    thermal: CivThermalStatus;
+  };
+  society: CivSocietySnapshot;
+  economy: CivEconomySnapshot;
+  activeDirective?: {
+    district_focus?: DistrictFocus;
+    crew_morale_plan?: CrewMoraleVenue;
+  };
+}
+
+export interface ColonyBrief extends Brief {
+  planning?: boolean;
+  civ: CivilizationContext;
+}
+
+export interface ActiveCivDirectivesView {
+  districtFocus?: DistrictFocus;
+  moralePlan?: { venue: CrewMoraleVenue; minStress: number };
+  lastQuota?: QuotaPriorityDirective;
+  strategicNote?: string;
+  districtApplied: number;
+  moraleApplied: number;
+  until: number;
+}
+
+type StoredCivDirector = {
+  grant: number;
+  until: number;
+  districtFocus?: DistrictFocus;
+  moralePlan?: { venue: CrewMoraleVenue; minStress: number; until: number };
+  lastQuota?: QuotaPriorityDirective;
+  strategicNote?: string;
+  districtApplied: number;
+  moraleApplied: number;
+};
+
+// Transient off-GameState storage so civilizational directives NEVER bloat colony saves.
+const civDirectors = new WeakMap<GameState, StoredCivDirector>();
+
+const DISTRICT_STRUCTURES: Record<Exclude<DistrictFocus, 'balanced'>, ReadonlySet<StructureType>> = {
+  production_hall: new Set<StructureType>([
+    'forge', 'mill', 'loom', 'sewing_table', 'herb_bench', 'research_bench', 'shelf',
+  ]),
+  tavern: new Set<StructureType>(['tavern_bar', 'table', 'campfire', 'stove', 'lamp', 'torch']),
+  hearth_cafe: new Set<StructureType>(['hearth_cafe', 'table', 'heater', 'lamp', 'campfire']),
+  entertainment: new Set<StructureType>(['game_hall', 'horseshoe_pin', 'tavern_bar', 'hearth_cafe', 'table']),
+  fortify: new Set<StructureType>(['wood_wall', 'stone_wall', 'door', 'sandbag', 'spike_trap', 'turret', 'mortar']),
+};
+
+const DISTRICT_LABELS: Record<DistrictFocus, string> = {
+  production_hall: 'Production Hall',
+  tavern: 'Frontier Tavern',
+  hearth_cafe: 'Hearth Cafe',
+  entertainment: 'Entertainment Hall',
+  fortify: 'Fortify Perimeter',
+  balanced: 'Balanced Growth',
+};
+
+const MORALE_VENUE_LABELS: Record<CrewMoraleVenue, string> = {
+  tavern: 'Frontier Tavern',
+  hearth_cafe: 'Hearth Cafe',
+  entertainment: 'Entertainment Hall',
+  auto: 'Social Venue',
+};
+
+function pawnEffectiveStress(p: Pawn): number {
+  const psychStress = peekPawnPsychology(p).stress;
+  const legacyStress = (p as Pawn & { psychology?: { stress?: number } }).psychology?.stress ?? 0;
+  return bounded(Math.max(psychStress, legacyStress), 400, 0);
+}
+
+function activeCivDirector(s: GameState): StoredCivDirector | undefined {
+  const d = civDirectors.get(s);
+  if (!d) return undefined;
+  if (!handsFreeActive(s) || d.grant !== s.living?.sessions || s.gameTime >= d.until) {
+    civDirectors.delete(s);
+    return undefined;
+  }
+  if (d.moralePlan && s.gameTime >= d.moralePlan.until) {
+    delete d.moralePlan;
+  }
+  return d;
+}
+
+/** Read-only view of currently active Leader civilizational directives (never persisted in saves). */
+export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
+  const d = activeCivDirector(s);
+  if (!d) return null;
+  return {
+    ...(d.districtFocus ? { districtFocus: d.districtFocus } : {}),
+    ...(d.moralePlan ? { moralePlan: { venue: d.moralePlan.venue, minStress: d.moralePlan.minStress } } : {}),
+    ...(d.lastQuota ? { lastQuota: { ...d.lastQuota } } : {}),
+    ...(d.strategicNote ? { strategicNote: d.strategicNote } : {}),
+    districtApplied: d.districtApplied,
+    moraleApplied: d.moraleApplied,
+    until: d.until,
+  };
+}
+
+/** Crisp English summary line for the active civilizational directives. */
+export function civDirectiveLabel(s: GameState): string {
+  const d = activeCivDirector(s);
+  if (!d) return '';
+  const parts: string[] = [];
+  if (d.districtFocus) {
+    parts.push(`District: ${DISTRICT_LABELS[d.districtFocus]}`);
+  }
+  if (d.lastQuota) {
+    parts.push(
+      d.lastQuota.action === 'tune' && d.lastQuota.target !== undefined
+        ? `Quota: ${d.lastQuota.id} -> ${d.lastQuota.target}`
+        : `Quota: boost ${d.lastQuota.id}`,
+    );
+  }
+  if (d.moralePlan) {
+    parts.push(`Morale: ${MORALE_VENUE_LABELS[d.moralePlan.venue]}`);
+  }
+  return parts.join(' · ');
+}
+
+function hasBuiltVenueForMorale(s: GameState, venue: CrewMoraleVenue): boolean {
+  const counts = getColonyIndex(s).structureCounts;
+  if (venue === 'tavern') return (counts.tavern_bar ?? 0) > 0;
+  if (venue === 'hearth_cafe') return (counts.hearth_cafe ?? 0) > 0;
+  if (venue === 'entertainment') return (counts.game_hall ?? 0) > 0;
+  return (counts.tavern_bar ?? 0) + (counts.hearth_cafe ?? 0) + (counts.game_hall ?? 0) > 0;
+}
+
+function matchesMoraleVenueLabel(venue: CrewMoraleVenue, label: string): boolean {
+  if (venue === 'tavern') return label === 'Tavern';
+  if (venue === 'hearth_cafe') return label === 'Cafe';
+  if (venue === 'entertainment') return label === 'Game Hall';
+  return label === 'Tavern' || label === 'Cafe' || label === 'Game Hall';
+}
+
+export interface CivDirectiveOutcome {
+  ok: boolean;
+  applied: string[];
+  rejected: string[];
+  summary: string;
+  strategicNote?: string;
+}
+
+/**
+ * Strictly validate and safely apply Leader civilizational directives.
+ * Never spawns free buildings/items, never touches resources, and never overrides emergencies or player pauses.
+ */
+export function applyCivDirectives(
+  s: GameState,
+  directives: LeaderCivDirectives | undefined,
+  meta?: { secrets?: string[] },
+): CivDirectiveOutcome {
+  if (!directives || typeof directives !== 'object' || Array.isArray(directives)) {
+    return { ok: true, applied: [], rejected: [], summary: '' };
+  }
+  const hold = adviceHold(s);
+  if (hold || !s.living) {
+    return {
+      ok: false,
+      applied: [],
+      rejected: [hold || 'Autopilot session inactive.'],
+      summary: '',
+    };
+  }
+  const crewCount = s.pawns.filter(local).length;
+  const reserveWood = s.autonomy?.policy.reserve ?? 0;
+  const reservesHealthy =
+    s.resources.meal >= crewCount * 2 &&
+    s.resources.wood >= reserveWood;
+
+  const grant = s.living.sessions;
+  const existing = activeCivDirector(s);
+  const next: StoredCivDirector = existing
+    ? { ...existing, until: Math.max(existing.until, s.gameTime + 3 * SECONDS_PER_DAY) }
+    : {
+        grant,
+        until: s.gameTime + 3 * SECONDS_PER_DAY,
+        districtApplied: 0,
+        moraleApplied: 0,
+      };
+
+  const applied: string[] = [];
+  const rejected: string[] = [];
+  let changed = false;
+
+  if (directives.district_focus !== undefined) {
+    if ((VALID_DISTRICT_FOCUSES as readonly string[]).includes(directives.district_focus)) {
+      next.districtFocus = directives.district_focus;
+      applied.push(`district:${directives.district_focus}`);
+      changed = true;
+    } else {
+      rejected.push('Invalid district focus rejected.');
+    }
+  }
+
+  if (directives.quota_priority !== undefined) {
+    const qp = directives.quota_priority;
+    if (!(VALID_LEADER_QUOTA_IDS as readonly string[]).includes(qp.id)) {
+      rejected.push('Unsupported quota target rejected.');
+    } else if (!reservesHealthy) {
+      rejected.push('Colony reserves too low to raise quota priority.');
+    } else if (s.autoIndustry?.quotas?.[qp.id]?.paused) {
+      rejected.push(`Quota "${qp.id}" is paused by player.`);
+    } else if (qp.action === 'boost') {
+      if (boostOrderPriority(s, { kind: 'quota', id: qp.id }, true)) {
+        next.lastQuota = { id: qp.id, action: 'boost' };
+        applied.push(`quota:${qp.id}:boost`);
+        changed = true;
+      } else {
+        rejected.push(`Unable to boost quota "${qp.id}".`);
+      }
+    } else if (qp.action === 'tune' && typeof qp.target === 'number' && Number.isSafeInteger(qp.target) && qp.target >= 1 && qp.target <= 120) {
+      if (setQuotaTarget(s, qp.id, qp.target)) {
+        next.lastQuota = { id: qp.id, action: 'tune', target: qp.target };
+        applied.push(`quota:${qp.id}:target=${qp.target}`);
+        changed = true;
+      } else {
+        rejected.push(`Unable to tune quota "${qp.id}".`);
+      }
+    } else {
+      rejected.push('Invalid quota priority action or target rejected.');
+    }
+  }
+
+  if (directives.crew_morale_plan !== undefined) {
+    const mp = directives.crew_morale_plan;
+    if (!(VALID_MORALE_VENUES as readonly string[]).includes(mp.venue)) {
+      rejected.push('Unsupported morale venue rejected.');
+    } else if (!reservesHealthy) {
+      rejected.push('Colony reserves too low for leisure rotation.');
+    } else if (!hasBuiltVenueForMorale(s, mp.venue)) {
+      rejected.push(`No built ${MORALE_VENUE_LABELS[mp.venue]} available yet.`);
+    } else {
+      const minStress =
+        typeof mp.minStress === 'number' && Number.isSafeInteger(mp.minStress)
+          ? bounded(mp.minStress, 300, 40)
+          : 65;
+      next.moralePlan = {
+        venue: mp.venue,
+        minStress,
+        until: s.gameTime + 1.5 * SECONDS_PER_DAY,
+      };
+      applied.push(`morale:${mp.venue}`);
+      changed = true;
+    }
+  }
+
+  let strategicNote: string | undefined;
+  if (directives.strategic_note !== undefined) {
+    const cleanNote = sanitizeCouncilText(directives.strategic_note, 140, meta?.secrets);
+    if (cleanNote.length >= 4) {
+      strategicNote = cleanNote;
+      next.strategicNote = cleanNote;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    civDirectors.set(s, next);
+  }
+
+  return {
+    ok: applied.length > 0 || Boolean(strategicNote) || rejected.length === 0,
+    applied,
+    rejected,
+    summary: applied.join(' · '),
+    ...(strategicNote ? { strategicNote } : {}),
+  };
+}
+
+function weighCivDirectives(s: GameState, p: Pawn, options: Action[]) {
+  const dir = activeCivDirector(s);
+  if (!dir || !calm(s) || options.length < 2 || s.kitchen?.order || s.weaponOrders?.items?.length) return;
+  if (!availableForAssignment(s, p) || p.drafted || p.carrying || p.hp < p.maxHp * 0.5 || p.food < 30 || p.rest < 25) return;
+
+  const best = options.reduce((a, b) => (a.score > b.score ? a : b));
+  const bestRole = routineRole(best.jobType);
+  if (!bestRole) return;
+  const ceiling = scoreCeiling(s, p, bestRole);
+  if (best.score >= ceiling) return;
+
+  const crewCount = s.pawns.filter(local).length;
+  const reservesHealthy =
+    s.resources.meal >= crewCount * 2 &&
+    s.resources.wood >= (s.autonomy?.policy.reserve ?? 0);
+
+  // 1. Crew Morale Plan: guide stressed/tired colonists to built Frontier Tavern / Hearth Cafe / Entertainment Hall when safe.
+  if (dir.moralePlan && s.gameTime < dir.moralePlan.until && reservesHealthy) {
+    const stress = pawnEffectiveStress(p);
+    const needsBreak = stress >= dir.moralePlan.minStress || (p.joy ?? 75) < 48 || p.rest < 52;
+    if (needsBreak) {
+      const recOffer = options.find(
+        o => o.jobType === 'recreation' && matchesMoraleVenueLabel(dir.moralePlan!.venue, o.label),
+      );
+      if (recOffer && recOffer !== best) {
+        const nextScore = Math.min(ceiling, Math.max(recOffer.score + 16, best.score + 2));
+        if (nextScore > best.score) {
+          recOffer.score = nextScore;
+          const venueName = MORALE_VENUE_LABELS[dir.moralePlan.venue];
+          return (chosen: Action) => {
+            if (chosen !== recOffer) return;
+            dir.moraleApplied++;
+            recOffer.reason += ` · council morale plan (${venueName})`;
+          };
+        }
+      }
+    }
+  }
+
+  // 2. District Focus: gently nudge honest construction priority for matching real blueprints (never spawns free buildings).
+  if (dir.districtFocus && dir.districtFocus !== 'balanced' && available(s, p)) {
+    const targetStructures = DISTRICT_STRUCTURES[dir.districtFocus];
+    const buildOffer = options.find(
+      o =>
+        o.jobType === 'build' &&
+        o.adviserSite?.blueprint &&
+        targetStructures.has(o.adviserSite.blueprint.structure),
+    );
+    if (
+      buildOffer &&
+      buildOffer !== best &&
+      p.roles.builder &&
+      p.priorities?.builder !== 0 &&
+      (p.priorities?.builder ?? 2) <= (p.priorities?.[bestRole] ?? 2)
+    ) {
+      const nextScore = Math.min(ceiling, buildOffer.score + 9);
+      if (nextScore > best.score) {
+        buildOffer.score = nextScore;
+        const focusName = DISTRICT_LABELS[dir.districtFocus];
+        return (chosen: Action) => {
+          if (chosen !== buildOffer) return;
+          dir.districtApplied++;
+          buildOffer.reason += ` · district focus (${focusName})`;
+        };
+      }
+    }
+  }
+}
+
+/**
+ * Pure read-only civilizational telemetry packet (bounded token budget, zero API keys, zero colonist names/IDs/PII).
+ */
+export function adviserContext(s: GameState): CivilizationContext {
+  const idx = getColonyIndex(s);
+  const counts = idx.structureCounts;
+  const crew = s.pawns.filter(local);
+
+  // 1. Districts, Venues & Thermal Status
+  const productionStations: ProductionStationCounts = {
+    forge: bounded(counts.forge ?? 0, 99),
+    mill: bounded(counts.mill ?? 0, 99),
+    loom: bounded(counts.loom ?? 0, 99),
+    sewing_table: bounded(counts.sewing_table ?? 0, 99),
+    herb_bench: bounded(counts.herb_bench ?? 0, 99),
+  };
+  const socialVenues: SocialVenueCounts = {
+    tavern_bar: bounded(counts.tavern_bar ?? 0, 99),
+    hearth_cafe: bounded(counts.hearth_cafe ?? 0, 99),
+    game_hall: bounded(counts.game_hall ?? 0, 99),
+  };
+
+  let coldCellars = 0;
+  for (const roomId of idx.rooms.keys()) {
+    const storage = evaluatePassiveStorage(s, roomId);
+    if (
+      storage.kind === 'stone_cellar' ||
+      storage.kind === 'active_freezer' ||
+      (storage.insulation >= 0.8 && storage.roomTemp <= 5)
+    ) {
+      coldCellars++;
+    }
+  }
+
+  let heatedBeds = 0;
+  const bedTiles = [...(idx.structureTiles.bed ?? []), ...(idx.structureTiles.med_bed ?? [])];
+  for (const tile of bedTiles) {
+    const rid = idx.roomGrid[tile.y * idx.width + tile.x];
+    const room = rid > 0 ? idx.rooms.get(rid) : undefined;
+    const roomHeated = Boolean(room && (room.hasHeat || room.hasHeater));
+    const nearHeat =
+      roomHeated ||
+      idx.heatTiles.some(h => Math.hypot(tile.x - h.x, tile.y - h.y) <= h.radius);
+    if (nearHeat) heatedBeds++;
+  }
+
+  const thermal: CivThermalStatus = {
+    rooms: bounded(idx.rooms.size, 99),
+    coldCellars: bounded(coldCellars, 99),
+    heatedBeds: bounded(heatedBeds, 99),
+    shelteredBeds: bounded(idx.shelteredBeds, 99),
+    totalBeds: bounded(idx.totalBeds, 99),
+    ambientTempC: bounded(Math.round(getAmbientTemperature(s)), 80, -60),
+  };
+
+  // 2. Psychology & Society (strictly anonymous: zero pawn names or IDs)
+  let topPawn: Pawn | null = null;
+  let maxStress = -1;
+  let stressedCount = 0;
+  for (const p of crew) {
+    const stress = pawnEffectiveStress(p);
+    if (stress >= 100 || (p.joy ?? 75) < 40 || p.rest < 40) stressedCount++;
+    if (stress > maxStress) {
+      maxStress = stress;
+      topPawn = p;
+    }
+  }
+  const safeMaxStress = maxStress > 0 ? bounded(maxStress, 400, 0) : 0;
+  const stressLevel: 0 | 1 | 2 | 3 | 4 =
+    safeMaxStress >= 400 ? 4 : safeMaxStress >= 300 ? 3 : safeMaxStress >= 200 ? 2 : safeMaxStress >= 100 ? 1 : 0;
+  let dominantAxis: PersonalityAxis | 'balanced' = 'balanced';
+  let axisLabel = 'Steady';
+  if (topPawn) {
+    const dom = getDominantPersonalityAxis(topPawn);
+    dominantAxis = dom.axis;
+    axisLabel = sanitizeCouncilText(dom.label || dom.axis, 24) || dom.axis;
+  }
+
+  let bonds = 0;
+  let rivalries = 0;
+  const rels = s.relationships ?? {};
+  for (let i = 0; i < crew.length; i++) {
+    for (let j = i + 1; j < crew.length; j++) {
+      const ab = rels[crew[i].id]?.[crew[j].id];
+      const ba = rels[crew[j].id]?.[crew[i].id];
+      if (!ab && !ba) continue;
+      const isBond =
+        ab?.status === 'friend' || ab?.status === 'lover' || ab?.status === 'spouse' ||
+        ba?.status === 'friend' || ba?.status === 'lover' || ba?.status === 'spouse' ||
+        Math.max(ab?.opinion ?? 0, ba?.opinion ?? 0) >= 35;
+      const isRival =
+        ab?.status === 'rival' || ba?.status === 'rival' ||
+        Math.min(ab?.opinion ?? 0, ba?.opinion ?? 0) <= -25;
+      if (isRival) rivalries++;
+      else if (isBond) bonds++;
+    }
+  }
+
+  const sd = peekStoryletDirectorState(s);
+  const pendingStorylets = sd?.activeStorylet && sd.activeStorylet.status === 'pending' ? 1 : 0;
+
+  type ExternalCivProbe = GameState & {
+    geopoliticsLegacy17?: {
+      lodgingGuests?: Array<{ status?: string }>;
+      lineageRegistry?: { heirlooms?: Array<{ assetId?: string }> };
+    };
+    modularCraft?: {
+      com?: Array<{ id?: string; status?: string }>;
+    };
+  };
+  const ext = s as ExternalCivProbe;
+  const innGuests = bounded(
+    (ext.geopoliticsLegacy17?.lodgingGuests ?? []).filter(g => g?.status === 'staying').length,
+    99,
+  );
+
+  const commissionIds = new Set<string>();
+  for (const c of getActiveFactionCommissions(s)) {
+    commissionIds.add(c.id);
+  }
+  for (const c of ext.modularCraft?.com ?? []) {
+    if (c?.status === 'open' && typeof c.id === 'string') commissionIds.add(c.id);
+  }
+
+  // 3. Auto-Supply Quotas & Forged Heirlooms
+  const allQuotas = getAutoSupplyQuotas(s);
+  const quotas: CivQuotaSnapshot[] = VALID_LEADER_QUOTA_IDS.map(id => {
+    const found = allQuotas.find(q => q.id === id);
+    return {
+      id,
+      stock: bounded(found?.currentStock ?? 0, 999),
+      target: bounded(found?.target ?? 1, 500, 1),
+      seeking: Boolean(found?.seeking),
+      boosted: Boolean(found?.boosted),
+      paused: Boolean(found?.paused),
+    };
+  });
+
+  const heirloomIds = new Set<string>();
+  for (const item of listTrackedItems(s)) {
+    if (
+      item.heirloomTier === 'heirloom' ||
+      item.heirloomTier === 'legendary' ||
+      item.quality === 'masterwork'
+    ) {
+      heirloomIds.add(item.id);
+    }
+  }
+  for (const h of ext.geopoliticsLegacy17?.lineageRegistry?.heirlooms ?? []) {
+    if (typeof h?.assetId === 'string' && h.assetId) heirloomIds.add(h.assetId);
+  }
+
+  const meals = bounded(s.resources.meal);
+  const rawFood = bounded(s.resources.raw_food);
+  const mealsPerCrew = Number((meals / Math.max(1, crew.length)).toFixed(1));
+  const cookableMeals = Math.floor(rawFood / 2);
+
+  const activeDir = activeCivDirector(s);
+  return {
+    districts: {
+      productionStations,
+      socialVenues,
+      thermal,
+    },
+    society: {
+      topStressed: {
+        stress: safeMaxStress,
+        maxStress: 400,
+        level: stressLevel,
+        dominantAxis,
+        axisLabel,
+        stressedCount: bounded(stressedCount, 99),
+      },
+      bonds: bounded(bonds, 99),
+      rivalries: bounded(rivalries, 99),
+      pendingStorylets: bounded(pendingStorylets, 9),
+      innGuests,
+      factionCommissions: bounded(commissionIds.size, 99),
+    },
+    economy: {
+      quotas,
+      forgedHeirlooms: bounded(heirloomIds.size, 999),
+      foodBalance: {
+        meals,
+        rawFood,
+        mealsPerCrew,
+        cookableMeals,
+      },
+    },
+    ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan)
+      ? {
+          activeDirective: {
+            ...(activeDir.districtFocus ? { district_focus: activeDir.districtFocus } : {}),
+            ...(activeDir.moralePlan ? { crew_morale_plan: activeDir.moralePlan.venue } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Pure read-only rich colony brief combining survival job options with civilizational telemetry.
+ * Strictly anonymous (zero colonist names, zero IDs, zero API keys) and bounded token size.
+ */
+export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): ColonyBrief {
+  const base = opts?.planning ? planningBrief(s).brief : inspect(s).brief;
+  return {
+    day: bounded(base.day),
+    crew: bounded(base.crew),
+    meals: bounded(base.meals),
+    raw: bounded(base.raw),
+    wood: bounded(base.wood),
+    steel: bounded(base.steel),
+    ...(opts?.planning ? { planning: true } : {}),
+    options: base.options.map(o => ({
+      job: o.job,
+      skill: bounded(o.skill, 20),
+      priority: bounded(o.priority, 4, 1),
+      count: bounded(o.count, 9999, 1),
+    })),
+    civ: adviserContext(s),
+  };
+}
+
+function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationContext {
+  const ps = civ.districts.productionStations;
+  const sv = civ.districts.socialVenues;
+  const th = civ.districts.thermal;
+  const ts = civ.society.topStressed;
+  return {
+    districts: {
+      productionStations: {
+        forge: bounded(ps.forge, 99),
+        mill: bounded(ps.mill, 99),
+        loom: bounded(ps.loom, 99),
+        sewing_table: bounded(ps.sewing_table, 99),
+        herb_bench: bounded(ps.herb_bench, 99),
+      },
+      socialVenues: {
+        tavern_bar: bounded(sv.tavern_bar, 99),
+        hearth_cafe: bounded(sv.hearth_cafe, 99),
+        game_hall: bounded(sv.game_hall, 99),
+      },
+      thermal: {
+        rooms: bounded(th.rooms, 99),
+        coldCellars: bounded(th.coldCellars, 99),
+        heatedBeds: bounded(th.heatedBeds, 99),
+        shelteredBeds: bounded(th.shelteredBeds, 99),
+        totalBeds: bounded(th.totalBeds, 99),
+        ambientTempC: bounded(th.ambientTempC, 80, -60),
+      },
+    },
+    society: {
+      topStressed: {
+        stress: bounded(ts.stress, 400),
+        maxStress: 400,
+        level: ts.level >= 0 && ts.level <= 4 ? ts.level : 0,
+        dominantAxis: ts.dominantAxis,
+        axisLabel: sanitizeCouncilText(ts.axisLabel || 'Steady', 24) || 'Steady',
+        stressedCount: bounded(ts.stressedCount, 99),
+      },
+      bonds: bounded(civ.society.bonds, 99),
+      rivalries: bounded(civ.society.rivalries, 99),
+      pendingStorylets: bounded(civ.society.pendingStorylets, 9),
+      innGuests: bounded(civ.society.innGuests, 99),
+      factionCommissions: bounded(civ.society.factionCommissions, 99),
+    },
+    economy: {
+      quotas: (civ.economy.quotas ?? [])
+        .filter(q => (VALID_LEADER_QUOTA_IDS as readonly string[]).includes(q.id))
+        .slice(0, 4)
+        .map(q => ({
+          id: q.id,
+          stock: bounded(q.stock, 999),
+          target: bounded(q.target, 500, 1),
+          seeking: Boolean(q.seeking),
+          boosted: Boolean(q.boosted),
+          paused: Boolean(q.paused),
+        })),
+      forgedHeirlooms: bounded(civ.economy.forgedHeirlooms, 999),
+      foodBalance: {
+        meals: bounded(civ.economy.foodBalance.meals),
+        rawFood: bounded(civ.economy.foodBalance.rawFood),
+        mealsPerCrew: Number.isFinite(civ.economy.foodBalance.mealsPerCrew)
+          ? Math.max(0, Math.min(999, Number(civ.economy.foodBalance.mealsPerCrew.toFixed(1))))
+          : 0,
+        cookableMeals: bounded(civ.economy.foodBalance.cookableMeals),
+      },
+    },
+    ...(civ.activeDirective
+      ? {
+          activeDirective: {
+            ...(civ.activeDirective.district_focus &&
+            (VALID_DISTRICT_FOCUSES as readonly string[]).includes(civ.activeDirective.district_focus)
+              ? { district_focus: civ.activeDirective.district_focus }
+              : {}),
+            ...(civ.activeDirective.crew_morale_plan &&
+            (VALID_MORALE_VENUES as readonly string[]).includes(civ.activeDirective.crew_morale_plan)
+              ? { crew_morale_plan: civ.activeDirective.crew_morale_plan }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 export interface CouncilInferenceRequest {
   provider: CouncilProviderId;
   role: 'leader' | 'crew';
@@ -963,6 +1755,7 @@ export type CouncilInfer = (req: CouncilInferenceRequest, signal?: AbortSignal) 
 export interface CouncilVoteResult {
   choice: number;
   reason: string;
+  directives?: LeaderCivDirectives;
   worker?: number;
   workerReason?: string;
   memberFailed?: boolean;
@@ -981,8 +1774,130 @@ function isPlainObject(x: unknown): x is Record<string, unknown> {
   return x != null && typeof x === 'object' && !Array.isArray(x);
 }
 
-function parseStrictCouncilVote(raw: string, count: number, secretToBlock?: string): { choice: number; reason: string } {
-  if (typeof raw !== 'string' || raw.length > 800) {
+const UNSAFE_TEXT_RE = /[<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|https?:|www\.|\bsk-(?:proj-|ant-|svcacct-)?[\w-]{8,}|\bAIza[0-9A-Za-z_-]{12,}/i;
+
+function isSafeCouncilString(value: unknown, minLen: number, maxLen: number, secretToBlock?: string): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length < minLen || value.length > maxLen) return false;
+  if (UNSAFE_TEXT_RE.test(value)) return false;
+  if (secretToBlock && secretToBlock.length >= 6 && value.includes(secretToBlock)) return false;
+  return true;
+}
+
+const ALLOWED_LEADER_VOTE_KEYS = new Set([
+  'choice',
+  'reason',
+  'district_focus',
+  'quota_priority',
+  'crew_morale_plan',
+  'strategic_note',
+]);
+
+function parseLeaderDirectives(
+  parsed: Record<string, unknown>,
+  secretToBlock?: string,
+): LeaderCivDirectives | undefined {
+  const directives: LeaderCivDirectives = {};
+  let hasAny = false;
+
+  if (parsed.district_focus !== undefined && parsed.district_focus !== null) {
+    if (
+      typeof parsed.district_focus !== 'string' ||
+      !(VALID_DISTRICT_FOCUSES as readonly string[]).includes(parsed.district_focus)
+    ) {
+      throw new CouncilError('Invalid district_focus directive rejected. Local AI continues.', 502);
+    }
+    directives.district_focus = parsed.district_focus as DistrictFocus;
+    hasAny = true;
+  }
+
+  if (parsed.quota_priority !== undefined && parsed.quota_priority !== null) {
+    const qp = parsed.quota_priority;
+    if (typeof qp === 'string') {
+      if (!(VALID_LEADER_QUOTA_IDS as readonly string[]).includes(qp)) {
+        throw new CouncilError('Invalid quota_priority directive rejected. Local AI continues.', 502);
+      }
+      directives.quota_priority = { id: qp as LeaderQuotaId, action: 'boost' };
+      hasAny = true;
+    } else if (isPlainObject(qp)) {
+      const qKeys = Object.keys(qp);
+      if (qKeys.some(k => k !== 'id' && k !== 'action' && k !== 'target')) {
+        throw new CouncilError('Unexpected fields in quota_priority rejected. Local AI continues.', 502);
+      }
+      if (typeof qp.id !== 'string' || !(VALID_LEADER_QUOTA_IDS as readonly string[]).includes(qp.id)) {
+        throw new CouncilError('Invalid quota_priority id rejected. Local AI continues.', 502);
+      }
+      const action = qp.action === undefined ? (qp.target !== undefined ? 'tune' : 'boost') : qp.action;
+      if (action !== 'boost' && action !== 'tune') {
+        throw new CouncilError('Invalid quota_priority action rejected. Local AI continues.', 502);
+      }
+      if (action === 'tune') {
+        if (!Number.isSafeInteger(qp.target) || (qp.target as number) < 1 || (qp.target as number) > 120) {
+          throw new CouncilError('Out-of-range quota_priority target rejected. Local AI continues.', 502);
+        }
+        directives.quota_priority = { id: qp.id as LeaderQuotaId, action: 'tune', target: qp.target as number };
+      } else {
+        if (qp.target !== undefined) {
+          throw new CouncilError('Unexpected target on boost quota_priority rejected. Local AI continues.', 502);
+        }
+        directives.quota_priority = { id: qp.id as LeaderQuotaId, action: 'boost' };
+      }
+      hasAny = true;
+    } else {
+      throw new CouncilError('Invalid quota_priority payload rejected. Local AI continues.', 502);
+    }
+  }
+
+  if (parsed.crew_morale_plan !== undefined && parsed.crew_morale_plan !== null) {
+    const mp = parsed.crew_morale_plan;
+    if (typeof mp === 'string') {
+      if (!(VALID_MORALE_VENUES as readonly string[]).includes(mp)) {
+        throw new CouncilError('Invalid crew_morale_plan venue rejected. Local AI continues.', 502);
+      }
+      directives.crew_morale_plan = { venue: mp as CrewMoraleVenue };
+      hasAny = true;
+    } else if (isPlainObject(mp)) {
+      const mKeys = Object.keys(mp);
+      if (mKeys.some(k => k !== 'venue' && k !== 'minStress')) {
+        throw new CouncilError('Unexpected fields in crew_morale_plan rejected. Local AI continues.', 502);
+      }
+      if (typeof mp.venue !== 'string' || !(VALID_MORALE_VENUES as readonly string[]).includes(mp.venue)) {
+        throw new CouncilError('Invalid crew_morale_plan venue rejected. Local AI continues.', 502);
+      }
+      if (mp.minStress !== undefined) {
+        if (!Number.isSafeInteger(mp.minStress) || (mp.minStress as number) < 40 || (mp.minStress as number) > 300) {
+          throw new CouncilError('Out-of-range crew_morale_plan minStress rejected. Local AI continues.', 502);
+        }
+        directives.crew_morale_plan = { venue: mp.venue as CrewMoraleVenue, minStress: mp.minStress as number };
+      } else {
+        directives.crew_morale_plan = { venue: mp.venue as CrewMoraleVenue };
+      }
+      hasAny = true;
+    } else {
+      throw new CouncilError('Invalid crew_morale_plan payload rejected. Local AI continues.', 502);
+    }
+  }
+
+  if (parsed.strategic_note !== undefined && parsed.strategic_note !== null) {
+    if (!isSafeCouncilString(parsed.strategic_note, 4, 140, secretToBlock)) {
+      throw new CouncilError('Unsafe strategic_note rejected. Local AI continues.', 502);
+    }
+    directives.strategic_note = parsed.strategic_note.trim();
+    hasAny = true;
+  }
+
+  return hasAny ? directives : undefined;
+}
+
+function parseStrictCouncilVote(
+  raw: string,
+  count: number,
+  secretToBlock?: string,
+  role: 'leader' | 'crew' = 'leader',
+): { choice: number; reason: string; directives?: LeaderCivDirectives } {
+  const maxRawLen = role === 'leader' ? 1200 : 650;
+  if (typeof raw !== 'string' || raw.length > maxRawLen) {
     throw new CouncilError('No usable suggestion received. Local AI continues.', 502);
   }
   const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -996,7 +1911,14 @@ function parseStrictCouncilVote(raw: string, count: number, secretToBlock?: stri
     throw new CouncilError('Unexpected council payload rejected. Local AI continues.', 502);
   }
   const keys = Object.keys(parsed);
-  if (keys.length !== 2 || !keys.includes('choice') || !keys.includes('reason')) {
+  if (!keys.includes('choice') || !keys.includes('reason')) {
+    throw new CouncilError('Missing required fields in council reply rejected. Local AI continues.', 502);
+  }
+  if (role === 'crew') {
+    if (keys.length !== 2) {
+      throw new CouncilError('Crew model may only return tactical choice and reason. Local AI continues.', 502);
+    }
+  } else if (keys.some(k => !ALLOWED_LEADER_VOTE_KEYS.has(k))) {
     throw new CouncilError('Unexpected fields in council reply rejected. Local AI continues.', 502);
   }
   const choice = parsed.choice;
@@ -1004,16 +1926,15 @@ function parseStrictCouncilVote(raw: string, count: number, secretToBlock?: stri
   if (!Number.isSafeInteger(choice) || (choice as number) < 0 || (choice as number) >= count) {
     throw new CouncilError('Out-of-range council choice rejected. Local AI continues.', 502);
   }
-  if (
-    typeof reason !== 'string' ||
-    reason.trim().length < 4 ||
-    reason.length > 160 ||
-    /[<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|https?:|www\.|\bsk-[\w-]{8,}|\bAIza[0-9A-Za-z_-]{12,}/i.test(reason) ||
-    (secretToBlock && secretToBlock.length >= 6 && reason.includes(secretToBlock))
-  ) {
+  if (!isSafeCouncilString(reason, 4, 160, secretToBlock)) {
     throw new CouncilError('Unsafe council reason rejected. Local AI continues.', 502);
   }
-  return { choice: choice as number, reason: reason.trim() };
+  const directives = role === 'leader' ? parseLeaderDirectives(parsed, secretToBlock) : undefined;
+  return {
+    choice: choice as number,
+    reason: reason.trim(),
+    ...(directives ? { directives } : {}),
+  };
 }
 
 /** Provider-agnostic Leader -> Crew council orchestrator with strict anonymous brief snapshot and vote validation. */
@@ -1023,6 +1944,7 @@ export async function requestCouncilAdvice(
     leaderModel: string;
     crewModel?: string;
     planning?: boolean;
+    civContext?: CivilizationContext;
     secretToBlock?: string;
   },
   brief: Brief,
@@ -1042,6 +1964,7 @@ export async function requestCouncilAdvice(
     throw new CouncilError('At least two safe job options are required.', 422);
   }
   // Snapshot only anonymous scalar fields — never names, pawn IDs, or save state.
+  const safeCiv = config.civContext ? sanitizeCivContextForPrompt(config.civContext) : undefined;
   const safeBrief = {
     day: bounded(brief.day),
     crew: bounded(brief.crew, 9999, 1),
@@ -1056,6 +1979,7 @@ export async function requestCouncilAdvice(
       priority: bounded(o.priority, 4, 1),
       count: bounded(o.count, 9999, 1),
     })),
+    ...(safeCiv ? { civ: safeCiv } : {}),
   };
   const safeCrew = crewOptions?.map(row =>
     row.slice(0, 6).map(p => ({
@@ -1077,9 +2001,13 @@ export async function requestCouncilAdvice(
 
   const leaderInstructions =
     (config.planning
-      ? 'Set a standing colony work priority for the next shifts. Count is relative demand, 1 is maintenance only. Protect food, shelter and scarce materials.'
-      : 'Choose one routine job for a survival colony. Protect two meals per person. Two raw food make a meal. Priority 1 is highest. Count means available work.') +
-    ' Return JSON only: {"choice":0,"reason":"short English reason"}. Use a zero-based options index under 100 chars. No links or commands.';
+      ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, and heirlooms.'
+      : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
+    ' Return JSON only: {"choice":0,"reason":"short English reason"} plus optional safe fields: ' +
+    '"district_focus":"production_hall|tavern|hearth_cafe|entertainment|fortify|balanced", ' +
+    '"quota_priority":{"id":"tools|dressing|flour|weapons","action":"boost|tune","target":10}, ' +
+    '"crew_morale_plan":{"venue":"tavern|hearth_cafe|entertainment|auto"}, ' +
+    '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';
   const leaderRaw = await infer(
     {
       provider: config.provider,
@@ -1096,7 +2024,7 @@ export async function requestCouncilAdvice(
     err.name = 'AbortError';
     throw err;
   }
-  const leaderVote = parseStrictCouncilVote(leaderRaw, safeBrief.options.length, config.secretToBlock);
+  const leaderVote = parseStrictCouncilVote(leaderRaw, safeBrief.options.length, config.secretToBlock, 'leader');
   const leaderTokens = estimateSingleCallTokens('leader', safeBrief.options.length);
 
   const candidates = safeCrew?.[leaderVote.choice];
@@ -1104,6 +2032,7 @@ export async function requestCouncilAdvice(
     return {
       choice: leaderVote.choice,
       reason: leaderVote.reason,
+      ...(leaderVote.directives ? { directives: leaderVote.directives } : {}),
       used: 1,
       leaderTokens,
       crewTokens: 0,
@@ -1116,6 +2045,7 @@ export async function requestCouncilAdvice(
       return {
         choice: leaderVote.choice,
         reason: leaderVote.reason,
+        ...(leaderVote.directives ? { directives: leaderVote.directives } : {}),
         memberFailed: true,
         used: 1,
         leaderTokens,
@@ -1124,8 +2054,8 @@ export async function requestCouncilAdvice(
     }
     used = 2;
     const crewInstructions =
-      'Choose one eligible worker for this job. Prefer skill (0-20), rest and food (0-100, higher is better).' +
-      ' Return JSON only: {"choice":0,"reason":"short English reason"}. Use a zero-based candidates index under 100 chars. No links or commands.';
+      'Tactical Crew Advisor: choose one eligible worker for this shift based on skill (0-20), rest and food (0-100, higher is better). Speak in crisp tactical colonist shift voice only; never emit colony-wide district or quota directives.' +
+      ' Return JSON only: {"choice":0,"reason":"short English tactical shift reason"}. Use a zero-based candidates index under 100 chars. No extra fields, links or commands.';
     const crewRaw = await infer(
       {
         provider: config.provider,
@@ -1142,10 +2072,11 @@ export async function requestCouncilAdvice(
       err.name = 'AbortError';
       throw err;
     }
-    const crewVote = parseStrictCouncilVote(crewRaw, candidates.length, config.secretToBlock);
+    const crewVote = parseStrictCouncilVote(crewRaw, candidates.length, config.secretToBlock, 'crew');
     return {
       choice: leaderVote.choice,
       reason: leaderVote.reason,
+      ...(leaderVote.directives ? { directives: leaderVote.directives } : {}),
       worker: crewVote.choice,
       workerReason: crewVote.reason,
       used,
@@ -1157,6 +2088,7 @@ export async function requestCouncilAdvice(
     return {
       choice: leaderVote.choice,
       reason: leaderVote.reason,
+      ...(leaderVote.directives ? { directives: leaderVote.directives } : {}),
       memberFailed: true,
       used,
       leaderTokens,
@@ -1177,7 +2109,7 @@ function providerHttpError(provider: CouncilProviderId, status: number): Council
   }
 }
 
-/** Secure multi-provider HTTP transport for Gemini, Anthropic, and Custom OpenAI-Compatible / Subscription Bridge. */
+/** Secure multi-provider HTTP transport for OpenAI, Gemini, Anthropic, and Custom OpenAI-Compatible / Subscription Bridge. */
 export async function requestProviderCouncil(
   config: {
     provider: CouncilProviderId;
@@ -1186,6 +2118,7 @@ export async function requestProviderCouncil(
     leaderModel: string;
     crewModel?: string;
     planning?: boolean;
+    civContext?: CivilizationContext;
   },
   brief: Brief,
   crewOptions: Profile[][] | undefined,
@@ -1211,6 +2144,7 @@ export async function requestProviderCouncil(
       leaderModel: config.leaderModel,
       crewModel: config.crewModel,
       planning: config.planning,
+      civContext: config.civContext,
       secretToBlock: trimmedKey || undefined,
     },
     brief,
@@ -1223,6 +2157,7 @@ export async function requestProviderCouncil(
       try {
         let url = validEp.url;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const maxTokens = req.role === 'leader' ? 360 : 180;
         let body: object;
 
         if (config.provider === 'gemini') {
@@ -1233,7 +2168,7 @@ export async function requestProviderCouncil(
             contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
             generationConfig: {
               responseMimeType: 'application/json',
-              maxOutputTokens: 256,
+              maxOutputTokens: maxTokens,
               temperature: 0.2,
             },
           };
@@ -1243,7 +2178,7 @@ export async function requestProviderCouncil(
           headers['anthropic-dangerous-direct-browser-access'] = 'true';
           body = {
             model: req.model,
-            max_tokens: 256,
+            max_tokens: maxTokens,
             system: req.instructions,
             messages: [{ role: 'user', content: req.prompt }],
           };
@@ -1254,14 +2189,14 @@ export async function requestProviderCouncil(
             instructions: req.instructions,
             input: req.prompt,
             store: false,
-            max_output_tokens: 256,
+            max_output_tokens: maxTokens,
           };
         } else {
           // custom_bridge (OpenAI-compatible /v1/chat/completions)
           if (trimmedKey) headers['Authorization'] = `Bearer ${trimmedKey}`;
           body = {
             model: req.model,
-            max_tokens: 256,
+            max_tokens: maxTokens,
             temperature: 0.2,
             response_format: { type: 'json_object' },
             messages: [
@@ -1318,6 +2253,9 @@ export async function requestProviderCouncil(
           return textBlock.text;
         }
         if (config.provider === 'openai') {
+          if (data.error || data.incomplete_details || (typeof data.status === 'string' && data.status !== 'completed')) {
+            throw new CouncilError('OpenAI returned an incomplete decision.', 502);
+          }
           const out = Array.isArray(data.output) ? data.output : [];
           const msg = out.find((item: unknown) => isPlainObject(item) && item.type === 'message');
           const content = msg && Array.isArray(msg.content) ? msg.content : [];

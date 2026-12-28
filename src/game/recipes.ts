@@ -120,7 +120,12 @@ export function gatherIngredient(s:GameState,type:Ingredient,amount:number) {
 }
 
 export function mealTarget(s:GameState) {
-  return Math.max(8,s.pawns.filter(p=>p.faction==='colony'&&!p.dead).length*5);
+  const colonists=s.pawns.filter(p=>p.faction==='colony'&&!p.dead).length;
+  const base=Math.max(8,colonists*5);
+  if (s.resources.raw_food>=36 && (s.day>=3 || (s.day>=2 && Boolean(s.autopilot?.enabled)))) {
+    return Math.max(base,Math.min(45,colonists*10));
+  }
+  return base;
 }
 
 export function storyCook(s:GameState,p:Pawn) {
@@ -161,6 +166,30 @@ export function restoreKitchen(s:GameState) {
 function fits(dish:Dish,raw:number,goods:Pantry) {
   const recipe=recipes[dish];
   return raw>=recipe.raw && ingredients.every(id=>goods[id]>=(recipe.use[id]??0));
+}
+
+export function autoSurplusDish(s:GameState):Dish|undefined {
+  if (s.kitchen?.order || s.kitchen?.version!==1) return undefined;
+  const target=mealTarget(s);
+  if (s.resources.raw_food<36 || s.resources.meal<4 || s.resources.meal>=target) return undefined;
+  const goods=pantry(s);
+  let raw=stock(s.resources.raw_food);
+  let waiting=0;
+  for (const p of s.pawns) {
+    if (p.job.type!=='cook'||p.faction!=='colony'||p.dead||p.downed||p.awayOnExpeditionId) continue;
+    const recipe=validDish(p.job.dish)?recipes[p.job.dish]:recipes.standard;
+    if (p.job.dish && p.job.dish!=='standard') {
+      for (const type of ingredients) goods[type]=Math.max(0,goods[type]-(recipe.use[type]??0));
+    }
+    raw=Math.max(0,raw-recipe.raw);
+    take(goods,Math.max(0,total(goods)-raw));
+    waiting++;
+  }
+  if (s.resources.meal+waiting>=target) return undefined;
+  const heartyMenu:Dish[]=['feast','chili','stew','skewer','berryCakes','flatbread','riceBowl','soup','baked','cakes','broth','roast','mash','venison'];
+  const last=s.kitchen.latest?.dish;
+  const start=last ? (heartyMenu.indexOf(last)+1)%heartyMenu.length : 0;
+  return heartyMenu.slice(start).concat(heartyMenu.slice(0,start)).find(id=>fits(id,raw,goods));
 }
 
 export function kitchenPlan(s:GameState) {
@@ -207,7 +236,11 @@ export function kitchenPlan(s:GameState) {
 }
 
 export function recipeStillValid(s:GameState,p:Pawn) {
-  if (!s.kitchen?.order || storyCook(s,p)) return !p.job.dish && s.resources.raw_food>=2;
+  if (!s.kitchen?.order || storyCook(s,p)) {
+    if (!p.job.dish) return s.resources.raw_food>=2;
+    return !storyCook(s,p) && validDish(p.job.dish) && !recipes[p.job.dish].care &&
+      s.resources.meal<mealTarget(s) && fits(p.job.dish,s.resources.raw_food,pantry(s));
+  }
   const {menu,target,paused}=s.kitchen.order;
   const dish=p.job.dish;
   return !paused && validDish(dish) && (menu===dish || (menu==='auto' && !recipes[dish].care)) &&
