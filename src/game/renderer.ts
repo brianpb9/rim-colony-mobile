@@ -1743,6 +1743,26 @@ function drawStructure(
       lowPerf,
       reducedMotion
     );
+  } else if (isWave36StructTempType(rawStructType)) {
+    const meta = s as unknown as {
+      isOpen?: boolean;
+      fuelWood?: number;
+      comfortLinked?: boolean;
+      quality?: string;
+      powered?: boolean;
+    };
+    drawWave36StructTempSprite(ctx, rawStructType, px, py, {
+      powered: typeof meta.powered === 'boolean' ? meta.powered : powered,
+      isOpen: typeof meta.isOpen === 'boolean' ? meta.isOpen : undefined,
+      fuelWood: typeof meta.fuelWood === 'number' ? meta.fuelWood : undefined,
+      comfortLinked: typeof meta.comfortLinked === 'boolean' ? meta.comfortLinked : undefined,
+      quality: typeof meta.quality === 'string' ? meta.quality : undefined,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tile.x,
+      tileY: tile.y,
+    });
   } else switch (s.type) {
     case 'wood_wall':
       drawConnectedWall(ctx, state, colonyIdx, tile, px, py, false, darkness, lowPerf);
@@ -9688,6 +9708,8 @@ export function renderGame(
   drawLiveCivicLandmarks(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
   drawLiveCompanionPets(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
   drawLiveMountsAndVessels(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
+  // Wave 36: Passive 2.5D Structures, Furniture, Temperature & Recreation hook (draws nothing on empty state)
+  drawLiveStructuresTemp(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -22573,7 +22595,7 @@ export function drawLiveCivicLandmarks(
       const st = row[tx]?.structure;
       if (!st) continue;
       const stType = st.type as string;
-      if (WAVE31_CIVIC_LANDMARK_SET.has(stType)) {
+      if (stType !== 'autodoor' && WAVE31_CIVIC_LANDMARK_SET.has(stType)) {
         drawCivicLandmarkAccent(
           ctx,
           tx * TILE_SIZE,
@@ -23558,6 +23580,1034 @@ export function drawNemesisRivalBadge(
 
   ctx.restore();
 }
+
+// ============================================================================
+// WAVE 36 TRACK 2: 2.5D RimWorld Structures, Furniture, Temperature & Recreation
+// (100% deterministic, zero PRNG calls, NaN-safe, lowPerf-culled, Suite-203-safe)
+// ============================================================================
+
+export const WAVE36_STRUCT_TEMP_IDS = [
+  'autodoor',
+  'bridge',
+  'roof_column',
+  'fence',
+  'double_bed',
+  'royal_bed',
+  'hospital_bed',
+  'vitals_monitor',
+  'dresser',
+  'end_table',
+  'vent',
+  'passive_cooler',
+  'chess_table',
+  'billiards_table',
+] as const;
+
+export type Wave36StructTempId = (typeof WAVE36_STRUCT_TEMP_IDS)[number];
+
+const WAVE36_STRUCT_TEMP_SET: ReadonlySet<string> = new Set(WAVE36_STRUCT_TEMP_IDS);
+
+export function isWave36StructTempType(type: string | null | undefined): type is Wave36StructTempId {
+  return typeof type === 'string' && WAVE36_STRUCT_TEMP_SET.has(type);
+}
+
+export interface Wave36StructTempDrawOptions {
+  powered?: boolean;
+  isOpen?: boolean;
+  fuelWood?: number;
+  comfortLinked?: boolean;
+  quality?: string;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  tileX?: number;
+  tileY?: number;
+}
+
+/**
+ * Draws a crisp 2.5D RimWorld Structures, Furniture, Temperature & Recreation sprite
+ * at top-left pixel coordinates `(px, py)` for a single `TILE_SIZE` tile.
+ * Strictly deterministic (time + tileHash), NaN-safe, lowPerf-culled, and Suite-203 color-safe.
+ */
+export function drawWave36StructTempSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave36StructTempId,
+  px: number,
+  py: number,
+  opts?: Wave36StructTempDrawOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const safeTime = finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const animT = reducedMotion ? 0 : safeTime;
+  const powered = opts?.powered ?? true;
+  const isOpen = opts?.isOpen ?? (kind === 'vent');
+  const fuelWood = Math.max(0, finiteOr(opts?.fuelWood ?? 50, 50));
+  const comfortLinked = opts?.comfortLinked ?? true;
+  const tx = finiteOr(opts?.tileX ?? Math.round(px / TILE_SIZE), 0);
+  const ty = finiteOr(opts?.tileY ?? Math.round(py / TILE_SIZE), 0);
+  const seed = tileHash(tx, ty);
+
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  switch (kind) {
+    case 'autodoor': {
+      // Heavy brushed-steel armored door frame with 2.5D top header lintel
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.fillRect(px + 3, py + TILE_SIZE - 5, TILE_SIZE - 6, 4);
+
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5, py + 3.5, TILE_SIZE - 5, TILE_SIZE - 7, 2.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // 2.5D top lintel bevel
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(px + 4, py + 4.5, TILE_SIZE - 8, 4.5);
+
+      // Pneumatic split steel sliding leaves (part smoothly when open)
+      const slideGap = isOpen ? 5.5 : 0.8;
+      const leafW = Math.max(4, (TILE_SIZE - 12) * 0.5 - slideGap);
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(px + 5.5, py + 9.5, leafW, TILE_SIZE - 15);
+      ctx.fillRect(px + TILE_SIZE - 5.5 - leafW, py + 9.5, leafW, TILE_SIZE - 15);
+
+      // Brushed specular highlight ribs on leaves
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(px + 6.5, py + 11, Math.max(1.5, leafW - 2), 2);
+      ctx.fillRect(px + TILE_SIZE - 4.5 - leafW, py + 11, Math.max(1.5, leafW - 2), 2);
+
+      // Sensor housing on top lintel
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(cx - 5, py + 5.2, 10, 3.2);
+
+      if (powered) {
+        // Powered: glowing cyan optical LED + subtle status pip + optical scan beam
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.arc(cx - 1.8, py + 6.8, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(cx + 2.0, py + 6.8, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle energized center seam
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(cx - 0.7, py + 9.5, 1.4, TILE_SIZE - 15);
+
+        if (!lowPerf) {
+          const scanA = 0.24 + Math.sin(animT * 4.2 + seed * 6.28) * 0.1;
+          ctx.strokeStyle = `rgba(34, 211, 238, ${scanA.toFixed(3)})`;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(cx, py + 9.0);
+          ctx.lineTo(cx, py + TILE_SIZE - 5.5);
+          ctx.stroke();
+        }
+      } else {
+        // Blackout: dim sensor + prominent amber manual release latch across center seam
+        ctx.fillStyle = '#475569';
+        ctx.beginPath();
+        ctx.arc(cx - 1.8, py + 6.8, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(cx + 2.0, py + 6.8, 1.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Heavy amber manual fallback latch bar & pull handle
+        ctx.fillStyle = '#f59e0b';
+        ctx.strokeStyle = '#78350f';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.roundRect(cx - 5.2, cy - 2.2, 10.4, 5.4, 1.4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(cx - 3.2, cy - 0.8, 6.4, 2.2);
+        ctx.fillStyle = '#92400e';
+        ctx.beginPath();
+        ctx.arc(cx, cy + 0.5, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'bridge': {
+      // Wooden river-crossing bridge: pilings, weathered oak deck planks, log side rails
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+      ctx.fillRect(px + 2, py + TILE_SIZE - 4, TILE_SIZE - 4, 3.5);
+
+      // Underwater/ground support pilings
+      ctx.fillStyle = '#451a03';
+      ctx.fillRect(px + 4, py + TILE_SIZE - 7, 4.5, 6);
+      ctx.fillRect(px + TILE_SIZE - 8.5, py + TILE_SIZE - 7, 4.5, 6);
+
+      // Parallel weathered timber deck planks
+      const plankColors = ['#a16207', '#92400e', '#b45309', '#92400e', '#a16207'];
+      const plankW = (TILE_SIZE - 4) / plankColors.length;
+      for (let i = 0; i < plankColors.length; i++) {
+        const shadeIdx = (i + Math.floor(seed * 5)) % plankColors.length;
+        ctx.fillStyle = plankColors[shadeIdx];
+        ctx.fillRect(px + 2 + i * plankW, py + 6, plankW - 1.0, TILE_SIZE - 13);
+        ctx.fillStyle = '#451a03';
+        ctx.fillRect(px + 2 + (i + 1) * plankW - 1.0, py + 6, 1.0, TILE_SIZE - 13);
+      }
+
+      // Upper & lower log side rails with highlight bevel
+      ctx.fillStyle = '#713f12';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.0;
+      ctx.fillRect(px + 1.5, py + 4, TILE_SIZE - 3, 4.2);
+      ctx.strokeRect(px + 1.5, py + 4, TILE_SIZE - 3, 4.2);
+      ctx.fillRect(px + 1.5, py + TILE_SIZE - 9.5, TILE_SIZE - 3, 4.2);
+      ctx.strokeRect(px + 1.5, py + TILE_SIZE - 9.5, TILE_SIZE - 3, 4.2);
+
+      ctx.fillStyle = '#ca8a04';
+      ctx.fillRect(px + 2.5, py + 4.8, TILE_SIZE - 5, 1.2);
+      ctx.fillRect(px + 2.5, py + TILE_SIZE - 8.7, TILE_SIZE - 5, 1.2);
+
+      // Iron bolt rivets
+      ctx.fillStyle = '#64748b';
+      for (const bx of [px + 6, cx, px + TILE_SIZE - 6]) {
+        ctx.beginPath();
+        ctx.arc(bx, py + 6.1, 1.0, 0, Math.PI * 2);
+        ctx.arc(bx, py + TILE_SIZE - 7.4, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'roof_column': {
+      // Stone roof-support column: elliptical contact shadow, stepped plinth, fluted shaft, capital cornice
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+      ctx.beginPath();
+      ctx.ellipse(cx + 1.5, py + TILE_SIZE - 5.5, 11.5, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Stepped stone plinth base
+      ctx.fillStyle = '#64748b';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(cx - 10, py + TILE_SIZE - 12, 20, 7, 1.8);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(cx - 8.5, py + TILE_SIZE - 13.5, 17, 2.5);
+
+      // Tall 2.5D fluted limestone shaft
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.1;
+      ctx.fillRect(cx - 6.5, py + 9.5, 13, TILE_SIZE - 22.5);
+      ctx.strokeRect(cx - 6.5, py + 9.5, 13, TILE_SIZE - 22.5);
+
+      // Right-side 2.5D shadow facet + vertical flute grooves
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(cx + 1.5, py + 10, 4.5, TILE_SIZE - 23.5);
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(cx - 3.2, py + 10.5);
+      ctx.lineTo(cx - 3.2, py + TILE_SIZE - 13.5);
+      ctx.moveTo(cx, py + 10.5);
+      ctx.lineTo(cx, py + TILE_SIZE - 13.5);
+      ctx.moveTo(cx + 3.2, py + 10.5);
+      ctx.lineTo(cx + 3.2, py + TILE_SIZE - 13.5);
+      ctx.stroke();
+
+      // Flared stone capital cornice
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(cx - 10.5, py + 4.5, 21, 5.5, 1.6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(cx - 9, py + 5.5, 18, 1.6);
+      break;
+    }
+
+    case 'fence': {
+      // Livestock split-rail wooden pen fence
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+      ctx.fillRect(px + 3, py + TILE_SIZE - 8, TILE_SIZE - 6, 3.2);
+
+      // Dual horizontal split rails
+      ctx.fillStyle = '#a16207';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.9;
+      ctx.fillRect(px + 2, py + 14.5, TILE_SIZE - 4, 3.4);
+      ctx.strokeRect(px + 2, py + 14.5, TILE_SIZE - 4, 3.4);
+
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(px + 2, py + 23.5, TILE_SIZE - 4, 3.4);
+      ctx.strokeRect(px + 2, py + 23.5, TILE_SIZE - 4, 3.4);
+
+      // Diagonal livestock brace
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(px + 7.5, py + 25.5);
+      ctx.lineTo(cx, py + 15.8);
+      ctx.stroke();
+
+      // Three sturdy vertical split-timber posts with chamfered top caps
+      for (const postX of [px + 5, cx - 2.2, px + TILE_SIZE - 9.4]) {
+        ctx.fillStyle = '#78350f';
+        ctx.strokeStyle = '#451a03';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.roundRect(postX, py + 9.5, 4.4, TILE_SIZE - 17, 1.2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#b45309';
+        ctx.fillRect(postX + 0.8, py + 10.2, 2.8, 2.2);
+
+        // Iron nail heads
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(postX + 1.6, py + 15.6, 1.2, 1.2);
+        ctx.fillRect(postX + 1.6, py + 24.6, 1.2, 1.2);
+      }
+      break;
+    }
+
+    case 'double_bed': {
+      // Wide walnut double bed with dual pillows and quilted slate-blue blanket
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.beginPath();
+      ctx.roundRect(px + 4, py + TILE_SIZE - 6.5, TILE_SIZE - 8, 4.5, 2);
+      ctx.fill();
+
+      // Timber bedframe & headboard
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 4, TILE_SIZE - 6, TILE_SIZE - 9, 2.5);
+      ctx.fill();
+      ctx.stroke();
+
+      // Raised paneled headboard trim
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(px + 4.5, py + 5, TILE_SIZE - 9, 5);
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(px + 5.5, py + 5.6, TILE_SIZE - 11, 1.6);
+
+      // Linen top sheet
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(px + 5.5, py + 10.5, TILE_SIZE - 11, TILE_SIZE - 18.5);
+
+      // Dual fluffy pillows side-by-side
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(px + 6.8, py + 11.2, 12.2, 6.2, 2.2);
+      ctx.roundRect(cx + 1.0, py + 11.2, 12.2, 6.2, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Cozy quilted blanket
+      ctx.fillStyle = '#0369a1';
+      ctx.beginPath();
+      ctx.roundRect(px + 5.5, py + 19, TILE_SIZE - 11, 13.5, 1.5);
+      ctx.fill();
+
+      // Blanket fold highlight & quilt seam
+      ctx.fillStyle = '#0ea5e9';
+      ctx.fillRect(px + 5.5, py + 19, TILE_SIZE - 11, 2.8);
+      ctx.strokeStyle = '#075985';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(cx, py + 22);
+      ctx.lineTo(cx, py + 32);
+      ctx.stroke();
+      break;
+    }
+
+    case 'royal_bed': {
+      // Gilded royal bed: gold-leaf posts, crown crest, royal burgundy velvet & silk pillows
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.roundRect(px + 3.5, py + TILE_SIZE - 6.5, TILE_SIZE - 7, 4.8, 2);
+      ctx.fill();
+
+      // Carved mahogany & gilded frame
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + 4, TILE_SIZE - 6, TILE_SIZE - 9, 2.8);
+      ctx.fill();
+      ctx.stroke();
+
+      // Tall gilded headboard with crown crest
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(px + 4.5, py + 5.2, TILE_SIZE - 9, 5.2);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.moveTo(cx - 5, py + 8.8);
+      ctx.lineTo(cx - 3.6, py + 5.4);
+      ctx.lineTo(cx - 1.5, py + 7.2);
+      ctx.lineTo(cx, py + 4.6);
+      ctx.lineTo(cx + 1.5, py + 7.2);
+      ctx.lineTo(cx + 3.6, py + 5.4);
+      ctx.lineTo(cx + 5, py + 8.8);
+      ctx.closePath();
+      ctx.fill();
+
+      // Silk cream under-sheet & dual pillows
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(px + 5.5, py + 10.8, TILE_SIZE - 11, TILE_SIZE - 19);
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(px + 6.8, py + 11.4, 12.2, 6.2, 2.2);
+      ctx.roundRect(cx + 1.0, py + 11.4, 12.2, 6.2, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Royal burgundy velvet bedspread (Suite 203 color-safe: #881337 / #9f1239)
+      ctx.fillStyle = '#881337';
+      ctx.beginPath();
+      ctx.roundRect(px + 5.5, py + 19, TILE_SIZE - 11, 13.5, 1.6);
+      ctx.fill();
+
+      ctx.fillStyle = '#9f1239';
+      ctx.fillRect(px + 6.5, py + 21.5, TILE_SIZE - 13, 9.5);
+
+      // Gold-braid trim along velvet fold
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(px + 5.5, py + 19, TILE_SIZE - 11, 2.2);
+
+      // Four gilded corner finials
+      ctx.fillStyle = '#fde047';
+      for (const [fx, fy] of [
+        [px + 4.5, py + 5.5],
+        [px + TILE_SIZE - 4.5, py + 5.5],
+        [px + 4.5, py + TILE_SIZE - 6.5],
+        [px + TILE_SIZE - 4.5, py + TILE_SIZE - 6.5],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(fx, fy, 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Subtle gilded shimmer sparkle (culled in lowPerf)
+      if (!lowPerf) {
+        const spark = 0.35 + Math.sin(animT * 3.4 + seed * 6.28) * 0.25;
+        ctx.strokeStyle = `rgba(253, 224, 71, ${spark.toFixed(3)})`;
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(cx - 2.6, py + 5.0);
+        ctx.lineTo(cx + 2.6, py + 5.0);
+        ctx.moveTo(cx, py + 2.6);
+        ctx.lineTo(cx, py + 7.4);
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'hospital_bed': {
+      // Clinical steel hospital bed with side rails, sterile sky-blue sheet & medical cross
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.25)';
+      ctx.beginPath();
+      ctx.roundRect(px + 5, py + TILE_SIZE - 6, TILE_SIZE - 10, 4, 2);
+      ctx.fill();
+
+      // Caster wheels
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 6, py + TILE_SIZE - 7, 3, 3.2);
+      ctx.fillRect(px + TILE_SIZE - 9, py + TILE_SIZE - 7, 3, 3.2);
+
+      // Brushed-steel chassis
+      ctx.fillStyle = '#cbd5e1';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 5.5, py + 4.5, TILE_SIZE - 11, TILE_SIZE - 10, 2.4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Sterile white mattress & pillow
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(px + 8, py + 8, TILE_SIZE - 16, TILE_SIZE - 16.5);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(px + 10.5, py + 9.2, TILE_SIZE - 21, 5.8, 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Sterile sky-blue clinical blanket
+      ctx.fillStyle = '#bae6fd';
+      ctx.fillRect(px + 8, py + 17.5, TILE_SIZE - 16, 13.5);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(px + 8, py + 17.5, TILE_SIZE - 16, 2.0);
+
+      // Tubular steel side guard rails
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(px + 6.5, py + 12);
+      ctx.lineTo(px + 6.5, py + 29);
+      ctx.moveTo(px + TILE_SIZE - 6.5, py + 12);
+      ctx.lineTo(px + TILE_SIZE - 6.5, py + 29);
+      ctx.stroke();
+
+      // Clinical cross emblem (#b91c1c, Suite 203 color-safe)
+      ctx.fillStyle = '#b91c1c';
+      ctx.fillRect(cx - 1.2, py + 21.8, 2.4, 6.4);
+      ctx.fillRect(cx - 3.2, py + 23.8, 6.4, 2.4);
+      break;
+    }
+
+    case 'vitals_monitor': {
+      // Wheeled medical vitals monitor with live animated ECG pulse wave (powered) or amber standby (blackout)
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 6, 10, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Wheeled steel stand & pedestal
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(cx - 7, py + TILE_SIZE - 10, 14, 3.2);
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(cx - 7.5, py + TILE_SIZE - 7.5, 2.8, 2.6);
+      ctx.fillRect(cx + 4.7, py + TILE_SIZE - 7.5, 2.8, 2.6);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(cx - 2.2, py + 22, 4.4, 9);
+
+      // Clinical monitor bezel housing
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 6.5, py + 6.5, TILE_SIZE - 13, 17, 2.6);
+      ctx.fill();
+      ctx.stroke();
+
+      // Recessed CRT/LCD screen
+      const scrX = px + 9;
+      const scrY = py + 9;
+      const scrW = TILE_SIZE - 18;
+      const scrH = 11.5;
+      ctx.fillStyle = powered ? '#042f2e' : '#1e293b';
+      ctx.fillRect(scrX, scrY, scrW, scrH);
+
+      if (powered) {
+        // Animated ECG P-QRS-T heartbeat pulse wave
+        const phase = (animT * 1.8 + seed) % 1;
+        const beatX = scrX + 3 + phase * (scrW - 6);
+        const midY = scrY + scrH * 0.58;
+
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = 1.3;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(scrX + 1.2, midY);
+        ctx.lineTo(Math.max(scrX + 1.5, beatX - 3.6), midY);
+        ctx.lineTo(Math.max(scrX + 2.0, beatX - 2.2), midY + 1.5);
+        ctx.lineTo(beatX, midY - 4.4);
+        ctx.lineTo(Math.min(scrX + scrW - 1.5, beatX + 1.8), midY + 2.6);
+        ctx.lineTo(Math.min(scrX + scrW - 1.2, beatX + 3.4), midY);
+        ctx.lineTo(scrX + scrW - 1.2, midY);
+        ctx.stroke();
+
+        // Glowing leading pulse dot + cyan SpO2 readout bar
+        ctx.fillStyle = '#4ade80';
+        ctx.beginPath();
+        ctx.arc(beatX, midY - 4.4, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(scrX + 1.5, scrY + 1.3, 6.5, 1.4);
+
+        if (!lowPerf) {
+          const glowA = 0.16 + Math.sin(animT * 5.0 + seed * 6.28) * 0.06;
+          ctx.fillStyle = `rgba(34, 197, 94, ${glowA.toFixed(3)})`;
+          ctx.fillRect(scrX - 1, scrY - 1, scrW + 2, scrH + 2);
+        }
+      } else {
+        // Blackout: flat muted line + amber standby LED
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(scrX + 1.5, scrY + scrH * 0.55);
+        ctx.lineTo(scrX + scrW - 1.5, scrY + scrH * 0.55);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(scrX + scrW - 2.5, scrY + 2.2, 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'dresser': {
+      // Hardwood chest of drawers with brass pulls + comfort shimmer
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.fillRect(px + 5, py + TILE_SIZE - 6.5, TILE_SIZE - 10, 4);
+
+      // Main cabinet body
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 5.5, py + 7, TILE_SIZE - 11, TILE_SIZE - 13, 2.0);
+      ctx.fill();
+      ctx.stroke();
+
+      // 2.5D beveled top surface
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(px + 6.2, py + 7.8, TILE_SIZE - 12.4, 4.6);
+
+      // 3 stacked drawer fronts with brass pulls
+      for (let d = 0; d < 3; d++) {
+        const dy = py + 14.0 + d * 6.2;
+        ctx.fillStyle = '#92400e';
+        ctx.fillRect(px + 7.5, dy, TILE_SIZE - 15, 4.8);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(cx - 5.5, dy + 1.8, 3.0, 1.2);
+        ctx.fillRect(cx + 2.5, dy + 1.8, 3.0, 1.2);
+      }
+
+      // Comfort-link shimmer halo (culled in lowPerf)
+      if (comfortLinked && !lowPerf) {
+        const shim = 0.24 + Math.sin(animT * 3.1 + seed * 6.28) * 0.12;
+        ctx.strokeStyle = `rgba(253, 224, 71, ${shim.toFixed(3)})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(cx, py + 10, 10.5, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.fillStyle = `rgba(253, 224, 71, ${(shim + 0.14).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(cx - 5.5, py + 4.8 + Math.sin(animT * 2.5 + seed) * 1.0, 1.2, 0, Math.PI * 2);
+        ctx.arc(cx + 6.0, py + 5.2 + Math.cos(animT * 2.7 + seed) * 1.0, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'end_table': {
+      // Compact bedside nightstand with brass knob, lamp & comfort shimmer
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 7.5, 10.5, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Nightstand body
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(cx - 9.5, py + 12, 19, 19.5, 2.0);
+      ctx.fill();
+      ctx.stroke();
+
+      // Beveled tabletop
+      ctx.fillStyle = '#a16207';
+      ctx.fillRect(cx - 8.6, py + 12.8, 17.2, 5.2);
+
+      // Single front drawer + brass knob
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(cx - 7.2, py + 19.8, 14.4, 7.6);
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(cx, py + 23.6, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Ceramic bedside lamp cup + warm flame/bulb
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(cx - 2.2, py + 10.2, 4.4, 3.8);
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(cx, py + 9.2, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Warm comfort shimmer (culled in lowPerf)
+      if (comfortLinked && !lowPerf) {
+        const shim = 0.24 + Math.sin(animT * 3.5 + seed * 6.28) * 0.1;
+        const halo = ctx.createRadialGradient(cx, py + 9.5, 1.5, cx, py + 9.5, 10.5);
+        halo.addColorStop(0, `rgba(251, 191, 36, ${shim.toFixed(3)})`);
+        halo.addColorStop(1, 'rgba(251, 191, 36, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(cx, py + 9.5, 10.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'vent': {
+      // Galvanized steel HVAC wall/room louver grille (open airflow vs closed damper)
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 5, py + 7, TILE_SIZE - 10, TILE_SIZE - 14, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Recessed dark duct cavity
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 8, py + 10, TILE_SIZE - 16, TILE_SIZE - 20);
+
+      // Corner rivets
+      ctx.fillStyle = '#94a3b8';
+      for (const [rx, ry] of [
+        [px + 6.8, py + 8.8],
+        [px + TILE_SIZE - 6.8, py + 8.8],
+        [px + 6.8, py + TILE_SIZE - 8.8],
+        [px + TILE_SIZE - 6.8, py + TILE_SIZE - 8.8],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(rx, ry, 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (isOpen) {
+        // Open angled metallic louver slats
+        ctx.fillStyle = '#cbd5e1';
+        for (let i = 0; i < 4; i++) {
+          const sy = py + 11.4 + i * 4.5;
+          ctx.fillRect(px + 9.2, sy, TILE_SIZE - 18.4, 2.1);
+        }
+
+        // Subtle room-equalization airflow wisps (culled in lowPerf)
+        if (!lowPerf) {
+          const drift = (animT * 6.0 + seed * 10) % 6;
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
+          ctx.lineWidth = 1.0;
+          ctx.beginPath();
+          ctx.moveTo(cx - 5, py + 6.5 - drift * 0.4);
+          ctx.lineTo(cx - 2, py + 4.5 - drift * 0.4);
+          ctx.moveTo(cx + 2, py + TILE_SIZE - 5.5 + drift * 0.4);
+          ctx.lineTo(cx + 5, py + TILE_SIZE - 3.5 + drift * 0.4);
+          ctx.stroke();
+        }
+      } else {
+        // Closed solid shutter blades + amber damper lock tab
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(px + 8.5, py + 10.5, TILE_SIZE - 17, TILE_SIZE - 21);
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 0.8;
+        for (let i = 1; i < 4; i++) {
+          const sy = py + 10.5 + i * 4.8;
+          ctx.beginPath();
+          ctx.moveTo(px + 8.5, sy);
+          ctx.lineTo(px + TILE_SIZE - 8.5, sy);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(cx - 3.5, cy - 1.5, 7, 3);
+      }
+      break;
+    }
+
+    case 'passive_cooler': {
+      // Evaporative terracotta clay pot + damp wood slats + rising cool mist motes
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + TILE_SIZE - 6.5, 12, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Terracotta amphora body
+      ctx.fillStyle = '#c2410c';
+      ctx.strokeStyle = '#7c2d12';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 3.5, 11.2, 9.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Lit terracotta cheek highlight
+      ctx.fillStyle = '#ea580c';
+      ctx.beginPath();
+      ctx.ellipse(cx - 3.2, cy + 2.5, 4.4, 6.2, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Damp wooden evaporative slats around mid-belly
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(cx - 10.8, cy + 2.0, 21.6, 3.2);
+      ctx.fillStyle = '#78350f';
+      ctx.fillRect(cx - 10.8, cy + 5.2, 21.6, 1.4);
+
+      // Top rim & evaporative water basin
+      ctx.fillStyle = '#9a3412';
+      ctx.beginPath();
+      ctx.ellipse(cx, py + 14.5, 9.2, 4.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (fuelWood > 0) {
+        ctx.fillStyle = '#0284c7';
+        ctx.beginPath();
+        ctx.ellipse(cx, py + 14.5, 7.2, 3.0, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.ellipse(cx - 1.5, py + 14.0, 3.4, 1.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Rising deterministic cool mist motes (culled in lowPerf)
+        if (!lowPerf) {
+          for (let m = 0; m < 3; m++) {
+            const cycle = (animT * 0.55 + seed + m * 0.333) % 1;
+            const mx = cx + Math.sin(cycle * Math.PI * 2 + m * 2.1) * 5.2;
+            const my = py + 12.5 - cycle * 10.5;
+            const mr = 1.6 + (1 - cycle) * 1.1;
+            const alpha = Math.max(0.08, (1 - cycle) * 0.62);
+            ctx.fillStyle = `rgba(186, 230, 253, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(mx, my, mr, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      } else {
+        // Dry/unfueled basin
+        ctx.fillStyle = '#57534e';
+        ctx.beginPath();
+        ctx.ellipse(cx, py + 14.5, 7.2, 3.0, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+
+    case 'chess_table': {
+      // Carved walnut pedestal table with crisp 4x4 checkered chessboard & carved pieces
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.beginPath();
+      ctx.roundRect(px + 5, py + TILE_SIZE - 6.5, TILE_SIZE - 10, 4.2, 2);
+      ctx.fill();
+
+      // Walnut table base & frame
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 5.5, py + 6.5, TILE_SIZE - 11, TILE_SIZE - 13, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 4x4 checkered ivory/ebony board
+      const boardX = px + 9;
+      const boardY = py + 9.5;
+      const cell = 5.5;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          ctx.fillStyle = (r + c) % 2 === 0 ? '#fef3c7' : '#1e293b';
+          ctx.fillRect(boardX + c * cell, boardY + r * cell, cell, cell);
+        }
+      }
+
+      // Miniature carved chess pieces (ivory & obsidian)
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 0.6;
+      for (const [gx, gy] of [
+        [boardX + 2.8, boardY + 2.8],
+        [boardX + 13.8, boardY + 8.2],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(gx, gy, 1.7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 0.6;
+      for (const [gx, gy] of [
+        [boardX + 8.2, boardY + 19.2],
+        [boardX + 19.2, boardY + 13.8],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(gx, gy, 1.7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'billiards_table': {
+      // Mahogany rail frame, rich emerald-felt baize, 6 pockets, cue stick & colored balls
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.roundRect(px + 3, py + TILE_SIZE - 6.5, TILE_SIZE - 6, 4.5, 2);
+      ctx.fill();
+
+      // Mahogany outer rail frame
+      ctx.fillStyle = '#7c2d12';
+      ctx.strokeStyle = '#431407';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(px + 2.5, py + 6.5, TILE_SIZE - 5, TILE_SIZE - 13, 2.6);
+      ctx.fill();
+      ctx.stroke();
+
+      // Emerald-felt baize playing surface
+      ctx.fillStyle = '#059669';
+      ctx.fillRect(px + 5.5, py + 9.5, TILE_SIZE - 11, TILE_SIZE - 19);
+      ctx.fillStyle = '#10b981';
+      ctx.fillRect(px + 7.0, py + 11.0, TILE_SIZE - 14, 3.2);
+
+      // 6 corner & side recessed pockets
+      ctx.fillStyle = '#0f172a';
+      for (const [pkx, pky] of [
+        [px + 6.2, py + 10.2],
+        [cx, py + 9.8],
+        [px + TILE_SIZE - 6.2, py + 10.2],
+        [px + 6.2, py + TILE_SIZE - 10.2],
+        [cx, py + TILE_SIZE - 9.8],
+        [px + TILE_SIZE - 6.2, py + TILE_SIZE - 10.2],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(pkx, pky, 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cue ball & racked triangle of billiard balls (Suite 203 color-safe)
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(px + 12.2, cy, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      const rackBalls: Array<[number, number, string]> = [
+        [cx + 3.5, cy, '#f59e0b'],
+        [cx + 6.2, cy - 1.7, '#0284c7'],
+        [cx + 6.2, cy + 1.7, '#b91c1c'],
+      ];
+      for (const [bx, by, col] of rackBalls) {
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(bx, by, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Wooden cue stick resting diagonally across rail
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(px + 5.5, py + TILE_SIZE - 12);
+      ctx.lineTo(px + 19.5, py + 11.5);
+      ctx.stroke();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(px + 19.5, py + 11.5, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive live rendering hook for Wave 35/36 `livingExpansion.structuresTemp` placements.
+ * Reads `state.livingExpansion?.structuresTemp?.placements` (or fallback `state.structuresTemp?.placements`)
+ * directly from GameState. Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveStructuresTemp(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const rec = state as unknown as {
+    structuresTemp?: {
+      gridPowered?: boolean;
+      placements?: Array<Record<string, unknown>>;
+    };
+    livingExpansion?: {
+      structuresTemp?: {
+        gridPowered?: boolean;
+        placements?: Array<Record<string, unknown>>;
+      };
+    };
+  };
+  const st = rec.livingExpansion?.structuresTemp ?? rec.structuresTemp;
+  const placements = st?.placements;
+  if (!Array.isArray(placements) || placements.length === 0) return;
+
+  const gridPowered = typeof st?.gridPowered === 'boolean' ? st.gridPowered : colonyPowered;
+
+  // Pre-collect bed coordinates so dressers & end_tables within 3 tiles show comfort shimmer
+  const bedCoords: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < placements.length; i++) {
+    const p = placements[i];
+    if (!p) continue;
+    const pid = p.id;
+    if (
+      (pid === 'double_bed' || pid === 'royal_bed' || pid === 'hospital_bed') &&
+      typeof p.x === 'number' &&
+      Number.isFinite(p.x) &&
+      typeof p.y === 'number' &&
+      Number.isFinite(p.y)
+    ) {
+      bedCoords.push({ x: p.x, y: p.y });
+    }
+  }
+
+  for (let i = 0; i < placements.length; i++) {
+    const p = placements[i];
+    if (!p) continue;
+    const kind = p.id;
+    if (typeof kind !== 'string' || !isWave36StructTempType(kind)) continue;
+    const tx = typeof p.x === 'number' && Number.isFinite(p.x) ? p.x : NaN;
+    const ty = typeof p.y === 'number' && Number.isFinite(p.y) ? p.y : NaN;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+
+    // Avoid double-drawing if the tile already carries the same placed structure
+    const tileStructType = state.tiles[Math.floor(ty)]?.[Math.floor(tx)]?.structure?.type as string | undefined;
+    if (tileStructType === kind) continue;
+
+    let comfortLinked = true;
+    if (kind === 'dresser' || kind === 'end_table') {
+      comfortLinked = bedCoords.some(
+        (b) => Math.max(Math.abs(b.x - tx), Math.abs(b.y - ty)) <= 3
+      );
+    }
+
+    drawWave36StructTempSprite(ctx, kind, tx * TILE_SIZE, ty * TILE_SIZE, {
+      powered: typeof p.powered === 'boolean' ? p.powered : gridPowered,
+      isOpen: typeof p.isOpen === 'boolean' ? p.isOpen : undefined,
+      fuelWood: typeof p.fuelWood === 'number' ? p.fuelWood : undefined,
+      comfortLinked,
+      quality: typeof p.quality === 'string' ? p.quality : undefined,
+      time: animTime,
+      lowPerf,
+      reducedMotion,
+      tileX: tx,
+      tileY: ty,
+    });
+  }
+}
+
 
 
 

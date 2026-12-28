@@ -31,6 +31,7 @@ import { TRADE_OFFERS } from './constants';
 import {
   addAlert,
   executeTrade,
+  getAmbientTemperature,
   getCachedRoomThermalMap,
   getColonyPower,
   getPawnImplants,
@@ -349,6 +350,41 @@ import {
   type SecessionCrisis,
   type TradeConvoy,
 } from './systems/multiColonyFederation';
+import type { UnlockedTechInput } from './systems/deepTechTree';
+import {
+  AUTODOOR_BLACKOUT_OPEN_SPEED,
+  AUTODOOR_POWERED_OPEN_SPEED,
+  STRUCTURE_CATALOG,
+  STRUCTURES_TEMP_SAVE_VERSION,
+  buildStructure,
+  buildStructuresTempDigest,
+  createInitialStructuresTempState,
+  deserializeStructuresTempState,
+  evaluateBedComfortAndLinks,
+  evaluateFreezerColdChain,
+  evaluateRoomComfort,
+  getTotalPowerDrawW,
+  refuelPassiveCooler,
+  registerRoom,
+  serializeStructuresTempState,
+  setVentOpen,
+  tickTemperatureSystem,
+  type BedComfortLinkReport,
+  type BuildCost,
+  type BuildMaterialType,
+  type ColdChainStatus,
+  type CompactStructuresTempSave,
+  type PlacedStructure,
+  type QualityTier,
+  type RecreationKind,
+  type ResourceStockpile,
+  type RoomComfortReport,
+  type StructureId,
+  type StructuresTempDigest,
+  type StructuresTempState,
+  type TerrainKind,
+  type TileCoord,
+} from './systems/rimworldStructuresTemp';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -476,6 +512,8 @@ export interface LivingExpansionStorage {
   offensiveAssault?: SerializedTacticalAssault;
   /** Compact Multi-Colony Echo Federation save (strictly Day 10+ or explicitly activated). */
   federation?: CompactFederationSave;
+  /** Compact Structures, Furniture, Temperature & Recreation save (strictly Day 8+ or explicitly activated). */
+  structuresTemp?: CompactStructuresTempSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -707,6 +745,7 @@ type BridgeAugmentedState = GameState & {
   wave32Life?: CompactWave32LifeSave;
   wave33Emergent?: CompactWave33EmergentSave;
   wave35Federation?: CompactFederationSave;
+  wave36StructuresTemp?: CompactStructuresTempSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3273,6 +3312,8 @@ interface LivingExpansionRuntimeCache {
   emergentSandboxSourceRef?: string;
   federation?: FederationState;
   federationSourceRef?: CompactFederationSave;
+  structuresTemp?: StructuresTempState;
+  structuresTempSourceRef?: CompactStructuresTempSave;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -6713,6 +6754,758 @@ function stepLiveWave35FederationDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 36 Track 1 Live Wiring: RimWorld Structures, Furniture, Temperature &
+// Recreation Depth (Day 8+ Lazy-Init, Zero Freebies, Compact Save Mirror)
+// ============================================================================
+
+const STRUCTURES_TEMP_START_DAY = 8;
+
+const STRUCTURES_BUILD_MATERIAL_KEYS: readonly BuildMaterialType[] = [
+  'wood',
+  'stone',
+  'steel',
+  'cloth',
+  'gold',
+  'component',
+] as const;
+
+export interface BuildLiveStructureTempOptions {
+  roomId?: string | null;
+  linkedRoomId?: string | null;
+  quality?: QualityTier;
+  isOpen?: boolean;
+  unlockedTechs?: UnlockedTechInput;
+  terrain?: TerrainKind;
+  blockedTiles?: readonly TileCoord[];
+}
+
+export interface BuildLiveStructureTempResult {
+  ok: boolean;
+  reason: string | null;
+  state: StructuresTempState;
+  placed: PlacedStructure | null;
+  costDebited: BuildCost;
+}
+
+export interface RefuelLivePassiveCoolerResult {
+  ok: boolean;
+  woodUsed: number;
+  state: StructuresTempState;
+  cooler: PlacedStructure | null;
+}
+
+export interface ToggleLiveVentResult {
+  ok: boolean;
+  reason: string | null;
+  isOpen: boolean;
+  state: StructuresTempState;
+  vent: PlacedStructure | null;
+}
+
+export interface LiveColdChainFoodFactor {
+  status: ColdChainStatus;
+  spoilageMultiplier: number;
+  spoilageReductionPct: number;
+  stopsSpoilageCompletely: boolean;
+  bestRoomId: string | null;
+  bestRoomName: string;
+  tempC: number;
+  frozenRoomCount: number;
+  refrigeratedRoomCount: number;
+  activePassiveCoolerCount: number;
+  dryPassiveCoolerCount: number;
+  openVentCount: number;
+  label: string;
+}
+
+export interface LiveRoomComfortSummary {
+  day: number;
+  gridPowered: boolean;
+  totalStructures: number;
+  totalPowerDrawW: number;
+  totalBeds: number;
+  averageComfort: number;
+  maxComfort: number;
+  totalPrestige: number;
+  totalBeauty: number;
+  chessTableCount: number;
+  billiardsTableCount: number;
+  recreationTypes: RecreationKind[];
+  autodoorCount: number;
+  autodoorSpeedMultiplier: number;
+  rooms: RoomComfortReport[];
+  digest: StructuresTempDigest;
+  headline: string;
+}
+
+function getDeterministicAmbientTempC(s: GameState): number {
+  const hourInt = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8)));
+  const raw = getAmbientTemperature({
+    biome: s.biome,
+    season: s.season,
+    hour: hourInt,
+    weather: s.weather,
+  });
+  return Math.round(raw * 100) / 100;
+}
+
+function readLiveStructuresStockpile(s: GameState): ResourceStockpile {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  return {
+    wood: Math.max(0, Math.floor(s.resources?.wood ?? 0)),
+    stone: Math.max(0, Math.floor(s.resources?.stone ?? 0)),
+    steel: Math.max(0, Math.floor(s.resources?.steel ?? 0)),
+    component: Math.max(0, Math.floor(s.resources?.component ?? 0)),
+    cloth: Math.max(0, Math.floor(ext.cloth ?? 0)),
+    gold: Math.max(0, Math.floor(ext.gold ?? 0)),
+  };
+}
+
+function applyStructuresStockpileDeltaToLiveState(
+  s: GameState,
+  before: ResourceStockpile,
+  after: ResourceStockpile
+): BuildCost {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const debited: BuildCost = {};
+  for (const key of STRUCTURES_BUILD_MATERIAL_KEYS) {
+    const bVal = before[key] ?? 0;
+    const aVal = after[key] ?? 0;
+    const delta = aVal - bVal;
+    if (delta === 0) continue;
+    const current = ext[key] ?? 0;
+    ext[key] = Math.max(0, current + delta);
+    if (delta < 0) {
+      debited[key] = -delta;
+    }
+  }
+  return debited;
+}
+
+function collectLiveUnlockedTechs(
+  s: GameState,
+  extra?: UnlockedTechInput
+): Set<string> {
+  const set = new Set<string>();
+  const unlocked = s.research?.unlocked as Record<string, boolean | undefined> | undefined;
+  if (unlocked && typeof unlocked === 'object') {
+    for (const key of Object.keys(unlocked)) {
+      if (unlocked[key] === true) {
+        set.add(key);
+      }
+    }
+  }
+  if (extra) {
+    if (typeof (extra as Iterable<string>)[Symbol.iterator] === 'function') {
+      for (const raw of extra as Iterable<string>) {
+        if (typeof raw === 'string') set.add(raw);
+      }
+    } else if (typeof extra === 'object') {
+      const rec = extra as Record<string, boolean | undefined>;
+      for (const key of Object.keys(rec)) {
+        if (rec[key] === true) set.add(key);
+      }
+    }
+  }
+  return set;
+}
+
+function encodeCompactStructuresTempForSave(
+  state: StructuresTempState,
+  aggressivePrune = false
+): CompactStructuresTempSave {
+  const pruned: StructuresTempState = {
+    ...state,
+    chronicle: state.chronicle.slice(-(aggressivePrune ? 3 : 6)),
+  };
+  return serializeStructuresTempState(pruned);
+}
+
+function buildInitialLiveStructuresTempState(s: GameState): StructuresTempState {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8)));
+  const ambientTempC = getDeterministicAmbientTempC(s);
+  const idx = getColonyIndex(s);
+  const hasCooler = (idx.structureCounts.cooler ?? 0) > 0;
+  const hasHeater = (idx.structureCounts.heater ?? 0) > 0;
+  const gridPowered = getColonyPower(s).powered;
+
+  let st = createInitialStructuresTempState(day, hour);
+  st = registerRoom(st, {
+    id: 'freezer',
+    name: 'Freezer Pantry',
+    areaTiles: 16,
+    currentTempC: hasCooler && gridPowered ? -6 : ambientTempC,
+    ambientTempC,
+    electricTargetTempC: hasCooler ? -6 : null,
+    electricCapacityC: hasCooler ? 6 : 0,
+    isRoofed: true,
+    insulation: 0.9,
+  });
+  st = registerRoom(st, {
+    id: 'barracks',
+    name: 'Colony Quarters',
+    areaTiles: 24,
+    currentTempC: hasHeater && gridPowered ? 20 : ambientTempC,
+    ambientTempC,
+    electricTargetTempC: hasHeater ? 20 : null,
+    electricCapacityC: hasHeater ? 4 : 0,
+    isRoofed: true,
+    insulation: 0.75,
+  });
+  st = registerRoom(st, {
+    id: 'rec_hall',
+    name: 'Recreation Hall',
+    areaTiles: 30,
+    currentTempC: ambientTempC,
+    ambientTempC,
+    electricTargetTempC: null,
+    electricCapacityC: 0,
+    isRoofed: true,
+    insulation: 0.7,
+  });
+  return st;
+}
+
+function syncRoomHvacFromColonyMap(s: GameState, state: StructuresTempState): StructuresTempState {
+  const idx = getColonyIndex(s);
+  const hasCooler = (idx.structureCounts.cooler ?? 0) > 0;
+  const hasHeater = (idx.structureCounts.heater ?? 0) > 0;
+  let changed = false;
+  const nextRooms = state.rooms.map((r) => {
+    if (r.id === 'freezer' && hasCooler && r.electricTargetTempC === null) {
+      changed = true;
+      return { ...r, electricTargetTempC: -6, electricCapacityC: 6 };
+    }
+    if (r.id === 'barracks' && hasHeater && r.electricTargetTempC === null) {
+      changed = true;
+      return { ...r, electricTargetTempC: 20, electricCapacityC: 4 };
+    }
+    return r;
+  });
+  return changed ? { ...state, rooms: nextRooms } : state;
+}
+
+function recordStructuresTempThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 87, chosen: true },
+      {
+        label: 'Defer infrastructure update',
+        score: 41,
+        rejectedReason: 'Maintaining climate, cold-chain, and room comfort protects colony morale',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 36 Live Structures, Furniture, Temperature & Recreation state.
+ * Lazy-hydrates from compact `livingExpansion.structuresTemp` (or `wave36StructuresTemp` mirror)
+ * or synthesizes a deterministic initial layout without mutating `s`.
+ */
+export function getLiveStructuresTempState(s: GameState): StructuresTempState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.structuresTemp ?? aug.wave36StructuresTemp;
+
+  if (cache.structuresTemp && cache.structuresTempSourceRef === persisted) {
+    return cache.structuresTemp;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && persisted.v === STRUCTURES_TEMP_SAVE_VERSION
+      ? deserializeStructuresTempState(persisted)
+      : buildInitialLiveStructuresTempState(s);
+
+  cache.structuresTemp = hydrated;
+  cache.structuresTempSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists a `StructuresTempState` compactly into `livingExpansion.structuresTemp` (and the
+ * `wave36StructuresTemp` mirror for lossless `storage.ts` save/load round-trips).
+ */
+export function setLiveStructuresTempState(
+  s: GameState,
+  next: StructuresTempState
+): StructuresTempState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactStructuresTempForSave(next, false);
+  exp.structuresTemp = compact;
+  aug.wave36StructuresTemp = compact;
+  cache.structuresTemp = next;
+  cache.structuresTempSourceRef = compact;
+  return next;
+}
+
+function resolveDefaultRoomForItem(
+  state: StructuresTempState,
+  itemId: StructureId,
+  opts?: BuildLiveStructureTempOptions
+): { roomId: string | null; linkedRoomId: string | null } {
+  const hasRoom = (id: string) => state.rooms.some((r) => r.id === id);
+  const roomId =
+    opts && 'roomId' in opts
+      ? opts.roomId ?? null
+      : itemId === 'vent'
+        ? hasRoom('freezer')
+          ? 'freezer'
+          : state.rooms[0]?.id ?? null
+        : itemId === 'passive_cooler'
+          ? hasRoom('barracks')
+            ? 'barracks'
+            : state.rooms[0]?.id ?? null
+          : itemId === 'chess_table' || itemId === 'billiards_table'
+            ? hasRoom('rec_hall')
+              ? 'rec_hall'
+              : state.rooms[0]?.id ?? null
+            : itemId === 'double_bed' ||
+                itemId === 'royal_bed' ||
+                itemId === 'hospital_bed' ||
+                itemId === 'vitals_monitor' ||
+                itemId === 'dresser' ||
+                itemId === 'end_table'
+              ? hasRoom('barracks')
+                ? 'barracks'
+                : state.rooms[0]?.id ?? null
+              : null;
+
+  const linkedRoomId =
+    opts && 'linkedRoomId' in opts
+      ? opts.linkedRoomId ?? null
+      : itemId === 'vent' && roomId === 'freezer' && hasRoom('barracks')
+        ? 'barracks'
+        : null;
+
+  return { roomId, linkedRoomId };
+}
+
+/**
+ * Live action: construct a Wave 35/36 structure, furniture, temperature, or recreation item
+ * with strict real resource debits from `s.resources` (zero freebies, zero arbitrage).
+ */
+export function buildLiveStructureTempItem(
+  s: GameState,
+  itemId: StructureId,
+  x: number,
+  y: number,
+  opts?: BuildLiveStructureTempOptions
+): BuildLiveStructureTempResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8)));
+  let st = getLiveStructuresTempState(s);
+  if (day > st.day) {
+    st = { ...st, day, hour };
+  }
+
+  const stockpileBefore = readLiveStructuresStockpile(s);
+  const { roomId, linkedRoomId } = resolveDefaultRoomForItem(st, itemId, opts);
+  const unlockedTechs = collectLiveUnlockedTechs(s, opts?.unlockedTechs);
+  const mapBounds =
+    s.width > 0 && s.height > 0 ? { width: s.width, height: s.height } : undefined;
+
+  const res = buildStructure(st, stockpileBefore, {
+    id: itemId,
+    x,
+    y,
+    roomId,
+    linkedRoomId,
+    quality: opts?.quality,
+    isOpen: opts?.isOpen,
+    unlockedTechs,
+    mapBounds,
+    blockedTiles: opts?.blockedTiles,
+    terrain: opts?.terrain,
+  });
+
+  if (!res.ok || !res.placed) {
+    return {
+      ok: false,
+      reason: res.reason,
+      state: st,
+      placed: null,
+      costDebited: {},
+    };
+  }
+
+  const costDebited = applyStructuresStockpileDeltaToLiveState(s, stockpileBefore, res.resources);
+  setLiveStructuresTempState(s, res.state);
+
+  const spec = STRUCTURE_CATALOG[itemId];
+  const roomName = res.placed.roomId
+    ? res.state.rooms.find((r) => r.id === res.placed!.roomId)?.name ?? res.placed.roomId
+    : `(${res.placed.x},${res.placed.y})`;
+  recordStructuresTempThoughtAndChronicle(s, {
+    title: `Constructed ${spec.name}`,
+    headline: `Built ${spec.name} (${res.placed.uid}) in ${roomName} using colony stockpile materials.`,
+    newsCategory: 'house',
+    plan: `struct_build_${res.placed.uid}`,
+    aiCategory: 'building',
+    actorId: 'structures_temp_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Colony expanded ${spec.category} infrastructure in ${roomName}.`,
+    decision: `Construct ${spec.name} at (${res.placed.x},${res.placed.y})`,
+    outcome: `${spec.name} operational (${res.state.placements.length} total tracked structures).`,
+  });
+
+  return {
+    ok: true,
+    reason: null,
+    state: res.state,
+    placed: res.placed,
+    costDebited,
+  };
+}
+
+/**
+ * Live action: refuel an existing Passive Cooler from real colony `s.resources.wood`.
+ */
+export function refuelLivePassiveCooler(
+  s: GameState,
+  instanceId: string
+): RefuelLivePassiveCoolerResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveStructuresTempState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+  const stockpileBefore = readLiveStructuresStockpile(s);
+  const res = refuelPassiveCooler(st, instanceId, stockpileBefore);
+  if (!res.ok || res.woodUsed <= 0) {
+    return {
+      ok: false,
+      woodUsed: 0,
+      state: st,
+      cooler: st.placements.find((p) => p.uid === instanceId) ?? null,
+    };
+  }
+
+  applyStructuresStockpileDeltaToLiveState(s, stockpileBefore, res.resources);
+  setLiveStructuresTempState(s, res.state);
+  const cooler = res.state.placements.find((p) => p.uid === instanceId) ?? null;
+
+  recordStructuresTempThoughtAndChronicle(s, {
+    title: 'Passive Cooler Refueled',
+    headline: `Refueled Passive Cooler (${instanceId}) with ${res.woodUsed} wood (${cooler?.fuelWood ?? 0} wood remaining).`,
+    newsCategory: 'house',
+    plan: `struct_refuel_${instanceId}_d${day}`,
+    aiCategory: 'economy',
+    actorId: 'structures_temp_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Evaporative Passive Cooler ${instanceId} needed wood fuel replenishment.`,
+    decision: `Spend ${res.woodUsed} wood to refuel ${instanceId}`,
+    outcome: `Passive Cooler restored to ${cooler?.fuelWood ?? 0} wood fuel.`,
+  });
+
+  return {
+    ok: true,
+    woodUsed: res.woodUsed,
+    state: res.state,
+    cooler,
+  };
+}
+
+/**
+ * Live action: toggle (or explicitly set) an intact Thermal Vent's open/closed louver state.
+ */
+export function toggleLiveVent(
+  s: GameState,
+  instanceId: string,
+  isOpen?: boolean
+): ToggleLiveVentResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let st = getLiveStructuresTempState(s);
+  if (day > st.day) {
+    st = { ...st, day };
+  }
+  const target = st.placements.find((p) => p.uid === instanceId && p.id === 'vent' && p.hp > 0);
+  if (!target) {
+    return {
+      ok: false,
+      reason: `No intact vent found for '${instanceId}'.`,
+      isOpen: false,
+      state: st,
+      vent: null,
+    };
+  }
+
+  const nextOpen = typeof isOpen === 'boolean' ? isOpen : !target.isOpen;
+  const nextState = setVentOpen(st, instanceId, nextOpen);
+  setLiveStructuresTempState(s, nextState);
+  const vent = nextState.placements.find((p) => p.uid === instanceId) ?? null;
+
+  recordStructuresTempThoughtAndChronicle(s, {
+    title: `Thermal Vent ${nextOpen ? 'Opened' : 'Closed'}`,
+    headline: `Thermal Vent (${instanceId}) ${nextOpen ? 'opened to equalize adjacent room temperatures' : 'closed to seal thermal zones'}.`,
+    newsCategory: 'house',
+    plan: `struct_vent_${instanceId}_${nextOpen ? 'open' : 'closed'}`,
+    aiCategory: 'building',
+    actorId: 'structures_temp_steward',
+    actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+    situation: `Thermal airflow between ${target.roomId ?? 'room A'} and ${target.linkedRoomId ?? 'room B'} adjusted.`,
+    decision: `${nextOpen ? 'Open' : 'Close'} vent ${instanceId}`,
+    outcome: `Vent ${instanceId} is now ${nextOpen ? 'open' : 'closed'}.`,
+  });
+
+  return {
+    ok: true,
+    reason: null,
+    isOpen: nextOpen,
+    state: nextState,
+    vent,
+  };
+}
+
+/**
+ * Pure read-only cold-chain food spoilage factor derived from live freezer & room temperatures.
+ * Frozen (<= -4°C) returns spoilageMultiplier 0 (100% spoilage stop);
+ * Refrigerated (0..4°C) returns spoilageMultiplier 0.30 (70% slowdown);
+ * Uncooled returns 1.0.
+ */
+export function getLiveColdChainFoodFactor(s: GameState): LiveColdChainFoodFactor {
+  const st = getLiveStructuresTempState(s);
+  const intact = st.placements.filter((p) => p.hp > 0);
+  const coolers = intact.filter((p) => p.id === 'passive_cooler');
+  const activePassiveCoolerCount = coolers.filter((c) => c.fuelWood > 0).length;
+  const dryPassiveCoolerCount = coolers.filter((c) => c.fuelWood <= 0).length;
+  const openVentCount = intact.filter((p) => p.id === 'vent' && p.isOpen).length;
+
+  let frozenRoomCount = 0;
+  let refrigeratedRoomCount = 0;
+  let bestRoom = st.rooms[0] ?? null;
+  let bestReport = bestRoom
+    ? evaluateFreezerColdChain(bestRoom.currentTempC)
+    : evaluateFreezerColdChain(computeCellarShelfLife(s).roomTemp);
+
+  for (const room of st.rooms) {
+    const rep = evaluateFreezerColdChain(room.currentTempC);
+    if (rep.status === 'frozen') frozenRoomCount += 1;
+    else if (rep.status === 'refrigerated') refrigeratedRoomCount += 1;
+    if (
+      !bestRoom ||
+      rep.spoilageMultiplier < bestReport.spoilageMultiplier ||
+      (rep.spoilageMultiplier === bestReport.spoilageMultiplier &&
+        room.currentTempC < bestRoom.currentTempC)
+    ) {
+      bestRoom = room;
+      bestReport = rep;
+    }
+  }
+
+  return {
+    status: bestReport.status,
+    spoilageMultiplier: bestReport.spoilageMultiplier,
+    spoilageReductionPct: bestReport.spoilageReductionPct,
+    stopsSpoilageCompletely: bestReport.stopsSpoilageCompletely,
+    bestRoomId: bestRoom?.id ?? null,
+    bestRoomName: bestRoom?.name ?? 'Colony Pantry',
+    tempC: bestReport.tempC,
+    frozenRoomCount,
+    refrigeratedRoomCount,
+    activePassiveCoolerCount,
+    dryPassiveCoolerCount,
+    openVentCount,
+    label: bestReport.label,
+  };
+}
+
+/**
+ * Pure read-only room comfort, bed-link, autodoor, and recreation summary.
+ */
+export function getLiveRoomComfortSummary(s: GameState): LiveRoomComfortSummary {
+  const st = getLiveStructuresTempState(s);
+  const gridPowered = getColonyPower(s).powered;
+  const intact = st.placements.filter((p) => p.hp > 0);
+  const rooms = st.rooms.map((r) => evaluateRoomComfort(r.id, st, { gridPowered }));
+
+  const bedReports: BedComfortLinkReport[] = [];
+  for (const p of intact) {
+    if (STRUCTURE_CATALOG[p.id].isBed) {
+      const rep = evaluateBedComfortAndLinks(p.uid, st, { gridPowered });
+      if (rep) bedReports.push(rep);
+    }
+  }
+
+  const totalBeds = bedReports.length;
+  const averageComfort =
+    totalBeds > 0
+      ? Math.round((bedReports.reduce((sum, b) => sum + b.totalComfort, 0) / totalBeds) * 100) / 100
+      : 0;
+  const maxComfort = totalBeds > 0 ? Math.max(...bedReports.map((b) => b.totalComfort)) : 0;
+  const totalPrestige = rooms.reduce((sum, r) => sum + r.totalPrestige, 0);
+  const totalBeauty = intact.reduce((sum, p) => sum + (STRUCTURE_CATALOG[p.id].beauty ?? 0), 0);
+
+  const chessTableCount = intact.filter((p) => p.id === 'chess_table').length;
+  const billiardsTableCount = intact.filter((p) => p.id === 'billiards_table').length;
+  const recSet = new Set<RecreationKind>();
+  if (chessTableCount > 0) recSet.add('cerebral');
+  if (billiardsTableCount > 0) recSet.add('dexterity');
+
+  const autodoorCount = intact.filter((p) => p.id === 'autodoor').length;
+  const autodoorSpeedMultiplier = gridPowered
+    ? AUTODOOR_POWERED_OPEN_SPEED
+    : AUTODOOR_BLACKOUT_OPEN_SPEED;
+  const totalPowerDrawW = getTotalPowerDrawW(st, gridPowered);
+  const digest = buildStructuresTempDigest(st, gridPowered);
+
+  return {
+    day: st.day,
+    gridPowered,
+    totalStructures: intact.length,
+    totalPowerDrawW,
+    totalBeds,
+    averageComfort,
+    maxComfort,
+    totalPrestige,
+    totalBeauty,
+    chessTableCount,
+    billiardsTableCount,
+    recreationTypes: Array.from(recSet),
+    autodoorCount,
+    autodoorSpeedMultiplier,
+    rooms,
+    digest,
+    headline: digest.headline,
+  };
+}
+
+function stepLiveWave36StructuresTempDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.structuresTemp || aug.wave36StructuresTemp);
+
+  // Strictly lazy-init on Day 8+ (or when explicitly activated earlier via exported wrappers),
+  // leaving Day 1-7 saves & tests 100% untouched.
+  if (day < STRUCTURES_TEMP_START_DAY && !isPersisted) {
+    return;
+  }
+
+  const hourInt = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8)));
+  const ambientTempC = getDeterministicAmbientTempC(s);
+  const gridPowered = getColonyPower(s).powered;
+
+  let st = syncRoomHvacFromColonyMap(s, getLiveStructuresTempState(s));
+
+  // First-time lazy initialization on Day 8+
+  if (!isPersisted) {
+    st = { ...st, day, hour: hourInt };
+    setLiveStructuresTempState(s, st);
+    const digest = buildStructuresTempDigest(st, gridPowered);
+    const coldChain = getLiveColdChainFoodFactor(s);
+    recordStructuresTempThoughtAndChronicle(s, {
+      title: 'Colony Climate & Comfort Survey',
+      headline: `${digest.headline} Cold-chain: ${coldChain.label}.`,
+      newsCategory: 'house',
+      plan: 'structures_temp_init',
+      aiCategory: 'building',
+      actorId: 'structures_temp_steward',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+      situation: digest.temperatureSummary,
+      decision: 'Initialize live structures, room comfort, and cold-chain thermal monitoring',
+      outcome: `${digest.comfortSummary} ${digest.recreationSummary}`,
+    });
+    return;
+  }
+
+  if (day <= st.day) {
+    return;
+  }
+
+  const daysToAdvance = Math.min(14, day - st.day);
+  const hoursToTick = daysToAdvance * 24;
+  const tickRes = tickTemperatureSystem(st, {
+    hours: hoursToTick,
+    gridPowered,
+    ambientTempC,
+  });
+
+  const nextState: StructuresTempState =
+    tickRes.state.day === day
+      ? tickRes.state
+      : { ...tickRes.state, day, hour: hourInt };
+
+  setLiveStructuresTempState(s, nextState);
+
+  const digest = buildStructuresTempDigest(nextState, gridPowered);
+  const coldChain = getLiveColdChainFoodFactor(s);
+  const comfort = getLiveRoomComfortSummary(s);
+  const dryCoolers = tickRes.report.coolerResults.filter((c) => c.ranOutOfFuel);
+  const activeCoolers = tickRes.report.coolerResults.filter((c) => c.active);
+
+  if (dryCoolers.length > 0) {
+    recordStructuresTempThoughtAndChronicle(s, {
+      title: 'Passive Cooler Out of Wood',
+      headline: `${dryCoolers.length} Passive Cooler(s) exhausted wood fuel on Day ${day}; refuel needed to maintain evaporative cooling.`,
+      newsCategory: 'house',
+      plan: `structures_cooler_dry_d${day}`,
+      aiCategory: 'economy',
+      actorId: 'structures_temp_steward',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+      situation: digest.temperatureSummary,
+      decision: 'Alert colony leadership to refuel dry passive coolers',
+      outcome: `Cold-chain status: ${coldChain.label}.`,
+    });
+  } else if (
+    activeCoolers.length > 0 ||
+    coldChain.status !== 'uncooled' ||
+    comfort.totalBeds > 0 ||
+    comfort.chessTableCount > 0 ||
+    comfort.billiardsTableCount > 0 ||
+    day % 5 === 0
+  ) {
+    recordStructuresTempThoughtAndChronicle(s, {
+      title: 'Climate & Comfort Digest',
+      headline: `Day ${day} Infrastructure: ${coldChain.label}; ${comfort.totalBeds} bed(s) (${Math.round(comfort.averageComfort * 100)}% avg comfort), ${comfort.chessTableCount + comfort.billiardsTableCount} recreation table(s).`,
+      newsCategory: 'house',
+      plan: `structures_temp_digest_d${day}`,
+      aiCategory: 'building',
+      actorId: 'structures_temp_steward',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Quartermaster',
+      situation: `${digest.temperatureSummary} ${digest.comfortSummary}`,
+      decision:
+        activeCoolers.length > 0
+          ? `Burn passive cooler wood fuel across ${activeCoolers.length} unit(s) and track cold-chain`
+          : 'Monitor room temperatures, cold-chain freezer factor, and recreation comfort',
+      outcome: digest.recreationSummary,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -6823,6 +7616,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5h. Wave 35 Track 1: Day-10+ Live Multi-Colony Echo Federation
   //     (Inter-Colony Convoys, Council Votes, Coalition Raids & Secession Crises)
   stepLiveWave35FederationDaily(s);
+
+  // 5i. Wave 36 Track 1: Day-8+ Live Structures, Furniture, Temperature & Recreation
+  //     (Passive Cooler wood fuel draw, Cold-Chain Freezer state, Room Comfort & Recreation digests)
+  stepLiveWave36StructuresTempDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

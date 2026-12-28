@@ -780,7 +780,36 @@ function compactRuntimeBridgeMetadata(
     if (le.offensiveAssault && typeof le.offensiveAssault === 'object') {
       compactedLe.offensiveAssault = le.offensiveAssault;
     }
+    if (le.acn && typeof le.acn === 'object') {
+      compactedLe.acn = le.acn;
+    }
+    if (le.gov && typeof le.gov === 'object') {
+      compactedLe.gov = le.gov;
+    }
+    if (le.mayorPets && typeof le.mayorPets === 'object') {
+      compactedLe.mayorPets = le.mayorPets;
+    }
+    if (le.frontierTransport && typeof le.frontierTransport === 'object') {
+      compactedLe.frontierTransport = le.frontierTransport;
+    }
+    if (le.emergentSandbox && typeof le.emergentSandbox === 'object') {
+      compactedLe.emergentSandbox = le.emergentSandbox;
+    }
+    if (le.federation && typeof le.federation === 'object') {
+      compactedLe.federation = le.federation;
+    }
+    if (le.structuresTemp && typeof le.structuresTemp === 'object') {
+      compactedLe.structuresTemp = le.structuresTemp;
+    }
     out.livingExpansion = compactedLe;
+    // Deduplicate top-level save mirrors that are already stored inside livingExpansion
+    if (compactedLe.acn) out.wave32Acn = undefined;
+    if (compactedLe.gov) out.wave32Gov = undefined;
+    if (compactedLe.mayorPets) out.wave32MayorPets = undefined;
+    if (compactedLe.frontierTransport) out.wave32FrontierTransport = undefined;
+    if (compactedLe.emergentSandbox) out.wave33EmergentSandbox = undefined;
+    if (compactedLe.federation) out.wave35Federation = undefined;
+    if (compactedLe.structuresTemp) out.wave36StructuresTemp = undefined;
   }
 
   return out;
@@ -841,6 +870,9 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
           living: {
             ...state.living,
             events: state.living.events.slice(-(aggressivePrune ? 6 : 24)),
+            ...(aggressivePrune && Array.isArray((state.living as unknown as { conversations?: unknown[] }).conversations)
+              ? { conversations: ((state.living as unknown as { conversations?: unknown[] }).conversations ?? []).slice(-4) }
+              : {}),
           },
         }
       : {}),

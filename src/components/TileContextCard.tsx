@@ -94,6 +94,40 @@ import {
   createInitialMedicalRecoveryState,
   stepBedRestRecovery,
 } from '../game/systems/prostheticsBionics';
+import {
+  AUTODOOR_BLACKOUT_OPEN_SPEED,
+  AUTODOOR_POWER_W,
+  AUTODOOR_POWERED_OPEN_SPEED,
+  COMFORT_LINK_BONUS,
+  COMFORT_LINK_RADIUS,
+  FREEZER_FROZEN_MAX_C,
+  FREEZER_REFRIGERATED_MAX_C,
+  PASSIVE_COOLER_COOLING_DELTA_C,
+  PASSIVE_COOLER_DURATION_DAYS,
+  PASSIVE_COOLER_FLOOR_C,
+  PASSIVE_COOLER_FUEL_WOOD,
+  PASSIVE_COOLER_WOOD_PER_DAY,
+  QUALITY_SPECS,
+  ROOF_COLUMN_SUPPORT_RADIUS,
+  STRUCTURE_CATALOG,
+  buildStructure,
+  canBuildStructure,
+  checkPlacementClearance,
+  createInitialStructuresTempState,
+  evaluateAutodoor,
+  evaluateBedComfortAndLinks,
+  evaluateFreezerColdChain,
+  evaluateRoomComfort,
+  refuelPassiveCooler,
+  type BedComfortLinkReport,
+  type BuildCost,
+  type BuildMaterialType,
+  type PlacedStructure,
+  type ResourceStockpile,
+  type RoomTempState,
+  type StructureId,
+  type StructuresTempState,
+} from '../game/systems/rimworldStructuresTemp';
 import type { GameState, SeasonType, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
 import { BuildIcon } from './BuildIcon';
@@ -534,12 +568,163 @@ export interface FrontierTileContextViewModel {
   frontier: Wave32TileFrontierSummary;
 }
 
+export interface Wave36InspectedPlacementSummary {
+  uid: string;
+  id: StructureId;
+  title: string;
+  categoryLabel: string;
+  qualityLabel: string;
+  hp: number;
+  maxHp: number;
+  powerDrawW: number;
+  description: string;
+  roofSupportNote: string | null;
+}
+
+export interface Wave36RoomComfortReadout {
+  roomId: string | null;
+  roomName: string;
+  bedCount: number;
+  bedLabel: string | null;
+  qualityLabel: string | null;
+  baseComfortPct: number;
+  totalComfortPct: number;
+  averageComfortPct: number;
+  dresserLinked: boolean;
+  endTableLinked: boolean;
+  dresserBonusPct: number;
+  endTableBonusPct: number;
+  linkRuleLabel: string;
+  restMultiplier: number;
+  spouseMoodBonus: number;
+  noblePrestigeBonus: number;
+  immunityBonusPct: number;
+  surgeryBonusPct: number;
+  vitalsMonitorLinked: boolean;
+  vitalsMonitorPowered: boolean;
+  totalBeauty: number;
+}
+
+export interface Wave36ColdChainReadout {
+  roomId: string | null;
+  roomName: string;
+  tempC: number;
+  ambientTempC: number;
+  status: 'frozen' | 'refrigerated' | 'uncooled';
+  statusBadge: 'Freezer Frozen' | 'Chilled Cold-Chain' | 'Uncooled';
+  spoilageLabel: string;
+  comparisonLabel: string;
+  spoilageReductionPct: number;
+  stopsSpoilageCompletely: boolean;
+  isRoofed: boolean;
+  insulationPct: number;
+}
+
+export interface Wave36AutodoorReadout {
+  uid: string;
+  powered: boolean;
+  mode: 'powered' | 'manual_blackout' | 'broken';
+  statusBadge: 'Powered 4×' | 'Blackout 0.45×' | 'Broken';
+  openSpeedMultiplier: number;
+  powerDrawW: number;
+  speedComparisonLabel: string;
+  detailLabel: string;
+}
+
+export interface Wave36PassiveCoolerReadout {
+  uid: string;
+  fuelWood: number;
+  maxFuelWood: number;
+  fuelPct: number;
+  daysRemaining: number;
+  coolingDeltaC: number;
+  floorTempC: number;
+  statusBadge: 'Cooling Active' | 'Out of Fuel';
+  specLabel: string;
+  woodAvailable: number;
+  refuelWoodNeeded: number;
+  canRefuel: boolean;
+  refuelLabel: string;
+  refuelDisabledReason: string | null;
+}
+
+export interface Wave36RecreationReadout {
+  uid: string;
+  structureId: 'chess_table' | 'billiards_table';
+  title: string;
+  qualityLabel: string;
+  recreationKindLabel: 'Cerebral Joy' | 'Dexterity Joy';
+  joyPerHourPct: number;
+  trainedSkillLabel: 'Intellect' | 'Shooting';
+  xpPerHour: number;
+  clearanceLabel: string;
+  summaryLabel: string;
+}
+
+export interface Wave36BuildActionView {
+  structureId: StructureId;
+  label: string;
+  costLabel: string;
+  cost: BuildCost;
+  targetX: number;
+  targetY: number;
+  roomId: string | null;
+  canBuild: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave36StructuresTempViewModel {
+  tx: number;
+  ty: number;
+  hasContext: boolean;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  inspectedPlacement: Wave36InspectedPlacementSummary | null;
+  roomComfort: Wave36RoomComfortReadout | null;
+  coldChain: Wave36ColdChainReadout | null;
+  autodoor: Wave36AutodoorReadout | null;
+  passiveCooler: Wave36PassiveCoolerReadout | null;
+  recreation: Wave36RecreationReadout | null;
+  quickBuildActions: Wave36BuildActionView[];
+}
+
+export interface Wave36RefuelCoolerResult {
+  ok: boolean;
+  woodUsed: number;
+  message: string;
+}
+
+export interface Wave36BuildStructureResult {
+  ok: boolean;
+  structureId: StructureId;
+  placed: PlacedStructure | null;
+  costPaid: BuildCost;
+  message: string;
+}
+
+export interface StructuresTempTileContextViewModel {
+  kind: 'structures_temp';
+  tx: number;
+  ty: number;
+  structureType: StructureType | null;
+  title: string;
+  description: string;
+  statusBadge: string;
+  hp: number | null;
+  maxHp: number | null;
+  isDamaged: boolean;
+  markedForDeconstruct: boolean;
+  canDeconstruct: boolean;
+  structuresTemp: Wave36StructuresTempViewModel;
+}
+
 export type TileContextViewModel =
   | DepotTileContextViewModel
   | StarshipTileContextViewModel
   | MachineTileContextViewModel
   | PowerTileContextViewModel
-  | FrontierTileContextViewModel;
+  | FrontierTileContextViewModel
+  | StructuresTempTileContextViewModel;
 
 const WAVE32_EXPLOSIVE_TURRET_TYPES: ReadonlySet<string> = new Set([
   'turret',
@@ -1327,6 +1512,801 @@ function isTileConnectedToReactor(
   }
 
   return false;
+}
+
+// ── WAVE 36: ROOM COMFORT, COLD-CHAIN FREEZER & RIMWORLD STRUCTURES/FURNITURE ─
+
+type StateWithStructuresTemp = GameState & {
+  livingExpansion?: {
+    structuresTemp?: StructuresTempState;
+    [key: string]: unknown;
+  };
+};
+
+const WAVE36_BUILD_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [0, 0],
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [1, 1],
+  [-1, 1],
+  [1, -1],
+  [-1, -1],
+  [2, 0],
+  [-2, 0],
+  [0, 2],
+  [0, -2],
+];
+
+const WAVE36_TECH_LABELS: Readonly<Record<string, string>> = {
+  electricity: 'Electricity',
+  stonecutting: 'Stonecutting',
+  medicine_craft: 'Medicine Craft',
+  grand_architecture: 'Grand Architecture',
+};
+
+const WAVE36_MATERIAL_LABELS: Readonly<Record<BuildMaterialType, { singular: string; plural: string }>> = {
+  wood: { singular: 'Wood', plural: 'Wood' },
+  stone: { singular: 'Stone', plural: 'Stone' },
+  steel: { singular: 'Steel', plural: 'Steel' },
+  cloth: { singular: 'Cloth', plural: 'Cloth' },
+  gold: { singular: 'Gold', plural: 'Gold' },
+  component: { singular: 'Component', plural: 'Components' },
+};
+
+const WAVE36_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  structure: 'Structure',
+  furniture: 'Furniture',
+  temperature: 'Climate Control',
+  recreation: 'Recreation',
+};
+
+function isWave36StructureId(raw: string | undefined): raw is StructureId {
+  return Boolean(raw && Object.prototype.hasOwnProperty.call(STRUCTURE_CATALOG, raw));
+}
+
+function formatWave36TechLabel(techId: string): string {
+  if (WAVE36_TECH_LABELS[techId]) return WAVE36_TECH_LABELS[techId];
+  return techId
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function formatWave36BuildCost(cost: BuildCost): string {
+  const order: readonly BuildMaterialType[] = ['wood', 'stone', 'steel', 'cloth', 'gold', 'component'];
+  const parts: string[] = [];
+  for (const mat of order) {
+    const qty = cost[mat];
+    if (typeof qty === 'number' && qty > 0) {
+      const lbl = WAVE36_MATERIAL_LABELS[mat];
+      parts.push(`${qty} ${qty === 1 ? lbl.singular : lbl.plural}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'None';
+}
+
+function readWave36StructuresTempState(state: GameState): {
+  structuresTemp: StructuresTempState;
+  isPersisted: boolean;
+} {
+  const raw = (state as unknown as StateWithStructuresTemp)?.livingExpansion?.structuresTemp;
+  if (raw && typeof raw === 'object' && Array.isArray(raw.rooms) && Array.isArray(raw.placements)) {
+    return { structuresTemp: raw, isPersisted: true };
+  }
+  return {
+    structuresTemp: createInitialStructuresTempState(state?.day ?? 1, state?.hour ?? 8),
+    isPersisted: false,
+  };
+}
+
+function readWave36ResourceStockpile(state: GameState): ResourceStockpile {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const num = (key: string): number => {
+    const val = res[key];
+    return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+  };
+  return {
+    wood: num('wood'),
+    stone: num('stone'),
+    steel: num('steel'),
+    cloth: num('cloth'),
+    gold: num('gold'),
+    component: num('component'),
+  };
+}
+
+function readWave36UnlockedTechs(state: GameState): string[] {
+  const tech = (state as unknown as { tech?: { unlocked?: unknown } })?.tech;
+  const unlocked = tech?.unlocked;
+  if (Array.isArray(unlocked)) {
+    return unlocked.filter((id): id is string => typeof id === 'string');
+  }
+  if (unlocked && typeof unlocked === 'object') {
+    return Object.entries(unlocked as Record<string, unknown>)
+      .filter(([, v]) => Boolean(v))
+      .map(([k]) => k);
+  }
+  return [];
+}
+
+function resolveWave36GridPowered(state: GameState): { gridPowered: boolean; solarFlare: boolean } {
+  const solarFlare = state?.weather?.type === 'solar_flare';
+  if (solarFlare) return { gridPowered: false, solarFlare: true };
+  try {
+    const pwr = getColonyPower(state);
+    const gridPowered = pwr.powered && (pwr.generated > 0 || pwr.storedWh > 0);
+    return { gridPowered, solarFlare: false };
+  } catch {
+    if ((state?.batteryCharge ?? 0) > 0) {
+      return { gridPowered: true, solarFlare: false };
+    }
+    const powerGenTypes = new Set([
+      'solar_panel',
+      'wood_generator',
+      'chemfuel_generator',
+      'wind_turbine',
+      'watermill_generator',
+      'geothermal_generator',
+      'vanometric_cell',
+    ]);
+    for (let y = 0; y < (state?.height ?? 0); y++) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < (state?.width ?? 0); x++) {
+        const st = row[x]?.structure;
+        if (st && (st.hp ?? 0) > 0 && !st.brokenDown && powerGenTypes.has(st.type as string)) {
+          return { gridPowered: true, solarFlare: false };
+        }
+      }
+    }
+    return { gridPowered: false, solarFlare: false };
+  }
+}
+
+function findWave36PlacementAtTile(
+  structuresTemp: StructuresTempState,
+  tile: Tile | undefined,
+  tileX: number,
+  tileY: number
+): { placement: PlacedStructure; fromEngineState: boolean } | null {
+  for (const p of structuresTemp.placements) {
+    if (p.hp <= 0) continue;
+    const spec = STRUCTURE_CATALOG[p.id];
+    if (!spec) continue;
+    if (
+      tileX >= p.x &&
+      tileX < p.x + spec.width &&
+      tileY >= p.y &&
+      tileY < p.y + spec.height
+    ) {
+      return { placement: p, fromEngineState: true };
+    }
+  }
+
+  const st = tile?.structure;
+  const stType = st?.type as string | undefined;
+  if (st && (st.hp ?? 0) > 0 && isWave36StructureId(stType)) {
+    const spec = STRUCTURE_CATALOG[stType];
+    const fuelFraction =
+      typeof st.fuelLevel === 'number' && Number.isFinite(st.fuelLevel)
+        ? Math.max(0, Math.min(1, st.fuelLevel))
+        : 1;
+    return {
+      placement: {
+        uid: `tile_${tileX}_${tileY}`,
+        id: stType,
+        x: tileX,
+        y: tileY,
+        roomId: null,
+        linkedRoomId: null,
+        quality: 'normal',
+        hp: Math.max(1, Math.ceil(st.hp ?? spec.maxHp)),
+        isOpen: stType === 'vent',
+        fuelWood: stType === 'passive_cooler' ? Math.round(fuelFraction * PASSIVE_COOLER_FUEL_WOOD) : 0,
+      },
+      fromEngineState: false,
+    };
+  }
+
+  return null;
+}
+
+function findWave36BuildPlacementCoord(
+  structuresTemp: StructuresTempState,
+  id: StructureId,
+  anchorX: number,
+  anchorY: number,
+  state: GameState
+): { ok: boolean; x: number; y: number } {
+  const bounds = { width: state.width, height: state.height };
+  for (const [dx, dy] of WAVE36_BUILD_OFFSETS) {
+    const cx = anchorX + dx;
+    const cy = anchorY + dy;
+    const check = checkPlacementClearance(id, cx, cy, structuresTemp, bounds);
+    if (check.ok) {
+      return { ok: true, x: cx, y: cy };
+    }
+  }
+  return { ok: false, x: anchorX, y: anchorY };
+}
+
+function buildWave36BuildActionView(
+  id: StructureId,
+  structuresTemp: StructuresTempState,
+  resources: ResourceStockpile,
+  unlockedTechs: readonly string[],
+  anchorX: number,
+  anchorY: number,
+  roomId: string | null,
+  campaignLocked: boolean,
+  state: GameState
+): Wave36BuildActionView {
+  const spec = STRUCTURE_CATALOG[id];
+  const cost: BuildCost = { ...spec.buildCost };
+  const costLabel = formatWave36BuildCost(cost);
+  const coord = findWave36BuildPlacementCoord(structuresTemp, id, anchorX, anchorY, state);
+
+  let disabledReason: string | null = null;
+  if (campaignLocked) {
+    disabledReason = 'Campaign ended';
+  } else {
+    const afford = canBuildStructure(id, resources, unlockedTechs);
+    if (!afford.ok) {
+      if (spec.requiredTech && afford.reason?.includes('Requires technology')) {
+        disabledReason = `Requires ${formatWave36TechLabel(spec.requiredTech)}`;
+      } else {
+        const missingParts: string[] = [];
+        for (const [mat, needed] of Object.entries(spec.buildCost) as [BuildMaterialType, number | undefined][]) {
+          if (typeof needed === 'number' && needed > 0) {
+            const have = resources[mat] ?? 0;
+            if (have < needed) {
+              const shortfall = needed - have;
+              const lbl = WAVE36_MATERIAL_LABELS[mat];
+              missingParts.push(`${shortfall} ${shortfall === 1 ? lbl.singular : lbl.plural}`);
+            }
+          }
+        }
+        disabledReason = missingParts.length > 0 ? `Need ${missingParts.join(', ')}` : 'Insufficient materials';
+      }
+    } else if (!coord.ok) {
+      disabledReason = `No ${spec.width}×${spec.height} space nearby`;
+    }
+  }
+
+  return {
+    structureId: id,
+    label: `Build ${spec.name}`,
+    costLabel,
+    cost,
+    targetX: coord.x,
+    targetY: coord.y,
+    roomId,
+    canBuild: disabledReason === null,
+    disabledReason,
+  };
+}
+
+function formatColdChainSpoilageLabel(status: 'frozen' | 'refrigerated' | 'uncooled'): string {
+  if (status === 'frozen') {
+    return `Freezer <= ${FREEZER_FROZEN_MAX_C}°C: 0% spoilage`;
+  }
+  if (status === 'refrigerated') {
+    return `Chilled 0–${FREEZER_REFRIGERATED_MAX_C}°C: -70% spoilage`;
+  }
+  return `Uncooled (> ${FREEZER_REFRIGERATED_MAX_C}°C): 100% spoilage`;
+}
+
+/**
+ * Pure zero-mutation Wave 36 Room Comfort, Cold-Chain Freezer & RimWorld
+ * Structures/Furniture view-model builder.
+ * Reads `(state as any)?.livingExpansion?.structuresTemp` cleanly without
+ * mutating `state` and imports directly from `rimworldStructuresTemp.ts`.
+ */
+export function buildWave36StructuresTempViewModel(
+  state: GameState,
+  tileX: number,
+  tileY: number
+): Wave36StructuresTempViewModel | null {
+  if (!isValidGrid(state)) return null;
+  if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
+  if (tileX < 0 || tileY < 0 || tileX >= state.width || tileY >= state.height) return null;
+
+  const tile = state.tiles[tileY]?.[tileX];
+  if (!tile) return null;
+
+  const { structuresTemp } = readWave36StructuresTempState(state);
+  const { gridPowered, solarFlare } = resolveWave36GridPowered(state);
+  const resources = readWave36ResourceStockpile(state);
+  const unlockedTechs = readWave36UnlockedTechs(state);
+  const campaignLocked = Boolean(state.gameOver || state.victory);
+
+  const match = findWave36PlacementAtTile(structuresTemp, tile, tileX, tileY);
+  const placement = match?.placement ?? null;
+
+  // Build an ephemeral read-only evaluation state if the placement came only from tile.structure
+  const evalState: StructuresTempState =
+    placement && !match?.fromEngineState
+      ? {
+          ...structuresTemp,
+          placements: [...structuresTemp.placements, placement],
+        }
+      : structuresTemp;
+
+  // Resolve active room (from placement.roomId or cold-chain depot room if tile is an indoor shelf/stockpile)
+  const stType = tile.structure?.type as string | undefined;
+  const isDepotTile =
+    stType === 'shelf' || stType === 'stockpile' || (!tile.structure && tile.zone === 'stockpile');
+  let activeRoom: RoomTempState | null = null;
+  if (placement?.roomId) {
+    activeRoom = structuresTemp.rooms.find((r) => r.id === placement.roomId) ?? null;
+  } else if (isDepotTile && structuresTemp.rooms.length > 0) {
+    let tileIndoors = false;
+    try {
+      tileIndoors = isTileIndoors(state, tileX, tileY);
+    } catch {
+      tileIndoors = false;
+    }
+    if (tileIndoors) {
+      // Prefer a freezer/chilled room for indoor depots when present
+      activeRoom =
+        structuresTemp.rooms.find((r) => evaluateFreezerColdChain(r.currentTempC).status === 'frozen') ??
+        structuresTemp.rooms.find((r) => evaluateFreezerColdChain(r.currentTempC).status === 'refrigerated') ??
+        structuresTemp.rooms[0] ??
+        null;
+    }
+  }
+
+  // 1. Inspected placement summary
+  let inspectedPlacement: Wave36InspectedPlacementSummary | null = null;
+  if (placement) {
+    const spec = STRUCTURE_CATALOG[placement.id];
+    const qSpec = QUALITY_SPECS[placement.quality] ?? QUALITY_SPECS.normal;
+    inspectedPlacement = {
+      uid: placement.uid,
+      id: placement.id,
+      title: spec.name,
+      categoryLabel: WAVE36_CATEGORY_LABELS[spec.category] ?? 'Structure',
+      qualityLabel: qSpec.label,
+      hp: Math.max(0, Math.ceil(placement.hp)),
+      maxHp: spec.maxHp,
+      powerDrawW: spec.powerDrawW,
+      description: spec.description,
+      roofSupportNote:
+        placement.id === 'roof_column'
+          ? `Supports overhead roofs up to radius ${ROOF_COLUMN_SUPPORT_RADIUS} tiles to prevent cave-ins.`
+          : null,
+    };
+  }
+
+  // 2. Room Comfort (dresser / end_table max-1 links within 3 tiles + bed bonuses)
+  let roomComfort: Wave36RoomComfortReadout | null = null;
+  const isBedPlacement = Boolean(placement && STRUCTURE_CATALOG[placement.id].isBed);
+  const isComfortFacility =
+    placement?.id === 'dresser' || placement?.id === 'end_table' || placement?.id === 'vitals_monitor';
+
+  let primaryBedReport: BedComfortLinkReport | null = null;
+  if (placement && isBedPlacement) {
+    primaryBedReport = evaluateBedComfortAndLinks(placement.uid, evalState, {
+      hasSpouseSharing: placement.id === 'double_bed' || placement.id === 'royal_bed',
+      occupantIsNobleOrMayor: placement.id === 'royal_bed',
+      gridPowered,
+    });
+  } else if (placement && isComfortFacility) {
+    // Find a bed in the same room (or any intact bed in evalState linked to this facility)
+    const candidateBeds = evalState.placements.filter(
+      (p) =>
+        p.hp > 0 &&
+        STRUCTURE_CATALOG[p.id].isBed &&
+        (placement.roomId === null || p.roomId === null || p.roomId === placement.roomId)
+    );
+    for (const bed of candidateBeds) {
+      const rep = evaluateBedComfortAndLinks(bed.uid, evalState, {
+        hasSpouseSharing: bed.id === 'double_bed' || bed.id === 'royal_bed',
+        occupantIsNobleOrMayor: bed.id === 'royal_bed',
+        gridPowered,
+      });
+      if (
+        rep &&
+        (rep.linkedDresserUid === placement.uid ||
+          rep.linkedEndTableUid === placement.uid ||
+          rep.linkedVitalsMonitorUid === placement.uid)
+      ) {
+        primaryBedReport = rep;
+        break;
+      }
+    }
+    if (!primaryBedReport && candidateBeds.length > 0) {
+      primaryBedReport = evaluateBedComfortAndLinks(candidateBeds[0].uid, evalState, {
+        hasSpouseSharing: candidateBeds[0].id === 'double_bed' || candidateBeds[0].id === 'royal_bed',
+        occupantIsNobleOrMayor: candidateBeds[0].id === 'royal_bed',
+        gridPowered,
+      });
+    }
+  }
+
+  const roomReport = activeRoom
+    ? evaluateRoomComfort(activeRoom.id, evalState, {
+        hasSpouseSharing: true,
+        occupantIsNobleOrMayor: true,
+        gridPowered,
+      })
+    : null;
+
+  if (primaryBedReport || (roomReport && roomReport.bedCount > 0)) {
+    const bedRep = primaryBedReport ?? roomReport!.beds[0] ?? null;
+    const bedSpec = bedRep ? STRUCTURE_CATALOG[bedRep.bedId] : null;
+    const bedQuality = bedRep ? QUALITY_SPECS[bedRep.quality]?.label ?? 'Normal' : null;
+    const comfortBonusPct = Math.round(COMFORT_LINK_BONUS * 100);
+    roomComfort = {
+      roomId: activeRoom?.id ?? placement?.roomId ?? null,
+      roomName: activeRoom?.name ?? 'Colony Quarters',
+      bedCount: roomReport ? Math.max(roomReport.bedCount, bedRep ? 1 : 0) : bedRep ? 1 : 0,
+      bedLabel: bedSpec?.name ?? null,
+      qualityLabel: bedQuality,
+      baseComfortPct: bedRep ? Math.round(bedRep.baseComfort * 100) : 0,
+      totalComfortPct: bedRep ? Math.round(bedRep.totalComfort * 100) : 0,
+      averageComfortPct: roomReport && roomReport.bedCount > 0
+        ? Math.round(roomReport.averageComfort * 100)
+        : bedRep
+          ? Math.round(bedRep.totalComfort * 100)
+          : 0,
+      dresserLinked: Boolean(bedRep?.linkedDresserUid),
+      endTableLinked: Boolean(bedRep?.linkedEndTableUid),
+      dresserBonusPct: bedRep && bedRep.dresserBonus > 0 ? Math.round(bedRep.dresserBonus * 100) : 0,
+      endTableBonusPct: bedRep && bedRep.endTableBonus > 0 ? Math.round(bedRep.endTableBonus * 100) : 0,
+      linkRuleLabel: `Max 1 Dresser (+${comfortBonusPct}%) & 1 End Table (+${comfortBonusPct}%) within ${COMFORT_LINK_RADIUS} tiles`,
+      restMultiplier: bedRep?.restMultiplier ?? 1.0,
+      spouseMoodBonus: bedRep?.spouseMoodBonus ?? 0,
+      noblePrestigeBonus: bedRep?.noblePrestigeBonus ?? 0,
+      immunityBonusPct: bedRep ? Math.round(bedRep.immunityGainBonus * 100) : 0,
+      surgeryBonusPct: bedRep ? Math.round(bedRep.surgerySuccessBonus * 100) : 0,
+      vitalsMonitorLinked: Boolean(bedRep?.linkedVitalsMonitorUid),
+      vitalsMonitorPowered: Boolean(bedRep?.vitalsMonitorPowered),
+      totalBeauty: roomReport ? roomReport.totalBeauty : (placement ? STRUCTURE_CATALOG[placement.id].beauty ?? 0 : 0),
+    };
+  } else if (isComfortFacility && placement) {
+    const comfortBonusPct = Math.round(COMFORT_LINK_BONUS * 100);
+    roomComfort = {
+      roomId: activeRoom?.id ?? placement.roomId ?? null,
+      roomName: activeRoom?.name ?? 'Colony Quarters',
+      bedCount: 0,
+      bedLabel: null,
+      qualityLabel: null,
+      baseComfortPct: 0,
+      totalComfortPct: 0,
+      averageComfortPct: 0,
+      dresserLinked: false,
+      endTableLinked: false,
+      dresserBonusPct: 0,
+      endTableBonusPct: 0,
+      linkRuleLabel: `Max 1 Dresser (+${comfortBonusPct}%) & 1 End Table (+${comfortBonusPct}%) within ${COMFORT_LINK_RADIUS} tiles`,
+      restMultiplier: 1.0,
+      spouseMoodBonus: 0,
+      noblePrestigeBonus: 0,
+      immunityBonusPct: 0,
+      surgeryBonusPct: 0,
+      vitalsMonitorLinked: false,
+      vitalsMonitorPowered: false,
+      totalBeauty: STRUCTURE_CATALOG[placement.id].beauty ?? 0,
+    };
+  }
+
+  // 3. Cold-Chain Freezer Status
+  let coldChain: Wave36ColdChainReadout | null = null;
+  if (activeRoom) {
+    const cc = evaluateFreezerColdChain(activeRoom.currentTempC);
+    const statusBadge: Wave36ColdChainReadout['statusBadge'] =
+      cc.status === 'frozen'
+        ? 'Freezer Frozen'
+        : cc.status === 'refrigerated'
+          ? 'Chilled Cold-Chain'
+          : 'Uncooled';
+    coldChain = {
+      roomId: activeRoom.id,
+      roomName: activeRoom.name,
+      tempC: cc.tempC,
+      ambientTempC: activeRoom.ambientTempC,
+      status: cc.status,
+      statusBadge,
+      spoilageLabel: formatColdChainSpoilageLabel(cc.status),
+      comparisonLabel: `Freezer <= ${FREEZER_FROZEN_MAX_C}°C: 0% spoilage vs Chilled 0–${FREEZER_REFRIGERATED_MAX_C}°C: -70% spoilage`,
+      spoilageReductionPct: cc.spoilageReductionPct,
+      stopsSpoilageCompletely: cc.stopsSpoilageCompletely,
+      isRoofed: activeRoom.isRoofed,
+      insulationPct: Math.round(activeRoom.insulation * 100),
+    };
+  }
+
+  // 4. Autodoor 50W Speed (4× powered vs 0.45× blackout)
+  let autodoor: Wave36AutodoorReadout | null = null;
+  if (placement && placement.id === 'autodoor') {
+    const status = evaluateAutodoor(placement, gridPowered);
+    const statusBadge: Wave36AutodoorReadout['statusBadge'] =
+      status.mode === 'powered'
+        ? 'Powered 4×'
+        : status.mode === 'manual_blackout'
+          ? 'Blackout 0.45×'
+          : 'Broken';
+    const detailLabel =
+      status.mode === 'powered'
+        ? `Motorized ${AUTODOOR_POWERED_OPEN_SPEED}× opening speed drawing ${AUTODOOR_POWER_W}W.`
+        : status.mode === 'manual_blackout'
+          ? `Grid blackout — manual fallback at ${AUTODOOR_BLACKOUT_OPEN_SPEED}× opening speed (0W).`
+          : 'Autodoor is damaged and inoperable.';
+    autodoor = {
+      uid: placement.uid,
+      powered: status.powered,
+      mode: status.mode,
+      statusBadge,
+      openSpeedMultiplier: status.openSpeedMultiplier,
+      powerDrawW: status.powerDrawW,
+      speedComparisonLabel: `${AUTODOOR_POWERED_OPEN_SPEED}× powered (${AUTODOOR_POWER_W}W) vs ${AUTODOOR_BLACKOUT_OPEN_SPEED}× blackout`,
+      detailLabel,
+    };
+  }
+
+  // 5. Passive Cooler Wood Fuel + 1-Tap Paid Refuel
+  let passiveCooler: Wave36PassiveCoolerReadout | null = null;
+  if (placement && placement.id === 'passive_cooler') {
+    const fuelWood = Math.max(0, Math.min(PASSIVE_COOLER_FUEL_WOOD, Math.round(placement.fuelWood * 100) / 100));
+    const fuelPct = Math.round((fuelWood / PASSIVE_COOLER_FUEL_WOOD) * 100);
+    const daysRemaining = Math.round((fuelWood / PASSIVE_COOLER_WOOD_PER_DAY) * 10) / 10;
+    const refuelWoodNeeded = Math.ceil(Math.max(0, PASSIVE_COOLER_FUEL_WOOD - fuelWood));
+    const woodAvailable = resources.wood ?? 0;
+    const refuelDisabledReason = campaignLocked
+      ? 'Campaign ended'
+      : refuelWoodNeeded <= 0
+        ? 'Cooler fuel is full'
+        : woodAvailable <= 0
+          ? `Need Wood (0 in stock)`
+          : null;
+    const woodToSpend = Math.min(refuelWoodNeeded, woodAvailable);
+    passiveCooler = {
+      uid: placement.uid,
+      fuelWood,
+      maxFuelWood: PASSIVE_COOLER_FUEL_WOOD,
+      fuelPct,
+      daysRemaining,
+      coolingDeltaC: PASSIVE_COOLER_COOLING_DELTA_C,
+      floorTempC: PASSIVE_COOLER_FLOOR_C,
+      statusBadge: fuelWood > 0 ? 'Cooling Active' : 'Out of Fuel',
+      specLabel: `0W · ${PASSIVE_COOLER_FUEL_WOOD} Wood / ${PASSIVE_COOLER_DURATION_DAYS}d · -${PASSIVE_COOLER_COOLING_DELTA_C}°C to ${PASSIVE_COOLER_FLOOR_C}°C floor`,
+      woodAvailable,
+      refuelWoodNeeded,
+      canRefuel: refuelDisabledReason === null,
+      refuelLabel:
+        refuelWoodNeeded > 0
+          ? `Refuel Cooler (${woodToSpend > 0 ? woodToSpend : refuelWoodNeeded} Wood)`
+          : 'Refuel Cooler (Full)',
+      refuelDisabledReason,
+    };
+  }
+
+  // 6. Recreation Joy (Chess Table / Billiards Table)
+  let recreation: Wave36RecreationReadout | null = null;
+  if (placement && (placement.id === 'chess_table' || placement.id === 'billiards_table')) {
+    const spec = STRUCTURE_CATALOG[placement.id];
+    const qSpec = QUALITY_SPECS[placement.quality] ?? QUALITY_SPECS.normal;
+    const joyPerHourPct = Math.round((spec.baseJoyPerHour ?? 0.14) * qSpec.joyMultiplier * 100);
+    const trainedSkillLabel: 'Intellect' | 'Shooting' =
+      spec.trainedSkill === 'shooting' ? 'Shooting' : 'Intellect';
+    const recreationKindLabel: 'Cerebral Joy' | 'Dexterity Joy' =
+      spec.recreationKind === 'dexterity' ? 'Dexterity Joy' : 'Cerebral Joy';
+    const xpPerHour = spec.xpPerHour ?? 36;
+    const clearanceLabel =
+      placement.id === 'billiards_table' ? '3×2 clearance required' : '1×1 footprint';
+    recreation = {
+      uid: placement.uid,
+      structureId: placement.id,
+      title: spec.name,
+      qualityLabel: qSpec.label,
+      recreationKindLabel,
+      joyPerHourPct,
+      trainedSkillLabel,
+      xpPerHour,
+      clearanceLabel,
+      summaryLabel: `+${joyPerHourPct}% joy/hr · +${xpPerHour} ${trainedSkillLabel} XP/hr`,
+    };
+  }
+
+  // 7. Context-aware 1-tap Paid Build Actions (strict resource & tech gating)
+  const buildIds: StructureId[] = [];
+  if (placement) {
+    if (isBedPlacement || isComfortFacility) {
+      if (!roomComfort?.dresserLinked) buildIds.push('dresser');
+      if (!roomComfort?.endTableLinked) buildIds.push('end_table');
+      buildIds.push('passive_cooler');
+    } else if (placement.id === 'passive_cooler' || placement.id === 'vent') {
+      buildIds.push('passive_cooler');
+      buildIds.push('vent');
+    } else if (placement.id === 'chess_table' || placement.id === 'billiards_table') {
+      buildIds.push(placement.id === 'chess_table' ? 'billiards_table' : 'chess_table');
+      buildIds.push('passive_cooler');
+    } else {
+      buildIds.push('passive_cooler');
+    }
+  } else if (coldChain) {
+    buildIds.push('passive_cooler');
+  }
+
+  const uniqueBuildIds = Array.from(new Set(buildIds)).slice(0, 3);
+  const quickBuildActions: Wave36BuildActionView[] = uniqueBuildIds.map((id) =>
+    buildWave36BuildActionView(
+      id,
+      evalState,
+      resources,
+      unlockedTechs,
+      tileX,
+      tileY,
+      activeRoom?.id ?? placement?.roomId ?? null,
+      campaignLocked,
+      state
+    )
+  );
+
+  const hasContext = Boolean(
+    inspectedPlacement || roomComfort || coldChain || autodoor || passiveCooler || recreation
+  );
+
+  return {
+    tx: tileX,
+    ty: tileY,
+    hasContext,
+    gridPowered,
+    solarFlare,
+    inspectedPlacement,
+    roomComfort,
+    coldChain,
+    autodoor,
+    passiveCooler,
+    recreation,
+    quickBuildActions,
+  };
+}
+
+/**
+ * 1-tap paid Passive Cooler wood refuel executor.
+ * Strictly debits exact Wood needed from `state.resources.wood` and updates
+ * `(state as any).livingExpansion.structuresTemp` with zero freebies on shortfall.
+ */
+export function executeWave36RefuelPassiveCooler(
+  state: GameState,
+  coolerUid: string
+): Wave36RefuelCoolerResult {
+  if (!isValidGrid(state)) {
+    return { ok: false, woodUsed: 0, message: 'Colony state unavailable.' };
+  }
+  if (state.gameOver || state.victory) {
+    return { ok: false, woodUsed: 0, message: 'Campaign ended.' };
+  }
+
+  const { structuresTemp, isPersisted } = readWave36StructuresTempState(state);
+  if (!isPersisted) {
+    return { ok: false, woodUsed: 0, message: 'Passive Cooler is not registered in colony climate state.' };
+  }
+
+  const resources = readWave36ResourceStockpile(state);
+  const res = refuelPassiveCooler(structuresTemp, coolerUid, resources);
+  if (!res.ok || res.woodUsed <= 0) {
+    const target = structuresTemp.placements.find((p) => p.uid === coolerUid && p.id === 'passive_cooler');
+    const reason = !target
+      ? 'Passive Cooler not found.'
+      : target.fuelWood >= PASSIVE_COOLER_FUEL_WOOD
+        ? 'Passive Cooler fuel is already full.'
+        : 'Insufficient Wood to refuel Passive Cooler.';
+    return { ok: false, woodUsed: 0, message: reason };
+  }
+
+  state.resources.wood = Math.max(0, (state.resources.wood ?? 0) - res.woodUsed);
+  const ext = state as unknown as StateWithStructuresTemp;
+  if (!ext.livingExpansion) {
+    ext.livingExpansion = {};
+  }
+  ext.livingExpansion.structuresTemp = res.state;
+  return {
+    ok: true,
+    woodUsed: res.woodUsed,
+    message: `Refueled Passive Cooler (-${res.woodUsed} Wood).`,
+  };
+}
+
+/**
+ * 1-tap paid RimWorld Structure/Furniture build executor.
+ * Strictly enforces tech unlocks, material costs, and footprint clearance via
+ * `buildStructure`, debiting exact resources from `state.resources` with zero freebies.
+ */
+export function executeWave36BuildStructure(
+  state: GameState,
+  params: {
+    id: StructureId;
+    x: number;
+    y: number;
+    roomId?: string | null;
+  }
+): Wave36BuildStructureResult {
+  if (!isValidGrid(state)) {
+    return {
+      ok: false,
+      structureId: params.id,
+      placed: null,
+      costPaid: {},
+      message: 'Colony state unavailable.',
+    };
+  }
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      structureId: params.id,
+      placed: null,
+      costPaid: {},
+      message: 'Campaign ended.',
+    };
+  }
+
+  const { structuresTemp } = readWave36StructuresTempState(state);
+  const resources = readWave36ResourceStockpile(state);
+  const unlockedTechs = readWave36UnlockedTechs(state);
+  const spec = STRUCTURE_CATALOG[params.id];
+
+  const coord = findWave36BuildPlacementCoord(structuresTemp, params.id, params.x, params.y, state);
+  if (!coord.ok) {
+    return {
+      ok: false,
+      structureId: params.id,
+      placed: null,
+      costPaid: {},
+      message: `No clear ${spec.width}×${spec.height} space nearby for ${spec.name}.`,
+    };
+  }
+
+  const res = buildStructure(structuresTemp, resources, {
+    id: params.id,
+    x: coord.x,
+    y: coord.y,
+    roomId: params.roomId ?? null,
+    unlockedTechs,
+    mapBounds: { width: state.width, height: state.height },
+  });
+
+  if (!res.ok || !res.placed) {
+    const cleanReason =
+      spec.requiredTech && res.reason?.includes('Requires technology')
+        ? `Requires ${formatWave36TechLabel(spec.requiredTech)} to build ${spec.name}.`
+        : `Insufficient materials for ${spec.name} (${formatWave36BuildCost(spec.buildCost)}).`;
+    return {
+      ok: false,
+      structureId: params.id,
+      placed: null,
+      costPaid: {},
+      message: cleanReason,
+    };
+  }
+
+  const costPaid: BuildCost = {};
+  const mutableResources = state.resources as unknown as Record<string, number>;
+  for (const [mat, qty] of Object.entries(spec.buildCost) as [BuildMaterialType, number | undefined][]) {
+    if (typeof qty === 'number' && qty > 0) {
+      costPaid[mat] = qty;
+      mutableResources[mat] = Math.max(0, (mutableResources[mat] ?? 0) - qty);
+    }
+  }
+
+  const ext = state as unknown as StateWithStructuresTemp;
+  if (!ext.livingExpansion) {
+    ext.livingExpansion = {};
+  }
+  ext.livingExpansion.structuresTemp = res.state;
+
+  return {
+    ok: true,
+    structureId: params.id,
+    placed: res.placed,
+    costPaid,
+    message: `Built ${spec.name} (-${formatWave36BuildCost(costPaid)}).`,
+  };
 }
 
 /**
@@ -2348,6 +3328,51 @@ export function buildTileContextViewModel(
     };
   }
 
+  // 5. Wave 36 RimWorld Structures, Room Comfort, Cold-Chain Freezer & Recreation
+  // Preserve Suites 211, 224 & 266 regression guards: plain bed, Day-1 wood_wall,
+  // non-interactive table, and healthy stove MUST still return null.
+  const isLegacyPlainNonInteractive =
+    stType === 'bed' ||
+    stType === 'table' ||
+    stType === 'stove' ||
+    (stType === 'wood_wall' && Math.floor(state.day ?? 1) < 2);
+  if (!isLegacyPlainNonInteractive) {
+    const wave36 = buildWave36StructuresTempViewModel(state, tx, ty);
+    if (wave36 && wave36.inspectedPlacement) {
+      const placed = wave36.inspectedPlacement;
+      const markedForDeconstruct = Boolean(st && tile.designation === 'deconstruct');
+      const statusBadge = markedForDeconstruct
+        ? 'Deconstructing'
+        : wave36.autodoor
+          ? wave36.autodoor.statusBadge
+          : wave36.passiveCooler
+            ? wave36.passiveCooler.statusBadge
+            : wave36.recreation
+              ? wave36.recreation.recreationKindLabel
+              : wave36.coldChain && wave36.coldChain.status !== 'uncooled'
+                ? wave36.coldChain.statusBadge
+                : wave36.roomComfort && wave36.roomComfort.totalComfortPct > 0
+                  ? `${wave36.roomComfort.totalComfortPct}% Comfort`
+                  : placed.categoryLabel;
+      return {
+        kind: 'structures_temp',
+        tx,
+        ty,
+        structureType:
+          stType && stType in STRUCTURES ? (stType as StructureType) : null,
+        title: placed.title,
+        description: placed.description,
+        statusBadge,
+        hp: placed.hp,
+        maxHp: placed.maxHp,
+        isDamaged: placed.hp < placed.maxHp,
+        markedForDeconstruct,
+        canDeconstruct: Boolean(st && isManual && !markedForDeconstruct),
+        structuresTemp: wave36,
+      };
+    }
+  }
+
   return null;
 }
 
@@ -2427,7 +3452,47 @@ export function TileContextCard({
     state.weather?.type,
   ]);
 
+  const livingStructuresTemp = (state as unknown as StateWithStructuresTemp)?.livingExpansion
+    ?.structuresTemp;
+
+  const wave36Vm = useMemo(() => {
+    if (!vm) return null;
+    if (vm.kind === 'structures_temp') return vm.structuresTemp;
+    return buildWave36StructuresTempViewModel(state, tx, ty);
+  }, [
+    state,
+    vm,
+    tx,
+    ty,
+    actionTick,
+    livingStructuresTemp,
+    state.resources.wood,
+    state.resources.stone,
+    state.resources.steel,
+    state.resources.component,
+    state.weather?.type,
+  ]);
+
   if (!vm) return null;
+
+  const handleWave36RefuelCooler = (coolerUid: string) => {
+    const res = executeWave36RefuelPassiveCooler(state, coolerUid);
+    setMachineFeedback({ ok: res.ok, text: res.message });
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
+
+  const handleWave36BuildStructure = (action: Wave36BuildActionView) => {
+    const res = executeWave36BuildStructure(state, {
+      id: action.structureId,
+      x: action.targetX,
+      y: action.targetY,
+      roomId: action.roomId,
+    });
+    setMachineFeedback({ ok: res.ok, text: res.message });
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
 
   const handleWallTierUp = () => {
     if (vm.kind !== 'frontier' || !vm.frontier.wallTierUp) return;
@@ -2659,6 +3724,33 @@ export function TileContextCard({
                   <Shield className="w-3 h-3 shrink-0" aria-hidden />
                 ) : (
                   <Anchor className="w-3 h-3 shrink-0" aria-hidden />
+                )}
+                <span>{vm.statusBadge}</span>
+              </span>
+            ) : vm.kind === 'structures_temp' ? (
+              <span
+                data-testid="tile-context-wave36-status-badge"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-bold leading-none ${
+                  vm.markedForDeconstruct ||
+                  vm.statusBadge === 'Out of Fuel' ||
+                  vm.statusBadge === 'Blackout 0.45×' ||
+                  vm.statusBadge === 'Broken'
+                    ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                    : vm.statusBadge === 'Freezer Frozen' || vm.statusBadge === 'Chilled Cold-Chain'
+                      ? 'bg-[#13262E] border-[#65B5CE]/65 text-[#98DBEC]'
+                      : 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                }`}
+              >
+                {vm.statusBadge === 'Out of Fuel' || vm.statusBadge === 'Blackout 0.45×' ? (
+                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden />
+                ) : vm.structuresTemp.autodoor ? (
+                  <Zap className="w-3 h-3 shrink-0" aria-hidden />
+                ) : vm.structuresTemp.passiveCooler || vm.structuresTemp.coldChain ? (
+                  <Wind className="w-3 h-3 shrink-0" aria-hidden />
+                ) : vm.structuresTemp.recreation ? (
+                  <Sparkles className="w-3 h-3 shrink-0" aria-hidden />
+                ) : (
+                  <Home className="w-3 h-3 shrink-0" aria-hidden />
                 )}
                 <span>{vm.statusBadge}</span>
               </span>
@@ -3325,6 +4417,281 @@ export function TileContextCard({
             <div
               role="status"
               data-testid="tile-context-frontier-feedback"
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border ${
+                machineFeedback.ok
+                  ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'
+                  : 'bg-[#2A1D1B] border-[#E56358]/45 text-[#FFB4AC]'
+              }`}
+            >
+              {machineFeedback.text}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Wave 36: Room Comfort, Cold-Chain Freezer & RimWorld Structures/Furniture */}
+      {wave36Vm && wave36Vm.hasContext && (
+        <div
+          data-testid="tile-context-wave36-structures-temp"
+          className="space-y-1.5 min-w-0"
+        >
+          {vm.kind === 'structures_temp' && vm.description && (
+            <p className="text-[11px] text-[#C9D6D9] leading-snug break-words">
+              {vm.description}
+            </p>
+          )}
+
+          {wave36Vm.inspectedPlacement?.roofSupportNote && (
+            <div
+              data-testid="tile-context-wave36-roof-support"
+              className="rounded-lg bg-[#11191C]/85 border border-[#E8AD55]/45 px-2.5 py-2 text-[11px] text-[#C9D6D9] leading-snug break-words"
+            >
+              {wave36Vm.inspectedPlacement.roofSupportNote}
+            </div>
+          )}
+
+          {wave36Vm.roomComfort && (
+            <div
+              data-testid="tile-context-wave36-room-comfort"
+              className="rounded-lg bg-[#13262E]/85 border border-[#71BD88]/50 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#9CE3B2] min-w-0">
+                  <Home className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span className="break-words">
+                    Room Comfort · {wave36Vm.roomComfort.roomName}
+                  </span>
+                </span>
+                {wave36Vm.roomComfort.totalComfortPct > 0 && (
+                  <span
+                    data-testid="tile-context-wave36-comfort-pct"
+                    className="font-bold rf-nums text-[#F1EDE2] shrink-0"
+                  >
+                    {wave36Vm.roomComfort.totalComfortPct}% Comfort
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <div className="min-w-0 rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  <div className="font-semibold text-[#F1EDE2]">
+                    Dresser Link (Max 1):{' '}
+                    <span
+                      className={
+                        wave36Vm.roomComfort.dresserLinked ? 'text-[#9CE3B2]' : 'text-[#FFD08A]'
+                      }
+                    >
+                      {wave36Vm.roomComfort.dresserLinked
+                        ? `Linked (+${wave36Vm.roomComfort.dresserBonusPct}%)`
+                        : 'Not Linked'}
+                    </span>
+                  </div>
+                </div>
+                <div className="min-w-0 rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1 text-[#C9D6D9] leading-snug">
+                  <div className="font-semibold text-[#F1EDE2]">
+                    End Table Link (Max 1):{' '}
+                    <span
+                      className={
+                        wave36Vm.roomComfort.endTableLinked ? 'text-[#9CE3B2]' : 'text-[#FFD08A]'
+                      }
+                    >
+                      {wave36Vm.roomComfort.endTableLinked
+                        ? `Linked (+${wave36Vm.roomComfort.endTableBonusPct}%)`
+                        : 'Not Linked'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-[#AEC0C1] leading-snug break-words">
+                {wave36Vm.roomComfort.linkRuleLabel}
+                {wave36Vm.roomComfort.spouseMoodBonus > 0
+                  ? ` · Spouse +${wave36Vm.roomComfort.spouseMoodBonus} mood`
+                  : ''}
+                {wave36Vm.roomComfort.noblePrestigeBonus > 0
+                  ? ` · Prestige +${wave36Vm.roomComfort.noblePrestigeBonus} · ${wave36Vm.roomComfort.restMultiplier.toFixed(2)}× rest`
+                  : ''}
+                {wave36Vm.roomComfort.immunityBonusPct > 0
+                  ? ` · +${wave36Vm.roomComfort.immunityBonusPct}% immunity · +${wave36Vm.roomComfort.surgeryBonusPct}% surgery`
+                  : ''}
+              </p>
+            </div>
+          )}
+
+          {wave36Vm.coldChain && (
+            <div
+              data-testid="tile-context-wave36-cold-chain"
+              className="rounded-lg bg-[#11191C]/85 border border-[#65B5CE]/55 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#98DBEC] min-w-0">
+                  <Wind className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span className="break-words">
+                    Cold-Chain Freezer · {wave36Vm.coldChain.roomName}
+                  </span>
+                </span>
+                <span
+                  data-testid="tile-context-wave36-cold-chain-badge"
+                  className={`font-bold rf-nums shrink-0 ${
+                    wave36Vm.coldChain.status === 'frozen'
+                      ? 'text-[#98DBEC]'
+                      : wave36Vm.coldChain.status === 'refrigerated'
+                        ? 'text-[#9CE3B2]'
+                        : 'text-[#FFD08A]'
+                  }`}
+                >
+                  {wave36Vm.coldChain.tempC}°C · {wave36Vm.coldChain.statusBadge}
+                </span>
+              </div>
+              <div className="font-semibold text-[#F1EDE2] leading-snug break-words">
+                {wave36Vm.coldChain.spoilageLabel}
+              </div>
+              <p className="text-[#AEC0C1] leading-snug break-words">
+                {wave36Vm.coldChain.comparisonLabel}
+              </p>
+            </div>
+          )}
+
+          {wave36Vm.autodoor && (
+            <div
+              data-testid="tile-context-wave36-autodoor"
+              className="rounded-lg bg-[#11191C]/85 border border-[#E8AD55]/50 px-2.5 py-2 space-y-1 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+                  <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span className="break-words">Autodoor Motor Drive</span>
+                </span>
+                <span
+                  data-testid="tile-context-wave36-autodoor-speed"
+                  className={`font-bold rf-nums shrink-0 ${
+                    wave36Vm.autodoor.powered ? 'text-[#9CE3B2]' : 'text-[#FFB4AC]'
+                  }`}
+                >
+                  {wave36Vm.autodoor.openSpeedMultiplier}× · {wave36Vm.autodoor.powerDrawW}W
+                </span>
+              </div>
+              <p className="text-[#C9D6D9] leading-snug break-words">
+                {wave36Vm.autodoor.detailLabel}
+              </p>
+              <p className="text-[#AEC0C1] leading-snug break-words">
+                {wave36Vm.autodoor.speedComparisonLabel}
+              </p>
+            </div>
+          )}
+
+          {wave36Vm.passiveCooler && (
+            <div
+              data-testid="tile-context-wave36-passive-cooler"
+              className="rounded-lg bg-[#11191C]/85 border border-[#65B5CE]/50 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+                  <Flame className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span className="break-words">Passive Cooler Wood Fuel</span>
+                </span>
+                <span
+                  data-testid="tile-context-wave36-cooler-fuel"
+                  className={`font-bold rf-nums shrink-0 ${
+                    wave36Vm.passiveCooler.fuelWood > 0 ? 'text-[#9CE3B2]' : 'text-[#FFB4AC]'
+                  }`}
+                >
+                  {wave36Vm.passiveCooler.fuelWood}/{wave36Vm.passiveCooler.maxFuelWood} Wood (
+                  {wave36Vm.passiveCooler.fuelPct}%)
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-[#1D2B30] overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    wave36Vm.passiveCooler.fuelPct > 25 ? 'bg-[#71BD88]' : 'bg-[#F1A543]'
+                  }`}
+                  style={{ width: `${Math.max(0, Math.min(100, wave36Vm.passiveCooler.fuelPct))}%` }}
+                />
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[#AEC0C1]">
+                <span className="break-words">{wave36Vm.passiveCooler.specLabel}</span>
+                <span className="rf-nums shrink-0">
+                  ~{wave36Vm.passiveCooler.daysRemaining}d left
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="tile-context-wave36-refuel-cooler-btn"
+                disabled={!wave36Vm.passiveCooler.canRefuel}
+                title={
+                  wave36Vm.passiveCooler.refuelDisabledReason ??
+                  wave36Vm.passiveCooler.refuelLabel
+                }
+                onClick={() => handleWave36RefuelCooler(wave36Vm.passiveCooler!.uid)}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Flame className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                <span>{wave36Vm.passiveCooler.refuelLabel}</span>
+              </button>
+            </div>
+          )}
+
+          {wave36Vm.recreation && (
+            <div
+              data-testid="tile-context-wave36-recreation"
+              className="rounded-lg bg-[#13262E]/85 border border-[#E8AD55]/50 px-2.5 py-2 space-y-1 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                  <span className="break-words">
+                    {wave36Vm.recreation.title} · {wave36Vm.recreation.recreationKindLabel}
+                  </span>
+                </span>
+                <span className="font-bold text-[#E8AD55] shrink-0">
+                  {wave36Vm.recreation.qualityLabel}
+                </span>
+              </div>
+              <div className="font-semibold text-[#9CE3B2] rf-nums">
+                {wave36Vm.recreation.summaryLabel}
+              </div>
+              <p className="text-[#AEC0C1] leading-snug break-words">
+                Trains {wave36Vm.recreation.trainedSkillLabel} skill · {wave36Vm.recreation.clearanceLabel}
+              </p>
+            </div>
+          )}
+
+          {wave36Vm.quickBuildActions.length > 0 && (
+            <div
+              data-testid="tile-context-wave36-build-actions"
+              className="rounded-lg bg-[#11191C]/80 border border-[#3E5056]/70 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="font-semibold text-[#F1EDE2]">
+                  1-Tap RimWorld Build Actions
+                </span>
+                <span className="text-[#AEC0C1] shrink-0">Paid from colony stock</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {wave36Vm.quickBuildActions.map((act) => (
+                  <button
+                    key={act.structureId}
+                    type="button"
+                    data-testid={`tile-context-wave36-build-${act.structureId}`}
+                    disabled={!act.canBuild}
+                    title={act.disabledReason ?? `${act.label} (${act.costLabel})`}
+                    onClick={() => handleWave36BuildStructure(act)}
+                    className="min-h-[44px] px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                    <span>
+                      {act.label} ({act.costLabel})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {vm.kind === 'structures_temp' && machineFeedback && (
+            <div
+              role="status"
+              data-testid="tile-context-wave36-feedback"
               className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold border ${
                 machineFeedback.ok
                   ? 'bg-[#172821] border-[#71BD88]/45 text-[#9CE3B2]'

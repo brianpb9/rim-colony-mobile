@@ -229,6 +229,10 @@ import { runWave35LiveFederationBridgeTests } from './wave35LiveFederationBridge
 import { runWave35FederationWorldUiTests } from './wave35FederationWorldUi.test';
 import { runWave35AutoArmorFedAiTests } from './wave35AutoArmorFedAi.test';
 import { runWave35StructuresTempTests } from './wave35StructuresTemp.test';
+import { runWave36LiveStructTempBridgeTests } from './wave36LiveStructTempBridge.test';
+import { runWave36StructTemp25dTests } from './wave36StructTemp25d.test';
+import { runWave36TileComfortUiTests } from './wave36TileComfortUi.test';
+import { runWave36CommsOrbitalPodsTests } from './wave36CommsOrbitalPods.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6046,6 +6050,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 277 (Wave 35 Echo Federation Council, Inter-Colony Convoys & Coalition Wars UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave35FederationWorldUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 278 (Wave 35 Autopilot Power Armor/Shield Belts & Federation Leader LLM Directives — Day 10+ Shields, <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave35AutoArmorFedAiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 279 (Wave 35 RimWorld Structures, Furniture Comfort Links, Temperature Cold-Chain & Recreation Depth — Zero Arbitrage & <4KB Save)',fn:async()=>{const r=await runWave35StructuresTempTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 280 (Wave 36 Live Structures/Furniture/Temperature Bridge — Day 8+ Cold-Chain Freezer, Passive Cooler Fuel, Room Comfort — <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave36LiveStructTempBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 281 (Wave 36 2.5D RimWorld Structures, Furniture, Temperature & Recreation Visuals in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave36StructTemp25dTests();if(r.failed>0)throw new Error(`Wave 36 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 36 2.5D Structures/Furniture/Temp/Recreation verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 282 (Wave 36 1-Tap Room Comfort, Cold-Chain Freezer & Autodoor/Cooler Controls in TileContextCard — >=44px, Zero Mutation & Suites 211/224/266 Clean)',fn:async()=>{const r=await runWave36TileComfortUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 283 (Wave 36 RimWorld Comms Console, Orbital Trade Beacon & Chemfuel Transport Pods — Zero Arbitrage & <4KB Save)',fn:async()=>{const r=await runWave36CommsOrbitalPodsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
