@@ -625,6 +625,7 @@ export function runWave33LiveEmergentBridgeTests(): { assertions: number; detail
       }
       setLiveIdeoligion(col, f);
       installNeuralChips(col, 2);
+      if (col.research) col.research.activeTech = null;
 
       const dt = 1 / hz;
       const totalSeconds = 20; // crosses 22:00 -> 02:00 next day (Day 10 -> Day 11)

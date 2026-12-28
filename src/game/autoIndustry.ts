@@ -19,9 +19,12 @@ import { STRUCTURES, WEAPONS } from './constants';
 import {
   applyToolAtTile,
   craftChemfuelAtRefinery,
+  craftColonyPowerArmor,
+  equipColonyPowerArmor,
   fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
+  getColonyPowerArmorState,
   getColonyPowerBreakdown,
   isColonyLoadShedActive,
   isElectricMachineStructure,
@@ -31,7 +34,17 @@ import {
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
   togglePowerSwitch,
+  type PowerArmorItemId,
 } from './engine';
+import {
+  ARMOR_CATALOG,
+  EQUIPMENT_CATALOG,
+  QUALITY_SPECS,
+  SHIELD_BELT_SPEC,
+  type ArmorId,
+  type ArmorInstance,
+  type ShieldBeltInstance,
+} from './systems/rimworldWeaponsArmor';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import {
@@ -118,6 +131,7 @@ const machineSmelterCooldown=new WeakMap<GameState,number>();
 const machineArtBenchCooldown=new WeakMap<GameState,number>();
 const generatorRefuelCooldown=new WeakMap<GameState,number>();
 const powerLoadShedCooldown=new WeakMap<GameState,number>();
+const powerArmorCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -159,6 +173,7 @@ export function releaseIndustry(s:GameState) {
   machineArtBenchCooldown.delete(s);
   generatorRefuelCooldown.delete(s);
   powerLoadShedCooldown.delete(s);
+  powerArmorCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -1400,6 +1415,334 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   return { acted: false, reason: gridPowered ? 'nothing_needed_or_buffered' : 'unpowered' };
 }
 
+export const AUTO_POWER_ARMOR_MIN_DAY = 10;
+export const AUTO_POWER_ARMOR_COOLDOWN_SEC = 24;
+export const AUTO_POWER_ARMOR_STEEL_RESERVE = 40;
+export const AUTO_POWER_ARMOR_COMPONENT_RESERVE = 4;
+export const AUTO_POWER_ARMOR_CHEMFUEL_RESERVE = 8;
+export const AUTO_POWER_ARMOR_CLOTH_RESERVE = 10;
+
+export interface AutoPowerArmorResult {
+  acted: boolean;
+  kind?: 'equip_shield_belt' | 'equip_armor' | 'craft_shield_belt' | 'craft_armor';
+  itemId?: PowerArmorItemId;
+  itemUid?: string;
+  pawnId?: string;
+  reason?: string;
+}
+
+const POWER_ARMOR_TIER_RANK: Readonly<Record<ArmorId, number>> = {
+  cloth_duster: 0,
+  flak_pants: 1,
+  flak_vest: 1,
+  flak_helmet: 1,
+  recon_armor: 2,
+  recon_helmet: 2,
+  marine_armor: 3,
+  marine_helmet: 3,
+  cataphract_armor: 4,
+  cataphract_helmet: 4,
+};
+
+const BODY_ARMOR_PROGRESSION: readonly ArmorId[] = [
+  'cataphract_armor',
+  'marine_armor',
+  'recon_armor',
+  'flak_vest',
+];
+
+const HELMET_ARMOR_PROGRESSION: readonly ArmorId[] = [
+  'cataphract_helmet',
+  'marine_helmet',
+  'recon_helmet',
+  'flak_helmet',
+];
+
+type PowerArmorSlot = 'body' | 'head' | 'legs';
+
+function classifyArmorSlot(id: ArmorId): PowerArmorSlot {
+  const layers = ARMOR_CATALOG[id].occupiedLayers;
+  if (layers.includes('headgear')) return 'head';
+  if (layers.includes('middle')) return 'body';
+  return 'legs';
+}
+
+function isMeleeFrontliner(p: Pawn): boolean {
+  return Boolean(WEAPONS[p.weapon]?.melee);
+}
+
+function scoreArmorInstance(item: ArmorInstance): number {
+  return POWER_ARMOR_TIER_RANK[item.id] * 10 + QUALITY_SPECS[item.quality].index;
+}
+
+function getPawnSlotScore(
+  armory: ReturnType<typeof getColonyPowerArmorState>,
+  pawnId: string,
+  slot: PowerArmorSlot
+): { rank: number; score: number } {
+  const lo = armory.colonistLoadouts[pawnId];
+  if (!lo) return { rank: 0, score: -1 };
+  let bestRank = 0;
+  let bestScore = -1;
+  for (const a of lo.armor) {
+    if (classifyArmorSlot(a.id) !== slot) continue;
+    const rank = POWER_ARMOR_TIER_RANK[a.id];
+    const score = scoreArmorInstance(a);
+    if (score > bestScore) {
+      bestScore = score;
+      bestRank = rank;
+    }
+  }
+  return { rank: bestRank, score: bestScore };
+}
+
+function canAffordPowerArmorWithReserves(
+  s: GameState,
+  itemId: PowerArmorItemId,
+  steelFloor: number,
+  compFloor: number,
+  chemFloor: number,
+  clothFloor: number,
+  woodFloor: number
+): boolean {
+  const cost = EQUIPMENT_CATALOG[itemId].craftCost;
+  const steelCost = cost.steel ?? 0;
+  const compCost = cost.component ?? 0;
+  const chemCost = cost.chemfuel ?? 0;
+  const clothCost = cost.cloth ?? 0;
+  const woodCost = cost.wood ?? 0;
+  if ((s.resources.steel ?? 0) - steelCost < steelFloor) return false;
+  if ((s.resources.component ?? 0) - compCost < compFloor) return false;
+  if (chemCost > 0 && (s.resources.chemfuel ?? 0) - chemCost < chemFloor) return false;
+  if (clothCost > 0 && (s.wardrobe?.cloth ?? 0) - clothCost < clothFloor) return false;
+  if (woodCost > 0 && (s.resources.wood ?? 0) - woodCost < woodFloor) return false;
+  return true;
+}
+
+/**
+ * Wave 35 Track 3 — Autonomous Power Armor & Shield Belt Crafting + Equipping:
+ * Strictly gated to Day 10+ so Day 1–9, Suite 61, Suite 64, and Suite 110 weaponQueue stay 100% untouched.
+ * - Phase A: Equips unallocated stockpile Shield Belts onto melee frontliners ONLY (never blocking ranged shooters!)
+ *   and equips stockpile Flak -> Recon -> Marine -> Cataphract armor upgrades onto colonists.
+ * - Phase B: When `weaponQueue(s).length === 0` and real Steel (>= 40 reserve) & Component (>= 4 reserve)
+ *   shields remain intact AFTER paying full craft costs, crafts Shield Belts for unshielded melee frontliners
+ *   and Flak -> Recon -> Marine -> Cataphract upgrades via `craftColonyPowerArmor` + `equipColonyPowerArmor`.
+ */
+export function stepAutonomousPowerArmor(s: GameState): AutoPowerArmorResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_POWER_ARMOR_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (!permitted(s) || unsafe(s)) {
+    return { acted: false, reason: 'not_permitted_or_unsafe' };
+  }
+  if (s.autoIndustry?.quotas?.armor?.paused) {
+    return { acted: false, reason: 'armor_quota_paused' };
+  }
+  if (s.gameTime < (powerArmorCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'cooldown' };
+  }
+
+  const adults = s.pawns
+    .filter(
+      (p) =>
+        local(p) &&
+        (p.age ?? 18) >= 18 &&
+        !p.downed &&
+        !p.drafted &&
+        !p.gearLocked &&
+        p.mentalBreakUntil <= s.gameTime
+    )
+    .sort(
+      (a, b) =>
+        Math.max(b.skills.melee ?? 0, b.skills.shooting ?? 0) -
+          Math.max(a.skills.melee ?? 0, a.skills.shooting ?? 0) ||
+        a.id.localeCompare(b.id)
+    );
+  if (adults.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const meleeFrontliners = adults
+    .filter(isMeleeFrontliner)
+    .sort((a, b) => (b.skills.melee ?? 0) - (a.skills.melee ?? 0) || a.id.localeCompare(b.id));
+
+  const armory = getColonyPowerArmorState(s);
+
+  // Phase A1: Equip already-crafted Shield Belt from stockpile onto unshielded melee frontliner (never ranged!)
+  const unshieldedMelee = meleeFrontliners.filter((p) => !armory.colonistLoadouts[p.id]?.shieldBelt);
+  const stockBelts = armory.stockpile
+    .filter((it): it is ShieldBeltInstance => it.kind === 'shield_belt')
+    .sort(
+      (a, b) => QUALITY_SPECS[b.quality].index - QUALITY_SPECS[a.quality].index || a.uid.localeCompare(b.uid)
+    );
+  if (unshieldedMelee.length > 0 && stockBelts.length > 0) {
+    const target = unshieldedMelee[0];
+    const belt = stockBelts[0];
+    const eq = equipColonyPowerArmor(s, target.id, belt.uid);
+    if (eq.ok && eq.equipped) {
+      powerArmorCooldown.set(s, s.gameTime + AUTO_POWER_ARMOR_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'equip_shield_belt',
+        itemId: 'shield_belt',
+        itemUid: eq.equipped.uid,
+        pawnId: target.id,
+      };
+    }
+  }
+
+  // Phase A2: Equip already-crafted Power Armor / Flak upgrade from stockpile onto best recipient
+  const stockArmors = armory.stockpile
+    .filter((it): it is ArmorInstance => it.kind === 'armor' && POWER_ARMOR_TIER_RANK[it.id] >= 1)
+    .sort((a, b) => scoreArmorInstance(b) - scoreArmorInstance(a) || a.uid.localeCompare(b.uid));
+  for (const item of stockArmors) {
+    const slot = classifyArmorSlot(item.id);
+    const itemScore = scoreArmorInstance(item);
+    const recipient = adults
+      .map((p) => ({ pawn: p, current: getPawnSlotScore(armory, p.id, slot) }))
+      .filter((entry) => entry.current.score < itemScore)
+      .sort(
+        (a, b) =>
+          a.current.rank - b.current.rank ||
+          a.current.score - b.current.score ||
+          Math.max(b.pawn.skills.melee ?? 0, b.pawn.skills.shooting ?? 0) -
+            Math.max(a.pawn.skills.melee ?? 0, a.pawn.skills.shooting ?? 0) ||
+          a.pawn.id.localeCompare(b.pawn.id)
+      )[0];
+    if (recipient) {
+      const eq = equipColonyPowerArmor(s, recipient.pawn.id, item.uid);
+      if (eq.ok && eq.equipped) {
+        powerArmorCooldown.set(s, s.gameTime + AUTO_POWER_ARMOR_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'equip_armor',
+          itemId: item.id,
+          itemUid: eq.equipped.uid,
+          pawnId: recipient.pawn.id,
+        };
+      }
+    }
+  }
+
+  // Phase B: Paid Crafting — strictly blocked if any weapon order is queued (Suite 110 shield)
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const steelFloor = Math.max(
+    AUTO_POWER_ARMOR_STEEL_RESERVE,
+    computeWeaponForgeSteelShield(s).baseReserve
+  );
+  const compFloor = AUTO_POWER_ARMOR_COMPONENT_RESERVE;
+  const chemFloor = AUTO_POWER_ARMOR_CHEMFUEL_RESERVE;
+  const clothFloor = AUTO_POWER_ARMOR_CLOTH_RESERVE;
+  const woodFloor = Math.max(s.autonomy!.policy.reserve, 25);
+
+  const crafter = adults
+    .slice()
+    .sort((a, b) => (b.skills.construction ?? 0) - (a.skills.construction ?? 0) || a.id.localeCompare(b.id))[0];
+
+  // Phase B1: Craft Shield Belt for unshielded melee frontliner (never for ranged shooters!)
+  if (
+    unshieldedMelee.length > 0 &&
+    stockBelts.length === 0 &&
+    canAffordPowerArmorWithReserves(
+      s,
+      SHIELD_BELT_SPEC.id,
+      steelFloor,
+      compFloor,
+      chemFloor,
+      clothFloor,
+      woodFloor
+    )
+  ) {
+    const crafted = craftColonyPowerArmor(s, 'shield_belt', crafter?.id);
+    if (crafted.ok && crafted.item) {
+      const target = unshieldedMelee[0];
+      equipColonyPowerArmor(s, target.id, crafted.item.uid);
+      powerArmorCooldown.set(s, s.gameTime + AUTO_POWER_ARMOR_COOLDOWN_SEC);
+      return {
+        acted: true,
+        kind: 'craft_shield_belt',
+        itemId: 'shield_belt',
+        itemUid: crafted.item.uid,
+        pawnId: target.id,
+      };
+    }
+  }
+
+  // Phase B2: Craft highest-tier Flak -> Recon -> Marine -> Cataphract upgrade for a colonist
+  const tryCraftSlotUpgrade = (
+    slot: PowerArmorSlot,
+    progression: readonly ArmorId[],
+    unarmoredOnly: boolean
+  ): AutoPowerArmorResult | null => {
+    for (const armorId of progression) {
+      const tierRank = POWER_ARMOR_TIER_RANK[armorId];
+      const target = adults
+        .map((p) => ({ pawn: p, current: getPawnSlotScore(armory, p.id, slot) }))
+        .filter((entry) =>
+          unarmoredOnly ? entry.current.rank === 0 : entry.current.rank < tierRank
+        )
+        .sort(
+          (a, b) =>
+            a.current.rank - b.current.rank ||
+            Math.max(b.pawn.skills.melee ?? 0, b.pawn.skills.shooting ?? 0) -
+              Math.max(a.pawn.skills.melee ?? 0, a.pawn.skills.shooting ?? 0) ||
+            a.pawn.id.localeCompare(b.pawn.id)
+        )[0];
+      if (!target) continue;
+      if (
+        !canAffordPowerArmorWithReserves(
+          s,
+          armorId,
+          steelFloor,
+          compFloor,
+          chemFloor,
+          clothFloor,
+          woodFloor
+        )
+      ) {
+        continue;
+      }
+      const crafted = craftColonyPowerArmor(s, armorId, crafter?.id);
+      if (crafted.ok && crafted.item) {
+        equipColonyPowerArmor(s, target.pawn.id, crafted.item.uid);
+        powerArmorCooldown.set(s, s.gameTime + AUTO_POWER_ARMOR_COOLDOWN_SEC);
+        return {
+          acted: true,
+          kind: 'craft_armor',
+          itemId: armorId,
+          itemUid: crafted.item.uid,
+          pawnId: target.pawn.id,
+        };
+      }
+    }
+    return null;
+  };
+
+  // First cover unarmored bodies, then unarmored heads, then upgrade lower tiers (Flak -> Recon -> Marine -> Cataphract)
+  const unarmoredBody = tryCraftSlotUpgrade('body', BODY_ARMOR_PROGRESSION, true);
+  if (unarmoredBody) return unarmoredBody;
+
+  const unarmoredHead = tryCraftSlotUpgrade('head', HELMET_ARMOR_PROGRESSION, true);
+  if (unarmoredHead) return unarmoredHead;
+
+  const upgradedBody = tryCraftSlotUpgrade('body', BODY_ARMOR_PROGRESSION, false);
+  if (upgradedBody) return upgradedBody;
+
+  const upgradedHead = tryCraftSlotUpgrade('head', HELMET_ARMOR_PROGRESSION, false);
+  if (upgradedHead) return upgradedHead;
+
+  return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -1456,6 +1799,17 @@ export function stepAutoIndustry(s:GameState) {
     r.note=gearMaint.kind==='helmet'
       ? 'Refurbished battered combat helmet at the forge.'
       : 'Mended tattered colonist apparel at the sewing bench.';
+  }
+  const powerArmor=stepAutonomousPowerArmor(s);
+  if(powerArmor.acted && powerArmor.itemId){
+    const itemName=EQUIPMENT_CATALOG[powerArmor.itemId].name;
+    r.note=powerArmor.kind==='craft_shield_belt'
+      ? `Crafted and fitted ${itemName} for melee frontliner.`
+      : powerArmor.kind==='equip_shield_belt'
+        ? `Fitted stockpiled ${itemName} onto melee frontliner.`
+        : powerArmor.kind==='craft_armor'
+          ? `Crafted and fitted ${itemName} for colony defense.`
+          : `Fitted stockpiled ${itemName} onto colonist.`;
   }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
   // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).

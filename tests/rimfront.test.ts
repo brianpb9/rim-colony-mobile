@@ -225,6 +225,10 @@ import { runWave34LiveArmorEngineTests } from './wave34LiveArmorEngine.test';
 import { runWave34ArmorMarvels25dTests } from './wave34ArmorMarvels25d.test';
 import { runWave34ArmoryPowerUiTests } from './wave34ArmoryPowerUi.test';
 import { runWave34MultiColonyFederationTests } from './wave34MultiColonyFederation.test';
+import { runWave35LiveFederationBridgeTests } from './wave35LiveFederationBridge.test';
+import { runWave35FederationWorldUiTests } from './wave35FederationWorldUi.test';
+import { runWave35AutoArmorFedAiTests } from './wave35AutoArmorFedAi.test';
+import { runWave35StructuresTempTests } from './wave35StructuresTemp.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6038,6 +6042,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 273 (Wave 34 2.5D Power Armor Silhouettes, Glowing Shield Belt Domes, 6 Forbidden Lab Marvels & Nemesis Badges in renderer.ts)',fn:async()=>{const r=runWave34ArmorMarvels25dTests();if(r.failed>0)throw new Error(`Wave 34 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 34 2.5D Power Armor, Shield Belt domes, Forbidden Lab marvels & Nemesis crest verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 274 (Wave 34 RimWorld Layered Power Armor & Shield Belt Armory UI in WeaponOrders — 10 Weapons, 7 Quality Tiers, >=44px & Zero Freebies)',fn:async()=>{const r=await runWave34ArmoryPowerUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 275 (Wave 34 Multi-Colony Echo Federation — Defense Pacts, Zero-Arbitrage Inter-Colony Convoys, Coalition Raids & Secession Crises)',fn:async()=>{const r=await runWave34MultiColonyFederationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 276 (Wave 35 Live Echo Federation Bridge — Day 10+ Convoys, Council Votes, Coalition Raids & Secession Crises — <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave35LiveFederationBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 277 (Wave 35 Echo Federation Council, Inter-Colony Convoys & Coalition Wars UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave35FederationWorldUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 278 (Wave 35 Autopilot Power Armor/Shield Belts & Federation Leader LLM Directives — Day 10+ Shields, <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave35AutoArmorFedAiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 279 (Wave 35 RimWorld Structures, Furniture Comfort Links, Temperature Cold-Chain & Recreation Depth — Zero Arbitrage & <4KB Save)',fn:async()=>{const r=await runWave35StructuresTempTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

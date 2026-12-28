@@ -12,6 +12,7 @@ import {
   fabricateComponentAtBench,
   getAmbientTemperature,
   getColonyPower,
+  getColonyPowerArmorState,
   getColonyPowerBreakdown,
   getDeepDrillYieldPerDay,
   getModularShipChecklist,
@@ -124,6 +125,25 @@ import {
   type ColonyInnovationSnapshot,
   type NorlandCourtCombatState,
 } from '../systems/norlandCourtCombat';
+import {
+  DIPLOMATIC_ENVOY_MEAL_COST,
+  DIPLOMATIC_ENVOY_SILVER_COST,
+  FEDERATION_RESOURCE_IDS,
+  RIVAL_ARCHETYPES,
+  SECESSION_RESOLUTION_METHODS,
+  SECESSION_TAX_RELIEF_MIN_VALUE,
+  createInitialFederationState,
+  dispatchTradeConvoy,
+  launchCoalitionRaid,
+  resolveSecessionCrisis,
+  type CoalitionParticipantCommit,
+  type FederationResourceId,
+  type FederationState,
+  type ResourceManifest,
+  type RivalKingdomArchetype,
+  type RivalKingdomTarget,
+  type SecessionResolutionMethod,
+} from '../systems/multiColonyFederation';
 import type { FactionId, GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
@@ -1870,6 +1890,34 @@ export interface MediateAiSchismDirective {
   action: MediateAiSchismAction;
 }
 
+export const COALITION_RAID_PROVISION_SILVER = 25;
+export const COALITION_RAID_PROVISION_MEAL = 6;
+
+export interface DispatchFederationConvoyDirective {
+  fromMemberId?: string;
+  toMemberId: string;
+  cargo: ResourceManifest;
+  escortPower?: number;
+}
+
+export interface CallCoalitionRaidDirective {
+  targetId?: string;
+  targetName?: string;
+  archetype?: RivalKingdomArchetype;
+  defensePower?: number;
+  distanceDays?: number;
+  commitPower?: number;
+  participants?: CoalitionParticipantCommit[];
+}
+
+export interface ResolveSecessionDirective {
+  memberId?: string;
+  method: SecessionResolutionMethod;
+  reliefCargo?: ResourceManifest;
+  newTaxRate?: number;
+  deployedPower?: number;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1902,6 +1950,9 @@ export interface LeaderCivDirectives {
   trigger_lab_experiment?: boolean | ForbiddenInventionId | TriggerLabExperimentDirective;
   parley_nemesis?: NemesisEncounterAction | ParleyNemesisDirective;
   mediate_ai_schism?: MediateAiSchismAction | MediateAiSchismDirective;
+  dispatch_federation_convoy?: DispatchFederationConvoyDirective;
+  call_coalition_raid?: CallCoalitionRaidDirective;
+  resolve_secession?: SecessionResolutionMethod | ResolveSecessionDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2099,6 +2150,10 @@ export interface CivilizationContext {
   forbiddenInventions?: number;
   activeNemesis?: number;
   blackMarketHeat?: number;
+  powerArmors?: number;
+  shieldBelts?: number;
+  fedMembers?: number;
+  fedCrisis?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2171,6 +2226,9 @@ export interface ActiveCivDirectivesView {
   lastLabExperimentOutcome?: string;
   lastNemesisParleyOutcome?: string;
   lastAiSchismOutcome?: string;
+  lastFederationConvoyOutcome?: string;
+  lastCoalitionRaidOutcome?: string;
+  lastSecessionOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2210,6 +2268,9 @@ type StoredCivDirector = {
   lastLabExperimentOutcome?: string;
   lastNemesisParleyOutcome?: string;
   lastAiSchismOutcome?: string;
+  lastFederationConvoyOutcome?: string;
+  lastCoalitionRaidOutcome?: string;
+  lastSecessionOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2276,6 +2337,46 @@ export function attachWave33EmergentState(
 
 function ensureWave33EmergentState(s: GameState): EmergentSandboxState {
   return wave33EmergentStates.get(s) ?? attachWave33EmergentState(s);
+}
+
+const wave35FederationStates = new WeakMap<GameState, FederationState>();
+
+/** Pure read-only peek of Wave 35 Multi-Colony Federation state (zero mutation, safe for Suite 108). */
+export function peekWave35FederationState(s: GameState): FederationState | undefined {
+  return wave35FederationStates.get(s);
+}
+
+/** Attaches or updates Wave 35 Multi-Colony Federation state without bloating colony JSON saves. */
+export function attachWave35FederationState(
+  s: GameState,
+  state?: FederationState,
+): FederationState {
+  const existing = wave35FederationStates.get(s);
+  const seed = Math.max(1, Math.trunc((s as GameState & { mapSeed?: number; seed?: number }).mapSeed ?? (s as GameState & { seed?: number }).seed ?? s.day * 139 + 35));
+  const next =
+    state ??
+    existing ??
+    createInitialFederationState({
+      seed,
+      day: Math.max(1, s.day),
+      charterName: `${s.colonyName || 'Frontier'} Federation`,
+      homeName: s.colonyName || 'Home Colony',
+      homePopulation: Math.max(1, s.pawns.filter(local).length),
+      homeGarrisonPower: Math.max(20, s.pawns.filter(local).length * 14),
+      homeStockpile: {
+        wood: Math.max(0, Math.floor(s.resources.wood ?? 0)),
+        stone: Math.max(0, Math.floor(s.resources.stone ?? 0)),
+        steel: Math.max(0, Math.floor(s.resources.steel ?? 0)),
+        raw_food: Math.max(0, Math.floor(s.resources.raw_food ?? 0)),
+        meal: Math.max(0, Math.floor(s.resources.meal ?? 0)),
+        medicine: Math.max(0, Math.floor(s.resources.medicine ?? 0)),
+        component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+        chemfuel: Math.max(0, Math.floor(s.resources.chemfuel ?? 0)),
+        silver: Math.max(0, Math.floor(s.resources.silver ?? 0)),
+      },
+    });
+  wave35FederationStates.set(s, next);
+  return next;
 }
 
 const PET_DEFAULT_NAMES: Readonly<Record<PetSpeciesId, readonly string[]>> = {
@@ -2536,6 +2637,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastLabExperimentOutcome ? { lastLabExperimentOutcome: d.lastLabExperimentOutcome } : {}),
     ...(d.lastNemesisParleyOutcome ? { lastNemesisParleyOutcome: d.lastNemesisParleyOutcome } : {}),
     ...(d.lastAiSchismOutcome ? { lastAiSchismOutcome: d.lastAiSchismOutcome } : {}),
+    ...(d.lastFederationConvoyOutcome ? { lastFederationConvoyOutcome: d.lastFederationConvoyOutcome } : {}),
+    ...(d.lastCoalitionRaidOutcome ? { lastCoalitionRaidOutcome: d.lastCoalitionRaidOutcome } : {}),
+    ...(d.lastSecessionOutcome ? { lastSecessionOutcome: d.lastSecessionOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2611,6 +2715,9 @@ export interface CivDirectiveOutcome {
   labExperimentTriggered?: string;
   nemesisParleyed?: string;
   aiSchismMediated?: string;
+  federationConvoyDispatched?: string;
+  coalitionRaidCalled?: string;
+  secessionResolved?: string;
 }
 
 function applyCallAlliesDirective(
@@ -4987,6 +5094,321 @@ export function applyCivDirectives(
     }
   }
 
+  let federationConvoyDispatched: string | undefined;
+  let coalitionRaidCalled: string | undefined;
+  let secessionResolved: string | undefined;
+
+  const hasColonyManifestFunds = (manifest: ResourceManifest): boolean => {
+    for (const r of FEDERATION_RESOURCE_IDS) {
+      const qty = manifest[r] ?? 0;
+      if (qty > 0 && (s.resources[r] ?? 0) < qty) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const deductColonyManifestFunds = (manifest: ResourceManifest): void => {
+    for (const r of FEDERATION_RESOURCE_IDS) {
+      const qty = manifest[r] ?? 0;
+      if (qty > 0) {
+        s.resources[r] = Math.max(0, Math.round(((s.resources[r] ?? 0) - qty) * 100) / 100);
+      }
+    }
+  };
+
+  // Wave 35A: Leader-only dispatch_federation_convoy directive (real conserved cargo & escort power, zero freebies).
+  if (directives.dispatch_federation_convoy !== undefined) {
+    if (!calm(s) || crewCount === 0) {
+      rejected.push('Federation convoy dispatch deferred during emergency.');
+    } else {
+      const fed = peekWave35FederationState(s);
+      const rawConvoy = directives.dispatch_federation_convoy;
+      if (!fed) {
+        rejected.push('No active Multi-Colony Federation attached.');
+      } else if (!isPlainObject(rawConvoy) || typeof rawConvoy.toMemberId !== 'string' || !isPlainObject(rawConvoy.cargo)) {
+        rejected.push('Invalid dispatch_federation_convoy payload rejected.');
+      } else {
+        const home = fed.members.find(m => m.kind === 'home_colony');
+        const fromId =
+          typeof rawConvoy.fromMemberId === 'string' && rawConvoy.fromMemberId.trim()
+            ? rawConvoy.fromMemberId.trim()
+            : home?.id ?? '';
+        const toId = rawConvoy.toMemberId.trim();
+        const fromMember = fed.members.find(m => m.id === fromId);
+        const cargo: ResourceManifest = {};
+        let invalidCargo = false;
+        let cargoUnits = 0;
+        for (const [k, v] of Object.entries(rawConvoy.cargo)) {
+          if (
+            !(FEDERATION_RESOURCE_IDS as readonly string[]).includes(k) ||
+            typeof v !== 'number' ||
+            !Number.isInteger(v) ||
+            v <= 0 ||
+            v > 5000
+          ) {
+            invalidCargo = true;
+            break;
+          }
+          cargo[k as FederationResourceId] = v;
+          cargoUnits += v;
+        }
+        const escortPower =
+          rawConvoy.escortPower !== undefined
+            ? typeof rawConvoy.escortPower === 'number' &&
+              Number.isInteger(rawConvoy.escortPower) &&
+              rawConvoy.escortPower >= 0
+              ? rawConvoy.escortPower
+              : -1
+            : 0;
+        if (invalidCargo || cargoUnits <= 0 || escortPower < 0 || !fromMember) {
+          rejected.push('Invalid Federation convoy cargo or origin rejected.');
+        } else if (fromMember.kind === 'home_colony' && !hasColonyManifestFunds(cargo)) {
+          rejected.push('Insufficient Home Colony stockpile for Federation convoy cargo.');
+        } else {
+          const res = dispatchTradeConvoy(fed, {
+            fromMemberId: fromId,
+            toMemberId: toId,
+            cargo,
+            escortPower,
+          });
+          if (res.ok && res.data) {
+            wave35FederationStates.set(s, res.state);
+            if (fromMember.kind === 'home_colony') {
+              deductColonyManifestFunds(cargo);
+            }
+            const label = `Convoy ${res.data.id} (${cargoUnits}u -> ${toId}, ETA Day ${res.data.arrivalDay})`;
+            federationConvoyDispatched = label;
+            next.lastFederationConvoyOutcome = label;
+            applied.push(`Federation Convoy: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-fed-convoy-${res.data.id}`,
+              'Leader Civic Order: Federation Trade Convoy',
+              `Dispatched Federation supply convoy (${cargoUnits} units).`,
+              label,
+            );
+          } else {
+            rejected.push(res.reason ?? 'Federation convoy dispatch rejected.');
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 35B: Leader-only call_coalition_raid directive (real raid provisions + committed garrison power, zero freebies).
+  if (directives.call_coalition_raid !== undefined) {
+    if (!calm(s) || crewCount === 0) {
+      rejected.push('Coalition raid call deferred during emergency.');
+    } else {
+      const fed = peekWave35FederationState(s);
+      const rawRaid = directives.call_coalition_raid;
+      if (!fed) {
+        rejected.push('No active Multi-Colony Federation attached.');
+      } else if (!isPlainObject(rawRaid)) {
+        rejected.push('Invalid call_coalition_raid payload rejected.');
+      } else if (
+        (s.resources.silver ?? 0) < COALITION_RAID_PROVISION_SILVER ||
+        (s.resources.meal ?? 0) < COALITION_RAID_PROVISION_MEAL
+      ) {
+        rejected.push(
+          `Coalition raid requires ${COALITION_RAID_PROVISION_SILVER} Silver and ${COALITION_RAID_PROVISION_MEAL} Meals for expedition provisions.`,
+        );
+      } else {
+        const archetype: RivalKingdomArchetype =
+          typeof rawRaid.archetype === 'string' && (RIVAL_ARCHETYPES as readonly string[]).includes(rawRaid.archetype)
+            ? (rawRaid.archetype as RivalKingdomArchetype)
+            : 'outlaw_syndicate';
+        const defensePower =
+          typeof rawRaid.defensePower === 'number' && Number.isInteger(rawRaid.defensePower)
+            ? Math.max(20, Math.min(500, rawRaid.defensePower))
+            : 75;
+        const distanceDays =
+          typeof rawRaid.distanceDays === 'number' && Number.isInteger(rawRaid.distanceDays)
+            ? Math.max(1, Math.min(12, rawRaid.distanceDays))
+            : 3;
+        const targetId =
+          typeof rawRaid.targetId === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(rawRaid.targetId.trim())
+            ? rawRaid.targetId.trim()
+            : `rival_${archetype}_${Math.max(1, s.day)}`;
+        const targetName =
+          typeof rawRaid.targetName === 'string' && rawRaid.targetName.trim().length > 0
+            ? sanitizeCouncilText(rawRaid.targetName.trim(), 40, meta?.secrets) || 'Rival Stronghold'
+            : 'Rival Stronghold';
+        const target: RivalKingdomTarget = {
+          id: targetId,
+          name: targetName,
+          archetype,
+          defensePower,
+          distanceDays,
+          vaultLoot: {
+            silver: Math.max(80, Math.round(defensePower * 2)),
+            steel: Math.max(20, Math.round(defensePower * 0.5)),
+            component: Math.max(1, Math.floor(defensePower / 40)),
+          },
+        };
+        let participants: CoalitionParticipantCommit[];
+        if (Array.isArray(rawRaid.participants) && rawRaid.participants.length > 0) {
+          participants = rawRaid.participants
+            .filter(
+              (p): p is CoalitionParticipantCommit =>
+                isPlainObject(p) &&
+                typeof p.memberId === 'string' &&
+                typeof p.committedPower === 'number' &&
+                Number.isInteger(p.committedPower) &&
+                p.committedPower > 0,
+            )
+            .slice(0, 8);
+        } else {
+          const desiredCommit =
+            typeof rawRaid.commitPower === 'number' && Number.isInteger(rawRaid.commitPower) && rawRaid.commitPower > 0
+              ? rawRaid.commitPower
+              : 25;
+          participants = fed.members
+            .filter(m => m.status === 'active' && m.garrisonPower >= 10)
+            .map(m => ({
+              memberId: m.id,
+              committedPower: Math.min(desiredCommit, Math.max(1, Math.floor(m.garrisonPower * 0.6))),
+            }))
+            .filter(p => p.committedPower > 0);
+        }
+        const res = launchCoalitionRaid(fed, { target, participants });
+        if (res.ok && res.data) {
+          s.resources.silver = Math.max(0, Math.round(((s.resources.silver ?? 0) - COALITION_RAID_PROVISION_SILVER) * 100) / 100);
+          s.resources.meal = Math.max(0, Math.round(((s.resources.meal ?? 0) - COALITION_RAID_PROVISION_MEAL) * 100) / 100);
+          wave35FederationStates.set(s, res.state);
+          const label = `Raid ${res.data.id} (${res.data.totalPower} power vs ${defensePower}, -${COALITION_RAID_PROVISION_SILVER} Silver, -${COALITION_RAID_PROVISION_MEAL} Meals)`;
+          coalitionRaidCalled = label;
+          next.lastCoalitionRaidOutcome = label;
+          applied.push(`Coalition Raid: ${label}`);
+          changed = true;
+          emitLeaderOrder(
+            `council-fed-raid-${res.data.id}`,
+            'Leader Civic Order: Coalition Strike Force',
+            `Federation coalition marching against ${targetName}!`,
+            label,
+          );
+        } else {
+          rejected.push(res.reason ?? 'Coalition raid rejected.');
+        }
+      }
+    }
+  }
+
+  // Wave 35C: Leader-only resolve_secession directive (real Tax Relief cargo, Diplomatic Envoy Silver+Meals, or Garrison deployment, zero freebies).
+  if (directives.resolve_secession !== undefined) {
+    if (crewCount === 0) {
+      rejected.push('Secession resolution requires living colonists.');
+    } else {
+      const fed = peekWave35FederationState(s);
+      const rawSec = directives.resolve_secession;
+      const methodRaw =
+        typeof rawSec === 'string'
+          ? rawSec
+          : isPlainObject(rawSec) && typeof rawSec.method === 'string'
+            ? rawSec.method
+            : '';
+      if (!fed) {
+        rejected.push('No active Multi-Colony Federation attached.');
+      } else if (!(SECESSION_RESOLUTION_METHODS as readonly string[]).includes(methodRaw)) {
+        rejected.push('Invalid resolve_secession method rejected.');
+      } else {
+        const method = methodRaw as SecessionResolutionMethod;
+        const requestedMemberId =
+          isPlainObject(rawSec) && typeof rawSec.memberId === 'string' ? rawSec.memberId.trim() : undefined;
+        const activeCrisis = requestedMemberId
+          ? fed.crises.find(c => c.memberId === requestedMemberId && c.status === 'active')
+          : fed.crises.find(c => c.status === 'active');
+        const home = fed.members.find(m => m.kind === 'home_colony');
+        if (!activeCrisis || !home) {
+          rejected.push('No active Federation secession crisis to resolve.');
+        } else {
+          let reliefCargo: ResourceManifest | undefined;
+          let colonyCostManifest: ResourceManifest = {};
+          let newTaxRate: number | undefined;
+          let deployedPower: number | undefined;
+          let envoySkill: number | undefined;
+          let invalidRelief = false;
+
+          if (method === 'tax_relief') {
+            if (isPlainObject(rawSec) && isPlainObject(rawSec.reliefCargo)) {
+              reliefCargo = {};
+              for (const [k, v] of Object.entries(rawSec.reliefCargo)) {
+                if (
+                  !(FEDERATION_RESOURCE_IDS as readonly string[]).includes(k) ||
+                  typeof v !== 'number' ||
+                  !Number.isInteger(v) ||
+                  v <= 0 ||
+                  v > 5000
+                ) {
+                  invalidRelief = true;
+                  break;
+                }
+                reliefCargo[k as FederationResourceId] = v;
+              }
+            } else {
+              reliefCargo = { silver: SECESSION_TAX_RELIEF_MIN_VALUE };
+            }
+            colonyCostManifest = reliefCargo ?? {};
+            if (isPlainObject(rawSec) && typeof rawSec.newTaxRate === 'number' && Number.isInteger(rawSec.newTaxRate)) {
+              newTaxRate = Math.max(0, Math.min(10, rawSec.newTaxRate));
+            }
+          } else if (method === 'diplomatic_envoy') {
+            colonyCostManifest = {
+              silver: DIPLOMATIC_ENVOY_SILVER_COST,
+              meal: DIPLOMATIC_ENVOY_MEAL_COST,
+            };
+            const bestSocial = wave31Crew.reduce(
+              (mx, p) => Math.max(mx, p.skills.intellectual ?? 8),
+              8,
+            );
+            envoySkill = Math.max(1, Math.min(20, Math.round(bestSocial)));
+          } else if (method === 'garrison_intervention') {
+            deployedPower =
+              isPlainObject(rawSec) &&
+              typeof rawSec.deployedPower === 'number' &&
+              Number.isInteger(rawSec.deployedPower) &&
+              rawSec.deployedPower > 0
+                ? rawSec.deployedPower
+                : Math.max(25, Math.floor(home.garrisonPower * 0.5));
+          }
+
+          if (invalidRelief) {
+            rejected.push('Invalid reliefCargo for tax_relief rejected.');
+          } else if (!hasColonyManifestFunds(colonyCostManifest)) {
+            rejected.push(`Insufficient Home Colony resources for ${method} secession resolution.`);
+          } else {
+            const res = resolveSecessionCrisis(fed, {
+              memberId: activeCrisis.memberId,
+              method,
+              ...(reliefCargo ? { reliefCargo } : {}),
+              ...(newTaxRate !== undefined ? { newTaxRate } : {}),
+              ...(envoySkill !== undefined ? { envoySkill } : {}),
+              ...(deployedPower !== undefined ? { deployedPower } : {}),
+            });
+            if (res.ok && res.data) {
+              wave35FederationStates.set(s, res.state);
+              deductColonyManifestFunds(colonyCostManifest);
+              const label = `Resolved ${activeCrisis.memberId} secession via ${method}`;
+              secessionResolved = label;
+              next.lastSecessionOutcome = label;
+              applied.push(`Secession Crisis: ${label}`);
+              changed = true;
+              emitLeaderOrder(
+                `council-fed-secession-${activeCrisis.memberId}`,
+                `Leader Civic Order: Secession Resolved (${method})`,
+                `Federation unity preserved via ${method.replace(/_/g, ' ')}.`,
+                label,
+              );
+            } else {
+              rejected.push(res.reason ?? 'Secession crisis resolution rejected.');
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -5024,6 +5446,9 @@ export function applyCivDirectives(
     ...(labExperimentTriggered ? { labExperimentTriggered } : {}),
     ...(nemesisParleyed ? { nemesisParleyed } : {}),
     ...(aiSchismMediated ? { aiSchismMediated } : {}),
+    ...(federationConvoyDispatched ? { federationConvoyDispatched } : {}),
+    ...(coalitionRaidCalled ? { coalitionRaidCalled } : {}),
+    ...(secessionResolved ? { secessionResolved } : {}),
   };
 }
 
@@ -5720,6 +6145,33 @@ export function adviserContext(s: GameState): CivilizationContext {
     blackMarketHeat = bounded(w33.blackMarket.smugglingHeat, 60, 0);
   }
 
+  // 14. Wave 35 Power Armor & Multi-Colony Federation Telemetry (strictly read-only, zero PII, zero mutations)
+  let powerArmors = 0;
+  let shieldBelts = 0;
+  const rawArmory = (s as GameState & { rimworldArmory?: unknown }).rimworldArmory;
+  if (rawArmory && typeof rawArmory === 'object') {
+    const armory = getColonyPowerArmorState(s);
+    for (const item of armory.stockpile) {
+      if (item.kind === 'armor' && item.id !== 'cloth_duster') powerArmors++;
+      else if (item.kind === 'shield_belt') shieldBelts++;
+    }
+    for (const lo of Object.values(armory.colonistLoadouts)) {
+      for (const a of lo.armor) {
+        if (a.id !== 'cloth_duster') powerArmors++;
+      }
+      if (lo.shieldBelt) shieldBelts++;
+    }
+    powerArmors = bounded(powerArmors, 99, 0);
+    shieldBelts = bounded(shieldBelts, 99, 0);
+  }
+  const w35Fed = peekWave35FederationState(s);
+  let fedMembers = 0;
+  let fedCrisis = 0;
+  if (w35Fed) {
+    fedMembers = bounded(w35Fed.members.filter(m => m.status !== 'seceded').length, 20, 0);
+    fedCrisis = bounded(w35Fed.crises.filter(c => c.status === 'active').length, 9, 0);
+  }
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -5783,6 +6235,10 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(forbiddenInventions > 0 ? { forbiddenInventions } : {}),
     ...(activeNemesis > 0 ? { activeNemesis } : {}),
     ...(blackMarketHeat > 0 ? { blackMarketHeat } : {}),
+    ...(powerArmors > 0 ? { powerArmors } : {}),
+    ...(shieldBelts > 0 ? { shieldBelts } : {}),
+    ...(fedMembers > 0 ? { fedMembers } : {}),
+    ...(fedCrisis > 0 ? { fedCrisis } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -5829,7 +6285,11 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.aiSchismStage) ||
     Boolean(brief.civ.forbiddenInventions) ||
     Boolean(brief.civ.activeNemesis) ||
-    Boolean(brief.civ.blackMarketHeat)
+    Boolean(brief.civ.blackMarketHeat) ||
+    Boolean(brief.civ.powerArmors) ||
+    Boolean(brief.civ.shieldBelts) ||
+    Boolean(brief.civ.fedMembers) ||
+    Boolean(brief.civ.fedCrisis)
       ? 1650
       : 1600;
 
@@ -6274,6 +6734,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.aiSchismStage !== undefined) {
       delete brief.civ.aiSchismStage;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.powerArmors !== undefined) {
+      delete brief.civ.powerArmors;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.shieldBelts !== undefined) {
+      delete brief.civ.shieldBelts;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.fedMembers !== undefined) {
+      delete brief.civ.fedMembers;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.fedCrisis !== undefined) {
+      delete brief.civ.fedCrisis;
+    }
   }
 
   return brief;
@@ -6578,6 +7050,22 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.blackMarketHeat === 'number' && Number.isFinite(civ.blackMarketHeat)
       ? bounded(civ.blackMarketHeat, 60, 0)
       : 0;
+  const safePowerArmors =
+    typeof civ.powerArmors === 'number' && Number.isFinite(civ.powerArmors)
+      ? bounded(civ.powerArmors, 99, 0)
+      : 0;
+  const safeShieldBelts =
+    typeof civ.shieldBelts === 'number' && Number.isFinite(civ.shieldBelts)
+      ? bounded(civ.shieldBelts, 99, 0)
+      : 0;
+  const safeFedMembers =
+    typeof civ.fedMembers === 'number' && Number.isFinite(civ.fedMembers)
+      ? bounded(civ.fedMembers, 20, 0)
+      : 0;
+  const safeFedCrisis =
+    typeof civ.fedCrisis === 'number' && Number.isFinite(civ.fedCrisis)
+      ? bounded(civ.fedCrisis, 9, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -6696,6 +7184,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeForbiddenInventions > 0 ? { forbiddenInventions: safeForbiddenInventions } : {}),
     ...(safeActiveNemesis > 0 ? { activeNemesis: safeActiveNemesis } : {}),
     ...(safeBlackMarketHeat > 0 ? { blackMarketHeat: safeBlackMarketHeat } : {}),
+    ...(safePowerArmors > 0 ? { powerArmors: safePowerArmors } : {}),
+    ...(safeShieldBelts > 0 ? { shieldBelts: safeShieldBelts } : {}),
+    ...(safeFedMembers > 0 ? { fedMembers: safeFedMembers } : {}),
+    ...(safeFedCrisis > 0 ? { fedCrisis: safeFedCrisis } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -6796,6 +7288,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'trigger_lab_experiment',
   'parley_nemesis',
   'mediate_ai_schism',
+  'dispatch_federation_convoy',
+  'call_coalition_raid',
+  'resolve_secession',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -7315,6 +7810,195 @@ export function parseLeaderDirectives(
     }
   }
 
+  const parseSafeManifest = (raw: unknown): ResourceManifest | null => {
+    if (!isPlainObject(raw)) return null;
+    const entries = Object.entries(raw);
+    if (entries.length === 0 || entries.length > FEDERATION_RESOURCE_IDS.length) return null;
+    const out: ResourceManifest = {};
+    for (const [k, v] of entries) {
+      if (
+        !(FEDERATION_RESOURCE_IDS as readonly string[]).includes(k) ||
+        typeof v !== 'number' ||
+        !Number.isInteger(v) ||
+        v <= 0 ||
+        v > 5000
+      ) {
+        return null;
+      }
+      out[k as FederationResourceId] = v;
+    }
+    return out;
+  };
+
+  if (parsed.dispatch_federation_convoy !== undefined && parsed.dispatch_federation_convoy !== null) {
+    const dfc = parsed.dispatch_federation_convoy;
+    if (isPlainObject(dfc)) {
+      const allowedDfcKeys = new Set(['fromMemberId', 'toMemberId', 'cargo', 'escortPower']);
+      const validKeysOnly = Object.keys(dfc).every(k => allowedDfcKeys.has(k));
+      const validTo =
+        isSafeCouncilString(dfc.toMemberId, 1, 32, secretToBlock) &&
+        /^[a-zA-Z0-9_-]{1,32}$/.test(dfc.toMemberId.trim());
+      const validFrom =
+        dfc.fromMemberId === undefined ||
+        (isSafeCouncilString(dfc.fromMemberId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(dfc.fromMemberId.trim()));
+      const validEscort =
+        dfc.escortPower === undefined ||
+        (typeof dfc.escortPower === 'number' &&
+          Number.isInteger(dfc.escortPower) &&
+          dfc.escortPower >= 0 &&
+          dfc.escortPower <= 500);
+      const safeCargo = parseSafeManifest(dfc.cargo);
+      if (validKeysOnly && validTo && validFrom && validEscort && safeCargo) {
+        directives.dispatch_federation_convoy = {
+          toMemberId: (dfc.toMemberId as string).trim(),
+          cargo: safeCargo,
+          ...(dfc.fromMemberId !== undefined ? { fromMemberId: (dfc.fromMemberId as string).trim() } : {}),
+          ...(dfc.escortPower !== undefined ? { escortPower: dfc.escortPower as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.call_coalition_raid !== undefined && parsed.call_coalition_raid !== null) {
+    const ccr = parsed.call_coalition_raid;
+    if (isPlainObject(ccr)) {
+      const allowedCcrKeys = new Set([
+        'targetId',
+        'targetName',
+        'archetype',
+        'defensePower',
+        'distanceDays',
+        'commitPower',
+        'participants',
+      ]);
+      const validKeysOnly = Object.keys(ccr).every(k => allowedCcrKeys.has(k));
+      const validTargetId =
+        ccr.targetId === undefined ||
+        (isSafeCouncilString(ccr.targetId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(ccr.targetId.trim()));
+      const validTargetName =
+        ccr.targetName === undefined || isSafeCouncilString(ccr.targetName, 1, 40, secretToBlock);
+      const validArchetype =
+        ccr.archetype === undefined ||
+        (typeof ccr.archetype === 'string' && (RIVAL_ARCHETYPES as readonly string[]).includes(ccr.archetype));
+      const validDefense =
+        ccr.defensePower === undefined ||
+        (typeof ccr.defensePower === 'number' &&
+          Number.isInteger(ccr.defensePower) &&
+          ccr.defensePower >= 20 &&
+          ccr.defensePower <= 500);
+      const validDistance =
+        ccr.distanceDays === undefined ||
+        (typeof ccr.distanceDays === 'number' &&
+          Number.isInteger(ccr.distanceDays) &&
+          ccr.distanceDays >= 1 &&
+          ccr.distanceDays <= 12);
+      const validCommit =
+        ccr.commitPower === undefined ||
+        (typeof ccr.commitPower === 'number' &&
+          Number.isInteger(ccr.commitPower) &&
+          ccr.commitPower >= 5 &&
+          ccr.commitPower <= 500);
+      let safeParticipants: CoalitionParticipantCommit[] | undefined;
+      let validParticipants = true;
+      if (ccr.participants !== undefined) {
+        if (!Array.isArray(ccr.participants) || ccr.participants.length === 0 || ccr.participants.length > 8) {
+          validParticipants = false;
+        } else {
+          safeParticipants = [];
+          for (const entry of ccr.participants) {
+            if (
+              !isPlainObject(entry) ||
+              Object.keys(entry).some(k => k !== 'memberId' && k !== 'committedPower') ||
+              !isSafeCouncilString(entry.memberId, 1, 32, secretToBlock) ||
+              !/^[a-zA-Z0-9_-]{1,32}$/.test(entry.memberId.trim()) ||
+              typeof entry.committedPower !== 'number' ||
+              !Number.isInteger(entry.committedPower) ||
+              entry.committedPower < 1 ||
+              entry.committedPower > 500
+            ) {
+              validParticipants = false;
+              break;
+            }
+            safeParticipants.push({
+              memberId: entry.memberId.trim(),
+              committedPower: entry.committedPower,
+            });
+          }
+        }
+      }
+      const hasAnyField =
+        ccr.targetId !== undefined ||
+        ccr.archetype !== undefined ||
+        ccr.commitPower !== undefined ||
+        safeParticipants !== undefined;
+      if (
+        validKeysOnly &&
+        validTargetId &&
+        validTargetName &&
+        validArchetype &&
+        validDefense &&
+        validDistance &&
+        validCommit &&
+        validParticipants &&
+        hasAnyField
+      ) {
+        directives.call_coalition_raid = {
+          ...(ccr.targetId !== undefined ? { targetId: (ccr.targetId as string).trim() } : {}),
+          ...(ccr.targetName !== undefined ? { targetName: (ccr.targetName as string).trim() } : {}),
+          ...(ccr.archetype !== undefined ? { archetype: ccr.archetype as RivalKingdomArchetype } : {}),
+          ...(ccr.defensePower !== undefined ? { defensePower: ccr.defensePower as number } : {}),
+          ...(ccr.distanceDays !== undefined ? { distanceDays: ccr.distanceDays as number } : {}),
+          ...(ccr.commitPower !== undefined ? { commitPower: ccr.commitPower as number } : {}),
+          ...(safeParticipants ? { participants: safeParticipants } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.resolve_secession !== undefined && parsed.resolve_secession !== null) {
+    const rs = parsed.resolve_secession;
+    if (typeof rs === 'string' && (SECESSION_RESOLUTION_METHODS as readonly string[]).includes(rs)) {
+      directives.resolve_secession = rs as SecessionResolutionMethod;
+      hasAny = true;
+    } else if (isPlainObject(rs)) {
+      const allowedRsKeys = new Set(['memberId', 'method', 'reliefCargo', 'newTaxRate', 'deployedPower']);
+      const validKeysOnly = Object.keys(rs).every(k => allowedRsKeys.has(k));
+      const validMethod =
+        typeof rs.method === 'string' && (SECESSION_RESOLUTION_METHODS as readonly string[]).includes(rs.method);
+      const validMember =
+        rs.memberId === undefined ||
+        (isSafeCouncilString(rs.memberId, 1, 32, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,32}$/.test(rs.memberId.trim()));
+      const validTax =
+        rs.newTaxRate === undefined ||
+        (typeof rs.newTaxRate === 'number' &&
+          Number.isInteger(rs.newTaxRate) &&
+          rs.newTaxRate >= 0 &&
+          rs.newTaxRate <= 10);
+      const validPower =
+        rs.deployedPower === undefined ||
+        (typeof rs.deployedPower === 'number' &&
+          Number.isInteger(rs.deployedPower) &&
+          rs.deployedPower >= 1 &&
+          rs.deployedPower <= 500);
+      const safeRelief = rs.reliefCargo === undefined ? undefined : parseSafeManifest(rs.reliefCargo);
+      if (validKeysOnly && validMethod && validMember && validTax && validPower && (rs.reliefCargo === undefined || safeRelief !== null)) {
+        directives.resolve_secession = {
+          method: rs.method as SecessionResolutionMethod,
+          ...(rs.memberId !== undefined ? { memberId: (rs.memberId as string).trim() } : {}),
+          ...(safeRelief ? { reliefCargo: safeRelief } : {}),
+          ...(rs.newTaxRate !== undefined ? { newTaxRate: rs.newTaxRate as number } : {}),
+          ...(rs.deployedPower !== undefined ? { deployedPower: rs.deployedPower as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -7481,6 +8165,9 @@ export async function requestCouncilAdvice(
     '"trigger_lab_experiment":true (or a Forbidden Invention id; spends real Steel, Components & Research at a Research Bench), ' +
     '"parley_nemesis":"parley_redemption|pay_blood_price|defy_in_combat" (diplomatic Silver tribute or combat challenge against a returning Exiled Nemesis), ' +
     '"mediate_ai_schism":"accept_cooperative_pact|reject_and_suppress|auto_council|pacify_rogue_schism" (resolves AI Schism proposal or spends 35 Steel & 3 Comp to pacify rogue machines), ' +
+    '"dispatch_federation_convoy":{"toMemberId":"<memberId>","cargo":{"steel":20},"escortPower":10} (dispatches real conserved Federation convoy cargo), ' +
+    '"call_coalition_raid":{"archetype":"viking_clan|feudal_kingdom|outlaw_syndicate|spacer_enclave|sacred_citadel","defensePower":80,"commitPower":25} (spends 25 Silver & 6 Meals plus real garrison power), ' +
+    '"resolve_secession":"tax_relief|diplomatic_envoy|garrison_intervention" (resolves an active Federation secession crisis using real Tax Relief goods, Envoy Silver+Meals, or garrison deployment), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

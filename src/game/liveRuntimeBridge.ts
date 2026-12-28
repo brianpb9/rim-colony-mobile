@@ -316,6 +316,39 @@ import {
   type NemesisStatus,
   type PacifyRogueSchismResult,
 } from './systems/emergentSandboxEvents';
+import {
+  FEDERATION_RESOURCE_IDS,
+  FEDERATION_SAVE_VERSION,
+  SECESSION_LOYALTY_THRESHOLD,
+  addFederationMember,
+  advanceFederationDay,
+  buildFederationAiMindDigest,
+  createEmptyStockpile,
+  createInitialFederationState,
+  deserializeFederationState,
+  dispatchTradeConvoy,
+  formatFederationChronicleDigest,
+  formatManifestPlainEnglish,
+  getMemberById,
+  holdFederationCouncilVote,
+  launchCoalitionRaid,
+  resolveSecessionCrisis,
+  serializeFederationState,
+  type ActionResult,
+  type CoalitionRaid,
+  type ColonyStockpile,
+  type CompactFederationSave,
+  type CouncilProposalInput,
+  type CouncilVoteRecord,
+  type DispatchTradeConvoyInput,
+  type FederationAiMindDigest,
+  type FederationState,
+  type LaunchCoalitionRaidInput,
+  type ResolveSecessionInput,
+  type ResourceManifest,
+  type SecessionCrisis,
+  type TradeConvoy,
+} from './systems/multiColonyFederation';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -441,6 +474,8 @@ export interface LivingExpansionStorage {
   ideoligion?: IdeoligionFaithState;
   /** Compact active TacticalAssaultState (< 4 KB), omitted when no raid is active. */
   offensiveAssault?: SerializedTacticalAssault;
+  /** Compact Multi-Colony Echo Federation save (strictly Day 10+ or explicitly activated). */
+  federation?: CompactFederationSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -671,6 +706,7 @@ type BridgeAugmentedState = GameState & {
   livingExpansion?: LivingExpansionStorage;
   wave32Life?: CompactWave32LifeSave;
   wave33Emergent?: CompactWave33EmergentSave;
+  wave35Federation?: CompactFederationSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3235,6 +3271,8 @@ interface LivingExpansionRuntimeCache {
   frontierTransportSourceRef?: string;
   emergentSandbox?: EmergentSandboxState;
   emergentSandboxSourceRef?: string;
+  federation?: FederationState;
+  federationSourceRef?: CompactFederationSave;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3729,6 +3767,9 @@ export function compactLivingExpansionMetadata(
   }
   if (exp.offensiveAssault) {
     out.offensiveAssault = exp.offensiveAssault;
+  }
+  if (exp.federation) {
+    out.federation = encodeCompactFederationForSave(getLiveFederationState(s), aggressivePrune);
   }
 
   return out;
@@ -6017,6 +6058,661 @@ function stepLiveWave33EmergentDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 35 Track 1 Live Wiring: Multi-Colony Echo Federation (Day 10+)
+// Convoys (strict conservation), Council Votes, Coalition Raids & Secession Crises
+// ============================================================================
+
+const FEDERATION_START_DAY = 10;
+
+function readLiveHomeStockpile(s: GameState): ColonyStockpile {
+  const res = s.resources;
+  return createEmptyStockpile({
+    wood: Math.max(0, Math.floor(res?.wood ?? 0)),
+    stone: Math.max(0, Math.floor(res?.stone ?? 0)),
+    steel: Math.max(0, Math.floor(res?.steel ?? 0)),
+    raw_food: Math.max(0, Math.floor(res?.raw_food ?? 0)),
+    meal: Math.max(0, Math.floor(res?.meal ?? 0)),
+    medicine: Math.max(0, Math.floor(res?.medicine ?? 0)),
+    component: Math.max(0, Math.floor(res?.component ?? 0)),
+    chemfuel: Math.max(0, Math.floor(res?.chemfuel ?? 0)),
+    silver: Math.max(0, Math.floor(res?.silver ?? 0)),
+  });
+}
+
+function applyHomeStockpileDeltaToLiveState(
+  s: GameState,
+  before: ColonyStockpile,
+  after: ColonyStockpile
+): void {
+  if (!s.resources) return;
+  const res = s.resources as Record<string, number | undefined>;
+  for (const r of FEDERATION_RESOURCE_IDS) {
+    const delta = Math.floor(after[r] ?? 0) - Math.floor(before[r] ?? 0);
+    if (delta === 0) continue;
+    const current = Number.isFinite(res[r]) ? Number(res[r]) : 0;
+    res[r] = Math.max(0, current + delta);
+  }
+}
+
+function computeReservedHomeFederationPower(fed: FederationState): number {
+  let reserved = 0;
+  for (const c of fed.convoys) {
+    if (c.status === 'in_transit' && c.fromMemberId === 'home') {
+      reserved += Math.max(0, Math.floor(c.escortPower));
+    }
+  }
+  for (const rd of fed.raids) {
+    if (rd.status === 'marching') {
+      for (const ct of rd.contributions) {
+        if (ct.memberId === 'home') {
+          reserved += Math.max(0, Math.floor(ct.committedPower));
+        }
+      }
+    }
+  }
+  return reserved;
+}
+
+function syncHomeMemberFromLiveState(s: GameState, fed: FederationState): FederationState {
+  const homeIdx = fed.members.findIndex((m) => m.kind === 'home_colony' || m.id === 'home');
+  if (homeIdx < 0) return fed;
+
+  const livingCount = Math.max(
+    1,
+    (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead).length
+  );
+  const reservedPower = computeReservedHomeFederationPower(fed);
+  const rawPower = Math.max(25, computeColonyDefenderPower(s));
+  const availableGarrison = Math.max(0, rawPower - reservedPower);
+  const unlockedTechs = Object.keys(s.research?.unlocked ?? {})
+    .filter((k) => Boolean((s.research?.unlocked as Record<string, boolean | undefined>)?.[k]))
+    .sort();
+  const nextTechIds = unlockedTechs.length > 0 ? unlockedTechs : fed.members[homeIdx].techIds;
+
+  const updatedHome = {
+    ...fed.members[homeIdx],
+    name: s.colonyName?.trim() || fed.members[homeIdx].name,
+    population: livingCount,
+    garrisonPower: availableGarrison,
+    techIds: nextTechIds,
+    stockpile: readLiveHomeStockpile(s),
+  };
+
+  const nextMembers = fed.members.slice();
+  nextMembers[homeIdx] = updatedHome;
+  return {
+    ...fed,
+    members: nextMembers,
+  };
+}
+
+function encodeCompactFederationForSave(
+  state: FederationState,
+  aggressivePrune = false
+): CompactFederationSave {
+  const marchingRaids = state.raids.filter((r) => r.status === 'marching');
+  const completedRaids = state.raids
+    .filter((r) => r.status !== 'marching')
+    .slice(-(aggressivePrune ? 1 : 2));
+  const activeCrises = state.crises.filter((c) => c.status === 'active');
+  const closedCrises = state.crises
+    .filter((c) => c.status !== 'active')
+    .slice(-(aggressivePrune ? 1 : 2));
+
+  const pruned: FederationState = {
+    ...state,
+    convoys: state.convoys.filter((c) => c.status === 'in_transit'),
+    receipts: state.receipts.slice(-(aggressivePrune ? 2 : 4)),
+    raids: [...completedRaids, ...marchingRaids],
+    votes: state.votes.slice(-(aggressivePrune ? 2 : 3)),
+    crises: [...closedCrises, ...activeCrises],
+    chronicle: state.chronicle.slice(-(aggressivePrune ? 3 : 5)),
+  };
+  return serializeFederationState(pruned);
+}
+
+function buildInitialLiveFederationState(s: GameState): FederationState {
+  const seed = deriveWorldSeed(s);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const livingCount = Math.max(
+    1,
+    (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead).length
+  );
+  const homePower = Math.max(25, computeColonyDefenderPower(s));
+  const unlockedTechs = Object.keys(s.research?.unlocked ?? {})
+    .filter((k) => Boolean((s.research?.unlocked as Record<string, boolean | undefined>)?.[k]))
+    .sort();
+
+  let fed = createInitialFederationState({
+    seed,
+    day,
+    charterName: 'Echo Frontier Federation',
+    homeName: typeof s.colonyName === 'string' && s.colonyName.trim() ? s.colonyName.trim() : 'Hearthhold Prime',
+    homeSpecialty: 'trade_hub',
+    homePopulation: livingCount,
+    homeGarrisonPower: homePower,
+    homeTechIds: unlockedTechs.length > 0 ? unlockedTechs : ['machining'],
+    homeStockpile: readLiveHomeStockpile(s),
+    sharedDefensePact: true,
+    mutualTechExchange: true,
+    defaultTaxTributeRate: 10,
+  });
+
+  // Enroll existing Echo Colonies from GameState if present (up to 3)
+  const echoList = (s.echoColonies ?? []).filter((ec) => ec.status !== 'abandoned').slice(0, 3);
+  for (let i = 0; i < echoList.length; i += 1) {
+    const ec = echoList[i];
+    const ecStock: ResourceManifest = {
+      wood: Math.max(40, Math.floor(ec.stockpile?.wood ?? 60)),
+      stone: Math.max(20, Math.floor(ec.stockpile?.stone ?? 40)),
+      steel: Math.max(20, Math.floor(ec.stockpile?.steel ?? 35)),
+      meal: Math.max(10, Math.floor(ec.stockpile?.meal ?? 16)),
+      medicine: Math.max(4, Math.floor(ec.stockpile?.medicine ?? 6)),
+      silver: Math.max(120, Math.floor(ec.stockpile?.silver ?? 160)),
+    };
+    const res = addFederationMember(fed, {
+      id: `echo_${ec.id}`,
+      name: ec.name || `Echo Sister ${i + 1}`,
+      kind: 'echo_sister_city',
+      specialty: i % 2 === 0 ? 'agriculture' : 'foundry',
+      population: Math.max(4, Math.floor(ec.population ?? 8)),
+      loyalty: Math.max(35, Math.min(92, Math.round(55 + (ec.goodwill ?? 15) * 0.4))),
+      garrisonPower: Math.max(30, Math.floor((ec.population ?? 8) * 6)),
+      taxTributeRate: 10,
+      distanceDays: Math.min(5, 2 + i),
+      techIds: i % 2 === 0 ? ['hydroponics'] : ['smithing'],
+      stockpile: ecStock,
+    });
+    if (res.ok) fed = res.state;
+  }
+
+  // Ensure at least 2 deterministic sister/daughter colonies exist so Federation is immediately playable
+  const defaultSisters: Array<{
+    id: string;
+    name: string;
+    kind: 'daughter_colony' | 'echo_sister_city';
+    specialty: 'agriculture' | 'mining';
+    population: number;
+    loyalty: number;
+    garrisonPower: number;
+    distanceDays: number;
+    techIds: string[];
+    stockpile: ResourceManifest;
+  }> = [
+    {
+      id: 'sister_valehaven',
+      name: 'Valehaven Echo',
+      kind: 'echo_sister_city',
+      specialty: 'agriculture',
+      population: 9,
+      loyalty: 74,
+      garrisonPower: 48,
+      distanceDays: 2,
+      techIds: ['hydroponics', 'brewing'],
+      stockpile: {
+        wood: 90,
+        stone: 40,
+        steel: 35,
+        raw_food: 80,
+        meal: 36,
+        medicine: 10,
+        silver: 180,
+      },
+    },
+    {
+      id: 'daughter_ironspire',
+      name: 'Ironspire Outpost',
+      kind: 'daughter_colony',
+      specialty: 'mining',
+      population: 7,
+      loyalty: 68,
+      garrisonPower: 52,
+      distanceDays: 3,
+      techIds: ['deep_drilling', 'smithing'],
+      stockpile: {
+        wood: 45,
+        stone: 120,
+        steel: 95,
+        meal: 18,
+        medicine: 6,
+        component: 8,
+        silver: 210,
+      },
+    },
+  ];
+
+  for (const sister of defaultSisters) {
+    if (fed.members.length >= 3) break;
+    if (fed.members.some((m) => m.id === sister.id)) continue;
+    const res = addFederationMember(fed, sister);
+    if (res.ok) fed = res.state;
+  }
+
+  return fed;
+}
+
+function recordFederationThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 89, chosen: true },
+      { label: 'Defer Federation dispatch', score: 42, rejectedReason: 'Inter-colony charter coordination yields higher unity' },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 35 Live Multi-Colony Echo Federation state.
+ * Lazy-hydrates from compact `livingExpansion.federation` (or `wave35Federation` save mirror)
+ * or synthesizes a deterministic initial charter without mutating `s`.
+ */
+export function getLiveFederationState(s: GameState): FederationState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.federation ?? aug.wave35Federation;
+
+  if (cache.federation && cache.federationSourceRef === persisted) {
+    return cache.federation;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && persisted.v === FEDERATION_SAVE_VERSION
+      ? deserializeFederationState(persisted)
+      : buildInitialLiveFederationState(s);
+
+  cache.federation = hydrated;
+  cache.federationSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists a `FederationState` compactly into `livingExpansion.federation` (and the
+ * `wave35Federation` mirror so `storage.ts` save/load preserves it cleanly with zero duplication
+ * in saved JSON).
+ */
+export function setLiveFederationState(
+  s: GameState,
+  next: FederationState
+): FederationState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const compact = encodeCompactFederationForSave(next, false);
+  exp.federation = compact;
+  aug.wave35Federation = compact;
+  cache.federation = next;
+  cache.federationSourceRef = compact;
+  return next;
+}
+
+/**
+ * Pure read-only plain-English Federation AI Mind & Chronicle digest helper.
+ */
+export function getLiveFederationAiMindDigest(s: GameState): FederationAiMindDigest {
+  return buildFederationAiMindDigest(getLiveFederationState(s));
+}
+
+/**
+ * Live action: dispatch an Inter-Colony Trade Convoy with strict 1:1 resource conservation
+ * (deducts real `s.resources` when departing from Home Colony; zero duplication or arbitrage).
+ */
+export function dispatchLiveFederationConvoy(
+  s: GameState,
+  input: DispatchTradeConvoyInput
+): ActionResult<TradeConvoy> {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let fed = syncHomeMemberFromLiveState(s, getLiveFederationState(s));
+  if (day > fed.day) {
+    fed = { ...fed, day };
+  }
+  const homeBefore = { ...(getMemberById(fed, 'home')?.stockpile ?? readLiveHomeStockpile(s)) };
+
+  const res = dispatchTradeConvoy(fed, input);
+  if (res.ok && res.data) {
+    const homeAfter = getMemberById(res.state, 'home')?.stockpile;
+    if (homeAfter) {
+      applyHomeStockpileDeltaToLiveState(s, homeBefore, homeAfter);
+    }
+    setLiveFederationState(s, res.state);
+
+    const fromName = getMemberById(res.state, res.data.fromMemberId)?.name ?? res.data.fromMemberId;
+    const toName = getMemberById(res.state, res.data.toMemberId)?.name ?? res.data.toMemberId;
+    const cargoText = formatManifestPlainEnglish(res.data.cargo);
+    recordFederationThoughtAndChronicle(s, {
+      title: 'Federation Trade Convoy Dispatched',
+      headline: `Convoy departed ${fromName} for ${toName} carrying ${cargoText} (arrives Day ${res.data.arrivalDay}).`,
+      newsCategory: 'market',
+      plan: `federation_convoy_${res.data.id}`,
+      aiCategory: 'economy',
+      actorId: 'federation_logistics',
+      actorName: resolveCurrentMayor(s).name ?? 'Federation Quartermaster',
+      situation: `Inter-colony supply route opened from ${fromName} to ${toName} (${res.data.transitDays}d transit).`,
+      decision: `Dispatch convoy with ${cargoText}`,
+      outcome: `Cargo locked in transit (${res.data.cargoSilverValue} Silver value, strictly conserved).`,
+    });
+  }
+  return res;
+}
+
+/**
+ * Live action: propose and hold a Federation Council Vote (tax reform, shared defense pact,
+ * mutual tech exchange, coalition war authorization, or member relief grant).
+ */
+export function proposeLiveFederationVote(
+  s: GameState,
+  input: CouncilProposalInput
+): ActionResult<CouncilVoteRecord> {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let fed = syncHomeMemberFromLiveState(s, getLiveFederationState(s));
+  if (day > fed.day) {
+    fed = { ...fed, day };
+  }
+  const homeBefore = { ...(getMemberById(fed, 'home')?.stockpile ?? readLiveHomeStockpile(s)) };
+
+  const res = holdFederationCouncilVote(fed, input);
+  if (res.ok && res.data) {
+    const homeAfter = getMemberById(res.state, 'home')?.stockpile;
+    if (homeAfter) {
+      applyHomeStockpileDeltaToLiveState(s, homeBefore, homeAfter);
+    }
+    setLiveFederationState(s, res.state);
+
+    const vote = res.data;
+    recordFederationThoughtAndChronicle(s, {
+      title: `Federation Council: ${vote.passed ? 'Motion Passed' : 'Motion Rejected'}`,
+      headline: `Council ${vote.passed ? 'passed' : 'rejected'} "${vote.title}" (${vote.yeaWeight} yea to ${vote.nayWeight} nay; Unity ${res.state.charter.unityIndex}/100).`,
+      newsCategory: 'house',
+      plan: `federation_vote_${vote.id}`,
+      aiCategory: 'diplomacy',
+      actorId: 'federation_council',
+      actorName: resolveCurrentMayor(s).name ?? 'Federation Speaker',
+      situation: `Federation Council convened on "${vote.title}" with ${vote.ballots.length} voting colonies.`,
+      decision: `Record ${input.homeVote} ballot on ${vote.kind.replace(/_/g, ' ')}`,
+      outcome: vote.passed
+        ? `Motion enacted (${vote.yeaWeight}-${vote.nayWeight}); Unity ${res.state.charter.unityIndex}/100.`
+        : `Motion defeated (${vote.yeaWeight}-${vote.nayWeight}); charter unchanged.`,
+    });
+  }
+  return res;
+}
+
+/**
+ * Live action: launch a Joint Coalition Offensive Raid against a Rival Kingdom using real
+ * committed garrison power from participating Federation colonies.
+ */
+export function launchLiveCoalitionRaid(
+  s: GameState,
+  input: LaunchCoalitionRaidInput
+): ActionResult<CoalitionRaid> {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let fed = syncHomeMemberFromLiveState(s, getLiveFederationState(s));
+  if (day > fed.day) {
+    fed = { ...fed, day };
+  }
+
+  const res = launchCoalitionRaid(fed, input);
+  if (res.ok && res.data) {
+    setLiveFederationState(s, res.state);
+    const raid = res.data;
+    recordFederationThoughtAndChronicle(s, {
+      title: `Coalition Raid Launched: ${raid.targetName}`,
+      headline: `Joint coalition force (${raid.totalPower} power from ${raid.contributions.length} colonies) marched on ${raid.targetName}, returning Day ${raid.returnDay}.`,
+      newsCategory: 'ring',
+      plan: `federation_raid_${raid.id}`,
+      aiCategory: 'defense',
+      actorId: 'federation_coalition',
+      actorName: resolveCurrentMayor(s).name ?? 'Coalition Marshal',
+      situation: `Rival stronghold ${raid.targetName} (${raid.targetDefensePower} defense) targeted by ${raid.contributions.length} allied colonies.`,
+      decision: `Commit ${raid.totalPower} joint garrison power`,
+      outcome: `Campaign underway; surviving forces and proportional spoils return Day ${raid.returnDay}.`,
+    });
+  }
+  return res;
+}
+
+/**
+ * Live action: resolve an active Secession Crisis (`loyalty < 25`) via `'tax_relief'`,
+ * `'diplomatic_envoy'`, or `'garrison_intervention'` using strictly conserved colony resources
+ * or real garrison strength.
+ */
+export function resolveLiveSecessionCrisis(
+  s: GameState,
+  input: ResolveSecessionInput
+): ActionResult<SecessionCrisis> {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  let fed = syncHomeMemberFromLiveState(s, getLiveFederationState(s));
+  if (day > fed.day) {
+    fed = { ...fed, day };
+  }
+  const homeBefore = { ...(getMemberById(fed, 'home')?.stockpile ?? readLiveHomeStockpile(s)) };
+
+  const res = resolveSecessionCrisis(fed, input);
+  if (res.ok && res.data) {
+    const homeAfter = getMemberById(res.state, 'home')?.stockpile;
+    if (homeAfter) {
+      applyHomeStockpileDeltaToLiveState(s, homeBefore, homeAfter);
+    }
+    setLiveFederationState(s, res.state);
+
+    const member = getMemberById(res.state, input.memberId);
+    const memberName = member?.name ?? input.memberId;
+    const methodLabel = input.method.replace(/_/g, ' ');
+    const resolved = res.data.status === 'resolved';
+    recordFederationThoughtAndChronicle(s, {
+      title: resolved ? `Secession Averted: ${memberName}` : `Secession Talks Ongoing: ${memberName}`,
+      headline: resolved
+        ? `Secession Crisis in ${memberName} resolved via ${methodLabel} (loyalty ${member?.loyalty ?? 0}/100, Unity ${res.state.charter.unityIndex}/100).`
+        : `Diplomatic action (${methodLabel}) eased tensions in ${memberName} (loyalty ${member?.loyalty ?? 0}/100), but crisis remains active.`,
+      newsCategory: 'ring',
+      plan: `federation_secession_${res.data.id}`,
+      aiCategory: 'diplomacy',
+      actorId: 'federation_diplomacy',
+      actorName: resolveCurrentMayor(s).name ?? 'Federation Envoy',
+      situation: `Member colony ${memberName} faced secession deadline Day ${res.data.deadlineDay}.`,
+      decision: `Execute ${methodLabel}`,
+      outcome: resolved
+        ? `${memberName} reconciled into ${res.state.charter.name}.`
+        : `${memberName} requires further relief before Day ${res.data.deadlineDay}.`,
+    });
+  }
+  return res;
+}
+
+function stepLiveWave35FederationDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.federation || aug.wave35Federation);
+
+  // Strictly lazy-init on Day 10+ (or when explicitly activated earlier via exported helpers),
+  // leaving Day 1-9 saves & tests 100% untouched.
+  if (day < FEDERATION_START_DAY && !isPersisted) {
+    return;
+  }
+
+  let fed = getLiveFederationState(s);
+
+  // First-time lazy initialization on Day 10+
+  if (!isPersisted) {
+    fed = syncHomeMemberFromLiveState(s, { ...fed, day });
+    setLiveFederationState(s, fed);
+    const digest = buildFederationAiMindDigest(fed);
+    recordFederationThoughtAndChronicle(s, {
+      title: `${fed.charter.name} Convened`,
+      headline: digest.headline,
+      newsCategory: 'house',
+      plan: 'federation_charter_init',
+      aiCategory: 'diplomacy',
+      actorId: 'federation_council',
+      actorName: resolveCurrentMayor(s).name ?? 'Federation Speaker',
+      situation: digest.unitySummary,
+      decision: 'Ratify Echo Frontier Federation charter with sister colonies',
+      outcome: digest.diplomaticRecommendation,
+    });
+    return;
+  }
+
+  if (day <= fed.day) {
+    return;
+  }
+
+  const daysToAdvance = Math.min(30, day - fed.day);
+  const deliveredReceipts: Array<{ from: string; to: string; cargo: ResourceManifest; id: string }> = [];
+  const resolvedRaids: CoalitionRaid[] = [];
+  let totalTributeSilver = 0;
+  const triggeredCrisisIds: string[] = [];
+  const secededMemberIds: string[] = [];
+
+  for (let i = 0; i < daysToAdvance; i += 1) {
+    fed = syncHomeMemberFromLiveState(s, fed);
+    const homeBefore = { ...(getMemberById(fed, 'home')?.stockpile ?? readLiveHomeStockpile(s)) };
+    const stepRes = advanceFederationDay(fed);
+    const homeAfter = getMemberById(stepRes.state, 'home')?.stockpile;
+    if (homeAfter) {
+      applyHomeStockpileDeltaToLiveState(s, homeBefore, homeAfter);
+    }
+    fed = stepRes.state;
+
+    for (const rc of stepRes.deliveredReceipts) {
+      deliveredReceipts.push({
+        id: rc.receiptId,
+        from: getMemberById(fed, rc.fromMemberId)?.name ?? rc.fromMemberId,
+        to: getMemberById(fed, rc.toMemberId)?.name ?? rc.toMemberId,
+        cargo: rc.cargo,
+      });
+    }
+    resolvedRaids.push(...stepRes.resolvedRaids);
+    totalTributeSilver += stepRes.tributeCollectedSilver;
+    triggeredCrisisIds.push(...stepRes.triggeredCrisisIds);
+    secededMemberIds.push(...stepRes.secededMemberIds);
+  }
+
+  setLiveFederationState(s, fed);
+
+  const digest = buildFederationAiMindDigest(fed);
+  const latestChronicle = formatFederationChronicleDigest(fed, 1)[0] ?? digest.headline;
+
+  if (deliveredReceipts.length > 0) {
+    const first = deliveredReceipts[0];
+    recordFederationThoughtAndChronicle(s, {
+      title: 'Federation Convoy Delivered',
+      headline:
+        deliveredReceipts.length === 1
+          ? `Convoy from ${first.from} delivered ${formatManifestPlainEnglish(first.cargo)} to ${first.to}.`
+          : `${deliveredReceipts.length} Federation convoys completed delivery (latest: ${formatManifestPlainEnglish(first.cargo)} to ${first.to}).`,
+      newsCategory: 'market',
+      plan: `federation_delivery_${first.id}`,
+      aiCategory: 'economy',
+      actorId: 'federation_logistics',
+      actorName: 'Federation Quartermaster',
+      situation: digest.unitySummary,
+      decision: 'Confirm conserved cargo receipt in Federation ledger',
+      outcome: latestChronicle,
+    });
+  }
+
+  for (const raid of resolvedRaids) {
+    const won = raid.status === 'completed_victory';
+    recordFederationThoughtAndChronicle(s, {
+      title: won ? `Coalition Victory: ${raid.targetName}` : `Coalition Repulsed: ${raid.targetName}`,
+      headline: won
+        ? `Coalition assault on ${raid.targetName} triumphed, securing ${formatManifestPlainEnglish(raid.capturedLoot)} split proportionally.`
+        : `Coalition assault on ${raid.targetName} was repulsed; surviving garrisons returned home.`,
+      newsCategory: 'ring',
+      plan: `federation_raid_res_${raid.id}`,
+      aiCategory: 'defense',
+      actorId: 'federation_coalition',
+      actorName: 'Coalition Marshal',
+      situation: `Coalition strike (${raid.totalPower} power vs ${raid.targetDefensePower} defense) concluded on Day ${day}.`,
+      decision: won ? 'Distribute proportional spoils to participating colonies' : 'Recall and rebuild surviving garrisons',
+      outcome: digest.headline,
+    });
+  }
+
+  for (const crisisId of triggeredCrisisIds) {
+    const sc = fed.crises.find((c) => c.id === crisisId);
+    const member = sc ? getMemberById(fed, sc.memberId) : undefined;
+    recordFederationThoughtAndChronicle(s, {
+      title: `Secession Crisis: ${member?.name ?? sc?.memberId ?? 'Member Colony'}`,
+      headline: `${member?.name ?? 'Member Colony'} fell below ${SECESSION_LOYALTY_THRESHOLD} loyalty (${member?.loyalty ?? 0}/100) and entered a Secession Crisis; deadline Day ${sc?.deadlineDay ?? day + 6}.`,
+      newsCategory: 'ring',
+      plan: `federation_crisis_${crisisId}`,
+      aiCategory: 'diplomacy',
+      actorId: 'federation_diplomacy',
+      actorName: 'Federation Envoy',
+      situation: digest.urgentAlerts[0] ?? digest.unitySummary,
+      decision: 'Issue emergency Secession Crisis alert to colony leadership',
+      outcome: digest.diplomaticRecommendation,
+    });
+  }
+
+  for (const memberId of secededMemberIds) {
+    const member = getMemberById(fed, memberId);
+    recordFederationThoughtAndChronicle(s, {
+      title: `Colony Seceded: ${member?.name ?? memberId}`,
+      headline: `${member?.name ?? memberId} formally seceded from ${fed.charter.name} after an unresolved Secession Crisis.`,
+      newsCategory: 'ring',
+      plan: `federation_seceded_${memberId}`,
+      aiCategory: 'diplomacy',
+      actorId: 'federation_council',
+      actorName: 'Federation Speaker',
+      situation: `Unresolved crisis reached deadline on Day ${day}.`,
+      decision: 'Record formal secession and recalculate Federation unity',
+      outcome: digest.headline,
+    });
+  }
+
+  if (
+    totalTributeSilver > 0 &&
+    deliveredReceipts.length === 0 &&
+    resolvedRaids.length === 0 &&
+    triggeredCrisisIds.length === 0 &&
+    secededMemberIds.length === 0
+  ) {
+    recordFederationThoughtAndChronicle(s, {
+      title: 'Federation Tribute Collected',
+      headline: `${fed.charter.name} collected ${totalTributeSilver} Silver in periodic member tribute (Unity ${fed.charter.unityIndex}/100).`,
+      newsCategory: 'market',
+      plan: `federation_tribute_d${day}`,
+      aiCategory: 'economy',
+      actorId: 'federation_treasury',
+      actorName: 'Federation Treasurer',
+      situation: digest.unitySummary,
+      decision: 'Credit conserved Silver tribute to Home Colony treasury',
+      outcome: digest.diplomaticRecommendation,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -6123,6 +6819,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5g. Wave 33 Track 1: Day-10+ Live Out-of-the-Box Emergent Sandbox
   //     (AI Schism, Forbidden Lab, Exiled Nemesis Rivals & Underground Black Market)
   stepLiveWave33EmergentDaily(s);
+
+  // 5h. Wave 35 Track 1: Day-10+ Live Multi-Colony Echo Federation
+  //     (Inter-Colony Convoys, Council Votes, Coalition Raids & Secession Crises)
+  stepLiveWave35FederationDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

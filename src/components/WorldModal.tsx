@@ -232,6 +232,44 @@ import {
   type NemesisScarId,
   type NemesisStatus,
 } from '../game/systems/emergentSandboxEvents';
+import {
+  addFederationMember,
+  buildFederationAiMindDigest,
+  computeConvoyTransitDays,
+  computeFederationTotalInventory,
+  createInitialFederationState,
+  DIPLOMATIC_ENVOY_MEAL_COST,
+  DIPLOMATIC_ENVOY_SILVER_COST,
+  dispatchTradeConvoy,
+  FEDERATION_RESOURCE_IDS,
+  formatManifestPlainEnglish,
+  getManifestSilverValue,
+  getMemberById,
+  getMemberVoteWeight,
+  getSharedDefensePower,
+  hasSufficientStockpile,
+  holdFederationCouncilVote,
+  launchCoalitionRaid,
+  RESOURCE_LABELS,
+  resolveSecessionCrisis,
+  SECESSION_LOYALTY_THRESHOLD,
+  SECESSION_TAX_RELIEF_MIN_VALUE,
+  type CoalitionRaid,
+  type CoalitionRaidStatus,
+  type ColonyKind,
+  type ColonySpecialty,
+  type CouncilProposalKind,
+  type CouncilVoteChoice,
+  type FederationResourceId,
+  type FederationState,
+  type MemberColony,
+  type MemberStatus,
+  type ResourceManifest,
+  type RivalKingdomArchetype,
+  type RivalKingdomTarget,
+  type SecessionResolutionMethod,
+  type SecessionTriggerReason,
+} from '../game/systems/multiColonyFederation';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -5353,6 +5391,809 @@ export function resolveWorldModalLandingTab(
   return requested;
 }
 
+// ── Wave 35 Track 2: Multi-Colony Echo Federation Council, Convoys & Coalition Wars ──
+
+export interface Wave35FederationMemberView {
+  id: string;
+  name: string;
+  kind: ColonyKind;
+  kindLabel: string;
+  specialty: ColonySpecialty;
+  specialtyLabel: string;
+  status: MemberStatus;
+  statusLabel: string;
+  population: number;
+  loyalty: number;
+  loyaltyTone: 'good' | 'warn' | 'danger';
+  garrisonPower: number;
+  taxTributeRate: number;
+  distanceDays: number;
+  voteWeight: number;
+  convoyCargo: ResourceManifest;
+  convoyCargoLabel: string;
+  convoySilverValue: number;
+  convoyTransitDays: number;
+  canDispatchConvoy: boolean;
+  convoyDisabledReason: string | null;
+}
+
+export interface Wave35FederationConvoyView {
+  id: string;
+  fromName: string;
+  toName: string;
+  cargoLabel: string;
+  cargoSilverValue: number;
+  arrivalDay: number;
+  daysRemaining: number;
+  escortPower: number;
+}
+
+export interface Wave35FederationCouncilVoteView {
+  id: string;
+  day: number;
+  kind: CouncilProposalKind;
+  kindLabel: string;
+  title: string;
+  yeaWeight: number;
+  nayWeight: number;
+  abstainWeight: number;
+  passed: boolean;
+  outcomeLabel: string;
+}
+
+export interface Wave35CoalitionRaidView {
+  id: string;
+  targetName: string;
+  targetArchetypeLabel: string;
+  targetDefensePower: number;
+  totalPower: number;
+  participantCount: number;
+  status: CoalitionRaidStatus;
+  statusLabel: string;
+  returnDay: number;
+  daysRemaining: number;
+  capturedLootLabel: string | null;
+}
+
+export interface Wave35SecessionCrisisView {
+  id: string;
+  memberId: string;
+  memberName: string;
+  memberLoyalty: number;
+  triggerReason: SecessionTriggerReason;
+  triggerReasonLabel: string;
+  deadlineDay: number;
+  daysRemaining: number;
+  taxReliefSilverCost: number;
+  canTaxRelief: boolean;
+  taxReliefDisabledReason: string | null;
+  envoySilverCost: number;
+  envoyMealCost: number;
+  canDiplomaticEnvoy: boolean;
+  envoyDisabledReason: string | null;
+  garrisonRequiredPower: number;
+  homeGarrisonPower: number;
+  canGarrisonIntervention: boolean;
+  garrisonDisabledReason: string | null;
+}
+
+export interface Wave35FederationViewModel {
+  charterName: string;
+  day: number;
+  unityIndex: number;
+  unityTone: 'good' | 'warn' | 'danger';
+  sharedDefensePact: boolean;
+  sharedDefensePower: number;
+  mutualTechExchange: boolean;
+  defaultTaxTributeRate: number;
+  homeColonyName: string;
+  homeGarrisonPower: number;
+  homeSilver: number;
+  homeMeals: number;
+  homeSteel: number;
+  homeWood: number;
+  activeMemberCount: number;
+  sisterCityCount: number;
+  members: Wave35FederationMemberView[];
+  inTransitConvoys: Wave35FederationConvoyView[];
+  deliveredReceiptCount: number;
+  latestCouncilVote: Wave35FederationCouncilVoteView | null;
+  coalitionTarget: {
+    id: string;
+    name: string;
+    archetype: RivalKingdomArchetype;
+    archetypeLabel: string;
+    defensePower: number;
+    distanceDays: number;
+    vaultLootLabel: string;
+    committedCoalitionPower: number;
+    participatingColonyCount: number;
+    canLaunch: boolean;
+    disabledReason: string | null;
+  };
+  coalitionRaids: Wave35CoalitionRaidView[];
+  activeCrises: Wave35SecessionCrisisView[];
+  diplomaticRecommendation: string;
+  conservedTotalUnits: number;
+}
+
+export interface Wave35FederationActionResult {
+  ok: boolean;
+  summary: string;
+  federation: FederationState;
+}
+
+const WAVE35_COLONY_KIND_LABELS: Record<ColonyKind, string> = {
+  home_colony: 'Home Colony',
+  daughter_colony: 'Daughter Colony',
+  echo_sister_city: 'Echo Sister City',
+};
+
+const WAVE35_SPECIALTY_LABELS: Record<ColonySpecialty, string> = {
+  agriculture: 'Agriculture',
+  mining: 'Mining',
+  foundry: 'Foundry',
+  medicine: 'Medicine',
+  research: 'Research',
+  fortress: 'Fortress',
+  trade_hub: 'Trade Hub',
+};
+
+const WAVE35_MEMBER_STATUS_LABELS: Record<MemberStatus, string> = {
+  active: 'Active Member',
+  secession_crisis: 'Secession Crisis',
+  seceded: 'Seceded',
+};
+
+const WAVE35_COUNCIL_KIND_LABELS: Record<CouncilProposalKind, string> = {
+  tax_reform: 'Tribute Reform',
+  shared_defense_pact: 'Shared Defense Pact',
+  mutual_tech_exchange: 'Mutual Tech Exchange',
+  coalition_war_authorization: 'Coalition War Mandate',
+  member_relief_grant: 'Member Relief Grant',
+};
+
+const WAVE35_RIVAL_ARCHETYPE_LABELS: Record<RivalKingdomArchetype, string> = {
+  feudal_kingdom: 'Feudal Kingdom',
+  viking_clan: 'Raider Clan',
+  outlaw_syndicate: 'Outlaw Syndicate',
+  spacer_enclave: 'Spacer Enclave',
+  sacred_citadel: 'Sacred Citadel',
+};
+
+const WAVE35_RAID_STATUS_LABELS: Record<CoalitionRaidStatus, string> = {
+  marching: 'Marching',
+  completed_victory: 'Victory',
+  completed_repulsed: 'Repulsed',
+};
+
+const WAVE35_SECESSION_REASON_LABELS: Record<SecessionTriggerReason, string> = {
+  excessive_tax: 'Excessive Tribute',
+  neglect: 'Diplomatic Neglect',
+  combined_grievance: 'Tribute & Neglect',
+};
+
+function readExistingWave35Federation(state: GameState): FederationState | null {
+  const livingExpansion = (state as unknown as { livingExpansion?: { federation?: unknown } })
+    ?.livingExpansion;
+  const candidate = livingExpansion?.federation as FederationState | undefined;
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    candidate.charter &&
+    Array.isArray(candidate.members) &&
+    candidate.members.length > 0
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
+function buildWave35HomeStockpileFromState(state: GameState): ResourceManifest {
+  const r = (state?.resources ?? {}) as Partial<Record<FederationResourceId, number>>;
+  const out: ResourceManifest = {};
+  for (const id of FEDERATION_RESOURCE_IDS) {
+    const val = safeAtlasInt(r[id], 0);
+    if (val > 0) out[id] = val;
+  }
+  return out;
+}
+
+function buildWave35FallbackFederation(state: GameState): FederationState {
+  const day = Math.max(1, safeAtlasInt(state?.day, 1));
+  const colonyName =
+    typeof state?.colonyName === 'string' && state.colonyName.trim()
+      ? state.colonyName.trim()
+      : 'Hearthhold Prime';
+  const seed = resolveGrandAtlasSeed(state);
+  const alivePawns = Array.isArray(state?.pawns)
+    ? state.pawns.filter((p) => p && p.faction === 'colony' && !p.dead)
+    : [];
+  const homePop = Math.max(4, alivePawns.length);
+  const homeGarrison = Math.max(35, computeWave33DefenderPower(alivePawns));
+
+  let fed = createInitialFederationState({
+    seed,
+    charterName: 'Echo Frontier Federation',
+    day,
+    homeName: colonyName,
+    homeSpecialty: 'trade_hub',
+    homePopulation: homePop,
+    homeGarrisonPower: homeGarrison,
+    homeTechIds: ['machining', 'defense_walls'],
+    homeStockpile: buildWave35HomeStockpileFromState(state),
+    sharedDefensePact: true,
+    mutualTechExchange: true,
+    defaultTaxTributeRate: 10,
+  });
+
+  const echoes = Array.isArray(state?.echoColonies) ? state.echoColonies : [];
+  if (echoes.length > 0) {
+    const specialties: ColonySpecialty[] = [
+      'agriculture',
+      'mining',
+      'foundry',
+      'medicine',
+      'research',
+      'fortress',
+    ];
+    for (let i = 0; i < Math.min(4, echoes.length); i += 1) {
+      const echo = echoes[i];
+      const added = addFederationMember(fed, {
+        id: echo.id || `echo-city-${i + 1}`,
+        name: echo.name || `Echo Sister City ${i + 1}`,
+        kind: 'echo_sister_city',
+        specialty: specialties[i % specialties.length],
+        population: Math.max(6, safeAtlasInt(echo.population, 10)),
+        loyalty: 74,
+        garrisonPower: Math.max(32, safeAtlasInt(echo.population, 10) * 5),
+        taxTributeRate: 10,
+        distanceDays: Math.min(6, 2 + i),
+        techIds: ['agriculture'],
+        stockpile: { wood: 80, steel: 40, meal: 30, silver: 120 },
+      });
+      if (added.ok) fed = added.state;
+    }
+  } else {
+    const sisterA = addFederationMember(fed, {
+      id: 'sister-vesper',
+      name: 'Vesper Ridge',
+      kind: 'daughter_colony',
+      specialty: 'mining',
+      population: 12,
+      loyalty: 76,
+      garrisonPower: 48,
+      taxTributeRate: 10,
+      distanceDays: 2,
+      techIds: ['deep_drilling'],
+      stockpile: { stone: 120, steel: 90, silver: 140, meal: 24 },
+    });
+    if (sisterA.ok) fed = sisterA.state;
+
+    const sisterB = addFederationMember(fed, {
+      id: 'sister-solace',
+      name: 'Solace Haven',
+      kind: 'echo_sister_city',
+      specialty: 'agriculture',
+      population: 16,
+      loyalty: 82,
+      garrisonPower: 54,
+      taxTributeRate: 10,
+      distanceDays: 3,
+      techIds: ['hydroponics'],
+      stockpile: { raw_food: 90, meal: 55, medicine: 16, silver: 165 },
+    });
+    if (sisterB.ok) fed = sisterB.state;
+  }
+
+  return fed;
+}
+
+function getWave35DefaultConvoyCargo(member: MemberColony): ResourceManifest {
+  switch (member.specialty) {
+    case 'mining':
+    case 'foundry':
+      return { meal: 10, wood: 20, silver: 20 };
+    case 'agriculture':
+      return { steel: 15, silver: 25 };
+    case 'medicine':
+    case 'research':
+      return { meal: 8, steel: 12, silver: 25 };
+    default:
+      return { meal: 10, steel: 10, silver: 20 };
+  }
+}
+
+function computeWave35ManifestShortfall(
+  stockpile: MemberColony['stockpile'],
+  manifest: ResourceManifest
+): string | null {
+  const missing: string[] = [];
+  for (const r of FEDERATION_RESOURCE_IDS) {
+    const needed = manifest[r] ?? 0;
+    if (needed <= 0) continue;
+    const have = stockpile[r] ?? 0;
+    if (have < needed) {
+      missing.push(`${needed - have} more ${RESOURCE_LABELS[r]}`);
+    }
+  }
+  return missing.length > 0 ? `Need ${missing.join(', ')}` : null;
+}
+
+function buildWave35CoalitionTarget(fed: FederationState): RivalKingdomTarget {
+  const targets: RivalKingdomTarget[] = [
+    {
+      id: 'rival-ironbound',
+      name: 'Ironbound Citadel',
+      archetype: 'feudal_kingdom',
+      defensePower: 70,
+      distanceDays: 2,
+      vaultLoot: { steel: 60, silver: 220, medicine: 12, component: 4 },
+    },
+    {
+      id: 'rival-frostfang',
+      name: 'Frostfang Longhall',
+      archetype: 'viking_clan',
+      defensePower: 85,
+      distanceDays: 3,
+      vaultLoot: { steel: 80, silver: 260, chemfuel: 35, meal: 25 },
+    },
+    {
+      id: 'rival-redspire',
+      name: 'Redspire Syndicate Vault',
+      archetype: 'outlaw_syndicate',
+      defensePower: 95,
+      distanceDays: 3,
+      vaultLoot: { silver: 340, component: 6, medicine: 16 },
+    },
+  ];
+  const idx = (fed.raids.length + (fed.seed % targets.length)) % targets.length;
+  return targets[idx];
+}
+
+function selectWave35CoalitionParticipants(
+  fed: FederationState
+): Array<{ memberId: string; committedPower: number }> {
+  const participants: Array<{ memberId: string; committedPower: number }> = [];
+  for (const m of fed.members) {
+    if (m.status !== 'active') continue;
+    if (m.garrisonPower < 15) continue;
+    const commit = Math.max(10, Math.min(m.garrisonPower - 5, Math.floor(m.garrisonPower * 0.5)));
+    if (commit > 0 && commit <= m.garrisonPower) {
+      participants.push({ memberId: m.id, committedPower: commit });
+    }
+  }
+  return participants;
+}
+
+function syncWave35ResourceDeduction(state: GameState, manifest: ResourceManifest): void {
+  if (!state.resources) return;
+  const bag = state.resources as unknown as Partial<Record<FederationResourceId, number>>;
+  for (const r of FEDERATION_RESOURCE_IDS) {
+    const qty = manifest[r] ?? 0;
+    if (qty > 0 && typeof bag[r] === 'number') {
+      bag[r] = Math.max(0, Math.round((bag[r] ?? 0) - qty));
+    }
+  }
+}
+
+function recordWave35FederationChronicle(
+  state: GameState,
+  title: string,
+  detail: string,
+  severity: 'good' | 'warn' | 'info'
+): void {
+  recordGrandAtlasChronicle(state, null, title, detail, severity);
+}
+
+export function ensureWave35FederationState(state: GameState): FederationState {
+  const existing = readExistingWave35Federation(state);
+  if (existing) return existing;
+  const created = buildWave35FallbackFederation(state);
+  const holder = state as unknown as {
+    livingExpansion?: Record<string, unknown>;
+  };
+  if (!holder.livingExpansion || typeof holder.livingExpansion !== 'object') {
+    holder.livingExpansion = {};
+  }
+  holder.livingExpansion.federation = created;
+  return created;
+}
+
+function saveWave35FederationState(state: GameState, next: FederationState): void {
+  const holder = state as unknown as {
+    livingExpansion?: Record<string, unknown>;
+  };
+  if (!holder.livingExpansion || typeof holder.livingExpansion !== 'object') {
+    holder.livingExpansion = {};
+  }
+  holder.livingExpansion.federation = next;
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Wave 35 Echo Federation Council,
+ * Inter-Colony Convoys, Coalition Wars & Secession Crisis section in WorldModal.
+ */
+export function buildWave35FederationViewModel(state: GameState): Wave35FederationViewModel {
+  const fed = readExistingWave35Federation(state) ?? buildWave35FallbackFederation(state);
+  const home = fed.members.find((m) => m.kind === 'home_colony') ?? fed.members[0];
+  const nonHome = fed.members.filter((m) => m.kind !== 'home_colony');
+  const activeMembers = fed.members.filter((m) => m.status === 'active');
+
+  const members: Wave35FederationMemberView[] = nonHome.map((m) => {
+    const cargo = getWave35DefaultConvoyCargo(m);
+    const transitDays = home ? computeConvoyTransitDays(home, m) : Math.max(1, m.distanceDays);
+    let canDispatchConvoy = true;
+    let convoyDisabledReason: string | null = null;
+    if (!home) {
+      canDispatchConvoy = false;
+      convoyDisabledReason = 'No Home Colony registered.';
+    } else if (m.status === 'seceded') {
+      canDispatchConvoy = false;
+      convoyDisabledReason = 'Colony has seceded from the Federation.';
+    } else if (!hasSufficientStockpile(home.stockpile, cargo)) {
+      canDispatchConvoy = false;
+      convoyDisabledReason =
+        computeWave35ManifestShortfall(home.stockpile, cargo) ??
+        'Insufficient Home Colony stockpile.';
+    }
+
+    const loyaltyTone: 'good' | 'warn' | 'danger' =
+      m.loyalty >= 65 ? 'good' : m.loyalty >= SECESSION_LOYALTY_THRESHOLD ? 'warn' : 'danger';
+
+    return {
+      id: m.id,
+      name: m.name,
+      kind: m.kind,
+      kindLabel: WAVE35_COLONY_KIND_LABELS[m.kind] ?? 'Member Colony',
+      specialty: m.specialty,
+      specialtyLabel: WAVE35_SPECIALTY_LABELS[m.specialty] ?? 'Frontier',
+      status: m.status,
+      statusLabel: WAVE35_MEMBER_STATUS_LABELS[m.status] ?? 'Active Member',
+      population: m.population,
+      loyalty: m.loyalty,
+      loyaltyTone,
+      garrisonPower: m.garrisonPower,
+      taxTributeRate: m.taxTributeRate,
+      distanceDays: m.distanceDays,
+      voteWeight: getMemberVoteWeight(m),
+      convoyCargo: cargo,
+      convoyCargoLabel: formatManifestPlainEnglish(cargo),
+      convoySilverValue: getManifestSilverValue(cargo),
+      convoyTransitDays: transitDays,
+      canDispatchConvoy,
+      convoyDisabledReason,
+    };
+  });
+
+  const inTransitConvoys: Wave35FederationConvoyView[] = fed.convoys
+    .filter((c) => c.status === 'in_transit')
+    .map((c) => ({
+      id: c.id,
+      fromName: getMemberById(fed, c.fromMemberId)?.name ?? 'Home Colony',
+      toName: getMemberById(fed, c.toMemberId)?.name ?? 'Sister City',
+      cargoLabel: formatManifestPlainEnglish(c.cargo),
+      cargoSilverValue: c.cargoSilverValue,
+      arrivalDay: c.arrivalDay,
+      daysRemaining: Math.max(0, c.arrivalDay - fed.day),
+      escortPower: c.escortPower,
+    }));
+
+  const rawLatestVote = fed.votes.length > 0 ? fed.votes[fed.votes.length - 1] : null;
+  const latestCouncilVote: Wave35FederationCouncilVoteView | null = rawLatestVote
+    ? {
+        id: rawLatestVote.id,
+        day: rawLatestVote.day,
+        kind: rawLatestVote.kind,
+        kindLabel: WAVE35_COUNCIL_KIND_LABELS[rawLatestVote.kind] ?? 'Council Motion',
+        title: rawLatestVote.title,
+        yeaWeight: rawLatestVote.yeaWeight,
+        nayWeight: rawLatestVote.nayWeight,
+        abstainWeight: rawLatestVote.abstainWeight,
+        passed: rawLatestVote.passed,
+        outcomeLabel: rawLatestVote.passed ? 'Passed' : 'Rejected',
+      }
+    : null;
+
+  const target = buildWave35CoalitionTarget(fed);
+  const participants = selectWave35CoalitionParticipants(fed);
+  const committedCoalitionPower = participants.reduce((acc, p) => acc + p.committedPower, 0);
+  const hasMarchingRaid = fed.raids.some((r) => r.status === 'marching');
+  let canLaunchCoalition = true;
+  let coalitionDisabledReason: string | null = null;
+  if (hasMarchingRaid) {
+    canLaunchCoalition = false;
+    coalitionDisabledReason = 'A Coalition Offensive is already marching.';
+  } else if (participants.length === 0 || committedCoalitionPower <= 0) {
+    canLaunchCoalition = false;
+    coalitionDisabledReason = 'Need at least 15 available garrison power to launch a Coalition Raid.';
+  }
+
+  const coalitionRaids: Wave35CoalitionRaidView[] = fed.raids.slice(-3).map((r) => ({
+    id: r.id,
+    targetName: r.targetName,
+    targetArchetypeLabel: WAVE35_RIVAL_ARCHETYPE_LABELS[r.targetArchetype] ?? 'Rival Kingdom',
+    targetDefensePower: r.targetDefensePower,
+    totalPower: r.totalPower,
+    participantCount: r.contributions.length,
+    status: r.status,
+    statusLabel: WAVE35_RAID_STATUS_LABELS[r.status] ?? 'Marching',
+    returnDay: r.returnDay,
+    daysRemaining: Math.max(0, r.returnDay - fed.day),
+    capturedLootLabel:
+      r.status === 'completed_victory' ? formatManifestPlainEnglish(r.capturedLoot) : null,
+  }));
+
+  const homeSilver = home?.stockpile.silver ?? 0;
+  const homeMeals = home?.stockpile.meal ?? 0;
+  const homeSteel = home?.stockpile.steel ?? 0;
+  const homeWood = home?.stockpile.wood ?? 0;
+  const homeGarrisonPower = home?.garrisonPower ?? 0;
+
+  const activeCrises: Wave35SecessionCrisisView[] = fed.crises
+    .filter((sc) => sc.status === 'active')
+    .map((sc) => {
+      const m = getMemberById(fed, sc.memberId);
+      const memberName = m?.name ?? 'Member Colony';
+      const memberLoyalty = m?.loyalty ?? 0;
+      const memberGarrison = m?.garrisonPower ?? 20;
+
+      const canTaxRelief = homeSilver >= SECESSION_TAX_RELIEF_MIN_VALUE;
+      const taxReliefDisabledReason = canTaxRelief
+        ? null
+        : `Need ${SECESSION_TAX_RELIEF_MIN_VALUE - homeSilver} more Silver`;
+
+      const envoyManifest: ResourceManifest = {
+        silver: DIPLOMATIC_ENVOY_SILVER_COST,
+        meal: DIPLOMATIC_ENVOY_MEAL_COST,
+      };
+      const canDiplomaticEnvoy = Boolean(home && hasSufficientStockpile(home.stockpile, envoyManifest));
+      const envoyDisabledReason = canDiplomaticEnvoy
+        ? null
+        : home
+          ? computeWave35ManifestShortfall(home.stockpile, envoyManifest)
+          : 'No Home Colony stockpile.';
+
+      const garrisonRequiredPower = Math.max(20, Math.ceil(memberGarrison * 0.6));
+      const canGarrisonIntervention = homeGarrisonPower >= garrisonRequiredPower;
+      const garrisonDisabledReason = canGarrisonIntervention
+        ? null
+        : `Need ${garrisonRequiredPower - homeGarrisonPower} more garrison power`;
+
+      return {
+        id: sc.id,
+        memberId: sc.memberId,
+        memberName,
+        memberLoyalty,
+        triggerReason: sc.triggerReason,
+        triggerReasonLabel: WAVE35_SECESSION_REASON_LABELS[sc.triggerReason] ?? 'Tribute & Neglect',
+        deadlineDay: sc.deadlineDay,
+        daysRemaining: Math.max(0, sc.deadlineDay - fed.day),
+        taxReliefSilverCost: SECESSION_TAX_RELIEF_MIN_VALUE,
+        canTaxRelief,
+        taxReliefDisabledReason,
+        envoySilverCost: DIPLOMATIC_ENVOY_SILVER_COST,
+        envoyMealCost: DIPLOMATIC_ENVOY_MEAL_COST,
+        canDiplomaticEnvoy,
+        envoyDisabledReason,
+        garrisonRequiredPower,
+        homeGarrisonPower,
+        canGarrisonIntervention,
+        garrisonDisabledReason,
+      };
+    });
+
+  const digest = buildFederationAiMindDigest(fed);
+  const totalInv = computeFederationTotalInventory(fed);
+  const conservedTotalUnits = FEDERATION_RESOURCE_IDS.reduce((acc, r) => acc + totalInv[r], 0);
+  const unityTone: 'good' | 'warn' | 'danger' =
+    fed.charter.unityIndex >= 70 ? 'good' : fed.charter.unityIndex >= 40 ? 'warn' : 'danger';
+
+  return {
+    charterName: fed.charter.name,
+    day: fed.day,
+    unityIndex: fed.charter.unityIndex,
+    unityTone,
+    sharedDefensePact: fed.charter.sharedDefensePact,
+    sharedDefensePower: getSharedDefensePower(fed),
+    mutualTechExchange: fed.charter.mutualTechExchange,
+    defaultTaxTributeRate: fed.charter.defaultTaxTributeRate,
+    homeColonyName: home?.name ?? 'Hearthhold Prime',
+    homeGarrisonPower,
+    homeSilver,
+    homeMeals,
+    homeSteel,
+    homeWood,
+    activeMemberCount: activeMembers.length,
+    sisterCityCount: nonHome.length,
+    members,
+    inTransitConvoys,
+    deliveredReceiptCount: fed.receipts.length,
+    latestCouncilVote,
+    coalitionTarget: {
+      id: target.id,
+      name: target.name,
+      archetype: target.archetype,
+      archetypeLabel: WAVE35_RIVAL_ARCHETYPE_LABELS[target.archetype] ?? 'Rival Kingdom',
+      defensePower: target.defensePower,
+      distanceDays: target.distanceDays,
+      vaultLootLabel: formatManifestPlainEnglish(target.vaultLoot),
+      committedCoalitionPower,
+      participatingColonyCount: participants.length,
+      canLaunch: canLaunchCoalition,
+      disabledReason: coalitionDisabledReason,
+    },
+    coalitionRaids,
+    activeCrises,
+    diplomaticRecommendation: digest.diplomaticRecommendation,
+    conservedTotalUnits,
+  };
+}
+
+export function holdWave35FederationCouncilVoteAction(
+  state: GameState,
+  input: {
+    kind: CouncilProposalKind;
+    title?: string;
+    targetValue?: number;
+    targetId?: string;
+    homeVote?: CouncilVoteChoice;
+  }
+): Wave35FederationActionResult {
+  const fed = ensureWave35FederationState(state);
+  const res = holdFederationCouncilVote(fed, {
+    kind: input.kind,
+    title: input.title,
+    targetValue: input.targetValue,
+    targetId: input.targetId,
+    homeVote: input.homeVote ?? 'yea',
+  });
+  if (res.ok && res.data) {
+    saveWave35FederationState(state, res.state);
+    const summary = `Federation Council ${res.data.passed ? 'passed' : 'rejected'} "${res.data.title}" (${res.data.yeaWeight} Yea / ${res.data.nayWeight} Nay).`;
+    recordWave35FederationChronicle(
+      state,
+      'Federation Council Vote',
+      summary,
+      res.data.passed ? 'good' : 'info'
+    );
+    return { ok: true, summary, federation: res.state };
+  }
+  return {
+    ok: false,
+    summary: res.reason ?? 'Federation Council session could not convene.',
+    federation: fed,
+  };
+}
+
+export function dispatchWave35FederationConvoyAction(
+  state: GameState,
+  toMemberId: string,
+  customCargo?: ResourceManifest
+): Wave35FederationActionResult {
+  const fed = ensureWave35FederationState(state);
+  const home = fed.members.find((m) => m.kind === 'home_colony');
+  const dest = getMemberById(fed, toMemberId);
+  if (!home || !dest) {
+    return { ok: false, summary: 'Unknown Federation colony for convoy dispatch.', federation: fed };
+  }
+  const cargo = customCargo ?? getWave35DefaultConvoyCargo(dest);
+  const res = dispatchTradeConvoy(fed, {
+    fromMemberId: home.id,
+    toMemberId: dest.id,
+    cargo,
+    escortPower: 0,
+  });
+  if (res.ok && res.data) {
+    saveWave35FederationState(state, res.state);
+    syncWave35ResourceDeduction(state, res.data.cargo);
+    const summary = `Dispatched convoy to ${dest.name} carrying ${formatManifestPlainEnglish(res.data.cargo)} (arrives Day ${res.data.arrivalDay}).`;
+    recordWave35FederationChronicle(state, 'Inter-Colony Convoy Dispatched', summary, 'good');
+    return { ok: true, summary, federation: res.state };
+  }
+  return {
+    ok: false,
+    summary: res.reason ?? 'Convoy dispatch blocked.',
+    federation: fed,
+  };
+}
+
+export function launchWave35CoalitionRaidAction(
+  state: GameState,
+  customTarget?: RivalKingdomTarget
+): Wave35FederationActionResult {
+  const fed = ensureWave35FederationState(state);
+  if (fed.raids.some((r) => r.status === 'marching')) {
+    return {
+      ok: false,
+      summary: 'A Coalition Offensive is already marching.',
+      federation: fed,
+    };
+  }
+  const target = customTarget ?? buildWave35CoalitionTarget(fed);
+  const participants = selectWave35CoalitionParticipants(fed);
+  const res = launchCoalitionRaid(fed, { target, participants });
+  if (res.ok && res.data) {
+    saveWave35FederationState(state, res.state);
+    const summary = `Launched Coalition Offensive (${res.data.totalPower} power from ${res.data.contributions.length} colonies) against ${res.data.targetName} (returns Day ${res.data.returnDay}).`;
+    recordWave35FederationChronicle(state, 'Coalition Offensive Launched', summary, 'good');
+    return { ok: true, summary, federation: res.state };
+  }
+  return {
+    ok: false,
+    summary: res.reason ?? 'Coalition Offensive could not launch.',
+    federation: fed,
+  };
+}
+
+export function resolveWave35SecessionCrisisAction(
+  state: GameState,
+  memberId: string,
+  method: SecessionResolutionMethod
+): Wave35FederationActionResult {
+  const fed = ensureWave35FederationState(state);
+  const member = getMemberById(fed, memberId);
+  if (!member) {
+    return { ok: false, summary: 'Unknown member colony for crisis resolution.', federation: fed };
+  }
+
+  let res: ReturnType<typeof resolveSecessionCrisis>;
+  let spentManifest: ResourceManifest = {};
+  if (method === 'tax_relief') {
+    spentManifest = { silver: SECESSION_TAX_RELIEF_MIN_VALUE };
+    res = resolveSecessionCrisis(fed, {
+      memberId,
+      method: 'tax_relief',
+      reliefCargo: spentManifest,
+      newTaxRate: Math.min(member.taxTributeRate, 8),
+    });
+  } else if (method === 'diplomatic_envoy') {
+    spentManifest = {
+      silver: DIPLOMATIC_ENVOY_SILVER_COST,
+      meal: DIPLOMATIC_ENVOY_MEAL_COST,
+    };
+    res = resolveSecessionCrisis(fed, {
+      memberId,
+      method: 'diplomatic_envoy',
+      envoySkill: 12,
+    });
+  } else {
+    const deployedPower = Math.max(20, Math.ceil(member.garrisonPower * 0.6));
+    res = resolveSecessionCrisis(fed, {
+      memberId,
+      method: 'garrison_intervention',
+      deployedPower,
+    });
+  }
+
+  if (res.ok && res.data) {
+    saveWave35FederationState(state, res.state);
+    syncWave35ResourceDeduction(state, spentManifest);
+    const methodLabel =
+      method === 'tax_relief'
+        ? 'Tax Relief'
+        : method === 'diplomatic_envoy'
+          ? 'Diplomatic Envoy'
+          : 'Garrison Intervention';
+    const summary =
+      res.data.status === 'resolved'
+        ? `Resolved Secession Crisis in ${member.name} via ${methodLabel}.`
+        : `${methodLabel} eased tensions in ${member.name}, but crisis remains active.`;
+    recordWave35FederationChronicle(
+      state,
+      'Secession Crisis Response',
+      summary,
+      res.data.status === 'resolved' ? 'good' : 'warn'
+    );
+    return { ok: true, summary, federation: res.state };
+  }
+  return {
+    ok: false,
+    summary: res.reason ?? 'Secession Crisis resolution failed.',
+    federation: fed,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -5998,6 +6839,72 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     setAtlasTick((t) => t + 1);
     setDiplomacyTick((t) => t + 1);
     if (res.ok || res.colonyMoodDelta !== 0) onMutate();
+  };
+
+  const [federationFeedback, setFederationFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const federationVm = useMemo(
+    () => buildWave35FederationViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleFederationCouncilVote = (
+    kind: CouncilProposalKind,
+    targetValue?: number,
+    targetId?: string
+  ) => {
+    const res = holdWave35FederationCouncilVoteAction(state, {
+      kind,
+      targetValue,
+      targetId,
+      homeVote: 'yea',
+    });
+    setFederationFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleDispatchFederationConvoy = (toMemberId: string) => {
+    const res = dispatchWave35FederationConvoyAction(state, toMemberId);
+    setFederationFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleLaunchCoalitionRaid = () => {
+    const res = launchWave35CoalitionRaidAction(state);
+    setFederationFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleResolveSecessionCrisis = (
+    memberId: string,
+    method: SecessionResolutionMethod
+  ) => {
+    const res = resolveWave35SecessionCrisisAction(state, memberId, method);
+    setFederationFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
   };
 
   const project = focusProject(state);
@@ -6924,6 +7831,475 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                                   </button>
                                 </div>
                               )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+
+                  {/* Wave 35 Track 2: Echo Federation Council, Inter-Colony Convoys & Coalition Wars */}
+                  <section
+                    data-testid="wave35-federation-panel"
+                    className="rounded-2xl bg-[#152026]/95 border border-cyan-500/40 p-3 sm:p-4 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-cyan-300 text-xs font-extrabold uppercase tracking-wider">
+                          <Crown className="w-4 h-4 shrink-0" />
+                          <span className="break-words">
+                            Echo Federation Council, Convoys &amp; Coalition Wars
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#9BB3BA] mt-0.5 break-words">
+                          {federationVm.charterName} • Day {federationVm.day} •{' '}
+                          {federationVm.sisterCityCount} Sister Cities • Default Tribute{' '}
+                          {federationVm.defaultTaxTributeRate}%
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          data-testid="wave35-federation-defense-pact"
+                          className={`px-2.5 py-1 rounded-full text-xs font-bold border ${
+                            federationVm.sharedDefensePact
+                              ? 'bg-emerald-950/75 text-emerald-200 border-emerald-400/50'
+                              : 'bg-slate-800/90 text-slate-300 border-slate-600/60'
+                          }`}
+                        >
+                          Shared Defense Pact:{' '}
+                          {federationVm.sharedDefensePact ? 'Active' : 'Suspended'} (
+                          {federationVm.sharedDefensePower} Power)
+                        </span>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-[#1A2930] text-[#E6F1F3] border border-cyan-400/35">
+                          Unity {federationVm.unityIndex}/100
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Federation Unity Progress Bar */}
+                    <div
+                      data-testid="wave35-federation-unity-bar"
+                      className="rounded-xl bg-[#0F181D] border border-slate-700/70 p-2.5 space-y-1.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs">
+                        <span className="font-bold text-[#E6F1F3]">Federation Unity Index</span>
+                        <span className="text-[#9BB3BA] break-words">
+                          {federationVm.diplomaticRecommendation}
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            federationVm.unityTone === 'good'
+                              ? 'bg-emerald-400'
+                              : federationVm.unityTone === 'warn'
+                                ? 'bg-amber-400'
+                                : 'bg-rose-500'
+                          }`}
+                          style={{ width: `${Math.max(4, Math.min(100, federationVm.unityIndex))}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {federationFeedback && (
+                      <div
+                        data-testid="wave35-federation-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          federationFeedback.tone === 'good'
+                            ? 'bg-emerald-950/60 border-emerald-400/45 text-emerald-100'
+                            : federationFeedback.tone === 'warn'
+                              ? 'bg-amber-950/60 border-amber-400/45 text-amber-100'
+                              : 'bg-cyan-950/60 border-cyan-400/45 text-cyan-100'
+                        }`}
+                      >
+                        {federationFeedback.text}
+                      </div>
+                    )}
+
+                    {/* Secession Crisis Resolution Controls */}
+                    {federationVm.activeCrises.length > 0 && (
+                      <div
+                        data-testid="wave35-federation-crises-section"
+                        className="rounded-xl bg-rose-950/40 border border-rose-400/50 p-3 space-y-2.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-200">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>Active Secession Crises ({federationVm.activeCrises.length})</span>
+                          </div>
+                          <span className="text-xs text-rose-200/85">
+                            Resolve before deadline to prevent permanent secession
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5">
+                          {federationVm.activeCrises.map((crisis) => (
+                            <div
+                              key={crisis.id}
+                              data-testid={`wave35-crisis-card-${crisis.memberId}`}
+                              className="rounded-xl bg-[#1A1318]/95 border border-rose-500/40 p-3 space-y-2"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-extrabold text-[#F6ECEE] break-words">
+                                    {crisis.memberName} — Secession Crisis
+                                  </div>
+                                  <div className="text-xs text-rose-200/85 break-words">
+                                    Cause: {crisis.triggerReasonLabel} • Loyalty{' '}
+                                    {crisis.memberLoyalty}/100 • Deadline Day {crisis.deadlineDay} (
+                                    {crisis.daysRemaining}d left)
+                                  </div>
+                                </div>
+                                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-900/75 text-rose-100 border border-rose-400/45 self-start sm:self-center">
+                                  Urgent
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <button
+                                  type="button"
+                                  data-testid={`wave35-crisis-tax-relief-${crisis.memberId}`}
+                                  disabled={!crisis.canTaxRelief}
+                                  title={crisis.taxReliefDisabledReason ?? undefined}
+                                  onClick={() =>
+                                    handleResolveSecessionCrisis(crisis.memberId, 'tax_relief')
+                                  }
+                                  className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-emerald-900/75 hover:bg-emerald-800/85 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Tax Relief ({crisis.taxReliefSilverCost} Silver)</span>
+                                  {crisis.taxReliefDisabledReason && (
+                                    <span className="text-[11px] font-semibold">
+                                      {crisis.taxReliefDisabledReason}
+                                    </span>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`wave35-crisis-diplomatic-envoy-${crisis.memberId}`}
+                                  disabled={!crisis.canDiplomaticEnvoy}
+                                  title={crisis.envoyDisabledReason ?? undefined}
+                                  onClick={() =>
+                                    handleResolveSecessionCrisis(
+                                      crisis.memberId,
+                                      'diplomatic_envoy'
+                                    )
+                                  }
+                                  className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-cyan-900/75 hover:bg-cyan-800/85 border border-cyan-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>
+                                    Diplomatic Envoy ({crisis.envoySilverCost} Silver,{' '}
+                                    {crisis.envoyMealCost} Meals)
+                                  </span>
+                                  {crisis.envoyDisabledReason && (
+                                    <span className="text-[11px] font-semibold">
+                                      {crisis.envoyDisabledReason}
+                                    </span>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`wave35-crisis-garrison-intervention-${crisis.memberId}`}
+                                  disabled={!crisis.canGarrisonIntervention}
+                                  title={crisis.garrisonDisabledReason ?? undefined}
+                                  onClick={() =>
+                                    handleResolveSecessionCrisis(
+                                      crisis.memberId,
+                                      'garrison_intervention'
+                                    )
+                                  }
+                                  className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-amber-900/75 hover:bg-amber-800/85 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>
+                                    Garrison Intervention ({crisis.garrisonRequiredPower} Power)
+                                  </span>
+                                  {crisis.garrisonDisabledReason && (
+                                    <span className="text-[11px] font-semibold">
+                                      {crisis.garrisonDisabledReason}
+                                    </span>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Federation Council Vote Controls */}
+                    <div
+                      data-testid="wave35-federation-council-section"
+                      className="rounded-xl bg-[#101A20] border border-slate-700/70 p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-cyan-200">
+                          <Landmark className="w-4 h-4 shrink-0" />
+                          <span>Federation Council Session</span>
+                        </div>
+                        <span className="text-xs text-[#9BB3BA]">
+                          Mutual Tech Exchange:{' '}
+                          {federationVm.mutualTechExchange ? 'Active' : 'Suspended'}
+                        </span>
+                      </div>
+
+                      {federationVm.latestCouncilVote ? (
+                        <div
+                          data-testid="wave35-latest-council-vote"
+                          className="rounded-lg bg-[#17242C] border border-cyan-500/30 p-2.5 space-y-1"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                            <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                              Last Vote (Day {federationVm.latestCouncilVote.day}):{' '}
+                              {federationVm.latestCouncilVote.title}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-bold self-start sm:self-center ${
+                                federationVm.latestCouncilVote.passed
+                                  ? 'bg-emerald-900/70 text-emerald-200 border border-emerald-400/40'
+                                  : 'bg-rose-900/70 text-rose-200 border border-rose-400/40'
+                              }`}
+                            >
+                              {federationVm.latestCouncilVote.outcomeLabel} (
+                              {federationVm.latestCouncilVote.yeaWeight} Yea /{' '}
+                              {federationVm.latestCouncilVote.nayWeight} Nay)
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-[#9BB3BA] break-words">
+                          No Council motion recorded yet. Convene a Federation Council vote below.
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <button
+                          type="button"
+                          data-testid="wave35-council-vote-defense-pact"
+                          onClick={() =>
+                            handleFederationCouncilVote(
+                              'shared_defense_pact',
+                              federationVm.sharedDefensePact ? 0 : 1
+                            )
+                          }
+                          className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-cyan-900/70 hover:bg-cyan-800/80 border border-cyan-400/50 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {federationVm.sharedDefensePact
+                              ? 'Vote: Suspend Defense Pact'
+                              : 'Vote: Ratify Defense Pact'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="wave35-council-vote-tax-reform"
+                          onClick={() =>
+                            handleFederationCouncilVote(
+                              'tax_reform',
+                              federationVm.defaultTaxTributeRate > 8 ? 8 : 12
+                            )
+                          }
+                          className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-indigo-900/70 hover:bg-indigo-800/80 border border-indigo-400/50 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          <Coins className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            Vote: Set Tribute{' '}
+                            {federationVm.defaultTaxTributeRate > 8 ? '8%' : '12%'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="wave35-council-vote-war-mandate"
+                          onClick={() =>
+                            handleFederationCouncilVote(
+                              'coalition_war_authorization',
+                              1,
+                              federationVm.coalitionTarget.name
+                            )
+                          }
+                          className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-amber-900/70 hover:bg-amber-800/80 border border-amber-400/50 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          <Flag className="w-3.5 h-3.5 shrink-0" />
+                          <span>Vote: Coalition War Mandate</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sister City Members & Paid Inter-Colony Convoys */}
+                    <div
+                      data-testid="wave35-federation-members-section"
+                      className="rounded-xl bg-[#101A20] border border-slate-700/70 p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-200">
+                          <Truck className="w-4 h-4 shrink-0" />
+                          <span>
+                            Sister Cities &amp; Inter-Colony Convoys ({federationVm.members.length})
+                          </span>
+                        </div>
+                        <span className="text-xs text-[#9BB3BA]">
+                          In Transit: {federationVm.inTransitConvoys.length} • Delivered:{' '}
+                          {federationVm.deliveredReceiptCount}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {federationVm.members.map((member) => (
+                          <div
+                            key={member.id}
+                            data-testid={`wave35-member-card-${member.id}`}
+                            className="rounded-xl bg-[#16232B] border border-slate-700/80 p-3 space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                  {member.name}
+                                </div>
+                                <div className="text-xs text-[#9BB3BA] break-words">
+                                  {member.kindLabel} • {member.specialtyLabel} •{' '}
+                                  {member.population} Citizens
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-bold border self-start sm:self-center ${
+                                  member.status === 'active'
+                                    ? 'bg-emerald-950/75 text-emerald-200 border-emerald-400/45'
+                                    : member.status === 'secession_crisis'
+                                      ? 'bg-rose-950/75 text-rose-200 border-rose-400/50'
+                                      : 'bg-slate-800 text-slate-300 border-slate-600'
+                                }`}
+                              >
+                                {member.statusLabel}
+                              </span>
+                            </div>
+
+                            {/* Loyalty Bar */}
+                            <div
+                              data-testid={`wave35-member-loyalty-bar-${member.id}`}
+                              className="space-y-1"
+                            >
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="text-[#AEC0C1]">Loyalty</span>
+                                <span className="font-bold text-[#F1EDE2]">
+                                  {member.loyalty}/100
+                                </span>
+                              </div>
+                              <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    member.loyaltyTone === 'good'
+                                      ? 'bg-emerald-400'
+                                      : member.loyaltyTone === 'warn'
+                                        ? 'bg-amber-400'
+                                        : 'bg-rose-500'
+                                  }`}
+                                  style={{ width: `${Math.max(3, Math.min(100, member.loyalty))}%` }}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="text-xs text-[#9BB3BA] break-words">
+                              Garrison {member.garrisonPower} • Tribute {member.taxTributeRate}% •
+                              Route {member.convoyTransitDays}d • Vote Weight {member.voteWeight}
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`wave35-dispatch-convoy-${member.id}`}
+                              disabled={!member.canDispatchConvoy}
+                              title={member.convoyDisabledReason ?? undefined}
+                              onClick={() => handleDispatchFederationConvoy(member.id)}
+                              className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-emerald-900/70 hover:bg-emerald-800/80 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>
+                                Dispatch Convoy ({member.convoyCargoLabel})
+                              </span>
+                              {member.convoyDisabledReason && (
+                                <span className="text-[11px] font-semibold">
+                                  {member.convoyDisabledReason}
+                                </span>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      {federationVm.inTransitConvoys.length > 0 && (
+                        <div className="rounded-lg bg-[#142028] border border-emerald-500/30 p-2.5 space-y-1">
+                          <div className="text-xs font-bold text-emerald-200">
+                            Active Convoys In Transit
+                          </div>
+                          {federationVm.inTransitConvoys.map((cv) => (
+                            <div
+                              key={cv.id}
+                              className="text-xs text-[#C7D8DC] break-words"
+                            >
+                              {cv.fromName} to {cv.toName}: {cv.cargoLabel} (Arrives Day{' '}
+                              {cv.arrivalDay})
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Joint Coalition Offensive Raid Trigger */}
+                    <div
+                      data-testid="wave35-federation-coalition-section"
+                      className="rounded-xl bg-[#101A20] border border-amber-500/35 p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                            <Swords className="w-4 h-4 shrink-0" />
+                            <span>Joint Coalition Offensive Raid</span>
+                          </div>
+                          <p className="text-xs text-[#9BB3BA] mt-0.5 break-words">
+                            Target: {federationVm.coalitionTarget.name} (
+                            {federationVm.coalitionTarget.archetypeLabel}) • Defense{' '}
+                            {federationVm.coalitionTarget.defensePower} • Vault:{' '}
+                            {federationVm.coalitionTarget.vaultLootLabel}
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-950/70 text-amber-200 border border-amber-400/45 self-start sm:self-center">
+                          Strike Force: {federationVm.coalitionTarget.committedCoalitionPower} Power
+                          ({federationVm.coalitionTarget.participatingColonyCount} Colonies)
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="wave35-launch-coalition-raid"
+                        disabled={!federationVm.coalitionTarget.canLaunch}
+                        title={federationVm.coalitionTarget.disabledReason ?? undefined}
+                        onClick={handleLaunchCoalitionRaid}
+                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/75 hover:bg-rose-800/85 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        <span>
+                          Launch Coalition Offensive on {federationVm.coalitionTarget.name}
+                        </span>
+                        {federationVm.coalitionTarget.disabledReason && (
+                          <span className="text-[11px] font-semibold">
+                            {federationVm.coalitionTarget.disabledReason}
+                          </span>
+                        )}
+                      </button>
+
+                      {federationVm.coalitionRaids.length > 0 && (
+                        <div className="space-y-1.5">
+                          {federationVm.coalitionRaids.map((raid) => (
+                            <div
+                              key={raid.id}
+                              className="rounded-lg bg-[#17242C] border border-slate-700/75 p-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs"
+                            >
+                              <span className="font-bold text-[#F1EDE2] break-words">
+                                {raid.targetName} ({raid.targetArchetypeLabel}) — {raid.totalPower}{' '}
+                                Power ({raid.participantCount} Colonies)
+                              </span>
+                              <span className="text-amber-200 font-semibold">
+                                {raid.statusLabel}
+                                {raid.status === 'marching'
+                                  ? ` (Returns Day ${raid.returnDay})`
+                                  : raid.capturedLootLabel
+                                    ? ` • Loot: ${raid.capturedLootLabel}`
+                                    : ''}
+                              </span>
                             </div>
                           ))}
                         </div>
