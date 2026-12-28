@@ -55,6 +55,61 @@ import {
   type ColonyTraditionId,
 } from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
+import {
+  HORSE_COATS,
+  HORSE_TAME_RAW_FOOD_COST,
+  MAX_HORSE_HERD_CAP,
+  MAX_WILD_HERD_SIZE,
+  TRANSPORT_CATALOG,
+  TRANSPORT_MODE_IDS,
+  attemptTameHorseFromResources,
+  buildTransportVehicle,
+  countTamedHorses,
+  createInitialTransportFleet,
+  isTransportModeId,
+  spawnWildHorses,
+  type HorseCoat,
+  type HorseRecord,
+  type TransportFleetState,
+  type TransportModeId,
+} from '../systems/frontierTransport';
+import {
+  GOVERNMENT_REGIME_IDS,
+  createInitialGovernmentState,
+  stepPoliticalRegime,
+  type GovernmentRegimeId,
+  type GovernmentState,
+  type PoliticianSnapshot,
+} from '../systems/governmentCivilWar';
+import {
+  MAX_COMPANION_PETS,
+  PET_ADOPTION_RAW_FOOD_COST,
+  PET_SPECIES_SPECS,
+  adoptCompanionPet,
+  createMayorPetsCivState,
+  evaluateProactiveCivilizationInitiatives,
+  executeProactiveCivilizationInitiative,
+  holdCouncilHallMeeting,
+  type CouncilAgendaTopic,
+  type CouncilMemberInput,
+  type MayorPetsCivState,
+  type PetSpeciesId,
+  type ProactiveCivDirectorSnapshot,
+  type ProactiveColonistSnapshot,
+  type ProactiveInitiativeKind,
+  type UnclaimedWorldRegionSnapshot,
+  type WorldNeighborSnapshot,
+} from '../systems/mayorPetsAndCivDrive';
+import {
+  SCHEMER_MAX_LOYALTY,
+  SCHEMER_MIN_AMBITION,
+  createInitialNorlandCourtCombatState,
+  fundColonyExperiment,
+  proposeCreativeColonyExperiment,
+  transcribeKnowledgeBook,
+  type ColonyInnovationSnapshot,
+  type NorlandCourtCombatState,
+} from '../systems/norlandCourtCombat';
 import type { FactionId, GameState, Pawn, PawnJob, StructureType, TechId, Tile } from '../types';
 import { announce } from '../world/campNews';
 import { getActiveFactionCommissions } from '../world/economy';
@@ -1686,6 +1741,85 @@ export const LEADER_REFUEL_WOOD_MIN = 55;
 export const LEADER_REFUEL_CHEMFUEL_MIN = 4;
 export const LEADER_REFUEL_THRESHOLD = 0.35;
 
+export const LEADER_BOOK_TRANSCRIBE_WOOD_COST = 12;
+export const LEADER_BOOK_TRANSCRIBE_SILVER_COST = 10;
+export const LEADER_STABILIZE_REGIME_SILVER_COST = 15;
+export const LEADER_STABILIZE_REGIME_MEAL_COST = 2;
+
+export const VALID_HORSE_COATS: readonly HorseCoat[] = HORSE_COATS;
+export const VALID_TRANSPORT_MODES: readonly TransportModeId[] = TRANSPORT_MODE_IDS;
+
+export type InnovationCommissionAction = 'experiment' | 'transcribe_book';
+export const VALID_INNOVATION_ACTIONS: readonly InnovationCommissionAction[] = [
+  'experiment',
+  'transcribe_book',
+];
+
+export const VALID_PET_SPECIES: readonly PetSpeciesId[] = [
+  'tracker_dog',
+  'hauling_husky',
+  'guard_mastiff',
+  'hearth_cat',
+];
+
+export type LeaderProactiveKind = ProactiveInitiativeKind | 'auto';
+export const VALID_PROACTIVE_INITIATIVE_KINDS: readonly LeaderProactiveKind[] = [
+  'proactive_trade',
+  'proactive_raid',
+  'proactive_colonize',
+  'proactive_civic',
+  'auto',
+];
+
+export type RegimeDecreeAction =
+  | 'hold_council'
+  | 'stabilize_regime'
+  | 'revoke_emergency'
+  | 'emergency_powers';
+export const VALID_REGIME_DECREE_ACTIONS: readonly RegimeDecreeAction[] = [
+  'hold_council',
+  'stabilize_regime',
+  'revoke_emergency',
+  'emergency_powers',
+];
+
+export const VALID_COUNCIL_TOPICS: readonly string[] = [
+  'election',
+  'legislation',
+  'defense_strategy',
+  'trade_charter',
+  'colonization_charter',
+  'civil_order',
+  'budget_and_wages',
+];
+
+export interface TameHorseDirective {
+  coat?: HorseCoat;
+}
+
+export interface BuildTransportDirective {
+  mode: TransportModeId;
+}
+
+export interface CommissionInnovationDirective {
+  action: InnovationCommissionAction;
+  bookId?: string;
+}
+
+export interface AdoptPetDirective {
+  species: PetSpeciesId;
+  name?: string;
+}
+
+export interface LaunchProactiveInitiativeDirective {
+  kind: LeaderProactiveKind;
+}
+
+export interface EnactRegimeDecreeDirective {
+  action: RegimeDecreeAction;
+  topic?: CouncilAgendaTopic;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1709,6 +1843,12 @@ export interface LeaderCivDirectives {
   smelt_slag?: boolean;
   refuel_generators?: boolean;
   toggle_load_shed?: boolean;
+  tame_horse?: boolean | TameHorseDirective;
+  build_transport?: TransportModeId | BuildTransportDirective;
+  commission_innovation?: InnovationCommissionAction | CommissionInnovationDirective;
+  adopt_pet?: PetSpeciesId | AdoptPetDirective;
+  launch_proactive_initiative?: LeaderProactiveKind | LaunchProactiveInitiativeDirective;
+  enact_regime_decree?: RegimeDecreeAction | EnactRegimeDecreeDirective;
 }
 
 export interface ProductionStationCounts {
@@ -1898,11 +2038,43 @@ export interface CivilizationContext {
   powerNetW?: number;
   generatorsDry?: number;
   geysersUntapped?: number;
+  frontierTransport?: CivFrontierTransportSnapshot;
+  norlandCourt?: CivNorlandCourtSnapshot;
+  regime?: CivRegimeSnapshot;
+  petsAndDrive?: CivPetsAndDriveSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
     research_focus?: TechId;
   };
+}
+
+export interface CivFrontierTransportSnapshot {
+  tamedHorses: number;
+  wildHorses: number;
+  vehicles: number;
+  inTransit: number;
+}
+
+export interface CivNorlandCourtSnapshot {
+  books: number;
+  activeExp: number;
+  doneExp: number;
+  schemers: number;
+}
+
+export interface CivRegimeSnapshot {
+  type: GovernmentRegimeId;
+  legitimacy: number;
+  drift: number;
+  civilWarStage: number;
+}
+
+export interface CivPetsAndDriveSnapshot {
+  pets: number;
+  daughters: number;
+  dispatches: number;
+  topInitiative?: ProactiveInitiativeKind;
 }
 
 export interface ColonyBrief extends Brief {
@@ -1933,6 +2105,12 @@ export interface ActiveCivDirectivesView {
   lastSmeltSlagOutcome?: string;
   lastRefuelOutcome?: string;
   lastLoadShedOutcome?: string;
+  lastHorseTameOutcome?: string;
+  lastTransportOutcome?: string;
+  lastInnovationOutcome?: string;
+  lastPetOutcome?: string;
+  lastProactiveOutcome?: string;
+  lastRegimeDecreeOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1963,12 +2141,214 @@ type StoredCivDirector = {
   lastSmeltSlagOutcome?: string;
   lastRefuelOutcome?: string;
   lastLoadShedOutcome?: string;
+  lastHorseTameOutcome?: string;
+  lastTransportOutcome?: string;
+  lastInnovationOutcome?: string;
+  lastPetOutcome?: string;
+  lastProactiveOutcome?: string;
+  lastRegimeDecreeOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
 
 // Transient off-GameState storage so civilizational directives NEVER bloat colony saves.
 const civDirectors = new WeakMap<GameState, StoredCivDirector>();
+
+/** Wave 31 transient off-GameState runtime container for live Transport, Court/Books, Regime & Pets/Proactive Drive. */
+export interface Wave31ColonyRuntimeState {
+  horses: HorseRecord[];
+  fleet: TransportFleetState;
+  norland: NorlandCourtCombatState;
+  government: GovernmentState;
+  mayorPets: MayorPetsCivState;
+}
+
+const wave31RuntimeStates = new WeakMap<GameState, Wave31ColonyRuntimeState>();
+
+/** Pure read-only peek of Wave 31 adviser runtime state (zero mutation, safe for Suite 108). */
+export function peekWave31AdviserState(s: GameState): Wave31ColonyRuntimeState | undefined {
+  return wave31RuntimeStates.get(s);
+}
+
+/** Attaches or updates Wave 31 runtime state for a GameState without bloating colony JSON saves. */
+export function attachWave31AdviserState(
+  s: GameState,
+  partial?: Partial<Wave31ColonyRuntimeState>,
+): Wave31ColonyRuntimeState {
+  const existing = wave31RuntimeStates.get(s);
+  const seed = Math.max(1, Math.trunc((s as GameState & { seed?: number }).seed ?? s.day * 131 + 31));
+  const next: Wave31ColonyRuntimeState = {
+    horses: partial?.horses ?? existing?.horses ?? [],
+    fleet: partial?.fleet ?? existing?.fleet ?? createInitialTransportFleet(Math.max(1, s.day)),
+    norland: partial?.norland ?? existing?.norland ?? createInitialNorlandCourtCombatState(),
+    government: partial?.government ?? existing?.government ?? createInitialGovernmentState({ lastStepDay: Math.max(1, s.day) }),
+    mayorPets: partial?.mayorPets ?? existing?.mayorPets ?? createMayorPetsCivState(),
+  };
+  wave31RuntimeStates.set(s, next);
+  return next;
+}
+
+function ensureWave31AdviserState(s: GameState): Wave31ColonyRuntimeState {
+  return wave31RuntimeStates.get(s) ?? attachWave31AdviserState(s);
+}
+
+const PET_DEFAULT_NAMES: Readonly<Record<PetSpeciesId, readonly string[]>> = {
+  tracker_dog: ['Scout', 'Bramble', 'Kestrel', 'Flint'],
+  hauling_husky: ['Tundra', 'Boreal', 'Sled', 'Frost'],
+  guard_mastiff: ['Bastion', 'Ironjaw', 'Warden', 'Bulwark'],
+  hearth_cat: ['Ember', 'Cinder', 'Mittens', 'Hearth'],
+};
+
+function colonyHasWaterAccess(s: GameState): boolean {
+  for (const row of s.tiles) {
+    for (const tile of row) {
+      const terr = String(tile.terrain ?? '');
+      if (terr === 'water' || terr === 'river' || terr === 'deep_water' || terr === 'shallow_water' || terr === 'marsh') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveUnlockedTransportTechs(s: GameState): Set<string> {
+  const unlocked = new Set<string>();
+  const rawUnlocked = s.research?.unlocked as Record<string, boolean> | undefined;
+  if (rawUnlocked) {
+    for (const [k, v] of Object.entries(rawUnlocked)) {
+      if (v) unlocked.add(k);
+    }
+    if (rawUnlocked.smithing || rawUnlocked.stonecutting || rawUnlocked.machining) {
+      unlocked.add('sailing_wagons');
+    }
+    if (rawUnlocked.starship || rawUnlocked.fabrication) {
+      unlocked.add('transport_pods');
+    }
+  }
+  return unlocked;
+}
+
+function buildProactiveDirectorSnapshot(
+  s: GameState,
+  w31: Wave31ColonyRuntimeState,
+): ProactiveCivDirectorSnapshot {
+  const crew = s.pawns.filter(local);
+  const seed = Math.max(1, Math.trunc((s as GameState & { seed?: number }).seed ?? s.day * 131 + crew.length * 17));
+  const counts = getColonyIndex(s).structureCounts;
+  const stoneWalls = counts.stone_wall ?? 0;
+  const hasElectric = Boolean(s.research?.unlocked?.electricity);
+  const architectureTier: 1 | 2 | 3 = hasElectric && stoneWalls >= 20 ? 3 : stoneWalls >= 8 || s.day >= 12 ? 2 : 1;
+  const mealsAvail = Math.max(0, s.resources.meal) + Math.floor(Math.max(0, s.resources.raw_food) / 2);
+  const foodDays = crew.length > 0 ? mealsAvail / Math.max(1, crew.length * 2) : 0;
+  const activeHomeRaid = getActiveRaidAttackers(s).length > 0;
+
+  const colonists: ProactiveColonistSnapshot[] = crew.map((p, idx) => ({
+    id: p.id,
+    name: p.name,
+    role: p.roles.doctor ? 'doctor' : p.roles.builder ? 'builder' : 'colonist',
+    alive: !p.dead,
+    hpPct: p.maxHp > 0 ? Math.round((p.hp / p.maxHp) * 100) : 100,
+    armed: Boolean(p.weapon && p.weapon !== 'fists'),
+    combatSkill: Math.max(p.skills.shooting ?? 0, p.skills.melee ?? 0),
+    socialSkill: p.skills.intellectual ?? 4,
+    isMayor: idx === 0,
+    isDoctor: Boolean(p.roles.doctor),
+  }));
+
+  const armedGuards = colonists.filter(c => c.armed);
+  const avgGuardHpPct =
+    armedGuards.length > 0
+      ? Math.round(armedGuards.reduce((sum, g) => sum + g.hpPct, 0) / armedGuards.length)
+      : 0;
+
+  const neighbors: WorldNeighborSnapshot[] = (s.factions ?? []).map((f, idx) => {
+    const standing = Math.max(-100, Math.min(100, Math.round(f.goodwill ?? 0)));
+    const archetype: WorldNeighborSnapshot['archetype'] =
+      f.kind === 'pirate'
+        ? 'outlaw_syndicate'
+        : f.kind === 'mech'
+          ? 'spacer_enclave'
+          : idx % 2 === 0
+            ? 'feudal_kingdom'
+            : 'viking_clan';
+    return {
+      id: f.id,
+      name: f.name,
+      settlementId: `set-${f.id}`,
+      settlementName: `${f.name} Hold`,
+      archetype,
+      standing,
+      treatyStatus:
+        standing >= 60 ? 'allied' : standing >= 20 ? 'trade_pact' : standing <= -45 ? 'at_war' : 'neutral',
+      distanceTiles: 8 + (idx % 4) * 4,
+      defenseRating: Math.max(10, Math.min(95, Math.round(f.strength ?? 35))),
+      wealthTier: standing >= 30 ? 3 : 2,
+      hasWaterAccess: colonyHasWaterAccess(s),
+      recentRaidCount: f.kind === 'pirate' ? 2 : 0,
+      goodsSold: ['medicine', 'component', 'silver'],
+      goodsDemanded: ['steel', 'cloth', 'ale', 'wood'],
+    };
+  });
+
+  const unclaimedRegions: UnclaimedWorldRegionSnapshot[] =
+    s.day >= 20
+      ? [
+          {
+            regionId: `frontier-vale-${seed % 997}`,
+            regionName: 'Greenwater Vale',
+            x: 12,
+            y: 8,
+            terrain: 'river',
+            fertilityScore: 84,
+            resourceScore: 76,
+            distanceTiles: 10,
+            ownerFactionId: null,
+            specialtyResource: 'steel',
+            hazardRiskPct: 14,
+          },
+        ]
+      : [];
+
+  return {
+    day: Math.max(1, s.day),
+    hour: s.hour,
+    seed,
+    colonyName: s.colonyName,
+    population: crew.length,
+    architectureTier,
+    foodDays,
+    activeHomeRaid,
+    mayorId: crew[0]?.id ?? null,
+    mayorName: crew[0]?.name ?? null,
+    legitimacy: w31.government.publicLegitimacy,
+    coupDrift: w31.government.dictatorshipDrift,
+    existingLandmarks: w31.mayorPets.builtLandmarks,
+    pendingLandmarks: w31.mayorPets.pendingLandmarks,
+    resources: {
+      wood: s.resources.wood,
+      stone: s.resources.stone,
+      steel: s.resources.steel,
+      component: s.resources.component ?? 0,
+      silver: s.resources.silver,
+      raw_food: s.resources.raw_food,
+      meal: s.resources.meal,
+      medicine: s.resources.medicine,
+      chemfuel: s.resources.chemfuel ?? 0,
+    },
+    colonists,
+    military: {
+      armedGuards: armedGuards.length,
+      avgGuardHpPct,
+    },
+    pets: w31.mayorPets.pets,
+    neighbors,
+    unclaimedRegions,
+    daughterColonies: w31.mayorPets.daughterColonies,
+    hasRiverPort: colonyHasWaterAccess(s),
+    hasHorses: countTamedHorses(w31.horses) > 0,
+    hasSteamRover: w31.fleet.vehicles.some(v => v.modeId === 'steam_rover'),
+  };
+}
 
 const DISTRICT_STRUCTURES: Record<Exclude<DistrictFocus, 'balanced'>, ReadonlySet<StructureType>> = {
   production_hall: new Set<StructureType>([
@@ -2061,6 +2441,12 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastSmeltSlagOutcome ? { lastSmeltSlagOutcome: d.lastSmeltSlagOutcome } : {}),
     ...(d.lastRefuelOutcome ? { lastRefuelOutcome: d.lastRefuelOutcome } : {}),
     ...(d.lastLoadShedOutcome ? { lastLoadShedOutcome: d.lastLoadShedOutcome } : {}),
+    ...(d.lastHorseTameOutcome ? { lastHorseTameOutcome: d.lastHorseTameOutcome } : {}),
+    ...(d.lastTransportOutcome ? { lastTransportOutcome: d.lastTransportOutcome } : {}),
+    ...(d.lastInnovationOutcome ? { lastInnovationOutcome: d.lastInnovationOutcome } : {}),
+    ...(d.lastPetOutcome ? { lastPetOutcome: d.lastPetOutcome } : {}),
+    ...(d.lastProactiveOutcome ? { lastProactiveOutcome: d.lastProactiveOutcome } : {}),
+    ...(d.lastRegimeDecreeOutcome ? { lastRegimeDecreeOutcome: d.lastRegimeDecreeOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2127,6 +2513,12 @@ export interface CivDirectiveOutcome {
   slagSmelted?: number;
   generatorRefueled?: string;
   loadShedToggled?: boolean;
+  horseTamed?: string;
+  transportBuilt?: string;
+  innovationCommissioned?: string;
+  petAdopted?: string;
+  proactiveLaunched?: string;
+  regimeDecreeEnacted?: string;
 }
 
 function applyCallAlliesDirective(
@@ -3748,6 +4140,504 @@ export function applyCivDirectives(
     }
   }
 
+  let horseTamed: string | undefined;
+  let transportBuilt: string | undefined;
+  let innovationCommissioned: string | undefined;
+  let petAdopted: string | undefined;
+  let proactiveLaunched: string | undefined;
+  let regimeDecreeEnacted: string | undefined;
+
+  const wave31Crew = s.pawns.filter(local);
+  const wave31Leader = wave31Crew[0];
+  const wave31Seed = Math.max(
+    1,
+    Math.trunc(((s as GameState & { seed?: number }).seed ?? 1337) + s.day * 97 + s.living.serial * 13),
+  );
+  const emitLeaderOrder = (planKey: string, title: string, bubbleText: string, chronicleText: string) => {
+    if (!wave31Leader || !s.living) return;
+    const cleanBubble = sanitizeSpeechBubbleText(stripInternalIds(bubbleText, s), 72, meta?.secrets);
+    if (cleanBubble && !leaderSpeech) {
+      wave31Leader.speechBubble = {
+        from: s.gameTime,
+        icon: '👑',
+        text: cleanBubble,
+        until: s.gameTime + 5.5,
+      };
+    }
+    emitLiving(s, {
+      kind: 'fact',
+      actor: wave31Leader.id,
+      action: 'council_speech',
+      plan: `${planKey}-${grant}-${s.living.serial}`,
+      text: sanitizeCouncilText(chronicleText, 160, meta?.secrets),
+      x: wave31Leader.x,
+      y: wave31Leader.y,
+    });
+    announce(s, {
+      actor: wave31Leader,
+      category: 'house',
+      title,
+      text: sanitizeCouncilText(chronicleText, 160, meta?.secrets),
+      plan: `${planKey}_${s.day}_${s.living.serial}`,
+    });
+  };
+
+  // Wave 31A: Leader-only tame_horse directive (real Raw Food cost, herd cap enforced, zero freebies).
+  if (directives.tame_horse !== undefined && directives.tame_horse !== false) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot tame horses while an event or raid negotiation is pending.');
+    } else {
+      const requestedCoat =
+        isPlainObject(directives.tame_horse) &&
+        typeof directives.tame_horse.coat === 'string' &&
+        (VALID_HORSE_COATS as readonly string[]).includes(directives.tame_horse.coat)
+          ? (directives.tame_horse.coat as HorseCoat)
+          : undefined;
+      const w31 = ensureWave31AdviserState(s);
+      if (countTamedHorses(w31.horses) >= MAX_HORSE_HERD_CAP) {
+        rejected.push(`Horse herd cap reached (${MAX_HORSE_HERD_CAP} tamed horses).`);
+      } else {
+        let target = w31.horses.find(
+          h => !h.tamed && h.health > 0 && (!requestedCoat || h.coat === requestedCoat),
+        );
+        if (!target) {
+          target = w31.horses.find(h => !h.tamed && h.health > 0);
+        }
+        if (!target && w31.horses.length < MAX_WILD_HERD_SIZE) {
+          const spawned = spawnWildHorses(wave31Seed, Math.min(2, MAX_WILD_HERD_SIZE - w31.horses.length));
+          w31.horses.push(...spawned);
+          target =
+            w31.horses.find(h => !h.tamed && h.health > 0 && (!requestedCoat || h.coat === requestedCoat)) ??
+            w31.horses.find(h => !h.tamed && h.health > 0);
+        }
+        if (!target) {
+          rejected.push('No untamed healthy wild horses available to tame.');
+        } else {
+          const bestSkill = wave31Crew.reduce(
+            (mx, p) => Math.max(mx, p.skills.growing ?? 4),
+            4,
+          );
+          const res = attemptTameHorseFromResources(target, bestSkill, s.resources, wave31Seed);
+          if (res.ok) {
+            const label = res.newlyTamed
+              ? `Tamed ${target.name} (${HORSE_TAME_RAW_FOOD_COST} Raw Food)`
+              : `Trained ${target.name} to ${res.tameProgress}% (${HORSE_TAME_RAW_FOOD_COST} Raw Food)`;
+            horseTamed = label;
+            next.lastHorseTameOutcome = label;
+            applied.push(`Horse Taming: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              'council-tame-horse',
+              res.newlyTamed ? 'Leader Herd Order: Horse Tamed' : 'Leader Herd Order: Horse Training',
+              res.newlyTamed
+                ? `${target.name} joins our colony herd!`
+                : `Feeding ${target.name} (${res.tameProgress}% tamed).`,
+              res.chronicleLine,
+            );
+          } else {
+            rejected.push(res.chronicleLine);
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 31B: Leader-only build_transport directive (real Wood/Steel/Silver/Component costs, tech & water/horse gates).
+  if (directives.build_transport !== undefined) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot build transport while an event or raid negotiation is pending.');
+    } else {
+      const modeRaw =
+        typeof directives.build_transport === 'string'
+          ? directives.build_transport
+          : isPlainObject(directives.build_transport) && typeof directives.build_transport.mode === 'string'
+            ? directives.build_transport.mode
+            : '';
+      if (!isTransportModeId(modeRaw)) {
+        rejected.push('Invalid build_transport mode rejected.');
+      } else {
+        const w31 = ensureWave31AdviserState(s);
+        const res = buildTransportVehicle(
+          w31.fleet,
+          s.resources,
+          resolveUnlockedTransportTechs(s),
+          modeRaw,
+          {
+            hasRiverAccess: colonyHasWaterAccess(s),
+            tamedHorsesCount: countTamedHorses(w31.horses),
+            currentDay: s.day,
+          },
+        );
+        if (res.ok && res.vehicle) {
+          const spec = TRANSPORT_CATALOG[modeRaw];
+          const label = `Built ${spec.name} (${res.vehicle.id})`;
+          transportBuilt = label;
+          next.lastTransportOutcome = label;
+          applied.push(`Transport Fleet: ${label}`);
+          changed = true;
+          emitLeaderOrder(
+            `council-build-transport-${modeRaw}`,
+            `Leader Fleet Order: ${spec.name}`,
+            `Commissioned a new ${spec.shortName} for frontier runs!`,
+            res.chronicleLine,
+          );
+        } else {
+          rejected.push(res.chronicleLine);
+        }
+      }
+    }
+  }
+
+  // Wave 31C: Leader-only commission_innovation directive (AI Innovation Lab experiment or Knowledge Book transcription).
+  if (directives.commission_innovation !== undefined) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot commission innovation while an event or raid negotiation is pending.');
+    } else {
+      const actionRaw =
+        typeof directives.commission_innovation === 'string'
+          ? directives.commission_innovation
+          : isPlainObject(directives.commission_innovation) &&
+              typeof directives.commission_innovation.action === 'string'
+            ? directives.commission_innovation.action
+            : '';
+      const requestedBookId =
+        isPlainObject(directives.commission_innovation) &&
+        typeof directives.commission_innovation.bookId === 'string'
+          ? directives.commission_innovation.bookId.trim()
+          : undefined;
+      if (!(VALID_INNOVATION_ACTIONS as readonly string[]).includes(actionRaw)) {
+        rejected.push('Invalid commission_innovation action rejected.');
+      } else {
+        const w31 = ensureWave31AdviserState(s);
+        if (actionRaw === 'transcribe_book') {
+          const targetBook =
+            (requestedBookId
+              ? w31.norland.books.find(b => b.id === requestedBookId && b.masteredByPawnIds.length > 0)
+              : undefined) ?? w31.norland.books.find(b => b.masteredByPawnIds.length > 0);
+          if (!targetBook) {
+            rejected.push('No mastered Knowledge Book available to transcribe.');
+          } else {
+            const scholarId = targetBook.masteredByPawnIds[0];
+            const res = transcribeKnowledgeBook(
+              targetBook,
+              scholarId,
+              LEADER_BOOK_TRANSCRIBE_WOOD_COST,
+              s.resources,
+              LEADER_BOOK_TRANSCRIBE_SILVER_COST,
+            );
+            if (res.ok) {
+              const label = `Transcribed "${targetBook.title}" (copies: ${res.copies})`;
+              innovationCommissioned = label;
+              next.lastInnovationOutcome = label;
+              applied.push(`Innovation & Books: ${label}`);
+              changed = true;
+              emitLeaderOrder(
+                'council-transcribe-book',
+                'Leader Scriptorium Order: Book Transcribed',
+                `Secured a fresh copy of ${targetBook.title}!`,
+                res.chronicleLine,
+              );
+            } else {
+              rejected.push(res.chronicleLine);
+            }
+          }
+        } else {
+          if (w31.norland.activeExperiments.length >= 2) {
+            rejected.push('Innovation Lab already has 2 active experiments underway.');
+          } else {
+            const snap: ColonyInnovationSnapshot = {
+              day: Math.max(1, s.day),
+              biome: s.biome,
+              season: s.season,
+              population: wave31Crew.length,
+              steel: s.resources.steel,
+              wood: s.resources.wood,
+              silver: s.resources.silver,
+              component: s.resources.component ?? 0,
+              activeExperimentIds: w31.norland.activeExperiments.map(e => e.id),
+              completedExperimentIds: w31.norland.completedExperimentIds,
+              colonistNames: wave31Crew.map(p => p.name),
+            };
+            const proposal = proposeCreativeColonyExperiment(snap, wave31Seed);
+            const funded = fundColonyExperiment(proposal, s.resources);
+            if (funded.ok) {
+              w31.norland.activeExperiments.push(proposal);
+              const label = `Funded "${proposal.title}" (${proposal.domain})`;
+              innovationCommissioned = label;
+              next.lastInnovationOutcome = label;
+              applied.push(`Innovation Lab: ${label}`);
+              changed = true;
+              emitLeaderOrder(
+                `council-experiment-${proposal.id}`,
+                `Leader Innovation Order: ${proposal.title}`,
+                `Funding ${proposal.title} at our workshop!`,
+                `Commissioned colony innovation experiment "${proposal.title}" (${proposal.requiredDays}d).`,
+              );
+            } else {
+              rejected.push(`Insufficient resources to fund "${proposal.title}" (${funded.missing.join(', ')}).`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 31D: Leader-only adopt_pet directive (paid Raw Food cost, 8-pet cap, zero freebies).
+  if (directives.adopt_pet !== undefined) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot adopt a companion pet while an event or raid negotiation is pending.');
+    } else {
+      const speciesRaw =
+        typeof directives.adopt_pet === 'string'
+          ? directives.adopt_pet
+          : isPlainObject(directives.adopt_pet) && typeof directives.adopt_pet.species === 'string'
+            ? directives.adopt_pet.species
+            : '';
+      if (!(VALID_PET_SPECIES as readonly string[]).includes(speciesRaw)) {
+        rejected.push('Invalid adopt_pet species rejected.');
+      } else {
+        const species = speciesRaw as PetSpeciesId;
+        const w31 = ensureWave31AdviserState(s);
+        const livingPets = w31.mayorPets.pets.filter(p => p.alive).length;
+        if (livingPets >= MAX_COMPANION_PETS) {
+          rejected.push(`Colony companion cap reached (${MAX_COMPANION_PETS} living pets).`);
+        } else {
+          const customName =
+            isPlainObject(directives.adopt_pet) && typeof directives.adopt_pet.name === 'string'
+              ? sanitizeCouncilText(directives.adopt_pet.name, 20, meta?.secrets)
+              : '';
+          const pool = PET_DEFAULT_NAMES[species];
+          const petName = customName || pool[w31.mayorPets.pets.length % pool.length] || PET_SPECIES_SPECS[species].name;
+          const bondedMasterIds = new Set(
+            w31.mayorPets.pets.filter(p => p.alive && p.bondedMasterId).map(p => p.bondedMasterId!),
+          );
+          const master = wave31Crew.find(p => !bondedMasterIds.has(p.id)) ?? wave31Leader;
+          const res = adoptCompanionPet(
+            w31.mayorPets.pets,
+            {
+              name: petName,
+              species,
+              bondedMasterId: master?.id ?? null,
+              bondedMasterName: master?.name ?? null,
+              day: Math.max(1, s.day),
+              seed: wave31Seed,
+            },
+            s.resources,
+          );
+          if (res.ok && res.pet && res.remainingResources) {
+            if (typeof res.remainingResources.raw_food === 'number') {
+              s.resources.raw_food = res.remainingResources.raw_food;
+            }
+            w31.mayorPets.pets = res.pets;
+            const spec = PET_SPECIES_SPECS[species];
+            const label = `Adopted ${res.pet.name} (${spec.name}, ${PET_ADOPTION_RAW_FOOD_COST} Raw Food)`;
+            petAdopted = label;
+            next.lastPetOutcome = label;
+            applied.push(`Companion Pet: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-adopt-pet-${species}`,
+              `Leader Companion Order: ${res.pet.name} Adopted`,
+              `Welcome ${res.pet.name} the ${spec.name} to the settlement!`,
+              res.reason,
+            );
+          } else {
+            rejected.push(res.reason);
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 31E: Leader-only launch_proactive_initiative directive (Trade Caravan / Diplomacy / Offensive Raid / Daughter Colony).
+  if (directives.launch_proactive_initiative !== undefined) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot launch a proactive initiative while an event or raid negotiation is pending.');
+    } else {
+      const kindRaw =
+        typeof directives.launch_proactive_initiative === 'string'
+          ? directives.launch_proactive_initiative
+          : isPlainObject(directives.launch_proactive_initiative) &&
+              typeof directives.launch_proactive_initiative.kind === 'string'
+            ? directives.launch_proactive_initiative.kind
+            : '';
+      if (!(VALID_PROACTIVE_INITIATIVE_KINDS as readonly string[]).includes(kindRaw)) {
+        rejected.push('Invalid launch_proactive_initiative kind rejected.');
+      } else {
+        const w31 = ensureWave31AdviserState(s);
+        const snap = buildProactiveDirectorSnapshot(s, w31);
+        const evalRes = evaluateProactiveCivilizationInitiatives(snap);
+        const chosen =
+          kindRaw === 'auto'
+            ? evalRes.topInitiative
+            : evalRes.initiatives.find(init => init.kind === kindRaw) ?? null;
+        if (!chosen) {
+          const blockedMatch = evalRes.blockedInitiatives.find(b => kindRaw === 'auto' || b.kind === kindRaw);
+          rejected.push(
+            blockedMatch
+              ? `Safety gate held ${blockedMatch.title}: ${blockedMatch.blockedReason}`
+              : `No eligible proactive initiative (${kindRaw}) met safety and resource thresholds.`,
+          );
+        } else {
+          const exec = executeProactiveCivilizationInitiative(w31.mayorPets, chosen, s.resources, Math.max(1, s.day));
+          if (exec.ok) {
+            const rem = exec.remainingResources;
+            if (typeof rem.wood === 'number') s.resources.wood = rem.wood;
+            if (typeof rem.stone === 'number') s.resources.stone = rem.stone;
+            if (typeof rem.steel === 'number') s.resources.steel = rem.steel;
+            if (typeof rem.silver === 'number') s.resources.silver = rem.silver;
+            if (typeof rem.meal === 'number') s.resources.meal = rem.meal;
+            if (typeof rem.medicine === 'number') s.resources.medicine = rem.medicine;
+            if (typeof rem.component === 'number') s.resources.component = rem.component;
+            if (typeof rem.chemfuel === 'number') s.resources.chemfuel = rem.chemfuel;
+            w31.mayorPets = exec.state;
+            const label = `${chosen.title} (${chosen.kind})`;
+            proactiveLaunched = label;
+            next.lastProactiveOutcome = label;
+            applied.push(`Proactive Initiative: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-proactive-${chosen.kind}`,
+              `Leader Expedition Order: ${chosen.title}`,
+              `Launching ${chosen.title}!`,
+              exec.reason,
+            );
+          } else {
+            rejected.push(exec.reason);
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 31F: Leader-only enact_regime_decree directive (hold council, stabilize regime, emergency powers).
+  if (directives.enact_regime_decree !== undefined) {
+    if (s.gameOver || s.victory || s.pendingEvent || s.pendingRaidNegotiation) {
+      rejected.push('Cannot enact regime decree while an event or raid negotiation is pending.');
+    } else {
+      const actionRaw =
+        typeof directives.enact_regime_decree === 'string'
+          ? directives.enact_regime_decree
+          : isPlainObject(directives.enact_regime_decree) &&
+              typeof directives.enact_regime_decree.action === 'string'
+            ? directives.enact_regime_decree.action
+            : '';
+      const topicRaw =
+        isPlainObject(directives.enact_regime_decree) &&
+        typeof directives.enact_regime_decree.topic === 'string' &&
+        VALID_COUNCIL_TOPICS.includes(directives.enact_regime_decree.topic)
+          ? (directives.enact_regime_decree.topic as CouncilAgendaTopic)
+          : 'civil_order';
+      if (!(VALID_REGIME_DECREE_ACTIONS as readonly string[]).includes(actionRaw)) {
+        rejected.push('Invalid enact_regime_decree action rejected.');
+      } else {
+        const w31 = ensureWave31AdviserState(s);
+        const politicians: PoliticianSnapshot[] = wave31Crew.map((p, idx) => ({
+          id: p.id,
+          name: p.name,
+          ambition: 40 + (idx % 3) * 10,
+          loyalty: 70,
+          charisma: p.skills.intellectual ?? 6,
+          isRuler: idx === 0,
+          dead: Boolean(p.dead),
+        }));
+        if (actionRaw === 'hold_council') {
+          const members: CouncilMemberInput[] = wave31Crew.map((p, idx) => ({
+            id: p.id,
+            name: p.name,
+            role: idx === 0 ? 'Mayor' : p.roles.doctor ? 'Doctor' : p.roles.builder ? 'Builder' : 'Councillor',
+            isMayor: idx === 0,
+            alive: !p.dead,
+            loyalty: 72,
+          }));
+          const hasHall = w31.mayorPets.builtLandmarks.includes('council_hall');
+          const res = holdCouncilHallMeeting(members, hasHall, topicRaw, Math.max(1, s.day), {
+            seed: wave31Seed,
+            hour: s.hour,
+            currentLegitimacy: w31.government.publicLegitimacy,
+            currentCoupDrift: w31.government.dictatorshipDrift,
+            colonyName: s.colonyName,
+          });
+          if (res.ok) {
+            w31.government.publicLegitimacy = res.legitimacyAfter;
+            w31.government.dictatorshipDrift = res.coupDriftAfter;
+            if (w31.government.civilWar && !w31.government.civilWar.resolved) {
+              w31.government.civilWar.tension = Math.max(
+                0,
+                w31.government.civilWar.tension - Math.abs(res.civilWarRiskDelta),
+              );
+            }
+            const label = `Council held (${res.agendaLabel}; leg ${res.legitimacyAfter}%, drift ${res.coupDriftAfter}%)`;
+            regimeDecreeEnacted = label;
+            next.lastRegimeDecreeOutcome = label;
+            applied.push(`Regime Council: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              'council-regime-meeting',
+              `Leader Civic Order: ${res.agendaLabel}`,
+              `Town Council adjourned with ${res.legitimacyAfter}% legitimacy!`,
+              res.chronicleLine || res.resolutionSummary,
+            );
+          } else {
+            rejected.push(res.reason);
+          }
+        } else if (actionRaw === 'stabilize_regime') {
+          const minMeals = crewCount * 2 + LEADER_STABILIZE_REGIME_MEAL_COST;
+          if (s.resources.silver < LEADER_STABILIZE_REGIME_SILVER_COST || s.resources.meal < minMeals) {
+            rejected.push(
+              `Stabilize regime requires ${LEADER_STABILIZE_REGIME_SILVER_COST} Silver and ${LEADER_STABILIZE_REGIME_MEAL_COST} surplus Meals above 2/crew.`,
+            );
+          } else {
+            s.resources.silver -= LEADER_STABILIZE_REGIME_SILVER_COST;
+            s.resources.meal -= LEADER_STABILIZE_REGIME_MEAL_COST;
+            w31.government.publicLegitimacy = Math.min(100, w31.government.publicLegitimacy + 6);
+            w31.government.dictatorshipDrift = Math.max(0, w31.government.dictatorshipDrift - 8);
+            if (w31.government.civilWar && !w31.government.civilWar.resolved) {
+              w31.government.civilWar.tension = Math.max(0, w31.government.civilWar.tension - 10);
+            }
+            const label = `Stabilized regime (-${LEADER_STABILIZE_REGIME_SILVER_COST} Silver, -${LEADER_STABILIZE_REGIME_MEAL_COST} Meals; leg ${w31.government.publicLegitimacy}%)`;
+            regimeDecreeEnacted = label;
+            next.lastRegimeDecreeOutcome = label;
+            applied.push(`Regime Decree: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              'council-regime-stabilize',
+              'Leader Civic Order: Civic Reconciliation Decree',
+              `Reconciliation decree raised legitimacy to ${w31.government.publicLegitimacy}%!`,
+              `Leader funded civic reconciliation (${LEADER_STABILIZE_REGIME_SILVER_COST} Silver, ${LEADER_STABILIZE_REGIME_MEAL_COST} Meals), easing political tension.`,
+            );
+          }
+        } else {
+          const isRevoke = actionRaw === 'revoke_emergency';
+          const stepRes = stepPoliticalRegime({
+            government: w31.government,
+            politicians,
+            day: Math.max(1, s.day),
+            hour: s.hour,
+            crisisActive: !isRevoke,
+            activateEmergencyPowers: !isRevoke,
+            revokeEmergencyPowers: isRevoke,
+            seed: wave31Seed,
+          });
+          w31.government = stepRes.government;
+          const label = isRevoke
+            ? `Revoked emergency powers (leg ${w31.government.publicLegitimacy}%, drift ${w31.government.dictatorshipDrift}%)`
+            : `Activated emergency powers (regime ${w31.government.regime}, drift ${w31.government.dictatorshipDrift}%)`;
+          regimeDecreeEnacted = label;
+          next.lastRegimeDecreeOutcome = label;
+          applied.push(`Regime Decree: ${label}`);
+          changed = true;
+          emitLeaderOrder(
+            `council-regime-${actionRaw}`,
+            isRevoke ? 'Leader Civic Order: Emergency Powers Revoked' : 'Leader Civic Order: Emergency Powers Active',
+            isRevoke ? 'Emergency powers lifted; civil charter restored.' : 'Emergency powers invoked to hold order.',
+            label,
+          );
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -3776,6 +4666,12 @@ export function applyCivDirectives(
     ...(slagSmelted ? { slagSmelted } : {}),
     ...(generatorRefueled ? { generatorRefueled } : {}),
     ...(loadShedToggled !== undefined ? { loadShedToggled } : {}),
+    ...(horseTamed ? { horseTamed } : {}),
+    ...(transportBuilt ? { transportBuilt } : {}),
+    ...(innovationCommissioned ? { innovationCommissioned } : {}),
+    ...(petAdopted ? { petAdopted } : {}),
+    ...(proactiveLaunched ? { proactiveLaunched } : {}),
+    ...(regimeDecreeEnacted ? { regimeDecreeEnacted } : {}),
   };
 }
 
@@ -4394,6 +5290,69 @@ export function adviserContext(s: GameState): CivilizationContext {
     ? bounded(Math.max(0, powerBreakdown.geysersTotal - powerBreakdown.geysersTapped), 9, 0)
     : 0;
 
+  // 12. Wave 31 Live Transport, Norland Court/Books, Regimes & Pets/Proactive Drive Telemetry (strictly read-only, zero PII, zero mutations)
+  const w31 = peekWave31AdviserState(s);
+  let frontierTransport: CivFrontierTransportSnapshot | undefined;
+  let norlandCourt: CivNorlandCourtSnapshot | undefined;
+  let regime: CivRegimeSnapshot | undefined;
+  let petsAndDrive: CivPetsAndDriveSnapshot | undefined;
+  if (w31) {
+    const tamedHorses = bounded(countTamedHorses(w31.horses), 99, 0);
+    const wildHorses = bounded(w31.horses.filter(h => !h.tamed && h.health > 0).length, 99, 0);
+    const vehicles = bounded(w31.fleet.vehicles.length, 99, 0);
+    const inTransit = bounded(w31.fleet.vehicles.filter(v => Boolean(v.inTransit)).length, 99, 0);
+    if (tamedHorses > 0 || wildHorses > 0 || vehicles > 0 || inTransit > 0) {
+      frontierTransport = { tamedHorses, wildHorses, vehicles, inTransit };
+    }
+
+    const booksCount = bounded(
+      w31.norland.books.reduce((sum, b) => sum + Math.max(0, Math.floor(b.copies)), 0),
+      99,
+      0,
+    );
+    const activeExp = bounded(w31.norland.activeExperiments.length, 9, 0);
+    const doneExp = bounded(w31.norland.completedExperimentIds.length, 99, 0);
+    const schemers = bounded(
+      w31.norland.nobles.filter(n => n.loyalty <= SCHEMER_MAX_LOYALTY && n.ambition >= SCHEMER_MIN_AMBITION).length,
+      99,
+      0,
+    );
+    if (booksCount > 0 || activeExp > 0 || doneExp > 0 || schemers > 0) {
+      norlandCourt = { books: booksCount, activeExp, doneExp, schemers };
+    }
+
+    const gov = w31.government;
+    const civilWarStage = gov.civilWar && !gov.civilWar.resolved ? bounded(gov.civilWar.stageNumber, 3, 0) : 0;
+    if (
+      gov.regime !== 'communal_collective' ||
+      gov.dictatorshipDrift > 0 ||
+      gov.emergencyPowersActive ||
+      civilWarStage > 0 ||
+      gov.publicLegitimacy !== 72
+    ) {
+      regime = {
+        type: gov.regime,
+        legitimacy: bounded(gov.publicLegitimacy, 100, 0),
+        drift: bounded(gov.dictatorshipDrift, 100, 0),
+        civilWarStage,
+      };
+    }
+
+    const livingPets = bounded(w31.mayorPets.pets.filter(p => p.alive).length, 99, 0);
+    const daughters = bounded(w31.mayorPets.daughterColonies.length, 9, 0);
+    const dispatches = bounded(w31.mayorPets.activeDispatches.length, 9, 0);
+    const proactiveEval = evaluateProactiveCivilizationInitiatives(buildProactiveDirectorSnapshot(s, w31));
+    const topInitKind = proactiveEval.topInitiative?.kind;
+    if (livingPets > 0 || daughters > 0 || dispatches > 0 || topInitKind) {
+      petsAndDrive = {
+        pets: livingPets,
+        daughters,
+        dispatches,
+        ...(topInitKind ? { topInitiative: topInitKind } : {}),
+      };
+    }
+  }
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -4449,6 +5408,10 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(powerNetW !== undefined ? { powerNetW } : {}),
     ...(generatorsDry > 0 ? { generatorsDry } : {}),
     ...(geysersUntapped > 0 ? { geysersUntapped } : {}),
+    ...(frontierTransport ? { frontierTransport } : {}),
+    ...(norlandCourt ? { norlandCourt } : {}),
+    ...(regime ? { regime } : {}),
+    ...(petsAndDrive ? { petsAndDrive } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -4487,7 +5450,11 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
   const budget =
     brief.civ.echo_cities.length > 0 ||
     brief.civ.market.readyContracts.length > 0 ||
-    Boolean(brief.civ.shipHull)
+    Boolean(brief.civ.shipHull) ||
+    Boolean(brief.civ.frontierTransport) ||
+    Boolean(brief.civ.norlandCourt) ||
+    Boolean(brief.civ.regime) ||
+    Boolean(brief.civ.petsAndDrive)
       ? 1650
       : 1600;
 
@@ -4880,6 +5847,46 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && Object.keys(brief.civ.depot).length > 0) {
       brief.civ.depot = {} as CivDepotSnapshot;
     }
+    if (JSON.stringify(brief).length > budget) {
+      const compactZero = <T extends object>(obj: T): T => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'number' && v === 0) continue;
+          out[k] = v;
+        }
+        return out as T;
+      };
+      if (brief.civ.frontierTransport) {
+        brief.civ.frontierTransport = compactZero(brief.civ.frontierTransport);
+      }
+      if (brief.civ.norlandCourt) {
+        brief.civ.norlandCourt = compactZero(brief.civ.norlandCourt);
+      }
+      if (brief.civ.regime) {
+        brief.civ.regime = compactZero(brief.civ.regime);
+      }
+      if (brief.civ.petsAndDrive) {
+        brief.civ.petsAndDrive = compactZero(brief.civ.petsAndDrive);
+      }
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 0) {
+      brief.civ.echo_cities = [];
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.market.readyContracts.length > 0) {
+      brief.civ.market = { ...brief.civ.market, readyContracts: [] };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.norlandCourt) {
+      delete brief.civ.norlandCourt;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.frontierTransport) {
+      delete brief.civ.frontierTransport;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.petsAndDrive) {
+      delete brief.civ.petsAndDrive;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.regime) {
+      delete brief.civ.regime;
+    }
   }
 
   return brief;
@@ -5117,6 +6124,55 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
       ? bounded(civ.geysersUntapped, 9, 0)
       : 0;
 
+  const rawTransport = civ.frontierTransport;
+  const safeFrontierTransport: CivFrontierTransportSnapshot | undefined = rawTransport
+    ? {
+        tamedHorses: bounded(rawTransport.tamedHorses ?? 0, 99, 0),
+        wildHorses: bounded(rawTransport.wildHorses ?? 0, 99, 0),
+        vehicles: bounded(rawTransport.vehicles ?? 0, 99, 0),
+        inTransit: bounded(rawTransport.inTransit ?? 0, 99, 0),
+      }
+    : undefined;
+
+  const rawCourt = civ.norlandCourt;
+  const safeNorlandCourt: CivNorlandCourtSnapshot | undefined = rawCourt
+    ? {
+        books: bounded(rawCourt.books ?? 0, 99, 0),
+        activeExp: bounded(rawCourt.activeExp ?? 0, 9, 0),
+        doneExp: bounded(rawCourt.doneExp ?? 0, 99, 0),
+        schemers: bounded(rawCourt.schemers ?? 0, 99, 0),
+      }
+    : undefined;
+
+  const rawRegime = civ.regime;
+  const safeRegime: CivRegimeSnapshot | undefined =
+    rawRegime &&
+    typeof rawRegime.type === 'string' &&
+    (GOVERNMENT_REGIME_IDS as readonly string[]).includes(rawRegime.type)
+      ? {
+          type: rawRegime.type as GovernmentRegimeId,
+          legitimacy: bounded(rawRegime.legitimacy ?? 72, 100, 0),
+          drift: bounded(rawRegime.drift ?? 0, 100, 0),
+          civilWarStage: bounded(rawRegime.civilWarStage ?? 0, 3, 0),
+        }
+      : undefined;
+
+  const rawPetsDrive = civ.petsAndDrive;
+  const safeTopInit =
+    rawPetsDrive?.topInitiative &&
+    (VALID_PROACTIVE_INITIATIVE_KINDS as readonly string[]).includes(rawPetsDrive.topInitiative) &&
+    (rawPetsDrive.topInitiative as string) !== 'auto'
+      ? (rawPetsDrive.topInitiative as ProactiveInitiativeKind)
+      : undefined;
+  const safePetsAndDrive: CivPetsAndDriveSnapshot | undefined = rawPetsDrive
+    ? {
+        pets: bounded(rawPetsDrive.pets ?? 0, 99, 0),
+        daughters: bounded(rawPetsDrive.daughters ?? 0, 9, 0),
+        dispatches: bounded(rawPetsDrive.dispatches ?? 0, 9, 0),
+        ...(safeTopInit ? { topInitiative: safeTopInit } : {}),
+      }
+    : undefined;
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -5226,6 +6282,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safePowerNetW !== undefined ? { powerNetW: safePowerNetW } : {}),
     ...(safeGeneratorsDry > 0 ? { generatorsDry: safeGeneratorsDry } : {}),
     ...(safeGeysersUntapped > 0 ? { geysersUntapped: safeGeysersUntapped } : {}),
+    ...(safeFrontierTransport ? { frontierTransport: safeFrontierTransport } : {}),
+    ...(safeNorlandCourt ? { norlandCourt: safeNorlandCourt } : {}),
+    ...(safeRegime ? { regime: safeRegime } : {}),
+    ...(safePetsAndDrive ? { petsAndDrive: safePetsAndDrive } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -5317,6 +6377,12 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'smelt_slag',
   'refuel_generators',
   'toggle_load_shed',
+  'tame_horse',
+  'build_transport',
+  'commission_innovation',
+  'adopt_pet',
+  'launch_proactive_initiative',
+  'enact_regime_decree',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -5634,6 +6700,135 @@ export function parseLeaderDirectives(
     hasAny = true;
   }
 
+  // Wave 31 strictly validated Leader-only directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.tame_horse !== undefined && parsed.tame_horse !== null) {
+    const th = parsed.tame_horse;
+    if (th === true) {
+      directives.tame_horse = true;
+      hasAny = true;
+    } else if (isPlainObject(th)) {
+      const thKeys = Object.keys(th);
+      const validKeysOnly = thKeys.every(k => k === 'coat');
+      if (validKeysOnly) {
+        if (th.coat === undefined) {
+          directives.tame_horse = {};
+          hasAny = true;
+        } else if (typeof th.coat === 'string' && (VALID_HORSE_COATS as readonly string[]).includes(th.coat)) {
+          directives.tame_horse = { coat: th.coat as HorseCoat };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.build_transport !== undefined && parsed.build_transport !== null) {
+    const bt = parsed.build_transport;
+    if (typeof bt === 'string' && isTransportModeId(bt)) {
+      directives.build_transport = bt;
+      hasAny = true;
+    } else if (isPlainObject(bt)) {
+      const btKeys = Object.keys(bt);
+      if (btKeys.every(k => k === 'mode') && typeof bt.mode === 'string' && isTransportModeId(bt.mode)) {
+        directives.build_transport = { mode: bt.mode };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.commission_innovation !== undefined && parsed.commission_innovation !== null) {
+    const ci = parsed.commission_innovation;
+    if (typeof ci === 'string' && (VALID_INNOVATION_ACTIONS as readonly string[]).includes(ci)) {
+      directives.commission_innovation = ci as InnovationCommissionAction;
+      hasAny = true;
+    } else if (isPlainObject(ci)) {
+      const ciKeys = Object.keys(ci);
+      const validKeysOnly = ciKeys.every(k => k === 'action' || k === 'bookId');
+      const validAction =
+        typeof ci.action === 'string' && (VALID_INNOVATION_ACTIONS as readonly string[]).includes(ci.action);
+      if (validKeysOnly && validAction) {
+        if (ci.bookId === undefined) {
+          directives.commission_innovation = { action: ci.action as InnovationCommissionAction };
+          hasAny = true;
+        } else if (
+          isSafeCouncilString(ci.bookId, 1, 64, secretToBlock) &&
+          CONTRACT_ID_RE.test(ci.bookId.trim()) &&
+          !ci.bookId.includes('..')
+        ) {
+          directives.commission_innovation = {
+            action: ci.action as InnovationCommissionAction,
+            bookId: ci.bookId.trim(),
+          };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.adopt_pet !== undefined && parsed.adopt_pet !== null) {
+    const ap = parsed.adopt_pet;
+    if (typeof ap === 'string' && (VALID_PET_SPECIES as readonly string[]).includes(ap)) {
+      directives.adopt_pet = ap as PetSpeciesId;
+      hasAny = true;
+    } else if (isPlainObject(ap)) {
+      const apKeys = Object.keys(ap);
+      const validKeysOnly = apKeys.every(k => k === 'species' || k === 'name');
+      const validSpecies =
+        typeof ap.species === 'string' && (VALID_PET_SPECIES as readonly string[]).includes(ap.species);
+      if (validKeysOnly && validSpecies) {
+        if (ap.name === undefined) {
+          directives.adopt_pet = { species: ap.species as PetSpeciesId };
+          hasAny = true;
+        } else if (isSafeCouncilString(ap.name, 1, 24, secretToBlock)) {
+          directives.adopt_pet = { species: ap.species as PetSpeciesId, name: ap.name.trim() };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.launch_proactive_initiative !== undefined && parsed.launch_proactive_initiative !== null) {
+    const lpi = parsed.launch_proactive_initiative;
+    if (typeof lpi === 'string' && (VALID_PROACTIVE_INITIATIVE_KINDS as readonly string[]).includes(lpi)) {
+      directives.launch_proactive_initiative = lpi as LeaderProactiveKind;
+      hasAny = true;
+    } else if (isPlainObject(lpi)) {
+      const lpiKeys = Object.keys(lpi);
+      if (
+        lpiKeys.every(k => k === 'kind') &&
+        typeof lpi.kind === 'string' &&
+        (VALID_PROACTIVE_INITIATIVE_KINDS as readonly string[]).includes(lpi.kind)
+      ) {
+        directives.launch_proactive_initiative = { kind: lpi.kind as LeaderProactiveKind };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.enact_regime_decree !== undefined && parsed.enact_regime_decree !== null) {
+    const erd = parsed.enact_regime_decree;
+    if (typeof erd === 'string' && (VALID_REGIME_DECREE_ACTIONS as readonly string[]).includes(erd)) {
+      directives.enact_regime_decree = erd as RegimeDecreeAction;
+      hasAny = true;
+    } else if (isPlainObject(erd)) {
+      const erdKeys = Object.keys(erd);
+      const validKeysOnly = erdKeys.every(k => k === 'action' || k === 'topic');
+      const validAction =
+        typeof erd.action === 'string' && (VALID_REGIME_DECREE_ACTIONS as readonly string[]).includes(erd.action);
+      if (validKeysOnly && validAction) {
+        if (erd.topic === undefined) {
+          directives.enact_regime_decree = { action: erd.action as RegimeDecreeAction };
+          hasAny = true;
+        } else if (typeof erd.topic === 'string' && VALID_COUNCIL_TOPICS.includes(erd.topic)) {
+          directives.enact_regime_decree = {
+            action: erd.action as RegimeDecreeAction,
+            topic: erd.topic as CouncilAgendaTopic,
+          };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -5791,6 +6986,12 @@ export async function requestCouncilAdvice(
     '"smelt_slag":true (only with powered Electric Smelter and stone>=34, wood>=35; spends 14 Stone, 4 Wood for +8 Steel), ' +
     '"refuel_generators":true (only when civ.generatorsDry>0 with safe wood>=55 or chemfuel>=4 reserves; refuels 1 dry fuel generator), ' +
     '"toggle_load_shed":true (flips an operational Power Switch to shed or restore non-essential industrial load), ' +
+    '"tame_horse":true (spends 4 real Raw Food to train/tame a wild horse up to herd cap 6), ' +
+    '"build_transport":"river_skiff|trade_barge|horse_wagon|steam_rover|transport_pod" (spends real Wood/Steel/Silver/Components; enforces tech, waterway, and tamed horse gates), ' +
+    '"commission_innovation":"experiment|transcribe_book" (funds an Innovation Lab experiment or transcribes a mastered Knowledge Book for real materials), ' +
+    '"adopt_pet":"tracker_dog|hauling_husky|guard_mastiff|hearth_cat" (spends 2 real Raw Food; max 8 living pets), ' +
+    '"launch_proactive_initiative":"proactive_trade|proactive_raid|proactive_colonize|proactive_civic|auto" (safety-gated real-cost expedition or daughter colony), ' +
+    '"enact_regime_decree":"hold_council|stabilize_regime|revoke_emergency|emergency_powers" (holds Town Council or eases political/religious tension), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

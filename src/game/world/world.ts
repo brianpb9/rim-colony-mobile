@@ -25,6 +25,65 @@ import { settleKitchen } from '../recipes';
 import { simulationId, simulationRandom } from '../simulation';
 import { setSpeechBubble } from '../social/social';
 import { sound } from '../sound';
+import {
+  createInitialThreatDirectorState,
+  generateThreatEncounterSpec,
+  getActiveDisasterModifiers,
+  getThreatDirectorSummary,
+  MAX_RECENT_CATEGORIES,
+  MAX_RECENT_DISASTERS,
+  NATURAL_DISASTER_CATALOG,
+  NATURAL_DISASTER_KINDS,
+  selectNextDynamicThreat,
+  stepActiveDisaster,
+  type ActiveDisaster,
+  type ActiveDisasterModifiers,
+  type DynamicThreatSelectionResult,
+  type GenerateEncounterOptions,
+  type NaturalDisasterKind,
+  type StepActiveDisasterResult,
+  type ThreatCategory,
+  type ThreatDirectorContext,
+  type ThreatDirectorState,
+  type ThreatDirectorSummary,
+  type ThreatEncounterSpec,
+  type ThreatNeighborContext,
+  type ThreatTechEra,
+} from '../systems/dynamicThreatDirector';
+import {
+  buildDefenseTrap,
+  buildDefenseTurret,
+  computeDirectionalCoverPct,
+  COVER_LOW_BARRICADE_PCT,
+  COVER_OPEN_GROUND_PCT,
+  COVER_WALL_CORNER_PEEK_PCT,
+  createInitialLayeredDefenseState,
+  DEFENSE_TURRET_CATALOG,
+  evaluateColonyDefenseArchitecture,
+  fireDefenseTurret,
+  stepLayeredDefenseEffects,
+  triggerDefenseTrap,
+  type BuildTrapResult,
+  type BuildTurretResult,
+  type ColonyDefenseArchitectureReport,
+  type DefenseCombatantLike,
+  type DefenseGridLike,
+  type DefenseResourcePool,
+  type DefenseTrapKind,
+  type DefenseTurretKind,
+  type DirectionalCoverResult,
+  type GridPoint,
+  type LayeredDefenseState,
+  type SpikeTrapMaterial,
+} from '../systems/layeredDefense';
+import {
+  drawCombatInjuryTicket,
+  evaluateCombatMoraleRout,
+  type CombatInjuryTicketDraw,
+  type CombatMoraleRoutResult,
+  type InjuryTicketKind,
+  type MeleeRoleWeapon,
+} from '../systems/norlandCourtCombat';
 import type {
   FactionId,
   FactionState,
@@ -321,30 +380,18 @@ function fireAlliedRangerWeapon(state: GameState, ranger: Pawn, target: Pawn): b
   const attackerArmor = computePawnCombatArmor(state, ranger);
 
   if (w.melee) {
-    const skillBonus =
-      (ranger.skills.melee - 5) * 0.025 + attackerArmor.combatAccuracyBonus * 0.5;
-    const hitChance = Math.min(
-      0.95,
-      Math.max(0.35, (w.accuracy + skillBonus) * impair.accuracyMult)
-    );
     sound.play('hit');
-    if (simulationRandom() <= hitChance) {
-      applyDamageToPawn(
-        state,
-        target,
-        w.damage,
-        ranger.weapon === 'knife',
-        ranger.weapon === 'knife' ? 'Blade laceration' : 'Blunt trauma',
-        ranger.id
-      );
-    } else {
+    const exchange = resolveLiveTacticalExchange(state, ranger, target);
+    if (!exchange.resolved) {
       addFloatingText(state, target.x, target.y - 0.4, 'Miss', '#94a3b8');
     }
     return true;
   }
 
   sound.play(ranger.weapon === 'charge_rifle' ? 'charge' : ranger.weapon === 'bow' ? 'bow' : 'shoot');
-  const cover = computeCoverBonus(state, target, ranger.x, ranger.y);
+  const legacyCover = computeCoverBonus(state, target, ranger.x, ranger.y);
+  const directionalCover = evaluateLiveDirectionalCover(state, target, ranger);
+  const cover = Math.max(legacyCover, directionalCover.coverFraction);
   const skillBonus =
     (ranger.skills.shooting - 5) * 0.025 + attackerArmor.combatAccuracyBonus;
   const baseAcc = w.accuracy + skillBonus - cover * 0.55 - dist * 0.015;
@@ -970,3 +1017,1137 @@ export function stepAlliedRangers(
 
   return { active, engaged, departing, exited };
 }
+
+// ============================================================================
+// Wave 31 Track 2 — Live RimWorld Dynamic Threat Director, Norland Tactical
+// Injury-Ticket Combat & Morale Routing, and Strong Layered Defense
+// ============================================================================
+
+export {
+  COVER_LOW_BARRICADE_PCT,
+  COVER_OPEN_GROUND_PCT,
+  COVER_WALL_CORNER_PEEK_PCT,
+  NATURAL_DISASTER_CATALOG,
+  NATURAL_DISASTER_KINDS,
+};
+
+export type {
+  ActiveDisaster,
+  ActiveDisasterModifiers,
+  BuildTrapResult,
+  BuildTurretResult,
+  ColonyDefenseArchitectureReport,
+  CombatInjuryTicketDraw,
+  CombatMoraleRoutResult,
+  DefenseTrapKind,
+  DefenseTurretKind,
+  DirectionalCoverResult,
+  InjuryTicketKind,
+  LayeredDefenseState,
+  MeleeRoleWeapon,
+  NaturalDisasterKind,
+  SpikeTrapMaterial,
+  StepActiveDisasterResult,
+  ThreatCategory,
+  ThreatDirectorContext,
+  ThreatDirectorState,
+  ThreatDirectorSummary,
+  ThreatEncounterSpec,
+  ThreatTechEra,
+};
+
+type Wave31AugmentedState = GameState & {
+  liveThreatDirector?: ThreatDirectorState;
+  layeredDefense?: LayeredDefenseState;
+  liveCombatSerial?: number;
+};
+
+export interface RollLiveColonyThreatOptions extends GenerateEncounterOptions {
+  /** Optional explicit context overrides (e.g. for scenario simulation or biome/era testing). */
+  contextOverrides?: Partial<ThreatDirectorContext>;
+  /** Optional forced threat category (still deterministically updates director state). */
+  forcedCategory?: ThreatCategory;
+  /** Optional deterministic seed offset. */
+  seedOffset?: number;
+  /** Record a clean English alert in `state.alerts` / `state.eventHistory` (default true). */
+  recordAlert?: boolean;
+}
+
+export interface LiveColonyThreatRoll extends DynamicThreatSelectionResult {
+  context: ThreatDirectorContext;
+  disasterModifiers: ActiveDisasterModifiers;
+}
+
+export interface LiveTacticalExchangeOptions {
+  /** Override attacker Norland melee role weapon (spear/mace/battle_axe/sword). */
+  attackerWeapon?: MeleeRoleWeapon;
+  /** Optional defender melee weapon (sword grants +22% parry deflection). */
+  defenderWeapon?: MeleeRoleWeapon;
+  /** Override defender armor percentage [0..100]. */
+  defenderArmorPctOverride?: number;
+  /** Override defender shield presence. */
+  hasShield?: boolean;
+  /** Override defender commander-alive status for morale routing. */
+  commanderAlive?: boolean;
+  /** Override defender pain level [0..100] before ticket pain delta. */
+  painLevelOverride?: number;
+  /** Override defender mood score [0..100]. */
+  moodScoreOverride?: number;
+  /** Optional deterministic seed override. */
+  seedOverride?: number;
+  /** Evaluate without mutating pawn HP/fleeing state. */
+  dryRun?: boolean;
+}
+
+export interface LiveTacticalExchangeResult {
+  resolved: boolean;
+  reason:
+    | 'resolved'
+    | 'game_ended'
+    | 'invalid_combatant'
+    | 'truce_ceasefire'
+    | 'friendly_fire_blocked';
+  attackerId: string;
+  defenderId: string;
+  attackerWeapon: MeleeRoleWeapon;
+  defenderArmorPct: number;
+  hasShield: boolean;
+  cover: DirectionalCoverResult;
+  ticketDraw: CombatInjuryTicketDraw | null;
+  damageApplied: number;
+  captiveDowned: boolean;
+  morale: CombatMoraleRoutResult | null;
+  defenderRouted: boolean;
+  summary: string;
+}
+
+export interface LiveColonyDefenseReport extends ColonyDefenseArchitectureReport {
+  bastionReady: boolean;
+  activeTurretCount: number;
+  armedTrapCount: number;
+}
+
+export interface StepLiveRaidDefensesResult {
+  activeRaiders: number;
+  trapsTriggered: number;
+  turretShotsFired: number;
+  totalDefenseDamage: number;
+  raidersRouted: number;
+  protectedColonists: number;
+  maxColonistCoverPct: number;
+}
+
+const STRUCTURE_WEALTH_VALUES: Readonly<Record<string, number>> = {
+  wood_wall: 12,
+  stone_wall: 28,
+  door: 18,
+  sandbag: 14,
+  spike_trap: 24,
+  turret: 180,
+  mortar: 260,
+  solar_panel: 120,
+  battery: 95,
+  wind_turbine: 130,
+  geothermal_generator: 280,
+  watermill_generator: 150,
+  vanometric_cell: 450,
+  research_bench: 110,
+  forge: 95,
+  machining_table: 180,
+  fabrication_bench: 320,
+  ship_reactor: 900,
+  ship_beam: 220,
+  ship_engine: 550,
+  ship_ai_core: 800,
+  ship_casket: 350,
+};
+
+const POWER_OUTPUT_BY_STRUCTURE: Readonly<Record<string, number>> = {
+  solar_panel: 170,
+  wind_turbine: 190,
+  wood_generator: 180,
+  chemfuel_generator: 260,
+  watermill_generator: 220,
+  geothermal_generator: 420,
+  vanometric_cell: 300,
+};
+
+function ensureLiveThreatDirector(state: GameState): ThreatDirectorState {
+  const aug = state as Wave31AugmentedState;
+  if (!aug.liveThreatDirector) {
+    aug.liveThreatDirector = createInitialThreatDirectorState();
+  }
+  return aug.liveThreatDirector;
+}
+
+export function getLiveThreatDirectorState(state: GameState): ThreatDirectorState {
+  return ensureLiveThreatDirector(state);
+}
+
+export function getLiveThreatDirectorSummary(state: GameState): ThreatDirectorSummary {
+  return getThreatDirectorSummary(ensureLiveThreatDirector(state));
+}
+
+/**
+ * Computes real monotonic colony wealth from stockpiles, built structures,
+ * stashed gear, and living colonists (zero arbitrary deflation).
+ */
+export function computeLiveColonyWealth(state: GameState): number {
+  const res = state.resources;
+  let resourceWealth =
+    Math.max(0, res.silver ?? 0) +
+    Math.max(0, res.wood ?? 0) * BASE_UNIT_PRICES.wood +
+    Math.max(0, res.stone ?? 0) * BASE_UNIT_PRICES.stone +
+    Math.max(0, res.steel ?? 0) * BASE_UNIT_PRICES.steel +
+    Math.max(0, res.raw_food ?? 0) * BASE_UNIT_PRICES.raw_food +
+    Math.max(0, res.meal ?? 0) * BASE_UNIT_PRICES.meal +
+    Math.max(0, res.medicine ?? 0) * BASE_UNIT_PRICES.medicine +
+    Math.max(0, res.component ?? 0) * 35 +
+    Math.max(0, res.chemfuel ?? 0) * 12;
+
+  if (state.weaponStash) {
+    for (const count of Object.values(state.weaponStash)) {
+      if (typeof count === 'number' && count > 0) {
+        resourceWealth += count * 65;
+      }
+    }
+  }
+  if (state.helmetStash) {
+    resourceWealth += state.helmetStash.length * 45;
+  }
+
+  let structureWealth = 0;
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const s = row[x]?.structure;
+      if (!s || s.hp <= 0) continue;
+      structureWealth += STRUCTURE_WEALTH_VALUES[s.type] ?? 22;
+    }
+  }
+
+  const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+  const colonistWealth = colonistCount * 350;
+
+  return Math.max(0, Math.round(resourceWealth + structureWealth + colonistWealth));
+}
+
+/**
+ * Infers the colony's monotonic ThreatTechEra from unlocked research.
+ */
+export function inferLiveTechEra(state: GameState): ThreatTechEra {
+  const u = state.research?.unlocked;
+  if (!u) return 'frontier';
+  const unlockedCount = Object.values(u).filter(Boolean).length;
+  if (u.starship) return 'orbital';
+  if (u.precision_turrets && u.electricity && unlockedCount >= 9) return 'cybernetic';
+  if (u.precision_turrets && u.electricity) return 'mechanized';
+  if (u.electricity || u.metallurgy) return 'industrial';
+  if (u.stonecutting || u.armory || u.milling || unlockedCount >= 2) return 'masonry';
+  return 'frontier';
+}
+
+function mapFactionsToThreatNeighbors(state: GameState): ThreatNeighborContext[] {
+  const factions = state.factions ?? [];
+  const neighbors: ThreatNeighborContext[] = [];
+  for (const f of factions) {
+    if (f.isEchoColony && f.strength <= 0) continue;
+    let archetype: ThreatNeighborContext['archetype'];
+    if (f.kind === 'mech') {
+      archetype = 'mechanoid_hive';
+    } else if (f.kind === 'pirate') {
+      archetype = 'outlaw_syndicate';
+    } else if (f.kind === 'guild') {
+      archetype = 'spacer_enclave';
+    } else if (f.goodwill <= -25) {
+      archetype = 'feudal_kingdom';
+    } else {
+      archetype = 'viking_clan';
+    }
+    neighbors.push({
+      factionId: f.id,
+      factionName: f.name,
+      archetype,
+      relation: f.goodwill,
+      atWar: f.kind === 'pirate' || f.kind === 'mech' || f.goodwill <= -50,
+      strength: f.strength,
+    });
+  }
+  return neighbors;
+}
+
+/**
+ * Builds a live `ThreatDirectorContext` snapshot from `GameState`.
+ */
+export function buildLiveThreatDirectorContext(
+  state: GameState,
+  overrides?: Partial<ThreatDirectorContext>
+): ThreatDirectorContext {
+  let wallCount = 0;
+  let defenseStructureCount = 0;
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const s = row[x]?.structure;
+      if (!s || s.hp <= 0) continue;
+      if (s.type === 'wood_wall' || s.type === 'stone_wall') wallCount += 1;
+      if (s.type === 'turret' || s.type === 'mortar' || s.type === 'spike_trap' || s.type === 'sandbag') {
+        defenseStructureCount += 1;
+      }
+    }
+  }
+
+  const colonistCount = Math.max(
+    1,
+    state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length
+  );
+
+  const base: ThreatDirectorContext = {
+    day: Math.max(1, Math.floor(state.day || 1)),
+    colonyWealth: computeLiveColonyWealth(state),
+    colonistCount,
+    techEra: inferLiveTechEra(state),
+    biome: state.biome,
+    season: state.season,
+    difficulty: state.difficulty,
+    directorId: state.directorId,
+    hasRiverOrCoast: true,
+    hasWalledPerimeter: wallCount >= 8,
+    colonyDefenseScore: Math.min(100, defenseStructureCount * 10),
+    neighbors: mapFactionsToThreatNeighbors(state),
+  };
+
+  return overrides ? { ...base, ...overrides } : base;
+}
+
+function syncDisasterToLiveWeather(state: GameState, disaster: ActiveDisaster | null): void {
+  if (!disaster || !state.weather) return;
+  const endsAt = state.gameTime + Math.max(1, disaster.durationDays) * SECONDS_PER_DAY;
+  if (disaster.kind === 'eclipse') {
+    state.weather = { type: 'eclipse', endsAt };
+  } else if (disaster.kind === 'volcanic_winter') {
+    state.weather = { type: 'cold_snap', endsAt };
+  } else if (disaster.kind === 'flash_wildfire') {
+    state.weather = { type: 'heatwave', endsAt };
+  }
+}
+
+/**
+ * Deterministic live RimWorld Dynamic Threat Director roll.
+ * Varies organically without back-to-back repetition across:
+ * - early manhunter wildlife packs
+ * - 7 natural disasters (Toxic Fallout, Volcanic Winter / Cold Snap, Total Eclipse,
+ *   Crop Blight, Flash Wildfire / Heatwave, Seismic Tremor, Frontier Pox)
+ * - Outlaw gangs, Viking Longship riverbank raids, Rival Kingdom armies/tribute demands,
+ *   and High-Tech Spacer Drop-Pods & Mechanoid clusters
+ * with strictly monotonic zero-nerf wealth/era scaling.
+ */
+export function rollLiveColonyThreat(
+  state: GameState,
+  options?: RollLiveColonyThreatOptions
+): LiveColonyThreatRoll {
+  const prevDirector = ensureLiveThreatDirector(state);
+  const context = buildLiveThreatDirectorContext(state, options?.contextOverrides);
+  const seq = prevDirector.totalThreatsDispatched ?? 0;
+  const seed = hashDeterministic(
+    `live_threat:${state.mapSeed ?? 1337}:d${context.day}:t${Math.floor(state.gameTime * 10)}:r${state.raidsDefeated}:s${seq}:o${options?.seedOffset ?? 0}`
+  );
+
+  let selection: DynamicThreatSelectionResult;
+
+  if (options?.forcedCategory) {
+    const forcedCat = options.forcedCategory;
+    const encounter = generateThreatEncounterSpec(forcedCat, context, seed, prevDirector, {
+      forcedDisasterKind: options.forcedDisasterKind,
+      forcedWildlifeArchetype: options.forcedWildlifeArchetype,
+      forcedSpacerOrMechVariant: options.forcedSpacerOrMechVariant,
+      forcedEntryEdge: options.forcedEntryEdge,
+    });
+    const nextRecentCategories = [...prevDirector.recentCategories, forcedCat].slice(
+      -MAX_RECENT_CATEGORIES
+    );
+    const prevDisasters = prevDirector.recentDisasters ?? [];
+    const nextRecentDisasters = encounter.disaster
+      ? [...prevDisasters, encounter.disaster.kind].slice(-MAX_RECENT_DISASTERS)
+      : [...prevDisasters];
+    const nextState: ThreatDirectorState = {
+      recentCategories: nextRecentCategories,
+      activeDisaster: encounter.disaster
+        ? { ...encounter.disaster }
+        : prevDirector.activeDisaster
+        ? { ...prevDirector.activeDisaster }
+        : null,
+      threatEscalationPoints: encounter.threatPoints,
+      vikingRaidCount:
+        prevDirector.vikingRaidCount + (forcedCat === 'viking_longship' ? 1 : 0),
+      kingdomInvasionCount:
+        prevDirector.kingdomInvasionCount + (forcedCat === 'kingdom_army' ? 1 : 0),
+      spacerRaidCount:
+        prevDirector.spacerRaidCount + (forcedCat === 'hightech_spacer_or_mech' ? 1 : 0),
+      recentDisasters: nextRecentDisasters,
+      totalThreatsDispatched: seq + 1,
+      lastThreatDay: context.day,
+      lastEntryEdge: encounter.entryEdge,
+      spacerDropPodCount:
+        (prevDirector.spacerDropPodCount ?? 0) +
+        (encounter.archetype === 'spacer_drop_pod_strike' ? 1 : 0),
+      mechanoidClusterCount:
+        (prevDirector.mechanoidClusterCount ?? 0) +
+        (encounter.archetype === 'rogue_mechanoid_cluster' ? 1 : 0),
+    };
+    selection = {
+      state: nextState,
+      category: forcedCat,
+      encounter,
+      selectionReason: 'forced_category_override',
+      avoidedCategories: [],
+    };
+  } else {
+    selection = selectNextDynamicThreat(prevDirector, context, seed);
+  }
+
+  (state as Wave31AugmentedState).liveThreatDirector = selection.state;
+
+  if (selection.encounter.disaster) {
+    syncDisasterToLiveWeather(state, selection.encounter.disaster);
+  }
+
+  if (options?.recordAlert !== false) {
+    addAlert(
+      state,
+      selection.encounter.archetypeLabel,
+      selection.encounter.chronicleHeadline,
+      selection.encounter.isEnvironmental ? 'warn' : 'danger'
+    );
+  }
+
+  return {
+    ...selection,
+    context,
+    disasterModifiers: getActiveDisasterModifiers(selection.state.activeDisaster),
+  };
+}
+
+/**
+ * Advances any active natural disaster on `state.liveThreatDirector` by `dtDays`.
+ */
+export function stepLiveColonyDisaster(
+  state: GameState,
+  dtDays: number
+): StepActiveDisasterResult {
+  const prev = ensureLiveThreatDirector(state);
+  const res = stepActiveDisaster(prev, dtDays);
+  (state as Wave31AugmentedState).liveThreatDirector = res.state;
+  return res;
+}
+
+// ============================================================================
+// Live Norland Injury-Ticket Combat & Morale Routing
+// ============================================================================
+
+export function mapWeaponToNorlandMeleeRole(
+  weapon: WeaponType | MeleeRoleWeapon
+): MeleeRoleWeapon {
+  if (weapon === 'spear' || weapon === 'mace' || weapon === 'battle_axe' || weapon === 'sword') {
+    return weapon;
+  }
+  if (weapon === 'club' || weapon === 'fists') return 'mace';
+  if (weapon === 'knife') return 'spear';
+  return 'sword';
+}
+
+/**
+ * Checks whether the subject's faction still has an active living commander on the map.
+ * For raiders, a leader/commander is either the highest-shooting/melee veteran or a pawn
+ * whose backstory/label indicates command; if no other living leader remains, commander is fallen.
+ */
+export function hasLivingFactionCommander(state: GameState, subject: Pawn): boolean {
+  if (subject.faction === 'colony') {
+    if (state.mayorId) {
+      const mayor = state.pawns.find((p) => p.id === state.mayorId);
+      if (mayor) return !mayor.dead && !mayor.downed;
+    }
+    return state.pawns.some((p) => p.faction === 'colony' && !p.dead && !p.downed);
+  }
+
+  const sameFaction = state.pawns.filter(
+    (p) =>
+      p.faction === subject.faction &&
+      (subject.factionId ? p.factionId === subject.factionId : true) &&
+      isAtCamp(p)
+  );
+  const explicitCommanders = sameFaction.filter(
+    (p) =>
+      /commander|captain|chief|jarl|lord|warlord|leader/i.test(p.backstory ?? '') ||
+      /commander|captain|chief|jarl|lord|warlord|leader/i.test(p.name ?? '')
+  );
+  if (explicitCommanders.length > 0) {
+    return explicitCommanders.some((c) => !c.dead && !c.downed);
+  }
+  // If no explicit commander exists, treat any living standing ally as keeping unit cohesion.
+  return sameFaction.some((p) => p.id !== subject.id && !p.dead && !p.downed);
+}
+
+/**
+ * Evaluates live Norland Pain-vs-Mood and Commander-Death morale routing for a pawn.
+ */
+export function evaluateLiveRaidMorale(
+  state: GameState,
+  target: Pawn,
+  options?: {
+    painLevelOverride?: number;
+    painDelta?: number;
+    moodScoreOverride?: number;
+    commanderAlive?: boolean;
+  }
+): CombatMoraleRoutResult {
+  const missingHpPct =
+    target.maxHp > 0 ? Math.max(0, ((target.maxHp - target.hp) / target.maxHp) * 100) : 0;
+  const bleedPain = Math.max(0, target.bleeding ?? 0) * 1.5;
+  const basePain =
+    options?.painLevelOverride !== undefined
+      ? options.painLevelOverride
+      : missingHpPct * 0.85 + bleedPain;
+  const painLevel = Math.min(100, Math.max(0, basePain + (options?.painDelta ?? 0)));
+  const moodScore =
+    options?.moodScoreOverride !== undefined ? options.moodScoreOverride : target.mood ?? 50;
+  const commanderAlive =
+    options?.commanderAlive !== undefined
+      ? options.commanderAlive
+      : hasLivingFactionCommander(state, target);
+
+  return evaluateCombatMoraleRout(painLevel, moodScore, commanderAlive);
+}
+
+function routRaiderOffMap(state: GameState, raider: Pawn, reason: string): void {
+  if (raider.faction !== 'raider' || raider.dead || raider.downed || raider.fleeing) return;
+  raider.fleeing = true;
+  const route = withdrawalRoute(state, raider.x, raider.y, 'raider');
+  if (route.path.length > 0) {
+    raider.path = route.path;
+  }
+  raider.job = { type: 'move', label: 'Fleeing' };
+  addFloatingText(state, raider.x, raider.y - 0.5, 'Routed!', '#fbbf24');
+  setSpeechBubble(raider, '🏃', state.gameTime, 3.0, reason);
+}
+
+/**
+ * Resolves a live deterministic Norland Injury-Ticket tactical combat exchange between
+ * `attacker` and `defender`, integrating:
+ * - Weapon-role injury ticket bags (Spear anti-unarmored bleed, Mace stun-for-capture,
+ *   Battle Axe armor-shatter, Sword +22% parry deflection)
+ * - Layered Defense directional cover evaluation (0% / 55% / 75%)
+ * - Pain-vs-Mood and Commander-Death morale routing
+ * - Strict Suite 13 truce ceasefire & faction protection invariants
+ */
+export function resolveLiveTacticalExchange(
+  state: GameState,
+  attacker: Pawn,
+  defender: Pawn,
+  options?: LiveTacticalExchangeOptions
+): LiveTacticalExchangeResult {
+  const attackerWeapon =
+    options?.attackerWeapon ?? mapWeaponToNorlandMeleeRole(attacker.weapon);
+  const cover = evaluateLiveDirectionalCover(state, defender, attacker);
+  const defenderArmorPct =
+    options?.defenderArmorPctOverride !== undefined
+      ? Math.max(0, Math.min(100, options.defenderArmorPctOverride))
+      : computePawnCombatArmor(state, defender).totalArmorPct;
+  const hasShield =
+    options?.hasShield !== undefined
+      ? options.hasShield
+      : Boolean(defender.hasArmor && defender.skills.melee >= 6);
+
+  if (!state || state.gameOver || state.victory) {
+    return {
+      resolved: false,
+      reason: 'game_ended',
+      attackerId: attacker.id,
+      defenderId: defender.id,
+      attackerWeapon,
+      defenderArmorPct,
+      hasShield,
+      cover,
+      ticketDraw: null,
+      damageApplied: 0,
+      captiveDowned: false,
+      morale: null,
+      defenderRouted: false,
+      summary: 'Cannot resolve combat exchange after the game has ended.',
+    };
+  }
+
+  if (attacker.dead || attacker.downed || defender.dead || defender.downed) {
+    return {
+      resolved: false,
+      reason: 'invalid_combatant',
+      attackerId: attacker.id,
+      defenderId: defender.id,
+      attackerWeapon,
+      defenderArmorPct,
+      hasShield,
+      cover,
+      ticketDraw: null,
+      damageApplied: 0,
+      captiveDowned: false,
+      morale: null,
+      defenderRouted: false,
+      summary: 'Combatant is incapacitated or dead.',
+    };
+  }
+
+  if (isWithdrawingUnderTruce(attacker) || isWithdrawingUnderTruce(defender)) {
+    return {
+      resolved: false,
+      reason: 'truce_ceasefire',
+      attackerId: attacker.id,
+      defenderId: defender.id,
+      attackerWeapon,
+      defenderArmorPct,
+      hasShield,
+      cover,
+      ticketDraw: null,
+      damageApplied: 0,
+      captiveDowned: false,
+      morale: null,
+      defenderRouted: false,
+      summary: 'Exchange blocked: truce ceasefire protects withdrawing raiders.',
+    };
+  }
+
+  if (!canFactionDamage(attacker.faction, defender.faction)) {
+    return {
+      resolved: false,
+      reason: 'friendly_fire_blocked',
+      attackerId: attacker.id,
+      defenderId: defender.id,
+      attackerWeapon,
+      defenderArmorPct,
+      hasShield,
+      cover,
+      ticketDraw: null,
+      damageApplied: 0,
+      captiveDowned: false,
+      morale: null,
+      defenderRouted: false,
+      summary: 'Exchange blocked by faction rules.',
+    };
+  }
+
+  const aug = state as Wave31AugmentedState;
+  const combatSerial = (aug.liveCombatSerial ?? 0) + 1;
+  if (!options?.dryRun) {
+    aug.liveCombatSerial = combatSerial;
+  }
+
+  const seed =
+    options?.seedOverride !== undefined
+      ? options.seedOverride
+      : hashDeterministic(
+          `norland_exchange:${state.mapSeed ?? 1337}:${attacker.id}:${defender.id}:${state.day}:${Math.floor(state.gameTime * 10)}:${combatSerial}`
+        );
+
+  const ticketDraw = drawCombatInjuryTicket(attackerWeapon, defenderArmorPct, hasShield, seed, {
+    defenderWeapon: options?.defenderWeapon,
+  });
+
+  let damageApplied = 0;
+  let captiveDowned = false;
+
+  if (!options?.dryRun) {
+    if (ticketDraw.deflected) {
+      addFloatingText(state, defender.x, defender.y - 0.45, 'Parried!', '#38bdf8');
+    } else {
+      const ticketLabel =
+        ticketDraw.ticket === 'bleed'
+          ? 'Deep spear thrust'
+          : ticketDraw.ticket === 'concussion_stun'
+          ? 'Mace concussion'
+          : ticketDraw.ticket === 'armor_shatter'
+          ? 'Axe armor-shatter'
+          : ticketDraw.ticket === 'fracture_bone'
+          ? 'Fractured bone'
+          : 'Glancing graze';
+
+      // Non-lethal mace stun-for-capture: downs the target cleanly instead of killing when near collapse.
+      if (ticketDraw.captiveKnockout && defender.hp - ticketDraw.damage <= 0) {
+        const nonLethalDmg = Math.max(1, defender.hp - 5);
+        applyDamageToPawn(state, defender, nonLethalDmg, false, ticketLabel, attacker.id);
+        defender.hp = Math.max(1, Math.min(defender.hp, 12));
+        defender.downed = true;
+        defender.dead = false;
+        defender.bleeding = Math.max(0, defender.bleeding - 5);
+        damageApplied = nonLethalDmg;
+        captiveDowned = true;
+        addFloatingText(state, defender.x, defender.y - 0.5, 'Stunned (Captive)!', '#a78bfa');
+      } else {
+        damageApplied = ticketDraw.damage;
+        applyDamageToPawn(
+          state,
+          defender,
+          ticketDraw.damage,
+          ticketDraw.bleedRate > 0,
+          ticketLabel,
+          attacker.id
+        );
+        if (ticketDraw.bleedRate > 0 && !defender.dead) {
+          defender.bleeding = Math.min(100, (defender.bleeding ?? 0) + ticketDraw.bleedRate * 0.25);
+        }
+        if (ticketDraw.stunSeconds > 0 && !defender.dead) {
+          defender.attackCooldown = Math.max(
+            defender.attackCooldown,
+            ticketDraw.stunSeconds * 0.5
+          );
+          if (ticketDraw.captiveKnockout && defender.hp <= defender.maxHp * 0.35 && !defender.downed) {
+            defender.downed = true;
+            captiveDowned = true;
+            addFloatingText(state, defender.x, defender.y - 0.5, 'Knocked Out!', '#a78bfa');
+          }
+        }
+      }
+    }
+  } else {
+    damageApplied = ticketDraw.deflected ? 0 : ticketDraw.damage;
+  }
+
+  const morale = evaluateLiveRaidMorale(state, defender, {
+    painLevelOverride: options?.painLevelOverride,
+    painDelta: ticketDraw.painDelta,
+    moodScoreOverride: options?.moodScoreOverride,
+    commanderAlive: options?.commanderAlive,
+  });
+
+  let defenderRouted = false;
+  if (morale.routed && !defender.dead && !defender.downed) {
+    defenderRouted = true;
+    if (!options?.dryRun && defender.faction === 'raider') {
+      const routText =
+        morale.reason === 'commander_fallen_panic' ||
+        morale.reason === 'both_pain_and_commander_loss'
+          ? 'Our commander fell — fall back!'
+          : 'Too much pain — retreat!';
+      routRaiderOffMap(state, defender, routText);
+    }
+  }
+
+  const summary = ticketDraw.deflected
+    ? `${defender.name} parried ${attacker.name}'s ${attackerWeapon} strike.`
+    : `${attacker.name} (${attackerWeapon}) struck ${defender.name} with ${ticketDraw.ticket} for ${damageApplied} dmg${defenderRouted ? ' — target routed!' : ''}.`;
+
+  return {
+    resolved: true,
+    reason: 'resolved',
+    attackerId: attacker.id,
+    defenderId: defender.id,
+    attackerWeapon,
+    defenderArmorPct,
+    hasShield,
+    cover,
+    ticketDraw,
+    damageApplied,
+    captiveDowned,
+    morale,
+    defenderRouted,
+    summary,
+  };
+}
+
+// ============================================================================
+// Live Strong Layered Defense (Cover 55%/75%/0%, Turrets, IEDs & Readiness)
+// ============================================================================
+
+function toGridPoint(pos: GridPoint | Pawn): GridPoint {
+  return { x: pos.x, y: pos.y };
+}
+
+function asDefenseGrid(state: GameState): DefenseGridLike {
+  return {
+    width: state.width,
+    height: state.height,
+    tiles: state.tiles,
+  };
+}
+
+function ensureLiveLayeredDefense(state: GameState): LayeredDefenseState {
+  const aug = state as Wave31AugmentedState;
+  if (!aug.layeredDefense) {
+    aug.layeredDefense = createInitialLayeredDefenseState();
+  }
+  return aug.layeredDefense;
+}
+
+export function getLiveLayeredDefenseState(state: GameState): LayeredDefenseState {
+  return ensureLiveLayeredDefense(state);
+}
+
+/**
+ * Evaluates authentic RimWorld directional cover for a defender against an attacker:
+ * - `55%` sandbag or barricade (non-LoS-blocking)
+ * - `75%` wall corner-peek adjacent to an open firing tile
+ * - `0%` open ground or flanked cover
+ */
+export function evaluateLiveDirectionalCover(
+  state: GameState,
+  defender: GridPoint | Pawn,
+  attacker: GridPoint | Pawn
+): DirectionalCoverResult {
+  return computeDirectionalCoverPct(
+    asDefenseGrid(state),
+    toGridPoint(defender),
+    toGridPoint(attacker)
+  );
+}
+
+function readDefenseResourcePool(state: GameState): DefenseResourcePool {
+  return {
+    wood: Math.floor(state.resources.wood ?? 0),
+    steel: Math.floor(state.resources.steel ?? 0),
+    stone: Math.floor(state.resources.stone ?? 0),
+    chemfuel: Math.floor(state.resources.chemfuel ?? 0),
+    component: Math.floor(state.resources.component ?? 0),
+    silver: Math.floor(state.resources.silver ?? 0),
+  };
+}
+
+function applyDefenseResourceSpend(state: GameState, remaining: DefenseResourcePool): void {
+  if (remaining.wood !== undefined) state.resources.wood = remaining.wood;
+  if (remaining.steel !== undefined) state.resources.steel = remaining.steel;
+  if (remaining.stone !== undefined) state.resources.stone = remaining.stone;
+  if (remaining.chemfuel !== undefined) state.resources.chemfuel = remaining.chemfuel;
+  if (remaining.component !== undefined) state.resources.component = remaining.component;
+  if (remaining.silver !== undefined) state.resources.silver = remaining.silver;
+}
+
+/**
+ * Builds a layered defense turret at `(x, y)` using strict real resource deduction (zero freebies).
+ */
+export function buildLiveDefenseTurret(
+  state: GameState,
+  kind: DefenseTurretKind,
+  x: number,
+  y: number
+): BuildTurretResult {
+  const defenseState = ensureLiveLayeredDefense(state);
+  const pool = readDefenseResourcePool(state);
+  const res = buildDefenseTurret(defenseState, kind, x, y, pool);
+  if (res.ok) {
+    applyDefenseResourceSpend(state, res.remainingResources);
+  }
+  return res;
+}
+
+/**
+ * Builds a Spike Trap or IED mine at `(x, y)` using strict real resource deduction (zero freebies).
+ */
+export function buildLiveDefenseTrap(
+  state: GameState,
+  kind: DefenseTrapKind,
+  x: number,
+  y: number,
+  material?: SpikeTrapMaterial
+): BuildTrapResult {
+  const defenseState = ensureLiveLayeredDefense(state);
+  const pool = readDefenseResourcePool(state);
+  const res = buildDefenseTrap(defenseState, kind, x, y, pool, material);
+  if (res.ok) {
+    applyDefenseResourceSpend(state, res.remainingResources);
+  }
+  return res;
+}
+
+function syncGridStructuresIntoLayeredDefense(state: GameState): {
+  defenseState: LayeredDefenseState;
+  availablePowerW: number;
+  gridPowered: boolean;
+} {
+  const defenseState = ensureLiveLayeredDefense(state);
+  let availablePowerW = 0;
+
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const s = row[x]?.structure;
+      if (!s || s.hp <= 0) continue;
+
+      const powerOut = POWER_OUTPUT_BY_STRUCTURE[s.type];
+      if (powerOut) {
+        const isSolar = s.type === 'solar_panel';
+        const isEclipse = state.weather?.type === 'eclipse';
+        availablePowerW += isSolar && isEclipse ? 0 : powerOut;
+      }
+
+      if (s.type === 'turret' || s.type === 'mortar') {
+        const alreadyTracked = defenseState.turrets.some(
+          (t) => !t.destroyed && t.x === x && t.y === y
+        );
+        if (!alreadyTracked) {
+          const kind: DefenseTurretKind = s.type === 'mortar' ? 'mortar_battery' : 'mini_turret';
+          const spec = DEFENSE_TURRET_CATALOG[kind];
+          defenseState.turrets.push({
+            id: `grid_t_${x}_${y}`,
+            kind,
+            x,
+            y,
+            hp: Math.min(spec.maxHp, s.hp),
+            maxHp: spec.maxHp,
+            ammoRemaining: spec.barrelCapacity,
+            cooldownRemaining: 0,
+            needsManualReload: false,
+            enabled: true,
+            destroyed: false,
+            kills: 0,
+          });
+        }
+      } else if (s.type === 'spike_trap') {
+        const alreadyTracked = defenseState.traps.some((tr) => tr.x === x && tr.y === y);
+        if (!alreadyTracked) {
+          defenseState.traps.push({
+            id: `grid_p_${x}_${y}`,
+            kind: 'spike_trap',
+            material: 'steel',
+            x,
+            y,
+            armed: true,
+            triggeredCount: 0,
+          });
+        }
+      }
+    }
+  }
+
+  if ((state.batteryCharge ?? 0) > 5) {
+    availablePowerW += 120;
+  }
+
+  const solarFlare = state.weather?.type === 'solar_flare';
+  const gridPowered = !solarFlare && availablePowerW > 0;
+  return { defenseState, availablePowerW, gridPowered };
+}
+
+/**
+ * Evaluates live colony bastion/turret/IED/cover readiness using `layeredDefense`.
+ */
+export function evaluateLiveColonyDefense(
+  state: GameState,
+  options?: { availablePowerW?: number; gridPowered?: boolean }
+): LiveColonyDefenseReport {
+  const synced = syncGridStructuresIntoLayeredDefense(state);
+  const availablePowerW = options?.availablePowerW ?? synced.availablePowerW;
+  const gridPowered = options?.gridPowered ?? synced.gridPowered;
+  const colonistCount = state.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+
+  const report = evaluateColonyDefenseArchitecture({
+    defenseState: synced.defenseState,
+    grid: asDefenseGrid(state),
+    availablePowerW,
+    gridPowered,
+    colonistCount,
+  });
+
+  const activeTurretCount = synced.defenseState.turrets.filter(
+    (t) => !t.destroyed && t.hp > 0
+  ).length;
+  const armedTrapCount = synced.defenseState.traps.filter((tr) => tr.armed).length;
+
+  return {
+    ...report,
+    bastionReady: report.overallScore >= 60 && report.unsafeTurretPairs.length === 0,
+    activeTurretCount,
+    armedTrapCount,
+  };
+}
+
+/**
+ * Steps live layered defense traps, turrets, smoke/firefoam clouds, and colonist cover
+ * during active raids — strictly honoring Suite 13 truce ceasefire (`isWithdrawingUnderTruce`).
+ */
+export function stepLiveRaidDefenses(
+  state: GameState,
+  dt: number
+): StepLiveRaidDefensesResult {
+  if (!state || state.gameOver || state.victory || !Number.isFinite(dt) || dt <= 0) {
+    return {
+      activeRaiders: 0,
+      trapsTriggered: 0,
+      turretShotsFired: 0,
+      totalDefenseDamage: 0,
+      raidersRouted: 0,
+      protectedColonists: 0,
+      maxColonistCoverPct: 0,
+    };
+  }
+
+  const synced = syncGridStructuresIntoLayeredDefense(state);
+  const { defenseState, gridPowered } = synced;
+  stepLayeredDefenseEffects(defenseState, dt);
+
+  const raiders = getActiveRaidAttackers(state);
+  if (raiders.length === 0) {
+    return {
+      activeRaiders: 0,
+      trapsTriggered: 0,
+      turretShotsFired: 0,
+      totalDefenseDamage: 0,
+      raidersRouted: 0,
+      protectedColonists: 0,
+      maxColonistCoverPct: 0,
+    };
+  }
+
+  const grid = asDefenseGrid(state);
+  let trapsTriggered = 0;
+  let turretShotsFired = 0;
+  let totalDefenseDamage = 0;
+  let raidersRouted = 0;
+
+  // Build combatant adapters for active non-withdrawing raiders
+  const combatantById = new Map<string, { pawn: Pawn; adapter: DefenseCombatantLike }>();
+  const combatants: DefenseCombatantLike[] = [];
+  for (const r of raiders) {
+    const armorPct = computePawnCombatArmor(state, r).totalArmorPct;
+    const adapter: DefenseCombatantLike = {
+      id: r.id,
+      name: r.name,
+      x: r.x,
+      y: r.y,
+      hp: r.hp,
+      maxHp: r.maxHp,
+      armorRating: Math.min(0.95, Math.max(0, armorPct / 100)),
+      isMechanoid: r.factionId === 'mechanoid_hive',
+    };
+    combatantById.set(r.id, { pawn: r, adapter });
+    combatants.push(adapter);
+  }
+
+  const syncDamageAndMorale = (
+    targetId: string,
+    damageDealt: number,
+    empStunSeconds: number,
+    staggerSeconds: number,
+    sourceLabel: string
+  ): void => {
+    const entry = combatantById.get(targetId);
+    if (!entry) return;
+    const { pawn, adapter } = entry;
+    if (pawn.dead || pawn.downed || isWithdrawingUnderTruce(pawn)) return;
+
+    if (damageDealt > 0) {
+      applyDamageToPawn(state, pawn, damageDealt, false, sourceLabel);
+      adapter.hp = pawn.hp;
+      totalDefenseDamage += damageDealt;
+    }
+    if ((empStunSeconds > 0 || staggerSeconds > 0) && !pawn.dead) {
+      pawn.attackCooldown = Math.max(
+        pawn.attackCooldown,
+        Math.max(empStunSeconds, staggerSeconds) * 0.5
+      );
+    }
+    if (!pawn.dead && !pawn.downed && !pawn.fleeing) {
+      const morale = evaluateLiveRaidMorale(state, pawn, { painDelta: damageDealt * 0.6 });
+      if (morale.routed) {
+        routRaiderOffMap(state, pawn, 'Defenses broke our line — retreat!');
+        raidersRouted += 1;
+      }
+    }
+  };
+
+  // 1. Trigger armed Spike Traps & IED mines when active raiders step onto them
+  for (const trap of defenseState.traps) {
+    if (!trap.armed) continue;
+    const stepper = raiders.find(
+      (r) =>
+        !r.dead &&
+        !r.downed &&
+        !r.fleeing &&
+        !isWithdrawingUnderTruce(r) &&
+        Math.hypot(r.x - (trap.x + 0.5), r.y - (trap.y + 0.5)) <= 1.25
+    );
+    if (!stepper) continue;
+    const trig = triggerDefenseTrap(defenseState, trap.id, combatants);
+    if (trig.ok) {
+      trapsTriggered += 1;
+      for (const hit of trig.hits) {
+        syncDamageAndMorale(
+          hit.targetId,
+          hit.damageDealt,
+          hit.empStunSeconds,
+          hit.staggerSeconds,
+          `Defense ${trap.kind.replace('_', ' ')}`
+        );
+      }
+    }
+  }
+
+  // 2. Fire ready layered defense turrets at in-range active raiders
+  const solarFlareActive = state.weather?.type === 'solar_flare';
+  const hasOperator = state.pawns.some(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+  );
+  for (const turret of defenseState.turrets) {
+    if (turret.destroyed || turret.hp <= 0 || turret.cooldownRemaining > 0) continue;
+    const fireSeed = hashDeterministic(
+      `live_turret:${turret.id}:${state.day}:${Math.floor(state.gameTime * 10)}`
+    );
+    const res = fireDefenseTurret(defenseState, turret.id, {
+      grid,
+      targets: combatants.filter((c) => c.hp > 0),
+      gridPowered,
+      solarFlareActive,
+      operatorAvailable: hasOperator,
+      seed: fireSeed,
+    });
+    if (res.ok && res.shotsFired > 0) {
+      turretShotsFired += res.shotsFired;
+      for (const hit of res.hits) {
+        syncDamageAndMorale(
+          hit.targetId,
+          hit.damageDealt,
+          hit.empStunSeconds,
+          hit.staggerSeconds,
+          `${DEFENSE_TURRET_CATALOG[turret.kind].name} fire`
+        );
+      }
+    }
+  }
+
+  // 3. Evaluate directional cover actively shielding defending colonists
+  let protectedColonists = 0;
+  let maxColonistCoverPct = 0;
+  const defenders = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+  );
+  for (const col of defenders) {
+    let nearest = raiders[0];
+    let bestDist = Infinity;
+    for (const r of raiders) {
+      if (r.dead || r.downed) continue;
+      const d = Math.hypot(r.x - col.x, r.y - col.y);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = r;
+      }
+    }
+    if (!nearest) continue;
+    const cover = evaluateLiveDirectionalCover(state, col, nearest);
+    if (cover.coverPct > 0) {
+      protectedColonists += 1;
+      if (cover.coverPct > maxColonistCoverPct) {
+        maxColonistCoverPct = cover.coverPct;
+      }
+    }
+  }
+
+  return {
+    activeRaiders: raiders.length,
+    trapsTriggered,
+    turretShotsFired,
+    totalDefenseDamage,
+    raidersRouted,
+    protectedColonists,
+    maxColonistCoverPct,
+  };
+}
+

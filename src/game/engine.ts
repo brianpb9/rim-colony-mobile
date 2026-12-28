@@ -118,6 +118,38 @@ import {
   stepLivingWorldDay,
 } from './world/livingWorld';
 import {
+  IMPLANT_CATALOG,
+  LIMB_SLOT_LABELS,
+  applyLimbLoss,
+  assignMandatoryBedRest,
+  computeLimbPerformanceModifiers,
+  computeRequiredBedRestDays,
+  createInitialMedicalRecoveryState,
+  createNaturalImplants,
+  deterministicHashUnit,
+  isColonistRestrictedToBedRest,
+  normalizePawnImplants,
+  rollCombatLimbLoss,
+  stepBedRestRecovery,
+  type AmputableLimbSlot,
+  type CombatTargetPart,
+  type CraftableImplantId,
+  type ImplantCraftCost,
+  type ImplantTier,
+  type LimbPerformanceModifiers,
+  type LimbSlot,
+  type MedicalRecoveryState,
+  type PawnImplants,
+} from './systems/prostheticsBionics';
+import {
+  computeMandatoryBedRestDays,
+  planPhysicalMedicalRescue,
+  type MedicalBedKind,
+  type PlanPhysicalMedicalRescueResult,
+  type RescueActorSnapshot,
+  type RescueBedTarget,
+} from './systems/governmentCivilWar';
+import {
   createColonist,
   createDeer,
   createHealthyBodyParts,
@@ -828,6 +860,792 @@ export function installBionicUpgrade(state: GameState, pawnId: string): boolean 
   sound.play('milestone');
   haptic(30, state);
   return true;
+}
+
+// ── WAVE 31: LIVE MEDICAL BED REST, PROSTHETICS/BIONICS, PHYSICAL RESCUE & BATTERY ZZZT ──
+
+type LiveMedPawn = Pawn & {
+  implants?: Partial<PawnImplants>;
+  medicalRecovery?: MedicalRecoveryState;
+  tendedDoctorSkill?: number;
+  carryingPawnId?: string | null;
+  inBedForRecovery?: boolean;
+};
+
+type LiveMedGameState = GameState & {
+  lastBatteryZzztAt?: number;
+  batteryZzztCount?: number;
+};
+
+export type ProstheticInstallTier =
+  | 'peg'
+  | 'wooden'
+  | 'peg_leg'
+  | 'wooden_hand'
+  | 'steel'
+  | 'steel_prosthetic'
+  | 'steel_prosthetic_leg'
+  | 'steel_prosthetic_arm'
+  | 'bionic'
+  | 'bionic_leg'
+  | 'bionic_arm'
+  | 'bionic_eye'
+  | 'neural'
+  | 'neural_ai_chip';
+
+export interface ProstheticInstallResult {
+  ok: boolean;
+  implantId: CraftableImplantId | null;
+  slot: LimbSlot;
+  costPaid: { wood: number; steel: number; component: number; silver: number; medicine: number };
+  modifiers: LimbPerformanceModifiers;
+  postOpBedRestDays: number;
+  reason: string;
+}
+
+export interface BatteryZzztRiskReport {
+  risk: number;
+  storedWh: number;
+  operationalBatteries: number;
+  unroofedBatteries: number;
+  isWetWeather: boolean;
+  isolatedBySwitch: boolean;
+  targetTile: { x: number; y: number } | null;
+}
+
+export interface BatteryZzztEventResult {
+  triggered: boolean;
+  drainedWh: number;
+  tileX: number;
+  tileY: number;
+  fireIntensity: number;
+  damageDealt: number;
+  reason: string;
+}
+
+const BATTERY_ZZZT_MIN_DAY = 8;
+const BATTERY_ZZZT_MIN_WH = 400;
+const BATTERY_ZZZT_COOLDOWN_SEC = 180;
+const BATTERY_ZZZT_BUCKET_SEC = 30;
+
+function round4Med(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+export function getPawnImplants(pawn: Pawn): PawnImplants {
+  const ext = pawn as LiveMedPawn;
+  if (!ext.implants) return createNaturalImplants();
+  return normalizePawnImplants(ext.implants);
+}
+
+function storeSparsePawnImplants(pawn: Pawn, next: PawnImplants): void {
+  const ext = pawn as LiveMedPawn;
+  const sparse: Partial<PawnImplants> = {};
+  let hasNonNatural = false;
+  (Object.keys(next) as LimbSlot[]).forEach((slot) => {
+    if (next[slot] !== 'natural') {
+      sparse[slot] = next[slot];
+      hasNonNatural = true;
+    }
+  });
+  if (hasNonNatural) {
+    ext.implants = sparse;
+  } else {
+    delete ext.implants;
+  }
+}
+
+export function getPawnMedicalRecovery(pawn: Pawn): MedicalRecoveryState {
+  const ext = pawn as LiveMedPawn;
+  if (!ext.medicalRecovery) return createInitialMedicalRecoveryState();
+  return {
+    bedRestDaysRemaining: Math.max(0, Number(ext.medicalRecovery.bedRestDaysRemaining) || 0),
+    bedRestReason: ext.medicalRecovery.bedRestReason || '',
+    lastTendedDay:
+      typeof ext.medicalRecovery.lastTendedDay === 'number' && Number.isFinite(ext.medicalRecovery.lastTendedDay)
+        ? ext.medicalRecovery.lastTendedDay
+        : -1,
+    surgeryRecoveryDays: Math.max(0, Number(ext.medicalRecovery.surgeryRecoveryDays) || 0),
+  };
+}
+
+function storeSparseMedicalRecovery(pawn: Pawn, next: MedicalRecoveryState): void {
+  const ext = pawn as LiveMedPawn;
+  if (next.bedRestDaysRemaining > 0.0001 || next.surgeryRecoveryDays > 0.0001) {
+    ext.medicalRecovery = {
+      bedRestDaysRemaining: Math.round(Math.max(0, next.bedRestDaysRemaining) * 1000) / 1000,
+      bedRestReason: next.bedRestReason || 'Mandatory bed rest',
+      lastTendedDay: next.lastTendedDay,
+      surgeryRecoveryDays: Math.round(Math.max(0, next.surgeryRecoveryDays) * 1000) / 1000,
+    };
+  } else {
+    delete ext.medicalRecovery;
+    ext.inBedForRecovery = false;
+  }
+}
+
+export function isPawnOnMandatoryBedRest(pawn: Pawn): boolean {
+  const ext = pawn as LiveMedPawn;
+  return isColonistRestrictedToBedRest(ext.medicalRecovery);
+}
+
+export function assignPawnMandatoryBedRest(
+  state: GameState,
+  pawn: Pawn,
+  requiredDays: number,
+  reason: string,
+  opts?: { isSurgery?: boolean; stackWithExisting?: boolean; doctorSkill?: number }
+): MedicalRecoveryState {
+  const cur = getPawnMedicalRecovery(pawn);
+  const next = assignMandatoryBedRest(cur, requiredDays, reason, {
+    isSurgery: opts?.isSurgery,
+    stackWithExisting: opts?.stackWithExisting,
+    currentDay: state.day,
+  });
+  storeSparseMedicalRecovery(pawn, next);
+  if (typeof opts?.doctorSkill === 'number' && Number.isFinite(opts.doctorSkill)) {
+    (pawn as LiveMedPawn).tendedDoctorSkill = Math.max(0, Math.min(20, opts.doctorSkill));
+  }
+  return next;
+}
+
+function calibratedLimbEfficiency(tier: ImplantTier): number {
+  switch (tier) {
+    case 'missing':
+      return 0.45;
+    case 'peg_leg':
+    case 'wooden_hand':
+      return 0.56; // 1 peg/wooden + 1 natural = (0.56 + 1.0) / 2 = 0.78x
+    case 'steel_prosthetic_leg':
+    case 'steel_prosthetic_arm':
+      return 0.84; // 1 steel + 1 natural = (0.84 + 1.0) / 2 = 0.92x
+    case 'bionic_leg':
+    case 'bionic_arm':
+      return 1.5; // 1 bionic + 1 natural = (1.50 + 1.0) / 2 = 1.25x (2 bionic capped at 1.35x)
+    case 'bionic_eye':
+      return 1.25;
+    case 'neural_ai_chip':
+      return 1.15;
+    case 'natural':
+    default:
+      return 1.0;
+  }
+}
+
+/**
+ * Live prosthetic/bionic/missing-limb stat modifiers applied across movement, work, accuracy & research:
+ * - Missing limb: 0.45 efficiency (1 missing leg -> 0.725x, missing eye -> 0.45x)
+ * - Peg Leg / Wooden Hand: 0.78x (1 limb)
+ * - Steel Prosthetic: 0.92x (1 limb)
+ * - Bionic Limb / Eye: 1.25x (1 limb, capped at 1.35x for dual bionics)
+ * - Neural AI Chip: +15% work & research (1.15x)
+ */
+export function getPawnProstheticModifiers(pawn: Pawn): LimbPerformanceModifiers {
+  const implants = getPawnImplants(pawn);
+  const base = computeLimbPerformanceModifiers(implants);
+  const rawMove = (calibratedLimbEfficiency(implants.left_leg) + calibratedLimbEfficiency(implants.right_leg)) / 2;
+  const moveSpeedMult = round4Med(Math.min(1.35, Math.max(0.45, rawMove)));
+  const rawWork = (calibratedLimbEfficiency(implants.left_arm) + calibratedLimbEfficiency(implants.right_arm)) / 2;
+  const neuralMult = implants.brain === 'neural_ai_chip' ? 1.15 : 1.0;
+  const workSpeedMult = round4Med(Math.min(1.5, Math.max(0.45, Math.min(1.35, rawWork) * neuralMult)));
+  const eyeEff = calibratedLimbEfficiency(implants.eye);
+  const armSteady = rawWork < 1 ? 0.85 + 0.15 * rawWork : 1.0;
+  const accuracyMult = round4Med(Math.min(1.35, Math.max(0.4, eyeEff * armSteady)));
+  const researchMult = round4Med(neuralMult);
+
+  return {
+    ...base,
+    moveSpeedMult,
+    workSpeedMult,
+    accuracyMult,
+    researchMult,
+  };
+}
+
+export function resolveProstheticImplantId(
+  slot: LimbSlot,
+  tier: ProstheticInstallTier
+): CraftableImplantId | null {
+  if (slot === 'left_leg' || slot === 'right_leg') {
+    if (tier === 'peg' || tier === 'wooden' || tier === 'peg_leg') return 'peg_leg';
+    if (tier === 'steel' || tier === 'steel_prosthetic' || tier === 'steel_prosthetic_leg') {
+      return 'steel_prosthetic_leg';
+    }
+    if (tier === 'bionic' || tier === 'bionic_leg') return 'bionic_leg';
+    return null;
+  }
+  if (slot === 'left_arm' || slot === 'right_arm') {
+    if (tier === 'peg' || tier === 'wooden' || tier === 'wooden_hand') return 'wooden_hand';
+    if (tier === 'steel' || tier === 'steel_prosthetic' || tier === 'steel_prosthetic_arm') {
+      return 'steel_prosthetic_arm';
+    }
+    if (tier === 'bionic' || tier === 'bionic_arm') return 'bionic_arm';
+    return null;
+  }
+  if (slot === 'eye') {
+    if (tier === 'bionic' || tier === 'bionic_eye') return 'bionic_eye';
+    return null;
+  }
+  if (slot === 'brain') {
+    if (tier === 'neural' || tier === 'neural_ai_chip') return 'neural_ai_chip';
+    return null;
+  }
+  return null;
+}
+
+export function getProstheticInstallCost(implantId: CraftableImplantId): {
+  wood: number;
+  steel: number;
+  component: number;
+  silver: number;
+  medicine: number;
+} {
+  const entry = IMPLANT_CATALOG[implantId];
+  const craft: Readonly<ImplantCraftCost> = entry.craftCost;
+  const medicine = entry.surgeryTier === 'bionic' || entry.surgeryTier === 'neural' ? 2 : 1;
+  return {
+    wood: craft.wood ?? 0,
+    steel: craft.steel ?? 0,
+    component: craft.component ?? 0,
+    silver: craft.silver ?? 0,
+    medicine,
+  };
+}
+
+/**
+ * Surgical installation helper with real Wood/Steel/Component/Silver/Medicine costs (zero freebies!),
+ * immediate prosthetic/bionic modifier application, and mandatory post-op bed rest.
+ */
+export function installColonyProsthetic(
+  state: GameState,
+  pawnId: string,
+  slot: LimbSlot,
+  tier: ProstheticInstallTier
+): ProstheticInstallResult {
+  const zeroCost = { wood: 0, steel: 0, component: 0, silver: 0, medicine: 0 };
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn || !isAtCamp(pawn)) {
+    return {
+      ok: false,
+      implantId: null,
+      slot,
+      costPaid: zeroCost,
+      modifiers: computeLimbPerformanceModifiers(createNaturalImplants()),
+      postOpBedRestDays: 0,
+      reason: 'Colonist not found at colony camp.',
+    };
+  }
+
+  const implantId = resolveProstheticImplantId(slot, tier);
+  if (!implantId) {
+    return {
+      ok: false,
+      implantId: null,
+      slot,
+      costPaid: zeroCost,
+      modifiers: getPawnProstheticModifiers(pawn),
+      postOpBedRestDays: 0,
+      reason: `Implant tier "${tier}" is incompatible with ${LIMB_SLOT_LABELS[slot]}.`,
+    };
+  }
+
+  const entry = IMPLANT_CATALOG[implantId];
+  const cost = getProstheticInstallCost(implantId);
+  const availWood = state.resources.wood ?? 0;
+  const availSteel = state.resources.steel ?? 0;
+  const availComp = state.resources.component ?? 0;
+  const availSilver = state.resources.silver ?? 0;
+  const availMed = state.resources.medicine ?? 0;
+
+  if (
+    availWood < cost.wood ||
+    availSteel < cost.steel ||
+    availComp < cost.component ||
+    availSilver < cost.silver ||
+    availMed < cost.medicine
+  ) {
+    const missing: string[] = [];
+    if (availWood < cost.wood) missing.push(`Wood (${availWood}/${cost.wood})`);
+    if (availSteel < cost.steel) missing.push(`Steel (${availSteel}/${cost.steel})`);
+    if (availComp < cost.component) missing.push(`Component (${availComp}/${cost.component})`);
+    if (availSilver < cost.silver) missing.push(`Silver (${availSilver}/${cost.silver})`);
+    if (availMed < cost.medicine) missing.push(`Medicine (${availMed}/${cost.medicine})`);
+    return {
+      ok: false,
+      implantId,
+      slot,
+      costPaid: zeroCost,
+      modifiers: getPawnProstheticModifiers(pawn),
+      postOpBedRestDays: 0,
+      reason: `Insufficient surgical materials: ${missing.join(', ')}.`,
+    };
+  }
+
+  // Atomic deduction (zero freebies)
+  state.resources.wood = round4Med(availWood - cost.wood);
+  state.resources.steel = round4Med(availSteel - cost.steel);
+  if (cost.component > 0) {
+    state.resources.component = round4Med(availComp - cost.component);
+  }
+  state.resources.silver = round4Med(availSilver - cost.silver);
+  state.resources.medicine = round4Med(availMed - cost.medicine);
+
+  const implants = getPawnImplants(pawn);
+  implants[slot] = implantId;
+  storeSparsePawnImplants(pawn, implants);
+
+  // Sync bodyParts display & clear severed/crippled injury status on the replaced limb
+  const bpSlot: BodyPartSlot | null =
+    slot === 'left_leg' || slot === 'right_leg' || slot === 'left_arm' || slot === 'right_arm'
+      ? slot
+      : slot === 'eye'
+        ? 'head'
+        : null;
+  if (bpSlot && pawn.bodyParts?.[bpSlot]) {
+    const part = pawn.bodyParts[bpSlot];
+    part.hp = part.maxHp;
+    part.status = 'healthy';
+    part.bleeding = 0;
+    part.treated = true;
+    part.injuryLabel = entry.name;
+  }
+
+  // Mandatory post-op bed rest
+  const postOpDays = computeRequiredBedRestDays(1.0, 0, entry.surgeryTier);
+  assignPawnMandatoryBedRest(state, pawn, postOpDays, `Post-op recovery (${entry.name})`, {
+    isSurgery: true,
+    stackWithExisting: true,
+  });
+
+  const modifiers = getPawnProstheticModifiers(pawn);
+  spawnParticles(state, pawn.x, pawn.y, entry.tierClass === 'bionic' || entry.tierClass === 'neural' ? '#22d3ee' : '#fbbf24', 12, 2.5);
+  addFloatingText(state, pawn.x, pawn.y - 0.65, `${entry.shortLabel} Installed!`, '#22d3ee');
+  addThought(
+    pawn,
+    entry.tierClass === 'bionic' || entry.tierClass === 'neural' ? 'bionic_joy' : 'prosthetic_relief',
+    `Fitted with ${entry.name}`,
+    entry.tierClass === 'bionic' || entry.tierClass === 'neural' ? 8 : 4,
+    240,
+    state.gameTime
+  );
+  addAlert(
+    state,
+    `Surgery Complete: ${pawn.name}`,
+    `Installed ${entry.name} (${LIMB_SLOT_LABELS[slot]}). Mandatory ${postOpDays.toFixed(1)}d bed rest ordered.`,
+    'good',
+    pawn.x,
+    pawn.y
+  );
+  sound.play('milestone');
+  haptic(25, state);
+
+  return {
+    ok: true,
+    implantId,
+    slot,
+    costPaid: cost,
+    modifiers,
+    postOpBedRestDays: postOpDays,
+    reason: `Installed ${entry.name} in ${LIMB_SLOT_LABELS[slot]}.`,
+  };
+}
+
+/**
+ * Deterministic severe-hit limb crippling/amputation check (zero Math.random() / zero simulationRandom()).
+ * Can sever/cripple left_leg, right_leg, left_arm, right_arm, or eye on severe combat hits.
+ */
+export function evaluateCombatLimbLossForPawn(
+  state: GameState,
+  pawn: Pawn,
+  effectiveDamage: number,
+  targetPart?: CombatTargetPart,
+  seedSalt = 'combat',
+  armorMitigation = 0
+): { crippled: boolean; lostSlot: AmputableLimbSlot | null; reason: string } {
+  if (pawn.faction !== 'colony' || pawn.dead || effectiveDamage < 22) {
+    return { crippled: false, lostSlot: null, reason: 'Below severe limb-loss threshold.' };
+  }
+  const tickKey = Math.round(state.gameTime * 30);
+  const seed = `${state.mapSeed ?? 1}:${tickKey}:${pawn.name}:${seedSalt}`;
+  const res = rollCombatLimbLoss(seed, effectiveDamage, targetPart ?? 'random', armorMitigation);
+  if (!res.crippled || !res.lostSlot) {
+    return { crippled: false, lostSlot: null, reason: res.reason };
+  }
+
+  const implants = getPawnImplants(pawn);
+  if (implants[res.lostSlot] === 'missing') {
+    return { crippled: false, lostSlot: null, reason: `${LIMB_SLOT_LABELS[res.lostSlot]} already missing.` };
+  }
+
+  const nextImplants = applyLimbLoss(implants, res.lostSlot);
+  storeSparsePawnImplants(pawn, nextImplants);
+
+  const bpSlot: BodyPartSlot = res.lostSlot === 'eye' ? 'head' : res.lostSlot;
+  if (!pawn.bodyParts) pawn.bodyParts = createHealthyBodyParts(pawn.maxHp);
+  if (pawn.bodyParts[bpSlot]) {
+    pawn.bodyParts[bpSlot].hp = 0;
+    pawn.bodyParts[bpSlot].status = 'critical';
+    pawn.bodyParts[bpSlot].injuryLabel = `Severed ${LIMB_SLOT_LABELS[res.lostSlot]}`;
+    pawn.bodyParts[bpSlot].treated = false;
+  }
+
+  const requiredDays = Math.max(1.5, computeRequiredBedRestDays(pawn.hp / Math.max(1, pawn.maxHp), 2));
+  assignPawnMandatoryBedRest(state, pawn, requiredDays, `Amputated ${LIMB_SLOT_LABELS[res.lostSlot]}`);
+
+  addFloatingText(state, pawn.x, pawn.y - 0.9, `Lost ${LIMB_SLOT_LABELS[res.lostSlot]}!`, '#ef4444');
+  addAlert(
+    state,
+    `Limb Lost: ${pawn.name}`,
+    `${pawn.name} suffered a severed ${LIMB_SLOT_LABELS[res.lostSlot]} in combat and requires prosthetic surgery and bed rest.`,
+    'danger',
+    pawn.x,
+    pawn.y
+  );
+
+  return { crippled: true, lostSlot: res.lostSlot, reason: res.reason };
+}
+
+function isHospitalBedTile(tile: Tile | undefined): boolean {
+  if (!tile?.structure || tile.structure.hp <= 0 || tile.designation === 'deconstruct' || tile.fire) {
+    return false;
+  }
+  const t = tile.structure.type as string;
+  return t === 'hospital_bed' || t === 'med_bed';
+}
+
+function isAnyMedicalBedTile(tile: Tile | undefined): boolean {
+  if (!tile?.structure || tile.structure.hp <= 0 || tile.designation === 'deconstruct' || tile.fire) {
+    return false;
+  }
+  const t = tile.structure.type as string;
+  return t === 'hospital_bed' || t === 'med_bed' || t === 'bed';
+}
+
+export function hasNearbyVitalsMonitor(state: GameState, tx: number, ty: number): boolean {
+  const ix = Math.floor(tx);
+  const iy = Math.floor(ty);
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const t = state.tiles[iy + dy]?.[ix + dx];
+      if (!t?.structure || t.structure.hp <= 0 || t.fire || t.designation === 'deconstruct') continue;
+      const stType = t.structure.type as string;
+      if (
+        stType === 'vitals_monitor' ||
+        stType === 'multi_analyzer' ||
+        Boolean((t.structure as { vitalsMonitor?: boolean }).vitalsMonitor)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function findBestMedicalBedForPatient(
+  state: GameState,
+  patient: Pawn
+): { x: number; y: number; kind: MedicalBedKind; hasVitalsMonitor: boolean } | null {
+  const candidates: Array<{
+    x: number;
+    y: number;
+    kind: MedicalBedKind;
+    rank: number;
+    enclosed: boolean;
+    dist: number;
+    hasVitalsMonitor: boolean;
+  }> = [];
+
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const tile = row[x];
+      if (!isAnyMedicalBedTile(tile)) continue;
+      const occupied = state.pawns.some(
+        (p) =>
+          p.id !== patient.id &&
+          isCampColonist(p) &&
+          ((p.job.type === 'sleep' && p.job.targetX === x && p.job.targetY === y) ||
+            (p.job.type === 'rescue' && p.job.rescuePhase === 'evacuating' && p.job.targetX === x && p.job.targetY === y))
+      );
+      if (occupied) continue;
+      const rawType = tile.structure!.type as string;
+      const kind: MedicalBedKind =
+        rawType === 'hospital_bed' ? 'hospital_bed' : rawType === 'med_bed' ? 'med_bed' : 'bed';
+      const rank = kind === 'hospital_bed' ? 0 : kind === 'med_bed' ? 1 : 2;
+      const enclosed = isTileEnclosed(state, x, y);
+      const dist = Math.abs(x + 0.5 - patient.x) + Math.abs(y + 0.5 - patient.y);
+      candidates.push({
+        x,
+        y,
+        kind,
+        rank,
+        enclosed,
+        dist,
+        hasVitalsMonitor: hasNearbyVitalsMonitor(state, x, y),
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.hasVitalsMonitor !== b.hasVitalsMonitor) return a.hasVitalsMonitor ? -1 : 1;
+    if (a.enclosed !== b.enclosed) return a.enclosed ? -1 : 1;
+    if (a.dist !== b.dist) return a.dist - b.dist;
+    return a.y !== b.y ? a.y - b.y : a.x - b.x;
+  });
+
+  const best = candidates[0];
+  return {
+    x: best.x,
+    y: best.y,
+    kind: best.kind,
+    hasVitalsMonitor: best.hasVitalsMonitor,
+  };
+}
+
+/**
+ * Live bridge to Wave 44 `planPhysicalMedicalRescue`: plans physical carry-to-bed rescues
+ * prioritizing hospital_bed > med_bed > bed and free Doctors > healthy colonists.
+ */
+export function planColonyPhysicalRescue(state: GameState): PlanPhysicalMedicalRescueResult {
+  const actors: RescueActorSnapshot[] = state.pawns
+    .filter((p) => p.faction === 'colony' && isAtCamp(p))
+    .map((p) => {
+      const ext = p as LiveMedPawn;
+      const rec = getPawnMedicalRecovery(p);
+      return {
+        id: p.id,
+        name: p.name,
+        x: Math.round(p.x * 100) / 100,
+        y: Math.round(p.y * 100) / 100,
+        hp: p.hp,
+        maxHp: p.maxHp,
+        bleeding: p.bleeding,
+        downed: p.downed,
+        dead: p.dead,
+        isDoctor: Boolean(p.roles.doctor),
+        medicalSkill: p.skills.medical,
+        busy: p.job.type !== 'idle',
+        drafted: p.drafted,
+        carryingPawnId: ext.carryingPawnId ?? null,
+        inBedForRecovery: Boolean(ext.inBedForRecovery),
+        bedRestDaysRemaining: rec.bedRestDaysRemaining,
+      };
+    });
+
+  const beds: RescueBedTarget[] = [];
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const tile = row[x];
+      if (!isAnyMedicalBedTile(tile)) continue;
+      const rawType = tile.structure!.type as string;
+      const kind: MedicalBedKind =
+        rawType === 'hospital_bed' ? 'hospital_bed' : rawType === 'med_bed' ? 'med_bed' : 'bed';
+      const occupant = state.pawns.find(
+        (p) => isCampColonist(p) && p.job.type === 'sleep' && p.job.targetX === x && p.job.targetY === y
+      );
+      beds.push({
+        id: `bed-${x}-${y}`,
+        kind,
+        x,
+        y,
+        occupiedByPawnId: occupant ? occupant.id : null,
+        enclosed: isTileEnclosed(state, x, y),
+        hasVitalsMonitor: hasNearbyVitalsMonitor(state, x, y),
+      });
+    }
+  }
+
+  return planPhysicalMedicalRescue({
+    actors,
+    beds,
+    day: state.day,
+    hour: Math.floor(state.hour),
+  });
+}
+
+function stepColonyOffBedRecovery(state: GameState, dt: number): void {
+  if (!Number.isFinite(dt) || dt <= 0) return;
+  const prevSec = Math.floor(Math.max(0, state.gameTime - dt));
+  const currSec = Math.floor(state.gameTime);
+  if (currSec <= prevSec) return;
+  const dtDays = (currSec - prevSec) / SECONDS_PER_DAY;
+  for (const pawn of state.pawns) {
+    if (!isCampColonist(pawn) || pawn.downed) continue;
+    if (!isPawnOnMandatoryBedRest(pawn)) continue;
+    // Pawns currently sleeping in a bed are stepped inside updateColonistJob ('sleep')
+    if (pawn.job.type === 'sleep' && isResting(pawn)) continue;
+    const rec = getPawnMedicalRecovery(pawn);
+    const ext = pawn as LiveMedPawn;
+    const tended = rec.lastTendedDay >= 0 && state.day - rec.lastTendedDay <= 2;
+    const res = stepBedRestRecovery(rec, dtDays, {
+      inBed: false,
+      inHospitalBed: false,
+      hasVitalsMonitor: false,
+      tended,
+      doctorSkill: ext.tendedDoctorSkill ?? 0,
+      currentDay: state.day,
+      currentHp: pawn.hp,
+      maxHp: pawn.maxHp,
+    });
+    storeSparseMedicalRecovery(pawn, res.recovery);
+    if (res.newHp !== undefined) {
+      pawn.hp = Math.min(pawn.maxHp, Math.max(pawn.hp, res.newHp));
+    }
+  }
+}
+
+/**
+ * Pure deterministic Battery Zzzt risk evaluator:
+ * - Zero risk when isolated by `power_switch` (`isColonyLoadShedActive(state)`).
+ * - Zero risk when `storedWh < 400`.
+ * - Zero risk when all batteries are roofed AND `storedWh < 400`.
+ * - Higher risk when unroofed and/or during rain/storm weather.
+ */
+export function evaluateBatteryZzztRisk(state: GameState): BatteryZzztRiskReport {
+  const storedWh = Math.max(0, state.batteryCharge ?? 0);
+  const isolatedBySwitch = isColonyLoadShedActive(state);
+  const weatherType = state.weather?.type as string | undefined;
+  const isWetWeather = weatherType === 'rain' || weatherType === 'storm' || weatherType === 'thunderstorm';
+
+  const idx = getColonyIndex(state);
+  const rawBatteries = idx.structureTiles.battery ?? [];
+  const operational: Array<{ x: number; y: number; unroofed: boolean }> = [];
+  for (let i = 0; i < rawBatteries.length; i++) {
+    const t = rawBatteries[i];
+    if (!t.structure || t.structure.hp <= 0 || t.structure.brokenDown || t.fire || t.designation === 'deconstruct') {
+      continue;
+    }
+    operational.push({
+      x: t.x,
+      y: t.y,
+      unroofed: !isTileIndoors(state, t.x, t.y),
+    });
+  }
+
+  const unroofedList = operational.filter((b) => b.unroofed);
+  const target = unroofedList[0] ?? operational[0] ?? null;
+
+  if (isolatedBySwitch || operational.length === 0 || storedWh < BATTERY_ZZZT_MIN_WH) {
+    return {
+      risk: 0,
+      storedWh,
+      operationalBatteries: operational.length,
+      unroofedBatteries: unroofedList.length,
+      isWetWeather,
+      isolatedBySwitch,
+      targetTile: target ? { x: target.x, y: target.y } : null,
+    };
+  }
+
+  const chargeFactor = Math.min(1.8, 0.8 + (storedWh - BATTERY_ZZZT_MIN_WH) / 800);
+  let baseRisk = 0;
+  if (unroofedList.length > 0) {
+    baseRisk = isWetWeather ? 0.42 : 0.08;
+  } else {
+    // Roofed high-charge batteries have much lower risk than unroofed/wet batteries
+    baseRisk = isWetWeather ? 0.06 : 0.03;
+  }
+  const risk = round4Med(Math.min(0.85, baseRisk * chargeFactor));
+
+  return {
+    risk,
+    storedWh,
+    operationalBatteries: operational.length,
+    unroofedBatteries: unroofedList.length,
+    isWetWeather,
+    isolatedBySwitch,
+    targetTile: target ? { x: target.x, y: target.y } : null,
+  };
+}
+
+/**
+ * Live deterministic RimWorld Battery `Zzzt` short-circuit step.
+ * - Never triggers on Day 1-7, during ship launch, solar flare, when isolated by `power_switch`,
+ *   or when `storedWh < 400`.
+ * - Evaluated on exact 30s deterministic buckets (30Hz === 60Hz parity, zero Math.random()).
+ * - Drains stored Wh into a bounded local spark/fire + Chronicle alert.
+ */
+export function stepBatteryZzzt(state: GameState, dt: number): BatteryZzztEventResult | null {
+  if (!Number.isFinite(dt) || dt <= 0) return null;
+  if (state.gameOver || state.victory) return null;
+  if (state.day < BATTERY_ZZZT_MIN_DAY) return null;
+  if (state.shipLaunch?.active) return null;
+  if (state.weather?.type === 'solar_flare') return null;
+
+  const extState = state as LiveMedGameState;
+  if (
+    typeof extState.lastBatteryZzztAt === 'number' &&
+    state.gameTime - extState.lastBatteryZzztAt < BATTERY_ZZZT_COOLDOWN_SEC
+  ) {
+    return null;
+  }
+
+  const prevBucket = Math.floor(Math.max(0, state.gameTime - dt) / BATTERY_ZZZT_BUCKET_SEC);
+  const currBucket = Math.floor(state.gameTime / BATTERY_ZZZT_BUCKET_SEC);
+  if (currBucket <= prevBucket) return null;
+
+  const report = evaluateBatteryZzztRisk(state);
+  if (report.risk <= 0 || !report.targetTile) return null;
+
+  const roll = deterministicHashUnit(
+    state.mapSeed ?? 1,
+    currBucket,
+    Math.round(report.storedWh / 25),
+    (report.isWetWeather ? 7919 : 3571) + report.unroofedBatteries * 131
+  );
+  if (roll >= report.risk) return null;
+
+  const targetTile = state.tiles[report.targetTile.y]?.[report.targetTile.x];
+  if (!targetTile?.structure || targetTile.structure.type !== 'battery') return null;
+
+  const drainedWh = Math.round(report.storedWh);
+  state.batteryCharge = 0;
+
+  // Bounded local spark/fire & non-lethal battery damage
+  const fireIntensity = round4Med(Math.min(0.85, 0.35 + (drainedWh / 1200) * 0.45));
+  targetTile.fire = Math.max(targetTile.fire ?? 0, fireIntensity);
+  const maxDamage = Math.min(25, Math.floor(targetTile.structure.hp * 0.35));
+  const damageDealt = Math.max(0, Math.min(maxDamage, targetTile.structure.hp - 10));
+  targetTile.structure.hp = Math.max(10, targetTile.structure.hp - damageDealt);
+  markGridDirty(state);
+
+  extState.lastBatteryZzztAt = state.gameTime;
+  extState.batteryZzztCount = (extState.batteryZzztCount ?? 0) + 1;
+
+  const causeDesc =
+    report.unroofedBatteries > 0 && report.isWetWeather
+      ? 'rain soaked an unroofed battery bank'
+      : report.unroofedBatteries > 0
+        ? 'an exposed unroofed battery shorted out'
+        : 'high-charge conduit overload';
+
+  spawnParticles(state, targetTile.x + 0.5, targetTile.y + 0.5, '#facc15', 14, 3.0);
+  spawnParticles(state, targetTile.x + 0.5, targetTile.y + 0.5, '#f97316', 10, 2.4);
+  addFloatingText(state, targetTile.x + 0.5, targetTile.y + 0.1, `Zzzt! -${drainedWh} Wh`, '#facc15');
+  addAlert(
+    state,
+    'Zzzt... Battery Short-Circuit!',
+    `${drainedWh} Wh discharged into a local spark/fire after ${causeDesc}. Roof batteries or flip a Power Switch during storms.`,
+    'warn',
+    targetTile.x + 0.5,
+    targetTile.y + 0.5
+  );
+  sound.play('alert');
+
+  return {
+    triggered: true,
+    drainedWh,
+    tileX: targetTile.x,
+    tileY: targetTile.y,
+    fireIntensity,
+    damageDealt,
+    reason: causeDesc,
+  };
 }
 
 function maybeLevelSkill(
@@ -3840,10 +4658,16 @@ export function getPawnImpairment(pawn: Pawn): {
   accuracyMult: number;
   woundedParts: BodyPartSlot[];
 } {
+  const prost = getPawnProstheticModifiers(pawn);
   if (!pawn.bodyParts) {
     const hurtRatio = pawn.hp / Math.max(1, pawn.maxHp);
     const mild = hurtRatio < 0.6 ? 0.85 : 1.0;
-    return { moveMult: mild, workMult: mild, accuracyMult: mild, woundedParts: [] };
+    return {
+      moveMult: round4Med(Math.max(0.35, Math.min(1.5, mild * prost.moveSpeedMult))),
+      workMult: round4Med(Math.max(0.35, Math.min(1.5, mild * prost.workSpeedMult))),
+      accuracyMult: round4Med(Math.max(0.35, Math.min(1.5, mild * prost.accuracyMult))),
+      woundedParts: [],
+    };
   }
   const bp = pawn.bodyParts;
   const legHealth = ((bp.left_leg.hp / Math.max(1, bp.left_leg.maxHp)) + (bp.right_leg.hp / Math.max(1, bp.right_leg.maxHp))) / 2;
@@ -3851,9 +4675,12 @@ export function getPawnImpairment(pawn: Pawn): {
   const headHealth = bp.head.hp / Math.max(1, bp.head.maxHp);
 
   const woundedParts = (Object.keys(bp) as BodyPartSlot[]).filter((k) => bp[k].status !== 'healthy');
-  const moveMult = Math.max(0.45, Math.min(1.0, 0.45 + legHealth * 0.55));
-  const workMult = Math.max(0.5, Math.min(1.0, 0.5 + armHealth * 0.5));
-  const accuracyMult = Math.max(0.55, Math.min(1.0, 0.55 + armHealth * 0.3 + headHealth * 0.15));
+  const baseMove = Math.max(0.45, Math.min(1.0, 0.45 + legHealth * 0.55));
+  const baseWork = Math.max(0.5, Math.min(1.0, 0.5 + armHealth * 0.5));
+  const baseAcc = Math.max(0.55, Math.min(1.0, 0.55 + armHealth * 0.3 + headHealth * 0.15));
+  const moveMult = round4Med(Math.max(0.35, Math.min(1.5, baseMove * prost.moveSpeedMult)));
+  const workMult = round4Med(Math.max(0.35, Math.min(1.5, baseWork * prost.workSpeedMult)));
+  const accuracyMult = round4Med(Math.max(0.35, Math.min(1.5, baseAcc * prost.accuracyMult)));
   return { moveMult, workMult, accuracyMult, woundedParts };
 }
 
@@ -5260,6 +6087,16 @@ export function applyDamageToPawn(
   target.hp -= damage;
   witnessHit(state,target,sourceId);
   applyLimbDamage(target, damage, causeBleed, injuryLabel, armor?.headshotMitigationPct ?? 0);
+  if (target.faction === 'colony' && !isBloodLoss && damage >= 22) {
+    evaluateCombatLimbLossForPawn(
+      state,
+      target,
+      damage,
+      undefined,
+      sourceId ?? injuryLabel,
+      effectiveArmorPct
+    );
+  }
   spawnParticles(state, target.x, target.y, '#ef4444', 7, 2.4);
   const dmgTile = state.tiles[Math.floor(target.y)]?.[Math.floor(target.x)];
   if (dmgTile) {
@@ -5317,6 +6154,14 @@ export function applyDamageToPawn(
       target.drafted = false;
       target.path = [];
       target.job = { type: 'idle', label: 'Downed! Needs rescue' };
+      const severeWounds = target.bodyParts
+        ? Object.values(target.bodyParts).filter((bp) => bp.status === 'wounded' || bp.status === 'critical').length
+        : 1;
+      const bedRestDays = Math.max(
+        computeRequiredBedRestDays(target.hp / Math.max(1, target.maxHp), severeWounds),
+        computeMandatoryBedRestDays(target.hp, target.maxHp, target.bleeding)
+      );
+      assignPawnMandatoryBedRest(state, target, bedRestDays, 'Combat trauma (downed)');
       sound.play('downed');
       haptic(40, state);
       addAlert(
@@ -6431,6 +7276,21 @@ function findBestExitTile(
 
 function assignColonistJob(state: GameState, pawn: Pawn) {
   if (pawn.awayOnExpeditionId) return;
+  const beingRescued = state.pawns.some(
+    (r) => r.id !== pawn.id && isCampColonist(r) && !r.downed && r.job.type === 'rescue' && r.job.targetId === pawn.id
+  );
+  if (!pawn.downed && !pawn.drafted && !beingRescued && isPawnOnMandatoryBedRest(pawn)) {
+    const medBed = findBestMedicalBedForPatient(state, pawn);
+    if (medBed) {
+      pawn.path = findPath(state, pawn.x, pawn.y, medBed.x + 0.5, medBed.y + 0.5, { faction: 'colony' });
+      pawn.job = { type: 'sleep', targetX: medBed.x, targetY: medBed.y, label: 'Recovering in bed' };
+    } else {
+      pawn.path = [];
+      pawn.job = { type: 'sleep', label: 'Recovering in bed' };
+    }
+    pawn.lastWorkReason = 'Mandatory medical bed rest';
+    return;
+  }
   const ambientTemp = getAmbientTemperature(state);
   const power = getColonyPower(state);
   if (chooseUtilityJob(state, pawn, ambientTemp, power.powered)) {
@@ -6884,10 +7744,18 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       return;
     }
     const tile = state.tiles[Math.floor(pawn.y)]?.[Math.floor(pawn.x)];
-    const inBed = job.targetX !== undefined; // Validated above, ground rest earns no bed bonus.
-    const isMedBed = inBed && tile?.structure?.type === 'med_bed';
+    const inBed = job.targetX !== undefined && isAnyMedicalBedTile(tile); // Validated above, ground rest earns no bed bonus.
+    const isMedBed = inBed && isHospitalBedTile(tile);
+    const hasVitals = inBed && hasNearbyVitalsMonitor(state, Math.floor(pawn.x), Math.floor(pawn.y));
+    const onMandatoryRest = isPawnOnMandatoryBedRest(pawn);
     if (job.label !== 'Recovering in bed') {
-      job.label = isMedBed ? 'Resting in Med Bed' : inBed ? 'Sleeping in Bed' : 'Sleeping on ground';
+      job.label = onMandatoryRest
+        ? 'Recovering in bed'
+        : isMedBed
+          ? 'Resting in Med Bed'
+          : inBed
+            ? 'Sleeping in Bed'
+            : 'Sleeping on ground';
     }
     const room = getRoomAt(state, pawn.x, pawn.y);
     const localThermal = getLiveRoomTemperatureAt(state, pawn.x, pawn.y);
@@ -6913,14 +7781,43 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     pawn.rest = Math.min(100, pawn.rest + restRate * dt * (inBed && sheltered && (room?.bedCount ?? 0) > 1 && pawn.origin?.limitation === "light_sleeper" ? 0.8 : 1));
     pawn.comfort = Math.min(100, (pawn.comfort ?? 70) + (inBed ? (sheltered ? 10 : 5) : 2) * thermalSleepMult * dt);
 
-    const healRate = (isMedBed ? 3.2 : inBed ? 1.5 : 0.65) * medTechBonus * hospitalBonus * cleanlinessHealMult;
-    if (pawn.hp < pawn.maxHp) {
+    const vitalsHealMult = hasVitals ? 1.2 : 1.0;
+    const healRate = (isMedBed ? 3.2 : inBed ? 1.5 : 0.65) * medTechBonus * hospitalBonus * cleanlinessHealMult * vitalsHealMult;
+    if (onMandatoryRest) {
+      const prevSec = Math.floor(Math.max(0, state.gameTime - dt));
+      const currSec = Math.floor(state.gameTime);
+      const extPawn = pawn as LiveMedPawn;
+      extPawn.inBedForRecovery = inBed;
+      if (currSec > prevSec) {
+        const rec = getPawnMedicalRecovery(pawn);
+        const tended = rec.lastTendedDay >= 0 && state.day - rec.lastTendedDay <= 2;
+        const stepRes = stepBedRestRecovery(rec, (currSec - prevSec) / SECONDS_PER_DAY, {
+          inBed,
+          inHospitalBed: isMedBed,
+          hasVitalsMonitor: hasVitals,
+          tended,
+          doctorSkill: extPawn.tendedDoctorSkill ?? 0,
+          currentDay: state.day,
+          currentHp: pawn.hp,
+          maxHp: pawn.maxHp,
+        });
+        storeSparseMedicalRecovery(pawn, stepRes.recovery);
+        extPawn.inBedForRecovery = inBed && stepRes.stillRestricted;
+        if (stepRes.newHp !== undefined) {
+          pawn.hp = Math.min(pawn.maxHp, Math.max(pawn.hp, stepRes.newHp));
+        }
+        if (stepRes.recoveredNow) {
+          addFloatingText(state, pawn.x, pawn.y - 0.65, 'Cleared for Duty!', '#4ade80');
+          addThought(pawn, 'recovered_bed_rest', 'Recovered after bed rest', 4, 120, state.gameTime);
+        }
+      }
+    } else if (pawn.hp < pawn.maxHp) {
       pawn.hp = Math.min(pawn.maxHp, pawn.hp + healRate * dt);
     }
     healPawnLimbs(pawn, healRate * 0.55 * dt);
 
     if (pawn.illness && isMedBed) {
-      pawn.illness.immunity = Math.min(1, pawn.illness.immunity + dt * 0.015 * medTechBonus * hospitalBonus * cleanlinessHealMult);
+      pawn.illness.immunity = Math.min(1, pawn.illness.immunity + dt * 0.015 * medTechBonus * hospitalBonus * cleanlinessHealMult * vitalsHealMult);
     }
     if (inBed) {
       if (tile?.structure?.history && !tile.structure.history.firstUserId) {
@@ -6956,8 +7853,9 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     } else {
       addThought(pawn, 'slept_ground', 'Slept on ground', -5, 100, state.gameTime);
     }
-    if (pawn.rest >= 96 && (pawn.hp >= pawn.maxHp * 0.85 || !isMedBed)) {
+    if (pawn.rest >= 96 && (pawn.hp >= pawn.maxHp * 0.85 || !isMedBed) && !isPawnOnMandatoryBedRest(pawn)) {
       if (tile?.structure?.claimedBy === pawn.id) tile.structure.claimedBy = undefined;
+      (pawn as LiveMedPawn).inBedForRecovery = false;
       pawn.job = { type: 'idle', label: 'Idle' };
     }
     return;
@@ -6969,11 +7867,13 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         (job.rescuePhase !== 'evacuating' && !patient.downed && recovering(state, patient)) ||
         (job.type === 'tend' && patient.bleeding <= 0 && patient.hp >= patient.maxHp * 0.92 &&
           !patient.illness && getPawnImpairment(patient).woundedParts.length === 0)) {
+      (pawn as LiveMedPawn).carryingPawnId = null;
       pawn.job = { type: 'idle', label: 'Idle' };
       pawn.path = [];
       return;
     }
     if (job.rescuePhase === 'evacuating' && (patient.downed || patient.bleeding > 0 || patient.drafted)) {
+      (pawn as LiveMedPawn).carryingPawnId = null;
       pawn.job = {type:'idle', label:'Evacuation interrupted'};
       pawn.path = [];
       return;
@@ -6981,23 +7881,27 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
     if (job.rescuePhase === 'evacuating') {
       const bed = state.tiles[job.targetY!]?.[job.targetX!];
       const target = {x: job.targetX! + 0.5, y: job.targetY! + 0.5};
-      const available = bed && (bed.structure?.type === 'bed' || bed.structure?.type === 'med_bed') &&
+      const available = isAnyMedicalBedTile(bed) &&
         !state.pawns.some(p => p !== patient && isCampColonist(p) && p.job.type === 'sleep' &&
-          p.job.targetX === bed.x && p.job.targetY === bed.y);
+          p.job.targetX === bed!.x && p.job.targetY === bed!.y);
       // Treatment is possible from an adjacent tile. Step up to the patient
       // before carrying them, even after loading an old save without a path.
       const pickup = pawn.x !== patient.x || pawn.y !== patient.y;
       const path = available && evacuationPath(state, pawn, pickup ? patient : target);
       if (!path) {
+        (pawn as LiveMedPawn).carryingPawnId = null;
         patient.job = { type: 'idle', label: 'Stable · no safe bed route' };
       } else {
         pawn.path = path;
         const arrived = movePawnAlongPath(state, pawn, dt * 0.78);
         if (pickup) return;
+        (pawn as LiveMedPawn).carryingPawnId = patient.id;
         patient.x = pawn.x;
         patient.y = pawn.y;
         if (!arrived) return;
-        patient.job = {type:'sleep', targetX: bed.x, targetY: bed.y, label:'Recovering in bed'};
+        (pawn as LiveMedPawn).carryingPawnId = null;
+        (patient as LiveMedPawn).inBedForRecovery = true;
+        patient.job = {type:'sleep', targetX: bed!.x, targetY: bed!.y, label:'Recovering in bed'};
       }
       pawn.path = [];
       pawn.job = {type: 'idle', label: 'Idle'};
@@ -7032,9 +7936,25 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
       if (wasDowned) {
         patient.downed = false;
         patient.stabilizedWhileDown = false;
+        const severeWounds = patient.bodyParts
+          ? Object.values(patient.bodyParts).filter((bp) => bp.status === 'wounded' || bp.status === 'critical').length
+          : 1;
+        const reqDays = Math.max(
+          1.5,
+          computeRequiredBedRestDays(patient.hp / Math.max(1, patient.maxHp), severeWounds)
+        );
+        assignPawnMandatoryBedRest(state, patient, reqDays, 'Post-rescue bed rest', {
+          doctorSkill: pawn.skills.medical,
+        });
         // Stabilize another casualty before escorting a stable patient.
         const urgent = state.pawns.some(p => p !== patient && urgentPatient(p) && p.bleeding > 0 && !activeMedic(state,p));
-        const bed = urgent ? null : planRest(state, patient, true);
+        const preferredBed = urgent ? null : findBestMedicalBedForPatient(state, patient);
+        const reachablePreferred =
+          preferredBed &&
+          evacuationPath(state, pawn, { x: preferredBed.x + 0.5, y: preferredBed.y + 0.5 })
+            ? preferredBed
+            : null;
+        const bed = urgent ? null : (reachablePreferred ?? planRest(state, patient, true));
         patient.path = [];
         if (bed) {
           patient.rest = Math.min(patient.rest, 55);
@@ -7050,6 +7970,12 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
         recordRescueBond(state, pawn, patient, addAlert);
         setSpeechBubble(patient, '❤️', state.gameTime, 5, `Thanks, ${pawn.name}!`);
       } else {
+        if (isPawnOnMandatoryBedRest(patient)) {
+          const curRec = getPawnMedicalRecovery(patient);
+          assignPawnMandatoryBedRest(state, patient, curRec.bedRestDaysRemaining, curRec.bedRestReason, {
+            doctorSkill: Math.max((patient as LiveMedPawn).tendedDoctorSkill ?? 0, pawn.skills.medical),
+          });
+        }
         adjustRelation(state, patient.id, pawn.id, 6, true);
       }
       if (pawn.lifeStats) pawn.lifeStats.patientsTended += 1;
@@ -8399,6 +9325,8 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   } else if (maxWh === 0) {
     state.batteryCharge = 0;
   }
+  stepBatteryZzzt(state, dt);
+  stepColonyOffBedRecovery(state, dt);
 
   // Ship Launch Endgame Sequence (Requires live 200W power, complete connected ship hull & pauses during Solar Flares!)
   if (state.shipLaunch.active) {

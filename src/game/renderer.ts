@@ -5535,6 +5535,14 @@ function drawPawnBody(
       drawColonistHelmet(ctx, pawn.helmet, bob, animTime, lowPerf, reducedMotion);
     }
 
+    // Wave 31: Passive prosthetics & bionics visual accents (wooden peg leg, steel prosthetic, cyan bionic limb / neural halo)
+    if (pawn.faction === 'colony' && !pawn.dead) {
+      const colonistImplants = resolveColonistProstheticsOverlay(state, pawn);
+      if (colonistImplants) {
+        drawColonistProstheticsOverlay(ctx, colonistImplants, bob, animTime, lowPerf);
+      }
+    }
+
     // Subtle cold frost breath puff when shivering in freezing air
     if (visual.isColdShivering && !reducedMotion && !lowPerf && zoom >= 0.85) {
       const bp = (animTime * 0.75 + pawnIdHash(pawn.id) * 3) % 1;
@@ -9649,6 +9657,11 @@ export function renderGame(
 
   // Wave 26: 2.5D Living Livestock Herd (chicken, goat, sheep, muffalo; read-only, capped <= 14)
   drawLivingLivestockHerd(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
+
+  // Wave 31: Passive 2.5D Frontier Life hooks (civic/faith landmarks, companion pets, horses & river craft; draws nothing on empty state)
+  drawLiveCivicLandmarks(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
+  drawLiveCompanionPets(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
+  drawLiveMountsAndVessels(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -20812,4 +20825,1759 @@ export function drawWave29PowerStructure(
 
   ctx.restore();
 }
+
+// ============================================================================
+// Wave 31 Track 5: 2.5D Frontier Life Visuals
+// (Prosthetics/Bionics on Colonists, Companion Pets, Tamed Horses & River Craft,
+//  Civic & Faith Landmarks — zero RNG calls, 0 NaN, lowPerf culling, deterministic)
+// ============================================================================
+
+export type Wave31ImplantTierVisual =
+  | 'natural'
+  | 'missing'
+  | 'peg_leg'
+  | 'wooden_hand'
+  | 'steel_prosthetic_leg'
+  | 'steel_prosthetic_arm'
+  | 'bionic_leg'
+  | 'bionic_arm'
+  | 'bionic_eye'
+  | 'neural_ai_chip';
+
+export interface ColonistProstheticsOverlaySpec {
+  left_leg?: Wave31ImplantTierVisual;
+  right_leg?: Wave31ImplantTierVisual;
+  left_arm?: Wave31ImplantTierVisual;
+  right_arm?: Wave31ImplantTierVisual;
+  eye?: Wave31ImplantTierVisual;
+  brain?: Wave31ImplantTierVisual;
+}
+
+export type CompanionPetVisualSpecies =
+  | 'tracker_dog'
+  | 'hauling_husky'
+  | 'guard_mastiff'
+  | 'hearth_cat';
+
+export const WAVE31_COMPANION_PET_SPECIES: readonly CompanionPetVisualSpecies[] = [
+  'tracker_dog',
+  'hauling_husky',
+  'guard_mastiff',
+  'hearth_cat',
+] as const;
+
+export type FrontierMountOrVesselKind =
+  | 'wild_horse'
+  | 'mounted_rider'
+  | 'fishing_pier'
+  | 'river_skiff'
+  | 'viking_longship'
+  | 'overland_wagon'
+  | 'steam_rover';
+
+export const WAVE31_MOUNT_OR_VESSEL_KINDS: readonly FrontierMountOrVesselKind[] = [
+  'wild_horse',
+  'mounted_rider',
+  'fishing_pier',
+  'river_skiff',
+  'viking_longship',
+  'overland_wagon',
+  'steam_rover',
+] as const;
+
+export type CivicLandmarkAccentKind =
+  | 'frontier_altar'
+  | 'singularity_shrine'
+  | 'mayor_manor'
+  | 'council_hall'
+  | 'wedding_pavilion'
+  | 'steel_citadel_wall'
+  | 'autodoor';
+
+export const WAVE31_CIVIC_LANDMARK_KINDS: readonly CivicLandmarkAccentKind[] = [
+  'frontier_altar',
+  'singularity_shrine',
+  'mayor_manor',
+  'council_hall',
+  'wedding_pavilion',
+  'steel_citadel_wall',
+  'autodoor',
+] as const;
+
+const WAVE31_COMPANION_PET_SET = new Set<string>(WAVE31_COMPANION_PET_SPECIES);
+const WAVE31_CIVIC_LANDMARK_SET = new Set<string>(WAVE31_CIVIC_LANDMARK_KINDS);
+
+function finiteOr(v: number, fallback = 0): number {
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function deterministicHash2D(a: number, b: number): number {
+  const s = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+function isActiveVisualImplant(tier: unknown): tier is Wave31ImplantTierVisual {
+  return (
+    tier === 'peg_leg' ||
+    tier === 'wooden_hand' ||
+    tier === 'steel_prosthetic_leg' ||
+    tier === 'steel_prosthetic_arm' ||
+    tier === 'bionic_leg' ||
+    tier === 'bionic_arm' ||
+    tier === 'bionic_eye' ||
+    tier === 'neural_ai_chip'
+  );
+}
+
+/**
+ * Passively extracts installed prosthetics/bionics for a colonist from either
+ * pawn-local implant records or colony livingExpansion/bionics state.
+ * Returns null when the colonist has no installed prosthetics or bionics.
+ */
+export function resolveColonistProstheticsOverlay(
+  state: GameState,
+  pawn: Pawn
+): ColonistProstheticsOverlaySpec | null {
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead) return null;
+  const pawnRec = pawn as unknown as {
+    implants?: Record<string, unknown>;
+    bionics?: Record<string, unknown>;
+  };
+  const stateRec = state as unknown as {
+    bionics?: { colonists?: Record<string, { implants?: Record<string, unknown> } | Record<string, unknown>> };
+    livingExpansion?: {
+      bionics?: { colonists?: Record<string, { implants?: Record<string, unknown> } | Record<string, unknown>> };
+    };
+  };
+
+  const stateEntry =
+    stateRec.livingExpansion?.bionics?.colonists?.[pawn.id] ??
+    stateRec.bionics?.colonists?.[pawn.id];
+  const stateImplants =
+    stateEntry && typeof stateEntry === 'object' && 'implants' in stateEntry
+      ? (stateEntry as { implants?: Record<string, unknown> }).implants
+      : (stateEntry as Record<string, unknown> | undefined);
+
+  const raw = pawnRec.implants ?? pawnRec.bionics ?? stateImplants;
+  if (!raw || typeof raw !== 'object') return null;
+
+  const out: ColonistProstheticsOverlaySpec = {};
+  let hasAny = false;
+  const slots: Array<keyof ColonistProstheticsOverlaySpec> = [
+    'left_leg',
+    'right_leg',
+    'left_arm',
+    'right_arm',
+    'eye',
+    'brain',
+  ];
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
+    const val = raw[slot];
+    if (isActiveVisualImplant(val)) {
+      out[slot] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : null;
+}
+
+/**
+ * Draws crisp 2.5D prosthetic & bionic visual accents on a colonist in local pawn space:
+ * - Wooden peg leg / wooden hand (`#78350f` with grain & brass/iron ferrule)
+ * - Brushed steel prosthetic leg / arm (`#94a3b8` with dark steel joint rivets)
+ * - Glowing cyan bionic leg / arm / eye & neural AI halo (`#38bdf8`, soft aura culled in `lowPerf`)
+ */
+export function drawColonistProstheticsOverlay(
+  ctx: CanvasRenderingContext2D,
+  implants: ColonistProstheticsOverlaySpec | null | undefined,
+  bob: number,
+  time: number,
+  lowPerf = false
+): void {
+  if (!implants) return;
+  const safeBob = finiteOr(bob, 0);
+  const safeTime = finiteOr(time, 0);
+
+  const hasAny =
+    isActiveVisualImplant(implants.left_leg) ||
+    isActiveVisualImplant(implants.right_leg) ||
+    isActiveVisualImplant(implants.left_arm) ||
+    isActiveVisualImplant(implants.right_arm) ||
+    isActiveVisualImplant(implants.eye) ||
+    isActiveVisualImplant(implants.brain);
+  if (!hasAny) return;
+
+  ctx.save();
+
+  const drawLegProsthetic = (side: -1 | 1, tier: Wave31ImplantTierVisual | undefined) => {
+    if (!isActiveVisualImplant(tier)) return;
+    const lx = side * 3.4;
+    const ly = 8.4 + safeBob;
+
+    if (tier === 'peg_leg') {
+      // Tapered carved wooden peg leg (#78350f) with iron foot ferrule
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(lx - 1.5, ly - 1.2);
+      ctx.lineTo(lx + 1.5, ly - 1.2);
+      ctx.lineTo(lx + 0.9, ly + 4.4);
+      ctx.lineTo(lx - 0.9, ly + 4.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Iron cuff & wood highlight
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(lx - 0.5, ly - 0.6, 0.9, 3.8);
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(lx - 1.0, ly + 3.6, 2.0, 1.1);
+    } else if (tier === 'steel_prosthetic_leg') {
+      // Brushed steel prosthetic leg (#94a3b8) with articulated knee bolt
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(lx - 1.6, ly - 1.4, 3.2, 5.6, 0.9);
+      ctx.fill();
+      ctx.stroke();
+
+      // Steel knee joint & metallic sheen
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(lx - 0.8, ly - 0.8, 1.0, 4.4);
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(lx, ly + 1.0, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (tier === 'bionic_leg') {
+      // Sleek titanium-and-cyan bionic leg (#38bdf8)
+      if (!lowPerf) {
+        const pulse = 0.28 + Math.sin(safeTime * 4.2 + side) * 0.08;
+        ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(lx, ly + 1.4, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.roundRect(lx - 1.7, ly - 1.4, 3.4, 5.8, 1.0);
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing cyan hydraulic servo strip
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(lx - 0.75, ly - 0.6, 1.5, 4.2);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(lx - 0.35, ly + 0.4, 0.7, 2.2);
+    }
+  };
+
+  const drawArmProsthetic = (side: -1 | 1, tier: Wave31ImplantTierVisual | undefined) => {
+    if (!isActiveVisualImplant(tier)) return;
+    const ax = side * 7.8;
+    const ay = 2.6 + safeBob;
+
+    if (tier === 'wooden_hand') {
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(ax - 1.5, ay - 1.8, 3.0, 4.2, 1.1);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(ax - 0.6, ay - 1.0, 1.0, 2.6);
+    } else if (tier === 'steel_prosthetic_arm') {
+      ctx.fillStyle = '#94a3b8';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.roundRect(ax - 1.6, ay - 2.2, 3.2, 5.2, 1.1);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(ax - 0.8, ay - 1.5, 1.0, 3.8);
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(ax, ay + 0.4, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (tier === 'bionic_arm') {
+      if (!lowPerf) {
+        const pulse = 0.3 + Math.sin(safeTime * 4.5 + side * 1.4) * 0.08;
+        ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(ax, ay + 0.4, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.roundRect(ax - 1.7, ay - 2.2, 3.4, 5.4, 1.1);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(ax - 0.75, ay - 1.3, 1.5, 3.6);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.arc(ax, ay + 0.5, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
+  drawLegProsthetic(-1, implants.left_leg);
+  drawLegProsthetic(1, implants.right_leg);
+  drawArmProsthetic(-1, implants.left_arm);
+  drawArmProsthetic(1, implants.right_arm);
+
+  // Glowing cyan bionic eye lens (#38bdf8)
+  if (implants.eye === 'bionic_eye') {
+    const ex = 2.5;
+    const ey = -7.2 + safeBob;
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.36)';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 2.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(ex, ey, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(ex, ey, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(ex - 0.25, ey - 0.25, 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Neural AI chip crown halo (#38bdf8) hovering delicately above brow
+  if (implants.brain === 'neural_ai_chip') {
+    const haloY = -15.6 + safeBob + Math.sin(safeTime * 2.8) * 0.55;
+    if (!lowPerf) {
+      const hGrad = ctx.createRadialGradient(0, haloY, 1.0, 0, haloY, 9.2);
+      hGrad.addColorStop(0, 'rgba(56, 189, 248, 0.42)');
+      hGrad.addColorStop(0.6, 'rgba(56, 189, 248, 0.14)');
+      hGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = hGrad;
+      ctx.beginPath();
+      ctx.arc(0, haloY, 9.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.ellipse(0, haloY, 6.4, 2.1, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Orbiting neural telemetry node
+    const nodeAngle = safeTime * 2.2;
+    const nx = Math.cos(nodeAngle) * 6.4;
+    const ny = haloY + Math.sin(nodeAngle) * 2.1;
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(nx, ny, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws crisp deterministic 2.5D companion pet sprites centered at world (x, y):
+ * - `tracker_dog`: lean chestnut scent-hound with alert ears, wagging tail & leather collar
+ * - `hauling_husky`: thick-coated slate & white Arctic husky with miniature saddle pack & ice-blue eyes
+ * - `guard_mastiff`: broad-chested dark umber mastiff with riveted steel guard collar
+ * - `hearth_cat`: sleek ginger frontier tabby with upright swaying tail, emerald eyes & brass bell
+ */
+export function drawCompanionPetSprite(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  species: CompanionPetVisualSpecies,
+  time: number,
+  lowPerf = false
+): void {
+  const sx = finiteOr(x, 0);
+  const sy = finiteOr(y, 0);
+  const safeTime = finiteOr(time, 0);
+  const seed = deterministicHash2D(sx * 0.13, sy * 0.17);
+  const bob = Math.sin(safeTime * 4.4 + seed * 6.28) * 0.85;
+  const tailWag = Math.sin(safeTime * 7.2 + seed * 6.28) * 2.4;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Soft 2.5D contact shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.2, species === 'hearth_cat' ? 6.8 : species === 'guard_mastiff' ? 10.4 : 8.8, 3.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (species === 'tracker_dog') {
+    // Wagging lean hound tail
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-6.8, 0.2 + bob);
+    ctx.quadraticCurveTo(-10.2, -2.4 + bob, -11.4, -5.2 + tailWag * 0.6 + bob);
+    ctx.stroke();
+
+    // Paws
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.ellipse(-4.4, 5.2 + bob * 0.3, 1.8, 1.3, 0, 0, Math.PI * 2);
+    ctx.ellipse(3.8, 5.2 - bob * 0.3, 1.8, 1.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lean chestnut hound body
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(-0.6, 1.2 + bob, 7.2, 4.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm tan saddle markings
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.ellipse(-1.2, 0.4 + bob, 4.4, 2.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Leather tracking collar & brass tag
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(3.4, -1.8 + bob);
+    ctx.lineTo(5.6, 1.4 + bob);
+    ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(5.4, 1.6 + bob, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Alert head & elongated tracking snout
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(6.2, -2.6 + bob, 4.1, 3.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#92400e';
+    ctx.beginPath();
+    ctx.ellipse(9.6, -1.8 + bob, 2.2, 1.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(11.3, -2.0 + bob, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Pointed hound ears & alert eye
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.moveTo(4.2, -5.2 + bob);
+    ctx.lineTo(5.8, -8.4 + bob);
+    ctx.lineTo(7.1, -5.0 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(7.4, -3.2 + bob, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle scent-trail tracking motes (culled in lowPerf)
+    if (!lowPerf) {
+      const sp = (safeTime * 0.9 + seed) % 1;
+      ctx.fillStyle = `rgba(251, 191, 36, ${(0.45 * (1 - sp)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(12.2 + sp * 4.5, -2.2 - sp * 2.8 + bob, 1.1 + sp * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (species === 'hauling_husky') {
+    // Plumed curled Arctic tail
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-6.8, -0.4 + bob);
+    ctx.quadraticCurveTo(-11.2, -3.6 + bob, -8.8, -6.8 + tailWag * 0.4 + bob);
+    ctx.stroke();
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-8.2, -2.2 + bob);
+    ctx.quadraticCurveTo(-10.6, -4.4 + bob, -8.8, -6.6 + tailWag * 0.4 + bob);
+    ctx.stroke();
+
+    // Snow-white paws
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.ellipse(-4.6, 5.2 + bob * 0.25, 2.0, 1.4, 0, 0, Math.PI * 2);
+    ctx.ellipse(4.0, 5.2 - bob * 0.25, 2.0, 1.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Stocky slate-grey & snow-white husky body
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(-0.4, 1.0 + bob, 7.8, 5.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.ellipse(0.6, 2.2 + bob, 5.8, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Miniature timber/leather hauling saddle-pack with brass buckle
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(-4.6, -2.6 + bob, 6.4, 4.4, 1.2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-2.0, -1.0 + bob, 1.5, 1.4);
+
+    // Husky head with white facial mask & bright cyan eyes
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(6.4, -2.6 + bob, 4.2, 3.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.ellipse(7.6, -1.8 + bob, 2.8, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Upright triangular ears
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.moveTo(4.0, -5.4 + bob);
+    ctx.lineTo(5.2, -8.8 + bob);
+    ctx.lineTo(6.8, -5.4 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(7.4, -3.1 + bob, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(10.2, -1.8 + bob, 0.85, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle crisp frost breath puff (culled in lowPerf)
+    if (!lowPerf) {
+      const fp = (safeTime * 0.7 + seed * 2.1) % 1;
+      ctx.fillStyle = `rgba(224, 242, 254, ${(0.42 * (1 - fp)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(11.4 + fp * 4.2, -2.0 - fp * 2.4 + bob, 1.2 + fp * 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (species === 'guard_mastiff') {
+    // Broad-shouldered muscular guard mastiff
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-7.8, 0.4 + bob * 0.6);
+    ctx.lineTo(-11.4, -2.0 + tailWag * 0.35 + bob * 0.6);
+    ctx.stroke();
+
+    // Heavy paws
+    ctx.fillStyle = '#292524';
+    ctx.beginPath();
+    ctx.ellipse(-5.2, 5.4, 2.3, 1.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(4.8, 5.4, 2.3, 1.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Broad umber & brindle torso
+    ctx.fillStyle = '#451a03';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.ellipse(0, 0.8 + bob * 0.6, 8.8, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.ellipse(1.4, 0.2 + bob * 0.6, 5.4, 3.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heavy spiked steel guard collar (#94a3b8)
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(4.2, -2.8 + bob * 0.6);
+    ctx.lineTo(6.4, 2.2 + bob * 0.6);
+    ctx.stroke();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.arc(4.8, -1.4 + bob * 0.6, 0.9, 0, Math.PI * 2);
+    ctx.arc(5.8, 0.8 + bob * 0.6, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heavy square mastiff head & muzzle
+    ctx.fillStyle = '#451a03';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(4.4, -6.2 + bob * 0.6, 6.8, 6.0, 2.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#292524';
+    ctx.beginPath();
+    ctx.roundRect(9.2, -4.0 + bob * 0.6, 2.8, 3.2, 1.0);
+    ctx.fill();
+
+    // Amber watchful eye
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(8.4, -4.2 + bob * 0.6, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle steel collar glint (culled in lowPerf)
+    if (!lowPerf) {
+      const glint = 0.35 + Math.sin(safeTime * 3.6 + seed * 6.28) * 0.25;
+      ctx.fillStyle = `rgba(226, 232, 240, ${glint.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(5.4, -0.2 + bob * 0.6, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `hearth_cat`: sleek ginger tabby with upright curving tail, emerald eyes & brass bell
+    const tailSway = Math.sin(safeTime * 3.4 + seed * 6.28) * 2.1;
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-5.0, 0.8 + bob * 0.7);
+    ctx.bezierCurveTo(-8.6, -1.6 + bob, -9.0 + tailSway * 0.5, -6.8 + bob, -6.4 + tailSway, -9.2 + bob);
+    ctx.stroke();
+
+    // Cream paws
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.ellipse(-3.2, 4.8, 1.5, 1.1, 0, 0, Math.PI * 2);
+    ctx.ellipse(2.8, 4.8, 1.5, 1.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Compact warm ginger body with subtle tabby stripes
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(-0.4, 1.6 + bob * 0.7, 5.4, 3.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(-2.4, -1.0 + bob * 0.7, 1.1, 3.2);
+    ctx.fillRect(-0.2, -1.2 + bob * 0.7, 1.1, 3.4);
+
+    // Cream chest & tiny brass collar bell
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.ellipse(3.4, 2.0 + bob * 0.7, 2.1, 2.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(4.2, 1.0 + bob * 0.7, 1.05, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Round feline head with upright triangular ears & emerald eyes
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(4.6, -2.4 + bob * 0.7, 3.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(2.2, -4.6 + bob * 0.7);
+    ctx.lineTo(3.0, -7.8 + bob * 0.7);
+    ctx.lineTo(4.4, -5.2 + bob * 0.7);
+    ctx.moveTo(4.8, -5.2 + bob * 0.7);
+    ctx.lineTo(6.4, -7.8 + bob * 0.7);
+    ctx.lineTo(7.2, -4.4 + bob * 0.7);
+    ctx.fill();
+
+    ctx.fillStyle = '#10b981';
+    ctx.beginPath();
+    ctx.arc(3.8, -2.6 + bob * 0.7, 0.8, 0, Math.PI * 2);
+    ctx.arc(6.0, -2.6 + bob * 0.7, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cozy hearth warmth mote (culled in lowPerf)
+    if (!lowPerf) {
+      const hp = (safeTime * 0.6 + seed * 3.1) % 1;
+      ctx.fillStyle = `rgba(253, 224, 71, ${(0.38 * (1 - hp)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(4.8 + Math.sin(hp * 6.28) * 1.6, -6.2 - hp * 4.5, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws crisp deterministic 2.5D frontier mounts, piers, river craft & overland vehicles
+ * centered at world (x, y):
+ * - `wild_horse`, `mounted_rider`, `fishing_pier`, `river_skiff`,
+ *   `viking_longship`, `overland_wagon`, `steam_rover`
+ */
+export function drawFrontierMountOrVessel(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  kind: FrontierMountOrVesselKind,
+  time: number,
+  lowPerf = false
+): void {
+  const sx = finiteOr(x, 0);
+  const sy = finiteOr(y, 0);
+  const safeTime = finiteOr(time, 0);
+  const seed = deterministicHash2D(sx * 0.09, sy * 0.11);
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  if (kind === 'wild_horse' || kind === 'mounted_rider') {
+    const stride = Math.sin(safeTime * 5.6 + seed * 6.28) * 2.2;
+    const bob = Math.abs(Math.sin(safeTime * 5.6 + seed * 6.28)) * 1.1;
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0, 10.6, 14.5, 4.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Swishing dark mane/tail
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-11.2, -1.2 - bob);
+    ctx.quadraticCurveTo(-15.4, 2.0 - bob, -14.8 + Math.sin(safeTime * 4.0 + seed) * 1.8, 6.8 - bob);
+    ctx.stroke();
+
+    // Animated hooves & legs
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(-7.2, 2.2 - bob);
+    ctx.lineTo(-7.8 - stride * 0.7, 9.8);
+    ctx.moveTo(-3.6, 2.4 - bob);
+    ctx.lineTo(-3.0 + stride * 0.7, 9.8);
+    ctx.moveTo(4.2, 2.2 - bob);
+    ctx.lineTo(4.8 - stride * 0.7, 9.8);
+    ctx.moveTo(7.8, 2.0 - bob);
+    ctx.lineTo(8.4 + stride * 0.7, 9.8);
+    ctx.stroke();
+
+    // Chestnut horse barrel & neck
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.ellipse(-0.4, -0.6 - bob, 11.4, 5.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Neck & head
+    ctx.beginPath();
+    ctx.moveTo(6.4, -4.4 - bob);
+    ctx.lineTo(10.8, -11.6 - bob);
+    ctx.lineTo(15.6, -9.2 - bob);
+    ctx.lineTo(14.2, -6.2 - bob);
+    ctx.lineTo(10.2, -5.8 - bob);
+    ctx.lineTo(8.8, 1.2 - bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Dark mane ridge & white facial blaze
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(6.6, -4.8 - bob);
+    ctx.lineTo(10.4, -11.4 - bob);
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(13.6, -9.2 - bob, 1.4, 2.2);
+
+    if (kind === 'mounted_rider') {
+      // Stitched leather saddle & brass stirrup
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.roundRect(-4.6, -6.8 - bob, 8.6, 5.2, 1.8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(-0.8, -1.6 - bob, 2.0, 2.4);
+
+      // Frontier mounted rider torso, cloak & brimmed hat
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(-3.6, -15.4 - bob, 7.6, 9.4, 2.6);
+      ctx.fill();
+      ctx.stroke();
+
+      // Scarf & rider head
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(-3.4, -14.8 - bob, 7.2, 1.8);
+      ctx.fillStyle = '#fed7aa';
+      ctx.beginPath();
+      ctx.arc(0.4, -17.6 - bob, 3.0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Frontier brimmed hat
+      ctx.fillStyle = '#78350f';
+      ctx.beginPath();
+      ctx.ellipse(0.4, -19.8 - bob, 5.2, 1.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.roundRect(-2.4, -22.2 - bob, 5.6, 2.8, 1.0);
+      ctx.fill();
+
+      // Leather reins to horse bit
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(3.4, -11.6 - bob);
+      ctx.lineTo(13.8, -7.2 - bob);
+      ctx.stroke();
+    }
+
+    // Hoof dust motes (culled in lowPerf)
+    if (!lowPerf) {
+      const dp = (safeTime * 1.1 + seed) % 1;
+      ctx.fillStyle = `rgba(214, 211, 209, ${(0.38 * (1 - dp)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(-9.2 - dp * 5.2, 9.2 - dp * 2.0, 1.6 + dp * 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'fishing_pier') {
+    // Water ripples around pilings (secondary rings culled in lowPerf)
+    if (!lowPerf) {
+      const rp = (safeTime * 0.55 + seed) % 1;
+      ctx.strokeStyle = `rgba(56, 189, 248, ${(0.42 * (1 - rp)).toFixed(2)})`;
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.ellipse(0, 6.2, 14.0 + rp * 6.5, 6.0 + rp * 2.8, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Submerged timber pilings
+    ctx.fillStyle = '#451a03';
+    const postXs = [-14, -4.5, 5.0, 14.2];
+    for (let i = 0; i < postXs.length; i++) {
+      ctx.fillRect(postXs[i] - 1.8, -6.2, 3.6, 17.0);
+    }
+
+    // Planked oak pier deck
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-16.5, -8.4, 33.0, 13.6, 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Wood slat seams
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.9;
+    for (let p = -12; p <= 12; p += 4.8) {
+      ctx.beginPath();
+      ctx.moveTo(p, -8.2);
+      ctx.lineTo(p, 5.0);
+      ctx.stroke();
+    }
+
+    // Mooring bollard & coiled hemp rope
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.arc(-11.5, -2.2, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#d6d3d1';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(-11.5, -2.2, 3.5, 0.2, Math.PI * 1.7);
+    ctx.stroke();
+
+    // Angled fishing rod & bobbing float
+    const bobberY = 8.4 + Math.sin(safeTime * 3.1 + seed * 6.28) * 1.1;
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(8.0, -3.0);
+    ctx.lineTo(17.6, -11.8);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.72)';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.moveTo(17.6, -11.8);
+    ctx.lineTo(17.8, bobberY);
+    ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(17.8, bobberY, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === 'river_skiff') {
+    const waveBob = Math.sin(safeTime * 2.8 + seed * 6.28) * 1.2;
+    const oarSweep = Math.sin(safeTime * 3.8 + seed * 6.28) * 2.2;
+
+    // Water wake ring
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 4.2 + waveBob * 0.4, 16.5, 6.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Paired wooden oars
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-2.0, -3.4 + waveBob);
+    ctx.lineTo(-5.4 + oarSweep, -11.6 + waveBob);
+    ctx.moveTo(-2.0, 3.4 + waveBob);
+    ctx.lineTo(-5.4 + oarSweep, 11.4 + waveBob);
+    ctx.stroke();
+
+    // Clinker timber skiff hull
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(16.0, waveBob);
+    ctx.quadraticCurveTo(6.5, -7.2 + waveBob, -14.0, -5.2 + waveBob);
+    ctx.lineTo(-15.5, waveBob);
+    ctx.lineTo(-14.0, 5.2 + waveBob);
+    ctx.quadraticCurveTo(6.5, 7.2 + waveBob, 16.0, waveBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Interior thwarts
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(-7.5, -4.0 + waveBob, 3.2, 8.0);
+    ctx.fillRect(1.5, -4.4 + waveBob, 3.2, 8.8);
+
+    // Bow amber lantern
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(12.2, waveBob, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
+      ctx.beginPath();
+      ctx.arc(12.2, waveBob, 5.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'viking_longship') {
+    const waveBob = Math.sin(safeTime * 2.2 + seed * 6.28) * 1.4;
+    const sailBillow = Math.sin(safeTime * 2.6 + seed * 6.28) * 1.4;
+
+    // Foaming longship wake (secondary foam culled in lowPerf)
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(-2.0, 6.2 + waveBob * 0.4, 24.0, 7.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    if (!lowPerf) {
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.32)';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.ellipse(-5.0, 6.6 + waveBob * 0.3, 28.0, 8.6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Sweeping oar bank
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1.3;
+    for (let o = -10; o <= 8; o += 6) {
+      ctx.beginPath();
+      ctx.moveTo(o, 4.2 + waveBob);
+      ctx.lineTo(o - 3.6, 11.4 + waveBob);
+      ctx.stroke();
+    }
+
+    // Long curved dark-oak hull with dragon-prow stempost
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(22.0, -7.8 + waveBob);
+    ctx.quadraticCurveTo(18.0, 4.8 + waveBob, 11.0, 6.4 + waveBob);
+    ctx.lineTo(-14.5, 6.4 + waveBob);
+    ctx.quadraticCurveTo(-20.0, 3.2 + waveBob, -21.5, -5.6 + waveBob);
+    ctx.quadraticCurveTo(-15.5, 0.4 + waveBob, -12.0, 0.4 + waveBob);
+    ctx.lineTo(11.5, 0.4 + waveBob);
+    ctx.quadraticCurveTo(16.5, -0.4 + waveBob, 22.0, -7.8 + waveBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Carved dragon-head prow finial
+    ctx.fillStyle = '#b45309';
+    ctx.beginPath();
+    ctx.arc(22.2, -8.4 + waveBob, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Row of round timber-and-steel gunwale shields
+    const shieldXs = [-9, -3, 3, 9];
+    for (let i = 0; i < shieldXs.length; i++) {
+      ctx.fillStyle = i % 2 === 0 ? '#94a3b8' : '#f59e0b';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.arc(shieldXs[i], 3.2 + waveBob, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Mast & billowed striped linen square sail
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(0, 1.0 + waveBob);
+    ctx.lineTo(0, -18.5 + waveBob);
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(-9.5, -16.2 + waveBob);
+    ctx.lineTo(9.5, -16.2 + waveBob);
+    ctx.quadraticCurveTo(11.5 + sailBillow, -9.6 + waveBob, 9.0, -3.2 + waveBob);
+    ctx.lineTo(-9.0, -3.2 + waveBob);
+    ctx.quadraticCurveTo(-7.0 + sailBillow, -9.6 + waveBob, -9.5, -16.2 + waveBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Sky-blue vertical sail stripes (Suite 203 safe: #0284c7)
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(-5.6, -15.6 + waveBob, 2.8, 12.0);
+    ctx.fillRect(2.8, -15.6 + waveBob, 2.8, 12.0);
+  } else if (kind === 'overland_wagon') {
+    const jolt = Math.sin(safeTime * 6.0 + seed * 6.28) * 0.65;
+
+    // Shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0, 10.2, 18.0, 5.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Timber wagon bed
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(-14.5, -1.6 + jolt, 29.0, 8.6, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Arched white canvas Conestoga prairie canopy
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(-13.8, -1.2 + jolt);
+    ctx.quadraticCurveTo(-13.0, -14.8 + jolt, 0, -15.4 + jolt);
+    ctx.quadraticCurveTo(13.0, -14.8 + jolt, 13.8, -1.2 + jolt);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Canopy hoop ribs
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(-5.0, -14.6 + jolt);
+    ctx.lineTo(-5.6, -1.4 + jolt);
+    ctx.moveTo(5.0, -14.6 + jolt);
+    ctx.lineTo(5.6, -1.4 + jolt);
+    ctx.stroke();
+
+    // Spoked wooden wheels with iron rims
+    const wheelXs = [-9.4, 9.4];
+    for (let i = 0; i < wheelXs.length; i++) {
+      const wx = wheelXs[i];
+      ctx.fillStyle = '#78350f';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(wx, 6.8, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(wx, 6.8, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Side amber lantern
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(14.8, 0.8 + jolt, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
+      ctx.beginPath();
+      ctx.arc(14.8, 0.8 + jolt, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `steam_rover`: riveted dark-iron chassis, brass boiler drum, twin wheels & steam puffs
+    const rumble = Math.sin(safeTime * 9.5 + seed * 6.28) * 0.55;
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(0, 10.4, 18.2, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Armored chassis
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(-15.5, -2.4 + rumble, 31.0, 9.6, 2.6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass steam boiler drum & pressure dial
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(-12.2, -10.8 + rumble, 16.4, 9.0, 3.2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(-4.0, -6.4 + rumble, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cab & brass chimney stack
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(4.4, -12.6 + rumble, 8.8, 10.6, 2.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(6.2, -10.6 + rumble, 5.2, 3.6);
+
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-10.4, -16.8 + rumble, 3.6, 6.4);
+
+    // Heavy treaded wheels
+    const wheelXs = [-10.0, 0.0, 10.0];
+    for (let i = 0; i < wheelXs.length; i++) {
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(wheelXs[i], 6.8, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Warm headlamp
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.arc(15.6, 1.2 + rumble, 1.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Deterministic rising white steam puffs (secondary plume culled in lowPerf)
+    const p1 = (safeTime * 0.85 + seed) % 1;
+    ctx.fillStyle = `rgba(241, 245, 249, ${(0.62 * (1 - p1)).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(-8.6 - p1 * 4.5, -18.2 - p1 * 8.5, 2.0 + p1 * 2.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (!lowPerf) {
+      const p2 = (safeTime * 0.85 + seed + 0.5) % 1;
+      ctx.fillStyle = `rgba(248, 250, 252, ${(0.45 * (1 - p2)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(-8.2 - p2 * 6.0, -20.0 - p2 * 10.2, 2.4 + p2 * 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws crisp deterministic 2.5D civic, faith, and fortification landmark accents
+ * anchored at tile top-left pixel (px, py):
+ * - `frontier_altar`, `singularity_shrine`, `mayor_manor`, `council_hall`,
+ *   `wedding_pavilion`, `steel_citadel_wall`, `autodoor`
+ */
+export function drawCivicLandmarkAccent(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  kind: CivicLandmarkAccentKind,
+  time: number,
+  lowPerf = false
+): void {
+  const sx = finiteOr(px, 0);
+  const sy = finiteOr(py, 0);
+  const safeTime = finiteOr(time, 0);
+  const cx = sx + TILE_SIZE * 0.5;
+  const cy = sy + TILE_SIZE * 0.5;
+  const seed = deterministicHash2D(sx * 0.07, sy * 0.09);
+
+  ctx.save();
+
+  if (kind === 'frontier_altar') {
+    // Stepped carved stone plinth
+    drawBuildingShadow(ctx, sx + 4.5, sy + 5.5, TILE_SIZE - 9, TILE_SIZE - 8, 4);
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(sx + 4.5, sy + 9.0, TILE_SIZE - 9, TILE_SIZE - 13, 3.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Ivory woven altar cloth with gold trim
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(sx + 8.0, sy + 11.2, TILE_SIZE - 16, TILE_SIZE - 18);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(sx + 8.0, sy + 11.2, TILE_SIZE - 16, 2.2);
+    ctx.fillRect(cx - 1.2, sy + 13.4, 2.4, 14.0);
+
+    // Twin flickering wax candles
+    const flicker = Math.sin(safeTime * 7.5 + seed * 6.28) * 0.6;
+    const candleXs = [cx - 8.2, cx + 8.2];
+    for (let i = 0; i < candleXs.length; i++) {
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(candleXs[i] - 1.4, sy + 14.6, 2.8, 6.2);
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(candleXs[i], sy + 13.2 + flicker * 0.3, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(candleXs[i], sy + 13.2 + flicker * 0.3, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Soft warm candlelight halo (culled in lowPerf)
+    if (!lowPerf) {
+      const aGrad = ctx.createRadialGradient(cx, cy - 2, 2, cx, cy - 2, 16);
+      aGrad.addColorStop(0, 'rgba(251, 191, 36, 0.28)');
+      aGrad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = aGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 2, 16, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'singularity_shrine') {
+    drawBuildingShadow(ctx, sx + 5.0, sy + 5.5, TILE_SIZE - 10, TILE_SIZE - 8.5, 5);
+
+    // Obsidian-steel octagonal dais with cyan circuit channels
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.roundRect(sx + 5.5, sy + 7.0, TILE_SIZE - 11, TILE_SIZE - 11, 5.0);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineWidth = 1.1;
+    ctx.strokeRect(sx + 9.0, sy + 10.5, TILE_SIZE - 18, TILE_SIZE - 18);
+
+    // Levitating cyan crystal prism
+    const hover = Math.sin(safeTime * 2.8 + seed * 6.28) * 1.4;
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.moveTo(cx, sy + 8.5 + hover);
+    ctx.lineTo(cx + 5.8, cy + hover);
+    ctx.lineTo(cx, sy + TILE_SIZE - 9.5 + hover);
+    ctx.lineTo(cx - 5.8, cy + hover);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(cx, cy + hover, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Orbiting telemetry ring & aura (culled in lowPerf)
+    if (!lowPerf) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + hover, 13.0, 4.4, -0.28, 0, Math.PI * 2);
+      ctx.stroke();
+      const ox = cx + Math.cos(safeTime * 2.1 + seed) * 12.6;
+      const oy = cy + hover + Math.sin(safeTime * 2.1 + seed) * 4.2;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(ox, oy, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'mayor_manor') {
+    drawBuildingShadow(ctx, sx + 3.5, sy + 4.5, TILE_SIZE - 7, TILE_SIZE - 6.5, 4);
+
+    // Stone manor facade
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(sx + 4.0, sy + 13.0, TILE_SIZE - 8, TILE_SIZE - 16, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pitched slate gable roof
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(sx + 2.5, sy + 14.5);
+    ctx.lineTo(cx, sy + 3.8);
+    ctx.lineTo(sx + TILE_SIZE - 2.5, sy + 14.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Golden civic finial weathervane
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(cx - 0.8, sy + 1.2, 1.6, 3.4);
+    ctx.fillRect(cx - 3.0, sy + 2.0, 6.0, 1.2);
+
+    // Timber double door & twin glowing mullioned windows
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(cx - 3.6, sy + 24.0, 7.2, 12.0);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(sx + 7.2, sy + 17.5, 5.4, 5.4);
+    ctx.fillRect(sx + TILE_SIZE - 12.6, sy + 17.5, 5.4, 5.4);
+
+    // Twin sky-blue civic banners
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(sx + 5.2, sy + 24.5, 2.6, 8.2);
+    ctx.fillRect(sx + TILE_SIZE - 7.8, sy + 24.5, 2.6, 8.2);
+
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(253, 224, 71, 0.22)';
+      ctx.beginPath();
+      ctx.arc(cx, sy + 20.5, 13.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'council_hall') {
+    drawBuildingShadow(ctx, sx + 3.5, sy + 4.5, TILE_SIZE - 7, TILE_SIZE - 6.5, 4);
+
+    // Colonnaded limestone facade
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(sx + 4.5, sy + 12.5, TILE_SIZE - 9, TILE_SIZE - 16);
+    ctx.strokeRect(sx + 4.5, sy + 12.5, TILE_SIZE - 9, TILE_SIZE - 16);
+
+    // Classical triangular pediment with golden scales emblem
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(sx + 3.0, sy + 13.0);
+    ctx.lineTo(cx, sy + 4.0);
+    ctx.lineTo(sx + TILE_SIZE - 3.0, sy + 13.0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(cx, sy + 9.2, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Four classical stone columns & oak entry
+    ctx.fillStyle = '#f8fafc';
+    const colXs = [sx + 7.2, sx + 13.2, sx + TILE_SIZE - 15.8, sx + TILE_SIZE - 9.8];
+    for (let i = 0; i < colXs.length; i++) {
+      ctx.fillRect(colXs[i], sy + 14.0, 2.6, 20.0);
+    }
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(cx - 3.4, sy + 22.0, 6.8, 12.5);
+
+    // Flanking bronze braziers
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(sx + 6.5, sy + 33.0, 1.8, 0, Math.PI * 2);
+    ctx.arc(sx + TILE_SIZE - 6.5, sy + 33.0, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      const em = 0.32 + Math.sin(safeTime * 6.2 + seed * 6.28) * 0.12;
+      ctx.fillStyle = `rgba(251, 191, 36, ${em.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(sx + 6.5, sy + 32.5, 4.6, 0, Math.PI * 2);
+      ctx.arc(sx + TILE_SIZE - 6.5, sy + 32.5, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'wedding_pavilion') {
+    drawBuildingShadow(ctx, sx + 4.5, sy + 5.5, TILE_SIZE - 9, TILE_SIZE - 8, 5);
+
+    // Circular white-timber floral gazebo base & golden aisle runner
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.arc(cx, cy + 2.0, 14.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(cx - 2.6, cy - 10.5, 5.2, 24.5);
+
+    // Curved white lattice arch with emerald vine garland & peach-gold blossoms
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 1.0, 11.2, Math.PI, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 1.0, 11.2, Math.PI + 0.15, Math.PI * 2 - 0.15);
+    ctx.stroke();
+
+    const flowerAngles = [Math.PI + 0.4, Math.PI + 1.0, Math.PI + 1.57, Math.PI + 2.15, Math.PI + 2.75];
+    for (let i = 0; i < flowerAngles.length; i++) {
+      const a = flowerAngles[i];
+      ctx.fillStyle = i % 2 === 0 ? '#fbbf24' : '#fdba74';
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * 11.2, cy - 1.0 + Math.sin(a) * 11.2, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Drifting blossom petals (culled in lowPerf)
+    if (!lowPerf) {
+      const pp = (safeTime * 0.45 + seed) % 1;
+      ctx.fillStyle = `rgba(253, 186, 116, ${(0.72 * (1 - pp)).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(cx - 6.0 + pp * 12.0, cy - 8.0 + pp * 14.0, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (kind === 'steel_citadel_wall') {
+    // Heavy sloped reinforced steel citadel parapet with crenellations
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(sx + 2.0, sy + 2.5, TILE_SIZE - 4, TILE_SIZE - 5, 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Raised armored bevel plate
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(sx + 4.5, sy + 5.0, TILE_SIZE - 9, TILE_SIZE - 10);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(sx + 4.5, sy + 5.0, TILE_SIZE - 9, 4.0);
+
+    // Top crenellated merlons & central recessed firing embrasure
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(sx + 4.5, sy + 2.5, 7.5, 4.0);
+    ctx.fillRect(cx - 3.75, sy + 2.5, 7.5, 4.0);
+    ctx.fillRect(sx + TILE_SIZE - 12.0, sy + 2.5, 7.5, 4.0);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - 4.5, cy - 1.5, 9.0, 3.4);
+
+    // Corner armor rivets (culled in lowPerf)
+    if (!lowPerf) {
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(sx + 7.5, sy + 11.5, 1.0, 0, Math.PI * 2);
+      ctx.arc(sx + TILE_SIZE - 7.5, sy + 11.5, 1.0, 0, Math.PI * 2);
+      ctx.arc(sx + 7.5, sy + TILE_SIZE - 8.5, 1.0, 0, Math.PI * 2);
+      ctx.arc(sx + TILE_SIZE - 7.5, sy + TILE_SIZE - 8.5, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `autodoor`: pneumatic split steel sliding door with optical sensor LED
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(sx + 3.0, sy + 4.0, TILE_SIZE - 6, TILE_SIZE - 8, 2.6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed steel split sliding leaves
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(sx + 6.0, sy + 8.0, cx - sx - 7.0, TILE_SIZE - 16);
+    ctx.fillRect(cx + 1.0, sy + 8.0, cx - sx - 7.0, TILE_SIZE - 16);
+
+    // Central amber hazard seam strip
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(cx - 1.0, sy + 8.0, 2.0, TILE_SIZE - 16);
+
+    // Optical motion sensor housing & emerald/cyan LED
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - 4.5, sy + 4.8, 9.0, 3.2);
+    ctx.fillStyle = '#10b981';
+    ctx.beginPath();
+    ctx.arc(cx - 1.6, sy + 6.4, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(cx + 1.8, sy + 6.4, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle optical scan beam (culled in lowPerf)
+    if (!lowPerf) {
+      const scanA = 0.22 + Math.sin(safeTime * 4.0 + seed * 6.28) * 0.08;
+      ctx.strokeStyle = `rgba(56, 189, 248, ${scanA.toFixed(2)})`;
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(cx, sy + 8.0);
+      ctx.lineTo(cx, sy + TILE_SIZE - 6.0);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive live rendering hook for active Wave 31 companion pets in colony state.
+ * Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveCompanionPets(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean
+): void {
+  const rec = state as unknown as {
+    companionPets?: Array<Record<string, unknown>>;
+    mayorPetsCiv?: { pets?: Array<Record<string, unknown>> };
+    livingExpansion?: { mayorPetsCiv?: { pets?: Array<Record<string, unknown>> } };
+  };
+  const pets =
+    rec.livingExpansion?.mayorPetsCiv?.pets ??
+    rec.mayorPetsCiv?.pets ??
+    rec.companionPets;
+  if (!Array.isArray(pets) || pets.length === 0) return;
+
+  const limit = Math.min(pets.length, lowPerf ? 6 : 12);
+  let drawn = 0;
+  for (let i = 0; i < pets.length && drawn < limit; i++) {
+    const pet = pets[i];
+    if (!pet || pet.alive === false || pet.dead === true) continue;
+    const sp = pet.species;
+    if (typeof sp !== 'string' || !WAVE31_COMPANION_PET_SET.has(sp)) continue;
+
+    // Resolve pet world position from explicit tile coords or bonded owner colonist
+    let tx = typeof pet.x === 'number' && Number.isFinite(pet.x) ? pet.x : NaN;
+    let ty = typeof pet.y === 'number' && Number.isFinite(pet.y) ? pet.y : NaN;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+      const ownerId = typeof pet.bondedColonistId === 'string' ? pet.bondedColonistId : null;
+      const owner = ownerId
+        ? state.pawns.find((p) => p.id === ownerId && !p.dead && !p.awayOnExpeditionId)
+        : state.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId);
+      if (!owner) continue;
+      tx = owner.x + 0.65 + (i % 3) * 0.25;
+      ty = owner.y + 0.35;
+    }
+    if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+    drawCompanionPetSprite(
+      ctx,
+      tx * TILE_SIZE,
+      ty * TILE_SIZE,
+      sp as CompanionPetVisualSpecies,
+      animTime,
+      lowPerf
+    );
+    drawn++;
+  }
+}
+
+/**
+ * Passive live rendering hook for active Wave 31 horses, fishing piers, and transport vehicles.
+ * Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveMountsAndVessels(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean
+): void {
+  const rec = state as unknown as {
+    frontierTransport?: {
+      horses?: Array<Record<string, unknown>>;
+      piers?: Array<Record<string, unknown>>;
+      fleet?: { vehicles?: Array<Record<string, unknown>> };
+    };
+    livingExpansion?: {
+      frontierTransport?: {
+        horses?: Array<Record<string, unknown>>;
+        piers?: Array<Record<string, unknown>>;
+        fleet?: { vehicles?: Array<Record<string, unknown>> };
+      };
+    };
+  };
+  const ft = rec.livingExpansion?.frontierTransport ?? rec.frontierTransport;
+  if (!ft || typeof ft !== 'object') return;
+
+  // 1. Fishing piers
+  if (Array.isArray(ft.piers)) {
+    const cap = Math.min(ft.piers.length, lowPerf ? 4 : 8);
+    for (let i = 0; i < cap; i++) {
+      const pier = ft.piers[i];
+      if (!pier) continue;
+      const tx = typeof pier.x === 'number' && Number.isFinite(pier.x) ? pier.x : NaN;
+      const ty = typeof pier.y === 'number' && Number.isFinite(pier.y) ? pier.y : NaN;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+      if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+      drawFrontierMountOrVessel(ctx, (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, 'fishing_pier', animTime, lowPerf);
+    }
+  }
+
+  // 2. Wild & tamed/mounted horses
+  if (Array.isArray(ft.horses)) {
+    const cap = Math.min(ft.horses.length, lowPerf ? 5 : 10);
+    for (let i = 0; i < cap; i++) {
+      const horse = ft.horses[i];
+      if (!horse || horse.alive === false) continue;
+      const riderId = typeof horse.riderColonistId === 'string' ? horse.riderColonistId : null;
+      let tx = typeof horse.x === 'number' && Number.isFinite(horse.x) ? horse.x : NaN;
+      let ty = typeof horse.y === 'number' && Number.isFinite(horse.y) ? horse.y : NaN;
+      if ((!Number.isFinite(tx) || !Number.isFinite(ty)) && riderId) {
+        const rider = state.pawns.find((p) => p.id === riderId && !p.dead && !p.awayOnExpeditionId);
+        if (rider) {
+          tx = rider.x;
+          ty = rider.y;
+        }
+      }
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+      if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+      const kind: FrontierMountOrVesselKind = riderId ? 'mounted_rider' : 'wild_horse';
+      drawFrontierMountOrVessel(ctx, tx * TILE_SIZE, ty * TILE_SIZE, kind, animTime, lowPerf);
+    }
+  }
+
+  // 3. Moored/parked transport vehicles (skiff, longship, wagon, steam rover)
+  const vehicles = ft.fleet?.vehicles;
+  if (Array.isArray(vehicles)) {
+    const cap = Math.min(vehicles.length, lowPerf ? 4 : 8);
+    for (let i = 0; i < cap; i++) {
+      const v = vehicles[i];
+      if (!v || v.inTransit === true) continue;
+      const tx = typeof v.x === 'number' && Number.isFinite(v.x) ? v.x : NaN;
+      const ty = typeof v.y === 'number' && Number.isFinite(v.y) ? v.y : NaN;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+      if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+      const mode = String(v.modeId ?? v.kind ?? '');
+      const kind: FrontierMountOrVesselKind | null =
+        mode === 'river_skiff' || mode === 'skiff'
+          ? 'river_skiff'
+          : mode === 'viking_longship' || mode === 'longship'
+            ? 'viking_longship'
+            : mode === 'overland_wagon' || mode === 'wagon' || mode === 'stagecoach'
+              ? 'overland_wagon'
+              : mode === 'steam_rover' || mode === 'steam_truck'
+                ? 'steam_rover'
+                : null;
+      if (!kind) continue;
+      drawFrontierMountOrVessel(ctx, (tx + 0.5) * TILE_SIZE, (ty + 0.5) * TILE_SIZE, kind, animTime, lowPerf);
+    }
+  }
+}
+
+/**
+ * Passive live rendering hook for active Wave 31 civic, faith & citadel landmarks.
+ * Draws nothing on an empty colony/depot map.
+ */
+export function drawLiveCivicLandmarks(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean
+): void {
+  const y0 = Math.max(0, Math.floor(minY));
+  const y1 = Math.min(state.height - 1, Math.ceil(maxY));
+  const x0 = Math.max(0, Math.floor(minX));
+  const x1 = Math.min(state.width - 1, Math.ceil(maxX));
+
+  for (let ty = y0; ty <= y1; ty++) {
+    const row = state.tiles[ty];
+    if (!row) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      const st = row[tx]?.structure;
+      if (!st) continue;
+      const stType = st.type as string;
+      if (WAVE31_CIVIC_LANDMARK_SET.has(stType)) {
+        drawCivicLandmarkAccent(
+          ctx,
+          tx * TILE_SIZE,
+          ty * TILE_SIZE,
+          stType as CivicLandmarkAccentKind,
+          animTime,
+          lowPerf
+        );
+      }
+    }
+  }
+
+  // Also passively render built landmarks recorded in livingExpansion.mayorPetsCiv.landmarks if they carry tile coordinates
+  const rec = state as unknown as {
+    mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> };
+    livingExpansion?: { mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> } };
+  };
+  const landmarks = rec.livingExpansion?.mayorPetsCiv?.landmarks ?? rec.mayorPetsCiv?.landmarks;
+  if (!Array.isArray(landmarks) || landmarks.length === 0) return;
+  for (let i = 0; i < landmarks.length; i++) {
+    const lm = landmarks[i];
+    if (!lm || lm.built === false) continue;
+    const kind = lm.id ?? lm.kind;
+    if (typeof kind !== 'string' || !WAVE31_CIVIC_LANDMARK_SET.has(kind)) continue;
+    const tx = typeof lm.x === 'number' && Number.isFinite(lm.x) ? lm.x : NaN;
+    const ty = typeof lm.y === 'number' && Number.isFinite(lm.y) ? lm.y : NaN;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+    drawCivicLandmarkAccent(ctx, tx * TILE_SIZE, ty * TILE_SIZE, kind as CivicLandmarkAccentKind, animTime, lowPerf);
+  }
+}
+
 

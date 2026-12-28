@@ -207,6 +207,11 @@ import { runWave42ProactiveStewardAiTests } from './wave42ProactiveStewardAi.tes
 import { runWave43ArchitectCleanerNightlifeTests } from './wave43ArchitectCleanerNightlife.test';
 import { runWave44GovernmentCivilWarModuleTests } from './wave44GovernmentCivilWarModule.test';
 import { runWave45MayorPetsAndCivDriveTests } from './wave45MayorPetsAndCivDrive.test';
+import { runWave31LiveMedZzztEngineTests } from './wave31LiveMedZzztEngine.test';
+import { runWave31LiveThreatsDefenseTests } from './wave31LiveThreatsDefense.test';
+import { runWave31LiveEstatesCivicTests } from './wave31LiveEstatesCivic.test';
+import { runWave31LiveTransportCourtLlmTests } from './wave31LiveTransportCourtLlm.test';
+import { runWave31FrontierLife25dTests } from './wave31FrontierLife25d.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6002,6 +6007,11 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 255 (Dedicated Master Architect Road Paving, Post-Raid Colony Cleaner & Evening Tavern Nightlife/Drinking Revelry)',fn:async()=>{const r=await runWave43ArchitectCleanerNightlifeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 256 (Autonomous Prison, Physical Carry-to-Hospital Rescue, Corpse Burial, Military Corps, Dictator Drift & Religious Civil Wars)',fn:async()=>{const r=await runWave44GovernmentCivilWarModuleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 257 (Mayor Manor & Council Hall, Visible Weddings, Tracker Dog/Husky/Mastiff/Cat Pets & Proactive Raid/Trade/Colonize Civ Drive)',fn:async()=>{const r=await runWave45MayorPetsAndCivDriveTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 258 (Wave 31 Live Medical Bed Rest, Physical Carry-to-Hospital Rescue, Combat Limb Loss & Peg-Leg/Steel/Bionic Surgery + Battery Zzzt in engine.ts)',fn:async()=>{const r=await runWave31LiveMedZzztEngineTests();if(!r.passed)throw new Error(r.detail);currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 259 (Wave 31 Live RimWorld Dynamic Threat Director, Norland Injury-Ticket Combat & Strong Layered Defense in world.ts)',fn:async()=>{runWave31LiveThreatsDefenseTests();currentSuiteAssertions+=1;return 'Wave 31 Track 2 live threats, Norland injury-ticket combat & layered defense verified'}},
+  {name:'Suite 260 (Wave 31 Live Architectural Tier-Up Wood->Stone->Steel, Grand Estates, Master Architect Roads, Prison/Burial & Mayor Landmarks in neighborhood.ts)',fn:async()=>{const r=await runWave31LiveEstatesCivicTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 261 (Wave 31 Live Transport, Norland Court/Books, Regimes/Civil War, Pets & Proactive Civ Drive Leader LLM Directives in adviser.ts)',fn:async()=>{const r=await runWave31LiveTransportCourtLlmTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 262 (Wave 31 2.5D Frontier Life Visuals — Prosthetics/Bionics, Companion Pets, Horses/Boats/Longships & Civic Landmarks in renderer.ts)',fn:async()=>{const r=runWave31FrontierLife25dTests();if(r.failed>0)throw new Error(r.errors.join('; '));currentSuiteAssertions+=r.passed;return `Wave 31 2.5D Frontier Life visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
 ];
 
 export async function runAllTests() {

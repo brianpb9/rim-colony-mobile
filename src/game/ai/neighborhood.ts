@@ -35,6 +35,39 @@ import { emitLiving, handsFreeActive } from './living';
 import { reportedSide } from './readiness';
 import { analyzeAllRooms, getColonyCouples, getRoomTemperature, type RoomDynamicsReport } from './roomDynamics';
 import { ensureHallRoofSupport } from './structuralSupport';
+import {
+  GRAND_BLUEPRINTS,
+  UPGRADE_COSTS,
+  computeWallUpgradeBatch,
+  createInitialArchitecturalEvolutionState,
+  determineArchitectureTier,
+  planNextCivilizationExpansion,
+  type ArchitecturalEvolutionState,
+  type ArchitectureTier,
+  type CivilizationSnapshot,
+  type GrandBlueprintCell,
+  type GrandBlueprintId,
+  type UpgradeableTile,
+} from '../systems/architecturalEvolution';
+import {
+  assignMasterArchitect,
+  computeColonyCivicPride,
+  createArchitectCleanerNightlifeState,
+  planColonyRoadNetwork,
+  type ArchitectCleanerNightlifeState,
+} from '../systems/architectCleanerNightlife';
+import {
+  evaluateUnburiedFallenMood,
+  planAutonomousBurial,
+  planAutonomousPrisonAndCaptives,
+  type UnburiedBodyRecord,
+} from '../systems/governmentCivilWar';
+import {
+  planMayorAndCivicLandmarks,
+  type CivicBlueprintCell,
+  type CivicLandmarkId,
+  type EngagedCoupleSnapshot,
+} from '../systems/mayorPetsAndCivDrive';
 
 // The receipt survives a reload or a changed layout. A player's cancellation
 // cannot be mistaken for permission to buy another house.
@@ -742,6 +775,13 @@ function selectNextExpansionCandidate(s: GameState): {
     s.resources.wood >= 60 &&
     (completedPrivate >= 1 || privateRoomCount >= 1) &&
     (!hasCoreProductionDistrict || !hasCoreSocialDistrict);
+  // Day 12+ Architectural Evolution: yield tiny 4x4 repeating boxes once stone masonry
+  // is unlocked and surplus stone exists so the Civilization Architect builds 7x7 Grand Estates.
+  const yieldForGrandEstates =
+    s.day >= 12 &&
+    Boolean(s.research.unlocked.stonecutting) &&
+    s.resources.stone >= 140 &&
+    (completedPrivate >= 1 || privateRoomCount >= 1);
   const targetTownPrivate =
     surplusWood && residents.length >= 4
       ? Math.min(6, Math.max(2, Math.floor(residents.length * 0.75)))
@@ -752,6 +792,7 @@ function selectNextExpansionCandidate(s: GameState): {
     !reactorPending &&
     !irrigatorPending &&
     !yieldForDistrictVariety &&
+    !yieldForGrandEstates &&
     s.day >= 6 &&
     (idx.structureCounts.research_bench ?? 0) > 0 &&
     completedPrivate < targetTownPrivate &&
@@ -1162,6 +1203,9 @@ interface CivLedger {
   vetoedKeys: Set<string>;
   completedKeys: Set<string>;
   breachCooldownUntil: Map<string, number>;
+  acnState: ArchitectCleanerNightlifeState;
+  archEvoState: ArchitecturalEvolutionState;
+  steelReinforcedWalls: Set<string>;
 }
 
 const civLedgers = new WeakMap<GameState, CivLedger>();
@@ -1176,6 +1220,9 @@ function getCivLedger(s: GameState): CivLedger {
       vetoedKeys: new Set(),
       completedKeys: new Set(),
       breachCooldownUntil: new Map(),
+      acnState: createArchitectCleanerNightlifeState(s.mapSeed ?? 4301),
+      archEvoState: createInitialArchitecturalEvolutionState(),
+      steelReinforcedWalls: new Set(),
     };
     civLedgers.set(s, ledger);
   }
@@ -1527,11 +1574,12 @@ function findSpaciousHallPlot(
   radius: number,
   builder: { x: number; y: number },
   width = 5,
-  height = 5
+  height = 5,
+  maxSearchRadius = 18
 ): Point | null {
   const idx = getColonyIndex(s);
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
-  const maxR = Math.min(radius, 18);
+  const maxR = Math.min(radius, maxSearchRadius);
   const doorDx = Math.floor((width - 1) / 2);
   const doorDy = height - 1;
   const candidates: Array<{ x: number; y: number; score: number }> = [];
@@ -3230,6 +3278,272 @@ export function civilizationWoodDemand(s: GameState): number {
   return setResult(0, 10);
 }
 
+// ============================================================================
+// Wave 31 Track 3 — Live Estates, Master Architect Roads, Prison/Burial & Civic Landmarks
+// ============================================================================
+
+function mapGrandBlueprintCellsToReal(
+  site: Point,
+  cells: readonly GrandBlueprintCell[],
+  useStone: boolean
+): Cell[] {
+  const wall: StructureType = useStone ? 'stone_wall' : 'wood_wall';
+  const floor: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+  const mapped: Cell[] = [];
+  for (const cell of cells) {
+    let structure: StructureType | null = null;
+    if (cell.structure) {
+      switch (cell.structure) {
+        case 'wood_wall':
+          structure = wall;
+          break;
+        case 'stone_wall':
+        case 'steel_wall':
+        case 'plasteel_wall':
+        case 'embrasure_wall':
+          structure = wall;
+          break;
+        case 'door':
+        case 'autodoor':
+          structure = 'door';
+          break;
+        case 'double_bed':
+        case 'royal_bed':
+        case 'bed':
+          structure = 'bed';
+          break;
+        case 'hospital_bed':
+          structure = 'med_bed';
+          break;
+        case 'dresser':
+        case 'end_table':
+        case 'shelf':
+        case 'medicine_shelf':
+        case 'trade_stall':
+        case 'sculpture_plinth':
+        case 'relic_pedestal':
+          structure = 'shelf';
+          break;
+        case 'table':
+        case 'altar':
+          structure = 'table';
+          break;
+        case 'hearth_lamp':
+        case 'lantern':
+        case 'lamp':
+          structure = 'torch';
+          break;
+        default:
+          structure = floor;
+          break;
+      }
+    } else if (cell.floor) {
+      structure = cell.floor === 'wood_floor' ? 'wood_floor' : floor;
+    }
+    if (structure) {
+      mapped.push({ x: site.x + cell.dx, y: site.y + cell.dy, structure });
+    }
+  }
+  return mapped;
+}
+
+function mapCivicLandmarkCellsToReal(
+  site: Point,
+  cells: readonly CivicBlueprintCell[]
+): Cell[] {
+  const mapped: Cell[] = [];
+  for (const cell of cells) {
+    let structure: StructureType | null = null;
+    if (cell.structure) {
+      switch (cell.structure) {
+        case 'stone_wall':
+        case 'steel_wall':
+          structure = 'stone_wall';
+          break;
+        case 'wood_wall':
+          structure = 'wood_wall';
+          break;
+        case 'door':
+          structure = 'door';
+          break;
+        case 'royal_bed':
+          structure = 'bed';
+          break;
+        case 'executive_desk':
+        case 'council_table':
+        case 'banquet_table':
+        case 'speaker_podium':
+          structure = 'table';
+          break;
+        case 'sculpture_plinth':
+        case 'colony_banner':
+          structure = 'shelf';
+          break;
+        case 'lantern':
+        case 'flower_brazier':
+        case 'hearth_arch':
+          structure = 'torch';
+          break;
+        case 'council_chair':
+          structure = 'stone_floor';
+          break;
+        default:
+          structure = 'stone_floor';
+          break;
+      }
+    } else if (cell.floor) {
+      structure = cell.floor === 'wood_floor' ? 'wood_floor' : 'stone_floor';
+    }
+    if (structure) {
+      mapped.push({ x: site.x + cell.dx, y: site.y + cell.dy, structure });
+    }
+  }
+  return mapped;
+}
+
+function collectUpgradeableWallTiles(
+  s: GameState,
+  radius: number,
+  ledger: CivLedger
+): {
+  woodWalls: UpgradeableTile[];
+  stoneWalls: UpgradeableTile[];
+  reinforcedSteelCount: number;
+} {
+  const idx = getColonyIndex(s);
+  const woodWalls: UpgradeableTile[] = [];
+  const stoneWalls: UpgradeableTile[] = [];
+  let reinforcedSteelCount = 0;
+
+  const isWallAdjacentToEnclosed = (x: number, y: number): boolean =>
+    offsets.some(([dx, dy]) => isTileEnclosed(s, x + dx, y + dy));
+
+  for (const t of idx.structureTiles.wood_wall ?? []) {
+    if (!t.structure || t.blueprint || !withinArea(s, t, radius)) continue;
+    const role = isWallAdjacentToEnclosed(t.x, t.y) ? 'hall' : 'perimeter';
+    woodWalls.push({
+      x: t.x,
+      y: t.y,
+      kind: 'wood_wall',
+      role,
+      hpRatio: t.structure.maxHp > 0 ? t.structure.hp / t.structure.maxHp : 1,
+    });
+  }
+
+  for (const t of idx.structureTiles.stone_wall ?? []) {
+    if (!t.structure || t.blueprint || !withinArea(s, t, radius)) continue;
+    const key = `${t.x},${t.y}`;
+    if (
+      t.structure.qualityTitle === 'Reinforced Steel Citadel' ||
+      ledger.steelReinforcedWalls.has(key)
+    ) {
+      reinforcedSteelCount++;
+      continue;
+    }
+    const role = isWallAdjacentToEnclosed(t.x, t.y) ? 'hall' : 'perimeter';
+    stoneWalls.push({
+      x: t.x,
+      y: t.y,
+      kind: 'stone_wall',
+      role,
+      hpRatio: t.structure.maxHp > 0 ? t.structure.hp / t.structure.maxHp : 1,
+    });
+  }
+
+  woodWalls.sort((a, b) => a.y - b.y || a.x - b.x);
+  stoneWalls.sort((a, b) => a.y - b.y || a.x - b.x);
+  return { woodWalls, stoneWalls, reinforcedSteelCount };
+}
+
+function buildLiveCivilizationSnapshot(
+  s: GameState,
+  ledger: CivLedger,
+  radius: number
+): CivilizationSnapshot {
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  const unlockedTech = Object.entries(s.research.unlocked)
+    .filter(([, unlocked]) => Boolean(unlocked))
+    .map(([techId]) => techId);
+  const wallScan = collectUpgradeableWallTiles(s, radius, ledger);
+  let woodFloorCount = 0;
+  let stoneFloorCount = 0;
+  for (let y = 0; y < s.height; y++) {
+    const row = s.tiles[y];
+    for (let x = 0; x < s.width; x++) {
+      const terrain = row[x].terrain;
+      if (terrain === 'wood_floor') woodFloorCount++;
+      else if (terrain === 'stone_floor') stoneFloorCount++;
+    }
+  }
+  const pwr = getColonyPower(s);
+  return {
+    day: s.day,
+    population: Math.max(1, residents.length),
+    marriedCouples: getColonyCouples(s).length,
+    unlockedTech,
+    resources: {
+      wood: s.resources.wood,
+      stone: s.resources.stone,
+      steel: s.resources.steel,
+      component: s.resources.component ?? 0,
+      chemfuel: s.resources.chemfuel ?? 0,
+      silver: s.resources.silver ?? 0,
+    },
+    woodWallCount: c.wood_wall ?? 0,
+    stoneWallCount: c.stone_wall ?? 0,
+    steelWallCount: wallScan.reinforcedSteelCount,
+    woodFloorCount,
+    stoneFloorCount,
+    doorCount: c.door ?? 0,
+    builtBlueprints: { ...ledger.archEvoState.builtBlueprints },
+    powerSurplusW: pwr.generated - pwr.demand,
+    existingWalls: [...wallScan.woodWalls, ...wallScan.stoneWalls],
+  };
+}
+
+export interface LiveEstatesCivicStatus {
+  architectureTier: ArchitectureTier;
+  woodWalls: number;
+  stoneWalls: number;
+  steelReinforcedWalls: number;
+  builtGrandBlueprints: Partial<Record<GrandBlueprintId, number>>;
+  completedCivicLandmarks: CivicLandmarkId[];
+  hasPrisonCell: boolean;
+  graveCount: number;
+  unburiedFallenCount: number;
+  masterArchitectName: string | null;
+  roadCivicPrideScore: number;
+}
+
+export function getLiveEstatesCivicStatus(s: GameState): LiveEstatesCivicStatus {
+  const ledger = getCivLedger(s);
+  const idx = getColonyIndex(s);
+  const radius = s.autonomy?.policy.radius ?? 24;
+  const snapshot = buildLiveCivilizationSnapshot(s, ledger, radius);
+  const tier = determineArchitectureTier(snapshot);
+  const plan = planColonyRoadNetwork(s, ledger.acnState);
+  const pride = computeColonyCivicPride(s, ledger.acnState, plan);
+  const civicIds: CivicLandmarkId[] = ['mayor_manor', 'council_hall', 'wedding_pavilion'];
+  const completedCivicLandmarks = civicIds.filter((id) => ledger.completedKeys.has(id));
+  const fallenCount = s.pawns.filter((p) => p.faction === 'colony' && p.dead).length;
+  const graveCount = idx.structureCounts.grave ?? 0;
+  return {
+    architectureTier: tier,
+    woodWalls: snapshot.woodWallCount,
+    stoneWalls: snapshot.stoneWallCount,
+    steelReinforcedWalls: snapshot.steelWallCount,
+    builtGrandBlueprints: { ...ledger.archEvoState.builtBlueprints },
+    completedCivicLandmarks,
+    hasPrisonCell: (idx.structureCounts.prison_bed ?? 0) > 0,
+    graveCount,
+    unburiedFallenCount: Math.max(0, fallenCount - graveCount),
+    masterArchitectName: ledger.acnState.architectName,
+    roadCivicPrideScore: pride.civicPrideScore,
+  };
+}
+
 /**
  * Steps autonomous breach repair and Phase 2-4 biome-aware multi-district civilization builds
  * (District 1: Production Hall & craft workshops; District 2: Frontier Tavern, Hearth Cafe &
@@ -3259,9 +3573,11 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const t = s.tiles[cell.y]?.[cell.x];
       if (!t) continue;
       const built =
-        cell.structure === 'wood_floor' || cell.structure === 'stone_floor'
-          ? paved(t)
-          : t.structure?.type === cell.structure;
+        cell.structure === 'stone_floor'
+          ? t.terrain === 'stone_floor'
+          : cell.structure === 'wood_floor'
+            ? paved(t)
+            : t.structure?.type === cell.structure;
       if (built) done++;
       else if (t.blueprint?.projectId === order.id && t.blueprint.structure === cell.structure) {
         pending++;
@@ -3272,6 +3588,15 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       ledger.completedKeys.add(order.key);
       if (order.key === 'indoor_supply_depot') {
         designateIndoorDepotStockpileTiles(s, order.orders);
+      }
+      if (order.key.startsWith('grand_estate_')) {
+        ledger.archEvoState.builtBlueprints.grand_family_estate =
+          (ledger.archEvoState.builtBlueprints.grand_family_estate ?? 0) + 1;
+      } else if (order.key === 'grand_market_hall') {
+        ledger.archEvoState.builtBlueprints.great_market_hall =
+          (ledger.archEvoState.builtBlueprints.great_market_hall ?? 0) + 1;
+      } else if (order.key.startsWith('wall_tier_stone_')) {
+        ledger.archEvoState.totalWallsUpgradedToStone += order.orders.length;
       }
       if (order.orders.length >= 12) {
         // Automatically verify roof span on newly completed spacious halls (installs paid pillars ONLY if needed).
@@ -4911,6 +5236,489 @@ export function stepCivilizationArchitect(s: GameState): boolean {
             'Late-game ore autonomy: deploy a powered Deep Drill to extract underground Steel and Stone.',
             coreReadinessSteelShield,
             20
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // WAVE 31 TRACK 3 — Live Architectural Tier-Up (Wood->Stone->Steel),
+  // Grand Estates (7x7 / 9x7), Master Architect Road Paving (Day 10+),
+  // Autonomous Prison Cell & Graveyard Burial Plots (Day 12+), and
+  // Mayor's Manor (7x7), Town Council Hall (9x7) & Wedding Pavilion (5x5) (Day 14+).
+  // Strictly Day 10+/12+/14+ gated, zero freebies, respects weaponQueue steel shield,
+  // Day 1-9 districts and breach repair 100% untouched.
+  // =========================================================================
+  if (
+    s.day >= 10 &&
+    !hostilesPresent &&
+    goalDelegated(s, 'dorm') &&
+    goalDelegated(s, 'table') &&
+    hasCoreProduction &&
+    (hasFirstSocialVenue || (c.game_hall ?? 0) > 0)
+  ) {
+    const weaponQueueSteelShield = (s.weaponOrders?.items ?? []).reduce(
+      (sum, item) => sum + (WEAPONS[item.weapon]?.craftCost?.steel ?? 30),
+      0
+    );
+    const totalSteelShield = readinessSteelShield + weaponQueueSteelShield;
+
+    // -----------------------------------------------------------------------
+    // 31A. Day 12+ Autonomous Graveyard Burial Plots (governmentCivilWar)
+    // -----------------------------------------------------------------------
+    if (s.day >= 12) {
+      const fallenColonists = s.pawns.filter((p) => p.faction === 'colony' && p.dead);
+      const existingGraves = c.grave ?? 0;
+      if (
+        fallenColonists.length > existingGraves &&
+        s.resources.stone >= (STRUCTURES.grave.cost.stone ?? 8) + 5
+      ) {
+        const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+        const unburiedBodies: UnburiedBodyRecord[] = fallenColonists
+          .slice(existingGraves)
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            x: Math.floor(p.x),
+            y: Math.floor(p.y),
+            isColonist: true,
+            diedDay: s.day,
+            buried: false,
+          }));
+        evaluateUnburiedFallenMood(unburiedBodies);
+        const occupiedGraveCoords = (idx.structureTiles.grave ?? []).map((t) => ({ x: t.x, y: t.y }));
+        const burialPlan = planAutonomousBurial({
+          day: s.day,
+          hour: Math.floor(s.hour),
+          bodies: unburiedBodies,
+          colonists: residents.map((p) => ({
+            id: p.id,
+            name: p.name,
+            x: Math.floor(p.x),
+            y: Math.floor(p.y),
+            healthy: !p.downed && p.hp >= 35,
+            busy: false,
+            drafted: p.drafted,
+            role: p.roles.hauler ? 'hauler' : p.roles.builder ? 'builder' : 'other',
+          })),
+          resources: { wood: s.resources.wood, stone: s.resources.stone },
+          cemeteryZone: {
+            xMin: Math.max(2, home.x - 10),
+            xMax: Math.min(s.width - 3, home.x + 10),
+            yMin: Math.max(2, home.y - 10),
+            yMax: Math.min(s.height - 3, home.y + 10),
+          },
+          occupiedGraveCoords,
+        });
+        if (burialPlan.newTasks.length > 0) {
+          const task = burialPlan.newTasks[0];
+          const plannedTile = s.tiles[task.graveY]?.[task.graveX];
+          const graveSite =
+            plannedTile &&
+            free(plannedTile) &&
+            !isTileEnclosed(s, plannedTile.x, plannedTile.y) &&
+            withinArea(s, plannedTile, pol.radius) &&
+            canColonyReach(s, builder.x, builder.y, plannedTile.x, plannedTile.y, true)
+              ? { x: plannedTile.x, y: plannedTile.y }
+              : findCivicBuildSite(s, 'grave', pol.radius, builder);
+          if (
+            placeSingle(
+              `grave_plot_${existingGraves + 1}`,
+              'grave',
+              graveSite,
+              'Memorial Grave Plot',
+              `Honor fallen colonist ${task.bodyName} with a stone grave plot to relieve Unburied Fallen grief.`,
+              0,
+              0,
+              false
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // 31B. Day 12+ Autonomous 4x4 Prison Cell (governmentCivilWar)
+      // ---------------------------------------------------------------------
+      const hasCaptives = s.pawns.some((p) => p.faction === 'raider' && !p.dead && p.downed);
+      const raidsDefeated = s.stats.raidersDefeated ?? 0;
+      if (
+        !(c.prison_bed ?? 0) &&
+        (hasCaptives || raidsDefeated >= 1) &&
+        !ledger.vetoedKeys.has('autonomous_prison_cell') &&
+        !ledger.completedKeys.has('autonomous_prison_cell')
+      ) {
+        const prisonPlot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 22);
+        if (prisonPlot) {
+          const prisonPlan = planAutonomousPrisonAndCaptives({
+            autopilotEnabled: Boolean(s.autopilot?.enabled) || handsFreeActive(s),
+            day: s.day,
+            hour: Math.floor(s.hour),
+            resources: { wood: s.resources.wood, stone: s.resources.stone },
+            hasEnclosedPrisonCell: false,
+            existingPrisonBlueprint: null,
+            suggestedOrigin: prisonPlot,
+            combatActive: hostilesPresent,
+            regime: s.mayorId ? 'frontier_republic' : 'communal_collective',
+            colonyCreedId: 'church_of_dawn',
+          });
+          if (prisonPlan.emittedBlueprint) {
+            const prisonCells: Cell[] = prisonPlan.emittedBlueprint.tiles.map((t) => ({
+              x: t.x,
+              y: t.y,
+              structure: t.structure,
+            }));
+            const useStone = prisonPlan.emittedBlueprint.wallMaterial === 'stone';
+            if (
+              placeMulti(
+                'autonomous_prison_cell',
+                prisonCells,
+                useStone ? 'Stone Prison Cell' : 'Timber Prison Cell',
+                'Autonomous detention: construct a real-cost 4×4 enclosed prison cell for captured raiders.',
+                0,
+                0,
+                useStone ? 10 : 0
+              )
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 31C. Day 14+ Mayor's Manor (7x7), Town Council Hall (9x7) & Wedding Pavilion (5x5)
+    //      (mayorPetsAndCivDrive)
+    // -----------------------------------------------------------------------
+    if (s.day >= 14) {
+      const liveSnapshot = buildLiveCivilizationSnapshot(s, ledger, pol.radius);
+      const archTier = determineArchitectureTier(liveSnapshot);
+      const civicIds: CivicLandmarkId[] = ['mayor_manor', 'council_hall', 'wedding_pavilion'];
+      const existingLandmarks = civicIds.filter((id) => ledger.completedKeys.has(id));
+      const mayorPawn = s.mayorId
+        ? s.pawns.find((p) => p.id === s.mayorId && !p.dead && p.faction === 'colony') ?? null
+        : null;
+      const couples = getColonyCouples(s);
+      const engagedCouples: EngagedCoupleSnapshot[] = couples.map(([a, b]) => ({
+        partnerAId: a.id,
+        partnerAName: a.name,
+        partnerBId: b.id,
+        partnerBName: b.name,
+        alreadyMarried: ledger.completedKeys.has('wedding_pavilion'),
+      }));
+      const civicPlan = planMayorAndCivicLandmarks({
+        day: s.day,
+        population: residents.length,
+        architectureTier: archTier,
+        mayorId: mayorPawn?.id ?? null,
+        mayorName: mayorPawn?.name ?? null,
+        existingLandmarks,
+        pendingLandmarks: [],
+        engagedCouples,
+        resources: {
+          wood: s.resources.wood,
+          stone: s.resources.stone,
+          steel: s.resources.steel,
+          component: s.resources.component ?? 0,
+          silver: s.resources.silver ?? 0,
+        },
+      });
+      for (const order of civicPlan.orders) {
+        if (ledger.vetoedKeys.has(order.landmarkId) || ledger.completedKeys.has(order.landmarkId)) {
+          continue;
+        }
+        const plot = findSpaciousHallPlot(
+          s,
+          pol.radius,
+          builder,
+          order.blueprint.width,
+          order.blueprint.height,
+          22
+        );
+        if (!plot) continue;
+        const cells = mapCivicLandmarkCellsToReal(plot, order.blueprint.cells);
+        if (
+          placeMulti(
+            order.landmarkId,
+            cells,
+            order.blueprint.name,
+            order.reason,
+            totalSteelShield,
+            steelReserve,
+            15
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 31D. Day 12+ Architectural Tier-Up (Wood -> Stone -> Steel Citadels)
+    //      & 7x7 Grand Family Estate / 9x7 Great Market Hall (architecturalEvolution)
+    // -----------------------------------------------------------------------
+    if (s.day >= 12) {
+      const wallScan = collectUpgradeableWallTiles(s, pol.radius, ledger);
+      const liveSnapshot = buildLiveCivilizationSnapshot(s, ledger, pol.radius);
+      const evoPlan = planNextCivilizationExpansion(liveSnapshot);
+      ledger.archEvoState.currentTier = evoPlan.currentTier;
+      ledger.archEvoState.epochId = evoPlan.epochId;
+      ledger.archEvoState.lastPlannedDay = s.day;
+      ledger.archEvoState.lastPlannedAction = evoPlan.action;
+
+      // D1. Wood Walls -> Fireproof Stone Walls (real Stone Wall blueprints via applyToolAtTile)
+      if (
+        s.research.unlocked.stonecutting &&
+        wallScan.woodWalls.length > 0 &&
+        s.resources.stone >= 45
+      ) {
+        const stoneBudget = Math.max(0, Math.floor(s.resources.stone) - 20);
+        const stoneBatch = computeWallUpgradeBatch(wallScan.woodWalls, 2, { stone: stoneBudget }, 3);
+        const realUnitStone = STRUCTURES.stone_wall.cost.stone ?? 5;
+        if (
+          stoneBatch.upgrades.length > 0 &&
+          s.resources.stone >= stoneBatch.upgrades.length * realUnitStone + 20
+        ) {
+          const orderId = `civ-wall-stone-${++ledger.serial}`;
+          const savedOld: Array<{ x: number; y: number; structure: Tile['structure'] }> = [];
+          const placed: Cell[] = [];
+          let ok = true;
+          for (const u of stoneBatch.upgrades) {
+            const tile = s.tiles[u.y]?.[u.x];
+            if (!tile || tile.structure?.type !== 'wood_wall' || tile.blueprint) {
+              ok = false;
+              break;
+            }
+            savedOld.push({ x: u.x, y: u.y, structure: tile.structure });
+            tile.structure = null;
+            if (!applyToolAtTile(s, u.x, u.y, { category: 'build', structure: 'stone_wall' }, true)) {
+              ok = false;
+              break;
+            }
+            tile.blueprint!.projectId = orderId;
+            placed.push({ x: u.x, y: u.y, structure: 'stone_wall' });
+          }
+          if (!ok || !placed.length) {
+            for (const p of placed) {
+              applyToolAtTile(s, p.x, p.y, { category: 'orders', action: 'cancel' }, true);
+            }
+            for (const old of savedOld) {
+              if (s.tiles[old.y]?.[old.x]) s.tiles[old.y][old.x].structure = old.structure;
+            }
+            markGridDirty(s);
+          } else {
+            civDemandCache.delete(s);
+            const decision = emitLiving(s, {
+              kind: 'decision',
+              actor: builder.id,
+              plan: orderId,
+              action: 'build',
+              choice: 'Stone Wall Masonry Upgrade',
+              text: `Upgrading ${placed.length} timber wall${placed.length > 1 ? 's' : ''} into fireproof Stone Walls (${placed.length * realUnitStone} stone).`,
+              why: 'Architectural Tier-Up: replace flammable wood walls with stone masonry.',
+              x: placed[0].x,
+              y: placed[0].y,
+            });
+            ledger.active = {
+              id: orderId,
+              key: `wall_tier_stone_${ledger.serial}`,
+              label: 'Stone Wall Masonry Upgrade',
+              orders: placed,
+              decision,
+              createdAt: s.gameTime,
+            };
+            return true;
+          }
+        }
+      }
+
+      // D2. Stone Walls -> Reinforced Steel Citadels (respecting weaponQueue & readiness steel shields)
+      if (
+        s.research.unlocked.metallurgy &&
+        s.research.unlocked.electricity &&
+        wallScan.stoneWalls.length > 0 &&
+        !(s.weaponOrders?.items?.length)
+      ) {
+        const steelBudget = Math.max(
+          0,
+          Math.floor(s.resources.steel) - (steelReserve + totalSteelShield + 30)
+        );
+        const compBudget = Math.max(0, Math.floor(s.resources.component ?? 0) - 2);
+        if (
+          steelBudget >= UPGRADE_COSTS.wallToSteelCitadel.steel &&
+          compBudget >= UPGRADE_COSTS.wallToSteelCitadel.component
+        ) {
+          const steelBatch = computeWallUpgradeBatch(
+            wallScan.stoneWalls,
+            3,
+            { steel: steelBudget, component: compBudget },
+            3
+          );
+          if (
+            steelBatch.upgrades.length > 0 &&
+            s.resources.steel >= steelBatch.totalCost.steel + steelReserve + totalSteelShield + 30 &&
+            (s.resources.component ?? 0) >= steelBatch.totalCost.component + 2
+          ) {
+            s.resources.steel = Math.max(0, s.resources.steel - steelBatch.totalCost.steel);
+            s.resources.component = Math.max(
+              0,
+              (s.resources.component ?? 0) - steelBatch.totalCost.component
+            );
+            for (const u of steelBatch.upgrades) {
+              const tile = s.tiles[u.y]?.[u.x];
+              if (tile?.structure?.type === 'stone_wall') {
+                const newMaxHp = Math.max(tile.structure.maxHp + u.hpGain, 420);
+                tile.structure.maxHp = newMaxHp;
+                tile.structure.hp = Math.min(newMaxHp, tile.structure.hp + u.hpGain);
+                tile.structure.quality = 'masterwork';
+                tile.structure.qualityTitle = 'Reinforced Steel Citadel';
+                ledger.steelReinforcedWalls.add(`${u.x},${u.y}`);
+              }
+            }
+            ledger.archEvoState.totalWallsUpgradedToSteel += steelBatch.upgrades.length;
+            markGridDirty(s);
+            const first = steelBatch.upgrades[0];
+            emitLiving(s, {
+              kind: 'decision',
+              actor: builder.id,
+              plan: `civ-wall-steel-${++ledger.serial}`,
+              action: 'build',
+              choice: 'Reinforced Steel Citadel Upgrade',
+              text: `Reinforced ${steelBatch.upgrades.length} stone wall${steelBatch.upgrades.length > 1 ? 's' : ''} with Steel Citadel plating (${steelBatch.totalCost.steel} steel, ${steelBatch.totalCost.component} components).`,
+              why: 'Architectural Tier-Up: harden colony fortifications into Reinforced Steel Citadels.',
+              x: first.x,
+              y: first.y,
+            });
+            return true;
+          }
+        }
+      }
+
+      // D3. Larger 7x7 Grand Family Estates & 9x7 Great Market Halls
+      if (s.research.unlocked.stonecutting && s.resources.stone >= 160) {
+        const estatesBuilt = ledger.archEvoState.builtBlueprints.grand_family_estate ?? 0;
+        const marketBuilt = ledger.archEvoState.builtBlueprints.great_market_hall ?? 0;
+        const candidateBpId: GrandBlueprintId | null =
+          evoPlan.blueprintId === 'grand_family_estate' || estatesBuilt < 1
+            ? estatesBuilt < 2
+              ? 'grand_family_estate'
+              : null
+            : evoPlan.blueprintId === 'great_market_hall' || marketBuilt < 1
+              ? marketBuilt < 1
+                ? 'great_market_hall'
+                : null
+              : null;
+        if (candidateBpId) {
+          const spec = GRAND_BLUEPRINTS[candidateBpId];
+          const key =
+            candidateBpId === 'grand_family_estate'
+              ? `grand_estate_${estatesBuilt + 1}`
+              : 'grand_market_hall';
+          if (!ledger.vetoedKeys.has(key) && !ledger.completedKeys.has(key)) {
+            const plot = findSpaciousHallPlot(
+              s,
+              pol.radius,
+              builder,
+              spec.width,
+              spec.height,
+              22
+            );
+            if (plot) {
+              const cells = mapGrandBlueprintCellsToReal(plot, spec.cells, true);
+              if (
+                placeMulti(
+                  key,
+                  cells,
+                  spec.name,
+                  evoPlan.rationale,
+                  totalSteelShield,
+                  steelReserve,
+                  15
+                )
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 31E. Day 10+ Master Architect Road Paving (architectCleanerNightlife)
+    //      Real-cost timber/stone walkways connecting building doors & town square;
+    //      strictly exterior walkable floors — never blocks doorways or encloses walkways!
+    // -----------------------------------------------------------------------
+    const architect = assignMasterArchitect(s, ledger.acnState);
+    if (architect.architectPawnId) {
+      const preferStone = Boolean(s.research.unlocked.stonecutting) && s.resources.stone >= 45;
+      const roadPlan = planColonyRoadNetwork(s, ledger.acnState, { preferStone });
+      computeColonyCivicPride(s, ledger.acnState, roadPlan);
+      const pendingRoadTiles = roadPlan.tiles
+        .filter((rt) => {
+          if (
+            rt.status !== 'needs_wood' &&
+            rt.status !== 'needs_stone' &&
+            !(preferStone && rt.status === 'upgrade_to_stone')
+          ) {
+            return false;
+          }
+          const tile = s.tiles[rt.y]?.[rt.x];
+          if (
+            !tile ||
+            tile.structure ||
+            tile.blueprint ||
+            tile.terrain === 'water' ||
+            tile.terrain === 'rich_soil' ||
+            tile.natural !== 'none' ||
+            tile.zone !== 'none' ||
+            tile.cropPlan ||
+            !withinArea(s, tile, pol.radius) ||
+            isTileEnclosed(s, tile.x, tile.y)
+          ) {
+            return false;
+          }
+          const targetFloor: 'wood_floor' | 'stone_floor' =
+            (rt.status === 'needs_stone' || rt.status === 'upgrade_to_stone') && preferStone
+              ? 'stone_floor'
+              : 'wood_floor';
+          if (tile.terrain === targetFloor) return false;
+          if (targetFloor === 'wood_floor' && s.resources.wood < woodReserve + 40) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const rank = (st: typeof a.status) => (st === 'upgrade_to_stone' ? 1 : 0);
+          const rDiff = rank(a.status) - rank(b.status);
+          if (rDiff !== 0) return rDiff;
+          if (a.isMainAvenue !== b.isMainAvenue) return a.isMainAvenue ? -1 : 1;
+          return a.y - b.y || a.x - b.x;
+        });
+
+      if (pendingRoadTiles.length > 0) {
+        const batchCells: Cell[] = pendingRoadTiles.slice(0, 5).map((rt) => ({
+          x: rt.x,
+          y: rt.y,
+          structure:
+            (rt.status === 'needs_stone' || rt.status === 'upgrade_to_stone') && preferStone
+              ? 'stone_floor'
+              : 'wood_floor',
+        }));
+        const roadKey = `master_road_${batchCells[0].x}_${batchCells[0].y}_${batchCells[0].structure}`;
+        const isStoneBatch = batchCells.some((bc) => bc.structure === 'stone_floor');
+        if (
+          placeMulti(
+            roadKey,
+            batchCells,
+            isStoneBatch ? 'Master Architect Stone Avenue' : 'Master Architect Timber Walkway',
+            `Master Architect ${architect.architectName ?? 'Builder'} paving ${batchCells.length} exterior street tile${batchCells.length > 1 ? 's' : ''} linking doors & town square.`,
+            0,
+            0,
+            isStoneBatch ? 15 : 0
           )
         ) {
           return true;

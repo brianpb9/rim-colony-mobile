@@ -5496,8 +5496,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
               ) : (
                 <>
                   {/* Continental Command Summary & Background Assault Resume Banner */}
-                  <div className="rim-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 min-w-0">
-                    <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="rim-panel rounded-2xl p-3 flex flex-col gap-2.5 min-w-0">
+                    <div className="w-full min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-[#E8AD55]">
                         <Globe2 className="w-3.5 h-3.5 shrink-0" />
                         <span>Grand Continental Atlas</span>
@@ -5807,8 +5807,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     data-testid="norland-shadow-ops-panel"
                     className="rim-panel rounded-2xl p-3.5 space-y-3 min-w-0"
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
-                      <div className="min-w-0 flex-1">
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
+                      <div className="w-full sm:w-auto min-w-0 sm:flex-1">
                         <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-violet-300">
                           <Skull className="w-3.5 h-3.5 shrink-0" />
                           <span>Norland Shadow Ops — Covert Cutthroats</span>

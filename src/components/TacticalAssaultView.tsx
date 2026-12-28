@@ -1798,8 +1798,8 @@ export const TacticalAssaultView: React.FC<TacticalAssaultViewProps> = ({
     >
       {/* Top Tactical Command Header */}
       <header className="rim-panel-warm rounded-2xl p-3 flex flex-col gap-2.5 min-w-0">
-        <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
-          <div className="min-w-0 flex-1">
+        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
+          <div className="w-full sm:w-auto min-w-0 sm:flex-1">
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.08em] text-[#E8AD55]">
               <Crosshair className="w-3.5 h-3.5 shrink-0" />
               <span className="break-words">{vm.architectureTitle}</span>
